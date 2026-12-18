@@ -37,6 +37,8 @@ mod device_lost;
 mod device_recovery;
 mod gpu_probe;
 #[cfg(target_os = "windows")]
+mod local_zone;
+#[cfg(target_os = "windows")]
 mod native_crash;
 #[cfg(target_os = "macos")]
 mod native_crash_macos;
@@ -2531,6 +2533,8 @@ pub fn run() -> eframe::Result {
         solidcraft_engine::crash::phase("app setup");
         mark("window and device ready");
         solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
+        #[cfg(target_os = "windows")]
+        solidcraft_ui_egui::revision_dialog::set_local_offset_source(local_zone::offset_seconds);
         solidcraft_ui_egui::fonts::setup_bundled_fonts(&cc.egui_ctx);
         solidcraft_ui_egui::fonts::load_system_fonts_in_background(&cc.egui_ctx);
         solidcraft_ui_egui::fonts::add_system_font_fallback(&cc.egui_ctx);

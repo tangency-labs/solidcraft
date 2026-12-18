@@ -93,7 +93,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_revolve")
         .contract(&SURFACE_REVOLVE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude); axis: sketch line id|x|y|X|Y|Z|{type: world, axis: X|Y|Z}|{sketch, curve} (a line of another sketch, followed in that sketch)|construction axis name|{origin, dir} (origin: numbers or length expressions, followed when parameters change) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes); angle?: expr (default 360 deg); angle2?: expr (the other side); symmetric?: bool; faced?: bool (default true: each face faces the side Surface Extrude's would, the curve's direction crossed with the sketch normal, so out of a profile; false: each face along its surface's own normal, as surface revolves saved before it keep); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's are; false: a wall per span, as surface revolves saved before it keep); stays_surface?: bool (default true: a full turn that closes the walls is a closed surface body, which Stitch makes a solid; false: it becomes a solid, as surface revolves saved before it keep); name?, body_name? (a surface body, no caps)"),
+        .params("sketch?: id|name; curves?: [curve ids] and/or profiles? (as surface.extrude); axis: sketch line id|x|y|X|Y|Z|{type: world, axis: X|Y|Z}|{sketch, curve} (a line of another sketch, followed in that sketch)|construction axis name|{origin, dir} (origin: numbers or length expressions, followed when parameters change) | {edge|face: [x,y,z]} (a straight or circular edge, or a cylinder, cone or torus face: about its axis, followed as the model changes); angle?: expr (default 360 deg; positive turns the curves towards the sketch normal's side, whichever way the axis points); angle2?: expr (the other side); symmetric?: bool; faced?: bool (default true: each face faces the side Surface Extrude's would, the curve's direction crossed with the sketch normal, so out of a profile; false: each face along its surface's own normal, as surface revolves saved before it keep); whole_curves?: bool (default true: each run of spans of one spline or ellipse is one wall, as surface.extrude's are; false: a wall per span, as surface revolves saved before it keep); stays_surface?: bool (default true: a full turn that closes the walls is a closed surface body, which Stitch makes a solid; false: it becomes a solid, as surface revolves saved before it keep); name?, body_name? (a surface body, no caps)"),
     CommandSpec::new("surface.sweep", "Surface Sweep", crate::checked!("surface.sweep", surface_sweep)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_sweep")
@@ -877,6 +877,24 @@ fn point_list(p: &Value, key: &str, cmd: &str) -> Result<Vec<cad_values::Vec3>> 
     }
 }
 
+/// Whether `at` picks a face of `body`, where the body is modelled or where it is shown
+/// ([`pick_on_body`]). A mesh body has no faces to check.
+fn on_a_face(s: &Session, body: &str, at: cad_values::Vec3, cmd: &str) -> Result<bool> {
+    let state = s.model.state();
+    let Some(mb) = state.body(body).filter(|b| !b.body.is_mesh()) else { return Ok(true) };
+    let reach = solidcraft_doc::appearance::pick_tolerance(mb);
+    if mb.body.face_at(at, reach).is_some() {
+        return Ok(true);
+    }
+    if crate::frames::mapped() {
+        return Ok(false);
+    }
+    // In the active component's frame, as the feature is given it, and from there on the body.
+    let in_active = pick_on_body(s, body, cmd)?.map_or(at, |m| solidcraft_doc::apply_point(&m, at));
+    let active = if s.active_component == 0 { solidcraft_doc::IDENTITY } else { s.active_component_frame() };
+    Ok(solidcraft_doc::mat_inverse(&active).is_some_and(|back| mb.body.face_at(solidcraft_doc::apply_point(&back, in_active), reach).is_some()))
+}
+
 fn midsurface(s: &mut Session, p: &Value) -> Result<Value> {
     use solidcraft_doc::midsurface as mid;
     let cmd = "surface.midsurface";
@@ -1213,6 +1231,11 @@ fn ruled(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => Some(vec3(v).ok_or_else(|| bad(cmd, "`face` must be [x, y, z] on a face"))?),
         None => None,
     };
+    if let Some(at) = face
+        && !on_a_face(s, &body, at, cmd)?
+    {
+        return Err(bad(cmd, format!("no face of `{body}` at {at}")));
+    }
     // A free strip's far-curve handles, per chain edge: a list of points, or null for the default.
     let far = match p.get("far").filter(|v| !v.is_null()) {
         None => Vec::new(),
@@ -6675,6 +6698,42 @@ mod tests {
         run(&mut s, "surface.match", json!({"body": "Next", "faces": [[140, 5, 0]], "target": "Low", "edges": [[120, 5, 0]], "order": "g1"}));
         let b = s.world_state().unwrap().body("Next").unwrap().body.outline_bounds();
         assert!((b.min.x - 120.0).abs() < 1e-3 && (b.max.x - 150.0).abs() < 1e-3, "{b:?}");
+    }
+
+    /// Ruled Surface's `face` picks a face, as the picks of Offset and Untrim do: a point on none is
+    /// refused, not taken as the nearest face, however far.
+    #[test]
+    fn ruled_refuses_a_face_point_on_no_face() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "A", [0.0, 0.0], [10.0, 10.0]);
+        sheet(&mut s, "YZ", "B", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"], "allow_open": true}));
+        let before = s.doc.features.len();
+        let at = |face: Value| json!({"body": "A", "edges": [[0, 5, 0]], "distance": 2, "face": face});
+        for face in [json!([50, 50, 50]), json!([5, 5, 3])] {
+            let said = s.execute("surface.ruled", &at(face.clone())).map(|v| v.to_string()).unwrap_or_else(|e| e.to_string());
+            assert!(said.contains("no face of `A` at"), "{face}: {said}");
+        }
+        assert_eq!(s.doc.features.len(), before);
+        // A point on a face, and one just off it as a pick on the display is.
+        run(&mut s, "surface.ruled", at(json!([5, 5, 0.01])));
+        run(&mut s, "surface.ruled", at(json!([0, 5, 5])));
+    }
+
+    /// With the sheet's own part active, and moved, the face picked where the sheet is shown is
+    /// still found, as Edit Feature of a Ruled Surface there needs.
+    #[test]
+    fn ruled_finds_a_face_picked_on_a_moved_part_that_is_active() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [10.0, 10.0]);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [100, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": "Part"}));
+        let at = |face: Value| json!({"body": "Sheet", "edges": [[110, 5, 0]], "distance": 2, "face": face});
+        let said = s.execute("surface.ruled", &at(json!([105, 5, 50]))).unwrap_err().to_string();
+        assert!(said.contains("no face of `Sheet` at"), "{said}");
+        run(&mut s, "surface.ruled", at(json!([105, 5, 0])));
     }
 
     fn sheet(s: &mut Session, plane: &str, name: &str, p0: [f64; 2], p1: [f64; 2]) {

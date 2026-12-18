@@ -57,43 +57,43 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("axis_through_cylinder")
         .contract(&AXIS_THROUGH_CYLINDER_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("face: ref (a cylinder, cone or torus face, or a circular edge); name?"),
+        .params("face: ref (a cylinder, cone or torus face, or a circular edge); reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
     CommandSpec::new("construct.axis.normal_to_face", "Axis Perpendicular To Face or Plane", crate::checked!("construct.axis.normal_to_face", axis_normal)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("axis_normal_to_face")
         .contract(&AXIS_NORMAL_TO_FACE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("face: ref (a face, or a construction or origin plane, #23006); point: ref (the axis goes through it, square to the face or plane); name?"),
+        .params("face: ref (a face, or a construction or origin plane, #23006); point: ref (the axis goes through it, square to the face or plane); reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
     CommandSpec::new("construct.axis.two_planes", "Axis Through Two Planes", crate::checked!("construct.axis.two_planes", axis_planes)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("axis_two_planes")
         .contract(&AXIS_TWO_PLANES_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("a, b: plane or planar face refs; name?"),
+        .params("a, b: plane or planar face refs; reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
     CommandSpec::new("construct.axis.two_points", "Axis Through Two Points", crate::checked!("construct.axis.two_points", axis_points)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("axis_two_points")
         .contract(&AXIS_TWO_POINTS_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("a, b: point refs (vertices, sketch points, points); name?"),
+        .params("a, b: point refs (vertices, sketch points, points); reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
     CommandSpec::new("construct.axis.edge", "Axis Through Edge", crate::checked!("construct.axis.edge", axis_edge)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("axis_edge")
         .contract(&AXIS_EDGE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("edge: ref (a straight edge or sketch line); name?"),
-    CommandSpec::new("construct.axis.offset", "Offset Axis", crate::checked!("construct.axis.offset", axis_offset)).begins_edit()
+        .params("edge: ref (a straight edge or sketch line); reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
+            CommandSpec::new("construct.axis.offset", "Offset Axis", crate::checked!("construct.axis.offset", axis_offset)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("axis_offset")
         .contract(&AXIS_OFFSET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("axis: X|Y|Z or ref (an axis, straight edge, sketch line, or round edge or face); across, out: expr (give one or both): how far to move it square to itself. From X they are along Y and Z, from Y along Z and X, from Z along X and Y; otherwise across is in `plane` and out is along its normal; plane?: plane or planar face ref (default: a sketch line's sketch, a flat face along an edge); name?"),
+        .params("axis: X|Y|Z or ref (an axis, straight edge, sketch line, or round edge or face); across, out: expr (give one or both): how far to move it square to itself. From X they are along Y and Z, from Y along Z and X, from Z along X and Y; otherwise across is in `plane` and out is along its normal; plane?: plane or planar face ref (default: a sketch line's sketch, a flat face along an edge); reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
     CommandSpec::new("construct.axis.at_angle", "Axis at Angle", crate::checked!("construct.axis.at_angle", axis_at_angle)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("axis_at_angle")
         .contract(&AXIS_AT_ANGLE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("axis: X|Y|Z or ref, as construct.axis.offset takes it; angle: expr, the tilt from `axis` in `plane` (from X towards Y, from Y towards Z, from Z towards X without a plane); turn?: expr, turns that tilt about `axis` (default 0 deg); distance?: expr, where along `axis` it crosses (default 0 mm); point?: point ref that distance starts from (default: the origin, or an edge's or sketch line's start); plane?: plane or planar face ref; name?"),
+        .params("axis: X|Y|Z or ref, as construct.axis.offset takes it; angle: expr, the tilt from `axis` in `plane` (from X towards Y, from Y towards Z, from Z towards X without a plane); turn?: expr, turns that tilt about `axis` (default 0 deg); distance?: expr, where along `axis` it crosses (default 0 mm); point?: point ref that distance starts from (default: the origin, or an edge's or sketch line's start); plane?: plane or planar face ref; reverse?: bool (Reverse direction: the axis points the other way; default false); name?"),
     CommandSpec::new("construct.point.vertex", "Point At Vertex", crate::checked!("construct.point.vertex", point_at)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("point_vertex")
@@ -141,44 +141,44 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("plane_midplane")
         .contract(&PLANE_MIDPLANE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("a, b: plane or planar face refs (halfway between; bisecting when they meet at an angle); name?"),
+        .params("a, b: plane or planar face refs (halfway between; bisecting when they meet at an angle); reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
     CommandSpec::new("construct.plane.two_edges", "Plane Through Two Edges", crate::checked!("construct.plane.two_edges", plane_edges)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_two_edges")
         .contract(&PLANE_TWO_EDGES_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("a, b: straight edge or line refs in one plane; name?"),
+        .params("a, b: straight edge or line refs in one plane; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
     CommandSpec::new("construct.plane.axis_point", "Plane Through Axis And Point", crate::checked!("construct.plane.axis_point", plane_axis_point)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_axis_point")
         .contract(&PLANE_AXIS_POINT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("axis: origin axis, construction axis, straight edge or sketch line ref; point: off-axis point ref; name?"),
+        .params("axis: origin axis, construction axis, straight edge or sketch line ref; point: off-axis point ref; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
     CommandSpec::new("construct.plane.three_points", "Plane Through Three Points", crate::checked!("construct.plane.three_points", plane_points)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_three_points")
         .contract(&PLANE_THREE_POINTS_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("a, b, c: point refs; name?"),
+        .params("a, b, c: point refs; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
     CommandSpec::new("construct.plane.tangent", "Tangent Plane", crate::checked!("construct.plane.tangent", plane_tangent)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_tangent")
         .contract(&PLANE_TANGENT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("face: ref (any face: a cylinder, cone, sphere or torus, or another curved face such as a loft's, a sweep's or a patch's); at?: [x,y,z] where it touches (the point of the face nearest it; default: the face pick); reference?: plane or planar face ref (on a cylinder, cone, sphere or torus only: the plane touches where the face turns towards it: parallel to it, on the side of `at`); angle?: expr (with reference, default 0 deg: turned that far about the face's axis; not on a sphere); name?"),
+        .params("face: ref (any face: a cylinder, cone, sphere or torus, or another curved face such as a loft's, a sweep's or a patch's); at?: [x,y,z] where it touches (the point of the face nearest it; default: the face pick); reference?: plane or planar face ref (on a cylinder, cone, sphere or torus only: the plane touches where the face turns towards it: parallel to it, on the side of `at`); angle?: expr (with reference, default 0 deg: turned that far about the face's axis; not on a sphere); reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
     CommandSpec::new("construct.plane.along_path", "Plane Along Path", crate::checked!("construct.plane.along_path", plane_along)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_along_path")
         .contract(&PLANE_ALONG_PATH_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); chain?: bool (the path runs along its whole tangent chain, an edge's or a sketch curve's; default false); orientation?: \"across\" | \"along\" (across, the default, is square to the path there; along holds the path's tangent, square to the path's own plane, against an upright wall beside a body's edge); name?"),
+        .params("path: edge or sketch curve ref; t: expr, 0…1 along it (default 0.5); chain?: bool (the path runs along its whole tangent chain, an edge's or a sketch curve's; default false); orientation?: \"across\" | \"along\" (across, the default, is square to the path there; along holds the path's tangent, square to the path's own plane, against an upright wall beside a body's edge); reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name?"),
     CommandSpec::new("construct.plane.perpendicular", "Perpendicular Plane", crate::checked!("construct.plane.perpendicular", plane_perpendicular)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_perpendicular")
         .contract(&PLANE_PERPENDICULAR_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "plane: plane or planar face ref; line: straight edge, sketch line or axis ref; name? The plane holds the line and is square to the plane",
+            "plane: plane or planar face ref; line: straight edge, sketch line or axis ref; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name? The plane holds the line and is square to the plane",
         ),
     CommandSpec::new("construct.plane.square_to_line", "Plane Through Point, Square To Line", crate::checked!("construct.plane.square_to_line", plane_square_to_line))
         .at("SOLID", "CONSTRUCT")
@@ -186,7 +186,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&PLANE_SQUARE_TO_LINE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "line: straight edge, sketch line or axis ref; point: vertex, sketch point, construction point or fixed point; name? The plane passes through the point and is square to the line",
+            "line: straight edge, sketch line or axis ref; point: vertex, sketch point, construction point or fixed point; reverse?: bool (Reverse normal: the plane faces the other way, in the same place; default false); name? The plane passes through the point and is square to the line",
         ),
 ];
 
@@ -448,7 +448,7 @@ fn chain_param(p: &Value, cmd: &str) -> Result<bool> {
 }
 
 fn axis(s: &mut Session, p: &Value, def: AxisDef) -> Result<Value> {
-    add_feature(s, p, FeatureKind::ConstructionAxis { def })
+    add_feature(s, p, FeatureKind::ConstructionAxis { def, reverse: false })
 }
 
 fn point(s: &mut Session, p: &Value, def: PointDef) -> Result<Value> {
@@ -509,7 +509,7 @@ fn axis_at_angle(s: &mut Session, p: &Value) -> Result<Value> {
 /// An axis measured from another one.
 fn axis_from_axis(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
     let def = measured_def(s, p, cmd, s.redefining)?;
-    super::features::add_feature_in(s, p, FeatureKind::ConstructionAxis { def }, false)
+    super::features::add_feature_in(s, p, FeatureKind::ConstructionAxis { def, reverse: false }, false)
 }
 
 /// The definition of an axis measured from another one, in the active component's frame, as the
@@ -517,9 +517,9 @@ fn axis_from_axis(s: &mut Session, p: &Value, cmd: &str) -> Result<Value> {
 /// ([`solidcraft_doc::construct::axis_facing`]). `editing` is the axis it takes the place of.
 fn measured_def(s: &Session, p: &Value, cmd: &str, editing: Option<u64>) -> Result<AxisDef> {
     let def = picked_axis_in(s, cmd, p, &*pick_names(s)?)?.ok_or_else(|| bad(cmd, "not an axis"))?;
-    let mut kind = FeatureKind::ConstructionAxis { def };
+    let mut kind = FeatureKind::ConstructionAxis { def, reverse: false };
     super::component::to_active_frame(s, &mut kind);
-    let FeatureKind::ConstructionAxis { mut def } = kind else { return Err(bad(cmd, "not an axis")) };
+    let FeatureKind::ConstructionAxis { mut def, .. } = kind else { return Err(bad(cmd, "not an axis")) };
     if let AxisDef::Offset { axis, facing, .. } | AxisDef::AtAngle { axis, facing, .. } = &mut def {
         *facing = match kept_facing(s, editing, axis) {
             Some(kept) => Some(kept),
@@ -535,7 +535,7 @@ fn measured_def(s: &Session, p: &Value, cmd: &str, editing: Option<u64>) -> Resu
 /// since.
 fn kept_facing(s: &Session, editing: Option<u64>, axis: &GeoRef) -> Option<Vec3> {
     let feature = editing.and_then(|id| s.doc.feature(id))?;
-    let FeatureKind::ConstructionAxis { def } = &feature.kind else { return None };
+    let FeatureKind::ConstructionAxis { def, .. } = &feature.kind else { return None };
     let (AxisDef::Offset { axis: was, .. } | AxisDef::AtAngle { axis: was, .. }) = def else { return None };
     let same = match (was, axis) {
         (GeoRef::Edge { name: Some(a), .. }, GeoRef::Edge { name: Some(b), .. }) => a == b,

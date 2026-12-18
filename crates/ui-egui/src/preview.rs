@@ -186,6 +186,14 @@ pub struct Built {
     /// Construction points the previewed feature makes or moves: the view marks each one, sized
     /// to the view like the model's construction points (#17154).
     pub points: Vec<Vec3>,
+    /// The construction planes the previewed feature makes or moves, each as its origin and the
+    /// way it faces: a plane's dialog draws an arrow for each, so Reverse normal shows which way
+    /// it turns it (#30164).
+    pub directions: Vec<(Vec3, Vec3)>,
+    /// The construction axes the previewed feature makes or moves, each as a point on it and its
+    /// direction: the view draws each as an axis is drawn, so an axis's dialog shows where its
+    /// axis will run, as a plane's shows its plane, with an arrow at its head (#30164).
+    pub axes: Vec<(Vec3, Vec3)>,
     /// The reply of a previewed assembly constraint (`dof`, `conflicts`): the Constrain dialog says
     /// how free the part is with the constraint it shows. For a Combine with a placement, how free
     /// it leaves the tool (`{"dof": n}` or `{"error"}`), for the Combine dialog's line.
@@ -450,6 +458,10 @@ pub struct PreviewState {
     pub mirror_meets: Option<(u64, bool)>,
     /// The construction points the preview shows (see [`Built::points`]).
     pub points: Vec<Vec3>,
+    /// The ways the previewed planes face (see [`Built::directions`]).
+    pub directions: Vec<(Vec3, Vec3)>,
+    /// The construction axes the preview shows (see [`Built::axes`]).
+    pub axes: Vec<(Vec3, Vec3)>,
     /// The bodies and plane ([`mirror_key`]) the Mirror dialog last set its operation for: an
     /// operation picked by hand afterwards stays until they change.
     pub mirror_decided: Option<u64>,
@@ -707,6 +719,8 @@ impl PreviewState {
         self.mirror_meets = None;
         self.mirror_decided = None;
         self.points.clear();
+        self.directions.clear();
+        self.axes.clear();
         self.centrelines.clear();
         self.flange_corners.clear();
         self.sketches.clear();
@@ -832,6 +846,8 @@ impl PreviewState {
                 self.grown = b.grown;
                 self.mirror_meets = b.mirror_meets;
                 self.points = b.points;
+                self.directions = b.directions;
+                self.axes = b.axes;
                 self.set_pose(b.joints);
                 self.centrelines = b.centrelines;
                 self.flange_corners = if self.error.is_none() { b.flange_corners } else { Vec::new() };
@@ -885,6 +901,8 @@ impl PreviewState {
                 self.mirror_meets = None;
                 self.mirror_decided = None;
                 self.points.clear();
+                self.directions.clear();
+                self.axes.clear();
                 self.pose = None;
                 self.centrelines.clear();
             }
@@ -2052,6 +2070,8 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         stopped: None,
         mirror_meets: None,
         points: Vec::new(),
+        directions: Vec::new(),
+        axes: Vec::new(),
         placed: None,
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
@@ -2152,6 +2172,8 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         stopped: None,
         mirror_meets: None,
         points: Vec::new(),
+        directions: Vec::new(),
+        axes: Vec::new(),
         placed: None,
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
@@ -2400,12 +2422,16 @@ fn build_scene(
     let mut changed = std::collections::HashSet::new();
     let mut outlines = Vec::new();
     let mut points = Vec::new();
+    let mut directions = Vec::new();
+    let mut axes = Vec::new();
     for construct in &after.construct {
         if before.construct.iter().any(|old| old == construct) {
             continue;
         }
-        if let solidcraft_engine::doc::construct::ConstructGeom::Point(p) = construct.geom {
-            points.push(p);
+        match construct.geom {
+            solidcraft_engine::doc::construct::ConstructGeom::Point(p) => points.push(p),
+            solidcraft_engine::doc::construct::ConstructGeom::Plane(plane) => directions.push((plane.origin, plane.normal())),
+            solidcraft_engine::doc::construct::ConstructGeom::Axis { origin, dir } => axes.push((origin, dir)),
         }
         if let solidcraft_engine::doc::construct::ConstructGeom::Plane(plane) = construct.geom {
             let (o, x, y) = (plane.origin, plane.x * 10.0, plane.y * 10.0);
@@ -2641,6 +2667,8 @@ fn build_scene(
         stopped: None,
         mirror_meets: None,
         points,
+        directions,
+        axes,
         placed: None,
         flange_corners: Vec::new(),
         flange_faces: Vec::new(),
@@ -3350,6 +3378,8 @@ mod tests {
             stopped: None,
             mirror_meets: None,
             points: Vec::new(),
+            directions: Vec::new(),
+            axes: Vec::new(),
             placed: None,
             flange_corners: Vec::new(),
             flange_faces: Vec::new(),
