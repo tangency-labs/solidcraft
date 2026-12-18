@@ -353,7 +353,7 @@ fn a_match_keeps_the_faces_holes_where_they_were() {
         b::Loop::Edges { edges } => Some(edges),
         _ => None,
     }) {
-        let curves = loop_curves(holed.record(), edges).unwrap();
+        let curves = loop_curves(holed.record(), edges, "the face's holes").unwrap();
         assert_eq!(curves.len(), edges.len(), "one curve an edge");
         let ends: Vec<(Vec3, Vec3)> = curves.iter().map(curve_ends).collect();
         for (k, (_, end)) in ends.iter().enumerate() {
@@ -413,7 +413,7 @@ fn a_match_keeps_a_hole_of_a_curved_face() {
     // The hole is the shorter loop (loop_points lists the loops in the same order).
     let lengths: Vec<f64> = loop_points(&holed, 8).iter().map(|l| l.iter().map(|e| length(e)).sum()).collect();
     let k = if lengths[0] < lengths[1] { 0 } else { 1 };
-    let hole = loop_curves(r, loops[k]).unwrap();
+    let hole = loop_curves(r, loops[k], "the face's holes").unwrap();
     let cut = crate::surface_trim::trim_dropped_curves("test", &plain, &[hole], &[far], hole_refusal).unwrap();
     let (got, want) = (the_area(&made), the_area(&cut));
     assert!((got - want).abs() <= 1e-6 * want, "{got} vs match then cut {want}");
@@ -464,14 +464,27 @@ fn coplanar_target() -> (Body, [Vec3; 1], [Vec3; 1]) {
     (plate(rect(25.0, 0.0, 35.0, 20.0), vec![]), [Vec3::new(25.0, 10.0, 0.0)], [Vec3::new(15.0, 15.0, 0.0)])
 }
 
-/// The runs [`side_trims`] finds on `body`'s face, the side through x = `near_x` moving: their
-/// edge counts.
-fn side_trim_runs(body: &Body, near_x: f64) -> Vec<usize> {
+/// The runs [`side_trims`] finds on `body`'s face, the side through x = `near_x` moving.
+fn side_trim_edges(body: &Body, near_x: f64) -> Vec<Vec<b::OrientedEdge>> {
     let r = body.record();
     let original = Patch::of(r, 0).unwrap();
     let near = Side::ALL.into_iter().find(|s| (original.at(*s, 0.5).unwrap().x - near_x).abs() < 1e-9).expect("the moving side");
     let far_edges = side_edges(r, 0, &original, near.opposite(), 1e-9).unwrap();
-    side_trims(r, 0, &original, near, &far_edges).unwrap().iter().map(Vec::len).collect()
+    side_trims(r, 0, &original, near, &far_edges)
+}
+
+/// The edge counts of the runs [`side_trim_edges`] finds.
+fn side_trim_runs(body: &Body, near_x: f64) -> Vec<usize> {
+    side_trim_edges(body, near_x).iter().map(Vec::len).collect()
+}
+
+/// The sheet of `a_match_refuses_a_hole_the_rebuilt_face_cannot_hold`: the plane that leaves the
+/// line x = 15 of XY downwards at 45°, 20 wide, with a pick on that line.
+fn slope_at_15() -> (Body, [Vec3; 1]) {
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let slope = Plane { origin: Vec3::new(15.0, 0.0, 0.0), x: Vec3::new(s, 0.0, -s), y: Vec3::new(0.0, 1.0, 0.0) };
+    let target = crate::patch_region(&slope, &Region2 { outer: rect(0.0, 0.0, 200f64.sqrt(), 20.0), holes: vec![] }).unwrap();
+    (target, [Vec3::new(15.0, 10.0, 0.0)])
 }
 
 /// #34302: notches cut into the two sides a match rebuilds between its ends are kept where they
@@ -557,6 +570,58 @@ fn a_match_still_replaces_the_moved_side_whatever_its_shape() {
     let made = match_surface(&tapered, &pick, &wide, &[Vec3::new(30.0, 10.0, 0.0)], Continuity::G1).unwrap();
     assert_eq!(made.edge_count(), 4);
     assert!((the_area(&made) - 600.0).abs() <= 1e-9 * 600.0, "tapered: {}", the_area(&made));
+    // A side that dips from corner to corner, (20, 20) to (10, 18) to (0, 20): its run ends at the
+    // moved and the kept corners, so it is the rebuilt side itself, not a notch in it, and the
+    // match is the plain plate's (the same kept side x = 0, the same target), even where the
+    // rebuilt side moves at those corners (the target x = 25 running from y = −5 to y = 25).
+    let dipped = plate(
+        Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(10.0, 18.0), Vec2::new(0.0, 20.0)]),
+        vec![],
+    );
+    assert!(side_trim_runs(&dipped, 20.0).is_empty(), "a run from corner to corner is the rebuilt side");
+    let tall = plate(rect(25.0, -5.0, 35.0, 25.0), vec![]);
+    let plain_tall = match_surface(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &tall, &picks, Continuity::G1).unwrap();
+    let made = match_surface(&dipped, &[Vec3::new(5.0, 5.0, 0.0)], &tall, &picks, Continuity::G1).unwrap();
+    assert_eq!(made.edge_count(), 4);
+    assert!((the_area(&made) - the_area(&plain_tall)).abs() <= 1e-9 * 625.0, "{} vs {}", the_area(&made), the_area(&plain_tall));
+}
+
+/// The drop that carries a notch where the match bends the surface: the issue's notched plate,
+/// its edge x = 20 matched G1 to the sheet that leaves x = 15 downwards at 45°. Every station of
+/// the match is the same up to a move along y (the kept side x = 0 and the target's edge both
+/// run along y, straight, with the same cross-section), so the rebuilt surface is that one
+/// cross-section swept along y, its sides y = 0 and y = 20 lie in those planes, and the foot of
+/// a point with y = 0 has y = 0: the notch's ends (8, 0) and (12, 0) drop onto the rebuilt side
+/// y = 0, and the notch is kept, 8 kernel edges in one loop as the notched plate had. It is the
+/// notch dropped: each notch corner of the plate is as far from the nearest corner of the matched
+/// face as from the rebuilt surface (to the drop's tolerance, a millionth of the size, under
+/// 1e-4 mm), and the face is the plain match cut along the notch's own edges dropped the same
+/// way (areas within 1e-6 relative).
+#[test]
+fn a_match_keeps_a_notch_where_it_bends_the_surface() {
+    let (target, picks) = slope_at_15();
+    let pick = [Vec3::new(2.0, 15.0, 0.0)];
+    let notched = notched_plate(false, vec![]);
+    let plain = match_surface(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &target, &picks, Continuity::G1).unwrap();
+    let made = match_surface(&notched, &pick, &target, &picks, Continuity::G1).unwrap();
+    assert_eq!(made.edge_count(), 8, "four sides, y = 0 in two pieces, the notch's three");
+    let loops = loop_points(&made, 1);
+    assert_eq!(loops.len(), 1);
+    let corners: Vec<Vec3> = loops.iter().flatten().flatten().copied().collect();
+    let patch = Patch::of(plain.record(), 0).unwrap();
+    for (x, y) in [(8.0, 0.0), (8.0, 4.0), (12.0, 4.0), (12.0, 0.0)] {
+        let p = Vec3::new(x, y, 0.0);
+        let to_surface = patch.normal_near(p).unwrap().1;
+        let to_corner = corners.iter().map(|c| c.dist(p)).fold(f64::INFINITY, f64::min);
+        assert!((to_corner - to_surface).abs() < 1e-4, "corner ({x}, {y}): {to_corner} to the face's corner, {to_surface} to the surface");
+    }
+    let runs = side_trim_edges(&notched, 20.0);
+    assert_eq!(runs.len(), 1);
+    let chain = loop_curves(notched.record(), &runs[0], "the trims along the face's sides").unwrap();
+    let cut = crate::surface_trim::trim_dropped_curves("test", &plain, &[chain], &[Vec3::new(0.0, 10.0, 0.0)], side_trim_refusal).unwrap();
+    let (got, want) = (the_area(&made), the_area(&cut));
+    println!("notch on a bent surface: {got} mm² (match then cut {want}, plain {})", the_area(&plain));
+    assert!((got - want).abs() <= 1e-6 * want, "{got} vs {want}");
 }
 
 /// A notch whose side the match moves at the notch's ends is refused with the reason, never
@@ -573,5 +638,15 @@ fn a_match_refuses_a_notch_whose_side_moves() {
     let err = match_surface(&notched_plate(false, vec![]), &pick, &target, &picks, Continuity::G1).unwrap_err().to_string();
     println!("notch on a moving side: {err}");
     assert!(err.contains("a trim along a side of the face does not fit on the matched surface"), "{err}");
+    assert!(err.contains("the rebuilt side no longer runs through its ends"), "{err}");
+    // A coplanar target whose edge is x = 12 puts the moved side through the notch's end (12, 0):
+    // that end drops onto the rebuilt face's corner, not between the corners of its side, so the
+    // notch would lie along the new moved side: refused the same way.
+    let short = plate(rect(12.0, 0.0, 22.0, 20.0), vec![]);
+    let at12 = [Vec3::new(12.0, 10.0, 0.0)];
+    let pick = [Vec3::new(5.0, 15.0, 0.0)];
+    assert!(match_surface(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &short, &at12, Continuity::G1).is_ok());
+    let err = match_surface(&notched_plate(false, vec![]), &pick, &short, &at12, Continuity::G1).unwrap_err().to_string();
+    println!("notch at the moved side: {err}");
     assert!(err.contains("the rebuilt side no longer runs through its ends"), "{err}");
 }
