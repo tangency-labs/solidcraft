@@ -156,6 +156,7 @@ pub(super) fn install(
         parameters: Parameters { kind: "pipe".into(), dimensions: [size; 3], ..Default::default() },
         hierarchy: None,
         symmetry: None,
+        frozen: Default::default(),
     };
     if let Some(current) = &mut s.forms_prototype {
         current.adopt_pipe(definition)?;
