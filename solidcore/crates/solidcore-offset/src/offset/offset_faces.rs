@@ -1235,9 +1235,6 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
             }
             continue;
         }
-        if lies_on_extension(k, s, t, tol)? {
-            return Ok(true);
-        }
         let t_domain = t.natural_uv_domain_with_nurb(k)?;
         let mut all = true;
         for &p in &points {
@@ -1249,6 +1246,13 @@ fn on_target(k: &Kernel, b: &Brep, f: FaceId, targets: &[Surface], tol: f64) -> 
         }
         if all {
             return Ok(true);
+        }
+        match lies_on_extension(k, s, t, tol) {
+            Ok(true) => return Ok(true),
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                return Err(e);
+            }
+            Ok(false) | Err(_) => {}
         }
     }
     Ok(false)
