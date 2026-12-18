@@ -5335,9 +5335,12 @@ fn run_shell_offset(
         let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
         let was_clipped = clipped.is_some();
         let (mut source, open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
+        let sharpened = super::cancel::privately(kernel, |kernel| {
+            crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)
+        })?;
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
         let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
-        (was_clipped || seams || triangles).then_some((source, open, triangles))
+        (was_clipped || sharpened || seams || triangles).then_some((source, open, triangles))
     } else {
         None
     };

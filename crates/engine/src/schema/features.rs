@@ -129,7 +129,8 @@ pub struct ExtrudeParams {
     #[serde(default, deserialize_with = "present")]
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
-    /// Which of the sketch's profiles to extrude. Default: all of them.
+    /// Which of the sketch's profiles to extrude. Default: every drawn profile, a loop inside
+    /// another its hole, worked out again from the sketch on every rebuild.
     /// Must be omitted when `face` is given. With `thin`, the wall follows their outline (not
     /// with `curves`).
     #[serde(default, deserialize_with = "present")]
@@ -316,10 +317,13 @@ pub struct ExtrudeParams {
 pub struct RevolveParams {
     /// The axis to turn about.
     pub axis: RevolveAxis,
-    /// How far to turn: its size is more than 0 and at most 360 degrees, and a negative angle
-    /// turns the other way. With `angle2`, the angle on the first side, the two adding up to the
-    /// turn; with `direction: symmetric`, the whole turn, split either side. Default: 360 deg.
-    /// Not used when `to` is given, though it must still evaluate.
+    /// How far to turn: its size is more than 0 and at most 360 degrees. A positive angle turns
+    /// the profile out of the sketch plane towards the side the sketch's normal points (with
+    /// `face`, the face's outward normal), whichever way the axis points and whichever side of
+    /// the axis the profile lies on; a negative angle turns it the other way. This is not the
+    /// right-hand rule about the axis. With `angle2`, the angle on the first side, the two adding
+    /// up to the turn; with `direction: symmetric`, the whole turn, split either side. Default:
+    /// 360 deg. Not used when `to` is given, though it must still evaluate.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
     /// Two Sides: the angle on the other side, turned back from the profile. With `angle`, it
@@ -361,8 +365,9 @@ pub struct RevolveParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
-    /// Which of the sketch's profiles to revolve. Default: all of them. Ignored when `face` is
-    /// given.
+    /// Which of the sketch's profiles to revolve. Default: every drawn profile, a loop inside
+    /// another its hole, worked out again from the sketch on every rebuild. Ignored when `face`
+    /// is given.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,
@@ -768,7 +773,8 @@ pub struct SweepParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "IdOrName")]
     pub sketch: Option<IdOrName>,
-    /// Which of the sketch's profiles to sweep. Default: all of them.
+    /// Which of the sketch's profiles to sweep. Default: every drawn profile, a loop inside
+    /// another its hole, worked out again from the sketch on every rebuild.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ProfilesParam")]
     pub profiles: Option<ProfilesParam>,

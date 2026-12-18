@@ -416,6 +416,7 @@ construct.point.vertex .point<GeoRef>.plane<Plane>.origin<PointExpr3>.z LengthEx
 construct.point.vertex .point<GeoRef>.plane<Plane>.origin<PointExpr3>[] LengthExpr
 construct.point.vertex .point<GeoRef>.point Point3
 construct.point.vertex .point<GeoRef>.vertex Point3
+doc.open .svg_placement<SvgPlacement>.at Point2
 drawing.dimension.add .line_through_mm Point2
 drawing.dimension.add .text_to_mm Point2
 drawing.dimension.edit .set<DimensionSet>.line_through_mm Point2
@@ -511,6 +512,17 @@ frame.gusset .offset LengthExpr
 frame.gusset .relief LengthExpr
 frame.gusset .supports[]<FacePick>.face Point3
 frame.gusset .thickness LengthExpr
+frame.joint_plate .cutback LengthExpr
+frame.joint_plate .edge_distance LengthExpr
+frame.joint_plate .end_clearance LengthExpr
+frame.joint_plate .gauge LengthExpr
+frame.joint_plate .hole_diameter LengthExpr
+frame.joint_plate .joints[]<JointPick>.face<FacePick>.face Point3
+frame.joint_plate .joints[]<JointPick>.members[]<MemberPick>.reach LengthExpr
+frame.joint_plate .pitch LengthExpr
+frame.joint_plate .reach LengthExpr
+frame.joint_plate .setback LengthExpr
+frame.joint_plate .thickness LengthExpr
 frame.member .gap LengthExpr
 frame.member .pairs<MemberPairs>[]<MemberPairParam>.a<GeoRef>.edge Point3
 frame.member .pairs<MemberPairs>[]<MemberPairParam>.a<GeoRef>.face Point3
