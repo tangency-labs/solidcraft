@@ -515,19 +515,20 @@ pub(super) fn project(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::ui_kit::checkbox(ui, &label, &mut app.forms_prototype.controls.projection_controls);
     let mut action = None;
     ui.horizontal(|ui| {
-        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.flatten"), crate::ui_kit::Button::Normal);
-        crate::scenario::publish_handle("forms_flatten", r.rect.center());
-        if r.clicked() {
-            action = Some("flatten");
-        }
-        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.straighten"), crate::ui_kit::Button::Normal);
-        crate::scenario::publish_handle("forms_straighten", r.rect.center());
-        if r.clicked() {
-            action = Some("straighten");
+        for (label, handle, mode) in [
+            (tr!(app, "forms.prototype.flatten"), "forms_flatten", tool_panel::Mode::Flatten),
+            (tr!(app, "forms.prototype.straighten"), "forms_straighten", tool_panel::Mode::Straighten),
+            (tr!(app, "forms.smooth.smooth"), "forms_smooth", tool_panel::Mode::Smooth),
+        ] {
+            let r = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal);
+            crate::scenario::publish_handle(handle, r.rect.center());
+            if r.clicked() {
+                action = Some(mode);
+            }
         }
     });
-    if let Some(tool) = action {
-        tool_panel::start(app, if tool == "flatten" { tool_panel::Mode::Flatten } else { tool_panel::Mode::Straighten });
+    if let Some(mode) = action {
+        tool_panel::start(app, mode);
     }
 }
 pub(super) fn projection_settings(app: &SolveApp) -> (usize, bool) {
