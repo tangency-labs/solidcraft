@@ -420,7 +420,9 @@ cut do (#11658), and a later feature that picked what was split gets every piece
 
 Sheets on one rule whose surfaces share an edge are one sheet with a rip on that edge. They stay
 separate bodies, and a flange on each meets the other at an ordinary corner across the rip, so no
-corner needs a path of its own (step 35).
+corner needs a path of its own (step 35). Sheets of different gauges are different masters. There
+is no rip between them, because a rip is a cut through one sheet's material, so no corner is
+closed across them.
 
 ### The feature
 
@@ -715,7 +717,7 @@ family's own panel building.
     rip, the sheets stay two bodies, and a flange on each meets the other at an ordinary corner
     across that rip, with its lap, whichever features made them. This replaces the cross-body
     corner path in #27890: no combined sheet, no side list, no outline written back from a build.
-    Sheets of different rules stay separate here. Needs 22 and 33.
+    Sheets of different gauges are different masters, with no rip between them. Needs 22 and 33.
 
 Each step leaves every sheet that builds today building the same, except where the step says
 otherwise and tests it.
