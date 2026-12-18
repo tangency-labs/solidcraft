@@ -3789,7 +3789,7 @@ fn blend_impl_in(
             // concave (a low step's top edge): the round keeps that edge, or rolled past it is
             // trimmed at its crease with the floor's plane, as a round wider than its wall is
             // asked to ([`EdgeOverflow`]: a lone round's choice, rounds of several roll past)
-            if kind == Blend::Round && in_turn == InTurn::No {
+            if kind == Blend::Round && in_turn == InTurn::No && !any_swept(turn, edge_turns) {
                 let keep_edges =
                     edges.len() == 1 && options.edge_overflow == EdgeOverflow::KeepEdges;
                 match crate::attempts::run_opt("ops.blend.past_narrow_side", || {
