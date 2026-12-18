@@ -1895,8 +1895,8 @@ fn both_edges_of_a_strip_blended_wider_than_it_swallow_it() {
 }
 
 /// Both vertical edges of a box's 15 wide end rounded 10 (SolidCraft #4782, the rig's
-/// `4782-fillet-two-end-verticals-past-a-full-round`): their bands into the end overlap (10 + 10
-/// > 15), but the faces beyond it, the box's sides, are parallel, so no corner lies past the end
+/// `4782-fillet-two-end-verticals-past-a-full-round`): their bands into the end overlap (twice
+/// 10 is more than 15), but the faces beyond it, the box's sides, are parallel, so no corner lies past the end
 /// for a ball to roll onto and nothing is swallowed. Past the full round (7.5, half the width)
 /// the rounds are the executives' to refuse, as on main, naming the full round's radius, which
 /// builds.
