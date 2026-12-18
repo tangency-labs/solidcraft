@@ -1587,11 +1587,12 @@ impl Band {
     /// refusal (#34666).
     fn extra_stations(
         &self,
+        k: &Kernel,
         cache: &BandCutCache,
         faces: &ThroughFaces,
         include_planes: bool,
         tol: f64,
-    ) -> Vec<f64> {
+    ) -> Result<Vec<f64>> {
         let [sa, sb] = self.span;
         let mut out = Vec::new();
         let mut push_clamped = |s: f64| {
@@ -1622,6 +1623,7 @@ impl Band {
             SectionShape::Chord => (self.rails[0] + self.rails[1]) * 0.5,
         };
         for f in &cache.faces {
+            k.check_cancelled(OP)?;
             if !faces.decides(f.id) {
                 continue;
             }
@@ -1685,7 +1687,7 @@ impl Band {
                 }
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -1735,6 +1737,7 @@ fn curved_edge_extra_stations(
     let t_eps = 1.0e-9 * span_t.max(1.0);
     let mut out = Vec::new();
     for f in &cache.faces {
+        k.check_cancelled(OP)?;
         if !faces.decides(f.id) {
             continue;
         }
@@ -2833,7 +2836,7 @@ pub(crate) fn band_breaks_through_the_part_cached(
             faces.fills.clear();
             if sb > sa {
                 let t_eps = 1.0e-9 * (ivl.max() - ivl.min()).max(1.0);
-                for s in b.extra_stations(cache, &faces, true, tol) {
+                for s in b.extra_stations(k, cache, &faces, true, tol)? {
                     let t = s_to_t(s);
                     if !stations.iter().any(|&u| (u - t).abs() <= t_eps) {
                         stations.push(t);
