@@ -5977,17 +5977,26 @@ mod tests {
         run(s, "surface.stitch", json!({"bodies": ["WallA", "WallB"], "allow_open": true}));
     }
 
-    /// Extend a cylinder strip: naturally 5 along its axis (10 · π/2 · 25, one face, still a
-    /// cylinder), up to the plane z = 30 (10 · π/2 · 30), and by tangent and curvature run-offs
-    /// along a straight edge, 20 long: each SMLib's G1 or G2 extension of the surface, so the
-    /// strip stays one face. The distance is measured across the surface (the run-off's section
-    /// is 5 long, whatever its curvature) and the strip is its section swept 20 along z, so each
-    /// run-off adds 5 × 20: 10 · π/2 · 20 + 100 = 414.159265, exact to 1e-6. Areas are SMLib's,
-    /// integrated on the exact surfaces. Undo, redo and reopening; the default saves nothing new.
     /// #32920: a sheet lofted through four splines, its last section's edge extended in
     /// Curvature mode. 10 mm and 22 mm were refused as not exact ("past a pole of its surface")
     /// where 12 mm to 20 mm built: the kernel's bound on the extension's rounding grew with
     /// every row of the net, past a millionth of those distances.
+    ///
+    /// Since #32916 the distance is met all along the edge, not only at its middle, where the
+    /// sheet's rows across the edge differ, as here. Up to 12 mm Curvature builds so: every
+    /// point of the new edge lies d from the old one across the surface, checked straight (the
+    /// chord is no longer than the path across the surface, and short of it by about
+    /// `(kappa d)^2 / 24`, the continuation bending by `kappa` up to about 0.024/mm: under 0.4 %
+    /// at 12). At 22 and 30 mm the geodesics across the seam with the continuation don't settle
+    /// (#32916's stated limit), so the extension is the middle one, as before, and says so.
+    ///
+    /// The areas, derived: in coordinates along the old edge and across the surface from it
+    /// (distance `t`), the new strip's area is `∫₀ᵈ L(t) dt`, with `L(t)` the length of the
+    /// curve at distance `t`, which is the new edge of the extension by `t`. Simpson's rule
+    /// gives `d/6 (L(0) + 4 L(d/2) + L(d))`, exact for a cubic `L`; the measured lengths of the
+    /// old edge and of the far edges of the extensions by `d/2` and `d` give the strip to
+    /// within 2e-4 of it. Main's middle extension, 14502.493509956439 at 12 mm, is not that
+    /// strip: its far edge lies up to 18.6 mm from the old one, and it is 305 mm² more.
     #[test]
     fn extend_a_lofted_sheet_s_edge_in_curvature_mode_at_any_distance() {
         let lofted = || {
@@ -6003,27 +6012,84 @@ mod tests {
             run(&mut s, "surface.loft", json!({"sections": sections, "name": "Loft", "body_name": "Sheet"}));
             s
         };
+        let extended = |edge: [f64; 3], d: f64| {
+            let mut s = lofted();
+            let reply = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [edge], "distance": d, "mode": "curvature"}));
+            (s, reply["warning"].as_str().map(str::to_owned))
+        };
         let mut last = area(&lofted(), "Sheet");
         for d in [5, 10, 12, 22, 30] {
-            let mut s = lofted();
-            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[30, 120, 10]], "distance": d, "mode": "curvature"}));
+            let (s, said) = extended([30.0, 120.0, 10.0], f64::from(d));
             let got = area(&s, "Sheet");
             assert!(got > last + 100.0, "{d} mm: {got} after {last}");
+            assert_eq!(said.is_some_and(|w| w.contains("at its middle only")), d > 12, "{d} mm");
             last = got;
         }
-        // 12 mm builds as it did
-        let mut s = lofted();
-        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[30, 120, 10]], "distance": 12, "mode": "curvature"}));
-        assert!((area(&s, "Sheet") - 14502.493509956439).abs() < 1e-6, "{}", area(&s, "Sheet"));
-        // The issue's other refused rows, by their areas: the side edge x = 100 at 30 mm, and
-        // the last section's edge at 1 mm.
-        for (edge, d, want) in [([100.0, 60.0, 0.5], 30, 17105.511247615), ([30.0, 120.0, 10.0], 1, 12896.927483116)] {
-            let mut s = lofted();
-            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [edge], "distance": d, "mode": "curvature"}));
-            assert!((area(&s, "Sheet") - want).abs() < 1e-6, "{edge:?} at {d} mm: {}", area(&s, "Sheet"));
+        // the old edge y = 120, its ends and length
+        let base = lofted();
+        let a0 = area(&base, "Sheet");
+        let st0 = base.world_state().unwrap();
+        let old = &st0.body("Sheet").unwrap().body;
+        let q0 = solidcraft_kernel::query::Query::of(old);
+        let sag = 1e-6;
+        let to = |a: [f64; 3], b: [f64; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+        let points = |q: &solidcraft_kernel::query::Query<'_>, e: usize| -> Vec<[f64; 3]> {
+            q.edge_points(e, 1e-4).unwrap_or_default().into_iter().map(|(_, p)| [p.x, p.y, p.z]).collect()
+        };
+        let length = |ps: &[[f64; 3]]| ps.windows(2).map(|w| to(w[0], w[1])).sum::<f64>();
+        let top = (0..old.record().edges.len()).find(|&e| points(&q0, e).iter().all(|p| (p[1] - 120.0).abs() < 1e-6)).unwrap();
+        let top_points = points(&q0, top);
+        let ends = [top_points[0], top_points[top_points.len() - 1]];
+        let l0 = length(&top_points);
+        // the far edge of the extension by t: the new edges past y = 120 + t/2, their points
+        // and length, with the extension's area; no warning
+        let far = |t: f64| {
+            let (s, said) = extended([30.0, 120.0, 10.0], t);
+            assert!(said.is_none(), "{t} mm: {said:?}");
+            let st = s.world_state().unwrap();
+            let body = &st.body("Sheet").unwrap().body;
+            let q = solidcraft_kernel::query::Query::of(body);
+            let edges: Vec<Vec<[f64; 3]>> = (0..body.record().edges.len())
+                .map(|e| points(&q, e))
+                .filter(|ps| !ps.is_empty() && ps.iter().all(|p| p[1] > 120.0 + t / 2.0))
+                .collect();
+            let len = edges.iter().map(|ps| length(ps)).sum::<f64>();
+            (area(&s, "Sheet"), edges.concat(), len)
+        };
+        // the pins: 12 mm, and the issue's 1 mm on the same edge
+        for (d, want) in [(12.0, 14197.3410881104), (1.0, 12876.066080069)] {
+            let (a, far_points, l_d) = far(d);
+            let interior: Vec<f64> = far_points
+                .iter()
+                .filter_map(|&p| {
+                    let at = q0.edge_distance(top, cad_values::Vec3::new(p[0], p[1], p[2]), sag)?;
+                    let end = to(p, ends[0]).min(to(p, ends[1]));
+                    assert!(at >= 0.98 * d, "{d} mm: {at} at {p:?}");
+                    (at < end - 1e-9).then_some(at)
+                })
+                .collect();
+            assert!(2 * interior.len() >= far_points.len(), "{d} mm: {} of {}", interior.len(), far_points.len());
+            for at in interior {
+                assert!(at <= d * (1.0 + 1e-6) + sag, "{d} mm: {at}");
+            }
+            let (_, _, l_half) = far(d / 2.0);
+            let simpson = d / 6.0 * (l0 + 4.0 * l_half + l_d);
+            assert!((a - a0 - simpson).abs() <= 2e-4 * simpson, "{d} mm: the strip {} against {simpson}", a - a0);
+            assert!((a - want).abs() < 1e-6, "{d} mm: {a}");
         }
+        // The side edge x = 100 at 30 mm: the middle extension, as before, and said
+        let (s, said) = extended([100.0, 60.0, 0.5], 30.0);
+        assert!(said.is_some_and(|w| w.contains("at its middle only")), "side edge");
+        assert!((area(&s, "Sheet") - 17105.511247615).abs() < 1e-6, "side edge at 30 mm: {}", area(&s, "Sheet"));
     }
 
+    /// Extend a cylinder strip: naturally 5 along its axis (10 · π/2 · 25, one face, still a
+    /// cylinder), up to the plane z = 30 (10 · π/2 · 30), and by tangent and curvature run-offs
+    /// along a straight edge, 20 long: each SMLib's G1 or G2 extension of the surface, so the
+    /// strip stays one face. The distance is measured across the surface (the run-off's section
+    /// is 5 long, whatever its curvature) and the strip is its section swept 20 along z, so each
+    /// run-off adds 5 × 20: 10 · π/2 · 20 + 100 = 414.159265, exact to 1e-6. Areas are SMLib's,
+    /// integrated on the exact surfaces. Undo, redo and reopening; the default saves nothing new.
     #[test]
     fn extend_a_cylinder_strip_every_way() {
         let pi = std::f64::consts::PI;
