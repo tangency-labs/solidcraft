@@ -1,0 +1,1 @@
+blend: a short edge between two mitred blends of a convex chain, swallowed by their bands, builds as the union of their prisms where it was refused
