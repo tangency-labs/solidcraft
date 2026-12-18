@@ -76,7 +76,8 @@ impl Form {
         if definition.profile.take().is_none() {
             return Err(error("select a Form Surface before detaching its guide grid"));
         }
-        self.adopt_definition(definition, true)?;
+        // The cage and its frozen points stay as they are; only the surface's rim stops being held.
+        self.adopt_definition(definition, true, false)?;
         // Undo brings back the staged operation with the attached surface.
         if let Some(attached) = self.undo.last_mut() {
             Arc::make_mut(attached).finish_operation = Some(self.finish_options.operation.clone());
