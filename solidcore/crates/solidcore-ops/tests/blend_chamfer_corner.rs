@@ -1743,10 +1743,10 @@ fn chamfers_of_a_notch_through_a_rounded_straight_rim_take_the_closed_form() {
 /// half-space ([`solidcore_ops::chamfer_sides`]'s run-out cut). After all twelve the solid is the
 /// octahedron cut by |x| + |y| <= 8, |y| + |z| <= 8 and |z| + |x| <= 8. At height z its section
 /// is the diamond |x| + |y| <= m, m = min(10 - |z|, 8), within the square |x|, |y| <= k = 8 - |z|:
-/// `128 - 4 z^2` for |z| <= 2 (the diamond's four tips, (m - k)^2 each, cut off), `2 (10 - |z|)^2
-/// - 16` for 2 <= |z| <= 6, and the square `4 k^2` for 6 <= |z| <= 8. Integrated: 2 (256 - 32/3 +
-/// 704/3 + 32/3) = 2944 / 3. Its faces are the octahedron's 8, trimmed to triangles (64 sqrt 3 in
-/// all), and the 12 cuts' rectangles (288 sqrt 2): 20.
+/// `128 - 4 z^2` for |z| <= 2 (the diamond's four tips, (m - k)^2 each, cut off),
+/// `2 (10 - |z|)^2 - 16` for 2 <= |z| <= 6, and the square `4 k^2` for 6 <= |z| <= 8.
+/// Integrated: `2 (256 - 32/3 + 704/3 + 32/3) = 2944 / 3`. Its faces are the octahedron's 8,
+/// trimmed to triangles (64 sqrt 3 in all), and the 12 cuts' rectangles (288 sqrt 2): 20.
 #[test]
 fn an_octahedron_s_edges_chamfered_one_at_a_time_cut_their_half_spaces() {
     all_fixes();
