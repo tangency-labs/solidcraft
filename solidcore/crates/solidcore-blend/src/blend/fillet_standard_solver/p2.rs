@@ -2699,6 +2699,55 @@ impl FilletSolverOps for ConstantDistanceFs {
 
 // ---- surface generators -------------------------------------------------------------------------
 
+/// A constant-radius round that closes to a point has short cross tangents.
+/// Even a skin that stays within the positional tolerance can turn a tangent
+/// appreciably between sections. At either rail the circle's tangent is
+/// (r0 x r1) x r, where r0 and r1 are the radii from the centre to the rails.
+/// Compare the normals made with the *same* longitudinal tangent, so that
+/// only the interpolation across the sections is measured.
+fn rail_normal_turn(
+    skin: &BSplineSurface,
+    centre: &BSplineCurve,
+    rails: [&BSplineCurve; 2],
+    t: f64,
+    tolerance: f64,
+) -> Result<f64> {
+    const OP: &str = "blend::fillet_standard_solver::p2::rail_normal_turn";
+    let [a, b] = rails;
+    let (p, q) = (a.evaluate_point(t)?, b.evaluate_point(t)?);
+    let c = centre.evaluate_point(t)?;
+    let (r, s) = (p - c, q - c);
+    // A point or a section joining unequal radii has no such circle.
+    if p.distance(q) < tolerance || (r.length() - s.length()).abs() > tolerance {
+        return Ok(0.);
+    }
+    let plane = r.unitize()?.cross(s.unitize()?).unitize()?;
+    let domain = skin.natural_uv_domain();
+    let mut worst: f64 = 0.;
+    for (v, radius) in [(domain.min().y, r), (domain.max().y, s)] {
+        let d = skin.evaluate(Point2::new(t, v), 1, 1, EvaluateFlags::default())?;
+        let du = d
+            .get(1)
+            .and_then(|row| row.first())
+            .ok_or_else(|| defect(OP, FIRST_PARTIALS))?;
+        let dv = d
+            .first()
+            .and_then(|row| row.get(1))
+            .ok_or_else(|| defect(OP, FIRST_PARTIALS))?;
+        let normal = du.cross(*dv);
+        let expected = du.cross(plane.cross(radius));
+        let turn = normal.angle_between(expected)?;
+        if !turn.is_finite() {
+            return Err(SolidError::blend(
+                OP,
+                BlendFailure::SkinMeasureNotFinite { s: t },
+            ));
+        }
+        worst = worst.max(turn);
+    }
+    Ok(worst)
+}
+
 impl CircularCrossSectionFsg {
     /// `SmCircularCrossSectionFSG::CreateSurface(rFilletSolver, pCenterLine,
     /// pRail1Curve, pRail2Curve, crFilletPoints, pSurf1, pUV1, pSurf2, pUV2,
@@ -2708,10 +2757,105 @@ impl CircularCrossSectionFsg {
     /// constant-distance solver's sections are the balls' touch circles
     /// ([`CircularCrossSectionFsg::create_surface_from_curves_of_balls`]; WR-685).
     ///
+    /// On a constant round ending at a point, sample the normal turn at both
+    /// rails between sections and refine the fit if it exceeds the angular
+    /// tolerance. This samples the fit, it does not prove a global bound.
+    ///
     /// # Errors
     ///
     /// Those of [`CircularCrossSectionFsg::create_surface_from_curves`].
+    /// [`BlendFailure::SkinNormalPastStationCap`] if the normal still misses after refinement.
     pub fn create_surface(
+        &self,
+        k: &Kernel,
+        approx_tol_3d: f64,
+        solver_type: FilletSolverType,
+        center_line: &mut BSplineCurve,
+        rail1: &mut BSplineCurve,
+        rail2: &mut BSplineCurve,
+    ) -> Result<BSplineSurface> {
+        use crate::blend::fillet_intersector::{SKIN_ROUNDS, SKIN_SHARES};
+        use crate::geom::tol::ANG_TOL_RAD;
+        const OP: &str =
+            "blend::fillet_standard_solver::p2::CircularCrossSectionFsg::create_surface";
+        let fit = |centre: &mut BSplineCurve, left: &mut BSplineCurve, right: &mut BSplineCurve| {
+            self.fit_sections(k, approx_tol_3d, solver_type, centre, left, right)
+        };
+        let mut skin = fit(center_line, rail1, rail2)?;
+        if solver_type != FilletSolverType::ConstRadius
+            || self.approximate_arcs
+            || self.mirror
+            || self.complement
+        {
+            return Ok(skin);
+        }
+        let span = rail1.natural_interval();
+        let width =
+            |t| -> Result<f64> { Ok(rail1.evaluate_point(t)?.distance(rail2.evaluate_point(t)?)) };
+        if width(span.min())? >= approx_tol_3d && width(span.max())? >= approx_tol_3d {
+            return Ok(skin);
+        }
+
+        // The interior column is interpolated through all sections. Adding
+        // a station can move its worst turn into a neighbouring span. Refine
+        // the whole fit together, retaining both rail curves by knot insertion.
+        let mut rounds = 0;
+        loop {
+            let knots = rail1.knots(None)?.0;
+            let mut splits = Vec::new();
+            let mut worst: f64 = 0.;
+            for pair in knots.windows(2) {
+                k.check_cancelled(OP)?;
+                let [a, b] = *pair else {
+                    return Err(defect(OP, "a span has two knots"));
+                };
+                let mid = f64::midpoint(a, b);
+                // A second point section cannot supply a tangent.
+                if rail1
+                    .evaluate_point(mid)?
+                    .distance(rail2.evaluate_point(mid)?)
+                    < approx_tol_3d
+                {
+                    continue;
+                }
+                splits.push(mid);
+                for share in SKIN_SHARES {
+                    if share > 0. && share < 1. {
+                        let t = a + (b - a) * share;
+                        worst = worst.max(rail_normal_turn(
+                            &skin,
+                            center_line,
+                            [rail1, rail2],
+                            t,
+                            approx_tol_3d,
+                        )?);
+                    }
+                }
+            }
+            if worst < ANG_TOL_RAD {
+                return Ok(skin);
+            }
+            if rounds == SKIN_ROUNDS {
+                return Err(SolidError::blend(
+                    OP,
+                    BlendFailure::SkinNormalPastStationCap {
+                        asked: ANG_TOL_RAD,
+                        reached: worst,
+                        stations: knots.len(),
+                        rounds,
+                    },
+                ));
+            }
+            for t in splits {
+                rail1.insert_one_knot(t, 1)?;
+                rail2.insert_one_knot(t, 1)?;
+            }
+            skin = fit(center_line, rail1, rail2)?;
+            rounds += 1;
+        }
+    }
+
+    fn fit_sections(
         &self,
         k: &Kernel,
         approx_tol_3d: f64,
@@ -2749,6 +2893,7 @@ impl CircularCrossSectionFsg {
         *center_line = b;
         r
     }
+
     /// Refines a circular skin at a collapsed end until its full fitting domain
     /// meets the radius tolerance about the traced centre line. Knot insertion
     /// leaves the input rails' geometry unchanged. A trial is installed only
