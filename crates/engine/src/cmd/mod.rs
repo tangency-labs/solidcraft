@@ -328,7 +328,7 @@ mod open_kept_tests;
 pub(crate) mod open_saved_model;
 #[cfg(test)]
 mod open_saved_model_pass_tests;
-mod parts;
+pub(crate) mod parts;
 mod plugin;
 #[cfg(test)]
 pub(crate) use plugin::shared_corners as plugin_shared_corners;
@@ -340,6 +340,7 @@ mod pulleys;
 mod pulleys_tests;
 pub(crate) mod scan_align;
 mod script;
+mod search;
 mod section;
 mod selection;
 pub mod settings;
@@ -1000,6 +1001,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(metadata::COMMANDS.iter());
     v.extend(inspect::COMMANDS.iter());
     v.extend(model_select::COMMANDS.iter());
+    v.extend(search::COMMANDS.iter());
     v.extend(hole_callout::COMMANDS.iter());
     v.extend(compare::COMMANDS.iter());
     v.extend(compare_picture::COMMANDS.iter());

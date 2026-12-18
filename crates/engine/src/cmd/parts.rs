@@ -1981,6 +1981,77 @@ fn build_shape(s: &mut Session, family: &str, sh: &Shape, mode: ThreadMode, body
     Ok(())
 }
 
+/// Compact catalog summary of one standard part family, shared with global search (`crate::search`).
+pub(crate) struct PartFamilySummary {
+    pub id: &'static str,
+    pub name: &'static str,
+    pub standard: &'static str,
+    pub system: &'static str,
+    pub aliases: &'static str,
+    pub sizes: Vec<String>,
+    pub has_length: bool,
+}
+
+/// Every built-in standard part family with its sizes and common shorthand keywords.
+pub(crate) fn catalog_families() -> Vec<PartFamilySummary> {
+    let unified = unified_threads();
+    FAMILIES
+        .iter()
+        .map(|&(id, name, standard)| {
+            let sizes: Vec<String> = match id {
+                "socket_head_cap_screw" => SHCS.iter().map(|r| r.0.to_string()).collect(),
+                "button_head_cap_screw" => BHCS.iter().map(|r| r.0.to_string()).collect(),
+                "countersunk_socket_screw" => CSK.iter().map(|r| r.0.to_string()).collect(),
+                "hex_bolt" => HEX_BOLT.iter().map(|r| r.0.to_string()).collect(),
+                "hex_nut" => HEX_NUT.iter().map(|r| r.0.to_string()).collect(),
+                "washer" => WASHER.iter().map(|r| r.0.to_string()).collect(),
+                "set_screw" => SET_SCREW.iter().map(|r| r.0.to_string()).collect(),
+                "dowel_pin" => DOWEL.iter().map(|d| format!("{}", d.0)).collect(),
+                "bearing" => BEARINGS.iter().map(|r| r.0.to_string()).collect(),
+                "hex_bolt_gost" => GOST_HEX.iter().filter(|r| r.2.is_some()).map(|r| r.0.to_string()).collect(),
+                "socket_head_cap_screw_gost" => GOST_SHCS.iter().map(|r| r.0.to_string()).collect(),
+                "set_screw_gost" => GOST_SET_SCREW.iter().map(|r| r.0.to_string()).collect(),
+                "hex_nut_gost" => GOST_HEX.iter().map(|r| r.0.to_string()).collect(),
+                "hex_nut_thin_gost" => GOST_THIN_NUT.iter().map(|r| r.0.to_string()).collect(),
+                "washer_gost" => GOST_WASHER.iter().map(|r| r.0.to_string()).collect(),
+                "washer_large_gost" => GOST_LARGE_WASHER.iter().map(|r| r.0.to_string()).collect(),
+                "dowel_pin_gost" => GOST_PIN.iter().map(|d| format!("{}", d.0)).collect(),
+                "hex_cap_screw_inch" => INCH_HEX_CAP.iter().flat_map(|r| unified_sizes(&unified, r.0).map(|t| t.0.clone())).collect(),
+                "hex_nut_inch" => INCH_HEX_NUT.iter().flat_map(|r| unified_sizes(&unified, r.0).map(|t| t.0.clone())).collect(),
+                "washer_sae" => WASHER_SAE.iter().map(|r| r.0.to_string()).collect(),
+                "washer_uss" => WASHER_USS.iter().map(|r| r.0.to_string()).collect(),
+                "washer_narrow" => NARROW_WASHER.iter().map(|r| r.0.to_string()).collect(),
+                "spring_washer" => SPRING_WASHER.iter().map(|r| r.0.to_string()).collect(),
+                "set_screw_cone" => SET_SCREW_CONE.iter().map(|r| r.0.to_string()).collect(),
+                "set_screw_dog" => SET_SCREW_DOG.iter().map(|r| r.0.to_string()).collect(),
+                "shoulder_screw" => SHOULDER.iter().map(|r| format!("{}", r.shoulder)).collect(),
+                _ => Vec::new(),
+            };
+            let aliases = match id {
+                "socket_head_cap_screw" | "socket_head_cap_screw_gost" => "shcs socket cap screw bolt fastener allen",
+                "button_head_cap_screw" => "bhcs button head screw fastener allen",
+                "countersunk_socket_screw" => "csk fhcs flat head countersunk screw fastener",
+                "hex_bolt" | "hex_bolt_gost" | "hex_cap_screw_inch" => "bolt hex screw fastener",
+                "hex_nut" | "hex_nut_gost" | "hex_nut_thin_gost" | "hex_nut_inch" => "nut hex fastener",
+                "washer" | "washer_narrow" | "spring_washer" | "washer_gost" | "washer_large_gost" | "washer_sae" | "washer_uss" => {
+                    "washer plain flat fastener"
+                }
+                "set_screw" | "set_screw_cone" | "set_screw_dog" | "set_screw_gost" => "grub set screw fastener",
+                "dowel_pin" | "dowel_pin_gost" => "dowel pin parallel fastener",
+                "bearing" => "bearing ball deep groove roller",
+                _ => "fastener part",
+            };
+            let has_length = family_lengths(id).is_some();
+            PartFamilySummary { id, name, standard, system: if is_inch(id) { "inch" } else { "metric" }, aliases, sizes, has_length }
+        })
+        .collect()
+}
+
+/// Whether `family` admits `size` and `length` (mm) under [`parts.insert`](shape)'s rules.
+pub(crate) fn is_valid_size_length(family: &str, size: &str, length: f64) -> bool {
+    length.is_finite() && length > 0.0 && length <= 2000.0 && shape(family, size, Some(length)).is_ok()
+}
+
 /// A family's standard lengths (mm), for the families that have one.
 fn family_lengths(id: &str) -> Option<Vec<f64>> {
     match id {
