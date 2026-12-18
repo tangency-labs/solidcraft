@@ -13,13 +13,13 @@
     clippy::float_arithmetic
 )]
 
-use solidcore_ops::Error;
 use solidcore_ops::body::{make_cylinder, make_sphere, make_torus};
 use solidcore_ops::surface_cvs::{
-    EdgeKind, EditLimits, FaceRebuild, Net, Picks, control_net, edit_faces, move_cvs, move_net,
-    rebuild,
+    control_net, edit_faces, move_cvs, move_net, rebuild, EdgeKind, EditLimits, FaceRebuild, Net,
+    Picks,
 };
-use solidcore_ops::sweep::{Curve, DraftCorner, extrude};
+use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+use solidcore_ops::Error;
 use solidcore_record::brep::{Brep, Loop, Surface};
 
 fn sphere() -> Brep {

@@ -76,7 +76,7 @@ use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::nurbs::crv_deviation::norm_up;
 use crate::nurbs::knots::MAX_DEGREE;
-use crate::nurbs::math::{CPoint, NOW, NOZ, gamma};
+use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::{Direction, Surface};
 use crate::nurbs::srf_tool::p1::{decompose_to_bez, insert_knots};
 use crate::nurbs::srf_tool::p2::elevate_degree;
@@ -656,10 +656,10 @@ fn cut(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::Vec3;
     use crate::math::det;
+    use crate::math::Vec3;
     use crate::nurbs::geom::Rectangle;
-    use crate::nurbs::knots::{Side, clamped_uniform};
+    use crate::nurbs::knots::{clamped_uniform, Side};
 
     /// A bicubic on a 5 x 4 net over [0, 1]², a gentle hill.
     fn hill() -> Surface {
@@ -926,9 +926,9 @@ mod tests {
     /// solidcraft#34063: a rational surface whose weights are all one number is its unweighted
     /// net, `Σ N N 2 P / Σ N N 2 = Σ N N P`: the bound is the rounding it counts, nothing more.
     /// The hill's moved homogeneous net is at most 2 · 9 = 18 a coordinate (weights 2), so the
-    /// cutting's error (γ_36 · 2 · 18 = 1.4e-13 a coordinate, `I = 2` insertions) and the move's
-    /// (γ_1 of at most 18) carried through the product with the weights (twice that again)
-    /// and its own rounding (`product_rounding` of degrees (6, 6), γ_80 of about 18 · 2) come to
+    /// cutting's error (`γ_36 · 2 · 18` = 1.4e-13 a coordinate, `I = 2` insertions) and the move's
+    /// (`γ_1` of at most 18) carried through the product with the weights (twice that again)
+    /// and its own rounding (`product_rounding` of degrees (6, 6), `γ_80` of about 18 · 2) come to
     /// about 2e-12 over the least weight 2: below 1e-11.
     #[test]
     fn a_rational_surface_of_equal_weights_is_no_distance_from_its_net() {
