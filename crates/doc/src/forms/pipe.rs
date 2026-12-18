@@ -48,6 +48,15 @@ impl Pipe {
     }
 }
 impl PipeSource {
+    /// Whether both name the same path, wherever the picks of its edges are.
+    pub fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Edges { body: a, edges: m }, Self::Edges { body: b, edges: n }) => {
+                a == b && m.iter().map(|e| &e.name).eq(n.iter().map(|e| &e.name))
+            }
+            _ => self == other,
+        }
+    }
     pub fn transform_picks(&mut self, matrix: &crate::Mat) {
         if let Self::Edges { edges, .. } = self {
             for edge in edges {

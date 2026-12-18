@@ -1,1 +1,0 @@
-exchange: an edge whose knot lies within Test #15's pole tolerance of a surface C0 knot line is not split there, so the import builds instead of refusing 'Bad Repeated CPts' (#29195)
