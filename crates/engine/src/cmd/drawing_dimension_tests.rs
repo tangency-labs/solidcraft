@@ -1901,7 +1901,10 @@ fn an_outline_on_the_sheet_reads_its_cylinder_and_side() {
     assert_eq!(left.sides(&right), Some([Far, Far]));
     assert_eq!(right.sides(&left), Some([Far, Far]));
     assert_eq!(left.sides(&boss), Some([Far, Near]));
-    assert_eq!(left.sides(&left), None, "one cylinder's axis is one line with itself");
+    // On one axis the sides are named by the way across it (as two walls of a bore are), so an outline
+    // with itself is near one way and far the other: one line, no distance apart.
+    let [a, b] = left.sides(&left).expect("an outline with itself names its sides");
+    assert_ne!(a, b, "one silhouette with itself");
 
     let at = Vec2::new(160.0, 143.0);
     for (body, face, path, at) in [
