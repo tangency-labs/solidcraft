@@ -1272,6 +1272,34 @@ fn the_3d_line_tool_snaps_to_an_axis_through_its_last_point_and_holds_the_segmen
     assert!(state.sketch(sketch).unwrap().sketch.wire_constraints.is_empty());
 }
 
+/// Starting 3D Line again in the middle of a chain keeps the chain, and with it the axis its
+/// last segment snapped to: finishing the chain still holds that segment along the axis. Two
+/// segments along one axis are held by the one constraint call.
+#[test]
+fn a_restarted_3d_line_tool_keeps_the_axis_snaps_of_its_chain() {
+    use solidcraft_engine::sketch::Axis;
+    let (mut h, sketch) = line3d_in_an_empty_sketch(json!("XY"));
+    let pos = off_centre(&h, -80.0, 40.0);
+    let (view, _) = click_at(&mut h, pos);
+    let (o, d) = view.ray(pos);
+    let first = o + d * (-o.z / d.z);
+    let (second, click) = beside_axis(&h, first, Vec3::X, 4.0);
+    let _ = click_at(&mut h, click);
+    h.app.start("sketch.line3d");
+    h.frames(2);
+    // On along X past the second point, then finish.
+    let (_, click) = beside_axis(&h, second, Vec3::X, 4.0);
+    let _ = click_at(&mut h, click);
+    h.step(&json!({"key": "Escape"})).unwrap();
+
+    let ids: Vec<String> = {
+        let state = crate::open_meshing::session_world(&h.app.session);
+        state.sketch(sketch).unwrap().sketch.wires.iter().map(|w| w.id.clone()).collect()
+    };
+    assert_eq!(ids.len(), 2, "{:?}", status(&h));
+    assert_eq!(held_along(&h, sketch), ids.into_iter().map(|id| (id, Axis::X)).collect::<Vec<_>>());
+}
+
 /// Two lines along the box's top, both ending at x = 20 and running on along +X. The ends are
 /// 10 mm apart, so the blend's inner control points are 10/3 mm beyond each end along +X.
 #[test]

@@ -146,7 +146,6 @@ fn plane_hint(app: &SolveApp) -> String {
 /// A tool was started: 3D Line begins parallel to the sketch plane, and says which plane that is.
 pub(crate) fn tool_started(app: &mut SolveApp) {
     PLANE.set(None);
-    ON_AXIS.with(|a| a.borrow_mut().clear());
     if app.tool.as_ref().is_some_and(|t| t.cmd == LINE3D) && active(app) {
         let hint = plane_hint(app);
         app.set_tool_hint(hint);
@@ -356,7 +355,10 @@ fn sketch_axes(app: &SolveApp) -> Vec<(&'static str, Vec3)> {
     let frame = app.session.active_component_frame();
     [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)]
         .into_iter()
-        .filter_map(|(label, axis)| solidcraft_engine::doc::apply_vector(&frame, axis).normalized().map(|d| (label, d)))
+        .filter_map(|(label, axis)| {
+            let d = cad_geom::affine::directed_unit(solidcraft_engine::doc::apply_vector(&frame, axis).into())?;
+            Some((label, Vec3::from(d)))
+        })
         .collect()
 }
 
@@ -373,14 +375,13 @@ fn axis_point(app: &SolveApp, proj: &Proj, pos: Pos2, last: Vec3) -> Option<(Vec
         return None;
     }
     let (o, d) = proj.ray(pos);
-    let d = d.normalized()?;
     sketch_axes(app)
         .into_iter()
-        .filter(|(_, axis)| axis.dot(d).abs() < AXIS_END_ON)
         .filter_map(|(label, axis)| {
-            let p = seg_ray_closest(last - axis * AXIS_SPAN, last + axis * AXIS_SPAN, o, d);
-            let gap = proj.to_screen(p)?.distance(pos);
-            (gap < AXIS_REACH && p != last).then_some((gap, p, label))
+            let p = cad_geom::vec_geom::axis_line_nearest_ray(last, axis, o, d, AXIS_END_ON, AXIS_SPAN)?;
+            let s = proj.to_screen(p)?;
+            let gap = cad_geom::dimension::screen_distance([s.x.into(), s.y.into()], [pos.x.into(), pos.y.into()]);
+            (gap < f64::from(AXIS_REACH) && p != last).then_some((gap, p, label))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
         .map(|(_, p, label)| (p, label))
@@ -441,7 +442,13 @@ fn chain() -> Vec<Vec3> {
     CHAIN.with(|c| c.borrow().1.clone())
 }
 
+/// Set the chain being drawn. A new, empty chain forgets the axis snaps of the old one
+/// ([`ON_AXIS`]): the two are kept and dropped together, so a chain kept across a restart of its
+/// tool keeps the axes its segments snapped to.
 fn set_chain(cmd: Option<&'static str>, pts: Vec<Vec3>) {
+    if pts.is_empty() {
+        ON_AXIS.with(|a| a.borrow_mut().clear());
+    }
     CHAIN.with(|c| *c.borrow_mut() = (cmd, pts));
 }
 
@@ -696,13 +703,14 @@ pub fn finish(app: &mut SolveApp) -> bool {
         let r = app.run(cmd, json!({ "points": q }));
         report(app, r);
     }
-    ON_AXIS.with(|a| a.borrow_mut().clear());
     set_chain(Some(cmd), Vec::new());
     true
 }
 
 /// Make the 3D Line tool's chain through `pts`, and hold each segment the axis snap drew along
-/// its axis (`sketch.constraint.along_axis`), in one undo step.
+/// its axis (`sketch.constraint.along_axis`), in one undo step. The segments along one axis are
+/// held by one call, so a chain adds at most three steps to merge, however long it is, and a
+/// full history never drops the step that made the line before the merge.
 fn make_line(app: &mut SolveApp, pts: &[Vec3]) {
     let (doc, mark) = (app.session.doc.clone(), crate::agent_chat::UndoMark::of(&app.session.undo));
     let q: Vec<Value> = pts.iter().map(|p| json!([p.x, p.y, p.z])).collect();
@@ -716,10 +724,17 @@ fn make_line(app: &mut SolveApp, pts: &[Vec3]) {
     let curves: Vec<&str> = made.get("curves").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
     let on_axis = ON_AXIS.with(|a| a.borrow().clone());
     let mut held = false;
-    for (i, w) in pts.windows(2).enumerate() {
-        let Some(axis) = on_axis.iter().find(|(a, b, _)| *a == w[0] && *b == w[1]).map(|(_, _, axis)| axis.to_lowercase()) else { continue };
-        let Some(line) = curves.get(i) else { continue };
-        let r = app.run("sketch.constraint.along_axis", json!({ "line": line, "axis": axis }));
+    for axis in ["X", "Y", "Z"] {
+        let lines: Vec<&str> = pts
+            .windows(2)
+            .zip(&curves)
+            .filter(|(w, _)| on_axis.iter().any(|(a, b, snapped)| *a == w[0] && *b == w[1] && *snapped == axis))
+            .map(|(_, line)| *line)
+            .collect();
+        if lines.is_empty() {
+            continue;
+        }
+        let r = app.run("sketch.constraint.along_axis", json!({ "lines": lines, "axis": axis.to_lowercase() }));
         held |= r.is_ok();
         report(app, r);
     }
