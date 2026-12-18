@@ -5630,6 +5630,10 @@ fn construction_indices(doc: &Document) -> Vec<usize> {
 /// no construction among the features after them (a feature's fingerprint reads constructions
 /// by name across the whole design, so a new one can change an earlier fingerprint). Anything
 /// else walks the whole design as before.
+///
+/// A copy of the model shares the tail; whichever evaluates or repins it first takes a copy of it
+/// (its features and keys; the states are shared), so neither walks the whole design for it.
+#[derive(Clone)]
 struct Tail {
     features: Vec<Feature>,
     rest: DesignRest,
@@ -5669,11 +5673,15 @@ impl Tail {
     /// Takes `doc`'s features in place of this tail's where they differ only by pinned body
     /// names, and `results`' fingerprints ([`Model::keep_tail_pinned`]). False when anything else
     /// differs.
-    fn repin(&mut self, doc: &Document, results: &[FeatureResult]) -> bool {
+    fn repin(&mut self, doc: &Document, results: &[FeatureResult], keep: usize) -> bool {
         if doc.features.len() != self.features.len() || results.len() != self.results.len() {
             return false;
         }
-        for (kept, f) in self.features.iter_mut().zip(&doc.features) {
+        // The first `keep` features are unchanged and their results keep their fingerprints
+        // ([`Model::pinned_prefix`]): only the rest are compared and given theirs.
+        #[cfg(test)]
+        cost_tests::count(|c| c.tail_repins += self.features.len().saturating_sub(keep));
+        for (kept, f) in self.features.iter_mut().zip(&doc.features).skip(keep) {
             if kept != f {
                 let mut pinned = kept.clone();
                 pinned.body_names.clone_from(&f.body_names);
@@ -5683,7 +5691,7 @@ impl Tail {
                 *kept = pinned;
             }
         }
-        for ((id, fp, _), r) in self.results.iter_mut().zip(results) {
+        for ((id, fp, _), r) in self.results.iter_mut().zip(results).skip(keep) {
             if *id != r.id {
                 return false;
             }
@@ -11455,8 +11463,8 @@ impl Model {
         let mut tail_features = Vec::new();
         let mut names_read = None;
         let mut named = None;
-        // A tail shared with a copy of this model is left to it: this evaluation walks the design.
-        if let Some(t) = tail.and_then(|t| Arc::try_unwrap(t).ok()) {
+        // A tail shared with a copy of this model is copied: both resume after it.
+        if let Some(t) = tail.map(|t| Arc::try_unwrap(t).unwrap_or_else(|t| (*t).clone())) {
             start = t.features.len();
             state = t.state;
             reserved = t.reserved;
@@ -13556,8 +13564,8 @@ impl Model {
     /// Keeps the tail ([`Tail`]) for `doc` after the command pinned the body names this
     /// evaluation made (#27041): the pins build nothing differently, so the tail takes the pinned
     /// features and the results' new fingerprints. Anything else changed drops it.
-    fn keep_tail_pinned(&mut self, doc: &Document) {
-        let kept = self.tail.as_mut().and_then(Arc::get_mut).is_some_and(|t| t.repin(doc, &self.results));
+    fn keep_tail_pinned(&mut self, doc: &Document, keep: usize) {
+        let kept = self.tail.as_mut().map(Arc::make_mut).is_some_and(|t| t.repin(doc, &self.results, keep));
         if !kept {
             self.tail = None;
         }

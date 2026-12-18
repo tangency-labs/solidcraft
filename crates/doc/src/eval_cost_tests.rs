@@ -114,6 +114,8 @@ pub(crate) struct Counts {
     /// Bodies whose edges a blend's pick was measured against ([`super::edge_within_reach`],
     /// [`super::edge_through`]).
     pub edge_searches: usize,
+    /// Features a repin of the kept tail compared with the pinned design ([`super::Tail::repin`]).
+    pub tail_repins: usize,
 }
 
 thread_local! {
@@ -171,6 +173,7 @@ thread_local! {
             literal_reads: 0,
             refingerprint_values: 0,
             edge_searches: 0,
+            tail_repins: 0,
         })
     };
 }
@@ -395,6 +398,7 @@ pub(crate) fn add(delta: Counts) {
         literal_reads,
         refingerprint_values,
         edge_searches,
+        tail_repins,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -449,6 +453,7 @@ pub(crate) fn add(delta: Counts) {
         c.literal_reads += literal_reads;
         c.refingerprint_values += refingerprint_values;
         c.edge_searches += edge_searches;
+        c.tail_repins += tail_repins;
     });
 }
 
@@ -19524,6 +19529,43 @@ fn a_box_added_after_one_whose_name_was_pinned_walks_that_box_alone() {
     }
     model.evaluate(&doc);
     assert_eq!(model.last_walked, 0, "the pinned design is the one evaluated: nothing is walked");
+}
+
+/// #27041: pinning the newest box's name, as every command does, repins the kept tail from the
+/// first renamed feature on: the boxes before it are proven unchanged ([`Model::pinned_prefix`]),
+/// so they are not compared again. Before, each pin compared every feature of the design, which
+/// over a script of appended boxes is quadratic. A preview copy of the model, which shares the
+/// tail, still resumes after it and walks the new box alone.
+#[test]
+fn pinning_the_newest_box_repins_the_tail_from_that_box_on() {
+    let mut doc = boxes("repin", 5, 5.0);
+    let mut model = Model::new();
+    model.evaluate_shared(&Arc::new(doc.clone()));
+    for k in 5..9 {
+        let x = 20.0 * k as f64;
+        let b = serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+        let id = doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+        let before = Arc::new(doc.clone());
+        model.evaluate_shared(&before);
+        assert_eq!(model.last_walked, 1, "box {k}: only the new box is walked");
+        let made = model.state().bodies.iter().find(|b| b.feature == id).unwrap().name.clone();
+        doc.feature_mut(id).unwrap().body_names = vec![made];
+        let keep = model.pinned_prefix(&before, &[id]);
+        assert_eq!(keep, k, "box {k}: the boxes before the new one are proven unchanged");
+        let repinned = counted(|| model.refingerprint_shared(&Arc::new(doc.clone()), keep));
+        assert_eq!(repinned.tail_repins, 1, "box {k}: only the new box is compared");
+        assert_as_fresh(&model, &doc, &format!("box {k} pinned"));
+    }
+    // A copy shares the tail: it resumes after it, and so does the model after it.
+    let b = serde_json::json!({"type": "box", "corner": [200.0, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+    doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+    let mut copy = model.clone();
+    copy.evaluate(&doc);
+    assert_eq!(copy.last_walked, 1, "the copy walks the new box alone");
+    assert_as_fresh(&copy, &doc, "copy");
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 1, "the model, after its copy, walks the new box alone");
+    assert_as_fresh(&model, &doc, "model after copy");
 }
 
 /// #27041: a design with text parameters resumes a repeated evaluation, and walks the design
