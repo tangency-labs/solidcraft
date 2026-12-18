@@ -552,10 +552,19 @@ mod imp {
     struct Seed {
         at: Vec3,
         piece: usize,
+        /// How far the point lies from the nearest other piece it does not lie on.
+        apart: f64,
+    }
+
+    /// How far the middle of piece `piece` lies from the nearest other piece it does not lie on
+    /// (the same however the profile is moved).
+    fn apart(pieces: &[Piece], piece: usize) -> f64 {
+        let Some(mid) = pieces.get(piece).map(|x| x.seg.point_at(0.5)) else { return f64::INFINITY };
+        pieces.iter().map(|y| y.seg.point_at(y.seg.closest_param(mid)).dist(mid)).filter(|d| *d > 1e-9).fold(f64::INFINITY, f64::min)
     }
 
     fn seeds(plane: &Plane, pieces: &[Piece], to: impl Fn(Vec3) -> Vec3) -> Vec<Seed> {
-        pieces.iter().enumerate().map(|(piece, x)| Seed { at: to(plane.to_world(x.seg.point_at(0.5))), piece }).collect()
+        pieces.iter().enumerate().map(|(piece, x)| Seed { at: to(plane.to_world(x.seg.point_at(0.5))), piece, apart: apart(pieces, piece) }).collect()
     }
 
     /// What a face of a swept body is.
@@ -654,7 +663,10 @@ mod imp {
                 })
                 .collect();
             let nearest = ds.iter().map(|(_, d, _)| *d).fold(f64::INFINITY, f64::min);
-            matched.extend(ds.iter().filter(|(_, d, reach)| *d <= *reach && *d <= nearest + tol).map(|(i, ..)| (*i, s.piece)));
+            // As near as the nearest, and never as far off as another piece: under a quarter
+            // of that gap, as the caps are.
+            let tie = tol.min(0.25 * s.apart);
+            matched.extend(ds.iter().filter(|(_, d, reach)| *d <= *reach && *d <= nearest + tie).map(|(i, ..)| (*i, s.piece)));
         }
         let faces_on = |e: usize| r.edges.get(e).into_iter().flat_map(|e| e.uses.iter().map(|u| u.face as usize));
         let touched: BTreeSet<usize> = matched.iter().flat_map(|(e, _)| faces_on(*e)).collect();
@@ -703,7 +715,8 @@ mod imp {
             for (j, s) in inside.iter().enumerate() {
                 let d = |f: usize| ds.get(f).and_then(|d| d.get(j).copied().flatten()).unwrap_or(f64::INFINITY);
                 let nearest = (0..n).map(d).fold(f64::INFINITY, f64::min);
-                for f in (0..n).filter(|f| d(*f) <= reach && d(*f) <= nearest + tol) {
+                let tie = tol.min(0.25 * s.apart);
+                for f in (0..n).filter(|f| d(*f) <= reach && d(*f) <= nearest + tie) {
                     if !start_cap.get(f).copied().unwrap_or(false)
                         && !end_cap.get(f).copied().unwrap_or(false)
                         && let Some(set) = swept.get_mut(f)
@@ -1828,7 +1841,7 @@ mod imp {
                     let q = from.to_world(x.seg.point_at(0.5));
                     let ahead = (q - origin).dot(t0);
                     let at = carried_along(&route, pre + 0.5 * run_length - ahead).map_or_else(|| apply(&middle, q), |m| apply(&m, q));
-                    Seed { at, piece }
+                    Seed { at, piece, apart: apart(pieces, piece) }
                 }));
                 let lead = usize::from(pre > 0.0);
                 inside.extend(segment_seeds(&from, pieces, &route, lead..lead + segs.len(), false));
@@ -1884,7 +1897,7 @@ mod imp {
                 } else {
                     carried_along(route, middle - solidcore_ops::affine::distance_along(origin.into(), t0.into(), q.into()))
                 };
-                out.extend(motion.map(|m| Seed { at: apply(&m, q), piece }));
+                out.extend(motion.map(|m| Seed { at: apply(&m, q), piece, apart: apart(pieces, piece) }));
             }
         }
         out
@@ -2489,7 +2502,7 @@ mod imp {
                 let ahead = (affine_apply(&first_map, q) - a0).dot(t0);
                 let share = if translate || !(length > 0.0) { 0.5 } else { (0.5 - ahead / length).clamp(0.0, 1.0) };
                 let station = ((share * last_station as f64).round() as usize).min(last_station);
-                Seed { at: affine_apply(maps.get(station).unwrap_or(&end_map), q), piece }
+                Seed { at: affine_apply(maps.get(station).unwrap_or(&end_map), q), piece, apart: apart(&pieces, piece) }
             }));
             let mut piece = Brep::sweep_stations(&c, &maps, Ends::Capped).map_err(|e| failed("sweep", e))?;
             let next = match runs.get(ri + 1).and_then(|r| path.get(r.start)) {

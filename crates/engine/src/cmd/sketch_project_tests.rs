@@ -7917,3 +7917,15 @@ fn a_rim_leaning_a_hair_keeps_its_ends_in_order_when_it_grows() {
         }
     }
 }
+
+#[test]
+fn a_tie_to_a_rim_end_follows_a_chain_of_shrinks_to_a_ten_thousandth() {
+    let mut s = tied_rim(None);
+    for len in [10.0, 1.0, 0.1, 0.01, 0.001, 0.0001_f64] {
+        run(&mut s, "parameters.change", json!({"name":"len","expression":format!("{len} mm")}));
+        let at = tied_line_start(&mut s);
+        assert!((at[0] - len).abs() < 1e-6 && (at[1] - 10.0).abs() < 1e-3, "len {len}: {at:?}");
+        let r = run(&mut s, "sketch.inspect", json!({"sketch":"S3"}));
+        assert_eq!(r["constraints"].as_array().map(Vec::len), Some(1), "len {len}");
+    }
+}

@@ -1766,3 +1766,18 @@ fn a_sweep_with_whole_sides_makes_one_wall_over_the_spans_of_one_curve() {
         .collect();
     assert!(walls.iter().any(|w| w.len() == 3), "one wall named by the three spans: {walls:?}");
 }
+
+#[test]
+fn walls_nearer_each_other_than_the_matching_tolerance_each_keep_their_own_segment() {
+    // A strip 0.1 µm wide: its long sides are far closer than a hundred-thousandth of the
+    // body's size, yet each wall (turned or extruded) comes from one side alone.
+    let r = region(Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(1e-4, 0.0), Vec2::new(1e-4, 10.0), Vec2::new(0.0, 10.0)]));
+    let turned = smlib_sweeps::revolve(&Plane::XY, &pieces_of(&r), Vec3::ZERO, Vec3::X, TAU, false).unwrap();
+    let mut want = vec![profile(1), profile(2), profile(3)];
+    want.sort();
+    assert_eq!(origins(&turned), want);
+    let slab = smlib_sweeps::extrude(&Plane::XY, &pieces_of(&r), Some(&r), 0.0, 100.0, 1.0, None).unwrap();
+    let mut want = vec![cap(false), cap(true), profile(0), profile(1), profile(2), profile(3)];
+    want.sort();
+    assert_eq!(origins(&slab), want);
+}
