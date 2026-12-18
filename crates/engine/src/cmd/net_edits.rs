@@ -292,7 +292,7 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
                 face_name: names.get(face).filter(|n| !n.is_empty()).cloned(),
                 was: was.map(str::to_owned),
                 now: surface_of(&converted.body, face).map(str::to_owned),
-                already: was.is_none_or(|k| k == "spline" || k == "rational_spline"),
+                already: was.is_some_and(|k| k == "spline" || k == "rational_spline"),
                 area_mm2_before: super::measure_exact::face_area(&mb.body, face),
                 area_mm2_after: super::measure_exact::face_area(&converted.body, face),
             }

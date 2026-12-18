@@ -12,14 +12,16 @@
 //! surface's seam and a sphere's poles included (they are the form's own: the seam's two uses lie
 //! on its first and last parameter lines, a pole is a row of one point). A plane's parameters are
 //! its own affine ones, and its form is the kernel's bilinear B-spline on the face's box
-//! ([`solidcore::eval::form::plane`]), on the same parameters. A label with no form (another
-//! producer's face on its analytic surface's own angles) is first given the kernel's: the body
-//! goes through the kernel and back, which builds its trims on the form.
+//! ([`solidcore::eval::form::plane`]), on the same parameters, over the box its trims reach
+//! ([`reach`]: its own box, and every pcurve that runs a hair past it), so a face whose trims
+//! stay in its box is its whole net, untrimmed, as the net edits take it. Every face the kernel writes on a cylinder, cone, sphere or
+//! torus carries its form; a label without one (a record written elsewhere, its pcurves in the
+//! analytic surface's own angles) is refused, never re-parameterised here.
 //!
 //! A face already on a B-spline surface is left as it is. A blend or sweep face is its
 //! definition, and its net only that definition's certified stand-in: it is refused.
 
-use solidcore_record::brep::{Brep, Surface};
+use solidcore_record::brep::{Brep, Curve2, Face, Loop, Surface};
 
 use super::surface_kind;
 use crate::body::Body;
@@ -64,17 +66,14 @@ pub enum ConvertRefusal {
         /// Its kind (`blend`, `sweep`).
         kind: &'static str,
     },
-    /// A face on an analytic surface that has no exact NURBS form in the kernel's record, even
-    /// after the kernel read the body.
+    /// A face on an analytic surface whose record carries no exact NURBS form (a label written
+    /// without one, or a kind with none).
     NoForm {
         /// The face.
         face: usize,
         /// Its kind.
         kind: &'static str,
     },
-    /// The kernel numbered the body's faces, edges or vertices other than the record when it read
-    /// it, so a face's index would not name the same face.
-    Renumbered,
     /// The kernel's failure, or a cancellation.
     Failed(Error),
 }
@@ -93,8 +92,44 @@ enum Plan {
     Form(Surface),
     /// A plane: the kernel's form on the face's box.
     Plane,
-    /// An analytic label without its form: the kernel gives it one.
-    NeedsKernel,
+}
+
+/// The box face `f`'s trims reach in its surface's parameters: its own box grown to hold every
+/// control point of its pcurves (a B-spline lies in the hull of its control points, a rational
+/// one with positive weights too), so every point of its edges' pcurves is in it. A face whose
+/// pcurves stay in its box reaches its box. `None` for a pcurve weight not positive or a point
+/// not finite.
+fn reach(f: &Face) -> Option<[[f64; 2]; 2]> {
+    let [mut u, mut v] = f.domain;
+    let mut hold = |p: [f64; 2]| {
+        if !(p[0].is_finite() && p[1].is_finite()) {
+            return None;
+        }
+        u = [u[0].min(p[0]), u[1].max(p[0])];
+        v = [v[0].min(p[1]), v[1].max(p[1])];
+        Some(())
+    };
+    for l in &f.loops {
+        let Loop::Edges { edges } = l else { continue };
+        for used in edges {
+            match &used.pcurve {
+                Curve2::Spline { points, .. } => {
+                    for &p in points {
+                        hold(p)?;
+                    }
+                }
+                Curve2::RationalSpline { homogeneous, .. } => {
+                    for &[x, y, w] in homogeneous {
+                        if !(w.is_finite() && w > 0.0) {
+                            return None;
+                        }
+                        hold([x / w, y / w])?;
+                    }
+                }
+            }
+        }
+    }
+    Some([u, v])
 }
 
 /// How face `face` of `body` is converted, or why it is not.
@@ -115,14 +150,6 @@ fn plan(body: &Brep, face: usize) -> Result<Plan, ConvertRefusal> {
             Ok(Plan::Form(n.clone()))
         }
         (Surface::Plane { .. } | Surface::PlaneThrough { .. }, None) => Ok(Plan::Plane),
-        (
-            Surface::Cylinder { .. }
-            | Surface::Cone { .. }
-            | Surface::Sphere { .. }
-            | Surface::Torus { .. }
-            | Surface::PlacedRevolution { .. },
-            None,
-        ) => Ok(Plan::NeedsKernel),
         (s, _) => Err(ConvertRefusal::NoForm {
             face,
             kind: surface_kind(s),
@@ -141,11 +168,25 @@ fn plan(body: &Brep, face: usize) -> Result<Plan, ConvertRefusal> {
 ///
 /// # Errors
 /// [`ConvertRefusal`]: no faces, a face past the list, a blend or sweep face, a face whose
-/// surface has no exact NURBS form, a body the kernel numbers differently, and the kernel's
-/// failure to read the body or the result.
+/// record carries no exact NURBS form, and the kernel's failure to read the result.
 pub fn convert_faces(
     body: &Brep,
     faces: &[usize],
+) -> Result<(Brep, Vec<FaceConverted>), ConvertRefusal> {
+    convert_faces_unchecked(body, faces, &[])
+}
+
+/// [`convert_faces`] of a record whose blend faces `unchecked` (record face indices, sorted) were
+/// built with "Certify geometry" off: the result is read as [`Body::from_record_unchecked`] reads
+/// it, those faces taken with their stated bounds, never refused for want of a proof. A blend
+/// face itself is never converted (its definition), so the list is the input's.
+///
+/// # Errors
+/// As [`convert_faces`]; [`Error::Record`] for `unchecked` not sorted.
+pub fn convert_faces_unchecked(
+    body: &Brep,
+    faces: &[usize],
+    unchecked: &[usize],
 ) -> Result<(Brep, Vec<FaceConverted>), ConvertRefusal> {
     if faces.is_empty() {
         return Err(ConvertRefusal::NoFaces);
@@ -160,41 +201,12 @@ pub fn convert_faces(
     for &f in &asked {
         plans.push(plan(body, f)?);
     }
-    // a label without its form: the kernel's record of the body has it, on the same numbering
-    let read;
-    let source = if plans.iter().any(|p| matches!(p, Plan::NeedsKernel)) {
-        let (kernel_body, order_in) = Body::from_record(body, true)?;
-        let (record, order_out) = kernel_body.to_record()?;
-        if order_in.faces != order_out.faces
-            || order_in.edges != order_out.edges
-            || order_in.vertices != order_out.vertices
-        {
-            return Err(ConvertRefusal::Renumbered);
-        }
-        read = record;
-        plans.clear();
-        for &f in &asked {
-            plans.push(match plan(&read, f)? {
-                Plan::NeedsKernel => {
-                    let kind = read
-                        .faces
-                        .get(f)
-                        .map_or("unknown", |x| surface_kind(&x.surface));
-                    return Err(ConvertRefusal::NoForm { face: f, kind });
-                }
-                p => p,
-            });
-        }
-        &read
-    } else {
-        body
-    };
-    let mut out = source.clone();
+    let mut out = body.clone();
     let mut report = Vec::new();
     for (&f, p) in asked.iter().zip(plans) {
         let face = out.faces.get_mut(f).ok_or(ConvertRefusal::NoFace {
             face: f,
-            faces: source.faces.len(),
+            faces: body.faces.len(),
         })?;
         let was = surface_kind(&face.surface);
         match p {
@@ -206,13 +218,13 @@ pub fn convert_faces(
             Plan::Plane => {
                 let plane = solidcore_convert::surface(&face.surface)
                     .map_err(|e| Error::Record(e.to_string()))?;
-                let form = solidcore::eval::form::plane(&plane, face.domain)
+                let form = reach(face)
+                    .and_then(|r| solidcore::eval::form::plane(&plane, r))
                     .ok_or(ConvertRefusal::NoForm { face: f, kind: was })?;
                 face.surface = solidcore_convert::record_surface(form)
                     .map_err(|e| Error::Record(e.to_string()))?;
                 face.nurbs = None;
             }
-            Plan::NeedsKernel => return Err(ConvertRefusal::NoForm { face: f, kind: was }),
         }
         report.push(FaceConverted {
             face: f,
@@ -221,7 +233,7 @@ pub fn convert_faces(
         });
     }
     // the kernel takes the result as it takes the body
-    Body::from_record(&out, true)?;
+    Body::from_record_unchecked(&out, true, unchecked)?;
     Ok((out, report))
 }
 

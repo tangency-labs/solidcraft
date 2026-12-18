@@ -205,20 +205,41 @@ pub fn surface(s: &Surface, domain: [[f64; 2]; 2]) -> Option<(Surface, [[f64; 2]
     surface_within(s, domain, 0.0)
 }
 
-/// The NURBS form of a plane face over `domain` (its box in the plane's own parameters): the
-/// degree-1 B-spline on that box whose four control points are the plane's own points at the
-/// box's corners ([`SurfaceEval::point`]). A plane is affine in (u, v), and bilinear
-/// interpolation of an affine map is that map, so the form has the plane's own parameters: the
-/// face's box and pcurves stay as they are on it. Its points differ from the plane's only by the
+/// A plane's bilinear net over the box `[u, v]`, `at` the plane's point at a parameter: the knots
+/// each way and the control points `[[at(u0, v0), at(u0, v1)], [at(u1, v0), at(u1, v1)]]` at the
+/// box's corners. Bilinear interpolation of an affine map is that map, so the net is the plane on
+/// its own parameters. The one builder of a plane's spline: the record's form ([`plane`], on the
+/// box its face's trims reach) and the kernel's skew plane (`surface::from_parameters`, on the
+/// face's box grown by an eighth each way, having no trims to go by). `None` for a box that is not
+/// finite with positive width each way, or a corner `at` has no point for.
+pub fn bilinear<P>(
+    u: [f64; 2],
+    v: [f64; 2],
+    mut at: impl FnMut(f64, f64) -> Option<P>,
+) -> Option<([f64; 4], [f64; 4], [[P; 2]; 2])> {
+    if !(valid_interval(u) && valid_interval(v)) {
+        return None;
+    }
+    let rows = [
+        [at(u[0], v[0])?, at(u[0], v[1])?],
+        [at(u[1], v[0])?, at(u[1], v[1])?],
+    ];
+    Some(([u[0], u[0], u[1], u[1]], [v[0], v[0], v[1], v[1]], rows))
+}
+
+/// The NURBS form of a plane over `reach` (in the plane's own parameters: the box the face's
+/// trims reach, its own box and every pcurve within it): the degree-1 B-spline whose four control
+/// points are the plane's own points ([`SurfaceEval::point`]) at the corners of `reach`
+/// ([`bilinear`]). A plane is affine in (u, v), and bilinear interpolation of an affine map is that
+/// map, so the form has the plane's own parameters: the face's box and pcurves stay as they are
+/// on it, and a pcurve running a hair past the face's box is still on the net, not clamped to its
+/// edge. A face whose trims stay within its box has `reach` its box, so its net is the face's
+/// own, untrimmed (as the net edits take it). Its points differ from the plane's only by the
 /// rounding of evaluating the four corners and blending them (a few units in the last place of
 /// the coordinates). `None` for another surface, or a box that is not finite with positive width
 /// each way. The other analytic surfaces' forms are [`surface`]'s.
-pub fn plane(s: &Surface, domain: [[f64; 2]; 2]) -> Option<Surface> {
+pub fn plane(s: &Surface, reach: [[f64; 2]; 2]) -> Option<Surface> {
     if !matches!(s, Surface::Plane { .. } | Surface::PlaneThrough { .. }) {
-        return None;
-    }
-    let [[u0, u1], [v0, v1]] = domain;
-    if !(valid_interval([u0, u1]) && valid_interval([v0, v1])) {
         return None;
     }
     let eval = SurfaceEval::new(s).ok()?;
@@ -229,13 +250,11 @@ pub fn plane(s: &Surface, domain: [[f64; 2]; 2]) -> Option<Surface> {
             .all(|c| c.is_finite())
             .then_some([p.x, p.y, p.z])
     };
+    let (u_knots, v_knots, [[a, b], [c, d]]) = bilinear(reach[0], reach[1], at)?;
     Some(Surface::Spline {
-        u_knots: vec![u0, u0, u1, u1],
-        v_knots: vec![v0, v0, v1, v1],
-        points: vec![
-            vec![at(u0, v0)?, at(u0, v1)?],
-            vec![at(u1, v0)?, at(u1, v1)?],
-        ],
+        u_knots: u_knots.to_vec(),
+        v_knots: v_knots.to_vec(),
+        points: vec![vec![a, b], vec![c, d]],
     })
 }
 

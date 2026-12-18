@@ -1605,6 +1605,7 @@ surface.chamfer .a<FilletFace>.point Point3
 surface.chamfer .b<FilletFace>.point Point3
 surface.chamfer .distance LengthExpr
 surface.chamfer .distance2 LengthExpr
+surface.convert_to_nurbs .faces<RebuildFaces>[] Point3
 surface.extend .distance LengthExpr
 surface.extend .edges[] Point3
 surface.extend .up_to.point Point3

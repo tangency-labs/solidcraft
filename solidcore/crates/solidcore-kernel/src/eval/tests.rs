@@ -193,8 +193,9 @@ fn grid(dom: [[f64; 2]; 2], n: usize) -> Vec<[f64; 2]> {
 /// bilinear interpolation of an affine map is that map, so at every (u, v) of the box the form's
 /// point is the plane's and its partials are the plane's axes, to the rounding of the four corner
 /// evaluations and the blend (coordinates of size 100 here: a few units in the last place,
-/// < 1e-12). A plane through three points the same; another kind, an empty or reversed box, and a
-/// box that is not finite have none.
+/// < 1e-12). Its knots are the box it is asked over ([`form::bilinear`]), its corners included.
+/// A plane through three points the same; another kind, an empty or reversed box, and a box that
+/// is not finite have none.
 #[test]
 fn a_plane_s_form_is_the_plane_on_its_own_parameters() {
     let planes = [
@@ -227,7 +228,13 @@ fn a_plane_s_form_is_the_plane_on_its_own_parameters() {
             SurfaceEval::new(s).unwrap(),
             SurfaceEval::new(&form).unwrap(),
         );
-        for uv in grid(dom, 12) {
+        let corners = [
+            [dom[0][0], dom[1][0]],
+            [dom[0][0], dom[1][1]],
+            [dom[0][1], dom[1][0]],
+            [dom[0][1], dom[1][1]],
+        ];
+        for uv in grid(dom, 12).into_iter().chain(corners) {
             let (p, pu, pv) = a.derivs(uv[0], uv[1]).unwrap();
             let (q, qu, qv) = b.derivs(uv[0], uv[1]).unwrap();
             assert!(close(p, q, 1e-12), "{s:?} at {uv:?}: {p:?} vs {q:?}");

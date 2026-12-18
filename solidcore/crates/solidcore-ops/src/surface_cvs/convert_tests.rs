@@ -196,6 +196,84 @@ fn a_box_s_planes_convert_once_and_then_are_already_splines() {
     );
 }
 
+/// A plane face whose pcurves run a hair past its box (its box shrunk by 1e-7 on every side, as
+/// a face whose edges' tolerance carries them past it): its form's net spans the box its pcurves
+/// reach (the box before shrinking), so their ends are on the plane, and its edges lie on the
+/// new surface as on the old (to rounding, 1e-12 of the box's size), not 1e-7 off as on a net
+/// clamped to the box. The face's own box is kept.
+#[test]
+fn a_plane_whose_pcurves_run_past_its_box_keeps_its_edges() {
+    let body = make_box([1.0, -2.0, 3.0], [10.0, 20.0, 30.0]).unwrap();
+    let (mut record, faces) = faces_of(&body, "plane");
+    let f = faces[0];
+    let d = &mut record.faces[f].domain;
+    *d = [
+        [d[0][0] + 1e-7, d[0][1] - 1e-7],
+        [d[1][0] + 1e-7, d[1][1] - 1e-7],
+    ];
+    let was_off = edges_off(&record, f, parameterised(&record.faces[f]));
+    let (after, _) = convert_faces(&record, &[f]).unwrap();
+    assert_eq!(after.faces[f].domain, record.faces[f].domain);
+    let now_off = edges_off(&after, f, &after.faces[f].surface);
+    assert!(
+        (now_off - was_off).abs() <= 1e-12 * 50.0,
+        "edges {was_off} off before, {now_off} after"
+    );
+}
+
+/// A cylinder label written without its NURBS form (as another producer may: its pcurves in the
+/// cylinder's own angles) is refused, not re-parameterised: `NoForm`, naming the face and kind.
+#[test]
+fn a_label_without_its_form_is_refused() {
+    let (mut record, faces) = faces_of(&make_cylinder([0.0; 3], 1.0, 2.0).unwrap(), "cylinder");
+    record.faces[faces[0]].nurbs = None;
+    assert_eq!(
+        convert_faces(&record, &faces),
+        Err(ConvertRefusal::NoForm {
+            face: faces[0],
+            kind: "cylinder"
+        })
+    );
+}
+
+/// A round is a blend by its definition: its net is that definition's certified stand-in, not its
+/// exact surface, so converting it is refused (`Definition`, naming the face and `blend`), and the
+/// planes asked for with it are not converted either. The rim round of the shell test's cylinder
+/// (r 20, z -20..20, bottom rim r 10.3, as `offset::tests`), which the record keeps as a blend.
+#[test]
+fn a_blend_face_is_refused_by_its_definition() {
+    use crate::blend::{blend, Blend, Corners};
+    use solidcore::geom::vector3d::Point3;
+    use solidcore::kernel::Kernel;
+    use solidcore::query::api_queries::edge_closest_point;
+    crate::session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied())
+        .unwrap();
+    let body = make_cylinder([0.0, 0.0, -20.0], 20.0, 40.0).unwrap();
+    // the bottom rim, away from the cylinder's seam at x = 20, y = 0
+    let rim = {
+        let k = Kernel::default();
+        let b = body.lock();
+        let p = Point3::new(0.0, 20.0, -20.0);
+        b.edge_list()
+            .iter()
+            .position(|&e| {
+                edge_closest_point(&k, &b, e, p).is_ok_and(|c| c.closest.distance < 1e-9)
+            })
+            .unwrap()
+    };
+    blend(&body, Blend::Round, &[rim], &[10.3], &[], Corners::Filled).unwrap();
+    let (record, blends) = faces_of(&body, "blend");
+    assert!(!blends.is_empty(), "the round is a blend in the record");
+    let (_, planes) = faces_of(&body, "plane");
+    assert_eq!(
+        convert_faces(&record, &[planes[0], blends[0]]),
+        Err(ConvertRefusal::Definition {
+            face: blends[0],
+            kind: "blend"
+        })
+    );
+}
+
 /// No faces, a face past the list, and a face asked for twice (converted once).
 #[test]
 fn convert_refuses_no_faces_and_a_face_past_the_list() {

@@ -172,6 +172,19 @@ mod tests {
         assert!(matches!(&refusal, DocError::Invalid(w) if w.contains("(argument)")), "{refusal:?}");
     }
 
+    /// A stopped conversion is passed on as the kernel's stopped work, as a rebuild's is; a refusal
+    /// stays the design's invalid input, with its code.
+    #[test]
+    fn a_stopped_conversion_is_the_kernel_s_stop() {
+        use solidcraft_kernel::nets::ConvertRefused;
+        assert_eq!(
+            super::convert_refused(ConvertRefused::Stopped("cancelled".into())),
+            DocError::Kernel(KernelError::Stopped("Convert to NURBS: cancelled".into()))
+        );
+        let refusal = super::convert_refused(ConvertRefused::Definition { face: 3, kind: "blend" });
+        assert!(matches!(&refusal, DocError::Invalid(w) if w.contains("(definition)")), "{refusal:?}");
+    }
+
     /// solidcraft#32569's review: a rebuild's picks are named, and moved back on replay, on its
     /// own body only, so a face of another body touching the pick never takes its name.
     #[test]

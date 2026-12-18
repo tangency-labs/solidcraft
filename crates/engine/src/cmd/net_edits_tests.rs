@@ -651,11 +651,9 @@ fn a_half_cylinder_a_hemisphere_a_torus_and_a_cone_convert_with_their_areas() {
     }
 }
 
-/// A converted planar sheet is a polynomial spline over its own box: Rebuild Surface takes it
-/// (to its own degree 1 and one span, so it stays the 20 × 10 sheet of 200 mm²), and Match
-/// Surface takes it, its boundary moved onto the other sheet's edge as on the planes it was.
-#[test]
-fn rebuild_and_match_take_a_converted_sheet() {
+/// Two planar sheets in the XY plane, `Low` 20 × 10 at the origin and `Next` 20 × 10 from x = 30,
+/// with `Next`'s face converted: a polynomial spline over its own box.
+fn converted_sheets(s: &mut Session) {
     let sheet = |s: &mut Session, name: &str, p0: [f64; 2], p1: [f64; 2]| {
         let sk = format!("{name} sketch");
         run(s, "sketch.create", json!({"plane": "XY", "name": sk}));
@@ -663,12 +661,29 @@ fn rebuild_and_match_take_a_converted_sheet() {
         run(s, "sketch.finish", json!({}));
         run(s, "surface.patch", json!({"sketch": sk, "body_name": name}));
     };
+    sheet(s, "Low", [0.0, 0.0], [20.0, 10.0]);
+    sheet(s, "Next", [30.0, 0.0], [50.0, 10.0]);
+    let r = convert(s, json!({"faces": [[40, 5, 0]], "body": "Next"}));
+    assert_eq!(r["faces"][0]["now"].as_str(), Some("spline"), "{r}");
+}
+
+/// A converted planar sheet is a polynomial spline over its own box: Rebuild Surface takes it,
+/// to its own degree 1 and one span, so it stays the 20 × 10 sheet of 200 mm².
+#[test]
+fn rebuild_takes_a_converted_sheet() {
     let mut s = Session::default();
-    sheet(&mut s, "Low", [0.0, 0.0], [20.0, 10.0]);
-    sheet(&mut s, "Next", [30.0, 0.0], [50.0, 10.0]);
-    convert(&mut s, json!({"faces": [[40, 5, 0]], "body": "Next"}));
+    converted_sheets(&mut s);
     let r = run(&mut s, "surface.rebuild", json!({"faces": [[40, 5, 0]], "degree": {"u": 1, "v": 1}, "spans": {"u": 1, "v": 1}, "tolerance": 0.001}));
     assert!(near(r["faces"][0]["area_mm2_after"].as_f64().unwrap(), 200.0), "{r}");
+}
+
+/// Match Surface takes a converted sheet straight from the conversion (no Rebuild between): its
+/// boundary at x = 30 is moved onto `Low`'s edge at x = 20, its far edge kept at x = 50, so its
+/// outline runs 20 to 50 in x.
+#[test]
+fn match_takes_a_converted_sheet_without_a_rebuild() {
+    let mut s = Session::default();
+    converted_sheets(&mut s);
     run(&mut s, "surface.match", json!({"body": "Next", "faces": [[40, 5, 0]], "target": "Low", "edges": [[20, 5, 0]], "order": "g1"}));
     let b = s.world_state().unwrap().body("Next").unwrap().body.outline_bounds();
     assert!((b.min.x - 20.0).abs() < 1e-3 && (b.max.x - 50.0).abs() < 1e-3, "{b:?}");

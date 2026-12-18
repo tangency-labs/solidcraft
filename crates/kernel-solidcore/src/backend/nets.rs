@@ -7,7 +7,7 @@ use solidcore_ops::continuity::ContinuityTolerances as OpsTolerances;
 use solidcore_ops::surface_cvs::{
     ConvertRefusal, CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceNet as OpsNet, FaceRebuild,
     GapTrend as OpsTrend, KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape,
-    RemovedKnot as OpsRemoved, convert_faces, edit_faces, face_net_check, face_surface_net,
+    RemovedKnot as OpsRemoved, convert_faces_unchecked, edit_faces, face_net_check, face_surface_net,
 };
 use solidcraft_kernel_api::nets::{
     Continuity, ConvertRefused, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceConverted, FaceEdit, FaceEdited, GapLaw, GapOutlier, GapTrend,
@@ -246,7 +246,15 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
             f.change = crate::history::Change::Modified;
         }
     }
-    let result = result.with_history(history, &[body]).map_err(failed)?;
+    let result = result
+        .with_history(history, &[body])
+        .map_err(failed)?
+        .with_unchecked_faces(unchecked)
+        .with_color(body.color())
+        .with_paint(body.paint().cloned())
+        .with_face_sources(body.face_sources().map(|s| std::sync::Arc::new(s.to_vec())))
+        .inherit_split_lines(&[body])
+        .inherit_regularization_protection(body);
     Ok((result, edited(report)))
 }
 
@@ -257,7 +265,6 @@ fn convert_refused(r: ConvertRefusal) -> ConvertRefused {
         ConvertRefusal::NoFace { face, faces } => ConvertRefused::NoFace { face, faces },
         ConvertRefusal::Definition { face, kind } => ConvertRefused::Definition { face, kind },
         ConvertRefusal::NoForm { face, kind } => ConvertRefused::NoForm { face, kind },
-        ConvertRefusal::Renumbered => ConvertRefused::Failed("the kernel numbers the body's faces, edges or vertices otherwise".into()),
         // stopped work (cancelled, out of fuel) is passed on as stopped, not as a failure
         ConvertRefusal::Failed(e) if crate::body::ops_stopped(&e) => ConvertRefused::Stopped(e.to_string()),
         ConvertRefusal::Failed(e) => ConvertRefused::Failed(e.to_string()),
@@ -268,12 +275,15 @@ fn convert_refused(r: ConvertRefusal) -> ConvertRefused {
 /// record it makes taken as the body as it is: not read back through the kernel, whose reading
 /// would give a rational extruded circle its cylinder's label again. The faces, edges and
 /// vertices are the input's, each in its place, so the history is the identity, the converted
-/// faces Modified.
+/// faces Modified. The body's own state carries over as the faces do (the numbering is the
+/// identity): its colour, paint, face sources, split lines and regularization protection, and its
+/// unchecked blend faces (the conversion reads them as built, and refuses a blend face itself).
 fn convert_body(body: &Body, faces: &[usize]) -> Result<(Body, Vec<FaceConverted>), ConvertRefused> {
     if body.is_mesh() {
         return Err(ConvertRefused::NoRecord);
     }
-    let made = crate::guard("convert to NURBS", || Ok(crate::watch::under_stop(|| convert_faces(body.record(), faces))))
+    let unchecked = body.unchecked_faces();
+    let made = crate::guard("convert to NURBS", || Ok(crate::watch::under_stop(|| convert_faces_unchecked(body.record(), faces, &unchecked))))
         .map_err(|e| ConvertRefused::Failed(e.to_string()))?;
     let (record, report) = made.map_err(convert_refused)?;
     let failed = |e: crate::KernelError| match e {
@@ -290,7 +300,15 @@ fn convert_body(body: &Body, faces: &[usize]) -> Result<(Body, Vec<FaceConverted
             f.change = crate::history::Change::Modified;
         }
     }
-    let result = result.with_history(history, &[body]).map_err(failed)?;
+    let result = result
+        .with_history(history, &[body])
+        .map_err(failed)?
+        .with_unchecked_faces(unchecked)
+        .with_color(body.color())
+        .with_paint(body.paint().cloned())
+        .with_face_sources(body.face_sources().map(|s| std::sync::Arc::new(s.to_vec())))
+        .inherit_split_lines(&[body])
+        .inherit_regularization_protection(body);
     let report = report.into_iter().map(|r| FaceConverted { face: r.face, was: r.was, now: r.now }).collect();
     Ok((result, report))
 }
@@ -376,5 +394,48 @@ mod tests {
             assert_eq!(r.code(), "stopped");
         }
         assert!(matches!(super::edit_refused(EditRefusal::Failed(solidcore_ops::Error::Degenerate)), NetEditRefused::Failed(_)));
+    }
+
+    /// A conversion stopped by its caller (cancelled, out of fuel) is passed on as stopped, with its
+    /// own code, not as a failure; another failure stays `failed`. A mesh body has no record to
+    /// convert: `no_record`.
+    #[test]
+    fn a_stopped_conversion_is_passed_on_as_stopped_and_a_mesh_has_no_record() {
+        use solidcore_ops::surface_cvs::ConvertRefusal;
+        use solidcraft_kernel_api::nets::ConvertRefused;
+        for e in [solidcore_ops::Error::Cancelled, solidcore_ops::Error::OutOfFuel { op: "convert_faces", spent: 10, limit: 5 }] {
+            let words = e.to_string();
+            let r = super::convert_refused(ConvertRefusal::Failed(e));
+            assert_eq!(r, ConvertRefused::Stopped(words));
+            assert_eq!(r.code(), "stopped");
+        }
+        assert!(matches!(super::convert_refused(ConvertRefusal::Failed(solidcore_ops::Error::Degenerate)), ConvertRefused::Failed(_)));
+        let points = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)];
+        let mesh = crate::mesh_body(&points, &[[0, 2, 1], [0, 1, 3], [0, 3, 2], [1, 2, 3]]).unwrap();
+        let r = Solidcore.convert_to_nurbs(&mesh, &[0]).unwrap_err();
+        assert_eq!((r.clone(), r.code()), (ConvertRefused::NoRecord, "no_record"));
+    }
+
+    /// A converted body is its input with faces on new surfaces: the numbering is the identity, so
+    /// the input's colour, split lines (and with them its regularization protection) and unchecked
+    /// faces carry over unchanged; the converted face is a spline, the others keep their planes.
+    #[test]
+    fn a_conversion_keeps_the_body_s_colour_split_lines_and_unchecked_faces() {
+        let line = vec![Vec3::new(0.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 0.0)];
+        let b = crate::box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 2.0, 3.0))
+            .unwrap()
+            .with_color(Some([0.25, 0.5, 0.75]))
+            .with_split_lines(Some(std::sync::Arc::new(vec![line.clone()])))
+            .with_unchecked_faces(vec![5]);
+        assert!(b.regularization_protected);
+        let (c, report) = Solidcore.convert_to_nurbs(&b, &[0]).unwrap();
+        assert_eq!((report.len(), report[0].face, report[0].now), (1, 0, "spline"));
+        assert_eq!(c.color(), Some([0.25, 0.5, 0.75]));
+        assert_eq!(c.split_lines().map(|l| l.as_slice()), Some(&[line][..]));
+        assert!(c.regularization_protected);
+        assert_eq!(c.unchecked_faces(), vec![5]);
+        assert_eq!(Solidcore.face_net(&b, 1, MAX_NET_POINTS), Err(NetRefused::NotSpline { kind: "plane" }));
+        assert_eq!(Solidcore.face_net(&c, 1, MAX_NET_POINTS), Err(NetRefused::NotSpline { kind: "plane" }));
+        assert!(Solidcore.face_net(&c, 0, MAX_NET_POINTS).is_ok());
     }
 }
