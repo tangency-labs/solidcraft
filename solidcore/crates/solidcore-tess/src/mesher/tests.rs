@@ -618,8 +618,6 @@ fn triangles_standing_across_a_curved_sheet_are_flipped_along_it() {
     assert!(after < 0.5 * before, "{before} -> {after}");
 }
 
-/// A flat face asks for no size: a box's faces are meshed as their boundary alone, two
-/// triangles each (#13266), at the display and the export tolerance alike.
 /// #33085: a flank turned round its axis (a cone near flat, its normal near the axis) bounded
 /// outside by a circle of radius 3. A side of 0.4 rad of that circle has its chord 3 (1 - cos 0.2)
 /// = 0.060 mm inside the circle, across the face, so a node inside the face closer to the circle
@@ -652,6 +650,8 @@ fn a_boundary_side_whose_chord_passes_a_node_inside_is_asked_to_be_halved() {
     assert!(turned_sides(&face, &plan(0.9)).is_empty());
 }
 
+/// A flat face asks for no size: a box's faces are meshed as their boundary alone, two
+/// triangles each (#13266), at the display and the export tolerance alike.
 #[test]
 fn a_box_is_two_triangles_a_face() {
     for name in ["box_40x30x20", "box_2x3x4"] {
