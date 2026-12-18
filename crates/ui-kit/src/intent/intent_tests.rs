@@ -1166,7 +1166,7 @@ fn dimension_layout_exposes_dense_overflow_to_the_keyboard_in_its_own_pane() {
         }
     }
     let rows: Vec<_> = hidden.iter().map(|&i| (labels[i].id, format!("Pitch {i}"))).collect();
-    let mut frame = |events, focus| {
+    let frame = |events, focus| {
         let input = egui::RawInput { screen_rect: Some(pane), events, focused: true, ..Default::default() };
         let mut picked = None;
         raw_frame(&ctx, input, |ui| {

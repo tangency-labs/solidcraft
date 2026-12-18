@@ -127,7 +127,7 @@ impl LabelLayout {
         let id = ui.make_persistent_id("dimension-overflow");
         let response = ui.interact(rect, id, egui::Sense::click());
         let title = format!("{} (+{})", solidcraft_ui_text::tr_by_id("ui.show_dimensions"), rows.len());
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &title));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &title));
         super::semantics(&response, egui::accesskit::Role::Button, &title);
         let t = Tokens::get();
         let (fill, ink, stroke) = crate::actions::normal_button_look(ui, &response);

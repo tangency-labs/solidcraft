@@ -118,9 +118,13 @@ pub fn linear_along(a: Vec2, b: Vec2, dir: Vec2, label: Vec2) -> Option<[Vec2; 2
 /// For an angular dimension, radius is the fallback display radius.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ArcWitness {
+    /// Origin of the two rays or the measured circle.
     pub centre: Vec2,
+    /// Rim radius or fallback distance from the angle vertex.
     pub radius: f64,
+    /// Direction of the first ray from the plane's positive x axis.
     pub start: f64,
+    /// Signed rotation from the first ray to the last.
     pub sweep: f64,
 }
 
@@ -129,6 +133,7 @@ pub struct ArcWitness {
 pub struct Leader {
     /// Point on the available rim or the angular dimension arc.
     pub contact: Vec2,
+    /// Text anchor after constraining the leader to the available arc.
     pub label: Vec2,
     /// Outward radius for a radial mark, tangent to the arc for an angle.
     pub tangent: Vec2,
