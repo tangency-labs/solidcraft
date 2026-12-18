@@ -1,7 +1,7 @@
 use serde_json::Value;
 use solidcraft_derive::json;
 
-use super::{InsertedPart, PartsInsertParams, PartsLibrary, PartsLibraryParams, PartsResizeParams, ResizedPart};
+use super::{InsertedPart, PartsHoleSize, PartsHoleSizeParams, PartsInsertParams, PartsLibrary, PartsLibraryParams, PartsResizeParams, ResizedPart};
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, conforms};
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
@@ -30,6 +30,7 @@ fn schemas_and_the_key_check_agree() {
             "direction",
             "family",
             "flip",
+            "grade",
             "hardness_class",
             "length",
             "material",
@@ -45,6 +46,37 @@ fn schemas_and_the_key_check_agree() {
         ],
     );
     assert_keys(input_schema_for::<PartsResizeParams>(), &["component", "length", "size", "thread"]);
+    assert_keys(input_schema_for::<PartsHoleSizeParams>(), &["family", "picks"]);
+}
+
+/// #27506: the size a hole was made for answers as its output schema says, with the diameter and
+/// what the hole's own feature taps it with, and left out where no size fits it.
+#[test]
+fn a_hole_size_answers_with_its_schema() {
+    let schema = output_schema_for::<PartsHoleSize>();
+    let matches = |r: &Value| {
+        let schema = schema.as_value();
+        assert!(conforms(schema, schema, r), "{r} doesn't match {schema}");
+    };
+    let mut s = crate::schema::tests::session_at(ParamCheck::Warn);
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 15, 10], "thread": "M6"}));
+    // The bore wall, picked by its face.
+    let st = s.model.state();
+    let b = &st.body("Plate").expect("the plate").body;
+    let face =
+        (0..b.face_count()).find(|&face| matches!(solidcraft_kernel::cylinder_between_rims(b, face), Some(c) if c.internal)).expect("the bore");
+    let pick = json!({"type": "face", "body": "Plate", "index": face, "point": [20.0 + 2.5, 15.0, 5.0]});
+    let r = run(&mut s, "parts.hole_size", json!({"family": "socket_head_cap_screw", "picks": [pick]}));
+    matches(&r);
+    assert_eq!((r["size"].as_str(), r["thread"].as_str(), r["diameter"].as_f64()), (Some("M6"), Some("M6"), Some(5.0)), "{r}");
+    // A family with no diameter to go in a hole with has no size, and says so by leaving it out.
+    let r = run(&mut s, "parts.hole_size", json!({"family": "bearing", "picks": [pick]}));
+    matches(&r);
+    assert!(r.get("size").is_none() && r["diameter"].is_number(), "{r}");
+    // A misspelt key is warned about, in the warn mode.
+    let r = run(&mut s, "parts.hole_size", json!({"family": "washer", "picks": [pick], "famly": "washer"}));
+    assert!(r.get("param_warnings").is_some(), "{r}");
 }
 
 #[test]

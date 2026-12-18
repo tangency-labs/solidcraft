@@ -578,7 +578,6 @@ fn picked_face_body(kind: &mut FeatureKind) -> Option<&mut Option<BodyName>> {
         | FeatureKind::Dome { body, .. }
         | FeatureKind::Draft { body, .. }
         | FeatureKind::Dogbone { body, .. }
-        | FeatureKind::SplitFace { body, .. }
         | FeatureKind::OffsetFace { body, .. }
         | FeatureKind::DeleteFace { body, .. }
         | FeatureKind::ReplaceFace { body, .. }
@@ -586,6 +585,7 @@ fn picked_face_body(kind: &mut FeatureKind) -> Option<&mut Option<BodyName>> {
         | FeatureKind::Lip { body, .. }
         | FeatureKind::SnapFit { body, .. }
         | FeatureKind::Rest { body, .. } => Some(body).filter(|body| body.is_none()),
+        FeatureKind::SplitFace { body, face_bodies, .. } if face_bodies.is_empty() && body.is_none() => Some(body),
         _ => None,
     }
 }
@@ -1209,7 +1209,8 @@ fn build_to(
             for name in sketch.driven_dimension_params() {
                 if !parameters.contains_key(name) {
                     let is_taken = |cand: &str, used: &BTreeSet<String>| {
-                        scratch.doc.param(cand).is_some()
+                        scratch.doc.user_parameter_groups.groups().iter().any(|g| g.namespace && g.parent.is_none() && g.name == cand)
+                            || scratch.doc.param(cand).is_some()
                             || scratch.doc.text_param(cand).is_some()
                             || scratch.doc.features.iter().any(|x| x.param_names.iter().any(|y| y == cand))
                             || used.contains(cand)
@@ -2224,16 +2225,22 @@ fn copy_user_parameters(
 ) -> Result<()> {
     let user: BTreeMap<&str, &solidcraft_doc::Param> = source.params.iter().filter(|p| !p.model).map(|p| (p.name.as_str(), p)).collect();
     let mut pending: Vec<String> = feats.iter().flat_map(|f| f.kind.expressions()).map(str::to_string).collect();
-    // The expressions placing 3D sketch points (#10608), which `remap_clone` renames with the rest.
-    pending.extend(
-        feats
-            .iter()
-            .filter_map(|f| match &f.kind {
-                FeatureKind::Sketch { sketch, .. } => Some(sketch.wire_point_exprs().into_iter().map(|(_, e)| e.clone()).collect::<Vec<_>>()),
-                _ => None,
-            })
-            .flatten(),
-    );
+    // The expressions a sketch keeps outside its dimensions: those placing its points (#33452), in
+    // 3D too (#10608), and its texts' and equation curves', which `remap_clone` renames with the
+    // rest. An equation curve's own variable hides a parameter of its name, so it names none.
+    for sketch in feats.iter().filter_map(|f| match &f.kind {
+        FeatureKind::Sketch { sketch, .. } => Some(sketch),
+        _ => None,
+    }) {
+        let formulas: Vec<&String> = sketch.equations.iter().flat_map(|eq| eq.list().into_iter().map(|(_, e)| e)).collect();
+        let others = sketch.text_exprs().into_iter().map(|(_, e)| e).filter(|e| !formulas.iter().any(|f| std::ptr::eq(*f, *e)));
+        pending.extend(others.cloned());
+        for eq in &sketch.equations {
+            let variable = eq.variable();
+            // A name alone is an expression that refers to it.
+            pending.extend(eq.list().into_iter().flat_map(|(_, e)| solidcraft_doc::expr::references(e)).filter(|name| name != variable));
+        }
+    }
     pending.extend(parameters.keys().filter_map(|old| source.params.iter().find(|p| p.model && p.name == *old)).map(|p| p.expr.clone()));
     // The parameters read by the sheet metal rules that come along.
     for pick in feats.iter().filter_map(|f| sheet_rule_pick(&f.kind)) {
@@ -2260,18 +2267,10 @@ fn copy_user_parameters(
     if scratch.doc.params.len() + copied.len() > solidcraft_doc::MAX_PARAMS {
         return Err(bad(CMD, "too many copied parameters"));
     }
-    let mut taken: BTreeSet<String> = scratch.doc.params.iter().map(|p| p.name.clone()).collect();
+    let mut taken = super::clipboard_foreign::copy_parameter_names(&scratch.doc);
+    taken.extend(parameters.values().cloned());
     for p in &copied {
-        let mut name = p.name.clone();
-        let mut n = 2;
-        while taken.contains(&name) || Document::param_name_problem(&name).is_some() {
-            name = format!("{}_{n}", p.name);
-            n += 1;
-            if n > 10_000 {
-                return Err(bad(CMD, format!("no free name for parameter {}", p.name)));
-            }
-        }
-        taken.insert(name.clone());
+        let name = super::clipboard_foreign::free_parameter_name(&p.name, &mut taken)?;
         parameters.insert(p.name.clone(), name);
     }
     for p in copied {
