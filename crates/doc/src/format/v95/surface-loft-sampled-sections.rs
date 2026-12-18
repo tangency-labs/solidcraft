@@ -1,14 +1,15 @@
-//! A Surface Loft through sections on 3D sketch curves (a sketch's wires), with both ends `g0`
-//! and no guide rails, runs through the sections' own curves exactly (#32055), as one with guide
-//! rails already did. Older builds blended it through points sampled along each section, which
-//! rounded the sections' corners and ran past them, in one face. This step marks every such saved
-//! surface loft `sampled_sections`, so a design saved before keeps the surface it was saved with
-//! and what refers to its faces and edges (a fillet, an extension, a face split) still finds them,
-//! as #20545's `sampled_ends` does for sampled ends. A new surface loft has no mark, and a
-//! redefine that does not say it drops it; an edit in the Surface Loft dialog keeps it, as it
-//! keeps what else the dialog does not show. The last release opens a design with this change with a warning about the
-//! newer format, builds every such loft sampled, as it always did, and keeps the field it cannot
-//! read when saving.
+//! A Surface Loft through sections on 3D sketch curves (a sketch's wires), with both ends `g0` and
+//! no guide rails, runs through the sections' own curves exactly (#32055), as one with guide rails
+//! already did. Older builds blended it through points sampled along each section, which rounded
+//! the sections' corners and ran past them, in one face. This step marks every such saved surface
+//! loft `sampled_sections`, so a design saved before keeps the surface it was saved with and what
+//! refers to its faces and edges (a fillet, an extension, a face split) still finds them, as
+//! #20545's `sampled_ends` does for sampled ends. A new surface loft has no mark, and a redefine
+//! that does not say it drops it; an edit in the Surface Loft dialog keeps it, as it keeps what
+//! else the dialog does not show. The last release opens a design with this change with a warning
+//! about the newer format, builds every such open-section loft sampled, as it always did, and keeps
+//! the field it cannot read when saving. A loft between closed 3D sketch sections (#32025) it
+//! refuses, as it always did: only the exact loft builds those.
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
