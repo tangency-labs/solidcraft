@@ -10432,6 +10432,42 @@ fn a_hole_in_a_placed_component_redefined_with_its_stored_to_point_keeps_the_pla
     assert!(matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { to_ref: Some(_), .. }), "{:?}", f.kind);
 }
 
+/// #34482: in an inch design, hole reference distances written as fractions (`3/8`, `1/2`) must
+/// be evaluated in inches during feature rebuild, not millimetres.
+#[test]
+fn hole_references_with_fractions_in_inch_design_build_in_inches() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "solid.box", json!({"length": "2 in", "width": "1 in", "height": "0.5 in", "corner": [0, 0, 0]}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({
+            "position": [25.4, 12.7, 12.7],
+            "diameter": "0.25 in",
+            "depth": "0.25 in",
+            "references": [
+                {"edge": [25.4, 0, 12.7], "distance": "3/8"},
+                {"edge": [50.8, 12.7, 12.7], "distance": "1/2"}
+            ]
+        }),
+    );
+    let body = s.model.state().body("Body1").unwrap().body.clone();
+    let axes: Vec<[f64; 2]> = body
+        .record()
+        .faces
+        .iter()
+        .filter_map(|f| match &f.surface {
+            solidcraft_kernel::api::record::brep::Surface::Cylinder { frame, .. } => Some([frame.origin[0], frame.origin[1]]),
+            _ => None,
+        })
+        .collect();
+    assert!(!axes.is_empty(), "expected a cylindrical hole face");
+    for [x, y] in &axes {
+        assert!((x - 38.1).abs() < 1e-6 && (y - 9.525).abs() < 1e-6, "expected hole axis at (38.1, 9.525), got ({x}, {y})");
+    }
+}
+
 /// A `timeline.edit` that replaces a Hole's To plane with a point on a face makes that point a
 /// face pick again: it takes the face's name, as a hole made to that point does (#8527).
 #[test]
