@@ -1,0 +1,1 @@
+offset: a ball's bore rim chamfered down the bore its whole length, in a chamfer put back by Move/Offset Faces, builds the cone from the bore's far rim, where it was refused
