@@ -713,7 +713,21 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   End of its own (cut square at the smooth vertex, or run on onto the wall where the End reads
   the edge the wall cut as turning towards the blend). A size at which that step is not built
   (the round of the closing face too large without the wall, or none of it left outside the
-  wall) is refused as too large, not as a face no size fits. One such vertex is built in the
+  wall) is refused as too large, not as a face no size fits. The same construction carries on
+  an open run of planar walls with one leaning over the flat face (an overhang, T-7242), each
+  wall along its own slope as a half-space, and the two kinds of feet that close no loop meet
+  in three places. The plan (`solidcore-blend` `round_into_wall::plan`) settles the feet of the
+  walls ruled along the face's normal first: where each of their chains closes into a loop or
+  is such a cylinder's foot, the loops and cylinders are planned, and the planes off square to
+  the face beside them in their runs; where it does not, no loop or cylinder of that face is
+  planned and the planes square to it join those runs, of which only a run with a leaning wall
+  is planned. A round refused as having no room on the flat face is built this way under one
+  condition, a planned wall that leaves none at any size: one leaning over the face, or one
+  whose foot ends on the rounded edge. And where the build with the columns of such feet gives
+  nothing, the round is built with the columns of the faces whose feet all close into loops,
+  alone, as before either kind was planned (not for a round refused as having no room, which
+  was not built then); only where those give nothing too does a refusal stand, the kernel's
+  beside a run of planes, too large beside a cylinder's foot. One such vertex is built in the
   kernel: two plane faces that only
   touch there, sharing no edge (a flat cut tangent to a cone's top rim), with two rounded edges
   on each, all four of one radius, convex, leaving the vertex along the planes' common line.

@@ -3709,10 +3709,11 @@ fn blend_impl_in(
         // the face narrows to a point where the wall's foot touches the edge: the blend on the
         // part without the wall's solid, the part's material within the wall carried on
         // through the face given back ([`round_into_wall::blend_into_walls`]).
-        // (tangency-labs/solidcraft#18424) A wall's foot left open, ending on the picked edge
-        // where the face narrows to a point, is such a wall too, and there the edge of the
-        // narrowing face picked alone is refused as having no room: that refusal is taken
-        // here only where the kernel plans a foot left open.
+        // A blend refused as having no room on that face is taken here too, but built only
+        // where the kernel plans a wall that leaves none at any size: (T-7242) a wall leaning
+        // over the face, or (tangency-labs/solidcraft#18424) a wall whose foot is left open,
+        // ending on the picked edge where the face narrows to a point (the edge of the
+        // narrowing face picked alone is refused so).
         Err(refused)
             if matches!(kind, Blend::Round | Blend::Chamfer)
                 && in_turn == InTurn::No
@@ -3730,9 +3731,9 @@ fn blend_impl_in(
                 ) =>
         {
             let note = crate::session::note();
-            let open_only = matches!(refused, Error::NoRoom);
+            let no_room = matches!(refused, Error::NoRoom);
             match round_into_wall::blend_into_walls(
-                body, order, kind, edges, &each, options, open_only,
+                body, order, kind, edges, &each, options, no_room,
             ) {
                 Ok(Some(round_into_wall::IntoWalls::Made(made))) => {
                     return Ok(Blended {
