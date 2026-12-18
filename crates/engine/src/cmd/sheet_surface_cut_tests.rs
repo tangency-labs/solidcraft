@@ -2498,22 +2498,14 @@ fn a_cut_across_a_bend_that_lands_on_the_next_face_keeps_that_wall() {
     let mut up = bent_wall();
     let before = exact_volume(&up);
     assert!((before - whole).abs() < 1e-6 * whole, "before the cut: {before} vs {whole}");
-    run(
-        &mut up,
-        "solid.box",
-        json!({"corner": [40, 30, -10], "length": 20, "width": 18, "height": 20, "operation": "cut", "name": "Cut"}),
-    );
+    run(&mut up, "solid.box", json!({"corner": [40, 30, -10], "length": 20, "width": 18, "height": 20, "operation": "cut", "name": "Cut"}));
     let got = exact_volume(&up);
     assert!((got - want).abs() < 1e-4 * want, "the upright wall stays: {got} vs {want}");
     let (_, max_y, max_z, _) = plate_bounds(&up);
     assert!((max_z - 40.0).abs() < 1e-6 && (max_y - 50.0).abs() < 1e-6, "the wall still stands: y {max_y} z {max_z}");
 
     let mut side = bent_wall();
-    run(
-        &mut side,
-        "solid.box",
-        json!({"corner": [40, 46, 2], "length": 20, "width": 9, "height": 18, "operation": "cut", "name": "Cut"}),
-    );
+    run(&mut side, "solid.box", json!({"corner": [40, 46, 2], "length": 20, "width": 9, "height": 18, "operation": "cut", "name": "Cut"}));
     let got = exact_volume(&side);
     assert!((got - want).abs() < 1e-4 * want, "the base stays: {got} vs {want}");
     let (min_y, _, max_z, _) = plate_bounds(&side);
