@@ -1972,9 +1972,8 @@ impl std::fmt::Display for Error {
             // the status stays in the words: it is what the bare status said before
             Error::NoSectorForNewEdgeuse => write!(
                 f,
-                "solidcore failed (status {}): building the result's faces, no radial sector of \
-                 an edge takes a new face's edge use",
-                FAILED
+                "solidcore failed (status {FAILED}): building the result's faces, no radial \
+                 sector of an edge takes a new face's edge use"
             ),
             Error::NotOneFoot { found } => write!(
                 f,
