@@ -849,8 +849,12 @@ impl SurfOfRevolution {
 
     /// Not upstream: the sweep circle `circle` at the generator's NURB parameter `t` with its
     /// angles measured from the generator's own point there, where that point is not in the
-    /// direction of the placement's X axis; `None` where it is, to the angle and the
-    /// distance [`same_point_angles`] takes for one point.
+    /// direction of the placement's X axis; `None` where it is, to the rounding of the
+    /// circle's coordinates: the chord the angle makes on the circle, `SM_EFF_ZERO * (1 +
+    /// scale)`, the distance [`same_point_angles`] takes for one point. The chord alone, not
+    /// the angle: a kept circle leaves the NURB off its formula by that chord (a line 1e-6
+    /// off the X axis's half plane at radius 1 was 1e-6 off with an angle of 1e-4 degrees
+    /// allowed), and below it the angle is the rounding of the circle's own point.
     ///
     /// The surface turns its generator by `u` ([`Self::evaluate_step`]; ISO 10303-42
     /// `surface_of_revolution`), so `u = 0` is the generator wherever it lies about the
@@ -869,9 +873,10 @@ impl SurfOfRevolution {
         let out = self.gen()?.evaluate_point(k, t)? - self.position.origin();
         let turned = det::atan2(out.dot(y), out.dot(x));
         let scale = circle.position().origin().max_dimension() + circle.radius().abs();
-        if turned.abs() <= EFF_ZERO_DEG * PI / 180.0
-            || circle.radius().abs() * turned.abs() <= EFF_ZERO * (1.0 + scale)
-        {
+        // kept where the circle's own point is off the X axis by no more than the rounding of the
+        // circle's coordinates: the angle measured there is that rounding, and turning by it moves
+        // the converter by noise
+        if circle.radius().abs() * turned.abs() <= EFF_ZERO * (1.0 + scale) {
             return Ok(None);
         }
 
@@ -3135,6 +3140,63 @@ mod tests {
                 assert_converts(&format!("X axis {x:?}, [{start}, {end}]"), s);
             }
         }
+    }
+
+    /// A profile a hair off the X axis's half plane is measured from itself too: the line from
+    /// `(1, 1e-6, 0)` to `(1, 1e-6, 1)` about z, the placement's X axis `(1, 0, 0)`, a whole
+    /// turn. Its circle's point is 1e-6 rad round from X, an angle below `EFF_ZERO_DEG` but a
+    /// chord of 1e-6 at radius 1, a million times the rounding of its coordinates. Kept for its
+    /// small angle, the circle left the NURB 1e-6 off the formula and the check refused it.
+    #[test]
+    fn a_profile_a_hair_off_the_x_axis_is_measured_from_itself() {
+        let k = k();
+        let mut l = Line::from_points(Vec3::new(1.0, 1e-6, 0.0), Vec3::new(1.0, 1e-6, 1.0), 3);
+        l.make_nurb().unwrap();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0);
+        let mut s = SurfOfRevolution::new(
+            &k,
+            Curve::from(l),
+            Vec3::ZERO,
+            Vec3::X,
+            Vec3::Y,
+            domain,
+            false,
+        )
+        .unwrap();
+        s.make_nurb(&k).unwrap();
+        assert_converts("a line 1e-6 off the X axis's half plane", s);
+    }
+
+    /// A circle whose point is off the X axis by no more than the rounding of its coordinates
+    /// is kept bit for bit: a cubic in a plane through the axis, `(1e-13, 0)` to `(3, 2)` in
+    /// radius and height, about the z axis through `(1000, -1000, 1000)`. The direction from
+    /// the axis to the converter's circle point there is that rounding, so turning the circle
+    /// by it moves the converter by noise (the NURB 7.3e-13 off its formula against 5.3e-13).
+    #[test]
+    fn a_circle_off_its_x_axis_by_its_rounding_is_kept() {
+        let k = k();
+        let o = Vec3::new(1000.0, -1000.0, 1000.0);
+        let pts: Vec<[f64; 3]> = [(1e-13, 0.0), (1.0, 0.5), (2.5, 1.2), (3.0, 2.0)]
+            .iter()
+            .map(|&(r, h)| [o.x + r, o.y, o.z + h])
+            .collect();
+        let domain = Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0);
+        let mut s = SurfOfRevolution::new(
+            &k,
+            cubic(&pts, 0.0, 1.0),
+            o,
+            Vec3::X,
+            Vec3::Y,
+            domain,
+            false,
+        )
+        .unwrap();
+        s.make_nurb(&k).unwrap();
+        let Some(CurveKind::Ellipse(e)) = s.polar_curve.as_ref().map(Curve::kind) else {
+            panic!("the polar curve is a circle");
+        };
+        assert_eq!(e.position().x_axis(), Vec3::X);
+        assert!(off_the_formula(&k, &s) <= 1.0);
     }
 
     /// A trim that leaves the far side of a profile across the axis moves the NURB's start to
