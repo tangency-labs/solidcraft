@@ -268,7 +268,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<TimelineInspectResult>)
         .params(
         "group: folder id → group, name, parent, features, joints; or feature: id|name → type, definition (the fields timeline.edit's set changes, with their current values; \
-         a fillet's and a chamfer's always give tangent_chain), pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
+         a fillet's and a chamfer's always give tangent_chain), position_now?: [x,y,z] (a hole placed by expressions or at one sketch point: where they place it now; definition's position keeps the point it was made at), \
+         pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
          as the design file stores them and timeline.export_script writes them; left out when it stores none), \
          inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning, \
          report? (what the last build counted, for features that keep it: Living Hinge's slots to band_width_mm)",
@@ -786,6 +787,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // Pin surviving features' evaluated body names before deleting, so disambiguated names
     // (e.g. `VIS (3)`) do not slide down into freed suffixes.
     s.pin_body_names();
+    let made = s.made_bodies();
     let feature_bodies: Vec<(u64, Vec<String>)> =
         s.doc.features.iter().filter(|f| !f.body_names.is_empty()).map(|f| (f.id, f.body_names.clone())).collect();
     let inputs: Vec<(u64, Vec<String>)> = s.doc.features.iter().map(|f| (f.id, f.param_names.clone())).collect();
@@ -834,6 +836,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.clear_selection();
     s.refresh();
+    s.forget_deleted_bodies(deleted_bodies.into_iter().chain(made.into_iter().filter(|(f, _)| gone_ids.contains(f)).map(|(_, name)| name)).collect());
     let failing = match &rolled_back {
         Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
         None => super::newly_failing_features(s, &worked),
@@ -1993,6 +1996,9 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let marker = s.doc.marker.unwrap_or(usize::MAX);
     let rolled_back = s.doc.features.iter().position(|x| x.id == id).is_some_and(|i| i >= marker);
     let r = s.model.result(id);
+    // A hole that follows parameters or a sketch point is drilled where they put it now; its
+    // stored `position` is the point it was made at.
+    let position_now = s.doc.hole_position_now(&s.model.state(), f).map(|p| [p.x, p.y, p.z]);
     let info = FeatureInfo {
         id: f.id,
         name: f.name.clone(),
@@ -2001,6 +2007,7 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
         suppressed: f.suppressed,
         rolled_back,
         definition: def,
+        position_now,
         pick_names: has_pick_names.then_some(pick_names),
         omitted,
         inputs,
@@ -2214,6 +2221,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     resolve_feature_names(&mut v, &s.doc, f.component, cmd)?;
     let mut nf: Feature = serde_json::from_value(v.clone()).map_err(|e| bad(cmd, format!("invalid feature: {e}")))?;
     nf.id = f.id;
+    // The default pick stays with the features whose default it is, also across an edit that
+    // turns an extrude thin (#33362).
+    super::features::check_drawn_material(&nf.kind, cmd)?;
     if set.get("body_names").is_some() {
         // The names a body is made with are checked as `body.rename` and the commands that make bodies check them.
         super::features::checked_body_names(&mut nf.body_names).map_err(|e| bad(cmd, e))?;
@@ -2598,9 +2608,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // A one-sided extrude made symmetric remembers the way it went, so what was picked on its
     // start cap is still found on the cap facing the same way.
     solidcraft_doc::keep_one_sided_direction(&s.model, &f, &mut nf);
-    let copy_sources = super::features::copy_sources_of(&nf.kind);
+    let copy_sources = super::features::copy_sources_of(s, Some(id), &nf.kind);
     let previous_copy_sources: std::collections::HashMap<String, String> = if copy_sources.is_some() {
-        super::features::copy_sources_of(&f.kind)
+        super::features::copy_sources_of(s, Some(id), &f.kind)
             .and_then(|old_sources| super::features::copy_pairs_for(s, id, &old_sources))
             .map(|pairs| pairs.into_iter().collect())
             .unwrap_or_default()
@@ -5205,6 +5215,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         *after = *before;
     }
+    // A reversed plane stays turned over the way it was saved (#30164): one seen from behind
+    // about its y axis (written by hand or by a script) keeps that, so its x axis does not swing.
+    if let (
+        FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::Flipped { about_y: before, .. } },
+        FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::Flipped { about_y: after, .. } },
+    ) = (&old.kind, &mut new.kind)
+    {
+        *after = *before;
+    }
     if let (FeatureKind::Hole { points: Some(before), .. }, FeatureKind::Hole { points: Some(after), .. }) = (&old.kind, &mut new.kind) {
         after.legacy_face_roles = before.legacy_face_roles && before.sketch == after.sketch && before.ids == after.ids;
     }
@@ -5398,9 +5417,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let left_frame = new.profile_frame;
     let new_cuts = solidcraft_doc::keeps_removed_material(&new.kind);
-    let copy_sources = super::features::copy_sources_of(&new.kind);
+    let copy_sources = super::features::copy_sources_of(s, Some(id), &new.kind);
     let previous_copy_sources: std::collections::HashMap<String, String> = if copy_sources.is_some() {
-        super::features::copy_sources_of(&old.kind)
+        super::features::copy_sources_of(s, Some(id), &old.kind)
             .and_then(|old_sources| super::features::copy_pairs_for(s, id, &old_sources))
             .map(|pairs| pairs.into_iter().collect())
             .unwrap_or_default()
