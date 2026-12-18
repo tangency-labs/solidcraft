@@ -3025,7 +3025,7 @@ fn each_slot_reaches_its_own_reference() {
     let mut kinds = [
         (DimensionKind::Linear { a: point("a"), b: point("b"), direction, reading }, vec![(a, "corner a"), (b, "corner b")]),
         (DimensionKind::Length { edge: edge("e"), direction, reading }, vec![(SlotParam::Edge, "edge e")]),
-        (DimensionKind::Angle { a: edge("a"), b: edge("b"), reading, other_side: false }, vec![(a, "edge a"), (b, "edge b")]),
+        (DimensionKind::Angle { a: edge("a").into(), b: AngleArm::axis(face("b")), reading, other_side: false }, vec![(a, "edge a"), (b, "face b")]),
         (DimensionKind::Radial { edge: edge("e"), diameter: false }, vec![(SlotParam::Edge, "edge e")]),
         (
             DimensionKind::Chain { points: vec![point("0"), point("1")], direction },
@@ -3046,6 +3046,8 @@ fn each_slot_reaches_its_own_reference() {
                 Ok(Slot::Point(ModelPoint::Intersection(_))) => Some("intersection".into()),
                 Ok(Slot::Point(ModelPoint::Crossing(c))) => Some(c.crossing.edge.name.clone()),
                 Ok(Slot::Face(f)) => Some(f.name.clone()),
+                Ok(Slot::Arm(AngleArm::Edge(e))) => Some(e.name.clone()),
+                Ok(Slot::Arm(AngleArm::Axis(line))) => Some(line.axis.name.clone()),
                 Err(e) => {
                     assert!(e.to_string().contains("this dimension's slots are"), "{e}");
                     None
@@ -6481,6 +6483,178 @@ fn edge_on_circle_linear_dimension_extension_lines_start_outside_rim() {
         assert!((exts[0][0].y - (centre.y + sign * 11.0)).abs() < 1e-6, "left ext start {:?}", exts[0][0]);
         assert!((exts[1][0].y - (centre.y + sign * 7.0)).abs() < 1e-6, "step ext start {:?}", exts[1][0]);
     }
+}
+
+/// The inclined hole of #33251: a shaft Ø40 x 60 along Z from the origin, called Shaft, and a hole
+/// Ø6 through it, called Hole, whose axis runs at `tilt` (30°) above X in the XZ plane and crosses
+/// the shaft's axis at z = 30: 60° to the shaft's axis. Seen from the front, both axes lie in the
+/// view's plane.
+fn inclined_hole() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "tilt", "expression": "30 deg"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 60, "base": [0, 0, 0], "axis": "Z", "body_name": "Shaft"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 3, "height": 80, "base": ["-40 mm * cos(tilt)", 0, "30 mm - 40 mm * sin(tilt)"],
+        "axis": ["cos(tilt)", 0, "sin(tilt)"], "operation": "cut", "targets": ["Shaft"], "name": "Hole"}),
+    );
+    s
+}
+
+/// A point on the hole's wall and one on the shaft's, as `{axis}` picks their faces.
+const HOLE_WALL: [f64; 3] = [0.0, 3.0, 30.0];
+const SHAFT_WALL: [f64; 3] = [0.0, 20.0, 5.0];
+
+/// An angle takes a cylinder's axis as a line (#33251): the hole's axis reads 60° to the shaft's,
+/// 120° on its other side, 60° as a true angle; an edge beside an axis as angles always took one
+/// (the shaft's top rim, seen edge-on, square to its axis). The edge is saved bare, as before, and
+/// the axis by its face. It follows the model, the hole tilted to 45°, and reads the same once the
+/// design is saved and opened again.
+#[test]
+fn an_angle_reads_between_a_holes_axis_and_a_shafts() {
+    let (mut s, view) = drawn_from_the_front(inclined_hole());
+    let drawing = s.drawing("test").unwrap().id;
+    let (hole, shaft) = (json!({"axis": HOLE_WALL}), json!({"axis": SHAFT_WALL}));
+    let between = add(&mut s, view, json!({"angle": {"a": hole, "b": shaft}}));
+    reads(&between, 60.0, "60.00°");
+    assert_eq!((between["exact"].as_bool(), between["foreshortened"].as_bool()), (Some(true), Some(false)), "{between}");
+    reads(&add(&mut s, view, json!({"angle": {"a": hole, "b": shaft, "other_side": true}})), 120.0, "120.00°");
+    reads(&add(&mut s, view, json!({"angle": {"a": hole, "b": shaft, "reading": "true"}})), 60.0, "60.00°");
+    let rim = add(&mut s, view, json!({"angle": {"a": [20, 0, 60], "b": shaft}}));
+    reads(&rim, 90.0, "90.00°");
+    let saved = &rim["record"]["kind"]["angle"];
+    assert!(saved["a"]["body"].as_str() == Some("Shaft") && saved["a"].get("axis").is_none(), "{saved}");
+    assert_eq!(saved["b"]["axis"]["body"], json!("Shaft"), "{saved}");
+    // `{edge}` names an edge as an intersection's line does, the same edge.
+    let wrapped = add(&mut s, view, json!({"angle": {"a": {"edge": [20, 0, 60]}, "b": shaft}}));
+    assert_eq!(wrapped["record"]["kind"], rim["record"]["kind"]);
+
+    let id = between["dimension"].clone();
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "parameters.change", json!({"name": "tilt", "expression": "45 deg"}));
+    run(&mut s, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    reads(&run(&mut s, INSPECT, json!({"dimension": id})), 45.0, "45.00°");
+
+    let mut opened = reopened(&mut s, drawing, "inclined-hole.solidcraft");
+    reads(&run(&mut opened, INSPECT, json!({"dimension": id})), 45.0, "45.00°");
+
+    // The shaft renamed: both axes follow it.
+    in_the_model(&mut opened, "body.rename", json!({"body": "Shaft", "name": "Rod"}));
+    let renamed = run(&mut opened, INSPECT, json!({"dimension": id}));
+    reads(&renamed, 45.0, "45.00°");
+    assert_eq!(renamed["record"]["kind"]["angle"]["a"]["axis"]["body"], json!("Rod"), "{renamed}");
+    assert_eq!(renamed["record"]["kind"]["angle"]["b"]["axis"]["body"], json!("Rod"), "{renamed}");
+}
+
+/// An axis out of the view's plane reads as the view shows it, foreshortened, and as a true angle
+/// in space: a hole at 60° to the shaft's axis, leaning towards the viewer, reads atan(0.75 / 0.5)
+/// = 56.31° from the front and 60° true.
+#[test]
+fn an_axis_out_of_the_views_plane_reads_foreshortened() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 60, "base": [0, 0, 0], "axis": "Z", "body_name": "Shaft"}));
+    // Its axis (0.75, √3/4, 0.5), a unit vector, through (0, 0, 30).
+    let axis = [0.75, 3f64.sqrt() / 4.0, 0.5];
+    let base = [-40.0 * axis[0], -40.0 * axis[1], 30.0 - 40.0 * axis[2]];
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 80, "base": base, "axis": axis, "operation": "cut", "targets": ["Shaft"]}));
+    let (mut s, view) = drawn_from_the_front(s);
+    // On the hole's wall: 3 from its axis at (0, 0, 30), square to it in the XZ plane.
+    let across = [-0.5 / 0.75f64.det_hypot(0.5), 0.0, 0.75 / 0.75f64.det_hypot(0.5)];
+    let wall = [3.0 * across[0], 3.0 * across[1], 30.0 + 3.0 * across[2]];
+    let lines = json!({"a": {"axis": wall}, "b": {"axis": SHAFT_WALL}});
+    let seen = add(&mut s, view, json!({"angle": lines}));
+    let shown = 0.75f64.det_atan2(0.5).to_degrees();
+    reads(&seen, shown, &format!("{shown:.2}°"));
+    assert_eq!(seen["foreshortened"], json!(true), "{seen}");
+    let mut true_lines = lines.clone();
+    true_lines["reading"] = json!("true");
+    let in_space = add(&mut s, view, json!({"angle": true_lines}));
+    assert_eq!(in_space["text"], json!("60.00°"), "{in_space}");
+    assert!((in_space["value"].as_f64().unwrap() - 60.0).abs() < 1e-9, "{in_space}");
+}
+
+/// An axis on a part placed in an assembly is found through its occurrence path: two pipes, each
+/// its own component's, at 57.3° to each other.
+#[test]
+fn an_angle_takes_the_axis_of_a_placed_part() {
+    let mut s = Session::default();
+    let one = run(&mut s, "component.create", json!({"name": "Pipe1"}))["occurrence"].clone();
+    run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 50, "base": [-70, 0, 0], "axis": "X", "body_name": "Pipe1"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let two = run(&mut s, "component.create", json!({"name": "Pipe2"}))["occurrence"].clone();
+    run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 60, "base": [20, 0, 0], "axis": "X", "body_name": "Pipe2"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Pipe2"], "axis": [0, 1, 0], "angle": -57.3}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let (f1, f2) = (cylinder_face_index(&s, "Pipe1"), cylinder_face_index(&s, "Pipe2"));
+    let (mut s, view) = drawn_from_the_front(s);
+    let a = json!({"axis": {"body": "Pipe1", "index": f1, "path": [one]}});
+    let b = json!({"axis": {"body": "Pipe2", "index": f2, "path": [two]}});
+    let between = add(&mut s, view, json!({"angle": {"a": a, "b": b, "other_side": true}}));
+    reads(&between, 180.0 - 57.3, "122.70°");
+    assert_eq!(between["record"]["kind"]["angle"]["b"]["axis"]["path"], json!([two]), "{between}");
+}
+
+/// An axis the view looks along draws no line, so an angle to it is refused: the shaft's from the
+/// top. A face with no axis is refused as an intersection's line is, and a line given as both an
+/// edge and an axis is refused by its shape.
+#[test]
+fn an_angle_to_an_axis_the_view_cannot_draw_is_refused() {
+    let (mut s, top) = drawn_from(inclined_hole(), NamedView::Top);
+    let end_on = refused_alike(&mut s, &json!({"view": ids::encode(top), "kind": {"angle": {"a": {"axis": HOLE_WALL}, "b": {"axis": SHAFT_WALL}}}}));
+    assert!(end_on.contains("looks along"), "{end_on}");
+    let (mut s, view) = drawn_from_the_front(inclined_hole());
+    let view = ids::encode(view);
+    let flat = refused_alike(&mut s, &json!({"view": view, "kind": {"angle": {"a": {"axis": [0, 0, 60]}, "b": {"axis": SHAFT_WALL}}}}));
+    assert!(flat.contains("has no axis"), "{flat}");
+    let both = refused(&mut s, json!({"view": view, "kind": {"angle": {"a": {"axis": HOLE_WALL, "edge": [20, 0, 60]}, "b": {"axis": SHAFT_WALL}}}}));
+    assert!(both.contains("a line is {edge: an edge} or {axis: a cylinder or cone face}"), "{both}");
+    // An edge given wrongly gets an edge's own answer; a shape that is no line, the shapes a line takes.
+    let shaft = json!({"axis": SHAFT_WALL});
+    let index = refused(&mut s, json!({"view": view, "kind": {"angle": {"a": {"body": "Shaft", "index": -1}, "b": shaft}}}));
+    assert!(index.contains("an edge's `index` is a whole number"), "{index}");
+    let path = refused(&mut s, json!({"view": view, "kind": {"angle": {"a": {"body": "Shaft", "index": 0, "path": [0]}, "b": shaft}}}));
+    assert!(path.contains("`path` is the ids of at most"), "{path}");
+    let neither = refused(&mut s, json!({"view": view, "kind": {"angle": {"a": "the hole", "b": shaft}}}));
+    assert!(neither.contains("an angle's line is an edge"), "{neither}");
+    assert!(s.drawing("test").unwrap().dimensions.is_empty());
+}
+
+/// A cone's axis is a line too: a cone cut into the box, upright, square to its top front edge.
+#[test]
+fn an_angle_takes_a_cones_axis() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"}));
+    run(&mut s, "solid.cone", json!({"base": [40, 20, 5], "radius": 10, "height": 20, "operation": "cut", "targets": ["Box"]}));
+    let (mut s, view) = drawn_from_the_front(s);
+    // Halfway up, the cone's radius is 5.
+    let wall = [40.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 20.0 - 5.0 * std::f64::consts::FRAC_1_SQRT_2, 15.0];
+    reads(&add(&mut s, view, json!({"angle": {"a": {"axis": wall}, "b": [40, 0, 30]}})), 90.0, "90.00°");
+}
+
+/// An angle's axis lost with its hole is repaired by a face of the new one, and only by a face: an
+/// edge goes to an edge's line.
+#[test]
+fn a_lost_axis_of_an_angle_is_repaired_by_a_face() {
+    let (mut s, view) = drawn_from_the_front(inclined_hole());
+    let drawing = json!({"drawing": ids::encode(s.drawing("test").unwrap().id)});
+    let id = add(&mut s, view, json!({"angle": {"a": {"axis": HOLE_WALL}, "b": {"axis": SHAFT_WALL}}}))["dimension"].clone();
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "timeline.delete", json!({"feature": "Hole"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 3, "height": 80, "base": ["-40 mm * cos(tilt)", 0, "30 mm - 40 mm * sin(tilt)"],
+        "axis": ["cos(tilt)", 0, "sin(tilt)"], "operation": "cut", "targets": ["Shaft"], "name": "Again"}),
+    );
+    run(&mut s, "drawing.open", drawing);
+    assert_eq!(run(&mut s, INSPECT, json!({"dimension": id}))["status"], "lost");
+    let edge = s.execute(REPAIR, &json!({"dimension": id, "slot": "a", "pick": {"edge": [20, 0, 60]}})).unwrap_err().to_string();
+    assert!(edge.contains("this reference is an axis"), "{edge}");
+    let flat = s.execute(REPAIR, &json!({"dimension": id, "slot": "a", "pick": {"face": [0, 0, 60]}})).unwrap_err().to_string();
+    assert!(flat.contains("has no axis"), "{flat}");
+    let repaired = run(&mut s, REPAIR, json!({"dimension": id, "slot": "a", "pick": {"face": HOLE_WALL}}));
+    reads(&repaired, 60.0, "60.00°");
 }
 
 /// A tube Ø60 x 40 with a Ø30 bore, the bore's top edge chamfered 4 mm, drawn from the top, and a

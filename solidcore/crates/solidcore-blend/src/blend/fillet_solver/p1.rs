@@ -723,6 +723,11 @@ pub struct FilletSolver {
     /// ([`crate::blend::fillet_executive::session::FilletSession::prepare_chamfers`]),
     /// which its surface by its definition keeps (solidcore's, #2486).
     pub chamfer: Option<crate::surface::procedural_blend::chamfer::ChamferDefinition>,
+    /// Not upstream: whether [`FilletSolver::chamfer`]'s offsets are the ones whose feet are its
+    /// sizes along the faces' curves on an exact section
+    /// ([`crate::blend::chamfer_section::offsets`]), not the straight section's. A two-distance
+    /// round's exact conic between faces that bend in the section is built only from those.
+    pub chamfer_on_curves: bool,
     /// Not upstream (T-7073): where the chamfer holds two different setbacks at every station
     /// ([`FilletSolver::station_setbacks`]), rail 1's offset over rail 0's at the station last
     /// solved or read; the solver's radius is rail 0's offset and [`FilletSolver::set_offsets`]
@@ -924,6 +929,7 @@ impl FilletSolver {
             rail_end_names: RailEndNames::TrimCurveSide,
             end_plans: [None, None],
             chamfer: None,
+            chamfer_on_curves: false,
             station_ratio: 1.0,
             law_corner_pieces: Vec::new(),
         }
