@@ -1119,7 +1119,7 @@ impl crate::blend::blend_corner::chamfer::ChamferSolvers for SweptSessionSolvers
             SolverObject::ConstantRadius(s) if !FilletSolverOps::offset_radii_can_change(&**s)? => {
                 Some(ChamferSizeKind::Offsets)
             }
-            SolverObject::ConstantDistance(s) if s.solver.station_setback().is_none() => {
+            SolverObject::ConstantDistance(s) if s.solver.station_setbacks().is_none() => {
                 Some(ChamferSizeKind::Chord(s.distance()))
             }
             _ => None,
