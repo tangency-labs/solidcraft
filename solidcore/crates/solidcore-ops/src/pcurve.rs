@@ -122,6 +122,82 @@ pub fn complete_periodic_seams_noted(
         return Ok((None, None));
     }
     let mut kernel = solidcore::Kernel::default();
+    if record.faces.len() >= 16 {
+        let body_tol = record
+            .edges
+            .iter()
+            .map(|e| e.tolerance)
+            .chain(record.vertices.iter().map(|v| v.tolerance))
+            .fold(record.tolerance, f64::min);
+        let body_zone_tol = if body_tol.is_finite() && body_tol > 0.0 {
+            Some(solidcore::curve::from_parameters::zone_tolerance(body_tol))
+        } else {
+            None
+        };
+        let mut face_forward: Vec<Option<bool>> = vec![None; record.faces.len()];
+        for s in &record.shells {
+            if let solidcore_record::brep::Shell::Faces { faces, .. } = s {
+                for of in faces {
+                    if let Some(slot) = face_forward.get_mut(of.face as usize) {
+                        if slot.is_none() {
+                            *slot = Some(of.forward);
+                        }
+                    }
+                }
+            }
+        }
+        let any_needed = std::sync::atomic::AtomicBool::new(false);
+        let check_target = |face_idx: usize| -> bool {
+            if any_needed.load(std::sync::atomic::Ordering::Relaxed) {
+                return true;
+            }
+            let forward = face_forward
+                .get(face_idx)
+                .copied()
+                .flatten()
+                .unwrap_or(true);
+            let Some(sheet) = single_face_sheet(record, face_idx, forward) else {
+                any_needed.store(true, std::sync::atomic::Ordering::Relaxed);
+                return true;
+            };
+            let mut wk = solidcore::Kernel::default();
+            let Ok((mut b, ord)) = to_kernel_enclosing_first(&mut wk, &sheet, true) else {
+                any_needed.store(true, std::sync::atomic::Ordering::Relaxed);
+                return true;
+            };
+            if let Some(zt) = body_zone_tol {
+                b.set_tolerance(zt);
+            }
+            let Some(&f) = ord.faces.first() else {
+                any_needed.store(true, std::sync::atomic::Ordering::Relaxed);
+                return true;
+            };
+            let needed = !matches!(
+                solidcore::topology::face::p1::complete_imported_face_seams(&mut wk, &mut b, f),
+                Ok(None)
+            );
+            if needed {
+                any_needed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            needed
+        };
+        let needs_edit: Vec<bool> = if targets.len() >= 2 && !solidcore::works_alone(&kernel) {
+            solidcore::work_out_beside(&kernel, targets.len(), |_, idx| {
+                targets.get(idx).copied().is_none_or(check_target)
+            })
+            .map_or_else(
+                || targets.iter().copied().map(check_target).collect(),
+                |res| res.into_iter().map(solidcore::Beside::uncounted).collect(),
+            )
+        } else {
+            targets.iter().copied().map(check_target).collect()
+        };
+        if !any_needed.load(std::sync::atomic::Ordering::Relaxed)
+            && needs_edit.iter().all(|&needed| !needed)
+        {
+            return Ok((None, None));
+        }
+    }
     let (mut body, order) = to_kernel_enclosing_first(&mut kernel, record, true)
         .map_err(PeriodicSeamError::Conversion)?;
     let mut origins: BTreeMap<_, _> = order
@@ -187,6 +263,106 @@ pub fn complete_periodic_seams_noted(
         })
         .collect::<std::result::Result<Vec<_>, _>>()?;
     Ok((Some((completed, faces)), None))
+}
+
+/// Extracts face `face_idx` from `record` as an isolated one-face open sheet, preserving the
+/// exact face, edge, vertex, and record tolerances so `complete_imported_face_seams` can decide
+/// whether the face needs any seam completion without converting the whole body.
+fn single_face_sheet(
+    record: &solidcore_record::brep::Brep,
+    face_idx: usize,
+    forward: bool,
+) -> Option<solidcore_record::brep::Brep> {
+    use solidcore_record::brep as r;
+    use std::collections::BTreeMap;
+
+    let face = record.faces.get(face_idx)?;
+    let mut edge_map: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut vert_map: BTreeMap<u32, u32> = BTreeMap::new();
+    let mut edges: Vec<r::Edge> = Vec::new();
+    let mut vertices: Vec<r::Vertex> = Vec::new();
+
+    let mut intern_vertex = |old_v: u32| -> Option<u32> {
+        if let Some(&new_v) = vert_map.get(&old_v) {
+            return Some(new_v);
+        }
+        let v = record.vertices.get(old_v as usize)?;
+        let new_v = u32::try_from(vertices.len()).ok()?;
+        vertices.push(r::Vertex {
+            point: v.point,
+            tolerance: v.tolerance,
+        });
+        vert_map.insert(old_v, new_v);
+        Some(new_v)
+    };
+
+    let mut loops = Vec::with_capacity(face.loops.len());
+    for (li, l) in face.loops.iter().enumerate() {
+        let li_u32 = u32::try_from(li).ok()?;
+        match l {
+            r::Loop::Vertex { vertex } => {
+                let new_v = intern_vertex(*vertex)?;
+                loops.push(r::Loop::Vertex { vertex: new_v });
+            }
+            r::Loop::Edges { edges: uses } => {
+                let mut new_uses = Vec::with_capacity(uses.len());
+                for (pos, u) in uses.iter().enumerate() {
+                    let pos_u32 = u32::try_from(pos).ok()?;
+                    let new_e = if let Some(&mapped) = edge_map.get(&u.edge) {
+                        mapped
+                    } else {
+                        let old_e = record.edges.get(u.edge as usize)?;
+                        let v0 = intern_vertex(old_e.vertices[0])?;
+                        let v1 = intern_vertex(old_e.vertices[1])?;
+                        let mapped = u32::try_from(edges.len()).ok()?;
+                        edges.push(r::Edge {
+                            curve: old_e.curve.clone(),
+                            nurbs: old_e.nurbs.clone(),
+                            interval: old_e.interval,
+                            vertices: [v0, v1],
+                            tolerance: old_e.tolerance,
+                            uses: Vec::new(),
+                        });
+                        edge_map.insert(u.edge, mapped);
+                        mapped
+                    };
+                    edges.get_mut(new_e as usize)?.uses.push(r::EdgeUseRef {
+                        face: 0,
+                        r#loop: li_u32,
+                        position: pos_u32,
+                        upper: !u.forward,
+                    });
+                    new_uses.push(r::OrientedEdge {
+                        edge: new_e,
+                        forward: u.forward,
+                        pcurve: u.pcurve.clone(),
+                    });
+                }
+                loops.push(r::Loop::Edges { edges: new_uses });
+            }
+        }
+    }
+
+    Some(r::Brep {
+        version: record.version,
+        tolerance: record.tolerance,
+        regions: vec![r::Region {
+            shells: vec![0],
+            void: false,
+        }],
+        shells: vec![r::Shell::Faces {
+            faces: vec![r::OrientedFace { face: 0, forward }],
+            wires: Vec::new(),
+        }],
+        faces: vec![r::Face {
+            surface: face.surface.clone(),
+            nurbs: face.nurbs.clone(),
+            domain: face.domain,
+            loops,
+        }],
+        edges,
+        vertices,
+    })
 }
 
 /// Moves the end knots of each trim that lies within rounding of its edge's interval onto the
@@ -310,7 +486,7 @@ pub struct TrimFace<'a> {
 
 /// A kernel that makes the pcurves of a face's uses that have no closed form, keeping the given
 /// ones: for each loop, every use's pcurve on its edge's interval in its curve's direction.
-pub trait Trims {
+pub trait Trims: Sync {
     /// The pcurves of every loop's uses.
     ///
     /// # Errors
