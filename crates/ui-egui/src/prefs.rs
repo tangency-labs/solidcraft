@@ -8888,14 +8888,19 @@ mod tests {
     }
 
     #[test]
-    fn pen_card_says_the_desktop_reads_no_pens_until_one_is_heard() {
+    fn pen_card_asks_for_a_pen_until_one_is_heard() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.call("ui.prefs", json!({"language": "en"}));
         open_at(&mut h.app, PAGE_PEN);
         h.frames(4);
+        // A desktop build with no pen reader says so.
         assert!(h.widget("This build doesn't read pens yet. The web app does.").is_some());
-        assert!(h.widget("Touch the view with a pen to see what it can do.").is_none());
+        h.app.desktop_pen_reader = true;
+        h.frames(4);
+        assert!(h.widget("This build doesn't read pens yet. The web app does.").is_none());
+        let asks = "Touch the view with a pen to see what it can do. Some systems report a pen as a finger, and then it doesn't show up here.";
+        assert!(h.widget(asks).is_some());
         let mut frame = crate::input_sources::PointerFrame::default();
         frame.push(crate::input_sources::PointerEvent {
             buttons: 1,
@@ -8911,7 +8916,7 @@ mod tests {
         });
         h.app.pointers.begin_frame(frame, &[]);
         h.frames(4);
-        assert!(h.widget("This build doesn't read pens yet. The web app does.").is_none());
+        assert!(h.widget(asks).is_none());
         assert!(h.widget("In use").is_some());
     }
 

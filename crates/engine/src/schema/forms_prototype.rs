@@ -155,6 +155,11 @@ pub struct Quality {
     pub levels: usize,
 }
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Isolate {
+    pub isolated: bool,
+}
+#[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectionTool {
     Flatten,
@@ -480,6 +485,9 @@ pub struct ExtrudeDrag {
 }
 #[derive(Serialize, JsonSchema)]
 pub struct Reply {
+    /// Only the active Form is shown while sculpting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolated: Option<bool>,
     /// Retained authoring data whose external support needs explicit reattachment (null when
     /// there is none).
     #[serde(skip_serializing_if = "Option::is_none")]

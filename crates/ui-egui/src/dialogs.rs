@@ -1175,7 +1175,7 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     // `component.capture_position`: coalesce into one Undo step so one Undo restores the pre-move state.
     if matches!(d.kind, Kind::Move { .. }) {
         prepared.coalesce_undo("Move/Copy");
-    } else if d.editing.is_none() && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace)) {
+    } else if d.editing.is_none() && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
         prepared.coalesce_undo("Split Face");
     }
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
@@ -2032,6 +2032,16 @@ impl Dialog {
         {
             input.multi = true;
         }
+        // Split Face's tool takes the 3D curves selected, all of them (#22414). Curves selected in
+        // the sketch the command finished hold no sketch id yet: they are all taken, and named and
+        // kept to one if planar once the dialog knows that sketch (`name_finished_sketch`).
+        if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }))
+            && (crate::dialogs_surface::split_tool_takes_several(s, &preselection)
+                || preselection.iter().filter(|x| matches!(x, Sel::SketchCurve { sketch: None, .. })).count() > 1)
+            && let Some(input) = d.inputs.get_mut(crate::dialogs_surface::SPLIT_TOOL)
+        {
+            input.multi = true;
+        }
         crate::pattern_components::start_with_components(&mut d, s, &preselection);
         // Select All's bodies are distinct already: each is taken without scanning those before it
         // (56,000 bodies would otherwise be over a billion comparisons as the dialog opens).
@@ -2381,6 +2391,22 @@ impl Dialog {
         self.extra.insert("name_default".into(), json!(name.clone()));
         self.extra.insert("name".into(), json!(name));
         self
+    }
+
+    /// Split Face's tool: a curve selected in the sketch the command finished as it started is
+    /// held without that sketch's id. It is named by it, as a pick in the view names it, so the
+    /// curves of one sketch stay together (#22414).
+    pub(crate) fn name_finished_sketch(&mut self, s: &Session, sketch: u64) {
+        if matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }))
+            && let Some(tool) = self.inputs.get_mut(crate::dialogs_surface::SPLIT_TOOL)
+        {
+            crate::dialogs_surface::name_open_sketch(Some(sketch), &mut tool.items);
+            // Planar curves are one pick, as before 3D curves.
+            if !crate::dialogs_surface::split_tool_takes_several(s, &tool.items) {
+                tool.items.truncate(1);
+            }
+            tool.multi = crate::dialogs_surface::split_tool_takes_several(s, &tool.items);
+        }
     }
 
     /// Extrude and Revolve take the sketch they start from (#14128).
@@ -3561,7 +3587,25 @@ impl Dialog {
                 }
             }
         }
-        inp.toggle(picked);
+        // Split Face's tool: a plane, a face or a planar sketch's curve is the one pick, as
+        // before 3D curves (clicking it again keeps it, and the dialog moves on); 3D curves add up,
+        // and the input takes several picks while they are its picks.
+        if matches!(self.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) && self.active == crate::dialogs_surface::SPLIT_TOOL {
+            // Curves of the open sketch named by its id, as the view names them.
+            let mut picked = picked;
+            crate::dialogs_surface::name_open_sketch(s.active_sketch, &mut picked);
+            crate::dialogs_surface::name_open_sketch(s.active_sketch, &mut inp.items);
+            if crate::dialogs_surface::split_tool_pick_is_whole(s, &picked) {
+                inp.items = picked.into_iter().take(1).collect();
+            } else {
+                inp.multi = true;
+                inp.toggle(picked);
+                crate::dialogs_surface::tidy_split_tool(&mut inp.items);
+            }
+            inp.multi = crate::dialogs_surface::split_tool_takes_several(s, &inp.items);
+        } else {
+            inp.toggle(picked);
+        }
         self.focus = true;
         // A measurement is between two items: a third pick starts over from the last one. With
         // the panel's spacing option on, picks add up instead, as far as one measurement takes.
@@ -5660,7 +5704,7 @@ fn pick_replaces_stored_reference(d: &Dialog, index: usize) -> bool {
 
 /// Saved planes/vectors/axes are real inputs even when they have no selection chip.
 fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> {
-    if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace)) {
+    if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
         return match index {
             0 => Some(crate::dialogs_surface::SPLIT_MISSING_TARGET),
             1 => Some("plane"),
@@ -5717,7 +5761,7 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
         match &d.kind {
             Kind::Draft { .. } => return Some("neutral"),
             Kind::ReplaceFace => return Some("target"),
-            Kind::Surface(crate::dialogs_surface::Surf::SplitFace | crate::dialogs_surface::Surf::Trim { .. }) => return Some("plane"),
+            Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. } | crate::dialogs_surface::Surf::Trim { .. }) => return Some("plane"),
             Kind::Surface(crate::dialogs_surface::Surf::Extend { .. }) if d.extra.get("up_to").is_some_and(|v| v.get("origin").is_some()) => {
                 return Some("up_to");
             }
@@ -6001,7 +6045,11 @@ fn apply_pick_events(d: &mut Dialog, s: &Session, events: PickEvents) -> bool {
     // The row under the pointer lights its item in the view; rows of inputs drawn elsewhere
     // keep theirs.
     let ours = |h: &Option<(usize, Sel)>| {
-        h.as_ref().is_some_and(|(i, _)| drawn.contains(i) && !crate::boundary_curves::lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, *i))
+        h.as_ref().is_some_and(|(i, _)| {
+            drawn.contains(i)
+                && !crate::boundary_curves::lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, *i)
+                && !crate::dialogs_surface::split_tool_cards(s, &d.kind, &d.inputs, *i)
+        })
     };
     let mut repaint = false;
     if hovered.is_some() || ours(&d.list_hover) {
@@ -6099,7 +6147,8 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         let show_list = inp.multi
             && d.listed == Some(i)
             && (!inp.items.is_empty() || !missing.is_empty())
-            && !crate::boundary_curves::lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, i);
+            && !crate::boundary_curves::lists_curves(&d.boundary_groups, s, &d.kind, &d.inputs, i)
+            && !crate::dialogs_surface::split_tool_cards(s, &d.kind, &d.inputs, i);
         let faces = if i == 0 && show_list { shell.as_deref() } else { None };
         let listing = (show_list && faces.is_none()).then(|| pick_list::Listing::get(d, s, i, inp));
         let gone = if show_list { missing.len() } else { 0 };
@@ -7871,6 +7920,16 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         let actions_width = actions_width.min((vp.width() - t.space_24).max(0.0));
         panel.width((card_width(&d) + label_grow).max(actions_width).min(max_width)).grow_label(grow_key)
     };
+    let x = panel.bounded_anchor(ctx).x;
+    let width = panel.width.min(drag_bounds.width().max(0.0));
+    let column = match side {
+        crate::frame::Side::Right => egui::Rangef::new(x - width, x),
+        crate::frame::Side::Left => egui::Rangef::new(x, x + width),
+    };
+    // Weld fills the tool height. Docked beside the bar the card keeps the bar's level, which is the
+    // room it was given, so History does not shorten it.
+    let held_by_bar = by_bar.is_some() && moved == egui::Vec2::ZERO;
+    let panel = panel.height_bottom((!weld && !held_by_bar).then(|| crate::shell::bottom_readout_under(app, drag_bounds, column).bottom()));
     let reset_scroll = d.reset_scroll;
     let panel = panel.reset_scroll(
         reset_scroll && matches!(d.kind, Kind::Appearance(_) | Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. }) | Kind::ShaftSpline(_)),

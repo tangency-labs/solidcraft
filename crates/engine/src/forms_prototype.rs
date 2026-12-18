@@ -43,6 +43,9 @@ struct Snapshot {
     parameters: Parameters,
     symmetry: Option<solidcraft_feature_forms::symmetry::Symmetry>,
     hierarchy: Option<solidcraft_feature_forms::hierarchy::Hierarchy>,
+    /// The staged Finish operation Undo or Redo brings back with this state. Only the two
+    /// sides of Make Independent Form hold one: no other step changes the operation.
+    finish_operation: Option<Option<String>>,
     frozen: BTreeSet<usize>,
 }
 
@@ -71,6 +74,8 @@ pub(crate) struct RepairContext {
 
 #[derive(Clone)]
 pub struct Form {
+    /// Transient viewport choice. Never part of the design or of sculpt history.
+    pub isolated: bool,
     /// Retained authoring data whose external support needs explicit reattachment.
     pub repair: Option<String>,
     pub(crate) repair_context: Option<RepairContext>,
@@ -390,6 +395,7 @@ impl Form {
         let local_vertices = Arc::from(surface.vertices.as_slice());
         let surface = placement::placed_surface(surface, &placement);
         Ok(Self {
+            isolated: false,
             repair: None,
             repair_context: None,
             imported,
@@ -1009,6 +1015,7 @@ impl Form {
             parameters: self.parameters.clone(),
             symmetry: self.symmetry.clone(),
             hierarchy: self.hierarchy.clone(),
+            finish_operation: None,
             frozen: self.frozen.clone(),
         })
     }
@@ -1264,7 +1271,11 @@ impl Form {
             .cloned()
             .ok_or_else(|| EngineError::Other("no Forms history in that direction".into()))?;
         let (surface, logical) = Self::preview(&snap.cage, snap.hierarchy.as_ref(), snap.matching.as_deref(), snap.profile.as_deref(), snap.levels)?;
-        let current = self.snapshot();
+        let mut current = self.snapshot();
+        if snap.finish_operation.is_some() {
+            // The other direction brings back the operation this state has now.
+            Arc::make_mut(&mut current).finish_operation = Some(self.finish_options.operation.clone());
+        }
         if redo {
             self.redo.pop();
             self.undo.push(current);
@@ -1295,6 +1306,12 @@ impl Form {
         self.levels = snap.levels;
         self.install_surface(surface);
         self.revision = self.revision.wrapping_add(1);
+        if let Some(operation) = snap.finish_operation
+            && operation != self.finish_options.operation
+        {
+            self.finish_options.operation = operation;
+            self.finish_revision = self.finish_revision.wrapping_add(1);
+        }
         Ok(())
     }
     /// Constant-time source-stack availability as (Undo, Redo).
@@ -1304,7 +1321,7 @@ impl Form {
     }
     pub fn inspect(&self) -> Value {
         json!({"active":true,"repair":self.repair,"placement":self.placement,"tool_preview":self.tool_original.is_some(),"points":self.control_positions().iter().map(|p| [p.x,p.y,p.z]).collect::<Vec<_>>(),"faces":self.logical.faces,"parameters":self.parameters,"editing_feature":self.editing_feature,
-            "finish_options":self.finish_options,
+            "finish_options":self.finish_options,"isolated":self.isolated,
             "parts":self.parts.iter().map(|(id,p)|json!({"id":id,"name":p.name,"point_count":p.definition.cage.points.len(),"face_count":p.definition.cage.faces.len(),"placement":p.definition.placement})).collect::<Vec<_>>(),
             "consumed_features":self.consumed.keys().copied().collect::<Vec<_>>(),
             "imported":self.imported,"hierarchy":self.hierarchy,"pipe":self.pipe,"pipe_segments":self.pipe_segments,"profile":self.profile,"matching":self.matching,"match_report":self.match_report,

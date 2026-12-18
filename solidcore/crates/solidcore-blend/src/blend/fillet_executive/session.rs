@@ -422,6 +422,18 @@ struct SecondBase<'target> {
 /// (`edge::vertices`): the clean-up keeps an edge by its id only while it has those ends.
 type CleanupKeptEdges = BTreeMap<EdgeId, Vec<Option<VertexId>>>;
 
+/// (not upstream) How a chamfer's sizes are measured
+/// ([`FilletSession::set_chamfers_as_before`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChamferMeasure {
+    /// The sizes asked: a knife edge's distances along its faces from the edge, as on any other
+    /// edge.
+    Exact,
+    /// As designs saved before were built: a knife edge's equal distances as the chord between
+    /// the contacts of the ball of radius the distance.
+    AsBefore,
+}
+
 /// Owned objects and the target borrowed by the executive.
 #[derive(Debug)]
 struct SessionObjects<'target> {
@@ -518,11 +530,15 @@ struct SessionObjects<'target> {
     /// `None` where the caller asked none.
     chamfer_corner: Option<crate::blend::blend_corner::BlendChamferCorner>,
     band_cut_cache: Option<band_cuts::BandCutCache>,
-    /// (not upstream) The edges `prepare_chamfers_along` chamfered as knife edges: equal
-    /// distances, the chord between the contacts of the ball of that radius, kept as the
-    /// linear section on offsets equal to the distance. Their solvers keep no chamfer
-    /// definition (there is no wedge), so [`FilletSession::chamfer_fit`] reads them here.
+    /// (not upstream) The edges `prepare_chamfers_along` chamfered as knife edges by the ball
+    /// ([`FilletSession::set_chamfers_as_before`]): equal distances, the chord between the
+    /// contacts of the ball of that radius, kept as the linear section on offsets equal to the
+    /// distance. Their solvers keep no chamfer definition (there is no wedge), so
+    /// [`FilletSession::chamfer_fit`] reads them here.
     knife_chamfers: Vec<EdgeId>,
+    /// (not upstream) How knife edges take a chamfer's distances
+    /// ([`FilletSession::set_chamfers_as_before`]).
+    measure: ChamferMeasure,
     /// (not upstream, #22798) The blends whose bands the band check found crossing only past
     /// free ends of their edges, edges that share no vertex
     /// ([`FilletSession::bands_crossing_past_ends`]): their target edges, two by two. Set where
@@ -2213,6 +2229,7 @@ impl<'target> FilletSession<'target> {
                 chamfer_corner: None,
                 band_cut_cache: None,
                 knife_chamfers: Vec::new(),
+                measure: ChamferMeasure::Exact,
                 bands_crossing_past_ends: Vec::new(),
                 run_ons_along_rails: Vec::new(),
                 bands_meeting_at_free_ends: Vec::new(),
@@ -3882,6 +3899,19 @@ impl<'target> FilletSession<'target> {
         self.executive.keep_edges = keep;
     }
 
+    /// Whether chamfers are made as designs saved before their sizes were measured exactly were
+    /// built (`on`): a knife edge's chamfer is the chord between the contacts of the ball of
+    /// radius its distance, equal distances only. Off (the default), the sizes asked: a knife
+    /// edge's distances are measured along its faces from the edge, as on any other edge
+    /// ([`crate::blend::chamfer_section::knife`]). Set it before preparing the chamfers.
+    pub fn set_chamfers_as_before(&mut self, on: bool) {
+        self.objects.measure = if on {
+            ChamferMeasure::AsBefore
+        } else {
+            ChamferMeasure::Exact
+        };
+    }
+
     /// Whether this session's blends took the trim of [`Self::set_concave_overflow_trim`]
     /// (a rail's run off its face handed to the walls beyond it), whatever the session's
     /// outcome.
@@ -3893,7 +3923,8 @@ impl<'target> FilletSession<'target> {
     /// How chamfers meeting at a vertex where every edge is chamfered close the corner
     /// (the blend corner's chamfer event, WR-716): the Mitre (the chamfer planes run on to
     /// meet each other) or the Facet (one plane through the rails' crossings), refused
-    /// where the asked type does not exist. Unset, the corner is the Mitre where it exists,
+    /// where the asked type does not exist; at four or more chamfers either ask gives the
+    /// patch or (crossings in one plane) the Facet, as unset. Unset, the corner is the Mitre where it exists,
     /// at four or more chamfers the patch or (crossings in one plane) the Facet, and
     /// otherwise the pinned corner, never a refusal of the type (`classify_chamfer`). Three
     /// chamfers of both convexities are the exception: the pinned corner builds nothing
@@ -4088,8 +4119,9 @@ impl<'target> FilletSession<'target> {
     /// of the fit and of the offset and distance conversions. A fit of a radius
     /// (`FitKind::Radius`, an equal chamfer's one offset) is `lambda = fit / r_1`; a fit of a
     /// scale on two unequal offsets (`FitKind::Scale`) is `lambda` itself. A knife edge's
-    /// chamfer (equal distances, the chord between the contacts of the ball of that radius)
-    /// has offsets equal to its distance and no definition: a radius fit is its distance.
+    /// chamfer by the ball ([`Self::set_chamfers_as_before`]: equal distances, the chord
+    /// between the contacts of the ball of that radius) has offsets equal to its distance and
+    /// no definition: a radius fit is its distance. One measured along its faces has none.
     /// `None` for a fit on no edge or a chord, an edge whose solver keeps no chamfer and is no
     /// knife edge chamfered, a scale fit of a knife edge, or a radius fit of a chamfer whose
     /// two offsets differ (the fit is then a scale).
