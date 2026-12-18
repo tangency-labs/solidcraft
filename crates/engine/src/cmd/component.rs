@@ -937,6 +937,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     // design loaded in memory without `Session::opened_at` keeps disambiguated names stable.
     s.pin_body_names();
     let imported = imported_body_owners(s);
+    let made = s.made_bodies();
     let body_owners: Vec<(String, u64, u64)> =
         s.model.state().bodies.iter().map(|b| (b.name.clone(), b.feature, s.doc.model_body_component(b))).collect();
     let prev_links: Vec<(u64, Vec<String>)> =
@@ -1034,6 +1035,15 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
         .collect();
     d.remove_configuration_bodies(&deleted);
     let gone = removed.components;
+    // Features elsewhere built on the component's sketches go with it.
+    let taken = |feature: &u64| removed.deleted.contains(feature);
+    let dead = made.into_iter().chain(body_owners.iter().map(|(name, feature, _)| (*feature, name.clone())));
+    let dead = dead.filter(|(feature, _)| taken(feature)).map(|(_, name)| name);
+    // With the names each gone feature saved for its bodies, a suppressed one's included.
+    let dead: std::collections::BTreeSet<String> = dead.chain(deleted).collect();
+    // The names no body holds any more are looked for in the model as it is now.
+    s.refresh();
+    s.forget_deleted_bodies(dead);
     if gone.contains(&s.active_component) {
         s.active_component = 0;
     }

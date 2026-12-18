@@ -5641,6 +5641,23 @@ impl Document {
         point(&self.evaluation_values(), p)
     }
 
+    /// Where a hole placed by length expressions (`at`, #1678) or at one sketch point (#2110) is
+    /// placed now, as its evaluation places it ([`single_hole_position`]): the expressions read
+    /// with the parameters, or the point where the sketch in `st` has it. It is in the frame of
+    /// the hole's `position`, which keeps the point the hole was given when it was made. None for
+    /// another feature, a hole at its given point or at several sketch points, or one whose place
+    /// can't be worked out now.
+    pub fn hole_position_now(&self, st: &ModelState, f: &Feature) -> Option<Vec3> {
+        let FeatureKind::Hole { position, at, points, .. } = &f.kind else { return None };
+        let i = self.feature_index(f.id)?;
+        let vals = evaluation_values_for_state(self, i, st, &self.param_defs(), &self.driven_params()).0;
+        match points {
+            Some(sp) if !sp.single => None,
+            None if at.is_none() => None,
+            _ => single_hole_position(self, &vals, st, position, at, points).ok(),
+        }
+    }
+
     /// An expression read with `vals` from [`Document::evaluation_values`], as the features read
     /// it: a bare number beside a parameter is in the design's length unit (#9015).
     pub fn eval_as_features(vals: &BTreeMap<String, Value>, e: &str, kind: Kind) -> Result<f64> {
@@ -9801,6 +9818,25 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
             reads.components.extend(carry.iter().filter_map(|id| doc.feature(id.0)).map(|g| g.component));
             if let Some(first) = bodies.first() {
                 reads.placed_body(st, first);
+            }
+        }
+        // Each joint's face is read as a mounting plate's: in the frame it was picked in, its body
+        // through the placement it was picked at, so moving that occurrence builds the plates again.
+        FeatureKind::FrameJointPlate { joints, .. } => {
+            for anchor in joints.iter().filter_map(|j| crate::face_anchor::plane_face_anchor(&j.plane)) {
+                match anchor.author_frame(doc, f.component) {
+                    Ok(m) => {
+                        hash_placement(&m, &mut h);
+                        frame.get_or_insert(m);
+                    }
+                    Err(e) => e.to_string().hash(&mut h),
+                }
+                if anchor.path.is_empty() {
+                    reads.components.insert(anchor.component);
+                } else {
+                    reads.paths.push(anchor.path.clone());
+                }
+                reads.placed_body(st, &anchor.target.body);
             }
         }
         FeatureKind::Sketch { plane, sketch } => {
@@ -35445,6 +35481,7 @@ fn eval_feature_kind(
         }
         FeatureKind::FrameMemberTurn { .. } => frame_member::check_turn(doc, vals, f, st),
         FeatureKind::FrameGusset { .. } => crate::gusset::evaluate(doc, vals, f, st),
+        FeatureKind::FrameJointPlate { .. } => crate::joint_plate::evaluate(doc, vals, f, st),
         FeatureKind::FrameMember { .. } => frame_member::evaluate(doc, vals, f, st),
         FeatureKind::FrameTrim { .. } => frame_member::trim(doc, vals, f, st, warning),
         FeatureKind::FrameCope { .. } => frame_member::cope(doc, f, st),

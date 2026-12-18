@@ -2162,13 +2162,21 @@ pub fn make_edge_in_face_with_vu_with_curve_identity(
         ))?;
         if let Some(new_face) = new_face {
             // separating cut
+            // Not upstream: the loops' orientations are read from their UV trims first (the
+            // sign of the trims' certified signed area, `face::p3::compute_loop_orientation`),
+            // which every edge use here has: the new edge's were just set, the others' made
+            // when their edges were. Upstream walks the loops' 3D curves (`TRUE`), dropping
+            // each sample onto the surface, a point solve per sample: on a procedural round or
+            // a spline wall that walk was a quarter of a cut. Trims that do not form a closed
+            // connected loop, or whose area's sign the enclosure cannot decide, still go on to
+            // that walk.
             if !lu::is_outer_loop(b, start_loop)? {
                 if let Some(orientation) = crate::error::ignored(compute_loop_orientation(
-                    k, b, new_face, new_loop, None, true,
+                    k, b, new_face, new_loop, None, false,
                 ))? {
                     if orientation != OrientType::Same
                         && crate::error::ignored(compute_loop_orientation(
-                            k, b, face, start_loop, None, true,
+                            k, b, face, start_loop, None, false,
                         ))?
                         .is_some()
                     {
