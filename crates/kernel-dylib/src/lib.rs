@@ -987,7 +987,10 @@ pub struct DylibBody {
 /// A body's fixed answers, by question and arguments: each the decoded answer (`Option<T>`, `None`
 /// for a question the kernel does not take). A body never changes, so neither do they.
 #[derive(Default)]
-struct Kept(std::sync::Mutex<std::collections::HashMap<(u32, Vec<u8>), Arc<dyn std::any::Any + Send + Sync>>>);
+struct Kept(std::sync::Mutex<std::collections::HashMap<(u32, Vec<u8>), KeptAnswer>>);
+
+/// One kept answer, decoded: an `Option<T>` of the question's answer type.
+type KeptAnswer = Arc<dyn std::any::Any + Send + Sync>;
 
 impl std::fmt::Debug for Kept {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1783,6 +1786,6 @@ pub fn crossings() -> Vec<(&'static str, u32, u64)> {
     };
     let mut all = read("query", &QUERIES_ASKED);
     all.extend(read("op", &OPS_RUN));
-    all.sort_by(|a, b| b.2.cmp(&a.2));
+    all.sort_by_key(|c| std::cmp::Reverse(c.2));
     all
 }
