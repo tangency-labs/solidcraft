@@ -16,8 +16,20 @@ use crate::viewport::{Hit, Proj, pick_for_tool as pick, sketch_point_at};
 pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition] = &[
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "form.prototype.detach_surface",
+            reason: "Makes the current Form grid independent directly in the open Form panel.",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "form.prototype.freeze",
             reason: "Updates the selected vertices directly from the open Form panel.",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "form.prototype.isolate",
+            reason: "Changes the visibility of the active Form without starting a tool.",
         })
     },
     || {
