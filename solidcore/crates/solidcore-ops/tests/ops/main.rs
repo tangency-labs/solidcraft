@@ -91,6 +91,8 @@ mod face_cvs;
 mod face_surface_eval;
 #[path = "../failure_code.rs"]
 mod failure_code;
+#[path = "../fast_tangency.rs"]
+mod fast_tangency;
 #[path = "../fillet_sheets_long_run.rs"]
 mod fillet_sheets_long_run;
 #[path = "../heal.rs"]
