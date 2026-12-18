@@ -829,6 +829,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
         // sinks past the face is outside the body, so it cuts nothing there.
         let mut opens = false;
         for region in &unoriented {
+            let mut region_opens = false;
             for lp in region.loops() {
                 for s in &lp.segs {
                     // The whole curve, not only its ends, stays clear of the seam and endcaps.
@@ -856,7 +857,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                         && flats.is_empty()
                         && (whole.is_none() || clear_within(*s, Vec2::new(xlo, f64::NEG_INFINITY), Vec2::new(xhi, f64::INFINITY), tol, &mut 256))
                     {
-                        opens = true;
+                        region_opens = true;
                         continue;
                     }
                     if !clear {
@@ -888,6 +889,21 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                         return Err(fail("profile crosses an edge of a plane tangent to the cylindrical face"));
                     }
                 }
+            }
+            // An opening profile still lies partly on the face: one wholly past it would cut
+            // nothing, and the emboss would go without it.
+            if region_opens {
+                let (bl, bh) = region
+                    .loops()
+                    .flat_map(|l| &l.segs)
+                    .map(seg_box)
+                    .fold((Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY)), |(l, h), (sl, sh)| {
+                        (Vec2::new(l.x.min(sl.x), l.y.min(sl.y)), Vec2::new(h.x.max(sh.x), h.y.max(sh.y)))
+                    });
+                if !(bl.x < strip_hi - tol && bh.x > strip_lo + tol && bl.y < hi - tol && bh.y > lo + tol) {
+                    return Err(fail("a sunk profile lies off the cylindrical face"));
+                }
+                opens = true;
             }
             // Every profile, not only the first, lies on this face.
             if let Some(edges) = &outline {
@@ -1079,7 +1095,15 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                 } else {
                     return Err(fail("a sunk profile running past the cylindrical face's edge takes only lines along the axis or round the wall"));
                 };
-                cavities.push(swept(&asm, lid, footprint, faces, raised)?);
+                let cavity = swept(&asm, lid, footprint, faces, raised)?;
+                // A profile inside the face, beside one reaching its edge, is checked as it is
+                // alone: on a partial wall, it must not break through another face.
+                let inside =
+                    segs.iter().all(|s| clear_within(*s, Vec2::new(strip_lo + tol, lo + tol), Vec2::new(strip_hi - tol, hi - tol), tol, &mut 256));
+                if inside && whole.is_none() && meets(body, &cavity, raised)? {
+                    return Err(refusal(raised));
+                }
+                cavities.push(cavity);
             }
             let result = apply_pieces(body, cavities, depth)?;
             if !result.validity().is_empty() {
@@ -4484,6 +4508,10 @@ mod tests {
         let want = -30. * (100. - 81.) / 20.;
         assert!((volume(&sunk) - volume(&slotted_bore) - want).abs() < 1e-6 * 30., "{}", volume(&sunk) - volume(&slotted_bore));
         let e = emboss_cylinder(&slotted_bore, &plane(), &[rect(-1., 1., 5., 10.)], -1.).unwrap_err();
+        assert!(e.to_string().contains("breaks through"), "{e}");
+        // Beside a profile reaching the wall's end (cut as its cavity, #32011), the one over the
+        // slot is still refused.
+        let e = emboss_cylinder(&slotted_bore, &plane(), &[rect(-1., 1., 5., 10.), rect(3., 6., 0., 2.)], -1.).unwrap_err();
         assert!(e.to_string().contains("breaks through"), "{e}");
         // Two walls of radius 10 either side of a groove: the pick chooses.
         let ring = solidcraft_kernel::boolean(

@@ -1448,6 +1448,16 @@ fn a_deboss_reaching_the_edge_of_a_cylinder_wall_cuts_its_notch() {
         assert!((before - volume(&mut s) - notch(7.0)).abs() < 1e-6, "bottom {bottom}: {} vs {}", before - volume(&mut s), notch(7.0));
         assert!(s.world_state().unwrap().bodies.iter().all(|b| b.body.validity().is_empty()));
     }
+    // A second profile wholly past the end would cut nothing: the deboss is refused, not built
+    // without it.
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "base": [0, 0, 0], "axis": [0, 0, 1], "body_name": "C"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [20, 0, 5], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[-3, -3], [3, -3], [3, -1], [-3, -1]], "closed": true}));
+    run(&mut s, "sketch.line", json!({"points": [[-3, 7], [3, 7], [3, 9], [-3, 9]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let e = s.execute("solid.emboss", &json!({"sketch": "S", "depth": 1, "mode": "deboss", "face": [20, 0, 3]})).unwrap_err().to_string();
+    assert!(e.contains("lies off the cylindrical face"), "{e}");
     // The issue's notch: a half cylinder's corner, the whole height of its round wall, from 6 mm
     // round from its side line to that line (or 2 mm past it, where there is no body to cut).
     for past in [0.0, 2.0] {
