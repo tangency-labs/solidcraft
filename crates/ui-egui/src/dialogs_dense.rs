@@ -1467,6 +1467,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         _ => enter |= additional_rows(app, d, host),
     }
+    reverse_row(d, host);
     fixed_plane_rows(app, d, host);
     if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
         picks.finish(d, host, &app.session);
@@ -1887,6 +1888,14 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
         render(host, [Field::warning("shared_alignment", tr(ALIGN_SHARED_WARNING))]);
     }
     enter
+}
+
+/// A construction plane's Reverse normal, or an axis's Reverse direction (#30164), under the
+/// method's own rows: it stays ticked whichever method the Type row or the picks choose.
+fn reverse_row(d: &mut Dialog, host: &mut impl ToolBody) {
+    let Some(command) = d.command().filter(|command| super::reversible(command)) else { return };
+    let label = if command.starts_with("construct.axis.") { tr!("ui.construct_reverse_direction") } else { tr!("ui.construct_reverse_normal") };
+    render(host, [Field::options("construct_options", vec![Field::toggle("construct_reverse", label, &mut d.reverse)])]);
 }
 
 fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {

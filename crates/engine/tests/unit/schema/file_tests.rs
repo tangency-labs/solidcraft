@@ -17,16 +17,16 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<ExportStepParams>(),
-        &["bodies", "face_names", "instance_suffix", "path", "persistent_face_names", "pmi", "stamp", "structure"],
+        &["bodies", "face_names", "instance_suffix", "path", "persistent_face_names", "pmi", "stamp", "structure", "visible_only"],
     );
-    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality"]);
+    assert_keys(input_schema_for::<ExportMeshParams>(), &["bodies", "chord", "curved_faces", "flat_faces", "path", "quality", "visible_only"]);
     assert_keys(
         input_schema_for::<ExportStlParams>(),
-        &["ascii", "bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "path", "quality", "solids"],
+        &["ascii", "bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "path", "quality", "solids", "visible_only"],
     );
     assert_keys(
         input_schema_for::<Export3mfParams>(),
-        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality"],
+        &["bodies", "chord", "curved_faces", "flat_faces", "lay_on_print_faces", "objects", "path", "quality", "visible_only"],
     );
     assert_keys(
         input_schema_for::<ExportUrdfParams>(),
@@ -73,6 +73,7 @@ fn schemas_and_the_key_check_agree() {
             "stamp",
             "static",
             "velocity",
+            "visible_only",
             "writer",
         ],
     );

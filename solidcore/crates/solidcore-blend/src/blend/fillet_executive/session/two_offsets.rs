@@ -634,7 +634,7 @@ impl FilletSession<'_> {
             let r1 = value(OP, first, index)?;
             let angle = 20.0 * (crate::math::PI / 180.0);
             let solver = if chamfer
-                .and_then(ChamferDefinition::constant_setback)
+                .and_then(ChamferDefinition::station_setbacks)
                 .is_some()
             {
                 // The constant-distance solver seeds a radius of chord / sqrt(2).
@@ -1128,7 +1128,24 @@ impl FilletSession<'_> {
             // beyond tolerance (for example, a rim crossing from a flat face onto rounds,
             // #30528) — solve the offset at each station so every edge keeps its setback
             // and meets its neighbours at their common wedge.
-            let equal_chamfer = uniform && matches!(size, ChamferSize::Distances([a, b]) if a == b);
+            // two distances, equal or not (T-7073): each held at every station where the
+            // wedge varies, wherever every edge of the chain has positive offsets for them (two
+            // setbacks that differ at a wedge sharper than `acos(smaller/larger)` put one
+            // offset at or below 0, where no ball touches both feet, #31223: there the chain
+            // keeps its one offset)
+            let equal_chamfer = uniform
+                && match size {
+                    ChamferSize::Distances([a, b]) if a == b => true,
+                    ChamferSize::Distances(_) => on_chain.iter().all(|&other| {
+                        wedges.get(other).copied().is_some_and(|w| {
+                            matches!(
+                                ChamferDefinition::new(size, w).and_then(|c| c.offsets()),
+                                Ok([r1, r2]) if r1 > 0.0 && r2 > 0.0
+                            )
+                        })
+                    }),
+                    _ => false,
+                };
             let mut varying_chain = conflicting_planes;
             if !conic
                 && equal_chamfer

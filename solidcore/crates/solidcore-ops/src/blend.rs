@@ -45,8 +45,8 @@ use std::collections::{HashMap, HashSet};
 use solidcore::blend::blend_corner::crossing_ends::{plan as crossing_end_plan, CrossingEndPlan};
 use solidcore::blend::blend_corner::mixed_saddle::{mixed_saddle_plan, MixedSaddlePlan};
 use solidcore::blend::blend_corner::rollover::{
-    chain_off_seams, concave_chain, concave_chain_ends, has_end_arc, is_concave_chain, RollOver,
-    RollOverKind,
+    chain_off_seams, concave_chain, concave_chain_ends, has_end_arc, is_concave_chain,
+    notch_chain_rolls_over, RollOver, RollOverKind,
 };
 use solidcore::blend::blend_corner::separate_ends::{
     plan as separate_end_plan, SectionKind, SeparateEndPlan,
@@ -86,6 +86,7 @@ use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore::query::api_queries::point_distance;
 use solidcore::query::edge::edge_faces;
 use solidcore::surface::procedural_blend::chamfer::ChamferSize;
+use solidcore::surface::procedural_blend::convert::{definition_surface_afresh, face_definition};
 use solidcore::topology::brep::p2::{is_manifold_solid, ArenaNotifyState};
 use solidcore::topology::brep::p3::{brep_copy, brep_copy_mapped, delete_face, DeleteFaceOptions};
 use solidcore::topology::brep::p5::{stitch_and_orient, StitchAndOrientOptions};
@@ -825,7 +826,10 @@ fn session_refusal_in(
         return Err(e);
     }
     if let Some(fit) = fit {
-        if !call.corner && fit.size.is_finite() && fit.size > 0.0 {
+        if !call.corner
+            && fit.size.is_finite()
+            && (fit.size > 0.0 || (fit.size == 0.0 && s.fit_open_limit().is_some()))
+        {
             let kind = match fit.kind {
                 KernelFit::Radius => FitKind::Radius,
                 KernelFit::Scale => FitKind::Scale,
@@ -1762,7 +1766,7 @@ fn pass_on(
         match rounds_cross(k, b, &faces) {
             Ok(()) => {}
             Err(e @ SolidError::RoundRefused { .. }) => {
-                return Ok(Err(Refused::Error(room::refusal(b, e, false))))
+                return Ok(Err(Refused::Error(room::refusal(b, e, false))));
             }
             Err(e) => return Err(e),
         }
@@ -1846,6 +1850,16 @@ const OVERFLOW_GOES_FIRST: bool = true;
 /// The attribute id of [`Picked`]: ops' own, below the applications' (`ids::USER_1` and up,
 /// [`crate::provenance::FIRST_ID`]) and above the kernel's.
 const PICKED_ID: u64 = ids::USER_1 - 1;
+
+/// The attribute id of [`InputEdge`]: ops' own, below `ids::USER_1` (`-1..=-7` are used).
+const INPUT_EDGE_ID: u64 = ids::USER_1 - 8;
+
+/// An edge of the Roll-over's input that was not asked, put on before its first pass and
+/// handed on through every split and copy ([`roll_over`]).
+#[derive(Debug, Clone, PartialEq)]
+struct InputEdge;
+
+impl AttributeHandlers for InputEdge {}
 
 /// Which asked edge an edge stands for, put on the asked edges before an overflowing blend
 /// goes first and handed on through every split and copy, so afterwards the edges carrying it
@@ -2286,7 +2300,7 @@ fn overflow_first(
             Err(Refused::Corner(_)) => {
                 return Ok(Err(Error::Unsupported(
                     "an overflowing round refused at a corner it was not asked to set back",
-                )))
+                )));
             }
             // a classification builds nothing: a built one is the kernel's inconsistency
             Ok(_) => return Ok(Err(Error::Exception)),
@@ -2502,6 +2516,41 @@ fn chain_alone(
     finish(k, copy, proved)
 }
 
+/// Whether every face of `b` whose surface carries a definition the body's record keeps
+/// (`face_definition`) has that definition, rebuilt as a reader of the record rebuilds it,
+/// certify the face's net again, proved now as a reader on another kernel proves it
+/// (`definition_surface_afresh`): what a Roll-over's result must pass before it is taken
+/// (#23148), so a body that would not read back is never made. A definition that cannot be
+/// written or rebuilt does not certify. A face built with "Certify geometry" off (a marked blend
+/// or offset sheet, a weld bead's face in a shaped end's zone) is not asked: its bound is stated,
+/// its reader is told so and takes it as stated, and it is never refused for want of a proof
+/// (docs/definitions-and-certificates.md §4.7).
+///
+/// # Errors
+/// A cancel; the topology reads.
+fn definitions_certify(k: &Kernel, b: &Brep) -> solidcore::Result<bool> {
+    for &f in b.face_list() {
+        if crate::blend_definition::is_unchecked(b, f)? {
+            continue;
+        }
+        let Some(surface) = b.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        let definition = match face_definition(k, surface) {
+            Ok(Some(d)) => d,
+            Ok(None) => continue,
+            Err(e) if e.is_cancelled() => return Err(e),
+            Err(_) => return Ok(false),
+        };
+        match definition_surface_afresh(k, &definition, surface) {
+            Ok(Ok(_)) => {}
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(Err(_)) | Err(_) => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 /// The blend corner's Roll-over (#10876, `solidcore::blend::blend_corner::rollover`), which the
 /// first call's corners step refused in `b` at the vertices of `roll_overs` (`edges` the asked
 /// edges, `sizes` theirs): on `fresh` (the untouched input, a copy in `b`'s order), every asked
@@ -2586,6 +2635,19 @@ fn roll_over(
         )?;
         fresh.refresh_cached_topology();
     }
+    // the input's own edges, marked through the first pass's splits: the second pass's chain
+    // grows into edges the first pass made (B1's end arcs), into one of these only as a run-on
+    // of a chain edge's curve across a seam's vertex ([`concave_chain`]). Which
+    // faces the first pass gives new ids depends on the body's orientation: at a notch (#23148)
+    // the seam lies on such a face as often as not, and it continues B1's end arc G1 on E.
+    for e in fresh.edge_list().to_vec() {
+        if !again.contains(&e) {
+            fresh.add_attribute(
+                EntityRef::Edge(e),
+                Attribute::application(INPUT_EDGE_ID, Behavior::Copy, InputEdge),
+            )?;
+        }
+    }
     let first = match pass_or_refuse(
         k,
         &mut fresh,
@@ -2602,9 +2664,26 @@ fn roll_over(
         Ok(made) => made.faces,
         Err(e) => return Ok(Err(e)),
     };
+    let mut input = Vec::new();
+    for e in fresh.edge_list().to_vec() {
+        let marks: Vec<AttributeHandle> = fresh
+            .entity_attributes(EntityRef::Edge(e))
+            .into_iter()
+            .filter(|(_, a)| a.attribute_id() == INPUT_EDGE_ID)
+            .map(|(h, _)| h)
+            .collect();
+        if !marks.is_empty() {
+            input.push(e);
+        }
+        for h in marks {
+            fresh.remove_attribute(EntityRef::Edge(e), h)?;
+        }
+    }
     let (mut remnants, mut size_of, mut remnant_turns) = (Vec::new(), Vec::new(), Vec::new());
+    let mut remnants_of: Vec<(usize, Vec<EdgeId>)> = Vec::new();
     for i in rest {
         let mut left = false;
+        let mut pieces = Vec::new();
         for e in fresh.edge_list().to_vec() {
             // a piece the first pass left smooth or convex has nothing to round: at a cusp
             // (#22151), B2's piece between the rails' crossing and V, which the second pass's
@@ -2613,6 +2692,7 @@ fn roll_over(
                 && is_concave_edge(k, &mut fresh, e)?
             {
                 remnants.push(e);
+                pieces.push(e);
                 size_of.push(sizes.get(i).copied().unwrap_or(0.0));
                 if let Some(&et) = edge_turns.get(i) {
                     remnant_turns.push((e, et));
@@ -2620,20 +2700,45 @@ fn roll_over(
                 left = true;
             }
         }
-        if !left {
-            if let Some(flag) = dropped.get_mut(i) {
-                *flag = true;
-            }
+        if left {
+            remnants_of.push((i, pieces));
+        } else if let Some(flag) = dropped.get_mut(i) {
+            *flag = true;
         }
     }
     if !remnants.is_empty() {
-        let chain = concave_chain(k, &mut fresh, &remnants, &first)?;
+        let chain = concave_chain(k, &mut fresh, &remnants, &first, &input)?;
+        // A non-collinear notch corner (`RollOverKind::Notch`, B1 and B2 sharp at V) must grow
+        // onto B1's end arc on E and terminate at a smooth seam of B1's face (where F1 survived):
+        // without an end arc, B1 ended on F3 and Pass 2 would cap B2 against an extended F3 wall;
+        // without a smooth seam, B1 consumed F1 and Pass 2's end-face fallback can slice F3
+        // through the overhang. End-to-end collinear notches (`EndToEndNotch`) meet on F3 directly.
+        for r in roll_overs.iter().filter(|r| r.kind == RollOverKind::Notch) {
+            let Some(pick) = edges.iter().position(|&e| e == r.concave) else {
+                continue;
+            };
+            let Some((_, pieces)) = remnants_of.iter().find(|&&(i, _)| i == pick) else {
+                continue;
+            };
+            if !notch_chain_rolls_over(k, b, r, &mut fresh, pieces, &remnants, &chain)? {
+                // Give up this copy; the caller retains the original four-edge refusal.
+                return Ok(Err(Error::Unsupported(
+                    solidcore::blend::fillet_corner::p3::MIXED_CORNER_OF_FOUR_EDGES,
+                )));
+            }
+        }
         // the chain's V, where it meets the cliff: none, and it is not the ledge's. The cusp's
         // (#22151) has no cliff: its ball rolls off the common face onto B1's surface and down
-        // to the tangent seam, a plain pass of the chain, handed the first pass's faces.
+        // to the tangent seam, a plain pass of the chain, handed the first pass's faces. The
+        // notch's (#23148) has none either: its ball rolls over B1 down to the notch's seam.
         let ends = concave_chain_ends(k, &mut fresh, &chain)?;
-        let cusps_only = roll_overs.iter().all(|r| r.kind == RollOverKind::Cusp);
-        if ends.is_empty() && !cusps_only {
+        let no_cliff = roll_overs.iter().all(|r| {
+            matches!(
+                r.kind,
+                RollOverKind::Cusp | RollOverKind::Notch | RollOverKind::EndToEndNotch
+            )
+        });
+        if ends.is_empty() && !no_cliff {
             return Ok(Err(Error::Unsupported(
                 "a roll-over's concave chain that does not meet the cliff",
             )));
@@ -3368,7 +3473,7 @@ fn blend_impl_in(
                 });
             }
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                return Err(e)
+                return Err(e);
             }
             Ok(None) | Err(_) => {}
         }
@@ -3556,7 +3661,7 @@ fn blend_impl_in(
             }) {
                 Ok(Some(made)) => return made,
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                    return Err(e)
+                    return Err(e);
                 }
                 // a vertex whose plan cannot be read: the kernel's refusal stands
                 Ok(None) | Err(_) => Err(refused),
@@ -3641,7 +3746,7 @@ fn blend_impl_in(
                     });
                 }
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                    return Err(e)
+                    return Err(e);
                 }
                 Ok(None) | Err(_) => {}
             }
@@ -3672,6 +3777,8 @@ fn blend_impl_in(
             // cut, the opening then cut through it ([`past_opening::round_past_opening`]). Tried
             // after the rounds in turns above, main's only answer to this refusal, so a round
             // that built in turns there keeps that result
+            // (T-7369) or the vertex an opening's rim touches the chain at, which no corner
+            // builds (the floor touching itself there)
             let past_opening = in_turn == InTurn::No
                 && kind == Blend::Round
                 && corners == Corners::Filled
@@ -3680,6 +3787,9 @@ fn blend_impl_in(
                     refused,
                     Error::TooLarge {
                         why: Some(RoomReason::EndOverflowsSideEdge),
+                        ..
+                    } | Error::BlendFailed {
+                        class: solidcore::error::ErrorKind::Unsupported,
                         ..
                     }
                 );
@@ -5428,10 +5538,19 @@ fn blend_on_body_inner(
                 trim,
             )
             .and_then(|r| match r {
-                // taken only where it is proved a solid as the input is
+                // taken only where it is proved a solid as the input is, and where each
+                // blend face's definition, as the body's record writes it, certifies its net
+                // again (as a reader of that record does)
                 Ok(rolled) => {
                     let proved = proved_as_given(k, input, expect, contract)?;
-                    finish(k, rolled, proved)
+                    match finish(k, rolled, proved)? {
+                        Ok(rolled) if !definitions_certify(k, &rolled)? => {
+                            Ok(Err(Error::Unsupported(
+                                "a roll-over whose blend faces' definitions do not certify their nets",
+                            )))
+                        }
+                        done => Ok(done),
+                    }
                 }
                 Err(e) => Ok(Err(e)),
             });
