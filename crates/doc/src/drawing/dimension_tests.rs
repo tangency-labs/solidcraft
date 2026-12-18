@@ -1494,6 +1494,87 @@ fn a_corner_reads_its_saved_end_of_first_old_or_new() {
     );
 }
 
+/// A midpoint (#32542) is a corner of one named straight edge saved with `end_of_first: midpoint`:
+/// it saves and reads back as it was, and a midpoint of two edges, or of a centre, is refused. It is
+/// a drawing-format change, so a release that reads up to format 26 knows a drawing with one is newer,
+/// not damaged: a point this build can't read, in a newer drawing, sets only its dimension aside. The
+/// rest opens, the notice names it, and a save puts it back as it was.
+#[test]
+fn a_midpoint_saves_and_a_newer_point_is_set_aside_and_kept() {
+    assert!(DRAWING.current() > 26, "a drawing with a midpoint is numbered as one format 26 can read");
+    let middle = |point: BodyPoint| ModelPoint::Body(BodyPoint { end_of_first: Some(EdgeEnd::Midpoint), ..point });
+    let point = middle(body_corner(&["F1:front|F1:top"]));
+    let saved = serde_json::to_value(&point).unwrap();
+    assert_eq!(saved["end_of_first"], "midpoint", "{saved}");
+    assert_eq!(serde_json::from_value::<ModelPoint>(saved).unwrap(), point);
+    check_point(&point).unwrap();
+    assert!(check_point(&middle(body_corner(&["a", "b"]))).is_err(), "a midpoint is of one edge");
+    assert!(check_point(&middle(BodyPoint { centre: true, ..body_corner(&["a"]) })).is_err(), "a centre isn't a midpoint");
+
+    let (mut d, [linear, length, angle]) = measured();
+    let i = d.dimension_index(linear).unwrap();
+    if let DimensionKind::Linear { b, .. } = &mut Arc::make_mut(&mut d.dimensions[i]).kind {
+        *b = point;
+    }
+    d.validate().unwrap();
+    assert_eq!(Drawing::from_json(&d.to_json().unwrap()).unwrap(), d, "it reads back as it was saved");
+
+    let mut future = file(&d);
+    dim(&mut future, &ids::encode(linear))["kind"]["linear"]["b"]["end_of_first"] = json!("future_point");
+    assert!(Drawing::from_json(&future.to_string()).is_err(), "this build's own file refuses a point it can't read");
+    future["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    let opened = Drawing::from_json(&future.to_string()).unwrap();
+    assert!(opened.dimension(linear).is_none(), "the dimension with the point is set aside");
+    assert!(opened.dimension(length).is_some() && opened.dimension(angle).is_some(), "the others open");
+    let notice = &opened.newer_file.as_ref().unwrap().not_understood;
+    assert!(notice.iter().any(|entry| entry.starts_with("dimension")), "{notice:?}");
+    assert_eq!(file(&opened)["dimensions"], future["dimensions"], "the dimension goes back as it was");
+}
+
+/// #32542 Q1: a drawing's dimension spacing defaults to the 10 mm every new dimension has always
+/// taken, and is saved only when set: back at the default, the drawing saves as before. A spacing
+/// that is 0, negative, longer than a sheet or not a number is refused, in the record and in a file,
+/// and so is a key the spacing doesn't have. It is a drawing-format change, so a release that reads up
+/// to format 26 knows a drawing with one is newer: a field it doesn't read, in a newer drawing, is set
+/// aside and named, the drawing places at the default, and a save keeps the field as it was.
+#[test]
+fn a_dimension_spacing_saves_only_when_set_and_a_newer_field_is_kept() {
+    assert!(DRAWING.current() > 26, "a drawing with a spacing is numbered as one format 26 can read");
+    let (mut d, [linear, ..]) = measured();
+    let before = d.to_json().unwrap();
+    assert_eq!((d.dimension_spacing(), DimensionSpacing::DEFAULT.offset_mm), (DimensionSpacing::DEFAULT, 10.0));
+    assert!(file(&d).get("dimension_spacing").is_none(), "none saved");
+
+    let wide = DimensionSpacing { offset_mm: 14.0 };
+    d.set_dimension_spacing(wide);
+    d.validate().unwrap();
+    assert_eq!(file(&d)["dimension_spacing"], json!({"offset_mm": 14.0}));
+    assert_eq!(Drawing::from_json(&d.to_json().unwrap()).unwrap().dimension_spacing(), wide, "it reads back");
+    d.set_dimension_spacing(DimensionSpacing::DEFAULT);
+    assert_eq!((d.dimension_spacing, d.to_json().unwrap()), (None, before), "back at the default it saves as before");
+
+    for offset_mm in [0.0, -1.0, MAX_SIDE_MM * 2.0, f64::NAN, f64::INFINITY] {
+        let mut bad = d.clone();
+        bad.dimension_spacing = Some(DimensionSpacing { offset_mm });
+        assert!(bad.validate().is_err(), "{offset_mm}");
+    }
+    for spacing in [json!({"offset_mm": -5.0}), json!({"offset_mm": "wide"}), json!({"offset_mm": 12.0, "gap_mm": 1.0}), json!(12.0)] {
+        let mut bad = file(&d);
+        bad["dimension_spacing"] = spacing.clone();
+        assert!(Drawing::from_json(&bad.to_string()).is_err(), "{spacing}");
+    }
+
+    // The last release reads `dimension_spacing` as this build reads a field it doesn't know.
+    let mut future = file(&d);
+    future["future_spacing"] = json!({"offset_mm": 14.0});
+    assert!(Drawing::from_json(&future.to_string()).is_err(), "this build's own file refuses a field it doesn't read");
+    future["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    let opened = Drawing::from_json(&future.to_string()).unwrap();
+    assert_eq!(opened.newer_file.as_ref().unwrap().not_understood, ["field `future_spacing`"]);
+    assert_eq!((opened.dimension_spacing(), opened.dimension(linear).is_some()), (DimensionSpacing::DEFAULT, true), "the rest opens");
+    assert_eq!(file(&opened)["future_spacing"], future["future_spacing"], "a save keeps it as it was");
+}
+
 /// A dimension's tolerance or fit code saves only when set, roundtrips across save/reopen,
 /// leaves older drawings without `tolerance` unchanged, and enforces its validation rules.
 #[test]
