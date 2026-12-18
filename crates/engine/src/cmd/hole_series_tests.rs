@@ -383,8 +383,10 @@ fn modeled_thread_stage_builds_thread_without_short_warning() {
 }
 
 /// The stack's three bodies drilled with the same Ø5 bore, the block's an M6 tapped hole (its tap
-/// drill is Ø5 too, as the first test asserts), so that the bores above it are exactly the size of
-/// the one that takes the thread.
+/// drill is Ø5 too, as the first test asserts). The bores of the plate and the spacer lie above the
+/// block, behind the way the series drills from the block's entry, so `parallel_tapped_wall` never
+/// meets them: these two tests check where the thread goes, not the `only` filter (see
+/// `a_tapped_stage_over_bores_of_its_size_threads_only_its_own_body` for that).
 fn same_size_bores(modeled: bool) -> Session {
     let mut s = stack(0.0, 0.0);
     let tapped = json!({"body": "BaseBlock", "thread": "M6", "depth": 12, "modeled": modeled});
@@ -400,7 +402,7 @@ fn same_size_bores(modeled: bool) -> Session {
 }
 
 #[test]
-fn the_cosmetic_thread_is_on_the_tapped_body_not_on_a_neighbours_bore_of_the_same_size() {
+fn the_cosmetic_thread_is_on_the_tapped_body_below_bores_of_its_size() {
     let s = same_size_bores(false);
     close(volume(&s, "BaseBlock"), 24000.0 - 2.0 * PI * 6.25 * 12.0, "BaseBlock");
     let state = s.model.state();
@@ -411,10 +413,53 @@ fn the_cosmetic_thread_is_on_the_tapped_body_not_on_a_neighbours_bore_of_the_sam
 }
 
 #[test]
-fn the_modelled_thread_is_cut_into_the_tapped_body_and_the_neighbours_bores_keep_their_size() {
+fn the_modelled_thread_is_cut_into_the_tapped_body_below_bores_of_its_size() {
     let s = same_size_bores(true);
     let state = s.model.state();
     let bodies: Vec<&str> = state.modelled_threads.values().flatten().map(|t| t.body.as_str()).collect();
     assert!(!bodies.is_empty(), "the modelled thread is recorded");
     assert!(bodies.iter().all(|b| *b == "BaseBlock"), "{bodies:?}");
+}
+
+/// The series drills downwards from the top of the plate. The tapped stage is the plate's, last and
+/// with no `depth` (it reaches on without end), and the spacer's and the block's bores of the same
+/// Ø5 lie ahead of its entry, on its axis: without the `only` filter their walls are walls of the
+/// plate's hole too, and its thread would go on them.
+fn tapped_plate_over_bores(modeled: bool) -> Session {
+    let mut s = stack(0.0, 0.0);
+    let reply = run(
+        &mut s,
+        "solid.hole_series",
+        json!({
+            "sketch": "Pts",
+            "stages": [
+                {"body": "BaseBlock", "diameter": 5},
+                {"body": "MidSpacer", "diameter": 5},
+                {"body": "TopPlate", "thread": "M6", "modeled": modeled}
+            ]
+        }),
+    );
+    assert_eq!(reply["warning"], Value::Null, "{reply}");
+    close(volume(&s, "MidSpacer"), 9600.0 - 2.0 * PI * 6.25 * 8.0, "MidSpacer");
+    close(volume(&s, "BaseBlock"), 24000.0 - 2.0 * PI * 6.25 * 20.0, "BaseBlock");
+    s
+}
+
+#[test]
+fn a_tapped_stage_over_bores_of_its_size_threads_only_its_own_body() {
+    let s = tapped_plate_over_bores(false);
+    close(volume(&s, "TopPlate"), 7200.0 - 2.0 * PI * 6.25 * 6.0, "TopPlate");
+    let state = s.model.state();
+    assert!(!state.threads.is_empty(), "the tapped hole has its thread");
+    let bodies: Vec<&str> = state.threads.iter().map(|t| t.body.as_str()).collect();
+    assert!(bodies.iter().all(|b| *b == "TopPlate"), "{bodies:?}: the spacer's and the block's bores are no wall of the plate's hole");
+}
+
+#[test]
+fn a_modelled_tapped_stage_over_bores_keeps_its_thread_on_its_own_body() {
+    let s = tapped_plate_over_bores(true);
+    let state = s.model.state();
+    let bodies: Vec<&str> = state.modelled_threads.values().flatten().map(|t| t.body.as_str()).collect();
+    assert!(!bodies.is_empty(), "the modelled thread is recorded");
+    assert!(bodies.iter().all(|b| *b == "TopPlate"), "{bodies:?}");
 }
