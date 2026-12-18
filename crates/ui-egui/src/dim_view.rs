@@ -1711,11 +1711,14 @@ struct Drag {
     items: Vec<(Dragged, Vec2)>,
     depth: usize,
     press: Vec2,
+    /// The way so far, snapped: what the sheet shows and the release moves.
     moved: Vec2,
+    /// The pointer's own way so far, unsnapped: [`Drag::still`] counts by it, since a snap can hold
+    /// a table on a line while the pointer goes on moving.
+    pointer: Vec2,
     snap: Option<TableSnap>,
-    /// Shown where it goes ([`begin_preview_drag`]): `moved` is then the pointer's whole way, of
-    /// which `applied` has moved so far, while the pointer rested ([`PAUSE`]). The rest moves on
-    /// release.
+    /// Shown where it goes ([`begin_preview_drag`]): of `moved`, `applied` has moved so far, while
+    /// the pointer rested ([`PAUSE`]). The rest moves on release.
     preview: bool,
     applied: Vec2,
     /// Frames the pointer has stayed where it is.
@@ -1792,8 +1795,19 @@ fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool
     let depth = app.session.undo.len();
     let owned = undo_top(app);
     DRAG.with(|g| {
-        *g.borrow_mut() =
-            Some(Drag { items, depth, press, moved: Vec2::ZERO, snap: None, preview, applied: Vec2::ZERO, still: 0, owned, stepped: false })
+        *g.borrow_mut() = Some(Drag {
+            items,
+            depth,
+            press,
+            moved: Vec2::ZERO,
+            pointer: Vec2::ZERO,
+            snap: None,
+            preview,
+            applied: Vec2::ZERO,
+            still: 0,
+            owned,
+            stepped: false,
+        })
     });
 }
 
@@ -1821,12 +1835,12 @@ pub(crate) fn dragged() -> Option<Dragged> {
 /// drawing's sheet); one undo step for the whole drag.
 pub fn drag_to(app: &mut SolveApp, to: Vec2) {
     let Some(drag) = DRAG.with(|g| g.borrow().clone()) else { return };
-    let by = to - drag.press;
-    let by = drag.snap.as_ref().map_or(by, |s| s.lines.snap(s.moving, by, s.reach).by);
+    let way = to - drag.press;
+    let by = drag.snap.as_ref().map_or(way, |s| s.lines.snap(s.moving, way, s.reach).by);
     if drag.preview {
         // While the pointer moves, only the way: the sheet shows it. Once it rests, the way so far
         // moves, in the drag's one undo step.
-        let still = if by == drag.moved { drag.still.saturating_add(1) } else { 0 };
+        let still = if way == drag.pointer { drag.still.saturating_add(1) } else { 0 };
         let mut drag = drag;
         // A provisional design (its tab still rebuilding) queues commands to run after the
         // rebuild, where Esc can't take them back: only the release moves it, once.
@@ -1835,7 +1849,8 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
         }
         DRAG.with(|g| {
             if let Some(going) = g.borrow_mut().as_mut() {
-                (going.moved, going.still, going.applied, going.owned, going.stepped) = (by, still, drag.applied, drag.owned, drag.stepped);
+                (going.moved, going.pointer, going.still, going.applied, going.owned, going.stepped) =
+                    (by, way, still, drag.applied, drag.owned, drag.stepped);
             }
         });
         return;
