@@ -498,6 +498,18 @@ fn an_open_mesh_refused_without_repair_names_repair_mesh_first() {
     assert!(!s.model.state().body("Mesh").unwrap().body.is_mesh(), "the hint's step converts the mesh");
 }
 
+/// T-3005: the hint is only for a refusal about the mesh's edges. The same open mesh refused for
+/// a zero tolerance, which Repair mesh cannot fix, keeps its message as it was, by either method.
+#[test]
+fn an_open_mesh_refused_for_its_tolerance_does_not_name_repair_mesh_first() {
+    let mut s = damaged_box();
+    for method in ["standard", "reconstruct"] {
+        let refused = s.execute("mesh.convert", &json!({"body": "Mesh", "method": method, "tolerance": 0})).unwrap_err().to_string();
+        assert!(refused.contains("tolerance"), "refused for the tolerance, {method}: {refused}");
+        assert!(!refused.contains("Repair mesh first"), "no hint for a tolerance refusal, {method}: {refused}");
+    }
+}
+
 /// Repair mesh first and the Reconstruct method together: the damaged box is repaired, then
 /// rebuilt on its six planes, and both options are saved and replay after a cold reopen.
 #[test]

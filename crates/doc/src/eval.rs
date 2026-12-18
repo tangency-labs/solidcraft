@@ -35915,14 +35915,19 @@ fn eval_feature_kind(
             };
             // An open mesh refused with the repair off names the option that closes it (T-3005):
             // the refusal alone counted the open edges, and users converted the same mesh again.
+            // Only a refusal about the mesh's edges gets it (not closed, or facets that do not
+            // pair): Repair mesh cannot fix another refusal, such as a tolerance out of range.
             let open_hint = |error: DocError| {
                 if *repair || source.body.is_closed_mesh() {
                     return error;
                 }
                 const HINT: &str = "; turn on Repair mesh first (under Options), which fills holes and drops repeated facets, then convert again";
+                let about_edges = |why: &str| why.contains("must be closed") || why.contains("is not closed") || why.contains("is not manifold");
                 match error {
-                    DocError::Invalid(why) => DocError::Invalid(why + HINT),
-                    DocError::Kernel(kernel::KernelError::Invalid(why)) => DocError::Kernel(kernel::KernelError::Invalid(why + HINT)),
+                    DocError::Invalid(why) if about_edges(&why) => DocError::Invalid(why + HINT),
+                    DocError::Kernel(kernel::KernelError::Invalid(why)) if about_edges(&why) => {
+                        DocError::Kernel(kernel::KernelError::Invalid(why + HINT))
+                    }
                     other => other,
                 }
             };
