@@ -42,17 +42,75 @@ trait impl plus one engine row and gets the header, the Exit group and the retur
 
 ## Forms
 
-Form becomes an environment: entering it (create, or double-click a Form feature) opens a FORM
-contextual tab with the cage tools and FINISH FORM, and Finish turns a closed cage into a solid and
-an open one into a surface. Cancel discards the Form. Forms has no separate entry point any more;
-existing Form features still open and edit.
+`environment::Form` makes Form an environment. Creating a Form (SURFACE › FORMS) or a double-click
+on a Form feature opens the FORM contextual tab: the cage tools (Insert Edge, Insert Points, Weld,
+Unweld, Make Symmetric) and FINISH FORM (Finish, Cancel) pinned at its right. Form edits in the
+main view: the design is drawn around the cage, the browser, the timeline and the other tabs stay
+as they are in a sketch, and the Form panel sits at the right below the ribbon, repeating Finish
+and Cancel as the sketch panel does. Finish fits the cage:
+a closed cage becomes a solid and an open one a surface. Cancel drops the Form and leaves the
+design as it was. Leaving goes back to the tab Form was started from.
 
-## T-splines (later)
+The old way in, a `FORMS_PROTOTYPE` environment variable that started the app inside a Form, is
+gone; Form features saved before still open and edit through the same double-click.
 
-JesperWe's T-spline surface work (#32745) folds into Form mode rather than a new environment: its
-tools become sections on the FORM tab, and its surface becomes another kind the Form environment
-edits (`edits` returns true for its feature kind, `enter_feature` opens it). Finish and Cancel,
-the undo group and the header come from the same trait, so it needs no mode code of its own.
+## Goal: no limbo
+
+An environment is a place to do one kind of work on the design, not a separate world. Form mode
+in particular has to mix with ordinary modelling:
+
+1. **The design stays in view and in reach.** Form edits in the main view with the rest of the
+   model, the browser and the timeline shown and the other tabs usable, as in a sketch.
+2. **A Form references the design,** the way a sketch projects edges. Boundary edges of existing
+   faces become constraints with G0, G1 or G2 continuity; Match Form Boundary and Form Surface
+   (from a face) already do this inside a Form. The trait takes nothing away here: an environment
+   is entered with a feature id, reads the whole session, and its engine row lets every reading
+   command work inside it.
+3. **A finished Form is an ordinary feature.** Booleans, fillets and shells use its result, and it
+   can replace a face of an existing solid, matching the boundary continuity. Re-entering edits
+   it in place, and Finish rebuilds what follows it; a later feature that fails shows its error
+   at that feature, and the Form edit is kept.
+4. **Downstream faces lead back.** Double-clicking a face that came from a Form, even one trimmed
+   by a later boolean, opens Form mode on the original Form feature (the face is traced to the
+   feature that made it, as for any feature), with what later features made of the Form drawn as
+   ghost edges that are never picked and never hide the cage.
+5. **Form results are ordinary bodies.** An open Form is a normal surface body and a closed one a
+   normal solid: stitch, extend, trim, thicken and booleans take them like any other, with no
+   Form-only body kind or special cases.
+
+## Editing spline faces (planned)
+
+The same tools edit any spline face of any body (imported NURBS, lofts, G2 blends):
+
+- **Edit here.** The face's control net, as it is now, becomes a temporary cage. Points near
+  trims, joins and blends are locked to hold G1 or G2 with the neighbours, so you shape the
+  interior. Finish saves an **Edit Face** feature at the current point in history; nothing
+  upstream rebuilds. For a face that came from a Form, the default is to edit the original cage
+  instead, and dragging locked points offers "rebuild from the original" (Form faces) or a local
+  re-intersection (other faces).
+- **Storage.** A Form stores its whole spline. Edit Face stores a diff as an offset field over the
+  face's (u, v), not per-control-point deltas, so it follows upstream changes to the net. The diff
+  is always live: there is no bake and no snapshot. When the upstream face changes too much to map
+  (split, merged, reversed or gone), the feature shows a clear error, like a lost sketch reference,
+  and never applies a wrong edit.
+- **Understandable breaks.** The error says what changed and why ("Edit Face 3 can't follow: the
+  loft's face was split by your edit to Section 2"). Follow-up: while you edit upstream, a warning
+  on the downstream freeform edits that will break, before Finish.
+- **Shared maths.** Control-point editing reuses Rebuild Surface's CV edits (#32569); loading a
+  NURBS face as a regular T-mesh uses the T-spline maths in `solidcore-nurbs::tspline` (#32744).
+  Neither is copied.
+- **Out of scope:** analytic faces (planes, cylinders, tori; never converted to splines behind
+  your back) and blend radius edits, which have their own handles. An explicit "convert to
+  freeform" for spline blends may come later.
+
+## T-spline surfaces (later, with their author)
+
+JesperWe's T-spline Surface feature and cage editor (#32745) could join Form mode rather than be a
+separate editor: its tools become sections on the FORM tab, and its surface becomes another kind
+the Form environment edits (`edits` returns true for its feature kind, `enter_feature` opens it).
+Finish and Cancel, the undo group and the header come from the same trait, so it needs no mode
+code of its own. That move is his call: once #32745 lands it is proposed to him, and this work
+changes none of its files.
 
 ## Not in scope
 

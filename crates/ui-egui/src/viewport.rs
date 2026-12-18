@@ -764,7 +764,7 @@ pub enum Hit {
     },
     /// A visible sampled point of a point cloud (#8933).
     PointCloudPoint {
-        cloud: u64,
+        cloud: solidcraft_engine::doc::ids::ObjectId,
         cloud_name: String,
         index: usize,
         point: Vec3,
@@ -1638,8 +1638,6 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     app.ui.show_grid.hash(&mut h);
     hide_grid.hash(&mut h);
     app.preferences.grid_follows_view.hash(&mut h);
-    // Finished sketches are drawn over the bodies when the preference says so.
-    app.preferences.reference_geometry_through_bodies.hash(&mut h);
     app.preferences.sketch_halo.hash(&mut h);
     app.preferences.dimension_rim.hash(&mut h);
     // Sketches of other components fade while one is active, when the preference says so.
@@ -1652,8 +1650,6 @@ fn sketch_scene_keys(app: &SolveApp, proj: &Proj, model_key: u64) -> (u64, Optio
     // A sketch's own colour gives way while it is edited, in any view (#18115): the view that does
     // not edit it sees which one is.
     app.session.active_sketch.hash(&mut h);
-    // The sketch a feature window builds from is drawn on top while it is open.
-    app.session.feature_edit_sketch.hash(&mut h);
     (std::sync::Arc::as_ptr(&st) as usize).hash(&mut h);
     // The open sketch follows a dimension's typed value.
     crate::dim_view::preview_solve(app).hash(&mut h);
@@ -1972,7 +1968,7 @@ pub(crate) fn frame_ghost_alpha() -> u8 {
 
 /// A see-through face's alpha for an appearance's opacity, of which the view shows `display`
 /// ([`SolveApp::display_opacity`]).
-fn glass_alpha(opacity: f64, display: f64) -> u8 {
+pub(crate) fn glass_alpha(opacity: f64, display: f64) -> u8 {
     (solidcraft_viewport::glass_alpha(opacity, display) * 255.0).round() as u8
 }
 
@@ -5101,22 +5097,20 @@ pub(crate) fn build_sketch_scene(app: &SolveApp, proj: &Proj) -> GpuScene {
             let colour = if faded && !conflicting && col != colors::SKETCH_LOST { faded_colour(colour) } else { colour };
             strokes.push((segs, sc.color(colour), if cons { 1.2 } else { 2.0 }, haloed));
         }
-        // Active sketches retain their existing through-body display. Inactive sketches
-        // can opt into the same behaviour in Preferences. The sketch a feature window builds
-        // from (an Extrude's profiles) is drawn on top too while the window is open: its
-        // preview grows from the sketch's plane, and drawn depth-tested the sketch fought with
-        // the preview's faces on that plane or went under them (owner, 0.67).
-        let through = active || app.session.feature_edit_sketch == Some(sid) || app.preferences.reference_geometry_through_bodies;
+        // A shown sketch's curves are drawn on top of the model, x-rayed through every body, the
+        // open one and the finished ones alike (owner, 0.67): one shown behind or inside a body,
+        // or on the plane a feature's preview grows from, stays in sight. Its profile fill stays
+        // depth-tested.
         let halo = sc.color(c4(tk.sketch_halo));
         for m in &frames {
             for (segs, _, width, _) in strokes.iter().filter(|stroke| stroke.3) {
                 for (a, b) in segs {
-                    sc.line(at(m, *a), at(m, *b), halo, width + SKETCH_HALO_WIDTH, through);
+                    sc.line(at(m, *a), at(m, *b), halo, width + SKETCH_HALO_WIDTH, true);
                 }
             }
             for (segs, color, width, _) in &strokes {
                 for (a, b) in segs {
-                    sc.line(at(m, *a), at(m, *b), *color, *width, through);
+                    sc.line(at(m, *a), at(m, *b), *color, *width, true);
                 }
             }
         }
@@ -6002,6 +5996,26 @@ pub(crate) fn round_pick_feedback(app: &SolveApp) -> (Vec<(Vec3, Vec3)>, Vec<Vec
 /// The construction points the dialog's preview makes or moves, while that preview is shown.
 fn preview_points(app: &SolveApp) -> &[Vec3] {
     if app.dialog.is_some() && app.preview.active && !app.preview.rolled_back { &app.preview.points } else { &[] }
+}
+
+/// The construction axes the dialog's preview makes or moves, while that preview is shown, as
+/// segments the length a construction axis is drawn: an axis's dialog shows its axis before OK, as
+/// a plane's shows its plane.
+pub(crate) fn preview_axis_segments(app: &SolveApp) -> Vec<(Vec3, Vec3)> {
+    if app.dialog.is_none() || !app.preview.active || app.preview.rolled_back {
+        return Vec::new();
+    }
+    preview_axis_spans(app)
+}
+
+/// Each axis in the preview, from its tail to its head, the length it is drawn. Asks nothing of
+/// the dialog: the canvas takes it out of the app while it draws its arrows.
+pub(crate) fn preview_axis_spans(app: &SolveApp) -> Vec<(Vec3, Vec3)> {
+    if app.preview.axes.is_empty() {
+        return Vec::new();
+    }
+    let bb = view_bounds(app);
+    app.preview.axes.iter().map(|(o, d)| axis_span(app, &bb, *o, *d)).collect()
 }
 
 /// Construction points shown: (name, position).
@@ -7499,12 +7513,11 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         _ => h,
     });
     hits.splice(0..0, woken);
-    // Selecting in the model view: a finished sketch is drawn depth-tested (`build_sketch_scene`),
-    // so a point or a curve of one that a body hides is not there to select: the click is the
-    // face's in front of it. A tool or dialog keeps the whole pick (Hole places a hole by the
-    // sketch point a face hides), as do the active sketch (drawn over everything while it is
-    // edited), Preferences' reference geometry through bodies and wireframe, which has no faces
-    // to hide them.
+    // Selecting in the model view: a shown sketch is drawn through the bodies (`build_sketch_scene`),
+    // but a click on a face in front of a finished sketch's point or curve selects the face, not
+    // the sketch behind it (#24368). A tool or dialog keeps the whole pick (Hole places a hole by
+    // the sketch point a face hides), as do the active sketch, Preferences' reference geometry
+    // through bodies and wireframe, which has no faces to hide them.
     let active_sketch = crate::sketch_view::active_sketch(app);
     let selecting = app.tool.is_none() && app.dialog.is_none();
     if selecting && !(through || wireframe || app.preferences.reference_geometry_through_bodies) {
@@ -7951,13 +7964,14 @@ struct MoveRigid<'a> {
     angle: f64,
     matrix: solidcraft_engine::doc::Mat,
     bodies: &'a [solidcraft_engine::doc::BodyName],
+    body_features: &'a [solidcraft_engine::doc::FeatureId],
 }
 
 /// Evaluates the rigid transform of a non-copy `Move` feature whose axis is explicit (no
 /// `rotate_about` reference).
 fn move_feature_rigid<'a>(doc: &'a solidcraft_engine::doc::Document, kind: &'a solidcraft_engine::doc::FeatureKind) -> Option<MoveRigid<'a>> {
     use solidcraft_engine::doc::{FeatureKind, expr::Kind};
-    let FeatureKind::Move { bodies, translate, rotate_axis, rotate_about: None, origin, angle, copy: false, .. } = kind else {
+    let FeatureKind::Move { bodies, body_features, translate, rotate_axis, rotate_about: None, origin, angle, copy: false, .. } = kind else {
         return None;
     };
     let translate = Vec3::new(
@@ -7978,7 +7992,7 @@ fn move_feature_rigid<'a>(doc: &'a solidcraft_engine::doc::Document, kind: &'a s
         return None;
     }
     let matrix = solidcraft_engine::doc::rigid(translate, origin, axis, angle);
-    Some(MoveRigid { translate, origin, axis, angle, matrix, bodies: bodies.as_slice() })
+    Some(MoveRigid { translate, origin, axis, angle, matrix, bodies: bodies.as_slice(), body_features: body_features.as_slice() })
 }
 
 /// Classifies whether `rigid` moves every point inside `bounds` by more than `tol` without
@@ -8100,8 +8114,10 @@ fn changed_faces(app: &SolveApp, id: u64, now: &solidcraft_engine::doc::ModelSta
         // transform alone settles whether every face moved.
         let rigid_handled = if let Some(rigid) = move_rigid
             && names == old_names
-            && rigid.bodies.iter().filter(|n| **n == b.name).count() == 1
-        {
+            && (rigid.bodies.iter().filter(|n| **n == b.name).count() == 1
+                || rigid.body_features.iter().any(|fid| {
+                    app.session.doc.feature(fid.0).is_some_and(|f| !f.suppressed) && before.feature_body_names(fid.0).iter().any(|n| *n == b.name)
+                })) {
             match rigid_moves_all_points(&rigid, &old.outline_bounds(), tol) {
                 Some(false) => true,
                 Some(true) => {
@@ -8270,7 +8286,27 @@ pub(crate) fn displayed_selection(app: &SolveApp, item: &Sel) -> Vec<Sel> {
     match item {
         Sel::Feature { id } => match crate::timeline::viewport_sel_of_feature(&app.session.doc, *id) {
             Some(construction) => vec![construction],
-            None => feature_geometry(app, *id),
+            None => {
+                // When the feature is picked or hovered in a feature-body input (`BODIES | FEATURES`),
+                // highlight the exact live bodies it resolves to rather than only faces made by `id`.
+                let as_feature_bodies = app.dialog.as_ref().is_some_and(|d| {
+                    d.inputs.iter().enumerate().any(|(idx, inp)| {
+                        inp.accept & crate::selection::BODIES != 0
+                            && inp.accept & crate::selection::FEATURES != 0
+                            && (inp.items.contains(item) || d.list_hover.as_ref().is_some_and(|(hi, hs)| *hi == idx && hs == item))
+                    })
+                });
+                if as_feature_bodies {
+                    let st = crate::open_meshing::shown_world(app);
+                    st.feature_body_names(*id)
+                        .into_iter()
+                        .filter(|name| app.body_visible(name))
+                        .map(|name| Sel::Body { name: name.to_string() })
+                        .collect()
+                } else {
+                    feature_geometry(app, *id)
+                }
+            }
         },
         Sel::Occurrence { path } => app
             .session
@@ -9963,6 +9999,9 @@ fn highlight_key_with_projection_and_scene(app: &SolveApp, model_key: u64, route
     for p in preview_points(app) {
         [p.x, p.y, p.z].map(f64::to_bits).hash(&mut h);
     }
+    for (a, b) in preview_axis_segments(app) {
+        [a.x, a.y, a.z, b.x, b.y, b.z].map(f64::to_bits).hash(&mut h);
+    }
     // The routes' centrelines follow the shown placements (a drag moves them) and the routes
     // themselves (a command makes or edits one), so both belong to the key.
     routes.len().hash(&mut h);
@@ -10669,12 +10708,15 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     }
     // A round edge or face under the cursor (or picked) in an axis input shows its axis, and a
     // circle in a point input its centre, as construction geometry. The axis runs through the
-    // solid it belongs to, so it is drawn over the model.
+    // solid it belongs to, so it is drawn over the model. So does the axis an axis's dialog
+    // previews.
     let (round_axes, round_centres) = round_pick_feedback(app);
     let construction = sc.color(c4(t.construction_geom));
-    for (a, b) in round_axes {
+    for (a, b) in round_axes.into_iter().chain(preview_axis_segments(app)) {
         let len = a.dist(b);
-        let dash = view_size * 0.08;
+        // The line spans the whole model, so a close view of a large one lengthens the dashes to
+        // keep their count (each a line of the scene) bounded.
+        let dash = (view_size * 0.08).max(len / 400.0);
         let mut s = 0.0;
         while s < len {
             let e = (s + dash).min(len);
@@ -11184,7 +11226,24 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     }
     // Timeline modifiers light only their resulting faces; browser rows light whole bodies; in a
     // whole-object selection mode the face under the pointer lights what a click would pick.
-    let mut hovered = app.viewport.hover_feature.map(|id| feature_geometry(app, id)).unwrap_or_default();
+    // When a dialog's active input accepts feature bodies (`BODIES | FEATURES`), hovering a
+    // feature in the Browser or History lights the exact live bodies clicking it will pick.
+    let feature_body_pick = app
+        .dialog
+        .as_ref()
+        .and_then(|d| d.active_input())
+        .is_some_and(|inp| inp.accept & crate::selection::BODIES != 0 && inp.accept & crate::selection::FEATURES != 0);
+    let mut hovered = app
+        .viewport
+        .hover_feature
+        .map(|id| {
+            if feature_body_pick {
+                st.feature_body_names(id).into_iter().filter(|name| app.body_visible(name)).map(|name| Sel::Body { name: name.to_string() }).collect()
+            } else {
+                feature_geometry(app, id)
+            }
+        })
+        .unwrap_or_default();
     hovered.extend(joint_refs.iter().filter(|x| matches!(x, Sel::Face { .. } | Sel::Edge { .. })).cloned());
     hovered.extend(app.viewport.hover_bodies.iter().map(|name| Sel::Body { name: name.clone() }));
     hovered.extend(crate::select_other::hovered_body(app).map(|name| Sel::Body { name: name.to_owned() }));
@@ -14223,8 +14282,8 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         // Bulk body selection follows the active component. A body kept lit so a sketch on it
         // stays clear is still outside that selection. Keep other dialogs and Move's reference
         // inputs free to pick across components.
-        let scoped_bodies =
-            dialog_accept.unwrap_or(BODIES) == BODIES && app.dialog.as_ref().is_none_or(|d| matches!(d.kind, crate::dialogs::Kind::Move { .. }));
+        let scoped_bodies = matches!(dialog_accept, None | Some(BODIES) | Some(crate::selection::BODY_OR_FEATURE))
+            && app.dialog.as_ref().is_none_or(|d| matches!(d.kind, crate::dialogs::Kind::Move { .. }));
         let active_bodies = if scoped_bodies { active_body_names(app) } else { None };
         let measuring = measuring_mesh_edges(app);
         // Each body's box on screen: a body whose box misses the marquee has nothing it can
@@ -19962,6 +20021,7 @@ mod tests {
             angle,
             matrix: solidcraft_engine::doc::rigid(translate, origin, axis, angle),
             bodies: &[],
+            body_features: &[],
         };
         assert_eq!(rigid_moves_all_points(&rigid(Vec3::ZERO, Vec3::ZERO, Vec3::Z, 0.0), &bounds, tol), Some(false));
         assert_eq!(rigid_moves_all_points(&rigid(Vec3::new(0.005, 0.0, 0.0), Vec3::ZERO, Vec3::Z, 0.0), &bounds, tol), Some(false));
@@ -20192,7 +20252,8 @@ mod tests {
                 app.run("timeline.roll_to", json!({"position":position}))?;
                 assert_eq!(visible_sketches(&app), expected.into_iter().collect::<Vec<_>>(), "position {position}, hidden {explicitly_hidden}");
                 let scene = build_sketch_scene(&app, &projection(&app, rect)).merged();
-                assert_eq!(!scene.lines.is_empty(), expected.is_some(), "sketch lines at position {position}");
+                // A shown sketch is drawn on top (x-ray), so its lines are in the overlay.
+                assert_eq!(!scene.overlay.is_empty(), expected.is_some(), "sketch lines at position {position}");
                 assert_eq!(app.session.visibility, stored, "stepping must preserve stored visibility");
             }
         }
@@ -28802,28 +28863,30 @@ mod grid_plane_tests {
         assert!(app.viewport.sketch_slot.lock().unwrap().is_none(), "nothing to size it by yet");
         *app.viewport.sketch_slot.lock().unwrap() = Some(plain.clone());
         let hinted = build_sketch_scene(&app, &proj);
-        assert!(!plain.under.is_empty() && !plain.lines.is_empty());
+        assert!(!plain.under.is_empty() && !plain.overlay.is_empty());
         assert_eq!((&plain.lines, &plain.overlay, &plain.under, &plain.trans), (&hinted.lines, &hinted.overlay, &hinted.under, &hinted.trans));
         assert_eq!(plain.palette.entries(), hinted.palette.entries());
     }
 
-    /// A finished sketch is depth-tested unless the preference draws reference geometry through
-    /// bodies; switching it redraws the sketch scene while nothing else changes.
+    /// A shown finished sketch's curves are drawn over the bodies (x-ray), as the open sketch's
+    /// are, whatever Preferences' reference geometry through bodies says (owner, 0.67): that
+    /// switch is for the planes and axes, and it no longer rebuilds the sketch scene.
     #[test]
-    fn the_preference_draws_finished_sketches_through_bodies() {
+    fn a_shown_finished_sketch_is_drawn_through_bodies_whatever_the_preference() {
         let rect = Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0));
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         app.run("sketch.create", json!({"plane": "XY"})).unwrap();
         app.run("sketch.rectangle.two_point", json!({"p0": [-10, -10], "p1": [10, 10]})).unwrap();
         app.run("sketch.finish", json!({})).unwrap();
         let proj = projection(&app, rect);
+        assert!(!app.preferences.reference_geometry_through_bodies, "off by default");
         let off = build_sketch_scene(&app, &proj);
-        assert!(!off.lines.is_empty() && off.overlay.is_empty(), "off by default: the sketch is depth-tested");
+        assert!(off.lines.is_empty() && !off.overlay.is_empty(), "the finished sketch is drawn over the bodies, none of it depth-tested");
         let key = sketch_scene_key(&app, &proj);
         app.preferences.reference_geometry_through_bodies = true;
-        assert_ne!(sketch_scene_key(&app, &proj), key, "the cached sketch scene is rebuilt");
+        assert_eq!(sketch_scene_key(&app, &proj), key, "the preference does not touch the sketch scene");
         let on = build_sketch_scene(&app, &proj);
-        assert!(on.lines.is_empty() && on.overlay.len() == off.lines.len(), "the sketch is drawn over the bodies");
+        assert_eq!((&on.lines, &on.overlay), (&off.lines, &off.overlay), "the same sketch either way");
     }
 
     /// #2581: a dialog waiting for a plane (here Mirror's plane) shows the origin planes in the

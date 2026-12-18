@@ -146,6 +146,10 @@ pub struct RunOptions {
     pub window_settings: Option<egui_winit::WindowSettings>,
     /// Optional platform surface host (e.g. Windows OpenGL borderless child `HWND`).
     pub surface_host: Option<Arc<dyn crate::SurfaceHost>>,
+    /// egui's memory from the last run, in the context before the main window opens: its zoom
+    /// (the app's interface scale) turns `window_settings`' points into the window's size, as
+    /// it turned the window's size into them when they were saved (#33467).
+    pub memory: Option<egui::Memory>,
 }
 
 /// An error running the window.
@@ -195,8 +199,7 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
     {
         setup.display_handle = Some(Box::new(event_loop.owned_display_handle()));
     }
-    let ctx = egui::Context::default();
-    ctx.set_embed_viewports(false);
+    let ctx = new_context(options.memory.take());
     let proxy = event_loop.create_proxy();
     let waker = Waker(proxy.clone());
     let accesskit_proxy = proxy.clone();
@@ -1117,6 +1120,24 @@ fn new_surface(main: bool, ready: bool) -> NewSurface {
     }
 }
 
+/// The context the windows open with: egui's `memory` from the last run in it already, so the
+/// main window is sized with the zoom its saved size was measured in (#33467). Without it the
+/// window opened at zoom 1, and at an interface scale above 100% it came back smaller by that
+/// scale on every start. A saved zoom that is not a positive number (a damaged settings file)
+/// is taken as 1: winit refuses such a scale when the window is sized.
+fn new_context(memory: Option<egui::Memory>) -> egui::Context {
+    let ctx = egui::Context::default();
+    if let Some(mut memory) = memory {
+        let zoom = memory.options.zoom_factor;
+        if !(zoom.is_finite() && zoom > 0.0) {
+            memory.options.zoom_factor = 1.0;
+        }
+        ctx.memory_mut(|m| *m = memory);
+    }
+    ctx.set_embed_viewports(false);
+    ctx
+}
+
 /// The viewport commands its window takes now: all of them when the viewport `has_window`; else
 /// none, and they wait in `deferred` until its window opens. A builder change's commands go the
 /// same way as a pass's: a panel moved into its own window by a command is shown by the
@@ -1353,6 +1374,45 @@ mod tests {
         let now = super::commands_now(false, commands, &mut deferred);
         assert!(now.is_empty(), "no window to show yet");
         assert_eq!(deferred, vec![ViewportCommand::Visible(true)], "the window shows once it opens");
+    }
+
+    /// #33467: the main window's saved size is in points, measured at the app's zoom (its
+    /// interface scale). The context the window opens with holds the last run's memory, zoom
+    /// included, so the saved points give back the size the window closed at. A context at zoom 1
+    /// opened it smaller by the scale on every start (1200 wide at 110 %, then 1091, then 992).
+    #[test]
+    fn the_main_window_opens_at_the_size_it_closed_at_with_an_interface_scale() {
+        use egui::ViewportBuilder;
+        use winit::dpi::Size;
+        let mut memory = egui::Memory::default();
+        memory.options.zoom_factor = 1.1;
+        // A window 1200 x 800 at zoom 1.1, as `WindowSettings::from_window` saves it.
+        let saved = egui::vec2(1200.0, 800.0) / 1.1;
+        let opens_at = |ctx: &egui::Context| match egui_winit::create_winit_window_attributes(ctx, ViewportBuilder::default().with_inner_size(saved))
+            .inner_size
+        {
+            Some(Size::Logical(size)) => (size.width, size.height),
+            other => panic!("a logical size is asked for, got {other:?}"),
+        };
+        let near = |(w, h): (f64, f64), (ew, eh): (f64, f64)| (w - ew).abs() < 0.01 && (h - eh).abs() < 0.01;
+
+        let ctx = super::new_context(Some(memory));
+        assert!((ctx.zoom_factor() - 1.1).abs() < f32::EPSILON, "the saved zoom is in place before a window opens");
+        let size = opens_at(&ctx);
+        assert!(near(size, (1200.0, 800.0)), "opens at the size it closed at, got {size:?}");
+
+        // No saved memory (a first start): zoom 1, the points are the size.
+        let first = opens_at(&super::new_context(None));
+        assert!(near(first, (f64::from(saved.x), f64::from(saved.y))), "got {first:?}");
+        assert!(!ctx.embed_viewports(), "pop-outs open as windows of their own, memory or not");
+
+        // A damaged settings file: a zoom that is not a positive number is taken as 1.
+        for bad in [0.0, -1.1, f32::NAN, f32::INFINITY] {
+            let mut memory = egui::Memory::default();
+            memory.options.zoom_factor = bad;
+            let zoom = super::new_context(Some(memory)).zoom_factor();
+            assert!((zoom - 1.0).abs() < f32::EPSILON, "saved zoom {bad} opens at {zoom}");
+        }
     }
 
     #[test]
