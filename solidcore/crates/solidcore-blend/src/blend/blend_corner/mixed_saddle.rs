@@ -24,6 +24,9 @@
 //! 3. **A smaller round between cylindrical walls meeting a rounded planar rim**:
 //!    the rim goes first. Its mitre continues the wall edge to the rails' crossing.
 //!    Pass 2 rolls the smaller ball along the wall edge and that mitre together.
+//!    [`mixed_saddle_plan`] never takes these: the single pass builds them with a setback
+//!    corner, and [`curved_rim_plan`] is asked only where every route refuses the selection
+//!    for a corner it does not build.
 //!
 //! Upstream: none. No recursion: the arc walk is an explicit breadth-first search bounded
 //! by the body's edge count.
@@ -195,12 +198,22 @@ fn clamp_unit(x: f64) -> f64 {
 /// This builds the corner without needing a setback beyond the rail crossing, which
 /// a neighbouring mitre can cut off. The tight corner between planes uses its
 /// biquadratic patch instead: its flanks must be cylinders.
-fn curved_rim_plan(
+///
+/// The single pass builds these selections with a setback corner wherever the
+/// setback has room, so the caller asks this plan only after the single pass and
+/// every other route refused a corner: a selection that built keeps its result.
+///
+/// # Errors
+/// Cancellation, allocation or topology/geometry query errors on `b`.
+pub fn curved_rim_plan(
     k: &Kernel,
     b: &mut Brep,
     picked: &[EdgeId],
     sizes: &[f64],
 ) -> Result<MixedSaddlePlan> {
+    if picked.len() != sizes.len() || picked.len() < 3 {
+        return Ok(MixedSaddlePlan::NotApplicable);
+    }
     let r = sizes.iter().copied().fold(0.0, f64::max);
     if !sizes.iter().any(|&s| s < r) || !sizes.iter().all(|&s| s.is_finite() && s > 0.0) {
         return Ok(MixedSaddlePlan::NotApplicable);
@@ -288,7 +301,8 @@ fn curved_rim_plan(
     }))
 }
 
-/// Plan two passes for a constant-radius round selection containing valence-3 corners.
+/// Plan two passes for a constant-radius round selection containing qualifying mixed-convexity
+/// valence-3 corners between planes (kinds 1 and 2 above).
 ///
 /// # Errors
 /// Cancellation, allocation or topology/geometry query errors on `b`.
@@ -509,7 +523,7 @@ pub fn mixed_saddle_plan(
     }
 
     if candidates.is_empty() {
-        return curved_rim_plan(k, b, picked, sizes);
+        return Ok(MixedSaddlePlan::NotApplicable);
     }
 
     // Filter candidate `odd` edges: every endpoint of an `odd` edge must either be a

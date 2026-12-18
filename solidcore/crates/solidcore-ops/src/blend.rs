@@ -43,7 +43,9 @@
 use std::collections::{HashMap, HashSet};
 
 use solidcore::blend::blend_corner::crossing_ends::{plan as crossing_end_plan, CrossingEndPlan};
-use solidcore::blend::blend_corner::mixed_saddle::{mixed_saddle_plan, MixedSaddlePlan};
+use solidcore::blend::blend_corner::mixed_saddle::{
+    curved_rim_plan, mixed_saddle_plan, MixedSaddlePlan,
+};
 use solidcore::blend::blend_corner::rollover::{
     chain_off_seams, concave_chain, concave_chain_ends, has_end_arc, is_concave_chain,
     notch_chain_rolls_over, RollOver, RollOverKind,
@@ -2059,11 +2061,17 @@ fn take_first_pass_faces(b: &mut Brep) -> solidcore::Result<Vec<MadeBlendFace>> 
     Ok(found)
 }
 
-/// Two-pass corners of constant-radius rounds ([`solidcore::blend::blend_corner::mixed_saddle`]).
-/// The first pass leaves either arcs joining the second pass's rim edges or mitres
-/// continuing its wall edges. A rim built first keeps the caller's turns at its other
-/// corners; a swept turn asked anywhere keeps the single pass, as a swept rim corner at a
-/// picked wall leaves no mitre to continue. Arc plans mitre their isolated first edges.
+/// A planner of [`mixed_saddle_passes`]: [`mixed_saddle_plan`] before the single pass,
+/// [`curved_rim_plan`] after every other route refused ([`curved_rim_in_passes`]).
+type SaddlePlanner =
+    fn(&Kernel, &mut Brep, &[EdgeId], &[f64]) -> solidcore::Result<MixedSaddlePlan>;
+
+/// Two-pass corners of constant-radius rounds ([`solidcore::blend::blend_corner::mixed_saddle`]),
+/// as `planner` plans them. The first pass leaves either arcs joining the second pass's rim
+/// edges or mitres continuing its wall edges. A rim built first keeps the caller's turns at
+/// its other corners; with a swept turn asked anywhere a mitre plan is not taken (`None`), as
+/// a swept rim corner at a picked wall leaves no mitre to continue. Arc plans mitre their
+/// isolated first edges.
 #[allow(clippy::too_many_arguments)]
 fn mixed_saddle_passes(
     k: &mut Kernel,
@@ -2076,8 +2084,9 @@ fn mixed_saddle_passes(
     dropped: &mut [bool],
     crossing: &mut Vec<[usize; 2]>,
     trim: &ConcaveTrim,
+    planner: SaddlePlanner,
 ) -> solidcore::Result<Option<Result<Blended>>> {
-    let MixedSaddlePlan::Passes(plan) = mixed_saddle_plan(k, b, picked, sizes)? else {
+    let MixedSaddlePlan::Passes(plan) = planner(k, b, picked, sizes)? else {
         return Ok(None);
     };
     let mitres = plan.continues_mitres();
@@ -3732,7 +3741,7 @@ fn blend_impl_in(
         }
         other => other,
     };
-    match blended {
+    let blended = match blended {
         // (not upstream) An equal chamfer or a constant round the kernel refuses as too large
         // for a face beside an edge or fails to build: where every picked edge is straight
         // between flat faces and the part falls away past its ends, the blend is carried on
@@ -3863,6 +3872,38 @@ fn blend_impl_in(
                 }
             }
             Err(refused)
+        }
+        other => other,
+    };
+    match blended {
+        // (not upstream, solidcore#3742) a planar face's whole rim rounded with smaller rounds
+        // on the walls between cylinders square to it, refused for a corner no route builds (the
+        // setback corner, its setback cut off by a neighbouring mitre of the rim): the rim
+        // first, the walls' rounds then running on along its mitres ([`curved_rim_in_passes`]).
+        // Tried after every route above, so whatever one of them builds keeps its result; where
+        // the passes do not build either, the refusal stands
+        Err(refused @ Error::CornerUnsupported { .. })
+            if kind == Blend::Round
+                && in_turn == InTurn::No
+                && corners == Corners::Filled
+                && setbacks.is_empty()
+                && edges.len() >= 3 =>
+        {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+            };
+            match crate::attempts::run_opt("ops.blend.curved_rim_in_passes", || {
+                curved_rim_in_passes(body, asked, options)
+            }) {
+                Ok(Some(made)) => Ok(made),
+                Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                    Err(e)
+                }
+                Ok(None) | Err(_) => Err(refused),
+            }
         }
         other => other,
     }
@@ -5164,6 +5205,89 @@ fn asked_edges_on(b: &Brep, order: Option<&crate::Order>, edges: &[usize]) -> Op
     Some(picked)
 }
 
+/// (solidcore#3742) Constant rounds of a planar face's whole rim with smaller rounds on edges
+/// between cylinders square to it, which every route above refused for a corner it does not
+/// build: the setback corner where a wall meets the rim, whose setback a neighbouring mitre of
+/// the rim cuts off. Built in two passes on `body` ([`curved_rim_plan`]): the rim first, then
+/// the walls' rounds running on along the rim's mitres to where its rails cross, which needs no
+/// setback. Tried last, so a selection the single pass or any other route builds keeps its
+/// result. Whether the plan applies is read first on a copy, so a selection it does not cover
+/// costs no edit and reports no failure. `body` takes the result. `None`, `body` untouched and
+/// the failure the refusal before reported put back, where the plan does not apply or a pass
+/// refuses.
+///
+/// # Errors
+/// A pass's cancellation, the session running out of fuel, or the body changing meanwhile.
+fn curved_rim_in_passes(
+    body: &Body,
+    asked: Asked<'_>,
+    options: BlendOptions,
+) -> Result<Option<Blended>> {
+    let Asked {
+        order,
+        edges,
+        each,
+        edge_turns,
+    } = asked;
+    let failed = crate::session::failed_so_far();
+    let applies = measure_body("curved_rim_plan", body, |k, b| {
+        let Some(picked) = asked_edges_on(b, order, edges) else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            curved_rim_plan(k, b, &picked, each)?,
+            MixedSaddlePlan::Passes(_)
+        ))
+    });
+    match applies {
+        Ok(true) => {}
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
+        Ok(false) | Err(_) => {
+            crate::session::failure_back(failed);
+            return Ok(None);
+        }
+    }
+    let ran = with_body("blend", body, |k, b| {
+        with_made_faces(k, b, |k, b| {
+            let Some(picked) = asked_edges_on(b, order, edges) else {
+                return Ok(Err(Error::Argument));
+            };
+            let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
+            let mut dropped = vec![false; edges.len()];
+            // as the single pass's session trims these rounds: several edges roll past
+            let trim = ConcaveTrim::on().overflowing(EdgeOverflow::RollPast);
+            let passes = mixed_saddle_passes(
+                k,
+                b,
+                &picked,
+                each,
+                edge_turns,
+                options,
+                expect,
+                &mut dropped,
+                &mut Vec::new(),
+                &trim,
+                curved_rim_plan,
+            )?;
+            // where the plan does not apply, a refusal, so the body is put back
+            Ok(passes.unwrap_or(Err(Error::NoRoom)))
+        })
+    });
+    match ran {
+        Ok(Ok(made)) => Ok(Some(made)),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile))
+        | Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile))) => {
+            Err(e)
+        }
+        Ok(Err(_)) | Err(_) => {
+            crate::session::failure_back(failed);
+            Ok(None)
+        }
+    }
+}
+
 /// [`blend_impl`] on the kernel's body: every pass, its corners and refusals, the body
 /// finished as the result. Where the first call is refused only for bands that cross past free
 /// ends of their edges, `crossing` takes those pairs, as places in `edges`
@@ -5315,6 +5439,7 @@ fn blend_on_body_inner(
             &mut dropped,
             crossing,
             trim,
+            mixed_saddle_plan,
         )? {
             return Ok(res);
         }
