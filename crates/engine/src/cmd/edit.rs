@@ -2631,12 +2631,15 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     // A one-sided extrude made symmetric remembers the way it went, so what was picked on its
     // start cap is still found on the cap facing the same way.
     solidcraft_doc::keep_one_sided_direction(&s.model, &f, &mut nf);
-    let copy_sources = super::features::copy_sources_of(&nf.kind);
+    let mut copy_sources = super::features::copy_sources_of(s, Some(id), &nf.kind);
     if copy_sources.is_some() {
         s.flush_deferred_edits_checked()?;
+        // A copy of a feature's bodies reads them from the model: read them again once the
+        // deferred edits are in it.
+        copy_sources = super::features::copy_sources_of(s, Some(id), &nf.kind);
     }
     let previous_copy_sources: std::collections::HashMap<String, String> = if copy_sources.is_some() {
-        super::features::copy_sources_of(&f.kind)
+        super::features::copy_sources_of(s, Some(id), &f.kind)
             .and_then(|old_sources| super::features::copy_pairs_for(s, id, &old_sources))
             .map(|pairs| pairs.into_iter().collect())
             .unwrap_or_default()
@@ -5439,9 +5442,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let left_frame = new.profile_frame;
     let new_cuts = solidcraft_doc::keeps_removed_material(&new.kind);
-    let copy_sources = super::features::copy_sources_of(&new.kind);
+    let copy_sources = super::features::copy_sources_of(s, Some(id), &new.kind);
     let previous_copy_sources: std::collections::HashMap<String, String> = if copy_sources.is_some() {
-        super::features::copy_sources_of(&old.kind)
+        super::features::copy_sources_of(s, Some(id), &old.kind)
             .and_then(|old_sources| super::features::copy_pairs_for(s, id, &old_sources))
             .map(|pairs| pairs.into_iter().collect())
             .unwrap_or_default()

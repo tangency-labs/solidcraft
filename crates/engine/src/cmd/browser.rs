@@ -2667,7 +2667,7 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
     let mut owed = None;
     for (old, target) in olds.iter().zip(&targets) {
         // A removed body of that name moves aside in the design as evaluated.
-        if s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies } if bodies.iter().any(|b| b == target))) {
+        if s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == target))) {
             s.finish_renames(&mut owed);
         }
         let before = s.doc.clone();
@@ -2701,7 +2701,7 @@ fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
     // linear search per candidate would make the command cubic in the list.
     let mut taken: HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).chain(olds.iter().map(String::as_str)).collect();
     for f in &s.doc.features {
-        if let FeatureKind::Remove { bodies } = &f.kind {
+        if let FeatureKind::Remove { bodies, .. } = &f.kind {
             taken.extend(bodies.iter().map(|b| b.0.as_str()));
         }
     }
@@ -2768,7 +2768,7 @@ fn removed_body_new_name(s: &Session, name: &str, at: usize, sources: &[String])
     let mut taken: HashSet<&str> = s.model.results.iter().flat_map(|r| r.state.bodies.iter().map(|b| b.name.as_str())).collect();
     for f in &s.doc.features {
         taken.extend(f.body_names.iter().map(String::as_str));
-        if let FeatureKind::Remove { bodies } = &f.kind {
+        if let FeatureKind::Remove { bodies, .. } = &f.kind {
             taken.extend(bodies.iter().map(|b| b.0.as_str()));
         }
     }
@@ -2791,7 +2791,7 @@ fn move_removed_body_aside(s: &mut Session, cmd: &str, name: &str, sources: &[St
         .features
         .iter()
         .enumerate()
-        .filter(|(_, f)| matches!(&f.kind, FeatureKind::Remove { bodies } if bodies.iter().any(|b| b == name)))
+        .filter(|(_, f)| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == name)))
         .map(|(at, _)| at)
         .collect();
     let Some(&at) = holders.first() else { return Ok(Aside::Free) };
@@ -3126,7 +3126,7 @@ fn apply_feature_body_renames(
         taken.extend(st.bodies.iter().map(|b| b.name.clone()));
         for f in &s.doc.features {
             taken.extend(f.body_names.iter().cloned());
-            if let FeatureKind::Remove { bodies } = &f.kind {
+            if let FeatureKind::Remove { bodies, .. } = &f.kind {
                 taken.extend(bodies.iter().map(|b| b.0.clone()));
             }
         }
@@ -3358,7 +3358,7 @@ pub(super) fn rename_import_bodies_batch(
     let mut live_names: HashSet<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
     let mut remove_targets: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for f in &s.doc.features {
-        if let FeatureKind::Remove { bodies } = &f.kind {
+        if let FeatureKind::Remove { bodies, .. } = &f.kind {
             for b in bodies {
                 remove_targets.entry(b.0.clone()).or_insert_with(|| f.name.clone());
             }
@@ -4933,7 +4933,7 @@ mod tests {
     /// The bodies Remove feature `remove` removes.
     fn removed_by(s: &Session, remove: &str) -> Vec<String> {
         match &s.doc.find_feature(remove).unwrap().kind {
-            solidcraft_doc::FeatureKind::Remove { bodies } => bodies.iter().map(|b| b.0.clone()).collect(),
+            solidcraft_doc::FeatureKind::Remove { bodies, .. } => bodies.iter().map(|b| b.0.clone()).collect(),
             other => panic!("{remove} is not a Remove feature: {other:?}"),
         }
     }
