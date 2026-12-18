@@ -901,6 +901,7 @@ mod tests {
                         flip: false,
                         body: Some(BodyName(body_name)),
                         tangent_chain: false,
+                        measure: crate::ChamferMeasure::NEW,
                     },
                     Some(&format!("Chamfer{k}")),
                 )
