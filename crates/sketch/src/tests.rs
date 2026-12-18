@@ -6490,3 +6490,19 @@ fn a_spline_crossing_a_shared_straight_side_once_leaves_it_shared() {
     assert_eq!(merged.len(), 1, "{merged:?}");
     assert!(merged[0].holes.is_empty(), "{:?}", merged[0].holes);
 }
+
+#[test]
+fn a_crossing_on_the_end_chord_of_a_spline_is_shared_too() {
+    // So flat a cubic is two chords, and each crossing lies inside one of the end chords.
+    let mut sk = Sketch::default();
+    sk.add_circle(v(0.0, 0.0), 1.0, None, None).unwrap();
+    sk.add_circle(v(0.0, 0.0), 3.0, None, None).unwrap();
+    let pts = [(0.0, 0.0), (4.0 / 3.0, 0.004), (8.0 / 3.0, 0.004), (4.0, 0.0)].iter().map(|p| sk.add_point(v(p.0, p.1), None).unwrap()).collect();
+    sk.add_curve(CurveKind::Spline { pts, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None).unwrap();
+    let regions: Vec<_> = find_profiles(&sk).into_iter().map(|p| p.region).collect();
+    assert_eq!(regions.len(), 2);
+    let merged = merge_regions(&regions);
+    assert_eq!(merged.len(), 1, "{merged:?}");
+    assert!(merged[0].holes.is_empty(), "{:?}", merged[0].holes);
+    assert!((merged[0].outer.signed_area().abs() - 9.0 * std::f64::consts::PI).abs() < 1e-3);
+}

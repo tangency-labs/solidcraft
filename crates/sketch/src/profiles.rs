@@ -560,10 +560,24 @@ fn node_joints(n: usize, edges: &[Edge], alive: &[bool], exact: &std::collection
     let mut line_ends: Vec<Vec<Vec2>> = vec![Vec::new(); n];
     let mut arc_ends: Vec<Vec<(Vec2, Vec2, f64)>> = vec![Vec::new(); n];
     let mut open = vec![false; n];
-    // The free-form pieces at each node, and whether their curve ends there.
-    let mut free: Vec<Vec<(Piece, bool)>> = vec![Vec::new(); n];
-    for (e, _) in edges.iter().zip(alive).filter(|(_, a)| **a) {
+    // The free-form pieces at each node, the analytic ones running into it, and the curve of
+    // every free-form piece there, pruned ones too: a curve passing through has two.
+    let mut free: Vec<Vec<Piece>> = vec![Vec::new(); n];
+    let mut carriers: Vec<Vec<Seg2>> = vec![Vec::new(); n];
+    let mut fragments: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (e, &live) in edges.iter().zip(alive) {
         for (node, end) in [(e.u, e.seg.start()), (e.v, e.seg.end())] {
+            if let (false, Some((ci, ..)), Some(v)) = (e.analytic, e.tag, fragments.get_mut(node)) {
+                v.push(ci);
+            }
+            if !live {
+                continue;
+            }
+            if e.analytic
+                && let Some(v) = carriers.get_mut(node)
+            {
+                v.push(if node == e.v { e.seg } else { e.seg.reversed() });
+            }
             match e.seg {
                 Seg2::Line { .. } if e.analytic => {
                     if let Some(v) = line_ends.get_mut(node) {
@@ -576,12 +590,9 @@ fn node_joints(n: usize, edges: &[Edge], alive: &[bool], exact: &std::collection
                     }
                 }
                 _ => match e.tag.filter(|_| !e.analytic) {
-                    Some(tag @ (ci, k, piece, count)) => {
-                        let segments = exact.get(&ci).map_or(0, Vec::len);
-                        let first = k == 0 && piece == 0 && node == e.u;
-                        let last = k + 1 == segments && piece + 1 == count && node == e.v;
+                    Some(tag) => {
                         if let Some(v) = free.get_mut(node) {
-                            v.push((tag, first || last));
+                            v.push(tag);
                         }
                     }
                     None => {
@@ -600,7 +611,12 @@ fn node_joints(n: usize, edges: &[Edge], alive: &[bool], exact: &std::collection
             }
             let through = free.get(k)?;
             if !through.is_empty() {
-                return exact_junction(k, edges, alive, through, exact).map(|p| (p, CROSSING_REACH));
+                // A curve with one piece here ends here.
+                let pieces = fragments.get(k)?;
+                if through.iter().any(|&(ci, ..)| pieces.iter().filter(|&&c| c == ci).count() < 2) {
+                    return None;
+                }
+                return exact_junction(carriers.get(k)?, through, exact).map(|p| (p, CROSSING_REACH));
             }
             let arcs = arc_ends.get(k)?;
             let Some(&(first, center, radius)) = arcs.first() else {
@@ -650,40 +666,27 @@ const CROSSING_REACH: f64 = 1e-2;
 
 /// Where the one free-form curve passing through node `k` crosses the circle or line every other
 /// piece there lies on, found as [`restore_exact`] finds it for the loops that run along the
-/// curve, so a loop that doesn't is cut at the same point (#34743). `None` where that is not one
-/// crossing: the curve ends at the node, or there are two curves or two carriers.
-fn exact_junction(
-    k: usize,
-    edges: &[Edge],
-    alive: &[bool],
-    through: &[(Piece, bool)],
-    exact: &std::collections::HashMap<usize, Vec<Seg2>>,
-) -> Option<Vec2> {
-    let &((curve, ..), _) = through.first()?;
-    if through.iter().any(|&((ci, ..), ends)| ci != curve || ends) {
+/// curve, so a loop that doesn't is cut at the same point (#34743). `carriers` are the other
+/// pieces, each running into the node. `None` where that is not one crossing: there are two
+/// curves or two carriers.
+fn exact_junction(carriers: &[Seg2], through: &[Piece], exact: &std::collections::HashMap<usize, Vec<Seg2>>) -> Option<Vec2> {
+    let &(curve, ..) = through.first()?;
+    if through.iter().any(|&(ci, ..)| ci != curve) {
         return None;
     }
-    // The analytic pieces at the node, each running into it.
-    let mut pieces = edges
-        .iter()
-        .zip(alive)
-        .filter(|(e, a)| **a && e.analytic && (e.u == k || e.v == k))
-        .map(|(e, _)| if e.v == k { e.seg } else { e.seg.reversed() });
-    let first = pieces.next()?;
-    let same_carrier = |s: Seg2| match (first, s) {
+    let (&first, rest) = carriers.split_first()?;
+    let same_carrier = |s: &Seg2| match (first, *s) {
         (Seg2::Arc { center, radius, .. }, Seg2::Arc { center: c, radius: r, .. }) => same_circle(center, radius, c, r, MERGE_TOL),
-        (Seg2::Line { a, b }, Seg2::Line { a: c, b: d }) => {
-            (b - a).normalized().is_some_and(|u| (c - a).cross(u).abs() <= MERGE_TOL && (d - a).cross(u).abs() <= MERGE_TOL)
-        }
+        (Seg2::Line { a, b }, Seg2::Line { a: c, b: d }) => cad_geom::sketch::on_one_line((a, b), (c, d), MERGE_TOL),
         _ => false,
     };
-    if !pieces.all(same_carrier) {
+    if !rest.iter().all(same_carrier) {
         return None;
     }
     let from = first.end();
     let into = Run::Plain(vec![first]);
     let mut found: Option<Vec2> = None;
-    for &((ci, k, ..), _) in through {
+    for &(ci, k, ..) in through {
         let seg = exact.get(&ci).and_then(|e| e.get(k)).copied()?;
         let along = Run::Exact { seg, t0: seg.closest_param(from), t1: 1.0, fixed: (false, false), plain: Vec::new(), chords: (false, false) };
         let Some((p, _, t)) = refine_crossing(&into, &along, from) else { continue };
@@ -734,11 +737,10 @@ fn close_graph_joints(
                 // A whole circle is one segment, both sides of its corner: its seam moves and
                 // it stays a whole turn.
                 if i == j
-                    && let Seg2::Arc { center, radius, sweep, .. } = a
-                    && sweep.abs() >= std::f64::consts::TAU - 1e-6
+                    && let Some(turned) = cad_geom::sketch::whole_circle_from(a, point)
                 {
                     if let Some(slot) = segs.get_mut(i) {
-                        *slot = Seg2::Arc { center, radius, start: (point - center).angle(), sweep };
+                        *slot = turned;
                     }
                     continue;
                 }
