@@ -510,6 +510,63 @@ fn the_mouse_wheel_scrolls_tabs_that_do_not_fit_the_row() {
     assert!(solidcraft_ui_registry::rect_of("t:tab_rect:EDIT").is_some(), "the wheel brought the last tab into view");
 }
 
+#[test]
+fn illustrated_tip_stays_beside_a_menu_in_a_narrow_window() {
+    for x in [20.0, 400.0] {
+        let ctx = crate::test_support::context();
+        let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
+        let menu = Rect::from_min_size(pos2(x, 20.0), vec2(220.0, 64.0));
+        let mut shown = None;
+        for time in [0.0, 0.1, 0.3, 1.0, 1.2, 1.4] {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(menu.min + vec2(10.0, 16.0))],
+                time: Some(time),
+                ..Default::default()
+            };
+            crate::test_support::raw_frame(&ctx, raw, |_| {
+                crate::Container::new(&ctx, crate::Surface::Popup).area(egui::Id::unique("narrow_dropdown")).fixed_pos(menu.min).show(&ctx, |ui| {
+                    let resp = ui.interact(menu, egui::Id::unique("illustrated_row"), Sense::hover());
+                    shown = illustrated_menu_tip(ui, menu, &resp, "Example command", |ui| {
+                        ui.allocate_exact_size(vec2(ui.available_width().min(480.0), 300.0), Sense::hover());
+                    });
+                });
+            });
+        }
+        let tip = shown.expect("hovered media hint");
+        assert!(!tip.intersects(menu), "{tip:?} covers {menu:?}");
+        assert!(screen.contains_rect(tip), "{tip:?} leaves {screen:?}");
+    }
+}
+
+#[test]
+fn a_wide_menu_uses_a_compact_tip_above_or_below_without_covering_its_rows() {
+    let screen = Rect::from_min_size(pos2(0.0, 0.0), vec2(640.0, 480.0));
+    for top in [20.0, 390.0] {
+        let ctx = crate::test_support::context();
+        let menu = Rect::from_min_size(pos2(0.0, top), vec2(630.0, 64.0));
+        let mut shown = None;
+        for time in [0.0, 0.1, 0.3, 1.0, 1.2, 1.4] {
+            let raw = egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::PointerMoved(menu.min + vec2(10.0, 16.0))],
+                time: Some(time),
+                ..Default::default()
+            };
+            crate::test_support::raw_frame(&ctx, raw, |_| {
+                crate::Container::new(&ctx, crate::Surface::Popup).area(egui::Id::unique("wide_dropdown")).fixed_pos(menu.min).show(&ctx, |ui| {
+                    let resp = ui.interact(menu, egui::Id::unique("wide_row"), Sense::hover());
+                    shown = illustrated_menu_tip(ui, menu, &resp, "Example command", |_| panic!("no space for an illustration beside this menu"));
+                });
+            });
+        }
+        let tip = shown.expect("the compact hint fits near the menu");
+        assert!(!tip.intersects(menu), "{tip:?} obscures {menu:?}");
+        assert!(screen.contains_rect(tip), "{tip:?} leaves {screen:?}");
+        assert!((tip.top() >= menu.bottom()) == (top < screen.center().y));
+    }
+}
+
 // Menus use the shared Item renderer; its keyboard, disabled, secondary-action and drag
 // contracts are exercised by menu_popup tests. Ribbon geometry and drops stay covered here.
 impl RowRig {

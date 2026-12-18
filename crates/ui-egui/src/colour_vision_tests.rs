@@ -697,6 +697,12 @@ const NO_MEANING: &[(&str, &str)] = &[
     // palette fall under the floor for every colour vision mode (as low as 1.3 to 1.7), and the
     // owner chose these hues so the view reads like Component Colors.
     ("kernel_kinds", "labelled: the legend and the face tooltip name each kind"),
+    ("command_hint_axis", "one construction axis in a captured illustration"),
+    ("command_hint_curve", "one selected curve in a captured illustration"),
+    ("command_hint_plane", "one plane fill in a captured illustration"),
+    ("command_hint_plane_edge", "one plane outline in a captured illustration"),
+    ("command_hint_media_width", "illustration width, not a colour"),
+    ("command_hint_media_height", "illustration height, not a colour"),
     // Not a colour.
     ("analysis.hatch", "a flag: stripes on the failing faces"),
     // Icon colours that are a shade of a measured one, or one mark alone.

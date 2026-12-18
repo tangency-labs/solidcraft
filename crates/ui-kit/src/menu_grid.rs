@@ -500,18 +500,20 @@ fn grid_cell(ui: &mut egui::Ui, item: &Item, rect: Rect, id: Id, pin: &GridPin, 
         return false;
     }
     // The name and help in the tooltip, as a ribbon button shows them.
-    let name = solidcraft_ui_text::tr_label(&item.label).to_string();
-    let shortcut = item.shortcut.clone();
-    let tip = item.tip.clone().filter(|tip| !tip.starts_with(&name));
-    let response = response.backing_on_hover_ui(|ui| {
-        ui.set_max_width(300.0);
-        let key = if shortcut.is_empty() { String::new() } else { format!("  ({shortcut})") };
-        ui.label(egui::RichText::new(format!("{name}{key}")).strong());
-        if let Some(tip) = &tip {
-            ui.add_space(TIP_GAP);
-            ui.label(egui::RichText::new(tip).weak());
-        }
-    });
+    if !item.host_tooltip {
+        let name = solidcraft_ui_text::tr_label(&item.label).to_string();
+        let shortcut = item.shortcut.clone();
+        let tip = item.tip.clone().filter(|tip| !tip.starts_with(&name));
+        response.clone().backing_on_hover_ui(|ui| {
+            ui.set_max_width(300.0);
+            let key = if shortcut.is_empty() { String::new() } else { format!("  ({shortcut})") };
+            ui.label(egui::RichText::new(format!("{name}{key}")).strong());
+            if let Some(tip) = &tip {
+                ui.add_space(TIP_GAP);
+                ui.label(egui::RichText::new(tip).weak());
+            }
+        });
+    }
     if response.hovered() {
         out.hovered = Some(item.clone());
     }
