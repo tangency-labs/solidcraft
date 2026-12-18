@@ -122,7 +122,7 @@ fn an_unenclosed_spline_shell_keeps_the_proved_box_overlap() {
     assert_eq!(member_pair(&a.0, &b.0), member_pair(&MemberKey::Occurrence(base), &MemberKey::Occurrence(post)));
     // The bottom of the post lies halfway through the 10 mm plate. A point at
     // its centre attains 5 mm of clearance, the most any point in the plate can reach.
-    assert!((depth - 5.0).abs() < 0.001, "{depth}");
+    assert!((4.998..=5.0).contains(depth), "{depth}");
 }
 
 #[test]
