@@ -1200,6 +1200,7 @@ crates/solidcore-kernel/src/topology/brep/p2.rs	make_shell_vertex_topology	Vec::
 crates/solidcore-kernel/src/topology/brep/p2.rs	mate_lamina_edge_to_surface	Vec::remove	1	open	remove(i)	
 crates/solidcore-kernel/src/topology/brep/p2.rs	mate_lamina_edge_to_surface	Vec::remove	2	open	remove(i)	
 crates/solidcore-kernel/src/topology/brep/p2.rs	region_insert_shell_after	Vec::insert	1	open	insert(at + 1, s)	
+crates/solidcore-kernel/src/topology/brep/p2.rs	create_missing_uv_trim_curves	chunks	1	proven	chunks(PREWARM_CHUNK)	PREWARM_CHUNK is the constant 2048, non-zero
 crates/solidcore-kernel/src/topology/brep/p3.rs	Brep::pre_insert_region	Vec::insert	1	proven	insert(0, r)	index 0 is never past the end
 crates/solidcore-kernel/src/topology/brep/p3.rs	delete_face_in	Vec::insert	1	proven	insert(0, vu)	index 0 is never past the end
 crates/solidcore-kernel/src/topology/brep/p3.rs	orient_ray_votes	int-rem	1	proven	n % 2	constant non-zero divisor
@@ -1361,3 +1362,15 @@ crates/solidcore-kernel/src/boolean/shaft_cut.rs	prepare_sections	with_capacity	
 crates/solidcore-kernel/src/boolean/shaft_cut.rs	sampled_uv_loop_area	int-rem	1	proven	(i + 1) % pts.len()	inside for i in 0..pts.len(), so the divisor is at least 1
 crates/solidcore-kernel/src/boolean/shaft_cut.rs	single_loop_edgeuses	with_capacity	1	proven	Vec::with_capacity(eus.len())	the length of a collection already in memory
 crates/solidcore-kernel/src/eval/agreement.rs	walk	with_capacity	1	proven	Vec::with_capacity(brep.edges.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/heal/bad_gaps.rs	tighten_to_proved_widths	with_capacity	1	proven	Vec::with_capacity(edges.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/heal/bad_gaps.rs	tighten_to_proved_widths	with_capacity	2	proven	Vec::with_capacity(non_blocking.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/heal/stitch/bounds.rs	curves_impl	Ord::clamp	1	proven	clamp(p, count - 1)	validate(x) and validate(y) just above refuse count <= p, and p > 0 is checked, so count - 1 >= p (min <= max, no underflow)
+crates/solidcore-kernel/src/heal/tolerance_defects.rs	clean_degenerate_trims	with_capacity	1	proven	Vec::with_capacity(holders.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/heal/tolerance_defects.rs	clean_degenerate_trims	with_capacity	2	proven	Vec::with_capacity(holders.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/heal/tolerance_defects.rs	clean_degenerate_trims	with_capacity	3	proven	Vec::with_capacity(holders.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/heal/tolerance_defects.rs	cut_degenerate_pieces_with_early	with_capacity	1	proven	Vec::with_capacity(edges.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/heal/tolerance_defects.rs	cut_degenerate_pieces_with_early	with_capacity	2	proven	Vec::with_capacity(edges.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/heal/tolerance_defects.rs	cut_degenerate_pieces_with_early	with_capacity	3	proven	Vec::with_capacity(edges.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/topology/brep/validation/assert_valid.rs	check_local_indexed	with_capacity	1	proven	Vec::with_capacity(faces.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/topology/brep/validation/assert_valid.rs	check_local_indexed	with_capacity	2	proven	Vec::with_capacity(edges.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/topology/brep/validation/assert_valid/face.rs	face_vertex_classify_readonly	with_capacity	1	proven	Vec::with_capacity(vertices.len())	the length of a collection already in memory
