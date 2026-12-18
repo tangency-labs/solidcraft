@@ -13,10 +13,13 @@
     clippy::float_arithmetic
 )]
 
-use solidcore_ops::body::{make_cylinder, make_sphere, make_torus};
-use solidcore_ops::surface_cvs::{control_net, move_cvs, move_net, rebuild, Net, Picks};
-use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
 use solidcore_ops::Error;
+use solidcore_ops::body::{make_cylinder, make_sphere, make_torus};
+use solidcore_ops::surface_cvs::{
+    EdgeKind, EditLimits, FaceRebuild, Net, Picks, control_net, edit_faces, move_cvs, move_net,
+    rebuild,
+};
+use solidcore_ops::sweep::{Curve, DraftCorner, extrude};
 use solidcore_record::brep::{Brep, Loop, Surface};
 
 fn sphere() -> Brep {
@@ -192,17 +195,68 @@ fn a_torus_seam_pick_moves_its_twin_by_the_same_delta() {
 }
 
 /// solidcraft#34063: the sphere's rational net (radius 5) rebuilt to four cubic spans each way
-/// is a non-rational 7 × 7 net, kept within its certified bound. Four cubic spans round a circle
-/// of radius 5 (90° each) miss it by about 2.7e-4 of the radius for the best cubic quarter circle,
-/// a millimetre's thousandths, and a least-squares fit at the rational net's own parameters by a
-/// few times that: a tolerance of 0.1 mm holds the bound with room.
+/// is a non-rational 7 × 7 net, kept within its certified bound. The refit is a least-squares fit
+/// at the net's own parameters, and the bound compares the two at the same parameters: four
+/// cubic spans round a circle of radius 5 written as four rational quarter arcs miss it by 0.073
+/// mm (computed on its own, the same least squares in plain arithmetic), since the circle's second
+/// derivative in the parameter jumps at the arcs' joins and a cubic spline's does not. A tolerance
+/// of 0.5 mm holds the bound with room.
 #[test]
 fn a_rational_net_is_rebuilt_non_rational_within_its_bound() {
-    let (made, bound) = rebuild(&sphere(), 3, 3, 4, 4, 0.1).unwrap();
-    assert!(bound > 0.0 && bound <= 0.1, "{bound}");
+    let (made, bound) = rebuild(&sphere(), 3, 3, 4, 4, 0.5).unwrap();
+    assert!(bound > 0.0 && bound <= 0.5, "{bound}");
     let net = control_net(&made).unwrap();
     assert!(net.weights.is_empty(), "a non-rational net");
     assert_eq!((net.rows, net.cols), (7, 7));
+}
+
+/// solidcraft#34063: the tube's wall as its exact rational net (a control point moved onto
+/// itself, which makes the sheet its NURBS form: a circle of four rational quarter arcs, nine
+/// points, carried straight up 10) rebuilt in place by `edit_faces` to eight cubic spans round and
+/// its one straight span up. Each boundary circle (radius 5, z = 0 and z = 10) is a boundary row
+/// of the refit, the fit of that boundary's samples alone: eight cubic spans miss a circle of
+/// radius 5 by 0.0580 mm at the same parameters (computed on its own, the same least squares in
+/// plain arithmetic), so the bound is at least that, and within the 0.5 mm asked. The face is a
+/// polynomial spline after, its seam one edge and its two circles free.
+#[test]
+fn a_rational_wall_is_rebuilt_in_place_with_its_seam() {
+    let t = tube();
+    let p = at(&control_net(&t).unwrap(), (0, 0));
+    let wall = move_cvs(&t, &[((0, 0), p)]).unwrap();
+    assert!(matches!(
+        wall.faces[0].surface,
+        Surface::RationalSpline { .. }
+    ));
+    let net = control_net(&wall).unwrap();
+    let (degree, spans) = if net.rows == 9 {
+        ([3, 1], [8, 1])
+    } else {
+        assert_eq!(net.cols, 9, "four quarter arcs round: {net:?}");
+        ([1, 3], [1, 8])
+    };
+    let limits = EditLimits {
+        tolerance: 0.5,
+        keep: None,
+    };
+    let (after, report) = edit_faces(
+        &wall,
+        &[FaceRebuild {
+            face: 0,
+            degree,
+            spans,
+        }],
+        &limits,
+    )
+    .unwrap();
+    let bound = report.faces[0].bound;
+    assert!((0.0579..=0.5).contains(&bound), "{bound}");
+    assert!(matches!(after.faces[0].surface, Surface::Spline { .. }));
+    let count = |kind: EdgeKind| report.edges.iter().filter(|e| e.kind == kind).count();
+    assert_eq!(
+        (count(EdgeKind::Seam), count(EdgeKind::Free)),
+        (1, 2),
+        "{report:?}"
+    );
 }
 
 #[test]

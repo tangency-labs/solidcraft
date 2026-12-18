@@ -74,7 +74,7 @@ use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
 use crate::nurbs::crv_deviation::norm_up;
 use crate::nurbs::knots::MAX_DEGREE;
-use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
+use crate::nurbs::math::{CPoint, NOW, NOZ, gamma};
 use crate::nurbs::srf_basic::{Direction, Surface};
 use crate::nurbs::srf_tool::p1::{decompose_to_bez, insert_knots};
 use crate::nurbs::srf_tool::p2::elevate_degree;
@@ -178,7 +178,12 @@ fn distance(a: &Surface, b: &Surface, poll: &dyn Fn() -> Result<()>) -> Result<f
     let (pa, ea) = patches(a, b, degrees, size, poll)?;
     let (pb, eb) = patches(b, a, degrees, size, poll)?;
     let mismatch = || {
-        SolidError::query(OP, QueryFailure::Defect { why: "both surfaces are cut into Bézier patches at the union of their knots and raised to the same degrees, so their patches pair up span by span with nets of one size" })
+        SolidError::query(
+            OP,
+            QueryFailure::Defect {
+                why: "both surfaces are cut into Bézier patches at the union of their knots and raised to the same degrees, so their patches pair up span by span with nets of one size",
+            },
+        )
     };
     if pa.len() != pb.len() {
         return Err(mismatch());
@@ -235,7 +240,8 @@ pub fn certified_rational_distance(r: &Surface, p: &Surface, want: f64) -> Resul
 }
 
 /// [`certified_rational_distance`] under `k`: the same bound, the work polling `k`'s cancel
-/// token before each stage of cutting a surface into patches and at each patch.
+/// token before each stage of cutting a surface into patches, at each patch and before each
+/// quartering.
 ///
 /// # Errors
 /// As [`certified_rational_distance`]; `Cancelled` when `k` is cancelled.
@@ -248,8 +254,8 @@ pub fn certified_rational_distance_in(
     rational_distance(r, p, want, &|| k.check_cancelled(OP_RATIONAL))
 }
 
-/// [`certified_rational_distance`], `poll` run before each stage of the cutting and at each
-/// patch.
+/// [`certified_rational_distance`], `poll` run before each stage of the cutting, at each patch
+/// and before each quartering.
 fn rational_distance(
     r: &Surface,
     p: &Surface,
@@ -263,8 +269,8 @@ fn rational_distance(
             "a want negative or not a number",
         ));
     }
-    check_rational(r)?;
-    check(p)?;
+    check_as(r, OP, true)?;
+    check_as(p, OP, false)?;
     let ends = |k: &[f64]| (k.first().copied(), k.last().copied());
     if ends(r.u_knots()) != ends(p.u_knots()) || ends(r.v_knots()) != ends(p.v_knots()) {
         return Err(SolidError::invalid_input(
@@ -338,7 +344,12 @@ fn rational_distance(
     let e_w = r_cut;
     let e_q = gamma(1) * span + p_cut;
     let mismatch = || {
-        SolidError::query(OP, QueryFailure::Defect { why: "both surfaces are cut into Bézier patches at the union of their knots, so their patches pair up span by span" })
+        SolidError::query(
+            OP,
+            QueryFailure::Defect {
+                why: "both surfaces are cut into Bézier patches at the union of their knots, so their patches pair up span by span",
+            },
+        )
     };
     if r_patches.len() != p_patches.len() {
         return Err(mismatch());
@@ -383,7 +394,7 @@ fn rational_distance(
                 a_part(|q| q.z)?.sub(&q_part(|q| q.z)?.mul(&w, &bi)?, &bi)?,
             ];
             let we = w.mul(&Bounded::exact(ones.clone()), &bi)?;
-            largest = largest.max(piece_bound(&n, &we, want, 0, &mut splits)?);
+            largest = largest.max(piece_bound(&n, &we, want, 0, &mut splits, poll)?);
         }
     }
     if !largest.is_finite() {
@@ -395,23 +406,28 @@ fn rational_distance(
 /// The bound of one piece of a common patch ([`certified_rational_distance`]): the longest
 /// Euclidean point of `n` over `w` (one degree), its rounding counted, or, where that is above
 /// `want` (or the weights are not proved positive) and the caps allow, the smaller of it and the
-/// largest of its quarters' bounds, each found the same way.
+/// largest of its quarters' bounds, each found the same way; `poll` run before each quartering.
+/// Where the piece has a bound of its own and a quarter has none (its weights not proved positive
+/// past the quartering's rounding, or a bound past the floating range), the piece's own stands: a
+/// quartering never loses a bound the piece had. A cancel is passed on.
 fn piece_bound(
     n: &[Bounded; 3],
     w: &Bounded,
     want: f64,
     depth: usize,
     splits: &mut usize,
+    poll: &dyn Fn() -> Result<()>,
 ) -> Result<f64> {
     let here = hull_bound(n, w)?;
     let may_split = depth < RATIONAL_DEPTH && *splits > 0;
     match here {
         Some(b) if b <= want || !may_split => return Ok(b),
         None if !may_split => {
-            return Err(SolidError::query(OP_RATIONAL, QueryFailure::BoundOverflows))
+            return Err(SolidError::query(OP_RATIONAL, QueryFailure::BoundOverflows));
         }
         _ => {}
     }
+    poll()?;
     *splits = splits.saturating_sub(1);
     let mut worst = 0.0_f64;
     for (upper_u, upper_v) in [(false, false), (false, true), (true, false), (true, true)] {
@@ -422,7 +438,13 @@ fn piece_bound(
             z.quarter(upper_u, upper_v),
         ];
         let wq = w.quarter(upper_u, upper_v);
-        worst = worst.max(piece_bound(&quarter, &wq, want, depth + 1, splits)?);
+        match piece_bound(&quarter, &wq, want, depth + 1, splits, poll) {
+            Ok(b) => worst = worst.max(b),
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                return Err(e);
+            }
+            Err(e) => return here.ok_or(e),
+        }
     }
     // the whole and its quarters each bound the piece: the smaller holds
     Ok(here.map_or(worst, |b| b.min(worst)))
@@ -460,54 +482,15 @@ fn hull_bound(n: &[Bounded; 3], w: &Bounded) -> Result<Option<f64>> {
     Ok(Some(bound))
 }
 
-/// Refuses a first surface [`certified_rational_distance`] does not take: as [`check`], but
-/// rational, every weight positive and finite.
-fn check_rational(s: &Surface) -> Result<()> {
-    const OP: &str = OP_RATIONAL;
-    let (p, q) = s.degrees();
-    let rows = s.n().saturating_add(1);
-    let cols = s.m().saturating_add(1);
-    if !((1..=MAX_DEGREE).contains(&p)
-        && (1..=MAX_DEGREE).contains(&q)
-        && s.u_knots().len() == rows + p + 1
-        && s.v_knots().len() == cols + q + 1)
-    {
-        return Err(SolidError::invalid_input(
-            OP,
-            "a degree of 0 or past the most, or knots that do not fit the net",
-        ));
-    }
-    let points_ok = s.rows().all(|row| {
-        row.iter()
-            .all(|c| c.x.is_finite() && c.y.is_finite() && c.z.is_finite())
-    });
-    let knots_ok = s.u_knots().iter().chain(s.v_knots()).all(|k| k.is_finite());
-    if !(points_ok && knots_ok) {
-        return Err(SolidError::invalid_input(OP, "numbers not finite"));
-    }
-    if s.rows().flatten().any(|c| c.w == NOW) {
-        return Err(SolidError::invalid_input(
-            OP,
-            "a surface that is not rational",
-        ));
-    }
-    if !s.rows().flatten().all(|c| c.w.is_finite() && c.w > 0.0) {
-        return Err(SolidError::invalid_input(
-            OP,
-            "a weight that is not positive or not finite",
-        ));
-    }
-    if s.rows().flatten().any(|c| c.z == NOZ) {
-        return Err(SolidError::invalid_input(OP, "a 2D surface"));
-    }
-    if !clamped(s.u_knots(), p) || !clamped(s.v_knots(), q) {
-        return Err(SolidError::invalid_input(OP, "knots not clamped"));
-    }
-    Ok(())
-}
-
 /// Refuses a surface the bound does not take (see [`certified_distance`]'s errors).
 fn check(s: &Surface) -> Result<()> {
+    check_as(s, OP, false)
+}
+
+/// Refuses a surface a bound does not take, by that bound's `op`: a non-rational one (see
+/// [`certified_distance`]'s errors), or for `rational` a rational one, every weight positive and
+/// finite (the first surface of [`certified_rational_distance`]).
+fn check_as(s: &Surface, op: &'static str, rational: bool) -> Result<()> {
     let (p, q) = s.degrees();
     let rows = s.n().saturating_add(1);
     let cols = s.m().saturating_add(1);
@@ -517,7 +500,7 @@ fn check(s: &Surface) -> Result<()> {
         && s.v_knots().len() == cols + q + 1)
     {
         return Err(SolidError::invalid_input(
-            OP,
+            op,
             "a degree of 0 or past the most, or knots that do not fit the net",
         ));
     }
@@ -527,16 +510,29 @@ fn check(s: &Surface) -> Result<()> {
     });
     let knots_ok = s.u_knots().iter().chain(s.v_knots()).all(|k| k.is_finite());
     if !(points_ok && knots_ok) {
-        return Err(SolidError::invalid_input(OP, "numbers not finite"));
+        return Err(SolidError::invalid_input(op, "numbers not finite"));
     }
-    if s.rows().flatten().any(|c| c.w != NOW) {
-        return Err(SolidError::invalid_input(OP, "a rational surface"));
+    if rational {
+        if s.rows().flatten().any(|c| c.w == NOW) {
+            return Err(SolidError::invalid_input(
+                op,
+                "a surface that is not rational",
+            ));
+        }
+        if !s.rows().flatten().all(|c| c.w.is_finite() && c.w > 0.0) {
+            return Err(SolidError::invalid_input(
+                op,
+                "a weight that is not positive or not finite",
+            ));
+        }
+    } else if s.rows().flatten().any(|c| c.w != NOW) {
+        return Err(SolidError::invalid_input(op, "a rational surface"));
     }
     if s.rows().flatten().any(|c| c.z == NOZ) {
-        return Err(SolidError::invalid_input(OP, "a 2D surface"));
+        return Err(SolidError::invalid_input(op, "a 2D surface"));
     }
     if !clamped(s.u_knots(), p) || !clamped(s.v_knots(), q) {
-        return Err(SolidError::invalid_input(OP, "knots not clamped"));
+        return Err(SolidError::invalid_input(op, "knots not clamped"));
     }
     Ok(())
 }
@@ -658,10 +654,10 @@ fn cut(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::math::det;
     use crate::math::Vec3;
+    use crate::math::det;
     use crate::nurbs::geom::Rectangle;
-    use crate::nurbs::knots::{clamped_uniform, Side};
+    use crate::nurbs::knots::{Side, clamped_uniform};
 
     /// A bicubic on a 5 x 4 net over [0, 1]², a gentle hill.
     fn hill() -> Surface {
@@ -926,14 +922,19 @@ mod tests {
     }
 
     /// solidcraft#34063: a rational surface whose weights are all one number is its unweighted
-    /// net, `Σ N N 2 P / Σ N N 2 = Σ N N P`: the bound is rounding.
+    /// net, `Σ N N 2 P / Σ N N 2 = Σ N N P`: the bound is the rounding it counts, nothing more.
+    /// The hill's moved homogeneous net is at most 2 · 9 = 18 a coordinate (weights 2), so the
+    /// cutting's error (γ_36 · 2 · 18 = 1.4e-13 a coordinate, `I = 2` insertions) and the move's
+    /// (γ_2 of at most 18 + 2 · 9) carried through the product with the weights (twice that again)
+    /// and its own rounding (`product_rounding` of degrees (6, 6), γ_80 of about 18 · 2) come to
+    /// about 2e-12 over the least weight 2: below 1e-11.
     #[test]
     fn a_rational_surface_of_equal_weights_is_no_distance_from_its_net() {
         let s = hill();
         let r = weighted_all(&s, 2.0);
         for want in [0.0, f64::INFINITY] {
             let d = certified_rational_distance(&r, &s, want).unwrap();
-            assert!(d < 1e-12, "{d}");
+            assert!(d < 1e-11, "{d}");
         }
     }
 
@@ -1053,6 +1054,22 @@ mod tests {
         };
         let far = certified_rational_distance(&shift(&r), &shift(&p), f64::INFINITY).unwrap();
         assert!((far - near).abs() <= 1e-6 * near, "{far} {near}");
+    }
+
+    /// solidcraft#34063's review: a piece with a bound of its own keeps it when a quarter's
+    /// weights cannot be proved positive. A piece whose weights run from 1 to 1e-300 along u
+    /// (linear) has a hull bound (each point over a positive weight), but the quarter at the
+    /// light end carries a quartering error of about 1e-16, above its least weight: unproved.
+    /// The piece's own bound stands, rather than a refusal.
+    #[test]
+    fn a_quarter_without_a_bound_leaves_its_piece_s() {
+        let n = [0, 1, 2].map(|_| Bounded::exact(Bernstein2::new(1, 0, vec![1.0, 1.0]).unwrap()));
+        let w = Bounded::exact(Bernstein2::new(1, 0, vec![1.0, 1e-300]).unwrap());
+        let own = hull_bound(&n, &w).unwrap().unwrap();
+        let mut splits = RATIONAL_SPLITS;
+        let got = piece_bound(&n, &w, 0.0, 0, &mut splits, &|| Ok(())).unwrap();
+        assert_eq!(got, own);
+        assert!(splits < RATIONAL_SPLITS, "it was quartered");
     }
 
     /// solidcraft#34063: under a cancelled kernel the rational bound is cancelled.

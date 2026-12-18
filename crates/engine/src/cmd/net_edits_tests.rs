@@ -247,11 +247,12 @@ fn a_g0_rebuild_reports_the_angle_after_at_each_edge() {
 }
 
 /// T6 (#34063): a fit spline turned a quarter turn about Y is a rational surface (each section
-/// a quarter circle, weights 1, √2/2, 1), rebuilt to a non-rational 7 × 7 cubic net. Four cubic
-/// spans of 22.5° round a quarter circle of radius at most about 14 miss it by about
-/// 2.7e-4 r / 4⁶ at best (the best cubic quarter circle's error, which falls with the sixth power
-/// of the angle), well under a micrometre, and the profile is a smooth cubic spline through three
-/// points: 0.1 mm holds the bound with room.
+/// one quarter circle, weights 1, √2/2, 1), rebuilt to a non-rational 7 × 7 cubic net. The refit
+/// is a least-squares fit at the surface's own parameters (four samples a control point and one
+/// more, its ends held), and the bound compares the two at the same parameters. That fit of one
+/// rational quarter circle of radius 14 by four cubic spans misses it by at most 0.0023 mm
+/// (computed on its own: the same least squares in plain arithmetic, sampled finely), and the
+/// profile is one smooth cubic spline: 0.1 mm holds the bound with room.
 #[test]
 fn a_rational_face_is_rebuilt_to_a_polynomial_net() {
     let mut s = Session::default();
@@ -268,32 +269,54 @@ fn a_rational_face_is_rebuilt_to_a_polynomial_net() {
 
 /// The issue's revolve (#34063): a fit spline through (10, 0), (15, −10), (12, −20) on the XZ
 /// plane (world (10, 0, 0), (15, 0, 10), (12, 0, 20): the plane's second axis is −Z) turned a
-/// whole turn about Z: one rational face, its seam where the turn closes.
+/// whole turn about Z: one rational face, its seam where the turn closes, its two boundary
+/// circles of radius 10 (z = 0) and 12 (z = 20).
 fn whole_turn(s: &mut Session) {
     let curve = spline(s, json!("XZ"), "S", json!([[10, 0], [15, -10], [12, -20]]), false);
     run(s, "surface.revolve", json!({"sketch": "S", "curves": [curve], "body_name": "R"}));
 }
 
-/// #34063: the issue's example. The whole turn rebuilt to 8 × 8 cubic spans within 0.001 mm: a
-/// non-rational 11 × 11 net, its bound reported and within the tolerance, its seam kept one edge.
-/// Eight cubic spans of 45° round circles of radius at most about 15.2 miss them by about
-/// 2.7e-4 r / 2⁶ = 6e-5 mm at best, and eight spans along a smooth profile through three fit
-/// points little more: the issue asks for 0.001 mm.
+/// The certified bound a `past_tolerance` refusal names (`... its certified bound is 1.234e-1`).
+fn refused_bound(why: &str) -> f64 {
+    let at = why.find("certified bound is ").unwrap_or_else(|| panic!("no bound in {why}"));
+    let rest = &why[at + "certified bound is ".len()..];
+    let end = rest.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | 'e' | '-' | '+'))).unwrap_or(rest.len());
+    rest[..end].parse().unwrap_or_else(|_| panic!("a bound in {why}"))
+}
+
+/// #34063: the issue's example. The whole turn is accepted now (not refused as rational), and the
+/// refit is held to the same bound at the same parameters as any face's. A whole circle written
+/// as four rational quarter arcs is not twice differentiable at their joins (its second
+/// derivative in the parameter jumps there), which a cubic spline of uniform spans is, so the fit
+/// at the same parameters closes on it only as the square of the span: eight cubic spans round
+/// the boundary circle of radius 10 miss it by 0.11599 mm, 32 spans by 0.00520 mm (each computed on
+/// its own, the same least squares as the refit in plain arithmetic; a boundary row of the refit
+/// is the fit of that boundary's samples alone). So at 8 × 8 spans and 0.001 mm it is refused
+/// past its tolerance, with a bound of at least 0.1159 mm; at 32 spans round and 8 along within
+/// 0.05 mm it is rebuilt to a non-rational 35 × 11 net, its bound at least 0.0051 mm and within
+/// the tolerance, its seam kept one edge.
 #[test]
-fn the_issue_s_whole_turn_is_rebuilt_within_its_tolerance() {
+fn the_issue_s_whole_turn_is_rebuilt_or_refused_with_its_bound() {
     let mut s = Session::default();
     whole_turn(&mut s);
+    let why =
+        refused(&mut s, json!({"faces": [[15, 0, 10]], "body": "R", "degree": {"u": 3, "v": 3}, "spans": {"u": 8, "v": 8}, "tolerance": 0.001}));
+    assert!(why.contains("past_tolerance"), "{why}");
+    let bound = refused_bound(&why);
+    eprintln!("#34063: the whole turn at 8 x 8 spans: bound {bound:e} mm");
+    // the message rounds it to four figures
+    assert!(bound >= 0.1159, "{why}");
     let r = run(
         &mut s,
         "surface.rebuild",
-        json!({"faces": [[15, 0, 10]], "body": "R", "degree": {"u": 3, "v": 3}, "spans": {"u": 8, "v": 8}, "tolerance": 0.001}),
+        json!({"faces": [[15, 0, 10]], "body": "R", "degree": {"u": 3, "v": 3}, "spans": {"u": 32, "v": 8}, "tolerance": 0.05}),
     );
     let face = &r["faces"][0];
-    assert_eq!(face["after"]["count"], json!({"u": 11, "v": 11}), "{r}");
+    assert_eq!(face["after"]["count"], json!({"u": 35, "v": 11}), "{r}");
     assert_eq!(face["after"]["degree"], json!({"u": 3, "v": 3}), "{r}");
     let bound = face["bound_mm"].as_f64().unwrap();
-    eprintln!("#34063: the whole turn's bound {bound:e} mm in {} ms", r["ms"]);
-    assert!(bound > 0.0 && bound <= 0.001, "{r}");
+    eprintln!("#34063: the whole turn at 32 x 8 spans: bound {bound:e} mm in {} ms", r["ms"]);
+    assert!((0.0051..=0.05).contains(&bound), "{r}");
     assert!(r["edges"].as_array().unwrap().iter().any(|e| e["kind"] == "seam"), "{r}");
     let net = run(&mut s, "model.control_net", json!({"body": "R", "face": [15, 0, 10]}));
     assert!(net["weights"].is_null(), "a non-rational net: {net}");
