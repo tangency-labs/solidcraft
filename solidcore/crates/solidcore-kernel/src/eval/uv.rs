@@ -290,7 +290,10 @@ pub fn project(
     accept: f64,
 ) -> Option<[f64; 2]> {
     if let EvalSurface::Nurbs(n) = s {
-        return project_with(s, dom, n.starts(), p, hint, accept);
+        // The spline keeps one grid, over its own domain: a restricted domain gets its own.
+        if *dom == domain(s) {
+            return project_with(s, dom, n.starts(), p, hint, accept);
+        }
     }
     project_with(s, dom, &Starts::default(), p, hint, accept)
 }
@@ -781,5 +784,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The spline's kept grid covers its own domain only: a projection over a corner of it
+    /// first must not leave a later whole-domain projection with that corner's starts.
+    #[test]
+    fn a_restricted_projection_does_not_narrow_the_kept_grid() {
+        let knots = [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        let ctrl = vec![
+            [0.0, 0.0, 0.0, 1.0],
+            [10.0, 0.0, 0.0, 1.0],
+            [0.0, 10.0, 0.0, 1.0],
+            [10.0, 10.0, 5.0, 1.0],
+        ];
+        let s = EvalSurface::nurbs([1, 1], knots, [2, 2], ctrl);
+        let full = domain(&s);
+        let corner = Domain {
+            range: [Some((0.0, 0.0)), Some((0.0, 0.0))],
+            period: full.period,
+        };
+        let kept =
+            |s: &EvalSurface| matches!(s, EvalSurface::Nurbs(n) if n.starts().0.get().is_some());
+        let off = Vec3::new(3.0, 4.0, 1.0);
+        let _ = project(&s, &corner, off, None, 1e-12);
+        assert!(
+            !kept(&s),
+            "a corner's grid is not kept for the whole spline"
+        );
+        let (far, _, _) = s.derivs(0.9, 0.8).expect("evaluates");
+        let fresh = project_with(&s, &full, &Starts::default(), far, None, 1e-9);
+        assert!(fresh.is_some());
+        assert_eq!(project(&s, &full, far, None, 1e-9), fresh);
+        assert!(kept(&s), "the whole domain's grid is kept");
     }
 }
