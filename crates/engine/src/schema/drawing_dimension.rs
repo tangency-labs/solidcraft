@@ -28,6 +28,7 @@ const EDGE: &str = "an edge is a point on it [x, y, z], or {point} or {body, ind
 const FACE: &str = "a face is a point on it [x, y, z], or {point} or {body, index}, with path?";
 const LINE: &str = "a line is {edge: an edge} or {axis: a cylinder or cone face}";
 const INTERSECTION: &str = "an intersection is {a: line, b: line}, each line {edge} or {axis}";
+const ARM: &str = "an angle's line is an edge (a point on it [x, y, z], or {point} or {body, index}, with path?; also as {edge: an edge}) or {axis: a cylinder or cone face}";
 const CORNER: &str = "a corner is a point [x, y, z], or {point}, {edges: [edges]}, {centre: a circle or an arc}, {midpoint: a straight edge} \
                       or {intersection: {a, b}}, with path?";
 const PICK: &str = "a pick is {edge: an edge}, {corner: a corner} or {face: a face}; a candidate of the slot's kind passes as it stands";
@@ -48,6 +49,14 @@ pub struct EdgeParam {
 pub struct CornerParam {
     pub pick: CornerPick,
     pub path: Vec<u64>,
+}
+
+/// One line of an angle (#33251): an edge, picked as [`EdgeParam`] picks one, or a line as an
+/// intersection takes it, `{edge}` or `{axis: a cylinder or cone face}`.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ArmParam {
+    Edge(EdgeParam),
+    Line(LinePick),
 }
 
 /// A face to measure, picked as [`EdgeParam`] picks an edge (its index among the body's faces).
@@ -174,6 +183,16 @@ fn line_pick(v: &Value, default_path: &[u64], has_outer_path: bool, for_repair: 
     }
 }
 
+/// An angle's line: `{edge}` or `{axis}`, each with its own path?, or else an edge as it stands.
+/// A shape that is no edge at all is answered with the shapes a line takes; an edge's own error
+/// (its index, its path) as an edge's.
+fn arm_param(v: &Value) -> Result<ArmParam, String> {
+    if v.get("edge").is_some() || v.get("axis").is_some() {
+        return line_pick(v, &[], false, false).map(ArmParam::Line);
+    }
+    edge_param(v).map(ArmParam::Edge).map_err(|why| if why == EDGE { ARM.to_string() } else { why })
+}
+
 fn corner_param_inner(v: &Value, for_repair: bool) -> Result<CornerParam, String> {
     if let Some(p) = params::vec3(v) {
         return Ok(CornerParam { pick: CornerPick::Point(p), path: Vec::new() });
@@ -277,6 +296,12 @@ impl<'de> Deserialize<'de> for EdgeParam {
     }
 }
 
+impl<'de> Deserialize<'de> for ArmParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        arm_param(&Value::deserialize(d)?).map_err(D::Error::custom)
+    }
+}
+
 impl<'de> Deserialize<'de> for CornerParam {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         corner_param(&Value::deserialize(d)?).map_err(D::Error::custom)
@@ -308,6 +333,18 @@ impl JsonSchema for FaceParam {
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
             "description": "A face: a point on it [x, y, z] in the design's frame, or {point} or {body, index} (its index among the body's faces as the model lists them), with path? as an edge's.",
+            "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, {"type": "object"}]
+        })
+    }
+}
+
+impl JsonSchema for ArmParam {
+    fn schema_name() -> Cow<'static, str> {
+        "DrawingDimensionAngleLine".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({
+            "description": "A line of an angle: an edge (a point on it [x, y, z], or {point} or {body, index}, with path?; also as {edge: an edge}), straight or round and seen edge-on; or {axis: a cylinder or cone face, with path?}, the face's axis, on a view that doesn't look along it.",
             "anyOf": [{"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3}, {"type": "object"}]
         })
     }
@@ -355,7 +392,7 @@ impl JsonSchema for SlotParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "Which of a dimension's references: `a` or `b` (a linear dimension's corners, an angle's edges, or the faces of silhouettes or of faces), `edge` (a length's or a radial dimension's), `face` (a cylinder's or a sphere's), `origin` (a set's), or a chain's point or a set's target by its number from 0.",
+            "description": "Which of a dimension's references: `a` or `b` (a linear dimension's corners, an angle's lines, or the faces of silhouettes or of faces), `edge` (a length's or a radial dimension's), `face` (a cylinder's or a sphere's), `origin` (a set's), or a chain's point or a set's target by its number from 0.",
             "anyOf": [{"type": "string", "enum": ["a", "b", "edge", "face", "origin"]}, {"type": "integer", "minimum": 0, "maximum": NUMBERED_SLOTS - 1}]
         })
     }
@@ -425,10 +462,11 @@ pub enum KindParam {
         #[schemars(with = "String")]
         reading: Option<Reading>,
     },
-    /// The angle between two edges' lines (straight edges, or round edges the view sees edge-on).
+    /// The angle between two lines: straight edges, round edges the view sees edge-on, or the axes
+    /// of cylinder or cone faces.
     Angle {
-        a: EdgeParam,
-        b: EdgeParam,
+        a: ArmParam,
+        b: ArmParam,
         #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
         #[schemars(with = "String")]
         reading: Option<Reading>,

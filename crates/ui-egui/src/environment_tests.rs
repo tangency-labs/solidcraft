@@ -80,3 +80,173 @@ fn a_sketch_feature_opens_in_the_sketch_environment() {
     assert_eq!(h.app.session.active_sketch, Some(id));
     assert_eq!(h.app.ui.tab, "SKETCH");
 }
+
+/// Wait for the Form's Finish, which fits its patches beside the window.
+fn finish_form(h: &mut Harness) {
+    crate::test_support::click(h, "button:form.prototype.commit");
+    for _ in 0..600 {
+        if h.app.session.forms_prototype.is_none() {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(h.app.session.forms_prototype.is_none(), "Finish Form ends the Form: {:?}", h.app.status);
+}
+
+/// Creating a Form opens Form mode in the main view: its FORM tab beside the other tabs, the
+/// browser and timeline still shown, the cage tools and
+/// Finish and Cancel (the Form panel repeats them, as the sketch panel does). Finish makes a closed
+/// cage a solid, and leaving goes back to the tab Form was started from. A double-click on the
+/// Form feature opens Form mode again, and Cancel leaves the design as it was.
+#[test]
+fn a_form_opens_form_mode_and_finish_makes_a_solid() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.tab = "SURFACE".into();
+    h.frames(1);
+    h.app.run("form.prototype.create", json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":0})).unwrap();
+    crate::forms_prototype::opened(&mut h.app);
+    h.frames(3);
+    assert_eq!(open(&h.app).map(|env| env.tab()), Some(FORM_TAB));
+    assert_eq!(h.app.ui.tab, FORM_TAB);
+    let tabs = crate::workspace::visible_tabs(&h.app);
+    assert!(
+        tabs.contains(&FORM_TAB) && tabs.contains(&"MODEL") && tabs.contains(&"SURFACE"),
+        "Form mode keeps the other tabs, as a sketch does: {tabs:?}"
+    );
+    assert!(h.app.shell.browser.is_some() && h.app.shell.history.is_some(), "the browser and timeline stay shown");
+    let view = h.app.viewport.rect.unwrap();
+    let panel = h.app.shell.workspace_panels.get("forms:panel").copied().unwrap();
+    assert!(
+        panel.left() >= view.right() - 1.0 && panel.top() > view.top(),
+        "the Form panel is beside the view, below the ribbon: {panel:?} {view:?}"
+    );
+    let history = h.app.shell.history.unwrap();
+    assert!(panel.bottom() <= history.top() + 1.0, "the Form panel ends above the timeline: {panel:?} {history:?}");
+    assert!(crate::toolbar::contextual_tab(&h.app, FORM_TAB));
+    for id in ["form.prototype.insert_edge", "form.prototype.weld", "form.prototype.commit", "form.prototype.close"] {
+        assert!(crate::scenario::handle_at(&format!("button:{id}")).is_some(), "{id} is in the header");
+    }
+
+    // A tool that would change the design waits for the Form; the Form stays open.
+    h.app.start("solid.extrude");
+    h.frames(1);
+    assert!(h.app.dialog.is_none() && h.app.session.forms_prototype.is_some());
+    assert_eq!(h.app.ui.tab, FORM_TAB, "a tool that waits leaves the ribbon where it was");
+    assert!(h.app.status.as_ref().is_some_and(|(text, ..)| text.contains("Form first")), "{:?}", h.app.status);
+
+    finish_form(&mut h);
+    h.frames(2);
+    assert!(open(&h.app).is_none());
+    assert_eq!(h.app.ui.tab, "SURFACE", "Finish goes back to the tab Form was started from");
+    let state = h.app.session.model.state();
+    let body = state.bodies.iter().find(|b| !b.body.is_mesh()).expect("Finish made a body");
+    assert!(!body.body.is_surface(), "a closed cage finishes as a solid");
+    let feature = body.feature;
+    let doc = serde_json::to_value(h.app.session.doc.as_ref()).unwrap();
+
+    let kind = h.app.session.doc.feature(feature).map(|f| f.kind.clone()).unwrap();
+    assert_eq!(for_feature(&kind).map(|env| env.tab()), Some(FORM_TAB));
+    h.app.edit_feature_at(feature, None);
+    h.frames(3);
+    assert!(h.app.session.forms_prototype.as_ref().is_some_and(|f| f.editing_feature == Some(feature)));
+    assert_eq!(h.app.ui.tab, FORM_TAB);
+    crate::test_support::click(&mut h, "button:form.prototype.close");
+    h.frames(2);
+    assert!(h.app.session.forms_prototype.is_none() && open(&h.app).is_none());
+    assert_eq!(serde_json::to_value(h.app.session.doc.as_ref()).unwrap(), doc, "Cancel leaves the design as it was");
+}
+
+/// An open cage (a box with a face taken away) finishes as a surface.
+#[test]
+fn an_open_form_finishes_as_a_surface() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("form.prototype.create", json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":0})).unwrap();
+    h.app.run("form.prototype.topology", json!({"tool":"delete_faces","faces":[0]})).unwrap();
+    crate::forms_prototype::opened(&mut h.app);
+    h.frames(3);
+    finish_form(&mut h);
+    let state = h.app.session.model.state();
+    let body = state.bodies.iter().find(|b| !b.body.is_mesh()).expect("Finish made a body");
+    assert!(body.body.is_surface(), "an open cage finishes as a surface");
+}
+
+/// Open the Form `form` from body `body`'s face at its least x (the Form's far side, which the
+/// 30 mm box at the origin never reaches), as a double-click on that face does, and wait for its
+/// context and ghosts.
+fn open_from_far_face(h: &mut Harness, body: &str, form: u64) -> serde_json::Value {
+    let state = h.app.session.model.state();
+    let mesh = state.bodies.iter().find(|b| b.name == body).unwrap().mesh();
+    let (triangle, point) = mesh
+        .triangle_indices()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, t)| mesh.positions.get(t[0] as usize).map(|p| (i, *p)))
+        .min_by(|a, b| a.1.x.total_cmp(&b.1.x))
+        .unwrap();
+    assert!(point.x < -5.0, "a point on the Form's own surface: {point:?}");
+    let face = mesh.tri_face[triangle] as usize;
+    assert!(h.app.edit_feature_of_face(body, face, point), "the face opens an editor");
+    h.frames(3);
+    assert_eq!(h.app.session.forms_prototype.as_ref().and_then(|f| f.editing_feature), Some(form), "the original Form is open");
+    assert_eq!(open(&h.app).map(|env| env.tab()), Some(FORM_TAB));
+    for _ in 0..600 {
+        let context = &crate::forms_prototype::inspect(&h.app)["context"];
+        if context["ready"] == true && context["ghosts"].as_u64().unwrap_or(0) > 0 {
+            break;
+        }
+        h.frames(1);
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    crate::forms_prototype::inspect(&h.app)["context"].clone()
+}
+
+/// The ghost is the finished part, not the Form's own result: it reaches the far side of the
+/// 30 mm box joined to the Form (the bare 20 mm Form stops near x = 10).
+fn assert_ghost_is_the_finished_part(context: &serde_json::Value) {
+    assert_eq!(context["ready"], true, "{context}");
+    assert_eq!(context["ghosts"], 1, "{context}");
+    let max_x = context["ghost_bounds"][1][0].as_f64().unwrap_or(f64::NAN);
+    assert!(max_x > 29.0, "the ghost reaches the joined box: {context}");
+}
+
+/// A double-click on a face a Form made, after a join and a fillet changed its body, opens Form
+/// mode on that original Form feature, with what the later features made of it shown as ghosts.
+#[test]
+fn a_form_face_after_a_join_and_a_fillet_opens_the_original_form() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("form.prototype.create", json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":0})).unwrap();
+    let form = h.app.run("form.prototype.commit", json!({"tolerance":0.02})).unwrap()["feature"].as_u64().unwrap();
+    let name = h.app.session.model.state().bodies.iter().find(|b| b.feature == form).map(|b| b.name.clone()).unwrap();
+    h.app.run("solid.box", json!({"length":30,"width":30,"height":30,"corner":[0,0,0],"operation":"join","targets":[name]})).unwrap();
+    h.app.run("solid.fillet", json!({"edges":[[30,15,30]],"radius":2})).unwrap();
+    h.frames(2);
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
+    let context = open_from_far_face(&mut h, &name, form);
+    assert_ghost_is_the_finished_part(&context);
+    crate::test_support::click(&mut h, "button:form.prototype.close");
+    assert!(h.app.session.forms_prototype.is_none());
+}
+
+/// A Form joined as a TOOL into another body: the result keeps the other body's name, and the
+/// Form's face still leads back to it, with the joined body as its ghost.
+#[test]
+fn a_form_combined_as_a_tool_into_another_body_is_ghosted() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("form.prototype.create", json!({"primitive":"box","dimensions":[20,20,20],"segments":[1,1,1],"levels":0})).unwrap();
+    let form = h.app.run("form.prototype.commit", json!({"tolerance":0.02})).unwrap()["feature"].as_u64().unwrap();
+    let tool = h.app.session.model.state().bodies.iter().find(|b| b.feature == form).map(|b| b.name.clone()).unwrap();
+    h.app.run("solid.box", json!({"length":30,"width":30,"height":30,"corner":[0,0,0],"operation":"new","body_name":"Tab"})).unwrap();
+    h.app.run("solid.combine", json!({"target":"Tab","tools":[tool],"operation":"join"})).unwrap();
+    h.frames(2);
+    let state = h.app.session.model.state();
+    assert!(state.bodies.iter().all(|b| b.name != tool), "the Form's body was joined into Tab");
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
+    let context = open_from_far_face(&mut h, "Tab", form);
+    assert_ghost_is_the_finished_part(&context);
+    crate::test_support::click(&mut h, "button:form.prototype.close");
+}
