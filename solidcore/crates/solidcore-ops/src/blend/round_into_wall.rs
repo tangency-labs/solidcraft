@@ -171,7 +171,24 @@ pub(super) fn blend_into_walls(
         };
         without = cut;
         let profile: Vec<Curve> = column.pieces.iter().map(curve).collect();
-        let above = swept(&profile, column.up, column.above)?;
+        let mut above = swept(&profile, column.up, column.above)?;
+        if column.outside {
+            // (T-7366) a cavity's walls stand outside its floor's outline: the column is the
+            // material outside the loop, the box's outline less the loop, through the face
+            let below_face = column.up * column.above;
+            let moved: Vec<Curve> = [(c0, c1), (c1, c2), (c2, c3), (c3, c0)]
+                .into_iter()
+                .map(|(a, b)| Curve::Line {
+                    start: a3(a - below_face),
+                    end: a3(b - below_face),
+                })
+                .collect();
+            let whole = swept(&moved, column.up, column.above)?;
+            let Some(ring) = crate::boolean::boolean(whole, above, BooleanOp::Subtract)? else {
+                return Ok(None);
+            };
+            above = ring;
+        }
         if let Some(over) = crate::boolean::boolean(snapshot.copy()?, above, BooleanOp::Intersect)?
         {
             back.push(over);
