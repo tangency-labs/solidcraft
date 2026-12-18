@@ -733,14 +733,14 @@ fn sheet_ends(s: &Session, name: &str) -> (Vec<Vec<Vec3>>, Vec<Vec3>) {
     let state = s.model.state();
     let body = &state.body(name).unwrap_or_else(|| panic!("no {name}")).body;
     let q = Query::of(body);
-    let ends = (0..body.record().edges.len())
+    let ends = (0..body.try_record().unwrap().edges.len())
         .filter(|e| q.edge_faces(*e).len() == 1)
         .map(|e| {
             let [t0, t1] = q.edge_interval(e).unwrap();
             (0..=8).map(|k| q.edge_at(e, t0 + (t1 - t0) * f64::from(k) / 8.0).unwrap().0).collect()
         })
         .collect();
-    let vertices = body.record().vertices.iter().map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).collect();
+    let vertices = body.try_record().unwrap().vertices.iter().map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).collect();
     (ends, vertices)
 }
 
@@ -896,8 +896,8 @@ fn a_freeform_sheets_reported_deviation_covers_its_distance_from_the_true_mid_su
     let state = s.model.state();
     let (part, mid) = (state.body("Body1").unwrap(), state.body("Mid").unwrap());
     let faces: Vec<usize> = p["faces"].as_array().unwrap().iter().map(|f| f.as_u64().unwrap() as usize).collect();
-    let (a, b) = (FaceSurface::of(part.body.record(), faces[0]).unwrap(), FaceSurface::of(mid.body.record(), 0).unwrap());
-    let c = FaceSurface::of(part.body.record(), faces[1]).unwrap();
+    let (a, b) = (FaceSurface::of(part.body.try_record().unwrap(), faces[0]).unwrap(), FaceSurface::of(mid.body.try_record().unwrap(), 0).unwrap());
+    let c = FaceSurface::of(part.body.try_record().unwrap(), faces[1]).unwrap();
     let mid_uv = |f: &FaceSurface| {
         let [[u0, u1], [v0, v1]] = f.domain();
         [0.5 * (u0 + u1), 0.5 * (v0 + v1)]

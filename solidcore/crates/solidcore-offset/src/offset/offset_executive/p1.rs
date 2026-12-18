@@ -544,6 +544,15 @@ impl OffsetExecutive {
         self.closing_faces.push(face);
     }
 
+    /// Not upstream (#33621): puts `new` in `old`'s place among the closing faces.
+    pub(super) fn replace_closing_face(&mut self, old: FaceId, new: FaceId) {
+        for f in &mut self.closing_faces {
+            if *f == old {
+                *f = new;
+            }
+        }
+    }
+
     /// Sets `m_bInset`.
     pub fn set_inset(&mut self, value: bool) {
         self.inset = value;
