@@ -626,7 +626,13 @@ fn choose_fillet_type(extra: &mut serde_json::Map<String, Value>, index: usize, 
     // typed and leaves the other type's own.
     let typed_end = match prior {
         2 => extra.get("radius2").and_then(Value::as_str).filter(|end| *end != "1 mm").map(str::to_owned),
-        4 => extra.get("radii").and_then(Value::as_array).and_then(|r| r.last()).and_then(Value::as_str).filter(|end| *end != radius).map(str::to_owned),
+        4 => extra
+            .get("radii")
+            .and_then(Value::as_array)
+            .and_then(|r| r.last())
+            .and_then(Value::as_str)
+            .filter(|end| *end != radius)
+            .map(str::to_owned),
         _ => None,
     };
     if index == 0 {

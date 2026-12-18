@@ -108,7 +108,15 @@ impl RecessDrafts {
 /// was not typed and leaves `to`'s own value. With a Clearance tap the Head row keeps each type's
 /// diameter aside and puts it back on return; the carried one replaces it there too, so a later
 /// visit shows the diameter typed last, not the one typed before. Depth and angle stay apart.
-pub(crate) fn carry_top_diameter(opts: &mut HoleOpts, from: usize, to: usize, from_top: &str, from_default: &str, to_top: &mut String, to_second: &str) {
+pub(crate) fn carry_top_diameter(
+    opts: &mut HoleOpts,
+    from: usize,
+    to: usize,
+    from_top: &str,
+    from_default: &str,
+    to_top: &mut String,
+    to_second: &str,
+) {
     let head_filled = head_texts(opts, from).is_some_and(|(d, _)| d == from_top);
     if from == to || from_top == from_default || head_filled {
         return;

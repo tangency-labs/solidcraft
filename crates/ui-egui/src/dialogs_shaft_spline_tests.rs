@@ -763,7 +763,8 @@ fn a_type_switch_keeps_the_rows_typed_that_both_kinds_have() {
     let doc = Document::new("spline");
     let mut s = Spline::new(&doc);
     s.kind = 1;
-    for (key, text) in [("teeth", "8"), ("major_diameter", "32 mm"), ("root_round", "0.2 mm"), ("tooth_width", "7 mm"), ("side_clearance", "0.08 mm")] {
+    for (key, text) in [("teeth", "8"), ("major_diameter", "32 mm"), ("root_round", "0.2 mm"), ("tooth_width", "7 mm"), ("side_clearance", "0.08 mm")]
+    {
         s.set(key, text);
     }
     s.kind = 2;
