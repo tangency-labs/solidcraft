@@ -251,8 +251,11 @@ impl Round {
 
     /// The round on the straight edge from `a` to `b` between the planes `sides` whose radius
     /// runs linearly from `radii[0]` at `a` to `radii[1]` at `b` (a variable round of a linear
-    /// law), `None` as for [`Round::new`] and where either radius is not a size. Equal radii
-    /// are [`Round::new`]'s round.
+    /// law), `None` as for [`Round::new`], where either radius is not a size, and where an
+    /// end's radius is under [`LEAST_END_SHARE`] of the edge's length: such an end is nearly
+    /// the cone's apex, and the fillet session closes it as before (the app's ladder case 007,
+    /// 5 to 0.001 along 60, keeps its 15 edges and 10 vertices so). Equal radii are
+    /// [`Round::new`]'s round.
     ///
     /// The ball of radius r(x) on the axis's point over the edge's point x touches each plane at
     /// the foot of its centre, so the contacts run along straight lines, the rails, as a
@@ -267,9 +270,12 @@ impl Round {
         if !(r1 > 0.0 && r1.is_finite()) {
             return None;
         }
+        let length = norm(sub(b, a));
+        if r0.min(r1) < LEAST_END_SHARE * length {
+            return None;
+        }
         let mut round = Round::new(a, b, sides, r0)?;
         if r0 != r1 {
-            let length = norm(sub(b, a));
             round.slope = (r1 - r0) / length;
             if !round.slope.is_finite() {
                 return None;
@@ -2003,6 +2009,10 @@ pub fn bounds(points: &[V3]) -> Option<Bounds> {
     }
     lo.iter().all(|x| x.is_finite()).then_some([lo, hi])
 }
+
+/// The least end radius of a linear round's cone ([`Round::linear`]), as a share of its
+/// edge's length.
+pub const LEAST_END_SHARE: f64 = 1.0e-3;
 
 /// The largest extent of `points`' box along an axis, at least 1 (a size for tolerances that
 /// scale with a part); 1 for no points or a point not finite.
