@@ -40,7 +40,7 @@
 //!   about a centre share one space both ways, which every edge half and spoke runs in. Round a
 //!   ring, each patch has its own side's space along the loop and the inner patch only the
 //!   refinement's breaks, its sides tied to the ring patches' rows by knot insertion
-//!   ([`refinement`]), so no side's breaks reach another's patch. A space
+//!   ([`embedding`]), so no side's breaks reach another's patch. A space
 //!   keeps each side's continuity at its breaks (a knot of multiplicity `m` in a side of degree
 //!   `p` is one of multiplicity `m + q − p` at degree `q`, NURBS Book §5.5), and the breaks
 //!   refinement adds are simple knots, so the fill is as smooth across them as its degree allows.
@@ -118,9 +118,10 @@ use crate::fill_general::Across;
 use crate::fill_solve::Normal;
 use crate::linkage::MAX_CONTINUITY;
 use crate::prelude::*;
-use crate::spline_space::{Cond, Interpolant, Space};
+use crate::spline_space::{Cond, Interpolant, Space, embedding};
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
+use solidcore_nurbs::form_fill::ring::RingEdge;
 
 /// Most spans of the fill's space.
 pub const MAX_ISO_SPANS: usize = 64;
@@ -396,69 +397,6 @@ fn compatible(curves: &[&Curve], extra: &[f64], q: usize) -> SplineResult<(Space
     Ok((target, out))
 }
 
-/// How the points of a curve of `from` are its points in `to`, which holds every knot of `from`
-/// at least as often, at the same degree: for each point of `to`, the points of `from` and their
-/// coefficients (Boehm's knot insertion, one knot at a time, on the coefficients). Exact: the
-/// same curve. Refused when `to` does not hold `from`.
-fn refinement(from: &Space, to: &Space) -> SplineResult<Vec<Vec<(usize, f64)>>> {
-    let p = from.degree();
-    let refuse = || SplineError::Invalid("a space that does not hold the inner patch's".into());
-    if to.degree() != p || from.domain() != to.domain() {
-        return Err(refuse());
-    }
-    // The knots `to` has beyond `from`'s: both sorted, every one of `from`'s found in `to`.
-    let (mut have, want) = (from.knots().to_vec(), to.knots());
-    let mut added = Vec::new();
-    let mut i = 0;
-    for &k in want {
-        if have.get(i) == Some(&k) {
-            i += 1;
-        } else {
-            added.push(k);
-        }
-    }
-    if i != have.len() {
-        return Err(refuse());
-    }
-    let mut points: Vec<Vec<(usize, f64)>> = (0..from.count()).map(|m| vec![(m, 1.0)]).collect();
-    for x in added {
-        // The span x falls in: have[k] ≤ x < have[k + 1], inside the domain.
-        let n = points.len();
-        let k = have.iter().rposition(|&y| y <= x).ok_or_else(refuse)?.min(n.saturating_sub(1));
-        if k < p {
-            return Err(refuse());
-        }
-        let mut next = Vec::with_capacity(n + 1);
-        for j in 0..=n {
-            let point = if j + p <= k {
-                points.get(j).cloned()
-            } else if j > k {
-                points.get(j - 1).cloned()
-            } else {
-                let (lo, hi) = (have.get(j).copied().ok_or_else(refuse)?, have.get(j + p).copied().ok_or_else(refuse)?);
-                let alpha = if hi > lo { (x - lo) / (hi - lo) } else { 0.0 };
-                let (Some(a), Some(b)) = (points.get(j - 1), points.get(j)) else { return Err(refuse()) };
-                let mut sum: Vec<(usize, f64)> = a.iter().map(|&(m, c)| (m, (1.0 - alpha) * c)).collect();
-                for &(m, c) in b {
-                    match sum.iter_mut().find(|(y, _)| *y == m) {
-                        Some((_, s)) => *s += alpha * c,
-                        None => sum.push((m, alpha * c)),
-                    }
-                }
-                sum.retain(|(_, c)| *c != 0.0);
-                Some(sum)
-            };
-            next.push(point.ok_or_else(refuse)?);
-        }
-        points = next;
-        have.insert(k + 1, x);
-    }
-    if points.len() != to.count() {
-        return Err(refuse());
-    }
-    Ok(points)
-}
-
 /// The distinct interior knots of a space and how often each is repeated.
 fn interior_knots(s: &Space) -> Vec<(f64, usize)> {
     let [a, b] = s.domain();
@@ -545,177 +483,15 @@ fn loop_sides(edges: &[IsoEdge], corner_turn: f64) -> (Vec<Vec<SidePiece>>, bool
     (sides, true)
 }
 
-/// Samples per edge for the lengths the ring's sides are evened out by.
-const RING_LENGTH_SAMPLES: usize = 64;
-/// A break of the ring's sides within this share of a side's length of a vertex of the loop is
-/// that vertex: no sliver of an edge, and a loop of four even edges keeps them as its sides.
-const RING_SNAP_SHARE: f64 = 0.1;
-
-/// The four sides of the ring on a loop with fewer than three corners (module docs): four
-/// stretches of the loop of about one length, every corner ending one. The ring's patches are
-/// then of about one size about its inner patch; on sides of very different lengths (a quarter
-/// of the loop against a third), the fit converged slowly, refined until its equations were
-/// too ill-conditioned to solve. A break is the loop's start (its first corner, if any), or a
-/// share of its length from there: a quarter each with one corner or none; with two, the two
-/// other breaks share out the stretches between them as evenly as the stretches allow. Lengths
-/// are measured along the edges (sampled: they only place the breaks; each side is exactly its
-/// pieces of the edges whatever their lengths). A break near a vertex
-/// ([`RING_SNAP_SHARE`] of a side) is that vertex; one inside an edge is exactly on one of the
-/// edge's own knots there, as a conic's quarter points are. `None` when the loop has no length.
+/// The four sides of the ring on a loop with fewer than three corners (module docs), four
+/// stretches of the loop of about one length, every corner ending one: solidcore's
+/// `form_fill::ring::ring_sides` on the edges' homogeneous points. `None` when the loop has no
+/// length.
 fn ring_sides(edges: &[IsoEdge], corner: &[bool]) -> Option<Vec<Vec<SidePiece>>> {
-    let n = edges.len();
-    // Per edge, its parameters at the samples and the length along the loop to each.
-    let mut tables: Vec<Vec<(f64, f64)>> = Vec::with_capacity(n);
-    let mut from = 0.0;
-    for e in edges {
-        let space = Space::new(e.degree, e.knots.clone()).ok()?;
-        let h = e.homogeneous();
-        let [a, b] = e.domain();
-        let mut table = Vec::with_capacity(RING_LENGTH_SAMPLES + 1);
-        let mut last: Option<Vec3> = None;
-        for i in 0..=RING_LENGTH_SAMPLES {
-            let t = if i == RING_LENGTH_SAMPLES { b } else { a + (b - a) * i as f64 / RING_LENGTH_SAMPLES as f64 };
-            let p = space.eval(&h, t, 0).ok()?.project()?;
-            if let Some(q) = last {
-                from += q.dist(p);
-            }
-            last = Some(p);
-            table.push((t, from));
-        }
-        tables.push(table);
-    }
-    let total = from;
-    if !(total.is_finite() && total > 0.0) {
-        return None;
-    }
-    // Where each edge starts along the loop.
-    let start = |k: usize| tables.get(k).and_then(|t| t.first()).map_or(0.0, |x| x.1);
-    let corners: Vec<f64> = (0..n).filter(|k| corner.get(*k).copied().unwrap_or(false)).map(start).collect();
-    // The breaks, as lengths along the loop from the first.
-    let first = corners.first().copied().unwrap_or(0.0);
-    let mut breaks: Vec<(f64, bool)> = match corners.as_slice() {
-        [_, second] => {
-            let a = second - first;
-            let b = total - a;
-            // The two other breaks: both in one stretch or one in each, whichever is most even.
-            let spread = |sides: &[f64]| sides.iter().copied().fold(0.0, f64::max) / sides.iter().copied().fold(f64::INFINITY, f64::min);
-            let options = [(2usize, 0usize), (1, 1), (0, 2)];
-            let sides = |(x, y): (usize, usize)| -> Vec<f64> {
-                let mut s = vec![a / (x + 1) as f64; x + 1];
-                s.extend(vec![b / (y + 1) as f64; y + 1]);
-                s
-            };
-            let (x, y) = options.into_iter().min_by(|p, q| spread(&sides(*p)).total_cmp(&spread(&sides(*q))))?;
-            let mut out = vec![(0.0, true)];
-            out.extend((1..=x).map(|i| (a * i as f64 / (x + 1) as f64, false)));
-            out.push((a, true));
-            out.extend((1..=y).map(|i| (a + b * i as f64 / (y + 1) as f64, false)));
-            out
-        }
-        _ => (0..4).map(|i| (total * i as f64 / 4.0, i == 0 && !corners.is_empty())).collect(),
-    };
-    // Each break as an edge and its parameter, along the loop from its start.
-    let side = total / 4.0;
-    let mut at: Vec<(usize, f64)> = Vec::with_capacity(4);
-    for (s, is_corner) in breaks.iter_mut() {
-        let along = (first + *s) % total;
-        // The vertex nearest, and how far.
-        let (vertex, gap) = (0..n)
-            .map(|k| {
-                let d = (start(k) - along).abs();
-                (k, d.min(total - d))
-            })
-            .min_by(|x, y| x.1.total_cmp(&y.1))?;
-        if *is_corner || gap <= RING_SNAP_SHARE * side {
-            at.push((vertex, edges.get(vertex)?.domain()[0]));
-            continue;
-        }
-        let k = (0..n).rev().find(|k| start(*k) <= along)?;
-        let table = tables.get(k)?;
-        let i = table.windows(2).position(|w| w[1].1 >= along).unwrap_or(table.len().saturating_sub(2));
-        let ((t0, s0), (t1, s1)) = (*table.get(i)?, *table.get(i + 1)?);
-        let t = if s1 > s0 { t0 + (t1 - t0) * (along - s0) / (s1 - s0) } else { t0 };
-        let [a, b] = edges.get(k)?.domain();
-        // The edge's own knot nearest along it, if within the share: a side then gets no
-        // sliver of a span.
-        let own = edges.get(k).map_or(&[][..], |e| e.knots.as_slice());
-        let length = |x: f64| length_at(&tables, k, x);
-        let near = own
-            .iter()
-            .copied()
-            .filter(|x| *x > a && *x < b)
-            .map(|x| (x, (length(x) - along).abs()))
-            .min_by(|p, q| p.1.total_cmp(&q.1))
-            .filter(|(_, d)| *d <= RING_SNAP_SHARE * side);
-        let t = near.map_or(t, |(x, _)| x);
-        if t <= a {
-            at.push((k, a));
-        } else if t >= b {
-            at.push(((k + 1) % n, edges.get((k + 1) % n)?.domain()[0]));
-        } else {
-            at.push((k, t));
-        }
-    }
-    // Four distinct breaks in order round the loop.
-    let key = |&(k, t): &(usize, f64)| (k, t);
-    let mut sorted = at.clone();
-    sorted.dedup_by(|x, y| key(x) == key(y));
-    if sorted.len() != 4 || at.windows(2).any(|w| w[0] == w[1]) || at.first() == at.last() {
-        return None;
-    }
-    let mut sides = Vec::with_capacity(4);
-    for i in 0..4 {
-        let ((k0, t0), (k1, t1)) = (*at.get(i)?, *at.get((i + 1) % 4)?);
-        // The pieces from (k0, t0) round to (k1, t1), with their lengths.
-        let mut pieces: Vec<(SidePiece, f64)> = Vec::new();
-        let (mut k, mut t) = (k0, t0);
-        for _ in 0..=n {
-            let [_, b] = edges.get(k)?.domain();
-            let end = if k == k1 && t1 > t && !(pieces.is_empty() && k0 == k1 && t1 <= t0) { t1 } else { b };
-            if end > t {
-                let l = (length_at(&tables, k, end) - length_at(&tables, k, t)).max(f64::MIN_POSITIVE);
-                pieces.push((SidePiece { edge: k, range: [t, end], at: [0.0, 1.0] }, l));
-            }
-            if k == k1 && end == t1 && !pieces.is_empty() {
-                break;
-            }
-            k = (k + 1) % n;
-            t = edges.get(k)?.domain()[0];
-            if k == k1 && t == t1 {
-                break;
-            }
-        }
-        let sum: f64 = pieces.iter().map(|(_, l)| l).sum();
-        let count = pieces.len();
-        let mut from = 0.0;
-        let side: Vec<SidePiece> = pieces
-            .into_iter()
-            .enumerate()
-            .map(|(j, (p, l))| {
-                let to = if j + 1 == count { 1.0 } else { from + l / sum };
-                let piece = SidePiece { at: [from, to], ..p };
-                from = to;
-                piece
-            })
-            .collect();
-        if side.is_empty() {
-            return None;
-        }
-        sides.push(side);
-    }
-    Some(sides)
-}
-
-/// The length along the loop to parameter `t` of edge `k`, from its sampled `tables`
-/// ([`ring_sides`]).
-fn length_at(tables: &[Vec<(f64, f64)>], k: usize, t: f64) -> f64 {
-    let Some(table) = tables.get(k) else { return 0.0 };
-    let i = table.windows(2).position(|w| w[1].0 >= t).unwrap_or(table.len().saturating_sub(2));
-    match (table.get(i), table.get(i + 1)) {
-        (Some(&(t0, s0)), Some(&(t1, s1))) if t1 > t0 => s0 + (s1 - s0) * ((t - t0) / (t1 - t0)).clamp(0.0, 1.0),
-        (Some(&(_, s0)), _) => s0,
-        _ => 0.0,
-    }
+    let homogeneous: Vec<Vec<[f64; 4]>> = edges.iter().map(|e| e.homogeneous().into_iter().map(|h| [h.x, h.y, h.z, h.w]).collect()).collect();
+    let ring: Vec<RingEdge<'_>> = edges.iter().zip(&homogeneous).map(|(e, points)| RingEdge { degree: e.degree, knots: &e.knots, points }).collect();
+    let sides = solidcore_nurbs::form_fill::ring::ring_sides(&ring, corner)?;
+    Some(sides.into_iter().map(|side| side.into_iter().map(|p| SidePiece { edge: p.edge, range: p.range, at: p.at }).collect()).collect())
 }
 
 /// A side as one curve on `[0, 1]` (module docs): its edges (homogeneous points scaled by
@@ -1229,7 +1005,7 @@ impl Quilt {
             let (space, rows) = compatible(&[side], &breaks_in, degree)?;
             side_rows.push(rows.into_iter().next().ok_or_else(bad)?);
             inner_rows.push(carried(&i_k.space, &i_k.points, &space)?);
-            ties.push(refinement(&inner_space, &space)?);
+            ties.push(embedding(&inner_space, &space)?);
             ring_spaces.push(space);
         }
         let (spoke_space, spoke_rows) = compatible(&radial.iter().collect::<Vec<_>>(), &extra[0], degree)?;

@@ -415,25 +415,6 @@ fn a_ring_on_edges_of_many_knots_keeps_each_side_s_knots_to_its_own_patch() {
     }
 }
 
-/// Knot insertion's coefficients give the same curve: a cubic with uneven knots, refined by
-/// breaks between and on its own, read at points across it.
-#[test]
-fn refinement_gives_the_same_curve_in_the_finer_space() {
-    let from = Space::new(3, vec![0.0, 0.0, 0.0, 0.0, 0.3, 0.55, 1.0, 1.0, 1.0, 1.0]).unwrap();
-    let to = from.refined(&[0.1, 0.3, 0.42, 0.8, 0.97]).unwrap();
-    let points: Vec<Vec3> = (0..from.count()).map(|i| Vec3::new(i as f64, (i * i) as f64 * 0.3 - 1.0, (i as f64).det_sin())).collect();
-    let tie = refinement(&from, &to).unwrap();
-    let carried: Vec<Vec3> = tie.iter().map(|row| row.iter().fold(Vec3::ZERO, |s, &(m, c)| s + points[m] * c)).collect();
-    for i in 0..=50 {
-        let t = i as f64 / 50.0;
-        let (a, b) = (from.eval(&points, t, 0).unwrap(), to.eval(&carried, t, 0).unwrap());
-        assert!(a.dist(b) <= 1e-12, "t {t}: {a:?} {b:?}");
-    }
-    // A space that does not hold the other's knots is refused.
-    let other = Space::new(3, vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0]).unwrap();
-    assert!(refinement(&from, &other).is_err());
-}
-
 /// The angle (degrees) between a patch's two derivatives at a corner of its square, and their
 /// lengths.
 fn corner_angle(p: &IsoPatch, uv: [f64; 2]) -> (f64, f64, f64) {
