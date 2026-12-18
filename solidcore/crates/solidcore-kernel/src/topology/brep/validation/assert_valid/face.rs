@@ -45,7 +45,8 @@ use crate::nurbs::b_spline_curve::BoundingBoxRequest;
 use crate::nurbs::b_spline_surface::SurfParamType;
 use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::query::face::p2::{
-    face_vertices, point_classify_indexed, FaceVertexIndex, PointClassifyOptions,
+    classification_builds_tree, face_vertices, point_classify_indexed,
+    point_classify_indexed_prepared, FaceVertexIndex, PointClassifyOptions,
 };
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p1::HealLoopHandle;
@@ -92,6 +93,9 @@ pub(super) struct FaceShapeReadonly {
     ok33: bool,
     ok34: bool,
     spline_checked_clean: bool,
+    /// Precomputed outcomes for Face Tests #12 and #13 (`(connections, test12_ok)` per face
+    /// vertex) when every vertex classified read-only on `&Brep` without creating trims.
+    vertex_classify: Option<Vec<(usize, Option<bool>)>>,
 }
 
 /// Evaluates the pure `&Brep` geometric tests of [`face_shape`] (tests 27, 28, 32, 33, 34).
@@ -122,7 +126,73 @@ fn face_shape_readonly(
         ok33,
         ok34,
         spline_checked_clean: false,
+        vertex_classify: None,
     })
+}
+
+/// Evaluates Face Tests #12 and #13 (`point_classify_indexed`) read-only on `&Brep` for face `f`.
+/// Returns `None` if any vertex requires mutating `b` (missing trim, global point solve, or
+/// soft error falling back to 3D classification), leaving `face::face` to run its serial path.
+fn face_vertex_classify_readonly(
+    k: &Kernel,
+    b: &Brep,
+    f: FaceId,
+    face_zone_tol: f64,
+) -> Option<Vec<(usize, Option<bool>)>> {
+    // Skip faces whose trimmed surface cache needs a mutable tree build so we don't waste
+    // work before falling back to serial `point_classify_indexed`.
+    if classification_builds_tree(b, f).unwrap_or(true) {
+        return None;
+    }
+    let vertices = face_vertices(b, f, false, None).ok()?;
+    let vertex_index = FaceVertexIndex::new(b, f);
+    let mut out = Vec::with_capacity(vertices.len());
+    for v in vertices {
+        let mut connections = 0usize;
+        let mut ok12 = None;
+        for vu in tv::vertexuses(b, v).ok()? {
+            let Some(fu) = tvu::faceuse(b, vu).ok()? else {
+                continue;
+            };
+            if b.faceuse(fu).ok()?.face != Some(f) {
+                continue;
+            }
+            connections += 1;
+            let mut pc = PointClassification::new(face_zone_tol);
+            let on_side = tvu::uv_on_singular_side(k, b, vu).ok()?;
+            let uv = match on_side {
+                Some(uv) => uv,
+                None => tvu::compute_uv_point_read_only(k, b, vu, true).ok()??,
+            };
+            match point_classify_indexed_prepared(
+                k,
+                b,
+                f,
+                uv,
+                &mut pc,
+                PointClassifyOptions {
+                    src_zone_tol_3d: VERTEXUSE_ZONE_TOL_3D,
+                    do_boundary_intersections: true,
+                    use_uv_classification: true,
+                    ..PointClassifyOptions::default()
+                },
+                vertex_index.as_ref(),
+            ) {
+                Ok(()) => {}
+                Err(crate::SolidError::PreparationRequired { .. }) => return None,
+                Err(e) if e.is_unported_or_cancelled() => return None,
+                Err(e) => {
+                    if crate::error::ignored(Err::<(), _>(e)).is_err() {
+                        return None;
+                    }
+                }
+            }
+            ok12 = Some(pc.point_class() != PointClassType::Unknown);
+            break;
+        }
+        out.push((connections, ok12));
+    }
+    Some(out)
 }
 
 /// Only offset surfaces need the owning face's solve context. For a B-spline
@@ -151,8 +221,9 @@ pub(super) fn precompute_faces_readonly(
     cx: &Cx<'_>,
 ) -> Result<BTreeMap<FaceId, Result<FaceShapeReadonly>>> {
     let (need, need2) = (cx.rep.need(0), cx.rep.need(2));
+    let gate = cx.rep.test_need(0);
     let level = cx.bases().then_some(cx.rep.level);
-    if !(need || need2) || faces.len() < 4 || crate::beside::declines(k) {
+    if !(need || need2 || gate) || faces.len() < 4 || crate::beside::declines(k) {
         return Ok(BTreeMap::new());
     }
     let mut work: Vec<(FaceId, Extent2d, f64)> = Vec::new();
@@ -170,8 +241,26 @@ pub(super) fn precompute_faces_readonly(
     }
     super::precompute(k, &work, |wk, &(f, domain, face_tol)| {
         let mut shape = face_shape_readonly(wk, b, f, &domain, face_tol, need, need2);
-        if let (Ok(result), Some(lv)) = (&mut shape, level) {
-            result.spline_checked_clean = spline_checked_clean(wk, b, f, lv);
+        if let Ok(result) = &mut shape {
+            if let Some(lv) = level {
+                result.spline_checked_clean = spline_checked_clean(wk, b, f, lv);
+            }
+            if gate {
+                result.vertex_classify = face_vertex_classify_readonly(wk, b, f, face_tol);
+            }
+        }
+        // Prewarm the shared 3D loop-walk orientation memo (`WalkMemo`) in parallel for faces with
+        // multiple loops so `assert_test_face37` hits the cache serially without repeating walks.
+        if need {
+            if let Ok(loops) = fp2::loops(b, f, false, None) {
+                if loops.len() >= 2 {
+                    for l in loops {
+                        let _ = crate::topology::face::p3::compute_loop_orientation_3d(
+                            wk, b, f, l, None,
+                        );
+                    }
+                }
+            }
         }
         (f, shape)
     })
@@ -184,10 +273,11 @@ pub(super) fn face(
     b: &mut Brep,
     cx: &mut Cx<'_>,
     f: FaceId,
-    pre: Option<Result<FaceShapeReadonly>>,
+    mut pre: Option<Result<FaceShapeReadonly>>,
 ) -> Result<bool> {
     let this = EntityRef::Face(f);
     let mut rtn = true;
+    let stamps_before = b.write_stamps();
 
     // call the base class AssertValid
     if cx.bases() {
@@ -283,71 +373,88 @@ pub(super) fn face(
 
     // vertices classify onto this face (tests 12-13)
     if gate {
-        let vertices = face_vertices(b, f, false, None)?;
-        // (#431) each classification below would list the face's vertices again
-        let vertex_index = FaceVertexIndex::new(b, f);
-        for v in vertices {
-            let mut connections = 0;
-            for vu in tv::vertexuses(b, v)? {
-                // look for those vertexuses which connect this vertex to the face
-                let Some(fu) = tvu::faceuse(b, vu)? else {
-                    continue;
-                };
-                if b.faceuse(fu)?.face != Some(f) {
-                    continue;
+        let pre_classified = if geo && b.write_stamps() == stamps_before {
+            match &mut pre {
+                Some(Ok(shape)) => shape.vertex_classify.take(),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(classified) = pre_classified {
+            for (connections, ok12) in classified {
+                if let Some(ok) = ok12 {
+                    rtn &= cx.rep.this_bool(b, C, this, 12, ok)?;
                 }
-                // count the number of times the vertex connects to this face
-                connections += 1;
-                if !geo {
+                rtn &= cx.rep.this_bool(b, C, this, 13, connections >= 1)?;
+            }
+        } else {
+            let vertices = face_vertices(b, f, false, None)?;
+            // (#431) each classification below would list the face's vertices again
+            let vertex_index = FaceVertexIndex::new(b, f);
+            for v in vertices {
+                let mut connections = 0;
+                for vu in tv::vertexuses(b, v)? {
+                    // look for those vertexuses which connect this vertex to the face
+                    let Some(fu) = tvu::faceuse(b, vu)? else {
+                        continue;
+                    };
+                    if b.faceuse(fu)?.face != Some(f) {
+                        continue;
+                    }
+                    // count the number of times the vertex connects to this face
+                    connections += 1;
+                    if !geo {
+                        break;
+                    }
+                    let mut pc = PointClassification::new(face_zone_tol);
+                    // Not upstream: a vertex use whose trims meet on a singular side of the surface
+                    // (a pole, an apex) is classified at its edge use's trim end, a point of the
+                    // face; its foot on the surface may lie outside the face's parameter range
+                    // there, where the face cannot classify it (`tvu::uv_on_singular_side`)
+                    let on_side = tvu::uv_on_singular_side(k, b, vu)?;
+                    // side effect: builds the UV trim curve
+                    match on_side.map_or_else(|| tvu::compute_uv_point(k, b, vu, true), Ok) {
+                        Ok(uv) => {
+                            crate::error::ignored(point_classify_indexed(
+                                k,
+                                b,
+                                f,
+                                uv,
+                                &mut pc,
+                                PointClassifyOptions {
+                                    src_zone_tol_3d: VERTEXUSE_ZONE_TOL_3D,
+                                    do_boundary_intersections: true,
+                                    use_uv_classification: true,
+                                    ..PointClassifyOptions::default()
+                                },
+                                vertex_index.as_ref(),
+                            ))?;
+                        }
+                        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                        Err(_) => {
+                            let point = b.vertex(v)?.point;
+                            crate::error::ignored(point_3d_classify(
+                                k,
+                                b,
+                                f,
+                                point,
+                                VERTEXUSE_ZONE_TOL_3D,
+                                true,
+                                &mut pc,
+                                Point3dClassifyOptions::default(),
+                            ))?;
+                        }
+                    }
+                    // Every face->Vertex must classify back to the face
+                    let ok = pc.point_class() != PointClassType::Unknown;
+                    rtn &= cx.rep.this_bool(b, C, this, 12, ok)?;
+                    // need to check only one VU of each Vertex that connects to this face
                     break;
                 }
-                let mut pc = PointClassification::new(face_zone_tol);
-                // Not upstream: a vertex use whose trims meet on a singular side of the surface
-                // (a pole, an apex) is classified at its edge use's trim end, a point of the
-                // face; its foot on the surface may lie outside the face's parameter range
-                // there, where the face cannot classify it (`tvu::uv_on_singular_side`)
-                let on_side = tvu::uv_on_singular_side(k, b, vu)?;
-                // side effect: builds the UV trim curve
-                match on_side.map_or_else(|| tvu::compute_uv_point(k, b, vu, true), Ok) {
-                    Ok(uv) => {
-                        crate::error::ignored(point_classify_indexed(
-                            k,
-                            b,
-                            f,
-                            uv,
-                            &mut pc,
-                            PointClassifyOptions {
-                                src_zone_tol_3d: VERTEXUSE_ZONE_TOL_3D,
-                                do_boundary_intersections: true,
-                                use_uv_classification: true,
-                                ..PointClassifyOptions::default()
-                            },
-                            vertex_index.as_ref(),
-                        ))?;
-                    }
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    Err(_) => {
-                        let point = b.vertex(v)?.point;
-                        crate::error::ignored(point_3d_classify(
-                            k,
-                            b,
-                            f,
-                            point,
-                            VERTEXUSE_ZONE_TOL_3D,
-                            true,
-                            &mut pc,
-                            Point3dClassifyOptions::default(),
-                        ))?;
-                    }
-                }
-                // Every face->Vertex must classify back to the face
-                let ok = pc.point_class() != PointClassType::Unknown;
-                rtn &= cx.rep.this_bool(b, C, this, 12, ok)?;
-                // need to check only one VU of each Vertex that connects to this face
-                break;
+                // Every Face->Vertex must connect back to the face at least once
+                rtn &= cx.rep.this_bool(b, C, this, 13, connections >= 1)?;
             }
-            // Every Face->Vertex must connect back to the face at least once
-            rtn &= cx.rep.this_bool(b, C, this, 13, connections >= 1)?;
         }
     }
 

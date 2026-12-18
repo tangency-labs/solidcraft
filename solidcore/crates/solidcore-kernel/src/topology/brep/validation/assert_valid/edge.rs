@@ -1726,7 +1726,7 @@ mod tests {
                 },
                 keys: &keys,
                 given: &given,
-                index,
+                index: &index,
                 edge_sets: EdgeSets::default(),
                 net_gaps: super::super::NetGapCache::default(),
             };

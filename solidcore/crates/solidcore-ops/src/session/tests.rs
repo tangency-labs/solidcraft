@@ -1090,3 +1090,41 @@ fn a_call_not_kept_takes_back_the_rings_it_counted() {
     assert_eq!(r, Ok(()));
     assert_eq!(rings, 1, "the kept call's ring");
 }
+
+#[test]
+fn set_shared_memos_updates_idle_kernels() {
+    in_own_process(
+        "session::tests::set_shared_memos_updates_idle_kernels",
+        || {
+            // Populate an idle kernel in `IDLE` before `set_shared_memos` is called.
+            run("warm_idle", |_| Ok(())).unwrap();
+            let shared = SharedMemos::default();
+            set_shared_memos(shared.clone());
+            // Check a box through an external kernel sharing `shared`, then verify a pooled
+            // `solidcore-ops` call sees the same shared `CheckMemo` entries.
+            let mut ext = Kernel::default();
+            ext.share_memos(&shared);
+            let mut b = solidcore::primitive::api_primitives::create_box(
+                &mut ext,
+                solidcore::Point3::ZERO,
+                1.0,
+                1.0,
+                1.0,
+            )
+            .unwrap();
+            let _ = solidcore::topology::brep::validation::check_brep(
+                &mut ext,
+                &mut b,
+                solidcore::topology::brep::validation::CheckLevel::Level2,
+            )
+            .unwrap();
+            let ext_len = ext.check_memo.borrow().len();
+            assert!(ext_len > 0);
+            let ops_len = run("check_idle_sees_shared", |k| {
+                Ok(k.check_memo.borrow().len())
+            })
+            .unwrap();
+            assert_eq!(ops_len, ext_len);
+        },
+    );
+}
