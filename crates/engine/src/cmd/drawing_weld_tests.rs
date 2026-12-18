@@ -104,11 +104,7 @@ fn add_edit_inspect_remove_dry_run_and_undo() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), after_add);
 
     // Edit for real: convention + at + weld.
-    let edited = run(
-        &mut s,
-        WELD_EDIT,
-        json!({"weld": id, "set": {"convention": "aws_a2_4_2020", "at": [15, 30], "weld": fillet(6.0)}}),
-    );
+    let edited = run(&mut s, WELD_EDIT, json!({"weld": id, "set": {"convention": "aws_a2_4_2020", "at": [15, 30], "weld": fillet(6.0)}}));
     assert_eq!(edited["changed"], json!(["at", "weld", "convention"]));
     let inspected2 = run(&mut s, WELD_INSPECT, json!({"weld": id}));
     assert_eq!(inspected2["record"]["convention"], "aws_a2_4_2020");

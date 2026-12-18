@@ -55,11 +55,7 @@ fn json(value: impl serde::Serialize) -> Result<Value> {
 fn default_convention(s: &Session, record: &Drawing) -> Convention {
     let is_asme = matches!(record.gdt_standard_in_use(), solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
     let is_inch = matches!(s.doc.drawing_units(record), "in" | "ft");
-    if is_asme || is_inch {
-        Convention::AwsA2_4_2020
-    } else {
-        Convention::Iso2553_2019A { identification: IdentificationLine::Below }
-    }
+    if is_asme || is_inch { Convention::AwsA2_4_2020 } else { Convention::Iso2553_2019A { identification: IdentificationLine::Below } }
 }
 
 /// `controls` as the record saves it, read on view `view`: refused when it names nothing, or a part

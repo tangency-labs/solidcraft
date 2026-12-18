@@ -36,12 +36,7 @@ pub fn text_height_mm(drawing: &Drawing) -> f64 {
 }
 
 /// Every weld annotation in the views of `frames`, in the drawing's order.
-pub(super) fn groups(
-    s: &Session,
-    drawing: &Drawing,
-    frames: &BTreeMap<u64, (ViewFrame, Vec2)>,
-    wait: bool,
-) -> Vec<Mark> {
+pub(super) fn groups(s: &Session, drawing: &Drawing, frames: &BTreeMap<u64, (ViewFrame, Vec2)>, wait: bool) -> Vec<Mark> {
     drawing
         .weld_annotations
         .iter()
@@ -69,7 +64,8 @@ pub(crate) fn draw_symbol(
     let decimals = drawing.drafting_profile().length_decimals;
     let (per_mm, _) = unit_scale(units);
     let format = |value_mm: f64| -> weld::Result<(String, f64)> {
-        let written = format_number(value_mm * per_mm, decimals, &number).map_err(|_| weld::Invalid("a weld dimension can't be written as a number"))?;
+        let written =
+            format_number(value_mm * per_mm, decimals, &number).map_err(|_| weld::Invalid("a weld dimension can't be written as a number"))?;
         Ok((written.text, written.value / per_mm))
     };
     let fonts = PaperFonts::new(&drawing.font, &drawing.language, wait);
@@ -114,13 +110,7 @@ pub(crate) fn draw_symbol(
     Ok((drawn, measured))
 }
 
-fn draw(
-    s: &Session,
-    drawing: &Drawing,
-    annotation: &WeldAnnotation,
-    &(frame, at): &(ViewFrame, Vec2),
-    wait: bool,
-) -> Mark {
+fn draw(s: &Session, drawing: &Drawing, annotation: &WeldAnnotation, &(frame, at): &(ViewFrame, Vec2), wait: bool) -> Mark {
     let (object, kind) = (annotation.id, ObjectKind::WeldAnnotation);
     let failed = |why: String, pending: bool| Mark {
         object,
@@ -167,13 +157,5 @@ fn draw(
             items.extend(leader);
         }
     }
-    Mark {
-        object,
-        view: annotation.view,
-        kind,
-        group: Some(Group { object, kind, items }),
-        why: None,
-        fonts: used,
-        pending: false,
-    }
+    Mark { object, view: annotation.view, kind, group: Some(Group { object, kind, items }), why: None, fonts: used, pending: false }
 }
