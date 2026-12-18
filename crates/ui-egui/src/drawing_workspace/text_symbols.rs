@@ -3,7 +3,7 @@
 
 /// Each symbol with what it is called (its text key). Only glyphs the paper's lettering draws: its
 /// own font, and the bundled drawing symbols for ↧ ⌴ ⌵.
-pub(crate) const SYMBOLS: [(&str, &str); 13] = [
+pub(crate) const SYMBOLS: &[(&str, &str)] = &[
     ("Ø", "ui.diameter"),
     ("R", "ui.radius"),
     ("SR", "ui.drawing_text_symbols.spherical_radius"),
