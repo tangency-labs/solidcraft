@@ -3700,10 +3700,13 @@ done
         .collect();
     assert_eq!(sessions.len(), 2);
     let notes = [acp::SYSTEM_NOTE.to_string(), acp::system_note("Print flat side down.")];
-    for (session, note) in sessions.iter().zip(&notes) {
+    // New chat starts the bridge with the chat's working folder as well (#34299).
+    let renewed = acp::McpBridge { allow_paths: bridge_allow_paths(&[]), ..bridge.clone() };
+    let bridges = [bridge.to_json(), renewed.to_json()];
+    for ((session, note), bridge) in sessions.iter().zip(&notes).zip(&bridges) {
         assert_eq!(session.pointer("/params/systemPrompt/content/0/text").and_then(Value::as_str), Some(note.as_str()));
         assert_eq!(session["params"]["cwd"], dir.to_string_lossy().as_ref());
-        assert_eq!(session["params"]["mcpServers"], json!([bridge.to_json()]));
+        assert_eq!(session["params"]["mcpServers"], json!([bridge]));
     }
     disconnect(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
