@@ -420,7 +420,17 @@ fn a_procedural_blend_face_grows_past_its_top_rail() {
     let b = make_box([0.0; 3], [10.0, 20.0, 30.0]).unwrap();
     let e = common::edge_at(&b, [10.0, 10.0, 30.0]);
     let start = common::vertex_at(&b, [10.0, 0.0, 30.0]);
-    fillet_variable(&b, e, start, 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 5.0]).unwrap();
+    // a law of two linear pieces, 2 to 4 to 5: a linear one between planes is built as its
+    // cone, which leaves no procedural face
+    fillet_variable(
+        &b,
+        e,
+        start,
+        1,
+        &[0.0, 0.0, 0.5, 1.0, 1.0],
+        &[2.0, 4.0, 5.0],
+    )
+    .unwrap();
     let (record, _) = b.to_record().unwrap();
     let mut k = solidcore::kernel::Kernel {
         fixes: solidcore::kernel::UpstreamFixes::all(),
