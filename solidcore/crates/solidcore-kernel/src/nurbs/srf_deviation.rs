@@ -57,7 +57,8 @@
 //! Its rounding: each moved homogeneous coordinate `x - c_x w` is one fused multiply-add and
 //! each moved coordinate of `P` one subtraction, each rounded once: `γ_1` of the moved net's
 //! largest coordinate, its size in its own frame (not where it is), carried unchanged through
-//! the cutting's convex combinations; the cutting
+//! the cutting's convex combinations, and the least normal number (`f64::MIN_POSITIVE`) for the
+//! absolute error of rounding in the subnormal range; the cutting
 //! adds its `γ_(12 (I + 1))` of twice each net's size (the moved net's largest coordinate or
 //! weight); the products, raising, differences and quarters carry their errors as [`Bounded`]
 //! counts them (`product_rounding`, docs/definitions-and-certificates.md §4.4). A point's
@@ -336,9 +337,12 @@ fn rational_distance(
     let r_size = reach.max(largest_weight);
     let (r_patches, r_cut) = cut(&rm, [p.u_knots(), p.v_knots()], rm.degrees(), r_size, poll)?;
     let (p_patches, p_cut) = cut(&pm, [r.u_knots(), r.v_knots()], pm.degrees(), span, poll)?;
-    let e_a = gamma(1) * reach + r_cut;
-    let e_w = r_cut;
-    let e_q = gamma(1) * span + p_cut;
+    // each rounding also errs by up to half the least subnormal absolutely, which the relative
+    // terms miss for a net in the subnormal range: far fewer than 2^52 roundings reach a
+    // coordinate, so the least normal number covers them all
+    let e_a = gamma(1) * reach + r_cut + f64::MIN_POSITIVE;
+    let e_w = r_cut + f64::MIN_POSITIVE;
+    let e_q = gamma(1) * span + p_cut + f64::MIN_POSITIVE;
     let mismatch = || {
         SolidError::query(
             OP,
@@ -1020,6 +1024,21 @@ mod tests {
             )
             .unwrap();
         assert!(refused(&r, &other, 0.0), "another domain");
+    }
+
+    /// solidcraft#34063's review: a quarter cylinder in the subnormal range (radius 1e-310) is
+    /// bounded soundly: at least its gap at the middle, `(3√2/4 − 1) ρ` (as for any radius), the
+    /// absolute rounding there counted.
+    #[test]
+    fn a_subnormal_surface_is_bounded_soundly() {
+        let rho = 1e-310;
+        let r = quarter_cylinder(rho);
+        let p = unweighted_net(&r);
+        let middle = (3.0 * std::f64::consts::SQRT_2 / 4.0 - 1.0) * rho;
+        for want in [0.0, f64::INFINITY] {
+            let d = certified_rational_distance(&r, &p, want).unwrap();
+            assert!(d >= middle, "{d} {middle}");
+        }
     }
 
     /// solidcraft#34063's review: the move into the frame is rounded in the frame, so a surface
