@@ -41,6 +41,7 @@ pub use ops::MAX_UNION_BREPS;
 pub use ops::Overflow;
 pub use ops::OverflowScope;
 pub use ops::PickedFace;
+pub use ops::RoundSection;
 pub use ops::Turn;
 pub use ops::overflow;
 pub use ops::overflow_scope;

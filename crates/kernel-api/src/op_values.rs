@@ -379,6 +379,30 @@ pub struct RadiusSpline {
     pub degree: usize,
     pub knots: Vec<f64>,
     pub radii: Vec<f64>,
+    /// What the radius measures along the edge ([`RoundSection`]); the rolling ball when
+    /// absent.
+    #[serde(default, skip_serializing_if = "RoundSection::is_rolling_ball")]
+    pub section: RoundSection,
+}
+
+/// Which round a radius that varies along an edge builds: what its radius measures.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RoundSection {
+    /// The envelope of balls of the radius rolled along the edge touching both faces: the
+    /// radius is the round's curvature across it.
+    #[default]
+    RollingBall,
+    /// The circle of the radius in the plane square to the edge at each point of it, tangent
+    /// there to both faces: a section square to the edge cuts the round in that circle.
+    SquareToEdge,
+}
+
+impl RoundSection {
+    /// Whether this is the rolling ball, the default.
+    pub fn is_rolling_ball(&self) -> bool {
+        *self == RoundSection::RollingBall
+    }
 }
 
 impl RadiusSpline {
@@ -389,7 +413,7 @@ impl RadiusSpline {
             let mut knots = vec![0.0];
             knots.extend(pts.iter().map(|p| p.0));
             knots.push(1.0);
-            return RadiusSpline { degree: 1, knots, radii: pts.iter().map(|p| p.1).collect() };
+            return RadiusSpline { degree: 1, knots, radii: pts.iter().map(|p| p.1).collect(), section: RoundSection::RollingBall };
         }
         let n = pts.len();
         let at = |i: usize| pts.get(i).copied().unwrap_or((0.0, 0.0));
@@ -405,7 +429,7 @@ impl RadiusSpline {
             radii.extend([r0 + slope(i) * h / 3.0, r1 - slope(i + 1) * h / 3.0, r1]);
             knots.extend(if i + 2 == n { vec![1.0; 4] } else { vec![t1; 3] });
         }
-        RadiusSpline { degree: 3, knots, radii }
+        RadiusSpline { degree: 3, knots, radii, section: RoundSection::RollingBall }
     }
 
     /// [`RadiusSpline::through`] (position, radius) points in any order, checked: 2 to 100 of
@@ -446,6 +470,7 @@ impl RadiusSpline {
             degree: self.degree,
             knots: self.knots.iter().rev().map(|k| 1.0 - k).collect(),
             radii: self.radii.iter().rev().copied().collect(),
+            section: self.section,
         }
     }
 
@@ -469,7 +494,7 @@ impl RadiusSpline {
         radii.extend_from_slice(self.radii.get(k..)?);
         let mut knots = self.knots.clone();
         knots.insert(k + 1, u);
-        Some(RadiusSpline { degree: self.degree, knots, radii })
+        Some(RadiusSpline { degree: self.degree, knots, radii, section: self.section })
     }
 
     /// The same spline without control radius `j` and the inner knot nearest its position: the
@@ -487,7 +512,7 @@ impl RadiusSpline {
         knots.remove(drop);
         let mut radii = self.radii.clone();
         radii.remove(j);
-        Some(RadiusSpline { degree: self.degree, knots, radii })
+        Some(RadiusSpline { degree: self.degree, knots, radii, section: self.section })
     }
 
     /// Refused unless it is a clamped B-spline from 0 to 1 of degree 1 to 3 with 2 to 100 control

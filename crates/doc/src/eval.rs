@@ -18356,21 +18356,21 @@ fn blend_raw(
             }
         }
         FeatureKind::Fillet { style: crate::FilletStyle::Chord, .. } => (kernel::fillet_chord(&mb.body, edges, r)?, input),
-        FeatureKind::Fillet { style: crate::FilletStyle::Variable { radius2, start, mid, smooth }, tangent_chain, .. } => {
+        FeatureKind::Fillet { style: crate::FilletStyle::Variable { radius2, start, mid, smooth, section }, tangent_chain, .. } => {
             let r2 = val(vals, radius2, Kind::Length)?;
             let mut pts = vec![(0.0, r), (1.0, r2)];
             for (t, e) in mid {
                 pts.push((*t, val(vals, e, Kind::Length)?));
             }
-            let law = kernel::RadiusSpline::of_points(&pts, *smooth)?;
+            let law = kernel::RadiusSpline { section: *section, ..kernel::RadiusSpline::of_points(&pts, *smooth)? };
             law_by_law(input, edges, start.0, &law, *tangent_chain, warning)?
         }
-        FeatureKind::Fillet { style: crate::FilletStyle::Spline { start, knots, radii }, tangent_chain, .. } => {
+        FeatureKind::Fillet { style: crate::FilletStyle::Spline { start, knots, radii, section }, tangent_chain, .. } => {
             let mut values = vec![r];
             for e in radii {
                 values.push(val(vals, e, Kind::Length)?);
             }
-            let law = crate::FilletStyle::spline(knots, values);
+            let law = crate::FilletStyle::spline(knots, values, *section);
             law_by_law(input, edges, start.0, &law, *tangent_chain, warning)?
         }
         FeatureKind::Fillet { fit: crate::FilletFit::Taper, .. } => {
@@ -38841,6 +38841,7 @@ mod chain_tests {
                     start: crate::Position(Vec3::new(-15.0, -20.0, 10.0)),
                     mid: Vec::new(),
                     smooth: false,
+                    section: Default::default(),
                 };
             }
             build(variable)

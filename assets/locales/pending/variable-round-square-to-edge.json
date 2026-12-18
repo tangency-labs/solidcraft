@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.fillet_section": "Radius measured",
+    "ui.fillet_section_rolling_ball": "Rolling ball",
+    "ui.fillet_section_square_to_edge": "Square to edge",
+    "ui.fillet_section_tip": "What the radius along the edge measures.\nRolling ball: a ball of the radius rolled along the edge, touching both faces; the round's curvature across it is the radius.\nSquare to edge: a cut square to the edge shows a circle of the radius."
+  },
+  "de": {
+    "ui.fillet_section": "Radius gemessen",
+    "ui.fillet_section_rolling_ball": "Rollende Kugel",
+    "ui.fillet_section_square_to_edge": "Senkrecht zur Kante",
+    "ui.fillet_section_tip": "Was der Radius entlang der Kante misst.\nRollende Kugel: eine Kugel mit dem Radius rollt an der Kante entlang und berührt beide Flächen; die Krümmung der Rundung quer dazu ist der Radius.\nSenkrecht zur Kante: ein Schnitt senkrecht zur Kante zeigt einen Kreis mit dem Radius."
+  },
+  "ar": {
+    "ui.fillet_section": "قياس نصف القطر",
+    "ui.fillet_section_rolling_ball": "كرة متدحرجة",
+    "ui.fillet_section_square_to_edge": "عمودي على الحافة",
+    "ui.fillet_section_tip": "ما يقيسه نصف القطر على طول الحافة.\nكرة متدحرجة: كرة بنصف القطر تتدحرج على طول الحافة وتلامس الوجهين؛ انحناء الاستدارة عبرها هو نصف القطر.\nعمودي على الحافة: مقطع عمودي على الحافة يُظهر دائرة بنصف القطر."
+  },
+  "he": {
+    "ui.fillet_section": "מדידת הרדיוס",
+    "ui.fillet_section_rolling_ball": "כדור מתגלגל",
+    "ui.fillet_section_square_to_edge": "ניצב לקצה",
+    "ui.fillet_section_tip": "מה הרדיוס לאורך הקצה מודד.\nכדור מתגלגל: כדור ברדיוס מתגלגל לאורך הקצה ונוגע בשתי הפאות; העקמומיות של העיגול לרוחבו היא הרדיוס.\nניצב לקצה: חתך ניצב לקצה מראה מעגל ברדיוס."
+  },
+  "ja": {
+    "ui.fillet_section": "半径の測り方",
+    "ui.fillet_section_rolling_ball": "ローリングボール",
+    "ui.fillet_section_square_to_edge": "エッジに直交",
+    "ui.fillet_section_tip": "エッジに沿った半径が何を表すか。\nローリングボール: その半径の球が両方の面に接しながらエッジに沿って転がり、丸みの断面方向の曲率が半径になります。\nエッジに直交: エッジに直交する断面にその半径の円が現れます。"
+  },
+  "ko": {
+    "ui.fillet_section": "반지름 측정",
+    "ui.fillet_section_rolling_ball": "구르는 공",
+    "ui.fillet_section_square_to_edge": "모서리에 수직",
+    "ui.fillet_section_tip": "모서리를 따라 반지름이 무엇을 재는지.\n구르는 공: 그 반지름의 공이 두 면에 닿으며 모서리를 따라 구르고, 라운드의 단면 방향 곡률이 반지름입니다.\n모서리에 수직: 모서리에 수직인 단면에 그 반지름의 원이 나타납니다."
+  },
+  "vi": {
+    "ui.fillet_section": "Cách đo bán kính",
+    "ui.fillet_section_rolling_ball": "Bi lăn",
+    "ui.fillet_section_square_to_edge": "Vuông góc với cạnh",
+    "ui.fillet_section_tip": "Bán kính dọc theo cạnh đo gì.\nBi lăn: một viên bi có bán kính đó lăn dọc theo cạnh, chạm cả hai mặt; độ cong ngang của góc bo là bán kính.\nVuông góc với cạnh: mặt cắt vuông góc với cạnh cho thấy một đường tròn có bán kính đó."
+  },
+  "zh": {
+    "ui.fillet_section": "半径测量方式",
+    "ui.fillet_section_rolling_ball": "滚球",
+    "ui.fillet_section_square_to_edge": "垂直于边",
+    "ui.fillet_section_tip": "沿边的半径表示什么。\n滚球：该半径的球沿边滚动并同时接触两个面；圆角横向的曲率即为半径。\n垂直于边：垂直于边的截面显示该半径的圆。"
+  }
+}

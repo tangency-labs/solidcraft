@@ -18,6 +18,8 @@
 use solidcore::SolidError;
 use solidcore::blend::fillet_corner::p3::MIXED_CORNER_RAILS_CROSS;
 
+use solidcore_ops::RoundSection;
+
 use super::Body;
 use crate::{Blend, ChamferSecond, Error, Hole, HoleEdge, MAX_POINTS, Result, Turn};
 
@@ -672,6 +674,7 @@ fn law_pinches(degree: usize, knots: &[f64], radii: &[f64]) -> bool {
 /// `smlib_fillet_variable`: the one edge nearest `point` rounded with the radius law of
 /// `degree`, `knots` and `radii`, 0 at the end nearest `start`
 /// ([`solidcore_ops::fillet_variable_from`], on a copy of the body).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fillet_variable(
     body: &Body,
     point: [f64; 3],
@@ -680,16 +683,33 @@ pub(crate) fn fillet_variable(
     degree: usize,
     knots: &[f64],
     radii: &[f64],
+    section: RoundSection,
 ) -> Result<Body> {
-    fillet_variable_with(body, Edges::Nearest { points: std::slice::from_ref(&point), tolerance }, start, degree, knots, radii)
+    fillet_variable_with(body, Edges::Nearest { points: std::slice::from_ref(&point), tolerance }, start, degree, knots, radii, section)
 }
 
 /// [`fillet_variable`] taking an SMLib edge index directly instead of picking by 3D point.
-pub(crate) fn fillet_variable_edge(body: &Body, edge: usize, start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Body> {
-    fillet_variable_with(body, Edges::Native(std::slice::from_ref(&edge)), start, degree, knots, radii)
+pub(crate) fn fillet_variable_edge(
+    body: &Body,
+    edge: usize,
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+    section: RoundSection,
+) -> Result<Body> {
+    fillet_variable_with(body, Edges::Native(std::slice::from_ref(&edge)), start, degree, knots, radii, section)
 }
 
-fn fillet_variable_with(body: &Body, edges: Edges<'_>, start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Body> {
+fn fillet_variable_with(
+    body: &Body,
+    edges: Edges<'_>,
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+    section: RoundSection,
+) -> Result<Body> {
     if !edges.is_ok() || !start.iter().all(|x| x.is_finite()) || !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
     }
@@ -703,13 +723,14 @@ fn fillet_variable_with(body: &Body, edges: Edges<'_>, start: [f64; 3], degree: 
     // The round is the union of its balls (smlib#78, solidcore#2262): each ball touches it along
     // the circle shifted -r r'/|c'| from its great circle. A law whose balls fold over one
     // another is refused, [`Error::NoRoom`].
-    ops(CALL, &w, || solidcore_ops::fillet_variable_from(&w, e, start, degree, knots, radii))?;
+    ops(CALL, &w, || solidcore_ops::fillet_variable_from_section(&w, e, start, degree, knots, radii, section))?;
     Ok(w)
 }
 
 /// The edges nearest `points`, one tangent chain, rounded with one radius law of `degree`,
 /// `knots` and `radii` along the whole chain, 0 at the chain's end nearest `start`
 /// ([`solidcore_ops::fillet_variable_chain_from`], on a copy of the body).
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn fillet_variable_chain(
     body: &Body,
     points: &[[f64; 3]],
@@ -718,8 +739,9 @@ pub(crate) fn fillet_variable_chain(
     degree: usize,
     knots: &[f64],
     radii: &[f64],
+    section: RoundSection,
 ) -> Result<Body> {
-    fillet_variable_chain_with(body, Edges::Nearest { points, tolerance }, start, degree, knots, radii)
+    fillet_variable_chain_with(body, Edges::Nearest { points, tolerance }, start, degree, knots, radii, section)
 }
 
 /// [`fillet_variable_chain`] taking SMLib edge indices directly instead of picking by 3D points.
@@ -730,11 +752,20 @@ pub(crate) fn fillet_variable_chain_edges(
     degree: usize,
     knots: &[f64],
     radii: &[f64],
+    section: RoundSection,
 ) -> Result<Body> {
-    fillet_variable_chain_with(body, Edges::Native(edges), start, degree, knots, radii)
+    fillet_variable_chain_with(body, Edges::Native(edges), start, degree, knots, radii, section)
 }
 
-fn fillet_variable_chain_with(body: &Body, edges: Edges<'_>, start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Body> {
+fn fillet_variable_chain_with(
+    body: &Body,
+    edges: Edges<'_>,
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+    section: RoundSection,
+) -> Result<Body> {
     if !edges.is_ok() || !start.iter().all(|x| x.is_finite()) || !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
     }
@@ -744,7 +775,7 @@ fn fillet_variable_chain_with(body: &Body, edges: Edges<'_>, start: [f64; 3], de
     const CALL: &str = "smlib_fillet_variable_chain";
     let w = copy(CALL, body)?;
     let picked = resolve_edges(CALL, &w, edges)?;
-    ops(CALL, &w, || solidcore_ops::fillet_variable_chain_from(&w, &picked.entities, start, degree, knots, radii))?;
+    ops(CALL, &w, || solidcore_ops::fillet_variable_chain_from_section(&w, &picked.entities, start, degree, knots, radii, section))?;
     Ok(w)
 }
 

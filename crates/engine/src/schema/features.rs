@@ -18,10 +18,10 @@ use super::config::NameList;
 use super::motion::require;
 use super::types::{
     AngleExpr, AxisDirExpr, CombineOperation, ConventionParam, Direction3, DirectionParam, DraftCornerParam, EdgeRefs, ExtentKeyword,
-    ExtrudeOperation, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletOverflowParam, FilletTurnParam, FilletTypeParam,
-    FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis,
-    PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint,
-    ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
+    ExtrudeOperation, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletOverflowParam, FilletSectionParam,
+    FilletTurnParam, FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam,
+    PathList, PatternAxis, PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList,
+    ThinSideParam, ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
@@ -1470,6 +1470,12 @@ pub struct FilletParams {
     /// `type: variable`: smooth instead of straight between the radii. Default: false.
     #[serde(default)]
     pub smooth: Option<bool>,
+    /// `type: variable` or `spline`: what the radius measures. `rolling_ball` (default): a ball
+    /// of the radius rolled along the edge touching both faces, the round's curvature across it.
+    /// `square_to_edge`: the circle of the radius in the plane square to the edge, tangent to both
+    /// faces, so a cut square to the edge shows that circle.
+    #[serde(default)]
+    pub section: Option<FilletSectionParam>,
     /// `type: spline`: the control radii after `radius`. At most 100 are read.
     #[serde(default)]
     pub radii: Option<Vec<LengthExpr>>,

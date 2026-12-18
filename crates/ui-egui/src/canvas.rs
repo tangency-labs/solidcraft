@@ -3302,7 +3302,7 @@ fn radius_spline_handles(
         let Some(radii) = std::iter::once(radius.as_str()).chain(exprs.iter().map(String::as_str)).map(eval).collect::<Option<Vec<f64>>>() else {
             return false;
         };
-        let spline = solidcraft_engine::doc::FilletStyle::spline(&knots, radii);
+        let spline = solidcraft_engine::doc::FilletStyle::spline(&knots, radii, Default::default());
         let swap = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
         let start = if swap { b0 } else { a0 };
         // Each edge runs from its end nearest the start, as the fillet builds it.

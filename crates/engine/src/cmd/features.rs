@@ -4102,6 +4102,13 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let size_key = if kind.as_deref() == Some("two_distance") { "distance" } else { "radius" };
     let radius = req_expr(cmd, p, size_key)?;
     check_expr(s, &radius, Kind::Length, cmd, size_key)?;
+    // What a variable radius measures: the rolling ball's (the default) or the circle square to
+    // the edge.
+    let section = match str_(p, "section").map(str::to_ascii_lowercase).as_deref() {
+        None | Some("rolling_ball") => solidcraft_kernel::RoundSection::RollingBall,
+        Some("square_to_edge") => solidcraft_kernel::RoundSection::SquareToEdge,
+        Some(o) => return Err(bad(cmd, format!("unknown section `{o}` (rolling_ball or square_to_edge)"))),
+    };
     let style = match kind.as_deref() {
         None | Some("constant") | Some("rolling_ball") => solidcraft_doc::FilletStyle::Constant,
         Some("chord") | Some("chord_length") => solidcraft_doc::FilletStyle::Chord,
@@ -4133,7 +4140,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
                 mid.push((t, r.into()));
             }
             let smooth = p.get("smooth").and_then(Value::as_bool).unwrap_or(false);
-            solidcraft_doc::FilletStyle::Variable { radius2, start: Position(start), mid, smooth }
+            solidcraft_doc::FilletStyle::Variable { radius2, start: Position(start), mid, smooth, section }
         }
         Some("spline") => {
             let start = p
@@ -4158,7 +4165,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
                     "a spline fillet needs `radii` (the control radii after `radius`) and `knots` (as many as all control radii, the degree 1…3 and one more)",
                 ));
             }
-            solidcraft_doc::FilletStyle::Spline { start: Position(start), knots, radii }
+            solidcraft_doc::FilletStyle::Spline { start: Position(start), knots, radii, section }
         }
         Some(o) => return Err(bad(cmd, format!("unknown fillet type `{o}` (constant, chord, two_distance, variable, spline or curvature)"))),
     };

@@ -226,6 +226,11 @@ const FILLET_FITS: [(&str, &str); 3] = [("ui.fillet_fit_exact", "exact"), ("ui.f
 /// How two rounds turn where they meet at a sharp corner edge (`turn`): mitred, swept round the
 /// edge only where the mitre is not built (the default, `auto`, not sent), in a mitre, or swept
 /// round the edge where the rolling ball can pass it and mitred elsewhere.
+/// What a variable radius measures (`section`): the rolling ball's (the default, not sent), or
+/// the circle square to the edge.
+const FILLET_SECTIONS: [(&str, &str); 2] =
+    [("ui.fillet_section_rolling_ball", "rolling_ball"), ("ui.fillet_section_square_to_edge", "square_to_edge")];
+
 const FILLET_TURNS: [(&str, &str); 3] = [("ui.fillet_turn_auto", "auto"), ("ui.fillet_turn_mitre", "mitre"), ("ui.fillet_turn_swept", "swept")];
 
 /// Which fillet options apply together, exactly as `solid.fillet` takes them (`fillet` in
@@ -246,7 +251,7 @@ pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key:
         "_fillet_size_drafts" => false,
         "radius2" | "mid" | "smooth" => extra.get("type").and_then(Value::as_str) == Some("variable"),
         "radii" | "knots" => extra.get("type").and_then(Value::as_str) == Some("spline"),
-        "swap_ends" => matches!(extra.get("type").and_then(Value::as_str), Some("variable" | "spline")),
+        "swap_ends" | "section" => matches!(extra.get("type").and_then(Value::as_str), Some("variable" | "spline")),
         "fit" => constant,
         "corner" => constant && exact,
         "setbacks" => constant && exact && extra.get("corner").and_then(Value::as_str) == Some("g2"),
@@ -359,6 +364,11 @@ fn fillet_fit_rows(app: &SolveApp, host: &mut impl ToolBody, extra: &mut serde_j
         };
         render(host, [Field::value("applied_radius", "Applied Radius", &shown)]);
     }
+}
+
+/// What a variable or spline radius measures: the rolling ball's or the circle square to the edge.
+fn fillet_section_choice(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>) {
+    fillet_choice(host, extra, "fi_section", "ui.fillet_section", "section", &FILLET_SECTIONS, tr!("ui.fillet_section_tip"));
 }
 
 /// An explicit choice updates exactly its command parameter. Defaults are omitted.
@@ -694,6 +704,7 @@ fn variable_fillet_rows(
             fields.push(Field::positive(id, if i + 1 == count { "End Radius" } else { "Control Radius" }, value, ""));
         }
         let enter = render(host, [Field::section("spline_radius", "Variable Radius", true, fields)]);
+        fillet_section_choice(host, extra);
         if swap != prior_swap {
             extra.insert("swap_ends".into(), json!(swap));
         }
@@ -734,6 +745,7 @@ fn variable_fillet_rows(
         Field::toggle("smooth", "ui.fillet_smooth_radius", &mut smooth),
     ]);
     let enter = render(host, [Field::section("variable_radius", "Variable Radius", true, fields)]);
+    fillet_section_choice(host, extra);
     if let Some(i) = removed.iter().position(|remove| *remove) {
         mids.remove(i);
         station_ids.remove(i);

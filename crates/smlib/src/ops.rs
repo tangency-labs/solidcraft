@@ -7,6 +7,7 @@
 //! by more than the body's modelling tolerance ([`Error::NoMatch`], [`Error::Ambiguous`]).
 
 use serde_json::json;
+pub use solidcore_ops::RoundSection;
 
 use crate::trace::{self, PickKind};
 use crate::{Brep, Error, Result, core};
@@ -560,12 +561,28 @@ impl Brep {
     /// `radii` over the position along the edge, 0 at its end nearest `start` and 1 at the other
     /// (the edge curve's parameter scaled to 0..1).
     pub fn fillet_variable(&self, edge: [f64; 3], tolerance: f64, start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Brep> {
-        let r = core::blend::fillet_variable(self.core(), edge, tolerance, start, degree, knots, radii).map(Brep::made_core);
+        self.fillet_variable_as(edge, tolerance, start, degree, knots, radii, RoundSection::RollingBall)
+    }
+
+    /// [`Brep::fillet_variable`] building the round `section`: the rolling ball, or the circles
+    /// square to the edge.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fillet_variable_as(
+        &self,
+        edge: [f64; 3],
+        tolerance: f64,
+        start: [f64; 3],
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+        section: RoundSection,
+    ) -> Result<Brep> {
+        let r = core::blend::fillet_variable(self.core(), edge, tolerance, start, degree, knots, radii, section).map(Brep::made_core);
         trace::made(
             "fillet_variable",
             &[self],
             &r,
-            || json!({"edge": trace::picks(self, PickKind::Edge, &[edge], tolerance), "start": start, "degree": degree, "knots": knots, "radii": radii}),
+            || json!({"edge": trace::picks(self, PickKind::Edge, &[edge], tolerance), "start": start, "degree": degree, "knots": knots, "radii": radii, "section": section_name(section)}),
         );
         r
     }
@@ -573,12 +590,25 @@ impl Brep {
     /// [`Brep::fillet_variable`] taking an edge index directly in SMLib's edge order instead of
     /// picking by 3D proximity.
     pub fn fillet_variable_edge(&self, edge: usize, start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Brep> {
-        let r = core::blend::fillet_variable_edge(self.core(), edge, start, degree, knots, radii).map(Brep::made_core);
+        self.fillet_variable_edge_as(edge, start, degree, knots, radii, RoundSection::RollingBall)
+    }
+
+    /// [`Brep::fillet_variable_edge`] building the round `section`.
+    pub fn fillet_variable_edge_as(
+        &self,
+        edge: usize,
+        start: [f64; 3],
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+        section: RoundSection,
+    ) -> Result<Brep> {
+        let r = core::blend::fillet_variable_edge(self.core(), edge, start, degree, knots, radii, section).map(Brep::made_core);
         trace::made(
             "fillet_variable",
             &[self],
             &r,
-            || json!({"edge": traced_edge_indices(&[edge]), "start": start, "degree": degree, "knots": knots, "radii": radii}),
+            || json!({"edge": traced_edge_indices(&[edge]), "start": start, "degree": degree, "knots": knots, "radii": radii, "section": section_name(section)}),
         );
         r
     }
@@ -596,12 +626,27 @@ impl Brep {
         knots: &[f64],
         radii: &[f64],
     ) -> Result<Brep> {
-        let r = core::blend::fillet_variable_chain(self.core(), edges, tolerance, start, degree, knots, radii).map(Brep::made_core);
+        self.fillet_variable_chain_as(edges, tolerance, start, degree, knots, radii, RoundSection::RollingBall)
+    }
+
+    /// [`Brep::fillet_variable_chain`] building the round `section`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fillet_variable_chain_as(
+        &self,
+        edges: &[[f64; 3]],
+        tolerance: f64,
+        start: [f64; 3],
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+        section: RoundSection,
+    ) -> Result<Brep> {
+        let r = core::blend::fillet_variable_chain(self.core(), edges, tolerance, start, degree, knots, radii, section).map(Brep::made_core);
         trace::made(
             "fillet_variable_chain",
             &[self],
             &r,
-            || json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "start": start, "degree": degree, "knots": knots, "radii": radii}),
+            || json!({"edges": trace::picks(self, PickKind::Edge, edges, tolerance), "start": start, "degree": degree, "knots": knots, "radii": radii, "section": section_name(section)}),
         );
         r
     }
@@ -609,12 +654,25 @@ impl Brep {
     /// [`Brep::fillet_variable_chain`] taking edge indices directly in SMLib's edge order instead
     /// of picking by 3D proximity.
     pub fn fillet_variable_chain_edges(&self, edges: &[usize], start: [f64; 3], degree: usize, knots: &[f64], radii: &[f64]) -> Result<Brep> {
-        let r = core::blend::fillet_variable_chain_edges(self.core(), edges, start, degree, knots, radii).map(Brep::made_core);
+        self.fillet_variable_chain_edges_as(edges, start, degree, knots, radii, RoundSection::RollingBall)
+    }
+
+    /// [`Brep::fillet_variable_chain_edges`] building the round `section`.
+    pub fn fillet_variable_chain_edges_as(
+        &self,
+        edges: &[usize],
+        start: [f64; 3],
+        degree: usize,
+        knots: &[f64],
+        radii: &[f64],
+        section: RoundSection,
+    ) -> Result<Brep> {
+        let r = core::blend::fillet_variable_chain_edges(self.core(), edges, start, degree, knots, radii, section).map(Brep::made_core);
         trace::made(
             "fillet_variable_chain",
             &[self],
             &r,
-            || json!({"edges": traced_edge_indices(edges), "start": start, "degree": degree, "knots": knots, "radii": radii}),
+            || json!({"edges": traced_edge_indices(edges), "start": start, "degree": degree, "knots": knots, "radii": radii, "section": section_name(section)}),
         );
         r
     }
@@ -916,3 +974,11 @@ fn traced_edge_indices(edges: &[usize]) -> serde_json::Value {
 #[cfg(test)]
 #[path = "ops_tests.rs"]
 mod tests;
+
+/// The variable round a trace names: `rolling_ball` or `square_to_edge`.
+fn section_name(section: RoundSection) -> &'static str {
+    match section {
+        RoundSection::RollingBall => "rolling_ball",
+        RoundSection::SquareToEdge => "square_to_edge",
+    }
+}

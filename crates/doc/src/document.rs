@@ -4814,6 +4814,10 @@ pub enum FilletStyle {
         mid: Vec<(f64, Expr)>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         smooth: bool,
+        /// What the radius measures: the rolling ball's (absent) or the circle square to the
+        /// edge.
+        #[serde(default, skip_serializing_if = "solidcraft_kernel::RoundSection::is_rolling_ball")]
+        section: solidcraft_kernel::RoundSection,
     },
     /// The radius along each edge as a clamped B-spline of the position from the end nearest
     /// `start` (0) to the other (1): `radius` is its first control radius and `radii` the rest,
@@ -4824,6 +4828,9 @@ pub enum FilletStyle {
         knots: Vec<f64>,
         #[walk(length = |i: usize, n: usize| if i + 1 == n { "End radius" } else { "Control radius" })]
         radii: Vec<Expr>,
+        /// As [`FilletStyle::Variable`]'s.
+        #[serde(default, skip_serializing_if = "solidcraft_kernel::RoundSection::is_rolling_ball")]
+        section: solidcraft_kernel::RoundSection,
     },
 }
 
@@ -4867,9 +4874,9 @@ impl FilletStyle {
 
     /// The spline of a [`FilletStyle::Spline`] with its control radii `values` (the first is
     /// the feature's `radius`).
-    pub fn spline(knots: &[f64], values: Vec<f64>) -> solidcraft_kernel::RadiusSpline {
+    pub fn spline(knots: &[f64], values: Vec<f64>, section: solidcraft_kernel::RoundSection) -> solidcraft_kernel::RadiusSpline {
         let degree = knots.len().saturating_sub(values.len() + 1);
-        solidcraft_kernel::RadiusSpline { degree, knots: knots.to_vec(), radii: values }
+        solidcraft_kernel::RadiusSpline { degree, knots: knots.to_vec(), radii: values, section }
     }
 }
 

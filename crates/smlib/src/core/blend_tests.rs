@@ -4,6 +4,7 @@
 //! The bodies are solidcore's own boxes and cylinders.
 
 use cad_geom::det::DetMath;
+use solidcore_ops::RoundSection;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::sync::mpsc;
@@ -233,7 +234,9 @@ fn on_core(name: &str, c: &Case) -> crate::Result<Body> {
         Op::Setback(s, points, size, corners, setbacks) => {
             blend(&s.core(), Blend::Round, points, &vec![*size; points.len()], tol, corners, setbacks, Corners::Filled)
         }
-        Op::Variable(s, point, start, degree, knots, radii) => fillet_variable(&s.core(), *point, tol, *start, *degree, knots, radii),
+        Op::Variable(s, point, start, degree, knots, radii) => {
+            fillet_variable(&s.core(), *point, tol, *start, *degree, knots, radii, RoundSection::RollingBall)
+        }
     }
 }
 
@@ -327,7 +330,8 @@ fn cornered_variable_fillet_builds_and_chamfer_pick_reports_no_match() {
     let r = timed("cornered_fillet_and_missing_chamfer_edge", || {
         let b = BLOCK.core();
         // 1 to 2 and back to 1: a corner at the middle.
-        let bent = fillet_variable(&b, TOP_FRONT, TOL, [0.0, 0.0, 10.0], 1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[1.0, 2.0, 1.0]).map(|_| ());
+        let bent = fillet_variable(&b, TOP_FRONT, TOL, [0.0, 0.0, 10.0], 1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[1.0, 2.0, 1.0], RoundSection::RollingBall)
+            .map(|_| ());
         // A pick that fails still says so first.
         let far = chamfer_sides(&b, &[[100.0; 3]], TOL, 2.0, ChamferSecond::Distance(3.0), [0.0, 0.0, 1.0]).err();
         (bent, far)
@@ -974,7 +978,7 @@ fn a_curvature_round_takes_each_wedges_equal_area_in_one_call() {
 fn a_variable_round_is_the_union_of_its_balls() {
     let b = BLOCK.core();
     let removed = |radii: &[f64], start: [f64; 3]| {
-        let r = fillet_variable(&b, TOP_FRONT, TOL, start, 1, &[0.0, 0.0, 1.0, 1.0], radii).unwrap();
+        let r = fillet_variable(&b, TOP_FRONT, TOL, start, 1, &[0.0, 0.0, 1.0, 1.0], radii, RoundSection::RollingBall).unwrap();
         let (rec, _) = native(&to_arrays(&r).unwrap()).unwrap();
         solidcore_ops::record_check::validate(&rec).unwrap();
         ABC - volume(&r, 1e-8).unwrap()
@@ -985,10 +989,13 @@ fn a_variable_round_is_the_union_of_its_balls() {
     assert!(rel(linear, 27.857434) < 1e-4, "{linear}");
     assert!(rel(removed(&[1.0, 3.0], [30.0, 0.0, 10.0]), linear) < 1e-8);
     let steep = [0.0, 0.0, 0.0, 0.0, 0.02, 0.04, 1.0, 1.0, 1.0, 1.0];
-    let folds = fillet_variable(&b, TOP_FRONT, TOL, [0.0, 0.0, 10.0], 3, &steep, &[1.0, 1.0, 4.0, 4.0, 4.0, 4.0]).err();
+    let folds = fillet_variable(&b, TOP_FRONT, TOL, [0.0, 0.0, 10.0], 3, &steep, &[1.0, 1.0, 4.0, 4.0, 4.0, 4.0], RoundSection::RollingBall).err();
     assert_eq!(folds, Some(Error::NoRoom));
     // A pick that misses is still named first.
-    assert_eq!(fillet_variable(&b, [90.0; 3], TOL, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &[1.0, 3.0]).err(), Some(Error::NoMatch { point: 0 }));
+    assert_eq!(
+        fillet_variable(&b, [90.0; 3], TOL, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &[1.0, 3.0], RoundSection::RollingBall).err(),
+        Some(Error::NoMatch { point: 0 })
+    );
 }
 
 /// The capi's argument checks, before any kernel call.
@@ -1003,9 +1010,12 @@ fn hostile_arguments_are_refused() {
     assert_eq!(blend(&b, Blend::Round, &[TOP_FRONT], &[f64::INFINITY], TOL, &[], &[], none).err(), Some(Error::Argument));
     // A chamfer's corners are bevelled, which builds no setback.
     assert_eq!(blend(&b, Blend::Chamfer, &[TOP_FRONT], &[1.0], TOL, &[[0.0, 0.0, 10.0]], &[1.0], none).err(), Some(Error::Unsupported));
-    assert_eq!(fillet_variable(&b, TOP_FRONT, TOL, [0.0; 3], 1, &[0.0, 1.0], &[1.0, 2.0]).err(), Some(Error::Argument));
+    assert_eq!(fillet_variable(&b, TOP_FRONT, TOL, [0.0; 3], 1, &[0.0, 1.0], &[1.0, 2.0], RoundSection::RollingBall).err(), Some(Error::Argument));
     // A radius that pinches to nothing inside the edge.
-    assert_eq!(fillet_variable(&b, TOP_FRONT, TOL, [0.0; 3], 1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[1.0, 0.0, 1.0]).err(), Some(Error::Unsupported));
+    assert_eq!(
+        fillet_variable(&b, TOP_FRONT, TOL, [0.0; 3], 1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[1.0, 0.0, 1.0], RoundSection::RollingBall).err(),
+        Some(Error::Unsupported)
+    );
     assert_eq!(chamfer_sides(&b, &[TOP_FRONT], TOL, 1.0, ChamferSecond::Angle(4.0), [0.0, 0.0, 1.0]).err(), Some(Error::Argument));
     assert_eq!(chamfer_sides(&b, &[TOP_FRONT], TOL, 1.0, ChamferSecond::Distance(1.0), [0.0; 3]).err(), Some(Error::Argument));
 }

@@ -295,7 +295,7 @@ pub fn taper(body: &Body, edge_at: Vec3, radius: f64) -> Result<Taper> {
         let mut knots = vec![0.0; 4];
         knots.extend((1..TAPER_SPANS).map(|k| k as f64 / TAPER_SPANS as f64));
         knots.extend([1.0; 4]);
-        let mut law = RadiusSpline { degree: 3, knots, radii: vec![0.0; TAPER_SPANS + 3] };
+        let mut law = RadiusSpline { degree: 3, knots, radii: vec![0.0; TAPER_SPANS + 3], section: Default::default() };
         let g = law.greville();
         let last = g.len() - 1;
         law.radii = g
@@ -398,8 +398,12 @@ mod tests {
     /// takes out one inner knot and keeps the ends.
     #[test]
     fn radius_spline_knot_insertion_and_removal() {
-        let law =
-            RadiusSpline { degree: 3, knots: vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.6, 1.0, 1.0, 1.0, 1.0], radii: vec![2.0, 5.0, 1.5, 4.0, 1.0, 3.0] };
+        let law = RadiusSpline {
+            degree: 3,
+            knots: vec![0.0, 0.0, 0.0, 0.0, 0.25, 0.6, 1.0, 1.0, 1.0, 1.0],
+            radii: vec![2.0, 5.0, 1.5, 4.0, 1.0, 3.0],
+            section: Default::default(),
+        };
         for u in [0.1, 0.25 + 1e-3, 0.4, 0.9] {
             let more = law.insert(u).unwrap();
             assert_eq!((more.radii.len(), more.knots.len()), (7, 11));
@@ -416,7 +420,12 @@ mod tests {
         assert!(law.insert(0.0).is_none() && law.insert(0.6).is_none() && law.insert(1.2).is_none());
         // Ends stay, and a single cubic span has no inner knot to give up.
         assert!(law.remove(0).is_none() && law.remove(5).is_none());
-        let bare = RadiusSpline { degree: 3, knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0], radii: vec![2.0, 3.0, 3.0, 2.0] };
+        let bare = RadiusSpline {
+            degree: 3,
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            radii: vec![2.0, 3.0, 3.0, 2.0],
+            section: Default::default(),
+        };
         assert!(bare.remove(1).is_none());
         let less = law.remove(2).unwrap();
         assert_eq!((less.eval(0.0), less.eval(1.0)), (2.0, 3.0));
@@ -734,7 +743,12 @@ mod tests {
     fn variable_radius_from_a_spline() {
         let b = box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
         let (at, start) = (Vec3::new(10.0, 10.0, 30.0), Vec3::new(10.0, 0.0, 30.0));
-        let law = RadiusSpline { degree: 3, knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0], radii: vec![2.0, 2.0, 6.0, 3.0, 0.0] };
+        let law = RadiusSpline {
+            degree: 3,
+            knots: vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0],
+            radii: vec![2.0, 2.0, 6.0, 3.0, 0.0],
+            section: Default::default(),
+        };
         let f = fillet_variable_spline(&b, at, start, &law).unwrap();
         let v = fine_volume(&f);
         assert!(rel(v, 6000.0 - removed(&law, 20.0)) < 1e-4, "{v} vs {}", 6000.0 - removed(&law, 20.0));
