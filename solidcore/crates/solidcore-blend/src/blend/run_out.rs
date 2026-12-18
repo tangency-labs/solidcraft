@@ -874,10 +874,12 @@ fn reversed(section: RunOutSection) -> RunOutSection {
     // the loop's points in order: the arc's start, its end (where the first line starts), then
     // the lines' points, the last the arc's start again; run backwards the arc runs from its end
     // to its start, and the lines from there back through the points to its end
-    let arc_start = then.get(lines.wrapping_sub(1)).copied().unwrap_or([
-        centre[0] + radius * det::cos(start),
-        centre[1] + radius * det::sin(start),
-    ]);
+    let arc_start = then.get(lines.wrapping_sub(1)).copied().unwrap_or_else(|| {
+        [
+            centre[0] + radius * det::cos(start),
+            centre[1] + radius * det::sin(start),
+        ]
+    });
     let mut pts = vec![end];
     pts.extend(then.iter().take(lines).copied());
     // pts: end, p1, ..., pn (= the arc's start); backwards: arc from end to start, then the
