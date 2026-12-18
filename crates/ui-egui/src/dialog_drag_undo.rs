@@ -281,7 +281,9 @@ pub(crate) fn chords(app: &SolveApp, d: &Dialog) -> crate::dialog_window::Chords
     let blocked = app.issue_report.draft.is_some() || app.toolbar_custom.app_bar_customizing || crate::ui_kit::input_blocked();
     // A click released in the window may pick in the same batch as an Undo (Apply to N): the
     // pick is recorded before the step, so the window takes Undo then even with no step yet.
-    let undo_after_click = keys(free, "edit.undo");
+    // Only the Endplate Connector picks from its own window; in any other dialog such a release
+    // picks nothing, and its Undo stays a field's text undo (#34244 review).
+    let undo_after_click = keys(free && matches!(d.kind, Kind::EndPlate(_)), "edit.undo");
     crate::dialog_window::Chords {
         undo: keys(back, "edit.undo"),
         redo: keys(forward, "edit.redo"),
