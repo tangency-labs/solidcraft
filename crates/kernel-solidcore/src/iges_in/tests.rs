@@ -141,6 +141,46 @@ fn hostile_iges_never_panics() {
     }
 }
 
+/// An edge or a vertex numbered past what a `usize` holds once it is multiplied by its record's
+/// width (5 fields per edge, 3 per vertex) is refused as outside its list, not an overflow panic
+/// (and, on a 32-bit target such as the browser build, not a wrapped number that names another
+/// edge). A declared list length of billions is only a number: the list itself is short.
+#[test]
+fn an_edge_or_vertex_number_too_large_to_index_is_refused_not_overflowed() {
+    let good = iges_export_bodies(
+        &[ExportBody { name: "B".into(), body: &box_solid(Vec3::ZERO, Vec3::new(1.0, 2.0, 3.0)).unwrap(), color: None }],
+        &StepHeader::default(),
+    )
+    .unwrap();
+    // Replace the first parameter line that starts with `prefix` (the lines are 64 columns of data,
+    // then the directory pointer and sequence number).
+    let swap_first = |text: &str, prefix: &str, data: &str| {
+        let mut done = false;
+        text.lines()
+            .map(|l| {
+                if !done && l.as_bytes().get(72) == Some(&b'P') && l.starts_with(prefix) {
+                    done = true;
+                    format!("{data:<64}{}", &l[64..])
+                } else {
+                    l.to_string()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    // Edge 4e18 of 4e18: 5 * (4e18 - 1) is more than u64::MAX.
+    let edge = swap_first(&swap_first(&good, "504,", "504,4000000000000000000;"), "508,", "508,1,0,27,4000000000000000000,1,0;");
+    // Vertex 8e18 of 8e18 (edge 1 of the list): 3 * (8e18 - 1) is more than u64::MAX.
+    let vertex =
+        swap_first(&swap_first(&good, "504,", "504,1,3,1,8000000000000000000,1,8000000000000000000;"), "502,", "502,8000000000000000000,0.,0.,0.;");
+    for (what, text) in [("edge", edge), ("vertex", vertex)] {
+        let result = std::panic::catch_unwind(|| iges_import(&text).map(|i| i.bodies.len()));
+        let result = result.unwrap_or_else(|_| panic!("a {what} number too large to index panicked"));
+        let Err(error) = result else { panic!("{what}: read as {result:?}") };
+        assert!(!error.to_string().contains("internal error"), "{what}: {error}");
+    }
+}
+
 /// An IGES file from (type, form, parameters) entities, in order (pointers are 2k + 1).
 fn iges_file(ents: &[(i64, i64, String)]) -> String {
     let placed: Vec<(i64, i64, String, i64)> = ents.iter().map(|(t, f, p)| (*t, *f, p.clone(), 0)).collect();
@@ -212,6 +252,37 @@ fn an_arc_revolved_about_its_centre_is_a_cap_not_a_ball() {
     let area = measure(&imp.bodies[0].body).unwrap().area;
     let cap = std::f64::consts::TAU * r * (r - rim_z);
     assert!(rel(area, cap) < 1e-3, "area {area} vs {cap}");
+}
+
+/// A half disc (radius 10) and a half ellipse (10 by 5) above the X axis, each trimmed from a
+/// plane by a line along the axis and a curve below it that a mirror (124 form 1, y to -y) turns
+/// over. An arc or ellipse runs counter-clockwise in its own plane, so mirrored it runs clockwise:
+/// read about the unmirrored normal, its edge went round the other way, and the face was trimmed
+/// below the axis and could not be meshed.
+#[test]
+fn a_mirrored_arc_or_ellipse_trims_the_side_the_mirror_puts_it_on() {
+    let half = std::f64::consts::PI / 2.0;
+    for (curve, area) in [((100, "0.,0.,0.,-10.,0.,10.,0."), half * 100.0), ((104, "0.01,0.,0.04,0.,0.,-1.,0.,-10.,0.,10.,0."), half * 50.0)] {
+        let ents: Vec<(i64, i64, String, i64)> = vec![
+            // 1: the mirror; 3: the plane, 10 × 20 above and below the axis.
+            (124, 1, "1.,0.,0.,0.,0.,-1.,0.,0.,0.,0.,1.,0.".into(), 0),
+            (128, 0, "1,1,1,1,0,0,1,0,0,0.,0.,1.,1.,0.,0.,1.,1.,1.,1.,1.,1.,-10.,-10.,0.,10.,-10.,0.,-10.,10.,0.,10.,10.,0.,0.,1.,0.,1.".into(), 0),
+            // 5: the axis; 7: the curve from (-10, 0) through y < 0 to (10, 0), mirrored above.
+            (110, 0, "-10.,0.,0.,10.,0.,0.".into(), 0),
+            (curve.0, if curve.0 == 104 { 1 } else { 0 }, curve.1.into(), 1),
+            // 9: the loop, 11: on the plane, 13: the face.
+            (102, 0, "2,5,7".into(), 0),
+            (142, 0, "0,3,0,9,2".into(), 0),
+            (144, 0, "3,1,0,11".into(), 0),
+        ];
+        let imp = iges_import(&iges_file_placed(&ents)).unwrap();
+        assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+        let mesh = imp.bodies[0].body.mesh(&crate::MeshTolerance::chord(0.01)).unwrap();
+        let (lo, hi) = mesh.positions.iter().fold((f64::MAX, f64::MIN), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)));
+        assert!(lo > -1e-6 && hi > 1.0, "curve {}: the face spans y {lo} .. {hi}, not above the axis ({:?})", curve.0, imp.warnings);
+        let measured = measure(&imp.bodies[0].body).unwrap().area;
+        assert!(rel(measured, area) < 1e-6, "curve {}: area {measured}, want {area}", curve.0);
+    }
 }
 
 /// An exported box inside a named group and nested subfigures, placed twice. The second

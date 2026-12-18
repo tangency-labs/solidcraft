@@ -89,12 +89,21 @@ impl Xf {
         }
         Xf(m)
     }
+    fn det(&self) -> f64 {
+        let m = &self.0;
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    }
     /// Scale of lengths (cube root of the determinant's size).
     fn scale(&self) -> f64 {
-        let m = &self.0;
-        let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-        det.abs().det_cbrt()
+        self.det().abs().det_cbrt()
+    }
+    /// The normal of a curve's definition plane once placed: the image of its Z axis, turned
+    /// over by a mirror (a matrix of negative determinant, form 1), so that the curve still runs
+    /// counter-clockwise about it as it does about Z in its own plane.
+    fn curve_normal(&self) -> Option<V3> {
+        let z = unit(self.dir([0.0, 0.0, 1.0]))?;
+        Some(if self.det() < 0.0 { mul(z, -1.0) } else { z })
     }
 }
 
@@ -707,7 +716,7 @@ impl<'a> Tr<'a> {
                 let Arc { c, rad, a0, a1 } = self.arc(seq)?;
                 let zt = c[2];
                 let at = |t: f64| x.point([c[0] + rad * t.det_cos(), c[1] + rad * t.det_sin(), zt]);
-                let z = unit(x.dir([0.0, 0.0, 1.0])).ok_or("degenerate arc frame")?;
+                let z = x.curve_normal().ok_or("degenerate arc frame")?;
                 let xa = unit(x.dir([1.0, 0.0, 0.0])).ok_or("degenerate arc frame")?;
                 let ax = self.o.placement(x.point(c), z, xa);
                 let cid = self.o.add(format!("CIRCLE('',#{ax},{})", r(rad * x.scale())));
@@ -760,7 +769,7 @@ impl<'a> Tr<'a> {
                     t1 += std::f64::consts::TAU;
                 }
                 let at = |t: f64| x.point([ra * t.det_cos(), rb * t.det_sin(), zt]);
-                let z = unit(x.dir([0.0, 0.0, 1.0])).ok_or("degenerate ellipse frame")?;
+                let z = x.curve_normal().ok_or("degenerate ellipse frame")?;
                 let xa = unit(x.dir([1.0, 0.0, 0.0])).ok_or("degenerate ellipse frame")?;
                 let ax = self.o.placement(x.point([0.0, 0.0, zt]), z, xa);
                 let k = x.scale();
@@ -2038,7 +2047,13 @@ fn brep_edge(t: &mut Tr, sw: &mut Sewer, list: i64, ndx: i64, xf: &Xf) -> R<(usi
     if ndx < 1 || ndx > n {
         return Err(format!("edge {ndx} of a list of {n}"));
     }
-    let base = 2 + 5 * (ndx as usize - 1);
+    // `ndx` is at most the list's declared length, which the file chooses: its field numbers are
+    // worked out without overflow or wrap-around (a `usize` is 32 bits in the browser build).
+    let field = |first: usize, width: usize, k: i64| {
+        usize::try_from(k - 1).ok().and_then(|k| k.checked_mul(width)).and_then(|k| k.checked_add(first)).filter(|at| at.checked_add(4).is_some())
+    };
+    let too_far = || format!("edge {ndx} of a list of {n}");
+    let base = field(2, 5, ndx).ok_or_else(too_far)?;
     let curve = t.i(list, base)?;
     let vertex = |t: &Tr, vl: i64, vi: i64| -> R<V3> {
         if t.de(vl)?.typ != 502 {
@@ -2049,7 +2064,7 @@ fn brep_edge(t: &mut Tr, sw: &mut Sewer, list: i64, ndx: i64, xf: &Xf) -> R<(usi
             return Err(format!("vertex {vi} of a list of {nv}"));
         }
         let x = xf.then(&t.own_xf(vl, 0)?);
-        Ok(x.point(t.pt(vl, 2 + 3 * (vi as usize - 1))?))
+        Ok(x.point(t.pt(vl, field(2, 3, vi).ok_or_else(|| format!("vertex {vi} of a list of {nv}"))?)?))
     };
     let a = vertex(t, t.i(list, base + 1)?, t.i(list, base + 2)?)?;
     let b = vertex(t, t.i(list, base + 3)?, t.i(list, base + 4)?)?;

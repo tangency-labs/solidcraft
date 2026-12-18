@@ -397,8 +397,8 @@ fn describe_returns_both_schemas() {
 
 #[test]
 fn inspect_schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<DocumentInspectParams>(), &["bodies", "measure", "sketch_counts", "timeline"]);
-    assert_keys(input_schema_for::<MeasureParams>(), &["bodies", "items", "mode", "names_only", "within"]);
+    assert_keys(input_schema_for::<DocumentInspectParams>(), &["bodies", "limit", "measure", "offset", "sketch_counts", "timeline"]);
+    assert_keys(input_schema_for::<MeasureParams>(), &["bodies", "count_only", "items", "limit", "mode", "names_only", "offset", "within"]);
     assert_keys(input_schema_for::<CommandsParams>(), &[]);
     assert_keys(input_schema_for::<MaterialListParams>(), &[]);
     assert_keys(input_schema_for::<MaterialAssignParams>(), &["bodies", "material"]);
@@ -1208,6 +1208,7 @@ fn classify_points_reads_material_and_outward_normals_without_editing() {
     assert_eq!(s.design_token(), revision);
 }
 
+#[cfg(feature = "solidcore")]
 /// The body's tolerance defines `on`; a face's trim excludes its hole, and an edge's
 /// two normals can be requested by selecting either adjacent face.
 #[test]
@@ -1237,6 +1238,7 @@ fn classify_points_honours_tolerance_trim_and_face_selection() {
     assert!(s.execute(id, &json!({"body":"Block", "points":[[2,2,10]], "face":[5,5,10]})).is_err());
 }
 
+#[cfg(feature = "solidcore")]
 /// A hollow rectangular tube (60x25x238 mm, 2.5 mm walls) with a batch containing points
 /// squarely on outer/inner planar faces, edges, vertices and within the `(tol, 2*tol)`
 /// B-rep classification band must classify every point cleanly when `face` is omitted,
@@ -1464,6 +1466,8 @@ fn measure_reply_names_an_unmeasured_body_and_is_unchanged_otherwise() {
     let reported = MeasuredBodies {
         body_count: 1,
         bodies: vec![body],
+        offset: None,
+        truncated: None,
         total: total(),
         unmeasured_bodies: vec![UnmeasuredBody { body: "Housing".into(), reason: "boom".into() }],
         warnings: vec!["1 of 1 bodies could not be measured".into()],
@@ -1471,11 +1475,74 @@ fn measure_reply_names_an_unmeasured_body_and_is_unchanged_otherwise() {
     let reply = serde_json::to_value(MeasureResult { measured: Measured::Bodies(reported), param_warnings: Vec::new() }).unwrap_or_default();
     assert_eq!(reply["unmeasured_bodies"], json!([{"body": "Housing", "reason": "boom"}]), "{reply}");
     assert_eq!(reply["total"]["open_bodies_skipped"], 0, "{reply}");
+    assert!(reply.get("offset").is_none() && reply.get("truncated").is_none(), "{reply}");
     let schema = output_schema_for::<MeasureResult>();
     assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
 
-    let plain = MeasuredBodies { body_count: 0, bodies: Vec::new(), total: total(), unmeasured_bodies: Vec::new(), warnings: Vec::new() };
+    let plain = MeasuredBodies {
+        body_count: 0,
+        bodies: Vec::new(),
+        offset: None,
+        truncated: None,
+        total: total(),
+        unmeasured_bodies: Vec::new(),
+        warnings: Vec::new(),
+    };
     let reply = serde_json::to_value(MeasureResult { measured: Measured::Bodies(plain), param_warnings: Vec::new() }).unwrap_or_default();
     assert!(reply.get("unmeasured_bodies").is_none() && reply.get("warnings").is_none(), "{reply}");
+    assert!(reply.get("offset").is_none() && reply.get("truncated").is_none(), "{reply}");
     assert!(conforms(schema.as_value(), schema.as_value(), &reply), "{reply}");
+}
+
+/// #31762: `inspect.measure` counts (`count_only`) and pages (`limit`/`offset`) bodies, and
+/// `document.inspect` pages bodies and timeline; without them the replies are as before.
+#[test]
+fn measure_and_document_inspect_count_and_page() {
+    let mut s = Session { param_check: ParamCheck::Warn, ..Session::default() };
+    for i in 0..12 {
+        let corner = json!([(i % 4) * 10, (i / 4) * 10, 0]);
+        run(
+            &mut s,
+            "solid.box",
+            json!({"length": 4, "width": 4, "height": 4, "corner": corner, "operation": "new", "body_name": format!("Part{i}")}),
+        );
+    }
+    let plain = run(&mut s, "inspect.measure", json!({}));
+    assert!(plain["body_count"] == 12 && plain.get("offset").is_none() && plain.get("truncated").is_none(), "{plain}");
+    assert_eq!(run(&mut s, "inspect.measure", json!({"count_only": true})), json!({"body_count": 12}));
+    let within = json!({"count_only": true, "within": {"min": [0, 0, 0], "max": [24, 14, 5]}});
+    assert_eq!(run(&mut s, "inspect.measure", within), json!({"body_count": 6}));
+
+    for names_only in [false, true] {
+        let m = run(&mut s, "inspect.measure", json!({"names_only": names_only, "limit": 5, "offset": 10}));
+        matches::<MeasureResult>("inspect.measure", &m, false);
+        let names: Vec<_> = m["bodies"].as_array().into_iter().flatten().map(|b| b["name"].clone()).collect();
+        assert_eq!(names, [json!("Part10"), json!("Part11")], "{m}");
+        assert!(m["body_count"] == 12 && m["offset"] == 10 && m["truncated"] == false, "{m}");
+    }
+
+    // A page of the timeline keeps each feature's rolled-back mark.
+    run(&mut s, "timeline.rollback", json!({"position": 8}));
+    let page = run(&mut s, "document.inspect", json!({"timeline": "summary", "bodies": "names", "limit": 3, "offset": 6}));
+    matches::<DocumentInspectResult>("document.inspect", &page, false);
+    assert_eq!(page["bodies"], json!(["Part6", "Part7"]), "{page}");
+    let rolled: Vec<_> = page["timeline"].as_array().into_iter().flatten().map(|f| f.get("rolled_back").is_some()).collect();
+    assert_eq!(rolled, [false, false, true], "{page}");
+    for (key, want) in [("bodies_total", json!(8)), ("bodies_truncated", json!(false)), ("timeline_total", json!(12))] {
+        assert_eq!(page[key], want, "{key}: {page}");
+    }
+    assert!(page["timeline_truncated"] == true && page["truncated"] == true && page["offset"] == 6, "{page}");
+    let plain = run(&mut s, "document.inspect", json!({"measure": false}));
+    for key in ["bodies_total", "bodies_truncated", "timeline_total", "timeline_truncated", "offset", "truncated"] {
+        assert!(plain.get(key).is_none(), "{key}: {plain}");
+    }
+
+    let item = json!([{"type": "face", "body": "Part0", "index": 0}]);
+    assert_strict_keeps_todays_errors(&[
+        ("inspect.measure", json!({"limit": 0})),
+        ("inspect.measure", json!({"offset": -1})),
+        ("inspect.measure", json!({"items": item, "count_only": true})),
+        ("document.inspect", json!({"limit": 0})),
+        ("document.inspect", json!({"offset": 1.5})),
+    ]);
 }

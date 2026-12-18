@@ -352,6 +352,7 @@ fn a_sweep_round_a_closed_body_edge_path_starts_where_the_profile_is() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// tangency-labs/solidcore#3450: a closed edge path begun at a profile that stands where two of
 /// the edge's exact pieces meet is begun at that joint, not a hair beside it. An extruded circle's
 /// rim (r60 at z30) is four quarter turns from (60, 0); a 12 x 24 rectangle on its rim at 90°,
@@ -501,7 +502,11 @@ fn a_circle_wider_than_a_rims_tightest_bend_cuts_round_it() {
         let mut s = holed_block(radius);
         assert!((measure(&s, "Block").volume - whole).abs() < 1e-6 * whole);
         rim_sweep(&mut s, "cut").unwrap_or_else(|e| panic!("radius {radius}: {e}"));
-        assert_eq!(solidcraft_kernel::failing_check(&s.world_state().unwrap().body("Block").unwrap().body).unwrap(), None, "radius {radius}");
+        assert_eq!(
+            solidcraft_kernel::failing_check(&s.world_state().unwrap().body("Block").unwrap().body).unwrap(),
+            solidcraft_kernel::Checked::Passed,
+            "radius {radius}"
+        );
         whole - measure(&s, "Block").volume
     };
     let inside = removed(2.0);

@@ -98,8 +98,9 @@ impl Draft {
     }
 }
 
-/// A typed length in millimetres ("9" or "9 mm"): a finite number only.
-fn millimetres(text: &str) -> Result<f64, String> {
+/// A typed length in millimetres ("9" or "9 mm"): a finite number only. The revision tag's card
+/// reads its size with it too.
+pub(super) fn millimetres(text: &str) -> Result<f64, String> {
     let text = text.trim();
     let number = text.strip_suffix("mm").unwrap_or(text).trim();
     number.parse::<f64>().ok().filter(|value| value.is_finite()).ok_or_else(|| tr!("ui.drawing_parts_list.number").to_owned())

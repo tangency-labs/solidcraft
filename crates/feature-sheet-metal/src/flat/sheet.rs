@@ -68,10 +68,24 @@ impl Lap {
 }
 
 impl Bend {
-    /// The flat width of the bend zone: the length of its neutral arc, `θ (R + K T)`.
+    /// The K-factor the bend unfolds by: its own, else the sheet's `k_factor`.
+    #[must_use]
+    pub fn k(&self, k_factor: f64) -> f64 {
+        self.k_factor.unwrap_or(k_factor)
+    }
+
+    /// The radius of the bend's neutral arc, `R + K T`, `K` the bend's own K-factor or else the
+    /// sheet's `k_factor`.
+    #[must_use]
+    pub fn neutral(&self, thickness: f64, k_factor: f64) -> f64 {
+        self.radius + self.k(k_factor) * thickness
+    }
+
+    /// The flat width of the bend zone: the length of its neutral arc, `θ (R + K T)`, `K` the
+    /// bend's own K-factor or else the sheet's `k_factor`.
     #[must_use]
     pub fn allowance(&self, thickness: f64, k_factor: f64) -> f64 {
-        self.angle * (self.radius + k_factor * thickness)
+        self.angle * self.neutral(thickness, k_factor)
     }
 
     /// How far each anchor lies from its panel's tangent line, toward the other panel: 0 at a

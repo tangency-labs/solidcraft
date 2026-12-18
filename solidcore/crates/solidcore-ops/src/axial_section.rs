@@ -383,3 +383,84 @@ pub fn common_axis(faces: &[(Option<Revolved>, Vec<[f64; 3]>)], tol: f64) -> Com
         KCommonAxis::NotAbout { surface } => CommonAxis::NotAbout { face: surface },
     }
 }
+
+/// The axis a body is a whole solid of revolution about, as a point on it and its unit
+/// direction: the [`common_axis`] of all of its `faces`, when they close (`closed`: no edge
+/// bounds a face on one side only). Every face then lies on a surface turned about that axis or
+/// on a plane square to it, and two such surfaces meet only in circles about it, so a closed
+/// shell of them is whole about it: turning the body about that axis leaves the space it fills
+/// as it was. `None` for a body turned only part of the way round (a half cylinder: the cut's
+/// face is no surface about the axis), for an open sheet (it can stop short of a whole turn), and
+/// for a body none of whose faces gives an axis.
+#[must_use]
+pub fn whole_revolution(
+    faces: &[(Option<Revolved>, Vec<[f64; 3]>)],
+    closed: bool,
+    tol: f64,
+) -> Option<([f64; 3], [f64; 3])> {
+    if !closed || faces.is_empty() {
+        return None;
+    }
+    match common_axis(faces, tol) {
+        CommonAxis::About { origin, axis, .. } => Some((origin, axis)),
+        CommonAxis::Undetermined | CommonAxis::NotAbout { .. } | CommonAxis::Unproved { .. } => {
+            None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{whole_revolution, Revolved};
+
+    /// The corners of the box 40 x 40 x 20 round a cylinder of radius 20 about Z.
+    fn corners() -> Vec<[f64; 3]> {
+        let mut out = Vec::new();
+        for x in [-20.0, 20.0] {
+            for y in [-20.0, 20.0] {
+                for z in [0.0, 20.0] {
+                    out.push([x, y, z]);
+                }
+            }
+        }
+        out
+    }
+
+    fn plane(point: [f64; 3], normal: [f64; 3]) -> Revolved {
+        Revolved::Plane { point, normal }
+    }
+
+    /// A whole cylinder is whole about its axis; a half one (its cut a plane through the axis),
+    /// an open tube, one with a spline face and planes alone are not.
+    #[test]
+    fn only_a_closed_body_turned_all_round_is_whole() {
+        let ends = vec![
+            (Some(plane([0.0, 0.0, 0.0], [0.0, 0.0, -1.0])), corners()),
+            (Some(plane([0.0, 0.0, 20.0], [0.0, 0.0, 1.0])), corners()),
+        ];
+        let side = Revolved::Cylinder {
+            origin: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            radius: 20.0,
+        };
+        let mut whole = vec![(Some(side), corners())];
+        whole.extend(ends.iter().cloned());
+        let found = whole_revolution(&whole, true, 1e-6);
+        assert!(
+            found.is_some_and(|(on, axis)| on[0].abs() < 1e-12
+                && on[1].abs() < 1e-12
+                && (axis[2].abs() - 1.0).abs() < 1e-12),
+            "{found:?}"
+        );
+        assert_eq!(whole_revolution(&whole, false, 1e-6), None, "an open tube");
+
+        let mut half = whole.clone();
+        half.push((Some(plane([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])), corners()));
+        assert_eq!(whole_revolution(&half, true, 1e-6), None, "a half cylinder");
+
+        let mut spline = whole.clone();
+        spline.push((None, corners()));
+        assert_eq!(whole_revolution(&spline, true, 1e-6), None, "a spline face");
+        assert_eq!(whole_revolution(&ends, true, 1e-6), None, "planes only");
+    }
+}
