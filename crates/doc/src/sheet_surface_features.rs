@@ -488,6 +488,16 @@ fn notches_across(outline: &Loop2, origins: RegionOrigins, n: Vec2, s0: f64, ba:
     Some((Loop2 { segs: closed }, origins, notches))
 }
 
+/// The area of a sheet's flat: its pieces joined as the flat pattern joins them.
+fn sheet_flat_area(sheet: &SurfaceSheet) -> Option<f64> {
+    let dev = sheet.develop().ok()?;
+    let mut work = crate::sheet::FlatWork::new();
+    let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut work).ok()?;
+    let joined = crate::sheet_surface::join_pieces(&pieces.geometry, &mut work).ok()?;
+    let of = |l: &Loop2| crate::kernel::affine::loop_signed_area(l).map_or(0.0, |s| s.value.abs());
+    Some(joined.iter().map(|r| of(&r.outer) - r.holes.iter().map(of).sum::<f64>()).sum())
+}
+
 impl SurfaceSheet {
     /// Resolves a central edge name against this body's build provenance.
     pub fn bend_joint_for_edge_name(&self, source: &SheetEdgeName, body: &crate::ModelBody) -> Result<usize> {
@@ -3148,6 +3158,7 @@ impl SurfaceSheet {
             return None;
         }
         let mut copy = self.copied(&self.body, m)?;
+        let copy_area = sheet_flat_area(&copy);
         // The copy's flat plane must be this sheet's, facing its way, to the tolerance the flat's
         // places are held to (see `flat_anchors`): a copy further off would not anchor in the
         // doubled sheet's flat, and would be laid out beside it with a gap.
@@ -3286,9 +3297,9 @@ impl SurfaceSheet {
         // The halves' panels are not jointed to each other, so `refuse_overlaps` does not hold
         // them apart: the flat joins the sheet's pieces with a union, and material the copy lays
         // over the sheet's own would have the shared area counted once, leaving the blank short
-        // of what one half needs. Refused then, as a mirror the flat has no room for.
+        // of what the two halves need. Refused then, as a mirror the flat has no room for.
         out.mirror_join = None;
-        if out.copy_overlaps_in_flat(self) {
+        if out.copy_overlaps_in_flat(self, copy_area) {
             return None;
         }
         Some((out, copy_parts))
@@ -3297,21 +3308,15 @@ impl SurfaceSheet {
     /// Whether the copy's flat lies over the sheet's own (see [`Self::doubled`]): the flat joins
     /// the sheet's pieces with a union, and the two halves are not jointed to each other, so
     /// material the copy lays over the sheet's own would have the shared area counted once,
-    /// leaving the blank short of what one half needs. The doubled sheet's flat covers the sheet's
-    /// own twice when the copy lies clear of it; less than that where the two overlap. (Panels
-    /// that meet along an edge share no area, and the sheet's own overlaps are in both flats.)
-    fn copy_overlaps_in_flat(&self, before: &SurfaceSheet) -> bool {
-        /// The area of a sheet's flat: its pieces joined as the flat pattern joins them.
-        fn flat_area(sheet: &SurfaceSheet) -> Option<f64> {
-            let dev = sheet.develop().ok()?;
-            let mut work = crate::sheet::FlatWork::new();
-            let pieces = crate::sheet_surface::pieces(&dev, &[], &[], &mut work).ok()?;
-            let joined = crate::sheet_surface::join_pieces(&pieces.geometry, &mut work).ok()?;
-            let of = |l: &Loop2| crate::kernel::affine::loop_signed_area(l).map_or(0.0, |s| s.value.abs());
-            Some(joined.iter().map(|r| of(&r.outer) - r.holes.iter().map(of).sum::<f64>()).sum())
-        }
-        let (Some(one), Some(both)) = (flat_area(before), flat_area(self)) else { return false };
-        both < 2.0 * one - 1e-6 * (2.0 * one).max(1.0)
+    /// leaving the blank short of what the two halves need. The doubled sheet's flat covers the
+    /// two flats together when the copy lies clear of the sheet; less than that where the two
+    /// overlap. (Panels that meet along an edge share no area, and the sheet's own overlaps are
+    /// in both flats.)
+    fn copy_overlaps_in_flat(&self, before: &SurfaceSheet, copy_area: Option<f64>) -> bool {
+        let (Some(one), Some(copy), Some(both)) = (sheet_flat_area(before), copy_area, sheet_flat_area(self)) else {
+            return false;
+        };
+        both < one + copy - 1e-6 * (one + copy).max(1.0)
     }
 
     /// Every chart and the flat turned over (u → −u), with the parts as the turned sheet's own
