@@ -2259,8 +2259,17 @@ pub fn loft_sheet_square_ends(
 pub use solidcraft_kernel_api::op_values::SpaceLoftSection;
 
 /// [`loft_sheet_with_rails`] for sections that include 3D sketch curves (or mixed planar and 3D
-/// sketch sections), all open, following 1…16 guide rails (`fit` saying how they reshape the
-/// sections between). Closed sections are refused.
+/// sketch sections), all open, following up to 16 guide rails (`fit` saying how they reshape the
+/// sections between). Without rails the skin runs through the sections' own curves, exactly, as
+/// the plain [`loft_sheet`] does through planar ones (#32055). Closed sections are refused.
+///
+/// # Errors
+/// [`KernelError::TooLarge`] for a section of more than 4096 pieces, or more curves in all the
+/// sections and stations than the skin takes (`solidcore_ops::sweep::MAX_CURVES`);
+/// [`KernelError::DegenerateStrip`] for two curves of next sections on one straight line (a strip
+/// with no area), without rails; invalid input
+/// for fewer than 2 or more than 50 sections or an empty one; a closed section is not supported
+/// yet ([`KernelError::Failed`]).
 pub fn loft_sheet_space_with_rails(sections: &[SpaceLoftSection], rails: &[Vec<Vec3>], fit: crate::RailFit) -> Result<Body> {
     lofted_sheet_space(sections, None, rails, fit, true)
 }
@@ -2473,10 +2482,19 @@ fn lofted_sheet_space(
     let lofted = crate::loft_rails::railed(&matched, false, rails, fit)?;
     let curves: usize = lofted.iter().map(Vec::len).sum();
     if curves > solidcore_ops::sweep::MAX_CURVES {
-        return Err(invalid(format!(
+        return Err(KernelError::TooLarge(format!(
             "a surface loft takes at most {} curves in all its sections and stations, this one has {curves}",
             solidcore_ops::sweep::MAX_CURVES
         )));
+    }
+    // A strip whose two curves lie on one line (a section moved along its own straight piece) has
+    // no area: refused by its kind before skinning, which would fail on it without saying why.
+    // Without rails the rows are the sections; with them (stations between) the skin's own
+    // refusal stands, as it always did. The skin leaving such a strip out is #32998.
+    if rails.is_empty()
+        && let Some((section, curve, column)) = imp::strip_without_area(&lofted)?
+    {
+        return Err(KernelError::DegenerateStrip { section, curve, column });
     }
     let (r, sources) = imp::lofted(&lofted, [Default::default(); 2], false)?;
     let h = match sources {
@@ -2806,6 +2824,15 @@ fn loft_runs(sections: &[(Vec<solidcraft_geom::bspline::CurveN<4>>, Vec<bool>)],
     solidcore_ops::sweep::loft_runs(&given, false, tangent).map_err(|e| failed(format!("surface loft: the sections' curves: {e}")))
 }
 
+/// The most pieces one section of [`lofted_sheet_space`] takes.
+const MAX_SPACE_SECTION_PIECES: usize = 4096;
+
+/// The size refusal of a section of `n` pieces, past [`MAX_SPACE_SECTION_PIECES`]: a size the
+/// exact loft does not take, which a caller may build another way.
+fn too_many_pieces(n: usize) -> KernelError {
+    KernelError::TooLarge(format!("a loft section takes at most {MAX_SPACE_SECTION_PIECES} pieces, this one has {n}"))
+}
+
 /// Open planar or 3D sketch sections converted to exact homogeneous NURBS curves, each turned so
 /// it runs the way the one before it does, as runs ([`open_sections`]): with `joins`, a planar
 /// section's pieces joined where `joins` says they come from one sketch curve, a 3D section's
@@ -2825,8 +2852,11 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
                 if !crate::build::frame_ok(plane) {
                     return Err(invalid("a loft section's frame is not finite and orthonormal"));
                 }
-                if segs.is_empty() || segs.len() > 4096 {
-                    return Err(invalid("a loft section has no curves, or too many"));
+                if segs.is_empty() {
+                    return Err(invalid("a loft section has no curves"));
+                }
+                if segs.len() > MAX_SPACE_SECTION_PIECES {
+                    return Err(too_many_pieces(segs.len()));
                 }
                 crate::checks::chains(std::slice::from_ref(segs), "loft")?;
                 if loft_section_closed(segs) {
@@ -2844,11 +2874,11 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
             }
             SpaceLoftSection::Space(path) => {
                 let segs = crate::point_path::path_segs_by_piece(path)?;
-                if segs.is_empty() || segs.len() > 4096 {
-                    return Err(invalid("a loft section has no curves, or too many"));
+                if segs.len() > MAX_SPACE_SECTION_PIECES {
+                    return Err(too_many_pieces(segs.len()));
                 }
                 let (Some(first), Some(last)) = (segs.first(), segs.last()) else {
-                    return Err(invalid("a loft section has no curves, or too many"));
+                    return Err(invalid("a loft section has no curves"));
                 };
                 if first.0.start().dist(last.0.end()) <= 1e-6 {
                     return Err(KernelError::Failed("not supported yet: a closed section in a loft through 3D sketch curves".into()));
@@ -2870,14 +2900,12 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
     if !raw.iter().any(|s| s.joined.contains(&true)) {
         let most = raw.iter().map(|s| s.items.len()).max().unwrap_or(0);
         for sec in &mut raw {
+            // Each piece's length, measured once and kept beside it as the pieces are halved: the
+            // longest found again at each halving without measuring every piece again.
+            let mut lengths: Vec<f64> =
+                if sec.items.len() < most { sec.items.iter().map(|it| crate::loft_rails::curve_length(&it.0)).collect() } else { Vec::new() };
             while sec.items.len() < most {
-                let Some(i) = sec
-                    .items
-                    .iter()
-                    .enumerate()
-                    .max_by(|a, b| crate::loft_rails::curve_length(&a.1.0).total_cmp(&crate::loft_rails::curve_length(&b.1.0)))
-                    .map(|(i, _)| i)
-                else {
+                let Some(i) = lengths.iter().enumerate().max_by(|a, b| a.1.total_cmp(b.1)).map(|(i, _)| i) else {
                     break;
                 };
                 let Some((c, seg_opt, k)) = sec.items.get(i).cloned() else { break };
@@ -2893,7 +2921,11 @@ fn open_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool>]
                         [(ca, None, k), (cb, None, k)]
                     }
                 };
+                let halves = pair.each_ref().map(|it| crate::loft_rails::curve_length(&it.0));
                 sec.items.splice(i..=i, pair);
+                lengths.splice(i..=i, halves);
+            }
+            if !lengths.is_empty() {
                 sec.joined = vec![false; sec.items.len()];
             }
         }
@@ -3400,6 +3432,15 @@ mod imp {
             .collect();
         let degree = u32::try_from(sections.len().saturating_sub(1).clamp(1, 3)).unwrap_or(3);
         (curves, degree)
+    }
+
+    /// The first strip of the sheet [`lofted`] skins through its rows `sections` that has no area,
+    /// as (row, curve, whether the skin's degree is above 1, so the whole column is on the line)
+    /// (`solidcore_ops::sweep::loft_strip_without_area`, at the model's zone tolerance).
+    pub(super) fn strip_without_area(sections: &[Vec<solidcraft_geom::bspline::CurveN<4>>]) -> Result<Option<(usize, usize, bool)>> {
+        let (curves, degree) = sheet_skin(sections);
+        let tol = solidcore_ops::sweep::zone_tolerance().map_err(|e| failed(format!("surface loft: {e}")))?;
+        Ok(solidcore_ops::sweep::loft_strip_without_area(&curves, degree, tol).map(|(section, curve)| (section, curve, degree > 1)))
     }
 
     /// What the sheet [`lofted`] skins through its rows `sections` does where it leaves its first
