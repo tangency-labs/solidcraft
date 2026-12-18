@@ -1198,7 +1198,7 @@ fn resolve_uncached(
                 // A solid's face: SMLib's projection of the sketch curve itself.
                 Some(target) => {
                     let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
-                    (wires, exact) = projected_wires(target, q, ss, &segs, along, size)?;
+                    (wires, exact) = projected_wires(target, f, q, ss, &segs, along, size)?;
                 }
                 // A mesh body has only its triangles: the curve projected onto them.
                 None => {
@@ -1524,11 +1524,12 @@ fn edge_section(body: &crate::ModelBody, e: usize, plane: &Plane) -> Result<Edge
 }
 
 /// The sketch segments `segs` of `ss` projected along `normal`, a sketch normal (turned toward
-/// the face) onto the face of `target` at `at`: SMLib's projection, the side of the face the
+/// the face) onto the face of `target` at `at` (face `face` of its mesh): SMLib's projection, the side of the face the
 /// projection meets first ([`first_hits`]), the pieces that meet end to end joined into one wire
 /// each, every wire its points (for display) and its exact curves.
 fn projected_wires(
     target: &crate::ModelBody,
+    face: u32,
     at: Vec3,
     ss: &crate::eval::SolvedSketch,
     segs: &[Seg2],
@@ -1543,19 +1544,28 @@ fn projected_wires(
     // of the body's size, as an intersection curve's pieces are.
     let tolerance = 1e-9 * size.max(1.0);
     let curves = curves.into_iter().map(|(c, interval)| (crate::project3d::without_smooth_joints(&c, tolerance), interval)).collect();
-    joined_wires(first_hits(target, curves, toward)?, size * 1e-6)
+    joined_wires(first_hits(target, face, curves, toward, &ss.plane)?, size * 1e-6)
 }
 
 /// Of the curves a parallel projection along `toward` made on a face of `target`, the ones the
 /// projection meets first: SMLib gives every curve where the projecting lines cross the face
-/// (both sides of a sphere), and a projection onto a surface is where they first hit it. A curve
-/// is kept when the first hit along the line through its middle, on the body's mesh, is the
-/// curve itself (within the mesh's chord tolerance, a few times over), not a point of the body
-/// in front of it.
+/// (both sides of a sphere), and a projection onto a surface is where they first hit it, going
+/// on from the projected curve. The line through a curve's middle starts where it crosses
+/// `source`, the plane of the sketch the projected curve is drawn in. A curve is kept when it
+/// lies ahead of that start and the first hit from there, on the body's mesh, is the curve
+/// itself (within the mesh's chord tolerance, a few times over), not a point of the body
+/// between. A source on the body or inside it (a sketch on a pocket's floor, projected onto a
+/// face beyond it) is not hidden by the body behind it. A face of the mesh other than `face` (the
+/// picked one) met at the source is the face the source lies on, and the line goes on through it;
+/// the picked face met there is the projection's first hit, so a source just outside a wall keeps
+/// only that wall's curve. A line that runs in the source's plane has no start there: it is
+/// followed from outside the body, as when the source is out of reach.
 fn first_hits(
     target: &crate::ModelBody,
+    face: u32,
     curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>,
     toward: Vec3,
+    source: &Plane,
 ) -> Result<Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>> {
     let Some(dir) = toward.normalized() else { return Ok(curves) };
     let mesh = target.mesh();
@@ -1565,8 +1575,28 @@ fn first_hits(
     for (curve, interval) in curves {
         let eval = solidcraft_kernel::record_eval().curve(&curve).map_err(|e| DocError::Invalid(format!("projected curve: {e}")))?;
         let mid = eval.point(0.5 * (interval[0] + interval[1])).ok_or_else(|| DocError::Invalid("projected curve: no middle point".into()))?;
-        let origin = mid - dir * reach;
-        let front = mesh.raycast(origin, dir).is_some_and(|(t, _)| t < reach - slack);
+        // How far the curve lies past the source along the projection; from outside the body when
+        // the line runs in the source's plane or the source is out of the body's reach.
+        let distance = match solidcraft_kernel::points::line_plane_point(source, mid, dir) {
+            Some(start) => {
+                let apart = solidcraft_kernel::points::point_distance(start.into(), mid.into())
+                    .map_err(|e| DocError::Invalid(format!("projected curve: {e}")))?
+                    .value;
+                // A curve behind the source, on the other side from the picked face, is not
+                // where the projection goes.
+                if apart > slack && !solidcraft_kernel::points::same_direction((mid - start).into(), dir.into()) {
+                    continue;
+                }
+                apart.min(reach)
+            }
+            None => reach,
+        };
+        // The line is followed from just before the source, or from just past it when the source
+        // lies on another face than the picked one; `back` is how far before the source it starts.
+        let start = mid - dir * distance;
+        let on_other_face = nearest_face(&mesh, start).is_some_and(|(f, _, d)| d < slack && f != face);
+        let back = if on_other_face { -slack } else { slack };
+        let front = mesh.raycast(start - dir * back, dir).is_some_and(|(t, _)| t < distance + back - slack);
         if !front {
             kept.push((curve, interval));
         }
@@ -7024,6 +7054,7 @@ mod projection_cache_tests {
                 extent: serde_json::from_value(serde_json::json!({"distance": "20"})).unwrap(),
                 operation: crate::Operation::NewBody,
                 targets: vec![],
+                target_features: vec![],
             },
             Some("Arch"),
         )
