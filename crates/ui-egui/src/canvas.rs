@@ -668,6 +668,34 @@ pub(crate) fn chamfer_face_dirs(app: &SolveApp, d: &Dialog, at: Vec3) -> Option<
     Some(if (n2.dot(up) > n1.dot(up)) != flip { (t2, t1) } else { (t1, t2) })
 }
 
+/// Pair each dialog adapter's reservation before navigation with its input
+/// pass afterwards. Both follow the same priority order. Do not prefilter
+/// routing by hit: an adapter may have a capture or stale state to clear.
+struct DialogHandles {
+    hit: fn(&SolveApp, egui::Id, Pos2, solidcraft_ui_intent::PointerPrecision) -> bool,
+    route: fn(&mut SolveApp, &egui::Ui, &egui::Response, &Proj, crate::viewport_manipulation::input::Navigation, bool) -> bool,
+}
+
+const DIALOG_HANDLES: &[DialogHandles] = &[
+    DialogHandles { hit: extrude::hit, route: extrude::route },
+    DialogHandles { hit: crate::joint_handles::offsets::hit, route: crate::joint_handles::offsets::route },
+];
+
+pub(crate) fn handles_hit(app: &SolveApp, ui: &egui::Ui, view: egui::Id, point: Pos2) -> bool {
+    let precision = crate::viewport_manipulation::input::press_precision(app, ui, point);
+    DIALOG_HANDLES.iter().any(|adapter| (adapter.hit)(app, view, point, precision))
+}
+
+pub(crate) fn route_handles(
+    app: &mut SolveApp,
+    ui: &egui::Ui,
+    surface: &egui::Response,
+    proj: &Proj,
+    input: &crate::navigation::CameraInput,
+) -> bool {
+    DIALOG_HANDLES.iter().any(|adapter| (adapter.route)(app, ui, surface, proj, input.into(), input.primary_pressed))
+}
+
 /// Whether a dynamically registered canvas handle owns this point before navigation.
 pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
     // The triad only registers an egui hit widget after a handle is under the pointer.
@@ -694,7 +722,8 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || app
             .dialog
             .as_ref()
-            .and_then(|d| move_rotation(app, d, proj))
+            .and_then(|d| crate::move_session::presentation(app, d))
+            .and_then(|view| move_rotation(&view, proj))
             .and_then(|r| proj.to_screen(r.point(r.angle)))
             .is_some_and(|end| egui::Rect::from_center_size(end, vec2(20.0, 20.0)).contains(p))
         || crate::place_gizmo::contains_pointer(app, p)
@@ -736,26 +765,27 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     extrude::paint(app, ui, painter, proj);
     let move_id = egui::Id::unique("sc_move_triad");
     let reset = |ctx: &egui::Context| {
-        for id in [move_id, egui::Id::unique(("sc_rotator", "move_rotate")), egui::Id::unique(("sc_rotator", "rotate_member"))] {
-            crate::gizmo::cancel(ctx, id);
+        crate::gizmo::cancel(ctx, move_id);
+        for name in crate::move_session::DIAL_NAMES {
+            crate::gizmo::cancel(ctx, egui::Id::unique(("sc_rotator", name)));
         }
     };
     if !crate::move_session::prepare(app) {
         reset(ui.ctx());
     }
-    let ((dragged, released), rotation) =
-        if crate::move_session::owns_view(app) && app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. } | Kind::RotateMember(_))) {
-            let before = crate::move_session::progress(app);
-            let feedback = (draw_move_triad(app, ui, painter, proj, move_id), draw_move_rotation(app, ui, painter, proj));
-            // A vanished support or an unprojectable dial cannot send Up.
-            if before.is_some() && before == crate::move_session::progress(app) {
-                reset(ui.ctx());
-                crate::move_session::cancel(app);
-            }
-            feedback
-        } else {
-            ((false, false), None)
-        };
+    let move_view = app.dialog.as_ref().and_then(|d| crate::move_session::presentation(app, d));
+    let ((dragged, released), rotation) = if let Some(view) = move_view.as_ref().filter(|_| crate::move_session::owns_view(app)) {
+        let before = crate::move_session::progress(app);
+        let feedback = (draw_move_triad(app, ui, painter, proj, move_id), draw_move_rotation(app, ui, painter, proj, view));
+        // A vanished support or an unprojectable dial cannot send Up.
+        if before.is_some() && before == crate::move_session::progress(app) {
+            reset(ui.ctx());
+            crate::move_session::cancel(app);
+        }
+        feedback
+    } else {
+        ((false, false), None)
+    };
     let Some(mut d) = app.dialog.take() else {
         crate::gizmo::cancel(ui.ctx(), sketch_move_id);
         return;
@@ -800,7 +830,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     // sits beside it and reads the move's main value, so a drag shows its number and typing
     // one sets it. The triad is the manipulator here, so the box comes without the drag arrow
     // every other dialog's value gets (`dir` is None below).
-    if matches!(d.kind, Kind::Move { .. }) {
+    if let Some(view) = move_view {
+        if !view.value_box {
+            app.dialog = Some(d);
+            return;
+        }
         // Read the triad again after the drag, so the box follows it in the same frame. Move
         // types with no triad put the box on the picked bodies, or beside Rotate's handle
         // once an axis is selected.
@@ -831,11 +865,6 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             let box_at = rotation.map_or(bs + off, |(end, _)| end + vec2(16.0, -12.0));
             value_box_with(ui, label, value, box_at, focus || handled, true, place);
         }
-        app.dialog = Some(d);
-        return;
-    }
-    // Rotate Member: the dial round the member's line sets its Angle.
-    if matches!(d.kind, Kind::RotateMember(_)) {
         app.dialog = Some(d);
         return;
     }
@@ -1011,6 +1040,7 @@ fn move_box_tab(ui: &mut egui::Ui, d: &mut Dialog) {
 }
 
 struct MoveRotation {
+    name: &'static str,
     centre: Vec3,
     axis: Vec3,
     radius: f64,
@@ -1025,19 +1055,9 @@ impl MoveRotation {
     }
 }
 
-/// Move's turn about its picked axis, or Rotate Member's about the member's line.
-fn move_rotation(app: &SolveApp, d: &Dialog, proj: &Proj) -> Option<MoveRotation> {
-    let (angle, (centre, axis)) = match &d.kind {
-        Kind::Move { angle, .. } => (angle, crate::dialogs_move::rotation_axis(app, d)?),
-        Kind::RotateMember(c) => (&c.angle, crate::dialogs_rotate_member::dial(app, &d.inputs)?),
-        _ => return None,
-    };
-    // Match the dial's repair grip without changing the incomplete expression.
-    let angle = crate::length_input::eval_or_zero(&app.session.doc, angle, ValueKind::Angle).unwrap_or(0.);
-    if !angle.is_finite() {
-        return None;
-    }
-    Some(MoveRotation { centre, axis, radius: crate::gizmo::ring_radius(proj, centre)?, angle })
+fn move_rotation(view: &crate::move_session::Presentation, proj: &Proj) -> Option<MoveRotation> {
+    let &crate::move_session::Dial { name, centre, axis, angle } = view.dial.as_ref()?;
+    Some(MoveRotation { name, centre, axis, radius: crate::gizmo::ring_radius(proj, centre)?, angle })
 }
 
 /// Let the generic gizmo arbitrate capture. The dialog owns the fields and
@@ -1069,19 +1089,20 @@ fn draw_move_triad(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, p
 
 /// Both dials use the same signed turn resolver. The picked line defines
 /// the axis. Member roll has no implied world-axis colour or world pivot.
-fn draw_move_rotation(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj) -> Option<(Pos2, bool)> {
+fn draw_move_rotation(
+    app: &mut SolveApp,
+    ui: &mut egui::Ui,
+    painter: &egui::Painter,
+    proj: &Proj,
+    view: &crate::move_session::Presentation,
+) -> Option<(Pos2, bool)> {
     use crate::{gizmo, move_session};
     let d = app.dialog.as_ref()?;
-    let r = move_rotation(app, d, proj)?;
-    let name = match &d.kind {
-        Kind::Move { .. } => "move_rotate",
-        Kind::RotateMember(_) => "rotate_member",
-        _ => return None,
-    };
+    let r = move_rotation(view, proj)?;
     let points: Vec<_> = (0..=64).filter_map(|i| proj.to_screen(r.point(i as f64 / 64.0 * std::f64::consts::TAU))).collect();
     painter.add(egui::Shape::line(points, Stroke::new(1.8, Tokens::get().manipulator)));
     let end = proj.to_screen(r.point(r.angle))?;
-    let response = rotation_grip(ui, painter, end, name);
+    let response = rotation_grip(ui, painter, end, r.name);
     let dial = gizmo::Dial { centre: r.centre, axis: r.axis, radius: r.radius, epoch: d.opened };
     let sample = dial.sample(proj, &response, &app.pointers, || move_session::dial_controls(app, d, r.centre, r.axis));
     if gizmo::take_cancel(ui.ctx(), response.id) {
@@ -1366,7 +1387,6 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     let signed = match &d.kind {
         Kind::Extrude { .. }
         | Kind::Surface(crate::dialogs_surface::Surf::Extrude { .. })
-        | Kind::Move { .. }
         | Kind::Section { .. }
         | Kind::OffsetPlane { .. }
         | Kind::OffsetFaces { .. } => true,

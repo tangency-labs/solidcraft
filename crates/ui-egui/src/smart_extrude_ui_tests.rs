@@ -461,3 +461,40 @@ fn direct_pull_waits_for_real_input_after_blocked_release() {
     assert!(!crate::drag_extrude::started(&h.app));
     assert!(crate::extrude_session::can_apply(&h.app, h.app.dialog.as_ref().unwrap()));
 }
+
+/// The face pick and Press Pull use the desktop harness. Simulated input
+/// starts at the same zero-distance datum as the accepted direct pull.
+#[test]
+fn simulated_pilot_direct_pull_starts_at_zero_and_preserves_cancel() {
+    use crate::extrude_fields as fields;
+    use crate::extrude_session as edit;
+    use crate::test_support::replay;
+    use solidcraft_manipulation::SpanMap;
+    use solidcraft_ui_intent::manipulation::Candidate;
+
+    let mut h = box_with_top_extrude(true);
+    let history = h.app.session.undo.len();
+    let before = volume(&h);
+    let commands = replay::scalar(
+        &mut h.app,
+        fields::Slot::Distance.operation().unwrap(),
+        Candidate::Span(18.),
+        |app| {
+            let datum = fields::datum([10., 10., 10.]).unwrap();
+            let canvas = fields::direct(edit::revision(app), datum, [0., 0., 1.]).unwrap();
+            let instance = edit::open(app, &canvas).unwrap();
+            replay::Session { canvas, instance, sink: edit::sink(app), map: SpanMap::new(1., 0.).unwrap() }
+        },
+        |app| edit::flush(app, None),
+        edit::can_apply,
+    );
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(fields::Slot::Distance.value(d, &h.app).unwrap(), 18.);
+    assert_eq!(crate::dialogs::apply_commands(&h.app, d).unwrap(), commands);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.undo.len(), history + 1);
+    assert!((volume(&h) - before - 20. * 20. * 18.).abs() < 1e-6);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!((volume(&h) - before).abs() < 1e-6);
+}

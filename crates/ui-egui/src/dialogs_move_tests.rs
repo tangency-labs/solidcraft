@@ -4821,3 +4821,375 @@ fn shared_move_rotations_repair_incomplete_angles_only_after_motion() {
     let Kind::Move { angle, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
     assert_eq!(angle, "90 deg");
 }
+
+mod exact_move_pairs {
+    use super::*;
+    use crate::{dialogs_move::exact_pair as pair, gizmo::Handle, move_session, test_support::replay};
+    use cad_geom::{affine, vector};
+    use solidcraft_manipulation::coverage::{self, Reason, Route};
+    use solidcraft_manipulation::{Resolver, Sample, Snap};
+    use solidcraft_ui_intent::manipulation::{Candidate, Motion, VERSION};
+    use solidcraft_ui_intent::{
+        Act, HostInstance, InputSource, Intent, IntentQueue, NodeKind, Phase, Rejection, ValueData, manipulation::ManipulationSet,
+    };
+    const OWNER: HostInstance = HostInstance(21);
+    const OTHER: HostInstance = HostInstance(22);
+
+    fn actions(app: &mut SolveApp, handle: Handle, values: [f64; 2]) -> [Intent; 4] {
+        let description = pair::describe(app, handle, Some([Vec3::X, Vec3::Y])).unwrap();
+        let node = &description.canvas;
+        let NodeKind::Canvas { data, fallback, .. } = &node.kind else { panic!() };
+        let set = ManipulationSet::decode_canvas(&node.id, data, fallback).unwrap();
+        for source in [InputSource::Keyboard, InputSource::Agent] {
+            let caps = replay::caps(source);
+            let report = coverage::report(&set, &caps, None, description.routes(), |_| false);
+            assert_eq!(report.operations, vec![(&description.pair.operation, Route::ExactOnly(Reason::Version))]);
+        }
+        messages(description, values, None)
+    }
+
+    fn messages(description: &pair::Description, values: [f64; 2], version: Option<u16>) -> [Intent; 4] {
+        let projected = description.canvas.for_manipulation_version(version);
+        let fallback = match &projected.kind {
+            NodeKind::Canvas { fallback, .. } => fallback.as_ref(),
+            NodeKind::Group { children, .. } => &children[0],
+            _ => panic!(),
+        };
+        let NodeKind::Group { children, .. } = &fallback.kind else { panic!() };
+        let [accept, cancel] = description.pair.actions(description.attempt).unwrap();
+        assert_eq!((&children[2].id, &children[3].id), (&accept, &cancel));
+        std::array::from_fn(|i| {
+            let act = match &children[i].kind {
+                NodeKind::Value(v) => Act::SetAt { revision: v.revision, value: ValueData::Length(values[i]) },
+                NodeKind::Action(_) => Act::Activate,
+                _ => panic!(),
+            };
+            Intent { instance: description.instance.clone(), node: children[i].id.clone(), phase: Phase::Commit, act }
+        })
+    }
+
+    fn offsets(app: &SolveApp) -> [String; 3] {
+        let Kind::Move { x, y, z, .. } = &app.dialog.as_ref().unwrap().kind else { panic!() };
+        [x, y, z].map(Clone::clone)
+    }
+
+    #[test]
+    fn exact_move_plane_and_ball_share_one_command_and_undo() {
+        let mut previous = None;
+        for (handle, x) in [(Handle::Plane(2), 18.125), (Handle::Ball, 8.125)] {
+            let mut h = translated_box();
+            let app = &mut h.app;
+            app.preferences.length_decimals = 1;
+            let undo = app.session.undo.len();
+            let before = app.session.doc.to_json();
+            let original = offsets(app);
+            let [u, v, ok, _] = actions(app, handle, [x, -2.25]);
+            pair::handle(app, OWNER, u).unwrap();
+            assert_eq!(offsets(app), original);
+            assert!(!move_session::can_apply(app, app.dialog.as_ref().unwrap()));
+            pair::describe(app, handle, Some([Vec3::Y, Vec3::Z])).unwrap();
+            let staged = pair::current(app).unwrap();
+            let NodeKind::Canvas { fallback, .. } = &staged.canvas.kind else { panic!() };
+            let NodeKind::Group { children, .. } = &fallback.kind else { panic!() };
+            assert!(matches!(&children[0].kind,NodeKind::Value(field) if field.value==ValueData::Length(x)));
+            pair::handle(app, OWNER, v).unwrap();
+            let [a, b, c] = offsets(app);
+            assert_eq!([len(app, &a).unwrap(), len(app, &b).unwrap()], [18.125, -2.25]);
+            assert_eq!(c, original[2]);
+            pair::handle(app, OWNER, ok).unwrap();
+            assert!(move_session::can_apply(app, app.dialog.as_ref().unwrap()));
+            assert_eq!(app.session.doc.to_json(), before);
+            assert_eq!(app.session.undo.len(), undo);
+            let d = app.dialog.take().unwrap();
+            let commands = crate::dialogs::apply_commands(app, &d).unwrap();
+            assert_eq!(commands.len(), 1);
+            if let Some(expected) = &previous {
+                assert_eq!(&commands, expected)
+            }
+            previous = Some(commands.clone());
+            for (cmd, args) in commands {
+                app.run(&cmd, args).unwrap();
+            }
+            assert_eq!(app.session.undo.len(), undo + 1);
+            app.run("edit.undo", json!({})).unwrap();
+            assert_eq!(app.session.doc.to_json(), before);
+        }
+    }
+
+    #[test]
+    fn exact_move_pair_rejects_stale_and_competing_writers_and_restores_expressions() {
+        let mut h = translated_box();
+        let app = &mut h.app;
+        let Kind::Move { x, y, .. } = &mut app.dialog.as_mut().unwrap().kind else { panic!() };
+        *x = "5 mm + 5 mm".into();
+        *y = "9 mm / 3".into();
+        let original = offsets(app);
+        let handle = Handle::Plane(2);
+        let [u, v, accept, cancel] = actions(app, handle, [18., 4.]);
+        pair::handle(app, OWNER, u.clone()).unwrap();
+        assert!(matches!(pair::handle(app, OTHER, v.clone()), Err(Rejection::Stale(_))));
+        assert!(!pair::disconnect(app, OTHER));
+        pair::handle(app, OWNER, v).unwrap();
+        assert_ne!(offsets(app), original);
+        assert!(matches!(pair::handle(app, OTHER, cancel.clone()), Err(Rejection::Stale(_))));
+        pair::handle(app, OWNER, cancel).unwrap();
+        assert_eq!(offsets(app), original);
+        let [fresh, second, _, _] = actions(app, handle, [21., 6.]);
+        assert!(matches!(pair::handle(app, OWNER, u), Err(Rejection::Stale(_))));
+        pair::handle(app, OWNER, fresh).unwrap();
+        assert!(matches!(pair::handle(app, OWNER, accept), Err(Rejection::Stale(_))));
+        pair::handle(app, OWNER, second).unwrap();
+        assert!(pair::disconnect(app, OWNER));
+        assert_eq!(offsets(app), original);
+        let [only_x, _, ok, _] = actions(app, handle, [25., 0.]);
+        pair::handle(app, OTHER, only_x).unwrap();
+        pair::handle(app, OTHER, ok).unwrap();
+        assert_eq!(offsets(app)[1], original[1]);
+    }
+
+    #[test]
+    fn exact_move_pair_does_not_restore_over_a_newer_panel_value() {
+        let mut h = translated_box();
+        let app = &mut h.app;
+        let handle = Handle::Plane(2);
+        let [u, v, ok, _] = actions(app, handle, [18., 4.]);
+        pair::handle(app, OWNER, u).unwrap();
+        let d = app.dialog.as_ref().unwrap();
+        let t = triad(app, d).unwrap();
+        let g = Drag { handle, change: Change::Translate(Vec3::ZERO), started: true, done: true };
+        assert!(move_session::drag(app, &t, g, solidcraft_ui_intent::manipulation::Candidate::Translate([1., 2.]), [Vec3::X, Vec3::Y]).is_err());
+        pair::handle(app, OWNER, v).unwrap();
+        let Kind::Move { x, .. } = &mut app.dialog.as_mut().unwrap().kind else { panic!() };
+        *x = "12 mm + 2 mm".into();
+        assert!(matches!(pair::handle(app, OWNER, ok), Err(Rejection::Stale(_))));
+        let [x, y, _] = offsets(app);
+        assert_eq!(x, "12 mm + 2 mm");
+        assert_eq!(len(app, &y).unwrap(), 0.);
+        assert!(move_session::can_apply(app, app.dialog.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn exact_move_pair_tab_switch_retires_the_attempt_and_parks_original_text() {
+        let mut h = translated_box();
+        let app = &mut h.app;
+        app.preferences.keep_work_on_tab_switch = true;
+        let before = offsets(app);
+        let [u, v, ok, _] = actions(app, Handle::Plane(2), [18., 4.]);
+        pair::handle(app, OWNER, u).unwrap();
+        pair::handle(app, OWNER, v).unwrap();
+        assert_ne!(offsets(app), before);
+        crate::documents::new_design(app);
+        crate::documents::switch(app, 0);
+        assert!(pair::current(app).is_none());
+        assert_eq!(offsets(app), before);
+        assert!(matches!(pair::handle(app, OWNER, ok), Err(Rejection::Stale(_))));
+    }
+
+    type Payload = Vec<(String, Value)>;
+
+    fn payloads(app: &SolveApp) -> (Payload, Payload) {
+        let d = app.dialog.as_ref().unwrap();
+        (crate::dialogs::preview_commands(app, d).unwrap(), crate::dialogs::apply_commands(app, d).unwrap())
+    }
+
+    fn apply_once(app: &mut SolveApp, expected: (Payload, Payload)) {
+        let (preview, apply) = expected;
+        let _ = app.session.preview(&preview).unwrap();
+        let before = app.session.doc.to_json();
+        let history = app.session.undo.len();
+        app.dialog = None;
+        assert_eq!(apply.len(), 1);
+        for (command, args) in apply {
+            app.run(&command, args).unwrap();
+        }
+        assert_eq!(app.session.undo.len(), history + 1);
+        assert_ne!(app.session.doc.to_json(), before);
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.doc.to_json(), before);
+    }
+
+    // The production Move entry point receives resolved, absolute values.
+    // Simulate each device at the resolver boundary, including the final
+    // release value. A batched pass submits only the last live sample.
+    fn spatial(app: &mut SolveApp, source: InputSource, handle: Handle, basis: [Vec3; 2], batched: bool, cancel: bool) -> (Payload, Payload) {
+        let d = app.dialog.as_ref().unwrap();
+        let t = triad(app, d).unwrap();
+        let (set, operation, initial) = move_session::controls(app, d, &t, handle, basis).unwrap();
+        let op = &set.operations[0];
+        let centre = op.datum.origin_mm;
+        let at = |fraction: f64| {
+            let (point, normal) = match op.motion {
+                Motion::Translate { directions: [u, v], .. } => {
+                    (affine::parallelogram_point(centre, u, v, 3. + 8. * fraction, -2. + 5. * fraction), vector::unit(vector::cross(u, v)).unwrap())
+                }
+                Motion::Turn { axis, .. } => {
+                    let side = vector::unit(vector::cross(axis, [0., 0., 1.])).unwrap();
+                    let rotation = affine::rotation(centre, axis, std::f64::consts::FRAC_PI_2 * fraction).unwrap();
+                    (affine::apply_point(&rotation, affine::translated_point(centre, side)), axis)
+                }
+                Motion::Span { .. } => panic!("expected a pair or ring"),
+            };
+            match source {
+                InputSource::Hands => Sample::Point(point),
+                InputSource::Mouse | InputSource::Finger | InputSource::Pen | InputSource::Ray => {
+                    Sample::Ray { origin: affine::translated_point(point, vector::scaled(normal, 20.)), direction: vector::scaled(normal, -1.) }
+                }
+                _ => panic!("exact profile cannot supply spatial input"),
+            }
+        };
+        let mut solver = Resolver::begin(&set, &operation, initial, at(0.)).unwrap();
+        let step = if matches!(handle, Handle::Ring(_)) { 5f64.to_radians() } else { 1. };
+        let mut started = true;
+        let mut update = |app: &mut SolveApp, fraction: f64, done: bool| {
+            let next = solver.resolve(at(fraction), Snap::Step(step)).unwrap();
+            if batched && fraction != 1. {
+                return;
+            }
+            let change = gizmo::change(handle, basis, initial, next).unwrap();
+            move_session::drag(app, &t, Drag { handle, change, started, done }, next, basis).unwrap();
+            started = false;
+        };
+        for fraction in [-0.25, 0.25, 0.75, 1.] {
+            update(app, fraction, false);
+        }
+        assert!(!move_session::can_apply(app, app.dialog.as_ref().unwrap()));
+        let live = payloads(app);
+        if cancel {
+            move_session::cancel(app)
+        } else {
+            update(app, 1., true)
+        }
+        live
+    }
+
+    fn exact(app: &mut SolveApp, actions: [Intent; 4], batched: bool, cancel: bool) -> (Payload, Payload) {
+        let [u, v, accept, abort] = actions;
+        let mut queue = IntentQueue::new();
+        let sink = queue.sink(OWNER);
+        let mut flush = |app: &mut SolveApp| {
+            for item in queue.drain() {
+                pair::handle(app, item.host, item.intent).unwrap();
+            }
+        };
+        sink.post(u).unwrap();
+        if !batched {
+            flush(app)
+        }
+        sink.post(v).unwrap();
+        flush(app);
+        assert!(!move_session::can_apply(app, app.dialog.as_ref().unwrap()));
+        let live = payloads(app);
+        sink.post(if cancel { abort } else { accept }).unwrap();
+        flush(app);
+        live
+    }
+
+    #[test]
+    fn simulated_pilot_move_and_copy_replay_plane_and_oblique_view_disc() {
+        for copy in [false, true] {
+            for (handle, basis, expected) in
+                [(Handle::Plane(2), [Vec3::X, Vec3::Y], [18., 5., 0.]), (Handle::Ball, [Vec3::X, Vec3::new(0., 0.6, 0.8)], [18., 3., 4.])]
+            {
+                let mut h = translated_box();
+                let app = &mut h.app;
+                let d = app.dialog.as_mut().unwrap();
+                d.extra.insert("copy".into(), json!(copy));
+                let Kind::Move { x, .. } = &mut d.kind else { panic!() };
+                *x = "4 mm + 6 mm".into();
+                let original = app.dialog.clone();
+                let before = payloads(app);
+                let doc = app.session.doc.clone();
+                let history = app.session.undo.len();
+                let mut reference = None;
+                for (source, version) in replay::profiles() {
+                    for batched in [true, false] {
+                        for cancel in [true, false] {
+                            app.dialog.clone_from(&original);
+                            let description = pair::describe(app, handle, Some(basis)).unwrap();
+                            let node = &description.canvas;
+                            let NodeKind::Canvas { data, fallback, .. } = &node.kind else { panic!() };
+                            let set = ManipulationSet::decode_canvas(&node.id, data, fallback).unwrap();
+                            let report = coverage::report(&set, &replay::caps(source), version, description.routes(), |m| {
+                                matches!(m, Motion::Translate { .. })
+                            });
+                            let [(_, route)] = report.operations.as_slice() else { panic!() };
+                            let expected_route = match (source, version) {
+                                (_, None) => Route::ExactOnly(Reason::Version),
+                                (InputSource::Keyboard | InputSource::Agent, _) => Route::ExactOnly(Reason::NoPointer),
+                                _ => Route::Direct,
+                            };
+                            assert_eq!(*route, expected_route);
+                            let live = match route {
+                                Route::Direct => spatial(app, source, handle, basis, batched, cancel),
+                                Route::ExactOnly(_) => {
+                                    let [u, v] = description.pair.current;
+                                    let actions = messages(description, [u + 8., v + 5.], version);
+                                    exact(app, actions, batched, cancel)
+                                }
+                                Route::Unsupported(reason) => panic!("{source:?}: {reason:?}"),
+                            };
+                            assert!(move_session::can_apply(app, app.dialog.as_ref().unwrap()));
+                            assert_ne!(live, before);
+                            assert_eq!(reference.get_or_insert_with(|| live.clone()), &live, "{handle:?} {source:?} batched={batched}");
+                            assert_eq!(&payloads(app), if cancel { &before } else { &live });
+                            if !cancel {
+                                let xyz = offsets(app).map(|s| len(app, &s).unwrap());
+                                assert_eq!(xyz, expected);
+                                let d = app.dialog.as_ref().unwrap();
+                                assert_eq!(params(app, d).unwrap()["copy"].as_bool().unwrap_or(false), copy);
+                            }
+                            assert_eq!(app.session.doc, doc);
+                            assert_eq!(app.session.undo.len(), history);
+                        }
+                    }
+                }
+                apply_once(app, reference.unwrap());
+            }
+        }
+    }
+
+    // Only the five spatial inputs exercise a ring here. Scalar SetAt
+    // and device-level acquisition are outside this pair adapter replay.
+    #[test]
+    fn simulated_pilot_move_turn_orders_keep_the_picked_pivot() {
+        for (order, expected) in [([0, 1], -Vec3::Z), ([1, 0], Vec3::Y)] {
+            let (mut h, _) = turning_box();
+            let app = &mut h.app;
+            let pivot = Vec3::new(20., 0., 0.);
+            let d = app.dialog.as_mut().unwrap();
+            d.kind = kind(FREE, &app.session.doc);
+            d.inputs = inputs(FREE);
+            d.inputs[0].items = vec![Sel::Body { name: "Body1".into() }];
+            d.inputs[1].items = vec![Sel::Vertex { body: "Body1".into(), point: pivot }];
+            let original = app.dialog.clone();
+            let doc = app.session.doc.clone();
+            let history = app.session.undo.len();
+            let mut reference = None;
+            for (source, version) in replay::profiles() {
+                if version != Some(VERSION) || matches!(source, InputSource::Keyboard | InputSource::Agent) {
+                    continue;
+                }
+                for batched in [false, true] {
+                    app.dialog.clone_from(&original);
+                    for i in order {
+                        let t = triad(app, app.dialog.as_ref().unwrap()).unwrap();
+                        let basis = [t.frame[i], Vec3::ZERO];
+                        let before = angles(app, app.dialog.as_ref().unwrap()).unwrap();
+                        let live = spatial(app, source, Handle::Ring(i), basis, batched, true);
+                        assert_eq!(angles(app, app.dialog.as_ref().unwrap()).unwrap(), before);
+                        assert_eq!(spatial(app, source, Handle::Ring(i), basis, batched, false), live);
+                        assert_eq!(payloads(app), live);
+                    }
+                    let payload = payloads(app);
+                    assert_eq!(reference.get_or_insert_with(|| payload.clone()), &payload);
+                    let matrix = transform(app, &params(app, app.dialog.as_ref().unwrap()).unwrap()).unwrap();
+                    assert!(apply_point(&matrix, pivot).dist(pivot) < 1e-6);
+                    assert!(apply_point(&matrix, pivot + Vec3::X).dist(pivot + expected) < 1e-6);
+                    assert_eq!(app.session.doc, doc);
+                    assert_eq!(app.session.undo.len(), history);
+                }
+            }
+            apply_once(app, reference.unwrap());
+        }
+    }
+}

@@ -11,6 +11,7 @@
 //! angle starts over (`bake_turn`).
 
 use crate::dialogs::tool_body::{ToolBody, render};
+pub use crate::move_session::exact_pair;
 use crate::selection::SelectionExt as _;
 use crate::tool_form::Field;
 use cad_geom::det::DetMath;
@@ -1767,6 +1768,11 @@ pub fn handle_value_field(d: &Dialog, handle: crate::gizmo::Handle) -> Option<us
 }
 
 pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
+    apply_drag(app, d, g, false);
+}
+
+/// Exact pair entry shares drag constraints, but has no pixel snap step.
+pub(crate) fn apply_drag(app: &SolveApp, d: &mut Dialog, g: Drag, exact: bool) {
     let move_constraint = constraint(app, d);
     if !move_constraint.allows_values() {
         return;
@@ -1808,7 +1814,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
     let v0: [f64; 6] = d.extra.get("drag0").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
     let f0: Option<[String; 3]> = d.extra.get("drag0_fields").and_then(|v| serde_json::from_value(v.clone()).ok());
     let fmt_drag = |mm: f64| {
-        if crate::tool_modifiers::manipulator_free() {
+        if exact || crate::tool_modifiers::manipulator_free() {
             crate::length_input::model(&app.session.doc, mm)
         } else {
             crate::canvas::format_len_triad_drag(

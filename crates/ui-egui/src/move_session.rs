@@ -1,5 +1,6 @@
 //! Synchronous Move/Copy capture. The dialog remains the only live draft.
 //! The edit session owns its rollback snapshot until release or capture loss.
+pub mod exact_pair;
 mod fields;
 
 use crate::SolveApp;
@@ -15,6 +16,7 @@ use solidcraft_ui_intent::{HostInstance, InstanceEpoch, NodeId, ValueData};
 pub(crate) struct State {
     serial: u64,
     active: Option<Box<Transaction>>,
+    pair: Option<Box<exact_pair::Session>>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -38,6 +40,38 @@ struct Transaction {
     samples: u64,
     sequence: u64,
     edit: EditSession<Option<Dialog>>,
+}
+
+// Keep the existing automation handles stable across presentation changes.
+const MOVE_DIAL: &str = "move_rotate";
+const MEMBER_DIAL: &str = "rotate_member";
+pub(crate) const DIAL_NAMES: [&str; 2] = [MOVE_DIAL, MEMBER_DIAL];
+
+pub(crate) struct Presentation {
+    pub value_box: bool,
+    pub dial: Option<Dial>,
+}
+
+pub(crate) struct Dial {
+    pub name: &'static str,
+    pub centre: Vec3,
+    pub axis: Vec3,
+    pub angle: f64,
+}
+
+/// Both dialogs own their canvas even before a usable axis is picked.
+/// The renderer only needs the optional dial and whether to show the box.
+pub(crate) fn presentation(app: &SolveApp, d: &Dialog) -> Option<Presentation> {
+    let (value_box, name, text, axis) = match &d.kind {
+        Kind::Move { angle, .. } => (true, MOVE_DIAL, angle, dialogs_move::rotation_axis(app, d)),
+        Kind::RotateMember(c) => (false, MEMBER_DIAL, &c.angle, crate::dialogs_rotate_member::dial(app, &d.inputs)),
+        _ => return None,
+    };
+    let dial = axis.and_then(|(centre, axis)| {
+        let angle = crate::length_input::eval_or_zero(&app.session.doc, text, solidcraft_engine::doc::expr::Kind::Angle).unwrap_or(0.);
+        angle.is_finite().then_some(Dial { name, centre, axis, angle })
+    });
+    Some(Presentation { value_box, dial })
 }
 
 fn mode(d: &Dialog) -> Option<usize> {
@@ -75,12 +109,13 @@ pub(crate) fn dial_controls(app: &SolveApp, d: &Dialog, centre: Vec3, axis: Vec3
 }
 
 pub(crate) fn can_apply(app: &SolveApp, d: &Dialog) -> bool {
-    app.move_session.active.as_ref().is_none_or(|t| !t.matches(app, d))
+    app.move_session.active.as_ref().is_none_or(|t| !t.matches(app, d)) && !exact_pair::editing(app, d)
 }
 
 /// Forget captures whose document or selected support has been replaced.
 /// Never copy the previous dialog's draft over a new target.
 pub(crate) fn prepare(app: &mut SolveApp) -> bool {
+    exact_pair::prepare(app);
     let Some(t) = app.move_session.active.as_ref() else { return true };
     if app.dialog.as_ref().is_none_or(|d| !t.matches(app, d)) {
         if let Some(d) = app.dialog.as_mut().filter(|d| d.opened == t.instance.instance) {
@@ -117,6 +152,10 @@ pub(crate) fn cancel(app: &mut SolveApp) {
 
 fn begin(app: &mut SolveApp, source: Source, basis: [Vec3; 2], triad: Option<&Triad>, centre: Vec3) -> Result<(), String> {
     let d = app.dialog.as_ref().ok_or("missing Move dialog")?;
+    if exact_pair::editing(app, d) {
+        return Err("Move is already being edited".into());
+    }
+    app.move_session.pair = None;
     let serial = app.move_session.serial.checked_add(1).ok_or("Move capture exhausted")?;
     let declaration = match source {
         Source::Triad(h) => fields::triad(app, d, triad.ok_or("missing triad")?, h, basis),

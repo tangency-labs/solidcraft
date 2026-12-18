@@ -11970,8 +11970,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // The face under a still pointer keeps its highlight while the view moves under it
     // (#2130); a mouse drag owns the pointer instead, and its hover goes off.
     let hover_frozen = crate::navigation::hover_is_frozen(&input, app);
-    let handle_camera = crate::viewport_manipulation::input::Navigation::from(&input);
-    let joint_camera = crate::viewport_manipulation::input::Navigation::from(&input);
     let CameraInput { hover, scroll, mods, middle, secondary_down, primary_down, primary_pressed, inside, axes, pinch, pan, primary_nav, mode } =
         input;
     // A drag that began on the canvas keeps following the pointer over a panel inside the view
@@ -12174,11 +12172,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A badge press must not start a handle behind it. Keep routing a drag
     // that started elsewhere while the pointer crosses the badge.
     let badge_press = dimension_list && primary_pressed;
-    let handle_owned = !skip_picking
-        && !flat
-        && !badge_press
-        && (crate::canvas::extrude::route(app, ui, &resp, &proj, handle_camera, primary_pressed)
-            || crate::joint_handles::offsets::route(app, ui, &resp, &proj, joint_camera, primary_pressed));
+    let handle_owned = !skip_picking && !flat && !badge_press && crate::canvas::route_handles(app, ui, &resp, &proj, &input);
     let overlay_owned = handle_owned || dimension_list;
     let navigating_from_press =
         overlay_owned || brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer || canvas_handle_pointer;

@@ -5474,3 +5474,123 @@ fn selection_dimensions_cancel_a_blocked_interruption_and_consume_the_label_pres
         assert_eq!(offset(&h.app, true, feature, &distance), egui::Vec2::ZERO);
     }
 }
+
+/// A label is an activation target. It has no motion resolver or drag
+/// vocabulary version. Exercise the negotiated pick, then the common editor.
+#[test]
+fn simulated_pilot_selection_dimensions_reveal_cancel_and_edit_one_driver() {
+    use crate::feature_dims::provider::{Route, activate, emphasis};
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    use crate::test_support::replay;
+    use solidcraft_ui_intent::{ActKind, InputSource::*, manipulation::selection::Emphasis};
+
+    let mut expected = None;
+    for (source, version) in replay::profiles() {
+        let caps = replay::caps(source);
+        let (mut h, distance) = plate_values_shown();
+        let feature = h.app.viewport.edit_feature.unwrap();
+        let sketch = h.app.viewport.edit_dimensions.unwrap();
+        h.app.run("parameters.change", json!({"name":distance, "expression":"d2"})).unwrap();
+        h.settle();
+        let id = h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.param.as_deref() == Some("d2")).unwrap().id.clone();
+        let selection = h.app.session.selection.clone();
+        let history = h.app.session.undo.len();
+        let before = h.app.session.doc.to_json();
+        let original = h.app.session.doc.param("d2").unwrap().expr.clone();
+        assert_eq!(emphasis(&h.app, true, feature, &distance), Emphasis::Passive);
+        assert!(caps.producible.contains(&ActKind::Activate) && caps.producible.contains(&ActKind::Set));
+        if version.is_none() || !caps.producible.contains(&ActKind::Canvas) {
+            assert!(matches!(activate(&mut h.app, true, feature, &distance), Some(Route::Revealed)));
+        } else {
+            let at = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+            match source {
+                Ray | Hands => {
+                    // Simulate the spatial adapter projecting its contact onto
+                    // the screen label. Only model-plane intersection is shared.
+                    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+                    let plane = h.app.session.world_state().unwrap().sketch(sketch).unwrap().plane;
+                    let contact = if source == Ray {
+                        let (origin, direction) = proj.ray(at);
+                        plane.intersect_ray(origin, direction).unwrap()
+                    } else {
+                        let local = crate::dim_view::on_plane(&proj, &plane, at).unwrap();
+                        plane.to_world(local)
+                    };
+                    assert!(!caps.hover);
+                    assert!(crate::feature_dims::click(&mut h.app, proj.to_screen(contact).unwrap()));
+                }
+                Mouse | Pen | Finger => {
+                    let device = match source {
+                        Mouse => Source::Mouse,
+                        Pen => Source::Pen,
+                        _ => Source::Touch,
+                    };
+                    if caps.hover {
+                        h.frame_with(vec![egui::Event::PointerMoved(at)]);
+                    } else {
+                        h.frame_with(vec![egui::Event::PointerGone]);
+                    }
+                    for (phase, pressed, time) in [(Phase::Down, true, 0.0), (Phase::Up, false, 0.05)] {
+                        let mut input = PointerFrame::default();
+                        let mut event = PointerEvent::new(device, 1, phase, at, time);
+                        event.buttons = u16::from(pressed);
+                        event.button = Some(0);
+                        assert!(input.push(event));
+                        h.frame_with_input(vec![label_button(at, pressed)], input);
+                    }
+                }
+                Keyboard | Agent => unreachable!(),
+            }
+        }
+        h.frames(2);
+        assert!(!crate::feature_dims::editing());
+        assert_eq!(h.app.session.selection, selection);
+        assert_eq!(emphasis(&h.app, false, sketch, &id), Emphasis::Chosen, "{source:?} {version:?}");
+        assert_eq!(emphasis(&h.app, true, feature, &distance), Emphasis::Active);
+        for cancel in [true, false] {
+            let at = egui::Pos2::from(model_text(&h, "d2"));
+            assert!(crate::dim_view::model_double_click(&mut h.app, at));
+            h.frames(3);
+            assert!(crate::dim_view::editing());
+            type_value(&mut h, "14 mm");
+            let key = if cancel { "Escape" } else { "Enter" };
+            h.step(&json!({"key":key})).unwrap();
+            h.settle();
+            assert!(!crate::dim_view::editing());
+            if cancel {
+                assert_eq!(h.app.session.undo.len(), history);
+                assert_eq!(h.app.session.doc.to_json(), before);
+            }
+        }
+        let expression = h.app.session.doc.param("d2").unwrap().expr.clone();
+        let result = (expression, plate_height(&h), plate_max(&h));
+        assert_eq!(result.1, 14.0);
+        assert_eq!(result.2, [20., 14.]);
+        assert_eq!(&*expected.get_or_insert_with(|| result.clone()), &result);
+        assert_eq!(h.app.session.undo.len(), history + 1);
+        assert_eq!(crate::feature_dims::inputs(&h.app, feature).iter().find(|i| i.name == distance).unwrap().expression, "d2");
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.settle();
+        assert_eq!(h.app.session.doc.param("d2").unwrap().expr, original);
+        assert_eq!(plate_height(&h), 10.);
+        assert_eq!(plate_max(&h), [20., 10.]);
+    }
+}
+
+#[test]
+fn simulated_pilot_selection_dimensions_keep_named_driven_measurements_read_only() {
+    use crate::feature_dims::provider::{Route, activate};
+    let mut h = line([20., 0.]);
+    let sketch = h.app.session.active_sketch.unwrap();
+    let result = h.app.run("sketch.dimension", json!({"entities":["l1.start","l1.end"],"driven":true,"name":"span","text_at":[10,8]})).unwrap();
+    let id = result["created"]["dimensions"][0].as_str().unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.viewport.edit_dimensions = Some(sketch);
+    h.settle();
+    let history = h.app.session.undo.len();
+    let selection = h.app.session.selection.clone();
+    assert!(matches!(activate(&mut h.app, false, sketch, id), Some(Route::ReadOnly)));
+    assert!(!crate::dim_view::editing() && !crate::feature_dims::editing());
+    assert_eq!(h.app.session.undo.len(), history);
+    assert_eq!(h.app.session.selection, selection);
+}

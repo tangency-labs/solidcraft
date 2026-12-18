@@ -597,3 +597,14 @@ pub(super) fn paint(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Paint
     exact::show(app, ui, &mut controls, hovered);
     app.viewport.drag_extrude.controls = Some(controls);
 }
+
+/// Build the production projection, including the symmetric endpoint scale
+/// and extent reference. Device and viewport routing have separate tests.
+#[cfg(test)]
+pub(crate) fn replay_canvas(app: &mut SolveApp, slot: Slot) -> (Node, SpanMap) {
+    let instance = session::instance(app).unwrap();
+    let proj = crate::viewport::projection(app, app.viewport.rect.unwrap());
+    let display = Presentation::new(app, egui::Id::unique("extrude_replay"), proj, &instance, false).unwrap();
+    let map = if matches!(slot, Slot::Distance | Slot::ToOffset) { display.primary } else { SpanMap::new(1., 0.).unwrap() };
+    (display.node, map)
+}

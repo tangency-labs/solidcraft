@@ -4111,3 +4111,102 @@ fn extrude_exact_entry_switches_labels_only_after_accepting_the_first_field() {
     assert_eq!(controls.exact_slot(), Some(Slot::Taper2));
     h.app.viewport.drag_extrude.controls = Some(controls);
 }
+
+/// The live desktop path is exercised by shared_extrude_drag_* above.
+/// These profiles begin after picking and reuse the dialog's real declaration.
+#[test]
+fn simulated_pilot_extrude_replays_extent_and_taper_modes() {
+    use crate::extrude_fields::Slot;
+    use crate::extrude_session as edit;
+    use crate::test_support::replay;
+    use solidcraft_ui_intent::manipulation::Candidate::{Span, Translate, Turn};
+
+    for (params, slot, end) in [
+        (json!({"distance":"6 mm + 6 mm"}), Slot::Distance, Span(18.)),
+        (json!({"distance":"12 mm","direction":"negative"}), Slot::Distance, Span(18.)),
+        (json!({"distance":"12 mm","direction":"symmetric","convention":"total_distance"}), Slot::Distance, Span(18.)),
+        (json!({"distance":"12 mm","direction":"symmetric","convention":"legacy_per_side"}), Slot::Distance, Span(18.)),
+        (json!({"distance":"12 mm","distance2":"4 mm"}), Slot::Distance2, Span(8.)),
+        (json!({"to":[0,0,10],"to_offset":"3 mm"}), Slot::ToOffset, Span(5.)),
+        (json!({"distance":"12 mm","distance2":"4 mm","to2":[5,5,-20],"to_offset2":"2 mm"}), Slot::ToOffset2, Span(4.)),
+        (json!({"distance":"12 mm","start_offset":"1 mm"}), Slot::StartOffset, Span(3.)),
+        (json!({"distance":"12 mm","distance2":"4 mm","taper":"1 deg"}), Slot::Taper, Turn(3_f64.to_radians())),
+        (json!({"distance":"12 mm","distance2":"4 mm","taper":"1 deg","taper2":"2 deg"}), Slot::Taper2, Turn(3_f64.to_radians())),
+    ] {
+        let mut h = make(params.clone());
+        open(&mut h);
+        let before = extent(&h);
+        let history = h.app.session.undo.len();
+        let payload = replay::scalar(
+            &mut h.app,
+            slot.operation().unwrap(),
+            end,
+            |app| {
+                let (canvas, map) = crate::canvas::extrude::replay_canvas(app, slot);
+                let instance = edit::open(app, &canvas).unwrap();
+                replay::Session { canvas, map, instance, sink: edit::sink(app) }
+            },
+            |app| edit::flush(app, None),
+            edit::can_apply,
+        );
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(crate::dialogs::apply_commands(&h.app, d).unwrap(), payload);
+        let expected = match end {
+            Span(n) | Turn(n) => n,
+            Translate(_) => unreachable!(),
+        };
+        assert!((slot.value(d, &h.app).unwrap() - expected).abs() < 1e-9, "{params}");
+        if slot == Slot::Taper {
+            assert_eq!(Slot::Taper2.source(d), Some(""));
+            assert!((Slot::Taper2.value(d, &h.app).unwrap() - expected).abs() < 1e-9);
+        }
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{params}");
+        assert_eq!(h.app.session.undo.len(), history + 1);
+        assert_ne!(extent(&h), before, "{params}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(extent(&h), before);
+    }
+}
+
+#[test]
+fn simulated_pilot_surface_extrude_replays_both_directions_and_symmetric_distance() {
+    use crate::extrude_fields::Slot;
+    use crate::extrude_session as edit;
+    use crate::test_support::replay;
+    use solidcraft_ui_intent::manipulation::Candidate;
+
+    for direction in ["positive", "negative", "symmetric"] {
+        let mut h = Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY","name":"Base"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("surface.extrude", json!({"sketch":"Base","distance":"12 mm","direction":direction,"name":"Wall","body_name":"Sheet"})).unwrap();
+        h.frames(4);
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":"Wall"}})).unwrap();
+        h.frames(8);
+        let before = h.app.session.doc.find_feature("Wall").unwrap().clone();
+        let history = h.app.session.undo.len();
+        let commands = replay::scalar(
+            &mut h.app,
+            Slot::Distance.operation().unwrap(),
+            Candidate::Span(18.),
+            |app| {
+                let (canvas, map) = crate::canvas::extrude::replay_canvas(app, Slot::Distance);
+                let instance = edit::open(app, &canvas).unwrap();
+                replay::Session { canvas, map, instance, sink: edit::sink(app) }
+            },
+            |app| edit::flush(app, None),
+            edit::can_apply,
+        );
+        let d = h.app.dialog.as_ref().unwrap();
+        assert_eq!(Slot::Distance.value(d, &h.app).unwrap(), 18.);
+        assert_eq!(crate::dialogs::apply_commands(&h.app, d).unwrap(), commands);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.undo.len(), history + 1);
+        assert_ne!(h.app.session.doc.find_feature("Wall").unwrap(), &before);
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.doc.find_feature("Wall").unwrap(), &before);
+    }
+}

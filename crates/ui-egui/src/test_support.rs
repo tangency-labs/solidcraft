@@ -259,3 +259,199 @@ pub(crate) fn capture_tool_panel_with_card(app: &mut SolveApp, path: std::ffi::O
         }
     }
 }
+
+/// Simulate the negotiated input profiles at the resolver boundary. This does
+/// not exercise device drivers, pointer picking or a running desktop host.
+pub(crate) mod replay {
+    use crate::{SolveApp, dialogs};
+    use cad_geom::{affine, vector};
+    use serde_json::Value;
+    use solidcraft_manipulation::coverage::{ExactRoutes, Reason, Route, report};
+    use solidcraft_manipulation::{Resolver, Sample, Snap, SpanMap};
+    use solidcraft_ui_intent::manipulation::{Candidate, Capture, Edit, ManipulationSet, Motion, Operation, VERSION};
+    use solidcraft_ui_intent::*;
+    use std::collections::BTreeSet;
+
+    pub(crate) struct Session {
+        pub canvas: Node,
+        pub instance: InstanceEpoch,
+        pub sink: IntentSink,
+        pub map: SpanMap,
+    }
+
+    pub(crate) fn profiles() -> impl Iterator<Item = (InputSource, Option<u16>)> {
+        use InputSource::*;
+        [Mouse, Finger, Pen, Ray, Hands, Keyboard, Agent].into_iter().map(|s| (s, Some(VERSION))).chain([(Mouse, None)])
+    }
+
+    pub(crate) fn caps(source: InputSource) -> HostCaps {
+        use InputSource::*;
+        let (screen, dimensions, pointer_precision, hover, text_entry) = match source {
+            Mouse | Pen => (Screen::Desktop, Dimensions::Flat, PointerPrecision::Fine, true, TextEntry::Cheap),
+            Finger => (Screen::Tablet, Dimensions::Flat, PointerPrecision::Coarse, false, TextEntry::Costly),
+            Ray | Hands => (Screen::Room, Dimensions::Spatial, PointerPrecision::Coarse, false, TextEntry::None),
+            Keyboard | Agent => (Screen::Desktop, Dimensions::Flat, PointerPrecision::Fine, false, TextEntry::Cheap),
+        };
+        let mut producible = BTreeSet::from([ActKind::Activate, ActKind::Set]);
+        if !matches!(source, Keyboard | Agent) {
+            producible.insert(ActKind::Canvas);
+        }
+        HostCaps { inputs: BTreeSet::from([source]), hover, pointer_precision, text_entry, producible, dimensions, screen }
+    }
+
+    fn sample(op: &Operation, source: InputSource, map: SpanMap, n: f64) -> Sample {
+        let centre = op.datum.origin_mm;
+        let axis = match op.motion {
+            Motion::Span { direction, .. } => direction,
+            Motion::Turn { axis, .. } => axis,
+            Motion::Translate { .. } => panic!("a pair requires its own exact actions"),
+        };
+        let side = [[1., 0., 0.], [0., 1., 0.], [0., 0., 1.]].into_iter().find_map(|unit| vector::unit(vector::cross(axis, unit))).unwrap();
+        let (point, normal) = match op.motion {
+            Motion::Span { .. } => (affine::translated_point(centre, vector::scaled(axis, map.display(n).unwrap())), side),
+            Motion::Turn { .. } => {
+                let rotation = affine::rotation(centre, axis, n).unwrap();
+                (affine::apply_point(&rotation, affine::translated_point(centre, side)), axis)
+            }
+            Motion::Translate { .. } => unreachable!(),
+        };
+        match source {
+            InputSource::Hands => Sample::Point(point),
+            InputSource::Mouse | InputSource::Pen | InputSource::Finger | InputSource::Ray => {
+                Sample::Ray { origin: affine::translated_point(point, vector::scaled(normal, 20.)), direction: vector::scaled(normal, -1.) }
+            }
+            InputSource::Keyboard | InputSource::Agent => panic!("exact input has no spatial sample"),
+        }
+    }
+
+    impl Session {
+        fn script(&self, source: InputSource, version: Option<u16>, operation: &NodeId, end: Candidate, cancel: bool) -> (Vec<Intent>, Intent) {
+            let NodeKind::Canvas { data, fallback, .. } = &self.canvas.kind else { panic!("missing canvas") };
+            let NodeKind::Group { children, .. } = &fallback.kind else { panic!("missing exact fields") };
+            let set = ManipulationSet::decode_canvas(&self.canvas.id, data, fallback).unwrap();
+            let op = set.operations.iter().find(|op| &op.id == operation).unwrap();
+            let (field, value, to) = match (&op.motion, end) {
+                (Motion::Span { length, .. }, Candidate::Span(n)) => (length, ValueData::Length(n), n),
+                (Motion::Turn { angle, .. }, Candidate::Turn(n)) => (angle, ValueData::Angle(n), n),
+                _ => panic!("operation and destination disagree"),
+            };
+            let child = children.iter().find(|c| &c.id == field).unwrap();
+            let NodeKind::Value(v) = &child.kind else { panic!("missing exact value") };
+            let revision = v.revision;
+            let exact = ExactRoutes { canvas: &self.canvas, pairs: &[], set_at: true, attempt_revision: revision };
+            let profile = caps(source);
+            let missing = report(&set, &profile, version, ExactRoutes { set_at: false, ..exact }, |_| true);
+            assert!(missing.operations.iter().all(|(_, route)| *route == Route::Unsupported(Reason::NoSetAt)));
+            let coverage = report(&set, &profile, version, exact, |m| matches!(m, Motion::Span { .. } | Motion::Turn { .. }));
+            let (_, route) = coverage.operations.into_iter().find(|(id, _)| *id == operation).unwrap();
+            let expected = match (version, source) {
+                (None, _) => Route::ExactOnly(Reason::Version),
+                (_, InputSource::Keyboard | InputSource::Agent) => Route::ExactOnly(Reason::NoPointer),
+                _ => Route::Direct,
+            };
+            assert_eq!(route, expected, "simulated {source:?} {operation:?}");
+            match route {
+                Route::Unsupported(reason) => panic!("unsupported simulated route: {reason:?}"),
+                Route::ExactOnly(_) => {
+                    let entry = |phase| Intent {
+                        node: field.clone(),
+                        instance: self.instance.clone(),
+                        phase,
+                        act: Act::SetAt { revision, value: value.clone() },
+                    };
+                    (vec![entry(Phase::Live)], entry(if cancel { Phase::Cancel } else { Phase::Commit }))
+                }
+                Route::Direct => {
+                    let (initial, from) = match v.value {
+                        ValueData::Length(n) => (Candidate::Span(n), n),
+                        ValueData::Angle(n) => (Candidate::Turn(n), n),
+                        _ => panic!("not a scalar quantity"),
+                    };
+                    let at = |n| sample(op, source, self.map, n);
+                    let mut resolver = Resolver::begin(&set, operation, initial, at(from)).unwrap();
+                    let mut resolve = |n| match end {
+                        Candidate::Span(_) => resolver.resolve_endpoint(at(n), self.map, Snap::Step(0.5), |_| None).unwrap(),
+                        Candidate::Turn(_) => resolver.resolve(at(n), Snap::Targets { values: &[n], tolerance: 1e-10 }).unwrap(),
+                        Candidate::Translate(_) => unreachable!(),
+                    };
+                    let middle = resolve(from.midpoint(to));
+                    let value = resolve(to);
+                    assert_eq!(value, end, "simulated {source:?} {operation:?}");
+                    let capture = Capture { id: 1, revision };
+                    let post = |edit: Edit| edit.intent(self.instance.clone(), self.canvas.id.clone()).unwrap();
+                    let events = vec![
+                        post(Edit::Begin { operation: operation.clone(), capture }),
+                        post(Edit::Update { capture, sequence: 1, value: middle }),
+                        post(Edit::Update { capture, sequence: 2, value }),
+                    ];
+                    (events, post(if cancel { Edit::Cancel { capture } } else { Edit::Commit { capture, sequence: 3, value } }))
+                }
+            }
+        }
+    }
+
+    type Commands = Vec<(String, Value)>;
+
+    fn commands(app: &SolveApp) -> (Commands, Commands) {
+        let d = app.dialog.as_ref().unwrap();
+        (dialogs::preview_commands(app, d).unwrap(), dialogs::apply_commands(app, d).unwrap())
+    }
+
+    /// Compare both the live preview and settled payload in one dialog.
+    /// The caller executes the common command once and verifies its Undo.
+    pub(crate) fn scalar(
+        app: &mut SolveApp,
+        operation: NodeId,
+        end: Candidate,
+        open: impl Fn(&mut SolveApp) -> Session,
+        flush: impl Fn(&mut SolveApp) -> Result<(), String>,
+        can_apply: impl Fn(&SolveApp, &dialogs::Dialog) -> bool,
+    ) -> Commands {
+        let original = app.dialog.clone();
+        let before = commands(app);
+        let doc = app.session.doc.clone();
+        let history = app.session.undo.len();
+        let mut expected = None;
+        for (source, version) in profiles() {
+            for batched in [true, false] {
+                for cancel in [true, false] {
+                    app.dialog.clone_from(&original);
+                    let session = open(app);
+                    let (events, finish) = session.script(source, version, &operation, end, cancel);
+                    for event in events {
+                        session.sink.post(event).unwrap();
+                        if !batched {
+                            flush(app).unwrap();
+                        }
+                    }
+                    if batched {
+                        flush(app).unwrap();
+                    }
+                    assert!(!can_apply(app, app.dialog.as_ref().unwrap()));
+                    let live = commands(app);
+                    assert_ne!(live.0, before.0);
+                    assert_ne!(live.1, before.1);
+                    if let Some(reference) = &expected {
+                        assert_eq!(&live, reference, "simulated {source:?}, batched={batched}");
+                    } else {
+                        expected = Some(live.clone());
+                    }
+                    assert_eq!(app.session.doc, doc);
+                    assert_eq!(app.session.undo.len(), history);
+                    session.sink.post(finish).unwrap();
+                    flush(app).unwrap();
+                    assert!(can_apply(app, app.dialog.as_ref().unwrap()));
+                    assert_eq!(&commands(app), if cancel { &before } else { &live });
+                    assert_eq!(app.session.doc, doc);
+                    assert_eq!(app.session.undo.len(), history);
+                }
+            }
+        }
+        let (preview, apply) = expected.unwrap();
+        assert_eq!(app.session.doc, doc);
+        assert_eq!(app.session.undo.len(), history);
+        let _ = app.session.preview(&preview).unwrap();
+        assert_eq!(apply.len(), 1);
+        apply
+    }
+}

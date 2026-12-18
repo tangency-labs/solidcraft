@@ -7,8 +7,10 @@ use crate::gizmo::{Handle, Triad};
 use cad_values::Vec3;
 use solidcraft_engine::doc::expr::Kind as Quantity;
 use solidcraft_ui_intent::form::registration::{Input, Route, Visit};
-use solidcraft_ui_intent::manipulation::{Binding, Candidate, Datum, Frame, ManipulationSet, Motion, Operation, TurnDomain};
-use solidcraft_ui_intent::{Availability, CommitPolicy, GroupPurpose, Node, NodeId, NodeKind, Text, ValueData, ValueNode, ValueType};
+use solidcraft_ui_intent::manipulation::{Binding, Candidate, Datum, Frame, ManipulationSet, Motion, Operation, PairEdit, TurnDomain};
+use solidcraft_ui_intent::{
+    Action, ActionRef, Availability, CommitPolicy, GroupPurpose, Node, NodeId, NodeKind, Text, ValueData, ValueNode, ValueType,
+};
 
 pub(super) type Control = (ManipulationSet, NodeId, Candidate);
 
@@ -50,6 +52,12 @@ impl Declaration<'_> {
         (self.set(), self.operation.id.clone(), self.initial)
     }
 
+    pub(super) fn pair(&self) -> Option<PairEdit> {
+        let Candidate::Translate(current) = self.initial else { return None };
+        let operation = self.operation.id.clone();
+        Some(PairEdit { accept: operation.child("accept").ok()?, cancel: operation.child("cancel").ok()?, operation, current })
+    }
+
     /// The exact fallback and resolver start use the same evaluated mm/rad.
     pub fn canvas(&self, revision: u64) -> Result<Node, String> {
         let node_id = |path| id(path).ok_or("invalid Move field ID");
@@ -74,6 +82,27 @@ impl Declaration<'_> {
             };
             inputs.push(Input { parameter: None, route: Route::Driver(field_id.clone()) });
             children.push(Node { id: field_id, kind: NodeKind::Value(node), hints: Default::default() });
+        }
+        if matches!(self.initial, Candidate::Translate(_)) {
+            let pair = self.pair().ok_or("invalid pair operation")?;
+            let [accept, cancel] = pair.actions(revision).map_err(|_| "invalid pair actions")?;
+            for (id, target, label) in [(accept, pair.accept, "Apply"), (cancel, pair.cancel, "Cancel")] {
+                children.push(Node {
+                    id,
+                    kind: NodeKind::Action(Action {
+                        label: Text::User(solidcraft_ui_text::tr_label(label).to_owned()),
+                        action: ActionRef::Command { id: target.as_str().to_owned(), params: None },
+                        availability: Availability::Enabled,
+                        icon: None,
+                        checked: None,
+                        pressed: false,
+                        busy: false,
+                        help: None,
+                        shortcut: None,
+                    }),
+                    hints: Default::default(),
+                });
+            }
         }
         let fallback = Node {
             id: node_id("tool/move_fields")?,

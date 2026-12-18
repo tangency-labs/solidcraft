@@ -7341,3 +7341,93 @@ fn joint_rest_replaced_reference_and_tab_switch_restore_only_owned_text() {
         }
     }
 }
+
+fn joint_replay_session(app: &mut SolveApp) -> crate::test_support::replay::Session {
+    let (instance, canvas, _) = crate::joint_session::offsets(app).unwrap();
+    crate::joint_session::open(app, &canvas).unwrap();
+    crate::test_support::replay::Session {
+        instance,
+        canvas,
+        sink: crate::joint_session::sink(app),
+        map: solidcraft_manipulation::SpanMap::new(1., 0.).unwrap(),
+    }
+}
+
+#[test]
+fn simulated_pilot_joint_create_replays_the_picked_origins() {
+    use crate::joint_session as rest;
+    use crate::test_support::replay;
+    use solidcraft_ui_intent::{NodeId, manipulation::Candidate};
+    let mut app = two_boxes();
+    app.start("joint.create");
+    let d = app.dialog.as_mut().unwrap();
+    for at in [Vec3::new(10., 10., 10.), Vec3::new(40., 10., 0.)] {
+        d.pick(&app.session, face_sel(&app.session, at).unwrap());
+    }
+    let history = app.session.undo.len();
+    let payload =
+        replay::scalar(&mut app, NodeId::new("tool/rest_z").unwrap(), Candidate::Span(6.), joint_replay_session, rest::flush, rest::can_apply);
+    let [(command, args)] = payload.as_slice() else { panic!("expected one joint command") };
+    assert_eq!(command, "joint.create");
+    assert_eq!(args["offset"], "6 mm");
+    app.dialog = None;
+    app.run(command, args.clone()).unwrap();
+    assert_eq!(app.session.undo.len(), history + 1);
+    assert_eq!(app.session.doc.assembly.joints[0].offset, 6.);
+    app.run("edit.undo", json!({})).unwrap();
+    assert!(app.session.doc.assembly.joints.is_empty());
+}
+
+/// Replay simulated input after the host has chosen a grip. The desktop
+/// press, navigation arbitration and Escape tests live in joint_handles.
+#[test]
+fn simulated_pilot_hinge_replays_rest_fields_without_driving() {
+    use crate::joint_session as rest;
+    use crate::test_support::replay;
+    use solidcraft_ui_intent::{NodeId, manipulation::Candidate};
+
+    for (index, key, end) in [
+        (0, "tool/rest_x", Candidate::Span(-12.)),
+        (1, "tool/rest_y", Candidate::Span(9.)),
+        (2, "tool/rest_z", Candidate::Span(-7.)),
+        (3, "tool/rest_angle", Candidate::Turn(45_f64.to_radians())),
+    ] {
+        let mut app = two_boxes();
+        let origin = |name| json!({"occurrence":name,"point":[0,0,5],"z":[1,2,3]});
+        let id = app
+            .run(
+                "joint.create",
+                json!({
+                    "type":"revolute","a":origin("A"),"b":origin("B"),
+                    "offset":"5 mm","offset_x":"2 mm","offset_y":"-3 mm","angle":"30 deg"
+                }),
+            )
+            .unwrap()["joint"]
+            .as_u64()
+            .unwrap();
+        app.run("joint.drive", json!({"joint":id,"values":["20 deg"]})).unwrap();
+        app.dialog = edit_joint(&app, id);
+        let before = app.session.doc.assembly.joints[0].clone();
+        let history = app.session.undo.len();
+        let payload = replay::scalar(&mut app, NodeId::new(key).unwrap(), end, joint_replay_session, rest::flush, rest::can_apply);
+        let [(command, args)] = payload.as_slice() else { panic!("expected one joint command") };
+        assert_eq!(command, "joint.edit");
+        assert!(args.get("values").is_none());
+        app.dialog = None;
+        app.run(command, args.clone()).unwrap();
+        assert_eq!(app.session.undo.len(), history + 1);
+        let after = &app.session.doc.assembly.joints[0];
+        assert_eq!(after.values, before.values);
+        let reopened = edit_joint(&app, id).unwrap();
+        let Kind::Assembly(Asm::Joint(form)) = &reopened.kind else { panic!("expected a joint") };
+        let (text, unit, expected) = match end {
+            Candidate::Span(n) => (&form.offset[index], ValueKind::Length, n),
+            Candidate::Turn(n) => (&form.angle, ValueKind::Angle, n),
+            Candidate::Translate(_) => unreachable!(),
+        };
+        let actual = crate::length_input::eval(&app.session.doc, text, unit).unwrap();
+        assert!((actual - expected).abs() < 1e-7, "{key}: {actual}");
+        app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(app.session.doc.assembly.joints[0], before);
+    }
+}

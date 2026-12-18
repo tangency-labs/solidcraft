@@ -1409,6 +1409,12 @@ impl Dialog {
         dense::command(&self.kind)
     }
 
+    /// Footer, keyboard and queued OK all consult the same draft owners.
+    /// Re-evaluate at dispatch because input can settle during this frame.
+    fn manipulations_ready(&self, app: &SolveApp) -> bool {
+        crate::extrude_session::can_apply(app, self) && crate::move_session::can_apply(app, self) && crate::joint_session::can_apply(app, self)
+    }
+
     /// The value box that has, or last had, the keyboard.
     pub(crate) fn value_focus(&self) -> Option<egui::Id> {
         self.value_focus
@@ -7886,10 +7892,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         accept: (!ok_label.is_empty()).then_some(ok_label),
         cancel: close_label,
         secondary: (if weld { Some("ui.weld.new_bead") } else { repeatable.then_some("Apply") }).map(SecondaryAction::ApplyAndContinue),
-        valid: valid
-            && crate::extrude_session::can_apply(app, &d)
-            && crate::move_session::can_apply(app, &d)
-            && crate::joint_session::can_apply(app, &d),
+        valid: valid && d.manipulations_ready(app),
         applying: app.applying.is_some(),
     };
     let ok_enabled = actions.can_accept();
@@ -8180,9 +8183,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && !report_active
         && !moved_on
         && enter_applies
-        && crate::extrude_session::can_apply(app, &d)
-        && crate::move_session::can_apply(app, &d)
-        && crate::joint_session::can_apply(app, &d)
+        && d.manipulations_ready(app)
         && app.applying.is_none()
         && (enter || canvas_enter || (enter_free && nothing_focused) || confirm)
     {
@@ -8249,7 +8250,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         crate::preview::decide_mirror_operation(app, &mut d);
     }
     // A window still choosing its operation applies once its check is in (#6901).
-    let ready = crate::extrude_session::can_apply(app, &d) && crate::move_session::can_apply(app, &d) && crate::joint_session::can_apply(app, &d);
+    let ready = d.manipulations_ready(app);
     let ok = crate::op_auto::hold_ok(&mut d, ok && ready, &mut apply_again, cancel, ready);
     if ready && ok && !cancel && app.applying.is_none() {
         d.repeat_after_apply = apply_again;
