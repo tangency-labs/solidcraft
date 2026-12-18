@@ -1,0 +1,24 @@
+{
+  "es": {
+    "X, Y and Z limit a move between points: tick all three for a face, a face or circle center, a round edge, a plane or a frame; or pick vertices or straight edges": "X, Y y Z limitan un movimiento entre puntos: marca las tres para una cara, el centro de una cara o de un círculo, una arista redonda, un plano o un marco; o elige vértices o aristas rectas",
+    "browser.bodies_all_tip": "Haz clic con Alt en el ojo de la carpeta (Opción en macOS) para hacer lo mismo.",
+    "browser.bodies_hide_all": "Ocultar todos los cuerpos",
+    "browser.bodies_show_all": "Mostrar todos los cuerpos",
+    "diagnostic.delete_face_grew_emptied": "Eliminar cara: también se han quitado {count} caras (las caras que la reparación redujo a nada)",
+    "diagnostic.delete_face_grew_emptied_one": "Eliminar cara: también se ha quitado 1 cara (la cara que la reparación redujo a nada)",
+    "dialog.align_components_tip": "Opcional: lo que se mueve. Si se deja vacío, se mueve el componente donde está la selección de Desde.",
+    "dialog.align_flip_needs": "Voltear necesita en un lado una cara, el centro de una cara, el centro de un círculo, un plano o un marco: dos puntos no tienen ningún sentido en el que darse la vuelta.",
+    "dialog.align_objects_tip": "Opcional: lo que se mueve. Si se deja vacío, se mueve el cuerpo donde está la selección de Desde.",
+    "file_load.print_faces_left_out": "Se ha abierto sin las caras de impresión de {bodies}: «Conservar caras de impresión» (Preferencias > General) está desactivado.",
+    "prefs.sketch_state_marks": "(-) y (+) antes de los nombres de boceto",
+    "prefs.sketch_state_marks_note": "En el historial y en el navegador, el nombre de un boceto infrarrestringido va precedido de (-) y el de un boceto con conflicto, de (+). Un boceto totalmente restringido muestra solo su nombre.",
+    "the From pick is on no body: pick the bodies to move": "la selección de Desde no está en ningún cuerpo: elige los cuerpos que mover",
+    "the From pick is on no component: pick the components to move": "la selección de Desde no está en ningún componente: elige los componentes que mover",
+    "the To pick is on a body that moves: pick the target on another body": "la selección de Hasta está en un cuerpo que se mueve: elige el destino en otro cuerpo",
+    "ui.drawing_note.wrap": "Ancho de ajuste",
+    "ui.drawing_note.wrap_none": "Ninguno",
+    "ui.drawing_note.wrap_range": "Un ancho de ajuste es un número de milímetros de 1 a 5000, o vacío para no ajustar el texto.",
+    "ui.print_face_set_not_saved": "{body}: conjunto de caras de impresión solo para esta sesión. Al guardar se omite mientras «Conservar caras de impresión» (Preferencias > General) esté desactivado.",
+    "ui.print_faces_not_saved": "Se ha guardado sin las caras de impresión de {bodies}: «Conservar caras de impresión» (Preferencias > General) está desactivado."
+  }
+}

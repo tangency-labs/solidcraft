@@ -1,5 +1,6 @@
 use crate::dialogs::{Dialog, Kind, apply_commands};
 use crate::scenario::Harness;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
@@ -61,7 +62,7 @@ fn to_object_noop_preserves_cut_targets_and_untargeted_body() {
         state.bodies.iter().filter(|b| b.name != "B").map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume).sum()
     };
     let before_a = cut_volume(&state);
-    let removed = 0.5 * (15.0f64.powi(2) - 10.0f64.powi(2)) * 5.0 * std::f64::consts::FRAC_PI_2;
+    let removed = 0.5 * (15.0f64.det_powi(2) - 10.0f64.det_powi(2)) * 5.0 * std::f64::consts::FRAC_PI_2;
     assert!((before_a - (2000.0 - removed)).abs() < 0.2, "cut results {:?}: {before_a}", state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>());
     let in_cut_stock =
         |p| state.bodies.iter().filter(|b| b.name != "B").any(|b| b.body.classify_point(p).unwrap() == solidcraft_engine::kernel::PointClass::Inside);
@@ -211,7 +212,7 @@ fn rotated_owner_explicit_axis_is_lossless_with_another_component_active() {
     let (origin, direction) = crate::canvas::revolve_axis(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert!((origin.x - 100.0).abs() < 1e-8 && (origin.z - 20.0).abs() < 1e-8);
     let angle = 17.0f64.to_radians();
-    assert!((direction.x + angle.sin()).abs() < 1e-8 && (direction.y - angle.cos()).abs() < 1e-8);
+    assert!((direction.x + angle.det_sin()).abs() < 1e-8 && (direction.y - angle.det_cos()).abs() < 1e-8);
     h.step(&json!({"widget":"OK"})).unwrap();
     assert_eq!(axis(&h), original);
     assert_eq!(h.app.session.active_component, active);
@@ -230,7 +231,7 @@ fn world_and_sketch_axis_handles_follow_authoring_occurrence() {
         let (origin, direction) = crate::canvas::revolve_axis(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
         let angle = 17.0f64.to_radians();
         assert!((origin.x - 100.0).abs() < 1e-8 && (origin.z - 20.0).abs() < 1e-8);
-        assert!((direction.x + angle.sin()).abs() < 1e-8 && (direction.y - angle.cos()).abs() < 1e-8);
+        assert!((direction.x + angle.det_sin()).abs() < 1e-8 && (direction.y - angle.det_cos()).abs() < 1e-8);
         h.step(&json!({"widget":"OK"})).unwrap();
         assert_eq!(axis(&h), original);
     }
@@ -396,7 +397,7 @@ fn segment(app: &crate::SolveApp, sketch: u64, id: &str) -> (Vec3, Vec3) {
 fn lift_xy(axis_x: f64, point_x: f64) -> Vec3 {
     let dx = point_x - axis_x;
     let t = 80.0_f64.to_radians();
-    Vec3::new(axis_x + dx * t.cos(), 5.0, dx.abs() * t.sin())
+    Vec3::new(axis_x + dx * t.det_cos(), 5.0, dx.abs() * t.det_sin())
 }
 
 fn assert_pivots_on(preview: &solidcraft_engine::Preview, on_axis: Vec3, on_other: Vec3, what: &str) {
@@ -597,7 +598,7 @@ fn spin(normal: Vec3, origin: Vec3, dir: Vec3, point: Vec3, deg: f64) -> Vec3 {
     }
     let t = deg.to_radians();
     let v = point - origin;
-    origin + v * t.cos() + axis.cross(v) * t.sin() + axis * (axis.dot(v) * (1.0 - t.cos()))
+    origin + v * t.det_cos() + axis.cross(v) * t.det_sin() + axis * (axis.dot(v) * (1.0 - t.det_cos()))
 }
 
 /// #6548: the axis line lives in another sketch and shares its id with a line of the profile
@@ -641,6 +642,53 @@ fn dialog_axis_from_another_sketch_keeps_its_sketch() {
     let volume: f64 = state.bodies.iter().map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume).sum();
     let expected = std::f64::consts::PI * 300.0 * 10.0;
     assert!((volume - expected).abs() / expected < 1e-4, "{volume} != {expected}");
+}
+
+/// #21969: Edit Feature on a Surface Revolve saved before `stays_surface`, whose closed full turn
+/// made a solid, offers Keep as Surface. Left alone, an edit keeps the solid; ticked, the feature
+/// saves `stays_surface` and the ring is a surface body. A new surface revolve, and a legacy one
+/// that does not close, never show it.
+#[test]
+fn a_legacy_closed_surface_revolve_offers_keep_as_surface() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XZ","name":"S"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0":[5,0],"p1":[10,-10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let turn = |name: &str, body: &str, angle: &str, stays: bool| json!({"sketch":"S","axis":{"origin":[0,0,0],"dir":[0,0,1]},"angle":angle,"name":name,"body_name":body,"stays_surface":stays});
+    h.app.run("surface.revolve", turn("Turn", "Ring", "360 deg", false)).unwrap();
+    h.app.run("surface.revolve", turn("Half", "Arc", "180 deg", false)).unwrap();
+    h.app.run("surface.revolve", turn("New", "NewRing", "360 deg", true)).unwrap();
+    h.frames(4);
+    let offered = |h: &mut Harness, feature: &str| {
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":feature}})).unwrap();
+        h.frames(8);
+        let offered = h.app.dialog.as_ref().unwrap().legacy_closed_sheet;
+        assert_eq!(offered, crate::scenario::rect_of("dialog:checkbox:ui.keep_as_surface").is_some(), "{feature}");
+        offered
+    };
+    let stays = |h: &Harness| matches!(h.app.session.doc.find_feature("Turn").unwrap().kind, FeatureKind::SurfaceRevolve { stays_surface: true, .. });
+    let ring = |h: &Harness| {
+        let st = h.app.session.world_state().unwrap();
+        let b = st.body("Ring").unwrap();
+        (b.is_surface(), b.is_closed())
+    };
+    for (feature, want) in [("New", false), ("Half", false)] {
+        assert_eq!(offered(&mut h, feature), want);
+        h.step(&json!({"widget":"Cancel"})).unwrap();
+    }
+    assert!(offered(&mut h, "Turn"));
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert!(!stays(&h), "an edit left alone keeps the legacy solid");
+    assert_eq!(ring(&h), (false, true));
+    assert!(offered(&mut h, "Turn"));
+    h.step(&json!({"widget":"Keep as surface"})).unwrap();
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+    assert!(stays(&h), "Keep as surface saves stays_surface");
+    assert_eq!(ring(&h), (true, false), "the ring is a closed surface body");
+    // Saved, it is no longer a legacy feature, so the option is gone.
+    assert!(!offered(&mut h, "Turn"));
 }
 
 /// The bodies the open window's Target Bodies hold.
@@ -796,4 +844,114 @@ fn editing_a_revolve_moves_it_into_a_new_component_and_back() {
     assert!(h.app.dialog.is_none());
     assert_eq!(component_of(&h, "Main"), 0);
     assert!(!h.app.session.doc.components.iter().any(|c| c.id == component));
+}
+
+#[test]
+fn revolve_dialog_centreline_closes_profile_and_edits_angle() {
+    let mut h = Harness::new();
+    let sketch = xy_rectangle(&mut h, "Profile", [0.0, 0.0], [10.0, 20.0]);
+    let axis = vertical_id(&h.app, sketch, 0.0);
+    h.app.run("sketch.edit", json!({"sketch":"Profile"})).unwrap();
+    h.app.run("sketch.centerline", json!({"curves":[axis], "value":true})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    assert!(h.app.session.world_state().unwrap().sketch(sketch).unwrap().profiles.is_empty());
+    h.app.session.selection = vec![Sel::Feature { id: sketch }, Sel::SketchCurve { id: axis.clone(), sketch: Some(sketch) }];
+    let mut d = Dialog::for_command(&h.app, "solid.revolve").unwrap();
+    if let Kind::Revolve { angle, .. } = &mut d.kind {
+        *angle = "150 deg".into();
+    }
+    let cmds = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(cmds[0].1["profiles"], json!("all"));
+    h.app.dialog = Some(d);
+    h.frames(4);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    let turn = h.app.session.doc.features.iter().find(|f| matches!(f.kind, FeatureKind::Revolve { .. })).unwrap().name.clone();
+    let volume = |h: &Harness| {
+        h.app.session.world_state().unwrap().bodies.iter().map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume).sum::<f64>()
+    };
+    assert!((volume(&h) - std::f64::consts::PI * 100.0 * 20.0 * 150.0 / 360.0).abs() < 0.1);
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":turn}})).unwrap();
+    h.frames(4);
+    if let Kind::Revolve { angle, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *angle = "90 deg".into();
+    }
+    h.step(&json!({"widget":"OK"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    assert!((volume(&h) - std::f64::consts::PI * 100.0 * 20.0 * 90.0 / 360.0).abs() < 0.1);
+}
+
+/// The Profile and Axis picks of a Revolve started while `sketch` is open.
+fn revolve_started_in(h: &mut Harness, sketch: u64) -> (Vec<Sel>, Vec<Sel>, usize) {
+    h.app.edit_sketch(sketch);
+    h.frames(2);
+    h.app.start("solid.revolve");
+    h.frames(4);
+    let d = h.app.dialog.as_ref().unwrap();
+    (d.inputs[0].items.clone(), d.inputs[1].items.clone(), d.active)
+}
+
+/// Adds lines to a sketch as centrelines, each from its first point to its second.
+fn add_centrelines(h: &mut Harness, sketch: &str, lines: &[(&str, [[f64; 2]; 2])]) {
+    h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
+    for (id, points) in lines {
+        h.app.run("sketch.line", json!({"points": points, "ids": [id], "infer": false})).unwrap();
+        h.app.run("sketch.centerline", json!({"curves": [id], "value": true})).unwrap();
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+}
+
+#[test]
+fn revolve_from_a_sketch_takes_its_only_centreline_as_the_axis() {
+    // One centreline beside one profile: both are picked, and OK builds the ring.
+    let mut h = Harness::new();
+    let sketch = xy_rectangle(&mut h, "Profile", [10.0, 0.0], [15.0, 5.0]);
+    add_centrelines(&mut h, "Profile", &[("mid", [[0.0, 0.0], [0.0, 20.0]])]);
+    let (profile, axis, _) = revolve_started_in(&mut h, sketch);
+    assert_eq!(profile, vec![Sel::Profile { sketch, index: 0 }]);
+    assert_eq!(axis, vec![Sel::SketchCurve { id: "mid".into(), sketch: Some(sketch) }]);
+    h.step(&json!({"widget":"OK"})).unwrap();
+    h.frames(4);
+    assert!(h.app.dialog.is_none());
+    let volume: f64 =
+        h.app.session.world_state().unwrap().bodies.iter().map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume).sum();
+    assert!((volume - std::f64::consts::PI * (15.0 * 15.0 - 10.0 * 10.0) * 5.0).abs() < 0.1, "{volume}");
+
+    // Several profiles: the axis is taken, and the next pick goes to Profile.
+    let mut h = Harness::new();
+    let sketch = xy_rectangle(&mut h, "Profile", [10.0, 0.0], [15.0, 5.0]);
+    h.app.run("sketch.edit", json!({"sketch": "Profile"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [20, 0], "p1": [25, 5]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    add_centrelines(&mut h, "Profile", &[("mid", [[0.0, 0.0], [0.0, 20.0]])]);
+    let (profile, axis, active) = revolve_started_in(&mut h, sketch);
+    assert!(profile.is_empty());
+    assert_eq!(axis, vec![Sel::SketchCurve { id: "mid".into(), sketch: Some(sketch) }]);
+    assert_eq!(active, 0);
+}
+
+#[test]
+fn revolve_from_a_sketch_takes_the_profile_its_only_centreline_closes() {
+    let mut h = Harness::new();
+    let sketch = xy_rectangle(&mut h, "Profile", [0.0, 0.0], [10.0, 20.0]);
+    let side = vertical_id(&h.app, sketch, 0.0);
+    h.app.run("sketch.edit", json!({"sketch": "Profile"})).unwrap();
+    h.app.run("sketch.centerline", json!({"curves": [side], "value": true})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let (profile, axis, _) = revolve_started_in(&mut h, sketch);
+    assert_eq!(profile, vec![Sel::Feature { id: sketch }]);
+    assert_eq!(axis, vec![Sel::SketchCurve { id: side, sketch: Some(sketch) }]);
+}
+
+#[test]
+fn revolve_from_a_sketch_with_no_or_several_centrelines_leaves_the_axis_empty() {
+    for lines in [&[][..], &[("a", [[0.0, 0.0], [0.0, 20.0]]), ("b", [[-5.0, 0.0], [-5.0, 20.0]])][..]] {
+        let mut h = Harness::new();
+        let sketch = xy_rectangle(&mut h, "Profile", [10.0, 0.0], [15.0, 5.0]);
+        add_centrelines(&mut h, "Profile", lines);
+        let (profile, axis, active) = revolve_started_in(&mut h, sketch);
+        assert_eq!(profile, vec![Sel::Profile { sketch, index: 0 }]);
+        assert!(axis.is_empty(), "{axis:?}");
+        assert_eq!(active, 1, "the next pick goes to Axis");
+    }
 }

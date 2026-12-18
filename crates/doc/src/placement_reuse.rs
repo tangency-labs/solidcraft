@@ -1,9 +1,10 @@
 //! Retain a proven evaluation across changes to assembly placement. Kinds not classified yet
 //! and any cross-component or external-placement reference use the ordinary evaluator.
-//! [`placement_local_feature`] names every feature kind, with no catch-all: a new kind must be
+//! [`placement_local_feature_in`] names every feature kind, with no catch-all: a new kind must be
 //! given a rule, after checking all of its inputs, or listed as not classified.
 
 use super::{AxisRef, Document, Feature, FeatureId, FeatureKind, Model, ModelBody, ModelState, Operation, PlaneRef, ScaleAbout};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
 
@@ -30,7 +31,7 @@ impl Model {
             && !doc.has_capture_position_timeline()
             && !self.has_pending_import_checks()
             && self.placement_inputs.as_ref().is_some_and(|inputs| {
-                inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state_without_beads()))
+                inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state()))
                     && !self.is_stale()
                     && (Arc::ptr_eq(doc, &inputs.document) || (same_geometry_inputs(doc, &inputs.document) && invertible_placements(doc)))
             });
@@ -45,7 +46,7 @@ impl Model {
         self.evaluate(doc);
         self.mark_fingerprinted(doc);
         if !self.no_cache && self.primed.is_empty() && self.placement_local && invertible_placements(doc) {
-            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state_without_beads()) });
+            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state()) });
         }
         true
     }
@@ -58,10 +59,7 @@ impl Model {
     pub fn refingerprint_shared(&mut self, doc: &Arc<Document>, keep: usize) {
         let proven = !self.no_cache
             && self.primed.is_empty()
-            && self
-                .placement_inputs
-                .as_ref()
-                .is_some_and(|inputs| inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state_without_beads())))
+            && self.placement_inputs.as_ref().is_some_and(|inputs| inputs.state.upgrade().is_some_and(|state| Arc::ptr_eq(&state, &self.state())))
             && !self.is_stale();
         let known = self.evaluated_values.clone();
         #[cfg(test)]
@@ -73,7 +71,7 @@ impl Model {
         self.refingerprint_with(doc, keep, known);
         self.mark_fingerprinted(doc);
         if proven && self.placement_local && invertible_placements(doc) {
-            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state_without_beads()) });
+            self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state()) });
         }
     }
 }
@@ -139,7 +137,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
         | FeatureKind::Import { file: _, step: _, components: _, skip: _, records: _, body_index: _ }
         | FeatureKind::MeshImport { file: _, meshes: _ } => true,
         FeatureKind::Sketch { plane, sketch } => sketch.links.is_empty() && sketch.wires.is_empty() && local_plane(plane, 0),
-        FeatureKind::Extrude { sketch, profiles: _, extent, operation: Operation::NewBody, targets: _, thin: _ } => {
+        FeatureKind::Extrude { sketch, profiles: _, extent, operation: Operation::NewBody, targets: _, target_features: _, thin: _ } => {
             let crate::Extent {
                 distance: _,
                 convention: _,
@@ -168,10 +166,18 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
                 one_sided_direction: _,
                 to_ref: _,
                 from_ref: _,
+                to2_ref: _,
                 extend_to_face: _,
                 to_snapped_face: _,
+                to_next,
             } = extent;
-            to.is_none() && from.is_none() && !through_all && !through_all2 && to2.is_none() && components.get(&sketch.0) == Some(&f.component)
+            to.is_none()
+                && from.is_none()
+                && !through_all
+                && !through_all2
+                && !to_next
+                && to2.is_none()
+                && components.get(&sketch.0) == Some(&f.component)
         }
         _ => false,
     }
@@ -189,88 +195,223 @@ fn no_attachments(f: &Feature) -> bool {
     no_face_attachments(f) && no_edge_attachments(f)
 }
 
+/// What a feature did to the bodies, by position in the body lists of the state before it and
+/// the state after it: bodies it changed (before, after), removed (before) and created (after).
+#[derive(Debug, Default)]
+struct BodyDiff {
+    changed: Vec<(usize, usize)>,
+    removed: Vec<usize>,
+    created: Vec<usize>,
+}
+
+/// The two states a [`BodyDiff`] was found between, held so that their addresses name them for as
+/// long as the diff is kept.
+#[derive(Clone, Debug)]
+struct KeptDiff {
+    _before: Arc<ModelState>,
+    _after: Arc<ModelState>,
+    diff: Option<Arc<BodyDiff>>,
+    used: bool,
+}
+
+/// The body a stored face name finds in a state ([`crate::name_lookup::face_body`]), as its position
+/// in the state's bodies, with the state held so that its address names it.
+#[derive(Clone, Debug)]
+struct KeptFace {
+    body: Option<usize>,
+    used: bool,
+}
+
+/// The face names looked up in one state, by name, with the state held.
+#[derive(Clone, Debug)]
+struct KeptFaces {
+    _state: Arc<ModelState>,
+    by_name: HashMap<String, KeptFace>,
+}
+
+/// What the last evaluation's proof found out about its states, kept for the next one
+/// ([`Owners`]): the [`BodyDiff`] of each feature and the body each face name finds. A feature that
+/// evaluation took from its cache stands between the very same two states again, and both are
+/// facts about those states alone, so they are not worked out again. Walking every body of every
+/// feature's states made a command at the end of a large design cost features x bodies (#33257).
+#[derive(Clone, Debug, Default)]
+pub(super) struct Diffs {
+    diffs: HashMap<(usize, usize), KeptDiff>,
+    faces: HashMap<usize, KeptFaces>,
+}
+
+/// The component of each feature of the document ([`Document::feature`]'s first of an id), as the
+/// proof of each feature reads it, with the diffs it keeps between evaluations. It reads as the
+/// table.
+pub(super) struct Owners<'a> {
+    table: &'a HashMap<u64, u64>,
+    kept: RefCell<Diffs>,
+    /// The states of the feature being proved, as shared states: what the diff is kept under.
+    at: RefCell<Option<(Arc<ModelState>, Arc<ModelState>)>>,
+}
+
+impl std::ops::Deref for Owners<'_> {
+    type Target = HashMap<u64, u64>;
+    fn deref(&self) -> &HashMap<u64, u64> {
+        self.table
+    }
+}
+
+impl<'a> Owners<'a> {
+    /// The table with nothing kept: every diff is worked out.
+    #[cfg(test)]
+    pub(super) fn plain(table: &'a HashMap<u64, u64>) -> Self {
+        Self::new(table, Diffs::default())
+    }
+
+    pub(super) fn new(table: &'a HashMap<u64, u64>, kept: Diffs) -> Self {
+        Self { table, kept: RefCell::new(kept), at: RefCell::new(None) }
+    }
+
+    /// The next feature stands between these two states.
+    pub(super) fn at(&self, before: &Arc<ModelState>, after: &Arc<ModelState>) {
+        *self.at.borrow_mut() = Some((before.clone(), after.clone()));
+    }
+
+    /// The diffs this pass used, for the next one; the rest are let go with their states.
+    pub(super) fn finish(self) -> Diffs {
+        let mut kept = self.kept.into_inner();
+        kept.diffs.retain(|_, k| k.used);
+        kept.faces.values_mut().for_each(|k| k.by_name.retain(|_, n| n.used));
+        kept.faces.retain(|_, k| !k.by_name.is_empty());
+        kept.diffs.values_mut().for_each(|k| k.used = false);
+        kept.faces.values_mut().flat_map(|k| k.by_name.values_mut()).for_each(|n| n.used = false);
+        kept
+    }
+
+    /// The state of the feature being proved that `st` is, shared.
+    fn shared(&self, st: &ModelState) -> Option<Arc<ModelState>> {
+        let at = self.at.borrow();
+        let (b, a) = at.as_ref()?;
+        [b, a].into_iter().find(|s| std::ptr::eq(Arc::as_ptr(s), st)).cloned()
+    }
+
+    /// The position in `st`'s bodies of the body the face name `name` finds, as
+    /// [`crate::name_lookup::face_body`]: it looks over every body of the state.
+    fn face_body_index(&self, st: &ModelState, name: &str) -> Option<usize> {
+        let find = || {
+            #[cfg(test)]
+            super::cost_tests::count(|c| c.placement_body_walks += st.bodies.len());
+            let body = crate::name_lookup::face_body(st, name)?;
+            st.bodies.iter().position(|b| std::ptr::eq(b, body))
+        };
+        let Some(shared) = self.shared(st) else { return find() };
+        let mut kept = self.kept.borrow_mut();
+        let in_state = kept.faces.entry(Arc::as_ptr(&shared) as usize).or_insert_with(|| KeptFaces { _state: shared, by_name: HashMap::new() });
+        if let Some(found) = in_state.by_name.get_mut(name) {
+            found.used = true;
+            return found.body;
+        }
+        let body = find();
+        in_state.by_name.insert(name.to_string(), KeptFace { body, used: true });
+        body
+    }
+
+    /// What a feature between `before` and `after` did to the bodies; `None` when two bodies of a
+    /// state share a name.
+    fn diff(&self, before: &ModelState, after: &ModelState) -> Option<Arc<BodyDiff>> {
+        if let Some((b, a)) = self.at.borrow().as_ref()
+            && std::ptr::eq(Arc::as_ptr(b), before)
+            && std::ptr::eq(Arc::as_ptr(a), after)
+        {
+            let key = (Arc::as_ptr(b) as usize, Arc::as_ptr(a) as usize);
+            let mut kept = self.kept.borrow_mut();
+            let entry = kept.diffs.entry(key).or_insert_with(|| KeptDiff {
+                _before: b.clone(),
+                _after: a.clone(),
+                diff: body_diff(before, after).map(Arc::new),
+                used: false,
+            });
+            entry.used = true;
+            return entry.diff.clone();
+        }
+        body_diff(before, after).map(Arc::new)
+    }
+}
+
+/// What a feature did to the bodies between `before` and `after`: every body of both states is
+/// walked. `None` when two bodies of a state share a name.
+fn body_diff(before: &ModelState, after: &ModelState) -> Option<BodyDiff> {
+    #[cfg(test)]
+    super::cost_tests::count(|c| c.placement_body_walks += before.bodies.len() + after.bodies.len());
+    let before_by_name: HashMap<&str, usize> = before.bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    let after_by_name: HashMap<&str, usize> = after.bodies.iter().enumerate().map(|(i, b)| (b.name.as_str(), i)).collect();
+    if before_by_name.len() != before.bodies.len() || after_by_name.len() != after.bodies.len() {
+        return None;
+    }
+    let mut diff = BodyDiff::default();
+    for (i, old) in before.bodies.iter().enumerate() {
+        match after_by_name.get(old.name.as_str()) {
+            Some(&j) if after.bodies[j].body.same(&old.body) => {}
+            Some(&j) => diff.changed.push((i, j)),
+            None => diff.removed.push(i),
+        }
+    }
+    for (j, now) in after.bodies.iter().enumerate() {
+        if !before_by_name.contains_key(now.name.as_str()) {
+            diff.created.push(j);
+        }
+    }
+    Some(diff)
+}
+
 /// [`Document::model_body_component`] of `body`, its feature's component taken from `components`
 /// (every feature of `doc`, the first of an id as [`Document::feature`] finds it) instead of
-/// searching the timeline: [`placement_local_feature`] asks it of every body of every state.
+/// searching the timeline: [`placement_local_feature_in`] asks it of every body of every state.
 pub(super) fn body_component(doc: &Document, components: &HashMap<u64, u64>, body: &ModelBody) -> u64 {
     doc.model_body_component_with(body, |f| components.get(&f).copied())
 }
 
-fn owned(doc: &Document, components: &HashMap<u64, u64>, body: &ModelBody, own: u64) -> bool {
+fn owned(doc: &Document, components: &Owners, body: &ModelBody, own: u64) -> bool {
     body.component == own && body_component(doc, components, body) == own
 }
 
-fn body_owned_by(doc: &Document, components: &HashMap<u64, u64>, st: &ModelState, name: &str, own: u64) -> bool {
+fn body_owned_by(doc: &Document, components: &Owners, st: &ModelState, name: &str, own: u64) -> bool {
     st.body(name).is_some_and(|b| owned(doc, components, b, own))
 }
 
-fn own_sketch(doc: &Document, components: &HashMap<u64, u64>, sketch: u64, own: u64) -> bool {
+fn own_sketch(doc: &Document, components: &Owners, sketch: u64, own: u64) -> bool {
     components.get(&sketch) == Some(&own) && doc.sketch(sketch).is_ok_and(|s| s.wires.is_empty())
 }
 
 /// Whether every cosmetic thread record `f` made is on a body of component `own`: a thread, or a
 /// pattern's or mirror's copy of one, looks on other components' bodies when its own have no face there.
-fn threads_owned_by(doc: &Document, components: &HashMap<u64, u64>, after: &ModelState, f: &Feature, own: u64) -> bool {
+fn threads_owned_by(doc: &Document, components: &Owners, after: &ModelState, f: &Feature, own: u64) -> bool {
     after.threads.iter().filter(|t| t.feature == f.id).all(|t| body_owned_by(doc, components, after, &t.body, own))
 }
 
-fn face_names_owned_by(doc: &Document, components: &HashMap<u64, u64>, st: &ModelState, f: &Feature, own: u64) -> bool {
-    f.face_names.iter().filter(|n| !n.is_empty()).all(|n| crate::name_lookup::face_body(st, n).is_some_and(|b| owned(doc, components, b, own)))
+pub(super) fn face_names_owned_by(doc: &Document, components: &Owners, st: &ModelState, f: &Feature, own: u64) -> bool {
+    f.face_names
+        .iter()
+        .filter(|n| !n.is_empty())
+        .all(|n| components.face_body_index(st, n).and_then(|i| st.bodies.get(i)).is_some_and(|b| owned(doc, components, b, own)))
 }
 
 /// Whether every body modified, removed, or created between `before` and `after` belongs strictly
 /// to component `own` (and, when `require_any` is true, at least one body in `own` changed).
-fn modified_or_created_bodies_owned_by(
+pub(super) fn modified_or_created_bodies_owned_by(
     doc: &Document,
-    components: &HashMap<u64, u64>,
+    components: &Owners,
     before: &ModelState,
     after: &ModelState,
     own: u64,
     require_any: bool,
 ) -> bool {
     let own_body = |b: &ModelBody| owned(doc, components, b, own);
-    let before_by_name: HashMap<&str, &super::ModelBody> = before.bodies.iter().map(|b| (b.name.as_str(), b)).collect();
-    let after_by_name: HashMap<&str, &super::ModelBody> = after.bodies.iter().map(|b| (b.name.as_str(), b)).collect();
-    if before_by_name.len() != before.bodies.len() || after_by_name.len() != after.bodies.len() {
-        return false;
-    }
-    let mut any = false;
-    for old in &before.bodies {
-        match after_by_name.get(old.name.as_str()) {
-            Some(now) if now.body.same(&old.body) => {}
-            Some(now) => {
-                any = true;
-                if !own_body(old) || !own_body(now) {
-                    return false;
-                }
-            }
-            None => {
-                any = true;
-                if !own_body(old) {
-                    return false;
-                }
-            }
-        }
-    }
-    for now in &after.bodies {
-        if !before_by_name.contains_key(now.name.as_str()) {
-            any = true;
-            if !own_body(now) {
-                return false;
-            }
-        }
-    }
-    !require_any || any
+    let Some(diff) = components.diff(before, after) else { return false };
+    let any = !(diff.changed.is_empty() && diff.removed.is_empty() && diff.created.is_empty());
+    diff.changed.iter().all(|&(i, j)| own_body(&before.bodies[i]) && own_body(&after.bodies[j]))
+        && diff.removed.iter().all(|&i| own_body(&before.bodies[i]))
+        && diff.created.iter().all(|&j| own_body(&after.bodies[j]))
+        && (!require_any || any)
 }
 
-fn boolean_targets_local(
-    doc: &Document,
-    components: &HashMap<u64, u64>,
-    st: &ModelState,
-    scope: &Feature,
-    op: Operation,
-    targets: &[String],
-) -> bool {
+fn boolean_targets_local(doc: &Document, components: &Owners, st: &ModelState, scope: &Feature, op: Operation, targets: &[String]) -> bool {
     let effective: &[String] = if targets.is_empty() { &scope.participants } else { targets };
     if op == Operation::NewBody {
         return effective.iter().all(|n| n != "*" && body_owned_by(doc, components, st, n, scope.component));
@@ -287,7 +428,7 @@ fn boolean_targets_local(
 
 fn boolean_body_targets_local(
     doc: &Document,
-    components: &HashMap<u64, u64>,
+    components: &Owners,
     st: &ModelState,
     scope: &Feature,
     op: Operation,
@@ -302,7 +443,7 @@ fn boolean_body_targets_local(
     targets.iter().all(|n| body_owned_by(doc, components, st, &n.0, scope.component))
 }
 
-fn local_axis(doc: &Document, components: &HashMap<u64, u64>, axis: &AxisRef, own: u64) -> bool {
+fn local_axis(doc: &Document, components: &Owners, axis: &AxisRef, own: u64) -> bool {
     match axis {
         AxisRef::SketchAxis { axis: _ }
         | AxisRef::World { axis: _ }
@@ -313,7 +454,7 @@ fn local_axis(doc: &Document, components: &HashMap<u64, u64>, axis: &AxisRef, ow
     }
 }
 
-fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<u64, u64>, pattern: &crate::PatternKind, own: u64) -> bool {
+fn local_pattern_kind(doc: &Document, before: &ModelState, components: &Owners, pattern: &crate::PatternKind, own: u64) -> bool {
     match pattern {
         crate::PatternKind::Rectangular {
             dir1: _,
@@ -369,6 +510,7 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
             from_seed: _,
             skip: _,
             skip_members: _,
+            straight_spacing: _,
         } => match path_body {
             Some(body) => body_owned_by(doc, components, before, &body.0, own),
             None => own_sketch(doc, components, path_sketch.0, own),
@@ -378,7 +520,7 @@ fn local_pattern_kind(doc: &Document, before: &ModelState, components: &HashMap<
 
 fn local_replayed_features(
     doc: &Document,
-    components: &HashMap<u64, u64>,
+    components: &Owners,
     f: &Feature,
     before: &ModelState,
     after: &ModelState,
@@ -437,7 +579,13 @@ fn local_replayed_features(
 /// Any unknown variant or any reference outside `f.component` conservatively returns `false`,
 /// keeping the design on the ordinary evaluation path. `components` holds the component of every
 /// feature of `doc`, the first of an id ([`Document::feature`]'s).
+#[cfg(test)]
 pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &ModelState, after: &ModelState, components: &HashMap<u64, u64>) -> bool {
+    placement_local_feature_in(doc, f, before, after, &Owners::plain(components))
+}
+
+/// Whether `f` is placement-local, with the diffs and face lookups a pass keeps ([`Owners`]).
+pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &ModelState, after: &ModelState, components: &Owners) -> bool {
     if f.profile_frame.is_some() {
         return false;
     }
@@ -472,7 +620,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         | FeatureKind::Cone { base: _, axis: _, radius: _, top_radius: _, height: _, operation, references } => {
             no_attachments(f) && references.is_empty() && boolean_targets_local(doc, components, before, f, *operation, &[])
         }
-        FeatureKind::Extrude { sketch, profiles: _, extent, operation, targets, thin: _ } => {
+        FeatureKind::Extrude { sketch, profiles: _, extent, operation, targets, target_features, thin: _ } => {
             let crate::Extent {
                 distance: _,
                 convention: _,
@@ -499,17 +647,22 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 one_sided_direction: _,
                 to_ref,
                 from_ref,
+                to2_ref,
                 extend_to_face: _,
                 to_snapped_face: _,
+                to_next,
                 through_all_to_corner: _,
                 through_all_by_direction: _,
             } = extent;
             no_attachments(f)
+                && target_features.is_empty()
                 && to.is_none()
                 && from.is_none()
                 && to2.is_none()
+                && !to_next
                 && to_ref.is_none()
                 && from_ref.is_none()
+                && to2_ref.is_none()
                 && picked_placements.is_empty()
                 && own_sketch(doc, components, sketch.0, f.component)
                 && boolean_body_targets_local(doc, components, before, f, *operation, targets)
@@ -521,15 +674,19 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             angle: _,
             operation,
             targets,
+            target_features,
             angle2: _,
             symmetric: _,
             convention: _,
             join_profile_arcs: _,
             join_profile_curves: _,
             to,
+            to_ref,
         } => {
             no_attachments(f)
+                && target_features.is_empty()
                 && to.is_none()
+                && to_ref.is_none()
                 && own_sketch(doc, components, sketch.0, f.component)
                 && local_axis(doc, components, axis, f.component)
                 && boolean_body_targets_local(doc, components, before, f, *operation, targets)
@@ -548,6 +705,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             rail_fit: _,
             operation,
             targets,
+            target_features,
             whole_curves: _,
         } => {
             let path_ok = match path_body {
@@ -558,13 +716,26 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 }
             };
             no_attachments(f)
+                && target_features.is_empty()
                 && own_sketch(doc, components, sketch.0, f.component)
                 && path_ok
                 && rails.iter().flat_map(crate::SweepRail::sketches).all(|sketch| own_sketch(doc, components, sketch.0, f.component))
                 && boolean_body_targets_local(doc, components, before, f, *operation, targets)
         }
-        FeatureKind::Loft { sections, operation, targets, rails, rail_fit: _, centerline, connectors: _, leave: _, continuity: _ } => {
+        FeatureKind::Loft {
+            sections,
+            operation,
+            targets,
+            target_features,
+            rails,
+            rail_fit: _,
+            centerline,
+            connectors: _,
+            leave: _,
+            continuity: _,
+        } => {
             no_attachments(f)
+                && target_features.is_empty()
                 && !sections.is_empty()
                 && sections.iter().all(|s| own_sketch(doc, components, s.sketch.0, f.component))
                 && rails
@@ -586,6 +757,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             turn: _,
             tangent_chain: _,
             edge_radii: _,
+            overflow: _,
         }
         | FeatureKind::Chamfer { edges: _, distance: _, distance2: _, angle: _, flip: _, body, tangent_chain: _ } => {
             no_face_attachments(f)
@@ -637,6 +809,8 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             from_position: _,
             position_in_component: _,
             face_as_drawn: _,
+            half_turn_flanks: _,
+            drilled_then_sized: _,
             far: _,
             clearance: _,
         } => {
@@ -666,6 +840,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             starts: _,
             ease_out: _,
             to_bottom: _,
+            clearance: _,
             tip: _,
             chamfer_angle: _,
             chamfer_depth: _,
@@ -696,7 +871,9 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             placements,
             components: pat_components,
             occurrences: _,
+            seeds: _,
             join: _,
+            blend_copies_together: _,
         } => {
             if !no_attachments(f) || !pat_components.is_empty() || doc.is_component_pattern(f.id) || !placements.is_empty() {
                 return false;
@@ -720,16 +897,30 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 local_replayed_features(doc, components, f, before, after, features)
             }
         }
-        FeatureKind::Move { bodies, translate: _, rotate_axis: _, rotate_about, origin: _, angle: _, copy: _, copy_frames: _, carry, leave } => {
+        FeatureKind::Move {
+            bodies,
+            body_features,
+            translate: _,
+            rotate_axis: _,
+            rotate_about,
+            origin: _,
+            angle: _,
+            copy: _,
+            copy_frames: _,
+            carry,
+            leave,
+        } => {
             no_attachments(f)
+                && body_features.is_empty()
                 && rotate_about.is_none()
                 && carry.is_empty()
                 && leave.is_empty()
                 && !bodies.is_empty()
                 && bodies.iter().all(|b| body_owned_by(doc, components, before, &b.0, f.component))
         }
-        FeatureKind::Scale { bodies, origin: _, about, factor: _, factors: _, keeps_thread_records: _ } => {
+        FeatureKind::Scale { bodies, body_features, origin: _, about, factor: _, factors: _, keeps_thread_records: _ } => {
             no_attachments(f)
+                && body_features.is_empty()
                 && matches!(about, None | Some(ScaleAbout::Centre))
                 && !bodies.is_empty()
                 && bodies.iter().all(|b| body_owned_by(doc, components, before, &b.0, f.component))
@@ -737,6 +928,8 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         FeatureKind::Split {
             body,
             plane,
+            keep_name_at: _,
+            plane_trim,
             tool,
             tool_plane: _,
             tool_sheet: _,
@@ -748,7 +941,9 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             extend: _,
             whole_curves: _,
         } => {
-            let tool_ok = if let Some(sk) = sketch {
+            let tool_ok = if let Some(trim) = plane_trim {
+                trim.planes.iter().all(|plane| local_plane(plane, 0))
+            } else if let Some(sk) = sketch {
                 own_sketch(doc, components, sk.0, f.component)
             } else if let Some(t) = tool {
                 body_owned_by(doc, components, before, &t.body.0, f.component)
@@ -764,6 +959,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         FeatureKind::Combine {
             target,
             tools,
+            tool_features,
             operation: _,
             keep_tools: _,
             offset: _,
@@ -774,6 +970,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         } => {
             // A placed tool (#23542) is moved by constraints on references outside its own body.
             placement.is_empty()
+                && tool_features.is_empty()
                 && no_edge_attachments(f)
                 && face_names_owned_by(doc, components, before, f, f.component)
                 && body_owned_by(doc, components, before, &target.0, f.component)
@@ -802,6 +999,8 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             end_setback: _,
             start_extension: _,
             end_extension: _,
+            k_factor: _,
+            bend_allowance: _,
             profile,
         } => {
             // A flange from a profile sketch (#3516) is reused only with its own sketch.
@@ -916,11 +1115,11 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         FeatureKind::FrameTrim { members, to, end: _, gap: _ } => {
             no_attachments(f)
                 && !members.is_empty()
-                && members.iter().all(|m| doc.find_feature(m.feature.as_ref()).is_some_and(|mf| mf.component == f.component))
+                && members.iter().all(|m| doc.feature(m.feature.0).is_some_and(|mf| mf.component == f.component))
                 && !to.is_empty()
                 && to.iter().all(|target| match target {
                     crate::frame::TrimTarget::Member { member, side: _ } => {
-                        doc.find_feature(member.feature.as_ref()).is_some_and(|mf| mf.component == f.component)
+                        doc.feature(member.feature.0).is_some_and(|mf| mf.component == f.component)
                     }
                     crate::frame::TrimTarget::Plane { plane } => local_plane(plane, 0),
                     // A point, line or face may be any model or sketch object: never reused.
@@ -945,12 +1144,12 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         // A pipe reads its path (the named curves of one sketch, mapped into the pipe's frame, or a
         // chain of one body's edges) and the bodies it cuts or joins: the inputs of a Sweep without
         // a profile sketch or rails.
-        FeatureKind::Pipe { path_sketch, path: _, path_body, path_edges: _, diameter: _, wall: _, operation, targets } => {
+        FeatureKind::Pipe { path_sketch, path: _, path_body, path_edges: _, diameter: _, wall: _, operation, targets, target_features } => {
             let path_ok = match path_body {
                 Some(body) => body_owned_by(doc, components, before, &body.0, f.component),
                 None => own_sketch(doc, components, path_sketch.0, f.component),
             };
-            no_attachments(f) && path_ok && boolean_body_targets_local(doc, components, before, f, *operation, targets)
+            no_attachments(f) && target_features.is_empty() && path_ok && boolean_body_targets_local(doc, components, before, f, *operation, targets)
         }
         // A coil reads its axis, its section's sketch when it has one, and the bodies it cuts or
         // joins. An axis on the coil's sketch (no sketch named) needs that sketch to be its own. A
@@ -974,6 +1173,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
             end_cut: _,
             operation,
             targets,
+            target_features,
         } => {
             let sketch_ok = sketch.is_none_or(|sk| own_sketch(doc, components, sk.0, f.component));
             let axis_ok = match axis_ref {
@@ -982,13 +1182,17 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
                 Some(AxisRef::World { axis: _ }) => false,
                 Some(axis) => local_axis(doc, components, axis, f.component),
             };
-            no_attachments(f) && sketch_ok && axis_ok && boolean_body_targets_local(doc, components, before, f, *operation, targets)
+            no_attachments(f)
+                && target_features.is_empty()
+                && sketch_ok
+                && axis_ok
+                && boolean_body_targets_local(doc, components, before, f, *operation, targets)
         }
         // A construction plane given by numbers, or offset, flipped or turned from one, reads
         // nothing of the model and makes no body.
         FeatureKind::ConstructionPlane { plane } => no_attachments(f) && local_plane(plane, 0),
         // Defined by faces, edges or points of the model, which may be any component's.
-        FeatureKind::ConstructionAxis { def: _ } | FeatureKind::ConstructionPoint { def: _ } => false,
+        FeatureKind::ConstructionAxis { .. } | FeatureKind::ConstructionPoint { def: _ } => false,
         // Holds what a newer version wrote; this one cannot tell what it reads.
         FeatureKind::NewerFileFeature { .. } => false,
         // Records the occurrences' placements: it reads them by definition.
@@ -1007,6 +1211,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         | FeatureKind::DeleteFace { .. }
         | FeatureKind::BoundingSolid { .. }
         | FeatureKind::FrameGusset { .. }
+        | FeatureKind::FrameJointPlate { .. }
         | FeatureKind::FrameEndCap { .. }
         | FeatureKind::FrameEndPlate { .. }
         | FeatureKind::FramePlate { .. }
@@ -1015,6 +1220,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         | FeatureKind::ReplaceFace { .. }
         | FeatureKind::Align { .. }
         | FeatureKind::CellGrid { .. }
+        | FeatureKind::LivingHinge { .. }
         | FeatureKind::TabSlot { .. }
         | FeatureKind::ShaftSpline { .. }
         | FeatureKind::SheetCornerJoin { .. }
@@ -1047,6 +1253,7 @@ pub(super) fn placement_local_feature(doc: &Document, f: &Feature, before: &Mode
         | FeatureKind::SurfaceNetwork { .. }
         | FeatureKind::SurfaceMatch { .. }
         | FeatureKind::SurfaceFair { .. }
+        | FeatureKind::SurfaceRebuild { .. }
         | FeatureKind::SurfaceMorph { .. }
         | FeatureKind::SurfaceTrim { .. }
         | FeatureKind::SurfaceFillet { .. }
@@ -1073,8 +1280,11 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         params,
         features,
         marker,
-        next_id,
+        // `next_id` only hands out ids: every field whose values it numbers is compared here,
+        // so a placement that takes an id leaves every evaluation input as it was (#1147).
+        next_id: _,
         reserved_body_names,
+        first_box_picks,
         components,
         occurrences: _,
         assembly: _,
@@ -1095,8 +1305,12 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         canvases,
         param_comments,
         text_params,
+        // User parameter groups organize the window without changing geometry inputs.
+        user_parameter_groups: _,
         next_component_color_index: _,
         materials,
+        // Display only: which file colour shows over a material's look.
+        file_materials: _,
         print_faces,
         // Read only by robot exports: no feature's geometry depends on it.
         collision_shapes: _,
@@ -1126,6 +1340,7 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         annotations: _,
         // Plugin data is kept beside the design; no feature reads it.
         plugin_data: _,
+        plugin_data_omissions: _,
         // Review pictures: no feature reads them.
         markup_images: _,
         // Display only: where a plugin's canvas is drawn shapes nothing.
@@ -1136,7 +1351,10 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         kernel: _,
         // Weld graphics do not feed feature evaluation.
         welds: _,
+        weld_execution_class: _,
         bend_notes: _,
+        // The names of deleted features only label error messages.
+        deleted_feature_names: _,
     } = a;
     (Arc::ptr_eq(render, &b.render) || *render == b.render)
         && *format == b.format
@@ -1149,8 +1367,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         && features.len() == b.features.len()
         && features.iter().zip(&b.features).all(|(a, b)| same_feature(a, b))
         && *marker == b.marker
-        && *next_id == b.next_id
         && *reserved_body_names == b.reserved_body_names
+        && *first_box_picks == b.first_box_picks
         && components.len() == b.components.len()
         && components.iter().zip(&b.components).all(|(a, b)| same_eval_component(a, b))
         && *sheet == b.sheet
@@ -1215,13 +1433,18 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         plain_face_names,
         participants,
         touching,
+        keep_removed,
+        kept_names,
+        requested_kept_names: _, // Naming provenance never changes evaluated geometry.
+        split_names,
         shell_piece_order,
         kernel_piece_order,
         least_face_piece_order,
+        name_kept_by,
         section_face_order,
         plate_face_history,
         pattern_names_in_order,
-        inserted,
+        made_component,
         link_faces,
         link_threads,
         profile_frame,
@@ -1240,14 +1463,18 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *plain_face_names == b.plain_face_names
         && *participants == b.participants
         && *touching == b.touching
+        && *keep_removed == b.keep_removed
+        && *kept_names == b.kept_names
+        && *split_names == b.split_names
         && *profile_frame == b.profile_frame
         && *shell_piece_order == b.shell_piece_order
         && *kernel_piece_order == b.kernel_piece_order
         && *least_face_piece_order == b.least_face_piece_order
+        && *name_kept_by == b.name_kept_by
         && *section_face_order == b.section_face_order
         && *plate_face_history == b.plate_face_history
         && *pattern_names_in_order == b.pattern_names_in_order
-        && *inserted == b.inserted
+        && *made_component == b.made_component
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads
         && match (kind, &b.kind) {

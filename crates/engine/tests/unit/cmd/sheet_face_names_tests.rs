@@ -1,3 +1,5 @@
+#[cfg(feature = "solidcore")]
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
@@ -58,6 +60,7 @@ fn point(s: &Session, name: &str) -> Vec3 {
     solidcraft_doc::naming::named_face_point(&s.model.state(), None, name).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
+#[cfg(feature = "solidcore")]
 /// A sheet's faces are named by the model, after what made each (#7990): a panel's faces after
 /// the feature that made it and the face of the rim it stands on (`F<flange>:top:F<base>:side:l2`,
 /// the right flange on the base's sketch line `l2`), a bend's after its panel's maker, a rim after
@@ -167,6 +170,7 @@ fn a_contour_flanges_first_leg_names_its_rims_as_the_others_do() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// `p` lies on face `face` of `body`, on its exact geometry: within rounding at the part's scale
 /// of the plane the face lies on, and inside the boundary its edges trace there (each a line,
 /// counted by crossings).
@@ -197,7 +201,7 @@ fn on_planar_face(body: &solidcraft_kernel::Body, face: usize, p: Vec3) {
             let distance = {
                 let (dx, dy) = (b.0 - a.0, b.1 - a.1);
                 let t = (-(a.0 * dx + a.1 * dy) / (dx * dx + dy * dy)).clamp(0.0, 1.0);
-                (a.0 + t * dx).hypot(a.1 + t * dy)
+                (a.0 + t * dx).det_hypot(a.1 + t * dy)
             };
             assert!(distance > rounding, "{p:?} is on the boundary of face {face}");
             if (a.1 > 0.0) != (b.1 > 0.0) && a.0 + (b.0 - a.0) * (0.0 - a.1) / (b.1 - a.1) > 0.0 {
@@ -406,7 +410,6 @@ fn sheet_drilled_holes_keep_their_names_after_a_point_is_deleted() {
         run(&mut s, "sketch.finish", json!({}));
         let mut hole = json!({"sketch": "DrillPoints", "points": ["p1", "p2", "p3"], "diameter": diameter});
         if let Some(depth) = depth {
-            hole["extent"] = json!("blind");
             hole["depth"] = json!(depth);
         }
         run(&mut s, "solid.hole", hole);

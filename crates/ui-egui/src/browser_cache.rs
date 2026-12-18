@@ -45,7 +45,7 @@ impl ComponentRow {
 }
 
 pub(super) struct ComponentGroup {
-    pub id: u64,
+    pub id: solidcraft_engine::doc::ids::ObjectId,
     pub key: String,
     pub label: String,
     /// How many placements it holds, groups inside it included.
@@ -76,7 +76,7 @@ impl ComponentGroup {
         })
     }
 
-    pub fn any_group(&self, test: &impl Fn(u64) -> bool) -> bool {
+    pub fn any_group(&self, test: &impl Fn(solidcraft_engine::doc::ids::ObjectId) -> bool) -> bool {
         self.rows.iter().any(|r| match r {
             ComponentRow::Placement(_) => false,
             ComponentRow::Group(g) => test(g.id) || g.any_group(test),
@@ -103,7 +103,7 @@ fn arrange_components(
         doc: &Document,
         comp: u64,
         prefix: &str,
-        id: u64,
+        id: solidcraft_engine::doc::ids::ObjectId,
         left: usize,
         take: &mut dyn FnMut(&str) -> Option<ComponentRow>,
     ) -> Option<ComponentGroup> {
@@ -121,7 +121,7 @@ fn arrange_components(
     }
     let order = doc.ordered_entries(comp, "components", None);
     // Groups first, so a placement inside a group is never also listed loose.
-    let mut groups: HashMap<u64, ComponentGroup> = HashMap::new();
+    let mut groups: HashMap<solidcraft_engine::doc::ids::ObjectId, ComponentGroup> = HashMap::new();
     for e in &order {
         if let BrowserEntry::Group(id) = e {
             groups.extend(build(doc, comp, prefix, *id, solidcraft_engine::doc::MAX_GROUP_NESTING, &mut take).map(|g| (*id, g)));
@@ -161,7 +161,7 @@ impl Row {
 }
 
 pub(super) struct Group {
-    pub id: u64,
+    pub id: solidcraft_engine::doc::ids::ObjectId,
     pub key: String,
     pub label: String,
     /// How many items it holds, groups inside it included.
@@ -196,7 +196,7 @@ impl Group {
     }
 
     /// Does `test` hold for any subgroup inside this group (at any nesting depth)?
-    pub fn any_group(&self, test: &impl Fn(u64) -> bool) -> bool {
+    pub fn any_group(&self, test: &impl Fn(solidcraft_engine::doc::ids::ObjectId) -> bool) -> bool {
         self.rows.iter().any(|r| match r {
             Row::Item(_) => false,
             Row::Group(g) => test(g.id) || g.any_group(test),

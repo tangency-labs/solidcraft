@@ -339,6 +339,16 @@ is fitted to the sketch tubes and the first.
 In the dialog a point-to-point tube is one **Path** row ("Tube n: a → b"). A first point waits with the
 prompt "Pick the second point" and is not a row yet.
 
+Pointing at a **Path** row lights its member in the view, and pointing at a member lights its row,
+scrolled into view while the list is open. The Endplate Connector's **Member Ends** rows and their
+plates light each other the same way. In both lists a click in the view on something already picked,
+or on its member or plate, keeps it and marks its row until the pointer is on another row or item;
+a member stands for its whole row, a tube between two points too. The row's ✕, or Ctrl+click in the
+view (Shift+click too, unless Preferences make Shift only add), takes it out. Ctrl also hides the
+preview, so a Ctrl+click lands on what the member or plate covers: the sketch line or the end face.
+A curved path lights only through its first curve's row, and a continuous path through none. Like every list of picked
+items, these show ten rows before they scroll.
+
 **Lined-up sections.** Under Auto the sections of all tubes are lined up: up is the sketch's normal
 and the outer tubes run round the outline anticlockwise, so square and rectangular sections meet wall
 to wall in any plane. A tube drawn against that direction is reversed; its face names stay the same.
@@ -893,3 +903,32 @@ Face indices in this example are illustrative: obtain the current exact picks fr
 The entire contact strip must fit on material on both finite faces. Oversize legs/thickness, holes crossing a contact strip, parallel faces and lost or replaced supports return an error. The supporting bodies stay separate and unchanged; the gusset is not a weld or a strength calculation. The first tool requires planar faces. Curved/coped supports and fastener patterns remain separate work.
 
 Edit Feature restores both exact picks and dimensions; preview, undo/redo and save/reopen use the same command. Frame-member supports also retain the producing sketch line, so another line cannot silently take over an attachment through a reused body name.
+
+## Joint plates
+
+`frame.joint_plate` lays a flat plate over the frame members meeting at a joint, such as the node
+of a truss where braces meet a chord. Pick a planar face of one member on the side the plate goes,
+and the 2 to 6 member bodies meeting there. The plate sits on the highest member face; its outline
+runs from member to member, each corner `reach` from the joint along its member. With
+`sides: both` a second plate goes under the lowest face. A member whose face stops 0.5 mm or more
+short of a plate gets a packer filling the gap; a thinner gap gets none and is reported. Hole
+lines along each member (`lines: one|two`) are cut through the plate and the packers, and
+`fit_holes` sets each member's reach to the shortest that fits that many holes. A member's holes
+stop `edge_distance` short of its own end, where the plate reaches past it. One feature can
+plate up to 64 joints; the bodies are named `Joint plate`, `Joint plate (2)`… with each joint's
+packers, `Joint plate packer N`, after its plates.
+
+```json
+{"command":"frame.joint_plate","params":{"joints":[{"face":{"body":"Chord","index":3,"face":[-400,0,50]},"members":[{"body":"Chord"},{"body":"Brace"},{"body":"Brace (2)"}]}],"reach":"260 mm","thickness":"10 mm","sides":"one","lines":"one","pitch":"60 mm"}}
+```
+
+The other settings are `edges` (`straight` or `arc`), `cutback` (corner cut-back), `setback`
+(edge set-back), `pattern` (`opposite` or `staggered` for two lines), `hole_diameter`,
+`edge_distance`, `gauge`, `end_clearance` and a member's own `reach`. `frame.joint_plate.check`
+`{feature}` reads a joint plate's layout without changing anything: the packers it adds, gaps too
+thin to pack, an arc refused or a cut-back limited, and members that can't fit their holes.
+
+The members must be rectangular or square hollow sections, square to the plate (not turned about
+their axes), parallel to it and meeting at one point within 0.5 mm. For now a joint plate makes
+no holes in the members, no welds and follows no rule set: hole sizes and distances are what you
+enter.

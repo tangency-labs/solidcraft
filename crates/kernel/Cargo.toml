@@ -13,6 +13,9 @@ workspace = true
 solidcraft-kernel-api = { workspace = true }
 # The placement maths every build has, kernel or none (docs/design/kernel-layer.md §3): neutral.
 cad-geom = { workspace = true }
+# The plain values and the open spline maths the stub build's Forms stand-ins name (`stub::form_services`).
+cad-values = { workspace = true }
+solidcore-nurbs = { workspace = true }
 # solidcore's adapter, the kernel we ship (docs/design/kernel-layer.md §1, §12 step 10), with the
 # `solidcore` feature (on by default). This crate names no solidcore crate itself; `cargo xtask
 # layers` keeps it that way.
@@ -42,6 +45,7 @@ default = ["solidcore"]
 solidcore = ["dep:solidcraft-kernel-solidcore"]
 # Solidcore's own profiler, written as JSON Lines through `write_kernel_profiles`.
 solidcore-profile = ["solidcore", "solidcraft-kernel-solidcore/solidcore-profile"]
+solidcore-attempts = ["solidcore", "solidcraft-kernel-solidcore/solidcore-attempts"]
 # Open CASCADE (OCCT) as a second kernel beside solidcore, for measurement only
 # (docs/kernel-support.md). Off by default; no build we ship, no release and no CI job turns it on.
 backend-occt = ["solidcore", "solidcraft-kernel-solidcore/backend-occt"]

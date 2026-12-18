@@ -204,10 +204,27 @@ fn should_try_next_go(status: u16, body: &Value) -> bool {
     false
 }
 
+/// Normalize a tool's top-level JSON schema so strict OpenAI-compatible,
+/// Anthropic/Messages, and Responses endpoints always see an object schema
+/// with a `"properties"` object (for example, when a parameterless plugin or
+/// app tool has `{"type": "object"}` without `"properties"`).
+fn normalize_tool_schema(schema: Option<&Value>) -> Value {
+    let Some(mut obj) = schema.and_then(Value::as_object).cloned() else {
+        return json!({"type": "object", "properties": {}});
+    };
+    if obj.get("type").is_none() {
+        obj.insert("type".to_string(), Value::String("object".to_string()));
+    }
+    if obj.get("type").and_then(Value::as_str) == Some("object") && !obj.get("properties").is_some_and(Value::is_object) {
+        obj.insert("properties".to_string(), Value::Object(Map::new()));
+    }
+    Value::Object(obj)
+}
+
 /// The shared `(name, description, params)` of one OpenAI function tool, if it has one.
 fn go_fn_parts(t: &Value) -> Option<(&Value, &str, Value)> {
     let f = t.get("function")?;
-    let params = f.get("parameters").cloned().unwrap_or(json!({"type": "object"}));
+    let params = normalize_tool_schema(f.get("parameters"));
     Some((f.get("name")?, f.get("description").and_then(Value::as_str).unwrap_or(""), params))
 }
 
@@ -949,6 +966,7 @@ pub struct ApiBackend {
     cmds: Option<Sender<Cmd>>,
     events: Receiver<Event>,
     cancel: Arc<AtomicBool>,
+    live_note: Arc<std::sync::Mutex<Option<String>>>,
     mcp: Option<ProcessHandle>,
 }
 
@@ -972,6 +990,8 @@ impl ApiBackend {
         let (ev_tx, events) = channel::<Event>();
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
+        let live_note = Arc::new(std::sync::Mutex::new(None));
+        let worker_live_note = live_note.clone();
         let wake: Arc<dyn Fn() + Send + Sync> = Arc::from(ctx.wake);
         let conversation = crate::worker::spawn("agent conversation", move || {
             let mut w = Worker {
@@ -982,6 +1002,7 @@ impl ApiBackend {
                 tool_names: Vec::new(),
                 history: Vec::new(),
                 note: super::acp::SYSTEM_NOTE.to_string(),
+                live_note: worker_live_note,
                 session_id,
                 gemini_sigs: Default::default(),
                 events: ev_tx,
@@ -997,7 +1018,7 @@ impl ApiBackend {
         // No thread for the conversation (#26214): the start fails with the system's reason. The
         // refused work is dropped with the MCP server it was given, which ends that server.
         conversation.map_err(|e| e.to_string())?;
-        Ok(ApiBackend { cmds: Some(cmd_tx), events, cancel, mcp: handle })
+        Ok(ApiBackend { cmds: Some(cmd_tx), events, cancel, live_note, mcp: handle })
     }
 }
 
@@ -1035,6 +1056,9 @@ impl ChatBackend for ApiBackend {
         }
     }
     fn set_instructions(&mut self, text: &str) {
+        if let Ok(mut slot) = self.live_note.lock() {
+            *slot = Some(super::acp::system_note(text));
+        }
         if let Some(c) = &self.cmds {
             let _ = c.send(Cmd::SetInstructions(text.to_string()));
         }
@@ -1084,6 +1108,8 @@ struct Worker {
     history: Vec<Value>,
     /// The system note every request carries ([`super::acp::system_note`]).
     note: String,
+    /// Pending system-note edit applied immediately between turns and between tool rounds (#30782).
+    live_note: Arc<std::sync::Mutex<Option<String>>>,
     /// OpenCode Go's stable session ID for this chat (one per chat, not per request).
     session_id: String,
     /// Thought signatures of Gemini function-call parts, by kept call id, for the
@@ -1154,7 +1180,12 @@ impl Worker {
                         self.service_tier = tier;
                     }
                 }
-                Cmd::SetInstructions(text) => self.note = super::acp::system_note(&text),
+                Cmd::SetInstructions(text) => {
+                    self.note = super::acp::system_note(&text);
+                    if let Ok(mut slot) = self.live_note.lock() {
+                        *slot = None;
+                    }
+                }
                 Cmd::NewChat => {
                     self.history.clear();
                     // A new conversation gets a fresh Go session ID for routing and caching.
@@ -1275,6 +1306,11 @@ impl Worker {
             if self.cancel.load(Ordering::Relaxed) {
                 self.emit(Event::TurnEnded { reason: "cancelled".into() });
                 return;
+            }
+            if let Ok(mut slot) = self.live_note.lock()
+                && let Some(note) = slot.take()
+            {
+                self.note = note;
             }
             let reply = match self.request() {
                 Ok(_) if self.cancel.load(Ordering::Relaxed) => {
@@ -2058,7 +2094,7 @@ fn parse_usage_obj(u: &Value) -> Option<Usage> {
     let output_tokens =
         u.get("output_tokens").or_else(|| u.get("completion_tokens")).or_else(|| u.get("candidatesTokenCount")).and_then(Value::as_u64);
     let context_window = u.get("context_window").or_else(|| u.get("contextWindow")).or_else(|| u.get("max_tokens")).and_then(Value::as_u64);
-    let usage = Usage { input_tokens, output_tokens, context_window };
+    let usage = Usage { input_tokens, output_tokens, context_window, compact_window: None };
     (!usage.is_empty()).then_some(usage)
 }
 
@@ -2870,7 +2906,7 @@ pub fn openai_tools(list: &Value) -> Vec<Value> {
                     if HIDDEN_TOOLS.contains(&name.as_str()) {
                         return None;
                     }
-                    let params = t.get("inputSchema").cloned().filter(Value::is_object).unwrap_or(json!({"type": "object", "properties": {}}));
+                    let params = normalize_tool_schema(t.get("inputSchema"));
                     Some(json!({"type": "function", "function": {
                         "name": name,
                         "description": t.get("description").and_then(Value::as_str).unwrap_or(""),
@@ -2894,7 +2930,7 @@ pub fn anthropic_tools(list: &Value) -> Vec<Value> {
                     if HIDDEN_TOOLS.contains(&name.as_str()) {
                         return None;
                     }
-                    let schema = t.get("inputSchema").cloned().filter(Value::is_object).unwrap_or(json!({"type": "object", "properties": {}}));
+                    let schema = normalize_tool_schema(t.get("inputSchema"));
                     Some(json!({
                         "name": name,
                         "description": t.get("description").and_then(Value::as_str).unwrap_or(""),
@@ -3607,6 +3643,9 @@ mod tests {
     /// says to start a new chat instead of failing the same way on every later message.
     #[test]
     fn a_conversation_past_the_context_window_drops_its_oldest_turn() {
+        // Before the chat's thread starts: it writes the trimmed-context note, and another test
+        // installing the catalogs between that and the `tr!` below made the two differ (#33223).
+        crate::i18n::install();
         let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let log = seen.clone();
         let http: HttpFn = Arc::new(move |r: &HttpRequest| {
@@ -3647,6 +3686,7 @@ mod tests {
         let events = wait_for_turn(&mut b);
         assert!(!events.iter().any(|e| matches!(e, Event::Error(_))), "{events:?}");
         let note = tr!("ui.agent_chat_context_trimmed");
+        assert_ne!(note, "ui.agent_chat_context_trimmed", "The English catalog is installed");
         assert!(events.iter().any(|e| matches!(e, Event::Text { thought: true, text } if text == note)), "{events:?}");
         assert!(matches!(events.last(), Some(Event::TurnEnded { reason }) if reason.is_empty()), "{events:?}");
         let asked: Vec<String> = seen.lock().unwrap().last().unwrap()["messages"]
@@ -4639,6 +4679,7 @@ mod tests {
             tool_names: vec!["measure".into()],
             history: vec![json!({"role": "user", "content": "hi"})],
             note: super::super::acp::SYSTEM_NOTE.to_string(),
+            live_note: Default::default(),
             session_id: "test-session".to_string(),
             gemini_sigs: Default::default(),
             events,
@@ -4881,6 +4922,54 @@ mod tests {
         assert_eq!(t[0]["input_schema"]["properties"]["commands"]["type"], "array");
         assert_eq!(t[1]["input_schema"]["type"], "object");
         assert_eq!(tool_names(&list), ["batch", "measure"]);
+    }
+
+    #[test]
+    fn parameterless_object_tool_schemas_always_include_properties_in_all_shapes() {
+        let list = json!({"tools": [
+            {"name": "gridfinity.info", "description": "Parameterless plugin tool", "inputSchema": {"type": "object"}},
+            {"name": "strict.empty", "inputSchema": {"type": "object", "additionalProperties": false}},
+            {"name": "null.props", "inputSchema": {"type": "object", "properties": null}},
+            {"name": "missing.schema"},
+            {"name": "with.props", "inputSchema": {"type": "object", "properties": {"teeth": {"type": "integer"}}}},
+        ]});
+
+        let oai = openai_tools(&list);
+        assert_eq!(oai.len(), 5);
+        assert_eq!(oai[0]["function"]["parameters"], json!({"type": "object", "properties": {}}));
+        assert_eq!(oai[1]["function"]["parameters"], json!({"type": "object", "additionalProperties": false, "properties": {}}));
+        assert_eq!(oai[2]["function"]["parameters"], json!({"type": "object", "properties": {}}));
+        assert_eq!(oai[3]["function"]["parameters"], json!({"type": "object", "properties": {}}));
+        assert_eq!(oai[4]["function"]["parameters"]["properties"]["teeth"]["type"], "integer");
+
+        let ant = anthropic_tools(&list);
+        assert_eq!(ant.len(), 5);
+        assert_eq!(ant[0]["input_schema"], json!({"type": "object", "properties": {}}));
+        assert_eq!(ant[1]["input_schema"], json!({"type": "object", "additionalProperties": false, "properties": {}}));
+        assert_eq!(ant[2]["input_schema"], json!({"type": "object", "properties": {}}));
+        assert_eq!(ant[3]["input_schema"], json!({"type": "object", "properties": {}}));
+        assert_eq!(ant[4]["input_schema"]["properties"]["teeth"]["type"], "integer");
+
+        // Go/Responses/Messages/Gemini converters must also fill `"properties": {}` when given
+        // OpenAI function tools whose `parameters` is `{"type": "object"}` or omitted.
+        let raw_fn_tools = vec![
+            json!({"type": "function", "function": {"name": "gridfinity__info", "description": "d", "parameters": {"type": "object"}}}),
+            json!({"type": "function", "function": {"name": "no__params"}}),
+        ];
+        let msg_tools = go_anthropic_tools(&raw_fn_tools);
+        assert_eq!(msg_tools.len(), 2);
+        assert_eq!(msg_tools[0]["input_schema"], json!({"type": "object", "properties": {}}));
+        assert_eq!(msg_tools[1]["input_schema"], json!({"type": "object", "properties": {}}));
+
+        let resp_tools = responses_tools(&raw_fn_tools);
+        assert_eq!(resp_tools.len(), 2);
+        assert_eq!(resp_tools[0]["parameters"], json!({"type": "object", "properties": {}}));
+        assert_eq!(resp_tools[1]["parameters"], json!({"type": "object", "properties": {}}));
+
+        let gem_tools = go_gemini_tools(&raw_fn_tools);
+        assert_eq!(gem_tools.len(), 2);
+        assert_eq!(gem_tools[0]["parameters"], json!({"type": "object", "properties": {}}));
+        assert_eq!(gem_tools[1]["parameters"], json!({"type": "object", "properties": {}}));
     }
 
     #[test]
@@ -5279,7 +5368,7 @@ mod tests {
         assert_eq!(reply.assistant["content"], "Hello world");
         assert_eq!(reply.assistant["reasoning_content"], "Plan first.");
         assert_eq!(reply.assistant["tool_calls"][0]["id"], "call_1");
-        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(1200), output_tokens: Some(85), context_window: None }));
+        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(1200), output_tokens: Some(85), context_window: None, compact_window: None }));
     }
 
     /// `delta.reasoning_details` split over two chunks comes back as the one entry the
@@ -5346,7 +5435,7 @@ mod tests {
         assert_eq!(reply.assistant["content"][0]["signature"], "sig_abc");
         assert_eq!(reply.assistant["content"][1]["text"], "Measuring.");
         assert_eq!(reply.assistant["content"][2]["input"], json!({"unit": "mm"}));
-        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(2000), output_tokens: Some(64), context_window: None }));
+        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(2000), output_tokens: Some(64), context_window: None, compact_window: None }));
     }
 
     #[test]
@@ -5365,7 +5454,7 @@ mod tests {
         let reply = reply.unwrap();
         assert!(reply.streamed);
         assert_eq!(emitted, vec![(true, "Thinking...".to_string()), (false, "All ".to_string()), (false, "done.".to_string())]);
-        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(310), output_tokens: Some(42), context_window: None }));
+        assert_eq!(reply.usage, Some(Usage { input_tokens: Some(310), output_tokens: Some(42), context_window: None, compact_window: None }));
         assert_eq!(reply.assistant["responses_output"][0]["content"][0]["text"], "All done.");
     }
 
@@ -5436,12 +5525,18 @@ mod tests {
             })
             .collect();
         assert_eq!(texts, vec![(true, "Think".to_string()), (false, "Hi ".to_string()), (false, "there".to_string())]);
-        assert!(events.contains(&Event::Usage(Usage { input_tokens: Some(100), output_tokens: Some(20), context_window: None })), "{events:?}");
+        assert!(
+            events.contains(&Event::Usage(Usage { input_tokens: Some(100), output_tokens: Some(20), context_window: None, compact_window: None })),
+            "{events:?}"
+        );
 
         b.prompt(&[PromptPart::Text("second".into())]);
         let events = wait_for_turn(&mut b);
         assert!(events.iter().any(|e| matches!(e, Event::Text { thought: false, text } if text == "Fallback ok.")), "{events:?}");
-        assert!(events.contains(&Event::Usage(Usage { input_tokens: Some(250), output_tokens: Some(12), context_window: None })), "{events:?}");
+        assert!(
+            events.contains(&Event::Usage(Usage { input_tokens: Some(250), output_tokens: Some(12), context_window: None, compact_window: None })),
+            "{events:?}"
+        );
 
         let sent = seen.lock().unwrap();
         assert_eq!(sent[0]["stream"], true);

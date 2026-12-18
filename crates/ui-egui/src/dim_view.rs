@@ -15,6 +15,7 @@
 
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
+use cad_geom::det::DetMath;
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -24,12 +25,40 @@ use egui::{FontId, Pos2, Rect, Shape, Stroke, vec2};
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::sketch::{
-    ConstraintKind, DimFrame, chain_centres, default_text, default_text_offset, dim_frame_at, dim_layout_reaching, dim_reach,
+    ConstraintKind, DimFrame, LinearAxis, chain_centres, default_text, default_text_offset, dim_frame_at, dim_layout_reaching, dim_reach,
 };
 
 use crate::SolveApp;
 use crate::viewport::Proj;
 use solidcraft_theme::Tokens;
+
+/// How much of a dimension value's box shows over the model (a finished sketch's shown
+/// dimensions, the ones a click shows, a feature's values, #6642): a tenth, so the model reads
+/// through them. A sketch being edited keeps its nearly opaque boxes.
+pub(crate) const MODEL_VALUE_BACK: f32 = 0.1;
+/// How far a value's box reaches round its words, over the model.
+pub(crate) const MODEL_VALUE_PAD: egui::Vec2 = vec2(3.0, 1.0);
+/// A dimension's lines over the model (screen points).
+pub(crate) const MODEL_LINE_PX: f32 = 1.0;
+
+/// The font a dimension's value is written in over the model: a finished sketch's shown
+/// dimensions (`browser::sketch_dims`) and a feature's values (`feature_dims`) alike.
+pub(crate) fn model_value_font(app: &SolveApp) -> FontId {
+    FontId::proportional(Tokens::get().font_caption * crate::prefs::dimension_text_scale(&app.preferences))
+}
+
+/// The size of a value's box over the model, its words `galley` inside.
+pub(crate) fn model_value_size(galley: &egui::Galley) -> egui::Vec2 {
+    galley.size() + MODEL_VALUE_PAD * 2.0
+}
+
+/// A value over the model in its box `r`: the view's colour at [`MODEL_VALUE_BACK`] (faded by
+/// `fade`) behind its words `galley` in `col`.
+pub(crate) fn paint_model_value(painter: &egui::Painter, r: Rect, galley: Arc<egui::Galley>, col: egui::Color32, fade: f32) {
+    let tk = Tokens::get();
+    painter.rect_filled(r, tk.radius_sm / 2, tk.viewport_top.gamma_multiply(MODEL_VALUE_BACK * fade));
+    painter.galley(r.min + MODEL_VALUE_PAD, galley, col);
+}
 
 mod gap;
 mod name_prompt;
@@ -144,7 +173,7 @@ pub(super) struct Edit {
     /// A drawing's dimension or note, edited on its sheet with the same box: `expr` is its text
     /// and `param` what the box is headed. None: a sketch dimension's value.
     sheet: Option<SheetText>,
-    /// Only after a refused unknown name: a one-click, explicit variable definition.
+    /// An explicit variable definition offered after an unknown name is refused.
     create_variable: Option<VariableOffer>,
     /// Which opening of the box or window this is, new each time one opens (a refused value
     /// keeps it): where it was dragged belongs to this opening only (#22388).
@@ -250,6 +279,11 @@ struct DimensionDraft {
     radial_diameter: Option<bool>,
     /// Orientation forced before placing (`Auto` follows `text_at`, #26398).
     orientation: DimensionOrientation,
+    /// The orientation the command is given: `orientation`, or for a point and a circle in
+    /// `Auto`, the one the text chose, for which `far` names the clicked edge.
+    measures: DimensionOrientation,
+    /// The picked circles or arcs measured to their far edge (`sketch.dimension`'s `far`).
+    far: Vec<String>,
 }
 
 impl DimensionDraft {
@@ -278,11 +312,12 @@ impl DimensionDraft {
         if let Some(diameter) = self.radial_diameter {
             params["type"] = json!(if diameter { "diameter" } else { "radius" });
         }
-        if let Some(orientation) = self.orientation.api_value() {
+        if let Some(orientation) = self.measures.api_value() {
             params["orientation"] = json!(orientation);
         }
         previous_axis(self.sketch, &self.entities, &mut params);
         ellipse_as_before(self.half_axes, &mut params);
+        with_far(&self.far, &mut params);
         params
     }
     fn evaluate(&self, app: &SolveApp, expr: &str) -> Result<solidcraft_engine::Session, String> {
@@ -323,7 +358,15 @@ fn shown_error(id: &str, e: &str) -> String {
     crate::friendly_error(id, e).replacen(&format!("{label}: value: "), &format!("{label}: "), 1)
 }
 
+/// The Dimension tool ends, or drops what it was dimensioning: where its picks were clicked goes
+/// too, so that a later dimension of the same curves does not take their side from here.
 pub fn cancel() {
+    close_live();
+    PICKED_AT.with(|picked| picked.borrow_mut().clear());
+}
+
+/// Close the value box of a dimension being made; the tool keeps its picks.
+pub(crate) fn close_live() {
     EDIT.with(|edit| *edit.borrow_mut() = None);
     name_prompt::close_alone();
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
@@ -429,12 +472,14 @@ pub fn begin_dimension(app: &mut SolveApp, entities: Vec<String>, at: Vec2, orie
         if let Some(diameter) = draft.radial_diameter {
             params["type"] = json!(if diameter { "diameter" } else { "radius" });
         }
-        if let Some(orientation) = draft.orientation.api_value() {
+        if let Some(orientation) = draft.measures.api_value() {
             params["orientation"] = json!(orientation);
         }
         previous_axis(draft.sketch, &draft.entities, &mut params);
         ellipse_as_before(draft.half_axes, &mut params);
+        with_far(&draft.far, &mut params);
         AXIS.with(|axis| *axis.borrow_mut() = None);
+        PICKED_AT.with(|picked| picked.borrow_mut().clear());
         let on_text = draft.entities.iter().any(|entity| is_text_entity(app, draft.sketch, entity));
         app.run("sketch.dimension", params)?;
         if on_text {
@@ -567,8 +612,18 @@ fn move_text(app: &SolveApp, e: &mut Edit, at: Vec2) {
         return;
     }
     draft.at = Some(at);
+    choose_again(app, draft);
     let expr = e.expr.clone();
     reevaluate(app, draft, &expr);
+}
+
+/// Where a draft's text or orientation changed under a typed value: which edge of a circle the
+/// clicks pick, and along which axis, is chosen again. The value stays.
+fn choose_again(app: &SolveApp, draft: &mut DimensionDraft) {
+    draft.measures = draft.orientation;
+    if let Ok((_, _, again)) = dimension_draft(app, draft.entities.clone(), draft.at, draft.orientation, draft.radial_diameter) {
+        (draft.measures, draft.far) = (again.measures, again.far);
+    }
 }
 
 fn reevaluate(app: &SolveApp, draft: &mut DimensionDraft, expr: &str) {
@@ -627,8 +682,12 @@ fn dimension_draft(
 }
 
 /// Default radial representation when `entities` is a single circle (`Some(true)` = diameter)
-/// or arc (`Some(false)` = radius); `None` for any other selection.
+/// or arc (`Some(false)` = radius), or a point or parallel line dimensioned to a reference line
+/// ([`about_axis_default`]); `None` for any other selection.
 fn radial_curve_default(app: &SolveApp, entities: &[String]) -> Option<bool> {
+    if let [a, b] = entities {
+        return about_axis_default(app, a, b);
+    }
     let [id] = entities else { return None };
     let sid = app.session.active_sketch?;
     let state = crate::open_meshing::session_world(&app.session);
@@ -639,6 +698,38 @@ fn radial_curve_default(app: &SolveApp, entities: &[String]) -> Option<bool> {
         solidcraft_engine::sketch::CurveKind::Arc { .. } => Some(false),
         _ => None,
     }
+}
+
+/// A point, or a line parallel to it, dimensioned to a centerline, a construction line or an
+/// origin or sketch axis: the distance a revolve turns into a diameter (#29334). `Some(true)` when
+/// it is placed as a diameter by default (to a centerline, as `sketch.dimension` does), else
+/// `Some(false)`; `None` for any other pair. The references are those Toggle Radius / Diameter
+/// takes (#20660).
+fn about_axis_default(app: &SolveApp, a: &str, b: &str) -> Option<bool> {
+    use solidcraft_engine::sketch::{CurveKind, LinkSource};
+    let sid = app.session.active_sketch?;
+    let state = crate::open_meshing::session_world(&app.session);
+    let sk = &state.sketch(sid)?.sketch;
+    let line = |id: &str| sk.curve_index(id).and_then(|i| sk.curves.get(i)).filter(|c| matches!(c.kind, CurveKind::Line { .. }));
+    let reference = |id: &str| {
+        line(id).filter(|c| {
+            c.construction
+                || c.centerline
+                || c.link
+                    .as_deref()
+                    .and_then(|k| sk.link(k))
+                    .is_some_and(|k| matches!(k.source, LinkSource::Axis { .. } | LinkSource::SketchAxis { .. }))
+        })
+    };
+    let parallel = |r: &str, o: &str| {
+        let mut input = crate::selection::SelInput::new("", crate::selection::CURVES, true);
+        input.items = [r, o].iter().map(|id| solidcraft_engine::Sel::SketchCurve { id: (*id).to_owned(), sketch: None }).collect();
+        crate::sketch_modify_ui::picks_two_parallel_lines(app, &[input])
+    };
+    [(a, b), (b, a)].into_iter().find_map(|(r, o)| {
+        let c = reference(r)?;
+        (sk.resolve_point(o).is_some() || line(o).is_some() && parallel(r, o)).then_some(c.centerline)
+    })
 }
 
 /// If `curve_id` is a circle or arc of `sk` with **exactly one** `Radius` or `Diameter`
@@ -796,7 +887,63 @@ fn draft_of_kind(
     }
     previous_axis(sketch, entities, &mut params);
     ellipse_as_before(app.preferences.ellipse_axes, &mut params);
-    let result = scratch.execute("sketch.dimension", &params).map_err(|e| e.to_string())?;
+    let picks = Picks::of(app, sketch, entities);
+    let mut far = picks.far(LinearAxis::Aligned);
+    with_far(&far, &mut params);
+    let mut result = match scratch.execute("sketch.dimension", &params) {
+        Ok(result) => result,
+        // The sketch may already determine the near edge of a circle and not the far one that
+        // was clicked (a point on the circle: 0 and the diameter). A reference dimension tells
+        // which point and circle the picks are, and the clicked edge is tried below.
+        Err(refused) => {
+            let mut reference = app.session.scratch();
+            let mut measured = params.clone();
+            measured["driven"] = json!(true);
+            match reference.execute("sketch.dimension", &measured) {
+                Ok(result) if !driven && point_circle_choice(app, &reference, sketch, &picks, at, orientation).is_some() => {
+                    scratch = reference;
+                    result
+                }
+                _ => return Err(refused.to_string()),
+            }
+        }
+    };
+    // Along x or y, a circle's edge is the one on the side of its centre the click was on (its
+    // leftmost or rightmost, lowest or highest point), not the half that faces the other circle.
+    // Where that picks other edges, the dimension is made again with them, kept when it still
+    // measures along that axis.
+    if let Some(axis) = circles_axis_of(app, &scratch, sketch, at, orientation) {
+        let along = picks.far(axis);
+        if along != far {
+            let mut again = app.session.scratch();
+            let mut redone = params.clone();
+            if let Some(p) = redone.as_object_mut() {
+                p.remove("far");
+            }
+            with_far(&along, &mut redone);
+            if let Ok(r) = again.execute("sketch.dimension", &redone)
+                && new_circles_kind(app, &again, sketch)
+                    .is_some_and(|k| matches!(k, ConstraintKind::CircleCircleDistance { axis: a, .. } if a == axis))
+            {
+                (scratch, result, params, far) = (again, r, redone, along);
+            }
+        }
+    }
+    let mut measures = orientation;
+    // From a point, the first try tells which point and circle the picks are. The clicked edge
+    // and the axis follow from them; where the try took another, the dimension is made again.
+    if let Some((edge, axis)) = point_circle_choice(app, &scratch, sketch, &picks, at, orientation) {
+        let chosen = match axis {
+            LinearAxis::Aligned => DimensionOrientation::Aligned,
+            LinearAxis::Horizontal => DimensionOrientation::Horizontal,
+            LinearAxis::Vertical => DimensionOrientation::Vertical,
+        };
+        let mut again = app.session.scratch();
+        params["orientation"] = json!(chosen.api_value());
+        with_far(&edge, &mut params);
+        result = again.execute("sketch.dimension", &params).map_err(|e| e.to_string())?;
+        (scratch, far, measures) = (again, edge, chosen);
+    }
     remember_axis(sketch, entities, &params, &result);
     let (param, expr) = if driven {
         let before =
@@ -829,6 +976,8 @@ fn draft_of_kind(
         scale_about_origin: app.preferences.first_dimension_scales_about_origin,
         radial_diameter,
         orientation,
+        measures,
+        far,
     };
     if !draft.preview.sketch(sketch).is_some_and(|solved| solved.report.ok()) {
         return Err("That dimension conflicts with the sketch constraints".into());
@@ -900,6 +1049,9 @@ thread_local! {
     /// The half-axis of an ellipse the last placed draft for these picks in this sketch
     /// measured (see `previous_axis`).
     static AXIS: RefCell<Option<(u64, Vec<String>, String)>> = const { RefCell::new(None) };
+    /// Where the Dimension tool's curve picks were clicked, in sketch coordinates: on a circle
+    /// or arc, the side clicked chooses its near or far edge (#26202).
+    static PICKED_AT: RefCell<Vec<(String, Vec2)>> = const { RefCell::new(Vec::new()) };
     /// Value texts of finished sketches' shown dimensions (Show Dimensions), as the model view
     /// drew them last frame: sketch, constraint id, parameter (None: driven), text box.
     static MODEL: RefCell<Vec<ModelDim>> = const { RefCell::new(Vec::new()) };
@@ -927,8 +1079,9 @@ pub(crate) fn over_orientation_control(pos: Pos2) -> bool {
 
 /// Whether `tool` (the Dimension tool) is choosing or measuring a linear distance whose
 /// orientation (`Auto`, `Aligned`, `Horizontal`, `Vertical`) can be picked before placing
-/// (#26398). Returns `false` once a non-linear target (circle, arc, ellipse, spline, or two
-/// lines/curves) is picked.
+/// (#26398). Returns `false` once a non-linear target (a circle or arc alone, an ellipse, a
+/// spline, or two lines) is picked. A circle or arc picked with a point or another circle or arc
+/// is a linear target: the dimension goes to its edge.
 pub(crate) fn supports_orientation(app: &SolveApp, tool: &crate::tools::Tool) -> bool {
     if tool.kind != crate::tools::Kind::Dimension {
         return false;
@@ -957,13 +1110,29 @@ pub(crate) fn supports_orientation(app: &SolveApp, tool: &crate::tools::Tool) ->
             !sk.is_ellipse_axis(ci) && matches!(sk.curves.get(ci).map(|c| &c.kind), Some(solidcraft_engine::sketch::CurveKind::Line { .. }))
         })
     };
+    let is_round = |pick: &str| {
+        use solidcraft_engine::sketch::CurveKind;
+        sk.curve_index(pick).is_some_and(|ci| matches!(sk.curves.get(ci).map(|c| &c.kind), Some(CurveKind::Circle { .. } | CurveKind::Arc { .. })))
+    };
     let is_axis_or_model_edge = |pick: &str| {
         matches!(pick, "x" | "y")
             || serde_json::from_str::<serde_json::Value>(pick).ok().is_some_and(|v| v.get("axis").is_some() || v.get("edge").is_some())
     };
     match tool.picks.as_slice() {
         [one] => is_point(one) || is_line(one) || is_axis_or_model_edge(one),
-        [a, b] => is_point(a) && is_point(b),
+        [a, b] => {
+            // A circle's own centre, or an arc's own end, gives no distance to its edge.
+            let own = |point: &str, curve: &str| {
+                let (Some(p), Some(c)) = (sk.resolve_point(point), sk.curve_index(curve)) else { return false };
+                sk.curves.get(c).is_some_and(|c| c.kind.point_ids().contains(&p))
+            };
+            match (is_point(a), is_point(b)) {
+                (true, true) => true,
+                (true, false) => is_round(b) && !own(a, b),
+                (false, true) => is_round(a) && !own(b, a),
+                (false, false) => is_round(a) && is_round(b),
+            }
+        }
         _ => false,
     }
 }
@@ -994,6 +1163,7 @@ pub(crate) fn set_dimension_orientation(app: &mut SolveApp, orientation: Dimensi
         }
         if e.typed {
             draft.orientation = orientation;
+            choose_again(app, draft);
             let expr = e.expr.clone();
             reevaluate(app, draft, &expr);
         } else if let Ok((param, expr, redone)) = dimension_draft(app, draft.entities.clone(), draft.at, orientation, draft.radial_diameter)
@@ -1005,6 +1175,7 @@ pub(crate) fn set_dimension_orientation(app: &mut SolveApp, orientation: Dimensi
             (e.param, e.expr, *draft) = (param, expr, redone);
         } else {
             draft.orientation = orientation;
+            choose_again(app, draft);
             let expr = e.expr.clone();
             reevaluate(app, draft, &expr);
         }
@@ -1365,7 +1536,7 @@ fn make_driving(app: &mut SolveApp, constraint: &str, typed: &str) -> Result<ser
 }
 
 /// An unused bare name may be offered as an explicit Create variable fix (#18721).
-/// Enter must retain the original unknown-parameter error for mistyped names. The
+/// The first Enter keeps the original unknown-parameter error for mistyped names. The
 /// `name = expression` path then creates the named dimension in a single undo step.
 fn dimension_value_or_definition(
     doc: &solidcraft_engine::doc::Document,
@@ -1377,9 +1548,8 @@ fn dimension_value_or_definition(
     let name = typed.trim();
     let definition = format!("{name} = 1");
     if solidcraft_engine::doc::expr::definition(&definition).is_none_or(|(n, _)| n != name)
-        || solidcraft_engine::doc::Document::param_name_problem(name).is_some()
-        || doc.all_param_exprs().iter().any(|(n, _, _)| n == name)
-        || doc.text_param(name).is_some()
+        || doc.user_parameter_namespace(name).is_err()
+        || doc.free_param_name(name) != name
         || source.param(name).is_some()
     {
         return typed.to_string();
@@ -1419,7 +1589,7 @@ fn with_parameters(app: &mut SolveApp, e: &Edit, changes: serde_json::Map<String
 }
 
 /// Offer an explicit definition only after a free, bare name was refused by the
-/// original unknown-parameter check. Typos do not create variables on Enter.
+/// original unknown-parameter check. A single Enter never creates a variable from a typo.
 fn variable_offer(app: &SolveApp, e: &Edit, error: &str) -> Option<VariableOffer> {
     if e.sheet.is_some() || !error.contains("unknown parameter") {
         return None;
@@ -1448,6 +1618,13 @@ fn create_variable_button(ui: &mut egui::Ui, offer: Option<&VariableOffer>) -> b
 
 /// Set dimension parameter `param` to the expression typed for it, in the parameter's unit.
 fn change_value(app: &mut SolveApp, param: &str, typed: &str) -> Result<serde_json::Value, String> {
+    let change = value_change(app, param, typed);
+    app.run("parameters.change", change).map_err(|err| shown_error("parameters.change", &err))
+}
+
+/// The `parameters.change` that sets dimension parameter `param` to the expression typed for it,
+/// in the parameter's unit.
+fn value_change(app: &SolveApp, param: &str, typed: &str) -> serde_json::Value {
     let kind = app
         .session
         .doc
@@ -1456,7 +1633,37 @@ fn change_value(app: &mut SolveApp, param: &str, typed: &str) -> Result<serde_js
         .map(|(k, _)| k)
         .unwrap_or(solidcraft_engine::doc::expr::Kind::Unitless);
     let expression = crate::length_input::expression(&app.session.doc, typed, kind);
-    app.run("parameters.change", json!({"name": param, "expression": expression})).map_err(|err| shown_error("parameters.change", &err))
+    json!({"name": param, "expression": expression})
+}
+
+/// A value whose `parameters.change` computes off the window thread (#29138): its box waits,
+/// closed, for the outcome of the operation `serial` ([`heavy_finished`]).
+pub(crate) struct Waiting {
+    serial: u64,
+    edit: Edit,
+}
+
+/// The outcome of the operation `serial`, run once its evaluation came in: a value waiting for
+/// it answers as it did when it ran at once ([`answered`]). Refused while another box opened
+/// meanwhile, that box keeps the keyboard and the refusal shows in the status line.
+pub(crate) fn heavy_finished(app: &mut SolveApp, serial: u64, result: &Result<serde_json::Value, String>) {
+    let Some(at) = app.dim_waiting.iter().position(|w| w.serial == serial) else { return };
+    let edit = app.dim_waiting.remove(at).edit;
+    match result.clone().map_err(|err| shown_error("parameters.change", &err)) {
+        Err(err) if editing() => app.set_status(err, true),
+        result => answered(app, edit, result),
+    }
+}
+
+/// Values whose computation was dropped (Cancel on the Computing toast or in the operations
+/// panel, a sketch left): their boxes go with it, the design as it was.
+pub(crate) fn forget_dropped(app: &mut SolveApp) {
+    if app.dim_waiting.is_empty() {
+        return;
+    }
+    let mut waiting = std::mem::take(&mut app.dim_waiting);
+    waiting.retain(|w| app.heavy_waiting(w.serial));
+    app.dim_waiting = waiting;
 }
 
 /// What a drag moves: one drag for a sketch's dimension text and for anything on a drawing's sheet,
@@ -1471,6 +1678,9 @@ pub(crate) enum Dragged {
     Drawing(u64),
     /// A drawing view's label, by its view's id: `drawing.object.move` with `labels`.
     Label(u64),
+    /// A drawing balloon's arrow tip, by its id: `drawing.balloon.edit` with `set.tip` in mm from
+    /// the balloon's view centre.
+    BalloonTip(u64),
     /// An annotation plane's dimension (RFC 0025), dragged in the model view on its plane:
     /// `sketch.dimension_text` with the plane's id as the sketch.
     Plane { sketch: u64, id: String, plane: solidcraft_kernel::api::record::Plane },
@@ -1490,7 +1700,36 @@ struct Drag {
     depth: usize,
     press: Vec2,
     moved: Vec2,
+    /// Shown where it goes ([`begin_preview_drag`]): `moved` is then the pointer's whole way, of
+    /// which `applied` has moved so far, while the pointer rested ([`PAUSE`]). The rest moves on
+    /// release.
+    preview: bool,
+    applied: Vec2,
+    /// Frames the pointer has stayed where it is.
+    still: u8,
+    /// The undo depth and top undo step after the preview drag's own last step (before the drag: at
+    /// its start): while both hold, the drag's step is the top one and no other step was added since.
+    owned: (usize, usize),
+    /// The preview drag has an undo step of its own.
+    stepped: bool,
 }
+
+impl Drag {
+    /// No undo step was added since the drag's own last step (or its start).
+    fn on_top(&self, app: &SolveApp) -> bool {
+        self.owned == undo_top(app)
+    }
+}
+
+/// The undo depth, and which step is on top (by the design it keeps).
+fn undo_top(app: &SolveApp) -> (usize, usize) {
+    let undo = &app.session.undo;
+    (undo.len(), undo.last().map_or(0, |step| Arc::as_ptr(&step.doc) as usize))
+}
+
+/// Frames a sheet drag's pointer rests before what the drag shows moves there: while it rests the
+/// sheet shows the real result, and while it moves the drag runs nothing.
+const PAUSE: u8 = 2;
 
 /// Start dragging the text of the dimension under `press` (true: a dimension took the drag).
 /// Its lines take it only off sketch geometry (`on_geometry`: a point or curve is under `press`).
@@ -1514,10 +1753,25 @@ pub(crate) fn begin_drag(app: &SolveApp, dragged: Dragged, text: Vec2, press: Ve
 /// Start dragging several things at once, each from where it is now (`items`), by the pointer's
 /// way from `press`: a drawing's selection moves together, one undo step for the whole drag.
 pub(crate) fn begin_group_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2) {
+    begin(app, items, press, false);
+}
+
+/// Start dragging things on a drawing's sheet as a view drags: the sheet shows them where they go
+/// ([`preview`]) and nothing changes until the pointer lets go ([`drag_finish`]), so a drag costs
+/// one command however long it is.
+pub(crate) fn begin_preview_drag(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2) {
+    begin(app, items, press, true);
+}
+
+fn begin(app: &SolveApp, items: Vec<(Dragged, Vec2)>, press: Vec2, preview: bool) {
     if items.is_empty() {
         return;
     }
-    DRAG.with(|g| *g.borrow_mut() = Some(Drag { items, depth: app.session.undo.len(), press, moved: Vec2::ZERO }));
+    let depth = app.session.undo.len();
+    let owned = undo_top(app);
+    DRAG.with(|g| {
+        *g.borrow_mut() = Some(Drag { items, depth, press, moved: Vec2::ZERO, preview, applied: Vec2::ZERO, still: 0, owned, stepped: false })
+    });
 }
 
 /// Is a dimension text being dragged?
@@ -1535,6 +1789,23 @@ pub(crate) fn dragged() -> Option<Dragged> {
 pub fn drag_to(app: &mut SolveApp, to: Vec2) {
     let Some(drag) = DRAG.with(|g| g.borrow().clone()) else { return };
     let by = to - drag.press;
+    if drag.preview {
+        // While the pointer moves, only the way: the sheet shows it. Once it rests, the way so far
+        // moves, in the drag's one undo step.
+        let still = if by == drag.moved { drag.still.saturating_add(1) } else { 0 };
+        let mut drag = drag;
+        // A provisional design (its tab still rebuilding) queues commands to run after the
+        // rebuild, where Esc can't take them back: only the release moves it, once.
+        if still == PAUSE && by != drag.applied && !app.session.provisional && move_sheet_items(app, &mut drag, by, false) {
+            drag.applied = by;
+        }
+        DRAG.with(|g| {
+            if let Some(going) = g.borrow_mut().as_mut() {
+                (going.moved, going.still, going.applied, going.owned, going.stepped) = (by, still, drag.applied, drag.owned, drag.stepped);
+            }
+        });
+        return;
+    }
     let encode = solidcraft_engine::doc::ids::encode;
     let (mut objects, mut labels) = (Vec::new(), Vec::new());
     for (item, from) in &drag.items {
@@ -1555,6 +1826,10 @@ pub fn drag_to(app: &mut SolveApp, to: Vec2) {
             }
             Dragged::Drawing(id) => objects.push(encode(*id)),
             Dragged::Label(view) => labels.push(encode(*view)),
+            Dragged::BalloonTip(id) => {
+                let at = *from + by;
+                let _ = app.session.execute("drawing.balloon.edit", &json!({"balloon": encode(*id), "set": {"tip": [at.x, at.y]}}));
+            }
         }
     }
     // The sheet's things all move by one command, by the way the pointer has gone since the last step:
@@ -1607,8 +1882,82 @@ pub(crate) fn on_plane(proj: &Proj, plane: &solidcraft_kernel::api::record::Plan
     plane.intersect_ray(o, d).map(|w| plane.to_local(w))
 }
 
+/// Stop dragging, with no more commands: a drag shown as a preview leaves everything where it was
+/// (Esc, or navigation taking the pointer).
 pub fn drag_end() {
     DRAG.with(|g| *g.borrow_mut() = None);
+}
+
+/// What a sheet drag shown as a preview moves, each from where it was when the drag began, how much
+/// further than the sheet now draws it the pointer has gone, and the pointer's whole way.
+pub(crate) fn preview() -> Option<(Vec<(Dragged, Vec2)>, Vec2, Vec2)> {
+    DRAG.with(|g| g.borrow().as_ref().filter(|drag| drag.preview).map(|drag| (drag.items.clone(), drag.moved - drag.applied, drag.moved)))
+}
+
+/// Stop a sheet drag shown as a preview where it began (Esc): what moved while the pointer rested
+/// goes back, by undoing the drag's one step.
+pub(crate) fn drag_cancel(app: &mut SolveApp) {
+    let Some(drag) = DRAG.with(|g| g.borrow_mut().take()) else { return };
+    // Only the drag's own step: a command run while the button was held (a Delete, say) stays.
+    if drag.preview
+        && drag.stepped
+        && drag.on_top(app)
+        && let Err(error) = app.run("edit.undo", json!({}))
+    {
+        app.set_status(error, true);
+    }
+}
+
+/// Stop dragging where the pointer let go. A sheet drag shown as a preview moves the rest of its way
+/// now, in its one undo step: `drawing.object.move`, or `drawing.balloon.edit` for an arrow tip.
+pub(crate) fn drag_finish(app: &mut SolveApp) {
+    let Some(mut drag) = DRAG.with(|g| g.borrow_mut().take()) else { return };
+    if drag.preview && drag.moved != drag.applied {
+        let to = drag.moved;
+        move_sheet_items(app, &mut drag, to, true);
+    }
+}
+
+/// Moves what a sheet drag shown as a preview drags to the pointer's way `to`, from the way already
+/// moved, in the drag's one undo step (true: it moved). `report` puts a refusal in the status bar:
+/// on release, not while the pointer rests. When another command ran since the drag's own last
+/// step, that step is no longer on top: this move is a step of its own, and the other command's
+/// stays.
+fn move_sheet_items(app: &mut SolveApp, drag: &mut Drag, to: Vec2, report: bool) -> bool {
+    // The undo depth this move's steps fold back to, keeping one step for the drag.
+    let base = if drag.on_top(app) && drag.stepped { drag.owned.0.saturating_sub(1) } else { app.session.undo.len() };
+    let encode = solidcraft_engine::doc::ids::encode;
+    let run = |app: &mut SolveApp, id: &str, params: serde_json::Value| match app.run(id, params) {
+        Ok(_) => true,
+        Err(error) => {
+            if report {
+                app.set_status(error, true);
+            }
+            false
+        }
+    };
+    let (mut objects, mut labels, mut moved) = (Vec::new(), Vec::new(), true);
+    for (item, from) in &drag.items {
+        match item {
+            Dragged::Drawing(id) => objects.push(encode(*id)),
+            Dragged::Label(view) => labels.push(encode(*view)),
+            Dragged::BalloonTip(id) => {
+                let at = *from + to;
+                moved &= run(app, "drawing.balloon.edit", json!({"balloon": encode(*id), "set": {"tip": [at.x, at.y]}}));
+            }
+            // Never shown as a preview: they move as the pointer goes ([`drag_to`]).
+            Dragged::Sketch(_) | Dragged::Plane { .. } | Dragged::Annotation { .. } => {}
+        }
+    }
+    let step = to - drag.applied;
+    if !objects.is_empty() || !labels.is_empty() {
+        moved &= run(app, "drawing.object.move", json!({"objects": objects, "labels": labels, "by_mm": [step.x, step.y]}));
+    }
+    // Each move keeps the design as it was before the drag: one undo step for the whole drag.
+    app.session.undo.truncate(base + 1);
+    drag.stepped |= app.session.undo.len() > base;
+    drag.owned = undo_top(app);
+    moved
 }
 
 /// [`label`] for a dimension drawn as `frame`: an ellipse's minor half-axis is a length, as
@@ -1895,7 +2244,9 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             // The arc-length mark over the value.
             let c0 = pos2_mid_top(r);
             let pts: Vec<Pos2> = (0..=12)
-                .map(|i| c0 + vec2(5.0 * (std::f32::consts::PI * i as f32 / 12.0).cos(), -3.0 * (std::f32::consts::PI * i as f32 / 12.0).sin()))
+                .map(|i| {
+                    c0 + vec2(5.0 * (std::f32::consts::PI * i as f32 / 12.0).det_cos(), -3.0 * (std::f32::consts::PI * i as f32 / 12.0).det_sin())
+                })
                 .collect();
             painter.add(Shape::line(pts, stroke));
         }
@@ -1912,10 +2263,17 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
     }
     // #25276: the hovered dimension names its parameter and expression, so it can be reused
     // without opening the value box. It sits like a constraint glyph's label, clear of the cursor.
+    // A named driven dimension (#29314) names its read-only parameter and what it measures.
     let tip = hover.as_deref().and_then(|id| {
-        let (rect, param) = drawn.iter().find(|d| d.id == id).and_then(|d| Some((d.text, d.param.as_deref()?)))?;
-        let expr = app.session.doc.param(param)?.expr.as_str();
-        Some((rect, tr!("ui.sketch_dimension_parameter_tip", name = param, expr = expr)))
+        let d = drawn.iter().find(|d| d.id == id)?;
+        if let Some(param) = d.param.as_deref() {
+            let expr = app.session.doc.param(param)?.expr.as_str();
+            return Some((d.text, tr!("ui.sketch_dimension_parameter_tip", name = param, expr = expr)));
+        }
+        let name = d.driven.as_deref()?;
+        let c = sk.constraints.iter().find(|c| c.id == id)?;
+        let (_, expr) = crate::params_dialog::driven_expression(&app.session.doc, &c.kind)?;
+        Some((d.text, tr!("ui.sketch_dimension_parameter_tip", name = name, expr = &expr)))
     });
     HOVER_TIP.with(|t| *t.borrow_mut() = tip.as_ref().map(|(_, text)| text.clone()));
     if let (Some((rect, text)), Some(at)) = (tip, ui.input(|i| i.pointer.hover_pos())) {
@@ -2059,6 +2417,7 @@ fn insert_reference(ctx: &egui::Context, edit: &mut Edit, name: &str, selection:
     let before: String = edit.expr.chars().take(start).collect();
     let after: String = edit.expr.chars().skip(end).collect();
     edit.expr = format!("{before}{name}{after}");
+    edit.create_variable = None;
     state.cursor.set_char_range(Some(egui::text::CCursorRange::one(egui::text::CCursor::new(start + name.chars().count()))));
     edit.selection = state.cursor.char_range();
     state.store(ctx, id);
@@ -2495,7 +2854,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                     {
                         crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_error", true));
                     }
-                    let create = create_variable_button(ui, e.create_variable.as_ref());
+                    let mut create = create_variable_button(ui, e.create_variable.as_ref());
                     let (pad_key, on_pad) = number_pad(app, ui, &mut e, id);
                     let enter = ui.input(|i| i.key_pressed(egui::Key::Enter)) || pad_key == Some(crate::ui_kit::PadKey::Enter);
                     let pointer_pos = ui.input(|i| i.pointer.interact_pos());
@@ -2510,6 +2869,11 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         r.lost_focus() || (e.live.is_none() && r.has_focus() && in_viewport && ui.input(|i| i.pointer.primary_pressed()));
                     if (r.lost_focus() || pad_key.is_some()) && enter {
                         done = Some(true);
+                        // Only a fresh press can confirm the offer. Holding Enter must not accept a typo.
+                        create |= pad_key == Some(crate::ui_kit::PadKey::Enter)
+                            || ui.input(|i| {
+                                i.events.iter().any(|ev| matches!(ev, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }))
+                            });
                     } else if MENU_OVER_PLACEMENT.get() {
                         // The view's menu is open over the placement: the box stays as it is and
                         // leaves the keyboard focus to the menu.
@@ -2625,9 +2989,11 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
         PAD_AT.set(None);
     }
     match done {
+        // An existing dimension's box emptied means "not typed", as an emptied field does in the
+        // draw tools and the Parameters window (#28157): the value stays as it was (#31535).
+        Some(true) if e.sheet.is_none() && e.draft.is_none() && e.expr.trim().is_empty() => {}
         Some(true) => {
-            // The first attempt submits exactly what was typed. Only the explicit
-            // Create variable button can substitute a definition after refusal.
+            // Only confirming Create variable after a refusal substitutes a definition.
             let submitted = e.expr.clone();
             let result = if let Some(target) = e.sheet.clone() {
                 change_sheet_text(app, target, &e.expr)
@@ -2644,36 +3010,18 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
             } else if let Some(constraint) = &e.driven {
                 make_driving(app, constraint, &submitted)
             } else {
-                change_value(app, &e.param, &submitted)
+                // The rebuild computes off the window thread when it takes a while, as the
+                // parameter table's change does (#29138): the box waits, closed, for the outcome.
+                let serial = crate::operations::serial();
+                let change = value_change(app, &e.param, &submitted);
+                let result = app.run_heavy_as("parameters.change", change, serial);
+                if app.heavy_waiting(serial) {
+                    app.dim_waiting.push(Waiting { serial, edit: e });
+                    return;
+                }
+                result.map_err(|err| shown_error("parameters.change", &err))
             };
-            match result {
-                Err(err) => {
-                    e.create_variable = variable_offer(app, &e, &err);
-                    app.set_status(err, true);
-                    // Keep the refused expression until the person corrects or opts in.
-                    EDIT.with(|x| *x.borrow_mut() = Some(Edit { fresh: FRESH, owned: false, ..e }));
-                }
-                Ok(_) if e.sheet.is_some() => {}
-                Ok(reply) => {
-                    finish_dimension(app);
-                    // A new dimension defines its parameter; an edited one renames its own (#4071).
-                    // The sentence comes from the catalog, so it reads in the interface language (#8863).
-                    let named = reply.get("renamed").and_then(|r| r.get("to")).and_then(serde_json::Value::as_str);
-                    let status = match (reply.get("defined").and_then(serde_json::Value::as_str), named) {
-                        (Some(name), _) => tr!("sketch.dimension_applied_defined", name = name),
-                        (None, Some(name)) => tr!("sketch.dimension_applied_renamed", name = name),
-                        (None, None) => tr!("sketch.dimension_applied").to_string(),
-                    };
-                    // A tool that stays on asks for its next picks again, as the other sketch tools
-                    // do once they finish; the confirmation alone read as the tool having ended,
-                    // so its own shortcut (which closes a running tool) seemed to do nothing (#22915).
-                    if app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
-                        app.set_tool_hint(solidcraft_ui_text::format("sketch.dimension_applied_next", &[("applied", &status)]));
-                    } else {
-                        app.set_status(status, false);
-                    }
-                }
-            }
+            answered(app, e, result);
         }
         Some(false) if escaped => clear_picks(app),
         Some(false) => {}
@@ -2681,9 +3029,180 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
     }
 }
 
+/// The Dimension tool picked curve `id`, or a body's edge by its reference, at `at` (sketch
+/// coordinates). A later click on the same curve replaces the place.
+pub(crate) fn note_pick(id: &str, at: Vec2) {
+    PICKED_AT.with(|picked| {
+        let mut picked = picked.borrow_mut();
+        picked.retain(|(was, _)| was != id);
+        picked.push((id.to_string(), at));
+    });
+}
+
+/// Where the Dimension tool's pick `id` was clicked ([`note_pick`]).
+pub(crate) fn picked_at(id: &str) -> Option<Vec2> {
+    PICKED_AT.with(|picked| picked.borrow().iter().find(|(was, _)| was == id).map(|(_, at)| *at))
+}
+
+/// One of the two entities of a dimension.
+struct Pick {
+    /// The entity as the tool picked it: an id, or a body's edge or vertex by its reference.
+    entity: String,
+    /// Its id in the sketch; for a body's edge or vertex, the one its projection gets.
+    id: String,
+    /// Where it was clicked. `None` for a preselection.
+    at: Option<Vec2>,
+}
+
+/// The two entities of a dimension and the sketch they lie in, with a clicked body edge projected
+/// into it as the dimension will project it: which side of a circle was clicked is told there.
+/// Empty for a single entity and when nothing was clicked.
+struct Picks(Option<(solidcraft_engine::sketch::Sketch, [Pick; 2])>);
+
+impl Picks {
+    fn of(app: &SolveApp, sketch: u64, entities: &[String]) -> Picks {
+        let [a, b] = entities else { return Picks(None) };
+        let [at_a, at_b] = [a, b].map(|id| picked_at(id));
+        if at_a.is_none() && at_b.is_none() {
+            return Picks(None);
+        }
+        let refs = entities_value(entities);
+        let found = solidcraft_engine::dimension_operands(&app.session, sketch, refs.as_array().map_or(&[], Vec::as_slice));
+        Picks(found.and_then(|(sk, ids)| {
+            let [id_a, id_b] = <[String; 2]>::try_from(ids).ok()?;
+            Some((sk, [Pick { entity: a.clone(), id: id_a, at: at_a }, Pick { entity: b.clone(), id: id_b, at: at_b }]))
+        }))
+    }
+
+    /// The circles or arcs that were clicked on their far side from the other entity
+    /// (`sketch.dimension`'s `far`, #26202), for a dimension that measures along `axis`
+    /// ([`solidcraft_engine::sketch::picked_far_side_along`]). A pick with no click is on its near
+    /// side.
+    fn far(&self, axis: LinearAxis) -> Vec<String> {
+        let Some((sk, [a, b])) = &self.0 else { return Vec::new() };
+        [(a, b), (b, a)]
+            .into_iter()
+            .filter(|(this, other)| {
+                let (Some(c), Some(o), Some(at)) = (sk.curve_index(&this.id), sk.curve_index(&other.id), this.at) else { return false };
+                solidcraft_engine::sketch::picked_far_side_along(sk, c, o, at, axis)
+            })
+            .map(|(this, _)| this.entity.clone())
+            .collect()
+    }
+
+    /// The pick that is curve `c` of `sk`, the sketch the dimension was tried in.
+    fn curve(&self, sk: &solidcraft_engine::sketch::Sketch, c: usize) -> Option<&Pick> {
+        self.0.as_ref()?.1.iter().find(|pick| sk.curve_index(&pick.id) == Some(c))
+    }
+}
+
+/// The dimension to a circle `scratch` added to `sketch`, the last of its constraints.
+fn new_circles_kind(app: &SolveApp, scratch: &solidcraft_engine::Session, sketch: u64) -> Option<ConstraintKind> {
+    let before = app.session.doc.sketch(sketch).ok()?.constraints.len();
+    let sk = scratch.doc.sketch(sketch).ok()?;
+    sk.constraints.get(before..)?.last().map(|c| c.kind.clone())
+}
+
+/// The axis along x or y that the dimension between two circles or arcs `scratch` added to
+/// `sketch` measures along, or with its text at `at` in Auto would: the one it took, or for one
+/// left aligned, the one its text chooses ([`solidcraft_engine::sketch::circles_axis`]). `None`
+/// for an aligned one that stays so, and for any other dimension.
+fn circles_axis_of(
+    app: &SolveApp,
+    scratch: &solidcraft_engine::Session,
+    sketch: u64,
+    at: Option<Vec2>,
+    orientation: DimensionOrientation,
+) -> Option<LinearAxis> {
+    let kind = new_circles_kind(app, scratch, sketch)?;
+    let ConstraintKind::CircleCircleDistance { axis, .. } = kind else { return None };
+    let axis = match (axis, at) {
+        (LinearAxis::Aligned, Some(at)) if orientation == DimensionOrientation::Auto => {
+            solidcraft_engine::sketch::circles_axis(scratch.doc.sketch(sketch).ok()?, &kind, at)
+        }
+        (axis, _) => axis,
+    };
+    (!axis.is_aligned()).then_some(axis)
+}
+
+/// For the dimension from a point to a circle or arc `scratch` added to `sketch`, what the
+/// click on the circle and the text at `at` choose: the circle, when the click is on its far
+/// edge, and the axis. `None` when that is what it already measures, and for any other
+/// dimension. The axis is `orientation`'s, or in Auto the one the text chooses for the edge the
+/// click is on along the line from the point ([`solidcraft_engine::sketch::circles_axis`]); the
+/// edge is then the clicked one along that axis. A circle with no click (a preselection) is
+/// measured to its near edge.
+fn point_circle_choice(
+    app: &SolveApp,
+    scratch: &solidcraft_engine::Session,
+    sketch: u64,
+    picks: &Picks,
+    at: Option<Vec2>,
+    orientation: DimensionOrientation,
+) -> Option<(Vec<String>, LinearAxis)> {
+    let ConstraintKind::PointCircleDistance { p, c, axis: tried, .. } = new_circles_kind(app, scratch, sketch)? else { return None };
+    let sk = scratch.doc.sketch(sketch).ok()?;
+    let circle = picks.curve(sk, c);
+    let click = circle.and_then(|pick| pick.at);
+    let far_along = |axis| click.is_some_and(|click| solidcraft_engine::sketch::picked_far_edge_from_point(sk, c, p, click, axis));
+    let axis = match (orientation, at) {
+        (DimensionOrientation::Horizontal, _) => LinearAxis::Horizontal,
+        (DimensionOrientation::Vertical, _) => LinearAxis::Vertical,
+        (DimensionOrientation::Auto, Some(at)) => {
+            let far = far_along(LinearAxis::Aligned);
+            let aligned = ConstraintKind::PointCircleDistance { p, c, value: 0.0, inside: false, far, axis: LinearAxis::Aligned };
+            solidcraft_engine::sketch::circles_axis(sk, &aligned, at)
+        }
+        _ => LinearAxis::Aligned,
+    };
+    let far = far_along(axis);
+    (far || axis != tried).then(|| (circle.filter(|_| far).map(|pick| pick.entity.clone()).into_iter().collect(), axis))
+}
+
+/// `far` for a dimension's parameters, when any pick is on its far side.
+fn with_far(far: &[String], params: &mut serde_json::Value) {
+    if !far.is_empty() {
+        params["far"] = entities_value(far);
+    }
+}
+
+/// What the box does with the outcome of its value: refused, it opens again with the value and
+/// the error; applied, it says so (the Dimension tool asks for its next picks).
+fn answered(app: &mut SolveApp, mut e: Edit, result: Result<serde_json::Value, String>) {
+    match result {
+        Err(err) => {
+            e.create_variable = variable_offer(app, &e, &err);
+            app.set_status(err, true);
+            // Keep the refused expression until the person corrects or opts in.
+            EDIT.with(|x| *x.borrow_mut() = Some(Edit { fresh: FRESH, owned: false, ..e }));
+        }
+        Ok(_) if e.sheet.is_some() => {}
+        Ok(reply) => {
+            finish_dimension(app);
+            // A new dimension defines its parameter; an edited one renames its own (#4071).
+            // The sentence comes from the catalog, so it reads in the interface language (#8863).
+            let named = reply.get("renamed").and_then(|r| r.get("to")).and_then(serde_json::Value::as_str);
+            let status = match (reply.get("defined").and_then(serde_json::Value::as_str), named) {
+                (Some(name), _) => tr!("sketch.dimension_applied_defined", name = name),
+                (None, Some(name)) => tr!("sketch.dimension_applied_renamed", name = name),
+                (None, None) => tr!("sketch.dimension_applied").to_string(),
+            };
+            // A tool that stays on asks for its next picks again, as the other sketch tools
+            // do once they finish; the confirmation alone read as the tool having ended,
+            // so its own shortcut (which closes a running tool) seemed to do nothing (#22915).
+            if app.tool.as_ref().is_some_and(|t| t.kind == crate::tools::Kind::Dimension) {
+                app.set_tool_hint(solidcraft_ui_text::format("sketch.dimension_applied_next", &[("applied", &status)]));
+            } else {
+                app.set_status(status, false);
+            }
+        }
+    }
+}
+
 /// The Dimension tool starts over (its picks became a dimension, or were cancelled).
 fn clear_picks(app: &mut SolveApp) {
     AXIS.with(|axis| *axis.borrow_mut() = None);
+    PICKED_AT.with(|picked| picked.borrow_mut().clear());
     RADIAL_MODE.with(|mode| mode.set(None));
     if let Some(tool) = app.tool.as_mut().filter(|t| t.kind == crate::tools::Kind::Dimension) {
         tool.picks.clear();
@@ -2789,6 +3308,17 @@ mod tests {
     use super::*;
 
     #[test]
+    fn namespace_quick_create_checks_the_destination_in_both_editors() {
+        let mut doc = solidcraft_engine::doc::Document::new("test");
+        doc.create_parameter_group("servo", None, true).unwrap();
+        for (name, valid) in [("servo.depth", true), ("missing.depth", false), ("servo", false)] {
+            let error = format!("unknown parameter `{name}`");
+            assert_eq!(crate::tool_form::unknown_variable(&doc, Some(&error)).is_some(), valid);
+            assert_eq!(dimension_value_or_definition(&doc, &doc, "d1", name, Some("5 mm")), if valid { "servo.depth = 5 mm" } else { name });
+        }
+    }
+
+    #[test]
     fn variable_creation_only_uses_free_parameter_names() {
         let mut doc = solidcraft_engine::doc::Document::new("Test");
         doc.add_user_param("width", "20 mm", Some("mm"), None).unwrap();
@@ -2818,6 +3348,58 @@ mod tests {
             "driven = 25 mm",
             "an explicit definition is never replaced"
         );
+    }
+
+    fn refused_variable() -> (crate::scenario::Harness, usize) {
+        cancel();
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[30,0]]})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":"30 mm"})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.settle();
+        let before = h.app.session.undo.len();
+        edit_param(&h.app, "d1");
+        h.settle();
+        h.step(&json!({"text":"plateWidth"})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.settle();
+        assert!(editing());
+        assert!(h.app.status.as_ref().is_some_and(|s| s.2 && s.0.contains("unknown parameter")), "{:?}", h.app.status);
+        assert!(crate::scenario::rect_of("dim:create_variable").is_some());
+        assert!(h.app.session.doc.param("plateWidth").is_none());
+        assert_eq!(h.app.session.undo.len(), before);
+        (h, before)
+    }
+
+    #[test]
+    fn second_enter_confirms_create_variable_with_the_original_value() {
+        let (mut h, before) = refused_variable();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.settle();
+        assert!(!editing(), "{:?}", h.app.status);
+        assert!(h.app.session.doc.param("d1").is_none());
+        assert_eq!(h.app.session.doc.param("plateWidth").unwrap().expr, "30 mm");
+        assert_eq!(h.app.session.undo.len(), before + 1);
+    }
+
+    #[test]
+    fn editing_clears_create_variable_and_escape_cancels_the_new_offer() {
+        let (mut h, before) = refused_variable();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":"plateHeight"})).unwrap();
+        h.frames(2);
+        assert!(crate::scenario::rect_of("dim:create_variable").is_none());
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.settle();
+        assert!(crate::scenario::rect_of("dim:create_variable").is_some());
+        h.step(&json!({"key":"Escape"})).unwrap();
+        h.settle();
+        assert!(!editing());
+        assert!(h.app.session.doc.param("plateWidth").is_none());
+        assert!(h.app.session.doc.param("plateHeight").is_none());
+        assert_eq!(h.app.session.doc.param("d1").unwrap().expr, "30 mm");
+        assert_eq!(h.app.session.undo.len(), before);
     }
 
     /// #11057: a value typed before its target keeps a 30 px gap from the pointer, and near the

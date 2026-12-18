@@ -247,7 +247,7 @@ fn creation_schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<ControlPointSplineParams>(), &["construction", "control_polygon", "periodic", "points", "sketch"]);
     assert_keys(input_schema_for::<ControlPointDegreeSplineParams>(), &["construction", "control_polygon", "degree", "periodic", "points", "sketch"]);
     assert_keys(input_schema_for::<ConicParams>(), &["apex", "construction", "end", "rho", "sketch", "start"]);
-    assert_keys(input_schema_for::<BlendCurveParams>(), &["a", "b", "continuity", "sketch"]);
+    assert_keys(input_schema_for::<BlendCurveParams>(), &["a", "b", "construction", "continuity", "sketch"]);
     assert_keys(input_schema_for::<CenterlineParams>(), &["curves", "sketch", "value"]);
     assert_keys(input_schema_for::<InfiniteLineParams>(), &["curves", "sketch", "value"]);
     // The texts go into the sketch being edited; `sketch` only picks what `created` compares.
@@ -1056,4 +1056,40 @@ fn the_case_blind_patterns_say_what_the_handlers_read() {
         super::word_pattern(&["left", "right"]),
         format!("^[{0}]*([Ll][Ee][Ff][Tt]|[Rr][Ii][Gg][Hh][Tt])[{0}]*$", crate::schema::types::whitespace_class())
     );
+}
+
+/// Missing-glyph warnings on `sketch.text` and `sketch.edit_text` (single, batch, and live) match
+/// their output schemas when present and are omitted when clean.
+#[test]
+fn text_replies_with_or_without_warnings_match_their_output_schemas() {
+    let mut s = drawing(ParamCheck::Warn);
+    let clean = run(&mut s, "sketch.text", json!({"text": "AB", "at": [0, 60]}));
+    matches(output_schema_for::<TextResult>(), &clean);
+    assert!(clean.get("warnings").is_none(), "{clean}");
+    let link_a = clean["link"].as_str().unwrap_or_default().to_string();
+
+    let missing = run(&mut s, "sketch.text", json!({"text": "A \u{2161} B", "at": [0, 80]}));
+    matches(output_schema_for::<TextResult>(), &missing);
+    assert!(missing["warnings"].as_array().is_some_and(|w| w.len() == 1), "{missing}");
+    let link_b = missing["link"].as_str().unwrap_or_default().to_string();
+
+    let edit_missing = run(&mut s, "sketch.edit_text", json!({"link": link_a, "text": "A \u{2161} B"}));
+    matches(output_schema_for::<EditTextResult>(), &edit_missing);
+    assert!(edit_missing["warnings"].as_array().is_some_and(|w| w.len() == 1), "{edit_missing}");
+
+    let edit_clean = run(&mut s, "sketch.edit_text", json!({"link": link_a, "text": "AB"}));
+    matches(output_schema_for::<EditTextResult>(), &edit_clean);
+    assert!(edit_clean.get("warnings").is_none(), "{edit_clean}");
+
+    let batch_missing = run(&mut s, "sketch.edit_text", json!({"edits": [{"link": link_a, "text": "A \u{2161} B"}, {"link": link_b, "text": "AB"}]}));
+    matches(output_schema_for::<EditTextResult>(), &batch_missing);
+    assert!(batch_missing["warnings"].as_array().is_some_and(|w| w.len() == 1), "{batch_missing}");
+
+    let batch_clean = run(&mut s, "sketch.edit_text", json!({"edits": [{"link": link_a, "text": "AB"}, {"link": link_b, "text": "CD"}]}));
+    matches(output_schema_for::<EditTextResult>(), &batch_clean);
+    assert!(batch_clean.get("warnings").is_none(), "{batch_clean}");
+
+    let live_missing = run(&mut s, "sketch.edit_text", json!({"link": link_a, "text": "A \u{2161} B", "live": true}));
+    matches(output_schema_for::<EditTextResult>(), &live_missing);
+    assert!(live_missing["warnings"].as_array().is_some_and(|w| w.len() == 1), "{live_missing}");
 }

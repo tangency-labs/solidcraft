@@ -4,9 +4,9 @@
 //! for it, are the export's warnings; nothing is left out without one.
 //!
 //! - OpenUSD: the extension picks text, binary or a package ([`usd_target`]).
-//! - Rhino `.3dm`: archive version 8 (Rhino 8's), cadmpeg's default. cadmpeg 0.6.12's Rhino
-//!   writer writes a body's exact shape only when every face is a plane and every edge a straight
-//!   line; any other body is written as its mesh, with a warning naming it. It writes no
+//! - Rhino `.3dm`: archive version 8 (Rhino 8's), cadmpeg's default. cadmpeg 0.7.1's Rhino
+//!   writer writes a body's exact shape where it can (planes, cylinders and cones; not yet a
+//!   sphere or a torus); any other body is written as its mesh, with a warning naming it. It writes no
 //!   assemblies, no looks (one colour a body), and meshes without a name or colour, so each body
 //!   is written where the design shows it, and each of those is a warning too.
 //! - STEP (`staged::export_step`) and IGES, when asked for (`file.export`'s `writer: cadmpeg`;
@@ -14,9 +14,10 @@
 //!   structure and the looks as each face's colour (a face's own look on that face), but no solid
 //!   names (a warning says so); IGES 5.3 with each body's name and colour where the design shows
 //!   it, as cadmpeg's IGES writer writes no assemblies (a warning says so).
-//! - FreeCAD `.FCStd`: refused. cadmpeg 0.6.12's FreeCAD writer only writes back a FreeCAD file it
+//! - FreeCAD `.FCStd`: refused. cadmpeg 0.7.0's FreeCAD writer only writes back a FreeCAD file it
 //!   read (it patches the file's own `Document.xml` and makes none), so it cannot write a design.
 
+use cad_geom::det::DetMath;
 use cadmpeg_ir::codec::write::{EncodeInput, target::TargetRequest};
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_registry::{Format as Codec, build_encoder};
@@ -59,7 +60,7 @@ pub(crate) fn usd_target(file: &str) -> Option<&'static str> {
 }
 
 /// Rhino: no product records, a mesh only where the exact shape cannot be written, each mesh a
-/// mesh of its own, one sRGB colour a body, and the pcurves of planar faces left to the writer,
+/// mesh of its own, one colour a body, and the pcurves of planar faces left to the writer,
 /// which makes them from the edges and takes no other.
 const RHINO: Writes = Writes {
     label: "Rhino",
@@ -67,7 +68,6 @@ const RHINO: Writes = Writes {
     brep_meshes: false,
     bound_meshes: false,
     appearances: false,
-    linear: false,
     planar_pcurves: false,
     named_bodies: false,
     stated_pcurves: false,
@@ -78,21 +78,23 @@ const RHINO: Writes = Writes {
 /// The Rhino archive version written: Rhino 8's, cadmpeg's default.
 const RHINO_TARGET: &str = "8";
 
-/// Whether cadmpeg's Rhino writer writes `ir` (one body alone).
+/// Whether cadmpeg's Rhino writer writes `ir` (one body alone) whole: a write that would leave
+/// some of it out (cadmpeg 0.7.0 writes what it can, and reports the rest as an error-level loss)
+/// is refused, so the body is written as its mesh instead.
 fn rhino_admits(ir: &CadIr) -> Result<(), String> {
-    build_encoder(Codec::Rhino).plan(EncodeInput::new(ir, None), TargetRequest::Explicit(RHINO_TARGET)).map(|_| ()).map_err(|e| e.to_string())
+    let whole = cadmpeg_ir::report::strictness::Strictness { floor: Some(cadmpeg_ir::report::Severity::Error), ..Default::default() };
+    let input = EncodeInput::new(ir, None).with_target(TargetRequest::Explicit(RHINO_TARGET)).with_strictness(&whole);
+    build_encoder(Codec::Rhino).plan(input).map(|_| ()).map_err(|e| e.to_string())
 }
 
 /// STEP: the product structure, each body's exact shape (a mesh only for mesh bodies, as AP242
-/// tessellated geometry), looks as styled colours in sRGB, as SolidCraft's own STEP writer gives
-/// them, a face's own look on its B-rep face.
+/// tessellated geometry), looks as styled colours, as SolidCraft's own STEP writer gives them, a face's own look on its B-rep face.
 const STEP: Writes = Writes {
     label: "STEP",
     products: true,
     brep_meshes: false,
     bound_meshes: true,
     appearances: true,
-    linear: false,
     planar_pcurves: true,
     named_bodies: false,
     stated_pcurves: false,
@@ -104,14 +106,13 @@ const STEP: Writes = Writes {
 const STEP_TARGET: &str = "ap242e1";
 
 /// IGES: no product records (cadmpeg's IGES writer drops them), each body's exact shape, one
-/// sRGB colour a body.
+/// colour a body.
 const IGES: Writes = Writes {
     label: "IGES",
     products: false,
     brep_meshes: false,
     bound_meshes: true,
     appearances: false,
-    linear: false,
     planar_pcurves: true,
     named_bodies: false,
     stated_pcurves: true,
@@ -142,7 +143,7 @@ const VERTEX_PRECISION: &str = "usd/export.vertex-precision";
 /// (`solidcraft_geom::weld_distance`, of the mesh's diagonal).
 pub(crate) fn mesh_only_rounds(ir: &CadIr) -> bool {
     ir.model.tessellations.iter().any(|t| {
-        let exact = t.body.as_ref().is_some_and(|b| ir.model.bodies.iter().any(|x| x.id == *b && !x.regions.is_empty()));
+        let exact = t.of.body().is_some_and(|b| ir.geometry.regions.iter().any(|r| r.body == *b));
         if exact {
             return false;
         }
@@ -155,7 +156,7 @@ pub(crate) fn mesh_only_rounds(ir: &CadIr) -> bool {
                 far = far.max(v.abs());
             }
         }
-        let size = (0..3).map(|k| (hi[k] - lo[k]).powi(2)).sum::<f64>().sqrt();
+        let size = (0..3).map(|k| (hi[k] - lo[k]).det_powi(2)).sum::<f64>().sqrt();
         size.is_finite() && far * f64::from(f32::EPSILON) * 0.5 > solidcraft_geom::weld_distance(size)
     })
 }
@@ -218,7 +219,7 @@ pub(crate) fn write(model: &ExportModel, target_format: Target, options: &Export
     })?;
     let label = writes.label;
     let plan = build_encoder(codec)
-        .plan(EncodeInput::new(&built.ir, None), TargetRequest::Explicit(target))
+        .plan(EncodeInput::new(&built.ir, None).with_target(TargetRequest::Explicit(target)))
         .map_err(|e| unwritable(format!("{name}: could not write {label}: {e}")))?;
     let mut warnings = early;
     warnings.extend(built.warnings);
