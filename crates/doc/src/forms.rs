@@ -79,6 +79,9 @@ pub struct Definition {
     pub symmetry: Option<solidcraft_feature_forms::symmetry::Symmetry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hierarchy: Option<solidcraft_feature_forms::hierarchy::Hierarchy>,
+    /// Frozen points: logical point IDs that edits leave where they are.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub frozen: std::collections::BTreeSet<usize>,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct ConversionReport {
@@ -146,6 +149,55 @@ fn validate_definition(definition: &Definition) -> Result<()> {
         {
             return Err(DocError::Invalid("saved Form evaluator disagrees with its hierarchy".into()));
         }
+    }
+    validate_frozen(definition)
+}
+/// `frozen` with the mirror partner of each point, so that a symmetric edit cannot pull a frozen
+/// point through its partner.
+pub fn frozen_closure(
+    mut frozen: std::collections::BTreeSet<usize>,
+    symmetry: Option<&solidcraft_feature_forms::symmetry::Symmetry>,
+) -> std::collections::BTreeSet<usize> {
+    if let Some(symmetry) = symmetry {
+        let partners: Vec<_> = frozen.iter().filter_map(|&id| symmetry.partners.get(id).copied()).collect();
+        frozen.extend(partners);
+    }
+    frozen
+}
+/// Whether `id` is a control an edit can move: on a refined Form a live control, not one that
+/// Collapse retired.
+pub fn editable_control(hierarchy: Option<&solidcraft_feature_forms::hierarchy::Hierarchy>, id: usize) -> bool {
+    hierarchy.is_none_or(|h| h.controls.contains_key(&id) && !h.is_retired_collapse_control(id))
+}
+/// Frozen points name points of the cage, and with symmetry on their mirror partners are frozen
+/// too. A pipe that follows its path regenerates its cage, so it has none.
+pub fn validate_frozen(definition: &Definition) -> Result<()> {
+    let frozen = &definition.frozen;
+    if frozen.is_empty() {
+        return Ok(());
+    }
+    if definition.pipe.as_ref().is_some_and(|pipe| pipe.follow_path) {
+        return Err(DocError::Invalid("a pipe that follows its path regenerates its points, so none of them can be frozen".into()));
+    }
+    if let Some(id) = frozen.iter().find(|&&id| id >= definition.cage.points.len()) {
+        return Err(DocError::Invalid(format!("frozen Form point {id} is not a point of the Form")));
+    }
+    if let Some(partner) = frozen_closure(frozen.clone(), definition.symmetry.as_ref()).difference(frozen).next() {
+        return Err(DocError::Invalid(format!("Form point {partner} is the mirror partner of a frozen point but is not frozen")));
+    }
+    Ok(())
+}
+/// Frozen points of a Form opened for editing are controls an edit can move, never the fixed rim
+/// of a Form Surface. [`convert`] does not ask this: an edit's candidate may retire a frozen
+/// control, and the editor refuses that edit with its own message.
+pub fn validate_frozen_controls(definition: &Definition) -> Result<()> {
+    let hierarchy = definition.hierarchy.as_ref();
+    if let Some(id) = definition.frozen.iter().find(|&&id| !editable_control(hierarchy, id)) {
+        return Err(DocError::Invalid(format!("frozen Form point {id} is not a control point of the refined Form")));
+    }
+    let rim = definition.profile.as_ref().map(|profile| profile.boundary()).unwrap_or_default();
+    if let Some(id) = definition.frozen.iter().find(|id| rim.contains(id)) {
+        return Err(DocError::Invalid(format!("frozen Form point {id} is on the fixed rim of the Form Surface")));
     }
     Ok(())
 }
@@ -538,6 +590,7 @@ mod tests {
             placement: Default::default(),
             symmetry: None,
             hierarchy: None,
+            frozen: Default::default(),
         };
         let curves = edge_curves(&source, 0.01, &[edge, [edge[1], edge[0]]]).unwrap();
         for t in [0.0, 0.3, 0.65, 1.0] {
@@ -646,6 +699,7 @@ mod tests {
             matching: None,
             symmetry: None,
             placement: Default::default(),
+            frozen: Default::default(),
         };
         let fitted = fitted_source(&source, 0.02).unwrap();
         assert!(fitted.trimmed_roots);
@@ -683,6 +737,7 @@ mod tests {
             matching: None,
             symmetry: None,
             placement: Default::default(),
+            frozen: Default::default(),
         };
         let fitted = fitted_source(&source, 0.05).unwrap();
         assert!(fitted.fit.charts.iter().all(|chart| chart.domain == [0.0, 0.0, 1.0, 1.0]));
@@ -961,6 +1016,7 @@ mod tests {
                 parameters: Parameters { kind: "pipe".into(), dimensions: [2.0; 3], ..Default::default() },
                 symmetry: None,
                 hierarchy: None,
+                frozen: Default::default(),
             };
             let (body, report) = convert(&definition, 0.05).unwrap_or_else(|e| panic!("junction {id}: {e}"));
             assert!(!body.is_surface() && body.validity().is_empty(), "junction {id}");
@@ -984,6 +1040,7 @@ mod tests {
             parameters: Parameters { kind: "pipe".into(), dimensions: [1.0; 3], ..Default::default() },
             symmetry: None,
             hierarchy: None,
+            frozen: Default::default(),
         };
         let (body, report) = convert(&definition, 0.05).unwrap();
         assert!(!body.is_surface() && body.validity().is_empty() && report.solid);
@@ -1456,6 +1513,7 @@ mod tests {
             parameters: Parameters::default(),
             symmetry: None,
             hierarchy: None,
+            frozen: Default::default(),
         };
         let guides = SelectionGuides::Native(Box::new(native.clone()));
         let frames = SelectionFrames::from_profile(&definition, &body, Some(&[0]), &guides);
@@ -1636,6 +1694,7 @@ mod tests {
             parameters: Parameters { kind: "face".into(), ..Default::default() },
             hierarchy: None,
             symmetry: None,
+            frozen: Default::default(),
         };
         let saved = serde_json::to_vec(&definition).unwrap();
         assert!(!serde_json::to_value(&definition).unwrap()["profile"].as_object().unwrap().contains_key("partition"));
@@ -1677,6 +1736,7 @@ mod tests {
             parameters: Parameters { kind: "face".into(), ..Default::default() },
             hierarchy: None,
             symmetry: None,
+            frozen: Default::default(),
         };
         let before = definition.clone();
         let (upgraded, recovered) = profile.recompute(&definition, &state).unwrap();
@@ -1769,6 +1829,7 @@ mod tests {
             parameters: Parameters { kind: "face".into(), segments: [3, 2, 1], ..Default::default() },
             hierarchy: None,
             symmetry: None,
+            frozen: Default::default(),
         };
         let crate::FeatureKind::Cylinder { radius, height, .. } = &mut doc.feature_mut(source).unwrap().kind else { panic!("cylinder") };
         *radius = "4".into();
@@ -1781,6 +1842,7 @@ mod tests {
         doc.add_feature(
             crate::FeatureKind::Move {
                 bodies: vec!["Support".into()],
+                body_features: vec![],
                 translate: ["7".into(), "-4".into(), "9".into()],
                 rotate_axis: Some(Vec3::X.into()),
                 rotate_about: None,
@@ -1961,6 +2023,7 @@ mod tests {
             parameters: Parameters { kind: "face".into(), ..Default::default() },
             hierarchy: None,
             symmetry: None,
+            frozen: Default::default(),
         };
         let (unchanged, cage) = profile.recompute(&definition, &state).unwrap();
         assert_eq!(unchanged, profile);
@@ -1974,6 +2037,7 @@ mod tests {
         doc.add_feature(
             crate::FeatureKind::Move {
                 bodies: vec!["Support".into()],
+                body_features: vec![],
                 translate: ["7".into(), "-4".into(), "9".into()],
                 rotate_axis: Some(Vec3::X.into()),
                 rotate_about: None,
@@ -2055,6 +2119,7 @@ mod tests {
                 parameters,
                 symmetry: None,
                 hierarchy: None,
+                frozen: Default::default(),
             };
             let request =
                 MatchRequest { source: reference.clone(), adjacent_faces: true, edge: [ring[0], ring[1]], order, tolerances: Default::default() };
@@ -2114,6 +2179,7 @@ mod tests {
                 parameters,
                 symmetry: None,
                 hierarchy: None,
+                frozen: Default::default(),
             };
             let ring = definition.cage.boundary_loops().unwrap().remove(0);
             let request =
@@ -2235,6 +2301,7 @@ mod tests {
                 profile: None,
                 pipe: None,
                 imported: None,
+                frozen: Default::default(),
             };
             let ring = definition.cage.boundary_loops().unwrap().remove(0);
             let request =
@@ -2458,6 +2525,7 @@ mod tests {
                 pipe: None,
                 profile: None,
                 matching: None,
+                frozen: Default::default(),
             };
             let ring = definition.cage.boundary_loops().unwrap().remove(0);
             let config = face.initialize(&definition.cage, &placement, [ring[0], ring[1]], order, Default::default()).unwrap();
@@ -2503,6 +2571,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let (body, report) = convert(&definition, 0.01).unwrap();
         assert!(!report.solid && body.is_surface());
@@ -2595,6 +2664,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let (body, report) = convert(&definition, 0.02).unwrap();
         assert!(report.solid && !body.is_mesh() && !body.is_surface());
@@ -2621,6 +2691,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let (body, report) = convert(&definition, 0.05).unwrap();
         assert!(!report.solid && body.is_surface() && !body.is_mesh());
@@ -2650,6 +2721,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         }
     }
     #[test]
@@ -2812,6 +2884,7 @@ mod tests {
                 pipe: None,
                 profile: None,
                 matching: None,
+                frozen: Default::default(),
             }),
             tolerance: "0.05 mm".into(),
             operation: Operation::NewBody,
@@ -2966,6 +3039,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let interior = layout.faces[5][..2].try_into().unwrap();
         (definition, seed, interior)
@@ -3053,6 +3127,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let prepared = prepare_quad_cap(&definition, 0.05, &[seed], &[]).unwrap();
         assert_eq!(prepared.face, face);
@@ -3219,6 +3294,7 @@ mod tests {
             profile: None,
             symmetry: None,
             matching: None,
+            frozen: Default::default(),
         };
         let single = author_quad_cap(&source, 0.05, &[first_edge], &[]).unwrap();
         let legacy = serde_json::to_value(&single).unwrap();
@@ -3329,6 +3405,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let single = author_quad_cap(&source, 0.05, &[a], &[]).unwrap();
         let both = author_quad_cap(&single, 0.05, &[b], &[]).unwrap();
@@ -3365,6 +3442,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let previous = fitted_source(&before, 0.05).unwrap();
         assert!(previous.trimmed_roots, "the fixture must retain the old root chart");
@@ -3412,6 +3490,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let started = std::time::Instant::now();
         let (body, report) = convert(&definition, 0.01).unwrap();
@@ -3435,6 +3514,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let (body, report) = convert(&definition, 0.05).unwrap();
         assert!(report.trimmed_roots);
@@ -3482,6 +3562,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let (saved, old, guides) = convert_with_guides(&definition, 0.05).unwrap();
         let (preview, new, preview_guides, _) = convert_with_selection(&definition, 0.05).unwrap();
@@ -3533,6 +3614,7 @@ mod tests {
                 pipe: None,
                 profile: None,
                 matching: None,
+                frozen: Default::default(),
             };
             let (body, report) = convert(&definition, 0.05).unwrap();
             assert!(report.trimmed_roots);
@@ -3563,6 +3645,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let (body, report) = convert(&definition, 0.05).unwrap();
         assert!(!body.is_mesh());
@@ -3587,6 +3670,7 @@ mod tests {
                 placement: Default::default(),
                 symmetry: None,
                 hierarchy: None,
+                frozen: Default::default(),
             };
             let curves = edge_curves(&definition, 0.05, &definition.cage.edges().unwrap()).unwrap();
             let original_error = definition.cage.fit_patches(0.05).unwrap().sampled_deviation;
@@ -3639,6 +3723,7 @@ mod tests {
             placement: Default::default(),
             symmetry: None,
             hierarchy: None,
+            frozen: Default::default(),
         };
         let (body, report) = convert(&definition, 0.01).unwrap();
         assert!(report.solid && !body.is_surface() && !body.is_mesh());
@@ -3667,6 +3752,7 @@ mod tests {
                 placement: Default::default(),
                 symmetry: None,
                 hierarchy: None,
+                frozen: Default::default(),
             };
             assert!(definition.cage.faces.len() > MAX_SHELLS, "{} patches must pass the {}-shell cap", definition.cage.faces.len(), MAX_SHELLS);
             let tolerance = 0.05;
@@ -3697,6 +3783,7 @@ mod tests {
                 pipe: None,
                 profile: None,
                 matching: None,
+                frozen: Default::default(),
             };
             let (body, report) = convert(&definition, 0.05).unwrap();
             assert!(!body.is_mesh());
@@ -3724,6 +3811,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         }
     }
 

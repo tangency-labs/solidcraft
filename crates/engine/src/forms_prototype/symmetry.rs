@@ -54,7 +54,7 @@ impl Form {
         let plane = MirrorPlane::through(self.placement.local_point(origin), self.placement.local_vector(normal))
             .ok_or_else(|| error("the mirror plane needs a finite origin and a normal"))?;
         let made = make_symmetric::mirror(&self.cage, plane, keep, tolerance).map_err(error)?;
-        self.install_base(made.cage, Some(made.symmetry))?;
+        self.install_base(made.cage, Some(made.symmetry), None)?;
         Ok(made.report)
     }
     /// Repeat the Form around an axis given as shown and keep it repeated.
