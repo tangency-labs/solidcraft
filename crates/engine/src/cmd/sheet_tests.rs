@@ -15012,3 +15012,95 @@ fn a_saved_scale_of_a_perforated_sheet_opens_with_its_holes_scaled() {
     let got = volume(&mut s);
     assert!(rel(got, want) < 1e-9, "opened: {got}, not {want}");
 }
+
+/// tangency-labs/solidcore#3751: a 90 degree inside return on the top edge of an 80 mm outside
+/// upstand builds and unfolds when the base sheet's outline is skewed by 0.1 mm over 600 mm.
+#[test]
+fn a_return_flange_on_a_slightly_skewed_upstand_builds_and_unfolds() {
+    let build = |skew: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "Test", "thickness": 1.2, "bend_radius": 1.2, "k_factor": 0.5, "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.line", json!({"points": [[0.0, 0.0], [600.0, 0.0], [600.0, 2000.0], [0.0, 2000.0 + skew]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "base", "body_name": "Panel"}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({
+                "type": "edge",
+                "edges": [[600.0, 1000.0, 1.2], [300.0, 2000.0 + 0.5 * skew, 1.2]],
+                "height": 80.0,
+                "position": "outside",
+                "body": "Panel"
+            }),
+        );
+        let pick = if skew == 0.0 { [300.0, 2002.4, 80.0] } else { [300.1694046214493, 2002.4499717992298, 79.99999999975348] };
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({
+                "type": "edge",
+                "edges": [pick],
+                "height": 13.0,
+                "position": "inside",
+                "body": "Panel",
+                "angle": "90 deg",
+                "flip": false
+            }),
+        );
+        let folded_measure = run(&mut s, "inspect.measure", json!({}));
+        let folded_vol = folded_measure["total"]["volume_mm3"].as_f64().unwrap_or(f64::NAN);
+        let folded_bbox = folded_measure["bodies"][0]["bbox"].clone();
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "skew {skew}");
+        let body = &state.bodies[0].body;
+        assert!(body.validity().is_empty(), "skew {skew}: {:?}", body.validity());
+        let folded_topo = (body.face_count(), body.edge_count(), body.vertex_count(), body.shell_count());
+        let expected_topo = if skew == 0.0 { (32, 66, 36, 1) } else { (34, 72, 40, 1) };
+        assert_eq!(folded_topo, expected_topo, "folded skew {skew}");
+        // Verify the 13 mm return flange panel sits in one horizontal plane at the top of the
+        // 80 mm upstand, extends 13 mm from the upstand's inner face (y = 2001.2 at x = 600),
+        // and keeps its free edge parallel to the skewed upstand.
+        let sh = &state.surface_sheets[0];
+        assert_eq!(sh.sheet.panels.len(), 4, "skew {skew}");
+        assert_eq!(sh.bends.len(), 3, "skew {skew}");
+        let places = sh.folded_places().expect("the sheet folds");
+        let ret_place = places[3].expect("return flange panel is placed");
+        let ret_world: Vec<_> =
+            sh.sheet.panels[3].region.outer.segs.iter().map(|g| ret_place.point([g.start().x, g.start().y, 0.0].into())).collect();
+        let z_min = ret_world.iter().map(|p| p.z).fold(f64::INFINITY, f64::min);
+        let z_max = ret_world.iter().map(|p| p.z).fold(f64::NEG_INFINITY, f64::max);
+        assert!(z_max - z_min < 1e-6 && z_min > 78.0 && z_max <= 80.0 + 1e-6, "return flange Z: {z_min}..{z_max}");
+        let free_verts: Vec<_> = ret_world.iter().copied().filter(|p| p.y > 2010.0).collect();
+        assert!(free_verts.len() >= 2, "missing return free-edge vertices: {ret_world:?}");
+        let left_free = free_verts.iter().copied().min_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        let right_free = free_verts.iter().copied().max_by(|a, b| a.x.total_cmp(&b.x)).unwrap();
+        assert!(right_free.x - left_free.x > 590.0, "free edge span too short: {left_free:?}..{right_free:?}");
+        for v in [left_free, right_free] {
+            let want_y = 2001.2 + 13.0 + skew * (1.0 - v.x / 600.0);
+            assert!((v.y - want_y).abs() < 1e-3, "skew {skew}: free vertex {v:?} vs want_y {want_y}");
+        }
+        run(&mut s, "sheet.unfold", json!({"body": "Panel"}));
+        let flat_vol = volume(&mut s);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "unfolded skew {skew}");
+        let flat = &state.bodies[0].body;
+        assert!(flat.validity().is_empty(), "unfolded skew {skew}: {:?}", flat.validity());
+        assert_eq!((flat.face_count(), flat.edge_count(), flat.vertex_count(), flat.shell_count()), expected_topo, "unfolded skew {skew}");
+        // With K = 0.5 the neutral surface is the mid-surface, so bending preserves volume.
+        assert!(rel(folded_vol, flat_vol) < 1e-9, "skew {skew}: folded {folded_vol} vs flat {flat_vol}");
+        (folded_vol, folded_bbox)
+    };
+    let (rect_vol, rect_bbox) = build(0.0);
+    let (skew_vol, skew_bbox) = build(0.1);
+    assert!((skew_bbox["max"][2].as_f64().unwrap() - 80.0).abs() < 1e-6, "{skew_bbox}");
+    let rect_ymax = rect_bbox["max"][1].as_f64().unwrap();
+    let skew_ymax = skew_bbox["max"][1].as_f64().unwrap();
+    assert!((rect_ymax - 2014.2).abs() < 1e-5, "rect_ymax {rect_ymax}");
+    // The 0.1 mm skew shifts the x = 0 end of the 13 mm return by +0.1 mm along Y.
+    assert!((skew_ymax - rect_ymax - 0.1).abs() < 1e-4, "skew_ymax {skew_ymax} vs rect_ymax {rect_ymax}");
+    // The 0.1 mm skew increases the base trapezoid area by 30 mm^2 (+36 mm^3 volume) plus the
+    // small corner-mitre difference on the slightly longer skewed upstand/return.
+    assert!((skew_vol - rect_vol - 36.0).abs() < 1.0, "skew {skew_vol} vs rect {rect_vol}");
+}
