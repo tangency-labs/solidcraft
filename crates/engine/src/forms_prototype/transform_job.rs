@@ -57,7 +57,7 @@ pub(crate) fn derived_edit_tolerance(session: &Session) -> Result<Option<f64>> {
         doc::FeatureKind::Form { tolerance, .. } => Some(tolerance.as_str()),
         _ => None,
     });
-    let text = form.finish_options.tolerance.as_deref().or(saved).unwrap_or(super::DEFAULT_FINISH_TOLERANCE);
+    let text = form.finish_options.tolerance.as_deref().or(saved).unwrap_or("0.01 mm");
     super::finish_tolerance(session, text).map(Some)
 }
 
