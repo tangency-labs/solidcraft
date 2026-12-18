@@ -3684,10 +3684,7 @@ fn measure_spacing(
         // starts no gap, takes its own below.
         let number = |k: usize, at: Pos2| {
             let Some(n) = order.get(k).map(|i| (i + 1).to_string()) else { return };
-            let galley = painter.layout_no_wrap(n.clone(), font.clone(), t.text);
-            let rect = egui::Rect::from_center_size(at + vec2(0.0, 16.0), galley.size() + vec2(8.0, 4.0));
-            painter.rect(rect, t.radius_sm.saturating_sub(1), t.overlay, Stroke::new(1.0, t.manipulator), egui::StrokeKind::Inside);
-            painter.galley(rect.center() - galley.size() * 0.5, galley, t.text);
+            let rect = crate::icons::markers::pick_number(painter, &t, at + vec2(0.0, 16.0), &n);
             crate::scenario::publish_target(&format!("measure:item:{n}"), rect);
         };
         number(g, sa);
@@ -4697,8 +4694,19 @@ pub(crate) fn normal_arrows(app: &SolveApp, d: &Dialog) -> Vec<(Vec3, Vec3)> {
             continue;
         }
         for (face, at) in picks {
-            if let Ok(Some(n)) = b.body.face_normal_at(face, at) {
-                out.extend(sides.iter().map(|s| (at, n * *s)));
+            // A face pick (`Sel::Face`) carries the ray hit on the display mesh, which on a curved
+            // face can sit outside the kernel's modelling tolerance (#32410). Project onto the
+            // exact face when `face_normal_at` does not recognise the raw mesh point.
+            let exact = match b.body.face_normal_at(face, at) {
+                Ok(Some(n)) => Some((at, n)),
+                Ok(None) => b.body.closest_to_point(&[face], &[], [at.x, at.y, at.z]).ok().flatten().and_then(|hit| {
+                    let on = Vec3::from(hit.to);
+                    b.body.face_normal_at(face, on).ok().flatten().map(|n| (on, n))
+                }),
+                Err(_) => None,
+            };
+            if let Some((origin, n)) = exact {
+                out.extend(sides.iter().map(|s| (origin, n * *s)));
             }
         }
     }
