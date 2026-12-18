@@ -7949,9 +7949,22 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // egui's modal layer covers only the root window, so the form in its own window is drawn
         // disabled while a modal card such as "Save changes?" waits for an answer.
         let under_modal = own_window && crate::ui_kit::Container::modal_input_blocked(ctx);
+        // The dialog's values before a click in its own window, for a pick that click makes.
+        let mut pick_before = None;
         let mut own = own_window.then(|| (std::mem::take(&mut app.dialog_window), std::mem::take(&mut app.blur)));
         // Drawn once docked; in its own window once per pass of that window's frame.
         let mut draw = |ctx: &egui::Context| {
+            // In the window's own pass its typing builds the completion catalog its fields read,
+            // as the root pass does for a docked card, and a click there keeps the values from
+            // before it for a pick it makes (#34244 review): the root pass sees neither.
+            if ctx.viewport_id() != egui::ViewportId::ROOT {
+                crate::params_dialog::publish_if_typing(app, ctx);
+                if ctx.input(|i| i.pointer.any_released()) {
+                    pick_before = Some(crate::dialog_drag_undo::before(&d));
+                }
+            }
+            // An Escape a popup or menu of the card takes closes that alone (#34244 review).
+            let popup_before = egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx);
             let response = host.panel.window(ctx).open(&mut keep).show(ctx, |ui| {
                 if under_modal {
                     ui.disable();
@@ -8021,7 +8034,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                             apply_again = false;
                         }
                         crate::ui_kit::Action::Cancel => {
-                            if (!app.esc_handled && escape_routed_here) || !ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+                            if !(escape && popup_before) && ((!app.esc_handled && escape_routed_here) || !escape) {
                                 cancel = true;
                             }
                         }
@@ -8071,7 +8085,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 window_keys.typed = false;
             }
         }
-        if window_keys.clicked {
+        // A click in the dialog's window, or one of its fields holding the keyboard there, takes
+        // the keyboard from the Assistant's transcript (#34244 review).
+        if window_keys.clicked || (window_keys.active && window_keys.focused.is_some()) {
             crate::agent_chat::release_keyboard(app);
         }
         // A key the dialog could not step after all goes on to the design's history, as the main
@@ -8083,7 +8099,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         {
             app.dialog_window.keys_out.push(key.clone());
         }
-        if window_keys.typed {
+        // A pick made by a click in the window (Apply to N in a detached Endplate Connector) goes
+        // back with Undo; any other click, or typing, there forgets the drags (#34244 review).
+        let picked = pick_before.take().is_some_and(|before| crate::dialog_drag_undo::picked_in_window(&mut d, before));
+        if window_keys.typed && !picked {
             crate::dialog_drag_undo::forget(&mut d);
         }
         if window_pressed.get() {

@@ -118,19 +118,45 @@ pub(crate) fn settle(d: &mut Dialog) {
     let track = &mut d.drag_undo;
     match track.clicked.take() {
         Some(before) if std::mem::take(&mut track.picked) => {
-            // A pick of the profiles a form already had changes only which sketches were picked in.
-            if before.inputs != d.inputs
-                || before.auto != d.auto
-                || before.profiles_picked_in != d.profiles_picked_in
-                || !crate::dialogs_assembly::same_whole_picks(&before.kind, &d.kind)
-            {
-                track.keep(before);
+            if changed_by_pick(&before, d) {
+                d.drag_undo.keep(before);
             }
         }
         Some(_) => track.forget(),
         None if track.picked && track.pressed.is_none() => track.forget(),
         None => {}
     }
+}
+
+/// Whether a pick changed `d` from `before`. A pick of the profiles a form already had changes only
+/// which sketches were picked in.
+fn changed_by_pick(before: &Values, d: &Dialog) -> bool {
+    before.inputs != d.inputs
+        || before.auto != d.auto
+        || before.profiles_picked_in != d.profiles_picked_in
+        || !crate::dialogs_assembly::same_whole_picks(&before.kind, &d.kind)
+}
+
+/// The dialog's values before a click in its own window, for [`picked_in_window`].
+pub(crate) struct Before(Values);
+
+pub(crate) fn before(d: &Dialog) -> Before {
+    Before(Values::of(d))
+}
+
+/// A pick made by a click in the dialog's own window (Apply to N or Remove from N in a detached
+/// Endplate Connector, #34244 review): the window's presses reach no tracker, so the values from
+/// before the click go back with Undo as one step, as a docked click that picked does. True when
+/// the click picked.
+pub(crate) fn picked_in_window(d: &mut Dialog, before: Before) -> bool {
+    if !std::mem::take(&mut d.drag_undo.picked) {
+        return false;
+    }
+    let Before(before) = before;
+    if changed_by_pick(&before, d) {
+        d.drag_undo.keep(before);
+    }
+    true
 }
 
 /// Whether text was typed, pasted or deleted in `ctx`'s window this frame: a value typed after a

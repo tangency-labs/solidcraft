@@ -340,7 +340,10 @@ pub(crate) fn show<R: Default>(
         // run, in the main window's next frame, which is asked for here: the press and release
         // may both be handled before it, and nothing else would wake it.
         // With a field holding the keyboard, only an Enter bound with a modifier is the app's.
-        if !chords.blocked && !popup {
+        // A frame whose press stepped the dialog's history passes on no other, as the docked
+        // card's history pass returns after its step: a Redo queued after an Undo would restore
+        // the drag the Undo took back.
+        if step.is_none() && !chords.blocked && !popup {
             let field = ctx.memory(|m| m.focused().is_some());
             let presses = ctx.input(|i| {
                 crate::keymap::chord_keys(i)
@@ -622,6 +625,24 @@ mod tests {
             assert_eq!(keys.step, stepped);
             assert_eq!(seen, stepped.is_none(), "the field sees the key only when the dialog does not take it");
         }
+    }
+
+    /// A frame whose Undo stepped the dialog back passes no other press on to the app (#34244
+    /// review): a Redo with nothing to redo, pressed in the same batch, would otherwise be queued
+    /// for the design and restore the drag the Undo took back. A frame with no step passes it on.
+    #[test]
+    fn a_frame_that_steps_the_dialog_queues_no_other_key() {
+        let undo = crate::keymap::key_name(egui::Key::Z, egui::Modifiers::COMMAND);
+        let chords = Chords { undo: vec![undo], ..Default::default() };
+        let presses = [press(egui::Key::Y, egui::Modifiers::COMMAND), press(egui::Key::Z, egui::Modifiers::COMMAND)];
+        let mut window = DialogWindow::default();
+        let (_, keys) = in_window(&host(), &presses, &chords, &mut window, |_| ((), None));
+        assert_eq!(keys.step, Some(true), "the Undo steps the dialog back");
+        assert!(window.keys_out.is_empty(), "and the Redo is not queued: {:?}", window.keys_out);
+        let mut window = DialogWindow::default();
+        let (_, keys) = in_window(&host(), &presses[..1], &chords, &mut window, |_| ((), None));
+        assert_eq!(keys.step, None);
+        assert_eq!(window.keys_out, vec![crate::keymap::key_name(egui::Key::Y, egui::Modifiers::COMMAND)], "a Redo alone is the app's");
     }
 
     /// A field the main window asks to focus (a value after a pick, #34244 review) takes the
