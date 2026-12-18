@@ -783,7 +783,7 @@ fn a_butt_rip_meets_one_panel_square_to_the_other() {
     let thickness = 2.0;
     for (turn, expected) in [(FRAC_PI_2, (thickness, thickness + gap)), (-FRAC_PI_2, (0.0, gap))] {
         for covering_a in [true, false] {
-            let lap = Lap::Butt { covering_a, gap };
+            let lap = Lap::Overlap { covering_a, amount: Some(0.0), gap };
             let want = if covering_a { expected } else { (expected.1, expected.0) };
             let got = lap.cuts(turn, thickness);
             assert!((got.0 - want.0).abs() < 1e-12 && (got.1 - want.1).abs() < 1e-12, "{got:?} vs {want:?}");

@@ -623,7 +623,7 @@ impl SurfaceSheet {
             return err(format!("the corner gap must be at least {min_gap} mm"));
         }
         let lap = match kind {
-            CornerJoinKind::Butt => Lap::Butt { covering_a, gap },
+            CornerJoinKind::Butt => Lap::Overlap { covering_a, amount: Some(0.0), gap },
             CornerJoinKind::Miter => Lap::Miter { gap },
             CornerJoinKind::PartialOverlap => {
                 let Some(amount) = overlap else { return err("partial overlap needs an overlap length") };
@@ -5886,17 +5886,12 @@ mod tests {
 
     #[test]
     fn corner_join_records_all_modes_and_covering_sides_on_the_surface_joint() {
-        for kind in [
-            CornerJoinKind::Butt,
-            CornerJoinKind::Miter,
-            CornerJoinKind::PartialOverlap,
-            CornerJoinKind::FullOverlap,
-        ] {
+        for kind in [CornerJoinKind::Butt, CornerJoinKind::Miter, CornerJoinKind::PartialOverlap, CornerJoinKind::FullOverlap] {
             for covering_joint in [0, 1] {
                 let mut sheet = corner_sheet();
                 sheet.set_corner_join([0, 1], covering_joint, kind, Some(1.0), None).unwrap();
                 let expected = match kind {
-                    CornerJoinKind::Butt => Lap::Butt { covering_a: covering_joint == 0, gap: 0.5 },
+                    CornerJoinKind::Butt => Lap::Overlap { covering_a: covering_joint == 0, amount: Some(0.0), gap: 0.5 },
                     CornerJoinKind::Miter => Lap::Miter { gap: 0.5 },
                     CornerJoinKind::PartialOverlap => Lap::Overlap { covering_a: covering_joint == 0, amount: Some(1.0), gap: 0.5 },
                     CornerJoinKind::FullOverlap => Lap::Overlap { covering_a: covering_joint == 0, amount: None, gap: 0.5 },
@@ -5911,7 +5906,7 @@ mod tests {
         let mut sheet = corner_sheet();
         sheet.set_corner_join([0, 1], 0, CornerJoinKind::Butt, None, Some(0.8)).unwrap();
         let JointKind::Rip(rip) = &sheet.sheet.joints[2].kind else { panic!("the corner stays a rip") };
-        assert_eq!(rip.lap, Lap::Butt { covering_a: true, gap: 0.8 });
+        assert_eq!(rip.lap, Lap::Overlap { covering_a: true, amount: Some(0.0), gap: 0.8 });
     }
 
     #[test]
@@ -6194,12 +6189,7 @@ mod tests {
 
     #[test]
     fn corner_join_record_survives_body_rebuild_unfold_and_refold() {
-        for kind in [
-            CornerJoinKind::Butt,
-            CornerJoinKind::Miter,
-            CornerJoinKind::PartialOverlap,
-            CornerJoinKind::FullOverlap,
-        ] {
+        for kind in [CornerJoinKind::Butt, CornerJoinKind::Miter, CornerJoinKind::PartialOverlap, CornerJoinKind::FullOverlap] {
             for covering in [0, 1] {
                 let mut sheet = corner_sheet();
                 sheet.places[0] = Some(Rigid3::IDENTITY);
