@@ -167,7 +167,10 @@ fn chamfers_crossing_at_a_ring_corner_are_refused_and_apart_build() {
     let c = ring.copy().unwrap();
     match blend(&c, Blend::Chamfer, &edges, &[0.8], &[], Corners::Filled) {
         Err(
-            Error::NoRoom
+            Error::NoRoomBecause {
+                why: RoomReason::BandsOverlap,
+                ..
+            }
             | Error::TooLarge {
                 why: Some(RoomReason::BandsOverlap),
                 ..
@@ -914,7 +917,10 @@ fn rounds_overlapping_past_a_tab_corner_are_refused() {
         let before = (c.counts().unwrap(), volume(&c));
         let sizes = [1.4, 1.4, 1.4, 1.4, rim];
         match blend(&c, Blend::Round, &picked, &sizes, &[], Corners::Filled) {
-            Err(Error::NoRoom) => {}
+            Err(Error::NoRoomBecause {
+                why: RoomReason::BandsOverlap,
+                ..
+            }) => {}
             other => panic!("hole at {centre:?}: {other:?}"),
         }
         assert_eq!(c.counts().unwrap(), before.0, "hole at {centre:?}");
@@ -1284,7 +1290,10 @@ fn rounds_converging_onto_a_rounded_cap_name_no_size_below_one_that_builds() {
     for r in [0.02, 0.5] {
         let c = body.copy().unwrap();
         match blend(&c, Blend::Round, &edges, &[r], &[], Corners::Filled) {
-            Err(Error::NoRoom) => {}
+            Err(Error::NoRoomBecause {
+                why: RoomReason::BandsOverlap,
+                ..
+            }) => {}
             Err(Error::TooLarge { size, .. }) => {
                 assert!(r > 0.1 || size >= builds, "r {r}: {size}");
                 let c = body.copy().unwrap();

@@ -3846,9 +3846,16 @@ fn a_variable_round_of_a_closed_edge_whose_law_turns_where_it_closes_is_refused(
     let b = cylinder();
     let e = edge_at(&b, [0.0, -20.0, 60.0]);
     let before = b.to_record().unwrap().0;
-    assert_eq!(
-        fillet_variable_from(&b, e, [20.0, 0.0, 60.0], 1, &middle, &[2.0, 30.0, 2.0]),
-        Err(Error::NoRoom)
+    let refused = fillet_variable_from(&b, e, [20.0, 0.0, 60.0], 1, &middle, &[2.0, 30.0, 2.0]);
+    assert!(
+        matches!(
+            refused,
+            Err(Error::NoRoomBecause {
+                why: solidcore_ops::RoomReason::BallDoesNotFit,
+                ..
+            })
+        ),
+        "{refused:?}"
     );
     assert_eq!(b.to_record().unwrap().0, before);
     // one slope at both ends: built, as before
@@ -5602,7 +5609,7 @@ fn a_chamfer_wider_than_the_round_wall_beside_its_edge_is_refused_at_every_size(
             match blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled) {
                 // short of the wall's top the solver finds no surface; past it there is no room
                 Err(Error::BlendFailed { .. }) if d < wall.top_from_edge() => {}
-                Err(Error::NoRoom | Error::TooLarge { .. }) => {
+                Err(Error::NoRoom | Error::NoRoomBecause { .. } | Error::TooLarge { .. }) => {
                     assert_eq!(volume(&b), before, "{at:?}, {d}: refused, yet changed");
                 }
                 other => built.push((d, other.map(|_| volume(&b) - before))),
@@ -5637,7 +5644,7 @@ fn a_chamfer_by_sides_or_along_a_lying_cylinder_wider_than_the_wall_is_refused()
             let before = volume(&b);
             let face = edge_faces_along(&b, edge, [0.0, 0.0, 1.0]).unwrap()[first].0;
             match chamfer_sides(&b, &[edge], &[face], 5.0, second) {
-                Err(Error::NoRoom | Error::TooLarge { .. }) => {}
+                Err(Error::NoRoom | Error::NoRoomBecause { .. } | Error::TooLarge { .. }) => {}
                 other => built.push((name, first, other.map(|()| volume(&b) - before))),
             }
         }
@@ -5667,11 +5674,43 @@ fn a_chamfer_by_sides_or_along_a_lying_cylinder_wider_than_the_wall_is_refused()
         let before = volume(&b);
         let edge = edge_at(&b, [3.0, 0.0, 0.0]);
         match blend(&b, Blend::Chamfer, &[edge], &[d], &[], Corners::Filled) {
-            Err(Error::NoRoom | Error::TooLarge { .. }) => {}
+            Err(Error::NoRoom | Error::NoRoomBecause { .. } | Error::TooLarge { .. }) => {}
             other => built.push(("cylinder", 0, other.map(|_| volume(&b) - before))),
         }
     }
     assert!(built.is_empty(), "not refused as too large: {built:?}");
+}
+
+/// solidcraft#32866: a blend refused with no size that fits, where the kernel names the edge it
+/// refused it on, says where: the point at the middle of that edge. The cylinder of radius 3
+/// lying in the plate of
+/// [`a_chamfer_by_sides_or_along_a_lying_cylinder_wider_than_the_wall_is_refused`], chamfered 5
+/// along its root (x = 3 on the plate's top, y from -35 to 35): the chamfer's line would run
+/// through the cylinder, and the refusal is at (3, 0, 0).
+#[test]
+fn a_chamfer_refused_with_no_size_that_fits_names_its_edge() {
+    all_fixes();
+    let wall = make_cylinder([0.0, 0.0, -35.0], 3.0, 70.0).unwrap();
+    wall.transform(&turn_about(0, 90.0)).unwrap();
+    let plate = make_box([-35.0, -35.0, -30.0], [70.0, 70.0, 30.0]).unwrap();
+    let b = solidcore_ops::boolean::boolean(plate, wall, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let edge = edge_at(&b, [3.0, 0.0, 0.0]);
+    let refused = blend(&b, Blend::Chamfer, &[edge], &[5.0], &[], Corners::Filled);
+    let Err(Error::NoRoomBecause {
+        kind: FitKind::Distance,
+        at: Some(solidcore_ops::RefusedAt::Edge(at)),
+        said: None,
+        ..
+    }) = refused
+    else {
+        panic!("{refused:?}")
+    };
+    assert!(
+        (at[0] - 3.0).abs() < 1e-9 && at[1].abs() < 1e-9 && at[2].abs() < 1e-9,
+        "{at:?}"
+    );
 }
 
 /// As [`a_chamfer_wider_than_the_round_wall_beside_its_edge_is_refused_at_every_size`], for the
@@ -13017,7 +13056,12 @@ fn a_chamfer_wider_than_the_ball_beside_its_rim_is_refused_at_every_size() {
                 let before = volume(&b);
                 match chamfer(&b, &edges, d) {
                     // up to sqrt(2) r the solver finds no surface; past it there is no room
-                    Err(Error::BlendFailed { .. } | Error::NoRoom | Error::TooLarge { .. }) => {
+                    Err(
+                        Error::BlendFailed { .. }
+                        | Error::NoRoom
+                        | Error::NoRoomBecause { .. }
+                        | Error::TooLarge { .. },
+                    ) => {
                         assert_eq!(volume(&b), before, "{case}, {d}: refused, yet changed");
                     }
                     other => built.push((case.clone(), d, other.map(|_| volume(&b) - before))),

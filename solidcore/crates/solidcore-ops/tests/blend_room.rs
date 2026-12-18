@@ -225,7 +225,16 @@ fn a_variable_round_whose_balls_fold_is_refused_by_each_call() {
     let before = wedge().to_record().unwrap().0;
     let steep = [0.0, 0.0, 0.0, 0.0, 0.02, 0.04, 1.0, 1.0, 1.0, 1.0];
     for (call, b, refused) in each_call(3, &steep, &[1.0, 1.0, 4.0, 4.0, 4.0, 4.0]) {
-        assert_eq!(refused, Err(Error::NoRoom), "{call}");
+        assert!(
+            matches!(
+                refused,
+                Err(Error::NoRoomBecause {
+                    why: RoomReason::BallsFold,
+                    ..
+                })
+            ),
+            "{call}: {refused:?}"
+        );
         assert_eq!(b.to_record().unwrap().0, before, "{call}");
     }
 }

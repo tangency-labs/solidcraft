@@ -84,8 +84,30 @@ pub enum Error {
     NotSolidBecause(SolidTest),
     /// No room for the operation: faces moved in or a closed sheet thickened inward leave none
     /// inside the body, or a blend is larger than the faces it rolls on allow. A shell's wall
-    /// that leaves none is [`Error::WallLeavesNoRoom`].
+    /// that leaves none is [`Error::WallLeavesNoRoom`], and a blend whose refusal gives its
+    /// reason is [`Error::NoRoomBecause`].
     NoRoom,
+    /// A blend larger than the faces it rolls on allow, refused with no size that fits but with
+    /// the kernel's reason (solidcraft#32866): what the blend's size measures (the reason is
+    /// worded for it, [`RoomReason::words_for`]), why there is no room, the kernel's own
+    /// statement of the refusal where it makes one, and where it was refused, as far as the
+    /// refusal says: the edge the kernel refused it on or the point where it noted the refusal
+    /// ([`RefusedAt`]), and a point on the face that limits it. A refusal that gives no reason
+    /// stays [`Error::NoRoom`]. Its [`Error::name`] is [`Error::NoRoom`]'s: the same refusal,
+    /// with its reason.
+    NoRoomBecause {
+        /// What the blend's size measures.
+        kind: FitKind,
+        /// Why there is no room.
+        why: RoomReason,
+        /// The kernel's statement of the refusal (without the "Fillet Error:" that says only
+        /// whose it is), more particular than `why`.
+        said: Option<String>,
+        /// Where the kernel refused the blend.
+        at: Option<RefusedAt>,
+        /// An exact point on the face that limits the blend, when the kernel names it.
+        face: Option<[f64; 3]>,
+    },
     /// A shell's inward wall for which the kernel's room test shows no cavity, with its sizes
     /// (solidcraft#27213): the wall and the required depth from the offset faces. The depth is
     /// the wall plus half the body's zone tolerance for a closed shell, or five times the
@@ -690,10 +712,12 @@ impl Error {
     }
 
     /// The variant's name (`"TooLarge"`, `"Status"`, ...): a stable static string with nothing
-    /// of the failure's values in it. A variant keeps its name once released. Two variants
+    /// of the failure's values in it. A variant keeps its name once released. Three variants
     /// share one: [`Error::WallLeavesNoRoom`] is named `"NoRoom"`, the name a shell's no-room
     /// refusal had before it carried its sizes, so a reader of a failure code cannot tell a
-    /// shell's from a face move's by the name alone (the call in the code does).
+    /// shell's from a face move's by the name alone (the call in the code does); and
+    /// [`Error::NoRoomBecause`] is too, the name a blend's refusal had before it carried its
+    /// reason.
     #[must_use]
     #[allow(deprecated)] // every variant has its name, the deprecated one too
     pub const fn name(&self) -> &'static str {
@@ -708,8 +732,11 @@ impl Error {
             Error::EmptyRefuted { .. } => "EmptyRefuted",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
-            // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
-            Error::NoRoom | Error::WallLeavesNoRoom { .. } => "NoRoom",
+            // the same refusal as `NoRoom`, sized, or with its reason: its code stays the one a
+            // shell or a blend gave before
+            Error::NoRoom | Error::WallLeavesNoRoom { .. } | Error::NoRoomBecause { .. } => {
+                "NoRoom"
+            }
             Error::WallsTouch => "WallsTouch",
             Error::TooLarge { .. } => "TooLarge",
             Error::BlendNotCertified { .. } => "BlendNotCertified",
@@ -948,6 +975,7 @@ impl Error {
             | Error::NotSolid
             | Error::NotSolidBecause(..)
             | Error::NoRoom
+            | Error::NoRoomBecause { .. }
             | Error::BlendNotCertified { .. }
             | Error::FaceClosesToPoint { .. }
             | Error::Dome(..)
@@ -1535,6 +1563,16 @@ pub enum Unblendable {
     Ambiguous,
 }
 
+/// Where the kernel refused a blend that has no room and no size that fits
+/// ([`Error::NoRoomBecause`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum RefusedAt {
+    /// A point at the middle of the edge it refused the blend on.
+    Edge([f64; 3]),
+    /// The point where it noted the refusal, where it names no edge or face.
+    Point([f64; 3]),
+}
+
 /// Why a blend has no room, as the kernel names its refusal (`NoRoomReason`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoomReason {
@@ -1717,6 +1755,12 @@ impl std::fmt::Display for Error {
                 write!(f, "the body is not a closed solid facing out: {test}")
             }
             Error::NoRoom => write!(f, "no room"),
+            Error::NoRoomBecause {
+                kind, why, said, ..
+            } => match said {
+                Some(said) => write!(f, "no room: {said}"),
+                None => write!(f, "no room: {}", why.words_for(*kind)),
+            },
             &Error::WallLeavesNoRoom {
                 wall,
                 needs,
@@ -3001,6 +3045,17 @@ mod remedy_tests {
             (Error::NotSolidBecause(SolidTest::NotManifold), None),
             // a blend's "larger than its faces allow" and a bead's "no leg builds" alike
             (Error::NoRoom, None),
+            // and a blend's with the kernel's reason: it names no size either
+            (
+                Error::NoRoomBecause {
+                    kind: FitKind::Radius,
+                    why: RoomReason::RailLeavesFace,
+                    said: Some("the rail leaves its face".into()),
+                    at: Some(RefusedAt::Edge(p)),
+                    face: None,
+                },
+                None,
+            ),
             (
                 Error::WallLeavesNoRoom {
                     wall: 2.0,
@@ -3555,7 +3610,7 @@ mod remedy_tests {
         }
     }
 
-    /// Each variant's remedy, as its doc comment says; the rows name all 75 variants.
+    /// Each variant's remedy, as its doc comment says; the rows name all 76 variants.
     #[test]
     fn every_variant_says_what_to_do_about_it() {
         let rows = rows();
@@ -3566,7 +3621,7 @@ mod remedy_tests {
             .iter()
             .map(|(e, _)| std::mem::discriminant(e))
             .collect();
-        assert_eq!(variants.len(), 75);
+        assert_eq!(variants.len(), 76);
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.

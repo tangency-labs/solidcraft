@@ -3593,6 +3593,13 @@ mod tests {
             E::Solidcore("smlib_chamfer_sides: the kernel's failure".into()),
             E::Refused(Ops::Status(1001)),
             E::Refused(Ops::NoRoom),
+            E::Refused(Ops::NoRoomBecause {
+                kind: solidcore_ops::FitKind::Radius,
+                why: solidcore_ops::RoomReason::RailLeavesFace,
+                said: Some("the rail leaves its face".into()),
+                at: Some(solidcore_ops::RefusedAt::Point(at)),
+                face: None,
+            }),
             // a call made inside another is no user's stop: it stays the call's failure
             E::Refused(Ops::Reentered),
             E::RefusedWithDiagnostic { refusal: Ops::NotSolid, diagnostic: "the shell is open".into() },
