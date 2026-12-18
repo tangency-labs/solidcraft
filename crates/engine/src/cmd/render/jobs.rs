@@ -1805,7 +1805,15 @@ pub(super) fn export(s: &mut Session, params: &Value) -> Result<Value> {
     // Design saves retain their independent backup policy.
     let result =
         if input.overwrite { solidcraft_io::write_atomic(path, bytes, false) } else { solidcraft_io::safe_write::create_atomic(path, bytes) };
-    result.map_err(|e| bad("render.export", format!("could not export completed {}: {e}", input.format.extension())))?;
+    result.map_err(|e| {
+        let extension = input.format.extension();
+        if !input.overwrite && e.kind() == std::io::ErrorKind::AlreadyExists {
+            // A caller that did not ask to replace a file is told how to (#34802).
+            bad("render.export", format!("could not export completed {extension}: the file exists; pass overwrite: true to replace it"))
+        } else {
+            bad("render.export", format!("could not export completed {extension}: {e}"))
+        }
+    })?;
     let reply = ImageExported {
         job: Job(job),
         bytes: bytes.len(),

@@ -278,7 +278,7 @@ Approved by the owner. Each changes something the earlier design said, or a defa
 
 **Destination**
 
-- Replace existing file · Export PNG… / EXR… · View image · Copy
+- Export PNG… / EXR… · View image · Copy
 
 **Render**
 
@@ -595,7 +595,7 @@ Approved by the owner. Each changes something the earlier design said, or a defa
 - **Draft confirmation: Preserve edited render settings, Save and continue, Discard.** Gone with the draft.
 - **Live Preview | Render Result segmented control.** Becomes the Live | Render control of the result viewer.
 - **Model | Library toggle in the Render Browser.** The library is in the stage panels; the tree stays the tree.
-- **Pinned footer: Check Render Request, Start Render, Cancel, Export, Replace existing file, Return to Design.** Render and Cancel are the stage bar; Check is the Check chip; Export is the viewer; Replace existing file is in Output; Return to Design is the workspace menu.
+- **Pinned footer: Check Render Request, Start Render, Cancel, Export, Replace existing file, Return to Design.** Render and Cancel are the stage bar; Check is the Check chip; Export is the viewer; Replace existing file is gone, as the save dialog asks before it replaces a file; Return to Design is the workspace menu.
 
 ## Where every old control went
 
@@ -614,7 +614,7 @@ Role is Home (the one place it lives), Shortcut (also promoted elsewhere) or Rem
 | Start Render | Stage bar | Render (R) | Home |
 | Cancel | Stage bar | Cancel (Esc) | Home |
 | Export completed image | Result viewer | Export | Home |
-| Replace existing file | Output | Destination | Home |
+| Replace existing file | — | The save dialog asks before it replaces a file | Removed |
 | Job status, progress bar, captured HDR and error text | Shots strip, Output | Progress pill and Output › Render | Home |
 | Return to Design | Workspace menu | Return to Design | Home |
 
