@@ -677,7 +677,7 @@ fn issue_32235_shell_fully_rounded_block_far_from_origin() {
                     let got = body.volume(1e-9).unwrap();
                     if !report.is_valid() {
                         failures.push(format!("{label}: invalid: {}", report.text));
-                    } else if !got.is_finite() || (got - want).abs() > 1e-8 * want {
+                    } else if !got.is_finite() || (got - want).abs() > 1e-9 * want {
                         failures.push(format!("{label}: vol={got:.12} vs want={want:.12}"));
                     }
                 }
