@@ -10436,6 +10436,7 @@ fn a_hole_in_a_placed_component_redefined_with_its_stored_to_point_keeps_the_pla
 /// offsets, and hole `position` (`at`) expressions written as non-literal formulas (`3/8`, `1/2`,
 /// `1 - w`) must be evaluated in inches during both command execution and feature rebuild, not
 /// millimetres.
+#[cfg(feature = "solidcore")]
 #[test]
 fn hole_references_with_fractions_in_inch_design_build_in_inches() {
     let cylinder_axes = |s: &Session, body_name: &str| -> Vec<[f64; 2]> {
@@ -10562,6 +10563,7 @@ fn hole_references_with_fractions_in_inch_design_build_in_inches() {
 /// at (50.3, 0.375)). Opened now, the saved model shows first, `settle_recheck(true)` says Body1
 /// came out differently while keeping it as saved, and Undo gives the inch-correct hole at
 /// (38.1, 9.525).
+#[cfg(feature = "solidcore")]
 #[test]
 fn hole_references_with_fractions_saved_by_0_67_1_says_it_came_out_differently() {
     let hole_axis = |s: &Session| -> [f64; 2] {
