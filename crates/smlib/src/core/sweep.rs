@@ -35,12 +35,10 @@ use solidcore::geom::tol::USE_DEFAULT;
 use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::heal::stitch::p1::api_stitch_into_solid;
 use solidcore::kernel::Kernel;
-use solidcore::math::Transform;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::sweep::api_brep::{
     CornerRefusal, OffsetCornerType, TaperExtrude, create_linear_sweep, create_rotational_sweep, create_taper_extrude_along,
 };
-use solidcore::sweep::sweep_clearance::an_end_edge_pierces_a_face;
 use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p2::{ArenaNotifyState, is_manifold_solid};
 use solidcore::topology::brep::p3::new_brep;
@@ -229,18 +227,14 @@ fn parse(k: &Kernel, curves: &[Profile]) -> Out<Vec<Curve>> {
 
 /// A capped sweep `b` of `profile` along `path`, placed at its start and end by `placed`'s first
 /// and last, as it is; refused where an end section's edge passes through a face of the sweep
-/// (solidcore's [`an_end_edge_pierces_a_face`]): its walls cross where the path comes back past
+/// (solidcore-ops' [`solidcore_ops::sweep::an_end_pierces_its_sweep`]): its walls cross where the path comes back past
 /// an end, as solidcore-ops' sweep refuses it (a disc swept leaning along a path that comes back
 /// behind its start, found by SCX's truth catalogue, tangency-labs/solidcraft#33632). Open walls
 /// (`cap` false) are not tested.
 fn ends_clear(k: &mut Kernel, b: Brep, profile: &[Curve], path: &[Curve], placed: &[Affine; 3], cap: bool) -> solidcore::Result<Out<Brep>> {
-    let at = |a: &Affine| {
-        let v = |c: [f64; 3]| Vec3::new(c[0], c[1], c[2]);
-        let [x, y, z] = a.m;
-        Transform::from_axes(v(x), v(y), v(z), Point3::new(a.t[0], a.t[1], a.t[2]))
-    };
+    let at = |a: &Affine| solidcore_ops::sweep::Affine { m: a.m, t: a.t };
     let [start, _, end] = placed;
-    if cap && an_end_edge_pierces_a_face(k, &b, profile, path, &at(start), &at(end))? {
+    if cap && solidcore_ops::sweep::an_end_pierces_its_sweep(k, &b, profile, path, &at(start), &at(end))? {
         return Ok(Err(Error::Refused(solidcore_ops::Error::Refused { operation: "sweep", reason: solidcore_ops::sweep::RUNS_INTO_ITSELF })));
     }
     Ok(Ok(b))

@@ -1516,6 +1516,32 @@ pub fn sweep_placed(
 pub const RUNS_INTO_ITSELF: &str =
     "the sweep runs into itself: its walls cross where the path comes back past them";
 
+/// Whether an end section's edge of the capped sweep `body`, made in `k` from `profile` along
+/// `path` and placed at its start and end by `start` and `end`, passes through a face of it it
+/// shares no vertex with: the test [`ends_clear`] refuses by ([`RUNS_INTO_ITSELF`]), for a sweep
+/// built in the kernel by another route (SMLib's piecewise sweep). The kernel's
+/// `sweep::sweep_clearance::an_end_edge_pierces_a_face`.
+///
+/// # Errors
+/// The kernel's.
+pub fn an_end_pierces_its_sweep(
+    k: &mut Kernel,
+    body: &Brep,
+    profile: &[KCurve],
+    path: &[KCurve],
+    start: &Affine,
+    end: &Affine,
+) -> std::result::Result<bool, SolidError> {
+    solidcore::sweep::sweep_clearance::an_end_edge_pierces_a_face(
+        k,
+        body,
+        profile,
+        path,
+        &start.transform(),
+        &end.transform(),
+    )
+}
+
 /// A capped sweep's solid whose faces do not cross at its ends (not upstream): no edge of an end
 /// section meets a face it shares no vertex with (the kernel's
 /// `sweep::sweep_clearance::an_end_edge_pierces_a_face`). A sweep whose path comes back
