@@ -8729,11 +8729,13 @@ mod tests {
     }
 
     /// #33535: a file whose saved model holds a body in another component than the design
-    /// records is shown as saved, by every way a file is opened: nothing is evaluated for it
-    /// (`provisional_from` says it shows a model "without evaluating anything"). The next
-    /// evaluation puts the model right, and a later default-scope cut works as on a fresh one.
+    /// records is shown as saved by `Session::provisional_from` and `Session::opened`: neither
+    /// evaluates anything (`provisional_from` says it shows a model "without evaluating
+    /// anything"). An evaluation the caller makes puts the model right, and a later default-scope
+    /// cut works as on a fresh one; `doc.open` and the steps a web app opens in evaluate the design
+    /// themselves (the next test).
     #[test]
-    fn opening_a_file_with_stale_component_stamps_evaluates_nothing_until_the_next_evaluation() {
+    fn opening_a_file_with_stale_component_stamps_evaluates_nothing_itself() {
         let mut s = Session::default();
         run(&mut s, "component.create", json!({"name": "P", "parent": "root", "activate": false}));
         run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "One"}));
@@ -8759,6 +8761,73 @@ mod tests {
             assert_eq!(as_fresh(&opened, how), stamped(&opened.model, &doc), "{how}");
             assert!(opened.model.is_current(&doc), "{how}");
         }
+    }
+
+    /// #33535: a file this build saved whose model holds a body in another component than the
+    /// design records is put right with no edit, by every way the session opens a file. `doc.open`
+    /// runs through `Session::execute` (a window's file load, a script, the CLI), whose refresh
+    /// after the command evaluates the design; the steps a web app opens in evaluate it in
+    /// `OpenSteps::finish`. Only the stale result is evaluated again, the bodies end in their
+    /// recorded components and the model stands. A file whose stamps hold opens as before.
+    #[test]
+    fn opening_a_file_with_stale_component_stamps_puts_it_right_with_no_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "P", "parent": "root", "activate": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "One"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [6, 0, 0], "body_name": "Two"}));
+        let part = s.doc.components.iter().find(|c| c.name == "P").map(|c| c.id).unwrap();
+        let sound = s.model.saved(&s.doc).expect("the model is saved");
+        // Both bodies were made in the active component, the root.
+        let root = sound.records["model_bodies"].as_array().unwrap().iter().find(|b| b["name"] == "One").unwrap()["component"].as_u64().unwrap();
+        assert_ne!(root, part);
+        let write = |name: &str, doc: &solidcraft_doc::Document, saved: &solidcraft_doc::SavedModel| {
+            let bytes = solidcraft_io::write_design_container_with_cache(doc, solidcraft_io::DesignCompression::Fast, None, Some(saved)).unwrap();
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let components = |s: &Session| {
+            let mut shown: Vec<_> = s.model.state().bodies.iter().map(|b| (b.name.clone(), b.component)).collect();
+            shown.sort();
+            shown
+        };
+
+        // A file whose stamps hold opens as it always has: nothing evaluates beside the window.
+        let mut held = Session::default();
+        run(&mut held, "doc.open", json!({"path": write("held.sc", &s.doc, &sound), "reuse_import": false}));
+        assert!(!held.rechecking(), "no evaluation for a model whose stamps hold");
+        assert_eq!(components(&held), [("One".to_string(), root), ("Two".to_string(), root)]);
+
+        // The design records Two in P since the model was evaluated, and the file keeps that
+        // model for the new design, as builds before #33535 saved it.
+        let mut moved = (*s.doc).clone();
+        moved.body_components.insert("Two".into(), part);
+        let stale = s.model.saved_before_stamps_for_tests(&moved).expect("an older build saved the model");
+        let stale_path = write("stale.sc", &moved, &stale);
+        let recorded = [("One".to_string(), root), ("Two".to_string(), part)];
+
+        // `doc.open` through the session, as a window's file load, a script or the CLI runs it.
+        let mut executed = Session::default();
+        run(&mut executed, "doc.open", json!({"path": stale_path, "reuse_import": false}));
+        assert!(!executed.rechecking());
+        // Only Two was evaluated again: the file's model was taken, not a fresh evaluation.
+        assert_eq!(executed.model.last_recomputed, 1);
+        assert_eq!(components(&executed), recorded);
+        assert!(executed.model.is_current(&executed.doc));
+        assert!(!executed.is_dirty());
+
+        // The steps a web app opens a file in.
+        let mut stepped = Session::default();
+        let steps = super::super::OpenSteps::start(&json!({"path": stale_path, "reuse_import": false}), stepped.validation())
+            .unwrap()
+            .expect("a design is opened in steps");
+        steps.finish(&mut stepped).unwrap();
+        assert!(!stepped.rechecking());
+        assert_eq!(stepped.model.last_recomputed, 1, "the file's model was taken, not a fresh evaluation");
+        assert_eq!(components(&stepped), recorded);
+        assert!(stepped.model.is_current(&stepped.doc));
+        assert!(!stepped.is_dirty());
     }
 
     fn save_box(path: &Path, height: f64) {

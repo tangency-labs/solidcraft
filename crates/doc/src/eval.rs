@@ -11154,7 +11154,7 @@ impl Model {
     }
 
     /// Whether every result's bodies are in the components `doc` records for them ([`Stamps`]).
-    pub(crate) fn stamps_hold(&self, doc: &Document) -> bool {
+    pub fn stamps_hold(&self, doc: &Document) -> bool {
         let stamps = Stamps::since(self.stamped_records.as_ref(), &doc.body_components);
         if stamps.changed.as_ref().is_some_and(|c| c.is_empty()) {
             return true;
@@ -11170,7 +11170,13 @@ impl Model {
     /// gives it, none stale, so [`Model::evaluate`] would keep every one of them. A document
     /// changed without an evaluation since is not.
     pub fn is_current(&self, doc: &Document) -> bool {
-        if self.shown_only || self.results.len() != doc.features.len() || self.is_stale() || !self.stamps_hold(doc) {
+        self.is_current_as(doc, true)
+    }
+
+    /// [`Model::is_current`], leaving the component stamps out of the question when `stamps` is
+    /// false.
+    pub(crate) fn is_current_as(&self, doc: &Document, stamps: bool) -> bool {
+        if self.shown_only || self.results.len() != doc.features.len() || self.is_stale() || (stamps && !self.stamps_hold(doc)) {
             return false;
         }
         let driven_meta = doc.driven_params();

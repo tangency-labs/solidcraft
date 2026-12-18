@@ -942,7 +942,17 @@ impl Model {
         if self.checking_features() {
             return None;
         }
-        self.saved_records(doc)
+        self.saved_records(doc, true)
+    }
+
+    /// The saved model of a design whose records of the bodies' components moved since the model
+    /// was evaluated (#33535), as builds before #33535 saved it, the component stamps unchecked:
+    /// for the new `doc`, with the bodies in the components they were evaluated in. It exists to
+    /// write such files in tests; nothing else calls it.
+    #[doc(hidden)]
+    pub fn saved_before_stamps_for_tests(&self, doc: &Document) -> Option<SavedModel> {
+        let (mut saved, pending) = self.saved_records(doc, false)?;
+        pending.settle(&mut saved).then_some(saved)
     }
 
     /// The model as a save keeps it while the checks of its features or imports still run
@@ -956,16 +966,16 @@ impl Model {
         if !self.checking_features() && !self.checking_imports() {
             return None;
         }
-        let (mut saved, _) = self.saved_records(doc)?;
+        let (mut saved, _) = self.saved_records(doc, true)?;
         saved.records["unchecked"] = json!(true);
         Some(saved)
     }
 
-    fn saved_records(&self, doc: &Document) -> Option<(SavedModel, PendingChecks)> {
+    fn saved_records(&self, doc: &Document, stamps: bool) -> Option<(SavedModel, PendingChecks)> {
         let has_errors = self.results.iter().any(|r| r.error.is_some());
         if self.results.is_empty()
             || (has_errors && !self.results.iter().any(|r| !r.skipped && r.error.is_none()))
-            || !self.is_current(doc)
+            || !self.is_current_as(doc, stamps)
             || has_legacy_names(doc)
         {
             return None;
