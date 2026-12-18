@@ -81,6 +81,16 @@ crates/solidcore-step/src/assembly.rs	seam_only	int-div	1	proven	uses.len() / 2	
 crates/solidcore-step/src/topology.rs	tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)
 crates/solidcore-step/src/assembly.rs	uses_of	with_capacity	1	proven	Vec::with_capacity(edge_loops.len())	the length of a collection already in memory
 crates/solidcore-step/src/assembly.rs	uses_of	with_capacity	2	proven	Vec::with_capacity(l.len())	the length of a collection already in memory
+crates/solidcore-step/src/assembly.rs	Assembly::run_face_pcurves_parallel	with_capacity	1	proven	Vec::with_capacity(n)	n = self.faces.len(), the length of a collection already in memory
+crates/solidcore-step/src/assembly.rs	Assembly::speculate_face_batch	with_capacity	1	proven	Vec::with_capacity(m)	m = indices.len(), the length of a collection already in memory
+crates/solidcore-step/src/assembly.rs	Assembly::speculate_face_batch	with_capacity	2	proven	Vec::with_capacity(par_workers.saturating_sub(1))	par_workers = workers.min(m), at most indices.len(), the length of a collection already in memory
+crates/solidcore-step/src/assembly.rs	Assembly::speculate_one_face_pcurves	with_capacity	1	proven	Vec::with_capacity(face.loops.len())	the length of a collection already in memory
+crates/solidcore-step/src/assembly.rs	Assembly::speculate_one_face_pcurves	with_capacity	2	proven	Vec::with_capacity(es.len())	the length of a collection already in memory
+crates/solidcore-step/src/assembly.rs	Assembly::speculate_one_face_pcurves	with_capacity	3	proven	Vec::with_capacity(local_to_edge.len())	the length of a collection already in memory
+crates/solidcore-step/src/assembly.rs	Assembly::speculate_one_face_pcurves	with_capacity	4	proven	Vec::with_capacity(local_to_vert.len())	the length of a collection already in memory
+crates/solidcore-step/src/assembly.rs	cover_use_ends_with_workers	chunks	1	proven	chunks(chunk)	chunk = faces.len().div_ceil(workers) with at least 16 faces and workers > 1 checked just above, so chunk >= 1
+crates/solidcore-step/src/assembly.rs	cover_use_ends_with_workers	int-div	1	proven	div_ceil(workers)	workers > 1 is checked just above
+crates/solidcore-step/src/assembly.rs	cover_use_ends_with_workers	with_capacity	1	proven	Vec::with_capacity(workers)	workers is at most 4: cover_use_ends, the only library caller, passes avail.min(env_cap).min(4)
 crates/solidcore-step/src/assembly/frames.rs	Assembly::turn_about_axes	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-step/src/assembly/frames.rs	Assembly::turn_about_axes	with_capacity	1	proven	Vec::with_capacity(g.len())	the length of a collection already in memory
 crates/solidcore-step/src/assembly/seams.rs	Assembly::meridian_slit	with_capacity	1	proven	Vec::with_capacity(2 * up.len() + 4)	twice a collection in memory plus 4
@@ -1374,3 +1384,4 @@ crates/solidcore-kernel/src/heal/tolerance_defects.rs	cut_degenerate_pieces_with
 crates/solidcore-kernel/src/topology/brep/validation/assert_valid.rs	check_local_indexed	with_capacity	1	proven	Vec::with_capacity(faces.len())	the length of a collection already in memory
 crates/solidcore-kernel/src/topology/brep/validation/assert_valid.rs	check_local_indexed	with_capacity	2	proven	Vec::with_capacity(edges.len())	the length of a collection already in memory
 crates/solidcore-kernel/src/topology/brep/validation/assert_valid/face.rs	face_vertex_classify_readonly	with_capacity	1	proven	Vec::with_capacity(vertices.len())	the length of a collection already in memory
+crates/solidcore-step/src/kernel.rs	shell_volume_estimate	with_capacity	1	proven	Vec::with_capacity(workers.saturating_sub(1))	workers = avail.min(env_cap).min(4), at most 4
