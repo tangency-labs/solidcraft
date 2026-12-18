@@ -352,7 +352,8 @@ fn cancel_twins(out: &mut WeldedMesh, rims: &[usize]) {
             [t[2], t[0], t[1]]
         }
     };
-    let mut seen: HashMap<[u32; 3], usize> = HashMap::new();
+    // every candidate not yet matched, per key: more than two faces can meet on one triple
+    let mut seen: HashMap<[u32; 3], Vec<usize>> = HashMap::new();
     let mut gone: BTreeSet<usize> = BTreeSet::new();
     for &i in rims {
         let (Some(&t), Some(&face)) = (out.triangles.get(i), out.tri_face.get(i)) else {
@@ -360,17 +361,20 @@ fn cancel_twins(out: &mut WeldedMesh, rims: &[usize]) {
         };
         let key = turned(t);
         let twin = [key[0], key[2], key[1]];
-        if let Some(j) = seen
-            .get(&twin)
-            .copied()
-            .filter(|&j| out.tri_face.get(j) != Some(&face))
-        {
-            seen.remove(&twin);
+        let partner = seen.get_mut(&twin).and_then(|open| {
+            let at = open
+                .iter()
+                .position(|&j| out.tri_face.get(j) != Some(&face))?;
+            let j = open.get(at).copied()?;
+            open.retain(|&x| x != j);
+            Some(j)
+        });
+        if let Some(j) = partner {
             gone.insert(i);
             gone.insert(j);
             continue;
         }
-        seen.entry(key).or_insert(i);
+        seen.entry(key).or_default().push(i);
     }
     if gone.is_empty() {
         return;

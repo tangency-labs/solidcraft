@@ -1885,6 +1885,10 @@ mod tests {
         let in_order: Vec<FixedVertexHandle> = points.iter().map(|p| one.insert(*p).expect("inserted")).collect();
         let by = |hs: &[FixedVertexHandle]| hs.iter().enumerate().map(|(i, h)| (*h, i)).collect();
         assert_eq!(spread.num_vertices(), points.len());
+        // the long list really goes in out of its order: a handle numbers its vertex by the turn
+        // it went in, so the loop order would give every point its own index
+        let moved = handles.iter().enumerate().filter(|&(i, h)| h.index() != i).count();
+        assert!(moved > points.len() / 2, "only {moved} points went in out of the loop order");
         let (a, b) = (triangles_of(&spread, &by(&handles)), triangles_of(&one, &by(&in_order)));
         assert_eq!(a.len(), b.len());
         assert!(a == b, "{} triangles differ", a.symmetric_difference(&b).count());
