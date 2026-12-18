@@ -674,7 +674,8 @@ saves, opens or inserts. A sweep's or pattern's `path` (curve ids) and an occurr
   [MCP server's folder limits](mcp.md) still apply after you allow: the design's folder, the
   recovery folder, the server's own scratch folder, the Assistant's own working folder
   (`<data folder>/agent-chat/work`, subfolders included), and any extra folders you add under
-  **Preferences → Assistant → Allowed folders** (passed as `--allow-path` to the bridged server).
+  **Preferences → Assistant → Allowed folders**. The working folder and these extra folders are
+  passed as `--allow-path` to the bridged server.
   A file refused as outside these folders names that setting.
 - **An optional limit per message.** There's none by default. Untick **Unlimited** on the AI
   page to cap the changes the agent may make per message (it starts at 24). Reading the design

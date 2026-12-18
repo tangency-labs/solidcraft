@@ -923,7 +923,17 @@ fn file_actions_wait_for_the_user() {
 /// refused, and the refusal names Preferences > Assistant > Allowed folders as well as the flag.
 #[test]
 fn a_bridged_request_may_save_in_the_chat_working_folder() {
-    let base = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-agent-chat-work-{}", std::process::id()));
+    /// Removes the test's own folder even when an assertion fails.
+    struct Folder(std::path::PathBuf);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let base = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-agent-chat-work-{}-{nanos}", std::process::id()));
+    std::fs::create_dir(&base).expect("a folder of the test's own, not one left by another run");
+    let guard = Folder(base.clone());
     let (work, own, elsewhere) = (base.join("work"), base.join("recovery"), base.join("elsewhere"));
     for d in [work.join("p").join("project"), own.clone(), elsewhere.clone()] {
         std::fs::create_dir_all(d).unwrap();
@@ -951,7 +961,17 @@ fn a_bridged_request_may_save_in_the_chat_working_folder() {
     let mut bare = json!({"command": "file.save", "params": {}});
     add_chat_folders(&mut bare, &work, &[elsewhere.to_string_lossy().into_owned()]);
     assert_eq!(bare["allow_paths"], json!([work.to_string_lossy(), elsewhere.to_string_lossy()]));
-    let _ = std::fs::remove_dir_all(&base);
+    drop(guard);
+}
+
+/// #34299: the bridged MCP server is started with the chat's working folder as well as the
+/// configured ones, so it can read back a screenshot the app saved there for it.
+#[test]
+fn the_bridge_is_started_with_the_chat_working_folder() {
+    let paths = bridge_allow_paths(&[" /work/cad ".into(), "".into()]);
+    assert_eq!(paths, vec![working_dir(), std::path::PathBuf::from("/work/cad")]);
+    let work = working_dir().to_string_lossy().into_owned();
+    assert_eq!(bridge_allow_paths(&[work]), vec![working_dir()], "listed once");
 }
 
 /// Crash reports and app methods never run for the agent, requests outside a message don't
@@ -9213,7 +9233,7 @@ fn allowed_folders_preference_manages_chips_and_extends_chat_scope() {
     assert_eq!(allowed_reply["ok"], true, "configured allowed folder succeeds: {allowed_reply}");
 
     // New chat refreshes the backend's bridge allow_paths before starting the next session,
-    // dropping any folder removed in Preferences.
+    // dropping any folder removed in Preferences; the chat's working folder always comes first.
     let (mut app2, script2, _ctx2) = app_with_script();
     app2.preferences.agent_allowed_paths = vec![a_str.clone(), b_str.clone()];
     new_chat(&mut app2);
@@ -9223,7 +9243,10 @@ fn allowed_folders_preference_manages_chips_and_extends_chat_scope() {
     assert_eq!(script2.calls(), vec!["new_session".to_string(), "new_session".to_string()]);
     assert_eq!(
         script2.allow_paths(),
-        vec![vec![std::path::PathBuf::from(&a_str), std::path::PathBuf::from(&b_str)], vec![std::path::PathBuf::from(&b_str)]]
+        vec![
+            vec![working_dir(), std::path::PathBuf::from(&a_str), std::path::PathBuf::from(&b_str)],
+            vec![working_dir(), std::path::PathBuf::from(&b_str)]
+        ]
     );
 
     let _ = std::fs::remove_dir_all(&dir);

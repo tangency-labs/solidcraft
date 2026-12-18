@@ -1836,7 +1836,7 @@ pub(crate) fn connect_on(
     if let Some(hint) = entry.problem_hint() {
         chat.notice(hint, true);
     }
-    let allow_paths = configured_allow_paths(&preferences.agent_allowed_paths);
+    let allow_paths = bridge_allow_paths(&preferences.agent_allowed_paths);
     let bridge = cli.zip(chat.tools_port).map(|((cli, cli_args), port)| acp::McpBridge { cli, cli_args, port, allow_paths });
     chat.tools_available = Some(bridge.is_some());
     chat.tools_bridged = bridge.is_some();
@@ -3319,7 +3319,7 @@ pub fn new_chat(app: &mut SolveApp) {
         chat.manual_edits = None;
         chat.plan_approved = false;
         chat.state = Some(State::Starting);
-        let allow_paths = configured_allow_paths(&app.preferences.agent_allowed_paths);
+        let allow_paths = bridge_allow_paths(&app.preferences.agent_allowed_paths);
         if let Some(b) = chat.backend.as_mut() {
             // Instructions and allowed folders edited since the last session apply from this one on.
             b.set_instructions(&app.preferences.agent_instructions);
@@ -3355,6 +3355,15 @@ fn add_chat_folders(params: &mut Value, work: &std::path::Path, allowed: &[Strin
         }
         None => {}
     }
+}
+
+/// The folders the bridged MCP server is started with (`--allow-path`): the chat's working
+/// folder, so it can read back what the app saved there for it (a screenshot, #34299), and the
+/// folders configured in Assistant preferences (#20326).
+fn bridge_allow_paths(allowed: &[String]) -> Vec<std::path::PathBuf> {
+    let work = working_dir();
+    let configured: Vec<_> = configured_allow_paths(allowed).into_iter().filter(|p| *p != work).collect();
+    std::iter::once(work).chain(configured).collect()
 }
 
 /// Configured extra folders the assistant's MCP bridge may reach (#20326).
