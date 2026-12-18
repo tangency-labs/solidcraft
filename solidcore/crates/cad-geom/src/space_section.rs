@@ -104,6 +104,13 @@ pub fn section_in_frame(spans: &[PathSpan], frame: &Plane) -> Result<FramedSecti
 /// section encloses none: rounding of its curves' points, not an area.
 const AREA: f64 = 1e-12;
 
+/// How much rounding [`section_frame`] counts in a vector area, relative to the sum of the
+/// sizes of its terms ([`vector_area_and_rounding`]): each term is a few products, an arc's
+/// one rotation, a conic's one `acos` or `acosh`, or a Gauss–Legendre sum of 128 samples of
+/// a span's de Casteljau, each within some tens of units in the last place (2.2e-16) of the
+/// size of its own term; 1e-13 is that with room to spare.
+const ROUNDING: f64 = 1e-13;
+
 /// The vector area ½∮ (r − `about`) × dr of `spans`, each in turn: a line's and an arc's in closed
 /// form, a Bézier span's by Gauss–Legendre ([`SpaceBezier::vector_area`]). Of a closed section,
 /// its area along its normal, whatever its control points do: a cubic whose control polygon
@@ -111,14 +118,33 @@ const AREA: f64 = 1e-12;
 /// finite.
 #[must_use]
 pub fn vector_area(spans: &[PathSpan], about: Vec3) -> Option<Vec3> {
+    vector_area_and_rounding(spans, about).map(|(area, _)| area)
+}
+
+/// [`vector_area`], and the most its rounding can be: [`ROUNDING`] times the sum of the sizes
+/// its terms are computed from (an area can't be told from none within that). A line's term is
+/// at most ½ |a − `about`| |b − `about`|; an arc's is computed from ½ |c − `about` + along|
+/// |chord| and ½ r² |angle|, which cancel to a small area when the arc is flat and its centre
+/// far away; a conic's from ½ |p0 − `about`| |p2 − p0| and ½ share |p1 − p0| |p2 − p0|; a
+/// Bézier span's samples of (r − `about`) × r′ from ½ max |q − `about`| times its control
+/// polygon's length, which bound |r − `about`| and ∫ |r′| (the span lies in the hull of its
+/// control points, and its length is at most its polygon's).
+fn vector_area_and_rounding(spans: &[PathSpan], about: Vec3) -> Option<(Vec3, f64)> {
     let mut sum = Vec3::new(0.0, 0.0, 0.0);
+    let mut size = 0.0;
+    let line = |a: Vec3, b: Vec3| {
+        (
+            (a - about).cross(b - about) * 0.5,
+            0.5 * (a - about).len() * (b - about).len(),
+        )
+    };
     for s in spans {
         if !evaluates(s) {
             return None;
         }
         for piece in in_space(s)? {
-            sum += match piece {
-                PathSpan::Line { a, b } => (a - about).cross(b - about) * 0.5,
+            let (term, of) = match piece {
+                PathSpan::Line { a, b } => line(a, b),
                 PathSpan::Arc {
                     a,
                     center,
@@ -131,8 +157,11 @@ pub fn vector_area(spans: &[PathSpan], about: Vec3) -> Option<Vec3> {
                     let along = axis * v.dot(axis);
                     let across = v - along;
                     let end = rotate_about(a, center, axis, angle);
-                    ((center - about + along).cross(end - a) + axis * (across.dot(across) * angle))
-                        * 0.5
+                    let (reach, chord) = (center - about + along, end - a);
+                    (
+                        (reach.cross(chord) + axis * (across.dot(across) * angle)) * 0.5,
+                        0.5 * (reach.len() * chord.len() + across.dot(across) * angle.abs()),
+                    )
                 }
                 // In the form whose integral is exact or well conditioned: a span of two
                 // points is its line whatever its weights, one of even weights a
@@ -140,16 +169,37 @@ pub fn vector_area(spans: &[PathSpan], about: Vec3) -> Option<Vec3> {
                 // quadratic in standard form ([`conic_vector_area`]). Another rational
                 // span, which a section frame refuses anyway, is integrated as it is.
                 PathSpan::Bezier(b) => match standard(&b) {
-                    Some(PathSpan::Line { a, b }) => (a - about).cross(b - about) * 0.5,
-                    Some(PathSpan::Bezier(even)) => conic_vector_area(&even, about)
-                        .map_or_else(|| even.vector_area(about), Some)?,
-                    _ => b.vector_area(about)?,
+                    Some(PathSpan::Line { a, b }) => line(a, b),
+                    Some(PathSpan::Bezier(even)) => match conic_vector_area(&even, about) {
+                        Some(conic) => conic,
+                        None => (even.vector_area(about)?, polygon_size(&even, about)?),
+                    },
+                    _ => (b.vector_area(about)?, polygon_size(&b, about)?),
                 },
                 PathSpan::Curve { .. } => return None,
             };
+            sum += term;
+            size += of;
         }
     }
-    Some(sum)
+    Some((sum, ROUNDING * size))
+}
+
+/// ½ max |q − `about`| over the control points of `b` times its control polygon's length: a
+/// bound on the size of the samples of ½ (r − `about`) × r′ its vector area adds up. `None` for
+/// a control point that is not finite.
+fn polygon_size(b: &SpaceBezier, about: Vec3) -> Option<f64> {
+    let pts: Vec<Vec3> = b
+        .ctrl()
+        .iter()
+        .map(|q| q.project())
+        .collect::<Option<_>>()?;
+    let reach = pts.iter().map(|p| (*p - about).len()).fold(0.0, f64::max);
+    let length: f64 = pts
+        .windows(2)
+        .map(|w| w.first().zip(w.last()).map_or(0.0, |(a, b)| a.dist(*b)))
+        .sum();
+    Some(0.5 * reach * length)
 }
 
 /// The vector area ½∫ (r − `about`) × dr of `b` when it is a rational quadratic in standard form
@@ -159,9 +209,13 @@ pub fn vector_area(spans: &[PathSpan], about: Vec3) -> Option<Vec3> {
 /// the triangle's own coordinates, r − p0 = α (p1 − p0) + β (p2 − p0) with α = 2w t(1 − t) / D,
 /// β = t² / D, D = 1 + 2(w − 1) t(1 − t), so α β′ − α′ β = 2w t² / D² and the arc sweeps
 /// ½ (p0 − `about`) × (p2 − p0) plus the share [`conic_share`] of ½ (p1 − p0) × (p2 − p0).
-/// `None` for any other span, or a point that is not finite: Gauss–Legendre is exact or well
-/// conditioned there.
-fn conic_vector_area(b: &SpaceBezier, about: Vec3) -> Option<Vec3> {
+/// With its size for [`vector_area_and_rounding`]. `None` for any other span, or a point that
+/// is not finite: Gauss–Legendre is exact to rounding there. (On each of its 16 pieces the
+/// rule's error falls as ρ^−16, ρ the sum of the semi-axes of the largest ellipse about the
+/// piece, foci its ends, clear of the poles of 1/D². For w in [½, 2] the nearest pole, at
+/// w = 2, lies 0.366 off [0, 1]; that is 11.7 half-pieces, so ρ ≈ 23 and the error is below
+/// 1e-21 of the share, far under rounding.)
+fn conic_vector_area(b: &SpaceBezier, about: Vec3) -> Option<(Vec3, f64)> {
     let [q0, q1, q2] = b.ctrl() else { return None };
     #[allow(
         clippy::float_cmp,
@@ -173,7 +227,11 @@ fn conic_vector_area(b: &SpaceBezier, about: Vec3) -> Option<Vec3> {
     }
     let (p0, p1, p2) = (q0.project()?, q1.project()?, q2.project()?);
     let share = conic_share(q1.w)?;
-    Some(((p0 - about).cross(p2 - p0) + (p1 - p0).cross(p2 - p0) * share) * 0.5)
+    let size = 0.5 * (p2 - p0).len() * ((p0 - about).len() + (p1 - p0).len() * share);
+    Some((
+        ((p0 - about).cross(p2 - p0) + (p1 - p0).cross(p2 - p0) * share) * 0.5,
+        size,
+    ))
 }
 
 /// The share ∫₀¹ 2w t² / D² dt, D = 1 + 2(w − 1) t(1 − t), of its control triangle's area that a
@@ -202,7 +260,8 @@ fn conic_share(w: f64) -> Option<f64> {
 /// the section's own vector area ([`vector_area`], so the section winds counter-clockwise about
 /// it), its x axis towards where the section starts. A planar section's frame is its own plane:
 /// every control point of a planar curve (a rational arc's too) lies in it, and its vector area
-/// is square to it. `None` for a section that encloses no area, or a span that is not finite.
+/// is square to it. `None` for a section that encloses no area (none past its rounding), or a
+/// span that is not finite.
 #[must_use]
 pub fn section_frame(spans: &[PathSpan]) -> Option<Plane> {
     let ring = control_ring(spans)?;
@@ -211,11 +270,12 @@ pub fn section_frame(spans: &[PathSpan]) -> Option<Plane> {
     }
     let n = ring.len() as f64;
     let origin = ring.iter().fold(Vec3::new(0.0, 0.0, 0.0), |a, p| a + *p) * (1.0 / n);
-    let area = vector_area(spans, origin)?;
+    let (area, rounding) = vector_area_and_rounding(spans, origin)?;
     let size = ring.iter().map(|p| (*p - origin).len()).fold(0.0, f64::max);
     let len = area.len();
-    // Not over the least area (a NaN is not either).
-    if len.is_nan() || len <= AREA * (1.0 + size * size) {
+    // Not over the least area, or not past what rounding can make of none (a NaN is not
+    // either).
+    if len.is_nan() || len <= AREA * (1.0 + size * size) || len <= rounding {
         return None;
     }
     let normal = area * (1.0 / len);
