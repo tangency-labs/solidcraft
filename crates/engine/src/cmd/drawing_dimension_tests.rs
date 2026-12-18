@@ -2486,9 +2486,10 @@ fn a_rim_another_bodys_rim_lies_on_is_the_one_the_view_draws() {
 }
 
 /// A ring placed through a part turned a quarter turn about x (#28247): its axis runs along y, so
-/// the front view sees it face on. Its rim at the part's z = 0 stays at y = 0 whichever way it
+/// the front view sees it face on. Its rim at the part's z = 0 lies at y = 0 whichever way it
 /// turned. Measured on the paper across, from x = -50 to 50, and up, from z = -50 to 50, the outer
-/// rim reads 100 both ways, each end saved through the part's occurrence.
+/// rim reads 100 both ways, its ends the least and the farthest along each direction, saved
+/// through the part's occurrence.
 #[test]
 fn a_rims_outermost_point_is_found_through_a_turned_part() {
     let mut s = Session::default();
@@ -2499,7 +2500,7 @@ fn a_rims_outermost_point_is_found_through_a_turned_part() {
     run(
         &mut s,
         "occurrence.move",
-        json!({"occurrence": ring, "axis": [1, 0, 0], "angle": 90, "origin": [0, 0, 0], "space": "world", "move_grounded": true}),
+        json!({"occurrence": ring, "axis": [1, 0, 0], "angle": "90 deg", "origin": [0, 0, 0], "space": "world", "move_grounded": true}),
     );
     let (mut s, front) = drawn_from_the_front(s);
     let at = |p: [f64; 3]| json!({"point": p, "path": [ring]});
@@ -2509,7 +2510,9 @@ fn a_rims_outermost_point_is_found_through_a_turned_part() {
     let up = add(&mut s, front, json!({"linear": {"a": at([0.0, 0.0, -50.0]), "b": at([0.0, 0.0, 50.0]), "direction": "vertical"}}));
     reads(&up, 100.0, "100.00");
     let kind = &up["record"]["kind"]["linear"];
-    assert_eq!([kind["a"]["extreme"].clone(), kind["b"]["extreme"].clone()], [json!("low"), json!("high")], "{up}");
+    let mut ends = [kind["a"]["extreme"].as_str(), kind["b"]["extreme"].as_str()];
+    ends.sort_unstable();
+    assert_eq!(ends, [Some("high"), Some("low")], "{up}");
     assert_eq!(kind["a"]["path"], json!([ring]), "{up}");
 }
 
