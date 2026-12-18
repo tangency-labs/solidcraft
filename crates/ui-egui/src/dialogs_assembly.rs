@@ -3530,7 +3530,7 @@ fn alignment_pick(s: &Session, sel: &Sel, center: bool) -> Result<Value, String>
                     .ok_or_else(|| "alignment face has no exact persistent name".into())
             };
             let mut value = if matches!(sel, Sel::Edge { .. }) {
-                let record = b.body.record();
+                let record = b.body.try_record().map_err(|e| e.to_string())?;
                 let edge = record.edges.get(*index).ok_or("alignment edge no longer exists")?;
                 let faces: std::collections::BTreeSet<usize> = edge.uses.iter().map(|u| u.face as usize).collect();
                 let edge_name = || -> Result<String, String> {
@@ -4292,8 +4292,16 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
     } else {
         colors
     };
-    let joint_motion = cmds.iter().all(|(id, _)| id.starts_with("joint."));
-    Some(build_world_scene(&mut preview, colors, joint_motion).map(|mut built| {
+    let scene = if cmds.iter().all(|(id, _)| id.starts_with("joint.")) {
+        WorldScene::JointMotion
+    } else if cmds.iter().all(|(id, _)| id == "plugin.run") {
+        // A plugin run's new bodies as Run leaves them: in their colours (#19707), and
+        // see-through where they are, so a part shows through the stock around it (#33150).
+        WorldScene::PluginRun
+    } else {
+        WorldScene::Feature
+    };
+    Some(build_world_scene(&mut preview, colors, scene).map(|mut built| {
         if cmds.iter().any(|(id, _)| matches!(id.as_str(), "joint.create" | "joint.edit")) {
             let raw = s.model.state();
             let before_frames = s.placed_document().body_frames_with_source(&raw);
@@ -4340,13 +4348,26 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
 
 /// Draw a placed model before and after an assembly edit using the common preview scene.
 pub(crate) fn build_world_preview(mut preview: solidcraft_engine::Preview, colors: Colors) -> Result<Built, String> {
-    build_world_scene(&mut preview, colors, false)
+    build_world_scene(&mut preview, colors, WorldScene::Feature)
 }
 
-fn build_world_scene(preview: &mut solidcraft_engine::Preview, colors: Colors, joint_motion: bool) -> Result<Built, String> {
+/// What [`build_world_scene`] draws the placed model's change as.
+#[derive(Clone, Copy)]
+enum WorldScene {
+    /// A feature: its new and changed bodies, in the preview's colours.
+    Feature,
+    /// Joints posed: the parts where they go, with nothing tinted as new or cut.
+    JointMotion,
+    /// A plugin's run: as [`WorldScene::Feature`], with its new bodies as Run leaves them.
+    PluginRun,
+}
+
+fn build_world_scene(preview: &mut solidcraft_engine::Preview, colors: Colors, scene: WorldScene) -> Result<Built, String> {
     let (before, after) = (&preview.before, &preview.after);
-    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if joint_motion { crate::preview::build_motion(before, after, colors) } else { crate::preview::build(before, after, colors) }
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match scene {
+        WorldScene::Feature => crate::preview::build(before, after, colors),
+        WorldScene::JointMotion => crate::preview::build_motion(before, after, colors),
+        WorldScene::PluginRun => crate::preview::build_plugin_run(preview, colors),
     }));
     match built {
         Ok(mut b) => {
@@ -5232,7 +5253,7 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let status_tip = joint_status_tip(app, id, &name, &tip, "");
         let r = node_row(
             rows,
-            Spec { key: &joint_key, ..Default::default() },
+            Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),
@@ -5261,7 +5282,11 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
             let _ = app.run("browser.visibility", json!({ "joints": [id], "visible": !visible }));
         // The slower second click on the only selected joint renames it and keeps it selected.
         } else if r.clicked && !(r.slow_rename && app.tree.picked_joints == [id]) {
-            pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            if r.keyed {
+                pick_joint_by_key(app, id);
+            } else {
+                pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            }
         }
         if r.slow_rename {
             crate::browser::start_inline_rename(app, crate::context_menu::RenameWhat::Joint(id), r.name_at());
@@ -5287,14 +5312,15 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
         let link_key = format!("link:{index}");
         let r = node_row(
             rows,
-            Spec { key: &link_key, ..Default::default() },
+            Spec { key: &link_key, item: true, class: crate::browser::class::LINK, ..Default::default() },
             Row { depth: depth + 1, icon, label: &label, name: true, selected, dim: !folder_shown, ..Default::default() },
         );
         if let (Some(resp), Some(tip)) = (&r.resp, &tip) {
             resp.clone().backing_on_hover_text(tip.as_str());
         }
         if r.clicked {
-            pick_link(app, index, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            // A key picks the link alone, Cmd/Ctrl held or not.
+            pick_link(app, index, !r.keyed && rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
         }
         if r.double {
             dialog = edit_link(app, index);
@@ -5427,6 +5453,15 @@ pub fn pick_joint(app: &mut SolveApp, id: u64, add: bool) {
     }
 }
 
+/// An arrow key moving onto a joint's Browser row: the joint becomes the pick, alone (a motion link
+/// picked before is let go too). Unlike a plain click, it never unpicks the joint already picked
+/// alone.
+pub fn pick_joint_by_key(app: &mut SolveApp, id: u64) {
+    app.tree.picked_joints.clear();
+    app.tree.picked_links.clear();
+    pick_joint(app, id, false);
+}
+
 /// A placement's Joints folders (#9130), above its Origin: the joints that attach this placement
 /// (it is one of the two they join), each beside the placement it joins this one to, in a folder
 /// per assembly they belong to, named after it: "Joints in <the open design>" for the design's
@@ -5537,7 +5572,7 @@ fn joint_group(
         let status_tip = joint_status_tip(app, id, &j.name, &tip, "");
         let r = node_row(
             rows,
-            Spec { key: &joint_key, ..Default::default() },
+            Spec { key: &joint_key, item: true, class: crate::browser::class::JOINT, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),
@@ -5565,7 +5600,11 @@ fn joint_group(
             let _ = app.run("browser.visibility", json!({ "joints": [id], "visible": !visible }));
         // The slower second click on the only selected joint renames it and keeps it selected.
         } else if r.clicked && !(r.slow_rename && app.tree.picked_joints == [id]) {
-            pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            if r.keyed {
+                pick_joint_by_key(app, id);
+            } else {
+                pick_joint(app, id, rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl));
+            }
         }
         if r.slow_rename {
             crate::browser::start_inline_rename(app, crate::context_menu::RenameWhat::Joint(id), r.name_at());

@@ -316,10 +316,13 @@ pub struct ExtrudeParams {
 pub struct RevolveParams {
     /// The axis to turn about.
     pub axis: RevolveAxis,
-    /// How far to turn: its size is more than 0 and at most 360 degrees, and a negative angle
-    /// turns the other way. With `angle2`, the angle on the first side, the two adding up to the
-    /// turn; with `direction: symmetric`, the whole turn, split either side. Default: 360 deg.
-    /// Not used when `to` is given, though it must still evaluate.
+    /// How far to turn: its size is more than 0 and at most 360 degrees. A positive angle turns
+    /// the profile out of the sketch plane towards the side the sketch's normal points (with
+    /// `face`, the face's outward normal), whichever way the axis points and whichever side of
+    /// the axis the profile lies on; a negative angle turns it the other way. This is not the
+    /// right-hand rule about the axis. With `angle2`, the angle on the first side, the two adding
+    /// up to the turn; with `direction: symmetric`, the whole turn, split either side. Default:
+    /// 360 deg. Not used when `to` is given, though it must still evaluate.
     #[serde(default)]
     pub angle: Option<AngleExpr>,
     /// Two Sides: the angle on the other side, turned back from the profile. With `angle`, it
@@ -1876,14 +1879,15 @@ pub struct PatternRectangularParams {
     /// What sets the first direction's copies: `count_spacing` (the default: `count1` and
     /// `spacing1`), `count_extent` (`count1` and `extent1`; the spacing is the extent divided by
     /// one less than the count) or `spacing_extent` (`spacing1` and `extent1`; as many copies as
-    /// fit, none past the extent's end) or `count_list` (`count1` and `spacing_list1`).
+    /// fit, none past the extent's end), `count_list` (`count1` and `spacing_list1`), or
+    /// `count_total` (`count1` and `extent1`, including seed width; body or feature seeds).
     #[serde(default, deserialize_with = "pattern_distance1")]
     pub distance1: Option<PatternDistanceParam>,
     /// What sets the second direction's copies, as `distance1`.
     #[serde(default, deserialize_with = "pattern_distance2")]
     pub distance2: Option<PatternDistanceParam>,
     /// The distance from the first copy to the last along the first direction, greater than
-    /// zero, for `count_extent` and `spacing_extent`.
+    /// zero, for `count_extent` and `spacing_extent`; occupied length for `count_total`.
     #[serde(default)]
     pub extent1: Option<LengthExpr>,
     /// The extent along the second direction.
@@ -1930,6 +1934,7 @@ pub struct PatternRectangularParams {
 pub enum PatternDistanceParam {
     CountSpacing,
     CountExtent,
+    CountTotal,
     SpacingExtent,
     CountList,
 }
@@ -1940,7 +1945,7 @@ fn distance_at<'de, D: Deserializer<'de>>(d: D, key: &str) -> Result<Option<Patt
         Value::Null => Ok(None),
         v => serde_json::from_value(v)
             .map(Some)
-            .map_err(|_| D::Error::custom(whole(format!("`{key}` must be count_spacing, count_extent, spacing_extent or count_list")))),
+            .map_err(|_| D::Error::custom(whole(format!("`{key}` must be count_spacing, count_extent, spacing_extent, count_list or count_total")))),
     }
 }
 
