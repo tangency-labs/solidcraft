@@ -2503,7 +2503,9 @@ fn cylindrical_overlap_bound(
             continue;
         };
         let placement = plane.position();
-        if placement.z_axis() != cyl.axis && placement.z_axis() != -cyl.axis {
+        // Use the face to choose the axial cut. The containment check below
+        // certifies that cut independently of the face's normal.
+        if placement.z_axis().cross(cyl.axis).length() > 1e-10 {
             continue;
         }
         let origin = placement.origin();
