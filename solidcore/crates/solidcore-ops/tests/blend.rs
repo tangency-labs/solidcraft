@@ -29481,9 +29481,54 @@ fn a_tangent_grid_join_crosses_the_vertex_zone_between_distinct_contacts() {
     }
 }
 
+/// A 90 by 150 shelled tray after a 6.9375 floor round, a chamfer and the cut of a
+/// 9.375 wide slot. The solid saved by the app retains the split wall's UV trims.
+/// The far wall ends at v = 135, but its trim box reached the next float above
+/// 135. Bounding the whole unsplit plane then put it within the rail's fit.
+#[test]
+fn a_tangent_grid_round_clears_the_far_half_of_a_split_wall() {
+    all_fixes();
+    let tray = include_bytes!("data/slot_in_a_split_wall.smb");
+    let (floor, nose) = (6.9375, 4.6875);
+    for r in [0.3557537752673473, 0.35575468977932595, 0.3557600154733206] {
+        let finish = |edges: [usize; 6]| {
+            let body = Body::from_smb(tray.to_vec(), false).unwrap();
+            let made = blend(&body, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+            assert_eq!(made.dropped, [false; 6]);
+            assert!(body.check(CheckLevel::All).unwrap().is_valid());
+            assert_rail_contacts(&body, floor, nose, r, |x, dy, dz| {
+                Vec3::new(-17.5 + dy, 80. + x, -22.5 + nose + dz)
+            });
+            body
+        };
+        // The two picked edges and their four tangent continuations, in the saved body.
+        let mut edges = [88, 50, 87, 49, 57, 89];
+        let first = finish(edges);
+        edges.reverse();
+        assert_same_slot_trims(r, first, finish(edges));
+    }
+}
+
 fn check_slot_rail_contacts(floor: f64, nose: f64, r: f64) {
-    let d = floor - nose;
     let cut = round_slot_at(floor, nose, r, |_, _| {});
+    assert_rail_contacts(&cut, floor, nose, r, |x, dy, dz| {
+        Vec3::new(x, 25. + dy, 5. + nose + dz)
+    });
+    assert_same_slot_trims(
+        r,
+        cut,
+        round_slot_at(floor, nose, r, |_, edges| edges.reverse()),
+    );
+}
+
+fn assert_rail_contacts(
+    cut: &Body,
+    floor: f64,
+    nose: f64,
+    r: f64,
+    place: impl Fn(f64, f64, f64) -> Vec3,
+) {
+    let d = floor - nose;
     let (record, order) = cut.to_record().unwrap();
     let ends = cut.edge_samples(&order, &[0., 1.]).unwrap();
 
@@ -29493,13 +29538,7 @@ fn check_slot_rail_contacts(floor: f64, nose: f64, r: f64) {
     let y = scale * (((floor + r).powi(2) - d * d).sqrt() - floor);
     let z = scale * (d - ((floor + r).powi(2) - floor * floor).sqrt());
     for sign in [-1., 1.] {
-        let at = |dy: f64, dz: f64| {
-            Vec3::new(
-                sign * (nose * nose - dy * dy - dz * dz).sqrt(),
-                25. + dy,
-                5. + nose + dz,
-            )
-        };
+        let at = |dy: f64, dz: f64| place(sign * (nose * nose - dy * dy - dz * dz).sqrt(), dy, dz);
         let start = at(y, 0.);
         let end = at(0., z);
         for p in [start, end] {
@@ -29532,11 +29571,6 @@ fn check_slot_rail_contacts(floor: f64, nose: f64, r: f64) {
     }
     let (read, _) = Body::from_record(&record, true).unwrap();
     assert!(read.check(CheckLevel::All).unwrap().is_valid());
-    assert_same_slot_trims(
-        r,
-        cut,
-        round_slot_at(floor, nose, r, |_, edges| edges.reverse()),
-    );
 }
 
 /// At equal support radii each side of the slot has one five-edge

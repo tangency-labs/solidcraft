@@ -949,11 +949,14 @@ pub fn proved_face_box(
     Ok(Some(held))
 }
 
-/// Not upstream: a box of face `f`'s UV parameters that provably holds the face, or `None`
-/// when none is proved; for bounds over the face read from its surface's parameters
-/// ([`crate::query::face_normal_angle`]). It is D, the certified box of the face's UV trim
-/// curves ([`crate::topology::face::p1::certified_uv_trim_domain`]; those missing made on
-/// `scratch` as for [`proved_bounding_box`]), grown by a margin far below any face's size and
+/// A UV box proved to contain face `f`, for normal bounds
+/// ([`crate::query::face_normal_angle`]) and distance bounds
+/// ([`crate::query::distance_bound::surface_distance_lower_bound`]).
+/// Start `scratch` at `None` and reuse it only for faces of the same, unchanged
+/// body. Missing trims are made on that copy as for [`proved_bounding_box`].
+///
+/// The box is D, the certified box of the UV trim curves
+/// ([`crate::topology::face::p1::certified_uv_trim_domain`]), grown by a margin and
 /// cut to the surface's natural domain N, when D lies in N (to the margin) and every strip of N
 /// outside it classifies outside the face at its centre: every loop lies in D, so no loop
 /// crosses such a strip and its centre decides it. Neither the face's stored UV domain nor
@@ -965,7 +968,7 @@ pub fn proved_face_box(
 /// # Errors
 ///
 /// Cancellation only.
-pub(crate) fn proved_uv_box(
+pub fn proved_uv_box(
     k: &Kernel,
     b: &Brep,
     f: FaceId,

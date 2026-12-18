@@ -60,13 +60,13 @@ use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
 use crate::nurbs::knots::Side as KnotSide;
 use crate::query::api_queries::face_normal_at_uv;
+use crate::query::face::p1::proved_uv_box;
 use crate::surface::offset_surface::SS_UNKNOWN;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::face::p1 as face_p1;
 use crate::topology::face::p4 as face_p4;
 use crate::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, VertexId};
 
@@ -2597,7 +2597,8 @@ fn rail_on_edge(
 /// Whether the rail edge `rail` of the fillet B-rep `pseudo` lies on face `face` of `target`:
 /// a point of it (its middle, dropped on the face's surface) classifies on the face, its trimmed
 /// ends lie on the face (or its boundary), and the rail is farther than `fit + 2 zone` from every
-/// other face across an edge of the face ([`rail_clear_of`]). Where a trimmed end terminates on an
+/// other face across an edge of the face ([`rail_clear_of`]), each bounded over a UV box proved to
+/// hold it ([`proved_uv_box`]), else over its UV domain. Where a trimmed end terminates on an
 /// adjacent face `other` (other than `orig_face`, the narrow face the rail rolled off of), the
 /// rail must leave `other` strictly into `face`'s interior within a small end inset and stay
 /// farther than `fit + 2 zone` from `other` over the entire interior between insets
@@ -2698,8 +2699,13 @@ fn rail_within_face(
         tolerance,
         gap,
     };
+    // Make any missing trims on one scratch copy for this rail.
+    let mut scratch: Option<Brep> = None;
     for other in others {
-        let bound_box = trimmed_box(k, target, other)?;
+        // A split wall can keep the whole wall's UV domain. A trim ending on
+        // its boundary can round just outside it. Use a certified enclosure
+        // of the face so this rounding cannot discard the tighter bound.
+        let bound_box = proved_uv_box(k, &*target, other, &mut scratch)?;
         if rail_clear_of_within(k, target, other, bound_box.as_ref(), &pieces, gap)? {
             continue;
         }
@@ -3351,44 +3357,6 @@ fn rail_clear_of(
     gap: f64,
 ) -> Result<bool> {
     rail_clear_of_within(k, target, face, None, pieces, gap)
-}
-
-/// The UV box of `face`'s trims where the face lies on a plane or a circular cylinder: its
-/// points lie inside that box there, as neither surface has a singular point a face could hold
-/// inside its loops without an edge, and a face that wraps round a cylinder has its seam's
-/// edge (or its two rims) span the whole period. `None` for any other surface, for trims whose
-/// box is not inside the face's UV domain, or for trims that cannot be read: the face's UV
-/// domain bounds it then. A face split from a larger one keeps that face's domain (each piece
-/// of a cylinder split along a rim keeps the whole height, #3465), and a bound over that domain
-/// is the distance to the whole surface there, the other piece's points included.
-///
-/// # Errors
-/// Those of the face lookup; a cancellation.
-fn trimmed_box(k: &Kernel, target: &mut Brep, face: FaceId) -> Result<Option<Extent2d>> {
-    let record = target.face(face)?;
-    let simple = match record.surface.as_ref().map(Surface::kind) {
-        Some(SurfaceKind::Plane(_)) => true,
-        Some(SurfaceKind::Cone(c)) => c.is_cylinder(),
-        _ => false,
-    };
-    if !simple {
-        return Ok(None);
-    }
-    let domain = record.uv_domain;
-    let Some(found) = probe(face_p1::calculate_uv_domain_from_uv_trim_curves(
-        k, target, face, false, false, false,
-    ))?
-    else {
-        return Ok(None);
-    };
-    let (lo, hi) = (found.domain.min(), found.domain.max());
-    let inside = lo.x <= hi.x
-        && lo.y <= hi.y
-        && lo.x >= domain.min().x
-        && lo.y >= domain.min().y
-        && hi.x <= domain.max().x
-        && hi.y <= domain.max().y;
-    Ok(inside.then_some(found.domain))
 }
 
 /// [`rail_clear_of`] with `face` bounded over `uv_box`, or over its own UV domain where `None`.

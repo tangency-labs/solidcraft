@@ -1,0 +1,1 @@
+blend: bound the neighbouring faces of a rolled rail by their certified trims
