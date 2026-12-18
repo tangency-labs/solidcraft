@@ -29036,66 +29036,75 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
 
 /// Every top edge of a block rounded or chamfered at the size that takes the top whole: half its
 /// width. The top shrinks to a ridge (30 x 20, size 10) or an apex (30 x 30, size 15), and the
-/// blends build there, a part per billion either side too (one coincidence with the limit), as
-/// the limiting topology: the top gone, the blends meeting along the ridge or at the apex, no
-/// sliver and no edge of no length. Main refused all three sizes as taking the top whole.
+/// blends build there as the limiting topology: the top gone, the blends meeting along the ridge
+/// or at the apex, no sliver and no edge of no length. Main refused the limit and every size
+/// within the tolerance (1e-5 here) of it, and failed a hair further under.
 ///
-/// Closed forms, `L x W x H` with `L >= W`, size `s = W / 2` (the base keeps `L W (H - s)`):
-/// - chamfers: a hip roof of height `s` on the `L x W` base, `W^2 (3L - W) / 12` (a pyramid
-///   `W^3 / 6` when square);
-/// - rounds: at height `t` over the rounds' axes the section is `2a x (L - W + 2a)` with
-///   `a = sqrt(r^2 - t^2)`, so `pi r^2 (L - W) / 2 + 8 r^3 / 3`.
+/// Within the tolerance of the limit a size is one coincidence with it. A round there is built
+/// at the limit (the kernel's bound): its rim and the next one's are one edge, and the result is
+/// within the tolerance of the round asked. A chamfer is built at its own size, its planes
+/// meeting in one line either way. A chamfer a little further under (3e-5: a strip of the top
+/// 6e-5 wide, inside the kernel's fit margin) builds too: each blend alone, intersected.
+///
+/// Closed forms, `L x W x H` with `L >= W`, size `s`:
+/// - chamfers: `L W H - s^2 (L + W) + 4 s^3 / 3`, each edge's prism `s^2 / 2` long, less the
+///   `s^3 / 3` two mitred chamfers both take at a corner (the integral of `(s - z)^2` over the
+///   depth); at `s = W / 2` a hip roof, 5333.333 and 9000;
+/// - rounds at the limit `r = W / 2`: at height `t` over the rounds' axes the section is
+///   `2a x (L - W + 2a)` with `a = sqrt(r^2 - t^2)`, so `L W (H - r) + pi r^2 (L - W) / 2 +
+///   8 r^3 / 3`, 7237.463 and 13500.
 ///
 /// Counts: a ridge leaves the bottom, four sides and four blends (9 faces), the four bottom
 /// edges, four upright, four where the blends leave the sides, four hips and the ridge (17),
 /// and 4 + 4 + 2 vertices; an apex the same faces, no ridge (16 edges) and one apex vertex (9).
 #[test]
 fn blends_taking_a_polygon_top_whole_at_its_limit_build_its_ridge_or_apex() {
-    // name, block, blend, closed-form volume, counts
-    type Case = (&'static str, [f64; 3], Blend, f64, [usize; 3]);
+    // name, block, blend, counts, how far under the limit besides the part per billion
+    type Case = (&'static str, [f64; 3], Blend, [usize; 3], &'static [f64]);
+    let chamfered =
+        |[l, w, h]: [f64; 3], s: f64| l * w * h - s * s * (l + w) + 4.0 * s.powi(3) / 3.0;
+    let rounded = |[l, w, h]: [f64; 3]| {
+        let r = w / 2.0;
+        l * w * (h - r) + PI * r * r * (l - w) / 2.0 + 8.0 * r.powi(3) / 3.0
+    };
     let cases: [Case; 4] = [
         (
             "ridge chamfers",
             [30.0, 20.0, 15.0],
             Blend::Chamfer,
-            {
-                let s: f64 = 10.0;
-                30.0 * 20.0 * (15.0 - s) + 20.0 * 20.0 * (3.0 * 30.0 - 20.0) / 12.0
-            },
             [9, 17, 10],
+            &[1e-6, 1e-5, 3e-5],
         ),
         (
             "ridge rounds",
             [30.0, 20.0, 15.0],
             Blend::Round,
-            {
-                let r: f64 = 10.0;
-                30.0 * 20.0 * (15.0 - r) + PI * r * r * (30.0 - 20.0) / 2.0 + 8.0 * r.powi(3) / 3.0
-            },
             [9, 17, 10],
+            &[1e-6, 1e-5],
         ),
         (
             "apex chamfers",
             [30.0, 30.0, 20.0],
             Blend::Chamfer,
-            { 30.0 * 30.0 * 5.0 + 30.0_f64.powi(3) / 6.0 },
             [9, 16, 9],
+            &[1e-6, 1e-5],
         ),
         (
             "apex rounds",
             [30.0, 30.0, 20.0],
             Blend::Round,
-            {
-                let r: f64 = 15.0;
-                30.0 * 30.0 * (20.0 - r) + 8.0 * r.powi(3) / 3.0
-            },
             [9, 16, 9],
+            &[1e-6, 1e-5],
         ),
     ];
-    for (case, [l, w, h], kind, want, counts) in cases {
+    for (case, dims, kind, counts, under) in cases {
+        let [l, w, h] = dims;
         let limit = w / 2.0;
-        for size in [limit * (1.0 - 1e-9), limit, limit * (1.0 + 1e-9)] {
-            let b = make_box([0.0; 3], [l, w, h]).unwrap();
+        let sizes = [limit * (1.0 - 1e-9), limit, limit * (1.0 + 1e-9)]
+            .into_iter()
+            .chain(under.iter().map(|d| limit - d));
+        for size in sizes {
+            let b = make_box([0.0; 3], dims).unwrap();
             let top = [
                 edge_at(&b, [l / 2.0, 0.0, h]),
                 edge_at(&b, [l, w / 2.0, h]),
@@ -29110,7 +29119,12 @@ fn blends_taking_a_polygon_top_whole_at_its_limit_build_its_ridge_or_apex() {
                 "{case} at {size}"
             );
             assert_eq!(b.counts().unwrap(), counts, "{case} at {size}");
-            // a part per billion of the size moves the volume by about as much
+            let want = if kind == Blend::Round {
+                rounded(dims)
+            } else {
+                chamfered(dims, size.min(limit))
+            };
+            // a chamfer a part per billion past its limit takes about that much more
             assert!(
                 rel(volume(&b), want) < 1e-8,
                 "{case} at {size}: {} vs {want}",

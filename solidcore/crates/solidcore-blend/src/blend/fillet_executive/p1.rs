@@ -522,6 +522,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             rollover_adjusting: false,
             rail_retry: None,
             polygons_at_their_limit: false,
+            polygons_near_their_limit: false,
         }
     }
 
