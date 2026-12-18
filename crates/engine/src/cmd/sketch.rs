@@ -3251,6 +3251,31 @@ fn arc_center(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, "`sweep` must be between -360 and 360 degrees (not 0)"));
             }
             let end = c.pos() + Vec2::from_angle((a.pos() - c.pos()).angle() + sw.to_radians()) * a.pos().dist(c.pos());
+            // The sweep decides the end, so an `end` beside it that lies elsewhere, or a
+            // `clockwise` that turns the other way, would be dropped without a word.
+            if p.get("end").is_some_and(|v| !v.is_null()) {
+                let given = req_parg_in(sk, doc, p, "end", cmd, paper)?;
+                // `end` only gives a direction from the centre: bring it to the radius, then compare.
+                let (radius, reach) = (a.pos().dist(c.pos()), given.pos().dist(c.pos()));
+                if reach > 1e-9 && (c.pos() + (given.pos() - c.pos()) * (radius / reach)).dist(end) > 1e-6 * radius.max(1.0) {
+                    return Err(bad(
+                        cmd,
+                        format!(
+                            "`sweep` {sw} ends the arc at [{}, {}], not at `end` [{}, {}]: give `end` or `sweep`, not two that differ",
+                            end.x,
+                            end.y,
+                            given.pos().x,
+                            given.pos().y
+                        ),
+                    ));
+                }
+            }
+            if sw > 0.0 && bool_(p, "clockwise").unwrap_or(false) {
+                return Err(bad(
+                    cmd,
+                    format!("`clockwise` turns the arc the other way from `sweep` {sw}: give a negative `sweep`, or drop `clockwise`"),
+                ));
+            }
             let cid = match &id {
                 Some(i) => i.clone(),
                 None => sk.fresh("a")?,
