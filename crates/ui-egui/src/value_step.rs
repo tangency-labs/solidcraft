@@ -126,7 +126,9 @@ pub(crate) fn step(ui: &egui::Ui, resp: &egui::Response, text: &mut String) -> b
 /// is on (#6477): a click steps the number as Up or Down does, ten with Shift, a tenth with Alt,
 /// keeping its unit and decimal mark. They show only while the pointer is over the field or the
 /// field has the focus, so a dialog at rest looks as before. An expression, an empty field, a
-/// disabled one or one too narrow to spare the column shows none. Each field's arrows take ids
+/// disabled one, one too narrow to spare the column or one whose editor did not keep the
+/// column clear of its text (a table cell, a value typed on the canvas) shows none. The arrows
+/// take no keyboard focus: Up and Down in the field step it. Each field's arrows take ids
 /// under the field's own id, so two fields of one row never share them. Returns whether the
 /// text changed.
 pub(crate) fn arrows(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
@@ -136,6 +138,7 @@ pub(crate) fn arrows(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String
         || plain(text).is_none()
         || resp.rect.width() < 4.0 * width
         || crate::ui_kit::has_own_arrows(ui.ctx(), resp.id)
+        || !crate::ui_kit::keeps_step_column(ui.ctx(), resp.id)
     {
         return false;
     }
@@ -154,7 +157,7 @@ pub(crate) fn arrows(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String
     let now = text.as_str();
     let new = ui
         .push_id(resp.id, |ui| {
-            crate::ui_kit::step_arrows(ui, resp.rect, width, &row, step, |delta| tenths.and_then(|t| stepped(now, delta.saturating_mul(t))))
+            crate::ui_kit::pointer_step_arrows(ui, resp.rect, width, &row, step, |delta| tenths.and_then(|t| stepped(now, delta.saturating_mul(t))))
         })
         .inner;
     let Some(new) = new else {

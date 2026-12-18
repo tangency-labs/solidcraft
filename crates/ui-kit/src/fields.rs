@@ -278,6 +278,14 @@ pub fn count_field(ui: &mut Ui, value: &mut String, limits: &Count<'_>) -> bool 
 
 /// The memory key marking a value field that draws step arrows of its own.
 const OWN_ARROWS: &str = "sc_own_step_arrows";
+const HOST_COLUMN: &str = "sc_host_step_column";
+
+/// Whether the value field `id` kept the host's step column clear of its text
+/// ([`Expressions::step_column`]): only such a field has room for the host's arrows, so
+/// an editor drawn without it (a table cell, a value typed on the canvas) shows none.
+pub fn keeps_step_column(ctx: &egui::Context, id: egui::Id) -> bool {
+    ctx.data(|data| data.get_temp::<bool>(id.with(HOST_COLUMN))).unwrap_or(false)
+}
 
 /// Whether the value field `id` draws step arrows of its own ([`count_field`],
 /// [`stepped_field`]), with their own bounds and steps: a host's arrows leave such a field
@@ -313,6 +321,24 @@ pub fn stepped_field(ui: &mut Ui, value: &mut String, hint: &str, step: &str, ne
 /// value stepping preference (#6477), so both draw and answer alike. Tokens: `control_border`,
 /// `control_radius`, `selected_bg`, `form_ink`, `form_dim`.
 pub fn step_arrows<V>(ui: &mut Ui, rect: egui::Rect, width: f32, row: &str, step: &str, next: impl Fn(i64) -> Option<V>) -> Option<V> {
+    sensed_step_arrows(ui, (rect, width), row, step, next, egui::Sense::click())
+}
+
+/// [`step_arrows`] that take no keyboard focus, for arrows shown only while the pointer is
+/// over a field or the field has the focus: a focused arrow would hide itself when the pointer
+/// leaves and lose that focus. Up and Down in the field step it from the keyboard.
+pub fn pointer_step_arrows<V>(ui: &mut Ui, rect: egui::Rect, width: f32, row: &str, step: &str, next: impl Fn(i64) -> Option<V>) -> Option<V> {
+    sensed_step_arrows(ui, (rect, width), row, step, next, egui::Sense::CLICK)
+}
+
+fn sensed_step_arrows<V>(
+    ui: &mut Ui,
+    (rect, width): (egui::Rect, f32),
+    row: &str,
+    step: &str,
+    next: impl Fn(i64) -> Option<V>,
+    sense: egui::Sense,
+) -> Option<V> {
     let t = Tokens::get();
     let column = egui::Rect::from_min_max(egui::pos2((rect.right() - width).max(rect.left()), rect.top()), rect.max);
     let painter = ui.painter_at(rect);
@@ -320,7 +346,7 @@ pub fn step_arrows<V>(ui: &mut Ui, rect: egui::Rect, width: f32, row: &str, step
     let mut stepped = None;
     for (delta, half, name) in [(1, column.split_top_bottom_at_fraction(0.5).0, "up"), (-1, column.split_top_bottom_at_fraction(0.5).1, "down")] {
         let next = next(delta);
-        let arrow = ui.interact(half, ui.scope_id().with(("sc_count_step", row, name)), egui::Sense::click());
+        let arrow = ui.interact(half, ui.scope_id().with(("sc_count_step", row, name)), sense);
         let enabled = ui.is_enabled() && next.is_some();
         // The arrows stand inside the field, which claims the pointer across its whole rect:
         // they are not text, so each one takes the ordinary cursor back after it. The pointer
@@ -1477,6 +1503,8 @@ fn editor_with(
     let mut response = show(ui, edit);
     if own_arrows {
         ui.ctx().data_mut(|data| data.insert_temp(response.id.with(OWN_ARROWS), true));
+    } else if reserve > 0.0 {
+        ui.ctx().data_mut(|data| data.insert_temp(response.id.with(HOST_COLUMN), true));
     }
     if response.has_focus() {
         ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("sc_focused_editor"), response.id));
