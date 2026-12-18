@@ -527,3 +527,27 @@ fn a_cancelled_cut_does_not_fall_back_to_sampled() {
     assert!(measures.iter().all(|m| matches!(m, super::RegionMeasure::Unmeasured)), "{measures:?}");
     assert_eq!(notes.iter().filter(|n| n.contains("was cancelled: its regions' volumes are not measured")).count(), 2, "{notes:?}");
 }
+
+/// A rod 5 m long and 1 mm across, compared with its copy at the finest tolerance (0.001 mm): a
+/// closed body every face of which meshes, so nothing makes its measures less certain and there
+/// is no warning. The rod's volume is π r² h = π × 0.5² × 5000 mm³; its faces are the wall and
+/// the two ends, its edges the two rims and the wall's seam, its vertices one on each rim. The
+/// kernel meshes no finer than a millionth of a body's size, so the rod's triangles lie further
+/// from its wall than the quarter of the tolerance asked for (0.00025 mm): a sum of their volume
+/// (3901.653 mm³) fell 25.3 mm³ short of the rod's, more than chord × area (3.93 mm³), and the
+/// comparison called the rod open.
+#[test]
+fn a_closed_rod_compared_at_the_finest_tolerance_has_no_warning() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 0.5, "height": 5000, "axis": "Z", "body_name": "Rod"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Rod"], "translate": [0, 0, 0], "copy": true}));
+    let r = run(&mut s, "inspect.compare", json!({"a": "Rod", "b": "Rod (2)", "tolerance": 0.001}));
+    for side in ["a", "b"] {
+        let m = &r[side];
+        assert_eq!(m["closed"], true, "{m}");
+        assert_eq!((m["faces"].as_i64(), m["edges"].as_i64(), m["vertices"].as_i64()), (Some(3), Some(3), Some(2)), "{m}");
+        assert!(close(f(&m["volume_mm3"]), std::f64::consts::PI * 0.25 * 5000.0, 1e-9), "{m}");
+    }
+    assert_eq!(r["identical"], true, "{r}");
+    assert_eq!(r["warnings"], json!([]), "{r}");
+}
