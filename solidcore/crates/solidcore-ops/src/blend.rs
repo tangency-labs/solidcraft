@@ -379,7 +379,8 @@ fn any_auto(turn: Turn, edge_turns: &[EdgeTurn]) -> bool {
 pub enum ChamferCorner {
     /// The chamfer planes run on until they meet: the default, so a design saved without a
     /// corner type keeps its corners. Refused where no mitre exists (with the too wide
-    /// chamfer's fit at three chamfers).
+    /// chamfer's fit at three chamfers). Four or more chamfers close as [`Self::Facet`]
+    /// does (the mitre of four or more is not designed).
     #[default]
     Mitre,
     /// The corner is cut off by the plane through the points where the chamfers' rails cross:
@@ -826,7 +827,10 @@ fn session_refusal_in(
         return Err(e);
     }
     if let Some(fit) = fit {
-        if !call.corner && fit.size.is_finite() && fit.size > 0.0 {
+        if !call.corner
+            && fit.size.is_finite()
+            && (fit.size > 0.0 || (fit.size == 0.0 && s.fit_open_limit().is_some()))
+        {
             let kind = match fit.kind {
                 KernelFit::Radius => FitKind::Radius,
                 KernelFit::Scale => FitKind::Scale,
@@ -1763,7 +1767,7 @@ fn pass_on(
         match rounds_cross(k, b, &faces) {
             Ok(()) => {}
             Err(e @ SolidError::RoundRefused { .. }) => {
-                return Ok(Err(Refused::Error(room::refusal(b, e, false))))
+                return Ok(Err(Refused::Error(room::refusal(b, e, false))));
             }
             Err(e) => return Err(e),
         }
@@ -2297,7 +2301,7 @@ fn overflow_first(
             Err(Refused::Corner(_)) => {
                 return Ok(Err(Error::Unsupported(
                     "an overflowing round refused at a corner it was not asked to set back",
-                )))
+                )));
             }
             // a classification builds nothing: a built one is the kernel's inconsistency
             Ok(_) => return Ok(Err(Error::Exception)),
@@ -3470,7 +3474,7 @@ fn blend_impl_in(
                 });
             }
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                return Err(e)
+                return Err(e);
             }
             Ok(None) | Err(_) => {}
         }
@@ -3658,7 +3662,7 @@ fn blend_impl_in(
             }) {
                 Ok(Some(made)) => return made,
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                    return Err(e)
+                    return Err(e);
                 }
                 // a vertex whose plan cannot be read: the kernel's refusal stands
                 Ok(None) | Err(_) => Err(refused),
@@ -3743,7 +3747,7 @@ fn blend_impl_in(
                     });
                 }
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
-                    return Err(e)
+                    return Err(e);
                 }
                 Ok(None) | Err(_) => {}
             }
@@ -3774,6 +3778,8 @@ fn blend_impl_in(
             // cut, the opening then cut through it ([`past_opening::round_past_opening`]). Tried
             // after the rounds in turns above, main's only answer to this refusal, so a round
             // that built in turns there keeps that result
+            // (T-7369) or the vertex an opening's rim touches the chain at, which no corner
+            // builds (the floor touching itself there)
             let past_opening = in_turn == InTurn::No
                 && kind == Blend::Round
                 && corners == Corners::Filled
@@ -3782,6 +3788,9 @@ fn blend_impl_in(
                     refused,
                     Error::TooLarge {
                         why: Some(RoomReason::EndOverflowsSideEdge),
+                        ..
+                    } | Error::BlendFailed {
+                        class: solidcore::error::ErrorKind::Unsupported,
                         ..
                     }
                 );

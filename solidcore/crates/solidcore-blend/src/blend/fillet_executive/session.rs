@@ -1119,7 +1119,7 @@ impl crate::blend::blend_corner::chamfer::ChamferSolvers for SweptSessionSolvers
             SolverObject::ConstantRadius(s) if !FilletSolverOps::offset_radii_can_change(&**s)? => {
                 Some(ChamferSizeKind::Offsets)
             }
-            SolverObject::ConstantDistance(s) if s.solver.station_setback().is_none() => {
+            SolverObject::ConstantDistance(s) if s.solver.station_setbacks().is_none() => {
                 Some(ChamferSizeKind::Chord(s.distance()))
             }
             _ => None,
@@ -3893,7 +3893,8 @@ impl<'target> FilletSession<'target> {
     /// How chamfers meeting at a vertex where every edge is chamfered close the corner
     /// (the blend corner's chamfer event, WR-716): the Mitre (the chamfer planes run on to
     /// meet each other) or the Facet (one plane through the rails' crossings), refused
-    /// where the asked type does not exist. Unset, the corner is the Mitre where it exists,
+    /// where the asked type does not exist; at four or more chamfers either ask gives the
+    /// patch or (crossings in one plane) the Facet, as unset. Unset, the corner is the Mitre where it exists,
     /// at four or more chamfers the patch or (crossings in one plane) the Facet, and
     /// otherwise the pinned corner, never a refusal of the type (`classify_chamfer`). Three
     /// chamfers of both convexities are the exception: the pinned corner builds nothing
