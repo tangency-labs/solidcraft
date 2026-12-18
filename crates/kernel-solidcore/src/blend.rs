@@ -897,7 +897,8 @@ pub fn fillet_g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(
 /// the second order, its conditions met exactly ([`crate::blend_smlib::fillet_g2_setback`]).
 /// Where solidcore builds no such fill, the hole is filled with the patch [`fillet_g2_corners`]
 /// fits. [`fillet_g2`] alone chooses its own corners, G2 only where it sets one back. Without
-/// such a corner this is [`fillet_g2`]. Refused as [`fillet_g2_corners`] is.
+/// such a corner this is [`fillet_g2`]. Refused as [`fillet_g2_corners`] is, except that a
+/// corner of mixed convexity builds: solidcore sets one back for its order-2 fill (a saddle).
 pub fn fillet_g2_with_g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
     g2_corners(body, edges, radius, setbacks, true)
 }
@@ -966,9 +967,15 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
     // rounds, the faces and its own parts, its conditions met exactly (the setback split,
     // solidcore#2310, tangency-labs/smlib#104), where the patch fitted below meets curvature
     // only as closely as a least-squares fit comes. Where solidcore builds no such fill, the
-    // fitted patch is tried as before.
-    if curvature && let Ok(made) = crate::blend_smlib::fillet_g2_setback(body, edges, radius, &set_back).and_then(|b| closed(body, b)) {
-        return Ok(made);
+    // fitted patch is tried as before; work stopped (cancelled, out of fuel) is passed on, never
+    // read as solidcore's answer.
+    if curvature {
+        match crate::blend_smlib::fillet_g2_setback(body, edges, radius, &set_back).and_then(|b| closed(body, b)) {
+            Ok(made) => return Ok(made),
+            Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
+            Err(_) if crate::watch::cancelled() => return Err(crate::watch::cancelled_error("fillet")),
+            Err(_) => {}
+        }
     }
     let open = crate::blend_smlib::fillet_setback_open(body, edges, radius, &set_back, curvature)?;
     let mut patches = Vec::with_capacity(open.holes.len());
