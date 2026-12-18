@@ -893,14 +893,53 @@ mod tests {
             .filter(|f| matches!(f.surface, r::Surface::Cylinder { .. }))
             .count();
         assert_eq!(cylinders, 8, "each straight run's round is a cylinder");
-        let tori = out
-            .faces
-            .iter()
-            .filter(|f| matches!(f.surface, r::Surface::Torus { .. }))
-            .count();
+        // each corner's round is a torus held as its rational biquadratic net: about the
+        // vertical axis through its corner's centre, major radius rc - r, tube centre r under
+        // the top, minor radius r; every point of the net is on it
+        let (rc, r) = (5.0f64, 2.0f64);
+        let centres = [[rc, rc], [40.0 - rc, rc], [rc, 30.0 - rc], [40.0 - rc, 30.0 - rc]];
+        let mut tori = 0;
+        for f in &out.faces {
+            let r::Surface::RationalSpline { homogeneous, .. } = &f.surface else {
+                continue;
+            };
+            assert_eq!(
+                (homogeneous.len(), homogeneous.iter().map(Vec::len).max()),
+                (3, Some(3))
+            );
+            let bern = |t: f64| [(1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t];
+            let at = |u: f64, v: f64| {
+                let (bu, bv) = (bern(u), bern(v));
+                let mut h = [0.0; 4];
+                for (i, col) in homogeneous.iter().enumerate() {
+                    for (j, c) in col.iter().enumerate() {
+                        for (hk, ck) in h.iter_mut().zip(c) {
+                            *hk += bu[i] * bv[j] * ck;
+                        }
+                    }
+                }
+                [h[0] / h[3], h[1] / h[3], h[2] / h[3]]
+            };
+            let mid = at(0.5, 0.5);
+            let centre = centres
+                .iter()
+                .min_by(|a, b| {
+                    let d = |c: &[f64; 2]| (mid[0] - c[0]).hypot(mid[1] - c[1]);
+                    d(a).total_cmp(&d(b))
+                })
+                .unwrap();
+            for i in 0..=8 {
+                for j in 0..=8 {
+                    let p = at(f64::from(i) / 8.0, f64::from(j) / 8.0);
+                    let rho = (p[0] - centre[0]).hypot(p[1] - centre[1]);
+                    let tube = (rho - (rc - r)).hypot(p[2] - (20.0 - r));
+                    assert!((tube - r).abs() < 1e-9, "{p:?} is {tube} from the core circle");
+                }
+            }
+            tori += 1;
+        }
         assert_eq!(tori, 4, "each corner's round is a torus");
         let v = body.volume(1e-10).unwrap();
-        let (rc, r) = (5.0f64, 2.0f64);
         let pi = std::f64::consts::PI;
         let prism = (40.0 * 30.0 - (4.0 - pi) * rc * rc) * 20.0;
         let spandrel = (1.0 - pi / 4.0) * r * r;
