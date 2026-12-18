@@ -372,7 +372,7 @@ impl Router {
                 && !released
                 && input.camera.down
                 && input.ui.input(|i| i.pointer.interact_pos().is_some_and(|p| !input.surface.rect.contains(p)))
-                && (input.surface.is_pointer_button_down_on() || !input.ui.ctx().is_using_pointer());
+                && (input.surface.is_pointer_button_down_on() || !input.ui.ctx().egui_is_using_pointer());
             if !picking::available(app)
                 || !departed && (input.camera.owner != Owner::Primary || (!released && !input.surface.is_pointer_button_down_on()))
             {
