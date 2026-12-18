@@ -19500,3 +19500,28 @@ fn a_new_value_an_earlier_feature_reads_or_a_feature_built_on_it_walks_the_desig
     assert_eq!(model.last_walked, 4, "a box joined to the block builds on it: the design is walked");
     assert_as_fresh(&model, &doc, "joined box added");
 }
+
+/// #27041: an unnamed box, whose body name the command pins once it is made, keeps the resume
+/// for the next box. The pin writes into the feature the name the evaluation gave its body, so it
+/// builds nothing differently; `refingerprint_shared` gives the results their new fingerprints,
+/// and the tail takes both. Before, the tail still held the feature as it was before the pin, so
+/// every box after an unnamed one walked the whole design.
+#[test]
+fn a_box_added_after_one_whose_name_was_pinned_walks_that_box_alone() {
+    let mut doc = boxes("pinned", 5, 5.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    for k in 5..8 {
+        let x = 20.0 * k as f64;
+        let b = serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+        let id = doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+        model.evaluate(&doc);
+        assert_eq!(model.last_walked, 1, "box {k}: only the new box is walked");
+        let made = model.state().bodies.iter().find(|b| b.feature == id).unwrap().name.clone();
+        doc.feature_mut(id).unwrap().body_names = vec![made];
+        model.refingerprint_shared(&Arc::new(doc.clone()), 0);
+        assert_as_fresh(&model, &doc, &format!("box {k} pinned"));
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 0, "the pinned design is the one evaluated: nothing is walked");
+}

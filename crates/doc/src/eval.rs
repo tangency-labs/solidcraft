@@ -5595,8 +5595,13 @@ impl DrivenStep {
 /// Whether two driven tables are the same to the bit: `-0.0` is not `0.0` here, as the
 /// contexts hash the values' bits.
 fn same_driven_tables(a: &DrivenTables, b: &DrivenTables) -> bool {
-    let same_value = |x: &Value, y: &Value| x.v.to_bits() == y.v.to_bits() && (x.len, x.ang, x.mass) == (y.len, y.ang, y.mass);
-    a.1 == b.1 && a.0.len() == b.0.len() && a.0.iter().zip(&b.0).all(|((n, x), (m, y))| n == m && same_value(x, y))
+    a.1 == b.1 && a.0.len() == b.0.len() && a.0.iter().zip(&b.0).all(|((n, x), (m, y))| n == m && same_value_bits(x, y))
+}
+
+/// Whether two values are the same to the bit, with the same unit powers: `-0.0` is not `0.0`,
+/// as a fingerprint hashes a value's bits.
+fn same_value_bits(x: &Value, y: &Value) -> bool {
+    x.v.to_bits() == y.v.to_bits() && (x.len, x.ang, x.mass) == (y.len, y.ang, y.mass)
 }
 
 /// Indices of construction features in `doc.features`, computed once per pass so
@@ -5625,8 +5630,9 @@ struct Tail {
     /// The parameter values the features were evaluated with: the context leaves them out, as
     /// each feature's fingerprint reads the ones it uses ([`param_names`]).
     vals: Arc<BTreeMap<String, Value>>,
-    /// Every name the features read ([`param_names`]): each must have the same value now, or be
-    /// as undefined as it was, since a fingerprint hashes the value of each (or its absence). A
+    /// Every name the features read ([`param_names`]): each must have the same value now, to the
+    /// bit, or be as undefined as it was, since a fingerprint hashes the bits of each value (or
+    /// its absence). A
     /// name none of them reads, such as the dimensions of a feature added after them, may come.
     names_read: std::collections::BTreeSet<String>,
     certify: u64,
@@ -5648,6 +5654,36 @@ impl std::fmt::Debug for Tail {
 }
 
 impl Tail {
+    /// Takes `doc`'s features in place of this tail's where they differ only by pinned body
+    /// names, and `results`' fingerprints ([`Model::keep_tail_pinned`]). False when anything else
+    /// differs.
+    fn repin(&mut self, doc: &Document, results: &[FeatureResult]) -> bool {
+        if doc.features.len() != self.features.len() || results.len() != self.results.len() {
+            return false;
+        }
+        for (kept, f) in self.features.iter_mut().zip(&doc.features) {
+            if kept != f {
+                let mut pinned = kept.clone();
+                pinned.body_names.clone_from(&f.body_names);
+                if pinned != *f {
+                    return false;
+                }
+                *kept = pinned;
+            }
+        }
+        for ((id, fp, _), r) in self.results.iter_mut().zip(results) {
+            if *id != r.id {
+                return false;
+            }
+            *fp = r.fingerprint;
+        }
+        if let Some(last) = results.last() {
+            self.prev_fp = last.fingerprint;
+        }
+        self.rest = DesignRest::of(doc);
+        true
+    }
+
     /// Whether an evaluation of `doc` in `context` (`certify`, `imports`) may resume after this
     /// tail, with `results` the model's results now.
     fn fits(
@@ -5659,7 +5695,11 @@ impl Tail {
     ) -> bool {
         let n = self.features.len();
         imports.is_some()
-            && (Arc::ptr_eq(&self.vals, vals) || self.names_read.iter().all(|name| self.vals.get(name) == vals.get(name)))
+            && (Arc::ptr_eq(&self.vals, vals)
+                || self.names_read.iter().all(|name| match (self.vals.get(name), vals.get(name)) {
+                    (Some(was), Some(is)) => same_value_bits(was, is),
+                    (was, is) => was.is_none() && is.is_none(),
+                }))
             && self.imports == imports
             && self.context == context
             && self.certify == certify
@@ -5682,8 +5722,10 @@ impl Tail {
 }
 
 /// Whether the features of `doc` from `n` on are ones no feature before them reads (#27041), so
-/// the results before them stand: a new body made alone (a box, cylinder, sphere, torus or cone
-/// with no reference to the model) or an in-place Move by translation or about a fixed axis. Any
+/// the results before them stand: a new body made alone (a box, sphere, torus or cylinder with no
+/// reference to the model) or an in-place Move by translation or about a fixed axis: the features
+/// [`placement_reuse`]'s `local_geometry` also takes as reading no body, so a placed Mirror's copy
+/// stays shown only (a cone is not among them, so it walks the design). Any
 /// other feature can reach back: a construction is read by name across the design, a Rotate
 /// Member turns its frame member, a Transform Face can rename the pieces of an earlier legacy
 /// split, a Cut on a placed Mirror's copy makes the Mirror build it, and a Mirror or Pattern
@@ -5696,9 +5738,7 @@ fn appended_alone(doc: &Document, n: usize) -> bool {
             FeatureKind::Box { operation, .. } | FeatureKind::Sphere { operation, .. } | FeatureKind::Torus { operation, .. } => {
                 *operation == crate::Operation::NewBody
             }
-            FeatureKind::Cylinder { operation, references, .. } | FeatureKind::Cone { operation, references, .. } => {
-                *operation == crate::Operation::NewBody && references.is_empty()
-            }
+            FeatureKind::Cylinder { operation, references, .. } => *operation == crate::Operation::NewBody && references.is_empty(),
             FeatureKind::Move { copy: false, rotate_about: None, carry, leave, .. } if carry.is_empty() && leave.is_empty() => {
                 moves = true;
                 true
@@ -11390,6 +11430,7 @@ impl Model {
                 && !has_driven
                 && stepper.is_none()
                 && carried.is_none()
+                && watched.hold_limit() >= t.features.len()
                 && t.fits(doc, (base_ctx, &base_vals, certify, imports_key), &self.results, self.preview == PreviewRigor::FastOnly)
         });
         let mut tail_features = Vec::new();
@@ -12490,6 +12531,7 @@ impl Model {
             self.placement_diffs = placement_reuse::Diffs::default();
         }
         let resumable = reuse_ok(self.no_cache, has_driven, stepper.is_none(), doc)
+            && imports_key.is_some()
             && moved.is_empty()
             && failed.is_empty()
             && cancelled_from.is_none()
@@ -13479,6 +13521,16 @@ impl Model {
             {
                 s.advance(&mut resolved_joints, vals, f, &prev_state, &before);
             }
+        }
+    }
+
+    /// Keeps the tail ([`Tail`]) for `doc` after the command pinned the body names this
+    /// evaluation made (#27041): the pins build nothing differently, so the tail takes the pinned
+    /// features and the results' new fingerprints. Anything else changed drops it.
+    fn keep_tail_pinned(&mut self, doc: &Document) {
+        let kept = self.tail.as_mut().and_then(Arc::get_mut).is_some_and(|t| t.repin(doc, &self.results));
+        if !kept {
+            self.tail = None;
         }
     }
 
