@@ -679,8 +679,15 @@ fn a_pyramid_apex_s_four_chamfers_take_the_facet() {
     let (order, e) = pick(&b);
     chamfer(&b, &order, &e, d, ChamferCorner::Mitre).unwrap();
     let v = b.volume(1e-10).unwrap();
-    assert!((v - want).abs() <= 1e-9 * want, "mitre asked: {v} vs {want}");
-    assert_eq!(b.counts().unwrap()[0], 10, "five faces, four chamfers and the facet");
+    assert!(
+        (v - want).abs() <= 1e-9 * want,
+        "mitre asked: {v} vs {want}"
+    );
+    assert_eq!(
+        b.counts().unwrap()[0],
+        10,
+        "five faces, four chamfers and the facet"
+    );
 }
 
 /// brep-bench `chamfer/octahedron-all-edges` (MIT OR Apache-2.0): the octahedron
@@ -712,9 +719,10 @@ fn an_octahedron_s_twelve_chamfers_close_each_corner_of_four_with_a_square() {
         .collect();
     let upper = loft_to_point(&section, [0.0, 0.0, a]).unwrap();
     let lower = loft_to_point(&section, [0.0, 0.0, -a]).unwrap();
-    let octahedron = solidcore_ops::boolean(upper, lower, solidcore_ops::BooleanOp::Union)
-        .unwrap()
-        .unwrap();
+    let octahedron =
+        solidcore_ops::boolean::boolean(upper, lower, solidcore_ops::boolean::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
     let (record, _) = octahedron.to_record().unwrap();
     let (b, order) = Body::from_record(&record, true).unwrap();
     let e: Vec<usize> = (0..order.edges.len()).collect();

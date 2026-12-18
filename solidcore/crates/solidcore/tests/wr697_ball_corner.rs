@@ -1358,7 +1358,9 @@ fn a_mitre_of_four_chamfers_whose_crossings_lie_in_one_plane_is_the_facet() {
     ];
     let off = facet_off(&k, &b, &xs, Vec3::Z);
     let want = 3776.0 / 3.0;
-    eprintln!("pyramid mitre asked: volume {v:.12} want {want:.12}; {n:?}; off {off:.3e}; {lines:?}");
+    eprintln!(
+        "pyramid mitre asked: volume {v:.12} want {want:.12}; {n:?}; off {off:.3e}; {lines:?}"
+    );
     assert!(lines.is_empty(), "{lines:?}");
     assert_eq!(n, (10, 20, 12));
     assert!(off <= EXACT * 20.0, "{off}");
