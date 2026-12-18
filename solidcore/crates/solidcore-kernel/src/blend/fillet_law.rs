@@ -62,8 +62,9 @@ pub enum RoundSection {
     #[default]
     RollingBall,
     /// The circle of radius `r(s)` in the plane square to the edge at `s`, tangent there to
-    /// both faces' sections (Parasolid's and Open CASCADE's variable round, and
-    /// brep-bench's). A section square to the edge cuts the round in that circle exactly.
+    /// both faces' sections: the section definition, whose cross-sections are circles in
+    /// planes square to the spine (brep-bench's variable round). A section square to the edge
+    /// cuts the round in that circle exactly.
     SquareToEdge,
 }
 
