@@ -53,9 +53,9 @@ pub(crate) struct Keys {
     pub step: Option<bool>,
     /// The window's field holding the keyboard after the card was drawn.
     pub focused: Option<egui::Id>,
-    /// Text typed, pasted or deleted in the window, or a click in it (the window holds no model to
-    /// pick from, so every click there is a choice in the form): the dialog's handle drags are
-    /// forgotten, as the main window forgets them for the docked card.
+    /// Text typed, pasted or deleted in the window: the dialog's handle drags are forgotten, as the
+    /// main window forgets them for the docked card. A click is not counted here: whether it
+    /// picked is known only once it ends, so the dialog decides that on the release.
     pub typed: bool,
     /// Whether the window has the system's keyboard focus: its field focus is the one that counts.
     pub active: bool,
@@ -397,7 +397,7 @@ pub(crate) fn show<R: Default>(
         keys.focused = focused;
         let clicked = ctx.input(|i| i.pointer.any_pressed());
         keys.clicked |= clicked;
-        keys.typed |= typed || clicked;
+        keys.typed |= typed;
         keys.active = ctx.input(|i| i.viewport().focused == Some(true));
         close |= closing;
         out
@@ -698,10 +698,11 @@ mod tests {
         assert_eq!(keys.step, None);
     }
 
-    /// A click in the window is a choice in the form, so it forgets the dialog's drags as typing
-    /// does (#34244 review): Undo after it does not take the choice back with the drag.
+    /// A press in the window is reported as a click, not as typing (#34244 review): whether it
+    /// picked something is known only on its release, so the press keeps the dialog's earlier
+    /// Undo steps (an Apply to N before a Remove from N), and only typing forgets them at once.
     #[test]
-    fn a_click_in_the_window_forgets_the_drags_like_typing() {
+    fn a_press_in_the_window_is_a_click_not_typing() {
         let events = [egui::Event::PointerButton {
             pos: egui::pos2(20.0, 20.0),
             button: egui::PointerButton::Primary,
@@ -709,9 +710,8 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         }];
         let (_, keys) = in_window(&host(), &events, &Chords::default(), &mut DialogWindow::default(), |_| ((), None));
-        assert!(keys.typed);
-        let (_, keys) = in_window(&host(), &[], &Chords::default(), &mut DialogWindow::default(), |_| ((), None));
-        assert!(!keys.typed);
+        assert!(keys.clicked);
+        assert!(!keys.typed, "a press alone must not forget the dialog's history");
     }
 
     /// A key pressed in the window with no field holding the keyboard is kept for the app's

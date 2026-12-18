@@ -8099,10 +8099,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         {
             app.dialog_window.keys_out.push(key.clone());
         }
-        // A pick made by a click in the window (Apply to N in a detached Endplate Connector) goes
-        // back with Undo; any other click, or typing, there forgets the drags (#34244 review).
-        let picked = pick_before.take().is_some_and(|before| crate::dialog_drag_undo::picked_in_window(&mut d, before));
-        if window_keys.typed && !picked {
+        // A click in the window is judged on its release, as the docked tracker judges a click: one
+        // that picked (Apply to N in a detached Endplate Connector) goes back with Undo and keeps
+        // the steps before it; one that picked nothing forgets the drags, and so does typing
+        // (#34244 review).
+        let released = pick_before.take();
+        let clicked_out = released.is_some();
+        let picked = released.is_some_and(|before| crate::dialog_drag_undo::picked_in_window(&mut d, before));
+        if window_keys.typed || (clicked_out && !picked) {
             crate::dialog_drag_undo::forget(&mut d);
         }
         if window_pressed.get() {
