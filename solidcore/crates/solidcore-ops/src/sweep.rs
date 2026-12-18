@@ -1511,6 +1511,11 @@ pub fn sweep_placed(
     }
 }
 
+/// Why a capped sweep whose end section lies inside the tube its path brings back past it is
+/// refused ([`ends_clear`]; SMLib's piecewise sweep refuses it with the same words).
+pub const RUNS_INTO_ITSELF: &str =
+    "the sweep runs into itself: its walls cross where the path comes back past them";
+
 /// A capped sweep's solid whose faces do not cross at its ends (not upstream): no edge of an end
 /// section meets a face it shares no vertex with (the kernel's
 /// `sweep::sweep_clearance::an_end_edge_pierces_a_face`). A sweep whose path comes back
@@ -1540,8 +1545,7 @@ fn ends_clear(body: &Body, profile: &[Curve], path: &[Curve], placed: &[Affine; 
     if inside {
         return Err(Error::Refused {
             operation: "sweep",
-            reason:
-                "the sweep runs into itself: its walls cross where the path comes back past them",
+            reason: RUNS_INTO_ITSELF,
         });
     }
     Ok(())

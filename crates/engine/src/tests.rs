@@ -1444,6 +1444,7 @@ mod rounded_loft_face;
 mod sphere_lens;
 mod spiral_join;
 mod step_import_options;
+mod sweep_into_itself;
 mod xz_plane;
 
 /// Plan area a round of radius `r` fills at the concave corner `x` where circles (c1, r1) and

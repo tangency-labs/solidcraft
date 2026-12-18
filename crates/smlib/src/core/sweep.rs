@@ -35,10 +35,12 @@ use solidcore::geom::tol::USE_DEFAULT;
 use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::heal::stitch::p1::api_stitch_into_solid;
 use solidcore::kernel::Kernel;
+use solidcore::math::Transform;
 use solidcore::nurbs::b_spline_curve::{BSplineCurve, BSplineCurveForm, CanonicalData, KnotType};
 use solidcore::sweep::api_brep::{
     CornerRefusal, OffsetCornerType, TaperExtrude, create_linear_sweep, create_rotational_sweep, create_taper_extrude_along,
 };
+use solidcore::sweep::sweep_clearance::an_end_edge_pierces_a_face;
 use solidcore::topology::brep::p1 as brep_p1;
 use solidcore::topology::brep::p2::{ArenaNotifyState, is_manifold_solid};
 use solidcore::topology::brep::p3::new_brep;
@@ -223,6 +225,25 @@ fn parse(k: &Kernel, curves: &[Profile]) -> Out<Vec<Curve>> {
         out.push(made);
     }
     Ok(out)
+}
+
+/// A capped sweep `b` of `profile` along `path`, placed at its start and end by `placed`'s first
+/// and last, as it is; refused where an end section's edge passes through a face of the sweep
+/// (solidcore's [`an_end_edge_pierces_a_face`]): its walls cross where the path comes back past
+/// an end, as solidcore-ops' sweep refuses it (a disc swept leaning along a path that comes back
+/// behind its start, found by SCX's truth catalogue, tangency-labs/solidcraft#33632). Open walls
+/// (`cap` false) are not tested.
+fn ends_clear(k: &mut Kernel, b: Brep, profile: &[Curve], path: &[Curve], placed: &[Affine; 3], cap: bool) -> solidcore::Result<Out<Brep>> {
+    let at = |a: &Affine| {
+        let v = |c: [f64; 3]| Vec3::new(c[0], c[1], c[2]);
+        let [x, y, z] = a.m;
+        Transform::from_axes(v(x), v(y), v(z), Point3::new(a.t[0], a.t[1], a.t[2]))
+    };
+    let [start, _, end] = placed;
+    if cap && an_end_edge_pierces_a_face(k, &b, profile, path, &at(start), &at(end))? {
+        return Ok(Err(Error::Refused(solidcore_ops::Error::Refused { operation: "sweep", reason: solidcore_ops::sweep::RUNS_INTO_ITSELF })));
+    }
+    Ok(Ok(b))
 }
 
 /// `finish`: the result must have faces, and be a closed manifold solid when `solid`.
@@ -670,7 +691,10 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
                 let t = dir * (distance * 0.5 * j as f64);
                 m.t = [t.x, t.y, t.z];
             }
-            return Ok(finish(r, cap)?.map(Some));
+            return Ok(match finish(r, cap)? {
+                Ok(b) => ends_clear(k, b, &curves, &along, &placed, cap)?.map(Some),
+                Err(e) => Err(e),
+            });
         }
         if frame == SweepFrame::Follow
             && let Some((centre, axis, angle)) = circular(k, path, &along)?
@@ -692,7 +716,10 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
                 let [x, y, z] = [Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0)].map(|e| turned(e, kv, a));
                 *m = motion(x, y, z, t);
             }
-            return Ok(finish(r, cap)?.map(Some));
+            return Ok(match finish(r, cap)? {
+                Ok(b) => ends_clear(k, b, &curves, &along, &placed, cap)?.map(Some),
+                Err(e) => Err(e),
+            });
         }
         // Along lines and arcs, turning with the path, the sweep is exact piece by piece.
         if frame == SweepFrame::Follow
@@ -701,7 +728,10 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
             return Ok(match piecewise(k, &curves, &segs, cap)? {
                 Ok((b, motions)) => {
                     placed = motions;
-                    finish(b, cap)?.map(Some)
+                    match finish(b, cap)? {
+                        Ok(b) => ends_clear(k, b, &curves, &along, &placed, cap)?.map(Some),
+                        Err(e) => Err(e),
+                    }
                 }
                 Err(e) => Err(e),
             });
