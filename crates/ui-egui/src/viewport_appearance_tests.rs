@@ -1318,13 +1318,14 @@ fn a_filtered_out_lost_vertex_ring_leaves_a_construction_point_beside_it_to_pick
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length":20,"width":20,"height":80,"corner":[60,0,0],"body_name":"Keep"})).unwrap();
     h.app.run("solid.box", json!({"length":40,"width":30,"height":40,"body_name":"Old","name":"OldBox"})).unwrap();
+    // Half a millimetre beside where the lost vertex was, a few pixels from its ring; made before
+    // the sketch, as editing the sketch shows the model as it was then.
+    h.app.run("construct.point.vertex", json!({"point":{"point":[40.5,30,40]},"name":"Mark"})).unwrap();
     let outline = h.app.run("sketch.create", json!({"plane":"XY","name":"Outline"})).unwrap()["sketch"].as_u64().unwrap();
     h.app.run("sketch.project", json!({"refs":[{"vertex":[40,30,40],"body":"Old"}]})).unwrap();
     h.app.run("sketch.circle.center", json!({"center":[-30,40],"radius":3})).unwrap();
     h.app.finish_sketch();
     h.app.run("timeline.delete", json!({"features":["OldBox"]})).unwrap();
-    // Half a millimetre beside where the lost vertex was: a few pixels from its ring.
-    h.app.run("construct.point.vertex", json!({"point":{"point":[40.5,30,40]},"name":"Mark"})).unwrap();
     h.frames(3);
     h.app.edit_sketch(outline);
     h.call("ui.view", json!({"view":"front"}));
