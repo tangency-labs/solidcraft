@@ -535,12 +535,7 @@ fn mitre_strip_body(s: &MitreStrip) -> Body {
         };
         let curves = [
             KCurve::from(create_line_segment(p(s.e), p(on(s.a0)))?),
-            KCurve::from(create_arc(
-                p(STRIP_O),
-                STRIP_R,
-                s.a0.to_degrees(),
-                150.0,
-            )?),
+            KCurve::from(create_arc(p(STRIP_O), STRIP_R, s.a0.to_degrees(), 150.0)?),
             KCurve::from(create_line_segment(p(s.b), p(s.c))?),
             KCurve::from(create_line_segment(p(s.c), p(s.d))?),
             KCurve::from(create_line_segment(p(s.d), p(s.e))?),
@@ -648,14 +643,21 @@ fn the_mitre_strip_oracle_agrees_with_a_polygon() {
     let mut kept = arc(s.a0, PI * 5.0 / 6.0);
     kept.extend([s.c, s.d, s.e]);
     let a0 = mitre_strip_area(&s);
-    assert!((polygon(&kept) - a0).abs() < 1e-6, "{} vs {a0}", polygon(&kept));
+    assert!(
+        (polygon(&kept) - a0).abs() < 1e-6,
+        "{} vs {a0}",
+        polygon(&kept)
+    );
     // the issue's derivation (its comment): the kept piece before the round, and after R4 and R5
     assert!((a0 * LENGTH - 4540.929).abs() < 1e-3, "{}", a0 * LENGTH);
     for &(r, volume) in &[(4.0, 4465.291), (5.0, 4422.723)] {
         let (removed, past) = mitre_strip_removed_area(&s, r);
         assert!(past > 0.0, "r {r}: the contact lies past B");
         let got = (a0 - removed) * LENGTH;
-        assert!((got - volume).abs() < 1e-3, "r {r}: {got}, expected {volume}");
+        assert!(
+            (got - volume).abs() < 1e-3,
+            "r {r}: {got}, expected {volume}"
+        );
     }
 }
 

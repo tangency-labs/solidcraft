@@ -28,7 +28,7 @@
 //! |------|----------|
 //! | [`tangent_rollover_supports`] | none (solidcore-native) |
 //! | `cylinder_rollover_supports`, `cylinder_section`, `CylinderSection`, `prismatic_profile`, `Profile`, `offset_meet`, `full_span_line` (private) | none (solidcore-native) |
-//! | `supports_past_unmet_strip`, `offset_lines_meet`, `nearest_far_edge`, `FarEdgeSection` (private) | none (solidcore-native) |
+//! | `supports_past_unmet_strip`, `offset_lines_meet`, `nearest_far_edge`, `FarEdgeSection`, `FarEdge` (private) | none (solidcore-native) |
 //! | [`rolled_edge_point`] | none (solidcore-native) |
 //! | `section_seeds`, `SectionSeed` (crate) | none (solidcore-native) |
 //! | `planar_section`, `PlanarSection` (crate) | none (solidcore-native) |
@@ -849,7 +849,11 @@ fn cylinder_rollover_supports(
         }
         // the face's nearest other edge along its profile, in the contact's sense, of those that
         // run the filleted edge's whole length
-        let Some((e, along, t)) = nearest_far_edge(k, target, &section, face, profile, contact)?
+        let Some(FarEdge {
+            edge: e,
+            along,
+            point: t,
+        }) = nearest_far_edge(k, target, &section, face, profile, contact)?
         else {
             continue;
         };
@@ -914,7 +918,7 @@ impl FarEdgeSection {
     }
 
     /// A margin, to first order, for the skew the section's lines are allowed (the edge, each
-    /// face's axis or plane direction, the far edge, each within DIR_TOL of the edge's
+    /// face's axis or plane direction, the far edge, each within `DIR_TOL` of the edge's
     /// direction), where the ball's centre is the meet of two offset profiles crossing at the
     /// angle of sine `sine`: over the edge's length each line moves at most `length DIR_TOL` in
     /// the section, the centre about twice that over `sine`, and a contact and the far edge by
@@ -932,8 +936,7 @@ impl FarEdgeSection {
 /// The nearest of `face`'s other edges that run the filleted edge's whole length (a straight edge
 /// parallel to it whose span covers it, [`full_span_line`]) and lie on the face's `profile`,
 /// along the profile from the filleted edge in the sense the point `towards` lies in
-/// ([`Profile::travel`]): the edge, how far along the profile it lies, and its point in the
-/// section. `None` where the face has no such edge.
+/// ([`Profile::travel`]) ([`FarEdge`]). `None` where the face has no such edge.
 ///
 /// # Errors
 ///
@@ -945,7 +948,7 @@ fn nearest_far_edge(
     face: FaceId,
     profile: Profile,
     towards: (f64, f64),
-) -> Result<Option<(EdgeId, f64, (f64, f64))>> {
+) -> Result<Option<FarEdge>> {
     let FarEdgeSection {
         filleted,
         d,
@@ -954,7 +957,7 @@ fn nearest_far_edge(
         tol,
         ..
     } = *section;
-    let mut nearest: Option<(EdgeId, f64, (f64, f64))> = None;
+    let mut nearest: Option<FarEdge> = None;
     for e in face_p4::edges(target, face, None, false, None)? {
         if e == filleted {
             continue;
@@ -969,11 +972,26 @@ fn nearest_far_edge(
         let Some(along) = profile.travel(towards, t, tol) else {
             continue;
         };
-        if along > tol && nearest.is_none_or(|(_, a, _)| along < a) {
-            nearest = Some((e, along, t));
+        if along > tol && nearest.is_none_or(|n| along < n.along) {
+            nearest = Some(FarEdge {
+                edge: e,
+                along,
+                point: t,
+            });
         }
     }
     Ok(nearest)
+}
+
+/// A face's far edge along its profile ([`nearest_far_edge`]).
+#[derive(Debug, Clone, Copy)]
+struct FarEdge {
+    /// The edge.
+    edge: EdgeId,
+    /// How far along the face's profile from the filleted edge it lies.
+    along: f64,
+    /// Its point in the section.
+    point: (f64, f64),
 }
 
 /// Where two offset profiles that are both lines meet (`n_i . q = h_i`), with the sine of the
@@ -1047,7 +1065,10 @@ fn supports_past_unmet_strip(
             continue;
         };
         let towards = section.to2(m + binormal);
-        let Some((e, _, t)) = nearest_far_edge(k, target, section, face, profile, towards)? else {
+        let Some(FarEdge {
+            edge: e, point: t, ..
+        }) = nearest_far_edge(k, target, section, face, profile, towards)?
+        else {
             continue;
         };
         let (tangent, opposite_normals) =
