@@ -5687,6 +5687,9 @@ impl Tail {
         if let Some(last) = results.last() {
             self.prev_fp = last.fingerprint;
         }
+        // A pin can reserve the counted name it made (`BodyN`): a walk starts from the design's
+        // reservations, so the tail takes them too, and no new body is given that name.
+        self.reserved.extend(doc.reserved_body_names.iter().cloned());
         self.rest = DesignRest::of(doc);
         true
     }
@@ -5741,17 +5744,20 @@ impl Tail {
 fn appended_alone(doc: &Document, n: usize) -> bool {
     let mut moves = false;
     for f in doc.features.iter().skip(n) {
-        let alone = match &f.kind {
-            FeatureKind::Box { operation, .. } | FeatureKind::Sphere { operation, .. } | FeatureKind::Torus { operation, .. } => {
-                *operation == crate::Operation::NewBody
-            }
-            FeatureKind::Cylinder { operation, references, .. } => *operation == crate::Operation::NewBody && references.is_empty(),
-            FeatureKind::Move { copy: false, rotate_about: None, carry, leave, .. } if carry.is_empty() && leave.is_empty() => {
-                moves = true;
-                true
-            }
-            _ => false,
-        };
+        // Names kept for its faces or edges tie a feature to the model, as `local_geometry` takes it.
+        let attached = !f.face_names.is_empty() || !f.edge_names.is_empty() || !f.edge_refs.is_empty();
+        let alone = !attached
+            && match &f.kind {
+                FeatureKind::Box { operation, .. } | FeatureKind::Sphere { operation, .. } | FeatureKind::Torus { operation, .. } => {
+                    *operation == crate::Operation::NewBody
+                }
+                FeatureKind::Cylinder { operation, references, .. } => *operation == crate::Operation::NewBody && references.is_empty(),
+                FeatureKind::Move { copy: false, rotate_about: None, carry, leave, .. } if carry.is_empty() && leave.is_empty() => {
+                    moves = true;
+                    true
+                }
+                _ => false,
+            };
         if !alone {
             return false;
         }

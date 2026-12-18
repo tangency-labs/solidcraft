@@ -19549,3 +19549,31 @@ fn a_design_with_text_parameters_resumes_only_while_every_value_and_text_stands(
     assert_eq!(model.last_walked, 5, "a feature added beside text parameters: the design is walked");
     assert_as_fresh(&model, &doc, "box added beside texts");
 }
+
+/// #27041: a name a pin reserves is not given to the next new body of a resumed evaluation.
+/// The design's reservations are where a walk starts its names from; when a pin adds one (the
+/// counted `BodyN` it made), the tail takes it too. Here the name the next box would get is
+/// reserved with the pin: the box must take another name, as a fresh evaluation gives it.
+#[test]
+fn a_name_reserved_with_a_pin_is_not_given_by_a_resumed_evaluation() {
+    let mut doc = boxes("reserved", 4, 5.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let b = serde_json::json!({"type": "box", "corner": [100.0, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+    let id = doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+    let mut ahead = Model::new();
+    ahead.evaluate(&doc);
+    let would_take = ahead.state().bodies.iter().find(|b| b.feature == id).unwrap().name.clone();
+    let added = doc.features.pop().unwrap();
+    let last = doc.features.last().unwrap().id;
+    let made = model.state().bodies.iter().find(|b| b.feature == last).unwrap().name.clone();
+    doc.feature_mut(last).unwrap().body_names = vec![made];
+    doc.reserved_body_names.insert(would_take.clone());
+    model.refingerprint_shared(&Arc::new(doc.clone()), 0);
+    doc.features.push(added);
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 1, "the box is added after the pinned design");
+    let took = model.state().bodies.iter().find(|b| b.feature == id).unwrap().name.clone();
+    assert_ne!(took, would_take, "the reserved name is not given again");
+    assert_as_fresh(&model, &doc, "box added after a reserved name");
+}
