@@ -34,9 +34,9 @@ impl JsonSchema for WeldId {
     }
 }
 
-/// What a weld symbol points at: `{edge}` a model edge of the view (a face seen edge-on shows as
-/// one), or `{face, end}` a curved face by its outline with the leader's end on paper from the
-/// view's centre. Dimensions are not accepted.
+/// What a weld symbol points at: `{edge: pick}` a model edge of the view (a face seen edge-on
+/// shows as one), or `{face: {face: pick, end: [x, y]}}` a curved face by its outline with the
+/// leader's end on paper from the view's centre. Dimensions are not accepted.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum WeldControlsParam {

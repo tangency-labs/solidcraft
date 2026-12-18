@@ -36,7 +36,7 @@ const WELD_CONTRACT: TypedContract<WeldParams> = TypedContract::new();
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(WELD_ADD, "Add Weld Symbol", crate::checked!("drawing.weld.add", weld_add))
         .icon("new").in_drawing().doc_only().contract(&WELD_ADD_CONTRACT).output(output_schema_for::<WeldResult>)
-        .params("view: id; controls: {edge} or {face, end} (no dimension); at: [x, y] the symbol's elbow, paper mm from the view's centre; weld: {arrow_side?, other_side?, all_round, field, tail?}; convention?: iso2553_2019_b | aws_a2_4_2020 | {iso2553_2019_a: {identification: above|below}} (default: iso2553_2019_a below); dry_run? → the weld annotation, its semantic text and status. One undo step."),
+        .params("view: id; controls: {edge: pick} or {face: {face: pick, end: [x, y]}} (no dimension); at: [x, y] the symbol's elbow, paper mm from the view's centre; weld: {arrow_side?, other_side?, all_round, field, tail?}; convention?: iso2553_2019_b | aws_a2_4_2020 | {iso2553_2019_a: {identification: above|below}} (default: iso2553_2019_a below); dry_run? → the weld annotation, its semantic text and status. One undo step."),
     CommandSpec::new(WELD_EDIT, "Edit Weld Symbol", crate::checked!("drawing.weld.edit", weld_edit))
         .icon("edit").in_drawing().doc_only().contract(&WELD_EDIT_CONTRACT).output(output_schema_for::<ChangeResult>)
         .params("weld: id; set: {controls?, at?, weld?, convention?}; dry_run? → what changed. Editing weld, convention or at succeeds even if the model reference is lost; changing controls requires a live reference. One undo step if changed."),
@@ -81,7 +81,14 @@ fn read_controls(s: &Session, record: &Drawing, view: u64, controls: &WeldContro
 }
 
 fn probe_draw(s: &Session, record: &Drawing, weld: &Weld, convention: Convention, cmd: &str) -> Result<()> {
-    draw_symbol(s, record, weld, convention, true).map(|_| ()).map_err(|(why, _)| bad(cmd, why))
+    match draw_symbol(s, record, weld, convention, true) {
+        Ok(_) => Ok(()),
+        // Still waiting on a font (the web fallback search can stay pending even with wait): not a
+        // refusal. Save the annotation; the sheet holds its group pending until the font arrives,
+        // as it does for any other text still being set.
+        Err((_, true)) => Ok(()),
+        Err((why, false)) => Err(bad(cmd, why)),
+    }
 }
 
 fn weld_add(s: &mut Session, p: &Value) -> Result<Value> {

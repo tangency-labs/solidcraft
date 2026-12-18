@@ -28,8 +28,9 @@ fn fixture() -> (Session, String, usize, usize) {
     );
     let state = s.model.state();
     let mesh = state.body("Box").unwrap().mesh();
-    let centre = Vec3::new(40.0, 0.0, 15.0);
-    let hole = mesh.edges.iter().position(|line| line.iter().all(|p| (p.dist(centre) - 6.0).abs() < 1e-6)).unwrap();
+    // The hole's front rim, picked exactly at the known point on it (centre + radius along X).
+    let hole = solidcraft_kernel::pick_edges(&state.body("Box").unwrap().body, &[solidcraft_kernel::EdgePick::Point(Vec3::new(46.0, 0.0, 15.0))])
+        .unwrap()[0];
     let top = mesh.edges.iter().position(|line| line.iter().all(|p| p.y.abs() < 1e-9 && (p.z - 30.0).abs() < 1e-9) && line.len() >= 2).unwrap();
     run(&mut s, "drawing.create", json!({}));
     let mut d = (**s.drawing("test").unwrap()).clone();
@@ -321,4 +322,69 @@ fn move_delete_cascade_and_svg_dxf_export() {
     let del_weld = run(&mut s, "selection.delete", json!({"items": [{"type": "drawing", "drawing": drawing_id, "object": id}]}));
     assert_eq!(del_weld["weld_annotations"], json!([id]));
     assert!(s.drawing("test").unwrap().weld_annotations.is_empty());
+}
+
+#[test]
+fn face_controls_take_the_nested_wire_form() {
+    let (mut s, view, _, _) = fixture();
+    // The flat {"face": pick, "end": ...} form the old docs showed is not the wire form.
+    refused(&mut s, WELD_ADD, json!({"view": view, "controls": {"face": [46, 20, 15], "end": [6, 0]}, "at": [10, 25], "weld": fillet(5.0)}));
+    let added = run(
+        &mut s,
+        WELD_ADD,
+        json!({"view": view, "controls": {"face": {"face": [46, 20, 15], "end": [6, 0]}}, "at": [10, 25], "weld": fillet(5.0)}),
+    );
+    assert_eq!(added["status"], "ok");
+    assert_eq!(added["record"]["controls"]["face"]["end"], json!([6.0, 0.0]));
+}
+
+#[test]
+fn rotating_the_view_turns_weld_offsets_with_it() {
+    let (mut s, view, _, _) = fixture();
+    let added = run(
+        &mut s,
+        WELD_ADD,
+        json!({"view": view, "controls": {"face": {"face": [46, 20, 15], "end": [6, 0]}}, "at": [10, 20], "weld": fillet(5.0)}),
+    );
+    let raw_id = ids::decode(added["weld"].as_str().unwrap()).unwrap();
+    run(&mut s, "drawing.view.edit", json!({"view": view, "set": {"rotation": 90}}));
+    let weld = s.drawing("test").unwrap().weld_annotation(raw_id).unwrap();
+    assert!((weld.at[0] + 20.0).abs() < 1e-9 && (weld.at[1] - 10.0).abs() < 1e-9, "at turned: {:?}", weld.at);
+    let Controls::Face { end, .. } = &weld.controls else { panic!("a face weld: {:?}", weld.controls) };
+    assert!(end[0].abs() < 1e-9 && (end[1] - 6.0).abs() < 1e-9, "the leader end turned: {end:?}");
+}
+
+#[test]
+fn welds_on_a_view_of_another_design_are_not_drawn_or_exported() {
+    let (mut s, view, top, _) = fixture();
+    let added = run(&mut s, WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}));
+    let raw_id = ids::decode(added["weld"].as_str().unwrap()).unwrap();
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let drawing = s.drawing("test").unwrap().clone();
+    crate::drawing_scene::settle(&mut s, &drawing);
+    assert!(crate::drawing_scene::extract(&mut s, sheet).unwrap().scene.groups.iter().any(|g| g.object == raw_id));
+
+    // The view now names another design's file: neither the sheet built from it nor the cached
+    // scene may draw the weld from the host's geometry.
+    let folder = crate::tests::Folder::new("weld-another-design");
+    let path = folder.path("foreign.sc");
+    let mut foreign = Session::default();
+    run(&mut foreign, "solid.box", json!({"length": 24, "width": 12, "height": 8, "body_name": "Foreign"}));
+    run(&mut foreign, "file.save", json!({"path": path}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": path}));
+    assert!(reopened.model.state().body("Foreign").is_some());
+    let mut drawing = (**s.drawing("test").unwrap()).clone();
+    drawing.sources[0].path = Some(path);
+    drawing.validate().unwrap();
+    s.doc_mut().put_drawing(Arc::new(drawing));
+    let drawing = s.drawing("test").unwrap().clone();
+    let once = crate::drawing_scene::build(&s, &drawing, sheet).unwrap();
+    let shown = crate::drawing_scene::extract(&mut s, sheet).unwrap();
+    for scene in [&once.scene, shown.scene.as_ref()] {
+        assert!(!scene.groups.iter().any(|g| g.object == raw_id), "a foreign view's weld must not be drawn");
+    }
+    for failures in [&once.annotation_failures, &shown.annotation_failures] {
+        assert!(failures.iter().any(|f| f.object == raw_id && f.reason.contains("another design")), "{failures:?}");
+    }
 }

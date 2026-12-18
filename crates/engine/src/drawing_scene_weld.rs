@@ -121,6 +121,9 @@ fn draw(s: &Session, drawing: &Drawing, annotation: &WeldAnnotation, &(frame, at
         fonts: Vec::new(),
         pending,
     };
+    if crate::drawing_view::centre_on_another_design(drawing, annotation.view) {
+        return failed("weld annotations on a view of another design are not supported yet".to_owned(), false);
+    }
     let (drawn, measured) = match draw_symbol(s, drawing, &annotation.weld, annotation.convention, wait) {
         Ok(ok) => ok,
         Err((why, pending)) => return failed(why, pending),
