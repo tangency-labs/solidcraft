@@ -38,6 +38,13 @@
 //! a correct coincidence, and their walls along the axis are surfaces of extrusion
 //! (`swept_volume`'s box and bar screwed through a rod).
 //!
+//! A wall whose section with a coaxial cylinder is the closed form
+//! (`surface::procedural_sweep::cylinder_section`: straight or curved profiles crossing the
+//! radius, a profile end on it) passes: the walls meet the cylinder along the exact helices, and
+//! the joined fine tooth is cut right at every length. The rule stays the backstop for every
+//! other pair, whose section the general intersection traced (a touch inside the profile, a
+//! grazing crossing, a radial law, an axis off the cylinder's).
+//!
 //! What is not known: why the steps of the sector read the long joined wall as coincident
 //! where they read its half-turn pieces apart. The rule refuses the case measured wrong; it
 //! does not make it right.
@@ -70,6 +77,7 @@ pub fn refuse_coincident_screw_wall(
     pf: FaceId,
     other: &Brep,
     of: FaceId,
+    approx_tol_3d: f64,
 ) -> Result<()> {
     for (b, f, partner_b, partner) in [(primary, pf, other, of), (other, of, primary, pf)] {
         let Some(sweep) = face::surface(b, f)?.and_then(|s| s.kept_sweep()) else {
@@ -103,6 +111,21 @@ pub fn refuse_coincident_screw_wall(
             wall,
             partner_surface,
             b.tolerance().max(partner_b.tolerance()),
+        )? {
+            continue;
+        }
+        // a wall whose section with the partner's cylinder is the closed form
+        // (`surface::procedural_sweep::cylinder_section`) meets it along the exact helices the
+        // merge reads right: only a section the general intersection traced is refused. The
+        // section is asked as the face intersection asked it: over the two faces' UV domains, at
+        // the tolerance the face pairs were intersected at (`approx_tol3d` of the intersector's)
+        if crate::surface::procedural_sweep::cylinder_section::takes_closed_form(
+            k,
+            wall,
+            &face::uv_domain(b, f)?,
+            partner_surface,
+            &face::uv_domain(partner_b, partner)?,
+            crate::geom::tol::approx_tol3d(k, approx_tol_3d),
         )? {
             continue;
         }
