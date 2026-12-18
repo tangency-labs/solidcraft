@@ -97,8 +97,8 @@ pub const TABLE: &[(&str, Class)] = &[
     // dependencies), what a kernel links to put its HeldKernel behind it, and the host side that
     // loads one and offers it to the router like a compiled-in kernel
     ("kernel-abi", Class::Standalone),
-    ("kernel-abi-export", Class::Layer(0)),
-    ("kernel-dylib", Class::Layer(1)),
+    ("kernel-abi-export", Class::Layer(1)),
+    ("kernel-dylib", Class::Layer(2)),
     ("render", Class::Layer(1)),
     // multibody dynamics (rigid bodies, joints, forces, time integration; geom only)
     ("dynamics", Class::Layer(1)),
