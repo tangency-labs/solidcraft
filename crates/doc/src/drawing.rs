@@ -1612,12 +1612,8 @@ impl Drawing {
                 }
                 K::Length { edge, .. } | K::Radial { edge, .. } => name(&mut edge.body, old, new),
                 K::Angle { a, b, .. } => {
-                    for line in [a, b] {
-                        match line {
-                            dimension::AngleLine::Edge(e) => name(&mut e.body, old, new),
-                            dimension::AngleLine::Outline(o) => name(&mut o.outline.face.body, old, new),
-                        }
-                    }
+                    name(a.body_mut(), old, new);
+                    name(b.body_mut(), old, new);
                 }
                 K::Chain { points, .. } => {
                     for p in points {

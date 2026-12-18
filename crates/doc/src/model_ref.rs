@@ -149,43 +149,87 @@ pub struct OutlineRef {
     pub outline: ModelOutline,
 }
 
-/// One of the two lines an angle is between: a straight edge (or a round edge seen edge-on), saved
-/// bare as an angle's edges always were, or an outline line.
+/// Saved wrapper for an angle's axis line: `{"axis": face}`, as [`ModelLine::Axis`] is saved. An
+/// angle doesn't take a whole [`ModelLine`], whose `{"edge": …}` would be a second saved form of
+/// the edge an angle saves bare.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AxisLine {
+    /// A cylinder or cone face whose axis the line is.
+    pub axis: ModelFace,
+}
+
+/// One line of an angle dimension (#33251): an edge, saved as angles have always saved theirs, the
+/// axis of a cylinder or cone face ([`AxisLine`]), or an outline line of one ([`OutlineRef`]).
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
-pub enum AngleLine {
+pub enum AngleArm {
+    /// A straight edge (or a round edge seen edge-on).
     Edge(ModelEdge),
+    /// The axis of a cylinder or cone face.
+    Axis(AxisLine),
+    /// An outline (silhouette) line of a cylinder or cone face.
     Outline(OutlineRef),
 }
 
-impl<'de> Deserialize<'de> for AngleLine {
+impl<'de> Deserialize<'de> for AngleArm {
     fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
         let v = serde_json::Value::deserialize(d)?;
         if v.get("outline").is_some() {
-            return OutlineRef::deserialize(v).map(AngleLine::Outline).map_err(D::Error::custom);
+            return OutlineRef::deserialize(v).map(AngleArm::Outline).map_err(D::Error::custom);
         }
-        ModelEdge::deserialize(v).map(AngleLine::Edge).map_err(D::Error::custom)
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Saved {
+            Edge(ModelEdge),
+            Axis(AxisLine),
+        }
+        Saved::deserialize(v)
+            .map(|saved| match saved {
+                Saved::Edge(edge) => AngleArm::Edge(edge),
+                Saved::Axis(line) => AngleArm::Axis(line),
+            })
+            .map_err(D::Error::custom)
     }
 }
 
-impl From<ModelEdge> for AngleLine {
-    fn from(edge: ModelEdge) -> AngleLine {
-        AngleLine::Edge(edge)
+impl AngleArm {
+    /// The axis of the cylinder or cone `face` lies on.
+    pub fn axis(face: ModelFace) -> AngleArm {
+        AngleArm::Axis(AxisLine { axis: face })
     }
-}
 
-impl AngleLine {
-    /// The underlying edge or face reference.
+    /// The edge or face it names.
     pub fn reference(&self) -> Reference<'_> {
         match self {
-            AngleLine::Edge(edge) => Reference::Edge(edge),
-            AngleLine::Outline(line) => Reference::Face(&line.outline.face),
+            AngleArm::Edge(edge) => Reference::Edge(edge),
+            AngleArm::Axis(line) => Reference::Face(&line.axis),
+            AngleArm::Outline(line) => Reference::Face(&line.outline.face),
         }
     }
 
-    /// Its body's name, as its definition names it.
-    pub fn body(&self) -> &str {
-        self.reference().body()
+    /// Its body's name, for a rename of the body.
+    pub fn body_mut(&mut self) -> &mut String {
+        match self {
+            AngleArm::Edge(edge) => &mut edge.body,
+            AngleArm::Axis(line) => &mut line.axis.body,
+            AngleArm::Outline(line) => &mut line.outline.face.body,
+        }
+    }
+}
+
+impl From<ModelEdge> for AngleArm {
+    fn from(edge: ModelEdge) -> AngleArm {
+        AngleArm::Edge(edge)
+    }
+}
+
+impl From<ModelLine> for AngleArm {
+    fn from(line: ModelLine) -> AngleArm {
+        match line {
+            ModelLine::Edge(edge) => AngleArm::Edge(edge),
+            ModelLine::Axis(face) => AngleArm::axis(face),
+        }
     }
 }
 

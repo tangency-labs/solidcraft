@@ -9,9 +9,10 @@
 //!   (a hole's), horizontal, vertical or aligned as the view shows them, or along a direction on
 //!   the view.
 //! - **Length**: a straight edge's ends ([`ModelEdge`]).
-//! - **Angle**: between two straight edges, the smaller angle between their lines, or on its other
-//!   side π minus it, whichever way the kernel runs the edges. Either line may be an outline line
-//!   of a cylinder or a cone ([`ModelOutline`]); no other dimension takes one.
+//! - **Angle**: between two lines, each a straight edge, the axis of a cylinder or cone face
+//!   ([`AngleArm`], #33251) or an outline line of a cylinder or a cone ([`ModelOutline`]), the
+//!   smaller angle between them, or on its other side π minus it, whichever way the kernel runs
+//!   the edges or the axes. No other dimension takes an outline line.
 //! - **Radial** (W20a): a circle's or an arc's radius, or its diameter, on a view that sees it face
 //!   on, read exactly from the body. An edge held as a spline that keeps to the circle its ends and
 //!   end directions give, such as a variable fillet's end (#26625), reads that circle's: the
@@ -106,8 +107,8 @@ use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_s
 
 use crate::appearance::{face_index_at, pick_tolerance};
 pub use crate::model_ref::{
-    AngleLine, BodyPoint, Candidate, CrossingPoint, EdgeCrossing, EdgeEnd, IntersectionPoint, LineIntersection, ModelEdge, ModelFace, ModelLine,
-    ModelOutline, ModelPoint, OutlineRef, Reference, Status,
+    AngleArm, AxisLine, BodyPoint, Candidate, CrossingPoint, EdgeCrossing, EdgeEnd, IntersectionPoint, LineIntersection, ModelEdge, ModelFace,
+    ModelLine, ModelOutline, ModelPoint, OutlineRef, Reference, Status,
 };
 use crate::name_lookup::{BodyEdges, EdgeMatch, face_has_name, faces_with_stem};
 use crate::naming::{face_name_exact, face_names};
@@ -386,11 +387,11 @@ pub enum DimensionKind {
     /// A straight edge's length: the distance between its ends. A round edge the view sees
     /// edge-on is drawn as a line, and its length is that line's.
     Length { edge: ModelEdge, direction: LinearDirection, reading: Reading },
-    /// The angle between two lines (straight edges, round edges the view sees edge-on, or outline lines):
-    /// the smaller one, or with `other_side` π minus it.
+    /// The angle between two lines (straight edges, round edges the view sees edge-on, the axes
+    /// of cylinder or cone faces, or outline lines): the smaller one, or with `other_side` π minus it.
     Angle {
-        a: AngleLine,
-        b: AngleLine,
+        a: AngleArm,
+        b: AngleArm,
         reading: Reading,
         #[serde(default, skip_serializing_if = "is_false")]
         other_side: bool,
@@ -479,7 +480,7 @@ impl DimensionKind {
         self.references().into_iter().map(Reference::path).collect()
     }
 
-    /// Whether it reads an angle, as its label says: between two edges, or a cone's.
+    /// Whether it reads an angle, as its label says: between two lines, or a cone's.
     pub fn is_angle(&self) -> bool {
         label_of(self) == Some(LabelKind::Angle)
     }
@@ -561,8 +562,8 @@ impl Drawing {
                 check_direction(*direction, *reading)?;
             }
             DimensionKind::Angle { a, b, .. } => {
-                check_angle_line(a)?;
-                check_angle_line(b)?;
+                check_arm(a)?;
+                check_arm(b)?;
             }
             DimensionKind::Radial { edge, .. } => check_edge(edge)?,
             DimensionKind::Chain { points, direction } => {
@@ -723,17 +724,18 @@ fn check_outline(outline: &ModelOutline) -> Result<()> {
     Ok(())
 }
 
-fn check_angle_line(line: &AngleLine) -> Result<()> {
-    match line {
-        AngleLine::Edge(edge) => check_edge(edge),
-        AngleLine::Outline(line) => check_outline(&line.outline),
-    }
-}
-
 fn check_line(line: &ModelLine) -> Result<()> {
     match line {
         ModelLine::Edge(edge) => check_edge(edge),
         ModelLine::Axis(face) => check_face(face),
+    }
+}
+
+fn check_arm(arm: &AngleArm) -> Result<()> {
+    match arm {
+        AngleArm::Edge(edge) => check_edge(edge),
+        AngleArm::Axis(line) => check_face(&line.axis),
+        AngleArm::Outline(line) => check_outline(&line.outline),
     }
 }
 
@@ -2284,8 +2286,8 @@ impl<'a> Lookup<'a> {
                 Ok(Found::new(measured, vec![a, b], found.exact))
             }
             DimensionKind::Angle { a, b, reading, other_side } => {
-                let (a, exact_a) = self.angle_line(a, basis)?;
-                let (b, exact_b) = self.angle_line(b, basis)?;
+                let (a, exact_a) = self.arm(a, basis)?;
+                let (b, exact_b) = self.arm(b, basis)?;
                 let between = measure::angle(basis, (a[0], a[1]), AngleFrom::Edge(b[0], b[1]), *reading).map_err(unmeasurable)?;
                 let value = between_lines(between.value, *other_side);
                 let points = vec![a[0], a[1], b[0], b[1]];
@@ -2562,6 +2564,50 @@ impl<'a> Lookup<'a> {
         }
     }
 
+    /// The axis of the cylinder or cone `face` lies on, in the design's frame, exactly: a point on
+    /// it and its unit direction, with every face of the body on that surface.
+    fn axis(&mut self, face: &ModelFace) -> std::result::Result<(OnSurface, Vec3, Vec3), Status> {
+        let (on, (local_origin, local_axis)) = self.on_surface(face, "cylinder or cone", |c| match c {
+            Curved::Cylinder(c) => Some((c.origin, c.axis)),
+            Curved::Cone(c) => Some((c.apex, c.axis)),
+            Curved::Sphere(_) | Curved::Torus(_) => None,
+        })?;
+        let origin = apply_point(&on.frame, local_origin);
+        let dir = solidcraft_kernel::affine::directed_unit(apply_vector(&on.frame, local_axis).into())
+            .map(Vec3::from)
+            .ok_or_else(|| Status::lost("its occurrence flattens it"))?;
+        Ok((on, origin, dir))
+    }
+
+    /// An angle's line `arm` from end to end, in the design's frame: an edge's as [`Lookup::line`]
+    /// reads it, an outline line's ([`Lookup::outline_ends`]), or a cylinder's or cone's axis ([`Lookup::axis`]). An axis the view through `basis`
+    /// sees end-on draws no line there, so it is refused. The angle reads the axis's exact
+    /// direction; its ends only place the dimension on paper. They are the extremes along the axis
+    /// of the exact trim curves of the body's faces on the surface, as a cylinder's axial span is
+    /// read ([`OnCylinder::axial_span`]).
+    fn arm(&mut self, arm: &AngleArm, basis: &Plane) -> std::result::Result<([Vec3; 2], bool), Status> {
+        let face = match arm {
+            AngleArm::Edge(edge) => return self.line(edge, basis),
+            AngleArm::Axis(line) => &line.axis,
+            AngleArm::Outline(line) => return self.outline_ends(&line.outline, basis),
+        };
+        let (on, origin, axis) = self.axis(face)?;
+        // Within EDGE_ON (a sine) of the view's normal: 1 - |cos| is then at most EDGE_ON² / 2.
+        let cosine = solidcraft_kernel::direction_cosine(axis.into(), basis.normal().into());
+        if cosine.is_none_or(|c| 1.0 - c.abs() <= EDGE_ON * EDGE_ON / 2.0) {
+            return Err(Status::Unmeasurable(format!("the view looks along face `{}`'s axis: it draws no line there", face.name)));
+        }
+        let state = Arc::clone(&self.state);
+        let b = state.bodies.get(on.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+        let along = |p: Vec3| solidcraft_kernel::affine::distance_along(origin.into(), axis.into(), apply_point(&on.frame, p).into());
+        let local = mat_inverse(&on.frame).ok_or_else(|| Status::lost("its occurrence flattens it"))?;
+        let ends = b.body.face_boundary_ends(&on.faces, apply_vector(&local, axis)).map_err(|e| Status::Unmeasurable(e.to_string()))?;
+        let span = ends.map(|ends| ends.map(along)).map(|[p, q]| (p.min(q), p.max(q)));
+        // Faces with no boundary curves still have an axis: a unit of it from its point stands in.
+        let (low, high) = span.filter(|(low, high)| high > low).unwrap_or((0.0, 1.0));
+        Ok(([origin + axis * low, origin + axis * high], on.exact))
+    }
+
     /// The line the view through `basis` draws for the round edge `found` (or the pieces of a
     /// split one that lie on one circle) when it sees the circle edge-on: its two endpoints along
     /// that line in the view's plane, in the design's frame. They are read from the circle the
@@ -2685,13 +2731,7 @@ impl<'a> Lookup<'a> {
     fn model_line(&mut self, line: &ModelLine, basis: Option<&Plane>) -> std::result::Result<(Line3, f64, bool), Status> {
         match line {
             ModelLine::Axis(face) => {
-                let (on, (local_origin, local_axis)) = self.on_surface(face, "cylinder or cone", |c| match c {
-                    Curved::Cylinder(c) => Some((c.origin, c.axis)),
-                    Curved::Cone(c) => Some((c.apex, c.axis)),
-                    Curved::Sphere(_) | Curved::Torus(_) => None,
-                })?;
-                let origin = apply_point(&on.frame, local_origin);
-                let dir = apply_vector(&on.frame, local_axis);
+                let (on, origin, dir) = self.axis(face)?;
                 Ok((Line3 { origin, dir }, on.tol, on.exact))
             }
             ModelLine::Edge(edge) => {
@@ -3088,14 +3128,6 @@ impl<'a> Lookup<'a> {
         }
         let i = Self::nearest_outline(&sides, outline.toward)?;
         Ok((self.outline_line(&sides, i, &outline.face)?, sides.exact))
-    }
-
-    /// One line of an angle: an edge's, or an outline's.
-    fn angle_line(&mut self, line: &AngleLine, basis: &Plane) -> std::result::Result<([Vec3; 2], bool), Status> {
-        match line {
-            AngleLine::Edge(edge) => self.line(edge, basis),
-            AngleLine::Outline(line) => self.outline_ends(&line.outline, basis),
-        }
     }
 
     /// The distance between silhouettes `a` and `b` on the view through `basis`, each on its

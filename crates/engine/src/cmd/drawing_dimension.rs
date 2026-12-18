@@ -12,8 +12,8 @@ use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::dimension::{
-    AngleLine, Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, LinePick, ModelEdge, ModelFace,
-    ModelOutline, ModelPoint, OutlineRef, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length,
+    AngleArm, Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, LinePick, ModelEdge, ModelFace,
+    ModelPoint, OutlineRef, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length,
     check_set_targets,
 };
 use solidcraft_doc::drawing::flat_ref::{FlatFeatures, FlatKind, FlatRef};
@@ -36,7 +36,7 @@ use crate::drawing_scene::{NO_PLACE, moved};
 use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_dimension::{
-    AddParams, AngleLineParam, ArrowResult, BendParam, CandidateResult, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet, EdgeParam,
+    AddParams, ArmParam, ArrowResult, BendParam, CandidateResult, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet, EdgeParam,
     EditParams, EditResult, FaceParam, FlatPlaceParam, InspectParams, KindParam, MemberResult, OutlineParam, OverallAxis, PickParam, RepairParams,
     SilhouetteParam, SlotParam, ToleranceParam,
 };
@@ -69,8 +69,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DimensionResult>)
         .params(
             "view: a saved view's id; kind: {linear: {a, b: corners, direction?: aligned (default), horizontal, vertical or {along: [x, y]}, \
-             reading?: projected (default) or true}}, {length: {edge, direction?, reading?}}, {angle: {a, b: straight edges or outline lines (a cylinder's or a cone's, as {outline: {face, side|toward}}), reading?, \
-             other_side?}}, {radial: {edge: a circle or an arc the view sees face on, diameter?: by default for a whole circle or \
+             reading?: projected (default) or true}}, {length: {edge, direction?, reading?}}, {angle: {a, b: lines, each an edge \
+             (straight, or round and seen edge-on; also as {edge: an edge}) or {axis: a cylinder or cone face} for its axis, or {outline: {face, side|toward}} for an outline line of a cylinder or a cone; reading?, other_side?}}, \
+             {radial: {edge: a circle or an arc the view sees face on, diameter?: by default for a whole circle or \
              half a turn or more}}, {cylinder: {face: a face of a whole cylinder the view doesn't see end-on, read as Ø between its \
              silhouettes}}, {sphere: {face: a face of a sphere, read as SØ when the body's faces on it are the whole sphere, else as SR \
              on the arc of its outline in the view that is on them}}, {cone: {face: a face of a cone whose two silhouettes in the view \
@@ -117,9 +118,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DimensionResult>)
         .params(
             "dimension: its id, one that reads lost or ambiguous; slot: which of its references, a or b (a linear dimension's corners, \
-             an angle's edges, the faces of silhouettes or of faces), edge (a length's or a radial one's), face (a cylinder's, a sphere's or a cone's), origin (a \
+             an angle's lines, the faces of silhouettes or of faces), edge (a length's or a radial one's), face (a cylinder's, a sphere's or a cone's), origin (a \
              set's) or a chain's point or a set's target by its number from 0, one that no longer finds the one thing it names; pick: what that reference names \
-             now, {edge}, {corner} or {face}, each as add takes it but without path (it keeps its own); a candidate inspect lists \
+             now, {edge}, {corner} or {face} (an angle's axis takes a face of its cylinder or cone, its edge an edge), each as add takes it but without path \
+             (it keeps its own); a candidate inspect lists \
              of the slot's kind passes back as it stands → what drawing.dimension.inspect answers for it. Saved by name; its id, \
              view, place and settings stay, and one the view can't measure is refused. One undo step; no model is evaluated.",
         ),
@@ -197,9 +199,10 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         let from = sessions.of_view(&record, view);
         from.doc.outline_of_face(&from.model, named, &o.facing, &basis).map_err(|why| bad(ADD, why.to_string()))
     };
-    let line = |l: &AngleLineParam| match l {
-        AngleLineParam::Edge(e) => edge(e).map(AngleLine::Edge),
-        AngleLineParam::Outline(o) => outline(o).map(|outline| AngleLine::Outline(OutlineRef { outline })),
+    let arm = |a: &ArmParam| match a {
+        ArmParam::Edge(e) => edge(e).map(AngleArm::Edge),
+        ArmParam::Line(line) => doc.line_reference(model, line).map(AngleArm::from).map_err(|why| bad(ADD, why.to_string())),
+        ArmParam::Outline(o) => outline(o).map(|outline| AngleArm::Outline(OutlineRef { outline })),
     };
     let choose_diameter = matches!(request.kind, KindParam::Radial { diameter: None, .. });
     // The flat a flat pattern dimension names its places on: its view's body's, read only for one.
@@ -218,7 +221,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
             reading: reading.unwrap_or(Reading::Projected),
         },
         KindParam::Angle { a, b, reading, other_side } => {
-            DimensionKind::Angle { a: line(&a)?, b: line(&b)?, reading: reading.unwrap_or(Reading::Projected), other_side }
+            DimensionKind::Angle { a: arm(&a)?, b: arm(&b)?, reading: reading.unwrap_or(Reading::Projected), other_side }
         }
         KindParam::Radial { edge: e, diameter } => DimensionKind::Radial { edge: edge(&e)?, diameter: diameter.unwrap_or(false) },
         KindParam::Cylinder { face: f } => DimensionKind::Cylinder { face: face(&f)? },
@@ -593,8 +596,8 @@ pub(super) enum Slot<'a> {
     Edge(&'a mut ModelEdge),
     Point(&'a mut ModelPoint),
     Face(&'a mut ModelFace),
-    /// An outline line: its face is repaired, the way it faces is kept.
-    Outline(&'a mut ModelOutline),
+    /// An angle's line: an edge, or a cylinder's or cone's axis by its face.
+    Arm(&'a mut AngleArm),
 }
 
 impl Slot<'_> {
@@ -608,7 +611,7 @@ impl Slot<'_> {
             Slot::Edge(edge) => doc.finds_one(model, Reference::Edge(edge)),
             Slot::Point(point) => doc.finds_one_point_on(model, point, drawn.map(|d| &d.view)),
             Slot::Face(face) => doc.finds_one(model, Reference::Face(face)),
-            Slot::Outline(outline) => doc.finds_one(model, Reference::Face(&outline.face)),
+            Slot::Arm(arm) => doc.finds_one(model, arm.reference()),
         };
         if finds_one {
             return Err(bad(cmd, "this reference still finds what it names: only a lost or ambiguous one is repaired"));
@@ -648,13 +651,27 @@ impl Slot<'_> {
                 }
             }
             (Slot::Face(face), PickParam::Face(p)) => *face = doc.face_reference(model, p, &face.path).map_err(named)?,
-            (Slot::Outline(outline), PickParam::Face(p)) => {
+            // An axis is named by its face, and stays an axis; an edge stays an edge.
+            (Slot::Arm(arm), PickParam::Edge(p)) if matches!(arm, AngleArm::Edge(_)) => {
+                let path = arm.reference().path().to_vec();
+                *arm = AngleArm::Edge(doc.edge_reference(model, p, &path).map_err(named)?);
+            }
+            (Slot::Arm(arm), PickParam::Face(p)) if matches!(arm, AngleArm::Axis(_)) => {
+                let line = LinePick::Axis { pick: p.clone(), path: arm.reference().path().to_vec() };
+                *arm = doc.line_reference(model, &line).map(AngleArm::from).map_err(named)?;
+            }
+            (Slot::Arm(AngleArm::Edge(_)), _) => return Err(bad(cmd, "this reference is an edge: give {edge: …}")),
+            (Slot::Arm(AngleArm::Axis(_)), _) => return Err(bad(cmd, "this reference is an axis: give {face: …}, a face of the cylinder or cone")),
+            (Slot::Arm(AngleArm::Outline(line)), PickParam::Face(p)) => {
                 // The way it faces is kept; the axis is the new face's, which is what later reads compare.
+                let outline = &mut line.outline;
                 let face = doc.face_reference(model, p, &outline.face.path).map_err(named)?;
                 outline.axis = doc.outline_axis(model, &face).map_err(named)?;
                 outline.face = face;
             }
-            (Slot::Outline(_), _) => return Err(bad(cmd, "this reference is an outline line: give {face: …} of a cylinder or a cone")),
+            (Slot::Arm(AngleArm::Outline(_)), _) => {
+                return Err(bad(cmd, "this reference is an outline line: give {face: …} of a cylinder or a cone"));
+            }
             (Slot::Edge(_), _) => return Err(bad(cmd, "this reference is an edge: give {edge: …}")),
             (Slot::Point(_), _) => return Err(bad(cmd, "this reference is a corner: give {corner: …}")),
             (Slot::Face(_), _) => return Err(bad(cmd, "this reference is a face: give {face: …}")),
@@ -682,7 +699,7 @@ pub(super) fn repair_reference(s: &mut Session, cmd: &str, now: Status, put: imp
 }
 
 /// The reference of `kind` that `slot` names: a linear dimension's corners `a` and `b`, a length's
-/// or a radial one's `edge`, an angle's edges `a` and `b`, a chain's points by number, a set's `origin`
+/// or a radial one's `edge`, an angle's lines `a` and `b`, a chain's points by number, a set's `origin`
 /// and its targets by number, a cylinder's,
 /// a sphere's or a cone's `face`, and the faces `a` and `b` of silhouettes (each keeps its side) or of faces.
 fn slot(kind: &mut DimensionKind, slot: SlotParam) -> Result<Slot<'_>> {
@@ -690,10 +707,7 @@ fn slot(kind: &mut DimensionKind, slot: SlotParam) -> Result<Slot<'_>> {
     let found = match kind {
         DimensionKind::Linear { a, b, .. } => a_or_b(slot, a, b).map(Slot::Point),
         DimensionKind::Length { edge, .. } | DimensionKind::Radial { edge, .. } => (slot == SlotParam::Edge).then_some(Slot::Edge(edge)),
-        DimensionKind::Angle { a, b, .. } => a_or_b(slot, a, b).map(|line| match line {
-            AngleLine::Edge(edge) => Slot::Edge(edge),
-            AngleLine::Outline(line) => Slot::Outline(&mut line.outline),
-        }),
+        DimensionKind::Angle { a, b, .. } => a_or_b(slot, a, b).map(Slot::Arm),
         DimensionKind::Chain { points, .. } => match slot {
             SlotParam::Point(k) => points.get_mut(k).map(Slot::Point),
             _ => None,
@@ -728,7 +742,7 @@ fn slots(kind: &DimensionKind) -> String {
     match kind {
         DimensionKind::Linear { .. } => "`a` and `b`, its corners".into(),
         DimensionKind::Length { .. } | DimensionKind::Radial { .. } => "`edge`".into(),
-        DimensionKind::Angle { .. } => "`a` and `b`, its edges (or outline lines)".into(),
+        DimensionKind::Angle { .. } => "`a` and `b`, its lines".into(),
         DimensionKind::Chain { points, .. } => format!("its points, 0 to {}", points.len().saturating_sub(1)),
         DimensionKind::Baseline { targets, .. } | DimensionKind::Ordinate { targets, .. } => {
             format!("`origin`, and its targets, 0 to {}", targets.len().saturating_sub(1))
@@ -1047,7 +1061,7 @@ fn change(
         }
         DimensionKind::Angle { reading, other_side, .. } => {
             if set.direction.is_some() {
-                return Err(bad(EDIT, "an angle has no `direction`: it measures between its edges' lines"));
+                return Err(bad(EDIT, "an angle has no `direction`: it measures between its lines"));
             }
             *reading = set.reading.unwrap_or(*reading);
             *other_side = set.other_side.unwrap_or(*other_side);

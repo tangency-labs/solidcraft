@@ -2632,6 +2632,25 @@ fn a_part_pasted_from_another_design_keeps_its_images_offset() {
     near(image_centre(&target, &copy).z, original.z);
 }
 
+/// Pasting a component into another design refuses a feature whose `body_features` references
+/// a feature outside the copied component tree, instead of silently copying a broken feature id.
+#[test]
+fn paste_from_design_rejects_external_body_feature_reference() {
+    let mut s = Session::default();
+    let root_box = run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "RootBox"}))["feature"].as_u64().unwrap();
+    let part = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let occurrence = part["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "PartBox"}));
+    run(&mut s, "solid.move", json!({"body_features": [root_box], "translate": [0, 0, 15], "copy": true}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let mut target = Session {
+        foreign_copy: Some(std::sync::Arc::new(crate::ForeignCopy::of(&s, Vec::new(), vec![vec![occurrence]]).unwrap())),
+        ..Session::default()
+    };
+    let err = target.execute("component.paste_from_design", &json!({})).unwrap_err().to_string();
+    assert!(err.contains("feature reference"), "expected external feature reference refusal, got: {err}");
+}
+
 /// Copying a component occurrence whose frozen body has a stale named face appearance drops that
 /// stale face appearance and keeps the remaining valid face appearance instead of refusing.
 #[test]
