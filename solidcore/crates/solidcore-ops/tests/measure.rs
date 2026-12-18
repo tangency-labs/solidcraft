@@ -2436,3 +2436,125 @@ fn closest_points_of_a_large_circle_and_a_large_sheet_are_the_closest() {
         }
     }
 }
+
+/// `Body::face_point_clear_of_edges` on a slab 40 by 30 by 0.5: the face's point nearest the
+/// pick when that is clear of its edges; a pick past the top face's edge comes back square
+/// across from it, `reach` in from that edge; one past a corner comes back at the clear region's
+/// corner, also when the pick is already partly in from one of its edges; on the narrow end face
+/// (0.5 across) the margin is half the room its middle has, a quarter of the thickness. Each
+/// answer to a double's precision, as the straight edges allow (the clearance runs straight
+/// along each stretch). Bad input is refused.
+#[test]
+fn a_face_point_clear_of_edges_keeps_the_margin_from_the_exact_edges() {
+    all_fixes();
+    let b = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 0.5]).unwrap();
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+    let order = b.own_order();
+    let face_at = |p: [f64; 3]| {
+        (0..6)
+            .find(|&f| b.point_on_face(&order, f, p, 1e-9).unwrap().is_some())
+            .unwrap()
+    };
+    let top = face_at([20.0, 15.0, 0.5]);
+    let end = face_at([40.0, 15.0, 0.25]);
+    let reach = 1.0;
+    let clear = |f: usize, near: [f64; 3]| {
+        b.face_point_clear_of_edges(&order, f, near, reach)
+            .unwrap()
+            .unwrap()
+    };
+
+    // Clear already: the point itself.
+    let q = clear(top, [20.0, 15.0, 0.5]);
+    assert!(
+        q.iter()
+            .zip([20.0, 15.0, 0.5])
+            .all(|(a, b)| (a - b).abs() < 1e-9),
+        "{q:?}"
+    );
+    // Above the face, clear of its edges: dropped straight onto it.
+    let q = clear(top, [12.0, 7.0, 9.0]);
+    assert!(
+        q.iter()
+            .zip([12.0, 7.0, 0.5])
+            .all(|(a, b)| (a - b).abs() < 1e-9),
+        "{q:?}"
+    );
+
+    let at = |q: [f64; 3], want: [f64; 3]| {
+        assert!(
+            q.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9),
+            "{q:?}, want {want:?}"
+        );
+    };
+
+    // 5 past the edge x = 40: back to x = 40 - reach, square across from the pick.
+    at(clear(top, [45.0, 15.0, 0.5]), [40.0 - reach, 15.0, 0.5]);
+    // Past the corner (40, 30): the corner of the clear region (39, 29).
+    at(clear(top, [45.0, 35.0, 0.5]), [39.0, 29.0, 0.5]);
+    // Past the edge x = 40 but already half of `reach` in from the edge y = 30: the nearest clear
+    // point is still (39, 29), a full `reach` in from the first edge and only half of it further
+    // from the second, not a full `reach` further along that one too.
+    at(clear(top, [45.0, 29.5, 0.5]), [39.0, 29.0, 0.5]);
+
+    // The end face x = 40 is 0.5 across: its margin is a quarter of that, 0.125, from z = 0.5.
+    at(clear(end, [40.0, 15.0, 3.0]), [40.0, 15.0, 0.375]);
+
+    for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
+        assert_eq!(
+            b.face_point_clear_of_edges(&order, top, [0.0; 3], bad),
+            Err(Error::Argument)
+        );
+    }
+    assert_eq!(
+        b.face_point_clear_of_edges(&order, 6, [0.0; 3], reach),
+        Err(Error::Argument)
+    );
+    assert_eq!(
+        b.face_point_clear_of_edges(&order, top, [f64::NAN, 0.0, 0.0], reach),
+        Err(Error::Argument)
+    );
+    assert_eq!(b.counts().unwrap(), [6, 12, 8]);
+}
+
+/// `Body::face_point_clear_of_edges` on the wall of a cylinder (radius 5, height 10, its seam
+/// at +x): the seam runs between two sides of the wall itself, so a pick on it is clear and
+/// stays, and a pick near the top rim on the seam comes back `reach` below the rim, still on the
+/// seam line. Picks every 1/64 turn round the wall's middle stay where they are.
+#[test]
+#[allow(clippy::disallowed_methods)] // the picks' closed form, not ops geometry
+fn a_face_point_clear_of_edges_keeps_no_margin_from_a_seam() {
+    all_fixes();
+    let c = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    assert_eq!(c.counts().unwrap(), [3, 3, 2]);
+    let order = c.own_order();
+    let wall = (0..3)
+        .find(|&f| {
+            c.point_on_face(&order, f, [0.0, 5.0, 5.0], 1e-9)
+                .unwrap()
+                .is_some()
+        })
+        .unwrap();
+    let reach = 1.0;
+    let clear = |near: [f64; 3]| {
+        c.face_point_clear_of_edges(&order, wall, near, reach)
+            .unwrap()
+            .unwrap()
+    };
+    for k in 0..64 {
+        let (s, co) = (f64::from(k) * std::f64::consts::TAU / 64.0).sin_cos();
+        let near = [5.0 * co, 5.0 * s, 5.0];
+        let q = clear(near);
+        assert!(
+            q.iter().zip(near).all(|(a, b)| (a - b).abs() < 1e-9),
+            "{k}: {q:?}"
+        );
+    }
+    let q = clear([5.0, 0.0, 9.5]);
+    assert!(
+        (10.0 - reach - reach / 8.0..=10.0 - reach).contains(&q[2]),
+        "{q:?}"
+    );
+    assert!((q[0] - 5.0).abs() < 1e-6 && q[1].abs() < 1e-6, "{q:?}");
+    assert_eq!(c.counts().unwrap(), [3, 3, 2]);
+}

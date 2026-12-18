@@ -555,7 +555,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind) -> Option<(Kind, Vec<SelI
 
 /// Where an anchor pick is: a vertex comes with its point; a sketch point and a construction
 /// point are looked up in the model.
-fn anchor_point(app: &SolveApp, pick: &Sel) -> Option<Vec3> {
+pub(crate) fn anchor_point(app: &SolveApp, pick: &Sel) -> Option<Vec3> {
     let world = crate::open_meshing::session_world(&app.session);
     match pick {
         Sel::Vertex { point, .. } => Some(*point),
