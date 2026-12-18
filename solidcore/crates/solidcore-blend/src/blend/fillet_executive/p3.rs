@@ -4558,7 +4558,10 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     /// edge's tolerance of the bound), so that each blend alone builds without running off a
     /// face and the bands-meet event on a plane is the intersection of blends that fit.
     /// `false` where a solver's offsets or bound are not told (nothing bounds a rail that
-    /// runs on past its edge's end), asking nothing more.
+    /// runs on past its edge's end), asking nothing more. The bound is sampled, so this only
+    /// lets the event be tried: each group is then blended alone by the whole session, which
+    /// refuses a rail that leaves its face, and the event's body stands only where every group
+    /// builds and the volumes fit (`build_apart` in solidcore-ops).
     ///
     /// # Errors
     /// Those of the searches.
@@ -4580,15 +4583,24 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             else {
                 return Ok(false);
             };
-            let Some(FaceFit { size: limit, .. }) =
-                access.creation_largest_size_on_its_faces(k, solver, None)?
+            let Some(FaceFit {
+                size: limit, kind, ..
+            }) = access.creation_largest_size_on_its_faces(k, solver, None)?
             else {
                 return Ok(false);
             };
             // short of the bound by more than the edge's tolerance: a blend at its face's
-            // far edge (a land chamfered by its whole width) keeps the refusal
+            // far edge (a land chamfered by its whole width) keeps the refusal. A radius is
+            // the larger offset; a factor on two offsets is 1 as asked, the tolerance taken
+            // over the larger offset into the factor's units; a chord's width is not an
+            // offset, so it keeps the refusal
             let size = smos_max(d0.abs(), d1.abs());
-            if size.partial_cmp(&(limit - tolerance)) != Some(std::cmp::Ordering::Less) {
+            let (asked, tolerance) = match kind {
+                FitKind::Radius => (size, tolerance),
+                FitKind::Scale => (1.0, tolerance / size),
+                FitKind::Chord => return Ok(false),
+            };
+            if asked.partial_cmp(&(limit - tolerance)) != Some(std::cmp::Ordering::Less) {
                 return Ok(false);
             }
         }

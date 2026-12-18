@@ -2371,7 +2371,15 @@ fn overflow_first(
             ..BlendOptions::default()
         };
         let mut stopped = Stopped {
-            ask_apart: asks_apart(&fresh, &again, &[], Corners::Filled, turn, options)?,
+            ask_apart: asks_apart(
+                &fresh,
+                &again,
+                &[],
+                Corners::Filled,
+                turn,
+                edge_turns.iter().any(|t| t.has_swept()),
+                options,
+            )?,
             ..Stopped::default()
         };
         // the body as it was, for the event's construction (only when the event is asked)
@@ -5226,7 +5234,9 @@ fn vertex_groups(b: &Brep, picked: &[EdgeId]) -> solidcore::Result<Vec<usize>> {
 /// ([`Stopped::ask_apart`]): a plain constant blend (no setback, filled corners, mitred
 /// corners, turns mitred or left to the kernel: groups that share no vertex have no turn between
 /// them) of edges in at least two groups that share no vertex ([`vertex_groups`]). The
-/// topology alone decides it, before anything is built.
+/// topology alone decides it, before anything is built. `swept`: some edge asks for a swept
+/// turn of its own; each group is blended alone with the selection's turn, so such a selection
+/// keeps its refusal rather than lose the edge's turn.
 ///
 /// # Errors
 /// The kernel's, reading the edges' vertices.
@@ -5236,9 +5246,11 @@ fn asks_apart(
     back: &[(VertexId, f64)],
     corners: Corners,
     turn: Turn,
+    swept: bool,
     options: BlendOptions,
 ) -> solidcore::Result<bool> {
     if picked.len() < 2
+        || swept
         || !back.is_empty()
         || corners != Corners::Filled
         || !matches!(turn, Turn::Mitre | Turn::Auto)
@@ -5274,7 +5286,7 @@ fn soft<T>(step: solidcore::Result<T>) -> solidcore::Result<Option<T>> {
 /// volume is what that construction gives ([`apart_volumes_fit`]). The blend's faces in the
 /// result go to the session log. The new body, with each pick's `dropped` as its group's pass
 /// gave it, or `None` (the caller's refusal stands) where a group is refused alone or any step
-/// fails or does not fit; the log is left as it was then.
+/// fails or does not fit; the log and the session's failure note are left as they were then.
 ///
 /// # Errors
 /// A cancel and the kernel's defects, from any step.
@@ -5288,10 +5300,13 @@ fn build_apart(
     trim: &ConcaveTrim,
 ) -> solidcore::Result<Option<(Brep, Vec<bool>)>> {
     let outer = k.blend_face_log.take();
+    // the caller's refusal keeps its own failure note where the construction gives no body
+    let note = crate::session::note();
     let built = apart_bodies(k, intact, kind, picked, sizes, options, trim);
     let made = k.blend_face_log.take();
     k.blend_face_log = outer;
     let Some((result, dropped)) = built? else {
+        crate::session::note_back(note);
         return Ok(None);
     };
     if let (Some(log), Some(made)) = (k.blend_face_log.as_mut(), made) {
@@ -5627,7 +5642,9 @@ fn blend_on_body_inner(
             // a closed face's seam that touches the chain, or cuts off a piece of it no longer
             // than the chamfer reaches: moved off the chain first, on a copy, the pieces joined,
             // as for the rounds below (#19691, solidcore#3474)
-            let (picked, each) = match off_short_seam_pieces(k, b, &picked, &picked, each)? {
+            // each pick's place among the asked edges, through the cleanup, for `dropped`
+            let (picked, each, places) = match off_short_seam_pieces(k, b, &picked, &picked, each)?
+            {
                 Some(off) => {
                     *b = off.body;
                     let each: Vec<f64> = off
@@ -5635,9 +5652,10 @@ fn blend_on_body_inner(
                         .iter()
                         .filter_map(|&(i, _)| each.get(i).copied())
                         .collect();
-                    (off.kept.iter().map(|&(_, e)| e).collect(), each)
+                    let places: Vec<usize> = off.kept.iter().map(|&(i, _)| i).collect();
+                    (off.kept.iter().map(|&(_, e)| e).collect(), each, places)
                 }
-                None => (picked.clone(), each.to_vec()),
+                None => (picked.clone(), each.to_vec(), (0..picked.len()).collect()),
             };
             let sizes: Vec<ChamferSize> = each
                 .iter()
@@ -5662,7 +5680,7 @@ fn blend_on_body_inner(
                 trim,
             };
             let mut stopped = Stopped {
-                ask_apart: asks_apart(b, &picked, &back, corners, turn, options)?,
+                ask_apart: asks_apart(b, &picked, &back, corners, turn, false, options)?,
                 ..Stopped::default()
             };
             // the body as it was, for the event's construction (only when the event is asked)
@@ -5684,8 +5702,9 @@ fn blend_on_body_inner(
                         build_apart(k, intact, kind, &picked, &each, options, trim)?
                     {
                         *b = apart;
+                        spread_dropped(&gone, &places, &mut dropped);
                         return Ok(done(k, b, expect, contract)?.map(|()| Blended {
-                            dropped: gone,
+                            dropped,
                             holes: Vec::new(),
                             made: Vec::new(),
                         }));
@@ -5827,7 +5846,7 @@ fn blend_on_body_inner(
         .zip(edge_turns.iter().copied())
         .collect();
     let mut stopped = Stopped {
-        ask_apart: asks_apart(b, &picked, &back, corners, turn, options)?,
+        ask_apart: asks_apart(b, &picked, &back, corners, turn, has_swept, options)?,
         ..Stopped::default()
     };
     // the body as it was, for the event's construction (only when the event is asked)
@@ -5874,8 +5893,9 @@ fn blend_on_body_inner(
     ) {
         if let Some((apart, gone)) = build_apart(k, intact, kind, &picked, each, options, trim)? {
             *b = apart;
+            spread_dropped(&gone, &places, &mut dropped);
             return Ok(done(k, b, expect, contract)?.map(|()| Blended {
-                dropped: gone,
+                dropped,
                 holes: Vec::new(),
                 made: Vec::new(),
             }));

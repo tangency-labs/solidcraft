@@ -691,7 +691,8 @@ fn chamfers_consuming_a_skewed_land_are_refused_with_fit() {
             "skew={skew:e} d=0.9 invalid"
         );
         assert!(volume(&ridge) < volume(&part), "skew={skew:e} d=0.9");
-        for d in [1.0] {
+        {
+            let d = 1.0;
             let c = part.copy().unwrap();
             let err = blend(&c, Blend::Chamfer, &edges, &[d], &[], Corners::Filled).unwrap_err();
             let Error::TooLarge {

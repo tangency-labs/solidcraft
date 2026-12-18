@@ -424,6 +424,8 @@ type CleanupKeptEdges = BTreeMap<EdgeId, Vec<Option<VertexId>>>;
 
 /// Owned objects and the target borrowed by the executive.
 #[derive(Debug)]
+// independent findings of the session's steps, each read on its own, not a state machine
+#[allow(clippy::struct_excessive_bools)]
 struct SessionObjects<'target> {
     target: &'target mut Brep,
     second_base: Option<SecondBase<'target>>,
