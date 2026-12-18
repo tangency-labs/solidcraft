@@ -256,11 +256,11 @@ pub(super) fn brep(
 /// (upstream's `SM_ERR`), true otherwise.
 fn tolerances(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>) -> Result<bool> {
     let net_gaps = k.memoize_curve_caches.then_some(&mut cx.net_gaps);
-    let memo = (!cx.rep.stitched)
-        .then(|| crate::geom::check_memo::update_salt(k, b, cx.rep.level))
-        .flatten();
+    // (no pair memo: a pair a boolean's update found clean is measured here as well, since
+    // the bounds this pass proves are what the edge tests after it read, see
+    // `sampled_edge13_passes_on_net`)
     k.with_held_trim_raise(|k| {
-        validate_and_update_body(k, b, &mut cx.rep, true, memo, None, net_gaps)
+        validate_and_update_body(k, b, &mut cx.rep, true, None, None, net_gaps)
     })
     .map(|(ok, _)| ok)
 }
@@ -279,11 +279,9 @@ pub(super) fn edge_tolerances(
 ) -> Result<bool> {
     let only: BTreeSet<EdgeId> = edges.iter().copied().collect();
     let net_gaps = k.memoize_curve_caches.then_some(&mut cx.net_gaps);
-    let memo = (!cx.rep.stitched)
-        .then(|| crate::geom::check_memo::update_salt(k, b, cx.rep.level))
-        .flatten();
+    // (no pair memo, as [`tolerances`])
     k.with_held_trim_raise(|k| {
-        validate_and_update_body(k, b, &mut cx.rep, true, memo, Some(&only), net_gaps)
+        validate_and_update_body(k, b, &mut cx.rep, true, None, Some(&only), net_gaps)
     })
     .map(|(ok, _)| ok)
 }
@@ -630,7 +628,7 @@ fn validate_and_update_body(
     if (faces.len() >= 8 || only.is_some_and(|o| o.len() >= 16))
         && k.memoize_curve_caches
         && !crate::beside::declines(k)
-        && (validate_only || memo.is_none() || p9::has_screw_wall(b))
+        && (memo.is_none() || p9::has_screw_wall(b))
     {
         let to_warm = prewarm_list(k, b, &faces, only, memo, net_gaps.is_some())?;
         if to_warm.len() >= 4 {
@@ -706,7 +704,7 @@ fn validate_and_update_body(
                 continue;
             }
             // not upstream: an edge use pair the update found clean on a body before
-            // ([`validate_and_update_remembering`] or [`edge_tolerances`])
+            // ([`validate_and_update_remembering`]; a check passes no memo)
             let digest = match (memo, face_surface_digest) {
                 (Some(salt), Some(s_id)) => {
                     crate::geom::check_memo::update_pair_digest_with_surface(
@@ -715,13 +713,7 @@ fn validate_and_update_body(
                 }
                 _ => None,
             };
-            let pair_clean = digest.is_some_and(|d| {
-                if validate_only {
-                    crate::geom::check_memo::is_update_clean(k, d)
-                } else {
-                    crate::geom::check_memo::update_clean(k, d)
-                }
-            });
+            let pair_clean = digest.is_some_and(|d| crate::geom::check_memo::update_clean(k, d));
             if pair_clean
                 && skips_alike(b, f, start_vu, start_v, &marked)?
                 && skips_alike(b, f, end_vu, end_v, &marked)?
