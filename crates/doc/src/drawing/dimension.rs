@@ -1904,15 +1904,18 @@ fn sphere_tangent(b: &ModelBody, frame: &Mat, sphere: Sphere, faces: &[usize], w
 fn cone_tangent(b: &ModelBody, frame: &Mat, cone: Cone, faces: &[usize], way: Vec3, tol: f64) -> std::result::Result<Option<Vec3>, Status> {
     let Some(to_body) = mat_inverse(frame) else { return Ok(None) };
     let local_way = apply_vector(&to_body, way);
-    let Some(local_way) = solidcraft_kernel::affine::directed_unit(local_way.into()).map(Vec3::from) else { return Ok(None) };
-    let Ok(meridian) = cone.meridian(local_way) else { return Ok(None) };
-    let bounds = b.body.exact_bounds().map_err(|e| Status::Unmeasurable(e.to_string()))?;
-    let reach = cone.apex.dist(bounds.center()) + bounds.size().len() / 2.0;
-    if !(reach.is_finite() && reach > 0.0) {
+    let Some((meridian, normal)) =
+        cad_geom::affine::cone_meridian(cone.axis.into(), cone.half_angle, local_way.into(), solidcraft_feature_drawing::round_reach::SQUARE)
+    else {
         return Ok(None);
-    }
+    };
+    let bounds = b.body.exact_bounds().map_err(|e| Status::Unmeasurable(e.to_string()))?;
+    let Some(reach) = cad_geom::affine::bounds_reach(cone.apex.into(), bounds.min.into(), bounds.max.into()) else {
+        return Ok(None);
+    };
     let rim = rim(b, faces);
-    let Some((_near, far)) = ray_span_on_faces(b, cone.apex, cone.axis, meridian, reach, faces, &rim, tol)? else {
+    let meridian = Vec3::from(meridian);
+    let Some((_near, far)) = ray_span_on_faces(b, cone.apex, meridian, Vec3::from(normal), reach, faces, &rim, tol)? else {
         return Ok(None);
     };
     Ok(Some(apply_point(frame, cone.apex + meridian * far)))
@@ -3216,13 +3219,14 @@ fn ray_on(
 }
 
 /// The nearest start and furthest end along `apex + t * way` (`0..reach`) among stretches whose
-/// midpoint lies on one of `faces` of body `b`.
+/// midpoint lies on one of `faces` of body `b`, cut in the plane through `apex` with normal
+/// `normal`.
 #[allow(clippy::too_many_arguments)]
 fn ray_span_on_faces(
     b: &ModelBody,
     apex: Vec3,
-    axis: Vec3,
     way: Vec3,
+    normal: Vec3,
     reach: f64,
     faces: &[usize],
     rim: &[usize],
@@ -3231,7 +3235,6 @@ fn ray_span_on_faces(
     if rim.len() > MAX_RIM_EDGES {
         return Err(Status::Unmeasurable(format!("the cone's faces end at more than {MAX_RIM_EDGES} edges: give its angle another way")));
     }
-    let normal = way.cross(axis).normalized().ok_or_else(|| Status::Unmeasurable("the cone's silhouette runs along its axis".into()))?;
     let ray = Curve::Line { start: apex.into(), end: (apex + way).into() };
     let crossed = b
         .body
