@@ -1845,12 +1845,11 @@ impl<'a> BrepQuery<'a> {
         // (the solve of each ray fire builds the cache when needed; the face caches its
         // solves make are kept for the next, `bp2::ray_fire` on them)
         // the axes in firing order, those that graze a cylinder last
-        let cylinders = match self.cylinders.get() {
-            Some(c) => c,
-            None => {
-                let c = body_cylinders(target.shared())?;
-                self.cylinders.get_or_init(|| c)
-            }
+        let cylinders = if let Some(c) = self.cylinders.get() {
+            c
+        } else {
+            let c = body_cylinders(target.shared())?;
+            self.cylinders.get_or_init(|| c)
         };
         let rays = classify_rays(cylinders, point, point_zone_tol_3d);
         let mut fire = |direction: Vec3| -> Result<Option<Option<RegionId>>> {
