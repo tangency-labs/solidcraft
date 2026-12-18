@@ -71,13 +71,22 @@ impl Cage {
         Ok((self, remap))
     }
     pub fn delete_faces(&self, selected: &[usize]) -> Result<Self> {
+        self.delete_faces_with_map(selected).map(|(cage, _)| cage)
+    }
+    /// [`Cage::delete_faces`], with where each kept point went: points used by no face are dropped.
+    pub fn delete_faces_with_map(&self, selected: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
         let selected = self.selected_faces(selected)?;
         let mut out = self.clone();
         out.faces = self.faces.iter().enumerate().filter(|(i, _)| !selected.contains(i)).map(|(_, f)| f.clone()).collect();
-        out.finish_edit()
+        out.finish_edit_with_map()
     }
     /// Extrude a connected or disconnected face region, retaining its internal connectivity.
     pub fn extrude_faces(&self, selected: &[usize], delta: Vec3) -> Result<Self> {
+        self.extrude_faces_with_map(selected, delta).map(|(cage, _)| cage)
+    }
+    /// [`Cage::extrude_faces`], with where each kept point went: points inside the extruded region
+    /// are dropped.
+    pub fn extrude_faces_with_map(&self, selected: &[usize], delta: Vec3) -> Result<(Self, BTreeMap<usize, usize>)> {
         self.validate()?;
         let selected = self.selected_faces(selected)?;
         if !solidcraft_kernel::form_services::form_subdivision::extrusion_delta(delta) {
@@ -105,7 +114,7 @@ impl Cage {
             out.faces.push(vec![a, b, duplicates[&b], duplicates[&a]]);
         }
         out.copy_creases(self, &duplicates);
-        out.finish_edit()
+        out.finish_edit_with_map()
     }
     pub fn extrude_edges(&self, selected: &[[usize; 2]], delta: Vec3) -> Result<Self> {
         let topology = self.topology()?;
@@ -241,6 +250,10 @@ impl Cage {
     /// become one with the larger crease of the two. Each of `points` must be left with no edge or two, and
     /// goes. Every face this changes must end with four sides; the other points keep their places.
     pub fn delete_edges(&self, edges: &[[usize; 2]], points: &[usize]) -> Result<Self> {
+        self.delete_edges_with_map(edges, points).map(|(cage, _)| cage)
+    }
+    /// [`Cage::delete_edges`], with where each kept point went: the points it deletes are dropped.
+    pub fn delete_edges_with_map(&self, edges: &[[usize; 2]], points: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
         if edges.is_empty() && points.is_empty() {
             return Err(bad("select edges or points to delete"));
         }
@@ -280,7 +293,7 @@ impl Cage {
         deleted: &BTreeSet<(usize, usize)>,
         selected: &BTreeSet<usize>,
         kept: &BTreeMap<usize, usize>,
-    ) -> Result<Self> {
+    ) -> Result<(Self, BTreeMap<usize, usize>)> {
         let merge = Merge::across(&self.faces, edges).map_err(|refusal| match refusal {
             MergeRefusal::NotInterior([a, b]) => super::SubdivisionError(format!(
                 "edge {a}-{b} is on the Form's open boundary and has no second face to merge with; delete its face with Delete Faces"
@@ -367,9 +380,14 @@ impl Cage {
         let mut out = self.clone();
         out.faces = faces;
         out.edge_creases = creases.into_iter().map(|((a, b), sharpness)| super::EdgeCrease { edge: [a, b], sharpness }).collect();
-        out.finish_edit()
+        out.finish_edit_with_map()
     }
     pub fn weld(&self, selected: &[usize]) -> Result<Self> {
+        self.weld_with_map(selected).map(|(cage, _)| cage)
+    }
+    /// [`Cage::weld`], with where each kept point went. The welded points become the lowest of them; the
+    /// others are absent from the map, so a frozen one counts as removed.
+    pub fn weld_with_map(&self, selected: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
         self.validate()?;
         let set: BTreeSet<_> = selected.iter().copied().collect();
         if set.len() < 2 || set.len() != selected.len() {
@@ -409,10 +427,15 @@ impl Cage {
         }
         out.edge_creases = edge_weights.into_iter().map(|((a, b), sharpness)| super::EdgeCrease { edge: [a, b], sharpness }).collect();
         out.vertex_creases = vertex_weights.into_iter().map(|(vertex, sharpness)| super::VertexCrease { vertex, sharpness }).collect();
-        out.finish_edit()
+        out.finish_edit_with_map()
     }
     /// Detach a face region into a separate connected component, keeping its shape.
     pub fn unweld(&self, selected: &[usize]) -> Result<Self> {
+        self.unweld_with_map(selected).map(|(cage, _)| cage)
+    }
+    /// [`Cage::unweld`], with where each kept point went: points inside the detached region are
+    /// dropped.
+    pub fn unweld_with_map(&self, selected: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
         self.validate()?;
         let selected = self.selected_faces(selected)?;
         let mut out = self.clone();
@@ -433,7 +456,7 @@ impl Cage {
             out.faces[fi] = face;
         }
         out.copy_creases(self, &duplicates);
-        out.finish_edit()
+        out.finish_edit_with_map()
     }
     pub fn thicken(&self, distance: f64, sharp: bool) -> Result<Self> {
         self.validate()?;
