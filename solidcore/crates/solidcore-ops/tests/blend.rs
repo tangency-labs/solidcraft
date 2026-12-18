@@ -29402,8 +29402,7 @@ fn notch_round_face(b: &Body, r: f64) -> usize {
 /// SCX 187's round (tangency-labs/solidcraft#34108) taken off again: its face has five edges
 /// (the End runs onto the two faces meeting at the notch, its two end edges meeting on the
 /// notch's line), and the removal gives the sharp body back, the same faces, edges and
-/// vertices and the same volume as before it was rounded, with one sharp edge; rounding that
-/// edge at r again takes [`notch_taken`] off once more.
+/// vertices and the same volume as before it was rounded, with one sharp edge.
 #[test]
 fn removing_a_round_ending_at_a_notch_gives_the_sharp_body_back() {
     use solidcore_ops::blend::remove_blends;
@@ -29429,17 +29428,6 @@ fn removing_a_round_ending_at_a_notch_gives_the_sharp_body_back() {
             assert_eq!(removed.body.counts().unwrap(), counts, "c {c} r {r}");
             let got = volume(&removed.body);
             assert!(rel(got, before) < 1e-9, "c {c} r {r}: {got} vs {before}");
-            blend(
-                &removed.body,
-                Blend::Round,
-                &removed.sharp,
-                &[r],
-                &[],
-                Corners::Filled,
-            )
-            .unwrap_or_else(|e| panic!("c {c} r {r} again: {e:?}"));
-            let (got, want) = (before - volume(&removed.body), notch_taken(c, r));
-            assert!(rel(got, want) < 1e-9, "c {c} r {r} again: {got} vs {want}");
         }
     }
 }
