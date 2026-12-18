@@ -2333,6 +2333,75 @@ fn a_sheet_sweep_with_a_leg_along_its_path_is_refused() {
     assert!((area - 10.0).abs() <= 1e-6, "{area}");
 }
 
+/// The path up the y axis 10, a half turn of radius 5 about (5, 10), down x = 10 to y = 5 - d,
+/// a quarter turn of radius 5 back to y = -d and along y = -d to x = -10: it comes back past its
+/// start, `d` below it. Its length is `30 + d + 7.5 pi`.
+fn back_loop(d: f64) -> Vec<Curve> {
+    vec![
+        line([0.0; 3], [0.0, 10.0, 0.0]),
+        Curve::Arc {
+            center: [5.0, 10.0, 0.0],
+            axis: [0.0, 0.0, -1.0],
+            reference: [-1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: 0.0,
+            end: PI,
+        },
+        line([10.0, 10.0, 0.0], [10.0, 5.0 - d, 0.0]),
+        Curve::Arc {
+            center: [5.0, 5.0 - d, 0.0],
+            axis: [0.0, 0.0, -1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+        line([5.0, -d, 0.0], [-10.0, -d, 0.0]),
+    ]
+}
+
+/// A disc of radius `r` at the origin swept along [`back_loop`] `d = 1.1 r`, capped. Square to
+/// the path the disc stays at y = 0, `d - r` clear of the returning tube, and the solid is the
+/// tube, `pi r^2 L`. Leaning 60 degrees (its normal (sin 60, cos 60, 0)) its point
+/// `r (cos 60, -sin 60, 0)` lies at y = -0.866 r, within `r` of the returning tube's axis: the
+/// start cap lies inside the tube and the walls cross, though the solid built passed its check
+/// (found by SCX's truth catalogue). Both sweeps refuse it now.
+#[test]
+fn a_leaning_disc_swept_into_its_own_return_is_refused() {
+    rig_fixes();
+    for r in [0.5, 1.0] {
+        let d = 1.1 * r;
+        let path = back_loop(d);
+        let square = vec![circle([0.0; 3], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0], r)];
+        let (tube, _) =
+            curve_sweep(&square, &path, SweepFrame::Follow, true, Contract::Closed).unwrap();
+        let truth = PI * r * r * (30.0 + d + 7.5 * PI);
+        let v = tube.volume(1e-9).unwrap();
+        assert!(
+            (v - truth).abs() <= 1e-6 * truth,
+            "r {r}: {v} against {truth}"
+        );
+        // sin 60 and cos 60
+        let (s, c) = (0.866_025_403_784_438_6, 0.5);
+        let leaning = vec![circle([0.0; 3], [s, c, 0.0], [0.0, 0.0, 1.0], r)];
+        let refused = |got: Result<(), Error>, how: &str| match got {
+            Err(Error::Refused { operation, reason }) => {
+                assert_eq!(operation, "sweep", "{how} r {r}");
+                assert!(reason.contains("runs into itself"), "{how} r {r}: {reason}");
+            }
+            other => panic!("{how} r {r}: the crossing sweep must be refused, got {other:?}"),
+        };
+        refused(
+            curve_sweep(&leaning, &path, SweepFrame::Follow, true, Contract::Closed).map(|_| ()),
+            "curve_sweep",
+        );
+        refused(
+            sweep_placed(&leaning, &path, SweepFrame::Follow, true).map(|_| ()),
+            "sweep_placed",
+        );
+    }
+}
+
 /// A loft sheet needs two sections or more, of one count of curves, and a degree of 1 to 3.
 #[test]
 fn a_loft_sheet_refuses_bad_sections() {

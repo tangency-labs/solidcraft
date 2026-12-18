@@ -1500,10 +1500,90 @@ pub fn sweep_placed(
         )
     });
     match (body, exact) {
-        (Ok(body), _) => Ok((body, placed, route)),
+        (Ok(body), _) => {
+            if cap {
+                ends_clear(&body, profile, path, &placed)?;
+            }
+            Ok((body, placed, route))
+        }
         (Err(_), Err(refused)) => Err(refused),
         (Err(e), Ok(_)) => Err(e),
     }
+}
+
+/// Why a capped sweep whose end section lies inside the tube its path brings back past it is
+/// refused ([`ends_clear`]; SMLib's piecewise sweep refuses it with the same words).
+pub const RUNS_INTO_ITSELF: &str =
+    "the sweep runs into itself: its walls cross where the path comes back past them";
+
+/// Whether an end section's edge of the capped sweep `body`, made in `k` from `profile` along
+/// `path` and placed at its start and end by `start` and `end`, passes through a face of it it
+/// shares no vertex with: the test [`ends_clear`] refuses by ([`RUNS_INTO_ITSELF`]), for a sweep
+/// built in the kernel by another route (SMLib's piecewise sweep). The kernel's
+/// `sweep::sweep_clearance::an_end_edge_pierces_a_face`.
+///
+/// # Errors
+/// The kernel's.
+pub fn an_end_pierces_its_sweep(
+    k: &mut Kernel,
+    body: &Brep,
+    profile: &[KCurve],
+    path: &[KCurve],
+    start: &Affine,
+    end: &Affine,
+) -> std::result::Result<bool, SolidError> {
+    solidcore::sweep::sweep_clearance::an_end_edge_pierces_a_face(
+        k,
+        body,
+        profile,
+        path,
+        &start.transform(),
+        &end.transform(),
+    )
+}
+
+/// A capped sweep's solid whose faces do not cross at its ends (not upstream): no edge of an end
+/// section meets a face it shares no vertex with (the kernel's
+/// `sweep::sweep_clearance::an_end_edge_pierces_a_face`). A sweep whose path comes back
+/// past its start can carry its start section into the returning tube: its walls cross there,
+/// though each face is sound and its check passes (a disc swept leaning along a path that comes
+/// back behind its start, found by SCX's truth catalogue).
+///
+/// Only a crossing found refuses: a test that gives up (out of fuel, not certified, a solve that
+/// fails) decides nothing, and the solid is kept as the sweep made it.
+///
+/// # Errors
+/// [`Error::Refused`] for faces that cross; [`Error::Cancelled`] for the caller's stop.
+fn ends_clear(body: &Body, profile: &[Curve], path: &[Curve], placed: &[Affine; 3]) -> Result<()> {
+    use solidcore::sweep::sweep_clearance::an_end_edge_pierces_a_face;
+    let [start, _, end] = placed;
+    let read = read_body("sweep clearance", body, |k, b| {
+        let (made, along) = match (parse(k, profile), parse(k, path)) {
+            (Ok(c), Ok(p)) => (c, p),
+            (Err(e), _) | (_, Err(e)) => return Ok(Err(e)),
+        };
+        Ok(Ok(an_end_edge_pierces_a_face(
+            k,
+            b,
+            &made.curves,
+            &along.curves,
+            &start.transform(),
+            &end.transform(),
+        )?))
+    });
+    let inside = match read {
+        Ok(Ok(inside)) => inside,
+        Err(Error::Cancelled) => return Err(Error::Cancelled),
+        // (gave up: decides nothing)
+        Ok(Err(_)) | Err(_) => false,
+    };
+    if inside {
+        return Err(Error::Refused {
+            operation: "sweep",
+            reason: RUNS_INTO_ITSELF,
+        });
+    }
+    Ok(())
 }
 
 /// The kernel's curve sweep of the profile `curves` along `path` (one curve), with the
@@ -1662,6 +1742,9 @@ pub fn curve_sweep(
             },
         )
     })?;
+    if cap {
+        ends_clear(&body, profile, path, &placed)?;
+    }
     Ok((body, placed))
 }
 
@@ -4157,6 +4240,76 @@ mod tests {
 
     use super::*;
     use solidcore_record::profile::Seg2;
+
+    /// The end clearance test refuses only a crossing it finds. A disc of radius 1 leaning 60
+    /// degrees, swept open along a path that comes back past its start 1.1 below it (up 10, a
+    /// half turn of radius 5, down 6.1, a quarter turn of radius 5, back 15): its start rim
+    /// passes through the returning tube, which the test finds with fuel enough. With too little
+    /// fuel the test gives up, and that decides nothing: the sweep is kept, never refused for it
+    /// (a sweep main builds must not fail because its clearance test ran out). Every fuel gives
+    /// one or the other.
+    #[test]
+    fn an_end_clearance_test_that_runs_out_of_fuel_keeps_the_sweep() {
+        use crate::fuel::{self, Fuel};
+        let arc = |center: [f64; 3], reference: [f64; 3], end: f64| Curve::Arc {
+            center,
+            axis: [0.0, 0.0, -1.0],
+            reference,
+            radius: 5.0,
+            start: 0.0,
+            end,
+        };
+        let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+        let path = vec![
+            line([0.0; 3], [0.0, 10.0, 0.0]),
+            arc([5.0, 10.0, 0.0], [-1.0, 0.0, 0.0], PI),
+            line([10.0, 10.0, 0.0], [10.0, 3.9, 0.0]),
+            arc(
+                [5.0, 3.9, 0.0],
+                [1.0, 0.0, 0.0],
+                std::f64::consts::FRAC_PI_2,
+            ),
+            line([5.0, -1.1, 0.0], [-10.0, -1.1, 0.0]),
+        ];
+        let (s, c) = (0.866_025_403_784_438_6, 0.5);
+        let leaning = vec![Curve::Arc {
+            center: [0.0; 3],
+            axis: [s, c, 0.0],
+            reference: [0.0, 0.0, 1.0],
+            radius: 1.0,
+            start: 0.0,
+            end: std::f64::consts::TAU,
+        }];
+        let (open, placed) =
+            curve_sweep(&leaning, &path, SweepFrame::Follow, false, Contract::Closed).unwrap();
+        let found = ends_clear(&open, &leaning, &path, &placed);
+        assert!(
+            matches!(&found, Err(Error::Refused { reason, .. }) if *reason == RUNS_INTO_ITSELF),
+            "with fuel enough the crossing is found: {found:?}"
+        );
+        let mut kept = 0;
+        for limit in [
+            0, 1, 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, 5000, 10_000,
+        ] {
+            let got = fuel::within(Fuel::Limit(limit), || {
+                ends_clear(&open, &leaning, &path, &placed)
+            });
+            match got {
+                Ok(()) => kept += 1,
+                Err(Error::Refused { reason, .. }) if reason == RUNS_INTO_ITSELF => {}
+                other => {
+                    panic!("fuel {limit}: a test that gives up decides nothing, got {other:?}")
+                }
+            }
+        }
+        assert!(kept > 0, "some fuel runs the test out: it keeps the sweep");
+        assert_eq!(
+            fuel::within(Fuel::Limit(0), || ends_clear(
+                &open, &leaning, &path, &placed
+            )),
+            Ok(())
+        );
+    }
 
     /// A 60 x 40 rounded rectangle (corner radius 8), closed, from the middle of its bottom
     /// line: Pappus' length 2 (44 + 24) + 4 (pi/2) 8.
