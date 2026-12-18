@@ -1,6 +1,6 @@
 //! Sweeps along 3D point paths (3D sketch curves: projected, intersection and included curves)
 //! and the laws that place a profile along a path: the rotation-minimising frame and the sweep
-//! options (orientation, twist, end scale, guide rails; see [`SweepControl`]) give the stations
+//! options (orientation, twist, end scale, guide rails; see [`SweepOptions`]) give the stations
 //! SMLib's controlled sweeps skin through ([`crate::smlib_sweeps`]). A solid along points is
 //! SMLib's sweep along the lines between them ([`sweep_path_with`]).
 
@@ -22,7 +22,7 @@ const SEG_SAMPLES: usize = 12;
 pub use solidcraft_kernel_api::{RailFit, SweepOrientation};
 
 /// The sweep options (orientation, twist, end scale, guide rails): kernel-api's
-/// [`solidcraft_kernel_api::SweepOptions`], with its limits and [`SweepControl::check`], under the
+/// [`solidcraft_kernel_api::SweepOptions`], with its limits and [`SweepOptions::check`], under the
 /// name the adapter's sweeps have always taken.
 ///
 /// `rails` are guide rails, as polylines from the end nearest the profile. Each station of the
@@ -33,7 +33,7 @@ pub use solidcraft_kernel_api::{RailFit, SweepOrientation};
 /// with the first rail, turns with the line between them and scales (stretches) with their
 /// distance apart. Rails decide the profile's turn and size, so they take the default
 /// orientation, no twist and scale 1, and a path without sharp corners.
-pub use solidcraft_kernel_api::SweepOptions as SweepControl;
+pub use solidcraft_kernel_api::SweepOptions;
 
 /// A linear map of world vectors (columns) plus the station it is centred at.
 #[derive(Clone, Copy)]
@@ -176,7 +176,7 @@ pub(crate) fn controlled_stations(
     pts: &[Vec3],
     tangents: &[Vec3],
     mitre: &[Option<(Vec3, f64)>],
-    ctl: &SweepControl,
+    ctl: &SweepOptions,
 ) -> Result<Vec<Station>> {
     if !ctl.rails.is_empty() {
         return railed_stations(pts, tangents, mitre, ctl);
@@ -263,11 +263,11 @@ pub(crate) fn rail_crossing(rail: &[Vec3], p: Vec3, t: Vec3, from: (usize, f64),
     (f(*last).abs() <= tol).then(|| (*last, (rail.len().saturating_sub(2), 1.0)))
 }
 
-/// Stations shaped by guide rails (see [`SweepControl`]): each is square to the path, turned
+/// Stations shaped by guide rails (see [`SweepOptions`]): each is square to the path, turned
 /// about it to follow the rail (the line between the rails) and scaled or stretched by the
 /// rail's distance across (the rails' distance apart) against the start's. A rail has to meet
 /// the plane of every station, in order along its length.
-fn railed_stations(pts: &[Vec3], tangents: &[Vec3], mitre: &[Option<(Vec3, f64)>], ctl: &SweepControl) -> Result<Vec<Station>> {
+fn railed_stations(pts: &[Vec3], tangents: &[Vec3], mitre: &[Option<(Vec3, f64)>], ctl: &SweepOptions) -> Result<Vec<Station>> {
     // A polyline path's points bend it a little (its arcs' chords); a corner is a bend past
     // [`CORNER`], where the stations would have to be mitred.
     let corner = 1.0 / (CORNER / 2.0).det_cos();
@@ -347,11 +347,11 @@ pub(crate) fn rail_frame(along: Vec3, across: Vec3, along_to: Vec3, across_to: V
 /// (it need not touch it); the path should start near the profile.
 pub fn sweep_path(plane: &Plane, region: &Region2, path: &[Vec3]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "sweep_path");
-    sweep_path_with(plane, region, path, &SweepControl::default())
+    sweep_path_with(plane, region, path, &SweepOptions::default())
 }
 
 /// [`sweep_path`] with sweep options: orientation, twist and end scale.
-pub fn sweep_path_with(plane: &Plane, region: &Region2, path: &[Vec3], ctl: &SweepControl) -> Result<Body> {
+pub fn sweep_path_with(plane: &Plane, region: &Region2, path: &[Vec3], ctl: &SweepOptions) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "sweep_path_with");
     ctl.check()?;
     smlib_sweep_points(plane, region, &crate::PointPath::polyline(path.to_vec()), ctl)
@@ -362,7 +362,7 @@ pub fn sweep_path_with(plane: &Plane, region: &Region2, path: &[Vec3], ctl: &Swe
 /// between its points ([`crate::PointPath::segs`]), swept by [`crate::sweep_with`], which mitres
 /// the corners. A polyline is the path its points make, however smooth they run: a curve that
 /// reaches the kernel only as points is followed as those points.
-pub(crate) fn smlib_sweep_points(plane: &Plane, region: &Region2, path: &crate::PointPath, ctl: &SweepControl) -> Result<Body> {
+pub(crate) fn smlib_sweep_points(plane: &Plane, region: &Region2, path: &crate::PointPath, ctl: &SweepOptions) -> Result<Body> {
     let segs = crate::point_path::path_segs(path)?;
     if segs.is_empty() || segs.len() > 1000 {
         return Err(KernelError::Invalid("the path needs 1…1000 segments".into()));
@@ -378,7 +378,7 @@ mod tests {
 
     use solidcore_record::{Loop2, Plane, Region2, Vec2, Vec3};
 
-    use super::{SweepControl, SweepOrientation, sweep_path, sweep_path_with};
+    use super::{SweepOptions, SweepOrientation, sweep_path, sweep_path_with};
 
     fn circle(r: f64) -> Region2 {
         Region2 { outer: Loop2::circle(Vec2::ZERO, r), holes: Vec::new() }
@@ -456,7 +456,7 @@ mod tests {
     fn scaled_sweep_is_a_frustum() {
         let (big, h, k) = (10.0, 40.0, 0.5);
         let small = big * k;
-        let ctl = SweepControl { scale: k, ..SweepControl::default() };
+        let ctl = SweepOptions { scale: k, ..SweepOptions::default() };
         let b = crate::sweep_with(&Plane::XY, &circle(big), &up(h), &ctl).unwrap();
         let m = b.mesh(&crate::MeshTolerance::chord(0.005)).unwrap().measure();
         let volume = PI * h * (big * big + big * small + small * small) / 3.0;
@@ -501,7 +501,7 @@ mod tests {
     #[test]
     fn twisted_sweep_turns_in_proportion() {
         let (h, twist) = (40.0, 90f64.to_radians());
-        let ctl = SweepControl { twist, ..SweepControl::default() };
+        let ctl = SweepOptions { twist, ..SweepOptions::default() };
         let b = crate::sweep_with(&Plane::XY, &square(5.0), &up(h), &ctl).unwrap();
         // Twisted walls are saddles: a fine mesh to measure them.
         let v = b.mesh(&crate::MeshTolerance::chord(0.0005)).unwrap().measure().volume;
@@ -533,7 +533,7 @@ mod tests {
     /// 40 ∫₀²⁰ √(1 + (kr)²) dr with k = (π/2)/40, which is 875.9.
     #[test]
     fn twist_turns_about_the_path_whatever_the_profiles_plane() {
-        let ctl = SweepControl { twist: FRAC_PI_2, ..SweepControl::default() };
+        let ctl = SweepOptions { twist: FRAC_PI_2, ..SweepOptions::default() };
         let path = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(40.0, 0.0, 0.0) }];
         let k = FRAC_PI_2 / 40.0;
         let strip = |r: f64| 0.5 * r * (1.0 + (k * r).det_powi(2)).sqrt() + (k * r).det_asinh() / (2.0 * k);
@@ -564,7 +564,7 @@ mod tests {
             })
             .collect();
         let rise = r * FRAC_PI_4.det_sin();
-        let ctl = SweepControl { orientation: SweepOrientation::Parallel, ..SweepControl::default() };
+        let ctl = SweepOptions { orientation: SweepOrientation::Parallel, ..SweepOptions::default() };
         let b = sweep_path_with(&Plane::XY, &square(3.0), &path, &ctl).unwrap();
         let mesh = b.mesh(&crate::MeshTolerance::chord(0.005)).unwrap();
         let v = mesh.measure().volume;
@@ -595,7 +595,7 @@ mod tests {
                 Vec3::new(r * (1.0 - t.det_cos()), 0.0, r * t.det_sin())
             })
             .collect();
-        let ctl = SweepControl { orientation: SweepOrientation::Direction(Vec3::Y), ..SweepControl::default() };
+        let ctl = SweepOptions { orientation: SweepOrientation::Direction(Vec3::Y), ..SweepOptions::default() };
         let b = sweep_path_with(&Plane::XY, &square(3.0), &path, &ctl).unwrap();
         let mesh = b.mesh(&crate::MeshTolerance::chord(0.005)).unwrap();
         let len = r * FRAC_PI_2;
@@ -603,7 +603,7 @@ mod tests {
         // The sides facing ±Y stay at y = ±3.
         assert!(mesh.positions.iter().all(|p| p.y.abs() <= 3.0 + 1e-6));
         // The path running along the direction is refused.
-        let along = SweepControl { orientation: SweepOrientation::Direction(Vec3::Z), ..SweepControl::default() };
+        let along = SweepOptions { orientation: SweepOrientation::Direction(Vec3::Z), ..SweepOptions::default() };
         assert!(crate::sweep_with(&Plane::XY, &square(3.0), &up(10.0), &along).is_err());
     }
 
@@ -611,15 +611,15 @@ mod tests {
     #[test]
     fn sweep_options_refuse_hostile_values() {
         let bad = [
-            SweepControl { twist: f64::NAN, ..SweepControl::default() },
-            SweepControl { twist: 1e9, ..SweepControl::default() },
-            SweepControl { twist: SweepControl::MAX_TWIST * 1.01, ..SweepControl::default() },
-            SweepControl { scale: 0.0, ..SweepControl::default() },
-            SweepControl { scale: -1.0, ..SweepControl::default() },
-            SweepControl { scale: f64::INFINITY, ..SweepControl::default() },
-            SweepControl { scale: 1e6, ..SweepControl::default() },
-            SweepControl { orientation: SweepOrientation::Direction(Vec3::ZERO), ..SweepControl::default() },
-            SweepControl { orientation: SweepOrientation::Direction(Vec3::new(f64::NAN, 0.0, 1.0)), ..SweepControl::default() },
+            SweepOptions { twist: f64::NAN, ..SweepOptions::default() },
+            SweepOptions { twist: 1e9, ..SweepOptions::default() },
+            SweepOptions { twist: SweepOptions::MAX_TWIST * 1.01, ..SweepOptions::default() },
+            SweepOptions { scale: 0.0, ..SweepOptions::default() },
+            SweepOptions { scale: -1.0, ..SweepOptions::default() },
+            SweepOptions { scale: f64::INFINITY, ..SweepOptions::default() },
+            SweepOptions { scale: 1e6, ..SweepOptions::default() },
+            SweepOptions { orientation: SweepOrientation::Direction(Vec3::ZERO), ..SweepOptions::default() },
+            SweepOptions { orientation: SweepOrientation::Direction(Vec3::new(f64::NAN, 0.0, 1.0)), ..SweepOptions::default() },
         ];
         for ctl in bad {
             assert!(crate::sweep_with(&Plane::XY, &circle(2.0), &up(10.0), &ctl).is_err(), "{ctl:?}");
@@ -628,8 +628,8 @@ mod tests {
         }
         // The largest twist still builds (a holed profile: ruled walls through dense stations).
         let holed = Region2 { outer: square(3.0).outer, holes: vec![Loop2::circle(Vec2::ZERO, 1.0).reversed()] };
-        let max = SweepControl { twist: SweepControl::MAX_TWIST, scale: 0.5, ..SweepControl::default() };
+        let max = SweepOptions { twist: SweepOptions::MAX_TWIST, scale: 0.5, ..SweepOptions::default() };
         assert!(crate::sweep_with(&Plane::XY, &holed, &up(10.0), &max).is_ok());
-        assert!(SweepControl::default().is_default());
+        assert!(SweepOptions::default().is_default());
     }
 }
