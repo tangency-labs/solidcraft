@@ -22,6 +22,7 @@ use solidcore::mass::integrator::properties::face_area;
 use solidcore::math::Point3;
 use solidcore::primitive::api_primitives::{create_box, create_torus};
 use solidcore::topology::brep::p1::faces;
+use solidcore::topology::face::p4::edges;
 use solidcore::Kernel;
 
 /// The exact area of the face, as an integral over v of r (R + r cos v) times the length
@@ -32,13 +33,9 @@ use solidcore::Kernel;
 /// analytic, and doubling the pieces leaves 24.322249641618495 unchanged to 1e-15.
 const EXACT: f64 = 24.322_249_641_618_5;
 
-/// How far the face's area may lie from [`EXACT`]: a trim within `d` of its curve moves the
-/// face's boundary by at most `d`, so the area by at most `d` times the boundary's length. The
-/// carried intersector curves lie within 1e-6 of the exact curve (#17896 measured 9.6e-7 off
-/// the box's plane), and the face's boundary is under 60 long (two box sides of 7.5 and two
-/// arcs, each at most a quarter of the torus's outer circle of radius 12.5, 19.7: 54.3). So
-/// 6e-5. The face's dropped trims gave 2.39e-6 and the carried ones 2.69e-6.
-const AREA_BOUND: f64 = 1e-6 * 60.0;
+/// The face's boundary is under 60 long: two box sides of 7.5 and two arcs, each at most a
+/// quarter of the torus's outer circle of radius 12.5 (19.7): 54.3.
+const BOUNDARY: f64 = 60.0;
 
 #[test]
 fn intersection_edges_carry_trims_within_tolerance_on_a_tangent_torus() {
@@ -47,19 +44,41 @@ fn intersection_edges_carry_trims_within_tolerance_on_a_tangent_torus() {
     let b = create_torus(&mut k, Point3::new(20.0, 22.5, 25.0), 10.0, 2.5).unwrap();
     let flags = MergeOptions::new(false, false, true, false, false);
     let op = BooleanOperation::from_code(3).unwrap();
+    k.work_counters.reset();
     let mut out = boolean_with_options(&mut k, a, b, op, flags).unwrap();
+    // the intersection edges on the torus take the intersector's trims, each carried only on
+    // its gap from the edge at equal parameters proved within the edge's tolerance (main
+    // dropped every such edge's curve again)
+    assert!(
+        k.work_counters.intersection_trims_carried() > 0,
+        "no intersection edge on the torus carried its trim"
+    );
     let r = &mut out.result;
     let mut best = f64::INFINITY;
     let mut area = f64::NAN;
+    let mut face = None;
     for f in faces(r, None).unwrap() {
         let a = face_area(&k, r, f, 1e-11).unwrap();
         if (a - EXACT).abs() < best {
             best = (a - EXACT).abs();
             area = a;
+            face = Some(f);
         }
     }
+    // How far the face's area may lie from [`EXACT`]: each trim lies within its edge's
+    // tolerance of the edge's curve (the carry's gate proves that for a carried trim, a drop
+    // holds it by construction), so it moves the face's boundary by at most the largest such
+    // tolerance `d`, and the area by at most `d` times the boundary's length; the area's own
+    // integration adds its tolerance, 1e-11.
+    let face = face.unwrap();
+    let mut d = 0.0_f64;
+    for e in edges(r, face, None, false, None).unwrap() {
+        d = d.max(r.edge(e).unwrap().tolerance);
+    }
+    let bound = d * BOUNDARY + 1e-11;
     assert!(
-        best <= AREA_BOUND,
-        "the torus face's area {area} is {best:e} from the exact {EXACT}, past {AREA_BOUND:e}"
+        best <= bound,
+        "the torus face's area {area} is {best:e} from the exact {EXACT}, past {bound:e} \
+         (edge tolerance {d:e})"
     );
 }

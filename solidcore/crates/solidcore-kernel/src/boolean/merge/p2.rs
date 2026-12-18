@@ -1124,7 +1124,9 @@ fn has_singular_side(k: &Kernel, surface: &Surface) -> Result<bool> {
 /// the new edge is the primary mate of the other edge that `MergeEdge` copied from it
 /// (one of [`Relations::copied_edges`]: the other operand's own edge, not one the
 /// intersection made or related, unless the other's trim ends at a singularity of the
-/// surface, where no drop of the edge can find the parameter), runs on a copy of its curve
+/// surface, where no drop of the edge can find the parameter, or the surface is a
+/// pole-free curved analytic one (a cylinder, a torus) and the trim's gap from the edge at
+/// equal parameters is proved within the edge's tolerance), runs on a copy of its curve
 /// (the same definition, [`Curve::same_definition`](crate::curve::curve::Curve::same_definition):
 /// a closed curve run the other way round, or a re-fit, is not one) over the same
 /// interval, has at least the other edge's tolerance, and the
@@ -1310,13 +1312,14 @@ fn copy_uv_trim_curves_of_other_face(
         // only where its same-parameter gap is proved within the new edge's tolerance
         // (`trim_same_parameter_deviation_bound`, enclosed over the whole interval: no sample
         // decides it); elsewhere the edge keeps MakeFace's trim. An edge MergeEdge did not
-        // copy (one the intersection made or related, carried above only on a free-form
-        // surface or at a singular end) is not gated, and its carry stays unproved: the
-        // intersector fitted the edge's curve from that trace at the trace's own parameters,
-        // so the trace is the curve's source rather than a stand-in for it (solidcraft#2992's
-        // traces lie up to 1.07e-5 from their edges at equal parameters, at the fit's
-        // tolerance 1e-5, and MakeFace's re-fit of them is the cusped trim the carry is there
-        // to avoid)
+        // copy (one the intersection made or related) on a free-form surface, or at a
+        // singular end, is not gated, and its carry stays unproved: the intersector fitted
+        // the edge's curve from that trace at the trace's own parameters, so the trace is the
+        // curve's source rather than a stand-in for it (solidcraft#2992's traces lie up to
+        // 1.07e-5 from their edges at equal parameters, at the fit's tolerance 1e-5, and
+        // MakeFace's re-fit of them is the cusped trim the carry is there to avoid). One the
+        // intersection made on a cylinder or a torus (`newly_carried`) is gated here as a
+        // copied edge is, and with no exact data to bound it keeps the drop
         if !made || newly_carried {
             let tol = new_record.tolerance;
             let gap = crate::topology::edgeuse::p3::trim_same_parameter_deviation_bound(
@@ -1340,6 +1343,9 @@ fn copy_uv_trim_curves_of_other_face(
             // a bound: a pair with no exact data keeps the drop, as before)
             if newly_carried && gap.is_none() {
                 continue;
+            }
+            if newly_carried {
+                k.work_counters.add_intersection_trim_carried();
             }
         }
         let copy = trim.copy(k)?;
