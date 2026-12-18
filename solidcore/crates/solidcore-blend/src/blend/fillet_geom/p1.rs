@@ -1460,6 +1460,20 @@ pub struct FilletBrep {
     geoms: Vec<FilletGeom>,
     /// `m_bEditingEnabled`.
     editing_enabled: bool,
+    /// Not upstream: the knees of the end ribs built at tangent ends
+    /// ([`FilletBrep::note_end_rib_knee`]).
+    end_rib_knees: Vec<EndRibKnee>,
+}
+
+/// Not upstream: the knee of a round's end rib at a tangent end its end surface crosses at
+/// a small angle (`tangent_end_rib::TangentEndRib::knee`), as points of the rib, which the
+/// result's edge along the rib is found by once the fillet faces are in the target.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EndRibKnee {
+    /// The rib's tangent end.
+    pub tangent_end: Point3,
+    /// The rib's point where the knee ends.
+    pub at: Point3,
 }
 
 impl Default for FilletBrep {
@@ -1487,7 +1501,18 @@ impl FilletBrep {
             vertexuses: BTreeMap::new(),
             geoms: Vec::new(),
             editing_enabled: true,
+            end_rib_knees: Vec::new(),
         }
+    }
+
+    /// Not upstream: notes the knee of an end rib just built ([`EndRibKnee`]).
+    pub fn note_end_rib_knee(&mut self, knee: EndRibKnee) {
+        self.end_rib_knees.push(knee);
+    }
+
+    /// Not upstream: the knees noted ([`FilletBrep::note_end_rib_knee`]), taken out.
+    pub fn take_end_rib_knees(&mut self) -> Vec<EndRibKnee> {
+        std::mem::take(&mut self.end_rib_knees)
     }
 
     /// `m_bEditingEnabled`.
