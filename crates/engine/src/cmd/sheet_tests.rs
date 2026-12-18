@@ -15104,3 +15104,63 @@ fn a_return_flange_on_a_slightly_skewed_upstand_builds_and_unfolds() {
     // small corner-mitre difference on the slightly longer skewed upstand/return.
     assert!((skew_vol - rect_vol - 36.0).abs() < 1.0, "skew {skew_vol} vs rect {rect_vol}");
 }
+
+/// #34871: an outside edge flange on the far edge of a mitred 90° flange (closed against a 45°
+/// flange) must end where that far edge meets the mitre, leaving one solid instead of a loose
+/// triangular prism below the mitred corner.
+#[test]
+fn outside_edge_flange_on_mitred_flange_far_edge_leaves_one_solid() {
+    let build = |extra: Value| {
+        let mut s = Session::default();
+        run(
+            &mut s,
+            "sheet.manage_rules",
+            json!({
+                "name": "S25",
+                "thickness": "2.5 mm",
+                "bend_radius": "2.5 mm",
+                "k_factor": 0.44,
+                "gap": "0.2 mm",
+                "corner_relief_shape": "round",
+                "corner_relief": "8 mm",
+                "active": true
+            }),
+        );
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 100]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "flip": true}));
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[100, 0, 0]], "height": "42.43 mm", "angle": "45 deg", "position": "inside", "flip": true, "name": "Diagonal"}),
+        );
+        run(
+            &mut s,
+            "sheet.flange",
+            json!({"type": "edge", "edges": [[0, 50, 0]], "height": "30 mm", "angle": "90 deg", "position": "inside", "flip": true, "name": "End"}),
+        );
+        let mut drip = json!({"type": "edge", "edges": [[0, 50, -30]], "height": "14.5 mm", "angle": "90 deg", "name": "Drip"});
+        if let (Some(dst), Some(src)) = (drip.as_object_mut(), extra.as_object()) {
+            for (k, v) in src {
+                dst.insert(k.clone(), v.clone());
+            }
+        }
+        run(&mut s, "sheet.flange", drip);
+        assert!(no_errors_or_warnings(&s), "{extra}: {:?}", s.model.results);
+        s
+    };
+
+    for (label, extra) in [("outside", json!({"position": "outside"})), ("inside_offset_5", json!({"position": "inside", "offset": "5 mm"}))] {
+        let mut s = build(extra);
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1, "{label}");
+        let body = &state.bodies[0].body;
+        assert!(body.validity().is_empty(), "{label}: {:?}", body.validity());
+        assert_eq!(body.shell_count(), 1, "{label}: expected a single solid, got {} shells", body.shell_count());
+        let f = flat(&mut s);
+        assert_eq!(f["outline"].as_array().map(Vec::len), Some(1), "{label}: flat outline: {f}");
+        run(&mut s, "sheet.unfold", json!({}));
+        assert_eq!(s.model.state().bodies[0].body.shell_count(), 1, "{label}: unfolded shell count");
+    }
+}
