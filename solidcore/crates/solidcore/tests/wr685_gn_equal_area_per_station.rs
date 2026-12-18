@@ -528,7 +528,13 @@ fn pipe_root_rounds_are_the_fork_s() {
 /// `summed`, counts, not times). Fork 5e8c9c1's gates, which also count its definition's
 /// evaluations: box edge 7 roots and 2 sums, boss root 13 and 680 (before smlib#109, 4720
 /// and 14215 roots, 10389 sums on the boss root). Before this port the same blends solved
-/// to the same bits (face nets and volume compared against #2274's head, 7ad58eb).
+/// to the same bits (face nets and volume compared against #2274's head, 7ad58eb). Since
+/// #13383 the intervals off the cells are widened to a grid matched to their width before
+/// they are summed and kept, so nearby ones share a sum: the boss root sums 91 times
+/// (531 at a33c418c3, gated at 680 there). Its sums are gated at 200, not 5% over: which
+/// side of a grid line an interval a few ulps wide falls on decides whether it shares a
+/// sum, so an unrelated last-bit change in a station's w can move the count by a few;
+/// 200 still fails at a33c418c3's 531.
 ///
 /// Every round is its definition: the box edge solves 2 roots, one for the net's stations
 /// (u from the radii's cosine) and one for the definition's (u from its station's wedge
@@ -573,7 +579,7 @@ fn equal_area_roots_and_sums_are_solved_once_each() {
             pick: [30.0 + d, 20.0 + d, 10.0],
             r: 2.0,
             most_roots: 10,
-            most_sums: 680,
+            most_sums: 200,
         },
     ];
     for Case {
@@ -590,6 +596,7 @@ fn equal_area_roots_and_sums_are_solved_once_each() {
         let e = pick(&k, &b, p);
         fillet_edges(&mut k, &mut b, &[e], r, 2, 2, GN_DEFAULT_THUMBWEIGHT).unwrap();
         let c = k.blend_counts.get();
+        eprintln!("{name}: {} roots, {} sums", c.area_roots, c.area_sums);
         // each key (order and u) is solved once: the operation's one memo, never cleared
         // below its cap, holds every root solved
         assert_eq!(
@@ -610,4 +617,58 @@ fn equal_area_roots_and_sums_are_solved_once_each() {
         // the memo is the operation's: the kernel keeps what it solved
         assert!(!k.blend_w_memo.borrow().is_empty(), "{name}");
     }
+}
+
+/// #13383: a curvature continuous (G2, equal area) round on a boss's rim, the issue's
+/// plate (80 x 50 x 8, an R12 boss 14 tall, R2 on its top edge). Every station of a round
+/// on a circular edge has nearly the same thumbweight, so the certificate's pieces ask
+/// for the area sums I(w) over nearly the same intervals of w, all off its cells' grid
+/// (a few ulps wide about the one w). Each such interval was summed on its own: 863 sums
+/// at a33c418c3, most of the round's time there. Widened outward to a grid matched to
+/// their width, nearby intervals share one sum: 189. And a span whose varying rows'
+/// least terms already hold every finer level over the target stops at that level
+/// instead of cutting its pieces finer. Neither weakens the certificate: the target is
+/// the same, and on this plate the same spans are certified and halved the same times.
+///
+/// The volume, derived: the plate and boss are `32000 + 2016 pi` (80 x 50 x 8, and
+/// `pi 12^2 14`). In each meridian plane the rim is a right-angle corner between two
+/// lines, and the equal area section takes off the R2 circle's area there by its
+/// definition, `A = 4 - pi` (`r^2 (1 - pi/4)`), inside the 2 x 2 corner square, whose
+/// radii from the boss's axis are 10 to 12. By Pappus the round takes off `2 pi rho A`,
+/// `rho` that area's centroid radius, so between `20 pi A` (53.94) and `24 pi A` (64.72).
+/// The volume measured here, 38271.11379759918 (62.34 taken off; 62.31 for the circular
+/// round's centroid, radius 11.55), is also pinned, within the integrator's 1e-7 relative
+/// as this file's other volumes: a regression pin, not a derivation (the CLI's volume of
+/// the same round, 38271.11379759919, was the same at a33c418c3 and after #13383).
+///
+/// The gate counts sums, not time: at most 300, well over today's 189 (which side of a
+/// grid line an interval a few ulps wide falls on can move the count by a few) and well
+/// under a33c418c3's 863, where the test fails. The test takes about 15 s under
+/// `--profile goldens` (the certified round's own time; #13383 is about that time).
+#[test]
+fn curvature_round_on_a_boss_rim_sums_shared_intervals_once() {
+    use std::f64::consts::PI;
+    let mut k = Kernel::new(&KernelOptions::default());
+    let plate = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 80.0, 50.0, 8.0).unwrap();
+    let boss = create_cylinder(&mut k, Point3::new(40.0, 25.0, 8.0), 12.0, 14.0).unwrap();
+    let mut b = boolean_union(&mut k, plate, boss).unwrap();
+    let e = pick(&k, &b, [28.0, 25.0, 22.0]);
+    fillet_edges(&mut k, &mut b, &[e], 2.0, 2, 2, GN_DEFAULT_THUMBWEIGHT).unwrap();
+    let c = k.blend_counts.get();
+    let v = volume_of(&k, &mut b);
+    eprintln!("boss rim: volume {v}, {} sums", c.area_sums);
+    let (body, area) = (32000.0 + 2016.0 * PI, 4.0 - PI);
+    let (least_off, most_off) = (20.0 * PI * area, 24.0 * PI * area);
+    assert!(
+        v >= body - most_off && v <= body - least_off,
+        "volume {v}: {} taken off, not in [{least_off}, {most_off}]",
+        body - v
+    );
+    let want = 38271.11379759918;
+    assert!((v - want).abs() <= 1e-7 * want, "volume {v} against {want}");
+    assert!(
+        (1..=300).contains(&c.area_sums),
+        "{} sums (863 before #13383)",
+        c.area_sums
+    );
 }

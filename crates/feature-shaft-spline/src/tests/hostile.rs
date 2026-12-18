@@ -6,6 +6,7 @@
 //! public function is there that the list does not name (or the list names one that is gone), and
 //! the sweep records every function it calls and fails when one on the list was not called: a new
 //! public function fails this test until the sweep calls it.
+use cad_geom::det::DetMath;
 use std::collections::BTreeSet;
 use std::f64::consts::PI;
 
@@ -753,7 +754,7 @@ fn sweep_refusals_and_bodies(s: &mut Sweep) {
     use crate::tests::common::plane_of;
     use cad_values::Vec3;
 
-    let body = solidcraft_kernel::route::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).ok();
+    let body = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 30.0).ok();
     let v = |k: usize| Vec3::new(arg(k), arg(k + 1), arg(k + 2));
     let plain =
         SeatFrame { plane: plane_of([0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]), inward: 1.0, room: 30.0, at: Vec3::new(10.0, 0.0, 15.0) };
@@ -836,7 +837,11 @@ fn sweep_seat_and_section(s: &mut Sweep) {
     let plain_face = RoundFace { axis_point: Vec3::ZERO, axis: Vec3::Z, radius: 10.0, start: 0.0, end: 30.0 };
     let tooth = [
         Piece::Arc { centre: [0.0, 0.0], radius: 10.0, start: -0.2, sweep: 0.4, role: Role::Tip },
-        Piece::Line { from: [10.0 * 0.2_f64.cos(), 10.0 * 0.2_f64.sin()], to: [8.0 * 0.3_f64.cos(), 8.0 * 0.3_f64.sin()], role: Role::Flank },
+        Piece::Line {
+            from: [10.0 * 0.2_f64.det_cos(), 10.0 * 0.2_f64.det_sin()],
+            to: [8.0 * 0.3_f64.det_cos(), 8.0 * 0.3_f64.det_sin()],
+            role: Role::Flank,
+        },
     ];
     for k in 0..HOSTILE.len() {
         let hostile_frame = plane_of(v(k), v(k + 3), v(k + 5));

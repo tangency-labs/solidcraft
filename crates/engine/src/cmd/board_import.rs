@@ -27,6 +27,7 @@
 //! no design of its own to hold it. The board's own options (`thickness`, `components`, `copper`,
 //! `silkscreen`, `holes`, `color`, `representation`) are `doc.open`'s, and only a board reads them.
 
+use cad_geom::det::DetMath;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -792,7 +793,7 @@ impl Edge {
                 stops
                     .windows(2)
                     .filter(|w| {
-                        let right = (from + (w[0] + w[1]) / 2.0).cos() > 0.0;
+                        let right = (from + (w[0] + w[1]) / 2.0).det_cos() > 0.0;
                         crosses(p, point(w[0]), point(w[1]), |p| {
                             let dy = p.y - c.y;
                             let h = (r * r - dy * dy).max(0.0).sqrt();
@@ -933,7 +934,7 @@ fn on_arc(pts: &[Vec2]) -> Option<Geom2> {
         if !near(q) || !near((p + q) * 0.5) {
             return None;
         }
-        let turn = (p - c).cross(q - c).atan2((p - c).dot(q - c));
+        let turn = (p - c).cross(q - c).det_atan2((p - c).dot(q - c));
         if sweep != 0.0 && turn * sweep < 0.0 {
             return None;
         }
@@ -1037,7 +1038,7 @@ impl Outline {
             // steps lies within `TRACE` of the arc the other tool draws.
             match (edge, e) {
                 (Edge::Arc { c, r, from, sweep, .. }, Some((i, j))) => {
-                    let mid = c + Vec2::new((from + sweep / 2.0).cos(), (from + sweep / 2.0).sin()) * r;
+                    let mid = c + Vec2::new((from + sweep / 2.0).det_cos(), (from + sweep / 2.0).det_sin()) * r;
                     let kept = arcs.entry((i, j)).or_default();
                     if kept.iter().any(|m| m.dist(mid) <= TRACE) {
                         repeated += 1;

@@ -166,6 +166,25 @@ fn a_path_gets_the_svg_written_to_it() {
     );
 }
 
+#[test]
+fn a_new_sheet_file_does_not_replace_an_existing_destination() {
+    let (mut s, sheet, _) = front_and_top();
+    let folder = Folder::new("drawing-export-new-file");
+    let path = folder.path("sheet.svg");
+    let sheet = ids::encode(sheet);
+    assert!(refused(&mut s, json!({"sheet": sheet, "new_file": true})).contains("needs a `path`"));
+
+    std::fs::write(&path, b"keep this file").unwrap();
+    refused(&mut s, json!({"sheet": sheet, "path": path, "new_file": true}));
+    assert_eq!(std::fs::read(&path).unwrap(), b"keep this file");
+    // Existing callers still replace the path they selected.
+    run(&mut s, CMD, json!({"sheet": sheet, "path": path}));
+    let expected = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    run(&mut s, CMD, json!({"sheet": sheet, "path": path, "new_file": true}));
+    assert_eq!(std::fs::read(&path).unwrap(), expected);
+}
+
 /// A PNG export stopped part way (the window's background export, cancelled once its first band is
 /// drawn) is refused and writes no file: the file is written only once the whole sheet is drawn.
 #[test]
@@ -216,6 +235,74 @@ fn a_view_with_hidden_lines_exports_dashed() {
     // round caps (`Dashes::under_round_caps`).
     assert_eq!(svg.matches("stroke-dasharray=\"2.75 1\" stroke-dashoffset=\"3.625\"").count(), 7, "{svg}");
     assert_eq!(svg.as_bytes(), scene_svg(&s, sheet).as_slice());
+    // A file's lines are black unless asked for by kind (#18991): `lines: kinds` draws each hidden
+    // line in the hidden lines' colour (#18989), with the same dashes. A print is black too.
+    let [r, g, b] = solidcraft_io::paper::SheetLines::LIGHT.hidden;
+    let hidden = format!("stroke=\"#{r:02X}{g:02X}{b:02X}\" stroke-width");
+    assert_eq!(svg.matches(&hidden).count(), 0, "black when not asked: {svg}");
+    let kinds = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "kinds"}))["svg"].as_str().unwrap().to_string();
+    let dashed = "stroke-dasharray=\"2.75 1\" stroke-dashoffset=\"3.625\"";
+    assert_eq!((kinds.matches(&hidden).count(), kinds.matches(dashed).count()), (7, 7), "kinds keeps the same dashes: {kinds}");
+    assert_eq!(run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "lines": "black"}))["svg"].as_str(), Some(svg));
+    let print: crate::schema::drawing_export::PrintParams = serde_json::from_value(json!({"path": "Drawing.pdf"})).unwrap();
+    assert_eq!(print.lines, crate::schema::drawing_export::ExportLines::Black, "a print's lines are black when not asked");
+    assert!(refused(&mut s, json!({"sheet": ids::encode(sheet), "lines": "blue"})).contains("lines"));
+    // Your own hidden line colour (Preferences › Design › Drawings) in place of ours, by kind of line;
+    // none in black, chosen or by default.
+    let colours = json!({"hidden": [0x12, 0x34, 0x56]});
+    let mine = json!({"sheet": ids::encode(sheet), "lines": "kinds", "line_colours": colours.clone()});
+    let chosen = run(&mut s, CMD, mine)["svg"].as_str().unwrap().to_string();
+    assert_eq!((chosen.matches("stroke=\"#123456\" stroke-width").count(), chosen.matches(&hidden).count()), (7, 0), "{chosen}");
+    for lines in [json!("black"), Value::Null] {
+        let mut params = json!({"sheet": ids::encode(sheet), "line_colours": colours.clone()});
+        if !lines.is_null() {
+            params["lines"] = lines;
+        }
+        assert!(!run(&mut s, CMD, params)["svg"].as_str().unwrap().contains("#123456"));
+    }
+    assert!(refused(&mut s, json!({"sheet": ids::encode(sheet), "line_colours": {"ink": [0, 0, 0]}})).contains("ink"));
+}
+
+/// A hole through a slot whose floor leans 2.5 µm over its 6.2 mm width meets it in a long, nearly
+/// straight piece of ellipse. Once the bar is turned and moved, its iso view used to take that piece
+/// for an arc of a circle far off the sheet and refuse the whole sheet ("non-finite or excessive
+/// coordinate", #33502); it is drawn with the rest.
+#[test]
+fn an_iso_view_of_a_hole_meeting_a_slightly_leaning_floor_exports() {
+    let mut s = Session::default();
+    let floor = json!([
+        [-3.10294, 8.3],
+        [3.102941171047, 8.299997522549],
+        [3.102941171047, 13],
+        [4, 13],
+        [4, 15],
+        [15, 15],
+        [15, -15],
+        [-15, -15],
+        [-15, 15],
+        [-4, 15],
+        [-4, 13],
+        [-3.10294, 13]
+    ]);
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "S1"})),
+        ("sketch.line", json!({"points": floor, "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S1", "profiles": [0], "distance": 580, "direction": "symmetric", "body_name": "B"})),
+        ("sketch.create", json!({"plane": "YZ", "name": "S2"})),
+        ("sketch.circle.center", json!({"center": [0.023, 240], "radius": 10.5})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S2", "profiles": [0], "distance": 40, "direction": "symmetric", "operation": "cut"})),
+        ("solid.move", json!({"bodies": ["B"], "matrix": [0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0]})),
+        ("solid.move", json!({"bodies": ["B"], "translate": [1350, 320, 760]})),
+        ("drawing.create", json!({})),
+        ("drawing.view.base", json!({"view": "iso", "scale": "1:5", "position_mm": [200, 150], "sheet": "Sheet 1"})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let reply = run(&mut s, CMD, json!({"sheet": "Sheet 1"}));
+    let statuses: Vec<_> = reply["views"].as_array().unwrap().iter().map(|v| v["status"].clone()).collect();
+    assert_eq!(statuses, [json!("drawn")], "{reply}");
 }
 
 /// An offset section cuts on both parallel legs. The front view's horizontal axis is model X,
@@ -254,6 +341,37 @@ fn a_sheet_with_an_offset_section_exports_both_cuts() {
         let hatch = hatches.iter().find(|h| h["body"] == body).unwrap();
         assert!(hatch["strokes"].as_u64().is_some_and(|n| n > 0), "{hatch}");
     }
+}
+
+/// A half section exports and is drawn (#13046): the line cuts along Z = 10 to X = 20 and turns up,
+/// so the section looks down on the box's left half cut, hatched, and its right half whole.
+#[test]
+fn a_sheet_with_a_half_section_exports_its_one_cut() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Block"}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": ids::encode(sheet), "view": "front", "scale": "1:1", "position_mm": [150, 150]}));
+    let section = run(
+        &mut s,
+        "drawing.view.section",
+        json!({
+            "parent": front["view"],
+            "line": {"kind": "half", "points": [[-10, 10], [20, 10], [20, 30]], "arrows": "right"},
+            "place": {"at": [150, 90]},
+        }),
+    );
+    let params = json!({"sheet": ids::encode(sheet)});
+    let exported = run(&mut s, CMD, params.clone());
+    let view = exported["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    assert_eq!(view["status"], "drawn", "{view}");
+    assert_eq!(exported["svg"].as_str().unwrap().as_bytes(), scene_svg(&s, sheet).as_slice());
+
+    let scene = run(&mut s, "drawing.scene", params);
+    let view = scene["views"].as_array().unwrap().iter().find(|v| v["view"] == section["view"]).unwrap();
+    let hatches = view["hatches"].as_array().unwrap();
+    assert_eq!(hatches.len(), 1, "{view}");
+    assert!(hatches[0]["body"] == "Block" && hatches[0]["strokes"].as_u64().is_some_and(|n| n > 0), "{view}");
 }
 
 /// An outline edge of a section, in the model: whether it runs level on paper, its midpoint
@@ -339,6 +457,7 @@ fn a_lost_edge_is_excused_by_its_length_against_the_tolerance() {
     assert_eq!(unexcused_losses(&all, &[edge(true, 0.0, 0.0, 0.3)], tol, size), all.to_vec());
 }
 
+#[cfg(feature = "solidcore")]
 /// An offset section of a box is cut exactly, closed with the view saying so, or refused in
 /// words, at every part size and jog, and never drawn as less than it is with nothing said.
 ///
@@ -1600,6 +1719,41 @@ fn a_shaded_views_picture_follows_the_parts_colour() {
     assert_eq!(red, coloured(&mut s, "#ff0000"));
 }
 
+/// A front view and its projected top view use the same assigned colour without lighting. The
+/// SVG keeps each view's visible edges over its picture, and a saved drawing keeps the style.
+#[test]
+fn unlit_views_export_assigned_colours_with_visible_edges() {
+    let (mut s, sheet, [front, top]) = front_and_top();
+    in_the_model(
+        &mut s,
+        "appearance.assign",
+        json!({"bodies": ["Block"], "color": "#d9813c", "pbr": {"metallic": 0.0, "roughness": 0.85, "dielectric_ior": 1.5}}),
+    );
+    run(&mut s, "drawing.view.edit", json!({"view": ids::encode(front), "set": {"visual_style": "unlit_visible"}}));
+
+    let assigned = [0xd9, 0x81, 0x3c, 0xff];
+    let reply = run(&mut s, CMD, json!({"sheet": ids::encode(sheet)}));
+    let svg = reply["svg"].as_str().unwrap();
+    for view in [front, top] {
+        let marker = format!("<g data-object=\"{view}\" data-kind=\"view\">");
+        let group = svg.split_once(&marker).unwrap().1.split_once("</g>").unwrap().0;
+        let (image, edges) = group.split_once("data:image/png;base64,").unwrap().1.split_once('"').unwrap();
+        assert!(edges.contains("<path "), "view {view} has visible edges over the image");
+        let bytes = solidcraft_doc::canvas::base64_decode(image).unwrap();
+        let picture = image::load_from_memory(&bytes).unwrap().into_rgba8();
+        assert_eq!(picture.get_pixel(picture.width() / 2, picture.height() / 2).0, assigned, "view {view}");
+    }
+
+    let drawing = s.drawing("test").unwrap().id;
+    let mut opened = reopened(&mut s, drawing, "unlit-views.sc");
+    let bytes = exported(&mut opened, json!({"sheet": ids::encode(sheet), "format": "png", "colour": "rgb", "dpi": 50.8}));
+    let png = image::load_from_memory(&bytes).unwrap().into_rgba8();
+    // Two pixels per millimetre on A3 landscape, measured down from the sheet's top.
+    for y in [150, 220] {
+        assert_eq!(png.get_pixel(300, 2 * (297 - y)).0, assigned, "view centred at (150, {y})");
+    }
+}
+
 #[test]
 fn sheet_sketch_statuses_and_supported_strokes_reach_the_export() {
     let (mut s, sheet, _) = front_and_top();
@@ -1639,7 +1793,7 @@ fn failed_sheet_sketches_are_named_before_any_file_is_written() {
     run(&mut s, "sketch.line", json!({"points": [["Inset", "30"], ["Inset + 40", "30"]], "infer": false}));
     run(&mut s, "sketch.finish", json!({}));
     // The stored sketch is admissible, but its source can later become unresolved. Exercise
-    // the exporter guard with that source failure; unsupported centerlines are refused on entry.
+    // the exporter guard with that source failure.
     s.doc_mut().params.iter_mut().find(|param| param.name == "Inset").unwrap().expr = "Missing + 1 mm".into();
     s.drawing("test").unwrap().validate().unwrap();
     let scene = run(&mut s, "drawing.scene", json!({"sheet": ids::encode(sheet)}));
@@ -1765,9 +1919,11 @@ fn milestone_plate() -> (Session, [u64; 3], Vec<(Value, Value, Value)>) {
 #[test]
 fn the_milestone_plate_exports_the_same_after_it_is_saved_and_opened() {
     let (mut s, _, dimensions) = milestone_plate();
-    let svg = run(&mut s, CMD, json!({"sheet": "Sheet 1"}))["svg"].clone();
     let drawing = s.drawing("test").unwrap().id;
     let mut opened = reopened(&mut s, drawing, "plate.solidcraft");
+    // Saved, the design takes its file's name, which its title block shows (#19009): the sheet
+    // is exported once it has its name.
+    let svg = run(&mut s, CMD, json!({"sheet": "Sheet 1"}))["svg"].clone();
     assert_eq!(run(&mut opened, CMD, json!({"sheet": "Sheet 1"}))["svg"], svg);
     for (dimension, value, text) in dimensions {
         let read = run(&mut opened, "drawing.dimension.inspect", json!({"dimension": dimension}));
@@ -1828,6 +1984,9 @@ fn the_milestone_plate_follows_its_model_and_undo_brings_its_sheet_back() {
     let (mut s, views, _) = milestone_plate();
     let drawing = s.drawing("test").unwrap().id;
     let sheet = |s: &mut Session| run(s, CMD, json!({"sheet": "Sheet 1"}))["svg"].clone();
+    // Saved first, the design takes its file's name, which its title block shows (#19009); each
+    // case saves to the same file, which never renames it.
+    reopened(&mut s, drawing, "plate.solidcraft");
     let before = sheet(&mut s);
     let (wide, plate) = (WIDE_VIEWS, PLATE_VIEWS);
     // The page drawn first, so each close keeps its lines to come back, as in the window.
@@ -1845,7 +2004,7 @@ fn the_milestone_plate_follows_its_model_and_undo_brings_its_sheet_back() {
         // The sheet the edit gives, and the same from the file.
         let after = sheet(&mut s);
         assert_ne!(after, before, "case {case}");
-        let mut opened = reopened(&mut s, drawing, &format!("case-{case}.solidcraft"));
+        let mut opened = reopened(&mut s, drawing, "plate.solidcraft");
         assert_eq!(sheet(&mut opened), after, "case {case}: opened again");
         in_the_model(&mut s, "edit.undo", json!({}));
         assert_eq!(sheet(&mut s), before, "case {case}: undone");
@@ -1899,6 +2058,9 @@ fn read_and_shown(s: &mut Session, dimensions: &[Value]) -> (Vec<Option<String>>
 fn the_milestone_plate_runs_the_m2_checkpoint_by_commands_alone() {
     let (mut s, views, made) = milestone_plate();
     let drawing = s.drawing("test").unwrap().id;
+    // The checkpoint is about views and dimensions. Its title block documents nothing: a held
+    // drawing's views wait for an update, while the design's mass in a title block follows the model.
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "documents": null}));
     let dimensions: Vec<Value> = made.into_iter().map(|(id, ..)| id).collect();
     let texts = |given: [Option<&str>; 3]| given.map(|t| t.map(str::to_string)).to_vec();
     let plate = texts([Some("100.00"), Some("80.00"), Some("Ø10.00")]);
@@ -2212,6 +2374,27 @@ fn print_is_the_whole_drawings_pdf() {
         let message = s.execute("drawing.print", &p).unwrap_err().to_string();
         assert!(message.contains(why), "{p}: {message}");
     }
+}
+
+/// #31807: a sheet left out of printing (`excluded.print`) is not in Print's PDF, from the command
+/// and from the app's own print; an export still writes every sheet. With every sheet left out,
+/// Print refuses.
+#[test]
+fn print_leaves_out_the_sheets_not_printed() {
+    let (mut s, first, _) = front_and_top();
+    let second = run(&mut s, "drawing.sheet.add", json!({"excluded": {"print": true}}))["sheet"].clone();
+    let folder = Folder::new("drawing-print-excluded");
+    let path = folder.path("Drawing.pdf");
+    let printed = run(&mut s, "drawing.print", json!({"path": path}));
+    assert_eq!(printed["pages"], json!([ids::encode(first)]), "only the printed sheet: {printed}");
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(super::print_pdf(&mut s).unwrap().bytes, bytes, "the app's print: the same bytes");
+    let (exported, _) = export_file(&mut s, json!({"format": "pdf"}));
+    assert_eq!(exported["pages"], json!([ids::encode(first), second]), "an export writes every sheet: {exported}");
+    run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(first), "excluded": {"print": true}}));
+    let message = s.execute("drawing.print", &json!({"path": path})).unwrap_err().to_string();
+    assert!(message.contains("every sheet is left out of printing"), "{message}");
+    assert!(super::print_pdf(&mut s).unwrap_err().to_string().contains("every sheet is left out of printing"));
 }
 
 /// What `drawing.check` lists as outside the sheet: for one sheet, or for every sheet.
@@ -2543,4 +2726,52 @@ fn a_signed_designs_export_names_the_signed_save_it_came_from() {
     let later = folder.path("Later.pdf");
     let stamp = run(&mut s, CMD, json!({"sheet": ids::encode(sheet), "format": "pdf", "path": later}))["stamp"].clone();
     assert!(stamp.get("signer").is_none() && stamp["line"].as_str().unwrap().ends_with("| Not signed"), "{stamp}");
+}
+
+/// The sheet's SVG for a box with the views `place` makes, without the object ids each group names
+/// (a PDF doesn't hold them).
+fn svg_without_ids(place: impl FnOnce(&mut Session, &str)) -> String {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 30, "height": 16, "corner": [-25, -15, 0]}));
+    run(&mut s, "drawing.create", json!({}));
+    let sheet = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    place(&mut s, &sheet);
+    let svg = run(&mut s, CMD, json!({"sheet": sheet}))["svg"].as_str().unwrap().to_string();
+    assert_eq!(svg.matches("data-kind=\"view\"").count(), 2, "both views draw");
+    let mut parts = svg.split("data-object=\"");
+    let start = parts.next().unwrap_or_default().to_string();
+    parts.fold(start, |all, part| all + part.split_once('"').map_or(part, |(_, rest)| rest))
+}
+
+/// #30857: view ids are random, so the order they sort in must not show in the file.
+#[test]
+fn the_same_drawing_made_again_exports_the_same_bytes() {
+    let export = || {
+        svg_without_ids(|s, sheet| {
+            let top = run(s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [150, 180]}));
+            let line = json!({"kind": "full", "points": [[-30, 0], [30, 0]], "arrows": "right"});
+            run(s, "drawing.view.section", json!({"parent": top["view"], "line": line, "place": {"at": [150, 80]}}));
+        })
+    };
+    let first = export();
+    // Each build sorts its two views either way round: twelve all agreeing by chance is 1 in 2048.
+    for _ in 0..11 {
+        assert_eq!(export(), first);
+    }
+}
+
+/// Two views with one centre have no position to tell them apart by: what they drew does.
+#[test]
+fn views_sharing_a_centre_export_the_same_bytes_too() {
+    let export = || {
+        svg_without_ids(|s, sheet| {
+            for view in ["top", "front"] {
+                run(s, "drawing.view.base", json!({"sheet": sheet, "view": view, "scale": "1:1", "position_mm": [150, 100]}));
+            }
+        })
+    };
+    let first = export();
+    for _ in 0..11 {
+        assert_eq!(export(), first);
+    }
 }

@@ -9,17 +9,18 @@ version bump and no patch release for every merge.
 ## Names and deployment
 
 Every release asset, binary, installer product name and package uses the SolidCraft name
-(`solidcraft-<version>-linux-<arch>.AppImage`, `SolidCraft-<version>-windows-x64.exe`,
+(`solidcraft-<version>-linux-<arch>.AppImage`, `solidcraft-<version>-windows-x64.msi`,
 `solidcraft-cli` archives, …). The old name survives only in the shims listed in
 [compatibility.md](compatibility.md) (the end-of-life Flatpak refs of the old Linux app ID, the legacy `.zsync` and `.flatpakrepo`
 copies, the deprecated old-name CLI alias); keep them until that document says they can go. Do not
 rewrite published assets, checksums, tags or historical release notes of earlier versions.
 
-The raw `SolidCraft-<version>-windows-x64.exe` (about 400 MB uncompressed) is still published
-because SolidCraft 0.53 and older update a standalone `.exe` from it. From 0.54 the updater takes
-the same `solidcraft.exe` from `solidcraft-windows-x64-portable.zip` instead and uses the raw
-`.exe` only when a release has no zip. Stop publishing the raw `.exe` two minor releases after
-that updater shipped (from 0.56), and say so in that release's notes.
+The raw `SolidCraft-<version>-windows-x64.exe` (about 400 MB uncompressed) is no longer published,
+from 0.58.0 on. From 0.54 the updater updates a standalone `.exe` from the same `solidcraft.exe` in
+`solidcraft-windows-x64-portable.zip`, and reads the raw `.exe` only from older releases that have
+no zip; keep that fallback. SolidCraft 0.53 and older look only for the raw `.exe`, so their
+Download button opens the release page: those installs download a newer version once by hand
+(the `.msi`, or the portable zip's `solidcraft.exe`). The 0.58.0 release notes say so.
 
 The main installers (`.msi`, portable `.zip`, `.dmg`, `.AppImage`, `.deb`, `.rpm`, `.flatpak`, `.snap`) are
 also attached without the version in their names, for example `solidcraft-windows-x64.msi` and
@@ -90,11 +91,33 @@ deployment. The stable Flatpak repository is not automatically updated with nigh
    format changes of designs (`crates/doc/src/format/pending/*.rs`) and of drawings
    (`crates/doc/src/drawing/format/pending/*.rs`) into each one's next `v<N>/` folder, so the
    release writes and reads those numbers for good, and does nothing for a family with nothing
-   pending. Commit the move with the version files. (CONTRIBUTING.md, "Changing the design
-   file format".)
+   pending. It then folds the kernel's pending result changes
+   (`crates/kernel/src/result_versions/pending/*.txt`) into the `BASE` table of
+   `crates/kernel/src/result_versions.rs`, which leaves every number as it was. Commit both with
+   the version files. (CONTRIBUTING.md, "Changing the design file format" and "Changing a kernel
+   result".)
 4. Run `cargo xtask ci` and the packaging checks in `.github/workflows/packaging-lint.yml`.
    Commit the version files through the normal review flow and land them on `main`.
    Do not use `[skip ci]`. Record the exact commit SHA to release. If it changes, revalidate it.
+5. Open the version PR from the owner's account on a branch named `release-<version>` (for
+   example `release-0.62.0` or `release-0.40.0-rc.4`), cut from current `main` and holding steps 2
+   and 3 and nothing else: any other fix goes in its own PR. Nothing is tested again for it:
+   - On the PR, Select checks replays the release steps on the PR's merge base
+     (`scripts/ci/release_pr.py`) and compares the result with the PR's tree, file by file. The
+     only difference it allows is text that names a moved format file by its new `v<N>/` folder
+     instead of `pending/`. When the tree matches, nothing else runs but the `Release version PR`
+     job, which marks the head as a verified version PR. The title is never read. A PR from
+     another account, a fork or another branch name, or with any other change, runs the normal
+     pull request CI.
+   - The merge batch takes a release PR alone, directly on `main` (`batch/<id>-release-jump`).
+     When the batch is that head on the very `main` it was cut from (a merge commit or a
+     fast-forward; the batch's tree is what is checked), Select checks says so
+     and `ci` passes without running anything: the result is tested `main` plus the deterministic
+     version bump and fold. If `main` moved since the cut, the batch fails and asks for a re-cut:
+     run steps 2 and 3 again on current `main` and push. The release build itself proves it
+     compiles.
+   - The push to `main` that lands it does not test it either; it builds the caches the new
+     Cargo.lock needs (`warm`).
 
 ## Build the draft
 
@@ -234,9 +257,13 @@ for 7 days (`solidcraft-<shortsha>-<platform>`).
 
 - Actions > Test build > Run workflow: a `ref` (default `main`) and a platform (`windows-portable`,
   `linux-appimage`, `macos-dmg` or `all`), or `gh workflow run test-build.yml -f ref=<ref> -f platform=<platform>`.
+  The ref must be a branch or tag of this repository, or a commit already on main or release; a fork
+  PR's commit is refused (use the label).
 - On a pull request, a maintainer adds `build:windows`, `build:linux`, `build:macos` or `build:all`.
-  The PR's head is built (fork PRs too, with no secrets), one comment on the PR is edited with the
-  artifact link and the SHA, and the label comes off so it can be added again.
+  The PR's head is built (fork PRs too) on `pull_request`, so a fork's build has no secrets, a
+  read-only token and only its own PR's cache. Then `test-build-comment.yml` edits one comment on the
+  PR with the artifact link and the SHA, and takes the label off so it can be added again. Read the
+  diff before adding a label: the PR's code runs on our runners.
 
 The packaging is the release's own scripts. The Windows build is just the portable zip
 (`solidcraft.exe` and the CLI), Linux is the x86_64 AppImage, macOS is an ad-hoc signed Apple Silicon

@@ -11,7 +11,23 @@ use crate::schema::tests::assert_keys;
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<AddParams>(),
-        &["decimals", "dry_run", "kind", "line_through_mm", "offset_mm", "override_text", "text", "text_to_mm", "tolerance", "view"],
+        &[
+            "decimals",
+            "dry_run",
+            "first_end",
+            "fraction_denominator",
+            "kind",
+            "length_format",
+            "line_through_mm",
+            "offset_mm",
+            "override_text",
+            "second_end",
+            "text",
+            "text_height",
+            "text_to_mm",
+            "tolerance",
+            "view",
+        ],
     );
     assert_keys(input_schema_for::<InspectParams>(), &["dimension"]);
     assert_keys(input_schema_for::<EditParams>(), &["dimension", "set"]);
@@ -22,13 +38,18 @@ fn schemas_and_the_key_check_agree() {
             "decimals",
             "diameter",
             "direction",
+            "first_end",
+            "fraction_denominator",
+            "length_format",
             "line_through_mm",
             "offset_mm",
             "other_side",
             "override_text",
             "reading",
+            "second_end",
             "targets",
             "text",
+            "text_height",
             "text_to_mm",
             "tolerance",
         ],
