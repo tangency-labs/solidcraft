@@ -47,10 +47,10 @@ pub(crate) enum RoundsOf {
 /// rounded edges and the rounds' history renumbered to the moved bodies' faces and edges.
 #[derive(Debug)]
 pub(crate) struct MovedRounds {
-    /// The rounds of the body that was moved.
-    of: std::sync::Arc<RoundsOf>,
-    /// That body's own history (over the body before its rounds, unless those carry a step).
-    history: Option<std::sync::Arc<History>>,
+    /// The body that was moved, with its rounds and its own history (over the body before its
+    /// rounds, unless those carry a step). A saved model keeps it, with `matrix`, and moves its
+    /// rounds again when read ([`Body::with_rounds_moved_from`]).
+    from: Body,
     /// The move's history: the moved body over the body that was moved.
     moved: std::sync::Arc<History>,
     matrix: [[f64; 4]; 4],
@@ -72,6 +72,14 @@ impl RoundsOf {
         match self {
             RoundsOf::Made(r) => Some(r),
             RoundsOf::Moved(_) => None,
+        }
+    }
+
+    /// The body a move carried these rounds from, and the move's matrix; `None` for rounds made.
+    pub(crate) fn moved_from(&self) -> Option<(&Body, [[f64; 4]; 4])> {
+        match self {
+            RoundsOf::Made(_) => None,
+            RoundsOf::Moved(m) => Some((&m.from, m.matrix)),
         }
     }
 }
@@ -111,8 +119,8 @@ fn renumbering(h: &History, counts: (usize, usize)) -> Option<Renumbering> {
 
 impl MovedRounds {
     fn make(&self) -> Option<Rounds> {
-        let r = self.of.get()?;
-        let step = r.step.as_deref().or(self.history.as_deref()).filter(|h| h.operands == 1)?;
+        let r = self.from.rounds.as_deref()?.get()?;
+        let step = r.step.as_deref().or(self.from.history()).filter(|h| h.operands == 1)?;
         let before = match crate::ops::transform_matrix(&r.before, self.matrix) {
             Ok(b) => b,
             Err(e) => {
@@ -163,11 +171,11 @@ impl MovedRounds {
 /// (a rigid motion or a reflection: the rounds are the same rounds there), so a later round at a
 /// corner where they meet blends them again as on `body`. They are moved when first asked for.
 pub(crate) fn moved_rounds(body: &Body, mut moved: Body, matrix: [[f64; 4]; 4]) -> Body {
-    let (Some(of), Some(history)) = (body.rounds.clone(), moved.history.clone()) else { return moved };
+    let (Some(_), Some(history)) = (body.rounds.as_ref(), moved.history.clone()) else { return moved };
     if !crate::placement::keeps_lengths(&matrix) {
         return moved;
     }
-    let carried = MovedRounds { of, history: body.history.clone(), moved: history, matrix, made: std::sync::OnceLock::new() };
+    let carried = MovedRounds { from: body.clone(), moved: history, matrix, made: std::sync::OnceLock::new() };
     moved.rounds = Some(std::sync::Arc::new(RoundsOf::Moved(carried)));
     moved
 }
