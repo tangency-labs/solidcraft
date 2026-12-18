@@ -8638,6 +8638,129 @@ mod tests {
         s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"))
     }
 
+    /// Each body's name, volume, stamped component and recorded component.
+    fn stamped(model: &solidcraft_doc::Model, doc: &solidcraft_doc::Document) -> Vec<(String, i64, u64, u64)> {
+        let state = model.state();
+        let bodies = state.bodies.iter();
+        let mut shown: Vec<_> = bodies
+            .map(|b| {
+                let volume = (b.body.volume_at(1e-3).unwrap() * 10.0).round() as i64;
+                (b.name.clone(), volume, b.component, doc.model_body_component(b))
+            })
+            .collect();
+        shown.sort();
+        shown
+    }
+
+    /// The session's kept model, which is what a fresh evaluation of its design gives.
+    fn as_fresh(s: &Session, case: &str) -> Vec<(String, i64, u64, u64)> {
+        let mut fresh = solidcraft_doc::Model::new();
+        fresh.evaluate(&s.doc);
+        assert_eq!(stamped(&s.model, &s.doc), stamped(&fresh, &s.doc), "{case}");
+        stamped(&s.model, &s.doc)
+    }
+
+    /// #33535: Break Link puts an inserted design's bodies in its components by their records
+    /// alone. A later cut must work on them there, in the session and in the design saved and
+    /// opened again, with its model cache and without.
+    #[test]
+    fn a_cut_after_break_link_sees_bodies_in_their_subcomponents() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-records-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unit.solidcraft");
+        let mut source = Session::default();
+        run(&mut source, "component.create", json!({"name": "P", "parent": "root", "activate": true}));
+        run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "One"}));
+        run(&mut source, "file.save", json!({"path": path}));
+        let cut = json!({"length": 4, "width": 4, "height": 10, "corner": [2, 2, 5], "operation": "cut"});
+        for cache in [true, false] {
+            let mut host = Session::default();
+            run(&mut host, "component.insert_design", json!({"path": path, "structure": true}));
+            run(&mut host, "component.break_link", json!({"component": "unit"}));
+            as_fresh(&host, "link broken");
+            let broken = dir.join(format!("broken-{cache}.solidcraft"));
+            run(&mut host, "file.save", json!({"path": broken, "cache": cache}));
+            run(&mut host, "component.activate", json!({"component": "P"}));
+            run(&mut host, "solid.box", cut.clone());
+            let live = as_fresh(&host, "cut");
+            assert_eq!(live.iter().map(|b| (b.0.as_str(), b.1)).collect::<Vec<_>>(), [("One", 9200)], "cache {cache}");
+
+            let saved = dir.join(format!("cut-{cache}.solidcraft"));
+            run(&mut host, "file.save", json!({"path": saved, "cache": cache}));
+            let bytes = std::fs::read(&saved).unwrap();
+            let reader = solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&bytes[..])).unwrap();
+            assert_eq!(reader.has_model_cache(), cache);
+            let mut reopened = Session::default();
+            run(&mut reopened, "doc.open", json!({"path": saved}));
+            assert_eq!(as_fresh(&reopened, "reopened"), live, "cache {cache}");
+
+            // Cut only after opening the design as it was saved with the link just broken.
+            let mut later = Session::default();
+            run(&mut later, "doc.open", json!({"path": broken}));
+            as_fresh(&later, "opened after break");
+            run(&mut later, "component.activate", json!({"component": "P"}));
+            run(&mut later, "solid.box", cut.clone());
+            assert_eq!(as_fresh(&later, "cut after opening"), live, "cache {cache}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #33535: Update Links after the linked design moved a body to another component leaves the
+    /// kept model as a fresh evaluation makes it.
+    #[test]
+    fn update_links_after_a_body_changed_component_restamps_it() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-link-moved-body-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("unit.solidcraft");
+        let mut source = Session::default();
+        run(&mut source, "component.create", json!({"name": "Q", "parent": "root", "activate": false}));
+        run(&mut source, "component.create", json!({"name": "P", "parent": "root", "activate": true}));
+        run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "One"}));
+        run(&mut source, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Two"}));
+        run(&mut source, "file.save", json!({"path": path}));
+        let mut host = Session::default();
+        run(&mut host, "component.insert_design", json!({"path": path, "structure": true}));
+        let before = as_fresh(&host, "inserted");
+        run(&mut source, "component.move_bodies", json!({"bodies": ["Two"], "component": "Q"}));
+        run(&mut source, "file.save", json!({}));
+        run(&mut host, "component.update_links", json!({}));
+        assert_ne!(as_fresh(&host, "updated"), before);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #33535: a file whose saved model holds a body in another component than the design
+    /// records is shown as saved, by every way a file is opened: nothing is evaluated for it
+    /// (`provisional_from` says it shows a model "without evaluating anything"). The next
+    /// evaluation puts the model right, and a later default-scope cut works as on a fresh one.
+    #[test]
+    fn opening_a_file_with_stale_component_stamps_evaluates_nothing_until_the_next_evaluation() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "P", "parent": "root", "activate": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "One"}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [6, 0, 0], "body_name": "Two"}));
+        let part = s.doc.components.iter().find(|c| c.name == "P").map(|c| c.id).unwrap();
+        let mut file = s.model.saved(&s.doc).expect("the model is saved");
+        for body in file.records["model_bodies"].as_array_mut().unwrap() {
+            if body["name"] == "Two" {
+                body["component"] = json!(part);
+            }
+        }
+        let doc = (*s.doc).clone();
+        let opened = [
+            ("provisional_from", Session::provisional_from(doc.clone(), &file).expect("shown")),
+            ("opened", Session::opened(doc.clone(), Some(&file))),
+        ];
+        for (how, mut opened) in opened {
+            assert_eq!(opened.model.last_recomputed, 0, "{how}: nothing is evaluated to show the saved model");
+            assert!(!opened.model.is_current(&opened.doc), "{how}: the stale model does not stand");
+            assert!(opened.model.state().bodies.iter().any(|b| b.name == "Two" && b.component == part), "{how}: shown as saved");
+            let doc = opened.doc.clone();
+            opened.model.evaluate(&doc);
+            assert_eq!(as_fresh(&opened, how), stamped(&opened.model, &doc), "{how}");
+            assert!(opened.model.is_current(&doc), "{how}");
+        }
+    }
+
     fn save_box(path: &Path, height: f64) {
         let mut part = Session::default();
         run(&mut part, "solid.box", json!({"length": 10, "width": 20, "height": height, "body_name": "Plate"}));

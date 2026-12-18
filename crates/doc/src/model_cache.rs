@@ -2345,6 +2345,14 @@ impl Model {
             poses,
             ..Model::default()
         };
+        // A file may hold results from before the design recorded a body in another component
+        // (#33535). Opening shows the saved model as it is and evaluates nothing for that: the
+        // records it was stamped from stay unknown, so the next evaluation checks every kept
+        // state and evaluates again from the first stale one. Only the states the file did not
+        // keep are evaluated here, as before, the kept ones taken as they stand. None of the
+        // stale model goes into the cache as what these inputs give.
+        model.stamped_records = model.stamps_hold(doc).then(|| doc.body_components.clone());
+        let stale = model.stamped_records.is_none();
         if skip_unkept_eval {
             drop(pass1_cache);
             log::info!(
@@ -2355,7 +2363,12 @@ impl Model {
         } else if unkept > 0 || posed {
             drop(pass1_cache);
             // The features whose state the file did not keep, each evaluated again from the state
-            // before it: nothing else in the model is missing then.
+            // before it: nothing else in the model is missing then. A stale model's kept states
+            // are taken as they stand for this, so that only the missing ones are evaluated; the
+            // next evaluation checks them all again.
+            if stale {
+                model.stamped_records = Some(doc.body_components.clone());
+            }
             model.evaluate(doc);
             // Backfill `feature_bodies` on any reused saved states that followed an omitted state
             // in a thinned file written before `feature_bodies` was saved.
@@ -2371,6 +2384,9 @@ impl Model {
                     }
                 }
             }
+            if stale {
+                model.stamped_records = None;
+            }
             log::info!(
                 "the saved model kept the states of {} of {} features: {} evaluated again",
                 model.results.len().saturating_sub(unkept),
@@ -2382,7 +2398,8 @@ impl Model {
             let mut before = model.empty.clone();
             let mut cache_stepper = super::CaptureStepper::new(doc, &vals);
             let mut cache_joints = std::collections::BTreeMap::new();
-            if let Ok(mut cache) = model.cache.lock() {
+            // A stale model's results are not what these inputs give: none goes into the cache.
+            if let (false, Ok(mut cache)) = (stale, model.cache.lock()) {
                 for (i, (f, r)) in doc.features.iter().zip(&model.results).enumerate().filter(|(_, (_, r))| !r.skipped && r.error.is_none()) {
                     if let Some(s) = cache_stepper.as_mut() {
                         s.flush_for_feature(f, &before);
@@ -2417,7 +2434,7 @@ impl Model {
                     }
                 }
             }
-        } else if let Some(cache) = pass1_cache {
+        } else if let Some(cache) = pass1_cache.filter(|_| !stale) {
             model.cache = Arc::new(std::sync::Mutex::new(cache));
             model.component_keys = pass1_component_keys;
         }
