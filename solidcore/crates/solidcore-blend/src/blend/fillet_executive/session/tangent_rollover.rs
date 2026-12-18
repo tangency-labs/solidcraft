@@ -838,7 +838,43 @@ fn roll_solver_surface(
     Ok(())
 }
 
-/// The ball's sections of `solver` at each of `ts` along `curve`, its filleted edge's curve
+/// A Join that moves onto the continuation of a seam. The new face
+/// must carry a connected span from the fixed end through the middle
+/// of the edge. A face carrying only a tip is not the support of the
+/// round, even if it is the first neighbour in the face's edge order.
+#[derive(Clone, Copy)]
+struct GridSpan {
+    rail: usize,
+    face: FaceId,
+    join_at_start: bool,
+}
+
+impl GridSpan {
+    /// An off-face section may be in the tail replaced by the Join.
+    /// Keep the middle and reject a gap followed by a return to the face.
+    fn trim(
+        self,
+        kept: &mut core::ops::Range<usize>,
+        i: usize,
+        middle: usize,
+        outside: bool,
+    ) -> bool {
+        if !outside {
+            return kept.contains(&i);
+        }
+        if self.join_at_start && i == kept.start && i < middle {
+            kept.start += 1;
+            true
+        } else if !self.join_at_start && i > middle {
+            kept.end = kept.end.min(i);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// The ball's sections of `solver` along its filleted edge on the retained span
 /// (each solved from the one before as its fallback guess), or `None` where one is not found
 /// or is not the ball of radii `offsets` there ([`is_ball_at`], each rail's contact read past
 /// its base's domain where `past_domain` says).
@@ -848,11 +884,23 @@ fn sections(
     solver: &mut SolverObject,
     offsets: &[f64; 2],
     past_domain: [bool; 2],
-    curve: &Curve,
-    ts: &[f64],
+    sides: &Sides,
+    grid: Option<GridSpan>,
 ) -> Result<Option<Vec<TsectPnt>>> {
+    let curve = &sides.curve;
+    let middle = sides.ts.len() / 2;
+    let mut kept = 0..sides.ts.len();
+    // The Join's old endpoint belongs to the neighbouring round.
+    if let Some(span) = grid {
+        if span.join_at_start {
+            let _ = kept.next();
+        } else {
+            let _ = kept.next_back();
+        }
+    }
     let mut out: Vec<TsectPnt> = Vec::new();
-    for &t in ts {
+    let mut previous_outside = None;
+    for (i, &t) in sides.ts.iter().enumerate().take(kept.end).skip(kept.start) {
         k.check_cancelled(OP)?;
         // on the trace's domain, extended past a closed surface's seam, as on main: a proposal
         // that fires and is not accepted after the trace is refused (`RailLeavesFace`), not
@@ -867,16 +915,39 @@ fn sections(
             solver,
             curve,
             t,
-            out.last(),
+            previous_outside.as_ref().or_else(|| out.last()),
             SeamDomain::Extended,
         )?
         else {
             return Ok(None);
         };
-        if !is_ball_at(k, target, solver, offsets, past_domain, curve, t, &section)? {
+        let mut read_past = past_domain;
+        if let Some(span) = grid {
+            let uv = section.uv_pos(side_of(span.rail));
+            let outside = off(classify(k, target, span.face, uv, target.tolerance())?);
+            if !span.trim(&mut kept, i, middle, outside) {
+                return Ok(None);
+            }
+            if outside {
+                // Check the discarded section against the continued surface.
+                // Clamping its contact to the face would test a different ball.
+                let Some(past) = read_past.get_mut(span.rail) else {
+                    return Err(defect(SOLVER_OFFSETS, SM_ERR_NULL_POINTER));
+                };
+                *past = true;
+            }
+        }
+        if !is_ball_at(k, target, solver, offsets, read_past, curve, t, &section)? {
             return Ok(None);
         }
-        out.push(section);
+        // A discarded section can seed the next solve, but is never
+        // a witness for coverage or offset regularity.
+        if kept.contains(&i) {
+            previous_outside = None;
+            out.push(section);
+        } else {
+            previous_outside = Some(section);
+        }
     }
     Ok(Some(out))
 }
@@ -1196,7 +1267,8 @@ const LIMIT_BISECTIONS: usize = 40;
 /// rolls over when its contact lies off its face (`inputs.faces`) at every one, and some edge of
 /// that face, tangent to the face beyond within `inputs.tangency`
 /// (`sm_TestManifoldTangentRollover`), has a face beyond that carries the ball at every one
-/// ([`carried`]). The first such edge in the face's edge order is taken. Where both sides roll
+/// ([`carried`]). At a grid the Join can move and shorten that span ([`grid_rollover`]).
+/// The first such edge in the face's edge order is taken. Where both sides roll
 /// over, the ball rolled on both faces beyond together must be carried too, or neither side
 /// rolls. The ball is solved only while a side with a tangent edge may still roll over (none
 /// where neither face has one), a probe that fails finds no rollover ([`probe`]), and the solver
@@ -1240,7 +1312,7 @@ fn rails_wholly_past(
             } else {
                 &mut *target
             };
-            if carried(k, on, solver, inputs, &sides, &sides.ts, trial)? {
+            if carried(k, on, solver, inputs, &sides, None, trial)? {
                 *slot = Some(rollover);
                 break;
             }
@@ -1252,7 +1324,7 @@ fn rails_wholly_past(
         } else {
             &mut *target
         };
-        if !carried(k, on, solver, inputs, &sides, &sides.ts, out)? {
+        if !carried(k, on, solver, inputs, &sides, None, out)? {
             return Ok(none);
         }
     }
@@ -1383,8 +1455,8 @@ fn grid_contact(
 /// to the adjacent round, not to this one.
 ///
 /// Only propose the change when the original rail was wholly off, both
-/// ends are joined and the new face carries every section except the one
-/// replaced by the Join. The new end must solve on the continuation.
+/// ends are joined and the new face carries a connected span through
+/// the middle from the retained end. The new end must solve on the continuation.
 /// As for every sampled proposal,
 /// the complete trimmed rail is checked by `rolled_rails_on_their_faces`.
 fn grid_rollover(
@@ -1492,15 +1564,13 @@ fn grid_rollover(
                 continue;
             };
             *slot = Some(*r);
-            // Keep the opposite end. Only the section at the old Join
-            // is outside the span the new support must carry.
-            let span = if [u, v].contains(&a) {
-                sides.ts.split_last().map(|(_, rest)| rest)
-            } else {
-                sides.ts.split_first().map(|(_, rest)| rest)
+            // The moving Join can pass several of the old sections.
+            let span = GridSpan {
+                rail,
+                face: r.face,
+                join_at_start: ![u, v].contains(&a),
             };
-            let Some(span) = span else { continue };
-            if carried(k, target, solver, inputs, sides, span, trial)? {
+            if carried(k, target, solver, inputs, sides, Some(span), trial)? {
                 grids.push(end);
                 return Ok(Some((
                     trial,
@@ -1757,7 +1827,7 @@ fn sides_wholly_off(
 }
 
 /// Whether the faces beyond carry the ball rolled on them on the sides `rollovers` names, at
-/// every one of `sides`'s sections: solved with each such side's offset surface on its face
+/// each retained section: solved with each such side's offset surface on its face
 /// beyond's surface (its sign following the normals across the edge), each such side's contact
 /// lies on that face, and that face's offset by the ball does not fold there ([`offset_folds`]).
 /// A trial that fails is not carried ([`probe`]). The solver is as before after.
@@ -1771,14 +1841,14 @@ fn carried(
     solver: &mut SolverObject,
     inputs: &Inputs,
     sides: &Sides,
-    ts: &[f64],
+    grid: Option<GridSpan>,
     rollovers: [Option<Rollover>; 2],
 ) -> Result<bool> {
     let saved = solver.base().offsets_data()?;
     let saved_rolled = solver.base().rolled_faces;
     let saved_edges = solver.base().rolled_edges;
     let trial = probe(carried_rolled(
-        k, target, solver, inputs, sides, ts, rollovers,
+        k, target, solver, inputs, sides, grid, rollovers,
     ));
     solver.base_mut().set_offsets_data(&saved)?;
     solver.base_mut().rolled_faces = saved_rolled;
@@ -1902,7 +1972,7 @@ fn carried_rolled(
     solver: &mut SolverObject,
     inputs: &Inputs,
     sides: &Sides,
-    ts: &[f64],
+    grid: Option<GridSpan>,
     rollovers: [Option<Rollover>; 2],
 ) -> Result<bool> {
     // each rolled side's fan surface and its v range, for an edge the ball rolls onto
@@ -1943,15 +2013,7 @@ fn carried_rolled(
             *past = r.onto_edge;
         }
     }
-    let Some(rolled) = sections(
-        k,
-        target,
-        solver,
-        &inputs.offsets,
-        past_domain,
-        &sides.curve,
-        ts,
-    )?
+    let Some(rolled) = sections(k, target, solver, &inputs.offsets, past_domain, sides, grid)?
     else {
         return Ok(false);
     };
@@ -2129,7 +2191,7 @@ fn offset_proved_regular(
 /// Sv|` (`II` is the unnormalised form over `X`) where `A = X I - d II'` is: `A11 > 0` and
 /// `det A > 0`. Both are proved on boxes by rounded interval arithmetic
 /// ([`crate::blend::fillet_section::interval`]) over the partials' enclosures
-/// ([`nurbs_partials_over_box`]), each box within one polynomial piece (the box is first cut
+/// ([`nurbs_partials_over_box_centred`]), each box within one polynomial piece (the box is first cut
 /// at the knot lines inside it), at every point of the box: no point is sampled and no sign is
 /// carried across a knot, where a C1 surface's curvature can jump. A box neither proved nor
 /// refused is halved across `u` or `v`, whichever halving leaves it nearer to proved; a box
@@ -2288,7 +2350,11 @@ fn unfolded_on(
     use crate::blend::fillet_section::interval::Ivl;
     use crate::blend::fillet_section::series::V3;
     let dot = |a: V3<Ivl>, b: V3<Ivl>| a.x * b.x + a.y * b.y + a.z * b.z;
-    let Ok(p) = crate::blend::fillet_section::certificate::nurbs_partials_over_box(
+    // Translation leaves every derivative used below unchanged, but
+    // bounding a rational quotient relative to the world origin lets
+    // its weight variation magnify the distance to the origin. Centre
+    // the quotient on the piece to keep the enclosure local.
+    let Ok(p) = crate::blend::fillet_section::certificate::nurbs_partials_over_box_centred(
         net, ua, ub, va, vb, 2, 0,
     ) else {
         return Unfolded::Refused;
@@ -3483,19 +3549,49 @@ mod tests {
     use super::*;
     use crate::surface::surface::SurfaceKind;
 
+    #[test]
+    fn a_grid_join_can_move_past_sections_but_cannot_hide_a_hole() {
+        // With the old Join at section 8, the support must include
+        // sections 0 through 4. Reverse the parameterisation as well.
+        for join_at_start in [false, true] {
+            let span = GridSpan {
+                rail: 0,
+                face: FaceId::from_index(0),
+                join_at_start,
+            };
+            let covers = |missing: &[usize]| {
+                let mut kept = if join_at_start { 1..9 } else { 0..8 };
+                kept.clone().all(|i| {
+                    let j = if join_at_start { 8 - i } else { i };
+                    span.trim(&mut kept, i, 4, missing.contains(&j))
+                })
+            };
+            assert!(covers(&[]));
+            assert!(covers(&[5, 6, 7]));
+            assert!(!covers(&[4, 5, 6, 7]));
+            assert!(!covers(&[5, 7]));
+            assert!(!covers(&[0]));
+        }
+    }
+
     /// A cylinder's offset toward its axis folds past its radius, and away from it never: the
     /// bound proves the offset regular at 4.5 toward the axis of a radius 5 cylinder and away
     /// from it at 20, and not at 5.1 toward it.
     #[test]
     fn a_cylinder_s_offset_is_proved_regular_below_its_radius_only() {
+        check_cylinder_offsets(Point3::new(0.0, 0.0, 0.0));
+    }
+
+    /// The offset proof used to run out of subdivisions far from the origin.
+    #[test]
+    fn translating_a_cylinder_preserves_the_offset_proof() {
+        check_cylinder_offsets(Point3::new(350.0, -200.0, 110.0));
+    }
+
+    fn check_cylinder_offsets(origin: Point3) {
         let mut k = Kernel::default();
-        let b = crate::primitive::api_primitives::create_cylinder(
-            &mut k,
-            Point3::new(0.0, 0.0, 0.0),
-            5.0,
-            10.0,
-        )
-        .unwrap();
+        let b =
+            crate::primitive::api_primitives::create_cylinder(&mut k, origin, 5.0, 10.0).unwrap();
         let face = b
             .faces()
             .ids()
@@ -3527,7 +3623,7 @@ mod tests {
             )
             .unwrap();
         // the offset along the normal that moves toward the axis
-        let inward = if p.x * n.x + p.y * n.y > 0.0 {
+        let inward = if (p.x - origin.x) * n.x + (p.y - origin.y) * n.y > 0.0 {
             -1.0
         } else {
             1.0

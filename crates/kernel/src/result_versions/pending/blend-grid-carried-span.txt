@@ -1,0 +1,1 @@
+blend: carry tangent grid rounds over the span retained after the seam moves

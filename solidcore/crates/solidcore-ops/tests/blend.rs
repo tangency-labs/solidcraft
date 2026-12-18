@@ -29234,6 +29234,16 @@ fn round_slot_at(
     r: f64,
     select: impl FnOnce(&Body, &mut Vec<usize>),
 ) -> Body {
+    round_slot_from(floor, nose_radius, r, select, make_box)
+}
+
+fn round_slot_from(
+    floor: f64,
+    nose_radius: f64,
+    r: f64,
+    select: impl FnOnce(&Body, &mut Vec<usize>),
+    make_box: impl Fn([f64; 3], [f64; 3]) -> solidcore_ops::Result<Body>,
+) -> Body {
     use solidcore_ops::{boolean::boolean, BooleanOp};
     let block = make_box([-20., 10., 0.], [40., 20., 11.]).unwrap();
     let pocket = make_box([-21., 9., 5.], [42., 16., 12.]).unwrap();
@@ -29391,6 +29401,29 @@ fn check_taper_normals(cut: &Body, floor: f64, r: f64) -> solidcore_record::brep
         assert!(peak < angle, "r={r}, edge {}: {peak} degrees", seam.edge);
     }
     record
+}
+
+/// A grid Join moves more than one probe interval. The old section
+/// beside it lies outside the new support and will be cut away. Build
+/// the same stock from primitives and from rectangular extrusions.
+#[test]
+fn a_tangent_grid_join_can_move_past_more_than_one_section() {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+    let extruded = |[x, y, z]: [f64; 3], [w, d, h]: [f64; 3]| {
+        let p = [[x, y, z], [x + w, y, z], [x + w, y + d, z], [x, y + d, z]];
+        let path = [0, 1, 2, 3].map(|i| Curve::Line {
+            start: p[i],
+            end: p[(i + 1) % 4],
+        });
+        extrude(&path, [0., 0., 1.], h, 0., DraftCorner::default(), true)
+    };
+    for (floor, nose, r) in [(5., 4., 0.5), (3., 2., 0.5), (5., 3., 5_f64.hypot(2.) - 5.)] {
+        let cut = round_slot_from(floor, nose, r, |_, _| {}, extruded);
+        check_taper_normals(&cut, floor, r);
+    }
+    let cut = round_slot_at(5., 4., 0.5, |_, edges| edges.reverse());
+    check_taper_normals(&cut, 5., 0.5);
 }
 
 /// The largest normal turn is between sections, away from the point.
