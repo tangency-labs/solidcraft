@@ -382,7 +382,7 @@ thread_local! {
 /// What [`build`] made of the planned columns.
 enum Built {
     /// The body built, and the faces the blend made, by index in its face list.
-    Made(Body, Vec<usize>),
+    Made(Box<Body>, Vec<usize>),
     /// (tangency-labs/solidcraft#18424) Not built, a wall's foot left open on its cylinder:
     /// the blend of the narrowing face is refused as too large on the part without the walls
     /// (the kernel's reason, where it gives one), or the walls carried on take back all it
@@ -604,7 +604,7 @@ fn build(
         }
         Ok(Ok(Some(made)))
     })??;
-    Ok(made.map(|made| Built::Made(out, made)))
+    Ok(made.map(|made| Built::Made(Box::new(out), made)))
 }
 
 #[cfg(test)]
