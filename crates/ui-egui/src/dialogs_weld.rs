@@ -216,6 +216,22 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                     let text = tr!(app, "ui.weld.notice.concavity_past_standard", throat = &throat, size = &size, source = source);
                     Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.concavity_past_standard", text: Some(text), action: None })
                 }
+                "stack_differs" => {
+                    let word = |name: &str| told.words.iter().find(|(n, _)| *n == name).map(|(_, w)| w.as_str());
+                    let (sheets, first) = (word("sheets")?, word("first")?);
+                    let (spot, count, first_count) =
+                        (format!("{:.0}", value("spot")?), format!("{:.0}", value("count")?), format!("{:.0}", value("first_count")?));
+                    let text = tr!(
+                        app,
+                        "ui.weld.notice.stack_differs",
+                        spot = &spot,
+                        sheets = sheets,
+                        count = &count,
+                        first = first,
+                        first_count = &first_count
+                    );
+                    Some(WeldNotice { kind: NoticeKind::Warn, message: "ui.weld.notice.stack_differs", text: Some(text), action: None })
+                }
                 _ => None,
             }
         })

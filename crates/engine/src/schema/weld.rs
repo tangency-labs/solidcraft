@@ -902,7 +902,9 @@ pub struct WeldStatusEntry {
     /// a hole, cope or notch, and is built in `stretches` stretches, `length` mm in all;
     /// hole_under_toe: a hole lies under a toe of joint `joint`'s bead in the part `part`, and the
     /// bead is built over it; concavity_past_standard: the concave face takes joint `joint`'s
-    /// throat to `throat` mm, under `size` mm, the throat of its legs, outside `source`).
+    /// throat to `throat` mm, under `size` mm, the throat of its legs, outside `source`;
+    /// stack_differs: spot `spot` goes through `count` sheets, the first spot through
+    /// `first_count`, 2T or 3T, #24180 W49).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<WeldStatusNote>,
 }
@@ -912,7 +914,8 @@ pub struct WeldStatusNote {
     pub code: String,
     pub values: std::collections::BTreeMap<String, f64>,
     /// Words the note names (hole_under_toe: `part`, the part the hole is in;
-    /// concavity_past_standard: `source`, the standard's rows).
+    /// concavity_past_standard: `source`, the standard's rows; stack_differs: `sheets` and `first`,
+    /// the parts of that spot's stack and of the first spot's, top sheet first).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub words: std::collections::BTreeMap<String, String>,
 }

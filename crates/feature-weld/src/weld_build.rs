@@ -125,6 +125,15 @@ pub enum WeldNotice {
     /// its builder lays its bead along a span; a spot, plug, stud or surfacing weld has no length
     /// to lay them along, and a tack weld is laid out by its own length and pitch or count.
     SpansNotShown,
+    /// A spot weld's spots do not all go through the same sheets (#24180 W49): spot `spot`
+    /// (1-based, in the order picked) goes through `sheets`, the first spot through `first`, each
+    /// by its part's name, top sheet first. A stack of two is 2T, of three 3T. Every spot builds
+    /// on its own stack all the same.
+    StackDiffers {
+        spot: usize,
+        sheets: Vec<String>,
+        first: Vec<String>,
+    },
 }
 
 /// A notice as the user is told it ([`WeldNotice::told`]): a stable code the panel words, and the
@@ -156,6 +165,11 @@ impl WeldNotice {
             WeldNotice::HoleUnderToe { joint, part } => {
                 Some(Told { code: "hole_under_toe", values: vec![("joint", *joint as f64)], words: vec![("part", part.clone())] })
             }
+            WeldNotice::StackDiffers { spot, sheets, first } => Some(Told {
+                code: "stack_differs",
+                values: vec![("spot", *spot as f64), ("count", sheets.len() as f64), ("first_count", first.len() as f64)],
+                words: vec![("sheets", sheets.join(", ")), ("first", first.join(", "))],
+            }),
             _ => None,
         }
     }
@@ -1152,6 +1166,22 @@ fn resistance_spot_site(sheets: &[&Body], face: usize, at: [f64; 3], d: f64) -> 
     }
 }
 
+/// The notices of the spots whose stack, the parts named in `orders` (one per spot, top sheet
+/// first), is not the first spot's (#24180 W49).
+fn stack_differs(orders: &[Vec<usize>], parts: &[(&str, &Body)]) -> Vec<WeldNotice> {
+    let names = |order: &[usize]| order.iter().filter_map(|&i| parts.get(i)).map(|(name, _)| (*name).to_owned()).collect::<Vec<_>>();
+    let Some(first) = orders.first() else {
+        return Vec::new();
+    };
+    orders
+        .iter()
+        .enumerate()
+        .skip(1)
+        .filter(|(_, order)| *order != first)
+        .map(|(i, order)| WeldNotice::StackDiffers { spot: i + 1, sheets: names(order), first: names(first) })
+        .collect()
+}
+
 /// `notice` (sheets by their place in `order`) as the weld's notice, naming the part.
 fn fit_up(notice: SpotNotice, projection: Option<usize>, order: &[usize], parts: &[(&str, &Body)]) -> WeldNotice {
     let sheet = match notice {
@@ -1201,6 +1231,8 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     let picked_below = named_sheets.iter().any(|&i| i != top);
     let d = size(s, "d")?;
     let mut built = BuiltWeld { bodies: Vec::new(), notices: Vec::new() };
+    // each spot's sheets, top sheet first, to tell a stack unlike the first spot's (W49)
+    let mut orders: Vec<Vec<usize>> = Vec::new();
     match heat(s)? {
         Heat::Resistance => {
             for &(face, at) in &places {
@@ -1216,6 +1248,7 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
                     }
                 })?;
                 let sheets: Vec<&Body> = order.iter().map(|&i| parts[i].1).collect();
+                orders.push(order.clone());
                 match on {
                     SpotOn::Exact { site, notices } => {
                         let style = spot_look(s).style().within(d, site.room);
@@ -1234,7 +1267,8 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
         }
         Heat::Fusion(shape) => {
             for &(face, at) in &places {
-                let (site, _) = on_stack(top, face, &named_sheets, picked_below, at, parts, |sheets| Ok(spot_site(sheets, 0, face, at, d)?))?;
+                let (site, order) = on_stack(top, face, &named_sheets, picked_below, at, parts, |sheets| Ok(spot_site(sheets, 0, face, at, d)?))?;
+                orders.push(order);
                 let thicknesses = site.sheets.iter().map(|x| x.thickness).collect();
                 let weld = FusionWeld { start: site.at, path: Vec::new(), normal: site.normal, thicknesses, width: d, shape, depth: FUSION_DEPTH };
                 let f = fusion_weld(&weld)?;
@@ -1269,6 +1303,7 @@ fn spot(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
     if built.bodies.is_empty() {
         return Err(WeldBuildRefusal::Picks("a spot weld needs a place on the top sheet in `point`"));
     }
+    built.notices.extend(stack_differs(&orders, parts));
     Ok(built)
 }
 
