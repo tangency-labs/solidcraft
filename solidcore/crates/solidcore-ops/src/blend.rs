@@ -3793,7 +3793,6 @@ fn blend_impl_in(
                 && corners == Corners::Filled
                 && edge_turns.is_empty()
                 && !any_swept(turn, edge_turns)
-                && !sizes_fitted()
             {
                 // the kernel error noted so far (the refusal's) put back where this gives up: the
                 // heal's own failures are not the blend's
