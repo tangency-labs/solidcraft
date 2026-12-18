@@ -78,6 +78,71 @@ fn uv_line(p0: Point2, p1: Point2, ivl: Extent1d) -> Result<Curve> {
     Ok(Curve::from(bs))
 }
 
+/// The largest cell coordinate [`corners_apart`] bins a corner by: below `2^40` the rounding of a
+/// coordinate over the cell width moves it by at most `2^-13` of a cell.
+const CORNER_CELL_LIMIT: f64 = 1_099_511_627_776.0;
+
+/// Whether every two of `verts` lie farther apart than `gap`, by the same distance test as
+/// comparing every pair. Each corner is compared only with those binned in its own cell and the
+/// 26 around it, of a grid `2 gap` wide (in a `BTreeMap`, so the order is the same on every run):
+/// two corners within `gap` lie at most half a cell apart on each axis, and with rounding still
+/// at most one cell, so no close pair is missed. Until a close pair is found every cell holds
+/// corners more than `gap` apart, a bounded few, so the scan costs a map lookup per corner
+/// instead of a comparison per pair. Corners off the grid's range (a cell coordinate at or past
+/// [`CORNER_CELL_LIMIT`], or not finite), or a `gap` that is not positive, are compared pair by
+/// pair as before. Cancellation is polled once per corner.
+fn corners_apart(k: &Kernel, verts: &[Point3], gap: f64) -> Result<bool> {
+    let close = |a: Point3, b: Point3| (a - b).length() <= gap;
+    let cell = 2.0 * gap;
+    let cells: Option<Vec<[i64; 3]>> = if cell > 0.0 && cell.is_finite() {
+        verts
+            .iter()
+            .map(|p| {
+                let c = [p.x, p.y, p.z].map(|x| (x / cell).floor());
+                c.iter()
+                    .all(|x| x.abs() < CORNER_CELL_LIMIT)
+                    .then(|| c.map(|x| x as i64))
+            })
+            .collect()
+    } else {
+        None
+    };
+    let Some(cells) = cells else {
+        for (i, &a) in verts.iter().enumerate() {
+            k.check_cancelled(OP)?;
+            for &b in verts.iter().skip(i + 1) {
+                if close(a, b) {
+                    return Ok(false);
+                }
+            }
+        }
+        return Ok(true);
+    };
+    let mut grid: BTreeMap<[i64; 3], Vec<usize>> = BTreeMap::new();
+    for (i, (&p, &[cx, cy, cz])) in verts.iter().zip(&cells).enumerate() {
+        k.check_cancelled(OP)?;
+        for dx in -1..=1_i64 {
+            for dy in -1..=1_i64 {
+                for dz in -1..=1_i64 {
+                    // |c| < 2^40: no step leaves i64.
+                    let key = [
+                        cx.saturating_add(dx),
+                        cy.saturating_add(dy),
+                        cz.saturating_add(dz),
+                    ];
+                    for &j in grid.get(&key).map_or(&[][..], Vec::as_slice) {
+                        if close(*at(verts, j)?, p) {
+                            return Ok(false);
+                        }
+                    }
+                }
+            }
+        }
+        grid.entry([cx, cy, cz]).or_default().push(i);
+    }
+    Ok(true)
+}
+
 /// Checks if the profile is a clean single closed planar loop in one half-plane of the axis with
 /// no curve on the axis, returning `(e_radial, corner_points, signed_area_rz)`.
 fn closed_meridian_loop(
@@ -134,11 +199,9 @@ fn closed_meridian_loop(
         if (end_i - next_start).length() > tol {
             return Ok(None);
         }
-        for j in (i + 1)..n {
-            if (*at(&verts, i)? - *at(&verts, j)?).length() <= 10.0 * tol {
-                return Ok(None);
-            }
-        }
+    }
+    if !corners_apart(k, &verts, 10.0 * tol)? {
+        return Ok(None);
     }
     let twice_area = verts
         .iter()
@@ -831,4 +894,163 @@ pub(super) fn try_sweep_pieces_direct(
         brep,
         walls: wall_faces,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{axis_reach, nurbs_of, screw_of};
+    use super::*;
+    use crate::kernel::CancelToken;
+    use crate::math::det;
+
+    const ORIGIN: Point3 = Point3::new(0.0, 0.0, 0.0);
+
+    /// A closed polygon in the half-plane `y = 0, x > 0`, corners `(r, z)`.
+    fn polygon(rz: &[(f64, f64)]) -> Vec<Curve> {
+        rz.iter()
+            .zip(rz.iter().cycle().skip(1))
+            .map(|(&(ar, az), &(br, bz))| {
+                Curve::from(
+                    Line::create_line_segment(
+                        3,
+                        Point3::new(ar, 0.0, az),
+                        Point3::new(br, 0.0, bz),
+                        None,
+                    )
+                    .unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    /// [`closed_meridian_loop`] of the polygon `rz` swept a quarter turn about `+z`.
+    fn meridian_loop(
+        k: &Kernel,
+        profile: &[Curve],
+        pitch: f64,
+        tol: f64,
+    ) -> Result<Option<(Vec3, Vec<Point3>, f64)>> {
+        let walls = profile.iter().map(nurbs_of).collect::<Result<Vec<_>>>()?;
+        let m = screw_of(ORIGIN, Vec3::Z, pitch, 0.25, tol)?;
+        let (reach, farthest) = axis_reach(&walls, m.o, m.k);
+        let axial = vec![false; profile.len()];
+        closed_meridian_loop(k, profile, &walls, &axial, &m, reach, farthest, tol)
+    }
+
+    /// Every pair compared, as the scan did before it was binned.
+    fn every_pair_apart(verts: &[Point3], gap: f64) -> bool {
+        verts.iter().enumerate().all(|(i, &a)| {
+            verts
+                .iter()
+                .skip(i + 1)
+                .all(|&b| !((a - b).length() <= gap))
+        })
+    }
+
+    /// The binned corner scan answers as comparing every pair does: corners well apart, pairs
+    /// just within and just past the gap across cell faces, edges and corners, corners far off
+    /// the grid's range and not finite, and a gap of nought.
+    #[test]
+    fn the_corner_scan_answers_as_every_pair_does() {
+        let k = Kernel::default();
+        let gap = 1e-4;
+        let cell = 2.0 * gap;
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut next = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut sets: Vec<(Vec<Point3>, f64)> = Vec::new();
+        // well apart: a fine ring, as a finely segmented profile's corners lie
+        let ring: Vec<Point3> = (0..4000)
+            .map(|i| {
+                let a = TAU * f64::from(i) / 4000.0;
+                Point3::new(5.0 + det::cos(a), 0.0, det::sin(a))
+            })
+            .collect();
+        sets.push((ring.clone(), gap));
+        // a pair across every kind of cell boundary, just within and just past the gap
+        for scale in [0.999_999, 1.0, 1.000_001] {
+            for (dx, dy, dz) in [
+                (1.0, 0.0, 0.0),
+                (0.0, 1.0, 0.0),
+                (0.0, 0.0, 1.0),
+                (0.6, 0.8, 0.0),
+                (
+                    0.577_350_269_189_625_8,
+                    0.577_350_269_189_625_8,
+                    0.577_350_269_189_625_8,
+                ),
+                (-0.6, 0.0, -0.8),
+            ] {
+                for base in [
+                    Point3::new(
+                        cell * 7.0 - 0.3 * gap,
+                        cell * 3.0 - 0.2 * gap,
+                        -cell * 2.0 - 0.1 * gap,
+                    ),
+                    Point3::new(cell * 7.0 - 1e-9, cell * 3.0 - 1e-9, -cell * 2.0 - 1e-9),
+                    Point3::new(-cell * 11.0, cell * 5.0, cell * 1e6),
+                ] {
+                    let d = Vec3::new(dx, dy, dz) * (gap * scale);
+                    let mut set = ring.clone();
+                    set.push(base);
+                    set.push(base + d);
+                    sets.push((set, gap));
+                }
+            }
+        }
+        // random clouds, some dense enough to hold close pairs
+        for (n, size) in [(200, 1.0), (200, 0.004), (2000, 0.05), (30, 0.0003)] {
+            let set = (0..n)
+                .map(|_| Point3::new(size * next(), size * next(), size * next()))
+                .collect();
+            sets.push((set, gap));
+        }
+        // off the grid's range, not finite, and a gap of nought (compared pair by pair)
+        let far = Point3::new(1e300, 0.0, 0.0);
+        sets.push((
+            vec![far, far + Vec3::X * 1e290, Point3::new(1.0, 0.0, 0.0)],
+            gap,
+        ));
+        sets.push((
+            vec![far, Point3::new(1.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)],
+            gap,
+        ));
+        let nan = Point3::new(f64::NAN, 0.0, 0.0);
+        sets.push((vec![nan, nan, Point3::new(1.0, 0.0, 0.0)], gap));
+        sets.push((ring.clone(), 0.0));
+        let twin = vec![Point3::new(1.0, 0.0, 0.0), Point3::new(1.0, 0.0, 0.0)];
+        sets.push((twin, 0.0));
+        let mut close = 0;
+        for (i, (set, gap)) in sets.iter().enumerate() {
+            let expected = every_pair_apart(set, *gap);
+            close += usize::from(!expected);
+            assert_eq!(corners_apart(&k, set, *gap).unwrap(), expected, "set {i}");
+        }
+        assert!(close >= 20, "only {close} sets hold a close pair");
+    }
+
+    /// A cancelled call stops in the corner scan: the scan polls once per corner, so a profile of
+    /// many corners does not compare them all first.
+    #[test]
+    fn a_cancelled_call_stops_in_the_corner_scan() {
+        let n = 64;
+        let rz: Vec<(f64, f64)> = (0..n)
+            .map(|i| {
+                let a = TAU * f64::from(i) / f64::from(n);
+                (5.0 + det::cos(a), det::sin(a))
+            })
+            .collect();
+        let profile = polygon(&rz);
+        let mut k = Kernel::default();
+        assert!(meridian_loop(&k, &profile, 4.0, 1e-5).unwrap().is_some());
+        let token = CancelToken::new();
+        token.cancel();
+        k.set_cancel_token(token);
+        let refused = meridian_loop(&k, &profile, 4.0, 1e-5).unwrap_err();
+        assert!(refused.is_cancelled(), "{refused:?}");
+    }
 }
