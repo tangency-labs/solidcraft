@@ -496,11 +496,13 @@ fn collisions(s: &Session) -> Result<(Vec<(String, String, f64)>, Vec<Unchecked>
 /// The confirmed collisions of one contact set, in pair order, and the indices of bodies
 /// in pairs without a complete measurement. The kernel rejects distant pairs using exact boxes.
 fn collide_set(tagged: &[(u64, &Body, &Mat)], depth_work_left: &mut usize) -> Result<(Vec<(u64, u64, f64)>, Vec<(usize, NotChecked)>)> {
+    let stop = solidcraft_kernel::stop_token();
+    let cancelled = || solidcraft_doc::progress::cancelled() || stop.as_ref().is_some_and(|token| token.is_cancelled());
     let mut out = Vec::new();
     let mut unchecked = BTreeSet::new();
     for (i, (oa, ba, fa)) in tagged.iter().enumerate() {
         for (j, (ob, bb, fb)) in tagged.iter().enumerate().skip(i + 1) {
-            if solidcraft_doc::progress::cancelled() {
+            if cancelled() {
                 return Err(crate::EngineError::Cancelled("contact.check".into()));
             }
             if oa == ob {
@@ -510,6 +512,9 @@ fn collide_set(tagged: &[(u64, &Body, &Mat)], depth_work_left: &mut usize) -> Re
             #[cfg(test)]
             let before = *depth_work_left;
             let depth = solidcraft_kernel::penetration_at(ba, fa, bb, fb, tol, depth_work_left);
+            if cancelled() {
+                return Err(crate::EngineError::Cancelled("contact.check".into()));
+            }
             #[cfg(test)]
             DEPTH_QUERIES.with(|count| count.set(count.get() + usize::from(*depth_work_left < before)));
             let measured = match depth {

@@ -172,10 +172,10 @@ mod exact_boxes_first {
         assert!(matches!(cancelled, Err(crate::EngineError::Cancelled(cmd)) if cmd == "contact.check"));
         assert_eq!(DEPTH_QUERIES.with(Cell::get), 1);
 
-        // A stopped kernel token reaches the adapter path even without a command progress watch.
+        // A stopped kernel token cancels the command even without a progress watch.
         let stop = solidcraft_kernel::Stop::new();
         stop.stop();
         let stopped = stop.within(|| collide_set(&[(0, &bodies[0]), (1, bodies.last().unwrap())]));
-        assert!(matches!(stopped, Err(crate::EngineError::Cancelled(cmd)) if cmd == "contact.check"));
+        assert!(matches!(stopped, Err(crate::EngineError::Cancelled(ref cmd)) if cmd == "contact.check"), "{stopped:?}");
     }
 }
