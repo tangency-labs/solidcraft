@@ -5976,3 +5976,81 @@ fn loft_strip_without_area_finds_curves_on_one_line() {
     let arc = || vec![arc5([1.0, 0.0, 0.0], 0.0, PI)];
     assert_eq!(loft_strip_without_area(&[arc(), arc()], 1, 1e-6), None);
 }
+
+/// brep-bench's bars screwed through a rod, built as its runner builds them: a rod of radius 5
+/// from z = 0 to 20 less the screw sweeps (6 a turn about z) of the bar's section by y = 0 and of
+/// its faces z = ±1, the bar 4 ≤ x ≤ 12, −1 ≤ z ≤ 1 and `y0` ≤ y ≤ `y1`. The faces' walls of the
+/// tip's edge x = 4 touch the root cylinder of radius 4 along a helix, beyond half a turn: the
+/// screw-wall rule (`screw_edge_run`) refused them, though the cut was right before it. Its
+/// walls are straight sections' and pass it. Closed forms: the bench's
+/// (`swept/short-bar-screwed-through-rod`, `square-bar-screwed-through-rod`) and its kernels'
+/// agreement (`square-bar-screwed-partway-up-rod`, to 3e-11).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's placement and closed forms, not ops computing geometry
+fn bars_screwed_through_a_rod_as_brep_bench_builds_them_are_cut_not_refused() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let lead = 6.0;
+    for (name, (y0, y1), start, stop, want) in [
+        (
+            "short bar",
+            (-1.5, 1.5),
+            -90.0,
+            1350.0,
+            1_326.863_560_359_268_4,
+        ),
+        (
+            "square bar",
+            (-8.0, 8.0),
+            -90.0,
+            1350.0,
+            1_300.550_213_182_866_9,
+        ),
+        ("partway", (-8.0, 8.0), -120.0, 600.0, 1_431.585_742_257),
+    ] {
+        let turned = |p: [f64; 3]| {
+            let a: f64 = start * PI / 180.0;
+            let (s, c) = (det::sin(a), det::cos(a));
+            [
+                c * p[0] - s * p[1],
+                s * p[0] + c * p[1],
+                p[2] + lead * start / 360.0,
+            ]
+        };
+        let rect = |pts: [[f64; 3]; 4]| -> Vec<Curve> {
+            (0..4)
+                .map(|i| Curve::Line {
+                    start: turned(pts[i]),
+                    end: turned(pts[(i + 1) % 4]),
+                })
+                .collect()
+        };
+        let (x0, x1, z0, z1) = (4.0, 12.0, -1.0, 1.0);
+        let mut rod = solidcore_ops::make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+        for section in [
+            rect([[x0, 0.0, z0], [x1, 0.0, z0], [x1, 0.0, z1], [x0, 0.0, z1]]),
+            rect([[x0, y0, z1], [x1, y0, z1], [x1, y1, z1], [x0, y1, z1]]),
+            rect([[x0, y0, z0], [x1, y0, z0], [x1, y1, z0], [x0, y1, z0]]),
+        ] {
+            let tool = solidcore_ops::sweep::screw_sweep(
+                &section,
+                [0.0; 3],
+                [0.0, 0.0, 1.0],
+                lead,
+                (stop - start) / 360.0,
+                None,
+                6e-4,
+            )
+            .unwrap();
+            rod = boolean(rod, tool, BooleanOp::Subtract)
+                .unwrap_or_else(|e| panic!("{name}: {e:?}"))
+                .unwrap();
+        }
+        let report = rod.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{name}: {}", report.text);
+        let v = rod.volume(1e-10).unwrap();
+        assert!(
+            (v - want).abs() <= 1e-6 * want,
+            "{name}: {v} against {want}"
+        );
+    }
+}

@@ -26,7 +26,10 @@
 //! coincident there.
 //!
 //! **The rule.** Where the sector gives a coincidence that `faces_coincide` lets through, and
-//! one of the two faces is a screw-swept wall (a B-spline net keeping its screw definition)
+//! one of the two faces is a screw-swept wall (a B-spline net keeping its screw definition) of a
+//! freeform section (its profile a polynomial B-spline that is not straight: a straight or
+//! rational section, a line, arc or conic, never reaches the rule: brep-bench's bars screwed
+//! through a rod)
 //! while the other lies on a plane or a quadric (a cone, cylinder, sphere or torus), the angle the wall's definition spans (its
 //! first station to its last) is read. Past half a turn the Boolean is refused, naming the
 //! angle. Half a turn and less, and every other coincidence, pass as before; a wall laid out in
@@ -84,6 +87,15 @@ pub fn refuse_coincident_screw_wall(
             continue;
         };
         if sweep.screw().is_none() {
+            continue;
+        }
+        // only a freeform profile: a wall of a straight or rational (arc, conic) section is read
+        // right where it touches the partner (the thread's straight and arc flanks above;
+        // brep-bench's bars screwed through a rod, whose faces' walls touch the root cylinder
+        // along a helix, built right before this rule refused them)
+        let profile = sweep.profile();
+        let tol = b.tolerance().max(partner_b.tolerance());
+        if profile.is_rational()? || profile.is_line(9, tol)?.is_some() {
             continue;
         }
         let Some(partner_surface) = face::surface(partner_b, partner)? else {
