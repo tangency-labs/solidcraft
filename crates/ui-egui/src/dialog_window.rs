@@ -29,10 +29,11 @@ pub(crate) struct DialogWindow {
     /// When the system was first asked for the window (egui's clock, in seconds): the card stays
     /// docked until the window exists, and goes back with a reason if it never does.
     opening: Option<f64>,
-    /// When the window was last asked for or found open: a gap of more than [`ASK_GAP_SECONDS`]
-    /// means its design was behind another tab, whose passes do not keep the window, so its
-    /// opening starts again (#34244 review).
-    asked: Option<f64>,
+    /// The main window's pass ([`egui::Context::cumulative_pass_nr`]) that last asked for the
+    /// window or found it open: a pass that skipped it means its design was behind another tab,
+    /// whose passes do not keep the window, so its opening starts again (#34244 review). Counted
+    /// in passes, not seconds, so a slow frame does not restart the timeout.
+    asked: Option<u64>,
     /// A form field to give the keyboard in the window's next frame: the docked card gives it in
     /// the main window, which does not hold the window's fields.
     focus_next: Option<(egui::Id, usize)>,
@@ -48,8 +49,9 @@ pub(crate) struct DialogWindow {
 /// How long the system may take to open the window before the dialog docks back.
 const OPEN_SECONDS: f64 = 2.0;
 
-/// A pause in asking for the window longer than this is a showing that was suspended.
-const ASK_GAP_SECONDS: f64 = 0.5;
+/// Passes the main window may run without asking for the window before its showing counts as
+/// suspended (a pass discarded and run again by egui asks once more, so one spare pass).
+const ASK_GAP_PASSES: u64 = 2;
 
 /// What was pressed in the native window this frame. That window has its own keyboard, so the
 /// dialog's Enter and Esc handling, which reads the main window's, also takes these.
@@ -248,11 +250,12 @@ enum Opening {
 fn opens(window: &mut DialogWindow, ctx: &egui::Context, title: &str, size: Option<egui::Vec2>) -> Opening {
     let id = viewport();
     let now = ctx.input(|i| i.time);
-    if window.asked.is_some_and(|at| now - at > ASK_GAP_SECONDS) {
+    let pass = ctx.cumulative_pass_nr();
+    if window.asked.is_some_and(|at| pass.saturating_sub(at) > ASK_GAP_PASSES) {
         window.opening = None;
         window.placed = false;
     }
-    window.asked = Some(now);
+    window.asked = Some(pass);
     if crate::ui_kit::panel_runtime::has_os_window(ctx, id) {
         window.opening = None;
         return Opening::Open;
@@ -589,6 +592,23 @@ mod tests {
         assert_eq!(status(&h), Some(crate::tr!(h.app, "ui.dialog_pop_out_failed")));
         assert_eq!(h.app.dialog.as_ref().map(|d| d.opened), opened, "the command goes on");
         assert!(h.app.viewport.dialog_rect.is_some());
+    }
+
+    /// Slow frames do not keep a window that never opens waiting (#34244 review): with each frame
+    /// 0.7 s after the last, longer than any pause between two asks of one showing could be
+    /// timed in seconds, the opening still gives up after [`OPEN_SECONDS`] and says so. Timed
+    /// in seconds, each slow frame started the timeout again and the card waited for ever.
+    #[test]
+    fn slow_frames_do_not_restart_the_opening_timeout() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.ctx.set_embed_viewports(false);
+        h.app.start("solid.box");
+        h.frames(2);
+        h.step(&serde_json::json!({"click": {"handle": "dialog:window"}})).expect("the header offers the button");
+        h.frames_at_rest(OPEN_SECONDS * 2.0, 0.7);
+        assert_eq!(h.app.dialog_window.popped, None, "docked back");
+        assert_eq!(status(&h), Some(crate::tr!(h.app, "ui.dialog_pop_out_failed")));
     }
 
     /// The main window of [`in_window`]'s frames, one per test, kept across them as the app's is.

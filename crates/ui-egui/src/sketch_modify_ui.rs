@@ -1581,9 +1581,17 @@ fn picked_point(session: &solidcraft_engine::Session, inputs: &[SelInput], i: us
 /// viewport without a click into the window. Runs before layout, so egui does not first hand the
 /// keyboard to the window's first button.
 pub(crate) fn tab_between_picks(app: &mut SolveApp, ctx: &egui::Context) {
-    let Some(d) = app.dialog.as_mut().filter(|d| matches!(d.kind, Kind::SketchModify(Mod::Mirror)) && d.inputs.len() > 1) else {
+    if let Some(d) = app.dialog.as_mut() {
+        tab_between_picks_of(d, ctx);
+    }
+}
+
+/// [`tab_between_picks`] for a dialog taken out of the app: the dialog in its own window reads
+/// Tab from that window's input, which the main window's pass never sees (#34244 review).
+pub(crate) fn tab_between_picks_of(d: &mut Dialog, ctx: &egui::Context) {
+    if !(matches!(d.kind, Kind::SketchModify(Mod::Mirror)) && d.inputs.len() > 1) {
         return;
-    };
+    }
     if ctx.memory(|m| m.focused().is_some()) || ctx.egui_wants_keyboard_input() {
         return;
     }

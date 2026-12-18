@@ -7970,6 +7970,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 if own_window && !under_modal && ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary)) {
                     pick_before = Some(crate::dialog_drag_undo::before(&d));
                 }
+                // Tab and Shift+Tab with no field focused move between Sketch Mirror's picks, as
+                // the main window's pass does for a docked card (#34244 review).
+                if own_window && !under_modal {
+                    crate::sketch_modify_ui::tab_between_picks_of(&mut d, ctx);
+                }
             }
             // An Escape a popup or menu of the card takes closes that alone (#34244 review).
             let popup_before = egui::Popup::is_any_open(ctx) || crate::ui_kit::Menu::any_open(ctx);
@@ -8113,8 +8118,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         let picked = released.is_some_and(|before| crate::dialog_drag_undo::picked_in_window(&mut d, before));
         // A key the dialog could not step after all goes on to the design's history, as the main
         // window's shortcuts take it for a docked card: queued, so it runs once the dialog is back
-        // in the app and through the same input owners as the window's other keys.
+        // in the app and through the same input owners as the window's other keys. A Redo the
+        // window claimed for a step that a pick of the same input batch has just dropped goes
+        // nowhere: the new pick ended that redo, and the design's own Redo is not what was
+        // pressed for (#34244 review).
         if let Some(back) = window_keys.step
+            && (back || !picked)
             && !crate::dialog_drag_undo::step(&mut d, back)
             && let Some(key) = (if back { chords.undo.first().or(chords.undo_after_click.first()) } else { chords.redo.first() })
         {

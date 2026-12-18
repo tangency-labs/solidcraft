@@ -751,6 +751,38 @@ fn mirror_tab_and_enter_move_from_the_curves_to_the_line_field() {
     assert_eq!(sketch.curves.len(), 3, "the circle is mirrored");
 }
 
+/// #34244 review: the Mirror form in its own window reads Tab from that window's input, which
+/// the main window's pass never sees, so the window's pass steps the pick fields with
+/// [`crate::sketch_modify_ui::tab_between_picks_of`]: Tab and Shift+Tab in a context of their
+/// own (the window's) move the dialog taken out of the app.
+#[test]
+fn mirror_tab_in_its_own_window_moves_between_the_pick_fields() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.line", json!({"points": [[0, -30], [0, 30]], "construction": true, "ids": ["axis"]})).unwrap();
+    h.settle();
+    h.step(&json!({"start": "sketch.mirror"})).unwrap();
+    h.frames(2);
+    let mut d = h.app.dialog.take().expect("Mirror is open");
+    assert_eq!(d.active, 0);
+    let window = egui::Context::default();
+    let tab = |shift: bool| egui::Event::Key {
+        key: egui::Key::Tab,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: if shift { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE },
+    };
+    let press = |d: &mut crate::dialogs::Dialog, shift: bool| {
+        let raw = egui::RawInput { events: vec![tab(shift)], ..Default::default() };
+        window.run_ui(raw, |ui| crate::sketch_modify_ui::tab_between_picks_of(d, ui.ctx())).textures_delta.clear();
+    };
+    press(&mut d, false);
+    assert_eq!(d.active, 1, "Tab goes on to the mirror line");
+    press(&mut d, true);
+    assert_eq!(d.active, 0, "Shift+Tab goes back to the curves");
+}
+
 /// #11700: with circles preselected, Mirror opens on the empty Mirror line. A further circle
 /// clicked then joins the Entities (the line field refuses it), so every selected circle is
 /// mirrored instead of the last one being dropped without a word; the line is still picked next.
