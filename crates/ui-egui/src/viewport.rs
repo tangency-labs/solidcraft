@@ -6562,6 +6562,8 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     app.dialog.is_none().hash(&mut h);
     measuring_mesh_edges(app).hash(&mut h);
     app.preferences.prefer_free_sketch_points.hash(&mut h);
+    // The lost-projection rings are offered only when the selection filter takes them.
+    app.ui.pick_off.hash(&mut h);
     app.preferences.sketch_picks_inside_only.hash(&mut h);
     app.preferences.select_hidden_edges.hash(&mut h);
     app.preferences.reference_geometry_through_bodies.hash(&mut h);
@@ -7123,7 +7125,10 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                     (None, Some((id, at))) => Hit::SketchPoint { sketch: active, id, at },
                     (None, None) => return None,
                 };
-                Some((hit, source.at, LOST_SOURCE_RING + 3.0))
+                // A ring the selection filter turns off (Sketch points or Sketch curves) is left
+                // out here, not after the pick: nearer than a construction point, it would take
+                // that point's place and then be dropped, so neither could be picked.
+                crate::selection_mode::allowed(app, &hit).then_some((hit, source.at, LOST_SOURCE_RING + 3.0))
             })
             .collect(),
         _ => Vec::new(),

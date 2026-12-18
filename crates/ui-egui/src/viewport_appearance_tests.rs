@@ -1308,6 +1308,57 @@ fn a_click_on_a_lost_vertexs_ring_selects_its_point_for_delete() {
     assert!(super::lost_sources(&h.app).is_empty());
 }
 
+/// With Sketch points off in the selection filter, a lost vertex's ring can't be picked, so it
+/// doesn't compete with a construction point beside it: before, the ring, nearer the click, took
+/// the construction point's place among the points and was then dropped by the filter, so the
+/// construction point couldn't be selected (#34707 review).
+#[test]
+fn a_filtered_out_lost_vertex_ring_leaves_a_construction_point_beside_it_to_pick() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":80,"corner":[60,0,0],"body_name":"Keep"})).unwrap();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":40,"body_name":"Old","name":"OldBox"})).unwrap();
+    let outline = h.app.run("sketch.create", json!({"plane":"XY","name":"Outline"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.project", json!({"refs":[{"vertex":[40,30,40],"body":"Old"}]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[-30,40],"radius":3})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("timeline.delete", json!({"features":["OldBox"]})).unwrap();
+    // Half a millimetre beside where the lost vertex was: a few pixels from its ring.
+    h.app.run("construct.point.vertex", json!({"point":{"point":[40.5,30,40]},"name":"Mark"})).unwrap();
+    h.frames(3);
+    h.app.edit_sketch(outline);
+    h.call("ui.view", json!({"view":"front"}));
+    h.app.fit_view();
+    h.frames(3);
+    let [source] = &super::lost_sources(&h.app)[..] else { panic!("one lost projection marked") };
+    assert!(source.curve.is_none() && source.point.is_some(), "a lost vertex: {source:?}");
+    let at = source.at;
+    let projection = super::projection(&h.app, h.app.viewport.rect.unwrap());
+    let ring = projection.to_screen(at).unwrap();
+    let mark = projection.to_screen(Vec3::new(at.x + 0.5, at.y, at.z)).unwrap();
+    let apart = ring.distance(mark);
+    assert!(apart > 0.5 && apart < 7.0, "premise: the construction point is within a point's reach of the ring: {apart} px");
+    let click = |h: &mut crate::scenario::Harness| {
+        h.app.session.selection.clear();
+        h.step(&json!({"click": [ring.x, ring.y]})).unwrap();
+        // Long enough apart that two clicks are not a double click.
+        h.frames(30);
+    };
+    click(&mut h);
+    assert!(
+        matches!(&h.app.session.selection[..], [solidcraft_engine::Sel::SketchPoint { .. }]),
+        "premise: the ring, nearer, wins with every filter on: {:?}",
+        h.app.session.selection
+    );
+    h.app.ui.pick_off.push("sketch_points".into());
+    click(&mut h);
+    assert!(
+        matches!(&h.app.session.selection[..], [solidcraft_engine::Sel::ConstructionPoint { name, .. }] if name == "Mark"),
+        "the construction point is picked, not nothing: {:?}",
+        h.app.session.selection
+    );
+}
+
 /// A 40 x 20 x 10 block and, in the same design (no components), `copies` sketches (Outline,
 /// Outline2, ...) on a plane `offset` off XZ, each projecting the block's front face beside a
 /// circle; then the block's front side drawn again, so each fails for its projection. Returns
