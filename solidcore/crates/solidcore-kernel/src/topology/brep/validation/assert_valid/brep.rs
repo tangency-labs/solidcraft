@@ -490,9 +490,14 @@ fn prewarm_candidates(
     memo: Option<crate::geom::content::ContentId>,
     net_gaps: bool,
 ) -> Result<Vec<EdgeuseId>> {
+    const OP: &str = "topology::brep::validation::assert_valid::validate_and_update_body";
     let mut to_warm: Vec<EdgeuseId> = Vec::new();
     let mut scan_marked: BTreeSet<EdgeuseId> = BTreeSet::new();
+    // (the scan polls the token as the walk does, once per face and edge use: a stop asked for
+    // stops it, and no sample is taken for it; the scan runs only where the token's polls are
+    // not counted, [`crate::beside::declines`], so its polls change no count)
     for &f in faces {
+        k.check_cancelled(OP)?;
         if crate::geom::check_memo::face_tolerances_clean(k, f) {
             continue;
         }
@@ -509,6 +514,7 @@ fn prewarm_candidates(
             None
         };
         for eu in eu1::faceuse_edgeuses(b, fu, false, None)? {
+            k.check_cancelled(OP)?;
             if scan_marked.contains(&eu) {
                 continue;
             }
@@ -1176,6 +1182,35 @@ mod tests {
             .unwrap()
             .unwrap();
         eu1::faceuse_edgeuses(b, fu, false, None).unwrap()[0]
+    }
+
+    /// A tolerance pass asked to stop before it starts stops in the prewarm's scan, before any
+    /// gap is sampled beside it (F29): the kernel's gap memo keeps no sample of the body.
+    #[test]
+    fn a_cancelled_tolerance_pass_samples_no_gap_ahead_of_the_walk() {
+        let mut k = Kernel::default();
+        let mut b = three_boxes(&mut k);
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        k.cancel = Some(token);
+        let err = super::super::validate_and_update_tolerances(&mut k, &mut b, true, None, 0)
+            .unwrap_err();
+        assert!(err.is_cancelled(), "{err:?}");
+        let mut keyed = 0;
+        for eu in b.edgeuses().ids().collect::<Vec<_>>() {
+            let (Some(e), Some(f)) = (eu1::edge(&b, eu).unwrap(), eu1::face(&b, eu).unwrap())
+            else {
+                continue;
+            };
+            let Some(key) = crate::topology::edgeuse::p3::gap_sample_key(&k, &b, e, f).unwrap()
+            else {
+                continue;
+            };
+            keyed += 1;
+            let memo = k.caches.fit_gap_memo.lock().unwrap();
+            assert!(memo.sample(key).is_none(), "{eu:?} was sampled");
+        }
+        assert!(keyed >= 4, "{keyed}");
     }
 
     /// The tolerance pass stops at the first edge use whose start has no vertex, as a walk on
