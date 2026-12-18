@@ -44,10 +44,7 @@ pub fn panels(tab: &str) -> Vec<&'static str> {
 /// The groups that leave what is open (the sketch, the active component, the edit), pinned at
 /// the ribbon's right end when last: labelled Exit, their own buttons never shown pressed.
 pub(crate) fn exit_panel(tab: &str, panel: &str) -> bool {
-    matches!(
-        (tab, panel),
-        ("SKETCH", "FINISH SKETCH") | (crate::workspace::ASSEMBLE_MODE_TAB, "FINISH ASSEMBLE") | ("MODEL", "ACTIVE COMPONENT" | "FINISH EDITING")
-    )
+    matches!((tab, panel), ("MODEL", "ACTIVE COMPONENT" | "FINISH EDITING")) || crate::environment::is_finish_panel(tab, panel)
 }
 
 /// Whether a panel of `tab` is on the ribbon now: an exit group only while there is something
@@ -305,6 +302,8 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             let version = format!("v{}", crate::update::current_version());
             let url = crate::update::release_notes_url(crate::update::current_version(), crate::update::release_build());
             let file_open = ui.ctx().data(|d| d.get_temp::<bool>(egui::Id::unique("sc_file_menu")).unwrap_or(false));
+            let undo_tip = model_history_tip(app, &app.session.undo, undo_tip, shown);
+            let redo_tip = model_history_tip(app, &app.session.redo, redo_tip, shown);
             let quick_ids: Vec<_> =
                 app.toolbar_custom.quick_access.iter().filter(|id| solidcraft_engine::find_command(id).is_some()).map(String::as_str).collect();
             let action = |id, icon, tip, enabled, wide_only| app_bar::BarButton { id, icon, tip, enabled, narrow: true, wide_only };
@@ -695,11 +694,7 @@ impl FileAction {
             Self::NewPart => crate::new_linked::new_part(app),
             Self::NewAssembly => crate::new_linked::new_assembly(app),
             Self::NewDrawingFile => crate::new_linked::new_drawing_file(app),
-            Self::Open => app.pick_open(|app, path| {
-                if let Some(path) = path {
-                    app.open_chosen_file(&path);
-                }
-            }),
+            Self::Open => app.pick_open_file(),
             Self::Save => save(app),
             Self::SaveAs => save_as(app),
             Self::SaveAll => save_all(app),
@@ -1054,6 +1049,20 @@ pub fn design_shown(app: &SolveApp) -> bool {
     !app.home.open
 }
 
+/// App-bar clicks use committed history, even while a dialog has its own pick history.
+/// Drawing and Forms descriptions remain separate; their buttons keep the existing tooltip.
+fn model_history_tip(app: &SolveApp, steps: &[solidcraft_engine::Snapshot], base: String, shown: bool) -> String {
+    let part = app.session.history_part();
+    if !shown || part.is_some() || app.session.forms_prototype.is_some() {
+        return base;
+    }
+    let Some(step) = steps.iter().rev().find(|step| step.part == part).filter(|step| !step.label.trim().is_empty()) else {
+        return base;
+    };
+    // History retains source labels, including names of grouped commands, rather than command IDs.
+    tr!(app, "ui.model_history_tip", command = &base, action = app.tr_label(&step.label))
+}
+
 /// The parameters a save takes from Preferences. Signing is off by default; a signing key left
 /// empty asks GnuPG for its default key.
 pub(crate) fn provenance_params(app: &SolveApp) -> Value {
@@ -1290,6 +1299,8 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
         with_export_writer(app, format.as_deref().unwrap_or(&path), &mut params);
         // GLB only, and not read for the other formats.
         params["hierarchy"] = json!(app.preferences.glb_export_hierarchy);
+        // STEP only, and not read for the other formats (#31153).
+        params["instance_suffix"] = json!(app.preferences.step_export_instance_suffix);
         // Written on the file worker. A refused export says why on the status line (`run`
         // reports nothing by itself).
         crate::file_load::export(app, &path, params, true);
@@ -1438,7 +1449,7 @@ pub(crate) fn ribbon_label(app: &SolveApp, label: &str) -> String {
 /// WELDMENTS selects itself on a frame member but keeps the ordinary tab look, as MODEL has when
 /// selected.
 pub(crate) fn contextual_tab(app: &SolveApp, tab: &str) -> bool {
-    matches!(tab, "SKETCH" | crate::workspace::ASSEMBLE_MODE_TAB) || (tab == "SHEET METAL" && crate::workspace::sheet_body(app).is_some())
+    crate::environment::is_tab(tab) || (tab == "SHEET METAL" && crate::workspace::sheet_body(app).is_some())
 }
 
 /// The names a tab is also published under: the tabs it took over.
@@ -1508,8 +1519,7 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
                 .map(|(id, label, ready)| ribbon::TabButton { id, label, ready: ready.as_ref().map(|_| ()).map_err(String::as_str) })
                 .collect(),
             floating: Container::for_layout(app.ui.layout, Surface::Panel).floating(),
-            underline: matches!(app.ui.tab.as_str(), "SKETCH" | crate::workspace::ASSEMBLE_MODE_TAB | "SHEET METAL")
-                .then(|| panel_accent(&t, &app.ui.tab, "")),
+            underline: (crate::environment::is_tab(&app.ui.tab) || app.ui.tab == "SHEET METAL").then(|| panel_accent(&t, &app.ui.tab, "")),
             handles: TAB_HANDLES,
         };
         ribbon::tabs(ui, &row_data, row)
@@ -3495,6 +3505,9 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if crate::params_dialog::cancel_on_escape(app, ctx) {
         return;
     }
+    if crate::revision_dialog::cancel_on_escape(app, ctx) {
+        return;
+    }
     if crate::view_tiles::cancel_placement_on_escape(app, ctx) {
         app.esc_handled = true;
         app.last_escape = None;
@@ -3652,9 +3665,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         }
         // Escape as in the model: the tool or drag under way first, then the selection.
         if drawing && k == Key::Escape {
-            // As in a sketch: the first Esc drops the Dimension tool's picks, the next leaves it.
+            // As in a sketch: the first Esc drops the picks of the Dimension, Balloon or Center
+            // Line tool, the next leaves it.
             if cancel_unfinished(app)
-                || crate::drawing_workspace::dimension::clear_picks(app)
+                || crate::drawing_workspace::clear_picks(app)
                 || crate::drawing_workspace::escape_panel(app)
                 || crate::drawing_sheet_page::clear_view_selection(app)
             {
@@ -3666,9 +3680,13 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             continue;
         }
         // Enter places the Dimension tool's dimension where its preview is, as a click there does
-        // (#22661). A focused button keeps its own Enter: no shortcut runs while a widget has the
-        // keyboard (above). Otherwise Enter goes on to the keymap.
-        if drawing && k == Key::Enter && mods.is_none() && crate::drawing_workspace::dimension::place_preview(app) {
+        // (#22661), and is the Center Line tool's OK (#19942). A focused button keeps its own Enter:
+        // no shortcut runs while a widget has the keyboard (above). Otherwise Enter goes on to the keymap.
+        if drawing
+            && k == Key::Enter
+            && mods.is_none()
+            && (crate::drawing_workspace::dimension::place_preview(app) || crate::drawing_workspace::centre_line::apply_by_enter(app))
+        {
             continue;
         }
         // Delete and Backspace delete the selection through the model's own path.
@@ -3718,21 +3736,29 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 // Not with Alt: Ctrl+Alt+N, also AltGr+N on Windows (#23867), goes to the keymap.
                 Key::N if !mods.alt => crate::documents::new_design(app),
                 Key::Comma if !mods.alt => crate::prefs::open_at(app, 0),
-                Key::O if !mods.alt => {
-                    app.pick_open(|app, path| {
-                        if let Some(path) = path {
-                            app.open_chosen_file(&path);
-                        }
-                    });
-                }
-                // Select All's key (Ctrl+A by default) works on the drawing's sheet.
+                Key::O if !mods.alt => app.pick_open_file(),
+                // Select All's key (Ctrl+A by default) works on the drawing's sheet, and Print's
+                // (Ctrl+P) prints the drawing once per press, after the sheet tools (#32638).
                 // Save and Save As keep their own arms below: a drawing's sheet tools take no S chord (#29427); the Home screen handles its own Ctrl+S (home.rs).
-                _ if !shown && !(matches!(k, Key::S) && design_shown(app)) && !(drawing_history && matches!(k, Key::Z | Key::Y)) => {
+                // Ctrl+W on a sheet closes its view, as on the model (#31816): it goes on below,
+                // unless its chord is bound to a tool the sheet has.
+                _ if !shown
+                    && !(matches!(k, Key::S) && design_shown(app))
+                    && !(drawing_history && matches!(k, Key::Z | Key::Y))
+                    && !(drawing
+                        && design_shown(app)
+                        && matches!(k, Key::W)
+                        && !mods.alt
+                        && sheet_tool(app, drawing_history, &crate::keymap::key_name(k, mods)).is_none()) =>
+                {
                     let key = crate::keymap::key_name(k, mods);
-                    if drawing_history && crate::keymap::command_for(app, &key) == Some("select.all") {
+                    let command = if drawing_history { crate::keymap::command_for(app, &key) } else { None };
+                    if command == Some("select.all") {
                         crate::keymap::press(app, &key, repeat);
                     } else if let Some(tool) = sheet_tool(app, drawing_history, &key) {
                         app.start(tool);
+                    } else if command == Some("drawing.print") && !repeat {
+                        crate::keymap::press(app, &key, repeat);
                     }
                 }
                 // Ctrl+W closes the view shown, and the design with it when that is its only view;
@@ -3816,7 +3842,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                 // the first one has already cancelled whatever was active. A preference turns
                 // this off, so Esc never leaves the sketch (#12069).
                 let now = ctx.input(|i| i.time);
-                let again = app.preferences.escape_twice_finishes_sketch && app.last_escape.is_some_and(|t| now - t <= ESCAPE_TWICE_S);
+                // Annotate and Assemble modes always finish on a quick double press; only the
+                // sketch follows the preference (off by default since 2026-12-13).
+                let quick_again = app.last_escape.is_some_and(|t| now - t <= ESCAPE_TWICE_S);
+                let again = app.preferences.escape_twice_finishes_sketch && quick_again;
                 app.last_escape = Some(now);
                 // Not while a tool is still out (its first Esc only ended a chain): this press
                 // puts it down, and the next quick one finishes.
@@ -3843,9 +3872,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     }
                     continue;
                 }
-                // Two quick presses in Annotate mode finish it too, keeping what was done in it,
-                // with the same preference as a sketch.
-                if again
+                // Two quick presses in Annotate mode finish it too, keeping what was done in it.
+                if quick_again
                     && !repeat
                     && app.tool.is_none()
                     && app.dialog.is_none()
@@ -3859,7 +3887,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     continue;
                 }
                 // And Assemble mode, as Annotate mode.
-                if again
+                if quick_again
                     && !repeat
                     && app.tool.is_none()
                     && app.dialog.is_none()
@@ -3896,6 +3924,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                     crate::edit_clipboard::drop_cut(app);
                     app.tree.picked_joints.clear();
                     app.viewport.edit_dimensions = None;
+                    app.viewport.edit_feature = None;
                     let _ = app.run("select.clear", json!({}));
                 }
                 // A single Esc with nothing left to cancel keeps the sketch open (#1804); a quick
@@ -4204,6 +4233,67 @@ mod header_report_tests {
     }
 
     #[test]
+    fn application_bar_tooltips_name_the_next_model_undo_and_redo() {
+        fn contains_text(shape: &egui::Shape, expected: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.text() == expected,
+                egui::Shape::Vec(shapes) => shapes.iter().any(|shape| contains_text(shape, expected)),
+                _ => false,
+            }
+        }
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        let depth = h.app.session.undo.len();
+        for language in ["en", "de"] {
+            h.call("ui.prefs", json!({"language":language}));
+            for (handle, command, caption) in [("undo", "edit.undo", "ui.undo"), ("redo", "edit.redo", "ui.redo")] {
+                h.step(&json!({"move":{"handle":format!("appbar:{handle}")}})).unwrap();
+                h.frames(100);
+                let keys = crate::keymap::keys(&h.app, command).iter().map(|key| crate::ui_kit::chord_label(key)).collect::<Vec<_>>().join(", ");
+                let action = h.app.tr_label("Box");
+                if language == "de" {
+                    assert_ne!(action, "Box", "the saved source label is translated");
+                }
+                let expected = format!("{} ({keys})\n{action}", h.app.tr_by_id(caption));
+                assert!(h.shapes.iter().any(|shape| contains_text(&shape.shape, &expected)), "the painted {handle} tooltip shows {expected:?}");
+                h.step(&json!({"click":{"handle":format!("appbar:{handle}")}})).unwrap();
+                assert_eq!(h.app.session.undo.len(), if handle == "undo" { depth - 1 } else { depth });
+            }
+        }
+    }
+
+    #[test]
+    fn model_history_tooltips_filter_ownership_and_keep_other_contexts_generic() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let base = "Undo (custom key)".to_string();
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), base);
+        app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        let model_tip = model_history_tip(&app, &app.session.undo, base.clone(), true);
+        assert_eq!(model_tip, format!("{base}\n{}", app.tr_label("Box")));
+        let mut drawing = solidcraft_engine::Snapshot::of(&app.session, "Drawing-only step");
+        drawing.part = Some(42);
+        app.session.undo.push(drawing);
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), model_tip, "skip another owner's later step");
+        app.session.open_drawing = Some(42);
+        app.session.model_focus = false;
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), base);
+        app.session.model_focus = true;
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), model_tip);
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), false), base, "keep Home/loading text");
+        app.session.undo.push(solidcraft_engine::Snapshot::of(&app.session, "Synthetic grouped action"));
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), format!("{base}\nSynthetic grouped action"));
+        app.session.undo.last_mut().unwrap().label.clear();
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), base, "do not guess an unnamed action");
+        app.session.undo.last_mut().unwrap().label = "Synthetic grouped action".into();
+        app.session.open_drawing = None;
+        assert_ne!(model_history_tip(&app, &app.session.undo, base.clone(), true), base);
+        app.session.execute("form.prototype.create", &json!({"primitive":"face","segments":[1,1,1],"levels":0})).unwrap();
+        assert!(app.session.forms_prototype.is_some());
+        assert_eq!(model_history_tip(&app, &app.session.undo, base.clone(), true), base, "Forms uses its own history");
+    }
+
+    #[test]
     fn native_menu_actions_share_settings_and_unsaved_quit() {
         let mut h = crate::scenario::Harness::new();
         FileAction::Settings.run(&mut h.app);
@@ -4285,6 +4375,138 @@ mod header_report_tests {
         assert_eq!(offered.borrow().last().cloned(), Some(("Bracket.xml".to_string(), vec!["xml".to_string()])));
         let xml = std::fs::read_to_string(h.dir.join("Bracket.xml")).unwrap();
         assert!(xml.contains("<mujoco"), "an MJCF model is written: {xml}");
+    }
+
+    /// The plane is the XY (Top) plane: origin at zero, sketch x = +X, sketch y = +Y. Read field by
+    /// field, so the app's tests name no kernel type (kernel-layer.md §3).
+    #[cfg(not(target_arch = "wasm32"))]
+    macro_rules! on_top_plane {
+        ($plane:expr) => {{
+            let p = $plane;
+            (p.origin.x, p.origin.y, p.origin.z, p.x.x, p.x.y, p.x.z, p.y.x, p.y.y, p.y.z) == (0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0)
+        }};
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn file_menu_opens_svg_with_placement_in_a_new_unsaved_design() {
+        use crate::dialogs::Kind;
+        use crate::dialogs_insert_drawing::Align;
+        use crate::scenario::{Harness, handle_at};
+
+        let mut h = Harness::new();
+        let name = "plate.SvG";
+        let path = h.dir.join(name);
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 144 72"><rect width="144" height="72"/></svg>"#;
+        std::fs::write(&path, svg).unwrap();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane": "YZ"})).unwrap();
+        h.settle();
+        let original = h.app.session.doc.to_json();
+        let original_id = h.app.session.document_id.clone();
+        let sketch = h.app.session.active_sketch;
+        let pick = |h: &mut Harness, shortcut: bool| {
+            h.step(&json!({"choose_file": name})).unwrap();
+            if shortcut {
+                h.step(&json!({"key": "O", "cmd": true})).unwrap();
+            } else {
+                h.step(&json!({"click": {"handle": "appbar:file"}})).unwrap();
+                h.step(&json!({"widget": "Open…"})).unwrap();
+            }
+            h.step(&json!({"until": {"count": {"name": "sketch_preview_curves", "value": 4}}})).unwrap();
+        };
+
+        pick(&mut h, false);
+        let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the SVG placement dialog is open") };
+        assert_eq!(p.align, Align::Origin, "the default Open placement keeps file coordinates");
+        for control in ["dialog:insert:dpi", "dialog:insert:simplify", "dialog:insert:scale"] {
+            assert!(handle_at(control).is_some(), "the dialog shows {control}");
+        }
+        assert!(handle_at("dialog:insert:group").is_none(), "Open keeps the placement controls that create a new design");
+        assert!(on_top_plane!(h.app.preview.sketches[0].sketch.plane), "the preview sketch is on the XY plane");
+        assert_eq!(h.app.session.doc.to_json(), original);
+        assert_eq!(h.app.docs.count(), 1);
+        h.step(&json!({"key": "Escape"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.doc.to_json(), original);
+        assert_eq!(h.app.session.active_sketch, sketch);
+        assert_eq!(h.app.docs.count(), 1);
+
+        pick(&mut h, false);
+        std::fs::remove_file(&path).unwrap();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error), "the failed open is reported");
+        assert_eq!(h.app.session.doc.to_json(), original);
+        assert_eq!(h.app.docs.count(), 1);
+
+        std::fs::write(&path, svg).unwrap();
+        pick(&mut h, true);
+        let Kind::InsertDrawing(p) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the SVG placement dialog is open") };
+        assert!(p.opens_design());
+        (p.align, p.x, p.y, p.scale, p.angle, p.dpi) = (Align::Middle, 12.0, -8.0, 2.0, 90.0, 72.0);
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+
+        assert_eq!(h.app.docs.count(), 2);
+        assert_ne!(h.app.session.document_id, original_id);
+        assert_eq!(h.app.session.doc.name, "plate");
+        assert!(h.app.session.path.is_none() && h.app.session.is_dirty());
+        let state = h.app.session.world_state().unwrap();
+        let imported = &state.sketches[0];
+        assert!(on_top_plane!(imported.plane), "the imported sketch is on the XY plane");
+        assert_eq!(imported.sketch.curves.len(), 4);
+        let near = |actual: f64, expected: f64| (actual - expected).abs() < 1e-6;
+        let limits = imported.sketch.points.iter().fold([f64::MAX, f64::MIN, f64::MAX, f64::MIN], |[lx, hx, ly, hy], p| {
+            [lx.min(p.pos.x), hx.max(p.pos.x), ly.min(p.pos.y), hy.max(p.pos.y)]
+        });
+        assert!(limits.into_iter().zip([-13.4, 37.4, -58.8, 42.8]).all(|(a, b)| near(a, b)), "{limits:?}");
+        crate::documents::switch(&mut h.app, 0);
+        assert_eq!(h.app.session.document_id, original_id);
+        assert_eq!(h.app.session.doc.to_json(), original);
+        assert_eq!(h.app.session.active_sketch, sketch);
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
+    fn svg_open_respects_ask_import_options_preference() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        assert!(h.app.preferences.ask_import_options);
+        h.call("ui.prefs", json!({"open": "General"}));
+        crate::prefs::reveal_preference(&mut h, "prefs:ask_import_options");
+        h.step(&json!({"click": {"handle": "prefs:ask_import_options"}})).unwrap();
+        let reply = h.call("ui.prefs", json!({"button": "ok"}));
+        assert_eq!(reply["result"]["ask_import_options"], false, "{reply}");
+        let mut restored = SolveApp::new(Default::default(), Default::default());
+        restored.load_prefs(&h.app.prefs());
+        assert!(!restored.preferences.ask_import_options);
+
+        let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#;
+        for (name, shortcut) in [("menu", false), ("shortcut", true)] {
+            let file = format!("{name}.svg");
+            std::fs::write(h.dir.join(&file), svg).unwrap();
+            h.step(&json!({"choose_file": file})).unwrap();
+            if shortcut {
+                h.step(&json!({"key": "O", "cmd": true})).unwrap();
+            } else {
+                h.step(&json!({"click": {"handle": "appbar:file"}})).unwrap();
+                h.step(&json!({"widget": "Open…"})).unwrap();
+            }
+            h.settle();
+            assert!(h.app.dialog.is_none(), "{name} opens directly");
+            assert_eq!(h.app.session.doc.name, name);
+            assert!(h.app.session.path.is_none() && h.app.session.is_dirty());
+            assert_eq!(h.app.session.world_state().unwrap().sketches[0].sketch.curves.len(), 4);
+        }
+
+        h.step(&json!({"choose_file": "menu.svg"})).unwrap();
+        h.app.start("sketch.insert_svg");
+        h.step(&json!({"until": {"dialog": "InsertDrawing"}})).unwrap();
+        let Some(crate::dialogs::Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else {
+            panic!("Insert SVG opens the placement dialog")
+        };
+        assert!(!p.opens_design());
     }
 
     /// File › Export › IGES… offers an `.igs` name and writes an IGES file there; Export STEP
@@ -8553,6 +8775,64 @@ mod ribbon_label_tests {
         assert!(two_lines > 0, "some labels take two lines");
     }
 
+    /// #9083: a one-word label too wide for `BUTTON_MAX_WIDTH` ("Interferen…" on the Inspect
+    /// ribbon, "Schnittan…" on the German Drawing ribbon) shows whole on a button up to
+    /// `BUTTON_WORD_MAX_WIDTH` wide. A label with a space still wraps at `BUTTON_MAX_WIDTH`, so
+    /// the ribbon grows only for the buttons that were cut.
+    #[test]
+    fn a_long_one_word_label_shows_whole_on_a_wider_button() {
+        let ctx = crate::fonts::test_context();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let painter = ui.painter().clone();
+            let whole = |label: &str| {
+                let width = ribbon::button_width(&painter, label);
+                assert!(width <= ribbon::BUTTON_WORD_MAX_WIDTH, "{label}: {width}");
+                assert_eq!(
+                    ribbon::button_lines(&painter, label, width - ribbon::BUTTON_LABEL_PADDING),
+                    vec![label],
+                    "{label} shows whole at {width}"
+                );
+            };
+            for id in ["inspect.interference", "sketch.constraint.perpendicular"] {
+                let label = crate::workspace::ribbon_button_label(solidcraft_engine_app::find_command(id).unwrap());
+                assert!(
+                    ribbon::label_width(&painter, label) + ribbon::BUTTON_LABEL_PADDING > ribbon::BUTTON_MAX_WIDTH,
+                    "{id}: {label} needs more than the wrap width"
+                );
+                whole(label);
+            }
+            for label in ["Schnittansicht", "Basisansicht"] {
+                whole(label);
+            }
+            // Every promoted label in every language: wider than BUTTON_MAX_WIDTH only when it is
+            // one word on one line, and then shown whole when it fits BUTTON_WORD_MAX_WIDTH.
+            let specs = solidcraft_engine_app::command_specs();
+            let mut grown = 0;
+            for section in crate::workspace::SECTIONS {
+                let (commands, count) = crate::workspace::layout(section.tab, section.panel, &specs).unwrap();
+                for command in commands.iter().take(count) {
+                    for catalog in crate::i18n::LOCALES {
+                        let label = solidcraft_ui_text::Locale::for_language(catalog.id).label(crate::workspace::ribbon_button_label(command));
+                        let width = ribbon::button_width(&painter, label);
+                        if width <= ribbon::BUTTON_MAX_WIDTH {
+                            continue;
+                        }
+                        grown += 1;
+                        let at = format!("{} in {}: {label:?} at {width}", command.id, catalog.id);
+                        assert!(!label.trim().chars().any(|c| c.is_whitespace() || c == '/'), "{at} has a space to wrap at");
+                        let lines = ribbon::button_lines(&painter, label, width - ribbon::BUTTON_LABEL_PADDING);
+                        assert_eq!(lines.len(), 1, "{at}");
+                        if ribbon::label_width(&painter, label) + ribbon::BUTTON_LABEL_PADDING <= ribbon::BUTTON_WORD_MAX_WIDTH {
+                            assert_eq!(lines, vec![label], "{at}");
+                        }
+                    }
+                }
+            }
+            assert!(grown > 0, "some one-word labels need the wider button");
+        });
+        output.textures_delta.clear();
+    }
+
     #[test]
     fn every_promoted_label_wraps_only_at_word_boundaries() {
         let ctx = crate::fonts::test_context();
@@ -8663,7 +8943,7 @@ mod ribbon_label_tests {
                 ("sketch.create", vec!["新規", "スケッチ"]),
                 ("config.table", vec!["構成", "テーブル"]),
                 ("construct.plane.offset", vec!["オフセット", "平面"]),
-                ("surface.loft", vec!["サーフェス", "ロフト"]),
+                ("surface.loft", vec!["ロフト"]),
                 ("mesh.convert", vec!["メッシュを", "変換"]),
                 ("component.create", vec!["新規", "コンポ"]),
                 ("joint.origin", vec!["ジョイント", "原点"]),

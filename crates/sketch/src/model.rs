@@ -3051,6 +3051,16 @@ impl Sketch {
         }
     }
 
+    /// Refuse a point past the range a sketch takes ([`MAX_COORD`]). The design reader checks the
+    /// range of numbers written with a decimal point, but an older design's upgrade steps read a
+    /// sketch before that check, and a whole number such as `18446744073709551615` passes it.
+    pub fn validate_point_positions(&self) -> Result<()> {
+        match self.points.iter().find(|p| !in_range(p.pos)) {
+            Some(p) => Err(SketchError::Invalid(format!("point {} is outside the range of a sketch (+-{MAX_COORD} mm)", p.id))),
+            None => Ok(()),
+        }
+    }
+
     /// Refuse malformed persisted spline guides before they reach sketch evaluation.
     pub fn validate_spline_handles(&self) -> Result<()> {
         let mut work = 0usize;

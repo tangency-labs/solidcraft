@@ -58,16 +58,25 @@ impl Cage {
         Ok((self, remap))
     }
     pub fn delete_faces(&self, selected: &[usize]) -> Result<Self> {
+        self.delete_faces_with_map(selected).map(|(cage, _)| cage)
+    }
+    /// [`Cage::delete_faces`], with where each kept point went: points used by no face are dropped.
+    pub fn delete_faces_with_map(&self, selected: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
         let selected = self.selected_faces(selected)?;
         let mut out = self.clone();
         out.faces = self.faces.iter().enumerate().filter(|(i, _)| !selected.contains(i)).map(|(_, f)| f.clone()).collect();
-        out.finish_edit()
+        out.finish_edit_with_map()
     }
     /// Extrude a connected or disconnected face region, retaining its internal connectivity.
     pub fn extrude_faces(&self, selected: &[usize], delta: Vec3) -> Result<Self> {
+        self.extrude_faces_with_map(selected, delta).map(|(cage, _)| cage)
+    }
+    /// [`Cage::extrude_faces`], with where each kept point went: points inside the extruded region
+    /// are dropped.
+    pub fn extrude_faces_with_map(&self, selected: &[usize], delta: Vec3) -> Result<(Self, BTreeMap<usize, usize>)> {
         self.validate()?;
         let selected = self.selected_faces(selected)?;
-        if !solidcraft_geom::form_services::form_subdivision::extrusion_delta(delta) {
+        if !solidcraft_kernel::form_services::form_subdivision::extrusion_delta(delta) {
             return Err(bad("extrusion needs a finite nonzero displacement"));
         }
         let mut out = self.clone();
@@ -78,7 +87,7 @@ impl Cage {
             for &v in face {
                 if let std::collections::btree_map::Entry::Vacant(entry) = duplicates.entry(v) {
                     entry.insert(out.points.len());
-                    out.points.push(solidcraft_geom::form_services::form_cage::displaced(self.point(v)?, delta).map_err(|e| bad(&e.to_string()))?);
+                    out.points.push(solidcraft_kernel::form_services::form_cage::displaced(self.point(v)?, delta).map_err(|e| bad(&e.to_string()))?);
                 }
             }
             for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)).take(face.len()) {
@@ -92,11 +101,11 @@ impl Cage {
             out.faces.push(vec![a, b, duplicates[&b], duplicates[&a]]);
         }
         out.copy_creases(self, &duplicates);
-        out.finish_edit()
+        out.finish_edit_with_map()
     }
     pub fn extrude_edges(&self, selected: &[[usize; 2]], delta: Vec3) -> Result<Self> {
         let topology = self.topology()?;
-        if selected.is_empty() || selected.len() > self.points.len() || !solidcraft_geom::form_services::form_subdivision::extrusion_delta(delta) {
+        if selected.is_empty() || selected.len() > self.points.len() || !solidcraft_kernel::form_services::form_subdivision::extrusion_delta(delta) {
             return Err(bad("select boundary edges and a nonzero extrusion"));
         }
         let mut out = self.clone();
@@ -114,7 +123,7 @@ impl Cage {
             for v in [a, b] {
                 if let std::collections::btree_map::Entry::Vacant(entry) = duplicates.entry(v) {
                     entry.insert(out.points.len());
-                    out.points.push(solidcraft_geom::form_services::form_cage::displaced(self.point(v)?, delta).map_err(|e| bad(&e.to_string()))?);
+                    out.points.push(solidcraft_kernel::form_services::form_cage::displaced(self.point(v)?, delta).map_err(|e| bad(&e.to_string()))?);
                 }
             }
             let face = &self.faces[edge.faces[0]];
@@ -218,6 +227,11 @@ impl Cage {
         out.finish_edit()
     }
     pub fn weld(&self, selected: &[usize]) -> Result<Self> {
+        self.weld_with_map(selected).map(|(cage, _)| cage)
+    }
+    /// [`Cage::weld`], with where each kept point went. The welded points become the lowest of them; the
+    /// others are absent from the map, so a frozen one counts as removed.
+    pub fn weld_with_map(&self, selected: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
         self.validate()?;
         let set: BTreeSet<_> = selected.iter().copied().collect();
         if set.len() < 2 || set.len() != selected.len() {
@@ -225,7 +239,7 @@ impl Cage {
         }
         let first = *set.first().ok_or_else(|| bad("empty weld"))?;
         let controls = set.iter().map(|&id| self.point(id)).collect::<Result<Vec<_>>>()?;
-        let center = solidcraft_geom::form_services::form_subdivision::centroid(controls.into_iter()).map_err(|e| bad(&e.to_string()))?;
+        let center = solidcraft_kernel::form_services::form_subdivision::centroid(controls.into_iter()).map_err(|e| bad(&e.to_string()))?;
         let mut out = self.clone();
         out.points[first] = center;
         for f in &mut out.faces {
@@ -257,10 +271,15 @@ impl Cage {
         }
         out.edge_creases = edge_weights.into_iter().map(|((a, b), sharpness)| super::EdgeCrease { edge: [a, b], sharpness }).collect();
         out.vertex_creases = vertex_weights.into_iter().map(|(vertex, sharpness)| super::VertexCrease { vertex, sharpness }).collect();
-        out.finish_edit()
+        out.finish_edit_with_map()
     }
     /// Detach a face region into a separate connected component, keeping its shape.
     pub fn unweld(&self, selected: &[usize]) -> Result<Self> {
+        self.unweld_with_map(selected).map(|(cage, _)| cage)
+    }
+    /// [`Cage::unweld`], with where each kept point went: points inside the detached region are
+    /// dropped.
+    pub fn unweld_with_map(&self, selected: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
         self.validate()?;
         let selected = self.selected_faces(selected)?;
         let mut out = self.clone();
@@ -281,7 +300,7 @@ impl Cage {
             out.faces[fi] = face;
         }
         out.copy_creases(self, &duplicates);
-        out.finish_edit()
+        out.finish_edit_with_map()
     }
     pub fn thicken(&self, distance: f64, sharp: bool) -> Result<Self> {
         self.validate()?;
@@ -299,7 +318,7 @@ impl Cage {
         if self.points.len().saturating_mul(2) > super::MAX_POINTS || self.faces.len().saturating_mul(2) + walls > super::MAX_FACES {
             return Err(bad("thickened cage exceeds the editing budget"));
         }
-        let moved = solidcraft_geom::form_services::form_cage::offset_controls(&self.points, &self.faces, distance)
+        let moved = solidcraft_kernel::form_services::form_cage::offset_controls(&self.points, &self.faces, distance)
             .map_err(|error| bad(&error.to_string()))?;
         let mut out = self.clone();
         let n = self.points.len();

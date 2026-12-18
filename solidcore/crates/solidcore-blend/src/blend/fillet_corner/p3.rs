@@ -307,6 +307,10 @@ pub struct FilletCorner {
     /// The fork's `m_pEndCap` (smlib 41a39ec, WR-697): an End at a smooth vertex's plane
     /// square to its edge there (`GetEndCapSurface`), set by its topology.
     pub end_cap: Option<Surface>,
+    /// Not upstream (#32020): where this End's blend ends on the blend of the End facing it
+    /// ([`BlendEnd::Met`]): the rail's end and the end of the rib on the end face. The facing
+    /// End's are the same two points ([`blends_meet`](crate::blend::blend_corner::end::blends_meet)).
+    pub met_at: Option<[Point3; 2]>,
     /// Not upstream (solidcore-native): for each rail of an Nx1 end that ends inside the face
     /// it rolled onto ([`crate::blend::fillet_corner::topology::nx1_end::TurnedBack`]), the cap
     /// edge along the foot edge's continuation there (an `SM_FE_ON_EXTEND_EDGE` fillet edge).
@@ -713,6 +717,7 @@ impl FilletCorner {
             support_ball: None,
             tight_corner: None,
             end_cap: None,
+            met_at: None,
             turned_back_arcs: [None, None],
             continued_foot: None,
             roll_over: false,
@@ -1302,7 +1307,8 @@ impl FilletCorner {
                                     != eu2::is_convex_radial_sector(k, b, eu1_, 4, false, 0.0)?
                             {
                                 // a classification that fails is no Roll-over: the
-                                // refusal stands
+                                // refusal stands (a ledge, cusp or notch, #23148, is
+                                // noted and built in two passes)
                                 if let Some(noted) = roll_overs.as_mut() {
                                     match crate::blend::blend_corner::rollover::classify_roll_over(
                                         k,
@@ -1355,6 +1361,25 @@ impl FilletCorner {
                                 // three vertices
                                 let mut c = make(FilletCornerKind::ThreeByTwoMixed);
                                 c.chamfer = is_chamfer_corner && faces_are_planes(b, vertex)?;
+                                Some(c)
+                            } else if pinched_across_smooth_edges(
+                                k,
+                                b,
+                                vertex,
+                                [eu0, eu1_],
+                                &all_eus,
+                                tan_tol_deg,
+                            )? {
+                                // Not upstream (#31367): the pinch (#16654, #31207) where the
+                                // only other edges are ones the faces run on into smoothly
+                                // (a revolved boss's own seam): the blends shrink to the
+                                // vertex, so no join or mitre is built there
+                                let mut c = blend_corner(
+                                    FilletCornerKind::NByTwo,
+                                    BlendCornerEvent::Turn,
+                                    BlendEnd::OnEndFace,
+                                );
+                                c.pinch = true;
                                 Some(c)
                             } else {
                                 // The fork's (WR-697, smlib#79 step 4b, 74e9beb): two blends of
@@ -1467,6 +1492,22 @@ impl FilletCorner {
                             c.pinch = true;
                             Some(c)
                         }
+                        // Not upstream (tangency-labs/solidcore#3466): a concave blend whose
+                        // face narrows to the point where its rim touches the edge
+                        // tangentially, its walls and cliffs split there by smooth edges (a
+                        // mirrored or revolved boss on its plate): the section runs on through
+                        // the vertex and the cliff, continued, trims the blend
+                        _ if can_join_at_cliff => super::topology::join::tangent_cliff_join(
+                            k,
+                            b,
+                            vertex,
+                            solver_eus,
+                            &all_eus,
+                            tan_tol_deg,
+                        )?
+                        .map(|event| {
+                            blend_corner(FilletCornerKind::NByTwo, event, BlendEnd::OnEndFace)
+                        }),
                         _ => None, // MSG: Corner Case Not Implemented
                     }
                 }
