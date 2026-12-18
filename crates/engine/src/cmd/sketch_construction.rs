@@ -193,9 +193,6 @@ fn typed_offset(doc: &mut solidcraft_doc::Document, p: &Value, mode: &str, paper
     }
     let unit = solidcraft_doc::expr::length_unit_or_mm(&doc.units).to_string();
     let stored = if let Some(name) = defines {
-        if let Some(problem) = solidcraft_doc::Document::param_name_problem(name) {
-            return Err(bad(CMD, format!("offset: {problem}")));
-        }
         if doc.param(name).is_some() {
             return Err(bad(CMD, format!("offset: there is already a parameter `{name}`: type `{name}` to use it, or change it in Parameters")));
         }
