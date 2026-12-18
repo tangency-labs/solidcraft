@@ -33516,6 +33516,12 @@ fn eval_feature(
         })),
         _ => None,
     };
+    // How a Chamfer measures its sizes: exactly, or as chamfers saved before were built (a knife
+    // edge by the ball, [`crate::ChamferMeasure`]); every other feature's chamfers exactly.
+    let _knife_scope = match &f.kind {
+        FeatureKind::Chamfer { measure, .. } => Some(kernel::chamfers_as_before_scope(measure.as_before())),
+        _ => None,
+    };
     // A fillet keeping the edges past its faces that fails where rolling past them builds rolls
     // past, saying so: keeping the edge never refuses a fillet that built before (#30466).
     let keeping_edges = matches!(&f.kind, FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges, fit, style, .. } if fit.is_exact() && style.is_constant());
@@ -38757,6 +38763,7 @@ mod chain_tests {
             flip: false,
             body: None,
             tangent_chain: false,
+            measure: crate::ChamferMeasure::NEW,
         };
         let warning = build(socket, bevel).0.unwrap_or_default();
         assert!(warning.starts_with("2 edges that the picked edge runs on into smoothly are still sharp"), "{warning}");
