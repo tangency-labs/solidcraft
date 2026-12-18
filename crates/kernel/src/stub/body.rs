@@ -597,12 +597,6 @@ impl Body {
         unanswered("Body::validity", vec![NO_KERNEL.to_owned()])
     }
 
-    /// Its faces the mesher leaves without triangles: every face, since the stub meshes none.
-    #[must_use]
-    pub fn unmeshed_faces(&self) -> usize {
-        unanswered("Body::unmeshed_faces", self.face_count())
-    }
-
     /// Where `p` lies against the body, as its kernel classifies it.
     ///
     /// # Errors
