@@ -916,6 +916,15 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         let clicks = crate::drawing_workspace::dimension::Clicks::of_frame(response.clicked(), response.double_clicked());
         crate::drawing_workspace::dimension::on_sheet(app, &placement_painter, at, sheet, point, HOVER_BAND / at.scale, clicks);
     }
+    if owns_tools
+        && let Some(kind) = crate::drawing_workspace::placing_dimension_set(app)
+        && !view_tools::dragging_dimension()
+        && let Some(point) = on_paper
+    {
+        // One pick for a double-click, not a pick and a place.
+        let clicked = response.clicked() && !response.double_clicked();
+        crate::drawing_workspace::dimension_set::on_sheet(app, &placement_painter, at, sheet, point, band, clicked, kind);
+    }
     let placing_balloon = owns_tools && crate::drawing_workspace::placing_balloon(app);
     if placing_balloon && let Some(point) = on_paper {
         // As the Dimension tool's: the second click of a double-click is not one of the tool's.

@@ -1833,6 +1833,122 @@ fn the_new_drawing_tools_open_as_tool_cards() {
 }
 
 /// A click at paper millimetres (`x`, `y`) of the A3 sheet, a frame drawn after it.
+/// The plate's sheet with three holes 8 across through it in a row along its middle: in the front view
+/// (1:2, centred at 140, 180) their rims are circles of radius 2 about (125, 180), (140, 180) and
+/// (155, 180), and the plate's bottom edge runs from (115, 175) to (165, 175). Tool `command` is on.
+fn holes_in_a_row(command: &str) -> Harness {
+    let (mut h, _) = plate_sheet();
+    crate::drawing_workspace::enter(&mut h.app, false).unwrap();
+    for x in [20, 50, 80] {
+        let cut =
+            json!({"radius": 4, "height": 100, "base": [x, -10, 10], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": format!("H{x}")});
+        h.app.run("solid.cylinder", cut).unwrap();
+    }
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, command));
+    h.frames(4);
+    h
+}
+
+fn dimension_ids(h: &Harness) -> Vec<u64> {
+    h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect()
+}
+
+fn member_texts(read: &Value) -> Vec<String> {
+    read["members"].as_array().into_iter().flatten().map(|m| m["text"].as_str().unwrap_or("").to_owned()).collect()
+}
+
+/// The pointer moved to `(x, y)` on the paper, with no click.
+fn move_on_paper(h: &mut Harness, x: f32, y: f32) {
+    let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+    h.step(&json!({"move": [paper.left() + paper.width() * x / 420.0, paper.bottom() - paper.height() * y / 297.0]})).unwrap();
+    h.frames(1);
+}
+
+/// Ordinate (#33833): the plate's bottom left corner, picked on its bottom edge nearer that end, then
+/// the three holes, then a click below the plate place one set in one undo step. It reads each hole's
+/// distance from the corner along the plate, and the picks go with it.
+#[test]
+fn ordinate_tool_places_a_set_from_a_corner_to_each_hole() {
+    use crate::drawing_workspace::dimension_set::counts;
+    let mut h = holes_in_a_row("drawing.dimension.ordinate");
+    let (before, steps) = (dimension_ids(&h), h.app.session.undo.len());
+    click_paper(&mut h, 118.0, 175.0);
+    for x in [125.0, 140.0, 155.0] {
+        click_paper(&mut h, x + 2.0, 180.0);
+    }
+    assert_eq!(counts(&h.app).0, 4, "the origin and three holes");
+    click_paper(&mut h, 140.0, 160.0);
+    let read = added_dimension(&mut h, &before);
+    assert_eq!(read["status"], "ok", "{read}");
+    assert!(read["record"]["kind"]["ordinate"].is_object(), "{read}");
+    assert_eq!(member_texts(&read), ["20.00", "50.00", "80.00"]);
+    assert_eq!(h.app.session.undo.len(), steps + 1, "one undo step");
+    assert_eq!(counts(&h.app).0, 0, "the picks went with it");
+}
+
+/// Baseline (#33833) needs two targets: with one, a click on the paper places nothing and the picks
+/// stay; with two, Enter places the set where its preview is.
+#[test]
+fn baseline_tool_needs_two_targets_and_enter_places_it() {
+    use crate::drawing_workspace::dimension_set::counts;
+    let mut h = holes_in_a_row("drawing.dimension.baseline");
+    let before = dimension_ids(&h);
+    click_paper(&mut h, 118.0, 175.0);
+    click_paper(&mut h, 127.0, 180.0);
+    click_paper(&mut h, 140.0, 160.0);
+    assert_eq!((dimension_ids(&h), counts(&h.app).0), (before.clone(), 2), "one target is no baseline set");
+    click_paper(&mut h, 157.0, 180.0);
+    move_on_paper(&mut h, 140.0, 160.0);
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.frames(2);
+    let read = added_dimension(&mut h, &before);
+    assert_eq!((read["status"].as_str(), member_texts(&read)), (Some("ok"), vec!["20.00".to_owned(), "80.00".into()]), "{read}");
+    assert!(read["record"]["kind"]["baseline"].is_object(), "{read}");
+}
+
+/// Backspace drops the last pick, and a point already in the set is refused; Esc drops every pick,
+/// adds nothing and keeps the tool (#33833).
+#[test]
+fn set_tool_backspace_drops_the_last_pick_and_esc_adds_nothing() {
+    use crate::drawing_workspace::dimension_set::counts;
+    let mut h = holes_in_a_row("drawing.dimension.ordinate");
+    let before = dimension_ids(&h);
+    click_paper(&mut h, 118.0, 175.0);
+    click_paper(&mut h, 127.0, 180.0);
+    click_paper(&mut h, 142.0, 180.0);
+    h.step(&json!({"key": "Backspace"})).unwrap();
+    h.frames(2);
+    assert_eq!(counts(&h.app).0, 2, "the last hole dropped");
+    // The first hole again, clicked on the other side of its rim.
+    click_paper(&mut h, 123.0, 180.0);
+    assert_eq!(counts(&h.app).0, 2, "a point already in the set is refused");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert_eq!(counts(&h.app).0, 0);
+    assert_eq!(dimension_ids(&h), before);
+    assert!(crate::drawing_workspace::placing_dimension_set(&h.app).is_some(), "the first Esc keeps the tool");
+}
+
+/// Placing a set lays its preview out again only once the pointer moves past the relayout distance
+/// (#33833): twenty moves of a thousandth of a millimetre lay it out no more, one of 10 mm once.
+#[test]
+fn placing_a_set_lays_its_preview_out_only_past_the_relayout_distance() {
+    use crate::drawing_workspace::dimension_set::counts;
+    let mut h = holes_in_a_row("drawing.dimension.ordinate");
+    click_paper(&mut h, 118.0, 175.0);
+    click_paper(&mut h, 127.0, 180.0);
+    move_on_paper(&mut h, 140.0, 160.0);
+    let laid = counts(&h.app).1;
+    for i in 1..=20 {
+        move_on_paper(&mut h, 140.0 + 0.001 * i as f32, 160.0);
+    }
+    assert_eq!(counts(&h.app).1, laid, "small moves lay nothing out");
+    move_on_paper(&mut h, 140.0, 150.0);
+    assert_eq!(counts(&h.app).1, laid + 1, "a move past the distance lays it out once");
+}
+
 fn click_paper(h: &mut Harness, x: f32, y: f32) {
     let paper = crate::scenario::rect_of("sheet:paper").unwrap();
     let at = [paper.left() + paper.width() * x / 420.0, paper.bottom() - paper.height() * y / 297.0];

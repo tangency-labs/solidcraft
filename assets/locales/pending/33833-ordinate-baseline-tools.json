@@ -1,0 +1,66 @@
+{
+  "en": {
+    "cmd.drawing.dimension.baseline": "Baseline",
+    "cmd.drawing.dimension.ordinate": "Ordinate",
+    "ui.drawing_set_tool.no_point": "Click a hole's edge or a straight edge: this line has no point to measure.",
+    "ui.drawing_set_tool.origin": "Click the origin: a corner or a hole's edge.",
+    "ui.drawing_set_tool.targets": "Click each point to measure. Then click the sheet or press Enter to place the set. Backspace drops the last point.",
+    "ui.drawing_set_tool.twice": "That point is already in the set."
+  },
+  "ar": {
+    "cmd.drawing.dimension.baseline": "أبعاد خط الأساس",
+    "cmd.drawing.dimension.ordinate": "أبعاد إحداثية",
+    "ui.drawing_set_tool.no_point": "انقر على حافة ثقب أو حافة مستقيمة: لا توجد في هذا الخط نقطة للقياس.",
+    "ui.drawing_set_tool.origin": "انقر على نقطة الأصل: زاوية أو حافة ثقب.",
+    "ui.drawing_set_tool.targets": "انقر على كل نقطة تريد قياسها. ثم انقر على اللوحة أو اضغط Enter لوضع المجموعة. يزيل مفتاح Backspace آخر نقطة.",
+    "ui.drawing_set_tool.twice": "هذه النقطة موجودة في المجموعة بالفعل."
+  },
+  "de": {
+    "cmd.drawing.dimension.baseline": "Basislinienmaß",
+    "cmd.drawing.dimension.ordinate": "Ordinatenmaß",
+    "ui.drawing_set_tool.no_point": "Klicken Sie auf die Kante einer Bohrung oder eine gerade Kante: Diese Linie hat keinen Punkt zum Messen.",
+    "ui.drawing_set_tool.origin": "Klicken Sie auf den Ursprung: eine Ecke oder die Kante einer Bohrung.",
+    "ui.drawing_set_tool.targets": "Klicken Sie auf jeden Punkt, der gemessen werden soll. Klicken Sie dann auf das Blatt oder drücken Sie die Eingabetaste, um den Satz zu platzieren. Die Rücktaste entfernt den letzten Punkt.",
+    "ui.drawing_set_tool.twice": "Dieser Punkt ist bereits im Satz."
+  },
+  "he": {
+    "cmd.drawing.dimension.baseline": "מידות קו בסיס",
+    "cmd.drawing.dimension.ordinate": "מידות קואורדינטה",
+    "ui.drawing_set_tool.no_point": "לחץ על שפת חור או על קצה ישר: לקו הזה אין נקודה למדידה.",
+    "ui.drawing_set_tool.origin": "לחץ על נקודת הראשית: פינה או שפת חור.",
+    "ui.drawing_set_tool.targets": "לחץ על כל נקודה למדידה. לאחר מכן לחץ על הגיליון או הקש Enter כדי למקם את הסדרה. Backspace מסיר את הנקודה האחרונה.",
+    "ui.drawing_set_tool.twice": "הנקודה הזו כבר בסדרה."
+  },
+  "ja": {
+    "cmd.drawing.dimension.baseline": "並列寸法",
+    "cmd.drawing.dimension.ordinate": "座標寸法",
+    "ui.drawing_set_tool.no_point": "穴のエッジまたは直線のエッジをクリックしてください。この線には測定する点がありません。",
+    "ui.drawing_set_tool.origin": "原点をクリックします: 角または穴のエッジ。",
+    "ui.drawing_set_tool.targets": "測定する各点をクリックします。次にシートをクリックするか Enter キーを押してセットを配置します。Backspace キーで最後の点を取り消します。",
+    "ui.drawing_set_tool.twice": "その点はすでにセットにあります。"
+  },
+  "ko": {
+    "cmd.drawing.dimension.baseline": "기준선 치수",
+    "cmd.drawing.dimension.ordinate": "좌표 치수",
+    "ui.drawing_set_tool.no_point": "구멍의 가장자리나 직선 가장자리를 클릭하세요: 이 선에는 측정할 점이 없습니다.",
+    "ui.drawing_set_tool.origin": "원점을 클릭하세요: 모서리 꼭짓점 또는 구멍의 가장자리.",
+    "ui.drawing_set_tool.targets": "측정할 각 점을 클릭하세요. 그런 다음 시트를 클릭하거나 Enter 키를 눌러 세트를 배치하세요. Backspace 키는 마지막 점을 제거합니다.",
+    "ui.drawing_set_tool.twice": "그 점은 이미 세트에 있습니다."
+  },
+  "vi": {
+    "cmd.drawing.dimension.baseline": "Kích thước đường chuẩn",
+    "cmd.drawing.dimension.ordinate": "Kích thước tọa độ",
+    "ui.drawing_set_tool.no_point": "Hãy nhấp vào cạnh của một lỗ hoặc một cạnh thẳng: đường này không có điểm nào để đo.",
+    "ui.drawing_set_tool.origin": "Nhấp vào gốc: một góc hoặc cạnh của một lỗ.",
+    "ui.drawing_set_tool.targets": "Nhấp vào từng điểm cần đo. Sau đó nhấp vào bản vẽ hoặc nhấn Enter để đặt bộ kích thước. Phím Backspace bỏ điểm cuối cùng.",
+    "ui.drawing_set_tool.twice": "Điểm đó đã có trong bộ."
+  },
+  "zh": {
+    "cmd.drawing.dimension.baseline": "基线尺寸",
+    "cmd.drawing.dimension.ordinate": "坐标尺寸",
+    "ui.drawing_set_tool.no_point": "请单击孔的边或直边：此线没有可测量的点。",
+    "ui.drawing_set_tool.origin": "单击原点：一个角点或孔的边。",
+    "ui.drawing_set_tool.targets": "单击要测量的每个点。然后单击图纸或按 Enter 放置该组尺寸。按 Backspace 删除最后一个点。",
+    "ui.drawing_set_tool.twice": "该点已在组中。"
+  }
+}

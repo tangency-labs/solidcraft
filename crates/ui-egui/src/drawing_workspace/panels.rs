@@ -30,6 +30,9 @@ pub(super) enum Tool {
     Projected,
     Edit(Option<u64>),
     Dimension(Option<u64>),
+    /// The Ordinate and Baseline tools: a set of dimensions from one origin (#33833).
+    Ordinate,
+    Baseline,
     Note(Option<u64>),
     /// A feature control frame: the tool, or the editor of a placed one.
     Gdt(Option<u64>),
@@ -61,7 +64,16 @@ impl Tool {
     /// The placed object whose options these are, if they are one's.
     pub(super) fn object(self) -> Option<u64> {
         match self {
-            Self::Base | Self::Projected | Self::CentreMark | Self::CentreLine | Self::Image | Self::Export | Self::Section | Self::Break => None,
+            Self::Base
+            | Self::Projected
+            | Self::Ordinate
+            | Self::Baseline
+            | Self::CentreMark
+            | Self::CentreLine
+            | Self::Image
+            | Self::Export
+            | Self::Section
+            | Self::Break => None,
             Self::Edit(object)
             | Self::Dimension(object)
             | Self::Note(object)
@@ -81,6 +93,8 @@ impl Tool {
             "drawing.view.projected" | "drawing.view.projected.planned" => Some(Self::Projected),
             "drawing.view.edit" => Some(Self::Edit(None)),
             "drawing.dimension" => Some(Self::Dimension(None)),
+            "drawing.dimension.ordinate" => Some(Self::Ordinate),
+            "drawing.dimension.baseline" => Some(Self::Baseline),
             "drawing.note" => Some(Self::Note(None)),
             "drawing.gdt" => Some(Self::Gdt(None)),
             "drawing.datum" => Some(Self::Datum(None)),
@@ -104,6 +118,8 @@ impl Tool {
             Self::Projected => tr!("ui.drawing_panel.projected"),
             Self::Edit(_) => tr!("ui.drawing_panel.edit"),
             Self::Dimension(_) => tr!("ui.drawing_panel.dimension"),
+            Self::Ordinate => tr!("cmd.drawing.dimension.ordinate"),
+            Self::Baseline => tr!("cmd.drawing.dimension.baseline"),
             Self::Note(_) => tr!("ui.drawing_panel.note"),
             Self::Gdt(_) => tr!("ui.drawing_gdt.frame_title"),
             Self::Datum(_) => tr!("ui.drawing_gdt.datum_title"),
@@ -187,7 +203,9 @@ pub(super) fn tool_body(app: &SolveApp, ui: &mut egui::Ui, tool: Tool) {
         Tool::Base | Tool::Projected => base_view(ui, &app.session.doc.name, tool == Tool::Projected),
         Tool::Edit(_) => {}
         Tool::Dimension(selected) => dimension(ui, drawing, sheet, selected),
-        Tool::Note(_)
+        Tool::Ordinate
+        | Tool::Baseline
+        | Tool::Note(_)
         | Tool::Gdt(_)
         | Tool::Datum(_)
         | Tool::Balloon(_)

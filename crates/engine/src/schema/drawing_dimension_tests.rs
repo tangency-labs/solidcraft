@@ -43,6 +43,7 @@ fn schemas_and_the_key_check_agree() {
             "length_format",
             "line_through_mm",
             "offset_mm",
+            "origin",
             "other_side",
             "override_text",
             "reading",

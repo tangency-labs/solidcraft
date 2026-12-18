@@ -3684,11 +3684,17 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         if drawing
             && k == Key::Enter
             && mods.is_none()
-            && (crate::drawing_workspace::dimension::place_preview(app) || crate::drawing_workspace::centre_line::apply_by_enter(app))
+            && (crate::drawing_workspace::dimension::place_preview(app)
+                || crate::drawing_workspace::dimension_set::place_preview(app)
+                || crate::drawing_workspace::centre_line::apply_by_enter(app))
         {
             continue;
         }
         // Delete and Backspace delete the selection through the model's own path.
+        // Backspace drops the Ordinate or Baseline tool's last pick (#33833) before it deletes anything.
+        if drawing && k == Key::Backspace && mods.is_none() && crate::drawing_workspace::dimension_set::drop_last(app) {
+            continue;
+        }
         if drawing_history && matches!(k, Key::Delete | Key::Backspace) && !mods.command && !mods.alt {
             crate::viewport::delete_selection(app);
             continue;
