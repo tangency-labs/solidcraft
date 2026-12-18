@@ -118,7 +118,7 @@ use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::object::ObjectRef;
 use crate::geom::tol::{brep_zone_tol_3d, SmallTopoType};
 use crate::intersect::api_intersectors::{
-    intersect_curve_face, intersect_curve_face_within, CurveHits, CURVE_TOLERANCE,
+    intersect_curve_face_keeping, CurveHits, CURVE_TOLERANCE,
 };
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::topology_solver::p1::TopologySolver;
@@ -1021,7 +1021,77 @@ pub struct FaceHit {
 /// and the seam and pole checks; [`QueryFailure::Defect`] for a solved point at no finite
 /// distance along the ray.
 pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
-    let corners = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?.corners();
+    face_hits_kept(k, b, ray, &mut KeptRays::default())
+}
+
+/// What [`face_hits_kept`] keeps from one ray to the next on one B-rep: the B-rep's queries
+/// ([`BrepQuery::of_brep`]), whose cache (the spatial trees of its vertices, edges and faces)
+/// [`face_hits`] would otherwise build afresh for every ray to place its hits. The cache is a
+/// function of the B-rep's topology and 3D geometry; the only change the rays make to the
+/// B-rep, missing UV trim curves made by the solves, touches neither, and the kept trimmed
+/// face caches inside the queries are checked against what they were built from before each
+/// read ([`FaceCaches`]). The queries are dropped and made again when the B-rep's faces are not
+/// the ones they were made for, or the B-rep is another value (a copy, a body put in its
+/// place), so a caller that keeps this across a change of B-rep gets fresh queries, not stale
+/// ones.
+#[derive(Default)]
+pub struct KeptRays {
+    /// The B-rep value `query` was made for ([`Brep::value_identity`]): two bodies with the
+    /// same face ids are still two bodies.
+    body: Option<crate::topology::stamped::Origin>,
+    /// The faces (`GetFaces` order) of the B-rep `query` was made for.
+    faces: Vec<FaceId>,
+    /// The B-rep's queries, made by the first ray that needed them.
+    query: Option<BrepQuery<'static>>,
+    /// The corners of the B-rep's box and its zone tolerance, as the first ray found them.
+    frame: Option<([Point3; 8], f64)>,
+    /// Each face's box for [`ray_clear_of_face`] ([`face_ray_box`]), made by the first ray that
+    /// asked.
+    boxes: std::collections::HashMap<FaceId, Option<Extent3d>>,
+}
+
+impl core::fmt::Debug for KeptRays {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("KeptRays")
+            .field("body", &self.body.is_some())
+            .field("faces", &self.faces.len())
+            .field("query", &self.query.is_some())
+            .field("frame", &self.frame.is_some())
+            .field("boxes", &self.boxes.len())
+            .finish()
+    }
+}
+
+/// [`face_hits`], keeping the B-rep's queries in `kept` for the next ray ([`KeptRays`]): a
+/// caller casting many rays at one B-rep (a scan) builds its cache once, not once a ray. The
+/// hits are [`face_hits`]'.
+///
+/// # Errors
+///
+/// [`face_hits`]'.
+pub fn face_hits_kept(
+    k: &Kernel,
+    b: &mut Brep,
+    ray: Ray,
+    kept: &mut KeptRays,
+) -> Result<Vec<FaceHit>> {
+    let faces = bp1::faces(b, None)?;
+    let body = b.value_identity();
+    if kept.body.as_ref() != Some(&body) || kept.faces != faces {
+        kept.body = Some(body);
+        kept.faces.clone_from(&faces);
+        kept.query = None;
+        kept.frame = None;
+        kept.boxes.clear();
+    }
+    let (corners, tolerance) = if let Some(frame) = kept.frame {
+        frame
+    } else {
+        let corners = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?.corners();
+        let frame = (corners, brep_zone_tol_3d(k, b, SmallTopoType::NormalSize));
+        kept.frame = Some(frame);
+        frame
+    };
     let distances = corners.map(|c| c.distance(ray.origin));
     // (checked one by one: `f64::max` below passes a NaN over)
     if distances.iter().any(|d| !d.is_finite()) {
@@ -1037,10 +1107,9 @@ pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
     // (finite: a finite distance is a square root, far below half the floating range)
     let far = 2.0 * reach;
     let segment: Curve = create_line_segment(ray.origin, ray.origin + ray.direction * far)?.into();
-    let tolerance = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
     let along_ray = |p: Point3| (p - ray.origin).dot(ray.direction);
-    let faces = bp1::faces(b, None)?;
-    let mut points = Vec::new();
+    // each point found, with the face it was found on and whether in closed form (a plane's)
+    let mut points: Vec<(FaceId, Point3, bool)> = Vec::new();
     // each stretch the ray lies along a face: the face and its range along the ray
     let mut stretches: Vec<(FaceId, f64, f64)> = Vec::new();
     let mut ends: Vec<(FaceId, Point3)> = Vec::new();
@@ -1048,14 +1117,32 @@ pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
     let solve_reach = tolerance.max(CURVE_TOLERANCE);
     let far_end = ray.origin + ray.direction * far;
     for &f in &faces {
-        if ray_clear_of_face(k, b, f, ray, solve_reach)? {
+        let face_box = if let Some(face_box) = kept.boxes.get(&f) {
+            *face_box
+        } else {
+            let face_box = face_ray_box(k, b, f)?;
+            kept.boxes.insert(f, face_box);
+            face_box
+        };
+        if ray_clear_of_box(face_box, ray, solve_reach) {
             continue;
+        }
+        match plane_crossing(b, f, ray, far, solve_reach)? {
+            PlaneCrossing::Solve => {}
+            PlaneCrossing::Clear => continue,
+            PlaneCrossing::At(at) => {
+                points.extend(at.into_iter().map(|p| (f, p, true)));
+                continue;
+            }
         }
         // each solve passed over where the segment is clear of a cylinder by its tolerance
         let within = !segment_clear_of_cylinder(b, f, ray.origin, far_end, tolerance)?;
         let plain = !segment_clear_of_cylinder(b, f, ray.origin, far_end, CURVE_TOLERANCE)?;
+        // the face's trimmed cache, made by the first solve for the second
+        let mut caches = FaceCaches::new();
         let found = if within {
-            solved(intersect_curve_face_within(k, &segment, b, f, tolerance))?
+            let first = intersect_curve_face_keeping(k, &segment, b, f, tolerance, &mut caches);
+            solved(first)?
         } else {
             None
         };
@@ -1072,13 +1159,16 @@ pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
                     }
                 }
             }
-            points.extend(found.points);
+            points.extend(found.points.into_iter().map(|p| (f, p, false)));
         }
         // the 0.001 solve finds the shallow crossings the zone-tolerance one misses; its
         // points off the body fail the boundary check below
         if plain {
-            if let Some(found) = solved(intersect_curve_face(k, &segment, b, f))? {
-                points.extend(found.points);
+            // (on the cache the first made of the face, the costly part of a solve on a blend)
+            let second =
+                intersect_curve_face_keeping(k, &segment, b, f, CURVE_TOLERANCE, &mut caches);
+            if let Some(found) = solved(second)? {
+                points.extend(found.points.into_iter().map(|p| (f, p, false)));
             }
         }
     }
@@ -1087,7 +1177,7 @@ pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
     }
     // each hit with its face's place in `faces`, for ties
     let mut hits: Vec<(Option<usize>, FaceHit)> = Vec::new();
-    let query = BrepQuery::of_brep(b);
+    let query: &BrepQuery<'static> = kept.query.get_or_insert_with(|| BrepQuery::of_brep(b));
     let on_stretch = |face: FaceId, at: f64| {
         stretches
             .iter()
@@ -1125,9 +1215,16 @@ pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
             add_hit(&mut hits, &faces, f, end, at, tolerance);
         }
     }
-    for point in points {
+    for (found_on, point, closed_form) in points {
         let distance = hit_distance(along_ray(point))?;
-        let faces_there = match query.entity_at(k, b, point, tolerance)? {
+        let entity = match face_class(k, b, found_on, point, tolerance)? {
+            Some(PointClassType::Face) => Some(EntityRef::Face(found_on)),
+            // a plane's crossing off its face, by more than the tolerance from its boundary:
+            // no hit of that face's, and any other face there is crossed by its own
+            Some(PointClassType::Unknown) if closed_form => continue,
+            _ => query.entity_at(k, b, point, tolerance)?,
+        };
+        let faces_there = match entity {
             Some(EntityRef::Vertex(v)) => vertex::faces(b, v)?,
             Some(EntityRef::Edge(e)) => edge::faces(b, e, None)?,
             Some(EntityRef::Face(f)) => vec![f],
@@ -1143,6 +1240,125 @@ pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
     Ok(hits.into_iter().map(|(_, h)| h).collect())
 }
 
+/// The class of `point`, found on face `f`, by the face's own classifier (`SmFace::PointClassify`
+/// at `tolerance`, on the parameters of the surface point nearest it, which must lie within
+/// `tolerance`): [`PointClassType::Face`] inside it, away from its boundary, a point the B-rep's
+/// boundary solve ([`BrepQuery::entity_at`]) would place on the face too, at a fraction of its
+/// cost (one face's loops, not the whole B-rep's trees); [`PointClassType::Edge`] /
+/// [`PointClassType::Vertex`] on its boundary within `tolerance`; [`PointClassType::Unknown`]
+/// off it. `None` when the classifier cannot say (no surface point within `tolerance` of
+/// `point`, a refusal).
+///
+/// # Errors
+///
+/// A cancellation.
+fn face_class(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    point: Point3,
+    tolerance: f64,
+) -> Result<Option<PointClassType>> {
+    let Some(Some(surface)) = qf1::probe(face::p2::surface(b, f))? else {
+        return Ok(None);
+    };
+    let Ok(nearest) = surface_closest_point(k, surface, point) else {
+        return Ok(None);
+    };
+    let Some(&uv) = nearest.uvs.first() else {
+        return Ok(None);
+    };
+    let on_surface = qf1::probe(surface.evaluate_point(k, uv))?;
+    if !on_surface.is_some_and(|p| p.distance(point) <= tolerance) {
+        return Ok(None);
+    }
+    let Some(source) = qf1::probe(b.face(f).map(|face| face.tolerance))? else {
+        return Ok(None);
+    };
+    let mut pc = PointClassification::new(tolerance);
+    let options = crate::query::face::p2::PointClassifyOptions {
+        src_zone_tol_3d: source,
+        ..Default::default()
+    };
+    let classified = qf1::probe(crate::query::face::p2::point_classify(
+        k, b, f, uv, &mut pc, options,
+    ))?;
+    Ok(classified.map(|()| pc.point_class()))
+}
+
+/// What [`plane_crossing`] found.
+enum PlaneCrossing {
+    /// Not answered in closed form: the solves decide.
+    Solve,
+    /// The ray's segment passes the plane farther off than the reach: no point.
+    Clear,
+    /// The segment crosses the surface at these points (a plane once, a cylinder's side at
+    /// most twice), none of them within the reach of the segment's ends.
+    At(Vec<Point3>),
+}
+
+/// Where `ray`, over `0..far`, crosses the surface face `f` lies on, in closed form, for a
+/// plane or a cylinder: [`PlaneCrossing::Clear`] when it does not come within `reach` of it
+/// there, [`PlaneCrossing::At`] the crossings. [`PlaneCrossing::Solve`] (the solves decide) for a
+/// face on any other surface; a ray lying within about 3° of a plane (`|n·d| < 0.05`) or of a
+/// cylinder's axis, or passing within `reach` of a cylinder's side without crossing it clearly,
+/// where the solves find stretches and grazes ([`crate::surface::cone::Cone::line_crossings`]);
+/// and a crossing within `reach` of either end of the segment. Whether a crossing is on the face
+/// is the face's to say ([`face_class`]).
+///
+/// # Errors
+///
+/// A cancellation.
+fn plane_crossing(b: &Brep, f: FaceId, ray: Ray, far: f64, reach: f64) -> Result<PlaneCrossing> {
+    let Some(Some(surface)) = qf1::probe(face::p2::surface(b, f))? else {
+        return Ok(PlaneCrossing::Solve);
+    };
+    let plane = match surface.kind() {
+        SurfaceKind::Plane(plane) => plane,
+        SurfaceKind::Cone(cone) => {
+            let Some(at) = cone.line_crossings(ray.origin, ray.direction, reach) else {
+                return Ok(PlaneCrossing::Solve);
+            };
+            // a crossing within the reach of either end is the solves' to judge; one past the
+            // segment by more is none of the segment's
+            if at
+                .iter()
+                .any(|&t| (t.abs() <= reach) || ((t - far).abs() <= reach))
+            {
+                return Ok(PlaneCrossing::Solve);
+            }
+            let on: Vec<Point3> = at
+                .into_iter()
+                .filter(|&t| t > 0.0 && t < far)
+                .map(|t| ray.origin + ray.direction * t)
+                .collect();
+            return Ok(if on.is_empty() {
+                PlaneCrossing::Clear
+            } else {
+                PlaneCrossing::At(on)
+            });
+        }
+        _ => return Ok(PlaneCrossing::Solve),
+    };
+    let (origin, normal, _) = plane.is_planar();
+    let across = normal.dot(ray.direction);
+    if across.is_nan() || across.abs() < 0.05 {
+        return Ok(PlaneCrossing::Solve);
+    }
+    let at = normal.dot(origin - ray.origin) / across;
+    if !at.is_finite() {
+        return Ok(PlaneCrossing::Solve);
+    }
+    // (the plane farther than `reach` from the whole segment: no point within it)
+    if at * across.abs() < -reach || (at - far) * across.abs() > reach {
+        return Ok(PlaneCrossing::Clear);
+    }
+    if at <= reach || at >= far - reach {
+        return Ok(PlaneCrossing::Solve);
+    }
+    Ok(PlaneCrossing::At(vec![ray.origin + ray.direction * at]))
+}
+
 /// Whether `ray` passes clear of a box that holds face `f`, grown by
 /// [`Extent3d::meets_ray`]'s margin for `reach`, which is ten times `reach` at least. No point
 /// of the ray is then within `reach` of the face, so [`face_hits`]' solves of it would find
@@ -1150,19 +1366,42 @@ pub fn face_hits(k: &Kernel, b: &mut Brep, ray: Ray) -> Result<Vec<FaceHit>> {
 /// edges ([`qf1::calculate_bounding_box`]), grown by the face's tolerance as the B-rep's box
 /// grows it ([`calculate_bounding_box`]): the face lies between its edges, which may lie off
 /// its plane by that much. That of any other face is its surface's certified box over the
-/// face's UV domain ([`Surface::certified_bounding_box`]), the domain the solves run over.
+/// face's UV domain ([`Surface::certified_bounding_box`]), the domain the solves run over; a
+/// blend's is the box of its net's control points over that domain
+/// ([`crate::nurbs::b_spline_surface::BSplineSurface::piece_box`], whose hull holds the net
+/// there), grown by the net's certified bound from the definition, so it holds the true
+/// surface and not just the net.
 /// Only ever a saving: a face with no such box, or an empty one, is not ruled out.
 ///
 /// # Errors
 ///
 /// A cancellation.
+#[cfg(test)]
 fn ray_clear_of_face(k: &Kernel, b: &Brep, f: FaceId, ray: Ray, reach: f64) -> Result<bool> {
+    Ok(ray_clear_of_box(face_ray_box(k, b, f)?, ray, reach))
+}
+
+/// Whether `ray` passes clear of `face_box` ([`face_ray_box`]) as [`ray_clear_of_face`] asks:
+/// never for no box or an empty one.
+fn ray_clear_of_box(face_box: Option<Extent3d>, ray: Ray, reach: f64) -> bool {
+    face_box.is_some_and(|face_box| {
+        !face_box.has_negative_volume() && !face_box.meets_ray(ray.origin, ray.direction, reach)
+    })
+}
+
+/// The box [`ray_clear_of_face`] tests face `f` by: a function of the face alone, so a caller
+/// casting many rays makes it once ([`KeptRays`]). `None` when the face has none.
+///
+/// # Errors
+///
+/// A cancellation.
+fn face_ray_box(k: &Kernel, b: &Brep, f: FaceId) -> Result<Option<Extent3d>> {
     let Some(Some(surface)) = qf1::probe(face::p2::surface(b, f))? else {
-        return Ok(false);
+        return Ok(None);
     };
     let face_box = if matches!(surface.kind(), SurfaceKind::Plane(_)) {
         let Some(tolerance) = qf1::probe(face::p2::tolerance(b, f))? else {
-            return Ok(false);
+            return Ok(None);
         };
         qf1::probe(qf1::calculate_bounding_box(k, b, f, false))?.map(|mut face_box| {
             face_box.expand_absolute(tolerance.max(0.0));
@@ -1170,13 +1409,24 @@ fn ray_clear_of_face(k: &Kernel, b: &Brep, f: FaceId, ray: Ray, reach: f64) -> R
         })
     } else {
         let Some(domain) = qf1::probe(face::p2::uv_domain(b, f))? else {
-            return Ok(false);
+            return Ok(None);
         };
-        qf1::probe(surface.certified_bounding_box(k, &domain))?.flatten()
+        match surface.kind() {
+            // the net lies in the hull of its control points over the domain, and the
+            // definition (the true surface) within the bound of the net's point at the same
+            // parameters, so the control points' box grown by the bound holds the definition
+            SurfaceKind::ProceduralBlend(blend) if blend.bound().is_finite() => blend
+                .net()
+                .piece_box(&domain)
+                .filter(Extent3d::is_defined)
+                .map(|mut net_box| {
+                    net_box.expand_absolute(blend.bound());
+                    net_box
+                }),
+            _ => qf1::probe(surface.certified_bounding_box(k, &domain))?.flatten(),
+        }
     };
-    Ok(face_box.is_some_and(|face_box| {
-        !face_box.has_negative_volume() && !face_box.meets_ray(ray.origin, ray.direction, reach)
-    }))
+    Ok(face_box)
 }
 
 /// Whether the segment from `a` to `end` passes clear of the cylinder face `f` lies on: farther
@@ -2645,6 +2895,266 @@ mod tests {
         }
     }
 
+    /// A box's faces are crossed in closed form ([`plane_crossing`]): rays at slants through
+    /// the cube [-5, 5]^3 enter and leave it where the slab method says, to 1e-9 along the
+    /// ray, rays that miss it meet nothing, and rays through its edges and corners still meet
+    /// each face there once (the boundary solve decides those).
+    #[test]
+    fn slanted_rays_cross_a_box_where_the_slabs_say() {
+        let mut k = Kernel::default();
+        let mut cube = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(-5.0, -5.0, -5.0),
+            10.0,
+            10.0,
+            10.0,
+        )
+        .unwrap();
+        let slabs = |o: Point3, d: Vec3| -> Option<(f64, f64)> {
+            let (mut lo, mut hi) = (f64::NEG_INFINITY, f64::INFINITY);
+            for (oc, dc) in [(o.x, d.x), (o.y, d.y), (o.z, d.z)] {
+                if dc.abs() < 1e-12 {
+                    if oc.abs() > 5.0 {
+                        return None;
+                    }
+                    continue;
+                }
+                let (a, b) = ((-5.0 - oc) / dc, (5.0 - oc) / dc);
+                lo = lo.max(a.min(b));
+                hi = hi.min(a.max(b));
+            }
+            // (a ray touching an edge or corner, entering and leaving at one point, is a hit too:
+            // `lo == hi`; only a ray clear of the box misses it)
+            (lo <= hi + 1e-9).then_some((lo, hi))
+        };
+        let mut crossed = 0;
+        for i in -8..=8 {
+            for j in -8..=8 {
+                let (a, c) = (f64::from(i) * 0.9, f64::from(j) * 0.7);
+                for (o, d) in [
+                    (Point3::new(-30.0, a, c), Vec3::new(1.0, 0.2, 0.1)),
+                    (Point3::new(a, -30.0, c), Vec3::new(-0.3, 1.0, 0.25)),
+                    (Point3::new(a, c, 30.0), Vec3::new(0.15, -0.2, -1.0)),
+                ] {
+                    let d = d * (1.0 / d.length());
+                    let hits = face_hits(&k, &mut cube, Ray::new(o, d).unwrap()).unwrap();
+                    match slabs(o, d) {
+                        // (a ray through an edge or corner meets each face there: 2 or 3 at a point)
+                        Some((enter, leave)) if leave - enter > 1e-6 => {
+                            let first = hits.first().unwrap().distance;
+                            let last = hits.last().unwrap().distance;
+                            assert!(
+                                (first - enter).abs() < 1e-9,
+                                "{o:?} {d:?}: {hits:?} {enter}"
+                            );
+                            assert!((last - leave).abs() < 1e-9, "{o:?} {d:?}: {hits:?} {leave}");
+                            crossed += 1;
+                        }
+                        Some(_) => {}
+                        None => assert!(hits.is_empty(), "{o:?} {d:?}: {hits:?}"),
+                    }
+                }
+            }
+        }
+        assert!(crossed > 200, "{crossed}");
+    }
+
+    /// A cylinder's side is crossed in closed form (`Cone::line_crossings`): slanted rays across
+    /// the radius-5 cylinder about z (0 <= z <= 20) enter and leave its side where the circle
+    /// says, to 1e-9; rays clear of it meet nothing; rays grazing it are left to the solves.
+    #[test]
+    fn slanted_rays_cross_a_cylinders_side_where_the_circle_says() {
+        let mut k = Kernel::default();
+        let mut tube =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 5.0, 20.0)
+                .unwrap();
+        let mut crossed = 0;
+        for i in -70..=70 {
+            let y = f64::from(i) * 0.1;
+            for (o, d) in [
+                (Point3::new(-30.0, y, 10.0), Vec3::new(1.0, 0.1, 0.05)),
+                (Point3::new(y, -30.0, 4.0), Vec3::new(-0.2, 1.0, 0.1)),
+            ] {
+                let d = d * (1.0 / d.length());
+                let hits = face_hits(&k, &mut tube, Ray::new(o, d).unwrap()).unwrap();
+                // in the xy plane: |o + t d|^2 = 25
+                let (a, b, c) = (
+                    d.x * d.x + d.y * d.y,
+                    2.0 * (o.x * d.x + o.y * d.y),
+                    o.x * o.x + o.y * o.y - 25.0,
+                );
+                let disc = b * b - 4.0 * a * c;
+                let nearest = (c + 25.0 - b * b / (4.0 * a)).max(0.0).sqrt();
+                if (nearest - 5.0).abs() < 1e-3 {
+                    continue;
+                }
+                if disc < 0.0 {
+                    assert!(hits.is_empty(), "{o:?} {d:?}: {hits:?}");
+                    continue;
+                }
+                let (t0, t1) = (
+                    (-b - disc.sqrt()) / (2.0 * a),
+                    (-b + disc.sqrt()) / (2.0 * a),
+                );
+                let inside = |t: f64| (0.0..=20.0).contains(&(o.z + t * d.z));
+                assert!(
+                    inside(t0) && inside(t1),
+                    "the rays stay on the side: {o:?} {d:?}"
+                );
+                assert_eq!(hits.len(), 2, "{o:?} {d:?}: {hits:?}");
+                assert!(
+                    (hits[0].distance - t0).abs() < 1e-9 && (hits[1].distance - t1).abs() < 1e-9,
+                    "{o:?} {d:?}: {hits:?} {t0} {t1}"
+                );
+                crossed += 1;
+            }
+        }
+        assert!(crossed > 150, "{crossed}");
+    }
+
+    /// A hit placed inside its face by the face's own classifier ([`face_class`]) is one the
+    /// B-rep's boundary solve places there too: for every hit of 676 rays each over a cylinder
+    /// and over a box with a sphere on top (along and across the axes, through edges, seams
+    /// and poles), [`BrepQuery::entity_at`] at the hit's point is its face, or an edge or a
+    /// vertex of that face.
+    #[test]
+    fn every_hit_is_where_the_brep_boundary_solve_places_it() {
+        let mut k = Kernel::default();
+        let cylinder =
+            crate::primitive::api_primitives::create_cylinder(&mut k, Point3::ZERO, 5.0, 20.0)
+                .unwrap();
+        let block = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(-5.0, -5.0, 0.0),
+            10.0,
+            10.0,
+            10.0,
+        )
+        .unwrap();
+        let ball = crate::primitive::api_primitives::create_sphere(
+            &mut k,
+            Point3::new(0.0, 0.0, 20.0),
+            2.0,
+        )
+        .unwrap();
+        let two = crate::boolean::api_brep::boolean_union(&mut k, block, ball).unwrap();
+        for mut b in [cylinder, two] {
+            let tolerance = brep_zone_tol_3d(&k, &b, SmallTopoType::NormalSize);
+            let query = BrepQuery::of_brep(&b);
+            let mut checked = 0;
+            for i in -6..=6 {
+                for j in -6..=6 {
+                    let (a, c) = (f64::from(i), f64::from(j));
+                    for (o, d) in [
+                        (Point3::new(-30.0, a, 10.0 + c), Vec3::new(1.0, 0.0, 0.0)),
+                        (Point3::new(a, c, -30.0), Vec3::new(0.0, 0.0, 1.0)),
+                        (
+                            Point3::new(a, -30.0, 20.0 + 0.5 * c),
+                            Vec3::new(0.0, 1.0, 0.0),
+                        ),
+                        (Point3::new(a, c, 10.0), Vec3::new(1.0, 1.0, 0.5)),
+                    ] {
+                        for hit in face_hits(&k, &mut b, Ray::new(o, d).unwrap()).unwrap() {
+                            let faces =
+                                match query.entity_at(&k, &mut b, hit.point, tolerance).unwrap() {
+                                    Some(EntityRef::Face(f)) => vec![f],
+                                    Some(EntityRef::Edge(e)) => edge::faces(&b, e, None).unwrap(),
+                                    Some(EntityRef::Vertex(v)) => vertex::faces(&b, v).unwrap(),
+                                    other => panic!("{hit:?} from {o:?} along {d:?}: {other:?}"),
+                                };
+                            assert!(
+                                faces.contains(&hit.face),
+                                "{hit:?} from {o:?} along {d:?}: {faces:?}"
+                            );
+                            checked += 1;
+                        }
+                    }
+                }
+            }
+            assert!(checked > 300, "{checked}");
+        }
+    }
+
+    /// [`face_hits_kept`] answers every ray as [`face_hits`] does, while the rays make the
+    /// B-rep's missing UV trim curves (every one taken off first), and its kept queries are not
+    /// read for another B-rep: a scan over a cylinder, then over a box with a sphere on top
+    /// (two lumps), with one [`KeptRays`] for both, hit for hit (distance, point, face) as
+    /// fresh rays on copies of each; between them a narrower cylinder whose faces have the
+    /// cylinder's ids, so only the body's identity tells its queries from the cylinder's. Rays
+    /// along and across the axes, through edges, seams and poles and past the bodies.
+    #[test]
+    fn rays_kept_on_one_brep_hit_as_fresh_rays_do() {
+        let mut k = Kernel::default();
+        let strip = |b: &mut Brep| {
+            let uses: Vec<_> = b.edgeuses().ids().collect();
+            for u in uses {
+                b.edgeuse_mut(u).unwrap().uv_trim_curve = None;
+            }
+        };
+        let cylinder = |k: &mut Kernel| {
+            crate::primitive::api_primitives::create_cylinder(k, Point3::ZERO, 5.0, 20.0).unwrap()
+        };
+        // the same faces by id as `cylinder`'s, another body
+        let narrower = |k: &mut Kernel| {
+            crate::primitive::api_primitives::create_cylinder(k, Point3::ZERO, 3.0, 20.0).unwrap()
+        };
+        let two = |k: &mut Kernel| {
+            let block = crate::primitive::api_primitives::create_box(
+                k,
+                Point3::new(-5.0, -5.0, 0.0),
+                10.0,
+                10.0,
+                10.0,
+            )
+            .unwrap();
+            let ball = crate::primitive::api_primitives::create_sphere(
+                k,
+                Point3::new(0.0, 0.0, 20.0),
+                2.0,
+            )
+            .unwrap();
+            crate::boolean::api_brep::boolean_union(k, block, ball).unwrap()
+        };
+        let mut rays = Vec::new();
+        for i in -6..=6 {
+            for j in -6..=6 {
+                let (a, c) = (f64::from(i), f64::from(j));
+                rays.push((Point3::new(-30.0, a, 10.0 + c), Vec3::new(1.0, 0.0, 0.0)));
+                rays.push((Point3::new(a, c, -30.0), Vec3::new(0.0, 0.0, 1.0)));
+                rays.push((
+                    Point3::new(a, -30.0, 20.0 + 0.5 * c),
+                    Vec3::new(0.0, 1.0, 0.0),
+                ));
+                rays.push((Point3::new(a, c, 10.0), Vec3::new(1.0, 1.0, 0.5)));
+            }
+        }
+        let hits = |h: Vec<FaceHit>| {
+            h.into_iter()
+                .map(|h| (h.distance, h.point, h.face))
+                .collect::<Vec<_>>()
+        };
+        let mut kept = KeptRays::default();
+        for make in [&cylinder as &dyn Fn(&mut Kernel) -> Brep, &narrower, &two] {
+            let (mut scanned, mut fresh) = (make(&mut k), make(&mut k));
+            strip(&mut scanned);
+            strip(&mut fresh);
+            for &(o, d) in &rays {
+                let ray = Ray::new(o, d).unwrap();
+                let want = hits(face_hits(&k, &mut fresh, ray).unwrap());
+                let got = hits(face_hits_kept(&k, &mut scanned, ray, &mut kept).unwrap());
+                assert_eq!(got, want, "ray from {o:?} along {d:?}");
+            }
+            assert!(kept.query.is_some());
+            assert!(
+                scanned
+                    .edgeuses()
+                    .iter()
+                    .any(|(_, u)| u.uv_trim_curve.is_some()),
+                "the rays made no UV trim curves: the case does not test them"
+            );
+        }
+    }
+
     /// The rays of the #21325 review. Along +x at y = 0, z = 10 the radius-5 cylinder about z
     /// is crossed at x = -5 and on its seam at x = 5: two hits, at 15 and 25, and the same
     /// two from x = 20 the other way. Up the axis of the radius-2 sphere at (0, 0, 20) from
@@ -3471,6 +3981,80 @@ mod tests {
                 .unwrap();
         assert_eq!(near_and_met(&k, &mut cylinder, 3.0, 10.0), (1, 2));
         assert_eq!(near_and_met(&k, &mut cylinder, 12.0, 10.0), (0, 0));
+    }
+
+    /// A blend held by its definition is passed clear of by its net's box too: the ball of
+    /// radius 2 rolled along x over the planes y = 0 and z = 0 (a quarter cylinder about
+    /// y = z = 2, its net within 0..2 of y and z). Along +y, the ray at z = 1 meets it once, at
+    /// y = 2 - sqrt(3); 0.005 past its edge z = 2 the ray is near it and meets nothing; at
+    /// z = 3 it is clear of it.
+    #[test]
+    fn a_ray_is_clear_of_a_blend_whose_net_it_passes() {
+        let (mut k, blend) = crate::surface::extend::test_support::round_blend(1, true);
+        assert!(blend.bound() < 1e-6, "{}", blend.bound());
+        let (mut b, face) = blend_face(&mut k, blend);
+        // whether the ray at `z` is clear of the face, and where it meets it
+        let mut at = |z: f64| {
+            let ray = Ray::new(Point3::new(5.0, -20.0, z), Vec3::new(0.0, 1.0, 0.0)).unwrap();
+            let reach = brep_zone_tol_3d(&k, &b, SmallTopoType::NormalSize).max(CURVE_TOLERANCE);
+            let clear = ray_clear_of_face(&k, &b, face, ray, reach).unwrap();
+            (clear, face_hits(&k, &mut b, ray).unwrap())
+        };
+        let (clear, hits) = at(1.0);
+        assert!(!clear);
+        let [hit] = hits.as_slice() else {
+            panic!("{hits:?}")
+        };
+        assert!((hit.point.y - (2.0 - 3f64.sqrt())).abs() < 1e-6, "{hit:?}");
+        assert_eq!(at(2.005), (false, Vec::new()));
+        assert_eq!(at(3.0), (true, Vec::new()));
+    }
+
+    /// The skip box of a blend holds its definition, the true surface, and not just its net:
+    /// the blend above with its net moved 0.5 along x off the definition (a quarter cylinder
+    /// about y = z = 2 from x = 0 to 10) and its bound grown by as much. Down -z at y = 1, the
+    /// ray at x = 0.1 passes 0.4 clear of the net's box but meets the definition, 0.1 inside its
+    /// edge x = 0: it is not ruled out. At x = -3 it is.
+    #[test]
+    fn a_ray_near_the_edge_of_a_blend_off_its_net_is_not_ruled_out() {
+        use crate::geom::axis2_placement::Axis2Placement;
+        let (mut k, mut blend) = crate::surface::extend::test_support::round_blend(1, true);
+        let shift = Axis2Placement::new(Point3::new(0.5, 0.0, 0.0), Vec3::X, Vec3::Y);
+        blend.net.transform(&shift, None).unwrap();
+        blend.def.bound += 0.5;
+        let (b, face) = blend_face(&mut k, blend);
+        let reach = brep_zone_tol_3d(&k, &b, SmallTopoType::NormalSize).max(CURVE_TOLERANCE);
+        // whether the ray at `x` is clear of the face
+        let clear_at = |x: f64| {
+            let ray = Ray::new(Point3::new(x, 1.0, 20.0), Vec3::new(0.0, 0.0, -1.0)).unwrap();
+            ray_clear_of_face(&k, &b, face, ray, reach).unwrap()
+        };
+        assert!(!clear_at(0.1));
+        assert!(clear_at(-3.0));
+    }
+
+    /// A B-rep of one face on `blend` over its net's whole domain.
+    fn blend_face(
+        k: &mut Kernel,
+        blend: crate::surface::procedural_blend::ProceduralBlend,
+    ) -> (Brep, FaceId) {
+        use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
+        let domain = blend.net().natural_uv_domain();
+        let unset = crate::geom::tol::USE_DEFAULT;
+        let mut b = crate::topology::brep::p3::new_brep(k, unset, unset).unwrap();
+        let face = {
+            let mut state = bp2::ArenaNotifyState::new(&b);
+            let mut env = state.env(None);
+            let mut marks = crate::topology::topology_traverser::Marks::default();
+            let this_face = |f| arena_identity(CacheObject::Face(f));
+            let mut fenv = FaceBuildEnv {
+                env: &mut env,
+                marks: &mut marks,
+                this_face: &this_face,
+            };
+            create_face_from_surface(k, &mut b, Some(blend.into()), &domain, &mut fenv).unwrap()
+        };
+        (b, face)
     }
 
     /// A segment along the axis of the radius-5 cylinder about z from 0 to 20 is clear of its

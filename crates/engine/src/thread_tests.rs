@@ -8,6 +8,7 @@ use std::f64::consts::PI;
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_derive::json;
+#[cfg(feature = "solidcore")]
 use solidcraft_kernel::api::record::brep::Surface;
 
 use crate::Session;
@@ -120,6 +121,41 @@ fn a_modelled_tapped_hole_is_listed_by_model_threads() {
     let mut old_cache = s.model.saved(&s.doc).unwrap();
     old_cache.records.as_object_mut().unwrap().remove("tapped_thread_records");
     assert!(solidcraft_doc::Model::adopt(&s.doc, &old_cache).is_err());
+}
+
+/// A Mirror or Pattern of a body copies the grooves of its modelled threads, so `model.threads`
+/// lists the thread on every copy, as it lists a cosmetic one: moved with the copy, and turned
+/// the other way by a mirror. The model cache keeps them.
+#[test]
+fn a_modelled_thread_is_listed_on_each_copy_of_its_body() {
+    for (copy, want) in [
+        (json!({"bodies": ["Plate"], "plane": "YZ"}), [("Plate", 15.0, 20.0, "right"), ("Plate (2)", -15.0, 20.0, "left")]),
+        (
+            json!({"bodies": ["Plate"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 50}),
+            [("Plate", 15.0, 20.0, "right"), ("Plate (2)", 15.0, 70.0, "right")],
+        ),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.hole", json!({"position": [15, 20, 10], "thread": "M6", "depth": 8, "modeled": true}));
+        let command = if copy.get("plane").is_some() { "solid.mirror" } else { "solid.pattern.rectangular" };
+        run(&mut s, command, copy);
+        let check = |s: &mut Session, when: &str| {
+            let listed = run(s, "model.threads", json!({}));
+            let mut threads: Vec<&Value> = listed["threads"].as_array().into_iter().flatten().collect();
+            threads.sort_by(|a, b| a["body"].as_str().cmp(&b["body"].as_str()));
+            assert_eq!(threads.len(), 2, "{command} {when}: {listed}");
+            for (t, (body, x, y, hand)) in threads.iter().zip(want) {
+                assert!(t["designation"] == "M6" && t["body"] == body && t["hand"] == hand, "{command} {when}: {t}");
+                let at = |k: usize| t["axis_point"][k].as_f64().unwrap_or(f64::NAN);
+                assert!((at(0) - x).abs() < 1e-6 && (at(1) - y).abs() < 1e-6, "{command} {when}: on the copy's hole: {t}");
+            }
+        };
+        check(&mut s, "built");
+        let saved = s.model.saved(&s.doc).expect("a checked model keeps its cache");
+        s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).expect("the saved model cache is adopted");
+        check(&mut s, "reopened");
+    }
 }
 
 /// #26387: the grouped modelled path cuts the bodies and returns before the per-face loop, so
@@ -639,6 +675,123 @@ fn a_modelled_tapped_hole_sets_its_wall_to_the_threads_minor_diameter() {
     }
 }
 
+/// #28931: tapped holes whose axes cross, each with a modelled M4 thread, are all threaded, a
+/// pattern copy among them. A modelled tapped hole is drilled at the size its thread sets its wall
+/// to, M4's basic minor diameter D1 = 4 - 1.082532 x 0.7 mm (ISO 724), with its drill point left
+/// where the 3.3 mm tap drill's is: the hole drilled at 3.3 mm with its wall then moved to D1. That
+/// move was refused where the wall came to the radius of the hole it crosses. So each hole is the
+/// one drilled at D1 with its shoulder lower by the length over which the 118° point narrows from
+/// 1.65 mm to D1 / 2, (1.65 - D1 / 2) / tan 59°: the block is the same design drilled at D1 less a
+/// cylinder of radius D1 / 2 that long at each of the three holes' bottoms, all in the material.
+#[test]
+fn tapped_holes_whose_axes_cross_are_all_threaded() {
+    let minor = 4.0 - 1.082532 * 0.7;
+    let build = |diameter: Option<f64>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 20, "body_name": "Block"}));
+        let hole = |position: [f64; 3], direction: [f64; 3], depth: f64, thread_depth: f64, name: &str| {
+            let mut h = json!({"position": position, "direction": direction, "thread": "M4", "depth": depth, "thread_depth": thread_depth,
+                "modeled": true, "type": "drilled", "name": name});
+            if let Some(d) = diameter {
+                h["diameter"] = json!(d);
+            }
+            h
+        };
+        // Along x at z = 11.5, from x = 40 to 15; down at x = 30 from z = 20 to 8.5, and its copy at
+        // x = 20: both cross the first, their axes meeting it.
+        run(&mut s, "solid.hole", hole([40.0, 10.0, 11.5], [-1.0, 0.0, 0.0], 25.0, 22.0, "Across"));
+        run(&mut s, "solid.hole", hole([30.0, 10.0, 20.0], [0.0, 0.0, -1.0], 11.5, 8.0, "Down"));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Down"], "dir1": [-1, 0, 0], "count1": 2, "spacing1": 10, "name": "Row"}));
+        let problems: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().or(r.warning.as_ref()).cloned()).collect();
+        assert!(problems.is_empty(), "drilled at {diameter:?}: {problems:?}");
+        let state = s.model.state();
+        assert!(state.body("Block").unwrap().body.validity().is_empty(), "drilled at {diameter:?}");
+        // The two holes' threads, and the copy's.
+        let threaded: Vec<usize> = state.modelled_threads.values().map(Vec::len).collect();
+        assert!(threaded.len() == 3 && threaded.iter().all(|&n| n > 0), "drilled at {diameter:?}: {threaded:?}");
+        drop(state);
+        exact_volume(&s, "Block")
+    };
+    let (tapped, at_minor) = (build(None), build(Some(minor)));
+    let shoulder = (1.65 - minor / 2.0) / (59.0_f64).to_radians().det_tan();
+    let want = at_minor - 3.0 * PI * (minor / 2.0) * (minor / 2.0) * shoulder;
+    assert!((tapped - want).abs() <= 1e-7 * want, "{tapped} mm3, not {want} ({at_minor} less three hole bottoms)");
+}
+
+/// A modelled M6 6H hole is cut at its minor diameter, 5.035 mm, wider than its 5.0 mm drill. Its
+/// run-on above the entry face, and past the exit face of a hole as deep as the wall, must keep
+/// clear of that wider bore, not only of the drill. A cap sitting flush on the entry face and a
+/// base flush under the exit face, each with its own 5.0 mm holes, keep all their material. The
+/// hole and its pattern copy are both checked.
+#[test]
+fn a_tapped_hole_wider_than_its_drill_leaves_the_bodies_at_its_faces_alone() {
+    let mut s = Session::default();
+    for (name, z) in [("Cap", 20), ("Base", -10)] {
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, z], "body_name": name, "operation": "new"}));
+        for x in [15, 25] {
+            run(&mut s, "solid.hole", json!({"position": [x, 15, z + 10], "direction": [0, 0, -1], "diameter": 5, "targets": [name]}));
+        }
+    }
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block", "operation": "new"}));
+    let (cap, base) = (exact_volume(&s, "Cap"), exact_volume(&s, "Base"));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [15, 15, 20], "direction": [0, 0, -1], "diameter": 5, "thread": "M6", "thread_class": "6H", "depth": 20,
+            "modeled": true, "name": "Tapped"}),
+    );
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["Tapped"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 10, "name": "Row"}));
+    let problems: Vec<_> = s.model.results.iter().filter_map(|r| r.error.as_ref().or(r.warning.as_ref()).cloned()).collect();
+    assert!(problems.is_empty(), "{problems:?}");
+    let state = s.model.state();
+    let threaded: Vec<usize> = state.modelled_threads.values().map(Vec::len).collect();
+    assert!(threaded.len() == 2 && threaded.iter().all(|&n| n > 0), "{threaded:?}");
+    drop(state);
+    let (cap_after, base_after) = (exact_volume(&s, "Cap"), exact_volume(&s, "Base"));
+    assert!(
+        (cap_after - cap).abs() <= 1e-9 * cap && (base_after - base).abs() <= 1e-9 * base,
+        "the cap had {cap} mm3 and has {cap_after} mm3; the base had {base} mm3 and has {base_after} mm3"
+    );
+}
+
+/// A modelled tapped hole of a design saved before such holes were drilled at their thread's size
+/// is marked `drilled_then_sized` by the format note: it is drilled at its tap drill and its wall
+/// then set to size, as it was made, and an edit keeps the mark. An M6 drilled 12 mm deep and
+/// threaded its full length: its thread, planned on the drilled wall, ends where that wall meets
+/// the drill point, higher than the wall at size meets it, so the older hole removes a little less
+/// material than one made now. Threaded 8 mm of the 12, neither reaches the point, and the two are
+/// the same solid.
+#[test]
+fn a_tapped_hole_of_an_older_design_is_drilled_as_it_was_made_through_an_edit() {
+    let block = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "body_name": "Block"}));
+    };
+    let params = json!({"position": [20, 15, 20], "direction": [0, 0, -1], "thread": "M6", "depth": 12, "type": "drilled", "modeled": true});
+    let mut s = Session::default();
+    block(&mut s);
+    let hole = run(&mut s, "solid.hole", params.clone())["feature"].as_u64().unwrap();
+    let new = exact_volume(&s, "Block");
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    assert!(saved["features"].as_array().unwrap().iter().all(|f| f.get("drilled_then_sized").is_none()), "a hole made now has no mark");
+    crate::format_test_util::saved_without(&mut saved, "hole-tapped-drilled-at-size");
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let marked = |s: &Session| matches!(s.doc.feature(hole).unwrap().kind, solidcraft_doc::FeatureKind::Hole { drilled_then_sized: true, .. });
+    assert!(marked(&old));
+    let older = exact_volume(&old, "Block");
+    assert!(older > new && older - new < 0.5, "{older} mm3 as it was made, {new} mm3 made now");
+    run(&mut old, "timeline.edit", json!({"feature": hole, "set": {"thread_depth": "10"}}));
+    assert!(marked(&old), "timeline.edit keeps the mark");
+    let mut short = params;
+    short["thread_depth"] = json!(8);
+    run(&mut old, "timeline.redefine", json!({"feature": hole, "command": "solid.hole", "params": short.clone()}));
+    assert!(marked(&old), "timeline.redefine keeps the mark");
+    let mut now = Session::default();
+    block(&mut now);
+    run(&mut now, "solid.hole", short);
+    let (older, new) = (exact_volume(&old, "Block"), exact_volume(&now, "Block"));
+    assert!((older - new).abs() <= 1e-9 * new, "threaded 8 mm: {older} mm3 as it was made, {new} mm3 made now");
+}
+
 /// #27457: a countersunk hole with a modelled thread is made at the thread's own drill size, its
 /// wall set to the minor diameter beside the countersink's cone: it was refused from M3 to M8
 /// ("its surface opens across its seam"). It is the solid made by the same hole drilled at the
@@ -924,6 +1077,7 @@ fn a_thread_deeper_than_its_wall_threads_the_whole_wall_with_a_warning() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// Keep the original 48-station reproduction of the shell error even though new fine
 /// threads now use more stations. The same cut polygons must rebuild as a closed solid.
 #[test]
@@ -1708,6 +1862,121 @@ fn a_threaded_rims_chamfer_below_a_counterbore_does_not_notch_its_wall() {
     // (6.2 - 5.0528) / 1.125 = 1.0197
     let e = chamfer_refused(&mut block(), [0.0, 5.1, 25.0], 1.1, "d 1.1 below the counterbore");
     assert!(e.contains("the largest distance that fits is 1.019 mm"), "{e}");
+}
+
+/// #12993's first order on its tapped hole: the 1 mm chamfer of the drawn 10.2 mm hole's rim,
+/// made before the modelled M12 thread, trims the thread's first teeth instead of leaving closed
+/// loops of thread in the chamfer. The chamfer is the cone at 45° whose foot on the top face is
+/// the circle r + d = 5.1 + 1 = 6.1 (its apex 6.1 below the top, at z = 23.9), and the Thread
+/// leaves that cone where it is: it sets the wall to M12's minor diameter D1 = 10.106 first (the
+/// cone meets that wall at z = 23.9 + 5.053 = 28.953, the wall's free top end), and its groove,
+/// cut on that wall, runs out a pitch (1.75) past that end through the chamfer, to z = 30.703.
+/// The turns this run-out leaves out, which the threaded block's longer wall would have, are
+/// centred above z = 30.703, and the groove is widest at D1 (3P/4 = 1.3125), so their lower
+/// edge is at or above 30.703 - 0.656 = 30.047, above the top face: everywhere the cone crosses
+/// the groove's radii (up to its root, 6, at z = 29.9) the groove is cut as it is on the threaded
+/// block. Cutting solids commutes, so the result is the threaded block cut
+/// by that cone (the countersink of foot 6.1): the same volume, the same faces, and no face left
+/// standing inside the cone.
+#[test]
+fn a_chamfer_before_the_thread_trims_the_thread_as_the_countersink_of_the_threaded_hole() {
+    let (r, d) = (5.1, 1.0);
+    let plain = exact_volume(&holed_block(true), "Block");
+    let mut s = holed_block(false);
+    run(&mut s, "solid.chamfer", json!({"edges": [[0, r, 30]], "distance": d}));
+    run(&mut s, "solid.thread", json!({"face": [r, 0, 15], "designation": "M12", "modeled": true}));
+    let oracle = countersunk(holed_block(true), r + d);
+    let (got, want) = (exact_volume(&s, "Block"), exact_volume(&oracle, "Block"));
+    assert!(((plain - got) - (plain - want)).abs() < 1e-5 * (plain - want), "the chamfer and the thread leave {got}, the countersink {want}");
+    let (st, ost) = (s.model.state(), oracle.model.state());
+    let (body, cut) = (&st.body("Block").unwrap().body, &ost.body("Block").unwrap().body);
+    same_faces(body, cut, "chamfer before the thread");
+    assert!(solidcraft_kernel::failing_check(body).unwrap().passed(), "the chamfered, threaded block fails the check");
+    assert_eq!(faces_inside_the_countersink(&s, "Block", r + d, 1e-3), Vec::<u32>::new(), "no closed loop of thread in the chamfer");
+}
+
+/// #12993's first order on a shaft: the 1 mm chamfer of an M12 boss's top rim (Ø12 × 20), made
+/// before its modelled thread. The chamfer is the cone at 45° through the circle 6 - 1 = 5 on the
+/// top face (z = 20) and the circle 6 on the side 1 mm below it; the boss's top end stays free
+/// (the chamfer steps in from the thread's face), so the groove runs out a pitch past the
+/// side's end at z = 19, through the chamfer, to z = 20.75. The turns this run-out leaves out
+/// are centred above 20.75, and their lower edge clears the cone everywhere: at r = 6 it is at
+/// 19.98 (the cone is at 19 there), at r = 5 at 20.56 (the cone is at 20). The result is the
+/// threaded boss kept within that cone (solid.cone, intersect: radius 5 + 21 = 26 at z = -1, its
+/// apex 26 above that, at z = 25), with the same faces.
+#[test]
+fn a_chamfer_before_the_thread_on_a_boss_trims_the_thread_as_the_shafts_chamfer() {
+    let boss = |chamfer: bool| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 20, "body_name": "Boss"}));
+        if chamfer {
+            run(&mut s, "solid.chamfer", json!({"edges": [[0, 6, 20]], "distance": 1}));
+        }
+        run(&mut s, "solid.thread", json!({"face": [6, 0, 10], "designation": "M12", "modeled": true}));
+        s
+    };
+    let plain = exact_volume(&boss(false), "Boss");
+    let s = boss(true);
+    let mut oracle = boss(false);
+    run(&mut oracle, "solid.cone", json!({"base": [0, 0, -1], "radius": 26, "height": 26, "operation": "intersect", "targets": ["Boss"]}));
+    let (got, want) = (exact_volume(&s, "Boss"), exact_volume(&oracle, "Boss"));
+    assert!(((plain - got) - (plain - want)).abs() < 1e-5 * (plain - want), "the chamfer and the thread leave {got}, the cone {want}");
+    let (st, ost) = (s.model.state(), oracle.model.state());
+    let (body, cut) = (&st.body("Boss").unwrap().body, &ost.body("Boss").unwrap().body);
+    same_faces(body, cut, "boss chamfer before the thread");
+    assert!(solidcraft_kernel::failing_check(body).unwrap().passed(), "the chamfered, threaded boss fails the check");
+}
+
+/// #12993's block as its report built it: a 30 mm square sketched about the origin with a
+/// 10.2 mm circle in it, extruded 30 (Sketch1, Extrude1), so its hole's top rim is the edge
+/// `F2:side:c1|F2:top`; then, when `chamfered`, that rim chamfered 1 mm (Chamfer1), and, when
+/// `threaded`, the hole threaded M12, modelled (Thread1).
+fn sketched_block(chamfered: bool, threaded: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [15, 15]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5.1}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"profiles": [{"point": [10, 10]}], "distance": 30, "body_name": "Block"}));
+    if chamfered {
+        run(&mut s, "solid.chamfer", json!({"edges": [[0, 5.1, 30]], "distance": 1}));
+    }
+    if threaded {
+        run(&mut s, "solid.thread", json!({"face": [5.1, 0, 15], "designation": "M12", "modeled": true}));
+    }
+    s
+}
+
+/// #12993's second order: the Chamfer made before the Thread is moved after it, or the Thread
+/// before it. The move is made, not refused for a lost reference: the chamfer's saved edge
+/// `F2:side:c1|F2:top` is the hole's rim, which the thread's groove leaves in pieces, and every
+/// piece is the rim. The chamfer then cuts the threaded rim as a chamfer picked there does: the
+/// countersink whose foot on the top face is the circle 1 mm out from the crest (M12's minor
+/// diameter D1 = 12 - 1.082532 × 1.75, r = 5.053), the same volume and faces as the threaded
+/// block cut by that cone, with no face left inside it.
+#[test]
+fn a_chamfer_moved_after_the_thread_of_its_hole_builds_the_countersink() {
+    let (r, d) = ((12.0 - 1.082532 * 1.75) / 2.0, 1.0);
+    let plain = exact_volume(&sketched_block(false, true), "Block");
+    let oracle = countersunk(sketched_block(false, true), r + d);
+    let want = exact_volume(&oracle, "Block");
+    for (moved, position) in [("Chamfer1", 3), ("Thread1", 2)] {
+        let mut s = sketched_block(true, true);
+        let picked = s.doc.find_feature("Chamfer1").map(|f| f.edge_names.clone()).unwrap_or_default();
+        assert_eq!(picked, vec!["F2:side:c1|F2:top".to_string()], "the report's reference");
+        run(&mut s, "timeline.reorder", json!({"feature": moved, "position": position}));
+        let names: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["Sketch1", "Extrude1", "Thread1", "Chamfer1"], "moving {moved}");
+        let errors: Vec<&String> = s.model.results.iter().filter_map(|res| res.error.as_ref()).collect();
+        assert!(errors.is_empty(), "moving {moved}: {errors:?}");
+        let got = exact_volume(&s, "Block");
+        assert!(((plain - got) - (plain - want)).abs() < 1e-5 * (plain - want), "moving {moved}: the chamfer leaves {got}, the countersink {want}");
+        let (st, ost) = (s.model.state(), oracle.model.state());
+        let (body, cut) = (&st.body("Block").unwrap().body, &ost.body("Block").unwrap().body);
+        same_faces(body, cut, &format!("moving {moved}"));
+        assert!(solidcraft_kernel::failing_check(body).unwrap().passed(), "moving {moved}: the block fails the check");
+        assert_eq!(faces_inside_the_countersink(&s, "Block", r + d, 1e-3), Vec::<u32>::new(), "moving {moved}");
+    }
 }
 
 /// A design saved by the last release (format 76) with custom threads opens (#25449) and builds
@@ -3113,6 +3382,7 @@ fn a_runout_fades_the_groove_out_before_the_shoulder() {
     assert!(e.err().map(|e| e.to_string()).unwrap_or_default().contains("`ease_in` is gone"));
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn a_saved_segmented_thread_flank_pick_does_not_select_a_different_face() {
     // Captured from the segmented build before continuous_flanks existed, including the old
@@ -3178,6 +3448,7 @@ fn a_saved_segmented_thread_flank_pick_does_not_select_a_different_face() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// A modelled M10 thread keeps each flank as one B-spline face across all turns. Cylinder seams
 /// must not split either flank into separate faces for selection, meshing or STEP export.
 #[test]
@@ -3227,6 +3498,7 @@ fn a_modelled_thread_keeps_each_flank_as_one_face() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn offset_face_moves_a_named_m10_flank_and_reopens() {
     let mut s = Session::default();
@@ -3271,16 +3543,19 @@ fn offset_face_moves_a_named_m10_flank_and_reopens() {
     assert!((reopened_volume - after).abs() <= 1e-6 * after, "volume before and after reopening: {after}, {reopened_volume}");
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn a_thread_and_its_rounded_top_offset_and_reopen_as_one_solid() {
     check_rounded_thread_offset(-0.05);
 }
 
+#[cfg(feature = "solidcore")]
 #[test]
 fn an_outward_thread_offset_crosses_the_round_seam_and_reopens() {
     check_rounded_thread_offset(0.05);
 }
 
+#[cfg(feature = "solidcore")]
 /// Move both flanks, the lands, the circular round and the flat top as one selection.
 fn check_rounded_thread_offset(distance: f64) {
     use solidcraft_kernel::api::record::brep::{Loop, Surface};
@@ -3357,6 +3632,7 @@ fn check_rounded_thread_offset(distance: f64) {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// A rounded, threaded tool cuts through a sleeve flush with its top. The R2 tool
 /// round meets that plane on a circle of radius 5 - 2, also after both move.
 #[test]
@@ -3418,6 +3694,7 @@ fn the_rounded_thread_meets_the_offset_sleeve_cap_on_its_contact_circle() {
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// Offset Face moves a modelled thread's flank where the pieces of the thread's root cylinder have
 /// axes a few roundings apart, instead of refusing it for "no certified bound" (#30105): on an M16
 /// rod along Z, and on an M10 rod turned off the world axes, whose volume is the Z rod's.
@@ -4027,6 +4304,36 @@ fn a_modelled_thread_leaves_the_next_hole_a_cylinder_to_thread() {
         let t3 = s.execute("solid.thread", &json!({"face": [22.5 + gap, 40.0, 10.0], "designation": "M6", "modeled": true}));
         assert!(t3.is_ok(), "gap {gap}: the second hole takes a modelled thread: {t3:?}");
     }
+}
+
+/// Refs #4537: threading one hole must leave another hole available for a modelled
+/// thread, including holes drawn together in the plate's original sketch.
+#[test]
+fn two_sketched_holes_accept_successive_modelled_threads() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 20]}));
+    for x in [8, 22] {
+        run(&mut s, "sketch.circle.center", json!({"center": [x, 10], "radius": 3}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 5}));
+    for x in [11, 25] {
+        run(&mut s, "solid.thread", json!({"face": [x, 10, 2.5], "designation": "M6x1", "modeled": true}));
+    }
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(measured["body_count"], 1);
+    let body = &measured["bodies"][0];
+    assert_eq!(body["closed"], true);
+    assert_eq!(body["kernel"]["shells"], 1);
+    let actual = body["volume_mm3"].as_f64().unwrap();
+    // A 30 x 20 x 5 plate minus two through holes. The M6x1 profile fits
+    // between coaxial cylinders of radii 2 and 3.5 mm (allowing for its
+    // crests, roots and end runout). These enclose the answer independently
+    // of the helical faces' integration and exclude a filled or lost plate.
+    let lower = 3000.0 - 2.0 * PI * 3.5 * 3.5 * 5.0;
+    let upper = 3000.0 - 2.0 * PI * 2.0 * 2.0 * 5.0;
+    assert!(actual > lower && actual < upper, "two threaded holes: {actual}, bounds {lower}..{upper}");
 }
 
 #[test]
@@ -4680,6 +4987,244 @@ fn a_plain_move_carries_the_bodys_thread_record() {
         let mut rebuilt = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         expect(&mut rebuilt, "rebuilt", turned.0, turned.1);
         std::fs::remove_dir_all(&folder.0).unwrap();
+    }
+}
+
+/// #16875: a modelled thread starts its groove where the face's own cylinder starts, round its axis
+/// and along it, so the groove turns with the part. A shaft threaded and then turned, and the same
+/// shaft turned and then threaded (its pick turned with it), are one solid: the same volume, and
+/// the same centre of mass, which the groove moves off the axis. That holds turned 90° about its
+/// own axis, and turned 180° about x, end over end, its axis then read the other way round
+/// (`kernel::CylinderStart::reversed`). A thread saved without
+/// `start_on_face` (an older design's) keeps its groove on the world axes, as it was made: turned
+/// and then threaded, the shaft's groove lands where an unturned shaft's does.
+#[test]
+fn a_modelled_threads_groove_turns_with_the_part() {
+    // The `start_on_face` the design's one Thread is saved with, if any.
+    fn saved_start_on_face(saved: &str) -> Option<bool> {
+        fn find(v: &Value) -> Option<bool> {
+            match v {
+                Value::Object(m) => m.get("start_on_face").and_then(Value::as_bool).or_else(|| m.values().find_map(find)),
+                Value::Array(a) => a.iter().find_map(find),
+                _ => None,
+            }
+        }
+        find(&serde_json::from_str(saved).unwrap())
+    }
+    // A turn of the shaft about an axis through the origin, and its pick (5, 0, 4) turned with it
+    // (`from`, the origin, stays).
+    let about_z = (json!([0, 0, 1]), "90 deg", json!([0, 5, 4]));
+    let about_x = (json!([1, 0, 0]), "180 deg", json!([5, 0, -4]));
+    // Volume and centre of mass of the M10 shaft (radius 5, 8 long on z), turned before the
+    // thread (`(true, turn)`), after it (`(false, turn)`), or not at all.
+    let thread = |turn: Option<(bool, &(Value, &str, Value))>, start_on_face: Option<bool>, clearance: Option<f64>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 8, "operation": "new", "body_name": "T"}));
+        let turn_shaft = |s: &mut Session, (axis, angle, _): &(Value, &str, Value)| {
+            run(s, "solid.move", json!({"bodies": ["T"], "axis": axis, "angle": angle}));
+        };
+        let mut p = json!({"face": [5, 0, 4], "designation": "M10", "modeled": true, "from": [0, 0, 0]});
+        if let Some((true, turn)) = turn {
+            turn_shaft(&mut s, turn);
+            p["face"] = turn.2.clone();
+        }
+        if let Some(on) = start_on_face {
+            p["start_on_face"] = json!(on);
+        }
+        if let Some(c) = clearance {
+            p["clearance"] = json!(c);
+        }
+        run(&mut s, "solid.thread", p);
+        if let Some((false, turn)) = turn {
+            turn_shaft(&mut s, turn);
+        }
+        let saved = s.doc.to_json();
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let b = &m["bodies"][0];
+        let c = |i: usize| b["center_of_mass"][i].as_f64().unwrap();
+        (b["volume_mm3"].as_f64().unwrap(), Vec3::new(c(0), c(1), c(2)), saved)
+    };
+    let same = |a: &(f64, Vec3, String), b: &(f64, Vec3, String), what: &str| {
+        assert!((a.0 - b.0).abs() <= 1e-9 * a.0 && a.1.dist(b.1) <= 1e-8, "{what}: {} {:?} vs {} {:?}", a.0, a.1, b.0, b.1);
+    };
+    for (turn, what) in [(&about_z, "90° about z"), (&about_x, "180° about x")] {
+        let after = thread(Some((false, turn)), None, None);
+        let before = thread(Some((true, turn)), None, None);
+        // The groove moves the centre of mass off the axis, so equal centres say where it lies.
+        assert!(after.1.x.det_hypot(after.1.y) > 1e-3, "{what}: {:?}", after.1);
+        same(&after, &before, &format!("{what}: threaded then turned, and turned then threaded"));
+        assert_eq!(saved_start_on_face(&after.2), Some(true), "{what}: a new thread saves start_on_face");
+    }
+    // A clearance (#4087) moves the groove's profile in, not where it starts.
+    let after = thread(Some((false, &about_z)), None, None);
+    let loose = [false, true].map(|first| thread(Some((first, &about_z)), None, Some(0.1)));
+    assert!(loose[0].0 < after.0 - 1.0, "the clearance takes material: {} vs {}", loose[0].0, after.0);
+    same(&loose[0], &loose[1], "with a clearance, threaded then turned, and turned then threaded");
+    // An older design's thread: its groove stays on the world axes, whichever way the shaft was turned.
+    let old_turned = thread(Some((true, &about_z)), Some(false), None);
+    let old_unturned = thread(None, Some(false), None);
+    same(&old_turned, &old_unturned, "an older thread on a turned shaft and on an unturned one");
+    assert_eq!(saved_start_on_face(&old_turned.2), None, "an older thread saves no start_on_face");
+}
+
+/// #16875: a new thread starts on its face's own frame only where the document knows how far round
+/// that frame's circle starts (`face_seam`): on a Cylinder's side, and on an extruded sketch
+/// circle's, whose circle starts on its sketch's x axis. An M10 rod 8 long on Z, made as a sketch
+/// circle on XY extruded, as a Cylinder written to STEP and read back, and as the extruded circle
+/// written to STEP and read back. On each, unturned, a new thread is the solid an older one is
+/// (`start_on_face: false`, on the world axes): the same volume and centre of mass. Offset Face
+/// then moves its first flank exactly, as a sweep, with no approximate-flank warning (#14683). The
+/// extruded circle's thread turns with it too: threaded and then turned 90° about Z, it is the rod
+/// turned and then threaded. An imported rod's thread starts on the world axes, as an older one.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_thread_on_an_extruded_circle_or_an_imported_rod_starts_where_it_did_and_offsets_exactly() {
+    const NOTE: &str = "such as a thread's flank, was moved approximately";
+    fn sketch_rod(s: &mut Session) {
+        run(s, "sketch.create", json!({"plane": "XY"}));
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "solid.extrude", json!({"distance": 8, "body_name": "T"}));
+    }
+    fn imported(source: &Session) -> Session {
+        let step = solidcraft_io::export(&source.model.state(), &[], solidcraft_io::Format::Step, "T").unwrap();
+        let imported = solidcraft_io::step_import_feature(&step, "rod.step").unwrap();
+        let mut doc = solidcraft_doc::Document::new("Imported rod");
+        let import = doc.add_feature(imported.kind, None).unwrap();
+        doc.feature_mut(import).unwrap().body_names = imported.body_names;
+        Session::new(doc)
+    }
+    let make = |what: &str| {
+        let mut s = Session::default();
+        match what {
+            "a sketch circle extruded" => sketch_rod(&mut s),
+            "a Cylinder read back from STEP" => {
+                run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 8, "body_name": "T"}));
+                s = imported(&s);
+            }
+            _ => {
+                sketch_rod(&mut s);
+                s = imported(&s);
+            }
+        }
+        s
+    };
+    let measured = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        let b = &m["bodies"][0];
+        let c = |i: usize| b["center_of_mass"][i].as_f64().unwrap();
+        (b["volume_mm3"].as_f64().unwrap(), Vec3::new(c(0), c(1), c(2)))
+    };
+    let same = |a: (f64, Vec3), b: (f64, Vec3), what: &str| {
+        assert!((a.0 - b.0).abs() <= 1e-9 * a.0 && a.1.dist(b.1) <= 1e-8, "{what}: {} {:?} vs {} {:?}", a.0, a.1, b.0, b.1);
+    };
+    let thread = |s: &mut Session, face: Value, start_on_face: Option<bool>| {
+        let mut p = json!({"face": face, "designation": "M10", "modeled": true, "from": [0, 0, 0]});
+        if let Some(on) = start_on_face {
+            p["start_on_face"] = json!(on);
+        }
+        run(s, "solid.thread", p);
+    };
+    for what in ["a sketch circle extruded", "a Cylinder read back from STEP", "a sketch circle read back from STEP"] {
+        let mut new = make(what);
+        thread(&mut new, json!([5, 0, 4]), None);
+        let mut old = make(what);
+        thread(&mut old, json!([5, 0, 4]), Some(false));
+        let made = measured(&mut new);
+        assert!(made.1.x.det_hypot(made.1.y) > 1e-3, "{what}: {:?}", made.1);
+        same(made, measured(&mut old), &format!("{what}: a new thread and an older one"));
+        let body = new.model.state().bodies[0].name.clone();
+        let flank = {
+            let state = new.model.state();
+            let b = state.body(&body).unwrap();
+            let i = b.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
+            solidcraft_doc::naming::face_names(b)[i].clone()
+        };
+        run(&mut new, "solid.offset_face", json!({"faces": [flank], "distance": "-0.05"}));
+        let warned = new.model.results.last().and_then(|r| r.warning.as_deref()).is_some_and(|w| w.contains(NOTE));
+        assert!(!warned, "{what}: Offset Face moved the flank approximately");
+        let state = new.model.state();
+        let exact = state
+            .body(&body)
+            .unwrap()
+            .body
+            .record()
+            .faces
+            .iter()
+            .any(|f| matches!(&f.surface, Surface::Sweep { definition } if definition.normal_offset.is_some()));
+        assert!(exact, "{what}: the moved flank keeps its exact definition");
+    }
+    // The extruded circle's thread turns with the rod.
+    let turned = |first: bool| {
+        let mut s = make("a sketch circle extruded");
+        let turn = |s: &mut Session| {
+            run(s, "solid.move", json!({"bodies": ["T"], "axis": [0, 0, 1], "angle": "90 deg"}));
+        };
+        if first {
+            turn(&mut s);
+            thread(&mut s, json!([0, 5, 4]), None);
+        } else {
+            thread(&mut s, json!([5, 0, 4]), None);
+            turn(&mut s);
+        }
+        measured(&mut s)
+    };
+    same(turned(false), turned(true), "a sketch circle extruded: threaded then turned, and turned then threaded");
+}
+
+/// #16875: on a rod built as a primitive along a world axis, a new thread's groove starts on the y
+/// axis of the plane the rod was built on (its record frame, turned by the seam's angle, turned
+/// back with the same sine and cosine, with no rounding across that axis), at the rod's base. Along
+/// Z and X that is where an older thread (no `start_on_face`) starts, the thread's axis crossed
+/// with world X (world Y along X), from the lower end of the axis, so the two are one solid, to the
+/// last bit of their volume and centre of mass. Along Y it is half a turn round from there: the
+/// same volume, and the centre of mass turned half a turn about the axis. Along -Z, -X and -Y the
+/// rod is the one along Z, X or Y turned end over end (about X, Z and Z), its frame with it, and
+/// its new thread is that rod's thread turned with it.
+#[test]
+fn a_new_thread_on_a_world_axis_rod_starts_where_an_older_one_does_or_turns_with_the_rod() {
+    // Volume and centre of mass of the M10 rod (radius 5, 8 long) along `axis` from the origin,
+    // threaded, then turned half a turn about `turn`.
+    let thread = |axis: Vec3, start_on_face: Option<bool>, turn: Option<[i32; 3]>| {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 8, "axis": [axis.x, axis.y, axis.z], "body_name": "T"}));
+        let across = if axis.z == 0.0 { Vec3::new(0.0, 0.0, 1.0) } else { Vec3::new(1.0, 0.0, 0.0) };
+        let face = across * 5.0 + axis * 4.0;
+        let mut p = json!({"face": [face.x, face.y, face.z], "designation": "M10", "modeled": true, "from": [0, 0, 0]});
+        if let Some(on) = start_on_face {
+            p["start_on_face"] = json!(on);
+        }
+        run(&mut s, "solid.thread", p);
+        if let Some(about) = turn {
+            run(&mut s, "solid.move", json!({"bodies": ["T"], "axis": about, "angle": "180 deg"}));
+        }
+        let m = run(&mut s, "inspect.measure", json!({}));
+        let b = &m["bodies"][0];
+        let c = |i: usize| b["center_of_mass"][i].as_f64().unwrap();
+        (b["volume_mm3"].as_f64().unwrap(), Vec3::new(c(0), c(1), c(2)))
+    };
+    let (x, y, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+    for axis in [z, x] {
+        let (new, old) = (thread(axis, None, None), thread(axis, Some(false), None));
+        assert_eq!(new, old, "along {axis:?}: a new thread and an older one");
+    }
+    let (new, old) = (thread(y, None, None), thread(y, Some(false), None));
+    assert!((new.0 - old.0).abs() <= 1e-9 * old.0, "along y: volume {} vs {}", new.0, old.0);
+    let off = |c: Vec3| c - y * c.dot(y);
+    assert!(off(old.1).len() > 1e-3, "along y: the groove moves the centre of mass off the axis: {:?}", old.1);
+    assert!((new.1.dot(y) - old.1.dot(y)).abs() <= 1e-8, "along y: {:?} vs {:?}", new.1, old.1);
+    assert!((off(new.1) + off(old.1)).len() <= 1e-8, "along y: {:?} is not {:?} turned half a turn", new.1, old.1);
+    for (axis, about) in [(z, [1, 0, 0]), (x, [0, 0, 1]), (y, [0, 0, 1])] {
+        let (new, turned) = (thread(-axis, None, None), thread(axis, None, Some(about)));
+        assert!(
+            (new.0 - turned.0).abs() <= 1e-9 * turned.0 && new.1.dist(turned.1) <= 1e-8,
+            "along {:?}: {} {:?}, the rod along {axis:?} threaded and turned about {about:?}: {} {:?}",
+            -axis,
+            new.0,
+            new.1,
+            turned.0,
+            turned.1
+        );
     }
 }
 
@@ -5595,6 +6140,59 @@ fn literal_thread_size_ignores_an_errored_parameter_with_the_same_name() {
     assert_eq!(s.model.state().threads[0].designation, "M8");
 }
 
+/// Modelling the lower thread splits the cylinder into crests and an untouched upper wall.
+/// The saved pick at z = 50 still lies on that wall, 10 mm from the top of the shaft.
+#[test]
+fn modelling_one_end_of_a_shaft_keeps_the_thread_at_the_other_end() {
+    // A script picks the exact radius. A viewport pick on a chord can be 0.02 mm inside the wall.
+    for pick_x in [5.0, 4.98] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":5,"height":60,"body_name":"Rod","name":"Shaft"}));
+        for (name, pick, from) in [("Low", 10, 0), ("High", 50, 60)] {
+            run(&mut s, "solid.thread", json!({"face":[pick_x,0,pick],"from":[5,0,from],"designation":"M10","length":20,"name":name}));
+        }
+        let edit = run(&mut s, "timeline.edit", json!({"feature":"Low","set":{"modeled":true}}));
+        assert!(edit.get("failing").is_none(), "pick x={pick_x}: {edit}");
+        let state = s.model.state();
+        assert_eq!(state.threads.len(), 1, "{edit}");
+        let high = &state.threads[0];
+        assert_eq!(high.body, "Rod");
+        assert!((high.start - 40.0).abs() < 1e-8 && (high.end - 60.0).abs() < 1e-8, "{high:?}");
+
+        let edit = run(&mut s, "timeline.edit", json!({"feature":"High","set":{"modeled":true}}));
+        assert!(edit.get("failing").is_none(), "pick x={pick_x}: {edit}");
+        let state = s.model.state();
+        assert_eq!(state.modelled_threads.len(), 2, "{edit}");
+        assert!(state.threads.is_empty());
+
+        // The same name cannot carry a thread to a piece that no longer contains the pick.
+        let edit = run(&mut s, "timeline.edit", json!({"feature":"Shaft","set":{"height":45}}));
+        assert_eq!(edit["failing"][0]["feature"], "High", "{edit}");
+        assert!(edit["failing"][0]["error"].as_str().unwrap().contains("reselect"), "{edit}");
+    }
+}
+
+/// A pick on the shared rim cannot tell two pieces apart. A split 0.02 mm above it
+/// leaves only one piece under the pick, even though both are within display tolerance.
+#[test]
+fn a_thread_pick_on_a_chord_must_project_onto_just_one_piece() {
+    for split in [50.0, 50.02] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius":5,"height":60,"body_name":"Rod"}));
+        run(&mut s, "solid.split_face", json!({"body":"Rod","faces":[[5,0,35]],"plane":{"origin":[0,0,split],"normal":[0,0,1]},"name":"Divide"}));
+        run(&mut s, "timeline.suppress", json!({"feature":"Divide","suppressed":true}));
+        run(&mut s, "solid.thread", json!({"face":[4.98,0,50],"from":[5,0,60],"designation":"M10","length":20,"name":"High"}));
+        let edit = run(&mut s, "timeline.suppress", json!({"feature":"Divide","suppressed":false}));
+        if split == 50.0 {
+            assert_eq!(edit["failing"][0]["feature"], "High", "{edit}");
+            assert!(edit["failing"][0]["error"].as_str().unwrap().contains("reselect"), "{edit}");
+        } else {
+            assert!(edit.get("failing").is_none(), "{edit}");
+            assert_eq!(s.model.state().threads.len(), 1, "{edit}");
+        }
+    }
+}
+
 /// A cosmetic thread in a bore that a cross hole cut before it runs its asked length across the
 /// cross hole, as it does when the thread comes first (#23507): the cut splits the bore's wall
 /// into two coaxial faces, 0 to 10 - sqrt(3.675^2 - 2.1^2) = 6.984 mm and from 13.016 mm on.
@@ -6391,6 +6989,37 @@ fn saved_iso_metric_design_with_filter_designation_rebuilds() {
     }
 }
 
+/// Refs #3311: tap-drill sizing, several full-length modelled threads in one body,
+/// and retention of the other bores as cylinders rather than planar facets.
+#[test]
+fn three_m5_tapped_holes_keep_their_bores_after_full_length_threads() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center":[0,0],"corner":[30,15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance":20}));
+    for x in [-20, 0, 20] {
+        run(&mut s, "solid.hole", json!({"position":[x,0,20],"thread":"M5","depth":8}));
+    }
+    let drilled = run(&mut s, "inspect.measure", json!({}));
+    let expected = 60.0 * 30.0 * 20.0 - 3.0 * PI * cad_geom::det::powi(2.1_f64, 2) * 8.0;
+    assert!((drilled["total"]["volume_mm3"].as_f64().unwrap() - expected).abs() < 1e-6, "{drilled}");
+    for x in [-20.0, 0.0, 20.0] {
+        // Omit length: the reported failure included the default full bore length.
+        run(&mut s, "solid.thread", json!({"face":[x+2.1,0,18],"designation":"M5","modeled":true}));
+    }
+    let threaded = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(threaded["body_count"], 1);
+    let body = &threaded["bodies"][0];
+    assert_eq!(body["closed"], true);
+    assert!(body["face_types"]["cylinder"].as_u64().unwrap_or(0) >= 3, "{threaded}");
+    assert!(body["faces"].as_u64().unwrap() < 100, "the stock must not become planar facets: {threaded}");
+    // A groove removes material, but cannot remove more than three whole major-diameter bores.
+    let v = body["volume_mm3"].as_f64().unwrap();
+    let lower = 36000.0 - 3.0 * PI * cad_geom::det::powi(2.5_f64, 2) * 8.0;
+    assert!(v > lower && v < expected, "{threaded}");
+}
+
 /// Refs #4693: threading one hole must leave the other cylindrical and pickable.
 /// The comment's 60 × 30 × 20 plate has M12 and M10 through holes, 30 mm apart.
 #[test]
@@ -6468,4 +7097,299 @@ fn a_tapped_hole_wider_than_the_part_is_refused_for_leaving_no_wall() {
             assert!((volume(&mut s, "Body1") - cube).abs() < 1e-6 * cube, "{what}");
         }
     }
+}
+
+/// #16875 and #14683: Offset Face moves a thread's flank exactly, as a sweep, only when the thread
+/// runs along a world axis and its groove starts in a world plane. An M10 rod turned 30° about its
+/// axis and then threaded (its groove started on the rod's own frame), or threaded and then
+/// turned, has its flank moved as a spline fitted to the offset, with a warning saying so. It takes
+/// the exact offset's volume within 1e-4 of it. Unturned, or turned and threaded with the older
+/// start (`start_on_face: false`), the flank stays exact and nothing is said.
+#[cfg(feature = "solidcore")]
+#[test]
+fn offset_face_warns_when_it_moves_a_thread_flank_approximately() {
+    use solidcraft_kernel::api::record::brep::Surface;
+    // (what, turned before the thread, turned after it, start_on_face, moved exactly)
+    let cases = [
+        ("unturned", false, false, None, true),
+        ("turned 30° and then threaded", true, false, None, false),
+        ("turned 30° and then threaded with the older start", true, false, Some(false), true),
+        ("threaded and then turned 30°", false, true, None, false),
+    ];
+    let mut exact_lost = None;
+    for (what, before, after, start_on_face, exact) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 6, "body_name": "Rod"}));
+        let turn = |s: &mut Session| {
+            run(s, "solid.move", json!({"bodies": ["Rod"], "axis": [0, 0, 1], "angle": "30 deg"}));
+        };
+        let mut p = json!({"face": [5, 0, 3], "designation": "M10", "modeled": true});
+        if before {
+            turn(&mut s);
+            let a = 30f64.to_radians();
+            p["face"] = json!([5.0 * a.det_cos(), 5.0 * a.det_sin(), 3.0]);
+        }
+        if let Some(on) = start_on_face {
+            p["start_on_face"] = json!(on);
+        }
+        run(&mut s, "solid.thread", p);
+        if after {
+            turn(&mut s);
+        }
+        // The rod's first flank, by its name.
+        let flank = {
+            let state = s.model.state();
+            let rod = state.body("Rod").unwrap();
+            let i = rod.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
+            solidcraft_doc::naming::face_names(rod)[i].clone()
+        };
+        let volume = exact_volume(&s, "Rod");
+        run(&mut s, "solid.offset_face", json!({"body": "Rod", "faces": [flank], "distance": "-0.05"}));
+        let lost = volume - exact_volume(&s, "Rod");
+        let warned =
+            s.model.results.iter().filter_map(|r| r.warning.as_deref()).any(|w| w.contains("such as a thread's flank, was moved approximately"));
+        assert_eq!(warned, !exact, "{what}: warned {warned}");
+        let state = s.model.state();
+        let kept = state
+            .body("Rod")
+            .unwrap()
+            .body
+            .record()
+            .faces
+            .iter()
+            .any(|f| matches!(&f.surface, Surface::Sweep { definition } if definition.normal_offset.is_some()));
+        assert_eq!(kept, exact, "{what}: the moved flank kept its exact definition: {kept}");
+        let exact_lost = *exact_lost.get_or_insert(lost);
+        assert!((lost - exact_lost).abs() <= 1e-4 * exact_lost, "{what}: lost {lost} mm³, exactly {exact_lost} mm³");
+    }
+}
+
+/// #16875: a pattern that repeats an Offset Face moves the copied faces as Offset Face does, and
+/// says so in the same way when a copy's flank is moved approximately. An M10 rod threaded along
+/// Z is copied as a body by a first pattern. An Offset Face moves the rod's first flank exactly,
+/// and a second pattern, the same as the first, repeats the Offset Face on the copy's flank. Turned
+/// 30° about an axis beside the rod, the copy's groove starts off the world planes, its flank is
+/// moved as a spline, and the second pattern warns. Whatever the copy, the second pattern warns
+/// exactly when the copy's flank lost its sweep, and takes the copy the volume the first took.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_pattern_of_an_offset_face_warns_when_it_moves_a_copied_flank_approximately() {
+    use solidcraft_kernel::api::record::brep::Surface;
+    const NOTE: &str = "such as a thread's flank, was moved approximately";
+    let cases = [
+        (
+            "turned 30° about an axis beside the rod",
+            "solid.pattern.circular",
+            json!({"axis": {"origin": [30, 0, 0], "dir": [0, 0, 1]}, "count": 2, "angle": "30 deg"}),
+            Some(true),
+        ),
+        ("moved 20 mm along x", "solid.pattern.rectangular", json!({"dir1": [1, 0, 0], "count1": 2, "spacing1": 20}), None),
+    ];
+    for (what, command, copies, approximate) in cases {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 6, "body_name": "Rod"}));
+        run(&mut s, "solid.thread", json!({"face": [5, 0, 3], "designation": "M10", "modeled": true}));
+        let flank = {
+            let state = s.model.state();
+            let rod = state.body("Rod").unwrap();
+            let i = rod.body.record().faces.iter().position(|f| matches!(f.surface, Surface::Sweep { .. })).unwrap();
+            solidcraft_doc::naming::face_names(rod)[i].clone()
+        };
+        let mut bodies = copies.clone();
+        bodies["bodies"] = json!(["Rod"]);
+        run(&mut s, command, bodies);
+        let copy = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Rod").unwrap();
+        let sweeps = |s: &Session| {
+            let state = s.model.state();
+            state.body(&copy).unwrap().body.record().faces.iter().filter(|f| matches!(f.surface, Surface::Sweep { .. })).count()
+        };
+        let warned = |s: &Session| s.model.results.last().and_then(|r| r.warning.as_deref()).is_some_and(|w| w.contains(NOTE));
+        // Named by its face, the Offset Face holds to no one body: its copy moves the copy's flank.
+        let rod = exact_volume(&s, "Rod");
+        run(&mut s, "solid.offset_face", json!({"faces": [flank], "distance": "-0.05", "name": "Offset"}));
+        assert!(!warned(&s), "{what}: the rod's own flank is moved exactly");
+        let taken = rod - exact_volume(&s, "Rod");
+        let (before, volume) = (sweeps(&s), exact_volume(&s, &copy));
+        let mut offsets = copies.clone();
+        offsets["features"] = json!(["Offset"]);
+        run(&mut s, command, offsets);
+        let lost = sweeps(&s) < before;
+        assert_eq!(warned(&s), lost, "{what}: the copy's flank lost its sweep: {lost}");
+        if let Some(approximate) = approximate {
+            assert_eq!(lost, approximate, "{what}: the copy's flank moved approximately");
+        }
+        let copy_taken = volume - exact_volume(&s, &copy);
+        assert!((copy_taken - taken).abs() <= 1e-4 * taken, "{what}: the copy lost {copy_taken} mm³, the rod {taken} mm³");
+    }
+}
+
+/// A stable whole side follows the sketch diameter, including a pre-SMLib piece name.
+/// Cosmetic stock is π 6² 40; modelled stock loses 40/P identical groove sections.
+#[test]
+fn a_thread_follows_an_edited_sketch_diameter_with_a_numbered_whole_side() {
+    for modeled in [false, true] {
+        for radius in [4.97, 5.0] {
+            for numbered in [false, true] {
+                let mut s = Session::default();
+                run(&mut s, "parameters.add", json!({"name": "D", "expression": "10 mm"}));
+                run(&mut s, "sketch.create", json!({"plane": "XY"}));
+                run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "diameter": "D"}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "solid.extrude", json!({"distance": 40}));
+                run(&mut s, "solid.thread", json!({"face": [radius, 0, 20], "modeled": modeled}));
+                let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+                let thread = saved["features"].as_array_mut().unwrap().last_mut().unwrap();
+                thread["face"] = json!([radius, 0, 20]);
+                thread["face_names"] = json!([if numbered { "F2:side:c1#1" } else { "F2:side:c1" }]);
+                let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+                run(&mut reopened, "parameters.change", json!({"name": "D", "expression": "12 mm"}));
+                assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
+                let state = reopened.model.state();
+                // Modelled threads record their selected exact face separately from cosmetic threads.
+                let records: Vec<_> = if modeled { state.modelled_threads.values().flatten().collect() } else { state.threads.iter().collect() };
+                assert_eq!(records.len(), 1, "one thread must follow Body1 after the diameter edit");
+                assert_eq!(records[0].body, "Body1");
+                assert_eq!(records[0].major_diameter, 12.0);
+                let want = PI * 36.0 * 40.0 - if modeled { 40.0 / 1.75 * ext_turn(12.0, 1.75, 6.0) } else { 0.0 };
+                let got = exact_volume(&reopened, "Body1");
+                assert!((got - want).abs() < want * 2e-4, "{got} vs {want}");
+                assert!((over_crests(&reopened, "Body1") - 12.0).abs() < 1e-6);
+            }
+        }
+    }
+}
+
+#[test]
+fn a_numbered_thread_side_with_several_pieces_refuses_an_off_surface_pick() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 40}));
+    // Opposite full-height keyways split the side, while the central core joins the body.
+    run(&mut s, "solid.box", json!({"corner": [4, -1, -1], "length": 6, "width": 2, "height": 42, "operation": "cut"}));
+    run(&mut s, "solid.box", json!({"corner": [-10, -1, -1], "length": 6, "width": 2, "height": 42, "operation": "cut"}));
+    let names = solidcraft_doc::naming::face_names(s.model.state().body("Body1").unwrap());
+    let sides: Vec<_> = names.iter().filter(|n| n.starts_with("F1:side")).collect();
+    assert!(sides.len() > 1, "the slot must split the named side: {names:?}");
+    run(&mut s, "solid.thread", json!({"face": [0, 5, 10], "modeled": false}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let thread = saved["features"].as_array_mut().unwrap().last_mut().unwrap();
+    thread["face_names"] = json!(["F1:side#99"]);
+    thread["face"] = json!([4, 0, 10]);
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert!(reopened.model.results.iter().any(|r| r.error.as_ref().is_some_and(|e| e.contains("no longer exists"))));
+}
+
+/// The fallback wall pick is r/2 below the entry. A 1.7 mm post above the slab
+/// puts that pick on the slab for a cosmetic M8 bore (r = 3.4 mm), even though
+/// the blind 1 mm cut removes only the post's top and leaves no bore wall.
+#[test]
+fn a_blind_tapped_hole_over_a_narrow_post_reports_no_wall() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":20,"width":20,"height":10,"corner":[-10,-10,0],"body_name":"Stock"}));
+    run(&mut s, "solid.cylinder", json!({"radius":1,"height":1.7,"base":[0,0,10],"operation":"join","targets":["Stock"]}));
+    let before = s.doc.to_json();
+    let error = s
+        .execute(
+            "solid.hole",
+            &json!({
+                "position":[0,0,11.7],"direction":[0,0,-1],"diameter":6.8,"depth":1,"thread":"M8","modeled":false
+            }),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("the hole leaves no wall to thread: no Ø6.8 mm cylindrical wall is left around it"), "{error}");
+    assert!(!error.contains("use Hole with a thread"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    assert!(s.model.state().threads.is_empty());
+}
+
+/// #7596: Thread adds to an existing round wall; Hole makes a tapped opening in a flat face.
+#[test]
+fn flat_face_thread_refusal_points_to_a_working_threaded_hole() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}));
+    run(&mut s, "solid.extrude", json!({"distance":"40 mm"}));
+    let face = [-1.1509736206004817, -0.8292473403024019, 40.0];
+    let before = s.doc.to_json();
+    let stock_volume = volume(&mut s, "Body1");
+    for modeled in [false, true] {
+        let error = s.execute("solid.thread", &json!({"face":face,"modeled":modeled})).unwrap_err().to_string();
+        assert!(
+            error.contains("Thread needs the round wall of a hole or shaft; for a threaded hole in this face, use Hole with a thread."),
+            "{error}"
+        );
+        assert_eq!(s.doc.to_json(), before);
+        assert_eq!(volume(&mut s, "Body1"), stock_volume);
+        assert!(s.model.state().threads.is_empty());
+    }
+    // A pick away from any face retains the original refusal.
+    let error = s.execute("solid.thread", &json!({"face":[100,100,100]})).unwrap_err().to_string();
+    assert!(error.contains("no cylindrical face there to thread"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    run(&mut s, "solid.hole", json!({"position":face,"direction":[0,0,-1],"thread":"M8","modeled":true}));
+    let threads = run(&mut s, "model.threads", json!({}));
+    assert_eq!(threads["threads"].as_array().unwrap().len(), 1);
+    assert_eq!(threads["threads"][0]["designation"], "M8");
+    assert_eq!(threads["threads"][0]["internal"], true);
+    // ISO metric M8 coarse has P=1.25 mm. Its basic internal minor diameter is
+    // D1 = D - 5H/4, H = sqrt(3)*P/2. A through thread removes more than the
+    // minor bore, less than the major bore: pi*r_stock²*L - pi*(D/2)²*L.
+    let major = 8.0;
+    let minor = major - 5.0 * 3.0_f64.sqrt() * 1.25 / 8.0;
+    let stock = PI * 10.0 * 10.0 * 40.0;
+    let lower = stock - PI * major * major * 40.0 / 4.0;
+    let upper = stock - PI * minor * minor * 40.0 / 4.0;
+    let actual = volume(&mut s, "Body1");
+    assert!(actual > lower && actual < upper, "{lower} < {actual} < {upper}");
+}
+
+/// Refs #6129: the triage's Ø20 x 20 cylinder stays curved and accepts a chamfer
+/// after a 10 mm modelled thread, rather than turning the whole body into facets.
+#[test]
+fn a_partly_threaded_cylinder_keeps_curved_faces_and_takes_a_chamfer() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":10,"height":20}));
+    run(&mut s, "solid.thread", json!({"face":[10,0,15],"length":"10 mm","modeled":true}));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let body = &measured["bodies"][0];
+    assert_eq!(body["closed"], true);
+    assert!(body["face_types"]["cylinder"].as_u64().unwrap_or(0) > 0, "{measured}");
+    let before = body["volume_mm3"].as_f64().unwrap();
+    // The M20 coarse groove (pitch 2.5) cannot reach below radius 8 mm:
+    // ISO 724 root radius = 10 - 1.226869 * 2.5 / 2 > 8.
+    assert!(before > PI * 8.0 * 8.0 * 20.0 && before < PI * 10.0 * 10.0 * 20.0, "{measured}");
+    run(&mut s, "solid.chamfer", json!({"edges":[[10,0,0]],"distance":0.5}));
+    let after = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(after["body_count"], 1);
+    assert_eq!(after["bodies"][0]["closed"], true);
+    // A 45-degree rim chamfer removes integral_0^d pi*(R²-(R-d+z)²) dz.
+    let removed = PI * (10.0 * 0.5 * 0.5 - 0.5 * 0.5 * 0.5 / 3.0);
+    assert!((before - after["bodies"][0]["volume_mm3"].as_f64().unwrap() - removed).abs() < 1e-6, "{after}");
+}
+
+/// Refs #4085: an automatic modelled thread on a 7 mm shaft used to choose M6
+/// and then refuse the shaft. ISO M7 has a 1 mm pitch. Its threaded solid must
+/// fit inside the original cylinder and contain the cylinder at its minor radius.
+#[test]
+fn automatic_modelled_thread_on_seven_mm_shaft_selects_m7() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter":7,"height":10,"body_name":"Shaft"}));
+    run(&mut s, "solid.thread", json!({"face":[3.5,0,5],"modeled":true}));
+    let threads = run(&mut s, "model.threads", json!({}));
+    let listed = threads["threads"].as_array().unwrap();
+    assert_eq!(listed.len(), 1, "{threads}");
+    assert_eq!(listed[0]["designation"], "M7", "{threads}");
+    assert_eq!(listed[0]["body"], "Shaft", "{threads}");
+    let state = s.model.state();
+    // A modelled groove has its own record, with no cosmetic annotation.
+    assert!(state.threads.is_empty());
+    let records: Vec<_> = state.modelled_threads.values().flatten().collect();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].major_diameter, 7.0);
+    assert_eq!(records[0].pitch, 1.0);
+    assert!(s.model.state().body("Shaft").unwrap().body.validity().is_empty());
+    // ISO external minor diameter d3 = d - 17H/12, H = sqrt(3) P / 2.
+    let minor_radius = (7.0 - 17.0 * 3f64.sqrt() / 24.0) / 2.0;
+    let got = exact_volume(&s, "Shaft");
+    assert!(got > PI * minor_radius * minor_radius * 10.0 && got < PI * 3.5 * 3.5 * 10.0, "{got}");
 }

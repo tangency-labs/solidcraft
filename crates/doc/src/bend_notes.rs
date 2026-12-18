@@ -70,7 +70,7 @@ impl Document {
         }
         let state = model.state();
         let sheet = noted_sheet(&state, note)?;
-        let bends = sheet.folded_bends().map_err(|e| Status::Failed(e.to_string()))?;
+        let bends = self.placed_bends(&state, sheet).map_err(|e| Status::Failed(e.to_string()))?;
         let (bend, radius) = self.noted_bend(model, note, &bends)?;
         // The bend's middle, moved across the sheet onto the named face.
         let anchor = round_axis(bend.at, bend.axis, radius).unwrap_or(bend.at);
@@ -86,7 +86,7 @@ impl Document {
         let Some(first) = notes.first() else { return Vec::new() };
         let state = model.state();
         let Ok(sheet) = noted_sheet(&state, first) else { return Vec::new() };
-        let Ok(bends) = sheet.folded_bends() else { return Vec::new() };
+        let Ok(bends) = self.placed_bends(&state, sheet) else { return Vec::new() };
         let (scale, _) = crate::display_units::unit_scale(units);
         let digits = if scale == crate::display_units::unit_scale("in").0 { 4 } else { 3 };
         let mut texts: Vec<(usize, String)> = notes
@@ -108,6 +108,19 @@ impl Document {
         Ok((bend, cylinder.radius))
     }
 
+    /// `sheet`'s bends where the design shows its body: the sheet folds in its body's own frame,
+    /// and a part moved or turned in an assembly shows them where its component is placed.
+    fn placed_bends(&self, state: &ModelState, sheet: &crate::SurfaceSheet) -> crate::Result<Vec<FoldedBend>> {
+        let mut bends = sheet.folded_bends()?;
+        let Some(body) = state.body(&sheet.body) else { return Ok(bends) };
+        let frame = self.body_frame_at(body, &[])?;
+        for bend in &mut bends {
+            bend.at = crate::apply_point(&frame, bend.at);
+            bend.axis = (crate::apply_point(&frame, bend.axis.0), crate::apply_vector(&frame, bend.axis.1));
+        }
+        Ok(bends)
+    }
+
     /// Bend `info`'s note, its angle as `sheet`'s rule reads it and its radius times `scale` (units
     /// per mm) to at most `digits` decimals: `B1 UP 90° R1`.
     fn bend_text(&self, sheet: &crate::SurfaceSheet, info: &crate::sheet::BendInfo, scale: f64, digits: usize) -> String {
@@ -123,7 +136,7 @@ impl Document {
         let sheet =
             state.surface_sheets.iter().find(|s| s.body == body).ok_or_else(|| crate::DocError::Invalid(crate::sheet::not_sheet_metal(body)))?;
         let mut faces = Vec::new();
-        for bend in sheet.folded_bends()? {
+        for bend in self.placed_bends(&state, sheet)? {
             let Some(inner) = round_axis(bend.at, bend.axis, bend.info.radius) else { continue };
             let pick = crate::drawing::dimension::EdgePick::Point(inner);
             if let Ok(face) = self.face_reference(model, &pick, &[])
