@@ -859,6 +859,72 @@ fn tapered_extrude_closes_a_narrow_slot_and_refuses_a_closing_hole() {
     assert!(e.to_string().contains("the taper closes the profile"), "{e}");
 }
 
+/// A regular tetrahedron (corners (3, 3, 3), (3, -3, -3), (-3, 3, -3), (-3, -3, 3), edge
+/// e = 6 sqrt 2) grown by d = 1, rounded: every point within 1 of it. Steiner's formula gives
+/// V = V0 + S d + (6 e th / 2) d^2 + 4 pi d^3 / 3 and A = S + 6 e th d + 4 pi d^2, with
+/// V0 = e^3 / (6 sqrt 2) = 72, S = sqrt 3 e^2 = 72 sqrt 3 and th = pi - acos(1/3), the turn
+/// across each edge. Each corner's ball is a spherical triangle whose sides span acos(-1/3),
+/// 109.47 degrees, past a quarter turn: the middle of a side lies 125.26 degrees from the
+/// opposite corner. The sphere revolved from a corner reached only 109.47 degrees, so each
+/// ball missed the middle of the side opposite its pole. That side's trim was 0.27 off the
+/// sphere, and the edge's tolerance grew to 1.1 mm to cover it (a body of tolerance 1e-7
+/// that STEP read-back refuses for an edge tolerance over 1 mm).
+#[test]
+fn a_regular_tetrahedron_grown_keeps_tight_edges_at_its_corner_balls() {
+    let corners = [[3.0, 3.0, 3.0], [3.0, -3.0, -3.0], [-3.0, 3.0, -3.0], [-3.0, -3.0, 3.0]];
+    let s = 27f64.sqrt();
+    let faces: Vec<HalfSpace> = corners.iter().map(|c| HalfSpace { n: Vec3::new(-c[0] / s, -c[1] / s, -c[2] / s), d: 3f64.sqrt() }).collect();
+    let tet = convex_polyhedron(&faces).unwrap();
+    let grown = offset_solid(&tet, 1.0, true).unwrap_or_else(|e| panic!("{e}"));
+    let e = 6.0 * 2f64.sqrt();
+    let th = PI - (1.0f64 / 3.0).det_acos();
+    let (v0, s0) = (e * e * e / (6.0 * 2f64.sqrt()), 3f64.sqrt() * e * e);
+    let want_v = v0 + s0 + 3.0 * e * th + 4.0 * PI / 3.0;
+    let want_a = s0 + 6.0 * e * th + 4.0 * PI;
+    let m = measure(&grown).unwrap();
+    assert!(rel(m.volume, want_v) < 1e-9, "V {} vs {want_v}", m.volume);
+    assert!(rel(m.area, want_a) < 1e-9, "A {} vs {want_a}", m.area);
+    let record = grown.record();
+    assert_eq!(record.faces.len(), 14);
+    let worst = record.edges.iter().map(|edge| edge.tolerance).fold(0.0, f64::max);
+    assert!(worst < 1e-6, "an edge's tolerance grew to {worst}");
+    let worst = record.vertices.iter().map(|v| v.tolerance).fold(0.0, f64::max);
+    assert!(worst < 1e-6, "a vertex's tolerance grew to {worst}");
+}
+
+/// The regular tetrahedron of the test above filleted r = 1 on all six edges, the fillet's
+/// rolling-ball corners at its four corners (the corner balls the change above builds, here
+/// through the blend). Its inradius is sqrt 3, so every point of it more than 1 inside lies in
+/// the tetrahedron of inradius sqrt 3 - 1 (edge e' = e (1 - 1 / sqrt 3)), and the filleted body
+/// is that one grown by 1: Steiner's V = e'^3 / (6 sqrt 2) + sqrt 3 e'^2 + 3 e' th + 4 pi / 3 and
+/// A = sqrt 3 e'^2 + 6 e' th + 4 pi, th = pi - acos(1/3), with every edge and vertex tight.
+#[test]
+fn a_regular_tetrahedron_filleted_on_every_edge_is_the_inner_one_grown() {
+    let corners = [[3.0, 3.0, 3.0], [3.0, -3.0, -3.0], [-3.0, 3.0, -3.0], [-3.0, -3.0, 3.0]];
+    let s = 27f64.sqrt();
+    let faces: Vec<HalfSpace> = corners.iter().map(|c| HalfSpace { n: Vec3::new(-c[0] / s, -c[1] / s, -c[2] / s), d: 3f64.sqrt() }).collect();
+    let tet = convex_polyhedron(&faces).unwrap();
+    let mut mids = Vec::new();
+    for (i, a) in corners.iter().enumerate() {
+        for b in &corners[i + 1..] {
+            mids.push(Vec3::new((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0));
+        }
+    }
+    let round = fillet(&tet, &mids, 1.0).unwrap_or_else(|e| panic!("{e}"));
+    let e = 6.0 * 2f64.sqrt() * (1.0 - 1.0 / 3f64.sqrt());
+    let th = PI - (1.0f64 / 3.0).det_acos();
+    let want_v = e * e * e / (6.0 * 2f64.sqrt()) + 3f64.sqrt() * e * e + 3.0 * e * th + 4.0 * PI / 3.0;
+    let want_a = 3f64.sqrt() * e * e + 6.0 * e * th + 4.0 * PI;
+    let m = measure(&round).unwrap();
+    assert!(rel(m.volume, want_v) < 1e-9, "V {} vs {want_v}", m.volume);
+    assert!(rel(m.area, want_a) < 1e-9, "A {} vs {want_a}", m.area);
+    let record = round.record();
+    let worst = record.edges.iter().map(|edge| edge.tolerance).fold(0.0, f64::max);
+    assert!(worst < 1e-6, "an edge's tolerance grew to {worst}");
+    let worst = record.vertices.iter().map(|v| v.tolerance).fold(0.0, f64::max);
+    assert!(worst < 1e-6, "a vertex's tolerance grew to {worst}");
+}
+
 #[test]
 fn polyhedra_shell_and_draft() {
     let b = box_solid(Vec3::ZERO, Vec3::new(50.0, 40.0, 30.0)).unwrap();

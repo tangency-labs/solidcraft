@@ -1525,6 +1525,14 @@ pub enum FeatureKind {
         /// Cut each picked edge's tangent chain with it (the default), or only the picked edges.
         #[serde(default = "yes", skip_serializing_if = "is_yes")]
         tangent_chain: bool,
+        /// How the sizes are measured where chamfers saved before were built otherwise: `exact`
+        /// (a knife edge, two faces tangent along it and folded back on each other, takes its
+        /// distances along its faces from the edge, as any other edge does) or `as_before` (a
+        /// knife edge by the ball). Every save writes it; a chamfer saved before has none and
+        /// reads as `as_before` ([`ChamferMeasure::MISSING`],
+        /// `format/pending/chamfer-measure.rs`), so it rebuilds as it was.
+        #[serde(default = "ChamferMeasure::missing")]
+        measure: ChamferMeasure,
     },
     /// Chamfered vertices (#24590): each picked corner where three straight edges meet is cut
     /// off by the plane through the points `distance` along its edges from the vertex, leaving
@@ -1979,6 +1987,15 @@ pub enum FeatureKind {
         /// thread cut its ends with, and so their faces and the names saved on them.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cone_tip: bool,
+        /// A modelled thread's groove starts on the frame the face's cylinder was built on
+        /// (`solidcraft_kernel::cylinder_start_at`): round the axis on its y axis, and along the
+        /// axis at the end its own axis starts from. The frame moves and turns with the part
+        /// (#16875). Only on the side of a Cylinder or of an extruded sketch circle, where the
+        /// document knows how far round the frame's circle starts; on any other face the groove
+        /// starts on the world axes, as without this. Missing in older designs: their groove starts where the thread's axis crossed
+        /// with world X (world Y for an axis near X) points, as it was made.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        start_on_face: bool,
         /// A point near the end of the face the thread starts at; `None`: the face's only free
         /// end (no material past it), or the end the pick at `face` lies near.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -3948,8 +3965,9 @@ pub enum FeatureKind {
         /// How the rails reshape the sections between.
         #[serde(default, skip_serializing_if = "RailFit::is_scale")]
         rail_fit: RailFit,
-        /// The walls through planar sketch sections face the side Surface Extrude's would at the
-        /// first section: out of the region closed sections bound, as a solid loft's faces do,
+        /// The walls through planar sketch sections (and closed 3D sketch ones, in their mean
+        /// planes) face the side Surface Extrude's would at the first section: out of the region
+        /// closed sections bound, as a solid loft's faces do,
         /// and along an open section's direction crossed with its sketch normal. New surface
         /// lofts save it; designs saved before it keep each wall along its skinned surface's normal.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -3978,7 +3996,8 @@ pub enum FeatureKind {
         /// result and what refers to its faces and edges stay as they were
         /// (`format/pending/surface-loft-sampled-sections.rs`). Off for a new surface loft and
         /// after any redefine: the loft then runs through the sections' own curves, exactly, as
-        /// one with guide rails always did.
+        /// one with guide rails always did. Closed sections, which the blend never built, are
+        /// lofted exactly whatever it says (#32025).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_sections: bool,
     },
@@ -4566,6 +4585,38 @@ impl FilletOverflow {
             FilletOverflow::KeepEdges => solidcraft_kernel::FilletOverflow::KeepEdges,
             FilletOverflow::RollPast => solidcraft_kernel::FilletOverflow::RollPast,
         }
+    }
+}
+
+/// How a chamfer's sizes are measured where chamfers saved before were built otherwise.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChamferMeasure {
+    /// The sizes asked: at a knife edge (two faces tangent along it, folded back on each other)
+    /// each distance is the straight line from the edge to its foot on its face, in the plane
+    /// square to the edge, as on any other edge. What a new chamfer gets.
+    Exact,
+    /// As chamfers were built before: at a knife edge, equal distances only, the chord between
+    /// the contacts of the ball of radius the distance.
+    AsBefore,
+}
+
+impl ChamferMeasure {
+    /// What a new chamfer gets.
+    pub const NEW: ChamferMeasure = ChamferMeasure::Exact;
+
+    /// What a chamfer saved without the field reads as: as before, so designs saved before
+    /// rebuild as they were.
+    pub const MISSING: ChamferMeasure = ChamferMeasure::AsBefore;
+
+    /// [`Self::MISSING`], for serde.
+    pub fn missing() -> Self {
+        Self::MISSING
+    }
+
+    /// Whether the kernel's chamfers are made as before ([`solidcraft_kernel::chamfers_as_before_scope`]).
+    pub fn as_before(self) -> bool {
+        self == ChamferMeasure::AsBefore
     }
 }
 
@@ -6687,6 +6738,7 @@ pub struct Feature {
     /// What a join of this feature makes of pieces that share no face: those that touch along an
     /// edge or at a point become separate bodies and those that touch nothing stay one body (the
     /// default), or every piece stays one body.
+    /// On a new extrude, revolve, or sweep, OneBody unites the profiles in one body.
     #[serde(default, skip_serializing_if = "Touching::is_separate")]
     pub touching: Touching,
     /// A cut that keeps the material it removes (#29393): each body the cut takes material from

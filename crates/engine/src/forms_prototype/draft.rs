@@ -58,6 +58,14 @@ struct State {
     consumed: BTreeMap<u64, Arc<Feature>>,
     next_part: u64,
     pipe_segments: Vec<SegmentGeometry>,
+    /// The staged Finish operation this history state brings back, `null` for none staged.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "present")]
+    finish_operation: Option<Option<String>>,
+}
+
+/// A field that is there keeps its value, `null` included.
+fn present<'de, D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Option<Option<String>>, D::Error> {
+    Option::deserialize(deserializer).map(Some)
 }
 
 impl Draft {
@@ -87,6 +95,7 @@ impl Draft {
                 consumed: form.consumed.clone(),
                 next_part: form.next_part,
                 pipe_segments: form.pipe_segments.clone(),
+                finish_operation: None,
             },
             undo: Vec::new(),
             redo: Vec::new(),
@@ -143,11 +152,17 @@ impl Draft {
     fn restore_history(states: Vec<State>, editing: Option<u64>) -> Result<Vec<Arc<Snapshot>>> {
         states
             .into_iter()
-            .map(|state| {
+            .map(|mut state| {
                 let levels = state.levels;
+                let finish_operation = state.finish_operation.take();
                 let mut form = state.into_form(editing, false)?;
                 form.levels = levels;
-                Ok(form.snapshot())
+                let mut snapshot = form.snapshot();
+                if let Some(operation) = finish_operation {
+                    let checked = checked_finish_options(crate::schema::forms_prototype::FinishOptions { operation, tolerance: None })?;
+                    Arc::make_mut(&mut snapshot).finish_operation = Some(checked.operation);
+                }
+                Ok(snapshot)
             })
             .collect()
     }
@@ -174,6 +189,7 @@ impl State {
             consumed: s.consumed.clone(),
             next_part: s.next_part,
             pipe_segments: s.pipe_segments.clone(),
+            finish_operation: s.finish_operation.clone(),
         }
     }
 
