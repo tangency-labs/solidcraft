@@ -400,6 +400,17 @@ fn report_kernel(kernel: &str) {
             std::time::Duration::from_nanos(c.import_nanos).as_secs_f64()
         );
     }
+    #[cfg(feature = "kernel-dylib")]
+    {
+        let crossed = solidcraft_kernel_dylib::crossings();
+        if !crossed.is_empty() {
+            let total: u64 = crossed.iter().map(|c| c.2).sum();
+            solidcraft_engine::note!("kernel libraries: {total} question(s) and operation(s) by number");
+            for (what, n, times) in crossed.iter().take(25) {
+                solidcraft_engine::note!("  {times:>8}  {what} {n}");
+            }
+        }
+    }
     let reads = solidcraft_engine::kernel::record_reads();
     solidcraft_engine::note!("kernel {kernel}: records of held bodies: {} made, {} reads", reads.conversions, reads.reads);
     let mut sites = reads.sites;

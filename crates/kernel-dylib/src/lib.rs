@@ -1382,6 +1382,7 @@ impl DylibBody {
         q: u32,
         args: &(impl serde::Serialize + ?Sized),
     ) -> Option<Result<T, BackendError>> {
+        count(&QUERIES_ASKED, q);
         let args = cbor(args);
         let mut out = SckBytes::EMPTY;
         let mut err = SckBytes::EMPTY;
@@ -1433,6 +1434,7 @@ impl Drop for DylibObj {
 impl DylibObj {
     /// Question `q` to the object; `None` when the library does not answer it.
     fn call<T: serde::de::DeserializeOwned>(&self, q: u32, args: &(impl serde::Serialize + ?Sized)) -> Option<T> {
+        count(&QUERIES_ASKED, q);
         let args = cbor(args);
         let mut out = SckBytes::EMPTY;
         let mut err = SckBytes::EMPTY;
@@ -1604,6 +1606,7 @@ impl DylibKernel {
         pred: Option<solidcraft_kernel_api::OneCurve<'_>>,
     ) -> Option<Result<T, BackendError>> {
         let handles: Vec<*const SckBody> = bodies.iter().map(|b| self.handle_of(*b)).collect::<Option<_>>()?;
+        count(&OPS_RUN, which);
         let args = cbor(args);
         let (mut out, mut err) = (SckBytes::EMPTY, SckBytes::EMPTY);
         let ctx: *const solidcraft_kernel_api::OneCurve<'_> = match &pred {
@@ -1652,4 +1655,37 @@ impl DylibKernel {
     fn wrap(&self, handle: u64) -> Arc<dyn HeldBody> {
         self.body(handle as usize as *mut SckBody)
     }
+}
+
+// --- What crossed ------------------------------------------------------------------------------
+
+/// Calls across the table by number since the program started: questions ([`query`]) and
+/// operations ([`op`]), so a run can say what it asked a library and how often.
+static QUERIES_ASKED: [std::sync::atomic::AtomicU64; 256] = [const { std::sync::atomic::AtomicU64::new(0) }; 256];
+static OPS_RUN: [std::sync::atomic::AtomicU64; 128] = [const { std::sync::atomic::AtomicU64::new(0) }; 128];
+
+fn count(table: &[std::sync::atomic::AtomicU64], n: u32) {
+    if let Some(c) = usize::try_from(n).ok().and_then(|i| table.get(i)) {
+        c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// Every question and operation asked of kernel libraries so far, by number, most first:
+/// `("query", n, times)` or `("op", n, times)` ([`query`], [`op`]).
+#[must_use]
+pub fn crossings() -> Vec<(&'static str, u32, u64)> {
+    let read = |what: &'static str, table: &[std::sync::atomic::AtomicU64]| {
+        table
+            .iter()
+            .enumerate()
+            .filter_map(move |(i, c)| {
+                let n = c.load(std::sync::atomic::Ordering::Relaxed);
+                (n > 0).then(|| (what, u32::try_from(i).unwrap_or(u32::MAX), n))
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut all = read("query", &QUERIES_ASKED);
+    all.extend(read("op", &OPS_RUN));
+    all.sort_by(|a, b| b.2.cmp(&a.2));
+    all
 }
