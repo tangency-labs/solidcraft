@@ -1,0 +1,1 @@
+blend: degree elevation of a spline with a very short knot span beside longer ones (1000x) blossoms each raised control point instead of A5.9's knot removal, which moved the curve by up to ~0.3 where two knots are ulps apart (#33567)
