@@ -149,6 +149,9 @@ pub(crate) fn exported(s: &Session, bodies: &[String]) -> Option<Vec<u8>> {
 /// picture that fails, even by a panic inside wgpu, only leaves the save
 /// without its picture (#24983).
 fn draw(mut scene: Scene, camera: &Camera, [width, height]: [usize; 2]) -> Option<Vec<u8>> {
+    // Not supersampled: every save draws one, and saving must not take longer for it. The GPU
+    // still multisamples it as every picture.
+    scene.supersample = Some(1);
     let rgba = match crate::capture::installed() {
         Some(renderer) => {
             let (w, h) = (u32::try_from(width).ok()?, u32::try_from(height).ok()?);

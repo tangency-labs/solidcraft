@@ -52,7 +52,7 @@ pub fn kind(mode: usize, doc: &solidcraft_engine::doc::Document) -> Kind {
 
 /// The selection inputs of a move type (what moves first: bodies or components, see [`object`]).
 pub fn inputs(mode: usize) -> Vec<SelInput> {
-    let mut v = vec![SelInput::new("Selection", BODIES, true)];
+    let mut v = vec![SelInput::new("Selection", crate::selection::BODY_OR_FEATURE, true)];
     match mode {
         FREE => v.push(SelInput::new("Pivot", POINTS, false)),
         ROTATE => v.push(SelInput::new("Axis", AXIS_PICKS, false)),
@@ -161,7 +161,7 @@ fn one_kind(app: &SolveApp, d: &mut Dialog) {
     let unset = !d.extra.contains_key("object");
     let picks = items(d, 0);
     let components = picks.iter().any(|s| matches!(s, Sel::Occurrence { .. }));
-    let bodies = picks.iter().any(|s| matches!(s, Sel::Body { .. }));
+    let bodies = picks.iter().any(|s| matches!(s, Sel::Body { .. } | Sel::Feature { .. }));
     match (components, bodies) {
         (true, false) => set_object(d, OBJECT_COMPONENTS),
         (false, true) => set_object(d, OBJECT_BODIES),
@@ -217,6 +217,7 @@ pub(crate) fn admit(s: &solidcraft_engine::Session, d: &mut Dialog, sel: Sel) ->
             Some(Sel::Occurrence { path })
         }
         Sel::Body { name } if components => crate::dialogs::occurrence_path_of_body(s, &name).map(|path| Sel::Occurrence { path }),
+        Sel::Feature { .. } if components => None,
         other => Some(other),
     }
 }
@@ -263,6 +264,13 @@ fn to_bodies(app: &SolveApp, d: &mut Dialog) {
     let Some(input) = d.inputs.first_mut() else { return };
     let mut out: Vec<Sel> = Vec::new();
     for s in &input.items {
+        if let Sel::Feature { id } = s {
+            let feat = Sel::Feature { id: *id };
+            if !out.contains(&feat) {
+                out.push(feat);
+            }
+            continue;
+        }
         let names = match s {
             Sel::Body { name } => vec![name.clone()],
             Sel::Occurrence { path } => app.session.occurrence_bodies(path, true).unwrap_or_default(),
@@ -360,9 +368,16 @@ fn on_moved(moved: &[String], s: &Sel) -> bool {
 /// (the bodies its placement shows, as a Browser row lists them).
 fn bodies_of(app: &SolveApp, d: &Dialog) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let st = match d.editing {
+        Some((eid, _)) => app.session.model.state_before(eid),
+        None => crate::open_meshing::session_world(&app.session),
+    };
     for sel in items(d, 0) {
         let names = match sel {
             Sel::Body { name } => vec![name.clone()],
+            Sel::Feature { id } if app.session.doc.feature(*id).is_some_and(|f| !f.suppressed) => {
+                st.feature_body_names(*id).into_iter().map(str::to_string).collect()
+            }
             Sel::Occurrence { path } => app.session.occurrence_bodies(path, true).unwrap_or_default(),
             _ => Vec::new(),
         };
@@ -1060,7 +1075,19 @@ fn targets(app: &SolveApp, d: &Dialog) -> (Vec<String>, Vec<Vec<u64>>) {
         if d.editing.is_none() {
             return (items(d, 0).body_names(), Vec::new());
         }
-        return (bodies_of(app, d), Vec::new());
+        // Keep explicit `Sel::Body` picks and expand `Sel::Occurrence` (if any), without expanding
+        // `Sel::Feature` into static body names — dynamic features stay in `body_features`.
+        let mut out = items(d, 0).body_names();
+        for sel in items(d, 0) {
+            if let Sel::Occurrence { path } = sel {
+                for name in app.session.occurrence_bodies(path, true).unwrap_or_default() {
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+            }
+        }
+        return (out, Vec::new());
     }
     let components = items(d, 0)
         .iter()
@@ -1072,11 +1099,15 @@ fn targets(app: &SolveApp, d: &Dialog) -> (Vec<String>, Vec<Vec<u64>>) {
     (items(d, 0).body_names(), components)
 }
 
-/// The solid.move parameters that name what the move moves (`bodies`, and `occurrences` when
-/// there are components to copy).
+/// The solid.move parameters that name what the move moves (`bodies`, `body_features`, and
+/// `occurrences` when there are components to copy).
 fn targets_json(app: &SolveApp, d: &Dialog) -> Value {
     let (bodies, components) = targets(app, d);
+    let body_features = crate::dialogs::sel_feature_ids(items(d, 0));
     let mut p = json!({ "bodies": bodies });
+    if !body_features.is_empty() {
+        p["body_features"] = json!(body_features);
+    }
     if !components.is_empty() {
         p["occurrences"] = json!(components);
     }
@@ -1331,12 +1362,14 @@ pub fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
     } else {
         let keep = keeps_axes(app, d);
         let bodies = names(&p);
-        // An edited Move keeps the lists it was saved with while its bodies and the option are
-        // unchanged, so confirming it as it is replays the same constructions.
+        let body_features = feature_ids(&p);
         // An edited Move keeps the lists it was saved with while its bodies are unchanged: the
         // constructions it leaves behind whatever the option says, and those it carries while
         // the option stays as it was, so confirming it as it is replays the same constructions.
-        let saved = d.extra.get("saved_axes").filter(|s| s.get("bodies").is_some_and(|b| *b == json!(bodies)));
+        let saved = d.extra.get("saved_axes").filter(|s| {
+            s.get("bodies").is_some_and(|b| *b == json!(bodies))
+                && s.get("body_features").map_or(body_features.is_empty(), |bf| *bf == json!(body_features))
+        });
         let list = |key: &str| saved.and_then(|s| s.get(key)).filter(|l| l.as_array().is_some_and(|a| !a.is_empty())).cloned();
         if let Some(leave) = list("leave") {
             p["leave"] = leave;
@@ -1347,7 +1380,8 @@ pub fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
                 p["carry"] = carry;
             }
         } else if keep {
-            let through = axes_through(app, d.editing.map(|(id, _)| id), &bodies);
+            let all_bodies = bodies_of(app, d);
+            let through = axes_through(app, d.editing.map(|(id, _)| id), &all_bodies);
             if !through.is_empty() {
                 p["carry"] = json!(through);
             }
@@ -1359,6 +1393,11 @@ pub fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
 /// The body names a solid.move parameter set lists.
 fn names(p: &Value) -> Vec<String> {
     p.get("bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
+}
+
+/// The feature ids a solid.move parameter set lists.
+fn feature_ids(p: &Value) -> Vec<u64> {
+    p.get("body_features").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect()
 }
 
 /// Whether Keep Axes With Body is ticked. It starts unticked, so an ordinary Move moves what it
@@ -1399,7 +1438,7 @@ fn fixed_points_axis(app: &SolveApp, feature: u64) -> bool {
     use solidcraft_engine::doc::construct::{AxisDef, GeoRef};
     let fixed = |g: &GeoRef| matches!(g, GeoRef::Point { .. } | GeoRef::Origin);
     app.session.doc.feature(feature).is_some_and(
-        |f| matches!(&f.kind, solidcraft_engine::doc::FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a, b } } if fixed(a) && fixed(b)),
+        |f| matches!(&f.kind, solidcraft_engine::doc::FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a, b }, .. } if fixed(a) && fixed(b)),
     )
 }
 
@@ -1455,7 +1494,7 @@ fn with_transform(mut p: Value, m: &Mat) -> Value {
 fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
     let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = &d.kind else { return Err("not a move".into()) };
     let (bodies, components) = targets(app, d);
-    if bodies.is_empty() && components.is_empty() && placements(d).is_empty() {
+    if bodies.is_empty() && components.is_empty() && placements(d).is_empty() && crate::dialogs::sel_feature_ids(items(d, 0)).is_empty() {
         return Err("select bodies first".into());
     }
     let need_point = |i: usize, what: &str| sel_point(app, d, items(d, i).first()).ok_or(format!("select {what} first"));
@@ -1866,7 +1905,19 @@ pub fn for_feature(
     feature: &solidcraft_engine::doc::FeatureKind,
     frame: &solidcraft_engine::doc::Mat,
 ) {
-    let solidcraft_engine::doc::FeatureKind::Move { bodies, translate, rotate_axis, rotate_about, origin, angle, copy, carry, leave, .. } = feature
+    let solidcraft_engine::doc::FeatureKind::Move {
+        bodies,
+        body_features,
+        translate,
+        rotate_axis,
+        rotate_about,
+        origin,
+        angle,
+        copy,
+        carry,
+        leave,
+        ..
+    } = feature
     else {
         return;
     };
@@ -1946,7 +1997,7 @@ pub fn for_feature(
     d.kind = k;
     d.inputs = inputs(mode);
     if let Some(inp) = d.inputs.first_mut() {
-        inp.items = bodies.iter().map(|n| Sel::Body { name: n.to_string() }).collect();
+        inp.items = crate::dialogs::body_and_feature_sels(bodies, body_features);
     }
     if *copy {
         d.extra.insert("copy".into(), json!(true));
@@ -1955,7 +2006,13 @@ pub fn for_feature(
     d.extra.insert("keep_axes".into(), json!(!carry.is_empty()));
     d.extra.insert(
         "saved_axes".into(),
-        json!({"keep": !carry.is_empty(), "bodies": bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>(), "carry": carry, "leave": leave}),
+        json!({
+            "keep": !carry.is_empty(),
+            "bodies": bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>(),
+            "body_features": body_features.iter().map(|id| id.0).collect::<Vec<_>>(),
+            "carry": carry,
+            "leave": leave,
+        }),
     );
 }
 
