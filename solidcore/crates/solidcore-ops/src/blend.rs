@@ -3481,7 +3481,12 @@ fn blend_impl_in(
     // (not upstream) a convex chain of straight edges between flat faces whose mitred bands
     // swallow a short edge of it: the corners of a chain do not build the neighbours' bands
     // meeting across it, so the chain's prisms are cut together first ([`blend_running_out`])
-    if matches!(kind, Blend::Chamfer | Blend::Round) && in_turn == InTurn::No && setbacks.is_empty()
+    // (a swept turn is not a mitre: those rounds are the executives' to build or refuse)
+    if matches!(kind, Blend::Chamfer | Blend::Round)
+        && in_turn == InTurn::No
+        && setbacks.is_empty()
+        && corners == Corners::Filled
+        && !any_swept(turn, edge_turns)
     {
         match crate::attempts::run_opt("ops.blend.running_out_swallowed", || {
             blend_running_out(
