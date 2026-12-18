@@ -135,27 +135,24 @@ fn difference(ma: &Value, mb: &Value) -> Difference {
     }
 }
 
-/// The volume a closed mesh encloses (divergence theorem, about its box's centre).
-fn enclosed_volume(m: &solidcraft_geom::Mesh) -> f64 {
-    let o = m.bounds().center();
-    m.triangles.iter().filter_map(|t| m.tri(t)).map(|[a, b, c]| (a - o).dot((b - o).cross(c - o)) / 6.0).sum()
+/// What makes the comparison less certain: a body with faces the mesher leaves without
+/// triangles ([`solidcraft_kernel::Body::unmeshed_faces`]). The comparison reads the bodies'
+/// meshes, so it reads such a body's surface with a gap there. Nothing else about a body needs a
+/// mesh to tell: its volume is integrated on all its exact faces, and a body that is not closed
+/// (read off its edges) measures no volume, its regions saying why theirs are not measured.
+fn warnings(bodies: [(&str, &solidcraft_doc::ModelBody); 2]) -> Vec<String> {
+    let unmeshed = solidcraft_kernel::map_on_threads(&bodies, 2, |(_, b)| b.body.unmeshed_faces());
+    bodies.iter().zip(unmeshed).filter_map(|((name, b), n)| unmeshed_warning(name, n.unwrap_or_else(|| b.body.face_count()))).collect()
 }
 
-/// What makes the comparison less certain: a body whose surface does not enclose what it
-/// measures (open, or faces that failed).
-fn warnings(bodies: [(&str, &Value, &solidcraft_geom::Mesh); 2], chord: f64) -> Vec<String> {
-    let mut out = Vec::new();
-    for (name, measure, mesh) in bodies {
-        let (Some(v), area) = (measure["volume_mm3"].as_f64(), measure["area_mm2"].as_f64().unwrap_or(0.0)) else { continue };
-        let enclosed = enclosed_volume(mesh);
-        // A mesh within `chord` of the surface encloses the volume to within chord × area.
-        if !((enclosed - v).abs() <= chord * area.abs() + 1e-6 * v.abs()) {
-            out.push(format!(
-                "`{name}`: its surface encloses {enclosed:.3} mm³ but the body measures {v:.3} mm³: it is open or has faces that failed, so its measures and the regions near the gap are unreliable"
-            ));
-        }
-    }
-    out
+/// The warning for body `name` with `unmeshed` faces left without triangles, none for none.
+fn unmeshed_warning(name: &str, unmeshed: usize) -> Option<String> {
+    (unmeshed > 0).then(|| {
+        let faces = if unmeshed == 1 { "one of its faces does".to_string() } else { format!("{unmeshed} of its faces do") };
+        format!(
+            "`{name}`: {faces} not mesh, so the comparison reads its surface without them: its measures and the regions near the gap are unreliable"
+        )
+    })
 }
 
 /// A region's volume, centre and box, measured or sampled.
@@ -649,7 +646,7 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let ((ca, va, sampled_a), (cb, vb, sampled_b)) = (total(Side::OnlyInA), total(Side::OnlyInB));
     let worst = c.a_to_b.max.max(c.b_to_a.max);
     let identical = c.regions.is_empty() && c.unlisted == 0;
-    let mut warnings = warnings([(na.as_str(), &measure_a, &mesh_a), (nb.as_str(), &measure_b, &mesh_b)], chord);
+    let mut warnings = warnings([(na.as_str(), ba), (nb.as_str(), bb)]);
     // Volumes left out on request make nothing less certain: said on the regions alone.
     if measure_regions {
         warnings.extend(exact_notes);

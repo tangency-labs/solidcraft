@@ -551,3 +551,14 @@ fn a_closed_rod_compared_at_the_finest_tolerance_has_no_warning() {
     assert_eq!(r["identical"], true, "{r}");
     assert_eq!(r["warnings"], json!([]), "{r}");
 }
+
+/// A body some faces of which do not mesh is read without them: the warning names the body and
+/// how many, in words for one; a body every face of which meshes has none.
+#[test]
+fn faces_that_do_not_mesh_make_a_warning() {
+    assert_eq!(super::unmeshed_warning("Part", 0), None);
+    let one = super::unmeshed_warning("Part", 1).unwrap_or_default();
+    assert!(one.starts_with("`Part`: one of its faces does not mesh, so the comparison reads its surface without them"), "{one}");
+    let three = super::unmeshed_warning("Part (2)", 3).unwrap_or_default();
+    assert!(three.starts_with("`Part (2)`: 3 of its faces do not mesh"), "{three}");
+}
