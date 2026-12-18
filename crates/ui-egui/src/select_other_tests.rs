@@ -1466,7 +1466,8 @@ fn category_filter_chips_narrow_rows_without_closing_and_show_only_across_compon
         precision: solidcraft_ui_intent::PointerPrecision::Fine,
     };
     let count = popup.rows.len();
-    super::open_handles(&mut h.app, press, popup.held, 0, Vec::new(), popup.rows);
+    let actions = super::HandleActions { available: crate::canvas::extrude::available, activate: crate::canvas::extrude::activate };
+    super::open_handles(&mut h.app, press, popup.held, 0, Vec::new(), popup.rows, actions);
     let flat = super::describe(&h.app);
     assert_eq!(flat["filters"], false);
     assert_eq!(flat["grouped"], false);
