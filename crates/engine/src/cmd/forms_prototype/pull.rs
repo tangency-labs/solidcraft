@@ -59,6 +59,7 @@ enum Skip {
     AcrossSheet,
     MirrorPlane,
     Locked,
+    Frozen,
 }
 
 impl Skip {
@@ -77,6 +78,7 @@ impl Skip {
             Skip::AcrossSheet => Told::AcrossSheet,
             Skip::MirrorPlane => Told::MirrorPlane,
             Skip::Locked => Told::Locked,
+            Skip::Frozen => Told::Frozen,
         };
         let distance = match self {
             Skip::Unreachable(distance) => Some(distance),
@@ -349,13 +351,24 @@ pub(super) fn pull(s: &mut Session, p: &Value) -> Result<Value> {
     // The rim of a Form Surface is fixed to its source face: an edit leaves those points where
     // they are, so they are no points to pull.
     let locked: BTreeSet<usize> = form.profile.as_ref().map(|p| p.boundary()).unwrap_or_default();
+    // A frozen point keeps its place through the edit too (its symmetry partners are frozen with
+    // it), so it is no point to pull either.
+    let staying = |id: usize| -> Option<Skip> {
+        if locked.contains(&id) {
+            Some(Skip::Locked)
+        } else if form.frozen.contains(&id) {
+            Some(Skip::Frozen)
+        } else {
+            None
+        }
+    };
     // With symmetry one point of each partner group is pulled, of those to pull the one nearest
     // the target; its partners follow.
     let mut keep = vec![true; ids.len()];
     if form.symmetry.is_some() {
         let mut nearest: BTreeMap<usize, (f64, usize)> = BTreeMap::new();
         for (k, (&id, meeting)) in ids.iter().zip(&meetings).enumerate() {
-            if locked.contains(&id) {
+            if staying(id).is_some() {
                 continue;
             }
             let group = partners(form, id, Vec3::ZERO)?.first().map_or(id, |&(first, _)| first);
@@ -383,8 +396,8 @@ pub(super) fn pull(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let mut candidates: Vec<(usize, Vec3, Meeting)> = Vec::new();
     for (((&id, &start), meeting), kept) in ids.iter().zip(&starts).zip(meetings).zip(keep) {
-        if locked.contains(&id) {
-            skipped.push((id, Skip::Locked));
+        if let Some(skip) = staying(id) {
+            skipped.push((id, skip));
             continue;
         }
         if !kept {
@@ -397,8 +410,16 @@ pub(super) fn pull(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     if candidates.is_empty() {
-        if !skipped.is_empty() && skipped.iter().all(|(_, s)| matches!(s, Skip::Locked)) {
-            return Err(refuse("the selected Form points are the Form Surface's fixed rim, which Pull does not move; select guide points inside it"));
+        if !skipped.is_empty() && skipped.iter().all(|(_, s)| matches!(s, Skip::Locked | Skip::Frozen)) {
+            let rim = skipped.iter().any(|(_, s)| matches!(s, Skip::Locked));
+            let frozen = skipped.iter().any(|(_, s)| matches!(s, Skip::Frozen));
+            return Err(refuse(match (rim, frozen) {
+                (_, false) => "the selected Form points are the Form Surface's fixed rim, which Pull does not move; select guide points inside it",
+                (false, true) => "the selected Form points are frozen, which Pull does not move; unfreeze them first",
+                (true, true) => {
+                    "the selected Form points are frozen or on the Form Surface's fixed rim, which Pull does not move; unfreeze the frozen ones, or select guide points inside the rim"
+                }
+            }));
         }
         if skipped.iter().any(|(_, s)| matches!(s, Skip::OutOfReach)) {
             return Err(nowhere(&skipped));
@@ -568,6 +589,7 @@ fn reasons(skipped: &[(usize, Skip)]) -> String {
             Skip::AcrossSheet => "the place at that offset lies across the surface body",
             Skip::MirrorPlane => "the place at that offset is straight off the mirror plane the point stays on",
             Skip::Locked => "a point of the Form Surface's fixed rim",
+            Skip::Frozen => "a frozen point (unfreeze it to pull it)",
         };
         *counts.entry(words).or_insert(0) += 1;
     }
@@ -1432,6 +1454,140 @@ mod tests {
         for v in rim {
             assert_eq!(after[v], points[v], "rim point {v}");
         }
+        assert_eq!(reply["clearance"]["reason"], "form_kind", "{reply}");
+        // A frozen guide with rim points: both named.
+        s.execute("form.prototype.freeze", &json!({"vertices":[4]})).unwrap();
+        let before = s.forms_prototype.as_ref().unwrap().inspect();
+        let error = s.execute("form.prototype.pull", &json!({"body":"Target","vertices":[0, 4],"points":"control"})).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "the selected Form points are frozen or on the Form Surface's fixed rim, which Pull does not move; unfreeze the frozen ones, or select guide points inside the rim"
+        );
+        assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), before);
+    }
+
+    /// A flat 3 by 3 grid Form, 10 mm square on z = 0, under a plate whose underside is at z = 5,
+    /// mirrored about its YZ plane when `mirrored`; with its points as they are.
+    fn grid_under_a_plate(mirrored: bool) -> (Session, Vec<Vec3>) {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":40,"width":40,"height":2,"corner":[-20,-20,5],"operation":"new","body_name":"Target"})).unwrap();
+        s.execute("form.prototype.create", &json!({"primitive":"face","dimensions":[10,10,1],"segments":[2,2,1],"levels":1})).unwrap();
+        if mirrored {
+            s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        }
+        let points = s.forms_prototype.as_ref().unwrap().control_positions();
+        assert_eq!(points.len(), 9);
+        assert!(points.iter().all(|p| p.z == 0.0 && p.x.abs() <= 5.0 && p.y.abs() <= 5.0), "{points:?}");
+        (s, points)
+    }
+    /// The point of `points` at (x, y, 0).
+    fn at(points: &[Vec3], x: f64, y: f64) -> usize {
+        points.iter().position(|p| p.dist(Vec3::new(x, y, 0.0)) < 1e-9).unwrap()
+    }
+    /// Straight up onto the plate.
+    fn on_the_plate(before: Vec3, after: Vec3) -> bool {
+        after.dist(Vec3::new(before.x, before.y, 5.0)) < 1e-6
+    }
+
+    /// Edits leave a frozen point where it is, so Pull leaves it out as it does the fixed rim:
+    /// the others move, it stays, and it is told as staying. The rest of the reply is that of the
+    /// same pull without it on a Form with nothing frozen, which installs the same Form: it tells
+    /// the installed Form. (A frozen point was measured, landed and told as pulled while the edit
+    /// left it; a pull of all points even placed the whole Form, the frozen point with it.)
+    #[test]
+    fn a_frozen_point_is_not_pulled() {
+        let (mut s, points) = grid_under_a_plate(false);
+        let middle = at(&points, 0.0, 0.0);
+        s.execute("form.prototype.freeze", &json!({"vertices":[middle]})).unwrap();
+        let others: Vec<usize> = (0..9).filter(|&i| i != middle).collect();
+        let (mut plain, _) = grid_under_a_plate(false);
+        let without = pull(&mut plain, json!({"body":"Target","vertices":others,"points":"control"}));
+        let reply = pull(&mut s, json!({"body":"Target","points":"control"}));
+        let after = s.forms_prototype.as_ref().unwrap().control_positions();
+        assert_eq!(after[middle], points[middle]);
+        for &i in &others {
+            assert!(on_the_plate(points[i], after[i]), "{i}: {:?} -> {:?}", points[i], after[i]);
+        }
+        assert_eq!(reply["vertices"], json!(others), "{reply}");
+        assert_eq!((reply["pulled"].as_u64(), reply["skipped"].as_u64()), (Some(8), Some(1)), "{reply}");
+        assert_eq!(reply["skipped_points"], json!([{"vertex":middle,"reason":"frozen"}]), "{reply}");
+        assert_eq!(after, plain.forms_prototype.as_ref().unwrap().control_positions());
+        for key in ["vertices", "points", "pulled", "largest_move", "distance", "clearance"] {
+            assert_eq!(reply[key], without[key], "{key}: {reply} against {without}");
+        }
+    }
+
+    /// A pull of frozen points only has nothing to move: refused, with words that name
+    /// unfreezing, and the Form and its Undo as they were.
+    #[test]
+    fn a_pull_of_frozen_points_only_is_refused() {
+        let (mut s, points) = grid_under_a_plate(false);
+        let ids = [at(&points, 0.0, 0.0), at(&points, 5.0, 0.0)];
+        s.execute("form.prototype.freeze", &json!({"vertices":ids})).unwrap();
+        let before = s.forms_prototype.as_ref().unwrap().inspect();
+        let error = s.execute("form.prototype.pull", &json!({"body":"Target","vertices":ids,"points":"control"})).unwrap_err();
+        assert_eq!(error.to_string(), "the selected Form points are frozen, which Pull does not move; unfreeze them first");
+        assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), before);
+    }
+
+    /// With symmetry a point and its mirror partner freeze together. Neither is pulled, nor
+    /// chosen to lead its pair: both stay and are told as staying; the other pairs and the
+    /// points of the mirror plane go onto the plate.
+    #[test]
+    fn with_symmetry_a_frozen_pair_is_not_pulled() {
+        let (mut s, points) = grid_under_a_plate(true);
+        let (left, right) = (at(&points, -5.0, 0.0), at(&points, 5.0, 0.0));
+        s.execute("form.prototype.freeze", &json!({"vertices":[left]})).unwrap();
+        assert_eq!(s.forms_prototype.as_ref().unwrap().frozen, [left, right].into());
+        let reply = pull(&mut s, json!({"body":"Target","points":"control"}));
+        let after = s.forms_prototype.as_ref().unwrap().control_positions();
+        assert_eq!((after[left], after[right]), (points[left], points[right]));
+        for i in (0..9).filter(|&i| i != left && i != right) {
+            assert!(on_the_plate(points[i], after[i]), "{i}: {:?} -> {:?}", points[i], after[i]);
+        }
+        // One point of each of the two other pairs, and the three of the plane.
+        assert_eq!((reply["pulled"].as_u64(), reply["skipped"].as_u64()), (Some(5), Some(2)), "{reply}");
+        let pulled: Vec<usize> = serde_json::from_value(reply["vertices"].clone()).unwrap();
+        assert!(!pulled.contains(&left) && !pulled.contains(&right), "{reply}");
+        let mut frozen = [left, right];
+        frozen.sort_unstable();
+        let told: Vec<Value> = frozen.iter().map(|v| json!({"vertex":v,"reason":"frozen"})).collect();
+        assert_eq!(reply["skipped_points"], json!(told), "{reply}");
+    }
+
+    /// On a refined Form an edit holds a frozen finer point that a moved coarse point would carry
+    /// along. Pull leaves the frozen one out and moves the coarse one onto the plate; the frozen
+    /// one stays exactly, and the reply tells where the coarse one is in the installed Form. (The
+    /// Form between the points is not measured on a refined Form.)
+    #[test]
+    fn on_a_refined_form_a_frozen_finer_point_stays_and_the_coarse_one_is_pulled() {
+        let (mut s, _) = grid_under_a_plate(false);
+        s.execute("form.prototype.refine", &json!({"faces":[0],"counts":[2,2]})).unwrap();
+        let f = s.forms_prototype.as_ref().unwrap();
+        let h = f.hierarchy.as_ref().unwrap();
+        // A coarse control and the finer one that follows it most.
+        let (coarse, fine, follows) = h
+            .controls
+            .iter()
+            .filter(|(_, level)| **level == 0)
+            .flat_map(|(&c, _)| {
+                let basis = h.basis(c).unwrap();
+                h.controls.iter().filter(|(_, level)| **level == 1).map(move |(&v, _)| (c, v, basis.points[v].x)).collect::<Vec<_>>()
+            })
+            .max_by(|a, b| a.2.total_cmp(&b.2))
+            .unwrap();
+        assert!(follows > 0.1, "{follows}");
+        let (points, cage) = (f.control_positions(), f.cage.points.clone());
+        s.execute("form.prototype.freeze", &json!({"vertices":[fine]})).unwrap();
+        let reply = pull(&mut s, json!({"body":"Target","vertices":[coarse, fine],"points":"control"}));
+        let f = s.forms_prototype.as_ref().unwrap();
+        let after = f.control_positions();
+        assert_eq!((after[fine], f.cage.points[fine]), (points[fine], cage[fine]));
+        assert!(on_the_plate(points[coarse], after[coarse]), "{:?} -> {:?}", points[coarse], after[coarse]);
+        assert_eq!(reply["vertices"], json!([coarse]), "{reply}");
+        let landed = after[coarse];
+        assert_eq!(reply["points"], json!([[landed.x, landed.y, landed.z]]), "{reply}");
+        assert_eq!(reply["skipped_points"], json!([{"vertex":fine,"reason":"frozen"}]), "{reply}");
         assert_eq!(reply["clearance"]["reason"], "form_kind", "{reply}");
     }
 

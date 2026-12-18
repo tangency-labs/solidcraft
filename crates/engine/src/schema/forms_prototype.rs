@@ -263,7 +263,7 @@ pub struct PullSkipped {
 /// it, and its place at the offset is straight off the plane, so the plane lets it go nowhere
 /// (a point the plane lets go part of its way is pulled that far, and `distance` tells how far
 /// from the target the pulled points are). `locked`: a point of a Form Surface's
-/// fixed rim.
+/// fixed rim. `frozen`: a frozen point, which edits leave where it is; unfreeze it to pull it.
 // (the reasons are told here and not at each one: with them there the schema gives every reason
 // as a `const` of its own in a `oneOf`, which the schema tests' `conforms` does not check; a
 // plain `enum` it does)
@@ -282,6 +282,7 @@ pub enum PullSkip {
     AcrossSheet,
     MirrorPlane,
     Locked,
+    Frozen,
 }
 /// How the evaluated Form stands against the target after a Pull.
 #[derive(Clone, Debug, PartialEq, Serialize, JsonSchema)]

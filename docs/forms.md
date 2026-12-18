@@ -178,7 +178,13 @@ refused. Where the sheet folds back, a point between two of its walls stays
 between them: if the offset has no room there, the point stays where it is and
 is reported, and is not put behind the other wall. The points on the fixed rim
 of a Form Surface are not pulled; they are reported as staying, and a pull of
-rim points alone is refused.
+rim points alone is refused. Frozen points, and with symmetry on their partners,
+which are frozen with them, are not pulled either: they are reported with the
+reason `frozen`, and a pull of frozen points alone is refused; unfreeze them to
+pull them. Freezing holds the control point: with surface points pulled, the
+surface through a frozen point still follows its pulled neighbours. On a refined
+Form a frozen finer point that a pulled coarser point would carry along stays
+where it is, as in any edit.
 
 **Between the points.** The panel says whether the evaluated Form keeps the
 offset over the whole part the pull moves (the faces around the moved points and
@@ -226,7 +232,8 @@ reason in `skipped_points` (`out_of_reach`, `occluded`, `no_crossing`,
 `across_sheet` for a place behind another wall of a surface body,
 `mirror_plane` for a point of the mirror plane whose place is straight off the
 plane,
-`locked` for the fixed rim of a Form Surface, or `offset_unreachable` with the
+`locked` for the fixed rim of a Form Surface, `frozen` for a frozen point, or
+`offset_unreachable` with the
 nearest `distance` reached, and without one where the point's way passes through
 the target before it comes to the offset), the `largest_move`,
 the measured signed `distance` of the pulled points from the target (smallest
@@ -315,13 +322,13 @@ Apply is one Undo step.
 
 **Freeze** in the Edit Form panel freezes the selected points; a selected edge
 or face freezes its points. Frozen points are drawn in their own colour and keep
-their place while you shape the rest: drags, numeric moves and Flatten or
-Straighten move only the other selected points, and soft selection holds them
-like the rim of a Form Surface. On a refined Form, a frozen point that a moved
-coarser point would carry along is held where it is. Freezing holds control
-points, not the surface: the surface through a frozen point still follows its
-free neighbours, and an edit that adds faces at a frozen point keeps the point
-but changes the surface there.
+their place while you shape the rest: drags, numeric moves, Flatten or
+Straighten and Pull move only the other selected points, and soft selection
+holds them like the rim of a Form Surface. On a refined Form, a frozen point
+that a moved coarser point would carry along is held where it is. Freezing holds
+control points, not the surface: the surface through a frozen point still
+follows its free neighbours, and an edit that adds faces at a frozen point keeps
+the point but changes the surface there.
 
 A tool that would move or remove a frozen point, such as Delete of its face, a
 Weld that merges it, Make symmetric where it has to move it or a dimension
@@ -336,7 +343,7 @@ them there first. Refine adds a finer level; the frozen points keep their place
 on the coarser level, and the surface does not change.
 
 Moving or scaling the whole Form, by Place or by moving all its points, takes
-frozen points along, and so does a support that Match or a Form Surface follows
+frozen points along (Pull leaves frozen points out, so it never moves them all), and so does a support that Match or a Form Surface follows
 when it changes. With symmetry on, a point and its mirror partner freeze and
 unfreeze together. **Unfreeze** and **Unfreeze all** free them again. Each
 change is one Undo step, and the frozen points are saved with the Form. Freezing

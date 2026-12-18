@@ -1980,6 +1980,11 @@ mod tests {
         let lines = pull_panel::lines(&app, &report);
         let last = &lines.last().unwrap().0;
         assert!(last.contains("1 (") && last.contains("no place at that offset") && !last.contains("not measurable there"), "{lines:?}");
+        // A frozen point says so, and how to pull it.
+        let report = json!({"skipped_points":[{"vertex":3,"reason":"frozen"}]});
+        let lines = pull_panel::lines(&app, &report);
+        let last = &lines.last().unwrap().0;
+        assert!(last.contains("1 (frozen, unfreeze them to pull them)"), "{lines:?}");
     }
     /// Pull has no list of faces to choose from and its command no limit of them, so a body of
     /// more than 4096 faces is a target; the tools that list faces take up to 4096.

@@ -153,6 +153,7 @@ pub(super) fn lines(app: &SolveApp, report: &serde_json::Value) -> Vec<(String, 
                 Some("no_crossing") => tr!(app, "forms.pull.skip_no_crossing"),
                 Some("offset_unreachable" | "across_sheet" | "mirror_plane") => tr!(app, "forms.pull.skip_offset"),
                 Some("locked") => tr!(app, "forms.pull.skip_locked"),
+                Some("frozen") => tr!(app, "forms.pull.skip_frozen"),
                 _ => tr!(app, "forms.pull.skip_other"),
             })
             .collect();
