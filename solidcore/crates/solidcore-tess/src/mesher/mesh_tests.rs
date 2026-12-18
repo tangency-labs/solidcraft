@@ -1949,3 +1949,214 @@ fn thin_planar_crescent_shaped_chord_0012_has_consistent_winding() {
     let bad = bit_sides.values().filter(|&&(fwd, bwd)| fwd != 1 || bwd != 1).count();
     assert_eq!(bad, 0, "chord {chord}: {bad} bit-welded edges lack balanced (1, 1) winding");
 }
+
+/// A thin three-sided corner patch with a pole, as an importer writes one: a rational spline of
+/// degree 2 by 3, u across and v along, its side v = 1 one point, 1.18 mm from the base side v = 0
+/// that is 0.11 mm wide, so at 0.1 mm from the pole the face is 0.01 mm wide. The sides u = 0 and
+/// the base are straight; the side u = 1 is the iso-line only at its ends. A fitted trim does not
+/// follow the iso-line where the face is narrower than the fit: its curve in (u, v) bends away to
+/// u = 0.7 over the last tenth of the side and returns to u = 1 at the pole, as a pcurve fitted
+/// to a curve nearer the pole than the surface's own parametrisation tells apart. `bump` lifts the
+/// middle of the net out of the plane (0: the patch is flat). The side u = 1 is a polyline of 120
+/// segments on the surface, so its curve and the face's boundary agree. One face, an open shell.
+fn bent_pole_patch(bump: f64, bend: f64, skew: f64) -> brep::Brep {
+    const SEGMENTS: usize = 120;
+    let kv = [0.0, 0.0, 0.0, 0.0, 0.1, 0.1, 0.9, 0.9, 1.0, 1.0, 1.0, 1.0];
+    // The net's columns at the knots' averages, so the sides u = 0 and u = 1 are straight and
+    // run evenly along v.
+    let g: Vec<f64> = (0..8).map(|j| (kv[j + 1] + kv[j + 2] + kv[j + 3]) / 3.0).collect();
+    let (base0, base1, pole) = ([0.0, 0.0, 0.0], [0.0, 0.077, 0.083], [1.18, 0.058, 0.0]);
+    let lerp = |p: [f64; 3], q: [f64; 3], t: f64| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t, p[2] + (q[2] - p[2]) * t];
+    let mut hom = vec![vec![[0.0; 4]; 8]; 3];
+    for j in 0..8 {
+        let (p0, p2) = (lerp(base0, pole, g[j]), lerp(base1, pole, g[j]));
+        let mut p1 = lerp(p0, p2, 0.5 + if j > 0 && j < 7 { skew } else { 0.0 });
+        let inner = j > 0 && j < 7;
+        if inner {
+            p1[2] += bump * 4.0 * g[j] * (1.0 - g[j]);
+        }
+        let w = if inner { 0.85 } else { 1.0 };
+        hom[0][j] = [p0[0], p0[1], p0[2], 1.0];
+        hom[1][j] = [p1[0] * w, p1[1] * w, p1[2] * w, w];
+        hom[2][j] = [p2[0], p2[1], p2[2], 1.0];
+    }
+    let ctrl: Vec<[f64; 4]> = (0..8).flat_map(|j| (0..3).map(move |i| (i, j))).map(|(i, j)| hom[i][j]).collect();
+    let ku = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let s = EvalSurface::nurbs([2, 3], [ku.clone(), kv.to_vec()], [3, 8], ctrl);
+    let at = |u: f64, v: f64| {
+        let p = s.derivs(u, v).map(crate::vec::k3).expect("evaluates").0;
+        [p.x, p.y, p.z]
+    };
+    let dip = |v: f64| {
+        let x = 1.0 - v;
+        bend * if x < 0.11 { det::sin(std::f64::consts::FRAC_PI_2 * x / 0.11) } else { det::powi(1.0 - (x - 0.11) / 0.89, 2) }
+    };
+    let (corner0, corner1, tip) = (at(0.0, 0.0), at(1.0, 0.0), at(1.0, 1.0));
+    let right: Vec<([f64; 2], [f64; 3])> = (0..=SEGMENTS)
+        .map(|k| {
+            let v = k as f64 / SEGMENTS as f64;
+            let q = [1.0 - dip(v), v];
+            (q, if k == 0 { corner1 } else if k == SEGMENTS { tip } else { at(q[0], q[1]) })
+        })
+        .collect();
+    let mut right_knots = vec![0.0, 0.0];
+    right_knots.extend((1..SEGMENTS).map(|k| k as f64));
+    right_knots.extend([SEGMENTS as f64, SEGMENTS as f64]);
+    let tol = 0.05;
+    let edge = |curve: brep::Curve, interval: [f64; 2], vertices: [u32; 2], position: u32, forward: bool| brep::Edge {
+        curve,
+        nurbs: None,
+        interval,
+        vertices,
+        tolerance: tol,
+        uses: vec![brep::EdgeUseRef { face: 0, r#loop: 0, position, upper: !forward }],
+    };
+    let edges = vec![
+        edge(brep::Curve::Line { start: corner0, end: corner1 }, [0.0, 1.0], [0, 1], 0, true),
+        edge(brep::Curve::Polyline { points: right.iter().map(|r| r.1).collect() }, [0.0, SEGMENTS as f64], [1, 2], 1, true),
+        edge(brep::Curve::Line { start: corner0, end: tip }, [0.0, 1.0], [0, 2], 2, false),
+    ];
+    let uses = vec![
+        brep::OrientedEdge { edge: 0, forward: true, pcurve: straight([0.0, 1.0], [0.0, 0.0], [1.0, 0.0]) },
+        brep::OrientedEdge { edge: 1, forward: true, pcurve: brep::Curve2::Spline { knots: right_knots, points: right.iter().map(|r| r.0).collect() } },
+        brep::OrientedEdge { edge: 2, forward: false, pcurve: straight([0.0, 1.0], [0.0, 0.0], [0.0, 1.0]) },
+    ];
+    brep::Brep {
+        version: brep::VERSION,
+        tolerance: tol,
+        regions: vec![brep::Region { shells: vec![0], void: false }],
+        shells: vec![brep::Shell::Faces { faces: vec![brep::OrientedFace { face: 0, forward: true }], wires: Vec::new() }],
+        faces: vec![brep::Face {
+            surface: brep::Surface::RationalSpline { u_knots: ku, v_knots: kv.to_vec(), homogeneous: hom },
+            nurbs: None,
+            domain: [[0.0, 1.0], [0.0, 1.0]],
+            loops: vec![brep::Loop::Edges { edges: uses }],
+        }],
+        edges,
+        vertices: vec![corner0, corner1, tip].into_iter().map(|point| brep::Vertex { point, tolerance: tol }).collect(),
+    }
+}
+
+/// How far `p` is from `s` (mm): the nearest point of the patch found from the parameters `q` by
+/// Gauss-Newton steps, kept on the domain.
+fn distance_to_patch(s: &EvalSurface, p: [f64; 3], mut q: [f64; 2]) -> f64 {
+    let at = |q: [f64; 2]| s.derivs(q[0], q[1]).map(crate::vec::k3).expect("evaluates");
+    for _ in 0..60 {
+        let (x, su, sv) = at(q);
+        let r = Vec3::new(p[0] - x.x, p[1] - x.y, p[2] - x.z);
+        let (a, b, c) = (su.dot(su), su.dot(sv), sv.dot(sv));
+        let det = a * c - b * b;
+        if !(det.abs() > 1e-30) {
+            break;
+        }
+        let (ru, rv) = (su.dot(r), sv.dot(r));
+        q = [(q[0] + (c * ru - b * rv) / det).clamp(0.0, 1.0), (q[1] + (a * rv - b * ru) / det).clamp(0.0, 1.0)];
+    }
+    let x = at(q).0;
+    length([p[0] - x.x, p[1] - x.y, p[2] - x.z])
+}
+
+/// The patch of [`bent_pole_patch`] meshed to `chord` as the mesh path does, and what its mesh
+/// must be whatever the chord: every triangle has three distinct corners and an area, none is
+/// folded against its surface's normals, the sides used once are exactly the sides between the
+/// nodes of its three edges (what a neighbour across them is meshed to, so it is closed against
+/// it), and a flat triangle's points stand off the patch by no more than the chord. Returns the
+/// mesh's area and the area its boundary polygon encloses (the patch's own, as the edges' nodes
+/// bound it).
+fn assert_bent_pole_patch_meshes(bump: f64, bend: f64, skew: f64, chord: f64, what: &str) -> (f64, f64) {
+    let b = bent_pole_patch(bump, bend, skew);
+    let (plan, _) = meshed(&b, &MeshSpec::chord(chord), 1.3, None);
+    let (m, refused) = plan.evaluate();
+    assert!(refused.is_empty(), "{what}: {refused:?}");
+    assert_nothing_folds(&m, what);
+    let (w, refused) = plan.welded().expect("welded");
+    assert!(refused.is_empty(), "{what}: {refused:?}");
+    let xyz = |i: u32| {
+        let p = w.positions[i as usize];
+        [p.x, p.y, p.z]
+    };
+    let mut area = 0.0;
+    let mut sides: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    let mut directed: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    for t in &w.triangles {
+        assert!(t[0] != t[1] && t[1] != t[2] && t[2] != t[0], "{what}: triangle {t:?} has two corners on one vertex");
+        let (a, b, c) = (w.positions[t[0] as usize], w.positions[t[1] as usize], w.positions[t[2] as usize]);
+        let twice = length(cross(sub(b, a), sub(c, a)));
+        assert!(twice > 0.0, "{what}: triangle {t:?} has no area");
+        area += 0.5 * twice;
+        for k in 0..3 {
+            let (p, q) = (t[k], t[(k + 1) % 3]);
+            *sides.entry((p.min(q), p.max(q))).or_default() += 1;
+            *directed.entry((p, q)).or_default() += 1;
+        }
+    }
+    // The boundary the neighbours share: the nodes of the three edges, in the order of the loop.
+    let mut loop_nodes: Vec<u32> = Vec::new();
+    let mut edge_sides: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    for (e, forward) in [(0, true), (1, true), (2, false)] {
+        let mut nodes = w.edges[e].clone();
+        if !forward {
+            nodes.reverse();
+        }
+        for p in nodes.windows(2) {
+            *edge_sides.entry((p[0].min(p[1]), p[0].max(p[1]))).or_default() += 1;
+        }
+        loop_nodes.extend(&nodes[..nodes.len() - 1]);
+    }
+    let once: BTreeMap<(u32, u32), u32> = sides.iter().filter(|(_, n)| **n == 1).map(|(s, n)| (*s, *n)).collect();
+    assert!(sides.values().all(|n| *n <= 2), "{what}: a side in more than two triangles");
+    assert!(directed.values().all(|n| *n == 1), "{what}: a side run the same way by two triangles");
+    assert_eq!(once, edge_sides, "{what}: the sides used once are not the sides of its edges' nodes");
+    let mut sum = [0.0; 3];
+    for k in 0..loop_nodes.len() {
+        let c = cross(xyz(loop_nodes[k]), xyz(loop_nodes[(k + 1) % loop_nodes.len()]));
+        sum = [sum[0] + c[0], sum[1] + c[1], sum[2] + c[2]];
+    }
+    let enclosed = 0.5 * length(sum);
+    // Where a flat triangle stands off the patch: the middle of each of its sides and its centre.
+    let [face] = plan.faces.as_slice() else { panic!("{what}: one face") };
+    let s = &plan.surfaces[0];
+    let pos = |i: u32| -> [f64; 3] {
+        match face.fixed.get(i as usize) {
+            Some(p) => [p.x, p.y, p.z],
+            None => {
+                let q = face.uv[i as usize];
+                let p = s.derivs(q[0], q[1]).map(crate::vec::k3).expect("evaluates").0;
+                [p.x, p.y, p.z]
+            }
+        }
+    };
+    let mut worst = 0.0_f64;
+    for t in &face.triangles {
+        let (uv, p) = (t.map(|i| face.uv[i as usize]), t.map(pos));
+        for weights in [[0.5, 0.5, 0.0], [0.0, 0.5, 0.5], [0.5, 0.0, 0.5], [1.0 / 3.0; 3]] {
+            let mix = |x: [[f64; 3]; 3]| [0, 1, 2].map(|d| (0..3).map(|k| weights[k] * x[k][d]).sum::<f64>());
+            let q = [0, 1].map(|d| (0..3).map(|k| weights[k] * uv[k][d]).sum::<f64>());
+            worst = worst.max(distance_to_patch(s, mix(p), q));
+        }
+    }
+    assert!(worst <= chord, "{what}: a triangle stands {worst} mm off the patch, past the chord {chord}");
+    (area, enclosed)
+}
+
+/// tangency-labs/solidcraft#33765: a thin three-sided patch with a pole ([`bent_pole_patch`]),
+/// bent out of its plane, is refused at the chords 0.1 to 0.012 mm, "a pole's cap cannot be fanned
+/// in (u, v)", and meshes at a chord of 0.2 and of 0.01 and finer (down to the 0.003 tried): the
+/// refusal is of the reach of the pole against the width of the face, not of a fine chord alone.
+/// At such a chord the first node of the bent side that lies within the reach of the pole has two
+/// copies in (u, v) a step apart along v = const (its own u and the one of the node before it),
+/// which are one point in 3D. The fan's triangle on that step has no area in 3D (the planner
+/// leaves it out) but turned against the cap's polygon in (u, v), so the cap was refused though
+/// every triangle of the fan that has an area covers it once. Flat, the mesh's area is what its
+/// boundary polygon encloses; bent, every point of its triangles stands within the chord of the
+/// patch; either way every triangle has an area and is not folded, and the mesh is closed
+/// against the neighbours across its three edges.
+#[test]
+fn a_thin_patch_with_a_pole_and_a_bent_trim_meshes_at_a_fine_chord() {
+    for chord in [0.2, 0.06, 0.02, 0.012, 0.005] {
+        let what = format!("flat, chord {chord}");
+        let (area, enclosed) = assert_bent_pole_patch_meshes(0.0, 0.3, 0.0, chord, &what);
+        assert!((area - enclosed).abs() <= 1e-9 * enclosed, "{what}: the mesh's area {area}, its boundary polygon's {enclosed}");
+        assert_bent_pole_patch_meshes(0.03, 0.3, 0.0, chord, &format!("bent, chord {chord}"));
+    }
+}

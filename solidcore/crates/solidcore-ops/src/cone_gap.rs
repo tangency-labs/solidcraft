@@ -2,7 +2,10 @@
 
 use solidcore::geom::vector3d::Vec3;
 use solidcore::surface::cone_gap as k;
-use solidcore_record::brep::{Curve, Curve2};
+use solidcore_record::brep::{Curve, Curve2, Surface};
+
+use crate::error::{Error, Result};
+use crate::session::run_on;
 
 fn vec(p: [f64; 3]) -> Vec3 {
     Vec3::new(p[0], p[1], p[2])
@@ -121,17 +124,26 @@ pub fn same_natural_side(su: [f64; 3], sv: [f64; 3], tu: [f64; 3], tv: [f64; 3])
     k::same_natural_side(vec(su), vec(sv), vec(tu), vec(tv))
 }
 
-/// One sample of a curve on a surface: its surface parameters, the surface's partial derivatives
-/// there and the curve's derivative.
-pub type PcurveSample = ([f64; 2], [f64; 3], [f64; 3], [f64; 3]);
-
-/// A C1 cubic pcurve over `[t0, t1]` through samples at equal steps of the curve's parameter:
-/// each `(uv, su, sv, dp)` ([`k::hermite_pcurve`]).
-#[must_use]
-pub fn hermite_pcurve(samples: &[PcurveSample], t0: f64, t1: f64) -> Option<Curve2> {
-    let samples: Vec<([f64; 2], Vec3, Vec3, Vec3)> = samples
-        .iter()
-        .map(|(uv, su, sv, dp)| (*uv, vec(*su), vec(*sv), vec(*dp)))
-        .collect();
-    k::hermite_pcurve(&samples, t0, t1).map(|(knots, points)| Curve2::Spline { knots, points })
+/// A pcurve of `curve` (a spline or line record, over `interval` of its parameter) on `surface` (a
+/// spline record, over `domain`, in its own parameters) whose every point is proved within
+/// `tol` of the curve's point at the same parameter
+/// ([`solidcore::query::proved_pcurve::proved_pcurve`]): a degree-1 spline from the interval's
+/// start to its end. `None` where that is not proved, for a surface that is no spline, or for
+/// a curve that is neither a spline nor a line.
+///
+/// # Errors
+/// [`Error::Record`] for a record the kernel cannot take; the kernel's errors.
+pub fn proved_pcurve(
+    surface: &Surface,
+    domain: [[f64; 2]; 2],
+    curve: &Curve,
+    interval: [f64; 2],
+    tol: f64,
+) -> Result<Option<Curve2>> {
+    let s = solidcore_convert::surface(surface).map_err(|e| Error::Record(e.to_string()))?;
+    let c = solidcore_convert::curve(curve).map_err(|e| Error::Record(e.to_string()))?;
+    let made = run_on("proved_pcurve", &[], |k| {
+        solidcore::query::proved_pcurve::proved_pcurve(k, &s, domain, &c, interval, tol)
+    })?;
+    Ok(made.map(|(knots, points)| Curve2::Spline { knots, points }))
 }
