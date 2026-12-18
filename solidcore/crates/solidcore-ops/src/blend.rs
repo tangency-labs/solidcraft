@@ -3706,7 +3706,8 @@ fn blend_impl_in(
     let blended = match blended {
         // (not upstream, tangency-labs/solidcore#3466) a convex blend refused because its
         // contact line on a flat face runs off it into a wall standing on that face, or because
-        // the face narrows to a point where the wall's foot touches the edge: the blend on the
+        // the face narrows to a point where the wall's foot touches the edge, or (T-7242) as
+        // having no room on that face where a wall leans over it: the blend on the
         // part without the wall's solid, the part's material within the wall carried on
         // through the face given back ([`round_into_wall::blend_into_walls`])
         Err(refused)
@@ -3718,6 +3719,7 @@ fn blend_impl_in(
                 && matches!(
                     refused,
                     Error::FaceClosesToPoint { .. }
+                        | Error::NoRoom
                         | Error::TooLarge {
                             why: Some(RoomReason::RunsIntoMaterial),
                             ..
@@ -3725,7 +3727,16 @@ fn blend_impl_in(
                 ) =>
         {
             let note = crate::session::note();
-            match round_into_wall::blend_into_walls(body, order, kind, edges, &each, options) {
+            let leaning_only = matches!(refused, Error::NoRoom);
+            match round_into_wall::blend_into_walls(
+                body,
+                order,
+                kind,
+                edges,
+                &each,
+                options,
+                leaning_only,
+            ) {
                 Ok(Some(made)) => {
                     return Ok(Blended {
                         dropped: vec![false; edges.len()],

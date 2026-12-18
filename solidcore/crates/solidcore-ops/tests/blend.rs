@@ -29057,6 +29057,98 @@ mod round_into_wall {
         let expect = taken_by_ellipse(round_section(1.0));
         assert!(rel(got, expect) < 1e-7, "took {got}, expected {expect}");
     }
+
+    /// A block x -30..60, y 0..30, z 0..20 with an overhang on its side y = 0 over x -30..40:
+    /// the material y -5..0, z up to 20, above the plane P: z = x t - y (leaning out at 45
+    /// degrees, its foot on the side the line z = x t through the origin), ending in the plane
+    /// x = 40. For x in 0..40 the side y = 0 shows a wedge between the bottom edge and P's foot,
+    /// rising at the slope `t`; for x < 0 the overhang reaches the bottom itself (P meets it
+    /// along y = x t), so the bottom's edge with the side and its edge with P meet at the origin
+    /// at an angle of `atan(t)`. T-7242's shape: the side's wedge narrows to a point there, and
+    /// the overhang's walls on the side (P at a slope, its end square) are an open run of feet.
+    fn block_with_an_overhang(t: f64) -> Body {
+        let block = make_box([-30.0, 0.0, 0.0], [90.0, 30.0, 20.0]).unwrap();
+        let shelf = make_box([-30.0, -5.0, 0.0], [70.0, 5.0, 20.0]).unwrap();
+        // the half-space below P: a big box whose top face is P (through the origin), turned so
+        // its x runs along P's foot (1, 0, t) and its z along P's normal (-t, 1, 1)
+        let big = make_box([-200.0, -200.0, -400.0], [400.0, 400.0, 400.0]).unwrap();
+        let unit = |v: [f64; 3]| {
+            let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
+            [v[0] / l, v[1] / l, v[2] / l]
+        };
+        let e1 = unit([1.0, 0.0, t]);
+        let e3 = unit([-t, 1.0, 1.0]);
+        let e2 = [
+            e3[1] * e1[2] - e3[2] * e1[1],
+            e3[2] * e1[0] - e3[0] * e1[2],
+            e3[0] * e1[1] - e3[1] * e1[0],
+        ];
+        big.transform(&[
+            [e1[0], e1[1], e1[2], 0.0],
+            [e2[0], e2[1], e2[2], 0.0],
+            [e3[0], e3[1], e3[2], 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let overhang = boolean(shelf, big, BooleanOp::Subtract).unwrap().unwrap();
+        boolean(block, overhang, BooleanOp::Union).unwrap().unwrap()
+    }
+
+    /// A blend that cannot fit for want of room, with no wall leaning over its faces, keeps its
+    /// refusal (T-7242's route takes no-room refusals only beside a leaning wall): an equal
+    /// chamfer of 20 on an edge of a 10 mm cube is refused as too large, its overflow keeping
+    /// nothing, and the cube is left as it was.
+    #[test]
+    fn a_chamfer_larger_than_a_plain_cube_is_still_refused() {
+        all_fixes();
+        let b = make_box([0.0; 3], [10.0, 10.0, 10.0]).unwrap();
+        let e = edge_at(&b, [5.0, 0.0, 0.0]);
+        let refused = blend(&b, Blend::Chamfer, &[e], &[20.0], &[], Corners::Filled);
+        assert!(
+            matches!(
+                refused,
+                Err(Error::TooLarge {
+                    why: Some(solidcore_ops::RoomReason::OverflowKeepsNothing),
+                    ..
+                })
+            ),
+            "{refused:?}"
+        );
+        assert!(rel(volume(&b), 1000.0) < 1e-12);
+    }
+
+    /// T-7242 (tangency-labs/solidcore#3466): the 1 mm chamfer of the bottom's edge with the
+    /// side, beside the side's wedge under the overhang, runs into the overhang and is cut off by
+    /// its walls carried on down through the side (P along its slope, the end square), as a
+    /// boss's square walls are. Main refused it (no room on the side). Built, valid, one solid,
+    /// and what it takes off exact. Under the overhang, x in 0..40, the chamfer's triangle (legs
+    /// 1 on the bottom and the side) below P: `(x t)^2 / 2` while `x t <= 1` (P is parallel to
+    /// the chamfer's face, so the triangle of legs `x t`) and the whole `1 / 2` past it. Past the
+    /// overhang, x in 40..60, the whole chamfer, `20 / 2`. Nothing where x < 0, which lies above
+    /// P. So `t^2 40^3 / 6 + 10` for t = 0.005 (0.3 degrees, T-7242's angle), and
+    /// `1 / (6 t) + (40 - 1 / t) / 2 + 10` for t = 0.05. A polyhedron: exact to rounding.
+    #[test]
+    fn a_chamfer_beside_a_wedge_under_an_overhang_stops_on_the_overhangs_plane() {
+        all_fixes();
+        for (t, expect) in [
+            (0.005_f64, 0.005_f64 * 0.005 * 40.0_f64.powi(3) / 6.0 + 10.0),
+            (0.05, 1.0 / (6.0 * 0.05) + (40.0 - 1.0 / 0.05) / 2.0 + 10.0),
+        ] {
+            let b = block_with_an_overhang(t);
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "t {t}");
+            let before = volume(&b);
+            let edge = edge_at(&b, [30.0, 0.0, 0.0]);
+            blend(&b, Blend::Chamfer, &[edge], &[1.0], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("t {t}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "t {t}");
+            assert_eq!(b.solid_count().unwrap(), 1, "t {t}");
+            let got = before - volume(&b);
+            assert!(
+                rel(got, expect) < 1e-9,
+                "t {t}: took {got}, the chamfer cut off by the overhang's plane {expect}"
+            );
+        }
+    }
 }
 
 /// A round too large for its face is refused naming the size a fillet's reduce-to-fit then
