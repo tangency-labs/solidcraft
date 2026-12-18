@@ -953,13 +953,42 @@ pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     best?.1
 }
 
-/// Face `face` of a body as a cylinder: the axis and radius of its own surface, and its extent
-/// along the axis and side read from `mesh` (the body's tessellation, whose faces are the
-/// body's). `None` when the face is not part of a cylinder, or has no triangles.
-pub fn cylinder_face(b: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace> {
-    let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::face_surface(b, face)? else { return None };
-    let c = cylinder_extent(mesh, u32::try_from(face).ok()?, axis, origin, radius);
-    (c.start.is_finite() && c.end.is_finite()).then_some(c)
+/// Face `face` of a body as a cylinder, from its exact faces and edges: the axis and radius of
+/// its own surface, its extent along that axis from its trimmed boundary
+/// ([`boundary_extent`]), and its side from its surface and the way the face faces. The extent
+/// is the one the boundary query reached even where a spline or traced edge used up its halving
+/// budget before `tol` (that extent lies within the boundary's). `None` when the face is not a
+/// cylinder, the body is a mesh, or its boundary cannot be read.
+pub fn cylinder_face(b: &Body, _mesh: &Mesh, face: usize) -> Option<CylinderFace> {
+    if b.is_mesh() {
+        return None;
+    }
+    let held = b.held_query();
+    let faces = if held.is_some() { Faces::of(b, 0.0) } else { Faces::new(b, b.record(), 0.0) };
+    let Some(&Surf::Cylinder { o, a, r, convex }) = faces.surf(face) else { return None };
+    let axis = a.unit()?;
+    // As `cylinder_end_at` reads ends: well inside its pick tolerance.
+    let tol = (b.size() * 1e-6).max(1e-6);
+    let [start, end] = boundary_extent(&faces, held.as_ref(), &OnceCell::new(), face, tol)?.range;
+    (start.is_finite() && end.is_finite() && start < end).then_some(CylinderFace { axis_point: o, axis, radius: r, start, end, internal: !convex })
+}
+
+/// The extent along its surface frame's axis, from the frame's origin, of cylinder face `face`'s
+/// trimmed boundary, to `tol` ([`Queries::query_cylinder_axial_extent`]): asked of the kernel
+/// that holds the body (`held`, the body's held queries) for faces read from it, else of
+/// solidcore on the record `faces` reads (made once into `record_query`).
+fn boundary_extent<'a>(
+    faces: &Faces<'a>,
+    held: Option<&crate::held_query::HeldQuery<'_>>,
+    record_query: &OnceCell<crate::backend::QueryForm<'a>>,
+    face: usize,
+    tol: f64,
+) -> Option<solidcraft_kernel_api::query::AxialExtent> {
+    let solidcore = crate::backend::Solidcore;
+    match &faces.shape {
+        Shape::Record(record) => solidcore.query_cylinder_axial_extent(record_query.get_or_init(|| solidcore.query(record)), face, tol),
+        Shape::Held(_) => held?.cylinder_axial_extent(face, tol),
+    }
 }
 
 /// A cylindrical face's extent and side from its exact B-rep, without tessellation.
@@ -1075,7 +1104,6 @@ pub fn cylinder_end_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     let extent_tol = tol * 1e-3;
     let held = b.held_query();
     let faces = if held.is_some() { Faces::of(b, 0.0) } else { Faces::new(b, b.record(), 0.0) };
-    let solidcore = crate::backend::Solidcore;
     let record_query = OnceCell::new();
     let mut best: Option<(f64, CylinderFace)> = None;
     for face in 0..faces.face_count() {
@@ -1087,10 +1115,7 @@ pub fn cylinder_end_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
         if !radial.is_finite() || radial > tol {
             continue;
         }
-        let extent = match &faces.shape {
-            Shape::Record(record) => solidcore.query_cylinder_axial_extent(record_query.get_or_init(|| solidcore.query(record)), face, extent_tol),
-            Shape::Held(_) => held.as_ref().and_then(|query| query.cylinder_axial_extent(face, extent_tol)),
-        };
+        let extent = boundary_extent(&faces, held.as_ref(), &record_query, face, extent_tol);
         let Some(extent) = extent.filter(|e| e.within_tolerance) else { continue };
         let [lo, hi] = extent.range;
         if !(lo.is_finite() && hi.is_finite() && lo < hi) {
