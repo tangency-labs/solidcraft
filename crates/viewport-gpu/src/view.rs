@@ -2731,7 +2731,6 @@ const MAX_CHUNK_BODIES: usize = 128;
 /// A block's see-through triangles as the global glass stream took them ([`Batches::glass_from`]).
 #[derive(Clone)]
 struct GlassSource {
-    key: u64,
     vertices: Arc<Vec<u8>>,
     glass: Arc<Vec<std::ops::Range<u32>>>,
 }
@@ -3106,16 +3105,13 @@ impl Batches {
                 sc.blocks
                     .iter()
                     .filter(|b| !b.bytes.glass.is_empty())
-                    .map(|b| GlassSource { key: b.key, vertices: b.bytes.vertices.clone(), glass: b.bytes.glass.clone() })
+                    .map(|b| GlassSource { vertices: b.bytes.vertices.clone(), glass: b.bytes.glass.clone() })
                     .collect()
             };
             let same_glass = sc.glass.is_empty()
                 && self.glass_from.as_ref().is_some_and(|was| {
                     was.len() == from.len()
-                        && was
-                            .iter()
-                            .zip(&from)
-                            .all(|(a, b)| a.key == b.key && Arc::ptr_eq(&a.vertices, &b.vertices) && Arc::ptr_eq(&a.glass, &b.glass))
+                        && was.iter().zip(&from).all(|(a, b)| Arc::ptr_eq(&a.vertices, &b.vertices) && Arc::ptr_eq(&a.glass, &b.glass))
                 });
             if !same_glass {
                 self.glass_cpu.clear();

@@ -3976,7 +3976,19 @@ fn patch_blocks(app: &mut SolveApp, published: &mut PublishedBlocks, key: u64) -
             }
         }
         let rebuilt_key = block_key(draws, shaded, edges, hidden_edges, markers);
-        let rebuilt = build_block(draws, shaded, &|d, out| d.build(out, shaded, edges, hidden_edges, markers));
+        let mut rebuilt = build_block(draws, shaded, &|d, out| d.build(out, shaded, edges, hidden_edges, markers));
+        // An edge-only change leaves the see-through triangles as they were: keep the old buffers,
+        // so a renderer without order-independent transparency finds its glass stream unchanged
+        // instead of copying, uploading and sorting all of it for every slice.
+        if let Some(was) = sc.blocks.get(index).map(|b| &b.bytes)
+            && !rebuilt.bytes.glass.is_empty()
+            && *was.glass == *rebuilt.bytes.glass
+            && *was.vertices == *rebuilt.bytes.vertices
+        {
+            let mut bytes = (*rebuilt.bytes).clone();
+            (bytes.vertices, bytes.glass) = (was.vertices.clone(), was.glass.clone());
+            rebuilt.bytes = std::sync::Arc::new(bytes);
+        }
         let old = sc.blocks.get(index).map(|b| b.key);
         if let Some(block) = sc.blocks.get_mut(index) {
             *block = crate::gpu::SceneBlock { key: rebuilt_key, bytes: rebuilt.bytes.clone() };
@@ -23435,6 +23447,46 @@ mod tests {
         assert_eq!(app.viewport.scenes_built, 1, "the scene was never built again");
         let patched = app.viewport.last_scene.lock().unwrap().clone().unwrap();
         assert_built_blocks(&app, &patched);
+    }
+
+    /// Without order-independent transparency the see-through triangles of every block are one
+    /// sorted stream, which the renderer rebuilds when a block's glass buffers change. A camera
+    /// move that only changes edges, rebuilt a few blocks a frame, keeps each block's glass buffers
+    /// (the same `Arc`s) from one frame to the next, so that stream is kept, not sorted again for
+    /// every slice.
+    #[test]
+    fn an_edge_only_patch_keeps_the_glass_buffers_of_see_through_blocks() {
+        let mut s = solidcraft_engine_app::session();
+        for i in 0..200 {
+            let r = 5.0 + 0.01 * i as f64;
+            s.execute("solid.cylinder", &json!({"radius": r, "height": 10, "base": [30.0 * i as f64, 0.0, 0.0], "operation": "new"})).unwrap();
+        }
+        let mut app = SolveApp::new(s, crate::Services::default());
+        app.set_origin_shown(false);
+        app.viewport.gpu =
+            Some(GpuTarget { format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false });
+        let names: Vec<String> = app.session.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        app.run("appearance.assign", json!({"bodies": names, "color": "#3366cc", "opacity": 0.4})).unwrap();
+        let after = every_edge_step_changed(&mut app);
+        let blocks = |app: &SolveApp| {
+            let scene = app.viewport.last_scene.lock().unwrap().clone().unwrap();
+            scene.blocks.iter().map(|b| (b.key, b.bytes.vertices.clone(), b.bytes.glass.clone())).collect::<Vec<_>>()
+        };
+        let before = blocks(&app);
+        assert!(before.len() >= 3 && before.iter().all(|(_, _, glass)| !glass.is_empty()), "every block holds see-through triangles");
+        app.viewport.patch_budget_ms = Some(0.0);
+        let mut frames = 0;
+        while app.viewport.key != after && frames <= before.len() {
+            assert!(patch_edge_steps(&mut app, after), "patched, not built");
+            frames += 1;
+            // After each slice, the blocks done and those not yet share their glass buffers with the first scene's.
+            for ((_, v0, g0), (_, v1, g1)) in before.iter().zip(blocks(&app)) {
+                assert!(std::sync::Arc::ptr_eq(v0, &v1) && std::sync::Arc::ptr_eq(g0, &g1), "frame {frames}: a glass buffer was copied");
+            }
+        }
+        assert_eq!(app.viewport.key, after);
+        let done = blocks(&app);
+        assert!(before.iter().zip(&done).any(|(a, b)| a.0 != b.0), "the blocks were rebuilt under new keys");
     }
 
     /// A model edit while a camera move's blocks are being rebuilt drops the blocks left: the scene
