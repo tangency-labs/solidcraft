@@ -366,8 +366,13 @@ pub fn place_helix(ask: &HelixAsk) -> Result<HelixPlacement, HelixRefusal> {
             let t = turns_ending_at(face_height / ask.pitch, part, true);
             let h = t * ask.pitch;
             // The fewest turns (the part of a turn to the end angle, or one turn) may still
-            // rise past the face.
-            if h > face_height + size * 1e-9 {
+            // rise past the face. What is let past is only what is not a real overrun: a
+            // billionth of the height (turns that close to whole are whole), and the rounding of
+            // the extent. Each end of it is a difference of coordinates dotted with the axis, off
+            // by at most about 5 EPSILON of the coordinates' size, 10 for the two ends; 16 is
+            // above that.
+            let reach = dot(surface.origin, surface.origin).sqrt() + lo.abs().max(hi.abs()) + size;
+            if h > face_height * (1.0 + WHOLE_TURN) + 16.0 * f64::EPSILON * reach {
                 return Err(HelixRefusal::PitchPastFace);
             }
             (t, h)
@@ -534,6 +539,33 @@ mod tests {
         ask.end = HelixEnd::Angle(180.0);
         let h = place_helix(&ask).unwrap();
         assert!(near(h.turns, 0.5) && near(h.height, 20.0));
+    }
+
+    #[test]
+    fn a_wide_or_steep_helix_does_not_run_past_the_face_either() {
+        // How far past the face a pitch may reach does not grow with the radius or the pitch:
+        // 30.5 mm of rise on a 30 mm face is refused on a cylinder 1e9 mm wide, and for a
+        // billionth of a turn at a pitch of 3.05e10 mm.
+        let mut ask = cylinder();
+        ask.input = HelixInput::Pitch;
+        ask.surface.radius_at_origin = 1.0e9;
+        ask.pitch = 30.5;
+        assert_eq!(place_helix(&ask), Err(HelixRefusal::PitchPastFace));
+        ask.surface.radius_at_origin = 10.0;
+        ask.pitch = 3.05e10;
+        ask.end = HelixEnd::Angle(360.0e-9 * 1.001);
+        assert_eq!(place_helix(&ask), Err(HelixRefusal::PitchPastFace));
+        // A pitch of the face's own height makes its one turn, wherever the face is and however
+        // wide: the extent's rounding does not refuse it.
+        for (radius, low) in [(10.0, 0.0), (1.0e6, 0.1), (10.0, 1.0e6 + 0.1)] {
+            let mut ask = cylinder();
+            ask.input = HelixInput::Pitch;
+            ask.surface.radius_at_origin = radius;
+            ask.extent = [low, low + 30.0];
+            ask.pitch = 30.0;
+            let h = place_helix(&ask).unwrap();
+            assert!(near(h.turns, 1.0) && near(h.height, 30.0), "{radius} {low}");
+        }
     }
 
     #[test]

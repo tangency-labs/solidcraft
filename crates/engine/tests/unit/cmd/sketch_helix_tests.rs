@@ -121,7 +121,13 @@ fn the_direction_turns_the_helix_the_other_way() {
     // images in y.
     let (a, b) = (helix_points(&s, &cw, 100)[3], helix_points(&s, &ccw, 100)[3]);
     assert!((a.x - b.x).abs() < 1e-6 && (a.y + b.y).abs() < 1e-6 && (a.z - b.z).abs() < 1e-6, "{a:?} {b:?}");
-    assert!(a.y.abs() > 0.5, "{a:?}");
+    // Clockwise is right-handed: climbing +z from (10, 0, z0) it goes to +y first (anticlockwise
+    // seen from above), and counter-clockwise to -y. Where the axis's sense makes the helix run
+    // down, a right-handed one goes to -y first. 3 steps of 100 over 2 turns are 21.6 deg round.
+    let climb = (a.z - point(&cw["start"]).z).signum();
+    let y = 10.0 * 21.6_f64.to_radians().det_sin_cos().0;
+    assert!((a.y * climb - y).abs() < 1e-2, "clockwise is right-handed: {a:?}, climb {climb}");
+    assert!((b.y * climb + y).abs() < 1e-2, "counter-clockwise is left-handed: {b:?}, climb {climb}");
 }
 
 #[test]
@@ -180,4 +186,60 @@ fn a_plane_along_a_helix_of_many_turns_is_placed_halfway_along_it() {
     assert!((p.origin - Vec3::new(10.0, 0.0, 20.0)).len() < 1e-3, "{p:?}");
     let rise = 4.0 / (2.0 * std::f64::consts::PI * 10.0).det_hypot(4.0);
     assert!(n.x.abs() < 1e-3 && (n.z.abs() - rise).abs() < 1e-3, "{p:?}");
+}
+
+/// The same at other points of 10 turns, its ends included, and on 124 turns, the most the command
+/// takes (one point: the length's proof takes seconds there). The helix climbs evenly, so a
+/// fraction `t` of its length is `t` of its turns and of its rise; clockwise looking along its
+/// climb is right-handed about it.
+#[test]
+fn a_plane_anywhere_along_a_long_helix_stands_square_to_it() {
+    let tau = 2.0 * std::f64::consts::PI;
+    for (turns, ts) in [(10.0, &[0.0, 0.13, 0.5, 0.77, 1.0][..]), (124.0, &[0.13])] {
+        let mut s = crate::session();
+        bar(&mut s);
+        let r = run(&mut s, "sketch.helix", json!({"face": [10, 0, 20], "turns": turns}));
+        let (from, to) = (point(&r["start"]), point(&r["end"]));
+        let up = (to.z - from.z).signum();
+        let wire = r["wires"][0].as_str().unwrap().to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        for (k, &t) in ts.iter().enumerate() {
+            let name = format!("At{k}");
+            run(&mut s, "construct.plane.along_path", json!({"path": {"sketch": "Path", "curve": wire}, "t": t, "name": name}));
+            let p = crate::view::construction_planes(&s).into_iter().find(|p| p.1 == name).map(|p| p.2).unwrap();
+            let (sin, cos) = (tau * turns * t).det_sin_cos();
+            let at = Vec3::new(10.0 * cos, 10.0 * sin * up, from.z + 40.0 * t * up);
+            assert!((p.origin - at).len() < 1e-3, "{turns} turns, t {t}: {p:?}, not {at:?}");
+            let along = Vec3::new(-10.0 * sin, 10.0 * cos * up, 40.0 * up / (tau * turns));
+            let square = p.normal().dot(along).abs() / along.len();
+            assert!((square - 1.0).abs() < 1e-6, "{turns} turns, t {t}: {p:?}");
+        }
+    }
+}
+
+/// The helix follows its face: the bar made wider and taller winds the same 4 turns on the new
+/// face, radius 12 and 60 mm high.
+#[test]
+fn a_helix_follows_its_face_when_the_body_changes() {
+    let mut s = crate::session();
+    bar(&mut s);
+    let r = run(&mut s, "sketch.helix", json!({"face": [10, 0, 20], "turns": 4}));
+    let sketch = s.active_sketch;
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "timeline.edit", json!({"feature": "Bar", "set": {"radius": "12", "height": "60"}}));
+    s.active_sketch = sketch;
+    let pts = helix_points(&s, &r, 400);
+    let tol = 60.0 * 1e-6;
+    for (k, p) in pts.iter().enumerate() {
+        assert!((p.x.det_hypot(p.y) - 12.0).abs() < tol, "{k}: {p:?}");
+    }
+    let (a, b) = (pts[0], pts[400]);
+    let (lo, hi) = if a.z < b.z { (a, b) } else { (b, a) };
+    assert!(lo.dist(Vec3::new(12.0, 0.0, 0.0)) < 1e-6 && hi.dist(Vec3::new(12.0, 0.0, 60.0)) < 1e-6, "{lo:?} {hi:?}");
+    // Each turn brings it back to the x axis, a quarter of the height further on.
+    let up = (b.z - a.z).signum();
+    for turn in 1..4 {
+        let want = Vec3::new(12.0, 0.0, a.z + 15.0 * f64::from(turn) * up);
+        assert!(pts.iter().any(|p| p.dist(want) < 0.5), "turn {turn}");
+    }
 }
