@@ -138,7 +138,7 @@ crates/doc/src/eval.rs:off_its_face dot=1
 crates/doc/src/eval.rs:offset_sheet dot=1,normalized=1
 crates/doc/src/eval.rs:on_edge_without_cap cross=1,dot=1
 crates/doc/src/eval.rs:parallel_tapped_wall dot=4
-crates/doc/src/eval.rs:path_points cross=1,normalized=1
+crates/doc/src/eval.rs:path_points_picked cross=1,normalized=1
 crates/doc/src/eval.rs:path_station normalized=1
 crates/doc/src/eval.rs:pick_lies_on_a_round_axis dot=1,normalized=1
 crates/doc/src/eval.rs:ray_face raycast=1
