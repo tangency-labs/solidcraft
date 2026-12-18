@@ -28,7 +28,7 @@
 //! |------|----------|
 //! | [`tangent_rollover_supports`] | none (solidcore-native) |
 //! | `cylinder_rollover_supports`, `cylinder_section`, `CylinderSection`, `prismatic_profile`, `Profile`, `offset_meet`, `full_span_line` (private) | none (solidcore-native) |
-//! | `supports_past_unmet_strip`, `offset_lines_meet`, `nearest_far_edge`, `FarEdgeSection`, `FarEdge` (private) | none (solidcore-native) |
+//! | `supports_past_unmet_strip`, `offset_lines_meet`, `nearest_far_edge`, `FarEdgeSection`, `FarEdge`, `band_within_plane_face`, `RolledBand` (private) | none (solidcore-native) |
 //! | [`rolled_edge_point`] | none (solidcore-native) |
 //! | `section_seeds`, `SectionSeed` (crate) | none (solidcore-native) |
 //! | `planar_section`, `PlanarSection` (crate) | none (solidcore-native) |
@@ -1019,10 +1019,14 @@ fn offset_lines_meet(q0: Profile, q1: Profile) -> Option<((f64, f64), f64)> {
 /// parallel to the edge whose offset by the ball (signed by the normals across the edge) does not
 /// fold, the other face is a plane, and the ball between those two planes' offsets (where the
 /// offset lines meet, as [`planar_section`] solves it) touches the face beyond past the far edge
-/// by more than the body's tolerance and the other face on its side of the filleted edge. The
-/// face rolled off then lies wholly inside the round's band, as for a contact past the far edge
-/// ([`cylinder_rollover_supports`]). Faces beyond or other faces that are cylinders are left as
-/// before (`None` on that side).
+/// by more than the body's tolerance and the other face on its side of the filleted edge, and
+/// the band between the far edge and that contact, all along the filleted edge, is proved
+/// within the face beyond as trimmed ([`band_within_plane_face`]: a lone round's rollover
+/// decided here is not proved again after the trace). The face rolled off then lies wholly
+/// inside the round's band, as for a contact past the far edge ([`cylinder_rollover_supports`]).
+/// Faces beyond or other faces that are cylinders, and a contact not proved on the face beyond
+/// (past its own far edge: the ball would need a further face, which this closed form does not
+/// follow), are left as before (`None` on that side).
 ///
 /// # Errors
 ///
@@ -1110,6 +1114,18 @@ fn supports_past_unmet_strip(
         if past.is_nan() || past <= tol + drift {
             continue;
         }
+        // and within the face beyond as trimmed, all along the edge: a lone round's rollover
+        // decided here is not proved again after the trace (`RolloverProof::ClosedForm`)
+        let band = RolledBand {
+            far_edge: e,
+            far_point: t,
+            into: (bx, by),
+            reach: past,
+            margin: tol + drift,
+        };
+        if !band_within_plane_face(k, target, section, beyond, &band)? {
+            continue;
+        }
         // and its contact on the other face lies on that face's side of the filleted edge
         let Some(other_contact) = other_profile.contact(other_offset, centre) else {
             continue;
@@ -1131,6 +1147,82 @@ fn supports_past_unmet_strip(
         }
     }
     Ok(out)
+}
+
+/// The band a rolled rail sweeps on a plane face beyond a smooth far edge, in the section
+/// ([`band_within_plane_face`]).
+struct RolledBand {
+    /// The far edge the ball rolls over, which spans the filleted edge.
+    far_edge: EdgeId,
+    /// The far edge's point in the section.
+    far_point: (f64, f64),
+    /// The face beyond's direction away from the far edge, into the face, in the section (its
+    /// binormal there, a unit vector square to the edge).
+    into: (f64, f64),
+    /// How far into the face the ball's contact lies.
+    reach: f64,
+    /// The margin a boundary must clear the contact by (the body's tolerance and the section's
+    /// drift, [`FarEdgeSection::drift`]).
+    margin: f64,
+}
+
+/// Whether the band of the plane `face` between its edge `band.far_edge` and the ball's
+/// contact `band.reach` into the face, over the filleted edge's whole span along `d`, lies in the
+/// face as trimmed. In the plane's coordinates (`a` along the edge, `s` from the far edge into
+/// the face) the band is the rectangle `[lo, hi] x [0, reach]`; it touches the face along the
+/// far edge, which spans `[lo, hi]` with the face on its `s > 0` side, and is connected, so it
+/// lies in the face where no other boundary edge of the face (outer or inner loop) enters it.
+/// Each other edge must be a line, and is clear of the rectangle where both its ends lie past
+/// one of the rectangle's sides (a segment lies on the side of a line its ends lie on): at or
+/// past `lo` or `hi` within `tol`, past the contact by `band.margin`, or behind the far edge by
+/// `tol`. Any other edge (not a line, or crossing the band) gives `false`: the contact is not
+/// proved on the face, and no rollover is proposed.
+///
+/// # Errors
+///
+/// Those of the topology queries, the curves' recogniser and the evaluations.
+fn band_within_plane_face(
+    k: &Kernel,
+    target: &Brep,
+    section: &FarEdgeSection,
+    face: FaceId,
+    band: &RolledBand,
+) -> Result<bool> {
+    let FarEdgeSection {
+        d, ends, m, tol, ..
+    } = *section;
+    let [a, b] = ends.map(|p| (p - m).dot(d));
+    let (lo, hi) = (a.min(b), a.max(b));
+    let into = |p: Point3| {
+        let q = section.to2(p);
+        (q.0 - band.far_point.0) * band.into.0 + (q.1 - band.far_point.1) * band.into.1
+    };
+    for e in face_p4::edges(target, face, None, false, None)? {
+        if e == band.far_edge {
+            continue;
+        }
+        let Some(curve) = edge::curve(target, e)?.cloned() else {
+            return Ok(false);
+        };
+        if curve.is_line(k, 3, CURVE_TOL)?.is_none() {
+            return Ok(false);
+        }
+        let ivl = edge::interval(target, e)?;
+        let ends = [
+            curve.evaluate_point(k, ivl.min())?,
+            curve.evaluate_point(k, ivl.max())?,
+        ];
+        let along = ends.map(|p| (p - m).dot(d));
+        let across = ends.map(into);
+        let clear = along.iter().all(|&v| v <= lo + tol)
+            || along.iter().all(|&v| v >= hi - tol)
+            || across.iter().all(|&v| v >= band.reach + band.margin)
+            || across.iter().all(|&v| v <= -tol);
+        if !clear {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The unit binormal of `face`'s edge use of `filleted` at the edge's parameter `t` (the face
@@ -1629,6 +1721,100 @@ mod tests {
         );
         let nan = Point3::new(f64::NAN, 2.0, 3.0);
         assert_eq!(seam_side_hint(nan, point, tol), None);
+    }
+
+    /// The rollover past a strip the ball cannot touch (`supports_past_unmet_strip`) is
+    /// proposed only where the ball's contact on the face beyond is proved within that face
+    /// as trimmed (`mitre_strip_rollover_cases`).
+    #[test]
+    fn a_rollover_past_a_strip_its_ball_cannot_touch_stays_on_the_face_beyond() {
+        mitre_strip_rollover_cases();
+    }
+
+    /// SolidCraft #34471's tab (solidcore-ops `tangent_rollover.rs`, `mitre_strip`), its slope
+    /// from B on for `slope` (the whole of it to C = (36.904746, -10.00142) with `None`, else a
+    /// shorter slope and a sharp drop to y = -10), swept 10 along z: the body and the edge
+    /// between the mitre and the strip.
+    fn mitre_strip_tab(k: &mut Kernel, slope: Option<f64>) -> (Brep, EdgeId, Point3) {
+        use std::f64::consts::PI;
+        let o = (60.0, 10.0);
+        let l = (0.76903f64 * 0.76903 + 0.63922 * 0.63922).sqrt();
+        let n = (0.76903 / l, 0.63922 / l);
+        let p0 = (51.657752, 15.514244);
+        let h = n.0 * p0.0 + n.1 * p0.1;
+        let a0 = det::atan2(p0.1 - o.1, p0.0 - o.0);
+        let p = |x: f64, y: f64| Point3::new(x, y, 0.0);
+        let on = |a: f64| p(o.0 + 10.0 * det::cos(a), o.1 + 10.0 * det::sin(a));
+        let b = on(PI * 5.0 / 6.0);
+        let c_full = p(36.904746, -10.00142);
+        let foot = p(70.0, -10.0);
+        let mitre_foot = p(70.0, (h - n.0 * 70.0) / n.1);
+        let mut pts = vec![mitre_foot, on(a0)];
+        let mut curves = vec![
+            Curve::from(create_line_segment(mitre_foot, on(a0)).unwrap()),
+            Curve::from(create_arc(p(o.0, o.1), 10.0, a0.to_degrees(), 150.0).unwrap()),
+        ];
+        let c = match slope {
+            None => c_full,
+            Some(len) => b + (c_full - b).unitize().unwrap() * len,
+        };
+        pts.push(b);
+        pts.push(c);
+        if slope.is_some() {
+            pts.push(p(c.x, -10.0));
+        }
+        pts.push(foot);
+        pts.push(mitre_foot);
+        for w in pts.windows(2).skip(2) {
+            curves.push(Curve::from(create_line_segment(w[0], w[1]).unwrap()));
+        }
+        let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+        let body = create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, 1.0), 10.0, true).unwrap();
+        let top = Vec3::new(0.0, 0.0, 10.0);
+        let filleted = edge_from_to(&body, on(a0), on(a0) + top);
+        (body, filleted, b)
+    }
+
+    /// The R4 round between the mitre and the strip: the strip's offset (radius 6) does not
+    /// meet the mitre's, and the ball touching the mitre touches the slope 5.13 past B. On the
+    /// whole slope (28.9 long) it rolls over B onto the slope. With the slope cut to 5 long its
+    /// contact would lie past the slope's end (a sharp edge, no face beyond it carries the
+    /// ball): no rollover is proposed on either side, as before the closed form proposed any
+    /// for this section (the blend then fails as on main, rather than tracing a rail off the
+    /// slope that a lone round's closed form would not check again).
+    fn mitre_strip_rollover_cases() {
+        for (slope, rolls) in [(None, true), (Some(5.0), false), (Some(5.5), true)] {
+            let mut k = Kernel::default();
+            let (mut body, filleted, b) = mitre_strip_tab(&mut k, slope);
+            let faces = edge::faces(&body, filleted, None).unwrap();
+            let faces = [faces[0], faces[1]];
+            let sides = super::tangent_rollover_supports(
+                &k,
+                &mut body,
+                filleted,
+                faces,
+                [-4.0, -4.0],
+                0.01,
+            )
+            .unwrap()
+            .unwrap_or_else(|| panic!("{slope:?}: decided by the section"));
+            let rolled: Vec<_> = sides.iter().flatten().collect();
+            if !rolls {
+                assert!(rolled.is_empty(), "{slope:?}: {sides:?}");
+                continue;
+            }
+            assert_eq!(rolled.len(), 1, "{slope:?}: {sides:?}");
+            let over_b = edge_from_to(&body, b, b + Vec3::new(0.0, 0.0, 10.0));
+            assert_eq!(rolled[0].edge, over_b, "{slope:?}: rolls over B");
+            assert!(rolled[0].prismatic_beyond && !rolled[0].onto_edge);
+            assert!(edge::faces(&body, over_b, None)
+                .unwrap()
+                .contains(&rolled[0].face));
+            assert!(
+                !faces.contains(&rolled[0].face),
+                "{slope:?}: onto the slope"
+            );
+        }
     }
 
     /// The side check of the cylinders' closed form: a face whose arc leaves the edge's point
