@@ -2129,8 +2129,8 @@ pub(super) fn append_extrude_advice(s: &Session, params: &Value, reply: &mut Val
     {
         append_reply_warning(
             reply,
-            "A profile of the sketch has next to no area (its sides lie almost on a line), so the extrude makes only a sliver. \
-             Check the sketch's dimensions: the sides of a triangle must be shorter together than the longest is long.",
+            "A profile of the sketch has next to no area (its sides lie almost on a line), so the extrude makes only a sliver of it. \
+             Check the sketch's dimensions: the two shorter sides of a triangle must add up to more than the longest side.",
         );
     }
 }
