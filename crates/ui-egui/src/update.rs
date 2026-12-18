@@ -783,6 +783,9 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             install::clean_up_after_update(std::env::current_exe().ok().as_deref());
+            // Only the Windows relaunch writes the installer's exit code; elsewhere the shared
+            // temporary folder is not read at all (another user could put a FIFO there).
+            #[cfg(windows)]
             if let Some(why) = install::take_install_result(&install::install_result_file()).and_then(install::not_installed) {
                 let message = match why {
                     install::NotInstalled::InstallerBusy => tr!("update.not_installed_busy").to_string(),
