@@ -11225,6 +11225,21 @@ fn simplify_view_group_compacts_dense_polylines_within_chord() {
     Scene::new(Vec2::new(420.0, 297.0), vec![compact]).validate().unwrap();
 }
 
+/// A line that goes to a point and straight back (a tiny edge an assembly's view draws twice) keeps
+/// its turn when it is shorter than the chord: without it, the line's ends are one point and the sheet
+/// refuses the whole view as a "collapsed curve" (#33381).
+#[test]
+fn simplify_view_group_keeps_the_turn_of_a_line_shorter_than_the_chord() {
+    let (a, b) = (Vec2::new(148.486, 110.567), Vec2::new(148.491, 110.566));
+    assert!(a.dist(b) < CHORD_MM);
+    let there_and_back = vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: a }];
+    let stroke = Item::Stroke { path: there_and_back, closed: true, width_mm: 0.5, pattern: None };
+    let group = Group { object: 42, kind: ObjectKind::View, items: vec![stroke] };
+    let compact = simplify_view_group(&group, CHORD_MM);
+    assert_eq!(compact, group);
+    assert_eq!(Scene::new(Vec2::new(420.0, 297.0), vec![compact]).validate(), Ok(()));
+}
+
 /// Multi-view sheets whose combined views exceed `MAX_RECORDS` compact their drawn views'
 /// over-sampled polylines to `chord_mm` so all views fit, while sheets already under
 /// `MAX_RECORDS` are left byte-for-byte untouched (Part of #860).
