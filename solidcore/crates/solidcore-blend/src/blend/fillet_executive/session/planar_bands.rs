@@ -583,6 +583,16 @@ fn closest_feet(
 /// is `gap^2 - widths^2 < -(2 widths - rounding) rounding`, compared exactly. A rounding
 /// that reaches the widths leaves no gap proved under them: at such a size the coordinates
 /// do not tell the two bands apart.
+/// The one coincidence rule of two bands on a face: their rims meet, and do not overlap,
+/// while the gap between the bands' edges falls short of their widths by no more than the
+/// edges' tolerance (or the coordinates' roundings, where those are larger). Within it the
+/// two rims are one line and the face between them has no extent: the blends build the
+/// face's limiting topology, as at the size where they meet exactly (a roof of two chamfers
+/// at half a rib's width, built at that width a part per billion over as at it).
+pub(super) fn meeting_slack(rounding: f64, tolerance: f64) -> f64 {
+    rounding.max(tolerance)
+}
+
 fn gap_proved_under(
     gap_squared: &[f64],
     exact_widths: &[f64],
@@ -679,7 +689,7 @@ pub(super) fn retained_contact(
     // ([`crate::geom::tol::within_contact_tol`]): `gamma(32)` of the largest coordinate
     // involved.
     let size = foot_a.max_dimension().max(foot_b.max_dimension()) + widths;
-    let rounding = crate::nurbs::math::gamma(32) * size;
+    let rounding = meeting_slack(crate::nurbs::math::gamma(32) * size, tolerance);
     let overlapping = gap_proved_under(&gap_squared, &exact_widths, widths, rounding)?;
     let rho = a
         .offsets

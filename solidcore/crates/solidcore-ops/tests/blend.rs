@@ -29033,3 +29033,112 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
         assert!(rel(got, want) < 1e-9, "r {r}: {got} vs {want}");
     }
 }
+
+/// Every top edge of a block rounded or chamfered at the size that takes the top whole: half its
+/// width. The top shrinks to a ridge (30 x 20, size 10) or an apex (30 x 30, size 15), and the
+/// blends build there, a part per billion either side too (one coincidence with the limit), as
+/// the limiting topology: the top gone, the blends meeting along the ridge or at the apex, no
+/// sliver and no edge of no length. Main refused all three sizes as taking the top whole.
+///
+/// Closed forms, `L x W x H` with `L >= W`, size `s = W / 2` (the base keeps `L W (H - s)`):
+/// - chamfers: a hip roof of height `s` on the `L x W` base, `W^2 (3L - W) / 12` (a pyramid
+///   `W^3 / 6` when square);
+/// - rounds: at height `t` over the rounds' axes the section is `2a x (L - W + 2a)` with
+///   `a = sqrt(r^2 - t^2)`, so `pi r^2 (L - W) / 2 + 8 r^3 / 3`.
+///
+/// Counts: a ridge leaves the bottom, four sides and four blends (9 faces), the four bottom
+/// edges, four upright, four where the blends leave the sides, four hips and the ridge (17),
+/// and 4 + 4 + 2 vertices; an apex the same faces, no ridge (16 edges) and one apex vertex (9).
+#[test]
+fn blends_taking_a_polygon_top_whole_at_its_limit_build_its_ridge_or_apex() {
+    // name, block, blend, closed-form volume, counts
+    type Case = (&'static str, [f64; 3], Blend, f64, [usize; 3]);
+    let cases: [Case; 4] = [
+        (
+            "ridge chamfers",
+            [30.0, 20.0, 15.0],
+            Blend::Chamfer,
+            {
+                let s: f64 = 10.0;
+                30.0 * 20.0 * (15.0 - s) + 20.0 * 20.0 * (3.0 * 30.0 - 20.0) / 12.0
+            },
+            [9, 17, 10],
+        ),
+        (
+            "ridge rounds",
+            [30.0, 20.0, 15.0],
+            Blend::Round,
+            {
+                let r: f64 = 10.0;
+                30.0 * 20.0 * (15.0 - r) + PI * r * r * (30.0 - 20.0) / 2.0 + 8.0 * r.powi(3) / 3.0
+            },
+            [9, 17, 10],
+        ),
+        (
+            "apex chamfers",
+            [30.0, 30.0, 20.0],
+            Blend::Chamfer,
+            { 30.0 * 30.0 * 5.0 + 30.0_f64.powi(3) / 6.0 },
+            [9, 16, 9],
+        ),
+        (
+            "apex rounds",
+            [30.0, 30.0, 20.0],
+            Blend::Round,
+            {
+                let r: f64 = 15.0;
+                30.0 * 30.0 * (20.0 - r) + 8.0 * r.powi(3) / 3.0
+            },
+            [9, 16, 9],
+        ),
+    ];
+    for (case, [l, w, h], kind, want, counts) in cases {
+        let limit = w / 2.0;
+        for size in [limit * (1.0 - 1e-9), limit, limit * (1.0 + 1e-9)] {
+            let b = make_box([0.0; 3], [l, w, h]).unwrap();
+            let top = [
+                edge_at(&b, [l / 2.0, 0.0, h]),
+                edge_at(&b, [l, w / 2.0, h]),
+                edge_at(&b, [l / 2.0, w, h]),
+                edge_at(&b, [0.0, w / 2.0, h]),
+            ];
+            let made = blend(&b, kind, &top, &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case} at {size}: {e:?}"));
+            assert_eq!(made.made.len(), 4, "{case} at {size}");
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "{case} at {size}"
+            );
+            assert_eq!(b.counts().unwrap(), counts, "{case} at {size}");
+            // a part per billion of the size moves the volume by about as much
+            assert!(
+                rel(volume(&b), want) < 1e-8,
+                "{case} at {size}: {} vs {want}",
+                volume(&b)
+            );
+        }
+    }
+}
+
+/// Two chamfers on a rib's top edges at half its width meet on one line, the top gone (a
+/// roof). A part per billion over that size is the same coincidence and builds the same roof;
+/// main refused it as the bands overlapping. Volume `L W H - L s^2`, two triangles `s^2 / 2`
+/// along `L`.
+#[test]
+fn two_chamfers_meeting_on_one_line_build_a_hair_over_that_size() {
+    let (l, w, h) = (30.0, 10.0, 15.0);
+    for size in [5.0, 5.0 * (1.0 + 1e-9)] {
+        let b = make_box([0.0; 3], [l, w, h]).unwrap();
+        let both = [edge_at(&b, [15.0, 0.0, h]), edge_at(&b, [15.0, w, h])];
+        blend(&b, Blend::Chamfer, &both, &[size], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{size}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{size}");
+        assert_eq!(b.counts().unwrap(), [7, 15, 10], "{size}");
+        let want = l * w * h - l * 25.0;
+        assert!(
+            rel(volume(&b), want) < 1e-8,
+            "{size}: {} vs {want}",
+            volume(&b)
+        );
+    }
+}
