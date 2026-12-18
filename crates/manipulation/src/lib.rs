@@ -9,7 +9,7 @@
 pub mod coverage;
 
 use self::ResolveError::{InvalidOperation, InvalidSnap, NonFinite, Unavailable};
-use cad_geom::displacement::{Axis, Pair, Turn, orientation_base, quantise_bounded};
+use cad_geom::displacement::{Axis, Pair, Turn, orientation_base, quantise, quantise_bounded};
 pub use cad_geom::displacement::{Sample, Snap, SpanMap, Triple};
 use solidcraft_kernel::lines::line_line_closest;
 use solidcraft_ui_intent::NodeId;
@@ -180,7 +180,18 @@ impl Resolver {
                     TurnDomain::Sweep | TurnDomain::Accumulated => None,
                 };
                 let (next, travel) = turn.advance(sample).ok_or(Unavailable)?;
-                let value = angle.resolve(travel, snap, wrap_from)?;
+                // Preserve the accepted representation at rest, including
+                // the exclusive end of the canonical revolution. Test the
+                // effective displacement before wrapping: a full turn moves.
+                let (travel, snap) = match snap {
+                    Snap::Step(step) if wrap_from.is_some() => (quantise(travel, step).ok_or(InvalidSnap)?, Snap::Free),
+                    _ => (travel, snap),
+                };
+                let value = if wrap_from.is_some() && travel == 0.0 && matches!(snap, Snap::Free) {
+                    angle.start
+                } else {
+                    angle.resolve(travel, snap, wrap_from)?
+                };
                 *turn = next;
                 Ok(Candidate::Turn(value))
             }

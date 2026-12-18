@@ -128,15 +128,30 @@ fn two_turns_survive_different_sample_rates_in_either_direction() {
 
 #[test]
 fn orientation_respects_upper_only_and_symmetric_bounds_at_rest() {
-    for min in [None, Some(-PI)] {
+    for (min, max, initial) in [(None, PI, -FRAC_PI_2), (Some(-PI), PI, -FRAC_PI_2), (None, 0., 0.), (Some(-PI), PI, PI)] {
         let mut set = description(Motion::Turn { angle: id("angle"), axis: Z, domain: TurnDomain::Orientation });
         set.bindings[2].min = min;
-        set.bindings[2].max = Some(PI);
-        let start = Candidate::Turn(-FRAC_PI_2);
+        set.bindings[2].max = Some(max);
+        let start = Candidate::Turn(initial);
         let mut resolver = Resolver::begin(&set, &id("edit"), start, Sample::Point(X)).unwrap();
         assert_eq!(resolver.resolve(Sample::Point(X), Snap::Free), Ok(start));
         assert_eq!(resolver.resolve(Sample::Point(X), Snap::Step(0.1)), Ok(start));
+        assert_eq!(resolver.resolve(Sample::Point(X), Snap::Step(0.)), Err(InvalidSnap));
+        assert_eq!(resolver.resolve(ray(1., 0.01), Snap::Step(0.1)), Ok(start));
     }
+}
+
+#[test]
+fn orientation_wraps_a_completed_revolution_but_keeps_an_explicit_target_at_rest() {
+    let mut set = description(Motion::Turn { angle: id("angle"), axis: Z, domain: TurnDomain::Orientation });
+    set.bindings[2].max = Some(0.);
+    let mut resolver = Resolver::begin(&set, &id("edit"), Candidate::Turn(0.), Sample::Point(X)).unwrap();
+    let target = Snap::Targets { values: &[-0.1], tolerance: 0.2 };
+    assert_eq!(resolver.resolve(Sample::Point(X), target), Ok(Candidate::Turn(-0.1)));
+    for point in [Y, [-1., 0., 0.], [0., -1., 0.]] {
+        resolver.resolve(Sample::Point(point), Snap::Free).unwrap();
+    }
+    assert_eq!(resolver.resolve(Sample::Point(X), Snap::Free), Ok(Candidate::Turn(-TAU)));
 }
 
 #[test]

@@ -1290,6 +1290,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                     }
                     let proj = projection(app, rect);
                     !crate::canvas::owns_pointer(app, &proj, p)
+                        && !crate::canvas::extrude::hit(app, resp.id, p)
                         && pick(app, &proj, p).is_empty()
                         && (crate::render_workspace::active(app)
                             || (crate::dim_view::hit(p).is_none()

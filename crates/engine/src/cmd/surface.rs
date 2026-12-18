@@ -1314,11 +1314,25 @@ fn bodies_param(s: &Session, bodies: Vec<String>, cmd: &str) -> Result<Vec<Strin
 
 fn stitch(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.stitch";
-    let bodies = bodies_param(s, own_names(s, string_list(cmd, p, "bodies")?), cmd)?;
+    let body_features = super::features::feature_body_refs(s, p, "body_features", cmd)?;
+    let raw_bodies = own_names(s, string_list(cmd, p, "bodies")?);
+    let bodies = if body_features.is_empty() {
+        bodies_param(s, raw_bodies, cmd)?
+    } else {
+        let st = s.model.state();
+        if let Some(b) = raw_bodies.iter().find(|b| st.body(b).is_none()) {
+            return Err(bad(cmd, format!("no body `{b}`")));
+        }
+        raw_bodies
+    };
     let tolerance = expr(p, "tolerance").unwrap_or_else(|| "0".into());
     check_expr(s, &tolerance, Kind::Length, cmd, "tolerance")?;
     let allow_open = bool_(p, "allow_open").unwrap_or(false);
-    add_feature(s, p, FeatureKind::Stitch { bodies: bodies.into_iter().map(BodyName).collect(), tolerance, allow_open, form_seam: None })
+    add_feature(
+        s,
+        p,
+        FeatureKind::Stitch { bodies: bodies.into_iter().map(BodyName).collect(), body_features, tolerance, allow_open, form_seam: None },
+    )
 }
 
 fn thicken(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1327,6 +1341,7 @@ fn thicken(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.thicken";
+    let body_features = super::features::feature_body_refs(s, p, "body_features", cmd)?;
     let operation = operation(p, cmd)?;
     let mut bodies = string_list(cmd, p, "bodies")?;
     let mut targets = string_list(cmd, p, "targets")?;
@@ -1338,9 +1353,18 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
         bodies = own_names(s, bodies);
         targets = bodies.split_off(sheets);
     }
-    let bodies = bodies_param(s, bodies, cmd)?;
+    let bodies = if body_features.is_empty() {
+        bodies_param(s, bodies, cmd)?
+    } else {
+        let st = s.model.state();
+        if let Some(b) = bodies.iter().find(|b| st.body(b).is_none()) {
+            return Err(bad(cmd, format!("no body `{b}`")));
+        }
+        bodies
+    };
     let thickness = required_expr(p, "thickness", cmd, "`thickness` is required")?;
     check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
+    let target_features = super::features::feature_body_refs(s, p, "target_features", cmd)?;
     let symmetric = bool_(p, "symmetric").unwrap_or(false);
     let state = s.model.state();
     let forms: Vec<_> = bodies
@@ -1371,12 +1395,14 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let kind = FeatureKind::Thicken {
         bodies: bodies.into_iter().map(BodyName).collect(),
+        body_features,
         thickness,
         symmetric,
         form_half_walls,
         form_planar_walls: planar.iter().any(|&wall| wall).then_some(planar),
         operation,
         targets: targets.into_iter().map(BodyName).collect(),
+        target_features,
     };
     add_feature(s, p, kind)
 }
@@ -6875,6 +6901,36 @@ mod tests {
         assert!((area(&s, "Floor") - 100.0).abs() < 1e-9 && (area(&s, "Wall") - 100.0).abs() < 1e-9);
         let bb = solidcraft_kernel::measure(&s.world_state().unwrap().body("Wall").unwrap().body).unwrap().bbox;
         assert!((bb.max.z).abs() < 1e-9, "the wall's lower half: {bb:?}");
+    }
+
+    /// #32972: a wall narrower than the floor it cuts (y = 2…8 against 0…10) is sewn to it: the
+    /// floor's cut runs its whole width, the wall's kept piece covers the middle 6 of it, and the
+    /// stitch splits the floor's cut edge where the wall ends (4 + 2 edges on the floor, 4 on the
+    /// wall, one shared: 9). It was refused ("don't meet along an edge") because the sewn body
+    /// has more edges than the two pieces had. A wall wider than the floor (y = -5…15) is sewn
+    /// the same way, its own cut edge split; and a wall beside the floor (y = 12…18), whose cut
+    /// shares no run with the floor's, is still refused.
+    #[test]
+    fn mutual_trim_stitches_a_wall_narrower_or_wider_than_the_floor() {
+        for (wall, wall_area) in [([2.0, 8.0], 60.0), ([-5.0, 15.0], 200.0)] {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "Floor", [-10.0, 0.0], [10.0, 10.0]);
+            sheet(&mut s, "YZ", "Wall", [wall[0], -10.0], [wall[1], 10.0]);
+            run(&mut s, "surface.trim", json!({"body": "Floor", "keep": [5, 5, 0], "with": "Wall", "keep_with": [0, 5, 5], "stitch": true}));
+            let st = s.world_state().unwrap();
+            assert!(st.body("Wall").is_none(), "{wall:?}: sewn into the floor");
+            let l = &st.body("Floor").unwrap().body;
+            assert_eq!((l.face_count(), l.edge_count()), (2, 9), "{wall:?}: one sheet, the longer cut edge in three");
+            assert!((area(&s, "Floor") - 100.0 - wall_area).abs() < 1e-9, "{wall:?}: {}", area(&s, "Floor"));
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!((area(&cold, "Floor") - 100.0 - wall_area).abs() < 1e-9 && cold.world_state().unwrap().body("Wall").is_none());
+        }
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "Floor", [-10.0, 0.0], [10.0, 10.0]);
+        sheet(&mut s, "YZ", "Wall", [12.0, -10.0], [18.0, 10.0]);
+        let apart = json!({"body": "Floor", "keep": [5, 5, 0], "with": "Wall", "keep_with": [0, 15, 5], "stitch": true});
+        let e = s.execute("surface.trim", &apart).unwrap_err().to_string();
+        assert!(e.contains("can't be stitched"), "{e}");
     }
 
     /// A wall that stops 3 short of the floor is refused until `extend` brings it down to meet
