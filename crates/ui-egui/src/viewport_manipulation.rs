@@ -8,7 +8,7 @@ use crate::viewport::Proj;
 use cad_geom::{affine, det, vector};
 use cad_values::Vec3;
 use egui::{Id, Painter, Pos2, Stroke};
-use solidcraft_manipulation::{Resolver, Sample, Snap};
+use solidcraft_manipulation::{Resolver, Sample, Snap, SpanMap};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::manipulation::{Candidate, Capture, Edit, Frame, ManipulationSet, Motion, Operation, TurnDomain};
 use solidcraft_ui_intent::{CanvasKind, InstanceEpoch, IntentSink, Node, NodeId, NodeKind, PointerPrecision, ValueData};
@@ -33,10 +33,21 @@ struct Target {
     set: Arc<ManipulationSet>,
     revision: u64,
     initial: Candidate,
+    span: Option<Span>,
+    turn: Option<[f64; 3]>,
     mark: Mark,
 }
 
-fn project(proj: &Proj, op: &Operation, initial: Candidate) -> Option<Mark> {
+/// The host chooses face stops. The resolver owns endpoint conversion,
+/// snapping and bounds for both pointer rays and woken points.
+#[derive(Clone)]
+struct Span {
+    map: SpanMap,
+    stem: fn(Pos2, Pos2, Pos2) -> bool,
+    nearest: Arc<dyn Fn(f64) -> Option<f64> + Send + Sync>,
+}
+
+fn project(proj: &Proj, op: &Operation, initial: Candidate, zero: Option<[f64; 3]>) -> Option<Mark> {
     let origin = op.datum.origin_mm;
     let screen = |p| proj.on_screen_at(p).filter(|p| p.is_finite());
     let center = Vec3::new(origin[0], origin[1], origin[2]);
@@ -71,10 +82,10 @@ fn project(proj: &Proj, op: &Operation, initial: Candidate) -> Option<Mark> {
             Some(Mark::Plane { pivot: screen(at)?, axes, colors: [color(*u), color(*v)] })
         }
         (Motion::Turn { axis, domain, .. }, Candidate::Turn(angle)) => {
-            let [_, u, v] = vector::unit_ortho_vectors(*axis, None).ok()?;
+            let [_, u, v] = vector::unit_ortho_vectors(*axis, zero).ok()?;
             let radius = crate::gizmo::ring_radius(proj, center)?;
             let sweep = match domain {
-                TurnDomain::Sweep => angle.clamp(-std::f64::consts::TAU, std::f64::consts::TAU),
+                TurnDomain::Sweep if zero.is_none() => angle.clamp(-std::f64::consts::TAU, std::f64::consts::TAU),
                 _ => std::f64::consts::FRAC_PI_2,
             };
             let arc = (0..=48)
@@ -156,11 +167,40 @@ impl Index {
                     (Candidate::Translate([x, field(b)?.0]), r)
                 }
             };
-            if let Some(mark) = project(&self.proj, op, initial) {
+            if let Some(mark) = project(&self.proj, op, initial, None) {
                 let key = Key { instance: instance.clone(), canvas: canvas.id.clone(), operation: op.id.clone() };
-                self.targets.push(Target { key, set: Arc::clone(&set), revision, initial, mark });
+                self.targets.push(Target { key, set: Arc::clone(&set), revision, initial, span: None, turn: None, mark });
             }
         }
+        Ok(())
+    }
+
+    /// Associate the host's stem and optional face stops with this span.
+    pub(crate) fn span(
+        &mut self,
+        key: &Key,
+        map: SpanMap,
+        stem: fn(Pos2, Pos2, Pos2) -> bool,
+        nearest: impl Fn(f64) -> Option<f64> + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        let target = self.targets.iter_mut().find(|t| t.key == *key).ok_or("missing target")?;
+        let op = target.set.operations.iter().find(|op| op.id == key.operation).ok_or("missing operation")?;
+        let Candidate::Span(n) = target.initial else { return Err("expected span".into()) };
+        let shown = map.display(n).ok_or("invalid span")?;
+        target.mark = project(&self.proj, op, Candidate::Span(shown), None).ok_or("projection unavailable")?;
+        target.span = Some(Span { map, stem, nearest: Arc::new(nearest) });
+        Ok(())
+    }
+
+    /// Zero angle follows the tool's evaluated neutral direction.
+    pub(crate) fn turn_zero(&mut self, key: &Key, zero: [f64; 3]) -> Result<(), String> {
+        let target = self.targets.iter_mut().find(|t| t.key == *key).ok_or("missing target")?;
+        let op = target.set.operations.iter().find(|op| op.id == key.operation).ok_or("missing operation")?;
+        if !matches!(op.motion, Motion::Turn { .. }) {
+            return Err("expected turn".into());
+        }
+        target.mark = project(&self.proj, op, target.initial, Some(zero)).ok_or("projection unavailable")?;
+        target.turn = Some(zero);
         Ok(())
     }
 
@@ -191,7 +231,25 @@ impl Index {
         if press.view != self.view || press.owner != Owner::Primary || !self.proj.rect.contains(press.point) {
             return Vec::new();
         }
-        self.marks().filter(|(k, m)| m.hit(press.point, press.precision) && visible(k)).map(|(k, _)| k).collect()
+        let grips: Vec<_> = self.marks().filter(|(k, m)| m.hit(press.point, press.precision) && visible(k)).map(|(k, _)| k).collect();
+        if !grips.is_empty() {
+            return grips;
+        }
+        // A shorter stem superimposed on a longer one owns the shared
+        // segment. The host chooses whether a span responds along its line.
+        self.targets
+            .iter()
+            .filter_map(|t| {
+                let span = t.span.as_ref()?;
+                let a = t.mark.pivot();
+                let b = t.mark.grip()?;
+                (self.proj.rect.contains(b) && (span.stem)(press.point, a, b) && visible(&t.key))
+                    .then_some((&t.key, t.mark.stem_length()?))
+            })
+            .min_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|(key, _)| key)
+            .into_iter()
+            .collect()
     }
 
     /// Require the host's explicit choice, including for overlapping targets.
@@ -204,7 +262,16 @@ impl Index {
         let target = self.targets.iter().find(|t| t.key == *key).ok_or("missing operation")?;
         let operation = target.set.operations.iter().find(|op| op.id == key.operation).ok_or("missing operation")?.clone();
         let start = target.mark.grip().ok_or("grip unavailable")?;
-        let resolver = Resolver::begin(&target.set, &key.operation, target.initial, sample(&self.proj, press.point)).map_err(|e| e.to_string())?;
+        // An extended short arrow snaps its tip to the pointer as soon as
+        // the drag begins. A stem press preserves its distance to the tip.
+        let grab = match (&target.span, &operation.motion, target.initial) {
+            (Some(span), Motion::Span { direction, .. }, Candidate::Span(n)) if target.mark.hit(press.point, press.precision) => {
+                let axis = affine::directed_unit(*direction).ok_or("invalid span direction")?;
+                Sample::Point(affine::translated_point(operation.datum.origin_mm, vector::scaled(axis, span.map.display(n).ok_or("invalid span")?)))
+            }
+            _ => sample(&self.proj, press.point),
+        };
+        let resolver = Resolver::begin(&target.set, &key.operation, target.initial, grab).map_err(|e| e.to_string())?;
         let capture = Capture { id: serial, revision: target.revision };
         key.send(sink, Edit::Begin { operation: key.operation.clone(), capture })?;
         Ok(Drag {
@@ -214,6 +281,8 @@ impl Index {
             sink: sink.clone(),
             capture,
             resolver,
+            span: target.span.clone(),
+            zero: target.turn,
             sequence: 0,
             mark: target.mark.clone(),
             operation,
@@ -246,6 +315,8 @@ pub struct Drag {
     sink: IntentSink,
     capture: Capture,
     resolver: Resolver,
+    span: Option<Span>,
+    zero: Option<[f64; 3]>,
     sequence: u64,
     mark: Mark,
     operation: Operation,
@@ -267,6 +338,16 @@ impl Drag {
         self.active && self.view == index.view && index.targets.iter().any(|t| t.key == self.key)
     }
 
+    fn resolve_sample(&mut self, sample: Sample, snap: Snap<'_>) -> Result<Candidate, solidcraft_manipulation::ResolveError> {
+        if let Some(span) = &self.span {
+            self.resolver.resolve_endpoint(sample, span.map, snap, |end| (span.nearest)(end))
+        } else if self.zero.is_some() && matches!(self.operation.motion, Motion::Turn { domain: TurnDomain::Sweep, .. }) {
+            self.resolver.resolve_sweep(sample, snap)
+        } else {
+            self.resolver.resolve(sample, snap)
+        }
+    }
+
     fn send(&mut self, index: &Index, point: Pos2, snap: Snap<'_>, commit: bool, hover: Option<&crate::SolveApp>) -> Result<Candidate, String> {
         if !self.belongs_to(index) || !point.is_finite() {
             self.stop()?;
@@ -274,12 +355,13 @@ impl Drag {
         }
         let value = match hover.and_then(|app| self.woken(index, app, point)) {
             Some(value) => value,
-            None => self.resolver.resolve(sample(&self.proj, point), snap).map_err(|e| e.to_string())?,
+            None => self.resolve_sample(sample(&self.proj, point), snap).map_err(|e| e.to_string())?,
         };
-        // Project the same absolute value that goes to the reducer. This
-        // keeps the grip and arc on their constraint through snapping, limits
-        // and a grab away from the centre of a coarse target.
-        let Some(mark) = project(&self.proj, &self.operation, value).filter(|m| m.grip().is_some()) else {
+        let display = match (&self.span, value) {
+            (Some(span), Candidate::Span(n)) => Candidate::Span(span.map.display(n).ok_or("invalid span")?),
+            _ => value,
+        };
+        let Some(mark) = project(&self.proj, &self.operation, display, self.zero).filter(|m| m.grip().is_some()) else {
             self.stop()?;
             return Err("projection unavailable".into());
         };

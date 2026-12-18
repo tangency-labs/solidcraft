@@ -363,6 +363,9 @@ pub struct PreviewState {
     /// Key of the commands whose result (or error) is shown.
     shown_key: Option<u64>,
     running: Option<(u64, Receiver<WorkerResult>)>,
+    /// The command key may repeat after a drag returns to the same value.
+    extrude_edit: Option<solidcraft_ui_intent::manipulation::PreviewTag>,
+    running_extrude: Option<solidcraft_ui_intent::manipulation::PreviewTag>,
     /// Asks the running job to stop between features once it is obsolete.
     running_progress: Option<Arc<Progress>>,
     /// Jobs left behind for inputs that changed to another setup (#7167): asked to stop, their
@@ -539,6 +542,21 @@ impl PreviewState {
         self.busy && self.running_plugin && self.running.is_some() && crate::now_ms() - self.started >= ms
     }
 
+    /// Exercise the ordinary receive path with a deliberately repeated command key.
+    #[cfg(test)]
+    pub(crate) fn deliver_extrude_error_for_tests(
+        &mut self,
+        launched: solidcraft_ui_intent::manipulation::PreviewTag,
+        current: solidcraft_ui_intent::manipulation::PreviewTag,
+    ) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.running = Some((1, rx));
+        self.running_extrude = Some(launched);
+        self.extrude_edit = Some(current);
+        tx.send(WorkerResult::settled(Err("preview failure".into()))).unwrap();
+        self.poll(1, None);
+    }
+
     /// Tests: a plugin preview run that started `ago_ms` ago and has not answered; the returned
     /// sender ends it.
     #[cfg(test)]
@@ -679,6 +697,7 @@ impl PreviewState {
     }
 
     pub(crate) fn clear(&mut self) {
+        self.extrude_edit = None;
         self.align_ease = None;
         self.align_pose = None;
         self.retain_joint_pose = false;
@@ -955,7 +974,10 @@ impl PreviewState {
             if let Some(outcome) = outcome {
                 self.running = None;
                 let was_certified = self.running_certified;
-                self.note_fit(self.running_stream_key, &outcome.job);
+                let current = self.running_extrude.take() == self.extrude_edit;
+                if current {
+                    self.note_fit(self.running_stream_key, &outcome.job);
+                }
                 let good = matches!(&outcome.job, Ok(b) if b.error.is_none());
                 let intermediate = good && (self.running_tool || stream_key.is_some() && self.running_stream_key == stream_key);
                 self.running_stream_key = None;
@@ -966,9 +988,9 @@ impl PreviewState {
                 self.running_certified = false;
                 // An unretried fast-preview refusal may still build certified (#29568): hold off
                 // on showing a refusal so `update` can run a certified pass once inputs stand still.
-                if k == key && outcome.unretried && !was_certified {
+                if current && k == key && outcome.unretried && !was_certified {
                     self.certify_retry = Some(k);
-                } else if k == key || intermediate {
+                } else if current && (k == key || intermediate) {
                     // A held slider, a dragged arrow or an animation may advance faster than the
                     // worker. Show completed joint/distance results from the same setup, and tools
                     // built for inputs since changed, then compute the latest. Errors still require
@@ -1017,6 +1039,7 @@ impl PreviewState {
     /// detached jobs until its thread ends (also when a closed dialog or another design leaves it
     /// behind, so `DETACHED` bounds what runs).
     fn detach(&mut self) {
+        self.running_extrude = None;
         if let Some(progress) = self.running_progress.take() {
             progress.cancel();
         }
@@ -1203,7 +1226,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         app.preview.clear();
         return;
     }
-    if app.control_joint_drive.active() || !crate::ui_kit::numeric_preview_ready(ctx) {
+    if app.control_joint_drive.active() || !crate::ui_kit::numeric_preview_ready(ctx) || crate::extrude_session::invalid(app) {
         return;
     }
     step_align(app, ctx);
@@ -1322,8 +1345,10 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         app.dialog.as_ref().filter(|d| d.previews() && d.preview_enabled).and_then(|d| d.command())
     };
     let revision = app.session.design_revision();
+    let tag = crate::extrude_session::preview(app).cloned();
     let pv = &mut app.preview;
     pv.set_source(source, revision);
+    pv.extrude_edit = tag;
     pv.typing = !ctx.input(|i| i.pointer.any_down());
     pv.poll(key, stream_key);
     // The Join is in: a tool still building for these inputs (the window's operation turned to
@@ -1554,6 +1579,7 @@ fn spawn(pv: &mut PreviewState, key: u64, scratch: Session, cmds: Vec<(String, V
     match spawned {
         Ok(_) => {
             pv.running = Some((key, rx));
+            pv.running_extrude.clone_from(&pv.extrude_edit);
             pv.running_progress = Some(progress);
             pv.running_tool = tool;
             pv.running_certified = certify;

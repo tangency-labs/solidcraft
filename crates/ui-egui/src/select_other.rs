@@ -42,6 +42,7 @@ use std::hash::{Hash, Hasher};
 use crate::SolveApp;
 use crate::tool_modifiers::Held;
 use crate::viewport::{Hit, Proj};
+use crate::viewport_manipulation::{Key, Press};
 use solidcraft_theme::Tokens;
 
 /// How long the left button stays down, without moving, before the list opens.
@@ -258,8 +259,21 @@ struct Cycle {
     key: u64,
 }
 
+/// Canvas operations stay distinct from model selections. Model indices
+/// still address the native rows used by hover, choose and ui.selectOther.
+#[derive(Clone)]
+struct Handles {
+    press: Press,
+    revision: u64,
+    scene: u64,
+    handles: Vec<(Key, String)>,
+    hovered: Option<Key>,
+    fresh: bool,
+}
+
 #[derive(Default)]
 pub struct State {
+    handles: Option<Handles>,
     pub popup: Option<Popup>,
     /// A left press that may become a hold: where, when, with which keys and whether a pen or a
     /// finger made it.
@@ -955,6 +969,11 @@ fn open_with(app: &mut SolveApp, proj: &Proj, at: Pos2, held: Held) -> bool {
         app.set_status("Nothing to select here", false);
         return false;
     }
+    install(app, at, held, rows, total);
+    true
+}
+
+fn install(app: &mut SolveApp, at: Pos2, held: Held, rows: Vec<Row>, total: usize) {
     app.viewport.select_other.popup = Some(Popup {
         at,
         rows,
@@ -968,10 +987,26 @@ fn open_with(app: &mut SolveApp, proj: &Proj, at: Pos2, held: Held) -> bool {
         include_hidden: app.preferences.select_other_hidden,
         held,
     });
-    true
+}
+
+pub(crate) fn open_handles(app: &mut SolveApp, press: Press, held: Held, revision: u64, handles: Vec<(Key, String)>, rows: Vec<Row>) {
+    close(app);
+    let total = rows.len();
+    install(app, press.point, held, rows, total);
+    let scene = cycle_key(app);
+    let state = &mut app.viewport.select_other;
+    state.hold = None;
+    state.held = true;
+    state.handles = Some(Handles { press, revision, scene, handles, hovered: None, fresh: true });
+}
+
+pub(crate) fn hovered_handle(app: &SolveApp) -> Option<&Key> {
+    active_popup(app)?;
+    app.viewport.select_other.handles.as_ref()?.hovered.as_ref()
 }
 
 pub fn close(app: &mut SolveApp) {
+    app.viewport.select_other.handles = None;
     app.viewport.select_other.popup = None;
 }
 
@@ -1693,6 +1728,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         close(app);
         return;
     };
+    if let Some(handles) = app.viewport.select_other.handles.clone() {
+        show_handles(app, ctx, &p, handles);
+        return;
+    }
     let t = Tokens::get();
     let counts = category_counts(&p.rows);
     let show_filters = shows_filters(&p.rows);
@@ -1950,6 +1989,61 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // A press elsewhere only closes the list.
         close(app);
         app.viewport.select_other.held = true;
+    }
+}
+
+/// The kit owns keyboard traversal, pointer capture, dismissal and scrolling.
+/// No new click or drag is synthesized from the press that opened the menu.
+fn show_handles(app: &mut SolveApp, ctx: &egui::Context, p: &Popup, list: Handles) {
+    use crate::ui_kit::{Item, Menu, MenuAnchor};
+    if list.scene != cycle_key(app)
+        || !ctx.input(|i| i.focused)
+        || list.handles.iter().any(|(key, _)| !crate::canvas::extrude::available(app, list.press, list.revision, key))
+    {
+        close(app);
+        return;
+    }
+    let mut items = vec![Item::heading(solidcraft_ui_text::tr_label("Select Other"))];
+    items.extend(list.handles.iter().map(|(key, label)| Item::action(key.operation.as_str(), label, "")));
+    if !p.rows.is_empty() {
+        items.push(Item::sep());
+        items.extend(p.rows.iter().enumerate().map(|(i, row)| Item::action(&format!("select_other:{i}"), &row.label, row.icon)));
+    }
+    let id = egui::Id::unique("sc_select_other_handles").with(list.press.view);
+    let out = Menu::popup(ctx, id, MenuAnchor::Point(p.at), &items, list.fresh);
+    if !out.sizing {
+        if let Some(rect) = out.rect {
+            crate::scenario::publish_rect("select_other", rect);
+        }
+        for (item, response) in &out.rows {
+            if item.enabled {
+                crate::scenario::publish_handle(&item.id, response.rect.center());
+            }
+        }
+    }
+    let model = |item: &Item| item.id.strip_prefix("select_other:")?.parse::<usize>().ok();
+    let mark = |item: &Item| list.handles.iter().find(|(k, _)| k.operation.as_str() == item.id).map(|(k, _)| k.clone());
+    if let Some(item) = out.picked.as_ref() {
+        if let Some(key) = mark(item) {
+            close(app);
+            crate::canvas::extrude::activate(app, ctx, list.press, list.revision, &key);
+        } else if let Some(i) = model(item) {
+            let held = Held::from_modifiers(ctx.input(|i| i.modifiers));
+            let (add, toggle) = crate::tool_modifiers::selection_click(held, app.preferences.selection_shift_add_only);
+            let _ = choose(app, i, add, toggle);
+        }
+    } else if out.close {
+        close(app);
+        app.viewport.select_other.held = ctx.input(|i| i.pointer.primary_down());
+    } else {
+        let state = &mut app.viewport.select_other;
+        if let Some(handles) = state.handles.as_mut() {
+            handles.fresh = false;
+            handles.hovered = out.hovered.as_ref().and_then(mark);
+        }
+        if let Some(popup) = state.popup.as_mut() {
+            popup.hovered = out.hovered.as_ref().and_then(model);
+        }
     }
 }
 

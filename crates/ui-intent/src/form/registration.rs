@@ -171,6 +171,20 @@ impl Visit {
         Ok(self)
     }
 
+    /// Reuse a bridge-resolved expression path when projecting a draft
+    /// outside the form's mutable borrow. As with batch(), evaluate the
+    /// original source against the controller before finishing the visit.
+    pub fn resolved_expression(mut self, id: NodeId, source: &str, enabled: bool) -> Result<Self, String> {
+        let slot = Slot::Expression { source: source.to_owned(), unit: None, enabled };
+        if !id.as_str().strip_prefix(self.boundary.as_str()).is_some_and(|s| s.starts_with('/'))
+            || !self.roots.insert(id.clone())
+            || self.slots.insert(id.clone(), slot).is_some()
+        {
+            return Err(format!("invalid or repeated expression {id}"));
+        }
+        Ok(self)
+    }
+
     /// Declare the quantity explicitly for legacy expressions and steps. The
     /// supplied evaluator must return canonical millimetres or radians.
     pub fn evaluate(mut self, binding: Binding, evaluate: impl FnOnce(&str) -> Result<f64, String>) -> Result<Self, String> {

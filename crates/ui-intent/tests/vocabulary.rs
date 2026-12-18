@@ -1141,3 +1141,24 @@ fn registration_counts_exclusive_mode_matches_before_narrowing() {
     assert!(!check(json!({"anyOf":[empty,{"const":"split"}]})).unwrap());
     assert!(check(empty).unwrap_err().contains("disjoint mode constraints"));
 }
+
+#[test]
+fn registration_resolved_expressions_keep_scope_identity_and_source() {
+    use form::registration::Visit;
+    use manipulation::Binding;
+    let field = id("tool/advanced/taper");
+    let collect = || Visit::new(id("tool")).resolved_expression(field.clone(), "draft / 2", true).unwrap();
+    assert!(Visit::new(id("tool")).resolved_expression(id("toolbox/taper"), "1", true).is_err());
+    assert!(collect().resolved_expression(field.clone(), "2", true).is_err());
+    assert!(collect().evaluate(Binding::angle(id("tool/taper")), |_| Ok(0.1)).is_err());
+    assert!(
+        collect()
+            .evaluate(Binding::angle(field.clone()), |source| {
+                assert_eq!(source, "draft / 2");
+                Ok(0.1)
+            })
+            .is_ok()
+    );
+    let linked = Visit::new(id("tool")).resolved_expression(field.clone(), "", false).unwrap();
+    assert!(linked.evaluate(Binding::angle(field), |_| Ok(0.1)).is_err());
+}

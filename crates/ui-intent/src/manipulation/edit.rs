@@ -121,6 +121,18 @@ pub struct EditSession<D> {
     error: Option<String>,
 }
 
+impl<D: Clone> EditSession<Option<D>> {
+    /// Borrow an existing module-owned draft for one synchronous dispatch.
+    /// Initialize this session with None. Outside the callback only the active
+    /// rollback snapshot is retained, even if dispatch returned an error.
+    pub fn with_draft<R>(&mut self, draft: &mut Option<D>, dispatch: impl FnOnce(&mut Self) -> R) -> R {
+        std::mem::swap(&mut self.draft, draft);
+        let result = dispatch(self);
+        std::mem::swap(&mut self.draft, draft);
+        result
+    }
+}
+
 impl<D: Clone> EditSession<D> {
     /// Supply the current canonical draft and its checked canvas description.
     /// All writable fields in this edit group advance together.

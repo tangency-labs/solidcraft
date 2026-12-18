@@ -5,6 +5,8 @@
 //! command has its geometry, so typing a number sets the value at once; Enter applies, Tab
 //! moves on, Esc cancels.
 
+pub(crate) mod extrude;
+use crate::extrude_fields::Slot;
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
 use cad_geom::det::DetMath;
@@ -731,6 +733,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         return;
     }
     quick_measure_paths(app, ui, painter, proj);
+    extrude::paint(app, ui, painter, proj);
     let Some(mut d) = app.dialog.take() else {
         crate::gizmo::cancel(ui.ctx(), sketch_move_id);
         return;
@@ -1371,25 +1374,28 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         && second_is_distance
     {
         let before = distance2.clone();
+        let shared_second = extrude::grip(app, Slot::Distance2);
         // While its text does not evaluate (cleared, or a `-` typed first) there is no arrow,
         // but the box stays below the base so the typing can be finished there.
-        let ts = crate::length_input::eval(&app.session.doc, distance2, ValueKind::Length).ok().filter(|v| v.is_finite()).and_then(|l2| {
-            drag_arrow(
-                &app.session.doc,
-                ui,
-                painter,
-                proj,
-                base,
-                bs,
-                n2,
-                l2,
-                true,
-                egui::Id::unique("sc_manipulator2"),
-                half_height,
-                0.0,
-                decimals,
-                distance2,
-            )
+        let ts = shared_second.or_else(|| {
+            crate::length_input::eval(&app.session.doc, distance2, ValueKind::Length).ok().filter(|v| v.is_finite()).and_then(|l2| {
+                drag_arrow(
+                    &app.session.doc,
+                    ui,
+                    painter,
+                    proj,
+                    base,
+                    bs,
+                    n2,
+                    l2,
+                    true,
+                    egui::Id::unique("sc_manipulator2"),
+                    half_height,
+                    0.0,
+                    decimals,
+                    distance2,
+                )
+            })
         });
         if let Some(tip) = ts {
             handles.push(arrow_grab(bs, tip));
@@ -1607,41 +1613,14 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // Holes: the depth arrow points into the material (empty depth: through all); the
     // diameter is typed in the box.
     let mut dir = dir;
-    // Extrude taper: a handle beside the arrow tip; dragging it sideways tilts the walls.
-    let mut taper_grabbed = false;
-    let cam_right = app.cam.basis().0;
-    if let (Kind::Extrude { direction: 0 | 1, distance, taper, taper_present, to_offset, smart, .. }, Some(n)) = (&mut d.kind, dir) {
-        let n = n * sign;
-        let span =
-            to_span.map(|span| span.abs() + crate::length_input::eval(&app.session.doc, to_offset, ValueKind::Length).unwrap_or(0.0)).or(all_span);
-        if let Ok(l) = span.map(Ok).unwrap_or_else(|| crate::length_input::eval(&app.session.doc, distance, ValueKind::Length))
-            && l.is_finite()
-            && l.abs() > 1e-9
-            && let Some(e) = (cam_right - n * cam_right.dot(n)).normalized()
-        {
-            let px = 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
-            let ang = crate::length_input::eval(&app.session.doc, taper, ValueKind::Angle).ok().filter(|v| v.is_finite()).unwrap_or(0.0);
-            let before = taper.clone();
-            let st = crate::open_meshing::session_world(&app.session);
-            let regions: Vec<&cad_values::Region2> = d
-                .inputs
-                .first()
-                .map(|i| &i.items[..])
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|x| match x {
-                    Sel::Profile { sketch, index } => st.sketch(*sketch).and_then(|ss| ss.profiles.get(*index)).map(|pr| &pr.region),
-                    _ => None,
-                })
-                .collect();
-            let limits = taper_limits(taper_radii_kept(&mut smart.taper_radii, &regions), l.abs());
-            taper_grabbed = taper_handle(ui, painter, proj, base - e * (40.0 * px), n * l, -e, ang, limits, taper, &mut handles);
-            if taper_grabbed {
-                ui.ctx().data_mut(|m| m.insert_temp(taper_box_id(d.opened), true));
-            }
-            if *taper != before {
-                *taper_present = true;
-            }
+    // Keep the numeric field available when no exact wall or usable view exists.
+    let taper_grabbed = extrude::taper_grabbed(app) && TOOL_WINDOW.get();
+    if taper_grabbed {
+        ui.ctx().data_mut(|m| m.insert_temp(taper_box_id(d.opened), true));
+    }
+    for slot in [Slot::Taper, Slot::Taper2] {
+        if let Some(tip) = extrude::grip(app, slot) {
+            handles.push(egui::Rect::from_center_size(tip, egui::Vec2::splat(t.space_24)));
         }
     }
     if let (Kind::Hole { depth, opts, .. }, Some(n)) = (&mut d.kind, dir) {
@@ -1839,32 +1818,37 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         let mut shown_value = format_len(&app.session.doc, half + baseline);
         let original_shown = shown_value.clone();
         let dragged = if to_span.is_some() || symmetric_scale != 1.0 { &mut shown_value } else { &mut *value };
-        let drawn = drag_arrow_to(
-            &app.session.doc,
-            ui,
-            painter,
-            proj,
-            ArrowLine {
-                base,
-                bs,
-                n,
-                l: half + baseline,
-                signed,
-                clear_px: clear,
-                look: look1,
-                max: blend_cap,
-                head_on_value,
-                give_way: second_line,
-                base_dot: base_dot && clear == 0.0 && !dot_under,
-            },
-            arrow_id,
-            half_height,
-            &stops,
-            decimals,
-            dragged,
-            [t.manipulator, t.accent],
-        );
-        if let Some((_, Some(stop), _)) = &drawn {
+        let shared = extrude::grip(app, if to_span.is_some() { Slot::ToOffset } else { Slot::Distance });
+        let drawn = shared.map(|tip| (tip, extrude::stop(app), extrude::reverse(app))).or_else(|| {
+            drag_arrow_to(
+                &app.session.doc,
+                ui,
+                painter,
+                proj,
+                ArrowLine {
+                    base,
+                    bs,
+                    n,
+                    l: half + baseline,
+                    signed,
+                    clear_px: clear,
+                    look: look1,
+                    max: blend_cap,
+                    head_on_value,
+                    give_way: second_line,
+                    base_dot: base_dot && clear == 0.0 && !dot_under,
+                },
+                arrow_id,
+                half_height,
+                &stops,
+                decimals,
+                dragged,
+                [t.manipulator, t.accent],
+            )
+        });
+        if shared.is_none()
+            && let Some((_, Some(stop), _)) = &drawn
+        {
             crate::extrude_face_snap::outline(app, painter, proj, stop);
         }
         crate::extrude_face_snap::set(drawn.as_ref().and_then(|(_, stop, _)| stop.clone()));
@@ -3884,56 +3868,6 @@ pub(crate) fn taper_radii_worked_out() -> usize {
     TAPER_RADII_WORKED_OUT.with(std::cell::Cell::get)
 }
 
-/// The taper handle: a line from `foot` along the extrude (`span`) leaning by `angle` towards
-/// `e`, with a ring at its end; dragging the ring sideways sets the angle (1° steps, Alt/Ctrl:
-/// free), within `limits` ([`taper_limits`]).
-#[allow(clippy::too_many_arguments)]
-fn taper_handle(
-    ui: &mut egui::Ui,
-    painter: &egui::Painter,
-    proj: &Proj,
-    foot: Vec3,
-    span: Vec3,
-    e: Vec3,
-    angle: f64,
-    limits: (f64, f64),
-    value: &mut String,
-    handles: &mut Vec<egui::Rect>,
-) -> bool {
-    let t = Tokens::get();
-    let l = span.len();
-    let end = foot + span + e * (l * angle.det_tan().clamp(-10.0, 10.0));
-    let (Some(fs), Some(es)) = (proj.to_screen(foot), proj.to_screen(end)) else { return false };
-    let r = crate::motion::handle(ui, egui::Rect::from_center_size(es, vec2(16.0, 16.0)), egui::Id::unique("sc_taper"), egui::Sense::DRAG);
-    handles.push(r.rect);
-    crate::scenario::publish_handle("taper", es);
-    let hot = r.hovered() || r.dragged();
-    let col = if hot { t.accent } else { t.manipulator };
-    painter.extend(crate::ui_kit::dashed_line(&[fs, es], painter.clip_rect(), Stroke::new(1.2, col), 5.0, 3.0));
-    painter.circle(es, if hot { 6.5 } else { 5.0 }, t.overlay, Stroke::new(2.0, col));
-    if hot {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-    }
-    if r.dragged()
-        && let Some(p) = r.interact_pointer_pos()
-        && let Some(s) = along(proj, p, foot + span, e)
-    {
-        crate::tool_modifiers::set_manipulator_dragging(true);
-        let mut deg = s.det_atan2(l).to_degrees();
-        let (lo, hi) = limits;
-        if crate::tool_modifiers::manipulator_free() {
-            deg = deg.clamp(lo, hi);
-        } else {
-            // Whole degrees, rounded towards zero at a limit so they stay inside it.
-            deg = deg.round().clamp(lo.ceil().min(0.0), hi.floor().max(0.0));
-        }
-        let txt = format!("{deg:.1}");
-        *value = format!("{}°", txt.trim_end_matches('0').trim_end_matches('.'));
-    }
-    // A press by another button is the view's (its menu, the camera), not a grab.
-    (r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down())) || r.dragged()
-}
-
 /// Whether the extrude window opened as `opened` ([`Dialog::opened`]) shows Taper Angle in the
 /// view's box: its taper handle was grabbed after its distance arrow (#31135).
 fn taper_box_id(opened: u64) -> egui::Id {
@@ -5568,6 +5502,22 @@ mod taper_limit_tests {
     use cad_geom::det::DetMath;
     use cad_values::{Loop2, Region2, Vec2};
     use solidcraft_engine::geom::prelude::*;
+
+    #[test]
+    fn taper_limits_follow_both_reaches_and_a_surface_hole() {
+        use super::extrude::draft_height;
+        use crate::extrude_fields::Slot::{Taper, Taper2};
+        let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, 10.0), holes: vec![Loop2::circle(Vec2::ZERO, 6.0).reversed()] };
+        let radii = taper_radii(&[&ring]);
+        let limits = |slot, linked| taper_limits(radii, draft_height(slot, -10., Some(-30.), linked).unwrap());
+        let first = limits(Taper, false);
+        let second = limits(Taper2, false);
+        assert!(first.0 < second.0 && first.1 > second.1 && first.1 < 89.);
+        assert_eq!(limits(Taper, true), second);
+        assert!(draft_height(Taper, 10., Some(-30.), false).is_none());
+        assert!(draft_height(Taper2, 10., None, false).is_none());
+        assert!(draft_height(Taper, 0., None, false).is_none());
+    }
 
     /// #1602: a drag stops just short of the taper that closes the profile, either way.
     #[test]

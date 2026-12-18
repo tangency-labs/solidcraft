@@ -67,6 +67,11 @@ impl Mark {
         grip.is_finite().then_some(grip)
     }
 
+    /// Screen length for resolving overlapping stems in one pane.
+    pub fn stem_length(&self) -> Option<f32> {
+        Some(separation(self.pivot(), self.grip()?))
+    }
+
     pub fn hit(&self, point: Pos2, precision: PointerPrecision) -> bool {
         let radius = hit_radius(precision);
         self.grip().is_some_and(|p| separation(p, point) <= radius)

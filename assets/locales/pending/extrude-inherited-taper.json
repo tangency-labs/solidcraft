@@ -1,0 +1,26 @@
+{
+  "en": {
+    "ui.extrude_inherited_taper": "Uses the first taper angle until you enter a second angle."
+  },
+  "ar": {
+    "ui.extrude_inherited_taper": "تُستخدم زاوية الاستدقاق الأولى حتى تُدخل زاوية ثانية."
+  },
+  "de": {
+    "ui.extrude_inherited_taper": "Der erste Verjüngungswinkel gilt, bis Sie einen zweiten Winkel eingeben."
+  },
+  "he": {
+    "ui.extrude_inherited_taper": "זווית השיפוע הראשונה משמשת עד להזנת זווית שנייה."
+  },
+  "ja": {
+    "ui.extrude_inherited_taper": "2 番目の角度を入力するまで、最初のテーパ角度を使用します。"
+  },
+  "ko": {
+    "ui.extrude_inherited_taper": "두 번째 각도를 입력할 때까지 첫 번째 테이퍼 각도를 사용합니다."
+  },
+  "vi": {
+    "ui.extrude_inherited_taper": "Dùng góc côn thứ nhất cho đến khi bạn nhập góc thứ hai."
+  },
+  "zh": {
+    "ui.extrude_inherited_taper": "输入第二个角度前，使用第一个锥角。"
+  }
+}

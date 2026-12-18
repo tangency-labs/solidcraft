@@ -225,6 +225,70 @@ pub fn quantise(value: f64, step: f64) -> Option<f64> {
     (count.abs() <= 4_503_599_627_370_496.0 && rounded.is_finite()).then_some(rounded)
 }
 
+/// Relation between the field length and a visible endpoint. A symmetric
+/// total advances the endpoint by half the input. The datum for an offset
+/// is displaced from the plane where the absolute grid starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpanMap {
+    scale: f64,
+    baseline: f64,
+}
+
+impl SpanMap {
+    /// Require a finite grid baseline and a positive display scale.
+    pub fn new(scale: f64, baseline: f64) -> Option<Self> {
+        (scale.is_finite() && scale > 0. && baseline.is_finite())
+            .then_some(Self { scale, baseline })
+    }
+
+    /// Distance from the operation datum, for projecting and grabbing.
+    pub fn display(self, field: f64) -> Option<f64> {
+        let v = field * self.scale;
+        v.is_finite().then_some(v)
+    }
+
+    /// Distance from the grid origin, for face stops and absolute snapping.
+    pub fn endpoint(self, field: f64) -> Option<f64> {
+        let v = self.display(field)? + self.baseline;
+        v.is_finite().then_some(v)
+    }
+
+    /// Apply displacement without adding and subtracting a distant datum.
+    pub fn moved(self, start: f64, travel: f64) -> Option<f64> {
+        let field = start + travel / self.scale;
+        self.display(field)?;
+        Some(field)
+    }
+
+    /// Convert a snapped endpoint back into the authored field length.
+    pub fn field(self, endpoint: f64) -> Option<f64> {
+        let field = (endpoint - self.baseline) / self.scale;
+        field.is_finite().then_some(field)
+    }
+}
+
+/// Nearest whole step within the inclusive limits. Clamping to a partial
+/// step would let the displayed rounded value cross a physical limit.
+pub fn quantise_bounded(value: f64, step: f64, min: Option<f64>, max: Option<f64>) -> Option<f64> {
+    let snapped = quantise(value, step)?;
+    if min.is_some_and(|v| !v.is_finite()) || max.is_some_and(|v| !v.is_finite()) {
+        return None;
+    }
+    let bounded = if let Some(lo) = min
+        && snapped < lo
+    {
+        (lo / step).ceil() * step
+    } else if let Some(hi) = max
+        && snapped > hi
+    {
+        (hi / step).floor() * step
+    } else {
+        snapped
+    };
+    let result = quantise(bounded, step)?;
+    (min.is_none_or(|lo| result >= lo) && max.is_none_or(|hi| result <= hi)).then_some(result)
+}
+
 /// Quantisation of a scalar coordinate. All quantities use the same units.
 #[derive(Clone, Copy, Debug)]
 pub enum Snap<'a> {
@@ -307,6 +371,23 @@ impl Snap<'_> {
 mod tests {
     use super::*;
     use std::f64::consts::FRAC_PI_2;
+
+    #[test]
+    fn endpoint_mapping_keeps_free_motion_local_and_rejects_overflow() {
+        let map = SpanMap::new(0.5, 20.).unwrap();
+        assert_eq!(map.display(12.), Some(6.));
+        assert_eq!(map.endpoint(12.), Some(26.));
+        assert_eq!(map.field(29.), Some(18.));
+        assert_eq!(map.moved(12., 3.), Some(18.));
+        assert_eq!(SpanMap::new(1., 1e25).unwrap().moved(2., 0.25), Some(2.25));
+        assert!(SpanMap::new(f64::INFINITY, 0.).is_none());
+        assert!(SpanMap::new(1., f64::NAN).is_none());
+        assert!(map.field(f64::MAX).is_none());
+        assert!(map.moved(0., f64::MAX).is_none());
+        assert_eq!(quantise_bounded(3., 1., None, Some(2.8)), Some(2.));
+        assert_eq!(quantise_bounded(-3., 1., Some(-2.8), None), Some(-2.));
+        assert!(quantise_bounded(1., 1., Some(0.25), Some(0.75)).is_none());
+    }
 
     #[test]
     fn a_quarter_turn_about_a_reversed_axis_has_negative_travel() {

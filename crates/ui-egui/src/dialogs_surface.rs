@@ -520,7 +520,7 @@ const EXTRUDE_SIDES: [(&str, &str); 3] = [("One Side", "positive"), ("Symmetric"
 
 /// Whether a surface extrude to the side `direction` (an index into [`EXTRUDE_SIDES`]) takes a
 /// taper: One Side and Flipped do, Symmetric does not yet.
-fn extrude_tapers(direction: usize) -> bool {
+pub(crate) fn extrude_tapers(direction: usize) -> bool {
     direction != 1
 }
 

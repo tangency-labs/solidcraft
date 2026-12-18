@@ -9,8 +9,8 @@
 pub mod coverage;
 
 use self::ResolveError::{InvalidOperation, InvalidSnap, NonFinite, Unavailable};
-use cad_geom::displacement::{Axis, Pair, Turn, orientation_base};
-pub use cad_geom::displacement::{Sample, Snap, Triple};
+use cad_geom::displacement::{Axis, Pair, Turn, orientation_base, quantise_bounded};
+pub use cad_geom::displacement::{Sample, Snap, SpanMap, Triple};
 use solidcraft_kernel::lines::line_line_closest;
 use solidcraft_ui_intent::NodeId;
 use solidcraft_ui_intent::manipulation::{Binding, Candidate, Datum, ManipulationSet, Motion, TurnDomain, Unit};
@@ -105,6 +105,57 @@ impl Resolver {
     /// The reference and frame provenance remain available to the owner.
     pub fn datum(&self) -> &Datum {
         &self.datum
+    }
+
+    /// Resolve a span whose visible endpoint differs from the field length.
+    /// Steps apply to the endpoint measured from the grid origin. The host
+    /// can select a nearby exact face in those same coordinates. Named
+    /// targets remain absolute field values, as in [Self::resolve].
+    pub fn resolve_endpoint(
+        &self,
+        sample: Sample,
+        map: SpanMap,
+        snap: Snap<'_>,
+        nearest: impl FnOnce(f64) -> Option<f64>,
+    ) -> Result<Candidate, ResolveError> {
+        if !sample.is_finite() {
+            return Err(NonFinite);
+        }
+        let Constraint::Span { length, axis } = &self.constraint else { return Err(InvalidOperation) };
+        let travel = axis.travel(sample).ok_or(Unavailable)?;
+        let value = if let Snap::Step(_) = snap {
+            let field = map.moved(length.start, travel).ok_or(NonFinite)?;
+            let end = map.endpoint(field).ok_or(NonFinite)?;
+            let grid = snap.apply(0., end, None).ok_or(InvalidSnap)?;
+            if let Some(target) = nearest(end) {
+                map.field(target).filter(|n| length.binding.accepts(*n)).ok_or(InvalidSnap)?
+            } else {
+                map.field(grid)
+                    .ok_or(InvalidSnap)?
+                    .clamp(length.binding.min.unwrap_or(f64::NEG_INFINITY), length.binding.max.unwrap_or(f64::INFINITY))
+            }
+        } else {
+            length.resolve(map.moved(0., travel).ok_or(NonFinite)?, snap, None)?
+        };
+        if !length.binding.accepts(value) || map.endpoint(value).is_none() {
+            return Err(NonFinite);
+        }
+        Ok(Candidate::Span(value))
+    }
+
+    /// Draft and other bounded sweeps snap to an absolute angle. A failed
+    /// step or empty grid leaves the previous winding and sample intact.
+    pub fn resolve_sweep(&mut self, sample: Sample, snap: Snap<'_>) -> Result<Candidate, ResolveError> {
+        if !sample.is_finite() {
+            return Err(NonFinite);
+        }
+        let Constraint::Turn { angle, turn, domain: TurnDomain::Sweep } = &mut self.constraint else { return Err(InvalidOperation) };
+        let Snap::Step(step) = snap else { return self.resolve(sample, snap) };
+        let (next, travel) = turn.advance(sample).ok_or(Unavailable)?;
+        let raw = Snap::Free.apply(angle.start, travel, None).ok_or(NonFinite)?;
+        let value = quantise_bounded(raw, step, angle.binding.min, angle.binding.max).filter(|n| angle.binding.accepts(*n)).ok_or(InvalidSnap)?;
+        *turn = next;
+        Ok(Candidate::Turn(value))
     }
 
     /// Resolve every ordered sample before coalescing intermediate updates.

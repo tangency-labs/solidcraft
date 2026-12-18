@@ -17,6 +17,8 @@ pub fn available(app: &SolveApp) -> bool {
 /// preference. An operation is never converted into a document selection.
 #[derive(Clone, Debug)]
 pub struct Choices {
+    pub(crate) point: Pos2,
+    pub(crate) precision: solidcraft_ui_intent::PointerPrecision,
     pub marks: Vec<Key>,
     pub model: Vec<select_other::Row>,
 }
@@ -37,7 +39,12 @@ impl Index {
         if marks.is_empty() || crate::canvas::owns_pointer(app, &self.proj, press.point) {
             return None;
         }
-        Some(Choices { marks: marks.into_iter().cloned().collect(), model: select_other::rows(app, &self.proj, press.point) })
+        Some(Choices {
+            point: press.point,
+            precision: press.precision,
+            marks: marks.into_iter().cloned().collect(),
+            model: select_other::rows(app, &self.proj, press.point),
+        })
     }
 }
 
@@ -70,7 +77,7 @@ impl Drag {
             _ => None,
         }))?;
         let input = Sample::Point([at.x, at.y, at.z]);
-        self.resolver.resolve(input, Snap::Free).ok()
+        self.resolve_sample(input, Snap::Free).ok()
     }
 
     /// After snap_wake::update, use the active input's point policy before the

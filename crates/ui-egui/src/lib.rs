@@ -293,9 +293,11 @@ mod extrude_auto_to_object_tests;
 #[cfg(test)]
 mod extrude_edit_tests;
 mod extrude_face_snap;
+mod extrude_fields;
 #[cfg(test)]
 mod extrude_new_sketch_tests;
 mod extrude_preview;
+mod extrude_session;
 mod file_kind_start;
 mod file_load;
 mod file_picker;
@@ -1071,6 +1073,7 @@ pub struct SolveApp {
     pub(crate) ink_diameter: f64,
     pub(crate) ink_sketches: std::collections::BTreeMap<u64, u64>,
     pub dialog: Option<dialogs::Dialog>,
+    pub(crate) extrude_session: extrude_session::State,
     /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
     pub(crate) snaps: dialogs_assembly::SnapMemo,
     /// Each command dialog's options and values as last applied (this session only).
@@ -1629,6 +1632,7 @@ impl SolveApp {
             ink_diameter: solidcraft_engine::sketch::DEFAULT_INK_DIAMETER,
             ink_sketches: Default::default(),
             dialog: None,
+            extrude_session: Default::default(),
             snaps: Default::default(),
             remembered_commands: Vec::new(),
             last_fillet_radius: String::new(),

@@ -601,3 +601,37 @@ mod conformance {
         assert!(no_input.operations.iter().all(|(_, route)| *route == Route::Unsupported(Reason::NoInput)));
     }
 }
+
+#[test]
+fn endpoint_mapping_snaps_absolute_spans_and_rechecks_face_limits() {
+    use solidcraft_manipulation::SpanMap;
+    let mut set = description(Motion::Span { length: id("a"), direction: X });
+    set.bindings[0].max = Some(20.);
+    let r = Resolver::begin(&set, &id("edit"), Candidate::Span(12.), ray(6., 0.)).unwrap();
+    let map = SpanMap::new(0.5, 10.25).unwrap();
+    let sample = ray(8.9, 0.);
+    let resolve = |snap, target| r.resolve_endpoint(sample, map, snap, |_| target);
+    assert_eq!(resolve(Snap::Step(1.), None), Ok(Candidate::Span(17.5)));
+    assert_eq!(resolve(Snap::Step(1.), Some(19.25)), Ok(Candidate::Span(18.)));
+    assert_eq!(resolve(Snap::Step(1.), Some(22.)), Err(InvalidSnap));
+    assert_eq!(resolve(Snap::Step(1.), Some(f64::NAN)), Err(InvalidSnap));
+    let Candidate::Span(n) = resolve(Snap::Free, Some(22.)).unwrap() else { panic!() };
+    close(n, 17.8);
+    assert_eq!(resolve(Snap::Targets { values: &[18.], tolerance: 0.25 }, None), Ok(Candidate::Span(18.)));
+    for step in [0., -1., 1e-30, f64::INFINITY, f64::NAN] {
+        assert_eq!(resolve(Snap::Step(step), Some(19.25)), Err(InvalidSnap));
+    }
+}
+
+#[test]
+fn endpoint_mapping_rounds_sweeps_inwards_without_advancing_on_invalid_steps() {
+    let mut set = description(Motion::Turn { angle: id("angle"), axis: Z, domain: TurnDomain::Sweep });
+    set.bindings[2].max = Some(1.7);
+    let mut r = Resolver::begin(&set, &id("edit"), Candidate::Turn(0.25), Sample::Point(X)).unwrap();
+    for step in [0., -1., 1e-30, f64::INFINITY, f64::NAN] {
+        assert_eq!(r.resolve_sweep(Sample::Point(Y), Snap::Step(step)), Err(InvalidSnap));
+    }
+    assert_eq!(r.resolve_sweep(Sample::Point([0., -1., 0.]), Snap::Step(1.)), Ok(Candidate::Turn(-1.)));
+    let mut r = Resolver::begin(&set, &id("edit"), Candidate::Turn(0.25), Sample::Point(X)).unwrap();
+    assert_eq!(r.resolve_sweep(Sample::Point(Y), Snap::Step(1.)), Ok(Candidate::Turn(1.)));
+}
