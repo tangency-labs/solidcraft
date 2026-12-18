@@ -5785,3 +5785,29 @@ fn exact_tangent_balls_meet_without_reference_meshes() {
     assert!(a.meets(&b).unwrap());
     assert_eq!(a.meets_each(&[b]).unwrap(), vec![true]);
 }
+
+/// #34750 (#31835): a 30/8 torus at (100000, -200000, 50000), less a box from 7.99998 above its
+/// centre up. The box's floor crosses the top of the tube in two circles 0.0179 either side of
+/// the centre circle, and between them the tube's band lies within 2e-5 of the floor all round,
+/// proved and merged as a ball's band on a cone's axis (solidcore's docs/booleans.md §6). The cut
+/// was refused as not a closed solid; it is the torus less the cap, 2π² a b² − 2π a A, with A
+/// the area of the tube's segment past d = 7.99998, b² (x − sin x) / 2 for x = 2 asin(w / b),
+/// w = √(b² − d²).
+#[test]
+fn a_torus_cut_a_hair_below_its_top_keeps_the_rest() {
+    let centre = Vec3::new(100000.0, -200000.0, 50000.0);
+    let (a, b, floor) = (30.0, 8.0, 50007.99998);
+    let corner = Vec3::new(99954.0, -200046.0, floor);
+    let block = box_solid(corner, corner + Vec3::new(92.0, 92.0, 8.00002)).unwrap();
+    let cut = boolean(&torus(centre, a, b).unwrap(), &block, BoolOp::Cut).unwrap_or_else(|e| panic!("{e}")).unwrap();
+    assert!(cut.validity().is_empty(), "{:?}", cut.validity());
+    assert_eq!(cut.record().shells.len(), 1);
+    let d = floor - centre.z;
+    let w = ((b - d) * (b + d)).sqrt();
+    // x − sin x as its series: x is under 1e-2
+    let x = 2.0 * (w / b).asin();
+    let x_less_sin = x.powi(3) / 6.0 - x.powi(5) / 120.0 + x.powi(7) / 5040.0;
+    let want = 2.0 * PI * PI * a * b * b - PI * a * b * b * x_less_sin;
+    let volume = measure(&cut).unwrap().volume;
+    assert!((volume - want).abs() < 1e-10 * want, "{volume} vs {want}");
+}
