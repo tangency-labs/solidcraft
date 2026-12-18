@@ -224,6 +224,13 @@ impl ManipulationSet {
                 Motion::Translate { offsets, directions } => {
                     driver(&offsets[0], Unit::Millimetres, &directions[0])?;
                     driver(&offsets[1], Unit::Millimetres, &directions[1])?;
+                    // Use the resolver's basis test before advertising a plane to any host.
+                    let [Some(u), Some(v)] = directions.map(cad_geom::affine::directed_unit) else {
+                        return Err(format!("invalid basis at {}", op.id));
+                    };
+                    if cad_geom::frame::frame(u, v).is_none() {
+                        return Err(format!("collinear translation axes at {}", op.id));
+                    }
                 }
             }
         }

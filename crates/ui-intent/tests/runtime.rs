@@ -20,6 +20,7 @@ struct Context {
     row_badges: Vec<Node>,
     details_removed: bool,
     inline: Option<RowWindow>,
+    retained: Option<std::sync::Arc<Described>>,
 }
 
 struct Counter {
@@ -38,6 +39,12 @@ impl Module<Context> for Counter {
 
     fn instance(&self) -> InstanceEpoch {
         InstanceEpoch { module: self.id.to_string(), instance: self.session }
+    }
+
+    fn placement(&self, cx: &Context) -> std::sync::Arc<Described> {
+        cx.retained.clone().unwrap_or_else(|| {
+            std::sync::Arc::new(Described { module: self.id.clone(), role: self.role(), instance: self.instance(), root: self.describe(cx) })
+        })
     }
 
     fn describe(&self, cx: &Context) -> Node {
@@ -433,6 +440,8 @@ fn invalidated_rows_cannot_return_through_old_frames_or_placements() {
     runtime.rows(&cx, &list, 7, 1).unwrap();
     let frame = runtime.describe_all(&cx);
     let placement = &frame.modules[0];
+    let retained = runtime.placement(&cx, "counter", None).unwrap();
+    cx.retained = Some(retained.clone());
     let row = Intent { node: id("counter/items/6"), ..intent(Act::Focus, Phase::Commit) };
     let other = Intent { node: id("counter/items/7"), ..intent(Act::Focus, Phase::Commit) };
     let revoke = Intent { node: id("counter/more"), ..intent(Act::Activate, Phase::Commit) };
@@ -447,6 +456,13 @@ fn invalidated_rows_cannot_return_through_old_frames_or_placements() {
     let report = runtime.dispatch_placement(&mut cx, placement, &mut host);
     assert_eq!(report.unroutable, std::slice::from_ref(&row));
     assert_eq!(cx.seen, [other]);
+
+    // A second host has never seen this retained placement. It must not
+    // restore the removed inline row by requesting the same Arc again.
+    let requested = runtime.placement(&cx, "counter", None).unwrap();
+    assert!(std::sync::Arc::ptr_eq(&requested, &retained));
+    sink.post(row.clone()).unwrap();
+    assert_eq!(runtime.dispatch_placement(&mut cx, &requested, &mut host).unroutable, std::slice::from_ref(&row));
 
     // A validated description can restore the inline row. A subsequent
     // invalidation can also be lifted by fetching just that window again.
@@ -750,23 +766,42 @@ mod manipulation_edits {
     }
 
     #[test]
-    fn invalid_final_pair_never_partially_mutates_or_commits_the_draft() {
+    fn invalid_final_pair_restores_the_original_draft_and_allows_a_fresh_capture() {
+        for xy in [[-1.0, 1.0], [18.0, 9.0]] {
+            let mut cx = session(1);
+            cx.handle(FIRST, begin(), reduce).unwrap();
+            cx.handle(FIRST, update(1, [5.0, 6.0]), reduce).unwrap();
+            let preview = cx.preview().unwrap().clone();
+            assert_eq!(cx.handle(FIRST, commit(2, xy), reduce), Err(Rejection::Invalid));
+            assert_eq!(cx.draft(), &initial());
+            assert_eq!(cx.revision(), TOKEN.revision + 2);
+            assert!(!cx.accepts_preview(&preview));
+            assert!(cx.preview().is_none());
+            assert!(!cx.can_apply());
+            assert!(!cx.is_editing());
+            assert!(cx.error().is_some());
+            assert!(matches!(cx.handle(FIRST, commit(3, [1.0, 2.0]), reduce), Err(Rejection::Stale(_))));
+            assert!(matches!(cx.handle(FIRST, begin(), reduce), Err(Rejection::Stale(_))));
+            let capture = Capture { id: 9, revision: cx.revision() };
+            cx.handle(SECOND, send(Edit::Begin { operation: id("panel/slide"), capture }), reduce).unwrap();
+            cx.handle(SECOND, send(Edit::Commit { capture, sequence: 1, value: Candidate::Translate([6.0, 7.0]) }), reduce).unwrap();
+            assert!(cx.can_apply());
+            assert_eq!(cx.draft().xy, [6.0, 7.0]);
+            assert_eq!(cx.draft().sum, 13.0);
+        }
+    }
+
+    #[test]
+    fn rejected_live_pair_keeps_its_capture_for_correction() {
         let mut cx = session(1);
         cx.handle(FIRST, begin(), reduce).unwrap();
         cx.handle(FIRST, update(1, [5.0, 6.0]), reduce).unwrap();
-        let last = cx.draft().clone();
-        assert_eq!(cx.handle(FIRST, commit(2, [-1.0, 1.0]), reduce), Err(Rejection::Invalid));
-        assert_eq!(cx.handle(FIRST, commit(3, [18.0, 9.0]), reduce), Err(Rejection::Invalid));
-        assert_eq!(cx.draft(), &last);
-        assert_eq!(cx.revision(), 4);
+        assert_eq!(cx.handle(FIRST, update(2, [18.0, 9.0]), reduce), Err(Rejection::Invalid));
+        assert!(cx.is_editing());
+        assert_eq!(cx.draft().xy, [5.0, 6.0]);
         assert!(cx.preview().is_none());
-        assert!(!cx.can_apply());
-        assert!(cx.error().is_some());
-        assert!(matches!(cx.handle(FIRST, commit(2, [1.0, 2.0]), reduce), Err(Rejection::Stale(_))));
-        cx.handle(FIRST, commit(4, [6.0, 7.0]), reduce).unwrap();
+        cx.handle(FIRST, commit(3, [1.0, 2.0]), reduce).unwrap();
         assert!(cx.can_apply());
-        assert_eq!(cx.draft().xy, [6.0, 7.0]);
-        assert_eq!(cx.draft().sum, 13.0);
     }
 
     #[test]
@@ -796,7 +831,7 @@ mod manipulation_edits {
         assert_eq!(cx.handle(FIRST, wrong_unit, reduce), Err(Rejection::Invalid));
         assert_eq!(cx.draft(), &initial());
         assert!(!cx.can_apply());
-        cx.handle(FIRST, send(Edit::Cancel { capture: TOKEN }), reduce).unwrap();
+        assert!(matches!(cx.handle(FIRST, send(Edit::Cancel { capture: TOKEN }), reduce), Err(Rejection::Stale(_))));
         let nan = exact(f64::NAN, Phase::Commit);
         assert_eq!(cx.handle(FIRST, nan, reduce), Err(Rejection::Invalid));
         assert_eq!(cx.draft(), &initial());
@@ -930,7 +965,10 @@ mod manipulation_edits {
         assert!(!cx.accepts_preview(&preview));
         assert!(cx.error().is_some());
         assert!(matches!(cx.handle(FIRST, update(2, [1.0, 1.0]), reduce), Err(Rejection::Stale(_))));
-        cx.handle(FIRST, commit(4, [1.0, 1.0]), reduce).unwrap();
+        assert_eq!(cx.draft(), &initial());
+        assert!(matches!(cx.handle(FIRST, commit(4, [1.0, 1.0]), reduce), Err(Rejection::Stale(_))));
+        cx.handle(FIRST, exact(7.0, Phase::Commit), reduce).unwrap();
+        assert_eq!(cx.draft().xy, [7.0, 3.0]);
         assert!(cx.can_apply());
     }
 

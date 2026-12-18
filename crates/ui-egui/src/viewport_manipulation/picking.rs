@@ -22,6 +22,11 @@ pub struct Choices {
 }
 
 impl Index {
+    /// Preserve snap-wake distance order among points in this pane.
+    pub(crate) fn first_in_view(&self, mut points: impl Iterator<Item = cad_values::Vec3>) -> Option<cad_values::Vec3> {
+        points.find(|&at| self.proj.to_screen(at).is_some_and(|p| self.proj.rect.contains(p)))
+    }
+
     /// Call on a primary press or an explicit disambiguation request, never
     /// on every hover. Recheck availability and visibility before Begin.
     pub fn choices(&self, app: &SolveApp, press: Press, visible: impl Fn(&Key) -> bool) -> Option<Choices> {
@@ -59,12 +64,11 @@ impl Drag {
         // hits filters hidden sources, respects reach and orders by distance.
         // Fall back to the ordinary pointer if this point is inadmissible
         // (for example the centre of a turn). A failed solve cannot advance it.
-        let (_, viewport::Hit::Vertex { point: at, .. }, _) = snap_wake::hits(app, &self.proj, point).into_iter().next()? else {
-            return None;
-        };
-        if !self.proj.rect.contains(self.proj.to_screen(at)?) {
-            return None;
-        }
+        let hits = snap_wake::hits(app, &self.proj, point);
+        let at = index.first_in_view(hits.into_iter().filter_map(|(_, hit, _)| match hit {
+            viewport::Hit::Vertex { point, .. } => Some(point),
+            _ => None,
+        }))?;
         let input = Sample::Point([at.x, at.y, at.z]);
         self.resolver.resolve(input, Snap::Free).ok()
     }

@@ -1710,6 +1710,10 @@ fn viewport_manipulation_fixture_routes_only_the_chosen_view_and_rolls_back_lost
     let second = InstanceEpoch { instance: 2, ..instance.clone() };
     index.add(&second, &canvas).unwrap();
     assert_eq!(index.marks().count(), 6);
+    let off = proj.ray(rect.right_center() + vec2(2.0, 0.0)).0;
+    let on = proj.ray(rect.right_center() - vec2(6.0, 0.0)).0;
+    assert_eq!(index.first_in_view([off, on].into_iter()), Some(on));
+    assert_eq!(index.first_in_view([off].into_iter()), None);
     let (key, span) = index.marks().next().unwrap();
     let point = span.grip().unwrap();
     let press = Press { view, point, owner: Owner::Primary, precision: PointerPrecision::Fine };
@@ -1892,6 +1896,7 @@ fn viewport_manipulation_input(
     let mut queue = IntentQueue::new();
     let sink = queue.sink(HostInstance::default());
     let mut serial = 0u32;
+    let overlap = std::cell::Cell::new(false);
     let mut frame = |h: &mut Harness, router: &mut Router, events: Vec<Event>, pointers: PointerFrame| {
         serial += 1;
         let mut raw = egui::RawInput { screen_rect: Some(rect), time: Some(f64::from(serial) / 60.0), focused: true, events, ..Default::default() };
@@ -1903,7 +1908,7 @@ fn viewport_manipulation_input(
             h.app.viewport.rect = Some(rect);
             let nav = crate::navigation::handle(&mut h.app, ui, rect, &surface, crate::navigation::NavCaps::MODEL);
             let input = Input { app: &h.app, ui, surface: &surface, camera: (&nav).into(), sink: &sink, snap: Snap::Step(1.0) };
-            let route = router.route(index, &input, u64::from(serial), |k| k == key).unwrap();
+            let route = router.route(index, &input, u64::from(serial), |k| k == key || overlap.get()).unwrap();
             if result.is_none() {
                 result = Some(route);
             }
@@ -1930,6 +1935,60 @@ fn viewport_manipulation_input(
     let Act::Canvas(begin) = &messages[0].intent.act else { panic!("expected canvas") };
     let Edit::Begin { capture, .. } = serde_json::from_value(begin.clone()).unwrap() else { panic!("expected begin") };
     assert_eq!(capture.id, start_serial);
+
+    // A release can be followed by unrelated cursor motion before paint.
+    // Whether the first drag move had a frame of its own or travelled with
+    // Up, use the same release point and settle the same operation once.
+    let mouse = |phase, at| PointerEvent {
+        buttons: u16::from(phase == Phase::Down),
+        button: (phase != Phase::Move).then_some(0),
+        ..PointerEvent::new(Source::Mouse, 12, phase, at, 0.0)
+    };
+    for already_dragging in [false, true] {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(point), PointerFrame::default());
+        let down = PointerFrame { events: vec![mouse(Phase::Down, point)], ..Default::default() };
+        assert!(matches!(frame(&mut h, &mut router, pointer(point, true), down), Route::Pending));
+        assert_eq!(router.pending_key(), Some(key));
+        if already_dragging {
+            assert!(matches!(frame(&mut h, &mut router, motion(destination), PointerFrame::default()), Route::Live(_)));
+        }
+        let mut events = motion(destination);
+        events.extend(pointer(destination, false));
+        events.extend(motion(point));
+        let up = PointerFrame { events: vec![mouse(Phase::Up, destination), mouse(Phase::Move, point)], ..Default::default() };
+        assert!(matches!(frame(&mut h,&mut router,events,up),Route::Commit(Candidate::Span(n)) if n==18.0));
+        assert!(router.pending_key().is_none() && router.drag().is_none());
+        let messages = queue.drain();
+        assert_eq!(messages.len(), if already_dragging { 3 } else { 2 });
+        let Act::Canvas(begin) = &messages[0].intent.act else { panic!("expected canvas") };
+        let Edit::Begin { operation, capture } = serde_json::from_value(begin.clone()).unwrap() else { panic!("expected begin") };
+        assert_eq!(operation, key.operation);
+        let Act::Canvas(end) = &messages.last().unwrap().intent.act else { panic!("expected canvas") };
+        let Edit::Commit { capture: committed, value, .. } = serde_json::from_value(end.clone()).unwrap() else { panic!("expected commit") };
+        assert_eq!(committed, capture);
+        assert_eq!(value, Candidate::Span(18.));
+    }
+
+    // One-frame click followed by motion onto two overlapping marks. The
+    // reverse order also matters: a click on the marks must still open them.
+    overlap.set(true);
+    let away = point + vec2(0., 60.);
+    for (down, after, pick) in [(away, point, false), (point, away, true)] {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(down), PointerFrame::default());
+        let mut events = pointer(down, true);
+        events.extend(pointer(down, false));
+        events.extend(motion(after));
+        let route = frame(&mut h, &mut router, events, PointerFrame::default());
+        if pick {
+            assert!(matches!(route,Route::Choose(list) if list.marks.len()==2));
+        } else {
+            assert!(matches!(route, Route::Pass));
+        }
+        assert!(queue.drain().is_empty());
+    }
+    overlap.set(false);
 
     for blocked in 0..4 {
         let (mut h, mut router) = ready();
@@ -1978,14 +2037,21 @@ fn viewport_manipulation_input(
 
     // A touch pointer may precede its touch stream. In Pencil mode wait
     // for the filtered tap. While the pen is down even that tap is suppressed.
-    for pen in [false, true] {
+    let tokens = solidcraft_theme::Tokens::get();
+    let coarse_only = point + vec2(0., (tokens.space_10 + tokens.space_24) * 0.5);
+    let (mut h, mut router) = ready();
+    h.app.preferences.pencil_mode = true;
+    frame(&mut h, &mut router, motion(coarse_only), PointerFrame::default());
+    let mut click = pointer(coarse_only, true);
+    click.extend(pointer(coarse_only, false));
+    assert!(matches!(frame(&mut h, &mut router, click, PointerFrame::default()), Route::Pass));
+    for (pen, finger) in [(false, point), (false, coarse_only), (true, destination)] {
         let (mut h, mut router) = ready();
         h.app.preferences.pencil_mode = true;
         frame(&mut h, &mut router, motion(point), PointerFrame::default());
         if pen {
             frame(&mut h, &mut router, pointer(point, true), tip(Phase::Down));
         }
-        let finger = if pen { destination } else { point };
         let touch = |phase| Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(7), phase, pos: finger, force: None };
         let down = stream(PointerEvent::new(Source::Touch, 7, Phase::Down, finger, 0.0));
         frame(&mut h, &mut router, pointer(finger, true), down);

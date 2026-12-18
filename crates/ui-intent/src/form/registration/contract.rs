@@ -4,7 +4,7 @@
 //! mode where that slot is absent must still say why it is inactive.
 use crate::NodeId;
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Default)]
 pub(super) struct Contract {
@@ -17,6 +17,9 @@ impl Contract {
         let mut result = Self::default();
         let mut remaining = 8192;
         if let Modes::Finite(modes) = result.visit(root, root, "", 0, &mut remaining)? {
+            if modes.is_empty() {
+                return Err("disjoint mode constraints".into());
+            }
             result.modes = modes;
         }
         Ok(result)
@@ -47,7 +50,7 @@ impl Contract {
                     constraint.insert(NodeId::new(mode).map_err(|e| format!("invalid mode {mode}: {e}"))?);
                 }
                 if !constraint.is_empty() {
-                    modes.intersect(Modes::Finite(constraint))?;
+                    modes.intersect(Modes::Finite(constraint));
                 }
             }
         }
@@ -59,21 +62,23 @@ impl Contract {
                 .and_then(|r| r.strip_prefix('#'))
                 .and_then(|pointer| root.pointer(pointer))
                 .ok_or_else(|| format!("unresolved input reference {reference} at {path}"))?;
-            modes.intersect(self.visit(root, target, path, depth + 1, remaining)?)?;
+            modes.intersect(self.visit(root, target, path, depth + 1, remaining)?);
             nested = true;
         }
         for kind in ["allOf", "anyOf", "oneOf"] {
             if let Some(branches) = schema.get(kind) {
-                let mut alternatives = Modes::Absent;
+                let mut alternatives = Vec::new();
                 for branch in branches.as_array().filter(|v| !v.is_empty()).ok_or_else(|| format!("invalid {kind} at {path}"))? {
                     let branch_modes = self.visit(root, branch, path, depth + 1, remaining)?;
                     if kind == "allOf" {
-                        modes.intersect(branch_modes)?;
+                        modes.intersect(branch_modes);
                     } else {
-                        alternatives.extend(branch_modes);
+                        alternatives.push(branch_modes);
                     }
                 }
-                modes.intersect(alternatives)?;
+                // Object branches may also be distinguished by other fields.
+                // Count exclusive matches only on the discriminator itself.
+                modes.intersect(Modes::alternatives(alternatives, kind == "oneOf" && path == "mode"));
                 nested = true;
             }
         }
@@ -83,7 +88,7 @@ impl Contract {
                     return Err(format!("ambiguous input name {name:?} at {path}"));
                 }
                 let key = if path.is_empty() { name.clone() } else { format!("{path}.{name}") };
-                modes.intersect(self.visit(root, child, &key, depth + 1, remaining)?)?;
+                modes.intersect(self.visit(root, child, &key, depth + 1, remaining)?);
             }
             nested = true;
         }
@@ -112,7 +117,7 @@ impl Contract {
                 && schema.get("const").is_none()
                 && (schema["type"] == "string" || schema["type"].as_array().is_some_and(|types| types.iter().any(|ty| ty == "string")))
             {
-                modes = Modes::Open;
+                modes = Modes::Open(BTreeSet::new());
             }
             self.parameters.insert(path.to_owned());
         }
@@ -120,35 +125,60 @@ impl Contract {
     }
 }
 
-// A nullable or absent alternative adds no mode names. A free string
-// admits arbitrary names, unless a sibling constraint restricts it.
+// A nullable or absent alternative adds no string names. Open carries
+// exclusions, so a later allOf can narrow an open oneOf correctly.
 enum Modes {
     Absent,
-    Open,
+    Open(BTreeSet<NodeId>),
     Finite(BTreeSet<NodeId>),
 }
 
 impl Modes {
-    fn extend(&mut self, alternative: Self) {
-        match (&mut *self, alternative) {
-            (Self::Finite(names), Self::Finite(other)) => names.extend(other),
-            (_, Self::Open) => *self = Self::Open,
-            (Self::Absent, other) => *self = other,
-            _ => {}
-        }
-    }
-
-    fn intersect(&mut self, constraint: Self) -> Result<(), String> {
-        match (&mut *self, constraint) {
-            (Self::Finite(names), Self::Finite(other)) => {
-                names.retain(|name| other.contains(name));
-                if names.is_empty() {
-                    return Err("disjoint mode constraints".into());
+    fn alternatives(branches: Vec<Self>, exclusive: bool) -> Self {
+        // Unnamed strings match every open branch. For named strings,
+        // count extra matches and exclusions once per branch. Counting
+        // avoids both quadratic scans and reintroducing a third match.
+        let mut open = 0;
+        let mut counts = BTreeMap::<NodeId, (usize, usize)>::new();
+        let mut present = false;
+        for branch in branches {
+            match branch {
+                Self::Absent => continue,
+                Self::Open(exclusions) => {
+                    open += 1;
+                    for name in exclusions {
+                        counts.entry(name).or_default().1 += 1;
+                    }
+                }
+                Self::Finite(names) => {
+                    for name in names {
+                        counts.entry(name).or_default().0 += 1;
+                    }
                 }
             }
-            (Self::Absent, other) | (Self::Open, other @ Self::Finite(_)) => *self = other,
-            _ => {}
+            present = true;
         }
-        Ok(())
+        if !present {
+            return Self::Absent;
+        }
+        let accepts = |hits| if exclusive { hits == 1 } else { hits > 0 };
+        let default = accepts(open);
+        let exceptions =
+            counts.into_iter().filter_map(|(name, (extra, excluded))| (accepts(open + extra - excluded) != default).then_some(name)).collect();
+        if default { Self::Open(exceptions) } else { Self::Finite(exceptions) }
+    }
+
+    fn intersect(&mut self, constraint: Self) {
+        match (&mut *self, constraint) {
+            (Self::Finite(names), Self::Finite(other)) => names.retain(|name| other.contains(name)),
+            (Self::Finite(names), Self::Open(exclusions)) => names.retain(|name| !exclusions.contains(name)),
+            (Self::Open(exclusions), Self::Finite(mut names)) => {
+                names.retain(|name| !exclusions.contains(name));
+                *self = Self::Finite(names);
+            }
+            (Self::Open(exclusions), Self::Open(other)) => exclusions.extend(other),
+            (Self::Absent, other) => *self = other,
+            (_, Self::Absent) => {}
+        }
     }
 }
