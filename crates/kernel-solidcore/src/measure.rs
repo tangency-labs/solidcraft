@@ -110,8 +110,17 @@ pub fn measure_mass(b: &Body) -> Result<MassMeasure> {
 /// `b.mass`'s lock while this runs and stores the result there, so another thread asking for
 /// either waits for this one instead of integrating again.
 fn integrate(b: &Body) -> Result<crate::body::MassKept> {
-    let m =
-        crate::guard("SMLib mass properties", || b.smlib()?.mass_properties(ACCURACY).map_err(|e| crate::smlib_error("SMLib mass properties", e)))?;
+    let (m, bounds) = crate::guard("SMLib mass properties", || {
+        b.smlib()?.mass_properties_with_bounds(ACCURACY).map_err(|e| crate::smlib_error("SMLib mass properties", e))
+    })?;
+    if b.record.lazy().is_none()
+        && let Some((lo, hi)) = bounds
+    {
+        let mut slot = b.bounds.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.is_none() {
+            *slot = Some(Aabb3 { min: Vec3::new(lo[0], lo[1], lo[2]), max: Vec3::new(hi[0], hi[1], hi[2]) });
+        }
+    }
     let tensor = m.inertia_tensor();
     let inertia = (m.volume > 0.0 && tensor.iter().flatten().all(|x| x.is_finite())).then_some(tensor);
     let [x, y, z] = m.centroid;

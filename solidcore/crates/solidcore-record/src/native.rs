@@ -50,6 +50,17 @@ pub struct Saved {
     pub runtime: Runtime,
 }
 
+/// Borrowed view of [`Saved`] for zero-clone encoding ([`encode_ref`]).
+#[derive(Serialize)]
+pub struct SavedRef<'a> {
+    /// The body's record.
+    pub solid: &'a Brep,
+    /// What it carries: colour, paint, boundaries, face sources, history.
+    pub metadata: &'a envelope::Metadata,
+    /// What it measured about itself.
+    pub runtime: &'a Runtime,
+}
+
 /// What a body measured about itself that later operations read: kept so a decoded body works
 /// to the same tolerances as the one encoded, without measuring again.
 #[derive(Serialize, Deserialize)]
@@ -66,7 +77,16 @@ pub struct Runtime {
 /// here: a file past [`MAX_ITEMS`](crate::brep::MAX_ITEMS) items is read back when its bytes
 /// pay for them ([`decode`]).
 pub fn encode(saved: &Saved) -> Result<Vec<u8>> {
-    check_built(saved)?;
+    encode_ref(&SavedRef {
+        solid: &saved.solid,
+        metadata: &saved.metadata,
+        runtime: &saved.runtime,
+    })
+}
+
+/// [`encode`] without cloning `solid` (`SavedRef` serializes identically to [`Saved`]).
+pub fn encode_ref(saved: &SavedRef<'_>) -> Result<Vec<u8>> {
+    check_built_parts(saved.solid, saved.metadata, saved.runtime)?;
     let mut out = MAGIC.to_vec();
     binary::write_serialized(saved, &mut out)?;
     Ok(out)
@@ -113,8 +133,12 @@ pub fn check(saved: &Saved) -> Result<()> {
 /// [`check`] of a body the kernel built ([`Brep::validate_built`]: every check but the caps
 /// that bound a record from outside the kernel).
 pub fn check_built(saved: &Saved) -> Result<()> {
-    saved.solid.validate_built().map_err(invalid)?;
-    check_metadata(saved)
+    check_built_parts(&saved.solid, &saved.metadata, &saved.runtime)
+}
+
+fn check_built_parts(solid: &Brep, metadata: &envelope::Metadata, runtime: &Runtime) -> Result<()> {
+    solid.validate_built().map_err(invalid)?;
+    check_metadata_parts(solid, metadata, runtime)
 }
 
 /// [`check`] of a body read from a file of `file_bytes` ([`Brep::validate_file`]: the item cap
@@ -127,10 +151,13 @@ pub fn check_file(saved: &Saved, file_bytes: u64) -> Result<()> {
 
 /// The metadata's agreement with the record and its finite values, and the runtime values.
 fn check_metadata(saved: &Saved) -> Result<()> {
-    let (faces, edges) = (saved.solid.faces.len(), saved.solid.edges.len());
-    let size = saved.runtime.size;
-    let coarse_missing = saved.runtime.coarse_missing;
-    let saved = &saved.metadata;
+    check_metadata_parts(&saved.solid, &saved.metadata, &saved.runtime)
+}
+
+fn check_metadata_parts(solid: &Brep, saved: &envelope::Metadata, runtime: &Runtime) -> Result<()> {
+    let (faces, edges) = (solid.faces.len(), solid.edges.len());
+    let size = runtime.size;
+    let coarse_missing = runtime.coarse_missing;
     if saved.version != envelope::VERSION {
         return Err(invalid("metadata version"));
     }
@@ -905,5 +932,20 @@ mod tests {
         write_value(&serde_json::to_value(&saved).unwrap(), &mut bytes).unwrap();
         assert!(decode(&bytes).is_err());
         assert!(check_value(&serde_json::json!({ "x": 1e13 })).is_err());
+    }
+
+    #[test]
+    fn encode_ref_is_byte_identical_to_encode() {
+        let saved = point();
+        let owned_bytes = encode(&saved).unwrap();
+        let ref_bytes = encode_ref(&SavedRef {
+            solid: &saved.solid,
+            metadata: &saved.metadata,
+            runtime: &saved.runtime,
+        })
+        .unwrap();
+        assert_eq!(ref_bytes, owned_bytes);
+        let decoded = decode(&ref_bytes).unwrap();
+        assert_eq!(encode(&decoded).unwrap(), owned_bytes);
     }
 }

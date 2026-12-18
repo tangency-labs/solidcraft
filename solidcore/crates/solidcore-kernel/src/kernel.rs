@@ -157,6 +157,11 @@ pub struct Caches {
     /// [`Self::uv_drop_memo`] is. Off when [`Kernel::memoize_curve_caches`] is false; clearing it
     /// changes no result, only speed.
     pub(crate) face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    /// Not upstream: content-keyed memo of per-face mass-property summands
+    /// (`mass::integrator::properties::FaceMassMemo`), shared across kernels via [`SharedMemos`]
+    /// so unchanged faces between read and healed bodies reuse their exact summands bit-for-bit.
+    /// Off when [`Kernel::memoize_curve_caches`] is false; clearing it changes no result.
+    pub(crate) face_mass_memo: Arc<Mutex<crate::mass::integrator::properties::FaceMassMemo>>,
     /// Not upstream: bounded content-keyed memo of certified curve-to-face gap bounds
     /// (`query::curve_surface_gap::CurveFaceGapMemo`), reused across healing passes and checks.
     /// Off when [`Kernel::memoize_curve_caches`] is false; clearing it changes no result.
@@ -224,6 +229,7 @@ impl Default for Caches {
             fit_gap_memo: Arc::default(),
             uv_drop_memo: Arc::default(),
             face_box_memo: Arc::default(),
+            face_mass_memo: Arc::default(),
             curve_face_gap_memo: Arc::default(),
             prove_lazy_trim_raise: true,
             hold_trim_raise: Cell::new(false),
@@ -2444,6 +2450,7 @@ pub struct SharedMemos {
     fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
     uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
     face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
+    face_mass_memo: Arc<Mutex<crate::mass::integrator::properties::FaceMassMemo>>,
     curve_face_gap_memo: Arc<Mutex<crate::query::curve_surface_gap::CurveFaceGapMemo>>,
 }
 
@@ -2459,6 +2466,7 @@ impl Clone for SharedMemos {
             fit_gap_memo: Arc::clone(&self.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.uv_drop_memo),
             face_box_memo: Arc::clone(&self.face_box_memo),
+            face_mass_memo: Arc::clone(&self.face_mass_memo),
             curve_face_gap_memo: Arc::clone(&self.curve_face_gap_memo),
         }
     }
@@ -2478,6 +2486,7 @@ impl Kernel {
             fit_gap_memo: Arc::clone(&self.caches.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.caches.uv_drop_memo),
             face_box_memo: Arc::clone(&self.caches.face_box_memo),
+            face_mass_memo: Arc::clone(&self.caches.face_mass_memo),
             curve_face_gap_memo: Arc::clone(&self.caches.curve_face_gap_memo),
         }
     }
@@ -2496,6 +2505,7 @@ impl Kernel {
         self.caches.fit_gap_memo = Arc::clone(&memos.fit_gap_memo);
         self.caches.uv_drop_memo = Arc::clone(&memos.uv_drop_memo);
         self.caches.face_box_memo = Arc::clone(&memos.face_box_memo);
+        self.caches.face_mass_memo = Arc::clone(&memos.face_mass_memo);
         self.caches.curve_face_gap_memo = Arc::clone(&memos.curve_face_gap_memo);
     }
 
@@ -2524,6 +2534,7 @@ impl Kernel {
                 fit_gap_memo: Arc::clone(&k.caches.fit_gap_memo),
                 uv_drop_memo: Arc::clone(&k.caches.uv_drop_memo),
                 face_box_memo: Arc::clone(&k.caches.face_box_memo),
+                face_mass_memo: Arc::clone(&k.caches.face_mass_memo),
                 curve_face_gap_memo: Arc::clone(&k.caches.curve_face_gap_memo),
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
