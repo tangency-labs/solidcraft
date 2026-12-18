@@ -68,14 +68,13 @@ fn horizontal_history_scrollbar_is_grabbable_in_the_lane_below_chips() {
     h.app.run("select.clear", json!({})).unwrap();
     h.frames(3);
     let strip = solidcraft_ui_egui::scenario::rect_of("history:strip").expect("history strip rect");
-    assert!((strip.height() - 48.0).abs() < 0.5, "expected 48-point History strip, got {}", strip.height());
-    // "All components" sits vertically centred in the 48-point strip.
+    assert!((strip.height() - 44.0).abs() < 0.5, "expected 44-point History strip, got {}", strip.height());
+    // "All components" stays vertically centred in the strip.
     let [_, toggle_y] = h.at(&json!({"handle":"timeline:components"})).unwrap();
     assert!((toggle_y - f64::from(strip.center().y)).abs() < 0.5, "toggle y {toggle_y} != strip center {}", strip.center().y);
     let [before_x, _] = h.at(&json!({"handle":"timeline:Sketch2"})).unwrap();
-    // Grab inside the 7-point scrollbar lane (5 points above the inner bottom, i.e. 7 points above
-    // the outer strip bottom — well above the old 2-point target and clear of the feature chips).
-    let bar_y = strip.bottom() - 7.0;
+    // Two points of inset plus three inside the four-point target, beyond the old two-point target.
+    let bar_y = strip.bottom() - 5.0;
     h.step(&json!({"drag":[[before_x, bar_y], [before_x + 120.0, bar_y]]})).unwrap();
     h.frames(2);
     let [after_x, _] = h.at(&json!({"handle":"timeline:Sketch2"})).unwrap();
