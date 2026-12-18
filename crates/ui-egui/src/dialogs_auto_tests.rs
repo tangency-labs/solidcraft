@@ -287,7 +287,7 @@ fn edit_feature_changes_an_axiss_method_and_keeps_what_is_built_on_it() {
     assert!(
         matches!(
             &f.kind,
-            solidcraft_engine::doc::FeatureKind::ConstructionAxis { def: solidcraft_engine::doc::construct::AxisDef::TwoPlanes { .. } }
+            solidcraft_engine::doc::FeatureKind::ConstructionAxis { def: solidcraft_engine::doc::construct::AxisDef::TwoPlanes { .. }, .. }
         ),
         "{:?}",
         f.kind
@@ -415,4 +415,168 @@ fn a_reference_carried_to_another_method_keeps_what_it_refers_to() {
     h.app.run("parameters.change", json!({"name":"h","expression":"25 mm"})).unwrap();
     h.settle();
     assert!(at(&h).dist(Vec3::new(30.0, 15.0, 25.0)) < 1e-6, "it follows the edge: {:?}", at(&h));
+}
+
+/// Waits for the open window's live preview to be built.
+fn previewed(h: &mut crate::scenario::Harness) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while std::time::Instant::now() < deadline {
+        h.frames(2);
+        if !h.app.preview.busy && (h.app.preview.active || h.app.preview.error.is_some()) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(h.app.preview.active && !h.app.preview.busy && h.app.preview.error.is_none(), "{:?}", h.app.preview.error);
+}
+
+/// The normal of the construction plane `name`.
+fn plane_of(h: &crate::scenario::Harness, name: &str) -> cad_values::Plane {
+    solidcraft_engine::view::construction_planes(&h.app.session).into_iter().find(|p| p.1 == name).map(|p| p.2).expect(name)
+}
+
+/// #30164: Edit Feature of a reversed plane opens its method's own form with Reverse normal
+/// ticked, and an unchanged OK keeps the plane as it was saved. Unticked, the plane and the
+/// offset plane built on it turn back.
+#[test]
+fn edit_feature_of_a_reversed_plane_shows_reverse_normal_and_unticking_it_turns_it_back() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let datum =
+        h.app.run("construct.plane.offset", json!({"base":"XY","offset":"5 mm","name":"Datum","reverse":true})).unwrap()["feature"].as_u64().unwrap();
+    h.app.run("construct.plane.offset", json!({"base":"Datum","offset":10,"name":"Upper"})).unwrap();
+    assert!((plane_of(&h, "Upper").origin.z + 5.0).abs() < 1e-6, "reversed, the offset plane is below: {:?}", plane_of(&h, "Upper"));
+    let saved = h.app.session.doc.feature(datum).unwrap().kind.clone();
+    h.app.edit_feature(datum);
+    h.settle();
+    h.frames(30);
+    let d = h.app.dialog.as_ref().expect("the plane's editor opens");
+    assert_eq!(d.command(), Some("construct.plane.offset"), "its method's own form");
+    assert!(d.reverse, "with Reverse normal ticked");
+    let cmds = apply_commands(&h.app, d).expect("it builds");
+    assert_eq!(cmds.first().map(|c| c.1["params"]["reverse"].clone()), Some(json!(true)), "{cmds:?}");
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    h.frames(30);
+    assert!(h.app.dialog.is_none(), "OK closes the editor");
+    assert_eq!(h.app.session.doc.feature(datum).unwrap().kind, saved, "an unchanged OK keeps the plane as saved");
+
+    h.app.edit_feature(datum);
+    h.settle();
+    h.frames(30);
+    h.step(&json!({"click": {"handle": "dialog:checkbox:Reverse normal"}})).unwrap();
+    h.frames(2);
+    assert!(!h.app.dialog.as_ref().unwrap().reverse, "the row unticks it");
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    h.frames(30);
+    assert!(h.app.dialog.is_none(), "OK closes the editor");
+    assert_eq!(h.app.session.doc.feature(datum).unwrap().id, datum, "the same feature");
+    assert!(plane_of(&h, "Datum").normal().dist(Vec3::new(0.0, 0.0, 1.0)) < 1e-9, "{:?}", plane_of(&h, "Datum"));
+    assert!((plane_of(&h, "Upper").origin.z - 15.0).abs() < 1e-6, "the offset plane follows: {:?}", plane_of(&h, "Upper"));
+}
+
+/// #30164: the window's arrow shows the way the plane faces: Offset Plane's from the window's
+/// values, another method's from its preview. Reverse normal stays ticked when the Type row makes
+/// the plane another kind of plane.
+#[test]
+fn reverse_normal_stays_through_a_new_method_and_the_preview_arrow_shows_it() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"body_name":"Box"})).unwrap();
+    let datum = h.app.run("construct.plane.offset", json!({"base":"XY","offset":5,"name":"Datum"})).unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(datum);
+    h.settle();
+    h.frames(30);
+    let arrow_z = |h: &crate::scenario::Harness| {
+        let d = h.app.dialog.as_ref().unwrap();
+        crate::canvas::normal_arrows(&h.app, d).iter().map(|(_, n)| n.z.round() as i32).collect::<Vec<_>>()
+    };
+    assert_eq!(arrow_z(&h), [1], "Offset Plane faces the way of its base");
+    h.step(&json!({"click": {"handle": "dialog:checkbox:Reverse normal"}})).unwrap();
+    h.frames(2);
+    assert_eq!(arrow_z(&h), [-1], "the arrow shows the plane turned over");
+    let mut d = h.app.dialog.take().unwrap();
+    assert!(d.reverse);
+    set_method(&h.app, &mut d, "construct.plane.three_points");
+    assert!(d.reverse, "Reverse normal stays ticked for the new method");
+    let corner = |x: f64, y: f64| Sel::Vertex { body: "Box".into(), point: Vec3::new(x, y, 20.0) };
+    for (input, pick) in d.inputs.iter_mut().zip([corner(0.0, 0.0), corner(40.0, 0.0), corner(40.0, 30.0)]) {
+        input.items = vec![pick];
+    }
+    h.app.dialog = Some(d);
+    previewed(&mut h);
+    let turned = arrow_z(&h);
+    h.step(&json!({"click": {"handle": "dialog:checkbox:Reverse normal"}})).unwrap();
+    previewed(&mut h);
+    let plain = arrow_z(&h);
+    assert!(turned.len() == 1 && plain.len() == 1 && turned[0] == -plain[0] && turned[0] != 0, "{turned:?} vs {plain:?}");
+    h.step(&json!({"click": {"handle": "dialog:checkbox:Reverse normal"}})).unwrap();
+    previewed(&mut h);
+    assert_eq!(arrow_z(&h), turned);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    h.frames(30);
+    assert!(h.app.dialog.is_none(), "OK closes the editor");
+    let f = h.app.session.doc.find_feature("Datum").unwrap();
+    let solidcraft_engine::doc::FeatureKind::ConstructionPlane { plane } = &f.kind else { panic!("{:?}", f.kind) };
+    assert!(matches!(plane.unreversed(), (solidcraft_engine::doc::PlaneRef::ThreePoints { .. }, Some(false))), "{plane:?}");
+}
+
+/// #30164: an Offset Plane made through a construction point opens in Edit Feature with its
+/// arrow on the plane, at the point's height, not at a Distance the window keeps unused.
+#[test]
+fn an_offset_plane_through_a_construction_point_has_its_arrow_on_the_plane() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":25,"body_name":"Box"})).unwrap();
+    h.app.run("construct.point.vertex", json!({"point":{"vertex":[40,30,25]},"name":"P"})).unwrap();
+    let datum = h.app.run("construct.plane.offset", json!({"base":"XY","through":{"construct_point":"P"},"name":"Datum"})).unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    assert!((plane_of(&h, "Datum").origin.z - 25.0).abs() < 1e-6, "{:?}", plane_of(&h, "Datum"));
+    h.app.edit_feature(datum);
+    h.settle();
+    h.frames(30);
+    let d = h.app.dialog.as_ref().expect("the plane's editor opens");
+    assert!(matches!(crate::dialogs::offset_through_point(d), Some(Sel::ConstructionPoint { .. })), "{:?}", d.inputs);
+    let arrows = crate::canvas::normal_arrows(&h.app, d);
+    assert!(arrows.len() == 1 && (arrows[0].0.z - 25.0).abs() < 1e-6 && arrows[0].1.z > 0.999, "{arrows:?}");
+}
+
+/// #30164: an axis's Edit Feature form has Reverse direction, ticked for a reversed axis; the
+/// window says so in its row, its preview draws the axis with its arrow at the head, the way it
+/// points, and OK keeps it.
+#[test]
+fn edit_feature_of_a_reversed_axis_shows_reverse_direction() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    let spine = h.app.run("construct.axis.two_points", json!({"a":{"point":[0,0,0]},"b":{"point":[0,0,20]},"name":"Spine","reverse":true})).unwrap()
+        ["feature"]
+        .as_u64()
+        .unwrap();
+    let saved = h.app.session.doc.feature(spine).unwrap().kind.clone();
+    assert!(matches!(saved, solidcraft_engine::doc::FeatureKind::ConstructionAxis { reverse: true, .. }), "{saved:?}");
+    h.app.edit_feature(spine);
+    h.settle();
+    h.frames(30);
+    let d = h.app.dialog.as_ref().expect("the axis's editor opens");
+    assert_eq!(d.command(), Some("construct.axis.two_points"));
+    assert!(d.reverse, "with Reverse direction ticked");
+    assert!(crate::scenario::handle_at("dialog:checkbox:Reverse direction").is_some(), "the row is shown");
+    previewed(&mut h);
+    let shown = crate::viewport::preview_axis_segments(&h.app);
+    assert_eq!(shown.len(), 1, "the preview shows the axis it makes: {shown:?}");
+    let (a, b) = shown[0];
+    assert!([a.x, a.y, b.x, b.y].iter().all(|c| c.abs() < 1e-9) && b.z < a.z, "on the axis, from its tail to its head (down): {shown:?}");
+    // The canvas takes the dialog out of the app while it draws the arrows, so ask as it does.
+    let d = h.app.dialog.take().unwrap();
+    let arrows = crate::canvas::normal_arrows(&h.app, &d);
+    h.app.dialog = Some(d);
+    assert!(arrows.len() == 1 && arrows[0].0 == b && arrows[0].1.z < -0.999, "one arrow, at the head, pointing on: {arrows:?}");
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.settle();
+    h.frames(30);
+    assert!(h.app.dialog.is_none(), "OK closes the editor");
+    assert_eq!(h.app.session.doc.feature(spine).unwrap().kind, saved, "an unchanged OK keeps the axis as saved");
 }

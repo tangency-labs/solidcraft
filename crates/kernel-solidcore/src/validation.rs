@@ -130,6 +130,19 @@ pub(crate) fn step() -> Step {
     })
 }
 
+/// What a step whose result is valid by construction does with SMLib's check of it: a straight
+/// prism over a region proven simple (`cad_geom::simple_region`). Checked at once where every
+/// step is ([`Validation::EachStep`]: the rig and the tests that ask for it keep proving the
+/// construction), and otherwise not checked, nor left for the end of the feature: the body
+/// carries its proof, as a primitive does. Under a recording [`Validation::Off`] it does what
+/// [`Validation::EachFeature`] does, so the recorded build stays that mode's.
+pub(crate) fn step_certified() -> Step {
+    CURRENT.with(|c| match c.borrow().as_deref() {
+        Some(Scope { mode: Validation::EachStep, .. }) => Step::Check,
+        _ => Step::Skip,
+    })
+}
+
 /// Whether the evaluation skips SMLib's checks ([`Validation::Off`]), for a step that checks its
 /// result at once under the other modes. Unlike [`step`], it never leaves a check for the end
 /// of the feature.
@@ -1027,6 +1040,100 @@ impl Kept {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A straight extrusion of a region proven simple (lines and whole circles, holes inside)
+    /// is valid by construction: an evaluation checking each feature leaves no check for its
+    /// end, and SMLib's full check passes on every such solid all the same, over polygons of 3
+    /// to 64 sides, concave ones, ones with collinear runs, discs, and circular and square
+    /// holes, small and large. Where every step is checked the extrusion is still checked. A
+    /// region with a partial arc is not proven: its solid is checked at the feature's end.
+    #[test]
+    fn a_prism_over_a_proven_simple_region_is_valid_by_construction() {
+        use cad_geom::det::DetMath;
+        use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+        let gon = |n: u32, r: f64, c: Vec2, turn: f64| {
+            let pts: Vec<Vec2> = (0..n)
+                .map(|i| {
+                    let t = turn + f64::from(i) * std::f64::consts::TAU / f64::from(n);
+                    Vec2::new(c.x + r * t.det_cos(), c.y + r * t.det_sin())
+                })
+                .collect();
+            Loop2::polygon(&pts)
+        };
+        let square = |x: f64, y: f64, s: f64| Loop2::polygon(&[Vec2::new(x, y), Vec2::new(x + s, y), Vec2::new(x + s, y + s), Vec2::new(x, y + s)]);
+        let rev = |l: Loop2| Loop2 {
+            segs: l
+                .segs
+                .iter()
+                .rev()
+                .map(|s| match *s {
+                    Seg2::Line { a, b } => Seg2::Line { a: b, b: a },
+                    Seg2::Arc { center, radius, start, sweep } => Seg2::Arc { center, radius, start: start + sweep, sweep: -sweep },
+                    other => other,
+                })
+                .collect(),
+        };
+        let mut regions = Vec::new();
+        for &scale in &[0.5, 20.0, 400.0] {
+            let c = Vec2::new(scale * 0.3, -scale * 0.7);
+            for n in [3, 4, 5, 8, 13, 32, 48, 64] {
+                regions.push(Region2 { outer: gon(n, scale, c, 0.1), holes: vec![] });
+            }
+            regions.push(Region2 { outer: gon(48, scale, c, 0.0), holes: vec![rev(Loop2::circle(c, scale / 3.0))] });
+            regions.push(Region2 { outer: Loop2::circle(c, scale), holes: vec![rev(square(c.x - scale / 4.0, c.y - scale / 4.0, scale / 2.0))] });
+            regions.push(Region2 { outer: Loop2::circle(c, scale), holes: vec![] });
+            // a five-pointed star: concave
+            let star: Vec<Vec2> = (0..10)
+                .map(|i| {
+                    let r = if i % 2 == 0 { scale } else { scale * 0.4 };
+                    let t = f64::from(i) * std::f64::consts::TAU / 10.0;
+                    Vec2::new(c.x + r * t.det_cos(), c.y + r * t.det_sin())
+                })
+                .collect();
+            regions.push(Region2 { outer: Loop2::polygon(&star), holes: vec![] });
+            // a plate with two square holes and a round one, its bottom side drawn in three pieces
+            let s = scale;
+            let plate = Loop2::polygon(&[
+                Vec2::new(0.0, 0.0),
+                Vec2::new(s, 0.0),
+                Vec2::new(2.0 * s, 0.0),
+                Vec2::new(3.0 * s, 0.0),
+                Vec2::new(3.0 * s, s),
+                Vec2::new(0.0, s),
+            ]);
+            let holes = vec![
+                rev(square(0.2 * s, 0.2 * s, 0.4 * s)),
+                rev(square(1.2 * s, 0.2 * s, 0.4 * s)),
+                rev(Loop2::circle(Vec2::new(2.5 * s, 0.5 * s), 0.3 * s)),
+            ];
+            regions.push(Region2 { outer: plate, holes });
+        }
+        for (i, r) in regions.iter().enumerate() {
+            assert!(cad_geom::simple_region::prism_proven(r, 3.0), "region {i} is proven");
+            let (bodies, deferred) = validating(Validation::EachFeature, || crate::extrude(&Plane::XY, std::slice::from_ref(r), 0.0, 3.0));
+            let bodies = bodies.unwrap_or_else(|e| panic!("region {i}: {e}"));
+            assert!(!deferred, "region {i}: no check left for the feature's end");
+            for b in &bodies {
+                assert!(b.holds_kernel_form(), "region {i}: the SMLib form is made, as the skipped check made it");
+                assert_eq!(failing_check(b).unwrap(), Checked::Passed, "region {i}");
+            }
+            let (checked, _) = validating(Validation::EachStep, || crate::extrude(&Plane::XY, std::slice::from_ref(r), 0.0, 3.0));
+            assert!(checked.is_ok(), "region {i}: checked where every step is");
+        }
+        // a slot with a rounded end: a partial arc, so not proven, and its solid is checked
+        let slot = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(0.0, -1.0), b: Vec2::new(5.0, -1.0) },
+                Seg2::Arc { center: Vec2::new(5.0, 0.0), radius: 1.0, start: -std::f64::consts::FRAC_PI_2, sweep: std::f64::consts::PI },
+                Seg2::Line { a: Vec2::new(5.0, 1.0), b: Vec2::new(0.0, 1.0) },
+                Seg2::Line { a: Vec2::new(0.0, 1.0), b: Vec2::new(0.0, -1.0) },
+            ],
+        };
+        let r = Region2 { outer: slot, holes: vec![] };
+        assert!(!cad_geom::simple_region::prism_proven(&r, 3.0));
+        let (bodies, deferred) = validating(Validation::EachFeature, || crate::extrude(&Plane::XY, std::slice::from_ref(&r), 0.0, 3.0));
+        assert!(bodies.is_ok() && deferred, "the slot's solid is left for the feature's check");
+    }
 
     /// The check at a feature's end is the record's check ([`Known::check`]): kept for the body
     /// and its clones, so [`failing_check`] and a later end-of-feature check of the same record
