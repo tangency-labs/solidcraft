@@ -29,6 +29,27 @@ fn command(step: &Value) -> Option<&str> {
     step.get("command").or_else(|| step.get("id")).and_then(Value::as_str)
 }
 
+/// Whether `id` is on the strict positive list of commands whose rebuilds `coalesce_edits` may
+/// defer to the next deferrable edit (`parameters.change`, `timeline.edit`, `timeline.delete`).
+/// Everything else (reads, measures, inspections, picks, feature creation, sketch commands,
+/// renames, checkpoints…) forces an immediate rebuild before it runs.
+pub fn is_coalesced_edit_command(id: Option<&str>) -> bool {
+    id.and_then(crate::find_command).is_some_and(|spec| matches!(spec.id, "parameters.change" | "timeline.edit" | "timeline.delete"))
+}
+
+/// Whether step `i` leaves the design for step `i + 1` to evaluate.
+///
+/// With `coalesce_edits == false` (the default), only consecutive `timeline.edit` steps defer.
+/// With `coalesce_edits == true`, consecutive steps on the strict positive list
+/// (`parameters.change`, `timeline.edit`, `timeline.delete`) defer to the next step on the list.
+pub fn defers_to_next_edit(steps: &[Value], i: usize, coalesce_edits: bool) -> bool {
+    let deferrable = |idx: usize| {
+        let cmd = steps.get(idx).and_then(command);
+        if coalesce_edits { is_coalesced_edit_command(cmd) } else { cmd.and_then(crate::find_command).is_some_and(|spec| spec.id == "timeline.edit") }
+    };
+    deferrable(i) && deferrable(i + 1)
+}
+
 /// The parameters a plain `parameters.change` step sets, with their expressions: `{name,
 /// expression}` (or `value`), or `{changes}`. `None` for any other step or form (a rename, a
 /// unit, a comment, a deletion), which then runs as it is.
@@ -187,5 +208,30 @@ mod tests {
         assert_eq!(rows[1]["changed"], json!({"b": 3.0, "c": 4.0}));
         assert_eq!(rows[1]["recomputed"], 5);
         assert!(rows[1].get("name").is_none());
+    }
+
+    #[test]
+    fn coalesce_edits_positive_list_defers_only_allowed_commands() {
+        let steps = vec![
+            json!({"command": "parameters.change", "params": {"name": "a", "expression": "10"}}),
+            json!({"command": "timeline.edit", "params": {"feature": 1, "set": {"height": "12"}}}),
+            json!({"command": "timeline.delete", "params": {"feature": 2}}),
+            json!({"command": "inspect.measure", "params": {}}),
+            json!({"command": "parameters.add", "params": {"name": "b", "expression": "5"}}),
+            json!({"command": "timeline.rename", "params": {"feature": 1, "name": "Renamed"}}),
+            json!({"command": "solid.box", "params": {"length": 1, "width": 1, "height": 1}}),
+            json!({"command": "sketch.line", "params": {"from": [0, 0], "to": [1, 0]}}),
+            json!({"command": "selection.delete", "params": {}}),
+        ];
+        // With coalesce_edits: true, consecutive positive-list edits defer up to the first reading.
+        assert!(defers_to_next_edit(&steps, 0, true));
+        assert!(defers_to_next_edit(&steps, 1, true));
+        assert!(!defers_to_next_edit(&steps, 2, true), "must rebuild before inspect.measure");
+        for i in 3..steps.len() {
+            assert!(!defers_to_next_edit(&steps, i, true), "step {i} must not defer");
+        }
+        // With coalesce_edits: false (default), param -> edit does not defer.
+        assert!(!defers_to_next_edit(&steps, 0, false));
+        assert!(!defers_to_next_edit(&steps, 1, false));
     }
 }
