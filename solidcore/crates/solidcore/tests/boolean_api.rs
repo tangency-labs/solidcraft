@@ -3377,33 +3377,9 @@ fn cut_by_prism(
 }
 
 /// The cuts of [`a_cut_touching_or_straddling_the_end_plane_of_a_partial_wall_is_its_exact_volume_or_refused`]
-/// that are refused, not made. Where the tool's face tangent to the wall touches it along a
-/// line, the merge reads which sector round that line the face falls in without reading the
-/// sweep's end planes (or a full turn's seam plane) as part of the touch, so it puts the face
-/// in the wrong sector (or leaves only void), and the boolean's post-condition refuses the
-/// result. Each is a valid cut with an exact answer; reading the end planes as part of the
-/// touch is the fix still to make. This list only shrinks: a cut made exactly must come off
-/// it, and no cut may join it.
-const END_PLANE_REFUSALS: &[&str] = &[
-    "s = 0.5, sweep 90, at 0, mirrored false, 0.9 tol in",
-    "s = 0.5, sweep 270, at 0, mirrored false, 0.9 tol in",
-    "s = 0.5, sweep 270, at 0.000000001, mirrored false, 0.9 tol in",
-    "s = 0.5, sweep 270, at 0.000000001, mirrored false, 0.001 tol in",
-    "s = 0.5, sweep 90, at 90, mirrored true, 0.9 tol in",
-    "s = 0.5, sweep 180, at 180, mirrored true, 0.9 tol in",
-    "s = 0.5, sweep 270, at 270, mirrored true, 0.9 tol in",
-    "s = 0.5, sweep 90, at 70, mirrored false, 0.9 tol in",
-    "s = 0.5, sweep 180, at 170, mirrored false, 0.9 tol in",
-    "s = 0.5, sweep 180, at 170, mirrored true, 0.9 tol in",
-    "s = 0.5, sweep 200, at 190, mirrored false, 0.9 tol in",
-    "s = 0.5, sweep 200, at 190, mirrored true, 0.9 tol in",
-    "s = 0.5, sweep 270, at 250, mirrored false, 0.9 tol in",
-    "s = 0.5, sweep 270, at 45, mirrored false, 0.9 tol in",
-    "s = 0.5, sweep 270, at 45, mirrored true, 0.9 tol in",
-    "s = 0.5, sweep 360, at 0, mirrored false, 0.9 tol in",
-    "s = 0.5, sweep 360, at 0, mirrored true, 0.9 tol in",
-    "s = 3, sweep 270, at 0.000000001, mirrored false, 0.001 tol in",
-];
+/// that are refused, not made. This list only shrinks (now empty: every cut in the grid
+/// builds to its exact volume, and no cut may rejoin it).
+const END_PLANE_REFUSALS: &[&str] = &[];
 
 /// The cone walls of [`cone_walls_cut_at_their_rims`] swept part way round (90, 180, 200 and
 /// 270 degrees) and all the way, each cut by the square of [`square_on_a_ray`] whose side

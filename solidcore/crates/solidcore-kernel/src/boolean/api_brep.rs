@@ -94,7 +94,7 @@
 //!   [`Brep::refresh_cached_topology`]; nothing else changes.
 
 use crate::boolean::merge::MergeOptions;
-use crate::error::boolean::BooleanStage;
+use crate::error::boolean::{BooleanFailure, BooleanStage};
 use crate::error::{Result, SolidError};
 use crate::geom::a_object::BooleanOperation;
 use crate::kernel::Kernel;
@@ -1215,14 +1215,109 @@ fn merge_boolean_with_driver_in(
     if let Some(o) = other.as_mut() {
         o.refresh_cached_topology();
     }
-    if manifold_solids {
-        solid_result_holds(k, &mut result, operation)?;
-    }
     let edges = driver
         .engine()
         .map(|engine| engine.state.edges.clone())
         .unwrap_or_default();
+    move_seams_off_new_edges(k, &mut result, &edges)?;
+    if manifold_solids {
+        solid_result_holds(k, &mut result, operation)?;
+        faces_loops_apart(k, &mut result, &edges)?;
+    }
     Ok((BooleanOutcome { result, other }, edges))
+}
+
+/// Not upstream (tangency-labs/solidcraft#4280): the seam of each periodic face along the
+/// boolean's new edges `edges` moved off the face's boundary where the face fails a seam check
+/// ([`crate::heal::periodic_seams::move_seams_of`]: the widest gap the boundary leaves round
+/// the turn, the face's topology and every point of it unchanged).
+///
+/// A seam is where the surface's parameterisation closes, not a feature of the body
+/// (docs/booleans.md, "Seams and poles"). An operand's seam can lie along the other operand's
+/// face, so the boolean's new edge runs beside it within the tolerance and ends a hair off it:
+/// a round groove swept along a flat face, whose tube's seam lies in that face, leaves the
+/// groove's edge 1.2e-5 beside the tube's seam where the flat face ends. The seam test refuses
+/// such a face (test 36, "Face Near missing Seam"), though the face is whole and its boundary
+/// stays on one side of the seam. Moved into the gap the face leaves, the seam meets no edge.
+///
+/// Only a face that a new edge runs along the seam of is checked
+/// ([`crate::heal::periodic_seams::runs_along_seam`]): an edge that crosses a seam, as a hole's
+/// circle crosses its cylinder's, leaves no such problem, and the checks cost a classification
+/// of the face's edges.
+///
+/// A face whose seam cannot be moved so (it has no gap, or the moved seam fails the checks or
+/// grows a tolerance) is left as the merge made it. Only cancellation stops the boolean: a
+/// move that fails is rolled back.
+///
+/// # Errors
+/// [`SolidError::Cancelled`] when stopped, and those of the face walk.
+fn move_seams_off_new_edges(k: &mut Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut faces = Vec::new();
+    for &e in edges {
+        if b.edge(e).is_err() {
+            continue;
+        }
+        for f in crate::topology::edge::faces(b, e, None)? {
+            if !seen.contains(&f)
+                && matches!(
+                    crate::heal::periodic_seams::runs_along_seam(k, b, e, f),
+                    Ok(true)
+                )
+            {
+                seen.insert(f);
+                faces.push(f);
+            }
+        }
+    }
+    if faces.is_empty() {
+        return Ok(());
+    }
+    // A seam the repair can't move leaves the result as it was; only a cancel stops the boolean.
+    match crate::heal::periodic_seams::move_seams_of(k, b, &faces) {
+        Err(e) if e.is_cancelled() => Err(e),
+        Ok(_) | Err(_) => Ok(()),
+    }
+}
+
+/// Not upstream (tangency-labs/solidcraft#33627): every face of the result on one of the
+/// boolean's new edges `edges` that has two loops or more keeps them apart in its UV space
+/// (`SmFace::Test #38`). Where the operands touch exactly beside each other (two pins of radius r
+/// 2r apart cut into a block's face, a box a hair off one of them), the face's loops touch, a
+/// contact no manifold body holds; the result was returned with the check failing. It is
+/// refused by name ([`BooleanFailure::FaceLoopsTouch`]). Only faces on new edges are read, so
+/// faces the boolean did not change cost nothing; a test that cannot be run proves nothing and
+/// passes.
+///
+/// # Errors
+///
+/// [`BooleanFailure::FaceLoopsTouch`]; cancellation and unported calls of the test.
+fn faces_loops_apart(k: &Kernel, b: &mut Brep, edges: &[EdgeId]) -> Result<()> {
+    let mut seen = std::collections::BTreeSet::new();
+    for &e in edges {
+        if b.edge(e).is_err() {
+            continue;
+        }
+        for f in crate::topology::edge::faces(b, e, None)? {
+            if !seen.insert(f) {
+                continue;
+            }
+            if crate::topology::face::p2::loops(b, f, false, None)?.len() < 2 {
+                continue;
+            }
+            match crate::topology::face::assert_tests::assert_test_face38(k, b, f) {
+                Ok(false) => {
+                    return Err(SolidError::boolean(
+                        OP_BOOLEAN,
+                        BooleanFailure::FaceLoopsTouch,
+                    ));
+                }
+                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                Ok(true) | Err(_) => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 fn is_manifold_solid(brep: &Brep) -> Result<bool> {
@@ -1244,8 +1339,9 @@ fn is_manifold_solid(brep: &Brep) -> Result<bool> {
 ///
 /// # Errors
 ///
-/// [`SolidError::Failed`] ([`crate::error::boolean::BooleanFailure::Defect`]) for a result
-/// that fails either check; those of the check.
+/// [`SolidError::Failed`] ([`crate::error::boolean::BooleanFailure::ResultBoundsNoMaterial`]
+/// or [`crate::error::boolean::BooleanFailure::Defect`]) for a result that fails either
+/// check; those of the check.
 fn solid_result_holds(
     k: &mut Kernel,
     result: &mut Brep,
@@ -1267,11 +1363,9 @@ fn solid_result_holds(
         }
     }
     if !material {
-        return Err(SolidError::boolean_defect(
+        return Err(SolidError::boolean(
             OP_BOOLEAN,
-            BooleanStage::Classify,
-            "the result of two solids keeps faces that bound no material: every region of it \
-             is void, so its volume is 0 though faces are left",
+            BooleanFailure::ResultBoundsNoMaterial,
         ));
     }
     let mut crowded = Vec::new();
@@ -2151,10 +2245,7 @@ pub fn faces_that_meet(
                 }
                 let (de, dh) = (b.edge(e)?, b.edge(h)?);
                 let (Some(ce), Some(ch)) = (de.curve.as_ref(), dh.curve.as_ref()) else {
-                    return Err(SolidError::boolean(
-                        OP,
-                        crate::error::boolean::BooleanFailure::EdgeWithoutCurve,
-                    ));
+                    return Err(SolidError::boolean(OP, BooleanFailure::EdgeWithoutCurve));
                 };
                 // the proof settles most near pairs cheaply; the rest are intersected
                 if ce.proved_apart(k, de.interval, ch, dh.interval, grow)? {
