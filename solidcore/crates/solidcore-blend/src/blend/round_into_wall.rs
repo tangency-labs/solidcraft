@@ -125,6 +125,11 @@ pub struct WallColumn {
     /// How near an edge of the part without the walls is to a picked edge's middle point to be
     /// that edge found again: the larger of the body's tolerance and a millionth of the size.
     pub tolerance: f64,
+    /// Not the fork's (T-7366): the walls stand outside the loop, as a cavity's round its
+    /// floor, and not inside it, as a boss's: the loop is the face's outline, and the picked
+    /// edges lie within it. The box below then reaches over the whole body
+    /// ([`Self::box_corners`]), and the column is the body's material outside the loop.
+    pub outside: bool,
 }
 
 /// How a wall stands on the face: its foot a line, an arc of the cylinder about `axis`, or a
@@ -432,6 +437,65 @@ fn box_around(pieces: &[WallPiece], o: Point3, up: Vec3, grow: f64) -> Option<[P
     ])
 }
 
+/// The points of a picked edge [`encloses`] chooses from.
+const EDGE_SAMPLES: u32 = 7;
+
+/// Not the fork's (T-7366): whether the loop `chain` (its edges, each run as `chain` orients
+/// it), seen along `up` in the plane through `o`, winds round the point of `points` farthest
+/// from it (a picked edge's points: one on the loop, where the edge touches it, decides
+/// nothing): the polygon through [`SAMPLES`] points of each edge, by its winding number.
+fn encloses(
+    k: &Kernel,
+    b: &Brep,
+    chain: &[(EdgeId, bool)],
+    points: &[Point3],
+    o: Point3,
+    up: Vec3,
+) -> Result<bool> {
+    let seed = if up.x.abs() < 0.9 {
+        Vec3::new(1.0, 0.0, 0.0)
+    } else {
+        Vec3::new(0.0, 1.0, 0.0)
+    };
+    let Ok(x) = (seed - up * seed.dot(up)).unitize() else {
+        return Ok(false);
+    };
+    let y = up.cross(x);
+    let flat = |q: Point3| ((q - o).dot(x), (q - o).dot(y));
+    let mut ring = Vec::new();
+    for &(g, reversed) in chain {
+        for i in 0..SAMPLES {
+            let s = f64::from(i) / f64::from(SAMPLES);
+            ring.push(flat(edge_point(
+                k,
+                b,
+                g,
+                if reversed { 1.0 - s } else { s },
+            )?));
+        }
+    }
+    let gap = |q: Point3| {
+        let (qx, qy) = flat(q);
+        ring.iter()
+            .map(|&(rx, ry)| (rx - qx) * (rx - qx) + (ry - qy) * (ry - qy))
+            .fold(f64::INFINITY, f64::min)
+    };
+    let Some(&p) = points.iter().max_by(|a, b| gap(**a).total_cmp(&gap(**b))) else {
+        return Ok(false);
+    };
+    let (px, py) = flat(p);
+    let mut winding = 0_i32;
+    for (&(ax, ay), &(bx, by)) in ring.iter().zip(ring.iter().cycle().skip(1)) {
+        let side = (bx - ax) * (py - ay) - (px - ax) * (by - ay);
+        if ay <= py && by > py && side > 0.0 {
+            winding += 1;
+        } else if ay > py && by <= py && side < 0.0 {
+            winding -= 1;
+        }
+    }
+    Ok(winding != 0)
+}
+
 /// The edge's start and end vertices (both, else none).
 fn ends(b: &Brep, e: EdgeId) -> Result<Option<[VertexId; 2]>> {
     Ok(match edge::start_end_vertices(b, e)? {
@@ -607,7 +671,29 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
                         |[s, _]| Ok(s),
                     )?,
                 )?;
-                let Some(box_corners) = box_around(&pieces, at, up, size) else {
+                // (T-7366) a cavity's walls stand outside its floor's outline: the picked edge
+                // lies inside the loop, the walls' solid outside it
+                let mut outside = false;
+                for &q in picked {
+                    if edge::faces(b, q, None)?.contains(&f) {
+                        let mut points = Vec::new();
+                        for i in 0..EDGE_SAMPLES {
+                            let s = (f64::from(i) + 0.5) / f64::from(EDGE_SAMPLES);
+                            points.push(edge_point(k, b, q, s)?);
+                        }
+                        outside |= encloses(k, b, &chain, &points, at, up)?;
+                    }
+                }
+                let around = if outside {
+                    // the box below over the whole body
+                    corners
+                        .iter()
+                        .map(|&c| WallPiece::Line { a: c, b: c })
+                        .collect()
+                } else {
+                    pieces.clone()
+                };
+                let Some(box_corners) = box_around(&around, at, up, size) else {
                     continue;
                 };
                 let above = ABOVE * size;
@@ -620,6 +706,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
                     box_corners,
                     at,
                     tolerance: vertex::corner::xsect_tol_3d_of_brep(k, b).max(1e-6 * size.max(1.0)),
+                    outside,
                 });
             }
         }
