@@ -554,7 +554,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         if let Ok(sk) = sketch_store::read(&s.doc, sketch) {
             keep_shared_ends(sk, &mut ids);
         }
-        sub(s, "sketch.delete", json!({ "sketch": sketch, "entities": ids, "preserve_projection_link": p.get("preserve_projection_link").cloned().unwrap_or(json!(false)) }))?;
+        sub(
+            s,
+            "sketch.delete",
+            json!({ "sketch": sketch, "entities": ids, "preserve_projection_link": p.get("preserve_projection_link").cloned().unwrap_or(json!(false)) }),
+        )?;
         done = true;
     }
     let mut emptied_ink_sketches = Vec::new();
