@@ -15295,3 +15295,103 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
         }
     }
 }
+
+/// #34578: a box whose side stops a tiny distance short of a tube's rounded bore must not silently
+/// drop one of the two intersection lumps in Cut or Intersect.
+#[test]
+fn a_box_side_nearly_touching_a_rounded_bore_keeps_both_lumps() {
+    all_fixes();
+
+    let rect = [
+        Curve::Line {
+            start: [7.5, 0.0, 0.0],
+            end: [15.0, 0.0, 0.0],
+        },
+        Curve::Line {
+            start: [15.0, 0.0, 0.0],
+            end: [15.0, 0.0, -27.5],
+        },
+        Curve::Line {
+            start: [15.0, 0.0, -27.5],
+            end: [7.5, 0.0, -27.5],
+        },
+        Curve::Line {
+            start: [7.5, 0.0, -27.5],
+            end: [7.5, 0.0, 0.0],
+        },
+    ];
+    let tube = revolve(&rect, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap();
+    let bore_rim = common::edge_at(&tube, [-7.5, 0.0, -27.5]);
+    blend(
+        &tube,
+        Blend::Round,
+        &[bore_rim],
+        &[1.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let tube_vol = volume(&tube);
+
+    // Exact common volume for width = 2.5 is ~88.2512 mm^3 (two lumps: 3.1560 and 85.0952 mm^3).
+    // At width = 2.5 - 1e-7 both cut and intersect build accurately; use it as the reference.
+    let ref_box = make_box([-7.5, 5.0, -28.0], [10.0, 2.5 - 1e-7, 10.0]).unwrap();
+    let ref_cut = boolean(
+        tube.copy().unwrap(),
+        ref_box.copy().unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let ref_inter = boolean(tube.copy().unwrap(), ref_box, BooleanOp::Intersect)
+        .unwrap()
+        .unwrap();
+    let want_cut = volume(&ref_cut);
+    let want_inter = volume(&ref_inter);
+    assert!(
+        (want_cut + want_inter - tube_vol).abs() < 1e-3,
+        "reference cut {want_cut} + intersect {want_inter} vs tube {tube_vol}"
+    );
+    assert!(
+        (want_inter - 88.2512).abs() < 0.01,
+        "unexpected reference common volume {want_inter}"
+    );
+
+    for &(label, delta) in &[
+        ("1e-7 short", -1e-7),
+        ("3e-8 short", -3e-8),
+        ("1e-8 short", -1e-8),
+        ("3e-9 short", -3e-9),
+        ("1e-8 past", 1e-8),
+    ] {
+        let width = 2.5 + delta;
+        let bx = make_box([-7.5, 5.0, -28.0], [10.0, width, 10.0]).unwrap();
+        let cut = boolean(
+            tube.copy().unwrap(),
+            bx.copy().unwrap(),
+            BooleanOp::Subtract,
+        )
+        .unwrap_or_else(|e| panic!("{label}: cut failed: {e:?}"))
+        .expect("cut must not be empty");
+        let inter = boolean(tube.copy().unwrap(), bx, BooleanOp::Intersect)
+            .unwrap_or_else(|e| panic!("{label}: intersect failed: {e:?}"))
+            .expect("intersect must not be empty");
+
+        let got_cut = volume(&cut);
+        let got_inter = volume(&inter);
+        assert!(
+            (got_cut - want_cut).abs() < 0.01,
+            "{label}: cut volume {got_cut} vs expected {want_cut} (diff {})",
+            got_cut - want_cut
+        );
+        assert!(
+            (got_inter - want_inter).abs() < 0.01,
+            "{label}: intersect volume {got_inter} vs expected {want_inter} (diff {})",
+            got_inter - want_inter
+        );
+        assert!(
+            cut.is_manifold_solid().unwrap(),
+            "{label}: cut not manifold"
+        );
+    }
+}
