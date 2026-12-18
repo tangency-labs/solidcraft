@@ -60,7 +60,7 @@ pub use offset_backend::transform_face;
 /// first.
 pub use ops::boolean;
 pub use point_path::sweep_point_path_with;
-pub use polyhedron::{draft, offset_faces, shell};
+pub use polyhedron::{draft, draft_faces, offset_faces, shell};
 pub use prism::extrude_planar_regions;
 /// solidcore's splits and trims, made by solidcore: the router's (`crates/kernel`) ask a
 /// registered kernel first.
@@ -760,6 +760,7 @@ pub use surface_extend::ExtendOptions;
 pub use surface_extend::LAW_ANGLE_LIMIT;
 pub use surface_extend::extend_surface;
 pub use surface_extend::extend_surface_growing_target;
+pub use surface_extend::extend_surface_noted;
 pub use surface_kind::AxialPiece;
 pub use surface_kind::AxisSpread;
 pub use surface_kind::CommonAxis;
@@ -841,6 +842,7 @@ pub use surfaces::reverse_faces;
 pub use surfaces::revolve_sheet;
 pub use surfaces::revolve_sheet_legacy_sides;
 pub use surfaces::revolve_sheet_whole_curves;
+pub use surfaces::space_loft_section_closed;
 pub use surfaces::stitch;
 pub use surfaces::sweep_sheet;
 pub use surfaces::sweep_sheet_point_path_whole_curves;
@@ -931,7 +933,27 @@ pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_a
         | SmError::RefusedWithDiagnostic { refusal: Ops::Status(s) | Ops::BlendFailed { status: s, .. }, .. } => Some(*s),
         _ => None,
     };
-    solidcraft_kernel_api::CallError { words: error.to_string(), status }
+    let offset = match error {
+        SmError::Refused(refusal) | SmError::RefusedWithDiagnostic { refusal, .. } => offset_cause(refusal),
+        _ => None,
+    };
+    solidcraft_kernel_api::CallError { words: error.to_string(), status, offset }
+}
+
+/// The interface's cause of solidcore's refusal to move faces, for those it names.
+fn offset_cause(refusal: &solidcore_ops::Error) -> Option<solidcraft_kernel_api::OffsetCause> {
+    use solidcore_ops::error::{OffsetRefusal as Why, Unsoundness};
+    use solidcraft_kernel_api::OffsetCause as Cause;
+    let solidcore_ops::Error::OffsetRefused { why, .. } = refusal else { return None };
+    Some(match why {
+        Why::FaceCloses { .. } => Cause::FaceCloses,
+        Why::EdgeVanishes => Cause::EdgeVanishes,
+        Why::LoopsCross { .. } => Cause::LoopsCross,
+        Why::LoopGapUncertified => Cause::LoopGap,
+        Why::Unsound { what: Unsoundness::Check { .. } } => Cause::FailsCheck,
+        Why::Unsound { what: Unsoundness::NotManifoldSolid } => Cause::NotManifold,
+        _ => return None,
+    })
 }
 
 /// Most guide rails a loft takes: kernel-api's, so every build names it.

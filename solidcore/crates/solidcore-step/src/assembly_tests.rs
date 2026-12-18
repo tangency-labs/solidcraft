@@ -1846,6 +1846,141 @@ fn a_sphere_face_bounded_by_its_pole_and_holes_gets_the_spheres_seam() {
     }
 }
 
+/// #34295: a slit among the bounds of a sphere face, beside holes' rims. One that runs from pole to
+/// pole along a meridian is the sphere's seam, made the face's outer bound whichever bound was
+/// marked; it is left as read where a rim crosses it or goes round the axis. Any other slit loses
+/// the outer mark, and says which side of the rims the face is: where every rim runs clockwise and
+/// none goes round the axis the slit is put on, the face gets the sphere's seam as its outer
+/// bound; where one goes round it, the sphere is turned to have the slit at its upper pole, which
+/// that rim runs round counter-clockwise, for its seam to be added later. A rim that runs
+/// counter-clockwise bounds its own patch, and one that runs clockwise with the slit in its patch
+/// is written the wrong way round: either face is left as read.
+#[test]
+fn a_slit_beside_a_sphere_faces_rims_is_its_seam_or_says_which_side_the_face_is() {
+    use std::f64::consts::FRAC_PI_2;
+    let shells = vec![vec![(1, true)]];
+    let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let (back, left) = ([-1.0, 0.0, 0.0], [0.0, -1.0, 0.0]);
+    // The sphere face, its slit along the meridian through +x between the two latitudes first.
+    let face = |slit: [f64; 2], outer: usize, rims: &[([f64; 3], bool)]| {
+        let (mut asm, bounds) = ball_with_pole_loop([0.0, 0.0, 10.5], rims);
+        let ends = slit.map(|a| asm.add_vertex([10.5 * det::cos(a), 0.0, 10.5 * det::sin(a)]).unwrap());
+        let circle = BCurve::Circle { frame: Frame { origin: [0.0; 3], x_axis: x, y_axis: z }, radius: 10.5 };
+        let (e, along) = asm.add_edge(9, circle, slit, ends).unwrap();
+        let mut loops = vec![Bound::Edges(vec![(e, along), (e, !along)])];
+        loops.extend(bounds[1..].iter().cloned());
+        let sphere = BSurface::Sphere { frame: Frame { origin: [0.0; 3], x_axis: x, y_axis: y }, radius: 10.5 };
+        asm.add_face(2, sphere, loops, Some(outer), true).unwrap();
+        // The rims' edges bound this face and not the one the helper made.
+        asm.faces[0].loops.clear();
+        asm
+    };
+    let whole = [-FRAC_PI_2, FRAC_PI_2];
+    for (case, rims, outer) in [
+        ("two rims clear of the seam", vec![(y, true), (back, true)], 0),
+        ("a rim that runs the other way", vec![(y, false)], 0),
+        ("a rim across the seam", vec![(x, true)], 1),
+        ("a rim round the axis", vec![(z, true)], 1),
+    ] {
+        let mut asm = face(whole, 1, &rims);
+        let before = asm.faces[1].clone();
+        assert_eq!(asm.complete_slits(), Ok(0), "{case}");
+        assert_eq!(asm.faces[1].outer, Some(outer), "{case}");
+        assert_eq!((&asm.faces[1].loops, &asm.faces[1].surface), (&before.loops, &before.surface), "{case}: nothing else is changed");
+    }
+    let part = [-0.2, 0.3];
+    for (case, slit, rims, seams) in [
+        ("rims beside the slit", part, vec![(y, true), (left, true)], Some(true)),
+        ("a rim opposite the slit", part, vec![(back, true), (y, true)], Some(false)),
+        ("a rim that runs the other way", part, vec![(y, false)], None),
+        ("a rim round the file's axis", part, vec![(z, true), (y, true)], None),
+        ("the slit in the rim's patch", [-0.1, 0.15], vec![(x, true)], None),
+    ] {
+        let mut asm = face(slit, 0, &rims);
+        assert_eq!(asm.complete_slits(), Ok(0), "{case}");
+        assert_eq!(asm.faces[1].outer, None, "{case}: a slit is no outer bound");
+        let before = asm.faces[1].clone();
+        assert_eq!(asm.complete_outsides(&shells), Ok(usize::from(seams.is_some())), "{case}");
+        let after = &asm.faces[1];
+        let Some(own) = seams else {
+            assert_eq!((&after.loops, &after.surface, after.outer), (&before.loops, &before.surface, None), "{case}: left as read");
+            continue;
+        };
+        assert_eq!(after.loops.len(), before.loops.len() + usize::from(own), "{case}");
+        assert!(after.loops.ends_with(&before.loops), "{case}: the file's bounds are kept");
+        assert_eq!(after.outer, Some(usize::from(!own)), "{case}: the new seam, or the rim round the axis");
+        let BSurface::Sphere { frame, radius } = &after.surface else { panic!("{case}: {:?}", after.surface) };
+        let up = Vec3::from(frame.x_axis).cross(Vec3::from(frame.y_axis));
+        let on_slit = Vec3::new(det::cos(0.05), 0.0, det::sin(0.05));
+        assert_eq!(*radius, 10.5, "{case}");
+        assert!(up.dist(on_slit) < 1e-12, "{case}: the upper pole is the slit's middle, {up:?}");
+    }
+}
+
+/// #34295: the seam among several slits from pole to pole is the first that no rim reaches, and a
+/// rim that reaches a slit only between the samples of its edge keeps that slit from being the
+/// seam. A rim of radius 3 on the ball of 10.5 reaches asin(3 / 10.5) either side of its centre,
+/// at the point of its circle farthest that way. Here that point is 11.25 degrees round the
+/// circle from a sample (16 to a turn), where the circle is 3 (1 - cos 11.25 degrees) = 0.058
+/// short of it: the rim reaches 0.001 radians past the meridian of the slit at +x, and none of
+/// its samples does. A rim 0.1 clear of the slit leaves it the seam: the angles its Bézier pieces'
+/// control points reach are about 0.05 past its own.
+#[test]
+fn a_seam_slit_is_one_no_rim_reaches_even_between_samples() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let (radius, r) = (10.5_f64, 3.0_f64);
+    let h = (radius * radius - r * r).sqrt();
+    let up = Vec3::new(0.0, 0.0, 1.0);
+    let reach = det::asin(r / radius);
+    // The sphere face with slits along the meridians at `slits` and rims centred on the equator at
+    // `rims` (an angle, and how far round its circle starts from the point farthest towards -y
+    // turned with it), the bound at `outer` marked as the outer one.
+    let face = |slits: &[f64], rims: &[(f64, f64)], outer: usize| {
+        let (mut asm, _) = ball_with_pole_loop([0.0, 0.0, radius], &[]);
+        let mut loops = Vec::new();
+        for (k, &a) in slits.iter().enumerate() {
+            let (s, c) = det::sin_cos(a);
+            let ends = [-FRAC_PI_2, FRAC_PI_2].map(|t| asm.add_vertex([0.0, 0.0, radius * det::sin(t)]).unwrap());
+            let circle = BCurve::Circle { frame: Frame { origin: [0.0; 3], x_axis: [c, s, 0.0], y_axis: [0.0, 0.0, 1.0] }, radius };
+            let (e, along) = asm.add_edge(20 + k as u64, circle, [-FRAC_PI_2, FRAC_PI_2], ends).unwrap();
+            loops.push(Bound::Edges(vec![(e, along), (e, !along)]));
+        }
+        for (k, &(a, start)) in rims.iter().enumerate() {
+            let (s, c) = det::sin_cos(a);
+            let d = Vec3::new(c, s, 0.0);
+            // `west` is the way the angle about the axis goes down; the circle's start is `start`
+            // round from up towards it.
+            let west = d.cross(up);
+            let (sb, cb) = det::sin_cos(start);
+            let x = up * cb + west * sb;
+            let y = d.cross(x);
+            let centre = d * h;
+            let at = centre + x * r;
+            let v = asm.add_vertex([at.x, at.y, at.z]).unwrap();
+            let frame = Frame { origin: [centre.x, centre.y, centre.z], x_axis: [x.x, x.y, x.z], y_axis: [y.x, y.y, y.z] };
+            let (e, along) = asm.add_edge(30 + k as u64, BCurve::Circle { frame, radius: r }, [0.0, std::f64::consts::TAU], [v, v]).unwrap();
+            loops.push(Bound::Edges(vec![(e, !along)]));
+        }
+        let sphere = BSurface::Sphere { frame: Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius };
+        asm.add_face(2, sphere, loops, Some(outer), true).unwrap();
+        // Only the new face has loops.
+        asm.faces[0].loops.clear();
+        asm
+    };
+    let between = 11.25_f64.to_radians();
+    for (case, slits, rims, outer, want) in [
+        ("a rim clear of the slit by 0.1", vec![0.0], vec![(reach + 0.1, between)], 1, Some(0)),
+        ("a rim past the slit by 0.001 between samples", vec![0.0], vec![(reach - 0.001, between)], 1, Some(1)),
+        ("a rim across the first of two slits", vec![0.0, PI], vec![(0.0, 0.0)], 2, Some(1)),
+        ("a rim across the second of two slits", vec![0.0, PI], vec![(PI, 0.0)], 2, Some(0)),
+        ("a rim across each of two slits", vec![0.0, PI], vec![(0.0, 0.0), (PI, 0.0)], 2, Some(2)),
+    ] {
+        let mut asm = face(&slits, &rims, outer);
+        assert_eq!(asm.complete_slits(), Ok(0), "{case}");
+        assert_eq!(asm.faces[1].outer, want, "{case}");
+    }
+}
+
 /// A sphere face bounded by the sphere's own seam and by one more bound, a hole's round rim or a
 /// point the face touches something at (#31933), keeps the axis the file gives it, which the seam
 /// is a meridian of. Two round rims are latitudes of the sphere and turn its axis onto theirs;
