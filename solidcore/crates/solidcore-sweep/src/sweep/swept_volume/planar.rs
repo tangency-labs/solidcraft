@@ -165,8 +165,26 @@ impl Flat<'_> {
 /// tangents by central differences, each halved until it lies within `tolerance` of `f` at its
 /// middle and quarters (at the same parameter). The pieces and the largest distance measured.
 fn fitted(f: &impl Fn(f64) -> P2, t0: f64, t1: f64, tolerance: f64) -> Option<(Vec<Seg>, f64)> {
+    // central differences inside the curve's interval; one-sided (second order) at its ends,
+    // where the curve may not run on
     let derivative = |t: f64, span: f64| -> P2 {
         let h = 1e-6 * span;
+        let d = |p: P2, q: P2, r: P2, k: f64| {
+            [
+                (p[0] - q[0] * 4.0 + r[0] * 3.0) * k,
+                (p[1] - q[1] * 4.0 + r[1] * 3.0) * k,
+            ]
+        };
+        if t - h < t0 {
+            // forward: (−3 f(t) + 4 f(t + h) − f(t + 2h)) / 2h
+            let (a, b, c) = (f(t + 2.0 * h), f(t + h), f(t));
+            return d(a, b, c, -1.0 / (2.0 * h));
+        }
+        if t + h > t1 {
+            // backward: (3 f(t) − 4 f(t − h) + f(t − 2h)) / 2h
+            let (a, b, c) = (f(t - 2.0 * h), f(t - h), f(t));
+            return d(a, b, c, 1.0 / (2.0 * h));
+        }
         let (p, q) = (f(t + h), f(t - h));
         [(p[0] - q[0]) / (2.0 * h), (p[1] - q[1]) / (2.0 * h)]
     };
@@ -304,6 +322,37 @@ pub fn region(
         pieces: Vec::new(),
         error: 0.0,
     };
+    // a convex polygon: one loop per stretch of the motion, its outline
+    if convex(polygon) {
+        let polygon = counter_clockwise(polygon);
+        for k in 0..count {
+            #[allow(clippy::cast_precision_loss)]
+            let (t0, t1) = (k as f64 / count as f64, (k + 1) as f64 / count as f64);
+            // cut where any corner's side changes on either of its edges
+            let mut cuts = vec![t0, t1];
+            for (i, a) in polygon.iter().enumerate() {
+                let b = *polygon
+                    .get((i + 1) % polygon.len())
+                    .ok_or(Refusal::SurfaceKind)?;
+                for end in 0..2 {
+                    let g = |t: f64| flat.jacobians(*a, b, t).get(end).copied().unwrap_or(0.0);
+                    cuts.extend(sign_changes(&g, t0, t1));
+                }
+            }
+            cuts.sort_by(f64::total_cmp);
+            for w in cuts.windows(2) {
+                let [s0, s1] = [
+                    *w.first().ok_or(Refusal::Motion)?,
+                    *w.get(1).ok_or(Refusal::Motion)?,
+                ];
+                if s1 - s0 <= 0.0 {
+                    continue;
+                }
+                outline(&flat, &polygon, s0, s1, tolerance, &mut out)?;
+            }
+        }
+        return Ok(out);
+    }
     // the polygon where it starts and where it ends
     for t in [0.0, 1.0] {
         let corners: Vec<P2> = polygon.iter().map(|q| flat.at(*q, t)).collect();
@@ -343,6 +392,119 @@ pub fn region(
         }
     }
     Ok(out)
+}
+
+/// Whether the polygon turns one way at every corner.
+fn convex(polygon: &[P2]) -> bool {
+    let n = polygon.len();
+    let mut sign = 0.0f64;
+    for i in 0..n {
+        let (Some(a), Some(b), Some(c)) = (
+            polygon.get(i),
+            polygon.get((i + 1) % n),
+            polygon.get((i + 2) % n),
+        ) else {
+            return false;
+        };
+        let z = cross2([b[0] - a[0], b[1] - a[1]], [c[0] - b[0], c[1] - b[1]]);
+        if z == 0.0 {
+            continue;
+        }
+        if sign == 0.0 {
+            sign = z.signum();
+        } else if z.signum() != sign {
+            return false;
+        }
+    }
+    sign != 0.0
+}
+
+/// The polygon's corners counter-clockwise.
+fn counter_clockwise(polygon: &[P2]) -> Vec<P2> {
+    let mut area = 0.0;
+    for (i, a) in polygon.iter().enumerate() {
+        if let Some(b) = polygon.get((i + 1) % polygon.len()) {
+            area += cross2(*a, *b);
+        }
+    }
+    if area >= 0.0 {
+        polygon.to_vec()
+    } else {
+        polygon.iter().rev().copied().collect()
+    }
+}
+
+/// The outline of what the convex, counter-clockwise `polygon` sweeps over `[t0, t1]` (on which
+/// no corner's side changes), added to `out` as one loop: round the polygon, each edge moving
+/// into the polygon (`e × v > 0` at both ends) where it is at `t0`, each moving out of it where
+/// it is at `t1`, an edge whose ends move either way at `t0` to its envelope, the envelope's path
+/// and on at `t1` (or back); and between two edges that take a corner at different times, the
+/// corner's path between them.
+fn outline(
+    flat: &Flat<'_>,
+    polygon: &[P2],
+    t0: f64,
+    t1: f64,
+    tolerance: f64,
+    out: &mut Region,
+) -> Result<(), Refusal> {
+    let tm = 0.5 * (t0 + t1);
+    let n = polygon.len();
+    let mut lp: Vec<Seg> = Vec::new();
+    // the time each edge takes its start corner and its end corner
+    let mut times: Vec<[f64; 2]> = Vec::with_capacity(n);
+    for i in 0..n {
+        let (a, b) = (
+            *polygon.get(i).ok_or(Refusal::SurfaceKind)?,
+            *polygon.get((i + 1) % n).ok_or(Refusal::SurfaceKind)?,
+        );
+        let [ja, jb] = flat.jacobians(a, b, tm);
+        let at = |j: f64| if j < 0.0 { t1 } else { t0 };
+        times.push([at(ja), at(jb)]);
+    }
+    for i in 0..n {
+        let (a, b) = (
+            *polygon.get(i).ok_or(Refusal::SurfaceKind)?,
+            *polygon.get((i + 1) % n).ok_or(Refusal::SurfaceKind)?,
+        );
+        let [ta, tb] = *times.get(i).ok_or(Refusal::SurfaceKind)?;
+        if ta == tb {
+            lp.push(Seg::Line(flat.at(a, ta), flat.at(b, tb)));
+        } else {
+            let env = |t: f64| {
+                let [ja, jb] = flat.jacobians(a, b, t);
+                let s = if ja == jb {
+                    0.5
+                } else {
+                    (ja / (ja - jb)).clamp(0.0, 1.0)
+                };
+                flat.at(lerp2(a, b, s), t)
+            };
+            lp.push(Seg::Line(flat.at(a, ta), env(ta)));
+            let (ce, ee) = fitted(&env, t0, t1, tolerance).ok_or(Refusal::Motion)?;
+            out.error = out.error.max(ee);
+            if ta < tb {
+                lp.extend(ce);
+            } else {
+                lp.extend(ce.iter().rev().map(|s| s.reversed()));
+            }
+            lp.push(Seg::Line(env(tb), flat.at(b, tb)));
+        }
+        // the corner b, from this edge's time to the next edge's
+        let [next, _] = *times.get((i + 1) % n).ok_or(Refusal::SurfaceKind)?;
+        if next != tb {
+            let path = |t: f64| flat.at(b, t);
+            let (cb, eb) = fitted(&path, t0, t1, tolerance).ok_or(Refusal::Motion)?;
+            out.error = out.error.max(eb);
+            if tb < next {
+                lp.extend(cb);
+            } else {
+                lp.extend(cb.iter().rev().map(|s| s.reversed()));
+            }
+        }
+    }
+    push_oriented(&mut out.pieces, lp, tolerance);
+    Ok(())
 }
 
 /// What the edge `a b` sweeps over `[t0, t1]` (on which its envelope is wholly on or off it),
