@@ -3450,10 +3450,14 @@ fn blend_impl_in(
             return Ok(made);
         }
     }
-    // (not upstream) an equal chamfer of edges ending on a flat face narrower than the chamfer
+    // (not upstream) an equal chamfer or single inside round ending on a narrow flat face
     // that turns into a curved one: the executives would cap it with a wall in that face's
     // plane, so it is carried on past the face first ([`blend_running_out`])
-    if kind == Blend::Chamfer && in_turn == InTurn::No && setbacks.is_empty() {
+    let single_round = kind == Blend::Round
+        && edges.len() == 1
+        && corners == Corners::Filled
+        && !any_swept(turn, edge_turns);
+    if (kind == Blend::Chamfer || single_round) && in_turn == InTurn::No && setbacks.is_empty() {
         match crate::attempts::run_opt("ops.blend.running_out_narrow", || {
             blend_running_out(
                 body,
