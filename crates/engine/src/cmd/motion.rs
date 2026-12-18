@@ -123,7 +123,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONTACT_NONE_CONTRACT)
         .output(output_schema_for::<ContactCheck>)
         .params(
-            "→ collisions: [{a, b, depth_mm}], one for each confirmed overlap beyond the contact tolerance between bodies in two occurrences of one unsuppressed contact set (under Enable All Contact, in any two occurrences). Each set lists its own pairs. a and b name the occurrences. depth_mm is the measured depth or its lower bound if the pair could not be measured completely. unchecked?: [{occurrence, body, code, reason}], bodies checked only partly or skipped. The code is mesh (a mesh body), placement (failed placement), overlap (incomplete overlap measurement) or not_in_component (a body in no component under Enable All Contact; occurrence is empty). reason explains the code in English. While contact is off, collisions is empty and unchecked is absent.",
+            "→ collisions: [{a, b, depth_mm}], one for each pair of bodies whose boundary penetrates the other body beyond the contact tolerance, in two occurrences of one unsuppressed contact set (under Enable All Contact, in any two occurrences). Coincident boundaries have zero penetration. Each set lists its own pairs. a and b name the occurrences. depth_mm is the measured depth or its lower bound if the pair could not be measured completely. unchecked?: [{occurrence, body, code, reason}], bodies checked only partly or skipped. The code is mesh (a mesh body), placement (invalid placement), overlap (incomplete overlap measurement) or not_in_component (a body in no component under Enable All Contact; occurrence is empty). reason explains the code in English. While contact is off, collisions is empty and unchecked is absent.",
         ),
     CommandSpec::new("motion.study", "Motion Study", crate::checked!("motion.study", study))
         .at("SOLID", "ASSEMBLE")
@@ -416,7 +416,7 @@ impl NotChecked {
         match self {
             NotChecked::Mesh => "a mesh body is not checked for contact",
             NotChecked::Placement => "its placement could not be applied",
-            NotChecked::Overlap => "contact with another body could not be measured to the contact tolerance",
+            NotChecked::Overlap => "contact with another body could not be measured to the contact tolerance. Try a smaller set of closed solids",
             NotChecked::NotInComponent => "it is in no component; Enable All Contact checks the bodies of components",
         }
     }
