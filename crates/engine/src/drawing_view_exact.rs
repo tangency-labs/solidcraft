@@ -1066,22 +1066,25 @@ fn edge_on(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<Vec<Seg2>> {
 }
 
 /// The circular arc the conic from `a` round `apex` to `b` with weight `w` is, or `None` when it
-/// is another conic: its legs are equal, and `w` is the cosine of the angle each makes with the
-/// chord, both to 1e-9.
+/// is another conic: its legs are equal, to 1e-9 of their length, and `w` is the cosine of the
+/// angle each makes with the chord, that angle and `w`'s arccosine within 1e-9 of each other.
 fn circular(a: Vec2, apex: Vec2, b: Vec2, w: f64) -> Option<Seg2> {
     let (leg, chord) = (apex - a, b - a);
     let (length, across) = (leg.len(), chord.len());
     if !(length > 0.0 && across > 0.0 && w > 0.0 && w < 1.0) || ((b - apex).len() - length).abs() > 1e-9 * length {
         return None;
     }
-    if (leg.dot(chord) / (length * across) - w).abs() > 1e-9 {
+    // The angles themselves, not their cosines: a cosine is flat near 0, so on a conic that is nearly
+    // straight every weight near 1 matched it, and a long flat ellipse passed for an arc of a circle
+    // far off the sheet (#33502). Angles within 1e-9 have cosines within 1e-9 too.
+    let (half, turn) = (w.det_acos(), leg.perp().dot(chord));
+    if (turn.abs().det_atan2(leg.dot(chord)) - half).abs() > 1e-9 {
         return None;
     }
     // Half the turn is the angle between a leg and the chord, and the centre lies along the normal
     // to the leg at `a`, on the chord's side.
-    let half = w.det_acos();
     let radius = length / half.det_tan();
-    let side = if leg.perp().dot(chord) >= 0.0 { 1.0 } else { -1.0 };
+    let side = if turn >= 0.0 { 1.0 } else { -1.0 };
     let center = a + leg.perp() * (side * radius / length);
     let arc = Seg2::Arc { center, radius, start: (a - center).angle(), sweep: side * 2.0 * half };
     (arc.end().dist(b) <= 1e-9 * (radius + across)).then_some(arc)
@@ -1372,6 +1375,24 @@ mod tests {
         let (a, apex, b) = quarter(false);
         assert_eq!(circular(squashed(a), squashed(apex), squashed(b), FRAC_1_SQRT_2), None);
         assert_eq!(circular(a, apex, b, 0.8), None);
+    }
+
+    /// A piece of a long, flat ellipse 6 mm across, which bows 0.01 µm off its chord (the edge where a
+    /// hole meets a wall leaning by 2.5 µm, #33502), is no arc: its weight's cosine matched the legs'
+    /// to 1e-9 but not its angle, and the arc it made had a radius past the sheet's limit. It is drawn
+    /// as its chord, which the sheet takes.
+    #[test]
+    fn a_flat_piece_of_ellipse_is_no_arc_of_a_huge_circle() {
+        let (a, apex, b) = (Vec2::new(0.0, 0.0), Vec2::new(3.0, 1e-5), Vec2::new(6.0, 0.0));
+        let w = 1.0 - 1e-10;
+        let basis = solidcraft_geom::drawing_view::NamedView::Front.basis();
+        let frame = ViewFrame::new(basis, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+        assert_eq!(circular(a, apex, b, w), None);
+        let (path, _) = on_paper(&[Seg2::Conic { a, apex, b, w }], CurveAccuracy::Analytic, &frame, 0.01, false);
+        assert!(solidcraft_geom::paper::check_path(&path, false).is_ok(), "{path:?}");
+        let chord = frame.seg_to_paper(&Seg2::Line { a, b });
+        assert!(path.first().is_some_and(|s| s.start().dist(chord.start()) < 1e-9), "{path:?}");
+        assert!(path.last().is_some_and(|s| s.end().dist(chord.end()) < 1e-9), "{path:?}");
     }
 
     /// A circle of radius 2 seen edge-on, cut into quarters 20 degrees out of phase with the view

@@ -1325,6 +1325,86 @@ fn registered_executor_checkpoints_are_bounded_immutable_and_never_final() {
     assert_eq!(host.admitted_bytes(), 0);
 }
 
+/// A registered executor of the interactive viewport: raw RGBA8 checkpoints on passes 1 and 3 only.
+struct RawCheckpointExecutor;
+struct RawCheckpointWork {
+    inner: CheckpointWork,
+    raw: Option<super::super::ImageWorkRawPreview>,
+}
+impl ImageWork for RawCheckpointWork {
+    fn take_raw_preview(&mut self) -> Option<super::super::ImageWorkRawPreview> {
+        self.raw.take()
+    }
+    fn step(&mut self, units: usize) -> Result<TaskPoll> {
+        let poll = self.inner.step(units)?;
+        let samples = self.inner.samples;
+        self.inner.preview = None;
+        if matches!(poll, TaskPoll::Pending(_)) && matches!(samples, 1 | 3) {
+            let (width, height) = (self.inner.request.width, self.inner.request.height);
+            self.raw = Some(super::super::ImageWorkRawPreview {
+                rgba: vec![samples as u8; (width * height * 4) as usize],
+                width,
+                height,
+                samples_per_pixel: samples,
+            });
+        }
+        Ok(poll)
+    }
+}
+impl ImageExecutor for RawCheckpointExecutor {
+    fn preview_samples(&self, options: JobOptions) -> Option<u32> {
+        Some(options.samples)
+    }
+    fn descriptor(&self) -> Result<ExecutorDescriptor> {
+        CpuExecutor.descriptor()
+    }
+    fn admit(&self, scene: &ProductScene, request: &ImageRequest, _: JobOptions) -> Result<Admission> {
+        admit(scene, request)
+    }
+    fn begin(&self, _: ProductScene, request: ImageRequest, options: JobOptions, cancel: CancelToken) -> Result<Box<dyn ImageWork>> {
+        Ok(Box::new(RawCheckpointWork { inner: CheckpointWork { request, cancel, samples: 0, target: options.samples, preview: None }, raw: None }))
+    }
+}
+
+#[test]
+fn live_job_publishes_sparse_raw_checkpoints_without_png_or_digest_and_a_formal_job_refuses_them() {
+    let host = ImageHost::cooperative_with(Arc::new(RawCheckpointExecutor));
+    let request = ImageRequest { width: 2, height: 2, ..request() };
+    let live = JobOptions { samples: 5, live_preview: true, ..Default::default() };
+    let job = host.submit_with_options(id(9031, 1), 61, empty(), request.clone(), live).unwrap();
+    let mut seen = Vec::new();
+    for _ in 0..200 {
+        host.pump(1).unwrap();
+        if let Some(preview) = job.preview().unwrap()
+            && seen.last() != Some(&preview.info.samples_per_pixel)
+        {
+            assert_eq!(preview.rgba8(), Some(vec![preview.info.samples_per_pixel as u8; 16].as_slice()));
+            assert!(preview.png().is_empty());
+            assert_eq!((preview.info.frame.png_bytes, preview.info.frame.png_sha256.as_str()), (0, ""));
+            assert_eq!(preview.info.frame_sequence, seen.len() as u32 + 1);
+            assert_eq!((preview.info.frame.width, preview.info.frame.height), (2, 2));
+            seen.push(preview.info.samples_per_pixel);
+        }
+        if job.status().unwrap().progress.phase == Phase::Completed {
+            break;
+        }
+    }
+    assert_eq!(seen, [1, 3], "the viewport job skips passes without failing the sequence");
+    let status = job.status().unwrap();
+    assert_eq!(status.progress.phase, Phase::Completed, "{:?}", status.error);
+    let frame = job.frame().unwrap().unwrap();
+    assert!(!frame.png().is_empty());
+    assert_eq!(frame.info.png_sha256, format!("{:x}", Sha256::digest(frame.png())), "the final image keeps its PNG and digest");
+    assert!(job.preview().unwrap().is_none());
+    drop((frame, job));
+
+    let formal = host.submit_with_options(id(9031, 2), 62, empty(), request, JobOptions { samples: 5, ..Default::default() }).unwrap();
+    while host.pump(1).unwrap() {}
+    let status = formal.status().unwrap();
+    assert_eq!(status.progress.phase, Phase::Failed, "a formal job never publishes a raw checkpoint");
+    assert!(formal.preview().unwrap().is_none() && formal.frame().unwrap().is_none());
+}
+
 #[test]
 fn cancelling_registered_checkpoint_work_preserves_held_snapshot_without_final() {
     let host = ImageHost::cooperative_with(Arc::new(CheckpointExecutor));
@@ -3327,6 +3407,126 @@ mod native_memory_admission {
         let remaining = memory.check(0, 0, NativeMemoryPolicy::AvailableRam).unwrap();
         assert_eq!((remaining.admitted_bytes, remaining.physical_debit_bytes), (20, 20));
         drop(current);
+    }
+
+    // A small cgroup v2 hierarchy. Read the same files on every test platform.
+    fn cached_capacity(total: u64, free: u64, group: &str, files: &[(&str, &str)]) -> Option<u64> {
+        crate::job::host_memory::with_file_cache(
+            total,
+            free,
+            |path| {
+                let path = path.to_string_lossy().replace('\\', "/");
+                match path.as_str() {
+                    "/proc/self/cgroup" => Ok(group.to_owned()),
+                    "/proc/self/mountinfo" => Ok("36 25 0:32 / /sys/fs/cgroup rw - cgroup2 cgroup rw\n".to_owned()),
+                    "/sys/fs/cgroup/cgroup.controllers" => Ok("cpu memory".to_owned()),
+                    _ => files
+                        .iter()
+                        .find(|(name, _)| path.strip_prefix("/sys/fs/cgroup/") == Some(*name))
+                        .map(|(_, contents)| contents.to_string())
+                        .or_else(|| path.ends_with("/cgroup.subtree_control").then(String::new))
+                        .ok_or(std::io::ErrorKind::NotFound.into()),
+                }
+            },
+            |dir| {
+                let prefix = format!("{}/", dir.to_string_lossy().replace('\\', "/"));
+                let prefix = prefix.strip_prefix("/sys/fs/cgroup/")?;
+                Some(
+                    files
+                        .iter()
+                        .filter_map(|(name, _)| {
+                            let child = name.strip_prefix(prefix)?.strip_suffix("/memory.current")?;
+                            (!child.contains('/')).then(|| dir.join(child))
+                        })
+                        .collect(),
+                )
+            },
+        )
+    }
+
+    #[test]
+    fn native_render_respects_protected_sibling_cache_at_the_parent_limit() {
+        let mut files = [
+            ("jobs/memory.max", "200"),
+            ("jobs/memory.current", "195"),
+            ("jobs/memory.stat", "inactive_file 100"),
+            ("jobs/cgroup.subtree_control", "cpu memory"),
+            ("jobs/render/memory.max", "100"),
+            ("jobs/render/memory.current", "90"),
+            ("jobs/render/memory.stat", "inactive_file 0"),
+            ("jobs/render/memory.min", "0"),
+            ("jobs/protected/memory.current", "105"),
+            ("jobs/protected/memory.stat", "inactive_file 100"),
+            ("jobs/protected/memory.min", "105"),
+        ];
+        let group = "0::/jobs/render";
+        assert_eq!(cached_capacity(100, 5, group, &files), Some(5));
+        files[10].1 = "0";
+        assert_eq!(cached_capacity(100, 5, group, &files), Some(10));
+        files[10].1 = "98";
+        assert_eq!(cached_capacity(100, 5, group, &files), Some(7));
+        files[10].1 = "max";
+        assert_eq!(cached_capacity(100, 5, group, &files), Some(5));
+        assert_eq!(cached_capacity(100, 5, group, &files[..10]), Some(5));
+    }
+
+    #[test]
+    fn native_render_can_use_inactive_file_cache_within_the_host_limit() {
+        let files = [
+            ("memory.max", "33554432\n"),
+            ("memory.current", "33230848"),
+            ("memory.stat", "anon 16453632\nfile 16777216\ninactive_file 16777216\nactive_file 0\n"),
+        ];
+        let group = cached_capacity(33_554_432, 323_584, "0::/\n", &files);
+        assert_eq!(group, Some(17_100_800));
+        let snapshot = MemorySnapshot::from_probe(100_000_000, 12_000_000, group);
+        assert_eq!(snapshot.capacity_bytes, 12_000_000);
+        let memory = NativeMemoryPool::testing(33_554_432);
+        memory.set_test_snapshot(snapshot);
+        assert!(memory.check(9_703_105, 0, NativeMemoryPolicy::AvailableRam).is_ok());
+        assert!(memory.check(12_000_001, 0, NativeMemoryPolicy::AvailableRam).is_err());
+    }
+
+    #[test]
+    fn native_render_checks_each_cgroup_before_picking_the_tightest_budget() {
+        let mut files = [
+            ("jobs/a/memory.max", "100"),
+            ("jobs/a/memory.current", "99"),
+            ("jobs/a/memory.stat", "inactive_file 60"),
+            ("jobs/memory.max", "200"),
+            ("jobs/memory.current", "190"),
+            ("jobs/memory.stat", "inactive_file 20"),
+        ];
+        let group = "0::/jobs/a";
+        // Tightest raw free space is the leaf's 1. After reclaim, the parent limits it to 30.
+        assert_eq!(cached_capacity(100, 1, group, &files), Some(30));
+        // A byte freed since the original probe is not part of the cache credit.
+        assert_eq!(cached_capacity(100, 0, group, &files), Some(29));
+        files[5].1 = "inactive_file 100";
+        assert_eq!(cached_capacity(100, 1, group, &files), Some(61));
+        files[0].1 = "max";
+        assert_eq!(cached_capacity(200, 10, group, &files), Some(110));
+        files[4].1 = "212";
+        assert_eq!(cached_capacity(200, 0, group, &files), Some(88));
+        files[5].1 = "inactive_file 0";
+        assert_eq!(cached_capacity(200, 0, group, &files), Some(0));
+    }
+
+    #[test]
+    fn native_render_keeps_the_original_probe_if_file_cache_cannot_be_established() {
+        let mut files = [("memory.max", "100"), ("memory.current", "100"), ("memory.stat", "inactive_file 60")];
+        for group in ["1:memory:/", "1:memory:/\n0::/", "0::/../", "0:://"] {
+            assert_eq!(cached_capacity(100, 0, group, &files), None);
+        }
+        // A delegated root is still a real cgroup even if its limit file is unreadable.
+        let delegated = [("a/memory.max", "100"), ("a/memory.current", "100"), ("a/memory.stat", "inactive_file 60"), ("cgroup.type", "domain")];
+        assert_eq!(cached_capacity(100, 0, "0::/a", &delegated), None);
+        assert_eq!(cached_capacity(99, 0, "0::/", &files), None);
+        assert_eq!(cached_capacity(100, 0, "0::/", &files[..2]), None);
+        for stat in ["active_file 50", "inactive_file ?", "inactive_file 101"] {
+            files[2].1 = stat;
+            assert_eq!(cached_capacity(100, 0, "0::/", &files), None);
+        }
     }
 
     #[test]
