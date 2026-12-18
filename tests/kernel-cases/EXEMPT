@@ -487,6 +487,7 @@ parameters.import                 parameter bookkeeping; a value change that reb
 parameters.list                   parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.move                   parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.name_driven            parameter bookkeeping: names a driven dimension; tested in crates/engine/src/cmd/parameters_tests.rs
+parameters.name_point              parameter bookkeeping: names a sketch point; tested in crates/engine/src/cmd/parameters_tests.rs
 parameters.rename                 parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parameters.users                  parameter bookkeeping; a value change that rebuilds is parameters.change, which cases use
 parts.hole_size                   a read-only size for a hole in a family, tested in crates/engine/src/cmd/parts.rs

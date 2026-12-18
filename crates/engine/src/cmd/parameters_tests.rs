@@ -2570,6 +2570,26 @@ fn named_points_drive_later_features_and_follow_the_geometry() {
     assert!(own.contains("circular reference") || failing.iter().any(|e| e.contains("circular reference")), "{own} {failing:?}");
 }
 
+/// #34665 with #11258: two components may each hold a construction point of the same name.
+/// Neither publishes its coordinates then, so `P.x` never reads the wrong one; a second `P` is
+/// refused only while expressions read the first one's.
+#[test]
+fn a_point_name_two_components_share_publishes_nothing_unless_it_is_read() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "A"}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [1, 0, 0]}, "name": "P"}));
+    run(&mut s, "parameters.add", json!({"name": "px", "expression": "P.x"}));
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert_eq!(row(&list, "px")["value"].as_f64(), Some(1.0), "{list}");
+    run(&mut s, "component.create", json!({"name": "B", "parent": 0}));
+    let e = err(&mut s, "construct.point.vertex", json!({"point": {"point": [2, 0, 0]}, "name": "P"}));
+    assert!(e.contains("already a point or datum named `P`") && e.contains("expressions read them"), "{e}");
+    run(&mut s, "parameters.delete", json!({"name": "px"}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [2, 0, 0]}, "name": "P"}));
+    let e = err(&mut s, "parameters.add", json!({"name": "px", "expression": "P.x"}));
+    assert!(e.contains("`P`"), "{e}");
+}
+
 #[test]
 fn parameter_group_paths_drive_geometry_and_survive_history() {
     let mut s = Session::default();

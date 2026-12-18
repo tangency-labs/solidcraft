@@ -30,7 +30,9 @@ pub struct PublishedPoint {
 
 impl Document {
     /// Every named point and datum, in timeline order: named sketch points, then each
-    /// construction point whose feature name is a parameter name (`mount`, not `Point 1`).
+    /// construction point whose feature name is a parameter name (`mount`, not `Point 1`) and no
+    /// other construction point's. Two components may each hold a point of the same name
+    /// (#11258); neither publishes then, so `P.x` never reads the wrong one.
     pub fn published_points(&self) -> Vec<PublishedPoint> {
         let mut out = Vec::new();
         for (feature_index, f) in self.features.iter().enumerate() {
@@ -47,14 +49,16 @@ impl Document {
                         });
                     }
                 }
-                FeatureKind::ConstructionPoint { .. } if publishes(&f.name) => out.push(PublishedPoint {
-                    name: f.name.clone(),
-                    feature_index,
-                    feature_id: f.id,
-                    feature_name: f.name.clone(),
-                    point_id: None,
-                    linked: None,
-                }),
+                FeatureKind::ConstructionPoint { .. } if publishes(&f.name) && self.construction_points_named(&f.name) == 1 => {
+                    out.push(PublishedPoint {
+                        name: f.name.clone(),
+                        feature_index,
+                        feature_id: f.id,
+                        feature_name: f.name.clone(),
+                        point_id: None,
+                        linked: None,
+                    })
+                }
                 _ => {}
             }
         }
@@ -114,9 +118,14 @@ impl Document {
     pub fn has_published_points(&self) -> bool {
         self.features.iter().any(|f| match &f.kind {
             FeatureKind::Sketch { sketch, .. } => sketch.named_points().next().is_some(),
-            FeatureKind::ConstructionPoint { .. } => publishes(&f.name),
+            FeatureKind::ConstructionPoint { .. } => publishes(&f.name) && self.construction_points_named(&f.name) == 1,
             _ => false,
         }) || self.links.values().any(|l| !l.points.is_empty())
+    }
+
+    /// How many construction points, in any component, are called `name`.
+    fn construction_points_named(&self, name: &str) -> usize {
+        self.features.iter().filter(|f| matches!(f.kind, FeatureKind::ConstructionPoint { .. }) && f.name == name).count()
     }
 
     /// Why `name` cannot name the point `point` of the sketch `sketch_id`: not a parameter name,
@@ -128,7 +137,7 @@ impl Document {
         }
         let taken =
             self.published_points().into_iter().any(|p| p.name == name && !(p.feature_id == sketch_id && p.point_id.as_deref() == Some(point)));
-        if taken {
+        if taken || (publishes(name) && self.construction_points_named(name) > 0) {
             return Some(format!("there is already a point or datum named `{name}`"));
         }
         let is_id = self.features.iter().any(|f| match &f.kind {
@@ -169,13 +178,24 @@ impl Document {
         self.construction_point_name_clash(new, Some(feature))
     }
 
-    /// Why a construction point called `name` would make its coordinates ambiguous: another named
-    /// point or datum (`except` aside) publishes coordinates by that name. Only a name that
-    /// publishes ([`publishes`]) can clash.
+    /// Why a construction point called `name` would make its coordinates ambiguous: a named sketch
+    /// point or a linked design's point publishes coordinates by that name, or another
+    /// construction point (`except` aside) does and expressions read them. Another component's
+    /// construction point of that name that nothing reads is no clash (#11258): neither publishes
+    /// then. Only a name that publishes ([`publishes`]) can clash.
     pub fn construction_point_name_clash(&self, name: &str, except: Option<u64>) -> Option<String> {
-        let taken =
-            publishes(name) && self.published_points().iter().any(|p| p.name == name && !(p.point_id.is_none() && Some(p.feature_id) == except));
-        taken.then(|| format!("there is already a point or datum named `{name}`, whose coordinates expressions read as `{name}.x`"))
+        if !publishes(name) {
+            return None;
+        }
+        let why = || format!("there is already a point or datum named `{name}`, whose coordinates expressions read as `{name}.x`");
+        if self.published_points().iter().any(|p| p.name == name && p.point_id.is_some()) {
+            return Some(why());
+        }
+        let other = self.published_points().into_iter().any(|p| p.name == name && p.point_id.is_none() && Some(p.feature_id) != except);
+        if other && self.point_read_problem(name).is_some() {
+            return Some(format!("{}, and expressions read them", why()));
+        }
+        None
     }
 
     /// Give the point `point` (an id such as `p3` or `l1.end`) of the sketch `sketch_id` a name
