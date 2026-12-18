@@ -2701,3 +2701,35 @@ fn a_change_its_sketch_cannot_take_keeps_the_values_and_the_solid() {
         assert!(rel(volume(&mut s), built) < 1e-9, "{from} -> {to}");
     }
 }
+
+/// #23248 (Discussion #34973): a batch that changes E past what its sketch can take and also an
+/// independent parameter is refused whole. Neither value changes, the plate keeps its box (so
+/// the depth did not change either, which the volume alone could hide) and the sketch is not failed.
+#[test]
+fn a_batch_with_one_change_its_sketch_cannot_take_changes_nothing() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "E", "expression": "3 mm", "unit": "mm"}));
+    run(&mut s, "parameters.add", json!({"name": "D", "expression": "5 mm", "unit": "mm"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, "E"]}));
+    run(&mut s, "sketch.fillet", json!({"points": ["p2", "p3"], "radius": 1}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "D", "name": "Plate", "body_name": "Plate"}));
+    let bbox = |s: &mut Session| {
+        let m = run(s, "inspect.measure", json!({}));
+        let b = &m["bodies"][0]["bbox"];
+        (0..3).flat_map(|i| [b["min"][i].as_f64().unwrap_or(f64::NAN), b["max"][i].as_f64().unwrap_or(f64::NAN)]).collect::<Vec<_>>()
+    };
+    let before = bbox(&mut s);
+    assert!((before[3] - 3.0).abs() < 1e-6 && (before[5] - 5.0).abs() < 1e-6, "{before:?}");
+    let e = err(&mut s, "parameters.change", json!({"changes": {"E": "2 mm", "D": "8 mm"}}));
+    assert!(e.contains("the values were not changed"), "{e}");
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert_eq!(row(&list, "E")["expression"], "3 mm", "{list}");
+    assert_eq!(row(&list, "D")["expression"], "5 mm", "{list}");
+    let after = bbox(&mut s);
+    assert!(before.iter().zip(&after).all(|(a, b)| (a - b).abs() < 1e-9), "{before:?} -> {after:?}");
+    let d = run(&mut s, "document.inspect", json!({}));
+    let sketch = d["sketches"].as_array().and_then(|k| k.iter().find(|k| k["name"] == "S")).cloned().unwrap_or_default();
+    assert_ne!(sketch["status"], "failed", "{sketch}");
+}
