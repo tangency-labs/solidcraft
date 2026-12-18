@@ -2839,6 +2839,36 @@ fn tool_name_command_ids_get_namespace_hint_via_describe_command() {
     assert_ne!(r["result"]["isError"], true, "{r}");
 }
 
+/// A tool that stands for one engine command (`undo` is `edit.undo`), given as a command id,
+/// gets that command id in the refusal on every path; a tool that is no command keeps the
+/// plain namespace hint.
+#[test]
+fn tool_name_command_ids_name_the_command_the_tool_stands_for() {
+    let mut s = server();
+    let cases = [
+        ("call_command", json!({"id": "undo"}), "undo", "edit.undo"),
+        ("execute", json!({"command": "redo"}), "redo", "edit.redo"),
+        ("describe_command", json!({"id": "save"}), "save", "file.save"),
+    ];
+    for (tool_name, args, id, command) in cases {
+        let r = raw_tool(&mut s, tool_name, args);
+        assert_eq!(r["result"]["isError"], true, "{tool_name} {id}: {r}");
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with(&format!("unknown command `{id}`")), "{text}");
+        assert!(text.contains(&format!("`{id}` is an MCP tool, not an engine command id")), "{text}");
+        assert!(text.contains(&format!("Its engine command id is `{command}`")), "{tool_name} {id}: {text}");
+        assert!(!text.contains("closest:"), "{text}");
+        // The named id is a real command.
+        let r = raw_tool(&mut s, "describe_command", json!({"id": command}));
+        assert_ne!(r["result"]["isError"], true, "{command}: {r}");
+    }
+    let r = raw_tool(&mut s, "call_command", json!({"id": "batch"}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("unknown command `batch`: `batch` is an MCP tool, not an engine command id. Use MCP tools/list"), "{text}");
+    assert!(!text.contains("Its engine command id"), "{text}");
+}
+
 /// #10678: an engine-id typo keeps its closest-command suggestions; the tool-name hint is
 /// only for exact registered tool names.
 #[test]
@@ -7540,7 +7570,10 @@ fn completion_suggests_bodies_sketches_features_commands_skills_and_prompt_args(
     let skills = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/{skill}/{file}"}), "skill", "solidcraft-m");
     assert_eq!(skills, ["solidcraft-mechanisms", "solidcraft-modeling"]);
     let all_files = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/{skill}/{file}"}), "file", "");
-    assert_eq!(all_files, ["SKILL.md", "reference.md", "reference/check-loop.md", "reference/porting.md", "reference/report-template.md"]);
+    assert_eq!(
+        all_files,
+        ["SKILL.md", "code-mode.md", "reference.md", "reference/check-loop.md", "reference/porting.md", "reference/report-template.md"]
+    );
     let scoped_files = complete(&mut s, json!({"type": "ref/resource", "uri": "solidcraft://skill/solidcraft-checking/{file}"}), "file", "ref");
     assert_eq!(scoped_files, ["reference/check-loop.md", "reference/porting.md"]);
 
@@ -10227,4 +10260,27 @@ fn run_script_dry_run_refuses_every_command_that_writes_a_file() {
     assert!(r.to_string().contains("dry_run"), "{r}");
     assert!(!std::path::Path::new(&path).exists());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The examples in `skills/solidcraft-modeling/code-mode.md` are what agents copy: each runs through
+/// `run_script` and gives what the guide says it gives.
+#[test]
+fn run_script_guide_examples_run_as_documented() {
+    let doc = include_str!(concat!(env!("OUT_DIR"), "/package-inputs/skills/solidcraft-modeling/code-mode.md"));
+    let blocks: Vec<&str> = doc.split("```ts\n").skip(1).filter_map(|b| b.split("\n```").next()).collect();
+    assert_eq!(blocks.len(), 3, "the guide's TypeScript examples");
+    let mut s = server();
+    let r = tool(&mut s, "run_script", json!({"source": blocks[0]}));
+    assert_eq!(r["value"]["holes"], 4, "{r}");
+    assert!((r["value"]["volume"].as_f64().unwrap() - 23335.2).abs() < 0.05, "{r}");
+    assert!(r["steps"].as_array().is_some_and(|s| s.iter().all(|s| s["delta"]["valid"] == true)), "{r}");
+    // The longer plate, tried and not kept.
+    let r = tool(&mut s, "run_script", json!({"source": blocks[1], "dry_run": true}));
+    let mut xs: Vec<i64> = r["value"].as_array().unwrap().iter().map(|x| (x.as_f64().unwrap() * 1000.0).round() as i64).collect();
+    xs.sort_unstable();
+    assert_eq!(xs, vec![-52000, -52000, 52000, 52000], "{r}");
+    assert!((volume(&mut s) - 23335.2).abs() < 0.05, "L is back at 80");
+    let r = tool(&mut server(), "run_script", json!({"source": blocks[2]}));
+    assert_eq!(r["value"], 6, "{r}");
+    assert_eq!(r["steps"].as_array().map(Vec::len), Some(7), "{r}");
 }
