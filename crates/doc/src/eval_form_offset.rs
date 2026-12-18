@@ -125,6 +125,7 @@ mod tests {
             pipe: None,
             profile: None,
             matching: None,
+            frozen: Default::default(),
         };
         let form =
             FeatureKind::Form { definition: Box::new(definition), tolerance: "0.02 mm".into(), operation: Operation::NewBody, targets: Vec::new() };
@@ -197,7 +198,7 @@ mod tests {
             let (ours, theirs) = (again.body.edge_faces_and_points(), mb.body.edge_faces_and_points());
             for (edge, onto) in edges.iter().enumerate() {
                 for t in [0.3, 0.5] {
-                    assert!(near(kernel::polyline_point_at(&ours[edge].1, t), &theirs[*onto].1), "{name}: edge {edge} named as {onto}");
+                    assert!(near(cad_geom::polyline::polyline_point_at(&ours[edge].1, t), &theirs[*onto].1), "{name}: edge {edge} named as {onto}");
                 }
             }
             for (face, onto) in faces.iter().enumerate() {
