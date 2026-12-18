@@ -1560,7 +1560,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
                 let (pivot, kept) = orbit_pivot(app, rect, (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at), at);
                 (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
                 app.viewport.orbit_mark = orbit_mark(app, pivot);
-                if app.preferences.arcball_orbit {
+                if app.preferences.arcball_orbit && !app.viewport.orbit_level {
                     // Pointer-motion orbits (a navigation-bar mode or a modifier without a
                     // captured button) must use the same arcball projection as a drag; the
                     // view.navigate command below only knows the two axis-based styles.
@@ -2017,7 +2017,7 @@ fn orbit_drag_styled(app: &mut SolveApp, rect: Rect, dx: f64, dy: f64, press: Op
     }
     if around_cursor {
         orbit_styled(app, rect, dx, dy, press, free_style);
-    } else if app.preferences.arcball_orbit {
+    } else if app.preferences.arcball_orbit && !app.viewport.orbit_level {
         let current = app.viewport.nav_pointer.or(app.viewport.mouse).or(press).unwrap_or(rect.center());
         arcball_camera_styled(app, rect, dx, dy, current, None);
     } else {
@@ -2216,7 +2216,8 @@ fn orbit_styled(app: &mut SolveApp, rect: egui::Rect, dx: f64, dy: f64, press: O
     let (pivot, kept) = orbit_pivot(app, rect, (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at), press.unwrap_or(rect.center()));
     (app.viewport.orbit_pivot, app.viewport.orbit_pivot_at) = kept;
     app.viewport.orbit_mark = orbit_mark(app, pivot);
-    if app.preferences.arcball_orbit {
+    // The Keep level key held (#29141) turns the arcball into the level orbit while it is down.
+    if app.preferences.arcball_orbit && !app.viewport.orbit_level {
         let current = app.viewport.nav_pointer.or(app.viewport.mouse).or(press).unwrap_or(rect.center());
         arcball_camera_styled(app, rect, dx, dy, current, pivot);
         return;
@@ -4778,6 +4779,17 @@ mod tests {
             }
             assert!(h.app.cam.basis().1.dot(h.app.cam.up_dir()) < 0.0, "{key}: the view went on over the top: {:?}", h.app.cam);
         }
+        // With Rounded Arcball on, the held key keeps the view level too (CodeRabbit on #31614), and
+        // without it the arcball tilts the horizon as before.
+        for (mods, level) in [(Modifiers::ALT, true), (Modifiers::NONE, false)] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.preferences.free_orbit = true;
+            h.app.preferences.arcball_orbit = true;
+            h.app.preferences.level_key = "alt".into();
+            orbit_steps(&mut h, rolled, diagonal, |_| mods);
+            assert!(!same_view(&rolled, &h.app.cam), "arcball with {mods:?}: the drag turned the view");
+            assert_eq!(tilt_of_horizon(&h.app.cam) < 1e-9, level, "arcball with {mods:?}: level only with the key: {:?}", h.app.cam);
+        }
         // Without the key held, or with no key chosen, the same drag leaves the horizon tilted.
         for (key, mods) in [("alt", Modifiers::NONE), ("none", Modifiers::ALT)] {
             let mut h = crate::scenario::Harness::new();
@@ -4902,7 +4914,7 @@ mod tests {
             assert_eq!(reply["ok"], false, "{bad}: {reply}");
         }
         assert_eq!(h.app.preferences.level_key, "none");
-        for good in ["alt", "ctrl", "K", "7", "Space", "Slash", "none"] {
+        for good in ["alt", "ctrl", "K", "7", "Slash", "none"] {
             let reply = h.call("ui.prefs", serde_json::json!({"level_key": good}));
             assert_eq!(reply["ok"], true, "{good}: {reply}");
             assert_eq!(h.app.preferences.level_key, good);
@@ -4927,6 +4939,14 @@ mod tests {
         refused(&mut h, "E", "Extrude");
         refused(&mut h, "R", "shortcut");
         refused(&mut h, "F2", "F2");
+        // Space held pans, so a drag with it can't stay level (CodeRabbit on #31614).
+        refused(&mut h, "Space", "SolidCraft itself uses it");
+        // A command whose shortcut is the bare modifier has it too.
+        crate::keymap::bind(&mut h.app, "solid.box", "Alt", false).unwrap();
+        refused(&mut h, "alt", "Box");
+        crate::keymap::bind(&mut h.app, "solid.box", "Shift+Ctrl", false).unwrap();
+        refused(&mut h, "ctrl", "Box");
+        crate::keymap::reset(&mut h.app, Some("solid.box"));
         h.app.preferences.roll_key = "alt".into();
         refused(&mut h, "alt", "Roll while holding");
         h.app.preferences.roll_key = "none".into();
@@ -4937,6 +4957,19 @@ mod tests {
 
         assert_eq!(h.call("ui.prefs", serde_json::json!({"level_key": "K"}))["ok"], true);
         assert_eq!(active(&h.app), LevelKey::Plain(egui::Key::K));
+
+        // K held while the setting changes to 7: 7 is not down, so nothing keeps the view level,
+        // and letting go of K changes nothing (CodeRabbit on #31614).
+        let key = |key, pressed| egui::Event::Key { key, physical_key: Some(key), pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+        h.frame_with(vec![key(egui::Key::K, true)]);
+        assert!(active(&h.app).held(&h.app, egui::Modifiers::NONE), "K is down");
+        assert_eq!(h.call("ui.prefs", serde_json::json!({"level_key": "7"}))["ok"], true);
+        h.frames(1);
+        assert!(!active(&h.app).held(&h.app, egui::Modifiers::NONE), "7 is not down");
+        h.frame_with(vec![key(egui::Key::K, false), key(egui::Key::Num7, true)]);
+        assert!(active(&h.app).held(&h.app, egui::Modifiers::NONE), "7 is down now");
+        h.frame_with(vec![key(egui::Key::Num7, false)]);
+        assert_eq!(h.call("ui.prefs", serde_json::json!({"level_key": "K"}))["ok"], true);
         crate::keymap::bind(&mut h.app, "solid.box", "Shift+K", false).unwrap();
         assert_eq!(active(&h.app), LevelKey::Off, "a shortcut took the key later: Shift+K now runs Box");
     }
@@ -4979,6 +5012,24 @@ mod tests {
         h.call("ui.click", serde_json::json!({"x": at.x, "y": at.y}));
         h.frames(2);
         assert_eq!(h.app.preferences.level_key, "none");
+
+        // Going back to the search to type ends the wait: the key goes to the search only
+        // (CodeRabbit on #31614).
+        crate::prefs::reveal_preference(&mut h, "prefs:level_key");
+        let at = crate::scenario::rect_of("prefs:level_key").unwrap().center();
+        h.call("ui.click", serde_json::json!({"x": at.x, "y": at.y}));
+        h.frames(2);
+        assert!(crate::keymap::recording_level(&h.app));
+        h.step(&serde_json::json!({"click": {"handle": "prefs:search"}})).expect("the search");
+        h.frame_with(vec![
+            Event::Key { key: Key::K, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE },
+            Event::Text("k".into()),
+            Event::Key { key: Key::K, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE },
+        ]);
+        h.frames(2);
+        assert!(!crate::keymap::recording_level(&h.app), "the search has the keys");
+        assert_eq!(h.app.preferences.level_key, "none", "K went to the search, not the row");
+        assert_eq!(h.app.prefs_window.shell.filter, "k");
     }
 
     /// Hostile rolls and travels never leave a roll that is not a number, and never overshoot level.

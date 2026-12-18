@@ -84,8 +84,8 @@ pub struct Keymap {
     message: Option<String>,
     /// The Keep level row of Preferences › Navigation waits for a key (#29141).
     recording_level: bool,
-    /// The Keep level key is down, when it is not a modifier (`level_key::track`).
-    pub(crate) level_down: bool,
+    /// The Keep level key that is down, when it is not a modifier (`level_key::track`).
+    pub(crate) level_down: Option<egui::Key>,
     /// Why that row refused the last key pressed.
     pub(crate) level_error: Option<String>,
 }

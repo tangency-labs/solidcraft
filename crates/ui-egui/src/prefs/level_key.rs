@@ -9,7 +9,7 @@ pub(crate) enum LevelKey {
     Off,
     /// Alt/Option or Ctrl/Cmd.
     Modifier(FreeOrbitKey),
-    /// Any other key: a letter, a digit, a symbol, Space, a function key.
+    /// Any other key: a letter, a digit, a symbol, a function key.
     Plain(egui::Key),
 }
 
@@ -22,7 +22,7 @@ pub(crate) enum Taken {
     Holding(&'static str),
     /// A command's shortcut, with the key alone or with the Shift an orbit may need.
     Shortcut(&'static str),
-    /// The app's own key: F2 renames, Escape cancels.
+    /// The app's own key: F2 renames, Escape cancels, Space held pans.
     App,
 }
 
@@ -74,7 +74,7 @@ impl LevelKey {
         match self {
             LevelKey::Off => false,
             LevelKey::Modifier(key) => key.held(modifiers),
-            LevelKey::Plain(_) => app.keymap.level_down,
+            LevelKey::Plain(own) => app.keymap.level_down == Some(own),
         }
     }
 
@@ -104,9 +104,18 @@ impl LevelKey {
                 } else if is(&prefs.roll_key) {
                     Some(Taken::Holding("nav.roll_key.label"))
                 } else {
-                    mouse_use(prefs, key).map(Taken::Mouse)
+                    // A command can have the bare modifier as its shortcut, alone or with Shift.
+                    let pressed = if key == FreeOrbitKey::Alt { egui::Key::AltLeft } else { egui::Key::ControlLeft };
+                    let names = [Modifiers::NONE, Modifiers::SHIFT].map(|mods| crate::keymap::key_name(pressed, mods));
+                    names
+                        .iter()
+                        .find_map(|name| crate::keymap::commands_for(app, name).first().copied())
+                        .map(Taken::Shortcut)
+                        .or_else(|| mouse_use(prefs, key).map(Taken::Mouse))
                 }
             }
+            // Space held is the momentary pan: a drag with it pans and can't keep the view level.
+            LevelKey::Plain(egui::Key::Space) => Some(Taken::App),
             LevelKey::Plain(key) => {
                 // Shift may be down too: a two-finger or middle-button orbit needs it in Fusion.
                 let names = [Modifiers::NONE, Modifiers::SHIFT].map(|mods| crate::keymap::key_name(key, mods));
@@ -151,11 +160,16 @@ fn can_be_held(key: egui::Key) -> bool {
     )
 }
 
-/// Follow the chosen key, at the start of every frame, before anything takes a key event. A window
-/// that loses the focus never sees the key come up.
+/// Follow the chosen key, at the start of every frame of each window, before anything takes a key
+/// event. A window that loses the focus never sees the key come up. The key that is down is kept,
+/// so a key held while the setting changes to another is not taken for the new one.
 pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context) {
     let key = LevelKey::of(app);
-    let mut down = app.keymap.level_down && matches!(key, LevelKey::Plain(_));
+    let LevelKey::Plain(own) = key else {
+        app.keymap.level_down = None;
+        return;
+    };
+    let mut down = app.keymap.level_down == Some(own);
     ctx.input(|input| {
         for event in &input.events {
             match event {
@@ -165,7 +179,7 @@ pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
     });
-    app.keymap.level_down = down;
+    app.keymap.level_down = down.then_some(own);
 }
 
 /// What the mouse mapping uses `key` for, when no orbit goes on with the key held beside it: the
@@ -269,6 +283,11 @@ fn choose(app: &mut SolveApp, key: egui::Key) {
 /// The Keep level row: click, then press a key; the cross goes back to no key. A key something
 /// else has is refused under the row.
 pub(super) fn row(app: &mut SolveApp, ui: &mut egui::Ui, t: &Tokens) {
+    // Going back to the Preferences search to type ends the wait, as it does for a shortcut: the
+    // keys are the search's then.
+    if crate::keymap::recording_level(app) && ui.ctx().memory(|m| m.has_focus(crate::prefs::search_id())) {
+        crate::keymap::stop_capture(app);
+    }
     if crate::keymap::recording_level(app) {
         if let Some(key) = ui.input(pressed) {
             crate::keymap::stop_capture(app);
