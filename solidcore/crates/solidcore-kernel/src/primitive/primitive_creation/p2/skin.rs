@@ -21,7 +21,8 @@
 //! require planar wires; an interpolated interior wire need not lie in a plane.
 //! Not upstream (tangency-labs/solidcore#3676): a capped skin's walls that lie on one line
 //! (between two sections' segments on that line) are deleted before the stitch, which glues the
-//! caps' edges there (`drop_walls_on_a_line`).
+//! caps' edges there (`drop_walls_on_a_line`); [`points_on_a_line`], its test, is public for
+//! the sheet loft's check of a strip with no area.
 
 use super::PrimitiveCreationAccess;
 use crate::curve::composite_curve::CompositeCurve;
@@ -710,9 +711,27 @@ fn net_on_a_line(surface: &Surface, d: f64) -> bool {
         }
         points.push(point);
     }
+    points_on_a_line(&points, d)
+}
+
+/// Whether every one of `points` lies within `d` of the line through the first and the one
+/// farthest from it (of points within `d` of the first, that point), each distance with its
+/// rounding ([`ROUNDING`]) added: a curve or surface lies on a line exactly when its control
+/// points do (in the hull of its control points, with positive weights). No points, or a point
+/// that is not finite: no.
+#[must_use]
+pub fn points_on_a_line(points: &[Vec3], d: f64) -> bool {
     let Some(&first) = points.first() else {
         return false;
     };
+    // A coordinate that is not finite is no point on a line: the farthest point and the
+    // distances below would pass over it (a NaN compares false).
+    if !points
+        .iter()
+        .all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+    {
+        return false;
+    }
     let far = points.iter().copied().fold(first, |far, p| {
         if (p - first).length() > (far - first).length() {
             p

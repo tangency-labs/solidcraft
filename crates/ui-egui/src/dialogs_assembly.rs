@@ -4264,8 +4264,16 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
     } else {
         colors
     };
-    let joint_motion = cmds.iter().all(|(id, _)| id.starts_with("joint."));
-    Some(build_world_scene(&mut preview, colors, joint_motion).map(|mut built| {
+    let scene = if cmds.iter().all(|(id, _)| id.starts_with("joint.")) {
+        WorldScene::JointMotion
+    } else if cmds.iter().all(|(id, _)| id == "plugin.run") {
+        // A plugin run's new bodies as Run leaves them: in their colours (#19707), and
+        // see-through where they are, so a part shows through the stock around it (#33150).
+        WorldScene::PluginRun
+    } else {
+        WorldScene::Feature
+    };
+    Some(build_world_scene(&mut preview, colors, scene).map(|mut built| {
         if cmds.iter().any(|(id, _)| matches!(id.as_str(), "joint.create" | "joint.edit")) {
             let raw = s.model.state();
             let before_frames = s.placed_document().body_frames_with_source(&raw);
@@ -4312,13 +4320,26 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
 
 /// Draw a placed model before and after an assembly edit using the common preview scene.
 pub(crate) fn build_world_preview(mut preview: solidcraft_engine::Preview, colors: Colors) -> Result<Built, String> {
-    build_world_scene(&mut preview, colors, false)
+    build_world_scene(&mut preview, colors, WorldScene::Feature)
 }
 
-fn build_world_scene(preview: &mut solidcraft_engine::Preview, colors: Colors, joint_motion: bool) -> Result<Built, String> {
+/// What [`build_world_scene`] draws the placed model's change as.
+#[derive(Clone, Copy)]
+enum WorldScene {
+    /// A feature: its new and changed bodies, in the preview's colours.
+    Feature,
+    /// Joints posed: the parts where they go, with nothing tinted as new or cut.
+    JointMotion,
+    /// A plugin's run: as [`WorldScene::Feature`], with its new bodies as Run leaves them.
+    PluginRun,
+}
+
+fn build_world_scene(preview: &mut solidcraft_engine::Preview, colors: Colors, scene: WorldScene) -> Result<Built, String> {
     let (before, after) = (&preview.before, &preview.after);
-    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if joint_motion { crate::preview::build_motion(before, after, colors) } else { crate::preview::build(before, after, colors) }
+    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match scene {
+        WorldScene::Feature => crate::preview::build(before, after, colors),
+        WorldScene::JointMotion => crate::preview::build_motion(before, after, colors),
+        WorldScene::PluginRun => crate::preview::build_plugin_run(preview, colors),
     }));
     match built {
         Ok(mut b) => {
