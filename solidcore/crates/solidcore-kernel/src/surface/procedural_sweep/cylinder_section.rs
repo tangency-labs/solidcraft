@@ -12,12 +12,12 @@
 //!
 //! The cases taken: a screw sweep (live, or its label) longer than a half-turn piece with zero
 //! radial displacement throughout that wall, a cylinder whose axis is the
-//! screw's within a thousandth of `tolerance` over the wall's reach, whose face and surface go
-//! round the whole turn, and a profile that either crosses the radius inside its spans, each
-//! crossing simple and at an angle (straight spans in closed form, curved ones isolated in
-//! Bernstein form, [`curve_crossings`]), or stays strictly away from it (certified on the net's
-//! own control grid, not on the label's profile). Anything else is `None`, and the general
-//! intersection runs as before.
+//! screw's within a thousandth of `tolerance` over the wall's reach and the face's heights,
+//! whose face and surface go round the whole turn, and a profile that either crosses the radius
+//! inside its spans, each crossing simple and at an angle (straight spans in closed form, curved
+//! ones isolated in Bernstein form, [`curve_crossings`]), or stays strictly away from it
+//! (certified on the net's own control grid, not on the label's profile). Anything else is
+//! `None`, and the general intersection runs as before.
 //!
 //! Deviations: none (no upstream counterpart). No recursion; the work is bounded: the roots in
 //! closed form per straight span or by at most [`ISOLATION_DEPTH`] halvings per curved one, [`SAMPLES`] evaluations and [`BISECTIONS`] steps per clip, and
@@ -327,9 +327,6 @@ pub(crate) fn intersect(
     if !(radius > 0.0 && tilt * reach <= 1e-3 * tolerance && off.length() <= 1e-3 * tolerance) {
         return Ok(None);
     }
-    // How far the cylinder's axis may be from the screw's over the wall's reach: added to each
-    // edge's deviation.
-    let misaligned = off.length() + tilt * reach;
     let (h_lo, h_hi, sector) =
         if let Some((lo, hi)) = face_heights(k, other, other_domain, c_origin, c_axis, cylinder)? {
             (lo, hi, None)
@@ -391,6 +388,18 @@ pub(crate) fn intersect(
         }
         return Ok(None);
     }
+    // How far the cylinder's axis may be from the screw's where the rail runs: a rail point at
+    // height `h` above the cylinder's origin (within the face's `[h_lo, h_hi]`) is along the
+    // screw's axis at most `|o - c_origin| + |h|` from `o`, so a tilt moves the axes apart there by
+    // at most `tilt` times that, and the radius by at most `tilt` times the radius. Within a
+    // thousandth of `tolerance` over the whole height, or the general intersection runs; added to
+    // each edge's deviation. Coaxial (no tilt), the bound is the offset alone.
+    let height = h_lo.abs().max(h_hi.abs());
+    let tilted = tilt * (reach + height);
+    if !(tilted <= 1e-3 * tolerance) {
+        return Ok(None);
+    }
+    let misaligned = off.length() + tilted;
     // The side the cylinder's natural normal faces: out of the axis (+1) or into it (-1).
     let cylinder_side = {
         let d = other.evaluate(k, other_domain.min(), 1, 1, EvaluateFlags::default())?;

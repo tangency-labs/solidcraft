@@ -2425,3 +2425,88 @@ fn m6_external_shaft_cut_falls_back_on_unsupported_shaft() {
     let chk = check_brep(&mut k, &mut cut, CheckLevel::Level2).unwrap();
     assert!(chk.lines().is_empty(), "{:?}", chk.lines());
 }
+
+/// A joined M10 groove's two flanks, live (their definitions read, not labels), and the turns.
+fn m10_joined_flanks(k: &mut Kernel, turns: f64) -> Vec<Surface> {
+    let p = 1.5;
+    let b = screw_sweep_with(
+        k,
+        &m10_groove(p).curves(),
+        O,
+        Z,
+        p,
+        turns,
+        None,
+        p * 1e-4,
+        Walls::Joined,
+    )
+    .unwrap();
+    let flanks = walls(&b);
+    assert_eq!(flanks.len(), 2, "expected two joined flank walls");
+    for wall in &flanks {
+        assert!(!wall.kept_sweep().unwrap().is_label());
+    }
+    flanks
+}
+
+/// A cylinder of `radius` from `base` along `x × y`, its seam along `x`.
+fn cylinder_along(base: Point3, x: Vec3, y: Vec3, radius: f64, height: f64) -> Surface {
+    Surface::from(solidcore::surface::cone::Cone::new_cylinder_bounded(
+        base, x, y, radius, 0.0, 360.0, height, false, false, false,
+    ))
+}
+
+/// A cylinder tilted off the screw's axis within a thousandth of the tolerance over the wall's
+/// reach, but not over the heights its face covers: the closed form either declines or reports
+/// a deviation that holds every rail point's distance from the tilted cylinder. A coaxial one
+/// still takes the closed form, its deviation holding the rail.
+#[test]
+fn a_tilted_cylinders_screw_section_counts_the_tilt_over_its_height() {
+    let mut k = Kernel::default();
+    let flanks = m10_joined_flanks(&mut k, 6.0);
+    let base = O + Z * -3.0;
+    for (tilt, coaxial) in [(1.3e-9, false), (0.0, true)] {
+        let x = Vec3::new(det::cos(tilt), 0.0, -det::sin(tilt));
+        let y = Vec3::Y;
+        let axis = x.cross(y);
+        let radius = 4.5;
+        let cyl = cylinder_along(base, x, y, radius, 15.0);
+        let cyl_dom = cyl.natural_uv_domain_with_nurb(&k).unwrap();
+        for wall in &flanks {
+            let wall_dom = wall.natural_uv_domain_with_nurb(&k).unwrap();
+            k.work_counters.reset();
+            let (out, status) = wall.global_surface_intersect_with_partial(
+                &k,
+                &wall_dom,
+                &cyl,
+                &cyl_dom,
+                [true, true],
+                None,
+                None,
+            );
+            let closed_form = k.work_counters.ssi_starts_solved() == 0;
+            if coaxial {
+                assert!(status.is_ok(), "{status:?}");
+                assert!(closed_form, "a coaxial cylinder takes the closed form");
+            }
+            if !closed_form {
+                continue;
+            }
+            assert!(status.is_ok(), "{status:?}");
+            assert!(!out.curves_3d.is_empty());
+            for (i, curve) in out.curves_3d.iter().enumerate() {
+                let deviation = out.deviations[i];
+                let ivl = curve.natural_interval();
+                for j in 0..=256 {
+                    let t = ivl.min() + ivl.length() * f64::from(j) / 256.0;
+                    let q = curve.evaluate_point(&k, t).unwrap() - base;
+                    let off = (q - axis * q.dot(axis)).length() - radius;
+                    assert!(
+                        off.abs() <= deviation,
+                        "tilt {tilt}, rail {i}: {off} off the cylinder, deviation {deviation}"
+                    );
+                }
+            }
+        }
+    }
+}
