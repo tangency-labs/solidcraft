@@ -869,7 +869,12 @@ mod manipulation_edits {
         assert_eq!(cx.handle(FIRST, nan, reduce), Err(Rejection::Invalid));
         assert_eq!(cx.draft(), &initial());
         assert!(!cx.can_apply());
+        assert!(!cx.is_editing());
+        assert!(matches!(cx.handle(FIRST, exact(&cx, 0.0, Phase::Cancel), reduce), Err(Rejection::Stale(_))));
+        assert!(!cx.can_apply());
+        cx.handle(FIRST, exact(&cx, 6.0, Phase::Live), reduce).unwrap();
         cx.handle(FIRST, exact(&cx, 0.0, Phase::Cancel), reduce).unwrap();
+        assert_eq!(cx.draft(), &initial());
         assert!(cx.can_apply());
     }
 
