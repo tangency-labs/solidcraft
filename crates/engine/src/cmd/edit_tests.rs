@@ -2346,7 +2346,7 @@ fn select_sharp_edges_tells_the_rim_of_a_bore_from_the_foot_of_a_boss() {
             .collect()
     };
     // Where an edge's point lies: about the bore's axis, or about the boss's, at which height.
-    let on = |p: &(f64, f64, f64), cx: f64, r: f64, z: f64| ((p.0 - cx).hypot(p.1) - r).abs() < 1e-6 && (p.2 - z).abs() < 1e-6;
+    let on = |p: &(f64, f64, f64), cx: f64, r: f64, z: f64| ((p.0 - cx).det_hypot(p.1) - r).abs() < 1e-6 && (p.2 - z).abs() < 1e-6;
     let all = run(&mut s, "select.sharp_edges", json!({}))["selected"].as_u64().unwrap();
     let convex = run(&mut s, "select.sharp_edges", json!({"convexity": "convex"}))["selected"].as_u64().unwrap();
     let outward = picked(&s);
