@@ -751,38 +751,25 @@ fn bounded_curve_distance_within(
     // Fast lower-bound rejection before trimming/shifting/interval bounding:
     // 1. Both uniform (`bounds::curves`) and monotone piecewise (`certified_piecewise_curve_distance`)
     //    pairings map endpoints `r1[0] <-> r2[0]` and `r1[1] <-> r2[1]`.
-    // 2. By the convex-hull property of positive-weight B-splines and lines, any sample point on
-    //    one curve farther than `tol` from the other curve's control-point AABB proves no
-    //    parameterization can achieve distance `<= tol`.
+    // 2. Any point of one curve farther than `tol` from every point of the other proves no
+    //    parameterization can achieve distance `<= tol` (screened for B-splines and lines, whose
+    //    enclosures over a range are cheap).
+    // Each is a certified lower bound (outward-rounded enclosures), never a float distance
+    // against a margin: a refusal here is proved.
     if tol.is_finite() && tol >= 0.0 {
-        let guard_tol = tol * (1.0 + 1e-6) + 1e-12;
-        if let (Ok(a0), Ok(b0)) = (c1.evaluate_point(k, r1[0]), c2.evaluate_point(k, r2[0])) {
-            let d0 = a0.distance(b0);
-            if d0.is_finite() && d0 > guard_tol {
-                return Ok(Some(d0));
+        let beyond = |d: Result<f64>| d.ok().filter(|&d| d.is_finite() && !within(d, tol));
+        for (&p1, &p2) in r1.iter().zip(r2.iter()) {
+            if let Some(d) = beyond(bounds::curve_points_lower(c1, p1, c2, p2)) {
+                return Ok(Some(d));
             }
         }
-        if let (Ok(a1), Ok(b1)) = (c1.evaluate_point(k, r1[1]), c2.evaluate_point(k, r2[1])) {
-            let d1 = a1.distance(b1);
-            if d1.is_finite() && d1 > guard_tol {
-                return Ok(Some(d1));
+        if hull_screened(c1) && hull_screened(c2) {
+            let (m1, m2) = (0.5 * (r1[0] + r1[1]), 0.5 * (r2[0] + r2[1]));
+            if let Some(d) = beyond(bounds::curve_point_to_curve_lower(c1, m1, c2, r2)) {
+                return Ok(Some(d));
             }
-        }
-        if let (Some((lo1, hi1)), Some((lo2, hi2))) = (
-            curve_convex_hull_box(k, c1, r1),
-            curve_convex_hull_box(k, c2, r2),
-        ) {
-            if let Ok(m1) = c1.evaluate_point(k, 0.5 * (r1[0] + r1[1])) {
-                let d = point_to_aabb_distance(m1, lo2, hi2);
-                if d.is_finite() && d > guard_tol {
-                    return Ok(Some(d));
-                }
-            }
-            if let Ok(m2) = c2.evaluate_point(k, 0.5 * (r2[0] + r2[1])) {
-                let d = point_to_aabb_distance(m2, lo1, hi1);
-                if d.is_finite() && d > guard_tol {
-                    return Ok(Some(d));
-                }
+            if let Some(d) = beyond(bounds::curve_point_to_curve_lower(c2, m2, c1, r1)) {
+                return Ok(Some(d));
             }
         }
     }
@@ -800,24 +787,27 @@ fn bounded_curve_distance_within(
                 err2 += e_err;
             }
             if tol.is_finite() && tol >= 0.0 {
-                let guard_tol = tol * (1.0 + 1e-6) + err1 + err2 + 1e-12;
-                if let (Some((lo1, hi1)), Some((lo2, hi2))) = (
-                    curve_convex_hull_box(k, &sc1, [0.0, 1.0]),
-                    curve_convex_hull_box(k, &sc2, [0.0, 1.0]),
-                ) {
-                    for u in [0.5_f64, 0.25, 0.75] {
-                        if let Ok(p1) = sc1.evaluate_point(k, u) {
-                            let d = point_to_aabb_distance(p1, lo2, hi2);
-                            if d.is_finite() && d > guard_tol {
-                                return Ok(Some(d));
-                            }
-                        }
-                        if let Ok(p2) = sc2.evaluate_point(k, u) {
-                            let d = point_to_aabb_distance(p2, lo1, hi1);
-                            if d.is_finite() && d > guard_tol {
-                                return Ok(Some(d));
-                            }
-                        }
+                // The shifted curves are within `err1` and `err2` of the curves: a point of one
+                // farther than `tol + err1 + err2` from the other proves the curves apart.
+                let slack = crate::geom::certified::next_up(tol + err1 + err2);
+                let beyond =
+                    |d: Result<f64>| d.ok().filter(|&d| d.is_finite() && !within(d, slack));
+                for u in [0.5_f64, 0.25, 0.75] {
+                    if let Some(d) = beyond(bounds::curve_point_to_curve_lower(
+                        &sc1,
+                        u,
+                        &sc2,
+                        [0.0, 1.0],
+                    )) {
+                        return Ok(Some(d));
+                    }
+                    if let Some(d) = beyond(bounds::curve_point_to_curve_lower(
+                        &sc2,
+                        u,
+                        &sc1,
+                        [0.0, 1.0],
+                    )) {
+                        return Ok(Some(d));
                     }
                 }
             }
@@ -854,58 +844,10 @@ fn bounded_curve_distance_within(
     })
 }
 
-/// Exact axis-aligned convex-hull bounding box of a positive-weight B-spline or line segment on
-/// `range`, returning `None` for any curve kind or non-positive weight where the hull is not
-/// certified.
-fn curve_convex_hull_box(k: &Kernel, c: &Curve, range: [f64; 2]) -> Option<([f64; 3], [f64; 3])> {
-    use crate::nurbs::math::NOW;
-    match c.kind() {
-        CurveKind::BSpline(bs) => {
-            let nurb = bs.gw_nurb()?;
-            let cpts = nurb.cpts();
-            if cpts.is_empty() {
-                return None;
-            }
-            let mut lo = [f64::INFINITY; 3];
-            let mut hi = [f64::NEG_INFINITY; 3];
-            for p in cpts {
-                let w = if p.w == NOW { 1.0 } else { p.w };
-                if !(w.is_finite() && w > 0.0) {
-                    return None;
-                }
-                let coords = [p.x / w, p.y / w, p.z / w];
-                for ((l, h), x) in lo.iter_mut().zip(hi.iter_mut()).zip(coords) {
-                    if !x.is_finite() {
-                        return None;
-                    }
-                    *l = l.min(x);
-                    *h = h.max(x);
-                }
-            }
-            Some((lo, hi))
-        }
-        CurveKind::Line(_) => {
-            let a = c.evaluate_point(k, range[0]).ok()?;
-            let b = c.evaluate_point(k, range[1]).ok()?;
-            let lo = [a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)];
-            let hi = [a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)];
-            if lo.iter().chain(&hi).all(|x| x.is_finite()) {
-                Some((lo, hi))
-            } else {
-                None
-            }
-        }
-        _ => None,
-    }
-}
-
-/// Lower bound on Euclidean distance from `p` to an axis-aligned box `[lo, hi]`.
-#[inline]
-fn point_to_aabb_distance(p: Point3, lo: [f64; 3], hi: [f64; 3]) -> f64 {
-    let dx = (lo[0] - p.x).max(0.0).max(p.x - hi[0]);
-    let dy = (lo[1] - p.y).max(0.0).max(p.y - hi[1]);
-    let dz = (lo[2] - p.z).max(0.0).max(p.z - hi[2]);
-    (dx * dx + dy * dy + dz * dz).sqrt()
+/// Whether the rejection screens of [`bounded_curve_distance_within`] enclose `c` over a range:
+/// a B-spline or a line, whose enclosures are cheap.
+fn hull_screened(c: &Curve) -> bool {
+    matches!(c.kind(), CurveKind::BSpline(_) | CurveKind::Line(_))
 }
 
 /// Bounds the distance between normalized `[0, 1]` curves `sc1` and `sc2` via an adaptive
@@ -922,18 +864,12 @@ fn certified_piecewise_curve_distance(
     const MAX_DEPTH: u32 = 4;
     const MAX_PIECES: usize = 2048;
 
-    // Exact convex-hull lower bound at the midpoint: every point of `sc2` lies inside its
-    // positive-weight control-point box, so if `sc1(0.5)` is strictly farther than `tol` from
-    // that box (with a generous rounding margin), no pairing can ever certify `<= tol`.
-    if let (Some((lo, hi)), Ok(mid_pt)) = (
-        curve_convex_hull_box(k, sc2, [0.0, 1.0]),
-        sc1.evaluate_point(k, 0.5),
-    ) {
-        let lb = point_to_aabb_distance(mid_pt, lo, hi);
-        let safe_lb = lb - 1e-12 * (1.0 + lb);
-        if safe_lb.is_finite() && !within(safe_lb, tol) {
-            return Ok(None);
-        }
+    // Certified lower bound at the midpoint: if `sc1(0.5)` is farther than `tol` from every point
+    // of `sc2`, the piece holding `u = 0.5` is, so no pairing can ever certify `<= tol`.
+    if bounds::curve_point_to_curve_lower(sc1, 0.5, sc2, [0.0, 1.0])
+        .is_ok_and(|lb| lb.is_finite() && !within(lb, tol))
+    {
+        return Ok(None);
     }
 
     let mut us = Vec::new();
@@ -955,12 +891,10 @@ fn certified_piecewise_curve_distance(
         let v = clamp_range(v_raw, v_lo, v_hi);
         // `(u, v)` remains a fixed piece endpoint across all subsequent subdivisions, so every
         // certified interval upper bound on the adjacent pieces is at least `|sc1(u) - sc2(v)|`.
-        if let Ok(q) = sc2.evaluate_point(k, v) {
-            let d_pt = pt.distance(q);
-            let safe_d = d_pt - 1e-12 * (1.0 + d_pt);
-            if safe_d.is_finite() && !within(safe_d, tol) {
-                return Ok(None);
-            }
+        if bounds::curve_points_lower(sc1, u, sc2, v)
+            .is_ok_and(|lb| lb.is_finite() && !within(lb, tol))
+        {
+            return Ok(None);
         }
         us.push(u);
         vs.push(v);
@@ -3889,5 +3823,39 @@ mod tests {
             .evaluate_point(&k, 0.5 * (m_ivl.min() + m_ivl.max()))
             .expect("eval");
         assert!((m_mid.y - 1.5e-3).abs() < 1e-6, "m_mid={m_mid:?}");
+    }
+
+    /// Two copies of one curve are not refused for the rounding of a float evaluation against a
+    /// box of control points: the screens before the enclosure reject on certified lower bounds
+    /// only. Weights of `1e6` keep the enclosure's own error far below the rounding of
+    /// coordinates near `1e5`, which a float screen mistook for a gap.
+    #[test]
+    fn a_pair_is_refused_before_its_enclosure_only_on_a_certified_lower_bound() {
+        let k = Kernel::default();
+        let w = 1.0e6;
+        for i in 0..32_u32 {
+            let z = 1.0e5 + 0.37 * f64::from(i) + 0.011;
+            let pts = [
+                [1.0e5, 2.0e5, z],
+                [1.5e5 + 0.3, 2.3e5, z],
+                [2.0e5, 1.8e5 + 0.7, z],
+            ];
+            let cpts = pts
+                .iter()
+                .map(|&[x, y, z]| CPoint {
+                    x: w * x,
+                    y: w * y,
+                    z: w * z,
+                    w,
+                })
+                .collect();
+            let nurb = Nurbs::new(cpts, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).expect("conic");
+            let c = Curve::from(BSplineCurve::from_nurb(nurb, 3, false));
+            for end in [0.6, 0.62, 0.7, 0.9, 1.0] {
+                let d = bounded_curve_distance_within(&k, &c, [0.0, end], &c, [0.0, end], 1.0e-13)
+                    .expect("ok");
+                assert!(d.is_some_and(|d| d <= 1.0e-13), "z {z} end {end}: {d:?}");
+            }
+        }
     }
 }

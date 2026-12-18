@@ -174,6 +174,34 @@ pub(crate) fn point_at_curve_lower(p: Point3, curve: &Curve, t: f64) -> Result<f
     norm_lower(difference(point_box(p)?, curve_box(curve, Ivl::from(t))?))
 }
 
+/// Certified lower bound on the distance between `first` at `s` and `second` at `t`.
+pub(crate) fn curve_points_lower(first: &Curve, s: f64, second: &Curve, t: f64) -> Result<f64> {
+    if !(s.is_finite() && t.is_finite()) {
+        return Err(invalid("non-finite curve parameter"));
+    }
+    norm_lower(difference(
+        curve_box(first, Ivl::from(s))?,
+        curve_box(second, Ivl::from(t))?,
+    ))
+}
+
+/// Certified lower bound on the distance from `first` at `s` to every point of `second` over
+/// the parameters between the ends of `range`.
+pub(crate) fn curve_point_to_curve_lower(
+    first: &Curve,
+    s: f64,
+    second: &Curve,
+    range: [f64; 2],
+) -> Result<f64> {
+    if !s.is_finite() {
+        return Err(invalid("non-finite curve parameter"));
+    }
+    norm_lower(difference(
+        curve_box(first, Ivl::from(s))?,
+        curve_box(second, checked_range(range)?)?,
+    ))
+}
+
 /// Certified lower bound on `sup_{s in [0,1]} |first(x(s)) - second(y(s))|` obtained by
 /// enclosing both curves at five correspondence stations (`0.5, 0.25, 0.75, 0.0, 1.0`).
 /// Sound whenever it succeeds: the returned lower bound never exceeds the true supremum
