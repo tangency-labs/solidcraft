@@ -51,6 +51,13 @@
 //!   the start point is dropped, where upstream traces and fits a cubic to it; the
 //!   outputs and the record are those of a successful drop of that one curve. A curve
 //!   it does not apply to is traced as upstream.
+//! - **A start near a pole.** Not upstream (#32208): a start point the singularity test
+//!   reads as singular is on the pole only when its surface point lies within the drop's
+//!   tolerance of the pole ([`start_at_a_pole`]). The test also reads one by its
+//!   derivatives alone, in a band that does not shrink with the tolerance, and upstream
+//!   then replaced the start's parameter by the pole direction of the curve's tangent:
+//!   a circle 2.5e-5 from a cone's apex dropped at 1e-5 to a generator a quarter turn
+//!   off.
 //! - **A start where an open surface's ends meet.** Not upstream (#26782): a start point
 //!   on an end of a direction the surface is not closed in, where the opposite end is the
 //!   same 3D point but the point halfway between them is not (a round whose radius law has
@@ -197,7 +204,8 @@ use super::knot_lines::{derivative_jumps, KnotLine, KnotLines};
 use super::p1::{remove_duplicate_drop_point_solutions, DropFailRecord, DropPt};
 use super::p2::{
     add_span_with_policy, add_to_curve_with_policy, flush_curve_with_policy, near_pole_polygon,
-    seam_uv_tols, BoundaryPolicy, DropOffset, PointOutcome, SS_NONE,
+    seam_uv_tols, BoundaryPolicy, DropOffset, PointOutcome, SS_NONE, SS_UMAX, SS_UMIN, SS_VMAX,
+    SS_VMIN,
 };
 
 /// `SM_ERR_NOT_CONVERGING` (`SmMessages.h`).
@@ -1408,6 +1416,43 @@ fn add_copy<O: SolutionObject>(sols: &mut SolutionArray<O>, i: usize) -> Result<
     Ok(sols.len() - 1)
 }
 
+/// Not upstream (#32208): whether the surface point at `uv` lies within `tol_3d` of the
+/// pole of one of the singular sides `singularities` (the `SS_*` bits), whose points
+/// `poles` are `[UMinPole, VMinPole, UMaxPole, VMaxPole]`.
+///
+/// The singularity test also reads a point as singular by its derivatives alone: where
+/// one parametric speed is below `ZONE_TOL_3D` times the other, each scaled by its
+/// domain length, and falls toward the pole ([`Surface::is_singularity_with_poles`]).
+/// That band does not depend on the tolerance. On a cone 20 high and 15 across at its
+/// base it holds every circle up to about 4e-5 in radius, so a circle of radius 1.5e-5,
+/// 2.5e-5 from the apex, read as on the pole at a tolerance of 1e-5. The drop then gave
+/// its start the parameter of the direction the curve leaves the pole in, a quarter turn
+/// off its own, and fitted a generator to the circle. A drop point is on the pole only
+/// where the pole is one point within the drop's tolerance; farther off, its solved
+/// parameters stand.
+///
+/// A point that cannot be evaluated keeps the singularity test's answer.
+///
+/// # Errors
+///
+/// Those of the surface evaluation: [`SolidError::Unported`] and cancellation.
+fn start_at_a_pole(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    singularities: u32,
+    poles: &[Point3; 4],
+    tol_3d: f64,
+) -> Result<bool> {
+    let Some(point) = ignored(surface.evaluate_point(k, uv))? else {
+        return Ok(true);
+    };
+    Ok([SS_UMIN, SS_VMIN, SS_UMAX, SS_VMAX]
+        .into_iter()
+        .zip(poles)
+        .any(|(side, &pole)| (singularities & side) != 0 && point.closer_than(tol_3d, pole)))
+}
+
 /// Not upstream (#26782): where `start`'s drop point is on an end of a direction
 /// `surface` is not closed in (`closed` as the drop found it for u and v) and the opposite
 /// end of `nat`, the natural domain, is the same 3D point within `tol_3d` and in the drop
@@ -2387,7 +2432,8 @@ impl Surface {
         // load 1st solution into sStart
         start.uv_pd[0] = start_uv(&solutions, 0)?;
 
-        // Characterize DropPoint loc: bOnPole
+        // Characterize DropPoint loc: bOnPole (not upstream, #32208: only a start within
+        // the tolerance of a pole, `start_at_a_pole`)
         let on_pole = singularities != SS_NONE && {
             let s = this.is_singularity_with_poles(
                 k,
@@ -2399,6 +2445,14 @@ impl Surface {
             )?;
             singular_direction = s.direction;
             s.singular
+                && start_at_a_pole(
+                    k,
+                    this,
+                    start.uv_pd[0],
+                    singularities,
+                    &pole_points,
+                    approx_tol_3d,
+                )?
         };
 
         // For DropToPolePts, finish setting sSolutions[ii].m_vStart UV values
