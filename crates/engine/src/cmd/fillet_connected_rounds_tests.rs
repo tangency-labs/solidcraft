@@ -1478,8 +1478,16 @@ fn a_round_past_a_mitred_slot_end_strip_rolls_onto_the_plane_beyond() {
         run(&mut s, "sketch.arc.center_point", json!({"center": [60.0, 10.0], "start": [70.0, 10.0], "end": [51.339746, 15.0]}));
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "solid.extrude", json!({"sketch": "Tab", "distance": 10, "body_name": "Tab", "name": "Tab"}));
-        run(&mut s, "solid.split_body", json!({"body": "Tab", "plane": {"origin": [51.657752, 100, 15.514244], "normal": [0.76903, 0, 0.63922]}, "keep_name_at": [50, 100, 0]}));
-        run(&mut s, "solid.fillet", json!({"edges": [[51.657752, 100, 15.514244]], "radius": radius, "tangent_chain": true, "body": "Tab", "name": "Fillet"}));
+        run(
+            &mut s,
+            "solid.split_body",
+            json!({"body": "Tab", "plane": {"origin": [51.657752, 100, 15.514244], "normal": [0.76903, 0, 0.63922]}, "keep_name_at": [50, 100, 0]}),
+        );
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[51.657752, 100, 15.514244]], "radius": radius, "tangent_chain": true, "body": "Tab", "name": "Fillet"}),
+        );
         let got = valid_volume(&mut s, "Tab");
         assert!((got - expected).abs() < 5e-3, "R{radius}: {got} mm^3, expected {expected}");
     }
