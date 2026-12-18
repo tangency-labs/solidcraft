@@ -1613,6 +1613,29 @@ fn a_hole_under_a_bend_laid_out_too_far_to_carry_is_refused() {
     assert!(develop(&sheet, &[(0, Rigid2::IDENTITY)]).is_ok());
 }
 
+/// A hole under the bend whose arc, kept as the base has it, starts `gap` off where the carried
+/// side before it ends (the hole x 40 to 46 from y 1 to its tangent line at y 4, its top an arc
+/// over to y 7) is refused where the arc can't be moved onto it and the booleans wouldn't close
+/// the loop: 1e-5 off, though a line's or a cubic's start is moved as far as 2.5e-4 (the
+/// layout's `TEAR_TOL` / 4). Within a rounding it lays out, cut into the zone.
+#[test]
+fn a_hole_under_a_bend_whose_kept_arc_starts_off_its_carried_side_is_refused() {
+    let hole = |gap: f64| Loop2 {
+        segs: vec![
+            Seg2::Line { a: Vec2::new(46.0, 1.0), b: Vec2::new(46.0, 4.0) },
+            // Counter-clockwise from (46, 4) over the top to `gap` short of (40, 4); the base
+            // holds the hole the other way round, so the arc then starts there.
+            Seg2::Arc { center: Vec2::new(43.0 - gap / 2.0, 4.0), radius: 3.0 + gap / 2.0, start: 0.0, sweep: PI },
+            Seg2::Line { a: Vec2::new(40.0, 4.0), b: Vec2::new(40.0, 1.0) },
+            Seg2::Line { a: Vec2::new(40.0, 1.0), b: Vec2::new(46.0, 1.0) },
+        ],
+    };
+    let sheet = |gap: f64| bracket_with_base(bend(FRAC_PI_2, Datum::Sharp, (0.0, 100.0)), base_with_holes(vec![hole(gap)]));
+    assert!(matches!(develop(&sheet(1e-5), &[(0, Rigid2::IDENTITY)]), Err(Refusal::Joint { joint: 0, why: JointRefusal::CutFit })));
+    let zone = only_zone(&sheet(1e-12));
+    assert_eq!(zone.cuts.len(), 1, "{:?}", zone.cuts);
+}
+
 /// A bend's zone `w` wide along x from 0 to `len`, its near edge on y = 0.
 fn zone_along_x(len: f64, w: f64) -> Zone {
     Zone {
