@@ -4593,9 +4593,9 @@ M30
         let p = placed(&mut h, &path);
         assert_eq!(p.destination, Destination::Open { from_home: true });
         assert!(!h.app.home.open, "the window shows over the design area");
-        h.step(&json!({"key": "Escape"})).unwrap();
+        h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
         h.settle();
-        assert!(h.app.home.open, "Cancel goes back to Home");
+        assert!(h.app.dialog.is_none() && h.app.home.open, "Cancel goes back to Home");
 
         // A design with a body and no sketch: Insert SVG's placement, about the drawing's middle;
         // OK puts the drawing in a new sketch on XY, as Insert SVG does.
