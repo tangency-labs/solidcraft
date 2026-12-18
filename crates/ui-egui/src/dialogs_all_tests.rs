@@ -2731,6 +2731,49 @@ fn draft_editor_keeps_a_fixed_plane_in_a_turned_component() {
     assert_eq!(shown(&mut h), before, "OK without a change moved the turned component's draft");
 }
 
+/// The root owns the trim, but the moved sheet owns its fixed plane (#32940). A move of the part
+/// that is not captured yet (`nudged`) places the plane too: the trim read it where the sheet is shown.
+#[test]
+fn trim_editor_keeps_a_fixed_plane_on_a_sheet_in_another_component() {
+    use solidcraft_engine::doc::{apply_point, apply_vector};
+
+    for (turned, nudged) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name":"Part","grounded":false})).unwrap();
+        h.app.run("solid.box", json!({"length":40,"width":30,"height":20,"corner":[0,0,0],"body_name":"Block"})).unwrap();
+        h.app.run("surface.offset", json!({"faces":[[20,15,20]],"body":"Block","distance":5,"body_name":"Sheet"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence":"Part:1","translate":[50,0,0],"capture":true})).unwrap();
+        if turned {
+            h.app.run("occurrence.move", json!({"occurrence":"Part:1","axis":[0,0,1],"angle":"90 deg","capture":true})).unwrap();
+        }
+        if nudged {
+            h.app.run("occurrence.move", json!({"occurrence":"Part:1","translate":[4,4,0],"capture":false})).unwrap();
+        }
+        let frame = h.app.session.active_component_frame();
+        h.app.run("component.activate", json!({"component":"root"})).unwrap();
+        let origin = apply_point(&frame, Vec3::new(5.0, 0.0, 0.0));
+        let normal = apply_vector(&frame, Vec3::new(1.0, 0.0, 0.0));
+        let keep = apply_point(&frame, Vec3::new(20.0, 15.0, 25.0));
+        let plane = json!({"origin":pt(origin),"normal":pt(normal)});
+        let id = h.app.run("surface.trim", json!({"body":"Sheet","keep":pt(keep),"plane":plane})).unwrap()["feature"].as_u64().unwrap();
+        let area = |h: &mut Harness| {
+            let measured = h.app.run("inspect.measure", json!({})).unwrap();
+            let sheet = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Sheet").unwrap();
+            sheet["area_mm2"].as_f64().unwrap()
+        };
+        assert!((area(&mut h) - 1050.0).abs() < 1e-5, "new trim: turned {turned}, nudged {nudged}");
+        assert_eq!(!h.app.session.uncaptured_moves().is_empty(), nudged, "turned {turned}: only the nudge is uncaptured");
+        h.app.edit_feature(id);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        for (name, sent) in commands {
+            h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{name} {sent}: {e:?}"));
+        }
+        let after = area(&mut h);
+        assert!((after - 1050.0).abs() < 1e-5, "turned {turned}, nudged {nudged}: {after} mm2 after OK");
+    }
+}
+
 /// Trim's kept fixed plane is dropped when another tool is picked, by a click or a box, so
 /// deselecting the replacement does not bring the old plane back.
 #[test]
@@ -3465,7 +3508,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                 clearable: true,
                 expanded: Some(expanded),
                 chain: None,
-                listed: expanded.then_some(PickList { count, label: &label, missing: 0, lit: None, turn: None }),
+                listed: expanded.then_some(PickList { count, label: &label, detail: None, tone: None, missing: 0, lit: None, turn: None }),
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
         });
@@ -6278,6 +6321,29 @@ fn reverse_normal_and_thicken_show_the_surface_normal_as_an_arrow() {
     assert_eq!(dirs(&h, &reverse), [-1], "the arrow shows the way the face will point");
     h.app.run("surface.reverse_normal", json!({"body": "Sheet"})).unwrap();
     assert_eq!(dirs(&h, &Dialog::for_command(&h.app, "surface.reverse_normal").unwrap()), [1]);
+}
+
+/// #32410: Reverse Normal and Thicken show normal arrows on curved face picks too, even when the
+/// picked point lies on the display mesh slightly off the exact curved surface.
+#[test]
+fn reverse_normal_shows_the_surface_normal_on_a_curved_face_pick() {
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 20, "name": "Cyl", "body_name": "Cyl"})).unwrap();
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let cyl = st.body("Cyl").unwrap();
+    let side = (0..cyl.body.face_count())
+        .find(|&i| cyl.body.face_normal_at(i, Vec3::new(10.0, 0.0, 10.0)).ok().flatten().is_some_and(|n| n.x > 0.9))
+        .expect("cylindrical side face");
+    // A point slightly off the exact radius (simulating a display-mesh triangle chord hit on a curved face).
+    let mesh_hit = Vec3::new(9.95, 0.0, 10.0);
+    assert!(cyl.body.face_normal_at(side, mesh_hit).unwrap().is_none(), "raw display-mesh hit sits outside kernel tolerance");
+    let mut reverse = Dialog::for_command(&h.app, "surface.reverse_normal").unwrap();
+    reverse.inputs[0].items = vec![Sel::Face { body: "Cyl".into(), index: side, point: mesh_hit }];
+    let arrows = crate::canvas::normal_arrows(&h.app, &reverse);
+    assert_eq!(arrows.len(), 1, "expected one reversed normal arrow on the curved face, got {arrows:?}");
+    let (origin, dir) = arrows[0];
+    assert!((origin.x - 10.0).abs() < 1e-4 && (origin.z - 10.0).abs() < 1e-4, "projected onto exact surface: {origin:?}");
+    assert!(dir.x < -0.99 && dir.y.abs() < 1e-4 && dir.z.abs() < 1e-4, "reversed radial normal: {dir:?}");
 }
 
 /// A Box's Target Bodies: empty, it is All; the bodies picked there are the ones its Cut cuts,
