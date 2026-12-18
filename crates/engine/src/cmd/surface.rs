@@ -5999,19 +5999,7 @@ mod tests {
     /// strip: its far edge lies up to 18.6 mm from the old one, and it is 305 mm² more.
     #[test]
     fn extend_a_lofted_sheet_s_edge_in_curvature_mode_at_any_distance() {
-        let lofted = || {
-            let mut s = Session::default();
-            let sections = [[0.0, 0.0, 0.0, 0.0], [0.0, 8.0, -4.0, 2.4], [0.0, -6.0, 3.0, -1.8], [0.0, 10.0, -5.0, 3.0]];
-            for (i, z) in sections.iter().enumerate() {
-                let name = format!("S{i}");
-                run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 40 * i, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": name}));
-                run(&mut s, "sketch.spline.fit_point", json!({"sketch": name, "points": [[0, z[0]], [30, z[1]], [60, z[2]], [100, z[3]]]}));
-                run(&mut s, "sketch.finish", json!({}));
-            }
-            let sections: Vec<Value> = (0..4).map(|i| json!({"sketch": format!("S{i}"), "curves": ["s1"]})).collect();
-            run(&mut s, "surface.loft", json!({"sections": sections, "name": "Loft", "body_name": "Sheet"}));
-            s
-        };
+        let lofted = fit_point_loft;
         let extended = |edge: [f64; 3], d: f64| {
             let mut s = lofted();
             let reply = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [edge], "distance": d, "mode": "curvature"}));
@@ -6081,6 +6069,58 @@ mod tests {
         let (s, said) = extended([100.0, 60.0, 0.5], 30.0);
         assert!(said.is_some_and(|w| w.contains("at its middle only")), "side edge");
         assert!((area(&s, "Sheet") - 17105.511247615).abs() < 1e-6, "side edge at 30 mm: {}", area(&s, "Sheet"));
+    }
+
+    /// #32920's sheet, Sheet: lofted (Loft) through fit-point splines on the planes y = 0, 40, 80
+    /// and 120, each through x = 0, 30, 60 and 100.
+    fn fit_point_loft() -> Session {
+        let mut s = Session::default();
+        let sections = [[0.0, 0.0, 0.0, 0.0], [0.0, 8.0, -4.0, 2.4], [0.0, -6.0, 3.0, -1.8], [0.0, 10.0, -5.0, 3.0]];
+        for (i, z) in sections.iter().enumerate() {
+            let name = format!("S{i}");
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 40 * i, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": name}));
+            run(&mut s, "sketch.spline.fit_point", json!({"sketch": name, "points": [[0, z[0]], [30, z[1]], [60, z[2]], [100, z[3]]]}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let sections: Vec<Value> = (0..4).map(|i| json!({"sketch": format!("S{i}"), "curves": ["s1"]})).collect();
+        run(&mut s, "surface.loft", json!({"sections": sections, "name": "Loft", "body_name": "Sheet"}));
+        s
+    }
+
+    /// `extend-lofted-edge-curvature-0.67.0.sc` was saved by the SolidCraft 0.67.0 release CLI
+    /// from [`fit_point_loft`] with its last section's edge (y = 120, picked at (30, 120, 10))
+    /// extended 12 mm in Curvature mode. 0.67.0 extended it at its middle only: the far edge lies
+    /// 11.84 to 18.60 mm from the old one, and the sheet is 14502.493509956439 mm². This build
+    /// meets the distance all along the edge (the offset family's pending result version,
+    /// `offset-extend-distance-all-along.txt`), so the saved extension is not this build's
+    /// result: opened, it is shown as saved, the rebuild says the sheet came out differently and
+    /// keeps it, and Undo shows it rebuilt, as the design built fresh here.
+    ///
+    /// The rebuilt area, 14197.3410881104, is the pin of
+    /// [`extend_a_lofted_sheet_s_edge_in_curvature_mode_at_any_distance`], derived there: in
+    /// coordinates along the old edge and across the surface from it (distance `t`), the new
+    /// strip's area is `∫₀ᵈ L(t) dt`, with `L(t)` the length of the curve at distance `t`, which
+    /// is the new edge of the extension by `t`. Simpson's rule gives
+    /// `d/6 (L(0) + 4 L(d/2) + L(d))`, exact for a cubic `L`; the measured lengths of the old edge
+    /// and of the far edges of the extensions by `d/2` and `d` give the strip to within 2e-4 of
+    /// it, and that test then pins the area to 1e-6, the tolerance held here.
+    #[test]
+    fn a_curvature_extension_of_a_lofted_edge_saved_by_0_67_0_says_it_came_out_differently() {
+        let (saved, rebuilt) = (14502.493509956439, 14197.3410881104);
+        let mut fresh = fit_point_loft();
+        run(&mut fresh, "surface.extend", json!({"body": "Sheet", "edges": [[30.0, 120.0, 10.0]], "distance": 12, "mode": "curvature"}));
+        let now = area(&fresh, "Sheet");
+        assert!((now - rebuilt).abs() < 1e-6, "built here: {now}");
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-lofted-edge-curvature-0.67.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        assert!((area(&opened, "Sheet") - saved).abs() < 1e-6, "shown as 0.67.0 saved it at first: {}", area(&opened, "Sheet"));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently"), "{said}");
+        assert!((area(&opened, "Sheet") - saved).abs() < 1e-6, "kept as saved: {}", area(&opened, "Sheet"));
+        run(&mut opened, "edit.undo", json!({}));
+        assert!((area(&opened, "Sheet") - rebuilt).abs() < 1e-6, "rebuilt as built here: {}", area(&opened, "Sheet"));
     }
 
     /// Extend a cylinder strip: naturally 5 along its axis (10 · π/2 · 25, one face, still a
