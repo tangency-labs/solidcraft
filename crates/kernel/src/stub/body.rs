@@ -956,6 +956,14 @@ impl Body {
         refused("point on face")
     }
 
+    /// The point of face `face_index` nearest `near` clear of the face's edges by `reach`.
+    ///
+    /// # Errors
+    /// Always, in the stub build.
+    pub fn face_point_clear_of_edges(&self, _face_index: usize, _near: Vec3, _reach: f64) -> Result<Option<Vec3>> {
+        refused("a face's point clear of its edges")
+    }
+
     /// How square face `face_index` stands to `direction` through `origin`.
     ///
     /// # Errors

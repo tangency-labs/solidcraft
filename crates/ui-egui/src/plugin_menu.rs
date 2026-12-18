@@ -1606,6 +1606,10 @@ pub(crate) struct EntryDialog {
     revalidated: bool,
     /// Field keys in the current viewport picker, independent of changes to raw inputs.
     picker_fields: Vec<String>,
+    /// Usable selection fields at the last draw, so only a new availability starts picking.
+    available_pick_fields: Vec<String>,
+    /// The viewport selection already filled a field, or an explicit form supplied its values.
+    selection_used: bool,
     prefill_extra: Option<Value>,
     validation: std::sync::Mutex<Validation>,
     preview_validation: std::sync::Mutex<Validation>,
@@ -1944,12 +1948,12 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>,
     // What is selected fills the first selection field, as far as that field takes it; the
     // other fields start empty, so one selection never fills two fields.
     let mut prefilled = false;
-    if let Some((Field { kind: Kind::Selection { accept, max, .. }, .. }, Input::Selection(picks))) =
+    if let Some((field, Input::Selection(picks))) =
         fields.as_mut().and_then(|f| f.iter_mut().find(|(field, _)| field.visible && field.enabled && matches!(field.kind, Kind::Selection { .. })))
     {
-        picks.extend(app.session.selection.iter().filter(|s| crate::dialogs::fits(*accept, s)).take(max.unwrap_or(usize::MAX)).cloned());
-        prefilled = !picks.is_empty();
+        prefilled = prefill_selection(field, picks, &app.session.selection);
     }
+    let available_pick_fields = available_pick_keys(fields.as_deref().unwrap_or_default());
     let hook = entry.dialog_hook.then(|| HookState {
         schema: entry.input_schema.clone(),
         generation: 0,
@@ -2001,6 +2005,8 @@ fn open_entry_at(app: &mut SolveApp, p: usize, e: usize, source: Option<String>,
         changed: false,
         revalidated: false,
         picker_fields: Vec::new(),
+        available_pick_fields,
+        selection_used: prefilled,
         prefill_extra: None,
         validation: Default::default(),
         preview_validation: Default::default(),
@@ -2107,6 +2113,7 @@ fn open_form_with_guard(
         refresh_conditions(fields);
     }
     dialog.picked_on = Some(app.session.doc.clone());
+    dialog.selection_used = true;
     // Replace the normal form's initial picker with the stored picks as well.
     if let Some(picker) = app.dialog.as_mut()
         && matches!(picker.kind, crate::dialogs::Kind::PluginPick { dialog: owner } if owner == dialog.id)
@@ -2515,6 +2522,21 @@ fn selection_input(field: &Field, picks: &[Sel]) -> SelInput {
     input
 }
 
+/// The same accepted, bounded selection used when a form first opens.
+fn prefill_selection(field: &Field, picks: &mut Vec<Sel>, selected: &[Sel]) -> bool {
+    let Kind::Selection { accept, max, .. } = field.kind else { return false };
+    picks.extend(selected.iter().filter(|s| crate::dialogs::fits(accept, s)).take(max.unwrap_or(usize::MAX)).cloned());
+    !picks.is_empty()
+}
+
+fn available_pick_keys(fields: &[(Field, Input)]) -> Vec<String> {
+    fields
+        .iter()
+        .filter(|(field, input)| field.visible && field.enabled && matches!(input, Input::Selection(_)))
+        .map(|(field, _)| field.key.clone())
+        .collect()
+}
+
 /// Copy `picker`'s picks into `dialog`'s selection fields. When they changed, they date from the
 /// design `doc`.
 fn take_picks(dialog: &mut EntryDialog, picker: &crate::dialogs::Dialog, doc: &Arc<solidcraft_engine::doc::Document>) {
@@ -2532,6 +2554,7 @@ fn take_picks(dialog: &mut EntryDialog, picker: &crate::dialogs::Dialog, doc: &A
     }
     if changed {
         dialog.picked_on = Some(doc.clone());
+        dialog.selection_used = true;
         dialog.picks_cleared = false;
     }
 }
@@ -2731,6 +2754,39 @@ fn sync_picks(app: &mut SolveApp) {
             }
             d.list_hover = None;
         }
+    }
+}
+
+/// A field newly made usable follows the opening rule, without taking another picker or
+/// restarting one the user stopped. A busy viewport consumes this transition, as at opening.
+fn start_newly_available_picking(app: &mut SolveApp) {
+    let idle = app.tool.is_none() && app.dialog.is_none();
+    let mut start = None;
+    for dialog in &mut app.plugin_menu.dialogs {
+        let available = available_pick_keys(dialog.fields.as_deref().unwrap_or_default());
+        let next = available.iter().find(|key| !dialog.available_pick_fields.contains(key)).cloned();
+        dialog.available_pick_fields = available;
+        if !idle || start.is_some() || dialog.session != app.session.uid || dialog.running.is_some() || dialog.sketch_faces.is_some() {
+            continue;
+        }
+        let Some(key) = next else { continue };
+        let Some(index) = dialog.selection_keys().iter().position(|field| field == &key) else { continue };
+        // Picks already supplied by the viewport, a hook or an edit form belong to their field.
+        let prefill =
+            !dialog.selection_used && dialog.fields.iter().flatten().all(|(_, input)| !matches!(input, Input::Selection(picks) if !picks.is_empty()));
+        if prefill
+            && let Some((field, Input::Selection(picks))) = dialog.fields.iter_mut().flatten().find(|(field, _)| field.key == key)
+            && !field.edited
+            && prefill_selection(field, picks, &app.session.selection)
+        {
+            dialog.picked_on = Some(app.session.doc.clone());
+            dialog.selection_used = true;
+            dialog.picks_cleared = false;
+        }
+        start = Some((dialog.id, index));
+    }
+    if let Some((id, field)) = start {
+        start_picking(app, id, field);
     }
 }
 
@@ -3356,6 +3412,7 @@ pub(crate) fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     sync_picks(app);
+    start_newly_available_picking(app);
 }
 
 /// A selection field clicked while another one has the viewport: its index among the dialog's

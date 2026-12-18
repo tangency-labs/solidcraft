@@ -1,0 +1,1 @@
+split: a face pick that no longer lies on its face moves to a point clear of its exact edges, not of its display mesh's, so a Surface Fillet's or Surface Chamfer's pick on a moved face, which says which side it keeps, can move (#33408)
