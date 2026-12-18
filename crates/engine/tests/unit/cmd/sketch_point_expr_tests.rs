@@ -254,10 +254,18 @@ fn a_tangent_from_a_placed_point_keeps_the_side_it_was_drawn_on() {
     assert_eq!(side(&s), (1.0, true));
     let mut flipped = Vec::new();
     for (x, y) in [(12, -25), (-20, -18), (-28, 5), (-10, 26), (18, 22), (30, -12), (-30, -2), (25, 15), (5, -30), (-25, 20), (30, -12)] {
-        run(&mut s, "parameters.change", json!({"name": "ex", "expression": format!("{x} mm")}));
-        run(&mut s, "parameters.change", json!({"name": "ey", "expression": format!("{y} mm")}));
+        // A move that would turn the sketch over is refused, the values as they were (#23248):
+        // that says so as much as a warning does.
+        let mut refused = false;
+        for (name, v) in [("ex", x), ("ey", y)] {
+            match s.execute("parameters.change", &json!({"name": name, "expression": format!("{v} mm")})) {
+                Ok(_) => {}
+                Err(e) if e.to_string().contains("the values were not changed") => refused = true,
+                Err(e) => panic!("({x}, {y}): {e}"),
+            }
+        }
         let (sd, on) = side(&s);
-        let warned = s.model.results.iter().any(|r| r.warning.is_some() || r.error.is_some());
+        let warned = refused || s.model.results.iter().any(|r| r.warning.is_some() || r.error.is_some());
         assert!(on || warned, "({x}, {y}): the tangent point is off the arc without a word");
         if sd != 1.0 && !warned {
             flipped.push((x, y));
