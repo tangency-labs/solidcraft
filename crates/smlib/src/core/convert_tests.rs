@@ -867,10 +867,21 @@ fn a_chamfered_hole_record_stabilizes_after_one_import() {
     let drilled = plate.boolean(&hole, BooleanOp::Subtract).unwrap().unwrap();
     // (picks off the rims' seam vertex, which two edges meet at)
     let c = std::f64::consts::FRAC_1_SQRT_2;
-    let rim = |z: f64| [20.0 + 5.0 * c, 20.0 + 5.0 * c, z];
-    let one = drilled.chamfer(&[rim(10.0)], 1e-3, 1.0).unwrap();
-    let two = one.chamfer(&[rim(9.0)], 1e-3, 0.3).unwrap();
-    for (name, body) in [("rim chamfer", &one), ("cone to wall chamfer", &two)] {
+    let rim = |x0: f64, z: f64| [x0 + 20.0 + 5.0 * c, 20.0 + 5.0 * c, z];
+    let one = drilled.chamfer(&[rim(0.0, 10.0)], 1e-3, 1.0).unwrap();
+    let two = one.chamfer(&[rim(0.0, 9.0)], 1e-3, 0.3).unwrap();
+    // the same 3.6 m from the origin (#24663's countersinks)
+    let far_plate = Brep::make_box([3600.0, 0.0, 0.0], [40.0, 40.0, 10.0]).unwrap();
+    let far_hole = Brep::make_cylinder([3620.0, 20.0, -1.0], 5.0, 12.0).unwrap();
+    let far = far_plate.boolean(&far_hole, BooleanOp::Subtract).unwrap().unwrap();
+    let far = far.chamfer(&[rim(3600.0, 10.0)], 1e-3, 1.0).unwrap().chamfer(&[rim(3600.0, 9.0)], 1e-3, 0.3).unwrap();
+    // a round on the rim (a torus) and a ball cut into the plate (a sphere)
+    let torus = drilled.fillet(&[rim(0.0, 10.0)], 1e-3, 1.0).unwrap();
+    let ball = Brep::make_sphere([8.0, 8.0, 10.0], 4.0).unwrap();
+    let sphere = drilled.boolean(&ball, BooleanOp::Subtract).unwrap().unwrap();
+    for (name, body) in
+        [("rim chamfer", &one), ("cone to wall chamfer", &two), ("both chamfers 3.6 m out", &far), ("rim round", &torus), ("ball cut", &sphere)]
+    {
         let first = Brep::from_record(&body.to_native().unwrap(), true).unwrap().to_native().unwrap();
         let first_bytes = serde_json::to_vec(&first).unwrap();
         let counts = body.counts().unwrap();
