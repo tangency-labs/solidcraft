@@ -4277,6 +4277,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             flip,
             body: picks.body.map(BodyName::from),
             tangent_chain: bool_(p, "tangent_chain").unwrap_or(true),
+            measure: solidcraft_doc::ChamferMeasure::NEW,
         },
     )
 }
