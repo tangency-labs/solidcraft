@@ -1614,6 +1614,7 @@ fn issue_32352_equal_radius_corner_rounds_far_from_origin() {
 /// `d` reaches `c / k`, past which the front and right sides meet. What is taken is the
 /// integral over `u` of the top's area less that area: `(2 l - c k) d + (k^2 / 2 - 1) d^2`
 /// below the swallow and `2 l d - d^2 - c^2 / 2` past it, each term integrated in closed form.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn mitred_chain_taken(l: f64, c: f64, r: f64, chamfer: bool) -> f64 {
     let k = 2.0 - 2.0_f64.sqrt();
     let swallow = c / k;
@@ -1655,8 +1656,8 @@ fn mitred_chain_taken(l: f64, c: f64, r: f64, chamfer: bool) -> f64 {
 /// than the cut allows (`c < (2 - sqrt 2) r`: on the top, the cut's band crossed whole by the
 /// front's and right's), the cut's band is swallowed: the front and right blends meet each other
 /// in a crease above the cut's, which ends in a three-sided face under the point where all three
-/// meet. Each was refused before (BandsOverlap for the round, NoRoom for the chamfer); a cut wide
-/// enough to keep its band (`c = 2`) is the executives' mitre, the same closed form.
+/// meet. Each was refused before (`BandsOverlap` for the round, `NoRoom` for the chamfer); a cut
+/// wide enough to keep its band (`c = 2`) is the executives' mitre, the same closed form.
 ///
 /// Both have 10 faces (the 7 of the cut cube and a face per blend), 22 edges and 14 vertices: of
 /// the 15 edges the 3 picked go, and each end round adds its two rails and its end on the side
