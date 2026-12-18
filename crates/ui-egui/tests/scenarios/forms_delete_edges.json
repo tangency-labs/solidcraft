@@ -9,6 +9,8 @@
   {"frames": 30},
   {"click": {"world": [0, 4.5, 0]}, "double": true},
   {"until": {"shown": "Selected: 2 edges"}},
+  {"until": {"shown_handles": ["forms_card:more"]}},
+  {"click": {"handle": "forms_card:more"}},
   {"until": {"shown_handles": ["forms.prototype.topology_section"]}},
   {"until": {"not_shown": "No current CAD fit report."}},
   {"until": {"not_shown": "The CAD fit report is updating…"}},
