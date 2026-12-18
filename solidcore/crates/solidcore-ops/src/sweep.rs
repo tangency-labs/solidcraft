@@ -2770,7 +2770,10 @@ fn skinned_sheet(
                 SkinSources::Traced(faces) => Some(faces),
                 SkinSources::NotTraced { .. } => None,
             };
-            Ok(finish_closed(k, skin.brep, Expect::FACES)?.map(|b| (b, traced)))
+            let mut brep = skin.brep;
+            // a ruling tangent to its section at the section's end (an oloid's patch, #30146)
+            solidcore::topology::brep::flat_corners_off::moved_off_flat_corners(k, &mut brep)?;
+            Ok(finish_closed(k, brep, Expect::FACES)?.map(|b| (b, traced)))
         },
     )?;
     let (brep, traced) = made?;

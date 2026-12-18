@@ -42,6 +42,7 @@ pub mod planar_section;
 pub mod primitive_outward;
 pub mod seam_turn;
 pub mod sheet;
+pub mod flat_corners_off;
 pub mod side_extend;
 pub mod trim_extend;
 pub mod validation;
