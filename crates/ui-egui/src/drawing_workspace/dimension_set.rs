@@ -49,15 +49,6 @@ struct Point {
     at: Vec2,
 }
 
-/// The kind of set the open tool makes, if a set tool is open.
-pub(crate) fn kind_of(id: &str) -> Option<SetKind> {
-    match id {
-        "drawing.dimension.ordinate" => Some(SetKind::Ordinate),
-        "drawing.dimension.baseline" => Some(SetKind::Baseline),
-        _ => None,
-    }
-}
-
 fn kind_name(kind: SetKind) -> &'static str {
     match kind {
         SetKind::Ordinate => "ordinate",
@@ -140,11 +131,6 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
     if close {
         close_panel(app);
     }
-}
-
-/// Whether a set tool has picked anything.
-pub(crate) fn has_picks(app: &SolveApp) -> bool {
-    app.drawing_workspace.dimension_set.as_ref().is_some_and(|draft| !draft.points.is_empty())
 }
 
 /// Drops the tool's picks, keeping the tool: the first Esc. Whether there were any.
