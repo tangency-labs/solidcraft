@@ -2371,15 +2371,26 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         Kind::Gusset(k) => enter |= crate::dialogs_gusset::rows(app, host, k),
         Kind::FramePlate(k) => enter |= crate::dialogs_frame_plate::rows(app, host, k),
         Kind::Assembly(k) => enter |= crate::dialogs_assembly::rows(app, host, k, &mut d.inputs, &mut d.active),
-        Kind::Measure { result, show, dual_units, spacing, labels, .. } => {
+        Kind::Measure { result, show, dual_units, dual_seen, spacing, labels, .. } => {
             let drawn = labels.hovered_axis;
+            // Dual units is remembered between uses (#23600). The preference changed underneath the
+            // open panel (Preferences > Tools > Defaults, Cancel, a script): the box takes the new
+            // value, as the view's X/Y/Z distances follow theirs. Only a change of the stored value
+            // does this, so the panel's own choice is never undone by a value it has already seen.
+            let stored = app.preferences.measure_dual_units;
+            if stored != *dual_seen {
+                *dual_units = stored;
+                *dual_seen = stored;
+                // The view was painted with the old choice before these rows.
+                host.request_repaint();
+            }
             let dual_was = *dual_units;
             measure_rows(app, host, result.as_ref(), show, dual_units, spacing, &mut labels.hovered_axis);
-            // Dual units is remembered between uses (#23600): when it is changed here, so that an
-            // open Measure does not write its own choice back over a preference set meanwhile
-            // (Preferences > Tools > Defaults).
+            // Saved when it is changed here, not on every pass, so that an open Measure does not
+            // write its own choice back over a preference set meanwhile.
             if *dual_units != dual_was {
                 app.preferences.measure_dual_units = *dual_units;
+                *dual_seen = *dual_units;
             }
             // The view was painted before these rows: paint it again for the new hover.
             if labels.hovered_axis != drawn {

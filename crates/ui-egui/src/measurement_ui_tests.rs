@@ -780,6 +780,39 @@ fn dual_measure_choice_is_remembered_across_restarts() {
     assert!(!dual(&restored), "unticked, a new Measure opens with one unit again");
 }
 
+/// #23600: Preferences > Tools > Defaults resets the Dual units choice while Measure is open: the
+/// open panel's box shows the reset, closing Measure does not write the old choice back, and the
+/// box still works afterwards.
+#[test]
+fn dual_measure_box_follows_a_reset_while_measure_is_open() {
+    let ticked = |h: &Harness| matches!(&h.app.dialog.as_ref().unwrap().kind, Kind::Measure { dual_units: true, .. });
+    let mut h = vertex_measurement([0., 0., 0.], [3., 4., 12.]);
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.preferences.measure_dual_units && ticked(&h));
+    h.call("ui.prefs", json!({"open":"Tools"}));
+    h.call("ui.prefs", json!({"button":"defaults"}));
+    h.frames(3);
+    assert!(!h.app.preferences.measure_dual_units, "Defaults resets the choice");
+    assert!(!ticked(&h), "the open Measure's box shows the reset");
+    h.call("ui.prefs", json!({"button":"ok"}));
+    h.frames(2);
+    assert!(!h.app.preferences.measure_dual_units && !ticked(&h));
+    h.step(&json!({"click":{"handle":"measure:dual_units"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.preferences.measure_dual_units && ticked(&h), "the box still sets the preference after a reset");
+    // A change made elsewhere (a script, Cancel) reaches the open box too.
+    h.app.preferences.measure_dual_units = false;
+    h.frames(2);
+    assert!(!ticked(&h), "a change made elsewhere reaches the open box too");
+    h.call("ui.key", json!({"key":"Escape"}));
+    h.frames(2);
+    assert!(h.app.dialog.is_none(), "Measure is closed");
+    assert!(!h.app.preferences.measure_dual_units, "closing Measure does not write the old choice back");
+    let kind = crate::dialogs::Dialog::for_command(&h.app, "inspect.measure").unwrap().kind;
+    assert!(matches!(kind, Kind::Measure { dual_units: false, .. }), "a new Measure opens with one unit");
+}
+
 /// Optional full-size UI evidence from the same rendered controls exercised by the test.
 fn dual_measure_evidence(h: &mut Harness, name: &str) {
     let Ok(dir) = std::env::var("SOLIDCRAFT_DUAL_MEASURE_EVIDENCE") else { return };
