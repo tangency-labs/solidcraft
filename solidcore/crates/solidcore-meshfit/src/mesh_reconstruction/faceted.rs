@@ -227,13 +227,16 @@ fn check_crossings(
         .collect();
     // A file in single precision (a binary STL) rounds each coordinate by at most half a unit in
     // its last place, so a corner moves by at most the root of 3 times that, and two facets that
-    // touched pass through each other by at most twice as much.
-    let largest = mesh
-        .positions
-        .iter()
-        .flat_map(|p| p.to_array())
-        .fold(0f64, |m, c| m.max(c.abs()));
-    let rounding = 3f64.sqrt() * f64::from(f32::EPSILON) * largest;
+    // touched pass through each other by at most twice as much. The units are those of the two
+    // facets' own coordinates: a shell far away does not make a deep crossing a touch.
+    let rounding = |wall: &[[f64; 3]; 3], facet: &[[f64; 3]; 3]| {
+        let largest = wall
+            .iter()
+            .chain(facet)
+            .flatten()
+            .fold(0f64, |m, c| m.max(c.abs()));
+        3f64.sqrt() * f64::from(f32::EPSILON) * largest
+    };
     let met = met_shells(
         &mesh.positions,
         &mesh.triangles,

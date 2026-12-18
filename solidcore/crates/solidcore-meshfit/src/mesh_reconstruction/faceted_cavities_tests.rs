@@ -389,7 +389,18 @@ fn a_cavity_that_crosses_its_solid_is_refused_in_every_facet_order() {
             .map(|t| t.map(|i| i + beside.positions.len() as u32)),
     );
     beside.positions.extend(notch.positions.iter().copied());
-    for (name, mesh) in [("notch", notch), ("two solids", beside)] {
+    // A solid 100 km away does not make the crossing, 3 mm deep, a touch: the rounding of a pair
+    // of facets is that of their own coordinates.
+    let mut far = TriMesh::default();
+    add_box(&mut far, [1e8, 20., 20.], [1e8 + 10., 30., 30.], true);
+    far.triangles.extend(
+        notch
+            .triangles
+            .iter()
+            .map(|t| t.map(|i| i + far.positions.len() as u32)),
+    );
+    far.positions.extend(notch.positions.iter().copied());
+    for (name, mesh) in [("notch", notch), ("two solids", beside), ("far", far)] {
         for (start, mesh) in facet_orders(&mesh, 12).iter().enumerate() {
             let refusal = converted(mesh).expect_err(&format!("{name}, start {start}"));
             assert_eq!(

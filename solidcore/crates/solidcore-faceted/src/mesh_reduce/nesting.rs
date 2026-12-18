@@ -18,7 +18,7 @@
 //!
 //! **Rounding.** A cavity that touched a slanted wall before its corners were rounded passes
 //! through that wall by as much, and still only touches it. So a pair counts only when it stays
-//! as it is however the rounding the caller names moved its corners. Two facets that did not pass
+//! as it is however the rounding the caller names for that pair moved its corners. Two facets that did not pass
 //! through each other had a plane between them; the rounding lets them pass it by no more than it
 //! moved both, so a move that short takes them apart again ([`pass_deeper`]).
 //!
@@ -65,8 +65,9 @@ impl Beside {
 }
 
 /// For each shell of `from`, the shells of `others` it is inside or outside of beside the lines
-/// where they meet, by more than `rounding`. `shells` lists each shell's triangles; each shell is
-/// closed and consistently wound.
+/// where they meet, by more than the `rounding` of each pair of facets (a wall's corners, then
+/// the facet's). `shells` lists each shell's triangles; each shell is closed and consistently
+/// wound.
 ///
 /// Each facet of the shells of `from` is tested against the facets its box meets, found in one
 /// index of the facets of `others`.
@@ -79,29 +80,31 @@ pub fn met_shells(
     shells: &[Vec<usize>],
     from: &[usize],
     others: &[usize],
-    rounding: f64,
+    rounding: impl Fn(&Triangle, &Triangle) -> f64,
     mut cancel: impl FnMut() -> bool,
 ) -> Result<Vec<BTreeMap<usize, Beside>>> {
     if from.is_empty() || others.is_empty() {
         return Ok(vec![BTreeMap::new(); from.len()]);
     }
     let missing = || invariant("missing shell facet");
+    let corner = |i: u32| positions.get(i as usize).map(|p| p.to_array());
+    let corners = |id: usize| -> Option<Triangle> {
+        let [a, b, c] = triangles.get(id)?.map(corner);
+        Some([a?, b?, c?])
+    };
     // The facets in the index, with their shells, and their directed sides with the third corner:
     // the facet across a side runs it backwards.
     let (mut walls, mut sides) = (Vec::new(), Vec::new());
     for &shell in others {
         for &id in shells.get(shell).ok_or_else(missing)? {
             let &[a, b, c] = triangles.get(id).ok_or_else(missing)?;
+            // A facet without its corners would have no box in the index and never be met.
+            corners(id).ok_or_else(missing)?;
             walls.push((id, shell));
             sides.extend([((a, b), c), ((b, c), a), ((c, a), b)]);
         }
     }
     sides.sort_unstable();
-    let corner = |i: u32| positions.get(i as usize).map(|p| p.to_array());
-    let corners = |id: usize| -> Option<Triangle> {
-        let [a, b, c] = triangles.get(id)?.map(corner);
-        Some([a?, b?, c?])
-    };
     let across = |a: u32, b: u32| -> Option<Point> {
         let at = sides.binary_search_by_key(&(b, a), |side| side.0).ok()?;
         sides.get(at).and_then(|&(_, far)| corner(far))
@@ -126,6 +129,7 @@ pub fn met_shells(
                             corners: corners(id).ok_or_else(missing)?,
                             across: [across(a, b), across(b, c), across(c, a)],
                         };
+                        let rounding = rounding(&wall.corners, &facet);
                         seen.add(beside(&wall, facet, rounding).unwrap_or_default());
                     }
                     Ok(false)
@@ -468,7 +472,7 @@ mod tests {
                 &self.shells,
                 &self.cavities,
                 &solids,
-                rounding,
+                |_: &Triangle, _: &Triangle| rounding,
                 || false,
             )
             .unwrap()
@@ -720,5 +724,28 @@ mod tests {
         for (here, there) in [(1, -1), (-1, 1)] {
             assert_eq!(between(0, here, there), Beside::default());
         }
+    }
+
+    #[test]
+    fn a_wall_facet_without_its_corners_is_an_error() {
+        // A facet of a solid that names a corner not there would have no box in the index: no
+        // facet of the cavity would meet it, and the answer would leave it out without a word.
+        let mut s = Solids::default();
+        s.notched();
+        s.cuboid([2., 2., 2.], [8., 8., 8.], true);
+        let gone = u32::try_from(s.positions.len()).unwrap();
+        s.triangles.push([0, 1, gone]);
+        s.shells[0].push(s.triangles.len() - 1);
+        let rounding = |_: &Triangle, _: &Triangle| 0.;
+        let met = met_shells(
+            &s.positions,
+            &s.triangles,
+            &s.shells,
+            &s.cavities,
+            &[0],
+            rounding,
+            || false,
+        );
+        assert!(met.is_err());
     }
 }
