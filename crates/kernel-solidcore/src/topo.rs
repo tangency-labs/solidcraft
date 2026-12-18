@@ -1064,10 +1064,11 @@ pub fn material_in_ring(b: &Body, c: &CylinderFace, r_in: f64, r_out: f64, along
     // free end. Only a conservative solid box can rule out material, never a display mesh.
     let mut plans = crate::build::extrusion_plans(&plane, std::slice::from_ref(&region), 0.0, a1 - a0, None, Ok)?;
     let plan = plans.pop().ok_or_else(|| crate::KernelError::Failed("ring".into()))?;
-    // A stopped probe stops before the body's bounds are measured (a placed copy's first
-    // measure imports its source, which no stop interrupts).
+    // A probe the sweep would refuse (a radius past its largest coordinate) is built, for that
+    // refusal, wherever it lies; a stopped probe stops before the body's bounds are measured
+    // (a placed copy's first measure imports its source, which no stop interrupts).
     let stopped = || crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|stop| stop.is_stopped());
-    if !b.is_mesh() {
+    if !b.is_mesh() && plan.within_sweep_limits(&plane) {
         if stopped() {
             return Err(crate::watch::cancelled_error("ring"));
         }

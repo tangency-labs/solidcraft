@@ -157,6 +157,26 @@ fn a_stopped_ring_probe_measures_nothing_of_the_body() {
     assert!(fresh.has_cached_exact_bounds());
 }
 
+/// A ring the sweep refuses (its radius past the sweep's largest coordinate) is refused alike
+/// wherever it lies: past the shaft's free end, where the box would show it misses the shaft,
+/// as along the shaft, where it meets it.
+#[test]
+fn a_ring_past_the_sweeps_limits_is_refused_past_a_free_end_too() {
+    let k = Vec3::new(0.0, 0.0, 1.0);
+    let shaft = cylinder(Vec3::new(0.0, 0.0, 10.0), k, 5.0, 25.0).unwrap();
+    let c = crate::cylinder_face_at(&shaft, Vec3::new(5.0, 0.0, 20.0)).unwrap();
+    let above = if c.axis.z > 0.0 { (c.end + 3.0, c.end + 4.0) } else { (c.start - 4.0, c.start - 3.0) };
+    let along = (c.start + 5.0, c.start + 6.0);
+    let huge = 2e9;
+    assert!(huge > solidcore_ops::sweep::MAX_COORD);
+    let past = crate::material_in_ring(&shaft, &c, 0.0, huge, above).map_err(|e| e.to_string());
+    let over = crate::material_in_ring(&shaft, &c, 0.0, huge, along).map_err(|e| e.to_string());
+    assert!(over.is_err(), "{over:?}");
+    assert_eq!(past, over, "refused alike past the free end");
+    // Within the limits the free end is still answered from the box.
+    assert!(!crate::material_in_ring(&shaft, &c, 0.0, 1e3, above).unwrap());
+}
+
 mod screwed_box_tunnel {
     //! A rod with a sealed helical tunnel: the cylinder of radius 500 about the z axis from z = 0 to
     //! z = 2000, less everything the box 250 <= x <= 350, -50 <= y <= 50, 200 <= z <= 300 passes
