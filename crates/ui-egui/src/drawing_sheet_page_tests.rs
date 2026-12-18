@@ -1784,6 +1784,29 @@ fn an_undo_under_the_title_block_window_refreshes_its_fields_and_ok_sends_only_t
     assert_eq!(typed(&h, "title").as_deref(), Some("MOUNTING PLATE"), "OK sends the edited field");
 }
 
+/// A drawing property edited in the title block window keeps its text when the design changes under
+/// the window (#19010): the window reads its fields again, the edited one kept, and OK sends it.
+#[test]
+fn a_property_edited_in_the_title_block_window_outlives_a_change_under_it_and_ok_sends_it() {
+    use crate::drawing_workspace::title_block::field;
+    let (mut h, _) = plate_sheet();
+    let organization = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().properties.text("organization").map(str::to_owned);
+    let typed = |h: &Harness, name: &str| h.app.session.drawing("drawing.inspect").unwrap().sheets[0].title_block_overrides.get(name).cloned();
+    double_click_the_projection_symbol(&mut h);
+    type_in_title_block_window(&mut h, "Organization", "ACME Tools");
+
+    h.app.run("drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": {"title": "MOUNTING PLATE"}})).unwrap();
+    h.frames(4);
+    assert_eq!(field(&h.app, "Title").map(|(text, _)| text).as_deref(), Some("MOUNTING PLATE"), "the field not edited follows the change");
+    assert_eq!(field(&h.app, "Organization").map(|(text, _)| text).as_deref(), Some("ACME Tools"), "the edited property keeps its text");
+    assert_eq!(organization(&h), None, "nothing is sent before OK");
+
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.frames(4);
+    assert_eq!(organization(&h).as_deref(), Some("ACME Tools"), "OK sends the edited property");
+    assert_eq!(typed(&h, "title").as_deref(), Some("MOUNTING PLATE"), "OK keeps the change made under the window");
+}
+
 /// Text typed over a cell with spaces round it, which the window doesn't touch, stays as it is
 /// stored when OK sends another field (#19010 review): only edited fields are trimmed and sent.
 #[test]

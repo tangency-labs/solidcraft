@@ -199,13 +199,14 @@ impl Draft {
 
     /// The commands that make the drawing what the edited fields say, set against the drawing as it
     /// is now: its changed properties, then the changed text over its cells. A field not edited
-    /// sends nothing, so a value the window read stays as it is stored. None when nothing changed.
+    /// sends nothing, so a value the window read stays as it is stored: a property not edited holds
+    /// the drawing's value, as the window reads its fields again whenever the design changes under
+    /// it. None when nothing changed.
     fn steps(&self, drawing: &Drawing) -> Vec<(&'static str, Value)> {
         let mut steps = Vec::new();
         let values: Map<String, Value> = self
             .properties
             .iter()
-            .filter(|property| property.value != property.read)
             .filter(|property| property.value != drawing.properties.text(property.key).unwrap_or_default())
             .map(|property| (property.key.to_owned(), json!(property.value)))
             .collect();
