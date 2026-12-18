@@ -12,6 +12,7 @@ use solidcraft_ui_intent::{IntentSink, PointerPrecision, manipulation::Candidate
 /// A read-only summary of this viewport's existing camera pass.
 pub struct Navigation {
     owner: Owner,
+    axes: egui::Rect,
     down: bool,
     pressed: bool,
     mods: egui::Modifiers,
@@ -24,6 +25,7 @@ impl From<&crate::navigation::CameraInput> for Navigation {
     fn from(input: &crate::navigation::CameraInput) -> Self {
         Self {
             owner: Owner::from(input),
+            axes: input.axes,
             down: input.primary_down,
             pressed: input.primary_pressed,
             mods: input.mods,
@@ -362,7 +364,18 @@ impl Router {
             if self.pending.is_some() || self.drag.is_some() {
                 return self.cancel();
             }
-            if input.camera.owner != Owner::Primary || !picking::available(app) || (!released && !input.surface.is_pointer_button_down_on()) {
+            // Egui hit-tests the final location in a batch. When a press
+            // leaves this view in the same frame the response may never
+            // see Down. Only recover a press on a verified, uncovered grip
+            // when no other widget owns that gesture.
+            let departed = input.camera.owner == Owner::Overlay
+                && !released
+                && input.camera.down
+                && input.ui.input(|i| i.pointer.interact_pos().is_some_and(|p| !input.surface.rect.contains(p)))
+                && (input.surface.is_pointer_button_down_on() || !input.ui.ctx().is_using_pointer());
+            if !picking::available(app)
+                || !departed && (input.camera.owner != Owner::Primary || (!released && !input.surface.is_pointer_button_down_on()))
+            {
                 return Ok(Route::Pass);
             }
             let contact = contact(&app.pointers);
@@ -374,13 +387,17 @@ impl Router {
                 return Ok(Route::Pass);
             }
             let point = input.edge(true);
-            let Some(point) = point.filter(|p| input.uncovered(*p)) else { return Ok(Route::Pass) };
+            let Some(point) = point.filter(|p| input.uncovered(*p) && !input.camera.axes.contains(*p)) else { return Ok(Route::Pass) };
             let precision = press_precision(app, input.ui, point);
-            let press = Press { view: self.view, point, owner: input.camera.owner, precision };
+            let press = Press { view: self.view, point, owner: Owner::Primary, precision };
             let Some(choices) = index.choices(app, press, &visible) else { return Ok(Route::Pass) };
             let [key] = choices.marks.as_slice() else { return Ok(Route::Choose(choices)) };
             self.pending = Some(Pending { press, key: key.clone(), serial });
             self.contact = contact;
+            if departed {
+                input.ui.ctx().set_dragged_id(input.surface.id);
+                return Ok(Route::Pending);
+            }
         }
         let Some(point) = input.point(self.contact, released).filter(|p| p.is_finite()) else { return self.cancel() };
         let free = crate::prefs::manipulator_free_held(app, input.camera.mods);

@@ -2130,6 +2130,10 @@ fn viewport_manipulation_input(
         assert!(matches!(frame(&mut h, &mut router, events, PointerFrame::default()), Route::Pending));
         assert!(queue.drain().is_empty());
         assert_eq!(router.pending_key(), Some(key));
+        assert!(matches!(frame(&mut h, &mut router, motion(destination), PointerFrame::default()), Route::Live(Candidate::Span(n)) if n == 18.0));
+        assert_eq!(queue.drain().len(), 2);
+        router.cancel().unwrap();
+        assert_eq!(queue.drain().len(), 1);
     }
     let stream = |event| PointerFrame { events: vec![event], ..Default::default() };
     let tip = |phase| {
