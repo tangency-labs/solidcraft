@@ -2676,12 +2676,18 @@ fn occurrence_rows_inner(
             || crate::dialogs_move::picked(app, &Sel::Occurrence { path: path.to_vec() }));
     let faded = crate::viewport::outside_work(app, crate::viewport::WorkItem::Placement(path));
     let link = app.tree.links.get(placement.component).cloned();
-    // A placement a linked design made is locked where that design has it.
-    let badges: &[&str] = match (placement.grounded, placement.kept) {
-        (true, true) => &["pin", "lock"],
-        (true, false) => &["pin"],
-        (false, true) => &["lock"],
-        (false, false) => &[],
+    // A placement a linked design made is locked where that design has it. A top-level placement
+    // that can still move shows the free badge where a grounded one shows its pin (#33827).
+    let free =
+        if path.len() == 1 && on_screen { crate::joint_symbols::free_placements(&app.session).get(&placement.occurrence).copied() } else { None };
+    // A kept placement doesn't move on its own either, so it shows only its lock.
+    let free = free.filter(|_| !placement.kept);
+    let badges: &[&str] = match (placement.grounded, placement.kept, free.is_some()) {
+        (true, true, _) => &["pin", "lock"],
+        (true, false, _) => &["pin"],
+        (false, true, _) => &["lock"],
+        (false, false, true) => &["free"],
+        (false, false, false) => &[],
     };
     let emphasis = app.tree.search.hits().filter(|_| matches).and_then(|h| h.span(&placement.label));
     app.tree.remember(key);
@@ -2775,6 +2781,9 @@ fn occurrence_rows_inner(
             ui.label(&placement.tooltip);
             if let Some(link) = &link {
                 ui.label(link.tooltip());
+            }
+            if let Some(left) = free {
+                ui.label(tr!("browser.placement_free", count = &left.to_string()));
             }
             if !inherited.is_empty() {
                 ui.label(inherited.trim_start());

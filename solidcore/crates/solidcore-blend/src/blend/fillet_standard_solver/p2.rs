@@ -3355,7 +3355,8 @@ impl CircularCrossSectionFsg {
     /// running on into the span where it stops, so as to reach past the end faces' cuts),
     /// the circles sweep a cylinder or revolve a torus (which
     /// stay those exact surfaces), the rails meet at an end (the section fades to a point
-    /// there, which the definition does not take yet), or the solver's rails are not the
+    /// there, which the definition takes only between supports of one height profile,
+    /// [`SharedProfile`]), or the solver's rails are not the
     /// ball's feet on the two faces everywhere (a rail held on a face's boundary while the ball rolls on its edge).
     /// `None`: the round is built as before.
     ///
@@ -3381,6 +3382,7 @@ impl CircularCrossSectionFsg {
         use crate::blend::fillet_section::section::{
             rolled_on, ArcSection, GnLawRound, GnSectionFsg,
         };
+        use crate::blend::fillet_section::shared_profile::SharedProfile;
         use crate::blend::fillet_standard_solver::touch_circle::{
             corner_angle, fillet_curve_corners,
         };
@@ -3637,15 +3639,46 @@ impl CircularCrossSectionFsg {
         } else {
             vec![ivl.min(), ivl.max()]
         };
+        let mut meet = false;
         for t in ends {
             let end1 = rail1.evaluate_point(t)?;
             let end2 = rail2.evaluate_point(t)?;
-            if end1.distance(end2) < approx_tol_3d {
-                return Ok(None);
-            }
+            meet |= end1.distance(end2) < approx_tol_3d;
         }
         if sweep || revolve {
             return Ok(None);
+        }
+        // where the rails meet the supports' normals agree, and the general station is
+        // singular: only supports of one height profile, whose stations close on it, take the
+        // round to its point (`fillet_section::shared_profile`)
+        if meet {
+            if !constant_ball {
+                return Ok(None);
+            }
+            let middle = 0.5 * (ivl.min() + ivl.max());
+            let mut feet = Vec::new();
+            for t in [middle, ivl.min(), ivl.max()] {
+                let (w0, w1) = (uv[0].evaluate_point(t)?, uv[1].evaluate_point(t)?);
+                feet.push([w0.x, w0.y, w1.x, w1.y]);
+            }
+            // the ball's side of each support, in the middle of the round
+            let centre = center_line.evaluate_point(middle)?;
+            let mut sides = [1.0; 2];
+            for ((side, base), (rail, w)) in sides
+                .iter_mut()
+                .zip(bases)
+                .zip([(&*rail1, &*uv[0]), (&*rail2, &*uv[1])])
+            {
+                let at = w.evaluate_point(middle)?;
+                let normal =
+                    base.evaluate_normal(k, Point2::new(at.x, at.y), Side::Left, Side::Left)?;
+                if (centre - rail.evaluate_point(middle)?).dot(normal) < 0.0 {
+                    *side = -1.0;
+                }
+            }
+            if SharedProfile::of(k, bases, sides, &feet, approx_tol_3d)?.is_none() {
+                return Ok(None);
+            }
         }
         // a ball of one radius between a plane and a wall pushed straight out of it: the
         // round on the profile's own parameter, its rows in closed form and its edges one

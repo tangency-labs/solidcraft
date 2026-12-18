@@ -1341,7 +1341,7 @@ crates/gpu/src/path/mod.rs:admission_with_device_limits triangles=5
 crates/gpu/src/path/mod.rs:admit_device_resources triangles=2
 crates/gpu/src/path/photons.rs:validate_punctual_origins cross=1,dot=1,triangles=1
 crates/gpu/src/path/scene.rs:MediumWeld::key dot=1
-crates/gpu/src/path/scene.rs:PreparedKey::from_scene triangles=1
+crates/gpu/src/path/scene.rs:MeshMemo::facts triangles=1
 crates/gpu/src/path/scene.rs:flatten_with_media cross=1,triangles=3
 crates/gpu/src/path/scene.rs:medium_preparation_bytes triangles=1
 crates/gpu/src/path/scene.rs:uploaded_optical_positions cross=2,dot=2
