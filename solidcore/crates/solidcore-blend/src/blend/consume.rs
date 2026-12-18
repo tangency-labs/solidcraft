@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use crate::topology::topology_traverser::face_edges;
-use crate::topology::{edge, EdgeId, FaceId};
+use crate::topology::{edge, vertex, EdgeId, FaceId};
 use crate::{Brep, Kernel, Point3, Result};
 
 /// A swallowed-faces plan ([`plan`]).
@@ -35,12 +35,16 @@ pub struct Consume {
     pub outside: f64,
 }
 
-/// The plan for the convex blend of `picked` of `b`: `None` where an edge is concave (a blend
-/// that adds material is no heal's fill taken off) or no face has two picked edges.
+/// The plan for the convex blend of size `size` (radius or distance) of `picked` of `b`: `None`
+/// where an edge is concave (a blend that adds material is no heal's fill taken off) or no face
+/// is swallowed. A face is taken as swallowed (a candidate the application's test of the result
+/// settles) where two or more of its edges are picked, every vertex of it ends a picked edge of
+/// it, and each of its other edges is no longer than [`ACROSS`] sizes: a strip between two
+/// picked edges, or a small cut whose sides are picked, not a face the blend runs round.
 ///
 /// # Errors
 /// The kernel's errors from the topology walks, the edges' curves and the bounding box.
-pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId]) -> Result<Option<Consume>> {
+pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Option<Consume>> {
     for &e in picked {
         if is_concave_edge(k, b, e)? {
             return Ok(None);
@@ -49,13 +53,10 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId]) -> Result<Option<Consum
     let mut swallowed = BTreeSet::new();
     for &e in picked {
         for f in edge::faces(b, e, None)? {
-            let on = face_edges(b, f)?
-                .into_iter()
-                .filter(|x| picked.contains(x))
-                .count();
-            if on >= 2 {
-                swallowed.insert(f);
+            if swallowed.contains(&f) || !is_swallowed(b, f, picked, size)? {
+                continue;
             }
+            swallowed.insert(f);
         }
     }
     if swallowed.is_empty() {
@@ -75,17 +76,49 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId]) -> Result<Option<Consum
         let interval = edge::interval(b, e)?;
         kept.push(curve.evaluate_point(k, interval.evaluate(0.5))?);
     }
-    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+    let part = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
         .size()
         .length();
-    if !(size > 0.0 && size.is_finite()) {
+    if !(part > 0.0 && part.is_finite()) {
         return Ok(None);
     }
     Ok(Some(Consume {
         swallowed: swallowed.into_iter().collect(),
         beyond: beyond.into_iter().collect(),
         kept,
-        tolerance: (size * 1e-9).max(1e-9),
-        outside: size * size * size * 1e-12,
+        tolerance: (part * 1e-9).max(1e-9),
+        outside: part * part * part * 1e-12,
     }))
+}
+
+/// How long, in blend sizes, an edge of a swallowed face that is not picked may be ([`plan`]):
+/// the strip's ends, the cut's foot.
+pub const ACROSS: f64 = 4.0;
+
+/// Whether face `f` is taken as swallowed by the blend of size `size` of `picked` ([`plan`]).
+fn is_swallowed(b: &mut Brep, f: FaceId, picked: &[EdgeId], size: f64) -> Result<bool> {
+    let all = face_edges(b, f)?;
+    let on: Vec<EdgeId> = all.iter().copied().filter(|x| picked.contains(x)).collect();
+    if on.len() < 2 {
+        return Ok(false);
+    }
+    let mut ends = BTreeSet::new();
+    for &e in &on {
+        ends.extend(edge::start_vertex(b, e)?);
+        ends.extend(edge::end_vertex(b, e)?);
+    }
+    for &e in all.iter().filter(|x| !on.contains(x)) {
+        let (Some(s), Some(t)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+            return Ok(false);
+        };
+        if !(ends.contains(&s) && ends.contains(&t)) {
+            return Ok(false);
+        }
+        // the chord: a candidate's filter, the result's test settles it
+        let across = (vertex::point(b, t)? - vertex::point(b, s)?).length();
+        if !(across <= ACROSS * size) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }

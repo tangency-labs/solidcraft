@@ -73,7 +73,7 @@ pub(super) fn blend_consuming_faces(
                 _ => return Ok(Ok(None)),
             }
         }
-        Ok(Ok::<_, Error>(plan(k, b, &picked)?))
+        Ok(Ok::<_, Error>(plan(k, b, &picked, size)?))
     })??;
     eprintln!("CONSUME planned {planned:?}");
     let Some(Consume {
