@@ -1064,19 +1064,26 @@ pub fn material_in_ring(b: &Body, c: &CylinderFace, r_in: f64, r_out: f64, along
     // free end. Only a conservative solid box can rule out material, never a display mesh.
     let mut plans = crate::build::extrusion_plans(&plane, std::slice::from_ref(&region), 0.0, a1 - a0, None, Ok)?;
     let plan = plans.pop().ok_or_else(|| crate::KernelError::Failed("ring".into()))?;
-    if !b.is_mesh()
-        && let Ok((bb, _)) = b.conservative_bounds()
-    {
-        let [lo, hi] = cad_geom::vec_geom::span_along(bb.min, bb.max, plane.origin, plane.normal());
-        // Leave more than both tolerance zones (including the ring's 2e-5 mm) and
-        // projection roundoff. Close calls, including a touching cap, take the boolean.
-        let scale = bb.min.len() + bb.max.len() + plane.origin.len() + r_out + plan.distance;
-        let gap = 4.0 * (b.tolerance().abs() + 2e-5) + 128.0 * f64::EPSILON * scale;
-        if lo.is_finite() && hi.is_finite() && (hi < -gap || lo > plan.distance + gap) {
-            if crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|stop| stop.is_stopped()) {
-                return Err(crate::watch::cancelled_error("ring"));
+    // A stopped probe stops before the body's bounds are measured (a placed copy's first
+    // measure imports its source, which no stop interrupts).
+    let stopped = || crate::watch::cancelled() || solidcraft_smlib::stop::current().is_some_and(|stop| stop.is_stopped());
+    if !b.is_mesh() {
+        if stopped() {
+            return Err(crate::watch::cancelled_error("ring"));
+        }
+        if let Ok((bb, _)) = b.conservative_bounds() {
+            let [lo, hi] = cad_geom::vec_geom::span_along(bb.min, bb.max, plane.origin, plane.normal());
+            // Leave more than both tolerance zones (including the ring's 2e-5 mm) and
+            // projection roundoff. Close calls, including a touching cap, take the boolean.
+            let scale = bb.min.len() + bb.max.len() + plane.origin.len() + r_out + plan.distance;
+            let gap = 4.0 * (b.tolerance().abs() + 2e-5) + 128.0 * f64::EPSILON * scale;
+            if lo.is_finite() && hi.is_finite() && (hi < -gap || lo > plan.distance + gap) {
+                // (a stop while the bounds were measured)
+                if stopped() {
+                    return Err(crate::watch::cancelled_error("ring"));
+                }
+                return Ok(false);
             }
-            return Ok(false);
         }
     }
     let ring = plan.build(&plane)?;

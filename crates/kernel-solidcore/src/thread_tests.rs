@@ -138,6 +138,25 @@ fn material_past_the_ends_of_a_shaft_face() {
     assert!(crate::material_in_ring(&part, &c, 4.19, 4.99, (lo + 5.0, lo + 6.0)).unwrap());
 }
 
+/// A stopped ring probe stops before it measures the body: a placed copy's first measure
+/// imports its source, which no stop interrupts, so the stop is checked before the bounds.
+#[test]
+fn a_stopped_ring_probe_measures_nothing_of_the_body() {
+    let k = Vec3::new(0.0, 0.0, 1.0);
+    let shaft = cylinder(Vec3::new(0.0, 0.0, 10.0), k, 5.0, 25.0).unwrap();
+    let c = crate::cylinder_face_at(&shaft, Vec3::new(5.0, 0.0, 20.0)).unwrap();
+    let fresh = cylinder(Vec3::new(0.0, 0.0, 10.0), k, 5.0, 25.0).unwrap();
+    assert!(!fresh.has_cached_exact_bounds(), "a body just made has measured nothing");
+    let above = if c.axis.z > 0.0 { (c.end + 1.5, c.end + 2.25) } else { (c.start - 2.25, c.start - 1.5) };
+    let stop = solidcraft_smlib::stop::Stop::new();
+    stop.stop();
+    assert!(stop.within(|| crate::material_in_ring(&fresh, &c, 4.19, 5.0, above)).is_err());
+    assert!(!fresh.has_cached_exact_bounds(), "the stopped probe measured the body");
+    // Not stopped, the probe measures the body and answers from its box.
+    assert!(!crate::material_in_ring(&fresh, &c, 4.19, 5.0, above).unwrap());
+    assert!(fresh.has_cached_exact_bounds());
+}
+
 mod screwed_box_tunnel {
     //! A rod with a sealed helical tunnel: the cylinder of radius 500 about the z axis from z = 0 to
     //! z = 2000, less everything the box 250 <= x <= 350, -50 <= y <= 50, 200 <= z <= 300 passes
