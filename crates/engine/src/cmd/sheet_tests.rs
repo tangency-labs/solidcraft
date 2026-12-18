@@ -14458,6 +14458,96 @@ fn a_ninety_degree_flange_beside_a_shallow_one_is_not_run_out_into_a_wedge() {
     }
 }
 
+#[test]
+fn obsolete_sheet_face_attachment_reopens_only_on_its_unique_exact_plane() {
+    let mut s = Session::default();
+    base(&mut s, 100.0, 60.0);
+    circle_sketch(&mut s, "Holes", json!({"face": [30, 20, 2.5]}), [30.0, 20.0], 4.0);
+    let id = s.doc.find_feature("Holes").unwrap().id;
+    let plane = s.model.state().sketch(id).unwrap().plane;
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let sketch = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == id).unwrap();
+    // Old sheet labels are panel/side labels, never indices in today's face array.
+    sketch["plane"].as_object_mut().unwrap().remove("anchor");
+    sketch["plane"]["name"] = json!("sheet:Body1:#0:bottom");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(reopened.model.state().sketch(id).unwrap().plane, plane);
+    // Rectangular stock: 100 * 60 * 2.5 mm³. No geometric change on reopen.
+    assert!((volume(&mut reopened) - 15000.0).abs() < 1e-6);
+    cut_through(&mut reopened, "Holes");
+    // Through circle: pi * (4/2)^2 * 2.5 = 10 pi mm³ removed.
+    assert!((volume(&mut reopened) - (15000.0 - 10.0 * PI)).abs() < 1e-5);
+    let again = Session::new(solidcraft_doc::Document::from_json(&reopened.doc.to_json()).unwrap());
+    assert!(again.model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(again.model.state().sketch(id).unwrap().plane, plane);
+
+    // A pick on the stock must not recover a saved plane displaced from that face.
+    let mut displaced = saved.clone();
+    let sketch = displaced["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == id).unwrap();
+    sketch["plane"]["plane"]["origin"] = json!([plane.origin.x, plane.origin.y, plane.origin.z + 1.0]);
+    let rejected = Session::new(solidcraft_doc::Document::from_json(&displaced.to_string()).unwrap());
+    let error = rejected.model.results.iter().find(|r| r.name == "Holes").unwrap().error.as_ref().unwrap();
+    assert!(error.contains("sheet:Body1:#0:bottom"));
+
+    let sketch = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == id).unwrap();
+    sketch["plane"]["at"] = json!([300, 200, 2.5]);
+    let rejected = Session::new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let error = rejected.model.results.iter().find(|r| r.name == "Holes").unwrap().error.as_ref().unwrap();
+    assert!(error.contains("sheet:Body1:#0:bottom"));
+}
+
+#[test]
+fn obsolete_sheet_face_construction_plane_recovers_in_the_shown_component_frame() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "SheetPart", "grounded": false}));
+    base(&mut s, 100.0, 60.0);
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let id =
+        run(&mut s, "construct.plane.offset", json!({"base": {"face": [30, 20, 2.5]}, "offset": 3, "name": "Above"}))["feature"].as_u64().unwrap();
+    let original_state = s.model.state();
+    let original = original_state.construct.iter().find(|c| c.feature == id).unwrap();
+    let solidcraft_doc::construct::ConstructGeom::Plane(original) = &original.geom else { panic!("plane") };
+    let original = *original;
+    let mut before: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let feature = before["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == id).unwrap();
+    let mut legacy = feature["plane"]["base"].clone();
+    legacy.as_object_mut().unwrap().remove("anchor");
+    legacy["name"] = json!("sheet:Body1:#0:bottom");
+
+    // Move after saving the attachment: the sheet's top is now at z = 22.5,
+    // while its component-local face remains at z = 2.5.
+    run(&mut s, "occurrence.move", json!({"occurrence": "SheetPart", "translate": [0, 0, 20]}));
+    run(&mut s, "component.capture_position", json!({}));
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    for shown in [true, false] {
+        let mut design = saved.clone();
+        let feature = design["features"].as_array_mut().unwrap().iter_mut().find(|f| f["id"] == id).unwrap();
+        let mut picked = legacy.clone();
+        if shown {
+            let z = picked["plane"]["origin"][2].as_f64().unwrap();
+            picked["plane"]["origin"][2] = json!(z + 20.0);
+            picked["at"] = json!([30, 20, 22.5]);
+        }
+        feature["plane"]["base"] = picked;
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&design.to_string()).unwrap());
+        if shown {
+            assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
+            let recovered_state = reopened.model.state();
+            let recovered = recovered_state.construct.iter().find(|c| c.feature == id).unwrap();
+            let solidcraft_doc::construct::ConstructGeom::Plane(recovered) = &recovered.geom else { panic!("plane") };
+            // Translating the face translates the offset plane equally, preserving its axes.
+            let mut expected = original;
+            expected.origin.z += 20.0;
+            assert_eq!(*recovered, expected);
+        } else {
+            let error = reopened.model.result(id).unwrap().error.as_deref().unwrap();
+            assert!(error.contains("sheet:Body1:#0:bottom"), "{error}");
+            assert!(reopened.model.state().construct.iter().all(|c| c.feature != id));
+        }
+    }
+}
+
 /// #29606's model (T-5707): a contour flange makes a U of walls 400 high joined by R30 bends, on a
 /// rule of T 1.5 and R = T, with a hem (length 15, flipped) on `edges`.
 fn contour_u_with_hems(edges: &Value) -> Session {
@@ -14733,6 +14823,113 @@ fn a_saved_outward_return_opens_as_saved_and_says_it_rebuilds_differently() {
     assert_eq!(in_return(&mut s), "inside", "kept as it was saved");
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(in_return(&mut s), "outside", "rebuilt, it keeps the gap");
+}
+
+#[test]
+fn old_single_flange_panel_attachment_reopens_only_on_its_verified_cap() {
+    let mut s = Session::default();
+    plate_with_flange(&mut s);
+    circle_sketch(&mut s, "Legacy", json!({"face": [50, 2.5, 12]}), [30.0, -8.0], 3.6);
+    let flange = s.doc.find_feature("EdgeFlange1").unwrap().id;
+    let mut old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    old["format"] = json!(solidcraft_doc::format::format_string(BEFORE_SHEET_FACE_NAMES));
+    old.as_object_mut().unwrap().remove("format_pending");
+    let sketch = old["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Legacy").unwrap();
+    sketch["plane"].as_object_mut().unwrap().remove("anchor");
+    sketch["plane"]["name"] = json!(format!("sheet:Body1:F{flange}.0:top"));
+    let reopened = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "legacy sketch should rebuild");
+    let id = s.doc.find_feature("Legacy").unwrap().id;
+    assert_eq!(s.model.state().sketch(id).unwrap().plane, reopened.model.state().sketch(id).unwrap().plane);
+    assert!(matches!(reopened.doc.sketch_face_attachment(id, &reopened.model), solidcraft_doc::FaceAttachmentStatus::Legacy { plane: Some(_) }));
+    // Saving and reopening must keep the recovered frame and attachment status.
+    let saved = Session::new(solidcraft_doc::Document::from_json(&reopened.doc.to_json()).unwrap());
+    assert!(saved.model.results.iter().all(|r| r.error.is_none()));
+    assert_eq!(reopened.model.state().sketch(id).unwrap().plane, saved.model.state().sketch(id).unwrap().plane);
+    assert!(matches!(saved.doc.sketch_face_attachment(id, &saved.model), solidcraft_doc::FaceAttachmentStatus::Legacy { plane: Some(_) }));
+    // Translating the owning component leaves the saved local plane unchanged. The
+    // attachment check must use that same local frame, not the displayed placement.
+    let mut moved = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    let made = run(&mut moved, "component.create", json!({"name": "Moved sheet", "grounded": false}));
+    let component = made["component"].as_u64().unwrap();
+    let occurrence = made["occurrence"].as_u64().unwrap();
+    run(&mut moved, "occurrence.move", json!({"occurrence": occurrence, "translate": [200, 0, 0], "capture": true}));
+    for feature in &mut moved.doc_mut().features {
+        feature.component = component;
+    }
+    let moved = Session::new(solidcraft_doc::Document::from_json(&moved.doc.to_json()).unwrap());
+    assert!(moved.model.results.iter().all(|r| r.error.is_none()), "{:?}", moved.model.results);
+    assert_eq!(moved.model.state().sketch(id).unwrap().plane, reopened.model.state().sketch(id).unwrap().plane);
+    assert!(matches!(moved.doc.sketch_face_attachment(id, &moved.model), solidcraft_doc::FaceAttachmentStatus::Legacy { plane: Some(_) }));
+    // A root sketch reads that moved sheet at world x + 200. Its saved frame and
+    // point translate by exactly 200 mm; the unframed body is still at local x.
+    let mut cross_component = (*moved.doc).clone();
+    let feature = cross_component.feature_mut(id).unwrap();
+    feature.component = 0;
+    if let solidcraft_doc::FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Face { at, plane, .. }, .. } = &mut feature.kind {
+        at.x += 200.0;
+        plane.origin.x += 200.0;
+    } else {
+        panic!("expected a face sketch");
+    }
+    let cross_component = Session::new(cross_component);
+    assert!(cross_component.model.results.iter().all(|r| r.error.is_none()), "{:?}", cross_component.model.results);
+    let mut expected = moved.model.state().sketch(id).unwrap().plane;
+    expected.origin.x += 200.0;
+    assert_eq!(cross_component.model.state().sketch(id).unwrap().plane, expected);
+    assert!(matches!(
+        cross_component.doc.sketch_face_attachment(id, &cross_component.model),
+        solidcraft_doc::FaceAttachmentStatus::Legacy { plane: Some(_) }
+    ));
+    // The same feature number is insufficient when the saved point is no longer on its cap.
+    let sketch = old["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Legacy").unwrap();
+    sketch["plane"]["at"] = json!([500, 500, 500]);
+    let lost = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
+    assert!(lost.model.results.iter().any(|r| r.error.as_ref().is_some_and(|e| e.to_string().contains("lost face attachment"))));
+    assert!(matches!(lost.doc.sketch_face_attachment(id, &lost.model), solidcraft_doc::FaceAttachmentStatus::Lost { .. }));
+    assert!(lost.model.state().sketch(id).is_none());
+    let solidcraft_doc::FaceAttachmentStatus::Lost { repair_plane: Some(guide), .. } = lost.doc.sketch_face_attachment(id, &lost.model) else {
+        panic!("an unresolved sheet attachment must retain its saved repair guide");
+    };
+    assert_eq!(guide, reopened.model.state().sketch(id).unwrap().plane);
+    // The guide follows the unique author occurrence even though no sketch solved.
+    let mut moved_lost = (*moved.doc).clone();
+    let solidcraft_doc::FeatureKind::Sketch { plane: solidcraft_doc::PlaneRef::Face { at, .. }, .. } = &mut moved_lost.feature_mut(id).unwrap().kind
+    else {
+        panic!("expected a face sketch");
+    };
+    *at = cad_values::Vec3::new(500.0, 500.0, 500.0);
+    let moved_lost = Session::new(moved_lost);
+    assert!(moved_lost.model.state().sketch(id).is_none());
+    let solidcraft_doc::FaceAttachmentStatus::Lost { repair_plane: Some(moved_guide), .. } =
+        moved_lost.doc.sketch_face_attachment(id, &moved_lost.model)
+    else {
+        panic!("the saved guide must follow its author occurrence");
+    };
+    // The occurrence's translation is +200 mm along X, with no rotation.
+    let mut expected_guide = guide;
+    expected_guide.origin.x += 200.0;
+    assert_eq!(moved_guide, expected_guide);
+}
+
+/// A Join operation does not bridge empty space between a tab and a sheet panel.
+#[test]
+fn a_flange_pick_on_a_disconnected_tab_explains_the_gap() {
+    let mut s = Session::default();
+    base(&mut s, 80.0, 50.0);
+    rectangle_tool(&mut s, "Tab", [82.0, 10.0], [92.0, 20.0]);
+    let joined = run(&mut s, "solid.extrude", json!({"sketch": "Tab", "distance": 2.5, "operation": "join"}));
+    assert!(joined["warning"].as_str().unwrap_or_default().contains("separate pieces"), "{joined}");
+    let error = s.execute("sheet.flange", &json!({"edges": [[92, 15, 2.5]], "height": 10})).unwrap_err().to_string();
+    assert!(error.contains("joined piece that is not connected to the sheet"), "{error}");
+    // An unrelated point outside both solids still gets the ordinary edge-pick diagnostic.
+    let error = s.execute("sheet.flange", &json!({"edges": [[120, 15, 2.5]], "height": 10})).unwrap_err().to_string();
+    assert!(error.contains("pick one on the sheet") && !error.contains("not connected"), "{error}");
+    // The same point cannot describe the root sheet when editing another component.
+    let other = run(&mut s, "component.create", json!({"name": "Other"}))["component"].clone();
+    run(&mut s, "component.activate", json!({"component": other}));
+    let error = s.execute("sheet.flange", &json!({"edges": [[92, 15, 2.5]], "height": 10})).unwrap_err().to_string();
+    assert!(error.contains("pick one on the sheet") && !error.contains("not connected"), "{error}");
 }
 
 /// The holes of a perforation field are not in the body, so `solid.scale` cannot scale them
