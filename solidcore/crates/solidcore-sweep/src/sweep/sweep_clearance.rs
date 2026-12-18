@@ -137,7 +137,7 @@ fn profile_plane(
             let p = c.evaluate_point(k, t)?;
             first.get_or_insert(p);
             if let Some(q) = prev {
-                n = n + Vec3::new(
+                n += Vec3::new(
                     (q.y - p.y) * (q.z + p.z),
                     (q.z - p.z) * (q.x + p.x),
                     (q.x - p.x) * (q.y + p.y),
