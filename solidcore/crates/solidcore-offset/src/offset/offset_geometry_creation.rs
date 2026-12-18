@@ -6913,12 +6913,15 @@ impl OffsetGeometryCreation {
                 )
             };
             // (#32275) a candidate at the first trim point: its parameter, or for an open edge's
-            // second end the piece of curve between them a point ([`is_first_trim_point`]). A
-            // closed edge's second end is the seam's other end, the first point again in space,
-            // and keeps the parameter test.
+            // second end in a local operation the piece of curve between them a point
+            // ([`is_first_trim_point`]). A local operation closes such an edge to that point
+            // (#26099, #30176, below); elsewhere the parameter test stays, as before. A closed
+            // edge's second end is the seam's other end, the first point again in space, and
+            // keeps the parameter test.
+            let in_space = open_second && executive.is_local_operation();
             let at_first = |t: f64| -> Result<bool> {
                 Ok(are_same(t, trim_ivl.min())
-                    || (open_second
+                    || (in_space
                         && is_first_trim_point(k, curve_of(brep, curve_3d)?, trim_ivl.min(), t)?))
             };
             // (not upstream, #14062) a closed edge's second trim point is its one vertex
@@ -7092,7 +7095,7 @@ impl OffsetGeometryCreation {
                                 ends_apart,
                             )?;
                         let param_is_first = are_same(param, trim_ivl.min())
-                            || (open_second
+                            || (in_space
                                 && is_first_trim_point(
                                     k,
                                     curve_of(brep, curve_3d)?,
