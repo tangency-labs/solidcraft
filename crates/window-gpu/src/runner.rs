@@ -261,6 +261,9 @@ struct Viewport {
     show_after_paint: bool,
     /// The pointer its last UI pass asked for, kept through logic passes.
     pointer: Pointer,
+    /// A child window's pointer button that came after typing in one input batch, with the events
+    /// after it, held for the next pass ([`hold_click_after_typing`]).
+    held: Vec<egui::Event>,
 }
 
 /// The pointer a window's widgets asked for: an icon, or a picture of its own.
@@ -304,6 +307,7 @@ impl Viewport {
             repaint_at: Some(Instant::now()),
             show_after_paint: false,
             pointer: Pointer::default(),
+            held: Vec::new(),
         }
     }
 
@@ -523,6 +527,10 @@ impl Shared {
         egui_winit::update_viewport_info(&mut viewport.info, &self.ctx, &window, false);
         let state = viewport.state.as_mut()?;
         let mut input = state.take_egui_input(&window);
+        // The main window holds such a click in the app's own input hook, which runs for it alone.
+        if id != ViewportId::ROOT && hold_click_after_typing(&mut viewport.held, &mut input.events) {
+            self.ctx.request_repaint_of(id);
+        }
         input.viewports = infos;
         if let Some(info) = input.viewports.get_mut(&id) {
             *info = viewport.info.clone();
@@ -629,6 +637,8 @@ impl Shared {
                         self.by_window.remove(&window.id());
                     }
                     viewport.state = None;
+                    // No window, no scale: a stale one would read as an open window (#34244 review).
+                    viewport.info.native_pixels_per_point = None;
                     if let Err(error) = pollster::block_on(self.painter.set_window(ids.this, None)) {
                         log::warn!("The window of viewport {:?} could not be let go: {error}", ids.this);
                     }
@@ -700,6 +710,33 @@ fn largest_monitor_points(zoom: f32, event_loop: &ActiveEventLoop) -> egui::Vec2
         largest.max(egui::vec2(size.width, size.height))
     });
     if largest == egui::Vec2::ZERO { egui::Vec2::splat(16000.0) } else { largest }
+}
+
+/// A child window's pointer button after typing in the same input batch (a slow frame) waits for
+/// the next pass, with the events after it, as the app holds one for the main window: egui 0.37
+/// drops a field's focus on a click elsewhere before the field reads the frame's typing, which
+/// lost what was typed (#34244 review). `held` is put back in front first. Returns whether a
+/// button is held now.
+fn hold_click_after_typing(held: &mut Vec<egui::Event>, events: &mut Vec<egui::Event>) -> bool {
+    if !held.is_empty() {
+        let mut queued = std::mem::take(held);
+        queued.append(events);
+        *events = queued;
+    }
+    let typing = |e: &egui::Event| {
+        matches!(
+            e,
+            egui::Event::Text(_) | egui::Event::Key { .. } | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Ime(_)
+        )
+    };
+    let Some(button) = events.iter().position(|e| matches!(e, egui::Event::PointerButton { .. })) else {
+        return false;
+    };
+    if !events.get(..button).is_some_and(|before| before.iter().any(typing)) {
+        return false;
+    }
+    *held = events.split_off(button);
+    true
 }
 
 /// An immediate viewport's pass, run inside its parent's: with its window, painted there;
@@ -1215,6 +1252,32 @@ fn commands_now(has_window: bool, commands: Vec<ViewportCommand>, deferred: &mut
 
 #[cfg(test)]
 mod tests {
+    /// A child window's click after typing in one batch waits a pass with what follows it, and is
+    /// put back in front next pass; a click with no typing before it, or typing after it, passes
+    /// (#34244 review). Fails without the hold: the click stays in the first pass.
+    #[test]
+    fn a_child_click_after_typing_waits_one_pass() {
+        let text = |t: &str| egui::Event::Text(t.to_owned());
+        let click = egui::Event::PointerButton {
+            pos: egui::pos2(5.0, 5.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut held = Vec::new();
+        let mut events = vec![text("7"), click.clone(), text("8")];
+        assert!(super::hold_click_after_typing(&mut held, &mut events));
+        assert_eq!(events, vec![text("7")]);
+        assert_eq!(held, vec![click.clone(), text("8")]);
+        let mut next = vec![text("9")];
+        assert!(!super::hold_click_after_typing(&mut held, &mut next));
+        assert_eq!(next, vec![click.clone(), text("8"), text("9")]);
+        assert!(held.is_empty());
+        let mut plain = vec![click.clone(), text("1")];
+        assert!(!super::hold_click_after_typing(&mut held, &mut plain));
+        assert_eq!(plain.len(), 2);
+    }
+
     use std::time::Duration;
 
     use web_time::Instant;
