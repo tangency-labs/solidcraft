@@ -51,6 +51,13 @@
 //!   the start point is dropped, where upstream traces and fits a cubic to it; the
 //!   outputs and the record are those of a successful drop of that one curve. A curve
 //!   it does not apply to is traced as upstream.
+//! - **A start near a pole.** Not upstream (#32208): a start point the singularity test
+//!   reads as singular is on the pole only when its surface point lies within the drop's
+//!   tolerance of the pole ([`start_at_a_pole`]). The test also reads one by its
+//!   derivatives alone, in a band that does not shrink with the tolerance, and upstream
+//!   then replaced the start's parameter by the pole direction of the curve's tangent:
+//!   a circle 2.5e-5 from a cone's apex did not drop at 1e-5, and dropped at 1e-4 to a
+//!   generator a quarter turn off.
 //! - **A start where an open surface's ends meet.** Not upstream (#26782): a start point
 //!   on an end of a direction the surface is not closed in, where the opposite end is the
 //!   same 3D point but the point halfway between them is not (a round whose radius law has
@@ -185,6 +192,7 @@ use crate::surface::surface::p2::{
     CreateUvTrimCurvePathType, DropCurveFailArgs, DropOutcome, SurfaceKind, UNSURE,
 };
 use crate::surface::surface::p4::FaceTest;
+use crate::surface::surface::p5::within_a_pole;
 use crate::surface::surface::Surface;
 use crate::surface::surface_point_solve::p2::with_out_of_bounds_enabled;
 use crate::topology::ObjectHandle;
@@ -1408,6 +1416,39 @@ fn add_copy<O: SolutionObject>(sols: &mut SolutionArray<O>, i: usize) -> Result<
     Ok(sols.len() - 1)
 }
 
+/// Not upstream (#32208): whether the surface point at `uv` lies within `tol_3d` of the
+/// pole of one of the singular sides `singularities`, whose points are `poles`
+/// ([`within_a_pole`]). A drop point the singularity test reads as singular by its
+/// derivatives alone, farther than the tolerance from the pole, keeps its solved
+/// parameters: given the pole direction of the curve's tangent instead, a circle 2.5e-5
+/// from a cone's apex did not drop at 1e-5, and dropped at 1e-4 to a generator a quarter
+/// turn off it.
+///
+/// A point that cannot be evaluated keeps the singularity test's answer, and so does one
+/// the test calls singular in no direction (its derivatives could not be evaluated).
+///
+/// # Errors
+///
+/// Those of the surface evaluation: [`SolidError::Unported`] and cancellation.
+fn start_at_a_pole(
+    k: &Kernel,
+    surface: &Surface,
+    uv: Point2,
+    singularities: u32,
+    poles: &[Point3; 4],
+    tol_3d: f64,
+) -> Result<bool> {
+    let Some(point) = ignored(surface.evaluate_point(k, uv))? else {
+        return Ok(true);
+    };
+    Ok(within_a_pole(
+        point,
+        u64::from(singularities),
+        poles,
+        tol_3d,
+    ))
+}
+
 /// Not upstream (#26782): where `start`'s drop point is on an end of a direction
 /// `surface` is not closed in (`closed` as the drop found it for u and v) and the opposite
 /// end of `nat`, the natural domain, is the same 3D point within `tol_3d` and in the drop
@@ -2387,7 +2428,8 @@ impl Surface {
         // load 1st solution into sStart
         start.uv_pd[0] = start_uv(&solutions, 0)?;
 
-        // Characterize DropPoint loc: bOnPole
+        // Characterize DropPoint loc: bOnPole (not upstream, #32208: only a start within
+        // the tolerance of a pole, `start_at_a_pole`)
         let on_pole = singularities != SS_NONE && {
             let s = this.is_singularity_with_poles(
                 k,
@@ -2399,6 +2441,15 @@ impl Surface {
             )?;
             singular_direction = s.direction;
             s.singular
+                && (s.direction == SurfParamType::Neither
+                    || start_at_a_pole(
+                        k,
+                        this,
+                        start.uv_pd[0],
+                        singularities,
+                        &pole_points,
+                        approx_tol_3d,
+                    )?)
         };
 
         // For DropToPolePts, finish setting sSolutions[ii].m_vStart UV values
