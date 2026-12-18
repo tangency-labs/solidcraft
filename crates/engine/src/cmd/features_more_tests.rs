@@ -6054,6 +6054,16 @@ fn an_emboss_apart_from_its_body_is_refused() {
     let reply = run(&mut s, "solid.emboss", json!({"sketch": "Logo", "depth": 1, "mode": "deboss", "targets": ["A"]}));
     let warning = reply["warning"].as_str().unwrap_or_default();
     assert!(warning.contains("deboss changed nothing") && !warning.contains("separate pieces"), "{reply}");
+
+    // A bar over the gap between A and B merges them, so the join leaves as many pieces as it
+    // found: the square beyond B, clear of both, is still refused.
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 20], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Bridge"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [15, 5], "p1": [45, 15]}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [70, 5], "p1": [80, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let e = s.execute("solid.emboss", &json!({"sketch": "Bridge", "depth": 1, "mode": "emboss", "targets": ["A", "B"]})).unwrap_err().to_string();
+    assert!(e.contains("doesn't touch") && e.contains("2 separate pieces"), "{e}");
+    assert!(rel(body_volume(&s, "A"), 8000.0) < 1e-9 && rel(body_volume(&s, "B"), 8000.0) < 1e-9);
 }
 
 /// #23673: a Rib and a raised Cell Grid join as an Emboss does, with no operation to pick, so one
