@@ -6718,6 +6718,51 @@ fn exact_curve_data(c: &Curve, is_2d: bool) -> Result<Option<(NurbsCurve, f64)>>
     Ok(line_nurb_slack(l, &cn, is_2d).map(|slack| (cn, slack)))
 }
 
+/// Like [`exact_curve_data`], except that for a 3D [`Line`] it builds the two-point degree-1
+/// NURBS directly over `range` (`[lo, hi]`) after checking that `range` lies within the line's
+/// own NURB domain. An unbounded `Line` (`Line::create_canonical`) holds its NURB over
+/// `[-INFINITE_PARAMETER, INFINITE_PARAMETER]`, whose endpoints sit millions of units away when
+/// its vector scale is large (solidcore#3586); restricting to `range` keeps both the line's
+/// evaluation slack ([`line_nurb_slack`]) and its rigid-move rounding room local to the edge.
+fn exact_curve_data_over(
+    c: &Curve,
+    [lo, hi]: [f64; 2],
+    is_2d: bool,
+) -> Result<Option<(NurbsCurve, f64)>> {
+    use crate::curve::curve::CurveKind;
+    use crate::geom::extent1d::Extent1d;
+    use crate::surface::surface::exact_pieces::exact_nurbs_curve_data;
+
+    if !(lo.is_finite() && hi.is_finite() && lo < hi) {
+        return Ok(None);
+    }
+    if !is_2d {
+        if let CurveKind::Line(l) = c.kind() {
+            let line_base = l.base_with_nurb()?;
+            let Ok((full, _, _, _, _)) = exact_nurbs_curve_data(&line_base, false) else {
+                return Ok(None);
+            };
+            let (Some(&d0), Some(&d1)) = (full.u.get(full.p), full.u.get(full.n)) else {
+                return Ok(None);
+            };
+            if !(d0 <= lo && hi <= d1) {
+                return Ok(None);
+            }
+            let Some([(p0, _), (p1, _)]) = l.segment_over(&Extent1d::from_min_max(lo, hi)) else {
+                return Ok(None);
+            };
+            let cn = NurbsCurve {
+                p: 1,
+                n: 2,
+                u: vec![lo, lo, hi, hi],
+                pw: vec![p0.x, p0.y, p0.z, 1.0, p1.x, p1.y, p1.z, 1.0],
+            };
+            return Ok(line_nurb_slack(l, &cn, false).map(|slack| (cn, slack)));
+        }
+    }
+    exact_curve_data(c, is_2d)
+}
+
 /// A bound `L` with `|S(p) - S(q)| <= L d` for the plane `s` and UV points `p`, `q` within `d`
 /// of each other in each coordinate, both within `d` of the segment between the UV points
 /// `ends` (a UV line's NURB): `None` unless `s` is a plane whose NURB is a polynomial bilinear
@@ -7402,9 +7447,10 @@ impl TrimPair {
             return Ok(None);
         }
         k.check_cancelled(OP)?;
-        let (Some((cn, c_slack)), Some((wn, w_slack))) =
-            (exact_curve_data(curve, false)?, exact_curve_data(uv, true)?)
-        else {
+        let (Some((cn, c_slack)), Some((wn, w_slack))) = (
+            exact_curve_data_over(curve, [lo, hi], false)?,
+            exact_curve_data(uv, true)?,
+        ) else {
             return Ok(None);
         };
         // A trim's own rounding (a line's) moves its parameters, not a point: no bound follows from
@@ -9141,9 +9187,10 @@ pub fn clamped_trim_gap_bound(
     if bs.is_out_of_bounds_enabled() {
         return Ok(None);
     }
-    let (Some((cn, c_slack)), Some((wn, _))) =
-        (exact_curve_data(curve, false)?, exact_curve_data(uv, true)?)
-    else {
+    let (Some((cn, c_slack)), Some((wn, _))) = (
+        exact_curve_data_over(curve, [lo, hi], false)?,
+        exact_curve_data(uv, true)?,
+    ) else {
         return Ok(None);
     };
     let (Some(&c0), Some(&c1), Some(&d0), Some(&d1)) = (
