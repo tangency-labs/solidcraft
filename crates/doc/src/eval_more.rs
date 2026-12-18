@@ -67,6 +67,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     _ => {
                         let at = solidcraft_feature_plastic::emboss::emboss_anchor(&mb.body, hit.face, hit.point)?;
                         let pieces = solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, hit.face, at, &plane, &regions, signed)?;
+                        if *deboss {
+                            let deeper =
+                                solidcraft_feature_plastic::emboss::emboss_project_pieces(&mb.body, hit.face, at, &plane, &regions, signed * 2.0);
+                            if deboss_goes_through(&mb.body, &pieces, deeper.as_deref().unwrap_or_default()) {
+                                append_warning(warning, deboss_through_note(&mb.name, d));
+                            }
+                        }
                         apply_emboss_pieces(mb.traced(), pieces, signed)?
                     }
                 };
@@ -85,6 +92,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // side of the material, a depth that stops short) used to report success and change
             // nothing. Say so: the body is compared before and after, as the command's reply does.
             let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
+            let named: Vec<(String, Body)> = if *deboss { st.bodies.iter().map(|b| (b.name.clone(), b.body.clone())).collect() } else { Vec::new() };
+            let shallow = if *deboss { tools.clone() } else { Vec::new() };
+            let deeper = if *deboss { kernel::extrude(&ss.plane, &regions, -2.0 * d, 0.0).unwrap_or_default() } else { Vec::new() };
             apply_op(doc, st, f, tools, if *deboss { Operation::Cut } else { Operation::Join }, &resolved_targets)?;
             let unchanged = st.bodies.len() == before.len() && st.bodies.iter().zip(&before).all(|(b, old)| old.same(&b.body));
             if unchanged {
@@ -93,6 +103,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     warning,
                     format!("the {what} changed nothing; check where its profile lies, which side of the face the sketch is on, and the depth"),
                 );
+            } else if *deboss {
+                // A deboss that leaves nothing to cut under its profile past its depth is a hole.
+                for (name, old) in &named {
+                    if st.body(name).is_none_or(|b| !old.same(&b.body)) && deboss_goes_through(old, &shallow, &deeper) {
+                        append_warning(warning, deboss_through_note(name, d));
+                    }
+                }
             }
             Ok(())
         }
@@ -4214,6 +4231,38 @@ fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>
         }
         sk.recipes.retain(|(k, _)| *k != key);
         sk.recipes.push((key, recipe));
+    }
+}
+
+/// What a deboss of `depth` says when it cuts right through the body `name`.
+fn deboss_through_note(name: &str, depth: f64) -> String {
+    format!(
+        "the deboss cuts through `{name}`: no material is left under its profile past {} mm, so it makes an opening, not a recess",
+        show_mm(depth)
+    )
+}
+
+/// The volume of `body` inside `tools`, which lie apart; `None` when the kernel could not tell.
+fn volume_inside(body: &Body, tools: &[Body]) -> Option<f64> {
+    let mut total = 0.0;
+    for tool in tools {
+        total += match kernel::boolean(body, tool, BoolOp::Intersect).ok()? {
+            Some(inside) => kernel::measure(&inside).ok()?.volume,
+            None => 0.0,
+        };
+    }
+    Some(total)
+}
+
+/// Whether a deboss cut with `shallow` takes through `body`: the same profile run to twice the
+/// depth (`deeper`) takes no more of it. False when the cut takes nothing or cannot be told.
+fn deboss_goes_through(body: &Body, shallow: &[Body], deeper: &[Body]) -> bool {
+    if shallow.is_empty() || deeper.is_empty() {
+        return false;
+    }
+    match (volume_inside(body, shallow), volume_inside(body, deeper)) {
+        (Some(cut), Some(more)) => cut > 0.0 && more - cut <= 1e-6 * cut,
+        _ => false,
     }
 }
 
