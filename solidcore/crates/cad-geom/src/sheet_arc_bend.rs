@@ -169,13 +169,21 @@ mod tests {
         };
         let d = 1.1e-6_f64;
         let first = 5e-7_f64;
+        // The second line starts where the arc ends.
+        let end = (
+            10000.0 * 1.6e-6_f64.det_sin(),
+            10000.0 - 10000.0 * 1.6e-6_f64.det_cos(),
+        );
         let got = arc_bend(
             &line(
                 [-30.0 * first.det_cos(), -30.0 * first.det_sin()],
                 [0.0, 0.0],
             ),
             &arc,
-            &line([0.0, 0.0], [20.0 * d.det_cos(), 20.0 * d.det_sin()]),
+            &line(
+                [end.0, end.1],
+                [end.0 + 20.0 * d.det_cos(), end.1 + 20.0 * d.det_sin()],
+            ),
             1e-6,
         );
         assert_eq!(got, ArcBend::Roll(RollWhy::NearStraight));
