@@ -5335,6 +5335,8 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         "motion.list",
         "note.list",
         "parameters.list",
+        // Reading the selection changes nothing (#34835).
+        "selection.get",
     ] {
         assert_eq!(catalog.iter().find(|c| c.name == command).unwrap().effect, Effect::Read, "{command}");
     }
