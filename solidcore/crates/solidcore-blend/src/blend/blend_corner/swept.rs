@@ -443,6 +443,15 @@ pub fn classify_swept(
     Ok(None)
 }
 
+/// A and B must leave a gap in rim order. Connecting ends that have
+/// already crossed would overlap the two chamfers on their common face.
+fn check_chamfer_gap(gap: Option<f64>, tol: f64) -> Result<()> {
+    if gap.is_none_or(|distance| distance <= tol) {
+        return Err(unbuildable(OP_BUILD, CornerStep::ChamferEndsOverlap));
+    }
+    Ok(())
+}
+
 /// `SmBlendCorner::BuildSweptSurface` then `CalcCornerEdgeGeom`'s Swept arc (the fork's
 /// e647dac): the torus of the Swept turn and its loop, from the processed vertices S, A,
 /// B (`corner.vertices`) and the balls of the two rounds at S, kept in
@@ -501,14 +510,7 @@ pub fn swept_corner_edge_geom(
             edge_of(target, first, OP_BUILD)?,
             vertex,
         )?;
-        // A and B have to leave a gap in rim order. Connecting ends
-        // that have already crossed would overlap the two chamfers.
-        if along.is_none_or(|d| (ap - bp).dot(d) <= corner.approx_tol_3d) {
-            return Err(crate::error::SolidError::Unsupported {
-                operation: OP_BUILD,
-                reason: "the chamfer ends overlap on the common face",
-            });
-        }
+        check_chamfer_gap(along.map(|d| (ap - bp).dot(d)), corner.approx_tol_3d)?;
         // A symmetric pair ends at one point. Do not trim the seam
         // down to a zero-length edge at the triangle's apex.
         if sp.distance(tp) > EFF_ZERO {
@@ -896,6 +898,22 @@ pub fn create_swept_patch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chamfer_ends_without_clearance_are_a_degenerate_corner() {
+        let tol = 1e-6;
+        for gap in [None, Some(-tol), Some(0.0), Some(tol)] {
+            let err = check_chamfer_gap(gap, tol).unwrap_err();
+            assert_eq!(
+                err.blend_failure(),
+                Some(&BlendFailure::CornerUnbuildable(
+                    CornerStep::ChamferEndsOverlap
+                ))
+            );
+            assert_eq!(err.kind(), crate::error::ErrorKind::Degenerate);
+        }
+        assert!(check_chamfer_gap(Some(2.0 * tol), tol).is_ok());
+    }
 
     /// A box with its first edge's curve taken away, the edge and its start vertex.
     fn box_with_curveless_edge() -> (Brep, EdgeId, VertexId) {
