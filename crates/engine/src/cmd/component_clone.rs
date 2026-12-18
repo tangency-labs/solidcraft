@@ -578,7 +578,6 @@ fn picked_face_body(kind: &mut FeatureKind) -> Option<&mut Option<BodyName>> {
         | FeatureKind::Dome { body, .. }
         | FeatureKind::Draft { body, .. }
         | FeatureKind::Dogbone { body, .. }
-        | FeatureKind::SplitFace { body, .. }
         | FeatureKind::OffsetFace { body, .. }
         | FeatureKind::DeleteFace { body, .. }
         | FeatureKind::ReplaceFace { body, .. }
@@ -586,6 +585,7 @@ fn picked_face_body(kind: &mut FeatureKind) -> Option<&mut Option<BodyName>> {
         | FeatureKind::Lip { body, .. }
         | FeatureKind::SnapFit { body, .. }
         | FeatureKind::Rest { body, .. } => Some(body).filter(|body| body.is_none()),
+        FeatureKind::SplitFace { body, face_bodies, .. } if face_bodies.is_empty() && body.is_none() => Some(body),
         _ => None,
     }
 }
@@ -1058,7 +1058,7 @@ fn build_to(
                     if live_in_scratch.contains(&body_name) {
                         let rem_name = unique(&format!("{body_name} External Update"), &mut used_features, false);
                         let rem_id = scratch.doc_mut().add_feature_in(
-                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())] },
+                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())], body_features: Vec::new() },
                             Some(&rem_name),
                             into_comp,
                         )?;
@@ -1087,7 +1087,7 @@ fn build_to(
                             let into_comp = components.get(&comp_id).copied().unwrap_or(root);
                             let rem_name = unique(&format!("{body_name} External Remove"), &mut used_features, false);
                             let rem_id = scratch.doc_mut().add_feature_in(
-                                FeatureKind::Remove { bodies: vec![BodyName(new_name)] },
+                                FeatureKind::Remove { bodies: vec![BodyName(new_name)], body_features: Vec::new() },
                                 Some(&rem_name),
                                 into_comp,
                             )?;
@@ -1127,7 +1127,7 @@ fn build_to(
                     if live_in_scratch.contains(b_key) {
                         let rem_name = unique(&format!("{b_key} External Update"), &mut used_features, false);
                         let rem_id = scratch.doc_mut().add_feature_in(
-                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())] },
+                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())], body_features: Vec::new() },
                             Some(&rem_name),
                             into_comp,
                         )?;
@@ -1160,7 +1160,7 @@ fn build_to(
         if let Some(info) = brought.get(&f.id) {
             external::prepare_brought_kind(&mut kind, info, None);
         }
-        transfer_into_copy(&mut kind, &components)?;
+        transfer_into_copy(&mut kind, &components, &occurrences)?;
         let src_comp = brought.get(&f.id).map_or(f.component, |b| b.target_comp);
         let into = *components.get(&src_comp).ok_or_else(|| bad(CMD, "missing component mapping"))?;
         let id = scratch.doc_mut().add_feature_in(kind, Some(&name), into)?;
@@ -1209,7 +1209,8 @@ fn build_to(
             for name in sketch.driven_dimension_params() {
                 if !parameters.contains_key(name) {
                     let is_taken = |cand: &str, used: &BTreeSet<String>| {
-                        scratch.doc.param(cand).is_some()
+                        scratch.doc.user_parameter_groups.groups().iter().any(|g| g.namespace && g.parent.is_none() && g.name == cand)
+                            || scratch.doc.param(cand).is_some()
                             || scratch.doc.text_param(cand).is_some()
                             || scratch.doc.features.iter().any(|x| x.param_names.iter().any(|y| y == cand))
                             || used.contains(cand)
@@ -1243,7 +1244,10 @@ fn build_to(
             .filter_map(|name| source.plastic_rule(name))
             .collect();
         let rule_expressions = rules.iter().flat_map(|rule| rule.fields().map(|(_, e, _)| e.clone()));
-        copy_user_parameters(&mut scratch, source, &feats, rule_expressions.collect(), &mut parameters)?;
+        // So do the planes of the images that come along.
+        let image_expressions =
+            source.canvases.iter().filter(|c| components.contains_key(&c.component)).flat_map(|c| solidcraft_doc::plane_expressions(&c.plane));
+        copy_user_parameters(&mut scratch, source, &feats, rule_expressions.chain(image_expressions).collect(), &mut parameters)?;
     }
     for (old, new) in &parameters {
         if let Some(comment) = source.param_comments.get(old) {
@@ -1330,7 +1334,7 @@ fn build_to(
         }) {
             pending_anchor_rebinds.push((f.id, feat_index));
         }
-        transfer_into_copy(&mut f.kind, &components)?;
+        transfer_into_copy(&mut f.kind, &components, &occurrences)?;
         if let FeatureKind::Emboss { face: Some(face), .. } = &mut f.kind
             && !face.path.is_empty()
             && let FeatureKind::Emboss { face: Some(old_face), .. } = &old.kind
@@ -1370,6 +1374,21 @@ fn build_to(
             if bodies.contains_key(&original.target.body) {
                 anchor.component =
                     *components.get(&original.component).ok_or_else(|| bad(CMD, "anchored source component is outside copied graph"))?;
+                anchor.path = cloned_path(source, &original.path, component, &clone_path, &occurrences)?;
+            }
+            remap_anchor_author(anchor, original, feature_comp)?;
+        }
+        // A revolve To a planar face: the face's anchor moves to the copy with its body, as a
+        // sketch's on that face does; a face the copy does not take stays where it is.
+        if let (
+            FeatureKind::Revolve { to_ref: Some(solidcraft_doc::ObjectRef(solidcraft_doc::construct::GeoRef::Plane { plane })), .. },
+            FeatureKind::Revolve { to_ref: Some(solidcraft_doc::ObjectRef(solidcraft_doc::construct::GeoRef::Plane { plane: old_plane })), .. },
+        ) = (&mut f.kind, &old.kind)
+            && let (Some(anchor), Some(original)) = (super::sketch::face::anchor_mut(plane), super::sketch::face::anchor(old_plane))
+        {
+            if bodies.contains_key(&original.target.body) {
+                anchor.component =
+                    *components.get(&original.component).ok_or_else(|| bad(CMD, "revolve's target face is outside the copied graph"))?;
                 anchor.path = cloned_path(source, &original.path, component, &clone_path, &occurrences)?;
             }
             remap_anchor_author(anchor, original, feature_comp)?;
@@ -1430,6 +1449,19 @@ fn build_to(
                         cloned_path(source, old_path, component, &clone_path, &occurrences)
                             .map_err(|_| bad(CMD, "copied Capture Position placement is outside the copied component tree"))?,
                     );
+                }
+            }
+        }
+        if let (FeatureKind::FrameJointPlate { joints, .. }, FeatureKind::FrameJointPlate { joints: originals, .. }) = (&mut f.kind, &old.kind) {
+            for (joint, original) in joints.iter_mut().zip(originals) {
+                if let (Some(anchor), Some(original)) =
+                    (super::sketch::face::anchor_mut(&mut joint.plane), super::sketch::face::anchor(&original.plane))
+                {
+                    if bodies.contains_key(&original.target.body) {
+                        anchor.component = *components.get(&original.component).ok_or_else(|| bad(CMD, "joint plate face outside copied graph"))?;
+                        anchor.path = cloned_path(source, &original.path, component, &clone_path, &occurrences)?;
+                    }
+                    anchor.author_path = cloned_path(source, &original.author_path, component, &clone_path, &occurrences)?;
                 }
             }
         }
@@ -1497,10 +1529,14 @@ fn build_to(
         .collect();
     if !moved_out.is_empty() {
         let name = unique("Assigned-out bodies", &mut used_features, origin.other_design);
-        let id =
-            scratch.doc_mut().add_feature_in(FeatureKind::Remove { bodies: moved_out.into_iter().map(BodyName).collect() }, Some(&name), root)?;
+        let id = scratch.doc_mut().add_feature_in(
+            FeatureKind::Remove { bodies: moved_out.into_iter().map(BodyName).collect(), body_features: Vec::new() },
+            Some(&name),
+            root,
+        )?;
         new_ids.push(id);
     }
+    let mut left_out_face_appearances = BTreeSet::new();
     for face in &source.appearances.faces {
         if let Some(new) = bodies.get(&face.body) {
             if frozen.contains(&face.body) && state.body(&face.body).is_none() {
@@ -1511,11 +1547,21 @@ fn build_to(
                 if face.strict_name {
                     return Err(bad(CMD, "cannot copy strict face paint through uncertified foreign re-export"));
                 }
+                let Some(source_body) = state.body(&face.body) else {
+                    continue;
+                };
                 if let Some(name) = &face.name {
-                    face.point = solidcraft_doc::naming::point_on_face(&state, name, face.point)
-                        .ok_or_else(|| bad(CMD, "source frozen face appearance lost its identity"))?;
+                    let Some(hit) = solidcraft_doc::naming::locate_face_on_body(&state, Some(&face.body), name, face.point)
+                        .filter(|hit| state.bodies.get(hit.body).is_some_and(|body| body.name == face.body))
+                    else {
+                        left_out_face_appearances.insert(face.body.clone());
+                        continue;
+                    };
+                    face.point = hit.point;
+                } else if solidcraft_doc::appearance::face_index_at(source_body, face.point).is_none() {
+                    left_out_face_appearances.insert(face.body.clone());
+                    continue;
                 }
-                let source_body = state.body(&face.body).ok_or_else(|| bad(CMD, "source frozen face appearance lost its body"))?;
                 face.point = solidcraft_doc::apply_point(source.model_body_offset(source_body).unwrap_or(&solidcraft_doc::IDENTITY), face.point);
                 face.name = None;
             } else if let Some(name) = &mut face.name {
@@ -1526,6 +1572,52 @@ fn build_to(
                 certificate.remap_features(&features);
             }
             scratch.doc_mut().appearances.faces.push(face);
+        }
+    }
+    // A copied component's canvases and decals come with it, on the copied faces and sketches, as its
+    // looks do: a part's decal is part of how it looks. One that cannot follow its plane into the
+    // copy is left out, and said so.
+    let mut left_out_images = Vec::new();
+    let mut used_images: BTreeSet<String> = scratch.doc.canvases.iter().map(|c| c.name.clone()).collect();
+    for image in source.canvases.iter().filter(|c| components.get(&c.component).is_some_and(|new| into != Some(*new))) {
+        let Some(&new_component) = components.get(&image.component) else { continue };
+        let copy = (|| -> Result<_> {
+            let placements = solidcraft_doc::ClonePlacements {
+                occurrences: &occurrences,
+                source_roots: &source_roots,
+                root_path: &clone_path,
+                doc: &scratch.doc,
+                same_document: !origin.other_design,
+            };
+            let mut copy = image.clone();
+            copy.component = new_component;
+            // Offsets typed in another design's units keep them.
+            if let Some((units, values)) = &other_units {
+                let mut kind = FeatureKind::Sketch { plane: copy.plane, sketch: Default::default() };
+                super::clipboard_foreign::keep_length_units(&mut kind, units, values);
+                let FeatureKind::Sketch { plane, .. } = kind else { return Err(bad(CMD, "image plane")) };
+                copy.plane = plane;
+            }
+            solidcraft_doc::remap_plane_clone(&mut copy.plane, &features, &bodies, &parameters, Some(&placements))
+                .map_err(|e| bad(CMD, e.to_string()))?;
+            if let (Some(anchor), Some(original)) = (super::sketch::face::anchor_mut(&mut copy.plane), super::sketch::face::anchor(&image.plane)) {
+                anchor.component =
+                    *components.get(&original.component).ok_or_else(|| bad(CMD, "anchored source component is outside copied graph"))?;
+                anchor.path = cloned_path(source, &original.path, component, &clone_path, &occurrences)?;
+                anchor.author_path = cloned_path(source, &original.author_path, component, &clone_path, &occurrences)?;
+            }
+            if let Some(follows) = &mut copy.anchor {
+                follows.sketch = *features.get(&follows.sketch).ok_or_else(|| bad(CMD, "followed sketch is outside the copy"))?;
+            }
+            Ok(copy)
+        })();
+        match copy {
+            Ok(mut copy) => {
+                copy.id = scratch.doc_mut().new_object_id()?;
+                copy.name = unique(&image.name, &mut used_images, origin.other_design);
+                scratch.doc_mut().canvases.push(copy);
+            }
+            Err(_) => left_out_images.push(image.name.clone()),
         }
     }
     // Typed configuration and assembly helpers preserve original targets (another design's
@@ -1566,6 +1658,15 @@ fn build_to(
     };
     let (mut notices, joint_map) =
         super::component_clone_assembly::clone_assembly_with_joint_ids(scratch.doc_mut(), source, &occurrences, &features, &bodies)?;
+    if !origin.other_design {
+        scratch.doc_mut().clone_joint_configs(&joint_map)?;
+    }
+    notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: what it is placed on could not be copied")));
+    notices.extend(
+        left_out_face_appearances
+            .into_iter()
+            .map(|body| format!("a face appearance on {body} was left out because its face is no longer on the body")),
+    );
     let cloned_feature_ids: BTreeSet<u64> = features.values().copied().collect();
     for feature in &mut scratch.doc_mut().features {
         if cloned_feature_ids.contains(&feature.id)
@@ -1645,14 +1746,18 @@ fn build_to(
                 }
             }
         }
-        let (sketch_plane, gusset_supports) = match &feature.kind {
+        let (sketch_plane, attached): (_, Vec<&solidcraft_doc::PlaneRef>) = match &feature.kind {
             FeatureKind::Sketch { plane, .. } | FeatureKind::ConstructionPlane { plane } | FeatureKind::FramePlate { plane, .. } => {
-                (Some(plane), &[][..])
+                (Some(plane), Vec::new())
             }
-            FeatureKind::FrameGusset { supports, .. } => (None, supports.as_slice()),
-            _ => (None, &[][..]),
+            FeatureKind::Revolve { to_ref: Some(solidcraft_doc::ObjectRef(solidcraft_doc::construct::GeoRef::Plane { plane })), .. } => {
+                (Some(plane), Vec::new())
+            }
+            FeatureKind::FrameGusset { supports, .. } => (None, supports.iter().map(|support| &support.plane).collect()),
+            FeatureKind::FrameJointPlate { joints, .. } => (None, joints.iter().map(|joint| &joint.plane).collect()),
+            _ => (None, Vec::new()),
         };
-        for plane in sketch_plane.into_iter().chain(gusset_supports.iter().map(|support| &support.plane)) {
+        for plane in sketch_plane.into_iter().chain(attached) {
             if let Some(anchor) = super::sketch::face::anchor(plane)
                 && !bodies.contains_key(&anchor.target.body)
             {
@@ -1727,6 +1832,11 @@ fn build_to(
                 if !features.contains_key(&id.0) {
                     notices.push(format!("{} retains external feature reference {id}", feature.name));
                 }
+            }
+        }
+        for id in feature.kind.feature_body_ids() {
+            if !features.contains_key(&id.0) {
+                notices.push(format!("{} retains external feature reference {id}", feature.name));
             }
         }
         for expression in feature.kind.expressions() {
@@ -1840,12 +1950,18 @@ fn build_to(
     // verified new geometry once, rather than weakening strict persistent-name semantics.
     let resolved = scratch.model.state();
     let mut face_updates = Vec::new();
+    let mut dropped_faces = Vec::new();
     for (index, face) in scratch.doc.appearances.faces.iter().enumerate() {
-        if bodies.iter().any(|(old, new)| frozen.contains(old) && *new == face.body) {
+        if let Some((old, _)) = bodies.iter().find(|&(old, new)| frozen.contains(old) && *new == face.body) {
             let body = resolved.body(&face.body).ok_or_else(|| bad(CMD, "missing frozen face body"))?;
-            let face_index =
-                solidcraft_doc::appearance::face_index_at(body, face.point).ok_or_else(|| bad(CMD, "cannot reproduce frozen face appearance"))?;
-            let name = solidcraft_doc::naming::face_names(body).get(face_index).cloned().ok_or_else(|| bad(CMD, "missing frozen face identity"))?;
+            let Some(face_index) = solidcraft_doc::appearance::face_index_at(body, face.point) else {
+                dropped_faces.push((index, old.clone()));
+                continue;
+            };
+            let Some(name) = solidcraft_doc::naming::face_names(body).get(face_index).cloned() else {
+                dropped_faces.push((index, old.clone()));
+                continue;
+            };
             face_updates.push((index, name));
         }
     }
@@ -1853,6 +1969,16 @@ fn build_to(
         if let Some(face) = scratch.doc_mut().appearances.faces.get_mut(index) {
             face.name = Some(name);
         }
+    }
+    if !dropped_faces.is_empty() {
+        for (index, old) in dropped_faces.into_iter().rev() {
+            if index < scratch.doc.appearances.faces.len() {
+                scratch.doc_mut().appearances.faces.remove(index);
+            }
+            notices.push(format!("a face appearance on {old} was left out because its face is no longer on the body"));
+        }
+        notices.sort();
+        notices.dedup();
     }
     for id in &new_ids {
         if let Some(error) = scratch.model.result(*id).and_then(|r| r.error.as_ref()) {
@@ -2070,7 +2196,7 @@ fn seed_cloned_capture_bases(
 
 /// A copied body transfer moves its bodies between the copies of its components; one from
 /// outside the copy is where the copy starts (it stays in place, in its destination).
-fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>) -> Result<()> {
+fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>, occurrences: &BTreeMap<u64, u64>) -> Result<()> {
     if let FeatureKind::BodyTransfer { from, to, transform, .. } = kind {
         *to = *components.get(to).ok_or_else(|| bad(CMD, "transfer destination is outside the copied graph"))?;
         if let Some(mapped) = components.get(from) {
@@ -2080,12 +2206,16 @@ fn transfer_into_copy(kind: &mut FeatureKind, components: &BTreeMap<u64, u64>) -
             *transform = solidcraft_doc::IDENTITY;
         }
     }
-    if let FeatureKind::Pattern { components: patterned, occurrences, .. } = kind {
+    if let FeatureKind::Pattern { components: patterned, occurrences: copies, seeds, .. } = kind {
         for id in patterned.iter_mut() {
             *id = *components.get(id).ok_or_else(|| bad(CMD, "patterned component is outside the copied graph"))?;
         }
-        // Occurrence ids are of the source design; the copy's reconcile makes its own.
-        occurrences.clear();
+        // Occurrence ids are of the source design; the copy's reconcile makes its own copies, from
+        // the copies of the placements it copied from.
+        copies.clear();
+        for seed in seeds.iter_mut() {
+            *seed = *occurrences.get(seed).ok_or_else(|| bad(CMD, "a patterned placement is outside the copied graph"))?;
+        }
     }
     Ok(())
 }
@@ -2117,16 +2247,22 @@ fn copy_user_parameters(
 ) -> Result<()> {
     let user: BTreeMap<&str, &solidcraft_doc::Param> = source.params.iter().filter(|p| !p.model).map(|p| (p.name.as_str(), p)).collect();
     let mut pending: Vec<String> = feats.iter().flat_map(|f| f.kind.expressions()).map(str::to_string).collect();
-    // The expressions placing 3D sketch points (#10608), which `remap_clone` renames with the rest.
-    pending.extend(
-        feats
-            .iter()
-            .filter_map(|f| match &f.kind {
-                FeatureKind::Sketch { sketch, .. } => Some(sketch.wire_point_exprs().into_iter().map(|(_, e)| e.clone()).collect::<Vec<_>>()),
-                _ => None,
-            })
-            .flatten(),
-    );
+    // The expressions a sketch keeps outside its dimensions: those placing its points (#33452), in
+    // 3D too (#10608), and its texts' and equation curves', which `remap_clone` renames with the
+    // rest. An equation curve's own variable hides a parameter of its name, so it names none.
+    for sketch in feats.iter().filter_map(|f| match &f.kind {
+        FeatureKind::Sketch { sketch, .. } => Some(sketch),
+        _ => None,
+    }) {
+        let formulas: Vec<&String> = sketch.equations.iter().flat_map(|eq| eq.list().into_iter().map(|(_, e)| e)).collect();
+        let others = sketch.text_exprs().into_iter().map(|(_, e)| e).filter(|e| !formulas.iter().any(|f| std::ptr::eq(*f, *e)));
+        pending.extend(others.cloned());
+        for eq in &sketch.equations {
+            let variable = eq.variable();
+            // A name alone is an expression that refers to it.
+            pending.extend(eq.list().into_iter().flat_map(|(_, e)| solidcraft_doc::expr::references(e)).filter(|name| name != variable));
+        }
+    }
     pending.extend(parameters.keys().filter_map(|old| source.params.iter().find(|p| p.model && p.name == *old)).map(|p| p.expr.clone()));
     // The parameters read by the sheet metal rules that come along.
     for pick in feats.iter().filter_map(|f| sheet_rule_pick(&f.kind)) {
@@ -2153,18 +2289,10 @@ fn copy_user_parameters(
     if scratch.doc.params.len() + copied.len() > solidcraft_doc::MAX_PARAMS {
         return Err(bad(CMD, "too many copied parameters"));
     }
-    let mut taken: BTreeSet<String> = scratch.doc.params.iter().map(|p| p.name.clone()).collect();
+    let mut taken = super::clipboard_foreign::copy_parameter_names(&scratch.doc);
+    taken.extend(parameters.values().cloned());
     for p in &copied {
-        let mut name = p.name.clone();
-        let mut n = 2;
-        while taken.contains(&name) || Document::param_name_problem(&name).is_some() {
-            name = format!("{}_{n}", p.name);
-            n += 1;
-            if n > 10_000 {
-                return Err(bad(CMD, format!("no free name for parameter {}", p.name)));
-            }
-        }
-        taken.insert(name.clone());
+        let name = super::clipboard_foreign::free_parameter_name(&p.name, &mut taken)?;
         parameters.insert(p.name.clone(), name);
     }
     for p in copied {

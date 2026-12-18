@@ -513,6 +513,8 @@ struct RenderCtx<'a> {
 
 impl RenderCtx<'_> {
     fn capture_scene(&self, scene: &mut solidcraft_viewport::Scene, cam: &Camera) -> Result<capture::Picture> {
+        // Frames of a video are not supersampled, as capture sequences are not: hundreds of them.
+        scene.supersample = Some(1);
         if self.transparent {
             capture::rgba_transparent_with(self.renderer, scene, cam, self.width, self.height).map_err(|e| bad(self.cmd, e))
         } else {
