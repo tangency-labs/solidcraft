@@ -427,6 +427,18 @@ pub struct EdgeFaceCoincidence<O> {
 }
 
 /// The tolerance of a vertex, edge or face handle (`GetTolerance`).
+/// What [`TopologyIntersector::mate_stands_beside`] finds of an edge pair (#16937, #33918).
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Beside<O> {
+    /// Neither edge's mate stands beside the other edge: the pair is related.
+    No,
+    /// A mate stands beside the edge left unrelated within its own tolerance.
+    AtOwnTolerance,
+    /// A mate stands beside the edge (first) left unrelated only at the larger tolerance
+    /// it shares with its partner (second), which it takes as `Relate` would have given it.
+    AtShared(O, f64),
+}
+
 fn tol_of<O: Copy>(brep: &impl IntersectorBrep<O>, topo: O) -> Result<f64> {
     brep.topology_tolerance(topo)
         .ok_or(invalid(OP, "topology handle is unknown"))
@@ -2312,11 +2324,13 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             // Not upstream (#33918): the edge left unrelated takes its partner's tolerance
             // when it is beside the mate only within that tolerance, as `Relate` would have
             // given it (see `mate_stands_beside`).
-            if let Some(lift) = self.mate_stands_beside(k, &*brep, e1, e2)? {
-                if let Some((edge, tolerance)) = lift {
+            match self.mate_stands_beside(k, &*brep, e1, e2)? {
+                Beside::No => {}
+                Beside::AtOwnTolerance => continue,
+                Beside::AtShared(edge, tolerance) => {
                     ignore_soft(brep.set_topology_tolerance(k, edge, tolerance, true, true))?;
+                    continue;
                 }
-                continue;
             }
             // Leave the pair unrelated only when the ends are not
             // vertex mates, lie farther apart than the intersection tolerance, and neither
@@ -2397,8 +2411,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
     /// Not upstream (#16937): whether the edge `e1` of the B-rep and the edge `e2` of the
     /// other B-rep are each already related to an edge of their own operand that stands at
     /// the same place ([`TopologyIntersector::edges_coincide`]): `e2`'s mate beside `e1`, or
-    /// `e1`'s mate beside `e2`. Vertices and other kinds never are. `None` when not beside;
-    /// otherwise the edge left unrelated with the tolerance it must take, if any.
+    /// `e1`'s mate beside `e2`. Vertices and other kinds never are.
     ///
     /// Not upstream (#33918): the edge left unrelated (`e1` beside `e2`'s mate, or `e2`
     /// beside `e1`'s mate) is weighed at the larger of its own tolerance and its partner's.
@@ -2417,28 +2430,27 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
     /// # Errors
     ///
     /// Those of [`TopologyIntersector::edges_coincide`] and of the tolerance reads.
-    #[allow(clippy::type_complexity)]
     fn mate_stands_beside(
         &self,
         k: &Kernel,
         brep: &impl IntersectorBrep<O>,
         e1: O,
         e2: O,
-    ) -> Result<Option<Option<(O, f64)>>> {
+    ) -> Result<Beside<O>> {
         if e1.class_kind() != ClassObjectKind::Edge || e2.class_kind() != ClassObjectKind::Edge {
-            return Ok(None);
+            return Ok(Beside::No);
         }
-        let beside = |mate: O, edge: O, partner: O| -> Result<Option<Option<(O, f64)>>> {
+        let beside = |mate: O, edge: O, partner: O| -> Result<Beside<O>> {
             let own = tol_of(brep, edge)?;
             if Self::edges_coincide(k, brep, mate, edge, own)? {
-                return Ok(Some(None));
+                return Ok(Beside::AtOwnTolerance);
             }
             let shared = own.max(tol_of(brep, partner)?);
             // written so that a NaN tolerance refuses
             if shared > own && Self::edges_coincide(k, brep, mate, edge, shared)? {
-                return Ok(Some(Some((edge, shared))));
+                return Ok(Beside::AtShared(edge, shared));
             }
-            Ok(None)
+            Ok(Beside::No)
         };
         if let Some(mate) = self.brep_mate(Some(e2)).filter(|&m| m != e1) {
             return beside(mate, e1, e2);
@@ -2446,7 +2458,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         if let Some(mate) = self.other_mate(Some(e1)).filter(|&m| m != e2) {
             return beside(mate, e2, e1);
         }
-        Ok(None)
+        Ok(Beside::No)
     }
 
     /// Not upstream (#16937): whether two distinct edges `a` and `b` of one operand stand
