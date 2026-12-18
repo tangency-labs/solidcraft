@@ -1959,11 +1959,13 @@ impl ScrewFrame {
         (span >= 0.0 && span < tau).then_some((angle + span) / tau)
     }
 
-    /// The distance an outline curve's fit may stray from its exact shadow: 1e-8 of the farthest
-    /// of `points` from the frame's origin, and at least 1e-8.
+    /// The distance an outline curve's fit may stray from its exact shadow: 2e-7 of the farthest
+    /// of `points` from the frame's origin, and at least 2e-7. A cut's volume moves by about this
+    /// times its walls' area, a few parts in ten million of it; a tighter fit only adds spans to
+    /// every wall the screw sweeps.
     #[must_use]
     pub fn shadow_tolerance(&self, points: &[V]) -> f64 {
-        1e-8 * points
+        2e-7 * points
             .iter()
             .map(|p| norm(sub(*p, self.origin)))
             .fold(1.0, f64::max)
