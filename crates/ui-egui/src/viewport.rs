@@ -6699,10 +6699,15 @@ fn pick_with_sketch_points(app: &SolveApp, proj: &Proj, pos: Pos2, other_sketch_
     picks_with_feedback(app, proj, pos, other_sketch_points, None).unwrap_or_default()
 }
 
+/// Whether `pos` is on the Render workspace's gray canvas, outside the rendered image. Gray canvas
+/// can navigate but cannot supply an invisible surface for selection, cursor orbit or surface zoom
+/// beyond the rendered image's captured camera frame.
+pub(crate) fn off_render_image(app: &SolveApp, proj: &Proj, pos: Pos2) -> bool {
+    crate::render_workspace::active(app) && !app.preferences.render_legacy_image_defaults && !proj.rect.contains(pos)
+}
+
 fn picks_with_feedback(app: &SolveApp, proj: &Proj, pos: Pos2, other_sketch_points: bool, feedback: Option<&egui::Context>) -> Option<Vec<Hit>> {
-    // Gray canvas can navigate but cannot supply an invisible surface for selection,
-    // cursor orbit or surface zoom beyond the rendered image's captured camera frame.
-    if crate::render_workspace::active(app) && !app.preferences.render_legacy_image_defaults && !proj.rect.contains(pos) {
+    if off_render_image(app, proj, pos) {
         return Some(Vec::new());
     }
     let mut hits = scoped_hits(app, proj, pos, PickOptions { other_sketch_points, include_midpoints: true, feedback, ..PickOptions::default() })?;

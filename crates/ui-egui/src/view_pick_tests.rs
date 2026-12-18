@@ -342,6 +342,12 @@ fn the_point_to_orbit_around_on_a_section_cap_is_the_point_under_the_pointer() {
     h.call("engine.execute", json!({"command": "inspect.section", "params": {"clear": true}}));
     let top = pivot_under(&h.app, &proj, proj.to_screen(on_cut).unwrap());
     assert!(at(top, [1.5, 5.0, 10.0]), "{top:?}");
+    // With another component active the box is drawn faded: its cut face answers all the same.
+    h.call("engine.execute", json!({"command": "inspect.section", "params": {"plane": {"origin": [0, 0, 8], "normal": [0, 0, 1]}}}));
+    h.call("engine.execute", json!({"command": "component.create", "params": {"name": "Other", "grounded": false}}));
+    h.settle();
+    let faded = pivot_under(&h.app, &proj, proj.to_screen(on_cut).unwrap());
+    assert!(at(faded, [1.5, 5.0, 8.0]), "{faded:?}");
 }
 
 /// A closed profile lying on the section's own plane (#20638) stays pickable for a feature, and is

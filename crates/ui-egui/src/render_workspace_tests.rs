@@ -12353,6 +12353,11 @@ fn gray_canvas_empty_space_orbit_ignores_cropped_geometry_and_its_hidden_surface
         assert!(Arc::ptr_eq(&document, &h.app.session.doc));
         assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
         assert!(h.app.render_workspace.view.job.is_none());
+        // A section's cut face is no surface of the gray canvas either.
+        h.app.run("inspect.section", json!({"plane": {"origin": [0, 0, 5], "normal": [0, 0, 1]}})).unwrap();
+        h.frames(2);
+        let proj = crate::viewport::projection(&h.app, outer);
+        assert_eq!(crate::prefs::model_point_under(&h.app, &proj, from), None, "{preset}: no cut face beyond the image");
     }
 }
 
