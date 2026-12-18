@@ -143,6 +143,8 @@ struct Presentation {
     stops: Arc<Vec<Stop>>,
     primary: SpanMap,
     step: f64,
+    #[cfg(test)]
+    spans: Vec<(Slot, SpanMap)>,
 }
 
 fn stem(p: Pos2, a: Pos2, b: Pos2) -> bool {
@@ -229,11 +231,16 @@ impl Presentation {
         index.add(instance, &node).ok()?;
         let key = |slot: Slot| Some(Key { instance: instance.clone(), canvas: node.id.clone(), operation: slot.operation().ok()? });
         let mut keys = Vec::new();
+        #[cfg(test)]
+        let mut maps = Vec::new();
         for (slot, offset, factor) in spans {
             let key = key(slot)?;
             let stops = Arc::clone(&stops);
+            let map = SpanMap::new(factor, offset)?;
+            #[cfg(test)]
+            maps.push((slot, map));
             if index
-                .span(&key, SpanMap::new(factor, offset)?, stem, move |end| {
+                .span(&key, map, stem, move |end| {
                     if !matches!(slot, Slot::Distance | Slot::ToOffset) {
                         return None;
                     }
@@ -250,7 +257,16 @@ impl Presentation {
                 keys.push((slot, key));
             }
         }
-        Some(Self { index, node, keys, stops, primary, step })
+        Some(Self {
+            index,
+            node,
+            keys,
+            stops,
+            primary,
+            step,
+            #[cfg(test)]
+            spans: maps,
+        })
     }
 
     fn slot(&self, key: &Key) -> Option<Slot> {
@@ -605,6 +621,11 @@ pub(crate) fn replay_canvas(app: &mut SolveApp, slot: Slot) -> (Node, SpanMap) {
     let instance = session::instance(app).unwrap();
     let proj = crate::viewport::projection(app, app.viewport.rect.unwrap());
     let display = Presentation::new(app, egui::Id::unique("extrude_replay"), proj, &instance, false).unwrap();
-    let map = if matches!(slot, Slot::Distance | Slot::ToOffset) { display.primary } else { SpanMap::new(1., 0.).unwrap() };
+    // Use the same endpoint grid as the presenter even for a secondary
+    // extent. Turns have no span grid and never consume the map.
+    let map = match slot {
+        Slot::Taper | Slot::Taper2 => SpanMap::new(1., 0.).unwrap(),
+        _ => display.spans.iter().find(|(s, _)| *s == slot).unwrap().1,
+    };
     (display.node, map)
 }

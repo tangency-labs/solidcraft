@@ -4129,6 +4129,9 @@ fn simulated_pilot_extrude_replays_extent_and_taper_modes() {
         (json!({"distance":"12 mm","distance2":"4 mm"}), Slot::Distance2, Span(8.)),
         (json!({"to":[0,0,10],"to_offset":"3 mm"}), Slot::ToOffset, Span(5.)),
         (json!({"distance":"12 mm","distance2":"4 mm","to2":[5,5,-20],"to_offset2":"2 mm"}), Slot::ToOffset2, Span(4.)),
+        // An endpoint at 24.5 sits on the half-mm grid. Snapping the
+        // offset itself instead would silently move it by a quarter mm.
+        (json!({"distance":"12 mm","distance2":"4 mm","to2":[5,5,-20.25],"to_offset2":"2 mm"}), Slot::ToOffset2, Span(4.25)),
         (json!({"distance":"12 mm","start_offset":"1 mm"}), Slot::StartOffset, Span(3.)),
         (json!({"distance":"12 mm","distance2":"4 mm","taper":"1 deg"}), Slot::Taper, Turn(3_f64.to_radians())),
         (json!({"distance":"12 mm","distance2":"4 mm","taper":"1 deg","taper2":"2 deg"}), Slot::Taper2, Turn(3_f64.to_radians())),

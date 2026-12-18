@@ -4969,6 +4969,53 @@ mod exact_move_pairs {
     }
 
     #[test]
+    fn exact_move_pair_revision_or_replacement_pick_retracts_live_values() {
+        for replace_pick in [false, true] {
+            let mut h = translated_box();
+            let app = &mut h.app;
+            let Kind::Move { y, .. } = &mut app.dialog.as_mut().unwrap().kind else { panic!() };
+            *y = "9 mm / 3".into();
+            let mut expected = offsets(app);
+            let [u, v, accept, _] = actions(app, Handle::Plane(2), [18., 4.]);
+            pair::handle(app, OWNER, u).unwrap();
+            pair::handle(app, OWNER, v).unwrap();
+            assert_ne!(offsets(app), expected);
+            if replace_pick {
+                let d = app.dialog.as_mut().unwrap();
+                d.inputs[0].items.clear();
+                let Kind::Move { x, .. } = &mut d.kind else { panic!() };
+                *x = "12 mm + 2 mm".into();
+                expected[0].clone_from(x);
+            } else {
+                app.session.execute("parameters.add", &json!({"name":"gap","expression":"2 mm"})).unwrap();
+            }
+            assert!(!move_session::can_apply(app, app.dialog.as_ref().unwrap()));
+            assert!(matches!(pair::handle(app, OWNER, accept), Err(Rejection::Stale(_))));
+            assert_eq!(offsets(app), expected);
+            assert!(pair::current(app).is_none());
+            assert!(move_session::can_apply(app, app.dialog.as_ref().unwrap()));
+            assert_eq!(app.dialog.as_ref().unwrap().inputs[0].items.is_empty(), replace_pick);
+        }
+    }
+
+    #[test]
+    fn exact_move_pair_preserves_precision_on_plane_and_view_disc() {
+        for handle in [Handle::Plane(2), Handle::Ball] {
+            let mut h = translated_box();
+            let app = &mut h.app;
+            let Kind::Move { x, .. } = &mut app.dialog.as_mut().unwrap().kind else { panic!() };
+            *x = "4 mm + 6 mm".into();
+            let exact = 14.23400000004;
+            let [_, v, accept, _] = actions(app, handle, [0., exact]);
+            pair::handle(app, OWNER, v).unwrap();
+            pair::handle(app, OWNER, accept).unwrap();
+            let [x, y, _] = offsets(app);
+            assert_eq!(x, "4 mm + 6 mm");
+            assert_eq!(len(app, &y).unwrap(), exact);
+        }
+    }
+
+    #[test]
     fn exact_move_pair_tab_switch_retires_the_attempt_and_parks_original_text() {
         let mut h = translated_box();
         let app = &mut h.app;

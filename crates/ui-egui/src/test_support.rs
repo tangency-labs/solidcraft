@@ -327,8 +327,21 @@ pub(crate) mod replay {
     impl Session {
         fn script(&self, source: InputSource, version: Option<u16>, operation: &NodeId, end: Candidate, cancel: bool) -> (Vec<Intent>, Intent) {
             let NodeKind::Canvas { data, fallback, .. } = &self.canvas.kind else { panic!("missing canvas") };
-            let NodeKind::Group { children, .. } = &fallback.kind else { panic!("missing exact fields") };
             let set = ManipulationSet::decode_canvas(&self.canvas.id, data, fallback).unwrap();
+            // The module knows the operation, but the host must address
+            // values using the version-projected description it receives.
+            let snapshot = self.canvas.for_manipulation_version(version);
+            assert_eq!(snapshot.id, self.canvas.id);
+            let fields = match (&snapshot.kind, version) {
+                (NodeKind::Canvas { fallback, .. }, Some(VERSION)) => fallback.as_ref(),
+                (NodeKind::Group { children, .. }, None) => {
+                    let [fields] = children.as_slice() else { panic!("missing projected fallback") };
+                    assert_eq!(fields.id, fallback.id);
+                    fields
+                }
+                _ => panic!("unexpected negotiated description"),
+            };
+            let NodeKind::Group { children, .. } = &fields.kind else { panic!("missing exact fields") };
             let op = set.operations.iter().find(|op| &op.id == operation).unwrap();
             let (field, value, to) = match (&op.motion, end) {
                 (Motion::Span { length, .. }, Candidate::Span(n)) => (length, ValueData::Length(n), n),
@@ -338,6 +351,9 @@ pub(crate) mod replay {
             let child = children.iter().find(|c| &c.id == field).unwrap();
             let NodeKind::Value(v) = &child.kind else { panic!("missing exact value") };
             let revision = v.revision;
+            let NodeKind::Group { children: original, .. } = &fallback.kind else { panic!("missing module fallback") };
+            let driver = original.iter().find(|node| node.id == child.id).unwrap();
+            assert!(matches!(&driver.kind, NodeKind::Value(value) if value.revision == revision));
             let exact = ExactRoutes { canvas: &self.canvas, pairs: &[], set_at: true, attempt_revision: revision };
             let profile = caps(source);
             let missing = report(&set, &profile, version, ExactRoutes { set_at: false, ..exact }, |_| true);
@@ -354,7 +370,7 @@ pub(crate) mod replay {
                 Route::Unsupported(reason) => panic!("unsupported simulated route: {reason:?}"),
                 Route::ExactOnly(_) => {
                     let entry = |phase| Intent {
-                        node: field.clone(),
+                        node: child.id.clone(),
                         instance: self.instance.clone(),
                         phase,
                         act: Act::SetAt { revision, value: value.clone() },

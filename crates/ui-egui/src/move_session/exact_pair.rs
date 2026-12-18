@@ -105,14 +105,14 @@ pub(super) fn prepare(app: &mut SolveApp) {
 /// Drop the owner before parking a dialog or replacing its view.
 pub(crate) fn leave(app: &mut SolveApp) {
     let Some(s) = app.move_session.pair.take() else { return };
-    // A newer panel write invalidates this attempt. Roll back only
-    // coordinates we still own in that same draft, never a new target.
+    // Changed picks or a document revision retire the attempt but leave
+    // its live values in the same form. Restore only coordinates still
+    // owned by that attempt, keeping newer panel text and picks.
     if s.edit.is_editing()
-        && s.document == (app.session.uid, app.session.revision)
+        && s.document.0 == app.session.uid
         && let Some(d) = app.dialog.as_mut()
         && d.opened == s.description.instance.instance
         && mode(d) == s.mode
-        && d.inputs.iter().map(|i| &i.items).eq(s.picks.iter())
         && let Kind::Move { x, y, z, .. } = &mut d.kind
     {
         for ((target, last), original) in [x, y, z].into_iter().zip(s.edit.draft()).zip(&s.original) {
@@ -213,7 +213,7 @@ pub fn handle(app: &mut SolveApp, host: HostInstance, intent: Intent) -> Result<
             if let Some(axis) = s.plane {
                 let (u, v) = Triad::plane_axes(axis);
                 let slot = if index == 0 { u } else { v };
-                updated[slot] = crate::length_input::model(&app.session.doc, *n);
+                updated[slot] = dialogs_move::exact_length(app, *n);
             }
         }
         if s.plane.is_none() {
