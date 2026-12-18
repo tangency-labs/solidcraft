@@ -83,16 +83,41 @@ impl Traceable<'_> {
     }
 
     /// The point on `g = 0` between `a` and `b`, where `g` changes sign between them.
+    /// By the Illinois rule (false position, the stale end's value halved), which keeps the
+    /// sign change bracketed as bisection does and closes on it in a handful of steps; the
+    /// bracket's middle once it is as narrow as rounding allows.
     fn bisect(&self, a: [f64; 2], b: [f64; 2], ga: f64) -> Option<[f64; 2]> {
-        let (mut lo, mut hi) = (0.0f64, 1.0f64);
         let at = |t: f64| [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t];
+        let (mut lo, mut hi) = (0.0f64, 1.0f64);
+        let (mut glo, mut ghi) = (ga, self.g(b)?);
+        if (glo > 0.0) == (ghi > 0.0) {
+            return None;
+        }
+        let mut side = 0i8;
         for _ in 0..BISECTIONS {
-            let m = 0.5 * (lo + hi);
+            if hi - lo <= 4.0 * f64::EPSILON {
+                break;
+            }
+            let mut m = lo - glo * (hi - lo) / (ghi - glo);
+            if !(m > lo && m < hi) {
+                m = 0.5 * (lo + hi);
+            }
             let gm = self.g(at(m))?;
-            if (gm > 0.0) == (ga > 0.0) {
-                lo = m;
+            if gm == 0.0 {
+                return Some(at(m));
+            }
+            if (gm > 0.0) == (glo > 0.0) {
+                (lo, glo) = (m, gm);
+                if side == -1 {
+                    ghi *= 0.5;
+                }
+                side = -1;
             } else {
-                hi = m;
+                (hi, ghi) = (m, gm);
+                if side == 1 {
+                    glo *= 0.5;
+                }
+                side = 1;
             }
         }
         Some(at(0.5 * (lo + hi)))
@@ -382,7 +407,9 @@ fn spline_at(knots: &[f64], points: &[V], t: f64) -> Option<V> {
 type Fit = (Vec<f64>, Vec<V>, f64);
 
 /// Refinement rounds of one fit before its chain is split at its sharpest turn.
-const ROUNDS: usize = 24;
+const ROUNDS: usize = 64;
+/// How many spans either side of an added point a round measures again.
+const NEAR: usize = 4;
 /// The most times a chain is halved at its sharpest turns.
 const SPLITS: usize = 8;
 
@@ -544,15 +571,27 @@ fn thinned(t: &Traceable<'_>, chain: Vec<[f64; 2]>) -> Option<Vec<[f64; 2]>> {
 /// through is measured, not assumed. The knots, control points and the largest distance found.
 fn fitted(t: &Traceable<'_>, chain: Vec<[f64; 2]>, tolerance: f64) -> Option<Fit> {
     let mut uv = chain;
+    // the spans to measure this round: all of them in a full round; after points are added,
+    // only those near them (the fit moves little farther off), until a round adds none, when
+    // a full round must pass before the fit is taken
+    let mut dirty: Option<Vec<bool>> = None;
     for _ in 0..ROUNDS {
         let pts: Vec<V> = uv.iter().map(|q| t.point(*q)).collect::<Option<_>>()?;
         let (knots, ctrl) = fit(&pts)?;
         let params = parameters(&pts)?;
         let mut refined = Vec::with_capacity(2 * uv.len());
+        let mut added: Vec<usize> = Vec::new();
         let mut worst = 0.0f64;
+        let full = dirty.is_none();
         for (k, pair) in uv.windows(2).enumerate() {
             let [a, b] = [*pair.first()?, *pair.get(1)?];
             refined.push(a);
+            if dirty
+                .as_ref()
+                .is_some_and(|d| !d.get(k).copied().unwrap_or(true))
+            {
+                continue;
+            }
             let span = [*params.get(k)?, *params.get(k + 1)?];
             // the middle, then the quarters either side of it: every span is measured, and one
             // whose characteristic cannot be found near it is not fitted
@@ -578,16 +617,31 @@ fn fitted(t: &Traceable<'_>, chain: Vec<[f64; 2]>, tolerance: f64) -> Option<Fit
                 far |= e > tolerance;
             }
             if far {
+                added.push(refined.len());
                 refined.push(m);
             }
         }
         refined.push(*uv.last()?);
-        if refined.len() == uv.len() {
-            return Some((knots, ctrl, worst));
+        if added.is_empty() {
+            if full {
+                return Some((knots, ctrl, worst));
+            }
+            dirty = None;
+            continue;
         }
         if refined.len() > MOST_POINTS {
             return None;
         }
+        // the spans within NEAR of an added point are measured next round
+        let mut next = vec![false; refined.len().saturating_sub(1)];
+        for &i in &added {
+            for k in i.saturating_sub(NEAR)..(i + NEAR).min(next.len()) {
+                if let Some(d) = next.get_mut(k) {
+                    *d = true;
+                }
+            }
+        }
+        dirty = Some(next);
         uv = refined;
     }
     None
