@@ -388,7 +388,8 @@ pub(crate) fn show<R: Default>(
         // A bare Enter applies, as in the docked card; one typed into a field is the field's.
         keys.enter |= enter.is_some() && focused.is_none();
         keys.enter_shift |= enter == Some(true);
-        keys.escape |= escape;
+        // An Escape a popup or menu of the window takes closes that alone, as in the docked card.
+        keys.escape |= escape && !popup;
         keys.step = keys.step.or(step);
         keys.focused = focused;
         let clicked = ctx.input(|i| i.pointer.any_pressed());
