@@ -537,6 +537,7 @@ fn copy_curve(curve: &BSplineCurve) -> BSplineCurve {
 /// | 1 | offsets, a distance and an angle | the distance, the angle, the wedge |
 /// | 2 | offsets, a chord | the chord, 0, the wedge |
 /// | 3 | offsets, an equal setback in the local wedge at every station | `d`, 0, the wedge |
+/// | 7 | offsets, two setbacks in the local wedge at every station (T-7073) | `d_1`, `d_2`, the wedge |
 /// | 4 | setbacks held at every station, two distances | `d_1`, `d_2`, 0 |
 /// | 5 | setbacks, a distance and an angle: reserved, refused (not defined yet) | |
 /// | 6 | setbacks, a chord | the chord, 0, 0 |
@@ -556,7 +557,9 @@ fn copy_curve(curve: &BSplineCurve) -> BSplineCurve {
 pub fn chamfer_record_of_db(code: i64, sizes: [f64; 3]) -> Result<ChamferRecord> {
     let [a, b, wedge] = sizes;
     let (size, kind) = match code {
-        0 => (
+        // 7: two setbacks that differ, held at every station (T-7073); its record is a chamfer
+        // of offsets `[d_1, d_2]`, as code 3's
+        0 | 7 => (
             ChamferSizeRecord::Distances([a, b]),
             ChamferKindRecord::Offsets,
         ),
@@ -625,7 +628,7 @@ pub fn chamfer_record_to_db(c: &ChamferRecord) -> (i64, [f64; 3]) {
 /// local wedge at every station.
 fn chamfer_of_db(kind: i64, sizes: [f64; 3]) -> Result<ChamferDefinition> {
     let c = convert::chamfer_of(&chamfer_record_of_db(kind, sizes)?)?;
-    if kind == 3 {
+    if kind == 3 || kind == 7 {
         c.at_every_station()
     } else {
         Ok(c)
@@ -637,6 +640,9 @@ fn chamfer_of_db(kind: i64, sizes: [f64; 3]) -> Result<ChamferDefinition> {
 pub fn chamfer_to_db(c: &ChamferDefinition) -> (i64, [f64; 3]) {
     if let Some(d) = c.constant_setback() {
         return (3, [d, 0.0, c.wedge]);
+    }
+    if let Some([a, b]) = c.station_setbacks() {
+        return (7, [a, b, c.wedge]);
     }
     match c.size {
         ChamferSize::Distances([a, b]) => (0, [a, b, c.wedge]),
@@ -2900,12 +2906,29 @@ mod tests {
             assert_eq!(chamfer_of_db(kind, sizes).unwrap(), c);
         }
         assert_eq!(local.scaled(3.0).constant_setback(), Some(3.0 * 0.2));
-        assert!(
-            ChamferDefinition::new(ChamferSize::Distances([0.2, 0.3]), wedge)
+        // two setbacks that differ are held at every station too (T-7073): code 7, kept
+        let two = ChamferDefinition::new(ChamferSize::Distances([0.2, 0.3]), wedge)
+            .unwrap()
+            .at_every_station()
+            .unwrap();
+        assert_eq!(two.constant_setback(), None);
+        assert_eq!(two.station_setbacks(), Some([0.2, 0.3]));
+        let (kind, sizes) = chamfer_to_db(&two);
+        assert_eq!((kind, sizes), (7, [0.2, 0.3, wedge]));
+        assert_eq!(chamfer_of_db(kind, sizes).unwrap(), two);
+        // a chord or a distance and an angle is not held station by station
+        for size in [
+            ChamferSize::Chord(0.2),
+            ChamferSize::DistanceAngle {
+                distance: 0.2,
+                angle: 0.25 * crate::math::PI,
+            },
+        ] {
+            assert!(ChamferDefinition::new(size, wedge)
                 .unwrap()
                 .at_every_station()
-                .is_err()
-        );
+                .is_err());
+        }
     }
 
     #[test]
@@ -2917,8 +2940,16 @@ mod tests {
             .at_every_station()
             .unwrap();
         let blend = chord(&k, 0, local.offsets().unwrap(), Some(local)).unwrap();
+        // two setbacks that differ are a station-by-station chamfer too (T-7073): changed to
+        // them, it is still one, and taken with their offsets (refused with the old ones)
+        let mut two = *blend.chamfer().unwrap();
+        two.size = ChamferSize::Distances([0.2, 0.3]);
+        assert!(chord(&k, 0, two.offsets().unwrap(), Some(two)).is_ok());
+        assert!(matches!(
+            chord(&k, 0, local.offsets().unwrap(), Some(two)),
+            Err(SolidError::InvalidInput { .. })
+        ));
         for size in [
-            ChamferSize::Distances([0.2, 0.3]),
             ChamferSize::Chord(0.2),
             ChamferSize::DistanceAngle {
                 distance: 0.2,
