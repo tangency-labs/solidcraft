@@ -1261,6 +1261,50 @@ fn a_click_on_a_lost_projections_ring_selects_it_for_delete() {
     assert!(super::lost_sources(&h.app).is_empty());
 }
 
+/// A lost projected vertex has a point and no curve. Its red ring took a click only for a
+/// projection with a curve (`LostSource::curve`), so a click on a lost vertex's ring went
+/// through to whatever lay under it and the error's advice to delete it could not be followed
+/// (#34707). The ring now picks the vertex's point, and Delete removes it, so the sketch builds.
+#[test]
+fn a_click_on_a_lost_vertexs_ring_selects_its_point_for_delete() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.home.open = false;
+    // A tall box beside the one projected from keeps the ring's height in the fitted view.
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":50,"corner":[-60,0,0],"body_name":"Keep"})).unwrap();
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":40,"body_name":"Old","name":"OldBox"})).unwrap();
+    let outline = h.app.run("sketch.create", json!({"plane":"XY","name":"Outline"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.project", json!({"refs":[{"vertex":[40,30,40],"body":"Old"}]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center":[-30,40],"radius":3})).unwrap();
+    h.app.finish_sketch();
+    h.app.run("timeline.delete", json!({"features":["OldBox"]})).unwrap();
+    h.frames(3);
+    let error = h.app.session.model.result(outline).and_then(|r| r.error.clone()).unwrap_or_default();
+    assert!(error.contains("projected vertex"), "premise: the vertex is lost: {error}");
+    let linked = |h: &crate::scenario::Harness| -> Vec<String> {
+        let sk = h.app.session.doc.sketch(outline).unwrap();
+        let vertex = |l: &str| sk.link(l).is_some_and(|l| matches!(l.source, solidcraft_engine::sketch::LinkSource::Vertex { .. }));
+        sk.points.iter().filter(|p| p.link.as_deref().is_some_and(vertex)).map(|p| p.id.clone()).collect()
+    };
+    let [point] = &linked(&h)[..] else { panic!("one projected point: {:?}", linked(&h)) };
+    let point = point.clone();
+    h.app.edit_sketch(outline);
+    h.app.fit_view();
+    h.frames(3);
+    let [source] = &super::lost_sources(&h.app)[..] else { panic!("one lost projection marked") };
+    assert_eq!(source.curve, None, "a vertex projects no curve");
+    let at = source.at;
+    h.step(&json!({"click": {"world": [at.x, at.y, at.z]}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.selection, vec![solidcraft_engine::Sel::SketchPoint { id: point.clone() }], "the ring picks the lost vertex's point");
+    h.step(&json!({"key": "Delete"})).unwrap();
+    h.frames(4);
+    assert!(linked(&h).is_empty(), "the lost projection is gone: {:?}", linked(&h));
+    h.app.finish_sketch();
+    h.frames(3);
+    assert_eq!(h.app.session.model.result(outline).and_then(|r| r.error.clone()), None, "the sketch builds again");
+    assert!(super::lost_sources(&h.app).is_empty());
+}
+
 /// A 40 x 20 x 10 block and, in the same design (no components), `copies` sketches (Outline,
 /// Outline2, ...) on a plane `offset` off XZ, each projecting the block's front face beside a
 /// circle; then the block's front side drawn again, so each fails for its projection. Returns
