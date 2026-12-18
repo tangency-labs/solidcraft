@@ -302,7 +302,7 @@ fn warm_visible_meshes(bodies: &[&solidcraft_doc::ModelBody]) {
 }
 
 /// Bounds of everything visible now, in world space: shown bodies where their occurrences,
-/// joints and moves place them, the sketches the view draws (not ones used by a feature,
+/// joints and moves place them (not one at 0% display opacity, which is not drawn), the sketches the view draws (not ones used by a feature,
 /// hidden ones, or ones in hidden components), and healthy saved routes. What Home, Fit and
 /// the orbit pivot frame. A model that cannot be placed is the error.
 pub fn bounds(s: &Session) -> Result<Aabb3> {
@@ -311,7 +311,8 @@ pub fn bounds(s: &Session) -> Result<Aabb3> {
 
 /// [`bounds`] without the route lines: the visible product itself. Render lighting aims at
 /// this and scales its controls by it, and Render draws no routes, so a route reaching past
-/// the bodies must not move the lights' aim.
+/// the bodies must not move the lights' aim. Render draws a body at 0% display opacity as its
+/// appearance says, so it counts here.
 pub fn product_bounds(s: &Session) -> Result<Aabb3> {
     bounds_by(s, true, |body| body.mesh_bounds(), false)
 }
@@ -332,9 +333,12 @@ pub fn unmeshed_bounds(s: &Session) -> Result<Aabb3> {
     bounds_by(s, false, |body| body.cached_mesh().map(|m| m.bounds()).unwrap_or_else(|| body.outline_bounds()), true)
 }
 
-fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3, routes: bool) -> Result<Aabb3> {
+/// `modelling`: the bounds of the modelling view's picture, which draws saved routes and leaves
+/// out a body at 0% display opacity (`browser.opacity`); Render's picture does neither.
+fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) -> Aabb3, modelling: bool) -> Result<Aabb3> {
     let st = s.world_state()?;
-    let visible: Vec<&solidcraft_doc::ModelBody> = st.bodies.iter().filter(|x| s.body_visible(&x.name)).collect();
+    let visible: Vec<&solidcraft_doc::ModelBody> =
+        st.bodies.iter().filter(|x| s.body_visible(&x.name) && (!modelling || s.display_opacity(&x.name) > 0.0)).collect();
     if warm {
         warm_mesh_in_place(&visible);
     }
@@ -352,7 +356,7 @@ fn bounds_by(s: &Session, warm: bool, of: impl Fn(&solidcraft_doc::ModelBody) ->
     }
     // Healthy routes are drawn in the scene, so Home and Fit frame them too. A route with a
     // broken anchor is not drawn, and stays out.
-    if routes {
+    if modelling {
         for (_, points) in s.shown_routes() {
             for p in points {
                 b.add(p);
@@ -1290,6 +1294,14 @@ pub fn scene_with_motion_slots(
     Ok((scene, tracked))
 }
 
+/// The design's shown bodies in the order they become meshes in a model render.
+pub(crate) fn visible_body_meshes<'a>(
+    s: &'a Session,
+    state: &'a solidcraft_doc::ModelState,
+) -> impl Iterator<Item = (usize, &'a solidcraft_doc::ModelBody)> {
+    state.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0)
+}
+
 fn build_scene(
     s: &Session,
     cam: &Camera,
@@ -1303,7 +1315,8 @@ fn build_scene(
     // A route can join independently moving occurrences and change shape between frames.
     // Do not freeze the line in the first scene of an animation that only updates motion slots.
     let track_motions = tracked_out.is_some() && s.doc.cable_routes.is_empty();
-    let st = s.world_state()?;
+    // The welds' beads are drawn after the bodies, display only (`Session::drawn_world_state`).
+    let st = s.drawn_world_state()?;
     let section: Vec<SectionPlane> =
         section.iter().filter(|c| c.origin.is_finite() && c.normal.is_finite() && c.normal.len() > 1e-9).take(MAX_SECTION_PLANES).copied().collect();
     let mut sc = Scene {
@@ -1400,8 +1413,7 @@ fn build_scene(
         && body_paths.as_ref().is_some_and(|bp| bp.len() == st.bodies.len());
     let mut slot_by_path: std::collections::HashMap<Vec<u64>, u32> = std::collections::HashMap::new();
     let mut tracked: Vec<TrackedOccurrence> = Vec::new();
-    let visible_with_idx: Vec<(usize, &solidcraft_doc::ModelBody)> =
-        st.bodies.iter().enumerate().filter(|(_, b)| s.body_visible(&b.name) && s.display_opacity(&b.name) > 0.0).collect();
+    let visible_with_idx: Vec<_> = visible_body_meshes(s, &st).collect();
     let visible: Vec<&solidcraft_doc::ModelBody> = visible_with_idx.iter().map(|(_, b)| *b).collect();
     warm_visible_meshes(&visible);
     for (body_idx, body) in visible_with_idx {
@@ -1481,8 +1493,16 @@ fn build_scene(
             if opacity * shown >= solidcraft_viewport::SEE_THROUGH { look.flatten() } else { None }
         };
         let cut_solid = !section.is_empty() && body.is_closed() && opacity * shown >= solidcraft_viewport::SEE_THROUGH;
+        let thickness = matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
+            .then(|| s.thickness_map(body))
+            .flatten()
+            .filter(|m| m.skipped.is_none() && std::ptr::eq(m.source_mesh.as_ptr(), Arc::as_ptr(&mesh)));
+        let (drawn_mesh, values) = match thickness {
+            Some(m) => (Arc::clone(&m.mesh), Some(m.values.clone())),
+            None => (Arc::clone(&mesh), None),
+        };
         sc.meshes.push(SceneMesh {
-            mesh: Arc::clone(&mesh),
+            mesh: drawn_mesh,
             color,
             face_colors,
             finish,
@@ -1490,12 +1510,7 @@ fn build_scene(
             shown,
             closed: body.is_closed(),
             hatch: Default::default(),
-            // A Thickness analysis's values, measured at this mesh's positions.
-            values: matches!(s.analysis, Some(crate::SurfaceAnalysis::Thickness { .. }))
-                .then(|| s.thickness_map(body))
-                .flatten()
-                .filter(|m| m.skipped.is_none() && Arc::ptr_eq(&m.mesh, &mesh))
-                .map(|m| m.values.clone()),
+            values,
             motion_slot,
         });
         let at = sc.meshes.len() - 1;
@@ -1950,6 +1965,7 @@ fn consumed_sketches(doc: &solidcraft_doc::Document) -> impl Iterator<Item = u64
         FeatureKind::Extrude { sketch, .. }
         | FeatureKind::Revolve { sketch, .. }
         | FeatureKind::CellGrid { sketch, .. }
+        | FeatureKind::LivingHinge { sketch, .. }
         | FeatureKind::SheetBase { sketch, .. }
         | FeatureKind::SheetContour { sketch, .. }
         | FeatureKind::SheetTab { sketch, .. }
@@ -2314,7 +2330,10 @@ mod tests {
         // negated, which the picture colours by.
         s.execute("inspect.thickness", &json!({"min": 25})).unwrap();
         let sc = scene(&s, &cam).unwrap();
-        assert_eq!(sc.analysis.unwrap().mode, solidcraft_viewport::AnalysisMode::Values { low: -50.0, high: -25.0 });
+        assert_eq!(
+            sc.analysis.unwrap().mode,
+            solidcraft_viewport::AnalysisMode::Thickness { low: -50.0, high: -25.0, clip_low: false, focus: false }
+        );
         let m = &sc.meshes[0];
         let values = m.values.as_ref().expect("thickness values");
         assert_eq!(values.len(), m.mesh.positions.len());

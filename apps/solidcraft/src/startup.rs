@@ -493,7 +493,9 @@ impl AdapterChoice {
 /// substring convention among surface-compatible adapters. A saved preference prefers an
 /// exact (then case-insensitive) name among compatible adapters, and if the named card is
 /// only listed as incompatible with the surface still picks it (#8341: otherwise the
-/// preference is kept in the dialog while wgpu silently uses another GPU).
+/// preference is kept in the dialog while wgpu silently uses another GPU). Only then does it
+/// take the same card under another graphics API's name (`same_graphics_card`: a card chosen
+/// under OpenGL is still found under Direct3D 12, and the other way round).
 /// No match leaves selection to the normal wgpu request.
 pub fn choose_adapter(adapters: &[AdapterChoice], environment: Option<&str>, preference: Option<&str>) -> Option<usize> {
     // wgpu's environment helper panics on a missing name; an override must remain recoverable.
@@ -512,6 +514,8 @@ pub fn choose_adapter(adapters: &[AdapterChoice], environment: Option<&str>, pre
         .or_else(|| find(&|a| a.name.eq_ignore_ascii_case(name), true))
         .or_else(|| find(&|a| a.name == name, false))
         .or_else(|| find(&|a| a.name.eq_ignore_ascii_case(name), false))
+        .or_else(|| find(&|a| solidcraft_ui_egui::prefs::same_graphics_card(name, &a.name), true))
+        .or_else(|| find(&|a| solidcraft_ui_egui::prefs::same_graphics_card(name, &a.name), false))
 }
 
 /// Automatic leaves the adapter to wgpu's own request (no selector). The software renderer
@@ -700,23 +704,23 @@ pub fn relaunch_with_version_compat() -> Result<bool, String> {
     std::process::exit(status.code().unwrap_or(1));
 }
 
-/// Windows with OpenGL: the window keeps the system title bar (#2063). The window without OS
-/// decorations keeps its caption style while having no frame, and some OpenGL drivers (older
-/// Intel HD/UHD) then show the picture a caption's height lower than the window, so it no longer
-/// lines up with the pointer. Direct3D 12 and Vulkan draw it in place and keep the application bar
-/// as the title bar. `backends` are the ones wgpu starts: OpenGL alone is decided before the
-/// window opens.
-pub fn system_title_bar(windows: bool, backends: eframe::wgpu::Backends) -> bool {
+/// Windows with OpenGL without a child surface host (e.g. eframe runner): the window keeps the
+/// system title bar (#2063). The window without OS decorations keeps its caption style while
+/// having no frame, and some OpenGL drivers (older Intel HD/UHD) then show the picture a caption's
+/// height lower than the window, so it no longer lines up with the pointer. With `child_surface_host`
+/// (our own runner), the OpenGL surface lives inside a borderless child `HWND` (`native_frame`),
+/// avoiding the offset while keeping the application bar as the title bar.
+/// `backends` are the ones wgpu starts: OpenGL alone is decided before the window opens.
+pub fn system_title_bar(windows: bool, backends: eframe::wgpu::Backends, child_surface_host: bool) -> bool {
     use eframe::wgpu::Backends;
-    windows && backends.contains(Backends::GL) && !backends.intersects(Backends::DX12 | Backends::VULKAN)
+    windows && !child_surface_host && backends.contains(Backends::GL) && !backends.intersects(Backends::DX12 | Backends::VULKAN)
 }
 
 /// Windows with OpenGL, decided once the window is open: the adapter wgpu picked draws with
-/// `backend`. The standard GPU startup ([`crate::gpu_startup`]) starts every backend, so
-/// [`system_title_bar`] can't tell beforehand that the window ends up on OpenGL; such a window
-/// then switches to the system title bar (#22530), as an OpenGL-only start gets it.
-pub fn system_title_bar_for_adapter(windows: bool, backend: eframe::wgpu::Backend) -> bool {
-    windows && backend == eframe::wgpu::Backend::Gl
+/// `backend`. When `child_surface_hosted` is false (eframe runner, or creating the borderless
+/// child `HWND` failed), an OpenGL window switches to the system title bar (#22530, #2063).
+pub fn system_title_bar_for_adapter(windows: bool, backend: eframe::wgpu::Backend, child_surface_hosted: bool) -> bool {
+    windows && !child_surface_hosted && backend == eframe::wgpu::Backend::Gl
 }
 
 /// The `--max-file-size` value (#4086): a size such as `2GB` or `1500MB`, at most 16 GB. It raises
@@ -862,6 +866,17 @@ mod tests {
         assert_eq!(choose_adapter(&cards, Some(""), Some("Discrete small")), Some(1));
         assert_eq!(choose_adapter(&cards, None, Some("discrete small")), Some(1), "preference matches without regard to case");
         assert_eq!(choose_adapter(&cards, None, Some("Discrete")), None, "a preference is the full name, not a substring");
+        // One card, two names: OpenGL adds the driver's suffix, Direct3D 12 and Vulkan don't.
+        let card = |name: &str| AdapterChoice { name: name.into(), compatible: true };
+        let dx12 = [card("Intel(R) UHD Graphics 630"), card("NVIDIA GeForce RTX 3080")];
+        let gl = [card("Intel(R) UHD Graphics 630"), card("NVIDIA GeForce RTX 3080/PCIe/SSE2")];
+        assert_eq!(choose_adapter(&dx12, None, Some("NVIDIA GeForce RTX 3080/PCIe/SSE2")), Some(1), "chosen under OpenGL, found under Direct3D 12");
+        assert_eq!(choose_adapter(&gl, None, Some("NVIDIA GeForce RTX 3080")), Some(1), "chosen under Direct3D 12, found under OpenGL");
+        assert_eq!(choose_adapter(&dx12, None, Some("NVIDIA GeForce RTX 3090/PCIe/SSE2")), None, "another card is still missing");
+        assert_eq!(choose_adapter(&dx12, None, Some("NVIDIA GeForce/PCIe/SSE2")), None, "a part of the name is not the card");
+        assert_eq!(choose_adapter(&dx12, None, Some("/PCIe/SSE2")), None);
+        let both = [card("NVIDIA GeForce RTX 3080"), card("NVIDIA GeForce RTX 3080/PCIe/SSE2")];
+        assert_eq!(choose_adapter(&both, None, Some("NVIDIA GeForce RTX 3080/PCIe/SSE2")), Some(1), "the exact name comes first");
     }
 
     #[test]
@@ -1168,6 +1183,22 @@ mod tests {
         for missing_value in ["--control", "--theme-file", "--max-file-size"] {
             assert!(crate::graphics_restart_args([missing_value.to_string()]).is_empty());
         }
+    }
+
+    /// A launch for a `solidcraft://` link ignores every other argument, as split from a crafted
+    /// link; restarting its graphics must not then apply them.
+    #[test]
+    fn graphics_restart_of_a_link_launch_keeps_no_options() {
+        let crafted = ["--open-url", "solidcraft://workshop/model/a", "--theme-file", "theme.json", "--control", "7878", "--max-file-size=3GB"];
+        assert!(open_url_argument(crafted.iter().map(std::ffi::OsString::from)).is_some(), "a link launch");
+        assert!(crate::graphics_restart_args(crafted.into_iter().map(str::to_string)).is_empty());
+        let after = ["--theme-file", "theme.json", "--open-url", "solidcraft://workshop/model/a"];
+        assert!(crate::graphics_restart_args(after.into_iter().map(str::to_string)).is_empty(), "options before the link too");
+        assert_eq!(
+            crate::graphics_restart_args(["--theme-file", "theme.json"].map(str::to_string)),
+            ["--theme-file", "theme.json"],
+            "an ordinary launch keeps them"
+        );
     }
 
     #[test]
@@ -1498,29 +1529,36 @@ mod tests {
     }
 
     #[test]
-    fn only_opengl_on_windows_gets_the_system_title_bar() {
+    fn only_opengl_on_windows_without_child_host_gets_the_system_title_bar() {
         use eframe::wgpu::Backends;
-        assert!(system_title_bar(true, Backends::GL));
+        assert!(system_title_bar(true, Backends::GL, false));
+        assert!(!system_title_bar(true, Backends::GL, true), "child surface host keeps SolidCraft's title bar");
         for b in [Backends::DX12, Backends::VULKAN, Backends::DX12 | Backends::GL, Backends::VULKAN | Backends::GL, Backends::all()] {
-            assert!(!system_title_bar(true, b), "{b:?}");
+            assert!(!system_title_bar(true, b, false), "{b:?}");
+            assert!(!system_title_bar(true, b, true), "{b:?}");
         }
         for b in [Backends::GL, Backends::VULKAN, Backends::METAL] {
-            assert!(!system_title_bar(false, b), "{b:?}");
+            assert!(!system_title_bar(false, b, false), "{b:?}");
+            assert!(!system_title_bar(false, b, true), "{b:?}");
         }
     }
 
     /// #22530: the standard startup starts every backend, and the adapter it then picks on an
-    /// older Intel GPU is OpenGL; that window gets the system title bar too.
+    /// older Intel GPU is OpenGL; without a hosted child surface (eframe or child creation failure)
+    /// that window gets the system title bar too, while a hosted child surface keeps ours.
     #[test]
-    fn an_opengl_adapter_picked_among_all_backends_gets_the_system_title_bar() {
+    fn an_opengl_adapter_picked_among_all_backends_gets_the_system_title_bar_only_without_child_host() {
         use eframe::wgpu::{Backend, Backends};
-        assert!(!system_title_bar(true, Backends::all()), "decided only once the adapter is known");
-        assert!(system_title_bar_for_adapter(true, Backend::Gl));
+        assert!(!system_title_bar(true, Backends::all(), false), "decided only once the adapter is known");
+        assert!(system_title_bar_for_adapter(true, Backend::Gl, false));
+        assert!(!system_title_bar_for_adapter(true, Backend::Gl, true), "hosted child surface avoids the caption offset");
         for b in [Backend::Dx12, Backend::Vulkan, Backend::Metal, Backend::BrowserWebGpu, Backend::Noop] {
-            assert!(!system_title_bar_for_adapter(true, b), "{b:?}");
+            assert!(!system_title_bar_for_adapter(true, b, false), "{b:?}");
+            assert!(!system_title_bar_for_adapter(true, b, true), "{b:?}");
         }
         for b in [Backend::Gl, Backend::Vulkan, Backend::Metal] {
-            assert!(!system_title_bar_for_adapter(false, b), "{b:?}");
+            assert!(!system_title_bar_for_adapter(false, b, false), "{b:?}");
+            assert!(!system_title_bar_for_adapter(false, b, true), "{b:?}");
         }
     }
 
@@ -1574,6 +1612,10 @@ mod tests {
             clear_stored_background: false,
             #[cfg(target_os = "windows")]
             wheel_gestures: solidcraft_ui_egui::WebWheelGestures::every_point_swipes(),
+            #[cfg(target_os = "windows")]
+            gl_surface_host: None,
+            #[cfg(target_os = "windows")]
+            gl_backend_active: false,
         };
         let mut frame = eframe::Frame::_new_kittest();
         let input = egui::RawInput::default();

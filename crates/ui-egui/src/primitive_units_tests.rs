@@ -763,8 +763,16 @@ fn new_extrude_starts_at_ten_mm_unless_the_preference_asks_for_the_last_or_a_typ
     assert_eq!(opened(&h), "0.5 in");
     h.call("ui.prefs", json!({"extrude_start": "custom"}));
     assert_eq!(opened(&h), "25 mm");
+    h.call("ui.prefs", json!({"extrude_custom_distance": "0 mm"}));
+    assert_eq!(opened(&h), "0 mm", "custom start distance accepts 0 mm (#32393)");
+    h.call("ui.prefs", json!({"extrude_custom_distance": "0"}));
+    assert_eq!(opened(&h), "0", "custom start distance accepts bare 0 (#32393)");
+    h.call("ui.prefs", json!({"extrude_custom_distance": ""}));
+    assert_eq!(opened(&h), "0.5 in", "an empty custom value still falls back to the fixed 10 mm");
     h.call("ui.prefs", json!({"extrude_custom_distance": "nonsense"}));
     assert_eq!(opened(&h), "0.5 in", "a custom value that isn't a length gives the fixed 10 mm");
+    h.call("ui.prefs", json!({"extrude_start": "last_used", "extrude_last_distance": "0 mm"}));
+    assert_eq!(opened(&h), "0.5 in", "last_used ignores zero distance");
     h.call("ui.prefs", json!({"extrude_start": "last_used", "extrude_last_distance": ""}));
     assert_eq!(opened(&h), "0.5 in", "no extrude applied yet");
     h.call("ui.prefs", json!({"extrude_last_distance": "7 mm"}));
@@ -772,6 +780,24 @@ fn new_extrude_starts_at_ten_mm_unless_the_preference_asks_for_the_last_or_a_typ
     let mut other = design("in");
     other.app.load_prefs(&h.app.prefs());
     assert_eq!(opened(&other), "7 mm", "kept with the preferences");
+    // A saved Custom 0 mm persists across restart / load_prefs, while confirming a zero-thickness
+    // extrusion remains prohibited (#32393).
+    h.call("ui.prefs", json!({"extrude_start": "custom", "extrude_custom_distance": "0 mm"}));
+    let mut restarted = design("mm");
+    restarted.app.load_prefs(&h.app.prefs());
+    assert_eq!(opened(&restarted), "0 mm", "custom 0 mm survives restart");
+    restarted.app.run("sketch.create", json!({"plane":"XY", "name": "Base"})).unwrap();
+    restarted.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]})).unwrap();
+    restarted.app.run("sketch.finish", json!({})).unwrap();
+    restarted.app.start("solid.extrude");
+    restarted.frames(2);
+    let sketch = restarted.app.session.doc.find_feature("Base").unwrap().id;
+    let d = restarted.app.dialog.as_mut().unwrap();
+    assert!(matches!(&d.kind, Kind::Extrude { distance, .. } if distance == "0 mm"));
+    d.inputs[0].items = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
+    let d = restarted.app.dialog.as_ref().unwrap();
+    let cmds = crate::dialogs::apply_commands(&restarted.app, d).unwrap();
+    assert!(restarted.app.run(&cmds[0].0, cmds[0].1.clone()).is_err(), "confirming a zero-thickness extrusion stays refused");
     assert_eq!(
         serde_json::from_value::<crate::prefs::Prefs>(json!({"extrude_start": "later"})).unwrap().extrude_start,
         crate::prefs::ExtrudeStart::Fixed
@@ -984,6 +1010,24 @@ fn wedge_dialog_makes_a_wedge_and_edits_it_into_a_prismatoid() {
     let (_, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
     assert_eq!(params["corner"], json!(["10 mm", "20 mm", "30 mm"]));
     assert_eq!(params["operation"], json!("cut"));
+
+    // Picking a vertex still fills Corner X/Y/Z when Cut (and its Target Bodies input) is already
+    // shown before the pick, even though single-pick auto-advances past Point.
+    h.app.dialog = None;
+    h.app.start("solid.wedge");
+    if let Some(d) = h.app.dialog.as_mut()
+        && let Kind::Primitive { operation, .. } = &mut d.kind
+    {
+        *operation = 2;
+    }
+    h.frames(2);
+    let mut d = h.app.dialog.take().unwrap();
+    assert!(d.inputs.iter().any(|i| i.label == "Target Bodies"), "Cut shows Target Bodies before pick");
+    d.active = 0;
+    d.pick(&h.app.session, Sel::Vertex { body: "Wedge1".into(), point: Vec3::new(12.0, 22.0, 32.0) });
+    h.app.dialog = Some(d);
+    h.frames(2);
+    assert_shown(&h, &[("X", "12 mm".into()), ("Y", "22 mm".into()), ("Z", "32 mm".into())]);
 }
 
 /// A Wedge started in an inch design shows and submits inches, and a pre-selected planar face

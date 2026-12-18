@@ -2,13 +2,31 @@
 //! bodies ([`BodyDistance`]) and the faces or edges a measurement is on ([`Members`]), where a
 //! point lies against a body ([`PointClass`]), and a face's surface by its kernel's own label
 //! ([`FaceLabel`]), and the sides of a plane through a point that enter its material
-//! ([`MaterialSides`]), and a face or edge as the application sees it ([`FaceInfo`], [`EdgeInfo`]),
-//! and what kind of curve an edge runs on ([`EdgeCurveKind`]).
+//! ([`MaterialSides`]), where a ray first meets it ([`RayPick`]), and a face or edge as the
+//! application sees it ([`FaceInfo`], [`EdgeInfo`]), and what kind of curve an edge runs on
+//! ([`EdgeCurveKind`]), an edge that runs along one straight line ([`EdgeLine`]), and an edge of
+//! a face's boundary with the face across it ([`BoundaryEdge`]).
 //! Moved unchanged from solidcore's adapter, which re-exports them, so a build
 //! with no kernel names them too.
 
 use cad_values::Vec3;
 use serde::Serialize;
+
+/// The nearest points of two meshes, and the triangles they lie on: what a distance shape's mesh
+/// query answers before any exact one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MeshClosest {
+    /// How far apart the two points are (mm).
+    pub distance: f64,
+    /// The nearest point on the first mesh.
+    pub a: Vec3,
+    /// The nearest point on the second mesh.
+    pub b: Vec3,
+    /// The first mesh's triangle `a` lies on.
+    pub tri_a: u32,
+    /// The second mesh's triangle `b` lies on.
+    pub tri_b: u32,
+}
 
 /// The minimum distance between two bodies and the points where it is reached.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -55,6 +73,23 @@ pub enum FaceLabel {
     Other,
 }
 
+/// Where a ray first meets a body (a body's `fire_ray`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RayPick {
+    /// The face it meets, by its index in the record (0 for a mesh body).
+    pub face: usize,
+    /// The edge it meets, when it passes through one.
+    pub edge: Option<usize>,
+    /// The vertex it meets, when it passes through one.
+    pub vertex: Option<usize>,
+    /// The point on the ray.
+    pub point: Vec3,
+    /// The face's outward unit normal there.
+    pub normal: Vec3,
+    /// The distance from the ray's origin to the point.
+    pub depth: f64,
+}
+
 /// Which sides of the plane through a point with a given normal immediately enter a body's
 /// material (a body's `material_sides_at`): `negative` for `-normal`, `positive` for `+normal`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -63,6 +98,14 @@ pub struct MaterialSides {
     pub negative: bool,
     /// Material lies immediately on the `+normal` side.
     pub positive: bool,
+}
+
+/// An edge of a face's boundary loop (the kernel's `face_boundaries`): its index in the body's edge
+/// order and the one other face it bounds, if exactly one.
+#[derive(Clone, Debug)]
+pub struct BoundaryEdge {
+    pub edge: usize,
+    pub neighbor: Option<usize>,
 }
 
 /// A B-rep edge as seen by the rest of the application.
@@ -156,6 +199,18 @@ impl EdgeCurveKind {
     }
 }
 
+/// An edge that runs along one straight line: its ends from its start vertex to its end, and the
+/// line's unit direction in the edge's way from its start to its end.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeLine {
+    /// The edge's start.
+    pub start: Vec3,
+    /// The edge's end.
+    pub end: Vec3,
+    /// The unit direction of the line it runs along.
+    pub direction: Vec3,
+}
+
 /// One use of an edge round a face's loop with its pcurve (a body's `face_pcurves`): the edge
 /// (canonical index), whether the loop runs along it, and the edge in the face's (u, v), on the
 /// edge's own interval and running from its start to its end whatever `forward` says.
@@ -164,4 +219,126 @@ pub struct UsePcurve {
     pub edge: u32,
     pub forward: bool,
     pub pcurve: crate::record::brep::Curve2,
+}
+
+/// The largest normal angle and curvature jump along one seam (a body's `seam_extremes`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SeamExtreme {
+    /// The edge, by its index in the record.
+    pub edge: usize,
+    /// G1: the largest angle between the two faces' outward normals, degrees.
+    pub normal_angle_deg: f64,
+    /// G2: the largest jump of the normal sections' curvature across the seam, 1/mm.
+    pub curvature_jump_per_mm: f64,
+    /// Whether every station is within the angle and curvature tolerances. The gap is not
+    /// judged: a fit sewn within its own tolerance may leave one past Inspect Continuity's.
+    pub smooth_at_stations: bool,
+    /// Whether the kernel proves the normals part by more than the angle tolerance somewhere.
+    pub kink_proved: bool,
+}
+
+/// Every seam between two faces of a body, each with its extremes (a body's `seam_extremes`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SeamExtremes {
+    /// The seams measured, in record order.
+    pub seams: Vec<SeamExtreme>,
+    /// Seams between two faces of which no station measured, in record indices.
+    pub unmeasured: Vec<usize>,
+}
+
+/// A body's edges as polylines (a body's `edge_lines`), by record edge index.
+#[derive(Clone, Debug, Default)]
+pub struct EdgeLines(Vec<(usize, Vec<Vec3>)>);
+
+impl EdgeLines {
+    /// The polylines, each with its record edge index.
+    #[must_use]
+    pub fn new(lines: Vec<(usize, Vec<Vec3>)>) -> EdgeLines {
+        EdgeLines(lines)
+    }
+
+    /// The edge nearest `p` (the first of equally near ones), or `None` when there is none or
+    /// `p` is not a finite point.
+    #[must_use]
+    pub fn nearest(&self, p: Vec3) -> Option<usize> {
+        use cad_geom::vec_geom::Vec3Geom as _;
+        if !p.is_finite() {
+            return None;
+        }
+        self.0
+            .iter()
+            .map(|(i, pts)| (pts.windows(2).map(|w| p.dist_to_segment(w[0], w[1])).fold(f64::MAX, f64::min), *i))
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, i)| i)
+    }
+}
+
+/// A physical material as a STEP file states it (the CAx-IF practice for material identification
+/// and density): its name and its density in g/cm³.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PhysicalMaterial {
+    pub name: String,
+    /// Density (g/cm³).
+    pub density: f64,
+}
+
+/// Why the kernel refuses a body, and the face it refuses on its own when one does: the kernel's
+/// import says only that it refuses the body, so each face is then sent on its own to find which.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Refusal {
+    /// The first face (in the body's face order) the kernel refuses on its own; `None` when it
+    /// takes each face alone (the faces do not fit together) or the body has too many to try.
+    pub face: Option<usize>,
+    /// That face's surface.
+    pub surface: Option<crate::op_values::SurfaceKind>,
+    /// The kernel's reason for the whole body, as the log words it.
+    pub why: String,
+    /// The reason is a panic the wrapper caught, not a refusal.
+    pub internal: bool,
+}
+
+/// Whether a face lies in a plane, for a sketch on it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum SketchPlane {
+    /// The face lies in this plane.
+    Flat(cad_values::Plane),
+    /// The face is not flat.
+    NotFlat,
+    /// The kernel was stopped or re-entered before it decided: not an answer to keep.
+    Undecided,
+}
+
+/// One body's answer to one ray fired at several bodies.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BodyRayHit {
+    /// The body's index in the bodies given.
+    pub body: usize,
+    /// Where the ray first meets it, or the error firing at it failed with.
+    pub hit: crate::error::Result<RayPick>,
+}
+
+/// Fewest teeth along one curve of a curvature comb.
+pub const MIN_COMB_TEETH: usize = 2;
+/// Most teeth along one curve of a curvature comb.
+pub const MAX_COMB_TEETH: usize = 2000;
+
+/// One tooth of a curvature comb.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CombTooth {
+    /// Where the tooth stands, on the curve.
+    pub at: Vec3,
+    /// The curvature vector there, 1/mm: towards the centre of curvature, its length the
+    /// curvature (a face's: the normal curvature along the iso line, along the surface normal).
+    pub curvature: Vec3,
+}
+
+/// A circular edge with its axis out of the body.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RimCircle {
+    /// The circle's centre.
+    pub center: Vec3,
+    /// The circle's axis, pointing out of the body the edge bounds.
+    pub axis: cad_geom::UnitVec3,
+    /// The circle's radius (mm).
+    pub radius: f64,
 }

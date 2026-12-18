@@ -136,7 +136,7 @@ pub(crate) fn place(s: &mut Session, p: &Value, cmd: &str, decal: bool, mut byte
         // Flip the whole reference so an offset still moves along the original normal.
         plane = PlaneRef::Flipped { base: Box::new(plane), about_y: false };
     }
-    let (vals, _) = s.doc.param_values();
+    let vals = s.doc.evaluation_values();
     let pl = s.doc.resolve_plane_in(&vals, &plane, 0, s.active_component, Some(&s.model.state()))?;
     // A decal (or canvas on a picked face) sits where the face was picked; `plane.face` stays in
     // world coordinates for face capture, whereas `at` is already in the active component's frame.
@@ -169,7 +169,7 @@ pub(crate) fn place(s: &mut Session, p: &Value, cmd: &str, decal: bool, mut byte
     // It belongs to the active component (its plane is in that frame) and moves with it.
     let component = s.active_component;
     let doc = s.doc_mut();
-    let id = doc.allocate_id()?;
+    let id = doc.new_object_id()?;
     let base = if decal { "Decal" } else { "Canvas" };
     let name = str_(p, "name").map(str::to_string).unwrap_or_else(|| {
         let names: std::collections::BTreeSet<_> = doc.canvases.iter().map(|c| c.name.as_str()).collect();
@@ -681,6 +681,7 @@ mod tests {
     use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use serde_json::json;
+    use solidcraft_doc::ids::ObjectId;
     use solidcraft_geom::PlaneGeom as _;
 
     use crate::Session;
@@ -924,6 +925,40 @@ mod tests {
         assert_eq!(by_name.is_ok(), marked.is_ok(), "marked: {marked:?}, found by name: {by_name:?}");
     }
 
+    #[test]
+    fn deleting_a_component_takes_its_images_and_decals() {
+        let mut s = Session::new(solidcraft_doc::Document::default());
+        s.execute("canvas.insert", &json!({"path": png(40, 20), "name": "Plan"})).unwrap();
+        s.execute("solid.box", &json!({"width": 40, "length": 30, "height": 10})).unwrap();
+        s.execute("component.from_bodies", &json!({"bodies": ["Body1"]})).unwrap();
+        let part = s.doc.components.last().unwrap().id;
+        s.execute("component.activate", &json!({"component": part})).unwrap();
+        s.execute("canvas.decal", &json!({"path": png(40, 20), "face": [20, 15, 10], "name": "Label", "width": 20})).unwrap();
+        s.execute("canvas.insert", &json!({"path": png(40, 20), "name": "Locked"})).unwrap();
+        s.execute("canvas.edit", &json!({"canvas": "Locked", "locked": true})).unwrap();
+        s.execute("component.create", &json!({"name": "Inner"})).unwrap();
+        s.execute("canvas.insert", &json!({"path": png(40, 20), "name": "Nested"})).unwrap();
+        s.execute("component.activate", &json!({"component": "root"})).unwrap();
+        let names = |s: &Session| s.doc.canvases.iter().map(|c| c.name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&s), ["Plan", "Label", "Locked", "Nested"]);
+
+        s.execute("component.delete", &json!({"component": part})).unwrap();
+        assert_eq!(names(&s), ["Plan"]);
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(names(&s), ["Plan", "Label", "Locked", "Nested"]);
+
+        // Selected together with their component, in the Browser or by a box.
+        let id = |s: &Session, name: &str| s.doc.canvases.iter().find(|c| c.name == name).unwrap().id;
+        for picked in [json!([id(&s, "Label"), "Locked"]), json!([id(&s, "Label"), id(&s, "Plan")])] {
+            let with_plan = picked[1] != "Locked";
+            s.execute("selection.delete", &json!({"components": [part], "canvases": picked})).unwrap();
+            assert_eq!(names(&s), if with_plan { vec![] } else { vec!["Plan".to_string()] });
+            assert!(s.doc.components.iter().all(|c| c.id != part));
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(names(&s), ["Plan", "Label", "Locked", "Nested"]);
+        }
+    }
+
     /// Renaming a body keeps the canvases and decals on its faces, through undo, redo and
     /// reopening; they go on following the face under the new name.
     #[test]
@@ -1153,7 +1188,7 @@ mod tests {
         // Delete of both deletes the unlocked one and names the locked one.
         let r = s.execute("selection.delete", &json!({"canvases": [id, other]})).unwrap();
         assert_eq!(r["skipped"], json!(["Blueprint is locked; unlock it first"]));
-        assert_eq!(s.doc.canvases.iter().map(|c| c.id).collect::<Vec<_>>(), [id]);
+        assert_eq!(s.doc.canvases.iter().map(|c| c.id).collect::<Vec<_>>(), [ObjectId::numbered(id)]);
         assert!(s.execute("selection.delete", &json!({"canvases": [id]})).is_err());
         // Unlocking in the same call lets the move through.
         s.execute("canvas.edit", &json!({"canvas": id, "locked": false, "width": 80})).unwrap();
@@ -1192,7 +1227,7 @@ mod tests {
     }
 
     /// #18422: a decal on a curved face says the face is curved, not that it no longer exists;
-    /// a point that is on no face still gets the old words.
+    /// a point that is on no face says where it is (it was picked off every face, not lost).
     #[test]
     fn a_decal_on_a_curved_face_says_the_face_is_curved() {
         let mut s = Session::default();
@@ -1201,9 +1236,46 @@ mod tests {
         assert!(curved.contains("curved or is not an exact plane"), "{curved}");
         assert!(!curved.contains("no longer exists"), "{curved}");
         let nowhere = s.execute("canvas.decal", &json!({"path": png(10, 10), "face": [100, 100, 100], "width": 5})).unwrap_err().to_string();
-        assert!(nowhere.contains("no longer exists"), "{nowhere}");
+        assert!(nowhere.contains("no face of a body is at [100, 100, 100]"), "{nowhere}");
+        assert!(!nowhere.contains("no longer exists"), "{nowhere}");
         // The flat end of the same cylinder still takes a decal.
         assert!(s.execute("canvas.decal", &json!({"path": png(10, 10), "face": [0, 0, 10], "width": 5})).is_ok());
+    }
+
+    /// #32416: a decal on a mesh body explains that the body is a mesh with no exact planar faces
+    /// and points to Convert Mesh (`mesh.convert`), rather than reporting a stale face.
+    #[test]
+    fn a_decal_on_a_mesh_body_says_to_convert_it_first() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-decal-mesh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let stl = dir.join("box.stl");
+        let mut src = Session::default();
+        src.execute("solid.box", &json!({"length": 100, "width": 60, "height": 10, "name": "Base", "body_name": "Base"})).unwrap();
+        src.execute("file.export_stl", &json!({"path": stl.to_string_lossy()})).unwrap();
+
+        let mut s = Session::default();
+        s.execute("file.insert_mesh", &json!({"path": stl.to_string_lossy()})).unwrap();
+        let body = s.world_state().unwrap().bodies.iter().find(|b| b.body.is_mesh()).unwrap().name.clone();
+        let img = png(10, 10);
+
+        for pick in [
+            json!({"body": body, "face": [50, 30, 10], "index": 0}),
+            json!({"body": body, "face": [50, 30, 10], "index": 0, "fixed": true}),
+            json!([50, 30, 10]),
+        ] {
+            let err = s.execute("canvas.decal", &json!({"path": img, "face": pick, "width": 10})).unwrap_err().to_string();
+            assert!(err.contains("mesh body") && err.contains("mesh.convert"), "{pick}: {err}");
+            assert!(!err.contains("no longer exists"), "{pick}: {err}");
+        }
+        // A point off every body still reports no face at that point.
+        let nowhere = s.execute("canvas.decal", &json!({"path": img, "face": [200, 200, 200], "width": 10})).unwrap_err().to_string();
+        assert!(nowhere.contains("no face of a body is at [200, 200, 200]"), "{nowhere}");
+
+        // Converting the mesh to a solid lets the decal attach cleanly.
+        s.execute("mesh.convert", &json!({"body": body})).unwrap();
+        assert!(s.execute("canvas.decal", &json!({"path": img, "face": [50, 30, 10], "width": 10})).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Where a point of the plane is on the image, as fractions (s, t) of its bottom and left
@@ -1317,7 +1389,7 @@ mod tests {
     /// A canvas's world corners as the viewport and URDF export take them.
     fn world_corners(s: &Session, id: u64) -> [cad_values::Vec3; 4] {
         let (vals, _) = s.doc.param_values();
-        let c = s.doc.canvases.iter().find(|c| c.id == id).unwrap();
+        let c = s.doc.canvases.iter().find(|c| c.id == ObjectId::numbered(id)).unwrap();
         s.doc.canvas_corners(&vals, c, &s.model.state()).unwrap()
     }
 
@@ -1373,7 +1445,7 @@ mod tests {
         .unwrap();
         assert!(near(world_corners(&s, id)[3], [0.0, 30.0, 0.0]), "{:?}", world_corners(&s, id));
         s.execute("canvas.edit", &json!({"canvas": id, "anchor": null, "center": [1, 1]})).unwrap();
-        let c = s.doc.canvases.iter().find(|c| c.id == id).unwrap();
+        let c = s.doc.canvases.iter().find(|c| c.id == ObjectId::numbered(id)).unwrap();
         assert!(c.anchor.is_none() && c.center == Vec2::new(1.0, 1.0));
     }
 
@@ -1389,7 +1461,7 @@ mod tests {
             let id = r["canvas"].as_u64().unwrap();
             let before = world_corners(&s, id);
             let framed = s.execute("canvas.frame_sketch", &json!({"canvas": id})).unwrap();
-            let c = s.doc.canvases.iter().find(|c| c.id == id).unwrap();
+            let c = s.doc.canvases.iter().find(|c| c.id == ObjectId::numbered(id)).unwrap();
             let anchor = c.anchor.clone().unwrap();
             assert_eq!(Some(anchor.sketch), framed["sketch"].as_u64());
             assert_eq!(anchor.top_left.as_deref(), framed["top_left"].as_str());

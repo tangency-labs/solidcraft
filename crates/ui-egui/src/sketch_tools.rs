@@ -2131,7 +2131,7 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
                 IMAGE.with(|i| *i.borrow_mut() = None);
                 app.tool = None;
                 // A framed image is placed and sized by its rectangle's constraints, not the card.
-                if let Some(id) = v["canvas"].as_u64().filter(|_| v.get("frame").is_none()) {
+                if let Some(id) = v.get("canvas").and_then(solidcraft_engine::doc::ids::ObjectId::from_json).filter(|_| v.get("frame").is_none()) {
                     app.tree.canvas_panel = Some(crate::browser::CanvasPanel::new(app, id, false));
                 }
             }
@@ -2487,12 +2487,19 @@ pub(crate) fn drop_gone_picks(app: &SolveApp, t: &mut Tool) -> bool {
     // A dimension also picks a line's middle as `mid:<line>`, which stands while its line does.
     let stands = |id: &str| {
         ss.sketch.curve_index(id).is_some()
-            || (ss.sketch.is_drawn_line(id) && crate::tools::takes_drawn_3d_line(t.cmd))
+            || crate::tools::takes_drawn_3d_curve(t.cmd, Some(&ss.sketch), id)
             // A node of a drawn 3D curve, `<wire>.<index>`, for the tools that take one (#29210).
             || (ss.sketch.wire_point(id).is_some() && crate::tools::takes_drawn_3d_point(t.cmd))
+            // A corner added with Include 3D Geometry, a one-point linked wire (#29215, #30208).
+            || (crate::tools::takes_drawn_3d_point(t.cmd) && ss.sketch.wires.iter().any(|w| w.id == id && w.link.is_some() && w.pts.len() == 1))
             || ss.sketch.resolve_point(id).is_some()
             || id.strip_prefix("mid:").is_some_and(|line| ss.sketch.curve_index(line).is_some())
             || matches!(id, "x" | "y")
+            || (crate::tools::takes_plane_pick(t.cmd)
+                && (solidcraft_engine::sketch::OriginPlane::from_name(id).is_some()
+                    || app.session.doc.features.iter().any(|f| {
+                        matches!(f.kind, solidcraft_engine::doc::FeatureKind::ConstructionPlane { .. }) && f.name == id
+                    })))
             || id.starts_with('{')
     };
     // Horizontal and Vertical keep their first point, a point's id or a line's middle, until
@@ -2544,7 +2551,8 @@ pub(crate) fn keep_on_right_click(app: &mut SolveApp) -> bool {
     app.tool.as_mut().is_some_and(|t| std::mem::take(&mut t.picks_dropped) && t.picks.is_empty())
 }
 
-/// Where on the active sketch the hit for entity `id` is, in sketch coordinates.
+/// Where on the active sketch the hit for entity `id` is, in sketch coordinates. A body's edge is
+/// named by its reference ([`model_ref`]), and its place is the click's, seen square to the sketch.
 pub(crate) fn hit_place(app: &SolveApp, hits: &[Hit], id: &str) -> Option<Vec2> {
     let sid = active_sketch(app)?;
     let st = crate::open_meshing::session_world(&app.session);
@@ -2552,6 +2560,19 @@ pub(crate) fn hit_place(app: &SolveApp, hits: &[Hit], id: &str) -> Option<Vec2> 
     hits.iter().find_map(|h| match h {
         Hit::SketchPoint { sketch, id: hit, at } if *sketch == sid && hit == id => Some(*at),
         Hit::SketchCurve { sketch, id: hit, point, .. } if *sketch == sid && hit == id => Some(plane.to_local(*point)),
+        Hit::Edge { point, .. } if model_ref(app, h).map(|r| r.to_string()).as_deref() == Some(id) => Some(plane.to_local(*point)),
+        _ => None,
+    })
+}
+
+/// Where on the active sketch the click on another sketch's curve is, in sketch coordinates: that
+/// curve is picked as its projection, which the hits do not name.
+pub(crate) fn foreign_curve_place(app: &SolveApp, hits: &[Hit]) -> Option<Vec2> {
+    let sid = active_sketch(app)?;
+    let st = crate::open_meshing::session_world(&app.session);
+    let plane = st.sketch(sid)?.plane;
+    hits.iter().find_map(|h| match h {
+        Hit::SketchCurve { sketch, point, .. } if *sketch != sid => Some(plane.to_local(*point)),
         _ => None,
     })
 }
