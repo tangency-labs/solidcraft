@@ -2122,6 +2122,24 @@ pub(super) fn append_extrude_advice(s: &Session, params: &Value, reply: &mut Val
              To join the rim instead, set `profiles` to `[{\"point\":[x,y]}]` with a point between the two loops.",
         );
     }
+    // A profile with next to no area (a triangle whose sides are 40, 70 and 30 lies flat) builds
+    // as a sliver the solver's tolerance leaves, with nothing to say so (#34691).
+    if let FeatureKind::Extrude { sketch, profiles: ProfileSel::All, thin: None, .. } = &feature.kind
+        && s.model.state().sketch(sketch.0).is_some_and(|ss| ss.profiles.iter().any(is_flat_profile))
+    {
+        append_reply_warning(
+            reply,
+            "A profile of the sketch has next to no area (its sides lie almost on a line), so the extrude makes only a sliver. \
+             Check the sketch's dimensions: the sides of a triangle must be shorter together than the longest is long.",
+        );
+    }
+}
+
+/// Whether `p`'s area is a millionth of its outline's length squared or less: a flat profile,
+/// not a thin strip (a 1000 by 0.0005 mm strip is about that).
+fn is_flat_profile(p: &solidcraft_sketch::Profile) -> bool {
+    let outline: f64 = p.region.outer.segs.iter().map(cad_values::Seg2::length).sum();
+    outline.is_finite() && outline > 0.0 && p.area.abs() <= 1e-6 * outline * outline
 }
 
 /// A projected outline and its inward offset (#32645). The solved profiles must show just the
