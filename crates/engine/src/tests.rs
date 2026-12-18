@@ -4893,6 +4893,27 @@ fn press_pull_on_a_fillet_with_a_radius_per_edge_changes_it() {
     }
 }
 
+/// The feature behind a face, for Press Pull and Resize: a copy's face names the feature it copies
+/// and the pattern that copied it; the copied feature's own face names no pattern.
+#[test]
+fn face_feature_names_the_feature_and_the_pattern_that_copied_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    let hole = run(&mut s, "solid.hole", json!({"position": [10, 15, 20], "diameter": 4, "depth": 10, "name": "H"}))["feature"].as_u64().unwrap();
+    let row = run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "Row"}))["feature"]
+        .as_u64()
+        .unwrap();
+    // A point on each bore, 2 mm from its axis.
+    let on = |x: f64| crate::cmd::face_feature(&s, cad_values::Vec3::new(x + 2.0, 15.0, 15.0), None).unwrap().unwrap();
+    let copy = on(30.0);
+    assert_eq!((copy.feature, copy.copied_by), (hole, Some(row)), "the third bore");
+    let seed = on(10.0);
+    assert_eq!((seed.feature, seed.copied_by), (hole, None), "the hole's own bore");
+    // The box's side was made by the box, and nothing copied it.
+    let side = crate::cmd::face_feature(&s, cad_values::Vec3::new(20.0, 0.0, 10.0), None).unwrap().unwrap();
+    assert_eq!((side.feature, side.copied_by), (s.doc.features[0].id, None));
+}
+
 /// Press Pull on a vertex chamfer's face changes its distances. It was refused: "that face is not a
 /// fillet's or a chamfer's".
 #[test]
