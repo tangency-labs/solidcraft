@@ -4829,6 +4829,7 @@ impl Session {
         }
         let mut pins: Vec<(u64, Vec<String>)> = Vec::new();
         let mut kept_pins: Vec<(u64, Vec<String>)> = Vec::new();
+        let mut piece_pins: Vec<(u64, Vec<(u64, String)>)> = Vec::new();
         let mut reserve: Vec<String> = Vec::new();
         // The names of the bodies each feature made, kept with the state they were read from:
         // every command pins, and reading them again searched every result's bodies (features ×
@@ -4864,6 +4865,13 @@ impl Session {
             // The material a cut kept keeps its names in a list of its own (#29393).
             if let Some(names) = f.kept_names_pinned(&kept) {
                 kept_pins.push((f.id, names));
+            }
+            // What a cut decided the first time it split bodies, the piece that kept the name or
+            // the face order: it holds from now on (#29302).
+            if f.name_kept_by.as_ref().is_some_and(Vec::is_empty)
+                && let Some(kept_by) = r.state.name_kept_by(f.id)
+            {
+                piece_pins.push((f.id, kept_by.to_vec()));
             }
             // A pattern of several bodies stores its names source by source, so after its count
             // changes they are stored again as the copies have them now (#12114). Filled in
@@ -4933,11 +4941,11 @@ impl Session {
             }
         }
         self.made_bodies = made_bodies;
-        if pins.is_empty() && kept_pins.is_empty() && reserve.is_empty() {
+        if pins.is_empty() && kept_pins.is_empty() && piece_pins.is_empty() && reserve.is_empty() {
             return;
         }
         // The fingerprints that stand: taken before the pins change the design.
-        let renamed: Vec<u64> = pins.iter().chain(&kept_pins).map(|(id, _)| *id).collect();
+        let renamed: Vec<u64> = pins.iter().chain(&kept_pins).map(|(id, _)| *id).chain(piece_pins.iter().map(|(id, _)| *id)).collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
         for (id, names) in pins {
@@ -4950,6 +4958,12 @@ impl Session {
         for (id, names) in kept_pins {
             if let Some(f) = doc.feature_mut(id) {
                 f.kept_names = names;
+            }
+        }
+        for (id, kept_by) in piece_pins {
+            if let Some(f) = doc.feature_mut(id) {
+                // Nothing kept: the face order, as older cuts have it.
+                f.name_kept_by = (!kept_by.is_empty()).then_some(kept_by);
             }
         }
         doc.reserved_body_names.extend(reserve);

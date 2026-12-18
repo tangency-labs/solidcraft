@@ -2165,7 +2165,15 @@ fn mutual_trim(
     let (ta, tb) = (Traced::step(ta, &[&a.traced()]), Traced::step(tb, &[&shown]));
     if stitch {
         let sewn = kernel::stitch(&[&ta.body, &tb.body], 0.0)?;
-        if sewn.edge_count() >= ta.body.edge_count() + tb.body.edge_count() {
+        // Sewn is an edge between a face of one and a face of the other. Counting edges misses
+        // it where one cut is longer than the other: the stitch splits the longer one where the
+        // shorter ends, and the sewn body then has more edges than the two had (#32972). Where
+        // the stitch's history can't say which faces came from which, the count decides as before.
+        let met = match kernel::sewn_seams(&sewn) {
+            Ok(seams) => !seams.is_empty(),
+            Err(_) => sewn.edge_count() < ta.body.edge_count() + tb.body.edge_count(),
+        };
+        if !met {
             return Err(DocError::Invalid("the trimmed surfaces don't meet along an edge: they can't be stitched".into()));
         }
         let sewn = Traced::step(sewn, &[&ta, &tb]);
