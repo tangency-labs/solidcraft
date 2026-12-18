@@ -9944,6 +9944,7 @@ impl OffsetGeometryCreation {
         brep: &mut impl OffsetBrep<O>,
         offset_edgeuse: O,
         other_offset_edgeuse: O,
+        original: Option<(O, &dyn Fn(O) -> bool)>,
     ) -> Result<O> {
         let mut rails = Vec::with_capacity(2);
         for eu in [offset_edgeuse, other_offset_edgeuse] {
@@ -9956,6 +9957,12 @@ impl OffsetGeometryCreation {
             let rail = match curve_of(brep, h)?.kind() {
                 CurveKind::BSpline(b) => b.clone(),
                 _ => return Err(dangling("trimmed NURBS curve is not a B-spline")),
+            };
+            let rail = match original {
+                Some((orig_edge, moves)) => {
+                    self.fit_rail_ends(k, brep, orig_edge, moves, edge, rail)?
+                }
+                None => rail,
             };
             rails.push(rail);
         }
@@ -10000,6 +10007,192 @@ impl OffsetGeometryCreation {
 
         let wall = BSplineSurface::create_ruled_surface(&rail1, &rail2, SurfParamType::U)?;
         store_surface(brep, Surface::from(wall))
+    }
+
+    /// Not upstream (SCX catalogue 237, #34024): `rail`, the curve of a step wall's edge
+    /// `edge` (of face `face`), with each end moved along the curve onto the surface of the
+    /// face beside the edge's vertex there. The edge's curve is the moved face's edge lifted
+    /// along the face's normal, so its end lies on the moved face's new surface but, where
+    /// the normal leans along the edge (a split cone face's edge reaching its top), not on
+    /// the face it ends at: the wall would rise past that face. Each end whose vertex has
+    /// one other face (beside its other edges) with an analytic surface, and lies off that
+    /// surface by more than the edge's tolerance, is moved to the curve's crossing of the
+    /// surface nearest it, within a stretch past the end of four times the offset distance
+    /// and the end's own distance from the surface (the curve extended there, `G1`); an end
+    /// with no such crossing, or no such face, stays.
+    ///
+    /// # Errors
+    ///
+    /// Those of the topology reads, the evaluations, the extension and the trim.
+    fn fit_rail_ends<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        orig_edge: O,
+        moves: &dyn Fn(O) -> bool,
+        edge: O,
+        rail: BSplineCurve,
+    ) -> Result<BSplineCurve> {
+        use crate::nurbs::crv_adv::p1::CurveEnd;
+        /// The steps a rail's crossing of a neighbour's surface is looked for in.
+        const STEPS: u32 = 256;
+        let tol = max2(brep.edge_tolerance(edge)?, self.this_approx_tol_3d);
+        let Some(start) = brep.edge_vertex(edge)? else {
+            return Ok(rail);
+        };
+        let end = brep.edge_other_vertex(edge, start)?;
+        // the original edge's vertices, each paired with the end of this edge it became
+        let Some(o_start) = brep.edge_vertex(orig_edge)? else {
+            return Ok(rail);
+        };
+        let o_end = brep.edge_other_vertex(orig_edge, o_start)?;
+        let own_faces = brep.edge_faces(orig_edge)?;
+        let mut rail = rail;
+        let mut moved: Vec<(O, Point3)> = Vec::new();
+        for vertex in [Some(start), end].into_iter().flatten() {
+            let at = brep.vertex_point(vertex)?;
+            let orig_vertex = match o_end {
+                Some(oe) => {
+                    let d0 = distance(brep.vertex_point(o_start)?, at);
+                    let d1 = distance(brep.vertex_point(oe)?, at);
+                    if d0 <= d1 {
+                        o_start
+                    } else {
+                        oe
+                    }
+                }
+                None => o_start,
+            };
+            // the one analytic surface of the faces at the original vertex beside the
+            // edge's own: faces the operation keeps on their surfaces
+            let mut beside: Option<Implicit> = None;
+            let mut several = false;
+            for other in brep.vertex_edges(orig_vertex)? {
+                if other == orig_edge {
+                    continue;
+                }
+                for f in brep.edge_faces(other)? {
+                    if own_faces.contains(&f) {
+                        continue;
+                    }
+                    let Some(sh) = brep.face_surface(f)? else {
+                        continue;
+                    };
+                    let support = if moves(f) {
+                        None
+                    } else {
+                        AnalyticSupport::of(surface_of(brep, sh)?)
+                    };
+                    let Some(support) = support else {
+                        several = true;
+                        continue;
+                    };
+                    let implicit = support.implicit();
+                    match beside {
+                        Some(b) if b != implicit => several = true,
+                        _ => beside = Some(implicit),
+                    }
+                }
+            }
+            let Some(surface) = beside.filter(|_| !several) else {
+                continue;
+            };
+            let ivl = rail.natural_interval();
+            let (p0, p1) = (
+                rail.evaluate_point(ivl.min())?,
+                rail.evaluate_point(ivl.max())?,
+            );
+            let which = if distance(p0, at) <= distance(p1, at) {
+                CurveEnd::Start
+            } else {
+                CurveEnd::End
+            };
+            let p = if which == CurveEnd::Start { p0 } else { p1 };
+            let off = surface.signed_distance(p);
+            if off.abs() <= tol {
+                continue;
+            }
+            let reach = 4.0 * self.offset_distance.abs() + 2.0 * off.abs();
+            let Some(ext) =
+                rail.create_extended_curve_by_distance(reach, which, ContinuityType::G1)?
+            else {
+                continue;
+            };
+            let e_ivl = ext.natural_interval();
+            // the parameter of the kept (far) end on the extended curve
+            let far = if which == CurveEnd::Start {
+                e_ivl.max()
+            } else {
+                e_ivl.min()
+            };
+            let near = if which == CurveEnd::Start {
+                e_ivl.min()
+            } else {
+                e_ivl.max()
+            };
+            // the crossing nearest the old end: sign changes of the signed distance in
+            // `STEPS` steps from the extended end inward, each refined by bisection
+            let at_t =
+                |t: f64| -> Result<f64> { Ok(surface.signed_distance(ext.evaluate_point(t)?)) };
+            let mut best: Option<(f64, f64)> = None;
+            let mut t_prev = near;
+            let mut s_prev = at_t(near)?;
+            for ii in 1..=STEPS {
+                let t = near + (far - near) * f64::from(ii) / f64::from(STEPS);
+                let s_now = at_t(t)?;
+                if (s_prev <= 0.0) != (s_now <= 0.0) {
+                    let (mut lo, mut hi, mut s_lo) = (t_prev, t, s_prev);
+                    for _ in 0..64 {
+                        let mid = 0.5 * (lo + hi);
+                        let s_mid = at_t(mid)?;
+                        if (s_mid <= 0.0) == (s_lo <= 0.0) {
+                            lo = mid;
+                            s_lo = s_mid;
+                        } else {
+                            hi = mid;
+                        }
+                    }
+                    let root = 0.5 * (lo + hi);
+                    let gap = distance(ext.evaluate_point(root)?, p);
+                    // a crossing farther from the old end than the stretch searched past it
+                    // is no fit of this end: the end stays as it was
+                    if gap > reach {
+                        t_prev = t;
+                        s_prev = s_now;
+                        continue;
+                    }
+                    if best.is_none_or(|(_, g)| gap < g) {
+                        best = Some((root, gap));
+                    }
+                }
+                t_prev = t;
+                s_prev = s_now;
+            }
+            let Some((root, _)) = best else {
+                continue;
+            };
+            let mut keep = if which == CurveEnd::Start {
+                Extent1d::from_min_max(root, far)
+            } else {
+                Extent1d::from_min_max(far, root)
+            };
+            let mut fitted = ext;
+            fitted.trim(k, &mut keep, TrimMode::Silent)?;
+            moved.push((vertex, fitted.evaluate_point(root)?));
+            rail = fitted;
+        }
+        // the edge follows its rail, and its moved vertices sit on the faces beside them
+        if !moved.is_empty() {
+            let Some(h) = brep.insert_curve(Curve::from(rail.clone())) else {
+                return Err(dangling("curve store is full"));
+            };
+            brep.edge_set_curve(k, edge, h)?;
+            brep.set_edge_interval(edge, rail.natural_interval())?;
+            for (vertex, point) in moved {
+                brep.set_vertex_point(k, vertex, point)?;
+            }
+        }
+        Ok(rail)
     }
 
     /// `EdgeuseOffset(ctx, exec, cpOriginalEdgeuse, cpOtherOriginalEdgeuse,
@@ -10119,7 +10312,13 @@ impl OffsetGeometryCreation {
             if tan_sec && !lamina && executive.is_local_operation() {
                 if let (Some(off), Some(other_off)) = (offset_edgeuse, other_offset_edgeuse) {
                     if self.is_step_across_edge(k, brep, off, other_off)? {
-                        out.surface = Some(self.create_step_wall(k, brep, off, other_off)?);
+                        out.surface = Some(self.create_step_wall(
+                            k,
+                            brep,
+                            off,
+                            other_off,
+                            Some((orig_edge, &|f| executive.moves_face_surface(f))),
+                        )?);
                         out.closing_wall = true;
                         return Ok(out);
                     }
