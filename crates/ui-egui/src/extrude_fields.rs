@@ -172,7 +172,7 @@ fn project<'a>(
     let mut operations = Vec::new();
     let mut children = Vec::new();
     for slot in Slot::ALL {
-        let Some((raw, value)) = source(slot) else { continue };
+        let Some((raw, mut value)) = source(slot) else { continue };
         let field = slot.field(surface)?;
         let angle = matches!(slot, Slot::Taper | Slot::Taper2);
         let mut binding = if angle { Binding::angle(field.clone()) } else { Binding::length(field.clone()) };
@@ -187,8 +187,17 @@ fn project<'a>(
         } else {
             let Some((datum, axis, limits)) = geometry(slot) else { continue };
             if let Some((min, max)) = limits {
+                if !min.is_finite() || !max.is_finite() || min > max {
+                    continue;
+                }
                 binding.min = Some(min);
                 binding.max = Some(max);
+                // Keep the grip at the nearest reachable stop so an
+                // out-of-range taper can be dragged back. Only the
+                // projection changes. The dialog still owns the formula.
+                if angle && value.is_finite() {
+                    value = value.clamp(min, max);
+                }
             }
             if !binding.accepts(value) {
                 continue;

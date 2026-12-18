@@ -4568,11 +4568,10 @@ pub fn overlay(app: &SolveApp, painter: &egui::Painter, proj: &Proj, d: &mut Dia
         glyph(painter, proj, s, *c, app.cam.half_height(), two.then_some(tag.as_str()));
     }
     if offsets_shown
-        && !crate::joint_handles::offsets::showing(app)
         && let [_, (component_2, _)] = picked.as_slice()
         && let Some(axes) = offset_axes(a_normal.unwrap_or(component_2.z))
     {
-        offset_arrows(painter, proj, component_2.at, axes, app.cam.half_height());
+        offset_arrows(painter, proj, component_2.at, axes, app.cam.half_height(), crate::joint_handles::offsets::lateral_grips(app));
     }
     for (s, c) in &midplane_glyphs {
         glyph(painter, proj, s, *c, app.cam.half_height(), None);
@@ -4683,11 +4682,14 @@ fn solved_a_normal(app: &SolveApp, d: &Dialog) -> Option<Vec3> {
 
 /// Which way Offset X and Offset Y move Component 1: arrows in the X and Y axis colours along
 /// `axes` from Component 2's origin `at` (#23822).
-fn offset_arrows(painter: &egui::Painter, proj: &Proj, at: Vec3, axes: [Vec3; 2], half_height: f64) {
+fn offset_arrows(painter: &egui::Painter, proj: &Proj, at: Vec3, axes: [Vec3; 2], half_height: f64, grips: [bool; 2]) {
     let t = Tokens::get();
     let Some(from) = proj.to_screen(at) else { return };
     let len = half_height * 2.0 * 0.06 * 1.5;
-    for (dir, col) in axes.into_iter().zip([t.axis_x, t.axis_y]) {
+    for ((dir, col), grip) in axes.into_iter().zip([t.axis_x, t.axis_y]).zip(grips) {
+        if grip {
+            continue;
+        }
         let Some(to) = proj.to_screen(at + dir * len) else { continue };
         painter.arrow(from, to - from, Stroke::new(3.5, t.icons.marker_halo));
         painter.arrow(from, to - from, Stroke::new(1.5, col));

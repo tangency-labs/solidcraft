@@ -1985,6 +1985,51 @@ fn viewport_manipulation_input(
         assert_eq!(value, Candidate::Span(18.));
     }
 
+    // A whole drag in one frame must wait for the host to open its fresh queue.
+    {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(point), PointerFrame::default());
+        let mut events = pointer(point, true);
+        events.extend(motion(destination));
+        events.extend(pointer(destination, false));
+        events.extend(motion(point));
+        assert!(matches!(frame(&mut h, &mut router, events, PointerFrame::default()), Route::Pending));
+        assert_eq!(router.pending_key(), Some(key));
+        assert!(queue.drain().is_empty());
+        let mut fresh = IntentQueue::new();
+        let host = fresh.sink(HostInstance::default());
+        let route = router.finish_pending(index, &h.app, &host, Snap::Step(1.), |k| k == key).unwrap();
+        assert!(matches!(route,Route::Commit(Candidate::Span(n)) if n == 18.0));
+        assert!(router.pending_key().is_none() && router.drag().is_none());
+        let messages = fresh.drain();
+        assert_eq!(messages.len(), 2);
+        let Act::Canvas(begin) = &messages[0].intent.act else { panic!("expected canvas") };
+        assert!(matches!(serde_json::from_value::<Edit>(begin.clone()).unwrap(), Edit::Begin { .. }));
+        assert_eq!(messages[1].intent.phase, solidcraft_ui_intent::Phase::Commit);
+        assert!(queue.drain().is_empty());
+    }
+
+    // Only the two button edges belong to this click. Its final hover
+    // falls outside the pane, and cannot steal a verified grip click.
+    for covered in [false, true] {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(point), PointerFrame::default());
+        let mut events = pointer(point, true);
+        let up = point + vec2(1., 0.);
+        if covered {
+            h.app.viewport.host_confirm = Some(Rect::from_center_size(up, vec2(0.5, 0.5)));
+        }
+        events.extend(pointer(up, false));
+        events.extend(motion(rect.right_center() + vec2(30., 0.)));
+        let route = frame(&mut h, &mut router, events, PointerFrame::default());
+        if covered {
+            assert!(matches!(route, Route::Pass | Route::Cancelled));
+        } else {
+            assert!(matches!(route,Route::Exact(k) if k == *key));
+        }
+        assert!(queue.drain().is_empty());
+    }
+
     // Up settles the previous capture, even if a new press and motion
     // are already queued. Only the old gesture's release position counts.
     for native in [false, true] {
@@ -2044,6 +2089,29 @@ fn viewport_manipulation_input(
         };
         assert!(last.abs() > 4.0 && first * last > 0.0, "{first} to {last}");
         assert_eq!(queue.drain().len(), 1);
+        if !release {
+            router.cancel().unwrap();
+            assert_eq!(queue.drain().len(), 1);
+        }
+    }
+    // The first +135 degrees arrive with Down, before Begin. The next
+    // +90 must continue that winding instead of taking the short way back.
+    for release in [false, true] {
+        let (mut h, mut router) = ready();
+        frame(&mut h, &mut router, motion(start), PointerFrame::default());
+        let mut events = pointer(start, true);
+        events.extend(motion(b));
+        assert!(matches!(frame(&mut h, &mut router, events, PointerFrame::default()), Route::Pending));
+        assert!(queue.drain().is_empty());
+        let events = if release { pointer(c, false) } else { motion(c) };
+        let route = frame(&mut h, &mut router, events, PointerFrame::default());
+        let angle = match route {
+            Route::Live(Candidate::Turn(n)) if !release => n,
+            Route::Commit(Candidate::Turn(n)) if release => n,
+            _ => panic!("missing pending turn"),
+        };
+        assert!(angle.abs() > 3.5, "{angle}");
+        assert_eq!(queue.drain().len(), 2);
         if !release {
             router.cancel().unwrap();
             assert_eq!(queue.drain().len(), 1);

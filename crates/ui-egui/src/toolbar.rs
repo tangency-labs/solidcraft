@@ -3822,6 +3822,10 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         match k {
             Key::Escape => {
                 app.esc_handled = true;
+                if app.viewport.dimension_selection.cancel_label() {
+                    app.last_escape = None;
+                    continue;
+                }
                 if crate::render_workspace::result_active(app) {
                     crate::keymap::press(app, "Escape", repeat);
                     continue;

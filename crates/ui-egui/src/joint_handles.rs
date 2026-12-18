@@ -1056,6 +1056,20 @@ mod tests {
     }
 
     #[test]
+    fn linked_joint_offset_keeps_its_passive_direction_cue() {
+        let (mut h, id) = assembly("revolute", Vec3::Z, false);
+        h.app.run("parameters.add", json!({"name":"gap","expression":"5 mm"})).unwrap();
+        h.app.dialog = crate::dialogs_assembly::edit_joint(&h.app, id);
+        let crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(form)) = &mut h.app.dialog.as_mut().unwrap().kind else {
+            panic!("joint dialog")
+        };
+        form.offset[0] = "gap".into();
+        form.offset[1] = "10 mm".into();
+        h.frames(5);
+        assert_eq!(offsets::lateral_grips(&h.app), [false, true]);
+    }
+
+    #[test]
     fn hinge_offsets_drag_cancels_the_draft_without_driving_the_joint() {
         let (mut h, id) = assembly("revolute", Vec3::Z, false);
         h.app.run("joint.edit", json!({"joint":id,"offset_x":"5 mm","angle":"35 deg"})).unwrap();

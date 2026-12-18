@@ -701,3 +701,29 @@ fn dial_restores_an_off_grid_start_but_commits_a_full_revolution() {
     let Candidate::Turn(value) = dial.resolve_dial(Sample::Point(X), step).unwrap() else { panic!() };
     close(value, 370f64.to_radians());
 }
+
+#[test]
+fn orientation_targets_preserve_both_authored_seam_values() {
+    let mut set = description(Motion::Turn { angle: id("angle"), axis: Z, domain: TurnDomain::Orientation });
+    set.bindings[2].min = Some(-PI);
+    set.bindings[2].max = Some(PI);
+    let at = Sample::Point(X);
+    let mut resolver = Resolver::begin(&set, &id("edit"), Candidate::Turn(PI), at).unwrap();
+    for (target, wanted) in [(0., PI), (PI, PI), (-PI, -PI)] {
+        let snap = Snap::Targets { values: &[target], tolerance: 0.01 };
+        assert_eq!(resolver.resolve(at, snap), Ok(Candidate::Turn(wanted)));
+    }
+}
+
+#[test]
+fn dial_restores_a_grab_without_a_legal_grid_tick() {
+    let mut set = description(Motion::Turn { angle: id("angle"), axis: Z, domain: TurnDomain::Accumulated });
+    set.bindings[2].min = Some(0.21);
+    set.bindings[2].max = Some(0.22);
+    let at = Sample::Point(X);
+    let initial = Candidate::Turn(0.215);
+    let mut resolver = Resolver::begin(&set, &id("edit"), initial, at).unwrap();
+    assert_eq!(resolver.resolve_dial(at, Snap::Step(0.)), Err(InvalidSnap));
+    assert_eq!(resolver.resolve_dial(Sample::Point(Y), Snap::Step(0.1)), Err(InvalidSnap));
+    assert_eq!(resolver.resolve_dial(at, Snap::Step(0.1)), Ok(initial));
+}

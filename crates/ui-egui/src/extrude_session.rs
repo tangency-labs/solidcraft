@@ -15,6 +15,7 @@ pub(crate) struct State {
 }
 
 struct Transaction {
+    session: u64,
     opened: u64,
     document: u64,
     mode: Mode,
@@ -57,8 +58,12 @@ fn picks(d: &Dialog) -> impl Iterator<Item = (&'static str, &[Sel])> {
 
 impl Transaction {
     fn matches(&self, app: &SolveApp, d: &Dialog) -> bool {
-        self.opened == d.opened
-            && self.document == app.session.revision
+        self.document == app.session.revision && self.same_target(app, d)
+    }
+
+    fn same_target(&self, app: &SolveApp, d: &Dialog) -> bool {
+        self.session == app.session.uid
+            && self.opened == d.opened
             && mode(d).as_ref() == Some(&self.mode)
             && picks(d).eq(self.picks.iter().map(|(label, items)| (*label, items.as_slice())))
     }
@@ -87,6 +92,7 @@ pub(crate) fn open(app: &mut SolveApp, canvas: &Node) -> Result<InstanceEpoch, S
         return Err("stale Extrude description".into());
     }
     let transaction = Transaction {
+        session: app.session.uid,
         opened: d.opened,
         document: app.session.revision,
         mode: mode(d).ok_or("missing Extrude mode")?,
@@ -223,7 +229,10 @@ pub(crate) fn commit_expression(app: &mut SolveApp, canvas: &Node, slot: Slot, t
 fn drain(app: &mut SolveApp, step: Option<f64>, authored: Option<&str>) -> Result<(), String> {
     let mut transaction = app.extrude_session.transaction.take().ok_or("no Extrude transaction")?;
     if app.applying.is_some() || !app.dialog.as_ref().is_some_and(|d| transaction.matches(app, d)) {
-        app.extrude_session.queue = IntentQueue::new();
+        // A document edit can invalidate a release while its dialog
+        // still displays the last live sample. Cancel against its owner.
+        app.extrude_session.transaction = Some(transaction);
+        cancel(app);
         return Err("Extrude target changed".into());
     }
     let mut dialog = app.dialog.take();
@@ -253,10 +262,16 @@ fn drain(app: &mut SolveApp, step: Option<f64>, authored: Option<&str>) -> Resul
 pub(crate) fn cancel(app: &mut SolveApp) {
     app.extrude_session.queue = IntentQueue::new();
     if let Some(mut transaction) = app.extrude_session.transaction.take()
-        && app.dialog.as_ref().is_some_and(|d| transaction.matches(app, d))
+        && app.dialog.as_ref().is_some_and(|d| transaction.same_target(app, d))
         && app.applying.is_none()
     {
-        transaction.edit.with_draft(&mut app.dialog, |edit| edit.disconnect(HostInstance::default()));
-        app.extrude_session.transaction = Some(transaction);
+        if transaction.edit.with_draft(&mut app.dialog, |edit| edit.disconnect(HostInstance::default()))
+            && let Some(d) = app.dialog.as_mut()
+        {
+            d.drag_undo.cancel_handle();
+        }
+        if transaction.document == app.session.revision {
+            app.extrude_session.transaction = Some(transaction);
+        }
     }
 }

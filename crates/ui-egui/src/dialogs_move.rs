@@ -1836,7 +1836,15 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
                 }
                 let requested = v0[i] + delta;
                 let clamped = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, requested);
-                *slot = if clamped != requested { crate::length_input::model(&app.session.doc, clamped) } else { fmt_drag(clamped) };
+                // The shared resolver may have reached the exact stop
+                // before this reducer sees the drag. Display rounding must
+                // not turn a non-grid limit back into an interior value.
+                let at_stop = j.limits.get(idx).copied().flatten().is_some_and(|(lo, hi)| {
+                    let base = j.base_values.get(idx).copied().unwrap_or_default();
+                    let delta = |stop: f64| if j.as_b { stop - base } else { base - stop };
+                    clamped == delta(lo) || clamped == delta(hi)
+                });
+                *slot = if at_stop || clamped != requested { crate::length_input::model(&app.session.doc, clamped) } else { fmt_drag(clamped) };
             }
         }
         (Change::Rotate { axis, angle }, MoveConstraint::SingleJoint(j)) => {

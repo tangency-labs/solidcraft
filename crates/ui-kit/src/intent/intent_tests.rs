@@ -1028,6 +1028,27 @@ fn selection_dimensions_edit_one_driver_and_reveal_its_linked_result() {
             Measurement { id: DimensionId { owner: id("feature/1"), local: b.field.clone() }, field: Some(b.field.clone()), published: false },
         )
     });
+    // Refresh a focused fallback. Its next submit must use the revision
+    // of the displayed value, even though focus never changed.
+    let mut test = Test::new(number("on_submit"));
+    test.d.root = canvas.clone();
+    let depth_id = children[0].id.clone();
+    test.state.apply_effects(&test.ctx, &[(test.d.instance.clone(), Effect::FocusRequest { node: depth_id.clone(), reason: FocusReason::User })]);
+    test.frame(vec![]);
+    test.frame(vec![]);
+    let NodeKind::Canvas { fallback, .. } = &mut test.d.root.kind else { panic!() };
+    let NodeKind::Group { children: refreshed, .. } = &mut fallback.kind else { panic!() };
+    let NodeKind::Value(value) = &mut refreshed[0].kind else { panic!() };
+    value.revision = 42;
+    value.value = ValueData::Length(16.0);
+    test.frame(vec![]);
+    assert!(test.ctx.memory(|m| m.has_focus(widget_id(&test.d.instance, &depth_id))));
+    test.replace_text("21");
+    test.frame(key(egui::Key::Enter));
+    let commits: Vec<_> = test.intents().into_iter().filter(|i| i.phase == Phase::Commit && matches!(i.act, Act::SetAt { .. })).collect();
+    assert_eq!(commits.len(), 1);
+    assert_eq!(commits[0].act, Act::SetAt { revision: 42, value: ValueData::Length(21.0) });
+
     let mut selection = Selection::default();
     let mut dims = selection.collect(&module.instance, &bindings, children, &[], reports.clone()).unwrap();
     assert!(dims.activate(&reports[1].1.id));

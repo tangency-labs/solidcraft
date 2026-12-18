@@ -248,6 +248,7 @@ pub(crate) struct Controls {
     exact: Option<exact::Entry>,
     display: Presentation,
     pending: bool,
+    last_arrow: Option<Key>,
     reverse: bool,
     stop: Option<Stop>,
 }
@@ -280,29 +281,46 @@ impl Controls {
 
     fn route(&mut self, app: &mut SolveApp, ui: &egui::Ui, surface: &egui::Response, camera: Navigation) -> Result<bool, String> {
         let sink = session::sink(app);
-        let previous = self.router.drag().and_then(|d| d.active_key()).or_else(|| self.router.pending_key()).and_then(|k| self.display.slot(k));
-        let step = if matches!(previous, Some(Slot::Taper | Slot::Taper2)) { 1f64.to_radians() } else { self.display.step };
-        let input = Input { app, ui, surface, camera, sink: &sink, snap: Snap::Step(step) };
+        let mut previous = self.router.drag().and_then(|d| d.active_key()).or_else(|| self.router.pending_key()).and_then(|k| self.display.slot(k));
+        let snap = |slot| Snap::Step(if matches!(slot, Some(Slot::Taper | Slot::Taper2)) { 1f64.to_radians() } else { self.display.step });
+        let input = Input { app, ui, surface, camera, sink: &sink, snap: snap(previous) };
         self.reverse = false;
         self.stop = None;
         let route = self.router.route(&self.display.index, &input, ui.ctx().cumulative_frame_nr(), |k| self.display.slot(k).is_some())?;
+        let route = if matches!(route, Route::Pending) && !self.pending && self.router.pending_key().is_some() {
+            session::open(app, &self.display.node)?;
+            self.pending = true;
+            previous = self.router.pending_key().and_then(|k| self.display.slot(k));
+            self.router.finish_pending(&self.display.index, app, &session::sink(app), snap(previous), |k| self.display.slot(k).is_some())?
+        } else {
+            route
+        };
         match route {
-            Route::Pass => return Ok(false),
-            Route::Pending => {
-                if !self.pending && self.router.drag().is_none() {
-                    session::open(app, &self.display.node)?;
-                    self.pending = true;
+            Route::Pass => {
+                if ui.input(|i| !i.focused || i.pointer.any_pressed() || i.pointer.any_released()) {
+                    self.last_arrow = None;
                 }
+                return Ok(false);
             }
+            Route::Pending => {}
             Route::Exact(key) => {
                 self.pending = false;
                 session::cancel(app);
+                // The viewport reports clicks on any of its contents.
+                // Reversal requires two taps on this same eligible arrow.
+                let previous_arrow = self.last_arrow.take();
                 if let Some(slot) = self.display.slot(&key) {
-                    self.reverse = matches!(slot, Slot::Distance | Slot::ToOffset) && surface.double_clicked_by(egui::PointerButton::Primary);
+                    if matches!(slot, Slot::Distance | Slot::ToOffset) {
+                        self.reverse = previous_arrow.as_ref() == Some(&key) && surface.double_clicked_by(egui::PointerButton::Primary);
+                        if !self.reverse {
+                            self.last_arrow = Some(key);
+                        }
+                    }
                     self.focus(app, ui.ctx(), slot, true);
                 }
             }
             Route::Choose(choices) => {
+                self.last_arrow = None;
                 let press = Press { view: self.view, point: choices.point, owner: Owner::Primary, precision: choices.precision };
                 let marks = choices
                     .marks
@@ -322,12 +340,14 @@ impl Controls {
                 );
             }
             Route::Cancelled => {
+                self.last_arrow = None;
                 if self.pending || previous.is_some() {
                     session::cancel(app);
                 }
                 self.pending = false;
             }
             Route::Live(value) | Route::Commit(value) => {
+                self.last_arrow = None;
                 self.pending = false;
                 let active =
                     previous.or_else(|| self.router.drag()?.active_key().and_then(|k| self.display.slot(k))).ok_or("lost Extrude operation")?;
@@ -409,6 +429,7 @@ pub(crate) fn cancel_gesture(app: &mut SolveApp) -> bool {
     } else {
         let Some(mut controls) = app.viewport.drag_extrude.controls.take() else { return false };
         if !controls.pending && controls.router.drag().is_none() {
+            controls.last_arrow = None;
             let consumed = controls.exact.take().is_some();
             app.viewport.drag_extrude.controls = Some(controls);
             return consumed;
@@ -465,7 +486,7 @@ pub(crate) fn route(app: &mut SolveApp, ui: &egui::Ui, surface: &egui::Response,
             return false;
         }
         let Some(display) = Presentation::new(app, view, *proj, &instance, pressed) else { return false };
-        let (overlay, exact) = state.map(|s| (s.overlay, s.exact)).unwrap_or_default();
+        let (overlay, exact, last_arrow) = state.map(|s| (s.overlay, s.exact, s.last_arrow)).unwrap_or_default();
         state = Some(Controls {
             view,
             design,
@@ -475,6 +496,7 @@ pub(crate) fn route(app: &mut SolveApp, ui: &egui::Ui, surface: &egui::Response,
             exact,
             display,
             pending: false,
+            last_arrow,
             reverse: false,
             stop: None,
         });

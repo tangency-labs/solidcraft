@@ -1292,6 +1292,13 @@ fn selection_dimensions_resolve_links_and_reject_ambiguous_or_stale_fields() {
     assert!(dims.activate(&reports[0].1.id));
     assert!(matches!(dims.access(), Some(Access::Reveal(n)) if std::ptr::eq(n, &fields[2])));
 
+    let overrides = reports.clone().map(|(_, m)| (m.id, fields[2].id.clone()));
+    let mut dims = selection.collect(&instance, &bindings, &fields, &overrides, reports.clone()).unwrap();
+    assert!(dims.activate(&reports[1].1.id));
+    assert!(matches!(dims.access(), Some(Access::ReadOnly)));
+    assert!(dims.activate(&reports[0].1.id));
+    assert!(matches!(dims.access(), Some(Access::Reveal(n)) if std::ptr::eq(n, &fields[2])));
+
     let mut conflict = report(3);
     conflict.1.id = reports[0].1.id.clone();
     assert!(selection.collect(&instance, &bindings, &fields, &[], [report(0), conflict]).is_err());

@@ -13482,7 +13482,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !axes.contains(a)
             && !crate::joint_handles::start_drag(app, &proj, a)
             && !crate::feature_dims::drag_start(app, &proj, a)
-            && !crate::feature_dims::provider::start_label(app, a)
+            && !crate::feature_dims::provider::start_label(app, &resp, &proj, a)
             && !crate::plane_resize::drag_start(app, &proj, a)
             && !crate::occurrence_drag::start(app, &proj, a)
             && !crate::joint_drag::start(app, &proj, a)
@@ -13586,10 +13586,13 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         crate::feature_dims::drag_end(app);
     }
-    if app.viewport.dimension_selection.moving() {
-        let p = ui.input(|i| i.pointer.interact_pos());
-        app.viewport.dimension_selection.move_label(p, primary_down && !resp.drag_stopped());
-    }
+    let label_owned = crate::feature_dims::provider::move_label(
+        app,
+        ui,
+        &resp,
+        &proj,
+        lost_pull || middle || secondary_down || primary_nav.is_some() || mode.is_some() || held,
+    );
     // Box selection also follows a pen or finger moved on after a hold, including in a tool.
     // Placing the anchor never adds or removes entity picks.
     if app.viewport.pen_sketch_stroke.is_none()
@@ -13610,7 +13613,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::sketch_text_handles::dragging(app)
         && !crate::plane_resize::dragging()
         && !crate::feature_dims::dragging()
-        && !app.viewport.dimension_selection.moving()
+        && !label_owned
     {
         // The release frame (#26394) moves a running box to where the button went up, from the
         // press kept beside it; it never starts one, so a box dropped earlier stays dropped.

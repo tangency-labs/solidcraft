@@ -1385,3 +1385,21 @@ fn the_dialogs_delete_takes_a_saved_sections_cut_off_the_model() {
     assert_eq!(h.app.session.section.len(), 1, "one plane, the dialog's");
     assert!(!h.app.session.doc.saved_sections.iter().any(|x| x.name == "Cut A"), "the deleted section is not saved back");
 }
+
+#[test]
+fn section_keeps_its_pivot_grip_without_translation_arrows() {
+    let mut h = harness();
+    h.app.preferences.viewport_section_status = false;
+    h.app.run("solid.box", json!({"length":40,"width":30,"height":20})).unwrap();
+    h.app.cam = h.app.cam.looking_from(solidcraft_kernel::api::Vec3::Z);
+    h.app.cam.target = solidcraft_kernel::api::Vec3::ZERO;
+    h.app.cam.distance = 220.0;
+    h.app.session.selection = vec![solidcraft_engine::Sel::Plane { name: "XY".into(), feature: None }];
+    h.app.start("inspect.section");
+    h.frames(3);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let triad = crate::dialogs::section_triad(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert!(!crate::gizmo::supports(&proj, &triad, crate::gizmo::Handle::Ball));
+    h.step(&json!({"drag":[{"handle":"move_ball"},{"world":[10.,5.,0.]}],"steps":12})).unwrap();
+    assert!(h.app.dialog.as_ref().unwrap().extra.contains_key("pivot"));
+}

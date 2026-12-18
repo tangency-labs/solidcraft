@@ -249,8 +249,7 @@ struct Shapes {
 fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
     let c = t.center;
     let ball = proj.to_screen(c)?;
-    let mut s =
-        Shapes { arrows: Vec::new(), planes: Vec::new(), rings: Vec::new(), ball, disc: t.translate && t.axes.iter().filter(|a| **a).count() >= 2 };
+    let mut s = Shapes { arrows: Vec::new(), planes: Vec::new(), rings: Vec::new(), ball, disc: true };
     if t.translate {
         for (i, d) in t.frame.iter().enumerate().filter(|(i, _)| t.axes[*i]) {
             if let (Some(a), Some(b)) = (proj.to_screen(c + *d * (0.18 * l)), proj.to_screen(c + *d * l)) {
@@ -369,6 +368,9 @@ fn declared_shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
             && affine::direction_cosine(controls::xyz(x), controls::xyz(y)).is_some_and(|cos| cos.abs() < 0.999)
             && sh.arrows.iter().filter(|(j, _, _, head)| (*j == a || *j == b) && head.is_none()).count() == 2
     });
+    // The legacy Section centre edits its pivot even with translation disabled.
+    // Declared controls require a writable plane or view pair for the disc.
+    sh.disc = t.translate && t.axes.iter().filter(|a| **a).count() >= 2;
     if let Some(axis) = t.ball_plane() {
         sh.disc = on_plane(proj, sh.ball, t.center, t.frame[axis]).is_some();
     }

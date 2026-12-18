@@ -5197,7 +5197,7 @@ pub(crate) fn sketch_dims(
             painter.add(text);
             r
         };
-        if rect.contains(tc) {
+        if rect.intersects(r) {
             let driven = c.driven.then(|| c.driven_param.clone()).flatten();
             let on_plane = annotation.then(|| Box::new((*plane, lay.text)));
             drawn.push(crate::dim_view::ModelDim { sketch: id, id: c.id.clone(), param: c.param.clone(), driven, text: r, on_plane });

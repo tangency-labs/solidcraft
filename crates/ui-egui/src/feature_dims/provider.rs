@@ -18,28 +18,76 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub(crate) struct State {
     selection: Selection,
-    offsets: BTreeMap<DimensionId, egui::Vec2>,
-    grab: Option<(DimensionId, egui::Pos2, egui::Vec2)>,
+    chosen_revision: Option<u64>,
+    labels: BTreeMap<(u64, DimensionId), Placement>,
+    grab: Option<Grab>,
     scope: Option<(String, Option<u64>, Option<u64>)>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct Placement {
+    offset: egui::Vec2,
+}
+
+struct Grab {
+    key: (u64, DimensionId),
+    widget: egui::Id,
+    proj: crate::viewport::Proj,
+    selection: Vec<Sel>,
+    all_bodies: bool,
+    revision: u64,
+    press: egui::Pos2,
+    original: Placement,
+    preview: Placement,
+}
+
+impl Grab {
+    fn current(&self, app: &SolveApp) -> bool {
+        let v = &app.viewport;
+        self.key.0 == crate::view_windows::focused_view(app)
+            && v.pending_tile_focus.is_none_or(|id| id == self.key.0)
+            && self.selection == app.session.selection
+            && self.all_bodies == app.session.selection_all_bodies
+            && self.revision == app.session.model_revision()
+            && v.dimension_selection
+                .scope
+                .as_ref()
+                .is_some_and(|(doc, feature, sketch)| *doc == app.session.document_id && *feature == v.edit_feature && *sketch == v.edit_dimensions)
+    }
+}
+
+fn view(app: &SolveApp) -> u64 {
+    app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id)
+}
+
 pub(crate) fn prepare(app: &mut SolveApp) {
+    if app.viewport.dimension_selection.grab.as_ref().is_some_and(|grab| !grab.current(app)) {
+        app.viewport.dimension_selection.cancel_label();
+    }
     let v = &mut app.viewport;
     let state = &mut v.dimension_selection;
-    if app.tool.is_some() || app.dialog.is_some() || app.session.active_sketch.is_some() || (v.edit_feature.is_none() && v.edit_dimensions.is_none())
-    {
+    if state.chosen_revision.is_some_and(|revision| revision != app.session.model_revision()) {
+        state.selection.clear();
+        state.chosen_revision = None;
+    }
+    if v.edit_feature.is_none() && v.edit_dimensions.is_none() {
         if state.scope.is_some() {
             *state = State::default();
         }
         return;
     }
+    let suspended = app.tool.is_some() || app.dialog.is_some() || app.session.active_sketch.is_some() || app.applying.is_some();
     if !state
         .scope
         .as_ref()
         .is_some_and(|(doc, feature, sketch)| *doc == app.session.document_id && *feature == v.edit_feature && *sketch == v.edit_dimensions)
     {
         *state = State::default();
-        state.scope = Some((app.session.document_id.clone(), v.edit_feature, v.edit_dimensions));
+        if !suspended {
+            state.scope = Some((app.session.document_id.clone(), v.edit_feature, v.edit_dimensions));
+        }
+    } else if suspended {
+        state.cancel_label();
     }
 }
 
@@ -66,7 +114,7 @@ fn field(name: &str) -> Option<NodeId> {
 
 pub(crate) fn emphasis(app: &SolveApp, feature: bool, owner: u64, name: &str) -> Emphasis {
     let selection = &app.viewport.dimension_selection.selection;
-    if selection.chosen().is_none() {
+    if selection.chosen().is_none() || app.viewport.dimension_selection.chosen_revision != Some(app.session.model_revision()) {
         return Emphasis::Passive;
     }
     identity(if feature { "feature" } else { "sketch" }, owner, name).map_or(Emphasis::Passive, |id| selection.visible_emphasis(&id))
@@ -105,17 +153,30 @@ pub(crate) fn place(view: egui::Rect, rect: egui::Rect, offset: egui::Vec2) -> e
     if room.is_positive() { egui::Rect::from_center_size(room.clamp(rect.center() + offset), rect.size()) } else { rect }
 }
 
-pub(crate) fn offset(app: &SolveApp, feature: bool, owner: u64, local: &str) -> egui::Vec2 {
-    let offsets = &app.viewport.dimension_selection.offsets;
-    if offsets.is_empty() {
-        return egui::Vec2::ZERO;
+fn placement(app: &SolveApp, feature: bool, owner: u64, local: &str) -> Option<Placement> {
+    let state = &app.viewport.dimension_selection;
+    if state.labels.is_empty() && state.grab.is_none() {
+        return None;
     }
-    identity(if feature { "feature" } else { "sketch" }, owner, local).and_then(|id| offsets.get(&id).copied()).unwrap_or_default()
+    let key = (view(app), identity(if feature { "feature" } else { "sketch" }, owner, local)?);
+    if let Some(grab) = &state.grab
+        && grab.key == key
+    {
+        return Some(grab.preview);
+    }
+    state.labels.get(&key).copied()
+}
+
+pub(crate) fn offset(app: &SolveApp, feature: bool, owner: u64, local: &str) -> egui::Vec2 {
+    placement(app, feature, owner, local).unwrap_or_default().offset
 }
 
 /// Only transient labels come here. Published annotations keep their
 /// owning-plane drag and sketch.dimension_text command.
-pub(crate) fn start_label(app: &mut SolveApp, press: egui::Pos2) -> bool {
+pub(crate) fn start_label(app: &mut SolveApp, resp: &egui::Response, proj: &crate::viewport::Proj, press: egui::Pos2) -> bool {
+    if app.viewport.dimension_selection.grab.is_some() || !proj.rect.contains(press) || view(app) != crate::view_windows::focused_view(app) {
+        return false;
+    }
     let target = if let Some((s, arrow)) = super::hit(press) {
         let Some(id) = super::target(app) else { return false };
         if arrow || !s.snapshot.current(app, id) {
@@ -128,30 +189,76 @@ pub(crate) fn start_label(app: &mut SolveApp, press: egui::Pos2) -> bool {
             .and_then(|m| identity("sketch", m.sketch, &m.id))
     };
     let Some(id) = target else { return false };
+    let key = (view(app), id);
     let state = &mut app.viewport.dimension_selection;
-    let original = state.offsets.get(&id).copied().unwrap_or_default();
-    state.grab = Some((id, press, original));
+    let original = state.labels.get(&key).copied().unwrap_or_default();
+    state.grab = Some(Grab {
+        key,
+        widget: resp.id,
+        proj: *proj,
+        selection: app.session.selection.clone(),
+        all_bodies: app.session.selection_all_bodies,
+        revision: app.session.model_revision(),
+        press,
+        original,
+        preview: original,
+    });
     true
 }
 
 impl State {
-    pub(crate) fn moving(&self) -> bool {
-        self.grab.is_some()
+    pub(crate) fn cancel_label(&mut self) -> bool {
+        self.grab.take().is_some()
     }
+}
 
-    pub(crate) fn move_label(&mut self, pos: Option<egui::Pos2>, down: bool) {
-        if let Some((id, press, original)) = &self.grab
-            && let Some(p) = pos
-        {
-            let offset = *original + (p - *press);
-            if offset.is_finite() {
-                self.offsets.insert(id.clone(), offset);
-            }
-        }
-        if !down {
-            self.grab = None;
-        }
+/// Keep the captured placement immutable until the owning viewport receives
+/// an actual primary release. Other tiles share the state but never sample it.
+pub(crate) fn move_label(app: &mut SolveApp, ui: &egui::Ui, resp: &egui::Response, proj: &crate::viewport::Proj, interrupted: bool) -> bool {
+    let Some(active) = &app.viewport.dimension_selection.grab else { return false };
+    if crate::ui_kit::input_blocked() || active.key.0 != view(app) {
+        return true;
     }
+    let cancelled = interrupted
+        || !active.current(app)
+        || app.session.active_sketch.is_some()
+        || app.tool.is_some()
+        || app.dialog.is_some()
+        || app.applying.is_some()
+        || app.viewport.touch.owned()
+        || app.viewport.context_menu.is_some()
+        || crate::select_other::is_open(app)
+        || app.pointers.frame().events.iter().any(|e| e.phase == crate::input_sources::Phase::Cancel);
+    let state = &mut app.viewport.dimension_selection;
+    let Some(mut grab) = state.grab.take() else { return false };
+    if cancelled || grab.widget != resp.id || grab.proj.rect != proj.rect || grab.proj.vp != proj.vp {
+        return true;
+    }
+    let primary = egui::PointerButton::Primary;
+    let released = resp.drag_stopped_by(primary);
+    let pos = ui.input(|input| {
+        if released {
+            input.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton { pos, button, pressed: false, .. } if *button == primary => Some(*pos),
+                _ => None,
+            })
+        } else if resp.dragged_by(primary) && !input.events.iter().any(|e| matches!(e, egui::Event::PointerGone)) {
+            input.pointer.interact_pos()
+        } else {
+            None
+        }
+    });
+    let Some(p) = pos.filter(|p| proj.rect.contains(*p)) else { return true };
+    grab.preview.offset = grab.original.offset + (p - grab.press);
+    if !grab.preview.offset.is_finite() {
+        return true;
+    }
+    if released {
+        state.labels.insert(grab.key, grab.preview);
+    } else {
+        state.grab = Some(grab);
+    }
+    true
 }
 
 pub(crate) enum Route {
@@ -205,6 +312,8 @@ pub(crate) fn activate(app: &mut SolveApp, feature: bool, owner: u64, local: &st
             by_field.insert(id, *row);
         }
     }
+    let local_fields = pending.clone();
+    let mut external = BTreeMap::new();
     let mut visited = BTreeSet::new();
     while let Some(id) = pending.pop_first() {
         if !visited.insert(id.clone()) {
@@ -215,6 +324,16 @@ pub(crate) fn activate(app: &mut SolveApp, feature: bool, owner: u64, local: &st
         if let Authority::Linked { driver } = &binding.authority {
             pending.insert(driver.clone());
         }
+        // The link chain can leave the selected feature and sketch. Add
+        // just its final editable owner, identified by parameter name.
+        if binding.authority == Authority::Input
+            && !local_fields.contains(&node.id)
+            && let Some((id, scope)) = driver_owner(app, row)
+        {
+            let witness = if scope.0.is_some() { Witness::Feature(id.owner.clone()) } else { Witness::Sketch(id.owner.clone()) };
+            external.insert(id.clone(), scope);
+            reports.push((witness, Measurement { id, field: Some(node.id.clone()), published: false }));
+        }
         nodes.push(node);
         bindings.push(binding);
     }
@@ -224,6 +343,7 @@ pub(crate) fn activate(app: &mut SolveApp, feature: bool, owner: u64, local: &st
     if !dims.activate(&chosen) {
         return None;
     }
+    state.chosen_revision = Some(epoch.instance);
     match dims.access()? {
         Access::ReadOnly => Some(Route::ReadOnly),
         Access::Edit(_) if !feature => Some(Route::Sketch),
@@ -238,6 +358,33 @@ pub(crate) fn activate(app: &mut SolveApp, feature: bool, owner: u64, local: &st
             Some(Route::Revealed)
         }
     }
+}
+
+type DriverScope = (Option<u64>, Option<u64>);
+
+fn driver_owner(app: &SolveApp, row: &ParamRow) -> Option<(DimensionId, DriverScope)> {
+    let doc = &app.session.doc;
+    let assembly = solidcraft_engine::doc::drawing::template::is_assembly(doc);
+    for f in &doc.features {
+        if f.suppressed || (assembly && f.component != app.session.active_component) {
+            continue;
+        }
+        match row.source {
+            "feature" if !super::feature_inputs(app, f.id, [row]).is_empty() => {
+                let scope = crate::context_menu::feature_and_sketch(app, Some(f.id));
+                return Some((identity("feature", f.id, &row.name)?, scope));
+            }
+            "sketch" => {
+                if let Ok(sketch) = doc.sketch(f.id)
+                    && let Some(c) = sketch.constraints.iter().find(|c| !c.driven && c.param.as_deref() == Some(row.name.as_str()))
+                {
+                    return Some((identity("sketch", f.id, &c.id)?, (None, Some(f.id))));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 fn parameter(row: &ParamRow, id: NodeId, rows: &BTreeMap<&str, &ParamRow>, revision: u64) -> Option<(Binding, Node)> {

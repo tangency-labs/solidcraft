@@ -87,15 +87,23 @@ impl State {
             }
         }
         let was_active = self.key().is_some();
-        let angle = self.key().and_then(|k| self.index.motion(k)).is_some_and(|m| matches!(m, Motion::Turn { .. }));
-        let step = if angle { 1f64.to_radians() } else { crate::canvas::snap_step(app.cam.half_height()) };
+        let step = crate::canvas::snap_step(app.cam.half_height());
+        let snap = |key: Option<&Key>| {
+            let angle = key.and_then(|k| self.index.motion(k)).is_some_and(|m| matches!(m, Motion::Turn { .. }));
+            Snap::Step(if angle { 1f64.to_radians() } else { step })
+        };
         let sink = session::sink(app);
-        let input = Input { app, ui, surface, camera, sink: &sink, snap: Snap::Step(step) };
-        match self.router.route(&self.index, &input, ctx.cumulative_frame_nr(), |_| true)? {
+        let input = Input { app, ui, surface, camera, sink: &sink, snap: snap(self.key()) };
+        let route = self.router.route(&self.index, &input, ctx.cumulative_frame_nr(), |_| true)?;
+        let route = if matches!(route, Route::Pending) && !was_active && self.router.pending_key().is_some() {
+            session::open(app, &self.node)?;
+            let policy = snap(self.key());
+            self.router.finish_pending(&self.index, app, &session::sink(app), policy, |_| true)?
+        } else {
+            route
+        };
+        match route {
             Route::Pass => return Ok(false),
-            Route::Pending if !was_active => {
-                session::open(app, &self.node)?;
-            }
             Route::Pending => {}
             Route::Cancelled => {
                 if was_active {
@@ -216,11 +224,12 @@ pub(crate) fn route(app: &mut SolveApp, ui: &Ui, surface: &Response, proj: &Proj
     used
 }
 
-pub(crate) fn showing(app: &SolveApp) -> bool {
-    app.viewport
-        .joint_offsets
-        .as_ref()
-        .is_some_and(|s| s.design == app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id) && s.index.marks().next().is_some())
+/// A linked or clipped lateral driver still needs its passive direction
+/// arrow even when other grips are visible in this view.
+pub(crate) fn lateral_grips(app: &SolveApp) -> [bool; 2] {
+    let design = app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id);
+    let Some(state) = app.viewport.joint_offsets.as_ref().filter(|s| s.design == design) else { return [false; 2] };
+    ["tool/rest_x", "tool/rest_y"].map(|id| state.index.marks().any(|(key, _)| key.operation.as_str() == id))
 }
 
 pub(crate) fn paint(app: &mut SolveApp, ui: &mut Ui, painter: &Painter, view: Id) {

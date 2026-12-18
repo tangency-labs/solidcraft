@@ -73,6 +73,8 @@ impl Values {
 pub(crate) struct DragUndo {
     /// The values when the primary button went down, while that press lasts.
     pressed: Option<Values>,
+    // Cancellation discards the snapshot before the physical button is up.
+    primary_down: bool,
     /// A handle was dragged since that press.
     dragged: bool,
     /// The values before a press that ended without a handle drag, until it is known whether the
@@ -155,6 +157,7 @@ pub(crate) fn track(app: &mut SolveApp, ctx: &egui::Context, pressed: bool, down
         d.drag_undo.forget();
     }
     settle(d);
+    d.drag_undo.primary_down = down;
     if pressed {
         let before = Values::of(d);
         let track = &mut d.drag_undo;
@@ -237,7 +240,7 @@ fn step(app: &mut SolveApp, back: bool) -> bool {
     }
     settle(d);
     let track = &mut d.drag_undo;
-    if track.pressed.is_some() {
+    if track.primary_down || track.pressed.is_some() {
         return false;
     }
     let from = if back { &mut track.undo } else { &mut track.redo };
@@ -246,4 +249,30 @@ fn step(app: &mut SolveApp, back: bool) -> bool {
     let track = &mut d.drag_undo;
     if back { &mut track.redo } else { &mut track.undo }.push(now);
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_handle_blocks_history_until_the_button_is_up() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("solid.box", serde_json::json!({"length":20,"width":20,"height":10})).unwrap();
+        h.app.start("solid.move");
+        track(&mut h.app, &h.ctx, true, true, false);
+        track(&mut h.app, &h.ctx, false, false, true);
+        track(&mut h.app, &h.ctx, false, false, false);
+        track(&mut h.app, &h.ctx, true, true, false);
+        h.app.dialog.as_mut().unwrap().drag_undo.cancel_handle();
+        assert!(!step(&mut h.app, true));
+        track(&mut h.app, &h.ctx, false, false, false);
+        assert!(step(&mut h.app, true));
+        track(&mut h.app, &h.ctx, true, true, false);
+        h.app.dialog.as_mut().unwrap().drag_undo.cancel_handle();
+        assert!(!step(&mut h.app, false));
+        track(&mut h.app, &h.ctx, false, false, false);
+        assert!(step(&mut h.app, false));
+        assert!(!step(&mut h.app, false));
+    }
 }

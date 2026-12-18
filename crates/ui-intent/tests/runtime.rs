@@ -995,6 +995,23 @@ mod manipulation_edits {
     }
 
     #[test]
+    fn rejected_exact_commit_restores_the_draft_and_releases_the_attempt() {
+        let mut cx = session(1);
+        cx.handle(FIRST, exact(&cx, 6., Phase::Live), reduce).unwrap();
+        let stale = exact(&cx, 8., Phase::Commit);
+        let live = cx.preview().unwrap().clone();
+        assert_eq!(cx.handle(FIRST, exact(&cx, -1., Phase::Commit), reduce), Err(Rejection::Invalid));
+        assert_eq!(cx.draft(), &initial());
+        assert!(!cx.is_editing() && !cx.can_apply());
+        assert!(cx.error().is_some() && !cx.accepts_preview(&live));
+        assert_eq!(cx.attempt_revision(), cx.revision());
+        assert!(matches!(cx.handle(FIRST, stale, reduce), Err(Rejection::Stale(_))));
+        cx.handle(FIRST, exact(&cx, 7., Phase::Commit), reduce).unwrap();
+        assert_eq!(cx.draft().xy, [7., 3.]);
+        assert!(cx.can_apply());
+    }
+
+    #[test]
     fn invalid_commit_revokes_preview_repaints_and_rejects_delayed_updates() {
         let mut runtime = panel();
         let mut cx = session(1);

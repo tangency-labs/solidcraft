@@ -357,6 +357,8 @@ pub fn orientation_base(min: Option<f64>, max: Option<f64>) -> f64 {
 impl Snap<'_> {
     /// Absolute coordinate after travel. For a periodic angle in radians,
     /// `wrap_from` is the lower endpoint of a half-open interval of length τ.
+    /// Rank targets in that interval but preserve their authored representation.
+    /// A target miss with zero travel preserves the original coordinate.
     pub fn apply(self, start: f64, travel: f64, wrap_from: Option<f64>) -> Option<f64> {
         let wrap = |value: f64| {
             let v = match wrap_from {
@@ -389,11 +391,10 @@ impl Snap<'_> {
                     return None;
                 }
                 let raw = wrap(start + travel)?;
-                let mut best = raw;
+                let mut best = if travel == 0.0 { start } else { raw };
                 let mut distance = f64::INFINITY;
                 for &target in values {
-                    let target = wrap(target)?;
-                    let gap = (raw - target).abs();
+                    let gap = (raw - wrap(target)?).abs();
                     let gap = if wrap_from.is_some() {
                         gap.min((TAU - gap).abs())
                     } else {

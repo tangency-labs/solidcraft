@@ -188,9 +188,15 @@ pub(crate) fn take_cancel(ctx: &Context, id: Id) -> bool {
     ctx.data_mut(|d| d.remove_temp::<bool>(id.with("cancelled")).unwrap_or_default())
 }
 
-fn position(response: &Response, started: bool) -> Option<(Pos2, bool)> {
+fn position(response: &Response, started: bool, pointers: &Pointers, contact: Option<Contact>) -> Option<(Pos2, bool)> {
     let ctx = &response.ctx;
-    if !ctx.input(|i| i.focused) {
+    // A native cancellation may be paired with a synthetic egui Up while focused.
+    let frame = pointers.frame();
+    if !ctx.input(|i| i.focused)
+        || frame.lost
+        || frame.dropped != 0
+        || frame.events.iter().any(|e| e.phase == crate::input_sources::Phase::Cancel && contact.map_or(e.is_primary && e.on_canvas, |c| c.owns(e)))
+    {
         return None;
     }
     if let Some(point) = edge(ctx, false) {
@@ -234,7 +240,7 @@ pub(crate) fn show_controls(
             Capture::begin(&controls, proj, t, handle, from, &shapes)?
         }
     };
-    let Some((at, done)) = position(&r, started) else {
+    let Some((at, done)) = position(&r, started, controls.pointers, capture.contact) else {
         lost(ctx, id);
         return None;
     };
@@ -338,7 +344,7 @@ impl Dial {
                 Rotation { dial: *self, proj: *proj, solver, last, projected, grab: (from, sample), contact: input::grabbed(pointers, from) }
             }
         };
-        let Some((at, done)) = position(response, started) else {
+        let Some((at, done)) = position(response, started, pointers, state.contact) else {
             lost(ctx, id);
             return None;
         };

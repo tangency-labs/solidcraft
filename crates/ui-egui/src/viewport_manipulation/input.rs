@@ -61,12 +61,54 @@ struct Pending {
     press: Press,
     key: Key,
     serial: u64,
+    winding: Vec<Pos2>,
+    release: Option<(Pos2, bool)>,
+}
+
+impl Pending {
+    // Before the host opens the transaction there is no sink for Begin.
+    // Keep at most one full raw-input budget and never guess a lost turn.
+    fn retain_moves(&mut self, index: &Index, input: &Input<'_>, contact: Option<Contact>) -> bool {
+        use crate::input_sources::{MAX_EVENTS, MAX_SAMPLES, MAX_STATE_EVENTS};
+        if !matches!(index.motion(&self.key), Some(super::Motion::Turn { .. })) {
+            return true;
+        }
+        let mut complete = true;
+        moves(input.ui.ctx(), &input.app.pointers, contact, |point| {
+            if self.winding.len() < (MAX_EVENTS + MAX_STATE_EVENTS) * (MAX_SAMPLES + 1) {
+                self.winding.push(point);
+            } else {
+                complete = false;
+            }
+        });
+        complete
+    }
+
+    fn begin(self, index: &Index, sink: &IntentSink, visible: impl Fn(&Key) -> bool, snap: Snap<'_>) -> Result<Drag, String> {
+        let mut drag = index.begin(self.press, &self.key, self.serial, sink, visible)?;
+        for point in self.winding {
+            advance(&mut drag, point, snap);
+        }
+        Ok(drag)
+    }
+}
+
+fn advance(drag: &mut Drag, point: Pos2, snap: Snap<'_>) {
+    if point != drag.mark.pivot() {
+        let _ = drag.resolve_sample(super::sample(&drag.proj, point), snap);
+    }
 }
 
 #[derive(Clone, Copy)]
 pub(crate) struct Contact {
     source: Source,
     id: i64,
+}
+
+impl Contact {
+    pub(crate) fn owns(self, e: &crate::input_sources::PointerEvent) -> bool {
+        self.source == e.source && self.id == e.id
+    }
 }
 
 fn contact(pointers: &crate::input_sources::Pointers) -> Option<Contact> {
@@ -124,7 +166,7 @@ fn moves(ctx: &egui::Context, pointers: &crate::input_sources::Pointers, contact
     if let Some(c) = contact {
         let mut moved = false;
         let events = &pointers.frame().events;
-        let own = |e: &crate::input_sources::PointerEvent| e.source == c.source && e.id == c.id;
+        let own = |e: &crate::input_sources::PointerEvent| c.owns(e);
         let start = events
             .iter()
             .enumerate()
@@ -254,14 +296,7 @@ impl Input<'_> {
         if !matches!(drag.operation.motion, super::Motion::Turn { .. }) {
             return;
         }
-        let advance = |point: Pos2| {
-            // A sample on the axis has no angle. A failed solve leaves
-            // the last valid direction intact for the following point.
-            if point != drag.mark.pivot() {
-                let _ = drag.resolve_sample(super::sample(&drag.proj, point), snap);
-            }
-        };
-        wind(self.ui.ctx(), &self.app.pointers, contact, end, advance);
+        wind(self.ui.ctx(), &self.app.pointers, contact, end, |p| advance(drag, p, snap));
     }
 
     /// The filtered egui button owns admission and release. A tracked stylus
@@ -315,6 +350,23 @@ impl Router {
         self.pending.as_ref().map(|p| &p.key)
     }
 
+    /// After opening a fresh host session on Pending, settle any Up already
+    /// in this frame. A held press stays pending until the drag threshold.
+    pub(crate) fn finish_pending(
+        &mut self,
+        index: &Index,
+        app: &SolveApp,
+        sink: &IntentSink,
+        snap: Snap<'_>,
+        visible: impl Fn(&Key) -> bool,
+    ) -> Result<Route, String> {
+        let Some((point, free)) = self.pending.as_ref().and_then(|p| p.release) else { return Ok(Route::Pending) };
+        let pending = self.pending.take().ok_or("missing gesture")?;
+        let drag = pending.begin(index, sink, visible, if free { Snap::Free } else { snap })?;
+        let value = if free { drag.release(index, point, Snap::Free) } else { drag.release_with_hover(index, app, point, snap) }?;
+        Ok(Route::Commit(value))
+    }
+
     pub fn drag(&self) -> Option<&Drag> {
         self.drag.as_ref()
     }
@@ -360,6 +412,17 @@ impl Router {
         let app = input.app;
         let released = input.ui.input(|i| i.pointer.button_released(PointerButton::Primary));
         let finishing = input.camera.pressed && released && (self.pending.is_some() || self.drag.is_some()) && input.release_first();
+        let ctx = input.ui.ctx();
+        // Navigation sees the last hover, which can be outside the pane after Up.
+        // Recover only verified button edges, never an intervening widget drag.
+        let departed_click = input.camera.owner == Owner::Overlay
+            && released
+            && input.camera.pressed
+            && !input.release_first()
+            && input.ui.input(|i| i.pointer.hover_pos().or_else(|| i.pointer.interact_pos()).is_some_and(|p| !input.surface.rect.contains(p)))
+            && !ctx.egui_is_using_pointer()
+            && ctx.drag_stopped_id().is_none_or(|id| id == input.surface.id)
+            && input.edge(false).is_some_and(|p| input.uncovered(p) && !input.camera.axes.contains(p));
         if input.camera.pressed && !finishing {
             if self.pending.is_some() || self.drag.is_some() {
                 return self.cancel();
@@ -374,7 +437,7 @@ impl Router {
                 && input.ui.input(|i| i.pointer.interact_pos().is_some_and(|p| !input.surface.rect.contains(p)))
                 && (input.surface.is_pointer_button_down_on() || !input.ui.ctx().egui_is_using_pointer());
             if !picking::available(app)
-                || !departed && (input.camera.owner != Owner::Primary || (!released && !input.surface.is_pointer_button_down_on()))
+                || !departed && !departed_click && (input.camera.owner != Owner::Primary || (!released && !input.surface.is_pointer_button_down_on()))
             {
                 return Ok(Route::Pass);
             }
@@ -391,11 +454,24 @@ impl Router {
             let precision = press_precision(app, input.ui, point);
             let press = Press { view: self.view, point, owner: Owner::Primary, precision };
             let Some(choices) = index.choices(app, press, &visible) else { return Ok(Route::Pass) };
+            if departed_click
+                && !input
+                    .edge(false)
+                    .is_some_and(|up| index.hits(Press { point: up, ..press }, &visible).into_iter().any(|k| choices.marks.contains(k)))
+            {
+                return Ok(Route::Pass);
+            }
             let [key] = choices.marks.as_slice() else { return Ok(Route::Choose(choices)) };
-            self.pending = Some(Pending { press, key: key.clone(), serial });
+            let mut pending = Pending { press, key: key.clone(), serial, winding: Vec::new(), release: None };
+            if departed {
+                if !pending.retain_moves(index, input, contact) {
+                    return Ok(Route::Cancelled);
+                }
+                ctx.set_dragged_id(input.surface.id);
+            }
+            self.pending = Some(pending);
             self.contact = contact;
             if departed {
-                input.ui.ctx().set_dragged_id(input.surface.id);
                 return Ok(Route::Pending);
             }
         }
@@ -403,7 +479,7 @@ impl Router {
         let free = crate::prefs::manipulator_free_held(app, input.camera.mods);
         let contact = self.contact;
         let mut crossed_on_release = false;
-        if let Some(pending) = self.pending.take() {
+        if let Some(mut pending) = self.pending.take() {
             // The press owns the gesture. A drag can cross a floating
             // panel on the very sample that clears the drag threshold.
             // Recheck the origin and keep both ends guarded for clicks.
@@ -423,7 +499,8 @@ impl Router {
             if released {
                 self.contact = None;
                 let tap = app.pointers.tool_tap(input.ui.input(|i| i.pointer.could_any_button_be_click()));
-                let clicked = input.surface.clicked_by(PointerButton::Primary) && input.uncovered(point);
+                let slop = ctx.options(|o| o.input_options.max_click_dist);
+                let clicked = input.uncovered(point) && travel <= slop && (input.surface.clicked_by(PointerButton::Primary) || departed_click);
                 let tap = tap.is_some_and(|(from, to)| {
                     input.uncovered(from)
                         && input.uncovered(to)
@@ -432,16 +509,19 @@ impl Router {
                 if clicked || tap {
                     return Ok(Route::Exact(pending.key));
                 }
-                // There cannot be a drag_stopped response before egui saw
-                // a dragged frame. Only a previously owned press can bridge
-                // this gap, and only if its own Up crossed the click slop.
-                let ctx = input.ui.ctx();
-                if (input.camera.pressed && !finishing)
-                    || still_pen
-                    || travel <= ctx.options(|o| o.input_options.max_click_dist)
-                    || ctx.drag_stopped_id().is_some_and(|id| id != input.surface.id)
-                {
+                if still_pen || travel <= slop || ctx.drag_stopped_id().is_some_and(|id| id != input.surface.id) {
                     return Ok(Route::Cancelled);
+                }
+                if input.camera.pressed && !finishing {
+                    if !pending.retain_moves(index, input, contact) {
+                        return Ok(Route::Cancelled);
+                    }
+                    if pending.winding.last() == Some(&point) {
+                        pending.winding.pop();
+                    }
+                    pending.release = Some((point, free));
+                    self.pending = Some(pending);
+                    return Ok(Route::Pending);
                 }
                 crossed_on_release = true;
             } else {
@@ -452,11 +532,15 @@ impl Router {
                 // The host opens the transaction and installs a fresh sink
                 // on Pending, even if this press already left the surface.
                 if input.camera.pressed || still_pen || !input.surface.dragged_by(PointerButton::Primary) {
+                    if !pending.retain_moves(index, input, contact) {
+                        self.contact = None;
+                        return Ok(Route::Cancelled);
+                    }
                     self.pending = Some(pending);
                     return Ok(Route::Pending);
                 }
             }
-            self.drag = Some(index.begin(pending.press, &pending.key, pending.serial, input.sink, &visible)?);
+            self.drag = Some(pending.begin(index, input.sink, &visible, if free { Snap::Free } else { input.snap })?);
         }
         if let Some(drag) = self.drag.as_mut() {
             input.wind(drag, contact, point, if free { Snap::Free } else { input.snap });

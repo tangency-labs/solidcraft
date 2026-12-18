@@ -4555,7 +4555,7 @@ fn planar_joint_ball_drives_only_the_two_joint_distances() {
     assert_eq!(z, &locked);
 }
 
-fn recover_distance(mut h: crate::scenario::Harness, axis: usize, raw: &str, start: f64, next: f64) {
+fn recover_distance(mut h: crate::scenario::Harness, axis: usize, raw: &str, start: f64, next: f64) -> crate::scenario::Harness {
     use crate::{gizmo::Handle, move_session as edit};
     use solidcraft_ui_intent::manipulation::Candidate;
     let Kind::Move { x, y, z, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
@@ -4577,6 +4577,7 @@ fn recover_distance(mut h: crate::scenario::Harness, axis: usize, raw: &str, sta
             assert_eq!([x, y, z][axis], raw);
         }
     }
+    h
 }
 
 #[test]
@@ -4654,4 +4655,68 @@ fn move_dial_accumulates_batched_turns_only_through_release() {
     let d = h.app.dialog.as_ref().unwrap();
     let Kind::Move { angle, .. } = &d.kind else { panic!() };
     assert!((ang(&h.app, angle).unwrap().to_degrees() - 270.).abs() < 1e-6, "{angle}");
+}
+
+#[test]
+fn shared_move_slider_keeps_the_exact_non_grid_stop() {
+    let (mut h, _, part, id) = jointed_pair_harness("slider", [0., 0., 1.]);
+    h.app.preferences.length_decimals = 2;
+    h.app.run("joint.limits", json!({"joint":id,"min":0.0,"max":14.234})).unwrap();
+    h.settle();
+    open_on_occurrence(&mut h.app, vec![part], false);
+    let h = recover_distance(h, 2, "0 mm", 0., 14.234);
+    let d = h.app.dialog.as_ref().unwrap();
+    let mut shown = Vec::new();
+    preview(&h.app, d, &mut shown);
+    assert_eq!(shown[0].1["translate"][2], "14.234 mm");
+    assert!(commands(&h.app, d).unwrap().iter().any(|(name, p)| name == "joint.drive" && p["values"] == json!([14.234])));
+}
+
+#[test]
+fn shared_move_tab_switch_parks_the_typed_expression_not_the_drag() {
+    use crate::{gizmo::Handle, move_session as edit};
+    use solidcraft_ui_intent::manipulation::Candidate;
+    let mut h = translated_box();
+    h.app.preferences.keep_work_on_tab_switch = true;
+    let Kind::Move { x, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+    *x = "4 mm + 6 mm".into();
+    let t = triad(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let g = Drag { handle: Handle::Axis(0), change: Change::Translate(Vec3::ZERO), started: true, done: false };
+    edit::drag(&mut h.app, &t, g, Candidate::Span(18.), [t.frame[0], Vec3::ZERO]).unwrap();
+    let Kind::Move { x, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+    assert_eq!(len(&h.app, x).unwrap(), 18.);
+    crate::documents::new_design(&mut h.app);
+    assert!(h.app.dialog.is_none() && edit::progress(&h.app).is_none());
+    crate::documents::switch(&mut h.app, 0);
+    let Kind::Move { x, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+    assert_eq!(x, "4 mm + 6 mm");
+}
+
+#[test]
+fn a_focused_pointer_cancel_rolls_back_move_even_with_a_synthetic_up() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    let x = |h: &crate::scenario::Harness| {
+        let Kind::Move { x, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!("expected Move") };
+        x.clone()
+    };
+    for (phase, lost) in [(Phase::Cancel, true), (Phase::Cancel, false), (Phase::Up, false)] {
+        let mut h = move_triad_fixture();
+        h.call("ui.view", json!({"view":"top"}));
+        h.frames(5);
+        let original = x(&h);
+        let start = h.at(&json!({"gizmo":"x"})).unwrap();
+        let end = [start[0] + 45., start[1]];
+        let event = |phase, p: [f64; 2]| PointerEvent {
+            button: Some(0),
+            buttons: u16::from(phase == Phase::Down),
+            ..PointerEvent::new(Source::Mouse, 12, phase, egui::pos2(p[0] as f32, p[1] as f32), 0.)
+        };
+        h.frame_with(vec![pointer_at(start)]);
+        h.frame_with_input(vec![pointer_button(start, true)], PointerFrame { events: vec![event(Phase::Down, start)], ..Default::default() });
+        h.frame_with(vec![pointer_at(end)]);
+        let live = x(&h);
+        assert_ne!(original, live);
+        h.frame_with_input(vec![pointer_button(end, false)], PointerFrame { events: vec![event(phase, end)], lost, ..Default::default() });
+        assert_eq!(x(&h), if phase == Phase::Up { live } else { original });
+    }
 }

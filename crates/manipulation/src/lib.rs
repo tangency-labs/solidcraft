@@ -149,16 +149,32 @@ impl Resolver {
     /// Dials and bounded sweeps snap to an absolute angle. A failed
     /// step or empty grid leaves the previous winding and sample intact.
     pub fn resolve_sweep(&mut self, sample: Sample, snap: Snap<'_>) -> Result<Candidate, ResolveError> {
+        self.sweep(sample, snap, false)
+    }
+
+    fn sweep(&mut self, sample: Sample, snap: Snap<'_>, dial: bool) -> Result<Candidate, ResolveError> {
         if !sample.is_finite() {
             return Err(NonFinite);
         }
-        let Constraint::Turn { angle, turn, domain: TurnDomain::Sweep | TurnDomain::Accumulated } = &mut self.constraint else {
+        let Constraint::Turn { angle, turn, domain } = &mut self.constraint else { return Err(InvalidOperation) };
+        if *domain == TurnDomain::Orientation {
             return Err(InvalidOperation);
-        };
-        let Snap::Step(step) = snap else { return self.resolve(sample, snap) };
+        }
         let (next, travel) = turn.advance(sample).ok_or(Unavailable)?;
-        let raw = Snap::Free.apply(angle.start, travel, None).ok_or(NonFinite)?;
-        let value = quantise_bounded(raw, step, angle.binding.min, angle.binding.max).filter(|n| angle.binding.accepts(*n)).ok_or(InvalidSnap)?;
+        let value = match snap {
+            Snap::Free | Snap::Step(_) if dial && *domain == TurnDomain::Accumulated && next.at_start() => {
+                // Validate the step even though a reversible grab needs no grid tick.
+                if let Snap::Step(step) = snap {
+                    quantise(0., step).ok_or(InvalidSnap)?;
+                }
+                angle.start
+            }
+            Snap::Free | Snap::Targets { .. } => angle.resolve(travel, snap, None)?,
+            Snap::Step(step) => {
+                let raw = Snap::Free.apply(angle.start, travel, None).ok_or(NonFinite)?;
+                quantise_bounded(raw, step, angle.binding.min, angle.binding.max).filter(|n| angle.binding.accepts(*n)).ok_or(InvalidSnap)?
+            }
+        };
         *turn = next;
         Ok(Candidate::Turn(value))
     }
@@ -166,14 +182,7 @@ impl Resolver {
     /// Absolute snapping for a dial, with a reversible grab. Preserve
     /// off-grid input at the starting radius only before a complete turn.
     pub fn resolve_dial(&mut self, sample: Sample, snap: Snap<'_>) -> Result<Candidate, ResolveError> {
-        let value = self.resolve_sweep(sample, snap)?;
-        if let Constraint::Turn { angle, turn, domain: TurnDomain::Accumulated } = &self.constraint
-            && turn.at_start()
-            && matches!(snap, Snap::Free | Snap::Step(_))
-        {
-            return Ok(Candidate::Turn(angle.start));
-        }
-        Ok(value)
+        self.sweep(sample, snap, true)
     }
 
     /// Resolve every ordered sample before coalescing intermediate updates.

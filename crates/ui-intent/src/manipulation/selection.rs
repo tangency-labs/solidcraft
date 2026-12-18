@@ -118,10 +118,14 @@ impl Selection {
         let mut marks = BTreeMap::new();
         for (witness, mut measurement) in reports {
             if let Some(&field) = overrides.get(&measurement.id) {
-                if measurement.field.is_none() {
+                let Some(saved) = &measurement.field else {
                     return Err(format!("cannot bind a pure measurement {:?}", measurement.id));
+                };
+                // A saved field can live outside the current draft. When it
+                // is present, preserve results and links to their true driver.
+                if fields.get(saved).is_none_or(|bound| bound.binding.authority == super::Authority::Input) {
+                    measurement.field = Some(field.clone());
                 }
-                measurement.field = Some(field.clone());
             }
             let bound =
                 measurement.field.as_ref().map(|id| fields.get(id).copied().ok_or_else(|| format!("unknown dimension field {id}"))).transpose()?;

@@ -401,10 +401,14 @@ impl<D: Clone> EditSession<D> {
     }
 
     fn reject_candidate(&mut self, host: HostInstance, phase: Phase, reason: String) -> Result<Outcome, Rejection> {
-        // A released pointer cannot send a correction. Disconnect replaces
-        // the live preview with one for the restored draft. Keep that request
-        // while the validation error blocks Apply.
-        if phase == Phase::Commit && matches!(&self.active, Some(Active { source: Source::Spatial { .. }, .. })) && self.disconnect(host) {
+        // A terminal scalar edit or pointer release ends its attempt even
+        // on rejection. Restore the authored draft, retire stale messages
+        // and retain the error until the next successful edit. Paired
+        // fields keep their staged values for correction via pair actions.
+        if phase == Phase::Commit
+            && matches!(&self.active, Some(Active { source: Source::Spatial { .. } | Source::Exact(_), .. }))
+            && self.disconnect(host)
+        {
             self.error = Some(reason);
             return Err(Rejection::Invalid);
         }
