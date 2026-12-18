@@ -693,7 +693,7 @@ more than its radius, that middle lies across the new axis and the normal at the
 opposes the old one though both face their axes. Where that sign is not clear (its product with the
 radial offset under half the radius) or a point does not evaluate, the nearest-point rule decides.
 
-**A full turn given a coaxial cone or cylinder** (solidcraft#13721). A moved face's UV loops are
+**A full turn given a coaxial cone or cylinder.** A moved face's UV loops are
 copied onto the surface it takes, so they keep the old surface's parameters. A cylinder's sweep
 parameter is its arc length, of period `2π r`: a side of radius 1 copied onto a coaxial cylinder
 of radius 1.5 runs two thirds of the way round, and its seam's two lines lift to two rulings, so
@@ -708,7 +708,7 @@ nappe (`implicit::cone_radius_floor`). A cone of another semi-angle is no offset
 surface and stays refused. A face that does not meet itself keeps its given surface: its edges
 are made again by the mitre, which gives them UV curves from their mates.
 
-The partial-round case of solidcraft#13721 (also #13718) is covered by
+The partial-round case is covered by
 `tangent_edges_a_round_given_a_wider_coaxial_cylinder_meets_its_sides_on_the_corner_side`
 in `solidcore-offset`'s `topology/brep/local_operation.rs` tests. It gives a 10 mm cube's
 r 2 round coaxial cylinders of r 2.3 and r 2.05 through `local_operation`, with both
@@ -869,6 +869,24 @@ stitch:
 5. **A solid** goes to `shell_difference`: an inset is the input minus the offset, an outset the
    offset minus the input, by the manifold boolean configured with the input's tolerance and 20°
    (`configure_operands`).
+
+**An inside round below the fillet limit.** In an open inward shell, a convex
+round of radius r between two walls inset by t leaves an inside radius r − t. When this
+is positive but below the fillet builder's minimum (`is_radius_supported`, eight body
+tolerances), `sharpen_inside_rounds` in `offset/offset_faces.rs` can meet the walls at a
+sharp edge. This changes the inside shape. The outer round keeps its original radius.
+
+The radius comes from a cylinder or an exact round with a line or circle spine. Both
+tangent supports must move and give straight lines in section. A line spine needs
+planes. A circle spine can also use coaxial cylinders or cones. For a turn a, the contact on either
+wall lies (r − t) tan(a / 2) from the sharp edge. Enclose the cosine of the turn from
+the cylinder's angular domain or the circular generator's quadratic Bézier weights.
+The bound 2r cos(a) ≥ −tol limits the extension to the residual radius plus the
+body's tolerance. The faces
+around the selected rounds must admit exact extension (`grows_exactly`). Before the
+offset, `delete_fillet_faces` removes adjoining sections together on a private copy
+for the cavity. Every selected opening must survive. The ordinary offset collapse
+test still handles r ≤ t.
 
 When a sealed planar inset has a short edge within the combined tolerances of the edge and its
 ends, the piecewise merge can identify two corners on opposite sides of the cavity.

@@ -72,6 +72,18 @@ pub(super) fn commit_face(app: &mut SolveApp, ctx: &egui::Context, face: usize, 
         apply_edit(app, ctx, "form.prototype.insert_edge", json!({"face":face,"axis":key.axis}));
     }
 }
+/// Insert Edge or Insert Points on or off, from the panel's switch or the FORM tab.
+fn toggle(app: &mut SolveApp, mode: Mode) {
+    app.forms_prototype.tools.mode = if app.forms_prototype.tools.mode == mode { Mode::None } else { mode };
+    app.forms_prototype.tools.chain.clear();
+    app.forms_prototype.tools.curve = Default::default();
+    loop_preview::cancel(app);
+    clear_selection(app);
+}
+/// The FORM tab's Insert Form Edge (`points` false) or Insert Form Points button.
+pub(super) fn toggle_insert(app: &mut SolveApp, points: bool) {
+    toggle(app, if points { Mode::Points } else { Mode::Edge });
+}
 pub(super) fn show_switches(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool) {
     ui.horizontal_wrapped(|ui| {
         for (mode, key, handle) in
@@ -84,11 +96,7 @@ pub(super) fn show_switches(app: &mut SolveApp, ui: &mut egui::Ui, compact: bool
             );
             crate::scenario::publish_handle(handle, r.rect.center());
             if r.clicked() {
-                app.forms_prototype.tools.mode = if app.forms_prototype.tools.mode == mode { Mode::None } else { mode };
-                app.forms_prototype.tools.chain.clear();
-                app.forms_prototype.tools.curve = Default::default();
-                loop_preview::cancel(app);
-                clear_selection(app);
+                toggle(app, mode);
             }
         }
         if compact && active(app) {

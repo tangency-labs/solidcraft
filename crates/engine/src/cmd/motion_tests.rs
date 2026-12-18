@@ -1177,7 +1177,18 @@ fn exploded_views_show_without_changing_the_design() {
     assert!(
         (run(&mut s, "inspect.measure", json!({"bodies": [names[1]]}))["bodies"][0]["bbox"]["min"][2].as_f64().unwrap_or(0.0) - 50.0).abs() < 1e-6
     );
-    assert_eq!(run(&mut s, "explode.list", json!({}))["views"].as_array().map(Vec::len), Some(2));
+    let list = run(&mut s, "explode.list", json!({}));
+    assert_eq!(list["views"].as_array().map(Vec::len), Some(2));
+    // The list says which view is shown, so a view switch can mark it (#26898).
+    assert_eq!(list["shown"], list["views"][1]["id"], "{list}");
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    let list = run(&mut s, "explode.list", json!({}));
+    assert_eq!(list["shown"], list["views"][0]["id"], "{list}");
+    run(&mut s, "explode.show", json!({"view": null}));
+    assert!(run(&mut s, "explode.list", json!({}))["shown"].is_null());
+    run(&mut s, "explode.show", json!({"view": "Hand"}));
+    run(&mut s, "explode.delete", json!({"view": "Hand"}));
+    assert!(run(&mut s, "explode.list", json!({}))["shown"].is_null(), "a deleted view is not shown");
 }
 
 /// An exploded view of every one of 100,000 placements is shown, and each refresh keeps its moves
@@ -6108,6 +6119,24 @@ fn an_export_with_model_threads_writes_a_previewed_joints_placement() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #26898: of two exploded views that move the same way, `explode.list` reports the one shown,
+/// and deleting it leaves no view reported (its placements stay shown, #30315), not its twin.
+#[test]
+fn the_view_shown_is_the_one_picked_among_twins() {
+    let mut s = rail();
+    let moves = json!([{"occurrence": "B", "translate": [0, 0, 40]}]);
+    let first = run(&mut s, "explode.create", json!({"name": "Twin1", "moves": moves}))["view"].clone();
+    let second = run(&mut s, "explode.create", json!({"name": "Twin2", "moves": moves}))["view"].clone();
+    run(&mut s, "explode.show", json!({"view": "Twin2"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], second);
+    run(&mut s, "explode.show", json!({"view": "Twin1"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], first);
+    run(&mut s, "explode.show", json!({"view": "Twin2"}));
+    run(&mut s, "explode.delete", json!({"view": "Twin2"}));
+    assert!(run(&mut s, "explode.list", json!({}))["shown"].is_null(), "not the twin");
+    assert!(!s.exploded.is_empty(), "the placements stay shown");
+}
+
 /// A part of a sub-assembly placed twice is in the export once for each placement, and each
 /// follows its own sub-assembly.
 #[test]
@@ -6396,4 +6425,30 @@ fn explode_show_keeps_a_move_equal_to_a_saved_views() {
     assert!(save.contains("C:1 moved") && !save.contains("B:1"), "{save}");
     run(&mut s, "explode.show", json!({}));
     assert_eq!(s.pending_moves, moved);
+}
+
+/// #26898: a view is still reported as shown beside a move not captured yet (#32484), and Undo
+/// reports the view whose placements it brings back.
+#[test]
+fn the_view_shown_is_reported_beside_a_move_and_after_undo() {
+    let mut s = rail();
+    run(&mut s, "component.create", json!({"name": "C"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let c = occ(&s, "C");
+    let mut view = |name: &str, z: i32| {
+        run(&mut s, "explode.create", json!({"name": name, "moves": [{"occurrence": "B", "translate": [0, 0, z]}]}))["view"].clone()
+    };
+    let (low, _high) = (view("Low", 20), view("High", 50));
+    run(&mut s, "occurrence.move", json!({"occurrence": c, "translate": [0, 7, 0], "capture": false}));
+    run(&mut s, "explode.show", json!({"view": "Low"}));
+    assert!(s.moved_uncaptured(), "the user's move stays beside the view");
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], low);
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [90, 0, 0]}));
+    for view in ["High", "none"] {
+        run(&mut s, "explode.show", json!({"view": view}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], low, "after {view} and Undo");
+        run(&mut s, "edit.redo", json!({}));
+    }
 }

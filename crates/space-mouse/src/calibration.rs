@@ -113,12 +113,20 @@ pub const SETTLE_AFTER_SECONDS: f64 = 0.25;
 /// How far a reading may wander, in calibrated units, and still count as not changing.
 pub const SETTLE_WANDER: i16 = 3;
 
-/// Drops readings that have stopped changing close to the dead zone: a hand leaning on the cap
-/// pushes it a little and holds it there, which shouldn't creep the view, while a push meant to
-/// move it keeps changing or goes further. Past [`SETTLE_SHARE`] a steady reading is a held push
-/// and stays. Takes the calibrated readings ([`Calibration::apply`]) of a [`Kind::ReturnToCenter`]
-/// device once a frame: a trackball's slow roll is a steady reading that is meant, and a device
-/// without a calibration is read as it reports.
+/// Drops a reading that has stopped changing close to the dead zone on every axis: a hand leaning
+/// on the cap, or a cap that sprang back a little off its rest, pushes it a little and holds it
+/// there, which shouldn't creep the view, while a push meant to move it keeps changing or goes
+/// further. Past [`SETTLE_SHARE`] a steady reading is a held push and stays.
+///
+/// The cap is one thing: while any axis is in use (past the band, or still changing), every axis
+/// is kept, however small and steady, so a gentle pan held through a turn keeps panning and a
+/// gentle turn held through a pan keeps turning (#32226). Only when all six are quiet does the
+/// reading drop to rest, within [`SETTLE_AFTER_SECONDS`]: a brief, slight drift once the hand is
+/// off, quickly corrected, is the price of never cutting a motion that is meant.
+///
+/// Takes the calibrated readings ([`Calibration::apply`]) of a [`Kind::ReturnToCenter`] device
+/// once a frame: a trackball's slow roll is a steady reading that is meant, and a device without a
+/// calibration is read as it reports.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Settle {
     last: [i16; 6],
@@ -139,28 +147,15 @@ impl Settle {
             }
         }
         let band_sq = i64::from(band) * i64::from(band);
-        let trans_sq: i64 = reading[0..3].iter().map(|&v| i64::from(v) * i64::from(v)).sum();
-        let rot_sq: i64 = reading[3..6].iter().map(|&v| i64::from(v) * i64::from(v)).sum();
-
-        // Evaluate translation (0..3) and rotation (3..6) activity independently so multi-axis
-        // motion in one group stays fluid without single-axis locking (#20256, #14273), while a
-        // quiet or leaning companion group still settles cleanly.
-        let trans_active = reading[0..3]
-            .iter()
-            .enumerate()
-            .any(|(axis, &value)| value != 0 && (i32::from(value).abs() > band || self.steady[axis] < SETTLE_AFTER_SECONDS))
-            || trans_sq > band_sq;
-
-        let rot_active = reading[3..6].iter().enumerate().any(|(offset, &value)| {
-            let axis = 3 + offset;
-            value != 0 && (i32::from(value).abs() > band || self.steady[axis] < SETTLE_AFTER_SECONDS)
-        }) || rot_sq > band_sq;
-
-        std::array::from_fn(|axis| {
-            let value = reading[axis];
-            let active = if axis < 3 { trans_active } else { rot_active };
-            if !active && i32::from(value).abs() <= band && self.steady[axis] >= SETTLE_AFTER_SECONDS { 0 } else { value }
-        })
+        let square = |values: &[i16]| values.iter().map(|&v| i64::from(v) * i64::from(v)).sum::<i64>();
+        // In use: an axis past the band or still changing, or a push past the band spread over a
+        // group's axes (a diagonal of two small values). Translation and rotation are measured
+        // apart, as their units are, but either keeps the whole reading (#32226).
+        let axis_active =
+            reading.iter().zip(self.steady).any(|(&value, steady)| value != 0 && (i32::from(value).abs() > band || steady < SETTLE_AFTER_SECONDS));
+        let active = axis_active || square(&reading[0..3]) > band_sq || square(&reading[3..6]) > band_sq;
+        // Not in use: every axis that isn't 0 is within the band and has stayed put, so all drop.
+        if active { reading } else { [0; 6] }
     }
 }
 
@@ -2067,10 +2062,42 @@ mod tests {
         let diag = frames(&mut settle, [55, 55, 0, 0, 0, 0], 1.0);
         assert_eq!((diag[0], diag[1]), (55, 55), "held diagonal push stays");
 
-        // An active push in translation (e.g. pan X = 200) with a slight hand lean on rotation (Yaw = 30)
-        // keeps translation active while letting the quiet rotation settle to 0.
+        // An active push in translation (e.g. pan X = 200) with a slight, steady turn (Yaw = 30)
+        // keeps both: the cap is in use, so nothing of it is cut (#32226).
         let pushed_with_lean = frames(&mut settle, [200, 0, 0, 0, 30, 0], SETTLE_AFTER_SECONDS + 0.05);
         assert_eq!(pushed_with_lean[0], 200, "pan remains active");
-        assert_eq!(pushed_with_lean[4], 0, "leaning rotation settles independently");
+        assert_eq!(pushed_with_lean[4], 30, "the gentle turn held with it stays");
+    }
+
+    /// The motion of #32226: a firm turn with a gentle, steady pan held through it, and the other
+    /// way round. While any axis is in use nothing is cut, however small and steady; once every
+    /// axis is quiet near rest the whole reading drops within the settle time.
+    #[test]
+    fn a_gentle_pan_held_through_a_turn_keeps_panning_until_the_whole_cap_is_quiet() {
+        let mut settle = Settle::default();
+        // 0.02 s frames, the pan wobbling by 1 (well within the wander), the turn changing.
+        let mut last = [0; 6];
+        for frame in 0..100 {
+            let wobble = if frame % 2 == 0 { 0 } else { 1 };
+            let turn = 150 + frame;
+            last = settle.filter([0, 0, 40 + wobble, turn, 0, 0], 0.02);
+            assert_eq!(last[2], 40 + wobble, "frame {frame}: the pan is kept while the cap turns");
+        }
+        assert_eq!(last[3], 249);
+        // A firm, steady pan with a gentle, steady turn: the pan is past the band, so the turn stays.
+        for _ in 0..100 {
+            last = settle.filter([0, 0, 250, 0, 0, 25], 0.02);
+        }
+        assert_eq!((last[2], last[5]), (250, 25), "a held pan keeps the gentle turn");
+        // The hand comes off: what is left is small and steady on every axis, so all of it drops,
+        // within the settle time and not before.
+        let mut frames_to_rest = 0;
+        while settle.filter([0, 0, 12, 0, 0, -9], 0.02) != [0; 6] {
+            frames_to_rest += 1;
+            assert!(frames_to_rest < 100, "a quiet cap comes to rest");
+        }
+        assert!((f64::from(frames_to_rest) * 0.02 - SETTLE_AFTER_SECONDS).abs() <= 0.021, "{frames_to_rest} frames");
+        // And the first change of any axis moves the whole cap again at once.
+        assert_eq!(settle.filter([0, 0, 12, 0, 0, -20], 0.02), [0, 0, 12, 0, 0, -20]);
     }
 }

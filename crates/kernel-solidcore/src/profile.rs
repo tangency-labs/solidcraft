@@ -8,12 +8,9 @@
 
 use std::cell::Cell;
 
-/// Kernel time spent while a [`capture`] ran, in milliseconds.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct KernelTimes {
-    pub boolean_ms: f64,
-    pub tessellate_ms: f64,
-}
+/// Kernel time spent while a [`capture`] ran, in milliseconds: kernel-api's value, so a build with
+/// no kernel names it too.
+pub use solidcraft_kernel_api::profile::KernelTimes;
 
 /// What a timed call is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

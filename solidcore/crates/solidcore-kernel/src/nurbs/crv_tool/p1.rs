@@ -882,13 +882,37 @@ impl Curve {
         }
     }
 
+    /// Elevates the degree by `t` (`N_CrvElevateDegree`): the same curve as a
+    /// B-spline of degree `p + t`, every distinct knot's multiplicity raised by `t`.
+    ///
+    /// Algorithm A5.9 (Bezier pieces elevated, the knots between them removed again)
+    /// when the knots are well spaced; its removal step divides by the span between
+    /// neighbouring knots, so where a span is very short beside the others within the
+    /// degree ([`knots_well_spaced`]) each new control point is instead the blossom
+    /// of one elevated piece (`ElevationPlan`), which never divides by that span.
+    ///
+    /// Errors with [`NurbsFailure::Degree`] when `p + t > MAX_DEGREE`, with
+    /// [`NurbsFailure::Knots`] for an invalid knot vector ([`KnotVector::validate`]), and
+    /// with the errors of the Bezier elevation.
+    pub fn elevate_degree(&self, t: usize) -> Result<Curve> {
+        const OP: &str = "nurbs::crv_tool::p1::Curve::elevate_degree";
+        let knots = self.knots().get(..=self.m()).ok_or_else(|| oob(OP))?;
+        if t == 0 || knots_well_spaced(knots, self.degree()) {
+            return self.elevate_degree_by_removal(t);
+        }
+        let plan = ElevationPlan::new(knots, self.degree(), t, OP)?;
+        let pw = self.cpts().get(..=self.n()).ok_or_else(|| oob(OP))?;
+        let qw = plan.apply(knots, pw, OP)?;
+        curve(qw, plan.degree(), plan.knots().to_vec(), OP)
+    }
+
     /// Elevates the degree by `t` (`N_CrvElevateDegree`, algorithm A5.9): Bezier
     /// segments are extracted, elevated and the knots between them removed again.
     ///
     /// Errors with [`NurbsFailure::Degree`] when `p + t > MAX_DEGREE`, with
     /// [`NurbsFailure::Knots`] for an invalid knot vector ([`KnotVector::validate`]), and
     /// with the errors of the Bezier elevation.
-    pub fn elevate_degree(&self, t: usize) -> Result<Curve> {
+    fn elevate_degree_by_removal(&self, t: usize) -> Result<Curve> {
         const OP: &str = "nurbs::crv_tool::p1::Curve::elevate_degree";
         let pw = self.cpts();
         let up = self.knots();
@@ -1082,10 +1106,290 @@ impl Curve {
     }
 }
 
+/// Spread over which A5.9's knot removal stays exact: no non-empty span is shorter
+/// than `1 / KNOT_SPREAD` of the knot range it is removed against (the `2p + 2` knots
+/// around it). Its removal ratios grow with that spread, and rounding with them.
+const KNOT_SPREAD: f64 = 1.0e3;
+
+/// Whether every non-empty span of `up` is at least `1 / KNOT_SPREAD` of the range of
+/// the knots within `p + 1` places of it, so A5.9 elevates it to rounding.
+pub(crate) fn knots_well_spaced(up: &[f64], p: usize) -> bool {
+    up.windows(2).enumerate().all(|(i, w)| {
+        let &[a, b] = w else {
+            return true;
+        };
+        if b <= a {
+            return true;
+        }
+        let lo = up.get(i.saturating_sub(p)).copied().unwrap_or(a);
+        let hi = up
+            .get((i + p + 1).min(up.len().saturating_sub(1)))
+            .copied()
+            .unwrap_or(b);
+        (b - a) * KNOT_SPREAD >= hi - lo
+    })
+}
+
+/// Degree elevation by `t` of B-splines on one clamped knot vector, as blossoms.
+///
+/// Elevated control point `i` is `Q_i = F'(v_{i+1}, .., v_{i+q})` over the new knots
+/// `v`, where `F'` is the blossom of the elevated piece on any span `[v_j, v_{j+1})`
+/// with `i <= j <= i + q`. Per span used, the old piece is written as a Bezier (its
+/// blossom at the span's ends, de Boor) and elevated as a Bezier (convex weights);
+/// `Q_i` is then that Bezier's blossom, de Casteljau with one argument per level,
+/// `s = (v - a) / (b - a)`. The span used is the longest one allowed: `s` then stays
+/// near `[0, 1]`, and a very short span is used only when it is the only one (where
+/// every argument is one of its ends and `s` is exactly 0 or 1). No step divides by a
+/// difference of two knots other than the old piece's own de Boor ratios at its ends.
+///
+/// Where all `q` arguments are one knot `v` and the old curve also has a control point
+/// at `v` with full multiplicity (`u_{k+1} = .. = u_{k+p} = v`: the ends, and C0
+/// joints), both are the curve point at `v`, and that old point is copied exactly.
+///
+/// The plan depends on the knots only, so a surface applies one plan to every row.
+pub(crate) struct ElevationPlan {
+    p: usize,
+    q: usize,
+    knots: Vec<f64>,
+    /// The old spans used, `(j, a, b)`: `[u_j, u_{j+1}) = [a, b)`, control points
+    /// `j - p ..= j`.
+    spans: Vec<(usize, f64, f64)>,
+    /// Per new control point: an exact copy of old point `k` (`Copy(k)`), or the span
+    /// used (an index into `spans`) and the start of its `q` arguments in `s`.
+    points: Vec<PlanPoint>,
+    /// The arguments `s = (v - a) / (b - a)`, `q` per blossomed point.
+    s: Vec<f64>,
+    /// `C(p, k) C(t, l - k) / C(q, l)`, row `l` of `q + 1`, column `k` of `p + 1`.
+    weights: Vec<f64>,
+}
+
+#[derive(Clone, Copy)]
+enum PlanPoint {
+    Copy(usize),
+    Blossom { span: usize, args: usize },
+}
+
+/// `C(n, k)` as a float (exact for the degrees used).
+fn binomial(n: usize, k: usize) -> f64 {
+    if k > n {
+        return 0.0;
+    }
+    (0..k).fold(1.0, |acc, i| acc * ((n - i) as f64) / ((i + 1) as f64))
+}
+
+impl ElevationPlan {
+    /// The plan raising degree `p` on `up` by `t`.
+    ///
+    /// Errors: [`NurbsFailure::Degree`] when `p + t > MAX_DEGREE`;
+    /// [`NurbsFailure::Knots`] for an invalid knot vector.
+    pub(crate) fn new(up: &[f64], p: usize, t: usize, op: &'static str) -> Result<Self> {
+        check_short_degree(p, op)?;
+        if p.checked_add(t).is_none_or(|q| q > MAX_DEGREE) {
+            return Err(SolidError::nurbs(op, NurbsFailure::Degree));
+        }
+        KnotVector::from_slice(up)?.validate(p)?;
+        let q = p + t;
+
+        // New knots: every distinct value t more times (the ends p + 1 + t = q + 1).
+        let mut knots = Vec::new();
+        for run in up.chunk_by(|a, b| a == b) {
+            let v = *run.first().ok_or_else(|| oob(op))?;
+            knots.extend(std::iter::repeat_n(v, run.len() + t));
+        }
+        let n_new = knots.len().checked_sub(q + 1).ok_or_else(|| oob(op))?;
+        let mut plan = Self {
+            p,
+            q,
+            knots,
+            spans: Vec::new(),
+            points: Vec::new(),
+            s: Vec::new(),
+            weights: Vec::new(),
+        };
+        if t == 0 {
+            return Ok(plan);
+        }
+        for l in 0..=q {
+            let cql = binomial(q, l);
+            for k in 0..=p {
+                let w = if k <= l {
+                    binomial(p, k) * binomial(t, l - k) / cql
+                } else {
+                    0.0
+                };
+                plan.weights.push(w);
+            }
+        }
+
+        for i in 0..n_new {
+            let args = plan.knots.get(i + 1..=i + q).ok_or_else(|| oob(op))?;
+            if let [v, rest @ ..] = args {
+                if rest.iter().all(|w| w == v) {
+                    let pinned = (0..up.len().saturating_sub(p + 1)).find(|&k| {
+                        up.get(k + 1..=k + p)
+                            .is_some_and(|w| w.iter().all(|x| x == v))
+                    });
+                    if let Some(k) = pinned {
+                        plan.points.push(PlanPoint::Copy(k));
+                        continue;
+                    }
+                }
+            }
+            // the longest non-empty span [v_j, v_{j+1}) with i <= j <= i + q
+            let mut best: Option<(f64, f64)> = None;
+            for j in i..=i + q {
+                let (Some(&a), Some(&b)) = (plan.knots.get(j), plan.knots.get(j + 1)) else {
+                    continue;
+                };
+                if b > a && best.is_none_or(|(ba, bb)| b - a > bb - ba) {
+                    best = Some((a, b));
+                }
+            }
+            let (a, b) = best.ok_or_else(|| oob(op))?;
+            // the old span starting there: [u_j, u_{j+1}), control points j-p..=j
+            let j = up
+                .partition_point(|&u| u <= a)
+                .checked_sub(1)
+                .ok_or_else(|| oob(op))?;
+            let span = if let Some(at) = plan.spans.iter().position(|&(sj, _, _)| sj == j) {
+                at
+            } else {
+                plan.spans.push((j, a, b));
+                plan.spans.len() - 1
+            };
+            let start = plan.s.len();
+            let inv = 1.0 / (b - a);
+            for &y in args {
+                plan.s.push((y - a) * inv);
+            }
+            plan.points.push(PlanPoint::Blossom { span, args: start });
+        }
+        Ok(plan)
+    }
+
+    /// The new degree.
+    pub(crate) fn degree(&self) -> usize {
+        self.q
+    }
+
+    /// The new knots.
+    pub(crate) fn knots(&self) -> &[f64] {
+        &self.knots
+    }
+
+    /// The elevated control points of one row `pw` of the old control points, over
+    /// the old knots `up` the plan was made from.
+    pub(crate) fn apply(&self, up: &[f64], pw: &[CPoint], op: &'static str) -> Result<Vec<CPoint>> {
+        if self.points.is_empty() {
+            return Ok(pw.to_vec());
+        }
+        let (p, q) = (self.p, self.q);
+        let has_z = pw.iter().any(|c| c.z != crate::nurbs::math::NOZ);
+        let rational = pw.iter().all(|c| c.w != crate::nurbs::math::NOW);
+        let flat = |c: &CPoint| {
+            let z = if c.z == crate::nurbs::math::NOZ {
+                0.0
+            } else {
+                c.z
+            };
+            [c.x, c.y, z, if rational { c.w } else { 0.0 }]
+        };
+        let lerp = |s: f64, a: [f64; 4], b: [f64; 4]| {
+            let r = 1.0 - s;
+            [
+                r * a[0] + s * b[0],
+                r * a[1] + s * b[1],
+                r * a[2] + s * b[2],
+                r * a[3] + s * b[3],
+            ]
+        };
+
+        // Per span: the elevated Bezier, q + 1 points.
+        let mut bez: Vec<[f64; 4]> = Vec::new();
+        let mut work: Vec<[f64; 4]> = vec![[0.0; 4]; q + 1];
+        let mut old: Vec<[f64; 4]> = vec![[0.0; 4]; p + 1];
+        for &(j, a, b) in &self.spans {
+            let first = j.checked_sub(p).ok_or_else(|| oob(op))?;
+            let row = pw.get(first..=j).ok_or_else(|| oob(op))?;
+            // old Bezier point k = F(a^(p - k), b^k), de Boor with x_r at level r
+            for (k, slot) in old.iter_mut().enumerate() {
+                for (d, c) in work.iter_mut().zip(row) {
+                    *d = flat(c);
+                }
+                for r in 1..=p {
+                    let x = if r <= p - k { a } else { b };
+                    // entry e of level r is d^r_{first + r + e}, from entries e, e + 1
+                    for e in 0..=p - r {
+                        let kk = first + r + e;
+                        let lo = *up.get(kk).ok_or_else(|| oob(op))?;
+                        let hi = *up.get(kk + p + 1 - r).ok_or_else(|| oob(op))?;
+                        let al = (x - lo) / (hi - lo);
+                        let (Some(&da), Some(&db)) = (work.get(e), work.get(e + 1)) else {
+                            return Err(oob(op));
+                        };
+                        if let Some(w) = work.get_mut(e) {
+                            *w = lerp(al, da, db);
+                        }
+                    }
+                }
+                *slot = *work.first().ok_or_else(|| oob(op))?;
+            }
+            // elevated Bezier point l = sum_k C(p,k) C(t,l-k) / C(q,l) B_k
+            for l in 0..=q {
+                let mut e = [0.0; 4];
+                for (k, bk) in old.iter().enumerate() {
+                    let w = *self.weights.get(l * (p + 1) + k).ok_or_else(|| oob(op))?;
+                    for (ee, v) in e.iter_mut().zip(bk) {
+                        *ee += w * v;
+                    }
+                }
+                bez.push(e);
+            }
+        }
+
+        let mut out = Vec::new();
+        for point in &self.points {
+            let (span, args) = match *point {
+                PlanPoint::Copy(k) => {
+                    out.push(*pw.get(k).ok_or_else(|| oob(op))?);
+                    continue;
+                }
+                PlanPoint::Blossom { span, args } => (span, args),
+            };
+            let e = bez
+                .get(span * (q + 1)..(span + 1) * (q + 1))
+                .ok_or_else(|| oob(op))?;
+            for (w, v) in work.iter_mut().zip(e) {
+                *w = *v;
+            }
+            let s = self.s.get(args..args + q).ok_or_else(|| oob(op))?;
+            // de Casteljau with argument s_m at level m
+            for (m, &sm) in s.iter().enumerate() {
+                for e in 0..q - m {
+                    let (Some(&da), Some(&db)) = (work.get(e), work.get(e + 1)) else {
+                        return Err(oob(op));
+                    };
+                    if let Some(w) = work.get_mut(e) {
+                        *w = lerp(sm, da, db);
+                    }
+                }
+            }
+            let [x, y, z, w] = *work.first().ok_or_else(|| oob(op))?;
+            out.push(CPoint::new(
+                x,
+                y,
+                if has_z { z } else { crate::nurbs::math::NOZ },
+                if rational { w } else { crate::nurbs::math::NOW },
+            ));
+        }
+        Ok(out)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nurbs::math::NOW;
+    use crate::nurbs::math::{NOW, NOZ};
 
     fn pt(x: f64, y: f64, z: f64) -> CPoint {
         CPoint::new(x, y, z, NOW)
@@ -1244,6 +1548,82 @@ mod tests {
             c.elevate_degree(15),
             Err(ref e) if matches!(e.nurbs_failure(), Some(NurbsFailure::Degree))
         ));
+    }
+
+    /// Elevation is exact: the raised curve is the same curve. With interior knots
+    /// a few ulps apart A5.9's knot removal divided by that span and moved the curve
+    /// by about 0.3 (found by SCX's truth catalogue).
+    #[test]
+    fn elevation_keeps_the_curve_when_knots_are_ulps_apart() {
+        use crate::nurbs::nurbs_crv::crv_eval;
+        let a = 0.5_f64;
+        let b = f64::from_bits(a.to_bits() + 3);
+        let pts = [
+            (0.0, 0.0, 0.0, 1.0),
+            (1.0, 2.0, 0.0, 1.0),
+            (2.0, -1.0, 1.0, 2.0),
+            (3.0, 2.0, 0.0, 0.5),
+            (4.0, 0.0, 2.0, 1.0),
+            (5.0, 1.0, 0.0, 3.0),
+            (6.0, 0.0, 0.0, 1.0),
+        ];
+        let u = vec![0.0, 0.0, 0.0, 0.0, 0.3, a, b, 1.0, 1.0, 1.0, 1.0];
+        for rational in [false, true] {
+            let pw = pts
+                .iter()
+                .map(|&(x, y, z, w)| {
+                    if rational {
+                        CPoint::new(x * w, y * w, z * w, w)
+                    } else {
+                        CPoint::new(x, y, z, NOW)
+                    }
+                })
+                .collect();
+            let c = Curve::new(pw, 3, u.clone()).unwrap();
+            for t in 1..=3 {
+                let e = c.elevate_degree(t).unwrap();
+                assert_eq!(e.degree(), 3 + t);
+                assert_eq!(e.cpts().first(), c.cpts().first());
+                assert_eq!(e.cpts().last(), c.cpts().last());
+                // (the ends are the end control points, compared above; crv_eval
+                // leaves them to its caller)
+                for i in 1..400 {
+                    let s = f64::from(i) / 400.0;
+                    for side in [Side::Left, Side::Right] {
+                        let p = crv_eval(&c, s, side).unwrap();
+                        let q = crv_eval(&e, s, side).unwrap();
+                        assert!(
+                            (p - q).length() < 1e-12,
+                            "t {t} rational {rational} at {s}: {p:?} vs {q:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// A C0 joint (a knot of multiplicity p) stays a control point, copied exactly.
+    #[test]
+    fn elevation_copies_the_points_at_full_multiplicity_knots() {
+        let pw = (0..7)
+            .map(|i| {
+                CPoint::new(
+                    0.1 * f64::from(i * i),
+                    crate::math::det::sin(f64::from(i)),
+                    NOZ,
+                    NOW,
+                )
+            })
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 0.4, 0.4, 0.4, 1.0, 1.0, 1.0, 1.0];
+        let c = Curve::new(pw, 3, u).unwrap();
+        let e = c.elevate_degree(2).unwrap();
+        assert_eq!(
+            e.knots(),
+            &[0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.4, 0.4, 0.4, 0.4, 0.4, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0]
+        );
+        assert_eq!(e.cpts().get(5), c.cpts().get(3));
+        assert!(e.cpts().iter().all(|p| p.z == NOZ && p.w == NOW));
     }
 
     #[test]

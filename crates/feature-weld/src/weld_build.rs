@@ -37,7 +37,7 @@ use solidcraft_kernel::{Body, Contour, FillOptions, KernelError};
 use crate::up_to;
 use crate::weld::{WeldPick, WeldRecord, WeldSettings};
 use crate::weld_edge::{EdgeAsked, EdgeCorner, EdgeEnd, EdgeFace, EdgeNotice, EdgeRefusal, EdgeSide, edge_weld_found_as};
-use crate::weld_fillet::{FilletFace, FilletPick, FilletSize, FilletWeld, Row, fillet_weld};
+use crate::weld_fillet::{Fillet, FilletFace, FilletPick, FilletSize, FilletWeld, Row, fillet_weld};
 use crate::weld_fillet_apart::{fillet_weld_between, fillet_weld_between_joints};
 use crate::weld_flare::{FlareRefusal, rod_on_plate, rounds_side_by_side};
 use crate::weld_fusion::{FusionRefusal, FusionShape, FusionWeld, fusion_seam_site, fusion_weld};
@@ -610,7 +610,7 @@ fn flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
 /// A fillet weld, and the `start` pick its intermittent lengths chose afresh.
 fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(BuiltWeld, Option<WeldPick>)> {
     // intermittent lengths, from the end of the joint the saved start's face touches (T345)
-    let row = s.spans.as_ref().map(|r| Row { count: r.count, length: r.length_mm, pitch: r.pitch_mm });
+    let row = s.spans.as_ref().map(|r| Row { count: r.count, length: r.length_mm, pitch: r.pitch_mm, offset: 0.0 });
     let start = match row {
         Some(_) => picked(s, "start", parts)?.first().map(|p| (parts[p.part].1, p.index)),
         None => None,
@@ -685,35 +685,17 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         concavity: s.tolerances.get(crate::weld_tolerance::Deviation::Concavity.key()).copied(),
         second,
     };
+    // chain or staggered intermittent lengths on both sides of a web (#24180 W22): each of the
+    // two joints picked gets its own row
+    if let Some(row) = row
+        && s.both_sides
+        && weld.picks.len() == 2
+    {
+        return both_sides_rows(&weld, row, s.staggered, parts, &order);
+    }
     use crate::weld_fillet::FilletRefusal as R;
     match fillet_weld(&weld) {
-        Ok(f) => {
-            // the start chosen, as a face pick on its part, named when the weld follows its parts
-            let start = f.start.and_then(|st| {
-                let (name, _) = parts[*order.get(st.part)?];
-                Some(WeldPick {
-                    point: None,
-                    edge: None,
-                    face: Some(st.at),
-                    body: Some(name.to_owned()),
-                    index: Some(st.face),
-                    name: None,
-                    from_edges: None,
-                    source: None,
-                })
-            });
-            // a hole under a toe named by its part's name, as the weld knows it
-            let named = |at: usize| order.get(at).and_then(|&i| parts.get(i)).map(|(name, _)| (*name).to_owned()).unwrap_or_default();
-            let notices = f
-                .notices
-                .into_iter()
-                .map(|n| match n {
-                    crate::weld_fillet::FilletNotice::HoleUnderToe { joint, part } => WeldNotice::HoleUnderToe { joint, part: named(part) },
-                    n => WeldNotice::Fillet(n),
-                })
-                .collect();
-            Ok((BuiltWeld { bodies: vec![f.body], notices }, start))
-        }
+        Ok(f) => Ok(fillet_built(f, parts, &order)),
         // two parts apart: the fillet across the gap between them along each joint picked (flat
         // faces only for now), the joints' beads one body wrapped round the corners they meet at
         Err(e @ (R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) if order.len() == 2 => {
@@ -752,6 +734,65 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         }
         Err(e) => Err(e.into()),
     }
+}
+
+/// A fillet built on one part or among parts, as the weld has it: its body and notices, and the
+/// start its row chose afresh as a face pick on its part, named when the weld follows its parts.
+/// `order` is the parts' places in `parts`, the fillet's part first.
+fn fillet_built(f: Fillet, parts: &[(&str, &Body)], order: &[usize]) -> (BuiltWeld, Option<WeldPick>) {
+    let start = f.start.and_then(|st| {
+        let (name, _) = parts.get(*order.get(st.part)?)?;
+        Some(WeldPick {
+            point: None,
+            edge: None,
+            face: Some(st.at),
+            body: Some((*name).to_owned()),
+            index: Some(st.face),
+            name: None,
+            from_edges: None,
+            source: None,
+        })
+    });
+    // a hole under a toe named by its part's name, as the weld knows it
+    let named = |at: usize| order.get(at).and_then(|&i| parts.get(i)).map(|(name, _)| (*name).to_owned()).unwrap_or_default();
+    let notices = f
+        .notices
+        .into_iter()
+        .map(|n| match n {
+            crate::weld_fillet::FilletNotice::HoleUnderToe { joint, part } => WeldNotice::HoleUnderToe { joint, part: named(part) },
+            n => WeldNotice::Fillet(n),
+        })
+        .collect();
+    (BuiltWeld { bodies: vec![f.body], notices }, start)
+}
+
+/// A fillet's intermittent lengths on both sides of a web (#24180 W22): each of `weld`'s two
+/// joints built on its own with `row`, both from the same start: chain, the lengths opposite each
+/// other, or `staggered`, the second joint's half a pitch on. Each joint's notices and refusals
+/// keep its own number.
+fn both_sides_rows(weld: &FilletWeld, row: Row, staggered: bool, parts: &[(&str, &Body)], order: &[usize]) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    let own: Vec<&Body> = std::iter::once(weld.part).chain(weld.others.iter().copied()).collect();
+    let mut start = weld.start;
+    let mut chosen = None;
+    let mut built = BuiltWeld { bodies: Vec::new(), notices: Vec::new() };
+    for (i, &pick) in weld.picks.iter().enumerate() {
+        let joint = i + 1;
+        let offset = if staggered && i > 0 { row.pitch / 2.0 } else { 0.0 };
+        let side = FilletWeld { picks: vec![pick], row: Some(Row { offset, ..row }), start, ..weld.clone() };
+        let mut f = fillet_weld(&side).map_err(|e| e.for_joint(joint))?;
+        for n in &mut f.notices {
+            *n.joint_mut() = joint;
+        }
+        // the second side starts where the first chose to
+        if let Some(st) = f.start {
+            start = own.get(st.part).map(|&part| (part, st.face));
+        }
+        let (one, picked) = fillet_built(f, parts, order);
+        chosen = chosen.or(picked);
+        built.bodies.extend(one.bodies);
+        built.notices.extend(one.notices);
+    }
+    Ok((built, chosen))
 }
 
 /// The joint of `kind` found between two parts that the picks name best: the most picked faces

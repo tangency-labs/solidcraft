@@ -839,6 +839,7 @@ impl OffsetExecutive {
             vec![band],
             notifications,
         )
+        .map(|_| ())
     }
 
     fn offset_b(&mut self) -> Result<&Brep> {

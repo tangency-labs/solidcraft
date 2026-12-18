@@ -4193,11 +4193,11 @@ fn a_box_cut_round_a_small_hole_of_a_long_plate_keeps_the_hole() {
 fn a_stopped_job_does_not_decide_which_face_a_refusal_names() {
     let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let why = solidcraft_smlib::Error::Argument;
-    let plain = crate::body::Refusal::of(body.record(), &why);
+    let plain = crate::body::refusal_of(body.record(), &why);
     assert_eq!(plain.face, None, "every face of a box is taken on its own");
     let stop = crate::Stop::new();
     stop.stop();
-    let stopped = stop.within(|| crate::body::Refusal::of(body.record(), &why));
+    let stopped = stop.within(|| crate::body::refusal_of(body.record(), &why));
     assert_eq!(stopped.face, plain.face);
 }
 
@@ -4760,7 +4760,7 @@ fn a_foot_round_wider_than_a_narrow_concave_round_on_its_chain_is_refused_naming
     let chain = tangent_chain(&body, &[Vec3::new(-0.85, -15.48, 19.32)]).unwrap();
     assert_eq!(chain.len(), 14, "the foot: six sides, six corner rounds and the bar's seam twice");
     // solidcore's estimate is the narrow round's own 2 mm, which is itself refused there: the
-    // refusal says where and why and names no size, rather than one that does not build.
+    // refusal keeps that geometric upper bound but names no usable fit.
     for r in [8.0, 5.0] {
         let start = std::time::Instant::now();
         let estimated = solidcore_ops::with_estimated_sizes(|| fillet(&body, &chain, r));
@@ -4772,6 +4772,7 @@ fn a_foot_round_wider_than_a_narrow_concave_round_on_its_chain_is_refused_naming
         let Err(KernelError::TooLarge(why)) = refused else { panic!("{r}: refused as too large") };
         assert!(why.contains("the rolling ball does not fit a face it rolls on"), "{r}: {why}");
         assert_eq!(named_fit(&why), None, "{r}: {why}");
+        assert!(why.contains("the geometry limits the radius to 2 mm"), "{r}: {why}");
     }
     assert!(matches!(fillet(&body, &chain, 2.0), Err(KernelError::TooLarge(_))), "2 mm itself is refused");
 }
@@ -5267,23 +5268,6 @@ fn a_free_form_span_that_bows_out_of_plane_between_samples_has_no_plane() {
     let n = crate::build::path_plane_normal(&path(0.0), 1e-6).unwrap();
     assert!(n.cross(normal).len() < 1e-9, "{n:?}");
     assert_eq!(crate::build::path_plane_normal(&path(1e-3), 1e-6), None);
-}
-
-/// A drawing leader on an edge's polyline (#22195): the fraction of its length nearest a picked
-/// point, and the point a fraction along it, are each other's inverse and measure by length.
-#[test]
-fn polyline_fraction_and_point_measure_by_length() {
-    let line = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0), Vec3::new(10.0, 30.0, 0.0)];
-    let f = polyline_fraction_at(&line, Vec3::new(12.0, 10.0, 5.0)).unwrap();
-    assert!((f - 0.5).abs() < 1e-12, "{f}");
-    let p = polyline_point_at(&line, f).unwrap();
-    assert!(p.dist(Vec3::new(10.0, 10.0, 0.0)) < 1e-12, "{p:?}");
-    assert_eq!(polyline_fraction_at(&line, Vec3::new(-5.0, 1.0, 0.0)), Some(0.0));
-    assert_eq!(polyline_point_at(&line, 2.0), Some(line[2]));
-    let still = [Vec3::new(1.0, 1.0, 1.0); 2];
-    assert_eq!(polyline_fraction_at(&still, Vec3::new(0.0, 0.0, 0.0)), None);
-    assert_eq!(polyline_point_at(&still, 0.5), None);
-    assert_eq!(polyline_point_at(&line, f64::NAN), None);
 }
 
 #[test]
@@ -5787,4 +5771,17 @@ fn bench_nurbs_heavy_ops() {
             std::fs::write(dir.join(format!("{name}.json")), serde_json::to_string(&brep_record(&body).unwrap()).unwrap()).unwrap();
         }
     }
+}
+
+/// Two radius-5 balls with centre displacement (6, 8, 0) are tangent:
+/// 6² + 8² = 100 = (5 + 5)². The exact contact answer is true.
+/// Inscribed coarse reference meshes with no vertex along (3/5, 4/5, 0)
+/// leave a gap at the tangent point; refining or rotating that tessellation
+/// changes the triangle contact result, but must not change this answer.
+#[test]
+fn exact_tangent_balls_meet_without_reference_meshes() {
+    let a = crate::sphere(Vec3::ZERO, 5.0).unwrap();
+    let b = crate::sphere(Vec3::new(6.0, 8.0, 0.0), 5.0).unwrap();
+    assert!(a.meets(&b).unwrap());
+    assert_eq!(a.meets_each(&[b]).unwrap(), vec![true]);
 }

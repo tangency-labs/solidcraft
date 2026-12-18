@@ -41,7 +41,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<SheetsResult>)
         .params(
             "after?: a sheet (id or name; default the last); name?; size?: {standard: a3} or {custom: {sides_mm: [w, h]}}; \
-             orientation?: landscape|portrait; title_block?: a definition, \"built-in\" or null; dpi?: 25..2400; scale?: \"paper:model\" its views follow, or null for none; line_group?: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2, or null for the drawing's (each defaulting to the sheet it follows); documents?: {source: id, \
+             orientation?: landscape|portrait; title_block?: a definition, \"built-in\" or null; dpi?: 25..2400; scale?: \"paper:model\" its views follow, or null for none; line_group?: 0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2, or null for the drawing's; terminator?: how its dimension lines and leaders end, filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for filled_arrow (each defaulting to the sheet it follows); documents?: {source: id, \
              component: id (0 the design)}; excluded?: {count?, print?}; title_block_overrides?: {cell: text} (none of these unless given) → sheet: the new sheet's id, sheets. \
              One undo step.",
         ),
@@ -55,7 +55,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "sheet: id or name; name?, size?, orientation?, title_block?: a definition, \"built-in\" or \"compact\" (the built-in block's older 49 mm form, without scale, type, status, language, revision, units and department; its general tolerances empty) or null \
              (a new block keeps the overrides of the text cells it still has), dpi?, scale?: \"paper:model\" such as \"1:2\", which its views with no scale of their own draw at, or null for none \
              (each view then keeps the scale it had as its own), line_group?: the ISO 128 line group its views are drawn in \
-             (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), or null for the drawing's; \
+             (0.25, 0.35, 0.5, 0.7, 1, 1.4 or 2), or null for the drawing's; terminator?: how its dimension lines, leaders and \
+             balloons' leaders end, filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for filled_arrow, what every drawing had before; \
              documents?: {source: id, component: id (0 the design)} or null; excluded?: {count?, print?}; title_block_overrides?: {cell: text, shown in place of \
              its value, or null to drop it} or null to drop them all → the drawing's sheets, and after a change of paper, title block or scale `outside`: the sheet's views, and those the scale redraws on other sheets, whose \
              boundary leaves its drawing space or lies over its title block (none is moved), and after a new title block `lost`: the cells whose typed text \
@@ -187,6 +188,11 @@ fn apply(cmd: &str, sheet: &mut Sheet, p: &Value) -> Result<Vec<String>> {
         None => {}
         Some(Value::Null) => sheet.line_group = None,
         Some(group) => sheet.line_group = Some(super::drawing::line_group(cmd, group)?),
+    }
+    match p.get("terminator") {
+        None => {}
+        Some(Value::Null) => sheet.terminator = None,
+        Some(style) => sheet.terminator = Some(super::drawing::end_style(cmd, style)?),
     }
     if let Some(documents) = documents(cmd, p)? {
         sheet.documents = documents;

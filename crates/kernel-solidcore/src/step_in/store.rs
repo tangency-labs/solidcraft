@@ -30,15 +30,9 @@ use super::checks::{Ended, HealedBody, ImportChecks};
 use super::{FileMaterial, ImportIssue, ImportReport, ImportedBody, StepImport, StepNode};
 use crate::{KernelError, Result};
 
-/// Where converted imports are kept, and who computed them.
-pub trait ImportStore: Send + Sync {
-    /// Who computes what this store keeps: an entry is found only by the same identity.
-    fn identity(&self) -> &str;
-    /// The bytes kept under `key` (64 lowercase hex digits), if any.
-    fn read(&self, key: &str) -> Option<Vec<u8>>;
-    /// Keep `bytes` under `key`; a failure is only an import read again next time.
-    fn write(&self, key: &str, bytes: &[u8]);
-}
+/// Where converted imports are kept, and who computed them: kernel-api's trait, so a build with
+/// no kernel names it too.
+pub use solidcraft_kernel_api::import::ImportStore;
 
 static STORE: RwLock<Option<Arc<dyn ImportStore>>> = RwLock::new(None);
 

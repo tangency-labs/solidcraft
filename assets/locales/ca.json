@@ -6568,7 +6568,7 @@
   "settings.msaa_unsupported": "No compatible amb aquest dispositiu gràfic",
   "settings.names_from_file": "Anomenar les pestanyes i la fila superior del Navegador segons el fitxer del disseny",
   "settings.reference_geometry_through_bodies": "Mostrar la geometria de referència a través dels cossos",
-  "settings.reference_geometry_through_bodies_help": "Dibuixa els contorns dels bocets inactius i els plans de referència sobre els cossos sombrejats",
+  "settings.reference_geometry_through_bodies_help": "Dibuixa els plans, eixos i punts de referència sobre els cossos ombrejats (els bocets visibles sempre s'hi dibuixen a sobre)",
   "settings.reset_intro": "Aquests ajustos no funcionen en aquest ordinador i impedirien que SolidCraft s'iniciï, així que s'han canviat:",
   "settings.reset_title": "S'han canviat els ajustos",
   "settings.snap_points": "Ajustar als centres, punts mitjans i extrems en triar un punt",

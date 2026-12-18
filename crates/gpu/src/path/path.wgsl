@@ -1213,7 +1213,11 @@ fn primary_ray(uv: vec2<f32>, lens_sample: vec2<f32>) -> CameraRay {
     if u.eye.w > 0.5 && u.right.w > 0.0 {
         let radius = sqrt(lens_sample.x)*u.right.w;
         let phi = 2.0*PI*lens_sample.y;
-        let displacement = radius*(cos(phi)*unit(u.right.xyz)+sin(phi)*unit(u.up.xyz));
+        // Vulkan allows sin and cos 2^-11 off, and Intel's cos is 1.8e-5 off near ±1 (#33170):
+        // that error is along the radius, so putting the pair back on the unit circle removes it.
+        let turn = vec2<f32>(cos(phi),sin(phi));
+        let on_circle = turn*inverseSqrt(dot(turn,turn));
+        let displacement = radius*(on_circle.x*unit(u.right.xyz)+on_circle.y*unit(u.up.xyz));
         // Construct the focal point directly, avoiding division by a tiny ray cosine.
         let focal = offset*(u.up.w/u.back.w)-u.back.xyz*u.up.w;
         o += displacement;

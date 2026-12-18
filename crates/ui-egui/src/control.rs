@@ -2375,6 +2375,10 @@ fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: s
     use solidcraft_engine::capture;
     let w = q.width.clamp(16.0, 8192.0) as u32;
     let h = q.height.clamp(16.0, 8192.0) as u32;
+    match q.supersample {
+        None | Some(1 | 2) => scene.supersample = q.supersample,
+        Some(f) => return err(format!("`supersample` must be 1 or 2, not {f}")),
+    }
     let captured = match q.labels {
         Some(params::RenderLabels::Bodies) => {
             capture::png_with_body_labels(session, &mut scene, cam, w, h, false).map(|(png, labels)| (png, Some(labels)))

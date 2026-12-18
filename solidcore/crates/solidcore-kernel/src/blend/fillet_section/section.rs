@@ -326,7 +326,7 @@ pub(crate) fn section_law(
     match curve {
         Some(curve) => Ok(Some(GnLaw::of(curve)?)),
         None => Ok(chamfer
-            .and_then(ChamferDefinition::constant_setback)
+            .and_then(ChamferDefinition::station_setbacks)
             .map(GnLaw::EqualSetback)),
     }
 }

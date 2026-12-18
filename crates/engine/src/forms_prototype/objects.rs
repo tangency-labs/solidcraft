@@ -45,17 +45,29 @@ impl Form {
         self.parts = parts;
         self.next_part = next_part;
     }
-    pub fn adopt_pipe(&mut self, definition: crate::doc::forms::Definition) -> Result<()> {
+    pub fn adopt_pipe(&mut self, mut definition: crate::doc::forms::Definition) -> Result<()> {
         if self.repair.is_some() || definition.pipe.is_none() || !self.parts.is_empty() || !self.consumed.is_empty() {
             return Err(error("finish staged Forms before adopting a pipe source"));
         }
-        self.adopt_definition(definition, true)
+        // A pipe on another path replaces the Form; regenerating one keeps its frozen points or is refused.
+        let check = self.pipe.as_ref().zip(definition.pipe.as_ref()).is_some_and(|(a, b)| a.source.same(&b.source));
+        // Freeze stops a pipe from following its path, also one regenerated in place.
+        if check
+            && !self.frozen.is_empty()
+            && let Some(pipe) = &mut definition.pipe
+        {
+            pipe.follow_path = false;
+        }
+        self.adopt_definition(definition, true, check)
     }
     pub fn adopt_profile(&mut self, definition: crate::doc::forms::Definition) -> Result<()> {
         if !self.parts.is_empty() || !self.consumed.is_empty() {
             return Err(error("finish the staged Forms before creating a Form Surface"));
         }
-        self.adopt_definition(definition, true)
+        // Reattaching the support moves the points with it. A Surface on another face replaces the Form.
+        let same = self.profile.as_ref().zip(definition.profile.as_ref()).is_some_and(|(a, b)| a.source.same_face(&b.source));
+        let check = same && self.repair.is_none();
+        self.adopt_definition(definition, true, check)
     }
     pub fn consumed_features(&self) -> impl Iterator<Item = u64> + '_ {
         self.consumed.keys().copied()
@@ -63,8 +75,12 @@ impl Form {
     pub fn consumes(&self, feature: u64) -> bool {
         self.consumed.contains_key(&feature)
     }
-    pub(super) fn adopt_definition(&mut self, definition: crate::doc::forms::Definition, checkpoint: bool) -> Result<()> {
+    /// Replace the Form by `definition`. With `check` its frozen points must stay where they are;
+    /// otherwise `definition` brings its own: none for a new Form, the current ones when the whole
+    /// Form or its support moves.
+    pub(super) fn adopt_definition(&mut self, mut definition: crate::doc::forms::Definition, checkpoint: bool, check: bool) -> Result<()> {
         let levels = definition.cage.preview_level(self.levels).map_err(error)?;
+        definition.frozen = self.frozen_for(&definition, check)?;
         let mut candidate = Self::from_definition(definition, levels, self.editing_feature)?;
         candidate.repair = self.repair.clone();
         if candidate.pipe.as_ref().zip(self.pipe.as_ref()).is_some_and(|(a, b)| a.source == b.source) {
@@ -91,30 +107,49 @@ impl Form {
             return Err(error("Unweld requires a bounded part count and name"));
         }
         let mut definition = self.definition();
+        // Each part keeps the frozen points that land in it; `split_frozen` checks that none moves.
         let [definition, other] = if self.hierarchy.is_some() {
             if !separate || !self.parts.is_empty() || !self.consumed.is_empty() {
                 return Err(error("refined Unweld requires two separate Forms and no other staged objects"));
             }
-            crate::doc::forms::prepare_refined_unweld(&definition, edges, tolerance)?
+            let mut halves = crate::doc::forms::prepare_refined_unweld(&definition, edges, tolerance)?;
+            // The halves keep the source's numbers, each with the controls it still shows.
+            let same: BTreeMap<_, _> = (0..self.cage.points.len()).map(|id| (id, id)).collect();
+            let [Some(a), Some(b)] = halves.each_ref().map(|half| half.hierarchy.as_ref()) else {
+                return Err(error("refined Unweld lost a hierarchy"));
+            };
+            let cages = [a.evaluate().map_err(error)?, b.evaluate().map_err(error)?];
+            let frozen = self.split_frozen([(&cages[0], Some(a), &same), (&cages[1], Some(b), &same)])?;
+            for (half, frozen) in halves.iter_mut().zip(frozen) {
+                half.frozen = frozen;
+            }
+            halves
         } else {
-            let [a, b] = self.cage.split_seam(edges).map_err(error)?;
+            let [(a, in_a), (b, in_b)] = self.cage.split_seam_with_map(edges).map_err(error)?;
             if let Some(pipe) = &mut definition.pipe {
                 pipe.follow_path = false;
             }
             definition.symmetry = None;
             if !separate {
-                definition.cage = a.disjoint_union(&b).map_err(error)?;
-                self.adopt_definition(definition, true)?;
+                // Both parts are compact, so their union keeps a's numbers and puts b's after them.
+                let offset = a.points.len();
+                let in_b = in_b.into_iter().map(|(old, new)| (old, new + offset)).collect();
+                let union = a.disjoint_union(&b).map_err(error)?;
+                let [first, second] = self.split_frozen([(&union, None, &in_a), (&union, None, &in_b)])?;
+                definition.cage = union;
+                definition.frozen = first.union(&second).copied().collect();
+                self.adopt_definition(definition, true, false)?;
                 return Ok(None);
             }
-            let mut other = definition.clone();
-            other.cage = b;
+            let [first, second] = self.split_frozen([(&a, None, &in_a), (&b, None, &in_b)])?;
+            let other = crate::doc::forms::Definition { cage: b, frozen: second, ..definition.clone() };
             definition.cage = a;
+            definition.frozen = first;
             [definition, other]
         };
         let id = self.next_part;
         let next = id.checked_add(1).ok_or_else(|| error("Form part identity budget exceeded"))?;
-        self.adopt_definition(definition, true)?;
+        self.adopt_definition(definition, true, false)?;
         self.parts.insert(id, Part { name: name.to_owned(), definition: Arc::new(other), levels: None });
         self.next_part = next;
         Ok(Some(id))
@@ -122,6 +157,9 @@ impl Form {
     pub fn weld_definition(&mut self, other: &crate::doc::forms::Definition, first: [usize; 2], second: [usize; 2]) -> Result<()> {
         if self.hierarchy.is_some() || other.hierarchy.is_some() {
             return Err(error("Weld requires standalone base cages without local refinement"));
+        }
+        if !other.frozen.is_empty() {
+            return Err(error("the other Form has frozen points; unfreeze them there first"));
         }
         let mut cage = other.cage.clone();
         other.placement.validate()?;
@@ -135,6 +173,6 @@ impl Form {
         }
         definition.cage = cage;
         definition.symmetry = None;
-        self.adopt_definition(definition, true)
+        self.adopt_definition(definition, true, true)
     }
 }

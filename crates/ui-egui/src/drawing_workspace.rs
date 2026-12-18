@@ -659,6 +659,19 @@ pub fn start_from(app: &mut SolveApp, id: &str, opener: Option<Rect>) -> bool {
         }
         return true;
     }
+    // Revision Table puts the drawing's revision table on the sheet shown.
+    if id == "drawing.revision_table" && active(app) && app.session.open_drawing.is_some() {
+        let sheet = active_sheet(app).map(solidcraft_engine::doc::ids::encode);
+        if let Err(error) = app.run(id, serde_json::json!({"sheet": sheet})) {
+            app.set_status(error, true);
+        }
+        return true;
+    }
+    // Add Drawing Revision asks for the row's texts first.
+    if id == "drawing.revision" && active(app) && app.session.open_drawing.is_some() {
+        crate::revision_dialog::open(app);
+        return true;
+    }
     // Print works on the open drawing from any workspace: its key pressed in Design, with a drawing
     // still open, prints that drawing too, rather than running the command with no file (#32638).
     if id == "drawing.print" && app.session.open_drawing.is_some() {
@@ -3383,6 +3396,8 @@ mod tests {
     #[test]
     fn title_block_reads_the_design_ticks_on_and_off() {
         let mut h = Harness::new();
+        // The tick sits below the sheet's scale and line ends; a taller window keeps it on screen.
+        h.call("ui.resize", serde_json::json!({"width":1600,"height":1400}));
         h.app.home.open = false;
         h.app.run("solid.box", serde_json::json!({"length":40,"width":20,"height":3})).unwrap();
         enter(&mut h.app, true).unwrap();

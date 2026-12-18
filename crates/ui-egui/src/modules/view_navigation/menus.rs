@@ -208,6 +208,22 @@ fn display(app: &SolveApp, state: &ViewState, rows: &mut Rows) -> Result<(), IdE
     let mut angles = choice("ui.view_angles", "select", command("view.angle_readout", json!({"enabled":!state.view_angles})), state.view_angles);
     angles.help = Some(message("ui.view_angles_help"));
     rows.row("view_angles", angles)?;
+    if crate::drawing_workspace::active(app) && crate::drawing_sheet_page::active_sheet(app).is_some() {
+        rows.separator()?;
+        let value = crate::drawing_sheet_page::line_width_scale_now(app) * 100.0;
+        rows.push(
+            "line_width_scale",
+            NodeKind::Value(ValueNode {
+                label: Some(message("navbar.line_width.scale")),
+                ty: ValueType::Number { unit: Some("%".into()), min: Some(25.0), max: Some(400.0), step: Some(5.0) },
+                value: ValueData::Number(value),
+                revision: value.to_bits(),
+                availability: Availability::Enabled,
+                commit: CommitPolicy::OnChange,
+                help: Some(message("navbar.line_width.scale_help")),
+            }),
+        )?;
+    }
     rows.separator()?;
     rows.heading("assistant", "navbar.assistant")?;
     rows.toggle("agent_cursor", "navbar.agent_cursor", state.agent_cursor)?;

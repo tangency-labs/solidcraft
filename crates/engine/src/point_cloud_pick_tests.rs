@@ -9,7 +9,7 @@ const EPS: f64 = 1e-9;
 fn cloud(points: &[[f32; 3]], origin: Vec3, transform: solidcraft_doc::Mat) -> PointCloud {
     let flat: Vec<f32> = points.iter().flatten().copied().collect();
     PointCloud {
-        id: 1,
+        id: solidcraft_doc::ids::ObjectId::numbered(1),
         name: "Scan".into(),
         file: "scan.ply".into(),
         origin,

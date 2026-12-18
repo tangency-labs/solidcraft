@@ -1,0 +1,26 @@
+{
+ "ar": {
+  "parts.grade": "المادة"
+ },
+ "de": {
+  "parts.grade": "Werkstoff"
+ },
+ "en": {
+  "parts.grade": "Material"
+ },
+ "he": {
+  "parts.grade": "חומר"
+ },
+ "ja": {
+  "parts.grade": "材質"
+ },
+ "ko": {
+  "parts.grade": "재료"
+ },
+ "vi": {
+  "parts.grade": "Vật liệu"
+ },
+ "zh": {
+  "parts.grade": "材料"
+ }
+}

@@ -25,12 +25,53 @@ pub(crate) fn command(app: &SolveApp, d: &Dialog) -> Result<(&'static str, Value
         let paths = crate::dialogs::align_components(app, d)?;
         json!({"paths": paths, "flip": flip})
     } else {
-        moved = if picked.is_empty() {
-            vec![owner.ok_or("the From pick is on no body: pick the bodies to move")?.to_string()]
+        let mut p = json!({"flip": flip});
+        if picked.is_empty() {
+            moved = vec![owner.ok_or("the From pick is on no body: pick the bodies to move")?.to_string()];
+            p["bodies"] = json!(moved);
         } else {
-            picked.body_names()
-        };
-        let mut p = json!({"bodies": moved, "flip": flip});
+            let explicit_bodies = picked.body_names();
+            let features = crate::dialogs::sel_feature_ids(picked);
+            // Resolve picked features to live world body names so `moved.contains(...)` and
+            // `circle_frame`/`face_frame` treat feature-picked bodies identically to explicit ones.
+            moved = match d.editing {
+                None => {
+                    let st = crate::open_meshing::session_world(s);
+                    crate::dialogs::resolve_sel_body_names(&s.doc, &st, picked)
+                }
+                Some((eid, _)) => {
+                    let before = s.model.state_before(eid);
+                    let raw = crate::dialogs::resolve_sel_body_names(&s.doc, &before, picked);
+                    if s.doc.occurrences.is_empty() {
+                        raw
+                    } else {
+                        let frames = s.placed_document().body_frames_with_source(&before);
+                        let mut world_names = Vec::new();
+                        for name in raw {
+                            let mut matched = false;
+                            for (world, own, ..) in &frames {
+                                if world == &name || own == &name {
+                                    if !world_names.contains(world) {
+                                        world_names.push(world.clone());
+                                    }
+                                    matched = true;
+                                }
+                            }
+                            if !matched && !world_names.contains(&name) {
+                                world_names.push(name);
+                            }
+                        }
+                        world_names
+                    }
+                }
+            };
+            if !explicit_bodies.is_empty() || features.is_empty() {
+                p["bodies"] = json!(explicit_bodies);
+            }
+            if !features.is_empty() {
+                p["body_features"] = json!(features);
+            }
+        }
         if *axes != [true; 3] {
             p["axes"] = json!(axes);
         }
@@ -349,9 +390,32 @@ pub(crate) fn world_motion(s: &Session, p: &solidcraft_engine::Preview, cmds: &[
     let id = p.replies.first()?.get("feature")?.as_u64()?;
     let f = p.doc.feature(id)?;
     let (vals, _) = p.doc.param_values();
-    let local = align_motion(&p.doc, &vals, &f.kind, f.component, &p.model.state_before(id)).ok()?;
-    let bodies: Vec<&str> = params.get("bodies")?.as_array()?.iter().filter_map(Value::as_str).collect();
+    let before = p.model.state_before(id);
+    let local = align_motion(&p.doc, &vals, &f.kind, f.component, &before).ok()?;
     let frames = s.placed_document().body_frames_with_source(&s.model.state());
+    let own_of = |body: &str| -> String {
+        frames.iter().find(|(world, own, ..)| world == body || own == body).map_or_else(|| body.to_string(), |(_, own, ..)| own.clone())
+    };
+    let mut bodies: Vec<String> = Vec::new();
+    if let Some(arr) = params.get("bodies").and_then(Value::as_array) {
+        for name in arr.iter().filter_map(Value::as_str) {
+            let own = own_of(name);
+            if !bodies.contains(&own) {
+                bodies.push(own);
+            }
+        }
+    }
+    if let Some(arr) = params.get("body_features").and_then(Value::as_array) {
+        for fid in arr.iter().filter_map(Value::as_u64) {
+            if p.doc.feature(fid).is_some_and(|f| !f.suppressed) {
+                for name in before.feature_body_names(fid) {
+                    if !bodies.iter().any(|b| b == name) {
+                        bodies.push(name.to_string());
+                    }
+                }
+            }
+        }
+    }
     let frame_of =
         |body: &str| frames.iter().find(|(world, own, ..)| world == body || own == body).map_or(solidcraft_engine::doc::IDENTITY, |(.., m)| *m);
     // Bodies in differently placed frames each move otherwise in the world: no one move to ease.

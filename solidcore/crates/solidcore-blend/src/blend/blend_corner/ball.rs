@@ -524,13 +524,73 @@ fn ball_certified_root(f: &[BallImplicit; 3], half: f64) -> ([f64; 3], bool) {
     (x, inside)
 }
 
+/// Half-width of the box in which the ball centre is proved, at the supports' scale.
+fn ball_root_half(k: &Kernel, b: &Brep, faces: impl Iterator<Item = FaceId>) -> Result<f64> {
+    let mut size = 0.0;
+    for face in faces {
+        let bx = crate::query::face::p1::calculate_bounding_box(k, b, face, false)?;
+        size = max(size, (bx.max - bx.min).length());
+    }
+    Ok(1e-12 * max(size, 1.0))
+}
+
+/// Prove a common centre near the corner. Three offsets locate it. Each further sphere
+/// must contain the entire root box within its tolerance band.
+fn spherical_offsets_meet(
+    k: &Kernel,
+    b: &Brep,
+    vertex: Point3,
+    faces: &[Option<FaceId>],
+    offsets: &[BlendQuadric],
+    tol: f64,
+) -> Result<bool> {
+    let [first, second, third, rest @ ..] = offsets else {
+        return Ok(false);
+    };
+    let half = ball_root_half(k, b, faces.iter().take(3).copied().flatten())?;
+    let equations = [first, second, third].map(|offset| BallImplicit::new(offset, vertex));
+    k.work_counters.add_ball_certified_root();
+    let (root, proved) = ball_certified_root(&equations, half);
+    if !proved {
+        return Ok(false);
+    }
+    let bounds = ball_root_box(root, half);
+    for offset in rest {
+        k.check_cancelled(OP_CLASSIFY)?;
+        if !sphere_offset_contains_root(offset, vertex, bounds, tol) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+fn ball_root_box(root: [f64; 3], half: f64) -> [Ivl; 3] {
+    root.map(|value| Ivl::from(value) + Ivl::new(-half, half))
+}
+
+/// Bound the gap using the local position of the sphere centre, so translating the part
+/// does not widen the root box in world coordinates before subtracting the centre.
+fn sphere_offset_contains_root(
+    sphere: &BlendQuadric,
+    origin: Point3,
+    bounds: [Ivl; 3],
+    tol: f64,
+) -> bool {
+    let [x, y, z] = bounds;
+    let dx = Ivl::from(origin.x) - Ivl::from(sphere.point.x) + x;
+    let dy = Ivl::from(origin.y) - Ivl::from(sphere.point.y) + y;
+    let dz = Ivl::from(origin.z) - Ivl::from(sphere.point.z) + z;
+    let gap = (dx.square() + dy.square() + dz.square()).sqrt() - Ivl::from(sphere.radius);
+    gap.lo >= -tol && gap.hi <= tol
+}
+
 /// `SmBlendCorner::ClassifyBall` (the fork's 79d4763, a6243fa, 7048946, 278bf77): whether
 /// the filleted `vertex` is a Ball. Every edge there is blended (`n >= 3` solver edge uses,
 /// `all_eus` the corner's ring of `n`), each a constant circular round of the same radius
 /// (within the rounds' least tolerance), all convex or all concave, the `n` faces
 /// distinct: for three, each a plane or a natural quadric (a cylinder or sphere wider than
-/// the ball); for four or more, planes whose rounds' offset planes all pass through the
-/// point where the first three meet (`sm_BallPlanesMeet`, within the tolerance). The first
+/// the ball); for four or more, all planes or all spheres whose offsets pass through the
+/// point where the first three offsets meet, within the tolerance. The first
 /// three faces' normals at the vertex are independent, and the vertex is not set back
 /// (`set_back`, the fork's `IsSetBackVertex`). [`BlendCornerEvent::Ball`] where it is, else
 /// [`BlendCornerEvent::None`] (the corner hierarchy builds it).
@@ -598,11 +658,12 @@ pub fn classify_ball(
     }
 
     // n distinct faces: for three, each a plane or a natural quadric (a cylinder or sphere
-    // wider than the ball); for four or more, planes; the first three's normals at the
+    // wider than the ball); for four or more, planes or spheres; the first three's normals at the
     // vertex independent
     let faces = ring_faces(b, all_eus)?;
     let at = vertex::point(b, vertex)?;
     let mut normals = vec![Vec3::default(); n];
+    let mut spheres = Vec::new();
     for (ii, (face, normal)) in faces.iter().zip(normals.iter_mut()).enumerate() {
         let Some(face) = *face else {
             return none;
@@ -611,8 +672,15 @@ pub fn classify_ball(
             return none;
         }
         let quadric = ball_face_quadric(k, b, face, tol)?;
-        if quadric.kind == QuadricKind::None || (n > 3 && quadric.kind != QuadricKind::Plane) {
+        if quadric.kind == QuadricKind::None {
             return none;
+        }
+        if n > 3 {
+            match quadric.kind {
+                QuadricKind::Sphere => spheres.push(quadric),
+                QuadricKind::Plane => (),
+                _ => return none,
+            }
         }
         let Ok(n) = quadric.normal(at).unitize() else {
             return none; // a cone's apex
@@ -632,11 +700,13 @@ pub fn classify_ball(
         return none;
     }
     if n > 3 {
-        // the rounds' offset planes of their faces (round i rolls on faces i and i + 1), all
-        // through one point
+        if !spheres.is_empty() && spheres.len() != n {
+            return none;
+        }
+        // The offset of each support comes from its own round, including its direction.
         let mut on = Vec::with_capacity(n);
         let mut off_normal = Vec::with_capacity(n);
-        for (&id, face) in ids.iter().zip(faces.iter()) {
+        for (i, (&id, face)) in ids.iter().zip(faces.iter()).enumerate() {
             let fs = solvers.solver(id)?;
             let rail = fs.find_index_of_rail_on_face(b, *face)?;
             // both rails' offset surfaces were found above, for every round
@@ -649,12 +719,32 @@ pub fn classify_ball(
                 _ => return none,
             };
             let uv = off.surface.natural_uv_domain().evaluate(0.5, 0.5);
+            if let Some(sphere) = spheres.get_mut(i) {
+                k.check_cancelled(OP_CLASSIFY)?;
+                let foot = off.surface.base_surface().evaluate_point(k, uv)?;
+                let dist = off
+                    .surface
+                    .signed_offset_along(k, uv, sphere.normal(foot))?;
+                let offset = sphere.offset(dist, tol);
+                if offset.kind != sphere.kind || offset.side != sphere.side {
+                    return none;
+                }
+                *sphere = offset;
+                continue;
+            }
             on.push(off.surface.evaluate_point(k, uv)?);
             off_normal.push(
                 off.surface
                     .evaluate_normal(k, uv, Side::Left, Side::Left)?
                     .unitize()?,
             );
+        }
+        if !spheres.is_empty() {
+            return if spherical_offsets_meet(k, b, at, &faces, &spheres, tol)? {
+                Ok(BlendCornerEvent::Ball)
+            } else {
+                none
+            };
         }
         let (Some(&o0), Some(&o1), Some(&o2), Some(&m0), Some(&m1), Some(&m2)) = (
             on.first(),
@@ -678,7 +768,7 @@ pub fn classify_ball(
 
 /// `SmBlendCorner::BallCentre` (the fork's 4241a1b, 7048946, 278bf77): the ball's centre,
 /// where the first three faces' offsets by the radius meet (in closed form where two or
-/// three are planes, else the certified root), held for four or more planes to the others'
+/// three are planes, else the certified root), held for four or more supports to the others'
 /// offsets; its radius and the contacts `P_i` with the `n` faces; checked to be the ball of
 /// round 0's section at vertex 0 and the contacts to be the corner's vertices.
 fn ball_centre(
@@ -806,7 +896,7 @@ fn ball_centre(
         if ii < 3 && offset.kind == QuadricKind::Plane {
             planes += 1;
         }
-        if ii >= 3 && offset.kind != QuadricKind::Plane {
+        if ii >= 3 && !matches!(offset.kind, QuadricKind::Plane | QuadricKind::Sphere) {
             return Err(bad_input(
                 OP_CENTRE,
                 CornerInput::FaceNotAsClassified,
@@ -828,6 +918,7 @@ fn ball_centre(
     }
     let [f0, f1, f2] = f;
     let mut x = [0.0; 3];
+    let mut certified = None;
     if planes >= 2 {
         // the two offset planes' line, n_0 . x = -c_0 / 2 and n_1 . x = -c_1 / 2 (2 b = n)
         let n0 = Vec3::new(2.0 * f0.b[0], 2.0 * f0.b[1], 2.0 * f0.b[2]);
@@ -913,13 +1004,9 @@ fn ball_centre(
         }
     } else {
         // no closed form: the root certified within rounding of the part's size
-        let mut size = 0.0;
-        for &face in face_ids.iter().take(3) {
-            let bx = crate::query::face::p1::calculate_bounding_box(k, target, face, false)?;
-            size = max(size, (bx.max - bx.min).length());
-        }
+        let half = ball_root_half(k, target, face_ids.iter().take(3).copied())?;
         k.work_counters.add_ball_certified_root();
-        let (root, proved) = ball_certified_root(&f, 1e-12 * max(size, 1.0));
+        let (root, proved) = ball_certified_root(&f, half);
         if !proved {
             // classify_ball checked the normals' independence at the vertex, not at the
             // ball, and only to EFF_ZERO_SQRT: nearly dependent normals leave the box too
@@ -930,13 +1017,30 @@ fn ball_centre(
             ));
         }
         x = root;
+        certified = (n > 3).then(|| ball_root_box(root, half));
     }
     let centre = Point3::new(ball.x + x[0], ball.y + x[1], ball.z + x[2]);
     if centre.distance(ball) > tol {
         return Err(unbuildable(OP_CENTRE, CornerStep::BallCentreOffRound));
     }
-    // four or more planes: the others' offsets pass through it (n . x + c, n = 2 b)
+    // Four or more supports: the other offsets also pass through this centre.
     for o in offsets.iter().skip(3) {
+        if o.kind == QuadricKind::Sphere {
+            k.check_cancelled(OP_CENTRE)?;
+            let Some([x, y, z]) = certified else {
+                return Err(unbuildable(OP_CENTRE, CornerStep::BallCentreNotProved));
+            };
+            // The coordinates written to the result are also subject to the gap bound.
+            let bounds = [
+                x.hull(Ivl::from(centre.x) - Ivl::from(ball.x)),
+                y.hull(Ivl::from(centre.y) - Ivl::from(ball.y)),
+                z.hull(Ivl::from(centre.z) - Ivl::from(ball.z)),
+            ];
+            if !sphere_offset_contains_root(o, ball, bounds, tol) {
+                return Err(unbuildable(OP_CENTRE, CornerStep::BallContactOffOffset));
+            }
+            continue;
+        }
         let fo = BallImplicit::new(o, centre);
         let x0 = [0.0; 3];
         let dn = 2.0 * (fo.b[0] * fo.b[0] + fo.b[1] * fo.b[1] + fo.b[2] * fo.b[2]).sqrt();
@@ -1782,6 +1886,31 @@ mod tests {
         assert!(fan_centre(&equal_sides(116.0_f64.to_radians())).is_some());
         let turned = equal_sides(116.0_f64.to_radians());
         assert!(fan_centre(&[turned[2], turned[1], turned[0]]).is_some());
+    }
+
+    #[test]
+    fn sphere_offset_gap_is_bounded_in_local_coordinates() {
+        for translation in [0.0, 1e12] {
+            let sphere = BlendQuadric {
+                kind: QuadricKind::Sphere,
+                point: Point3::new(translation, translation, 0.0),
+                radius: 5.0,
+                ..BlendQuadric::default()
+            };
+            let origin = Point3::new(translation + 2.75, translation + 3.75, 0.0);
+            assert!(sphere_offset_contains_root(
+                &sphere,
+                origin,
+                ball_root_box([0.25, 0.25, 0.0], 1e-10),
+                1e-8,
+            ));
+            assert!(!sphere_offset_contains_root(
+                &sphere,
+                origin,
+                ball_root_box([0.25, 0.25, f64::NAN], 1e-10),
+                1e-8,
+            ));
+        }
     }
 
     /// The octant of the unit sphere (contacts +x, +y, +z, pole at +x): every net point's

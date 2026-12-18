@@ -1902,7 +1902,7 @@ fn package_tool_description_drives_export_options_without_desktop_widgets() {
 }
 
 const WINDOW_BODIES: &str = "render_workspace render_ui/ drawing_workspace forms_prototype/ params_dialog params_named
-    design_properties browser_canvas browser/point_clouds";
+    design_properties browser_canvas browser/point_clouds parts_gallery";
 
 /// Each production tool source has a ceiling on direct field/layout construction. A new
 /// tool module starts at zero. Counts are per function so moving a row to a helper cannot

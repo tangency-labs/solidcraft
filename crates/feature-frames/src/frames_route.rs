@@ -6,8 +6,9 @@ use cad_values::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::KernelError;
 
 use crate::frame_data::{Axis, Cut, Dimensions, End, Extent, MemberData, PieceData, Placement, Prepared, SupportData, SupportFrames};
-use crate::frames_api::{GussetFailure, MemberRefusal, PathFailure, PathRefusal, RunOn, TrimRefusal, TrimTarget};
-use crate::ops::{frame_gusset as gusset, frame_member as stock, frame_trim as trim};
+use crate::frames_api::{GussetFailure, JointPlateFailure, MemberRefusal, PathFailure, PathRefusal, RunOn, TrimRefusal, TrimTarget};
+use crate::joint_plate_data as jp;
+use crate::ops::{frame_gusset as gusset, frame_joint_plate as joint_plate, frame_member as stock, frame_trim as trim};
 
 /// The most a stock member may lean from vertical and still have its section follow world up.
 pub const FRAME_VERTICAL_TOLERANCE: f64 = stock::VERTICAL_TOLERANCE;
@@ -182,6 +183,34 @@ pub fn gusset_support_pick(plane: &Plane, at: Vec3) -> Vec3 {
     gusset::support_pick(plane, at)
 }
 
+/// The refusals of a joint whose lines don't meet ([`JointPlateFailure::Unmet`]).
+const UNMET: [&str; 2] = [crate::joint_plate::NO_MEETING, crate::joint_plate::NO_REACH];
+
+/// The layout's refusal of a member whose body isn't square to the plate in its line's frame
+/// (as when the body was moved off its line after it was made).
+pub const JOINT_PLATE_OFF_SQUARE: &str = crate::joint_plate::OFF_SQUARE;
+
+/// A joint plate's joint: J, the plate's frame and each member line's axes there, from the
+/// picked `face` (its plane, its normal out of the member) and the members' `lines`.
+pub fn joint_plate_joint(face: &Plane, lines: &[(Vec3, Vec3)]) -> Result<jp::Joint, JointPlateFailure<KernelError>> {
+    joint_plate::joint(face, lines).map(|j| j.data()).map_err(|e| match e {
+        JointPlateFailure::Refused(reason) if UNMET.contains(&reason.as_str()) => JointPlateFailure::Unmet(reason),
+        e => e,
+    })
+}
+
+/// The plates and packers at `joint` for its members' bodies `measured` (one per line, in
+/// line order), laid out by `settings`.
+pub fn joint_plate_layout(
+    joint: &jp::Joint,
+    measured: &[jp::Measured],
+    settings: &jp::Settings,
+) -> Result<jp::Layout, JointPlateFailure<KernelError>> {
+    let joint = joint_plate::Joint::from_data(joint);
+    let settings = joint_plate::Settings::from_data(settings);
+    joint_plate::layout(&joint, measured, &settings).map(joint_plate::Layout::data)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,6 +247,18 @@ mod tests {
         let PathFailure::Refused { why, .. } = orient_stock(&mut gap).unwrap_err() else { panic!("a refusal") };
         assert_eq!(why, PathRefusal::Connection(1));
         assert_eq!(gap, before, "a refused traversal leaves its input unchanged");
+    }
+
+    #[test]
+    fn joints_that_dont_meet_are_unmet_with_their_reason() {
+        let face = Plane { origin: Vec3::ZERO, x: v(1.0, 0.0, 0.0), y: v(0.0, 1.0, 0.0) };
+        // Parallel lines 20 apart meet nowhere; a branch on the chord's line ending 100 short of
+        // the other branch's start doesn't reach J.
+        let apart = [(v(-500.0, 0.0, 0.0), v(500.0, 0.0, 0.0)), (v(-500.0, 20.0, 0.0), v(500.0, 20.0, 0.0))];
+        let short = [(v(-500.0, 0.0, 0.0), v(500.0, 0.0, 0.0)), (v(0.0, 0.0, 0.0), v(0.0, 300.0, 0.0)), (v(100.0, 100.0, 0.0), v(300.0, 300.0, 0.0))];
+        for (lines, why) in [(&apart[..], crate::joint_plate::NO_MEETING), (&short[..], crate::joint_plate::NO_REACH)] {
+            assert_eq!(joint_plate_joint(&face, lines).unwrap_err(), JointPlateFailure::Unmet(why.to_string()));
+        }
     }
 
     #[test]

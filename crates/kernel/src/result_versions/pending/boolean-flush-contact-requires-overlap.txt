@@ -1,0 +1,1 @@
+boolean: flush_contact_points checks positive-area coplanar face overlap instead of plane coplanarity alone (#33609)

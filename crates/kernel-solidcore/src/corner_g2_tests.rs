@@ -462,3 +462,57 @@ fn a_shell_under_a_g2_corner_is_sized_by_the_patch_on_its_face() {
     let under = shell(&g2, &open, 0.95 * named).unwrap();
     assert!(under.validity().is_empty(), "{:?}", under.validity());
 }
+
+/// A rib on a block (#23148), as the product builds one: the block's profile [-20, 0] x [-5, 0]
+/// and the rib's, from (0, 0) up the slope to (run, top) and back along the top to x = -15,
+/// sketched on the XZ plane (x along X, y along Z) with x scaled by `mirror` (1, or -1 for the
+/// mirror image in x), each extruded both ways (the block 10, the rib 1) and the two joined.
+fn sloped_rib(mirror: f64, top: f64, run: f64) -> Body {
+    let plane = solidcore_record::Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Z };
+    let region = |points: &[[f64; 2]]| solidcore_record::Region2 {
+        outer: solidcore_record::Loop2::polygon(&points.iter().map(|p| solidcore_record::Vec2::new(mirror * p[0], p[1])).collect::<Vec<_>>()),
+        holes: vec![],
+    };
+    let block = extrude_whole_sides(&plane, &[region(&[[0.0, -5.0], [0.0, 0.0], [-20.0, 0.0], [-20.0, -5.0]])], -10.0, 10.0, &|_, _| false)
+        .unwrap()
+        .remove(0);
+    let rib =
+        extrude_whole_sides(&plane, &[region(&[[0.0, 0.0], [run, top], [-15.0, top], [-15.0, 0.0]])], -1.0, 1.0, &|_, _| false).unwrap().remove(0);
+    boolean(&block, &rib, BoolOp::Union).unwrap().unwrap()
+}
+
+/// The rib's convex sloped edge on its side y = `side` and the concave edge where that side
+/// meets the block's top, rounded r `r` (the two meet at the slope's foot, where the round of
+/// the concave edge rolls over the slope's end): the volume of the body, measured.
+fn rib_rounded(mirror: f64, side: f64, top: f64, run: f64, r: f64) -> f64 {
+    let body = sloped_rib(mirror, top, run);
+    let edges = [Vec3::new(mirror * run / 2.0, side, top / 2.0), Vec3::new(-5.0 * mirror, side, 0.0)];
+    let out = fillet(&body, &edges, r).unwrap_or_else(|e| panic!("{top}:{run} r{r}, x {mirror}, side {side}: {e}"));
+    assert!(out.validity().is_empty(), "{top}:{run} r{r}, x {mirror}, side {side}: {:?}", out.validity());
+    // measured as a reader of its record measures it: every blend face's definition certified
+    // on its net again
+    measure(&out).unwrap_or_else(|e| panic!("{top}:{run} r{r}, x {mirror}, side {side}: {e}")).volume
+}
+
+/// #23148: the rib's mirror image in x builds the same rounded body as the rib does, a solid
+/// whose record reads back (before, the mirror image was refused, or built a body whose round's
+/// definition did not certify its net where it was read back).
+#[test]
+fn a_sloped_ribs_mirror_image_rounds_alike() {
+    for (top, run, r) in [(6.0, 6.0, 0.3), (6.0, 2.0, 0.3), (5.0, 3.0, 0.5)] {
+        let given = rib_rounded(1.0, 1.0, top, run, r);
+        let mirrored = rib_rounded(-1.0, 1.0, top, run, r);
+        assert!((given - mirrored).abs() <= 1e-9 * given, "{top}:{run} r{r}: {given} vs {mirrored}");
+    }
+}
+
+/// #23148: the rib turned a half turn about Z (its mirror image in x, rounded on the face
+/// y = -1, which the half turn takes y = 1 to) builds the same rounded body as the rib does.
+#[test]
+fn a_sloped_rib_turned_a_half_turn_rounds_alike() {
+    for (top, run, r) in [(6.0, 6.0, 0.3), (6.0, 1.5, 0.3), (6.0, 2.0, 0.5), (5.0, 3.0, 0.3)] {
+        let given = rib_rounded(1.0, 1.0, top, run, r);
+        let turned = rib_rounded(-1.0, -1.0, top, run, r);
+        assert!((given - turned).abs() <= 1e-9 * given, "{top}:{run} r{r}: {given} vs {turned}");
+    }
+}

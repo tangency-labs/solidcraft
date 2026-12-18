@@ -932,7 +932,21 @@ pub fn popup_list(
     options: &[PopupOption<'_>],
     hint: &str,
 ) -> Option<usize> {
+    popup_list_with_icons(ctx, id, anchor, selected, options, hint, &[])
+}
+
+/// The same focus-neutral popup with optional kit icons aligned to its rows.
+pub fn popup_list_with_icons(
+    ctx: &egui::Context,
+    id: egui::Id,
+    anchor: egui::Rect,
+    selected: Option<usize>,
+    options: &[PopupOption<'_>],
+    hint: &str,
+    icons: &[&str],
+) -> Option<usize> {
     let t = solidcraft_theme::Tokens::get();
+    let inset = if icons.iter().any(|icon| !icon.is_empty()) { t.font_body + t.space_4 } else { 0.0 };
     let mut chosen = None;
     let mut rows = Vec::with_capacity(options.len());
     // Fit the longest suggestion, including its kind and any scrollbar. Use the
@@ -945,7 +959,7 @@ pub fn popup_list(
             let text_w = ctx.fonts_mut(|fonts| fonts.layout_no_wrap(option.text.to_owned(), mono.clone(), option.color)).size().x;
             let kind = solidcraft_ui_text::tr_label(option.kind);
             let kind_w = ctx.fonts_mut(|fonts| fonts.layout_no_wrap(kind.to_owned(), kind_font.clone(), t.form_dim)).size().x;
-            text_w.ceil() + kind_w.ceil() + t.space_8 * 3.0
+            inset + text_w.ceil() + kind_w.ceil() + t.space_8 * 3.0
         })
         .fold(0.0_f32, f32::max);
     let scrolls = options.len() > POPUP_LIST_ROWS;
@@ -987,7 +1001,13 @@ pub fn popup_list(
                         if picked || response.hovered() {
                             ui.painter().rect_filled(rect, t.control_radius, if picked { t.selected_bg } else { t.hover });
                         }
-                        let inner = rect.shrink2(vec2(t.space_8, 0.0));
+                        let mut inner = rect.shrink2(vec2(t.space_8, 0.0));
+                        if let Some(icon) = icons.get(index).filter(|id| !id.is_empty()) {
+                            let center = inner.left_center() + vec2(t.font_body * 0.5, 0.0);
+                            let icon_rect = egui::Rect::from_center_size(center, egui::Vec2::splat(t.font_body));
+                            crate::icons::paint_icon(ui.painter(), icon_rect, icon, f32::from(t.icon.a()) / 255.0);
+                        }
+                        inner.min.x = (inner.min.x + inset).min(inner.max.x);
                         let kind = solidcraft_ui_text::tr_label(option.kind);
                         let kind_width = ui.fonts_mut(|fonts| fonts.layout_no_wrap(kind.to_owned(), kind_font.clone(), t.form_dim)).size().x.ceil();
                         let text_rect = egui::Rect::from_min_max(

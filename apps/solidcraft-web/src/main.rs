@@ -1758,6 +1758,7 @@ mod web {
                     options,
                     Box::new(move |cc| {
                         solidcraft_ui_egui::install_logic_input_guard(&cc.egui_ctx);
+                        solidcraft_ui_egui::revision_dialog::set_local_offset_source(crate::browser_zone_offset);
                         solidcraft_ui_egui::fonts::setup_fonts(&cc.egui_ctx);
                         let files = Rc::new(Files::default());
                         let (panel, opener, saver, shown) = (files.clone(), files.clone(), files.clone(), files.clone());
@@ -2245,4 +2246,13 @@ mod tests {
             assert!(here.join(from).is_file(), "{served}: no {from}");
         }
     }
+}
+
+/// Seconds east of UTC now, from the browser's clock (`Date.getTimezoneOffset` gives minutes west):
+/// the date a new drawing revision gets is the user's own date.
+#[cfg(target_arch = "wasm32")]
+fn browser_zone_offset(_now: i64) -> Option<i64> {
+    let minutes_west = js_sys::Date::new_0().get_timezone_offset();
+    // A real zone is within a day of UTC; anything else is not an offset (the range makes the cast exact).
+    (minutes_west.is_finite() && minutes_west.abs() <= 1440.0).then(|| -(minutes_west.round() as i64) * 60)
 }

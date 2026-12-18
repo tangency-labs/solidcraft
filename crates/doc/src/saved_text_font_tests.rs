@@ -174,6 +174,7 @@ fn adopting_saved_model_restores_missing_glyph_warning_without_reevaluation_or_d
             extent: serde_json::from_str(r#"{"distance":"2"}"#).unwrap(),
             operation: crate::Operation::NewBody,
             targets: Vec::new(),
+            target_features: Vec::new(),
             thin: None,
         },
         None,

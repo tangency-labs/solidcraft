@@ -1071,17 +1071,44 @@ fn a_round_builds_through_the_point_where_a_ridge_touches_its_face() {
 }
 
 /// #27832: with the ridge's top 1.0043 mm below the block's top, the wall is 1.0043 mm high at
-/// its lowest and a 2 mm round is refused as too large. The refusal named the kernel's estimate
-/// (the bound less its 0.01 mm margin, 0.9943) while `fit: reduce` then built 1.004 mm, the
-/// largest of its 0.001 mm steps under the bound; the refusal names the radius reduce builds.
+/// its lowest. A 2 mm round there was refused as too large (naming 1.004 mm, the size
+/// `fit: reduce` built); since tangency-labs/solidcore#3466 it builds: the round keeps its
+/// radius and the ridge's faces, carried on behind the wall, cut it off. It takes off its
+/// section (1 - π/4) r² along the 60 mm edge less what each ridge face falling m per mm keeps:
+/// at the depth h below the top (h past h0 = 1.0043, the ridge's top) the face keeps the
+/// length (h - h0) / m of the round's width r - sqrt(r² - (r - h)²) behind the wall, so
+/// (1 / m) times its integral over h in [h0, r] (Simpson, 2000 intervals).
 #[test]
-fn a_refused_round_names_the_radius_reduce_to_fit_builds() {
-    let mut s = ridge_before_a_wall(1.0043);
-    let error = s.execute("solid.fillet", &json!({"edges": [[10, 20, 15]], "radius": 2})).unwrap_err().to_string();
-    assert!(error.contains("it builds at a radius of 1.004 mm"), "{error}");
-    let out = run(&mut s, "solid.fillet", json!({"edges": [[10, 20, 15]], "radius": 2, "fit": "reduce"}));
-    let applied = out["radius_applied"].as_f64().unwrap_or_else(|| panic!("{out}"));
-    assert!((applied - 1.004).abs() < 1e-9, "{out}");
+fn a_round_past_a_ridge_just_below_the_top_is_cut_off_by_its_faces() {
+    let low = 1.0043;
+    let mut s = ridge_before_a_wall(low);
+    let before = volume(&mut s);
+    let reply = run(&mut s, "solid.fillet", json!({"edges": [[10, 20, 15]], "radius": 2}));
+    assert!(reply["warning"].is_null(), "{reply}");
+    let state = s.model.state();
+    let body = &state.body("Main").unwrap().body;
+    assert_eq!(body.shell_count(), 1);
+    assert!(body.validity().is_empty(), "{:?}", body.validity());
+    let r: f64 = 2.0;
+    let n = 2000_u32;
+    let step = (r - low) / f64::from(n);
+    let mut moment = 0.0;
+    for i in 0..=n {
+        let h = low + step * f64::from(i);
+        let width = r - (r * r - (r - h) * (r - h)).max(0.0).sqrt();
+        let w = if i == 0 || i == n {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        moment += w * (h - low) * width;
+    }
+    moment *= step / 3.0;
+    let expected = (1.0 - PI / 4.0) * r * r * 60.0 - moment * (1.0 / 2.0 + 1.0 / 0.3);
+    let removed = before - volume(&mut s);
+    assert!((removed - expected).abs() < 1e-3, "removed {removed}, expected {expected}");
 }
 
 #[cfg(feature = "solidcore")]

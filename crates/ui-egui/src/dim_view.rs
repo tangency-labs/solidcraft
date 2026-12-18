@@ -1548,9 +1548,8 @@ fn dimension_value_or_definition(
     let name = typed.trim();
     let definition = format!("{name} = 1");
     if solidcraft_engine::doc::expr::definition(&definition).is_none_or(|(n, _)| n != name)
-        || solidcraft_engine::doc::Document::param_name_problem(name).is_some()
-        || doc.all_param_exprs().iter().any(|(n, _, _)| n == name)
-        || doc.text_param(name).is_some()
+        || doc.user_parameter_namespace(name).is_err()
+        || doc.free_param_name(name) != name
         || source.param(name).is_some()
     {
         return typed.to_string();
@@ -3307,6 +3306,17 @@ pub fn drawn() -> Vec<(String, Pos2)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn namespace_quick_create_checks_the_destination_in_both_editors() {
+        let mut doc = solidcraft_engine::doc::Document::new("test");
+        doc.create_parameter_group("servo", None, true).unwrap();
+        for (name, valid) in [("servo.depth", true), ("missing.depth", false), ("servo", false)] {
+            let error = format!("unknown parameter `{name}`");
+            assert_eq!(crate::tool_form::unknown_variable(&doc, Some(&error)).is_some(), valid);
+            assert_eq!(dimension_value_or_definition(&doc, &doc, "d1", name, Some("5 mm")), if valid { "servo.depth = 5 mm" } else { name });
+        }
+    }
 
     #[test]
     fn variable_creation_only_uses_free_parameter_names() {

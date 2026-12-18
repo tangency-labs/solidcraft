@@ -71,7 +71,7 @@ class Session(Tools):
 
     def describe(self, command: str) -> Any:
         """A command's documentation and input and output schemas."""
-        return self.tool_call("describe_command", {"id": command}, {})
+        return self.tool_call("describe_command", {"id": command, "schemas": True}, {})
 
     # -- what changed ---------------------------------------------------------------------
 

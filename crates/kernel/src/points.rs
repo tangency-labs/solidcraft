@@ -180,12 +180,17 @@ pub fn edge_end(record: &Brep, point: [f64; 3], direction: [f64; 3], tolerance: 
 }
 
 /// Centroids of `tool`'s planar faces that lie back to back on a planar face of `target`; `None`
-/// where either record doesn't convert or the kernel fails. Bodies are a kernel's, so the stub
-/// build, which has none, has no such call.
-#[cfg(feature = "solidcore")]
+/// where either record doesn't convert or the kernel fails, and in the stub build, which has no
+/// kernel to find them.
 pub fn flush_contact_points(target: &Body, tool: &Body) -> Option<Vec<[f64; 3]>> {
     match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
         Which::Solidcore => Solidcore.flush_contact_points(target.record(), tool.record()),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (target, tool);
+            unanswered("points::flush_contact_points", None)
+        }
     }
 }
 

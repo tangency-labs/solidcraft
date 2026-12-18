@@ -1586,8 +1586,11 @@ impl<'t, O: SolutionObject> GlobalSolver<'t, O> {
         };
 
         if self.operation == SolverOperation::Rayfire {
-            let sub1 = self.child(branch, 1, false)?.bbox;
-            let sub2 = self.child(branch, 1, true)?.bbox;
+            // not upstream (SCX catalogue 147): the halves of the node being split, `best`'s.
+            // Upstream read tree 1's children whichever tree it split; solidcore's callers
+            // put the ray's start, a one-leaf tree, as tree 0, so `best` is always 1 there.
+            let sub1 = self.child(branch, best, false)?.bbox;
+            let sub2 = self.child(branch, best, true)?.bbox;
 
             // Use mid point of box to determine which one is best choice
             let p_mid1 = sub1.evaluate(0.5, 0.5, 0.5);
@@ -2196,11 +2199,10 @@ pub trait GlobalSolve<'t, O: SolutionObject + 't> {
         s.opt_vectors = opt_vectors.to_vec();
         s.tolerance_3d = tolerance_3d;
 
-        // special case dBestAnswerSoFarSq
-        if s.best_answer_so_far_sq == BIG_DOUBLE
-            && (operation == SolverOperation::Maximize
-                || operation == SolverOperation::DirectedMaximize)
-        {
+        // special case dBestAnswerSoFarSq. Not upstream (SCX catalogue 147): every maximising
+        // operation starts from 0; upstream left ProjectedMaximize at the "none" sentinel, so
+        // no answer could beat it.
+        if s.best_answer_so_far_sq == BIG_DOUBLE && s.category == OperationCategory::Maximize {
             s.best_answer_so_far_sq = 0.0;
         }
 
@@ -2893,6 +2895,62 @@ mod tests {
         assert_eq!(sols.len(), 4);
         // maximize visits the far child first
         assert_eq!(sols.get(0).unwrap().nodes[0], Some(NodeId(1)));
+    }
+
+    /// SCX catalogue 147: every maximising operation starts its best answer from 0, as
+    /// `Maximize` does; `ProjectedMaximize` kept the "none" sentinel `BIG_DOUBLE`, which no answer
+    /// beats, so it found nothing.
+    #[test]
+    fn every_maximising_operation_resets_a_big_best_answer() {
+        let a = split_tree(0.0);
+        let b = split_tree(5.0);
+        let along = [Vec3::new(0.0, 0.0, 1.0); 3];
+        for op in [
+            SolverOperation::Maximize,
+            SolverOperation::DirectedMaximize,
+            SolverOperation::ProjectedMaximize,
+        ] {
+            let mut solver = GlobalSolver::with_trees(&a, &b, 0);
+            let mut sols = SolutionArray::new();
+            solver
+                .solve_it(
+                    &SolveRequest {
+                        operation: op,
+                        best_answer_so_far_sq: BIG_DOUBLE,
+                        opt_vectors: &along,
+                        ..SolveRequest::default()
+                    },
+                    &mut sols,
+                )
+                .unwrap();
+            assert_eq!(solver.best_answer_so_far_sq, 0.0, "{op:?}");
+            assert!(!sols.is_empty(), "{op:?}: no solution");
+        }
+    }
+
+    /// SCX catalogue 147: a Rayfire solve orders the halves of the node it splits by that
+    /// node's own children. With the ray's tree (tree 0) the one with children and the other a
+    /// lone leaf, splitting tree 0 read tree 1's leaf's missing children and failed.
+    #[test]
+    fn a_rayfire_split_reads_the_split_trees_children() {
+        let ray = split_tree(0.0);
+        let mut target = Tree::new(None);
+        let top = target.add_node(leaf([3.0, 0.0, 0.0], [4.0, 1.0, 1.0]));
+        target.set_top_node(Some(top));
+        let along = [Vec3::new(1.0, 0.0, 0.0)];
+        let mut solver = GlobalSolver::with_trees(&ray, &target, 0);
+        let mut sols = SolutionArray::new();
+        solver
+            .solve_it(
+                &SolveRequest {
+                    operation: SolverOperation::Rayfire,
+                    best_answer_so_far_sq: BIG_DOUBLE,
+                    opt_vectors: &along,
+                    ..SolveRequest::default()
+                },
+                &mut sols,
+            )
+            .unwrap();
     }
 
     #[test]

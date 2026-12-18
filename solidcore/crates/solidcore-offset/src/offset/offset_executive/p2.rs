@@ -2271,11 +2271,17 @@ impl OffsetExecutive {
             let mut result = self.piecewise_merge(kernel, original, Some(&mut *notifications))?;
             // cpp:965: the stitch status is only asserted.
             crate::error::ignore_status(stitch::stitch_into_solid(kernel, &mut result))?;
+            // (not upstream, solidcraft#33641) a rounded inset keeps the regions that are
+            // cavity, as the extended one does (WR-667): where an edge's tube or a face's
+            // offset crosses the planes' offsets beyond a corner of the body (a hole's offset
+            // reaching past a corner's two walls), the merge closes a region between them
+            // outside the cavity, and kept it as a lump of its own
+            let cavities = self.inset_cavities(kernel, original, &mut result)?;
             // cpp:1009–1027: label the regions only when MakeManifold succeeds.
             if crate::error::ignored(crate::topology::brep::p5::make_manifold(
                 kernel,
                 &mut result,
-                None,
+                cavities.as_deref(),
                 false,
             ))?
             .is_some()
@@ -2702,6 +2708,9 @@ impl OffsetExecutive {
             // (not upstream, #24625) past an edge where an open face's tangent step and
             // another neighbour part, the offsets rebuilt with the step carried on
             self.rebuild_around_open_lenses(kernel, original, notifications)?;
+            // (not upstream, #33621) a step up to an open face that a face's offset runs on
+            // through: the step cut by it, and that face carried up to the opening
+            self.rebuild_cut_open_steps(kernel, original, notifications)?;
             // (not upstream, solidcraft#18252) the recesses the move covers, closed
             self.rebuild_covered_recesses(kernel, original, notifications)?;
 
@@ -2907,39 +2916,8 @@ impl OffsetExecutive {
             // region is every region; a lone other region leaves no cavity to keep), so
             // the body's point solves are not run for it, nor the live classification
             // whose trims, caches and tolerance growth they would leave on `result`.
-            let mut cavities = Vec::new();
-            let mut select = false;
-            let finite: Vec<RegionId> =
-                if self.inset() && self.operation() == OffsetOperation::SolidOffset {
-                    let infinite = result.infinite_region();
-                    bp1::regions(&result, None)?
-                        .into_iter()
-                        .filter(|&region| Some(region) != infinite)
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-            if finite.len() > 1 {
-                let cache = super::p1::make_original_brep_cache(kernel, original)?;
-                for region in finite {
-                    let cavity = super::cavity::is_cavity_region(
-                        kernel,
-                        original,
-                        &cache,
-                        &mut result,
-                        region,
-                        self.offset_distance(),
-                    )?;
-                    if cavity {
-                        cavities.push(region);
-                    } else {
-                        select = true;
-                    }
-                }
-                if cavities.is_empty() {
-                    select = false;
-                }
-            }
+            let cavities = self.inset_cavities(kernel, original, &mut result)?;
+            let select = cavities.is_some();
             // (not upstream, #18570) a local operation (Offset Face, Draft) keeps the body's
             // cavities: `make_manifold` with no regions given keeps every finite region and
             // deletes the faces between two of them, the walls of a hollowed body's cavity
@@ -2970,8 +2948,8 @@ impl OffsetExecutive {
             } else {
                 (Vec::new(), false)
             };
-            let keep = if select {
-                Some(cavities.as_slice())
+            let keep = if let Some(cavities) = cavities.as_deref() {
+                Some(cavities)
             } else if has_winding || !material.is_empty() {
                 Some(material.as_slice())
             } else {
@@ -3022,6 +3000,60 @@ impl OffsetExecutive {
             let _ = self.take_offset_brep();
             Ok(result)
         })?
+    }
+
+    /// WR-667 (tangency-labs/smlib@37af643): the finite regions of an inset's merged offset
+    /// `result` that are cavity ([`super::cavity::is_cavity_region`]), the regions an inset
+    /// keeps; `None` (every finite region kept) for an outset, an operation other than a
+    /// solid offset, fewer than two finite regions, or when every finite region or none is
+    /// cavity. Where the body is no thicker than the wall, or an offset reaches past a corner
+    /// of the body, two offsets cross and the merge closes a region between them that is no
+    /// cavity: its faces have no body face the wall behind them, or have one ahead.
+    ///
+    /// Only a choice between two or more finite regions can select anything: with one,
+    /// `make_manifold` keeps it whether it is cavity or not (a lone cavity region is every
+    /// region; a lone other region leaves no cavity to keep), so the body's point solves are
+    /// not run for it, nor the live classification whose trims, caches and tolerance growth
+    /// they would leave on `result`.
+    ///
+    /// # Errors
+    ///
+    /// Those of the body's point-solve cache and of the classification (SER).
+    fn inset_cavities(
+        &self,
+        kernel: &mut Kernel,
+        original: &mut Brep,
+        result: &mut Brep,
+    ) -> Result<Option<Vec<RegionId>>> {
+        if !(self.inset() && self.operation() == OffsetOperation::SolidOffset) {
+            return Ok(None);
+        }
+        let infinite = result.infinite_region();
+        let finite: Vec<RegionId> = bp1::regions(result, None)?
+            .into_iter()
+            .filter(|&region| Some(region) != infinite)
+            .collect();
+        if finite.len() < 2 {
+            return Ok(None);
+        }
+        let cache = super::p1::make_original_brep_cache(kernel, original)?;
+        let mut cavities = Vec::new();
+        let mut other = false;
+        for region in finite {
+            if super::cavity::is_cavity_region(
+                kernel,
+                original,
+                &cache,
+                result,
+                region,
+                self.offset_distance(),
+            )? {
+                cavities.push(region);
+            } else {
+                other = true;
+            }
+        }
+        Ok((other && !cavities.is_empty()).then_some(cavities))
     }
 
     /// Not upstream (WR-346): whether the face of original edge use `radial` collapsed.
@@ -5306,9 +5338,12 @@ fn run_shell_offset(
         let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
         let was_clipped = clipped.is_some();
         let (mut source, open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
+        let sharpened = super::cancel::privately(kernel, |kernel| {
+            crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)
+        })?;
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
         let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
-        (was_clipped || seams || triangles).then_some((source, open, triangles))
+        (was_clipped || sharpened || seams || triangles).then_some((source, open, triangles))
     } else {
         None
     };

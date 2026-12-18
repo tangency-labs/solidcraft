@@ -421,6 +421,14 @@ fn export_name(app: &mut SolveApp, ui: &mut egui::Ui, label_width: f32) {
                 ui_kit::help_icon(ui, tr!(app, "ui.glb_export_hierarchy_help"));
             }
         });
+        // STEP assembly export occurrence `:n` index suffixes (#31153).
+        ui.horizontal_wrapped(|ui| {
+            let response = setting::step_export_instance_suffix(app, ui);
+            crate::scenario::publish_target("prefs:step_export_instance_suffix", response.rect);
+            if !crate::ui_kit::settings_search::suppress_chrome(ui) {
+                ui_kit::help_icon(ui, tr!(app, "ui.step_export_instance_suffix_help"));
+            }
+        });
     });
 }
 

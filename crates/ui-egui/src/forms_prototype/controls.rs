@@ -1201,6 +1201,71 @@ mod soft_transform_tests {
         assert!(app.session.forms_prototype.as_ref().unwrap().surface.vertices[seed].dist(p + Vec3::Z * 2.0) < 1e-6);
     }
 
+    /// The point of the 5 mm grid of [`plane`] on the X axis at `x`.
+    fn on_axis(app: &SolveApp, x: f64) -> usize {
+        let points = &app.session.forms_prototype.as_ref().unwrap().cage.points;
+        points.iter().position(|p| p.dist(Vec3::X * x) < 1e-9).unwrap()
+    }
+    /// A numeric edit of [`plane`], also refined, while the point at x = 5 is frozen: the frozen control stays
+    /// and the surface at each other point given by its `x` lands on its target.
+    fn check_frozen_transform(setup: impl Fn(&mut SolveApp), expected: &[(f64, Vec3)]) {
+        for refined in [false, true] {
+            let mut app = plane();
+            if refined {
+                let faces: Vec<_> = (0..16).collect();
+                app.session.execute("form.prototype.refine", &json!({"faces":faces,"counts":[2,2]})).unwrap();
+            }
+            app.forms_prototype.pivot = Some(Vec3::ZERO);
+            app.forms_prototype.orientation = 0;
+            app.forms_prototype.controls.translation = ["0".into(), "0".into(), "0".into()];
+            setup(&mut app);
+            let ids: Vec<_> = expected.iter().map(|&(x, _)| on_axis(&app, x)).collect();
+            let frozen = on_axis(&app, 5.0);
+            app.session.execute("form.prototype.freeze", &json!({"vertices":[frozen]})).unwrap();
+            let before = app.session.forms_prototype.as_ref().unwrap().cage.points[frozen];
+            transform(&mut app, &egui::Context::default());
+            let form = app.session.forms_prototype.as_ref().unwrap();
+            // A refined Form holds it through a solve, which rounds.
+            let moved = form.cage.points[frozen].dist(before);
+            assert!(moved <= if refined { 1e-12 } else { 0.0 }, "refined={refined}: {moved}");
+            for (id, (x, target)) in ids.into_iter().zip(expected) {
+                let at = form.surface.vertices[id];
+                assert!(at.dist(*target) < 1e-6, "refined={refined}, x={x}: {at:?} instead of {target:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_move_rotation_and_scale_of_a_selection_leave_its_frozen_point() {
+        // About the origin, the point at x = -5 goes to (-5, 0, 2), (0, -5, 0) and (-10, 0, 0).
+        let cases: [(fn(&mut SolveApp), Vec3, Vec3); 3] = [
+            (|app| app.forms_prototype.controls.translation[2] = "2 mm".into(), Vec3::new(-5.0, 0.0, 2.0), Vec3::Z * 2.0),
+            (|app| app.forms_prototype.controls.rotation[2] = "90".into(), Vec3::new(0.0, -5.0, 0.0), Vec3::ZERO),
+            (|app| app.forms_prototype.controls.scale[0] = "2".into(), Vec3::new(-10.0, 0.0, 0.0), Vec3::ZERO),
+        ];
+        for (change, outer, middle) in cases {
+            let setup = |app: &mut SolveApp| {
+                app.forms_prototype.soft.enabled = false;
+                app.forms_prototype.selected = [-5.0, 0.0, 5.0].map(|x| on_axis(app, x)).into();
+                app.forms_prototype.elements = app.forms_prototype.selected.iter().copied().map(Element::Vertex).collect();
+                change(app);
+            };
+            check_frozen_transform(setup, &[(-5.0, outer), (0.0, middle)]);
+        }
+    }
+
+    #[test]
+    fn soft_selection_moves_the_points_around_and_behind_a_frozen_one() {
+        // Linear falloff over 20 mm: 2 mm at the middle, 1.5 mm at 5 mm and 1 mm at 10 mm, also behind the frozen point.
+        let setup = |app: &mut SolveApp| {
+            app.forms_prototype.soft.radius = "20 mm".into();
+            app.forms_prototype.soft.falloff = 1;
+            app.forms_prototype.controls.translation[2] = "2 mm".into();
+        };
+        let lifted = [(0.0, 2.0), (-5.0, 1.5), (10.0, 1.0)].map(|(x, z)| (x, Vec3::new(x, 0.0, z)));
+        check_frozen_transform(setup, &lifted);
+    }
+
     #[test]
     fn numeric_rotation_scale_translation_share_the_authored_pivot_and_falloff() {
         for soft in [true, false] {

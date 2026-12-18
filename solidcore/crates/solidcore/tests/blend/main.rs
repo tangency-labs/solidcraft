@@ -21,6 +21,8 @@ mod blend_refusal;
 mod brep_file_round_trip;
 #[path = "../chamfer_band_scale.rs"]
 mod chamfer_band_scale;
+#[path = "../chamfer_knife_edge_by_the_ball.rs"]
+mod chamfer_knife_edge_by_the_ball;
 #[path = "../chamfer_knife_edge_equal_distances.rs"]
 mod chamfer_knife_edge_equal_distances;
 #[path = "../chamfer_past_wall_foot_trimmed.rs"]

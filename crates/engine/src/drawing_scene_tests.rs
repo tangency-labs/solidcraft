@@ -265,6 +265,7 @@ fn labels(record: &Sheet) -> Set {
             font: String::new(),
             text_direction: crate::drawing_dimension_paper::TextDirection::Aligned,
             text_height: solidcraft_doc::drawing::DEFAULT_TEXT_MM,
+            ends: Vec::new(),
         },
         &[],
         true,
@@ -4050,6 +4051,8 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 tolerance: None,
                 last_good: None,
                 from_model: None,
+                first_end: None,
+                second_end: None,
                 text_height: None,
                 length_format: None,
             };
@@ -4074,6 +4077,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 0.0,
                 None,
                 LineGroup::DEFAULT,
+                [EndStyle::default(); 2],
                 crate::drawing_dimension_paper::TextDirection::of(drawing),
                 &lettering,
                 Default::default(),
@@ -4207,16 +4211,21 @@ fn a_dimensions_text_is_in_the_reply_and_the_export() {
     assert_eq!(exported["dimensions"][0]["drawn"], json!(true), "{exported}");
 }
 
-/// A dimension's text is set in its drawing's language and font: changing either reads it again,
-/// as changing the units does.
+/// A dimension's text is set in its drawing's language and font, and its lines end as its sheet
+/// says: changing any of them reads it again, as changing the units does.
 #[test]
-fn a_new_language_or_font_reads_the_dimensions_again() {
+fn a_new_language_font_or_end_style_reads_the_dimensions_again() {
     let (mut s, sheet, [front, _]) = front_and_top();
     let id = top_edge(&mut s, front);
     settled(&mut s, sheet);
     assert!(extract(&mut s, sheet).unwrap().stale_dimensions.is_empty());
-    for change in [json!({"language": "de"}), json!({"font": solidcraft_sketch::DEFAULT_FONT_FAMILY})] {
-        run(&mut s, "drawing.set", change.clone());
+    let changes = [
+        ("drawing.set", json!({"language": "de"})),
+        ("drawing.set", json!({"font": solidcraft_sketch::DEFAULT_FONT_FAMILY})),
+        ("drawing.sheet.set", json!({"sheet": ids::encode(sheet), "terminator": "oblique"})),
+    ];
+    for (command, change) in changes {
+        run(&mut s, command, change.clone());
         assert_eq!(extract(&mut s, sheet).unwrap().stale_dimensions, vec![id], "{change}");
         let again = settled(&mut s, sheet);
         assert!(again.stale_dimensions.is_empty() && again.dimensions.iter().any(|d| d.dimension == id && d.drawn), "{change}");
@@ -11216,6 +11225,21 @@ fn simplify_view_group_compacts_dense_polylines_within_chord() {
     Scene::new(Vec2::new(420.0, 297.0), vec![compact]).validate().unwrap();
 }
 
+/// A line that goes to a point and straight back (a tiny edge an assembly's view draws twice) keeps
+/// its turn when it is shorter than the chord: without it, the line's ends are one point and the sheet
+/// refuses the whole view as a "collapsed curve" (#33381).
+#[test]
+fn simplify_view_group_keeps_the_turn_of_a_line_shorter_than_the_chord() {
+    let (a, b) = (Vec2::new(148.486, 110.567), Vec2::new(148.491, 110.566));
+    assert!(a.dist(b) < CHORD_MM);
+    let there_and_back = vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: a }];
+    let stroke = Item::Stroke { path: there_and_back, closed: true, width_mm: 0.5, pattern: None };
+    let group = Group { object: 42, kind: ObjectKind::View, items: vec![stroke] };
+    let compact = simplify_view_group(&group, CHORD_MM);
+    assert_eq!(compact, group);
+    assert_eq!(Scene::new(Vec2::new(420.0, 297.0), vec![compact]).validate(), Ok(()));
+}
+
 /// Multi-view sheets whose combined views exceed `MAX_RECORDS` compact their drawn views'
 /// over-sampled polylines to `chord_mm` so all views fit, while sheets already under
 /// `MAX_RECORDS` are left byte-for-byte untouched (Part of #860).
@@ -11729,6 +11753,7 @@ fn ordinate_search_builds_one_leader_per_member() {
             on.rotation,
             None,
             on.line_group,
+            d.dimension_ends(dimension),
             paper::TextDirection::of(d),
             &fonts,
             local,

@@ -64,7 +64,7 @@ use super::p3::{
 use crate::blend::fillet_corner::p1::{EndRibDrop, LawIntervalSolvers};
 use crate::blend::fillet_corner::p3::{
     CornerFilletBrep, CornerPatchEnv, CornerSolverStore, ExecutiveErrorObject, FilletCorner,
-    FilletCornerKind, Nx2AdjustContext,
+    FilletCornerKind, Nx2AdjustContext, MIXED_CORNER_OF_FOUR_EDGES,
 };
 use crate::blend::fillet_geom::p1::{
     CornerLookup, FilletBrep, FilletCornerId, FilletCornerType, FilletSolverId, FilletVertexType,
@@ -422,6 +422,18 @@ struct SecondBase<'target> {
 /// (`edge::vertices`): the clean-up keeps an edge by its id only while it has those ends.
 type CleanupKeptEdges = BTreeMap<EdgeId, Vec<Option<VertexId>>>;
 
+/// (not upstream) How a chamfer's sizes are measured
+/// ([`FilletSession::set_chamfers_as_before`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ChamferMeasure {
+    /// The sizes asked: a knife edge's distances along its faces from the edge, as on any other
+    /// edge.
+    Exact,
+    /// As designs saved before were built: a knife edge's equal distances as the chord between
+    /// the contacts of the ball of radius the distance.
+    AsBefore,
+}
+
 /// Owned objects and the target borrowed by the executive.
 #[derive(Debug)]
 struct SessionObjects<'target> {
@@ -518,11 +530,15 @@ struct SessionObjects<'target> {
     /// `None` where the caller asked none.
     chamfer_corner: Option<crate::blend::blend_corner::BlendChamferCorner>,
     band_cut_cache: Option<band_cuts::BandCutCache>,
-    /// (not upstream) The edges `prepare_chamfers_along` chamfered as knife edges: equal
-    /// distances, the chord between the contacts of the ball of that radius, kept as the
-    /// linear section on offsets equal to the distance. Their solvers keep no chamfer
-    /// definition (there is no wedge), so [`FilletSession::chamfer_fit`] reads them here.
+    /// (not upstream) The edges `prepare_chamfers_along` chamfered as knife edges by the ball
+    /// ([`FilletSession::set_chamfers_as_before`]): equal distances, the chord between the
+    /// contacts of the ball of that radius, kept as the linear section on offsets equal to the
+    /// distance. Their solvers keep no chamfer definition (there is no wedge), so
+    /// [`FilletSession::chamfer_fit`] reads them here.
     knife_chamfers: Vec<EdgeId>,
+    /// (not upstream) How knife edges take a chamfer's distances
+    /// ([`FilletSession::set_chamfers_as_before`]).
+    measure: ChamferMeasure,
     /// (not upstream, #22798) The blends whose bands the band check found crossing only past
     /// free ends of their edges, edges that share no vertex
     /// ([`FilletSession::bands_crossing_past_ends`]): their target edges, two by two. Set where
@@ -1119,7 +1135,7 @@ impl crate::blend::blend_corner::chamfer::ChamferSolvers for SweptSessionSolvers
             SolverObject::ConstantRadius(s) if !FilletSolverOps::offset_radii_can_change(&**s)? => {
                 Some(ChamferSizeKind::Offsets)
             }
-            SolverObject::ConstantDistance(s) if s.solver.station_setback().is_none() => {
+            SolverObject::ConstantDistance(s) if s.solver.station_setbacks().is_none() => {
                 Some(ChamferSizeKind::Chord(s.distance()))
             }
             _ => None,
@@ -2213,6 +2229,7 @@ impl<'target> FilletSession<'target> {
                 chamfer_corner: None,
                 band_cut_cache: None,
                 knife_chamfers: Vec::new(),
+                measure: ChamferMeasure::Exact,
                 bands_crossing_past_ends: Vec::new(),
                 run_ons_along_rails: Vec::new(),
                 bands_meeting_at_free_ends: Vec::new(),
@@ -2803,10 +2820,15 @@ impl<'target> FilletSession<'target> {
         let chamfer_corner = *chamfer_corner;
         let set_back_vertices = &*set_back_vertices;
         let set_back_fills = &*set_back_fills;
-        self.executive
-            .create_fillet_corners_recording_vertex_errors(
-            k,
-            |k, executive, vertex, edgeuses| {
+        let expected_corners = self.executive.filleted_vertices.len();
+        let mut completed_corners = 0;
+        let mut unclassified_roll_over = false;
+        let mut roll_over_refusal = None;
+        let created = {
+            let mut create = |k: &Kernel,
+                              executive: &FilletExecutive<FilletObject>,
+                              vertex: Option<FilletObject>,
+                              edgeuses: &[FilletObject]| {
                 let Some(FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(vertex))) =
                     vertex
                 else {
@@ -2834,7 +2856,8 @@ impl<'target> FilletSession<'target> {
                         _ => None,
                     })
                     .collect();
-                let mut made = FilletCorner::create_noting_roll_overs(
+                let noted_before = roll_overs.len();
+                let made = FilletCorner::create_noting_roll_overs(
                     k,
                     target,
                     vertex,
@@ -2887,7 +2910,27 @@ impl<'target> FilletSession<'target> {
                             .ok_or_else(|| invalid("corner solver is not live"))
                     },
                     roll_over_classify.then_some(&mut *roll_overs),
-                )?;
+                );
+                let mut made = match made {
+                    Err(
+                        e @ SolidError::Unsupported {
+                            reason: MIXED_CORNER_OF_FOUR_EDGES,
+                            ..
+                        },
+                    ) if roll_over_classify => {
+                        // Keep the refusal, but classify the other vertices too: the far end
+                        // of the same concave edge may need a different Roll-over check.
+                        unclassified_roll_over |= roll_overs.len() == noted_before;
+                        if roll_over_refusal.is_none() {
+                            roll_over_refusal = Some(e);
+                        }
+                        return Ok(CornerCreation::Unsupported {
+                            location: crate::topology::vertex::point(target, vertex).ok(),
+                            cause: None,
+                        });
+                    }
+                    made => made?,
+                };
                 // Not upstream (#16404): a face beside a blended edge that closes to a point at
                 // the vertex (between that edge and one of the other convexity not blended
                 // there, or two blended edges of one convexity) leaves no room for a blend of
@@ -2951,7 +2994,8 @@ impl<'target> FilletSession<'target> {
                         if every_edge_blended {
                             made = None;
                             let step = crate::error::blend::CornerStep::EndFaceMitreEdgesTurnBack;
-                            let failure = crate::error::blend::BlendFailure::CornerUnbuildable(step);
+                            let failure =
+                                crate::error::blend::BlendFailure::CornerUnbuildable(step);
                             closed = Some(SolidError::blend(OP, failure));
                         }
                     }
@@ -2959,6 +3003,7 @@ impl<'target> FilletSession<'target> {
                 let Some(mut corner) = made else {
                     // The vertex's point feeds the opt-in vertex error note, as the
                     // fork's corrected overload reads it from the vertex itself.
+                    unclassified_roll_over = true;
                     let location = crate::topology::vertex::point(target, vertex).ok();
                     return Ok(CornerCreation::Unsupported {
                         location,
@@ -3003,7 +3048,7 @@ impl<'target> FilletSession<'target> {
                         ) {
                             Ok(Some(found)) => roll_overs.push(found),
                             Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                            Ok(None) | Err(_) => {}
+                            Ok(None) | Err(_) => unclassified_roll_over = true,
                         }
                     }
                     let location = crate::topology::vertex::point(target, vertex).ok();
@@ -3096,16 +3141,13 @@ impl<'target> FilletSession<'target> {
                         )
                         .is_some();
                     let event = crate::blend::blend_corner::ball::classify_ball(
-                        k,
-                        target,
-                        vertex,
-                        &edgeuses,
-                        &all_eus,
-                        set_back,
-                        &lookup,
+                        k, target, vertex, &edgeuses, &all_eus, set_back, &lookup,
                     );
                     match event {
-                        Err(cause) => return unclassified_corner(target, vertex, cause),
+                        Err(cause) => {
+                            unclassified_roll_over = true;
+                            return unclassified_corner(target, vertex, cause);
+                        }
                         Ok(crate::blend::blend_corner::BlendCornerEvent::Ball) => {
                             let mut ball = FilletCorner::new(
                                 FilletCornerKind::NByTwo,
@@ -3152,7 +3194,10 @@ impl<'target> FilletSession<'target> {
                             &lookup,
                         );
                     match classified {
-                        Err(cause) => return unclassified_corner(target, vertex, cause),
+                        Err(cause) => {
+                            unclassified_roll_over = true;
+                            return unclassified_corner(target, vertex, cause);
+                        }
                         Ok(Some((ring, geometry))) => {
                             corner =
                                 crate::blend::blend_corner::support_ball::support_ball_corner_of(
@@ -3190,7 +3235,10 @@ impl<'target> FilletSession<'target> {
                         set_back_fills,
                     );
                     match classified {
-                        Err(cause) => return unclassified_corner(target, vertex, cause),
+                        Err(cause) => {
+                            unclassified_roll_over = true;
+                            return unclassified_corner(target, vertex, cause);
+                        }
                         Ok(class)
                             if class.event
                                 == crate::blend::blend_corner::BlendCornerEvent::Setback =>
@@ -3209,10 +3257,7 @@ impl<'target> FilletSession<'target> {
                 // refused, decided from the request and the classification alone (the second
                 // door, SetSetBackDist on the made corner, is refused by `do_filleting` on
                 // the same `builds_setback`).
-                if crate::blend::blend_corner::setback::set_back_fill_of(
-                        set_back_fills,
-                        vertex,
-                    )
+                if crate::blend::blend_corner::setback::set_back_fill_of(set_back_fills, vertex)
                     .is_some()
                     && !crate::blend::blend_corner::setback::builds_setback(&corner)
                 {
@@ -3239,8 +3284,7 @@ impl<'target> FilletSession<'target> {
                 }) {
                     *met_a_turn = true;
                 }
-                let corner_turn =
-                    resolve_turn_choice(target, vertex, &edgeuses, turns, edge_turns);
+                let corner_turn = resolve_turn_choice(target, vertex, &edgeuses, turns, edge_turns);
                 if let Some(blend) = corner.blend.as_mut().filter(|blend| {
                     corner_turn != crate::blend::blend_corner::TurnChoice::Mitre
                         && blend.event == crate::blend::blend_corner::BlendCornerEvent::Turn
@@ -3290,9 +3334,31 @@ impl<'target> FilletSession<'target> {
                 );
                 corners.push(corner);
                 Ok(CornerCreation::Created(FilletObject::Corner(id)))
-            },
-            error_info,
-        )?;
+            };
+            self.executive
+                .create_fillet_corners_recording_vertex_errors(
+                    k,
+                    |k, executive, vertex, edgeuses| {
+                        let made = create(k, executive, vertex, edgeuses);
+                        if made.is_ok() {
+                            completed_corners += 1;
+                        }
+                        made
+                    },
+                    error_info,
+                )
+        };
+        // A partial list must never authorize splitting the blend: a corner not classified
+        // as a Roll-over still needs its original refusal, including at an edge's far end.
+        if unclassified_roll_over || completed_corners != expected_corners {
+            roll_overs.clear();
+        }
+        if completed_corners == expected_corners {
+            if let Some(refusal) = roll_over_refusal {
+                return Err(refusal);
+            }
+        }
+        created?;
         // Not the fork's (#17346 / solidcore#2546): upgrade Join pairs flanking a tighter
         // same-convexity vertical cylinder (r < R) to TightCornerJoin once geometric room is
         // proved on the base face, both flanking edges, and both vertical seam edges.
@@ -3751,7 +3817,9 @@ impl<'target> FilletSession<'target> {
     }
 
     /// Not upstream (#10876): the Roll-over corners noted by the corners step
-    /// ([`Self::set_roll_over_classify`]), in vertex order.
+    /// ([`Self::set_roll_over_classify`]), in vertex order. Empty if collection stopped
+    /// before every vertex was checked or a corner had no classification, so a partial list
+    /// cannot authorize splitting the blend.
     #[must_use]
     pub fn roll_overs(&self) -> &[crate::blend::blend_corner::rollover::RollOver] {
         &self.objects.roll_overs
@@ -3831,6 +3899,19 @@ impl<'target> FilletSession<'target> {
         self.executive.keep_edges = keep;
     }
 
+    /// Whether chamfers are made as designs saved before their sizes were measured exactly were
+    /// built (`on`): a knife edge's chamfer is the chord between the contacts of the ball of
+    /// radius its distance, equal distances only. Off (the default), the sizes asked: a knife
+    /// edge's distances are measured along its faces from the edge, as on any other edge
+    /// ([`crate::blend::chamfer_section::knife`]). Set it before preparing the chamfers.
+    pub fn set_chamfers_as_before(&mut self, on: bool) {
+        self.objects.measure = if on {
+            ChamferMeasure::AsBefore
+        } else {
+            ChamferMeasure::Exact
+        };
+    }
+
     /// Whether this session's blends took the trim of [`Self::set_concave_overflow_trim`]
     /// (a rail's run off its face handed to the walls beyond it), whatever the session's
     /// outcome.
@@ -3842,7 +3923,8 @@ impl<'target> FilletSession<'target> {
     /// How chamfers meeting at a vertex where every edge is chamfered close the corner
     /// (the blend corner's chamfer event, WR-716): the Mitre (the chamfer planes run on to
     /// meet each other) or the Facet (one plane through the rails' crossings), refused
-    /// where the asked type does not exist. Unset, the corner is the Mitre where it exists,
+    /// where the asked type does not exist; at four or more chamfers either ask gives the
+    /// patch or (crossings in one plane) the Facet, as unset. Unset, the corner is the Mitre where it exists,
     /// at four or more chamfers the patch or (crossings in one plane) the Facet, and
     /// otherwise the pinned corner, never a refusal of the type (`classify_chamfer`). Three
     /// chamfers of both convexities are the exception: the pinned corner builds nothing
@@ -4037,8 +4119,9 @@ impl<'target> FilletSession<'target> {
     /// of the fit and of the offset and distance conversions. A fit of a radius
     /// (`FitKind::Radius`, an equal chamfer's one offset) is `lambda = fit / r_1`; a fit of a
     /// scale on two unequal offsets (`FitKind::Scale`) is `lambda` itself. A knife edge's
-    /// chamfer (equal distances, the chord between the contacts of the ball of that radius)
-    /// has offsets equal to its distance and no definition: a radius fit is its distance.
+    /// chamfer by the ball ([`Self::set_chamfers_as_before`]: equal distances, the chord
+    /// between the contacts of the ball of that radius) has offsets equal to its distance and
+    /// no definition: a radius fit is its distance. One measured along its faces has none.
     /// `None` for a fit on no edge or a chord, an edge whose solver keeps no chamfer and is no
     /// knife edge chamfered, a scale fit of a knife edge, or a radius fit of a chamfer whose
     /// two offsets differ (the fit is then a scale).

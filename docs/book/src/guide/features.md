@@ -561,6 +561,25 @@ From a script, the command is `construct.plane.at_angle`:
 
 Omit `base` to use the axis alone, including an explicit `{"origin": [0, 0, 10], "dir": [1, 0, 0]}`.
 
+## Turning a construction plane or axis around
+
+A construction plane faces one way, and a construction axis points one way. Sketches and features
+built on them follow that way. If a plane faces the wrong way, a sketch on it faces the wrong way
+too, and an offset plane from it goes to the wrong side.
+
+To turn one around, edit it (double-click it, or **Edit Feature**) and tick **Reverse normal** for a
+plane, or **Reverse direction** for an axis, under **Options**. The same option is in the window
+when you make one. An arrow in the view shows which way the plane faces or the axis points.
+
+- A plane stays where it is, and its normal points the other way. Sketches on it turn over, and
+  offset planes from it go to the other side.
+- An axis stays where it is, and points the other way. A plane at an angle about it, and a
+  circular pattern of less than a full turn about it, turn the other way. A revolve about it
+  stays as it is: it turns the way its own direction option says.
+
+The plane or axis stays the same feature, so you don't need to fix what is built on it one by
+one. From a script, give `reverse: true` to any `construct.plane.*` or `construct.axis.*` command.
+
 ## Cell Grid
 
 `solid.cell_grid` fills the closed profiles of a sketch with cells and cuts them out of the bodies
@@ -762,6 +781,11 @@ still be added through `set`. The fields of the common features:
 | Mirror | `plane`, `features`, `bodies`, `combine` |
 
 For any other feature, `timeline.inspect` shows the fields.
+
+A hole placed by length expressions keeps them in `at`, and one placed at a single sketch point
+follows that point; its `position` stays the point it was given when it was made. For such a hole
+`timeline.inspect` also returns `position_now`: where the expressions or the point place it now,
+after a parameter or the sketch changed.
 
 Where a command takes a face as a point (`face.delete`, `solid.shell`, `solid.draft`,
 `solid.offset_face`, `solid.transform_face`, `solid.split_face`, the `faces` of `solid.replace_face`, and the `face` of

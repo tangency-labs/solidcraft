@@ -2,10 +2,10 @@
 //! ([`solidcraft_kernel_api::sweep`]): copies field for field, so a path or option set comes back
 //! exactly as it went.
 
-use solidcraft_kernel_api::{PathSpan, SweepOptions};
+use solidcraft_kernel_api::PathSpan;
 
 use crate::point_path::PointPath;
-use crate::{PathSeg, Result, SweepControl};
+use crate::{PathSeg, Result};
 
 /// The path as the kernel interface takes it: the same segments ([`PathSeg`] is
 /// [`PathSpan`]).
@@ -16,16 +16,6 @@ pub(crate) fn spans(path: &[PathSeg]) -> Vec<PathSpan> {
 /// The path as this crate takes it: the same segments.
 pub(crate) fn segs(path: &[PathSpan]) -> Result<Vec<PathSeg>> {
     Ok(path.to_vec())
-}
-
-/// The options as the kernel interface takes them: the same type.
-pub(crate) fn options(c: &SweepControl) -> SweepOptions {
-    c.clone()
-}
-
-/// The options as this crate takes them: the same type.
-pub(crate) fn control(o: &SweepOptions) -> SweepControl {
-    o.clone()
 }
 
 /// The path as the kernel interface takes it: the same type.

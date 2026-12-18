@@ -2140,6 +2140,13 @@ fn typed(e: SolidError) -> Error {
         {
             Error::ResultBoundsNoMaterial
         }
+        // a Boolean whose result face's loops touch within the tolerance (#33627)
+        e if matches!(e.boolean_failure(), Some(BooleanFailure::FaceLoopsTouch)) => {
+            Error::Refused {
+                operation: e.operation(),
+                reason: BooleanFailure::FACE_LOOPS_TOUCH,
+            }
+        }
         // a Boolean along an edge of a screw-swept wall longer than half a turn, which the merge
         // was measured to classify wrong (`screw_edge_run`)
         e if matches!(

@@ -1415,6 +1415,33 @@ pub fn measure_body<T: Answer>(
     })
 }
 
+/// [`measure_body`] of a body nobody else reads, which it takes: `f` runs on the body's own
+/// B-rep, not on a copy of it, since nothing reads the body after `f` (what `f` leaves on it, a
+/// cache, a trim, a panic part way, is dropped with it). For a caller that already made the copy
+/// it measures (SolidCraft's check of a body it copied to own), which [`measure_body`] would copy
+/// again.
+///
+/// # Errors
+/// As [`with_body`].
+pub(crate) fn measure_body_taken<T: Answer>(
+    call: &'static str,
+    body: Body,
+    f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
+) -> Result<T> {
+    if body.is_poisoned() {
+        return Err(unfinished(call));
+    }
+    let r = run_on(call, &[("brep", &body)], |k| {
+        let mut b = body.lock();
+        let r = catch_unwind(AssertUnwindSafe(|| f(k, &mut b)));
+        drop(b);
+        r.unwrap_or_else(|p| resume_unwind(p))
+    });
+    // the body goes with the call: nothing reads what the measure left on it
+    drop(body);
+    r
+}
+
 /// [`measure_body`] on a copy that maps the body's entities to their copies
 /// ([`brep_copy_mapped`]): `f` gets the map from each of the body's entities to its copy.
 ///

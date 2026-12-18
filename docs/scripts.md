@@ -41,6 +41,27 @@ Absolute paths are unchanged.
 or `--in` without a positional script, cannot use the option. Other CLI commands keep their
 existing path behavior.
 
+## Stop on an import warning
+
+A STEP file can load even when the reader has to leave out a solid. By default,
+`run` and `eval` print the warning on stderr and continue with the bodies that
+loaded. To stop a batch conversion on any input warning, use
+
+```sh
+solidcraft-cli run part.step --fail-on-import-warnings --save part.sc
+solidcraft-cli eval --in part.step --fail-on-import-warnings --quiet
+```
+
+With this option, `run`, `eval` and its alias `inspect` exit with status 1 if
+the STEP, mesh or point cloud reader reports any warning, even a minor repair.
+A STEP part that the check of the imported parts repaired, or finds needs repair,
+is a warning too. That check ends after the read, and the command waits for it
+with or without this option.
+The warning still appears on stderr. The command stops before it runs a script
+or writes `--save`, `--out` or `--json-out`, even with `--allow-errors`.
+This applies to a positional input file or `--in`. Imports inside scripts keep
+their normal behavior.
+
 ## A step that fails
 
 A script stops at its first step that fails, and `solidcraft-cli run` exits with 1 without

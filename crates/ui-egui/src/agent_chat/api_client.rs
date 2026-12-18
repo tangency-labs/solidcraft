@@ -3643,6 +3643,9 @@ mod tests {
     /// says to start a new chat instead of failing the same way on every later message.
     #[test]
     fn a_conversation_past_the_context_window_drops_its_oldest_turn() {
+        // Before the chat's thread starts: it writes the trimmed-context note, and another test
+        // installing the catalogs between that and the `tr!` below made the two differ (#33223).
+        crate::i18n::install();
         let seen = Arc::new(std::sync::Mutex::new(Vec::<Value>::new()));
         let log = seen.clone();
         let http: HttpFn = Arc::new(move |r: &HttpRequest| {
@@ -3683,6 +3686,7 @@ mod tests {
         let events = wait_for_turn(&mut b);
         assert!(!events.iter().any(|e| matches!(e, Event::Error(_))), "{events:?}");
         let note = tr!("ui.agent_chat_context_trimmed");
+        assert_ne!(note, "ui.agent_chat_context_trimmed", "The English catalog is installed");
         assert!(events.iter().any(|e| matches!(e, Event::Text { thought: true, text } if text == note)), "{events:?}");
         assert!(matches!(events.last(), Some(Event::TurnEnded { reason }) if reason.is_empty()), "{events:?}");
         let asked: Vec<String> = seen.lock().unwrap().last().unwrap()["messages"]

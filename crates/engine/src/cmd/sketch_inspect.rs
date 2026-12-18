@@ -406,7 +406,7 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
                 // A face the exact reading refuses keeps its mesh reading, so one face never ends
                 // the listing; the mesh is read only for such a face, once per body.
                 let mut mesh = None;
-                for f in 0..b.body.record().faces.len().min(100_000) {
+                for f in 0..b.body.face_count().min(100_000) {
                     let found =
                         exact_or_mesh(crate::kernel::face_min_radius(&b.body, f), || mesh_face_radius(mesh.get_or_insert_with(|| b.mesh()), f));
                     items.push((format!("{}:face{f}", b.name), found));

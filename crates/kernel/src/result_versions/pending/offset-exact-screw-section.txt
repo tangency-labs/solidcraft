@@ -1,0 +1,1 @@
+offset: the exact screw section takes curved profiles and a profile end on a coaxial cylinder, so a joined screw-swept wall whose section is that closed form is cut, not refused (ScrewWallEdgeRun now refuses only walls whose section was traced)

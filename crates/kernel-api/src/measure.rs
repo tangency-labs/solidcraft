@@ -85,3 +85,15 @@ pub trait Measures: Backend {
     /// pull with no direction, as [`Measures::pull_side_facts`] refuses it.
     fn faces_on_pull_plane(&self, body: &Self::Form, pull: &crate::pull_side::Pull) -> Result<crate::pull_side::PlaneFaces, Self::Error>;
 }
+
+/// Why a turn about an axis cannot make a side parallel to a line (`turn_to_parallel`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParallelTurnError {
+    /// The given normal is not square to the axis.
+    NotASide,
+    /// The axis, normal or line is a zero or non-finite vector.
+    NotALine,
+    /// The line runs along the axis: turning about the axis never makes a perpendicular direction
+    /// parallel to it.
+    AlongAxis,
+}

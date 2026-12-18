@@ -25,11 +25,9 @@ use solidcraft_geom::fill_matched::MatchedFill;
 use crate::body::Body;
 use crate::{KernelError, Result};
 
-/// A corner's default setback: this times its round's radius along each edge. It must reach
-/// past where the rounds meet without one (the radius, at a square corner), and SMLib's own
-/// patch bulges past the faces beyond about twice the radius; one and a half leaves the patch a
-/// side as long as the round's section is wide, with room either way.
-pub const DEFAULT_SETBACK_FACTOR: f64 = 1.5;
+/// A corner's default setback, this times its round's radius along each edge: kernel-api's, so
+/// every build names it.
+pub use solidcraft_kernel_api::op_values::DEFAULT_SETBACK_FACTOR;
 
 /// How far the patch's normal curvature across a seam may be from the face's, clear of the hole's
 /// corners: this share of the corner's round's curvature 1 / r, the jump a rolling ball makes.

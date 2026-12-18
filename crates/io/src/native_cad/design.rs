@@ -431,6 +431,7 @@ impl Builder {
         let kind = FeatureKind::Extrude {
             sketch: SketchId(sketch),
             profiles,
+            target_features: Vec::new(),
             extent: Extent {
                 distance: mm(first.unwrap_or(10.0)),
                 convention,
@@ -754,6 +755,7 @@ impl Builder {
             angle: deg(first),
             operation,
             targets,
+            target_features: Vec::new(),
             angle2: second.map(deg),
             symmetric,
             convention: RevolveConvention::SketchNormal,
@@ -830,6 +832,7 @@ impl Builder {
                     flip: flag(g.get("flip")).unwrap_or(false),
                     body: Some(body.into()),
                     tangent_chain: true,
+                    measure: solidcraft_doc::ChamferMeasure::NEW,
                 }
             };
             let label = if groups.len() > 1 { format!("{name} {}", i + 1) } else { name.to_string() };

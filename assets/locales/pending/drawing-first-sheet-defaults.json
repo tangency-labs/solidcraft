@@ -1,0 +1,38 @@
+{
+  "ar": {
+    "ui.drawing_first.builtin_template_summary": "تخطيط المساقط القياسية · {paper} · {projection} · وحدات النموذج",
+    "ui.drawing_first.file_template_summary": "تخطيط المساقط القياسية · {name} · {projection}"
+  },
+  "de": {
+    "ui.drawing_first.builtin_template_summary": "Standardansichten · {paper} · {projection} · Einheiten des Modells",
+    "ui.drawing_first.file_template_summary": "Standardansichten · {name} · {projection}"
+  },
+  "en": {
+    "ui.drawing_first.builtin_template_summary": "Standard view layout · {paper} · {projection} · Model units",
+    "ui.drawing_first.file_template_summary": "Standard view layout · {name} · {projection}"
+  },
+  "fr": {
+    "ui.drawing_first.builtin_template_summary": "Disposition des vues standard · {paper} · {projection} · Unités du modèle",
+    "ui.drawing_first.file_template_summary": "Disposition des vues standard · {name} · {projection}"
+  },
+  "he": {
+    "ui.drawing_first.builtin_template_summary": "פריסת מבטים תקניים · {paper} · {projection} · יחידות המודל",
+    "ui.drawing_first.file_template_summary": "פריסת מבטים תקניים · {name} · {projection}"
+  },
+  "ja": {
+    "ui.drawing_first.builtin_template_summary": "標準ビューの配置 · {paper} · {projection} · モデルの単位",
+    "ui.drawing_first.file_template_summary": "標準ビューの配置 · {name} · {projection}"
+  },
+  "ko": {
+    "ui.drawing_first.builtin_template_summary": "표준 뷰 배치 · {paper} · {projection} · 모델 단위",
+    "ui.drawing_first.file_template_summary": "표준 뷰 배치 · {name} · {projection}"
+  },
+  "vi": {
+    "ui.drawing_first.builtin_template_summary": "Bố cục hình chiếu tiêu chuẩn · {paper} · {projection} · Đơn vị của mô hình",
+    "ui.drawing_first.file_template_summary": "Bố cục hình chiếu tiêu chuẩn · {name} · {projection}"
+  },
+  "zh": {
+    "ui.drawing_first.builtin_template_summary": "标准视图布局 · {paper} · {projection} · 模型单位",
+    "ui.drawing_first.file_template_summary": "标准视图布局 · {name} · {projection}"
+  }
+}

@@ -3301,8 +3301,16 @@ pub(crate) fn classify_face_point_in(
         return Ok(2);
     }
 
-    // If both succeeded, check gaps.
-    if success1 {
+    // SmTol::GetZoneTol3d(pOrigFace): the face's tolerance returned as an SmZoneTol3d,
+    // used for both faces
+    let tol = zone_tol3d(k, face2::tolerance(brep, orig_face)?);
+
+    // If both succeeded, check gaps. (not upstream: only a gap past the tolerance says the
+    // point is off a face. Below it the point lies on both surfaces, and the ratio of two
+    // gaps of rounding size says nothing: a point on the new face's boundary, dropped
+    // there within a trimmed domain that ends 1e-11 short of it, went to the other face,
+    // and its rail with it, #25836.)
+    if success1 && gap1.max(gap2) > tol {
         if gap2 > 0.0 && gap1 > gap2 * 20.0 {
             return Ok(2);
         }
@@ -3313,9 +3321,6 @@ pub(crate) fn classify_face_point_in(
 
     // If we're still here, we'll have to do the more expensive point-in-Face test.
     let guess_uv = if success1 { Some(uv1) } else { None };
-    // SmTol::GetZoneTol3d(pOrigFace): the face's tolerance returned as an SmZoneTol3d,
-    // used for both faces
-    let tol = zone_tol3d(k, face2::tolerance(brep, orig_face)?);
     let (class1, stat1) = point_3d_classify(
         k, brep, orig_face, pos, tol, true, guess_uv, false, None, true,
     )?;

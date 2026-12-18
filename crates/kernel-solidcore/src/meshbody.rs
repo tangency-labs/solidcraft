@@ -11,8 +11,8 @@ use solidcraft_geom::Mesh;
 use crate::body::Body;
 use crate::{KernelError, Result};
 
-/// Most triangles in one mesh body.
-pub const MAX_TRIANGLES: usize = 20_000_000;
+/// Most triangles in one mesh body: kernel-api's, so every build names it.
+pub use solidcraft_kernel_api::op_values::MAX_TRIANGLES;
 
 /// Indexed triangles with shared vertices, wound counter-clockwise seen from outside.
 #[derive(Clone, Debug, Default)]

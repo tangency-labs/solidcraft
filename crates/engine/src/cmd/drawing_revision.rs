@@ -45,6 +45,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<RevisionsResult>)
         .params("set?: {revision?, description?, designer?, checker?, date?, hidden?}: the new row's texts (the revision, when not given, the next one: after the highest the drawing has given) → {row: its id, rows, next}. One undo step."),
+    CommandSpec::new("drawing.revision", "Add Drawing Revision", crate::checked!("drawing.revision", add))
+        .at("DRAWING REVIEW", "REVISION")
+        .icon("drawing_revision")
+        .in_drawing()
+        .doc_only()
+        .contract(&ADD_CONTRACT)
+        .output(output_schema_for::<RevisionsResult>)
+        .params("as drawing.revision.add: set?: {revision?, description?, designer?, checker?, date?, hidden?} → {row, rows, next}. The ribbon's button opens a window for the row's texts (the date today, Drawn the name last given there). One undo step."),
     CommandSpec::new(TAG_ADD, "Add Revision Tag", crate::checked!("drawing.revision.tag.add", tag_add)).begins_edit()
         .icon("new")
         .in_drawing()

@@ -928,6 +928,59 @@ fn curvature_meets_every_distance_across_a_mirror_knot() {
     }
 }
 
+/// Curvature's rounding bound is each row's own (SolidCraft #32920): the second point of a row
+/// is solved from that row's points, so the same cubic row repeated across the side has the
+/// bound of two rows however many there are. The bound grew threefold a row before (5e4 fold
+/// over ten rows), past `1e-6 d` for most distances on a lofted sheet.
+#[test]
+fn curvature_s_bound_does_not_grow_with_the_rows_across_the_side() {
+    let strip = |n: usize| {
+        let row = |x: f64, y: f64| -> Vec<[f64; 4]> {
+            (0..n)
+                .map(|j| [x, y, 120.0 * j as f64 / (n - 1) as f64, 1.0])
+                .collect()
+        };
+        let mut v = vec![0.0];
+        v.extend((0..n).map(|j| j as f64 / (n - 1) as f64));
+        v.push(1.0);
+        spline(
+            &[
+                row(0.0, 0.0),
+                row(30.0, 8.0),
+                row(60.0, -4.0),
+                row(100.0, 2.4),
+            ],
+            3,
+            1,
+            &[0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            &v,
+            false,
+        )
+    };
+    let bound = |s: &Surface| {
+        let SurfaceKind::BSpline(b) = s.kind() else {
+            panic!()
+        };
+        let source = Local::of(b.gw_nurb().unwrap(), BoxSide::UMax).unwrap();
+        source
+            .extended(Continuity::Curvature, 0.1)
+            .unwrap()
+            .unwrap()
+            .err
+    };
+    let (two, ten) = (bound(&strip(2)), bound(&strip(10)));
+    assert!(two > 0.0 && ten <= two, "{two:e} against {ten:e}");
+    // and every distance in the range is met, as with Tangent
+    let s = strip(10);
+    for d in [1.0, 5.0, 10.0, 22.0, 40.0] {
+        let e = s
+            .extended_by_distance(&k(), &dom(&s), BoxSide::UMax, Continuity::Curvature, d)
+            .unwrap_or_else(|e| panic!("{d}: {e:?}"))
+            .expect("extended");
+        meets(&e, d);
+    }
+}
+
 /// Tangent's first point past the joint is `2 Pn - Pn1`, exactly, on every row (REVIEW2
 /// finding 9): the tangent across the joint carries no rounding of the mirror map.
 #[test]

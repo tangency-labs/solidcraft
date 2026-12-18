@@ -1,0 +1,34 @@
+{
+  "ar": {
+    "ui.step_export_instance_suffix": "تصدير STEP يضيف لاحقة المثيل (:1، :2) لأسماء التجميع",
+    "ui.step_export_instance_suffix_help": "يحتفظ باللاحقة الرقمية مثل :1 و :2 على أسماء مثيلات المكوّنات عند تصدير تجميع STEP. عند الإيقاف: تُحذف لاحقة :n للاحتفاظ بالأسماء الأساسية النظيفة لأدوات المحاكاة والتحليل."
+  },
+  "de": {
+    "ui.step_export_instance_suffix": "STEP-Export behält Instanz-Suffix (:1, :2) bei Baugruppennamen",
+    "ui.step_export_instance_suffix_help": "Behält das Instanz-Suffix (:1, :2, …) an den Namen der Komponenteninstanzen beim Export einer STEP-Baugruppe. Aus: Das :n-Suffix wird weggelassen, damit nachgelagerte CAE-/EM-Werkzeuge saubere Basisnamen erhalten."
+  },
+  "en": {
+    "ui.step_export_instance_suffix": "STEP export includes instance index suffix (:1, :2)",
+    "ui.step_export_instance_suffix_help": "Keeps the :1, :2 occurrence index suffix on exported STEP assembly occurrence names. Off: omits the trailing :n suffix to preserve clean base names for downstream CAE and simulation tools."
+  },
+  "he": {
+    "ui.step_export_instance_suffix": "ייצוא STEP כולל סיומת מופע (:1, :2) בשמות ההרכבה",
+    "ui.step_export_instance_suffix_help": "שומר על סיומת האינדקס :1, :2 בשמות מופעי הרכיבים בייצוא הרכבת STEP. כבוי: משמיט את סיומת :n כדי לשמור על שמות בסיס נקיים עבור כלי סימולציה ו-CAE."
+  },
+  "ja": {
+    "ui.step_export_instance_suffix": "STEP エクスポートでインスタンス番号の接尾辞 (:1, :2) を付ける",
+    "ui.step_export_instance_suffix_help": "STEP アセンブリのエクスポート時にオカレンス名の :1、:2 などの接尾辞を保持します。オフ: 後段の CAE やシミュレーションツール向けに :n を省いて元の名前をそのまま書き出します。"
+  },
+  "ko": {
+    "ui.step_export_instance_suffix": "STEP 내보내기에 인스턴스 번호 접미사(:1, :2) 포함",
+    "ui.step_export_instance_suffix_help": "STEP 어셈블리를 내보낼 때 인스턴스 이름의 :1, :2 접미사를 유지합니다. 끄기: 후속 CAE 및 시뮬레이션 도구를 위해 끝의 :n 접미사를 생략하고 기본 이름을 유지합니다."
+  },
+  "vi": {
+    "ui.step_export_instance_suffix": "Xuất STEP giữ hậu tố chỉ số phiên bản (:1, :2)",
+    "ui.step_export_instance_suffix_help": "Giữ hậu tố :1, :2 trên tên phiên bản thành phần khi xuất cụm lắp ráp STEP. Tắt: bỏ hậu tố :n ở cuối để giữ tên gốc gọn gàng cho các công cụ mô phỏng CAE/EM."
+  },
+  "zh": {
+    "ui.step_export_instance_suffix": "STEP 导出保留实例编号后缀（:1、:2）",
+    "ui.step_export_instance_suffix_help": "导出 STEP 装配时保留组件实例名称上的 :1、:2 等编号后缀。关闭：省略末尾的 :n 后缀，为下游 CAE 和仿真工具保留干净的基础名称。"
+  }
+}

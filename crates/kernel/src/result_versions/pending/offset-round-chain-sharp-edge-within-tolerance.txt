@@ -1,0 +1,1 @@
+offset: Delete Face of a chain of rounds whose sharp edge lies on its imported supports within the rails' tolerance (off by roundings of their quadrics) removes the chain, where it was refused as supports that do not meet

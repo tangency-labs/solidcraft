@@ -154,11 +154,14 @@ pub struct FilletWeld<'a> {
 /// start touches ([`FilletWeld::start`]), else the start of the joint's curve as the kernel's
 /// spans count it.
 /// Lengths past the joint's end are cut there, with a notice ([`FilletNotice::RowPastJoint`]).
+/// `offset` moves the first length on from the start: half a pitch on the other side of a
+/// staggered weld (#24180 W22), else 0.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Row {
     pub count: u32,
     pub length: f64,
     pub pitch: f64,
+    pub offset: f64,
 }
 
 /// What a fillet weld says while it builds.
@@ -210,6 +213,38 @@ pub enum FilletNotice {
     /// legs without the dip, by more than the accuracy `source`'s band allows a fillet (a short
     /// throat along the whole weld, #24180 W21); the weld builds all the same.
     ConcavityPastStandard { joint: usize, throat: f64, size: f64, source: &'static str },
+}
+
+impl FilletNotice {
+    /// The number of the joint it is told for, to renumber a joint built on its own (W22).
+    pub fn joint_mut(&mut self) -> &mut usize {
+        match self {
+            Self::OtherSideIsAnotherEdge { joint }
+            | Self::ConvexityPastStandard { joint, .. }
+            | Self::AngleOutsideStandard { joint, .. }
+            | Self::AngleOutsidePreparation { joint, .. }
+            | Self::StopsAtPartEnd { joint, .. }
+            | Self::StopsAtGap { joint, .. }
+            | Self::HoleUnderToe { joint, .. }
+            | Self::RowPastJoint { joint, .. }
+            | Self::ThroatUnderMinimum { joint, .. }
+            | Self::LegUnderMinimum { joint, .. }
+            | Self::LegPastEdge { joint, .. }
+            | Self::ConcavityPastStandard { joint, .. } => joint,
+        }
+    }
+}
+
+impl FilletRefusal {
+    /// The same refusal told for joint `joint` where it names one, for a joint built on its own (W22).
+    pub fn for_joint(self, joint: usize) -> Self {
+        match self {
+            Self::NoCorner { .. } => Self::NoCorner { joint },
+            Self::NoFace { .. } => Self::NoFace { joint },
+            Self::FacesApart { .. } => Self::FacesApart { joint },
+            other => other,
+        }
+    }
 }
 
 /// Why a fillet weld is refused.
@@ -437,6 +472,9 @@ fn row_spans(row: Row, length: f64, joint: usize, notices: &mut Vec<FilletNotice
     if row.count == 0 || !positive(row.length) || !positive(row.pitch) || !positive(length) {
         return Err(FilletRefusal::Invalid("intermittent lengths need a count, a length and a pitch, finite and positive"));
     }
+    if !row.offset.is_finite() || row.offset < 0.0 {
+        return Err(FilletRefusal::Invalid("intermittent lengths moved on from the start by a distance that is not finite or is negative"));
+    }
     if row.pitch <= row.length {
         return Err(FilletRefusal::Invalid("intermittent lengths whose pitch is no longer than they are leave no gap: weld the joint whole"));
     }
@@ -445,7 +483,7 @@ fn row_spans(row: Row, length: f64, joint: usize, notices: &mut Vec<FilletNotice
     let mut spans = Vec::new();
     let mut cut = false;
     for i in 0..row.count {
-        let from = f64::from(i) * row.pitch;
+        let from = row.offset + f64::from(i) * row.pitch;
         if from >= length - slack {
             cut = true;
             break;
@@ -453,6 +491,13 @@ fn row_spans(row: Row, length: f64, joint: usize, notices: &mut Vec<FilletNotice
         let to = from + row.length;
         cut |= to > length + slack;
         spans.push([from / length, to.min(length) / length]);
+    }
+    // none at all (a staggered side's half pitch past the joint's end): the bead builder would
+    // take no spans for the whole joint, so it is refused, never welded whole
+    if spans.is_empty() {
+        return Err(FilletRefusal::Invalid(
+            "the intermittent lengths start past the joint's end (a staggered side half a pitch on): give a shorter pitch or weld this side whole",
+        ));
     }
     if cut {
         notices.push(FilletNotice::RowPastJoint { joint, length, built: spans.len(), saved: row.count as usize });
@@ -1570,7 +1615,7 @@ mod tests {
                 if among {
                     w.others = vec![&away];
                 }
-                w.row = Some(Row { count: 2, length: 10.0, pitch: 25.0 });
+                w.row = Some(Row { count: 2, length: 10.0, pitch: 25.0, offset: 0.0 });
                 let got = fillet_weld(&w).unwrap_or_else(|e| panic!("{faces:?} among {among}: {e}"));
                 close(got.body.volume_at(1e-9).unwrap(), 18.0 * 20.0, &format!("row {faces:?} among {among}"));
                 let b = got.body.exact_bounds().unwrap();

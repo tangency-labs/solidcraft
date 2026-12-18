@@ -632,8 +632,9 @@ impl ProjectedCurve {
     // ---- evaluation -----------------------------------------------------------------
 
     /// Position and derivatives `0..=num_derivs` of the base curve at `t`, projected
-    /// (`Evaluate`). A perspective projection of the derivatives uses the projected
-    /// position, as upstream.
+    /// (`Evaluate`). A perspective projection's derivatives are those of the projected
+    /// curve (not upstream: upstream projected each derivative as a vector at the
+    /// projected position).
     ///
     /// # Errors
     ///
@@ -665,25 +666,43 @@ impl ProjectedCurve {
                 }
             }
             ProjectionType::Perspective => {
-                let mut it = pd.iter_mut();
-                // position point
-                let mut base = Vec3::UNDEF;
-                if let Some(p) = it.next() {
-                    *p = p.perspective_project_point_to_plane(
-                        self.proj_point,
-                        self.proj_vec,
-                        self.aux_data,
-                    );
-                    base = *p;
+                // Not upstream (SCX catalogue 126): the derivatives of the projected curve.
+                // Upstream projected each derivative as a vector at the projected position,
+                // which is not the derivative of the projection (for P(t) = (t, 0, 1 + t) seen
+                // from the origin on z = 1 it gave 1/3 for Q'(0.5), not 4/9, and 0 for Q'').
+                // With the eye E, D = P - E, g = n . D and a = n . (O - E), the projection
+                // is Q = E + a f with f = D / g, and f g = D gives, by Leibniz,
+                // f^(k) = (D^(k) - sum_{j=1..k} C(k, j) g^(j) f^(k-j)) / g, g^(j) = n . P^(j).
+                let n = self.proj_vec;
+                let eye = self.aux_data;
+                let a = n.dot(self.proj_point - eye);
+                let count = pd.len().min(num_derivs + 1);
+                let d: Vec<Vec3> = pd
+                    .iter()
+                    .take(count)
+                    .enumerate()
+                    .map(|(i, &v)| if i == 0 { v - eye } else { v })
+                    .collect();
+                let g: Vec<f64> = d.iter().map(|&v| n.dot(v)).collect();
+                let g0 = g.first().copied().unwrap_or(f64::NAN);
+                let mut f: Vec<Vec3> = Vec::new();
+                let mut order = 0.0_f64;
+                for &dk in &d {
+                    // f^(k) from the f^(k-j) already found (stored in order), C(k, j) built
+                    // up as C(k, j-1) (k + 1 - j) / j
+                    let mut num = dk;
+                    let mut binom = 1.0;
+                    let mut j = 1.0_f64;
+                    for (&gj, &fkj) in g.iter().skip(1).zip(f.iter().rev()) {
+                        binom *= (order + 1.0 - j) / j;
+                        num -= fkj * (binom * gj);
+                        j += 1.0;
+                    }
+                    f.push(num / g0);
+                    order += 1.0;
                 }
-                // derivative vectors
-                for d in it.take(num_derivs) {
-                    *d = d.perspective_project_to_plane(
-                        base,
-                        self.proj_point,
-                        self.proj_vec,
-                        self.aux_data,
-                    );
+                for (i, (out, fi)) in pd.iter_mut().zip(f).enumerate() {
+                    *out = if i == 0 { eye + fi * a } else { fi * a };
                 }
             }
             ProjectionType::Rotation => {
@@ -829,6 +848,74 @@ mod tests {
     use crate::nurbs::b_spline_curve::BSplineCurve;
     use crate::nurbs::math::CPoint;
     use crate::topology::database_io::DatabaseWriter;
+
+    /// SCX catalogue 126: the derivatives of a perspective projection. The line
+    /// P(t) = (t, 0, 1 + t) seen from the origin on the plane z = 1 is Q(t) = (t / (1 + t),
+    /// 0, 1), so at t = 0.5: Q = (1/3, 0, 1), Q' = (1/(1+t)^2, 0, 0) = (4/9, 0, 0) and
+    /// Q'' = (-2/(1+t)^3, 0, 0) = (-16/27, 0, 0) (upstream: 1/3 and 0). On the Hermite base
+    /// seen from (0.3, -2, -4) on a tilted plane, the derivatives match central differences
+    /// of the projected points.
+    #[test]
+    fn perspective_derivatives_are_the_projected_curves() {
+        let k = Kernel::default();
+        let line = Curve::from(
+            Line::create_line_segment(3, Vec3::new(0.0, 0.0, 1.0), Vec3::new(1.0, 0.0, 2.0), None)
+                .unwrap(),
+        );
+        let pc = ProjectedCurve::new(
+            line,
+            Some(Vec3::new(0.0, 0.0, 1.0)),
+            Some(Vec3::new(0.0, 0.0, 1.0)),
+            Some(Vec3::ZERO),
+            ProjectionType::Perspective,
+            OwnsCurve::No,
+        )
+        .unwrap();
+        let ivl = pc.curve().natural_interval();
+        // the segment's parameter at P = (0.5, 0, 1.5)
+        let t = ivl.min() + 0.5 * (ivl.max() - ivl.min());
+        let scale = ivl.max() - ivl.min();
+        let r = pc.evaluate(&k, t, 2, true, false).unwrap();
+        let want = [
+            Vec3::new(1.0 / 3.0, 0.0, 1.0),
+            Vec3::new(4.0 / 9.0 / scale, 0.0, 0.0),
+            Vec3::new(-16.0 / 27.0 / (scale * scale), 0.0, 0.0),
+        ];
+        for (i, (got, w)) in r.iter().zip(want).enumerate() {
+            assert!(
+                (*got - w).length() < 1e-12,
+                "derivative {i}: {got:?} against {w:?}"
+            );
+        }
+
+        let n = Vec3::new(0.2, -0.1, 1.0).unitize().unwrap();
+        let pc = ProjectedCurve::new(
+            base(),
+            Some(Vec3::new(0.0, 0.0, 6.0)),
+            Some(n),
+            Some(Vec3::new(0.3, -2.0, -4.0)),
+            ProjectionType::Perspective,
+            OwnsCurve::No,
+        )
+        .unwrap();
+        let h = 1e-4;
+        for t in [0.2, 0.5, 0.8] {
+            let r = pc.evaluate(&k, t, 2, true, false).unwrap();
+            let q = |s: f64| pc.evaluate(&k, s, 0, true, false).unwrap()[0];
+            let d1 = (q(t + h) - q(t - h)) / (2.0 * h);
+            let d2 = (q(t + h) - q(t) * 2.0 + q(t - h)) / (h * h);
+            assert!(
+                (r[1] - d1).length() < 1e-6 * (1.0 + d1.length()),
+                "t {t}: {:?} against {d1:?}",
+                r[1]
+            );
+            assert!(
+                (r[2] - d2).length() < 1e-4 * (1.0 + d2.length()),
+                "t {t}: {:?} against {d2:?}",
+                r[2]
+            );
+        }
+    }
 
     fn base() -> Curve {
         Curve::from(HermiteCurve::new(

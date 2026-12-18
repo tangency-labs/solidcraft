@@ -511,6 +511,23 @@ makes is a *group*.
 - **Elsewhere:** folder, node.
 - **For translators:** not a group and not a folder on disk.
 
+### frozen point
+
+A Form control point that edits of the Form's shape leave where it is.
+
+Freeze marks points, Unfreeze releases them. A drag, a soft selection or a projection holds them;
+an edit that would move or remove one is refused. Moving or scaling the whole Form takes them
+along, and so does a support that Match or a Form Surface follows.
+
+- **In SolidCraft:** `form.prototype.freeze` with `vertices`, `edges`, `faces`, `all` and
+  `freeze`; **Freeze**, **Unfreeze** and **Unfreeze all** in the Forms panel;
+  `form.prototype.inspect` and a Form's saved definition report the points as `frozen`.
+- **Don't use:** locked point, pinned point, fixed point (a Form Surface's rim is fixed by its
+  support).
+- **Elsewhere:** freeze, pin.
+- **For translators:** not a frozen (suppressed) feature or a frozen view; the point stays editable
+  by Unfreeze.
+
 ### gather radius
 
 Radius of the surface neighbourhood used to estimate illumination from nearby photon hits.
@@ -671,6 +688,22 @@ Each occurrence of a linked subassembly is a *rigid occurrence* or a *flexible o
 - **Elsewhere:** sub-assembly, nested assembly.
 - **For translators:** see *subassembly*; this entry is the linked kind.
 
+### manipulator
+
+The on-screen arrows and rings for moving and rotating selected geometry.
+
+- **In SolidCraft:** the **3D manipulator** option in **Move/Copy Sketch Entities**
+  (`sketch.move`) uses world axes.
+- **For translators:** a control for geometry.
+
+### manipulator anchor
+
+The point where the move arrows start and the rotation rings meet. **Move anchor**
+changes this point without changing the selected geometry or its preview.
+
+- **In SolidCraft:** `spatial.center` is the rotation centre in world coordinates
+  before applying the translation.
+- **For translators:** a control location. It does not add a sketch constraint.
 ### Make symmetric
 
 A Form edit that pairs the control points through the cage layout and mirrors one side onto the
@@ -693,6 +726,7 @@ One tooth left out, or one space filled, in a shaft spline, so that the hub goes
 - **Don't use:** key, keyway (for the odd tooth).
 - **Elsewhere:** master spline, indexing spline.
 - **For translators:** not a sketch spline, which is a curve through points.
+
 ### material
 
 The physical substance of a body, which sets its density and mechanical properties.
@@ -872,6 +906,17 @@ angle from vertical before 3D printing.
   the build direction. Contact with that plate is excluded.
 - **For translators:** the tilt of a surface relative to the direction in which the printed part
   grows. A vertical wall is at 0° and a horizontal underside is at 90°.
+
+### parameter namespace
+
+A user parameter group whose name becomes a dot-separated prefix of its members' expression names.
+
+An ordinary parameter group only organizes rows in the Parameters table without changing how expressions refer to them; a parameter namespace opts in so its members are named by full dot path (for example `servo.width` or `servo.mounting.hole`), and child groups inherit the setting.
+
+- **In SolidCraft:** `parameters.group.create` (`namespace: true`), `parameters.group.rename`, `parameters.group.delete`, `parameters.group.assign`; the `user_parameter_groups` design-file key; **Use group name in expressions** in the Parameters dialog.
+- **Don't use:** parameter prefix group, dot folder, scoped parameter folder.
+- **Elsewhere:** parameter namespace, hierarchical parameters, scoped parameters.
+- **For translators:** a parameter group whose name is part of each member's formula identifier, distinct from an ordinary parameter group that only folds rows visually.
 
 ### part number
 

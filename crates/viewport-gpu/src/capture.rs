@@ -32,8 +32,20 @@ fn finish_key(surface: &OpaqueSurface) -> FinishKey {
 /// The colour format pictures are drawn in: sRGB bytes as they are, like the viewport's usual
 /// (non-sRGB) target.
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
-/// Samples per pixel (MSAA), as the desktop viewport's default; 1 where the device has no 4×.
+/// Samples per pixel (MSAA) on a software adapter, as the desktop viewport's default; 1 where
+/// the device has no 4×.
 pub const SAMPLES: u32 = 4;
+/// Samples per pixel (MSAA) a hardware adapter draws pictures with: the most of these it has.
+/// Pictures are drawn once, not every frame, so they take the best anti-aliasing the device
+/// offers, whatever the viewport's own Anti-aliasing setting (posts and docs use them).
+pub const BEST_SAMPLES: [u32; 3] = [8, 4, 2];
+/// How many times the picture's pixels each way a hardware adapter draws it before filtering it
+/// down (the viewport's Supersampling, [`Frame::ssaa`]); 1 on a software adapter, where it would
+/// make every agent screenshot about four times slower. A scene's own
+/// [`Scene::supersample`] overrides it.
+pub const SUPERSAMPLE: u32 = 2;
+/// The largest supersampling factor a picture takes ([`Scene::supersample`]).
+pub const MAX_SUPERSAMPLE: u32 = 2;
 /// The largest picture side (pixels); the device's texture limit may lower it.
 pub const MAX_SIDE: u32 = 8192;
 /// The background of a scene without one of its own: the light theme's viewport gradient.
@@ -48,6 +60,8 @@ pub struct Capturer {
     /// The adapter is a GPU driver running on the CPU (llvmpipe, lavapipe, WARP).
     software: bool,
     samples: u32,
+    /// Supersampling factor of single pictures whose scene doesn't say ([`SUPERSAMPLE`]).
+    supersample: u32,
     /// The depth format: 32-bit float (reversed depth) where the device has it ([`crate::depth_format`]).
     depth: wgpu::TextureFormat,
     max_side: u32,
@@ -88,7 +102,21 @@ impl Capturer {
     /// As [`Capturer::new`], drawing with the depth format `depth` (with a stencil): the fallback
     /// `Depth24PlusStencil8` on a device that has a float one too, to compare the two.
     pub fn with_depth(adapter: &wgpu::Adapter, device: wgpu::Device, queue: wgpu::Queue, depth: wgpu::TextureFormat) -> Result<Self> {
-        Self::with_samples(adapter, device, queue, depth, SAMPLES)
+        let flags = |f: wgpu::TextureFormat| adapter.get_texture_format_features(f).flags;
+        let supported = |n: u32| flags(FORMAT).sample_count_supported(n) && flags(depth).sample_count_supported(n);
+        let samples = best_samples(adapter.get_info().device_type == wgpu::DeviceType::Cpu, supported);
+        // A device can list a count for the picture's formats and still refuse a pipeline at it
+        // (an AMD Radeon iGPU on Vulkan refuses 8x): then the next count down, as the viewport
+        // falls back, down to 4x and then none.
+        let mut tried = samples;
+        let mut result = Self::with_samples(adapter, device.clone(), queue.clone(), depth, samples);
+        for fallback in [SAMPLES, 1].into_iter().filter(|&n| n < samples) {
+            let Err(GpuError::Pipeline(e)) = &result else { break };
+            log::info!("pictures are drawn at {fallback}x: the device refused {tried}x ({e})");
+            tried = fallback;
+            result = Self::with_samples(adapter, device.clone(), queue.clone(), depth, fallback);
+        }
+        result
     }
 
     /// As [`Capturer::with_depth`], with `samples` per pixel (1: no multisampling, as a device or
@@ -106,6 +134,7 @@ impl Capturer {
             adapter: adapter.get_info().name,
             software: adapter.get_info().device_type == wgpu::DeviceType::Cpu,
             samples,
+            supersample: if adapter.get_info().device_type == wgpu::DeviceType::Cpu { 1 } else { SUPERSAMPLE },
             depth,
             max_side,
             state: Mutex::new(State {
@@ -207,6 +236,21 @@ impl Capturer {
         self.samples
     }
 
+    /// How many times its pixels each way a single picture whose scene doesn't say
+    /// ([`Scene::supersample`]) is drawn before it is filtered down (1: not supersampled).
+    /// Within the device's texture limit and memory budget, as the viewport's Supersampling: a
+    /// picture too large for it is drawn at its own size. Capture sequences (videos) are not
+    /// supersampled.
+    pub fn supersample(&self) -> u32 {
+        self.supersample
+    }
+
+    /// The supersampling factor `scene` is drawn with: its own, within 1 to [`MAX_SUPERSAMPLE`],
+    /// else [`Capturer::supersample`].
+    pub fn supersample_of(&self, scene: &Scene) -> u32 {
+        scene.supersample.map_or(self.supersample, |f| f.clamp(1, MAX_SUPERSAMPLE))
+    }
+
     /// `scene` seen by `cam`, `width` × `height` pixels: straight RGBA, rows top to bottom.
     pub fn rgba(&self, scene: &Scene, cam: &Camera, width: u32, height: u32) -> Result<Vec<u8>> {
         self.rgba_highlighted(scene, None, cam, width, height)
@@ -258,6 +302,8 @@ impl Capturer {
         };
         let mut frame = frame(scene, cam, [width, height], state.key, access);
         frame.ao_radius = ao_radius;
+        // Drawn larger and filtered down, as the viewport's Supersampling draws its frame.
+        frame.ssaa = self.supersample_of(scene) as f32;
         // Always a highlight scene of the picture's own, empty without one: the renderer keeps
         // its last highlight scene while the slot is empty (as the viewport does until the next
         // is built), so the previous picture's highlight would show in this one.
@@ -579,6 +625,16 @@ impl Drop for CaptureSequence {
             }
         }
     }
+}
+
+/// The samples per pixel pictures are drawn with: [`SAMPLES`] on a software adapter (as the
+/// viewport's default), else the most of [`BEST_SAMPLES`] the device draws (`supported`); 1 when
+/// it draws none of them.
+fn best_samples(software: bool, supported: impl Fn(u32) -> bool) -> u32 {
+    if software {
+        return if supported(SAMPLES) { SAMPLES } else { 1 };
+    }
+    BEST_SAMPLES.into_iter().find(|&n| supported(n)).unwrap_or(1)
 }
 
 /// What a picture asked of a closed capturer fails with ([`Capturer::close`]).
@@ -1072,6 +1128,68 @@ mod tests {
         assert_eq!(color(&almost, &almost.tris).map(|c| c[3]), Some(255));
         let trace = geometry(0.0);
         assert_eq!(color(&trace, &trace.glass).map(|c| c[3]), Some(13), "0.05 of 255");
+    }
+
+    /// Pictures take the best anti-aliasing the device draws: up to 8x on a hardware adapter,
+    /// whatever the viewport's setting, and the viewport's default 4x on a software one (agent
+    /// screenshots stay as fast as before); 1 only when the device multisamples none of them.
+    #[test]
+    fn pictures_take_the_most_samples_the_device_draws() {
+        let only = |counts: &'static [u32]| move |n: u32| counts.contains(&n);
+        assert_eq!(best_samples(false, only(&[1, 2, 4, 8])), 8);
+        assert_eq!(best_samples(false, only(&[1, 4])), 4, "a device without 8x");
+        assert_eq!(best_samples(false, only(&[1, 2])), 2);
+        assert_eq!(best_samples(false, only(&[1])), 1);
+        assert_eq!(best_samples(true, only(&[1, 2, 4, 8])), SAMPLES, "a software adapter keeps 4x");
+        assert_eq!(best_samples(true, only(&[1])), 1);
+    }
+
+    /// Pictures are supersampled 2x on a hardware adapter and not on a software one, unless the
+    /// scene says (kept within 1 to 2); a supersampled picture comes back at the size asked for,
+    /// its edges blended.
+    #[test]
+    fn a_scene_chooses_its_supersampling_and_the_adapter_the_default() {
+        let capturer = match Capturer::headless(crate::test_env::policy()) {
+            Ok(capturer) => capturer,
+            Err(error) if crate::test_env::skip_unless_required(crate::test_env::required(), &error) => return,
+            Err(error) => panic!("required GPU unavailable: {error}"),
+        };
+        let start = if capturer.renderer() == "gpu-software" { 1 } else { SUPERSAMPLE };
+        assert_eq!(capturer.supersample(), start);
+        let with = |f: Option<u32>| Scene { supersample: f, ..Default::default() };
+        assert_eq!(capturer.supersample_of(&with(None)), start);
+        assert_eq!(capturer.supersample_of(&with(Some(1))), 1);
+        assert_eq!(capturer.supersample_of(&with(Some(2))), 2);
+        assert_eq!(capturer.supersample_of(&with(Some(0))), 1);
+        assert_eq!(capturer.supersample_of(&with(Some(9))), MAX_SUPERSAMPLE);
+        // A triangle's slanted edges: drawn 2x and filtered down, more of their pixels are
+        // partly covered (more distinct shades) than drawn at 1x.
+        let triangle = |f: u32| {
+            let scene = Scene {
+                meshes: vec![SceneMesh {
+                    mesh: sheet(),
+                    color: Rgb(30, 30, 200),
+                    face_colors: Vec::new(),
+                    finish: None,
+                    opacity: 1.0,
+                    shown: 1.0,
+                    closed: false,
+                    hatch: Default::default(),
+                    values: None,
+                    motion_slot: 0,
+                }],
+                radius: 2.0,
+                supersample: Some(f),
+                ..Default::default()
+            };
+            let cam = Camera { target: Vec3::new(0.0, 0.0, 0.0), distance: 6.0, ..Camera::default() };
+            capturer.rgba(&scene, &cam, 64, 48).unwrap()
+        };
+        let (one, two) = (triangle(1), triangle(2));
+        assert_eq!(two.len(), 64 * 48 * 4, "drawn larger, returned at the size asked for");
+        let shades = |rgba: &[u8]| rgba.chunks(4).map(|p| (p[0], p[1], p[2])).collect::<std::collections::HashSet<_>>().len();
+        assert_ne!(one, two, "supersampling changes the picture");
+        assert!(shades(&two) >= shades(&one), "2x: {} shades, 1x: {}", shades(&two), shades(&one));
     }
 
     /// A multisampled picture is resolved into a new texture nothing else writes. On some AMD
@@ -1615,8 +1733,9 @@ mod tests {
         let shift = Vec3::new(0.6, 0.0, 0.3);
         let shifted = Arc::new(Mesh { positions: wide.positions.iter().map(|p| *p + shift).collect(), ..(*wide).clone() });
         let cam = Camera { distance: 6.0, ..Camera::default() };
-        let expected =
-            capturer.rgba(&Scene { meshes: vec![SceneMesh::solid(shifted, Rgb(200, 30, 30))], ..Default::default() }, &cam, 64, 64).unwrap();
+        // At 1x supersampling, as sequence frames are drawn (a still is supersampled on hardware).
+        let still = Scene { meshes: vec![SceneMesh::solid(shifted, Rgb(200, 30, 30))], supersample: Some(1), ..Default::default() };
+        let expected = capturer.rgba(&still, &cam, 64, 64).unwrap();
         let mut base_mesh = SceneMesh::solid(wide, Rgb(200, 30, 30));
         base_mesh.motion_slot = 1;
         let base_scene = Scene { meshes: vec![base_mesh], ..Default::default() };

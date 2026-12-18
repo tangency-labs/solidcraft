@@ -80,7 +80,9 @@ fn capture(app: &SolveApp) -> Result<Targets, String> {
         .ok_or_else(|| message("forms.soft.invalid_radius"))?;
     let editable =
         form.logical.faces.iter().flatten().copied().filter(|&id| form.selectable_control(id) && live_cad::handle_available(app, id)).collect();
-    let locked = form.profile.as_ref().map(|p| p.boundary()).unwrap_or_default();
+    // Frozen points hold like the fixed rim of a Form Surface.
+    let mut locked = form.profile.as_ref().map(|p| p.boundary()).unwrap_or_default();
+    locked.extend(form.frozen.iter().copied());
     let mut influence = weights(
         &form.surface.vertices,
         &form.logical.faces,

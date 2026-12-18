@@ -53,7 +53,7 @@ mod trim_tests;
 pub(crate) use convert::from_arrays;
 pub(crate) use convert::{from_arrays_with_shell_order, plane_placement, to_arrays, to_arrays_sampled_trims};
 pub(crate) use measure::{
-    area, bounds, check, check_local, check_scoped, check_with, classify_point, classify_points, curve_face_gap_bound, edge_face_distance,
+    area, bounds, check, check_local, check_owned, check_scoped, classify_point, classify_points, curve_face_gap_bound, edge_face_distance,
     face_flat_corners, is_manifold_solid, mass_properties, solid_count,
 };
 

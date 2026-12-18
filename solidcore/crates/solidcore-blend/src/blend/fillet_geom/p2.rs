@@ -5177,7 +5177,7 @@ impl FilletBrep {
         for &g in &geoms {
             let fs = solvers.solver(self.geom_solver_id(g, OP)?)?;
             any_rolled |= fs.rolled_faces.iter().any(Option::is_some);
-            stationwise |= fs.station_setback().is_some();
+            stationwise |= fs.station_setbacks().is_some();
         }
         let check_cliff = at_cliff && stationwise && !any_rolled && geoms.len() == 2;
         let mut cliff_section = None;

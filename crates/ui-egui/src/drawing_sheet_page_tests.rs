@@ -1912,6 +1912,56 @@ fn dimension_tool_dimensions_the_angle_between_two_edges() {
     assert!((number(&read["value"]) - 90.0).abs() < 1e-6, "{read}");
 }
 
+/// A sheet metal plate on A3 (#19754): rule T2 (2 mm, K-factor 0.5, inner radius 1 mm), 100 x 60
+/// with a Ø10 cut-out at (30, 35) and a 20 mm flange bent up along y = 0, its flat pattern view at
+/// 1:1 centred at (200, 150), with the drawing workspace open and the Dimension tool on. On paper the
+/// flat's free edge is at y = 111.43, its bend line at y = 130.00 (the flat's own y + 128.57) and the
+/// cut-out a circle of radius 5 about (180, 163.57).
+fn flat_plate_dimensioning() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    let rule = json!({"name": "T2", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "1 mm", "gap": "0.5 mm", "active": true});
+    h.app.run("sheet.manage_rules", rule).unwrap();
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Base"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [30, 35], "radius": 5})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sheet.flange", json!({"sketch": "Base", "body_name": "Plate"})).unwrap();
+    h.app.run("sheet.flange", json!({"edges": [[50, 0, 2]], "height": 20})).unwrap();
+    h.app.run("drawing.create", json!({"first_sheet_paper": {"size": {"standard": "a3"}, "orientation": "landscape", "dpi": 300}})).unwrap();
+    h.app.run("drawing.view.flat", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [200, 150]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    h
+}
+
+/// On a flat pattern view the tool picks the flat's own lines (#19754): the flange's free edge and
+/// its bend line give the distance between them, square across; the cut-out gives its Ø10.
+#[test]
+fn dimension_tool_dimensions_a_flat_pattern() {
+    let mut h = flat_plate_dimensioning();
+    let ids = |h: &Harness| -> Vec<u64> { h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect() };
+    let before = ids(&h);
+    click_paper(&mut h, 200.0, 111.43);
+    click_paper(&mut h, 220.0, 130.0);
+    use crate::drawing_workspace::{dimension::picked_shapes, edge_pick::Shape};
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Straight(_), Shape::Straight(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 270.0, 120.0);
+    let read = added_dimension(&mut h, &before);
+    let kind = &read["record"]["kind"]["flat_distance"];
+    assert!(kind["a"]["edge"].is_object() && kind["b"]["bend"].is_object(), "{read}");
+    assert!((number(&read["value"]) - 18.570796327).abs() < 1e-6, "{read}");
+    let before = ids(&h);
+    click_paper(&mut h, 185.0, 163.57);
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Round(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 200.0, 180.0);
+    let read = added_dimension(&mut h, &before);
+    assert_eq!(read["text"], "Ø10.00", "{read}");
+}
+
 /// One round edge dimensions its size: the hole's rim, a whole circle, reads Ø12, its text where
 /// the click placed it.
 #[test]
@@ -7980,6 +8030,104 @@ fn balloon_tip_respects_drawn_flag_and_group_drag() {
         None,
         "Reset Arrow Tip clears manual tip from balloon circle right-click"
     );
+}
+
+/// Ideal width is the paper width at 100 % true size, at least one pixel. Above 100 % it stays
+/// there; below 100 % it thins with the zoom, down to one pixel. Real width follows the zoom.
+/// 1 mm stays twice 0.5 mm once both are above the pixel floor.
+#[test]
+fn ideal_line_width_stays_at_true_size_across_zoom() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_ideal_pen(None);
+        }
+    }
+    let _reset = Reset;
+    let hair = 1.0_f32;
+    let true_mm = true_size(1.0, 1.0);
+    set_ideal_pen(Some(true_mm));
+    for zoom in [1.0_f64, 32.0] {
+        let scale = true_mm * zoom;
+        let thin = stroke_width_points(0.25, scale, hair);
+        let wide = stroke_width_points(0.5, scale, hair);
+        let thicker = stroke_width_points(1.0, scale, hair);
+        assert!((f64::from(thin) - 1.0).abs() < 1e-4, "0.25 mm is one pixel at zoom {zoom}: {thin}");
+        assert!((f64::from(wide) - 0.5 * true_mm).abs() < 1e-3, "0.5 mm at zoom {zoom}: {wide}");
+        assert!((thicker - wide * 2.0).abs() < 1e-3, "1 mm is twice 0.5 mm at zoom {zoom}: {thicker} vs {wide}");
+    }
+    // At 75 % the drawing is smaller, so the ideal pen thins with it instead of staying at 100 %.
+    let at_75 = stroke_width_points(0.5, true_mm * 0.75, hair);
+    assert!((f64::from(at_75) - 0.5 * true_mm * 0.75).abs() < 1e-3, "0.5 mm at 75 %: {at_75}");
+    // At 5 % every line is down to the one-pixel floor.
+    for width_mm in [0.25_f64, 0.5, 1.0] {
+        let thin = stroke_width_points(width_mm, true_mm * 0.05, hair);
+        assert!((f64::from(thin) - 1.0).abs() < 1e-4, "{width_mm} mm at 5 %: {thin}");
+    }
+    set_ideal_pen(Some(true_mm * 2.0));
+    let doubled = stroke_width_points(0.5, true_mm * 32.0, hair);
+    assert!((f64::from(doubled) - true_mm).abs() < 1e-3, "200 % of paper width stays put while zoomed: {doubled}");
+    set_ideal_pen(None);
+    for zoom in [0.05_f64, 1.0, 32.0] {
+        let scale = true_mm * zoom;
+        let wide = stroke_width_points(0.5, scale, hair);
+        let expected = ((0.5 * scale) as f32).max(hair);
+        assert!((wide - expected).abs() < 1e-3, "paper width follows zoom {zoom}: {wide} vs {expected}");
+    }
+}
+/// The ideal pen also reaches patterned strokes: a centre line's width follows the sheet's mode
+/// while its dash lengths stay in paper millimetres.
+#[test]
+fn ideal_width_scales_dashed_centre_lines() {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            set_ideal_pen(None);
+        }
+    }
+    let _reset = Reset;
+    fn caps(shape: &egui::Shape, out: &mut Vec<f32>) {
+        match shape {
+            egui::Shape::Circle(circle) => out.push(circle.radius * 2.0),
+            egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| caps(shape, out)),
+            _ => {}
+        }
+    }
+    let true_mm = true_size(1.0, 1.0);
+    let scene = Scene::new(
+        Vec2::new(100.0, 100.0),
+        vec![Group {
+            object: 1,
+            kind: ObjectKind::CentreLine,
+            items: vec![Item::Stroke {
+                path: vec![Seg2::Line { a: Vec2::new(10.0, 50.0), b: Vec2::new(90.0, 50.0) }],
+                closed: false,
+                width_mm: 0.5,
+                pattern: Some(Dashes { lengths_mm: vec![3.0, 0.75], phase_mm: 0.0 }),
+            }],
+        }],
+    );
+    let marks = Marks::of(&scene, 1, 0.0001);
+    let visible = Aabb2 { min: Vec2::ZERO, max: scene.size_mm };
+    let width_at = |scale: f64| {
+        let at = OnScreen { centre: pos2(20.0, 900.0), target: Vec2::ZERO, scale };
+        let mut widths = Vec::new();
+        for shape in marks.ink_shapes(&at, visible, [Color32::BLACK; 5], 1.0, None, false) {
+            caps(&shape, &mut widths);
+        }
+        widths.into_iter().fold(0.0_f32, f32::max)
+    };
+    set_ideal_pen(Some(true_mm));
+    let expected = (0.5 * true_mm) as f32;
+    for scale in [true_mm, true_mm * 32.0] {
+        let width = width_at(scale);
+        assert!((width - expected).abs() < 1e-3, "0.5 mm at scale {scale}: {width}");
+    }
+    let at_75 = width_at(true_mm * 0.75);
+    assert!((at_75 - expected * 0.75).abs() < 1e-3, "0.5 mm at 75 %: {at_75}");
+    set_ideal_pen(None);
+    let real = width_at(true_mm);
+    assert!((real - expected).abs() < 1e-3, "real width at 100 %: {real}");
 }
 
 /// The ordinary [3,0.75] hidden pattern has a 4.5 px period at 1.2 physical px/mm.

@@ -39,6 +39,7 @@ fn schemas_and_the_key_check_agree() {
             "sketch",
             "snap_inset",
             "stagger",
+            "target_features",
             "targets",
             "through_all",
             "web",

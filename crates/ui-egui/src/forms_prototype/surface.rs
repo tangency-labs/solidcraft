@@ -213,12 +213,22 @@ pub(super) fn overlay(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
     for &(i, _, p) in &app.forms_prototype.projected {
         let selected = app.forms_prototype.selected.contains(&i);
         let hover = app.forms_prototype.hover == Some(Element::Vertex(i));
+        // Frozen points always show, in the colour of locked sketch geometry.
+        let frozen = form.frozen.contains(&i);
         if !(form.pipe.is_some() && tool_panel::active(app))
-            && (selected || hover || app.forms_prototype.points || app.forms_prototype.pick == Pick::Vertex)
+            && (selected || hover || frozen || app.forms_prototype.points || app.forms_prototype.pick == Pick::Vertex)
         {
-            let color = if selected { tokens.sel_vertex } else { tokens.body_edge };
-            ui.painter().circle_filled(p, if selected || hover { 5.0 } else { 3.5 }, color);
-            ui.painter().circle_stroke(p, if selected || hover { 5.0 } else { 3.5 }, Stroke::new(1.0, tokens.viewport_top));
+            let color = if selected {
+                tokens.sel_vertex
+            } else if frozen {
+                tokens.sketch_locked
+            } else {
+                tokens.body_edge
+            };
+            let radius = if selected || hover { 5.0 } else { 3.5 };
+            let ring = if frozen && selected { Stroke::new(2.0, tokens.sketch_locked) } else { Stroke::new(1.0, tokens.viewport_top) };
+            ui.painter().circle_filled(p, radius, color);
+            ui.painter().circle_stroke(p, radius, ring);
         }
     }
 }

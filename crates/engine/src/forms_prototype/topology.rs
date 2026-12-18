@@ -12,7 +12,8 @@ impl Form {
             return Err(error("whole edge-loop insertion requires a base cage"));
         }
         let (cage, seams) = self.cage.insert_edge_ring(edge, fraction).map_err(error)?;
-        self.replace_cage(cage)?;
+        // An edge ring only adds points, so the others keep their numbers.
+        self.replace_cage(cage, None)?;
         Ok(seams)
     }
     pub(crate) fn restore_logical_holes(&mut self, edges: &[[usize; 2]], vertices: &[usize], single: bool, tolerance: f64) -> Result<()> {
@@ -38,6 +39,8 @@ impl Form {
         let mut definition = self.definition();
         definition.cage = hierarchy.evaluate().map_err(error)?;
         definition.hierarchy = Some(hierarchy);
+        // Refuse an edit of frozen points before the CAD check names them less precisely.
+        self.check_frozen(&definition.cage, definition.hierarchy.as_ref(), None)?;
         // Qualify the exact CAD result before authoring one Undo checkpoint.
         crate::doc::forms::convert(&definition, tolerance)?;
         let hierarchy = definition.hierarchy.take().ok_or_else(|| error("missing fitted hierarchy"))?;
@@ -91,7 +94,8 @@ impl Form {
         }
         let a = *seeds.first().ok_or_else(|| error("missing first boundary"))?;
         let b = *seeds.get(1).ok_or_else(|| error("missing second boundary"))?;
-        self.adopt_base(cage.bridge_transition([a, b], local).map_err(error)?)
+        // The bridge only adds faces between kept points, so the materialized numbers stay.
+        self.adopt_base(cage.bridge_transition([a, b], local).map_err(error)?, Some(&remap))
     }
 }
 
@@ -327,11 +331,7 @@ impl Form {
             symmetry.validate_reflection(&candidate.cage).map_err(error)?;
             candidate.validate_logical_symmetry(symmetry)?;
         }
-        self.checkpoint();
-        candidate.undo = std::mem::take(&mut self.undo);
-        candidate.redo.clear();
-        *self = candidate;
-        Ok(())
+        self.adopt_candidate(candidate, true)
     }
     /// Preserve the complete subdivision continuation, independently of the
     /// new seam targets and the GUI fit tolerance. Match also retains the

@@ -253,20 +253,22 @@ Plan: work the numbers out first (the parameters and the checks above, the world
 pick). Then build the part in one `run_script` program: TypeScript in which each command is a function, with your own \
 loops and maths and an `{expect}` on the steps that matter. It stops at the first wrong step, names its line and puts the \
 design back, so fix that line and send the program again (`skill_reference` file `code-mode.md` has examples). For a few fixed \
-steps a `batch` call is enough (all-or-nothing; the reply names the failing step; `save`, `measure` and `set_parameter` can be \
-steps). Use `verbose: false`. Name every feature. `list_commands {\"filter\": word}` \
-gives ids and one-line parameter docs (never unfiltered: it also takes prefix, panel, compact: true and limit); `describe_command` gives one command's docs and schemas.\n\n\
-Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
-`solid.hole`, `solid.fillet`, `solid.shell`, patterns and mirror), no sketch. Sketch when the profile is not a box or a circle. \
+steps a `batch` call is enough (all-or-nothing; each step is {command, params}; the reply names the failing step; `save`, `measure` and `set_parameter` can be \
+steps, never `screenshot` or `body_topology`). Use `verbose: false`. Name every feature. `list_commands {\"filter\": word}` \
+gives ids and one-line parameter docs (never unfiltered: it also takes prefix, panel, compact: true and limit); `describe_command {\"id\": \"solid.fillet\"}` gives one command's docs and compact signature (schemas: true returns raw schemas; argument is id, not command).\n\n\
+Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box` {length, width, height} placed by corner: [x,y,z] (minimum corner, default origin) or center: [x,y,z] (3D centroid in mm, never booleans); `solid.cylinder` uses bottom center base [x,y,z], not center/position, plus operation; `solid.combine` for booleans; \
+`solid.hole`, `solid.fillet`, `solid.shell`, patterns and mirror), no sketch. Sketch when the profile is not a box or a circle \
+(`sketch.line {\"points\": [[0,0],[30,0],[0,20]], \"closed\": true}`; `sketch.constraint.fix` takes entity/entities, horizontal/vertical take line). \
+Appearance uses top-level fields via `execute` or `batch`: `appearance.assign {\"bodies\": [\"Body1\"], \"color\": \"#2f353d\", \"opacity\": 1, \"pbr\": {\"metallic\": 0.8, \"roughness\": 0.35, \"dielectric_ior\": 1.5}}` (body is only for faces; appearance is a preset string, never an object). \
 Fillet outside edges before shelling, build inside features after the shell, then the holes and cuts through walls. Give a blind \
 hole or a hole through one wall of a hollow part its depth.\n\n\
 Parametric: a size or position that must follow a parameter is an expression in a feature field (`\"L/2 - 10\"`), a sketch \
 dimension to `\"origin\"` or an edge, or a pattern spacing; a plain number never follows a parameter. Every sketch must end at \
 dof 0 (`sketch.solve` reports it). A pick (`edges: [[x,y,z]]`, `faces: [[x,y,z]]`) is a number that snaps to the nearest edge \
-or face and follows it when parameters change.\n\n\
+or face and follows it when parameters change — for edges, give an edge midpoint (from `body_topology`), never a corner vertex where 3 edges meet.\n\n\
 Verify: `ok: true` alone proves nothing: a cut whose delta shows no body changed has missed, a join that adds a separate body \
 did not touch. Sizes and positions of holes and bosses come from `body_topology` (cylinder origin, axis and radius) or \
-`inspect.holes`, walls from `inspect.thickness`, overlaps from `inspect.interference`, extents from `measure {}` (bbox). \
+`inspect.holes`, walls from `inspect.thickness`, overlaps from `inspect.interference`, extents from `measure {}` (bbox; omit args for all bodies or pass body for one, no bodies arg). \
 `screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
 whenever the user asks to see the part. To check \
 that the design follows its parameters, `check_parameters {\"set\": {name: value}}` tries the values and puts the design \
@@ -280,7 +282,7 @@ the bodies a step added or moved against the rest (a call made with `delta: true
 others against each other, so it does not replace the full check. A result with a non-empty `unchecked: [...]`, \
 `budget_exceeded: true` or `truncated: true` is incomplete: `count: 0` does not clear those bodies, so check them \
 another way or say which were not checked.\n\n\
-Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
+Fix, don't rebuild: `set_parameter` is for user parameters only (a feature's field is not a parameter: use `timeline.edit`). To change a feature's field in place, call `execute` with command `timeline.inspect` (params {feature}) to see its stored keys, then `execute` with command `timeline.edit` (params {feature, set: {...}}; Cylinder stores radius, Extrude stores extent.distance, Box stores corner/centred), or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
 Python: where you can run Python, the solidcraft package from PyPI (`pip install solidcraft`, then `import solidcraft as sc`) \
 drives these same commands and tools as typed methods; a script with loops or computed positions costs fewer tokens than \
@@ -310,20 +312,22 @@ Plan: work the numbers out first (the parameters and the checks above, the world
 pick). Then build the part in one `run_script` program: TypeScript in which each command is a function, with your own \
 loops and maths and an `{expect}` on the steps that matter. It stops at the first wrong step, names its line and puts the \
 design back, so fix that line and send the program again (`skill_reference` file `code-mode.md` has examples). For a few fixed \
-steps a `batch` call is enough (all-or-nothing; the reply names the failing step; `save`, `measure` and `set_parameter` can be \
-steps). Use `verbose: false`. Name every feature. `find_commands {\"query\": words}` \
-gives the matching command ids with their parameters; `call_command {\"id\", \"params\"}` runs one, checked against its schema first.\n\n\
-Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box`, `solid.cylinder`, \
-`solid.hole`, `solid.fillet`, `solid.shell`, patterns and mirror), no sketch. Sketch when the profile is not a box or a circle. \
+steps a `batch` call is enough (all-or-nothing; each step is {command, params}; the reply names the failing step; `save`, `measure` and `set_parameter` can be \
+steps, never `screenshot` or `body_topology`). Use `verbose: false`. Name every feature. `find_commands {\"query\": words}` \
+gives the matching command ids with their parameters; `call_command {\"id\", \"params\"}` runs one (argument is id, not command), checked against its schema first.\n\n\
+Routes: a plate, block, boss, standoff or hole is cheapest as a primitive with expression fields (`solid.box` {length, width, height} placed by corner: [x,y,z] (minimum corner, default origin) or center: [x,y,z] (3D centroid in mm, never booleans); `solid.cylinder` uses bottom center base [x,y,z], not center/position, plus operation; `solid.combine` for booleans; \
+`solid.hole`, `solid.fillet`, `solid.shell`, patterns and mirror), no sketch. Sketch when the profile is not a box or a circle \
+(`sketch.line {\"points\": [[0,0],[30,0],[0,20]], \"closed\": true}`; `sketch.constraint.fix` takes entity/entities, horizontal/vertical take line). \
+Appearance uses top-level fields via `call_command` or `batch`: `appearance.assign {\"bodies\": [\"Body1\"], \"color\": \"#2f353d\", \"opacity\": 1, \"pbr\": {\"metallic\": 0.8, \"roughness\": 0.35, \"dielectric_ior\": 1.5}}` (body is only for faces; appearance is a preset string, never an object). \
 Fillet outside edges before shelling, build inside features after the shell, then the holes and cuts through walls. Give a blind \
 hole or a hole through one wall of a hollow part its depth.\n\n\
 Parametric: a size or position that must follow a parameter is an expression in a feature field (`\"L/2 - 10\"`), a sketch \
 dimension to `\"origin\"` or an edge, or a pattern spacing; a plain number never follows a parameter. Every sketch must end at \
 dof 0 (`sketch.solve` reports it). A pick (`edges: [[x,y,z]]`, `faces: [[x,y,z]]`) is a number that snaps to the nearest edge \
-or face and follows it when parameters change.\n\n\
+or face and follows it when parameters change — for edges, give an edge midpoint (from `body_topology`), never a corner vertex where 3 edges meet.\n\n\
 Verify: `ok: true` alone proves nothing: a cut whose delta shows no body changed has missed, a join that adds a separate body \
 did not touch. Sizes and positions of holes and bosses come from `body_topology` (cylinder origin, axis and radius) or \
-`inspect.holes`, walls from `inspect.thickness`, overlaps from `inspect.interference`, extents from `measure {}` (bbox). \
+`inspect.holes`, walls from `inspect.thickness`, overlaps from `inspect.interference`, extents from `measure {}` (bbox; omit args for all bodies or pass body for one, no bodies arg). \
 `screenshot {}` returns a picture of the design as an image, with no window too: look at the shape with it, and use it \
 whenever the user asks to see the part. To check that the design follows its parameters, change them in one `batch` with \
 `coalesce_parameters: true` (one rebuild), `measure`, then set them back the same way before saving.\n\n\
@@ -335,7 +339,7 @@ the bodies a step added or moved against the rest (a call made with `delta: true
 others against each other, so it does not replace the full check. A result with a non-empty `unchecked: [...]`, \
 `budget_exceeded: true` or `truncated: true` is incomplete: `count: 0` does not clear those bodies, so check them \
 another way or say which were not checked.\n\n\
-Fix, don't rebuild: a wrong number in a feature is changed with `timeline.edit` or `parameters.change` on its input \
+Fix, don't rebuild: `set_parameter` is for user parameters only (a feature's field is not a parameter: use `timeline.edit`). To change a feature's field in place, call `call_command` with id `timeline.inspect` (params {feature}) to see its stored keys, then `call_command` with id `timeline.edit` (params {feature, set: {...}}; Cylinder stores radius, Extrude stores extent.distance, Box stores corner/centred), or `parameters.change` on its input \
 (`parameters.list {\"filter\":\"feature\"}` names them); `edit.checkpoint` and `edit.restore_checkpoint` go back exactly.\n\n\
 Python: where you can run Python, the solidcraft package from PyPI (`pip install solidcraft`, then `import solidcraft as sc`) \
 drives these same commands and tools as typed methods; a script with loops or computed positions costs fewer tokens than \

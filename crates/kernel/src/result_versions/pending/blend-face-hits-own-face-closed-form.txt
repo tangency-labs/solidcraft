@@ -1,0 +1,1 @@
+blend: a ray's hit on a face (face_hits, which a foot blend's weld toe reads) is placed by that face's own classifier, and a plane's or cylinder's side crossing is taken in closed form: a hit near another face's boundary may be placed differently within the tolerance, so a weld's FaceBeyondToe refusal can change (#33744)

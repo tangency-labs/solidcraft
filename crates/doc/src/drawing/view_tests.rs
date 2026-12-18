@@ -629,6 +629,7 @@ fn the_views_rules_are_kept_on_reading() {
         documents: None,
         excluded: Excluded::default(),
         line_group: None,
+        terminator: None,
         scale: None,
     }));
     let other_id = ids::encode(other);

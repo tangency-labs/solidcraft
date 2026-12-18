@@ -33,15 +33,11 @@ pub struct Recovery {
     pub inputs: Inputs,
     /// Devices lost this session.
     pub losses: u32,
-    /// The session draws on the software renderer now (chosen at the start, or after losses).
-    pub on_software: bool,
     /// The lost device's watch, kept until its replacement is up: with no replacement, the app
     /// closes and starts again through it as before.
     pub lost: Option<crate::LostWatch>,
     /// The new device's 3D view setup, still to run (`view_step`).
     pub setup: Option<crate::GpuSetup>,
-    /// The last loss switched the session to the software renderer.
-    pub switched: bool,
 }
 
 impl Recovery {
@@ -50,20 +46,28 @@ impl Recovery {
         self.reset.is_some()
     }
 
-    /// The device was lost: ask for a new one, on the software renderer after `SOFTWARE_AFTER`
-    /// losses. Returns whether the new one is the software renderer's.
+    // A fallback on an earlier loss does not change the launch configuration.
+    // Ask explicitly on every loss from the third on, unless the launch already chose software.
+    fn software_after_losses(&self) -> bool {
+        after_loss(self.losses, self.inputs.cpu_renderer) == AfterLoss::Software
+    }
+
+    /// Ask for a replacement. Returns whether the request calls for software rendering.
     pub fn lost(&mut self) -> bool {
         self.losses = self.losses.saturating_add(1);
-        let software = after_loss(self.losses, self.on_software) == AfterLoss::Software;
-        if software {
-            self.on_software = true;
-        }
-        self.switched = software;
+        let software = self.software_after_losses();
         if let Some(reset) = &self.reset {
             let fallback = self.software.map(|make| make());
             reset.request(if software { fallback.clone() } else { None }, fallback);
         }
-        software
+        software || self.inputs.cpu_renderer
+    }
+
+    /// The adapter the runner obtained can differ from the one requested (#32896).
+    pub fn replaced(&self, graphics: &mut solidcraft_ui_egui::GraphicsRecovery, adapter: eframe::wgpu::DeviceType) -> String {
+        graphics.replaced = self.losses;
+        graphics.software = adapter == eframe::wgpu::DeviceType::Cpu;
+        self.message(graphics.software)
     }
 
     /// What the user is told once a new device draws.
@@ -71,7 +75,11 @@ impl Recovery {
         let mut text = solidcraft_ui_egui::tr!("graphics.device_replaced").to_string();
         if software {
             text.push(' ');
-            text.push_str(solidcraft_ui_egui::tr!("graphics.device_replaced_software"));
+            text.push_str(if self.software_after_losses() {
+                solidcraft_ui_egui::tr!("graphics.device_replaced_software")
+            } else {
+                solidcraft_ui_egui::tr!("graphics.device_replaced_fallback")
+            });
         }
         text
     }
@@ -100,8 +108,49 @@ mod tests {
         assert!(recovery.lost(), "the third loss");
         assert!(reset.take().is_some_and(|r| r.config.is_some()));
         assert!(recovery.message(true).len() > recovery.message(false).len());
-        assert!(!recovery.lost(), "already on software: made again there");
+        assert!(recovery.lost(), "keep asking for software after repeated losses");
+        assert!(reset.take().is_some_and(|r| r.config.is_some()));
+    }
+
+    #[test]
+    fn a_software_fallback_is_reported_and_the_next_loss_can_return_to_hardware() {
+        use eframe::wgpu::DeviceType;
+        let reset = DeviceReset::default();
+        let mut recovery =
+            Recovery { reset: Some(reset.clone()), software: Some(eframe::egui_wgpu::WgpuConfiguration::default), ..Default::default() };
+        let mut graphics = solidcraft_ui_egui::GraphicsRecovery::default();
+        assert!(!recovery.lost());
         assert!(reset.take().is_some_and(|r| r.config.is_none()));
+        let message = recovery.replaced(&mut graphics, DeviceType::Cpu);
+        assert!(graphics.software);
+        assert!(message.ends_with(solidcraft_ui_egui::tr!("graphics.device_replaced_fallback")));
+        assert!(!recovery.lost());
+        assert!(reset.take().is_some_and(|r| r.config.is_none()));
+        let message = recovery.replaced(&mut graphics, DeviceType::IntegratedGpu);
+        assert!(!graphics.software);
+        assert_eq!(message, solidcraft_ui_egui::tr!("graphics.device_replaced"));
+        assert!(recovery.lost());
+        assert!(reset.take().is_some_and(|r| r.config.is_some()));
+        let message = recovery.replaced(&mut graphics, DeviceType::Cpu);
+        assert!(graphics.software);
+        assert_eq!(graphics.replaced, SOFTWARE_AFTER);
+        assert!(message.ends_with(solidcraft_ui_egui::tr!("graphics.device_replaced_software")));
+    }
+
+    #[test]
+    fn a_software_launch_keeps_its_own_configuration() {
+        let reset = DeviceReset::default();
+        let mut recovery = Recovery { reset: Some(reset.clone()), inputs: Inputs { cpu_renderer: true, ..Default::default() }, ..Default::default() };
+        for _ in 0..=SOFTWARE_AFTER {
+            assert!(recovery.lost());
+            assert!(reset.take().is_some_and(|r| r.config.is_none()));
+        }
+        assert!(recovery.message(true).ends_with(solidcraft_ui_egui::tr!("graphics.device_replaced_fallback")));
+        // pick_cpu_adapter may only find hardware compatible with the window.
+        let mut graphics = solidcraft_ui_egui::GraphicsRecovery::default();
+        let message = recovery.replaced(&mut graphics, eframe::wgpu::DeviceType::IntegratedGpu);
+        assert!(!graphics.software);
+        assert_eq!(message, solidcraft_ui_egui::tr!("graphics.device_replaced"));
     }
 
     #[test]

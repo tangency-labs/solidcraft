@@ -23,6 +23,7 @@ pub(crate) fn canvas_caps(app: &SolveApp) -> NavCaps {
 }
 
 pub(crate) const SHEET_ZOOM: &str = "sheet_zoom";
+pub(crate) const LINE_WIDTH: &str = "line_width";
 pub(crate) const SELECTION_MODE: &str = "selection_mode";
 pub(crate) const ISOLATE: &str = "isolate";
 
@@ -59,15 +60,22 @@ pub(crate) fn shows(slot: &Slot, caps: NavCaps, own_pick: bool) -> bool {
 
 pub(crate) fn live_preferences(app: &SolveApp) -> std::borrow::Cow<'_, NavigationBar> {
     let prefs = &app.preferences.navigation_bar;
-    if !crate::drawing_workspace::active(app)
-        || crate::drawing_sheet_page::active_sheet(app).is_none()
-        || prefs.slots.iter().any(|id| id == SHEET_ZOOM)
-    {
+    if !crate::drawing_workspace::active(app) || crate::drawing_sheet_page::active_sheet(app).is_none() {
+        return std::borrow::Cow::Borrowed(prefs);
+    }
+    let has = |id| prefs.slots.iter().any(|slot| slot == id);
+    if has(SHEET_ZOOM) && has(LINE_WIDTH) {
         return std::borrow::Cow::Borrowed(prefs);
     }
     let mut prefs = prefs.clone();
-    let position = prefs.slots.iter().position(|id| id == "fit").unwrap_or(prefs.slots.len());
-    prefs.slots.insert(position.min(navigation_bar::MAX_SLOTS - 1), SHEET_ZOOM.into());
+    if !has(SHEET_ZOOM) {
+        let position = prefs.slots.iter().position(|id| id == "fit").unwrap_or(prefs.slots.len());
+        prefs.slots.insert(position.min(navigation_bar::MAX_SLOTS - 1), SHEET_ZOOM.into());
+    }
+    if !has(LINE_WIDTH) {
+        let position = prefs.slots.iter().position(|id| id == "home").map(|index| index + 1).unwrap_or(prefs.slots.len());
+        prefs.slots.insert(position.min(navigation_bar::MAX_SLOTS - 1), LINE_WIDTH.into());
+    }
     std::borrow::Cow::Owned(prefs)
 }
 
@@ -107,7 +115,13 @@ fn action(label: &str, icon: &str, target: ActionRef) -> Action {
 }
 
 pub(crate) fn slot_icon(app: &SolveApp, slot: &Slot) -> &'static str {
-    if slot.id == ISOLATE && isolating(app) { "unisolate" } else { slot.current_icon(crate::navigation_slots::value(&app.ui, slot)) }
+    if slot.id == ISOLATE && isolating(app) {
+        "unisolate"
+    } else if slot.id == LINE_WIDTH {
+        if drawing_sheet_page::line_width_is_ideal(app) { "line_width_ideal" } else { "line_width_paper" }
+    } else {
+        slot.current_icon(crate::navigation_slots::value(&app.ui, slot))
+    }
 }
 
 fn slot_action(app: &SolveApp, state: &ViewState, slot: &Slot) -> Option<Action> {
@@ -115,6 +129,7 @@ fn slot_action(app: &SolveApp, state: &ViewState, slot: &Slot) -> Option<Action>
     let target = match slot.id {
         "look_at" => navigation(NavigationAction::LookAtSelection),
         "projection" => navigation(NavigationAction::SetProjection { perspective: !state.perspective }),
+        LINE_WIDTH => navigation(NavigationAction::ToggleLineWidth),
         ISOLATE => command(if pressed { "browser.unisolate" } else { "browser.isolate" }, json!({})),
         _ => {
             let id = slot.command?;
@@ -131,6 +146,8 @@ fn slot_action(app: &SolveApp, state: &ViewState, slot: &Slot) -> Option<Action>
     a.help = Some(message(match slot.id {
         ISOLATE if pressed => "navbar.unisolate",
         "projection" if state.projection_locked => "nav.perspective.sketch",
+        LINE_WIDTH if pressed => "navbar.line_width.to_paper",
+        LINE_WIDTH => "navbar.line_width.to_ideal",
         "zoom" if a.shortcut.is_some() => "navbar.zoom_hold_tip",
         _ => slot.label,
     }));
@@ -155,6 +172,7 @@ struct ViewState {
     caps: NavCaps,
     own_pick: bool,
     sheet_percent: Option<f32>,
+    line_width_ideal: bool,
     nav: Option<NavMode>,
     spin: bool,
     pick_mode: solidcraft_engine::PickMode,
@@ -186,6 +204,7 @@ impl ViewState {
     fn selected(&self, id: &str) -> bool {
         match id {
             "orbit" => self.nav == Some(NavMode::Orbit),
+            LINE_WIDTH => self.line_width_ideal,
             "pan" => self.nav == Some(NavMode::Pan),
             "zoom" => self.nav == Some(NavMode::Zoom),
             "spin" => self.spin,
@@ -206,6 +225,7 @@ impl ViewState {
             caps: canvas_caps(app),
             own_pick: own_pick(app),
             sheet_percent: has_sheet.then(|| drawing_sheet_page::navigation_percent(app)),
+            line_width_ideal: drawing_sheet_page::line_width_is_ideal(app),
             nav: app.viewport.nav,
             spin: app.viewport.spin,
             pick_mode: app.ui.pick_mode,
@@ -269,7 +289,10 @@ impl ViewNavigation {
         let mut separators = 0;
         for key in live_preferences(app).slots.iter().take(navigation_bar::MAX_SLOTS) {
             let Some(slot) = navigation_bar::find(key) else { continue };
-            if !shows(slot, state.caps, state.own_pick) || (slot.id == SHEET_ZOOM && state.sheet_percent.is_none()) {
+            if !shows(slot, state.caps, state.own_pick)
+                || (slot.id == SHEET_ZOOM && state.sheet_percent.is_none())
+                || (slot.id == LINE_WIDTH && state.sheet_percent.is_none())
+            {
                 continue;
             }
             let id = if slot.id == "separator" {
@@ -328,6 +351,7 @@ fn run(app: &mut SolveApp, target: &ActionRef) {
         ActionRef::Ui(UiAction::ViewNavigation(action)) => match action {
             NavigationAction::LookAtSelection => crate::viewport::look_at_selection(app),
             NavigationAction::SetProjection { perspective } => set_projection(app, *perspective),
+            NavigationAction::ToggleLineWidth => drawing_sheet_page::toggle_line_width(app),
             NavigationAction::SheetFit => drawing_sheet_page::fit(app),
             NavigationAction::SheetActualSize => drawing_sheet_page::set_navigation_zoom(app, 1.0),
             NavigationAction::ResetBar => {
@@ -414,7 +438,11 @@ impl Module<SolveApp> for ViewNavigation {
                 _ => return Outcome::default(),
             },
             (NodeKind::Value(ValueNode { ty: ValueType::Number { .. }, .. }), Act::Set(ValueData::Number(percent))) if percent.is_finite() => {
-                drawing_sheet_page::set_navigation_zoom(app, percent / 100.0);
+                if target.id.as_str() == "navigation/display/line_width_scale" {
+                    drawing_sheet_page::set_line_width_scale(app, percent / 100.0);
+                } else {
+                    drawing_sheet_page::set_navigation_zoom(app, percent / 100.0);
+                }
             }
             (NodeKind::Menu { children, .. }, Act::Activate) => {
                 return Outcome {

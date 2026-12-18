@@ -1,0 +1,1 @@
+offset: Delete Face gives the edges of the cones and cylinders it stretches pcurves proved within the edges' tolerance, in place of a fit checked at samples, so those results carry different pcurves and a heal whose pcurve cannot be proved is refused (#32511)

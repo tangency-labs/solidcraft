@@ -311,9 +311,9 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         body: &dyn HeldBody,
         edge_at: solidcore_record::Vec3,
         start: solidcore_record::Vec3,
-        law: &solidcraft_kernel_api::RadiusLaw,
+        law: &solidcraft_kernel_api::op_values::RadiusSpline,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::fillet_variable_spline(Self::own(body)?, edge_at, start, &law.clone().into()))
+        Self::held(crate::fillet_variable_spline(Self::own(body)?, edge_at, start, law))
     }
 
     fn fillet_variable_chain(
@@ -321,9 +321,9 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         body: &dyn HeldBody,
         edges: &[solidcore_record::Vec3],
         start: solidcore_record::Vec3,
-        law: &solidcraft_kernel_api::RadiusLaw,
+        law: &solidcraft_kernel_api::op_values::RadiusSpline,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        Self::held(crate::fillet_variable_spline_chain(Self::own(body)?, edges, start, &law.clone().into()))
+        Self::held(crate::fillet_variable_spline_chain(Self::own(body)?, edges, start, law))
     }
 
     fn fillet_tapered(
@@ -331,11 +331,8 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         body: &dyn HeldBody,
         edges: &[solidcore_record::Vec3],
         radius: f64,
-    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<Option<solidcraft_kernel_api::EdgeTaper>>), BackendError>> {
-        let made = crate::fillet_tapered(Self::own(body)?, edges, radius).map(|(made, tapers)| {
-            let tapers = tapers.into_iter().map(|t| t.map(|t| solidcraft_kernel_api::EdgeTaper { start: t.start, law: (&t.spline).into() }));
-            (Self::hold_made(made), tapers.collect())
-        });
+    ) -> Option<Result<(Arc<dyn HeldBody>, Vec<Option<solidcraft_kernel_api::op_values::Taper>>), BackendError>> {
+        let made = crate::fillet_tapered(Self::own(body)?, edges, radius).map(|(made, tapers)| (Self::hold_made(made), tapers));
         Some(made.map_err(BackendError::from))
     }
 
@@ -429,8 +426,8 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         path: &[solidcraft_kernel_api::PathSpan],
         options: &solidcraft_kernel_api::SweepOptions,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        let made = crate::sweep_api::segs(path)
-            .and_then(|path| crate::held_kernel::bypassed(|| crate::sweep_sheet_with(plane, chains, &path, &crate::sweep_api::control(options))));
+        let made =
+            crate::sweep_api::segs(path).and_then(|path| crate::held_kernel::bypassed(|| crate::sweep_sheet_with(plane, chains, &path, options)));
         Self::held(made)
     }
 
@@ -581,7 +578,7 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         control_face: u64,
         options: &solidcraft_kernel_api::HeldMorph,
     ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
-        use solidcore_ops::morph::{MorphMapMode, MorphOptions, MorphProjection};
+        use solidcraft_kernel_api::op_values::{MorphMapMode, MorphOptions, MorphProjection};
         let options = MorphOptions {
             projection: options.along.map_or(MorphProjection::Normal, MorphProjection::Direction),
             map_mode: if options.translate { MorphMapMode::Translate } else { MorphMapMode::NormalToNormal },

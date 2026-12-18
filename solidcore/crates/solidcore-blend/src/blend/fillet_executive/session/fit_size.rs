@@ -1233,7 +1233,7 @@ fn sizing_of(solver: &SolverObject) -> Result<Option<Sizing>> {
         if on_edge {
             return Ok(None); // a radius law: no single size
         }
-    } else if solver_type == FilletSolverType::ConstDist && base.station_setback().is_none() {
+    } else if solver_type == FilletSolverType::ConstDist && base.station_setbacks().is_none() {
         kind = FitKind::Chord; // a ball of any radius, sized by its chord
         max = 20.0 * smos_max(off[0], off[1]);
     } else if solver_type == FilletSolverType::ConstRadius && off[0] > 0.0 && off[1] > 0.0 {
@@ -1308,6 +1308,57 @@ pub fn size_reaching(
     )
 }
 
+/// Whether edge `e` of face `face` lies between `face` and the face `other` or another face on
+/// `other`'s surface (the same sphere, plane, cylinder or cone, within `tolerance`): a place
+/// where `face` meets that surface again.
+///
+/// # Errors
+/// Those of the topology lookups.
+fn meets_surface_of(
+    target: &Brep,
+    e: EdgeId,
+    face: FaceId,
+    other: FaceId,
+    tolerance: f64,
+) -> Result<bool> {
+    use crate::surface::implicit::{AnalyticSupport, Implicit};
+    let implicit = |f: FaceId| -> Result<Option<Implicit>> {
+        Ok(crate::topology::face::p2::surface(target, f)?
+            .and_then(AnalyticSupport::of)
+            .map(|a| a.implicit()))
+    };
+    let theirs = implicit(other)?;
+    for g in edge::faces(target, e, None)? {
+        if g == face {
+            continue;
+        }
+        if g == other {
+            return Ok(true);
+        }
+        let same = match (implicit(g)?, theirs) {
+            (
+                Some(Implicit::Sphere { centre, radius }),
+                Some(Implicit::Sphere {
+                    centre: c,
+                    radius: r,
+                }),
+            ) => (centre - c).length() <= tolerance && (radius - r).abs() <= tolerance,
+            (
+                Some(Implicit::Plane { origin, normal }),
+                Some(Implicit::Plane {
+                    origin: o,
+                    normal: n,
+                }),
+            ) => normal.cross(n).length() <= tolerance && (origin - o).dot(n).abs() <= tolerance,
+            _ => false,
+        };
+        if same {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// `SmFilletSolver::LargestSizeOnItsFaces(pOnly, ...)`: the largest size at which this
 /// blend's rails stay on the faces it rolls on (`only`: on that face only): the least size
 /// of a ball, or of the solver's two offsets, that touches one face at a point of that
@@ -1358,6 +1409,12 @@ pub fn largest_size_on_its_faces(
         return Ok(None);
     }
     let search = BallSearch::prepare_with_edge(k, &*target, solver)?;
+    // the blend's own two faces: an edge where a face meets the other face's surface again (a
+    // bored ball's far rim, where its ball and its bore meet again, or a ball-capped rod's far
+    // rim on the other cap of the same ball) holds a ball of size 0 through each of its points,
+    // touching both surfaces at that point at once, which bounds nothing the rails reach
+    let pair = [eu::face(target, eu0)?, eu::face(target, eu1)?];
+    let tolerance = target.tolerance();
     for (rail, edgeuse) in [eu0, eu1].into_iter().enumerate() {
         // A rail rolled onto a sharp edge stays on that edge rather than sweeping a face.
         if rolled_edges.get(rail).copied().flatten().is_some() {
@@ -1390,6 +1447,12 @@ pub fn largest_size_on_its_faces(
         for e in crate::topology::face::p4::edges(target, face, None, false, None)? {
             if e == blended || over.contains(&e) {
                 continue;
+            }
+            let other = pair.get(1 - rail).copied().flatten();
+            if let Some(other) = other {
+                if meets_surface_of(target, e, face, other, tolerance)? {
+                    continue;
+                }
             }
             let Some(curve) = edge::evaluation_curve(target, e)? else {
                 continue;

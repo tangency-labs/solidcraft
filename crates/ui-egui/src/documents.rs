@@ -60,6 +60,9 @@ pub struct DocSlot {
     work: DocWork,
     /// What it has computing off the window thread or waiting its turn.
     pub(crate) jobs: crate::deferred::DocJobs,
+    /// Built on the kernel the program used before it switched (Preferences' Kernel): built from
+    /// nothing, off the window thread, when it is next shown ([`crate::prefs::rebuild_open_designs`]).
+    pub(crate) kernel_rebuild_owed: bool,
     /// Which tab it is ([`next_tab`]): the same for as long as the tab is open.
     pub(crate) tab: u64,
     /// The views of the design (its sub-tabs), kept while another design is shown.
@@ -256,6 +259,7 @@ impl DocSlot {
             edit_in_place: None,
             work: DocWork::default(),
             jobs: Default::default(),
+            kernel_rebuild_owed: false,
             tab: next_tab(),
             views: ViewSet::new(),
             inspect: ViewInspect::new(),
@@ -678,8 +682,19 @@ pub(crate) fn forget_closed(app: &mut SolveApp) {
     crate::model_weld_symbols::forget_ties();
 }
 
-/// Put `slot` into the app and return what was there.
-fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
+/// Shows design `slot`, giving back the one shown until now. One built on the kernel the program
+/// used before it switched is built again on this one, off the window thread
+/// ([`DocSlot::kernel_rebuild_owed`]).
+fn swap_in(app: &mut SolveApp, slot: DocSlot, presenting: bool) -> DocSlot {
+    let owed = slot.kernel_rebuild_owed;
+    let out = swap_in_shown(app, slot, presenting);
+    if owed {
+        crate::prefs::rebuild_open_designs_shown(app);
+    }
+    out
+}
+
+fn swap_in_shown(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
     keep_look(app);
     if !presenting {
         crate::select_other::close(app);
@@ -822,6 +837,7 @@ fn swap_in(app: &mut SolveApp, mut slot: DocSlot, presenting: bool) -> DocSlot {
         edit_in_place: std::mem::replace(&mut app.edit_in_place.active, slot.edit_in_place),
         work,
         jobs: app.swap_jobs(slot.jobs),
+        kernel_rebuild_owed: false,
         tab: std::mem::replace(&mut app.docs.active_tab, slot.tab),
         views: std::mem::replace(&mut app.docs.views, slot.views),
         inspect: std::mem::replace(&mut app.docs.inspect, slot.inspect),
@@ -1713,6 +1729,12 @@ fn restore_views_from(app: &mut SolveApp, path: &str, saved: Option<Value>) -> O
             look.swap(app);
         }
         apply_recalled_view(app, &active);
+        // The restored view is the one shown, so it is the focused one too, as when a view is
+        // opened by hand ([`change_views`]): a sheet takes clicks only while it is focused.
+        if let Err(error) = crate::sketch_view::sync(app) {
+            app.set_status(error, true);
+        }
+        crate::drawing_sheet_page::retire_closed(app);
         return Some(active.kind);
     } else if let Some(slot) = app.docs.slots.iter_mut().flatten().find(|slot| slot.session.path.as_deref().is_some_and(|p| same_path(p, path))) {
         if matches!(set.active().kind, ViewKind::Model | ViewKind::Render)
@@ -8399,6 +8421,43 @@ mod tests {
         assert!(h.app.session.doc.features.iter().all(|feature| feature.name != "Sketch1"));
         assert_eq!(h.app.docs.views.len(), 1);
         assert_eq!(h.app.docs.views.active().id, model);
+    }
+
+    /// A design that reopens on its drawing's sheet takes clicks on that sheet straight away: the
+    /// restored sheet is the focused view, as when it is opened by hand, not the Model view shown
+    /// before the open. A stale focus left the Dimension tool, text and views ignoring every click
+    /// until a command ran.
+    #[test]
+    fn a_design_reopened_on_its_sheet_has_the_sheet_focused() {
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-documents-sheet-focus-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.preferences.design_reopen_views = true;
+        let path = solidcraft_engine::io::vfs::temp_dir().join("solidcraft-sheet-focus.scd").to_string_lossy().into_owned();
+        h.app.session.path = Some(path.clone());
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 5})).unwrap();
+        let drawing = h.app.run("drawing.create", json!({})).unwrap();
+        let drawing_id = h.app.session.open_drawing.unwrap();
+        let sheet = solidcraft_engine::doc::ids::decode(drawing["sheets"][0]["id"].as_str().unwrap()).unwrap();
+        let page = view_open(&mut h.app, ViewKind::Sheet, Some(crate::sheet_views::subject(drawing_id, sheet)), false);
+        h.frames(2);
+        assert_eq!(h.app.docs.views.active().id, page);
+        remember_views_in(&h.app, 0, &dir);
+        crate::view_memory::wait_for_pending().unwrap();
+        // As when the app starts: one Model view, and it is the focused one.
+        h.app.docs.views = ViewSet::new();
+        crate::sketch_view::sync(&mut h.app).unwrap();
+        let model = h.app.docs.views.active().id;
+        assert_eq!(h.app.session.view_context.focused(), model);
+        restore_views_in(&mut h.app, &path, &dir);
+        let shown = h.app.docs.views.active().clone();
+        assert_eq!(shown.kind, ViewKind::Sheet, "the design reopens on its sheet");
+        assert_ne!(shown.id, model);
+        assert_eq!(h.app.session.view_context.focused(), shown.id, "the reopened sheet is the focused view");
+        h.frames(2);
+        assert_eq!(h.app.session.view_context.focused(), shown.id, "and stays so with no command run");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// With "Reopen a design's views" on, a saved design's views come back when it opens again:

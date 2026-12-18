@@ -33,7 +33,7 @@ use solidcore_record::Vec3;
 use solidcore_record::brep::{self as b, Brep};
 use solidcraft_geom::prelude::*;
 
-use crate::body::{Body, SurfaceKind};
+use crate::body::{Body, surface_kind};
 use crate::{Continuity, KernelError, Result};
 
 /// Most free edges paired against each other (each against every other near it).
@@ -48,107 +48,10 @@ const GAP_SAMPLES: usize = 16;
 /// items, as they already fail on an import's edges that lie off their faces by more.
 const TOLERANCE_BOUND_TESTS: [u32; 4] = [5, 6, 59, 82];
 
-pub use solidcraft_kernel_api::op_values::RepairOptions;
-
-/// A face rebuilt so SMLib takes it.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RebuiltFace {
-    /// Its index in the body before the repair.
-    pub face: usize,
-    pub surface: SurfaceKind,
-    /// Why SMLib refused it before.
-    pub why: String,
-}
-
-/// A face SMLib refuses that the repair could not rebuild.
-#[derive(Clone, Debug, PartialEq)]
-pub struct RefusedFace {
-    pub face: usize,
-    pub surface: SurfaceKind,
-    pub why: String,
-}
-
-/// Two free edges sewn into one.
-#[derive(Clone, Debug, PartialEq)]
-pub struct SewnGap {
-    /// The faces on either side, by index before the repair.
-    pub faces: [usize; 2],
-    /// The widest distance between the two edges, mm.
-    pub gap: f64,
-    /// A point halfway along the first edge.
-    pub at: Vec3,
-}
-
-/// A loop of free edges no pair explains: a face is missing there.
-#[derive(Clone, Debug, PartialEq)]
-pub struct Hole {
-    /// The faces around it, by index before the repair.
-    pub faces: Vec<usize>,
-    /// A point halfway along each of its edges: Patch's `edges`.
-    pub edges: Vec<Vec3>,
-    /// How a patch meets the faces around it: G0 (the plane they lie in) or G1 (curved neighbours).
-    pub continuity: Continuity,
-    /// The patch was made and sewn in.
-    pub patched: bool,
-    /// Why it was not, when it was asked for.
-    pub why: Option<String>,
-}
+pub use solidcraft_kernel_api::op_values::{Hole, RebuiltFace, RefusedFace, RepairOptions, RepairReport, SewnGap};
 
 /// Why a repair that found nothing to do does nothing ([`KernelError::Repair`]): the interface's.
 pub use solidcraft_kernel_api::RepairRefusal;
-
-/// What a repair did.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct RepairReport {
-    pub rebuilt: Vec<RebuiltFace>,
-    pub refused: Vec<RefusedFace>,
-    pub sewn: Vec<SewnGap>,
-    pub holes: Vec<Hole>,
-    /// Faces before and after.
-    pub faces: [usize; 2],
-    /// The largest edge tolerance before and after, mm.
-    pub largest_edge_tolerance: [f64; 2],
-    /// The result is a closed solid.
-    pub closed: bool,
-    /// Whether SMLib takes the result as it is.
-    pub modelling: bool,
-    /// The tolerance-scale defects SMLib's check fails that were healed first
-    /// ([`crate::heal_tolerance_defects`]); face indices after it are the healed part's.
-    pub healed: Option<crate::ToleranceHeal>,
-    /// Bad edge/surface, vertex/edge, and vertex/face gaps (`SmBrep::Test #0–#4`) certified and
-    /// repaired within `gap`.
-    pub gap_repaired: Option<crate::GapRepair>,
-    /// B-spline curve cusps and spurious UV trim curvature failures (`SmBSplineCurve::Test #13`
-    /// and `#14`) healed without raising tolerances.
-    pub cusp_healed: Option<crate::CurveCuspHeal>,
-    /// Periodic-surface seam defects (`SmFace::Test #36`, `#29`, `#31`, `SmVertexuse::Test #5`)
-    /// healed without growing tolerances.
-    pub seam_healed: Option<crate::SeamHeal>,
-    /// The heal of those defects failed inside the kernel (a panic it caught), and this is
-    /// why: the repair went on without it, from the part as it was.
-    pub heal_failed: Option<String>,
-    /// The part was a closed solid inside out (its volume proved negative): its faces were
-    /// turned over, so that it faces outward (#21738).
-    pub reoriented: bool,
-    /// SMLib's check of the repaired body as kept ([`crate::validation::failing_check`]): what
-    /// it fails, `None` when it passes or when SMLib refuses the body outright ([`Self::modelling`]
-    /// is `false`).
-    pub check: Option<crate::validation::CheckFailure>,
-}
-
-impl RepairReport {
-    /// Whether the repair changed anything.
-    pub fn changed(&self) -> bool {
-        self.reoriented
-            || self.healed.is_some()
-            || self.gap_repaired.is_some()
-            || self.cusp_healed.is_some()
-            || self.seam_healed.is_some()
-            || !self.rebuilt.is_empty()
-            || !self.sewn.is_empty()
-            || self.holes.iter().any(|h| h.patched)
-    }
-}
 
 fn invalid(what: impl Into<String>) -> KernelError {
     KernelError::Invalid(what.into())
@@ -509,7 +412,7 @@ fn rebuild_refused(record: &mut Brep, report: &mut RepairReport) -> Result<()> {
     for f in 0..record.faces.len() {
         let Err(why) = alone(record, f)? else { continue };
         let Some(face) = record.faces.get(f) else { continue };
-        let surface = SurfaceKind::of(&face.surface);
+        let surface = surface_kind(&face.surface);
         match rebuilt_face(record, f) {
             Ok(Some(face)) => {
                 let mut trial = record.clone();

@@ -26,6 +26,7 @@ use solidcore::blend::definition_check::surface_kind_name;
 use solidcore::boolean::api_brep::{boolean_difference, boolean_union};
 use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::face_bounding_box;
+use solidcore::surface::procedural_blend::BlendRef;
 use solidcore::topology::proto_topology::p1::api_transform::{
     api_rotate, api_translate, TransformObject,
 };
@@ -1481,4 +1482,78 @@ fn chamfers_overlapping_near_free_ends_build_as_two_features_do() {
         matches!(refused, Err(Error::TooLarge { .. } | Error::NoRoom)),
         "chamfer 1.2 refused as too large"
     );
+}
+
+/// Four square spherical caps joined at their sides. The valleys meet at one vertex.
+/// Each arm is split at a meridian, so all eight edge pieces are picked.
+#[test]
+fn a_round_builds_at_the_crossing_of_spherical_valleys() {
+    all_fixes();
+    let cap = |x, y| {
+        let sphere = make_sphere([x, y, -20.0], 30.0).unwrap();
+        let box_ = make_box([x - 10.0, y - 10.0, 0.0], [20.0; 3]).unwrap();
+        boolean(sphere, box_, BooleanOp::Intersect)
+            .unwrap()
+            .unwrap()
+    };
+    let row = |y| {
+        boolean(cap(0.0, y), cap(20.0, y), BooleanOp::Union)
+            .unwrap()
+            .unwrap()
+    };
+    let body = boolean(row(0.0), row(20.0), BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+
+    // At these stations, the perpendicular distance to either sphere centre is sqrt(125)
+    // in the XY plane. The shared edge lies on the upper hemisphere of both spheres.
+    let z = det::sqrt(30.0 * 30.0 - 125.0) - 20.0;
+    let mut edges = [
+        [10.0, -5.0, z],
+        [10.0, 5.0, z],
+        [10.0, 15.0, z],
+        [10.0, 25.0, z],
+        [-5.0, 10.0, z],
+        [5.0, 10.0, z],
+        [15.0, 10.0, z],
+        [25.0, 10.0, z],
+    ]
+    .map(|point| edge_at(&body, point));
+    edges.sort_unstable();
+    assert!(edges.windows(2).all(|pair| pair[0] != pair[1]));
+
+    let made = blend(&body, Blend::Round, &edges, &[1.0], &[], Corners::Filled)
+        .unwrap_or_else(|error| panic!("{error:?}: {:?}", session::take_failure_detail()));
+    assert_eq!(made.dropped, vec![false; edges.len()]);
+    assert_eq!(body.solid_count().unwrap(), 1);
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+
+    let brep = body.kernel();
+    assert_eq!(brep.face_list().len(), 19);
+    assert_eq!(brep.edge_list().len(), 55);
+    assert_eq!(brep.vertex_list().len(), 38);
+    // Inside and outside of one closed solid.
+    assert_eq!(brep.shells().len(), 2);
+
+    // The corner ball touches the four caps externally. Their R31 offsets meet above the
+    // crossing at (10, 10, sqrt(31² - 10² - 10²) - 20). Its four contacts bound two triangles.
+    let centre = Vec3::new(10.0, 10.0, det::sqrt(31.0 * 31.0 - 200.0) - 20.0);
+    let mut corner_faces = 0;
+    for &face in brep.face_list() {
+        let surface = brep.face(face).unwrap().surface.as_ref().unwrap();
+        let Some(BlendRef::Corner { corner, .. }) = surface.procedural_blend() else {
+            continue;
+        };
+        let Some(patch) = corner.as_ball() else {
+            continue;
+        };
+        assert_eq!(patch.radius(), 1.0);
+        let actual = patch.centre();
+        assert!((actual.x - centre.x).abs() < 1e-8);
+        assert!((actual.y - centre.y).abs() < 1e-8);
+        assert!((actual.z - centre.z).abs() < 1e-8);
+        corner_faces += 1;
+    }
+    assert_eq!(corner_faces, 2);
 }

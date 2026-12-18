@@ -221,7 +221,26 @@ impl<'a, 's> Visit<'a> for Blanker<'s> {
         }
     }
     fn visit_export_from_declaration(&mut self, it: &ExportFromDeclaration<'a>) {
-        self.cut_type_specifiers(&it.specifiers);
+        // `export { a } from "x"` loads "x" (a type-only one is removed before this).
+        if it.specifiers.is_empty() || it.specifiers.iter().any(|s| !s.export_kind.is_type()) {
+            self.refuse_modules(it.span.start);
+        }
+        // `export { type A } from "x"` names nothing at run time: the whole statement goes.
+        self.cut_stmt(it.span);
+    }
+    fn visit_import_meta(&mut self, it: &ImportMeta) {
+        // `import.meta` exists only in modules (`new.target` is fine).
+        if self.refused.is_none() {
+            self.refused = Some((
+                it.span.start,
+                "`import.meta` belongs to modules, and a script can't import modules: every command and helper it can call is already a global"
+                    .to_owned(),
+            ));
+        }
+    }
+    fn visit_export_all_declaration(&mut self, it: &ExportAllDeclaration<'a>) {
+        // `export * from "x"`, `export * as ns from "x"` (`export type *` is removed before this).
+        self.refuse_modules(it.span.start);
     }
     fn visit_export_named_declaration(&mut self, it: &ExportNamedDeclaration<'a>) {
         self.cut_type_specifiers(&it.specifiers);

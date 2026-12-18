@@ -3983,13 +3983,27 @@ fn keep_trim_covered(
     // "Certify geometry" off (`Kernel::uncertified`): an edited trim whose sampled distance from
     // the edge curve is within half the tolerance raises nothing, and is not proved. Twice what
     // is seen is the distance taken, as the setting takes a blend's sampled error (#25181). A
-    // trim seen past half the tolerance, or not sampled, is proved as with the setting on, so
-    // every raise is still the proved one; a raise never lowers a tolerance either way.
+    // trim not sampled is proved as with the setting on; a raise never lowers a tolerance.
     if k.uncertified() {
         let seen =
             crate::topology::edgeuse::p3::sampled_trim_gap(k, b, eu, held_curve(b, holder)?)?;
         if seen.is_some_and(|seen| 2.0 * seen <= tolerance) {
             return Ok(());
+        }
+        // Seen past half the tolerance: the tolerance is raised to twice what is seen, where the
+        // trim before the edit is seen covered by its own tolerance the same way (as the proof
+        // raises only a tolerance that covered the trim before), and the raise is one the B-rep
+        // check takes. A trim not sampled, before or after, is proved as with the setting on.
+        if let Some(seen) = seen {
+            let need = 2.0 * seen;
+            let before_seen =
+                crate::topology::edgeuse::p3::sampled_trim_gap(k, b, eu, &before.trim)?;
+            if before_seen.is_some_and(|s| 2.0 * s <= before.tolerance)
+                && crate::topology::edgeuse::p3::within_edge_tolerance_limit(b, need)
+            {
+                crate::topology::edge::set_tolerance(b, e, need, true, true)?;
+                return Ok(());
+            }
         }
     }
     let fit = crate::topology::edgeuse::p3::fit_tolerance(k, b, e)?;
@@ -5083,6 +5097,43 @@ mod tests {
             bounds: k.work_counters.trim_deviation_bounds() - bounds,
             edited,
             was,
+        }
+    }
+
+    /// With "Certify geometry" off, a trim edited to bow `1e-3` off its edge (far past the box's
+    /// tolerance) from one on it is seen past half the tolerance: the edge is raised to twice the
+    /// gap seen, with no interval bound taken. The raise covers the trim (at least the bow, the
+    /// quadratic's largest distance, which the samples see at its middle) and is at most twice
+    /// it; certified, the edge is raised to the proved bound, about the bow itself.
+    #[test]
+    #[allow(clippy::field_reassign_with_default)]
+    fn an_uncertified_raise_covers_a_bowed_trim_from_its_samples() {
+        let bow = 1e-3;
+        for certify in [true, false] {
+            let k = &mut Kernel::default();
+            k.certify_geometry = certify;
+            let (mut b, eu, trim) = box_trims(k);
+            *held_curve_mut(&mut b, eu).unwrap() = trim(0.0, 0.0);
+            let before = trim_before(k, &mut b, eu, eu).unwrap();
+            *held_curve_mut(&mut b, eu).unwrap() = trim(bow, 0.0);
+            let e = eu1::edge(&b, eu).unwrap().unwrap();
+            let tolerance = b.edge(e).unwrap().tolerance;
+            assert!(2.0 * tolerance < bow, "{tolerance:e}");
+            let bounds = k.work_counters.trim_deviation_bounds();
+            keep_trim_covered(k, &mut b, eu, eu, before).unwrap();
+            let raised = b.edge(e).unwrap().tolerance;
+            let proofs = k.work_counters.trim_deviation_bounds() - bounds;
+            assert!(
+                raised >= bow * (1.0 - 1e-9),
+                "certify {certify}: {raised:e} covers {bow:e}"
+            );
+            assert!(
+                raised <= 2.0 * bow * (1.0 + 1e-9),
+                "certify {certify}: {raised:e}"
+            );
+            if !certify {
+                assert_eq!(proofs, 0, "the raise from the samples alone");
+            }
         }
     }
 

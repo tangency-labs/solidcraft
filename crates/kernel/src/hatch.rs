@@ -17,18 +17,24 @@ use crate::{Which, which};
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
-/// The most line families one clip takes: the kernel's.
-#[cfg(feature = "solidcore")]
-pub const MAX_FAMILIES: usize = <Solidcore as Hatching>::MAX_FAMILIES;
-/// The stub build clips no families.
-#[cfg(not(feature = "solidcore"))]
-pub const MAX_FAMILIES: usize = 0;
+/// The most line families one clip takes: the kernel's
+/// ([`solidcraft_kernel_api::hatch::Hatching::MAX_FAMILIES`]); none in the stub build, which clips
+/// no families. A function, not a constant, so a caller's check reads the same in every build.
+#[must_use]
+pub fn max_families() -> usize {
+    match which(OpKind::Hatch) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => <Solidcore as Hatching>::MAX_FAMILIES,
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => 0,
+    }
+}
 
 /// Each family's lines clipped, in turn, to `region` under one work budget, or refused without
 /// partial geometry.
 ///
 /// # Errors
-/// Invalid families, more than [`MAX_FAMILIES`], an unsupported boundary, uncertain arithmetic or
+/// Invalid families, more than [`max_families`], an unsupported boundary, uncertain arithmetic or
 /// an exhausted budget.
 pub fn clip_line_family(families: &[LineFamily], region: &Region2) -> Result<Vec<Mark>, Invalid> {
     match which(OpKind::Hatch) {

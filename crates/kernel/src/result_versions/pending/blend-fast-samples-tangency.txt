@@ -1,0 +1,1 @@
+blend: with Certify geometry off, whether an edge's faces meet tangentially is read from samples (a crease seen is a witness, an angle seen within half the angle asked is taken as tangent) before the interval proof

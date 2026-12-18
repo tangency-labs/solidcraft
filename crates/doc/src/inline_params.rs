@@ -192,9 +192,7 @@ impl Document {
             return Ok(Vec::new());
         }
         for d in &found.defs {
-            if let Some(problem) = Self::param_name_problem(&d.name) {
-                return Err(DocError::Invalid(problem));
-            }
+            self.user_parameter_namespace(&d.name)?;
             if self.name_taken(&d.name) && !self.defines_again(d) {
                 return Err(DocError::Invalid(format!(
                     "there is already a parameter `{}`: type `{}` to use it, or change it in Parameters",

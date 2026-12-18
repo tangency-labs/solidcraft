@@ -24,7 +24,7 @@ fn note(at: [f64; 2], cap_mm: Option<f64>) -> Note {
 
 /// `note` reading `text`, in the built-in font, in English.
 fn drawn(note: &Note, text: &str, tip: Option<Vec2>) -> OnPaper {
-    note_group(note, text, tip.as_slice(), LINE_MM, &PaperFonts::new("", "en", true))
+    note_group(note, text, tip.as_slice(), LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true))
 }
 
 fn runs(group: &Group) -> Vec<&TextRun> {
@@ -186,13 +186,15 @@ fn leaders_from_one_side_meet_at_its_landing() {
     let half = width("ROUND", TEXT_MM) / 2.0 + GAP_MM;
     let landing = LANDING_PER_LINE_WIDTH * LINE_MM;
     let tips = [Vec2::new(-40.0, -30.0), Vec2::new(-50.0, 10.0), Vec2::new(60.0, 25.0)];
-    let on = note_group(&note([0.0, 0.0], None), "ROUND", &tips, LINE_MM, &PaperFonts::new("", "en", true));
+    let on = note_group(&note([0.0, 0.0], None), "ROUND", &tips, LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
     let (lines, ends) = leaders_of(&on.group);
     assert_eq!(ends, tips);
     let knee = |side: f64| Vec2::new(side * (half + landing), 0.0);
     let text = |side: f64| Vec2::new(side * half, 0.0);
     // Each line starts at its arrowhead's base, an arrowhead's length from the tip towards the knee.
-    let solidcraft_geom::paper::annotate::Terminator::Arrow { length_mm: arrow, .. } = ARROW else { panic!("a dimension's arrowhead") };
+    let solidcraft_geom::paper::annotate::Terminator::Arrow { length_mm: arrow, .. } = crate::drawing_dimension_paper::ARROW else {
+        panic!("a dimension's arrowhead")
+    };
     let base = |tip: Vec2, to: Vec2| tip + (to - tip) * (arrow / tip.dist(to));
     let expected = [
         vec![base(tips[0], knee(-1.0)), knee(-1.0), text(-1.0)],
@@ -205,7 +207,7 @@ fn leaders_from_one_side_meet_at_its_landing() {
     }
     // The first from the left is too short to draw: the second draws the landing.
     let short = Vec2::new(-(half + landing + 0.1), 0.0);
-    let on = note_group(&note([0.0, 0.0], None), "ROUND", &[short, tips[0]], LINE_MM, &PaperFonts::new("", "en", true));
+    let on = note_group(&note([0.0, 0.0], None), "ROUND", &[short, tips[0]], LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
     let (lines, ends) = leaders_of(&on.group);
     assert_eq!((ends, on.why.as_deref()), (vec![tips[0]], Some("its leader ends too near its text to draw")));
     assert!(lines.len() == 1 && lines[0].len() == 3 && lines[0][2].dist(text(-1.0)) < 1e-9, "{lines:?}");
@@ -244,7 +246,7 @@ fn a_leader_too_short_for_its_arrowhead_is_left_out() {
 #[test]
 fn a_notes_layout_is_its_groups() {
     let tips = [Vec2::new(-40.0, -30.0), Vec2::new(-50.0, 10.0), Vec2::new(60.0, 25.0)];
-    let on = note_group(&note([0.0, 0.0], None), "ROUND", &tips, LINE_MM, &PaperFonts::new("", "en", true));
+    let on = note_group(&note([0.0, 0.0], None), "ROUND", &tips, LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
     let (lines, _) = leaders_of(&on.group);
     assert!(on.layout.lines.len() == 3 && on.layout.lines.iter().all(|(role, _)| *role == LineRole::Leader), "{:?}", on.layout);
     for (((_, leader), line), tip) in on.layout.lines.iter().zip(&lines).zip(tips) {
@@ -254,7 +256,7 @@ fn a_notes_layout_is_its_groups() {
     assert_eq!(on.layout.arrows, arrows);
 
     let fonts = PaperFonts::new("", "en", true);
-    let two = note_group(&note([20.0, 10.0], None), "ROUND\nedge", &[], LINE_MM, &fonts);
+    let two = note_group(&note([20.0, 10.0], None), "ROUND\nedge", &[], LINE_MM, EndStyle::default(), &fonts);
     let text = Text::set(Some("ROUND\nedge"), TEXT_MM, &fonts, &TextStyle::default());
     assert!(text.half.y > TEXT_MM, "two lines and a descender: {:?}", text.half);
     let [[a, b, c, d]] = two.layout.text_boxes[..] else { panic!("one box: {:?}", two.layout) };
@@ -280,7 +282,7 @@ fn hostile_places_never_panic() {
     assert!(runs(&empty.group).is_empty());
     let many: Vec<Vec2> = odd.iter().flat_map(|x| odd.map(|y| Vec2::new(*x, y))).collect();
     assert_eq!(drawn(&note([0.0, 0.0], None), "ROUND", None).group.kind, ObjectKind::Note);
-    let all = note_group(&note([0.0, 0.0], None), "ROUND", &many, LINE_MM, &PaperFonts::new("", "en", true));
+    let all = note_group(&note([0.0, 0.0], None), "ROUND", &many, LINE_MM, EndStyle::default(), &PaperFonts::new("", "en", true));
     assert_eq!(all.group.kind, ObjectKind::Note);
 }
 

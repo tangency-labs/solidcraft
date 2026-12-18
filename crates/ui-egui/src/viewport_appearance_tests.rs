@@ -31,8 +31,8 @@ fn a_finished_sketch_on_a_face_draws_a_halo_under_its_own_curves_only() {
                 let projection = super::projection(&app, rect);
                 let enabled_key = super::sketch_scene_key(&app, &projection);
                 let scene = super::build_sketch_scene(&app, &projection);
-                // The sketch being edited draws on top; a finished one is depth-tested.
-                let bytes = if finished { &scene.lines } else { &scene.overlay };
+                // The sketch being edited and a shown finished one both draw on top (x-ray).
+                let bytes = &scene.overlay;
                 let (lines, remainder) = bytes.as_chunks::<{ crate::gpu::LINE_SIZE }>();
                 assert!(remainder.is_empty());
                 let halo = super::c4(tokens.sketch_halo);
@@ -40,7 +40,7 @@ fn a_finished_sketch_on_a_face_draws_a_halo_under_its_own_curves_only() {
                 crate::prefs::set(&mut app, &json!({"sketch_halo": false, "dimension_rim": false})).unwrap();
                 assert_ne!(super::sketch_scene_key(&app, &projection), enabled_key, "changing the preference rebuilds the sketch scene");
                 let disabled = super::build_sketch_scene(&app, &projection);
-                let disabled_bytes = if finished { &disabled.lines } else { &disabled.overlay };
+                let disabled_bytes = &disabled.overlay;
                 let (without_halos, _) = disabled_bytes.as_chunks::<{ crate::gpu::LINE_SIZE }>();
                 let cores_only: Vec<&[u8]> = lines.iter().filter(|line| line_color(&scene, *line) != halo).map(|line| &line[..]).collect();
                 assert_eq!(cores_only.len(), without_halos.len(), "off draws only the original curves");
@@ -108,7 +108,7 @@ fn sketches_of_other_components_fade_while_a_component_is_active() {
     // Lines in the finished colour and in the faded one.
     let counts = |app: &SolveApp| {
         let scene = super::build_sketch_scene(app, &super::projection(app, rect));
-        let (lines, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        let (lines, _) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
         let count = |c: [u8; 4]| lines.iter().filter(|line| line_color(&scene, *line) == c).count();
         (count(finished), count(greyed))
     };
@@ -1473,26 +1473,25 @@ fn editing_a_sketch_fades_other_sketch_geometry_on_the_same_plane() {
         solidcraft_theme::set_dark(dark);
         let t = solidcraft_theme::Tokens::get();
         let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
-        let (lines, rest) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        // Both sketches are shown, so both are drawn on top (x-ray); told apart by their rows.
+        let (lines, rest) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
         assert!(rest.is_empty());
+        let on_row = |line: &[u8], y: f32| {
+            let a = f32::from_le_bytes(line[4..8].try_into().unwrap());
+            let b = f32::from_le_bytes(line[16..20].try_into().unwrap());
+            (a - y).abs() < 1e-5 && (b - y).abs() < 1e-5
+        };
         for (y, colour) in [(0.0, t.sketch_fixed), (10.0, t.sketch_construction), (20.0, t.sketch_centerline)] {
-            let row: Vec<_> = lines
-                .iter()
-                .filter(|line| {
-                    let a = f32::from_le_bytes(line[4..8].try_into().unwrap());
-                    let b = f32::from_le_bytes(line[16..20].try_into().unwrap());
-                    (a - y).abs() < 1e-5 && (b - y).abs() < 1e-5
-                })
-                .collect();
+            let row: Vec<_> = lines.iter().filter(|line| on_row(&line[..], y)).collect();
             assert!(!row.is_empty(), "the reference line at y={y} is actually drawn");
             assert!(
                 row.iter().all(|line| line_color(&scene, *line) == super::faded_colour(super::c4(colour))),
                 "reference line at y={y} stays in its line-type colour, faded"
             );
         }
-        let (active, _) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+        let active: Vec<_> = lines.iter().filter(|line| on_row(&line[..], 40.0)).collect();
         assert!(!active.is_empty(), "the working sketch is drawn on top");
-        assert!(active.iter().all(|line| line_color(&scene, line) == super::c4(t.sketch)), "the working sketch stays in its own colour");
+        assert!(active.iter().all(|line| line_color(&scene, *line) == super::c4(t.sketch)), "the working sketch stays in its own colour");
         assert_eq!(super::standalone_point_colour(&app, reference), super::faded_colour(super::c4(t.sketch)));
         assert_eq!(super::standalone_point_colour(&app, working), super::c4(t.sketch));
         assert_eq!(serde_json::to_value(&app.session.doc).unwrap(), saved, "display does not edit either sketch");
@@ -1916,7 +1915,7 @@ fn a_sketch_curve_blending_into_its_coloured_host_gets_a_halo_and_keeps_its_colo
             app.run("sketch.finish", json!({})).unwrap();
             crate::prefs::set(&mut app, &json!({"sketch_halo": false, "dimension_rim": false})).unwrap();
             let scene = super::build_sketch_scene(&app, &super::projection(&app, rect));
-            let (lines, _) = scene.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>();
+            let (lines, _) = scene.overlay.as_chunks::<{ crate::gpu::LINE_SIZE }>();
             let count = |c: [u8; 4]| lines.iter().filter(|line| line_color(&scene, *line) == c).count();
             (count(halo), count(ink))
         };

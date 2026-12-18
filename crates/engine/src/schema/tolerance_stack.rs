@@ -31,6 +31,23 @@ pub enum CoatingEffect {
     AddToDimension,
 }
 
+/// A live measurement in one saved drawing. IDs keep the source independent of the open view.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct DrawingDimensionReference {
+    /// The drawing's stable ID, as `drawing.create` or `drawing.inspect` reports it.
+    #[serde(with = "solidcraft_doc::ids")]
+    #[schemars(with = "super::drawing_dimension::DimensionIdParam")]
+    pub drawing: u64,
+    /// The dimension's stable ID, as `drawing.dimension.add` reports it.
+    #[serde(with = "solidcraft_doc::ids")]
+    #[schemars(with = "super::drawing_dimension::DimensionIdParam")]
+    pub dimension: u64,
+    /// Zero-based member of a chain, baseline or ordinate dimension; required for those kinds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub member: Option<usize>,
+}
+
 /// One dimensional contributor in a 1D tolerance stackup chain.
 #[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
@@ -38,12 +55,16 @@ pub struct StackContributorInput {
     /// Display name for this contributor (defaults to `item_<index>`).
     #[serde(default)]
     pub name: Option<String>,
-    /// Nominal dimension in mm. Provide either `nominal` or `parameter`, not both.
+    /// Fixed nominal dimension in mm. Give exactly one of `nominal`, `parameter` or `drawing_dimension`.
     #[serde(default)]
     pub nominal: Option<f64>,
-    /// Name of a numeric design parameter (evaluated in mm) to use as the nominal value.
+    /// Name of a design length parameter, evaluated at full precision in mm. Unitless values retain their mm interpretation.
     #[serde(default)]
     pub parameter: Option<String>,
+    /// A drawing dimension resolved from its named geometry each time the stack is inspected.
+    /// Reads the current measurement in model mm, never overridden text or a historical value.
+    #[serde(default)]
+    pub drawing_dimension: Option<DrawingDimensionReference>,
     /// Symmetric bilateral tolerance `±t` in mm (non-negative). Cannot be combined with `plus` or
     /// `minus`.
     #[serde(default)]
@@ -186,6 +207,9 @@ pub struct StackContributorReport {
     /// Linked design parameter name when resolved from the open document.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parameter: Option<String>,
+    /// The drawing measurement that supplies this contributor's current nominal.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drawing_dimension: Option<DrawingDimensionReference>,
     /// Nominal dimension in mm.
     pub nominal: f64,
     /// Upper tolerance deviation in mm.

@@ -17,14 +17,8 @@ use crate::{Body, KernelError, RayPick, Result};
 /// Most threads one call spreads its bodies over.
 const THREADS: usize = 16;
 
-/// One body's answer to one ray of [`fire_rays_at`].
-#[derive(Clone, Debug, PartialEq)]
-pub struct BodyRayHit {
-    /// The body's index in the bodies given.
-    pub body: usize,
-    /// Where the ray first meets it ([`Body::fire_ray`]), or the error firing at it failed with.
-    pub hit: Result<RayPick>,
-}
+/// One body's answer to one ray of [`fire_rays_at`]: kernel-api's value.
+pub use solidcraft_kernel_api::body_values::BodyRayHit;
 
 /// For each of `rays` (`(origin, dir)`), in order, the bodies of `bodies` it meets, each with its
 /// exact hit ([`Body::fire_ray`]) or the error firing at it failed with, in the order of

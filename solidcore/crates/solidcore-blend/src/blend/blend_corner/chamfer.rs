@@ -42,8 +42,8 @@
 //! the mitre does and is refused with the same fit. Four or more chamfers build the facet
 //! where their crossings lie in one plane, each crossing is on the kept side of the
 //! chamfers not through it and the line of its two chamfers runs from it to the vertex's
-//! side of the plane; the mitre of four or more is refused (not designed: the planes
-//! meet in one point only by coincidence). Where their crossings are not in one plane, the
+//! side of the plane; asked for the mitre, four or more build that facet too (the mitre of
+//! four or more is not designed: the planes meet in one point only by coincidence). Where their crossings are not in one plane, the
 //! corner is a patch, whichever type was asked (tangency-labs/solidcore#2345, the owner's
 //! answers): the chamfers stop at their crossings, and n bilinear quadrilaterals round the
 //! crossings' centroid C close the skew polygon of their end sections, quadrilateral m
@@ -939,12 +939,14 @@ fn unsupported(why: String) -> ChamferClass {
 /// their mitre point is outside the corner they are refused with the fit whether a type was
 /// asked or not: the pinned corner builds nothing there. The event
 /// is refused where its type does not exist: a mitre point outside the corner (with the
-/// too wide chamfer's fit), a mitre of four or more chamfers, a facet whose crossings are
-/// not in one plane or that would cut the chamfers; and it is refused where the chamfer
+/// too wide chamfer's fit), a facet whose crossings are not in one plane or that would cut
+/// the chamfers; and it is refused where the chamfer
 /// planes are so nearly coplanar that the points where they meet are not determined to the
 /// part's rounding ([`solve3_error`] above the gate). Where the caller asked no type, a
 /// refusal of the type is no refusal: at four or more chamfers whose crossings lie in one
-/// plane the corner is the Facet (the mitre is not built there), and where no event
+/// plane the corner is the Facet, as it is where the mitre is asked (the mitre of four or
+/// more is not built: their corner is the patch through the crossings whichever type was
+/// asked, tangency-labs/solidcore#2345, flat there), and where no event
 /// closes the corner (three chamfers' mitre point outside the corner, overlapping ends
 /// at four or more, a facet that would cut the chamfers) it declines to the pinned
 /// corner, as before the event. Only the nearly coplanar planes stay refused. The event's
@@ -1201,14 +1203,12 @@ pub fn classify_chamfer(
             ));
         }
         return Ok(patch);
-    } else if kind == BlendChamferCorner::Mitre && asked.is_none() {
-        // no type asked: the crossings lie in one plane, so the facet is the corner
-        kind = BlendChamferCorner::Facet;
     } else if kind == BlendChamferCorner::Mitre {
-        return Ok(unsupported(
-            "Fillet Error: a mitre of four or more chamfers at a vertex is not built yet; their rails' crossings lie in one plane, which the facet closes"
-                .to_owned(),
-        ));
+        // the crossings lie in one plane, so the facet is the corner whichever type was asked:
+        // four or more chamfers close in the patch through their crossings whatever the ask
+        // (tangency-labs/solidcore#2345, the owner's answer), and through crossings in one
+        // plane that patch is flat, the facet (the mitre of four or more is not designed)
+        kind = BlendChamferCorner::Facet;
     }
 
     let mut facet_normal = None;

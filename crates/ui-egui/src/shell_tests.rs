@@ -195,7 +195,9 @@ fn host_keeps_legacy_canvas_cloud_and_attachment_drafts_with_only_visible_footpr
     .unwrap();
     let path = h.dir.join("legacy-editor.xyz");
     std::fs::write(&path, "0 0 0 255 0 0\n1 0 0 0 255 0\n").unwrap();
-    let cloud = h.app.run("pointcloud.insert", json!({"path":path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap();
+    let cloud =
+        solidcraft_engine::doc::ids::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path":path.to_string_lossy()})).unwrap()["cloud"])
+            .unwrap();
     h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
     let sketch = h.app.session.active_sketch.unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();

@@ -376,7 +376,7 @@ fn construction_rows_include_points_and_axes() {
     }
     let rows = super::entries(&h.app, 0, "construction");
     for row in &rows {
-        super::pick_from_browser(&mut h.app, row.sel.clone().unwrap());
+        super::pick_from_browser(&mut h.app, row.sel.clone().unwrap(), None);
         assert!(super::entries(&h.app, 0, "construction").iter().find(|r| r.label == row.label).unwrap().selected);
         let items = crate::context_menu::items(&h.app, row.target.as_ref().unwrap());
         for id in ["ui.rename", "ui.delete", "ui.editFeature", "ui.originPart"] {
@@ -585,6 +585,20 @@ fn browser_shift_click_adds_the_bodies_in_between_to_move_copy() {
     h.frames(1);
     let names = body_names(&h.app);
     assert!(names.contains(&"Left".into()) && names.contains(&"Right".into()) && names.contains(&"Far".into()), "{names:?}");
+}
+
+#[test]
+fn split_body_browser_adds_another_plane_only_with_the_add_key() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+    h.app.session.selection = vec![Sel::Body { name: "Block".into() }];
+    h.app.start("solid.split_body");
+    let plane = |name: &str| Sel::Plane { name: name.into(), feature: None };
+    super::pick_from_browser(&mut h.app, plane("XY"), Some(&super::How::Only));
+    super::pick_from_browser(&mut h.app, plane("XZ"), Some(&super::How::Only));
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, [plane("XZ")]);
+    super::pick_from_browser(&mut h.app, plane("YZ"), Some(&super::How::Toggle));
+    assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, [plane("XZ"), plane("YZ")]);
 }
 
 /// #4452: Combine's active input takes the body, then the next one does. A browser click is the

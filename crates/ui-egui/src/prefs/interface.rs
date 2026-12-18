@@ -191,7 +191,11 @@ fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     });
     if narrow && shown && app.preferences.viewport_background_bottom.is_none() {
         ui_kit::below_row_control(ui, label, ui.available_width(), |ui| {
-            ui.horizontal_wrapped(|ui| colour_controls(ui, app));
+            ui.horizontal_wrapped(|ui| {
+                // The row under the control keeps no gap of its own (#33482).
+                ui.spacing_mut().item_spacing.x = t.space_6;
+                colour_controls(ui, app)
+            });
         });
     }
     // The gradient's colours on a line of their own, top to bottom: next to the segments
@@ -201,17 +205,23 @@ fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     if let (Some(top), Some(bottom)) = (&mut prefs.viewport_background, &mut prefs.viewport_background_bottom) {
         ui_kit::below_row_control(ui, label, ui.available_width(), |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui_kit::color_field(ui, top);
+                // The row under the control keeps no gap of its own: the colours and the option
+                // stood against each other (#33482).
+                ui.spacing_mut().item_spacing.x = t.space_6;
+                let part = |name: &str, rect: egui::Rect| crate::scenario::publish_target(&format!("prefs:viewport_gradient:{name}"), rect);
+                part("top", ui_kit::color_field(ui, top).rect);
                 // The middle colour starts halfway between the two.
                 let mut middle = prefs.viewport_background_middle.is_some();
-                if ui_kit::checkbox(ui, tr!("prefs.viewport_background_middle"), &mut middle).changed() {
+                let option = ui_kit::checkbox(ui, tr!("prefs.viewport_background_middle"), &mut middle);
+                part("middle_option", option.rect);
+                if option.changed() {
                     let halfway = std::array::from_fn(|k| ((u16::from(top[k]) + u16::from(bottom[k])) / 2) as u8);
                     prefs.viewport_background_middle = middle.then_some(halfway);
                 }
                 if let Some(middle) = &mut prefs.viewport_background_middle {
-                    ui_kit::color_field(ui, middle);
+                    part("middle", ui_kit::color_field(ui, middle).rect);
                 }
-                ui_kit::color_field(ui, bottom);
+                part("bottom", ui_kit::color_field(ui, bottom).rect);
             })
         });
     }

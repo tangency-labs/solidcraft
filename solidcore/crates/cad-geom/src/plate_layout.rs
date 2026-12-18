@@ -19,7 +19,7 @@
 
 use std::f64::consts::TAU;
 
-use cad_values::{Loop2, Seg2, Vec2};
+use cad_values::{Loop2, Plane, Seg2, Vec2, Vec3};
 
 use crate::det;
 use crate::prelude::*;
@@ -879,4 +879,176 @@ pub fn packer_pieces(boundary: &Loop2, own: &Strip, nearer: &[Strip]) -> Vec<Loo
         pieces = next;
     }
     pieces
+}
+
+/// How far (absolute) a plane's axes may be from unit length and square to each other, for
+/// [`plane_is_orthonormal`].
+const ORTHONORMAL: f64 = 1e-12;
+
+/// The point at `q` in `p`, `level` along its normal (`x × y`):
+/// [`PlaneGeom::to_world`](crate::plane_geom::PlaneGeom::to_world) then the lift, in one call and
+/// with the same sum, term for term.
+#[must_use]
+pub fn plane_point(p: &Plane, q: Vec2, level: f64) -> Vec3 {
+    p.to_world(q) + p.normal() * level
+}
+
+/// Whether `p`'s origin and axes are finite and its axes of unit length and square to each other,
+/// to within 1e-12.
+#[must_use]
+pub fn plane_is_orthonormal(p: &Plane) -> bool {
+    let (o, x, y) = (p.origin, p.x, p.y);
+    [o, x, y]
+        .iter()
+        .all(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite())
+        && (x.length() - 1.0).abs() <= ORTHONORMAL
+        && (y.length() - 1.0).abs() <= ORTHONORMAL
+        && x.dot(y).abs() <= ORTHONORMAL
+}
+
+/// Why a line has no place in a plane ([`line_in_plane`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineInPlane {
+    /// Its ends are one point, or not finite.
+    NoLength,
+    /// Its unit direction rises out of the plane by more than the tolerance.
+    NotParallel,
+}
+
+/// The line from `a` to `b` in the plane `p` (expected orthonormal): its two ends' coordinates in
+/// it and its unit direction there, when its unit direction rises out of the plane by at most
+/// `flat`.
+///
+/// # Errors
+///
+/// [`LineInPlane::NoLength`] for ends that are one point or not finite, and
+/// [`LineInPlane::NotParallel`] for a line rising out of the plane by more than `flat`. The plane
+/// is not checked: on one that isn't orthonormal the coordinates mean nothing, and one with a
+/// zero axis gives numbers that are not finite.
+pub fn line_in_plane(
+    p: &Plane,
+    a: Vec3,
+    b: Vec3,
+    flat: f64,
+) -> Result<(Vec2, Vec2, Vec2), LineInPlane> {
+    let d = b - a;
+    let l = d.length();
+    if !(l.is_finite() && l > 0.0) {
+        return Err(LineInPlane::NoLength);
+    }
+    let u = d * (1.0 / l);
+    if u.dot(p.normal()).abs() > flat {
+        return Err(LineInPlane::NotParallel);
+    }
+    // Nearly unit already: u lies in the plane to within `flat`.
+    let u2 = Vec2::new(u.dot(p.x), u.dot(p.y));
+    Ok((p.to_local(a), p.to_local(b), u2 / u2.length()))
+}
+
+/// How the line from `a` to `b`, of unit direction `u`, sits at the origin, to within `tol`: its
+/// direction away from the origin and whether it runs through it. Through (`u`, `true`) when the
+/// origin lies within `tol` of the line and inside it by more than `tol` from both ends; else a
+/// line starting at the origin (`a` within `tol` of it: `u`) or ending there (`b`: `-u`), not
+/// through. `None` when it does neither (or a number is not finite).
+#[must_use]
+pub fn line_at_origin(a: Vec2, b: Vec2, u: Vec2, tol: f64) -> Option<(Vec2, bool)> {
+    if ![a.x, a.y, b.x, b.y, u.x, u.y, tol]
+        .iter()
+        .all(|v| v.is_finite())
+    {
+        return None;
+    }
+    let near = |p: Vec2| p.length() <= tol;
+    let crosses = a.cross(u).abs() <= tol && a.dot(u) < -tol && b.dot(u) > tol;
+    if crosses {
+        Some((u, true))
+    } else if near(a) {
+        Some((u, false))
+    } else if near(b) {
+        Some((-u, false))
+    } else {
+        None
+    }
+}
+
+/// The map from the world into a member's frame at `p`'s origin: x along the in-plane unit `dir`,
+/// y its left normal in the plane, z the plane's normal. Column-major: `m[column][row]`, the
+/// translation in `m[3]`, so `local[r] = m[0][r] x + m[1][r] y + m[2][r] z + m[3][r]`.
+#[must_use]
+pub fn member_frame(p: &Plane, dir: Vec2) -> [[f64; 4]; 4] {
+    let (o, z) = (p.origin, p.normal());
+    let x = p.x * dir.x + p.y * dir.y;
+    let y = z.cross(x);
+    [
+        [x.x, y.x, z.x, 0.0],
+        [x.y, y.y, z.y, 0.0],
+        [x.z, y.z, z.z, 0.0],
+        [-x.dot(o), -y.dot(o), -z.dot(o), 1.0],
+    ]
+}
+
+/// `p` moved `by` along its normal (`x × y`), its axes kept. Like
+/// [`PlaneGeom::offset`](crate::plane_geom::PlaneGeom::offset), but through [`plane_point`]: its
+/// origin can differ from `offset`'s in the sign of a zero, and the plate's layouts keep these
+/// bits.
+#[must_use]
+pub fn lifted(p: &Plane, by: f64) -> Plane {
+    Plane {
+        origin: plane_point(p, Vec2::new(0.0, 0.0), by),
+        ..*p
+    }
+}
+
+/// The mean of the pairwise meets of `lines` (each its two ends and its unit direction), parallel
+/// pairs skipped; `None` when no pair meets.
+#[must_use]
+pub fn meets_mean(lines: &[(Vec2, Vec2, Vec2)]) -> Option<Vec2> {
+    let (mut sum, mut count) = (Vec2::new(0.0, 0.0), 0.0);
+    for (i, &(p, _, u)) in lines.iter().enumerate() {
+        for &(q, _, v) in lines.iter().skip(i + 1) {
+            if let Some(x) = lines_meet(p, u, q, v) {
+                sum += x;
+                count += 1.0;
+            }
+        }
+    }
+    (count > 0.0).then(|| sum * (1.0 / count))
+}
+
+/// Whether every one of `lines` (each its two ends and its unit direction) passes within `tol` of
+/// `q`, as an infinite line; `false` for a `q` that is not finite, unless `lines` is empty (then
+/// `true`).
+#[must_use]
+pub fn lines_pass_near(lines: &[(Vec2, Vec2, Vec2)], q: Vec2, tol: f64) -> bool {
+    lines.iter().all(|&(p, _, u)| (q - p).cross(u).abs() <= tol)
+}
+
+/// Whether any two of `points` are no more than `d` apart.
+// ponytail: every pair, O(n²) in the point count; sort along x first if callers pass thousands.
+#[must_use]
+pub fn any_pair_within(points: &[Vec2], d: f64) -> bool {
+    points
+        .iter()
+        .enumerate()
+        .any(|(i, a)| points.iter().skip(i + 1).any(|b| a.distance(*b) <= d))
+}
+
+/// A circle of `radius` about each of `centres`, clockwise: one full arc from angle 0. None for a
+/// radius that is not positive and finite.
+#[must_use]
+pub fn circle_loops(centres: &[Vec2], radius: f64) -> Vec<Loop2> {
+    if !(radius > 0.0 && radius.is_finite()) {
+        return Vec::new();
+    }
+    centres
+        .iter()
+        .map(|&center| Loop2 {
+            segs: vec![Seg2::Arc {
+                center,
+                radius,
+                start: 0.0,
+                sweep: -TAU,
+            }],
+        })
+        .collect()
 }

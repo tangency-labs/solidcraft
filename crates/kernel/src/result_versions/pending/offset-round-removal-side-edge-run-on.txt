@@ -1,0 +1,1 @@
+offset: Delete Face of a round whose side edge (a line or a circle) is too short to reach the new corner runs that edge on along its own line or circle, where it joined a fitted intersection or refused

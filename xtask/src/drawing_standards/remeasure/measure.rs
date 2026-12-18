@@ -90,6 +90,9 @@ pub struct KernelSphere {
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 pub struct KernelCone {
     pub half_angle_deg: f64,
+    /// The cone's axis, which an angle to it reads (#33251).
+    #[serde(default)]
+    pub axis: Option<[f64; 3]>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
@@ -163,8 +166,8 @@ enum DimensionKind {
         reading: Reading,
     },
     Angle {
-        a: ModelEdge,
-        b: ModelEdge,
+        a: AngleArm,
+        b: AngleArm,
         reading: Reading,
         #[serde(default)]
         other_side: bool,
@@ -271,6 +274,14 @@ struct ModelEdge {
 struct ModelFace {
     body: String,
     name: String,
+}
+
+/// An angle's line (#33251): an edge, saved bare, or `{axis: face}`, a cylinder's or cone's axis.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+enum AngleArm {
+    Edge(ModelEdge),
+    Axis { axis: ModelFace },
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -673,10 +684,8 @@ fn remeasure_kind(
             Ok(ExactMeasured::Single(measure_linear(basis, a, b, *direction, *reading)?))
         }
         DimensionKind::Angle { a, b, reading, other_side } => {
-            let ea = resolve_edge(a, bodies)?;
-            let eb = resolve_edge(b, bodies)?;
-            let va = edge_direction(ea)?;
-            let vb = edge_direction(eb)?;
+            let va = arm_direction(a, bodies)?;
+            let vb = arm_direction(b, bodies)?;
             let rad = measure_angle(basis, va, vb, *reading, *other_side)?;
             Ok(ExactMeasured::Single(rad.to_degrees()))
         }
@@ -965,6 +974,19 @@ fn direction_unit_2d(basis: &ViewBasis, first: [f64; 3], last: [f64; 3], dir: Li
 fn from_origin_line_2d(basis: &ViewBasis, origin: [f64; 3], targets: &[[f64; 3]], dir: LinearDirection) -> Result<[f64; 2], String> {
     let last = *targets.last().ok_or("no targets")?;
     direction_unit_2d(basis, origin, last, dir)
+}
+
+/// An angle's line's unit direction: its edge's, or its cylinder's or cone's axis.
+fn arm_direction(arm: &AngleArm, bodies: &BTreeMap<String, KernelBody>) -> Result<[f64; 3], String> {
+    match arm {
+        AngleArm::Edge(edge) => edge_direction(resolve_edge(edge, bodies)?),
+        AngleArm::Axis { axis: face } => {
+            let f = resolve_face(face, bodies)?;
+            let axis = f.cylinder.map(|cyl| cyl.axis).or_else(|| f.cone.and_then(|cone| cone.axis));
+            let axis = axis.ok_or_else(|| format!("face '{}' on '{}' has no cylinder or cone axis in the bundle", face.name, face.body))?;
+            norm3(axis).ok_or_else(|| "degenerate axis".to_string())
+        }
+    }
 }
 
 fn edge_direction(e: &KernelEdge) -> Result<[f64; 3], String> {

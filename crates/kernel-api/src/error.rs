@@ -48,6 +48,14 @@ pub enum KernelError {
     /// shown like any feature that isn't supported yet.
     #[error("the operation failed: not supported yet: {0}")]
     TooLarge(String),
+    /// A sheet loft whose strip between curve `curve` of section `section` and the same curve of
+    /// the section after it has no area: the two lie on one straight line, so the skin through
+    /// them is a line, not a surface (both counted from 0). With `column`, the skin is of a degree
+    /// above 1 and passes through that curve of every section, so the whole column lies on the
+    /// line (`section` is 0 then). Shown like any feature that isn't supported yet; a caller with
+    /// another construction may build it that way.
+    #[error("the operation failed: {}", strip_words(*.section, *.curve, *.column))]
+    DegenerateStrip { section: usize, curve: usize, column: bool },
     /// The vendored kernel panicked; the model is unchanged.
     #[error("kernel internal error: {0}")]
     Internal(String),
@@ -81,6 +89,17 @@ pub enum KernelError {
     /// asks for no fallback to solidcore (`SOLIDCRAFT_KERNEL_FALLBACK=refuse`, a measurement).
     #[error("the operation failed: {op}: the kernel {kernel} {why}, and this run takes no fallback to solidcore")]
     Refused { op: String, kernel: String, why: String },
+}
+
+/// The words of [`KernelError::DegenerateStrip`] after "the operation failed: ".
+pub fn strip_words(section: usize, curve: usize, column: bool) -> String {
+    // A skin through three or more sections passes through the whole column.
+    let which = if column {
+        format!("curve {} of every section", curve.saturating_add(1))
+    } else {
+        format!("curve {} of sections {} and {}", curve.saturating_add(1), section.saturating_add(1), section.saturating_add(2))
+    };
+    format!("not supported yet: a loft strip with no area: {which} lies on one straight line")
 }
 
 /// An order the kernels do not build (`Continuity::built_by`) is invalid input.
@@ -213,6 +232,7 @@ impl From<KernelError> for BackendError {
             KernelError::Dome(r) => BackendError::Failed(r.to_string()),
             KernelError::WallFolds { op, largest, at } => BackendError::Invalid(fold_words(&op, &largest, &at)),
             KernelError::Datum(r) => BackendError::Invalid(r.to_string()),
+            KernelError::DegenerateStrip { section, curve, column } => BackendError::Failed(strip_words(section, curve, column)),
             KernelError::Refused { op, kernel, why } => {
                 BackendError::Failed(format!("{op}: the kernel {kernel} {why}, and this run takes no fallback to solidcore"))
             }

@@ -468,6 +468,50 @@ fn an_extruded_arc_is_its_cylinder_however_its_weights_are_scaled() {
     assert!(frame.origin[0].abs() <= 1e-12 && frame.origin[2].abs() <= 1e-12, "centre {:?}", frame.origin);
 }
 
+/// Elevate the homogeneous quadratic quarter circle to degree three:
+/// Q0=P0, Q1=(P0+2P1)/3, Q2=(2P1+P2)/3, Q3=P2.
+/// End weights are one and the two inner weights are equal.
+fn cubic_extruded_arc(non_circular: bool) -> Record {
+    let r = 7.0;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let quadratic = [[r, 0.0, 0.0, 1.0], [r * w, 0.0, r * w, w], [0.0, 0.0, r, 1.0]];
+    let mut row = [
+        quadratic[0],
+        std::array::from_fn(|k| (quadratic[0][k] + 2.0 * quadratic[1][k]) / 3.0),
+        std::array::from_fn(|k| (2.0 * quadratic[1][k] + quadratic[2][k]) / 3.0),
+        quadratic[2],
+    ];
+    if non_circular {
+        // Preserve symmetric weights and end points, but move the inner Cartesian
+        // poles radially by changing their weights alone. This is no circular arc.
+        row[1][3] *= 1.01;
+        row[2][3] *= 1.01;
+    }
+    let mut record = extruded_arc([([r, 0.0], 1.0), ([r, r], w), ([0.0, r], 1.0)], 3.0);
+    record.faces[0].surface = Surface::RationalSpline {
+        u_knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        v_knots: vec![0.0, 0.0, 3.0, 3.0],
+        homogeneous: row.into_iter().map(|p @ [x, y, z, w]| vec![p, [x, y + 3.0 * w, z, w]]).collect(),
+    };
+    record
+}
+
+#[test]
+fn a_non_circular_symmetric_rational_cubic_extrusion_stays_a_spline() {
+    let record = cubic_extruded_arc(true);
+    let made = analytic::analytic(&record).expect("a non-circular cubic must not refuse the B-rep");
+    assert!(matches!(made.faces[0].surface, Surface::RationalSpline { .. }));
+    assert_eq!(made.faces[0].surface, record.faces[0].surface);
+}
+
+#[test]
+fn a_degree_elevated_circular_cubic_extrusion_is_its_cylinder() {
+    let record = cubic_extruded_arc(false);
+    let made = analytic::analytic(&record).unwrap();
+    let Surface::Cylinder { radius, .. } = made.faces[0].surface else { panic!("expected a cylinder") };
+    assert!((radius - 7.0).abs() <= 1e-12, "radius {radius}");
+}
+
 /// A spline face with a vertex loop stays the spline it is, even on an exact circular arc: an
 /// SMLib cylinder takes no vertex loop, and the loop has no pcurve to bound a cylinder's range.
 /// SMLib's fillet leaves such a loop where a blend closes to a point on a spline face; the

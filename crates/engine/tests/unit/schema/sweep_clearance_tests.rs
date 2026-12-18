@@ -19,6 +19,7 @@ fn a_sweep_replies_as_its_output_schema_says() {
     let schema = output_schema_for::<SweepClearance>();
     let schema = schema.as_value();
     let reply = SweepClearance {
+        intended: Vec::new(),
         pairs: vec![
             SweepPair {
                 a: "A".into(),

@@ -12,13 +12,17 @@
 //! corner whose tolerance covers its gap) may hold a whole edge of the other operand, which is
 //! then one point in the result, and is squeezed before the boolean (`squeezed_into_balls`).
 
+use std::collections::BTreeMap;
+
 use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::ellipse::RadialSupport;
 use crate::curve::from_parameters::zone_tolerance;
 use crate::error::Result;
 use crate::geom::certified::{distance, UNDERFLOW_ROOT};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{
-    coincidence_tol_3d, size_estimate_to_zone_tol_3d, USE_DEFAULT, ZONE_TOL_3D,
+    coincidence_reach_3d, coincidence_tol_3d, size_estimate_to_zone_tol_3d, zone_reach_3d,
+    USE_DEFAULT, ZONE_TOL_3D,
 };
 use crate::kernel::Kernel;
 use crate::math::Point3;
@@ -143,23 +147,139 @@ fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Re
     Ok(smallest)
 }
 
-/// Both operands must represent their own geometry at the finer resolution. Each
-/// keeps any larger tolerance its actual edge and vertex gaps require.
+type CircularRims = BTreeMap<[u64; 3], Vec<(RadialSupport, Point3, f64)>>;
+const OP_DISTINCT_RIMS: &str = "boolean::operand_tolerances::distinct_circular_rims";
+
+/// A cap on a cylindrical wall. The wall continues at the rim's radius. On a sphere or
+/// another varying-radius support, a radial gap at the cap can close immediately beside it.
+fn is_cylindrical_cap_rim(body: &Brep, id: EdgeId, axis: Point3) -> Result<bool> {
+    let faces = edge::faces(body, id, None)?;
+    let [first, second] = faces.as_slice() else {
+        return Ok(false);
+    };
+    let kind = |face| -> Result<_> { Ok(body.face(face)?.surface.as_ref().map(Surface::kind)) };
+    let ((Some(SurfaceKind::Plane(_)), Some(SurfaceKind::Cone(cylinder)))
+    | (Some(SurfaceKind::Cone(cylinder)), Some(SurfaceKind::Plane(_)))) =
+        (kind(*first)?, kind(*second)?)
+    else {
+        return Ok(false);
+    };
+    // The closed circle already supplies the rim plane. A fitted cap plane need not
+    // reproduce its normal bit for bit. The finer-zone check validates both face trims.
+    let wall_axis = cylinder.rev().position().z_axis();
+    Ok(cylinder.is_cylinder_class() && (wall_axis == axis || wall_axis == -axis))
+}
+
+/// Closed circular ends of cylindrical walls grouped by their exact centre.
+fn circular_rims(k: &Kernel, body: &Brep) -> Result<CircularRims> {
+    let mut rims = CircularRims::new();
+    for id in body.edges().ids() {
+        k.check_cancelled(OP_DISTINCT_RIMS)?;
+        let edge = body.edge(id)?;
+        let Some(curve) = edge.curve.as_ref() else {
+            continue;
+        };
+        let CurveKind::Ellipse(circle) = curve.kind() else {
+            continue;
+        };
+        let radius = circle.radius();
+        if !(circle.is_circle_class() && circle.radius_y == radius && radius > 0.0) {
+            continue;
+        }
+        let (start, end) = edge::start_end_vertices(body, id)?;
+        if start.is_none() || start != end {
+            continue;
+        }
+        let axis = circle.position.z_axis();
+        if !is_cylindrical_cap_rim(body, id, axis)? {
+            continue;
+        }
+        let Some(radial) = RadialSupport::curve(curve) else {
+            continue;
+        };
+        let center = circle.position.origin();
+        let coords = [center.x, center.y, center.z];
+        if !coords.into_iter().all(f64::is_finite) {
+            continue;
+        }
+        let key = coords.map(|x| (x + 0.0).to_bits());
+        rims.entry(key)
+            .or_default()
+            .push((radial, axis, edge.tolerance));
+    }
+    Ok(rims)
+}
+
+/// Two concentric rims in one plane are separated everywhere by their radius difference.
+/// Where that gap fits inside the imprint's search band, the imprint can put the outer rim on
+/// the inner rim's disc and discard the material between them. Lower the working zone only
+/// for a positive gap proved after rounding, keeping exact coincidences as contacts.
+fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
+    let mut smallest = f64::INFINITY;
+    let b_rims = circular_rims(k, b)?;
+    if b_rims.is_empty() {
+        return Ok(smallest);
+    }
+    for (center, rims) in circular_rims(k, a)? {
+        k.check_cancelled(OP_DISTINCT_RIMS)?;
+        let Some(other_rims) = b_rims.get(&center) else {
+            continue;
+        };
+        for (rim, normal, tol) in rims {
+            for &(other, other_normal, other_tol) in other_rims {
+                k.check_cancelled(OP_DISTINCT_RIMS)?;
+                if normal != other_normal && normal != -other_normal {
+                    continue;
+                }
+                let Some((separation, size)) = rim.concentric_separation(other) else {
+                    continue;
+                };
+                // The imprint can find an end vertex within the sum of its tolerance and
+                // the source zone, even when the rims themselves are already distinct.
+                let reach = coincidence_reach_3d(k, tol, other_tol, size)
+                    .max(zone_reach_3d(tol + other_tol, size));
+                if separation <= reach {
+                    smallest = smallest.min(separation);
+                }
+            }
+        }
+    }
+    Ok(smallest)
+}
+
 fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     let zone = a.tolerance().min(b.tolerance());
     let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
     let second = distinct_corner_feet(k, b, &Balls::of(a)?, zone)?;
-    let need = zone_tolerance(FEATURE_MARGIN * first.min(second));
-    if need < zone && valid_at_zone(k, a, need)? && valid_at_zone(k, b, need)? {
-        tightened(k, a, need)?;
-        tightened(k, b, need)?;
+    tighten_for_clearance(k, a, b, first.min(second))
+}
+
+/// Both operands must validate at their resulting zones before either is changed.
+/// An operand already within the clearance budget keeps its tolerances.
+fn tighten_for_clearance(k: &mut Kernel, a: &mut Brep, b: &mut Brep, clearance: f64) -> Result<()> {
+    let need = zone_tolerance(FEATURE_MARGIN * clearance);
+    let refine_a = need < a.tolerance();
+    let refine_b = need < b.tolerance();
+    if need > 0.0
+        && (refine_a || refine_b)
+        && valid_at_zone(k, a, need)?
+        && valid_at_zone(k, b, need)?
+    {
+        if refine_a {
+            tightened(k, a, need)?;
+        }
+        if refine_b {
+            tightened(k, b, need)?;
+        }
     }
     Ok(())
 }
 
 fn valid_at_zone(k: &mut Kernel, body: &Brep, zone: f64) -> Result<bool> {
     let mut trial = brep_copy(k, body)?;
-    tightened(k, &mut trial, zone)?;
+    if zone < trial.tolerance() {
+        tightened(k, &mut trial, zone)?;
+    }
     match check_brep(k, &mut trial, CheckLevel::Level2) {
         Ok(c) => Ok(c.is_valid()),
         Err(e) if e.is_unported_or_cancelled() => Err(e),
@@ -192,14 +312,17 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 }
 
 /// `a` and `b`, the operands of a boolean, made to agree on what each one's tolerance resolves:
-/// on the whole body's tolerance where the two are far apart ([`tightened_to_finer`]), then at
-/// a vertex of one whose tolerance holds a whole edge of the other ([`squeezed_into_balls`]).
+/// on the whole body's tolerance where the two are far apart ([`tightened_to_finer`]), where
+/// distinct boundaries require a finer imprint ([`tighten_for_clearance`]), then at a vertex
+/// whose tolerance holds a whole edge of the other body ([`squeezed_into_balls`]).
 ///
 /// # Errors
-/// Those of [`tightened_to_finer`] and [`squeezed_into_balls`].
+/// Those of the topology walks, tolerance checks and squeezes.
 pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     tightened_to_finer(k, a, b)?;
     resolve_distinct_corner_feet(k, a, b)?;
+    let rim_clearance = distinct_circular_rims(k, a, b)?;
+    tighten_for_clearance(k, a, b, rim_clearance)?;
     squeezed_into_balls(k, b, a)?;
     squeezed_into_balls(k, a, b)
 }
@@ -527,6 +650,53 @@ fn tightened(k: &mut Kernel, b: &mut Brep, zone: f64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fine_tool_does_not_prevent_refining_the_stock_rim() {
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let at = Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let gap = 1.0 / 131_072.0;
+        let fine_zone = 1e-7;
+        let mut stock = create_cylinder(&mut k, at, 10_000.0, 30_000.0).unwrap();
+        let mut tool =
+            create_cylinder(&mut k, at + 15_000.0 * Point3::Z, 10_000.0 - gap, 15_000.0).unwrap();
+        tightened(&mut k, &mut tool, fine_zone).unwrap();
+        assert!(shortest_edge(&tool).unwrap() * FEATURE_MARGIN > stock.tolerance());
+
+        matched_tolerances(&mut k, &mut stock, &mut tool).unwrap();
+        // The rim rule budgets one quarter of the radial gap for the
+        // intersection tolerance. The body zone is half of that.
+        assert!(
+            stock.tolerance() <= gap / 8.0,
+            "stock zone {}, radial gap {gap}",
+            stock.tolerance()
+        );
+        assert_eq!(tool.tolerance(), fine_zone);
+    }
+
+    #[test]
+    fn the_rim_search_polls_even_when_the_centres_are_all_distinct() {
+        use crate::error::SolidError;
+        use crate::kernel::CancelToken;
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let a = create_cylinder(&mut k, Point3::ZERO, 2.0, 3.0).unwrap();
+        let b = create_cylinder(&mut k, Point3::new(1.0, 0.0, 0.0), 2.0, 3.0).unwrap();
+        // The build of the two lookups consumes one poll per edge. The next poll
+        // must come from the search, even though no centre has a partner.
+        let edges = a.edges().ids().count() + b.edges().ids().count();
+        k.set_cancel_token(CancelToken::with_fuel(u64::try_from(edges).unwrap()));
+        assert!(matches!(
+            distinct_circular_rims(&k, &a, &b),
+            Err(SolidError::OutOfFuel {
+                operation: OP_DISTINCT_RIMS,
+                ..
+            })
+        ));
+    }
 
     /// Only the displaced diagonal corner has two distinct interior feet within
     /// the wide search band. A point on a single edge or its end keeps that contact.

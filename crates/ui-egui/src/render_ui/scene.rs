@@ -80,7 +80,7 @@ fn section(app: &mut SolveApp, rows: &mut Rows<'_>, key: &str) -> bool {
     }];
     let row = node_row(
         rows,
-        Spec { key: &id, ..Default::default() },
+        Spec { key: &id, item: key == "lights", class: browser::class::RENDER, ..Default::default() },
         Row {
             label: &label,
             name: true,
@@ -180,7 +180,7 @@ pub(crate) fn sections(app: &mut SolveApp, rows: &mut Rows<'_>) {
     let environment_label = tr!(app, "render.tree_environment").to_string();
     let row = node_row(
         rows,
-        Spec { key: "render_environment", ..Default::default() },
+        Spec { key: "render_environment", item: true, class: browser::class::RENDER, ..Default::default() },
         Row {
             label: &environment_label,
             name: true,
@@ -213,7 +213,7 @@ pub(crate) fn sections(app: &mut SolveApp, rows: &mut Rows<'_>) {
             let light_key = format!("render_light:{id}");
             let row = node_row(
                 rows,
-                Spec { key: &light_key, ..Default::default() },
+                Spec { key: &light_key, item: true, class: browser::class::RENDER, ..Default::default() },
                 Row {
                     depth: 1,
                     label: &label,
@@ -253,7 +253,7 @@ pub(crate) fn sections(app: &mut SolveApp, rows: &mut Rows<'_>) {
             let shot_key = format!("render_shot:{name}");
             let row = node_row(
                 rows,
-                Spec { key: &shot_key, ..Default::default() },
+                Spec { key: &shot_key, item: true, class: browser::class::RENDER, ..Default::default() },
                 Row {
                     depth: 1,
                     label: &name,
@@ -271,7 +271,11 @@ pub(crate) fn sections(app: &mut SolveApp, rows: &mut Rows<'_>) {
             }
             if row.clicked || row.radio {
                 select(app, "shot", Some(&name));
-                super::switch_shot(app, name.clone());
+                // An arrow key only selects the shot: switching to it restores its camera and may
+                // ask about the current shot's changes, which a click or the radio does.
+                if !row.keyed {
+                    super::switch_shot(app, name.clone());
+                }
             }
             if let Some(response) = row.resp {
                 let items: Vec<_> = [
@@ -300,7 +304,7 @@ pub(crate) fn output(app: &mut SolveApp, rows: &mut Rows<'_>) {
     let subtitle = format!("{size} · {format}");
     let row = node_row(
         rows,
-        Spec { key: "render_output", ..Default::default() },
+        Spec { key: "render_output", item: true, class: browser::class::RENDER, ..Default::default() },
         Row {
             label: tr!(app, "render.tree_output"),
             icon: "render_image",
@@ -325,7 +329,7 @@ pub(crate) fn output(app: &mut SolveApp, rows: &mut Rows<'_>) {
         let child_key = format!("render_output_child:{kind}");
         let row = node_row(
             rows,
-            Spec { key: &child_key, ..Default::default() },
+            Spec { key: &child_key, item: true, class: browser::class::RENDER, ..Default::default() },
             Row {
                 depth: 1,
                 label: app.tr_by_id(key),
@@ -378,7 +382,7 @@ fn wear(app: &mut SolveApp, rows: &mut Rows<'_>) {
     let subtitle = wear_subtitle(app);
     let row = node_row(
         rows,
-        Spec { key: "render_wear", ..Default::default() },
+        Spec { key: "render_wear", item: true, class: browser::class::RENDER, ..Default::default() },
         Row {
             depth: 1,
             label: tr!(app, "render.wear_title"),
@@ -422,7 +426,7 @@ pub(crate) fn objects(app: &mut SolveApp, rows: &mut Rows<'_>, hover_bodies: &mu
         );
         let row = node_row(
             rows,
-            Spec { key: &key, ..Default::default() },
+            Spec { key: &key, item: true, class: browser::class::RENDER, ..Default::default() },
             Row {
                 depth: 1,
                 label: &label,
@@ -478,7 +482,7 @@ pub(crate) fn objects(app: &mut SolveApp, rows: &mut Rows<'_>, hover_bodies: &mu
                 let object_key = format!("{key}/{name}");
                 let row = node_row(
                     rows,
-                    Spec { key: &object_key, ..Default::default() },
+                    Spec { key: &object_key, item: true, class: browser::class::RENDER, ..Default::default() },
                     Row {
                         depth: 2,
                         label: &name,
@@ -495,7 +499,7 @@ pub(crate) fn objects(app: &mut SolveApp, rows: &mut Rows<'_>, hover_bodies: &mu
                 if row.clicked {
                     let _ = app.run(
                         "select.set",
-                        json!({"items":[Sel::Body {name:name.clone()}],"add":rows.ui().input(|i|i.modifiers.command || i.modifiers.ctrl)}),
+                        json!({"items":[Sel::Body {name:name.clone()}],"add":!row.keyed && rows.ui().input(|i|i.modifiers.command || i.modifiers.ctrl)}),
                     );
                 }
                 if row.eye {

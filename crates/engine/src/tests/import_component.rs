@@ -690,6 +690,123 @@ fn a_flattened_step_assembly_is_one_component_of_bodies_where_the_file_places_th
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A file inserted again, flattened, after the bodies of its earlier nested import were removed:
+/// bodies whose names still carry `body_components` / `body_offsets` entries from the earlier
+/// import take fresh names (`Base (2)`, `Pin (2)`), so all 6 go in the new import's own component
+/// where the file places them while the shared entries — and earlier features that depend on them,
+/// such as component envelopes of `Base` and `Pin` — stay unchanged across full rebuilds.
+#[test]
+fn a_flattened_import_keeps_its_bodies_when_an_earlier_part_had_their_names() {
+    let dir = temp_dir("flatten-again");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let earlier = body_names(&s);
+    // Earlier features that read the first import's bodies through `body_components` and
+    // `body_offsets`: envelopes of the `Base` and `Pin` subcomponents.
+    let base_env_feat = run(&mut s, "solid.bounding_solid", json!({"component": "Base", "body_name": "BaseEnvelope"}))["feature"].as_u64().unwrap();
+    let pin_env_feat = run(&mut s, "solid.bounding_solid", json!({"component": "Pin", "body_name": "PinEnvelope"}))["feature"].as_u64().unwrap();
+    let body_box = |s: &Session, name: &str| key(solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().bbox);
+    let base_env_before = body_box(&s, "BaseEnvelope");
+    let pin_env_before = body_box(&s, "PinEnvelope");
+    let old_components = s.doc.body_components.clone();
+    let old_offsets = s.doc.body_offsets.clone();
+    assert!(old_components.contains_key("Base") && old_components.contains_key("Pin"), "{old_components:?}");
+    assert!(!old_offsets.is_empty(), "nested import records offsets");
+
+    run(&mut s, "solid.remove", json!({"bodies": earlier}));
+    assert_eq!(body_names(&s), ["BaseEnvelope", "PinEnvelope"]);
+
+    let r = run(&mut s, "file.insert_step", json!({"path": path, "flatten": true}));
+    let (top, feature) = (r["component"].as_u64().unwrap(), r["feature"].as_u64().unwrap());
+    let state = s.model.state();
+    let built: Vec<&solidcraft_doc::ModelBody> = state.bodies.iter().filter(|b| b.feature == feature).collect();
+    assert_eq!(built.len(), 6, "{r}");
+    for b in &built {
+        assert!(!old_components.contains_key(&b.name) && !old_offsets.contains_key(&b.name), "{} must not reuse a stale entry", b.name);
+        assert_eq!(s.doc.model_body_component(b), top, "{} is in the import's component", b.name);
+        assert!(s.doc.model_body_offset(b).is_none(), "{} keeps the file's frame", b.name);
+    }
+    let mut built_names: Vec<String> = built.iter().map(|b| b.name.clone()).collect();
+    built_names.sort();
+    assert_eq!(built_names, ["Arm: Beam", "Arm: Beam (2)", "Arm: Pin", "Arm: Pin (2)", "Base (2)", "Pin (2)"]);
+    // Shared ownership/offset entries for earlier timeline states are untouched.
+    assert_eq!(s.doc.body_components, old_components);
+    assert_eq!(s.doc.body_offsets, old_offsets);
+    let list = components(&mut s);
+    let own = list.iter().find(|c| c["id"] == top).unwrap()["bodies"].as_array().unwrap().len();
+    assert_eq!(own, 6, "{list:?}");
+    // Each body of the new import once, where the file puts it.
+    let mut import_boxes: Vec<[i64; 6]> = s
+        .world_state()
+        .unwrap()
+        .bodies
+        .iter()
+        .filter(|b| b.feature == feature)
+        .map(|b| key(solidcraft_kernel::measure(&b.body).unwrap().bbox))
+        .collect();
+    import_boxes.sort();
+    assert_eq!(import_boxes, file_boxes(&path));
+
+    // Rebuilding the whole timeline keeps both earlier envelopes valid and unchanged.
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert!(s.model.result(base_env_feat).and_then(|r| r.error.as_deref()).is_none(), "{:?}", s.model.result(base_env_feat));
+    assert!(s.model.result(pin_env_feat).and_then(|r| r.error.as_deref()).is_none(), "{:?}", s.model.result(pin_env_feat));
+    assert_eq!(body_box(&s, "BaseEnvelope"), base_env_before);
+    assert_eq!(body_box(&s, "PinEnvelope"), pin_env_before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Inserting the same STEP assembly again (nested, not flattened) after removing the earlier
+/// import's bodies also leaves the earlier entries in `body_components` / `body_offsets` untouched
+/// by giving the new bodies fresh names, so earlier component envelopes stay unchanged.
+#[test]
+fn a_nested_reimport_keeps_earlier_component_envelopes_unchanged() {
+    let dir = temp_dir("nested-again");
+    let path = rig_file(&dir);
+    let mut s = Session::default();
+    run(&mut s, "file.insert_step", json!({"path": path}));
+    let earlier = body_names(&s);
+    let base_env_feat = run(&mut s, "solid.bounding_solid", json!({"component": "Base", "body_name": "BaseEnvelope"}))["feature"].as_u64().unwrap();
+    let pin_env_feat = run(&mut s, "solid.bounding_solid", json!({"component": "Pin", "body_name": "PinEnvelope"}))["feature"].as_u64().unwrap();
+    let body_box = |s: &Session, name: &str| key(solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().bbox);
+    let base_env_before = body_box(&s, "BaseEnvelope");
+    let pin_env_before = body_box(&s, "PinEnvelope");
+    let old_components = s.doc.body_components.clone();
+    let old_offsets = s.doc.body_offsets.clone();
+
+    run(&mut s, "solid.remove", json!({"bodies": earlier}));
+    let r = run(&mut s, "file.insert_step", json!({"path": path}));
+    let feature = r["feature"].as_u64().unwrap();
+    let mut built_names: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == feature).map(|b| b.name.clone()).collect();
+    built_names.sort();
+    assert_eq!(built_names, ["Base (2)", "Beam (2)", "Pin (2)"]);
+    // Every earlier mapping still points to the first import's component and offset.
+    for (name, comp) in &old_components {
+        assert_eq!(s.doc.body_components.get(name), Some(comp), "{name}");
+    }
+    for (name, mat) in &old_offsets {
+        assert_eq!(s.doc.body_offsets.get(name), Some(mat), "{name}");
+    }
+    let mut import_boxes: Vec<[i64; 6]> = s
+        .world_state()
+        .unwrap()
+        .bodies
+        .iter()
+        .filter(|b| b.feature == feature)
+        .map(|b| key(solidcraft_kernel::measure(&b.body).unwrap().bbox))
+        .collect();
+    import_boxes.sort();
+    assert_eq!(import_boxes, file_boxes(&path));
+
+    run(&mut s, "timeline.compute_all", json!({}));
+    assert!(s.model.result(base_env_feat).and_then(|r| r.error.as_deref()).is_none(), "{:?}", s.model.result(base_env_feat));
+    assert!(s.model.result(pin_env_feat).and_then(|r| r.error.as_deref()).is_none(), "{:?}", s.model.result(pin_env_feat));
+    assert_eq!(body_box(&s, "BaseEnvelope"), base_env_before);
+    assert_eq!(body_box(&s, "PinEnvelope"), pin_env_before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// `flatten` with `reader: "cadmpeg"`: the records route's product tree is flattened the same
 /// way, every placement a body of the import's one component where the file places it, named
 /// after its part as with SolidCraft's reader, and it rebuilds to the same bodies.

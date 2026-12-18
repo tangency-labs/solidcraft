@@ -1341,6 +1341,52 @@ fn window_is_one_and_a_half_cards_wide_with_its_actions_in_both_themes() {
     solidcraft_theme::set_dark(previous);
 }
 
+/// #33158. Design Properties at 125% on the right edge. Its content can measure
+/// half a pixel wider on alternate frames. The title must stay on the same pixel.
+#[test]
+fn a_right_aligned_window_keeps_its_painted_corner_at_fractional_scale() {
+    let scale = 1.25;
+    let half_pixel = 0.5 / scale;
+    for width in [1024.0, 1120.0] {
+        let ctx = crate::test_support::context();
+        ctx.options_mut(|options| options.max_passes = 1.try_into().unwrap());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, 720.0));
+        let id = egui::Id::unique("fractional_window");
+        let pivot = egui::Align2::RIGHT_TOP;
+        // The remembered left edge is halfway between pixels. At the wider size
+        // the right edge runs half a pixel past the screen, so egui moves it in.
+        let at = egui::pos2(screen.right(), 40.0);
+        let state = egui::containers::AreaState {
+            pivot,
+            pivot_pos: Some(at + egui::vec2(half_pixel, 0.0)),
+            size: Some(egui::vec2(394.0 + half_pixel, 100.0)),
+            ..Default::default()
+        };
+        ctx.memory_mut(|m| m.areas_mut().set_state(egui::LayerId::new(egui::Order::Middle, id), state));
+        let mut left = Vec::new();
+        for frame in 0..6 {
+            let viewport = egui::ViewportInfo { native_pixels_per_point: Some(scale), ..Default::default() };
+            let input = egui::RawInput {
+                screen_rect: Some(screen),
+                viewports: std::iter::once((egui::ViewportId::ROOT, viewport)).collect(),
+                ..Default::default()
+            };
+            registry::clear_handles();
+            crate::test_support::raw_frame(&ctx, input, |root| {
+                let outer = if frame % 2 == 0 { 394.0 } else { 394.0 + half_pixel };
+                let margin = Panel::card_frame(root.ctx()).total_margin().sum().x;
+                Window::new(id, "settings", "Design Properties").placed(pivot, at).surface(root.ctx(), false, |ui| {
+                    ui.set_width(outer - margin);
+                    header(ui, "settings", "Design Properties", || {});
+                    (false, Action::None)
+                });
+            });
+            left.push((registry::rect_of("dialog:header").unwrap().left() * scale).round());
+        }
+        assert!(left.windows(2).all(|pair| pair[0] == pair[1]), "title moved on a {width} pt screen: {left:?}");
+    }
+}
+
 #[test]
 fn escape_closes_a_window_unless_it_keeps_the_card_open() {
     for keep in [false, true] {

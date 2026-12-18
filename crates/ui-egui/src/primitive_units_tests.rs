@@ -1010,6 +1010,24 @@ fn wedge_dialog_makes_a_wedge_and_edits_it_into_a_prismatoid() {
     let (_, params) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
     assert_eq!(params["corner"], json!(["10 mm", "20 mm", "30 mm"]));
     assert_eq!(params["operation"], json!("cut"));
+
+    // Picking a vertex still fills Corner X/Y/Z when Cut (and its Target Bodies input) is already
+    // shown before the pick, even though single-pick auto-advances past Point.
+    h.app.dialog = None;
+    h.app.start("solid.wedge");
+    if let Some(d) = h.app.dialog.as_mut()
+        && let Kind::Primitive { operation, .. } = &mut d.kind
+    {
+        *operation = 2;
+    }
+    h.frames(2);
+    let mut d = h.app.dialog.take().unwrap();
+    assert!(d.inputs.iter().any(|i| i.label == "Target Bodies"), "Cut shows Target Bodies before pick");
+    d.active = 0;
+    d.pick(&h.app.session, Sel::Vertex { body: "Wedge1".into(), point: Vec3::new(12.0, 22.0, 32.0) });
+    h.app.dialog = Some(d);
+    h.frames(2);
+    assert_shown(&h, &[("X", "12 mm".into()), ("Y", "22 mm".into()), ("Z", "32 mm".into())]);
 }
 
 /// A Wedge started in an inch design shows and submits inches, and a pre-selected planar face

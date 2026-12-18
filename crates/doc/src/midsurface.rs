@@ -1476,7 +1476,7 @@ fn free_ends(look: &Look, faces: [usize; 2], thickness: f64, fit: f64, analytic:
 fn sheet_bound(body: &Body, face: usize, made: &Body, depth: f64, budget: f64) -> std::result::Result<Option<f64>, KernelError> {
     use solidcraft_kernel::api::record::brep::Surface as S;
     let mut most = 0.0_f64;
-    for (i, f) in made.record().faces.iter().enumerate() {
+    for (i, f) in made.try_record()?.faces.iter().enumerate() {
         if matches!(
             f.surface,
             S::Plane { .. } | S::PlaneThrough { .. } | S::Cylinder { .. } | S::Cone { .. } | S::Sphere { .. } | S::Torus { .. } | S::BallPatch { .. }
@@ -1496,7 +1496,7 @@ fn sheet_bound(body: &Body, face: usize, made: &Body, depth: f64, budget: f64) -
 fn open_edge_points(sheet: &Body) -> Option<Vec<Vec<Vec3>>> {
     let q = Query::of(sheet);
     let mut out = Vec::new();
-    for e in 0..sheet.record().edges.len() {
+    for e in 0..sheet.try_record().ok()?.edges.len() {
         if q.edge_faces(e).len() != 1 {
             continue;
         }
@@ -3351,7 +3351,8 @@ fn hole_size(h: &Loop2, tol: f64) -> f64 {
 /// every loop is wider than the size, so is every hole, and none is filled. Otherwise, or when a
 /// loop cannot be read, true: the build refuses rather than carry a hole it was asked to fill.
 fn round_hole_filled(body: &Body, outer_face: usize, build: &Build) -> bool {
-    let q = Query::new(body.record());
+    let Ok(record) = body.try_record() else { return true };
+    let q = Query::new(record);
     let Some(face) = q.record().faces.get(outer_face) else { return true };
     let below = build.suppress_holes_below;
     face.loops.iter().any(|l| {
@@ -4064,7 +4065,8 @@ fn curved_meetings(tried: &[(Line, usize, usize)], listed: &[FlatJoint], curved:
 /// `kind`: what [`flat_joints`] lists when the build fails before it joins them, or when the
 /// joint lines it makes cannot be read.
 fn meeting_anywhere(body: &Body, pairs: &[Pair], kind: &FlatJointKind) -> Vec<FlatJoint> {
-    let q = Query::new(body.record());
+    let Ok(record) = body.try_record() else { return Vec::new() };
+    let q = Query::new(record);
     let mut out: Vec<FlatJoint> = Vec::new();
     for e in 0..body.edge_count() {
         let on = q.edge_faces(e);

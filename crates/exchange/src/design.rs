@@ -173,6 +173,7 @@ impl Design {
                             body: solidcraft_doc::BodyName(body.0.clone()),
                             plane: solidcraft_doc::PlaneRef::Custom { plane: cut_plane },
                             keep_name_at: None,
+                            plane_trim: None,
                             tool: None,
                             tool_plane: false,
                             tool_sheet: solidcraft_doc::SplitSheet::default(),
@@ -201,6 +202,7 @@ impl Design {
                     let kind = solidcraft_doc::FeatureKind::SplitFace {
                         faces: vec![solidcraft_doc::FacePick(at)],
                         body: Some(solidcraft_doc::BodyName(body.0.clone())),
+                        face_bodies: Vec::new(),
                         plane: solidcraft_doc::PlaneRef::Custom { plane: cut_plane },
                         tool: None,
                         sketch: None,

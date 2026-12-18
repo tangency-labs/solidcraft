@@ -1,4 +1,5 @@
 //! Toolkit-free module descriptions and the shrinking inventory of Classic surfaces.
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -122,7 +123,7 @@ fn check_growth(current: &BTreeSet<&str>, previous: &str) -> Result<(), String> 
     Ok(())
 }
 
-fn check_revision(root: &Path, rev: &str, current: &BTreeSet<&str>) -> Result<(), String> {
+fn previous_inventory(root: &Path, rev: &str, path: &str) -> Result<Option<String>, String> {
     let git = |args: &[&str]| {
         let out = Command::new("git").current_dir(root).args(args).output().map_err(|e| e.to_string())?;
         if !out.status.success() {
@@ -131,8 +132,15 @@ fn check_revision(root: &Path, rev: &str, current: &BTreeSet<&str>) -> Result<()
         String::from_utf8(out.stdout).map_err(|e| e.to_string())
     };
     // The base of the seeding PR predates the inventory.
-    if !git(&["ls-tree", "--name-only", rev, "--", INVENTORY])?.trim().is_empty() {
-        check_growth(current, &git(&["show", &format!("{rev}:{INVENTORY}")])?)?;
+    if git(&["ls-tree", "--name-only", rev, "--", path])?.trim().is_empty() {
+        return Ok(None);
+    }
+    git(&["show", &format!("{rev}:{path}")]).map(Some)
+}
+
+fn check_revision(root: &Path, rev: &str, current: &BTreeSet<&str>) -> Result<(), String> {
+    if let Some(previous) = previous_inventory(root, rev, INVENTORY)? {
+        check_growth(current, &previous)?;
     }
     Ok(())
 }
@@ -206,7 +214,101 @@ fn check_owners(root: &Path, entries: &BTreeSet<&str>) -> Result<(), String> {
     Ok(())
 }
 
+const VIEWPORT_INVENTORY: &str = "docs/design/viewport-controls.json";
+
+/// This is the issue's case inventory, not a count of migrated commands. A single
+/// command can appear in several modes, and host services have no command.
+fn audit(rows: &[Value], registered: Option<&BTreeSet<&str>>) -> Result<String, String> {
+    let mut routes = BTreeMap::<&str, Vec<String>>::new();
+    let mut covered = BTreeSet::new();
+    let mut report = String::new();
+    for (index, row) in rows.iter().enumerate() {
+        let id = index + 1;
+        if row["id"].as_u64() != Some(id as u64) {
+            return Err(format!("expected case {id} in {VIEWPORT_INVENTORY}"));
+        }
+        let field = |key: &str| row[key].as_str().filter(|s| !s.trim().is_empty()).ok_or_else(|| format!("case {id}: missing {key}"));
+        for key in ["case", "mode", "input", "owner", "candidate", "preview", "fallback", "test", "acceptance"] {
+            field(key)?;
+        }
+        let handlers = row["handler"].as_array().ok_or_else(|| format!("case {id}: missing handler list"))?;
+        if handlers.iter().any(|h| h.as_str().is_none_or(|name| name.trim().is_empty())) {
+            return Err(format!("case {id}: invalid handler"));
+        }
+        let route = field("route")?;
+        if !matches!(route, "edit" | "mixed" | "annotation" | "selection" | "service" | "passive" | "inspection" | "navigation") {
+            return Err(format!("case {id}: unknown route {route}"));
+        }
+        routes.entry(route).or_default().push(id.to_string());
+        let commands = row["commands"].as_array().ok_or_else(|| format!("case {id}: missing commands"))?;
+        if commands.is_empty() && matches!(route, "edit" | "annotation" | "mixed") {
+            return Err(format!("case {id}: missing driver command"));
+        }
+        for command in commands {
+            let key = command.as_str().ok_or_else(|| format!("case {id}: invalid command {command}"))?;
+            if registered.is_some_and(|ids| !ids.contains(key)) {
+                return Err(format!("case {id}: unregistered command {key}"));
+            }
+            covered.insert(key);
+        }
+        if let Some(gap) = row["gap"].as_str() {
+            report.push_str(&format!("case {id}: {gap}\n"));
+        }
+    }
+    for (route, cases) in routes {
+        report.push_str(&format!("{route}: {}\n", cases.join(", ")));
+    }
+    let Some(registered) = registered else { return Ok(report) };
+    let outside = registered.difference(&covered).copied().collect::<Vec<_>>();
+    report.push_str(&format!(
+        "{} distinct commands referenced. {} outside the audit (including non-interactive commands):\n{}",
+        covered.len(),
+        outside.len(),
+        outside.join(", ")
+    ));
+    Ok(report)
+}
+
+fn legacy_handlers(rows: &[Value]) -> BTreeSet<(u64, &str)> {
+    rows.iter()
+        .filter_map(|row| Some((row["id"].as_u64()?, row["handler"].as_array()?)))
+        .flat_map(|(id, handlers)| handlers.iter().filter_map(Value::as_str).map(move |handler| (id, handler)))
+        .collect()
+}
+
+fn check_handlers(rows: &[Value], previous: &[Value]) -> Result<(), String> {
+    if let Some((id, handler)) = legacy_handlers(rows).difference(&legacy_handlers(previous)).next() {
+        return Err(format!("case {id}: new legacy handler {handler}"));
+    }
+    Ok(())
+}
+
+fn viewport_inventory(root: &Path, against: Option<&str>) -> Result<Vec<Value>, String> {
+    let data = std::fs::read(root.join(VIEWPORT_INVENTORY)).map_err(|e| format!("{VIEWPORT_INVENTORY}: {e}"))?;
+    let rows: Vec<Value> = serde_json::from_slice(&data).map_err(|e| format!("{VIEWPORT_INVENTORY}: {e}"))?;
+    if rows.len() != 85 {
+        return Err(format!("expected 85 viewport cases, found {}", rows.len()));
+    }
+    let base = crate::kernel_coupling::find_base(root, false, against)?;
+    for rev in std::iter::once("HEAD").chain(base.as_ref().map(|b| b.rev.as_str())) {
+        if let Some(previous) = previous_inventory(root, rev, VIEWPORT_INVENTORY)? {
+            let old: Vec<Value> = serde_json::from_str(&previous).map_err(|e| format!("{rev}:{VIEWPORT_INVENTORY}: {e}"))?;
+            check_handlers(&rows, &old)?;
+        }
+    }
+    Ok(rows)
+}
+
+pub fn viewport_controls(root: &Path) -> Result<(), String> {
+    let rows = viewport_inventory(root, None)?;
+    let commands = crate::features::registry(None)?;
+    let registered = commands.iter().filter_map(|c| c["id"].as_str()).collect();
+    println!("{}", audit(&rows, Some(&registered))?);
+    Ok(())
+}
+
 pub fn run(root: &Path, base: Option<&str>) -> Result<(), String> {
+    audit(&viewport_inventory(root, base)?, None)?;
     check_modules(&root.join("crates/ui-egui/src/modules"))?;
     let source = fs::read_to_string(root.join(INVENTORY)).map_err(|e| format!("{INVENTORY}: {e}"))?;
     let current = entries(&source)?;
@@ -225,6 +327,32 @@ pub fn run(root: &Path, base: Option<&str>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_cases_distinguish_host_services_from_missing_drivers() {
+        let rows: Vec<Value> = serde_json::from_str(include_str!("../../docs/design/viewport-controls.json")).unwrap();
+        assert_eq!(rows.len(), 85);
+        let report = audit(&rows, None).unwrap();
+        assert!(report.contains("navigation: 58, 67"));
+        let known = BTreeSet::from(["plastic.rest", "view.fit"]);
+        assert!(audit(&rows[..1], Some(&known)).unwrap().ends_with("view.fit"));
+        let mut sample = rows[0].clone();
+        sample["commands"] = serde_json::json!([]);
+        assert!(audit(std::slice::from_ref(&sample), None).is_err());
+        sample["route"] = serde_json::json!("service");
+        assert!(audit(&[sample], None).is_ok());
+        assert!(audit(&rows, Some(&BTreeSet::new())).unwrap_err().contains("plastic.rest"));
+        assert!(audit(&[rows[0].clone(), rows[0].clone()], None).is_err());
+    }
+
+    #[test]
+    fn viewport_legacy_handlers_can_only_retire_within_their_case() {
+        let before = [serde_json::json!({"id":1, "handler":["a.rs","b.rs"]})];
+        let after = [serde_json::json!({"id":1, "handler":["a.rs"]})];
+        assert!(check_handlers(&after, &before).is_ok());
+        assert!(check_handlers(&before, &after).is_err());
+        assert!(check_handlers(&[serde_json::json!({"id":2, "handler":["a.rs"]})], &before).is_err());
+    }
 
     #[test]
     fn toolkit_boundary_includes_macros_and_spaced_method_calls() {

@@ -8,7 +8,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::types::{AngleExpr, ConstructionCommon, GeoRefParam, NumberExpr, PlaneCommon, Point3, feature_common, present};
+use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, NumberExpr, PlaneCommon, Point3, feature_common, present};
 
 /// Add a construction axis along the axis of a cylinder, cone or torus face, or of a circular
 /// edge.
@@ -19,7 +19,7 @@ pub struct AxisThroughCylinderParams {
     /// line, X, Y, Z or a construction axis gives itself.
     pub face: GeoRefParam,
     #[serde(flatten, deserialize_with = "feature_common")]
-    pub common: ConstructionCommon,
+    pub common: AxisCommon,
 }
 
 /// Add a construction axis square to a face, through a point.
@@ -34,7 +34,7 @@ pub struct AxisNormalToFaceParams {
     /// face.
     pub point: GeoRefParam,
     #[serde(flatten, deserialize_with = "feature_common")]
-    pub common: ConstructionCommon,
+    pub common: AxisCommon,
 }
 
 /// Add a construction axis where two planes meet.
@@ -46,7 +46,7 @@ pub struct AxisTwoPlanesParams {
     /// The second plane or planar face, not parallel to the first.
     pub b: GeoRefParam,
     #[serde(flatten, deserialize_with = "feature_common")]
-    pub common: ConstructionCommon,
+    pub common: AxisCommon,
 }
 
 /// Add a construction axis through two points, from `a` towards `b`.
@@ -59,7 +59,7 @@ pub struct AxisTwoPointsParams {
     /// The second point, somewhere else.
     pub b: GeoRefParam,
     #[serde(flatten, deserialize_with = "feature_common")]
-    pub common: ConstructionCommon,
+    pub common: AxisCommon,
 }
 
 /// Add a construction axis along a straight edge or line.
@@ -70,7 +70,7 @@ pub struct AxisEdgeParams {
     /// or torus face gives its axis).
     pub edge: GeoRefParam,
     #[serde(flatten, deserialize_with = "feature_common")]
-    pub common: ConstructionCommon,
+    pub common: AxisCommon,
 }
 
 /// Add a construction point at a vertex or point.

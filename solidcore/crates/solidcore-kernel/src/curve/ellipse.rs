@@ -80,6 +80,25 @@ impl RadialSupport {
         })
     }
 
+    /// Bounds radial separation at a shared centre. The frame check in [`Self::curve`]
+    /// bounds the two unit-length errors and their dot product. Their combined effect on
+    /// radius, including the dot products' rounding and the subtraction, fits within
+    /// `gamma(32)` of the larger radius. This bound applies throughout both arc trims.
+    pub(crate) fn concentric_separation(self, other: Self) -> Option<(f64, f64)> {
+        let center = self.center;
+        if center != other.center
+            || ![center.x, center.y, center.z]
+                .into_iter()
+                .all(f64::is_finite)
+        {
+            return None;
+        }
+        let size = self.upper.max(other.upper);
+        let separation =
+            (self.lower - other.upper).max(other.lower - self.upper) - gamma(32) * size;
+        (separation.is_normal() && separation > 0.0).then_some((separation, size))
+    }
+
     fn gap(self, other: Self) -> Option<(f64, f64)> {
         let (a, b) = (self.center, other.center);
         if ![a.x, a.y, a.z, b.x, b.y, b.z].iter().all(|v| v.is_finite()) {

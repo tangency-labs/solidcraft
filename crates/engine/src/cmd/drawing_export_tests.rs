@@ -263,6 +263,48 @@ fn a_view_with_hidden_lines_exports_dashed() {
     assert!(refused(&mut s, json!({"sheet": ids::encode(sheet), "line_colours": {"ink": [0, 0, 0]}})).contains("ink"));
 }
 
+/// A hole through a slot whose floor leans 2.5 µm over its 6.2 mm width meets it in a long, nearly
+/// straight piece of ellipse. Once the bar is turned and moved, its iso view used to take that piece
+/// for an arc of a circle far off the sheet and refuse the whole sheet ("non-finite or excessive
+/// coordinate", #33502); it is drawn with the rest.
+#[test]
+fn an_iso_view_of_a_hole_meeting_a_slightly_leaning_floor_exports() {
+    let mut s = Session::default();
+    let floor = json!([
+        [-3.10294, 8.3],
+        [3.102941171047, 8.299997522549],
+        [3.102941171047, 13],
+        [4, 13],
+        [4, 15],
+        [15, 15],
+        [15, -15],
+        [-15, -15],
+        [-15, 15],
+        [-4, 15],
+        [-4, 13],
+        [-3.10294, 13]
+    ]);
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "S1"})),
+        ("sketch.line", json!({"points": floor, "closed": true})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S1", "profiles": [0], "distance": 580, "direction": "symmetric", "body_name": "B"})),
+        ("sketch.create", json!({"plane": "YZ", "name": "S2"})),
+        ("sketch.circle.center", json!({"center": [0.023, 240], "radius": 10.5})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S2", "profiles": [0], "distance": 40, "direction": "symmetric", "operation": "cut"})),
+        ("solid.move", json!({"bodies": ["B"], "matrix": [0, 1, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0]})),
+        ("solid.move", json!({"bodies": ["B"], "translate": [1350, 320, 760]})),
+        ("drawing.create", json!({})),
+        ("drawing.view.base", json!({"view": "iso", "scale": "1:5", "position_mm": [200, 150], "sheet": "Sheet 1"})),
+    ] {
+        run(&mut s, command, params);
+    }
+    let reply = run(&mut s, CMD, json!({"sheet": "Sheet 1"}));
+    let statuses: Vec<_> = reply["views"].as_array().unwrap().iter().map(|v| v["status"].clone()).collect();
+    assert_eq!(statuses, [json!("drawn")], "{reply}");
+}
+
 /// An offset section cuts on both parallel legs. The front view's horizontal axis is model X,
 /// and its vertical axis is model Z. The first leg at Z = 5 cuts Low (Z = 0..10), and the second
 /// at Z = 25 cuts High (Z = 20..30). A cut on either plane alone would hatch only one block.

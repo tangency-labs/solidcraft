@@ -68,6 +68,10 @@ impl SupportRef {
             Self::Face { body, .. } | Self::Wire { body, .. } => body,
         }
     }
+    /// Whether both name the same face, wherever their picks are.
+    pub fn same_face(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::Face { body: a, name: m, .. }, Self::Face { body: b, name: n, .. }) if a == b && m == n)
+    }
     pub fn transform_picks(&mut self, matrix: &crate::Mat) {
         match self {
             Self::Face { pick, .. } => *pick = crate::apply_point(matrix, *pick),

@@ -1,0 +1,1 @@
+offset: symmetric thickening resolves distinct concentric rims when it joins the two half walls (#29913)
