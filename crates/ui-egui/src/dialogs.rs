@@ -979,6 +979,14 @@ pub struct Dialog {
     face_drag: Option<std::sync::Arc<transform_face::DragStart>>,
     /// A user pick or clear makes the profile selector explicit, even if all are reselected.
     pub profile_selection_changed: bool,
+    /// The sketches whose profiles the user picked or cleared in this form: a feature's default
+    /// pick (`drawn_material`) of such a sketch is saved as the profiles picked, even the same
+    /// regions, and of any other kept, section by section in a loft (#33362).
+    pub(crate) profiles_picked_in: std::collections::BTreeSet<u64>,
+    /// The profiles the edited feature's default pick (`drawn_material`, #33362) takes, sorted,
+    /// by sketch: worked out once when its editor opens, as the preview's commands compare the
+    /// picks with them every frame.
+    pub(crate) default_material: std::collections::BTreeMap<u64, Vec<usize>>,
     /// Give the on-canvas value box the keyboard (and select its text) on the next frame.
     pub focus: bool,
     /// Last focused value editor, shared by the form and its on-canvas value box.
@@ -1069,6 +1077,9 @@ pub struct Dialog {
     /// Plane, Axis or Point standing in for the method its picks call for: this dialog is that
     /// method's, and picks go to the tool, which chooses the method again (dialogs_auto).
     pub(crate) auto: Option<auto::Auto>,
+    /// A construction plane's Reverse normal, or an axis's Reverse direction (#30164): sent as
+    /// `reverse` with the method's command, whichever method the Type row or the picks choose.
+    pub(crate) reverse: bool,
     /// Where the face that reopened this fillet or chamfer was clicked (Press Pull): its arrow
     /// sits on the edge nearest it. UI state only, never saved.
     pub(crate) anchor_hint: Option<Vec3>,
@@ -1446,6 +1457,8 @@ impl Dialog {
             edit_source_bodies: Vec::new(),
             face_drag: None,
             profile_selection_changed: false,
+            profiles_picked_in: Default::default(),
+            default_material: Default::default(),
             focus: true,
             value_focus: None,
             had_keyboard_focus: false,
@@ -1496,6 +1509,7 @@ impl Dialog {
             picked_from_sketch: None,
             profile_invert_sketch: None,
             auto: None,
+            reverse: false,
             auto_targets: AutoTargets::default(),
             new_sketch: false,
             legacy_closed_sheet: false,
@@ -2165,6 +2179,11 @@ impl Dialog {
                 inp.items.push(whole_sketch);
                 continue;
             }
+            // Sketch modify commands edit only the open sketch; never pre-fill their inputs with
+            // curves, points or profiles preselected from another sketch (#33394).
+            if matches!(d.kind, Kind::SketchModify(_)) && crate::sketch_modify_ui::from_other_sketch(s, sel) {
+                continue;
+            }
             // A curve of a finished sketch, as a click in the view selects it, is a curve pick in a
             // window that takes sketch curves, as Rib and Web do (#31406). Only an input of curves
             // takes it: a circle is no axis.
@@ -2185,12 +2204,18 @@ impl Dialog {
                 fits(i.accept, sel)
                     && (as_curve.is_none() || i.accept & CURVES != 0)
                     && (i.accept != AXIS_PICKS || id != "solid.coil")
-                    && (i.multi || i.items.is_empty())
+                    && (i.multi || i.items.is_empty() || split_trim::adds_plane(&d.kind, i, sel))
                     && (planar_ok || i.accept & FACES != 0 || !matches!(sel, Sel::Face { .. }))
                     && (i.accept != AXIS_PICKS || takes_as_axis(s, sel))
                     && !i.rejects(sel)
             };
             if let Some(inp) = d.inputs.iter_mut().find(|i| takes(i)) {
+                if matches!(d.kind, Kind::Split { trim: false, .. }) && inp.label == split_trim::SPLITTING_TOOL {
+                    if !inp.items.is_empty() && !matches!(sel, Sel::Plane { .. }) {
+                        continue;
+                    }
+                    inp.multi = !inp.items.is_empty();
+                }
                 retain_profile_list_sketch(&d.kind, inp, sel);
                 if matches!(d.kind, Kind::Fillet { .. }) {
                     for x in crate::viewport::grouped_selection(s, sel) {
@@ -2392,6 +2417,42 @@ impl Dialog {
             inp.items = single_profile(s, sketch);
             self.advance();
         }
+    }
+
+    /// A new Revolve turns about its sketch's centreline when the sketch has exactly one. The
+    /// sketch is the one the profiles picked are in, else `finished`, the sketch the command ended.
+    /// With none or several centrelines the Axis stays empty. When only that line closes the
+    /// sketch's profile, the whole sketch is the profile, as when it is picked by hand.
+    ///
+    /// Not in `for_command`, which also builds the dialog an edit fills in.
+    pub(crate) fn take_centreline_axis(&mut self, s: &Session, finished: Option<u64>) {
+        if !matches!(self.kind, Kind::Revolve { .. }) {
+            return;
+        }
+        let [profile, axis, ..] = self.inputs.as_mut_slice() else { return };
+        if !axis.items.is_empty() {
+            return;
+        }
+        let sketch = match profile.items.first() {
+            None => finished,
+            Some(Sel::Profile { sketch, .. } | Sel::Feature { id: sketch }) => Some(*sketch),
+            Some(_) => None,
+        };
+        let Some(sketch) = sketch else { return };
+        let state = crate::open_meshing::session_world(s);
+        let Some(solved) = state.sketch(sketch) else { return };
+        let mut lines = solved.sketch.curves.iter().filter(|c| c.centerline && matches!(c.kind, solidcraft_engine::sketch::CurveKind::Line { .. }));
+        let (Some(line), None) = (lines.next(), lines.next()) else { return };
+        axis.items = vec![Sel::SketchCurve { id: line.id.clone(), sketch: Some(sketch) }];
+        if profile.items.is_empty() && solved.profiles.is_empty() {
+            let mut closed = solved.clone();
+            let about = solidcraft_engine::doc::AxisRef::SketchLine { curve: line.id.clone(), sketch: Some(sketch) };
+            solidcraft_engine::doc::revolve_axis_profiles(&mut closed, solidcraft_engine::doc::SketchId(sketch), &about);
+            if !closed.profiles.is_empty() {
+                profile.items = vec![Sel::Feature { id: sketch }];
+            }
+        }
+        self.advance();
     }
 
     /// Make the first single input still empty (after the filled ones) active. Coil's Axis is
@@ -3326,6 +3387,7 @@ impl Dialog {
         self.awaiting_pick = false;
         self.pick_refused = None;
         self.profile_selection_changed = tracks_profile_selection(&self.kind);
+        self.profiles_picked_in.insert(id);
         self.focus = true;
         self.error = None;
         self.sync_thread(s);
@@ -3382,6 +3444,9 @@ impl Dialog {
             set_hole_placement(self, true);
         }
         if self.active_input().is_some_and(|i| i.rejects(&sel)) {
+            return;
+        }
+        if matches!(self.kind, Kind::SketchModify(_)) && crate::sketch_modify_ui::from_other_sketch(s, &sel) {
             return;
         }
         // Move/Copy moves one kind at a time (`dialogs_move::admit`).
@@ -3442,6 +3507,7 @@ impl Dialog {
                 *at = None;
             }
         }
+        split_trim::prepare_tool_pick(self, &sel);
         // A list keeps the saved reference of each row still picked (`saved_rows`); Trim's tool
         // list drops its kept fixed plane once another tool is picked.
         if let Some(key) = stored_input_reference_key(self, self.active)
@@ -3463,6 +3529,11 @@ impl Dialog {
         }
         if self.active == 0 && tracks_profile_selection(&self.kind) {
             self.profile_selection_changed = true;
+        }
+        if self.active == 0
+            && let Sel::Profile { sketch, .. } = &sel
+        {
+            self.profiles_picked_in.insert(*sketch);
         }
         let measure = matches!(self.kind, Kind::Measure { .. });
         // The chat's picks stay what was clicked: a rim is one edge there, not its pieces. So do
@@ -3551,6 +3622,16 @@ impl Dialog {
         inp.items = items;
     }
 
+    /// The add key can open a list on inputs where a plain click replaces a single pick.
+    pub(crate) fn prepare_add_pick(&mut self, s: &Session, sel: &Sel) {
+        if let Some(input) = self.inputs.get_mut(self.active)
+            && split_trim::adds_plane(&self.kind, input, sel)
+        {
+            input.multi = true;
+        }
+        self.add_thread_face(s, sel);
+    }
+
     /// A pick made with the add key (Ctrl/Shift) into Thread's faces, before it is taken: a face
     /// other than the one in adds to it, so one Thread threads both (#29692). A plain pick
     /// replaces the face; so does an add pick of the first face or of the face already in, which
@@ -3575,18 +3656,36 @@ impl Dialog {
             return;
         }
         // A marquee over a frame takes only its corners into Corner Overrides.
-        let sels = match &self.kind {
+        let mut sels = match &self.kind {
             Kind::Frame(m) if self.active == 2 => {
                 sels.into_iter().filter(|x| crate::dialogs_frame::refused_corner(s, m, &self.inputs, x).is_none()).collect()
             }
             // A marquee over members in Trim/Extend's To takes the members, not each edge's line.
             Kind::FrameTrim(_) if self.active == 1 => crate::dialogs_frame::trim_window(s, sels),
+            Kind::SketchModify(_) => sels.into_iter().filter(|x| !crate::sketch_modify_ui::from_other_sketch(s, x)).collect(),
             _ => sels,
         };
         // A marquee that takes nothing leaves the picks as they are (#27315): a click whose
         // pointer moved a few pixels is read as a tiny box, and it must not clear what was picked.
         if sels.is_empty() {
             return;
+        }
+        if self.active == 1 && matches!(self.kind, Kind::Split { trim: false, .. }) {
+            sels.retain(|sel| {
+                self.active_input().is_some_and(|input| fits(input.accept, sel) && !input.rejects(sel))
+                    && !matches!(sel, Sel::Body { name } if split_tool_body_refusal(s, &self.inputs, name).is_some())
+            });
+            let Some(tool) = sels.first() else { return };
+            split_trim::prepare_tool_pick(self, tool);
+            if matches!(tool, Sel::Plane { .. }) {
+                sels.retain(|pick| matches!(pick, Sel::Plane { .. }));
+                if let Some(input) = self.inputs.get_mut(1) {
+                    input.multi = sels.len() > 1 || (add && matches!(input.items.first(), Some(Sel::Plane { .. })));
+                    if input.multi {
+                        input.items.retain(|pick| matches!(pick, Sel::Plane { .. }));
+                    }
+                }
+            }
         }
         if let Some(key) = stored_input_reference_key(self, self.active)
             && pick_replaces_stored_reference(self, self.active)
@@ -3600,6 +3699,15 @@ impl Dialog {
         }
         if self.active == 0 && tracks_profile_selection(&self.kind) {
             self.profile_selection_changed = true;
+        }
+        if self.active == 0 {
+            // The profiles boxed, and those a box that replaces the picks takes away.
+            let replaced = if add { Vec::new() } else { self.inputs.first().map(|i| i.items.clone()).unwrap_or_default() };
+            for x in sels.iter().chain(&replaced) {
+                if let Sel::Profile { sketch, .. } = x {
+                    self.profiles_picked_in.insert(*sketch);
+                }
+            }
         }
         let measure = matches!(self.kind, Kind::Measure { .. });
         let takes_components = self.takes_components();
@@ -3881,6 +3989,11 @@ impl Dialog {
         }
         if i == 0 && tracks_profile_selection(&self.kind) {
             self.profile_selection_changed = true;
+        }
+        if i == 0
+            && let Sel::Profile { sketch, .. } = item
+        {
+            self.profiles_picked_in.insert(*sketch);
         }
         self.list_hover = None;
         self.error = None;
@@ -4934,6 +5047,13 @@ pub(crate) fn start_from_sketch(app: &mut SolveApp, command: &str, sketch: u64) 
         {
             // The sketch has no profile: drop the default pick from another sketch.
             input.items.clear();
+            // And the axis that came with it.
+            if matches!(d.kind, Kind::Revolve { .. })
+                && let Some(axis) = d.inputs.get_mut(1)
+            {
+                axis.items.clear();
+            }
+            d.take_centreline_axis(&app.session, Some(sketch));
         }
         d.work_from_sketch(sketch);
     }
@@ -10095,22 +10215,30 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
         }
         let (cmd, mut params) = cmds.into_iter().next().ok_or("nothing to apply")?;
         if let Some(feature) = app.session.doc.feature(id) {
-            let original_all = match &feature.kind {
-                FeatureKind::Extrude { sketch, profiles: ProfileSel::All, thin, .. } if thin.as_ref().is_none_or(|t| t.outline) => Some(*sketch),
-                FeatureKind::Revolve { sketch, profiles: ProfileSel::All, .. }
-                | FeatureKind::Emboss { sketch, profiles: ProfileSel::All, .. }
-                | FeatureKind::CellGrid { sketch, profiles: ProfileSel::All, .. }
-                | FeatureKind::Sweep { sketch, profiles: ProfileSel::All, .. }
-                | FeatureKind::SheetBase { sketch, profiles: ProfileSel::All, .. }
-                | FeatureKind::Coil { sketch: Some(sketch), profiles: ProfileSel::All, .. }
-                | FeatureKind::SheetTab { sketch, profiles: ProfileSel::All, .. } => Some(*sketch),
+            // A feature left with what an extrude takes without `profiles` (every profile, or the
+            // drawn material, #33362) keeps that while its picks are unchanged, so it goes on
+            // following the sketch instead of being saved as the profiles it has now.
+            let original_default = match &feature.kind {
+                FeatureKind::Extrude { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), thin, .. }
+                    if thin.as_ref().is_none_or(|t| t.outline) =>
+                {
+                    Some((*sketch, sel.clone()))
+                }
+                FeatureKind::Revolve { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
+                | FeatureKind::Emboss { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
+                | FeatureKind::CellGrid { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
+                | FeatureKind::Sweep { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
+                | FeatureKind::SheetBase { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
+                | FeatureKind::Coil { sketch: Some(sketch), profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. }
+                | FeatureKind::SheetTab { sketch, profiles: sel @ (ProfileSel::All | ProfileSel::DrawnMaterial), .. } => Some((*sketch, sel.clone())),
+                FeatureKind::LivingHinge { sketch, profiles: ProfileSel::DrawnMaterial, .. } => Some((*sketch, ProfileSel::DrawnMaterial)),
                 _ => None,
             };
             // A thin extrude along curves takes no profiles: an extrude of every profile turned
             // thin along curves in its editor keeps only the curves the dialog sends. One along
             // the areas' outline takes them, and keeps "all" as a solid one does (#29484).
             let along_curves = params.get("thin").and_then(Value::as_bool).unwrap_or(false) && params.get("profiles").is_none();
-            if let Some(sketch) = original_all
+            if let Some((sketch, original)) = original_default
                 && !along_curves
                 && !d.profile_selection_changed
                 && let Some(ss) = crate::open_meshing::session_world(&app.session).sketch(sketch.0)
@@ -10128,8 +10256,19 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
                     .collect();
                 selected.sort_unstable();
                 selected.dedup();
-                if selected == (0..ss.profiles.len()).collect::<Vec<_>>() && sels(d, 0).len() == selected.len() {
+                if original == ProfileSel::All && selected == (0..ss.profiles.len()).collect::<Vec<_>>() && sels(d, 0).len() == selected.len() {
                     params["profiles"] = json!("all");
+                }
+                // A thin wall along the outline names its sides by the outline's curves as they are
+                // now, so it takes the profiles picked: the engine refuses the default there.
+                let thin = params.get("thin").and_then(Value::as_bool).unwrap_or(false);
+                if original == ProfileSel::DrawnMaterial
+                    && !thin
+                    && !d.profiles_picked_in.contains(&sketch.0)
+                    && sels(d, 0).len() == selected.len()
+                    && selected == default_material_in(d, sketch.0, &ss)
+                {
+                    params["profiles"] = json!({"type": "drawn_material"});
                 }
             }
             // A Loft section that was every profile of its sketch stays "all" while the picks are
@@ -10146,6 +10285,32 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
                     if out.get("sketch").and_then(Value::as_u64) == Some(sec.sketch.0) && out.get("profiles").and_then(Value::as_array) == Some(&all)
                     {
                         out["profiles"] = json!("all");
+                    }
+                }
+            }
+            // A section left with the default pick (`drawn_material`, #33362) keeps it while no
+            // profile of its sketch was picked, also when other sections were added or taken
+            // away: the n-th section of a sketch is matched with the n-th one sent.
+            if let FeatureKind::Loft { sections, .. } = &feature.kind
+                && !d.profile_selection_changed
+                && let Some(edited) = params.get_mut("sections").and_then(Value::as_array_mut)
+            {
+                let world = crate::open_meshing::session_world(&app.session);
+                for (k, sec) in sections.iter().enumerate() {
+                    if sec.profiles != ProfileSel::DrawnMaterial || sec.point.is_some() || d.profiles_picked_in.contains(&sec.sketch.0) {
+                        continue;
+                    }
+                    let Some(ss) = world.sketch(sec.sketch.0) else { continue };
+                    let nth = sections[..k].iter().filter(|other| other.sketch == sec.sketch).count();
+                    let Some(out) = edited.iter_mut().filter(|out| out.get("sketch").and_then(Value::as_u64) == Some(sec.sketch.0)).nth(nth) else {
+                        continue;
+                    };
+                    let taken: Vec<u64> = default_material_in(d, sec.sketch.0, ss).into_iter().map(|i| i as u64).collect();
+                    let Some(list) = out.get("profiles").and_then(Value::as_array) else { continue };
+                    let mut sent: Vec<u64> = list.iter().filter_map(Value::as_u64).collect();
+                    sent.sort_unstable();
+                    if sent.len() == list.len() && sent == taken {
+                        out["profiles"] = json!({"type": "drawn_material"});
                     }
                 }
             }
@@ -10387,6 +10552,12 @@ fn path_sels(
     }
 }
 
+/// Whether `command` makes a construction plane or axis, which Reverse normal or Reverse
+/// direction turns the other way (#30164).
+pub(crate) fn reversible(command: &str) -> bool {
+    command.starts_with("construct.plane.") || command.starts_with("construct.axis.")
+}
+
 /// The commands (id, parameters) a dialog's OK runs. A window with Target Bodies sends what the
 /// box holds with each command that takes an operation ([`targets::put`]).
 fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, String> {
@@ -10395,6 +10566,13 @@ fn dialog_commands(app: &SolveApp, d: &Dialog) -> Result<Vec<(String, Value)>, S
 
 fn dialog_commands_for(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(String, Value)>, String> {
     let mut cmds = feature_commands(app, d, preview)?;
+    if d.reverse {
+        for (command, p) in &mut cmds {
+            if let Some(p) = p.as_object_mut().filter(|_| reversible(command)) {
+                p.insert("reverse".into(), json!(true));
+            }
+        }
+    }
     if targets::input(d).is_some() {
         for (_, p) in &mut cmds {
             if p.get("operation").and_then(Value::as_str).is_some_and(|o| OPS.contains(&o)) {
@@ -11354,6 +11532,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             ("solid.bounding_solid", p)
         }
         Kind::Split { trim: true, .. } => ("solid.split_body", split_trim::params(s, d, preview)?),
+        Kind::Split { trim: false, .. } if split_trim::uses_partition(d) => ("solid.split_body", split_trim::setup(s, d)?),
         Kind::Split { sheet, trim: false } => {
             need(0, "the body to split")?;
             need(1, "the splitting plane")?;
@@ -12067,7 +12246,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             // Saved selection mode is editor state, not a command parameter.
             if matches!(d.kind, Kind::Split { .. }) && k == "split_tool_mode"
-                || matches!(d.kind, Kind::Split { trim: true, .. }) && matches!(k.as_str(), "tool_sketch" | "tool_curves")
+                || m.contains_key("trim_planes") && matches!(k.as_str(), "tool_sketch" | "tool_curves")
             {
                 continue;
             }
@@ -12689,7 +12868,8 @@ pub(crate) fn profile_indices(ss: &solidcraft_engine::doc::SolvedSketch, sel: &P
         ProfileSel::OffsetBoundaries { .. }
         | ProfileSel::WholeBoundaries { .. }
         | ProfileSel::TextRegions { .. }
-        | ProfileSel::LinkedFaces { .. } => solidcraft_engine::doc::profile_selection_indices(ss, sel).unwrap_or_default(),
+        | ProfileSel::LinkedFaces { .. }
+        | ProfileSel::DrawnMaterial => solidcraft_engine::doc::profile_selection_indices(ss, sel).unwrap_or_default(),
         // The regions the feature builds, also those a change of the regions left to the closest
         // match (#22548): re-saving the dialog must not drop them.
         ProfileSel::SidedCurves { .. } | ProfileSel::Mixed { .. } => {
@@ -13147,7 +13327,8 @@ pub(crate) fn one_axis_angle_plane(s: &Session, d: &Dialog) -> Option<cad_values
     }
     let Some((id, _)) = d.editing else { return Some(cad_values::Plane::XY) };
     let f = s.doc.feature(id)?;
-    let FeatureKind::ConstructionPlane { plane: PlaneRef::AtAngle { base, auto_base: true, .. } } = &f.kind else { return None };
+    let FeatureKind::ConstructionPlane { plane } = &f.kind else { return None };
+    let PlaneRef::AtAngle { base, auto_base: true, .. } = plane.unreversed().0 else { return None };
     let xy = match &**base {
         PlaneRef::Custom { plane } => *plane,
         _ => cad_values::Plane::XY,
@@ -13160,8 +13341,9 @@ pub(crate) fn one_axis_angle_plane(s: &Session, d: &Dialog) -> Option<cad_values
 /// own `edge_only` form, #20233.) Only a new plane, or one saved from one sketch line: a plane
 /// saved from a plane and an axis whose plane is gone never turns into this kind of plane.
 pub(crate) fn one_line_angle_plane(s: &Session, d: &Dialog) -> bool {
-    let saved_from_one_line =
-        |id: u64| s.doc.feature(id).is_some_and(|f| matches!(&f.kind, FeatureKind::ConstructionPlane { plane } if plane.one_line().is_some()));
+    let saved_from_one_line = |id: u64| {
+        s.doc.feature(id).is_some_and(|f| matches!(&f.kind, FeatureKind::ConstructionPlane { plane } if plane.unreversed().0.one_line().is_some()))
+    };
     matches!(d.kind, Kind::AnglePlane { .. })
         && sels(d, 0).is_empty()
         && match (sels(d, 1).first(), d.editing) {
@@ -13646,10 +13828,60 @@ fn saved_path_pick(s: &Session, st: &solidcraft_engine::doc::ModelState, compone
 /// A dialog that edits an existing feature, filled from it. The timeline is rolled back to just
 /// before the feature, so its references show on the geometry they refer to.
 pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dialog> {
+    // The form is filled from the feature: nothing in it is the user's pick yet (#33362).
+    let mut d = for_feature_filled(app, id, marker)?;
+    d.profiles_picked_in.clear();
+    d.default_material = app.session.doc.feature(id).map(|feature| default_material_of(app, feature)).unwrap_or_default();
+    Some(d)
+}
+
+/// The profiles `feature`'s default picks (`drawn_material`, #33362) take, sorted, by sketch.
+fn default_material_of(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) -> std::collections::BTreeMap<u64, Vec<usize>> {
+    let world = crate::open_meshing::session_world(&app.session);
+    let mut out = std::collections::BTreeMap::new();
+    for (sketch, sel) in feature.kind.profile_sels() {
+        if *sel != ProfileSel::DrawnMaterial || out.contains_key(&sketch) {
+            continue;
+        }
+        let Some(ss) = world.sketch(sketch) else { continue };
+        let mut ss = ss.clone();
+        if let FeatureKind::Revolve { axis, .. } = &feature.kind {
+            solidcraft_engine::doc::revolve_axis_profiles(&mut ss, solidcraft_engine::doc::SketchId(sketch), axis);
+        }
+        let mut material = profile_indices(&ss, sel);
+        material.sort_unstable();
+        out.insert(sketch, material);
+    }
+    out
+}
+
+/// The profiles of `ss` (the sketch `sketch`, solved as the feature takes it) a default pick takes,
+/// sorted: from the dialog's record when its editor opened, else worked out now.
+fn default_material_in(d: &Dialog, sketch: u64, ss: &solidcraft_engine::doc::SolvedSketch) -> Vec<usize> {
+    d.default_material.get(&sketch).cloned().unwrap_or_else(|| {
+        let mut material = profile_indices(ss, &ProfileSel::DrawnMaterial);
+        material.sort_unstable();
+        material
+    })
+}
+
+fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dialog> {
     let _refill = Refill::start();
     let s = &app.session;
     let mut f = s.doc.feature(id)?.clone();
     pattern_to_world(s, &mut f);
+    // A reversed plane or axis (#30164) reopens as its method's own form, with Reverse ticked.
+    let reverse = match &mut f.kind {
+        FeatureKind::ConstructionPlane { plane } => {
+            let defined = match plane.unreversed() {
+                (defined, Some(_)) => Some(defined.clone()),
+                (_, None) => None,
+            };
+            defined.map(|defined| *plane = defined).is_some()
+        }
+        FeatureKind::ConstructionAxis { reverse, .. } => std::mem::take(reverse),
+        _ => false,
+    };
     // A bare number a feature saved is millimetres, while one typed into a field (and sent by OK)
     // is in the design's unit. In a design whose unit has changed since the feature was made, every
     // saved bare length comes back with "mm" written, so an unchanged OK keeps its size whichever
@@ -15072,7 +15304,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
         FeatureKind::ConstructionAxis { .. } => {
             let mut world = f.kind.clone();
             world.transform_geometry(&feature_frame(s, f.component));
-            let FeatureKind::ConstructionAxis { def } = &world else { return None };
+            let FeatureKind::ConstructionAxis { def, .. } = &world else { return None };
             let (command, refs) = solidcraft_engine::cmd::picked_axis_refs(def);
             let mut d = start(command)?;
             // An edit starts from the saved axis, including when the new dialog uses preselection.
@@ -15554,6 +15786,7 @@ pub fn for_feature(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<Dia
     d.editing = Some((id, marker));
     d.active = 0;
     d.error = None;
+    d.reverse = reverse;
     // A construction plane, axis or point: its tool's Type row (#30164).
     auto::for_edit(&mut d);
     Some(d)

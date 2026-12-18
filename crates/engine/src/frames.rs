@@ -2169,9 +2169,9 @@ fn map_local_with_input(
         // once here. `timeline.redefine` runs with its picks already mapped, so nothing else would
         // put them into the feature's own frame.
         let def = crate::cmd::picked_axis_in(s, id, params, &*s.world_state().ok()?).ok()??;
-        let mut kind = solidcraft_doc::FeatureKind::ConstructionAxis { def };
+        let mut kind = solidcraft_doc::FeatureKind::ConstructionAxis { def, reverse: false };
         kind.transform_geometry(&mat_inverse(&s.active_component_frame())?);
-        let solidcraft_doc::FeatureKind::ConstructionAxis { def } = &kind else { return None };
+        let solidcraft_doc::FeatureKind::ConstructionAxis { def, .. } = &kind else { return None };
         let mut out = params.clone();
         for (key, reference) in crate::cmd::picked_axis_refs(def).1 {
             out[key] = serde_json::to_value(reference).ok()?;
