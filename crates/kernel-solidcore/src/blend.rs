@@ -973,8 +973,16 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
     // read as solidcore's answer.
     if curvature {
         match crate::blend_smlib::fillet_g2_setback(body, edges, radius, &set_back).and_then(|b| closed(body, b)) {
-            Ok(made) if set_back_corners_are_g2(&made, radius, &set_back) => return Ok(made),
-            Ok(_) => {}
+            Ok(made) => {
+                let g2 = set_back_corners_are_g2(&made, radius, &set_back);
+                // A measurement stopped by a cancel is no verdict on the corner.
+                if crate::watch::cancelled() {
+                    return Err(crate::watch::cancelled_error("fillet"));
+                }
+                if g2 {
+                    return Ok(made);
+                }
+            }
             Err(stopped @ KernelError::Stopped(_)) => return Err(stopped),
             Err(_) if crate::watch::cancelled() => return Err(crate::watch::cancelled_error("fillet")),
             Err(_) => {}
