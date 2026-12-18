@@ -91,6 +91,8 @@ mod face_cvs;
 mod face_surface_eval;
 #[path = "../failure_code.rs"]
 mod failure_code;
+#[path = "../fast_tangency.rs"]
+mod fast_tangency;
 #[path = "../fillet_sheets_long_run.rs"]
 mod fillet_sheets_long_run;
 #[path = "../heal.rs"]
@@ -157,6 +159,8 @@ mod round_runs_out_past_its_side_edge;
 mod round_taller_than_its_step;
 #[path = "../sheet_reverse.rs"]
 mod sheet_reverse;
+#[path = "../shell_rib_at_width.rs"]
+mod shell_rib_at_width;
 #[path = "../step_assembly_real.rs"]
 mod step_assembly_real;
 #[path = "../stitch.rs"]
