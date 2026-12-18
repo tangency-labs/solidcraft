@@ -2842,6 +2842,73 @@ fn faceted_rebuilt_planar_face_splits_loops_sharing_a_vertex() {
         (11, 10, 12, 11),
     ];
 
+    // Case 3: three-way pinch — outer [0, 12] x [0, 12] plus TWO triangular holes all touching at
+    // the single vertex (0, 0, 4) (boundary out-degree 3 on z = 4), separated on z = 0 so the 3D
+    // mesh stays 2-manifold.
+    // Hole A on z = 4: (0,0)-(8,1)-(6,4) -> area = 0.5 * |8*4 - 1*6| = 13.
+    // Hole B on z = 4: (0,0)-(4,6)-(1,8) -> area = 0.5 * |4*8 - 6*1| = 13.
+    // Both holes are sheared uniformly by (+1, +1) (A) and (+0.5, +1.5) (B) on z = 0 -> same cross-
+    // sectional area 144 - 26 = 118 at every z, so exact volume = 118 * 4 = 472.
+    let c3_top_pts = [
+        (0.0, 0.0),   // 0 (shared by outer, hole A, and hole B on z = 4)
+        (12.0, 0.0),  // 1
+        (12.0, 12.0), // 2
+        (0.0, 12.0),  // 3
+        (8.0, 1.0),   // 4 hole A right
+        (6.0, 4.0),   // 5 hole A top
+        (4.0, 6.0),   // 6 hole B right
+        (1.0, 8.0),   // 7 hole B top
+    ];
+    let c3_top_tris = [
+        [0, 1, 4],
+        [1, 2, 4],
+        [2, 5, 4],
+        [2, 6, 5],
+        [0, 5, 6],
+        [2, 3, 6],
+        [3, 7, 6],
+        [3, 0, 7],
+    ];
+    let c3_bot_pts = [
+        (0.0, 0.0),   // 0
+        (12.0, 0.0),  // 1
+        (12.0, 12.0), // 2
+        (0.0, 12.0),  // 3
+        (9.0, 2.0),   // 4 hole A right  (+1, +1)
+        (7.0, 5.0),   // 5 hole A top    (+1, +1)
+        (4.5, 7.5),   // 6 hole B right  (+0.5, +1.5)
+        (1.5, 9.5),   // 7 hole B top    (+0.5, +1.5)
+        (1.0, 1.0),   // 8 hole A corner (+1, +1)
+        (0.5, 1.5),   // 9 hole B corner (+0.5, +1.5)
+    ];
+    let c3_bot_tris = [
+        [0, 1, 8],
+        [1, 4, 8],
+        [1, 2, 4],
+        [2, 5, 4],
+        [2, 6, 5],
+        [8, 5, 6],
+        [8, 6, 9],
+        [0, 8, 9],
+        [2, 3, 6],
+        [3, 7, 6],
+        [3, 9, 7],
+        [3, 0, 9],
+    ];
+    let c3_walls = [
+        // Put the three walls leaving t0 first so `weld` indexes all three outgoing neighbours first.
+        (0, 1, 0, 1),
+        (8, 5, 0, 5),
+        (9, 7, 0, 7),
+        (1, 2, 1, 2),
+        (2, 3, 2, 3),
+        (3, 0, 3, 0),
+        (5, 4, 5, 4),
+        (4, 8, 4, 0),
+        (7, 6, 7, 6),
+        (6, 9, 6, 0),
+    ];
+
     for (name, (positions, triangles), want_vol) in [
         (
             "outer touches hole (two loops share vertex)",
@@ -2881,6 +2948,19 @@ fn faceted_rebuilt_planar_face_splits_loops_sharing_a_vertex() {
                 true,
             ),
             416.0,
+        ),
+        (
+            "three loops touch at one vertex (outer + two holes)",
+            build_sheared_prism(
+                &c3_top_pts,
+                &c3_bot_pts,
+                &c3_top_tris,
+                &c3_bot_tris,
+                &c3_walls,
+                4.0,
+                true,
+            ),
+            472.0,
         ),
     ] {
         let mut dir_uses = std::collections::BTreeSet::new();
