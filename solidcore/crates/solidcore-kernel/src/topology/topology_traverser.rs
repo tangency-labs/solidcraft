@@ -55,8 +55,8 @@ use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face;
 use crate::topology::topology::Topology;
 use crate::topology::{
-    shell, vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, ShellId, VertexId,
-    VertexuseId,
+    shell, vertex, vertexuse, Brep, EdgeId, EdgeuseId, FaceId, FaceuseId, LoopuseId, LoopuseStart,
+    ShellId, VertexId, VertexuseId,
 };
 
 const OP: &str = "topology::topology_traverser";
@@ -340,6 +340,41 @@ pub fn collect_wire_edges(
     Ok(())
 }
 
+/// Walks the edge uses of `lu` in CCW order without allocating, stopping early when
+/// `visit` returns `Ok(false)`. Mirrors `loopuse::ccw_walk`'s cycle guard and errors.
+fn for_each_loopuse_edgeuse(
+    b: &Brep,
+    lu: LoopuseId,
+    mut visit: impl FnMut(EdgeuseId) -> Result<bool>,
+) -> Result<()> {
+    let start = match b.loopuse(lu)?.start {
+        LoopuseStart::Edgeuse(Some(eu)) => eu,
+        LoopuseStart::Edgeuse(None) | LoopuseStart::Vertexuse(_) | LoopuseStart::Unknown => {
+            return Ok(());
+        }
+    };
+    let limit = b.edgeuses().len();
+    let mut visited = 0usize;
+    let mut eu = Some(start);
+    while let Some(cur) = eu {
+        if visited > limit {
+            return Err(SolidError::invalid_input(
+                "topology::loopuse",
+                "loop use CCW chain does not close",
+            ));
+        }
+        visited += 1;
+        if !visit(cur)? {
+            return Ok(());
+        }
+        eu = b.edgeuse(cur)?.ccw;
+        if eu == Some(start) {
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// Traverse radial face-use connections. The mark is not incremented.
 /// Without `faceuses`, stop before marking the first mate of the seed.
 /// Returns whether the shell is closed, or a missing-link/id/`NoMark` error.
@@ -372,13 +407,14 @@ pub fn faceuse_traversal(
         }
         marks.mark(k, Entity::Faceuse(fu), mark);
         for &lu in &b.faceuse(fu)?.loopuses {
-            for edgeuse in eu::loopuse_edgeuses(b, lu)? {
+            for_each_loopuse_edgeuse(b, lu, |edgeuse| {
                 let radial = link(eu::radial(b, edgeuse)?, NO_RADIAL)?;
                 let neighbor = link(eu::faceuse(b, radial)?, NO_RADIAL_FACEUSE)?;
                 if !marks.is_marked(k, Entity::Faceuse(neighbor), mark) {
                     stack.push(neighbor);
                 }
-            }
+                Ok(true)
+            })?;
         }
     }
     Ok(closed)
@@ -387,12 +423,46 @@ pub fn faceuse_traversal(
 /// `SmFace::HasLaminaEdge` (CO-PORTED from `topology.face_p3`): whether any edge of the
 /// face is lamina.
 ///
+/// Streams loop uses without allocating an intermediate edge vector and alternates from the
+/// back and front of the face use's loop list so sequential gluing in either direction finds
+/// an unglued lamina loop in O(1).
+///
 /// # Errors
 ///
 /// Those of [`face_edges`] and the lamina test.
 pub fn has_lamina_edge(b: &Brep, f: FaceId) -> Result<bool> {
-    for e in face_edges(b, f)? {
-        if eu::edge_is_lamina(b, e)? {
+    let Some(fu) = b.face(f)?.faceuse else {
+        return Ok(false);
+    };
+    let loopuses = &b.faceuse(fu)?.loopuses;
+    let mut lo = 0usize;
+    let mut hi = loopuses.len();
+    let mut from_back = true;
+    while lo < hi {
+        let lu = if from_back {
+            hi -= 1;
+            loopuses.get(hi).copied()
+        } else {
+            let item = loopuses.get(lo).copied();
+            lo += 1;
+            item
+        };
+        from_back = !from_back;
+        let Some(lu) = lu else {
+            continue;
+        };
+        let mut found = false;
+        for_each_loopuse_edgeuse(b, lu, |edgeuse| {
+            let e = b.edgeuse(edgeuse)?.edge.ok_or_else(|| {
+                SolidError::invalid_input("topology::face::p4", "GetEdges: edge use without edge")
+            })?;
+            if eu::edge_is_lamina(b, e)? {
+                found = true;
+                return Ok(false);
+            }
+            Ok(true)
+        })?;
+        if found {
             return Ok(true);
         }
     }
@@ -475,8 +545,9 @@ pub fn closure_traversal_from_both_sides(b: &Brep, start: FaceuseId) -> Result<b
 
             // for every faceuse->loopuse->edgeuse: the edgeuse's radial neighbour's faceuse
             let mut found = Vec::new();
+            let mut met = false;
             for &lu in &b.faceuse(fu)?.loopuses {
-                for edgeuse in eu::loopuse_edgeuses(b, lu)? {
+                for_each_loopuse_edgeuse(b, lu, |edgeuse| {
                     // a missing link fails, as in faceuse_traversal (the fork skips it)
                     let radial = link(eu::radial(b, edgeuse)?, NO_RADIAL)?;
                     let neighbor = link(eu::faceuse(b, radial)?, NO_RADIAL_FACEUSE)?;
@@ -486,9 +557,16 @@ pub fn closure_traversal_from_both_sides(b: &Brep, start: FaceuseId) -> Result<b
                             found.push(neighbor);
                         }
                         // the two searches meet: the mate is reachable, the shell is open
-                        Some(other) if other != k => return Ok(false),
+                        Some(other) if other != k => {
+                            met = true;
+                            return Ok(false);
+                        }
                         Some(_) => {}
                     }
+                    Ok(true)
+                })?;
+                if met {
+                    return Ok(false);
                 }
             }
             if let Some(q) = queue.get_mut(k) {
@@ -1415,8 +1493,7 @@ mod tests {
             })
             .unwrap();
         b.vertex_mut(v6).unwrap().vertexuses.push(vu_face);
-        b.loopuse_mut(lu_id).unwrap().start =
-            crate::topology::LoopuseStart::Vertexuse(Some(vu_face));
+        b.loopuse_mut(lu_id).unwrap().start = LoopuseStart::Vertexuse(Some(vu_face));
         b.faceuse_mut(fu_id).unwrap().loopuses.push(lu_id);
         assert!(matches!(
             shell_wire_split_check(&mut k, &b, v0, v3, shell, &lock).unwrap(),
@@ -1455,5 +1532,45 @@ mod tests {
             None
         )
         .is_err());
+    }
+
+    #[test]
+    fn has_lamina_edge_matches_face_edges_scan() {
+        use crate::curve::curve::Curve;
+        use crate::math::Point3;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_primitives::create_box;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel::default();
+        // Closed manifold box: no face has a lamina edge.
+        let closed = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        for &f in closed.face_list() {
+            assert!(!has_lamina_edge(&closed, f).unwrap());
+        }
+
+        // Open planar plate with multiple holes: all edges are lamina.
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| -> Vec<Curve> {
+            let pts = [
+                Point3::new(x0, y0, 0.0),
+                Point3::new(x1, y0, 0.0),
+                Point3::new(x1, y1, 0.0),
+                Point3::new(x0, y1, 0.0),
+                Point3::new(x0, y0, 0.0),
+            ];
+            pts.windows(2)
+                .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
+                .collect()
+        };
+        let mut curves = rect(0.0, 0.0, 30.0, 30.0);
+        curves.extend(rect(2.0, 2.0, 6.0, 6.0));
+        curves.extend(rect(10.0, 2.0, 14.0, 6.0));
+        curves.extend(rect(20.0, 2.0, 24.0, 6.0));
+        let open = create_planar_faces(&mut k, &curves).unwrap();
+        let f = open.face_list()[0];
+        assert!(has_lamina_edge(&open, f).unwrap());
+
+        // Dangling face id returns NotFound, matching face_edges.
+        assert!(has_lamina_edge(&open, FaceId::from_index(u32::MAX)).is_err());
     }
 }
