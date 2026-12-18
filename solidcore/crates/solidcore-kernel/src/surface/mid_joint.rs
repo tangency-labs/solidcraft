@@ -443,7 +443,7 @@ fn crossed(
     // no length.
     let from = |(a, b): ((f64, f64), (f64, f64)), c: (f64, f64)| {
         let (dx, dy) = (b.0 - a.0, b.1 - a.1);
-        let length = dx.hypot(dy);
+        let length = det::hypot(dx, dy);
         (length > zone).then(|| (dx * (c.1 - a.1) - dy * (c.0 - a.0)) / length)
     };
     let apart = |s: ((f64, f64), (f64, f64)), t: ((f64, f64), (f64, f64))| {

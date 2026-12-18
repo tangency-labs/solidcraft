@@ -8862,7 +8862,7 @@ mod tests {
                 assert!((c[0] - foot[0]).abs() < 1e-9 && (c[2] - foot[1]).abs() < 1e-9, "{c:?}");
             } else {
                 // Off the top line by 1.5 tan, along the halfway plane: kept.
-                let gap = (c[0] - top[0]).hypot(c[2] - top[1]);
+                let gap = (c[0] - top[0]).det_hypot(c[2] - top[1]);
                 assert!((gap - off).abs() < 1e-9 && gap < 1e-5, "{c:?}: {gap} against {off}");
             }
         }
