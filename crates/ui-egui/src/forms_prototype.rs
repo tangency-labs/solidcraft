@@ -3744,8 +3744,10 @@ mod tests {
         let face = h.app.session.forms_prototype.as_ref().unwrap().logical.faces[0].clone();
         h.app.forms_prototype.elements = BTreeSet::from([Element::Vertex(face[0]), Element::Vertex(face[1])]);
         selection::sync(&mut h.app);
-        // Freeze and Unfreeze are under the card's More.
+        // Freeze and Unfreeze are under the card's More, below the fold of the card's scroll
+        // area at the default window height: a tall window shows the whole open card.
         h.app.forms_prototype.more_open_by_default = true;
+        h.call("ui.resize", json!({"width":1600,"height":2400}));
         h.frames(3);
         crate::test_support::click(&mut h, "forms_freeze");
         let frozen = h.app.session.forms_prototype.as_ref().unwrap().frozen.clone();
