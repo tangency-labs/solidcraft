@@ -76,14 +76,28 @@ pub struct Mirror(Option<Session>);
 
 impl Mirror {
     /// Evaluate a [`request`]'s commands and reply with the document they end with and its model.
+    /// No commands (an undo or redo step) evaluates the design the request holds, as it is.
     pub fn answer(&mut self, request: &[u8]) -> Result<Vec<u8>> {
         let (commands, doc) = read_request(request)?;
         let session = self.0.get_or_insert_with(Session::default);
         session.doc = Arc::new(doc);
-        let (doc, evaluated) = session.ahead().evaluate_with_document(&commands, &std::sync::atomic::AtomicUsize::new(0))?;
-        let saved = evaluated.0.saved(&doc).ok_or_else(|| bad("the evaluation has no model to keep"))?;
-        let reply = solidcraft_io::write_design_container_with_cache(&doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved))
-            .map_err(|e| bad(e.to_string()))?;
+        let (doc, saved) = if commands.is_empty() {
+            session.refresh();
+            let doc = session.doc.clone();
+            let saved = session.model.saved(&doc);
+            (doc, saved)
+        } else {
+            let (doc, evaluated) = session.ahead().evaluate_with_document(&commands, &std::sync::atomic::AtomicUsize::new(0), false)?;
+            let saved = evaluated.0.saved(&doc);
+            (doc, saved)
+        };
+        let saved = saved.ok_or_else(|| bad("the evaluation has no model to keep"))?;
+        // Written for the page next door, not for a disk: Deflate's fastest level.
+        let fastest = *solidcraft_io::SAVED_MODEL_LEVELS.start();
+        let reply = solidcraft_io::with_saved_model_level(Some(fastest), || {
+            solidcraft_io::write_design_container_with_cache(&doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved))
+        })
+        .map_err(|e| bad(e.to_string()))?;
         if reply.len() > MAX_REPLY {
             return Err(bad("the evaluation is too large to send"));
         }
@@ -98,7 +112,7 @@ pub fn evaluated(reply: &[u8]) -> Result<Evaluated> {
     }
     let (doc, saved) = solidcraft_io::read_design_with_model(reply).map_err(|e| bad(e.to_string()))?;
     let saved = saved.ok_or_else(|| bad("the reply holds no model"))?;
-    solidcraft_doc::Model::adopt(&doc, &saved).map(Evaluated).map_err(|e| bad(e.to_string()))
+    solidcraft_doc::Model::adopt_whole(&doc, &saved).map(Evaluated).map_err(|e| bad(e.to_string()))
 }
 
 #[cfg(test)]
@@ -161,6 +175,37 @@ mod tests {
         let r = run(&mut s, "timeline.roll_to", json!({"position": 2}));
         s.unprime();
         assert_eq!(r.get("recomputed").cloned().unwrap_or(json!(0)), json!(0), "{r}");
+    }
+
+    /// Undo and redo send no command, only the design their step goes back to: the worker
+    /// evaluates that design as it is, and the page's undo or redo then takes every feature from
+    /// the reply, with the bodies the page would have evaluated itself.
+    #[test]
+    fn undo_and_redo_evaluated_in_the_worker_are_not_evaluated_again() {
+        let mut s = part();
+        // As a page whose undo steps have lost their evaluations, with nothing cached.
+        s.set_keep_step_evaluations(false);
+        run(&mut s, "parameters.change", json!({"name": "w", "expression": "50 mm"}));
+        let mut worker = Mirror::default();
+        for step in ["edit.undo", "edit.redo"] {
+            let start = if step == "edit.undo" { &s.undo } else { &s.redo };
+            let start = start.last().map(|snapshot| snapshot.doc.clone()).unwrap();
+            let reply = worker.answer(&request(&start, &[]).unwrap()).unwrap();
+            let ahead = evaluated(&reply).unwrap();
+            let mut here = s.scratch();
+            here.undo.clone_from(&s.undo);
+            here.redo.clone_from(&s.redo);
+            here.model.cache = Default::default();
+            s.model.cache = Default::default();
+            s.prime(&ahead);
+            run(&mut s, step, json!({}));
+            s.unprime();
+            assert_eq!(s.model.last_recomputed, 0, "{step}: every feature taken from the worker");
+            run(&mut here, step, json!({}));
+            assert!(here.model.last_recomputed > 0, "{step}: without it, evaluated again");
+            let bounds = |s: &Session| s.model.state().bodies.iter().map(|b| (b.name.clone(), b.mesh().bounds())).collect::<Vec<_>>();
+            assert_eq!(bounds(&s), bounds(&here), "{step}: the same bodies");
+        }
     }
 
     /// A request or reply that isn't one, or is cut short, is refused, never a panic.

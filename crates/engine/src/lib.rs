@@ -1163,15 +1163,18 @@ impl Ahead {
     /// [`Ahead::evaluate`], setting `step` to the number of the command running (from 1), so a
     /// front end can say how far a batch has got.
     pub fn evaluate_counting(self, commands: &[(String, Value)], step: &std::sync::atomic::AtomicUsize) -> Result<Evaluated> {
-        self.evaluate_with_document(commands, step).map(|(_, evaluated)| evaluated)
+        self.evaluate_with_document(commands, step, true).map(|(_, evaluated)| evaluated)
     }
 
     /// [`Ahead::evaluate_counting`], also giving the document the commands end with: what the
-    /// evaluation is of, for writing it down ([`browser_ahead`]).
+    /// evaluation is of, for writing it down ([`browser_ahead`]). `display`: also work out the
+    /// bodies' display meshes, as a window shows them next; the web app's worker sends the B-rep
+    /// only, so it leaves them to the page.
     pub(crate) fn evaluate_with_document(
         self,
         commands: &[(String, Value)],
         step: &std::sync::atomic::AtomicUsize,
+        display: bool,
     ) -> Result<(Arc<Document>, Evaluated)> {
         let Ahead(mut copy, rollback) = self;
         let stop = copy.stop.clone();
@@ -1187,7 +1190,7 @@ impl Ahead {
                 return Err(e);
             }
             // Stopped by its watcher: nothing it ends with will be shown.
-            if !solidcraft_doc::progress::cancelled() {
+            if display && !solidcraft_doc::progress::cancelled() {
                 copy.world_state()?.warm_display();
             }
             Ok((copy.doc.clone(), Evaluated(copy.model)))
