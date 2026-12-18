@@ -40,7 +40,8 @@ pub const INTERFERENCE_DOC: &str = "study: id|name; occurrences?: [ids or names]
      volume_mm3 (the most volume they share at a sample, worked out exactly from the bodies), deepest_step (the first sample \
      sharing that volume), not_measured (null, or why the volume was not worked out at every sample they overlap, such as \
      a budget it ran past: then volume_mm3 and deepest_step are null, never an estimate), depth_mm (the greatest certified \
-     lower bound on penetration at the checked samples)}], clear (every sample checked and none collide; never while truncated), \
+     lower bound on penetration at the checked samples; 0 where a face has no depth bound and the shared volume alone found \
+     the overlap)}], clear (every sample checked and none collide; never while truncated), \
      pairs (checked), samples (taken), truncated (the work budget, or budget_s, ran out; checked_to: the last step checked), budget_s \
      (when given), stopped_at, \
      stopped_by_loop. The study plays as motion.play plays it but contact sets do not stop it, on a copy (the design is not \
@@ -331,7 +332,8 @@ struct Collision {
     names: (String, String),
     /// The samples where they overlap, in order.
     samples: Vec<usize>,
-    /// The greatest certified sampled lower bound on penetration depth.
+    /// The greatest certified sampled lower bound on penetration depth (0 where only the shared
+    /// volume found the overlap).
     depth: f64,
     /// The most exact shared volume and the first sample sharing it, or why it is not measured
     /// (a sample's volume was not worked out).
@@ -510,9 +512,8 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
     // sample is not clear.
     let follows = s.doc.features.iter().any(|f| matches!(f.kind, FeatureKind::CableBody { .. }));
     let mut unbuilt: BTreeMap<u64, (String, Vec<usize>, String)> = BTreeMap::new();
-    // Samples with a failed cable build or an undecided depth are incomplete.
+    // Samples with a failed cable build, or a pair whose exact intersection failed, are not checked.
     let mut unchecked = std::collections::BTreeSet::new();
-    let mut depth_undecided = false;
     let stop = play_rebuilding(s, &m, n, false, follows, cmd, |t, k, rebuilt| {
         if deadline.is_some_and(|d| web_time::Instant::now() >= d) {
             truncated = true;
@@ -547,7 +548,6 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
         };
         checked = k + 1;
         if !complete {
-            depth_undecided = true;
             unchecked.insert(k);
         }
         if !unchecked.contains(&k) {
@@ -580,9 +580,6 @@ pub(super) fn interference_within(s: &mut Session, p: &Value, budget: usize, sec
         }
         Ok(true)
     })?;
-    if found.is_empty() && depth_undecided {
-        return Err(bad(cmd, "contact depth bounds leave some samples undecided"));
-    }
     // Nothing checked is not clear.
     if truncated && checked == 0 {
         return Err(bad(

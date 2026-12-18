@@ -26,7 +26,7 @@ const MAX_TRIANGLES: usize = 50_000;
 const MAX_WORK: usize = 50_000_000;
 /// Most exact intersections one joint drive works out: one per pair of bodies whose exact boxes
 /// meet, at each sample and bisection step.
-const MAX_INTERSECTIONS: usize = 2048;
+pub(super) const MAX_INTERSECTIONS: usize = 2048;
 /// Most pairs of outline segments one joint drive compares; flat parts past it are intersected as the
 /// others are.
 const MAX_COMPARED: usize = 500_000_000;
@@ -38,8 +38,11 @@ fn limit(message: &str) -> crate::EngineError {
 const OUT_OF_SAMPLES: &str = "motion exceeds contact sweep sampling budget; drive the joint in smaller increments";
 const OUT_OF_TRANSFORMS: &str = "motion exceeds contact sweep transform budget; simplify the contact set or use smaller increments";
 const OUT_OF_INTERSECTIONS: &str = "motion exceeds contact sweep intersection budget; simplify the contact set or use smaller increments";
+/// The drive's cap on exact intersections ran out, or one failed: what [`ran_out`] names `intersections`.
+pub(super) fn out_of_intersections() -> crate::EngineError {
+    limit(OUT_OF_INTERSECTIONS)
+}
 const OUT_OF_COLLISION_WORK: &str = "motion exceeds contact sweep collision budget; simplify the contact set or use smaller increments";
-pub(super) const CONTACT_DEPTH_UNDECIDED: &str = "the contact depth bounds do not decide whether the overlap increased";
 const OUT_OF_GAP_WORK: &str = "gaps exceed the work budget; check fewer parts or leave out report_gaps";
 /// A drive whose closed loops took more work to follow than one solve may spend (the budget grows
 /// with how far the driven values travel, up to a cap): the loops were not followed to the end.
@@ -273,7 +276,8 @@ pub(super) struct ContactDepth {
     tolerance: f64,
 }
 
-/// Proven member hits and whether every tested member pair was decided.
+/// The member pairs found passing into each other, with their certified depth, and whether every
+/// pair was decided (an exact intersection that failed leaves a pair undecided).
 pub(super) type ContactHits = (Vec<(Member, Member, f64)>, bool);
 
 /// The bodies of a geometry where one placement puts them. A body's mesh is placed the first time
@@ -913,6 +917,7 @@ impl ContactGeometry {
         // The member pairs found so far (ordered key first).
         let mut found: BTreeSet<(MemberKey, MemberKey)> = BTreeSet::new();
         let mut undecided = BTreeSet::new();
+        let mut booleans = MAX_INTERSECTIONS;
         let placed = self.place(s)?;
         for (i, (_, _, oa, ob)) in self.pairs.iter().enumerate() {
             // Members already found colliding need no more of their bodies tested.
@@ -921,15 +926,28 @@ impl ContactGeometry {
                 continue;
             }
             let depth = self.depth(i, &placed, work, budget, None)?;
-            if depth.lower > depth.tolerance {
+            // A bracket that does not decide (a face without a depth enclosure, or a depth at the
+            // tolerance) leaves the pair to the exact test the drive uses: shared volume.
+            let hit = if depth.lower > depth.tolerance {
+                true
+            } else if depth.upper <= depth.tolerance {
+                false
+            } else {
+                match self.pair_volume(i, &s.doc, &mut booleans) {
+                    Ok(volume) if volume.is_finite() => volume > 0.0,
+                    _ => {
+                        undecided.insert(key);
+                        continue;
+                    }
+                }
+            };
+            if hit {
                 undecided.remove(&key);
                 found.insert(key);
                 out.push((oa.clone(), ob.clone(), depth.lower));
                 if !all {
                     break;
                 }
-            } else if depth.upper > depth.tolerance {
-                undecided.insert(key);
             }
         }
         Ok((out, undecided.is_empty()))
@@ -1012,36 +1030,48 @@ impl ContactGeometry {
         let target = member_pair(a, b);
         let mut total = 0.0;
         for (ia, ib, ma, mb) in &self.pairs {
-            if member_pair(&ma.0, &mb.0) != target {
-                continue;
-            }
-            let (Some(ba), Some(bb)) = (self.bodies.get(*ia), self.bodies.get(*ib)) else {
-                continue;
-            };
-            let (Ok(fa), Ok(fb)) = (Self::frame_in(ba, doc), Self::frame_in(bb, doc)) else {
-                continue;
-            };
-            let (xa, xb) = (world_box(ba.exact_box, &fa), world_box(bb.exact_box, &fb));
-            if xa.max.x < xb.min.x || xb.max.x < xa.min.x || xa.max.y < xb.min.y || xb.max.y < xa.min.y || xa.max.z < xb.min.z || xb.max.z < xa.min.z
-            {
-                continue;
-            }
-            *booleans = booleans.checked_sub(1).ok_or_else(|| format!("the check's {max_booleans} body intersections ran out"))?;
-            let failed = |e: &dyn std::fmt::Display| format!("the intersection of {} and {} could not be made ({e})", ba.name, bb.name);
-            let (pa, pb) = (
-                solidcraft_kernel::transform_matrix(&ba.body, fa).map_err(|e| failed(&e))?,
-                solidcraft_kernel::transform_matrix(&bb.body, fb).map_err(|e| failed(&e))?,
-            );
-            // SMLib's check of the shared part runs here: a part it refuses is not measured.
-            let shared = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
-                solidcraft_kernel::boolean(&pa, &pb, solidcraft_kernel::BoolOp::Intersect)
-            })
-            .0;
-            if let Some(shared) = shared.map_err(|e| failed(&e))? {
-                total += solidcraft_kernel::measure(&shared).map_err(|e| failed(&e))?.volume;
+            if member_pair(&ma.0, &mb.0) == target {
+                total += self.bodies_volume((*ia, *ib), doc, booleans, max_booleans)?;
             }
         }
         Ok(total)
+    }
+
+    /// [`ContactGeometry::shared_volume`] of the bodies of pair `i` alone, counted against
+    /// [`MAX_INTERSECTIONS`]: the exact test for a pair whose depth bracket does not decide.
+    pub(super) fn pair_volume(&self, i: usize, doc: &Document, booleans: &mut usize) -> std::result::Result<f64, String> {
+        let Some((a, b, _, _)) = self.pairs.get(i) else { return Err("invalid contact geometry pair".into()) };
+        self.bodies_volume((*a, *b), doc, booleans, MAX_INTERSECTIONS)
+    }
+
+    /// The exact shared volume of bodies `ia` and `ib` placed as in `doc`: 0 when their boxes
+    /// are apart, else one intersection taken from `booleans`.
+    fn bodies_volume(&self, (ia, ib): (usize, usize), doc: &Document, booleans: &mut usize, max_booleans: usize) -> std::result::Result<f64, String> {
+        let (Some(ba), Some(bb)) = (self.bodies.get(ia), self.bodies.get(ib)) else {
+            return Ok(0.0);
+        };
+        let (Ok(fa), Ok(fb)) = (Self::frame_in(ba, doc), Self::frame_in(bb, doc)) else {
+            return Ok(0.0);
+        };
+        let (xa, xb) = (world_box(ba.exact_box, &fa), world_box(bb.exact_box, &fb));
+        if xa.max.x < xb.min.x || xb.max.x < xa.min.x || xa.max.y < xb.min.y || xb.max.y < xa.min.y || xa.max.z < xb.min.z || xb.max.z < xa.min.z {
+            return Ok(0.0);
+        }
+        *booleans = booleans.checked_sub(1).ok_or_else(|| format!("the check's {max_booleans} body intersections ran out"))?;
+        let failed = |e: &dyn std::fmt::Display| format!("the intersection of {} and {} could not be made ({e})", ba.name, bb.name);
+        let (pa, pb) = (
+            solidcraft_kernel::transform_matrix(&ba.body, fa).map_err(|e| failed(&e))?,
+            solidcraft_kernel::transform_matrix(&bb.body, fb).map_err(|e| failed(&e))?,
+        );
+        // SMLib's check of the shared part runs here: a part it refuses is not measured.
+        let shared = solidcraft_kernel::validating(solidcraft_kernel::Validation::EachStep, || {
+            solidcraft_kernel::boolean(&pa, &pb, solidcraft_kernel::BoolOp::Intersect)
+        })
+        .0;
+        match shared.map_err(|e| failed(&e))? {
+            Some(shared) => Ok(solidcraft_kernel::measure(&shared).map_err(|e| failed(&e))?.volume),
+            None => Ok(0.0),
+        }
     }
 
     /// Bracket the depth of the bodies of pair `i` in the given placement. A
