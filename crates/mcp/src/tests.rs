@@ -5789,7 +5789,7 @@ fn a_script_file_gives_its_steps_its_format() {
     let read = steps(&json!({"about": about, "commands": [add, own, other]}));
     assert_eq!(read[0]["params"], json!({"feature": {"type": "box"}, "format": "solidcraft/80"}));
     assert_eq!((&read[1], &read[2]), (&own, &other));
-    assert_eq!(steps(&json!({"commands": [add]})), [add.clone()], "a script that says no format");
+    assert_eq!(steps(&json!({"commands": [add]})), vec![add], "a script that says no format");
     let _ = std::fs::remove_dir_all(&root);
 }
 
