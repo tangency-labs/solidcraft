@@ -507,19 +507,21 @@ fn univariate_first<const N: usize>(
     let knt = KnotVector::new(uk, m)?;
     let ku = knt.find_span(pu, t, side)?;
     let at = |i: usize| uk.get(i).copied();
-    let g = |a: &[[f64; N]; N], i: usize, j: usize| {
-        a.get(i).and_then(|r| r.get(j)).copied().unwrap_or(0.0)
-    };
-    let put = |a: &mut [[f64; N]; N], i: usize, j: usize, v: f64| {
-        if let Some(x) = a.get_mut(i).and_then(|r| r.get_mut(j)) {
-            *x = v;
-        }
-    };
     // `left[j] = t - U[ku + 1 - j]`, `right[j] = U[ku + j] - t` (rows of upstream's `a`).
+    // Upstream's triangle `ndu` is kept as the parts read: its basis column of each degree
+    // in turn (`n`, updated in place: `n[r]` of degree `j - 1` is read before it is
+    // overwritten, as `ndu[r][j - 1]` before `ndu[r][j]`), and at the last degree the
+    // column of degree `pu - 1` (`prev`) and the knot differences `ndu[pu][r]` (`diffs`).
+    // Every value is made by the same operations in the same order: the same bits, with
+    // no `N x N` table to clear on each call.
     let mut left = [0.0_f64; N];
     let mut right = [0.0_f64; N];
-    let mut ndu = [[0.0_f64; N]; N];
-    put(&mut ndu, 0, 0, 1.0);
+    let mut n = [0.0_f64; N];
+    let mut prev = [0.0_f64; N];
+    let mut diffs = [0.0_f64; N];
+    if let Some(x) = n.get_mut(0) {
+        *x = 1.0;
+    }
     for j in 1..=pu {
         let lo = (ku + 1)
             .checked_sub(j)
@@ -530,35 +532,46 @@ fn univariate_first<const N: usize>(
             *l = t - lo;
             *r = hi - t;
         }
+        if j == pu {
+            prev = n;
+        }
         let mut saved = 0.0;
         for r in 0..j {
             let rt = right.get(r + 1).copied().unwrap_or(0.0);
             let lf = left.get(j - r).copied().unwrap_or(0.0);
-            put(&mut ndu, j, r, rt + lf);
-            let temp = g(&ndu, r, j - 1) / g(&ndu, j, r);
-            put(&mut ndu, r, j, saved + rt * temp);
+            let diff = rt + lf;
+            if j == pu {
+                if let Some(d) = diffs.get_mut(r) {
+                    *d = diff;
+                }
+            }
+            let nr = n.get(r).copied().unwrap_or(0.0);
+            let temp = nr / diff;
+            if let Some(x) = n.get_mut(r) {
+                *x = saved + rt * temp;
+            }
             saved = lf * temp;
         }
-        put(&mut ndu, j, j, saved);
+        if let Some(x) = n.get_mut(j) {
+            *x = saved;
+        }
     }
-    let mut d0 = [0.0_f64; N];
+    let d0 = n;
     let mut d1 = [0.0_f64; N];
-    for (j, x) in d0.iter_mut().enumerate().take(pu + 1) {
-        *x = g(&ndu, j, pu);
-    }
     if pu >= 1 {
         // `compute_derivatives` at k = 1: `a[s1][0] = 1`, so `a[s2][0] = 1 / ndu[p][r-1]`
         // and `a[s2][1] = -1 / ndu[p][r]`; then the factor `p`.
         let p = pu - 1;
+        let g = |a: &[f64; N], i: usize| a.get(i).copied().unwrap_or(0.0);
         for (r, x) in d1.iter_mut().enumerate().take(pu + 1) {
             let mut d = 0.0;
             if r >= 1 {
-                let v = 1.0 / g(&ndu, p + 1, r - 1);
-                d = v * g(&ndu, r - 1, p);
+                let v = 1.0 / g(&diffs, r - 1);
+                d = v * g(&prev, r - 1);
             }
             if r <= p {
-                let v = -1.0 / g(&ndu, p + 1, r);
-                d += v * g(&ndu, r, p);
+                let v = -1.0 / g(&diffs, r);
+                d += v * g(&prev, r);
             }
             *x = d * pu as f64;
         }
@@ -660,6 +673,33 @@ fn derivative_matrix<const N: usize, R: AsMut<[Vec3]>, A: Fn(usize) -> Result<f6
 pub struct EuclidNet {
     points: Vec<Vec<Vec3>>,
     weights: Vec<Vec<f64>>,
+}
+
+/// One row of a span's control points as [`Surface::first_derivs_on_span`] reads them: from
+/// the surface's [`EuclidNet`] (Euclidean points and weights) or from its own net.
+enum SpanRow<'a> {
+    Euclid(&'a [Vec3], &'a [f64]),
+    Net(&'a [CPoint]),
+}
+
+impl SpanRow<'_> {
+    /// The weight of entry `j` (zero past the row, which the callers never read).
+    fn weight(&self, j: usize) -> f64 {
+        match self {
+            SpanRow::Euclid(_, w) => w.get(j).copied().unwrap_or(0.0),
+            SpanRow::Net(c) => c.get(j).map_or(0.0, |c| c.w),
+        }
+    }
+
+    /// The Euclidean point of entry `j`, as `to_euclid_spec` makes it (zero past the row).
+    fn point(&self, j: usize, no_z: bool, no_w: bool) -> Vec3 {
+        match self {
+            SpanRow::Euclid(p, _) => p.get(j).copied().unwrap_or(Vec3::ZERO),
+            SpanRow::Net(c) => c
+                .get(j)
+                .map_or(Vec3::ZERO, |c| to_euclid_spec(no_z, no_w, *c)),
+        }
+    }
 }
 
 impl Surface {
@@ -1088,8 +1128,23 @@ impl Surface {
         // ([`Surface::first_derivs_into`]), so a call for any order agrees with it there bit
         // for bit (`ssi_derivative_order_bitwise_equality`); the higher orders are built on
         // them.
+        // (from this evaluation's own basis rows 0 and 1, which `univariate_derivs` makes
+        // by `univariate_first`'s arithmetic: no second pass over the knots)
         let mut first = [[Vec3::ZERO; 2]; 2];
-        self.first_derivs_into(u, v, ufl, vfl, true, &mut first)?;
+        let row = |a: &Derivatives<N>, k: usize| -> Result<[f64; N]> {
+            a.get(k).copied().ok_or_else(|| oob(OP))
+        };
+        let (du0, du1, dv0, dv1) = (row(du, 0)?, row(du, 1)?, row(dv, 0)?, row(dv, 1)?);
+        self.first_derivs_on_span::<N, N>(
+            [ux(ku, OP)?, ux(kv, OP)?],
+            [&du0, &du1],
+            [&dv0, &dv1],
+            true,
+            &mut first,
+            None,
+            OP,
+            OP,
+        )?;
         // Near a degenerate point (a pole, a collapsed edge: the partials nearly parallel or
         // one nearly zero) the quotient rule's differences of near-equal products lose what
         // the basis functions' own derivatives keep: there the general path answers.
@@ -1169,7 +1224,11 @@ impl Surface {
             return Err(oob(OP));
         }
         let (_, _, s1u, s2u) = self.array_sizes();
-        let (udri, vdri) = (sx(udr, BD_OP)?, sx(vdr, BD_OP)?);
+        // (a rational net's quotient rule reads the first derivatives in both directions
+        // whatever the orders asked: rows past an order are made after it, from it, so the
+        // rows asked for are the same bits)
+        let least = usize::from(self.is_rational());
+        let (udri, vdri) = (sx(udr.max(least), BD_OP)?, sx(vdr.max(least), BD_OP)?);
         let mut du: Derivatives<N> = [[0.0; N]; MAX_DERIVATIVE + 1];
         let mut dv: Derivatives<N> = [[0.0; N]; MAX_DERIVATIVE + 1];
         let ku = univariate_derivs::<N>(self.u_knots(), s1u, pu, u, ufl, udri, &mut du, BD_OP)?;
@@ -1416,16 +1475,47 @@ impl Surface {
         let (_, _, s1u, s2u) = self.array_sizes();
         let (ku, du0, du1) = univariate_first::<NU>(self.u_knots(), s1u, pu, u, ufl, bd_op)?;
         let (kv, dv0, dv1) = univariate_first::<NV>(self.v_knots(), s2u, qu, v, vfl, bd_op)?;
+        self.first_derivs_on_span::<NU, NV>(
+            [ku, kv],
+            [&du0, &du1],
+            [&dv0, &dv1],
+            upper,
+            sd,
+            euclid,
+            op,
+            bd_op,
+        )
+    }
+
+    /// The sums of [`Surface::first_derivs_span`] over the span `[ku, kv]`, given each
+    /// direction's basis functions and their first derivatives (`du`, `dv`: rows 0 and 1 of
+    /// [`univariate_first`], or the same rows of [`univariate_derivs`], which makes them by
+    /// the same arithmetic): the point and first partials, the same bits either way.
+    #[allow(clippy::too_many_arguments)] // the span, both rows, the output, the net and both names
+    fn first_derivs_on_span<const NU: usize, const NV: usize>(
+        &self,
+        [ku, kv]: [usize; 2],
+        [du0, du1]: [&[f64; NU]; 2],
+        [dv0, dv1]: [&[f64; NV]; 2],
+        upper: bool,
+        sd: &mut [[Vec3; 2]; 2],
+        euclid: Option<&EuclidNet>,
+        op: &'static str,
+        bd_op: &'static str,
+    ) -> Result<()> {
+        let (pu, qu) = self.degrees();
+        if pu >= NU || qu >= NV {
+            return Err(oob(op));
+        }
         let p00 = self.cpt(0, 0)?;
         let no_w = p00.w == NOW;
         let no_z = p00.z == NOZ;
         let first_u = ku.checked_sub(pu).ok_or_else(|| oob(op))?;
         let first_v = kv.checked_sub(qu).ok_or_else(|| oob(op))?;
 
-        // The span's (p+1) x (q+1) control points: weights and Euclidean points.
-        let mut w = [[0.0_f64; NV]; NU];
-        let mut pe = [[Vec3::ZERO; NV]; NU];
-        for (i, (w_row, p_row)) in w.iter_mut().zip(pe.iter_mut()).take(pu + 1).enumerate() {
+        // Row `i` of the span's (p+1) x (q+1) control points, read in place (weights and
+        // Euclidean points) rather than copied into tables cleared on each call.
+        let span_row = |i: usize| -> Result<SpanRow<'_>> {
             if let Some(net) = euclid {
                 // (made by `to_euclid_spec` on these points: the same values)
                 let (points, weights) = net
@@ -1439,25 +1529,16 @@ impl Surface {
                         ))
                     })
                     .ok_or_else(|| oob(op))?;
-                for ((wij, pij), (p, wt)) in w_row
-                    .iter_mut()
-                    .zip(p_row.iter_mut())
-                    .zip(points.iter().zip(weights))
-                {
-                    *wij = *wt;
-                    *pij = *p;
-                }
-                continue;
+                return Ok(SpanRow::Euclid(points, weights));
             }
             let net_row = self
                 .row(first_u + i)?
                 .get(first_v..=first_v + qu)
                 .ok_or_else(|| oob(op))?;
-            for ((wij, pij), c) in w_row.iter_mut().zip(p_row.iter_mut()).zip(net_row) {
-                *wij = c.w;
-                *pij = to_euclid_spec(no_z, no_w, *c);
-            }
-        }
+            Ok(SpanRow::Net(net_row))
+        };
+        let du = |a: &[f64; NU], i: usize| a.get(i).copied().unwrap_or(0.0);
+        let dv = |a: &[f64; NV], j: usize| a.get(j).copied().unwrap_or(0.0);
 
         let mut s = [[Vec3::ZERO; 2]; 2];
         let add = |s: &mut Vec3, alpha: f64, pt: Vec3| {
@@ -1468,32 +1549,33 @@ impl Surface {
             }
         };
         if no_w {
-            for (i, p_row) in pe.iter().enumerate().take(pu + 1) {
-                let (a0, a1) = (
-                    du0.get(i).copied().unwrap_or(0.0),
-                    du1.get(i).copied().unwrap_or(0.0),
-                );
-                for ((pt, b0), b1) in p_row.iter().zip(&dv0).zip(&dv1).take(qu + 1) {
+            for i in 0..=pu {
+                let row = span_row(i)?;
+                let (a0, a1) = (du(du0, i), du(du1, i));
+                for j in 0..=qu {
+                    let pt = row.point(j, no_z, no_w);
+                    let (b0, b1) = (dv(dv0, j), dv(dv1, j));
                     let [[s00, s01], [s10, s11]] = &mut s;
-                    add(s00, a0 * b0, *pt);
-                    add(s01, a0 * b1, *pt);
-                    add(s10, a1 * b0, *pt);
+                    add(s00, a0 * b0, pt);
+                    add(s01, a0 * b1, pt);
+                    add(s10, a1 * b0, pt);
                     if !upper {
-                        add(s11, a1 * b1, *pt);
+                        add(s11, a1 * b1, pt);
                     }
                 }
             }
         } else {
             // Derivatives of the denominator, `d[k][l]`.
             let mut d = [[0.0_f64; 2]; 2];
-            for (l, dvl) in [&dv0, &dv1].into_iter().enumerate() {
+            for (l, dvl) in [dv0, dv1].into_iter().enumerate() {
                 let mut tu = [0.0_f64; NU];
-                for (t, w_row) in tu.iter_mut().zip(&w).take(pu + 1) {
-                    for (wij, dvlj) in w_row.iter().zip(dvl).take(qu + 1) {
-                        *t += wij * dvlj;
+                for (i, t) in tu.iter_mut().enumerate().take(pu + 1) {
+                    let row = span_row(i)?;
+                    for j in 0..=qu {
+                        *t += row.weight(j) * dv(dvl, j);
                     }
                 }
-                for (duk, dk) in [&du0, &du1].into_iter().zip(d.iter_mut()) {
+                for (duk, dk) in [du0, du1].into_iter().zip(d.iter_mut()) {
                     let mut x = 0.0;
                     for (t, duki) in tu.iter().zip(duk).take(pu + 1) {
                         x += t * duki;
@@ -1510,14 +1592,12 @@ impl Surface {
             let inv_w00 = 1.0 / d00;
             let t11 = pascal_entry(1, 1).ok_or_else(|| oob(bd_op))?;
             let (c0, c1, c2) = (t11 * d01, t11 * d10, t11 * d11);
-            for (i, (w_row, p_row)) in w.iter().zip(&pe).enumerate().take(pu + 1) {
-                let (a0, a1) = (
-                    du0.get(i).copied().unwrap_or(0.0),
-                    du1.get(i).copied().unwrap_or(0.0),
-                );
-                for (((wnm, pt), b0), b1) in
-                    w_row.iter().zip(p_row).zip(&dv0).zip(&dv1).take(qu + 1)
-                {
+            for i in 0..=pu {
+                let row = span_row(i)?;
+                let (a0, a1) = (du(du0, i), du(du1, i));
+                for j in 0..=qu {
+                    let (wnm, pt) = (row.weight(j), row.point(j, no_z, no_w));
+                    let (b0, b1) = (dv(dv0, j), dv(dv1, j));
                     // The rational basis function's derivatives, upstream's recurrence.
                     let r00 = (wnm * a0 * b0) * inv_w00;
                     let r01 = (wnm * a0 * b1 - c0 * r00) * inv_w00;
@@ -1526,16 +1606,16 @@ impl Surface {
                     v10 -= t11 * 0.0;
                     let r10 = v10 * inv_w00;
                     let [[s00, s01], [s10, s11]] = &mut s;
-                    add(s00, r00, *pt);
-                    add(s01, r01, *pt);
-                    add(s10, r10, *pt);
+                    add(s00, r00, pt);
+                    add(s01, r01, pt);
+                    add(s10, r10, pt);
                     if !upper {
                         let mut v11 = wnm * a1 * b1;
                         v11 -= c0 * r10;
                         v11 -= c1 * r01;
                         let v2 = 0.0 + c2 * r00;
                         v11 -= t11 * v2;
-                        add(s11, v11 * inv_w00, *pt);
+                        add(s11, v11 * inv_w00, pt);
                     }
                 }
             }
@@ -3156,15 +3236,29 @@ mod tests {
                     for v in [0.0, 0.25, 0.61, 0.75, 1.0] {
                         for side in [Side::Left, Side::Right] {
                             let first = s.derivs(u, v, side, side, true, 1, 1).unwrap();
-                            let second = s.derivs(u, v, side, side, true, 2, 2).unwrap();
-                            for (i, j) in [(0, 0), (1, 0), (0, 1)] {
-                                let a = first[i][j];
-                                let b = second[i][j];
-                                assert_eq!(
-                                    [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
-                                    [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
-                                    "rational={rational}, degree=({p},{q}), uv=({u},{v}), side={side:?}, entry=({i},{j})"
-                                );
+                            // (every order the higher-order path takes, an order 0 in one
+                            // direction included: the rows it reads are made either way)
+                            for (udr, vdr, upper) in [
+                                (2, 2, true),
+                                (2, 2, false),
+                                (2, 1, false),
+                                (0, 2, false),
+                                (2, 0, false),
+                                (3, 3, true),
+                            ] {
+                                let higher = s.derivs(u, v, side, side, upper, udr, vdr).unwrap();
+                                for (i, j) in [(0, 0), (1, 0), (0, 1)] {
+                                    if i > udr || j > vdr {
+                                        continue;
+                                    }
+                                    let a = first[i][j];
+                                    let b = higher[i][j];
+                                    assert_eq!(
+                                        [a.x.to_bits(), a.y.to_bits(), a.z.to_bits()],
+                                        [b.x.to_bits(), b.y.to_bits(), b.z.to_bits()],
+                                        "rational={rational}, degree=({p},{q}), uv=({u},{v}), side={side:?}, orders=({udr},{vdr}), entry=({i},{j})"
+                                    );
+                                }
                             }
                         }
                     }
