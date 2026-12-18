@@ -215,6 +215,9 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> Result<(Bod
         ExtendLimit::Distance(d) => {
             let (out, _, free) = continued(body, at, &picked, d, opts.mode, true)?;
             crosses_nothing_now(&out, &free)?;
+            if body.face_count() == 1 {
+                runs_back_through_nothing(body, &out, &picked, opts.mode)?;
+            }
             Ok(alone(out))
         }
         ExtendLimit::UpTo(tool) => up_to(body, at, &picked, tool, opts.mode).map(alone),
@@ -973,6 +976,61 @@ fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Refuses `out` (`body`, one face, continued past its edges `picked` as `mode` says) where the
+/// extension runs back through the face it continues (#34464). The result is still one face, so
+/// [`crosses_nothing_now`] has no other face to test it against, yet a continuation that curls
+/// (Tangent's on a weighted surface, #34307) can pass through the face as it was. The extended
+/// face is split along the picked edges as they were ([`extension_pieces`]); each piece of the
+/// extension is tested against `body`'s face off the picked edges, along which it continues the
+/// face ([`meets_off_shared`]). A plane's continuation, and an analytic surface's natural one,
+/// stay on the surface, which never passes through itself: neither is split. Where the test
+/// cannot be made (the split or an imprint refused), the result stands as it did: that is no
+/// proof of a crossing. A stop, or the kernel failing inside, still ends the work.
+fn runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)], mode: ExtendMode) -> Result<()> {
+    match crate::face_surface(body, 0) {
+        Some(crate::FaceSurface::Plane { .. }) => return Ok(()),
+        Some(_) if mode == ExtendMode::Natural => return Ok(()),
+        _ => {}
+    }
+    let edges: Vec<usize> = picked.iter().map(|(e, _)| *e).collect::<BTreeSet<_>>().into_iter().collect();
+    let crosses = || -> Result<bool> {
+        for piece in extension_pieces(body, out, &edges)? {
+            if meets_off_shared(&piece, body, 0, &edges)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    };
+    match crosses() {
+        Ok(true) => Err(KernelError::Invalid(
+            "the extension would run back through the face it extends: extend it a shorter distance, or in another mode".into(),
+        )),
+        Ok(false) => Ok(()),
+        Err(e) if halts(&e) || matches!(e, KernelError::Stopped(_)) => Err(e),
+        Err(_) => Ok(()),
+    }
+}
+
+/// The pieces of `out` (one-face `body` continued past its edges `edges`) that are the extension:
+/// its face split along those edges as they were, each swept along the face's normal
+/// ([`crate::splitface::curves3d_tool`]), less the piece holding a point inside the face as it
+/// was. The sweeps may cut the extension again where it curls back across them: every piece
+/// but that one is the extension's.
+fn extension_pieces(body: &Body, out: &Body, edges: &[usize]) -> Result<Vec<Body>> {
+    let wires = edges.iter().map(|e| crate::point_path::edge_path(body, *e)).collect::<Result<Vec<_>>>()?;
+    let tool = crate::splitface::curves3d_tool(out, &[0], wires, None)?;
+    let Some((split, _, _)) = crate::splitface::split_counted_if_crossed(out, &[0], &tool)? else { return Ok(Vec::new()) };
+    let inside = crate::surface_untrim::face_point(body, 0)?;
+    let reach = split.size().max(1e-6) * 1e-3;
+    let (was, _) = split
+        .faces_within(inside, reach)?
+        .into_iter()
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .ok_or_else(|| failed("crossing", "no piece of the extended face holds the face as it was"))?;
+    let r = split.record();
+    (0..split.face_count()).filter(|f| *f != was).map(|f| crate::surfaces::taken(&split, r, &[(f, false)])).collect()
 }
 
 /// Whether side `side` of face `f`, grown past edge `e`, may run on free past its end at record
@@ -2561,6 +2619,24 @@ mod tests {
         let want = 10.0 * (FRAC_PI_2 + 0.5) * 20.0;
         assert!(rel(area(&round), want) < 1e-3, "{} vs {want}", area(&round)); // (measured on meshes)
         assert!(matches!(crate::face_surface(&round, 0), Some(crate::FaceSurface::Cylinder { radius, .. }) if (radius - 10.0).abs() < 1e-6));
+    }
+
+    /// #34464: the same strip (0° to 90°, radius 10, 20 tall) continued in Tangent mode past its
+    /// straight edge at (0, 10). The weighted surface's tangent continuation curls (#34307): 15
+    /// mm on, its far edge is at (−1.30, 1.60), 2.06 from the axis, past 90° and inside the
+    /// cylinder, so it has not reached the face; 26 mm on it is at (9.24, 4.65), 10.35 from the
+    /// axis at 26.7°, so on the way from inside the cylinder to outside it, between 0° and 90°,
+    /// it has passed through the face as it was. On main both came back as one clean face: the
+    /// crossing checks test a face against other faces, and there is only one.
+    #[test]
+    fn a_tangent_extension_curling_back_through_its_own_face_is_refused() {
+        let c = cylinder_strip(FRAC_PI_2);
+        let side = Vec3::new(0.0, 10.0, 10.0);
+        let tangent = |d: f64| with(ExtendMode::Tangent, ExtendLimit::Distance(d), true);
+        let short = extend_surface(&c, &[side], &tangent(15.0)).unwrap();
+        assert_eq!(short.face_count(), 1);
+        let e = extend_surface(&c, &[side], &tangent(26.0)).unwrap_err().to_string();
+        assert!(e.contains("run back through the face it extends"), "{e}");
     }
 
     /// The parabolic B-spline sheet z = x²/20 (0 ≤ x, y ≤ 10) extended 5 past its edge x = 10,

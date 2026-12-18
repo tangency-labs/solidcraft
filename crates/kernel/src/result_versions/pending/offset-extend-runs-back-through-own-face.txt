@@ -1,0 +1,1 @@
+offset: a one-face Surface Extend by a distance whose extension runs back through the face it continues (a curling Tangent or Curvature continuation) is refused rather than built as a sheet through itself (#34464)
