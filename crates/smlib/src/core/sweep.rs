@@ -1093,6 +1093,30 @@ pub(crate) fn project_curves(
     Ok(from_ops(made))
 }
 
+/// `curves` dropped square onto the surface of the face nearest `face_point`
+/// ([`solidcore_ops::sweep::drop_curves`]: each point to its foot, over the face's parameter
+/// box), as NURBS with their intervals; none landing is [`Error::Empty`].
+pub(crate) fn drop_curves(
+    body: &Body,
+    face_point: [f64; 3],
+    pick_tolerance: f64,
+    curves: &[Profile],
+    tolerance: f64,
+) -> Result<Vec<(Profile, [f64; 2])>> {
+    if !face_point.iter().all(|x| x.is_finite()) || !tolerances_ok(pick_tolerance, tolerance) {
+        return Err(Error::Argument);
+    }
+    if curves.is_empty() || curves.len() > MAX_CURVES {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_drop_curves";
+    let given = ops_curves(curves);
+    let (order, face) = picked_face(CALL, body, face_point, pick_tolerance)?;
+    let made =
+        super::call::ops_as(CALL, &[("brep", body)], sweep_error, || solidcore_ops::sweep::drop_curves(body, &order, face, &given, tolerance))?;
+    Ok(from_ops(made))
+}
+
 /// `smlib_face_section`: the section of the face nearest `face_point` by the plane through
 /// `plane_point` square to `plane_normal` ([`solidcore_ops::sweep::face_section`]), as NURBS
 /// with their intervals; none is [`Error::Empty`].

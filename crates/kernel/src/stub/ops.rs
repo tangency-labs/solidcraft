@@ -1033,6 +1033,27 @@ pub fn project_onto_face(
     refused("project onto face")
 }
 
+/// The path spans `path` projected along `direction` onto the face of `body` at `face_at`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn project_path_onto_face(
+    _body: &Body,
+    _face_at: Vec3,
+    _path: &[PathSeg],
+    _direction: Vec3,
+) -> Result<Vec<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
+    refused("project onto face")
+}
+
+/// The path spans `path` dropped onto the face of `body` at `face_at` along its normal.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn drop_path_onto_face(_body: &Body, _face_at: Vec3, _path: &[PathSeg]) -> Result<Vec<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
+    refused("drop onto face")
+}
+
 /// A tool grown for a cut's clearance: the faces of the closed solid `b` (every face, or the
 /// faces at the points `faces`) moved `distance` along their outward normals (negative: in), the
 /// faces around them extended or trimmed to meet them. With `round`, each edge between two moved
