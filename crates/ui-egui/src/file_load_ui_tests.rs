@@ -3283,7 +3283,9 @@ fn a_window_frame_runs_from_its_logic_to_the_end_of_its_ui() {
 
 /// What ran after the viewport's scene is named in the frame's steps, so a slow frame says whether
 /// it was the view's overlays, the panels or the rest: with a design open (not the start page),
-/// the panels end before the rest of the frame, and the view's overlays before the panels.
+/// the panels end before the rest of the frame, and the view's overlays before the panels. What
+/// ran before the model is named too (the view's pick followed, the panels' layout, the view's
+/// world, its hover pick and its joint glyphs).
 #[test]
 fn a_frame_names_the_view_overlays_and_the_panels() {
     let mut w = Win::new();
@@ -3299,6 +3301,13 @@ fn a_frame_names_the_view_overlays_and_the_panels() {
     if let Some(overlays) = at("viewport overlays") {
         assert!(overlays < panels, "{names:?}");
     }
+    // Before the viewport's model: the timeline following the view's pick, the panels' layout,
+    // then in the view the world it shows, the pick under the pointer and the joint glyphs, in
+    // that order, so a frame held before the model says which of them held it.
+    let before = ["view pick", "panel layout", "world placed", "hover pick", "joint glyphs", "viewport before the model"];
+    let order: Vec<Option<usize>> = before.iter().map(|n| at(*n)).collect();
+    assert!(order.iter().all(Option::is_some), "{names:?}");
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{names:?}");
 }
 
 /// Measurement (#29140), run with `--include-ignored`: a frame held past the time is written down

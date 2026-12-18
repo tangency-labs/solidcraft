@@ -1865,6 +1865,9 @@ impl crate::SolveApp {
             ui.available_rect_before_wrap(),
         );
         crate::timeline::follow_view_pick(self);
+        // The timeline follows what the view picked, and may name the feature of a picked face:
+        // a slow frame says whether it was there, in the panels' layout or in the view.
+        crate::frame_watch::step(self, "view pick");
         crate::dialogs::sync_feature_edit(self);
         if cfg!(not(target_arch = "wasm32")) && self.preferences.agent_chat_popped {
             // Keep the previous embedded-window rect for hover shortcuts.
@@ -1889,6 +1892,7 @@ impl crate::SolveApp {
         self.publish_tab_accent(ui.ctx());
         crate::browser::publish_row_prefs(self, ui.ctx());
         let prepared = self.prepare_workspace_panels(ui, render_domain, true);
+        crate::frame_watch::step(self, "panel layout");
         self.shell.content = Some(render_domain);
         if render_domain.is_positive() && render_domain.is_finite() {
             crate::preview::update(self, ui.ctx());
