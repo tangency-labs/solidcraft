@@ -30,6 +30,7 @@ use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::{NurbCell, SurfParamType};
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+pub use crate::nurbs::curve_enclosure::{ders_basis_flat, knot, span, Mat};
 use crate::nurbs::knots::Side;
 use crate::nurbs::math::NOW;
 use crate::nurbs::nurbs_crv::MAX_DERIV;
@@ -46,56 +47,6 @@ pub(crate) fn smax(a: f64, b: f64) -> f64 {
     } else {
         b
     }
-}
-
-/// A row-major matrix read and written by signed indices, as the fork's nested vectors
-/// are; an index outside it reads 0 and is not written (the fork's indices stay inside).
-#[derive(Clone, Debug)]
-pub(crate) struct Mat<T> {
-    cols: usize,
-    data: Vec<T>,
-}
-
-impl<T: GnScalar> Mat<T> {
-    pub(crate) fn zeros(rows: usize, cols: usize) -> Self {
-        Self {
-            cols,
-            data: vec![T::of(0.0); rows * cols],
-        }
-    }
-
-    fn index(&self, i: isize, j: isize) -> Option<usize> {
-        let i = usize::try_from(i).ok()?;
-        let j = usize::try_from(j).ok()?;
-        if j >= self.cols {
-            return None;
-        }
-        Some(i * self.cols + j)
-    }
-
-    pub(crate) fn at(&self, i: isize, j: isize) -> T {
-        self.index(i, j)
-            .and_then(|x| self.data.get(x))
-            .copied()
-            .unwrap_or_else(|| T::of(0.0))
-    }
-
-    pub(crate) fn set(&mut self, i: isize, j: isize, v: T) {
-        if let Some(x) = self.index(i, j).and_then(|x| self.data.get_mut(x)) {
-            *x = v;
-        }
-    }
-}
-
-/// `crU[i]` of a knot vector by a signed index (NaN outside it: never, for the fork's
-/// indices, and a NaN shows in the result if it did).
-#[inline]
-pub fn knot(u: &[f64], i: isize) -> f64 {
-    usize::try_from(i)
-        .ok()
-        .and_then(|i| u.get(i))
-        .copied()
-        .unwrap_or(f64::NAN)
 }
 
 /// `sm_Partials`: a face's partial derivatives at a point, `P[a][b] = d^(a+b) S / du^a dv^b`
@@ -394,20 +345,6 @@ impl Nurbs {
     }
 }
 
-/// `sm_Span`: the span k (`U[k] <= u < U[k+1]`, `p <= k < n`) of a parameter, the end spans
-/// continued past the knots' range.
-#[must_use]
-pub fn span(u: &[f64], p: usize, n: usize, x: f64) -> usize {
-    let mut k = p;
-    while k + 1 < n && x >= knot(u, k as isize + 1) {
-        k += 1;
-    }
-    while k > p && knot(u, k as isize) >= knot(u, k as isize + 1) {
-        k -= 1;
-    }
-    k
-}
-
 /// `sm_SidedSpan` (3bc54a4): [`span`], except at a knot line (within `1e-9 (1 + |x|)` of
 /// it), where `side` -1 takes the piece before it and +1 the piece after it; 0 the span
 /// [`span`] finds.
@@ -577,97 +514,6 @@ pub(crate) fn ders_basis_into<T: GnScalar>(
     let mut right = [zero; MAX_STACK_DIM];
     let mut a = [zero; 2 * MAX_STACK_DIM];
     ders_basis_with_scratch(u, k, p, x, d, &mut ndu, &mut left, &mut right, &mut a, out);
-}
-
-/// Flat matrix version of [`ders_basis`], returning `ders.at(r, j)` for `0 <= r <= d`,
-/// `0 <= j <= p` without allocating a `Vec<Vec<T>>`.
-#[must_use]
-pub(crate) fn ders_basis_flat<T: GnScalar>(
-    u: &[f64],
-    k: usize,
-    p: usize,
-    x: T,
-    d: usize,
-) -> Mat<T> {
-    let (k, p) = (k as isize, p as isize);
-    let pu = p as usize;
-    let mut ndu = Mat::zeros(pu + 1, pu + 1);
-    let mut left = vec![T::of(0.0); pu + 1];
-    let mut right = vec![T::of(0.0); pu + 1];
-    let at = |v: &[T], i: isize| {
-        usize::try_from(i)
-            .ok()
-            .and_then(|i| v.get(i))
-            .copied()
-            .unwrap_or_else(|| T::of(0.0))
-    };
-    let put = |v: &mut [T], i: isize, x: T| {
-        if let Some(y) = usize::try_from(i).ok().and_then(|i| v.get_mut(i)) {
-            *y = x;
-        }
-    };
-    ndu.set(0, 0, T::of(1.0));
-    for j in 1..=p {
-        put(&mut left, j, x - T::of(knot(u, k + 1 - j)));
-        put(&mut right, j, T::of(knot(u, k + j)) - x);
-        let mut saved = T::of(0.0);
-        for r in 0..j {
-            // the knots are exact: their difference is rounded in T (outward for an
-            // interval), never as a double first (#2559)
-            ndu.set(
-                j,
-                r,
-                T::of(knot(u, k + r + 1)) - T::of(knot(u, k + 1 - j + r)),
-            );
-            let temp = ndu.at(r, j - 1) / ndu.at(j, r);
-            ndu.set(r, j, saved + at(&right, r + 1) * temp);
-            saved = at(&left, j - r) * temp;
-        }
-        ndu.set(j, j, saved);
-    }
-    let mut ders = Mat::zeros(d + 1, pu + 1);
-    for j in 0..=p {
-        ders.set(0, j, ndu.at(j, p));
-    }
-    let mut a = Mat::zeros(2, pu + 1);
-    let du = if (d as isize) < p { d as isize } else { p };
-    for r in 0..=p {
-        let (mut s1, mut s2) = (0_isize, 1_isize);
-        a.set(0, 0, T::of(1.0));
-        for kk in 1..=du {
-            let mut dd = T::of(0.0);
-            let rk = r - kk;
-            let pk = p - kk;
-            if r >= kk {
-                a.set(s2, 0, a.at(s1, 0) / ndu.at(pk + 1, rk));
-                dd = a.at(s2, 0) * ndu.at(rk, pk);
-            }
-            let j1 = if rk >= -1 { 1 } else { -rk };
-            let j2 = if r - 1 <= pk { kk - 1 } else { p - r };
-            for j in j1..=j2 {
-                a.set(
-                    s2,
-                    j,
-                    (a.at(s1, j) - a.at(s1, j - 1)) / ndu.at(pk + 1, rk + j),
-                );
-                dd = dd + a.at(s2, j) * ndu.at(rk + j, pk);
-            }
-            if r <= pk {
-                a.set(s2, kk, (T::of(0.0) - a.at(s1, kk - 1)) / ndu.at(pk + 1, r));
-                dd = dd + a.at(s2, kk) * ndu.at(r, pk);
-            }
-            ders.set(kk, r, dd);
-            core::mem::swap(&mut s1, &mut s2);
-        }
-    }
-    let mut f = p as f64;
-    for kk in 1..=du {
-        for j in 0..=p {
-            ders.set(kk, j, ders.at(kk, j) * T::of(f));
-        }
-        f *= (p - kk) as f64;
-    }
-    ders
 }
 
 /// `sm_DersBasis`: the non-zero basis functions `N_{k-p..k}` and their derivatives up to
@@ -949,7 +795,7 @@ pub struct GnSystem<'a, T: GnScalar> {
     pub law: Option<&'a Ser<T>>,
     /// Equal setbacks measured at the current oriented normals, instead of fixed offsets
     /// or a radius prescribed along the leader.
-    pub equal_setback: Option<f64>,
+    pub equal_setback: Option<[f64; 2]>,
 }
 
 /// The Taylor coefficients `W[a][b]` (`a + b <= deg`) of a face's offset point
@@ -1200,13 +1046,19 @@ fn offset_at<T: GnScalar>(w: &[V3<T>], deg: usize, a: usize, b: usize) -> V3<T> 
 /// q is the dot product of the unit normals towards the centre. Both factors must be
 /// positive over the station or enclosure. Treating q as a series retains its dependence
 /// on the two feet in the Jacobian as well as in the higher coefficients.
+///
+/// Two setbacks `[d0, d1]` that differ (along faces 0 and 1, T-7073) give each face its own
+/// offset: `(d1 + q d0) / sqrt(1 - q^2)` on face 0 and `(d0 + q d1) / sqrt(1 - q^2)` on face 1
+/// (the chamfer's offsets at the wedge whose cosine is `-q`), each positive. Equal ones keep
+/// the one radius above, both faces' offset.
 fn equal_setback_radius<T: GnScalar>(
     normals: &[VSer<T>; 2],
     side: [f64; 2],
-    distance: f64,
+    setbacks: [f64; 2],
     tr: Trunc,
-) -> Result<Ser<T>> {
-    if !(distance.is_finite() && distance > 0.0) {
+) -> Result<[Ser<T>; 2]> {
+    let [d0, d1] = setbacks;
+    if !(d0.is_finite() && d0 > 0.0 && d1.is_finite() && d1 > 0.0) {
         return Err(SolidError::invalid_input(
             OP,
             "the chamfer's setback is finite and positive",
@@ -1227,7 +1079,21 @@ fn equal_setback_radius<T: GnScalar>(
         ));
     }
     let inv_sqrt = one_plus.mul(&one_minus, tr).inv_sqrt(tr)?;
-    Ok(one_plus.mul(&inv_sqrt, tr).scale(T::of(distance), tr))
+    if d0 == d1 {
+        let radius = one_plus.mul(&inv_sqrt, tr).scale(T::of(d0), tr);
+        return Ok([radius.clone(), radius]);
+    }
+    let along = |own: f64, other: f64| -> Result<Ser<T>> {
+        let num = Ser::constant(T::of(other)).add(&q.scale(T::of(own), tr), tr);
+        if !num.at(0, 0).is_positive() {
+            return Err(SolidError::blend(
+                OP,
+                BlendFailure::SectionNotProved(SectionProof::RadiusPositive),
+            ));
+        }
+        Ok(num.mul(&inv_sqrt, tr))
+    };
+    Ok([along(d0, d1)?, along(d1, d0)?])
 }
 
 /// G's four series and the two feet's (`sm_GnEvaluate`'s `rG`, `rF`).
@@ -1459,16 +1325,20 @@ pub fn gn_evaluate_vn<T: GnScalar>(
             s.add_times_into(&nrm, &w, tr, vo);
         }
     }
-    if let Some(distance) = sys.equal_setback {
-        let radius = equal_setback_radius(&n_out, sys.side, distance, tr)?;
+    if let Some(setbacks) = sys.equal_setback {
+        let radii = equal_setback_radius(&n_out, sys.side, setbacks, tr)?;
         let mut tau = Ser::constant(T::of(1.0));
         if !sys.hold && tr.e() >= 1 {
             tau.set(0, 1, T::of(1.0));
         }
-        let offset = radius.mul(&tau, tr);
-        for (((centre, foot), normal), side) in
-            v_out.iter_mut().zip(&f_out).zip(&n_out).zip(sys.side)
+        for ((((centre, foot), normal), side), radius) in v_out
+            .iter_mut()
+            .zip(&f_out)
+            .zip(&n_out)
+            .zip(sys.side)
+            .zip(&radii)
         {
+            let offset = radius.mul(&tau, tr);
             offset.scale_into(T::of(side), tr, &mut w);
             foot.add_times_into(normal, &w, tr, centre);
         }
@@ -2172,7 +2042,7 @@ pub(crate) fn gn_evaluate_point_ref<T: GnScalar>(
     r: [f64; 2],
     side: [f64; 2],
     law: Option<&Ser<T>>,
-    equal_setback: Option<f64>,
+    equal_setback: Option<[f64; 2]>,
 ) -> Result<[T; 4]> {
     let zero = T::of(0.0);
     let one = T::of(1.0);
@@ -2248,8 +2118,8 @@ pub(crate) fn gn_evaluate_point_ref<T: GnScalar>(
             *vo = vf;
         }
     }
-    if let Some(distance) = equal_setback {
-        if !(distance.is_finite() && distance > 0.0) {
+    if let Some([d0, d1]) = equal_setback {
+        if !(d0.is_finite() && d0 > 0.0 && d1.is_finite() && d1 > 0.0) {
             return Err(SolidError::invalid_input(
                 OP,
                 "the chamfer's setback is finite and positive",
@@ -2268,9 +2138,32 @@ pub(crate) fn gn_evaluate_point_ref<T: GnScalar>(
             ));
         }
         let inv_sq = inv_sqrt_scalar(zero + one_plus * one_minus)?;
-        let radius = (zero + one_plus * inv_sq) * T::of(distance);
-        let offset = zero + radius * one;
-        for (((centre, foot), normal), sidef) in v_out.iter_mut().zip(f_out).zip(n_out).zip(side) {
+        // equal setbacks: one radius (as before); two that differ: each face's own offset,
+        // as `equal_setback_radius`
+        let offsets = if d0 == d1 {
+            let radius = (zero + one_plus * inv_sq) * T::of(d0);
+            let offset = zero + radius * one;
+            [offset, offset]
+        } else {
+            let along = |own: f64, other: f64| -> Result<T> {
+                let num = T::of(other) + q * T::of(own);
+                if !num.is_positive() {
+                    return Err(SolidError::blend(
+                        OP,
+                        BlendFailure::SectionNotProved(SectionProof::RadiusPositive),
+                    ));
+                }
+                Ok(zero + (zero + num * inv_sq) * one)
+            };
+            [along(d0, d1)?, along(d1, d0)?]
+        };
+        for ((((centre, foot), normal), sidef), offset) in v_out
+            .iter_mut()
+            .zip(f_out)
+            .zip(n_out)
+            .zip(side)
+            .zip(offsets)
+        {
             let os = offset * T::of(sidef);
             *centre = V3 {
                 x: foot.x + (zero + normal.x * os),
@@ -2363,9 +2256,10 @@ fn eval_face_dual<T: GnScalar>(
 fn equal_setback_radius_dual<T: GnScalar>(
     normals: [V3Dual<T>; 2],
     side: [f64; 2],
-    distance: f64,
-) -> Result<Dual<T>> {
-    if !(distance.is_finite() && distance > 0.0) {
+    setbacks: [f64; 2],
+) -> Result<[Dual<T>; 2]> {
+    let [d0, d1] = setbacks;
+    if !(d0.is_finite() && d0 > 0.0 && d1.is_finite() && d1 > 0.0) {
         return Err(SolidError::invalid_input(
             OP,
             "the chamfer's setback is finite and positive",
@@ -2384,7 +2278,21 @@ fn equal_setback_radius_dual<T: GnScalar>(
         ));
     }
     let inv_sqrt = one_plus.mul(one_minus).inv_sqrt()?;
-    Ok(one_plus.mul(inv_sqrt).scale(T::of(distance)))
+    if d0 == d1 {
+        let radius = one_plus.mul(inv_sqrt).scale(T::of(d0));
+        return Ok([radius, radius]);
+    }
+    let along = |own: f64, other: f64| -> Result<Dual<T>> {
+        let num = Dual::new(T::of(other), T::of(0.0)).add(q.scale(T::of(own)));
+        if !num.c0.is_positive() {
+            return Err(SolidError::blend(
+                OP,
+                BlendFailure::SectionNotProved(SectionProof::RadiusPositive),
+            ));
+        }
+        Ok(num.mul(inv_sqrt))
+    };
+    Ok([along(d0, d1)?, along(d1, d0)?])
 }
 
 /// Evaluates both the residual `G(x)` at `tau = 1` and the Jacobian `dG/dx` on the stack
@@ -2398,7 +2306,7 @@ pub(crate) fn gn_linearize_ref<T: GnScalar>(
     r: [f64; 2],
     side: [f64; 2],
     law: Option<&Ser<T>>,
-    equal_setback: Option<f64>,
+    equal_setback: Option<[f64; 2]>,
 ) -> Result<([T; 4], [[T; 4]; 4])> {
     let zero = T::of(0.0);
     let one = T::of(1.0);
@@ -2449,11 +2357,10 @@ pub(crate) fn gn_linearize_ref<T: GnScalar>(
     let mut jac = [[zero; 4]; 4];
     let tau_one = Dual::new(one, zero);
     for (j, ((s0, n0, mut v0), (s1, n1, mut v1))) in pairs.into_iter().enumerate() {
-        if let Some(distance) = equal_setback {
-            let radius = equal_setback_radius_dual([n0, n1], side, distance)?;
-            let offset = radius.mul(tau_one);
-            v0 = s0.add(n0.times(offset.scale(T::of(side[0]))));
-            v1 = s1.add(n1.times(offset.scale(T::of(side[1]))));
+        if let Some(setbacks) = equal_setback {
+            let [r0, r1] = equal_setback_radius_dual([n0, n1], side, setbacks)?;
+            v0 = s0.add(n0.times(r0.mul(tau_one).scale(T::of(side[0]))));
+            v1 = s1.add(n1.times(r1.mul(tau_one).scale(T::of(side[1]))));
         }
         let diff = v0.sub(v1);
         let g3 = v0.sub(leader_d).dot(tangent_d);
@@ -2480,7 +2387,7 @@ pub(crate) fn gn_jacobian_ref<T: GnScalar>(
     r: [f64; 2],
     side: [f64; 2],
     law: Option<&Ser<T>>,
-    equal_setback: Option<f64>,
+    equal_setback: Option<[f64; 2]>,
 ) -> Result<[[T; 4]; 4]> {
     Ok(gn_linearize_ref(p, leader, tangent, r, side, law, equal_setback)?.1)
 }
@@ -2648,7 +2555,7 @@ pub struct StationOptions<'a> {
     /// `pR`.
     pub law: Option<&'a Ser<f64>>,
     /// Equal setbacks measured at the current station, instead of a leader law.
-    pub equal_setback: Option<f64>,
+    pub equal_setback: Option<[f64; 2]>,
     /// `lTop`.
     pub top: usize,
     /// `pSides`.
@@ -3466,7 +3373,7 @@ mod tests {
         cosine.set(1, 0, 1.0);
         sine.set(1, 0, -1.0 / root3);
         let d = 0.2;
-        let radius = equal_setback_radius(&[first, second], [1.0, -1.0], d, tr).unwrap();
+        let [radius, _] = equal_setback_radius(&[first, second], [1.0, -1.0], [d; 2], tr).unwrap();
         // The signed cosine is -1/2. The radius is d/sqrt(3), and
         // differentiating its squared constraint gives dr/dq = r/(1-q^2).
         let expected = d / root3;
@@ -3487,14 +3394,14 @@ mod tests {
         let first = normal(Ivl::from(1.0), Ivl::from(0.0));
         let second = normal(Ivl::new(0.4, 0.6), Ivl::new(0.8, 0.92));
         let d = 0.2;
-        let radius = equal_setback_radius(&[first.clone(), second], [1.0, 1.0], d, tr)
-            .unwrap()
+        let radius = equal_setback_radius(&[first.clone(), second], [1.0, 1.0], [d; 2], tr)
+            .unwrap()[0]
             .at(0, 0);
         assert!(radius.lo <= d * (7.0_f64 / 3.0).sqrt());
         assert!(radius.hi >= 2.0 * d);
         // A box reaching the degenerate wedge cannot prove a radius there.
         let second = normal(Ivl::new(0.9, 1.0), Ivl::new(0.0, 0.44));
-        assert!(equal_setback_radius(&[first, second], [1.0, 1.0], d, tr).is_err());
+        assert!(equal_setback_radius(&[first, second], [1.0, 1.0], [d; 2], tr).is_err());
     }
 
     #[test]
@@ -3972,7 +3879,7 @@ mod tests {
         .unwrap();
         let sx = [u, v, 0.4, 0.7].map(Ser::constant);
         let law = Ser::constant(0.85);
-        for (law, equal_setback) in [(None, None), (Some(&law), None), (None, Some(0.75))] {
+        for (law, equal_setback) in [(None, None), (Some(&law), None), (None, Some([0.75; 2]))] {
             let sys = GnSystem {
                 p: [&curved, &flat],
                 leader: VSer::constant(V3 {
@@ -4362,7 +4269,7 @@ mod tests {
             mk: impl Fn(f64) -> T,
             r: [f64; 2],
             law: bool,
-            equal_setback: Option<f64>,
+            equal_setback: Option<[f64; 2]>,
         ) {
             let mut seed = 0x517c_c1b7_2722_0a95_u64;
             let mut next = move || {
@@ -4458,7 +4365,8 @@ mod tests {
             ([8.0, 12.0], false, None),
             ([0.5, 0.75], true, None),
             ([8.0, 12.0], true, None),
-            ([0.5, 0.75], false, Some(0.4)),
+            ([0.5, 0.75], false, Some([0.4; 2])),
+            ([0.5, 0.75], false, Some([0.4, 0.25])),
         ] {
             check_scalar(|v| v, r, law, eq);
             check_scalar(iv, r, law, eq);

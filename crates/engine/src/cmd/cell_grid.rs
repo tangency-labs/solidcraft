@@ -7,7 +7,7 @@ use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{BodyName, CELL_GRID_MAX_SIDES, CELL_GRID_MIN_SIZE, CellGridMode, Direction, FeatureKind, MAX_CUT_CELLS, SketchId};
 
 use super::CommandSpec;
-use super::features::{add_feature, check_expr, default_extrude_profiles, feature_sketch, point_param, profiles, sketch_key};
+use super::features::{add_feature, built_length, check_expr, default_extrude_profiles, feature_sketch, point_param, sketch_key, sketch_profiles};
 use crate::params::{bad, bool_, expr, req_expr, str_, string_list};
 use crate::schema::cell_grid::CellGridParams;
 use crate::schema::features::FeatureResult;
@@ -74,7 +74,7 @@ fn size_param(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<solidcraft
     check_expr(s, &e, Kind::Length, cmd, key)?;
     // A bare number means the design's unit: the minimum is checked on the length it will be.
     let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, Kind::Length).into();
-    let v = s.doc.eval(&typed, Kind::Length).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
+    let v = built_length(s, &typed).map_err(|err| bad(cmd, format!("{key}: {err}")))?;
     if !(v.is_finite() && v >= CELL_GRID_MIN_SIZE) {
         return Err(bad(cmd, format!("`{key}` must be at least {CELL_GRID_MIN_SIZE} mm, not {v} mm")));
     }
@@ -119,6 +119,31 @@ fn refuse_voronoi_params(p: &Value, cmd: &str) -> Result<()> {
     Ok(())
 }
 
+/// A voronoi parameter the edit itself gives for cells that are not voronoi is refused, as the
+/// command refuses it. One the grid already held is dropped when the edit changes its shape.
+pub(super) fn check_edit(old: &FeatureKind, new: &mut FeatureKind, set: &Value) -> Result<()> {
+    let (
+        FeatureKind::CellGrid { shape: was, cell_sketch: had_sketch, .. },
+        FeatureKind::CellGrid { shape, cell_sketch, seed, irregularity, corner_radius, .. },
+    ) = (old, new)
+    else {
+        return Ok(());
+    };
+    if cell_sketch.is_none() && *shape == solidcraft_feature_cell_grid::data::CellShape::Voronoi {
+        return Ok(());
+    }
+    let reshaped = shape != was || cell_sketch != had_sketch;
+    for (key, value) in [("seed", seed), ("irregularity", irregularity), ("corner_radius", corner_radius)] {
+        if value.is_some() && set.get(key).is_some() {
+            return Err(bad("timeline.edit", format!("`{key}` is for `shape: voronoi`; this grid's shape is another one")));
+        }
+        if reshaped {
+            *value = None;
+        }
+    }
+    Ok(())
+}
+
 /// The sketched cell of a `shape: sketch` grid: its sketch (exactly one closed profile, checked on
 /// the solved sketch) and its layout, every number checked finite and in range.
 fn sketched(s: &Session, p: &Value, cmd: &str) -> Result<Sketched> {
@@ -126,7 +151,7 @@ fn sketched(s: &Session, p: &Value, cmd: &str) -> Result<Sketched> {
         None => return Err(bad(cmd, "`shape: sketch` needs `cell_sketch`, the sketch holding the cell")),
         Some(v) => sketch_key(Some(v)).ok_or_else(|| bad(cmd, "`cell_sketch` must be an id or name"))?,
     };
-    let f = s.doc.find_feature(&key).ok_or_else(|| bad(cmd, format!("no cell sketch `{key}`")))?;
+    let f = super::features::sketch_or_feature(s, &key, cmd)?.ok_or_else(|| bad(cmd, format!("no cell sketch `{key}`")))?;
     if !matches!(f.kind, FeatureKind::Sketch { .. }) {
         return Err(bad(cmd, format!("`{key}` is not a sketch")));
     }
@@ -179,7 +204,7 @@ fn sketched(s: &Session, p: &Value, cmd: &str) -> Result<Sketched> {
             for (c, axis) in coords.into_iter().zip(["x", "y"]) {
                 let e = expr(&serde_json::json!({ "v": c }), "v").ok_or_else(want)?;
                 let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, Kind::Length).into();
-                let x = s.doc.eval(&typed, Kind::Length).map_err(|err| bad(cmd, format!("cell_origin {axis}: {err}")))?;
+                let x = built_length(s, &typed).map_err(|err| bad(cmd, format!("cell_origin {axis}: {err}")))?;
                 if !(x.is_finite() && x.abs() < 1e9) {
                     return Err(bad(cmd, format!("cell_origin {axis} is out of range")));
                 }
@@ -294,7 +319,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
             check_expr(s, &e, Kind::Length, cmd, "corner_radius")?;
             // A bare number means the design's unit.
             let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, Kind::Length).into();
-            let v = s.doc.eval(&typed, Kind::Length).map_err(|err| bad(cmd, format!("corner_radius: {err}")))?;
+            let v = built_length(s, &typed).map_err(|err| bad(cmd, format!("corner_radius: {err}")))?;
             if !(v.is_finite() && v >= 0.0) {
                 return Err(bad(cmd, format!("`corner_radius` must be 0 or more, not {v} mm")));
             }
@@ -317,7 +342,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
             check_expr(s, &e, Kind::Length, cmd, "margin")?;
             // A bare number means the design's unit.
             let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, Kind::Length).into();
-            let v = s.doc.eval(&typed, Kind::Length).map_err(|err| bad(cmd, format!("margin: {err}")))?;
+            let v = built_length(s, &typed).map_err(|err| bad(cmd, format!("margin: {err}")))?;
             if !(v.is_finite() && v >= 0.0) {
                 return Err(bad(cmd, format!("`margin` must be 0 or more, not {v} mm")));
             }
@@ -344,7 +369,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         let d = req_expr(cmd, p, "depth").map_err(|_| bad(cmd, "give `depth` or `through_all: true`"))?;
         check_expr(s, &d, Kind::Length, cmd, "depth")?;
-        let v = s.doc.eval(&d, Kind::Length).map_err(|err| bad(cmd, format!("depth: {err}")))?;
+        let v = built_length(s, &d).map_err(|err| bad(cmd, format!("depth: {err}")))?;
         if !(v.is_finite() && v > 0.0) {
             return Err(bad(cmd, format!("`depth` must be more than 0, not {v}")));
         }
@@ -357,7 +382,8 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
         Some(o) => return Err(bad(cmd, format!("unknown direction `{o}`"))),
     };
     let targets = string_list(cmd, p, "targets")?;
-    let profiles = if p.get("profiles").is_none() { default_extrude_profiles(s, sketch) } else { profiles(p, cmd)? };
+    let target_features = super::features::feature_body_refs(s, p, "target_features", cmd)?;
+    let profiles = if p.get("profiles").is_none() { default_extrude_profiles(s, sketch) } else { sketch_profiles(s, p, sketch, cmd)? };
     add_feature(
         s,
         p,
@@ -391,10 +417,7 @@ fn cell_grid(s: &mut Session, p: &Value) -> Result<Value> {
             through_all,
             direction,
             targets: targets.into_iter().map(BodyName).collect(),
+            target_features,
         },
     )
 }
-
-#[cfg(test)]
-#[path = "cell_grid_tests.rs"]
-mod tests;

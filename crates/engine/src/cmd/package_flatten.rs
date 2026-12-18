@@ -223,6 +223,7 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     flat.marker = None;
     flat.params.clear();
     flat.text_params.clear();
+    flat.user_parameter_groups = Default::default();
     flat.param_comments.clear();
     flat.favorites.clear();
     flat.configs = Default::default();
@@ -239,6 +240,7 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     flat.print_faces.retain(|b, _| keep(b));
     flat.collision_shapes.retain(|b, _| keep(b));
     flat.edgeless_bodies.retain(keep);
+    flat.triangle_edge_bodies.retain(keep);
     flat.appearances.bodies.retain(|b, _| keep(b));
     flat.appearances.faces.retain(|f| keep(&f.body));
     let v = &mut flat.visibility;

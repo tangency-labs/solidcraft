@@ -3,7 +3,7 @@
 use solidcraft_geom::prelude::*;
 use std::f64::consts::TAU;
 
-use solidcraft_kernel::api::record::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2};
 
 use crate::model::{ConstraintKind, CurveKind, Sketch};
 
@@ -520,10 +520,16 @@ pub fn find_tangent_drag(
 /// Whether two curves in `sk` (line–circle/arc or circle/arc–circle/arc) are geometrically tangent
 /// within `tol`.
 pub fn curves_tangent_within(sk: &Sketch, first: &str, second: &str, tol: f64) -> bool {
+    let (Some(c1), Some(c2)) = (sk.curve_index(first), sk.curve_index(second)) else { return false };
+    curves_tangent_at(sk, c1, c2, tol)
+}
+
+/// [`curves_tangent_within`] for the curves at indices `c1` and `c2` of `sk.curves`, for a caller
+/// that already holds them (no search by id).
+pub(crate) fn curves_tangent_at(sk: &Sketch, c1: usize, c2: usize, tol: f64) -> bool {
     if !tol.is_finite() || tol < 0.0 {
         return false;
     }
-    let (Some(c1), Some(c2)) = (sk.curve_index(first), sk.curve_index(second)) else { return false };
     let (Some(cu1), Some(cu2)) = (sk.curves.get(c1), sk.curves.get(c2)) else { return false };
     let line_circle_ok = |line_c: usize, circ_c: usize| -> bool {
         let Some(CurveKind::Line { a, b }) = sk.curves.get(line_c).map(|c| &c.kind) else { return false };

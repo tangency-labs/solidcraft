@@ -33,7 +33,73 @@ Over the control channel or MCP: `diagnostics.profile {"reset": true, "enabled":
 work, then `diagnostics.profile {"top": 30, "trace": "trace.json"}`. A STEP or IGES import's
 reply carries its own profile while recording.
 
+# Keeping main fast: the speed and quality gate (2026-12-04, #26304)
+
+The rig's cases, and the ladder, run on two builds side by side: locally with `cargo xtask perf
+--area <area>` (or `--ladder`), which you run before pushing a kernel speed change, and nightly on
+main against last night's main (2026-12-08: no longer on every pull request, whose extra build and
+repeated runs cost too much CI). A case made more than 2× and 0.25 s slower (confirmed by 3 more
+runs of each build), an output that opens up or gets twice as dense, or twice the calls into the
+kernel with a slower case fails locally and opens an issue nightly. See `tests/kernel-cases/README.md`
+("The speed and quality gate") for the rules.
+The gate sees only what the cases exercise: on the release binaries it caught #25995 (7.5× and 129
+faces against 46), #24689 (3.1×) and #22596 (9.8×), and #25994 failed its checks; #23681 (28 ms a
+call on a small part) stayed under the 0.25 s floor. A case that scales with the model (holes,
+patterns, faces) catches that kind; such cases go to solidcore's corpus.
+
 # Design loading
+
+## STEP import: the trim-curve check of a body's repair reads each spline once (2026-12-14)
+
+A body's tolerance repair checks each trim curve it cleans against the original
+(`clean_degenerate_trims`). The check is a certified distance bound between the two curves
+(`heal::stitch::bounds::centred`), once per knot span of the trim. It splits the pair into up to
+4,096 cells. Each cell enclosed both curves four times and their rates twice, and each of those
+validated the whole spline: every knot and every control point. The rates copied the spline too.
+A cell only needs the control points of the spans it meets. So the work grew with the cells times
+the spans times the control points. On the public Sherpa Mini extruder STEP, one solid (the rear
+housing, `housing_rear_nema14`) spent 39 minutes there on one thread.
+
+Now a spline is validated and its data built once per bound. Each cell checks only that its range
+lies in the spline's interval: once the spline's storage is accepted, that is all the validation
+still decides. The spans a range meets and a knot's multiplicity are found by bisection in the
+nondecreasing knot vector, not by reading every knot. For a pair of 400-point splines the bound
+read a whole spline 32,514 times before and reads it at most 6 times now
+(`the_centred_bound_reads_each_whole_spline_a_fixed_number_of_times`).
+`a_spline_checked_once_encloses_each_cell_as_checking_it_per_cell_does` compares every box, rate
+and refusal of both paths, bit for bit, over more than 3,000 ranges.
+
+Cold imports with `solidcraft-cli bench-open` and `SOLIDCRAFT_NO_MODEL_CACHE=1`, main and the
+change alternating, on Linux, Intel Core i7-12800H, 20 threads, `profiling` build. The V0 files are
+one user's FreeCAD designs of a Voron V0 printer:
+
+| File | Bodies | Runs | Before | After | Repair of the slowest solid |
+|---|---:|---:|---:|---:|---:|
+| Sherpa Mini extruder STEP ([Annex Engineering](https://github.com/Annex-Engineering/Sherpa_Mini-Extruder/blob/e95e98dcb83f523c33f022acfd5be4893082ae3c/CAD/sherpa_mini_release_2_rev1.STEP)) | 51 | 1 | 38:58 | 3:21 | 2,327 s → 190 s |
+| V0 core assembly (FreeCAD, 61 MB) | 1,116 | 1 | 42:44 | 6:33 | the same housing part |
+| V0 Tri/Hex assembly (FreeCAD, 22 MB) | 2,986 | 2 | 2:57.1–2:57.3 | 2:40.5–2:41.3 | |
+| CATALYST board (FreeCAD, 26 MB) | 1,918 | 2 | 1:10.2–1:10.6 | 1:08.4–1:08.6 | |
+| V0-2 printer (FreeCAD, 5 MB) | 201 | 3 | 24.1 s (23.6–24.5) | 23.3 s (21.6–23.4) | |
+
+Every file imports the same bodies and triangles, and the measurements of the saved designs
+(each body's volume, area, bounds and mass) are identical, each read by the build that saved it.
+
+## STEP import: a solid with voids decides its shells' sides on the volume estimate first (2026-12-12)
+
+A solid with voids certified every shell's volume sign with the kernel's enclosure
+(`solidcore_step::kernel::shell_volume_positive`), one enclosure per shell, each on a body
+converted from the whole record. A six-shell part therefore ran six enclosures per read, and an
+import reads a part twice: at the stated tolerance, then at the finer one its smallest feature
+needs. `solidcore_step::kernel::shell_volume_positive_at_its_place` now tries the
+translation-invariant volume estimate first, as `solid_faces_out` has for a solid without voids:
+an estimate that puts the shell on the side its place gives it (the outer shell out, a void into
+its cavity) keeps that side, and only an estimate that does not asks for the certified enclosure,
+which alone turns a shell. The estimate settles only a shell whose sides the file writes
+consistently: after parity repair every shell's absolute side is still certified, as the import's
+stage 13 requires. A six-shell part whose voids are written as declared runs no enclosure
+per read (`a_solid_with_five_voids_is_oriented_without_an_enclosure`), while a void written
+facing out is still certified and turned. The file's shell order is still declared as kept only
+when every shell's side is known this way (`enclosing_shell_first`).
 
 ## STEP import: a solid with voids keeps the order its file declares (2026-12-02)
 
@@ -45,14 +111,15 @@ through the faces of the outer shell. The work grows with the voids times the ou
 in an assembly from a user, one part with 10 voids and 1,700 faces spent 15 s there.
 
 The reader now says when the order is the file's and certain: a solid with voids whose outer
-shell was certified to face out and every void into its cavity
-(`solidcore_step::topology::Solid::enclosing_shell_first`). The import then makes SMLib's body
-with that order kept (`solidcraft_smlib::Brep::from_record_enclosing_first`): no containment
+shell faces out and every void into its cavity, certified or met by the volume estimate on the
+side its place gives it (`solidcore_step::topology::Solid::enclosing_shell_first`). The import
+then makes SMLib's body with that order kept
+(`solidcraft_smlib::Brep::from_record_enclosing_first`): no containment
 test, and the body says its order is proven. A copy of the part moved to another place keeps it
 too. Whether each void really lies inside the outer shell is still the modelling check's to say,
 as for any body.
 
-`benchmark_declared_void_order` (`crates/kernel/src/step_in/tests.rs`) reads a solid with 100
+`benchmark_declared_void_order` (`crates/kernel-solidcore/src/step_in/tests.rs`) reads a solid with 100
 cavities (each a box) inside an outer shell of 200 extruded B-spline sides, then makes SMLib's body
 of it both ways, alternating, five runs each in one process (Windows 11, Intel Core i7-12700H,
 20 threads, `profiling` build):
@@ -66,6 +133,34 @@ Both bodies are the same: `a_record_with_its_enclosing_shell_first_keeps_its_ord
 (`crates/smlib`) compares their exports and volume and counts the containment tests, none when the
 order is kept. A file built the same way, opened with `solidcraft-cli bench-open`, took
 3.63 s to import before (3.61–3.90 s, three runs) and 1.76 s after (1.73–1.94 s).
+
+## STEP import: periodic-seam completion skips enclosing-shell ray tests (2026-12-07)
+
+The previous change removed `put_enclosing_shells_first` from `from_record_enclosing_first` when
+building the final SMLib body, but `solidcore_ops::pcurve::complete_periodic_seams_noted` still
+converted each imported record via `solidcore_convert::brep::to_kernel`, which ran
+`put_enclosing_shells_first` again on every solid with voids. Neither periodic-seam completion nor
+`to_record` reads a region's shell list order (`to_record` derives each region's outer shell
+topologically via face-use mates from the infinite region), and the temporary kernel body is
+discarded immediately after `to_record`.
+
+`solidcore_convert::brep::to_kernel_enclosing_first` now constructs the temporary kernel body
+without re-running `put_enclosing_shells_first`, and `complete_periodic_seams_noted` calls it.
+Measured on `release` builds (3 runs each, Windows 11, 24 threads) via
+`solidcraft_kernel_solidcore::step_import_shared` against `upstream/main` (`1014683ca1`):
+
+| Model | Bodies | Before median (range) | After median (range) | Delta |
+|---|---:|---:|---:|---:|
+| Assembly A (25 bodies; one 3,774-face part with 33 voids) | 25 | 16,005 ms (15,942–16,967) | 9,120 ms (9,088–9,832) | -43.0% (1.76×) |
+| Assembly B (28 bodies; voided parts) | 28 | 7,830 ms (7,808–8,242) | 6,228 ms (6,226–6,379) | -20.5% (1.26×) |
+| Assembly C (53 bodies) | 53 | 4,071 ms (4,059–4,205) | 3,903 ms (3,894–4,279) | -4.1% |
+| A4Tv2 assembly (262 bodies; includes a 954-face part with 5 voids) | 262 | 47,331 ms (44,166–47,624) | 46,305 ms (43,558–49,063) | -2.2% |
+| Assembly D (34 bodies, no voids) | 34 | 12,002 ms (11,779–12,108) | 12,008 ms (11,807–12,147) | +0.05% |
+| Part E (1 body, no voids) | 1 | 3,149 ms (3,103–3,840) | 3,176 ms (3,121–3,866) | +0.9% |
+
+All 80 in-repo STEP corpus files (`tests/kernel-cases/import`, `tests/step-conformance`,
+`tests/step-regressions`, `tests/synthetic-step/step`, `solidcore-step/tests/fixtures`) produced
+identical body and warning counts (80/80 ok, 89 bodies, 85 warnings, 0 diffs).
 
 ## An imported SVG: one search, and a preview imported once (2026-11-25)
 
@@ -432,9 +527,9 @@ Cross-part scheduling, parallel B-rep reconstruction and later display meshes re
 Reproduce after compiling, without other builds running:
 
 ```sh
-cargo test -p solidcraft-kernel --profile ci benchmark_independent_step_solids --no-run
+cargo test -p solidcraft-kernel-solidcore --profile ci benchmark_independent_step_solids --no-run
 SOLIDCRAFT_STEP_BENCH_COUNT=512 SOLIDCRAFT_STEP_BENCH_KIND=cylinder \
-  cargo test -p solidcraft-kernel --profile ci benchmark_independent_step_solids \
+  cargo test -p solidcraft-kernel-solidcore --profile ci benchmark_independent_step_solids \
   -- --ignored --nocapture --test-threads=1
 ```
 
@@ -1048,7 +1143,7 @@ grew with the fit points of its four outer curves, not with the surface. A canop
 `curve_face_gap_bound`, run 864 times.
 
 After the surface is built, each side's drawn curve is proved to lie within its edges'
-tolerance (#16510, `input_gap` in `crates/kernel/src/boundary_network.rs`). The proof took a 3D
+tolerance (#16510, `input_gap` in `crates/kernel-solidcore/src/boundary_network.rs`). The proof took a 3D
 sketch curve as the points the surface is fitted to, 24 for each span of a drawn spline, and
 ran once for every line between two of them. A proof costs the same for a short line as for a
 whole span: 257 nearest-point searches on the surface, the first a global search over its
@@ -1076,7 +1171,7 @@ the `surface.boundary` command:
 The canopy's script is in #26358; every fit point of it is a crossing. The design that showed
 the problem (13 × 7 splines, a 201 × 319 control net) went from 84.9 s to 4.8 s for the whole
 run, 1,056 proofs to 44 (one run each).
-`benchmark_network_of_drawn_splines` (`crates/kernel/src/boundary_network.rs`) builds the
+`benchmark_network_of_drawn_splines` (`crates/kernel-solidcore/src/boundary_network.rs`) builds the
 canopy both ways in one process, alternating: 9.3 s (9.2–9.6) against 0.67 s (0.66–0.70) for
 5 × 4, and 32.6 s (32.5–33.5) against 0.99 s (0.98–1.03) for 13 × 7.
 
@@ -1158,7 +1253,7 @@ are numbered again; faces keep their order, and the history maps each edge to it
 body with other surfaces (cylinders, cones, spheres, tori, revolutions, blends, sweeps) or a
 mirror that also scales still goes through SMLib.
 
-`benchmark_mirror_large_sheet` (`crates/kernel/src/placement_tests.rs`) imports an open sheet of
+`benchmark_mirror_large_sheet` (`crates/kernel-solidcore/src/placement_tests.rs`) imports an open sheet of
 n × n bilinear spline patches from IGES and mirrors it both ways, alternating, three runs each in
 one process (Windows 11, 6 cores, `profiling` build, other builds running), medians and ranges:
 
@@ -1816,3 +1911,80 @@ hidden lines found again, as every view holds a body that changed.
 On an assembly of 2,244 bodies, its front, top and iso views take 9.6, 6.8 and 7.2 s with the
 change against 11.8, 8.5 and 7.5 s on main (one run each), and the heap held after them is the
 same (5.70 and 5.75 GB).
+
+## A sheet keeps at most 512 MiB between drawings (2026-12-05)
+
+A drawing sheet keeps what it made between drawings: prepared bodies, the bodies' meshes, the
+index over the meshes and the scenes `hlr` drew. It keeps one store of these for the design's views
+and one for each section view. Each kind in each store had its own cap, so a sheet with sections
+held several caps' worth at once. On the design of 104 bodies above, with its four standard views,
+two full sections and a detail view, the stores held about 806 MB once drawn:
+
+| Store | Prepared bodies | Meshes | Index | Scenes |
+|---|---:|---:|---:|---:|
+| the design's | 80 MB | 151 MB | 203 MB | 3 MB |
+| one section's | 37 MB | 30 MB | 117 MB | 0 MB |
+| the other's | 52 MB | 27 MB | 105 MB | 1 MB |
+
+Now, once no view waits, the sheet lets go of what it keeps beyond 512 MiB in all
+(`SHEET_KEPT_BYTES`). It goes by kind, the quickest to make again for its bytes first: the index,
+then the meshes, the prepared bodies and the scenes. Within each kind, the section drawn longest ago
+goes first and the design's own store last.
+
+On that sheet (3 rounds, the builds alternating; main 4222519f4c; Apple M2 Max, `profiling` builds,
+display on):
+
+| | Main | With the change |
+|---|---:|---:|
+| heap held once drawn (`heap -s`) | 1,374 to 1,376 MB | 1,060 to 1,061 MB |
+| four views drawn | 1.55 to 1.65 s | 1.56 to 1.60 s |
+| a parameter changed, four views | 2.59 to 2.70 s | 2.63 to 3.07 s |
+| a parameter changed, seven views | 6.06 to 6.49 s | 6.11 to 6.86 s |
+
+A change with seven views costs up to about 0.4 s more, as part of the index is made again. The
+sheets the two builds export are the same.
+
+## A public assembly for drawing work (2026-12-06)
+
+The drawing work above was measured on private designs, which a pull request can't show.
+`examples/perf/large-assembly.json` builds a public stand-in: a 60 × 40 × 6 mm plate with a 6 × 4
+grid of 3 mm holes and a lofted spline bump (so its body is drawn from its mesh), made a component
+and placed 22 × 22 × 4 times, 1,936 bodies in all:
+
+```sh
+solidcraft-cli run examples/perf/large-assembly.json --save large-assembly.sc
+```
+
+It takes about 30 s and saves a 250 KB design. Its front, top and iso drawing views were refused
+before #26423 ("the lines take more work than the limit allows", after 2 to 4 s each). On main
+5806b40e63 they are drawn from the meshes in 3.3, 3.8 and 6.6 s (Apple M2 Max, `profiling`
+build). Change the counts in its two patterns to make it smaller or larger.
+
+## A sheet's lines tessellated once for where it is on screen (2026-12-06, #25781)
+
+The drawing page painted every line of the sheet again each frame. Each line was stroked into egui
+shapes, which egui then tessellated into triangles, even when only the pointer had moved. On the
+public assembly's sheet of standard views, a 12 s profile of the window thread spent 844 of its
+1,738 samples in `Marks::paint_some` and 1,345 in egui's `tessellate_shapes`, and 4 in the sheet's
+own work.
+
+Now a sheet whose marks hold no pictures keeps the meshes its lines were tessellated into, with
+what they were made for: the sheet's place and scale on screen, the part of it showing, the ink,
+the pixels per point and the clip. A frame with the same key paints the kept meshes. Panning,
+zooming, a new scene or another ink tessellates once again. A sheet with pictures is painted as
+before, as its pictures sit among its lines.
+
+On the public assembly's sheet (`examples/perf/large-assembly.json`, four standard views) and a
+private design's sheet of 30 views (2 rounds, the builds alternating; main 54cd5f1c3f; Apple M2
+Max, `profiling` builds, display on; a busy machine, load average 119 to 153). Frame times are
+`frame_ms` from `ui.inspect`; a move is `ui.move` then `ui.inspect`, 60 of them over the sheet:
+
+| | Main | With the change |
+|---|---:|---:|
+| public assembly: a frame, pointer over the sheet | 13 to 15 ms | 1.8 to 2.7 ms |
+| public assembly: a frame that lights a line | 24 to 27 ms | 9.3 to 9.8 ms |
+| public assembly: a move, median (p90) | 68 ms (115 to 120 ms) | 34 ms (70 to 73 ms) |
+| 30 views: a frame | 10 to 11 ms | 4.4 to 6.4 ms |
+| 30 views: a move, median | 40 to 47 ms | 33 ms |
+
+Screenshots of the drawn sheet from both builds are the same pixel for pixel.

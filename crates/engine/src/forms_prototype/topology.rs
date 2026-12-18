@@ -1,6 +1,6 @@
 //! Topology operations that intentionally materialize a local evaluator do so explicitly.
 use super::*;
-use solidcraft_geom::subdivision::{
+use solidcraft_feature_forms::{
     hierarchy::{AlignedLoop, Hierarchy},
     symmetry::Symmetry,
 };
@@ -12,7 +12,8 @@ impl Form {
             return Err(error("whole edge-loop insertion requires a base cage"));
         }
         let (cage, seams) = self.cage.insert_edge_ring(edge, fraction).map_err(error)?;
-        self.replace_cage(cage)?;
+        // An edge ring only adds points, so the others keep their numbers.
+        self.replace_cage(cage, None)?;
         Ok(seams)
     }
     pub(crate) fn restore_logical_holes(&mut self, edges: &[[usize; 2]], vertices: &[usize], single: bool, tolerance: f64) -> Result<()> {
@@ -38,6 +39,8 @@ impl Form {
         let mut definition = self.definition();
         definition.cage = hierarchy.evaluate().map_err(error)?;
         definition.hierarchy = Some(hierarchy);
+        // Refuse an edit of frozen points before the CAD check names them less precisely.
+        self.check_frozen(&definition.cage, definition.hierarchy.as_ref(), None)?;
         // Qualify the exact CAD result before authoring one Undo checkpoint.
         crate::doc::forms::convert(&definition, tolerance)?;
         let hierarchy = definition.hierarchy.take().ok_or_else(|| error("missing fitted hierarchy"))?;
@@ -91,7 +94,8 @@ impl Form {
         }
         let a = *seeds.first().ok_or_else(|| error("missing first boundary"))?;
         let b = *seeds.get(1).ok_or_else(|| error("missing second boundary"))?;
-        self.adopt_base(cage.bridge_transition([a, b], local).map_err(error)?)
+        // The bridge only adds faces between kept points, so the materialized numbers stay.
+        self.adopt_base(cage.bridge_transition([a, b], local).map_err(error)?, Some(&remap))
     }
 }
 
@@ -327,11 +331,7 @@ impl Form {
             symmetry.validate_reflection(&candidate.cage).map_err(error)?;
             candidate.validate_logical_symmetry(symmetry)?;
         }
-        self.checkpoint();
-        candidate.undo = std::mem::take(&mut self.undo);
-        candidate.redo.clear();
-        *self = candidate;
-        Ok(())
+        self.adopt_candidate(candidate, true)
     }
     /// Preserve the complete subdivision continuation, independently of the
     /// new seam targets and the GUI fit tolerance. Match also retains the
@@ -341,7 +341,7 @@ impl Form {
         let old = source.hierarchy.as_ref().ok_or_else(|| error("missing original aligned hierarchy"))?;
         let next = self.hierarchy.as_ref().ok_or_else(|| error("missing continued aligned hierarchy"))?;
         let levels = next.depth.checked_sub(old.depth).ok_or_else(|| error("aligned insertion discarded source depth"))?;
-        if levels > solidcraft_geom::subdivision::hierarchy::MAX_DEPTH || source.cage.points.len().saturating_mul(1_usize << (2 * levels)) > 262_144 {
+        if levels > solidcraft_feature_forms::hierarchy::MAX_DEPTH || source.cage.points.len().saturating_mul(1_usize << (2 * levels)) > 262_144 {
             return Err(error("aligned source preservation exceeds its evaluator budget"));
         }
         if self.placement != source.placement
@@ -353,7 +353,7 @@ impl Form {
         }
         let order = source.matching.as_ref().map_or(Ok(0), |matching| matching.evaluation_order(&source.cage, Some(old)))?;
         let expected = if order == 2 {
-            solidcraft_geom::subdivision::matching::refine_g2(&source.cage, levels).map_err(error)?
+            solidcraft_feature_forms::matching::refine_g2(&source.cage, levels).map_err(error)?
         } else {
             source.cage.refined(levels).map_err(error)?
         };
@@ -365,7 +365,7 @@ impl Form {
             return Err(error("aligned Match continuation changed the original evaluator topology or sharpness"));
         }
         for (&actual, &expected) in self.cage.points.iter().zip(&expected.points) {
-            if !crate::kernel::form_curves::continued_control_within_roundoff(actual, expected, levels) {
+            if !crate::kernel::form_maths::continued_control_within_roundoff(actual, expected, levels) {
                 return Err(error("aligned insertion needs a constrained correction that would move the original continued source"));
             }
         }

@@ -1356,6 +1356,50 @@ impl LawIntervalSolvers for [FilletSolver] {
     }
 }
 
+/// The use of a corner's vertex on `face` that its blended edge `edge` runs into or out
+/// of. A face with more than one use of the vertex (a periodic face whose seam ends there)
+/// has a uv point for each side of its seam, and the blend's rail ends on its own edge's
+/// side; the face's first use is the fallback.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id.
+fn vertexuse_of_edge_on_face(
+    b: &Brep,
+    vus: &[VertexuseId],
+    face: FaceId,
+    edge: Option<EdgeId>,
+) -> Result<Option<VertexuseId>> {
+    let mut first = None;
+    let mut beside = None;
+    for &vu in vus {
+        let Some(fu) = vertexuse::faceuse(b, vu)? else {
+            continue;
+        };
+        if eu1::faceuse_face(b, fu)? != Some(face) {
+            continue;
+        }
+        first = first.or(Some(vu));
+        let (Some(edge), Some(eu)) = (edge, eu1::vertexuse_edgeuse(b, vu)?) else {
+            continue;
+        };
+        if eu1::edge(b, eu)? == Some(edge) {
+            return Ok(Some(vu));
+        }
+        if beside.is_none() {
+            for neighbour in [eu1::cw_edgeuse(b, eu)?, eu1::ccw_edgeuse(b, eu)?]
+                .into_iter()
+                .flatten()
+            {
+                if eu1::edge(b, neighbour)? == Some(edge) {
+                    beside = Some(vu);
+                }
+            }
+        }
+    }
+    Ok(beside.or(first))
+}
+
 /// `pFrom->Remove(pVU); pTo->PostInsert(pVU)` for a vertex use of the pseudo B-rep; the
 /// edge record's vertex ends (derived from the vertex uses upstream) follow.
 fn move_vertexuse(
@@ -2296,8 +2340,9 @@ impl FilletCorner {
 
         // get vertexuses for both origVertex and the remaining corner filletVertex
         let orig_vus = vertex::vertexuses(target, corner_vertex)?;
-        let pinch = self.kind == FilletCornerKind::NByTwo
-            && self.all_eus.as_ref().is_some_and(|all| all.len() == 2);
+        let pinch = self.pinch
+            || (self.kind == FilletCornerKind::NByTwo
+                && self.all_eus.as_ref().is_some_and(|all| all.len() == 2));
         let fil_vus = vertex::vertexuses(pseudo.brep(), fv0)?;
 
         // for every corner FilletVertex->Vertexuse - set its TsectPnt->UVPoint position
@@ -2316,64 +2361,71 @@ impl FilletCorner {
             let solver_id = pseudo.geom(fg)?.solver.ok_or_else(null)?;
             let fil_solver = solver(solver_id)?;
             let rail_index = fil_solver.find_index_of_rail_on_face(target, Some(face))?;
+            let fil_edge = match fil_solver.edgeuse(0)? {
+                Some(eu) => eu1::edge(target, eu)?,
+                None => None,
+            };
 
-            // for every original vertex->Vertexuse
-            for &vu in &orig_vus {
-                // when filletVertexuse->Rail->Face == origVertexuse->Face
-                let fu = vertexuse::faceuse(target, vu)?.ok_or_else(null)?;
-                if eu1::faceuse_face(target, fu)? == Some(face) {
-                    // refine the filletVertex->TsectPnt->UVpoint position (upstream
-                    // does not check the projection's status and writes sUV's
-                    // SM_UNDEF_DOUBLE members; as the fork 66b02de, only a computed
-                    // point refines the position)
-                    let uv = ignored(
-                        vertexuse::compute_uv_point(k, target, vu, true).map(Some),
-                        None,
-                    )?;
-                    let srf = if rail_index == 0 {
-                        SrfIndex::First
-                    } else {
-                        SrfIndex::Second
-                    };
-                    if let Some(uv) = uv {
-                        *pseudo
-                            .fillet_vertexuse_mut(fil_vu)?
-                            .tsect_pnt_mut()
-                            .uv_pos_mut(srf) = uv;
-                    }
-                    break;
+            // when filletVertexuse->Rail->Face == origVertexuse->Face
+            if let Some(vu) = vertexuse_of_edge_on_face(target, &orig_vus, face, fil_edge)? {
+                // refine the filletVertex->TsectPnt->UVpoint position (upstream does not
+                // check the projection's status and writes sUV's SM_UNDEF_DOUBLE members;
+                // as the fork 66b02de, only a computed point refines the position)
+                let uv = ignored(
+                    vertexuse::compute_uv_point(k, target, vu, true).map(Some),
+                    None,
+                )?;
+                let srf = if rail_index == 0 {
+                    SrfIndex::First
+                } else {
+                    SrfIndex::Second
+                };
+                if let Some(uv) = uv {
+                    *pseudo
+                        .fillet_vertexuse_mut(fil_vu)?
+                        .tsect_pnt_mut()
+                        .uv_pos_mut(srf) = uv;
                 }
-            } // end iter every original vertex->Vertexuse
+            }
 
             // Not upstream (#16654): two blends meeting alone at the vertex, their faces
             // tangent there (`FilletCorner::create`'s Turn of two edges), shrink to it:
             // their section there is the vertex on both faces, so the position on the
             // other rail's face is the vertex's too (not left unset).
             if pinch {
+                // Not upstream (#31367): every rail end of a pinch is the merged point, the
+                // first corner vertex's own too (the upstream loop above marks only those
+                // it moves): which side's vertex is first is the ring's order, and a trace
+                // ending at an unmarked one runs past the pinch (`c3_trace_start`).
+                pseudo
+                    .fillet_vertexuse_mut(fil_vu)?
+                    .tsect_pnt_mut()
+                    .point_type = IntersectionPointType::Singularity;
                 let other_srf = if rail_index == 0 {
                     SrfIndex::Second
                 } else {
                     SrfIndex::First
                 };
-                let fil_edge_use = fil_solver.edgeuse(0)?.ok_or_else(null)?;
-                let fil_edge = eu1::edge(target, fil_edge_use)?.ok_or_else(null)?;
+                let fil_edge = fil_edge.ok_or_else(null)?;
                 let other_face = edge::faces(target, fil_edge, None)?
                     .into_iter()
                     .find(|&f| f != face);
-                for &vu in &orig_vus {
-                    let fu = vertexuse::faceuse(target, vu)?.ok_or_else(null)?;
-                    if other_face.is_some() && eu1::faceuse_face(target, fu)? == other_face {
-                        let uv = ignored(
-                            vertexuse::compute_uv_point(k, target, vu, true).map(Some),
-                            None,
-                        )?;
-                        if let Some(uv) = uv {
-                            *pseudo
-                                .fillet_vertexuse_mut(fil_vu)?
-                                .tsect_pnt_mut()
-                                .uv_pos_mut(other_srf) = uv;
-                        }
-                        break;
+                let other_vu = match other_face {
+                    Some(other) => {
+                        vertexuse_of_edge_on_face(target, &orig_vus, other, Some(fil_edge))?
+                    }
+                    None => None,
+                };
+                if let Some(vu) = other_vu {
+                    let uv = ignored(
+                        vertexuse::compute_uv_point(k, target, vu, true).map(Some),
+                        None,
+                    )?;
+                    if let Some(uv) = uv {
+                        *pseudo
+                            .fillet_vertexuse_mut(fil_vu)?
+                            .tsect_pnt_mut()
+                            .uv_pos_mut(other_srf) = uv;
                     }
                 }
             }
@@ -3485,7 +3537,7 @@ impl FilletCorner {
             let mapped = record.fillet_brep_edges();
             for &edge in &mapped {
                 let mut curve = context.capture_managed_curve(edge)?;
-                if !context.attribute_edges()?.contains(&edge) {
+                if !context.has_attribute_edge(edge)? {
                     continue;
                 }
                 let faces = context.managed_edge_faces(edge)?;
@@ -3535,6 +3587,12 @@ pub trait CornerInsertionContext {
     /// # Errors
     /// Missing attribute lifecycle state.
     fn attribute_edges(&self) -> Result<Vec<EdgeId>>;
+    /// Whether `edge` is a live user of the edge attribute.
+    /// # Errors
+    /// Missing attribute lifecycle state.
+    fn has_attribute_edge(&self, edge: EdgeId) -> Result<bool> {
+        Ok(self.attribute_edges()?.contains(&edge))
+    }
     /// Read the managed edge's faces in owning traversal order.
     /// # Errors
     /// Missing actual topology.
@@ -3981,11 +4039,7 @@ mod tests {
         );
         assert_eq!(e.sm_status(), Some(SM_ERR), "{e:?}");
         assert_eq!(e.upstream_status(), Some(SM_ERR), "{e:?}");
-        assert_eq!(
-            e.kind(),
-            crate::error::ErrorKind::of_status(SM_ERR),
-            "{e:?}"
-        );
+        assert_eq!(e.kind(), crate::error::kind_of_status(SM_ERR), "{e:?}");
         assert_eq!(e.cause(), Some(cause), "{e:?}");
         let source = std::error::Error::source(e.failure().unwrap()).map(ToString::to_string);
         assert_eq!(source, Some(cause.to_string()));

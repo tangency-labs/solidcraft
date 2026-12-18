@@ -2,8 +2,8 @@
 //! place of another without filling in the planes again (#20649). The section on show is view
 //! state; what is kept here is only what a name stands for.
 
+use cad_values::Vec3;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 
 /// Longest name a saved section may have (characters).
 pub const MAX_SAVED_SECTION_NAME_CHARS: usize = 128;

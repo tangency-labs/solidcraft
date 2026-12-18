@@ -90,7 +90,6 @@
         ],
         "curve": "a",
         "curve2": "b",
-        "length": "1 in",
         "offset": "$V"
       }
     },

@@ -12,6 +12,7 @@
 //! | [`JoinTopology`]                      | its `NoteError` + `SER(SM_ERR)` refusal |
 //! | `unequal_blends` (private)            | not the fork's (#2905)             |
 //! | `rolled_sides` (private)              | not the fork's (solidcore-native: rails rolled over a smooth far edge) |
+//! | `cusp_sides` (private)                | not the fork's (solidcore-native: a blend's face coming to a point at the vertex) |
 //!
 //! Deviations: the caller resolves `GetFilletSolverOfEdgeuse` of the blended edge uses
 //! ([`JoinTopologyEnv::solver_eu_solvers`]) and notes the refusal's error
@@ -22,7 +23,9 @@
 //! (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): a blend whose rail rolls over
 //! a smooth far edge of its face rolls on the face beyond, so where the one edge between the
 //! blends on a side is that edge and the other blend rolls on that face, nothing stands between
-//! them there (`rolled_sides`).
+//! them there (`rolled_sides`). Nor where that edge is smooth and leaves the vertex along one
+//! blend's edge, so that blend's face comes to a point there: that blend's ball touches the
+//! other's face across it (`cusp_sides`).
 
 use super::{
     defect, find_side_edgeuse, missing_defect, need, new_corner_vertex, radial, shape_not_built,
@@ -43,7 +46,7 @@ use crate::math::det;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::topology::brep::p7::LOOP_GAP_ZONES;
 use crate::topology::edgeuse::p1 as eu1;
-use crate::topology::{Brep, EdgeuseId, FaceId};
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
 
 const OP: &str = "blend::fillet_corner::topology::join";
 
@@ -131,9 +134,21 @@ fn live(solvers: &[Option<SolverObject>], id: Option<FilletSolverId>) -> Result<
         .ok_or_else(|| invalid("corner solver is not live"))
 }
 
-/// The four edge uses at an isolated tangent contact of a concave chamfer and a
-/// sharp rim. The strips share their supports through the contact, but the
-/// material beyond the rim is absent. Preserve that rim for the crease trim.
+/// The edge uses at an isolated tangent contact of a concave blend and a sharp rim: the
+/// blended edge (two pieces, or one closed edge meeting itself) runs on G1 through the
+/// vertex, and so does the rim of the face the blend rolls on beside it (two pieces, or one
+/// closed edge), both concave blend and convex rim leaving the vertex along one tangent. The
+/// face between them narrows to the point. The strips share their supports through the
+/// contact, but the material beyond the rim is absent: the section runs on through the
+/// vertex, and the rim's cliff, continued, trims what the blend adds past it.
+///
+/// Every other edge at the vertex is smooth (its two faces tangent along it: a periodic
+/// face's seam, one surface split in pieces), on the blend's other side or between the
+/// rim's cliffs (tangency-labs/solidcore#3466: a boss whose foot touches its plate's rim,
+/// both of them revolved or mirrored, so the walls and cliffs are split at the contact).
+/// The rim's support is planar on both sides; its cliff, on each side, a plane or an
+/// analytic cylinder or cone ([`ContinuedWall`]), the two sides' cliffs one surface, which
+/// meets the support at an angle.
 pub(crate) fn tangent_cliff_join(
     k: &Kernel,
     target: &mut Brep,
@@ -143,6 +158,7 @@ pub(crate) fn tangent_cliff_join(
     angle_tol_deg: f64,
 ) -> Result<Option<crate::blend::blend_corner::BlendCornerEvent>> {
     use crate::blend::fillet_corner::p1::test_g1_continuity;
+    use crate::blend::fillet_overflow::{edge_on_continued_wall, ContinuedWall};
     use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
     use crate::surface::surface::SurfaceKind;
     use crate::topology::edge;
@@ -150,8 +166,8 @@ pub(crate) fn tangent_cliff_join(
     // The corner stores one outgoing use per distinct edge. A closed spine
     // supplies both end tangents and may have its surface seam at the contact.
     let (first, second, closed) = match selected {
-        [first, second] if ring.len() == 4 => (first, second, false),
-        [edge] if (3..=4).contains(&ring.len()) => (edge, edge, true),
+        [first, second] if ring.len() >= 4 => (first, second, false),
+        [edge] if ring.len() >= 3 => (edge, edge, true),
         _ => return Ok(None),
     };
     let (Some(a), Some(b)) = (eu1::edge(target, *first)?, eu1::edge(target, *second)?) else {
@@ -166,49 +182,49 @@ pub(crate) fn tangent_cliff_join(
     {
         return Ok(None);
     }
-    if closed {
-        let supports = faces_of(target, *first)?;
-        for &eu in ring {
-            let adjacent = faces_of(target, eu)?;
-            if !adjacent
-                .iter()
-                .flatten()
-                .any(|face| supports.contains(&Some(*face)))
-            {
+    let Some((sides, between)) = cliff_join_sides(target, selected, ring)? else {
+        return Ok(None);
+    };
+    // each side's edges between the blends: the smooth ones, and the others (by edge)
+    let mut sharp: [Vec<EdgeId>; 2] = [Vec::new(), Vec::new()];
+    for (side, uses) in between.iter().enumerate() {
+        for &eu in uses {
+            let Some(e) = eu1::edge(target, eu)? else {
                 return Ok(None);
+            };
+            if !edge::is_tangent_edge(k, target, e, angle_tol_deg, false)? {
+                if let Some(list) = sharp.get_mut(side) {
+                    if !list.contains(&e) {
+                        list.push(e);
+                    }
+                }
             }
         }
     }
-    let (sides, between) = join_sides(target, selected, ring)?;
-    let same_support = |others: &[EdgeuseId], faces: [Option<FaceId>; 2]| -> Result<bool> {
-        let [Some(f0), Some(f1)] = faces else {
-            return Ok(false);
-        };
-        if f0 != f1 {
-            return Ok(false);
-        }
-        match others {
-            [] => Ok(true),
-            [seam] if closed => Ok(faces_of(target, *seam)? == [Some(f0); 2]),
-            _ => Ok(false),
+    // the wall side: nothing but smooth edges between the blends, and where there are none,
+    // one face for both; the rim side: the rim's two pieces (or its one closed edge), and
+    // smooth edges only besides
+    let wall_smooth = |side: usize| -> bool {
+        match (between.get(side), sharp.get(side), sides.get(side)) {
+            (Some(uses), Some(s), Some([f0, f1])) => {
+                s.is_empty() && (!uses.is_empty() || (f0.is_some() && f0 == f1))
+            }
+            _ => false,
         }
     };
-    let (rim_uses, rim_support) = match &between {
-        [before, after] if before.len() == 2 && same_support(after, sides[1])? => {
-            (before, &sides[0])
+    let rim_of = |side: usize| -> Option<[EdgeId; 2]> {
+        match sharp.get(side)?.as_slice() {
+            [left, right] => Some([*left, *right]),
+            [rim] => Some([*rim, *rim]),
+            _ => None,
         }
-        [before, after] if after.len() == 2 && same_support(before, sides[0])? => {
-            (after, &sides[1])
-        }
+    };
+    let (rim_side, [left, right]) = match (rim_of(0), rim_of(1)) {
+        (Some(rim), _) if wall_smooth(1) => (0, rim),
+        (_, Some(rim)) if wall_smooth(0) => (1, rim),
         _ => return Ok(None),
     };
-    let [left, right] = rim_uses.as_slice() else {
-        return Ok(None);
-    };
-    let (Some(left), Some(right)) = (eu1::edge(target, *left)?, eu1::edge(target, *right)?) else {
-        return Ok(None);
-    };
-    if left == right
+    if (left == right && !edge::is_closed(target, left)?)
         || is_concave_edge(k, target, left)?
         || is_concave_edge(k, target, right)?
         || !test_g1_continuity(
@@ -224,7 +240,7 @@ pub(crate) fn tangent_cliff_join(
     {
         return Ok(None);
     }
-    let [Some(f0), Some(f1)] = *rim_support else {
+    let Some(&[Some(f0), Some(f1)]) = sides.get(rim_side) else {
         return Ok(None);
     };
     let plane_normal = |f| -> Result<Option<crate::math::Vec3>> {
@@ -245,26 +261,107 @@ pub(crate) fn tangent_cliff_join(
     if n0.cross(n1).length() > crate::math::EFF_ZERO {
         return Ok(None);
     }
-    let left_faces = edge::faces(target, left, None)?;
-    let right_faces = edge::faces(target, right, None)?;
-    let mut common = left_faces
-        .into_iter()
-        .filter(|f| *f != f0 && *f != f1 && right_faces.contains(f));
-    let Some(cliff) = common.next() else {
+    // each rim piece's cliff: its face other than the supports
+    let cliff_of = |rim: EdgeId| -> Result<Option<FaceId>> {
+        let faces = edge::faces(target, rim, None)?;
+        let mut others = faces.into_iter().filter(|f| *f != f0 && *f != f1);
+        Ok(match (others.next(), others.next()) {
+            (Some(cliff), None) => Some(cliff),
+            _ => None,
+        })
+    };
+    let (Some(cliff_left), Some(cliff_right)) = (cliff_of(left)?, cliff_of(right)?) else {
         return Ok(None);
     };
-    let Some(n_cliff) = plane_normal(cliff)? else {
+    let Some(wall) = ContinuedWall::of(k, target, cliff_left)? else {
         return Ok(None);
     };
-    if common.next().is_some() || n0.cross(n_cliff).length() <= crate::math::EFF_ZERO {
+    // two cliffs are one surface: each rim piece lies on the other's cliff continued
+    if cliff_left != cliff_right {
+        let Some(other) = ContinuedWall::of(k, target, cliff_right)? else {
+            return Ok(None);
+        };
+        let tol = crate::topology::vertex::corner::xsect_tol_3d_of_brep(k, target);
+        // the rims' points are a quick reject; the walls' definitions decide
+        if !edge_on_continued_wall(k, target, right, &wall, tol)?
+            || !edge_on_continued_wall(k, target, left, &other, tol)?
+            || !wall.same_as(&other, tol)
+        {
+            return Ok(None);
+        }
+    }
+    // the cliff meets the support at an angle at the vertex
+    let at = crate::topology::vertex::point(target, vertex)?;
+    let Some(n_cliff) = wall.outward_normal(at) else {
+        return Ok(None);
+    };
+    if n0.cross(n_cliff).length() <= crate::math::EFF_ZERO {
         return Ok(None);
     }
     Ok(Some(
         crate::blend::blend_corner::BlendCornerEvent::CliffJoin {
             rim: [left, right],
-            cliff,
+            cliff: [cliff_left, cliff_right],
         },
     ))
+}
+
+/// [`join_sides`] for [`tangent_cliff_join`]: of one closed blended edge, a ring edge on
+/// neither of its faces (a seam between the rim's cliffs) lies on the side of a ring edge it
+/// shares a face with. `None` where one is left on no side.
+fn cliff_join_sides(
+    target: &Brep,
+    solver_eus: &[EdgeuseId],
+    all_eus: &[EdgeuseId],
+) -> Result<Option<JoinSides>> {
+    let [eu] = solver_eus else {
+        return join_sides(target, solver_eus, all_eus).map(Some);
+    };
+    let edge1 = eu1::edge(target, *eu)?;
+    let [f0, f1] = faces_of(target, *eu)?;
+    let side = [[f0, f0], [f1, f1]];
+    let mut between: [Vec<EdgeuseId>; 2] = [Vec::new(), Vec::new()];
+    let mut beyond = Vec::new();
+    for &eu in all_eus {
+        if eu1::edge(target, eu)? == edge1 {
+            continue;
+        }
+        let faces = faces_of(target, eu)?;
+        if faces.contains(&f0) {
+            between[0].push(eu);
+        } else if faces.contains(&f1) {
+            between[1].push(eu);
+        } else {
+            beyond.push(eu);
+        }
+    }
+    // at most one pass per edge left: each pass places one or ends
+    while !beyond.is_empty() {
+        let mut placed = None;
+        'find: for (i, &eu) in beyond.iter().enumerate() {
+            let faces = faces_of(target, eu)?;
+            for (s, uses) in between.iter().enumerate() {
+                for &other in uses {
+                    let theirs = faces_of(target, other)?;
+                    if faces.iter().flatten().any(|f| theirs.contains(&Some(*f))) {
+                        placed = Some((i, s));
+                        break 'find;
+                    }
+                }
+            }
+        }
+        let Some((i, s)) = placed else {
+            return Ok(None);
+        };
+        let Some(eu) = beyond.get(i).copied() else {
+            return Ok(None);
+        };
+        beyond.retain(|other| *other != eu);
+        if let Some(uses) = between.get_mut(s) {
+            uses.push(eu);
+        }
+    }
+    Ok(Some((side, between)))
 }
 
 /// Whether two blends at a Join are constant and differ: for each of the two faces of side
@@ -306,8 +403,8 @@ fn unequal_blends(
         }
         (Some(SolverObject::ConstantDistance(a)), Some(SolverObject::ConstantDistance(b)))
             if cliff_join
-                && a.solver.station_setback().is_none()
-                && b.solver.station_setback().is_none() =>
+                && a.solver.station_setbacks().is_none()
+                && b.solver.station_setbacks().is_none() =>
         {
             ([a.distance(); 2], [b.distance(); 2], FitKind::Chord)
         }
@@ -346,7 +443,11 @@ fn faces_of(target: &Brep, eu: EdgeuseId) -> Result<[Option<FaceId>; 2]> {
 /// edge use's face (first side) and its radial's (second side).
 type JoinSides = ([[Option<FaceId>; 2]; 2], [Vec<EdgeuseId>; 2]);
 
-fn join_sides(target: &Brep, solver_eus: &[EdgeuseId], all_eus: &[EdgeuseId]) -> Result<JoinSides> {
+pub(super) fn join_sides(
+    target: &Brep,
+    solver_eus: &[EdgeuseId],
+    all_eus: &[EdgeuseId],
+) -> Result<JoinSides> {
     let eu1_ = *solver_eus
         .first()
         .ok_or_else(|| invalid("corner without blended edge use"))?;
@@ -460,6 +561,87 @@ fn join_sides(target: &Brep, solver_eus: &[EdgeuseId], all_eus: &[EdgeuseId]) ->
         }
     }
     Ok((side, between))
+}
+
+/// Not the fork's (solidcore-native): on each side where the one edge between the blends is
+/// smooth (its faces meet tangentially at the vertex, within `tol_deg`) and leaves the vertex
+/// along one blend's edge (within the kernel's angle tolerance), that blend's face there comes
+/// to a point at the vertex, between its edge and the smooth edge. A pocket whose walls stand
+/// on the outer rounds' tangent lines has such a face
+/// at each corner round's end: the round's flat cap, between the round and the tangent line,
+/// which runs on from the rim. That blend's ball at the vertex cannot touch its own face
+/// there: across the smooth edge it touches the other blend's face, as the other blend's ball
+/// does, so the two balls are one and the section's end on that side is on that face, not on
+/// the smooth edge, which no rail crosses there. That face is returned for the side and the
+/// edge is taken out of `between`; the blend rolls onto its own face, across the smooth edge,
+/// in its own rollover partway along (the rollover recovery). `None` on every other side.
+///
+/// # Errors
+/// Those of the topology queries and the evaluations.
+fn cusp_sides(
+    k: &Kernel,
+    target: &mut Brep,
+    vertex: Option<crate::topology::VertexId>,
+    solver_eus: &[EdgeuseId],
+    side: &[[Option<FaceId>; 2]; 2],
+    between: &mut [Vec<EdgeuseId>; 2],
+    tol_deg: f64,
+) -> Result<[Option<FaceId>; 2]> {
+    let mut out = [None, None];
+    let (Some(vertex), &[eu_a, eu_b]) = (vertex, solver_eus) else {
+        return Ok(out);
+    };
+    let mut blended = [None, None];
+    for (slot, eu) in blended.iter_mut().zip([eu_a, eu_b]) {
+        let Some(e) = eu1::edge(target, eu)? else {
+            return Ok(out);
+        };
+        *slot = super::leaving_tangent(k, target, e, vertex)?;
+    }
+    let [Some(d_a), Some(d_b)] = blended else {
+        return Ok(out);
+    };
+    // a face comes to a point only where its two edges leave the vertex tangent to each other:
+    // within the kernel's angle tolerance, not the blends' tangency tolerance (degrees), within
+    // which a face opening at a small angle still has room for the rail's end on the edge
+    let cos_tol = det::cos(crate::geom::tol::ANG_TOL_RAD);
+    for ((slot, own), between) in out.iter_mut().zip(side).zip(between.iter_mut()) {
+        let &[only] = between.as_slice() else {
+            continue;
+        };
+        let [Some(f_a), Some(f_b)] = *own else {
+            continue;
+        };
+        if f_a == f_b {
+            continue;
+        }
+        let Some(e) = eu1::edge(target, only)? else {
+            continue;
+        };
+        let bounds = crate::topology::edge::faces(target, e, None)?;
+        if !bounds.contains(&f_a) || !bounds.contains(&f_b) {
+            continue;
+        }
+        let Some(d) = super::leaving_tangent(k, target, e, vertex)? else {
+            continue;
+        };
+        // the blend whose edge the smooth edge leaves the vertex along rolls onto the other's face
+        let onto = if d_a.dot(d) > cos_tol {
+            f_b
+        } else if d_b.dot(d) > cos_tol {
+            f_a
+        } else {
+            continue;
+        };
+        if !crate::blend::fillet_corner::topology::check_tangential_edgeuse_at_vertex(
+            k, target, only, vertex, tol_deg,
+        )? {
+            continue;
+        }
+        *slot = Some(onto);
+        between.clear();
+    }
+    Ok(out)
 }
 
 /// Not the fork's (solidcore-native, [`crate::blend::fillet_tangent_rollover`]): on each side
@@ -870,8 +1052,27 @@ impl FilletCorner {
                  create makes a Join only of one closed blended edge or two blended edges",
             ));
         }
-        let (side, mut between) = join_sides(target, &solver_eus, &all_eus)?;
+        let cliff_rim = match self.blend.map(|blend| blend.event) {
+            Some(crate::blend::blend_corner::BlendCornerEvent::CliffJoin { rim, .. }) => Some(rim),
+            _ => None,
+        };
+        let (side, mut between) = if cliff_rim.is_some() {
+            cliff_join_sides(target, &solver_eus, &all_eus)?
+                .ok_or_else(|| shape_not_built(OP, CornerShape::RingEdgeOffClosedBlendFaces))?
+        } else {
+            join_sides(target, &solver_eus, &all_eus)?
+        };
         let rolled = rolled_sides(target, solvers, &solver_eu_solvers, &side, &mut between)?;
+        let cusp = cusp_sides(
+            k,
+            target,
+            self.vertex,
+            &solver_eus,
+            &side,
+            &mut between,
+            crate::math::rad_to_deg(self.tangency_tol_radians),
+        )?;
+        let rolled = [rolled[0].or(cusp[0]), rolled[1].or(cusp[1])];
         self.seam_short_of_rails = seams_short_of_rails(
             k,
             target,
@@ -882,17 +1083,27 @@ impl FilletCorner {
             &side,
             &mut between,
         )?;
-        let cliff_join = self
-            .blend
-            .is_some_and(crate::blend::blend_corner::BlendCorner::is_cliff_join);
+        let cliff_join = cliff_rim.is_some();
         // the section's ends: on a side with an edge between the blends (where they change
         // face, or cross a face's seam) where the rails cross it, else (the first side)
         // through the vertex
-        if cliff_join {
+        if let Some(rim) = cliff_rim {
             // The two rim segments meet here; neither bounds the shared section
-            // on the continued support. The face beyond trims the sheet later.
+            // on the continued support. The face beyond trims the sheet later. Of two
+            // blended edges, a smooth edge on the wall's side (its seam, where the wall is
+            // split at the contact) is crossed by the rails there as at any Join; one closed
+            // blended edge's seam is its own, and nothing stands between its ends.
+            let two = solver_eus.len() == 2;
             for edges in &mut between {
-                edges.clear();
+                let mut on_rim_side = false;
+                for &eu in edges.iter() {
+                    if eu1::edge(target, eu)?.is_some_and(|e| rim.contains(&e)) {
+                        on_rim_side = true;
+                    }
+                }
+                if on_rim_side || !two {
+                    edges.clear();
+                }
             }
         } else if between.iter().any(|edges| edges.len() > 1) {
             return Ok(JoinTopology::RefusedAcrossEdges);
@@ -1091,6 +1302,15 @@ impl FilletCorner {
         };
         let (side, mut between) = join_sides(target, solver_eus, all_eus)?;
         rolled_sides(target, solvers, solver_eu_solvers, &side, &mut between)?;
+        cusp_sides(
+            k,
+            target,
+            self.vertex,
+            solver_eus,
+            &side,
+            &mut between,
+            crate::math::rad_to_deg(self.tangency_tol_radians),
+        )?;
         if between.iter().any(|b| b.len() > 1) {
             return Ok(None);
         }

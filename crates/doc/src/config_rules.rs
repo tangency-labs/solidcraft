@@ -157,7 +157,7 @@ fn check_expression(value: Option<&Value>) -> Result<()> {
 /// these checks, as the design opens. A rule naming no parameter fails when it is evaluated.
 fn check_parameter(value: Option<&Value>) -> Result<()> {
     let name = value.and_then(Value::as_str).ok_or_else(|| invalid("parameter name required"))?;
-    if name.len() > 64 || !expr::is_name_shaped(name) {
+    if name.len() > 64 || !expr::parameter_path(name) {
         return Err(invalid("invalid parameter name"));
     }
     Ok(())
@@ -424,37 +424,42 @@ impl Document {
 }
 
 impl ConfigRule {
-    pub(super) fn preserve_length_units(&mut self, parameters: &BTreeSet<String>, unit: &str) {
-        if self.length_unit.is_none() {
-            self.length_unit = Some(unit.to_string());
-        }
-        fn annotate(parameter: &str, expression: &mut String, parameters: &BTreeSet<String>, unit: &str) {
-            if parameters.contains(parameter) && expression.trim().parse::<f64>().is_ok() {
+    /// Before the design's unit changes from `unit`: write out the unit each bare number about a
+    /// length is read in. A feature length's number is read in the rule's own `length_unit`
+    /// (`features`), a kept user parameter's in `unit`, the unit it keeps (`kept`).
+    pub(super) fn preserve_length_units(&mut self, features: &BTreeSet<String>, kept: &BTreeSet<String>, unit: &str) {
+        let own = self.length_unit.get_or_insert_with(|| unit.to_string()).clone();
+        let units: BTreeMap<&str, &str> =
+            features.iter().map(|p| (p.as_str(), own.as_str())).chain(kept.iter().map(|p| (p.as_str(), unit))).collect();
+        fn annotate(parameter: &str, expression: &mut String, unit_of: &BTreeMap<&str, &str>) {
+            if let Some(unit) = unit_of.get(parameter)
+                && expression.trim().parse::<f64>().is_ok()
+            {
                 *expression = format!("{} {unit}", expression.trim());
             }
         }
-        fn walk(condition: &mut RuleCondition, parameters: &BTreeSet<String>, unit: &str) {
+        fn walk(condition: &mut RuleCondition, unit_of: &BTreeMap<&str, &str>) {
             match condition {
-                RuleCondition::Parameter { parameter, expression, .. } => annotate(parameter, expression, parameters, unit),
+                RuleCondition::Parameter { parameter, expression, .. } => annotate(parameter, expression, unit_of),
                 RuleCondition::All { conditions } | RuleCondition::Any { conditions } => {
                     for condition in conditions {
-                        walk(condition, parameters, unit);
+                        walk(condition, unit_of);
                     }
                 }
-                RuleCondition::Not { condition } => walk(condition, parameters, unit),
+                RuleCondition::Not { condition } => walk(condition, unit_of),
                 _ => {}
             }
         }
-        walk(&mut self.condition, parameters, unit);
+        walk(&mut self.condition, &units);
         match &mut self.effect {
-            RuleEffect::DriveParameter { parameter, expression } => annotate(parameter, expression, parameters, unit),
+            RuleEffect::DriveParameter { parameter, expression } => annotate(parameter, expression, &units),
             RuleEffect::ParameterRange { parameter, minimum, maximum } => {
-                annotate(parameter, minimum, parameters, unit);
-                annotate(parameter, maximum, parameters, unit);
+                annotate(parameter, minimum, &units);
+                annotate(parameter, maximum, &units);
             }
             RuleEffect::AllowParameterValues { parameter, expressions } => {
                 for expression in expressions {
-                    annotate(parameter, expression, parameters, unit);
+                    annotate(parameter, expression, &units);
                 }
             }
             _ => {}
@@ -475,15 +480,30 @@ impl ConfigRule {
         references
     }
     /// Rename parameter `old` to `new`, renaming it in expressions with `rename`
-    /// (`expr::rename_reference`, or `expr::rename_word` as an older build read them).
-    pub fn rename_parameter(&mut self, old: &str, new: &str, rename: fn(&str, &str, &str) -> String) {
+    /// (`expr::rename_reference`, or `expr::rename_word` as an older build read them), and
+    /// refusing any rewritten expression that exceeds the 4,096-byte saved-rule limit.
+    pub fn rename_parameter(&mut self, old: &str, new: &str, rename: fn(&str, &str, &str) -> String) -> Result<()> {
+        self.rename_parameters(&|name| (name == old).then_some(new), &|text| rename(text, old, new))
+    }
+
+    pub(crate) fn rename_parameters<'a>(&mut self, lookup: &dyn Fn(&str) -> Option<&'a str>, rewrite: &dyn Fn(&str) -> String) -> Result<()> {
+        let mut err = None;
         self.visit_parameters(&mut |text, expression| {
+            if err.is_some() {
+                return;
+            }
             if expression {
-                *text = rename(text, old, new);
-            } else if text == old {
+                let rewritten = rewrite(text);
+                if rewritten != *text && rewritten.len() > 4096 {
+                    err = Some(invalid("expression is empty or too long"));
+                    return;
+                }
+                *text = rewritten;
+            } else if let Some(new) = lookup(text) {
                 *text = new.to_string();
             }
         });
+        err.map_or(Ok(()), Err)
     }
     pub(super) fn clone_for_targets(&self, maps: &super::ConfigCloneMaps) -> Option<Self> {
         let mapped = match &self.effect {
@@ -503,25 +523,37 @@ impl ConfigRule {
                 maps.parameters.get(text).cloned().unwrap_or_else(|| text.clone())
             };
         });
-        fn remap(condition: &mut RuleCondition, maps: &super::ConfigCloneMaps) {
+        copy.map_features(&maps.features);
+        Some(copy)
+    }
+    /// Name each feature `map` has an id for by that id instead; the others stay as they are.
+    pub fn map_features(&mut self, map: &BTreeMap<u64, u64>) {
+        fn remap(condition: &mut RuleCondition, map: &BTreeMap<u64, u64>) {
             match condition {
                 RuleCondition::Suppression { feature, .. } => {
-                    *feature = maps.features.get(feature).copied().unwrap_or(*feature);
+                    *feature = map.get(feature).copied().unwrap_or(*feature);
                 }
                 RuleCondition::All { conditions } | RuleCondition::Any { conditions } => {
                     for condition in conditions {
-                        remap(condition, maps);
+                        remap(condition, map);
                     }
                 }
-                RuleCondition::Not { condition } => remap(condition, maps),
+                RuleCondition::Not { condition } => remap(condition, map),
                 _ => {}
             }
         }
-        remap(&mut copy.condition, maps);
-        if let RuleEffect::DriveSuppression { feature, .. } = &mut copy.effect {
-            *feature = maps.features.get(feature).copied().unwrap_or(*feature);
+        remap(&mut self.condition, map);
+        if let RuleEffect::DriveSuppression { feature, .. } = &mut self.effect {
+            *feature = map.get(feature).copied().unwrap_or(*feature);
         }
-        Some(copy)
+    }
+    /// The features the rule names: those its condition reads and the one it drives.
+    pub fn feature_references(&self) -> Vec<u64> {
+        let mut ids = suppression_reads(&self.condition);
+        if let RuleEffect::DriveSuppression { feature, .. } = self.effect {
+            ids.push(feature);
+        }
+        ids
     }
     fn visit_parameters(&mut self, visit: &mut impl FnMut(&mut String, bool)) {
         fn walk(c: &mut RuleCondition, visit: &mut impl FnMut(&mut String, bool)) {
@@ -581,7 +613,7 @@ mod tests {
         doc.set_param("width", "10 mm", None, None).unwrap();
         doc.set_param("depth", "5 mm", None, None).unwrap();
         doc.configs.columns = vec![Column::Param("width".into()), Column::Param("depth".into())];
-        doc.configs.rows.push(ConfigRow { id: 1, name: "Default".into(), cells: vec!["10 mm".into(), "5 mm".into()] });
+        doc.configs.rows.push(std::sync::Arc::new(ConfigRow { id: 1, name: "Default".into(), cells: vec!["10 mm".into(), "5 mm".into()] }));
         doc
     }
     fn rule(id: &str, condition: RuleCondition, effect: RuleEffect) -> ConfigRule {
@@ -604,7 +636,7 @@ mod tests {
                 None,
             )
             .unwrap();
-        doc.configs.rows.push(ConfigRow { id: 2, name: "A".into(), cells: vec!["20 mm".into(), "5 mm".into()] });
+        doc.configs.rows.push(std::sync::Arc::new(ConfigRow { id: 2, name: "A".into(), cells: vec!["20 mm".into(), "5 mm".into()] }));
         doc.configs.rules.push(rule(
             "optional",
             RuleCondition::Parameter { parameter: "width".into(), operator: RuleOperator::Gt, expression: "15 mm".into() },
@@ -657,7 +689,7 @@ mod tests {
             ),
         ];
         doc.apply_configuration("Default").unwrap();
-        doc.configs.rows[0].cells[0] = "15 mm".into();
+        std::sync::Arc::make_mut(&mut doc.configs.rows[0]).cells[0] = "15 mm".into();
         let before = doc.clone();
         assert!(doc.apply_configuration("Default").unwrap_err().to_string().contains("choices"));
         assert_eq!(doc, before);
@@ -721,7 +753,7 @@ mod tests {
         doc.set_param("angle", "45 deg", Some("deg"), None).unwrap();
         doc.set_param("count", "1", Some(""), None).unwrap();
         doc.configs.columns.push(Column::Param("count".into()));
-        doc.configs.rows[0].cells.push("1".into());
+        std::sync::Arc::make_mut(&mut doc.configs.rows[0]).cells.push("1".into());
         doc.configs.rules.push(rule(
             "angle-drive",
             RuleCondition::Parameter { parameter: "angle".into(), operator: RuleOperator::Gt, expression: "1".into() },
@@ -879,7 +911,7 @@ mod tests {
         doc.rename_param(&width, "width").unwrap();
         doc.rename_param(&depth, "depth").unwrap();
         doc.configs.columns = vec![Column::Param("width".into()), Column::Param("depth".into())];
-        doc.configs.rows.push(ConfigRow { id: 2, name: "Default".into(), cells: vec!["10 mm".into(), "5 mm".into()] });
+        doc.configs.rows.push(std::sync::Arc::new(ConfigRow { id: 2, name: "Default".into(), cells: vec!["10 mm".into(), "5 mm".into()] }));
         doc.units = "in".into();
         let mut first =
             rule("first", RuleCondition::Always, RuleEffect::DriveParameter { parameter: "width".into(), expression: "depth + 1".into() });

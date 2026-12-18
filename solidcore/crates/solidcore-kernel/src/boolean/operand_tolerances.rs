@@ -12,19 +12,280 @@
 //! corner whose tolerance covers its gap) may hold a whole edge of the other operand, which is
 //! then one point in the result, and is squeezed before the boolean (`squeezed_into_balls`).
 
+use std::collections::BTreeMap;
+
+use crate::curve::curve::{Curve, CurveKind};
+use crate::curve::ellipse::RadialSupport;
 use crate::curve::from_parameters::zone_tolerance;
 use crate::error::Result;
+use crate::geom::certified::{distance, UNDERFLOW_ROOT};
 use crate::geom::extent3d::Extent3d;
-use crate::geom::tol::size_estimate_to_zone_tol_3d;
+use crate::geom::tol::{
+    coincidence_reach_3d, coincidence_tol_3d, size_estimate_to_zone_tol_3d, zone_reach_3d,
+    USE_DEFAULT, ZONE_TOL_3D,
+};
 use crate::kernel::Kernel;
 use crate::math::Point3;
 use crate::nurbs::math::gamma;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p3::brep_copy;
 use crate::topology::brep::p5::combine_coincident_vertices;
+use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::brep::validation::{check_brep, update_tolerances_after_boolean, CheckLevel};
 use crate::topology::face::p3::set_tolerance as face_set_tolerance;
 use crate::topology::{edge, vertex, Brep, EdgeId};
+
+/// Two different drops of a corner on the two straight edges of a planar corner are
+/// two places. If both lie in the intersection search bands but past the edges' own
+/// coincidence reach, imprinting the corner on either edge can also join it to the
+/// other drop. Resolve their separation before any face pair is classified.
+fn distinct_corner_feet(k: &Kernel, body: &Brep, other: &Balls, zone: f64) -> Result<f64> {
+    let mut smallest = f64::INFINITY;
+    // A longer separation already fits the operands' feature resolution.
+    let window = zone / FEATURE_MARGIN;
+    let index = SpatialIndex::new(
+        other
+            .by_x
+            .iter()
+            .map(|(p, _)| Some(Extent3d::from_point(*p))),
+    );
+    for id in body.vertices().ids() {
+        let v = body.vertex(id)?;
+        k.check_cancelled("boolean::operand_tolerances::distinct_corner_feet")?;
+        for candidate in index.near_point(v.point, window) {
+            let Some(&(q, q_zone)) = other.by_x.get(candidate) else {
+                continue;
+            };
+            let apart = distance(v.point, q);
+            let separation = apart.value - apart.bound;
+            // These are two different native corners even at the intersection search width.
+            if !(separation > v.tolerance + q_zone && separation <= window) {
+                continue;
+            }
+            for f in vertex::faces(body, id)? {
+                let Some(SurfaceKind::Plane(plane)) =
+                    body.face(f)?.surface.as_ref().map(Surface::kind)
+                else {
+                    continue;
+                };
+                let position = plane.position();
+                let normal = position.z_axis();
+                let len = normal.length();
+                if !(len.is_finite() && len > 0.0) {
+                    continue;
+                }
+                // A stored vertex can sit off its own face within its tolerance.
+                // Both corners must lie on the actual plane to coordinate rounding.
+                if ![v.point, q].into_iter().all(|p| {
+                    let delta = p - position.origin();
+                    let round = gamma(12) * delta.length() + UNDERFLOW_ROOT;
+                    delta.dot(normal).abs() <= round * len
+                }) {
+                    continue;
+                }
+                let mut feet: Vec<(Point3, f64, f64, f64)> = Vec::new();
+                for e in vertex::edges(body, id, Some(f))? {
+                    let ed = body.edge(e)?;
+                    let Some(CurveKind::Line(support)) = ed.curve.as_ref().map(Curve::kind) else {
+                        continue;
+                    };
+                    // Evaluate both ends about q, retaining the line's native parameterisation.
+                    // Subtraction rounds relative to the local offset; constructing a world
+                    // foot and then subtracting q would introduce a second, world-sized rounding.
+                    let origin = support.line_point() - q;
+                    let direction = support.line_vector();
+                    let scale = support.line_scale();
+                    let endpoint = |t| {
+                        let (step, size) = if let Some(step) = support.exact_step_parameter_at(t) {
+                            (step, step.abs())
+                        } else {
+                            let step = support.convert_t_from_nurbs_to_step(t);
+                            // The interpolated parameter is lo + offset. |lo| + |offset|
+                            // is bounded by 2 |lo| + |step| even if those terms cancel.
+                            (step, 2.0 * support.step_interval().min().abs() + step.abs())
+                        };
+                        (origin + (step * scale) * direction, size)
+                    };
+                    let (start, start_size) = endpoint(ed.interval.min());
+                    let (end, end_size) = endpoint(ed.interval.max());
+                    let line = end - start;
+                    let len = line.length();
+                    let coordinate_error = gamma(32)
+                        * (origin.length()
+                            + scale.abs() * direction.length() * (start_size + end_size))
+                        + UNDERFLOW_ROOT;
+                    if len.partial_cmp(&coordinate_error) != Some(core::cmp::Ordering::Greater) {
+                        continue;
+                    }
+                    let from_start = -start;
+                    let fraction = from_start.dot(line) / line.dot(line);
+                    let rounding =
+                        coordinate_error * (1.0 + from_start.length() / (len - coordinate_error));
+                    if !(fraction * len > rounding && (1.0 - fraction) * len > rounding) {
+                        continue;
+                    }
+                    let foot = start + fraction * line;
+                    let gap = foot.length();
+                    let contact = coincidence_tol_3d(k, q_zone, ed.tolerance);
+                    // The foot is distinctly off this edge, but the wider intersection
+                    // search still includes it (including rounding at the band's end).
+                    if !(gap - rounding > contact && gap - rounding <= q_zone + ed.tolerance) {
+                        continue;
+                    }
+                    for &(other_foot, other_zone, other_gap, other_error) in &feet {
+                        let span = foot.distance(other_foot) - rounding - other_error;
+                        if span > coincidence_tol_3d(k, ed.tolerance, other_zone) {
+                            smallest = smallest.min(span).min(gap - rounding).min(other_gap);
+                        }
+                    }
+                    feet.push((foot, ed.tolerance, gap - rounding, rounding));
+                }
+            }
+        }
+    }
+    Ok(smallest)
+}
+
+type CircularRims = BTreeMap<[u64; 3], Vec<(RadialSupport, Point3, f64)>>;
+const OP_DISTINCT_RIMS: &str = "boolean::operand_tolerances::distinct_circular_rims";
+
+/// A cap on a cylindrical wall. The wall continues at the rim's radius. On a sphere or
+/// another varying-radius support, a radial gap at the cap can close immediately beside it.
+fn is_cylindrical_cap_rim(body: &Brep, id: EdgeId, axis: Point3) -> Result<bool> {
+    let faces = edge::faces(body, id, None)?;
+    let [first, second] = faces.as_slice() else {
+        return Ok(false);
+    };
+    let kind = |face| -> Result<_> { Ok(body.face(face)?.surface.as_ref().map(Surface::kind)) };
+    let ((Some(SurfaceKind::Plane(_)), Some(SurfaceKind::Cone(cylinder)))
+    | (Some(SurfaceKind::Cone(cylinder)), Some(SurfaceKind::Plane(_)))) =
+        (kind(*first)?, kind(*second)?)
+    else {
+        return Ok(false);
+    };
+    // The closed circle already supplies the rim plane. A fitted cap plane need not
+    // reproduce its normal bit for bit. The finer-zone check validates both face trims.
+    let wall_axis = cylinder.rev().position().z_axis();
+    Ok(cylinder.is_cylinder_class() && (wall_axis == axis || wall_axis == -axis))
+}
+
+/// Closed circular ends of cylindrical walls grouped by their exact centre.
+fn circular_rims(k: &Kernel, body: &Brep) -> Result<CircularRims> {
+    let mut rims = CircularRims::new();
+    for id in body.edges().ids() {
+        k.check_cancelled(OP_DISTINCT_RIMS)?;
+        let edge = body.edge(id)?;
+        let Some(curve) = edge.curve.as_ref() else {
+            continue;
+        };
+        let CurveKind::Ellipse(circle) = curve.kind() else {
+            continue;
+        };
+        let radius = circle.radius();
+        if !(circle.is_circle_class() && circle.radius_y == radius && radius > 0.0) {
+            continue;
+        }
+        let (start, end) = edge::start_end_vertices(body, id)?;
+        if start.is_none() || start != end {
+            continue;
+        }
+        let axis = circle.position.z_axis();
+        if !is_cylindrical_cap_rim(body, id, axis)? {
+            continue;
+        }
+        let Some(radial) = RadialSupport::curve(curve) else {
+            continue;
+        };
+        let center = circle.position.origin();
+        let coords = [center.x, center.y, center.z];
+        if !coords.into_iter().all(f64::is_finite) {
+            continue;
+        }
+        let key = coords.map(|x| (x + 0.0).to_bits());
+        rims.entry(key)
+            .or_default()
+            .push((radial, axis, edge.tolerance));
+    }
+    Ok(rims)
+}
+
+/// Two concentric rims in one plane are separated everywhere by their radius difference.
+/// Where that gap fits inside the imprint's search band, the imprint can put the outer rim on
+/// the inner rim's disc and discard the material between them. Lower the working zone only
+/// for a positive gap proved after rounding, keeping exact coincidences as contacts.
+fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
+    let mut smallest = f64::INFINITY;
+    let b_rims = circular_rims(k, b)?;
+    if b_rims.is_empty() {
+        return Ok(smallest);
+    }
+    for (center, rims) in circular_rims(k, a)? {
+        k.check_cancelled(OP_DISTINCT_RIMS)?;
+        let Some(other_rims) = b_rims.get(&center) else {
+            continue;
+        };
+        for (rim, normal, tol) in rims {
+            for &(other, other_normal, other_tol) in other_rims {
+                k.check_cancelled(OP_DISTINCT_RIMS)?;
+                if normal != other_normal && normal != -other_normal {
+                    continue;
+                }
+                let Some((separation, size)) = rim.concentric_separation(other) else {
+                    continue;
+                };
+                // The imprint can find an end vertex within the sum of its tolerance and
+                // the source zone, even when the rims themselves are already distinct.
+                let reach = coincidence_reach_3d(k, tol, other_tol, size)
+                    .max(zone_reach_3d(tol + other_tol, size));
+                if separation <= reach {
+                    smallest = smallest.min(separation);
+                }
+            }
+        }
+    }
+    Ok(smallest)
+}
+
+fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+    let zone = a.tolerance().min(b.tolerance());
+    let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
+    let second = distinct_corner_feet(k, b, &Balls::of(a)?, zone)?;
+    tighten_for_clearance(k, a, b, first.min(second))
+}
+
+/// Both operands must validate at their resulting zones before either is changed.
+/// An operand already within the clearance budget keeps its tolerances.
+fn tighten_for_clearance(k: &mut Kernel, a: &mut Brep, b: &mut Brep, clearance: f64) -> Result<()> {
+    let need = zone_tolerance(FEATURE_MARGIN * clearance);
+    let refine_a = need < a.tolerance();
+    let refine_b = need < b.tolerance();
+    if need > 0.0
+        && (refine_a || refine_b)
+        && valid_at_zone(k, a, need)?
+        && valid_at_zone(k, b, need)?
+    {
+        if refine_a {
+            tightened(k, a, need)?;
+        }
+        if refine_b {
+            tightened(k, b, need)?;
+        }
+    }
+    Ok(())
+}
+
+fn valid_at_zone(k: &mut Kernel, body: &Brep, zone: f64) -> Result<bool> {
+    let mut trial = brep_copy(k, body)?;
+    if zone < trial.tolerance() {
+        tightened(k, &mut trial, zone)?;
+    }
+    match check_brep(k, &mut trial, CheckLevel::Level2) {
+        Ok(c) => Ok(c.is_valid()),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(false),
+    }
+}
 
 /// The share of a body's shortest edge its tolerance may reach: solidcore-step reads a part
 /// at this share of its shortest edge where the file's stated tolerance cannot tell its
@@ -51,13 +312,17 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 }
 
 /// `a` and `b`, the operands of a boolean, made to agree on what each one's tolerance resolves:
-/// on the whole body's tolerance where the two are far apart ([`tightened_to_finer`]), then at
-/// a vertex of one whose tolerance holds a whole edge of the other ([`squeezed_into_balls`]).
+/// on the whole body's tolerance where the two are far apart ([`tightened_to_finer`]), where
+/// distinct boundaries require a finer imprint ([`tighten_for_clearance`]), then at a vertex
+/// whose tolerance holds a whole edge of the other body ([`squeezed_into_balls`]).
 ///
 /// # Errors
-/// Those of [`tightened_to_finer`] and [`squeezed_into_balls`].
+/// Those of the topology walks, tolerance checks and squeezes.
 pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     tightened_to_finer(k, a, b)?;
+    resolve_distinct_corner_feet(k, a, b)?;
+    let rim_clearance = distinct_circular_rims(k, a, b)?;
+    tighten_for_clearance(k, a, b, rim_clearance)?;
     squeezed_into_balls(k, b, a)?;
     squeezed_into_balls(k, a, b)
 }
@@ -88,14 +353,7 @@ fn tightened_to_finer(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> 
     if need.partial_cmp(&coarse.tolerance()) != Some(core::cmp::Ordering::Less) {
         return Ok(());
     }
-    let mut trial = brep_copy(k, coarse)?;
-    tightened(k, &mut trial, need)?;
-    let valid = match check_brep(k, &mut trial, CheckLevel::Level2) {
-        Ok(c) => c.is_valid(),
-        Err(e) if e.is_unported_or_cancelled() => return Err(e),
-        Err(_) => false,
-    };
-    if valid {
+    if valid_at_zone(k, coarse, need)? {
         tightened(k, coarse, need)?;
     }
     Ok(())
@@ -309,23 +567,52 @@ pub fn sized_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()
     let Some(size) = small_joint_size(k, a, b)? else {
         return Ok(());
     };
-    let need = size_estimate_to_zone_tol_3d(size);
     for body in [a, b] {
-        if need.partial_cmp(&body.tolerance()) != Some(core::cmp::Ordering::Less) {
-            continue;
-        }
-        let mut trial = brep_copy(k, body)?;
-        trial.set_this_model_size_estimate(size);
-        tightened(k, &mut trial, need)?;
-        let valid = match check_brep(k, &mut trial, CheckLevel::Level2) {
-            Ok(c) => c.is_valid(),
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(_) => false,
-        };
-        if valid {
-            body.set_this_model_size_estimate(size);
-            tightened(k, body, need)?;
-        }
+        sized_operand(k, body, size)?;
+    }
+    Ok(())
+}
+
+/// Size a default operand to the joint model when its peer already carries a
+/// finer model-size tolerance. The peer keeps its own estimate and tolerances.
+pub(super) fn size_default_peer(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
+    let defaults = |body: &Brep| {
+        body.tolerance() == ZONE_TOL_3D && body.this_model_size_estimate(k, false) == USE_DEFAULT
+    };
+    let (sized, peer) = match (defaults(a), defaults(b)) {
+        (true, false) => (b, a),
+        (false, true) => (a, b),
+        _ => return Ok(()),
+    };
+    let estimate = sized.this_model_size_estimate(k, false);
+    if !(estimate > 0.0
+        && estimate < NORMAL_SIZE
+        && sized.tolerance() == size_estimate_to_zone_tol_3d(estimate))
+    {
+        return Ok(());
+    }
+    if let Some(joint) = small_joint_size(k, sized, peer)? {
+        sized_operand(k, peer, joint.max(estimate))?;
+    }
+    Ok(())
+}
+
+fn sized_operand(k: &mut Kernel, body: &mut Brep, size: f64) -> Result<()> {
+    let need = size_estimate_to_zone_tol_3d(size);
+    if need.partial_cmp(&body.tolerance()) != Some(core::cmp::Ordering::Less) {
+        return Ok(());
+    }
+    let mut trial = brep_copy(k, body)?;
+    trial.set_this_model_size_estimate(size);
+    tightened(k, &mut trial, need)?;
+    let valid = match check_brep(k, &mut trial, CheckLevel::Level2) {
+        Ok(c) => c.is_valid(),
+        Err(e) if e.is_unported_or_cancelled() => return Err(e),
+        Err(_) => false,
+    };
+    if valid {
+        body.set_this_model_size_estimate(size);
+        tightened(k, body, need)?;
     }
     Ok(())
 }
@@ -363,6 +650,212 @@ fn tightened(k: &mut Kernel, b: &mut Brep, zone: f64) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fine_tool_does_not_prevent_refining_the_stock_rim() {
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let at = Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let gap = 1.0 / 131_072.0;
+        let fine_zone = 1e-7;
+        let mut stock = create_cylinder(&mut k, at, 10_000.0, 30_000.0).unwrap();
+        let mut tool =
+            create_cylinder(&mut k, at + 15_000.0 * Point3::Z, 10_000.0 - gap, 15_000.0).unwrap();
+        tightened(&mut k, &mut tool, fine_zone).unwrap();
+        assert!(shortest_edge(&tool).unwrap() * FEATURE_MARGIN > stock.tolerance());
+
+        matched_tolerances(&mut k, &mut stock, &mut tool).unwrap();
+        // The rim rule budgets one quarter of the radial gap for the
+        // intersection tolerance. The body zone is half of that.
+        assert!(
+            stock.tolerance() <= gap / 8.0,
+            "stock zone {}, radial gap {gap}",
+            stock.tolerance()
+        );
+        assert_eq!(tool.tolerance(), fine_zone);
+    }
+
+    #[test]
+    fn the_rim_search_polls_even_when_the_centres_are_all_distinct() {
+        use crate::error::SolidError;
+        use crate::kernel::CancelToken;
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let a = create_cylinder(&mut k, Point3::ZERO, 2.0, 3.0).unwrap();
+        let b = create_cylinder(&mut k, Point3::new(1.0, 0.0, 0.0), 2.0, 3.0).unwrap();
+        // The build of the two lookups consumes one poll per edge. The next poll
+        // must come from the search, even though no centre has a partner.
+        let edges = a.edges().ids().count() + b.edges().ids().count();
+        k.set_cancel_token(CancelToken::with_fuel(u64::try_from(edges).unwrap()));
+        assert!(matches!(
+            distinct_circular_rims(&k, &a, &b),
+            Err(SolidError::OutOfFuel {
+                operation: OP_DISTINCT_RIMS,
+                ..
+            })
+        ));
+    }
+
+    /// Only the displaced diagonal corner has two distinct interior feet within
+    /// the wide search band. A point on a single edge or its end keeps that contact.
+    #[test]
+    fn separate_drops_at_a_planar_corner_set_its_resolution() {
+        let mut k = Kernel::default();
+        let body =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 70.0, 35.0, 0.3)
+                .unwrap();
+        let zone = 1e-5;
+        let feature = |q| {
+            let other = Balls {
+                by_x: vec![(q, zone)],
+                widest: zone,
+            };
+            distinct_corner_feet(&k, &body, &other, zone).unwrap()
+        };
+        let d = 2e-5;
+        let diagonal = feature(Point3::new(d, d, 0.0));
+        assert!((diagonal - d).abs() < 1e-10);
+        assert!(feature(Point3::new(d, 0.0, 0.0)).is_infinite());
+        assert!(feature(Point3::ZERO).is_infinite());
+    }
+
+    #[test]
+    fn translating_a_planar_corner_keeps_its_distinct_drops() {
+        let mut k = Kernel::default();
+        let zone = 1e-5;
+        // The spacing at 1e9 is 2^-23. This shift is represented exactly both
+        // there and at zero and lies strictly inside the 2e-5 intersection band.
+        let d = 167.0 / 8_388_608.0;
+        for x in [0.0, 1e9] {
+            let corner = Point3::new(x, 0.0, 0.0);
+            let body =
+                crate::primitive::api_primitives::create_box(&mut k, corner, 70.0, 35.0, 0.3)
+                    .unwrap();
+            let feature = |q| {
+                let other = Balls {
+                    by_x: vec![(q, zone)],
+                    widest: zone,
+                };
+                distinct_corner_feet(&k, &body, &other, zone).unwrap()
+            };
+            assert!((feature(corner + Point3::new(d, d, 0.0)) - d).abs() < 1e-10);
+            assert!(feature(corner + Point3::new(d, 0.0, 0.0)).is_infinite());
+            // A corner actually off the plane must stay off it after translation.
+            assert!(feature(corner + Point3::new(d, d, 1e-7)).is_infinite());
+        }
+    }
+
+    #[test]
+    fn displaced_plate_union_has_the_nine_analytic_boundary_faces() {
+        use crate::boolean::api_brep::boolean_union_constrained;
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::mass::integrator::properties::brep_volume_default;
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::primitive_creation::p1::PrimitiveCreation;
+        use crate::topology::brep::{p1, p2::is_manifold_solid, p3::new_brep};
+        use crate::topology::face::p4::vertices;
+        use std::collections::BTreeSet;
+
+        let mut k = Kernel::default();
+        let d = 2e-5;
+        let ring = |shift, z| {
+            [
+                Point3::new(shift, shift, z),
+                Point3::new(70.0, 0.0, z),
+                Point3::new(70.0, 35.0, z),
+                Point3::new(0.0, 35.0, z),
+            ]
+        };
+        let mut plate = |corners: [Point3; 4], height| {
+            let curves = (0..4)
+                .map(|i| {
+                    Curve::from(create_line_segment(corners[i], corners[(i + 1) % 4]).unwrap())
+                })
+                .collect();
+            let mut b = new_brep(&mut k, USE_DEFAULT, USE_DEFAULT).unwrap();
+            PrimitiveCreation::new(b.infinite_region(), 0, true)
+                .create_linear_sweep(&mut k, &mut b, curves, Point3::Z, height, true)
+                .unwrap();
+            b.refresh_cached_topology();
+            b
+        };
+        let mut upper = plate(ring(0.0, 0.0), 0.3);
+        let mut lower = plate(ring(d, -0.6), 0.6);
+        sized_tolerances(&mut k, &mut upper, &mut lower).unwrap();
+        matched_tolerances(&mut k, &mut upper, &mut lower).unwrap();
+        let mut joined = boolean_union_constrained(&mut k, upper, lower).unwrap();
+        update_tolerances_after_boolean(&mut k, &mut joined).unwrap();
+        assert!(is_manifold_solid(&joined).unwrap());
+        assert!(check_brep(&mut k, &mut joined, CheckLevel::Level2)
+            .unwrap()
+            .is_valid());
+
+        // Top and bottom rings supply eight corners. The interface supplies the
+        // two displaced corners and both ends of the exposed ledge. The far back
+        // corner continues straight through the interface and has no vertex there.
+        let upper = ring(0.0, 0.3);
+        let lower = ring(d, -0.6);
+        let ledge = [
+            Point3::ZERO,
+            Point3::new(70.0, 0.0, 0.0),
+            Point3::new(d, d, 0.0),
+            Point3::new(0.0, 35.0, 0.0),
+        ];
+        let points = [upper, lower, ledge].concat();
+        // Faces are top, bottom, ledge, two upper walls, two lower walls,
+        // and the unbroken right and back walls. Euler then gives 19 edges.
+        let borders: [&[usize]; 9] = [
+            &[0, 1, 2, 3],
+            &[4, 5, 6, 7],
+            &[8, 9, 10, 11],
+            &[0, 1, 8, 9],
+            &[0, 3, 8, 11],
+            &[4, 5, 9, 10],
+            &[4, 7, 10, 11],
+            &[1, 2, 5, 6, 9],
+            &[2, 3, 6, 7, 11],
+        ];
+        let mut expected: BTreeSet<Vec<usize>> =
+            borders.into_iter().map(<[usize]>::to_vec).collect();
+        let faces = p1::faces(&joined, None).unwrap();
+        assert_eq!(
+            (
+                faces.len(),
+                p1::edges(&joined, None).unwrap().len(),
+                p1::vertices(&joined, None).unwrap().len()
+            ),
+            (9, 19, 12)
+        );
+        let accuracy = gamma(128) * 70.0;
+        for f in faces {
+            let Some(SurfaceKind::Plane(plane)) =
+                joined.face(f).unwrap().surface.as_ref().map(Surface::kind)
+            else {
+                panic!("each boundary patch has an analytic plane");
+            };
+            let pos = plane.position();
+            let normal = pos.z_axis();
+            let mut boundary = BTreeSet::new();
+            for id in vertices(&joined, f, None, false, None).unwrap() {
+                let p = joined.vertex(id).unwrap().point;
+                let i = points
+                    .iter()
+                    .position(|q| p.distance(*q) <= accuracy)
+                    .expect("vertex on the designed boundary");
+                // The designed vertices enclose the entire trimmed planar patch:
+                // their signed distances test the surface as well as its polygon.
+                assert!((points[i] - pos.origin()).dot(normal).abs() <= accuracy * normal.length());
+                boundary.insert(i);
+            }
+            assert!(expected.remove(&boundary.into_iter().collect::<Vec<_>>()));
+        }
+        assert!(expected.is_empty());
+        let volume = brep_volume_default(&k, &mut joined, 1e-8).unwrap();
+        let want = 70.0 * 35.0 * 0.3 + (70.0 * 35.0 - (70.0 + 35.0) * d / 2.0) * 0.6;
+        assert!((volume - want).abs() < 1e-8);
+    }
 
     /// The unit ball about the origin does not hold (1, 2^-27, 0) (2^27 = 134 217 728): the point lies
     /// sqrt(1 + 2^-54) from the centre, but that rounds to 1, so a plain comparison of the

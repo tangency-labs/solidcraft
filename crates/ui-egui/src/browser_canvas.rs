@@ -4,15 +4,16 @@
 //! takes two points along an edge of the image the same way and turns the image so that edge is
 //! horizontal, vertical or at a typed angle (#11989).
 
+use cad_values::{Plane, Vec2};
 use egui::{Pos2, Stroke, vec2};
 use serde_json::{Value, json};
-use solidcore_record::{Plane, Vec2};
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
 use crate::ui_kit;
 use crate::viewport::Proj;
 use solidcraft_engine::cmd::{PreparedTrace, TracePlacement};
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::{blob::Blob, canvas::Canvas};
 use solidcraft_theme::Tokens;
 use std::sync::{Arc, Mutex, mpsc};
@@ -27,6 +28,8 @@ pub(crate) struct TraceState {
     next_pick: u64,
     focus_revision: u64,
     resolution: u32,
+    wheel_remainder: f64,
+    wheel_last: Option<(f64, f64)>,
     preview: Arc<Mutex<TracePreview>>,
 }
 
@@ -40,6 +43,8 @@ impl Default for TraceState {
             next_pick: 0,
             focus_revision: 0,
             resolution: PreparedTrace::DEFAULT_RESOLUTION,
+            wheel_remainder: 0.0,
+            wheel_last: None,
             preview: Default::default(),
         }
     }
@@ -181,8 +186,9 @@ fn compute_trace(
     resolution: u32,
 ) -> TraceResult {
     let started = web_time::Instant::now();
-    let prepared =
-        prepared.filter(|image| image.resolution() == resolution).or_else(|| PreparedTrace::with_resolution(c.bytes(), resolution).map(Arc::new));
+    let prepared = prepared
+        .filter(|image| image.resolution() == resolution)
+        .or_else(|| PreparedTrace::with_resolution(c.bytes(), c.orientation, resolution).map(Arc::new));
     let mut result = TraceResult {
         elapsed_ms: 0.0,
         duplicate_of: Vec::new(),
@@ -344,6 +350,7 @@ fn apply_selection(
         })
     };
 
+    reset_wheel(panel);
     panel.points = selection.regions.iter().map(|region| region.0).collect();
     panel.trace_state.tolerances = selection.regions.iter().map(|region| region.1).collect();
     panel.trace_state.active = active;
@@ -634,7 +641,7 @@ fn update_overlay(ctx: &egui::Context, panel: &crate::browser::CanvasPanel, cach
 }
 
 /// Same image quad for every renderer; the active mask wins overlaps without accumulating alpha.
-pub(crate) fn trace_overlay(app: &SolveApp, canvas: u64) -> Option<crate::gpu::GpuImage> {
+pub(crate) fn trace_overlay(app: &SolveApp, canvas: ObjectId) -> Option<crate::gpu::GpuImage> {
     let panel = app.tree.canvas_panel.as_ref().filter(|p| p.trace && p.canvas == canvas && !p.points.is_empty())?;
     let c = app.session.doc.canvases.iter().find(|c| c.id == canvas && c.visible && c.opacity > 0.0)?;
     let mut cache = panel.trace_state.preview.lock().ok()?;
@@ -664,7 +671,15 @@ pub(crate) fn trace_overlay(app: &SolveApp, canvas: u64) -> Option<crate::gpu::G
 fn overlay_image(app: &SolveApp, c: &Canvas, overlay: &TraceOverlay) -> Option<crate::gpu::GpuImage> {
     let (vals, _) = app.session.doc.param_values();
     let corners = app.session.doc.canvas_corners(&vals, c, &app.session.model.state()).ok()?.map(|p| [p.x as f32, p.y as f32, p.z as f32]);
-    Some(crate::gpu::GpuImage { id: u64::MAX, version: overlay.version, size: overlay.size, rgba: overlay.rgba.clone(), corners, opacity: 1.0 })
+    Some(crate::gpu::GpuImage {
+        id: u64::MAX,
+        version: overlay.version,
+        size: overlay.size,
+        rgba: overlay.rgba.clone(),
+        corners,
+        opacity: 1.0,
+        region: None,
+    })
 }
 
 fn tracing(panel: &crate::browser::CanvasPanel) -> bool {
@@ -781,6 +796,11 @@ pub(crate) fn panel(app: &mut SolveApp, ctx: &egui::Context) {
                     sync_trace_regions(&mut m);
                     store_shared_tolerance(&mut m);
                     trace_rows(ui, &mut m, trace_height);
+                    let wheel_enabled = app.preferences.trace_tolerance_wheel;
+                    if ui_kit::checkbox_row(ui, "trace_tolerance_wheel", tr!("browser.trace_tolerance_wheel_option"), wheel_enabled) {
+                        app.preferences.trace_tolerance_wheel = !wheel_enabled;
+                        reset_wheel(&mut m);
+                    }
                     ui_kit::row(ui, tr!("browser.trace_tolerance"), |ui| ui_kit::slider(ui, &mut m.tolerance, 0.0..=100.0, Default::default()));
                     store_shared_tolerance(&mut m);
                 });
@@ -956,7 +976,7 @@ fn store_shared_tolerance(panel: &mut crate::browser::CanvasPanel) {
     panel.trace_state.tolerances.fill(panel.tolerance);
 }
 
-fn trace_params(panel: &mut crate::browser::CanvasPanel, canvas: u64) -> Value {
+fn trace_params(panel: &mut crate::browser::CanvasPanel, canvas: ObjectId) -> Value {
     sync_trace_regions(panel);
     store_shared_tolerance(panel);
     let regions: Vec<_> =
@@ -972,6 +992,7 @@ fn activate_region(panel: &mut crate::browser::CanvasPanel, index: usize) {
 }
 
 fn activate(panel: &mut crate::browser::CanvasPanel, i: usize) {
+    reset_wheel(panel);
     if i < panel.points.len() {
         panel.trace_state.focus_revision = panel.trace_state.focus_revision.wrapping_add(1);
         panel.trace_state.active = Some(i);
@@ -1208,7 +1229,7 @@ fn canvas_point(app: &SolveApp, c: &Canvas, proj: &Proj, screen: Pos2, trace: bo
     let world = plane.intersect_ray(origin, direction)?;
     let local = plane.to_local(world);
     let on_canvas = if trace {
-        TracePlacement::new(c, trace_frame(app, c), c.pixels.map(|v| v as usize)).pixel(local).is_some()
+        TracePlacement::new(c, trace_frame(app, c), c.shown_pixels().map(|v| v as usize)).pixel(local).is_some()
     } else {
         on_image(corners, local)
     };
@@ -1219,6 +1240,129 @@ fn canvas_point(app: &SolveApp, c: &Canvas, proj: &Proj, screen: Pos2, trace: bo
 }
 
 /// In seconds per normalised notch: slower movement stays at one hundredth.
+const FINE_WHEEL_INTERVAL: f64 = 0.35;
+
+fn reset_wheel(panel: &mut crate::browser::CanvasPanel) {
+    panel.trace_state.wheel_remainder = 0.0;
+    panel.trace_state.wheel_last = None;
+}
+
+fn wheel_gain(previous: Option<(f64, f64)>, notches: f64, now: f64) -> f64 {
+    let Some((last, direction)) = previous else { return 1.0 };
+    let elapsed = now - last;
+    if !now.is_finite() || !notches.is_finite() || notches == 0.0 || elapsed <= 0.0 || elapsed >= FINE_WHEEL_INTERVAL || direction != notches.signum()
+    {
+        return 1.0;
+    }
+    let rate = FINE_WHEEL_INTERVAL * notches.abs() / elapsed;
+    (rate * rate).clamp(1.0, 500.0)
+}
+
+fn accelerated_tolerance(panel: &mut crate::browser::CanvasPanel, notches: f64, now: f64) {
+    if !notches.is_finite() || !now.is_finite() || notches == 0.0 {
+        return;
+    }
+    let previous = panel.trace_state.wheel_last;
+    let gain = wheel_gain(previous, notches, now);
+    if previous.is_none_or(|(last, direction)| now <= last || now - last >= FINE_WHEEL_INTERVAL || direction != notches.signum()) {
+        panel.trace_state.wheel_remainder = 0.0;
+    }
+    panel.trace_state.wheel_last = Some((now, notches.signum()));
+    step_tolerance(panel, notches * gain);
+}
+
+/// The image owns this modifier wheel; other wheels retain normal navigation.
+pub(crate) fn tolerance_wheel(app: &mut SolveApp, ui: &egui::Ui, rect: egui::Rect, response: &egui::Response) {
+    if !app.preferences.trace_tolerance_wheel {
+        if let Some(panel) = app.tree.canvas_panel.as_mut() {
+            reset_wheel(panel);
+        }
+        return;
+    }
+    let platform = crate::tool_modifiers::Platform::of(ui.ctx());
+    let matches = |modifiers| {
+        crate::tool_modifiers::resolve(
+            &[crate::tool_modifiers::Scope::CanvasTrace],
+            None,
+            crate::tool_modifiers::Held::new(modifiers, platform),
+            crate::tool_modifiers::Trigger::Live,
+        )
+        .contains(crate::tool_modifiers::ModAction::TraceTolerance)
+    };
+    let (now, held) = ui.input(|input| (input.time, matches(input.modifiers)));
+    if let Some(panel) = app.tree.canvas_panel.as_mut()
+        && (!held || panel.trace_state.wheel_last.is_some_and(|(last, _)| !now.is_finite() || now < last || now - last >= FINE_WHEEL_INTERVAL))
+    {
+        reset_wheel(panel);
+    }
+    let pending = crate::navigation::modifier_wheel_pending(ui.ctx(), matches);
+    if !pending && app.tree.canvas_panel.as_ref().is_none_or(|p| p.trace_state.wheel_last.is_none()) {
+        return;
+    }
+    let owns_image = (|| {
+        if !ui.is_enabled() {
+            return None;
+        }
+        let panel = app.tree.canvas_panel.as_ref().filter(|p| p.trace && p.trace_state.active.is_some())?;
+        let point = ui.ctx().pointer_hover_pos().filter(|p| {
+            rect.contains(*p)
+                && response.contains_pointer()
+                && !crate::shell::covered(app, *p)
+                && ui.ctx().widget_hits_at(*p).drag.is_some_and(|widget| widget.id == response.id)
+        })?;
+        let canvas = app.session.doc.canvases.iter().find(|c| c.id == panel.canvas && c.visible && c.opacity > 0.0)?;
+        if app.session.folder_hidden(crate::browser::CANVASES) {
+            return None;
+        }
+        canvas_point(app, canvas, &crate::viewport::projection(app, rect), point, true)
+    })()
+    .is_some();
+    if !owns_image {
+        if let Some(panel) = app.tree.canvas_panel.as_mut() {
+            reset_wheel(panel);
+        }
+        return;
+    }
+    if !pending {
+        return;
+    }
+    let notches = crate::navigation::modifier_wheel(ui.ctx(), rect.height(), matches);
+    // egui keeps a smoothed tail after this frame's raw events are consumed.
+    // The shared camera path already supports ignoring that tail until idle.
+    app.viewport.wheel_zoom_raw_until_idle = true;
+    let Some(panel) = app.tree.canvas_panel.as_mut() else { return };
+    if tracing(panel) || !panel.trace_state.picks.is_empty() {
+        reset_wheel(panel);
+        return;
+    }
+    accelerated_tolerance(panel, notches, now);
+    if !held {
+        reset_wheel(panel);
+    }
+    ui.ctx().request_repaint();
+}
+
+fn step_tolerance(panel: &mut crate::browser::CanvasPanel, notches: f64) {
+    if !notches.is_finite() {
+        return;
+    }
+    let Some(index) = panel.trace_state.active else { return };
+    let Some(tolerance) = panel.trace_state.tolerances.get_mut(index) else { return };
+    panel.trace_state.wheel_remainder += notches.clamp(-10000.0, 10000.0);
+    let rounded = panel.trace_state.wheel_remainder.round();
+    if (panel.trace_state.wheel_remainder - rounded).abs() < 1e-9 {
+        panel.trace_state.wheel_remainder = rounded;
+    }
+    let steps = panel.trace_state.wheel_remainder.trunc();
+    panel.trace_state.wheel_remainder -= steps;
+    if steps != 0.0 {
+        let base = finite_tolerance(panel.tolerance);
+        *tolerance = (base + steps / 100.0).clamp(0.0, 100.0);
+        panel.tolerance = *tolerance;
+        store_shared_tolerance(panel);
+    }
+}
+
 /// A viewport click while Calibrate is open: set Point A or B on the image (#9108).
 pub(crate) fn click(app: &mut SolveApp, proj: &Proj, screen: Pos2, add: bool, allow_toggle: bool) -> bool {
     let Some(mut panel) = app.tree.canvas_panel.clone() else {
@@ -1361,10 +1505,13 @@ fn on_image([bl, br, _, tl]: [Vec2; 4], p: Vec2) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use cad_geom::det::DetMath;
     use serde_json::json;
     use solidcraft_engine::geom::prelude::*;
 
-    fn canvas(h: &mut crate::scenario::Harness) -> u64 {
+    use super::ObjectId;
+
+    fn canvas(h: &mut crate::scenario::Harness) -> ObjectId {
         let mut image = image::RgbaImage::from_pixel(400, 200, image::Rgba([255, 255, 255, 255]));
         for (cx, cy, color) in [(100, 100, [200, 0, 0, 255]), (300, 100, [0, 0, 200, 255]), (200, 50, [0, 200, 0, 255])] {
             for y in cy - 10..=cy + 10 {
@@ -1376,13 +1523,13 @@ mod tests {
         let mut png = std::io::Cursor::new(Vec::new());
         image.write_to(&mut png, image::ImageFormat::Png).unwrap();
         let data = crate::scenario::image_file(png.get_ref());
-        h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap()
+        ObjectId::from_json(&h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"]).unwrap()
     }
 
     #[test]
     fn trace_preview_updates_keep_the_following_controls_in_place() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         panel.points = vec![[1.0, 1.0]];
         panel.trace_state.tolerances = vec![20.0];
         super::activate(&mut panel, 0);
@@ -1390,11 +1537,13 @@ mod tests {
         for running in [false, true, false, true, false] {
             let (_sender, receiver) = std::sync::mpsc::channel();
             panel.trace_state.preview.lock().unwrap().running = running.then_some((1, 1, receiver));
-            let _ = h.ctx.run_ui(Default::default(), |ui| {
-                ui.set_width(320.0);
-                super::trace_rows(ui, &mut panel, 700.0);
-                positions.push(ui.next_widget_position());
-            });
+            h.ctx
+                .run_ui(Default::default(), |ui| {
+                    ui.set_width(320.0);
+                    super::trace_rows(ui, &mut panel, 700.0);
+                    positions.push(ui.next_widget_position());
+                })
+                .drop_without_applying_deltas();
         }
         assert!(positions.windows(2).all(|pair| pair[0] == pair[1]), "preview status moved the controls: {positions:?}");
     }
@@ -1402,19 +1551,21 @@ mod tests {
     #[test]
     fn trace_list_grows_then_scrolls_without_widening_or_staggering_actions() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         let mut heights = Vec::new();
         for count in [3, 4, 5, 20] {
             panel.points = vec![[1.0, 1.0]; count];
             panel.trace_state.tolerances = vec![20.0; count];
             super::activate(&mut panel, count - 1);
             let mut size = None;
-            let _ = h.ctx.run_ui(Default::default(), |ui| {
-                ui.set_width(320.0);
-                let list = super::trace_rows(ui, &mut panel, 700.0);
-                // ScrollAreaOutput reports the pre-shrink viewport; measure the actual occupied UI as well.
-                size = Some((ui.min_rect().width(), ui.min_rect().height(), list.inner_rect.height(), list.content_size.y));
-            });
+            h.ctx
+                .run_ui(Default::default(), |ui| {
+                    ui.set_width(320.0);
+                    let list = super::trace_rows(ui, &mut panel, 700.0);
+                    // ScrollAreaOutput reports the pre-shrink viewport; measure the actual occupied UI as well.
+                    size = Some((ui.min_rect().width(), ui.min_rect().height(), list.inner_rect.height(), list.content_size.y));
+                })
+                .drop_without_applying_deltas();
             let (width, height, viewport_height, content) = size.unwrap();
             assert!(width <= 320.5, "{count} regions widened the panel to {width}");
             let first = crate::scenario::rect_of("trace:remove:0").unwrap();
@@ -1469,18 +1620,20 @@ mod tests {
         let mut h = crate::scenario::Harness::new();
         h.app.preferences.language = "fr".into();
         let _language = h.app.prepare_text(&h.ctx);
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 0);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::NIL);
         panel.points = vec![[0.0, 0.0]; 5];
         panel.trace_state.tolerances = vec![20.0; 5];
         let mut baseline: Option<egui::Rect> = None;
         for elapsed in [None, Some(3.0), Some(250.0), Some(9999.0)] {
             panel.trace_state.preview.lock().unwrap().compute_ms = elapsed;
             let mut measured = None;
-            let _ = h.ctx.run_ui(Default::default(), |ui| {
-                ui.set_width(320.0);
-                super::trace_rows(ui, &mut panel, 700.0);
-                measured = Some(ui.min_rect());
-            });
+            h.ctx
+                .run_ui(Default::default(), |ui| {
+                    ui.set_width(320.0);
+                    super::trace_rows(ui, &mut panel, 700.0);
+                    measured = Some(ui.min_rect());
+                })
+                .drop_without_applying_deltas();
             let rect = measured.unwrap();
             assert!(rect.width() <= 320.5);
             if let Some(previous) = baseline {
@@ -1494,7 +1647,7 @@ mod tests {
     fn resolution_changes_invalidate_preview_keys_and_prepared_images() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let image = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let image = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let regions = vec![([-20.0, 0.0], 20.0)];
         assert_ne!(super::preview_key(&c, None, &regions, 512), super::preview_key(&c, None, &regions, 1024));
         let result = super::compute_trace(c, None, regions, Some(image.clone()), vec![], vec![], 1024);
@@ -1585,7 +1738,7 @@ mod tests {
     fn preview_reuses_other_masks_and_active_region_wins_overlaps_in_both_render_paths() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let p = placement.point(super::Vec2::new(20.0, 20.0));
         let q = placement.point(super::Vec2::new(60.0, 20.0));
@@ -1628,9 +1781,10 @@ mod tests {
         assert_eq!(images[1].rgba, overlay.rgba);
         let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0));
         let proj = crate::viewport::projection(&h.app, rect);
-        let output = h.ctx.run_ui(Default::default(), |ui| {
+        let mut output = h.ctx.run_ui(Default::default(), |ui| {
             crate::ref_images::show(&h.app, ui, ui.painter(), &proj);
         });
+        output.textures_delta.clear();
         assert!(output.shapes.iter().filter(|s| matches!(s.shape, egui::Shape::Mesh(_))).count() >= 2);
         // A changed selection cannot be painted with the old masks, even before the next poll.
         h.app.tree.canvas_panel.as_mut().unwrap().points.remove(0);
@@ -1643,7 +1797,7 @@ mod tests {
         h.app.run("component.create", json!({"name": "Picture"})).unwrap();
         let c = colored_canvas(&mut h);
         let panel_resolution = super::PreparedTrace::DEFAULT_RESOLUTION;
-        let prepared = super::PreparedTrace::new(c.bytes()).unwrap();
+        let prepared = super::PreparedTrace::new(c.bytes(), c.orientation).unwrap();
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let p = placement.point(super::Vec2::new(20.0, 20.0));
         let regions = vec![([p.x, p.y], 20.0)];
@@ -1668,7 +1822,7 @@ mod tests {
         let images = crate::ref_images::gpu_images(&h.app);
         assert_eq!(images.len(), 4, "each occurrence needs its picture followed by its overlay");
         for pair in images.as_chunks::<2>().0 {
-            assert_eq!(pair[0].id, c.id);
+            assert_eq!(pair[0].id, crate::ref_images::gpu_key(c.id));
             assert_eq!(pair[1].id, u64::MAX);
             assert_eq!(pair[0].corners, pair[1].corners);
         }
@@ -1684,7 +1838,7 @@ mod tests {
     fn completed_old_tolerance_is_not_mistaken_for_the_current_request() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let prepared = super::PreparedTrace::new(c.bytes()).unwrap();
+        let prepared = super::PreparedTrace::new(c.bytes(), c.orientation).unwrap();
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let p = placement.point(super::Vec2::new(20.0, 20.0));
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
@@ -1776,7 +1930,7 @@ mod tests {
     #[test]
     fn trace_region_shared_tolerance_survives_row_selection_and_removal() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(7));
         panel.points = vec![[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]];
         panel.picked_both = true;
         super::sync_trace_regions(&mut panel);
@@ -1805,12 +1959,12 @@ mod tests {
     #[test]
     fn trace_region_command_carries_the_shared_tolerance_for_every_region() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(7));
         panel.points = vec![[1.0, 2.0], [3.0, 4.0]];
         panel.trace_state.tolerances = vec![8.0, 25.0];
         panel.trace_state.active = Some(1);
         panel.tolerance = 40.0;
-        let params = super::trace_params(&mut panel, 7);
+        let params = super::trace_params(&mut panel, ObjectId::numbered(7));
         assert_eq!(
             params,
             json!({"canvas":7,"resolution":super::PreparedTrace::DEFAULT_RESOLUTION,"regions":[
@@ -1827,7 +1981,7 @@ mod tests {
     #[test]
     fn trace_region_shared_tolerance_clamps_and_ignores_invalid_rows() {
         let h = crate::scenario::Harness::new();
-        let mut panel = crate::browser::CanvasPanel::trace(&h.app, 7);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(7));
         panel.points = vec![[1.0, 2.0], [3.0, 4.0]];
         super::sync_trace_regions(&mut panel);
         panel.tolerance = f64::NAN;
@@ -2005,7 +2159,7 @@ mod tests {
         assert_eq!(super::hint(h.app.tree.canvas_panel.as_ref().unwrap()), "browser.straighten_choose");
         assert_eq!(status(&h), crate::i18n::tr_diagnostic(solidcraft_ui_text::tr_by_id("browser.straighten_choose")));
         let picked = h.app.tree.canvas_panel.clone().unwrap();
-        let rise = (picked.b[1] - picked.a[1]).atan2(picked.b[0] - picked.a[0]).to_degrees();
+        let rise = (picked.b[1] - picked.a[1]).det_atan2(picked.b[0] - picked.a[0]).to_degrees();
         assert!((rise - 18.43).abs() < 1.0, "{picked:?}");
         // Vertical: the image turns by 90 - rise about Point A, in one undo step.
         let undo = h.app.session.undo.len();
@@ -2099,7 +2253,7 @@ mod tests {
     #[test]
     fn canvas_trace_preserves_the_512_px_default() {
         let h = crate::scenario::Harness::new();
-        let panel = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         assert_eq!(panel.trace_state.resolution, super::PreparedTrace::DEFAULT_RESOLUTION);
         assert_eq!(super::PreparedTrace::DEFAULT_RESOLUTION, 512);
     }
@@ -2107,7 +2261,7 @@ mod tests {
     #[test]
     fn removing_regions_keeps_other_tolerances_and_reselects_the_nearest_row() {
         let h = crate::scenario::Harness::new();
-        let mut p = crate::browser::CanvasPanel::trace(&h.app, 1);
+        let mut p = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
         p.points = vec![[1.0, 1.0], [2.0, 2.0], [3.0, 3.0]];
         p.tolerance = 35.0;
         p.trace_state.tolerances = vec![35.0; 3];
@@ -2127,7 +2281,7 @@ mod tests {
     fn repeated_picks_in_one_region_keep_its_first_tolerance_and_other_regions() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let pixels = [(15.0, 15.0), (60.0, 20.0), (20.0, 20.0), (25.0, 15.0), (30.0, 25.0), (15.0, 25.0)];
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
@@ -2177,7 +2331,7 @@ mod tests {
     }
 
     fn trace_point(c: &solidcraft_engine::doc::canvas::Canvas, x: f64, y: f64) -> [f64; 2] {
-        let image = super::PreparedTrace::new(c.bytes()).unwrap();
+        let image = super::PreparedTrace::new(c.bytes(), c.orientation).unwrap();
         let point = super::TracePlacement::new(c, None, image.dimensions()).point(super::Vec2::new(x, y));
         [point.x, point.y]
     }
@@ -2389,7 +2543,7 @@ mod tests {
     fn repeated_picks_in_a_shaded_jpeg_region_are_not_separate_colours() {
         let mut h = crate::scenario::Harness::new();
         let c = shaded_canvas(&mut h);
-        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let points: Vec<_> = [15.0, 20.0, 25.0, 30.0, 60.0]
             .into_iter()
@@ -2420,11 +2574,11 @@ mod tests {
         h.app.tree.canvas_panel = Some(crate::browser::CanvasPanel::trace(&h.app, c.id));
         h.frames(4);
         let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-        let prepared = super::PreparedTrace::new(c.bytes()).unwrap();
+        let prepared = super::PreparedTrace::new(c.bytes(), c.orientation).unwrap();
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let screen = |x| {
             let point = placement.point(super::Vec2::new(x, 20.0));
-            proj.to_screen(solidcore_record::Vec3::new(point.x, point.y, 0.0)).unwrap()
+            proj.to_screen(cad_values::Vec3::new(point.x, point.y, 0.0)).unwrap()
         };
         let first = screen(11.0);
         let second = screen(14.0);
@@ -2439,7 +2593,7 @@ mod tests {
     fn broad_tolerance_does_not_prevent_adding_another_source_colour() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let points: Vec<_> = [(20.0, 20.0), (60.0, 20.0)]
             .into_iter()
@@ -2465,7 +2619,7 @@ mod tests {
     fn changing_confirmed_tolerances_does_not_merge_existing_regions() {
         let mut h = crate::scenario::Harness::new();
         let c = colored_canvas(&mut h);
-        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes()).unwrap());
+        let prepared = std::sync::Arc::new(super::PreparedTrace::new(c.bytes(), c.orientation).unwrap());
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let points: Vec<_> = [(20.0, 20.0), (60.0, 20.0)]
             .into_iter()
@@ -2486,7 +2640,7 @@ mod tests {
         h.app.preferences.language = "en".into();
         h.app.home.open = false;
         let c = colored_canvas(&mut h);
-        let prepared = super::PreparedTrace::new(c.bytes()).unwrap();
+        let prepared = super::PreparedTrace::new(c.bytes(), c.orientation).unwrap();
         let placement = super::TracePlacement::new(&c, None, prepared.dimensions());
         let mut panel = crate::browser::CanvasPanel::trace(&h.app, c.id);
         panel.trace_state.resolution = super::PreparedTrace::DEFAULT_RESOLUTION;
@@ -2536,5 +2690,132 @@ mod tests {
         h.app.run("edit.undo", json!({})).unwrap();
         assert!(h.app.session.doc.features.is_empty());
         assert_eq!(h.app.session.doc.canvases.len(), 1);
+    }
+    #[test]
+    fn canvas_trace_alt_wheel_changes_tolerance_without_zooming() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.smooth_wheel_zoom = true;
+        h.app.home.open = false;
+        h.app.preferences.language = "en".into();
+        let id = canvas(&mut h);
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, id);
+        panel.points = vec![[-20.0, 0.0], [20.0, 0.0]];
+        panel.tolerance = 3.9;
+        panel.trace_state.tolerances = vec![3.9; 2];
+        super::activate(&mut panel, 0);
+        h.app.tree.canvas_panel = Some(panel);
+        h.app.cam.yaw = 0.0;
+        h.app.cam.pitch = std::f64::consts::FRAC_PI_2 - 1e-6;
+        h.app.cam.distance = 150.0;
+        h.frames(6);
+        let rect = h.app.viewport.rect.unwrap();
+        let proj = crate::viewport::projection(&h.app, rect);
+        let point = proj.to_screen(solidcraft_kernel::api::Vec3::new(-20.0, 0.0, 0.0)).unwrap();
+        h.frame_with(vec![egui::Event::PointerMoved(point)]);
+        let distance = h.app.cam.distance;
+        let wheel = |modifiers| egui::Event::MouseWheel {
+            source: egui::MouseWheelSource::Unknown,
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, 1.0),
+            modifiers,
+            phase: egui::TouchPhase::Move,
+        };
+        assert!(!h.app.preferences.trace_tolerance_wheel);
+        let mut restored = crate::scenario::Harness::new();
+        restored.app.load_prefs(&h.app.prefs());
+        assert!(!restored.app.preferences.trace_tolerance_wheel);
+
+        h.frame_with_modifiers(vec![wheel(egui::Modifiers::ALT)], egui::Modifiers::ALT);
+        assert_ne!(h.app.cam.distance, distance, "Alt-wheel still zooms by default");
+        assert_eq!(h.app.tree.canvas_panel.as_ref().unwrap().trace_state.tolerances, vec![3.9; 2]);
+        h.frames(30);
+
+        h.app.preferences.trace_tolerance_wheel = true;
+        restored.app.load_prefs(&h.app.prefs());
+        assert!(restored.app.preferences.trace_tolerance_wheel);
+        h.app.preferences.trace_tolerance_wheel = restored.app.preferences.trace_tolerance_wheel;
+        let proj = crate::viewport::projection(&h.app, rect);
+        let point = proj.to_screen(solidcraft_kernel::api::Vec3::new(-20.0, 0.0, 0.0)).unwrap();
+        h.frame_with(vec![egui::Event::PointerMoved(point)]);
+        let distance = h.app.cam.distance;
+        h.frame_with_modifiers(vec![wheel(egui::Modifiers::ALT)], egui::Modifiers::ALT);
+        assert_eq!(h.app.cam.distance, distance, "tolerance wheel must not also zoom");
+        let values = &h.app.tree.canvas_panel.as_ref().unwrap().trace_state.tolerances;
+        assert!((values[0] - 3.91).abs() < 1e-12);
+        assert_eq!(values[1], values[0]);
+        h.frames(30);
+        assert_eq!(h.app.cam.distance, distance, "consumed tolerance wheel must not leave a smooth zoom tail");
+        h.frame_with_modifiers(vec![wheel(egui::Modifiers::NONE)], egui::Modifiers::NONE);
+        assert_ne!(h.app.cam.distance, distance, "ordinary wheel still zooms");
+        let values = &h.app.tree.canvas_panel.as_ref().unwrap().trace_state.tolerances;
+        assert!((values[0] - 3.91).abs() < 1e-12);
+        assert_eq!(values[1], values[0]);
+    }
+
+    #[test]
+    fn canvas_trace_wheel_accelerates_then_immediately_returns_to_fine_steps() {
+        let h = crate::scenario::Harness::new();
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
+        panel.points = vec![[0.0, 0.0], [1.0, 1.0]];
+        panel.tolerance = 3.9;
+        panel.trace_state.tolerances = vec![3.9; 2];
+        super::activate(&mut panel, 0);
+        super::accelerated_tolerance(&mut panel, 1.0, 1.0);
+        assert!((panel.tolerance - 3.91).abs() < 1e-12);
+        super::accelerated_tolerance(&mut panel, 1.0, 1.05);
+        assert!((panel.tolerance - 4.4).abs() < 1e-12);
+        super::accelerated_tolerance(&mut panel, 1.0, 1.55);
+        assert!((panel.tolerance - 4.41).abs() < 1e-12, "slowing down must immediately restore fine adjustment");
+        super::accelerated_tolerance(&mut panel, -1.0, 1.56);
+        assert!((panel.tolerance - 4.4).abs() < 1e-12, "reversing direction starts fine");
+        assert_eq!(panel.trace_state.tolerances[1], panel.tolerance);
+        super::activate(&mut panel, 1);
+        assert!(panel.trace_state.wheel_last.is_none());
+        super::accelerated_tolerance(&mut panel, 1.0, 1.57);
+        assert!((panel.tolerance - 4.41).abs() < 1e-12, "speed must not follow another region");
+        super::reset_wheel(&mut panel);
+        super::accelerated_tolerance(&mut panel, 1.0, 1.58);
+        assert!((panel.tolerance - 4.42).abs() < 1e-12, "leaving/re-entering restarts fine");
+    }
+
+    #[test]
+    fn canvas_trace_wheel_gain_is_bounded_and_time_based() {
+        assert_eq!(super::wheel_gain(None, 1.0, 1.0), 1.0);
+        assert!((super::wheel_gain(Some((1.0, 1.0)), 1.0, 1.05) - 49.0).abs() < 1e-9);
+        assert!((super::wheel_gain(Some((1.0, 1.0)), 0.5, 1.025) - 49.0).abs() < 1e-9);
+        assert_eq!(super::wheel_gain(Some((1.0, 1.0)), 1.0, 1.00001), 500.0);
+        for now in [0.0, 1.0, 1.5, f64::NAN, f64::INFINITY] {
+            assert_eq!(super::wheel_gain(Some((1.0, 1.0)), 1.0, now), 1.0);
+        }
+        assert_eq!(super::wheel_gain(Some((1.0, 1.0)), -1.0, 1.05), 1.0);
+    }
+
+    #[test]
+    fn canvas_trace_wheel_steps_hundredths_for_all_selected_regions() {
+        let h = crate::scenario::Harness::new();
+        let mut panel = crate::browser::CanvasPanel::trace(&h.app, ObjectId::numbered(1));
+        panel.points = vec![[0.0, 0.0], [1.0, 1.0]];
+        panel.tolerance = 3.9;
+        panel.trace_state.tolerances = vec![3.9; 2];
+        super::activate(&mut panel, 0);
+        super::step_tolerance(&mut panel, 1.0);
+        assert!((panel.tolerance - 3.91).abs() < 1e-12);
+        assert!((panel.trace_state.tolerances[0] - 3.91).abs() < 1e-12);
+        assert_eq!(panel.trace_state.tolerances[1], panel.tolerance);
+        super::step_tolerance(&mut panel, -1.0);
+        assert!((panel.tolerance - 3.9).abs() < 1e-12);
+        super::step_tolerance(&mut panel, 0.5);
+        assert!((panel.tolerance - 3.9).abs() < 1e-12);
+        super::activate(&mut panel, 1);
+        super::step_tolerance(&mut panel, 0.5);
+        assert!((panel.tolerance - 3.9).abs() < 1e-12, "activation resets fractional movement");
+        super::step_tolerance(&mut panel, 0.5);
+        assert!((panel.tolerance - 3.91).abs() < 1e-12);
+        super::step_tolerance(&mut panel, f64::NAN);
+        assert!((panel.tolerance - 3.91).abs() < 1e-12);
+        super::step_tolerance(&mut panel, 10000.0);
+        assert_eq!(panel.tolerance, 100.0);
+        super::step_tolerance(&mut panel, -10000.0);
+        assert_eq!(panel.tolerance, 0.0);
     }
 }

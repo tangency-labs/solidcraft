@@ -1,0 +1,1 @@
+offset: a shell whose wall's inset lands exactly on an open face's plane takes the protrusion between them as solid, where it was refused as not manifold (#34025)

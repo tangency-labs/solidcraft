@@ -1163,4 +1163,21 @@ mod tests {
             assert!(pb_far_z.contains_point(p, 1e-7));
         }
     }
+
+    /// solidcraft#33608: `PointSet3d` classifies a 5x5 grid with a single outlier on the
+    /// negative-normal side as Scattered with exact deviation `25/26`.
+    #[test]
+    fn issue_33608_point_set_sees_negative_side_outlier() {
+        let mut pts = Vec::with_capacity(26);
+        for i in 0..5 {
+            for j in 0..5 {
+                pts.push(Point3::new(f64::from(i), f64::from(j), 0.0));
+            }
+        }
+        pts.push(Point3::new(2.0, 2.0, -1.0));
+        let mut set = PointSet3d::new(pts, 0.5, None);
+        let _ = set.normal().unwrap();
+        assert_eq!(set.point_set_type, PointSetType::Scattered);
+        assert!((set.max_dev - 25.0 / 26.0).abs() < 1e-12);
+    }
 }

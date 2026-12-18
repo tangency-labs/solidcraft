@@ -10,13 +10,16 @@
 //! rotation alone. 3D models are authored for the front and get a half turn about X on a back
 //! footprint, which also puts them below the board.
 
+use cad_geom::annotation;
+use cad_geom::det;
+use cad_geom::det::DetMath;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_doc::Mat;
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use crate::{IoError, Result};
 
@@ -66,6 +69,9 @@ const CURVE_TOLERANCE: f64 = 0.02;
 const MAX_CURVE_SEGMENTS: usize = 4_096;
 /// Copper foil thickness (1 oz) in millimetres.
 const COPPER_THICKNESS: f64 = 0.035;
+/// The copper plated on the wall of a via's hole (mm), for its barrel. KiCad's board file states
+/// no plating thickness (its stackup has none), so this is the usual 25 µm of a finished board.
+const PLATING_THICKNESS: f64 = 0.025;
 /// How far (mm) the flat copper overlay floats above (or below) the board's own surface: far
 /// enough not to fight the substrate for the pixel, with no volume of its own.
 const OVERLAY_THICKNESS: f64 = 0.001;
@@ -298,6 +304,7 @@ pub struct KicadText {
     pub width: f64,
     /// Stroke width in millimetres (the outlines are filled, so it only records the file's value).
     pub thickness: f64,
+    /// Bold, as the file says. The built-in font has no bold face, so bold text is drawn in its regular one.
     pub bold: bool,
     pub italic: bool,
     /// The text reads from the other side of the board.
@@ -306,6 +313,12 @@ pub struct KicadText {
     pub right: bool,
     pub top: bool,
     pub bottom: bool,
+    /// A text box's width in millimetres: its text is wrapped between words to fit it when it is
+    /// drawn (after its variables are expanded), and each line is set by the justification.
+    pub wrap: Option<f64>,
+    /// A footprint's dimension text, which is kept with the board's (it is in board coordinates):
+    /// the index of its footprint in the board's, whose variables (`${REFERENCE}`) it reads.
+    pub footprint: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -477,12 +490,41 @@ pub fn kicad_file_thickness(path: &str) -> Option<f64> {
     kicad_board_thickness(&bytes)
 }
 
+/// The most files [`kicad_board_path`] reads from a project's folder to learn how its board's name
+/// is written; a larger folder falls back to opening the board under each name.
+const MAX_LISTED_FILES: usize = 10_000;
+
 /// Resolve a selected KiCad project to its same-stem board, or keep a directly selected board.
+///
+/// The board keeps the case the project's own extension has (`DEMO.KICAD_PRO` stands for
+/// `DEMO.KICAD_PCB`): a case-sensitive filesystem has no other one.
 pub fn kicad_board_path(path: &Path) -> Result<PathBuf> {
-    match path.extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
-        Some("kicad_pro") => Ok(path.with_extension("kicad_pcb")),
+    let extension = path.extension().and_then(|e| e.to_str());
+    match extension.map(str::to_ascii_lowercase).as_deref() {
+        Some("kicad_pro") => {
+            // The underscore is not a letter, so the case is read from the extension as written.
+            let upper = extension == Some("KICAD_PRO");
+            let names = if upper { ["KICAD_PCB", "kicad_pcb"] } else { ["kicad_pcb", "KICAD_PCB"] };
+            let candidates: Vec<PathBuf> = names.iter().map(|board| path.with_extension(board)).collect();
+            // The board beside the project in its own case, else the one in the other case: a
+            // case-sensitive filesystem has one of them. With neither there, the first stands, so
+            // the failure names the board the project is expected to have.
+            // A case-insensitive filesystem (Windows, macOS) finds a board under either name, so
+            // a name the folder lists as written comes first: the board is then named as it is
+            // on disk. A listing holds regular files only, so a board that is a link (or a
+            // folder that cannot be listed) is found as before, by opening each name.
+            let listed = path.parent().and_then(|dir| {
+                let dir = dir.to_string_lossy();
+                crate::vfs::files_in(if dir.is_empty() { "." } else { &dir }, MAX_LISTED_FILES).ok()
+            });
+            let as_listed = listed
+                .as_ref()
+                .and_then(|files| candidates.iter().find(|board| files.iter().any(|file| Path::new(file).file_name() == board.file_name())));
+            let found = as_listed.or_else(|| candidates.iter().find(|board| crate::vfs::is_file(&board.to_string_lossy())));
+            Ok(found.unwrap_or(&candidates[0]).clone())
+        }
         Some("kicad_pcb") => Ok(path.to_path_buf()),
-        _ => Err(IoError::Format(path.extension().and_then(|e| e.to_str()).unwrap_or("unknown").to_string())),
+        _ => Err(IoError::Format(extension.unwrap_or("unknown").to_string())),
     }
 }
 
@@ -547,8 +589,8 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
                 if board.footprints.len() >= MAX_FOOTPRINTS {
                     return Err(IoError::Invalid(format!("KiCad PCB has more than {MAX_FOOTPRINTS} footprints")));
                 }
-                match parse_footprint(item, &mut model_count, &mut pad_count, &mut text_count, &mut board.warnings, &mut unmodelled) {
-                    Ok(footprint) => {
+                match parse_footprint(item, &mut model_count, &mut pad_count, &mut text_count, &mut board.warnings, &mut unmodelled.dimension_lines) {
+                    Ok((footprint, dimensions)) => {
                         // Footprint graphics on Edge.Cuts are board edges, in board coordinates.
                         let transform = footprint_world(&footprint);
                         for stroke in &footprint.graphics {
@@ -556,7 +598,22 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
                                 push_stroke_segments(stroke, &transform, &mut segments)?;
                             }
                         }
+                        let owner = board.footprints.len();
                         board.footprints.push(footprint);
+                        for (text, lines) in dimensions {
+                            if board.graphics.len().saturating_add(lines.len()) > MAX_GRAPHICS {
+                                board.warnings.push("additional board graphics were skipped".into());
+                            } else {
+                                board.graphics.extend(lines);
+                            }
+                            if let Some(text) = text {
+                                if board.texts.len() >= MAX_TEXTS {
+                                    board.warnings.push("additional board text was skipped".into());
+                                } else {
+                                    board.texts.push(KicadText { footprint: Some(owner), ..text });
+                                }
+                            }
+                        }
                     }
                     Err(reason) => board.warnings.push(format!("skipped a footprint: {reason}")),
                 }
@@ -586,9 +643,56 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
                     }
                 }
             }
-            Some("gr_text_box") => unmodelled.text_boxes = unmodelled.text_boxes.saturating_add(1),
-            Some("dimension") => unmodelled.dimensions = unmodelled.dimensions.saturating_add(1),
-            Some("table") => unmodelled.tables = unmodelled.tables.saturating_add(1),
+            Some("gr_text_box") => match parse_text_box(item, 0.0) {
+                Some((text, border)) => {
+                    if let Some(border) = border {
+                        if board.graphics.len() >= MAX_GRAPHICS {
+                            board.warnings.push("additional board graphics were skipped".into());
+                        } else {
+                            board.graphics.push(border);
+                        }
+                    }
+                    if let Some(text) = text {
+                        if board.texts.len() >= MAX_TEXTS {
+                            board.warnings.push("additional board text was skipped".into());
+                        } else {
+                            board.texts.push(text);
+                        }
+                    }
+                }
+                None => board.warnings.push("skipped an invalid gr_text_box".into()),
+            },
+            Some("dimension") => {
+                let (text, lines, missing) = parse_dimension(item);
+                if missing {
+                    unmodelled.dimension_lines = unmodelled.dimension_lines.saturating_add(1);
+                }
+                if board.graphics.len().saturating_add(lines.len()) > MAX_GRAPHICS {
+                    board.warnings.push("additional board graphics were skipped".into());
+                } else {
+                    board.graphics.extend(lines);
+                }
+                if let Some(text) = text {
+                    if board.texts.len() >= MAX_TEXTS {
+                        board.warnings.push("additional board text was skipped".into());
+                    } else {
+                        board.texts.push(text);
+                    }
+                }
+            }
+            Some("table") => {
+                let (texts, lines) = parse_table(item, 0.0);
+                if board.graphics.len().saturating_add(lines.len()) > MAX_GRAPHICS {
+                    board.warnings.push("additional board graphics were skipped".into());
+                } else {
+                    board.graphics.extend(lines);
+                }
+                if board.texts.len().saturating_add(texts.len()) > MAX_TEXTS {
+                    board.warnings.push("additional board text was skipped".into());
+                } else {
+                    board.texts.extend(texts);
+                }
+            }
             Some("segment") => {
                 if let Some(track) = parse_track(item, &mut board.warnings) {
                     if board.tracks.len() >= MAX_TRACKS {
@@ -742,6 +846,7 @@ fn expand_text_variables(board: &mut KicadBoard, root: &Expr<'_>) {
             .iter()
             .filter_map(|text| {
                 let budget = Budget::new();
+                let footprint = footprint.or_else(|| text.footprint.and_then(|i| board.footprints.get(i)));
                 let resolve = |name: &str, depth: usize| vars.resolve(name, &text.layer, footprint, depth, &budget);
                 let expanded = expand_variables(&text.text, 0, &budget, &resolve);
                 if budget.spent() {
@@ -1184,7 +1289,7 @@ fn poly_points(expr: &Expr<'_>) -> Option<Vec<[f64; 2]>> {
 }
 
 fn distance2(a: [f64; 2], b: [f64; 2]) -> f64 {
-    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)).sqrt()
+    ((a[0] - b[0]).det_powi(2) + (a[1] - b[1]).det_powi(2)).sqrt()
 }
 
 fn circle_points(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
@@ -1195,7 +1300,7 @@ fn circle_points(center: [f64; 2], radius: f64) -> Vec<[f64; 2]> {
     (0..n)
         .map(|i| {
             let a = std::f64::consts::TAU * i as f64 / n as f64;
-            [center[0] + radius * a.cos(), center[1] + radius * a.sin()]
+            [center[0] + radius * a.det_cos(), center[1] + radius * a.det_sin()]
         })
         .collect()
 }
@@ -1223,7 +1328,7 @@ fn arc_points(start: [f64; 2], mid: [f64; 2], end: [f64; 2]) -> Vec<[f64; 2]> {
             (0..=n)
                 .map(|i| {
                     let t = start + sweep * i as f64 / n as f64;
-                    [center.x + radius * t.cos(), center.y + radius * t.sin()]
+                    [center.x + radius * t.det_cos(), center.y + radius * t.det_sin()]
                 })
                 .collect()
         }
@@ -1315,7 +1420,7 @@ const CONTOUR_DETAIL: f64 = 0.02;
 
 /// A filled contour without its degenerate details, or `None` when what is left is no polygon.
 fn clean_contour(points: &[[f64; 2]]) -> Option<Vec<[f64; 2]>> {
-    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) <= CONTOUR_DETAIL;
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).det_hypot(a[1] - b[1]) <= CONTOUR_DETAIL;
     let mut pts: Vec<[f64; 2]> = Vec::with_capacity(points.len());
     for &p in points {
         if !(p[0].is_finite() && p[1].is_finite()) {
@@ -1360,7 +1465,7 @@ fn clean_contour(points: &[[f64; 2]]) -> Option<Vec<[f64; 2]>> {
             let (bx, by) = (next[0] - cur[0], next[1] - cur[1]);
             let cross = ax * by - ay * bx;
             let dot = ax * bx + ay * by;
-            let scale = (ax.hypot(ay) * bx.hypot(by)).max(1.0);
+            let scale = (ax.det_hypot(ay) * bx.det_hypot(by)).max(1.0);
             if cross.abs() <= 1e-9 * scale && dot > 0.0 {
                 continue;
             }
@@ -1620,7 +1725,7 @@ fn join_outline_segments(curves: Vec<Seg2>, warnings: &mut Vec<String>) -> Vec<L
             // A millionth of the joining-distance square rejects zero-area debris
             // without discarding ordinary small features.
             let area = outline.signed_area().abs();
-            if supported && area.is_finite() && area > OUTLINE_JOIN_DISTANCE.powi(2) * 1e-6 {
+            if supported && area.is_finite() && area > OUTLINE_JOIN_DISTANCE.det_powi(2) * 1e-6 {
                 contours.push(outline);
             } else {
                 warnings.push("skipped a degenerate Edge.Cuts contour".into());
@@ -1695,10 +1800,10 @@ fn weld_micro_edges(mut segs: Vec<Seg2>) -> Option<Vec<Seg2>> {
             };
             // Each arc keeps its circle and its far end; the end that met the sliver moves to
             // the meeting point, a fraction of the sliver's length around its own circle.
-            let towards = f64::atan2(meet.y - c1.y, meet.x - c1.x);
+            let towards = det::atan2(meet.y - c1.y, meet.x - c1.x);
             let turn = shortest_angle(towards - (s1 + w1));
             segs[previous] = Seg2::Arc { center: c1, radius: r1, start: s1, sweep: w1 + turn };
-            let towards = f64::atan2(meet.y - c2.y, meet.x - c2.x);
+            let towards = det::atan2(meet.y - c2.y, meet.x - c2.x);
             let turn = shortest_angle(towards - s2);
             segs[following] = Seg2::Arc { center: c2, radius: r2, start: s2 + turn, sweep: w2 - turn };
         } else {
@@ -2480,6 +2585,7 @@ fn mesh_data(name: String, positions: Vec<Vec3>, triangles: Vec<[u32; 3]>, color
         positions: positions.into_iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
         triangles: triangles.into_iter().flatten().collect(),
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
         color,
     }
 }
@@ -2540,6 +2646,7 @@ fn model_body_meshes(name: &str, body: &solidcraft_kernel::Body, color: Option<[
             positions: positions.into_iter().flat_map(|p| [p.x, p.y, p.z]).collect(),
             triangles: triangles.into(),
             corner_normals: Default::default(),
+            fan_diagonals: Default::default(),
             color: *color,
         });
     }
@@ -2581,7 +2688,7 @@ fn clean_loop(points: &[[f64; 2]]) -> Option<Loop2> {
         if !(p[0].is_finite() && p[1].is_finite()) || p[0].abs() > MAX_NUMBER || p[1].abs() > MAX_NUMBER {
             return None;
         }
-        if pts.last().is_none_or(|q: &Vec2| (q.x - p[0]).hypot(q.y - p[1]) > 1e-9) {
+        if pts.last().is_none_or(|q: &Vec2| (q.x - p[0]).det_hypot(q.y - p[1]) > 1e-9) {
             pts.push(Vec2::new(p[0], p[1]));
         }
     }
@@ -2646,21 +2753,33 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
         regions.push((samples[i], region));
     }
     if let Some(drills) = drills {
+        // Per region: the box its outline's predicates can answer inside, and its area once known.
+        let mut frames: Vec<Option<(Vec2, Vec2)>> = regions.iter().map(|(_, r)| loop_frame(&r.outer)).collect();
+        let mut areas: Vec<Option<f64>> = vec![None; regions.len()];
         for drill in drills {
             let center = Vec2::new(drill.center[0], drill.center[1]);
-            let mut best: Option<usize> = None;
+            let mut best: Option<(usize, f64)> = None;
             for (i, (_, region)) in regions.iter().enumerate() {
+                // A centre outside the box is neither inside nor within 1e-6 of the outline.
+                let outside = frames[i].is_some_and(|(lo, hi)| {
+                    center.x.is_finite() && center.y.is_finite() && (center.x < lo.x || center.x > hi.x || center.y < lo.y || center.y > hi.y)
+                });
+                if outside {
+                    continue;
+                }
+                #[cfg(test)]
+                REGION_TESTS.with(|c| c.set(c.get() + 1));
                 // A centre exactly on the outline counts as on the board: `contains` answers for
                 // one side of an edge only, which dropped the drills on the other two edges.
                 let on_board = region.outer.contains(center) || distance_to_loop(&region.outer, center).is_some_and(|d| d < 1e-6);
-                if on_board
-                    && !region.holes.iter().any(|h| h.contains(center))
-                    && best.is_none_or(|b| region.outer.signed_area().abs() < regions[b].1.outer.signed_area().abs())
-                {
-                    best = Some(i);
+                if on_board && !region.holes.iter().any(|h| h.contains(center)) {
+                    let area = *areas[i].get_or_insert_with(|| region.outer.signed_area().abs());
+                    if best.is_none_or(|(_, best_area)| area < best_area) {
+                        best = Some((i, area));
+                    }
                 }
             }
-            let Some(i) = best else { continue };
+            let Some((i, _)) = best else { continue };
             let size = [drill.size[0].abs(), drill.size[1].abs()];
             let r = (size[0].min(size[1]) * 0.5).max(1e-4);
             let hole =
@@ -2677,6 +2796,7 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
                     }
                     if let Some(notched) = notch_loop(&region.outer, &hole, center) {
                         region.outer = notched;
+                        (frames[i], areas[i]) = (loop_frame(&region.outer), None);
                         continue;
                     }
                     notes.push(format!(
@@ -2689,6 +2809,21 @@ fn regions_from_loops_noted(loops: Vec<Loop2>, drills: Option<&[KicadDrill]>, no
         }
     }
     regions.into_iter().map(|(_, r)| r).collect()
+}
+
+/// A box around everything `contains` and `distance_to_loop` can answer for within 1e-6 of the
+/// loop; `None` (no filtering) when a point of either polyline is not finite (`min` and `max`
+/// would skip a NaN, which `contains` still counts), or when the box is empty or huge.
+fn loop_frame(loop_: &Loop2) -> Option<(Vec2, Vec2)> {
+    let (mut lo, mut hi) = (Vec2::new(f64::INFINITY, f64::INFINITY), Vec2::new(f64::NEG_INFINITY, f64::NEG_INFINITY));
+    for p in loop_.polyline(1e-3).iter().chain(loop_.polyline(CURVE_TOLERANCE).iter()) {
+        if !(p.x.is_finite() && p.y.is_finite()) {
+            return None;
+        }
+        (lo, hi) = (Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y)));
+    }
+    let tame = [lo.x, lo.y, hi.x, hi.y].iter().all(|v| v.is_finite() && v.abs() < 1e9);
+    tame.then(|| (Vec2::new(lo.x - 1e-4, lo.y - 1e-4), Vec2::new(hi.x + 1e-4, hi.y + 1e-4)))
 }
 
 /// How far `p` is from the loop's boundary (the loop drawn as a polyline).
@@ -2747,7 +2882,7 @@ fn notch_loop(outer: &Loop2, drill: &Loop2, center: Vec2) -> Option<Loop2> {
     }
     let points = drill.polyline(CURVE_TOLERANCE);
     for turn in [0.0_f64, 0.001, -0.0023, 0.0057] {
-        let (sin, cos) = turn.sin_cos();
+        let (sin, cos) = turn.det_sin_cos();
         let mut b = cavalier_contours::polyline::Polyline::<f64>::new_closed();
         for p in &points {
             let (dx, dy) = (p.x - center.x, p.y - center.y);
@@ -2780,15 +2915,15 @@ fn slot_loop(center: Vec2, width: f64, height: f64, angle: f64) -> Loop2 {
     let mut pts = Vec::new();
     for i in 0..=n {
         let a = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * i as f64 / n as f64;
-        let (dx, dy) = (r * a.cos(), r * a.sin());
+        let (dx, dy) = (r * a.det_cos(), r * a.det_sin());
         pts.push(if vertical { Vec2::new(center.x + dy, center.y + half + dx) } else { Vec2::new(center.x + half + dx, center.y + dy) });
     }
     for i in 0..=n {
         let a = std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * i as f64 / n as f64;
-        let (dx, dy) = (r * a.cos(), r * a.sin());
+        let (dx, dy) = (r * a.det_cos(), r * a.det_sin());
         pts.push(if vertical { Vec2::new(center.x + dy, center.y - half + dx) } else { Vec2::new(center.x - half + dx, center.y + dy) });
     }
-    let (s, c) = angle.sin_cos();
+    let (s, c) = angle.det_sin_cos();
     for p in &mut pts {
         let (x, y) = (p.x - center.x, p.y - center.y);
         *p = Vec2::new(center.x + c * x - s * y, center.y + s * x + c * y);
@@ -2844,13 +2979,13 @@ fn region_loops(region: &Region2) -> Result<Vec<Vec<[f64; 2]>>> {
             if !(p[0].is_finite() && p[1].is_finite()) {
                 return Err(IoError::Invalid("a KiCad copper outline has a non-finite point".into()));
             }
-            if points.last().is_some_and(|last: &[f64; 2]| (last[0] - p[0]).hypot(last[1] - p[1]) <= 1e-9) {
+            if points.last().is_some_and(|last: &[f64; 2]| (last[0] - p[0]).det_hypot(last[1] - p[1]) <= 1e-9) {
                 continue;
             }
             points.push(p);
         }
         while points.len() > 1
-            && points.first().zip(points.last()).is_some_and(|(first, last)| (first[0] - last[0]).hypot(first[1] - last[1]) <= 1e-9)
+            && points.first().zip(points.last()).is_some_and(|(first, last)| (first[0] - last[0]).det_hypot(first[1] - last[1]) <= 1e-9)
         {
             points.pop();
         }
@@ -3074,7 +3209,7 @@ fn split_pinches(points: &mut Vec<[f64; 2]>, faces: &mut [[u32; 3]]) {
             }
             let mean = if count > 0.0 { [sum[0] / count, sum[1] / count] } else { [home[0] + 1.0, home[1]] };
             let (dx, dy) = (mean[0] - home[0], mean[1] - home[1]);
-            let length = dx.hypot(dy);
+            let length = dx.det_hypot(dy);
             let step = if length > 1e-12 { [dx / length * PINCH_GAP, dy / length * PINCH_GAP] } else { [PINCH_GAP, 0.0] };
             let Ok(copy) = u32::try_from(points.len()) else { continue };
             points.push([home[0] + step[0], home[1] + step[1]]);
@@ -3109,7 +3244,7 @@ fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool, round: Option<[b
         if !(p[0].is_finite() && p[1].is_finite()) || p[0].abs() > MAX_NUMBER || p[1].abs() > MAX_NUMBER {
             return None;
         }
-        if pts.last().is_none_or(|q: &[f64; 2]| (q[0] - p[0]).hypot(q[1] - p[1]) > 1e-9) {
+        if pts.last().is_none_or(|q: &[f64; 2]| (q[0] - p[0]).det_hypot(q[1] - p[1]) > 1e-9) {
             pts.push(p);
         }
     }
@@ -3118,7 +3253,7 @@ fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool, round: Option<[b
     }
     let half = width * 0.5;
     // A stroke that comes back to its start is one closed ring: its seam is a corner too.
-    let repeats = pts.len() > 2 && pts.first().zip(pts.last()).is_some_and(|(f, l)| (l[0] - f[0]).hypot(l[1] - f[1]) <= 1e-9);
+    let repeats = pts.len() > 2 && pts.first().zip(pts.last()).is_some_and(|(f, l)| (l[0] - f[0]).det_hypot(l[1] - f[1]) <= 1e-9);
     let closed = closed || repeats;
     if repeats {
         pts.pop();
@@ -3145,10 +3280,10 @@ fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool, round: Option<[b
         let steps = ((sweep.abs() / std::f64::consts::TAU * full as f64).ceil() as usize).max(1);
         for i in 0..=steps {
             let a = from + sweep * i as f64 / steps as f64;
-            out.push(Vec2::new(p[0] + half * a.cos(), p[1] + half * a.sin()));
+            out.push(Vec2::new(p[0] + half * a.det_cos(), p[1] + half * a.det_sin()));
         }
     };
-    let angle = |v: [f64; 2]| v[1].atan2(v[0]);
+    let angle = |v: [f64; 2]| v[1].det_atan2(v[0]);
     let mut left: Vec<Vec2> = Vec::with_capacity(pts.len() + 4);
     let mut right: Vec<Vec2> = Vec::with_capacity(pts.len() + 4);
     for (k, &p) in pts.iter().enumerate() {
@@ -3165,7 +3300,7 @@ fn stroke_region(points: &[[f64; 2]], width: f64, closed: bool, round: Option<[b
                 // is where the legs' edges cross, or both edges' ends where they would cross far
                 // off, as for a miter.
                 let (n0, n1) = (normal(d0), normal(d1));
-                let turn = (d0[0] * d1[1] - d0[1] * d1[0]).atan2(d0[0] * d1[0] + d0[1] * d1[1]);
+                let turn = (d0[0] * d1[1] - d0[1] * d1[0]).det_atan2(d0[0] * d1[0] + d0[1] * d1[1]);
                 let (mx, my) = (n0[0] + n1[0], n0[1] + n1[1]);
                 let miter = (mx * mx + my * my).sqrt();
                 let cos = if miter > 1e-9 { (mx / miter) * n0[0] + (my / miter) * n0[1] } else { 0.0 };
@@ -3358,7 +3493,7 @@ fn glyph_polyline(link: &solidcraft_sketch::LinkGeom) -> Vec<Vec2> {
             (0..=n)
                 .map(|i| {
                     let a = std::f64::consts::TAU * i as f64 / n as f64;
-                    Vec2::new(c.x + r * a.cos(), c.y + r * a.sin())
+                    Vec2::new(c.x + r * a.det_cos(), c.y + r * a.det_sin())
                 })
                 .collect()
         }
@@ -3367,8 +3502,8 @@ fn glyph_polyline(link: &solidcraft_sketch::LinkGeom) -> Vec<Vec2> {
             if !(r.is_finite() && r > 1e-9) {
                 return Vec::new();
             }
-            let start = (a.y - c.y).atan2(a.x - c.x);
-            let mut end = (b.y - c.y).atan2(b.x - c.x);
+            let start = (a.y - c.y).det_atan2(a.x - c.x);
+            let mut end = (b.y - c.y).det_atan2(b.x - c.x);
             while end <= start {
                 end += std::f64::consts::TAU;
             }
@@ -3376,7 +3511,7 @@ fn glyph_polyline(link: &solidcraft_sketch::LinkGeom) -> Vec<Vec2> {
             (0..=n)
                 .map(|i| {
                     let t = start + (end - start) * i as f64 / n as f64;
-                    Vec2::new(c.x + r * t.cos(), c.y + r * t.sin())
+                    Vec2::new(c.x + r * t.det_cos(), c.y + r * t.det_sin())
                 })
                 .collect()
         }
@@ -3448,8 +3583,25 @@ fn glyph_loops(geometry: &[solidcraft_sketch::LinkGeom]) -> Vec<Vec<Vec2>> {
 
 /// The filled glyph outlines of a text item, in world coordinates.
 fn text_regions(text: &KicadText, origin: Vec2, angle: f64) -> Vec<Region2> {
-    let style = solidcraft_sketch::TextStyle { bold: text.bold, italic: text.italic, ..Default::default() };
-    let Ok(geometry) = solidcraft_sketch::text_geometry_styled(None, &text.text, Vec2::new(0.0, 0.0), text.height, 0.0, &style, None) else {
+    // The built-in font has no bold face, and asking for one is refused: bold text is set in the regular face rather
+    // than dropped (KiCad's own bold only thickens its strokes).
+    let mut style = solidcraft_sketch::TextStyle { italic: text.italic, ..Default::default() };
+    // `size` gives the height and the (possibly different) glyph width.
+    let wider = (text.width / text.height).max(1e-9);
+    // A text box's lines are wrapped to its width and each set by its justification.
+    // Text the sketch layer refuses as too long is not measured word by word first.
+    let wrapped = text.wrap.filter(|_| text.text.chars().nth(solidcraft_sketch::MAX_TEXT_CHARS).is_none()).map(|limit| {
+        style.align = if text.left {
+            solidcraft_sketch::TextAlign::Left
+        } else if text.right {
+            solidcraft_sketch::TextAlign::Right
+        } else {
+            solidcraft_sketch::TextAlign::Center
+        };
+        wrap_lines(&text.text, limit / wider, text.height, &style)
+    });
+    let body = wrapped.as_deref().unwrap_or(&text.text);
+    let Ok(geometry) = solidcraft_sketch::text_geometry_styled(None, body, Vec2::new(0.0, 0.0), text.height, 0.0, &style, None) else {
         return Vec::new();
     };
     let contours = glyph_loops(&geometry);
@@ -3478,10 +3630,8 @@ fn text_regions(text: &KicadText, origin: Vec2, angle: f64) -> Vec<Region2> {
     } else {
         -(min_y + max_y) * 0.5
     };
-    // `size` gives the height and the (possibly different) glyph width.
-    let wider = (text.width / text.height).max(1e-9);
     let mirror = if text.mirror { -1.0 } else { 1.0 };
-    let (sin, cos) = angle.sin_cos();
+    let (sin, cos) = angle.det_sin_cos();
     let mut loops = Vec::with_capacity(contours.len());
     for contour in &contours {
         let mut points = Vec::with_capacity(contour.len());
@@ -3909,11 +4059,11 @@ fn trim_around_drills(points: &[[f64; 2]], width: f64, bare: &[Vec<[f64; 2]>], c
     }
     let mut runs: Vec<Vec<[f64; 2]>> = Vec::new();
     for (p, q) in pieces {
-        if (q[0] - p[0]).hypot(q[1] - p[1]) <= 1e-12 {
+        if (q[0] - p[0]).det_hypot(q[1] - p[1]) <= 1e-12 {
             continue;
         }
         if let Some(run) = runs.last_mut()
-            && run.last().is_some_and(|last| (last[0] - p[0]).hypot(last[1] - p[1]) <= 1e-9)
+            && run.last().is_some_and(|last| (last[0] - p[0]).det_hypot(last[1] - p[1]) <= 1e-9)
         {
             run.push(q);
             continue;
@@ -3945,6 +4095,9 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
     let thin = thickness < COPPER_THICKNESS;
     let modelled = mode == KicadCopper::Mesh && !thin;
     let mut inner: BTreeMap<u32, Plate> = BTreeMap::new();
+    // The barrels of the vias through the board, apart from the faces' copper: a barrel meets its
+    // rings only along a circle, which one body cannot do and stay manifold.
+    let mut barrels = Plate::default();
     let inner_skipped = std::cell::Cell::new(false);
     let inner_depth: HashMap<u32, f64> = board.inner_layers.iter().copied().collect();
     let heights = |layer: CopperLayer| -> (f64, f64) {
@@ -4037,6 +4190,10 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
         // mask leaves it open, it is bare plating, as a pad is.
         let hole = if via_drill(via).is_some() { via.drill * 0.5 } else { 0.0 };
         let [on_front, on_back] = via.faces();
+        // Modelled copper through a hole also lines it, from one face of the board to the other.
+        if mode == KicadCopper::Mesh && hole > 0.0 {
+            add(&mut barrels, &|p| p.add_ring(center, hole, hole - PLATING_THICKNESS, 0.0, thickness));
+        }
         if on_front {
             let (plate, z1) = if via.tented[0] { (&mut front, bottom) } else { (&mut front_pads, bottom + PAD_PROUD) };
             add(plate, &|p| p.add_ring(center, radius, hole, top, z1));
@@ -4170,7 +4327,10 @@ fn copper_meshes(board: &KicadBoard, thickness: f64, mode: KicadCopper, warnings
     if !back_pads.is_empty() {
         out.push((back_pads, "Copper B.Cu pads".to_string(), PAD_COLOR));
     }
-    // Inner copper has no solder mask over it: it keeps the foil's own colour.
+    // Inner copper and the barrels have no solder mask over them: they keep the foil's own colour.
+    if !barrels.is_empty() {
+        out.push((barrels, "Copper vias".to_string(), COPPER_COLOR));
+    }
     for (n, plate) in inner {
         if !plate.is_empty() {
             out.push((plate, format!("Copper In{n}.Cu"), COPPER_COLOR));
@@ -4343,7 +4503,7 @@ fn pad_loops(pad: &KicadPad) -> Vec<Vec<[f64; 2]>> {
             (0..n)
                 .map(|i| {
                     let a = std::f64::consts::TAU * i as f64 / n as f64;
-                    [r * a.cos(), r * a.sin()]
+                    [r * a.det_cos(), r * a.det_sin()]
                 })
                 .collect()
         }
@@ -4363,7 +4523,7 @@ fn pad_loops(pad: &KicadPad) -> Vec<Vec<[f64; 2]>> {
 /// A vector in the pad's own frame turned by the pad's rotation, into the footprint frame (KiCad's
 /// Y down, where a positive rotation turns anticlockwise as the board is seen).
 fn turn_in_pad(pad: &KicadPad, x: f64, y: f64) -> [f64; 2] {
-    let (s, c) = pad.at[2].to_radians().sin_cos();
+    let (s, c) = pad.at[2].to_radians().det_sin_cos();
     [c * x + s * y, -s * x + c * y]
 }
 
@@ -4396,7 +4556,7 @@ fn pad_drill_points(pad: &KicadPad) -> Option<Vec<[f64; 2]>> {
     let hole = if (size[0] - size[1]).abs() <= 1e-6 {
         Loop2::circle_from(center, size[0] * 0.5, 0.0)
     } else {
-        slot_loop(center, size[0], size[1], uy.atan2(ux))
+        slot_loop(center, size[0], size[1], uy.det_atan2(ux))
     };
     Some(hole.polyline(1e-3).to_vec().into_iter().map(|p| [p.x, p.y]).collect())
 }
@@ -4449,12 +4609,12 @@ fn oval_points(sx: f64, sy: f64) -> Vec<[f64; 2]> {
     let mut points = Vec::new();
     for i in 0..=n {
         let a = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * i as f64 / n as f64;
-        let (dx, dy) = (r * a.cos(), r * a.sin());
+        let (dx, dy) = (r * a.det_cos(), r * a.det_sin());
         points.push(if vertical { [dy, half + dx] } else { [half + dx, dy] });
     }
     for i in 0..=n {
         let a = std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * i as f64 / n as f64;
-        let (dx, dy) = (r * a.cos(), r * a.sin());
+        let (dx, dy) = (r * a.det_cos(), r * a.det_sin());
         points.push(if vertical { [dy, -half + dx] } else { [-half + dx, dy] });
     }
     points
@@ -4475,28 +4635,27 @@ fn rounded_rect_points(sx: f64, sy: f64, radius: f64) -> Vec<[f64; 2]> {
     ] {
         for i in 0..=n {
             let a = start + std::f64::consts::FRAC_PI_2 * i as f64 / n as f64;
-            points.push([cx + r * a.cos(), cy + r * a.sin()]);
+            points.push([cx + r * a.det_cos(), cy + r * a.det_sin()]);
         }
     }
     points
 }
 
-/// The board's items whose text is not drawn yet, counted so the warning says how many of each
-/// the board has.
+/// The board's items the import draws only in part, counted so the warning says how many.
 #[derive(Default)]
 struct UnmodelledText {
-    text_boxes: usize,
-    dimensions: usize,
-    tables: usize,
+    /// Dimensions on a drawn layer whose lines are not drawn (their text is).
+    dimension_lines: usize,
 }
 
 impl UnmodelledText {
-    /// One warning naming each kind the board has, with its count, or none.
+    /// One warning counting the dimensions whose lines are not drawn, or none.
     fn warning(&self) -> Option<String> {
-        let kinds = [(self.text_boxes, "text box", "text boxes"), (self.dimensions, "dimension", "dimensions"), (self.tables, "table", "tables")];
-        let found: Vec<String> =
-            kinds.iter().filter(|(n, ..)| *n > 0).map(|(n, one, many)| format!("{n} {}", if *n == 1 { one } else { many })).collect();
-        (!found.is_empty()).then(|| format!("not modelled yet, so their text is not drawn: {}", found.join(", ")))
+        let n = self.dimension_lines;
+        (n > 0).then(|| {
+            let (what, whose) = if n == 1 { ("dimension is", "its") } else { ("dimensions are", "their") };
+            format!("{n} {what} in a form the import cannot lay out, so only {whose} text is drawn")
+        })
     }
 }
 
@@ -4506,8 +4665,8 @@ fn parse_footprint(
     pad_count: &mut usize,
     text_count: &mut usize,
     warnings: &mut Vec<String>,
-    unmodelled: &mut UnmodelledText,
-) -> std::result::Result<KicadFootprint, String> {
+    dimension_lines: &mut usize,
+) -> std::result::Result<(KicadFootprint, Vec<(Option<KicadText>, Vec<KicadStroke>)>), String> {
     let at = field(expr, "at").ok_or_else(|| "no placement".to_string()).and_then(|e| numbers(e, 2))?;
     let mut position = [
         at.first().copied().ok_or_else(|| "no X position".to_string())?,
@@ -4540,6 +4699,7 @@ fn parse_footprint(
     let mut models = Vec::new();
     let mut pads = Vec::new();
     let mut graphics = Vec::new();
+    let mut dimensions = Vec::new();
     let mut texts = Vec::new();
     for child in children(expr) {
         match head(child) {
@@ -4604,7 +4764,38 @@ fn parse_footprint(
                     texts.push(text);
                 }
             }
-            Some("fp_text_box") => unmodelled.text_boxes = unmodelled.text_boxes.saturating_add(1),
+            Some("fp_text_box") => match parse_text_box(child, position[2]) {
+                Some((text, border)) => {
+                    graphics.extend(border);
+                    if let Some(text) = text {
+                        *text_count = text_count.saturating_add(1);
+                        if *text_count > MAX_TEXTS {
+                            return Err(format!("board has more than {MAX_TEXTS} text items"));
+                        }
+                        texts.push(text);
+                    }
+                }
+                None => warnings.push("skipped an invalid fp_text_box".into()),
+            },
+            // In the footprint's frame, as its text boxes are.
+            Some("table") => {
+                let (table_texts, lines) = parse_table(child, position[2]);
+                graphics.extend(lines);
+                *text_count = text_count.saturating_add(table_texts.len());
+                if *text_count > MAX_TEXTS {
+                    return Err(format!("board has more than {MAX_TEXTS} text items"));
+                }
+                texts.extend(table_texts);
+            }
+            // KiCad writes a footprint's dimension in board coordinates (its demo boards do, in
+            // turned footprints too), so it is drawn as the board's are, not moved with the footprint.
+            Some("dimension") => {
+                let (text, lines, missing) = parse_dimension(child);
+                if missing {
+                    *dimension_lines = dimension_lines.saturating_add(1);
+                }
+                dimensions.push((text, lines));
+            }
             _ => {}
         }
     }
@@ -4614,7 +4805,7 @@ fn parse_footprint(
         pad.at[2] -= position[2];
     }
     position[2] = position[2].rem_euclid(360.0);
-    Ok(KicadFootprint { reference, value, name, fields, uuid, layer, at: position, models, pads, graphics, texts })
+    Ok((KicadFootprint { reference, value, name, fields, uuid, layer, at: position, models, pads, graphics, texts }, dimensions))
 }
 
 fn parse_pad(expr: &Expr<'_>) -> std::result::Result<KicadPad, String> {
@@ -4711,8 +4902,12 @@ fn parse_text(expr: &Expr<'_>, text_index: usize) -> Option<KicadText> {
         if let Some(t) = field(font, "thickness").and_then(|e| numbers(e, 1).ok()).and_then(|v| v.first().copied()) {
             thickness = t;
         }
-        bold = children(font).iter().any(|e| atom(e) == Some("bold"));
-        italic = children(font).iter().any(|e| atom(e) == Some("italic"));
+        // KiCad 6 writes a bare `bold`; KiCad 7 and later write `(bold yes)`.
+        let flag = |name: &str| {
+            children(font).iter().any(|e| atom(e) == Some(name)) || field(font, name).is_some_and(|e| children(e).get(1).and_then(atom) != Some("no"))
+        };
+        bold = flag("bold");
+        italic = flag("italic");
     }
     if !(height.is_finite() && height > 1e-6 && height < 1e6 && width.is_finite() && width > 1e-6 && width < 1e6) {
         return None;
@@ -4730,7 +4925,299 @@ fn parse_text(expr: &Expr<'_>, text_index: usize) -> Option<KicadText> {
             }
         }
     }
-    Some(KicadText { text, at: [x, y, angle], unlocked, layer, height, width, thickness, bold, italic, mirror, left, right, top, bottom })
+    Some(KicadText {
+        text,
+        at: [x, y, angle],
+        unlocked,
+        layer,
+        height,
+        width,
+        thickness,
+        bold,
+        italic,
+        mirror,
+        left,
+        right,
+        top,
+        bottom,
+        wrap: None,
+        footprint: None,
+    })
+}
+
+/// A text box (`gr_text_box`, `fp_text_box`): its text, anchored inside the box at the corner,
+/// edge middle or centre its justification names (the centre when it names none, as for any
+/// KiCad text) and wrapped between its margins when drawn (see [`box_text`]), and its border when
+/// it has a stroke of some width (the documented format's "optional border") and no `(border no)`.
+/// The box and its angle are in its containing frame: see [`BoxFrame::of`].
+/// `None` when the box has no valid corners; the text is `None` when it is empty or hidden.
+fn parse_text_box(expr: &Expr<'_>, turn: f64) -> Option<(Option<KicadText>, Option<KicadStroke>)> {
+    let frame = BoxFrame::of(expr, turn)?;
+    let layer = layer_of(expr).unwrap_or_default();
+    let stroke = field(expr, "stroke").and_then(|e| field(e, "width")).and_then(|e| numbers(e, 1).ok()).and_then(|v| v.first().copied());
+    // KiCad 8 and later write `(border yes|no)`; an older box has a border when its stroke has a width.
+    let bordered = field(expr, "border").and_then(|e| children(e).get(1)).and_then(atom) != Some("no");
+    let border =
+        stroke.filter(|w| bordered && w.is_finite() && *w > 0.0 && *w < MAX_NUMBER && (is_silk(&layer) || is_copper_layer(&layer))).map(|width| {
+            KicadStroke {
+                circular: None,
+                layer: layer.clone(),
+                points: frame.layout.corners().map(<[f64; 2]>::from).to_vec(),
+                closed: true,
+                filled: false,
+                width,
+            }
+        });
+    // The text follows a `locked` word when the box has one.
+    let items = children(expr);
+    let index = if items.get(1).and_then(atom) == Some("locked") && items.get(2).and_then(atom).is_some() { 2 } else { 1 };
+    Some((box_text(expr, index, &frame, stroke.unwrap_or(0.0)), border))
+}
+
+/// A text box's or table cell's frame: where it lies in its containing frame (see
+/// [`annotation::TextFrame`]) and its text's rotation on the board.
+#[derive(Clone, Copy)]
+struct BoxFrame {
+    angle: f64,
+    layout: annotation::TextFrame,
+}
+
+impl BoxFrame {
+    /// The box is `(start)`/`(end)` or four `(pts)` corners in its containing frame, its text turned
+    /// by its `(angle)` in that frame. Unlike a footprint text's, a footprint text box's or table
+    /// cell's angle is not stored on the board (KiCad draws one at 90° in a footprint turned 90° at
+    /// 180°): `turn` is the containing footprint's rotation (0 on the board), added to give the
+    /// text's rotation on the board. `None` when the box has no valid corners or angle.
+    fn of(expr: &Expr<'_>, turn: f64) -> Option<Self> {
+        let point = |e: &Expr<'_>| numbers(e, 2).ok().and_then(|v| Some(Vec2::new(*v.first()?, *v.get(1)?)));
+        let corners: Vec<Vec2> = match field(expr, "pts") {
+            Some(pts) => children(pts).iter().filter(|e| head(e) == Some("xy")).filter_map(point).collect(),
+            None => [field(expr, "start"), field(expr, "end")].into_iter().flatten().filter_map(point).collect(),
+        };
+        if corners.len() < 2 || corners.iter().flat_map(|p| [p.x, p.y]).any(|v| !v.is_finite() || v.abs() > MAX_NUMBER) {
+            return None;
+        }
+        let angle = field(expr, "angle").and_then(|e| numbers(e, 1).ok()).and_then(|v| v.first().copied()).unwrap_or(0.0);
+        if !angle.is_finite() || angle.abs() > MAX_NUMBER {
+            return None;
+        }
+        let mut layout = annotation::TextFrame::turned(angle);
+        corners.into_iter().for_each(|p| layout.include(p));
+        Some(Self { angle: angle + turn, layout })
+    }
+}
+
+/// A text box's or table cell's text (the `text_index`th item of `expr`), anchored inside the box
+/// at the corner, edge middle or centre its justification names (the centre when it names none, as
+/// for any KiCad text) and wrapped to the width between its margins when drawn. Its
+/// `(margins left top right bottom)`, along the box's own sides (which mirroring does not swap),
+/// keep the text that far inside; a box without them (before KiCad 8) has KiCad's default, three
+/// quarters of the text height and half the `stroke` width, as KiCad writes when it saves one.
+/// Margins wider than the box leave the text on its middle. `None` when the text is empty or hidden.
+fn box_text(expr: &Expr<'_>, text_index: usize, frame: &BoxFrame, stroke: f64) -> Option<KicadText> {
+    let text = parse_text(expr, text_index)?;
+    let margins = field(expr, "margins")
+        .and_then(|e| numbers(e, 4).ok())
+        .and_then(|v| Some([*v.first()?, *v.get(1)?, *v.get(2)?, *v.get(3)?]))
+        .unwrap_or([0.75 * text.height + stroke.clamp(0.0, MAX_NUMBER) * 0.5; 4]);
+    let pick = |start: bool, end: bool| {
+        if start {
+            annotation::Align::Start
+        } else if end {
+            annotation::Align::End
+        } else {
+            annotation::Align::Middle
+        }
+    };
+    let (at, wrap) = frame.layout.anchor(margins, pick(text.left, text.right), pick(text.top, text.bottom), text.mirror);
+    Some(KicadText { at: [at.x, at.y, frame.angle], unlocked: true, wrap: Some(wrap), ..text })
+}
+
+/// A table (`table`): its cells' text and its lines. KiCad's documented format does not describe
+/// tables, so this is SolidCraft's reading of the files KiCad writes: each `table_cell` is a box
+/// like a text box's, `(start)`/`(end)` turned by its `(angle)`, whose text sits inside its
+/// `(margins left top right bottom)`; a cell a merged one covers has `(span 0 0)` and is skipped.
+/// A footprint's table is in the footprint's frame, as its text boxes are (`turn` is the
+/// footprint's rotation, 0 on the board).
+/// `(border (external yes))` draws the table's outline and `(header yes)` the line under its first
+/// row, both as wide as the border's stroke; `(separators (rows yes) (cols yes))` draws the lines
+/// between the other cells, as wide as the separators' stroke. A stroke without a positive width
+/// (KiCad writes `-0.000001` for one left unset) draws nothing, as KiCad shows it. The lines are on
+/// the table's layer when it is a silk or copper one.
+fn parse_table(expr: &Expr<'_>, turn: f64) -> (Vec<KicadText>, Vec<KicadStroke>) {
+    let cells: Vec<&Expr<'_>> = field(expr, "cells")
+        .map(children)
+        .unwrap_or_default()
+        .iter()
+        .filter(|c| head(c) == Some("table_cell"))
+        .filter(|c| field(c, "span").and_then(|e| numbers(e, 2).ok()).is_none_or(|v| v.iter().any(|n| *n != 0.0)))
+        .collect();
+    // All cells share the table's axes; the first readable cell's angle gives them.
+    let Some(table) = cells.iter().find_map(|c| BoxFrame::of(c, turn)) else { return (Vec::new(), Vec::new()) };
+    let mut texts = Vec::new();
+    let mut boxes = Vec::new();
+    // The box round every cell, on the table's axes.
+    let mut outline = table.layout;
+    for cell in cells {
+        let Some(mut frame) = BoxFrame::of(cell, turn) else { continue };
+        // A cell at another angle is laid out on the table's axes.
+        if frame.angle != table.angle {
+            frame = BoxFrame { layout: frame.layout.on_axes_of(&table.layout), ..table };
+        }
+        texts.extend(box_text(cell, 1, &frame, 0.0));
+        frame.layout.corners().into_iter().for_each(|p| outline.include(p));
+        boxes.push(frame.layout.extent());
+    }
+    let layer = layer_of(expr).unwrap_or_default();
+    if !is_silk(&layer) && !is_copper_layer(&layer) {
+        return (texts, Vec::new());
+    }
+    let yes =
+        |group: Option<&Expr<'_>>, name: &str| group.and_then(|g| field(g, name)).and_then(|e| children(e).get(1)).and_then(atom) == Some("yes");
+    let width = |group: Option<&Expr<'_>>| {
+        group
+            .and_then(|g| field(g, "stroke"))
+            .and_then(|e| field(e, "width"))
+            .and_then(|e| numbers(e, 1).ok())
+            .and_then(|v| v.first().copied())
+            .filter(|w| w.is_finite() && *w > 0.0 && *w < MAX_NUMBER)
+    };
+    let (border, separators) = (field(expr, "border"), field(expr, "separators"));
+    let edge = width(border);
+    let outer = edge.filter(|_| yes(border, "external"));
+    let header = edge.filter(|_| yes(border, "header"));
+    let inner = width(separators);
+    let (rows, cols) = (inner.filter(|_| yes(separators, "rows")), inner.filter(|_| yes(separators, "cols")));
+    let widths = annotation::TableLines { outline: outer, header, rows, cols };
+    let lines = annotation::table_lines(&outline, &boxes, widths)
+        .into_iter()
+        .map(|l| KicadStroke {
+            circular: None,
+            layer: layer.clone(),
+            points: l.points.into_iter().map(<[f64; 2]>::from).collect(),
+            closed: l.closed,
+            filled: false,
+            width: l.width,
+        })
+        .collect();
+    (texts, lines)
+}
+
+/// A dimension (`dimension`): its text and its lines. The text is the `gr_text` the file keeps in
+/// it, already written out and placed, and is drawn as board text. The documented format names
+/// the lines' sizes but not how they are laid out, so the lines are SolidCraft's own reading of
+/// them, in the board frame: see [`dimension_lines`]. A dimension of a kind the format does not
+/// name (KiCad 5's, which has no `type`) brings its text only.
+/// The last value is true when the dimension is on a layer that is drawn but its lines are not
+/// (KiCad 5's form, a kind or sizes the import cannot read), so the caller can say so.
+fn parse_dimension(expr: &Expr<'_>) -> (Option<KicadText>, Vec<KicadStroke>, bool) {
+    // Its text keeps the angle the file gives it, in a footprint as well.
+    let text = field(expr, "gr_text").and_then(|gr| parse_text(gr, 1)).map(|text| KicadText { unlocked: true, ..text });
+    let drawn = layer_of(expr).is_some_and(|l| is_silk(&l) || is_copper_layer(&l));
+    match dimension_lines(expr, text.as_ref().map(|t| [t.at[0], t.at[1]])) {
+        Some(lines) => (text, lines, false),
+        None => (text, Vec::new(), drawn),
+    }
+}
+
+/// The lines of a dimension, read from its documented sizes, in its containing frame; `None` when
+/// it has no lines to draw (a layer that is neither silk nor copper, no `type`, or sizes out of
+/// range). Lines that would reach past the import's coordinate range are left out. `text` is where its
+/// text sits: the documented format does not say which side of its points the dimension line
+/// lies on, so it lies on the text's side.
+/// - `aligned`: the dimension line runs beside the two points, `height` away, along them.
+/// - `orthogonal`: the same, level when `orientation` is 0 and upright otherwise.
+///
+/// With no text to go by, a positive `height` lies to the left of the way from the first point to
+/// the second (in the file's Y-down frame), for both.
+/// - `leader`: a line from the first point, which the arrow marks, to the second.
+/// - `radial`: from the second point (on the circle, which the arrow marks) out along the radius by
+///   `leader_length`.
+/// - `center`: a cross on the first point, its arms as long as the second point is far from it.
+///
+/// Extension lines start `extension_offset` from each point and run `extension_height` past the
+/// dimension line; arrows are `arrow_length` long, their barbs 30° each side, facing out unless
+/// `arrow_direction` says `inward`. Every line is `thickness` wide.
+fn dimension_lines(expr: &Expr<'_>, text: Option<[f64; 2]>) -> Option<Vec<KicadStroke>> {
+    let layer = layer_of(expr).filter(|l| is_silk(l) || is_copper_layer(l))?;
+    let kind = field(expr, "type").and_then(|e| children(e).get(1)).and_then(atom)?;
+    let number = |e: Option<&Expr<'_>>, name: &str| -> Option<f64> {
+        let value = e.and_then(|e| field(e, name)).and_then(|e| numbers(e, 1).ok()).and_then(|v| v.first().copied());
+        value.filter(|v| v.is_finite() && v.abs() <= MAX_NUMBER)
+    };
+    let point = |e: &Expr<'_>| numbers(e, 2).ok().and_then(|v| Some(Vec2::new(*v.first()?, *v.get(1)?)));
+    let pts: Vec<Vec2> = children(field(expr, "pts")?).iter().filter(|e| head(e) == Some("xy")).filter_map(point).collect();
+    let (&p0, &p1) = (pts.first()?, pts.get(1)?);
+    if [p0.x, p0.y, p1.x, p1.y].iter().any(|v| !v.is_finite() || v.abs() > MAX_NUMBER) {
+        return None;
+    }
+    // A size the file leaves out is 0; one it gives that cannot be read leaves the lines out.
+    let size = |e: Option<&Expr<'_>>, name: &str| -> Option<f64> {
+        match e.and_then(|e| field(e, name)) {
+            None => Some(0.0),
+            Some(_) => number(e, name),
+        }
+    };
+    let style = field(expr, "style");
+    let width = number(style, "thickness").filter(|w| *w > 0.0)?;
+    let sizes = annotation::DimensionStyle {
+        arrow_length: size(style, "arrow_length")?,
+        extension_offset: size(style, "extension_offset")?,
+        extension_height: size(style, "extension_height")?,
+        inward: style.and_then(|e| field(e, "arrow_direction")).and_then(|e| children(e).get(1)).and_then(atom) == Some("inward"),
+    };
+    let height = size(Some(expr), "height")?;
+    let dimension = match kind {
+        "aligned" => annotation::Dimension::Aligned { height },
+        "orthogonal" => annotation::Dimension::Orthogonal { height, level: size(Some(expr), "orientation")? == 0.0 },
+        "leader" => annotation::Dimension::Leader,
+        "radial" => annotation::Dimension::Radial { leader_length: size(Some(expr), "leader_length")? },
+        "center" => annotation::Dimension::Center,
+        _ => return None,
+    };
+    let lines = annotation::dimension_lines(dimension, p0, p1, sizes, text.map(Vec2::from))?;
+    let strokes = lines
+        .into_iter()
+        .filter(|l| l.iter().all(|p| p.x.abs() <= MAX_NUMBER && p.y.abs() <= MAX_NUMBER))
+        .map(|l| KicadStroke {
+            circular: None,
+            layer: layer.clone(),
+            points: l.into_iter().map(<[f64; 2]>::from).collect(),
+            closed: false,
+            filled: false,
+            width,
+        })
+        .collect();
+    Some(strokes)
+}
+
+/// A text box's text with its lines broken between words so that each fits `limit` millimetres
+/// at a cap height of `height` (the box's width before the glyph width stretches it). A word wider
+/// than the box keeps a line of its own; a tab is a break between words like a space. A line is measured as its words and the spaces between
+/// them, each measured once. The text stays as it is when the font cannot measure it.
+fn wrap_lines(text: &str, limit: f64, height: f64, style: &solidcraft_sketch::TextStyle) -> String {
+    let Ok((font, _)) = solidcraft_sketch::font_data_styled(None, style.bold, style.italic) else { return text.to_string() };
+    let Ok(metrics) = solidcraft_sketch::TextMetrics::new(&font, style) else { return text.to_string() };
+    let width = |s: &str| metrics.line_width(s, height).unwrap_or(0.0);
+    let space = width(" ");
+    let mut lines: Vec<String> = Vec::new();
+    for paragraph in text.split('\n').map(|p| p.trim_end_matches('\r')) {
+        let (mut line, mut used) = (String::new(), 0.0);
+        for word in paragraph.split([' ', '\t']) {
+            let w = width(word);
+            if !line.is_empty() && used + space + w > limit + 1e-9 {
+                lines.push(std::mem::take(&mut line));
+                used = 0.0;
+            } else if !line.is_empty() {
+                line.push(' ');
+                used += space;
+            }
+            line.push_str(word);
+            used += w;
+        }
+        lines.push(line);
+    }
+    lines.join("\n")
 }
 
 /// The rotation a footprint's text is drawn at, in degrees on the board. The file stores it on the
@@ -5021,3 +5508,13 @@ impl<'a> Parser<'a> {
 #[cfg(test)]
 #[path = "kicad_in_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+thread_local! {
+    /// Regions whose outline was tested for a drill (test counter).
+    static REGION_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+#[path = "kicad_in_drill_regions_tests.rs"]
+mod drill_regions_tests;

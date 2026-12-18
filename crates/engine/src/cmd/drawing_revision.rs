@@ -45,6 +45,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&ADD_CONTRACT)
         .output(output_schema_for::<RevisionsResult>)
         .params("set?: {revision?, description?, designer?, checker?, date?, hidden?}: the new row's texts (the revision, when not given, the next one: after the highest the drawing has given) → {row: its id, rows, next}. One undo step."),
+    CommandSpec::new("drawing.revision", "Add Drawing Revision", crate::checked!("drawing.revision", add))
+        .at("DRAWING REVIEW", "REVISION")
+        .icon("drawing_revision")
+        .in_drawing()
+        .doc_only()
+        .contract(&ADD_CONTRACT)
+        .output(output_schema_for::<RevisionsResult>)
+        .params("as drawing.revision.add: set?: {revision?, description?, designer?, checker?, date?, hidden?} → {row, rows, next}. The ribbon's button opens a window for the row's texts (the date today, Drawn the name last given there). One undo step."),
     CommandSpec::new(TAG_ADD, "Add Revision Tag", crate::checked!("drawing.revision.tag.add", tag_add)).begins_edit()
         .icon("new")
         .in_drawing()
@@ -86,7 +94,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .doc_only()
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<RevisionsResult>)
-        .params("row: a row's id → {row, rows, next, tags_lost?: the revision tags bound to it, which keep the revision they showed}. Its revision is not given out again. One undo step."),
+        .params("row: a row's id → {row, rows, next, tags_lost?: the revision tags bound to it, which keep the revision they showed}. A revision that was issued is not given out again; one that never was can be. One undo step."),
 ];
 
 fn add(s: &mut Session, p: &Value) -> Result<Value> {
