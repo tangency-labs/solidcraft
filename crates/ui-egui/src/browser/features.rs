@@ -816,7 +816,9 @@ fn feature_row(
         app.session.item_hiding_folder(&solidcraft_engine::Session::folder_scope(path), component, folder, &id.to_string())
     };
     let (has_bodies, visible, hiding) = if is_sketch {
-        (false, crate::browser::sketch_visible(app, id), item_folder("sketches"))
+        // The open sketch is drawn even in a hidden folder.
+        let drawn_open = solidcraft_engine::view::open_sketch_drawn_at(&app.session, id, path);
+        (false, crate::browser::sketch_visible(app, id), item_folder("sketches").filter(|_| !drawn_open))
     } else if is_construction {
         (false, !app.session.visibility.hidden_origin.contains(&label), item_folder("construction"))
     } else {

@@ -509,7 +509,15 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => (mb.body.clone(), None),
             };
             let out = match up_to {
-                None => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::Distance(val(vals, distance, Kind::Length)?)))?,
+                None => {
+                    let d = val(vals, distance, Kind::Length)?;
+                    let (out, notes) = kernel::extend_surface_noted(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::Distance(d)))?;
+                    // Never silent: an edge whose distance is met at its side's middle only.
+                    for said in notes.iter().filter_map(|n| middle_only(n, d)) {
+                        super::append_warning(warning, said);
+                    }
+                    out
+                }
                 Some(crate::ExtendTo::Bounds) => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::Bounds))?,
                 Some(crate::ExtendTo::EachOther) => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::EachOther))?,
                 Some(crate::ExtendTo::Plane(plane)) => {
@@ -2522,9 +2530,55 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
         .collect())
 }
 
+/// What Surface Extend says about an edge whose distance `d` is met at the middle of its side
+/// only ([`kernel::ExtendNote::MiddleOnly`]), naming the edge by the point picked on it to a
+/// thousandth of a mm; nothing for a note it does not know.
+fn middle_only(n: &kernel::ExtendNote, d: f64) -> Option<String> {
+    // Shown to a thousandth of a mm, without a minus sign on a value that rounds to zero.
+    let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
+    match n {
+        kernel::ExtendNote::MiddleOnly { at, uniform_up_to, why } => {
+            let said = format!("the edge at [{}, {}, {}] is extended {} mm at its middle only ({why})", mm(at.x), mm(at.y), mm(at.z), mm(d));
+            Some(match uniform_up_to {
+                Some(up_to) => format!("{said}: the surface can be extended the same distance all along that edge up to {} mm", mm(*up_to)),
+                None => format!("{said}: the surface can't be extended {} mm all along that edge", mm(d)),
+            })
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #32916: an edge whose distance is met at its side's middle only is said, with how far
+    /// the same distance all along it builds where the kernel names that.
+    #[test]
+    fn an_extension_met_at_the_middle_only_says_so() {
+        let at = Vec3::new(30.0, 120.0, -0.0001);
+        let why = "the edge's offset across the surface folds over itself".to_string();
+        let named = kernel::ExtendNote::MiddleOnly { at, uniform_up_to: Some(12.3456), why: why.clone() };
+        assert_eq!(
+            middle_only(&named, 20.1 + 0.2).as_deref(),
+            Some(
+                "the edge at [30, 120, 0] is extended 20.3 mm at its middle only (the edge's offset across the surface folds over itself): the surface can be extended the same distance all along that edge up to 12.346 mm"
+            )
+        );
+        let unnamed = kernel::ExtendNote::MiddleOnly { at, uniform_up_to: None, why };
+        assert_eq!(
+            middle_only(&unnamed, 20.0).as_deref(),
+            Some(
+                "the edge at [30, 120, 0] is extended 20 mm at its middle only (the edge's offset across the surface folds over itself): the surface can't be extended 20 mm all along that edge"
+            )
+        );
+        // after a warning already said, not over it
+        let mut warning = Some("earlier".to_string());
+        if let Some(said) = middle_only(&unnamed, 20.0) {
+            super::super::append_warning(&mut warning, said);
+        }
+        assert!(warning.as_deref().is_some_and(|w| w.starts_with("earlier; the edge at")), "{warning:?}");
+    }
 
     fn too_large(why: &str) -> DocError {
         DocError::Kernel(kernel::KernelError::TooLarge(why.into()))

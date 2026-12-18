@@ -88,31 +88,47 @@ fn array(app: &SolveApp, values: &[String; 3], kind: Kind) -> Option<[f64; 3]> {
 }
 pub(super) fn load(app: &mut SolveApp) {
     let Some(form) = app.session.forms_prototype.as_ref() else { return };
-    if let Some(solidcraft_engine::doc::FeatureKind::Form { tolerance, operation, .. }) =
+    if let Some(solidcraft_engine::doc::FeatureKind::Form { tolerance, .. }) =
         form.editing_feature.and_then(|id| app.session.doc.feature(id)).map(|feature| &feature.kind)
     {
         app.forms_prototype.controls.tolerance = tolerance.as_str().to_owned();
-        app.forms_prototype.controls.operation = match operation {
-            solidcraft_engine::doc::Operation::NewBody => 0,
-            solidcraft_engine::doc::Operation::Join => 1,
-            solidcraft_engine::doc::Operation::Cut => 2,
-            solidcraft_engine::doc::Operation::Intersect => 3,
-        };
     }
-    // A Form that started a component opens on New Component, with its name.
+    // A Form that started a component opens with its name.
     let doc = &app.session.doc;
-    if let Some(component) = form.editing_feature.and_then(|id| doc.component_started_by(id)) {
-        app.forms_prototype.controls.operation = NEW_COMPONENT;
-        if let Some(component) = doc.components.iter().find(|c| c.id == component) {
-            app.forms_prototype.controls.component_name.clone_from(&component.name);
-        }
+    if let Some(component) = form.editing_feature.and_then(|id| doc.component_started_by(id))
+        && let Some(component) = doc.components.iter().find(|c| c.id == component)
+    {
+        app.forms_prototype.controls.component_name.clone_from(&component.name);
     }
-    let fields = &mut app.forms_prototype.controls;
     if let Some(tolerance) = &form.finish_options.tolerance {
-        fields.tolerance.clone_from(tolerance);
+        app.forms_prototype.controls.tolerance.clone_from(tolerance);
     }
-    if let Some(operation) = form.finish_options.operation.as_deref().and_then(|name| OPERATIONS.iter().position(|&value| value == name)) {
-        fields.operation = operation;
+    load_operation(app);
+}
+/// The operation Finish uses: the staged one, else the saved Form's. Undo and Redo of Make
+/// Independent Form change the staged one.
+pub(super) fn load_operation(app: &mut SolveApp) {
+    let Some(form) = app.session.forms_prototype.as_ref() else { return };
+    let doc = &app.session.doc;
+    let staged = form.finish_options.operation.as_deref().and_then(|name| OPERATIONS.iter().position(|&value| value == name));
+    let saved = || {
+        let id = form.editing_feature?;
+        // A Form that started a component opens on New Component.
+        if doc.component_started_by(id).is_some() {
+            return Some(NEW_COMPONENT);
+        }
+        match &doc.feature(id)?.kind {
+            solidcraft_engine::doc::FeatureKind::Form { operation, .. } => Some(match operation {
+                solidcraft_engine::doc::Operation::NewBody => 0,
+                solidcraft_engine::doc::Operation::Join => 1,
+                solidcraft_engine::doc::Operation::Cut => 2,
+                solidcraft_engine::doc::Operation::Intersect => 3,
+            }),
+            _ => None,
+        }
+    };
+    if let Some(operation) = staged.or_else(saved) {
+        app.forms_prototype.controls.operation = operation;
     }
 }
 pub(super) fn sync(app: &mut SolveApp) {
@@ -499,19 +515,20 @@ pub(super) fn project(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::ui_kit::checkbox(ui, &label, &mut app.forms_prototype.controls.projection_controls);
     let mut action = None;
     ui.horizontal(|ui| {
-        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.flatten"), crate::ui_kit::Button::Normal);
-        crate::scenario::publish_handle("forms_flatten", r.rect.center());
-        if r.clicked() {
-            action = Some("flatten");
-        }
-        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.straighten"), crate::ui_kit::Button::Normal);
-        crate::scenario::publish_handle("forms_straighten", r.rect.center());
-        if r.clicked() {
-            action = Some("straighten");
+        for (label, handle, mode) in [
+            (tr!(app, "forms.prototype.flatten"), "forms_flatten", tool_panel::Mode::Flatten),
+            (tr!(app, "forms.prototype.straighten"), "forms_straighten", tool_panel::Mode::Straighten),
+            (tr!(app, "forms.smooth.smooth"), "forms_smooth", tool_panel::Mode::Smooth),
+        ] {
+            let r = crate::ui_kit::button(ui, label, crate::ui_kit::Button::Normal);
+            crate::scenario::publish_handle(handle, r.rect.center());
+            if r.clicked() {
+                action = Some(mode);
+            }
         }
     });
-    if let Some(tool) = action {
-        tool_panel::start(app, if tool == "flatten" { tool_panel::Mode::Flatten } else { tool_panel::Mode::Straighten });
+    if let Some(mode) = action {
+        tool_panel::start(app, mode);
     }
 }
 pub(super) fn projection_settings(app: &SolveApp) -> (usize, bool) {
@@ -626,6 +643,30 @@ mod tests {
         app.run("form.prototype.make_symmetric", json!({"plane":{"origin":[5,0,0],"normal":[1,0,0]}})).unwrap();
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().map(|s| (s.axis, s.origin)), Some((0, 5.0)));
         assert_eq!(choice(&app), OTHER_SYMMETRY);
+    }
+
+    #[test]
+    fn undo_and_redo_of_an_independent_form_show_the_finish_operation_they_bring_back() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("solid.box", json!({"length":10,"width":10,"height":2,"body_name":"Support","operation":"new"})).unwrap();
+        let body = app.session.model.state().bodies[0].body.clone();
+        let top = (0..body.face_count()).find(|&i| body.planar_face(i).is_some_and(|p| p.normal().z > 0.99)).unwrap();
+        app.run("form.prototype.create", json!({"primitive":"box","size":4})).unwrap();
+        app.run("form.prototype.finish_options", json!({"operation":"cut"})).unwrap();
+        let operation = |app: &SolveApp| commit_params(app).unwrap()["operation"].clone();
+        assert_eq!(operation(&app), "cut");
+        app.run("form.surface", json!({"body":"Support","face":top,"segments":[2,2]})).unwrap();
+        app.run("form.prototype.detach_surface", json!({})).unwrap();
+        assert_eq!(operation(&app), "new");
+        for _ in 0..2 {
+            app.run("edit.undo", json!({})).unwrap();
+        }
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().parameters.kind, "box");
+        assert_eq!(operation(&app), "cut");
+        for _ in 0..2 {
+            app.run("edit.redo", json!({})).unwrap();
+        }
+        assert_eq!(operation(&app), "new");
     }
 
     #[cfg(not(target_arch = "wasm32"))]

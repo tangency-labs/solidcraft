@@ -463,6 +463,7 @@ dependencies = [
  "serde_json",
  "solidcore-kernel",
  "solidcore-sweep",
+ "solidcore-weld-values",
 ]
 
 [[package]]
