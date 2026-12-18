@@ -12570,7 +12570,7 @@ Shape { geometry Box { size 2 2 2 } }",
             names
         };
         assert_eq!(names(&opened), ["Body1", "Body1 (1)"]);
-        let fresh = Session::new(opened.doc.clone());
+        let fresh = Session::new((*opened.doc).clone());
         assert_eq!(names(&opened), names(&fresh), "the pieces carry the names a fresh evaluation gives them");
     }
 
