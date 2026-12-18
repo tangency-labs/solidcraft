@@ -68,6 +68,7 @@ pub(crate) use panel::finish_native_window;
 pub(crate) use panel::finish_shared;
 pub(crate) use panel::owns_keyboard_input;
 pub(crate) use panel::prepare_shared;
+pub(crate) use panel::release_keyboard;
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) use panel::request_export;
 pub(crate) use panel::request_new_chat;

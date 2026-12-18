@@ -7755,11 +7755,20 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // A modal card such as "Save changes?" keeps the keyboard of the whole app: Enter, Escape and
         // a step pressed in the dialog's window then do nothing to the dialog, as the main window's
         // keys do nothing to the docked card behind the card.
+        // egui keeps a modal layer per window, so the modal does not block the window's own
+        // footer: its OK and Apply wait for the answer too.
         if crate::ui_kit::Container::modal_input_blocked(ctx) {
             window_keys.enter = false;
             window_keys.enter_shift = false;
             window_keys.escape = false;
             window_keys.step = None;
+            if own_window {
+                ok = false;
+                enter = false;
+            }
+        }
+        if window_keys.clicked {
+            crate::agent_chat::release_keyboard(app);
         }
         // A key the dialog could not step after all goes on to the design's history, as the main
         // window's shortcuts take it for a docked card: queued, so it runs once the dialog is back

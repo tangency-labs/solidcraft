@@ -59,6 +59,9 @@ pub(crate) struct Keys {
     pub typed: bool,
     /// Whether the window has the system's keyboard focus: its field focus is the one that counts.
     pub active: bool,
+    /// A pointer press in the window: it is outside the Assistant's transcript, so the chat no
+    /// longer holds the keyboard ([`crate::agent_chat`]), as after a press elsewhere in the app.
+    pub clicked: bool,
 }
 
 /// The keys that step the open dialog back or forward, worked out before the card is drawn (the
@@ -286,10 +289,11 @@ pub(crate) fn show<R: Default>(
 ) -> (R, Keys) {
     let builder = builder(window, title, size.unwrap_or(FIRST_SIZE), ctx.viewport_id());
     window.placed = true;
-    // An Enter with Ctrl, Alt or Command bound to Dialog OK or Pop Out Dialog runs that command;
-    // a bare Enter and Shift+Enter stay the dialog's (#18455).
-    let command_enter = |key: egui::Key, m: egui::Modifiers| {
-        key == egui::Key::Enter && (m.ctrl || m.alt || m.command || m.mac_cmd) && chords.commands.contains(&crate::keymap::key_name(key, m))
+    // An Enter bound to Dialog OK or Pop Out Dialog runs that command, a bare Enter or Shift+Enter
+    // too while no field has the keyboard; unbound they stay the dialog's (#18455), and in a field
+    // a bare or Shift+Enter stays the field's.
+    let command_enter = |key: egui::Key, m: egui::Modifiers, field: bool| {
+        key == egui::Key::Enter && (!field || m.ctrl || m.alt || m.command || m.mac_cmd) && chords.commands.contains(&crate::keymap::key_name(key, m))
     };
     let mut keys = Keys::default();
     let mut close = false;
@@ -330,7 +334,7 @@ pub(crate) fn show<R: Default>(
             let names = ctx.input(|i| {
                 crate::keymap::chord_keys(i)
                     .into_iter()
-                    .filter(|c| c.pressed && (!matches!(c.key, egui::Key::Enter | egui::Key::Escape) || command_enter(c.key, c.modifiers)))
+                    .filter(|c| c.pressed && (!matches!(c.key, egui::Key::Enter | egui::Key::Escape) || command_enter(c.key, c.modifiers, false)))
                     .map(|c| crate::keymap::key_name(c.key, c.modifiers))
                     .collect::<Vec<_>>()
             });
@@ -343,7 +347,9 @@ pub(crate) fn show<R: Default>(
         let focused = ctx.memory(|m| m.focused());
         let (enter, escape, outer, inner, closing) = ctx.input(|i| {
             let enter = i.events.iter().find_map(|e| match e {
-                egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if !command_enter(egui::Key::Enter, *modifiers) => {
+                egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. }
+                    if !command_enter(egui::Key::Enter, *modifiers, focused.is_some()) =>
+                {
                     Some(modifiers.shift)
                 }
                 _ => None,
@@ -363,7 +369,9 @@ pub(crate) fn show<R: Default>(
         keys.escape |= escape;
         keys.step = keys.step.or(step);
         keys.focused = focused;
-        keys.typed |= typed || ctx.input(|i| i.pointer.any_pressed());
+        let clicked = ctx.input(|i| i.pointer.any_pressed());
+        keys.clicked |= clicked;
+        keys.typed |= typed || clicked;
         keys.active = ctx.input(|i| i.viewport().focused == Some(true));
         close |= closing;
         out

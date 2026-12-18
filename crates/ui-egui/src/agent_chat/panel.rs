@@ -502,6 +502,13 @@ pub(crate) fn owns_keyboard_input(app: &mut SolveApp, ctx: &egui::Context) -> bo
     app.agent_chat.keyboard_owned
 }
 
+/// A pointer press in another native window (a dialog's own window, #34244) is outside the
+/// transcript too: the chat lets go of the keyboard, as [`owns_keyboard_input`] does for a press
+/// elsewhere in its own window.
+pub(crate) fn release_keyboard(app: &mut SolveApp) {
+    app.agent_chat.keyboard_owned = false;
+}
+
 fn update_hover(
     app: &mut SolveApp,
     ctx: &egui::Context,

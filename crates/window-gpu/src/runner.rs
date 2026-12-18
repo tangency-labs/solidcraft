@@ -643,16 +643,30 @@ impl Shared {
 /// Whether a window placed at `position` (its outer corner, in points) and `size` big shows enough
 /// on a connected monitor to be found and moved ([`usable`]).
 fn on_a_monitor(position: egui::Pos2, size: Option<egui::Vec2>, zoom: f32, event_loop: &ActiveEventLoop) -> bool {
-    let monitors: Vec<egui::Rect> = event_loop
+    let monitors: Vec<(egui::Rect, f32)> = event_loop
         .available_monitors()
         .map(|monitor| {
-            let scale = f64::from(zoom) * monitor.scale_factor();
-            let min = monitor.position().to_logical::<f32>(scale);
-            let size = monitor.size().to_logical::<f32>(scale);
-            egui::Rect::from_min_size(egui::pos2(min.x, min.y), egui::vec2(size.width, size.height))
+            let (min, size) = (monitor.position(), monitor.size());
+            let rect = egui::Rect::from_min_size(egui::pos2(min.x as f32, min.y as f32), egui::vec2(size.width as f32, size.height as f32));
+            (rect, zoom * monitor.scale_factor() as f32)
         })
         .collect();
-    usable(egui::Rect::from_min_size(position, size.unwrap_or(egui::vec2(GRAB, TITLE_BAR))), &monitors)
+    usable_at_every_scale(egui::Rect::from_min_size(position, size.unwrap_or(egui::vec2(GRAB, TITLE_BAR))), &monitors)
+}
+
+/// Whether `window` (in points) is [`usable`] on `monitors` (in pixels, each with its scale) at
+/// every scale among them: the system converts the place to pixels with one monitor's scale (the
+/// one under the pointer, or the main one), which may not be the scale of the monitor it lands on,
+/// so a place shown at one scale can lie off every monitor at another (a 2x laptop screen beside
+/// a 1x monitor).
+fn usable_at_every_scale(window: egui::Rect, monitors: &[(egui::Rect, f32)]) -> bool {
+    monitors.iter().all(|&(_, scale)| {
+        let at_scale: Vec<egui::Rect> = monitors
+            .iter()
+            .map(|&(rect, _)| egui::Rect::from_min_max((rect.min.to_vec2() / scale).to_pos2(), (rect.max.to_vec2() / scale).to_pos2()))
+            .collect();
+        usable(window, &at_scale)
+    })
 }
 
 /// The part of a window's top strip that must lie on a monitor, in points: enough to grab it.
@@ -1199,6 +1213,26 @@ mod tests {
         assert!(!super::usable(at(1900.0, 100.0), &monitor), "20 points of title bar cannot be grabbed");
         assert!(!super::usable(at(100.0, -200.0), &monitor), "title bar above the screen");
         assert!(super::usable(at(2500.0, 100.0), &[]), "no monitor reported: the place keeps");
+    }
+
+    /// A 2x laptop screen (2880 x 1800 pixels) beside a 1x monitor (1920 x 1080 pixels at
+    /// x = 2880): the place (3000, 100) lies on the monitor when each screen is read at its own
+    /// scale, as the check did before, but the system may open the window at the laptop's scale,
+    /// at pixel x = 6000, on no screen. Only a place shown at every scale keeps (#34244 review).
+    #[test]
+    fn a_remembered_place_keeps_only_when_every_monitor_scale_shows_it() {
+        let at = |x: f32, y: f32| egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(400.0, 300.0));
+        let laptop = (egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2880.0, 1800.0)), 2.0);
+        let monitor = (egui::Rect::from_min_size(egui::pos2(2880.0, 0.0), egui::vec2(1920.0, 1080.0)), 1.0);
+        let own_scale: Vec<egui::Rect> = [laptop, monitor]
+            .iter()
+            .map(|&(r, s)| egui::Rect::from_min_max((r.min.to_vec2() / s).to_pos2(), (r.max.to_vec2() / s).to_pos2()))
+            .collect();
+        assert!(super::usable(at(3000.0, 100.0), &own_scale), "each screen at its own scale: the old check kept it");
+        assert!(!super::usable_at_every_scale(at(3000.0, 100.0), &[laptop, monitor]), "at the laptop's scale it is on no screen");
+        assert!(super::usable_at_every_scale(at(1000.0, 100.0), &[laptop, monitor]), "on the laptop at both scales");
+        assert!(super::usable_at_every_scale(at(2000.0, 100.0), &[laptop, monitor]), "on the monitor at 2x, the laptop at 1x");
+        assert!(super::usable_at_every_scale(at(3000.0, 100.0), &[]), "no monitor reported: the place keeps");
     }
 
     /// #24651: a pop-out view window is shown deferred until its window exists, then immediate;
