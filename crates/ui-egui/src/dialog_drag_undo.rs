@@ -242,7 +242,8 @@ pub(crate) fn chords(app: &SolveApp, d: &Dialog) -> crate::dialog_window::Chords
     let forward = sketch(false) || (free && !track.redo.is_empty());
     let keys = |on: bool, id: &str| if on { crate::keymap::keys(app, id) } else { Vec::new() };
     let commands = ["ui.dialog_ok", "ui.dialog_pop_out"].into_iter().flat_map(|id| crate::keymap::keys(app, id)).collect();
-    crate::dialog_window::Chords { undo: keys(back, "edit.undo"), redo: keys(forward, "edit.redo"), value_focus: d.value_focus(), commands }
+    let blocked = app.issue_report.draft.is_some() || crate::ui_kit::input_blocked();
+    crate::dialog_window::Chords { undo: keys(back, "edit.undo"), redo: keys(forward, "edit.redo"), value_focus: d.value_focus(), commands, blocked }
 }
 
 /// Put the dialog's values back to before its last handle drag or pick (`back`), or to after

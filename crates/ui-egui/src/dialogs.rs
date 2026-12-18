@@ -7756,7 +7756,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // a step pressed in the dialog's window then do nothing to the dialog, as the main window's
         // keys do nothing to the docked card behind the card.
         // egui keeps a modal layer per window, so the modal does not block the window's own
-        // footer: its OK and Apply wait for the answer too.
+        // footer: its OK, Apply, Cancel and close wait for the answer too.
         if crate::ui_kit::Container::modal_input_blocked(ctx) {
             window_keys.enter = false;
             window_keys.enter_shift = false;
@@ -7765,6 +7765,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             if own_window {
                 ok = false;
                 enter = false;
+                cancel = false;
             }
         }
         if window_keys.clicked {

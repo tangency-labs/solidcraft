@@ -75,6 +75,9 @@ pub(crate) struct Chords {
     /// The keys bound to Dialog OK and Pop Out Dialog: a modified Enter among them (Ctrl+Enter) is
     /// that command's, not the dialog's Enter.
     pub commands: Vec<String>,
+    /// Something else holds the app's input (an issue report being reviewed): the window's keys
+    /// step nothing and run no command, as the main window's shortcuts don't.
+    pub blocked: bool,
 }
 
 /// Whether this build can open native windows: the web build, and a host that draws every
@@ -314,7 +317,7 @@ pub(crate) fn show<R: Default>(
         // Typing forgets the handle drags before Undo is read, as the main window's tracker does.
         let typed = crate::dialog_drag_undo::typed(&ctx);
         // Undo and Redo first, as the main window takes them before its fields (#22838).
-        let step = (!typed)
+        let step = (!typed && !chords.blocked)
             .then(|| {
                 crate::dialog_drag_undo::pressed(&ctx, chords.value_focus, |key| {
                     if chords.undo.iter().any(|k| k == key) {
@@ -330,14 +333,27 @@ pub(crate) fn show<R: Default>(
         // The other keys, while no field or popup has the keyboard, are the app's shortcuts' to
         // run, in the main window's next frame, which is asked for here: the press and release
         // may both be handled before it, and nothing else would wake it.
-        if ctx.memory(|m| m.focused().is_none()) && !egui::Popup::is_any_open(&ctx) && !crate::ui_kit::Menu::any_open(&ctx) {
-            let names = ctx.input(|i| {
+        // With a field holding the keyboard, only an Enter bound with a modifier is the app's.
+        if !chords.blocked && !egui::Popup::is_any_open(&ctx) && !crate::ui_kit::Menu::any_open(&ctx) {
+            let field = ctx.memory(|m| m.focused().is_some());
+            let presses = ctx.input(|i| {
                 crate::keymap::chord_keys(i)
                     .into_iter()
-                    .filter(|c| c.pressed && (!matches!(c.key, egui::Key::Enter | egui::Key::Escape) || command_enter(c.key, c.modifiers, false)))
-                    .map(|c| crate::keymap::key_name(c.key, c.modifiers))
+                    .filter(|c| {
+                        c.pressed
+                            && if field {
+                                command_enter(c.key, c.modifiers, true)
+                            } else {
+                                !matches!(c.key, egui::Key::Enter | egui::Key::Escape) || command_enter(c.key, c.modifiers, false)
+                            }
+                    })
                     .collect::<Vec<_>>()
             });
+            // A bound Enter is its command's alone: the form and its footer must not apply too.
+            for c in presses.iter().filter(|c| c.key == egui::Key::Enter) {
+                ctx.input_mut(|i| i.consume_key(c.raw, c.key));
+            }
+            let names: Vec<String> = presses.iter().map(|c| crate::keymap::key_name(c.key, c.modifiers)).collect();
             if !names.is_empty() {
                 ctx.request_repaint_of(egui::ViewportId::ROOT);
             }
