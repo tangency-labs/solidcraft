@@ -824,6 +824,10 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             }
             return emboss_full_bands(&rec, body, fi, o, axis, radial, tangent, r, rr, outside, depth > 0.0, &bands, tol);
         }
+        // A sunk profile that runs onto or past the face's ends, or a partial wall's sides, is cut
+        // from the body as its wrapped cavity (#32011), as a deboss on a planar face is: what it
+        // sinks past the face is outside the body, so it cuts nothing there.
+        let mut opens = false;
         for region in &unoriented {
             for lp in region.loops() {
                 for s in &lp.segs {
@@ -844,6 +848,16 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
                     };
                     if curved {
                         return Err(fail(REACHES_CURVED_CUT));
+                    }
+                    // A complete wall's seam is still crossed only by turning the body (above).
+                    if !clear
+                        && depth < 0.0
+                        && outline.is_none()
+                        && flats.is_empty()
+                        && (whole.is_none() || clear_within(*s, Vec2::new(xlo, f64::NEG_INFINITY), Vec2::new(xhi, f64::INFINITY), tol, &mut 256))
+                    {
+                        opens = true;
+                        continue;
                     }
                     if !clear {
                         if whole.is_some()
@@ -930,7 +944,7 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             })
             .collect();
         let mut broad = false;
-        if whole.is_none() && reached.is_empty() {
+        if whole.is_none() && reached.is_empty() && !opens {
             broad = meets(body, &wall_sector(o, axis, radial, tangent, r, rr, &mapped)?, raised)?;
         }
         let mut asm = Assembly::from_record(&rec)?;
@@ -1044,6 +1058,34 @@ fn emboss_impl(body: &Body, anchor: Option<Vec3>, plane: &Plane, regions: &[Regi
             added.push(AFace { surface: wall.cylinder_at(rr, cap_turn), nurbs, natural_out: cap_out, loops: cap, shell: selected.shell, domain });
             added_history.push(solidcraft_kernel::api::history::cap(true));
             swept_pieces.push((footprint, start..added.len()));
+        }
+        // Each profile's cavity, from its footprint on the wall's surface down to the floor, cut
+        // from the body.
+        if opens {
+            // The cavity's lid is on the wall face's own form where the profile keeps within the
+            // face's box (reaching its edges); its form covers only that box, so a profile running
+            // past it takes the wall's cylinder itself, which only exact edges can bound.
+            let bare = AFace { nurbs: None, domain: None, ..selected.clone() };
+            let mut cavities = Vec::with_capacity(swept_pieces.len());
+            for (reg, (footprint, range)) in numbered.iter().zip(swept_pieces) {
+                let faces = added.get(range).ok_or_else(|| fail("profile faces"))?;
+                let segs: Vec<Seg2> = reg.loops().flat_map(|l| l.lp.segs.iter().copied()).collect();
+                let within =
+                    segs.iter().all(|s| clear_within(*s, Vec2::new(strip_lo - tol, lo - tol), Vec2::new(strip_hi + tol, hi + tol), tol, &mut 256));
+                let lid = if within || selected.nurbs.is_none() {
+                    &selected
+                } else if segs.iter().all(|s| wall.exact(s)) {
+                    &bare
+                } else {
+                    return Err(fail("a sunk profile running past the cylindrical face's edge takes only lines along the axis or round the wall"));
+                };
+                cavities.push(swept(&asm, lid, footprint, faces, raised)?);
+            }
+            let result = apply_pieces(body, cavities, depth)?;
+            if !result.validity().is_empty() {
+                return Err(fail("the debossed body is not a closed manifold"));
+            }
+            return Ok(EmbossOutcome::Body(result));
         }
         // The sector over every profile met the body: each profile's own solid, exactly as raised
         // or sunk, must not (so text either side of a post, clear of it, is kept).

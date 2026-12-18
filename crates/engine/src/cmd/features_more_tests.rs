@@ -1428,6 +1428,58 @@ fn emboss_on_a_tangent_ring_refused_by_the_round_under_the_text_says_why() {
 }
 
 #[test]
+fn a_deboss_reaching_the_edge_of_a_cylinder_wall_cuts_its_notch() {
+    // #32011: a sunk profile that runs onto or past the wall face's ends, or a partial wall's
+    // side, is cut from the body as its wrapped cavity, as a deboss on a planar face is: 6 mm round
+    // the wall of radius 20 is 0.3 rad, so 1 mm deep the notch is 0.5 * 0.3 * (20² - 19²) per mm
+    // of height. Raised, the same profile is still refused.
+    let notch = |height: f64| 0.5 * 0.3 * (400.0 - 361.0) * height;
+    // A whole cylinder, the profile from its bottom end (or past it) up to 7 mm.
+    for bottom in [0.0, -2.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "base": [0, 0, 0], "axis": [0, 0, 1], "body_name": "C"}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [20, 0, 5], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[-3, bottom - 5.0], [3, bottom - 5.0], [3, 2], [-3, 2]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = volume(&mut s);
+        let raised = s.execute("solid.emboss", &json!({"sketch": "S", "depth": 1, "face": [20, 0, 5]})).unwrap_err().to_string();
+        assert!(raised.contains("seam or endcap"), "{raised}");
+        run(&mut s, "solid.emboss", json!({"sketch": "S", "depth": 1, "mode": "deboss", "face": [20, 0, 5]}));
+        assert!((before - volume(&mut s) - notch(7.0)).abs() < 1e-6, "bottom {bottom}: {} vs {}", before - volume(&mut s), notch(7.0));
+        assert!(s.world_state().unwrap().bodies.iter().all(|b| b.body.validity().is_empty()));
+    }
+    // The issue's notch: a half cylinder's corner, the whole height of its round wall, from 6 mm
+    // round from its side line to that line (or 2 mm past it, where there is no body to cut).
+    for past in [0.0, 2.0] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 60, "base": [0, 0, 0], "axis": [0, 0, 1], "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 60, "corner": [-20, 0, 0], "operation": "intersect", "targets": ["A"]}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, 30], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+        let side = 10.0 * std::f64::consts::PI;
+        run(&mut s, "sketch.line", json!({"points": [[side - 6.0, -30], [side + past, -30], [side + past, 30], [side - 6.0, 30]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = volume(&mut s);
+        run(&mut s, "solid.emboss", json!({"sketch": "S", "depth": 1, "mode": "deboss", "face": [0, 20, 30]}));
+        assert!((before - volume(&mut s) - notch(60.0)).abs() < 1e-6, "past {past}: {} vs {}", before - volume(&mut s), notch(60.0));
+        assert!(s.world_state().unwrap().bodies.iter().all(|b| b.body.validity().is_empty()));
+    }
+    // The issue's own profile is a triangle on the side line and an end, its third side slanted
+    // (a fitted edge): a wrapped area A sunk 1 mm takes A * (20² - 19²) / (2 * 20).
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 60, "base": [0, 0, 0], "axis": [0, 0, 1], "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 60, "corner": [-20, 0, 0], "operation": "intersect", "targets": ["A"]}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, 30], "x_dir": [-1, 0, 0], "y_dir": [0, 0, 1]}, "name": "S"}));
+    let side = 10.0 * std::f64::consts::PI;
+    run(&mut s, "sketch.line", json!({"points": [[side, -30], [side, 30], [side - 6.0, 30]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = volume(&mut s);
+    run(&mut s, "solid.emboss", json!({"sketch": "S", "depth": 1, "mode": "deboss", "face": [0, 20, 30]}));
+    let want = 180.0 * 39.0 / 40.0;
+    assert!((before - volume(&mut s) - want).abs() < 1e-3, "triangle: {} vs {want}", before - volume(&mut s));
+    assert!(s.world_state().unwrap().bodies.iter().all(|b| b.body.validity().is_empty()));
+}
+
+#[test]
 fn emboss_on_a_face_picked_elsewhere_on_a_tangent_ring_takes_the_face_under_the_text() {
     // #22845: a slot-shaped side (two half cylinders joined by two flat sides, all tangent) is one
     // smooth ring. Text on the back half cylinder, with the face picked on the back wall, on a
