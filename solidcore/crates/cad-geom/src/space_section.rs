@@ -479,7 +479,11 @@ fn hull_off(
     // end past with it taken off.
     let decided = hull + rounding <= within || ends - rounding > within;
     let agreed = hull - ends <= 1e-3 * hull;
-    if depth >= DECIDE_HALVINGS || (decided && (agreed || depth >= OFF_HALVINGS)) {
+    // A hull within rounding of its ends can't be brought closer by halving: undecided, it
+    // counts as past (a curve within the limit by less than its rounding can't be told from
+    // one past it), and halving it would only split it 2^40 ways.
+    let settled = hull - ends <= rounding;
+    if depth >= DECIDE_HALVINGS || settled || (decided && (agreed || depth >= OFF_HALVINGS)) {
         return Some(hull + rounding);
     }
     let (left, right) = split(ctrl, 0.5);
