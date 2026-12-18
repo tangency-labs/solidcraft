@@ -6709,6 +6709,13 @@ pub struct Feature {
     /// (saved before then) names its changed plates' faces from geometry, as older builds did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plate_face_history: bool,
+    /// Only the straight lines of this base flange's sketch name the sheet's side faces for good,
+    /// as in builds before #29827: the sides on its arcs, and its holes' walls, are named by where
+    /// they lie, so a fold that tilts them gives them numbers (`F5:face:8`) instead of the
+    /// curve's name (`F4:side:a1`). Set on the base flanges of designs saved before
+    /// then, whose stored names can hold those numbers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub only_lines_name_sides: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
@@ -9559,6 +9566,7 @@ impl Document {
             name_kept_by: None,
             section_face_order: false,
             plate_face_history: false,
+            only_lines_name_sides: false,
             pattern_names_in_order: false,
             made_component: None,
             link_faces: Vec::new(),

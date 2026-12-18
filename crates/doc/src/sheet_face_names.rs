@@ -699,6 +699,20 @@ impl SurfaceSheet {
             .collect();
         self.holes.push(HoleRecord { panel: panel.to_string(), feature, segs, drill_role: None });
     }
+
+    /// Keeps what names the walls of the base flange `feature` on its profile's arcs, and the walls
+    /// of the profile's holes, as [`SurfaceSheet::name_hole`] does a cut's: the rims of the sheet's
+    /// one panel keep the profile's lines only, and a wall without a record loses its curve's name
+    /// when a fold tilts it (#29827). A wall on a spline or an ellipse has no record, as in a cut.
+    /// `drawn` is the profile in the sketch `ss`, whose coordinates `chart` maps into the panel's
+    /// chart.
+    pub(crate) fn name_profile(&mut self, feature: u64, ss: &crate::SolvedSketch, drawn: &Region2, chart: &dyn Fn(Vec2) -> Vec2) {
+        let Some((key, region)) = self.sheet.panels.first().map(|p| (p.name.clone(), p.region.clone())) else { return };
+        let arcs = Loop2 { segs: region.outer.segs.into_iter().filter(|s| matches!(s, Seg2::Arc { .. })).collect() };
+        for walls in std::iter::once(&arcs).chain(&region.holes).filter(|l| !l.segs.is_empty()) {
+            self.name_hole(&key, walls, feature, ss, std::slice::from_ref(drawn), chart);
+        }
+    }
 }
 
 #[cfg(test)]

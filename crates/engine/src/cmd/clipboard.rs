@@ -420,6 +420,8 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
             nf.plain_face_names = false;
             // A copied Tab and Slot keeps its original's plate face history (#26957).
             nf.plate_face_history = f.plate_face_history;
+            // A copied base flange names its sides as its original does (#29827).
+            nf.only_lines_name_sides = f.only_lines_name_sides;
             // A copied Frame Member names its faces as its original does (by line), so a face
             // picked on the original's is found on the copy's.
             nf.section_face_order = f.section_face_order;
