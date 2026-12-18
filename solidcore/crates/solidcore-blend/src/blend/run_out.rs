@@ -338,7 +338,9 @@ pub fn plan_past_narrow_ends(
 /// before anything is built, in the frame of the shared face's plane. Likewise two parallel
 /// edges of a flat strip whose bands into it together reach past its width
 /// ([`swallowed_strips`]): the strip is swallowed and the two blends meet each other in a crease
-/// along it, what their prisms take off together; neither band need end on the strip.
+/// along it, what their prisms take off together; neither band need end on the strip. Two rounds
+/// of one radius on such a strip and nothing else roll off it onto the faces beyond instead, one
+/// round of their corner ([`onto_faces_beyond`]).
 ///
 /// A plan is made only where that construction is the Mitre's: every edge is straight between
 /// flat faces and convex, with only convex edges at its ends ([`straight_wedge`]); its band lies on
@@ -428,10 +430,123 @@ pub fn plan_past_swallowed_edges(
             }
         }
     }
+    // two rounds of one radius on a strip's two edges and nothing else: the ball rolls off the
+    // strip onto the faces beyond it, where its band holds the whole strip
+    if kind == RunOutKind::Round {
+        if let ([(0, 1, strip)], [a, c], [ra, rc]) = (strips.as_slice(), wedges.as_slice(), each) {
+            if (ra - rc).abs() <= tolerance {
+                if let Some(p) = onto_faces_beyond(k, b, [a, c], *strip, *ra, size, tolerance)? {
+                    return Ok(Some(vec![p]));
+                }
+            }
+        }
+    }
     for p in &mut plans {
         p.cut_together = true;
     }
     Ok(Some(plans))
+}
+
+/// The round of radius `r` a ball rolling off the flat `strip` between the parallel convex edges
+/// `a` and `c` makes on the faces beyond it (each edge's other face): the round of the line
+/// where those faces' planes meet, as if the strip were not there. `None` where those faces do
+/// not meet in a convex corner past the strip, the round's contact lines do not lie on them
+/// past the strip's edges ([`holds_contact_line`]), or its ball would reach the strip (the strip
+/// is not wholly within what the round takes off).
+#[allow(clippy::too_many_arguments)]
+fn onto_faces_beyond(
+    k: &Kernel,
+    b: &mut Brep,
+    [a, c]: [&StraightWedge; 2],
+    strip: FaceId,
+    r: f64,
+    size: f64,
+    tolerance: f64,
+) -> Result<Option<RunOut>> {
+    // each edge's other face, the direction into it from the edge and its outward normal, and
+    // the strip's outward normal
+    let beyond = |w: &StraightWedge| -> Option<(FaceId, Vec3, Vec3, Vec3)> {
+        let s = w.faces.iter().position(|&f| f == strip)?;
+        let o = 1 - s;
+        Some((
+            *w.faces.get(o)?,
+            *w.into.get(o)?,
+            *w.normals.get(o)?,
+            *w.normals.get(s)?,
+        ))
+    };
+    let (Some((fa, ia, na, ns)), Some((fc, ic, nc, _))) = (beyond(a), beyond(c)) else {
+        return Ok(None);
+    };
+    // the corner: back from `a` along its face, on the other face's plane
+    let den = ia.dot(nc);
+    if !(den.abs() > 1e-9 && den.is_finite()) {
+        return Ok(None);
+    }
+    let back = (a.start - c.start).dot(nc) / den;
+    let corner = a.start - ia * back;
+    let ahead = (c.start - corner).dot(ic);
+    // a convex corner past the strip: each face against the other's outward normal, the corner
+    // behind both edges
+    if ia.dot(nc) >= 0.0 || ic.dot(na) >= 0.0 || back <= tolerance || ahead <= tolerance {
+        return Ok(None);
+    }
+    let length = (a.end - a.start).length();
+    let virtual_wedge = StraightWedge {
+        edge: a.edge,
+        start: corner,
+        end: corner + a.along * length,
+        along: a.along,
+        into: [ia, ic],
+        normals: [na, nc],
+        faces: [fa, fc],
+        vertices: a.vertices,
+        concave: false,
+    };
+    let Some(mut p) = one(&virtual_wedge, RunOutKind::Round, r, size, tolerance) else {
+        return Ok(None);
+    };
+    let t = p.reach;
+    if t < back + tolerance || t < ahead + tolerance {
+        return Ok(None);
+    }
+    let inset = t.min(length * 0.5);
+    for (face, into) in [(fa, ia), (fc, ic)] {
+        if !holds_contact_line(
+            k,
+            b,
+            &virtual_wedge,
+            face,
+            into,
+            [inset, length - inset],
+            t,
+            tolerance,
+        )? {
+            return Ok(None);
+        }
+    }
+    // the ball clear of the strip: its centre at least r behind the strip's plane
+    let RunOutSection::Round { centre, .. } = p.section else {
+        return Ok(None);
+    };
+    let centre3 = p.origin + p.x * centre[0] + p.y * centre[1];
+    if (centre3 - a.start).dot(ns) > -(r - tolerance) {
+        return Ok(None);
+    }
+    // a point within what the round takes off: on the bisector at the edge's middle, halfway
+    // from the strip to the round's face
+    let mid = corner + a.along * (length * 0.5);
+    let Some((_, bisector)) = (ia + ic).length_and_unit() else {
+        return Ok(None);
+    };
+    let towards = bisector.dot(ns);
+    if !(towards.abs() > 1e-9 && towards.is_finite()) {
+        return Ok(None);
+    }
+    let to_strip = (a.start - mid).dot(ns) / towards;
+    let to_face = (p.face_point - mid).dot(bisector);
+    p.inside = mid + bisector * (0.5 * (to_strip + to_face));
+    Ok(Some(p))
 }
 
 /// Whether the band of one of `wedges` (planned as `plans`) is swallowed by its neighbours'
