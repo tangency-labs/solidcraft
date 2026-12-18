@@ -16,7 +16,7 @@ use crate::params::{bad, bool_, direction3, str_, vec3};
 use crate::schema::sketch_project::{
     AutoProjectParams, AutoProjectResult, FitCurvesParams, FitSectionResult, Include3dParams, IntersectParams, IntersectionCurveParams,
     IsoCurveParams, LinkMade, ProjectParams, ProjectResult, ProjectToSurfaceParams, ProjectToSurfaceResult, ProjectedLink, SketchBreakLinkParams,
-    SketchBreakLinkResult, SketchLinkResult, SpunProfileParams,
+    SketchBreakLinkResult, SketchLinkResult, SkippedCurve, SpunProfileParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -60,7 +60,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "REFERENCE")
         .icon("project_surface")
         .enabled(in_sketch)
-        .contract(&PROJECT_TO_SURFACE_CONTRACT).output(output_schema_for::<ProjectToSurfaceResult>).params(concat!("curves: [{sketch, curve}…] (curves of other sketches), face: [x,y,z] point on the target face, body?, direction?: sketch|curve (default sketch: along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in): projected onto the face, as linked 3D curves", created_doc!())),
+        .contract(&PROJECT_TO_SURFACE_CONTRACT).output(output_schema_for::<ProjectToSurfaceResult>).params(concat!("curves: [{sketch, curve}…] (curves of other sketches), face: [x,y,z] point on the target face, body?, direction?: sketch|curve (default sketch: along the active sketch's normal; curve: along the normal of the sketch each curve is drawn in): projected onto the face, as linked 3D curves; a curve that misses the face is left out and listed in `skipped` (refused only when none lands)", created_doc!())),
     CommandSpec::new("sketch.intersection_curve", "Intersection Curve", crate::checked!("sketch.intersection_curve", intersection_curve))
         .at("SKETCH", "REFERENCE")
         .icon("intersection_curve")
@@ -1531,14 +1531,39 @@ fn project_to_surface(s: &mut Session, p: &Value) -> Result<Value> {
     if list.is_empty() || list.len() > 500 {
         return Err(bad(cmd, "`curves` must list 1…500 curves"));
     }
-    let mut out = Vec::new();
+    let mut sources = Vec::with_capacity(list.len());
     for v in list {
         let LinkSource::SketchCurve { sketch, curve } = source(s, &v, cmd)? else {
             return Err(bad(cmd, "each entry must be {sketch, curve}"));
         };
-        out.push(one_link(s, cmd, LinkKind::Project, LinkSource::OnSurface { sketch, curve, body: body.clone(), at, direction })?);
+        sources.push((sketch, curve));
     }
-    reply(cmd, ProjectToSurfaceResult { links: out, created: None, param_warnings: Vec::new() })
+    // A curve that misses the face (it lies beside it, seen along the direction) is left out and
+    // named, so the curves that do land are still projected: a logo wider than the face, or a
+    // rectangle whose sides run past it. Only when none lands is the command refused, with the
+    // first curve's reason.
+    let mut out = Vec::new();
+    let mut skipped = Vec::new();
+    let mut first_error = None;
+    for (sketch, curve) in sources {
+        match one_link(s, cmd, LinkKind::Project, LinkSource::OnSurface { sketch, curve: curve.clone(), body: body.clone(), at, direction }) {
+            Ok(made) => out.push(made),
+            Err(e) => {
+                skipped.push(SkippedCurve { sketch, curve, reason: e.to_string() });
+                first_error.get_or_insert(e);
+            }
+        }
+    }
+    if out.is_empty()
+        && let Some(e) = first_error
+    {
+        return Err(e);
+    }
+    let warning = (!skipped.is_empty()).then(|| {
+        let names: Vec<&str> = skipped.iter().map(|c| c.curve.as_str()).collect();
+        format!("{} of {} curves miss the face and were left out: {}", skipped.len(), skipped.len() + out.len(), names.join(", "))
+    });
+    reply(cmd, ProjectToSurfaceResult { links: out, skipped, warning, created: None, param_warnings: Vec::new() })
 }
 
 fn intersection_curve(s: &mut Session, p: &Value) -> Result<Value> {

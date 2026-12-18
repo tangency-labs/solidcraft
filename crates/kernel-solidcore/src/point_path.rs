@@ -180,6 +180,17 @@ pub fn project_onto_face(
     crate::smlib_sweeps::project_onto_face(body, face_at, plane, segs, direction)
 }
 
+/// The parameters inside `interval` where the record curve `curve` (a curve
+/// [`project_onto_face`] made), seen along `direction`, turns back on itself: where it crosses
+/// the outline of the face it lies on, seen that way, from the side the projection meets first to
+/// the side behind. Ascending; a curve whose tangent is not held (a traced intersection) gives
+/// none.
+pub fn projection_folds(curve: &brep::Curve, interval: [f64; 2], direction: Vec3) -> Result<Vec<f64>> {
+    let eval = solidcore_ops::eval_curve::ExactCurve::new(curve).map_err(|_| KernelError::Invalid("projected curve: it does not evaluate".into()))?;
+    let [a, b] = interval;
+    Ok(eval.folds_along([a.min(b), a.max(b)], direction))
+}
+
 /// The face `face` of `body` through `at` cut along `along` by the plane through `at` that holds
 /// the face's normal there (its exact normal from the record) and `along`: SMLib's section curves
 /// on that face, as record curves on their intervals.

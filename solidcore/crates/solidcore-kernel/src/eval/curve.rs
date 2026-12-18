@@ -15,6 +15,13 @@ use crate::math::Vec3;
 /// Newton steps of one intersection point.
 const MAX_NEWTON: usize = 64;
 
+/// Samples of an interval [`CurveEval::folds_along`] looks for turns between.
+const FOLD_SAMPLES: usize = 256;
+/// Bisection steps narrowing one turn of [`CurveEval::folds_along`].
+const FOLD_STEPS: usize = 60;
+/// How small, against the speed, the part of the derivative across the direction is at a turn.
+const FOLD_TOL: f64 = 1e-6;
+
 fn unsupported(what: impl std::fmt::Display) -> EvalError {
     EvalError::Unsupported(what.to_string())
 }
@@ -220,6 +227,67 @@ impl CurveEval {
             curvature,
         };
         jet.is_finite().then_some(jet)
+    }
+
+    /// The parameters inside `[a, b]` where the curve, seen along `direction`, turns back on
+    /// itself: where the part of its derivative square to `direction` passes through zero and
+    /// reverses. A curve projected along `direction` onto a surface does this where it crosses
+    /// the surface's outline seen that way (a line across a cylinder, at the cylinder's sides):
+    /// between two of them the curve lies on one side of the surface, the near or the far.
+    ///
+    /// The derivative is sampled 256 times over the interval; a reversal between two samples is
+    /// narrowed by bisection, and kept when the part square to `direction` vanishes there
+    /// (within 1e-6 of the speed), so a sharp bend that does not run along `direction` is no
+    /// turn. Ascending; empty for an interval or a direction that is not finite and nonzero, or a
+    /// traced intersection (its tangent is not held).
+    pub fn folds_along(&self, [a, b]: [f64; 2], direction: Vec3) -> Vec<f64> {
+        let mut out = Vec::new();
+        let Some(d) = direction.normalized() else {
+            return out;
+        };
+        if !(a.is_finite() && b.is_finite() && a < b) {
+            return out;
+        }
+        // The derivative's part square to `d`, and the speed.
+        let across = |t: f64| -> Option<(Vec3, f64)> {
+            let (_, v) = self.derivs(t)?;
+            Some((v - d * v.dot(d), v.len()))
+        };
+        let at = |i: usize| a + (b - a) * (i as f64 / FOLD_SAMPLES as f64);
+        // The last sample whose part across is not zero: a sample right on a turn has none, and
+        // the reversal shows against the sample before it.
+        let mut last: Option<(f64, Vec3)> = None;
+        for i in 0..=FOLD_SAMPLES {
+            let t = at(i);
+            let Some((side, speed)) = across(t) else {
+                last = None;
+                continue;
+            };
+            if !(side.len() > FOLD_TOL * speed) {
+                continue;
+            }
+            if let Some((t0, s0)) = last {
+                if s0.dot(side) < 0.0 {
+                    let (mut lo, mut hi) = (t0, t);
+                    for _ in 0..FOLD_STEPS {
+                        let m = 0.5 * (lo + hi);
+                        match across(m) {
+                            Some((s, _)) if s.dot(s0) > 0.0 => lo = m,
+                            Some(_) => hi = m,
+                            None => break,
+                        }
+                    }
+                    let m = 0.5 * (lo + hi);
+                    if let Some((s, speed)) = across(m) {
+                        if s.len() <= FOLD_TOL * speed && m > a && m < b {
+                            out.push(m);
+                        }
+                    }
+                }
+            }
+            last = Some((t, side));
+        }
+        out
     }
 
     fn leader(&self, t: f64) -> Option<(Vec3, Vec3)> {

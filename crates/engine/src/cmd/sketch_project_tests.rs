@@ -2859,6 +2859,56 @@ fn project_to_surface_from_inside_the_body_lands_on_the_picked_side() {
     }
 }
 
+/// Project to Surface with a rectangle wider than the cylinder it is projected onto: its two
+/// upright sides, at x = ±30, run beside the radius-20 wall and miss it, and are left out and
+/// named; its two level sides land, each across the whole near half of the wall, from x = -20
+/// to 20, and only there. The projection of a level side runs right round the cylinder, which
+/// SMLib gives as one circle; the half behind the wall used to be kept with the half in front,
+/// so each side came out as a closed ring. Before, the two that miss refused the whole command.
+#[test]
+fn project_to_surface_leaves_out_curves_that_miss_and_keeps_only_the_near_side() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "diameter": 40}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 50}));
+    // On XZ the sketch's y runs along world -Z: this rectangle is x -30..30, z 10..30, at y = 40.
+    let src = run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 40}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[-30, -10], [30, -10], [30, -30], [-30, -30]], "closed": true, "ids": ["l0", "l1", "l2", "l3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 60}));
+    let curves: Vec<Value> = ["l0", "l1", "l2", "l3"].iter().map(|c| json!({"sketch": src, "curve": c})).collect();
+    let r = run(&mut s, "sketch.project_to_surface", json!({"curves": curves, "face": [0, 20, 20]}));
+    assert_eq!(r["links"].as_array().unwrap().len(), 2, "{r}");
+    let skipped: Vec<&str> = r["skipped"].as_array().unwrap().iter().map(|c| c["curve"].as_str().unwrap()).collect();
+    assert_eq!(skipped, ["l1", "l3"], "{r}");
+    assert!(r["warning"].as_str().unwrap().contains("2 of 4 curves miss the face"), "{r}");
+    // SMLib makes projected curves to a millionth of the body's size; a few times that.
+    let tol = 4.0 * 60.0 * 1e-6;
+    let st = s.model.state();
+    let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+    assert_eq!(sk.wires.len(), 2, "{r}");
+    for w in &sk.wires {
+        for p in &w.pts {
+            assert!((p.x.det_hypot(p.y) - 20.0).abs() < tol && p.y > -tol, "{}: {p:?}", w.id);
+            assert!((p.z - 10.0).abs() < tol || (p.z - 30.0).abs() < tol, "{}: {p:?}", w.id);
+        }
+        let (a, b) = (*w.pts.first().unwrap(), *w.pts.last().unwrap());
+        assert!(a.y.abs() < 1e-3 && b.y.abs() < 1e-3 && (a.x * b.x) < 0.0, "{}: from {a:?} to {b:?}, side to side", w.id);
+    }
+    drop(st);
+
+    // All four missing (the rectangle moved off to x 40..60) is still refused, with the reason.
+    run(&mut s, "sketch.finish", json!({}));
+    let off = run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 40}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[40, -10], [60, -10], [60, -30]], "ids": ["m0", "m1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 60}));
+    let curves: Vec<Value> = ["m0", "m1"].iter().map(|c| json!({"sketch": off, "curve": c})).collect();
+    let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20]})).unwrap_err().to_string();
+    assert!(error.contains("no curve on the face"), "{error}");
+}
+
 /// Project to Surface from a sketch on a pocket's floor onto a bore below it: the floor is a face
 /// of the body the sketch lies on, not the picked face, so the projecting lines go on through it
 /// and the material under it to the top of the bore. The lines meet the bore twice; the curve is
