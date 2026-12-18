@@ -1,0 +1,5 @@
+{
+  "en": {
+    "forms.prototype.create_primitive_locked": "A new primitive would replace your edits. Undo them, or Cancel Form, to start from another primitive."
+  }
+}
