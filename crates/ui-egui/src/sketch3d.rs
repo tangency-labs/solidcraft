@@ -7,6 +7,10 @@
 //! A click of the 3D Line tool that snaps to nothing lands on its drawing plane: the plane
 //! through the last point taken (the sketch origin before the first) that Tab steps through XY,
 //! YZ and ZX. Until Tab is pressed it is parallel to the sketch plane.
+//! Near the X, Y or Z line through its last point (the axes of the sketch's 3D space), the 3D
+//! Line tool's next point snaps onto that line, and the segment is made with an Along Axis
+//! constraint on it. Points, vertices and edges under the cursor come first, and the
+//! suppress-snap keys turn the axis snap off.
 //! A drawn 3D point drags in the plane of the view (the plane through the point that faces the
 //! camera), as the centre ball of Move/Copy's triad does, so it follows the pointer from every
 //! view direction (#27651); moving along X, Y or Z is Move/Copy's job (its triad, `sketch.move`
@@ -48,6 +52,9 @@ thread_local! {
     static HOVER_AT: Cell<(Option<Pos2>, bool)> = const { Cell::new((None, false)) };
     /// The drawing plane Tab chose for the 3D Line tool; none until Tab is pressed.
     static PLANE: Cell<Option<DrawPlane>> = const { Cell::new(None) };
+    /// The 3D Line segments whose end the axis snap put on an X, Y or Z line through their start:
+    /// (start, end, axis label). They are held along that axis when the line is made.
+    static ON_AXIS: RefCell<Vec<(Vec3, Vec3, &'static str)>> = const { RefCell::new(Vec::new()) };
     /// The curve end the 3D Blend Curve tool took first.
     static BLEND_FIRST: RefCell<Option<CurveEnd>> = const { RefCell::new(None) };
     /// The curve end under the cursor while the 3D Blend Curve tool is on.
@@ -139,6 +146,7 @@ fn plane_hint(app: &SolveApp) -> String {
 /// A tool was started: 3D Line begins parallel to the sketch plane, and says which plane that is.
 pub(crate) fn tool_started(app: &mut SolveApp) {
     PLANE.set(None);
+    ON_AXIS.with(|a| a.borrow_mut().clear());
     if app.tool.as_ref().is_some_and(|t| t.cmd == LINE3D) && active(app) {
         let hint = plane_hint(app);
         app.set_tool_hint(hint);
@@ -168,6 +176,17 @@ pub(crate) fn tab_shortcut(app: &mut SolveApp, ctx: &egui::Context) {
     app.set_tool_hint(hint);
     ctx.request_repaint();
 }
+
+/// How near the cursor an X, Y or Z line through the 3D Line tool's last point is taken (screen
+/// px), as near as a curve end is for the 3D Blend Curve tool.
+const AXIS_REACH: f32 = END_REACH;
+
+/// How far along an axis from the last point the axis snap reaches (mm): a kilometre each way.
+const AXIS_SPAN: f64 = 1.0e6;
+
+/// An axis whose direction is this close to the view's (|cos|) is seen end on: it shows as a dot,
+/// so the axis snap leaves it out.
+const AXIS_END_ON: f64 = 0.999;
 
 /// The 3D Blend Curve tool's command: it takes two curve ends, not points.
 const BLEND: &str = "sketch.blend_curve3d";
@@ -305,15 +324,23 @@ fn seg_ray_closest(a: Vec3, b: Vec3, o: Vec3, d: Vec3) -> Vec3 {
 /// point taken (the sketch origin before the first).
 fn tool_point(app: &SolveApp, cmd: &str, proj: &Proj, pos: Pos2) -> Option<(Vec3, &'static str)> {
     let snapped = point_at(app, proj, pos);
-    if cmd != LINE3D || snapped.is_some_and(|(_, label)| label != "Plane") {
+    // A point, a vertex or an edge under the cursor comes first; then an axis through the last
+    // point; then a face or the drawing plane.
+    if cmd != LINE3D || snapped.is_some_and(|(_, label)| !matches!(label, "Plane" | "Face")) {
         return snapped;
     }
-    let st = crate::open_meshing::session_world(&app.session);
-    let ss = app.session.active_sketch.and_then(|s| st.sketch(s))?;
     let last = CHAIN.with(|c| {
         let c = c.borrow();
         c.1.last().copied().filter(|_| c.0 == Some(LINE3D))
     });
+    if let Some(on_axis) = last.and_then(|a| axis_point(app, proj, pos, a)) {
+        return Some(on_axis);
+    }
+    if snapped.is_some_and(|(_, label)| label == "Face") {
+        return snapped;
+    }
+    let st = crate::open_meshing::session_world(&app.session);
+    let ss = app.session.active_sketch.and_then(|s| st.sketch(s))?;
     let mut plane = ss.plane;
     plane.origin = last.unwrap_or(plane.origin);
     if let Some(choice) = plane_choice(LINE3D, ss.plane.normal()) {
@@ -321,6 +348,42 @@ fn tool_point(app: &SolveApp, cmd: &str, proj: &Proj, pos: Pos2) -> Option<(Vec3
     }
     let (o, d) = proj.ray(pos);
     plane.intersect_ray(o, d).map(|w| (w, "Plane"))
+}
+
+/// The X, Y and Z axes of the sketch's 3D space, as world directions, with their labels: the
+/// active component's axes, which `sketch.constraint.along_axis` holds a line to.
+fn sketch_axes(app: &SolveApp) -> Vec<(&'static str, Vec3)> {
+    let frame = app.session.active_component_frame();
+    [("X", Vec3::X), ("Y", Vec3::Y), ("Z", Vec3::Z)]
+        .into_iter()
+        .filter_map(|(label, axis)| solidcraft_engine::doc::apply_vector(&frame, axis).normalized().map(|d| (label, d)))
+        .collect()
+}
+
+/// The world direction of the axis labelled `label` ("X", "Y" or "Z"), if it is one.
+fn axis_dir(app: &SolveApp, label: &str) -> Option<Vec3> {
+    sketch_axes(app).into_iter().find(|(name, _)| *name == label).map(|(_, d)| d)
+}
+
+/// The 3D Line tool's axis snap: the point under the cursor on the X, Y or Z line through `last`
+/// that passes nearest the cursor on screen, within [`AXIS_REACH`], with the axis's label. None
+/// while the suppress-snap keys are held, and for an axis seen end on.
+fn axis_point(app: &SolveApp, proj: &Proj, pos: Pos2, last: Vec3) -> Option<(Vec3, &'static str)> {
+    if crate::drag_snap::suppressed() {
+        return None;
+    }
+    let (o, d) = proj.ray(pos);
+    let d = d.normalized()?;
+    sketch_axes(app)
+        .into_iter()
+        .filter(|(_, axis)| axis.dot(d).abs() < AXIS_END_ON)
+        .filter_map(|(label, axis)| {
+            let p = seg_ray_closest(last - axis * AXIS_SPAN, last + axis * AXIS_SPAN, o, d);
+            let gap = proj.to_screen(p)?.distance(pos);
+            (gap < AXIS_REACH && p != last).then_some((gap, p, label))
+        })
+        .min_by(|a, b| a.0.total_cmp(&b.0))
+        .map(|(_, p, label)| (p, label))
 }
 
 /// The 3D point under the cursor and what it snapped to: a drawn 3D point, a model vertex, a
@@ -511,9 +574,15 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
     if !takes(tool.cmd) || !active(app) {
         return false;
     }
-    let Some((p, _)) = tool_point(app, tool.cmd, proj, pos) else { return true };
+    let Some((p, snap)) = tool_point(app, tool.cmd, proj, pos) else { return true };
     if CHAIN.with(|c| c.borrow().0) != Some(tool.cmd) {
         set_chain(Some(tool.cmd), Vec::new());
+    }
+    if tool.cmd == LINE3D
+        && axis_dir(app, snap).is_some()
+        && let Some(a) = chain().last().copied()
+    {
+        ON_AXIS.with(|on| on.borrow_mut().push((a, p, snap)));
     }
     // A second click on the point just taken (a double-click, say) adds nothing to a curve: the
     // commands refuse two neighbouring points that are the same (#22910). The point tools take it.
@@ -620,13 +689,43 @@ pub fn finish(app: &mut SolveApp) -> bool {
         report(app, r);
     }
     // The dedicated 3D tools keep every point as a world point: no on-plane downgrade.
-    if matches!(cmd, "sketch.line3d" | "sketch.spline3d" | "sketch.spline3d.control_point") && pts.len() >= 2 {
+    if cmd == LINE3D && pts.len() >= 2 {
+        make_line(app, &pts);
+    } else if matches!(cmd, "sketch.spline3d" | "sketch.spline3d.control_point") && pts.len() >= 2 {
         let q: Vec<Value> = pts.iter().map(|p| json!([p.x, p.y, p.z])).collect();
         let r = app.run(cmd, json!({ "points": q }));
         report(app, r);
     }
+    ON_AXIS.with(|a| a.borrow_mut().clear());
     set_chain(Some(cmd), Vec::new());
     true
+}
+
+/// Make the 3D Line tool's chain through `pts`, and hold each segment the axis snap drew along
+/// its axis (`sketch.constraint.along_axis`), in one undo step.
+fn make_line(app: &mut SolveApp, pts: &[Vec3]) {
+    let (doc, mark) = (app.session.doc.clone(), crate::agent_chat::UndoMark::of(&app.session.undo));
+    let q: Vec<Value> = pts.iter().map(|p| json!([p.x, p.y, p.z])).collect();
+    let made = match app.run(LINE3D, json!({ "points": q })) {
+        Ok(made) => made,
+        Err(e) => {
+            app.set_status(e, true);
+            return;
+        }
+    };
+    let curves: Vec<&str> = made.get("curves").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect();
+    let on_axis = ON_AXIS.with(|a| a.borrow().clone());
+    let mut held = false;
+    for (i, w) in pts.windows(2).enumerate() {
+        let Some(axis) = on_axis.iter().find(|(a, b, _)| *a == w[0] && *b == w[1]).map(|(_, _, axis)| axis.to_lowercase()) else { continue };
+        let Some(line) = curves.get(i) else { continue };
+        let r = app.run("sketch.constraint.along_axis", json!({ "line": line, "axis": axis }));
+        held |= r.is_ok();
+        report(app, r);
+    }
+    if held {
+        crate::agent_chat::merge_undo(&mut app.session.undo, &doc, &mark, crate::command_label(LINE3D));
+    }
 }
 
 /// Rubber band and snap marker of the curve being drawn in 3D (true: drawn here).
@@ -661,6 +760,20 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) -
         Vec::new()
     };
     let mut all: Vec<Pos2> = pts.iter().filter_map(|p| proj.to_screen(*p)).collect();
+    if t.cmd == LINE3D
+        && let (Some((h, label)), Some(a)) = (hover, pts.last().copied())
+        && let Some(dir) = axis_dir(app, label)
+    {
+        // The axis the point snapped to, through the last point, in that axis's colour.
+        let colour = match label {
+            "X" => tk.axis_x,
+            "Y" => tk.axis_y,
+            _ => tk.axis_z,
+        };
+        let reach = 2.0 * h.dist(a);
+        let ends: Vec<Pos2> = [a - dir * reach, a + dir * reach].into_iter().filter_map(|p| proj.to_screen(p)).collect();
+        painter.extend(crate::ui_kit::dashed_line(&ends, painter.clip_rect(), Stroke::new(1.0, colour), 6.0, 4.0));
+    }
     if let Some((h, label)) = hover
         && let Some(s) = proj.to_screen(h)
     {

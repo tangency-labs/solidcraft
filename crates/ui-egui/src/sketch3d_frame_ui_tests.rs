@@ -1196,6 +1196,82 @@ fn the_3d_line_tool_on_a_tilted_sketch_plane_draws_on_it_until_tab() {
     assert_eq!(status(&h), Some(tr!(h.app, "sketch.hint.line3d_plane", plane = "XY").to_string()));
 }
 
+/// A point `along` an axis from `from` that shows at least 100 px from it on screen, and a screen
+/// point `px` pixels to the side of it, square to the axis as it shows.
+fn beside_axis(h: &crate::scenario::Harness, from: Vec3, along: Vec3, px: f32) -> (Vec3, egui::Pos2) {
+    let view = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let start = view.to_screen(from).unwrap();
+    let mut reach = 5.0;
+    let (to, at) = loop {
+        let to = from + along * reach;
+        let at = view.to_screen(to).unwrap();
+        if at.distance(start) > 100.0 || reach > 1.0e5 {
+            break (to, at);
+        }
+        reach *= 2.0;
+    };
+    let run = (at - start).normalized();
+    (to, at + egui::vec2(-run.y, run.x) * px)
+}
+
+/// The axes the sketch's 3D constraints hold its drawn lines along, by line id.
+fn held_along(h: &crate::scenario::Harness, sketch: u64) -> Vec<(String, solidcraft_engine::sketch::Axis)> {
+    let state = crate::open_meshing::session_world(&h.app.session);
+    state
+        .sketch(sketch)
+        .unwrap()
+        .sketch
+        .wire_constraints
+        .iter()
+        .filter_map(|c| match &c.kind {
+            solidcraft_engine::sketch::WireConstraintKind::AlongAxis { line, axis } => Some((line.clone(), *axis)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A click of the 3D Line tool a few pixels off the X, Y or Z line through its last point lands on
+/// that line, and the segment is made held along that axis; with the suppress-snap keys held it
+/// lands on the drawing plane instead. The line and its constraints are one undo step.
+#[test]
+fn the_3d_line_tool_snaps_to_an_axis_through_its_last_point_and_holds_the_segment_along_it() {
+    use solidcraft_engine::sketch::Axis;
+    let (mut h, sketch) = line3d_in_an_empty_sketch(json!("XY"));
+    let pos = off_centre(&h, -80.0, 40.0);
+    let (view, _) = click_at(&mut h, pos);
+    // The first click snaps to nothing: it is on XY, z = 0.
+    let (o, d) = view.ray(pos);
+    let first = o + d * (-o.z / d.z);
+    // Along X, then up Z out of the sketch plane: each click a few pixels to the side of the axis.
+    let (second, click) = beside_axis(&h, first, Vec3::X, 4.0);
+    let _ = click_at(&mut h, click);
+    let (third, click) = beside_axis(&h, second, Vec3::Z, 4.0);
+    let _ = click_at(&mut h, click);
+    // Beside the X line again, with the suppress-snap keys (Alt) held: no axis.
+    let (_, click) = beside_axis(&h, third, Vec3::X, 4.0);
+    h.step(&json!({"click": [click.x, click.y], "alt": true})).unwrap();
+    h.step(&json!({"key": "Escape"})).unwrap();
+
+    let wires: Vec<(String, [Vec3; 2])> = {
+        let state = crate::open_meshing::session_world(&h.app.session);
+        state.sketch(sketch).unwrap().sketch.wires.iter().map(|w| (w.id.clone(), [w.fit[0], w.fit[1]])).collect()
+    };
+    assert_eq!(wires.len(), 3, "{:?}", status(&h));
+    let [a, b] = wires[0].1;
+    assert!(b.y == a.y && b.z == a.z && (b.x - a.x).abs() > 1.0, "the first segment runs along X: {a:?} {b:?}");
+    let [a, b] = wires[1].1;
+    assert!(b.x == a.x && b.y == a.y && (b.z - a.z).abs() > 1.0, "the second runs up Z: {a:?} {b:?}");
+    let [a, b] = wires[2].1;
+    assert!(b.y != a.y || b.z != a.z, "with Alt held the third is off the X line: {a:?} {b:?}");
+    assert_eq!(held_along(&h, sketch), vec![(wires[0].0.clone(), Axis::X), (wires[1].0.clone(), Axis::Z)]);
+
+    // One undo takes back the line and the constraints that hold it.
+    h.app.run("edit.undo", json!({})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    assert!(state.sketch(sketch).unwrap().sketch.wires.is_empty());
+    assert!(state.sketch(sketch).unwrap().sketch.wire_constraints.is_empty());
+}
+
 /// Two lines along the box's top, both ending at x = 20 and running on along +X. The ends are
 /// 10 mm apart, so the blend's inner control points are 10/3 mm beyond each end along +X.
 #[test]
