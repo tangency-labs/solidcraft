@@ -694,6 +694,11 @@ pub struct Extent {
     /// 1 mm); new through-all extrudes save it (`format/pending/through-all-join-far-corner.rs`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub through_all_to_corner: bool,
+    /// The same for a join whose second side runs Through All: it stops at the model's far corner
+    /// the other way from the first side
+    /// (`format/pending/through-all-second-side-far-corner.rs`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub through_all2_to_corner: bool,
     /// Through All as builds before 0.40.0-rc.4 read it: the reach goes to the side Direction
     /// names, whatever the sign of the saved distance. Designs of format 51 and older carry it
     /// (`format/pending/through-all-side-by-direction.rs`), so they rebuild as they did (#13198).

@@ -21965,7 +21965,20 @@ fn feature_tools_with_constructor(
                 }
                 (true, None) => {
                     let start = from + extent.start_offset.as_deref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
-                    Some(SecondEnd::Reach(through_all_distance(st, &ss.plane, start, &crate::plain(targets))?))
+                    let targets = crate::plain(targets);
+                    let reach = if *operation == Operation::Join && extent.through_all2_to_corner {
+                        // It goes the other way from the first side (`extent_sides`). Nothing lying
+                        // that way leaves the second side empty.
+                        // As `extent_sides` takes the first side: To Object ignores Direction,
+                        // and a zero distance turned over is not below zero.
+                        let turned = extent.to.is_none() && extent.direction == crate::Direction::Negative;
+                        let first = if turned { -d } else { d };
+                        let (neg, pos) = through_all_side_reaches(st, &ss.plane, start, &targets)?;
+                        if first < 0.0 { pos } else { neg }
+                    } else {
+                        through_all_distance(st, &ss.plane, start, &targets)?
+                    };
+                    Some(SecondEnd::Reach(reach))
                 }
                 (false, None) => None,
             };
@@ -22344,13 +22357,16 @@ fn feature_tools_with_constructor(
                 };
             // To Object gives a signed distance from the start: one side only.
             let direction = if extent.to.is_some() { crate::Direction::Positive } else { extent.direction };
+            // A Through All second side with nothing lying its way is empty: the To face ends
+            // the only side there is.
+            let second_empty = matches!(second_end, Some(SecondEnd::Reach(r)) if r == 0.0);
             let (a, b) = extent_sides(vals, extent, d, direction, second_end)?;
             // To a curved face with a second distance: the face ends side one only, the way the
             // To object lies (`d`'s sign). Side two keeps its own extent, built apart from the
             // prism that runs through the target and is cut back to the face. A second
             // distance on side one's side of the sketch has no meaning with that face.
             let mut side_two: Option<(f64, f64)> = None;
-            let (a, b) = if curved.is_some() && extent.distance2.is_some() {
+            let (a, b) = if curved.is_some() && extent.distance2.is_some() && !second_empty {
                 if a * b >= 0.0 {
                     return Err(DocError::Invalid("the second distance must run the other way from the To object".into()));
                 }

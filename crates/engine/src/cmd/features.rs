@@ -2812,6 +2812,7 @@ pub(super) fn extent_param(s: &Session, p: &Value, cmd: &str) -> Result<Extent> 
         from,
         to_body_apart,
         through_all2,
+        through_all2_to_corner: through_all2,
         to2,
         to_offset2,
         from_level: false,

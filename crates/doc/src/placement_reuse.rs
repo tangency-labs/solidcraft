@@ -148,6 +148,7 @@ pub(super) fn local_geometry(f: &Feature, components: &HashMap<u64, u64>) -> boo
                 through_all,
                 second_follows_first: _,
                 through_all_to_corner: _,
+                through_all2_to_corner: _,
                 through_all_by_direction: _,
                 taper: _,
                 taper2: _,
@@ -652,6 +653,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 to_snapped_face: _,
                 to_next,
                 through_all_to_corner: _,
+                through_all2_to_corner: _,
                 through_all_by_direction: _,
             } = extent;
             no_attachments(f)
