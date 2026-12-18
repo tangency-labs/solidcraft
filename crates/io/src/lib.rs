@@ -2336,8 +2336,11 @@ fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
 
 /// `copy` is `original` moved by `m`: as many faces, edges and vertices, at least one vertex
 /// (so the comparison says something), each of `copy`'s vertices `original`'s moved, in the
-/// same order, within the export's weld distance ([`weld_distance`]), and so their boxes too.
-/// A body with no record to compare (the stub build's) is no match: it is exported on its own.
+/// same order, within the export's weld distance ([`weld_distance`]), and so their boxes too; and
+/// every face and edge of the same kind as its twin, with the same size numbers a rigid motion
+/// keeps ([`same_surface_kind`], [`same_curve_kind`]): a solid with the same corners and a
+/// bowed side is not the leader moved. A body with no record to compare (the stub build's) is no
+/// match: it is exported on its own.
 fn placed_vertices_match(original: &solidcraft_kernel::Body, copy: &solidcraft_kernel::Body, m: &solidcraft_doc::Mat) -> bool {
     let (Ok(a), Ok(b)) = (original.try_record(), copy.try_record()) else {
         return false;
@@ -2359,6 +2362,69 @@ fn placed_vertices_match(original: &solidcraft_kernel::Body, copy: &solidcraft_k
         && moved.iter().zip(&b.vertices).all(|(p, q)| p.dist(at(q)) <= eps)
         && ba.min.dist(bb.min) <= eps
         && ba.max.dist(bb.max) <= eps
+        && a.faces.iter().zip(&b.faces).all(|(f, g)| {
+            same_surface_kind(&f.surface, &g.surface, eps)
+                && match (&f.nurbs, &g.nurbs) {
+                    (Some(x), Some(y)) => same_surface_kind(x, y, eps),
+                    (None, None) => true,
+                    _ => false,
+                }
+        })
+        && a.edges.iter().zip(&b.edges).all(|(e, g)| {
+            same_curve_kind(&e.curve, &g.curve, eps)
+                && match (&e.nurbs, &g.nurbs) {
+                    (Some(x), Some(y)) => same_curve_kind(x, y, eps),
+                    (None, None) => true,
+                    _ => false,
+                }
+        })
+}
+
+/// `a` and `b` are the same kind of surface with the numbers a rigid motion keeps equal (radii,
+/// angles, knots, the shape of a net), within `eps`: read from the two records, nothing computed.
+/// A kind with no such numbers to read (a blend, a sweep) is told by its kind alone.
+fn same_surface_kind(a: &solidcraft_kernel::api::record::brep::Surface, b: &solidcraft_kernel::api::record::brep::Surface, eps: f64) -> bool {
+    use solidcraft_kernel::api::record::brep::Surface as S;
+    let near = |x: f64, y: f64| (x - y).abs() <= eps;
+    match (a, b) {
+        (S::Cylinder { radius: r, .. }, S::Cylinder { radius: q, .. })
+        | (S::Sphere { radius: r, .. }, S::Sphere { radius: q, .. })
+        | (S::BallPatch { radius: r, .. }, S::BallPatch { radius: q, .. }) => near(*r, *q),
+        (S::Cone { radius_at_origin: r, half_angle: h, .. }, S::Cone { radius_at_origin: q, half_angle: g, .. }) => {
+            near(*r, *q) && (h - g).abs() <= 1e-9
+        }
+        (S::Torus { major_radius: r, minor_radius: m, tube_start: t, .. }, S::Torus { major_radius: q, minor_radius: n, tube_start: u, .. }) => {
+            near(*r, *q) && near(*m, *n) && (t - u).abs() <= 1e-9
+        }
+        (S::Spline { u_knots: ua, v_knots: va, points: pa }, S::Spline { u_knots: ub, v_knots: vb, points: pb }) => {
+            ua == ub && va == vb && pa.len() == pb.len() && pa.iter().zip(pb).all(|(x, y)| x.len() == y.len())
+        }
+        (S::RationalSpline { u_knots: ua, v_knots: va, homogeneous: pa }, S::RationalSpline { u_knots: ub, v_knots: vb, homogeneous: pb }) => {
+            ua == ub
+                && va == vb
+                && pa.len() == pb.len()
+                && pa.iter().zip(pb).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(h, k)| (h[3] - k[3]).abs() <= 1e-9))
+        }
+        (S::PlacedRevolution { profile: p, forward: f, .. }, S::PlacedRevolution { profile: q, forward: g, .. }) => {
+            f == g && same_curve_kind(p, q, eps)
+        }
+        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+    }
+}
+
+/// [`same_surface_kind`] for curves.
+fn same_curve_kind(a: &solidcraft_kernel::api::record::brep::Curve, b: &solidcraft_kernel::api::record::brep::Curve, eps: f64) -> bool {
+    use solidcraft_kernel::api::record::brep::Curve as C;
+    match (a, b) {
+        (C::Circle { radius: r, .. }, C::Circle { radius: q, .. }) => (r - q).abs() <= eps,
+        (C::Ellipse { radii: r, .. }, C::Ellipse { radii: q, .. }) => (r[0] - q[0]).abs() <= eps && (r[1] - q[1]).abs() <= eps,
+        (C::Polyline { points: p }, C::Polyline { points: q }) => p.len() == q.len(),
+        (C::Spline { knots: k, points: p }, C::Spline { knots: l, points: q }) => k == l && p.len() == q.len(),
+        (C::RationalSpline { knots: k, homogeneous: p }, C::RationalSpline { knots: l, homogeneous: q }) => {
+            k == l && p.len() == q.len() && p.iter().zip(q).all(|(h, g)| (h[3] - g[3]).abs() <= 1e-9)
+        }
+        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4878,6 +4944,89 @@ mod tests {
         let expected_stl =
             stl_binary(&[Mesh { positions: p1, triangles: t1, ..Mesh::default() }, Mesh { positions: p2, triangles: t2, ..Mesh::default() }], "t");
         assert_eq!(stl, expected_stl, "component assembly STL must match main byte-for-byte");
+    }
+
+    /// #29829 review: a copy replaced by a solid with the leader's corners, counts and box but a
+    /// bowed side is not the leader moved: it is meshed on its own, so it exports its own side. The
+    /// same solid with a straight side still shares the leader's mesh.
+    #[test]
+    fn a_replaced_copy_with_a_bowed_side_is_not_meshed_as_the_leader() {
+        use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2};
+        let mut doc = Document::new("bowed copy");
+        let bx: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "box",
+            "corner": [0.0, 0.0, 0.0],
+            "length": "30",
+            "width": "20",
+            "height": "10",
+            "operation": "new_body",
+        }))
+        .unwrap();
+        let bid = doc.add_feature(bx, Some("Plate")).unwrap();
+        doc.feature_mut(bid).unwrap().body_names = vec!["Plate".into()];
+        let pat: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "pattern",
+            "features": [],
+            "bodies": ["Plate"],
+            "join": false,
+            "pattern": {
+                "type": "rectangular",
+                "dir1": [1.0, 0.0, 0.0],
+                "count1": "2",
+                "spacing1": "50 mm",
+                "dir2": [0.0, 1.0, 0.0],
+                "count2": "1",
+                "spacing2": "40 mm",
+            }
+        }))
+        .unwrap();
+        doc.add_feature(pat, None).unwrap();
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let st = (*model.state()).clone();
+        assert_eq!(st.bodies.len(), 2);
+
+        // A 30 x 20 x 10 prism from `x0`; its far side is straight, or bowed in by about 6 mm
+        // between the same two corners (an arc of radius 15 * sqrt 2 about a point 15 mm beyond).
+        let prism = |x0: f64, bowed: bool| {
+            let (a, b) = (Vec2::new(x0, 0.0), Vec2::new(x0 + 30.0, 0.0));
+            let (c, d) = (Vec2::new(x0 + 30.0, 20.0), Vec2::new(x0, 20.0));
+            let far = if bowed {
+                Seg2::Arc {
+                    center: Vec2::new(x0 + 15.0, 35.0),
+                    radius: 15.0 * std::f64::consts::SQRT_2,
+                    start: -std::f64::consts::FRAC_PI_4,
+                    sweep: -std::f64::consts::FRAC_PI_2,
+                }
+            } else {
+                Seg2::Line { a: c, b: d }
+            };
+            let outer = Loop2 { segs: vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: c }, far, Seg2::Line { a: d, b: a }] };
+            solidcraft_kernel::extrude(&Plane::XY, &[Region2 { outer, holes: Vec::new() }], 0.0, 10.0).unwrap().pop().unwrap()
+        };
+        let counts = |body: &solidcraft_kernel::Body| {
+            let r = body.try_record().unwrap();
+            (r.faces.len(), r.edges.len(), r.vertices.len())
+        };
+        assert_eq!(counts(&prism(0.0, false)), counts(&prism(50.0, true)), "the bowed solid must pass the counts, or the test proves nothing");
+
+        let export = |bowed: bool| {
+            let mut st = st.clone();
+            st.bodies[0].body = prism(0.0, false);
+            st.bodies[1].body = prism(50.0, bowed);
+            export_mesh_counter::count(|| {
+                export_with_parts_noted(&st, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+            })
+        };
+        let ((straight_stl, _), straight_meshes) = export(false);
+        assert_eq!(straight_meshes, 1, "the same solid moved shares the leader's mesh");
+        let ((bowed_stl, _), bowed_meshes) = export(true);
+        assert_eq!(bowed_meshes, 2, "a bowed side is not the leader moved: the copy is meshed on its own");
+        assert!(
+            stl_binary_facet_count(&bowed_stl) > stl_binary_facet_count(&straight_stl),
+            "the bowed copy exports its curved side, not the leader's plane"
+        );
     }
 
     /// #29829: Edited, moved, joined, mirror, scale, stale-body, mesh, and sheet cases stay
