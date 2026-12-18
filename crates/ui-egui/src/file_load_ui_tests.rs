@@ -3306,7 +3306,7 @@ fn a_frame_names_the_view_overlays_and_the_panels() {
     // pointer and the joint glyphs, in that order, so a frame held before the model says which
     // of them held it.
     let before = ["before the workspace", "view pick", "panel layout", "world placed", "hover pick", "joint glyphs", "viewport before the model"];
-    let order: Vec<Option<usize>> = before.iter().map(|n| at(*n)).collect();
+    let order: Vec<Option<usize>> = before.iter().map(|n| at(n)).collect();
     assert!(order.iter().all(Option::is_some), "{names:?}");
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{names:?}");
 }
