@@ -5,10 +5,32 @@
 //! the feature through the face's persistent name here.
 
 use cad_values::Vec3;
+use serde_json::{Value, json};
+use solidcraft_doc::expr::Kind;
 use solidcraft_doc::persistent_name::FaceName;
-use solidcraft_doc::FeatureKind;
+use solidcraft_doc::{Expr, FeatureKind};
 
+use super::CommandSpec;
+use super::features::{length_operands, typed_length_unit};
+use crate::params::{bad, req_expr, vec3};
+use crate::schema::features::{ResizeParams, ResizeResult};
+use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
+
+const CONTRACT: TypedContract<ResizeParams> = TypedContract::new();
+
+pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("solid.resize", "Resize", crate::checked!("solid.resize", resize))
+    .begins_edit()
+    .at("SOLID", "MODIFY")
+    .icon("presspull")
+    .contract(&CONTRACT)
+    .output(output_schema_for::<ResizeResult>)
+    .params(concat!(
+        "face: [x,y,z], a point on a fillet's or chamfer's face, a hole's bore, or a face a pattern copies; ",
+        "value: expr, the size to set (not a change): a length, or a whole number for a count; ",
+        "what?: radius|distance|diameter|count|count1|count2 (default: the size of the face's own feature); ",
+        "body?: the body the face is on → feature, edited, field, old, new. One undo step",
+    ))];
 
 /// The feature that made a face, and the pattern that copied it there.
 #[derive(Clone, Debug, PartialEq)]
@@ -40,4 +62,83 @@ pub(crate) fn face_feature(s: &Session, point: Vec3, body: Option<&str>) -> Resu
         .flatten()
         .filter(|id| matches!(s.doc.feature(*id).map(|f| &f.kind), Some(FeatureKind::Pattern { .. })));
     Ok(Some(FaceFeature { feature, name, copied_by }))
+}
+
+/// Which round of a fillet with a radius per edge the face at `point` is: the index into its
+/// edges, `None` where that cannot be told.
+pub(crate) fn picked_round(s: &Session, point: Vec3, body: Option<&str>, name: &str, edge_names: &[String]) -> Option<usize> {
+    let st = s.model.state();
+    st.bodies
+        .iter()
+        .filter(|b| body.is_none_or(|t| b.name == t))
+        .filter(|b| solidcraft_doc::naming::face_name_at_body(b, point).as_deref() == Some(name))
+        .find_map(|b| solidcraft_doc::naming::blend_face_pick(b, point, edge_names))
+}
+
+/// A length typed for a feature, written so the feature reads it as typed: a bare number is in
+/// the design's units, and a feature reads a bare number it stores as millimetres.
+fn stored_length(s: &Session, typed: &Expr) -> String {
+    let unit = typed_length_unit(s);
+    if unit == "mm" {
+        return typed.to_string();
+    }
+    let [out] = length_operands(s, [(typed, &unit)]);
+    out
+}
+
+fn resize(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "solid.resize";
+    let face = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "needs `face`: a point on the face to resize"))?;
+    let body = p.get("body").and_then(Value::as_str);
+    let value = req_expr(cmd, p, "value")?;
+    let behind = face_feature(s, face, body)?.ok_or_else(|| bad(cmd, "no face there, or no feature made it"))?;
+    let f = s.doc.feature(behind.feature).cloned().ok_or_else(|| bad(cmd, "the feature that made the face is gone"))?;
+    let field = match &f.kind {
+        FeatureKind::Fillet { .. } => "radius",
+        FeatureKind::Chamfer { .. } | FeatureKind::VertexChamfer { .. } => "distance",
+        FeatureKind::Hole { .. } => "diameter",
+        _ => return Err(bad(cmd, format!("that face is a face of {}, which has no size to resize", f.name))),
+    };
+    let size = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), &value, Kind::Length)
+        .map_err(|e| bad(cmd, format!("value: {e}")))?;
+    if !(size > 0.0) {
+        return Err(bad(cmd, format!("the {field} must be more than zero")));
+    }
+    let new = stored_length(s, &value);
+    let mut set = json!({});
+    let old = match &f.kind {
+        FeatureKind::Fillet { edge_radii, .. } if !edge_radii.is_empty() => {
+            let mut radii = edge_radii.clone();
+            let i = picked_round(s, face, body, &behind.name, &f.edge_names)
+                .filter(|i| *i < radii.len())
+                .ok_or_else(|| bad(cmd, "which edge's round this is cannot be told: change the fillet's radii in the fillet itself"))?;
+            let old = std::mem::replace(&mut radii[i], Expr::new(new.clone()));
+            set["edge_radii"] = json!(radii);
+            // `radius` stays the first edge's.
+            if i == 0 {
+                set["radius"] = json!(new);
+            }
+            old
+        }
+        FeatureKind::Fillet { radius: old, .. } | FeatureKind::Hole { diameter: old, .. } => {
+            set[field] = json!(new);
+            old.clone()
+        }
+        FeatureKind::Chamfer { distance: old, .. } | FeatureKind::VertexChamfer { distance: old, .. } => {
+            set[field] = json!(new);
+            old.clone()
+        }
+        _ => return Err(bad(cmd, format!("that face is a face of {}, which has no size to resize", f.name))),
+    };
+    let edit = super::find_command("timeline.edit").ok_or_else(|| bad(cmd, "timeline.edit"))?;
+    let out = (edit.run)(s, &json!({"feature": f.id, "set": set}))?;
+    Ok(json!({
+        "feature": f.id,
+        "edited": f.name,
+        "field": field,
+        "old": old.to_string(),
+        "new": new,
+        "recomputed": out.get("recomputed"),
+        "restored": out.get("restored"),
+    }))
 }

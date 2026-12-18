@@ -375,6 +375,7 @@ pub(crate) use render_ui::batch_request;
 mod render_ui;
 mod resize;
 pub(crate) use resize::face_feature;
+pub(crate) use resize::picked_round;
 #[cfg(test)]
 mod save_refresh_tests;
 #[cfg(test)]
@@ -924,6 +925,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(dogbone::COMMANDS.iter());
     v.extend(vertex_chamfer::COMMANDS.iter());
     v.extend(features_more::COMMANDS.iter());
+    v.extend(resize::COMMANDS.iter());
     v.extend(family("cam"));
     v.extend(cell_grid::COMMANDS.iter());
     v.extend(living_hinge::COMMANDS.iter());

@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.solid_resize": "Resize"
+  },
+  "ar": {
+    "cmd.solid_resize": "تغيير المقاس"
+  },
+  "de": {
+    "cmd.solid_resize": "Größe ändern"
+  },
+  "he": {
+    "cmd.solid_resize": "שינוי גודל"
+  },
+  "ja": {
+    "cmd.solid_resize": "サイズ変更"
+  },
+  "ko": {
+    "cmd.solid_resize": "크기 변경"
+  },
+  "vi": {
+    "cmd.solid_resize": "Đổi kích thước"
+  },
+  "zh": {
+    "cmd.solid_resize": "调整尺寸"
+  }
+}

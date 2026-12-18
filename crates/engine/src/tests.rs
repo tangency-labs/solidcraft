@@ -4914,6 +4914,102 @@ fn face_feature_names_the_feature_and_the_pattern_that_copied_it() {
     assert_eq!((side.feature, side.copied_by), (s.doc.features[0].id, None));
 }
 
+/// A point half way round a round of radius `r` on the top edge of a 40 x 30 x 10 box at y = 0.
+fn on_front_round(r: f64) -> Value {
+    let off = r * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    json!([20.0, off, 10.0 - off])
+}
+
+/// A 40 x 30 x 10 box with its top front edge rounded at radius 1.
+fn rounded_box() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 1, "tangent_chain": false, "name": "Round"}));
+    s
+}
+
+/// Resize on a round sets its fillet's radius to the value: a round of radius r along 40 mm
+/// leaves (1 - pi/4) r² 40 mm³ out of the box.
+#[test]
+fn resize_sets_a_fillets_radius() {
+    let mut s = rounded_box();
+    let out = run(&mut s, "solid.resize", json!({"face": on_front_round(1.0), "value": "3"}));
+    assert_eq!((out["edited"].as_str(), out["field"].as_str()), (Some("Round"), Some("radius")), "{out}");
+    assert_eq!((out["old"].as_str(), out["new"].as_str()), (Some("1"), Some("3")), "{out}");
+    assert!(rel(volume(&mut s), 12000.0 - (1.0 - PI / 4.0) * 9.0 * 40.0) < 1e-6, "{}", volume(&mut s));
+}
+
+/// Resize on one round of a fillet with a radius per edge sets that edge's radius only.
+#[test]
+fn resize_sets_one_edges_radius_of_a_fillet_with_radius_per_edge() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+    let edges = json!([[20, 0, 10], [20, 30, 10]]);
+    run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1, "edge_radii": [1, 3], "tangent_chain": false, "name": "Round"}));
+    let left = |a: f64, b: f64| 12000.0 - (1.0 - PI / 4.0) * (a * a + b * b) * 40.0;
+    let off = 3.0 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let out = run(&mut s, "solid.resize", json!({"face": [20.0, 30.0 - off, 10.0 - off], "value": "2"}));
+    assert_eq!((out["old"].as_str(), out["new"].as_str()), (Some("3"), Some("2")), "{out}");
+    let solidcraft_doc::FeatureKind::Fillet { edge_radii, .. } = &s.doc.features[1].kind else { panic!("a fillet") };
+    assert_eq!(edge_radii.iter().map(|e| e.as_str()).collect::<Vec<_>>(), ["1", "2"]);
+    assert!(rel(volume(&mut s), left(1.0, 2.0)) < 1e-6, "{}", volume(&mut s));
+}
+
+/// Resize on a chamfer's face sets its distance: a 2 mm chamfer along 40 mm cuts 2 x 2 / 2 x 40.
+#[test]
+fn resize_sets_a_chamfers_distance() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[20, 0, 10]], "distance": 1, "tangent_chain": false}));
+    let out = run(&mut s, "solid.resize", json!({"face": [20.0, 0.5, 9.5], "value": "2"}));
+    assert_eq!(out["field"].as_str(), Some("distance"), "{out}");
+    assert!(rel(volume(&mut s), 12000.0 - 80.0) < 1e-6, "{}", volume(&mut s));
+}
+
+/// Resize on a hole's bore sets its diameter: the through hole of 6 mm in a 20 mm block grows to
+/// 8 mm, taking pi (4² - 3²) 20 mm³ more.
+#[test]
+fn resize_sets_a_holes_diameter() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    let id = run(&mut s, "solid.hole", json!({"position": [20, 15, 20], "diameter": 6, "name": "Bore"}))["feature"].as_u64().unwrap();
+    let v0 = volume(&mut s);
+    let out = run(&mut s, "solid.resize", json!({"face": [23, 15, 10], "value": "8"}));
+    assert_eq!((out["edited"].as_str(), out["field"].as_str(), out["new"].as_str()), (Some("Bore"), Some("diameter"), Some("8")), "{out}");
+    let solidcraft_doc::FeatureKind::Hole { diameter, .. } = &s.doc.feature(id).unwrap().kind else { panic!("a hole") };
+    assert_eq!(diameter.as_str(), "8");
+    assert_eq!(s.model.result(id).and_then(|r| r.error.clone()), None);
+    assert!(rel(v0 - volume(&mut s), PI * (16.0 - 9.0) * 20.0) < 1e-6, "{}", v0 - volume(&mut s));
+}
+
+/// One Resize is one undo step: undo gives back the design as it was.
+#[test]
+fn resize_is_one_undo_step() {
+    let mut s = rounded_box();
+    let before = s.doc.to_json();
+    run(&mut s, "solid.resize", json!({"face": on_front_round(1.0), "value": "3"}));
+    assert_ne!(s.doc.to_json(), before);
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// In an inch design a value with its own unit keeps it, and a bare number is in inches, as a
+/// number typed into the fillet is.
+#[test]
+fn resize_in_an_inch_design_keeps_a_typed_unit() {
+    let mut s = rounded_box();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let mm = |s: &Session| {
+        let solidcraft_doc::FeatureKind::Fillet { radius, .. } = &s.doc.features[1].kind else { panic!("a fillet") };
+        Document::eval_as_features(&s.doc.evaluation_values(), radius, solidcraft_doc::expr::Kind::Length).unwrap()
+    };
+    run(&mut s, "solid.resize", json!({"face": on_front_round(1.0), "value": "3 mm"}));
+    assert!((mm(&s) - 3.0).abs() < 1e-9, "{}", mm(&s));
+    run(&mut s, "solid.resize", json!({"face": on_front_round(3.0), "value": "0.1"}));
+    assert!((mm(&s) - 2.54).abs() < 1e-9, "{}", mm(&s));
+    assert!(rel(volume(&mut s), 12000.0 - (1.0 - PI / 4.0) * 2.54 * 2.54 * 40.0) < 1e-6, "{}", volume(&mut s));
+}
+
 /// Press Pull on a vertex chamfer's face changes its distances. It was refused: "that face is not a
 /// fillet's or a chamfer's".
 #[test]

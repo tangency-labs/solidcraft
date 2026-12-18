@@ -3992,14 +3992,7 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
             let new = match &f.kind {
                 FeatureKind::Fillet { edge_radii, .. } if !edge_radii.is_empty() => {
                     let mut radii = edge_radii.clone();
-                    let pressed = {
-                        let st = s.model.state();
-                        st.bodies
-                            .iter()
-                            .filter(|b| target_body.is_none_or(|t| b.name == t))
-                            .filter(|b| solidcraft_doc::naming::face_name_at_body(b, fp).as_deref() == Some(name.as_str()))
-                            .find_map(|b| solidcraft_doc::naming::blend_face_pick(b, fp, &f.edge_names))
-                    };
+                    let pressed = super::picked_round(s, fp, target_body, &name, &f.edge_names);
                     let Some((i, radius)) = pressed.and_then(|i| Some((i, radii.get_mut(i)?))) else {
                         return Err(bad(cmd, "which edge's round this is cannot be told: change the fillet's radii in the fillet itself"));
                     };
