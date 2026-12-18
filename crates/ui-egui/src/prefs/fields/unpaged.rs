@@ -129,6 +129,10 @@ macro_rules! unpaged_preferences {
             /// the last time a report offered it, kept for the next. Set by the box only; no Preferences
             /// page shows or resets it. Off until the person first ticks it.
             report_kernel_case: bool = false;
+            /// Drawn of the last row Add Drawing Revision added: its window opens with it for the next row,
+            /// in any design and across restarts, so a name is typed once. Set by the window; no
+            /// Preferences page shows or resets it. Empty until a row is added with one.
+            revision_drawn_last: String = String::new();
             /// Save as mesh: the last format (`stl` or `3mf`). Older versions also kept a "send to slicer"
             /// choice here (`save_mesh_send`, `save_mesh_slicer`); a settings file that still has them loads,
             /// and they are ignored.
