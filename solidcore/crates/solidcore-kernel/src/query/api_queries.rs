@@ -1247,6 +1247,155 @@ pub fn closest_to_members(
     })
 }
 
+/// How finely [`face_point_clear_of_edges`] narrows a stretch between a point too near the
+/// face's edges and one clear of them while it looks for the ways into the face: to this share
+/// of the margin. The way in it reads there is square to the edge however far past the margin
+/// the point lies, so only the answer itself is narrowed further, to a double's precision.
+const CLEAR_POINT_SHARE: f64 = 0.125;
+
+/// A point of face `face` of B-rep `brep` (known as `id`) near `near` that keeps clear of the
+/// face's edges, so a pick there finds the face alone (not upstream): the nearest such point past
+/// a straight or smoothly curved edge or a corner where two edges meet square, a clear point
+/// toward the face's inside past other corners. Clear means at least a margin from every edge of
+/// the face except its seams (which run between two sides of the face itself): `reach`, capped at
+/// half the clearance of the roomiest of the face's interior samples
+/// ([`face::interior_line_samples`], the middle of each interior interval of the face's
+/// constant-V and constant-U lines), so a face narrower than twice `reach` still has room. All on
+/// the exact surface, trims and edges ([`closest_to_members`]), never a tessellation. A sample
+/// whose clearance has no answer is left out.
+///
+/// The face's point nearest `near` when that is clear; else, from it toward the nearest clear
+/// sample, each step dropped back onto the face, the stretch is halved until it is no longer than
+/// [`CLEAR_POINT_SHARE`] of the margin, which gives a clear point `c`. The way from `c`'s nearest
+/// edge point to `c` runs into the face square to that edge; the same search from the face's
+/// point nearest `near` toward twice that way in from it, to a double's precision, gives the
+/// point the margin in from the edge straight across from the pick (a straight or smoothly
+/// curved edge). When that far point is not clear (a corner between edges), the clear point on
+/// the way from it to `c` gives the second edge's way in, and the search runs from the pick
+/// along both ways in, each by twice the margin the pick still lacks from its edge; when that
+/// point is not clear either, the clear point on the way from the pick to `c` is the answer.
+/// `None` when no point of the face is clear of its edges.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a `reach` that is not finite and positive; those of
+/// [`closest_to_members`], the face's topology and its interior samples.
+pub fn face_point_clear_of_edges(
+    k: &mut Kernel,
+    brep: &mut Brep,
+    id: BrepId,
+    face_id: FaceId,
+    near: Point3,
+    reach: f64,
+) -> Result<Option<Point3>> {
+    if !(reach.is_finite() && reach > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a clear point's reach is finite and positive",
+        ));
+    }
+    let mut edges = Vec::new();
+    for e in crate::topology::topology_traverser::face_edges(brep, face_id)? {
+        if !crate::topology::vertex::is_seam_edge(brep, e)? && !edges.contains(&e) {
+            edges.push(e);
+        }
+    }
+    let on_face = |k: &mut Kernel, b: &mut Brep, p: Point3| {
+        closest_to_members(k, b, id, &[face_id], &[], Probe::Point(p)).map(|c| c.on_members)
+    };
+    // The distance from `p` to the face's edges and the edge point nearest it.
+    let clearance = |k: &mut Kernel, b: &mut Brep, p: Point3| -> Result<(f64, Point3)> {
+        if edges.is_empty() {
+            return Ok((f64::INFINITY, p));
+        }
+        closest_to_members(k, b, id, &[], &edges, Probe::Point(p))
+            .map(|c| (c.distance, c.on_members))
+    };
+    let start = on_face(k, brep, near)?;
+    let (at_start, _) = clearance(k, brep, start)?;
+    if at_start >= reach {
+        return Ok(Some(start));
+    }
+    let mut samples = Vec::new();
+    let mut room = at_start;
+    // A sample whose clearance has no answer is left out, so one awkward point of the face does
+    // not cost the whole answer; a stop or an unported path still ends the query.
+    for s in face::interior_line_samples(k, brep, face_id, 0.5)? {
+        let c = match clearance(k, brep, s) {
+            Ok((c, _)) => c,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => continue,
+        };
+        room = room.max(c);
+        samples.push((s, c));
+    }
+    if room.is_nan() || room <= 0.0 {
+        return Ok(None);
+    }
+    let margin = reach.min(0.5 * room);
+    if at_start >= margin {
+        return Ok(Some(start));
+    }
+    let Some(sample) = samples
+        .iter()
+        .filter(|(_, c)| *c >= margin)
+        .map(|(s, _)| *s)
+        .min_by(|a, b| a.distance(start).total_cmp(&b.distance(start)))
+    else {
+        return Ok(None);
+    };
+    // The clear point nearest `outside` (not clear) on the way to `inside` (clear), the stretch
+    // halved till it is no longer than `to` (0 for a double's precision). Each halving halves the
+    // stretch on a flat face; on a curved one the drop onto the face may lengthen it again, so the
+    // halvings stop at a double's precision either way.
+    let narrow =
+        |k: &mut Kernel, b: &mut Brep, mut outside: Point3, mut inside: Point3, to: f64| {
+            for _ in 0..f64::MANTISSA_DIGITS {
+                if outside.distance(inside) <= to {
+                    break;
+                }
+                let mid = on_face(k, b, (outside + inside) * 0.5)?;
+                if clearance(k, b, mid)?.0 >= margin {
+                    inside = mid;
+                } else {
+                    outside = mid;
+                }
+            }
+            Ok::<_, SolidError>(inside)
+        };
+    let rough = CLEAR_POINT_SHARE * margin;
+    let clear = narrow(k, brep, start, sample, rough)?;
+    // From `clear`'s nearest edge point to it is the way into the face, square to that edge; a
+    // point twice that far in from `start` is clear past a straight or smoothly curved edge, and
+    // the stretch to it crosses the margin straight across from the pick.
+    let (_, foot) = clearance(k, brep, clear)?;
+    let inward = (clear - foot) * 2.0;
+    let across = on_face(k, brep, start + inward)?;
+    if clearance(k, brep, across)?.0 >= margin {
+        return narrow(k, brep, start, across, 0.0).map(Some);
+    }
+    // A corner: the point straight across lies too near a second edge. The clear point on the
+    // way from it to `clear` gives that edge's way in the same way. Past a square corner the
+    // nearest clear point lies, from `start`, along each way in by the margin `start` still
+    // lacks from that edge (none when it is that far in already); the stretch to twice that
+    // crosses the margin of both edges at once, there.
+    let beside = narrow(k, brep, across, clear, rough)?;
+    let (_, foot_beside) = clearance(k, brep, beside)?;
+    let lacking = |inside: Point3, edge: Point3| {
+        (inside - edge)
+            .length_and_unit()
+            .map(|(_, unit)| unit * (2.0 * (margin - start.distance_along(edge, unit)).max(0.0)))
+    };
+    let (Some(first), Some(second)) = (lacking(clear, foot), lacking(beside, foot_beside)) else {
+        return narrow(k, brep, start, clear, 0.0).map(Some);
+    };
+    let corner = on_face(k, brep, start + first + second)?;
+    if clearance(k, brep, corner)?.0 >= margin {
+        return narrow(k, brep, start, corner, 0.0).map(Some);
+    }
+    narrow(k, brep, start, clear, 0.0).map(Some)
+}
+
 /// The minimum distance between two sets of trimmed faces of one B-rep, including their
 /// boundary edges and vertices. Both witnesses are evaluated on the exact geometry named by
 /// the topology solver's solution; no tessellation supplies a point or limits the search.
@@ -1955,6 +2104,25 @@ pub fn curve_point_at_arc_length(
     })
 }
 
+/// `curve`'s arc length over `interval` and the point halfway along it: [`curve_arc_length`],
+/// then [`curve_point_at_arc_length`] at half that length from the start. `Ok(None)` where the
+/// length is not finite and positive or the point is not finite.
+///
+/// # Errors
+/// Those of [`curve_arc_length`] and [`curve_point_at_arc_length`].
+pub fn curve_length_and_midpoint(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+) -> Result<Option<(f64, Point3)>> {
+    let length = curve_arc_length(k, curve, interval)?;
+    if !(length.is_finite() && length > 0.0) {
+        return Ok(None);
+    }
+    let mid = curve_point_at_arc_length(k, curve, interval, false, length * 0.5)?.point;
+    Ok((mid.x.is_finite() && mid.y.is_finite() && mid.z.is_finite()).then_some((length, mid)))
+}
+
 /// Measure `curve`'s total arc length over `interval` and sample it at each fraction in
 /// `fractions` (clamped to `[0, 1]`).
 ///
@@ -2187,11 +2355,8 @@ pub fn tangent_contact_circle_circle_2d(
 ///
 /// [`SolidError::InvalidInput`] for a non-finite coordinate.
 pub fn box_max_distance_to_point(a: Point3, b: Point3, point: Point3) -> Result<f64> {
-    let finite = |p: Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
-    if !finite(a) || !finite(b) || !finite(point) {
-        return Err(SolidError::invalid_input(OP, "non-finite point"));
-    }
-    Ok(Extent3d::from_points(a, b).max_distance_to_point(point))
+    cad_geom::vector::box_max_distance_to_point(a.to_array(), b.to_array(), point.to_array())
+        .ok_or_else(|| SolidError::invalid_input(OP, "non-finite point"))
 }
 
 /// The distance from vertex `id`'s point to `point`, as [`point_distance`] (not
@@ -4347,6 +4512,77 @@ mod tests {
         // Invalid inputs are refused cleanly.
         assert!(curve_point_at_arc_length(&k, &line, &ivl, false, -1.0).is_err());
         assert!(curve_point_at_arc_length(&k, &line, &ivl, false, f64::NAN).is_err());
+    }
+
+    /// `curve_length_and_midpoint` gives, to the bit, what `curve_arc_length` and then
+    /// `curve_point_at_arc_length` at half that length give, each on a kernel of its own, on a
+    /// line, an arc, a polyline and a cubic B-spline; `None` for an interval of no length.
+    #[test]
+    fn curve_length_and_midpoint_is_the_two_queries_in_turn() {
+        let frame = crate::eval::Frame {
+            origin: [1.0, 2.0, 3.0],
+            x_axis: [1.0, 0.0, 0.0],
+            y_axis: [0.0, 1.0, 0.0],
+        };
+        let cases = [
+            (
+                crate::eval::Curve::Line {
+                    start: [0.0, 0.0, 0.0],
+                    end: [40.0, 3.0, 1.0],
+                },
+                [0.0, 1.0],
+            ),
+            (
+                crate::eval::Curve::Circle { frame, radius: 4.0 },
+                [0.3, core::f64::consts::PI],
+            ),
+            (
+                crate::eval::Curve::Polyline {
+                    points: vec![[0.0, 0.0, 0.0], [3.0, 0.0, 0.0], [3.0, 4.0, 0.0]],
+                },
+                [0.0, 2.0],
+            ),
+            (
+                crate::eval::Curve::Spline {
+                    knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+                    points: vec![
+                        [0.0, 0.0, 0.0],
+                        [10.0, 5.0, 0.0],
+                        [20.0, -3.0, 2.0],
+                        [30.0, 4.0, 1.0],
+                    ],
+                },
+                [0.0, 1.0],
+            ),
+        ];
+        let bits = |l: f64, p: Point3| (l.to_bits(), [p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]);
+        for (case, (record, range)) in cases.iter().enumerate() {
+            let made = |k: &Kernel| {
+                crate::curve::from_parameters::from_parameters(k, record, *range).unwrap()
+            };
+            let (k1, k2, k3) = (Kernel::default(), Kernel::default(), Kernel::default());
+            let (m1, m2, m3) = (made(&k1), made(&k2), made(&k3));
+            let length = curve_arc_length(&k1, &m1.curve, &m1.interval).unwrap();
+            let mid = curve_point_at_arc_length(&k2, &m2.curve, &m2.interval, false, length * 0.5)
+                .unwrap()
+                .point;
+            let (l, p) = curve_length_and_midpoint(&k3, &m3.curve, &m3.interval)
+                .unwrap()
+                .unwrap();
+            assert_eq!(bits(l, p), bits(length, mid), "case {case}");
+        }
+        let k = Kernel::default();
+        let line = Curve::from(
+            crate::primitive::api_curves::create_line_segment(
+                Point3::new(0.0, 0.0, 0.0),
+                Point3::new(10.0, 0.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let none = Extent1d::from_min_max(0.5, 0.5);
+        assert!(curve_length_and_midpoint(&k, &line, &none)
+            .unwrap()
+            .is_none());
     }
 
     #[test]
