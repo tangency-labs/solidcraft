@@ -246,7 +246,7 @@ impl DylibKernel {
 
     /// A body handle the library made, held here.
     fn body(&self, handle: *mut SckBody) -> Arc<dyn HeldBody> {
-        Arc::new(DylibBody { lib: self.lib.clone(), handle, kept: Kept::default() })
+        Arc::new(DylibBody::new(self.lib.clone(), handle))
     }
 
     /// The library's handle of `b`, when this library holds it.
@@ -977,6 +977,9 @@ impl HeldKernel for DylibKernel {
 pub struct DylibBody {
     lib: Arc<Lib>,
     handle: *mut SckBody,
+    /// The library's hold on the body, shared with what outlives this value but needs the body
+    /// (an edge's curve, asked for points later).
+    held: Arc<Held>,
     /// The answers to the questions whose answer is fixed for the body ([`DylibBody::query_kept`]).
     kept: Kept,
 }
@@ -998,10 +1001,29 @@ unsafe impl Send for DylibBody {}
 // SAFETY: as for Send.
 unsafe impl Sync for DylibBody {}
 
-impl Drop for DylibBody {
+/// The library's hold on one body, released when its last holder drops.
+#[derive(Debug)]
+struct Held {
+    lib: Arc<Lib>,
+    handle: *mut SckBody,
+}
+
+// SAFETY: as for DylibBody: the handle is only passed back to the library that made it.
+unsafe impl Send for Held {}
+// SAFETY: as for Send.
+unsafe impl Sync for Held {}
+
+impl Drop for Held {
     fn drop(&mut self) {
         // SAFETY: released once, by the library that made it.
         unsafe { (self.lib.table.body_release)(self.handle) };
+    }
+}
+
+impl DylibBody {
+    /// The body behind a handle `lib` made, held here.
+    fn new(lib: Arc<Lib>, handle: *mut SckBody) -> DylibBody {
+        DylibBody { held: Arc::new(Held { lib: lib.clone(), handle }), lib, handle, kept: Kept::default() }
     }
 }
 
@@ -1221,10 +1243,9 @@ impl HeldBody for DylibBody {
     }
 
     fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
-        let got: Result<(u64, [f64; 2], HeldCurveKind, Option<EdgeExact>), BackendError> = self.query(query::EDGE_CURVE, &(edge,))?;
-        Some(got.map(|(obj, interval, kind, exact)| {
-            Box::new(DylibCurve { obj: DylibObj { lib: self.lib.clone(), obj: obj as usize as *mut SckObj }, interval, kind, exact })
-                as Box<dyn HeldCurve>
+        let got: Result<([f64; 2], HeldCurveKind, Option<EdgeExact>), BackendError> = self.query_kept(query::EDGE_CURVE, &(edge,))?;
+        Some(got.map(|(interval, kind, exact)| {
+            Box::new(DylibCurve { body: self.held.clone(), edge, interval, kind, exact, obj: std::sync::OnceLock::new() }) as Box<dyn HeldCurve>
         }))
     }
 
@@ -1369,6 +1390,23 @@ impl HeldBody for DylibBody {
 
 // --- Every other question, by number ([`query`]) -------------------------------------------------
 
+/// Question `q` about the body `body` of `lib` (and `other`), its arguments encoded already.
+fn ask_body<T: serde::de::DeserializeOwned>(
+    lib: &Lib,
+    body: *const SckBody,
+    other: *const SckBody,
+    q: u32,
+    args: &[u8],
+) -> Option<Result<T, BackendError>> {
+    count(&QUERIES_ASKED, q);
+    let mut out = SckBytes::EMPTY;
+    let mut err = SckBytes::EMPTY;
+    // SAFETY: the table's function with this library's handles, readable arguments, writable outs.
+    let code = unsafe { (lib.table.body_query)(body, other, q, args.as_ptr(), args.len(), &raw mut out, &raw mut err) };
+    let bytes = take_bytes(lib, out);
+    Some(answer(lib, code, err)?.and_then(|()| uncbor(lib, &bytes)))
+}
+
 /// `v` as CBOR, the form the questions' arguments cross in.
 fn cbor<T: serde::Serialize + ?Sized>(v: &T) -> Vec<u8> {
     let mut bytes = Vec::new();
@@ -1400,13 +1438,7 @@ impl DylibBody {
 
     /// Question `q` with its arguments encoded already.
     fn ask_encoded<T: serde::de::DeserializeOwned>(&self, other: *const SckBody, q: u32, args: &[u8]) -> Option<Result<T, BackendError>> {
-        count(&QUERIES_ASKED, q);
-        let mut out = SckBytes::EMPTY;
-        let mut err = SckBytes::EMPTY;
-        // SAFETY: the table's function with this library's handles, readable arguments, writable outs.
-        let code = unsafe { (self.t().body_query)(self.h(), other, q, args.as_ptr(), args.len(), &raw mut out, &raw mut err) };
-        let bytes = take_bytes(&self.lib, out);
-        Some(answer(&self.lib, code, err)?.and_then(|()| uncbor(&self.lib, &bytes)))
+        ask_body(&self.lib, self.h(), other, q, args)
     }
 
     /// [`DylibBody::query`] for a question whose answer is fixed for the body (its topology, a
@@ -1444,7 +1476,7 @@ impl DylibBody {
 
     /// A body handle a question's answer handed out, held here.
     fn held(&self, handle: u64) -> Arc<dyn HeldBody> {
-        Arc::new(DylibBody { lib: self.lib.clone(), handle: handle as usize as *mut SckBody, kept: Kept::default() })
+        Arc::new(DylibBody::new(self.lib.clone(), handle as usize as *mut SckBody))
     }
 }
 
@@ -1496,13 +1528,33 @@ impl DylibObj {
     }
 }
 
-/// An edge's curve a library holds: its fixed answers, and its points asked of it.
+/// An edge's curve a library holds: its fixed answers, kept by the body, and its points asked of
+/// the library's curve, made the first time one is asked.
 #[derive(Debug)]
 struct DylibCurve {
-    obj: DylibObj,
+    body: Arc<Held>,
+    edge: u64,
     interval: [f64; 2],
     kind: HeldCurveKind,
     exact: Option<EdgeExact>,
+    obj: std::sync::OnceLock<Option<DylibObj>>,
+}
+
+impl DylibCurve {
+    /// The curve's point (`tangent` 0) or tangent (1) at `t`, from the library's curve.
+    fn eval(&self, t: f64, tangent: u8) -> Option<[f64; 3]> {
+        let obj = self
+            .obj
+            .get_or_init(|| {
+                let got: Result<u64, BackendError> =
+                    ask_body(&self.body.lib, self.body.handle, std::ptr::null(), query::EDGE_CURVE_OBJECT, &cbor(&(self.edge,)))?;
+                got.ok().map(|o| DylibObj { lib: self.body.lib.clone(), obj: o as usize as *mut SckObj })
+            })
+            .as_ref()?;
+        let mut out = [0.0; 3];
+        // SAFETY: the table's function with this library's curve object and a writable out.
+        (unsafe { (obj.lib.table.curve_eval)(obj.obj, t, tangent, &raw mut out) } == status::OK).then_some(out)
+    }
 }
 
 impl HeldCurve for DylibCurve {
@@ -1510,10 +1562,10 @@ impl HeldCurve for DylibCurve {
         self.interval
     }
     fn point(&self, t: f64) -> Option<[f64; 3]> {
-        self.obj.call::<Option<[f64; 3]>>(query::CURVE_POINT, &(t,)).flatten()
+        self.eval(t, 0)
     }
     fn tangent(&self, t: f64) -> Option<[f64; 3]> {
-        self.obj.call::<Option<[f64; 3]>>(query::CURVE_TANGENT, &(t,)).flatten()
+        self.eval(t, 1)
     }
     fn kind(&self) -> HeldCurveKind {
         self.kind

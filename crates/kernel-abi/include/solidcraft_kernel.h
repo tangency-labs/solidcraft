@@ -52,7 +52,7 @@ enum {
     SCK_Q_POINT_ON_FACE = 28, SCK_Q_POINT_WITHIN_FACE_OUTLINE = 29, SCK_Q_FACES_CLEAR_OF_RUN_ON = 30,
     SCK_Q_POINT_CLASSES = 31, SCK_Q_POINT_CLASS = 32, SCK_Q_FACE_NORMAL_AT = 33,
     SCK_Q_MATERIAL_SIDES_AT = 34, SCK_Q_EDGE_DATUM = 35, SCK_Q_REGION_CONTACTS = 36, SCK_Q_PARTS = 37,
-    SCK_Q_FIRE_RAYS = 38, SCK_Q_CHECK = 39,
+    SCK_Q_FIRE_RAYS = 38, SCK_Q_CHECK = 39, SCK_Q_EDGE_CURVE_OBJECT = 40,
     SCK_Q_EDGE_AT = 101, SCK_Q_EDGE_INTERVAL = 102, SCK_Q_EDGE_FACES = 103, SCK_Q_EDGE_IS_LINE = 104,
     SCK_Q_EDGE_POINTS = 105, SCK_Q_OUTLINE_STRETCHES = 106, SCK_Q_EDGE_DISTANCE = 107, SCK_Q_FACE_UV = 108,
     SCK_Q_FACE_NORMAL = 109, SCK_Q_FACE_CONTAINS = 110, SCK_Q_FACES_AT = 111, SCK_Q_FACES_AGAINST = 112,
@@ -140,6 +140,12 @@ typedef struct {
     SckStatus (*body_query)(const SckBody *body, const SckBody *other, uint32_t q, const uint8_t *args, size_t args_len, SckBytes *out, SckBytes *err);
     SckStatus (*obj_call)(const SckObj *obj, uint32_t q, const uint8_t *args, size_t args_len, SckBytes *out, SckBytes *err);
     void (*obj_release)(SckObj *obj);
+    /* a curve object's point (tangent 0) or tangent (1) at t, with no CBOR; SCK_NOT_TAKEN for none */
+    SckStatus (*curve_eval)(const SckObj *obj, double t, uint8_t tangent, double out[3]);
+    /* every other operation, by number (SCK_OP_*, crates/kernel-abi/src/lib.rs `op`): its bodies,
+     * CBOR arguments, the host's "one curve?" question for the call (or NULL), a CBOR answer in out */
+    SckStatus (*kernel_call)(uint32_t op, const SckBody *const *bodies, size_t n_bodies, const uint8_t *args, size_t args_len,
+                             uint8_t (*pred)(void *ctx, const uint8_t *args, size_t args_len), void *pred_ctx, SckBytes *out, SckBytes *err);
 } SckKernelV1;
 
 typedef const SckKernelV1 *(*SckEntryFn)(uint32_t host_major, uint32_t host_minor, const SckHost *host);

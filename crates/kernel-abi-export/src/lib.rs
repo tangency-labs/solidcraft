@@ -160,6 +160,7 @@ fn table(name: &'static str, version: &'static str, build: &'static str) -> SckK
         body_query,
         obj_call,
         obj_release,
+        curve_eval,
         kernel_call,
     }
 }
@@ -980,8 +981,11 @@ unsafe extern "C" fn body_query(
             query::EDGE_CURVE => {
                 let (e,): (u64,) = a!();
                 let curve = taken(b.edge_curve(e))?;
-                let fixed = (curve.interval(), curve.kind(), curve.exact());
-                given(out, (obj_number(Obj::Curve(curve)), fixed.0, fixed.1, fixed.2))
+                given(out, (curve.interval(), curve.kind(), curve.exact()))
+            }
+            query::EDGE_CURVE_OBJECT => {
+                let (e,): (u64,) = a!();
+                given(out, obj_number(Obj::Curve(taken(b.edge_curve(e))?)))
             }
             query::FACE_EXACT => {
                 let (f,): (u64,) = a!();
@@ -1611,5 +1615,15 @@ unsafe extern "C" fn kernel_call(
             }
             _ => Err(Fail::NotTaken),
         }
+    })
+}
+
+unsafe extern "C" fn curve_eval(obj: *const SckObj, t: f64, tangent: u8, out: *mut [f64; 3]) -> SckStatus {
+    guard("curve", std::ptr::null_mut(), || {
+        // SAFETY: a handle from `obj_number`, not yet released.
+        let Some(Obj::Curve(c)) = (unsafe { obj.cast::<Obj>().as_ref() }) else { return Err(invalid("curve")) };
+        let at = if tangent == 0 { c.point(t) } else { c.tangent(t) };
+        put(out, some(at)?);
+        Ok(())
     })
 }

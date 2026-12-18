@@ -101,7 +101,7 @@ pub struct SckBody {
 }
 
 /// Another thing the library holds for the host: a body's queries, opened once and asked many
-/// times ([`query::QUERIES`]), or an edge's curve ([`query::EDGE_CURVE`]). Opaque: the host only
+/// times ([`query::QUERIES`]), or an edge's curve ([`query::EDGE_CURVE_OBJECT`]). Opaque: the host only
 /// passes the pointer back to [`SckKernelV1::obj_call`] and frees it with
 /// [`SckKernelV1::obj_release`].
 #[repr(C)]
@@ -134,8 +134,8 @@ pub mod query {
     pub const FACE_PLANE: u32 = 6;
     /// `(face)` -> `Option<HeldPlane>`.
     pub const SKETCH_PLANE: u32 = 7;
-    /// `(edge)` -> `(curve object, interval, HeldCurveKind, Option<EdgeExact>)`: the curve's
-    /// fixed answers come with it; its points and tangents are [`CURVE_POINT`], [`CURVE_TANGENT`].
+    /// `(edge)` -> `(interval, HeldCurveKind, Option<EdgeExact>)`: the curve's fixed answers; its
+    /// points and tangents are asked of its object ([`EDGE_CURVE_OBJECT`], [`super::SckKernelV1::curve_eval`]).
     pub const EDGE_CURVE: u32 = 8;
     /// `(face)` -> `FaceExact`.
     pub const FACE_EXACT: u32 = 9;
@@ -200,6 +200,8 @@ pub mod query {
     pub const FIRE_RAYS: u32 = 38;
     /// `(Option<[face]>, Rigor)` -> `Option<String>`: none when valid, else why not.
     pub const CHECK: u32 = 39;
+    /// `(edge)` -> curve object: what [`super::SckKernelV1::curve_eval`] evaluates.
+    pub const EDGE_CURVE_OBJECT: u32 = 40;
 
     // --- A body's queries object ([`QUERIES`], [`super::SckKernelV1::obj_call`]) ---
     /// `(edge, t)` -> `Option<(point, derivative)>`.
@@ -244,7 +246,8 @@ pub mod query {
     /// `([(edge, span)], point, margin)` -> `bool`.
     pub const POINT_NEAR_EDGES: u32 = 120;
 
-    // --- An edge's curve object ([`EDGE_CURVE`], [`super::SckKernelV1::obj_call`]) ---
+    // --- An edge's curve object ([`EDGE_CURVE_OBJECT`], [`super::SckKernelV1::obj_call`]; the
+    // table's `curve_eval` answers the same without CBOR) ---
     /// `(t)` -> `Option<point>`.
     pub const CURVE_POINT: u32 = 201;
     /// `(t)` -> `Option<tangent>`.
@@ -550,6 +553,10 @@ pub struct SckKernelV1 {
     pub obj_call: unsafe extern "C" fn(obj: *const SckObj, q: u32, args: *const u8, args_len: usize, out: *mut SckBytes, err: Err) -> SckStatus,
     /// Drops the host's hold on an object.
     pub obj_release: unsafe extern "C" fn(obj: *mut SckObj),
+    /// A curve object's point (`tangent` 0) or tangent (1) at `t` in `out`; NOT_TAKEN where the
+    /// curve gives none. What [`query::CURVE_POINT`] answers, with no CBOR: the router asks it
+    /// thousands of times a feature.
+    pub curve_eval: unsafe extern "C" fn(obj: *const SckObj, t: f64, tangent: u8, out: *mut [f64; 3]) -> SckStatus,
     /// Every other operation, by number ([`op`]): its bodies, CBOR arguments, the host's question
     /// for the call (or none), a CBOR answer in `out`.
     pub kernel_call: unsafe extern "C" fn(
