@@ -6539,6 +6539,79 @@ mod tests {
         }
     }
 
+    /// The Tangent extension of [`short_quarter_cylinder`]'s edge at (0, 10) up to the plane
+    /// x = -3, worked out from its construction (solidcore-kernel `surface/extend.rs`: the
+    /// boundary piece mirrored, the extension at `b + s` is `L C(b - s)`). The arc's net is
+    /// (10, 0), (10, 10) of weight √2/2, (0, 10), homogeneous `H = w P`. `L` fixes the hyperplane
+    /// lifted from the plane x = 0 through the end point (normal to the last leg,
+    /// `nu = w1 H2 - w2 H1 = (-5√2, 0)`, `nu . nu = 50`, `n = (-5√2, 0, 0, 0)`) and reverses
+    /// `D = H2 - H1 = (-5√2, 10 - 5√2, 1 - √2/2)`: `x - 2 D (n . x) / 50`, that is `X' = -X`,
+    /// `Y' = Y + 10 k X`, `W' = W + k X` with `k = (√2 - 1) / 5`. A point (x, y) of the circle
+    /// goes to `(-x, y + 10 k x) / (1 + k x)`. That meets x = -3 where `x0 = 3 / (1 - 3 k)`, with
+    /// `1 + k x0 = 1 / (1 - 3 k)`, so the far edge lies on x = -3 at
+    /// `y = (y0 + 10 k x0) (1 - 3 k) = y0 (1 - 3 k) + 30 k = 9.3752012594`, `y0 = √(100 - x0²)`.
+    /// The image's speed in θ (x = 10 cos θ, y = 10 sin θ, w = 1 + k x) is
+    /// `√((10 sin θ)² + (10 cos θ + 100 k (1 - sin θ))²) / w²`, so the sheet's area is
+    /// `10 (5 π + ∫ speed from acos(x0 / 10) to π / 2) = 188.0081847058`, the integral by
+    /// Simpson's rule (2000 intervals, far inside 1e-9). Returns the far edge's y and the area.
+    fn tangent_up_to_minus_3() -> (f64, f64) {
+        let k = (2f64.sqrt() - 1.0) / 5.0;
+        let x0 = 3.0 / (1.0 - 3.0 * k);
+        let far_y = (100.0 - x0 * x0).sqrt() * (1.0 - 3.0 * k) + 30.0 * k;
+        let speed = |t: f64| {
+            let w = 1.0 + k * 10.0 * t.det_cos();
+            (10.0 * t.det_sin()).det_hypot(10.0 * t.det_cos() + 100.0 * k * (1.0 - t.det_sin())) / (w * w)
+        };
+        let (from, to, n) = ((x0 / 10.0).det_acos(), std::f64::consts::FRAC_PI_2, 2000);
+        let h = (to - from) / f64::from(n);
+        let inner: f64 = (1..n).map(|i| if i % 2 == 1 { 4.0 } else { 2.0 } * speed(from + f64::from(i) * h)).sum();
+        let length = (speed(from) + inner + speed(to)) * h / 3.0;
+        (far_y, 10.0 * (5.0 * std::f64::consts::PI + length))
+    }
+
+    /// "Sheet" as [`tangent_up_to_minus_3`] works it out: its area, and its far edge on x = -3 at
+    /// that y, from z = 0 to z = 10.
+    fn as_tangent_up_to_minus_3(s: &Session, when: &str) {
+        let (far_y, want) = tangent_up_to_minus_3();
+        let a = area(s, "Sheet");
+        assert!((a - want).abs() < 1e-9, "{when}: area {a} vs {want}");
+        let body = &s.world_state().unwrap().body("Sheet").unwrap().body;
+        let far: Vec<_> = (0..body.vertex_count()).filter_map(|i| body.vertex_point(i)).filter(|p| (p.x + 3.0).abs() < 1e-6).collect();
+        assert_eq!(far.len(), 2, "{when}: {far:?}");
+        for p in &far {
+            assert!((p.y - far_y).abs() < 1e-9 && (p.z.abs() < 1e-9 || (p.z - 10.0).abs() < 1e-9), "{when}: {p:?} vs y {far_y}");
+        }
+    }
+
+    /// #32273: SolidCraft 0.67.0 saved `extend-up-to-tangent-quarter-cylinder-0.67.0.sc` from
+    /// [`short_quarter_cylinder`] with its edge at (0, 10) extended in Tangent mode up to the plane
+    /// x = -3, when an extension up to a target was built 50 body sizes long first (866 mm here)
+    /// and cut back at the target. It built this one (area 188.00818470584855). This build starts
+    /// it near the target (3.75 mm here) and doubles it while it misses. A Tangent extension is
+    /// the boundary piece mirrored, `L C(b - s)` for every `s` up to the length, whatever the
+    /// length (a longer one adds mirror steps only past the source's whole range, beyond the
+    /// cut), so the cut sheet is the same surface cut at the same place: as worked out, fresh and
+    /// saved. Opened, the design is shown as saved; its Offset results are rebuilt (the pending
+    /// result version `offset-extend-up-to-starts-at-the-target`), the rebuild finds nothing that
+    /// came out differently and says nothing, and the sheet stays as worked out.
+    #[test]
+    fn a_tangent_extension_up_to_a_plane_saved_by_0_67_0_rebuilds_to_the_same_sheet() {
+        let mut fresh = Session::default();
+        short_quarter_cylinder(&mut fresh);
+        let up_to = json!({"body": "Sheet", "edges": [[0, 10, 5]], "mode": "tangent", "up_to": {"origin": [-3, 0, 0], "normal": [1, 0, 0]}});
+        run(&mut fresh, "surface.extend", up_to);
+        as_tangent_up_to_minus_3(&fresh, "built here");
+
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-up-to-tangent-quarter-cylinder-0.67.0.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        as_tangent_up_to_minus_3(&opened, "shown as 0.67.0 saved it");
+        assert!(opened.recheck.is_some(), "0.67.0's Offset results are rebuilt");
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{said}");
+        as_tangent_up_to_minus_3(&opened, "rebuilt here");
+    }
+
     fn bbox(s: &Session, name: &str) -> solidcraft_geom::Aabb3 {
         solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().bbox
     }
