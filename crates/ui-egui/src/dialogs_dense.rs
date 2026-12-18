@@ -3880,25 +3880,29 @@ mod tests {
     /// Scale Uniform <-> Per axis keeps the factor while it is one factor for all three axes.
     #[test]
     fn a_scale_type_switch_keeps_the_factor_typed() {
-        let mut kind = Kind::Scale { factor: "2.5".into(), per_axis: true, factor_x: "1".into(), factor_y: "1".into(), factor_z: "1".into() };
+        let scale = |factor: &str, per_axis: bool, [x, y, z]: [&str; 3]| Kind::Scale {
+            factor: factor.into(),
+            per_axis,
+            factor_x: x.into(),
+            factor_y: y.into(),
+            factor_z: z.into(),
+        };
+        let factors = |kind: &Kind| match kind {
+            Kind::Scale { factor, factor_x, factor_y, factor_z, .. } => [factor, factor_x, factor_y, factor_z].map(String::clone),
+            _ => Default::default(),
+        };
+        let mut kind = scale("2.5", true, ["1", "1", "1"]);
         scale_type_switched(&mut kind, false);
-        assert!(matches!(&kind, Kind::Scale { factor_x, factor_y, factor_z, .. } if [factor_x, factor_y, factor_z] == ["2.5", "2.5", "2.5"]), "{kind:?}");
-        let Kind::Scale { per_axis, factor_y, .. } = &mut kind else { unreachable!() };
-        *per_axis = false;
-        *factor_y = "4".into();
+        assert_eq!(factors(&kind), ["2.5", "2.5", "2.5", "2.5"], "Uniform -> Per axis");
+        let mut kind = scale("2.5", false, ["2.5", "4", "2.5"]);
         scale_type_switched(&mut kind, true);
-        assert!(matches!(&kind, Kind::Scale { factor, .. } if factor == "2.5"), "uneven axes give no uniform factor");
-        let Kind::Scale { per_axis, factor, factor_y, .. } = &mut kind else { unreachable!() };
-        *factor_y = "2.5".into();
-        *factor = "3".into();
-        *per_axis = true;
+        assert_eq!(factors(&kind)[0], "2.5", "uneven axes give no uniform factor");
+        let mut kind = scale("3", true, ["2.5", "2.5", "2.5"]);
         scale_type_switched(&mut kind, true);
-        assert!(matches!(&kind, Kind::Scale { factor_x, .. } if factor_x == "2.5"), "no switch, nothing moves");
-        let Kind::Scale { per_axis, factor_x, factor_y, factor_z, .. } = &mut kind else { unreachable!() };
-        (*factor_x, *factor_y, *factor_z) = ("0.5".into(), "0.5".into(), "0.5".into());
-        *per_axis = false;
+        assert_eq!(factors(&kind), ["3", "2.5", "2.5", "2.5"], "no switch, nothing moves");
+        let mut kind = scale("3", false, ["0.5", "0.5", "0.5"]);
         scale_type_switched(&mut kind, true);
-        assert!(matches!(&kind, Kind::Scale { factor, .. } if factor == "0.5"), "{kind:?}");
+        assert_eq!(factors(&kind)[0], "0.5", "Per axis -> Uniform");
     }
 
     /// Variable and Spline both end at an End Radius: the one typed goes with a switch either
