@@ -44,8 +44,6 @@ const MAX_PIECES: usize = 330;
 /// What a stretch in pieces moves: found by [`plan`], applied by [`apply`].
 #[derive(Debug)]
 pub(crate) struct Pieces {
-    /// The body's tolerance.
-    tol: f64,
     /// The faces whose surfaces move, each by its translation.
     faces: Vec<(FaceId, Vec3)>,
     /// The vertices that move, each by its translation.
@@ -496,7 +494,6 @@ fn plan(k: &Kernel, b: &mut Brep, face: FaceId, t: Vec3, tol: f64) -> Result<Opt
         }
     }
     Ok(Some(Pieces {
-        tol,
         faces: moved_faces,
         vertices: moved_vertices,
         lines,
@@ -516,7 +513,7 @@ fn plan(k: &Kernel, b: &mut Brep, face: FaceId, t: Vec3, tol: f64) -> Result<Opt
 /// Those of the geometry transforms, the extensions, the trims and the validity check.
 pub(crate) fn apply(k: &mut Kernel, b: &mut Brep, pieces: &Pieces) -> Result<bool> {
     for &(f, r) in &pieces.grow {
-        if !grow_toward(k, b, f, r, pieces.tol)? {
+        if !grow_toward(k, b, f, r)? {
             return Ok(false);
         }
     }

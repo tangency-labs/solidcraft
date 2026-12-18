@@ -86,8 +86,6 @@ fn slip_across(b: &Brep, f: FaceId, t: Vec3) -> Result<Option<f64>> {
 pub(super) struct Stretch {
     /// The translation.
     t: Vec3,
-    /// The body's tolerance.
-    tol: f64,
     /// The faces that move: the moved face first, then the faces reached from it across
     /// tangent edges whose surfaces the translation changes.
     cap: Vec<FaceId>,
@@ -252,7 +250,6 @@ pub(super) fn plan(
     }
     Ok(Some(Stretch {
         t,
-        tol,
         cap,
         ring,
         growing,
@@ -451,27 +448,32 @@ fn retrim_and_check(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<bo
     Ok(valid && crate::topology::brep::p2::is_manifold_solid(b)?)
 }
 
-/// The ring face `f`'s surface extended by the translation's length (and a margin) across
-/// each side of its parameter box whose direction at the face is not square to it: a plane
+/// The ring face `f`'s surface extended by its reach across each side of its parameter box
+/// whose direction at the face is not square to it: a plane
 /// along `t` on the sides `t` crosses, a cylinder about `t` at its two ends. Each extension
 /// is exact ([`crate::surface::surface::Surface::extended_sides`]: straight rows continue
 /// as the same lines), and the face's box is widened to the extended surface's, which its
 /// trims are made within. Returns whether the surface was extended or needed none.
 ///
+/// The reach is derived, not a share of the move (`docs/offset-and-shell.md` §9.5): every
+/// point of the cap moves by `t`, so the moved boundary lies within `|t|` of a point of the
+/// face, so of its box; the face's boundary stands off its surface by up to the largest
+/// tolerance of its vertices and edges, which the reach adds.
+///
 /// # Errors
 ///
-/// Those of the evaluations and the extension.
+/// Those of the evaluations, the topology queries and the extension.
 fn grow_along(k: &Kernel, b: &mut Brep, f: FaceId, stretch: &Stretch) -> Result<bool> {
-    grow_toward(k, b, f, stretch.t, stretch.tol)
+    grow_toward(k, b, f, stretch.t)
 }
 
 /// The face `f`'s surface extended as [`grow_along`] extends it, for a move by `t` of the
-/// face's vertices along it (`tol` the body's tolerance).
+/// face's vertices along it: the reach is derived the same way, `|t|` and the stand-off.
 ///
 /// # Errors
 ///
 /// Those of the evaluations and the extension.
-fn grow_toward(k: &Kernel, b: &mut Brep, f: FaceId, t: Vec3, tol: f64) -> Result<bool> {
+fn grow_toward(k: &Kernel, b: &mut Brep, f: FaceId, t: Vec3) -> Result<bool> {
     let Some(face_surface) = crate::topology::face::p2::surface(b, f)? else {
         return Ok(false);
     };
@@ -501,7 +503,14 @@ fn grow_toward(k: &Kernel, b: &mut Brep, f: FaceId, t: Vec3, tol: f64) -> Result
     if sides.is_empty() {
         return Ok(true);
     }
-    let reach = t.length() * 1.01 + 10.0 * tol;
+    let mut stand_off = 0.0_f64;
+    for v in crate::topology::face::p4::vertices(b, f, None, false, None)? {
+        stand_off = stand_off.max(b.vertex(v)?.tolerance);
+    }
+    for e in face_edges(b, f)? {
+        stand_off = stand_off.max(b.edge(e)?.tolerance);
+    }
+    let reach = t.length() + stand_off;
     let grown = match along_its_axis(k, &surface, &dom, along, reach)? {
         Some(cylinder) => Ok(cylinder),
         None => surface
