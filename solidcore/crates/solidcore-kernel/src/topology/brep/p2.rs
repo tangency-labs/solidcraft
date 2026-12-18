@@ -581,6 +581,9 @@ pub fn create_missing_uv_trim_curves(k: &Kernel, b: &mut Brep) -> Result<()> {
     }
     for chunk in missing.chunks(PREWARM_CHUNK) {
         if k.memoize_curve_caches && chunk.len() >= 16 && !crate::beside::declines(k) {
+            // (the prewarm only fills the memos: a worker's failure, a cancel included, decides
+            // nothing; the walk below meets each use in order and fails where it fails, a
+            // cancel where one of its own steps sees it)
             if let Some(results) = crate::beside::work_beside(k, chunk.len(), |wk, i| {
                 if let Some(&eu) = chunk.get(i) {
                     eu3::prewarm_missing_uv_trim_curve(wk, b, eu)
@@ -588,16 +591,8 @@ pub fn create_missing_uv_trim_curves(k: &Kernel, b: &mut Brep) -> Result<()> {
                     Ok(())
                 }
             }) {
-                for (res, counted) in results {
+                for (_, counted) in results {
                     k.work_counters.add_counted(&counted);
-                    if let Err(
-                        e @ (SolidError::Cancelled { .. }
-                        | SolidError::OutOfFuel { .. }
-                        | SolidError::Unported { .. }),
-                    ) = res
-                    {
-                        return Err(e);
-                    }
                 }
             }
         }
@@ -4840,6 +4835,56 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The vendored `tests/data/issue_2621_solidcraft_m10_filleted_boss.smb`: a boss with a
+    /// filleted rim, whose curved faces' drops poll the kernel's cancel token.
+    fn filleted_boss(k: &mut Kernel) -> Brep {
+        use crate::topology::api_files::read_brep_from_file;
+        use crate::topology::brep::p10::TopologyEnv;
+        use crate::topology::topology::NotifyRecords;
+        let bytes = include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../solidcore/tests/data/issue_2621_solidcraft_m10_filleted_boss.smb"
+        ));
+        let fresh = Brep::new();
+        let mut store = AttributeStore::new();
+        let mut records = NotifyRecords::new();
+        let key_of = |e| fresh.owner_identity(e);
+        let mut env = TopologyEnv {
+            all_attributes: &[],
+            attributes: &mut store,
+            key_of: &key_of,
+            records: &mut records,
+            next_key: 1 << 50,
+        };
+        let mut b = read_brep_from_file(k, Some(bytes.to_vec()), false, false, &mut env).unwrap();
+        b.refresh_cached_topology();
+        b
+    }
+
+    /// With a plain cancel token set, the walk gives the failure a walk on one thread gives
+    /// (under a counting token, which works nothing beside it): the first use, whose face use
+    /// has no face, fails as invalid input, whatever the prewarm's workers met on later uses
+    /// (F94).
+    #[test]
+    fn create_missing_uv_trim_curves_keeps_the_first_failure_over_a_workers_cancel() {
+        let failure = |token: crate::kernel::CancelToken| {
+            let mut k = Kernel::default();
+            let mut b = filleted_boss(&mut k);
+            for eu in edgeuses(&b, None).unwrap() {
+                eu1::delete_uv_trim_curve(&mut b, eu).unwrap();
+            }
+            let first = edgeuses(&b, None).unwrap()[0];
+            let fu = eu1::faceuse(&b, first).unwrap().unwrap();
+            b.faceuse_mut(fu).unwrap().face = None;
+            token.cancel();
+            k.cancel = Some(token);
+            format!("{:?}", create_missing_uv_trim_curves(&k, &mut b))
+        };
+        let serial = failure(crate::kernel::CancelToken::after_polls(u64::MAX));
+        assert!(serial.contains("InvalidInput"), "{serial}");
+        assert_eq!(failure(crate::kernel::CancelToken::new()), serial);
     }
 
     #[test]
