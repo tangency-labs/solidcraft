@@ -1614,17 +1614,16 @@ fn issue_32352_equal_radius_corner_rounds_far_from_origin() {
 /// `d` reaches `c / k`, past which the front and right sides meet. What is taken is the
 /// integral over `u` of the top's area less that area: `(2 l - c k) d + (k^2 / 2 - 1) d^2`
 /// below the swallow and `2 l d - d^2 - c^2 / 2` past it, each term integrated in closed form.
+/// A definite integral over `[a, b]`, as [`mitred_chain_taken`]'s pieces.
+type Integral<'a> = Box<dyn Fn(f64, f64) -> f64 + 'a>;
+
 #[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 fn mitred_chain_taken(l: f64, c: f64, r: f64, chamfer: bool) -> f64 {
     let k = 2.0 - 2.0_f64.sqrt();
     let swallow = c / k;
     // the antiderivative of sqrt(r^2 - u^2)
     let s = |u: f64| 0.5 * (u * (r * r - u * u).max(0.0).sqrt() + r * r * (u / r).min(1.0).asin());
-    let (u_star, i1, i2): (
-        f64,
-        Box<dyn Fn(f64, f64) -> f64>,
-        Box<dyn Fn(f64, f64) -> f64>,
-    ) = if chamfer {
+    let (u_star, i1, i2): (f64, Integral<'_>, Integral<'_>) = if chamfer {
         (
             swallow.min(r),
             Box::new(|a: f64, b: f64| 0.5 * (b * b - a * a)),
