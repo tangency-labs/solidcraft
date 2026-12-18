@@ -26,25 +26,60 @@ fn stop_height(app: &SolveApp, d: &Dialog, plane: &cad_values::Plane, base: Vec3
     }
 }
 
+/// Cache a picked face's exact section, not its view-dependent wall.
+/// Reading all coplanar faces on every pointer sample can dwarf the preview.
+pub(crate) struct DraftFace {
+    source: std::sync::Weak<solidcraft_engine::doc::ModelState>,
+    body: String,
+    index: usize,
+    section: Option<(cad_values::Plane, Vec<cad_values::Region2>)>,
+}
+
+impl DraftFace {
+    fn read(state: &Arc<solidcraft_engine::doc::ModelState>, body: &str, index: usize) -> Self {
+        let section = state.body(body).and_then(|b| {
+            let support = b.body.planar_face(index)?;
+            let faces = solidcraft_engine::doc::kernel::planar_faces_on(&b.body, &support, b.body.tolerance().max(1e-9)).ok()?;
+            let regions = faces.into_iter().find(|f| f.face == index)?.regions;
+            Some((support, regions))
+        });
+        Self { source: Arc::downgrade(state), body: body.to_owned(), index, section }
+    }
+}
+
 /// Match the builder's profile union. A shared seam is not a wall, and
 /// selecting a hole's inner disk removes that hole from the draft limits.
 /// Mixed, open or generated thin-wall sections retain exact panel entry.
 fn draft_support(app: &mut SolveApp, base: Vec3) -> Option<(extrude::NeutralWall, (f64, f64))> {
     let d = app.dialog.as_ref()?;
     let items = &d.inputs.first()?.items;
-    let Sel::Profile { sketch, .. } = items.first()? else { return None };
-    let support = super::profile_plane(app, *sketch)?;
     let state = crate::open_meshing::session_world(&app.session);
-    let mut regions = items
-        .iter()
-        .map(|selected| {
-            let Sel::Profile { sketch: id, index } = selected else { return None };
-            if id != sketch {
-                return None;
+    let (support, mut regions) = match items.as_slice() {
+        [Sel::Face { body, index, .. }] => {
+            let cache = &mut app.viewport.drag_extrude.draft_face;
+            if cache.as_ref().is_none_or(|old| old.body != *body || old.index != *index || !std::ptr::eq(old.source.as_ptr(), Arc::as_ptr(&state))) {
+                *cache = Some(DraftFace::read(&state, body, *index));
             }
-            Some(&state.sketch(*id)?.profiles.get(*index)?.region)
-        })
-        .collect::<Option<Vec<_>>>()?;
+            let (support, regions) = cache.as_ref()?.section.as_ref()?;
+            (*support, regions.iter().collect::<Vec<_>>())
+        }
+        [Sel::Profile { sketch, .. }, ..] => {
+            let support = super::profile_plane(app, *sketch)?;
+            let sketch_state = state.sketch(*sketch)?;
+            let regions = items
+                .iter()
+                .map(|selected| {
+                    let Sel::Profile { sketch: id, index } = selected else { return None };
+                    if id != sketch {
+                        return None;
+                    }
+                    Some(&sketch_state.profiles.get(*index)?.region)
+                })
+                .collect::<Option<Vec<_>>>()?;
+            (support, regions)
+        }
+        _ => return None,
+    };
     let merged;
     if regions.len() > 1 {
         merged = solidcraft_engine::sketch::merge_regions(&regions.iter().copied().cloned().collect::<Vec<_>>());
@@ -282,22 +317,34 @@ impl Controls {
     }
 }
 
+/// A painted arrow is not empty canvas. Check the last displayed frame
+/// before navigation assigns Ctrl+primary to orbit instead of free drag.
+pub(crate) fn hit(app: &SolveApp, view: egui::Id, point: Pos2) -> bool {
+    let Some(c) = app.viewport.drag_extrude.controls.as_ref() else { return false };
+    let press = Press { view, point, owner: Owner::Primary, precision: PointerPrecision::Fine };
+    current_view(app, c, view) && !c.display.index.hits(press, |k| c.display.slot(k).is_some()).is_empty()
+}
+
+fn current_view(app: &SolveApp, c: &Controls, view: egui::Id) -> bool {
+    c.view == view
+        && c.design == crate::view_windows::focused_view(app)
+        && c.design == app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id)
+        && session::instance(app).as_ref() == Some(&c.instance)
+        && !app.viewport.card
+        && crate::view_windows::shows_tool(app)
+        && app.applying.is_none()
+}
+
 /// The popup can outlive the gesture that produced it. Its keys must
 /// still hit painted controls in the same design, view and dialog epoch.
 pub(crate) fn available(app: &SolveApp, press: Press, revision: u64, key: &Key) -> bool {
     let Some(c) = app.viewport.drag_extrude.controls.as_ref() else { return false };
     let Some(rect) = app.viewport.rect else { return false };
-    c.view == press.view
-        && c.design == crate::view_windows::focused_view(app)
-        && c.design == app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id)
-        && session::instance(app).as_ref() == Some(&key.instance)
+    current_view(app, c, press.view)
         && c.instance == key.instance
         && session::revision(app) == revision
         && !c.pending
         && c.router.drag().is_none()
-        && !app.viewport.card
-        && crate::view_windows::shows_tool(app)
-        && app.applying.is_none()
         && !crate::shell::covered(app, press.point)
         && !crate::canvas::owns_pointer(app, &crate::viewport::projection(app, rect), press.point)
         && c.display.index.hits(press, |k| c.display.slot(k).is_some()).contains(&key)
@@ -363,6 +410,15 @@ pub(crate) fn route(app: &mut SolveApp, ui: &egui::Ui, surface: &egui::Response,
         return false;
     }
     if !state.as_ref().is_some_and(|s| s.pending || s.router.drag().is_some()) {
+        // Through All becomes Distance on the first motion. Keep the
+        // original arrow's capture through release, even though Distance
+        // now has a shared presentation.
+        if ["sc_manipulator", "sc_manipulator2"].into_iter().any(|name| {
+            let id = egui::Id::unique(name);
+            crate::motion::primary_dragging(ui.ctx(), id) || ui.ctx().drag_stopped_id() == Some(id)
+        }) {
+            return false;
+        }
         let Some(display) = Presentation::new(app, view, *proj, &instance, pressed) else { return false };
         let (overlay, exact) = state.map(|s| (s.overlay, s.exact)).unwrap_or_default();
         state = Some(Controls {

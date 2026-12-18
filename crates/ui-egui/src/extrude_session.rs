@@ -18,7 +18,7 @@ struct Transaction {
     opened: u64,
     document: u64,
     mode: Mode,
-    picks: Vec<Vec<Sel>>,
+    picks: Vec<(&'static str, Vec<Sel>)>,
     pending: Option<PreviewTag>,
     edit: EditSession<Option<Dialog>>,
 }
@@ -48,12 +48,19 @@ fn mode(d: &Dialog) -> Option<Mode> {
     }
 }
 
+/// Target Bodies populated by Smart Extrude are derived from the drag,
+/// whereas the profile, extent references and explicit targets own it.
+fn picks(d: &Dialog) -> impl Iterator<Item = (&'static str, &[Sel])> {
+    let smart = matches!(d.kind, Kind::Extrude { auto_op: true, .. });
+    d.inputs.iter().filter(move |i| !smart || !crate::dialogs::targets::follows_default(i, &d.auto_targets)).map(|i| (i.label, i.items.as_slice()))
+}
+
 impl Transaction {
     fn matches(&self, app: &SolveApp, d: &Dialog) -> bool {
         self.opened == d.opened
             && self.document == app.session.revision
             && mode(d).as_ref() == Some(&self.mode)
-            && d.inputs.iter().map(|input| &input.items).eq(self.picks.iter())
+            && picks(d).eq(self.picks.iter().map(|(label, items)| (*label, items.as_slice())))
     }
 }
 
@@ -83,7 +90,7 @@ pub(crate) fn open(app: &mut SolveApp, canvas: &Node) -> Result<InstanceEpoch, S
         opened: d.opened,
         document: app.session.revision,
         mode: mode(d).ok_or("missing Extrude mode")?,
-        picks: d.inputs.iter().map(|input| input.items.clone()).collect(),
+        picks: picks(d).map(|(label, items)| (label, items.to_vec())).collect(),
         pending: preview(app).cloned(),
         edit,
     };

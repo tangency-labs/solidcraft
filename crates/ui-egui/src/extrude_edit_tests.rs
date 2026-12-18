@@ -3675,6 +3675,83 @@ fn extrude_exact_entry_keeps_secondary_and_surface_formulas_in_the_draft() {
     assert_eq!(h.app.session.undo.len(), undo);
 }
 
+/// Exercise placement failure with the live projection and a clip too small
+/// for even one editor. Keep the same host, field and revision throughout.
+fn tiny_offset_pane(h: &mut Harness, start: bool) {
+    let mut controls = h.app.viewport.drag_extrude.controls.take().unwrap();
+    let mut open = start.then_some(crate::extrude_fields::Slot::StartOffset);
+    let _ = h.ctx.run_ui(egui::RawInput { focused: true, ..Default::default() }, |ui| {
+        ui.set_clip_rect(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::Vec2::splat(1.)));
+        controls.exact_in_test_pane(&mut h.app, ui, open.take());
+    });
+    h.app.viewport.drag_extrude.controls = Some(controls);
+}
+
+fn offset_editor() -> Harness {
+    let mut h = Harness::new();
+    h.app.run("parameters.add", json!({"name":"wallrise","expression":"3 mm"})).unwrap();
+    let mut h = make_in(h, json!({"start_offset":"1 mm"}));
+    open(&mut h);
+    tiny_offset_pane(&mut h, true);
+    h.frames(3);
+    h
+}
+
+#[test]
+fn extrude_exact_entry_completion_takes_enter_without_submitting() {
+    use crate::extrude_fields::Slot;
+    let mut h = offset_editor();
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"wallri"})).unwrap();
+    h.frames(3);
+    assert!(h.widget("wallrise").is_some());
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.frames(2);
+    assert!(crate::canvas::extrude::editing(&h.app));
+    assert_eq!(Slot::StartOffset.source(h.app.dialog.as_ref().unwrap()), Some("1 mm"));
+    assert_eq!(h.app.session.undo.len(), undo);
+    h.step(&json!({"key":"Tab"})).unwrap();
+    h.frames(2);
+    assert_eq!(Slot::StartOffset.source(h.app.dialog.as_ref().unwrap()), Some("wallrise"));
+    assert!(!crate::canvas::extrude::editing(&h.app));
+}
+
+#[test]
+fn extrude_exact_entry_resumes_the_stepped_draft_after_clipping() {
+    use crate::extrude_fields::Slot;
+    let mut h = offset_editor();
+    let editor = h.ctx.memory(|m| m.focused()).unwrap();
+    h.step(&json!({"key":"ArrowUp"})).unwrap();
+    assert!(crate::canvas::extrude::editing(&h.app));
+    for _ in 0..3 {
+        tiny_offset_pane(&mut h, false);
+        assert!(!crate::extrude_session::can_apply(&h.app, h.app.dialog.as_ref().unwrap()));
+        assert_eq!(Slot::StartOffset.source(h.app.dialog.as_ref().unwrap()), Some("1 mm"));
+    }
+    h.frames(3);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(editor));
+    h.step(&json!({"key":"ArrowUp"})).unwrap();
+    h.step(&json!({"key":"Tab"})).unwrap();
+    h.frames(2);
+    assert_eq!(Slot::StartOffset.source(h.app.dialog.as_ref().unwrap()), Some("3 mm"));
+    assert!(!crate::canvas::extrude::editing(&h.app));
+}
+
+#[test]
+fn extrude_exact_entry_cancel_while_clipped_discards_only_the_buffer() {
+    let mut h = offset_editor();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"4 mm +"})).unwrap();
+    tiny_offset_pane(&mut h, false);
+    assert!(crate::canvas::extrude::editing(&h.app));
+    assert!(crate::canvas::extrude::cancel_gesture(&mut h.app));
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(crate::extrude_fields::Slot::StartOffset.source(d), Some("1 mm"));
+    assert!(crate::extrude_session::can_apply(&h.app, d));
+}
+
 fn coincident_extrude_handles() -> Harness {
     // Begin with a valid solid and overlap the arrows in the draft alone.
     let mut h = make(json!({"distance":"-27 mm","distance2":"15.5 mm"}));

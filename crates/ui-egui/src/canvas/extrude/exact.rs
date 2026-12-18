@@ -9,6 +9,7 @@ pub(super) struct Entry {
     slot: Slot,
     original: String,
     editor: Option<Editor>,
+    suspended: bool,
 }
 
 impl Entry {
@@ -49,7 +50,7 @@ pub(super) fn focus(controls: &mut Controls, app: &mut SolveApp, ctx: &egui::Con
     let Some(original) = slot.source(d).map(str::to_owned) else { return };
     d.focus = false;
     d.restore_value_focus = false;
-    controls.exact = Some(Entry { slot, original, editor: None });
+    controls.exact = Some(Entry { slot, original, editor: None, suspended: false });
     ctx.request_repaint();
 }
 
@@ -105,10 +106,23 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, controls: &mut Control
     }
     let labels: Vec<_> = items.iter().map(|(_, node, pivot, anchor, text)| Label { field: node, pivot: *pivot, anchor: *anchor, text }).collect();
     let result = controls.overlay.show(ui, &controls.instance, protected, &labels, entry.as_mut().and_then(|e| e.editor.as_mut()));
-    if let (Some(edit), Some(response)) = (entry, result.editor) {
-        let Some(editor) = &edit.editor else { return };
-        if response.lost_focus() {
-            if edit.dirty()
+    if let Some(mut edit) = entry {
+        let Some(response) = result.editor else {
+            // No room in the pane. Keep the unsubmitted buffer and let the
+            // usual source and revision checks decide if it can resume.
+            edit.suspended = true;
+            controls.exact = Some(edit);
+            return;
+        };
+        let Some(editor) = &mut edit.editor else { return };
+        let resumed = std::mem::take(&mut edit.suspended);
+        if resumed {
+            response.request_focus();
+        }
+        let completed = solidcraft_ui_kit::expressions(ui.ctx()).is_some_and(|adapter| adapter.complete(ui, &response, &mut editor.text));
+        let dirty = editor.text != edit.original;
+        if response.lost_focus() && !completed && !resumed {
+            if dirty
                 && !ui.input(|i| i.key_pressed(egui::Key::Escape))
                 && session::commit_expression(app, &display.node, edit.slot, &editor.text).is_err()
             {
@@ -116,7 +130,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, controls: &mut Control
                 controls.exact = Some(edit);
             }
         } else {
-            if edit.dirty() && edit.slot.evaluate(app, &editor.text).is_err() {
+            if dirty && edit.slot.evaluate(app, &editor.text).is_err() {
                 let t = solidcraft_theme::Tokens::get();
                 ui.painter().rect_stroke(response.rect, t.radius_sm, egui::Stroke::new(t.space_2, t.error), egui::StrokeKind::Inside);
             }
@@ -130,5 +144,15 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, controls: &mut Control
         && let Some(slot) = Slot::from_field(id)
     {
         focus(controls, app, ui.ctx(), slot, true);
+    }
+}
+
+#[cfg(test)]
+impl Controls {
+    pub(crate) fn exact_in_test_pane(&mut self, app: &mut SolveApp, ui: &mut egui::Ui, open: Option<Slot>) {
+        if let Some(slot) = open {
+            focus(self, app, ui.ctx(), slot, true);
+        }
+        show(app, ui, self, None);
     }
 }

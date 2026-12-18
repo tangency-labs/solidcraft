@@ -78,6 +78,7 @@ pub struct State {
     gesture: Option<Gesture>,
     pull: Option<Pull>,
     pub(crate) controls: Option<crate::canvas::extrude::Controls>,
+    pub(crate) draft_face: Option<crate::canvas::extrude::DraftFace>,
     /// Surface Extrude has no smart-distance state to cache its profile limits.
     pub(crate) surface_radii: Option<(Vec<cad_values::Region2>, (f64, f64))>,
     /// The step of the last pull, shown in the window until it closes.
