@@ -237,7 +237,7 @@ impl Brep {
     /// not: a ruled loft between circles drawn a quarter turn apart is then a hyperboloid
     /// (solidcore-ops' `LoftOptions`).
     pub fn loft_with(sections: &[Vec<Curve>], degree: u32, cap: bool, align_circle_seams: bool) -> Result<Brep> {
-        let r = core::sweep::loft(sections, degree, cap, align_circle_seams).map(Brep::made_core);
+        let r = core::sweep::loft_with(sections, degree, cap, align_circle_seams).map(Brep::made_core);
         trace::made("loft", &[], &r, || {
             let sections = sections.iter().map(|s| trace::curves(s)).collect::<Vec<_>>();
             if align_circle_seams {

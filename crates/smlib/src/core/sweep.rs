@@ -751,10 +751,13 @@ pub(crate) fn sweep_placed(profile: &[Profile], path: &[Profile], frame: SweepFr
 /// sides are all flat as planar faces (the skin would make each side a B-spline surface, which
 /// nothing downstream takes for the plane it is, solidcraft#13331), and a side whose two lines
 /// are one (sections sharing an edge on their planes' common line, T-156) as no side.
-///
-/// `align_circle_seams` as [`solidcore_ops::sweep::LoftOptions`] takes it: `true` is solidcore's
-/// [`solidcore_ops::sweep::loft`]; `false` keeps each full circle's start as given.
-pub(crate) fn loft(sections: &[Vec<Profile>], degree: u32, cap: bool, align_circle_seams: bool) -> Result<Body> {
+pub(crate) fn loft(sections: &[Vec<Profile>], degree: u32, cap: bool) -> Result<Body> {
+    loft_with(sections, degree, cap, true)
+}
+
+/// [`loft`], `align_circle_seams` as [`solidcore_ops::sweep::LoftOptions`] takes it: `true` is
+/// [`loft`]; `false` keeps each full circle's start as given.
+pub(crate) fn loft_with(sections: &[Vec<Profile>], degree: u32, cap: bool, align_circle_seams: bool) -> Result<Body> {
     if sections.len() < 2 || sections.len() > MAX_CURVES || !(1..=3).contains(&degree) {
         return Err(Error::Argument);
     }
