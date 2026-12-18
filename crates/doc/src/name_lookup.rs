@@ -3850,6 +3850,18 @@ mod tests {
         assert!(hit.edge == i && !hit.on_point);
         assert_eq!(Some(hit.point), solidcraft_kernel::edge_middle(&body.body, i).unwrap());
         assert!(locate_edge(body, &format!("{name}~1"), far).is_err());
+        // Inward over the same chord by the reach plus half the sag: past reach of the exact rim
+        // (straight out is its nearest point), and the reach less half the sag from the chord,
+        // within reach of the polyline. The exact rim decides: the point is off it.
+        let inside = top + out * (50.0 - reach - sag / 2.0);
+        let exact = solidcraft_kernel::edge_distance(&body.body, i, inside).unwrap().unwrap();
+        assert!((exact - (reach + sag / 2.0)).abs() < 1e-9 && exact > reach, "{exact} off the exact rim, reach {reach}");
+        let polyline = m.edges[i].windows(2).map(|w| inside.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
+        assert!(polyline < reach, "the display polyline should lie within reach ({reach}) of the point: {polyline}");
+        let hit = locate_edge(body, &name, inside).unwrap();
+        assert!(hit.edge == i && !hit.on_point, "`{name}`: the point is past reach of the exact rim");
+        assert_eq!(Some(hit.point), solidcraft_kernel::edge_middle(&body.body, i).unwrap());
+        assert!(locate_edge(body, &format!("{name}~1"), inside).is_err());
     }
 
     fn blend_named_box(old_form_on_body: bool) -> ModelBody {
