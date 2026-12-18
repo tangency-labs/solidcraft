@@ -2,8 +2,8 @@
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
+use cad_values::Vec3;
 use serde_json::{Value, json};
-use solidcore_record::Vec3;
 use solidcraft_doc::{BomType, CollisionShape, Document, Mat, PhysicalOverride};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::inertia::{self, Tensor3};
@@ -11,7 +11,7 @@ use solidcraft_geom::inertia::{self, Tensor3};
 use crate::params::bad;
 use crate::schema::component::{
     BodyProperties, BoundingBox, InertiaAbout, OccurrencePlacement, OccurrencePropertiesResult, PhysicalOverrideSaved, PhysicalProperties,
-    PlacementPose, PropertiesResult, TotalProperties,
+    PlacementPose, PlacementRow, PropertiesResult, TotalProperties,
 };
 use crate::{Result, Session};
 
@@ -23,8 +23,8 @@ fn descendants(p: &Value, cmd: &str) -> Result<bool> {
     }
 }
 
-/// Principal moments this close (a share of the largest) count as equal: a round body's
-/// tessellation tells its two equal moments apart by about 1e-4, which turns their axes at random.
+/// Principal moments this close (a share of the largest) count as equal: a round mesh body's
+/// triangles tell its two equal moments apart by about 1e-4, which turns their axes at random.
 const EQUAL_MOMENTS: f64 = 1e-3;
 
 /// The point `about` asks for the inertia tensor about, if any.
@@ -95,28 +95,65 @@ pub(super) fn occurrence(s: &mut Session, p: &Value) -> Result<Value> {
             _ => return Err(bad(cmd, "occurrence has multiple placements; supply its `path`")),
         }
     };
-    let properties = measure(s, &doc, &path, descendants(p, cmd)?, about(p, cmd)?, cmd)?;
+    let with = with_placements(s, p, &path, cmd)?;
+    let properties = measure_together(s, &doc, &path, &with, descendants(p, cmd)?, about(p, cmd)?, cmd)?;
+    let placements = if with.is_empty() { Vec::new() } else { placement_rows(&doc, &properties, std::iter::once(&path).chain(&with)) };
     let name = doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone());
-    let placement = placement_frames(&doc, &path).map(|(local, world)| OccurrencePlacement { in_parent: pose(&local), world: pose(&world) });
-    super::reply(OccurrencePropertiesResult { occurrence: id, name, properties, placement, param_warnings: Vec::new() })
+    // Where the occurrence is shown and measured: pending moves, and inside a flexible occurrence
+    // of a linked subassembly the pose that occurrence has its copy in, as `measure` places it.
+    let placement = s
+        .occurrence_placement_with(&path, &s.uncaptured_moves())
+        .ok()
+        .map(|p| OccurrencePlacement { in_parent: pose(&p.local), world: pose(&p.world) });
+    super::reply(OccurrencePropertiesResult { occurrence: id, name, properties, placement, placements, param_warnings: Vec::new() })
 }
 
-/// The occurrence's own transform and its world transform, walking `path` on `doc` (pending
-/// moves already applied). `None` when the path does not match the tree.
-fn placement_frames(doc: &Document, path: &[u64]) -> Option<(Mat, Mat)> {
-    if path.is_empty() || path.len() > 64 {
-        return None;
+/// The most placements `with` takes: a selection, not a design's every placement.
+const MAX_WITH: usize = 256;
+
+/// The other placements `occurrence.properties` measures together with `first` (`with`: each a
+/// path of occurrence ids from the top of the design). One given twice, or the same as `first`,
+/// counts once; one inside another of them is refused, since its bodies would count twice.
+fn with_placements(s: &Session, p: &Value, first: &[u64], cmd: &str) -> Result<Vec<Vec<u64>>> {
+    let Some(value) = p.get("with") else { return Ok(Vec::new()) };
+    let listed = value.as_array().ok_or_else(|| bad(cmd, "`with` must be a list of placements, each a path of occurrence ids"))?;
+    if listed.len() > MAX_WITH {
+        return Err(bad(cmd, format!("`with` takes at most {MAX_WITH} placements")));
     }
-    let mut parent = 0u64;
-    let mut world = solidcraft_doc::IDENTITY;
-    let mut local = solidcraft_doc::IDENTITY;
-    for id in path {
-        let occurrence = doc.occurrences.iter().find(|o| o.id == *id && o.parent == parent)?;
-        local = occurrence.transform;
-        world = solidcraft_doc::mat_mul(&world, &local);
-        parent = occurrence.component;
+    let mut with: Vec<Vec<u64>> = Vec::new();
+    for item in listed {
+        let path = super::path_ids(item).map_err(|e| bad(cmd, format!("`with`: {e}")))?;
+        s.occurrence_placement(&path).map_err(|e| bad(cmd, format!("`with`: {e}")))?;
+        if path != first && !with.contains(&path) {
+            with.push(path);
+        }
     }
-    Some((local, world))
+    let all: Vec<&[u64]> = std::iter::once(first).chain(with.iter().map(Vec::as_slice)).collect();
+    for (i, a) in all.iter().enumerate() {
+        if all.iter().enumerate().any(|(j, b)| i != j && a.len() > b.len() && a.starts_with(b)) {
+            return Err(bad(cmd, format!("`with`: placement {a:?} is inside another of the placements measured, so its bodies would count twice")));
+        }
+    }
+    Ok(with)
+}
+
+/// One row per placement measured together: its name and what its bodies add to the totals.
+fn placement_rows<'a>(doc: &Document, properties: &PhysicalProperties, paths: impl Iterator<Item = &'a Vec<u64>>) -> Vec<PlacementRow> {
+    paths
+        .map(|path| {
+            let bodies: Vec<&BodyProperties> = properties.bodies.iter().filter(|b| b.path.starts_with(path)).collect();
+            let closed = bodies.iter().filter(|b| b.closed);
+            PlacementRow {
+                occurrence: path.last().copied().unwrap_or(0),
+                path: path.clone(),
+                name: path.last().and_then(|id| doc.occurrences.iter().find(|o| o.id == *id)).map(|o| o.name.clone()),
+                body_count: bodies.len(),
+                mass_g: closed.clone().filter_map(|b| b.mass_g).sum(),
+                volume_mm3: closed.filter_map(|b| b.volume_mm3).sum(),
+                area_mm2: bodies.iter().map(|b| b.area_mm2).sum(),
+            }
+        })
+        .collect()
 }
 
 /// One pose, in the form `occurrence.move` takes: position in mm, the rotation's axis and
@@ -320,6 +357,52 @@ pub(super) fn body_edge_lines(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"bodies": bodies, "show": show}))
 }
 
+pub(super) const BODY_TRIANGLE_EDGES_CONTRACT: crate::schema::TypedContract<crate::schema::component::BodyTriangleEdgesParams> =
+    crate::schema::TypedContract::new();
+
+/// Draw mesh bodies with or without each side of their triangles as a faint line (set per body,
+/// saved in the design): a mesh being inspected shows its triangles, the others keep their look.
+pub(super) fn body_triangle_edges(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "body.triangle_edges";
+    let bodies: Vec<String> = match (crate::params::str_(p, "body"), p.get("bodies").filter(|v| !v.is_null())) {
+        (Some(_), Some(_)) => return Err(bad(cmd, "give `body` or `bodies`, not both")),
+        (None, None) => return Err(bad(cmd, "give `body` or `bodies`")),
+        (Some(name), None) => vec![name.to_string()],
+        (None, Some(list)) => {
+            let list = list.as_array().ok_or_else(|| bad(cmd, "`bodies` must be a list of body names"))?;
+            list.iter()
+                .map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(cmd, "`bodies` must be a list of body names")))
+                .collect::<Result<_>>()?
+        }
+    };
+    if bodies.is_empty() {
+        return Err(bad(cmd, "`bodies` is empty"));
+    }
+    // One map of the model's bodies: a Select All can send tens of thousands of names.
+    let state = s.model.state();
+    let mesh: std::collections::HashMap<&str, bool> = state.bodies.iter().map(|b| (b.name.as_str(), b.body.is_mesh())).collect();
+    for name in &bodies {
+        match mesh.get(name.as_str()) {
+            None => return Err(bad(cmd, format!("no body `{name}`"))),
+            Some(false) => return Err(bad(cmd, format!("`{name}` is not a mesh body: only a mesh is drawn from triangles"))),
+            Some(true) => {}
+        }
+    }
+    let show = match p.get("show").filter(|v| !v.is_null()) {
+        None => true,
+        Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`show` must be true or false"))?,
+    };
+    let doc = s.doc_mut();
+    for b in &bodies {
+        if show {
+            doc.triangle_edge_bodies.insert(b.clone());
+        } else {
+            doc.triangle_edge_bodies.remove(b);
+        }
+    }
+    Ok(json!({"bodies": bodies, "show": show}))
+}
+
 pub(super) const PHYSICAL_OVERRIDE_CONTRACT: crate::schema::TypedContract<crate::schema::component::PhysicalOverrideParams> =
     crate::schema::TypedContract::new();
 
@@ -368,6 +451,20 @@ pub(super) fn physical_override(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, about: Option<Vec3>, cmd: &str) -> Result<PhysicalProperties> {
+    measure_together(s, doc, selected, &[], descendants, about, cmd)
+}
+
+/// [`measure`] of the placement `selected` and the placements `with` as one: every body under
+/// any of them once, the totals over them all.
+fn measure_together(
+    s: &Session,
+    doc: &Document,
+    selected: &[u64],
+    with: &[Vec<u64>],
+    descendants: bool,
+    about: Option<Vec3>,
+    cmd: &str,
+) -> Result<PhysicalProperties> {
     let state = s.model.state();
     let mut bodies = Vec::new();
     let (mut volume, mut area, mut mass) = (0.0, 0.0, 0.0);
@@ -379,14 +476,22 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
     let mut warnings: Vec<String> = Vec::new();
     // Bodies the kernel could not measure: left out, named here and in `warnings`.
     let mut unmeasured: Vec<String> = Vec::new();
-    // Closed bodies whose inertia is unknown (their mesh does not close): they leave the total's null.
+    // Closed bodies whose inertia is unknown (a mesh body whose mesh does not close, or a failed
+    // exact integration): they leave the total's null.
     let mut inertia_omitted: Vec<String> = Vec::new();
-    let selected_placements = if selected.is_empty() {
-        subtree(doc, (0, Vec::new(), solidcraft_doc::IDENTITY), descendants, cmd)?
+    // Each placement with how long the path of the placement it was asked under is.
+    let mut selected_placements: Vec<(u64, Vec<u64>, Mat, usize)> = Vec::new();
+    if selected.is_empty() {
+        selected_placements
+            .extend(subtree(doc, (0, Vec::new(), solidcraft_doc::IDENTITY), descendants, cmd)?.into_iter().map(|(c, p, m)| (c, p, m, 0)));
     } else {
-        let placement = s.occurrence_placement_with(selected, &s.uncaptured_moves()).map_err(|e| bad(cmd, e.to_string()))?;
-        subtree(doc, (placement.component, selected.to_vec(), placement.world), descendants, cmd)?
-    };
+        let moves = s.uncaptured_moves();
+        for root in std::iter::once(selected).chain(with.iter().map(Vec::as_slice)) {
+            let placement = s.occurrence_placement_with(root, &moves).map_err(|e| bad(cmd, e.to_string()))?;
+            let under = subtree(doc, (placement.component, root.to_vec(), placement.world), descendants, cmd)?;
+            selected_placements.extend(under.into_iter().map(|(c, p, m)| (c, p, m, root.len())));
+        }
+    }
     // As in the bill of materials, a placement that counts as a reference adds nothing, nor does
     // anything inside it; the one measured counts whatever its type.
     let reference: HashSet<u64> =
@@ -402,9 +507,10 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
     if watch.as_ref().is_some_and(|w| w.cancelled()) {
         return Err(bad(cmd, "cancelled"));
     }
-    // How each closed body's volume spreads about its centre of mass (#8095): one tessellation
-    // however often it is placed, which each placement then turns.
-    let components: BTreeSet<u64> = selected_placements.iter().map(|(component, _, _)| *component).collect();
+    // How each closed body's volume spreads about its centre of mass (#8095): measured once
+    // however often it is placed, which each placement then turns; on the exact surfaces, or the
+    // mesh of a body the kernel does not integrate (#27197).
+    let components: BTreeSet<u64> = selected_placements.iter().map(|(component, _, _, _)| *component).collect();
     let spread_bodies: Vec<usize> =
         components.iter().filter_map(|c| by_component.get(c)).flatten().filter(|(_, b)| b.is_closed()).map(|(i, _)| *i).collect();
     #[cfg(test)]
@@ -414,7 +520,7 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
             return None;
         }
         let body = state.bodies.get(i)?;
-        let mut measured = solidcraft_io::mass_properties(&body.body).ok().flatten()?;
+        let mut measured = solidcraft_io::inertia_properties(&body.body).ok().flatten()?;
         if let Some(sheet) = state.surface_sheets.iter().find(|sheet| sheet.body == body.definition_name()) {
             sheet.correct_perforation_mass_properties(&mut measured, &solidcraft_doc::IDENTITY).ok()?;
         }
@@ -434,8 +540,8 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
     }
     let mut active_paths: Vec<Vec<u64>> = Vec::new();
     let mut tasks: Vec<BodyTask<'_>> = Vec::new();
-    for (component, path, transform) in selected_placements {
-        if path.iter().skip(selected.len()).any(|id| reference.contains(id)) {
+    for (component, path, transform, asked) in selected_placements {
+        if path.iter().skip(asked).any(|id| reference.contains(id)) {
             continue;
         }
         placement_count += 1;
@@ -553,7 +659,7 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
         let density = doc.density(&body.name);
         let body_mass = body_volume * density / 1000.0;
         let closed = measured.closed;
-        // The mesh's spread with the exact mass, so the tensor agrees with the mass shown.
+        // The body's spread with the exact mass, so the tensor agrees with the mass shown.
         let body_inertia = spread
             .get(&index)
             .filter(|_| closed)
@@ -602,7 +708,7 @@ fn measure(s: &Session, doc: &Document, selected: &[u64], descendants: bool, abo
         return Err(bad(cmd, "center of mass exceeds supported numeric range"));
     }
     // About the centre of mass: each body's own tensor, plus its mass at its distance from that
-    // centre (parallel axes). Unknown when any closed body's mesh did not close.
+    // centre (parallel axes). Unknown when any closed body's inertia is.
     let at_centre = centroid.and_then(|c| {
         parts.iter().try_fold([[0.0f64; 3]; 3], |sum, (m, at, i)| {
             let i = inertia::shifted(&(*i)?, *m, *at - c);

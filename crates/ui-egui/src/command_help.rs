@@ -13,9 +13,18 @@ use crate::ui_kit::BackingTooltipExt as _;
 
 /// The commands that have help text. Each one needs a `help.<id>` message in the catalogs.
 pub const DOCUMENTED: &[&str] = &[
+    "annotation.cancel",
+    "annotation.datum.add",
+    "annotation.finish",
+    "annotation.frame.add",
+    "annotation.plane.add",
     "appearance.assign",
+    "assemble.begin",
+    "assemble.cancel",
+    "assemble.finish",
     "assembly.bom",
     "assembly.constraint.create",
+    "assembly.drag_scope",
     "canvas.decal",
     "canvas.edit",
     "canvas.insert",
@@ -69,8 +78,11 @@ pub const DOCUMENTED: &[&str] = &[
     "document.units",
     "drawing.export",
     "drawing.print",
+    "drawing.revision",
+    "drawing.revision_table",
     "drawing.sketch.create",
     "drawing.table.edit",
+    "drawing.view.break",
     "drawing.view.detail",
     "edit.checkpoint",
     "edit.restore_checkpoint",
@@ -80,27 +92,39 @@ pub const DOCUMENTED: &[&str] = &[
     "file.insert_mesh",
     "file.insert_step",
     "file.save_mesh",
+    "file.send_to_app",
     "file.send_to_slicer",
     "form.blend.export",
     "form.blend.import",
     "form.pipe",
+    "form.prototype.close",
+    "form.prototype.commit",
     "form.prototype.create",
+    "form.prototype.insert_edge",
+    "form.prototype.insert_points",
+    "form.prototype.make_symmetric",
+    "form.prototype.unweld",
     "form.prototype.validate",
+    "form.prototype.weld",
     "form.refined_weld",
     "form.repair",
     "form.surface",
     "frame.end_cap",
+    "frame.end_plate",
     "frame.gusset",
     "frame.member",
     "frame.plate",
     "frame.rotate_member",
     "frame.trim",
+    "gear.edit",
+    "gear.insert",
     "generator.insert",
     "inspect.accessibility",
     "inspect.center_of_mass",
     "inspect.colored_components",
     "inspect.compare",
     "inspect.continuity",
+    "inspect.control_net",
     "inspect.curvature_comb",
     "inspect.curvature_map",
     "inspect.draft",
@@ -109,7 +133,11 @@ pub const DOCUMENTED: &[&str] = &[
     "inspect.isocurve",
     "inspect.measure",
     "inspect.minimum_radius",
+    "inspect.overhang",
     "inspect.section",
+    "inspect.socket_reach",
+    "inspect.surface_types",
+    "inspect.thickness",
     "inspect.zebra",
     "joint.as_built",
     "joint.cam",
@@ -139,6 +167,8 @@ pub const DOCUMENTED: &[&str] = &[
     "mesh.section_stack",
     "motion.study",
     "motion.trace",
+    "note.add",
+    "occurrence.align",
     "occurrence.ground",
     "occurrence.move",
     "panel.activate",
@@ -184,6 +214,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sheet.fold",
     "sheet.hardware",
     "sheet.hem",
+    "sheet.jog",
     "sheet.manage_rules",
     "sheet.path_flange",
     "sheet.perforate",
@@ -327,6 +358,7 @@ pub const DOCUMENTED: &[&str] = &[
     "solid.fillet",
     "solid.finger_joint",
     "solid.hole",
+    "solid.living_hinge",
     "solid.loft",
     "solid.mirror",
     "solid.move",
@@ -352,6 +384,7 @@ pub const DOCUMENTED: &[&str] = &[
     "solid.transform_face",
     "solid.vertex_chamfer",
     "solid.web",
+    "solid.wedge",
     "surface.blend",
     "surface.boundary",
     "surface.chamfer",
@@ -392,6 +425,7 @@ pub const DOCUMENTED: &[&str] = &[
     "view.navigation_bar",
     "view.parts_library",
     "view.rename",
+    "view.review",
     "view.ribbon_tabs_only",
     "view.save",
     "view.spin",
@@ -515,7 +549,7 @@ mod tests {
     /// Every command the ribbon offers people, gathered the way the toolbar lays out its panels. A
     /// planned command only says "not supported yet"; it gets its help when it is built.
     fn toolbar_commands() -> BTreeSet<&'static str> {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let mut ids = BTreeSet::new();
         for section in crate::workspace::SECTIONS {
             if let Some((commands, _)) = crate::workspace::layout(section.tab, section.panel, &specs) {
@@ -546,7 +580,7 @@ mod tests {
     #[test]
     fn every_documented_id_is_a_real_command() {
         for id in DOCUMENTED {
-            assert!(solidcraft_engine::find_command(id).is_some(), "{id} is not a command");
+            assert!(solidcraft_engine_app::find_command(id).is_some(), "{id} is not a command");
         }
         assert!(DOCUMENTED.is_sorted());
     }
@@ -558,7 +592,7 @@ mod tests {
         assert_eq!(english, wanted);
         for key in &english {
             let id = key.trim_start_matches("help.");
-            assert!(solidcraft_engine::find_command(id).is_some(), "{key} names no command");
+            assert!(solidcraft_engine_app::find_command(id).is_some(), "{key} names no command");
         }
     }
 

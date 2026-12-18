@@ -66,12 +66,16 @@ impl std::fmt::Debug for Resize {
 
 /// Resolve a whole definition, including bodies displayed through an occurrence path.
 pub fn component_for_bodies(app: &SolveApp, bodies: &[String]) -> Option<u64> {
+    component_for_bodies_where(app, bodies, |doc, c| doc.parts.contains_key(&c))
+}
+
+pub(crate) fn component_for_bodies_where(app: &SolveApp, bodies: &[String], wanted: impl Fn(&Document, u64) -> bool) -> Option<u64> {
     let state = crate::open_meshing::session_world(&app.session);
     let mut component = None;
     for name in bodies {
         let body = state.bodies.iter().find(|b| b.name == *name)?;
         let id = app.session.doc.model_body_component(body);
-        if !app.session.doc.parts.contains_key(&id) || component.is_some_and(|c| c != id) {
+        if !wanted(&app.session.doc, id) || component.is_some_and(|c| c != id) {
             return None;
         }
         component = Some(id);
@@ -80,9 +84,14 @@ pub fn component_for_bodies(app: &SolveApp, bodies: &[String]) -> Option<u64> {
 }
 
 pub fn selected_component(app: &SolveApp) -> Option<u64> {
+    selected_component_where(app, |doc, c| doc.parts.contains_key(&c))
+}
+
+/// The one component the selection stands for, if `wanted` accepts it.
+pub fn selected_component_where(app: &SolveApp, wanted: impl Fn(&Document, u64) -> bool) -> Option<u64> {
     if !app.session.has_selection() {
         let [id] = app.tree.picked_components.as_slice() else { return None };
-        return app.session.doc.parts.contains_key(id).then_some(*id);
+        return wanted(&app.session.doc, *id).then_some(*id);
     }
     let mut bodies = Vec::new();
     let mut component = None;
@@ -92,7 +101,7 @@ pub fn selected_component(app: &SolveApp) -> Option<u64> {
             Sel::Face { body, .. } | Sel::Edge { body, .. } | Sel::Vertex { body, .. } => bodies.push(body.clone()),
             Sel::Occurrence { path } => {
                 let id = app.session.occurrence_placement(path).ok()?.component;
-                if !app.session.doc.parts.contains_key(&id) || component.is_some_and(|c| c != id) {
+                if !wanted(&app.session.doc, id) || component.is_some_and(|c| c != id) {
                     return None;
                 }
                 component = Some(id);
@@ -101,7 +110,7 @@ pub fn selected_component(app: &SolveApp) -> Option<u64> {
         }
     }
     if !bodies.is_empty() {
-        let id = component_for_bodies(app, &bodies)?;
+        let id = component_for_bodies_where(app, &bodies, &wanted)?;
         if component.is_some_and(|c| c != id) {
             return None;
         }
@@ -253,7 +262,7 @@ pub fn commands(app: &SolveApp, k: &Resize) -> Result<Vec<(String, Value)>, Stri
 mod tests {
     use super::*;
     use crate::context_menu::{self, Target};
-    use solidcore_record::Vec3;
+    use cad_values::Vec3;
     use solidcraft_engine::Session;
     use solidcraft_engine::geom::MeshGeom;
 
@@ -477,7 +486,7 @@ mod tests {
         menu(&mut app, Target::Occurrence { path: vec![occurrence] });
         assert_eq!(editor(&app).component, id);
         assert!(component_for_bodies(&app, &["missing".into()]).is_none());
-        app.session.selection = vec![Sel::Body { name: body }, Sel::Plane { name: "XY".into() }];
+        app.session.selection = vec![Sel::Body { name: body }, Sel::Plane { name: "XY".into(), feature: None }];
         assert!(selected_component(&app).is_none());
         assert!(!context_menu::items(&app, &Target::Component { id: 0 }).iter().any(|i| i.id == "parts.resize"));
     }
@@ -507,6 +516,12 @@ mod tests {
             assert!(app.messages.iter().all(|m| !m.text.contains("must be an id or a name")));
         }
         app.session.selection.clear();
+        // Standard Parts looks the library over first, and Insert Part opens on the part picked
+        // there (`parts_gallery`).
+        app.start("parts.library");
+        assert!(app.parts_gallery.open, "the gallery, not the dialog, comes first");
+        app.parts_gallery.open = false;
+        app.parts_pick = Some(crate::parts_gallery::Pick { family: "hex_nut".into(), size: None, grade: None });
         app.start("parts.library");
         assert!(matches!(app.dialog.as_ref().map(|d| &d.kind), Some(Kind::Part(_))));
 
@@ -620,7 +635,7 @@ mod tests {
             apply(&mut app);
             assert_eq!(app.session.doc, before);
             assert_eq!(app.session.undo.len(), undo);
-            assert_eq!(app.session.doc.parts[&id].size, size);
+            assert_eq!(app.session.doc.parts[&id].size, size.trim());
         }
     }
 

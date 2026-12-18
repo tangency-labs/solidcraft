@@ -1,12 +1,13 @@
 //! The offer to turn Pencil mode on, the first time a pen is used: people with a pen don't know the
-//! mode exists, and it is what lets the pen select while fingers move the view. It works like the
+//! mode exists. It enables finger navigation and palm rejection; pen selection works either way.
+//! It works like the
 //! 3D mouse's calibration offer (`space_mouse_offer`): one of the shared toasts, gone after
 //! `SHOW_SECONDS` unless pointed at, hidden for the run when a status or computing toast comes up.
 //! A pen has no identity to remember, so it is offered once, ever: its close (×) and its button
 //! both record that (`pen_offered`).
 
 use crate::SolveApp;
-use crate::space_mouse_offer::{AWAY_SECONDS, SHOW_SECONDS, expired, input_blocked, status_up};
+use crate::space_mouse_offer::{SHOW_SECONDS, expired, input_blocked, status_up};
 
 /// What the offer keeps for this run.
 #[derive(Debug, Default)]
@@ -41,7 +42,7 @@ impl Action {
 /// Whether to offer Pencil mode: a pen has been used, Pencil mode is off, the offer hasn't been
 /// answered, and it hasn't gone for this run. No side effects.
 pub(crate) fn offerable(app: &SolveApp) -> bool {
-    app.pointers.pen_caps().pen && !app.preferences.pencil_mode && !app.preferences.pen_offered && !app.pen_offer.hidden
+    app.pointers.observed_pen_caps().pen && !app.preferences.pencil_mode && !app.preferences.pen_offered && !app.pen_offer.hidden
 }
 
 /// Whether the offer is due this frame, for the shared toast (`viewport::transient_messages`) to
@@ -55,9 +56,8 @@ pub fn due(app: &mut SolveApp, ctx: &egui::Context) -> bool {
         return false;
     }
     let now = ctx.input(|i| i.time);
-    let away = now - app.pen_offer.seen > AWAY_SECONDS;
+    let since = crate::ui_kit::present::notices::device_offer_start(app.pen_offer.since, app.pen_offer.seen, now);
     app.pen_offer.seen = now;
-    let since = app.pen_offer.since.filter(|_| !away).unwrap_or(now);
     app.pen_offer.since = Some(since);
     if expired(since, now) {
         app.pen_offer.hidden = true;
@@ -74,8 +74,8 @@ pub(crate) fn left(app: &SolveApp, ctx: &egui::Context) -> f32 {
 
 /// The toast was drawn at `rect`: a pointer on it keeps it from expiring.
 pub fn keep(app: &mut SolveApp, ctx: &egui::Context, rect: egui::Rect) {
-    if ctx.input(|i| i.pointer.hover_pos()).is_some_and(|pos| rect.contains(pos)) {
-        app.pen_offer.since = Some(ctx.input(|i| i.time));
+    if let Some(now) = crate::ui_kit::present::notices::hover_time(ctx, rect) {
+        app.pen_offer.since = Some(now);
     }
 }
 

@@ -79,10 +79,25 @@ use crate::nurbs::srf_adv::p6::SweepTrace;
 use crate::surface::procedural_blend::{BlendRef, NetScope};
 
 pub(crate) mod cylinder_section;
+pub mod meridian_separator;
 pub mod path;
 pub mod record;
+mod refined_net;
+
+/// Axial lift representation of the retained screw chart.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ScrewAxialLift {
+    /// The original rational quadratic support.
+    #[default]
+    Quadratic,
+    /// The compact rational cubic support.
+    Cubic,
+}
+pub mod screw_offset;
+pub mod section_order;
 
 pub use path::PathMotion;
+use screw_offset::ScrewOffsetSection;
 
 const OP_CREATE: &str = "surface::procedural_sweep::ProceduralSweep::create";
 const OP_MOTION: &str = "surface::procedural_sweep::ScrewMotion::new";
@@ -279,6 +294,25 @@ impl ScrewMotion {
         self.law.as_ref()
     }
 
+    /// Whether this motion has no radial displacement. A zero law still
+    /// records where the original builder partitioned the faces.
+    #[must_use]
+    pub fn has_zero_radial_displacement(&self) -> bool {
+        self.law()
+            .is_none_or(|law| law.offsets().iter().all(|value| *value == 0.0))
+    }
+
+    /// Preserve the rigid screw motion while removing a zero radial law.
+    #[must_use]
+    pub fn invariant_motion(&self) -> Option<Self> {
+        self.has_zero_radial_displacement().then_some(Self {
+            origin: self.origin,
+            axis: self.axis,
+            pitch: self.pitch,
+            law: None,
+        })
+    }
+
     /// Rodrigues: `v` turned right-handed about the axis by `a`.
     fn turn(&self, v: Vec3, a: f64) -> Vec3 {
         let k = self.axis;
@@ -327,6 +361,47 @@ pub enum Motion {
     Path(PathMotion),
 }
 
+/// The affine profile before a screw wall was moved along its normal.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct NormalOffsetSource {
+    /// Original line endpoints in world coordinates.
+    pub points: [Point3; 2],
+    /// Original profile parameters at the endpoints.
+    pub parameters: [f64; 2],
+    /// Signed distance in the source's profile and turn orientation.
+    pub distance: f64,
+}
+
+impl NormalOffsetSource {
+    /// The exact section of this source under `motion`.
+    ///
+    /// # Errors
+    /// An invalid source interval, or a radial law whose displacement has not been
+    /// absorbed into the source, or a singular section.
+    pub fn section(self, motion: &ScrewMotion) -> Result<ScrewOffsetSection> {
+        let [from, to] = self.parameters;
+        let width = to - from;
+        if !(width > 0.0 && width.is_finite()) || motion.law().is_some() {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "an affine screw offset needs finite ascending parameters and no radial law",
+            ));
+        }
+        let [start, end] = self.points;
+        ScrewOffsetSection::new(start, end, motion, self.distance)
+    }
+}
+
+#[derive(Debug, Clone)]
+struct NormalSection {
+    source: NormalOffsetSource,
+    exact: ScrewOffsetSection,
+    profile_bound: f64,
+    /// A refined net's bound to the ideal screw of the fitted profile. Set
+    /// along with that net, and cleared when its space coordinates change.
+    fitted_net_bound: Option<f64>,
+}
+
 /// A swept wall by its definition (module docs).
 #[derive(Clone)]
 pub struct ProceduralSweep {
@@ -341,6 +416,7 @@ pub struct ProceduralSweep {
     map: SweepMap,
     /// The definition is the wall's label only ([`ProceduralSweep::is_label`]).
     label: bool,
+    normal: Option<Box<NormalSection>>,
 }
 
 /// The derived text of the fields, and `label` only when it is set: a live definition's text,
@@ -357,6 +433,9 @@ impl std::fmt::Debug for ProceduralSweep {
             .field("map", &self.map);
         if self.label {
             d.field("label", &self.label);
+        }
+        if let Some(normal) = &self.normal {
+            d.field("normal_offset", &normal.source);
         }
         d.finish()
     }
@@ -378,7 +457,12 @@ impl crate::geom::content::Content for ProceduralSweep {
             bound,
             map,
             label,
+            normal,
         } = self;
+        if normal.is_some() {
+            // An offset wall needs its analytic section examined along with the net.
+            return None;
+        }
         let Motion::Screw(screw) = motion else {
             return None;
         };
@@ -632,8 +716,203 @@ impl ProceduralSweep {
             bound: 0.0,
             map: SweepMap::default(),
             label: false,
+            normal: None,
         };
         Ok(sweep)
+    }
+
+    /// A normal-offset wall on the net obtained by sweeping `profile` with this
+    /// motion and these stations. Reprove the fitted profile against `source`, and
+    /// add its pointwise error to the ordinary screw-net certificate. The net must
+    /// be built by the same screw construction as for [`Self::create`].
+    ///
+    /// # Errors
+    /// Those of [`Self::create`], or an invalid or uncertifiable offset section.
+    pub fn create_normal_offset(
+        profile: &BSplineCurve,
+        motion: ScrewMotion,
+        stations: &[f64],
+        halves: &[f64],
+        source: NormalOffsetSource,
+    ) -> Result<Self> {
+        let exact = source.section(&motion)?;
+        let mut sweep = Self::checked(profile, motion, stations, halves)?;
+        let profile_bound = exact.certify_profile(source.parameters, &sweep.profile)?;
+        sweep.normal = Some(Box::new(NormalSection {
+            source,
+            exact,
+            profile_bound,
+            fitted_net_bound: None,
+        }));
+        sweep.bound = sweep.certify()?;
+        Ok(sweep)
+    }
+
+    /// Build an invariant normal-offset wall's refined support in definition
+    /// coordinates. A requested subdivision reconstructs a saved representation;
+    /// otherwise the fit budget determines the subdivision count.
+    ///
+    /// # Errors
+    /// Invalid source data, a net exceeding its proof budget, or cancellation.
+    pub fn refined_normal_support(
+        &mut self,
+        k: &Kernel,
+        divisions: Option<usize>,
+        tolerance: f64,
+        station_limit: usize,
+        point_limit: usize,
+    ) -> Result<BSplineSurface> {
+        self.refined_normal_support_with_lift(
+            k,
+            divisions,
+            tolerance,
+            station_limit,
+            point_limit,
+            ScrewAxialLift::Quadratic,
+        )
+    }
+
+    /// Build a retained normal-offset support with a specified axial lift representation.
+    ///
+    /// Both representations keep the original angular chart. The degree is retained by the
+    /// control net and lets a reader rebuild older quadratic nets with their original coefficients.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::refined_normal_support`].
+    #[allow(clippy::too_many_arguments)] // The support budget and chart belong to the same build.
+    pub fn refined_normal_support_with_lift(
+        &mut self,
+        k: &Kernel,
+        divisions: Option<usize>,
+        tolerance: f64,
+        station_limit: usize,
+        point_limit: usize,
+        lift: ScrewAxialLift,
+    ) -> Result<BSplineSurface> {
+        if !(tolerance.is_finite() && tolerance > 0.0) {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "invalid screw refinement tolerance",
+            ));
+        }
+        let station_limit = station_limit.min(12_000);
+        let point_limit = point_limit.min(4_000_000);
+        let divisions = match divisions {
+            Some(n) => n,
+            None if lift == ScrewAxialLift::Cubic => {
+                refined_net::cubic_subdivisions(self, station_limit, tolerance * 0.5)?
+            }
+            None => refined_net::subdivisions(self, station_limit, tolerance * 0.5)?,
+        };
+        let refined = refined_net::build(k, self, divisions, station_limit, point_limit, lift)?;
+        if refined.normal_offset_error > tolerance {
+            return Err(SolidError::invalid_input(
+                OP_CREATE,
+                "the retained screw chart cannot meet the net tolerance",
+            ));
+        }
+        self.bound = refined.normal_offset_error;
+        if let Some(normal) = &mut self.normal {
+            normal.fitted_net_bound = Some(refined.fitted_profile_error);
+        }
+        Ok(refined.net)
+    }
+
+    /// Verify every saved control coefficient against the rebuilt screw net.
+    /// Correspondence requires the same knot vectors and positive weights.
+    /// Accept at most the ordinary construction's numerical error floor.
+    ///
+    /// # Errors
+    /// Invalid net coefficients or the unchecked reference's numerical floor.
+    pub fn matches_rebuilt_net(
+        &self,
+        saved: &BSplineSurface,
+        rebuilt: &BSplineSurface,
+    ) -> Result<bool> {
+        let (Some(a), Some(b)) = (saved.gw_nurb(), rebuilt.gw_nurb()) else {
+            return Ok(false);
+        };
+        let Some(gap) = refined_net::chart_distance(a, b)? else {
+            return Ok(false);
+        };
+        Ok(gap.hi <= self.floor()?)
+    }
+
+    /// The original source for a normal-offset wall.
+    #[must_use]
+    pub fn normal_offset_source(&self) -> Option<NormalOffsetSource> {
+        self.normal.as_ref().map(|n| n.source)
+    }
+
+    /// The retained affine source and its displacement. An ordinary straight
+    /// polynomial screw profile has the same source with zero displacement.
+    ///
+    /// # Errors
+    /// Those of reading the profile's canonical curve.
+    pub fn affine_screw_source(&self) -> Result<Option<NormalOffsetSource>> {
+        if self
+            .screw()
+            .is_none_or(|motion| !motion.has_zero_radial_displacement())
+        {
+            return Ok(None);
+        }
+        if let Some(source) = self.normal_offset_source() {
+            return Ok(Some(source));
+        }
+        let c = self.profile.canonical()?;
+        let ([a, b], [lo, hi]) = (c.control_points.as_slice(), c.knots.as_slice()) else {
+            return Ok(None);
+        };
+        if c.dim != 3 || c.degree != 1 || c.knot_multiplicities != [2, 2] || !c.weights.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(NormalOffsetSource {
+            points: [*a, *b],
+            parameters: [*lo, *hi],
+            distance: 0.0,
+        }))
+    }
+
+    /// Whether two affine screw support definitions give the same surface at the
+    /// same parameters over their shared turn interval.
+    ///
+    /// # Errors
+    /// Those of reading the retained sources.
+    pub fn same_affine_screw_chart(&self, other: &Self) -> Result<bool> {
+        if self.map != other.map || self.screw() != other.screw() {
+            return Ok(false);
+        }
+        let (Some(a), Some(b)) = (self.affine_screw_source()?, other.affine_screw_source()?) else {
+            return Ok(false);
+        };
+        if a != b {
+            return Ok(false);
+        }
+        let (Some(&a0), Some(&a1), Some(&b0), Some(&b1)) = (
+            self.stations.first(),
+            self.stations.last(),
+            other.stations.first(),
+            other.stations.last(),
+        ) else {
+            return Ok(false);
+        };
+        let lo = a0.max(b0);
+        let hi = a1.min(b1);
+        if !(lo < hi) {
+            return Ok(false);
+        }
+        let overlaps = |(pair, _): &(&[f64], &f64)| matches!(pair, [a, b] if *a < hi && *b > lo);
+        Ok(self
+            .stations
+            .windows(2)
+            .zip(&self.halves)
+            .filter(overlaps)
+            .eq(other
+                .stations
+                .windows(2)
+                .zip(&other.halves)
+                .filter(overlaps)))
     }
 
     /// The profile curve.
@@ -818,11 +1097,28 @@ impl ProceduralSweep {
         wt: Point2,
         first: bool,
     ) -> Result<(Vec3, Vec3, Vec3, Vec3)> {
-        let p = self
-            .profile
-            .evaluate(wt.x, usize::from(first), false, false)?;
-        let point = p.first().copied().unwrap_or(Vec3::ZERO);
-        let tangent = p.get(1).copied().unwrap_or(Vec3::ZERO);
+        let (point, tangent) = if let Some(normal) = &self.normal {
+            let [lo, hi] = normal.source.parameters;
+            let interval = self.profile.natural_interval();
+            if !wt.x.is_finite() {
+                return Err(SolidError::invalid_input(
+                    OP_EVAL,
+                    "a screw profile parameter must be finite",
+                ));
+            }
+            let w = wt.x.max(interval.min()).min(interval.max());
+            let width = hi - lo;
+            let (point, derivative) = normal.exact.evaluate((w - lo) / width)?;
+            (point, derivative / width)
+        } else {
+            let p = self
+                .profile
+                .evaluate(wt.x, usize::from(first), false, false)?;
+            (
+                p.first().copied().unwrap_or(Vec3::ZERO),
+                p.get(1).copied().unwrap_or(Vec3::ZERO),
+            )
+        };
         let (theta, rate) = self.turn_at(wt.y);
         let (first_t, last_t) = (
             self.stations.first().copied().unwrap_or(0.0),
@@ -935,6 +1231,9 @@ impl ProceduralSweep {
             exact = exact.max((lift * lift + offset * offset).sqrt().hi);
         }
         let bound = round_up(exact + self.floor()?);
+        let bound = self.normal.as_ref().map_or(bound, |n| {
+            (Ivl::from(bound) + Ivl::from(n.profile_bound)).hi
+        });
         if bound.is_finite() && bound > 0.0 {
             Ok(bound)
         } else {
@@ -1122,9 +1421,24 @@ impl ProceduralSweep {
             None => None,
         };
         *m = ScrewMotion::new(origin, axis, m.pitch * factor, law)?;
+        if let Some(normal) = &mut self.normal {
+            normal.fitted_net_bound = None;
+            normal.source.points = normal
+                .source
+                .points
+                .map(|p| rotate_n_move.transform_point(p * factor));
+            normal.source.distance *= factor;
+            normal.exact = normal.source.section(m)?;
+            normal.profile_bound = normal
+                .exact
+                .certify_profile(normal.source.parameters, &self.profile)?;
+        }
         self.bound = round_up(
             self.bound * factor * (1.0 + 3.0 * eta) + 12.0 * eta * (reach + self.bound) * factor,
         );
+        if self.normal.is_some() {
+            self.bound = self.bound.max(self.certify()?);
+        }
         Ok(())
     }
 
@@ -1136,6 +1450,9 @@ impl ProceduralSweep {
     /// Those of reading the net.
     pub(crate) fn add_motion_rounding(&mut self, net: &BSplineSurface) -> Result<()> {
         self.bound = round_up(self.bound + transform_rounding(net)?);
+        if let Some(normal) = &mut self.normal {
+            normal.fitted_net_bound = None;
+        }
         Ok(())
     }
 
@@ -1216,6 +1533,7 @@ impl ProceduralSweep {
                 ..SweepMap::default()
             },
             label: false,
+            normal: None,
         };
         Ok((sweep, net))
     }
@@ -1242,6 +1560,7 @@ impl ProceduralSweep {
                 ..SweepMap::default()
             },
             label: false,
+            normal: None,
         })
     }
 }
@@ -1602,6 +1921,108 @@ mod tests {
         assert_eq!(
             grid.u_count, 17,
             "8 quadratic path spans need 17 u control points"
+        );
+    }
+
+    /// SolidCraft #26253: the exact net of a 6 x 20 rectangle swept round a closed cross of
+    /// lines and twelve R6 quarter arcs certifies within `ZONE_TOL_3D` wherever the cross sits.
+    /// The path's derivative bounds are taken about a point of each span and the cells are
+    /// refined against the part's own size, so the cross 100 mm out and the same cross moved
+    /// a further 1000 mm certify the same bound, up to the rounding floor that grows with the
+    /// coordinates.
+    #[test]
+    fn path_exact_bound_does_not_grow_with_the_paths_distance_from_the_origin() {
+        use crate::curve::ellipse::{Ellipse, EllipseOptions};
+        use crate::geom::extent1d::Extent1d;
+        use crate::geom::tol::ZONE_TOL_3D;
+        use crate::kernel::KernelOptions;
+
+        let k = Kernel::new(&KernelOptions::default());
+        let r = 6.0_f64;
+        let (a, b) = (20.0_f64, 60.0_f64);
+        // a plus sign, arms 2a wide reaching b from its centre, counter-clockwise from the
+        // start of its first edge (+X): four concave and eight convex corners
+        let corners = [
+            [a, -a],
+            [b, -a],
+            [b, a],
+            [a, a],
+            [a, b],
+            [-a, b],
+            [-a, a],
+            [-b, a],
+            [-b, -a],
+            [-a, -a],
+            [-a, -b],
+            [a, -b],
+        ];
+        let sweep_at = |cx: f64| {
+            let p = |x: f64, y: f64| Point3::new(cx + x, y, 0.0);
+            let line = |s: Point3, e: Point3| BSplineCurve::create_line_segment(3, s, e).unwrap();
+            let n = corners.len();
+            let corner = |i: usize| corners[i % n];
+            let dir = |i: usize| {
+                let (s, e) = (corner(i), corner(i + 1));
+                let l = det::hypot(e[0] - s[0], e[1] - s[1]);
+                [(e[0] - s[0]) / l, (e[1] - s[1]) / l]
+            };
+            let mut parts = Vec::new();
+            for i in 0..n {
+                // edge i, trimmed by r at both ends, then the arc round corner i + 1
+                let (s, e, d1, d2) = (corner(i), corner(i + 1), dir(i), dir(i + 1));
+                parts.push(line(
+                    p(s[0] + r * d1[0], s[1] + r * d1[1]),
+                    p(e[0] - r * d1[0], e[1] - r * d1[1]),
+                ));
+                let c = p(e[0] - r * (d1[0] - d2[0]), e[1] - r * (d1[1] - d2[1]));
+                let arc = Ellipse::new_circle(
+                    &k,
+                    c,
+                    Vec3::new(-d2[0], -d2[1], 0.0),
+                    Vec3::new(d1[0], d1[1], 0.0),
+                    Extent1d::from_min_max(0.0, 90.0),
+                    r,
+                    &EllipseOptions::default(),
+                )
+                .unwrap();
+                parts.push(arc.base);
+            }
+            let path = BSplineCurve::create_by_joining(&mut parts, None).unwrap();
+            // the 6 x 20 rectangle across the path's start, which runs along +X, in the
+            // coordinates of the frame there (as `curve_sweep` gives it)
+            let q = |u: f64, v: f64| Point3::new(0.0, u, v);
+            let mut sides = vec![
+                line(q(-3.0, 0.0), q(3.0, 0.0)),
+                line(q(3.0, 0.0), q(3.0, 20.0)),
+                line(q(3.0, 20.0), q(-3.0, 20.0)),
+                line(q(-3.0, 20.0), q(-3.0, 0.0)),
+            ];
+            let profile = BSplineCurve::create_by_joining(&mut sides, None).unwrap();
+            ProceduralSweep::create_path_exact(&profile, &path, Vec3::new(0.0, 0.0, 1.0)).unwrap()
+        };
+
+        let (near, net) = sweep_at(100.0);
+        let (far, _) = sweep_at(1100.0);
+        assert_eq!(
+            net.control_point_net().unwrap().u_count,
+            49,
+            "24 quadratic path spans need 49 u control points"
+        );
+        for (at, s) in [("100 mm", &near), ("1100 mm", &far)] {
+            assert!(
+                s.bound() <= ZONE_TOL_3D,
+                "the cross {at} out certifies within ZONE_TOL_3D ({ZONE_TOL_3D:e}), got {:e}",
+                s.bound()
+            );
+        }
+        // what moving may add: the far net's rounding floor (coordinates under 1200 mm, the
+        // profile within 21 mm of the path) and as much again for rounding its cells' terms
+        let floor = path::rounding_floor(2.0 * 1200.0, 2.0 * 21.0);
+        assert!(
+            far.bound() <= near.bound() + floor,
+            "moving the cross 1000 mm keeps its bound: {:e} near, {:e} far",
+            near.bound(),
+            far.bound()
         );
     }
 }

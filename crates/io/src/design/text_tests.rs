@@ -31,6 +31,7 @@ fn mesh() -> MeshData {
         triangles: vec![0, 1, 2].into(),
         color: Some([0.25, 0.5, 0.75]),
         corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
     }
 }
 
@@ -87,7 +88,9 @@ fn a_container_prints_its_design_and_one_line_per_part() {
 fn a_preview_does_not_change_the_text() {
     let doc = design();
     let plain = write_design_container(&doc).unwrap();
-    let with = write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&DesignPreview { meshes: vec![mesh()] })).unwrap();
+    let with =
+        write_design_container_with_preview(&doc, DesignCompression::Fast, Some(&DesignPreview { meshes: vec![mesh()], ..Default::default() }))
+            .unwrap();
     assert!(PackageReader::new(std::io::Cursor::new(with.as_slice())).unwrap().has_part("cache/preview.bin"), "the preview is saved");
     assert_eq!(design_text(&with), design_text(&plain));
 }

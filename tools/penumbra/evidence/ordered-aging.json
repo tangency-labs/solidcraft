@@ -1,0 +1,200 @@
+{
+  "radeon": {
+    "base": {
+      "target_changed": 0,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "class-metal-refused-for-dielectric": {
+      "target_changed": 0,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "coverage-zero": {
+      "target_changed": 0,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "disabled": {
+      "target_changed": 0,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "dust-then-rust": {
+      "target_changed": 299,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "global": {
+      "target_changed": 299,
+      "untargeted_part_changed": 299,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "render.aging_chips": {
+      "target_changed": 299,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "render.aging_dust": {
+      "target_changed": 299,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "render.aging_fading": {
+      "target_changed": 299,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "render.aging_grime": {
+      "target_changed": 299,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "render.aging_patina": {
+      "target_changed": 299,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "render.aging_rust": {
+      "target_changed": 299,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "render.aging_scratches": {
+      "target_changed": 211,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "repeat": {
+      "target_changed": 299,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "rust-then-dust": {
+      "target_changed": 299,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "strength-zero": {
+      "target_changed": 0,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "layer_order_different_pixels": 299
+  },
+  "software": {
+    "base": {
+      "target_changed": 0,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "class-metal-refused-for-dielectric": {
+      "target_changed": 0,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "coverage-zero": {
+      "target_changed": 0,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "disabled": {
+      "target_changed": 0,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "dust-then-rust": {
+      "target_changed": 299,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "global": {
+      "target_changed": 299,
+      "untargeted_part_changed": 299,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "render.aging_chips": {
+      "target_changed": 299,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "render.aging_dust": {
+      "target_changed": 299,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "render.aging_fading": {
+      "target_changed": 299,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "render.aging_grime": {
+      "target_changed": 299,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "render.aging_patina": {
+      "target_changed": 299,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "render.aging_rust": {
+      "target_changed": 299,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "render.aging_scratches": {
+      "target_changed": 211,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "repeat": {
+      "target_changed": 299,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "rust-then-dust": {
+      "target_changed": 299,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "strength-zero": {
+      "target_changed": 0,
+      "untargeted_part_changed": 0,
+      "passive_stage_changed": 0,
+      "alpha_unchanged": true
+    },
+    "layer_order_different_pixels": 299
+  }
+}

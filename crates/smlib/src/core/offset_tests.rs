@@ -3,6 +3,7 @@
 //!
 //! The bodies are solidcore's own boxes, cylinders and linear sweeps (and booleans of them).
 
+use cad_geom::det::DetMath;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
 use std::sync::mpsc;
@@ -114,10 +115,25 @@ fn typed_offset_refusals_keep_their_nested_kernel_cause() {
     assert_eq!(error, Error::RefusedWithDiagnostic { refusal, diagnostic });
 }
 
+/// #26460: a typed refusal the kernel gave no detail for (a draft's side that misses the wall
+/// beside it) reads as the refusal alone, not followed by a colon and nothing; with a detail,
+/// the detail follows it after one.
+#[test]
+fn a_typed_offset_refusal_without_a_kernel_detail_ends_with_the_refusal() {
+    use solidcore_ops::{Error as Ops, OffsetRefusal};
+
+    let refusal = Ops::OffsetRefused { face: Some(0), why: OffsetRefusal::ExactCurveUncut };
+    let bare = refused(refusal.clone(), String::new());
+    assert_eq!(bare, Error::RefusedWithDiagnostic { refusal: refusal.clone(), diagnostic: String::new() });
+    assert_eq!(bare.to_string(), refusal.to_string());
+    let detailed = refused(refusal.clone(), "offset::trim: exact_curve_uncut".to_owned());
+    assert_eq!(detailed.to_string(), format!("{refusal}: offset::trim: exact_curve_uncut"));
+}
+
 #[test]
 fn offset_folds_keep_the_largest_wall() {
-    let refusal = solidcore_ops::Error::WallFolds { largest: Some(1.0) };
-    assert_eq!(refused(refusal, "offset::face: a folded wall".into()), Error::WallFolds { largest: Some(1.0) });
+    let refusal = solidcore_ops::Error::WallFolds { largest: Some(1.0), at: Some([1.0, 2.0, 3.0]) };
+    assert_eq!(refused(refusal, "offset::face: a folded wall".into()), Error::WallFolds { largest: Some(1.0), at: Some([1.0, 2.0, 3.0]) });
 }
 
 /// #22792: what the kernel cannot handle keeps its words, as a draft's refusal does. A shell of a
@@ -254,8 +270,12 @@ fn case(name: &str) -> Case {
         "shell_cylinder_open_top" => {
             c(Op::Shell(Shape::Cylinder([0.0; 3], 5.0, 10.0), vec![[0.0, 2.0, 10.0]], -1.0), Expect::Volume(PI * 25.0 * 10.0 - PI * 16.0 * 9.0))
         }
-        // A wall of 15 inside a block 20 wide leaves no cavity.
-        "shell_too_thick" => c(Op::Shell(BLOCK, vec![TOP], -15.0), Expect::Fails(Error::NoRoom)),
+        // A wall of 15 inside a block 20 wide leaves no cavity: a point had to be shown more than
+        // 15 and half the kernel's resolution (five times its tolerance, 1e-5) in.
+        "shell_too_thick" => c(
+            Op::Shell(BLOCK, vec![TOP], -15.0),
+            Expect::Fails(Error::WallLeavesNoRoom { wall: 15.0, needs: 15.0 + 5.0 * 1e-5, deepest: None, unproved: false }),
+        ),
         // The hole's offset (r 3 + 2) is tangent to the front's (y = 2): the walls meet along a
         // line, which bounds no solid.
         "shell_walls_touch" => c(Op::Shell(Shape::Notched, vec![[50.0, 30.0, 0.0]], -2.0), Expect::Fails(Error::WallsTouch)),
@@ -270,7 +290,7 @@ fn case(name: &str) -> Case {
         "offset_sheet_plate" => c(Op::OffsetSheet(PLATE, 3.0), Expect::Sheet(600.0, [0.0, 0.0, 3.0], [30.0, 20.0, 3.0])),
         // A sphere's one face closes on itself (tangency-labs/smlib fix #17): r = 10 moved out 2 is
         // the ball of radius 12, (4/3) π 12³; moved in 10, to its centre, nothing is left.
-        "offset_sheet_a_sphere" => c(Op::OffsetSheet(BALL, 2.0), Expect::Volume(4.0 / 3.0 * PI * 12.0f64.powi(3))),
+        "offset_sheet_a_sphere" => c(Op::OffsetSheet(BALL, 2.0), Expect::Volume(4.0 / 3.0 * PI * 12.0f64.det_powi(3))),
         "offset_sheet_a_sphere_to_its_centre" => c(Op::OffsetSheet(BALL, -10.0), Expect::Fails(Error::Empty)),
         // The quarter cylinder moved 2 along its normal (outward: the arc's tangent swept along
         // z): radius 7, area (π/2) 7 · 10.
@@ -313,7 +333,7 @@ fn case(name: &str) -> Case {
         // the section at height z is (a - 2 z tanθ)(b - 2 z tanθ), so
         // V = abh - (a + b) h² tanθ + (4/3) h³ tan²θ.
         "draft_box_sides" => {
-            let s = (5.0f64).to_radians().tan();
+            let s = (5.0f64).to_radians().det_tan();
             let (a, b, h) = (30.0, 20.0, 10.0);
             let sides = vec![[15.0, 0.0, 5.0], [30.0, 10.0, 5.0], [15.0, 20.0, 5.0], [0.0, 10.0, 5.0]];
             c(
@@ -324,18 +344,18 @@ fn case(name: &str) -> Case {
         // The front (y = 0) alone drafted θ = 5° about the bottom: a wedge of a h² tanθ / 2
         // comes off along its length.
         "draft_one_side" => {
-            let s = (5.0f64).to_radians().tan();
+            let s = (5.0f64).to_radians().det_tan();
             c(Op::Draft(BLOCK, vec![FRONT], [0.0; 3], Z, Z, 5f64.to_radians()), Expect::Volume(ABC - 30.0 * 100.0 * s / 2.0))
         }
         // A negative angle leans it out: the same wedge goes on.
         "draft_one_side_out" => {
-            let s = (5.0f64).to_radians().tan();
+            let s = (5.0f64).to_radians().det_tan();
             c(Op::Draft(BLOCK, vec![FRONT], [0.0; 3], Z, Z, -5f64.to_radians()), Expect::Volume(ABC + 30.0 * 100.0 * s / 2.0))
         }
         // Hinged at the top (z = 10) and leaning in going up, the face leans out below the
         // hinge: the wedge goes on.
         "draft_one_side_hinged_at_the_top" => {
-            let s = (5.0f64).to_radians().tan();
+            let s = (5.0f64).to_radians().det_tan();
             c(Op::Draft(BLOCK, vec![FRONT], [0.0, 0.0, 10.0], Z, Z, 5f64.to_radians()), Expect::Volume(ABC + 30.0 * 100.0 * s / 2.0))
         }
         // A cylinder along the pull drafts to a cone (tangency-labs/smlib fix #27, develop
@@ -343,7 +363,7 @@ fn case(name: &str) -> Case {
         // and r = R - h tanθ (a cone and its two caps): V = π h (R² + R r + r²) / 3.
         "draft_a_curved_face" => {
             let (big, h) = (5.0, 10.0);
-            let small = big - h * 0.1f64.tan();
+            let small = big - h * 0.1f64.det_tan();
             c(
                 Op::Draft(Shape::Cylinder([0.0; 3], big, h), vec![[5.0, 0.0, 5.0]], [0.0; 3], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], 0.1),
                 Expect::Volume(PI * h * (big * big + big * small + small * small) / 3.0),
@@ -353,7 +373,7 @@ fn case(name: &str) -> Case {
         // generators 5° more (fork d51a723): r 10 + 20 tan(atan(-0.1) - 5°) at the top.
         "draft_a_cone_about_the_pull" => {
             let (big, h, a) = (10.0, 20.0, 5f64.to_radians());
-            let small = big + h * ((-0.1f64).atan() - a).tan();
+            let small = big + h * ((-0.1f64).det_atan() - a).det_tan();
             c(
                 Op::Draft(Shape::Frustum([0.0; 3], big, 8.0, h), vec![[0.0, 9.0, 10.0]], [0.0; 3], [0.0, 0.0, 1.0], [0.0, 0.0, 1.0], a),
                 Expect::Volume(PI * h * (big * big + big * small + small * small) / 3.0),
@@ -475,10 +495,20 @@ fn near(a: [f64; 3], b: [f64; 3]) -> bool {
     a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-6)
 }
 
+/// `e` with a refused wall's deepest point left out.
+fn without_deepest(e: &Error) -> Error {
+    match *e {
+        Error::WallLeavesNoRoom { wall, needs, unproved, .. } => Error::WallLeavesNoRoom { wall, needs, deepest: None, unproved },
+        ref e => e.clone(),
+    }
+}
+
 /// Checks a kernel's result against the case's closed form; what it measured, or its error.
 fn judge(name: &str, who: &str, expect: &Expect, got: Got) -> Got {
     match (expect, &got) {
-        (Expect::Fails(e), Err(g)) => assert_eq!(g, e, "{name}: {who} failed otherwise"),
+        // the deepest point a refused wall's room test reached is the search's, not a closed form
+        // (solidcore-ops' tests bound it): compared without it
+        (Expect::Fails(e), Err(g)) => assert_eq!(&without_deepest(g), e, "{name}: {who} failed otherwise: {g}"),
         (Expect::Fails(e), Ok(m)) => panic!("{name}: {who} gave {m:?}, expected {e:?}"),
         (_, Err(g)) => panic!("{name}: {who} failed: {g}"),
         (Expect::Volume(v), Ok(m)) => assert!(rel(m.size, *v) < 1e-9, "{name}: {who} volume {} vs analytic {v}", m.size),
@@ -779,7 +809,7 @@ fn a_draft_moves_a_face() {
     let rod = make_cylinder([20.0, 20.0, -5.0], 5.0, 30.0).unwrap();
     let holed = super::boolean::boolean(&plate, &rod, BooleanOp::Subtract).unwrap().unwrap();
     let pinned = super::boolean::boolean(&plate, &rod, BooleanOp::Union).unwrap().unwrap();
-    let t = 5f64.to_radians().tan();
+    let t = 5f64.to_radians().det_tan();
     // A wall x = 20 up to z = 10, then a wall leaning in 5 degrees: the lower wall turned 5
     // degrees about z = 10 lies on the upper one's plane.
     let p = [[0.0, 0.0, 0.0], [20.0, 0.0, 0.0], [20.0, 0.0, 10.0], [20.0 - 10.0 * t, 0.0, 20.0], [0.0, 0.0, 20.0]];
@@ -890,7 +920,7 @@ fn two_points_on_one_face_pick_it_once() {
     let z = [0.0, 0.0, 1.0];
     let drafted = draft(&block(), &[[10.0, 0.0, 5.0], [20.0, 0.0, 5.0]], TOL, [0.0; 3], z, z, 0.1).unwrap();
     assert_eq!(counts(&drafted).unwrap(), [6, 12, 8]);
-    let wedge = 30.0 * 100.0 * 0.1f64.tan() / 2.0;
+    let wedge = 30.0 * 100.0 * 0.1f64.det_tan() / 2.0;
     assert!(rel(volume(&drafted, 1e-8).unwrap(), 6000.0 - wedge) < 1e-9);
 }
 
@@ -903,10 +933,10 @@ fn two_points_on_one_face_pick_it_once() {
 #[test]
 fn a_draft_about_an_oblique_neutral_plane_hinges_on_its_trace() {
     let block = make_box([0.0; 3], [30.0, 20.0, 10.0]).unwrap();
-    let phi = (5f64.to_radians().sin() / 0.8).asin();
+    let phi = (5f64.to_radians().det_sin() / 0.8).det_asin();
     let drafted = draft(&block, &[[30.0, 10.0, 5.0]], TOL, [0.0; 3], [0.0, 0.6, 0.8], [0.0, 0.0, 1.0], 5f64.to_radians()).unwrap();
     assert_eq!(counts(&drafted).unwrap(), [6, 12, 8]);
-    let v = 6000.0 - 2000.0 * phi.tan();
+    let v = 6000.0 - 2000.0 * phi.det_tan();
     assert!(rel(volume(&drafted, 1e-8).unwrap(), v) < 1e-9, "{} vs {v}", volume(&drafted, 1e-8).unwrap());
 }
 
@@ -943,14 +973,43 @@ fn a_wall_thicker_than_its_face_curves_is_refused_naming_the_largest() {
     assert!(thicken(&sheet, 2.0, false).is_ok() && thicken(&sheet, -2.0, false).is_ok());
 }
 
+/// A sheet whose bend tightens to a corner between the fold check's samples: the quadratic
+/// profile (0, 0), (400, 0), (800 - c, 0), (800, c), (800, 400), (800, 800), (760, 840),
+/// (700, 840) lofted from c = 300 at z = 0 to c = 0 at z = 100, where two control points
+/// coincide (a hull's chine whose rows of control points meet at its end). A 5 wall into the
+/// bend folds near the corner. The refusal once named the least radius its samples saw, about
+/// 10 and far from the bend, as the largest wall: thicker than the 5 refused. It now names a
+/// wall thinner than the one refused, and a point on the bend where the fold is proved.
+#[test]
+fn a_fold_between_the_samples_names_a_thinner_wall_and_where_it_folds() {
+    use crate::sweeps::Curve;
+    let profile = |c: f64, z: f64| Curve::Nurbs {
+        degree: 2,
+        points: [(0.0, 0.0), (400.0, 0.0), (800.0 - c, 0.0), (800.0, c), (800.0, 400.0), (800.0, 800.0), (760.0, 840.0), (700.0, 840.0)]
+            .iter()
+            .map(|&(x, y)| [x, y, z, 1.0])
+            .collect(),
+        knots: vec![0.0, 0.0, 0.0, 1.0 / 6.0, 2.0 / 6.0, 0.5, 4.0 / 6.0, 5.0 / 6.0, 1.0, 1.0, 1.0],
+    };
+    let sheet = super::sweep::loft(&[vec![profile(300.0, 0.0)], vec![profile(0.0, 100.0)]], 1, false).unwrap();
+    let mut folds = 0;
+    for t in [5.0, -5.0] {
+        let Err(Error::WallFolds { largest, at }) = thicken(&sheet, t, false) else { continue };
+        folds += 1;
+        let largest = largest.unwrap_or_else(|| panic!("{t}: no largest wall named"));
+        assert!(largest < 5.0, "{t}: the largest wall named, {largest}, is not thinner than the wall refused");
+        let Some([x, y, z]) = at else { panic!("{t}: no point named") };
+        assert!(x > 600.0 && x <= 800.0 + 1e-6 && y > -1e-6 && y < 200.0 && (-1e-6..=100.0 + 1e-6).contains(&z), "{t}: {x} {y} {z}");
+    }
+    assert!(folds >= 1, "a 5 wall into the bend folds");
+}
+
 /// A thread's flank moved along its normal (#15661, #15715, #16866): an M12 x 1.75 groove, its
 /// walls joined across the turns as a modelled thread's are, cut one pitch deep into a 6 rod; the
 /// lower flank, one B-spline face between the root and crest cylinders and the caps, moves out
-/// and in. Its new surface is the offset of the flank's net, and how far the root and crest must
-/// reach to meet it is proved: the move is no longer refused for want of that bound. The body
-/// builds once the offset's loops close across the moved flank's ends (still refused there: "a
-/// gap in its offset's loops cannot be bridged"); then it must pass the check and gain the
-/// volume of the closed form below.
+/// and in. A regular moved body must pass the check and gain the volume of the closed form
+/// below. A move that crosses the neighboring turn's crest must report the certified interval
+/// of the first land closure.
 ///
 /// The flank is the screw surface `z = f(r) + c ψ` (`c = P / 2π`, `ψ` the turn from the
 /// profile's plane), `f(r) = low − t (r − root)` with `t = tan 30°`. Its unit normal out of the
@@ -972,7 +1031,7 @@ fn a_thread_flank_moves_beside_its_root_and_crest() {
     // H = √3 / 2 P; the root at 6 − 5H/8 and the profile out past the crest at 6 + P/20, the
     // flanks at 30° to the radius: each rises (out − root) tan 30° across them
     let tooth = 3f64.sqrt() / 2.0 * pitch;
-    let (root, out, t) = (crest - 5.0 * tooth / 8.0, crest + pitch / 20.0, (PI / 6.0).tan());
+    let (root, out, t) = (crest - 5.0 * tooth / 8.0, crest + pitch / 20.0, (PI / 6.0).det_tan());
     let flank = (out - root) * t;
     let (low, high) = (-pitch - pitch / 8.0, -pitch + pitch / 8.0);
     let corners = [[0.0, root, low], [0.0, out, low - flank], [0.0, out, high + flank], [0.0, root, high]];
@@ -990,7 +1049,7 @@ fn a_thread_flank_moves_beside_its_root_and_crest() {
     // the profile's plane (the +y half of x = 0)
     let r = 0.5 * (root + crest);
     let psi = (0.5 * height - f(r)) / c;
-    let pick = [-r * psi.sin(), r * psi.cos(), 0.5 * height];
+    let pick = [-r * psi.det_sin(), r * psi.det_cos(), 0.5 * height];
     // composite Simpson's rule over [a, b] in 2n steps
     let simpson = |g: &dyn Fn(f64) -> f64, a: f64, b: f64| {
         let n = 2000;
@@ -999,27 +1058,41 @@ fn a_thread_flank_moves_beside_its_root_and_crest() {
         (g(a) + g(b) + inner) * h / 3.0
     };
     let area = height / c * simpson(&|r| normal_length(r) * r, root, crest);
+    // The moved point's radius, height above `c ψ` and `r′²/2`'s rate along `s`.
+    let moved = |s: f64, d: f64| {
+        let l = normal_length(s);
+        let l_s = -c * c / (s * s * s) / l;
+        let (a, b) = (s + d * t / l, d * c / (s * l));
+        let a_s = 1.0 - d * t * l_s / (l * l);
+        let b_s = -d * c * (l + s * l_s) / (s * l * s * l);
+        ((a * a + b * b).sqrt(), f(s) + d / l + c * b.det_atan2(a), a * a_s + b * b_s)
+    };
+    // The radius whose point moves to `r`, by bisection (`r′` rises with `s`).
+    let from = |r: f64, d: f64| {
+        let (mut lo, mut hi) = (r - 2.0 * d.abs(), r + 2.0 * d.abs());
+        for _ in 0..200 {
+            let m = 0.5 * (lo + hi);
+            if moved(m, d).0 < r { lo = m } else { hi = m }
+        }
+        0.5 * (lo + hi)
+    };
+    let crest_land = |d: f64| pitch - (high + t * (crest - root) - moved(from(crest, d), d).1);
     for d in [0.3, -0.2] {
-        // the moved point's radius, height above `c ψ` and `r′²/2`'s rate along `s`
-        let moved = |s: f64| {
-            let l = normal_length(s);
-            let l_s = -c * c / (s * s * s) / l;
-            let (a, b) = (s + d * t / l, d * c / (s * l));
-            let a_s = 1.0 - d * t * l_s / (l * l);
-            let b_s = -d * c * (l + s * l_s) / (s * l * s * l);
-            ((a * a + b * b).sqrt(), f(s) + d / l + c * b.atan2(a), a * a_s + b * b_s)
-        };
-        // the radius whose point moves to `r`, by bisection (`r′` rises with `s`)
-        let from = |r: f64| {
-            let (mut lo, mut hi) = (r - 2.0 * d.abs(), r + 2.0 * d.abs());
-            for _ in 0..200 {
-                let m = 0.5 * (lo + hi);
-                if moved(m).0 < r { lo = m } else { hi = m }
-            }
-            0.5 * (lo + hi)
-        };
-        let gained = simpson(&|s| moved(s).1 * moved(s).2, from(root), from(crest));
-        let lost = (low + t * root) * (crest * crest - root * root) / 2.0 - t * (crest.powi(3) - root.powi(3)) / 3.0;
+        if crest_land(d) <= 0.0 {
+            use solidcore_ops::{Error as OpsError, OffsetRefusal};
+            let Err(error) = offset_faces(&thread, &[pick], TOL, d) else {
+                panic!("the crest land closes");
+            };
+            let Error::Refused(OpsError::OffsetRefused { why: OffsetRefusal::SectionOrderLost { distance, limit: [lo, hi] }, .. }) = error else {
+                panic!("expected a certified land closure: {error}");
+            };
+            assert_eq!(distance, d.abs());
+            assert!(0.0 < lo && lo <= hi && hi < distance, "{error}");
+            assert!(crest_land(-lo) >= -1e-10 && crest_land(-hi) <= 1e-10, "{error}");
+            continue;
+        }
+        let gained = simpson(&|s| moved(s, d).1 * moved(s, d).2, from(root, d), from(crest, d));
+        let lost = (low + t * root) * (crest * crest - root * root) / 2.0 - t * (crest.det_powi(3) - root.det_powi(3)) / 3.0;
         let want = height / c * (gained - lost);
         let body = match offset_faces(&thread, &[pick], TOL, d) {
             Ok(body) => body,

@@ -10,7 +10,7 @@
 //!
 //! | Rust                               | Kind                                          |
 //! |------------------------------------|-----------------------------------------------|
-//! | [`Surface::normal_cone_in_ball`]   | plane, cylinder, cone, sphere, ring torus, ball patch |
+//! | [`Surface::normal_cone_in_ball`]   | plane, cylinder, cone, sphere, ring torus, ball patch, revolution |
 //! | `NormalCone::angle_interval` (crate) | the normals' angles to a direction            |
 //! | [`intersection_reach`]             | a curve with a hull (`curve/proximity.rs`)    |
 //! | [`crossing_line_in_ball`]          | the two surfaces' crossing over a ball        |
@@ -36,6 +36,27 @@
 //!   plane, `u` the unit radial direction. `|u(p) - u(m)| <= phi` as above, so
 //!   `|(p - C(p)) - (m - C(m))| <= rho + R phi`, seen from the origin within the `asin` of
 //!   that over `|m - C(m)|`.
+//! - surface of revolution about `(o, a)`: the turn of its generator `G` about the axis,
+//!   so its normal at a point `p` lies in `p`'s meridian plane, `n_r rho(p) + n_a a` with
+//!   `rho(p)` the unit radial direction of `p` and `(n_r, n_a) = (t_a, -t_r)` the generator's
+//!   tangent `t` at the point it turned from, read in that point's own meridian frame
+//!   (`t_r = rho . t`, `t_a = a . t`; the part of `t` around the axis drops out). The map
+//!   of a point to its distance from the axis and its height moves no two points apart, so
+//!   a generator piece (its ball, [`Curve::piece_ball`](crate::curve::curve::Curve)) whose
+//!   image lies farther than that from the image of `m` holds no point turned into the
+//!   ball and is dropped; the others are halved while larger than the ball. On a piece
+//!   whose ball of radius `s` about `c` stays clear of the axis, `rho` lies within
+//!   `psi = asin(s / |q(c)|)` of `rho(c)`, and a unit tangent within `beta` of its tangent
+//!   cone's axis `t0` ([`Curve::tangent_cone`]) gives a `(t_r, t_a)` within `psi + beta` of
+//!   `(rho(c) . t0, a . t0)` (each a chord below its angle), so its direction lies within
+//!   `asin((psi + beta) / |(rho(c) . t0, a . t0)|)` of that pair's. The pieces' meridian
+//!   normals, as lines, lie within `alpha` of the first's; a point of the ball lies within
+//!   `phi = asin(rho / |q(m)|)` of `m` about the axis (as for the cone), and turning about
+//!   the axis by at most `phi` moves a direction by at most `phi`, so the normals lie within
+//!   `alpha + phi` of the first meridian normal set in `m`'s meridian plane. A ball or a
+//!   reaching piece that reaches the axis, a generator without a hull or evaluated beyond
+//!   it, a piece whose tangent cone is not known or whose meridian direction is not bounded
+//!   and cannot be halved, or more than [`REVOLUTION_PIECES`] pieces, has none.
 //! - linear sweep, read only by the seam-strip proof ([`seam_strip_width`], `#19680`;
 //!   every other proof leaves a sweep without a cone, as upstream: building it costs a
 //!   walk of the generator per ball): `S(u, t) = A(u) + t D(u)`, `t` in `0..=1`, `D = B - A`: an extrusion
@@ -85,9 +106,18 @@
 //! most [`MAX_PIECES`] pieces in all. Where a piece no larger than `rho` proves no angle
 //! (the surfaces tangent there, or a kind without a closed form), nothing is proved.
 //!
-//! Deviations: not a port. Surfaces of other kinds (B-spline, extrusion, revolution,
-//! offset, blend, a torus without a hole, a ball patch whose net is not certified on its
-//! sphere) have no cone here, and nothing is proved for their curves, except a linear
+//! **A plane across a cylinder.** Every normal of a cylinder about the axis `a` is square
+//! to `a`, so a plane of normal `n` crosses it everywhere at no less than a quarter turn
+//! less the angle between `n` and `a` as lines: one bound for the whole of both surfaces,
+//! with no pieces. Where that bound is within [`FINE`] of a quarter turn (a hole drilled
+//! square to a face, the common case) it is taken as the least angle: the pieces could
+//! prove no more than a quarter turn, nor less than the exact least angle less their own
+//! cones' [`FINE`] (along a curve all round the cylinder, as a drilled hole's, that least
+//! angle is this bound).
+//!
+//! Deviations: not a port. Surfaces of other kinds (B-spline, extrusion, offset, blend,
+//! a torus without a hole, a ball patch whose net is not certified on its sphere) have no
+//! cone here, and nothing is proved for their curves, except a linear
 //! sweep in the seam-strip proof. No recursion: the pieces wait on a stack bounded by [`MAX_PIECES`].
 
 use crate::curve::curve::Curve;
@@ -104,6 +134,7 @@ use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::Surface as NlSurface;
 use crate::surface::ball_patch::{BallPatch, ON_SPHERE_REL_TOL};
 use crate::surface::surf_of_extrusion::p1::SurfOfExtrusion;
+use crate::surface::surf_of_revolution::p1::SurfOfRevolution;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 
@@ -121,6 +152,10 @@ pub const FINE: f64 = 0.02;
 
 /// The most curve pieces the normal cone of a linear sweep reads (module docs).
 pub const EXTRUSION_PIECES: usize = 256;
+
+/// The most generator pieces the normal cone of a surface of revolution reads (module
+/// docs).
+pub const REVOLUTION_PIECES: usize = 256;
 
 /// How many times a surface in its STEP parameterisation is unwrapped.
 const STEP_DEPTH: usize = 8;
@@ -375,13 +410,144 @@ fn sphere_cone(c: Vec3, centre: Vec3, radius: f64) -> Option<NormalCone> {
     cone_about(v, seen_within(radius, v.length(), e)?)
 }
 
+/// The cone of the surface of revolution `r` over the ball of `radius` about `centre`
+/// (module docs, "surface of revolution"): its generator's pieces whose meridian images
+/// reach the ball's are read by their tangent cones, combined as lines, and turned by the
+/// angle the ball is seen within about the axis. `None` where the ball reaches the axis,
+/// the generator has no hull or is evaluated beyond it, a reaching piece reaches the axis
+/// or has no bounded meridian direction and cannot be halved, no piece reaches the ball,
+/// the pieces run out, or the cone is a quarter turn or more.
+fn revolution_cone(r: &SurfOfRevolution, centre: Vec3, radius: f64) -> Option<NormalCone> {
+    if r.is_out_of_bounds_enabled() {
+        return None;
+    }
+    let generator = r.gen_curve()?;
+    let (o, a) = (r.position.origin(), r.position.z_axis());
+    // the part of `w - o` across the axis, and its height along it
+    let split = |w: Vec3| {
+        let v = w - o;
+        let h = v.dot(a);
+        (v - a * h, h)
+    };
+    let (q, height) = split(centre);
+    let reach = q.length();
+    let e = gamma(16) * (centre.length() + o.length() + reach + radius);
+    // the angle about the axis between the ball's points and its centre
+    let phi = seen_within(radius, reach, e)?;
+    let radial = q / reach;
+    let domain = generator.natural_interval();
+    let cuts = generator
+        .hull_breaks(domain.min(), domain.max())
+        .ok()
+        .flatten()?;
+    let mut stack: Vec<(f64, f64)> = cuts
+        .windows(2)
+        .filter_map(|w| match *w {
+            [lo, hi] if lo < hi => Some((lo, hi)),
+            _ => None,
+        })
+        .collect();
+    // each reaching piece's meridian normal, as a unit (radial, axial) pair, and the angle
+    // within which every normal of the piece lies of it
+    let mut seen: Vec<([f64; 2], f64)> = Vec::new();
+    let mut tried = 0_usize;
+    while let Some((lo, hi)) = stack.pop() {
+        tried += 1;
+        if tried > REVOLUTION_PIECES {
+            return None;
+        }
+        let (c, s) = generator.piece_ball(lo, hi).ok().flatten()?;
+        let (qc, hc) = split(c);
+        let rc = qc.length();
+        let err = gamma(16) * (c.length() + o.length() + rc + s + e);
+        // the meridian image (distance from the axis, height) moves no two points apart
+        let gap = det::hypot(rc - reach, hc - height) - s - radius - 2.0 * err;
+        if gap.is_nan() {
+            return None;
+        }
+        if gap > 0.0 {
+            continue;
+        }
+        let mid = 0.5 * (lo + hi);
+        let halves = lo < mid && mid < hi;
+        if s > radius && halves {
+            stack.push((mid, hi));
+            stack.push((lo, mid));
+            continue;
+        }
+        match piece_meridian_normal(generator, lo, hi, a, qc, rc, s, err) {
+            Some(n) => seen.push(n),
+            None if halves => {
+                stack.push((mid, hi));
+                stack.push((lo, mid));
+            }
+            None => return None,
+        }
+    }
+    // every meridian normal line lies within `alpha` of the first piece's
+    let &(first, _) = seen.first()?;
+    let mut alpha = 0.0_f64;
+    for &(other, half) in &seen {
+        let between = first[0] * other[1] - first[1] * other[0];
+        let along = first[0] * other[0] + first[1] * other[1];
+        let angle = det::atan2(between.abs(), along.abs());
+        alpha = alpha.max(angle + half);
+    }
+    // the normal at a point of the ball is its meridian normal in that point's meridian
+    // plane, turned from the centre's about the axis by at most `phi`
+    let half = (alpha + phi) * (1.0 + gamma(8)) + gamma(8);
+    if !(half.is_finite() && half < 0.5 * std::f64::consts::PI) {
+        return None;
+    }
+    cone_about(radial * first[0] + a * first[1], half)
+}
+
+/// The meridian normal of the generator's piece over `[lo, hi]`, whose ball holds no point
+/// nearer the axis `a` than `rc - s` (`qc` its centre's part across the axis, `rc` its
+/// length, `err` the rounding of both): a unit (radial, axial) pair and the angle within
+/// which every normal of the piece lies of it (module docs, "surface of revolution").
+/// `None` where the piece reaches the axis, has no tangent cone, or its meridian direction
+/// is not bounded.
+#[allow(clippy::too_many_arguments)]
+fn piece_meridian_normal(
+    generator: &Curve,
+    lo: f64,
+    hi: f64,
+    a: Vec3,
+    qc: Vec3,
+    rc: f64,
+    s: f64,
+    err: f64,
+) -> Option<([f64; 2], f64)> {
+    // the radial directions of the piece's points lie within `psi` of the centre's
+    let psi = seen_within(s, rc, err)?;
+    let tc = generator.tangent_cone(lo, hi).ok().flatten()?;
+    let radial = qc / rc;
+    let (tr, ta) = (tc.axis.dot(radial), tc.axis.dot(a));
+    let len = det::hypot(tr, ta);
+    // a unit tangent `t` within `beta` of the axis: `(rho . t, a . t)` lies within `psi +
+    // beta` (chords below the angles) of `(radial . axis, a . axis)`
+    let off = (psi + tc.half_angle) * (1.0 + gamma(8)) + gamma(8) + err;
+    let room = len - err;
+    if !(off.is_finite() && room.is_finite() && room > 0.0 && off < room) {
+        return None;
+    }
+    let half = det::asin(off / room) * (1.0 + gamma(8)) + gamma(8);
+    if !(half.is_finite() && half < 0.5 * std::f64::consts::PI) {
+        return None;
+    }
+    // the tangent turned a quarter turn in the meridian plane
+    Some(([ta / len, -tr / len], half))
+}
+
 impl Surface {
     /// A cone holding the normal line of this surface at every point of it within
-    /// `radius` of `centre` (module docs): a plane, cylinder, cone, sphere, ring torus or
-    /// ball patch (its sphere, where its net is certified on it), in closed form with its
-    /// rounding. `None` for another kind, a ball patch whose net is not certified on its
-    /// sphere, a ball that reaches the surface's axis, centre or apex height, or a cone of a
-    /// quarter turn or more.
+    /// `radius` of `centre` (module docs): a plane, cylinder, cone, sphere, ring torus,
+    /// ball patch (its sphere, where its net is certified on it) or surface of revolution
+    /// (from its generator's tangent cones), in closed form with its rounding. `None` for
+    /// another kind, a ball patch whose net is not certified on its sphere, a ball that
+    /// reaches the surface's axis, centre or apex height, a generator whose pieces near the
+    /// ball are not bounded, or a cone of a quarter turn or more.
     #[must_use]
     pub(crate) fn normal_cone_in_ball(&self, centre: Vec3, radius: f64) -> Option<NormalCone> {
         if !(radius.is_finite() && radius >= 0.0 && centre.length().is_finite()) {
@@ -435,6 +601,7 @@ impl Surface {
                 let spread = radius + major * phi * (1.0 + gamma(4));
                 cone_about(from_circle, seen_within(spread, from_circle.length(), e)?)
             }
+            SurfaceKind::SurfOfRevolution(r) => revolution_cone(r, centre, radius),
             _ => None,
         }
     }
@@ -593,10 +760,49 @@ pub fn crossing_line_in_ball(
     })
 }
 
+/// Not upstream: a lower bound (radians, rounding included) of the angle between a plane
+/// and a cylinder at every point of both (module docs, "A plane across a cylinder"), where
+/// it is within [`FINE`] of a quarter turn; `None` for any other pair of surfaces, or a
+/// plane leaning further from square to the cylinder's axis.
+fn square_plane_and_cylinder([s1, s2]: [&ConeSource<'_>; 2]) -> Option<f64> {
+    let (ConeSource::Closed(s1), ConeSource::Closed(s2)) = (s1, s2) else {
+        return None;
+    };
+    let (n, a) = match (s1.kind(), s2.kind()) {
+        (SurfaceKind::Plane(p), SurfaceKind::Cone(c))
+        | (SurfaceKind::Cone(c), SurfaceKind::Plane(p))
+            if c.tan_semi_angle() == 0.0 =>
+        {
+            (p.position().z_axis(), c.rev.position.z_axis())
+        }
+        _ => return None,
+    };
+    let lean = line_angle(n, a);
+    if !lean.is_finite() {
+        return None;
+    }
+    let theta = 0.5 * std::f64::consts::PI - (lean * (1.0 + gamma(8)) + gamma(8));
+    (theta >= 0.5 * std::f64::consts::PI - FINE).then_some(theta)
+}
+
 /// A lower bound of the sine of the angle between `s1` and `s2` wherever both have a
 /// point within `rho` of `curve` over `interval` (module docs); `None` where a piece no
 /// larger than `rho` proves no angle, or the pieces run out.
 fn least_crossing_sine(
+    k: &Kernel,
+    curve: &Curve,
+    interval: &Extent1d,
+    surfaces: [&ConeSource<'_>; 2],
+    rho: f64,
+) -> Result<Option<f64>> {
+    if let Some(theta) = square_plane_and_cylinder(surfaces) {
+        return Ok(Some(det::sin(theta) * (1.0 - gamma(4))));
+    }
+    pieces_least_crossing_sine(k, curve, interval, surfaces, rho)
+}
+
+/// [`least_crossing_sine`] read from the curve's pieces alone.
+fn pieces_least_crossing_sine(
     k: &Kernel,
     curve: &Curve,
     interval: &Extent1d,
@@ -644,6 +850,47 @@ fn least_crossing_sine(
         }
     }
     Ok((least.is_finite() && least > 0.0).then_some(least))
+}
+
+/// How far across itself the intersection of `s1` and `s2` is known at a point `centre`,
+/// each surface known to `tolerance`: `tolerance / sin theta`, `theta` an enclosed lower
+/// bound of the angle between the two surfaces across a ball of radius `rho` about `centre`
+/// widened until the proved reach lies inside the ball. `None` where either surface has no
+/// analytic cone here, the surfaces are tangent or nearly so at `centre`, or an input is
+/// not finite.
+#[must_use]
+pub(crate) fn intersection_reach_at_point(
+    s1: &Surface,
+    s2: &Surface,
+    centre: Vec3,
+    tolerance: f64,
+) -> Option<f64> {
+    if !(tolerance > 0.0
+        && tolerance.is_finite()
+        && centre.x.is_finite()
+        && centre.y.is_finite()
+        && centre.z.is_finite())
+    {
+        return None;
+    }
+    let sources = [ConeSource::of(s1, false), ConeSource::of(s2, false)];
+    if sources.iter().any(|s| matches!(s, ConeSource::Nothing)) {
+        return None;
+    }
+    let mut rho = 4.0 * tolerance;
+    for _ in 0..REACH_WINDOWS {
+        let crossing = crossing_over_ball(&sources[0], &sources[1], centre, rho)?;
+        let sine = det::sin(crossing.theta) * (1.0 - gamma(4));
+        if !(sine.is_finite() && sine > 0.0) {
+            return None;
+        }
+        let reach = tolerance / sine * (1.0 + gamma(4));
+        if reach <= rho {
+            return Some(reach);
+        }
+        rho *= 4.0;
+    }
+    None
 }
 
 /// How far across itself the intersection curve `curve` of `s1` and `s2` is known over
@@ -1009,6 +1256,166 @@ mod tests {
             .is_none());
     }
 
+    /// `generator` (in the plane y = 0) revolved once about z.
+    fn revolved(k: &Kernel, generator: BSplineCurve) -> Surface {
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        let rev = SurfOfRevolution::create_canonical(
+            k,
+            Curve::from(generator),
+            Point3::ZERO,
+            Vec3::Z,
+            false,
+        )
+        .unwrap();
+        Surface::from(rev)
+    }
+
+    /// The half circle r `minor` about `(major, 0, 0)` in the plane y = 0 from its bottom out
+    /// to its top, as two quadratic arcs (a generator of two pieces, the knot at its outermost
+    /// point).
+    fn half_circle(major: f64, minor: f64) -> BSplineCurve {
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::NurbCircleParam;
+        let frame = Axis2Placement::new(Point3::new(major, 0.0, 0.0), Vec3::X, Vec3::Z);
+        BSplineCurve::create_circle_segment_min_arcs(
+            3,
+            &frame,
+            minor,
+            -90.0,
+            90.0,
+            NurbCircleParam::Quadratic,
+            2,
+        )
+        .unwrap()
+    }
+
+    /// The exact normal lines of two surfaces of revolution at points inside a ball lie in the
+    /// ball's cone: the half circle r 1 about (3, 0, 0) revolved (the torus of major radius
+    /// 3), at a generic point and at the knot between its generator's two arcs (the ball
+    /// spans both), and the half circle r 1 about the origin revolved (the unit sphere), at a
+    /// point 0.2 from the axis. A ball reaching the axis has none.
+    #[test]
+    fn a_surface_of_revolution_s_normal_cone_holds_the_normals_in_its_ball() {
+        type Point = dyn Fn(f64, f64) -> (Vec3, Vec3);
+        let k = Kernel::default();
+        let torus = revolved(&k, half_circle(3.0, 1.0));
+        let sphere = revolved(&k, half_circle(0.0, 1.0));
+        assert!(matches!(torus.kind(), SurfaceKind::SurfOfRevolution(_)));
+        assert!(matches!(sphere.kind(), SurfaceKind::SurfOfRevolution(_)));
+        let on_torus = |u: f64, v: f64| {
+            let radial = Vec3::new(det::cos(u), det::sin(u), 0.0);
+            let n = radial * det::cos(v) + Vec3::Z * det::sin(v);
+            (radial * 3.0 + n, n)
+        };
+        let on_sphere = |u: f64, v: f64| {
+            let n = Vec3::new(
+                det::cos(v) * det::cos(u),
+                det::cos(v) * det::sin(u),
+                det::sin(v),
+            );
+            (n, n)
+        };
+        let radius = 0.05;
+        // (surface, its points, the ball's centre's (u, v), whether the cone is checked as
+        // no idle bound): near the axis the turn about it bounds a normal that barely turns
+        let near_axis = det::acos(0.2);
+        let cases: [(&Surface, &Point, [f64; 2], bool); 3] = [
+            (&torus, &on_torus, [0.7, 0.3], true),
+            (&torus, &on_torus, [0.7, 0.0], true),
+            (&sphere, &on_sphere, [0.7, near_axis], false),
+        ];
+        for (surface, point, [u0, v0], tight) in cases {
+            let (m, _) = point(u0, v0);
+            let held = surface
+                .normal_cone_in_ball(m, radius)
+                .unwrap_or_else(|| panic!("no cone at ({u0}, {v0})"));
+            let mut widest = 0.0_f64;
+            let mut inside = 0;
+            for i in -40..=40 {
+                for j in -40..=40 {
+                    let (p, n) = point(u0 + 0.004 * f64::from(i), v0 + 0.002 * f64::from(j));
+                    if (p - m).length() > radius {
+                        continue;
+                    }
+                    inside += 1;
+                    let off = line_angle(held.axis, n);
+                    assert!(off <= held.half_angle, "{off} > {}", held.half_angle);
+                    widest = widest.max(off);
+                }
+            }
+            assert!(inside > 100, "{inside}");
+            if tight {
+                assert!(widest > 0.2 * held.half_angle, "{widest} {held:?}");
+            }
+        }
+        // a ball reaching the axis has none: about a point 0.03 from it, and about the pole
+        let (close, _) = on_sphere(0.7, det::acos(0.03));
+        assert!(sphere.normal_cone_in_ball(close, radius).is_none());
+        assert!(sphere.normal_cone_in_ball(Vec3::Z, radius).is_none());
+        assert!(torus.normal_cone_in_ball(Point3::ZERO, 0.1).is_none());
+    }
+
+    /// A generator whose tangent has a part around the axis: the line `(1, s, s)`, `s` in
+    /// `[-1, 1]`, revolved about z is the hyperboloid of one sheet `x^2 + y^2 - z^2 = 1`, its
+    /// normal along `(x, y, -z)`. Its exact normal lines at points inside a ball lie in the
+    /// ball's cone, and the cone is no idle bound.
+    #[test]
+    fn a_skew_line_s_hyperboloid_has_the_normals_in_its_ball_in_its_cone() {
+        let k = Kernel::default();
+        let line = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(1.0, -1.0, -1.0),
+            Point3::new(1.0, 1.0, 1.0),
+        )
+        .unwrap();
+        let rev = {
+            use crate::surface::surf_of_revolution::SurfOfRevolution;
+            SurfOfRevolution::create_canonical(&k, Curve::from(line), Point3::ZERO, Vec3::Z, false)
+                .unwrap()
+        };
+        let hyperboloid = Surface::from(rev);
+        assert!(matches!(
+            hyperboloid.kind(),
+            SurfaceKind::SurfOfRevolution(_)
+        ));
+        // the line's point at `s` turned by `u` about z, and the normal there
+        let point = |u: f64, s: f64| {
+            let (c, n) = (det::cos(u), det::sin(u));
+            let p = Vec3::new(c - s * n, n + s * c, s);
+            (p, Vec3::new(p.x, p.y, -p.z))
+        };
+        let radius = 0.05;
+        for [u0, s0] in [[0.7, 0.4], [2.0, -0.6], [0.0, 0.0]] {
+            let (m, _) = point(u0, s0);
+            let held = hyperboloid
+                .normal_cone_in_ball(m, radius)
+                .unwrap_or_else(|| panic!("no cone at ({u0}, {s0})"));
+            let mut widest = 0.0_f64;
+            let mut inside = 0;
+            for i in -40..=40 {
+                for j in -40..=40 {
+                    let (p, n) = point(u0 + 0.002 * f64::from(i), s0 + 0.002 * f64::from(j));
+                    if (p - m).length() > radius {
+                        continue;
+                    }
+                    inside += 1;
+                    let off = line_angle(held.axis, n);
+                    assert!(
+                        off <= held.half_angle,
+                        "({u0}, {s0}): {off} > {}",
+                        held.half_angle
+                    );
+                    widest = widest.max(off);
+                }
+            }
+            assert!(inside > 100, "{inside}");
+            assert!(
+                widest > 0.2 * held.half_angle,
+                "({u0}, {s0}): {widest} {held:?}"
+            );
+        }
+    }
+
     /// A plane through a unit sphere at the height `h` crosses it at `acos h`: the
     /// circle's reach is the tolerance over `sqrt(1 - h^2)`, enclosed from above and
     /// within a few per cent. A plane 1e-9 inside the sphere's top is tangent to it as
@@ -1056,6 +1463,86 @@ mod tests {
         assert!(intersection_reach(&k, &c, &ivl, &plane, &sphere, 0.0)
             .unwrap()
             .is_none());
+    }
+
+    /// A plane square to a cylinder's axis (a drilled hole's floor or rim) crosses it at a
+    /// quarter turn everywhere: the hole's circle has the tolerance itself as its reach,
+    /// within rounding, read with no pieces, and no wider than the pieces prove it. A plane
+    /// leaning 30 degrees from square is read from the pieces as before: its ellipse round
+    /// the cylinder meets it at 60 degrees at the least, so the reach is the tolerance over
+    /// sin 60, enclosed from above.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // the closed form's angle
+    fn a_plane_square_to_a_cylinder_has_the_tolerance_as_its_reach_with_no_pieces() {
+        let mut k = Kernel::default();
+        let r = 2.0;
+        let cylinder = of_kind(
+            &api::create_cylinder(&mut k, Point3::ZERO, r, 5.0).unwrap(),
+            |s| matches!(s, SurfaceKind::Cone(_)),
+        );
+        let block = api::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        let plane = surfaces(&block)
+            .into_iter()
+            .find(|s| match s.kind() {
+                SurfaceKind::Plane(p) => p.position().z_axis().z.abs() > 0.5,
+                _ => false,
+            })
+            .expect("the block has a face across z");
+        let tol = 1e-5;
+        let c = circle(&k, Point3::new(0.0, 0.0, 1.0), Vec3::X, Vec3::Y, r);
+        let ivl = c.natural_interval();
+        let sources = [
+            ConeSource::of(&plane, false),
+            ConeSource::of(&cylinder, false),
+        ];
+        let theta = square_plane_and_cylinder([&sources[0], &sources[1]]).expect("square");
+        assert!(theta <= 0.5 * std::f64::consts::PI && theta > 0.5 * std::f64::consts::PI - 1e-12);
+        let reach = intersection_reach(&k, &c, &ivl, &plane, &cylinder, tol)
+            .unwrap()
+            .expect("a square crossing has a reach");
+        assert!(reach >= tol && reach <= tol * (1.0 + 1e-12), "{reach}");
+        let pieces =
+            pieces_least_crossing_sine(&k, &c, &ivl, [&sources[0], &sources[1]], 4.0 * tol)
+                .unwrap()
+                .expect("the pieces prove a crossing");
+        assert!(
+            pieces <= det::sin(theta),
+            "{pieces} against {}",
+            det::sin(theta)
+        );
+        // a plane leaning 30 degrees about x: its normal (0, -sin 30, cos 30)
+        let lean = 30.0_f64.to_radians();
+        let leaning = Surface::from(crate::surface::plane::Plane::new(
+            Point3::ZERO,
+            Vec3::X,
+            Vec3::new(0.0, lean.cos(), lean.sin()),
+            crate::math::Vec2::new(1.0, 1.0),
+            &crate::geom::extent2d::Extent2d::from_bounds(-10.0, -10.0, 10.0, 10.0),
+        ));
+        let ls = ConeSource::of(&leaning, false);
+        assert!(square_plane_and_cylinder([&ls, &sources[1]]).is_none());
+        let ellipse = Curve::from(
+            Ellipse::new(
+                &k,
+                Point3::ZERO,
+                Vec3::X,
+                Vec3::new(0.0, lean.cos(), lean.sin()),
+                Extent1d::from_min_max(0.0, 360.0),
+                r,
+                r / lean.cos(),
+                &EllipseOptions::default(),
+            )
+            .unwrap(),
+        );
+        let ivl = ellipse.natural_interval();
+        let reach = intersection_reach(&k, &ellipse, &ivl, &leaning, &cylinder, tol)
+            .unwrap()
+            .expect("a leaning crossing has a reach");
+        let exact = tol / (0.5 * std::f64::consts::PI - lean).sin();
+        assert!(
+            reach >= exact && reach <= 1.05 * exact,
+            "{reach} against {exact}"
+        );
     }
 
     /// #19680: the parabola `y = x^2`, `x` in `[-1, 1]` (a quadratic Bezier), extruded
@@ -1164,5 +1651,33 @@ mod tests {
         };
         assert!(tube_within_band(&k, &plane, flat(1.5e-5), 0.0, 2e-5).unwrap());
         assert!(!tube_within_band(&k, &plane, flat(2.5e-5), 0.0, 2e-5).unwrap());
+    }
+
+    /// #31831: a Viviani-style cylinder shifted slightly past a sphere's pole crosses the
+    /// sphere nearly tangentially at the equator, so whole-curve reach is unbounded, yet right
+    /// at the sphere pole the two surfaces meet orthogonally (`reach ≈ tol`).
+    #[test]
+    fn intersection_reach_at_point_is_local_at_sphere_pole() {
+        let mut k = Kernel::default();
+        let sphere_brep = api::create_sphere(&mut k, Point3::ZERO, 10_000.0).unwrap();
+        let sphere = of_kind(&sphere_brep, |s| matches!(s, SurfaceKind::Sphere(_)));
+        let cyl_brep = api::create_cylinder(
+            &mut k,
+            Point3::new(5_000.0 + 2e-5, 0.0, -11_000.0),
+            5_000.0,
+            22_000.0,
+        )
+        .unwrap();
+        let cyl = of_kind(&cyl_brep, |s| matches!(s, SurfaceKind::Cone(_)));
+        let tol = 1e-5;
+        let reach = intersection_reach_at_point(&sphere, &cyl, Vec3::new(0.0, 0.0, 10_000.0), tol)
+            .expect("orthogonal at sphere pole");
+        assert!(reach >= tol && reach < 1.01 * tol, "reach={reach}");
+        // At the equator tangency point (10_000, 0, 0) the surfaces are tangent -> None.
+        let eq = intersection_reach_at_point(&sphere, &cyl, Vec3::new(10_000.0, 0.0, 0.0), tol);
+        assert!(
+            eq.is_none(),
+            "expected unbounded at equator tangency, got {eq:?}"
+        );
     }
 }

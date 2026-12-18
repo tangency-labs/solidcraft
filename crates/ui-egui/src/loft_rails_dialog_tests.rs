@@ -81,7 +81,7 @@ fn a_rail_picked_in_the_surface_loft_dialog_is_kept_through_an_edit() {
     h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
     h.frames(8);
     let d = h.app.dialog.as_ref().unwrap();
-    assert!(matches!(d.kind, Kind::Surface(Surf::Loft { rail_fit: 0 })), "{:?}", d.kind);
+    assert!(matches!(d.kind, Kind::Surface(Surf::Loft { rail_fit: 0, .. })), "{:?}", d.kind);
     assert_eq!(d.inputs[1].items, vec![Sel::SketchCurve { id: "out".into(), sketch: Some(rail_sketch) }]);
     ok(&mut h);
     assert_eq!(rails(&h).0.len(), 1);
@@ -98,13 +98,7 @@ fn curves_that_share_an_id_are_picked_from_their_own_sketches() {
     h.app.run("sketch.arc.three_point", json!({"start": [-10, 0], "end": [-10, -40], "through": [-15, -20], "id": "out"})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let left = h.app.session.doc.find_feature("L").unwrap().id;
-    let hit = |sketch: u64, id: &str| Hit::SketchCurve {
-        sketch,
-        id: id.into(),
-        straight: false,
-        point: solidcraft_kernel::api::record::Vec3::ZERO,
-        ink_frame: None,
-    };
+    let hit = |sketch: u64, id: &str| Hit::SketchCurve { sketch, id: id.into(), straight: false, point: cad_values::Vec3::ZERO, ink_frame: None };
     h.step(&json!({"call":"ui.start","params":{"command":"solid.loft"}})).unwrap();
     h.frames(3);
     let d = h.app.dialog.as_mut().unwrap();
@@ -655,6 +649,32 @@ fn flat_body_faces_picked_in_the_loft_dialog_are_its_sections() {
     assert!((loft_volume(&h) - frustum).abs() < 1e-6 * frustum);
 }
 
+#[test]
+fn loft_picks_the_visible_next_section_above_the_first() {
+    let mut h = Harness::new();
+    h.app.set_origin_shown(false);
+    h.app.run("solid.box", json!({"length": 16, "width": 12, "height": 2, "corner": [-8, -6, -2], "body_name": "Lower"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 8, "height": 2, "corner": [-5, -4, 5], "body_name": "Upper"})).unwrap();
+    h.app.run("select.clear", json!({})).unwrap();
+    h.call("ui.view", json!({"view": "top"}));
+    h.call("ui.view", json!({"view": "fit"}));
+    h.settle();
+    h.step(&json!({"start": "solid.loft"})).unwrap();
+    let Kind::Loft { operation, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("Loft dialog") };
+    *operation = 0;
+
+    h.step(&json!({"click": {"world": [-6, 1, 0]}})).unwrap();
+    h.step(&json!({"move": {"world": [2, 1, 7]}})).unwrap();
+    assert!(matches!(&h.app.viewport.hover, Some(Hit::Face { body, .. }) if body == "Upper"));
+    h.step(&json!({"click": {"world": [2, 1, 7]}})).unwrap();
+    let sections = &h.app.dialog.as_ref().unwrap().inputs[0].items;
+    assert!(matches!(&sections[..], [Sel::Face { body: first, .. }, Sel::Face { body: second, .. }] if first == "Lower" && second == "Upper"));
+    h.step(&json!({"move": {"world": [8, 7, 7]}})).unwrap();
+    assert!(crate::viewport::build_highlight(&h.app).merged().xray.is_empty());
+    ok(&mut h);
+    assert!(matches!(&h.app.session.doc.features.last().unwrap().kind, FeatureKind::Loft { sections, .. } if sections.len() == 2));
+}
+
 /// Target Bodies follow every section of a Loft, not only the first: a first section on no body
 /// leaves them at All, and a section added on a body's face then puts that body in.
 #[test]
@@ -731,5 +751,83 @@ fn loft_join_joins_the_target_bodies_picked_in_the_dialog() {
             assert_eq!(targets, picked, "the picked bodies");
             assert_eq!(bodies, 2, "the slab that was not picked stays apart");
         }
+    }
+}
+
+/// Sections made without picking profiles, from squares with round holes, keep that default as a
+/// rule (`drawn_material`) that follows their sketches (#33362). An unchanged edit keeps both; a
+/// pick in one section's sketch, even of the region it has, saves that section as picked and
+/// leaves the other one the rule.
+#[test]
+fn an_edit_keeps_the_default_profile_rule_section_by_section() {
+    use solidcraft_engine::doc::ProfileSel;
+    let mut h = Harness::new();
+    let holed = [
+        ("sketch.line", json!({"points": [[-20, -20], [20, -20], [20, 20], [-20, 20]], "closed": true})),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 5})),
+    ];
+    let low = sketch_at(&mut h, "Low", 0, &holed);
+    let high = sketch_at(&mut h, "High", 30, &holed);
+    let top = sketch_at(&mut h, "Top", 60, &holed);
+    h.app.run("solid.loft", json!({"sections": [{"sketch": low}, {"sketch": high}]})).unwrap();
+    let name = h.app.session.doc.features.last().unwrap().name.clone();
+    let sections = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+        FeatureKind::Loft { sections, .. } => sections.iter().map(|s| s.profiles.clone()).collect::<Vec<_>>(),
+        k => panic!("{k:?}"),
+    };
+    assert_eq!(sections(&h), vec![ProfileSel::DrawnMaterial, ProfileSel::DrawnMaterial]);
+    h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+    h.frames(8);
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let rule = json!({"type": "drawn_material"});
+    assert_eq!(commands[0].1["params"]["sections"], json!([{"sketch": low, "profiles": rule}, {"sketch": high, "profiles": rule}]));
+    let plate = |h: &Harness, sketch: u64| {
+        h.app.session.model.state().sketch(sketch).unwrap().profiles.iter().position(|p| !p.region.holes.is_empty()).unwrap()
+    };
+    // A third section added from Top: the other two keep the rule.
+    let top_plate = plate(&h, top);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.active = 0;
+    d.take_box(&h.app.session, vec![Sel::Profile { sketch: top, index: top_plate }], true);
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let sent = &commands[0].1["params"]["sections"];
+    assert_eq!((&sent[0]["profiles"], &sent[1]["profiles"]), (&rule, &rule), "{sent}");
+    assert!(sent[2]["profiles"].is_array(), "{sent}");
+    // Box the High plate it already has: a pick of that section alone.
+    let high_plate = plate(&h, high);
+    let d = h.app.dialog.as_mut().unwrap();
+    d.take_box(&h.app.session, vec![Sel::Profile { sketch: high, index: high_plate }], true);
+    let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let sent = &commands[0].1["params"]["sections"];
+    assert_eq!(sent[0]["profiles"], rule, "{sent}");
+    assert!(sent[1]["profiles"].is_array(), "{sent}");
+}
+
+/// A Surface Loft saved before #32055 that sampled its 3D sketch sections (`sampled_sections`)
+/// keeps that through an edit in the dialog, so accepting it unchanged (a rename) leaves its
+/// surface as it was; a loft that does not say it stays exact.
+#[test]
+fn a_surface_loft_that_samples_its_3d_sections_keeps_that_through_an_edit() {
+    let mut h = Harness::new();
+    let mut ids = Vec::new();
+    for (name, z) in [("Lo", 0), ("Hi", 30)] {
+        h.app.run("sketch.create3d", json!({"name": name})).unwrap();
+        let made = h.app.run("sketch.line3d", json!({"points": [[0, 0, z], [10, 0, z], [10, 10, z]]})).unwrap();
+        ids.push(made["curves"].clone());
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    let sections = json!([{"sketch": "Lo", "curves": ids[0]}, {"sketch": "Hi", "curves": ids[1]}]);
+    for (body, sampled) in [("Old", true), ("New", false)] {
+        h.app.run("surface.loft", json!({"sections": sections, "sampled_sections": sampled, "body_name": body})).unwrap();
+        let name = h.app.session.doc.features.last().unwrap().name.clone();
+        let says = |h: &Harness| match &h.app.session.doc.find_feature(&name).unwrap().kind {
+            FeatureKind::SurfaceLoft { sampled_sections, .. } => *sampled_sections,
+            k => panic!("{k:?}"),
+        };
+        assert_eq!(says(&h), sampled);
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":name}})).unwrap();
+        h.frames(8);
+        ok(&mut h);
+        assert_eq!(says(&h), sampled, "{body}");
     }
 }

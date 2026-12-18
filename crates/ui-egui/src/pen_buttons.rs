@@ -81,7 +81,7 @@ pub(crate) fn job(app: &SolveApp, button: PenButton) -> Option<PenJob> {
         .pen_buttons
         .get(&button)
         .cloned()
-        .or_else(|| (only_side_button(app.pointers.pen_caps()) == Some(button)).then_some(PenJob::RightClick))
+        .or_else(|| (only_side_button(app.pointers.observed_pen_caps()) == Some(button)).then_some(PenJob::RightClick))
 }
 
 /// The pen's side button when it has shown exactly one, under whichever bit the platform uses.
