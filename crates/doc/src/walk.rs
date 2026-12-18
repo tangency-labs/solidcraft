@@ -663,7 +663,7 @@ impl GeoRef {
             Self::Axis { feature } | Self::ConstructPoint { feature } => f(Ref::Feature(feature)),
             Self::Plane { plane } => plane.walk_feature_refs(f, depth + 1),
             Self::Snap { of, .. } => of.walk_feature_refs(f, depth + 1),
-            Self::PlacedEdge { body, .. } | Self::Face { body: Some(body), .. } => f(Ref::Body(body)),
+            Self::PlacedEdge { body, .. } | Self::Face { body: Some(body), .. } | Self::Body { body } => f(Ref::Body(body)),
             Self::Point { .. }
             | Self::Datum { .. }
             | Self::Origin
@@ -685,7 +685,7 @@ impl GeoRef {
             Self::Axis { feature } | Self::ConstructPoint { feature } => f(Ref::Feature(feature)),
             Self::Plane { plane } => plane.walk_feature_refs_mut(f, depth + 1),
             Self::Snap { of, .. } => of.walk_feature_refs_mut(f, depth + 1),
-            Self::PlacedEdge { body, .. } | Self::Face { body: Some(body), .. } => f(Ref::Body(body)),
+            Self::PlacedEdge { body, .. } | Self::Face { body: Some(body), .. } | Self::Body { body } => f(Ref::Body(body)),
             Self::Point { .. }
             | Self::Datum { .. }
             | Self::Origin
@@ -816,12 +816,12 @@ impl Walk for crate::document::ObjectRef {
 /// round face): walked like a construction axis's.
 impl Walk for GeoRef {
     fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(RefItem<'a>)) {
-        if let Self::PlacedEdge { body, .. } = self {
+        if let Self::PlacedEdge { body, .. } | Self::Body { body } = self {
             f(Ref::Body(body));
         }
     }
     fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(RefItemMut<'a>)) {
-        if let Self::PlacedEdge { body, .. } = self {
+        if let Self::PlacedEdge { body, .. } | Self::Body { body } = self {
             f(Ref::Body(body));
         }
     }
@@ -897,5 +897,53 @@ impl Walk for PointDef {
             other => plane_exprs_mut(other.refs_mut(), f),
         }
     }
-    construct_geometry!();
+    fn walk_refs<'a>(&'a self, f: &mut dyn FnMut(RefItem<'a>)) {
+        for r in self.refs() {
+            r.walk_feature_refs(f, 0);
+        }
+    }
+    fn walk_refs_mut<'a>(&'a mut self, f: &mut dyn FnMut(RefItemMut<'a>)) {
+        for r in self.refs_mut() {
+            r.walk_feature_refs_mut(f, 0);
+        }
+    }
+    // An extremum's saved senses are directions in the feature's frame: they turn with it.
+    fn walk_geometry<'a>(&'a self, f: &mut dyn FnMut(GeoItem<'a>)) {
+        for r in self.refs() {
+            f(Geo::Construct(r));
+        }
+        for v in self.senses() {
+            f(Geo::Dir(v));
+        }
+    }
+    fn walk_geometry_mut<'a>(&'a mut self, f: &mut dyn FnMut(GeoItemMut<'a>)) {
+        match self {
+            PointDef::Extremum { of, measure, then } => {
+                for r in of {
+                    f(Geo::Construct(r));
+                }
+                use crate::construct::Extremum as E;
+                match measure {
+                    E::Along { dir, sense, .. } => {
+                        f(Geo::Construct(dir));
+                        if let Some(v) = sense {
+                            f(Geo::Dir(v));
+                        }
+                    }
+                    E::FromAxis { axis: r, .. } | E::FromPoint { centre: r, .. } => f(Geo::Construct(r)),
+                }
+                for t in then {
+                    f(Geo::Construct(&mut t.dir));
+                    if let Some(v) = &mut t.sense {
+                        f(Geo::Dir(v));
+                    }
+                }
+            }
+            other => {
+                for r in other.refs_mut() {
+                    f(Geo::Construct(r));
+                }
+            }
+        }
+    }
 }

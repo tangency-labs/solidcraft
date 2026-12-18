@@ -543,6 +543,7 @@ fn every_point_kind_reports_its_command_and_reference_parameters() {
             PointDef::EdgeAndPlane { edge, plane } => (vec!["edge", "plane"], vec![edge, plane]),
             PointDef::Average { points } => (vec!["points"; 3], points.iter().collect()),
             PointDef::AlongPath { .. } => panic!("{command}: a point along a path"),
+            PointDef::Extremum { .. } => panic!("{command}: an extremum"),
         };
         assert_eq!(refs.iter().map(|(key, _)| *key).collect::<Vec<_>>(), keys, "{command}");
         assert!(refs.iter().zip(&saved).all(|((_, reference), saved)| reference == saved), "{command}: {refs:?}");
@@ -551,6 +552,227 @@ fn every_point_kind_reports_its_command_and_reference_parameters() {
     let along = run(&mut s, "construct.point.along_path", json!({"path": {"edge": [20, 0, 0]}, "t": 0.25}))["feature"].as_u64().unwrap();
     let solidcraft_doc::FeatureKind::ConstructionPoint { def } = &s.doc.feature(along).unwrap().kind else { panic!("not a point") };
     assert!(crate::cmd::picked_point_refs(def).is_none());
+    // An extremum has its own form too, with its lists and ends.
+    let top = run(
+        &mut s,
+        "construct.extremum.linear",
+        json!({"of": [{"body": "Box"}], "direction": "XY", "then": [{"dir": {"axis": "X"}}, {"dir": {"axis": "Y"}}]}),
+    );
+    let solidcraft_doc::FeatureKind::ConstructionPoint { def } = &s.doc.feature(top["feature"].as_u64().unwrap()).unwrap().kind else {
+        panic!("not a point")
+    };
+    assert!(crate::cmd::picked_point_refs(def).is_none());
+}
+
+/// The error the feature called `name` has, if it failed.
+fn failure(s: &Session, name: &str) -> Option<String> {
+    s.model.results.iter().find(|r| r.name == name).and_then(|r| r.error.clone())
+}
+
+/// The 40 x 30 x 20 box from the origin. Along Z its top face (z = 20) is highest, all of it: a
+/// tie. Then X leaves its edge at x = 40, then Y the corner (40, 30, 20). Min along Z, X and Y
+/// keeps the origin corner. The XY plane's normal is Z, so it reads as Z.
+#[test]
+fn a_linear_extremum_is_one_point_after_enough_directions() {
+    let mut s = part();
+    let then = json!([{"dir": {"axis": "X"}}, {"dir": {"axis": "Y"}}]);
+    run(&mut s, "construct.extremum.linear", json!({"of": [{"body": "Box"}], "direction": {"axis": "Z"}, "then": then, "name": "Top"}));
+    assert!(near(point(&s, "Top"), Vec3::new(40.0, 30.0, 20.0)), "{:?}", point(&s, "Top"));
+    let low = json!([{"dir": {"axis": "X"}, "end": "min"}, {"dir": {"axis": "Y"}, "end": "min"}]);
+    run(&mut s, "construct.extremum.linear", json!({"of": [{"body": "Box"}], "direction": "XY", "end": "min", "then": low, "name": "Low"}));
+    assert!(near(point(&s, "Low"), Vec3::ZERO), "{:?}", point(&s, "Low"));
+    // One direction leaves the top face: refused, naming the tie, and nothing is added.
+    let features = s.doc.features.len();
+    let tied = s.execute("construct.extremum.linear", &json!({"of": [{"body": "Box"}], "direction": {"axis": "Z"}})).unwrap_err().to_string();
+    assert!(tied.contains("a whole face ties") && tied.contains("add a direction"), "{tied}");
+    let edge =
+        s.execute("construct.extremum.linear", &json!({"of": [{"body": "Box"}], "direction": {"axis": "Z"}, "then": [{"dir": {"axis": "X"}}]}));
+    let edge = edge.unwrap_err().to_string();
+    assert!(edge.contains("a whole edge ties after direction 2"), "{edge}");
+    assert_eq!(s.doc.features.len(), features);
+    // Its top face alone gives the same corner; the cylinder's top rim alone, along X, its
+    // point at x = 65.
+    run(&mut s, "construct.extremum.linear", json!({"of": [{"face": [20, 15, 20]}], "direction": {"axis": "Z"}, "then": then, "name": "Face"}));
+    assert!(near(point(&s, "Face"), Vec3::new(40.0, 30.0, 20.0)), "{:?}", point(&s, "Face"));
+    run(&mut s, "construct.extremum.linear", json!({"of": [{"edge": [65, 0, 10]}], "direction": {"axis": "X"}, "name": "Rim"}));
+    assert!(near(point(&s, "Rim"), Vec3::new(65.0, 0.0, 10.0)), "{:?}", point(&s, "Rim"));
+}
+
+/// From the origin corner the box's farthest point is its far corner (40, 30, 20); from
+/// (60, 15, 10) its nearest is (40, 15, 10) on the face x = 40, 20 away. From the Z axis its
+/// farthest points are its upright edge at (40, 30), all of it; Z then leaves its top end. From
+/// the upright line through (60, 15) a point (x, y, z) is sqrt((x - 60)² + (y - 15)²) away, least
+/// at x = 40, y = 15 whatever z: the upright segment there, which Z narrows to (40, 15, 20).
+#[test]
+fn spherical_and_cylindrical_extremums() {
+    let mut s = part();
+    run(&mut s, "construct.extremum.spherical", json!({"of": [{"body": "Box"}], "centre": {"point": [0, 0, 0]}, "name": "Far"}));
+    assert!(near(point(&s, "Far"), Vec3::new(40.0, 30.0, 20.0)), "{:?}", point(&s, "Far"));
+    run(&mut s, "construct.extremum.spherical", json!({"of": [{"body": "Box"}], "centre": {"point": [60, 15, 10]}, "end": "min", "name": "Near"}));
+    assert!(near(point(&s, "Near"), Vec3::new(40.0, 15.0, 10.0)), "{:?}", point(&s, "Near"));
+    run(
+        &mut s,
+        "construct.extremum.cylindrical",
+        json!({"of": [{"body": "Box"}], "axis": {"axis": "Z"}, "then": [{"dir": {"axis": "Z"}}], "name": "Out"}),
+    );
+    assert!(near(point(&s, "Out"), Vec3::new(40.0, 30.0, 20.0)), "{:?}", point(&s, "Out"));
+    run(&mut s, "construct.axis.two_points", json!({"a": {"point": [60, 15, 0]}, "b": {"point": [60, 15, 5]}, "name": "Post"}));
+    let then = json!([{"dir": {"axis": "Z"}}]);
+    run(
+        &mut s,
+        "construct.extremum.cylindrical",
+        json!({"of": [{"body": "Box"}], "axis": {"axis": "Post"}, "end": "min", "then": then, "name": "In"}),
+    );
+    assert!(near(point(&s, "In"), Vec3::new(40.0, 15.0, 20.0)), "{:?}", point(&s, "In"));
+}
+
+/// The farthest point from a construction point follows it, and fails when a change leaves
+/// several points tied, until a direction settles it: from the box's middle all eight corners
+/// are farthest; X, Y and Z leave (40, 30, 20). Saved as `{type: "extremum"}` and reopened.
+#[test]
+fn an_extremum_that_a_change_ties_fails_until_a_direction_settles_it() {
+    let mut s = part();
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [40, 30, 20]}, "name": "C"}));
+    run(&mut s, "construct.extremum.spherical", json!({"of": [{"body": "Box"}], "centre": {"construct_point": "C"}, "name": "E"}));
+    assert!(near(point(&s, "E"), Vec3::ZERO), "{:?}", point(&s, "E"));
+    run(&mut s, "timeline.redefine", json!({"feature": "C", "command": "construct.point.vertex", "params": {"point": {"point": [20, 15, 10]}}}));
+    let why = failure(&s, "E").unwrap_or_default();
+    assert!(why.contains("8 points tie") && why.contains("add a direction"), "{why}");
+    let then = json!([{"dir": {"axis": "X"}}, {"dir": {"axis": "Y"}}, {"dir": {"axis": "Z"}}]);
+    let params = json!({"of": [{"body": "Box"}], "centre": {"construct_point": "C"}, "then": then});
+    run(&mut s, "timeline.redefine", json!({"feature": "E", "command": "construct.extremum.spherical", "params": params}));
+    assert_eq!(failure(&s, "E"), None);
+    assert!(near(point(&s, "E"), Vec3::new(40.0, 30.0, 20.0)), "{:?}", point(&s, "E"));
+    // A renamed body is still the one searched.
+    run(&mut s, "body.rename", json!({"body": "Box", "name": "Block"}));
+    assert_eq!(failure(&s, "E"), None);
+    assert!(near(point(&s, "E"), Vec3::new(40.0, 30.0, 20.0)), "{:?}", point(&s, "E"));
+    let saved = s.doc.to_json();
+    assert!(saved.contains(r#""type":"extremum""#) || saved.contains(r#""type": "extremum""#), "{saved}");
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    let reopened = crate::session_new(crate::io::read_design(&bytes).unwrap());
+    assert!(near(point(&reopened, "E"), Vec3::new(40.0, 30.0, 20.0)), "{:?}", point(&reopened, "E"));
+}
+
+/// An edge can come back from a rebuild turned round. The point keeps the end it was picked at,
+/// through an edit that leaves the edge picked too; here the saved way is turned instead, which is
+/// the same to the two. A direction that has turned square to its saved way fails, and picking
+/// the same edge again settles it.
+#[test]
+fn an_edit_keeps_the_way_an_extremum_direction_was_picked() {
+    use solidcraft_doc::FeatureKind;
+    use solidcraft_doc::construct::{Extremum, PointDef};
+    let def = |s: &mut Session, set: Option<Vec3>| {
+        let id = s.doc.features.iter().find(|f| f.name == "E").unwrap().id;
+        let FeatureKind::ConstructionPoint { def: PointDef::Extremum { measure: Extremum::Along { dir, sense, .. }, .. }, .. } =
+            &mut s.doc_mut().feature_mut(id).unwrap().kind
+        else {
+            panic!("a linear extremum")
+        };
+        if set.is_some() {
+            *sense = set;
+        }
+        (serde_json::to_value(&*dir).unwrap(), sense.unwrap())
+    };
+    let mut s = part();
+    let then = json!([{"dir": {"axis": "X"}}, {"dir": {"axis": "Y"}}]);
+    let of = json!([{"body": "Box"}]);
+    run(&mut s, "construct.extremum.linear", json!({"of": of, "direction": {"edge": [40, 30, 10]}, "then": then, "name": "E"}));
+    let picked = point(&s, "E");
+    let (edge, way) = def(&mut s, None);
+    assert!(near(picked, Vec3::new(40.0, 30.0, if way.z > 0.0 { 20.0 } else { 0.0 })), "{picked:?} {way:?}");
+    let params = json!({"of": of, "direction": edge, "then": then});
+    let redefine = json!({"feature": "E", "command": "construct.extremum.linear", "params": params});
+
+    def(&mut s, Some(-way));
+    run(&mut s, "timeline.redefine", redefine.clone());
+    let other = Vec3::new(40.0, 30.0, 20.0 - picked.z);
+    assert!(near(point(&s, "E"), other), "{:?}", point(&s, "E"));
+    assert_eq!(def(&mut s, None).1, -way, "the way it was picked is kept");
+
+    def(&mut s, Some(Vec3::new(1.0, 0.0, 0.0)));
+    run(&mut s, "timeline.redefine", redefine);
+    assert_eq!(failure(&s, "E"), None);
+    assert!(near(point(&s, "E"), picked), "{:?}", point(&s, "E"));
+}
+
+/// #32752: a circle that ties is marked only where the searched face is. The 5 mm round of the
+/// box's upright edge at (40, 30) turns about (35, 25): from a point of that axis at mid height,
+/// 5 mm away all along a quarter circle, and only that quarter is drawn.
+#[test]
+fn a_tied_circle_is_marked_only_on_its_face() {
+    let mut s = part();
+    run(&mut s, "solid.fillet", json!({"body": "Box", "radius": 5, "edges": [[40, 30, 10]]}));
+    let on = 35.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let p = json!({"of": [{"face": [on, on - 10.0, 10]}], "centre": {"point": [35, 25, 10]}, "end": "min"});
+    let tie = crate::cmd::extremum_question(&s, "construct.extremum.spherical", &p, None).unwrap().tie().expect("a quarter circle ties");
+    let drawn: Vec<Vec3> = tie.lines.concat();
+    // 180 steps of 2 degrees: 45 in the quarter, less what its two ends cut off.
+    assert!((43..=48).contains(&drawn.len()), "{}", drawn.len());
+    for q in drawn {
+        assert!(q.x >= 35.0 - 1e-3 && q.y >= 25.0 - 1e-3 && (q.z - 10.0).abs() < 1e-6, "{q:?}");
+    }
+}
+
+/// As above on a face of one degree of a cylinder of radius 20, narrower than the circle's first
+/// steps: what is drawn stays within the face, 20 sin 1° = 0.35 mm wide.
+#[test]
+fn a_narrow_tied_arc_is_marked_only_on_its_face() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 5]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "angle": "1 deg", "body_name": "Sliver"}));
+    let bounds = s.model.state().body("Sliver").unwrap().body.exact_bounds().unwrap();
+    let side = if bounds.max.y > 0.1 { 1.0 } else { -1.0 };
+    let half = 0.5f64.to_radians();
+    // The sketch's up may be world -z.
+    let z = (bounds.min.z + bounds.max.z) * 0.5;
+    let at = [20.0 * half.det_cos(), side * 20.0 * half.det_sin(), z];
+    let p = json!({"of": [{"face": at}], "centre": {"point": [0, 0, z]}, "end": "min"});
+    let tie = crate::cmd::extremum_question(&s, "construct.extremum.spherical", &p, None).unwrap().tie().expect("the arc ties");
+    let drawn: Vec<Vec3> = tie.lines.concat();
+    assert!(drawn.len() >= 2, "{}", drawn.len());
+    for q in drawn {
+        assert!(q.x > 19.9 && (-1e-3..0.36).contains(&(side * q.y)), "{q:?}");
+    }
+}
+
+/// What an extremum cannot use is refused, and adds nothing: no parts, parts of two bodies, a
+/// direction parallel to the first, a third in the plane of the first two, too many directions,
+/// an unknown body or end, and the tool without its method or with one it has not got.
+#[test]
+fn extremum_refusals_add_nothing() {
+    let mut s = part();
+    let features = s.doc.features.len();
+    let z = json!({"axis": "Z"});
+    let x = json!({"dir": {"axis": "X"}});
+    for (command, params) in [
+        ("construct.extremum.linear", json!({"of": [], "direction": z})),
+        ("construct.extremum.linear", json!({"direction": z})),
+        ("construct.extremum.linear", json!({"of": [{"body": "Box"}, {"body": "Cyl"}], "direction": z})),
+        ("construct.extremum.linear", json!({"of": [{"body": "Box"}], "direction": z, "then": [{"dir": z}]})),
+        ("construct.extremum.linear", json!({"of": [{"body": "Box"}], "direction": z, "then": [x, x, x]})),
+        (
+            "construct.extremum.spherical",
+            json!({"of": [{"body": "Box"}], "centre": {"point": [20, 15, 10]}, "then": [x, {"dir": {"axis": "Y"}}, {"dir": "XY", "end": "min"}, x]}),
+        ),
+        ("construct.extremum.cylindrical", json!({"of": [{"body": "Box"}], "axis": z, "then": [x, {"dir": {"axis": "Y"}}, {"dir": {"axis": "Y"}}]})),
+        ("construct.extremum", json!({"method": "proximity", "with": {"of": [{"body": "Box"}], "to": {"point": [60, 15, 10]}}})),
+        ("construct.extremum.linear", json!({"of": [{"body": "Nothing"}], "direction": z})),
+        ("construct.extremum.linear", json!({"of": [{"body": "Box"}], "direction": z, "end": "top"})),
+        ("construct.extremum", json!({"with": {"of": [{"body": "Box"}], "direction": z}})),
+        ("construct.extremum", json!({"method": "highest", "with": {}})),
+    ] {
+        assert!(s.execute(command, &params).is_err(), "{command} {params}");
+    }
+    assert_eq!(s.doc.features.len(), features);
+    // Named, the tool builds with the method and says which.
+    let then = json!([{"dir": {"axis": "X"}}, {"dir": {"axis": "Y"}}]);
+    let with = json!({"of": [{"body": "Box"}], "direction": z, "then": then, "name": "T"});
+    let reply = run(&mut s, "construct.extremum", json!({"method": "linear", "with": with}));
+    assert_eq!(reply["method"], "construct.extremum.linear");
+    assert!(near(point(&s, "T"), Vec3::new(40.0, 30.0, 20.0)), "{:?}", point(&s, "T"));
 }
 
 /// In a moved component, an edit of a point names the edge it is given where the component

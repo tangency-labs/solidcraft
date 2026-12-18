@@ -48,4 +48,16 @@ impl Measures for Solidcore {
     fn faces_on_pull_plane(&self, body: &Body, pull: &Pull) -> Result<solidcraft_kernel_api::pull_side::PlaneFaces> {
         crate::pull_side::faces_on_pull_plane(body, pull)
     }
+
+    fn extreme(
+        &self,
+        body: &Body,
+        faces: &[usize],
+        edges: &[usize],
+        measure: solidcraft_kernel_api::extreme::ExtremeMeasure,
+        then: &[Vec3],
+        tol: f64,
+    ) -> Result<solidcraft_kernel_api::extreme::Extreme> {
+        crate::measure::extreme(body, faces, edges, measure, then, tol)
+    }
 }

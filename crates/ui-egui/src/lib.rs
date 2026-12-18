@@ -87,6 +87,7 @@ pub mod dialogs_coupling;
 pub mod dialogs_dogbone;
 pub mod dialogs_end_cap;
 pub mod dialogs_end_plate;
+pub mod dialogs_extremum;
 pub mod dialogs_frame;
 pub mod dialogs_frame_plate;
 pub mod dialogs_gear;
@@ -1317,6 +1318,9 @@ pub struct SolveApp {
     pub stand_up_note_since: Option<f64>,
     /// An offer to stand bodies up that waits for their estimate (`stand_up::tick`).
     pub(crate) stand_up_later: Option<stand_up::Later>,
+    /// The tie of the Extremum form's picks being worked out (`dialogs_extremum::overlay`).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) extremum_asking: Option<dialogs_extremum::Asking>,
     /// The anti-aliasing sample counts the scene colour/depth formats support (empty without a GPU).
     pub msaa_supported: Vec<u32>,
     /// The startup check selected 1x; Graphics explains the workaround.
@@ -1753,6 +1757,8 @@ impl SolveApp {
             stand_up_note: false,
             stand_up_note_since: None,
             stand_up_later: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            extremum_asking: None,
             msaa_supported: Vec::new(),
             msaa_compatibility: false,
             graphics_fallback: None,

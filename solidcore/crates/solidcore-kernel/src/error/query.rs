@@ -73,6 +73,11 @@ pub enum QueryFailure {
     EdgeuseOrientationUnset,
     /// An edge use of the caller's body has no edge. [`ErrorKind::InvalidInput`].
     EdgeuseWithoutEdge,
+    /// The body's certified top along a direction ([`crate::query::extreme`]) is reached by
+    /// none of the points the query found where it is reached, or a face or edge that reaches
+    /// it holds none of them: where it is reached is left unsettled, so no point is named.
+    /// Class `failed`.
+    ExtremeUnsettled,
     /// A face of the caller's body has no (upward) face use. [`ErrorKind::InvalidInput`].
     FaceWithoutFaceuse,
     /// The face has no loops: no upward face use, or none with a loop use. Class `failed`.
@@ -204,6 +209,7 @@ impl QueryFailure {
             | Self::Defect { .. }
             | Self::EdgeuseOrientationUnset
             | Self::EdgeuseWithoutEdge
+            | Self::ExtremeUnsettled
             | Self::FaceWithoutLoops
             | Self::Failed(_)
             | Self::InvalidReach
@@ -263,6 +269,7 @@ impl QueryFailure {
             | Self::BrepWithoutFaces
             | Self::ClosestPointNotEvaluated
             | Self::CrossingOffEdge
+            | Self::ExtremeUnsettled
             | Self::FaceWithoutLoops
             | Self::Failed(_)
             | Self::NoClosestPoint
@@ -318,6 +325,9 @@ impl core::fmt::Display for QueryFailure {
             Self::BoundingBoxNotFound => f.write_str("the curve's bounding box could not be found"),
             Self::BrepWithoutEdges => f.write_str("the B-rep has no edges"),
             Self::BrepWithoutFaces => f.write_str("the B-rep has no faces"),
+            Self::ExtremeUnsettled => f.write_str(
+                "where the body reaches its top along the direction could not be settled",
+            ),
             Self::ClosestPointNotEvaluated => f.write_str("a closest point does not evaluate"),
             Self::CrossingOffEdge => {
                 f.write_str("the crossing on the face's surface is off the edge")
@@ -424,6 +434,7 @@ pub(super) mod tests {
             (QueryFailure::BrepWithoutFaces, ErrorKind::Failed),
             (QueryFailure::ClosestPointNotEvaluated, ErrorKind::Failed),
             (QueryFailure::CrossingOffEdge, ErrorKind::Failed),
+            (QueryFailure::ExtremeUnsettled, ErrorKind::Failed),
             (QueryFailure::FaceWithoutLoops, ErrorKind::Failed),
             (QueryFailure::Failed("x"), ErrorKind::Failed),
             (QueryFailure::InvalidValue("x"), ErrorKind::InvalidInput),

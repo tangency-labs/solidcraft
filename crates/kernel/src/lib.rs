@@ -413,8 +413,9 @@ pub use axes::{
 };
 pub use continuity::{Builds, built_by, continuity_levels};
 pub use measure::{
-    BodyMeasure, MassMeasure, TopoCounts, box_levels, faces_on_pull_plane, levels_along, levels_along_direction, measure, measure_inertia,
-    measure_many, measure_mass, measure_mass_many, pull_side_facts, reach_past, reaches_past_plane,
+    BodyMeasure, Extreme, ExtremeCentre, ExtremeMeasure, ExtremeTouch, MassMeasure, TopoCounts, box_levels, extreme, faces_on_pull_plane,
+    levels_along, levels_along_direction, measure, measure_inertia, measure_many, measure_mass, measure_mass_many, pull_side_facts, reach_past,
+    reaches_past_plane,
 };
 pub use picks::{
     CylinderFace, CylinderStart, EdgeCircle, FieldKind, PieceSides, comb_edge_near, cone_face, cylinder_between_rims, cylinder_end_at, cylinder_face,

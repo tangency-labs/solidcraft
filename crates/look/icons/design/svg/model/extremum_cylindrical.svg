@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Cylindrical extremum</title>
+  <path d="M8 6L8 10.43M8 13.93L8 18.36M8 21.86L8 26.29M8 29.79L8 34.21M8 37.71L8 42.14M8 45.64L8 50.07M8 53.57L8 58" fill="none" stroke="#6f879c" stroke-width="2.0" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M16 30L16 37A19 10.97 0 0 0 54 37L54 30Z" fill="#b8c3cf"/>
+  <path d="M41.65 40.31L41.65 47.31A19 10.97 0 0 0 54 37L54 30A19 10.97 0 0 1 41.65 40.31Z" fill="#8e9faf"/>
+  <path d="M16 30L16 37A19 10.97 0 0 0 54 37L54 30Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M16 30A19 10.97 0 1 0 54 30A19 10.97 0 1 0 16 30Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M8 30L54 30" fill="none" stroke="#236ead" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="54" cy="30" r="6.2" fill="#ffffff"/>
+  <circle cx="54" cy="30" r="4.5" fill="#236ead"/>
+</svg>

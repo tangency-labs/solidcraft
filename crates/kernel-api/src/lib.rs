@@ -61,6 +61,7 @@ pub mod error;
 pub mod eval;
 pub mod exact;
 pub mod exchange;
+pub mod extreme;
 pub mod face_debug;
 pub mod face_sources;
 pub mod face_surface;

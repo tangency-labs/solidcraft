@@ -131,6 +131,7 @@ pub use construct::picked_plane_refs;
 pub(crate) use construct::picked_point_in;
 pub use construct::picked_point_refs;
 pub(crate) use construct::stored_axis_key;
+pub use construct::{ExtremumQuestion, ExtremumTie, extremum_question};
 pub use construct_auto::construct_method;
 pub use construct_auto::construct_methods;
 pub use construct_auto::is_construct_tool;

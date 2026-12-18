@@ -8,7 +8,9 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::types::{AngleExpr, AxisCommon, ConstructionCommon, GeoRefParam, NumberExpr, PlaneCommon, Point3, feature_common, present};
+use super::types::{
+    AngleExpr, AxisCommon, ConstructionCommon, ExtremumPartParam, GeoRefParam, NumberExpr, PlaneCommon, Point3, feature_common, present,
+};
 
 /// Add a construction axis along the axis of a cylinder, cone or torus face, or of a circular
 /// edge.
@@ -166,6 +168,124 @@ pub struct PointAverageParams {
     pub points: Vec<GeoRefParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: ConstructionCommon,
+}
+
+/// Which end of a measure an extremum takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtremumEnd {
+    /// The greatest: the top along a direction, the farthest from an axis or a point.
+    #[default]
+    Max,
+    /// The least: the bottom along a direction, the nearest to an axis or a point.
+    Min,
+}
+
+/// A further direction that narrows a tie: of the points that tie, those farthest along it
+/// (`max`) or against it (`min`) stay.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ExtremumToward {
+    /// The direction: a plane or planar face (its normal), a straight edge, a sketch line, X, Y,
+    /// Z or a construction axis.
+    pub dir: GeoRefParam,
+    /// Max (default) or min.
+    #[serde(default)]
+    pub end: ExtremumEnd,
+}
+
+/// Add a construction point where a body, or some of its faces and edges, is highest along a
+/// direction (a linear extremum). Where several points tie, `then` narrows them to one.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ExtremumLinearParams {
+    /// What is searched, all on one solid body: the body itself, or faces and edges of it.
+    #[schemars(length(min = 1, max = 1000))]
+    pub of: Vec<ExtremumPartParam>,
+    /// The direction: a plane or planar face (its normal), a straight edge, a sketch line, X, Y,
+    /// Z or a construction axis.
+    pub direction: GeoRefParam,
+    /// Max (default): the top along the direction; min: the bottom.
+    #[serde(default)]
+    pub end: ExtremumEnd,
+    /// Up to two further directions, in order, for a tie: the second not parallel to the
+    /// direction, the third not in the plane of the first two.
+    #[serde(default)]
+    #[schemars(length(max = 2))]
+    pub then: Vec<ExtremumToward>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: ConstructionCommon,
+}
+
+/// Add a construction point where a body, or some of its faces and edges, is farthest from (or
+/// nearest to) an axis (a cylindrical extremum). Where several points tie, `then` narrows them to
+/// one.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ExtremumCylindricalParams {
+    /// What is searched, all on one solid body: the body itself, or faces and edges of it.
+    #[schemars(length(min = 1, max = 1000))]
+    pub of: Vec<ExtremumPartParam>,
+    /// The axis: a straight edge, a sketch line, X, Y, Z, a construction axis, or the axis of a
+    /// circular edge or a cylinder, cone or torus face.
+    pub axis: GeoRefParam,
+    /// Max (default): the farthest from the axis; min: the nearest.
+    #[serde(default)]
+    pub end: ExtremumEnd,
+    /// Up to three directions, in order, for a tie: the second not parallel to the first, the
+    /// third not in the plane of the first two.
+    #[serde(default)]
+    #[schemars(length(max = 3))]
+    pub then: Vec<ExtremumToward>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: ConstructionCommon,
+}
+
+/// Add a construction point where a body, or some of its faces and edges, is farthest from (or
+/// nearest to) a point (a spherical extremum). Where several points tie, `then` narrows them to
+/// one.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ExtremumSphericalParams {
+    /// What is searched, all on one solid body: the body itself, or faces and edges of it.
+    #[schemars(length(min = 1, max = 1000))]
+    pub of: Vec<ExtremumPartParam>,
+    /// The point: a vertex, a construction point, a sketch point, a fixed point, or the centre of
+    /// a circular edge, a sketch circle or arc, or a spherical or toroidal face.
+    pub centre: GeoRefParam,
+    /// Max (default): the farthest from the point; min: the nearest.
+    #[serde(default)]
+    pub end: ExtremumEnd,
+    /// Up to three directions, in order, for a tie: the second not parallel to the first, the
+    /// third not in the plane of the first two.
+    #[serde(default)]
+    #[schemars(length(max = 3))]
+    pub then: Vec<ExtremumToward>,
+    #[serde(flatten, deserialize_with = "feature_common")]
+    pub common: ConstructionCommon,
+}
+
+/// Which kind of extremum `construct.extremum` builds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ExtremumMethod {
+    /// Highest along a direction: `construct.extremum.linear`.
+    Linear,
+    /// Farthest from or nearest to an axis: `construct.extremum.cylindrical`.
+    Cylindrical,
+    /// Farthest from or nearest to a point: `construct.extremum.spherical`.
+    Spherical,
+}
+
+/// Add an extremum point by the method named: the method's own command, with `with` as its
+/// parameters. The references cannot tell the methods apart, so the method is always named.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ExtremumToolParams {
+    /// The kind of extremum.
+    pub method: ExtremumMethod,
+    /// The method's parameters (`of`, `direction`, `end`, `then`, `name`…).
+    pub with: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Add a construction plane halfway between two planes: midway between parallel ones, else

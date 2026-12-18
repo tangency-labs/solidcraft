@@ -8,21 +8,29 @@
 
 use cad_values::Vec3;
 use serde_json::Value;
-use solidcraft_doc::construct::{AxisDef, DatumItem, GeoRef, PointDef};
+use solidcraft_doc::construct::{AxisDef, DatumItem, End, Extremum, GeoRef, PointDef, Toward};
 use solidcraft_doc::{FeatureKind, PlaneRef};
 
 use super::CommandSpec;
 use super::features::{add_feature, check_expr, plane_param, sketch_id};
 use crate::params::{bad, opt_vec3, req_expr, str_, vec3};
 use crate::schema::construct::{
-    AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, MidplaneParams,
-    PlaneAlongPathParams, PlaneAxisPointParams, PlanePerpendicularParams, PlaneSquareToLineParams, PlaneTangentParams, PlaneThreePointsParams,
-    PlaneTwoEdgesParams, PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointThreePlanesParams,
-    PointTwoEdgesParams, PointVertexParams,
+    AxisEdgeParams, AxisNormalToFaceParams, AxisThroughCylinderParams, AxisTwoPlanesParams, AxisTwoPointsParams, ConstructAutoResult,
+    ExtremumCylindricalParams, ExtremumLinearParams, ExtremumSphericalParams, ExtremumToolParams, MidplaneParams, PlaneAlongPathParams,
+    PlaneAxisPointParams, PlanePerpendicularParams, PlaneSquareToLineParams, PlaneTangentParams, PlaneThreePointsParams, PlaneTwoEdgesParams,
+    PointAlongPathParams, PointAverageParams, PointCenterParams, PointEdgePlaneParams, PointThreePlanesParams, PointTwoEdgesParams,
+    PointVertexParams,
 };
 use crate::schema::features::FeatureResult;
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
+
+/// What every extremum command says of `then`.
+macro_rules! extremum_then {
+    () => {
+        "then?: [{dir: plane, planar face or line ref, end?: max|min}] for a tie, in order: each keeps the tied points farthest along it (max) or against it (min); the second is not parallel to the first, the third not in their plane;"
+    };
+}
 
 pub(crate) const REF: &str =
     "{face|edge|vertex|point: [x,y,z]} | {plane: XY|name|{origin, normal}} | {axis: X|Y|Z|name} | {construct_point: name} | {sketch, point|curve}";
@@ -40,6 +48,10 @@ const POINT_EDGE_PLANE_CONTRACT: TypedContract<PointEdgePlaneParams> = TypedCont
 const POINT_ALONG_PATH_CONTRACT: TypedContract<PointAlongPathParams> = TypedContract::new();
 const POINT_AVERAGE_CONTRACT: TypedContract<PointAverageParams> = TypedContract::new();
 const PLANE_MIDPLANE_CONTRACT: TypedContract<MidplaneParams> = TypedContract::new();
+const EXTREMUM_TOOL_CONTRACT: TypedContract<ExtremumToolParams> = TypedContract::new();
+const EXTREMUM_LINEAR_CONTRACT: TypedContract<ExtremumLinearParams> = TypedContract::new();
+const EXTREMUM_CYLINDRICAL_CONTRACT: TypedContract<ExtremumCylindricalParams> = TypedContract::new();
+const EXTREMUM_SPHERICAL_CONTRACT: TypedContract<ExtremumSphericalParams> = TypedContract::new();
 const PLANE_TWO_EDGES_CONTRACT: TypedContract<PlaneTwoEdgesParams> = TypedContract::new();
 const PLANE_AXIS_POINT_CONTRACT: TypedContract<PlaneAxisPointParams> = TypedContract::new();
 const PLANE_THREE_POINTS_CONTRACT: TypedContract<PlaneThreePointsParams> = TypedContract::new();
@@ -121,6 +133,30 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&POINT_AVERAGE_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params("points: two or more point refs (vertices, sketch points, points), in any order; the new point sits at their average; name?"),
+    CommandSpec::new("construct.extremum", "Extremum", crate::checked!("construct.extremum", extremum_tool)).begins_edit()
+        .at("SOLID", "CONSTRUCT")
+        .icon("extremum")
+        .contract(&EXTREMUM_TOOL_CONTRACT)
+        .output(output_schema_for::<ConstructAutoResult>)
+        .params("method: linear|cylindrical|spherical; with: {the method's parameters}. Builds with that method's command. Returns method: the command used"),
+    CommandSpec::new("construct.extremum.linear", "Linear Extremum", crate::checked!("construct.extremum.linear", extremum_linear)).begins_edit()
+        .at("SOLID", "CONSTRUCT")
+        .icon("extremum_linear")
+        .contract(&EXTREMUM_LINEAR_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params(concat!("of: list of {body: name} or face/edge refs, on one body; direction: plane, planar face or line ref; end?: max|min (default max); ", extremum_then!(), " up to 2; name?")),
+    CommandSpec::new("construct.extremum.cylindrical", "Cylindrical Extremum", crate::checked!("construct.extremum.cylindrical", extremum_cylindrical)).begins_edit()
+        .at("SOLID", "CONSTRUCT")
+        .icon("extremum_cylindrical")
+        .contract(&EXTREMUM_CYLINDRICAL_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params(concat!("of: list of {body: name} or face/edge refs, on one body; axis: line or round face ref; end?: max|min (default max, the farthest); ", extremum_then!(), " up to 3; name?")),
+    CommandSpec::new("construct.extremum.spherical", "Spherical Extremum", crate::checked!("construct.extremum.spherical", extremum_spherical)).begins_edit()
+        .at("SOLID", "CONSTRUCT")
+        .icon("extremum_spherical")
+        .contract(&EXTREMUM_SPHERICAL_CONTRACT)
+        .output(output_schema_for::<FeatureResult>)
+        .params(concat!("of: list of {body: name} or face/edge refs, on one body; centre: point ref; end?: max|min (default max, the farthest); ", extremum_then!(), " up to 3; name?")),
     CommandSpec::new("construct.plane.midplane", "Midplane", crate::checked!("construct.plane.midplane", plane_mid)).begins_edit()
         .at("SOLID", "CONSTRUCT")
         .icon("plane_midplane")
@@ -540,6 +576,134 @@ fn average_points(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelS
     list.iter().map(|v| geo_in(s, Some(v), cmd, "points", st)).collect()
 }
 
+/// The extremum command a method of `construct.extremum` names.
+fn extremum_method(method: &str) -> Option<&'static str> {
+    Some(match method {
+        "linear" => "construct.extremum.linear",
+        "cylindrical" => "construct.extremum.cylindrical",
+        "spherical" => "construct.extremum.spherical",
+        _ => return None,
+    })
+}
+
+/// `construct.extremum`: the method named, with `with`, as one undo step; the method in the reply.
+fn extremum_tool(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "construct.extremum";
+    let method = p
+        .get("method")
+        .and_then(Value::as_str)
+        .and_then(extremum_method)
+        .ok_or_else(|| bad(cmd, "`method` must be linear, cylindrical or spherical"))?;
+    let with = p.get("with").cloned().unwrap_or_else(|| Value::Object(serde_json::Map::new()));
+    let spec = super::find_command(method).ok_or_else(|| bad(cmd, format!("no command `{method}`")))?;
+    let mut reply = spec.run_nested(s, &with)?;
+    if let Value::Object(m) = &mut reply {
+        m.insert("method".into(), Value::String(method.into()));
+    }
+    Ok(reply)
+}
+
+fn extremum_linear(s: &mut Session, p: &Value) -> Result<Value> {
+    point_of_picks(s, p, "construct.extremum.linear")
+}
+
+fn extremum_cylindrical(s: &mut Session, p: &Value) -> Result<Value> {
+    point_of_picks(s, p, "construct.extremum.cylindrical")
+}
+
+fn extremum_spherical(s: &mut Session, p: &Value) -> Result<Value> {
+    point_of_picks(s, p, "construct.extremum.spherical")
+}
+
+/// The most parts an extremum searches; the same number as the `max` of each extremum
+/// command's `of` in `crate::schema::construct`.
+const MAX_EXTREMUM_PARTS: usize = 1000;
+
+/// `end` of an extremum: max (the default) or min.
+fn end_param(v: Option<&Value>, cmd: &str, what: &str) -> Result<End> {
+    match v {
+        None | Some(Value::Null) => Ok(End::Max),
+        Some(v) => match v.as_str() {
+            Some("max") => Ok(End::Max),
+            Some("min") => Ok(End::Min),
+            _ => Err(bad(cmd, format!("`{what}` must be max or min"))),
+        },
+    }
+}
+
+/// The way a direction pointed when it was picked, saved for a body edge or face, whose own
+/// direction a rebuild can turn round; `None` for any other reference, which keeps its way.
+fn sense_of(s: &Session, g: &GeoRef, st: &solidcraft_doc::ModelState, cmd: &str) -> Result<Option<Vec3>> {
+    if !matches!(g, GeoRef::Edge { .. } | GeoRef::Face { .. } | GeoRef::PlacedEdge { .. }) {
+        return Ok(None);
+    }
+    let vals = s.doc.evaluation_values();
+    solidcraft_doc::construct::extremum_direction(&s.doc, &vals, st, g).map(Some).map_err(|e| bad(cmd, e.to_string()))
+}
+
+/// What an extremum searches, read from `of`: a body by name, or faces and edges.
+fn extremum_parts(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState) -> Result<Vec<GeoRef>> {
+    let Some(list) = p.get("of").and_then(Value::as_array) else {
+        return Err(bad(cmd, "`of` is required: a list of {body: name} or face and edge references, on one body"));
+    };
+    if list.is_empty() {
+        return Err(bad(cmd, "`of` needs a body, or faces or edges of one"));
+    }
+    if list.len() > MAX_EXTREMUM_PARTS {
+        return Err(bad(cmd, format!("`of` takes at most {MAX_EXTREMUM_PARTS} parts")));
+    }
+    list.iter()
+        .map(|v| match crate::schema::types::ExtremumPartParam::body(v) {
+            Some(name) => match st.body(name) {
+                Some(b) if b.body.is_mesh() => {
+                    Err(bad(cmd, format!("`{name}` is a mesh body, which has no faces; use Convert Mesh to make it a solid first")))
+                }
+                Some(_) => Ok(GeoRef::Body { body: solidcraft_doc::BodyName(name.to_string()) }),
+                None => Err(bad(cmd, format!("no body `{name}`"))),
+            },
+            None => geo_in(s, Some(v), cmd, "of", st),
+        })
+        .collect()
+}
+
+/// An extremum point, read from an extremum command's parameters, with its picks named in `st`.
+/// Edited from the feature `editing`, a direction it already took keeps the way it was picked.
+fn extremum_def(s: &Session, cmd: &str, p: &Value, st: &solidcraft_doc::ModelState, editing: Option<u64>) -> Result<PointDef> {
+    let of = extremum_parts(s, cmd, p, st)?;
+    let pick = |key: &str| geo_in(s, p.get(key), cmd, key, st);
+    let end = || end_param(p.get("end"), cmd, "end");
+    let (measure, most) = match cmd {
+        "construct.extremum.linear" => {
+            let dir = pick("direction")?;
+            let sense = sense_of(s, &dir, st, cmd)?;
+            (Extremum::Along { dir, end: end()?, sense }, 2)
+        }
+        "construct.extremum.cylindrical" => (Extremum::FromAxis { axis: pick("axis")?, end: end()? }, 3),
+        _ => (Extremum::FromPoint { centre: pick("centre")?, end: end()? }, 3),
+    };
+    let list = match p.get("then") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(list)) => list.clone(),
+        Some(_) => return Err(bad(cmd, "`then` must be a list of {dir, end?}")),
+    };
+    if list.len() > most {
+        return Err(bad(cmd, format!("`then` takes at most {most} directions here: after them one point is left")));
+    }
+    let then = list
+        .iter()
+        .map(|t| {
+            let dir = geo_in(s, t.get("dir"), cmd, "then", st)?;
+            let sense = sense_of(s, &dir, st, cmd)?;
+            Ok(Toward { dir, end: end_param(t.get("end"), cmd, "then end")?, sense })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    let mut def = PointDef::Extremum { of, measure, then };
+    if let Some(FeatureKind::ConstructionPoint { def: was, .. }) = editing.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) {
+        def.keep_senses(was);
+    }
+    Ok(def)
+}
+
 /// The construction points, read from `cmd`'s parameters as that command reads them (`None`:
 /// `cmd` makes no point). Shared by the constructors and the world-to-authoring-frame boundary,
 /// which maps an edit's saved references once (`frames`).
@@ -560,8 +724,88 @@ pub(crate) fn picked_point_in(s: &Session, cmd: &str, p: &Value, st: &solidcraft
         "construct.point.edge_plane" => PointDef::EdgeAndPlane { edge: pick("edge")?, plane: pick("plane")? },
         "construct.point.along_path" => PointDef::AlongPath { path: pick("path")?, t: t_param(s, p, cmd)?, chain: chain_param(p, cmd)? },
         "construct.point.average" => PointDef::Average { points: average_points(s, cmd, p, st)? },
+        "construct.extremum.linear" | "construct.extremum.cylindrical" | "construct.extremum.spherical" => extremum_def(s, cmd, p, st, s.redefining)?,
         _ => return Ok(None),
     }))
+}
+
+/// Where an extremum command's point ties, as world geometry a form can show: the points that
+/// tie, and the edges, the outlines of the faces and the circles that tie, each as a polyline.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ExtremumTie {
+    pub points: Vec<Vec3>,
+    pub lines: Vec<Vec<Vec3>>,
+}
+
+/// What an extremum command's parameters ask, read from the design as it is: its own copy, so a
+/// form can have it answered on another thread ([`ExtremumQuestion::tie`]).
+#[derive(Clone)]
+pub struct ExtremumQuestion {
+    doc: std::sync::Arc<solidcraft_doc::Document>,
+    state: std::sync::Arc<solidcraft_doc::ModelState>,
+    def: PointDef,
+}
+
+/// The question an extremum command's parameters ask ([`ExtremumQuestion`]); `None` where they do
+/// not make an extremum. `editing`: the extremum they edit.
+pub fn extremum_question(s: &Session, cmd: &str, p: &Value, editing: Option<u64>) -> Option<ExtremumQuestion> {
+    let state = pick_names(s).ok()?;
+    let def = extremum_def(s, cmd, p, &state, editing).ok()?;
+    Some(ExtremumQuestion { doc: s.doc.clone(), state, def })
+}
+
+impl ExtremumQuestion {
+    /// The tie that is left ([`ExtremumTie`]); `None` where one point is, or where the model
+    /// cannot answer.
+    pub fn tie(&self) -> Option<ExtremumTie> {
+        let vals = self.doc.evaluation_values();
+        let reached = solidcraft_doc::construct::extremum_reach(&self.doc, &vals, &self.state, &self.def).ok()?;
+        if reached.extreme.point().is_some() {
+            return None;
+        }
+        let body = &reached.body.body;
+        let size = body.size();
+        let tol = if size.is_finite() { (size * 1e-3).max(1e-3) } else { 1e-3 };
+        let edges = body.edge_polylines(tol).unwrap_or_default();
+        let mut tie = ExtremumTie::default();
+        for t in &reached.extreme.touches {
+            use solidcraft_kernel::ExtremeTouch as T;
+            match t {
+                T::Vertex { point, .. } | T::EdgePoint { point, .. } | T::FacePoint { point, .. } => tie.points.push(*point),
+                T::Edge { edge } => tie.lines.extend(edges.get(*edge).cloned()),
+                T::Face { face } => {
+                    tie.lines.extend(solidcraft_kernel::face_edge_indices(body, *face).into_iter().filter_map(|e| edges.get(e).cloned()));
+                }
+                T::Ring { face, centre, axis, radius } => {
+                    tie.lines.extend(ring_on_face(body, *face, *centre, *axis, *radius));
+                }
+            }
+        }
+        Some(tie)
+    }
+}
+
+/// How many steps a tied circle is drawn in: fine ones where its face holds too little of it for
+/// the first.
+const RING_STEPS: [u16; 2] = [180, 7200];
+
+/// The stretches of the circle of `radius` about `centre` square to `axis` that lie on face
+/// `face`, each a polyline: a circle ties only where its face is. The whole circle where even
+/// the fine steps find none (a stretch under a tenth of a degree), so a tie is never left
+/// unmarked.
+fn ring_on_face(body: &solidcraft_kernel::Body, face: usize, centre: Vec3, axis: Vec3, radius: f64) -> Vec<Vec<Vec3>> {
+    let near = (body.size() * 1e-6).clamp(1e-5, 1e-2);
+    let on = |p: &Vec3| matches!(body.point_lies_on_face(face, *p, near), Ok(Some(_)));
+    let circle = |steps: u16| cad_geom::circle_points::circle_outline(centre, axis, radius, steps);
+    for steps in RING_STEPS {
+        let there: Vec<(Vec3, bool)> = circle(steps).into_iter().map(|p| (p, on(&p))).collect();
+        let stretches: Vec<Vec<Vec3>> =
+            there.split(|(_, on)| !on).filter(|part| part.len() > 1).map(|part| part.iter().map(|(p, _)| *p).collect()).collect();
+        if !stretches.is_empty() {
+            return stretches;
+        }
+    }
+    vec![circle(RING_STEPS[0])]
 }
 
 /// A point made of picks as its command and saved references, each under the parameter of the
@@ -576,7 +820,7 @@ pub fn picked_point_refs(def: &PointDef) -> Option<(&'static str, Vec<(&'static 
         PointDef::Center { of } => ("construct.point.center", vec![("of", of)]),
         PointDef::EdgeAndPlane { edge, plane } => ("construct.point.edge_plane", vec![("edge", edge), ("plane", plane)]),
         PointDef::Average { points } => ("construct.point.average", points.iter().map(|p| ("points", p)).collect()),
-        PointDef::AlongPath { .. } => return None,
+        PointDef::AlongPath { .. } | PointDef::Extremum { .. } => return None,
     })
 }
 

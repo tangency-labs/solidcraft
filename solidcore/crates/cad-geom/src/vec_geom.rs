@@ -444,6 +444,35 @@ pub fn end_directions(points: &[Vec2], chord: Vec2) -> (Vec2, Vec2) {
     (first.unwrap_or(chord * -1.0), last.unwrap_or(chord))
 }
 
+/// Why a picked direction gives none ([`picked_direction`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoDirection {
+    /// It has no length, or isn't finite.
+    NoLength,
+    /// It has turned too far from the way it was picked.
+    Turned,
+}
+
+/// A picked direction as a unit vector: along `d` or against it, whichever way round agrees with
+/// `sense`, so one that may come back turned over (an edge's after a rebuild) keeps the way it
+/// was picked. With no `sense`, or one that is no direction, along `d`.
+///
+/// # Errors
+/// [`NoDirection::NoLength`] for a `d` that is no direction; [`NoDirection::Turned`] where `d`
+/// and `sense`, either way round, lie further apart than the angle of cosine `least`.
+pub fn picked_direction(d: Vec3, sense: Option<Vec3>, least: f64) -> Result<Vec3, NoDirection> {
+    let unit = |v: Vec3| v.normalized().filter(|v| v.is_finite());
+    let d = unit(d).ok_or(NoDirection::NoLength)?;
+    let Some(s) = sense.and_then(unit) else {
+        return Ok(d);
+    };
+    let along = d.dot(s);
+    if along.abs() < least {
+        return Err(NoDirection::Turned);
+    }
+    Ok(if along < 0.0 { -d } else { d })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -619,6 +648,29 @@ mod tests {
         let no_length = [vec![point, point], vec![point], Vec::new()];
         assert_eq!(nearest_on_polylines(&no_length, Vec2::new(4.0, 7.0)), None);
         assert_eq!(nearest_on_polylines(&[], Vec2::new(4.0, 7.0)), None);
+    }
+
+    /// A direction keeps the way round it was picked: (0, 0, 2) and (0, 0, -2) both give +z for a
+    /// sense of +z. At 45° to it (cosine 0.707) it still counts for a least cosine of 0.5; at a
+    /// right angle it has turned. With no sense, or a zero one, it stays as it is.
+    #[test]
+    fn a_direction_agrees_with_the_way_it_was_picked() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let down = Vec3::new(0.0, 0.0, -2.0);
+        assert_eq!(picked_direction(z * 2.0, Some(z), 0.5), Ok(z));
+        assert_eq!(picked_direction(down, Some(z), 0.5), Ok(z));
+        assert_eq!(picked_direction(down, None, 0.5), Ok(-z));
+        assert_eq!(picked_direction(down, Some(Vec3::ZERO), 0.5), Ok(-z));
+        let leaning = picked_direction(Vec3::new(0.0, -3.0, -3.0), Some(z), 0.5).unwrap();
+        assert!(leaning.z > 0.7 && leaning.y > 0.7, "{leaning:?}");
+        assert_eq!(
+            picked_direction(Vec3::new(1.0, 0.0, 0.0), Some(z), 0.5),
+            Err(NoDirection::Turned)
+        );
+        assert_eq!(
+            picked_direction(Vec3::ZERO, Some(z), 0.5),
+            Err(NoDirection::NoLength)
+        );
     }
 
     /// A 100 by 60 rectangle: a vertical line through (40, 20) leaves it at y 0 and y 60, the

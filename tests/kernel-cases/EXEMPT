@@ -113,6 +113,10 @@ component.update_links            component links
 config.rebuild_all                configuration rebuild bookkeeping; tested in crates/engine/src/cmd/config.rs
 config.update_from_design         configuration table bookkeeping; tested in crates/engine/src/cmd/config.rs
 construct.axis                    builds with the first construct.axis.* method that takes the references; that method's own feature (crates/engine/tests/unit/construct_tests.rs)
+construct.extremum                builds with the construct.extremum.* method it names; that method's own feature (crates/engine/tests/unit/construct_tests.rs)
+construct.extremum.cylindrical    an extremum point by a cylindrical direction: spherical_and_cylindrical_extremums (crates/engine/tests/unit/construct_tests.rs)
+construct.extremum.linear         an extremum point by linear directions: a_linear_extremum_is_one_point_after_enough_directions (crates/engine/tests/unit/construct_tests.rs)
+construct.extremum.spherical      an extremum point by a spherical direction: spherical_and_cylindrical_extremums (crates/engine/tests/unit/construct_tests.rs)
 construct.plane                   builds with the first construct.plane.* method that takes the references; that method's own feature (crates/engine/tests/unit/construct_tests.rs)
 construct.plane.square_to_line    a plane through a point, square to a line: plane_through_point_square_to_line_* (crates/engine/tests/unit/construct_tests.rs)
 construct.point                   builds with the first construct.point.* method that takes the references; that method's own feature (crates/engine/tests/unit/construct_tests.rs)

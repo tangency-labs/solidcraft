@@ -2663,6 +2663,36 @@ fn net_cell(net: &NetSurface, cell: &Extent2d, dir: Vec3) -> Result<Option<NetCe
     Ok(top.is_finite().then_some(NetCell { top, monotone }))
 }
 
+/// Not upstream: the greatest `p . dir` over face `f` of `b` as it is trimmed, for
+/// [`crate::query::extreme`], which asks along directions no axis is: `best` comes in as the
+/// greatest over the face's vertices and edges, and a plane's greatest is there; any other
+/// surface's is [`face_directed_max`]'s, the search
+/// [`calculate_tight_bounding_box`] makes along each axis.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a face without surface or with a coordinate above
+/// `1e150` ([`check_face_coordinates`]); those of the planarity test and
+/// [`face_directed_max`].
+pub(crate) fn face_top_along<'a>(
+    k: &Kernel,
+    b: impl Into<LazyBrep<'a>>,
+    f: FaceId,
+    dir: Vec3,
+    best: f64,
+) -> Result<f64> {
+    let mut lb = b.into();
+    let b = lb.get();
+    check_face_coordinates(k, b, f, OP_TIGHT)?;
+    let surface = &face_surface(b, f, OP_TIGHT)?.clone_for_evaluation()?;
+    let zone = zone_tol3d(k, b.face(f)?.tolerance);
+    let uv_domain = b.face(f)?.uv_domain;
+    if surface_is_planar(k, b, f, surface, EFF_ZERO)? {
+        return Ok(best);
+    }
+    face_directed_max(k, &mut lb, f, surface, &uv_domain, zone, dir, best)
+}
+
 /// The greatest `S . dir` over the trimmed region of the face's surface, raised to `best`,
 /// which comes in as the greatest over the face's vertices and edges (`sm_FaceDirectedMax`,
 /// WR-588). One solve over the whole domain gives the surface's greatest point there, which

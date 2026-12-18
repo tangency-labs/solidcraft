@@ -10,6 +10,7 @@ use solidcraft_kernel_api::OpKind;
 use solidcraft_kernel_api::pull_side::{FaceFacts, Pull};
 use solidcraft_kernel_api::record::{Plane, Vec3};
 
+pub use solidcraft_kernel_api::extreme::{Extreme, ExtremeCentre, ExtremeMeasure, ExtremeTouch};
 pub use solidcraft_kernel_api::measure::{BodyMeasure, MassMeasure, TopoCounts};
 
 #[cfg(not(feature = "solidcore"))]
@@ -105,6 +106,23 @@ pub fn levels_along(b: &Body, plane: &Plane) -> Result<[f64; 2]> {
         Which::Solidcore => Solidcore.levels_along(b, plane),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => Err(unbuilt("levels_along")),
+    }
+}
+
+/// Where `b` reaches `measure`'s best, then the best along each of `then` in turn among the parts that
+/// tied, over its faces `faces` and edges `edges` (record indices), or the whole body where both are
+/// empty; parts within `tol` (mm) tie. The answer names every tied part, so a caller tells one point
+/// ([`Extreme::point`]) from a tie and can show the tie.
+///
+/// # Errors
+/// A mesh body; directions that do not each add one the earlier ones do not span (at most two
+/// after a direction, three after a distance); an extreme the kernel cannot settle.
+pub fn extreme(b: &Body, faces: &[usize], edges: &[usize], measure: ExtremeMeasure, then: &[Vec3], tol: f64) -> Result<Extreme> {
+    match which(OpKind::Measure) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.extreme(b, faces, edges, measure, then, tol),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(unbuilt("extreme")),
     }
 }
 

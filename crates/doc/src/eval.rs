@@ -6921,7 +6921,7 @@ impl PlacementReads {
                     self.paths.push(author_path.clone());
                 }
             }
-            G::Vertex { .. } | G::Edge { .. } | G::Face { .. } => {
+            G::Vertex { .. } | G::Edge { .. } | G::Face { .. } | G::Body { .. } => {
                 self.all = true;
                 if comp == 0 {
                     self.unlisted = true;

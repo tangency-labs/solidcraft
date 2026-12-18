@@ -750,6 +750,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         app.dialog = Some(d);
         return;
     }
+    // An extremum's tie, until a direction settles it (#32752).
+    if matches!(d.kind, Kind::Extremum(_)) {
+        crate::dialogs_extremum::overlay(app, painter, proj, &mut d);
+    }
     draw_normal_arrows(app, painter, proj, &d);
     if let Kind::Measure { result, show, labels, dual_units, .. } = &mut d.kind {
         labels.start_frame();
