@@ -2396,15 +2396,7 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
                 }
             }
         }
-        // The rule only gives a plane more surface: where it cannot decide, the plane is
-        // trimmed as upstream trims it; a cancel still ends the shrink.
-        if let Err(e) =
-            keep_plane_strip_boundaries_apart(k, surface, &surf_domain, &mut min, &mut max)
-        {
-            if std::iter::successors(Some(&e), |e| e.cause()).any(SolidError::is_cancelled) {
-                return Err(e);
-            }
-        }
+        keep_plane_strip_boundaries_apart(k, surface, &surf_domain, &mut min, &mut max)?;
         let new_domain = Extent2d::from_points(min, max);
         face2::set_uv_domain(b, f, &new_domain)?;
     }
@@ -2454,11 +2446,36 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
 /// given back the plane's bounds from `surf_domain`. The face only gains surface; its trims
 /// stay as they are. Other kinds of surface are left as upstream trims them.
 ///
+/// The B-rep's shrink and the single face's ([`face1::shrink_geometry`]) both ask it. The rule
+/// only gives a plane more surface, so where it cannot decide (an error of the copy, the
+/// trim or the test) the plane is trimmed as upstream trims it.
+///
 /// # Errors
 ///
-/// Those of the surface's copy, the boundary test and the approximation tolerance; the
-/// caller keeps only a cancel.
-fn keep_plane_strip_boundaries_apart(
+/// A cancel ([`SolidError::is_cancelled`]) anywhere in the test's error.
+pub(crate) fn keep_plane_strip_boundaries_apart(
+    k: &Kernel,
+    surface: &Surface,
+    surf_domain: &Extent2d,
+    min: &mut Point2,
+    max: &mut Point2,
+) -> Result<()> {
+    let Err(e) = plane_strip_bounds_kept(k, surface, surf_domain, min, max) else {
+        return Ok(());
+    };
+    if std::iter::successors(Some(&e), |e| e.cause()).any(SolidError::is_cancelled) {
+        Err(e)
+    } else {
+        Ok(())
+    }
+}
+
+/// [`keep_plane_strip_boundaries_apart`] with every error passed on.
+///
+/// # Errors
+///
+/// Those of the surface's copy, the boundary test and the approximation tolerance.
+fn plane_strip_bounds_kept(
     k: &Kernel,
     surface: &Surface,
     surf_domain: &Extent2d,
@@ -2771,7 +2788,8 @@ mod tests {
             shrink_geometry(&k, &mut b).unwrap();
             let kept = face2::surface(&b, face).unwrap().unwrap();
             let shrunk = kept.natural_uv_domain_with_nurb(&k).unwrap();
-            let got = [shrunk.min().x, shrunk.max().x, shrunk.min().y, shrunk.max().y];
+            let (lo, hi) = (shrunk.min(), shrunk.max());
+            let got = [lo.x, hi.x, lo.y, hi.y];
             let want = [kept_u.0, kept_u.1, kept_v.0, kept_v.1];
             for (g, w) in got.into_iter().zip(want) {
                 assert!((g - w).abs() < 1e-12, "{case}: {shrunk:?}");
