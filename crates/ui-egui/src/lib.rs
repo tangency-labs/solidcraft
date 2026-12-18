@@ -5681,7 +5681,10 @@ impl SolveApp {
             self.fit_waits = 0;
             if animate {
                 let screen_up_turn = self.cam_anim.as_ref().is_some_and(CameraAnim::is_screen_up_turn);
+                // This frames again the selection a Fit just framed: its orbit point stays (#34648).
+                let fitted_pivot = self.viewport.fitted_pivot.filter(|p| !bounds.is_empty() && *p == bounds.center());
                 self.animate_to(to);
+                self.viewport.fitted_pivot = fitted_pivot;
                 if screen_up_turn {
                     self.cam_anim = self.cam_anim.map(Self::screen_up_turn);
                 }
