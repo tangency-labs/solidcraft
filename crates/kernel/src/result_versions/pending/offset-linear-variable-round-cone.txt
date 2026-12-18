@@ -1,1 +1,1 @@
-offset: Move and Offset Faces' put-back of a linear variable round between planes builds it as its cone, as the round does (T-5031)
+offset: no put-back result moves (Move and Offset Faces' put-back refuses variable rounds); this file follows the blend family's linear variable round built as its cone, as the blend -> offset coupling asks (T-5031)
