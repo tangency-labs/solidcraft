@@ -259,6 +259,10 @@ drawing.view.projection_for       a drawing: its tests in crates/engine/src/cmd/
 drawing.view.section              a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.view.snapshot             a drawing: its tests in crates/engine/src/cmd/drawing*_tests.rs
 drawing.view.standard             placement and fitted scale in crates/engine/src/cmd/drawing_view_tests.rs
+drawing.weld.add                  a drawing: weld symbols, tested in crates/engine/src/cmd/drawing_weld_tests.rs
+drawing.weld.edit                 a drawing: weld symbols, tested in crates/engine/src/cmd/drawing_weld_tests.rs
+drawing.weld.inspect              a drawing: weld symbols, tested in crates/engine/src/cmd/drawing_weld_tests.rs
+drawing.weld.remove               a drawing: weld symbols, tested in crates/engine/src/cmd/drawing_weld_tests.rs
 edit.checkpoint                   undo, redo and checkpoints: an earlier state restored, no new geometry
 edit.redo                         undo, redo and checkpoints: an earlier state restored, no new geometry
 edit.repeat                       repeats the last command, whose own case grades it
