@@ -1609,3 +1609,63 @@ fn a_cones_apex_is_the_end_of_its_seam_alone() {
     assert_eq!(alone.len(), 1, "only the seam ends alone: {alone:?}");
     assert!(alone[0].1.len() == 1 && alone[0].1[0].dist(Vec3::new(0.0, 0.0, 20.0)) < 1e-9, "at the apex: {alone:?}");
 }
+
+/// Regression for #34767: a slot-shaped plate (280 x 35 x 4) chamfered through its full 4 mm
+/// thickness turns both round ends into cones whose bottom circular edges bound the 280 mm overall
+/// width. `overall_kind` must measure 280 mm on both the top and front views, as well as when one
+/// end is flat and the other is a full-depth chamfered cone.
+#[test]
+fn overall_dimension_measures_full_depth_chamfered_cone_ends() {
+    use std::f64::consts::{FRAC_PI_2, PI};
+    let slot = cad_values::Loop2 {
+        segs: vec![
+            cad_values::Seg2::Line { a: Vec2::new(17.5, 0.0), b: Vec2::new(262.5, 0.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(262.5, 17.5), radius: 17.5, start: -FRAC_PI_2, sweep: PI },
+            cad_values::Seg2::Line { a: Vec2::new(262.5, 35.0), b: Vec2::new(17.5, 35.0) },
+            cad_values::Seg2::Arc { center: Vec2::new(17.5, 17.5), radius: 17.5, start: FRAC_PI_2, sweep: PI },
+        ],
+    };
+    let region = cad_values::Region2 { outer: slot, holes: vec![] };
+    let plate = solidcraft_kernel::extrude(&Plane::XY, std::slice::from_ref(&region), 0.0, 4.0).unwrap().pop().unwrap();
+    let picks = [
+        Vec3::new(140.0, 0.0, 4.0),
+        Vec3::new(140.0, 35.0, 4.0),
+        Vec3::new(0.0, 17.5, 4.0),
+        Vec3::new(280.0, 17.5, 4.0),
+    ];
+    let chamfered = solidcraft_kernel::chamfer(&plate, &picks, 4.0).unwrap();
+
+    for frame in dimension_frames() {
+        let mut doc = Document::new("test");
+        let feature = doc
+            .add_feature(
+                crate::FeatureKind::Cylinder {
+                    base: crate::point_expr(Vec3::ZERO),
+                    axis: crate::dir_expr(Vec3::Z),
+                    radius: "17.5".into(),
+                    height: "4".into(),
+                    operation: crate::Operation::NewBody,
+                    references: Vec::new(),
+                },
+                None,
+            )
+            .unwrap();
+        let mut b = ModelBody::new(BODY.into(), chamfered.clone(), feature);
+        b.names = crate::naming::NameCell::known(Arc::new((0..b.body.face_count()).map(|i| format!("F{feature}:face:{i}")).collect()));
+        doc.body_offsets.insert(BODY.into(), frame);
+        let state = crate::ModelState::default().with_bodies(vec![b]);
+        let model = Model::showing(&doc, Arc::new(state));
+
+        let top = Plane::new(Vec3::ZERO, apply_vector(&frame, Vec3::X), apply_vector(&frame, Vec3::Y)).unwrap();
+        let front = Plane::new(Vec3::ZERO, apply_vector(&frame, Vec3::X), apply_vector(&frame, Vec3::Z)).unwrap();
+        for (name, basis) in [("top", top), ("front", front)] {
+            let DimensionKind::Faces { a, b, direction } =
+                doc.overall_kind(&model, BODY, &[], &basis, false).unwrap_or_else(|e| panic!("{name}: {e}"))
+            else {
+                panic!("{name}: expected a face-to-face overall dimension");
+            };
+            let got = Lookup::new(&doc, &model).faces(&a, &b, direction, &basis).unwrap();
+            assert!((got.measured.value - 280.0).abs() < 1e-6, "{name}: measured {:?}", got.measured);
+        }
+    }
+}
