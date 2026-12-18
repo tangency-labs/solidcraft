@@ -576,14 +576,20 @@ mod imp {
         Ok(super::OpenCorners { sheet, holes })
     }
 
-    /// The body's vertex nearest each point, within the pick tolerance: the ends of its edges.
-    fn corner_vertices(body: &Body, picks: impl Iterator<Item = Vec3>) -> Result<Vec<[f64; 3]>> {
-        let mesh = body.mesh(&crate::MeshTolerance::chord((body.size() * 2e-3).max(1e-3)))?;
-        let ends: Vec<Vec3> = mesh.edges.iter().flat_map(|l| l.first().into_iter().chain(l.last())).copied().collect();
+    /// The body's vertex nearest each point, within the pick tolerance: of the vertices that end
+    /// its edges (one held alone in a face's one-vertex loop names no corner), at its own
+    /// position in the B-rep ([`Body::vertex_point`], which asks the kernel holding a held body).
+    /// These are the points solidcore's mesh puts at its edges' ends; no mesh is made to find
+    /// them.
+    pub(super) fn corner_vertices(body: &Body, picks: impl Iterator<Item = Vec3>) -> Result<Vec<[f64; 3]>> {
+        let topology = body.topology();
+        let ends: BTreeSet<usize> = (0..topology.edge_count()).filter_map(|e| topology.edge_vertices(e)).flatten().map(|v| v as usize).collect();
+        let vertices: Vec<Vec3> = ends.into_iter().filter_map(|v| body.vertex_point(v)).collect();
         let reach = pick_tolerance(body);
         picks
             .map(|p| {
-                ends.iter()
+                vertices
+                    .iter()
                     .map(|v| (v.dist(p), *v))
                     .filter(|(d, _)| *d <= reach)
                     .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -837,10 +843,8 @@ mod imp {
                     if let Some(why) = why {
                         beside = format!("{beside}: {}", why.words_for(kind));
                     }
-                    // A size solidcore built at is named as one it builds at; else its estimate of
-                    // the largest that fits.
-                    // A size solidcore built at is named as one it builds at; else its estimate of
-                    // the largest that fits, or none where that estimate was built and refused (0).
+                    // A refused estimate is only a geometric bound. Keep it out of the fit
+                    // wording parsed by the app, which offers named fits as usable sizes.
                     let fits = match kind {
                         _ if !(size > 0.0) => below.filter(|v| v.is_finite() && *v > 0.0).map(|limit| format!(
                             "; the geometry limits the {} to {} mm; a smaller size may still fail at corners",
@@ -1353,6 +1357,110 @@ mod tests {
         }
         let r = imp::sides(&b, &[at], 5.0, crate::ChamferSide::Angle(45f64.to_radians()), false).unwrap();
         assert!(near(volume(&r), 8000.0 - 12.5 * 20.0), "{}", volume(&r));
+    }
+
+    /// The setback corner a point names ([`imp::corner_vertices`]) is the body's vertex nearest
+    /// it, within the pick tolerance, handed on at the vertex's own position in the B-rep; a
+    /// point near no vertex is refused. On a 60 × 40 × 20 box as it is and turned (by the
+    /// rotation of the quaternion (1, 2, 3, 4), whose matrix is 1/30 of integers) and moved, and
+    /// on both held by a kernel that cannot mesh them: the corners come from the B-rep, which
+    /// that kernel's bodies have, not from a mesh, which they do not.
+    #[test]
+    fn a_setback_corner_is_the_nearest_vertex_of_the_brep_at_its_own_position() {
+        use solidcraft_geom::prelude::*;
+        use solidcraft_kernel_api::{BackendError, BackendId, Exported, HeldBody, HeldMesh};
+        #[derive(Debug)]
+        struct Unmeshed(solidcore_record::brep::Brep);
+        impl HeldBody for Unmeshed {
+            fn backend(&self) -> BackendId {
+                BackendId("unmeshed")
+            }
+            fn export(&self) -> std::result::Result<Exported, BackendError> {
+                Ok(Exported { record: self.0.clone(), history: None })
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn tessellate(&self, _chord: f64, _angle: Option<f64>) -> Option<std::result::Result<HeldMesh, BackendError>> {
+                Some(Err(BackendError::Invalid("this kernel makes no meshes".into())))
+            }
+        }
+        let r = [[-20.0, 4.0, 22.0], [20.0, -10.0, 20.0], [10.0, 28.0, 4.0]].map(|row| row.map(|x| x / 30.0));
+        let t = Vec3::new(5.0, -7.0, 11.0);
+        let turn = |p: Vec3| {
+            let row = |k: usize| r[k][0] * p.x + r[k][1] * p.y + r[k][2] * p.z;
+            Vec3::new(row(0), row(1), row(2)) + t
+        };
+        // Column-major, as `transform_matrix` takes it.
+        let m = [[r[0][0], r[1][0], r[2][0], 0.0], [r[0][1], r[1][1], r[2][1], 0.0], [r[0][2], r[1][2], r[2][2], 0.0], [t.x, t.y, t.z, 1.0]];
+        let plain = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.0)).unwrap();
+        let turned = crate::transform_matrix(&plain, m).unwrap();
+        let held = |b: &Body| Body::held(std::sync::Arc::new(Unmeshed(b.record().clone())));
+        let unmeshed = held(&plain);
+        assert!(unmeshed.mesh(&crate::MeshTolerance::chord(0.1)).is_err(), "the held box has no mesh");
+        let corners: Vec<Vec3> =
+            [0.0, 60.0].into_iter().flat_map(|x| [0.0, 40.0].into_iter().flat_map(move |y| [0.0, 20.0].map(move |z| Vec3::new(x, y, z)))).collect();
+        let middle = Vec3::new(30.0, 20.0, 10.0);
+        for (what, body, turned) in [
+            ("as it is", plain.clone(), false),
+            ("turned", turned.clone(), true),
+            ("held, as it is", unmeshed, false),
+            ("held, turned", held(&turned), true),
+        ] {
+            let place = |p: Vec3| if turned { turn(p) } else { p };
+            assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (6, 12, 8), "{what}");
+            let vertices: Vec<Vec3> = (0..8).map(|v| body.vertex_point(v).unwrap()).collect();
+            // Each corner's own vertex, where the box puts it, and a pick 0.935 mm in from it
+            // (a fortieth of the way to the middle).
+            let want: Vec<[f64; 3]> = corners
+                .iter()
+                .map(|c| {
+                    let v = vertices.iter().copied().min_by(|a, b| a.dist(place(*c)).total_cmp(&b.dist(place(*c)))).unwrap();
+                    assert!(v.dist(place(*c)) < 1e-9, "{what}: the vertex at {c:?} is at {v:?}");
+                    [v.x, v.y, v.z]
+                })
+                .collect();
+            let picks = corners.iter().map(|c| place(*c + (middle - *c) * 0.025));
+            let got = imp::corner_vertices(&body, picks).unwrap_or_else(|e| panic!("{what}: {e}"));
+            let bits = |ps: &[[f64; 3]]| ps.iter().map(|p| p.map(f64::to_bits)).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&want), "{what}: each corner at its vertex's own position");
+            let far = imp::corner_vertices(&body, std::iter::once(place(middle)));
+            assert!(far.as_ref().is_err_and(|e| e.to_string().contains("no corner near the setback point")), "{what}: {far:?}");
+        }
+    }
+
+    /// A vertex that ends no edge names no setback corner ([`imp::corner_vertices`] takes the
+    /// vertices its edges end at, as the mesh it replaced had nodes only there): a box whose top
+    /// face holds a one-vertex loop (as a pole is held) at its middle, (30, 20, 20). A pick there
+    /// is refused, as no edge ends within the pick tolerance; a pick by a corner names it.
+    #[test]
+    fn a_vertex_that_ends_no_edge_names_no_setback_corner() {
+        use solidcore_record::brep::{Loop, Vertex};
+        let mut record = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(60.0, 40.0, 20.0)).unwrap().record().clone();
+        let on_top = |e: u32| {
+            record
+                .edges
+                .get(e as usize)
+                .is_some_and(|e| e.vertices.iter().all(|&v| record.vertices.get(v as usize).is_some_and(|v| v.point[2] == 20.0)))
+        };
+        let top = (0..record.faces.len())
+            .find(|&f| {
+                record.faces[f].loops.iter().all(|l| match l {
+                    Loop::Edges { edges } => edges.iter().all(|u| on_top(u.edge)),
+                    Loop::Vertex { .. } => false,
+                })
+            })
+            .unwrap();
+        let lone = u32::try_from(record.vertices.len()).unwrap();
+        record.vertices.push(Vertex { point: [30.0, 20.0, 20.0], tolerance: 1e-7 });
+        record.faces[top].loops.push(Loop::Vertex { vertex: lone });
+        let body = Body::from_record(record).unwrap();
+        assert_eq!((body.face_count(), body.edge_count(), body.vertex_count()), (6, 12, 9));
+        assert_eq!(body.vertex_point(lone as usize), Some(Vec3::new(30.0, 20.0, 20.0)));
+        let middle = imp::corner_vertices(&body, std::iter::once(Vec3::new(30.0, 20.0, 20.5)));
+        assert!(middle.as_ref().is_err_and(|e| e.to_string().contains("no corner near the setback point")), "{middle:?}");
+        let corner = imp::corner_vertices(&body, std::iter::once(Vec3::new(59.5, 39.5, 19.5))).unwrap();
+        assert_eq!(corner, [[60.0, 40.0, 20.0]]);
     }
 
     /// The ladder's 08/006: a 2 mm chamfer of a cylinder's top rim. SMLib's cone and rail lie some
