@@ -1269,8 +1269,8 @@ fn a_click_on_a_lost_projections_ring_selects_it_for_delete() {
 fn a_click_on_a_lost_vertexs_ring_selects_its_point_for_delete() {
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
-    // A tall box beside the one projected from keeps the ring's height in the fitted view.
-    h.app.run("solid.box", json!({"length":20,"width":20,"height":50,"corner":[-60,0,0],"body_name":"Keep"})).unwrap();
+    // A tall box beside the one projected from keeps the ring in the middle of the fitted view.
+    h.app.run("solid.box", json!({"length":20,"width":20,"height":80,"corner":[60,0,0],"body_name":"Keep"})).unwrap();
     h.app.run("solid.box", json!({"length":40,"width":30,"height":40,"body_name":"Old","name":"OldBox"})).unwrap();
     let outline = h.app.run("sketch.create", json!({"plane":"XY","name":"Outline"})).unwrap()["sketch"].as_u64().unwrap();
     h.app.run("sketch.project", json!({"refs":[{"vertex":[40,30,40],"body":"Old"}]})).unwrap();
@@ -1288,6 +1288,9 @@ fn a_click_on_a_lost_vertexs_ring_selects_its_point_for_delete() {
     let [point] = &linked(&h)[..] else { panic!("one projected point: {:?}", linked(&h)) };
     let point = point.clone();
     h.app.edit_sketch(outline);
+    // From the front the ring, 40 above the sketch, is apart on screen from the point in the
+    // sketch's plane under it, so only the ring can take the click.
+    h.call("ui.view", json!({"view":"front"}));
     h.app.fit_view();
     h.frames(3);
     let [source] = &super::lost_sources(&h.app)[..] else { panic!("one lost projection marked") };
