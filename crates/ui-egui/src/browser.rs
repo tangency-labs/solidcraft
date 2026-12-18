@@ -3749,7 +3749,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
 }
 
 /// The menu of a point cloud.
-pub fn point_cloud_items(app: &SolveApp, id: u64) -> Vec<Item> {
+pub fn point_cloud_items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
     point_clouds::items(app, id)
 }
 
@@ -3795,6 +3795,29 @@ pub fn canvas_items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
 /// the image and their true distance) or straightening it (two points along an edge of the
 /// image and the direction that edge should have, #11989). Live edits of one opening are one
 /// undo step. Tracing a region (#20798) takes one click on the image and a colour tolerance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CanvasGripKind {
+    Move,
+    Scale,
+    Rotate,
+    Opacity,
+    FlipH,
+    FlipV,
+    StretchX,
+    StretchY,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CanvasEditDrag {
+    pub(crate) kind: CanvasGripKind,
+    pub(crate) depth: usize,
+    pub(crate) pointer: [f64; 2],
+    pub(crate) center: [f64; 2],
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) angle: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct CanvasPanel {
     pub canvas: ObjectId,
@@ -3821,6 +3844,10 @@ pub struct CanvasPanel {
     pub angle: f64,
     /// Next viewport click sets Point A (`0`) or Point B (`1`) (#9108).
     pub next: u8,
+    /// Calibration marker currently dragged with the primary pointer.
+    pub(crate) dragging: Option<u8>,
+    /// Direct manipulation active while Edit Canvas is open.
+    pub(crate) edit_drag: Option<CanvasEditDrag>,
     /// A click on the image has set Point B: Straighten's hint then asks for the direction and
     /// the Straighten button rather than for Point A again (#11989).
     pub picked_both: bool,
@@ -3852,6 +3879,8 @@ impl CanvasPanel {
             direction: 0,
             angle: 0.0,
             next: 0,
+            dragging: None,
+            edit_drag: None,
             picked_both: false,
         }
     }
@@ -4097,6 +4126,7 @@ impl Entry {
             app.session.selection.contains(s)
                 || matches!(s, Sel::Feature { id } if app.session.active_sketch == Some(*id))
                 || crate::dialogs_move::picked(app, s)
+                || (matches!(s, Sel::Feature { .. }) && app.dialog.as_ref().is_some_and(|d| d.items().contains(s)))
         })
     }
 }
@@ -4628,7 +4658,10 @@ fn entry_row(
     let built_key = built_key.filter(|_| !built.is_empty());
     let (selected, mark) = acts.lit.row(app, e);
     let visible = e.is_visible(app);
-    let eye_note = (visible && parent_hidden && (comp == 0 || path.is_some()))
+    // The open sketch is drawn even in a hidden folder.
+    let drawn_open =
+        folder == "sketches" && e.key.parse().is_ok_and(|id| solidcraft_engine::view::open_sketch_drawn_at(&app.session, id, path.unwrap_or(&[])));
+    let eye_note = (visible && parent_hidden && !drawn_open && (comp == 0 || path.is_some()))
         .then(|| app.session.item_hiding_folder(&solidcraft_engine::Session::folder_scope(path.unwrap_or(&[])), comp, folder, &e.key))
         .flatten()
         .map(|key| hidden_by_folder(app, &key));
@@ -5024,24 +5057,30 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     crate::dim_view::set_model_drawn(Vec::new());
     let shown = &app.session.visibility.shown_dimensions;
     // Edit Dimensions' sketch is usually one a feature used up, so hidden: its dimensions show anyway.
-    let edit = app.viewport.edit_dimensions.filter(|id| !shown.contains(id));
+    let edit = app.viewport.edit_dimensions;
     let annotations = !app.session.doc.annotations.planes.is_empty();
     if shown.is_empty() && edit.is_none() && !annotations {
         return;
     }
+    // Show Dimension draws the dimensions of a sketch an Extrude used up, and so hid: that is when
+    // they are asked for. A sketch the user hid with its eye, a hidden part or a hidden Sketches
+    // folder takes them away.
+    let placed = |id: &u64| {
+        !app.session.visibility.hidden_sketches.contains(id)
+            && app.session.feature_placement_visible(*id)
+            && !app.session.feature_folder_hidden(*id, "sketches")
+    };
+    let mut ids: Vec<u64> = shown.iter().copied().filter(placed).collect();
+    // A sketch both shown and under Edit Dimensions is drawn once.
+    ids.extend(edit.filter(|id| !ids.contains(id)));
     let mut drawn = Vec::new();
     let st = crate::open_meshing::still_world(app);
-    for id in shown
-        .iter()
-        .copied()
-        .filter(|id| solidcraft_engine::view::sketch_shown(&app.session, *id))
-        .chain(edit)
-        .filter(|id| app.session.active_sketch != Some(*id))
-    {
+    for id in ids.into_iter().filter(|id| app.session.active_sketch != Some(*id)) {
         let Some(ss) = st.sketch(id) else { continue };
-        // A sketch picked itself (not a feature or its face, whose values show instead), used up
-        // and so hidden: its lines under its dimensions, faint.
-        if Some(id) == edit && app.viewport.edit_feature.is_none() && !sketch_visible(app, id) {
+        // A hidden sketch: its lines under its dimensions, faint. Not under a feature's own values
+        // (Edit Dimensions on a feature or its face), unless the sketch's dimensions are shown too.
+        let feature_values = Some(id) == edit && app.viewport.edit_feature.is_some() && !shown.contains(&id);
+        if !feature_values && !sketch_visible(app, id) {
             sketch_shadow(app, painter, proj, &ss.sketch, &ss.plane);
         }
         sketch_dims(app, painter, proj, id, &ss.sketch, &ss.plane, &ss.report.failing, false, &mut drawn);

@@ -747,3 +747,18 @@ fn a_material_name_the_library_cannot_carry_is_refused_when_the_material_is_made
     assert!(s.execute("material.edit", &json!({"material":"Shopwood","name":"Shop\u{7}wood"})).is_err());
     s.execute("library.export", &json!({"path":file.0})).unwrap();
 }
+
+#[test]
+fn appearance_assign_refuses_non_string_appearance_without_clearing_existing_look() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"body_name": "Block", "length": 10, "width": 10, "height": 10})).unwrap();
+    s.execute("appearance.assign", &json!({"bodies": ["Block"], "color": "#2040c0"})).unwrap();
+    let before = s.doc.appearances.bodies.get("Block").cloned();
+    assert!(before.is_some(), "initial look should be assigned");
+
+    for bad_appearance in [json!({"color": "#2f353d", "opacity": 1}), json!(42), json!(true)] {
+        let err = s.execute("appearance.assign", &json!({"bodies": ["Block"], "appearance": bad_appearance})).unwrap_err().to_string();
+        assert!(err.contains("preset name string") && err.contains("top-level keys"), "{err}");
+        assert_eq!(s.doc.appearances.bodies.get("Block").cloned(), before, "refused call must not clear existing look");
+    }
+}
