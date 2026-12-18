@@ -599,7 +599,7 @@ const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
             'worker did not certify the reopened solid: ' + JSON.stringify(checked));
     };
     try {
-        await app.request('ui.prefs', {forms_compact_editor:false, forms_cad_tolerance:0.05});
+        await app.request('ui.prefs', {forms_cad_tolerance:0.05});
         await app.execute('file.new');
         await roundTrip();
         if (roundTripOnly) return 'sculpted box cage and measured solid survived save/reopen and a real worker CAD check';
@@ -664,7 +664,6 @@ const FORM_PREVIEW_TEST: &str = r#"(async () => {
         throw new Error(label);
     };
     try {
-        await app.request('ui.prefs', {forms_compact_editor:false});
         await app.execute('file.new');
         await app.execute('solid.box', {corner:[-0.5,-0.5,-0.5], length:1, width:1, height:1, body_name:'Base'});
         await app.execute('form.prototype.create', {size:8, segments:[1,1,1], levels:2});
