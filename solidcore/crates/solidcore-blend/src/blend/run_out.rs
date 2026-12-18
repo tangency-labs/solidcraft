@@ -447,6 +447,68 @@ pub fn plan_past_swallowed_edges(
     Ok(Some(plans))
 }
 
+/// The corner the faces beyond a strip make ([`beyond_corner`]).
+struct BeyondCorner {
+    /// A point of the line where the two faces' planes meet, square to `a`'s start.
+    corner: Point3,
+    /// How far back from `a` along its face the corner lies.
+    back: f64,
+    /// How far back from `c` along its face the corner lies.
+    ahead: f64,
+    /// Each edge's other face.
+    faces: [FaceId; 2],
+    /// The direction into each of those faces from its edge.
+    into: [Vec3; 2],
+    /// Their outward normals.
+    normals: [Vec3; 2],
+    /// The strip's outward normal.
+    strip_normal: Vec3,
+}
+
+/// The convex corner the faces beyond `strip` (each of `a`'s and `c`'s other face) make past it:
+/// their planes meet behind both edges, each face against the other's outward normal. `None`
+/// where they make none (faces parallel, as a box end's sides, or turning away), where the
+/// blends of the strip's edges are the executives' (a full round, or refused past it).
+fn beyond_corner(
+    [a, c]: [&StraightWedge; 2],
+    strip: FaceId,
+    tolerance: f64,
+) -> Option<BeyondCorner> {
+    // each edge's other face, the direction into it from the edge and its outward normal, and
+    // the strip's outward normal
+    let beyond = |w: &StraightWedge| -> Option<(FaceId, Vec3, Vec3, Vec3)> {
+        let s = w.faces.iter().position(|&f| f == strip)?;
+        let o = 1 - s;
+        Some((
+            *w.faces.get(o)?,
+            *w.into.get(o)?,
+            *w.normals.get(o)?,
+            *w.normals.get(s)?,
+        ))
+    };
+    let ((fa, ia, na, ns), (fc, ic, nc, _)) = (beyond(a)?, beyond(c)?);
+    // the corner: back from `a` along its face, on the other face's plane
+    let den = ia.dot(nc);
+    if !(den.abs() > 1e-9 && den.is_finite()) {
+        return None;
+    }
+    let back = (a.start - c.start).dot(nc) / den;
+    let corner = a.start - ia * back;
+    let ahead = (c.start - corner).dot(ic);
+    if ia.dot(nc) >= 0.0 || ic.dot(na) >= 0.0 || back <= tolerance || ahead <= tolerance {
+        return None;
+    }
+    Some(BeyondCorner {
+        corner,
+        back,
+        ahead,
+        faces: [fa, fc],
+        into: [ia, ic],
+        normals: [na, nc],
+        strip_normal: ns,
+    })
+}
+
 /// The round of radius `r` a ball rolling off the flat `strip` between the parallel convex edges
 /// `a` and `c` makes on the faces beyond it (each edge's other face): the round of the line
 /// where those faces' planes meet, as if the strip were not there. `None` where those faces do
@@ -463,34 +525,18 @@ fn onto_faces_beyond(
     size: f64,
     tolerance: f64,
 ) -> Result<Option<RunOut>> {
-    // each edge's other face, the direction into it from the edge and its outward normal, and
-    // the strip's outward normal
-    let beyond = |w: &StraightWedge| -> Option<(FaceId, Vec3, Vec3, Vec3)> {
-        let s = w.faces.iter().position(|&f| f == strip)?;
-        let o = 1 - s;
-        Some((
-            *w.faces.get(o)?,
-            *w.into.get(o)?,
-            *w.normals.get(o)?,
-            *w.normals.get(s)?,
-        ))
-    };
-    let (Some((fa, ia, na, ns)), Some((fc, ic, nc, _))) = (beyond(a), beyond(c)) else {
+    let Some(BeyondCorner {
+        corner,
+        back,
+        ahead,
+        faces: [fa, fc],
+        into: [ia, ic],
+        normals: [na, nc],
+        strip_normal: ns,
+    }) = beyond_corner([a, c], strip, tolerance)
+    else {
         return Ok(None);
     };
-    // the corner: back from `a` along its face, on the other face's plane
-    let den = ia.dot(nc);
-    if !(den.abs() > 1e-9 && den.is_finite()) {
-        return Ok(None);
-    }
-    let back = (a.start - c.start).dot(nc) / den;
-    let corner = a.start - ia * back;
-    let ahead = (c.start - corner).dot(ic);
-    // a convex corner past the strip: each face against the other's outward normal, the corner
-    // behind both edges
-    if ia.dot(nc) >= 0.0 || ic.dot(na) >= 0.0 || back <= tolerance || ahead <= tolerance {
-        return Ok(None);
-    }
     let length = (a.end - a.start).length();
     let virtual_wedge = StraightWedge {
         edge: a.edge,
@@ -601,7 +647,12 @@ fn swallowed_strips(
                     continue;
                 }
                 let apart = line_distance(a.start, a.along, c.start, c.along);
-                if apart > tolerance && pa.reach + pc.reach > apart + tolerance {
+                // only where the faces beyond make a corner past the strip: past a full round
+                // between parallel faces the blends are the executives' to refuse
+                if apart > tolerance
+                    && pa.reach + pc.reach > apart + tolerance
+                    && beyond_corner([a, c], face, tolerance).is_some()
+                {
                     strips.push((i, j, face));
                 }
             }
