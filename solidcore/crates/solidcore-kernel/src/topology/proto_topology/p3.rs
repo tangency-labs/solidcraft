@@ -915,7 +915,7 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
                 );
                 if on_boundary && pc.object() != Some(src) {
                     if let Some(on_src) =
-                        geometry.source_point_3d_classify(k, src, crv_pt, tol_3d)?
+                        geometry.source_point_3d_classify(k, src, pc.object(), crv_pt, tol_3d)?
                     {
                         if !are_connected(&*geometry, Some(src), pc.object())? {
                             *pc = on_src;
