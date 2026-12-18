@@ -35824,14 +35824,21 @@ fn mesh_bodies(
 ) -> Result<Vec<(String, Body, Option<Arc<placed_mesh::PlacedMesh>>)>> {
     let mut definitions: Vec<(&crate::MeshData, ModelBody)> = Vec::new();
     let mut bodies = Vec::with_capacity(meshes.len());
+    // Where some meshes are placed copies, a mesh without a placement may be the copy left where
+    // its design has it: it shares the same definition, so the triangles are built once.
+    let copies = meshes.iter().any(|mesh| mesh.placement.is_some());
     for (index, mesh) in meshes.iter().enumerate() {
         let built = || match prepared.and_then(|prepared| prepared.body(index, mesh)) {
             Some(body) => Ok(body.clone()),
             None => build_import_mesh(mesh),
         };
-        let Some(m) = mesh.placement else {
-            bodies.push((mesh.name.clone(), built()?.with_color(mesh.color), None));
-            continue;
+        let m = match mesh.placement {
+            Some(m) => m,
+            None if copies => crate::IDENTITY,
+            None => {
+                bodies.push((mesh.name.clone(), built()?.with_color(mesh.color), None));
+                continue;
+            }
         };
         if !placed_mesh::proper_rigid(&m) {
             return Err(DocError::Invalid(format!("mesh `{}`: its placement is not a rotation and a move", mesh.name)));
@@ -35844,7 +35851,12 @@ fn mesh_bodies(
             }
         };
         let definition = &definitions[at].1;
-        let body = kernel::place_matrix(&definition.body, m).map_err(|e| DocError::Invalid(format!("mesh `{}` cannot be placed: {e}", mesh.name)))?;
+        let body = match mesh.placement {
+            Some(m) => {
+                kernel::place_matrix(&definition.body, m).map_err(|e| DocError::Invalid(format!("mesh `{}` cannot be placed: {e}", mesh.name)))?
+            }
+            None => definition.body.clone(),
+        };
         bodies.push((mesh.name.clone(), body.with_color(mesh.color), placed_mesh::PlacedMesh::new(definition, &m).map(Arc::new)));
     }
     Ok(bodies)
