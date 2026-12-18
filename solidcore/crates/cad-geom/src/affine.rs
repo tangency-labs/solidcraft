@@ -130,6 +130,26 @@ pub fn distance_along(origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) ->
     vector::distance_along(point, origin, direction)
 }
 
+/// A chord of the line through `on` along `axis` that spans the projection of the box onto
+/// that line, with its midpoint nearest the box's centre.
+#[must_use]
+pub fn line_covering_box(
+    on: [f64; 3],
+    axis: [f64; 3],
+    low: [f64; 3],
+    high: [f64; 3],
+) -> Option<[[f64; 3]; 3]> {
+    let axis = directed_unit(axis)?;
+    let size = vector::sub(high, low);
+    let reach = vector::length(size);
+    let center = vector::add(low, vector::scaled(size, 0.5));
+    let middle = vector::add(on, vector::scaled(axis, distance_along(on, axis, center)));
+    let offset = vector::scaled(axis, reach);
+    let start = vector::sub(middle, offset);
+    let end = vector::add(middle, offset);
+    (reach > 0.0 && finite3(start) && finite3(end) && start != end).then_some([start, middle, end])
+}
+
 /// Whether `to` places a body as `from` does but for a turn about the line through `on` along
 /// `dir` (any length), both in the body's own frame: two points of that line `reach` apart stay
 /// within `tol` of where `from` put them, and a point `reach` off it stays as far from each of
@@ -169,6 +189,26 @@ fn finite3(v: [f64; 3]) -> bool {
 #[must_use]
 pub fn directed_unit(axis: [f64; 3]) -> Option<[f64; 3]> {
     vector::length_and_unit(axis).map(|(_, v)| v)
+}
+
+/// The cosine of the angle between directions `a` and `b` ([`vector::direction_cosine`]), each
+/// longer than 1e-9.
+#[must_use]
+pub fn direction_cosine(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
+    vector::direction_cosine(a, b, 1e-9)
+}
+
+/// Lines within this angle (radians) of each other, either way along, are one direction: a
+/// hundredth of a degree. An app comparing edges that run parallel passes it to
+/// [`directions_parallel`].
+pub const PARALLEL_ANGLE: f64 = 0.01 * std::f64::consts::PI / 180.0;
+
+/// Whether the directions `a` and `b` run parallel, either way along, within `angle` radians: the
+/// cosine of the angle between them ([`direction_cosine`]) against the cosine of `angle`. A
+/// direction of no length, or one with numbers that are not finite, is parallel to nothing.
+#[must_use]
+pub fn directions_parallel(a: [f64; 3], b: [f64; 3], angle: f64) -> bool {
+    direction_cosine(a, b).is_some_and(|c| c.abs() >= crate::det::cos(angle))
 }
 
 /// The map with axes' images `x`, `y`, `z` that keeps `fixed` where it is.
