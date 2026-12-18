@@ -157,7 +157,9 @@ pub(super) fn blend_into_walls(
     let Some((columns, mids, expect)) = planned else {
         return Ok(None);
     };
-    let built = match build(&snapshot, &columns, &mids, expect, kind, size, options) {
+    let built = match build(
+        &snapshot, &columns, &mids, expect, kind, size, options, split,
+    ) {
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         Ok(Some(built)) => Some(built),
         Ok(None) | Err(_) => None,
@@ -176,7 +178,9 @@ pub(super) fn blend_into_walls(
             if closed.is_empty() || leaning_only {
                 None
             } else {
-                build(&snapshot, &closed, &mids, expect, kind, size, options)?
+                build(
+                    &snapshot, &closed, &mids, expect, kind, size, options, split,
+                )?
             }
         }
         None => None,
@@ -212,6 +216,7 @@ fn build(
     kind: Blend,
     size: f64,
     options: BlendOptions,
+    split: SplitEnds,
 ) -> Result<Option<(Body, Vec<usize>)>> {
     #[cfg(test)]
     if FAIL_OPEN_RUNS.with(std::cell::Cell::get)
