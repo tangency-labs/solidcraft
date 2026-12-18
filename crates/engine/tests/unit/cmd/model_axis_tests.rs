@@ -225,6 +225,28 @@ fn plane_at_angle_about_a_world_axis_in_a_rotated_part_uses_the_world_reference(
     assert!(pl.normal().dist(Vec3::Z) < 1e-9 && pl.height(Vec3::ZERO).abs() < 1e-9, "{pl:?}");
 }
 
+/// #30164: a reversed plane made from an axis alone is edited as the plane it was made as: it
+/// keeps the world reference it was made from, and only its normal is turned over.
+#[test]
+fn redefining_a_reversed_plane_from_an_axis_alone_keeps_the_reference_it_was_made_from() {
+    for (reverse, normal) in [(false, Vec3::Z), (true, -Vec3::Z)] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [0, 1, 0], "angle": "30 deg", "translate": [5, 6, 7]}));
+        run(&mut s, "construct.plane.at_angle", json!({"axis": "Y", "angle": "0 deg", "reverse": reverse, "name": "Slanted"}));
+        assert!(slanted(&s).normal().dist(normal) < 1e-9, "made, reverse {reverse}: {:?}", slanted(&s));
+        let f = s.doc.features.iter().find(|f| f.name == "Slanted").unwrap();
+        let solidcraft_doc::FeatureKind::ConstructionPlane { plane } = &f.kind else { panic!("a plane") };
+        let solidcraft_doc::PlaneRef::AtAngle { axis_origin, axis_dir, .. } = plane.unreversed().0 else { panic!("a plane at an angle: {plane:?}") };
+        let axis = json!({"origin": axis_origin, "dir": [axis_dir.x, axis_dir.y, axis_dir.z]});
+        let params = json!({"axis": axis, "angle": "0 deg", "reverse": reverse});
+        let id = f.id;
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "construct.plane.at_angle", "params": params}));
+        let pl = slanted(&s);
+        assert!(pl.normal().dist(normal) < 1e-9 && pl.height(Vec3::ZERO).abs() < 1e-9, "edited, reverse {reverse}: {pl:?}");
+    }
+}
+
 #[test]
 fn plane_at_angle_from_a_construction_axis_alone_follows_it_after_reopening() {
     let s = slanted_about_a_named_axis(Value::Null);

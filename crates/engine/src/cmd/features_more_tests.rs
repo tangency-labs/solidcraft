@@ -2913,6 +2913,38 @@ fn align_by_frames_follows_its_target() {
     assert!(r.model.results.iter().any(|x| x.error.as_deref().is_some_and(|e| e.contains("degenerate"))), "the Align reports its frame");
 }
 
+/// A groove of 120 turns coiled round a plain cylinder is cut (#32635). The groove meets the
+/// cylinder in hundreds of short curves, and following them was stopped by a bound on the steps
+/// of all of them together, fixed for a few dozen.
+///
+/// The volume cut is known without building anything. The section is a circle of radius 1.5 whose
+/// centre is on the cylinder's wall (radius 8), carried round the axis by a screw motion, which
+/// sweeps 2π times the section's first moment about the axis for each turn, whatever the pitch.
+/// Inside the cylinder is the half of the circle nearer the axis: area π 1.5² / 2 = 3.534292, its
+/// centroid 4 × 1.5 / (3π) = 0.636620 inside the wall, so 2π × 3.534292 × (8 − 0.636620) =
+/// 163.5157 mm³ a turn, 19621.8855 for 120 turns.
+///
+/// The coil starts at y = 0, where the cylinder ends, and runs into it at 5 mm a turn, so the
+/// half of the section on the far side of its centre is outside the cylinder until the turn has
+/// carried it in: a point a above the centre for the first 2π a / 5 of the turn. That is
+/// (2π / 5) × the moment of r × a over that quarter circle, (2π / 5) × (8 × 1.5³ / 3 − 1.5⁴ / 8) =
+/// 10.5145 mm³ not cut. The other end is 200 mm inside the cylinder. Expected: 19611.3710 mm³;
+/// the build takes 19611.3705.
+#[test]
+fn a_coil_of_120_turns_is_cut_from_a_cylinder() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 8, "height": 800, "axis": "y", "base": [0, -800, 0]}));
+    let whole = volume(&mut s);
+    run(
+        &mut s,
+        "solid.coil",
+        json!({"axis": {"axis": "Y", "type": "world"}, "pitch": "5 mm", "diameter": "16 mm", "reversed": true, "operation": "cut",
+            "revolutions": "120", "section_size": "3 mm", "targets": ["Body1"]}),
+    );
+    let cut = whole - volume(&mut s);
+    assert!(rel(cut, 19611.3710) < 1e-5, "{cut}");
+}
+
 #[test]
 fn coil_and_loft_to_a_point() {
     use std::f64::consts::{PI, TAU};
@@ -6248,6 +6280,34 @@ fn a_pick_equally_near_two_edges_that_do_not_meet_there_says_how_far_they_are() 
         assert!(err.contains("[50, 1.5, 160] is equally near 2 edges, 5.220 mm from each: give a point on one of them"), "{cmd}: {err}");
         let err = s.execute(cmd, &json!({"edges": [[35, 0, 165]], size: 1})).unwrap_err().to_string();
         assert!(err.contains("edges meet"), "{cmd}: {err}");
+    }
+}
+
+/// #31961: an edge picked a little off the body, within the reach the command takes a pick from
+/// (5% of the body's size, 1.5 mm for a 20 × 20 × 10 box), builds. The rebuild trusted the saved
+/// edge name only for a pick within 1% of the body's box (0.3 mm), so a pick 0.35 to 1.4 mm out
+/// was accepted and then failed, asking for the edge to be picked again. A pick farther out than
+/// the reach is still refused when given.
+#[test]
+fn an_edge_picked_a_little_off_the_body_rounds_that_edge() {
+    // The top front edge: 20 long, a round of radius 1 takes 20 (1 - π/4); a chamfer of 1, 10.
+    for (cmd, size, removed) in [("solid.fillet", "radius", 20.0 * (1.0 - std::f64::consts::FRAC_PI_4)), ("solid.chamfer", "distance", 10.0)] {
+        for d in [0.0, 0.3, 0.35, 0.5, 1.0, 1.4] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "center": [0, 0, 5]}));
+            let reply = s.execute(cmd, &json!({"edges": [[0, -10.0 - d, 10]], size: 1})).unwrap();
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{cmd} {d}: {reply} {:?}", s.model.results);
+            let v = volume(&mut s);
+            assert!((v - (4000.0 - removed)).abs() < 1e-6, "{cmd} {d}: {v}");
+            // The saved design builds the same.
+            let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert!(cold.model.results.iter().all(|r| r.error.is_none()), "{cmd} {d}: {:?}", cold.model.results);
+            assert!((volume(&mut cold) - v).abs() < 1e-9, "{cmd} {d}");
+        }
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "center": [0, 0, 5]}));
+        let err = s.execute(cmd, &json!({"edges": [[0, -11.6, 10]], size: 1})).unwrap_err().to_string();
+        assert!(err.contains("no edge at [0, -11.6, 10]: the nearest edge is 1.600 mm away"), "{cmd}: {err}");
     }
 }
 
