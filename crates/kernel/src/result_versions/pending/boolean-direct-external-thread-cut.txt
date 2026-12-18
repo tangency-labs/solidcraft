@@ -1,0 +1,1 @@
+boolean: a modelled external thread's groove on plain cylindrical stock is cut directly on the shaft's own surfaces instead of through the general boolean

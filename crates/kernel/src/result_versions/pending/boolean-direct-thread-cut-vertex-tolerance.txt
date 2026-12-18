@@ -1,0 +1,1 @@
+boolean: the direct thread cut keeps each vertex's tolerance at least that of every edge it bounds and of the operand vertex it keeps

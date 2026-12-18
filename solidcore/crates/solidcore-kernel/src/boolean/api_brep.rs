@@ -1170,6 +1170,27 @@ fn merge_boolean_with_driver_in(
     // (not upstream: WR-754) the operands' self-touch edge copies glued first
     glue_self_touching_edges(k, &mut brep1)?;
     glue_self_touching_edges(k, &mut brep2)?;
+    if operation == BooleanOperation::Difference
+        && options.is_none()
+        && method == MergeMethod::ByOperands
+        && brep1.face_list().len() == 3
+        && is_manifold_solid(&brep1)?
+        && is_manifold_solid(&brep2)?
+    {
+        if let Some((mut result, edges)) =
+            crate::boolean::shaft_cut::try_cut_cylindrical_shaft(k, &mut brep1, &mut brep2)?
+        {
+            result.refresh_cached_topology();
+            solid_result_holds(k, &mut result, operation)?;
+            return Ok((
+                BooleanOutcome {
+                    result,
+                    other: None,
+                },
+                edges,
+            ));
+        }
+    }
     let mut primary = Some(brep1);
     let mut other = Some(brep2);
     driver.construct(k, &mut primary, &mut other, 0.0, 0.0, options.as_ref())?;

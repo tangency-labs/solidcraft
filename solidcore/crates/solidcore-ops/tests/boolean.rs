@@ -8824,6 +8824,92 @@ fn a_torus_cut_a_hair_inside_its_seams_tangency_keeps_its_half() {
     }
 }
 
+/// The blind coaxial cut in issue #29913 leaves one connected solid. Its two cylinder walls,
+/// two full discs and top annulus make five faces. Four circles and two cylinder seams make
+/// six edges and put one vertex on each circle.
+#[test]
+fn a_coaxial_cut_keeps_its_thin_tube_attached() {
+    all_fixes();
+    let outer_radius = 10_000.0;
+    let half_height = 15_000.0;
+    let cylinder = |center, radius, height| {
+        // `solid.cylinder` extrudes one circle with its seam away from the frame axes.
+        let seam = 0.6131;
+        let circle = Curve::Arc {
+            center,
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius,
+            start: seam,
+            end: seam + TAU,
+        };
+        extrude(
+            &[circle],
+            [0.0, 0.0, 1.0],
+            height,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    for [x, y, z] in [[100_000.0, -200_000.0, 50_000.0], [0.0; 3]] {
+        for wall in [0.0001, 0.00001, 0.000005, 0.000015] {
+            let bore_radius = outer_radius - wall;
+            let stock = cylinder([x, y, z], outer_radius, 2.0 * half_height);
+            let tool = cylinder([x, y, z + half_height], bore_radius, half_height);
+            let at = format!("wall {wall} at [{x}, {y}, {z}]");
+            let cut = boolean(stock, tool, BooleanOp::Subtract)
+                .unwrap_or_else(|error| panic!("{at}: {error}"))
+                .unwrap_or_else(|| panic!("{at}: the cut left no solid"));
+            assert_eq!(cut.solid_count().unwrap(), 1, "{at}");
+            assert_eq!(cut.counts().unwrap(), [5, 6, 4], "{at}");
+            assert!(cut.is_manifold_solid().unwrap(), "{at}");
+            let (record, _) = cut
+                .to_record()
+                .unwrap_or_else(|error| panic!("{at}: {error}"));
+            assert_eq!(record.shells.len(), 1, "{at}");
+            let slack = solidcore::nurbs::math::gamma(128)
+                * (x.abs().max(y.abs()).max(z.abs()) + outer_radius);
+            let mut radii = Vec::new();
+            let mut plane_loops = Vec::new();
+            for face in record.faces {
+                match face.surface {
+                    Surface::Cylinder { frame, radius } => {
+                        assert!((frame.origin[0] - x).abs() <= slack, "{at}");
+                        assert!((frame.origin[1] - y).abs() <= slack, "{at}");
+                        assert!(frame.x_axis[2].abs() * radius <= slack, "{at}");
+                        assert!(frame.y_axis[2].abs() * radius <= slack, "{at}");
+                        radii.push(radius);
+                    }
+                    Surface::Plane { .. } | Surface::PlaneThrough { .. } => {
+                        plane_loops.push(face.loops.len());
+                    }
+                    other => panic!("{at}: unexpected surface {other:?}"),
+                }
+            }
+            radii.sort_by(f64::total_cmp);
+            plane_loops.sort_unstable();
+            assert_eq!(plane_loops, [1, 1, 2], "{at}");
+            let [inner, outer] = radii.as_slice() else {
+                panic!("{at}: expected two cylindrical walls, got {radii:?}");
+            };
+            assert!((inner - bore_radius).abs() <= slack, "{at}");
+            assert!((outer - outer_radius).abs() <= slack, "{at}");
+            let want_area = TAU
+                * (outer_radius * outer_radius + half_height * (2.0 * outer_radius + bore_radius));
+            let want_volume = PI
+                * half_height
+                * (outer_radius * outer_radius + wall * (outer_radius + bore_radius));
+            assert!(near(cut.area(1e-8).unwrap(), want_area), "{at}");
+            assert!(
+                (volume(&cut) - want_volume).abs() <= 1e-10 * want_volume,
+                "{at}"
+            );
+        }
+    }
+}
+
 /// #19680's outline: the closed cubic spline SolidCraft fits through the eight points (chord
 /// lengths, C2 all round, closed at its first point (2, 0)), as one B-spline the way SolidCraft's
 /// profiles pass it: the Bézier pieces joined end to end, each span as long as keeps the joint C1.
@@ -13707,6 +13793,192 @@ fn cylinder_and_quarter_turn_revolve_with_tangent_rim_arch_agree_in_both_orders(
                 );
             }
         }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct M6CutTag(Vec<(u8, usize)>);
+
+impl M6CutTag {
+    fn merged(&self, other: &Self) -> Self {
+        let mut out = self.0.clone();
+        out.extend(&other.0);
+        out.sort_unstable();
+        out.dedup();
+        Self(out)
+    }
+}
+
+impl solidcore_ops::provenance::Provenance for M6CutTag {
+    const ID: u64 = solidcore_ops::provenance::FIRST_ID + 20_777;
+
+    fn split(&self, child: Option<&Self>) -> Option<Self> {
+        Some(child.map_or_else(|| self.clone(), |c| self.merged(c)))
+    }
+
+    fn merge(&self, result: Option<&Self>) -> Option<Self> {
+        Some(result.map_or_else(|| self.clone(), |r| self.merged(r)))
+    }
+
+    fn coincident(&self, onto: Option<&Self>) -> Option<Self> {
+        Some(onto.map_or_else(|| self.clone(), |o| self.merged(o)))
+    }
+}
+
+/// Serialized M6 external shaft cuts (2 mm and 1 mm runout) imported from records and subtracted
+/// with full provenance tags, matching the CAD workflow.
+#[test]
+fn m6_external_shaft_serialized_fixtures_cut_exact() {
+    use solidcore::threads::{catalogue, types::Side};
+    use solidcore_ops::provenance::Carrier;
+    use solidcore_ops::sweep::{screw_sweep_with, ScrewSweepOptions, ScrewWalls};
+
+    all_fixes();
+
+    let groove = catalogue::find("M6")
+        .unwrap()
+        .modelled_groove(Side::External, None)
+        .unwrap();
+    let (section, _) = groove.section(3.0);
+    let point = |[r, z]: [f64; 2]| [0.0, r, z - 1.0];
+    let profile = section
+        .iter()
+        .zip(section.iter().cycle().skip(1))
+        .map(|(&a, &b)| Curve::Line {
+            start: point(a),
+            end: point(b),
+        })
+        .collect::<Vec<_>>();
+    let root = section.iter().map(|p| p[0]).fold(f64::INFINITY, f64::min);
+    // Use the CAD cylinder's seam angle. It determines where the crest splits.
+    let axis = [0.0, 0.0, 1.0];
+    let circle = Curve::Arc {
+        center: [0.0; 3],
+        axis,
+        reference: [1.0, 0.0, 0.0],
+        radius: 3.0,
+        start: 0.6131,
+        end: 0.6131 + TAU,
+    };
+    let shaft_rec = extrude(&[circle], axis, 16.0, 0.0, DraftCorner::default(), true)
+        .unwrap()
+        .to_record()
+        .unwrap()
+        .0;
+    // Counts and mass properties from the general Boolean on the CAD records.
+    for (runout, counts, want_vol, want_area) in [
+        (
+            2.0,
+            [52, 154, 104],
+            373.896_936_248_765,
+            485.216_402_754_337_4,
+        ),
+        (
+            1.0,
+            [56, 162, 108],
+            370.606_276_802_674,
+            489.662_446_375_759_5,
+        ),
+    ] {
+        let turns = 17.000_000_000_000_004;
+        let law = [(turns - runout, 0.0), (turns, 3.0 - root + 0.05)];
+        let options = ScrewSweepOptions {
+            law: Some(&law),
+            tolerance: 1e-4,
+            walls: ScrewWalls::Joined,
+        };
+        let tool_rec = screw_sweep_with(
+            &profile,
+            [0.0, 0.0, -1.0],
+            [0.0, 0.0, 1.0],
+            1.0,
+            turns,
+            &options,
+        )
+        .unwrap()
+        .to_record()
+        .unwrap()
+        .0;
+        let (numbered, walls) = solidcore_ops::sweep::screw_sweep_faces_with(
+            &profile,
+            [0.0, 0.0, -1.0],
+            axis,
+            1.0,
+            turns,
+            &options,
+        )
+        .unwrap();
+        assert_eq!(walls.len(), tool_rec.faces.len());
+        assert_eq!(numbered.to_record().unwrap().0, tool_rec);
+        let (shaft, shaft_order) = Body::from_record(&shaft_rec, true).unwrap();
+        let (tool, tool_order) = Body::from_record(&tool_rec, true).unwrap();
+
+        let mut shaft_tags = Vec::with_capacity(shaft_rec.faces.len() + shaft_rec.edges.len());
+        for i in 0..shaft_rec.faces.len() {
+            shaft_tags.push((Carrier::Face(i), M6CutTag(vec![(0, i)])));
+        }
+        for i in 0..shaft_rec.edges.len() {
+            shaft_tags.push((Carrier::Edge(i), M6CutTag(vec![(0, i)])));
+        }
+        shaft.attach(&shaft_order, shaft_tags).unwrap();
+
+        let mut tool_tags = Vec::with_capacity(tool_rec.faces.len() + tool_rec.edges.len());
+        for i in 0..tool_rec.faces.len() {
+            tool_tags.push((Carrier::Face(i), M6CutTag(vec![(1, i)])));
+        }
+        for i in 0..tool_rec.edges.len() {
+            tool_tags.push((Carrier::Edge(i), M6CutTag(vec![(1, i)])));
+        }
+        tool.attach(&tool_order, tool_tags).unwrap();
+
+        let start = std::time::Instant::now();
+        let cut = boolean(shaft, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let elapsed = start.elapsed();
+        let report = cut.check(CheckLevel::All).unwrap();
+        eprintln!(
+            "M6x16 runout {runout} cut {elapsed:?}, full check {:?}",
+            start.elapsed().saturating_sub(elapsed)
+        );
+        assert!(
+            report.is_valid(),
+            "runout {runout} failed CheckLevel::All:\n{}",
+            report.text
+        );
+        assert_eq!(cut.solid_count().unwrap(), 1);
+        assert_eq!(cut.counts().unwrap(), counts);
+        let vol = cut.volume(1e-7).unwrap();
+        let area = cut.area(1e-6).unwrap();
+        assert!((vol - want_vol).abs() <= 1e-5, "{runout}: volume {vol}");
+        assert!((area - want_area).abs() <= 1e-4, "{runout}: area {area}");
+        let (record, cut_order) = cut.to_record().unwrap();
+        let restored = Body::from_record(&record, true).unwrap().0;
+        assert!(restored.check(CheckLevel::All).unwrap().is_valid());
+        let carried = cut.carried::<M6CutTag>(&cut_order).unwrap();
+        assert_eq!(carried.faces.len(), counts[0]);
+        assert!(
+            carried.faces.iter().all(Option::is_some),
+            "runout {runout}: every result face must carry provenance"
+        );
+        assert!(carried
+            .faces
+            .iter()
+            .flatten()
+            .any(|t| t.0.iter().any(|&(src, _)| src == 0)));
+        assert!(carried
+            .faces
+            .iter()
+            .flatten()
+            .any(|t| t.0.iter().any(|&(src, _)| src == 1)));
+        assert!(carried
+            .edges
+            .iter()
+            .flatten()
+            .any(|t| t.0.iter().any(|&(src, _)| src == 0)));
+        assert!(carried
+            .edges
+            .iter()
+            .flatten()
+            .any(|t| t.0.iter().any(|&(src, _)| src == 1)));
     }
 }
 

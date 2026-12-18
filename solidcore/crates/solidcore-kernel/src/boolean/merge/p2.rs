@@ -117,7 +117,7 @@ use crate::geom::object::{NotifyOperation, ObjectRef};
 use crate::geom::solution_array::{ObjectKind, SolutionObject};
 use crate::geom::vector2d::Point2;
 use crate::intersect::point_class::{ClassObject, ClassObjectKind};
-use crate::kernel::Kernel;
+use crate::kernel::{Counted, Kernel};
 use crate::math::{max2, min2, BIG_DOUBLE, EFF_ZERO, PI};
 use crate::nurbs::b_spline_curve::p1::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
@@ -764,8 +764,180 @@ pub fn make_faceuse_with(
     copy: &mut TopologyCopy<'_>,
     new_faces: Option<&mut Vec<FaceId>>,
 ) -> Result<MadeFaceuse> {
-    let attempt = make_faceuse_attempt_with(
-        ctx, brep, other, faceuse, region, relations, copy, new_faces,
+    make_faceuse_with_precomputed(
+        ctx, brep, other, faceuse, region, relations, copy, new_faces, None,
+    )
+}
+
+/// Opaque cache of precomputed read-only surface copies (`copy_and_add_analytics`) and UV
+/// trim carry checks (`trim_same_parameter_deviation_bound`) for `make_other_faces`, computed
+/// in parallel over the immutable `other` B-rep and consumed in serial face order.
+#[derive(Default)]
+pub struct MakeFaceusePrecomputed {
+    surfaces: std::collections::BTreeMap<FaceId, (Surface, Counted)>,
+    trim_checks: std::collections::BTreeMap<(EdgeuseId, u64), (bool, Counted)>,
+}
+
+/// Precompute `copy_and_add_analytics` and same-parameter UV trim deviation checks across
+/// all kept unmated faces of `other` in parallel (`work_beside`), preserving exact serial
+/// results and work counts.
+pub(crate) fn precompute_other_faces(
+    k: &Kernel,
+    other: &Brep,
+    faces: &[FaceId],
+    initial_mated_other_edges: &std::collections::BTreeSet<EdgeId>,
+) -> Result<MakeFaceusePrecomputed> {
+    let mut out = MakeFaceusePrecomputed::default();
+    if faces.len() < 2 || crate::beside::declines(k) {
+        return Ok(out);
+    }
+
+    // 1. Precompute `copy_and_add_analytics` for every kept face that has a surface.
+    k.check_cancelled(OP_FACEUSE)?;
+    let mut surf_faces: Vec<FaceId> = Vec::with_capacity(faces.len());
+    for &f in faces {
+        if other
+            .face(f)
+            .ok()
+            .and_then(|r| r.surface.as_ref())
+            .is_some()
+        {
+            surf_faces.push(f);
+        }
+    }
+    if surf_faces.len() >= 2 {
+        if let Some(made) =
+            crate::beside::work_beside(k, surf_faces.len(), |wk, idx| -> Result<Option<Surface>> {
+                let Some(&f) = surf_faces.get(idx) else {
+                    return Ok(None);
+                };
+                let Some(surface) = other.face(f)?.surface.as_ref() else {
+                    return Ok(None);
+                };
+                Ok(Some(copy_face_surface(wk, other, f, surface)?))
+            })
+        {
+            for (&f, (res, counted)) in surf_faces.iter().zip(made) {
+                if let Ok(Some(surf)) = res {
+                    out.surfaces.insert(f, (surf, counted));
+                }
+            }
+        }
+    }
+
+    // 2. Precompute `trim_same_parameter_deviation_bound` for every unmated edge use of
+    // those kept faces whose surface kept its parameterization.
+    let other_inf = other.infinite_region();
+    let mut trim_items: Vec<(EdgeuseId, f64)> = Vec::new();
+    for &f in faces {
+        k.check_cancelled(OP_FACEUSE)?;
+        let Some((new_surf, _)) = out.surfaces.get(&f) else {
+            continue;
+        };
+        let Ok(face_rec) = other.face(f) else {
+            continue;
+        };
+        let Some(orig_surf) = face_rec.surface.as_ref() else {
+            continue;
+        };
+        if std::mem::discriminant(orig_surf.kind()) != std::mem::discriminant(new_surf.kind()) {
+            continue;
+        }
+        let plane = matches!(new_surf.kind(), SurfaceKind::Plane(_));
+        let Ok((Some(mut fu), _)) = crate::topology::face::p2::faceuses(other, f) else {
+            continue;
+        };
+        if let Ok(Some(mate)) = eu::faceuse_mate(other, fu) {
+            if shell_region_of(other, mate).ok() == Some(other_inf)
+                && shell_region_of(other, fu).ok() != Some(other_inf)
+            {
+                fu = mate;
+            }
+        }
+        let Ok(other_uses) = eu::faceuse_edgeuses(other, fu, false, None) else {
+            continue;
+        };
+        for other_eu in other_uses {
+            let Ok((Some(_trim), _)) = eu::uv_trim_curve(other, other_eu) else {
+                continue;
+            };
+            let Ok(Some(other_edge)) = eu::edge(other, other_eu) else {
+                continue;
+            };
+            if initial_mated_other_edges.contains(&other_edge) {
+                continue;
+            }
+            let Ok(edge_rec) = other.edge(other_edge) else {
+                continue;
+            };
+            if plane
+                && edge_rec
+                    .curve
+                    .as_ref()
+                    .is_some_and(|c| matches!(c.kind(), CurveKind::Line(_)))
+            {
+                continue;
+            }
+            trim_items.push((other_eu, edge_rec.tolerance));
+        }
+    }
+
+    if trim_items.len() >= 2 {
+        if let Some(made) =
+            crate::beside::work_beside(k, trim_items.len(), |wk, idx| -> Result<bool> {
+                let Some(&(other_eu, tol)) = trim_items.get(idx) else {
+                    return Ok(true);
+                };
+                let Some(trim) = eu::uv_trim_curve(other, other_eu)?.0 else {
+                    return Ok(false);
+                };
+                let gap = crate::topology::edgeuse::p3::trim_same_parameter_deviation_bound(
+                    wk,
+                    other,
+                    other_eu,
+                    trim,
+                    tol,
+                    [tol, tol],
+                    Some(CARRY_PIECES),
+                )?;
+                Ok(!gap.is_some_and(|g| g.is_nan() || g > tol))
+            })
+        {
+            for (&(other_eu, tol), (res, counted)) in trim_items.iter().zip(made) {
+                if let Ok(ok) = res {
+                    out.trim_checks
+                        .insert((other_eu, tol.to_bits()), (ok, counted));
+                }
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+/// [`make_faceuse_with`] reusing precomputed read-only surface copies and UV trim checks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn make_faceuse_with_precomputed(
+    ctx: MergeContext<'_>,
+    brep: &mut Brep,
+    other: &mut Brep,
+    faceuse: FaceuseId,
+    region: Option<RegionId>,
+    relations: &mut Relations,
+    copy: &mut TopologyCopy<'_>,
+    new_faces: Option<&mut Vec<FaceId>>,
+    precomputed: Option<&mut MakeFaceusePrecomputed>,
+) -> Result<MadeFaceuse> {
+    let attempt = make_faceuse_attempt_with_precomputed(
+        ctx,
+        brep,
+        other,
+        faceuse,
+        region,
+        relations,
+        copy,
+        new_faces,
+        precomputed,
     )?;
     attempt.status?;
     Ok(MadeFaceuse {
@@ -776,6 +948,22 @@ pub fn make_faceuse_with(
 
 /// [`make_faceuse_with`] attempt variant preserving partial outputs.
 pub fn make_faceuse_attempt_with(
+    ctx: MergeContext<'_>,
+    brep: &mut Brep,
+    other: &mut Brep,
+    faceuse: FaceuseId,
+    region: Option<RegionId>,
+    relations: &mut Relations,
+    copy: &mut TopologyCopy<'_>,
+    new_faces: Option<&mut Vec<FaceId>>,
+) -> Result<MakeFaceuseAttempt> {
+    make_faceuse_attempt_with_precomputed(
+        ctx, brep, other, faceuse, region, relations, copy, new_faces, None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_faceuse_attempt_with_precomputed(
     mut ctx: MergeContext<'_>,
     brep: &mut Brep,
     other: &mut Brep,
@@ -784,6 +972,7 @@ pub fn make_faceuse_attempt_with(
     relations: &mut Relations,
     copy: &mut TopologyCopy<'_>,
     mut new_faces: Option<&mut Vec<FaceId>>,
+    mut precomputed: Option<&mut MakeFaceusePrecomputed>,
 ) -> Result<MakeFaceuseAttempt> {
     // init output
     if let Some(list) = new_faces.as_deref_mut() {
@@ -939,7 +1128,15 @@ pub fn make_faceuse_attempt_with(
         .surface
         .as_ref()
         .ok_or(dangling(OP_FACEUSE, "face without surface"))?;
-    let new_surface = copy_face_surface(ctx.kernel(), other, face_to_make, other_surface)?;
+    let new_surface = if let Some((surf, counted)) = precomputed
+        .as_deref_mut()
+        .and_then(|p| p.surfaces.remove(&face_to_make))
+    {
+        ctx.kernel().work_counters.add_counted(&counted);
+        surf
+    } else {
+        copy_face_surface(ctx.kernel(), other, face_to_make, other_surface)?
+    };
     // The copy is in the other surface's parameterisation where it is of the same kind:
     // `CopyAndAddAnalytics` returns every kind but the B-spline, and a B-spline it does
     // not replace by a recognised analytic (which has its own parameterisation), as a
@@ -1032,7 +1229,15 @@ pub fn make_faceuse_attempt_with(
     // other face's UV trims over; carry the exact ones across where the new surface
     // keeps the other's parameterisation
     if keeps_parameterization {
-        copy_uv_trim_curves_of_other_face(ctx.kernel(), brep, other, faceuse, new_face, relations)?;
+        copy_uv_trim_curves_of_other_face(
+            ctx.kernel(),
+            brep,
+            other,
+            faceuse,
+            new_face,
+            relations,
+            precomputed,
+        )?;
     }
     let (source, dest) = (
         (copy.face_source_key)(face_to_make),
@@ -1093,6 +1298,7 @@ fn copy_uv_trim_curves_of_other_face(
     other_fu: FaceuseId,
     new_face: FaceId,
     relations: &Relations,
+    mut precomputed: Option<&mut MakeFaceusePrecomputed>,
 ) -> Result<()> {
     let (fu1, fu2) = crate::topology::face::p2::faceuses(brep, new_face)?;
     let (Some(fu1), Some(fu2)) = (fu1, fu2) else {
@@ -1123,6 +1329,8 @@ fn copy_uv_trim_curves_of_other_face(
              though it was made from one primary edge use for each of the other face's",
         ));
     }
+    let mut candidates: Vec<(EdgeuseId, EdgeuseId, Option<f64>)> =
+        Vec::with_capacity(other_uses.len());
     for (other_eu, new_eu) in other_uses.into_iter().zip(new_uses) {
         let Some(trim) = eu::uv_trim_curve(other, other_eu)?.0 else {
             continue;
@@ -1226,28 +1434,92 @@ fn copy_uv_trim_curves_of_other_face(
         if plane && matches!(new_curve.kind(), CurveKind::Line(_)) {
             continue;
         }
-        // Not upstream (WR-450, #18923): on the other operand's own edge, which MergeEdge
-        // copied, the trim stands for MakeFace's, which is dropped from the edge's curve at
-        // the edge's own parameters, and every reader pairs it with the edge's other trims at
-        // one edge parameter (a volume enclosure's strips, a vertex's sectors). Nothing proves
-        // the other operand's trim does: an edge's tolerance covers its trims' distance from
-        // it as curves, not how far their parameters slip along it, and the other operand's
-        // trims come from its own operations (fillet1019's corner round extended for a
-        // defeature, kept as its B-spline: a trim within 4.2e-4 of its edge, tolerance
-        // 4.3e-4, but 5.9e-3 from it at equal parameters, which held the volume enclosure's
-        // strips there 5.9e-3 wide). So where the pair's exact data bound it, it is carried
-        // only where its same-parameter gap is proved within the new edge's tolerance
-        // (`trim_same_parameter_deviation_bound`, enclosed over the whole interval: no sample
-        // decides it); elsewhere the edge keeps MakeFace's trim. An edge MergeEdge did not
-        // copy (one the intersection made or related, carried above only on a free-form
-        // surface or at a singular end) is not gated, and its carry stays unproved: the
-        // intersector fitted the edge's curve from that trace at the trace's own parameters,
-        // so the trace is the curve's source rather than a stand-in for it (solidcraft#2992's
-        // traces lie up to 1.07e-5 from their edges at equal parameters, at the fit's
-        // tolerance 1e-5, and MakeFace's re-fit of them is the cusped trim the carry is there
-        // to avoid)
-        if relations.copied_edges.contains(&new_edge) {
-            let tol = new_record.tolerance;
+        let check_tol = relations
+            .copied_edges
+            .contains(&new_edge)
+            .then_some(new_record.tolerance);
+        candidates.push((other_eu, new_eu, check_tol));
+    }
+
+    // Not upstream (WR-450, #18923): on the other operand's own edge, which MergeEdge
+    // copied, the trim stands for MakeFace's, which is dropped from the edge's curve at
+    // the edge's own parameters, and every reader pairs it with the edge's other trims at
+    // one edge parameter (a volume enclosure's strips, a vertex's sectors). Nothing proves
+    // the other operand's trim does: an edge's tolerance covers its trims' distance from
+    // it as curves, not how far their parameters slip along it, and the other operand's
+    // trims come from its own operations (fillet1019's corner round extended for a
+    // defeature, kept as its B-spline: a trim within 4.2e-4 of its edge, tolerance
+    // 4.3e-4, but 5.9e-3 from it at equal parameters, which held the volume enclosure's
+    // strips there 5.9e-3 wide). So where the pair's exact data bound it, it is carried
+    // only where its same-parameter gap is proved within the new edge's tolerance
+    // (`trim_same_parameter_deviation_bound`, enclosed over the whole interval: no sample
+    // decides it); elsewhere the edge keeps MakeFace's trim. An edge MergeEdge did not
+    // copy (one the intersection made or related, carried above only on a free-form
+    // surface or at a singular end) is not gated, and its carry stays unproved.
+    let mut keep = vec![true; candidates.len()];
+    let mut to_check: Vec<(usize, EdgeuseId, EdgeuseId, f64)> = Vec::new();
+    for (i, &(other_eu, new_eu, check_tol)) in candidates.iter().enumerate() {
+        let Some(tol) = check_tol else {
+            continue;
+        };
+        // The checks above require an unchanged parameterization, interval
+        // and curve definition. Only an exact tolerance match on the same
+        // source trim makes the precomputed bound apply to this copied edge.
+        if let Some((ok, counted)) = precomputed
+            .as_deref_mut()
+            .and_then(|p| p.trim_checks.remove(&(other_eu, tol.to_bits())))
+        {
+            k.work_counters.add_counted(&counted);
+            if let Some(slot) = keep.get_mut(i) {
+                *slot = ok;
+            }
+            continue;
+        }
+        to_check.push((i, other_eu, new_eu, tol));
+    }
+    let mut parallel_done = false;
+    if to_check.len() >= 2 && !crate::beside::declines(k) {
+        let brep_ref: &Brep = brep;
+        if let Some(made) =
+            crate::beside::work_beside(k, to_check.len(), |wk, idx| -> Result<bool> {
+                let Some(&(_, other_eu, new_eu, tol)) = to_check.get(idx) else {
+                    return Ok(true);
+                };
+                let Some(trim) = eu::uv_trim_curve(other, other_eu)?.0 else {
+                    return Ok(false);
+                };
+                let gap = crate::topology::edgeuse::p3::trim_same_parameter_deviation_bound(
+                    wk,
+                    brep_ref,
+                    new_eu,
+                    trim,
+                    tol,
+                    [tol, tol],
+                    Some(CARRY_PIECES),
+                )?;
+                Ok(!gap.is_some_and(|g| g.is_nan() || g > tol))
+            })
+        {
+            for (idx, (res, counted)) in made.into_iter().enumerate() {
+                k.work_counters.add_counted(&counted);
+                let ok = res?;
+                if let Some(&(cand_i, _, _, _)) = to_check.get(idx) {
+                    if let Some(slot) = keep.get_mut(cand_i) {
+                        *slot = ok;
+                    }
+                }
+            }
+            parallel_done = true;
+        }
+    }
+    if !parallel_done {
+        for &(cand_i, other_eu, new_eu, tol) in &to_check {
+            let Some(trim) = eu::uv_trim_curve(other, other_eu)?.0 else {
+                if let Some(slot) = keep.get_mut(cand_i) {
+                    *slot = false;
+                }
+                continue;
+            };
             let gap = crate::topology::edgeuse::p3::trim_same_parameter_deviation_bound(
                 k,
                 &*brep,
@@ -1257,15 +1529,21 @@ fn copy_uv_trim_curves_of_other_face(
                 [tol, tol],
                 Some(CARRY_PIECES),
             )?;
-            // (`None` is a pair with no exact data to bound it from (a UV line, whose
-            // rounding moves its parameters; a surface without an exact net; a curve on a
-            // surface): it is carried as before, unproved either way. A pair with exact data
-            // is carried only on a bound within the tolerance: one not enclosed is
-            // `Some(INFINITY)`, and a NaN bound proves nothing)
             if gap.is_some_and(|g| g.is_nan() || g > tol) {
-                continue;
+                if let Some(slot) = keep.get_mut(cand_i) {
+                    *slot = false;
+                }
             }
         }
+    }
+
+    for (idx, (other_eu, new_eu, _)) in candidates.into_iter().enumerate() {
+        if !keep.get(idx).copied().unwrap_or(false) {
+            continue;
+        }
+        let Some(trim) = eu::uv_trim_curve(other, other_eu)?.0 else {
+            continue;
+        };
         let copy = trim.copy(k)?;
         // TRUE = delete a trim MakeFace made for sectoring
         eu::set_uv_trim_curve(

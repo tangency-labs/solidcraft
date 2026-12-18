@@ -449,6 +449,8 @@ crates/solidcore-kernel/src/blend/weld_bead.rs	frame	with_capacity	1	proven	Vec:
 crates/solidcore-kernel/src/blend/weld_bead.rs	wall_block	int-rem	1	proven	(i + 1) % 4	constant non-zero divisor
 crates/solidcore-kernel/src/blend/weld_bead.rs	wall_block	with_capacity	1	proven	Vec::with_capacity(4)	constant capacity
 crates/solidcore-kernel/src/boolean/merge/p2.rs	MergeState::merge_added_body	Vec::remove	1	proven	remove(i)	i is position() in the same Vec
+crates/solidcore-kernel/src/boolean/merge/p2.rs	copy_uv_trim_curves_of_other_face	with_capacity	1	proven	Vec::with_capacity(other_uses.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/boolean/merge/p2.rs	precompute_other_faces	with_capacity	1	proven	Vec::with_capacity(faces.len())	the length of a collection already in memory
 crates/solidcore-kernel/src/boolean/merge/p4.rs	classify_edge_faces	step_by	1	proven	step_by(2)	constant non-zero step
 crates/solidcore-kernel/src/boolean/topology_intersector/p1.rs	TopologyIntersector::face_face_intersect	Vec::insert	1	open	insert((jj + 1).min(faces2.len()), new_face)	
 crates/solidcore-kernel/src/boolean/topology_intersector/p2.rs	TopologyIntersector::intersect_topology	with_capacity	1	proven	Vec::with_capacity(faces.len())	faces.len(), an in-memory slice
@@ -1337,4 +1339,25 @@ crates/solidcore-step-export/src/map.rs	check_knots	windows	1	proven	windows(2)	
 crates/solidcore-step-export/src/map.rs	implied_knots	int-div	1	proven	(n - 1) / dd	dd == 0 returns Err just above
 crates/solidcore-step-export/src/map.rs	polygon_plane	int-rem	1	proven	(k + 1) % pts.len()	inside iteration over pts, so len() > 0
 crates/solidcore-kernel/src/curve/curve/turning.rs	binom	int-div	1	proven	c.saturating_mul((n - i) as u128) / (i as u128 + 1)	the divisor i + 1 is at least 1
+crates/solidcore-kernel/src/boolean/merge/p4/arena_pair.rs	ArenaPair::prepared_split_points	with_capacity	1	proven	Vec::with_capacity(uvs.len())	uvs is a live &[Point2] (two f64, 16 bytes each); uvs.len() i32 (4 bytes each) is a quarter of an allocation that already exists, never past isize::MAX bytes
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	build_cut	Vec::insert	1	proven	insert(arc_pos, (arc_eid, arc_fwd, Some(uv_on_root)))	arc_pos is clipped_loop.len() taken just before a push, and the loop only grows after it, so arc_pos <= len
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	build_cut	int-rem	1	proven	(i + 1) % f.loop_edges.len()	inside for i in 0..f.loop_edges.len(), after the empty loop returned, so the divisor is at least 1
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	build_cut	with_capacity	1	proven	Vec::with_capacity(eus.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	build_cut	with_capacity	2	proven	Vec::with_capacity(2 + rf_outer_edges.len() + rf_root_side.len())	a sum of lengths of collections already in memory and a small constant
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	build_cut	with_capacity	3	proven	Vec::with_capacity(notch_edges.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	build_cut	with_capacity	4	proven	Vec::with_capacity(ordered_notch.len() + arc_specs.len())	a sum of lengths of collections already in memory and a small constant
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	build_cut	with_capacity	5	proven	Vec::with_capacity(cycle.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	build_cut	with_capacity	6	proven	Vec::with_capacity(n_edges)	n_edges = builder.edges.len(), the length of a collection already in memory
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	build_cut	with_capacity	7	proven	Vec::with_capacity(n_faces)	n_faces = builder.faces.len(), the length of a collection already in memory
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	build_cut	with_capacity	8	proven	Vec::with_capacity(edge_infos.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	build_cut	with_capacity	9	proven	Vec::with_capacity(points.len().saturating_sub(1))	at most the length of a collection already in memory
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	build_cut	with_capacity	10	proven	Vec::with_capacity(points.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	build_cut	with_capacity	11	proven	Vec::with_capacity(2 + outer_edges.len() + root_side.len())	a sum of lengths of collections already in memory and a small constant
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	build_cut	with_capacity	12	proven	Vec::with_capacity(3 + u0_edges.len() + u1_edges.len())	a sum of lengths of collections already in memory and a small constant
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	build_cut	with_capacity	13	proven	Vec::with_capacity(pieces.len() + 1)	a sum of lengths of collections already in memory and a small constant
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	build_cut	with_capacity	14	proven	Vec::with_capacity(pieces.len())	the length of a collection already in memory
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	prepare_main	with_capacity	1	proven	Vec::with_capacity(points.len().saturating_sub(1))	at most the length of a collection already in memory
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	prepare_sections	with_capacity	1	proven	Vec::with_capacity(count)	count is 2 or 4
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	sampled_uv_loop_area	int-rem	1	proven	(i + 1) % pts.len()	inside for i in 0..pts.len(), so the divisor is at least 1
+crates/solidcore-kernel/src/boolean/shaft_cut.rs	single_loop_edgeuses	with_capacity	1	proven	Vec::with_capacity(eus.len())	the length of a collection already in memory
 crates/solidcore-kernel/src/eval/agreement.rs	walk	with_capacity	1	proven	Vec::with_capacity(brep.edges.len())	the length of a collection already in memory
