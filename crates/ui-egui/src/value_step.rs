@@ -65,6 +65,26 @@ pub(crate) fn step(ui: &egui::Ui, resp: &egui::Response, text: &mut String) -> b
     true
 }
 
+/// Up and down arrows at the right edge of a value field holding a plain number, while stepping
+/// is on (#6477): a click steps the number as Up or Down does, ten with Shift, a tenth with Alt,
+/// keeping its unit and decimal mark. An expression, an empty field, a disabled one or one too
+/// narrow to spare the column shows none. Returns whether the text changed.
+pub(crate) fn arrows(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
+    let width = (solidcraft_theme::Tokens::get().control_height * 0.75).round();
+    if !enabled(ui.ctx()) || !ui.is_enabled() || plain(text).is_none() || resp.rect.width() < 4.0 * width {
+        return false;
+    }
+    let tenths = ui.input(|i| tenths_for(i.modifiers)).unwrap_or(10);
+    let row = crate::ui_kit::row_label(ui).to_owned();
+    let now = text.as_str();
+    let Some(new) = crate::ui_kit::step_arrows(ui, resp.rect, width, &row, "1", |delta| stepped(now, delta.saturating_mul(tenths))) else {
+        return false;
+    };
+    *text = new;
+    ui.ctx().request_repaint();
+    true
+}
+
 /// The wheel notches over a drag-or-type number field (the kit's `DragValue` fields: a length, an
 /// angle, a count, the section details' Offset) while it is being edited, signed, one per notch
 /// and ten with Shift. The field steps by that many arrow presses. The wheel is then this

@@ -294,9 +294,10 @@ pub fn stepped_field(ui: &mut Ui, value: &mut String, hint: &str, step: &str, ne
 /// The up and down step arrows at the right edge of a field (`rect`), in a column `width` wide:
 /// `next(1)` and `next(-1)` say what each arrow steps to, None disabling it, and `step` names
 /// the amount for the button's accessible name ("1" for a whole number, "10 deg" for an angle).
-/// Returns what the clicked arrow stepped to. Tokens: `control_border`, `control_radius`,
-/// `selected_bg`, `form_ink`, `form_dim`.
-fn step_arrows<V>(ui: &mut Ui, rect: egui::Rect, width: f32, row: &str, step: &str, next: impl Fn(i64) -> Option<V>) -> Option<V> {
+/// Returns what the clicked arrow stepped to. Also the app's value fields' arrows under its
+/// value stepping preference (#6477), so both draw and answer alike. Tokens: `control_border`,
+/// `control_radius`, `selected_bg`, `form_ink`, `form_dim`.
+pub fn step_arrows<V>(ui: &mut Ui, rect: egui::Rect, width: f32, row: &str, step: &str, next: impl Fn(i64) -> Option<V>) -> Option<V> {
     let t = Tokens::get();
     let column = egui::Rect::from_min_max(egui::pos2((rect.right() - width).max(rect.left()), rect.top()), rect.max);
     let painter = ui.painter_at(rect);

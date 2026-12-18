@@ -2262,6 +2262,10 @@ pub(crate) fn unit_token(_ctx: &egui::Context, word: &str) -> bool {
 /// Returns true when either changed the text; callers must not submit that frame.
 pub fn complete(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String) -> bool {
     let changed = crate::expression_complete::complete(ui, resp, text) || crate::value_step::step(ui, resp, text);
+    // The arrows are drawn and answer every frame, also one where the keys or the completion
+    // list changed the text, so a click right after another step is not lost (#6477).
+    let clicked = crate::value_step::arrows(ui, resp, text);
+    let changed = changed || clicked;
     ui_kit::note_numeric_edit(ui, resp, Some(text), resp.changed(), changed);
     changed
 }

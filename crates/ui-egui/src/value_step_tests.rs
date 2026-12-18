@@ -303,6 +303,72 @@ fn flange_height_and_bend_radius_step_with_arrows_and_wheel() {
     assert_eq!((height.as_str(), radius.as_deref()), ("17 mm", Some("3 mm")));
 }
 
+/// #6477: with stepping on, a value field holding a number shows up and down arrows at its right
+/// edge, and a click steps it as Up and Down do: one, ten with Shift; an empty field ("from the
+/// rule") shows none, and with stepping off no field does. OK makes the stepped flange.
+#[test]
+fn value_field_arrows_step_the_number_on_a_click() {
+    for on in [false, true] {
+        let mut h = edge_flange(on);
+        h.step(&json!({"click": {"handle": "dialog:section:Advanced"}})).unwrap();
+        h.frames_after_preview(2);
+        let up = json!({"handle": "dialog:Bend Radius up"});
+        assert!(h.at(&up).is_err(), "an empty field shows no arrows (stepping {on})");
+        h.step(&json!({"click": {"handle": "dialog:Bend Radius"}})).unwrap();
+        h.step(&json!({"text": "2 mm"})).unwrap();
+        h.frames_after_preview(2);
+        if !on {
+            assert!(h.at(&up).is_err(), "stepping off: no arrows");
+            continue;
+        }
+        // The dialog settles first (its height eases for a moment after a value changes its
+        // rows), and the pointer rests on the field, so its arrows are drawn where they are now.
+        let settle = |h: &mut crate::scenario::Harness| {
+            h.frames_at_rest(0.5, 0.016);
+            h.step(&json!({"move": {"handle": "dialog:Bend Radius"}})).unwrap();
+            h.frames(2);
+        };
+        settle(&mut h);
+        h.step(&json!({"click": up})).unwrap();
+        h.frames_after_preview(2);
+        assert_eq!(flange(&h).2, "3 mm", "up one");
+        settle(&mut h);
+        h.step(&json!({"click": up, "shift": true})).unwrap();
+        h.frames_after_preview(2);
+        assert_eq!(flange(&h).2, "13 mm", "up ten with Shift");
+        settle(&mut h);
+        h.step(&json!({"click": {"handle": "dialog:Bend Radius down"}, "shift": true})).unwrap();
+        h.frames_after_preview(2);
+        assert_eq!(flange(&h).2, "3 mm", "down ten with Shift");
+        // Two clicks in quick succession each step, as a spinner is clicked: the second, 0.25 s
+        // after the first (inside egui's 0.3 s double-click time), is not taken for a double
+        // click of the field under the arrows. The pause lets the dialog's place settle: on a
+        // new value it drops by its preview's rows and slides back over about 0.12 s (Findings).
+        settle(&mut h);
+        h.step(&json!({"click": up})).unwrap();
+        h.frames_at_rest(0.25, 0.016);
+        h.step(&json!({"move": {"handle": "dialog:Bend Radius"}})).unwrap();
+        h.frames(1);
+        h.step(&json!({"click": up})).unwrap();
+        h.frames_after_preview(2);
+        assert_eq!(flange(&h).2, "5 mm", "two quick clicks up");
+        // OK once the dialog is back in its place, as above.
+        h.frames_at_rest(0.5, 0.016);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(2);
+        let f = h.app.session.doc.features.last().unwrap();
+        let solidcraft_engine::doc::FeatureKind::SheetFlange { radius, .. } = &f.kind else {
+            panic!(
+                "flange feature: {:?}, preview error {:?}, dialog error {:?}",
+                f.kind,
+                h.app.preview.error,
+                h.app.dialog.as_ref().map(|d| &d.error)
+            )
+        };
+        assert_eq!(radius.as_deref(), Some("5 mm"));
+    }
+}
+
 /// The Parameters window's expression boxes step too; Enter applies the stepped expression.
 #[test]
 fn parameter_expressions_step_and_apply() {
