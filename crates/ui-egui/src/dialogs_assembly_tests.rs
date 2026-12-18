@@ -1750,7 +1750,9 @@ fn joint_and_drive_preview_on_the_placed_model() {
         cut_tint: true,
         replaced_ghost: true,
         glass_new: false,
-        wireframe: false,
+        style: 0,
+        wire_edge: [0, 0, 0, 255],
+        hidden_edge: [0, 0, 0, 255],
     };
     let cmds = preview_commands(&app, &d).unwrap();
     let b = world_preview(&app.session, &cmds, colors).unwrap().unwrap();
@@ -4063,7 +4065,9 @@ fn drive_says_where_a_loop_stopped_it() {
         cut_tint: true,
         replaced_ghost: true,
         glass_new: false,
-        wireframe: false,
+        style: 0,
+        wire_edge: [0, 0, 0, 255],
+        hidden_edge: [0, 0, 0, 255],
     };
     let rocker = app.session.doc.assembly.joints.iter().position(|j| j.name == "Rocker").unwrap();
     let mut d = drive_joint(&app, app.session.doc.assembly.joints[rocker].id).unwrap();
@@ -4131,7 +4135,9 @@ fn drive_says_when_its_joint_is_joined_to_nothing_grounded() {
         cut_tint: true,
         replaced_ghost: true,
         glass_new: false,
-        wireframe: false,
+        style: 0,
+        wire_edge: [0, 0, 0, 255],
+        hidden_edge: [0, 0, 0, 255],
     };
     let b = world_preview(&app.session, &apply_commands(&app, &d).unwrap(), colors).unwrap().unwrap();
     let why = b.stopped.as_ref().and_then(drive_stop).unwrap();
@@ -6628,6 +6634,39 @@ fn edit_surface_picks_in_a_moved_component_keep_their_saved_points() {
     assert!(failed.is_empty(), "after an unchanged OK:\n{}", failed.join("\n"));
 }
 
+/// Edit Feature of a surface change made with the root active on a sheet of a moved part: OK on an
+/// unchanged form keeps the saved points, which the command takes where the sheet is shown.
+#[test]
+fn edit_surface_change_made_from_the_root_on_a_moved_part_keeps_its_points() {
+    let cases = [
+        ("surface.extend", json!({"body": "Sheet", "edges": [[120, 5, 0]], "distance": 5})),
+        ("surface.untrim", json!({"face": {"body": "Sheet", "point": [102, 2, 0]}, "holes": [[112, 5, 0]], "in_place": true})),
+        ("surface.match", json!({"body": "Next", "faces": [[140, 5, 0]], "target": "Sheet", "edges": [[120, 5, 0]], "order": "g1"})),
+    ];
+    for (command, params) in cases {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        for (name, x) in [("Sheet", 0), ("Next", 30)] {
+            h.app.run("sketch.create", json!({"plane": "XY", "name": name})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 20, 10]})).unwrap();
+            if name == "Sheet" {
+                h.app.run("sketch.circle.center", json!({"center": [10, 5], "diameter": 4})).unwrap();
+            }
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("surface.patch", json!({"sketch": name, "profiles": [0], "body_name": name})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": occ(&h.app, "Part"), "space": "world", "translate": [100, 0, 0]})).unwrap();
+        let id = h.app.run(command, params).unwrap()["feature"].as_u64().unwrap();
+        let saved = |app: &SolveApp| serde_json::to_value(&app.session.doc.feature(id).unwrap().kind).unwrap();
+        let before = saved(&h.app);
+        h.app.edit_feature(id);
+        let d = h.app.dialog.take().unwrap_or_else(|| panic!("{command}: no dialog"));
+        crate::dialogs::run_dialog(&mut h.app, &d).unwrap_or_else(|e| panic!("{command}: {e}"));
+        assert_eq!(saved(&h.app), before, "{command}");
+    }
+}
+
 /// Edit Feature of a pattern or a mirror of bodies made before its part was placed: OK on an
 /// unchanged form pinned the feature to the first placement the shown body name resolves to, so
 /// the part's other placements lost their copies.
@@ -6896,4 +6935,66 @@ mod motion_trace_preview {
         o.settle();
         assert!(matches!(&o.f.shown, Some((_, Err(_)))), "{:?}", o.f.shown);
     }
+}
+
+/// #32248: an overlap Compute found is marked intended in the window, with why. The design saves
+/// the pair, the check runs again and lists it under Intended instead of as a clash, and Unmark
+/// takes it back.
+#[test]
+fn interference_window_marks_an_overlap_intended_and_unmarks_it() {
+    let mut h = crate::scenario::Harness::new();
+    for name in ["One", "Two"] {
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new","body_name":name})).unwrap();
+    }
+    let shown = |app: &SolveApp| match app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Assembly(Asm::Interference { result: Some(r), check: None, .. })) => r.clone(),
+        _ => Value::Null,
+    };
+    h.app.start("inspect.interference");
+    h.settle();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    assert_eq!(shown(&h.app)["overlaps"].as_array().map(Vec::len), Some(1), "{}", shown(&h.app));
+    h.step(&json!({"click": {"handle": "dialog:Why it is meant"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"text": "pressed together"})).unwrap();
+    h.settle();
+    h.step(&json!({"widget": "Mark intended"})).unwrap();
+    h.settle();
+    let saved = &h.app.session.doc.assembly.intended_contacts;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].reason, "pressed together");
+    let r = shown(&h.app);
+    assert_eq!((r["overlaps"].as_array().map(Vec::len), r["intended"][0]["reason"].as_str()), (Some(0), Some("pressed together")), "{r}");
+
+    h.step(&json!({"widget": "Unmark"})).unwrap();
+    h.settle();
+    assert!(h.app.session.doc.assembly.intended_contacts.is_empty());
+    assert_eq!(shown(&h.app)["overlaps"].as_array().map(Vec::len), Some(1), "a clash again: {}", shown(&h.app));
+}
+
+/// #32248 review: Unmark removes a saved contact by its sides as saved, also an occurrence side
+/// the check expanded into body pairs; a pair declared for the session only has no Unmark.
+#[test]
+fn interference_window_unmarks_a_saved_occurrence_pair_and_not_a_session_one() {
+    let mut h = crate::scenario::Harness::new();
+    for (name, corner) in [("Board", [0, 0, 0]), ("Wire", [5, 0, 0])] {
+        h.app.run("component.create", json!({"name": name, "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"corner": corner, "length": 10, "width": 10, "height": 10, "body_name": format!("{name}Body")})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+    }
+    h.app.run("assembly.intended_contact.add", json!({"a": "Wire:1", "b": "BoardBody", "reason": "soldered"})).unwrap();
+    h.app.start("inspect.interference");
+    h.settle();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    h.step(&json!({"widget": "Unmark"})).unwrap();
+    h.settle();
+    assert!(h.app.session.doc.assembly.intended_contacts.is_empty(), "the occurrence-side contact is removed");
+
+    h.app.run("inspect.interference", json!({"exclude_pairs": [["WireBody", "BoardBody", "for now"]]})).unwrap();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    assert!(h.widget("Unmark").is_none(), "nothing saved to unmark");
+    assert!(h.widget("Mark intended").is_none(), "it is intended already");
 }
