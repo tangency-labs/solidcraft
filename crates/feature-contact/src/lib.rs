@@ -11,6 +11,9 @@
 //! thicknesses overlap and their outlines share area. So what a contact sweep asks (do they overlap,
 //! how far apart are they) is answered in one plane, without a mesh or an intersection of solids.
 //!
+//! A wall swept along the direction from a spline is held between two such outlines, one that holds
+//! the part and one that lies in it ([`curves`]): what both say holds for the part.
+//!
 //! [`outlines`] reads a body, once; [`FlatPair`] answers for two bodies where they stand. Whatever
 //! is not flat, or not decided here, is the caller's to decide on the solids.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
@@ -19,6 +22,7 @@
 use cad_geom::axis_geom::{cone_radius_within, direction_in_plane, is_square_to, points_to_axis, span_along_axis, winding_turn};
 use cad_geom::det::DetMath;
 
+mod curves;
 mod pair;
 mod segments;
 
@@ -53,6 +57,10 @@ const MAX_REACH: f64 = 1e6;
 const NARROW_LEVELS: f64 = 1e-9;
 /// Most narrowings of one outline kept.
 const MAX_NARROWED: usize = 64;
+/// How far apart the two outlines that hold a curved wall and lie in it may be, as a share of the
+/// part's size (the diagonal of its box): a thousandth of the meshes' chord tolerance, so that parts
+/// come to rest that much nearer their touch than on the solids.
+const BAND: f64 = 1e-6;
 
 /// A flat part's outline in the body's own frame: its layers along the normal of `plane`, which is
 /// through the origin, from the bottom up. A straight prism is one layer.
@@ -115,6 +123,9 @@ struct Layer {
     /// The holes that pass across it, where each is known exactly ([`Across`]); `None` where one is
     /// not, or none passes.
     across: Option<Vec<Across>>,
+    /// Whether its section has walls of curves, held between two outlines ([`curves`]): `regions`
+    /// then holds the part and `least` lies in it, the curves between them.
+    curved: bool,
 }
 
 /// A round hole across a layer, its cut known: about the axis at `level`, through `centre` along
@@ -150,7 +161,7 @@ impl Across {
 impl Layer {
     fn new(lo: f64, hi: f64, regions: Vec<Region2>) -> Self {
         let segs = regions.iter().flat_map(Region2::loops).flat_map(|l| &l.segs).map(|s| (*s, s.bounds())).collect();
-        Self { lo, hi, regions, segs, least: None, across: None }
+        Self { lo, hi, regions, segs, least: None, across: None, curved: false }
     }
 
     /// The layer as a part the same all through from `lo` to `hi` meets it: what any of its sections
@@ -183,6 +194,29 @@ impl Layer {
         self.least.as_deref().unwrap_or(self)
     }
 
+    /// The layer whose section `regions` has walls swept from `walls`: as the outline that holds it,
+    /// with the one that lies in it as the least there is ([`curves::bounded`]). As it is where none of
+    /// those walls crosses the section.
+    fn curved(lo: f64, hi: f64, regions: Vec<Region2>, walls: &[cad_geom::arc_bands::WallCurve], band: f64) -> Option<Layer> {
+        let free = regions.iter().flat_map(Region2::loops).flat_map(|l| &l.segs).any(|s| !matches!(s, Seg2::Line { .. } | Seg2::Arc { .. }));
+        if !free {
+            return Some(Layer::new(lo, hi, regions));
+        }
+        let (outer, inner) = curves::bounded(&regions, walls, band)?;
+        Some(Layer { least: Some(Box::new(Layer::new(lo, hi, inner))), curved: true, ..Layer::new(lo, hi, outer) })
+    }
+
+    /// Whether holes pass across it: what it has of the part then depends on the levels.
+    fn holed(&self) -> bool {
+        self.least.is_some() && !self.curved
+    }
+
+    /// The least there is of the layer where holes pass across ([`Layer::least`]); the layer itself
+    /// where none does, curved walls or not.
+    fn without_holes(&self) -> &Layer {
+        if self.curved { self } else { self.least() }
+    }
+
     /// Whether the layer is of lines and arcs alone, near enough to the origin to be compared.
     fn is_usable(&self) -> bool {
         let near = |x: f64| x.abs() <= MAX_REACH;
@@ -200,18 +234,17 @@ impl Layer {
     }
 }
 
-/// Every way `body` is a stack of prisms with outlines of lines and arcs, those of fewest layers
-/// first. None for a body that is not a flat part.
+/// Every way `body` is a stack of prisms with outlines of lines and arcs (or held between two such, for
+/// walls swept from splines), those of fewest layers first. None for a body that is not a flat part.
 pub fn outlines(body: &Body) -> Vec<Outline> {
     let faces = body.face_count();
     if body.is_mesh() || faces > MAX_FACES || body.is_surface() {
         return Vec::new();
     }
-    let Some(surfaces) = (0..faces).map(|f| face_surface(body, f)).collect::<Option<Vec<_>>>() else {
-        return Vec::new();
-    };
+    // A face with no analytic surface can only be a wall swept from a spline ([`curves::wall_curve`]).
+    let surfaces: Vec<Option<FaceSurface>> = (0..faces).map(|f| face_surface(body, f)).collect();
     let mut axes: Vec<Vec3> = Vec::new();
-    for surface in &surfaces {
+    for surface in surfaces.iter().flatten() {
         if let FaceSurface::Plane { normal, .. } = surface
             && axes.len() < MAX_AXES
             && !axes.iter().any(|a| parallel(*a, normal.vec()))
@@ -243,7 +276,7 @@ enum Mark {
 }
 
 /// The traces of every wall of `body`, whose faces lie on `surfaces`, along the normal of `plane`.
-fn traces(body: &Body, surfaces: &[FaceSurface], plane: &Plane) -> Option<Vec<Trace>> {
+fn traces(body: &Body, surfaces: &[Option<FaceSurface>], plane: &Plane) -> Option<Vec<Trace>> {
     let topology = body.topology();
     let ends = |e: usize| -> Option<[Vec3; 2]> {
         let [a, b] = topology.edge_vertices(e)?;
@@ -258,7 +291,7 @@ fn traces(body: &Body, surfaces: &[FaceSurface], plane: &Plane) -> Option<Vec<Tr
         }
     }
     for (f, surface) in surfaces.iter().enumerate() {
-        let FaceSurface::Cylinder { origin, radius, axis } = surface else { continue };
+        let Some(FaceSurface::Cylinder { origin, radius, axis }) = surface else { continue };
         // (A hole across shows in no section that is taken.)
         if !parallel(axis.vec(), plane.normal()) {
             continue;
@@ -302,21 +335,27 @@ fn is_whole(layer: &Layer, level: f64, traces: &[Trace]) -> bool {
     })
 }
 
-/// The outline along `n`, when every face is a cap, a wall along `n` or the wall of a hole across it.
-/// Only a cap begins or ends a wall, so a section between two levels with caps that no hole passes is
-/// the section all the way, as if the holes were not there.
-fn outline_along(body: &Body, surfaces: &[FaceSurface], n: Vec3) -> Option<Outline> {
+/// The outline along `n`, when every face is a cap, a wall along `n` (flat, round or swept from a
+/// spline) or the wall of a hole across it. Only a cap begins or ends a wall, so a section between two
+/// levels with caps that no hole passes is the section all the way, as if the holes were not there.
+fn outline_along(body: &Body, surfaces: &[Option<FaceSurface>], n: Vec3) -> Option<Outline> {
     let plane = Plane::from_normal(Vec3::ZERO, n)?;
-    let (mut levels, mut across) = (Vec::new(), Vec::new());
+    let (mut levels, mut across, mut walls) = (Vec::new(), Vec::new(), Vec::new());
     for (f, surface) in surfaces.iter().enumerate() {
         match surface {
-            FaceSurface::Plane { normal, point } if parallel(normal.vec(), n) => levels.push(plane.height(*point)),
-            FaceSurface::Plane { normal, .. } if is_square_to(normal.vec(), n, PARALLEL) => {}
-            FaceSurface::Cylinder { axis, .. } if parallel(axis.vec(), n) => {}
-            FaceSurface::Cylinder { axis, .. } | FaceSurface::Cone { axis, .. } if is_square_to(axis.vec(), n, PARALLEL) => across.push(f),
+            Some(FaceSurface::Plane { normal, point }) if parallel(normal.vec(), n) => levels.push(plane.height(*point)),
+            Some(FaceSurface::Plane { normal, .. }) if is_square_to(normal.vec(), n, PARALLEL) => {}
+            Some(FaceSurface::Cylinder { axis, .. }) if parallel(axis.vec(), n) => {}
+            Some(FaceSurface::Cylinder { axis, .. } | FaceSurface::Cone { axis, .. }) if is_square_to(axis.vec(), n, PARALLEL) => across.push(f),
+            None => walls.push(curves::wall_curve(body, f, &plane)?),
             _ => return None,
         }
     }
+    // (Holes across a part with curved walls are not read.)
+    if !walls.is_empty() && !across.is_empty() {
+        return None;
+    }
+    let band = BAND * body.size().max(1.0);
     // Caps a rounding error apart are at one level. Past a metre that error may be more than a section
     // is read to, and caps further apart than that, but too near to tell apart, leave the body unread:
     // a boss lost between them could be deeper than a touch.
@@ -339,7 +378,7 @@ fn outline_along(body: &Body, surfaces: &[FaceSurface], n: Vec3) -> Option<Outli
         }
         let level = clear_level(lo, hi, &passing)?;
         let regions = plane_section_regions(body, &plane.offset(level), READ).ok()?;
-        let layer = Layer::new(lo, hi, regions);
+        let layer = if walls.is_empty() { Layer::new(lo, hi, regions) } else { Layer::curved(lo, hi, regions, &walls, band)? };
         if !layer.is_usable() || !is_whole(&layer, level, &traces) {
             return None;
         }
@@ -372,20 +411,20 @@ struct Band {
 /// The bands of the holes whose walls are faces `across`, square to the normal of `plane`. `None`
 /// unless each is the whole wall of a hole ([`whole_hole`]): then what the hole takes away is inside
 /// it, within its band.
-fn hole_bands(body: &Body, surfaces: &[FaceSurface], across: &[usize], plane: &Plane) -> Option<Vec<Band>> {
+fn hole_bands(body: &Body, surfaces: &[Option<FaceSurface>], across: &[usize], plane: &Plane) -> Option<Vec<Band>> {
     let bounds = body.exact_bounds().ok()?;
     let corners: Vec<Vec3> = (0..8)
         .map(|k| Vec3::new([bounds.min.x, bounds.max.x][k & 1], [bounds.min.y, bounds.max.y][(k >> 1) & 1], [bounds.min.z, bounds.max.z][k >> 2]))
         .collect();
     let mut out = Vec::new();
     for f in across {
-        let (on_axis, axis) = match surfaces.get(*f)? {
+        let (on_axis, axis) = match surfaces.get(*f)?.as_ref()? {
             FaceSurface::Cylinder { origin, axis, .. } => (*origin, axis.vec()),
             FaceSurface::Cone { apex, axis, .. } => (*apex, axis.vec()),
             _ => return None,
         };
         let (wall, along) = whole_hole(body, *f, on_axis, axis, plane.normal())?;
-        let reach = match surfaces.get(*f)? {
+        let reach = match surfaces.get(*f)?.as_ref()? {
             FaceSurface::Cone { half_angle, .. } => {
                 // As wide as the cone is where the part ends, on the side of the apex the wall is on.
                 cone_radius_within(on_axis, axis, *half_angle, wall, bounds.min, bounds.max)
@@ -402,7 +441,7 @@ fn hole_bands(body: &Body, surfaces: &[FaceSurface], across: &[usize], plane: &P
         let wide = run.perp() * reach;
         let strip = Loop2::polygon(&[centre - long - wide, centre + long - wide, centre + long + wide, centre - long + wide]);
         // A round hole whose rims are square to its axis: its cut is known.
-        let exact = match (surfaces.get(*f)?, along) {
+        let exact = match (surfaces.get(*f)?.as_ref()?, along) {
             (FaceSurface::Cylinder { radius, .. }, Some((from, to))) => Some(Across { level, centre, run, radius: *radius, from, to }),
             _ => None,
         };

@@ -1243,3 +1243,57 @@ fn bench_still_pairs() {
         println!("| {name}: time (indicative) | {old_time:?} | {new_time:?} | {:.1}x |", old_time.as_secs_f64() / new_time.as_secs_f64().max(1e-9));
     }
 }
+
+/// A wall whose face is at x = 15, and a prism 5 thick on a slider along x: its back at x = 0, and its
+/// nose a spline through (5, -5), (10, 0) and (5, 5), so by symmetry furthest out at (10, 0) and 5 from
+/// the wall. Where `at` is given, the prism is first driven there, before the contact set is made.
+fn spline_nose(s: &mut Session, at: Option<f64>) {
+    part(s, "Wall", &[("solid.box", json!({"length": 10, "width": 20, "height": 5, "corner": [15, -10, 0]}))]);
+    let sketch = [
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.line", json!({"points": [[5, 5], [0, 5], [0, -5], [5, -5]]})),
+        ("sketch.spline.fit_point", json!({"points": [[5, -5], [10, 0], [5, 5]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"distance": 5})),
+    ];
+    part(s, "Nose", &sketch);
+    let joint = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Nose", "at": joint, "name": "Joint"}));
+    if let Some(at) = at {
+        run(s, "joint.drive", json!({"joint": "Joint", "value": at}));
+    }
+    run(s, "contact.create", json!({"occurrences": ["Wall", "Nose"]}));
+}
+
+/// The spline nose slid at the wall is decided on outlines, and comes to rest short of its touch at 5
+/// by no more than the band its curve is held in and the outlines' stand-off, never past it: from far,
+/// from 5 micrometres short and from a tenth of one. Driven back, it goes freely.
+#[test]
+fn a_spline_nose_stops_on_its_outlines_just_short_of_its_touch() {
+    let mut s = Session::default();
+    spline_nose(&mut s, None);
+    assert_eq!(flat_pairs(&s), 1);
+    for from in [0.0, 4.995, 4.9999] {
+        assert!(!drive(&mut s, json!(from)).1, "{from}");
+        for _ in 0..2 {
+            let (value, stopped) = drive(&mut s, json!(10));
+            assert!(stopped && value <= 5.0 && value > 5.0 - 1e-4, "from {from}: {value}");
+        }
+        let (value, stopped) = drive(&mut s, json!(1));
+        assert!(!stopped && (value - 1.0).abs() < 1e-9, "from {from}: {value}");
+    }
+}
+
+/// Placed nearer the wall than the band its curve is held in, where its outline that holds it already
+/// meets the wall, the spline nose goes no further in (it may stay where it is), and is free to leave.
+#[test]
+fn a_spline_nose_started_within_its_band_of_the_wall_is_free_to_leave() {
+    for short in [2e-6, 1e-5] {
+        let mut s = Session::default();
+        spline_nose(&mut s, Some(5.0 - short));
+        let (value, _) = drive(&mut s, json!(10));
+        assert!(value <= 5.0 && value >= 5.0 - short - 1e-12, "{short}: {value}");
+        let (value, stopped) = drive(&mut s, json!(1));
+        assert!(!stopped && (value - 1.0).abs() < 1e-9, "{short}: {value}");
+    }
+}
