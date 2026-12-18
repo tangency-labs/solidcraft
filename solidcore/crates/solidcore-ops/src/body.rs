@@ -431,6 +431,37 @@ impl BodyGuard<'_> {
     pub(crate) fn set_trusted_record(&mut self) {
         self.0.trusted_record = true;
     }
+
+    /// Replaces any attribute with `id` on each target entity with the supplied application
+    /// attribute, leaving geometry, topology and tolerances untouched so the body's proof,
+    /// primitive template and ray cache stay valid (solidcore#3714). Increments `edits` once
+    /// before the first attempted mutation in a non-empty batch so a stale copy taken earlier
+    /// (`Body::copy_counted`) cannot overwrite the new attributes via `Body::take_from_unchanged`.
+    pub(crate) fn replace_attributes(
+        &mut self,
+        id: u64,
+        entries: impl IntoIterator<Item = (EntityRef, solidcore::geom::attribute::Attribute)>,
+    ) -> solidcore::Result<()> {
+        let mut entries = entries.into_iter().peekable();
+        if entries.peek().is_none() {
+            return Ok(());
+        }
+        let held = &mut *self.0;
+        held.edits = held.edits.wrapping_add(1);
+        for (e, attr) in entries {
+            let old = held
+                .brep
+                .entity_attributes(e)
+                .into_iter()
+                .find(|(_, a)| a.attribute_id() == id)
+                .map(|(h, _)| h);
+            if let Some(h) = old {
+                held.brep.remove_attribute(e, h)?;
+            }
+            held.brep.add_attribute(e, attr)?;
+        }
+        Ok(())
+    }
 }
 
 /// What a [`Body`]'s B-rep is now, as a token ([`Body::stamp`]): two stamps are equal only when
