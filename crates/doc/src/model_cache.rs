@@ -670,7 +670,7 @@ impl Writer {
         // rounds are the rounds of the body it was moved from, kept as that body and the move's
         // matrix (`"matrix"`, no edges): reading moves them again (`Body::with_rounds_moved_from`).
         loop {
-            let (before, record) = if let Some((before, edges, turn)) = at.rounds() {
+            let (before, mut record) = if let Some((before, edges, turn)) = at.rounds() {
                 let turn = match turn {
                     solidcraft_kernel::FilletTurn::Mitre => "mitre",
                     solidcraft_kernel::FilletTurn::Swept => "swept",
@@ -691,7 +691,6 @@ impl Writer {
                     (self.bodies.len() - 1, true)
                 }
             };
-            let mut record = record;
             record["body"] = json!(of);
             record["before"] = json!(i);
             self.rounds.push(record);
