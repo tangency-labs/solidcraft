@@ -3153,7 +3153,7 @@ struct DrawingInserted {
 /// What `pointcloud.insert` replies, as far as `doc.open` passes it on.
 #[derive(serde::Deserialize)]
 struct CloudInserted {
-    cloud: u64,
+    cloud: solidcraft_doc::ids::ObjectId,
     points: usize,
     source_points: u64,
     #[serde(default)]
