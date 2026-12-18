@@ -66,9 +66,8 @@ pub fn prism_shell(
             ROUTES_TAKEN.with(|n| n.set(n.get().saturating_add(1)));
             Ok(Some(made))
         }
-        Ok(Err(_)) => Ok(None),
         Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => Err(e),
-        Err(_) => Ok(None),
+        Ok(Err(_)) | Err(_) => Ok(None),
     }
 }
 
