@@ -205,6 +205,40 @@ pub fn surface(s: &Surface, domain: [[f64; 2]; 2]) -> Option<(Surface, [[f64; 2]
     surface_within(s, domain, 0.0)
 }
 
+/// The NURBS form of a plane face over `domain` (its box in the plane's own parameters): the
+/// degree-1 B-spline on that box whose four control points are the plane's own points at the
+/// box's corners ([`SurfaceEval::point`]). A plane is affine in (u, v), and bilinear
+/// interpolation of an affine map is that map, so the form has the plane's own parameters: the
+/// face's box and pcurves stay as they are on it. Its points differ from the plane's only by the
+/// rounding of evaluating the four corners and blending them (a few units in the last place of
+/// the coordinates). `None` for another surface, or a box that is not finite with positive width
+/// each way. The other analytic surfaces' forms are [`surface`]'s.
+pub fn plane(s: &Surface, domain: [[f64; 2]; 2]) -> Option<Surface> {
+    if !matches!(s, Surface::Plane { .. } | Surface::PlaneThrough { .. }) {
+        return None;
+    }
+    let [[u0, u1], [v0, v1]] = domain;
+    if !(valid_interval([u0, u1]) && valid_interval([v0, v1])) {
+        return None;
+    }
+    let eval = SurfaceEval::new(s).ok()?;
+    let at = |u: f64, v: f64| {
+        let p = eval.point([u, v])?;
+        [p.x, p.y, p.z]
+            .iter()
+            .all(|c| c.is_finite())
+            .then_some([p.x, p.y, p.z])
+    };
+    Some(Surface::Spline {
+        u_knots: vec![u0, u0, u1, u1],
+        v_knots: vec![v0, v0, v1, v1],
+        points: vec![
+            vec![at(u0, v0)?, at(u0, v1)?],
+            vec![at(u1, v0)?, at(u1, v1)?],
+        ],
+    })
+}
+
 /// A cylinder, cone, sphere or torus as `cad-geom`'s round surface on its frame (the frame
 /// aside); `None` for another surface.
 fn round(s: &Surface) -> Option<forms::Round> {

@@ -5,13 +5,13 @@
 
 use solidcore_ops::continuity::ContinuityTolerances as OpsTolerances;
 use solidcore_ops::surface_cvs::{
-    CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceNet as OpsNet, FaceRebuild, GapTrend as OpsTrend,
-    KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape, RemovedKnot as OpsRemoved, edit_faces,
-    face_net_check, face_surface_net,
+    ConvertRefusal, CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceNet as OpsNet, FaceRebuild,
+    GapTrend as OpsTrend, KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape,
+    RemovedKnot as OpsRemoved, convert_faces, edit_faces, face_net_check, face_surface_net,
 };
 use solidcraft_kernel_api::nets::{
-    Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, GapLaw, GapOutlier, GapTrend, KnotCheck, KnotSkip, NearPair,
-    NetCheck, NetDirection, NetEdit, NetEditRefused, NetEdited, NetShape, RemovedKnot, RunGap,
+    Continuity, ConvertRefused, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceConverted, FaceEdit, FaceEdited, GapLaw, GapOutlier, GapTrend,
+    KnotCheck, KnotSkip, NearPair, NetCheck, NetDirection, NetEdit, NetEditRefused, NetEdited, NetShape, RemovedKnot, RunGap,
 };
 use solidcraft_kernel_api::{ControlNets, FaceNet, NetRefused};
 
@@ -250,9 +250,58 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
     Ok((result, edited(report)))
 }
 
+/// solidcore's refusal of a conversion as the interface's.
+fn convert_refused(r: ConvertRefusal) -> ConvertRefused {
+    match r {
+        ConvertRefusal::NoFaces => ConvertRefused::NoFaces,
+        ConvertRefusal::NoFace { face, faces } => ConvertRefused::NoFace { face, faces },
+        ConvertRefusal::Definition { face, kind } => ConvertRefused::Definition { face, kind },
+        ConvertRefusal::NoForm { face, kind } => ConvertRefused::NoForm { face, kind },
+        ConvertRefusal::Renumbered => ConvertRefused::Failed("the kernel numbers the body's faces, edges or vertices otherwise".into()),
+        // stopped work (cancelled, out of fuel) is passed on as stopped, not as a failure
+        ConvertRefusal::Failed(e) if crate::body::ops_stopped(&e) => ConvertRefused::Stopped(e.to_string()),
+        ConvertRefusal::Failed(e) => ConvertRefused::Failed(e.to_string()),
+    }
+}
+
+/// The faces `faces` of `body` on their exact NURBS forms (`surface_cvs::convert_faces`), the
+/// record it makes taken as the body as it is: not read back through the kernel, whose reading
+/// would give a rational extruded circle its cylinder's label again. The faces, edges and
+/// vertices are the input's, each in its place, so the history is the identity, the converted
+/// faces Modified.
+fn convert_body(body: &Body, faces: &[usize]) -> Result<(Body, Vec<FaceConverted>), ConvertRefused> {
+    if body.is_mesh() {
+        return Err(ConvertRefused::NoRecord);
+    }
+    let made = crate::guard("convert to NURBS", || Ok(crate::watch::under_stop(|| convert_faces(body.record(), faces))))
+        .map_err(|e| ConvertRefused::Failed(e.to_string()))?;
+    let (record, report) = made.map_err(convert_refused)?;
+    let failed = |e: crate::KernelError| match e {
+        crate::KernelError::Stopped(words) => ConvertRefused::Stopped(words),
+        e => ConvertRefused::Failed(e.to_string()),
+    };
+    let result = Body::from_record(record).map_err(failed)?;
+    if result.face_count() != body.face_count() || result.edge_count() != body.edge_count() {
+        return Err(ConvertRefused::Failed("the converted body's faces or edges are not the input's".into()));
+    }
+    let mut history = <crate::history::History as crate::history::BodyHistory>::identity(body);
+    for r in report.iter().filter(|r| r.was != r.now) {
+        if let Some(f) = history.faces.get_mut(r.face) {
+            f.change = crate::history::Change::Modified;
+        }
+    }
+    let result = result.with_history(history, &[body]).map_err(failed)?;
+    let report = report.into_iter().map(|r| FaceConverted { face: r.face, was: r.was, now: r.now }).collect();
+    Ok((result, report))
+}
+
 impl ControlNets for Solidcore {
     fn edit_nets(&self, body: &Body, edits: &[FaceEdit], limits: &EditLimits) -> Result<(Body, NetEdited), NetEditRefused> {
         edit_body(body, edits, limits)
+    }
+
+    fn convert_to_nurbs(&self, body: &Body, faces: &[usize]) -> Result<(Body, Vec<FaceConverted>), ConvertRefused> {
+        convert_body(body, faces)
     }
 
     fn face_net(&self, body: &Body, face: usize, max_points: usize) -> Result<FaceNet, NetRefused> {

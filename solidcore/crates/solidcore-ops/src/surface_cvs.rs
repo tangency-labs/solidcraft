@@ -49,8 +49,10 @@ use crate::sweep::coord_ok;
 use crate::{Error, Result};
 use solidcore::surface::side::BoxSide;
 
+mod convert;
 mod edit;
 mod field;
+pub use convert::{convert_faces, ConvertRefusal, FaceConverted};
 pub use edit::{
     edit_faces, EdgeEdited, EdgeKind, EditLimits, EditRefusal, EditReport, FaceEdited, FaceRebuild,
     NetShape, EDIT_MAX_SAMPLES,

@@ -3,8 +3,8 @@
 //! the surfaces of the picked faces, and the trims of the faces beside them, are made again.
 
 use super::*;
-use crate::{NetContinuity, NetCounts};
-use kernel::nets::{Continuity, EditLimits, FaceEdit, NetEdit, NetEditRefused};
+use crate::{BodyName, FacePick, NetContinuity, NetCounts};
+use kernel::nets::{Continuity, ConvertRefused, EditLimits, FaceEdit, NetEdit, NetEditRefused};
 
 /// The largest tolerance a rebuild takes, in mm: a refit that may move a face farther is not a
 /// rebuild of it.
@@ -63,6 +63,61 @@ pub(crate) fn refused(why: NetEditRefused) -> DocError {
     }
 }
 
+/// The body named `body` (its index in the state and a copy of it) and the faces at `faces` on
+/// it, each once, in the order they were picked (each pick moved onto its named face before the
+/// feature is evaluated): a pick names one face exactly, never by the display mesh's order.
+/// `label` and `verb` name the feature in its refusals.
+fn picked_faces(st: &ModelState, body: &BodyName, faces: &[FacePick], label: &str, verb: &str) -> Result<(usize, ModelBody, Vec<usize>)> {
+    let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+    let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
+    let mut picked: Vec<usize> = Vec::new();
+    for p in faces {
+        let fi = crate::appearance::one_face_at(&mb, p.0)
+            .map_err(|held| DocError::Invalid(format!("{label}: {}", crate::appearance::one_face_problem(body, p.0, &held))))?;
+        if !picked.contains(&fi) {
+            picked.push(fi);
+        }
+    }
+    if picked.is_empty() {
+        return Err(DocError::Invalid(format!("{label}: pick the faces to {verb}")));
+    }
+    Ok((i, mb, picked))
+}
+
+/// The kernel's refusal of a conversion as the design's error, as [`refused`] gives a rebuild's.
+pub(crate) fn convert_refused(why: ConvertRefused) -> DocError {
+    match why {
+        ConvertRefused::Stopped(words) => DocError::Kernel(kernel::KernelError::Stopped(format!("Convert to NURBS: {words}"))),
+        why => DocError::Invalid(format!("Convert to NURBS: {why} ({})", why.code())),
+    }
+}
+
+/// `SurfaceConvertToNurbs`: the faces of `body` at the feature's picks put on their exact NURBS
+/// forms in place. The body keeps its name, faces, edges and their names (the kernel's history
+/// is the identity). A picked face already on a B-spline surface is left as it is, and said so in
+/// the feature's warning.
+pub(super) fn convert(f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
+    let FeatureKind::SurfaceConvertToNurbs { body, faces } = &f.kind else {
+        return Err(DocError::Invalid("Convert to NURBS: not a conversion".into()));
+    };
+    let (i, mb, picked) = picked_faces(st, body, faces, "Convert to NURBS", "convert")?;
+    let (converted, report) = kernel::nets::convert_to_nurbs(&mb.body, &picked).map_err(convert_refused)?;
+    let already = report.iter().filter(|r| r.already()).count();
+    if already > 0 {
+        let note = format!("{already} of {} picked face(s) already on a B-spline surface, left as they are", report.len());
+        // after any note the picks left (a face found by its geometry), as other features join theirs
+        *warning = Some(match warning.take() {
+            Some(prior) => format!("{prior}; {note}"),
+            None => note,
+        });
+    }
+    let remade = mb.remade(mb.traced().then(converted));
+    if let Some(slot) = st.bodies.get_mut(i) {
+        *slot = remade;
+    }
+    Ok(())
+}
+
 /// `SurfaceRebuild`: the faces of `body` at the feature's picks rebuilt in place.
 pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     let FeatureKind::SurfaceRebuild { body, faces, degree, spans, tolerance, continuity } = &f.kind else {
@@ -75,22 +130,7 @@ pub(super) fn eval(vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelSt
     if let Some(why) = net_counts_problem(*degree, *spans) {
         return Err(DocError::Invalid(format!("Rebuild Surface: {why}")));
     }
-    let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
-    let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-    // The faces at the picks (each moved onto its named face before the feature is evaluated),
-    // each once, in the order they were picked: a pick names one face exactly, never by the
-    // display mesh's order.
-    let mut picked: Vec<usize> = Vec::new();
-    for p in faces {
-        let fi = crate::appearance::one_face_at(&mb, p.0)
-            .map_err(|held| DocError::Invalid(format!("Rebuild Surface: {}", crate::appearance::one_face_problem(body, p.0, &held))))?;
-        if !picked.contains(&fi) {
-            picked.push(fi);
-        }
-    }
-    if picked.is_empty() {
-        return Err(DocError::Invalid("Rebuild Surface: pick the faces to rebuild".into()));
-    }
+    let (i, mb, picked) = picked_faces(st, body, faces, "Rebuild Surface", "rebuild")?;
     let edits = rebuild_edits(&picked, *degree, *spans);
     let limits = EditLimits { tolerance: tol, continuity: kernel_continuity(*continuity) };
     let (rebuilt, report) = kernel::nets::edit_nets(&mb.body, &edits, &limits).map_err(refused)?;

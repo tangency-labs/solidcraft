@@ -299,6 +299,8 @@ surface_fair
   remap_bodies: body
 surface_rebuild
   remap_bodies: body
+surface_convert_to_nurbs
+  remap_bodies: body
 surface_morph
   remap_bodies: base, body, control
 unstitch

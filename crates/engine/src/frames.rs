@@ -239,8 +239,9 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // Midsurface finds its own pairs of faces in the solid's frame: picked pairs go there,
         // and the command is not taken whole into the active component's frame on top.
         "surface.midsurface" => &[("pairs", Picks), ("exclude", Picks), ("body", Body)],
-        // Rebuild Surface refits its faces in their body's own frame, as Offset Faces does.
-        "surface.rebuild" => &[("faces", Picks), ("body", Body)],
+        // Rebuild Surface refits its faces, and Convert to NURBS converts them, in their body's own
+        // frame, as Offset Faces does.
+        "surface.rebuild" | "surface.convert_to_nurbs" => &[("faces", Picks), ("body", Body)],
         // A trim cuts its sheet in the sheet's own frame: the points to keep go there (a mutual
         // trim's on the other sheet too: it is cut where the first one is), and so does a cutting
         // plane given by points.
