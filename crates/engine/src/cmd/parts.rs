@@ -330,8 +330,10 @@ const NARROW_WASHER: &[(&str, f64, f64, f64)] = &[
     ("M36", 37.0, 60.0, 5.0),
 ];
 
-/// ISO 4026: (size, socket s, socket depth t). The standard starts at M1.6.
-const SET_SCREW: [(&str, f64, f64); 9] = [
+/// ISO 4026: (size, socket s, socket depth t). The standard runs M1.6 to M24, with the same sockets as
+/// ISO 4027 and ISO 4028 at each size.
+const SET_SCREW: &[(&str, f64, f64)] = &[
+    ("M1.6", 0.7, 0.7),
     ("M2", 0.9, 0.8),
     ("M2.5", 1.3, 1.2),
     ("M3", 1.5, 1.2),
@@ -341,6 +343,9 @@ const SET_SCREW: [(&str, f64, f64); 9] = [
     ("M8", 4.0, 3.0),
     ("M10", 5.0, 4.0),
     ("M12", 6.0, 4.8),
+    ("M16", 8.0, 6.4),
+    ("M20", 10.0, 8.0),
+    ("M24", 12.0, 10.0),
 ];
 
 /// DIN 127 spring washers: (size, inner diameter, outer diameter, section width, section
@@ -4631,6 +4636,35 @@ mod tests {
             run(&mut s, "parts.insert", json!({"family": family, "size": size, "length": len}));
             let got = volume(&mut s);
             assert!((got - expected).abs() < 1e-2, "{family}: {got} against {expected}");
+        }
+    }
+
+    /// ISO 4026's flat point set screw comes in every size ISO 4027 and ISO 4028 do (M1.6 to M24),
+    /// with the same socket at each: it stopped at M12, so an M16 to M24 flat point screw was refused
+    /// beside cone and dog point ones.
+    #[test]
+    fn the_flat_point_set_screw_comes_in_every_size_its_siblings_do() {
+        let rows = |family: &str| -> Vec<(String, f64, f64)> {
+            super::family_sizes(family)
+                .iter()
+                .map(|r| {
+                    (
+                        r["size"].as_str().unwrap_or_default().to_string(),
+                        r["socket"].as_f64().unwrap_or(0.0),
+                        r["socket_depth"].as_f64().unwrap_or(0.0),
+                    )
+                })
+                .collect()
+        };
+        assert_eq!(rows("set_screw"), rows("set_screw_cone"));
+        assert_eq!(rows("set_screw"), rows("set_screw_dog"));
+        // The ends of the range build at the thread's own diameter, standing on the seating plane.
+        for (size, d) in [("M1.6", 1.6), ("M24", 24.0)] {
+            let mut s = Session::default();
+            run(&mut s, "parts.insert", json!({"family": "set_screw", "size": size}));
+            let name = s.doc.components.last().map(|c| c.name.clone()).unwrap_or_default();
+            let (lo, hi) = bbox(&s, &name);
+            assert!((hi.x - d / 2.0).abs() < 1e-6 && hi.z.abs() < 1e-6 && lo.z < 0.0, "{size}: {lo:?} {hi:?}");
         }
     }
 
