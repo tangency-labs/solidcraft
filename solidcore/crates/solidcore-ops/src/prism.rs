@@ -105,7 +105,7 @@ pub fn offset_planar_regions(regions: &[Region2], distance: f64) -> Result<Vec<R
     let mut segments = Vec::new();
     for segment in regions
         .iter()
-        .flat_map(solidcore_record::Region2::loops)
+        .flat_map(Region2::loops)
         .flat_map(|loop_| &loop_.segs)
     {
         if segments.len() >= kp::MAX_SEGMENTS {
