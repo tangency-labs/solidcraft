@@ -527,6 +527,7 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
             radius,
             centre: face.centre,
             arc: face.arc,
+            feet: Some(face.feet),
         });
     }
     finish(rec, out, &touched, &made, made_as)

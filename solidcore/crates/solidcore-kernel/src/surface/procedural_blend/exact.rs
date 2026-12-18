@@ -183,8 +183,77 @@ fn own_torus(net: &Surface) -> Result<Option<Implicit>> {
                 minor: (*p0 - centre).length(),
             }))
         }
+        SurfaceKind::BSpline(form) => Ok(net_torus(form)?),
         _ => Ok(None),
     }
+}
+
+/// Not upstream: the torus a single biquadratic rational patch is when one of its directions is
+/// a circle's arc (its section) and the other that section turned about an axis (as solidcore's
+/// closed-form chain rounds hold their tori, `blend::exact_round::chain`): the section's circle
+/// read from its first row's control points (the arc's middle point where its end tangents
+/// cross), the axis from the circle its first control point turns on; tried with the section
+/// along u, then along v. Only a candidate: [`lies_on`] proves the net holds it, or refuses.
+///
+/// # Errors
+///
+/// `SM_ERR` without NURB data.
+fn net_torus(form: &crate::nurbs::b_spline_surface::BSplineSurface) -> Result<Option<Implicit>> {
+    use crate::nurbs::math::NOW;
+    let (nu, nv, points) = form.control_points()?;
+    if nu != 3 || nv != 3 || points.len() != 9 {
+        return Ok(None);
+    }
+    let at = |i: usize, j: usize| -> Option<Vec3> {
+        let c = points.get(i * nv + j)?;
+        let w = if c.w == NOW { 1.0 } else { c.w };
+        (w > 0.0).then(|| Vec3::new(c.x / w, c.y / w, c.z / w))
+    };
+    // the centre of the arc whose control points are p0, p1 (where its end tangents cross), p2
+    let centre = |p0: Vec3, p1: Vec3, p2: Vec3| -> Option<Vec3> {
+        let mid = (p0 + p2) * 0.5;
+        let (a, h) = ((p0 - mid).length(), (mid - p1).length());
+        (h.partial_cmp(&(1e-12 * a)) == Some(core::cmp::Ordering::Greater))
+            .then(|| mid + (mid - p1) * (a * a / (h * h)))
+    };
+    let candidate = |section: [Vec3; 3], turned: [Vec3; 3]| -> Option<Implicit> {
+        let c = centre(section[0], section[1], section[2])?;
+        let q = centre(turned[0], turned[1], turned[2])?;
+        let axis = (turned[0] - q).cross(turned[2] - q);
+        let n = axis.length();
+        if n.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
+            return None;
+        }
+        let axis = axis * (1.0 / n);
+        let on_axis = q + axis * (c - q).dot(axis);
+        Some(Implicit::Torus {
+            centre: on_axis,
+            axis,
+            major: (c - on_axis).length(),
+            minor: (section[0] - c).length(),
+        })
+    };
+    let along_u = || {
+        Some((
+            [at(0, 0)?, at(1, 0)?, at(2, 0)?],
+            [at(0, 0)?, at(0, 1)?, at(0, 2)?],
+        ))
+    };
+    let along_v = || {
+        Some((
+            [at(0, 0)?, at(0, 1)?, at(0, 2)?],
+            [at(0, 0)?, at(1, 0)?, at(2, 0)?],
+        ))
+    };
+    for rows in [along_u(), along_v()].into_iter().flatten() {
+        let torus = candidate(rows.0, rows.1);
+        if let Some(torus) = torus {
+            if lies_on(form, &torus)? {
+                return Ok(Some(torus));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// Not upstream (#10876): the torus `net` is when it is a round of the circle class kept as

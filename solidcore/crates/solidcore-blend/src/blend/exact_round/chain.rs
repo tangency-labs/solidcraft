@@ -103,10 +103,10 @@ pub struct ChainFace {
     pub side_contact: (Curve, Option<Curve>),
     /// A cylinder along a line, a torus along an arc.
     pub label: Surface,
-    /// The net a cylinder is held as (u across from the cap's contact to the side's, v along
-    /// the line over [0, 1]); `None` for a torus, held as itself.
+    /// The net the face is held as: u across from the cap's contact to the side's, v along
+    /// the link over [0, 1] (a torus's net its section turned about the arc's axis).
     pub net: Option<Surface>,
-    /// The face's box in its net's (u, v), or the torus's (longitude, meridian).
+    /// The face's box in its net's (u, v).
     pub domain: [[f64; 2]; 2],
     /// The round runs along an arc (a torus).
     pub arc: bool,
@@ -114,6 +114,9 @@ pub struct ChainFace {
     pub centre: V3,
     /// The net's natural normal, du x dv, points out of the material.
     pub forward: bool,
+    /// Where the round touches the cap and the side at the link's start, in their (u, v)
+    /// (each surface's own, or its net's where it is held as one).
+    pub feet: [[f64; 2]; 2],
 }
 
 /// A chain's rounds: each vertex's section (in chain order: link k starts at section k) and
@@ -140,6 +143,12 @@ fn outward_at(
     let (_, du, dv) = eval.derivs(uv[0], uv[1])?;
     let n = unit(cross([du.x, du.y, du.z], [dv.x, dv.y, dv.z]))?;
     Some(if outward { n } else { scale(n, -1.0) })
+}
+
+/// The (u, v) of `p`, a point on `surface` (held as `net` where given).
+fn uv_on(surface: &Surface, net: Option<&Surface>, p: V3, accept: f64) -> Option<[f64; 2]> {
+    let eval = SurfaceEval::new(net.unwrap_or(surface)).ok()?;
+    eval.project(Vec3::new(p[0], p[1], p[2]), None, accept)
 }
 
 /// A plane's unit natural normal and a point of it.
@@ -527,6 +536,10 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
         let (net0, net1) = (nets.get(k)?, nets.get(k1)?);
         let n_in = inward(k, false)?;
         let centre = add(add(l.from, scale(n_in, r)), scale(down, r));
+        let feet = [
+            uv_on(chain.cap, None, s0.a, 100.0 * tol)?,
+            uv_on(l.side, l.side_net, s0.b, 100.0 * tol)?,
+        ];
         // u runs from the cap down the side, v along the chain
         let forward = dot(cross(scale(n_in, -1.0), tangent(k, false)?), nc) > 0.0;
         let face = match *turns.get(k)? {
@@ -583,25 +596,29 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
                     arc: false,
                     centre,
                     forward,
+                    feet,
                 }
             }
             Run::About(c, angle) => {
-                // the torus about the arc's axis through its centre, the ball's centres its core
-                // circle: longitude from the arc's end where it turns anticlockwise about the
-                // cap's outward normal, meridian from the side's contact (0, or pi beside an
-                // arc whose round turns away from its axis) to the cap's (pi / 2)
-                let x = unit(sub(if angle > 0.0 { l.from } else { l.to }, c))?;
                 let major = norm(sub(s0.a, c));
                 // a ring torus: its tube clear of its axis
                 if !exceeds(major, r + 10.0 * tol) {
                     return None;
                 }
-                let towards = dot(sub(c, l.from), n_in) > 0.0;
-                let meridian = if towards {
-                    [0.0, std::f64::consts::FRAC_PI_2]
-                } else {
-                    [std::f64::consts::FRAC_PI_2, std::f64::consts::PI]
-                };
+                let wmid = det::cos(angle.abs() / 2.0);
+                // the start's section turned half way about the axis, pushed out to where the
+                // tangents at both ends cross
+                let mut mid = *net0;
+                for (oh, h) in mid.iter_mut().zip(net0) {
+                    let d = sub(net_point(h), c);
+                    let ax = scale(nc, dot(d, nc));
+                    let rad = sub(d, ax);
+                    let (sin, cos) = det::sin_cos(angle / 2.0);
+                    let turned = add(scale(rad, cos), scale(cross(nc, rad), sin));
+                    let p = add(add(c, ax), scale(turned, 1.0 / wmid));
+                    *oh = [p[0] * h[3], p[1] * h[3], p[2] * h[3], h[3]];
+                }
+                let x = unit(sub(l.from, c))?;
                 ChainFace {
                     cap_contact: {
                         let (curve, form) = circle_arc(c, nc, s0.a, angle)?;
@@ -621,13 +638,12 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
                         minor_radius: r,
                         tube_start: 0.0,
                     },
-                    net: None,
-                    domain: [[0.0, angle.abs()], meridian],
+                    net: Some(tensor(&[*net0, mid, *net1], &[1.0, wmid, 1.0])?),
+                    domain: [[0.0, 1.0], [0.0, 1.0]],
                     arc: true,
                     centre,
-                    // the natural normal points out of the tube, away from the ball's centre:
-                    // into the material that stays
-                    forward: false,
+                    forward,
+                    feet,
                 }
             }
         };
