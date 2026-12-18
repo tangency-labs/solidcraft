@@ -2069,9 +2069,11 @@ impl Line {
             ));
         }
 
-        // Both join endpoints must lie within `tol` of the chord between the outer endpoints,
-        // and the chord itself must be non-degenerate so the joined line has a well-defined
-        // unit direction. Validate everything before mutating `self`.
+        // `this_common` must lie within `tol` of the chord between the outer endpoints, and the
+        // chord itself must be non-degenerate so the joined line has a well-defined unit
+        // direction. `other_common` is not checked: it lies within `join_gap <= tol` of
+        // `this_common`, and both common points go away in the join. Validate everything
+        // before mutating `self`.
         let whole_line_vec = other_end - this_end;
         let Some((whole_len, whole_unit)) = rescaled_length_and_unit(whole_line_vec) else {
             return Err(SolidError::curve(
@@ -2099,17 +2101,6 @@ impl Line {
                 CurveFailure::JoinMismatch {
                     check: JoinCheck::Collinear,
                     off: dist_this,
-                    tolerance: tol,
-                },
-            ));
-        }
-        let dist_other = dist_to_chord(other_common);
-        if !dist_other.is_finite() || dist_other > tol {
-            return Err(SolidError::curve(
-                OP_JOIN,
-                CurveFailure::JoinMismatch {
-                    check: JoinCheck::Collinear,
-                    off: dist_other,
                     tolerance: tol,
                 },
             ));
@@ -3304,21 +3295,26 @@ mod tests {
                 < 1e-12
         );
 
-        // Both join endpoints must stay within `tol` of the joined chord: here `this_common`
-        // is ~4.5e-6 off the chord, but `other_common` is ~1.35e-5 > 1e-5 off it.
+        // Only `this_common` must stay within `tol` of the joined chord: here it is ~4.5e-6
+        // off it while `other_common` is ~1.35e-5 off, within `tol + join_gap` (gap 9e-6).
+        // Main joined this, and the joined line still runs exactly through both outer ends.
         let mut base = Line::from_points(p(0.0, 0.0), p(5.0, 0.0), 3);
         let offset_other = Curve::from(Line::from_points(p(5.0, -9e-6), p(10.0, 9e-6), 3));
-        let err = base.join_with(1, &offset_other, 0, Some(tol)).unwrap_err();
+        base.join_with(1, &offset_other, 0, Some(tol)).unwrap();
+        let base_ends = base.ends().unwrap();
         assert!(
-            matches!(
-                err.curve_failure(),
-                Some(CurveFailure::JoinMismatch {
-                    check: JoinCheck::Collinear,
-                    ..
-                })
-            ),
-            "expected collinearity refusal, got {err:?}"
+            base_ends.start.distance(p(0.0, 0.0)) < 1e-12,
+            "offset start {:?}",
+            base_ends.start
         );
+        assert!(
+            base_ends.end.distance(p(10.0, 9e-6)) < 1e-12,
+            "offset end {:?}",
+            base_ends.end
+        );
+        let base_ivl = base.natural_interval();
+        assert!(base.evaluate_point(base_ivl.min()).distance(p(0.0, 0.0)) < 1e-12);
+        assert!(base.evaluate_point(base_ivl.max()).distance(p(10.0, 9e-6)) < 1e-12);
 
         // A folded-back join whose outer endpoints coincide within `EFF_ZERO` must be
         // refused without mutating `self`.
