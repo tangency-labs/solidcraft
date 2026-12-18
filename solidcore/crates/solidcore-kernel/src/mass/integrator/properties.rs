@@ -4009,7 +4009,6 @@ fn estimate_moved(
         fixes: k.fixes,
         memoize_curve_caches: k.memoize_curve_caches,
         certify_geometry: k.certify_geometry,
-        split_ends_at_notches: k.split_ends_at_notches,
         cancel: k.cancel.clone(),
         ..Kernel::default()
     };

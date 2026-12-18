@@ -324,6 +324,12 @@ pub struct FilletCorner {
     /// is looked for across the cliff's tangent seam as well. Set only on the second pass's corner
     /// at V, where the concave chain meets the cliff.
     pub roll_over: bool,
+    /// Not upstream (tangency-labs/solidcraft#34108): an Nx1 End at this corner whose two side
+    /// edges lie on two faces meeting at the vertex along a straight notch edge is built split
+    /// along the notch's line, each part of its cap on its own face
+    /// ([`crate::blend::fillet_corner::topology::nx1_end`]'s `notch_split`). Set from the
+    /// session's [`FilletSession::set_split_ends_at_notches`](crate::blend::fillet_executive::session::FilletSession::set_split_ends_at_notches).
+    pub(crate) split_at_notch: bool,
     /// Not the fork's (tangency-labs/solidcraft#21940): a Join whose side seam on this face ends
     /// inside the band the round takes off (`join::seams_short_of_rails`): the rails never cross
     /// the seam, so the section's foot on this face keeps its name in the face's natural domain,
@@ -721,6 +727,7 @@ impl FilletCorner {
             turned_back_arcs: [None, None],
             continued_foot: None,
             roll_over: false,
+            split_at_notch: false,
             seam_short_of_rails: None,
             seam_cap: None,
             end_face: None,

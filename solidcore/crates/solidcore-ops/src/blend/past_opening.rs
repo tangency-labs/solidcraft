@@ -20,7 +20,7 @@ use solidcore::{EntityRef, Vec3};
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
 
 use super::{
-    blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn,
+    blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn, SplitEnds,
     TURN_OVER_ANGLE,
 };
 use crate::measure::PointClass;
@@ -175,6 +175,7 @@ pub(super) fn round_past_opening(
     edges: &[usize],
     each: &[f64],
     options: BlendOptions,
+    split: SplitEnds,
 ) -> Result<Option<Vec<usize>>> {
     let Some(&radius) = each.first() else {
         return Ok(None);
@@ -353,6 +354,7 @@ pub(super) fn round_past_opening(
         Corners::Filled,
         inner,
         InTurn::Yes,
+        split,
     ) {
         Ok(made) => made.made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),

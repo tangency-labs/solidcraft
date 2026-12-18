@@ -2243,13 +2243,6 @@ pub struct Kernel {
     /// when it is read back (docs/definitions-and-certificates.md §4.7). A caller sets it per
     /// call; the kernel never changes it.
     pub certify_geometry: bool,
-    /// Not upstream (tangency-labs/solidcraft#34108): an Nx1 End whose two side edges lie on
-    /// two faces meeting at the vertex along a straight notch edge is built split along the
-    /// notch's line, each part of its cap on its own face
-    /// (`blend::fillet_corner::topology::nx1_end::notch_split`). Off by default, where the End
-    /// keeps its cap on one face; a caller turns it on to build again a round that construction
-    /// left without a valid result. The kernel never changes it.
-    pub split_ends_at_notches: bool,
     /// Opt-in fixes of upstream defects (all off: upstream behaviour).
     pub fixes: UpstreamFixes,
     /// Optional cooperative cancellation token polled at outer solver, trace, cache,
@@ -2511,7 +2504,6 @@ impl Kernel {
             upstream_ub_passed: Vec::new(),
             memoize_curve_caches: k.memoize_curve_caches,
             certify_geometry: k.certify_geometry,
-            split_ends_at_notches: k.split_ends_at_notches,
             fixes: k.fixes,
             cancel: k.cancel.clone(),
             notify_records: crate::topology::topology::NotifyRecords::new(),
@@ -2647,7 +2639,6 @@ impl Kernel {
             upstream_ub_passed: Vec::new(),
             memoize_curve_caches: true,
             certify_geometry: true,
-            split_ends_at_notches: false,
             fixes: UpstreamFixes::default(),
             cancel: None,
             notify_records: crate::topology::topology::NotifyRecords::new(),

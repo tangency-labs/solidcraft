@@ -1329,6 +1329,10 @@ struct ConcaveTrim {
     met_a_turn: std::cell::Cell<bool>,
     /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
     keep_edges: bool,
+    /// Its sessions build an End across a notch split along the notch's line
+    /// ([`FilletSession::set_split_ends_at_notches`], #34108): only a round's second try
+    /// ([`SplitEnds`]).
+    split_ends_at_notches: bool,
 }
 
 impl ConcaveTrim {
@@ -1345,12 +1349,19 @@ impl ConcaveTrim {
             auto_turn_asked: std::cell::Cell::new(false),
             met_a_turn: std::cell::Cell::new(false),
             keep_edges: true,
+            split_ends_at_notches: false,
         }
     }
 
     /// This trim, its rounds keeping edges as `overflow` says.
     fn overflowing(mut self, overflow: EdgeOverflow) -> Self {
         self.keep_edges = overflow == EdgeOverflow::KeepEdges;
+        self
+    }
+
+    /// This trim, its sessions splitting an End at a notch as `split` says.
+    fn splitting(mut self, split: SplitEnds) -> Self {
+        self.split_ends_at_notches = split == SplitEnds::AtNotches;
         self
     }
 }
@@ -1587,6 +1598,9 @@ fn pass_on(
         let mut s = FilletSession::new(k, b)?;
         // read as the corners are made: a lone round's rims (#30466)
         s.set_keep_edges(p.trim.keep_edges);
+        // read as the corners are made: an End split at a notch, only on a round's second try
+        // (#34108, [`SplitEnds`])
+        s.set_split_ends_at_notches(p.trim.split_ends_at_notches);
         // read as the corners are made
         s.set_turns(match p.turn {
             // (`MitreFirst` is made Mitre or Auto before a pass: see `blend_impl_in`)
@@ -3101,6 +3115,7 @@ fn blend_impl_tried(
         corners,
         options,
         InTurn::No,
+        SplitEnds::No,
     );
     let made = match made {
         // a round of one radius whose corner could not be built: refused as too large, naming
@@ -3213,6 +3228,7 @@ fn blend_impl_tried(
             corners,
             options,
             InTurn::No,
+            SplitEnds::No,
         );
         tried.end(&verified);
         match verified {
@@ -3337,6 +3353,17 @@ enum InTurn {
     Yes,
 }
 
+/// (not upstream, tangency-labs/solidcraft#34108) Whether a blend's fillet sessions build an
+/// End across a notch split along the notch's line, each part of its cap on its own face
+/// ([`FilletSession::set_split_ends_at_notches`]). [`blend_impl_in`] asks it only of a round's
+/// second try, after the first left a body whose pointer check failed; every blend inside that
+/// try (its turns, its pieces) is asked it too.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SplitEnds {
+    No,
+    AtNotches,
+}
+
 /// [`blend_impl`], `in_turn` saying whether it builds a turn of [`crossing_in_turns`].
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn blend_impl_in(
@@ -3350,6 +3377,7 @@ fn blend_impl_in(
     corners: Corners,
     options: BlendOptions,
     in_turn: InTurn,
+    split: SplitEnds,
 ) -> Result<Blended> {
     let turn = options.turn;
     let one_size = sizes.len() == 1;
@@ -3391,6 +3419,7 @@ fn blend_impl_in(
             edges,
             each: &each,
             edge_turns,
+            split,
         };
         if let Some(made) = crate::attempts::run_opt("ops.blend.turned_over_in_turns", || {
             turned_over_in_turns(body, asked, options)
@@ -3426,6 +3455,7 @@ fn blend_impl_in(
             edges,
             each: &each,
             edge_turns,
+            split,
         };
         if let Some(made) = crate::attempts::run_opt("ops.blend.touching_faces_first", || {
             touching_faces_first(body, asked, options)
@@ -3496,6 +3526,7 @@ fn blend_impl_in(
             &mut crossing,
             &auto_turn_asked,
             &met_a_turn,
+            split,
         )
     });
     // MitreFirst: the blend with every turn mitred ([`pass_on`] reads it as the mitre); where
@@ -3534,6 +3565,7 @@ fn blend_impl_in(
                     &mut crossing,
                     &auto_turn_asked,
                     &met_a_turn,
+                    split,
                 )
             }) {
                 Ok(made) => Ok(made),
@@ -3616,6 +3648,7 @@ fn blend_impl_in(
                     &mut crossing,
                     &std::cell::Cell::new(false),
                     &std::cell::Cell::new(false),
+                    split,
                 );
                 tried.end(&session);
                 match session {
@@ -3642,15 +3675,22 @@ fn blend_impl_in(
         // along the notch's line, each part of its cap on its own face. Only here, so that a
         // round the first construction builds keeps its result.
         Err(refused @ Error::NotSolidBecause(crate::SolidTest::PointersInvalid))
-            if kind == Blend::Round && !crate::session::splits_ends_at_notches() =>
+            if kind == Blend::Round && split == SplitEnds::No =>
         {
             let note = crate::session::note();
-            let again = crate::session::splitting_ends_at_notches(|| {
-                blend_impl_in(
-                    body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
-                    in_turn,
-                )
-            });
+            let again = blend_impl_in(
+                body,
+                order,
+                kind,
+                edges,
+                sizes,
+                edge_turns,
+                setbacks,
+                corners,
+                options,
+                in_turn,
+                SplitEnds::AtNotches,
+            );
             match again {
                 Ok(made) => return Ok(made),
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -3680,6 +3720,7 @@ fn blend_impl_in(
                 edges,
                 each: &each,
                 edge_turns,
+                split,
             };
             match crate::attempts::run_opt("ops.blend.pinched_wall_in_turns", || {
                 pinched_wall_in_turns(body, asked, options)
@@ -3716,7 +3757,8 @@ fn blend_impl_in(
                 ) =>
         {
             let note = crate::session::note();
-            match round_into_wall::blend_into_walls(body, order, kind, edges, &each, options) {
+            match round_into_wall::blend_into_walls(body, order, kind, edges, &each, options, split)
+            {
                 Ok(Some(made)) => {
                     return Ok(Blended {
                         dropped: vec![false; edges.len()],
@@ -3788,6 +3830,7 @@ fn blend_impl_in(
                     edges,
                     each: &each,
                     edge_turns,
+                    split,
                 };
                 match crate::attempts::run_opt("ops.blend.crossing_in_turns", || {
                     crossing_in_turns(body, asked, kind, options, &crossing)
@@ -3824,7 +3867,7 @@ fn blend_impl_in(
                 // stands, with that note
                 let note = crate::session::note();
                 match crate::attempts::run_opt("ops.blend.round_past_opening", || {
-                    past_opening::round_past_opening(body, order, edges, &each, options)
+                    past_opening::round_past_opening(body, order, edges, &each, options, split)
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
@@ -3856,6 +3899,7 @@ fn blend_impl_in(
                     edges,
                     each: &each,
                     edge_turns,
+                    split,
                 };
                 match crate::attempts::run_opt("ops.blend.full_round_in_turns", || {
                     full_round_in_turns(body, asked, options)
@@ -3879,6 +3923,8 @@ struct Asked<'a> {
     edges: &'a [usize],
     each: &'a [f64],
     edge_turns: &'a [EdgeTurn],
+    /// The ends split at notches, as the blend asked ([`SplitEnds`]).
+    split: SplitEnds,
 }
 
 /// The attribute id of the faces a turn of [`crossing_in_turns`] made, below [`PICKED_ID`] and
@@ -3926,6 +3972,7 @@ fn crossing_in_turns(
         edges,
         each,
         edge_turns,
+        split,
     } = asked;
     let Some(places) = native_places(body, order, edges)? else {
         return Ok(None);
@@ -3998,6 +4045,7 @@ fn crossing_in_turns(
                 each,
                 edge_turns,
                 options,
+                split,
             },
             caps: None,
             whole: kind == Blend::Chamfer,
@@ -4056,6 +4104,7 @@ fn touching_faces_first(
         edges,
         each,
         edge_turns,
+        split,
     } = asked;
     let stop = |e: &Error| matches!(e, Error::Cancelled | Error::OutOfFuel { .. });
     let Some(places) = native_places(body, order, edges)? else {
@@ -4253,6 +4302,7 @@ fn touching_faces_first(
         Corners::Filled,
         options,
         InTurn::Yes,
+        split,
     )?;
     // the marks off; the faces the rounds made and the cylinders', by index
     let made = with_body("blend_touching_faces", &out, |_, b| {
@@ -4325,6 +4375,7 @@ fn pinched_wall_in_turns(
         edges,
         each,
         edge_turns,
+        split,
     } = asked;
     let Some(places) = native_places(body, order, edges)? else {
         return Ok(None);
@@ -4354,6 +4405,7 @@ fn pinched_wall_in_turns(
                 each,
                 edge_turns,
                 options,
+                split,
             },
             caps: None,
             whole: false,
@@ -4402,6 +4454,7 @@ fn pinched_wall_in_turns(
             Corners::Filled,
             options,
             InTurn::Yes,
+            split,
         ) {
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Err(e @ Error::TooLarge { size, .. }) => {
@@ -4496,6 +4549,7 @@ fn turned_over_in_turns(
         edges,
         each,
         edge_turns,
+        split,
     } = asked;
     let Some(second) = turned_over_second(body, order, edges)? else {
         return Ok(None);
@@ -4514,6 +4568,7 @@ fn turned_over_in_turns(
             each,
             edge_turns,
             options,
+            split,
         },
         caps: None,
         whole: false,
@@ -4667,6 +4722,7 @@ enum TurnBuild<'a> {
         each: &'a [f64],
         edge_turns: &'a [EdgeTurn],
         options: BlendOptions,
+        split: SplitEnds,
     },
     /// [`chamfer_sides`]' chamfer: `distance` along each asked edge's first face (by its place
     /// in the body's native face list in `along`), `second` on the other, under `contract`.
@@ -4867,6 +4923,7 @@ fn in_turns(
                 each: _,
                 edge_turns: _,
                 options,
+                split,
             } => blend_impl_in(
                 &out,
                 None,
@@ -4878,6 +4935,7 @@ fn in_turns(
                 Corners::Filled,
                 options,
                 InTurn::Yes,
+                split,
             )
             .map(|made| made.made),
         };
@@ -4983,6 +5041,7 @@ fn full_round_in_turns(
         edges,
         each,
         edge_turns,
+        split,
     } = asked;
     let Some(&radius) = each.first() else {
         return Ok(None);
@@ -5023,6 +5082,7 @@ fn full_round_in_turns(
             each,
             edge_turns,
             options,
+            split,
         },
         caps: Some(radius),
         whole: false,
@@ -5056,6 +5116,7 @@ fn blend_session(
     crossing: &mut Vec<[usize; 2]>,
     auto_turn_asked: &std::cell::Cell<bool>,
     met_a_turn: &std::cell::Cell<bool>,
+    split: SplitEnds,
 ) -> Result<Blended> {
     let run = |crossing: &mut Vec<[usize; 2]>, trim: &ConcaveTrim| {
         let ran = with_body("blend", body, |k, b| {
@@ -5083,7 +5144,7 @@ fn blend_session(
     if overflow == EdgeOverflow::KeepEdges {
         EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
     }
-    let trim = ConcaveTrim::on().overflowing(overflow);
+    let trim = ConcaveTrim::on().overflowing(overflow).splitting(split);
     let tried = crate::attempts::begin("ops.session.run");
     let first = run(crossing, &trim);
     tried.end(&first);
@@ -5095,7 +5156,12 @@ fn blend_session(
         Err(e) if trim.taken.get() && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) => {
             crossing.clear();
             crate::attempts::run("ops.session.untrimmed_retry", || {
-                run(crossing, &ConcaveTrim::with(false).overflowing(overflow))
+                run(
+                    crossing,
+                    &ConcaveTrim::with(false)
+                        .overflowing(overflow)
+                        .splitting(split),
+                )
             })
         }
         other => other,

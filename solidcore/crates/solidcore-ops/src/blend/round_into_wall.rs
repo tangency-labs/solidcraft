@@ -17,7 +17,9 @@ use solidcore::blend::round_into_wall::{plan, WallPiece};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::{EntityRef, Vec3};
 
-use super::{blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn};
+use super::{
+    blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn, SplitEnds,
+};
 use crate::session::with_body;
 use crate::sweep::Curve;
 use crate::{Body, BooleanOp, Error, Result};
@@ -97,6 +99,7 @@ pub(super) fn blend_into_walls(
     edges: &[usize],
     each: &[f64],
     options: BlendOptions,
+    split: SplitEnds,
 ) -> Result<Option<Vec<usize>>> {
     let Some(&size) = each.first() else {
         return Ok(None);
@@ -222,6 +225,7 @@ pub(super) fn blend_into_walls(
         Corners::Filled,
         inner,
         InTurn::Yes,
+        split,
     ) {
         Ok(made) => made.made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),

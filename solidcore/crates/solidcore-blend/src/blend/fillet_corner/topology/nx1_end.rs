@@ -1757,7 +1757,7 @@ impl FilletCorner {
         // a notch edge: the rib is split where it crosses the notch's line, its cap along it
         let seam = match seam {
             Some(se) => Some(se),
-            None if k.split_ends_at_notches
+            None if self.split_at_notch
                 && mixed
                 && end_face.is_none()
                 && !self.roll_over
