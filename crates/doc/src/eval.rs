@@ -33243,6 +33243,19 @@ fn repaired_mesh(positions: &[Vec3], triangles: &[[u32; 3]]) -> Result<(Vec<Vec3
     Ok((positions, triangles))
 }
 
+/// Whether Repair mesh would close this mesh: the refusal of an open mesh names the option only
+/// when following that advice converts it (a lone flat sheet stays open after the repair).
+#[cfg(feature = "mesh-convert")]
+fn repair_closes(positions: &[Vec3], triangles: &[[u32; 3]]) -> bool {
+    repair_mesh(positions, triangles).is_ok_and(|repair| repair.report.closed())
+}
+
+/// A build without `mesh-convert` (the kernel stub build) has no mesh repair.
+#[cfg(not(feature = "mesh-convert"))]
+fn repair_closes(_: &[Vec3], _: &[[u32; 3]]) -> bool {
+    false
+}
+
 /// A build without `mesh-convert` (the kernel stub build) has no mesh repair.
 #[cfg(not(feature = "mesh-convert"))]
 fn repaired_mesh(_: &[Vec3], _: &[[u32; 3]]) -> Result<(Vec<Vec3>, Vec<[u32; 3]>)> {
@@ -35917,16 +35930,19 @@ fn eval_feature_kind(
             // the refusal alone counted the open edges, and users converted the same mesh again.
             // Only a refusal about the mesh's edges gets it (not closed, or facets that do not
             // pair): Repair mesh cannot fix another refusal, such as a tolerance out of range.
-            // A build without mesh repair (no `mesh-convert`) refuses the option, so it gets none.
+            // A build without mesh repair (no `mesh-convert`) refuses the option, so it gets none,
+            // and so does a mesh the repair would leave open (`repair_closes`, run only here, on
+            // the refusal).
             let open_hint = |error: DocError| {
-                if *repair || source.body.is_closed_mesh() || !cfg!(feature = "mesh-convert") {
+                if *repair || source.body.is_closed_mesh() {
                     return error;
                 }
                 const HINT: &str = "; turn on Repair mesh first (under Options), which fills holes and drops repeated facets, then convert again";
                 let about_edges = |why: &str| why.contains("must be closed") || why.contains("is not closed") || why.contains("is not manifold");
+                let closes = || repair_closes(positions, triangles);
                 match error {
-                    DocError::Invalid(why) if about_edges(&why) => DocError::Invalid(why + HINT),
-                    DocError::Kernel(kernel::KernelError::Invalid(why)) if about_edges(&why) => {
+                    DocError::Invalid(why) if about_edges(&why) && closes() => DocError::Invalid(why + HINT),
+                    DocError::Kernel(kernel::KernelError::Invalid(why)) if about_edges(&why) && closes() => {
                         DocError::Kernel(kernel::KernelError::Invalid(why + HINT))
                     }
                     other => other,

@@ -431,6 +431,32 @@ fn damaged_box() -> Session {
     Session::new(doc)
 }
 
+/// T-3005: a lone flat sheet (a 10 x 10 mm square of two facets) is refused as open, but Repair
+/// mesh cannot close it either, so the refusal does not send the user to that option: it is
+/// refused unchanged, and the repair on is refused too.
+#[cfg(feature = "mesh-convert")]
+#[test]
+fn an_open_sheet_the_repair_cannot_close_gets_no_repair_hint() {
+    let mut doc = Document::default();
+    let positions = vec![0., 0., 0., 10., 0., 0., 10., 10., 0., 0., 10., 0.];
+    let triangles = vec![0, 1, 2, 0, 2, 3];
+    let mesh = MeshData {
+        name: "Sheet".into(),
+        positions: positions.into(),
+        triangles: triangles.into(),
+        color: None,
+        corner_normals: Default::default(),
+        fan_diagonals: Default::default(),
+    };
+    doc.add_feature(FeatureKind::MeshImport { file: "public-safe-sheet.stl".into(), meshes: vec![mesh] }, Some("Imported mesh")).unwrap();
+    let mut s = Session::new(doc);
+    for method in ["standard", "reconstruct"] {
+        let refused = s.execute("mesh.convert", &json!({"body": "Sheet", "method": method})).unwrap_err().to_string();
+        assert!(!refused.contains("Repair mesh"), "{method}: no hint the repair cannot follow: {refused}");
+    }
+    assert!(s.execute("mesh.convert", &json!({"body": "Sheet", "repair": true})).is_err(), "the repair leaves the sheet open");
+}
+
 /// The `repair` field the Convert Mesh feature is saved with, if any.
 fn saved_repair(s: &Session) -> Option<serde_json::Value> {
     let feature = s.doc.features.iter().find(|f| matches!(&f.kind, FeatureKind::MeshConvert { .. })).unwrap();
@@ -485,6 +511,7 @@ fn repair_mesh_first_converts_a_damaged_mesh_that_is_refused_without_it() {
 /// T-3005: an open mesh refused with Repair mesh first off names that option, by either method,
 /// since it is what closes the mesh and drops repeated facets; the refusal itself is kept. With the option on
 /// the same mesh converts, so the hint points at a step that works.
+#[cfg(feature = "mesh-convert")]
 #[test]
 fn an_open_mesh_refused_without_repair_names_repair_mesh_first() {
     let mut s = damaged_box();
