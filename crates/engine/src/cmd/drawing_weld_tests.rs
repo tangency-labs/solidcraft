@@ -227,26 +227,33 @@ fn units_rounding_to_zero_reports_failed_in_check_and_set_invalidates_scene_cach
         max_y - min_y
     };
 
-    // Scene build has WeldAnnotation group with non-empty items and positive bounds.
-    let d = s.drawing("test").unwrap().clone();
-    let sheet = d.sheets[0].id;
-    let first = crate::drawing_scene::build(&s, &d, sheet).unwrap();
+    // Scene extract has WeldAnnotation group with non-empty items and positive bounds, and
+    // drawing.set invalidates the scene cache.
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let settled = |s: &mut Session| {
+        let mut answer = crate::drawing_scene::extract(s, sheet).unwrap();
+        while crate::drawing_scene::step(s) || answer.waiting_for_fonts {
+            answer = crate::drawing_scene::extract(s, sheet).unwrap();
+        }
+        crate::drawing_scene::extract(s, sheet).unwrap()
+    };
+    let first = settled(&mut s);
     let g1 = first.scene.groups.iter().find(|g| g.object == raw_id && g.kind == ObjectKind::WeldAnnotation).unwrap();
     assert!(!g1.items.is_empty());
     let span1 = stroke_span_y(&g1.items);
     assert!(span1 > 0.0);
 
-    // Changing text_height or units via drawing.set redraws the weld group.
+    // Changing text_height or units via drawing.set invalidates the cache and redraws the weld group.
     run(&mut s, "drawing.set", json!({"text_height": 7.0}));
-    let d2 = s.drawing("test").unwrap().clone();
-    let second = crate::drawing_scene::build(&s, &d2, sheet).unwrap();
+    let second = settled(&mut s);
+    assert_ne!(second.generation, first.generation);
     assert_ne!(second.scene, first.scene);
     let g2 = second.scene.groups.iter().find(|g| g.object == raw_id && g.kind == ObjectKind::WeldAnnotation).unwrap();
     assert!(stroke_span_y(&g2.items) > span1, "larger text_height should grow weld symbol bounds");
 
     run(&mut s, "drawing.set", json!({"units": "in"}));
-    let d3 = s.drawing("test").unwrap().clone();
-    let third = crate::drawing_scene::build(&s, &d3, sheet).unwrap();
+    let third = settled(&mut s);
+    assert_ne!(third.generation, second.generation);
     assert_ne!(third.scene, second.scene);
 
     // Edit weld to 0.05 mm (valid in mm at 2 decimals, but rounds to 0.00 in inches: 0.05 / 25.4 ≈ 0.002 in).
@@ -263,8 +270,32 @@ fn units_rounding_to_zero_reports_failed_in_check_and_set_invalidates_scene_cach
 }
 
 #[test]
+fn default_convention_follows_standard_and_units() {
+    let (mut s, view, top, _) = fixture();
+
+    // Default ISO / mm drawing picks ISO 2553-2019 system A (below).
+    let iso = run(&mut s, WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}));
+    assert_eq!(iso["record"]["convention"], json!({"iso2553_2019_a": {"identification": "below"}}));
+
+    // Inch units pick AWS A2.4-2020.
+    run(&mut s, "drawing.set", json!({"units": "in"}));
+    let inch = run(&mut s, WELD_ADD, json!({"view": view, "controls": edge(top), "at": [20, 25], "weld": fillet(5.0)}));
+    assert_eq!(inch["record"]["convention"], json!("aws_a2_4_2020"));
+
+    // Back to mm, but ASME standard picks AWS A2.4-2020.
+    run(&mut s, "drawing.set", json!({"units": "mm"}));
+    run(&mut s, "drawing.gdt.standard", json!({"standard": "asme"}));
+    let asme = run(&mut s, WELD_ADD, json!({"view": view, "controls": edge(top), "at": [30, 25], "weld": fillet(5.0)}));
+    assert_eq!(asme["record"]["convention"], json!("aws_a2_4_2020"));
+}
+
+#[test]
 fn move_delete_cascade_and_svg_dxf_export() {
     let (mut s, view, top, _) = fixture();
+    let sheet_id = ids::encode(s.drawing("test").unwrap().sheets[0].id);
+    let svg_before = run(&mut s, "drawing.export", json!({"sheet": sheet_id}))["svg"].as_str().unwrap().to_owned();
+    let dxf_before = run(&mut s, "drawing.export", json!({"sheet": sheet_id, "format": "dxf"}))["dxf"].as_str().unwrap().to_owned();
+
     let added = run(&mut s, WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}));
     let id = added["weld"].as_str().unwrap().to_owned();
     let raw_id = ids::decode(&id).unwrap();
@@ -276,13 +307,12 @@ fn move_delete_cascade_and_svg_dxf_export() {
     assert!((moved[0] - 22.0).abs() < 1e-9 && (moved[1] - 20.0).abs() < 1e-9);
 
     // SVG and DXF export contain the weld annotation.
-    let sheet_id = ids::encode(s.drawing("test").unwrap().sheets[0].id);
     let svg_reply = run(&mut s, "drawing.export", json!({"sheet": sheet_id}));
     let dxf_reply = run(&mut s, "drawing.export", json!({"sheet": sheet_id, "format": "dxf"}));
     let svg = svg_reply["svg"].as_str().unwrap();
     let dxf = dxf_reply["dxf"].as_str().unwrap();
-    assert!(svg.contains("<path") || svg.contains("<line") || svg.contains("<polyline"), "svg should contain geometry");
-    assert!(dxf.contains("SYMBOLS") || dxf.contains("ANNOTATIONS") || dxf.contains("LINE"), "dxf should contain annotation entities");
+    assert!(svg.len() > svg_before.len(), "svg should include the added weld symbol geometry");
+    assert!(dxf.len() > dxf_before.len(), "dxf should include the added weld symbol entities");
 
     // Deleting the view cascades to its weld annotations.
     let del_view = run(&mut s, "selection.delete", json!({"items": [{"type": "drawing", "drawing": drawing_id, "object": view}]}));

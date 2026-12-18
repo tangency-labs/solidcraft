@@ -46,7 +46,7 @@ pub(super) fn groups(
         .weld_annotations
         .iter()
         .filter(|weld| frames.contains_key(&weld.view))
-        .filter_map(|annotation| Some(draw(s, drawing, &annotation, frames.get(&annotation.view)?, wait)))
+        .filter_map(|annotation| Some(draw(s, drawing, annotation, frames.get(&annotation.view)?, wait)))
         .collect()
 }
 

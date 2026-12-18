@@ -52,8 +52,14 @@ fn json(value: impl serde::Serialize) -> Result<Value> {
     serde_json::to_value(value).map_err(EngineError::from)
 }
 
-fn default_convention() -> Convention {
-    Convention::Iso2553_2019A { identification: IdentificationLine::Below }
+fn default_convention(s: &Session, record: &Drawing) -> Convention {
+    let is_asme = matches!(record.gdt_standard_in_use(), solidcraft_geom::gdt::Standard::AsmeY14_5_2018);
+    let is_inch = matches!(s.doc.drawing_units(record), "in" | "ft");
+    if is_asme || is_inch {
+        Convention::AwsA2_4_2020
+    } else {
+        Convention::Iso2553_2019A { identification: IdentificationLine::Below }
+    }
 }
 
 /// `controls` as the record saves it, read on view `view`: refused when it names nothing, or a part
@@ -88,7 +94,7 @@ fn weld_add(s: &mut Session, p: &Value) -> Result<Value> {
     let view = request.view.0;
     record.view(view).ok_or_else(|| bad(WELD_ADD, format!("the drawing has no view {}", ids::encode(view))))?;
     let controls = read_controls(s, &record, view, &request.controls, WELD_ADD)?;
-    let convention = request.convention.unwrap_or_else(default_convention);
+    let convention = request.convention.unwrap_or_else(|| default_convention(s, &record));
     request.weld.validate().map_err(|e| bad(WELD_ADD, e.0))?;
     probe_draw(s, &record, &request.weld, convention, WELD_ADD)?;
     let id = record.allocate_id(&mut s.ids).map_err(|e| bad(WELD_ADD, e.to_string()))?;

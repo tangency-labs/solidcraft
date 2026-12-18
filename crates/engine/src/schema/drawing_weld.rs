@@ -75,7 +75,8 @@ pub struct WeldAddParams {
     pub at: [f64; 2],
     #[schemars(with = "SymbolSchema")]
     pub weld: Weld,
-    /// Drawing convention; defaults to `{"iso2553_2019_a": {"identification": "below"}}`.
+    /// Drawing convention; defaults from the drawing's standard and units (`aws_a2_4_2020` for
+    /// ASME or inch/foot drawings, otherwise `{"iso2553_2019_a": {"identification": "below"}}`).
     #[serde(default)]
     #[schemars(with = "Option<ConventionSchema>")]
     pub convention: Option<Convention>,
