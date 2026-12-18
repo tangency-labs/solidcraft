@@ -832,27 +832,96 @@ fn pieces_of_a_split_body_keep_its_material_and_appearance() {
 }
 
 /// #29302: a cut that splits a body says so in its result, naming each piece with its volume, the
-/// one that keeps the body's name first (the issue's bar and slot: a 600 mm³ offcut and the
-/// 19,000 mm³ part). A cut that splits nothing has no such note.
+/// one that keeps the body's name first: the largest, at either end (the issue's bar and slot, here
+/// notched: the 95 × 20 × 10 − 80 = 18,920 mm³ part and a 3 × 20 × 10 = 600 mm³ offcut). A cut that
+/// splits nothing has no such note.
 #[test]
 fn a_cut_that_splits_a_body_says_so_in_its_result() {
+    for slot_x in [45, -47] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [-50, -10, 0], "length": 100, "width": 20, "height": 10, "name": "Bar", "body_name": "Bar"}));
+        let notch =
+            run(&mut s, "solid.box", json!({"corner": [-10, -15, 8], "length": 2, "width": 30, "height": 5, "operation": "cut", "targets": ["Bar"]}));
+        assert!(notch.get("note").is_none(), "a notch splits nothing: {notch}");
+        let r = run(
+            &mut s,
+            "solid.box",
+            json!({"corner": [slot_x, -15, -5], "length": 2, "width": 30, "height": 20, "operation": "cut", "targets": ["Bar"], "name": "Slot"}),
+        );
+        let note = r["note"].as_str().unwrap_or_default().to_string();
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(names, ["Bar", "Bar (1)"], "{r}");
+        let mut volume = |name: &str| run(&mut s, "inspect.measure", json!({"bodies": [name]}))["total"]["volume_mm3"].as_f64().unwrap();
+        let (bar, rest) = (volume("Bar"), volume("Bar (1)"));
+        assert!((bar - (19_000.0 - 80.0)).abs() < 1e-6 && (rest - 600.0).abs() < 1e-6, "slot at {slot_x}: {bar} {rest}");
+        assert_eq!(note, "`Bar` was split into 2 bodies: `Bar` (18,920 mm³) and `Bar (1)` (600 mm³).", "{r}");
+    }
+}
+
+/// #29302, the issue's plate: a 20 × 20 × 2 plate with a 2 × 2 × 6 post joined at z 1, cut through
+/// the post by a slab at z 2.5 to 3. The plate's piece (800 + 2 × 2 × 0.5 = 802 mm³) keeps the
+/// name, not the post's top (2 × 2 × 4 = 16 mm³), and the reply and the timeline say so in that
+/// order. The cut saves which piece it gave the name to.
+#[test]
+fn the_largest_piece_of_a_cut_body_keeps_its_name() {
     let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"corner": [-50, -10, 0], "length": 100, "width": 20, "height": 10, "name": "Bar", "body_name": "Bar"}));
-    let notch =
-        run(&mut s, "solid.box", json!({"corner": [-10, -15, 8], "length": 2, "width": 30, "height": 5, "operation": "cut", "targets": ["Bar"]}));
-    assert!(notch.get("note").is_none(), "a notch splits nothing: {notch}");
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 2, "body_name": "Plate", "name": "Plate"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [9, 9, 1], "length": 2, "width": 2, "height": 6, "operation": "join", "targets": ["Plate"], "name": "Post"}),
+    );
     let r = run(
         &mut s,
         "solid.box",
-        json!({"corner": [45, -15, -5], "length": 2, "width": 30, "height": 20, "operation": "cut", "targets": ["Bar"], "name": "Slot"}),
+        json!({"corner": [-5, -5, 2.5], "length": 30, "width": 30, "height": 0.5, "operation": "cut", "targets": ["Plate"], "name": "Slab"}),
     );
-    let note = r["note"].as_str().unwrap_or_default();
-    let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
-    assert_eq!(names, ["Bar", "Bar (1)"], "{r}");
     let mut volume = |name: &str| run(&mut s, "inspect.measure", json!({"bodies": [name]}))["total"]["volume_mm3"].as_f64().unwrap();
-    let (bar, rest) = (volume("Bar"), volume("Bar (1)"));
-    assert!((bar - 600.0).abs() < 1e-6 && (rest - (19_000.0 - 80.0)).abs() < 1e-6, "{bar} {rest}");
-    assert_eq!(note, "`Bar` was split into 2 bodies: `Bar` (600 mm³) and `Bar (1)` (18,920 mm³).", "{r}");
+    let (plate, top) = (volume("Plate"), volume("Plate (1)"));
+    assert!((plate - 802.0).abs() < 1e-6 && (top - 16.0).abs() < 1e-6, "{plate} {top}");
+    assert_eq!(r["note"].as_str(), Some("`Plate` was split into 2 bodies: `Plate` (802 mm³) and `Plate (1)` (16 mm³)."), "{r}");
+    let said = run(&mut s, "timeline.inspect", json!({"feature": "Slab"}))["note"].as_str().unwrap_or_default().to_string();
+    let at = |what: &str| said.find(what).unwrap_or(usize::MAX);
+    assert!(at("`Plate` (802 mm³)") < at("`Plate (1)`") && at("`Plate (1)`") < usize::MAX, "{said:?}");
+    let saved = s.doc.features.iter().find(|f| f.name == "Slab").and_then(|f| f.name_kept_by.clone());
+    assert_eq!(saved.map(|k| k.len()), Some(1), "the cut saves the piece that kept the name");
+}
+
+/// #29302: a component copied with Paste New copies its cut with an empty record, so the copy's
+/// plate keeps its name on its own largest piece (802 mm³, the post's top 16 mm³ is the cut's), as
+/// the original does, and its record names the copy's plate.
+#[test]
+fn a_copied_component_gives_its_cut_bodys_name_to_the_largest_piece() {
+    let mut s = Session::default();
+    let c = run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    let cid = c["component"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 20, "width": 20, "height": 2, "body_name": "Plate", "name": "Plate"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [9, 9, 1], "length": 2, "width": 2, "height": 6, "operation": "join", "targets": ["Plate"], "name": "Post"}),
+    );
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [-5, -5, 2.5], "length": 30, "width": 30, "height": 0.5, "operation": "cut", "targets": ["Plate"], "name": "Slab"}),
+    );
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let pn = run(&mut s, "component.paste_new", json!({"component": cid, "translate": [0, -40, 0]}));
+    let copied = pn["component"].as_u64().unwrap();
+    let state = s.model.state();
+    let volumes = |feature: u64| -> Vec<f64> {
+        state.bodies.iter().filter(|b| b.feature == feature).map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).collect()
+    };
+    for component in [cid, copied] {
+        let features: Vec<&solidcraft_doc::Feature> = s.doc.features.iter().filter(|f| f.component == component).collect();
+        let (plate, slab) = (features.first().unwrap(), features.iter().find(|f| solidcraft_doc::names_pieces_by_size(f)).unwrap());
+        let (kept, cut) = (volumes(plate.id), volumes(slab.id));
+        assert!(kept.len() == 1 && (kept[0] - 802.0).abs() < 1e-6, "component {component}: {kept:?}");
+        assert!(cut.len() == 1 && (cut[0] - 16.0).abs() < 1e-6, "component {component}: {cut:?}");
+        let record: Vec<u64> = slab.name_kept_by.iter().flatten().map(|(id, _)| *id).collect();
+        assert_eq!(record, [plate.id], "component {component}");
+    }
 }
 
 /// #29393: an Extrude cut with `keep_removed` keeps the material it takes from the body as a new
@@ -1417,6 +1486,7 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
 
 mod barrel_join;
 mod blend_fit;
+mod chamfer_two_distance_saved;
 mod component_frames;
 mod curvature_radius;
 mod curved_seam_round;
