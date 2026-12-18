@@ -2,6 +2,7 @@ mod actions;
 mod collections;
 #[cfg(test)]
 mod intent_tests;
+pub mod manipulations;
 mod menus;
 pub mod present;
 mod roles;

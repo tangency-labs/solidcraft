@@ -1,0 +1,158 @@
+//! Exact entry for Extrude quantities without a docked expression box.
+//! Keep edits local until acceptance. The dialog owns the authored value.
+use super::{Controls, Key, Kind, Slot, SolveApp, session};
+use crate::canvas;
+use solidcraft_ui_intent::{Node, NodeKind, PointerPrecision};
+use solidcraft_ui_kit::manipulations::{Editor, Label};
+
+pub(super) struct Entry {
+    slot: Slot,
+    original: String,
+    editor: Option<Editor>,
+    suspended: bool,
+}
+
+impl Entry {
+    pub(super) fn dirty(&self) -> bool {
+        self.editor.as_ref().is_some_and(|editor| editor.text != self.original)
+    }
+}
+
+fn field(canvas: &Node, slot: Slot, surface: bool) -> Option<&Node> {
+    let NodeKind::Canvas { fallback, .. } = &canvas.kind else { return None };
+    let NodeKind::Group { children, .. } = &fallback.kind else { return None };
+    let id = slot.field(surface).ok()?;
+    children.iter().find(|f| f.id == id)
+}
+
+fn docked(slot: Slot, kind: &Kind) -> bool {
+    matches!(slot, Slot::Distance | Slot::Distance2 | Slot::ToOffset)
+        || (slot == Slot::Taper && matches!(kind, Kind::Extrude { direction: 0 | 1, .. }))
+}
+
+pub(super) fn focus(controls: &mut Controls, app: &mut SolveApp, ctx: &egui::Context, slot: Slot, released: bool) {
+    controls.exact = None;
+    let Some(d) = app.dialog.as_mut() else { return };
+    let dock = docked(slot, &d.kind);
+    ctx.data_mut(|m| m.insert_temp(canvas::taper_box_id(d.opened), dock && slot == Slot::Taper));
+    if dock && slot != Slot::Distance2 {
+        d.focus = released;
+        canvas::box_takes_keyboard(ctx, d, !released, released);
+        return;
+    }
+    if !released || !canvas::boxes_shown(ctx) || d.awaits_required_pick() {
+        return;
+    }
+    if slot == Slot::Distance2 {
+        d.give_keyboard(egui::Id::unique("sc_canvas_value2"));
+        return;
+    }
+    let Some(original) = slot.source(d).map(str::to_owned) else { return };
+    d.focus = false;
+    d.restore_value_focus = false;
+    controls.exact = Some(Entry { slot, original, editor: None, suspended: false });
+    ctx.request_repaint();
+}
+
+pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, controls: &mut Controls, hovered: Option<Key>) {
+    let Some(d) = app.dialog.as_ref() else { return };
+    if !canvas::boxes_shown(ui.ctx()) || d.awaits_required_pick() {
+        controls.exact = None;
+        return;
+    }
+    let display = &controls.display;
+    let surface = matches!(d.kind, Kind::Surface(_));
+    let drag = controls.router.drag();
+    let active = drag.and_then(|drag| drag.active_key()).or(hovered.as_ref());
+    // A just-released drag publishes its new revision before paint. Open
+    // against that fresh field, never against the frozen capture.
+    let mut entry = controls.exact.take().filter(|e| drag.is_none() && e.slot.source(d) == Some(e.original.as_str()));
+    if let Some(edit) = &mut entry {
+        let Some(node) = field(&display.node, edit.slot, surface) else { return };
+        if let Some(editor) = &edit.editor {
+            if !editor.matches(&controls.instance, node) {
+                return;
+            }
+        } else {
+            let Some(mut editor) = Editor::open(&controls.instance, node) else { return };
+            editor.text.clone_from(&edit.original);
+            edit.editor = Some(editor);
+        }
+    }
+    let mut items = Vec::new();
+    let mut protected = None;
+    for (key, mark) in display.index.marks() {
+        let Some(slot) = display.slot(key) else { continue };
+        let mark = if active == Some(key) { drag.map_or(mark, |drag| drag.mark()) } else { mark };
+        let Some(anchor) = mark.grip() else { continue };
+        if active == Some(key) || (active.is_none() && entry.as_ref().is_some_and(|edit| edit.slot == slot)) {
+            protected = Some((anchor, PointerPrecision::Fine));
+        }
+        // The dock already edits the primary taper once selected. While
+        // the distance owns that box, keep a signed cue at the draft arc.
+        if docked(slot, &d.kind)
+            && (slot != Slot::Taper || active != Some(key) || ui.ctx().data(|m| m.get_temp::<bool>(canvas::taper_box_id(d.opened))).unwrap_or(false))
+        {
+            continue;
+        }
+        let Some(node) = field(&display.node, slot, surface) else { continue };
+        let Ok(value) = slot.value(d, app) else { continue };
+        let text = if matches!(slot, Slot::Taper | Slot::Taper2) {
+            format!("{:+.1}°", value.to_degrees())
+        } else {
+            canvas::format_len(&app.session.doc, value)
+        };
+        items.push((slot, node, mark.pivot(), anchor, text));
+    }
+    let labels: Vec<_> = items.iter().map(|(_, node, pivot, anchor, text)| Label { field: node, pivot: *pivot, anchor: *anchor, text }).collect();
+    let result = controls.overlay.show(ui, &controls.instance, protected, &labels, entry.as_mut().and_then(|e| e.editor.as_mut()));
+    if let Some(mut edit) = entry {
+        let Some(response) = result.editor else {
+            // No room in the pane. Keep the unsubmitted buffer and let the
+            // usual source and revision checks decide if it can resume.
+            edit.suspended = true;
+            controls.exact = Some(edit);
+            return;
+        };
+        let Some(editor) = &mut edit.editor else { return };
+        let resumed = std::mem::take(&mut edit.suspended);
+        if resumed {
+            response.request_focus();
+        }
+        let completed = solidcraft_ui_kit::expressions(ui.ctx()).is_some_and(|adapter| adapter.complete(ui, &response, &mut editor.text));
+        let dirty = editor.text != edit.original;
+        if response.lost_focus() && !completed && !resumed {
+            if dirty
+                && !ui.input(|i| i.key_pressed(egui::Key::Escape))
+                && session::commit_expression(app, &display.node, edit.slot, &editor.text).is_err()
+            {
+                response.request_focus();
+                controls.exact = Some(edit);
+            }
+        } else {
+            if dirty && edit.slot.evaluate(app, &editor.text).is_err() {
+                let t = solidcraft_theme::Tokens::get();
+                ui.painter().rect_stroke(response.rect, t.radius_sm, egui::Stroke::new(t.space_2, t.error), egui::StrokeKind::Inside);
+            }
+            controls.exact = Some(edit);
+        }
+        return;
+    }
+    if drag.is_none()
+        && !controls.pending
+        && let Some((id, _)) = result.values.iter().find(|(_, response)| response.clicked())
+        && let Some(slot) = Slot::from_field(id)
+    {
+        focus(controls, app, ui.ctx(), slot, true);
+    }
+}
+
+#[cfg(test)]
+impl Controls {
+    pub(crate) fn exact_in_test_pane(&mut self, app: &mut SolveApp, ui: &mut egui::Ui, open: Option<Slot>) {
+        if let Some(slot) = open {
+            focus(self, app, ui.ctx(), slot, true);
+        }
+        show(app, ui, self, None);
+    }
+}
