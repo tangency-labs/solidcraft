@@ -16,6 +16,10 @@ impl Cage {
     /// Split a closed base cage along a separating seam, with independent
     /// compact controls on each new free boundary.
     pub fn split_seam(&self, selected: &[[usize; 2]]) -> Result<[Self; 2]> {
+        Ok(self.split_seam_with_map(selected)?.map(|(part, _)| part))
+    }
+    /// [`Cage::split_seam`], with where each point went in each part. A seam point is in both.
+    pub fn split_seam_with_map(&self, selected: &[[usize; 2]]) -> Result<[(Self, BTreeMap<usize, usize>); 2]> {
         self.validate()?;
         if self.faces.iter().any(|f| f.len() != 4) || !self.boundary_loops()?.is_empty() {
             return Err(bad("Unweld requires a closed all-quad base cage"));
@@ -60,7 +64,7 @@ impl Cage {
             }
             let mut part = self.clone();
             part.faces = faces.into_iter().map(|id| self.faces.get(id).cloned().ok_or_else(|| bad("invalid seam face"))).collect::<Result<_>>()?;
-            parts.push(part.finish_edit()?);
+            parts.push(part.finish_edit_with_map()?);
         }
         if parts.len() != 2 {
             return Err(bad("the selected seam does not separate the cage"));
@@ -200,6 +204,10 @@ impl Cage {
     }
 
     pub fn erase_and_fill(&self, selected: &[usize]) -> Result<Self> {
+        self.erase_and_fill_with_map(selected).map(|(cage, _)| cage)
+    }
+    /// [`Cage::erase_and_fill`], with where each kept point went: the erased interior points are dropped.
+    pub fn erase_and_fill_with_map(&self, selected: &[usize]) -> Result<(Self, BTreeMap<usize, usize>)> {
         let topology = self.topology()?;
         let removed = self.selected_faces(selected)?;
         if removed.len() == self.faces.len() {
@@ -229,7 +237,8 @@ impl Cage {
                 ])
             })
             .collect::<Result<Vec<_>>>()?;
-        out.fill_boundaries(&edges, FillMode::Minimal)
+        // A minimal fill only adds faces, so the kept points keep their numbers.
+        Ok((out.fill_boundaries(&edges, FillMode::Minimal)?, remap))
     }
 
     pub fn insert_edge_ring(&self, seed: [usize; 2], fraction: f64) -> Result<(Self, Vec<[usize; 2]>)> {
