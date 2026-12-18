@@ -2875,6 +2875,59 @@ fn edit_dimensions_hide_on_a_click_on_empty_space_or_a_command() {
     assert!(h.app.session.visibility.shown_dimensions.is_empty());
 }
 
+/// The plate's sketch, the one the extrude used up.
+fn plate_sketch(h: &Harness) -> u64 {
+    h.app.session.doc.features.iter().find(|f| f.name.starts_with("Sketch")).unwrap().id
+}
+
+/// Run the plate's sketch's Show Dimension (or Hide Dimension) from its menu.
+fn toggle_sketch_dimensions(h: &mut Harness, sketch: u64) {
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Sketch { id: sketch });
+    let item = items.iter().find(|i| i.id == "ui.sketchDims").expect("the sketch's menu has Show Dimension");
+    crate::context_menu::run_item(&mut h.app, item, egui::pos2(0.0, 0.0));
+    h.settle();
+}
+
+/// Show Dimension on a sketch an Extrude used up, and so hid, draws its dimensions: that is when
+/// they are asked for. Hide Dimension takes them away again.
+#[test]
+fn show_dimension_on_a_used_up_sketch_draws_its_dimensions() {
+    let (mut h, _) = plate_without_dimensions();
+    let sketch = plate_sketch(&h);
+    assert!(!crate::browser::sketch_visible(&h.app, sketch), "the extrude hid its sketch");
+    toggle_sketch_dimensions(&mut h, sketch);
+    assert_eq!(h.app.session.visibility.shown_dimensions, [sketch]);
+    assert_eq!(crate::dim_view::model_drawn().len(), 2, "both dimensions are drawn on the hidden sketch");
+    assert_eq!(model_text_shape(&h, "d1").galley.text(), "fx: 20.00 mm");
+    assert_eq!(model_text_shape(&h, "d2").galley.text(), "10.00 mm");
+    assert!(!crate::browser::sketch_visible(&h.app, sketch), "the sketch itself stays hidden");
+
+    toggle_sketch_dimensions(&mut h, sketch);
+    assert!(h.app.session.visibility.shown_dimensions.is_empty());
+    assert!(crate::dim_view::model_drawn().is_empty(), "Hide Dimension hides them");
+}
+
+/// Edit Dimensions on the extrude whose used-up sketch already has Show Dimension on draws the
+/// sketch's dimensions with the extrude's own Distance, and Esc leaves the shown ones drawn.
+#[test]
+fn edit_dimensions_on_a_feature_keeps_its_shown_sketch_dimensions() {
+    let (mut h, extrude) = plate_without_dimensions();
+    let sketch = plate_sketch(&h);
+    toggle_sketch_dimensions(&mut h, sketch);
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Feature { id: extrude });
+    edit_dimensions(&mut h, &items);
+    assert_eq!(h.app.viewport.edit_feature, Some(extrude));
+    assert_eq!(crate::dim_view::model_drawn().len(), 2, "the sketch's dimensions show with the extrude's");
+    assert_eq!(model_text_shape(&h, "d1").galley.text(), "fx: 20.00 mm");
+    assert_eq!(model_text_shape(&h, "d2").galley.text(), "10.00 mm");
+    let distance = crate::feature_dims::inputs(&h.app, extrude).into_iter().find(|v| v.label == "Distance").unwrap().name;
+    assert!(crate::scenario::handle_at(&format!("feature_value:{distance}")).is_some(), "the extrude's Distance shows");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.settle();
+    assert_eq!(h.app.viewport.edit_dimensions, None);
+    assert_eq!(crate::dim_view::model_drawn().len(), 2, "Show Dimension's own stay drawn");
+}
+
 /// The plate's height along z, to a thousandth of a millimetre.
 fn plate_height(h: &Harness) -> f64 {
     let b = h.app.session.world_state().unwrap().body("Plate").unwrap().mesh().bounds();
