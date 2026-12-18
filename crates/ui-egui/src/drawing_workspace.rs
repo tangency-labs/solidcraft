@@ -5133,14 +5133,14 @@ mod tests {
             }
         }
         let title = title.unwrap();
-        h.app
-            .run("drawing.sheet.set", json!({"sheet":sheet,"title_block":block,"title_block_overrides":{title:"Typed title"}}))
-            .unwrap();
+        let title_cell = title.clone();
+        h.app.run("drawing.sheet.set", json!({"sheet":sheet,"title_block":block,"title_block_overrides":{title:"Typed title"}})).unwrap();
         let checked = h.app.run("drawing.check", json!({})).unwrap();
         let findings = checked["findings"].as_array().unwrap();
-        assert_eq!(findings.len(), 2, "{checked}");
-        assert!(findings.iter().any(|f| f["kind"] == "overridden"));
-        assert!(findings.iter().any(|f| f["kind"] == "empty_field"));
+        // The default block has more cells than the two this test fills, so it
+        // checks the two findings it causes, and the report must list every finding.
+        assert!(findings.iter().any(|f| f["kind"] == "overridden" && f["cell"] == json!(title_cell)), "{checked}");
+        assert!(findings.iter().any(|f| f["kind"] == "empty_field"), "{checked}");
         for ribbon in [false, true] {
             h.app.drawing_check_report = None;
             if ribbon {
@@ -5157,5 +5157,4 @@ mod tests {
             }
         }
     }
-
 }
