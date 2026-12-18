@@ -463,7 +463,7 @@ fn idle_angle_matches_the_kit_angle_field_and_keeps_exact_radians_on_blur() {
     test.frame(vec![]);
     assert!(test.ctx.memory(|m| m.has_focus(widget_id(&test.d.instance, &test.d.root.id))));
     test.frame(key(egui::Key::Enter));
-    assert!(test.intents().iter().any(|i| i.phase == Phase::Commit && i.act == Act::SetAt { revision: 0, value: ValueData::Angle(0.5) }));
+    assert!(test.intents().iter().any(|i| i.phase == Phase::Commit && i.act == Act::Set(ValueData::Angle(0.5))));
 }
 
 #[test]
@@ -808,7 +808,7 @@ fn the_host_can_supply_the_visible_table_window_after_scrolling() {
 #[test]
 fn viewport_manipulation_editor_reuses_the_canonical_field_and_cancel_value() {
     let cx = context();
-    let module = description(json!({"value":{"ty":"length","value":{"length":12.0},"revision":0,"availability":"enabled","commit":"on_release"}}));
+    let module = description(json!({"value":{"ty":"length","value":{"length":12.0},"revision":37,"availability":"enabled","commit":"on_release"}}));
     let mut editor = manipulations::Editor::open(&module.instance, &module.root).unwrap();
     let output = raw_frame(&cx, egui::RawInput::default(), |ui| {
         let response = editor.show(ui);
@@ -821,8 +821,9 @@ fn viewport_manipulation_editor_reuses_the_canonical_field_and_cancel_value() {
     let commit = editor.intent(&cx, Phase::Commit).unwrap();
     assert_eq!(commit.node, module.root.id);
     assert_eq!(commit.instance, module.instance);
-    assert_eq!(commit.act, Act::SetAt { revision: 0, value: ValueData::Length(18.0) });
-    assert_eq!(editor.intent(&cx, Phase::Cancel).unwrap().act, Act::SetAt { revision: 0, value: ValueData::Length(12.0) });
+    assert_eq!(commit.act.kind(), solidcraft_ui_intent::ActKind::Set);
+    assert_eq!(commit.act, Act::SetAt { revision: 37, value: ValueData::Length(18.0) });
+    assert_eq!(editor.intent(&cx, Phase::Cancel).unwrap().act, Act::SetAt { revision: 37, value: ValueData::Length(12.0) });
 }
 
 #[test]
