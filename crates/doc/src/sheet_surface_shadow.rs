@@ -26,6 +26,7 @@
 //! whose shapes in the flat overlap.
 
 use cad_geom::det::DetMath;
+use cad_geom::loop_close::{OpenChain, close_chains};
 use cad_geom::vector::angle_between;
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
@@ -1331,71 +1332,14 @@ fn orient_open_chain(
     Ok(probe)
 }
 
-/// The part of `seg` from parameter `t0` to `t1`, none when that is no length.
-fn trim_seg(seg: &Seg2, t0: f64, t1: f64) -> Option<Seg2> {
-    if !(t1 - t0 > 1e-12) {
-        return None;
-    }
-    let out = seg.part(t0, t1);
-    (out.length() > 1e-12).then_some(out)
-}
-
-/// Append `segs` snapping endpoint at `start` (if `prepend`) or `end` to `proj`.
-fn snap_chain_end(segs: &mut Vec<Seg2>, proj: Vec2, start: bool) {
-    let cur = if start { segs.first().map(Seg2::start) } else { segs.last().map(Seg2::end) };
-    let Some(cur) = cur else { return };
-    if cur.dist(proj) <= 1e-12 {
-        return;
-    }
-    if start {
-        if let Some(Seg2::Line { a, .. }) = segs.first_mut() {
-            *a = proj;
-        } else {
-            segs.insert(0, Seg2::Line { a: proj, b: cur });
-        }
-    } else if let Some(Seg2::Line { b, .. }) = segs.last_mut() {
-        *b = proj;
-    } else {
-        segs.push(Seg2::Line { a: cur, b: proj });
-    }
-}
-
-/// Extract sub-segments walking forward along directed `loop_segs` from `(si, t0)` to `(ei, t1)`.
-fn extract_boundary_arc(loop_segs: &[Seg2], (si, t0): (usize, f64), (ei, t1): (usize, f64)) -> Vec<Seg2> {
-    let n = loop_segs.len();
-    if n == 0 {
-        return Vec::new();
-    }
-    let same = si == ei && (t1 - t0).abs() <= 1e-12;
-    if same {
-        return Vec::new();
-    }
-    if si == ei && t1 > t0 {
-        return trim_seg(&loop_segs[si], t0, t1).into_iter().collect();
-    }
-    let mut out = Vec::new();
-    if let Some(s) = trim_seg(&loop_segs[si], t0, 1.0) {
-        out.push(s);
-    }
-    let mut idx = (si + 1) % n;
-    while idx != ei {
-        out.push(loop_segs[idx]);
-        idx = (idx + 1) % n;
-    }
-    if let Some(s) = trim_seg(&loop_segs[ei], 0.0, t1) {
-        out.push(s);
-    }
-    out
-}
-
-/// Close open chains ending on the sheet's outer boundary by walking forward along the
-/// boundary loops of `sheet_pieces`. Each chain comes with a point of the hole beside it, which
-/// the outline it closes must hold: else the chain was closed round the material, and the cut is
-/// refused.
+/// Close open chains ending on the sheet's outer boundary along the outline of the flat: the
+/// union of `sheet_pieces`' regions, its loops walked by [`close_chains`]. Each chain comes with a
+/// point of the hole beside it, which the outline it closes must hold: else the chain was closed
+/// round the material, and the cut is refused.
 fn close_open_chains(
     r: &Reader,
     sheet_pieces: &[(Carrier<'_>, Region2)],
-    mut chains: Vec<(Vec<Seg2>, Vec<Vec2>, Vec2)>,
+    chains: Vec<(Vec<Seg2>, Vec<Vec2>, Vec2)>,
     broken: &dyn Fn() -> String,
 ) -> Result<(Vec<Loop2>, Vec<Vec2>), String> {
     let raw: Vec<Region2> = sheet_pieces.iter().map(|(_, reg)| reg.clone()).filter(|reg| !reg.outer.segs.is_empty()).collect();
@@ -1403,116 +1347,12 @@ fn close_open_chains(
         return Err(broken());
     }
     let outline = if raw.len() == 1 { raw } else { planar_regions_boolean(&raw[..1], &raw[1..], BoolOp::Union, r.tol).map_err(|_| broken())? };
-    let mut b_loops: Vec<Vec<Seg2>> = Vec::new();
-    for g in outline {
-        b_loops.push(g.outer.ccw().segs);
-        for h in g.holes {
-            b_loops.push(h.ccw().reversed().segs);
-        }
-    }
     let max_snap = (r.tol * 100.0).max(r.sag * 2.0);
-    let project = |pt: Vec2| -> Result<(usize, usize, f64, Vec2), String> {
-        let mut best: Option<(f64, usize, usize, f64, Vec2)> = None;
-        for (li, segs) in b_loops.iter().enumerate() {
-            for (si, seg) in segs.iter().enumerate() {
-                let t = seg.closest_param(pt).clamp(0.0, 1.0);
-                let q = seg.point_at(t);
-                let d = q.dist(pt);
-                if best.as_ref().is_none_or(|b| d < b.0) {
-                    best = Some((d, li, si, t, q));
-                }
-            }
-        }
-        let Some((d, li, si, t, q)) = best else { return Err(broken()) };
-        if d > max_snap {
-            return Err(broken());
-        }
-        let n = b_loops[li].len();
-        let (si, t) = if t >= 1.0 - 1e-12 {
-            ((si + 1) % n, 0.0)
-        } else if t <= 1e-12 {
-            (si, 0.0)
-        } else {
-            (si, t)
-        };
-        Ok((li, si, t, q))
-    };
-
-    #[derive(Clone, Copy)]
-    struct Hit {
-        pos: (usize, f64),
-        is_start: bool,
-        chain: usize,
-    }
-
-    let mut per_loop: Vec<Vec<Hit>> = vec![Vec::new(); b_loops.len()];
-    let mut junctions = Vec::new();
-    for (ci, (segs, juncs, _)) in chains.iter_mut().enumerate() {
-        let (Some(p0), Some(p1)) = (segs.first().map(Seg2::start), segs.last().map(Seg2::end)) else {
-            return Err(broken());
-        };
-        let (li0, si0, t0, q0) = project(p0)?;
-        let (li1, si1, t1, q1) = project(p1)?;
-        snap_chain_end(segs, q0, true);
-        snap_chain_end(segs, q1, false);
-        junctions.extend(juncs.iter().copied());
-        junctions.push(q0);
-        junctions.push(q1);
-        per_loop[li0].push(Hit { pos: (si0, t0), is_start: true, chain: ci });
-        per_loop[li1].push(Hit { pos: (si1, t1), is_start: false, chain: ci });
-    }
-
-    for hits in &mut per_loop {
-        if !hits.len().is_multiple_of(2) {
-            return Err(broken());
-        }
-        hits.sort_by(|a, b| a.pos.0.cmp(&b.pos.0).then_with(|| a.pos.1.total_cmp(&b.pos.1)).then_with(|| a.is_start.cmp(&b.is_start)));
-    }
-
-    let mut next_after: Vec<Option<(usize, Vec<Seg2>)>> = vec![None; chains.len()];
-    for (li, hits) in per_loop.iter().enumerate() {
-        for (idx, h) in hits.iter().enumerate() {
-            if !h.is_start {
-                let next = &hits[(idx + 1) % hits.len()];
-                if !next.is_start {
-                    return Err(broken());
-                }
-                let arc = extract_boundary_arc(&b_loops[li], h.pos, next.pos);
-                next_after[h.chain] = Some((next.chain, arc));
-            }
-        }
-    }
-
-    let mut used = vec![false; chains.len()];
-    let mut loops = Vec::new();
-    for start in 0..chains.len() {
-        if used[start] {
-            continue;
-        }
-        let mut loop_segs = Vec::new();
-        let mut cur = start;
-        loop {
-            if used[cur] {
-                return Err(broken());
-            }
-            used[cur] = true;
-            loop_segs.extend(chains[cur].0.iter().copied());
-            let Some((next, arc)) = next_after.get(cur).and_then(|x| x.as_ref()) else {
-                return Err(broken());
-            };
-            loop_segs.extend(arc.iter().copied());
-            cur = *next;
-            if cur == start {
-                break;
-            }
-        }
-        let closed = Loop2 { segs: loop_segs };
-        if !chains.get(start).is_some_and(|c| closed.contains(c.2)) {
-            return Err(broken());
-        }
-        loops.push(closed);
-    }
-    Ok((loops, junctions))
+    let mut junctions: Vec<Vec2> = chains.iter().flat_map(|(_, juncs, _)| juncs.iter().copied()).collect();
+    let open: Vec<OpenChain> = chains.into_iter().map(|(segs, _, probe)| OpenChain { segs, probe }).collect();
+    let closed = close_chains(&open, &outline, max_snap).map_err(|_| broken())?;
+    junctions.extend(closed.ends.iter().flatten().copied());
+    Ok((closed.loops, junctions))
 }
 
 /// A run of an outline in the chart: points a curve is put through, or exact segments.
