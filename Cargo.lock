@@ -7088,7 +7088,7 @@ dependencies = [
 
 [[package]]
 name = "solidcraft-feature-image-relief"
-version = "0.67.0"
+version = "0.67.1"
 dependencies = [
  "cad-geom",
  "cad-values",
