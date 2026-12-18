@@ -543,6 +543,48 @@ fn ends(b: &Brep, e: EdgeId) -> Result<Option<[VertexId; 2]>> {
     })
 }
 
+/// (tangency-labs/solidcore#3763) The edges `found` on the part without the walls, with the
+/// edges that carry each on between the same two faces through its ends: cutting a wall's
+/// column away runs its face on across the wall's foot, and the picked edge with it, but leaves
+/// a vertex where the foot met the edge. A blend of the piece alone ends square to it there,
+/// short of the wall carried on; the blend of the whole run is cut off by the wall when it is
+/// given back. In the order found, each edge once.
+///
+/// # Errors
+/// The kernel's errors reading the edges, faces and vertices.
+pub fn carried_on(b: &Brep, found: &[EdgeId]) -> Result<Vec<EdgeId>> {
+    let pair = |e: EdgeId| -> Result<Option<[FaceId; 2]>> {
+        Ok(match edge::faces(b, e, None)?.as_slice() {
+            &[f, g] if f != g => Some(if f < g { [f, g] } else { [g, f] }),
+            _ => None,
+        })
+    };
+    let mut out: Vec<EdgeId> = Vec::with_capacity(found.len());
+    for &e in found {
+        if !out.contains(&e) {
+            out.push(e);
+        }
+    }
+    let mut next = 0;
+    while let Some(&e) = out.get(next) {
+        next += 1;
+        let Some(faces) = pair(e)? else {
+            continue;
+        };
+        let Some(vs) = ends(b, e)? else {
+            continue;
+        };
+        for v in vs {
+            for g in vertex::edges(b, v, None)? {
+                if !out.contains(&g) && pair(g)? == Some(faces) {
+                    out.push(g);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The loops the edges `feet` close into, each as its edges with whether each is run end to
 /// start: `None` where they do not close into loops one way only (a vertex where three or more
 /// of them meet, or a chain left open).
@@ -628,27 +670,6 @@ fn runs(b: &Brep, feet: &[Foot]) -> Result<Vec<Vec<Foot>>> {
         groups = kept;
     }
     Ok(groups.into_iter().map(|(_, es)| es).collect())
-}
-
-/// Whether every edge of `picked` on face `f` is straight: its middle on the chord between its
-/// ends, to 1e-9 of the chord.
-fn picked_edges_straight(k: &Kernel, b: &Brep, f: FaceId, picked: &[EdgeId]) -> Result<bool> {
-    for &q in picked {
-        if !edge::faces(b, q, None)?.contains(&f) {
-            continue;
-        }
-        let a = edge_point(k, b, q, 0.0)?;
-        let z = edge_point(k, b, q, 1.0)?;
-        let mid = edge_point(k, b, q, 0.5)?;
-        let chord = (z - a).length();
-        let Ok(d) = (z - a).unitize() else {
-            return Ok(false);
-        };
-        if ((mid - a) - d * (mid - a).dot(d)).length() > 1e-9 * chord.max(1.0) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
 }
 
 /// Not the fork's (T-7242): the column of an open run of planar walls standing on face `f`
@@ -860,12 +881,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
                 loops(b, &feet)?
             };
             // feet that close no loop: those on planes are carried on as half-spaces (open
-            // runs), the rest are not planned. A run of walls all square to the face is planned
-            // only for straight picked edges on it: a curved edge's blend there ends square to
-            // the edge, short of the walls (tangency-labs/solidcore#3763), so it keeps the
-            // executive's answer
-            let leaning = slanted.clone();
-            let square_runs = picked_edges_straight(k, b, f, picked)?;
+            // runs), the rest are not planned
             let mut open = slanted;
             if found.is_none() {
                 open.extend(planar);
@@ -880,9 +896,6 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
                 .fold(0.0_f64, f64::max)
                 + size;
             for run in runs(b, &open)? {
-                if !square_runs && !run.iter().any(|foot| leaning.contains(foot)) {
-                    continue;
-                }
                 if let Some(column) = half_space_column(k, b, f, up, &run, picked, size, below)? {
                     columns.push(column);
                 }
