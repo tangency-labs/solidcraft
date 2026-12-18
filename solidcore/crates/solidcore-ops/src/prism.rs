@@ -105,7 +105,7 @@ pub fn offset_planar_regions(regions: &[Region2], distance: f64) -> Result<Vec<R
     let mut segments = Vec::new();
     for segment in regions
         .iter()
-        .flat_map(|region| region.loops())
+        .flat_map(solidcore_record::Region2::loops)
         .flat_map(|loop_| &loop_.segs)
     {
         if segments.len() >= kp::MAX_SEGMENTS {
@@ -270,20 +270,17 @@ fn subtract_planar_openings_in_region(
             }
             Ok((cut, Vec::new()))
         };
-        match attempt() {
-            Ok((cut, holes)) => {
-                material = cut;
-                deferred.extend(holes);
-            }
-            Err(_) => {
-                skipped += 1;
-                deferred.extend(
-                    indices
-                        .iter()
-                        .filter(|i| originals.get(**i) == Some(&true))
-                        .filter_map(|i| tools.get(*i).cloned()),
-                );
-            }
+        if let Ok((cut, holes)) = attempt() {
+            material = cut;
+            deferred.extend(holes);
+        } else {
+            skipped += 1;
+            deferred.extend(
+                indices
+                    .iter()
+                    .filter(|i| originals.get(**i) == Some(&true))
+                    .filter_map(|i| tools.get(*i).cloned()),
+            );
         }
     }
     // An opening's inner loops retain islands of material. Place all those islands first,
@@ -1783,16 +1780,13 @@ fn groups_of_meeting(boxes: &[cad_geom::Aabb3]) -> Vec<usize> {
     let mut unique = Vec::new();
     let mut previous: Option<usize> = None;
     for i in order {
-        match previous.filter(|p| key(*p) == key(i)) {
-            Some(p) => {
-                if let Some(slot) = parent.get_mut(i) {
-                    *slot = p;
-                }
+        if let Some(p) = previous.filter(|p| key(*p) == key(i)) {
+            if let Some(slot) = parent.get_mut(i) {
+                *slot = p;
             }
-            None => {
-                unique.push(i);
-                previous = Some(i);
-            }
+        } else {
+            unique.push(i);
+            previous = Some(i);
         }
     }
     for (k, &i) in unique.iter().enumerate() {
