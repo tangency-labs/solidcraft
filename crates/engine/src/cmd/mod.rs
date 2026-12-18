@@ -289,6 +289,7 @@ pub mod frame;
 mod frame_end_cap;
 mod frame_end_plate;
 mod frame_gusset;
+mod frame_joint_plate;
 mod frame_rotate_member;
 mod free_occurrences;
 mod gear_profile;
@@ -939,6 +940,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(frame_end_cap::COMMANDS.iter());
     v.extend(frame_end_plate::COMMANDS.iter());
     v.extend(frame_gusset::COMMANDS.iter());
+    v.extend(frame_joint_plate::COMMANDS.iter());
     v.extend(frame_rotate_member::COMMANDS.iter());
     v.extend(weld::COMMANDS.iter());
     v.extend(weld_export::COMMANDS.iter());
