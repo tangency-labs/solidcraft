@@ -126,6 +126,10 @@ pub(super) fn active(app: &SolveApp) -> bool {
 pub(super) fn matching(app: &SolveApp) -> bool {
     app.forms_prototype.matching_preview
 }
+/// Make Symmetric reads a document body only while its mirror face is being picked.
+pub(super) fn picking_mirror_face(app: &SolveApp) -> bool {
+    app.forms_prototype.mirror_face_pick
+}
 pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
     let Some(state) = &app.forms_prototype.tool_panel else {
         return serde_json::Value::Null;
@@ -496,6 +500,7 @@ pub(super) fn start(app: &mut SolveApp, mode: Mode) {
     }
     if run(app, "form.prototype.tool.begin", json!({})) {
         app.forms_prototype.matching_preview = matches!(mode, Mode::Match | Mode::Surface) || mode.curve_source();
+        app.forms_prototype.mirror_face_pick = false;
         app.forms_prototype.tools = Default::default();
         app.forms_prototype.elements.clear();
         app.forms_prototype.selected.clear();
@@ -644,6 +649,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if state.mode == Mode::MakeSymmetric {
         mirror_panel::show(app, ui, &mut state);
+        app.forms_prototype.mirror_face_pick = state.picking_support;
     }
     if matches!(state.mode, Mode::Match | Mode::Surface) {
         let bodies: Vec<_> = state.supports.iter().map(|(name, _)| name.as_str()).collect();
@@ -936,6 +942,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     } else {
         app.forms_prototype.other_preview = None;
         app.forms_prototype.matching_preview = false;
+        app.forms_prototype.mirror_face_pick = false;
     }
 }
 fn opening_choices(openings: &[Vec<usize>]) -> Vec<String> {
@@ -951,6 +958,7 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
     };
     if state.mode == Mode::MakeSymmetric {
         mirror_panel::pointer(app, ui, proj, input, &mut state);
+        app.forms_prototype.mirror_face_pick = state.picking_support;
         app.forms_prototype.tool_panel = Some(state);
         return;
     }
@@ -1195,6 +1203,7 @@ pub(super) fn tick(app: &mut SolveApp) {
 }
 pub(super) fn cancel(app: &mut SolveApp) {
     app.forms_prototype.matching_preview = false;
+    app.forms_prototype.mirror_face_pick = false;
     app.forms_prototype.other_preview = None;
     if let Some(state) = app.forms_prototype.tool_panel.take()
         && run(app, "form.prototype.tool.cancel", json!({}))
@@ -2089,6 +2098,73 @@ mod tests {
         app.run("form.prototype.make_symmetric", given.clone()).unwrap();
         assert_eq!(given, json!({"plane":plane.to_string(),"keep":"positive"}));
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().and_then(|s| s.own_plane()), Some(0));
+    }
+    #[test]
+    fn make_symmetric_shows_the_design_of_an_isolated_form_only_while_its_mirror_face_is_picked() {
+        use crate::scenario::Harness;
+        let mut h = Harness::new();
+        h.app.preferences.forms_compact_editor = true;
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"corner":[30,0,0],"length":10,"width":10,"height":10,"body_name":"Support","operation":"new"})).unwrap();
+        h.app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
+        h.frames(5);
+        let pick = |h: &mut Harness| {
+            // Since the Form is edited in the main view (#33352), a context rebuild or preview can
+            // still be landing and move the panel's rows: click only once the button holds still.
+            for _ in 0..400 {
+                let before = crate::scenario::handle_at("forms_mirror_pick_face");
+                h.frames(1);
+                let idle = h.app.forms_prototype.tool_panel.as_ref().is_some_and(|t| t.pending.is_none())
+                    && !live_cad::busy(&h.app)
+                    && !context::busy(&h.app);
+                if idle && before.is_some() && crate::scenario::handle_at("forms_mirror_pick_face") == before {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            let p = crate::scenario::handle_at("forms_mirror_pick_face").unwrap();
+            h.call("ui.click", json!({"x":p.x,"y":p.y}));
+            h.frames(3);
+        };
+        let plane = |h: &mut Harness, plane: usize| {
+            h.app.forms_prototype.tool_panel.as_mut().unwrap().mirror.as_mut().unwrap().plane = plane;
+            h.frames(3);
+        };
+        let picking = |h: &Harness| h.app.forms_prototype.tool_panel.as_ref().unwrap().picking_support;
+        h.app.run("form.prototype.isolate", json!({"isolated":true})).unwrap();
+        h.frames(3);
+        assert!(context::isolated(&h.app));
+        start(&mut h.app, Mode::MakeSymmetric);
+        h.frames(3);
+        // The Form's own planes, a named plane and a face not being picked read no hidden body.
+        for choice in [0, 3, 4] {
+            plane(&mut h, choice);
+            assert!(context::isolated(&h.app), "plane choice {choice}");
+        }
+        pick(&mut h);
+        assert!(picking(&h) && !context::isolated(&h.app), "the face to pick is on a body the isolation hides");
+        pick(&mut h);
+        assert!(!picking(&h) && context::isolated(&h.app));
+        pick(&mut h);
+        assert!(!context::isolated(&h.app));
+        plane(&mut h, 0);
+        assert!(!picking(&h) && context::isolated(&h.app));
+        plane(&mut h, 4);
+        pick(&mut h);
+        assert!(!context::isolated(&h.app));
+        cancel(&mut h.app);
+        h.frames(3);
+        assert!(context::isolated(&h.app));
+        // With the design shown, neither the tool nor its pick rebuilds what is drawn around the Form.
+        h.app.run("form.prototype.isolate", json!({"isolated":false})).unwrap();
+        h.frames(3);
+        let shown = context::key(&h.app);
+        start(&mut h.app, Mode::MakeSymmetric);
+        plane(&mut h, 4);
+        pick(&mut h);
+        assert!(picking(&h));
+        assert_eq!(context::key(&h.app), shown);
+        cancel(&mut h.app);
     }
     #[test]
     fn late_results_cannot_replace_a_cancelled_and_reopened_tool() {

@@ -79,6 +79,28 @@ and segments, or **CAD diagnostics** to run a CAD check.
    forms the loop can continue through aligned T-junctions and existing fine
    seams. Compatible mirrored strips insert together. Clicking accepts the
    preview as one transaction, and Undo restores the previous hierarchy.
+   With **Whole edge loop** on, **Position** is **Middle** by default. Choose
+   **At cursor** to insert the loop where you point: hover an edge, and the
+   preview shows the loop that crosses it there. The position snaps to whole
+   percent and to the exact middle, and a label at the cursor shows the
+   percentage from the nearer end. Type a **Distance** such as `25 %` or `12 mm`
+   to keep the position fixed from the end nearest the cursor. A percentage is
+   a share of the edge's parameter, a length is measured along the edge; on a
+   strongly bent edge 25 % can lie at about 21 % of the length.
+   On a refined Form the loop's points land at the chosen place. The surface
+   between them stays when the loop is in the middle, and otherwise moves
+   slightly. An unrefined Form splits its cage edges at that percentage, which
+   moves the surface: the loop lands where the preview shows it, often further
+   from the end than the length you typed, and the label then shows both. When
+   the length must hold, first refine all faces along the loop equally. Where
+   they are refined to different depths, only some positions work; the panel
+   says which, and the Form stays as it was. With mirror symmetry the mirrored
+   loop is inserted in the same Undo step, on an unrefined Form too. On a
+   refined Form an edge that crosses the mirror plane takes a loop only in its
+   middle, and a loop whose mirrored loop cuts the same face in the other
+   direction, as across a diagonal mirror plane, is refused.
+   The browser does not compute the whole loop's preview, at either Position:
+   there the click inserts the loop without one, and Undo takes it back.
 5. Choose **Finish Form** to save the editable feature, or **Cancel Form**
    to discard the editing session. Edit the saved timeline feature to reopen it.
 
