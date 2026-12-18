@@ -10662,6 +10662,12 @@ mod tests {
         run(&mut source, "file.save", json!({"path": part}));
         let placed = boxes(&source);
         assert_eq!(placed.len(), 3, "{placed:?}");
+        // Whether every mesh body is drawn from one definition: the triangles are built once.
+        let built_once = |s: &Session| {
+            let world = s.world_state().unwrap();
+            let definitions: Vec<Option<usize>> = world.bodies.iter().filter(|b| b.body.is_mesh()).map(|b| b.placed_definition()).collect();
+            definitions[0].is_some() && definitions.iter().all(|d| *d == definitions[0])
+        };
 
         let mut assembly = Session::default();
         let inserted = run(&mut assembly, "component.insert_design", json!({"path": part}));
@@ -10676,6 +10682,7 @@ mod tests {
         }
         assert_eq!(held.iter().filter(|mesh| mesh.placement.is_some()).count(), 2, "the copies moved from the first have a placement");
         assert_eq!(boxes(&assembly), placed, "the copies stand where the design has them");
+        assert!(built_once(&assembly), "the copy left in place and the moved ones share one definition");
 
         // Saved, the triangles are one mesh entry; opened again, the copies share them and stand
         // where they did.
@@ -10689,6 +10696,11 @@ mod tests {
         let held = link_meshes(&reopened, comp, &reopened.doc.links[&comp]);
         assert!(held.iter().all(|mesh| std::sync::Arc::ptr_eq(&mesh.positions, &held[0].positions)), "read again, the copies share their triangles");
         assert_eq!(boxes(&reopened), placed);
+        // The opened model is the one the file saved; built again from the file's arrays, the
+        // copies share one definition as they did.
+        run(&mut reopened, "timeline.compute_all", json!({}));
+        assert_eq!(boxes(&reopened), placed);
+        assert!(built_once(&reopened), "read again and built anew, the copies share one definition");
     }
 
     /// A mesh the user moved into a linked component is the user's, not the link's: Update Links
