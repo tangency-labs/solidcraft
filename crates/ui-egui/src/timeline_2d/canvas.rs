@@ -2238,6 +2238,19 @@ fn affected_components(doc: &Document, f: &Feature, states: Option<(&[ModelBody]
         }
     }
 
+    for fid in f.kind.feature_body_ids() {
+        if let Some(feat) = doc.feature(fid.0) {
+            comps.insert(feat.component);
+        }
+        if let Some(state) = final_state {
+            for name in state.feature_body_names(fid.0) {
+                if let Some(cid) = resolve_body(name) {
+                    comps.insert(cid);
+                }
+            }
+        }
+    }
+
     match &f.kind {
         FeatureKind::Combine { target, tools, .. } => {
             if let Some(cid) = resolve_body(target.as_ref()) {
@@ -2392,5 +2405,18 @@ mod tests {
         let rows = [0, 10, 20, 30];
         assert_eq!(occupied_rows(&col, |&id| (id == 2).then_some(&[10][..]), &rows), Some(0..=3));
         assert_eq!(occupied_rows(&col, |&id| Some(if id == 2 { &[10] } else { &[30] }), &rows), Some(1..=3));
+    }
+
+    #[test]
+    fn feature_body_refs_report_upstream_components_even_without_model_states() {
+        let mut s = solidcraft_engine_app::session();
+        let comp = s.execute("component.create", &serde_json::json!({"name": "Sub", "activate": true})).unwrap()["component"].as_u64().unwrap();
+        s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10, "body_name": "SubBox", "name": "SubMaker"})).unwrap();
+        s.execute("component.activate", &serde_json::json!({"component": 0})).unwrap();
+        s.execute("solid.move", &serde_json::json!({"body_features": ["SubMaker"], "translate": [5, 0, 0], "name": "RootMove"})).unwrap();
+        let mv = s.doc.find_feature("RootMove").unwrap();
+        let comps = affected_components(&s.doc, mv, None, None);
+        assert!(comps.contains(&0), "includes feature's own component: {comps:?}");
+        assert!(comps.contains(&comp), "includes component of referenced body_features: {comps:?}");
     }
 }
