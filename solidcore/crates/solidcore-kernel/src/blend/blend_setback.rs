@@ -145,6 +145,51 @@ pub use scale::{certified_scale, CertifiedScale};
 
 const OP: &str = "blend::blend_setback";
 
+std::thread_local! {
+    /// The stop flag of the search attempt this thread works on ([`with_attempt_stop`]).
+    static ATTEMPT_STOP: core::cell::RefCell<Option<std::sync::Arc<core::sync::atomic::AtomicBool>>> =
+        const { core::cell::RefCell::new(None) };
+}
+
+/// `f` with `stop` as this thread's attempt stop flag ([`attempt_stopped`]), the one before
+/// put back after. [`certified_scale`]'s search runs an attempt it may not need so (a
+/// node of its look-ahead whose ancestors' verdicts have turned the path away from it): the
+/// attempt's programmes and degrees poll the flag and give up with
+/// [`SolidError::Cancelled`], an answer nobody reads.
+pub(crate) fn with_attempt_stop<R>(
+    stop: std::sync::Arc<core::sync::atomic::AtomicBool>,
+    f: impl FnOnce() -> R,
+) -> R {
+    /// Puts the flag before back when dropped: on return and on a panic out of `f` alike, so
+    /// a later fill on this thread never reads a stopped attempt's flag.
+    struct Restore(Option<std::sync::Arc<core::sync::atomic::AtomicBool>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0.take();
+            ATTEMPT_STOP.with(|s| *s.borrow_mut() = before);
+        }
+    }
+    let _restore = Restore(ATTEMPT_STOP.with(|s| s.replace(Some(stop))));
+    f()
+}
+
+/// Whether this thread's attempt has been told to stop ([`with_attempt_stop`]); false where
+/// no attempt flag is set (every fill but a look-ahead attempt of the scale search).
+pub(crate) fn attempt_stopped() -> bool {
+    ATTEMPT_STOP.with(|s| {
+        s.borrow()
+            .as_ref()
+            .is_some_and(|f| f.load(core::sync::atomic::Ordering::Relaxed))
+    })
+}
+
+/// The error of an attempt told to stop ([`attempt_stopped`]).
+fn attempt_stop_error() -> SolidError {
+    SolidError::Cancelled {
+        operation: "blend::blend_setback: a search attempt off the search's path",
+    }
+}
+
 /// An index or size past a table of the setback fill ([`WHY_TABLE`], status `SM_ERR`): one
 /// condition at every index helper and size step of the fill and its child modules. Cold
 /// and out of line, so that the helpers ([`el`], [`el_ref`], [`el_mut`]) stay small enough to

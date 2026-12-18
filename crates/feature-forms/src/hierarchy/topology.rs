@@ -1,7 +1,7 @@
 //! Logical deletion and region merging preserve all evaluator control identities.
 use super::*;
 
-fn edge_uses(faces: &[Vec<usize>]) -> BTreeMap<(usize, usize), Vec<usize>> {
+pub(crate) fn edge_uses(faces: &[Vec<usize>]) -> BTreeMap<(usize, usize), Vec<usize>> {
     let mut uses: BTreeMap<_, Vec<_>> = BTreeMap::new();
     for (id, face) in faces.iter().enumerate() {
         for (&a, &b) in face.iter().zip(face.iter().cycle().skip(1)).take(face.len()) {
@@ -740,9 +740,9 @@ impl Hierarchy {
         let [a, b] = endpoints.map(|uv| uv[varying] as f64);
         let value = a + (b - a) * fraction;
         if value.fract() != 0.0 || !(0.0..=GRID as f64).contains(&value) || ((value - a) / (b - a)) != fraction {
-            return Err(bad(
-                "mixed-depth Insert Loop currently needs an exact aligned dyadic station; arbitrary-fraction corridor solving is not implemented yet",
-            ));
+            let steps = (b - a).abs();
+            let possible = if steps < 2.0 { "cannot cut this edge".into() } else { format!("can only cut this edge in steps of 1/{steps}") };
+            return Err(bad(&format!("the faces along this loop are refined to different depths, so it {possible}")));
         }
         let root = leaf.root;
         let entry = segment.uv[0][1 - varying];
