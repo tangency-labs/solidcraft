@@ -1834,6 +1834,26 @@ fn outline_edge(body: &str, f: &Feature) -> Option<String> {
     ))
 }
 
+/// What a cut in a flat panel says when its walls lean to the panel: the sheet is cut square
+/// through its thickness, so more material leaves it than the cut shows.
+const SLANTED_CUT: &str =
+    " is not square to the sheet. Sheet metal is cut square through its thickness, so this removes more material than the slanted cut shows";
+
+/// The warning of `feature`'s cut in the sheet `body` whose walls lean to a flat panel.
+pub(crate) fn slanted_cut_warning(body: &str, feature: &str) -> String {
+    format!("`{body}`: {feature}{SLANTED_CUT}")
+}
+
+/// A slanted cut's warning ([`slanted_cut_warning`]) read back from its text: the text before it
+/// (other notes of the same feature), the body, the feature, and the text after it. `None` for
+/// any other text.
+pub fn slanted_cut_parts(text: &str) -> Option<(&str, &str, &str, &str)> {
+    let (head, after) = text.split_once(SLANTED_CUT)?;
+    let (rest, feature) = head.rsplit_once("`: ")?;
+    let (before, body) = rest.rsplit_once('`')?;
+    Some((before, body, feature, after))
+}
+
 /// What [`absorb`] made of a sheet: the sheet read with its body built again, or why the sheet
 /// can't hold the change.
 pub(crate) enum Absorbed {
@@ -2852,6 +2872,17 @@ mod tests {
 
     /// How near points are one, as a body reads them.
     const NEAR: f64 = 1e-6;
+
+    /// A slanted cut's warning reads back to its body and feature, after other notes and before
+    /// more, and no other text reads as one.
+    #[test]
+    fn a_slanted_cuts_warning_reads_back_to_its_body_and_feature() {
+        let warning = super::slanted_cut_warning("Plate", "Hole1");
+        assert_eq!(crate::slanted_cut_parts(&warning), Some(("", "Plate", "Hole1", "")));
+        let joined = format!("An earlier note; {warning}; a later note");
+        assert_eq!(crate::slanted_cut_parts(&joined), Some(("An earlier note; ", "Plate", "Hole1", "; a later note")));
+        assert_eq!(crate::slanted_cut_parts("`Plate`: Hole1 is not square to the sheet"), None);
+    }
 
     /// A rip's edge as a wall's end has it in the wall's chart: x = 1, y 0..−34.
     fn edge() -> Seg2 {

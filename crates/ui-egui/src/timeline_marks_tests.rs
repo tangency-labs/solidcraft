@@ -64,6 +64,18 @@ fn marked_by(app: &mut SolveApp, draw: fn(&mut SolveApp, &mut egui::Ui), prefix:
 }
 
 #[test]
+fn a_slanted_cut_warning_in_a_sheet_is_translated_in_the_timeline() {
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("de");
+    let warning = "`Plate`: Vent is not square to the sheet. Sheet metal is cut square through its thickness, so this removes more material than the slanted cut shows";
+    let shown = crate::i18n::tr_diagnostic(warning);
+    assert_ne!(shown, warning);
+    assert!(shown.contains("`Plate`") && shown.contains("Vent"), "{shown}");
+    let joined = format!("An earlier note; {warning}");
+    assert_eq!(crate::i18n::tr_diagnostic(&joined), format!("An earlier note; {shown}"));
+}
+
+#[test]
 fn a_failed_feature_is_marked_in_the_bottom_timeline() {
     let mut app = failing_sample();
     let want = features(&app);

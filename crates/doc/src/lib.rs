@@ -178,6 +178,7 @@ pub use sheet_surface_convert::recognized_gap;
 pub use sheet_surface_cuts::Countersink;
 pub use sheet_surface_cuts::Loose;
 pub use sheet_surface_cuts::Recess;
+pub use sheet_surface_cuts::slanted_cut_parts;
 pub use sheet_surface_features::{CornerJoinKind, CornerJoinParams, SheetEdgeName};
 pub use sheet_surface_features::{HEM_STOPS_AT_BEND, OUTSIDE_BEND_OPEN};
 pub use sheet_surface_profile::PROFILE_OFF_PLANE;

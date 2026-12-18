@@ -14179,13 +14179,7 @@ fn absorb_sheet_cuts(
         // A cut whose walls aren't square to the panel goes through it as its shadow: more than
         // the cut took leaves the sheet, and its body is built without it (#34076).
         if slanted {
-            append_warning(
-                warning,
-                format!(
-                    "`{}`: {} is not square to the sheet. Sheet metal is cut square through its thickness, so this removes more material than the slanted cut shows",
-                    sk.body, f.name
-                ),
-            );
+            append_warning(warning, crate::sheet_surface_cuts::slanted_cut_warning(&sk.body, &f.name));
         }
         // Read back, the sheet and its holes are the body's again.
         sk.scaled = None;
