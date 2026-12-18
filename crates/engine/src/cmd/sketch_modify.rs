@@ -1243,11 +1243,14 @@ fn release_trim_offsets(sk: &mut Sketch, doc: &mut TrimDoc<'_>, ci: usize, at: V
     Ok(released)
 }
 
-/// Release the offset associations at `affected` (indices into `sk.offsets`, without a
-/// topology) into ordinary curves that still follow their sources: each line stays parallel to
-/// its source at the offset's distance, as a point-line dimension, and each arc keeps its
-/// source's centre with the gap between their radii dimensioned. The dimensions keep the
-/// offset's driving parameter; without one, the stored distance stays a fixed distance.
+/// Release the offset associations at `affected` (indices into `sk.offsets`) into ordinary
+/// curves that still follow their sources: each line stays parallel to its source at the
+/// offset's distance, as a point-line dimension, and each arc keeps its source's centre with the
+/// gap between their radii dimensioned. The dimensions keep the offset's driving parameter;
+/// without one, the stored distance stays a fixed distance. A convex offset (one with a
+/// topology) pairs each source with its role's curve; a corner round its inset has used up
+/// (a retired role) leaves the two lines on either side meeting at a sharp corner, whose two
+/// points are held together (#34674).
 fn release_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, mut affected: Vec<usize>, cmd: &str) -> Result<Vec<String>> {
     affected.sort_unstable();
     affected.dedup();
@@ -1266,7 +1269,7 @@ fn release_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, mut affected
             .iter()
             .find(|c| {
                 matches!(&c.kind,
-            ConstraintKind::OffsetDistance { output, .. } if record.outputs.contains(output))
+            ConstraintKind::OffsetDistance { output, .. } if record.owns_output(output))
             })
             .cloned();
         let value = match dimension.as_ref().map(|c| &c.kind) {
@@ -1274,7 +1277,7 @@ fn release_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, mut affected
             _ => record.distance.abs(),
         };
         let kept_param = dimension.as_ref().filter(|c| c.kind.value().is_none_or(|v| v >= 0.0)).and_then(|c| c.param.clone());
-        sk.constraints.retain(|c| !matches!(&c.kind, ConstraintKind::OffsetDistance { output, .. } if record.outputs.contains(output)));
+        sk.constraints.retain(|c| !matches!(&c.kind, ConstraintKind::OffsetDistance { output, .. } if record.owns_output(output)));
         for output in &record.outputs {
             let target = sk.curve_index(output).ok_or_else(|| bad(cmd, "missing offset line"))?;
             let points = sk.curves.get(target).map(|c| c.kind.point_ids()).unwrap_or_default();
@@ -1287,7 +1290,26 @@ fn release_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, mut affected
                 }
             }
         }
-        for (index, ((source, _), output)) in record.sources.iter().zip(&record.outputs).enumerate() {
+        let pairs: Vec<(&String, &String)> = match &record.topology {
+            Some(topology) => {
+                for role in topology.roles.iter().filter(|role| role.retired) {
+                    if let (Some(p), Some(q)) = (sk.point_index(&role.start), sk.point_index(&role.end))
+                        && p != q
+                    {
+                        add_c(sk, ConstraintKind::Coincident { p, q })?;
+                    }
+                }
+                record
+                    .sources
+                    .iter()
+                    .zip(&topology.roles)
+                    .filter(|(_, role)| !role.retired)
+                    .map(|((source, _), role)| (source, &role.output))
+                    .collect()
+            }
+            None => record.sources.iter().zip(&record.outputs).map(|((source, _), output)| (source, output)).collect(),
+        };
+        for (index, (source, output)) in pairs.into_iter().enumerate() {
             let source = sk.curve_index(source).ok_or_else(|| bad(cmd, "missing offset source"))?;
             let target = sk.curve_index(output).ok_or_else(|| bad(cmd, "missing offset line"))?;
             let kind = match sk.curves.get(target).map(|c| &c.kind) {
@@ -3131,10 +3153,19 @@ fn refuse_offset_corner(sk: &Sketch, p: &Value, cmd: &str) -> Result<()> {
 
 /// A fillet or chamfer at a corner of an offset's output releases the offset first (#8903): its
 /// curves become ordinary lines and arcs that keep following their sources at the offset's
-/// distance (see [`release_offsets`]), so the corner can be cut like any other. Offsets of
-/// smooth convex boundaries, free-form offsets and chains with circles keep their association,
-/// and [`refuse_offset_corner`] still refuses their corners.
-fn release_corner_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, corners: &[Value], cmd: &str) -> Result<Vec<String>> {
+/// distance (see [`release_offsets`]), so the corner can be cut like any other. An offset of a
+/// smooth convex boundary (a rounded outline) is released the same way (#34674): inset past its
+/// corner rounds, its corners are sharp, and refusing them left Break as the only way to round
+/// them. A feature that takes its boundary as a profile by the association keeps those curves
+/// (`sketch` is the design sketch edited, `None` on a sheet). Free-form offsets and chains with
+/// circles keep their association, and [`refuse_offset_corner`] still refuses their corners.
+fn release_corner_offsets(
+    sk: &mut Sketch,
+    doc: &mut solidcraft_doc::Document,
+    sketch: Option<u64>,
+    corners: &[Value],
+    cmd: &str,
+) -> Result<Vec<String>> {
     let mut at: Vec<String> = Vec::new();
     for q in corners {
         match str_(q, "point").and_then(|r| sk.resolve_point(r)) {
@@ -3145,19 +3176,25 @@ fn release_corner_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, corne
     let line_or_arc = |id: &String| {
         sk.curve_index(id).and_then(|i| sk.curves.get(i)).is_some_and(|c| matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. }))
     };
-    let affected = sk
+    let affected: Vec<usize> = sk
         .offsets
         .iter()
         .enumerate()
         .filter(|(_, o)| {
-            o.topology.is_none()
-                && o.sources.len() == o.outputs.len()
+            o.sources.len() == o.topology.as_ref().map_or(o.outputs.len(), |t| t.roles.len())
                 && o.outputs.iter().any(|id| at.contains(id))
                 && o.outputs.iter().all(line_or_arc)
                 && o.sources.iter().all(|(id, _)| line_or_arc(id))
         })
         .map(|(i, _)| i)
         .collect();
+    if let Some(sketch) = sketch {
+        let associations: Vec<String> =
+            affected.iter().filter_map(|i| sk.offsets.get(*i)).filter_map(|o| o.topology.as_ref()).map(|t| t.id.clone()).collect();
+        for association in &associations {
+            freeze_offset_profiles(doc, sketch, sk, association, cmd)?;
+        }
+    }
     release_offsets(sk, doc, affected, cmd)
 }
 
@@ -3984,6 +4021,8 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         return reply(cmd, rounded);
     }
     let on_sheet = s.sheet_sketching();
+    // The design sketch edited, whose features' offset-boundary profiles a released offset freezes.
+    let design_sketch = if on_sheet { None } else { Some(sketch_store::target(s, p, cmd)?) };
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         for q in &corners {
             refuse_group_corner(sk, q, cmd)?;
@@ -4006,7 +4045,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         for q in &corners {
             refuse_group_corner(sk, q, cmd)?;
         }
-        let released = release_corner_offsets(sk, doc, &corners, cmd)?;
+        let released = release_corner_offsets(sk, doc, design_sketch, &corners, cmd)?;
         let corners = cut_crossing_circles(sk, corners, cmd)?;
         let pname = if on_sheet { r_expr.to_string() } else { doc.new_model_param(&r_expr, &super::sketch::drawn_unit(doc, &r_expr))? };
         // The arcs by id: a fillet that takes a whole line removes it, which renumbers the curves.
@@ -4572,6 +4611,8 @@ fn chamfer_dimension_binding(doc: &mut solidcraft_doc::Document, on_sheet: bool,
 fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: ChamferSecond) -> Result<Value> {
     let corners = corner_list(p, cmd)?;
     let on_sheet = s.sheet_sketching();
+    // The design sketch edited, whose features' offset-boundary profiles a released offset freezes.
+    let design_sketch = if on_sheet { None } else { Some(sketch_store::target(s, p, cmd)?) };
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         for q in &corners {
             refuse_group_corner(sk, q, cmd)?;
@@ -4581,7 +4622,7 @@ fn chamfer(s: &mut Session, p: &Value, cmd: &str, distance: f64, second: Chamfer
         for q in &corners {
             refuse_group_corner(sk, q, cmd)?;
         }
-        let released = release_corner_offsets(sk, doc, &corners, cmd)?;
+        let released = release_corner_offsets(sk, doc, design_sketch, &corners, cmd)?;
         // Every corner is cut alike, in one edit: a corner that can't be cut refuses them all.
         // A corner named twice (its point, then its two lines, say) would be cut again where
         // the first cut left a new corner, so it is refused. Two lines that share no end are
