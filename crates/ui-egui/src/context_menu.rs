@@ -1927,6 +1927,11 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
         act("ui.revolveSketch", "Revolve", "revolve").with(json!({ "sketch": id })).on(has_profiles && !editing),
         Item::sep(),
         rule.one(act("ui.editSketch", "Edit Sketch", "sketch").with(json!({ "sketch": id })).on(!editing)),
+        rule.one(
+            act("ui.editSketchInPlace", tr!(app, "sketch.edit_in_place"), "sketch")
+                .with(json!({ "sketch": id }))
+                .on(app.can_edit_sketch_in_place(id)),
+        ),
         // Near the top, so its list has room beside it in a small window.
         used_by_item(app, id),
         draw,

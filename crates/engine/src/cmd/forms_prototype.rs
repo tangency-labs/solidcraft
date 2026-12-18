@@ -109,7 +109,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         )),
     CommandSpec::new("form.prototype.insert_loop","Insert Form Edge Loop",crate::checked!("form.prototype.insert_loop",insert_loop)).icon("edit")
         .noundo().doc_only().contract(&INSERT_LOOP).output(output_schema_for::<params::Reply>)
-        .params("Use edge: [a,b] and fraction?: interior 0..1 (0.5), or face: active hierarchical leaf and axis: U=0/V=1 for its midpoint. tolerance?: hierarchical CAD fit tolerance in mm. Insert an edge ring or open strip. Compatible mirrored strips retain source details. Mixed-depth cuts follow exact aligned stations and existing fine seams; arbitrary mixed-depth fractions and conflicting mirror cuts remain unsupported."),
+        .params("Use edge: [a,b] and fraction?: interior 0..1 (0.5), or face: active hierarchical leaf and axis: U=0/V=1 for its midpoint. tolerance?: hierarchical CAD fit tolerance in mm. Insert an edge ring or open strip. fraction starts at edge[0] on a refined Form and at the lower vertex ID on an unrefined one. With mirror symmetry the mirrored loop is inserted too. Compatible mirrored strips retain source details. Faces refined to different depths take a cut only at exact aligned stations and existing fine seams: refine all faces along the loop equally for any other fraction. On a refined Form an edge that crosses the mirror plane takes only 0.5, and a loop whose mirrored loop cuts the same face in the other direction is refused."),
     CommandSpec::new("form.prototype.refine", "Refine Form Faces", crate::checked!("form.prototype.refine", refine)).icon("edit")
         .noundo().doc_only().contract(&REFINE).output(output_schema_for::<params::Reply>)
         .params("faces: active logical IDs; counts?: [U,V], powers of two 1..16. Shape-preserving local leaves over nested uniform evaluation and sparse hierarchical detail."),
@@ -4718,6 +4718,60 @@ mod tests {
     }
 
     #[test]
+    fn a_base_loop_off_the_middle_cuts_its_mirror_image_in_the_same_undo_step() {
+        let points = |s: &Session| s.forms_prototype.as_ref().unwrap().cage.points.clone();
+        // Where the cage edge along X through the +Y +Z corner between `from` and `to` is cut, as x.
+        let cuts = |s: &Session, old: usize| {
+            let mut x: Vec<f64> = points(s)[old..].iter().filter(|p| p.y > 1.0 && p.z > 1.0).map(|p| p.x).collect();
+            x.sort_by(f64::total_cmp);
+            x
+        };
+        let near = |given: Vec<f64>, expected: &[f64]| {
+            assert!(given.len() == expected.len() && given.iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-9), "{given:?} {expected:?}");
+        };
+        // The cage reaches further out than the 60 mm box, so the stations are stated from its own corner.
+        for (spans, fraction, symmetric) in [(1, 0.3, true), (1, 0.7, true), (1, 0.5, true), (2, 0.3, true), (2, 0.5, true), (1, 0.3, false)] {
+            let mut s = Session::default();
+            s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[60,30,30],"segments":[spans,1,1],"levels":0})).unwrap();
+            if symmetric {
+                s.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+            }
+            let f = s.forms_prototype.as_ref().unwrap();
+            let old = f.cage.points.clone();
+            let outer = old.iter().map(|p| p.x).fold(0.0, f64::max);
+            let seed = f.cage.edges().unwrap().into_iter().find(|&[a, b]| {
+                let (p, q) = (old[a], old[b]);
+                p.x != q.x && p.y > 1.0 && p.z > 1.0 && q.y > 1.0 && q.z > 1.0 && p.x.max(q.x) > 1.0
+            });
+            let seed = seed.unwrap();
+            let before = f.definition();
+            let undo = f.inspect()["undo"].as_u64().unwrap();
+            let reply = s.execute("form.prototype.insert_loop", &json!({"edge":seed,"fraction":fraction})).unwrap();
+            let [low, high] = seed.map(|id| old[id].x);
+            let station = low + fraction * (high - low);
+            match (symmetric, fraction, spans) {
+                (false, ..) | (_, 0.5, 1) => near(cuts(&s, old.len()), &[station]),
+                _ => near(cuts(&s, old.len()), &[-station.abs(), station.abs()]),
+            }
+            assert!(station.abs() < outer);
+            // Each ring has four points and four seams.
+            let rings = cuts(&s, old.len()).len();
+            assert_eq!(points(&s).len(), old.len() + 4 * rings);
+            assert_eq!(reply["loop_seams"].as_array().unwrap().len(), 4 * rings);
+            let f = s.forms_prototype.as_ref().unwrap();
+            assert_eq!(&f.cage.points[..old.len()], old.as_slice());
+            assert_eq!(f.symmetry.is_some(), symmetric);
+            assert_eq!(f.inspect()["undo"].as_u64().unwrap(), undo + 1);
+            s.execute("form.prototype.undo", &json!({})).unwrap();
+            assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), before);
+            for fraction in [json!(0), json!(1), json!(-0.2), json!(null)] {
+                assert!(s.execute("form.prototype.insert_loop", &json!({"edge":seed,"fraction":fraction})).is_err(), "{fraction}");
+            }
+            assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), before);
+        }
+    }
+
+    #[test]
     fn make_symmetric_reads_planes_and_faces_of_a_moved_component_where_they_are_shown() {
         use solidcraft_kernel::api::record::Vec3;
         let setup = || {
@@ -5380,12 +5434,16 @@ mod tests {
         let before = s.forms_prototype.as_ref().unwrap().inspect();
         let recovery = crate::recovery::capture_bytes(&s).unwrap();
         let refusal = s.execute("form.prototype.insert_loop", &json!({"edge":seed,"fraction":0.3})).unwrap_err();
-        assert!(refusal.to_string().contains("aligned dyadic"), "{refusal}");
+        assert!(refusal.to_string().contains("can only cut this edge in steps of 1/8"), "{refusal}");
         for parameters in [json!({"edge":[99999,99998]}), json!({"edge":seed,"fraction":0}), json!({"edge":seed,"fraction":1})] {
             assert!(s.execute("form.prototype.insert_loop", &parameters).is_err());
         }
         assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), before);
         assert_eq!(crate::recovery::capture_bytes(&s).unwrap(), recovery);
+        for step in 1..8 {
+            s.execute("form.prototype.insert_loop", &json!({"edge":seed,"fraction":f64::from(step) / 8.0})).unwrap();
+            s.execute("form.prototype.undo", &json!({})).unwrap();
+        }
 
         let mut symmetric = Session::default();
         symmetric.execute("form.prototype.create", &json!({"segments":[1,1,1],"levels":0})).unwrap();
@@ -5396,9 +5454,29 @@ mod tests {
         let before = symmetric.forms_prototype.as_ref().unwrap().inspect();
         let recovery = crate::recovery::capture_bytes(&symmetric).unwrap();
         let refusal = symmetric.execute("form.prototype.insert_loop", &json!({"edge":seed,"fraction":0.3})).unwrap_err();
-        assert!(refusal.to_string().contains("aligned dyadic"), "{refusal}");
+        assert!(refusal.to_string().contains("can only cut this edge in steps of 1/"), "{refusal}");
         assert_eq!(symmetric.forms_prototype.as_ref().unwrap().inspect(), before);
         assert_eq!(crate::recovery::capture_bytes(&symmetric).unwrap(), recovery);
+    }
+
+    /// With faces refined to different depths, where 1/4 works on other edges.
+    #[test]
+    fn an_edge_across_the_mirror_plane_of_a_refined_form_takes_a_loop_only_in_its_middle() {
+        let mut symmetric = Session::default();
+        symmetric.execute("form.prototype.create", &json!({"segments":[1,1,1],"levels":0})).unwrap();
+        symmetric.execute("form.prototype.symmetry", &json!({"axis":0})).unwrap();
+        symmetric.execute("form.prototype.refine", &json!({"faces":[0],"counts":[2,2]})).unwrap();
+        let f = symmetric.forms_prototype.as_ref().unwrap();
+        let partners = &f.symmetry.as_ref().unwrap().partners;
+        let sides = f.logical.faces.iter().flat_map(|face| face.iter().zip(face.iter().cycle().skip(1)));
+        let crossing: std::collections::BTreeSet<_> = sides.filter(|&(&a, &b)| a < b && partners[a] == b).map(|(&a, &b)| [a, b]).collect();
+        assert!(!crossing.is_empty());
+        for edge in crossing {
+            let refusal = symmetric.execute("form.prototype.insert_loop", &json!({"edge":edge,"fraction":0.25})).unwrap_err();
+            assert!(refusal.to_string().contains("crosses the mirror plane"), "{refusal}");
+            symmetric.execute("form.prototype.insert_loop", &json!({"edge":edge,"fraction":0.5})).unwrap();
+            symmetric.execute("form.prototype.undo", &json!({})).unwrap();
+        }
     }
 
     #[test]
@@ -5638,7 +5716,7 @@ mod tests {
             let inspect = f.inspect();
             let recovery = crate::recovery::capture_bytes(&s).unwrap();
             let refusal = s.execute("form.prototype.insert_loop", &json!({"edge":seed,"fraction":0.3})).unwrap_err();
-            assert!(refusal.to_string().contains("different stations"), "{refusal}");
+            assert!(refusal.to_string().contains("crosses the mirror plane"), "{refusal}");
             assert_eq!(s.forms_prototype.as_ref().unwrap().definition(), before);
             assert_eq!(s.forms_prototype.as_ref().unwrap().inspect(), inspect);
             assert_eq!(crate::recovery::capture_bytes(&s).unwrap(), recovery);
