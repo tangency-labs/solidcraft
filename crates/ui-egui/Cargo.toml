@@ -16,7 +16,7 @@ workspace = true
 default = ["usage-stats", "solidcore", "mesh-convert", "cadir"]
 # solidcore, the kernel we ship (crates/kernel's `solidcore`); off in the kernel stub build
 # (`cargo xtask kernel-stub`, docs/design/kernel-layer.md §3).
-solidcore = ["solidcraft-kernel/solidcore", "solidcraft-engine-app/solidcore"]
+solidcore = ["solidcraft-kernel/solidcore", "solidcraft-engine/solidcore"]
 # The engine's Convert Mesh Standard method and exact FreeCAD/Rhino/OpenUSD/IGES bodies, both
 # still on solidcore: defaults, so the UI's own build and tests have them (the workspace dependency
 # leaves them off, the app roots turn them on), and the kernel stub build's `--no-default-features
@@ -53,7 +53,6 @@ cad-values = { workspace = true }
 solidcraft-kernel = { workspace = true }
 # plugins: the UI installs and runs plugins and starts their screens (`plugin_screens.rs`).
 solidcraft-engine = { workspace = true, features = ["plugins"] }
-solidcraft-engine-app = { workspace = true }
 solidcraft-feature-forms = { workspace = true }
 solidcraft-control = { workspace = true }
 solidcraft-control-egui = { workspace = true }
