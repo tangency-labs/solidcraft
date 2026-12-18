@@ -348,7 +348,7 @@ pub fn app_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
             let measure = |text: &str| app_bar::chip_width(ui.ctx(), Some(text));
             let offers = app_bar::Offers {
                 update: crate::update::offered(app).map(|release| measure(&tr!("update.button_version", version = release.version()))),
-                managed: app.policy.managed_by().map(|label| measure(&label)),
+                managed: app.policy.managed_by().filter(|_| app.policy.show_managed_indicator()).map(|label| measure(&label)),
             };
             let card_shapes = customizing.then(|| [ui.painter().add(egui::Shape::Noop), ui.painter().add(egui::Shape::Noop)]);
             let mut out = ui
