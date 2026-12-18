@@ -35917,8 +35917,9 @@ fn eval_feature_kind(
             // the refusal alone counted the open edges, and users converted the same mesh again.
             // Only a refusal about the mesh's edges gets it (not closed, or facets that do not
             // pair): Repair mesh cannot fix another refusal, such as a tolerance out of range.
+            // A build without mesh repair (no `mesh-convert`) refuses the option, so it gets none.
             let open_hint = |error: DocError| {
-                if *repair || source.body.is_closed_mesh() {
+                if *repair || source.body.is_closed_mesh() || !cfg!(feature = "mesh-convert") {
                     return error;
                 }
                 const HINT: &str = "; turn on Repair mesh first (under Options), which fills holes and drops repeated facets, then convert again";
