@@ -132,6 +132,7 @@ pub(super) fn blend_consuming_faces(
         .length();
         Ok(Ok::<_, Error>(Some((swallowed, beyond, mids, tolerance))))
     })??;
+    eprintln!("CONSUME planned {:?}", planned.as_ref().map(|p| (&p.0, &p.1, p.2.len())));
     let Some((swallowed, beyond, mids, part_size)) = planned else {
         return Ok(None);
     };
@@ -193,6 +194,7 @@ pub(super) fn blend_consuming_faces(
         }
         Ok(Ok(Some(at.into_iter().collect::<Vec<usize>>())))
     })??;
+    eprintln!("CONSUME at {at:?}");
     let Some(at) = at else {
         return Ok(None);
     };
@@ -214,7 +216,7 @@ pub(super) fn blend_consuming_faces(
     ) {
         Ok(Blended { made, .. }) => made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-        Err(_) => return Ok(None),
+        Err(e) => { eprintln!("CONSUME blend err {e:?}"); return Ok(None) }
     };
     // the blend within the part as it was: what the heal added all taken off again
     let outside =
@@ -224,6 +226,7 @@ pub(super) fn blend_consuming_faces(
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Err(_) => return Ok(None),
         };
+    eprintln!("CONSUME outside {outside}");
     if !(outside.abs() <= OUTSIDE * part_size * part_size * part_size) {
         return Ok(None);
     }
