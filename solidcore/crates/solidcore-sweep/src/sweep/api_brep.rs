@@ -840,12 +840,51 @@ pub fn create_taper_extrude_along(
     // Sweep copies of the inputs: CreateTaperExtrude consumes the curves.
     let curve_copies = copy_curves_for_consuming_sweep(k, curves)?;
 
+    // Not upstream (#30493): the taper extrusion makes a line's wall a plane and an arc's a
+    // cone only for a profile square to ±Z. Off it, even 1e-6 rad (within the snap below), it
+    // fits B-splines to the walls, whose seams can fail the check (a 2° draft of a rounded
+    // rectangle 1e-4 rad off XY: vertex gaps of 8.4e-5 against 2e-5) or stall a shell of the
+    // result. A profile with any other given normal is moved rigidly to stand square to +Z on
+    // z = 0, extruded there, and the solid moved back: its walls stay the planes and cones
+    // they are on XY.
+    let given = normal;
+    let off_z = normal.x != 0.0 || normal.y != 0.0;
     let mut normal = if normal != Vec3::ZERO
         && crate::math::det::hypot(normal.x, normal.y) <= crate::math::EFF_ZERO_RAD
     {
         Vec3::new(0.0, 0.0, normal.z.signum())
     } else {
         normal
+    };
+    let curve_copies = if off_z {
+        match square_to_z(k, curve_copies, given)? {
+            Squared::Moved(curves, frame) => {
+                let mut z = Vec3::new(0.0, 0.0, 1.0);
+                let (brep, refusal) = PrimitiveModel::build_new(k, |pc, model| {
+                    pc.create_taper_extrude_with_refusal(
+                        model,
+                        PrimitiveModel::MAIN,
+                        curves,
+                        height,
+                        draft_angle_deg,
+                        end_caps,
+                        &mut z,
+                        corner,
+                    )
+                })?;
+                if let Some(mut refusal) = refusal {
+                    refusal.corner = frame.transform_point(refusal.corner);
+                    return Ok(TaperExtrude::Refused(refusal));
+                }
+                let mut brep = brep;
+                crate::topology::brep::p5::transform(k, &mut brep, &frame, None, false)?;
+                brep.refresh_cached_topology();
+                return Ok(TaperExtrude::Solid(brep));
+            }
+            Squared::AsGiven(curves) => curves,
+        }
+    } else {
+        curve_copies
     };
     let (mut brep, refusal) = PrimitiveModel::build_new(k, |pc, model| {
         pc.create_taper_extrude_with_refusal(
@@ -865,6 +904,56 @@ pub fn create_taper_extrude_along(
     // (not upstream: the port's cached topology fields, true for the caller)
     brep.refresh_cached_topology();
     Ok(TaperExtrude::Solid(brep))
+}
+
+/// A profile for [`create_taper_extrude_along`], moved square to +Z or as it was given.
+enum Squared {
+    /// The curves moved rigidly so the normal is +Z and the first curve starts at the
+    /// origin, and the placement that moves them (and what is built from them) back.
+    Moved(Vec<Curve>, Axis2Placement),
+    /// Curves one of which has no rigid move of its own
+    /// ([`Curve::transforms_by_itself`]), as they were.
+    AsGiven(Vec<Curve>),
+}
+
+/// `curves` (a profile with the non-zero `normal`) moved rigidly onto z = 0 with `normal`
+/// along +Z, about the first curve's start (#30493). The frame is orthonormal and
+/// right-handed, made from the normal alone (Duff et al., "Building an Orthonormal Basis,
+/// Revisited", 2017: no branch but the sign of z, no transcendental), so the same normal
+/// gives the same frame on every platform.
+///
+/// # Errors
+///
+/// `InvalidInput` for a normal without a usable length; those of [`Curve::ends`] and
+/// [`Curve::transform`].
+fn square_to_z(k: &Kernel, mut curves: Vec<Curve>, normal: Vec3) -> Result<Squared> {
+    if !curves.iter().all(Curve::transforms_by_itself) {
+        return Ok(Squared::AsGiven(curves));
+    }
+    let length = normal.length();
+    if !(length.is_finite() && length > 0.0) {
+        return Err(SolidError::invalid_input(
+            OP_TAPER,
+            "a normal without a usable length",
+        ));
+    }
+    let n = normal / length;
+    let sign = 1f64.copysign(n.z);
+    let a = -1.0 / (sign + n.z);
+    let b = n.x * n.y * a;
+    let x = Vec3::new(1.0 + sign * n.x * n.x * a, sign * b, -sign * n.x);
+    let y = Vec3::new(b, sign + n.y * n.y * a, -n.y);
+    let Some(first) = curves.first() else {
+        return Err(SolidError::invalid_input(OP_TAPER, "no curves"));
+    };
+    let o = first.ends(k)?.start;
+    // Back: q ↦ o + x q.x + y q.y + (x × y) q.z, x × y being n; there: its inverse.
+    let back = Axis2Placement::from_stored(o, x, y);
+    let there = back.invert();
+    for c in &mut curves {
+        c.transform(k, &there, None)?;
+    }
+    Ok(Squared::Moved(curves, back))
 }
 
 /// The solid swept by `curves_to_sweep` along `sweep_dir` over `sweep_dist`,
