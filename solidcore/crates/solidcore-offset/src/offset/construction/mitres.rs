@@ -2556,6 +2556,21 @@ pub fn build_raw_offset_surface(
                             )?
                             .map(|c| (c.0.clone(), c.1));
                         }
+                        if found.is_none() && v_start != v_end && p_start.distance(p_end) > sel_tol
+                        {
+                            let line = Curve::from(Line::from_points(p_start, p_end, 3));
+                            let line_ivl = line.natural_interval();
+                            let pa = surface_for_incidence_proof(k, &sa.extended_surface)?
+                                .unwrap_or_else(|| sa.extended_surface.clone());
+                            let pb = surface_for_incidence_proof(k, &sb.extended_surface)?
+                                .unwrap_or_else(|| sb.extended_surface.clone());
+                            let line_tol = sa.tolerance.max(sb.tolerance).max(tol).max(1e-3);
+                            if curve_on_surfaces(k, &line, line_ivl, [&pa, &pb], line_tol)? {
+                                edge_tol = edge_tol.max(line_tol);
+                                trim_tol = trim_tol.max(line_tol);
+                                found = Some((line, line_ivl));
+                            }
+                        }
                     }
                 }
                 found
