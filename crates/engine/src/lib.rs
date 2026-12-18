@@ -5216,13 +5216,16 @@ impl Session {
         }
         let limit = self.doc.marker.unwrap_or(self.doc.features.len()).min(self.doc.features.len());
         for (index, f) in self.doc.features.iter().enumerate() {
-            let Some(sources) = cmd::copy_sources_of(&f.kind) else {
+            let sources = cmd::copy_sources_of(self, Some(f.id), &f.kind);
+            let is_feature_move_copy =
+                matches!(&f.kind, solidcraft_doc::FeatureKind::Move { copy: true, body_features, .. } if !body_features.is_empty());
+            if sources.is_none() && !is_feature_move_copy {
                 continue;
-            };
-            let active_pairs =
-                (index < limit && !f.suppressed && self.model.result(f.id).is_some_and(|r| r.error.is_none() && !r.skipped && !r.stale))
-                    .then(|| cmd::copy_pairs_for(self, f.id, &sources).map(|pairs| pairs.into_iter().collect()))
-                    .flatten();
+            }
+            let active_pairs = sources
+                .as_deref()
+                .filter(|_| index < limit && !f.suppressed && self.model.result(f.id).is_some_and(|r| r.error.is_none() && !r.skipped && !r.stale))
+                .and_then(|sources| cmd::copy_pairs_for(self, f.id, sources).map(|pairs| pairs.into_iter().collect()));
             out.insert(f.id, (active_pairs, f.body_names.clone()));
         }
         out
@@ -5246,7 +5249,7 @@ impl Session {
             .iter()
             .take(limit)
             .filter(|f| !f.suppressed && previous_copies.contains_key(&f.id))
-            .filter_map(|f| Some((f.id, cmd::copy_sources_of(&f.kind)?)))
+            .filter_map(|f| Some((f.id, cmd::copy_sources_of(self, Some(f.id), &f.kind)?)))
             .collect();
         if candidates.is_empty() {
             return false;

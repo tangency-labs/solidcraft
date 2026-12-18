@@ -1058,7 +1058,7 @@ fn build_to(
                     if live_in_scratch.contains(&body_name) {
                         let rem_name = unique(&format!("{body_name} External Update"), &mut used_features, false);
                         let rem_id = scratch.doc_mut().add_feature_in(
-                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())] },
+                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())], body_features: Vec::new() },
                             Some(&rem_name),
                             into_comp,
                         )?;
@@ -1087,7 +1087,7 @@ fn build_to(
                             let into_comp = components.get(&comp_id).copied().unwrap_or(root);
                             let rem_name = unique(&format!("{body_name} External Remove"), &mut used_features, false);
                             let rem_id = scratch.doc_mut().add_feature_in(
-                                FeatureKind::Remove { bodies: vec![BodyName(new_name)] },
+                                FeatureKind::Remove { bodies: vec![BodyName(new_name)], body_features: Vec::new() },
                                 Some(&rem_name),
                                 into_comp,
                             )?;
@@ -1127,7 +1127,7 @@ fn build_to(
                     if live_in_scratch.contains(b_key) {
                         let rem_name = unique(&format!("{b_key} External Update"), &mut used_features, false);
                         let rem_id = scratch.doc_mut().add_feature_in(
-                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())] },
+                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())], body_features: Vec::new() },
                             Some(&rem_name),
                             into_comp,
                         )?;
@@ -1529,8 +1529,11 @@ fn build_to(
         .collect();
     if !moved_out.is_empty() {
         let name = unique("Assigned-out bodies", &mut used_features, origin.other_design);
-        let id =
-            scratch.doc_mut().add_feature_in(FeatureKind::Remove { bodies: moved_out.into_iter().map(BodyName).collect() }, Some(&name), root)?;
+        let id = scratch.doc_mut().add_feature_in(
+            FeatureKind::Remove { bodies: moved_out.into_iter().map(BodyName).collect(), body_features: Vec::new() },
+            Some(&name),
+            root,
+        )?;
         new_ids.push(id);
     }
     let mut left_out_face_appearances = BTreeSet::new();
@@ -1829,6 +1832,11 @@ fn build_to(
                 if !features.contains_key(&id.0) {
                     notices.push(format!("{} retains external feature reference {id}", feature.name));
                 }
+            }
+        }
+        for id in feature.kind.feature_body_ids() {
+            if !features.contains_key(&id.0) {
+                notices.push(format!("{} retains external feature reference {id}", feature.name));
             }
         }
         for expression in feature.kind.expressions() {
