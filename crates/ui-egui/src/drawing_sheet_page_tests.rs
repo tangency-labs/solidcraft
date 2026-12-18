@@ -2154,6 +2154,58 @@ fn dimension_tool_refuses_a_curve_it_cannot_dimension_with_a_reason() {
     assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before, "nothing is placed");
 }
 
+/// #33120: a circle the view shows as an ellipse (a tilted circle's edge) is a pick the Dimension tool
+/// takes, and pairs by its centre with a straight edge. A 60 x 40 x 10 block from the origin with a
+/// Ø16 boss on it centred at (30, 20): the isometric view draws the boss's top rim as an ellipse.
+/// Its centre is the block's centre in plan. An isometric view is an orthographic one whose screen
+/// axis runs along (x - y) / sqrt 2 or (x + y) / sqrt 2, and square to it the block's vertical
+/// edges stand upright; the extreme ones are at the block's corners, which are 50 / sqrt 2 =
+/// 35.36 from the centre either way (x - y runs -40 to 60 about the centre's 10, x + y runs 0 to
+/// 100 about 50). So a linear dimension from the leftmost vertical edge to the ellipse's centre,
+/// measured across the edge (horizontally), reads 35.36.
+#[test]
+fn dimension_tool_pairs_a_tilted_circle_by_its_centre_with_a_straight_edge() {
+    use crate::drawing_workspace::dimension::picked_shapes;
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    h.app.run("solid.cylinder", json!({"radius": 8, "height": 20, "base": [30, 20, 10], "axis": "Z", "operation": "join"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let iso = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "iso", "scale": "1:1", "position_mm": [200, 150]})).unwrap()["view"].clone();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
+    let shown = solidcraft_engine::drawing_scene::as_shown(&mut h.app.session, &drawing, drawing.sheets[0].id).unwrap();
+    // Each stroke the view draws as an edge: a point on it, where it starts and ends, and its middle.
+    let mut edges: Vec<(Vec2, Vec2, Vec2)> = Vec::new();
+    for item in shown.scene.groups.iter().flat_map(|g| &g.items) {
+        let Item::Stroke { path, .. } = item else { continue };
+        let (Some(first), Some(last)) = (path.first(), path.last()) else { continue };
+        let at = path[path.len() / 2].point_at(0.5);
+        let hit = h.app.run("drawing.scene.line", json!({"sheet": sheet, "point_mm": [at.x, at.y], "band_mm": 0.01})).unwrap();
+        if hit["line"]["view"] == iso && hit["line"]["source"]["kind"] == "edge" {
+            edges.push((at, first.point_at(0.0), last.point_at(1.0)));
+        }
+    }
+    // The boss's top rim: the highest stroke that closes on itself.
+    let rim = edges.iter().filter(|(_, a, b)| a.dist(*b) < 1e-6).max_by(|p, q| p.0.y.total_cmp(&q.0.y)).expect("the view draws the boss's rim as a closed curve").0;
+    // The block's leftmost vertical edge.
+    let edge = edges.iter().filter(|(_, a, b)| (a.x - b.x).abs() < 1e-6 && a.dist(*b) > 1.0).min_by(|p, q| p.0.x.total_cmp(&q.0.x)).expect("the view draws the block's vertical edges").0;
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
+    click_paper(&mut h, edge.x as f32, edge.y as f32);
+    click_paper(&mut h, rim.x as f32, rim.y as f32);
+    let status = h.app.status.as_ref().map(|s| s.0.clone()).unwrap_or_default();
+    assert_eq!(picked_shapes(&h.app).len(), 2, "the ellipse is picked as a second edge: {status}");
+    click_paper(&mut h, 100.0, 150.0);
+    let read = added_dimension(&mut h, &before);
+    assert!(read["record"]["kind"]["linear"].is_object(), "{read}");
+    assert_eq!(read["text"], format!("{:.2}", 50.0 / 2f64.sqrt()), "{read}");
+}
+
 /// A Ø12 rod 100 long along X, seen side on in a 1:2 front view centred at (140, 180) on A3: on paper
 /// its two outline lines (silhouettes, not edges) run from x = 115 to 165 at y = 177 and 183, and its
 /// ends, circles seen edge on, are the edges x = 115 and x = 165. The Dimension tool is on.
