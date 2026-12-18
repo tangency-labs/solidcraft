@@ -137,16 +137,16 @@ fn mirror_a_hole_and_its_previous_mirror() {
 }
 
 /// Refs #6307: a blind hole mirrored across YZ, then the hole and that mirror mirrored across YZ
-/// again. Each copy lands on the other hole, so both stay 6 mm deep: a 60 x 60 x 10 block loses
+/// again. Each copy lands on the other hole, so both stay 6 mm deep: a 60 x 60 x 20 block loses
 /// 2 x pi x 2^2 x 6 = 48 pi mm^3 (not 96 pi, the volume of two 12 mm deep holes).
 #[test]
 fn mirror_a_blind_hole_and_its_mirror_across_the_same_plane_keeps_the_depth() {
     let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 10}));
-    run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "diameter": 4, "depth": 6}));
+    run(&mut s, "solid.box", json!({"corner": [-30, -30, 0], "length": 60, "width": 60, "height": 20}));
+    run(&mut s, "solid.hole", json!({"position": [10, 10, 20], "diameter": 4, "depth": 6}));
     run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": "YZ"}));
     let one = run(&mut s, "inspect.measure", json!({}));
-    let expected = 36000.0 - 48.0 * std::f64::consts::PI;
+    let expected = 72000.0 - 48.0 * std::f64::consts::PI;
     let got = one["bodies"][0]["volume_mm3"].as_f64().unwrap();
     assert!((got - expected).abs() < 1e-6, "after the first mirror {one}");
     run(&mut s, "solid.mirror", json!({"features": ["Hole1", "Mirror1"], "plane": "YZ"}));
