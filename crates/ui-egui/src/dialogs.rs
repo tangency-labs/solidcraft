@@ -10840,7 +10840,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     sels(d, 0).iter().filter_map(|x| if let Sel::Occurrence { path } = x { path.last().map(u64::to_string) } else { None }).collect();
                 p["components"] = json!(ids);
             } else {
-                pattern_objects(s, sels(d, 0), false, &mut p);
+                pattern_objects(s, sels(d, 0), None, &mut p);
             }
             ("solid.mirror", p)
         }
@@ -10859,7 +10859,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if !pattern_reference_params(app, d, &mut p, 0, count)? {
                 pattern_values(&s.doc, &mut p, "1", distance1, (count, spacing, extent, list));
             }
-            pattern_objects(s, sels(d, 0), edits_components(d, s), &mut p);
+            pattern_objects(s, sels(d, 0), edited_components_pattern(d, s), &mut p);
             let kept2 = d.extra.get("dir2").and_then(|v| serde_json::from_value::<[f64; 3]>(v.clone()).ok()).map(|a| Vec3::new(a[0], a[1], a[2]));
             let d2 = match sels(d, 2).first() {
                 Some(x) => Some(picked_axis(app, x).ok_or("the second direction must be an axis, a sketch line or a straight edge")?.1),
@@ -10883,7 +10883,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 None => return Err("select an axis".into()),
             };
             let mut p = json!({"axis": axis, "count": count, "angle": angle});
-            pattern_objects(s, sels(d, 0), edits_components(d, s), &mut p);
+            pattern_objects(s, sels(d, 0), edited_components_pattern(d, s), &mut p);
             ("solid.pattern.circular", p)
         }
         Kind::Loft { operation, rail_fit, rail_type, tip, continuity } => {
@@ -11289,7 +11289,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             } else {
                 put(&mut p, &[("start", start)]);
             }
-            pattern_objects(s, sels(d, 0), edits_components(d, s), &mut p);
+            pattern_objects(s, sels(d, 0), edited_components_pattern(d, s), &mut p);
             ("solid.pattern.path", p)
         }
         Kind::Pipe { wall, hollow, .. } => {
@@ -12142,7 +12142,12 @@ fn set_thin(inputs: &mut [SelInput], thin: bool) {
 /// that made them.
 /// Whether the pattern being edited is already one of components.
 fn edits_components(d: &Dialog, s: &Session) -> bool {
-    d.editing.is_some_and(|(id, _)| s.doc.is_component_pattern(id))
+    edited_components_pattern(d, s).is_some()
+}
+
+/// The pattern of components the dialog edits, if it edits one.
+fn edited_components_pattern(d: &Dialog, s: &Session) -> Option<u64> {
+    d.editing.map(|(id, _)| id).filter(|id| s.doc.is_component_pattern(*id))
 }
 
 /// What a pattern or mirror copies: picked features are replayed; picked bodies are copied as
@@ -12151,12 +12156,23 @@ fn edits_components(d: &Dialog, s: &Session) -> bool {
 /// Placements picked for a new pattern that are each the first, root-level placement of their
 /// component make a pattern of components: a timeline feature that follows its count and spacing
 /// and can be previewed and edited (#22942). Any other picked placements are sent as they are
-/// (`occurrences`): the engine makes a pattern of root-level placements of different components
-/// that copies each from the one picked, and places any others once (a pattern being redefined
-/// into them is then refused). An edited pattern of components always sends its components (#21044).
-pub(crate) fn pattern_objects(s: &Session, objects: &[Sel], editing: bool, p: &mut Value) {
+/// (`occurrences`): the engine makes a pattern of root-level placements that copies each from the
+/// one picked, and places any others once (a pattern being redefined into them is then refused).
+/// An edited pattern of components (`edited`) sends its components (#21044), unless it copies
+/// from placements it names (its `seeds`: a later placement, or two of one part) or one picked is
+/// not its component's first: then it sends the placements picked, when each is a root-level
+/// placement none a pattern places, so removing one of two placements of a part, or picking another
+/// of its placements, is what the edit does (#34928).
+pub(crate) fn pattern_objects(s: &Session, objects: &[Sel], edited: Option<u64>, p: &mut Value) {
     let placements = objects.iter().any(|x| matches!(x, Sel::Occurrence { .. }));
-    if placements && !editing && !placements_are_first_of_their_components(s, objects) {
+    let sent_as_picked = match edited {
+        None => !placements_are_first_of_their_components(s, objects),
+        Some(id) => {
+            let seeded = matches!(s.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::Pattern { seeds, .. }) if !seeds.is_empty());
+            (seeded || !placements_are_first_of_their_components(s, objects)) && placements_at_the_root(s, objects)
+        }
+    };
+    if placements && sent_as_picked {
         let paths: Vec<&Vec<u64>> = objects.iter().filter_map(|x| if let Sel::Occurrence { path } = x { Some(path) } else { None }).collect();
         p["occurrences"] = json!(paths);
     } else if objects.iter().any(|x| matches!(x, Sel::Feature { .. })) {
@@ -12211,6 +12227,13 @@ fn placements_are_kept_as_a_pattern(s: &Session, objects: &[Sel]) -> bool {
     if s.active_component != 0 && !solidcraft_engine::doc::is_identity(&s.active_component_frame()) {
         return false;
     }
+    placements_at_the_root(s, objects)
+}
+
+/// Whether every picked object is a placement at the root that no pattern places as a copy, as
+/// the engine's `root_placements` takes them: a pattern of components copies each from the one
+/// picked, two of one component too.
+fn placements_at_the_root(s: &Session, objects: &[Sel]) -> bool {
     let copies: std::collections::HashSet<u64> = s
         .doc
         .features

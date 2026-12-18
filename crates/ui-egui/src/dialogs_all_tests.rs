@@ -5810,7 +5810,7 @@ fn a_new_pattern_of_a_components_first_placement_is_a_timeline_feature() {
     let first = h.app.session.doc.occurrence_of(comp).unwrap().id;
     let params_for = |h: &Harness, path: Vec<u64>| {
         let mut p = json!({});
-        crate::dialogs::pattern_objects(&h.app.session, &[Sel::Occurrence { path }], false, &mut p);
+        crate::dialogs::pattern_objects(&h.app.session, &[Sel::Occurrence { path }], None, &mut p);
         p
     };
     let p = params_for(&h, vec![first]);
