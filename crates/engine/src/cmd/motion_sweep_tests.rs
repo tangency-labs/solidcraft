@@ -808,16 +808,17 @@ fn a_sweep_spends_no_intersection_on_parts_fixed_to_each_other() {
 /// Samples 0.0011 mm apart: the meshes find the slider in at 0.12 mm (the bump's 0.06 and their
 /// 0.06 allowance), after about 110 clear samples. The sweep keeps the earliest and the latest 32,
 /// and the step where it goes in (at 0.060135 mm, about the 55th) is among those let go. That
-/// pair's exact onset is then unknown, the meshes' stop past the bump stands, and the sweep says
-/// `samples` instead of passing it as checked.
+/// pair's exact onset is then unknown. The sweep reports the proved collision with `samples`
+/// and keeps the last pose it could check, on the clear side of the bump.
 #[test]
 fn a_sweep_reports_a_pair_touching_at_the_start_left_unchecked() {
     let mut s = slider_between_bumps(false);
     let r = swept_into_a_bump(&mut s, 0.0011, json!([]));
     assert_eq!(r["touching_at_start"].as_array().map(Vec::len), Some(1), "{r}");
-    assert!(by_parts(&r["stopped_by"], "Slider:1", "Base:1"), "the meshes' contact: {r}");
+    assert!(by_parts(&r["stopped_by"], "Slider:1", "Base:1"), "the proved contact: {r}");
     assert_eq!((r["budget_ran_out"].as_str(), &r["budget_exceeded"]), (Some("samples"), &json!(true)), "{r}");
-    assert!(num(&r["stopped_at"]) > 0.0602, "the meshes' stop, past the bump: {r}");
+    let stop = num(&r["stopped_at"]);
+    assert!((0.0589..=0.06).contains(&stop), "the last checked pose before the bump: {r}");
 }
 
 /// The four-bar's rocker swings between its toggles, where the loop can no longer close (|Q| =
