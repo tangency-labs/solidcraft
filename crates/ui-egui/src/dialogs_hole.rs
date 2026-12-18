@@ -632,9 +632,10 @@ mod tests {
         assert_eq!((cs.as_str(), angle.as_str()), ("14 mm", "90 deg"), "and on Countersink again");
 
         // A diameter a socket head filled was not typed: the countersink keeps its own.
+        draw(&mut opts, 1, &mut cb, &mut depth);
         opts.head = 1;
         draw(&mut opts, 1, &mut cb, &mut depth);
-        assert_eq!(cb, "9.5 mm");
+        assert_eq!(cb, "9.5 mm", "M5 socket head");
         let before = cs.clone();
         carry_top_diameter(&mut opts, 1, 2, &cb, "9 mm", &mut cs, &angle);
         assert_eq!(cs, before, "a head's table diameter is not carried");
