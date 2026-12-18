@@ -13,7 +13,7 @@
 //! outside, the blend on the part without the walls: the blend keeps its size and stops on the
 //! walls carried on.
 
-use solidcore::blend::round_into_wall::{plan, WallPiece};
+use solidcore::blend::round_into_wall::{plan, WallColumn, WallPiece};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::{EntityRef, Vec3};
 
@@ -87,6 +87,9 @@ fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
 /// `body` untouched, where the kernel plans no wall, a sweep or a boolean gives nothing, the
 /// edges are not found again without the walls, or the blend there is refused.
 ///
+/// `leaning_only`: build only where a planned wall leans over its face (T-7242), for a blend
+/// refused for no room.
+///
 /// # Errors
 /// The blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
 /// where `body` changed while this was built.
@@ -97,6 +100,7 @@ pub(super) fn blend_into_walls(
     edges: &[usize],
     each: &[f64],
     options: BlendOptions,
+    leaning_only: bool,
 ) -> Result<Option<Vec<usize>>> {
     let Some(&size) = each.first() else {
         return Ok(None);
@@ -132,6 +136,11 @@ pub(super) fn blend_into_walls(
         if columns.is_empty() {
             return Ok(Ok(None));
         }
+        // (T-7242) a blend refused for no room on its face is built here only where a wall
+        // leans over that face: a refusal beside walls square to it stands
+        if leaning_only && !columns.iter().any(WallColumn::leans) {
+            return Ok(Ok(None));
+        }
         let mut mids = Vec::with_capacity(picked.len());
         for &e in &picked {
             match edge_point(k, b, e)? {
@@ -151,6 +160,10 @@ pub(super) fn blend_into_walls(
     // what the part has within each column above the face
     let mut without = snapshot.copy()?;
     let mut back = Vec::new();
+    // (T-7242) the pieces of the leaning walls' columns, joined to one another as they come
+    // (small bodies) and joined to the part once at the end: one boolean with the whole part
+    // in place of one per piece
+    let mut leaning: Option<Body> = None;
     for column in &columns {
         let [c0, c1, c2, c3] = column.box_corners;
         let rect: Vec<Curve> = [(c0, c1), (c1, c2), (c2, c3), (c3, c0)]
@@ -164,14 +177,69 @@ pub(super) fn blend_into_walls(
         if let Some(under) =
             crate::boolean::boolean(snapshot.copy()?, boxed.copy()?, BooleanOp::Intersect)?
         {
-            back.push(under);
+            if column.half_spaces.is_empty() {
+                back.push(under);
+            } else {
+                leaning = match leaning {
+                    None => Some(under),
+                    Some(acc) => {
+                        let Some(joined) = crate::boolean::boolean(acc, under, BooleanOp::Union)?
+                        else {
+                            return Ok(None);
+                        };
+                        Some(joined)
+                    }
+                };
+            }
         }
         let Some(cut) = crate::boolean::boolean(without, boxed, BooleanOp::Subtract)? else {
             return Ok(None);
         };
         without = cut;
         let profile: Vec<Curve> = column.pieces.iter().map(curve).collect();
-        let mut above = swept(&profile, column.up, column.above)?;
+        // (T-7242) an open run of planar walls at any slope, each carried on along its own
+        // slope: the box's slab below the face, cut to every wall's half-space on its material
+        // side, so the column has the outline of the box cut above
+        let mut above = if column.half_spaces.is_empty() {
+            swept(&profile, column.up, column.above)?
+        } else {
+            let down: Vec<Curve> = [(c0, c1), (c1, c2), (c2, c3), (c3, c0)]
+                .into_iter()
+                .map(|(a, b)| Curve::Line {
+                    start: a3(a - column.up * column.above),
+                    end: a3(b - column.up * column.above),
+                })
+                .collect();
+            let slab = swept(&down, column.up, column.above)?;
+            // the walls' material: the common part of their half-spaces where they bound a
+            // convex piece, their union where the run wraps round a gap
+            let mut walls: Option<Body> = None;
+            for h in &column.half_spaces {
+                let pieces: Vec<Curve> = h.pieces.iter().map(curve).collect();
+                let half = swept(&pieces, h.slope, h.length)?;
+                walls = match walls {
+                    None => Some(half),
+                    Some(acc) => {
+                        let op = if column.convex {
+                            BooleanOp::Intersect
+                        } else {
+                            BooleanOp::Union
+                        };
+                        let Some(joined) = crate::boolean::boolean(acc, half, op)? else {
+                            return Ok(None);
+                        };
+                        Some(joined)
+                    }
+                };
+            }
+            let Some(walls) = walls else {
+                return Ok(None);
+            };
+            let Some(col) = crate::boolean::boolean(slab, walls, BooleanOp::Intersect)? else {
+                return Ok(None);
+            };
+            col
+        };
         if column.outside {
             // (T-7366) a cavity's walls stand outside its floor's outline: the column is the
             // material outside the loop, the box's outline less the loop, through the face
@@ -191,7 +259,20 @@ pub(super) fn blend_into_walls(
         }
         if let Some(over) = crate::boolean::boolean(snapshot.copy()?, above, BooleanOp::Intersect)?
         {
-            back.push(over);
+            if column.half_spaces.is_empty() {
+                back.push(over);
+            } else {
+                leaning = match leaning {
+                    None => Some(over),
+                    Some(acc) => {
+                        let Some(joined) = crate::boolean::boolean(acc, over, BooleanOp::Union)?
+                        else {
+                            return Ok(None);
+                        };
+                        Some(joined)
+                    }
+                };
+            }
         }
     }
     // the picked edges again, through their middles
@@ -258,7 +339,7 @@ pub(super) fn blend_into_walls(
     })??;
     // the part's material within each column given back
     let mut out = without;
-    for kept in back {
+    for kept in back.into_iter().chain(leaning) {
         let Some(joined) = crate::boolean::boolean(out, kept, BooleanOp::Union)? else {
             return Ok(None);
         };
