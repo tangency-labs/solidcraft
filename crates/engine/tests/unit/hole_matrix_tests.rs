@@ -1093,6 +1093,29 @@ fn a_refused_hole_names_the_value_at_fault() {
     s.execute("solid.hole", &blank).unwrap_or_else(|e| panic!("a blank cs_angle was refused: {e}"));
     let e = refused(json!({"diameter": 6, "type": "countersink", "cs_diameter": 3}));
     assert!(e.contains("the countersink must be wider than the hole") && !e.contains("angle"), "{e}");
+    // A counterbore is refused for the limit it passes, with the values: its width, its depth being
+    // none, and its depth reaching the end of the hole, were one message ("must be wider than the
+    // hole and shallower than it"). A hole too small to make is refused with the floor, not as
+    // "must be positive" when it is.
+    let cbore = |cb_diameter: f64, cb_depth: f64, depth: Option<f64>| {
+        let mut p = json!({"diameter": 6, "type": "counterbore", "cb_diameter": cb_diameter, "cb_depth": cb_depth});
+        if let Some(depth) = depth {
+            p["depth"] = json!(depth);
+        }
+        refused(p)
+    };
+    let e = cbore(4.0, 3.0, Some(5.0));
+    assert!(e.contains("must be wider than the hole: its 4 mm diameter is not wider than the hole's 6 mm") && !e.contains("shallower"), "{e}");
+    let e = cbore(11.0, 0.0, Some(5.0));
+    assert!(e.contains("the counterbore depth must be more than 0 mm, not 0 mm") && !e.contains("wider"), "{e}");
+    let e = cbore(11.0, 7.0, Some(5.0));
+    assert!(e.contains("must be shallower than the hole's 5 mm depth: its 7 mm depth") && !e.contains("wider"), "{e}");
+    let e = cbore(11.0, 10.0, None);
+    assert!(e.contains("must be shallower than the hole, which comes out 10 mm from its entry: 10 mm is not shallower than it"), "{e}");
+    for (d, shown) in [(json!(0), "0"), (json!(-3), "-3"), (json!(1e-9), "0.000000001")] {
+        let e = refused(json!({"diameter": d}));
+        assert!(e.contains("the hole diameter must be more than 0.000002 mm") && e.contains(&format!("not {shown} mm")), "{d}: {e}");
+    }
     for d in [json!(1e9), json!(-2e12)] {
         let e = refused(json!({"diameter": d}));
         assert!(e.contains("`diameter` must be a number between -1e9 and 1e9") && !e.contains("needs"), "{d}: {e}");

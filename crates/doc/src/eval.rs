@@ -20251,7 +20251,8 @@ fn hole_reach(
 ) -> Result<HoleReach> {
     let r = val(vals, diameter, Kind::Length)? / 2.0;
     if !(r > 1e-6) {
-        return Err(DocError::Invalid("hole diameter must be positive".into()));
+        // A diameter of 1e-9 is positive: the floor is the limit to name (the tools are built on it).
+        return Err(DocError::Invalid(format!("the hole diameter must be more than {} mm, not {} mm", show_mm(2e-6), 2.0 * r)));
     }
     // The bore's radius, where it is cut wider than the drill (#28931): material within it is
     // the bore's to cut, so the run-on keeps clear of it there too.
@@ -20451,14 +20452,14 @@ pub fn hole_through_recess_check(doc: &Document, st: &ModelState, f: &Feature) -
                 if !(dc > 0.0) {
                     continue;
                 }
-                (dc, "the counterbore must be wider than the hole and shallower than it")
+                (dc, "the counterbore")
             }
             HoleKind::Countersink { head_clearance: Some(hc), .. } => {
                 let hc = val(&vals, hc, Kind::Length)?;
                 if !(hc > 0.0) {
                     continue;
                 }
-                (hc, "the countersink head clearance must be shallower than the hole")
+                (hc, "the countersink head clearance")
             }
             _ => continue,
         };
@@ -20472,7 +20473,11 @@ pub fn hole_through_recess_check(doc: &Document, st: &ModelState, f: &Feature) -
         if let FarExit::At(exit) = hole_last_exit(st, &spot.at, dir, reach, &cut)
             && !(recess < exit)
         {
-            return Err(DocError::Invalid(msg.into()));
+            return Err(DocError::Invalid(format!(
+                "{msg} must be shallower than the hole, which comes out {} mm from its entry: {} mm is not shallower than it",
+                show_mm(exit),
+                show_mm(recess)
+            )));
         }
     }
     Ok(())
@@ -20565,8 +20570,24 @@ fn hole_tools_reaching(
         HoleKind::Drilled { tip_angle } => tools.extend(bore(Some(tip_angle))?),
         HoleKind::Counterbore { cb_diameter, cb_depth, tip_angle, bridge } => {
             let (rc, dc) = (val(vals, cb_diameter, Kind::Length)? / 2.0, val(vals, cb_depth, Kind::Length)?);
-            if !(rc > r && dc > 0.0 && -dc > bottom) {
-                return Err(DocError::Invalid("the counterbore must be wider than the hole and shallower than it".into()));
+            // Each limit is told apart, with the values: a counterbore of no depth is not one too
+            // narrow or too deep.
+            if !(rc > r) {
+                return Err(DocError::Invalid(format!(
+                    "the counterbore must be wider than the hole: its {} mm diameter is not wider than the hole's {} mm",
+                    show_mm(2.0 * rc),
+                    show_mm(2.0 * r)
+                )));
+            }
+            if !(dc > 0.0) {
+                return Err(DocError::Invalid(format!("the counterbore depth must be more than 0 mm, not {} mm", show_mm(dc))));
+            }
+            if !(-dc > bottom) {
+                let of = if depth.is_some() { format!("the hole's {} mm depth", show_mm(-bottom)) } else { "the part".to_string() };
+                return Err(DocError::Invalid(format!(
+                    "the counterbore must be shallower than {of}: its {} mm depth reaches the end of it",
+                    show_mm(dc)
+                )));
             }
             // Wide and shallow first: the narrow hole then crosses the pocket floor.
             tools.push(cyl(rc, -dc, top, "cbore")?);
