@@ -9,7 +9,8 @@
 //!
 //! Deviations: typed arena ids replace pointers; each part documents its dependency boundaries.
 
-mod attributes;
+pub(in crate::offset) mod attributes;
+mod breakthrough;
 pub mod by_shell;
 mod cancel;
 mod cavity;
@@ -38,6 +39,7 @@ pub mod reach;
 mod spline_seams;
 mod spurs;
 mod step_gaps;
+pub mod tube_pinch;
 mod vertex;
 
 // Supported public paths; numbered modules are implementation partitions.

@@ -78,6 +78,7 @@ fn unchecked_distance_and_exact_conform_to_output_schema() {
     let reply = Clearance {
         overlaps: Vec::new(),
         near: Vec::new(),
+        intended: Vec::new(),
         thread_engagements: Vec::new(),
         thread_hand_mismatches: Vec::new(),
         nearest: Default::default(),

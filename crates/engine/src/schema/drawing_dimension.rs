@@ -14,9 +14,11 @@ use serde_json::{Map, Value};
 use solidcraft_doc::MAX_PLACEMENT_DEPTH;
 use solidcraft_doc::drawing::dimension::{CornerPick, EdgePick, LinePick, MAX_CHAIN_POINTS, MAX_SET_TARGETS, TextPlace};
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
+use solidcraft_geom::paper::annotate::EndStyle;
 
 use super::Point2;
-use super::drawing_view::ViewIdParam;
+use super::drawing_view::{EndStyleParam, ViewIdParam};
+use crate::drawing_dimension_paper::LineEnd;
 use crate::params;
 
 /// The most edges a corner given by its edges may list before it is refused unread.
@@ -415,6 +417,12 @@ pub enum KindParam {
         /// A face on the cone.
         face: FaceParam,
     },
+    /// The radius of a torus's tube, the round of a round part's edge, on a view square to its
+    /// axis: R on the arc of its outline in the view that is on the torus.
+    Torus {
+        /// A face on the torus.
+        face: FaceParam,
+    },
     /// The distance between a silhouette of one cylinder and a silhouette of another, as the view
     /// shows them; two of one cylinder make its `cylinder` dimension.
     Silhouettes {
@@ -483,6 +491,57 @@ pub enum KindParam {
         #[schemars(with = "Value")]
         direction: Option<LinearDirection>,
     },
+    /// On a flat pattern view: the distance between two places of its body's flat, a corner or a
+    /// hole's centre to another, a point to a line square to it, or across two parallel lines.
+    FlatDistance {
+        a: FlatPlaceParam,
+        b: FlatPlaceParam,
+        /// As a linear dimension's; `aligned` (the default) is square to lines.
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Value")]
+        direction: Option<LinearDirection>,
+    },
+    /// On a flat pattern view: the length of a straight edge or a bend line of its body's flat.
+    FlatLength {
+        /// An edge or a bend.
+        line: FlatPlaceParam,
+        /// As a linear dimension's.
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "Value")]
+        direction: Option<LinearDirection>,
+    },
+    /// On a flat pattern view: a round cut-out's diameter, or its radius.
+    FlatRadial {
+        /// A hole.
+        hole: FlatPlaceParam,
+        /// Its diameter (the default), or with `false` its radius.
+        #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+        #[schemars(with = "bool")]
+        diameter: Option<bool>,
+    },
+}
+
+/// A place on a flat pattern view's flat, by a point in the flat's own millimetres (as
+/// `sheet.flat_pattern` reports them, before the view's turn): the nearest of its kind.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub enum FlatPlaceParam {
+    /// A straight edge of the outline or of a cut-out that isn't round: a point on it.
+    Edge([f64; 2]),
+    /// A bend line: its number in the bend table, or a point on it.
+    Bend(BendParam),
+    /// Where two straight edges meet.
+    Corner([f64; 2]),
+    /// A round cut-out: its centre.
+    Hole([f64; 2]),
+}
+
+/// A bend line by its number in the bend table, or by a point on it.
+#[derive(Clone, Copy, Debug, PartialEq, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum BendParam {
+    Number(usize),
+    At([f64; 2]),
 }
 
 /// Symmetric or asymmetric deviations from the nominal, in the drawing's units (degrees for an angle).
@@ -567,6 +626,15 @@ pub struct AddParams {
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "ToleranceParam")]
     pub tolerance: Option<ToleranceParam>,
+    /// How its dimension lines end at the first thing it measures from, over its sheet's: by default
+    /// as its sheet's do. A diameter's first end is the rim nearest its text.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "EndStyleParam")]
+    pub first_end: Option<EndStyleParam>,
+    /// How its dimension lines end at the other end, over its sheet's. A radius has none.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "EndStyleParam")]
+    pub second_end: Option<EndStyleParam>,
     /// Where its text's centre goes, in paper mm from the sheet's lower-left corner, as edit's drag
     /// takes it: it sets `offset_mm` and `text`, so the Dimension tool places a new one where the
     /// pointer is. For `cylinder`, `faces` and `silhouettes` dimensions, a drag can refuse a line
@@ -639,6 +707,13 @@ pub struct DimensionSet {
     /// `null` to remove it.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub tolerance: Option<Option<ToleranceParam>>,
+    /// How its dimension lines end at the first thing it measures from, or `null` to end them there
+    /// as its sheet's do.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub first_end: Option<Option<EndStyleParam>>,
+    /// How its dimension lines end at the other end, or `null` to end them there as its sheet's do.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub second_end: Option<Option<EndStyleParam>>,
     /// A linear, length, chain or set dimension's.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Value")]
@@ -732,6 +807,10 @@ pub struct ArrowResult {
     pub tip: [f64; 2],
     /// The unit direction it points in.
     pub points: [f64; 2],
+    /// The end of its dimension line it is at, whose style is the dimension's `first_end` or
+    /// `second_end`; none for a note's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<LineEnd>,
 }
 
 /// Where a dimension's parts sit on its view's sheet, in paper millimetres from the sheet's lower-left
@@ -757,6 +836,13 @@ pub struct DimensionResult {
     pub view: String,
     /// The record, as the drawing saves it.
     pub record: Value,
+    /// How its dimension lines end at the first thing it measures from: its own end style there,
+    /// else its sheet's.
+    #[schemars(with = "EndStyleParam")]
+    pub first_end: EndStyle,
+    /// How its dimension lines end at the other end: its own end style there, else its sheet's.
+    #[schemars(with = "EndStyleParam")]
+    pub second_end: EndStyle,
     /// `ok`, `overridden`, `ambiguous`, `suppressed`, `failed`, `lost` or `unmeasurable`.
     pub status: String,
     /// Why it failed, is lost or is unmeasurable.
