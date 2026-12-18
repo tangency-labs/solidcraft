@@ -291,8 +291,14 @@ fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
     Some(s)
 }
 
+/// The pivot and any overlapping widget must agree on who owns the press.
+pub(crate) fn ball_hit(center: Pos2, p: Pos2) -> bool {
+    let screen = |v: Pos2| [f64::from(v.x), f64::from(v.y)];
+    cad_geom::dimension::screen_distance(screen(center), screen(p)) < f64::from(HIT_TOLERANCE)
+}
+
 fn hit(s: &Shapes, p: Pos2) -> Option<Handle> {
-    if s.disc && s.ball.distance(p) < HIT_TOLERANCE {
+    if s.disc && ball_hit(s.ball, p) {
         return Some(Handle::Ball);
     }
     if let Some((i, ..)) = s.arrows.iter().find(|(_, a, b, _)| seg_dist(p, *a, *b) < 6.0) {

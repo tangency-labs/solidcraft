@@ -236,13 +236,15 @@ pub(crate) fn move_label(app: &mut SolveApp, ui: &egui::Ui, resp: &egui::Respons
     }
     let primary = egui::PointerButton::Primary;
     let released = resp.drag_stopped_by(primary);
+    // Response::dragged_by reads the same egui input lock.
+    let dragging = resp.dragged_by(primary);
     let pos = ui.input(|input| {
         if released {
             input.events.iter().find_map(|e| match e {
                 egui::Event::PointerButton { pos, button, pressed: false, .. } if *button == primary => Some(*pos),
                 _ => None,
             })
-        } else if resp.dragged_by(primary) && !input.events.iter().any(|e| matches!(e, egui::Event::PointerGone)) {
+        } else if dragging && !input.events.iter().any(|e| matches!(e, egui::Event::PointerGone)) {
             input.pointer.interact_pos()
         } else {
             None
@@ -350,10 +352,17 @@ pub(crate) fn activate(app: &mut SolveApp, feature: bool, owner: u64, local: &st
         Access::Edit(node) => Editor::open(&epoch, node).map(Box::new).map(Route::Edit),
         Access::Reveal(driver) => {
             let mark = dims.marks().find(|m| m.field().is_some_and(|node| node.id == driver.id)).map(|m| m.measurement.id.clone());
-            if let Some(id) = mark {
-                dims.activate(&id);
-            }
+            let Some(id) = mark else { return Some(Route::ReadOnly) };
             let row = by_field.get(&driver.id)?;
+            dims.activate(&id);
+            if let Some(&(feature, sketch)) = external.get(&id) {
+                // Change only the displayed dimensions. Keep the driver
+                // chosen through the next frame's scope reconciliation.
+                state.cancel_label();
+                app.viewport.edit_feature = feature;
+                app.viewport.edit_dimensions = sketch;
+                state.scope = Some((app.session.document_id.clone(), feature, sketch));
+            }
             app.set_status(format!("{} = {}", row.name, row.expression), false);
             Some(Route::Revealed)
         }
