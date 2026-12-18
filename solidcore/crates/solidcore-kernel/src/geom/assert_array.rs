@@ -329,6 +329,14 @@ impl AssertReport {
         labels::is_warning(self.reporting_type, self.list_index, self.test_index)
     }
 
+    /// Whether this report's check finds a kink (not upstream): its label is one of
+    /// [`labels::KINKS`], a curve kinked at an interior knot or a surface discontinuous across
+    /// one, decided by the label's codes, never its text.
+    #[must_use]
+    pub fn is_kink(&self) -> bool {
+        labels::is_kink(self.reporting_type, self.list_index, self.test_index)
+    }
+
     /// `SmAssertReport::SetValue`.
     pub fn set_value(&mut self, value: f64) {
         self.value = value;
