@@ -6373,55 +6373,115 @@ fn a_tube_window_chamfer_past_its_slivers_builds_as_if_the_ceiling_went_on() {
     }
 }
 
-/// #27668 on the tube: what is not built names a size that builds. A round past the slivers
-/// (its face would meet the shelf tangentially) names a radius under the one at which its rail
-/// reaches them: the size next under that bound that a search for the largest takes (its steps
-/// are 0.001 for a round asked at 2.9), inside the fit margin (#27832). The chamfer 2.78, whose
-/// rail passes the slivers' ends by 0.00002, within the solver's tolerance (no shelf that small
-/// is made), names that bound less the fit margin; a chamfer of the wall's thickness or more
-/// names the thickness less the margin. All failed naming no size.
-#[test]
-fn a_tube_window_blend_that_is_not_built_names_a_size_that_fits() {
-    fixes();
-    for (kind, size, fit_kind, why, fits) in [
-        (
-            Blend::Round,
-            2.9,
-            FitKind::Radius,
-            RoomReason::RunsIntoMaterial,
-            (tube_blend_reaches_the_slivers() / solidcore_ops::fit_step(2.9)).floor()
-                * solidcore_ops::fit_step(2.9),
-        ),
-        (
-            Blend::Chamfer,
-            2.78,
-            FitKind::Distance,
-            RoomReason::RunsIntoMaterial,
-            tube_blend_reaches_the_slivers() - 0.01,
-        ),
-        (
-            Blend::Chamfer,
-            3.2,
-            FitKind::Distance,
-            RoomReason::RailLeavesFace,
-            WALL - 0.01,
-        ),
-    ] {
-        let b = tube_with_window(10.0);
-        let e = edge_at(&b, [-TUBE_RADIUS, 0.0, 165.0]);
-        match blend(&b, kind, &[e], &[size], &[], Corners::Filled) {
-            Err(Error::TooLarge {
-                size: fit,
-                kind: named,
-                why: Some(reason),
-                builds: true,
-                ..
-            }) => {
-                assert_eq!((named, reason), (fit_kind, why), "{kind:?} {size}");
-                assert!((fit - fits).abs() < 1e-6, "{kind:?} {size}: fit {fit}");
-            }
-            other => panic!("{kind:?} {size}: {other:?}"),
+/// What a blend of the tube window's outer top edge (radius 45.5, z = 165) takes when cut off
+/// by the window's walls carried on up through the ceiling: the box's sides `|y| < 15` and its
+/// end `x < -40` (whose slivers bound the ceiling where the box's inner corners lie in the
+/// wall). At radius `rho` the section rises `height(u)` above the ceiling, `u = 45.5 - rho` in
+/// from the outer face (zero past `reach`), over the arc of that circle inside both:
+/// `2 rho asin(w / rho)` with `w = min(15, sqrt(rho^2 - 40^2))`. Simpson's rule over u = t^2 on
+/// each side of the box's inner corners (u = [`tube_blend_reaches_the_slivers`], where the arc
+/// bends): the height of a round has a square-root end at the edge (u = 0), smooth in t. 2000
+/// panels a piece leave an error far below the test's.
+fn tube_blend_cut_off_removed(reach: f64, height: impl Fn(f64) -> f64) -> f64 {
+    let f = |t: f64| {
+        let u = t * t;
+        let rho = TUBE_RADIUS - u;
+        let w = 15.0_f64.min((rho * rho - 1600.0).max(0.0).sqrt());
+        2.0 * t * height(u) * 2.0 * rho * det::asin(w / rho)
+    };
+    let simpson = |lo: f64, hi: f64| {
+        let n = 2000;
+        let h = (hi - lo) / f64::from(n);
+        let mut sum = f(lo) + f(hi);
+        for i in 1..n {
+            let weight = if i % 2 == 1 { 4.0 } else { 2.0 };
+            sum += weight * f(lo + f64::from(i) * h);
         }
+        sum * h / 3.0
+    };
+    let corner = tube_blend_reaches_the_slivers();
+    if reach <= corner {
+        simpson(0.0, reach.sqrt())
+    } else {
+        simpson(0.0, corner.sqrt()) + simpson(corner.sqrt(), reach.sqrt())
+    }
+}
+
+/// #27668 on the tube: a blend whose rail passes the slivers was not built. The round 2.9 (its
+/// face would meet the shelf tangentially, as if the ceiling went on) named a radius under the
+/// one at which its rail reaches them; the chamfer 2.78, whose rail passes the slivers' ends by
+/// 0.00002, named that bound less the fit margin. Before that, both failed naming no size. Each
+/// now builds cut off by the window's walls carried on up through the ceiling, the box's sides
+/// and its end, as a blend running into an open run of walls standing on its face does
+/// (tangency-labs/solidcore#3466): valid and closed, taking [`tube_blend_cut_off_removed`].
+/// The round's section `u` in from the outer face rises `r - sqrt(r^2 - (r - u)^2)` (the square
+/// of side r at the edge less the quarter disc of the ball), the chamfer's `d - u`. For the
+/// round the box's end takes in the arc for u in 2.78..2.9, so the result is not the wedge as if
+/// the ceiling went on; for the chamfer 2.78 the two agree to 1e-9, so it is continuous with the
+/// chamfers 2.7805 and up ([`a_tube_window_chamfer_past_its_slivers_builds_as_if_the_ceiling_went_on`]).
+/// The blend runs on along the edge's continuation across the walls' feet on the part without
+/// the walls (tangency-labs/solidcore#3763), so it ends on the window's sides, y = +-15, not
+/// square to the edge at the old ends: 118.235 and 55.208, where ending square would take
+/// 115.730 and 54.391.
+#[test]
+fn a_tube_window_blend_past_its_slivers_builds_cut_off_by_the_window_s_walls() {
+    fixes();
+    for (kind, size) in [(Blend::Round, 2.9), (Blend::Chamfer, 2.78)] {
+        let what = format!("{kind:?} {size}");
+        let expected = if kind == Blend::Round {
+            tube_blend_cut_off_removed(size, |u: f64| {
+                size - (size * size - (size - u) * (size - u)).max(0.0).sqrt()
+            })
+        } else {
+            let cut_off = tube_blend_cut_off_removed(size, |u| size - u);
+            // continuous with the chamfer built as if the ceiling went on from 2.7805 on: the
+            // box's end takes in the arc only for u past 2.77998, 0.00002 of it
+            let as_if = tube_chamfer_removed(size);
+            assert!(
+                (cut_off - as_if).abs() < 1e-9,
+                "{what}: cut off {cut_off}, as if the ceiling went on {as_if}"
+            );
+            cut_off
+        };
+        let b = tube_with_window(10.0);
+        let before = b.volume(1e-10).unwrap();
+        let shells = common::kernel_copy(&b).1.shells().len();
+        let e = edge_at(&b, [-TUBE_RADIUS, 0.0, 165.0]);
+        blend(&b, kind, &[e], &[size], &[], Corners::Filled)
+            .unwrap_or_else(|err| panic!("{what}: {err:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{what}: {report}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{what}: solids");
+        assert_eq!(
+            common::kernel_copy(&b).1.shells().len(),
+            shells,
+            "{what}: shells"
+        );
+        let removed = before - b.volume(1e-10).unwrap();
+        assert!(
+            (removed - expected).abs() < 1e-6,
+            "{what}: removed {removed}, expected {expected}"
+        );
+    }
+}
+
+/// #27668 on the tube: a chamfer of the wall's thickness or more is not built (its rail leaves
+/// the ceiling across the inner face, out of the body) and names the thickness less the fit
+/// margin, a size that builds. It failed naming no size.
+#[test]
+fn a_tube_window_chamfer_past_the_wall_names_a_size_that_fits() {
+    fixes();
+    let b = tube_with_window(10.0);
+    let e = edge_at(&b, [-TUBE_RADIUS, 0.0, 165.0]);
+    match blend(&b, Blend::Chamfer, &[e], &[3.2], &[], Corners::Filled) {
+        Err(Error::TooLarge {
+            size: fit,
+            kind: FitKind::Distance,
+            why: Some(RoomReason::RailLeavesFace),
+            builds: true,
+            ..
+        }) => assert!((fit - (WALL - 0.01)).abs() < 1e-6, "fit {fit}"),
+        other => panic!("{other:?}"),
     }
 }
 

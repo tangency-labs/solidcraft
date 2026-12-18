@@ -13,7 +13,7 @@
 //! outside, the blend on the part without the walls: the blend keeps its size and stops on the
 //! walls carried on.
 
-use solidcore::blend::round_into_wall::{plan, WallColumn, WallPiece};
+use solidcore::blend::round_into_wall::{carried_on, plan, WallColumn, WallPiece};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
 use solidcore::{EntityRef, Vec3};
 
@@ -342,7 +342,7 @@ fn build(
     let tolerance = columns.iter().map(|c| c.tolerance).fold(0.0_f64, f64::max);
     let found = with_body("blend_into_walls", &without, |k, b| {
         let native = b.edge_list().to_vec();
-        let mut at = Vec::new();
+        let mut edges = Vec::new();
         for m in mids {
             let through = solidcore::blend::past_opening::edges_through(
                 k,
@@ -353,11 +353,15 @@ fn build(
             if through.is_empty() {
                 return Ok(Ok::<_, Error>(None));
             }
-            for e in through {
-                if let Some(i) = native.iter().position(|&n| n == e) {
-                    if !at.contains(&i) {
-                        at.push(i);
-                    }
+            edges.extend(through);
+        }
+        // (tangency-labs/solidcore#3763) and the edges carrying them on across the walls'
+        // feet, so the blend runs on to be cut off by the walls given back
+        let mut at = Vec::new();
+        for e in carried_on(b, &edges)? {
+            if let Some(i) = native.iter().position(|&n| n == e) {
+                if !at.contains(&i) {
+                    at.push(i);
                 }
             }
         }
