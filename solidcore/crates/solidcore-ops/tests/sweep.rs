@@ -5284,6 +5284,82 @@ fn full_turn_revolve_of_circle_about_normal_axis_is_refused() {
     );
 }
 
+/// #32255: the issue's ring (10 to 30 from Z, 20 high) turned within 1.1459e-4 degrees of a whole
+/// turn or of none. Its inner wall, 10 from the axis along its whole length, comes back
+/// 2 * 10 * sin(delta / 2) from where it started, delta being the turn's distance from none or a
+/// whole turn. That is within the surface check's tolerance 2e-5 (the two boundaries' zone
+/// tolerances, 1e-5 each) from delta = 2 asin(1e-6) = 1.1459155902616e-4 degrees down, where the
+/// wall's face would be refused as coincident at its seam, so the turn is refused by name with
+/// the angle that builds, rounded outward: 359.999885 or 0.000115. The neighbours outside build
+/// valid solids of (angle / 360) * pi * (30^2 - 10^2) * 20 = angle * 400 pi / 9: 359.999885
+/// (the wall comes back 2.0071e-5), the issue's 359.9995 and 0.0005, and 359.99 and 0.01. Far from
+/// the origin only the turns near none are built, since the near-whole ones meet #32254 there.
+#[test]
+fn a_revolve_whose_wall_comes_back_inside_the_tolerance_is_refused() {
+    rig_fixes();
+    let gap = |deg: f64| 20.0 * det::sin(0.5 * deg.to_radians()).abs();
+    let mut wrong = Vec::new();
+    for (place, at) in [[0.0; 3], [100000.0, -200000.0, 50000.0]]
+        .into_iter()
+        .enumerate()
+    {
+        let [x, y, z] = at;
+        let ring = polygon(&[
+            [x + 10.0, y, z],
+            [x + 30.0, y, z],
+            [x + 30.0, y, z + 20.0],
+            [x + 10.0, y, z + 20.0],
+        ]);
+        for (deg, want_builds) in [
+            (359.9999_f64, 359.999885),
+            (359.99995, 359.999885),
+            (0.0001, 0.000115),
+            (0.00005, 0.000115),
+        ] {
+            match revolve(&ring, at, Z, deg.to_radians(), true) {
+                Err(Error::TurnClosesInsideTolerance {
+                    distance,
+                    gap: got,
+                    builds,
+                    ..
+                }) if rel(distance, 10.0) < 1e-9
+                    && rel(got, gap(deg)) < 1e-6
+                    && rel(builds, want_builds) < 1e-12 => {}
+                other => wrong.push(format!(
+                    "{at:?} {deg} deg: {:?}, want the refusal at 10 with {} and {want_builds}",
+                    other.map(|_| "a body"),
+                    gap(deg)
+                )),
+            }
+        }
+        let near_whole: &[f64] = if place == 0 {
+            &[359.999885, 359.9995, 359.99]
+        } else {
+            &[]
+        };
+        for &deg in near_whole.iter().chain(&[0.0005, 0.01]) {
+            let want = deg * 400.0 * PI / 9.0;
+            match revolve(&ring, at, Z, deg.to_radians(), true) {
+                Ok(body) => {
+                    let check = body.check(CheckLevel::All).unwrap();
+                    let manifold = body.is_manifold_solid().unwrap();
+                    let got = body.volume(1e-8).unwrap();
+                    if !check.is_valid() || !manifold || rel(got, want) > 1e-7 {
+                        wrong.push(format!(
+                            "{at:?} {deg} deg: valid {}, manifold {manifold}, volume {got} by \
+                             hand {want}: {}",
+                            check.is_valid(),
+                            check.text
+                        ));
+                    }
+                }
+                Err(e) => wrong.push(format!("{at:?} {deg} deg: {e:?}, want a solid of {want}")),
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 #[test]
 fn partial_revolve_closes_a_spline_at_the_axis() {
     rig_fixes();

@@ -478,6 +478,25 @@ pub enum Error {
     /// encloses no volume, so no solid can be made of it, whatever the angle. Change the axis or
     /// the profile (#31048). Status `SM_ERR`.
     AxisNormalToProfile,
+    /// A partial revolution that brings a straight profile edge back within the intersection
+    /// tolerance of where it started, along its whole length (the kernel's
+    /// `PrimitiveFailure::TurnClosesInsideTolerance`): that edge's side face would have its start
+    /// and end boundaries coincident, which the surface check refuses, so no valid solid of that
+    /// angle exists. The turn named by `builds`, or a whole turn, builds (#32255). Status
+    /// `SM_ERR`.
+    TurnClosesInsideTolerance {
+        /// The caller's angle, in degrees.
+        angle: f64,
+        /// The distance from the axis of the edge's farther end.
+        distance: f64,
+        /// How far that end comes back from where it started.
+        gap: f64,
+        /// The tolerance the gap is within: the two boundaries' zone tolerances summed.
+        tolerance: f64,
+        /// The angle, in degrees, from which the edge comes back farther than the tolerance: at
+        /// most this near a whole turn, at least this near none.
+        builds: f64,
+    },
     /// A loft between sections that have different numbers of loops (the kernel's
     /// `PrimitiveFailure::SectionLayersDiffer`): a section with a hole cannot be skinned to one
     /// without (#31048). Status `SM_ERR`.
@@ -759,6 +778,7 @@ impl Error {
             Error::ChangedMeanwhile => "ChangedMeanwhile",
             Error::NotOneFoot { .. } => "NotOneFoot",
             Error::AxisNormalToProfile => "AxisNormalToProfile",
+            Error::TurnClosesInsideTolerance { .. } => "TurnClosesInsideTolerance",
             Error::SectionLayersDiffer { .. } => "SectionLayersDiffer",
             Error::LoopLeftOpen(..) => "LoopLeftOpen",
             Error::ResultBoundsNoMaterial => "ResultBoundsNoMaterial",
@@ -982,6 +1002,7 @@ impl Error {
             | Error::ChangedMeanwhile
             | Error::NotOneFoot { .. }
             | Error::AxisNormalToProfile
+            | Error::TurnClosesInsideTolerance { .. }
             | Error::SectionLayersDiffer { .. }
             | Error::LoopLeftOpen(..)
             | Error::LawCornerWhereItCloses { .. }
@@ -1944,6 +1965,24 @@ impl std::fmt::Display for Error {
                 "the revolution axis is square to the profile's plane, so the turn keeps \
                  the profile in that plane and encloses no volume",
             ),
+            Error::TurnClosesInsideTolerance {
+                angle,
+                distance,
+                gap,
+                tolerance,
+                builds,
+            } => {
+                write!(
+                    f,
+                    "turning {angle} degrees brings a profile edge {distance} from the axis back \
+                     {gap:.7} from where it started, within the tolerance {tolerance}: "
+                )?;
+                if builds.abs() < angle.abs() {
+                    write!(f, "turn at most {builds} degrees, or a whole turn")
+                } else {
+                    write!(f, "turn at least {builds} degrees")
+                }
+            }
             Error::SectionLayersDiffer { first, this } => write!(
                 f,
                 "the sections have different numbers of loops: {first} in the first, {this} in this one"
@@ -2204,6 +2243,7 @@ fn typed(e: SolidError) -> Error {
             Some(
                 PrimitiveFailure::AxisNormalToProfile
                     | PrimitiveFailure::SectionLayersDiffer { .. }
+                    | PrimitiveFailure::TurnClosesInsideTolerance { .. }
             )
         ) =>
         {
@@ -2211,6 +2251,19 @@ fn typed(e: SolidError) -> Error {
                 Some(&PrimitiveFailure::SectionLayersDiffer { first, this }) => {
                     Error::SectionLayersDiffer { first, this }
                 }
+                Some(&PrimitiveFailure::TurnClosesInsideTolerance {
+                    angle,
+                    distance,
+                    gap,
+                    tolerance,
+                    builds,
+                }) => Error::TurnClosesInsideTolerance {
+                    angle,
+                    distance,
+                    gap,
+                    tolerance,
+                    builds,
+                },
                 _ => Error::AxisNormalToProfile,
             }
         }
@@ -2337,6 +2390,34 @@ mod named_primitive_refusal_tests {
             )
             .into_error(),
         )
+    }
+
+    #[test]
+    fn a_turn_closing_inside_the_tolerance_at_some_corners_is_refused_by_name() {
+        let e = typed(PrimitiveFailure::TurnClosesInsideTolerance {
+            angle: 359.9999,
+            distance: 10.0,
+            gap: 1.75e-5,
+            tolerance: 2e-5,
+            builds: 359.999885,
+        });
+        assert_eq!(
+            e,
+            Error::TurnClosesInsideTolerance {
+                angle: 359.9999,
+                distance: 10.0,
+                gap: 1.75e-5,
+                tolerance: 2e-5,
+                builds: 359.999885,
+            }
+        );
+        assert!(!e.is_generic_kernel_failure());
+        assert_eq!(
+            e.to_string(),
+            "turning 359.9999 degrees brings a profile edge 10 from the axis back 0.0000175 from \
+             where it started, within the tolerance 0.00002: turn at most 359.999885 degrees, or a \
+             whole turn"
+        );
     }
 
     #[test]
@@ -3311,6 +3392,16 @@ mod remedy_tests {
             (Error::ChangedMeanwhile, None),
             (Error::NotOneFoot { found: 2 }, None),
             (Error::AxisNormalToProfile, None),
+            (
+                Error::TurnClosesInsideTolerance {
+                    angle: 359.9999,
+                    distance: 10.0,
+                    gap: 1.75e-5,
+                    tolerance: 2e-5,
+                    builds: 359.999885,
+                },
+                None,
+            ),
             (Error::SectionLayersDiffer { first: 2, this: 1 }, None),
             (
                 Error::LoopLeftOpen(OpenLoop::EdgeOverreaches {
@@ -3555,7 +3646,7 @@ mod remedy_tests {
         }
     }
 
-    /// Each variant's remedy, as its doc comment says; the rows name all 75 variants.
+    /// Each variant's remedy, as its doc comment says; the rows name all 76 variants.
     #[test]
     fn every_variant_says_what_to_do_about_it() {
         let rows = rows();
@@ -3566,7 +3657,7 @@ mod remedy_tests {
             .iter()
             .map(|(e, _)| std::mem::discriminant(e))
             .collect();
-        assert_eq!(variants.len(), 75);
+        assert_eq!(variants.len(), 76);
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.

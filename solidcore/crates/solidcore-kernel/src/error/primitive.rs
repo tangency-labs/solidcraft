@@ -13,7 +13,7 @@
 //! | [`PrimitiveFailure::Defect`]           | `SM_ERR` (or the site's, through `with_status`) |
 //! | [`PrimitiveFailure::EdgeWithoutCurve`], [`PrimitiveFailure::NoCurveGiven`], [`PrimitiveFailure::NoRegion`], [`PrimitiveFailure::TreeLeftNoBrep`], [`PrimitiveFailure::MergeOperandMissing`], [`PrimitiveFailure::MergeGaveNoBrep`], [`PrimitiveFailure::PlanarDifferenceEmpty`], [`PrimitiveFailure::FaceWithoutSurface`], [`PrimitiveFailure::EdgeWithoutFace`], [`PrimitiveFailure::SphereEdgeNotDropped`], [`PrimitiveFailure::ClosestPointNotFound`] | `SM_ERR_NULL_POINTER` |
 //! | [`PrimitiveFailure::Failed`]           | `SM_ERR`                      |
-//! | [`PrimitiveFailure::HeightTooSmall`], [`PrimitiveFailure::TreeLeavesMoreBreps`], [`PrimitiveFailure::PathTurnsBack`], [`PrimitiveFailure::SweepDoesNotClose`], [`PrimitiveFailure::SweepEnclosesNoMaterial`], [`PrimitiveFailure::SweepAngleTooSmall`], [`PrimitiveFailure::ConeSideTooShort`], [`PrimitiveFailure::ConeHasNoRadius`], [`PrimitiveFailure::ProfileFrameDegenerate`], [`PrimitiveFailure::TooFewProfiles`], [`PrimitiveFailure::ProfilesDoNotMatch`], [`PrimitiveFailure::ProfileMakesSeveralFaces`], [`PrimitiveFailure::ProfileNotOneComposite`], [`PrimitiveFailure::OffsetMakesNoCurves`], [`PrimitiveFailure::SeamWeightNotPositive`], [`PrimitiveFailure::SeamLeavesSpan`], [`PrimitiveFailure::CurvesMakeNoLoop`], [`PrimitiveFailure::OffsetMakesNoSurface`], [`PrimitiveFailure::HelixNotEvaluated`], [`PrimitiveFailure::PolygonSideNotMade`], [`PrimitiveFailure::SheetHasNoFace`], [`PrimitiveFailure::CircleNotMade`], [`PrimitiveFailure::CylinderDomainNotSet`], [`PrimitiveFailure::ConeSurfaceNotMade`], [`PrimitiveFailure::AnalyticSweepRefused`], [`PrimitiveFailure::SweptSurfaceNotMade`], [`PrimitiveFailure::SweptFaceNotMade`], [`PrimitiveFailure::NoProfiles`], [`PrimitiveFailure::SectionNotFinite`], [`PrimitiveFailure::SectionLoopNoInterval`], [`PrimitiveFailure::SectionLayersDiffer`], [`PrimitiveFailure::OffsetMapMissing`], [`PrimitiveFailure::OffsetMapIndexOutOfRange`], [`PrimitiveFailure::OffsetFacesMissing`], [`PrimitiveFailure::RuledSidesTooShort`], [`PrimitiveFailure::ProfileSlotEmpty`], [`PrimitiveFailure::ProfileMakesNoWire`], [`PrimitiveFailure::CappedSweepNoRepetition`], [`PrimitiveFailure::CappedRevolutionRepeats`], [`PrimitiveFailure::AxisNormalToProfile`] | `SM_ERR` |
+//! | [`PrimitiveFailure::HeightTooSmall`], [`PrimitiveFailure::TreeLeavesMoreBreps`], [`PrimitiveFailure::PathTurnsBack`], [`PrimitiveFailure::SweepDoesNotClose`], [`PrimitiveFailure::SweepEnclosesNoMaterial`], [`PrimitiveFailure::SweepAngleTooSmall`], [`PrimitiveFailure::ConeSideTooShort`], [`PrimitiveFailure::ConeHasNoRadius`], [`PrimitiveFailure::ProfileFrameDegenerate`], [`PrimitiveFailure::TooFewProfiles`], [`PrimitiveFailure::ProfilesDoNotMatch`], [`PrimitiveFailure::ProfileMakesSeveralFaces`], [`PrimitiveFailure::ProfileNotOneComposite`], [`PrimitiveFailure::OffsetMakesNoCurves`], [`PrimitiveFailure::SeamWeightNotPositive`], [`PrimitiveFailure::SeamLeavesSpan`], [`PrimitiveFailure::CurvesMakeNoLoop`], [`PrimitiveFailure::OffsetMakesNoSurface`], [`PrimitiveFailure::HelixNotEvaluated`], [`PrimitiveFailure::PolygonSideNotMade`], [`PrimitiveFailure::SheetHasNoFace`], [`PrimitiveFailure::CircleNotMade`], [`PrimitiveFailure::CylinderDomainNotSet`], [`PrimitiveFailure::ConeSurfaceNotMade`], [`PrimitiveFailure::AnalyticSweepRefused`], [`PrimitiveFailure::SweptSurfaceNotMade`], [`PrimitiveFailure::SweptFaceNotMade`], [`PrimitiveFailure::NoProfiles`], [`PrimitiveFailure::SectionNotFinite`], [`PrimitiveFailure::SectionLoopNoInterval`], [`PrimitiveFailure::SectionLayersDiffer`], [`PrimitiveFailure::OffsetMapMissing`], [`PrimitiveFailure::OffsetMapIndexOutOfRange`], [`PrimitiveFailure::OffsetFacesMissing`], [`PrimitiveFailure::RuledSidesTooShort`], [`PrimitiveFailure::ProfileSlotEmpty`], [`PrimitiveFailure::ProfileMakesNoWire`], [`PrimitiveFailure::CappedSweepNoRepetition`], [`PrimitiveFailure::CappedRevolutionRepeats`], [`PrimitiveFailure::AxisNormalToProfile`], [`PrimitiveFailure::TurnClosesInsideTolerance`] | `SM_ERR` |
 //! | [`PrimitiveFailure::HelixDeviates`]    | `SM_ERR_NOT_WITHIN_TOLERANCE` |
 //! | [`PrimitiveFailure::Missing`]          | `SM_ERR_NULL_POINTER`         |
 //! | [`PrimitiveFailure::PlaneCannotCover`] | `SM_ERR_INVALID_INPUT`        |
@@ -306,6 +306,26 @@ pub enum PrimitiveFailure {
     /// no result, or the tree names a B-rep twice. Class `failed`, status
     /// `SM_ERR_NULL_POINTER`.
     TreeLeftNoBrep,
+    /// Not upstream (#32255): a partial revolve brings a straight profile edge off the axis back
+    /// within the intersection tolerance of where it started, along its whole length. That
+    /// edge's side face would have its start and end boundaries coincident from end to end,
+    /// which the surface check refuses ('Bad Surf Coincidence at Seam'), so no valid solid of
+    /// that angle exists. A point `d` from the axis comes back `2 d |sin(angle / 2)|` away.
+    /// [`ErrorKind::InvalidInput`], status `SM_ERR`.
+    TurnClosesInsideTolerance {
+        /// The caller's angle, in degrees.
+        angle: f64,
+        /// The distance from the axis of the edge's farther end.
+        distance: f64,
+        /// How far that end comes back from where it started.
+        gap: f64,
+        /// The tolerance the gap is within: the two boundaries' zone tolerances summed.
+        tolerance: f64,
+        /// The angle, in degrees and rounded to six decimals away from the caller's, from which
+        /// the edge comes back farther than the tolerance: at most this near a whole turn, at
+        /// least this near none.
+        builds: f64,
+    },
 }
 
 /// Why the caller's curve cannot be revolved about the axis into one analytic face
@@ -410,7 +430,8 @@ impl PrimitiveFailure {
             | Self::SweptFaceNotMade
             | Self::SweptSurfaceNotMade
             | Self::TooFewProfiles { .. }
-            | Self::TreeLeavesMoreBreps { .. } => SM_ERR,
+            | Self::TreeLeavesMoreBreps { .. }
+            | Self::TurnClosesInsideTolerance { .. } => SM_ERR,
             Self::AxisInsideFace => SM_ERR_AXIS_INSIDE_FACE,
             Self::ClosestPointNotFound
             | Self::EdgeWithoutCurve
@@ -467,7 +488,8 @@ impl PrimitiveFailure {
             | Self::SectionNotFinite
             | Self::SweepAngleTooSmall { .. }
             | Self::TooFewProfiles { .. }
-            | Self::TreeLeavesMoreBreps { .. } => ErrorKind::InvalidInput,
+            | Self::TreeLeavesMoreBreps { .. }
+            | Self::TurnClosesInsideTolerance { .. } => ErrorKind::InvalidInput,
             Self::Defect { .. } => ErrorKind::StageFailed,
             Self::AxisInsideFace
             | Self::CircleNotMade
@@ -636,6 +658,24 @@ impl core::fmt::Display for PrimitiveFailure {
                 "the Boolean tree leaves {left} B-reps, more than the {given} it was given"
             ),
             Self::TreeLeftNoBrep => f.write_str("a slot the Boolean tree leaves holds no B-rep"),
+            Self::TurnClosesInsideTolerance {
+                angle,
+                distance,
+                gap,
+                tolerance,
+                builds,
+            } => {
+                write!(
+                    f,
+                    "turning {angle} degrees brings a profile edge {distance} from the axis back \
+                     {gap:.7} from where it started, within the tolerance {tolerance}: "
+                )?;
+                if builds.abs() < angle.abs() {
+                    write!(f, "turn at most {builds} degrees, or a whole turn")
+                } else {
+                    write!(f, "turn at least {builds} degrees")
+                }
+            }
         }
     }
 }
@@ -868,6 +908,33 @@ mod tests {
                 SM_ERR,
                 K::Unsupported,
                 "the sweep does not close",
+            ),
+            (
+                PrimitiveFailure::TurnClosesInsideTolerance {
+                    angle: 359.9999,
+                    distance: 10.0,
+                    gap: 1.75e-5,
+                    tolerance: 2e-5,
+                    builds: 359.999885,
+                },
+                SM_ERR,
+                K::InvalidInput,
+                "turning 359.9999 degrees brings a profile edge 10 from the axis back 0.0000175 from \
+                 where it started, within the tolerance 0.00002: turn at most 359.999885 degrees, or \
+                 a whole turn",
+            ),
+            (
+                PrimitiveFailure::TurnClosesInsideTolerance {
+                    angle: 0.0001,
+                    distance: 10.0,
+                    gap: 1.75e-5,
+                    tolerance: 2e-5,
+                    builds: 0.000115,
+                },
+                SM_ERR,
+                K::InvalidInput,
+                "turning 0.0001 degrees brings a profile edge 10 from the axis back 0.0000175 from \
+                 where it started, within the tolerance 0.00002: turn at least 0.000115 degrees",
             ),
             (
                 PrimitiveFailure::SweepEnclosesNoMaterial,
