@@ -504,7 +504,11 @@ mod tests {
                 {"body": "MidSpacer", "type": "counterbore", "depth": "8 mm", "cb_diameter": "11 mm", "cb_depth": "6 mm",
                     "thread": "M6", "thread_depth": "5 mm", "thread_class": "6H", "modeled": true}]})
         );
-        assert_eq!(for_feature(&app, &FeatureKind::Remove { bodies: Vec::new() }).map(|_| ()), None, "another feature is not a series");
+        assert_eq!(
+            for_feature(&app, &FeatureKind::Remove { bodies: Vec::new(), body_features: Vec::new() }).map(|_| ()),
+            None,
+            "another feature is not a series"
+        );
     }
 
     /// A series that follows a round hole refills the wall pick on the body that holds it.
