@@ -195,9 +195,13 @@ const ANSWERING: &[&str] = &[
     "blend_setback_open",
     "blend_setback_open_edges",
     "fillet_variable",
+    "fillet_variable_as",
     "fillet_variable_edge",
+    "fillet_variable_edge_as",
     "fillet_variable_chain",
+    "fillet_variable_chain_as",
     "fillet_variable_chain_edges",
+    "fillet_variable_chain_edges_as",
     "chamfer_sides",
     "chamfer_sides_edges",
     "chamfer_sides_firsts",
@@ -377,6 +381,11 @@ fn every_entry_point_answers() {
     says("fillet_variable_edge", a.fillet_variable_edge(0, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_variable_chain", a.fillet_variable_chain(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
     says("fillet_variable_chain_edges", a.fillet_variable_chain_edges(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0]));
+    let square = crate::RoundSection::SquareToEdge;
+    says("fillet_variable_as", a.fillet_variable_as(edge[0], 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0], square));
+    says("fillet_variable_edge_as", a.fillet_variable_edge_as(0, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0], square));
+    says("fillet_variable_chain_as", a.fillet_variable_chain_as(&edge, 0.1, p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0], square));
+    says("fillet_variable_chain_edges_as", a.fillet_variable_chain_edges_as(&[0], p(0.0, 10.0, 10.0), 1, &[0.0, 0.0, 1.0, 1.0], &[2.0, 1.0], square));
     says("chamfer_sides", a.chamfer_sides(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
     says("chamfer_sides_edges", a.chamfer_sides_edges(&[0], 1.0, ChamferSecond::Distance(2.0), p(0.0, 0.0, 1.0)));
     says("chamfer_sides_firsts", a.chamfer_sides_firsts(&edge, 0.1, 1.0, ChamferSecond::Distance(2.0), &[p(0.0, 0.0, 1.0)]));

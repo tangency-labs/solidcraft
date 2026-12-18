@@ -25,9 +25,9 @@
   },
   "ja": {
     "ui.fillet_section": "半径の測り方",
-    "ui.fillet_section_rolling_ball": "ローリングボール",
+    "ui.fillet_section_rolling_ball": "転がり球",
     "ui.fillet_section_square_to_edge": "エッジに直交",
-    "ui.fillet_section_tip": "エッジに沿った半径が何を表すか。\nローリングボール: その半径の球が両方の面に接しながらエッジに沿って転がり、丸みの断面方向の曲率が半径になります。\nエッジに直交: エッジに直交する断面にその半径の円が現れます。"
+    "ui.fillet_section_tip": "エッジに沿った半径が何を表すか。\n転がり球: その半径の球が両方の面に接しながらエッジに沿って転がり、丸みの断面方向の曲率が半径になります。\nエッジに直交: エッジに直交する断面にその半径の円が現れます。"
   },
   "ko": {
     "ui.fillet_section": "반지름 측정",

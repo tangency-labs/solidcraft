@@ -223,14 +223,14 @@ fn fillet_corner_tip(levels: solidcraft_ui_intent::continuity::Levels) -> String
 /// radius and narrow it only where the faces run out.
 const FILLET_FITS: [(&str, &str); 3] = [("ui.fillet_fit_exact", "exact"), ("ui.fillet_fit_reduce", "reduce"), ("ui.fillet_fit_taper", "taper")];
 
-/// How two rounds turn where they meet at a sharp corner edge (`turn`): mitred, swept round the
-/// edge only where the mitre is not built (the default, `auto`, not sent), in a mitre, or swept
-/// round the edge where the rolling ball can pass it and mitred elsewhere.
 /// What a variable radius measures (`section`): the rolling ball's (the default, not sent), or
 /// the circle square to the edge.
 const FILLET_SECTIONS: [(&str, &str); 2] =
     [("ui.fillet_section_rolling_ball", "rolling_ball"), ("ui.fillet_section_square_to_edge", "square_to_edge")];
 
+/// How two rounds turn where they meet at a sharp corner edge (`turn`): mitred, swept round the
+/// edge only where the mitre is not built (the default, `auto`, not sent), in a mitre, or swept
+/// round the edge where the rolling ball can pass it and mitred elsewhere.
 const FILLET_TURNS: [(&str, &str); 3] = [("ui.fillet_turn_auto", "auto"), ("ui.fillet_turn_mitre", "mitre"), ("ui.fillet_turn_swept", "swept")];
 
 /// Which fillet options apply together, exactly as `solid.fillet` takes them (`fillet` in
