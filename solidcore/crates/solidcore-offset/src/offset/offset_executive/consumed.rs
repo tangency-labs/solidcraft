@@ -589,6 +589,238 @@ fn freed_vertices(
     Ok(freed)
 }
 
+/// Not upstream (solidcore#3762): the two shoulder planes a planar wall `f` (on `a`) of a
+/// neck runs between: the planes of the faces it meets at concave edges, each square to
+/// `a`, two of them facing each other across the neck (their outward normals opposite, the
+/// distance between them positive). Every other edge of `f` is convex. `None` otherwise.
+fn shoulders(k: &Kernel, b: &mut Brep, f: FaceId, a: Plane) -> Result<Option<[Plane; 2]>> {
+    let outer = face::outer_faceuse(b, f)?;
+    let mut found: Vec<Plane> = Vec::new();
+    for e in face4::edges(b, f, None, false, None)? {
+        let others: Vec<FaceId> = edge::faces(b, e, None)?
+            .into_iter()
+            .filter(|&g| g != f)
+            .collect();
+        let [g] = others.as_slice() else {
+            return Ok(None);
+        };
+        let mut concave = None;
+        for edgeuse in edge::edgeuses(b, e, None, None)? {
+            if eu::face(b, edgeuse)? == Some(f) && eu::faceuse(b, edgeuse)? == outer {
+                if eu2::is_tangent_sector(k, b, edgeuse, 0.0, false, true)? {
+                    return Ok(None);
+                }
+                concave = Some(!eu2::is_convex_radial_sector(k, b, edgeuse, 1, false, 0.0)?);
+            }
+        }
+        match concave {
+            Some(true) => {
+                let Some(q) = plane(b, *g)? else {
+                    return Ok(None);
+                };
+                if q.normal.dot(a.normal).abs() > gamma(64) {
+                    return Ok(None);
+                }
+                if !found.iter().any(|&h| same_plane(h, q)) {
+                    found.push(q);
+                }
+            }
+            Some(false) => {}
+            None => return Ok(None),
+        }
+    }
+    let [s1, s2] = found.as_slice() else {
+        return Ok(None);
+    };
+    if (s1.normal + s2.normal).length() > gamma(64)
+        || s1.normal.dot(s2.origin - s1.origin) <= b.tolerance()
+    {
+        return Ok(None);
+    }
+    Ok(Some([*s1, *s2]))
+}
+
+/// Not upstream (solidcore#3762): a neck narrower than twice the wall `t`, cut out of the
+/// inset's source. Two planar walls facing away from each other, `gap` < 2 `t` apart, each
+/// running between the same two shoulder planes ([`shoulders`]: a dumbbell's neck between
+/// its two heads) hold no inset: every point between them is within `t` of one. And at each
+/// end the walls' insets end on the shoulder plane's own inset, as a face on that plane
+/// continued across the neck's mouth would give. So the sharp inset of the body is the
+/// sharp inset of the body without the neck: the source cut by the box between the two
+/// walls and the two shoulder planes, run past the body along the third direction.
+///
+/// The cut is kept only where it took exactly that prism: the volume removed is the
+/// distance between the shoulders times `gap` times the walls' extent along the third
+/// direction (their vertices', every edge of both a line), to 1e-9 of it, so no other
+/// material lay in the box. `None` otherwise, and the source is left as it is.
+pub(super) fn bridge_cut(
+    k: &mut Kernel,
+    source: &Brep,
+    open: &[FaceId],
+    t: f64,
+) -> Result<Option<Brep>> {
+    let tolerance = source.tolerance();
+    // (the sector tests take the B-rep mutably, for its UV trims: a copy of its own)
+    let mut work = source.clone_standing_for_self()?;
+    let faces = bp1::faces(&work, None)?;
+    for &seed in &faces {
+        k.check_cancelled(OP)?;
+        if open.contains(&seed) {
+            continue;
+        }
+        let Some(a) = plane(&work, seed)? else {
+            continue;
+        };
+        for &other in &faces {
+            if other == seed || open.contains(&other) {
+                continue;
+            }
+            let Some(p) = plane(&work, other)? else {
+                continue;
+            };
+            if (a.normal + p.normal).length() > gamma(64) {
+                continue;
+            }
+            // (the walls face away from each other, the material between them)
+            let gap = -p.normal.dot(a.origin - p.origin);
+            if !(gap > tolerance && gap < 2.0 * t - tolerance) {
+                continue;
+            }
+            let (Some(sa), Some(sp)) = (
+                shoulders(k, &mut work, seed, a)?,
+                shoulders(k, &mut work, other, p)?,
+            ) else {
+                continue;
+            };
+            let same = (same_plane(sa[0], sp[0]) && same_plane(sa[1], sp[1]))
+                || (same_plane(sa[0], sp[1]) && same_plane(sa[1], sp[0]));
+            if !same {
+                continue;
+            }
+            if let Some(cut) = cut_neck(k, &work, [seed, other], a, gap, sa)? {
+                return Ok(Some(cut));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// [`bridge_cut`]'s cut of the neck between the walls `walls` (the first on `a`), `gap`
+/// apart, and the shoulder planes `shoulders`, certified by the volume it removes.
+fn cut_neck(
+    k: &mut Kernel,
+    source: &Brep,
+    walls: [FaceId; 2],
+    a: Plane,
+    gap: f64,
+    shoulders: [Plane; 2],
+) -> Result<Option<Brep>> {
+    let u = shoulders[0].normal;
+    let length = u.dot(shoulders[1].origin - shoulders[0].origin);
+    let y = -a.normal;
+    let w = u.cross(y);
+    // the walls' extent along `w`, from their vertices: every edge a line
+    let (mut w0, mut w1) = (f64::INFINITY, f64::NEG_INFINITY);
+    for f in walls {
+        for e in face4::edges(source, f, None, false, None)? {
+            if !matches!(
+                source
+                    .edge(e)?
+                    .curve
+                    .as_ref()
+                    .map(crate::curve::curve::Curve::kind),
+                Some(CurveKind::Line(_))
+            ) {
+                return Ok(None);
+            }
+            for v in [edge::start_vertex(source, e)?, edge::end_vertex(source, e)?]
+                .into_iter()
+                .flatten()
+            {
+                let q = w.dot(source.vertex(v)?.point);
+                w0 = w0.min(q);
+                w1 = w1.max(q);
+            }
+        }
+    }
+    // the body's extent along `w`, from its faces' boxes, to run the cutter past it
+    let (mut b0, mut b1) = (f64::INFINITY, f64::NEG_INFINITY);
+    for f in bp1::faces(source, None)? {
+        let bx = crate::query::api_queries::face_bounding_box(k, source, f, true)?;
+        let (lo, hi) = (bx.min(), bx.max());
+        for x in [lo.x, hi.x] {
+            for yy in [lo.y, hi.y] {
+                for z in [lo.z, hi.z] {
+                    let q = w.dot(Point3::new(x, yy, z));
+                    b0 = b0.min(q);
+                    b1 = b1.max(q);
+                }
+            }
+        }
+    }
+    let height = w1 - w0;
+    let reach = (b1 - b0).max(1.0);
+    if ![length, height, reach, b0, b1]
+        .iter()
+        .all(|x| x.is_finite())
+        || length <= 0.0
+        || height <= 0.0
+    {
+        return Ok(None);
+    }
+    // the box's corner: on the first shoulder plane and on the first wall, below the body
+    let on_wall = a.origin + u * u.dot(shoulders[0].origin - a.origin);
+    let corner = on_wall + w * (b0 - reach - w.dot(on_wall));
+    let mut cutter = crate::primitive::api_primitives::create_box(
+        k,
+        Point3::new(0.0, 0.0, 0.0),
+        length,
+        gap,
+        b1 - b0 + 2.0 * reach,
+    )?;
+    let placement = crate::geom::axis2_placement::Axis2Placement::from_stored(corner, u, y);
+    crate::topology::brep::p5::transform(k, &mut cutter, &placement, None, false)?;
+    let mut before = source.clone_standing_for_self()?;
+    let private = source.clone_standing_for_self()?;
+    let Ok(mut cut) = super::cancel::privately(k, |k| {
+        crate::boolean::api_brep::boolean_difference(k, private, cutter)
+    }) else {
+        return Ok(None);
+    };
+    let accuracy = 1e-10;
+    let (Ok(v0), Ok(v1)) = (
+        crate::mass::integrator::properties::brep_volume_default(k, &mut before, accuracy),
+        crate::mass::integrator::properties::brep_volume_default(k, &mut cut, accuracy),
+    ) else {
+        return Ok(None);
+    };
+    let prism = length * gap * height;
+    if ((v0 - v1) - prism).abs() > 1e-9 * prism.max(v0.abs()) {
+        return Ok(None);
+    }
+    cut.refresh_cached_topology();
+    Ok(Some(cut))
+}
+
+/// The faces of `b` on each of `planes` (several where a cut split one), or `None` where a
+/// plane holds none.
+fn faces_on_planes(b: &Brep, planes: &[Plane]) -> Result<Option<Vec<FaceId>>> {
+    let mut out = Vec::new();
+    for &p in planes {
+        let mut any = false;
+        for f in bp1::faces(b, None)? {
+            if plane(b, f)?.is_some_and(|q| same_plane(p, q)) {
+                out.push(f);
+                any = true;
+            }
+        }
+        if !any {
+            return Ok(None);
+        }
+    }
+    Ok(Some(out))
+}
+
 /// Simplify the inner source, retaining the original shell operand and remapping
 /// selected planar openings by their unique supporting plane.
 pub(super) fn regularize(
@@ -596,6 +828,18 @@ pub(super) fn regularize(
     original: &Brep,
     open: &[FaceId],
     t: f64,
+) -> Result<Option<(Brep, Vec<FaceId>)>> {
+    regularize_with(k, original, open, t, false)
+}
+
+/// [`regularize`], or (`necks`) only the necks the wall fills cut out ([`bridge_cut`]): the
+/// retry of a shell the plain source refused.
+pub(super) fn regularize_with(
+    k: &mut Kernel,
+    original: &Brep,
+    open: &[FaceId],
+    t: f64,
+    necks: bool,
 ) -> Result<Option<(Brep, Vec<FaceId>)>> {
     let mut opening_planes = Vec::new();
     for &f in open {
@@ -611,6 +855,22 @@ pub(super) fn regularize(
     let mut openings = open.to_vec();
     let mut changed = false;
     let bound = source.face_list().len();
+    // (solidcore#3762) a neck the wall fills, cut out: its heads' insets are the body's.
+    // The openings are found again by their planes, a cut one in several faces.
+    if necks {
+        for _ in 0..bound {
+            let Some(cut) = bridge_cut(k, &source, &openings, t)? else {
+                break;
+            };
+            let Some(found) = faces_on_planes(&cut, &opening_planes)? else {
+                return Ok(None);
+            };
+            source = cut;
+            openings = found;
+            changed = true;
+        }
+        return Ok(changed.then_some((source, openings)));
+    }
     for _ in 0..bound {
         let found = candidates(k, &mut source, &openings, t)?;
         if found.is_empty() {

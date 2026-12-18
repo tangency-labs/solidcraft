@@ -18311,3 +18311,81 @@ fn issue_34111_g2_rounded_block_shell_past_curvature_builds_at_1_5() {
         }
     }
 }
+
+/// The dumbbell plate of solidcore#3762: two 10 x 10 squares joined by a neck 4 long and 2
+/// wide, (0, 0) to (24, 10) in plan, 6 tall.
+fn dumbbell_plate() -> Body {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    let pts = [
+        [0.0, 0.0],
+        [10.0, 0.0],
+        [10.0, 4.0],
+        [14.0, 4.0],
+        [14.0, 0.0],
+        [24.0, 0.0],
+        [24.0, 10.0],
+        [14.0, 10.0],
+        [14.0, 6.0],
+        [10.0, 6.0],
+        [10.0, 10.0],
+        [0.0, 10.0],
+    ];
+    let curves: Vec<Curve> = (0..pts.len())
+        .map(|i| {
+            let (a, b) = (pts[i], pts[(i + 1) % pts.len()]);
+            Curve::Line {
+                start: [a[0], a[1], 0.0],
+                end: [b[0], b[1], 0.0],
+            }
+        })
+        .collect();
+    extrude(
+        &curves,
+        [0.0, 0.0, 1.0],
+        6.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap()
+}
+
+/// solidcore#3762: [`dumbbell_plate`] shelled 1.5 inward, sharp, open at its top. The neck,
+/// 2 wide, is narrower than two walls: every point of it is within 1.5 of its sides, so it
+/// is left solid, and each head's pocket is its square moved in by 1.5, from 1.5 to 8.5 (and
+/// 15.5 to 22.5) across and from z = 1.5 up: the walls at the neck's mouth are the heads'
+/// faces x = 10 and x = 14 moved in, as if the neck were not there. V = 6 * 208 - 2 * 4.5 *
+/// 49 = 807. It was refused ("not a manifold solid"): the bottom's inset loop ran up
+/// x = 8.5 twice and the merge dropped the face.
+#[test]
+fn a_dumbbell_shelled_thicker_than_its_neck_fills_the_neck() {
+    all_fixes();
+    let b = dumbbell_plate();
+    let o = order(&b);
+    let top = face(&b, &o, |bx| {
+        (bx.min().z - 6.0).abs() < 1e-9 && (bx.max().z - 6.0).abs() < 1e-9
+    });
+    shell(&b, &o, &[top], -1.5).unwrap_or_else(|e| panic!("{e:?}"));
+    let v = 6.0 * 208.0 - 2.0 * 4.5 * 49.0;
+    assert!(rel(volume(&b), v) < 1e-9, "{} against {v}", volume(&b));
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}
+
+/// solidcore#3762: [`dumbbell_plate`] shrunk 1.5, sharp. Its neck, 2 wide, holds no point 1.5
+/// from its sides, and each head shrinks to its square moved in by 1.5, the faces at the
+/// neck's mouth moved in with the rest of their heads' faces: two boxes 7 x 7 x 3, 294 in all.
+/// It was refused ("not a manifold solid"). Rounded, it still builds as before, the heads'
+/// insets bulging toward the neck past its mouth's corners.
+#[test]
+fn a_dumbbell_shrunk_past_its_neck_is_its_heads_shrunk() {
+    all_fixes();
+    let b = dumbbell_plate();
+    offset_solid(&b, -1.5, false).unwrap_or_else(|e| panic!("{e:?}"));
+    assert!(rel(volume(&b), 294.0) < 1e-9, "{} against 294", volume(&b));
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    let rounded = dumbbell_plate();
+    offset_solid(&rounded, -1.5, true).unwrap();
+    assert!(volume(&rounded) > 294.0, "{}", volume(&rounded));
+}
