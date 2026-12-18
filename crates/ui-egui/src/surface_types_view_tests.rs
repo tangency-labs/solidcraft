@@ -102,6 +102,7 @@ fn a_heading_names_the_definition_and_numbers_are_short() {
     assert_eq!(short(5.0), "5");
     assert_eq!(short(0.12345), "0.1235");
     assert_eq!(short(-0.00001), "0");
+    // `face` 2 is the command's 0-based index: the tooltip counts from 1, so it reads Face 3 (#34670).
     let lines = describe(&json!({"body": "B", "face": 2, "loops": 0}));
-    assert_eq!(lines, Lines { rows: vec!["Face 2 of B".to_owned()], note: None });
+    assert_eq!(lines, Lines { rows: vec!["Face 3 of B".to_owned()], note: None });
 }
