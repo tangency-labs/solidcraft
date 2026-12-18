@@ -143,6 +143,91 @@ fn corners_apart(k: &Kernel, verts: &[Point3], gap: f64) -> Result<bool> {
     Ok(true)
 }
 
+/// The distance from `p` to the segment from `a` to `b`, in the meridian plane.
+fn point_segment_distance(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dz) = (b.0 - a.0, b.1 - a.1);
+    let (px, pz) = (p.0 - a.0, p.1 - a.1);
+    let dd = dx * dx + dz * dz;
+    let t = if dd > 0.0 {
+        ((px * dx + pz * dz) / dd).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let (qx, qz) = (px - t * dx, pz - t * dz);
+    (qx * qx + qz * qz).sqrt()
+}
+
+/// Which side of the line through `a` and `b` the point `c` lies on (twice the signed area).
+fn orient(a: (f64, f64), b: (f64, f64), c: (f64, f64)) -> f64 {
+    (b.0 - a.0) * (c.1 - a.1) - (b.1 - a.1) * (c.0 - a.0)
+}
+
+/// Whether the segments `ab` and `cd` stay farther than `gap` apart: they do not cross (each
+/// one's ends strictly on opposite sides of the other's line) and no end of one comes within
+/// `gap` of the other. Two segments with no end near the other and no crossing are apart by at
+/// least the least such end distance.
+fn segments_apart(ab: [(f64, f64); 2], cd: [(f64, f64); 2], gap: f64) -> bool {
+    let [a, b] = ab;
+    let [c, d] = cd;
+    let (s_c, s_d) = (orient(a, b, c), orient(a, b, d));
+    let (s_a, s_b) = (orient(c, d, a), orient(c, d, b));
+    let crossing = ((s_c > 0.0 && s_d < 0.0) || (s_c < 0.0 && s_d > 0.0))
+        && ((s_a > 0.0 && s_b < 0.0) || (s_a < 0.0 && s_b > 0.0));
+    !crossing
+        && point_segment_distance(a, c, d) > gap
+        && point_segment_distance(b, c, d) > gap
+        && point_segment_distance(c, a, b) > gap
+        && point_segment_distance(d, a, b) > gap
+}
+
+/// Whether the closed polygon through `pts` (meridian coordinates `(r, z)`, its corners already
+/// more than `gap` apart) is simple with room to spare: no two edges that share no corner cross
+/// or come within `gap` of each other, and of two edges that share a corner neither's far end
+/// comes within `gap` of the other (no fold back along it). Concave loops are simple. The edges
+/// are swept in order of their least `r` (ties by index, so the same on every run) against the
+/// ones whose `r` range reaches theirs, so a profile of many short edges compares each with its
+/// few neighbours, not with every edge; cancellation is polled once per edge. A corner that is
+/// not finite is not simple.
+fn loop_is_simple(k: &Kernel, pts: &[(f64, f64)], gap: f64) -> Result<bool> {
+    let n = pts.len();
+    if n < 3 || pts.iter().any(|p| !(p.0.is_finite() && p.1.is_finite())) {
+        return Ok(false);
+    }
+    let edge =
+        |i: usize| -> Result<[(f64, f64); 2]> { Ok([*at(pts, i)?, *at(pts, next_index(i, n))?]) };
+    let mut order = Vec::new();
+    for i in 0..n {
+        let [a, b] = edge(i)?;
+        order.push((a.0.min(b.0), a.0.max(b.0), i));
+    }
+    order.sort_by(|p, q| p.0.total_cmp(&q.0).then(p.2.cmp(&q.2)));
+    // The edges whose `r` range may still reach the next one's, with their greatest `r`.
+    let mut active: Vec<(f64, usize)> = Vec::new();
+    for &(lo, hi, i) in &order {
+        k.check_cancelled(OP)?;
+        active.retain(|&(top, _)| !(top < lo - gap));
+        let this = edge(i)?;
+        for &(_, j) in &active {
+            let other = edge(j)?;
+            let apart = if next_index(i, n) == j {
+                // `this` ends where `other` starts
+                point_segment_distance(this[0], other[0], other[1]) > gap
+                    && point_segment_distance(other[1], this[0], this[1]) > gap
+            } else if next_index(j, n) == i {
+                point_segment_distance(other[0], this[0], this[1]) > gap
+                    && point_segment_distance(this[1], other[0], other[1]) > gap
+            } else {
+                segments_apart(this, other, gap)
+            };
+            if !apart {
+                return Ok(false);
+            }
+        }
+        active.push((hi, i));
+    }
+    Ok(true)
+}
+
 /// Checks if the profile is a clean single closed planar loop in one half-plane of the axis with
 /// no curve on the axis, returning `(e_radial, corner_points, signed_area_rz)`.
 fn closed_meridian_loop(
@@ -201,6 +286,18 @@ fn closed_meridian_loop(
         }
     }
     if !corners_apart(k, &verts, 10.0 * tol)? {
+        return Ok(None);
+    }
+    // A loop that crosses itself has a signed area too, but caps without a corner at the
+    // crossing: only a simple loop is assembled here.
+    let meridian: Vec<(f64, f64)> = verts
+        .iter()
+        .map(|&v| {
+            let w = v - m.o;
+            (w.dot(e), w.dot(m.k))
+        })
+        .collect();
+    if !loop_is_simple(k, &meridian, 10.0 * tol)? {
         return Ok(None);
     }
     let twice_area = verts
@@ -1052,5 +1149,40 @@ mod tests {
         k.set_cancel_token(token);
         let refused = meridian_loop(&k, &profile, 4.0, 1e-5).unwrap_err();
         assert!(refused.is_cancelled(), "{refused:?}");
+    }
+
+    /// A loop that crosses itself is not assembled directly, though its corners are distinct and
+    /// its signed area is not nought: radius/height corners `(2, 0)`, `(5, 2)`, `(2, 2)`, `(4, 0)`,
+    /// whose first and third edges cross at `(3.2, 0.8)`. Simple loops, concave ones included,
+    /// still are; so is a profile of many short edges, which the edge sweep compares only with
+    /// their neighbours.
+    #[test]
+    fn a_profile_that_crosses_itself_goes_the_general_way() {
+        let k = Kernel::default();
+        let crossing = polygon(&[(2.0, 0.0), (5.0, 2.0), (2.0, 2.0), (4.0, 0.0)]);
+        assert!(meridian_loop(&k, &crossing, 5.0, 1e-5).unwrap().is_none());
+        // a bow tie whose crossing is at one of its own corners' heights, and a fold back along
+        // an edge: no edge crossing inside, but not simple either
+        let touching = polygon(&[(2.0, 0.0), (4.0, 0.0), (4.0, 2.0), (3.0, 0.0), (2.0, 2.0)]);
+        assert!(meridian_loop(&k, &touching, 5.0, 1e-5).unwrap().is_none());
+        let folded = polygon(&[(2.0, 0.0), (4.0, 0.0), (3.0, 0.0), (3.0, 1.0)]);
+        assert!(meridian_loop(&k, &folded, 5.0, 1e-5).unwrap().is_none());
+        // simple loops: a square, a concave arrow, a thread groove and a fine ring
+        let square = polygon(&[(2.0, 0.0), (4.0, 0.0), (4.0, 2.0), (2.0, 2.0)]);
+        assert!(meridian_loop(&k, &square, 5.0, 1e-5).unwrap().is_some());
+        let arrow = polygon(&[(2.0, 0.0), (5.0, 1.0), (2.0, 2.0), (3.0, 1.0)]);
+        assert!(meridian_loop(&k, &arrow, 5.0, 1e-5).unwrap().is_some());
+        let groove = polygon(&[(4.1, -1.6), (5.075, -2.1), (5.075, -0.9), (4.1, -1.4)]);
+        assert!(meridian_loop(&k, &groove, 1.5, 1e-5).unwrap().is_some());
+        let n = 2000;
+        let ring: Vec<(f64, f64)> = (0..n)
+            .map(|i| {
+                let a = TAU * f64::from(i) / f64::from(n);
+                (5.0 + det::cos(a), det::sin(a))
+            })
+            .collect();
+        assert!(meridian_loop(&k, &polygon(&ring), 4.0, 1e-5)
+            .unwrap()
+            .is_some());
     }
 }
