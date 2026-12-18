@@ -81,6 +81,7 @@ use super::measure::{self, AngleFrom, Cone, Cylinder, LinearDirection, Measured,
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::drawing_view::{Invalid, is_paper_coordinate};
+use solidcraft_geom::UnitVec3;
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
@@ -964,7 +965,7 @@ impl Document {
         let as_error = |status: Status| DocError::Invalid(status_text(&status));
         let (toward, axis) = match facing {
             OutlineFacing::Toward(way) => {
-                let size = way.x.abs().max(way.y.abs()).max(way.z.abs());
+                let size = cad_geom::vector::max_dimension((*way).into());
                 if !size.is_finite() || size == 0.0 {
                     return Err(DocError::Invalid("an outline's `toward` is a direction, three finite numbers that are not all zero".into()));
                 }
@@ -973,7 +974,7 @@ impl Document {
                         "an outline's `toward` is too small to give a direction: its largest part is at least {MIN_TOWARD}"
                     )));
                 }
-                let toward = way.normalized().ok_or_else(|| DocError::Invalid("an outline's `toward` can't be made a direction".into()))?;
+                let toward = UnitVec3::new(*way).map(|way| *way).ok_or_else(|| DocError::Invalid("an outline's `toward` can't be made a direction".into()))?;
                 (toward, Lookup::new(self, model).surface_axis(&face).map_err(as_error)?)
             }
             OutlineFacing::Left | OutlineFacing::Right => {
@@ -985,16 +986,10 @@ impl Document {
                     OutlineSurface::Cylinder(on) => on.cylinder.axis,
                     OutlineSurface::Cone { on, cone, .. } => apply_vector(&on.frame, cone.axis),
                 };
-                let (mut x, mut y) = (axis.dot(basis.x), axis.dot(basis.y));
-                if x < -1e-9 || (x.abs() <= 1e-9 && y < 0.0) {
-                    (x, y) = (-x, -y);
-                }
-                let left = basis.x * -y + basis.y * x;
-                let left = if matches!(facing, OutlineFacing::Left) { left } else { -left };
-                let i = usize::from(sides.ways[1].dot(left) > sides.ways[0].dot(left));
+                let i = cad_geom::cylinder::outline_on_side(axis, basis.x, basis.y, sides.ways, matches!(facing, OutlineFacing::Left));
                 let to_body = mat_inverse(&sides.frame).ok_or_else(|| DocError::Invalid("its occurrence flattens it".into()))?;
-                let toward = apply_vector(&to_body, sides.ways[i])
-                    .normalized()
+                let toward = UnitVec3::new(apply_vector(&to_body, sides.ways[i]))
+                    .map(|way| *way)
                     .ok_or_else(|| DocError::Invalid("the outline's direction is not a direction".into()))?;
                 (toward, sides.axis)
             }
@@ -2985,7 +2980,9 @@ impl<'a> Lookup<'a> {
         match self.on_cylinder(face) {
             Ok(on) => {
                 let way = measure::silhouette_side(basis, on.cylinder.axis).map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
-                let axis = on.local_cylinder.axis.normalized().ok_or_else(|| Status::Unmeasurable("the cylinder's axis is zero".into()))?;
+                let axis = UnitVec3::new(on.local_cylinder.axis)
+                    .map(|axis| *axis)
+                    .ok_or_else(|| Status::Unmeasurable("the cylinder's axis is zero".into()))?;
                 Ok(OutlineSides { ways: [way, -way], frame: on.frame, exact: on.exact, axis, surface: OutlineSurface::Cylinder(on) })
             }
             Err(Status::Unmeasurable(_)) => {
@@ -3000,8 +2997,10 @@ impl<'a> Lookup<'a> {
                 let to_body = mat_inverse(&on.frame).ok_or_else(flattens)?;
                 let seen = Plane::new(cone.apex, apply_vector(&to_body, basis.x), apply_vector(&to_body, basis.y)).ok_or_else(flattens)?;
                 let (rays, _) = cone.silhouettes(&seen).map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
-                let axis = cone.axis.normalized().ok_or_else(|| Status::Unmeasurable("the cone's axis is zero".into()))?;
-                let outward = |ray: Vec3| (ray - axis * ray.dot(axis)).normalized().and_then(|r| apply_vector(&on.frame, r).normalized());
+                let axis = UnitVec3::new(cone.axis).map(|axis| *axis).ok_or_else(|| Status::Unmeasurable("the cone's axis is zero".into()))?;
+                let outward = |ray: Vec3| {
+                    cad_geom::cylinder::outward_way(ray, axis).and_then(|r| UnitVec3::new(apply_vector(&on.frame, r))).map(|way| *way)
+                };
                 let (Some(first), Some(second)) = (outward(rays[0]), outward(rays[1])) else {
                     return Err(Status::Unmeasurable("the cone's outline runs along its axis".into()));
                 };
@@ -3016,7 +3015,7 @@ impl<'a> Lookup<'a> {
     fn surface_axis(&mut self, face: &ModelFace) -> std::result::Result<Vec3, Status> {
         let zero = || Status::Unmeasurable("the surface's axis is zero".into());
         match self.on_cylinder(face) {
-            Ok(on) => on.local_cylinder.axis.normalized().ok_or_else(zero),
+            Ok(on) => UnitVec3::new(on.local_cylinder.axis).map(|axis| *axis).ok_or_else(zero),
             Err(Status::Unmeasurable(_)) => {
                 let (_, cone) =
                     self.on_surface(face, "cone", |c| if let Curved::Cone(c) = c { Some(*c) } else { None }).map_err(|why| match why {
@@ -3025,7 +3024,7 @@ impl<'a> Lookup<'a> {
                         }
                         other => other,
                     })?;
-                cone.axis.normalized().ok_or_else(zero)
+                UnitVec3::new(cone.axis).map(|axis| *axis).ok_or_else(zero)
             }
             Err(other) => Err(other),
         }
@@ -3034,16 +3033,15 @@ impl<'a> Lookup<'a> {
     /// Which of the two outline lines `sides` the outline `toward` (a direction in the body's frame)
     /// means: the one facing nearer it. Two facing as near are not told apart ("unmeasurable").
     fn nearest_outline(sides: &OutlineSides, toward: [f64; 3]) -> std::result::Result<usize, Status> {
-        let toward = apply_vector(&sides.frame, Vec3::from(toward)).normalized().ok_or_else(|| Status::lost("its occurrence flattens it"))?;
-        let lean = sides.ways[0].dot(toward) - sides.ways[1].dot(toward);
-        if lean.abs() <= OUTLINE_TIE {
-            return Err(Status::Unmeasurable(
+        match cad_geom::cylinder::nearest_outline(sides.ways, apply_vector(&sides.frame, Vec3::from(toward)), OUTLINE_TIE) {
+            None => Err(Status::lost("its occurrence flattens it")),
+            Some(cad_geom::cylinder::NearestOutline::Side(i)) => Ok(i),
+            Some(cad_geom::cylinder::NearestOutline::Tie) => Err(Status::Unmeasurable(
                 "which of this outline's two lines was picked can't be told: the view has turned about a quarter turn from it. \
                  Delete this dimension and pick the line again (a repair can't re-aim it)"
                     .into(),
-            ));
+            )),
         }
-        Ok(usize::from(lean < 0.0))
     }
 
     /// The ends of outline line `i` of `sides`, in the design's frame: along a cylinder's faces, or the
@@ -3076,15 +3074,12 @@ impl<'a> Lookup<'a> {
     fn outline_ends(&mut self, outline: &ModelOutline, basis: &Plane) -> std::result::Result<([Vec3; 2], bool), Status> {
         let sides = self.outline_sides(&outline.face, basis)?;
         // The shape turned inside its body (a move or rotate feature): which line was picked can't be told.
-        let saved =
-            Vec3::from(outline.axis).normalized().ok_or_else(|| Status::Unmeasurable("this outline's saved axis is not a direction".into()))?;
         // A cylinder's two lines are the same either way round, so a rod rebuilt from its other end (axis
         // reversed, same shape) is the same shape; a cone's reversed taper is not, and asks again.
-        let same = match &sides.surface {
-            OutlineSurface::Cylinder(_) => saved.dot(sides.axis).abs(),
-            OutlineSurface::Cone { .. } => saved.dot(sides.axis),
-        };
-        if same < 1.0 - AXIS_SAME {
+        let reversible = matches!(&sides.surface, OutlineSurface::Cylinder(_));
+        let kept = cad_geom::cylinder::axis_kept(Vec3::from(outline.axis), sides.axis, reversible, AXIS_SAME)
+            .ok_or_else(|| Status::Unmeasurable("this outline's saved axis is not a direction".into()))?;
+        if !kept {
             return Err(Status::Unmeasurable(
                 "the shape was turned inside its body since this outline was picked (a move or rotate feature, or a sketch edit), so which of its \
                  two lines was picked can't be told. Delete this dimension and pick the line again (a repair can't re-aim it)"
