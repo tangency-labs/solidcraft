@@ -4067,6 +4067,12 @@ pub fn curve_face_gap_bound_within_counted(
     // (only where the bisection would bound the gap: a valid range and floor, inside the
     // curve's domain)
     let valid = lo.is_finite() && hi.is_finite() && lo < hi && floor.is_finite() && floor >= 0.0;
+    let finite = valid && enough.is_finite();
+    if finite {
+        // (a cancelled run stops here, as the bisection would: no bound under a cancel, and
+        // before the face is looked up, so a stopped call is stopped whatever the face)
+        k.check_cancelled(OP)?;
+    }
     let memo_key = if valid {
         let rec = brep.face(face)?;
         rec.surface.as_ref().and_then(|surface| {
@@ -4094,13 +4100,14 @@ pub fn curve_face_gap_bound_within_counted(
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get_within(key);
         if let Some(ans) = hit {
-            k.check_cancelled(OP)?;
+            // (a finite `enough` polled just before the lookup, nothing between)
+            if !finite {
+                k.check_cancelled(OP)?;
+            }
             return Ok(ans);
         }
     }
-    if valid && enough.is_finite() {
-        // (a cancelled run stops here, as the bisection would: no bound under a cancel)
-        k.check_cancelled(OP)?;
+    if finite {
         let rec = brep.face(face)?;
         if let (Some(surface), Ok(cn)) = (rec.surface.as_ref(), NurbsCurve::of(curve)) {
             let inside = matches!(
@@ -16486,5 +16493,25 @@ mod tests {
         assert_eq!(exact.map(f64::to_bits), fresh_exact.map(f64::to_bits));
         assert_eq!(g.map(f64::to_bits), fresh_within.0.map(f64::to_bits));
         assert_eq!(pieces, fresh_within.1);
+    }
+
+    /// A cancelled kernel with a finite `enough` stops before it looks the face up: a face
+    /// gone from the body is a cancellation, as it was before the memo, not `NotFound`.
+    #[test]
+    fn a_cancelled_within_bound_stops_before_it_looks_up_the_face() {
+        let (_, b, caps) = cap_circles();
+        let (_, circle, range) = caps.first().unwrap();
+        let gone = crate::topology::FaceId::from_index(10_000);
+        assert!(b.face(gone).is_err());
+        let token = crate::kernel::CancelToken::default();
+        token.cancel();
+        let cancelled = Kernel {
+            cancel: Some(token),
+            ..Kernel::default()
+        };
+        let within = [1e-5, f64::INFINITY];
+        let got =
+            curve_face_gap_bound_within_counted(&cancelled, &b, gone, circle, *range, 1e-8, within);
+        assert!(matches!(&got, Err(e) if e.is_cancelled()), "{got:?}");
     }
 }
