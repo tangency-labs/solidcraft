@@ -338,6 +338,12 @@ pub(crate) fn start_source(app: &mut SolveApp, pipe: bool) {
     }
     tool_panel::start(app, if pipe { tool_panel::Mode::Pipe } else { tool_panel::Mode::Surface });
 }
+/// Whether `body` holds a face feature `id` made: the trace from a face to its feature that a
+/// face's double-click follows, so it holds through a join, a cut, a split or a fillet.
+pub(crate) fn made_by(body: &solidcraft_engine::doc::ModelBody, id: u64) -> bool {
+    body.feature == id
+        || solidcraft_engine::doc::naming::face_names(body).iter().any(|name| solidcraft_engine::doc::persistent_name::made_by(name) == Some(id))
+}
 pub(crate) fn editing_feature(app: &SolveApp, id: u64) -> bool {
     app.session.forms_prototype.as_ref().is_some_and(|form| form.editing_feature == Some(id))
         || app.forms_prototype.repair_offer.as_ref().is_some_and(|(feature, _)| *feature == id)
