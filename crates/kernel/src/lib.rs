@@ -284,6 +284,33 @@ pub fn kernel_case<T, E: std::fmt::Display>(
     }
 }
 
+/// What [`chamfers_as_before_scope`] holds: this thread's chamfers are made as before until it
+/// is dropped.
+#[cfg(feature = "solidcore")]
+pub type ChamfersAsBeforeScope = solidcraft_kernel_solidcore::ChamfersAsBeforeScope;
+/// What [`chamfers_as_before_scope`] holds (the stub build makes no chamfer).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct ChamfersAsBeforeScope;
+
+/// Every chamfer this thread makes until the returned scope is dropped is made as chamfers saved
+/// before their sizes were measured exactly were built, where `as_before`: a knife edge (two
+/// faces tangent along it, folded back on each other) by the ball, the chord between the
+/// contacts of the ball of radius the distance. With none held, or `false`, the sizes asked: a
+/// knife edge's distances measured along its faces from the edge, as on any other edge.
+#[must_use = "the setting holds only while the scope is kept"]
+pub fn chamfers_as_before_scope(as_before: bool) -> ChamfersAsBeforeScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::chamfers_as_before_scope(as_before)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = as_before;
+        ChamfersAsBeforeScope
+    }
+}
+
 /// What [`fillet_overflow_scope`] holds: this thread's fillets take its overflow until it is
 /// dropped.
 #[cfg(feature = "solidcore")]
@@ -389,7 +416,7 @@ pub use measure::{
     measure_many, measure_mass, measure_mass_many, pull_side_facts, reach_past, reaches_past_plane,
 };
 pub use picks::{
-    CylinderFace, EdgeCircle, FieldKind, PieceSides, comb_edge_near, cone_face, cylinder_between_rims, cylinder_end_at, cylinder_face,
+    CylinderFace, CylinderStart, EdgeCircle, FieldKind, PieceSides, comb_edge_near, cone_face, cylinder_between_rims, cylinder_end_at, cylinder_face,
     cylinder_face_at, edge_circle, edge_closest_point, edge_distance, edge_middle, edge_middle_offset, exact_cylinder_face, face_edge_indices,
     material_in_ring, split_piece_sides,
 };
