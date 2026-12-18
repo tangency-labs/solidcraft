@@ -19,7 +19,7 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<AxisTwoPointsParams>(), &["a", "b", "name", "participants", "reverse"]);
     assert_keys(input_schema_for::<AxisEdgeParams>(), &["edge", "name", "participants", "reverse"]);
     assert_keys(input_schema_for::<AxisOffsetParams>(), &["across", "axis", "name", "out", "participants", "plane", "reverse"]);
-    assert_keys(input_schema_for::<AxisAtAngleParams>(), &["angle", "axis", "distance", "name", "participants", "plane", "reverse", "point", "turn"]);
+    assert_keys(input_schema_for::<AxisAtAngleParams>(), &["angle", "axis", "distance", "name", "participants", "plane", "point", "reverse", "turn"]);
     assert_keys(input_schema_for::<PointVertexParams>(), &["name", "participants", "point"]);
     assert_keys(input_schema_for::<PointTwoEdgesParams>(), &["a", "b", "name", "participants"]);
     assert_keys(input_schema_for::<PointThreePlanesParams>(), &["a", "b", "c", "name", "participants"]);
