@@ -4413,6 +4413,8 @@ impl Body {
             return crate::meshbody::face_info(points, triangles).map(|face| vec![face]);
         }
         body.require_brep("faces")?;
+        let form = body.exact_form("faces")?;
+        let (ops, order) = &*form;
         (0..body.record.faces.len())
             .map(|index| {
                 if crate::watch::cancelled() {
@@ -4420,7 +4422,12 @@ impl Body {
                 }
                 let (area, centroid) =
                     body.face_centroid(index)?.ok_or_else(|| KernelError::Failed(format!("face {index}: area centroid unavailable")))?;
-                let plane_normal = body.face_plane_normal(index)?.map(|normal| v3(normal.value));
+                let plane_normal = match ops.face_plane_normal(order, index) {
+                    Ok(normal) => normal.map(|normal| v3(normal.value)),
+                    // A partition has area but no outward side.
+                    Err(solidcore_ops::Error::Unsupported(_)) => None,
+                    Err(error) => return Err(ops_failure("flat face normal", error)),
+                };
                 Ok(FaceInfo { index, area, centroid, plane_normal })
             })
             .collect()

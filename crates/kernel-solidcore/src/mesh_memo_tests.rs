@@ -288,6 +288,29 @@ fn face_list_measures_an_eccentric_bore_without_tessellating() {
 }
 
 #[test]
+fn face_list_keeps_the_exterior_faces_of_a_partitioned_solid() {
+    let outer = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let inner = box_solid(Vec3::new(3.0, 3.0, 3.0), Vec3::new(7.0, 7.0, 7.0)).unwrap();
+    let hollow = boolean(&outer, &inner, BoolOp::Cut).unwrap().unwrap();
+    let mut record = hollow.record().clone();
+    // Both bounded regions are material. The inner shell is now a partition.
+    let void = record.regions.iter_mut().find(|region| region.void).unwrap();
+    void.void = false;
+    let body = Body::from_record(record).unwrap();
+    let faces = body.faces(0.01).unwrap();
+    assert_eq!((faces.len(), body.edge_count(), body.vertex_count(), body.record().shells.len()), (12, 24, 16, 2));
+    for (index, face) in faces.iter().enumerate() {
+        assert_eq!(face.index, index);
+        if face.plane_normal.is_some() {
+            assert!((face.area - 100.0).abs() < 1e-8, "{face:?}");
+        } else {
+            assert!((face.area - 16.0).abs() < 1e-8, "{face:?}");
+        }
+    }
+    assert_eq!(faces.iter().filter(|face| face.plane_normal.is_some()).count(), 6);
+}
+
+#[test]
 fn face_list_keeps_the_facets_of_an_imported_mesh() {
     let body = crate::mesh_body(&[Vec3::ZERO, Vec3::X * 3.0, Vec3::Y * 6.0], &[[0, 1, 2]]).unwrap();
     let faces = body.faces(0.01).unwrap();
