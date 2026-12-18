@@ -639,14 +639,26 @@ fn a_match_refuses_a_notch_whose_side_moves() {
     println!("notch on a moving side: {err}");
     assert!(err.contains("a trim along a side of the face does not fit on the matched surface"), "{err}");
     assert!(err.contains("the rebuilt side no longer runs through its ends"), "{err}");
-    // A coplanar target whose edge is x = 12 puts the moved side through the notch's end (12, 0):
-    // that end drops onto the rebuilt face's corner, not between the corners of its side, so the
-    // notch would lie along the new moved side: refused the same way.
-    let short = plate(rect(12.0, 0.0, 22.0, 20.0), vec![]);
-    let at12 = [Vec3::new(12.0, 10.0, 0.0)];
+    // A coplanar target whose edge is x = 18 puts the moved side through the end (18, 0) of a
+    // 4 × 4 notch at x 14..18 in y = 0. The picked edge is nearest the side x = 20 (mean distance
+    // of that side's points 2, of y = 0's about ∫₀²⁰|x − 18|dx / 20 = (162 + 2) / 20 = 8.2, of
+    // x = 0's 18), so that side moves and the rebuilt face is the plane over 0..18 × 0..20. The
+    // end (18, 0) drops onto its corner, not between the corners of y = 0, so the notch would lie
+    // along the new moved side: refused the same way. (A target edge at x = 12, through the end
+    // of the issue's notch at x 8..12, sits nearer y = 0 and y = 20, a mean of about 5.2 against
+    // x = 20's 8: the match then moves the notched side y = 0 itself, and the target replaces
+    // the notch, as for any notch in the moved side.)
+    let p: Vec<Vec2> = [(0.0, 0.0), (14.0, 0.0), (14.0, 4.0), (18.0, 4.0), (18.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)]
+        .into_iter()
+        .map(|(x, y)| Vec2::new(x, y))
+        .collect();
+    let late = plate(Loop2::polygon(&p), vec![]);
+    assert_eq!(side_trim_runs(&late, 20.0), vec![3]);
+    let short = plate(rect(18.0, 0.0, 28.0, 20.0), vec![]);
+    let at18 = [Vec3::new(18.0, 10.0, 0.0)];
     let pick = [Vec3::new(5.0, 15.0, 0.0)];
-    assert!(match_surface(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &short, &at12, Continuity::G1).is_ok());
-    let err = match_surface(&notched_plate(false, vec![]), &pick, &short, &at12, Continuity::G1).unwrap_err().to_string();
+    assert!(match_surface(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &short, &at18, Continuity::G1).is_ok());
+    let err = match_surface(&late, &pick, &short, &at18, Continuity::G1).unwrap_err().to_string();
     println!("notch at the moved side: {err}");
     assert!(err.contains("the rebuilt side no longer runs through its ends"), "{err}");
 }
