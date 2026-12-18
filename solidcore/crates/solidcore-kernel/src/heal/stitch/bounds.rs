@@ -1891,7 +1891,12 @@ fn curves_impl(
             }
             // Local single-span identity: if `[ar.lo, ar.hi]` lies inside one knot span of `x`
             // and one knot span of `y` with identical degree, identical active `2 * p` knots, and
-            // identical active `p + 1` control points, the two curves coincide identically on `ar`.
+            // identical active `p + 1` control points, the two curves coincide identically on `ar`
+            // as far as each takes that span's polynomial there. Inside the span it does; at an
+            // end of `ar` on a knot only where the curve's value there is the polynomial's: a
+            // knot the curve is continuous across (at most `p` copies), or a clamped end of the
+            // spline (its end control point). Past a jump the evaluation may take the next span,
+            // and at an unclamped end the end control point.
             let p = x.degree();
             if p == y.degree() && p > 0 {
                 let single_span = |n: &Nurbs| -> Option<usize> {
@@ -1905,7 +1910,22 @@ fn curves_impl(
                     let k = k.clamp(p, count - 1);
                     let ka = *u.get(k)?;
                     let kb = *u.get(k + 1)?;
-                    (ka < kb && ka <= ar.lo && ar.hi <= kb).then_some(k)
+                    if !(ka < kb && ka <= ar.lo && ar.hi <= kb) {
+                        return None;
+                    }
+                    let start = ar.lo > ka
+                        || if ka == *u.get(p)? {
+                            u.first() == Some(&ka)
+                        } else {
+                            multiplicity(u, ka) <= p
+                        };
+                    let end = ar.hi < kb
+                        || if kb == *u.get(count)? {
+                            u.last() == Some(&kb)
+                        } else {
+                            multiplicity(u, kb) <= p
+                        };
+                    (start && end).then_some(k)
                 };
                 if let (Some(kx), Some(ky)) = (single_span(x), single_span(y)) {
                     let xk = x.knots().get(kx + 1 - p..=kx + p);
@@ -3272,5 +3292,54 @@ mod tests {
         );
         let acc = curves_within(&c1, [0.0, 1.0], &c1_near, [0.0, 1.0], 1e-3, 1e-2).unwrap();
         assert!(acc <= 1e-3, "acc={acc}");
+    }
+
+    /// Two splines sharing one span's knots and control points coincide on a range inside that
+    /// span only where the evaluation takes that span at both ends: at an end on a knot it may
+    /// take the next span (past a jump), or the end control point of a spline that ends there.
+    /// The bound there is at least the gap the evaluation shows; a range ending on a knot the
+    /// splines are continuous across keeps the exact zero.
+    #[test]
+    fn a_shared_span_proves_identity_only_where_it_gives_the_value_at_both_ends() {
+        let k = Kernel::default();
+        let pt = |x: f64| CPoint::from_point(Vec3::new(x, 0.0, 0.0));
+        let gap_at = |x: &Curve, y: &Curve, t: f64| {
+            x.evaluate_point(&k, t)
+                .unwrap()
+                .distance(y.evaluate_point(&k, t).unwrap())
+        };
+        // the second jumps from 0.5 to 2 at a double knot at 0.5, the end of the range
+        let x = spline(
+            vec![pt(0.0), pt(0.5), pt(1.0)],
+            1,
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+        );
+        let y = spline(
+            vec![pt(0.0), pt(0.5), pt(2.0), pt(2.5)],
+            1,
+            vec![0.0, 0.0, 0.5, 0.5, 1.0, 1.0],
+        );
+        let gap = gap_at(&x, &y, 0.5);
+        assert!(gap >= 1.5 - 1e-12, "{gap}");
+        let bound = curves(&x, [0.0, 0.5], &y, [0.0, 0.5]).unwrap();
+        assert!(bound >= gap, "{bound} {gap}");
+        // the first ends at 1 (its last control point), the second takes the span past a jump
+        let x = spline(vec![pt(0.0), pt(1.0)], 1, vec![0.0, 0.0, 1.0, 1.0]);
+        let y = spline(
+            vec![pt(0.0), pt(1.0), pt(2.0), pt(3.0)],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0, 2.0, 2.0],
+        );
+        let gap = gap_at(&x, &y, 1.0);
+        assert!(gap >= 1.0 - 1e-12, "{gap}");
+        let bound = curves(&x, [0.0, 1.0], &y, [0.0, 1.0]).unwrap();
+        assert!(bound >= gap, "{bound} {gap}");
+        // continuous across the knot at the end of the range: still exactly zero
+        let y = spline(
+            vec![pt(0.0), pt(1.0), pt(3.0)],
+            1,
+            vec![0.0, 0.0, 1.0, 2.0, 2.0],
+        );
+        assert_eq!(curves(&x, [0.0, 1.0], &y, [0.0, 1.0]).unwrap(), 0.0);
     }
 }
