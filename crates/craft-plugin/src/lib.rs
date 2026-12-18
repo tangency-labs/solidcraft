@@ -556,12 +556,24 @@ pub trait PluginHost {
 
 /// `tag` when it has the shape of a BCP 47 language tag (a 2 to 8 letter language, then
 /// subtags of 1 to 8 ASCII letters or digits, joined by `-`, at most 35 bytes in all), else
-/// "en". A guest reading `control.locale` gets a tag it can parse, whatever the host gives.
+/// "en". A one-character subtag opens an extension (`de-u-co-phonebk`) or private use
+/// (`en-x-private`), so a subtag must follow it. A guest reading `control.locale` gets a tag it
+/// can parse, whatever the host gives.
 pub fn language_tag(tag: &str) -> &str {
-    let mut subtags = tag.split('-');
-    let language = subtags.next().is_some_and(|s| (2..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphabetic()));
-    let rest = subtags.all(|s| (1..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()));
-    if tag.len() <= 35 && language && rest { tag } else { "en" }
+    let subtags: Vec<&str> = tag.split('-').collect();
+    let language = subtags.first().is_some_and(|s| (2..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphabetic()));
+    let rest = subtags.iter().skip(1).all(|s| (1..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_alphanumeric()));
+    // After `x` (private use) any subtags may follow; before it, an extension's singleton needs
+    // a subtag of 2 to 8 characters after it.
+    let private = subtags.iter().skip(1).position(|s| s.eq_ignore_ascii_case("x")).map_or(subtags.len(), |at| at + 1);
+    let singletons_closed = subtags
+        .iter()
+        .enumerate()
+        .skip(1)
+        .take(private)
+        .filter(|(_, s)| s.len() == 1)
+        .all(|(at, _)| subtags.get(at + 1).is_some_and(|next| at == private || next.len() >= 2));
+    if tag.len() <= 35 && language && rest && singletons_closed { tag } else { "en" }
 }
 
 /// User-owned ceilings, separate from the package's exact content-approved request.
