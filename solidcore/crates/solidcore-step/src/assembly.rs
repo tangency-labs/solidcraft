@@ -2908,16 +2908,32 @@ impl<'t> Assembly<'t> {
             mini.reseamed.insert(0);
         }
 
-        let mut intern_vert = |gv: u32, vertices: &mut Vec<Vertex>| -> Option<u32> {
-            if let Some(&lv) = vert_to_local.get(&gv) {
-                return Some(lv);
-            }
-            let lv = u32::try_from(vertices.len()).ok()?;
-            vertices.push(self.vertices.get(gv as usize)?.clone());
+        // The copy's vertices and edges are numbered in the order of the body's own: what the
+        // face's work orders by number (the touches its loops are left at, by vertex, of which
+        // the first is noted) then comes out as it does on the body, whichever the loops reach
+        // first.
+        let (mut used_edges, mut used_verts) = self.face_edge_vertex_ids(fi);
+        used_verts.sort_unstable();
+        used_edges.sort_unstable();
+        for gv in used_verts {
+            let lv = u32::try_from(mini.vertices.len()).ok()?;
+            mini.vertices.push(self.vertices.get(gv as usize)?.clone());
             vert_to_local.insert(gv, lv);
             local_to_vert.push(gv);
-            Some(lv)
-        };
+        }
+        for ge in used_edges {
+            let ed = self.edges.get(ge as usize)?;
+            let [ev0, ev1] = ed.vertices;
+            let le = u32::try_from(mini.edges.len()).ok()?;
+            let mut cloned = ed.clone();
+            cloned.vertices = [*vert_to_local.get(&ev0)?, *vert_to_local.get(&ev1)?];
+            mini.edges.push(cloned);
+            if self.raised_edges.contains(&ge) {
+                mini.raised_edges.insert(le);
+            }
+            edge_to_local.insert(ge, le);
+            local_to_edge.push(ge);
+        }
 
         let mut local_loops = Vec::with_capacity(face.loops.len());
         for l in &face.loops {
@@ -2925,31 +2941,12 @@ impl<'t> Assembly<'t> {
                 Bound::Edges(es) => {
                     let mut local_es = Vec::with_capacity(es.len());
                     for &(ge, fwd) in es {
-                        let le = if let Some(&le) = edge_to_local.get(&ge) {
-                            le
-                        } else {
-                            let ed = self.edges.get(ge as usize)?;
-                            let [ev0, ev1] = ed.vertices;
-                            let v0 = intern_vert(ev0, &mut mini.vertices)?;
-                            let v1 = intern_vert(ev1, &mut mini.vertices)?;
-                            let le = u32::try_from(mini.edges.len()).ok()?;
-                            let mut cloned = ed.clone();
-                            cloned.vertices = [v0, v1];
-                            mini.edges.push(cloned);
-                            if self.raised_edges.contains(&ge) {
-                                mini.raised_edges.insert(le);
-                            }
-                            edge_to_local.insert(ge, le);
-                            local_to_edge.push(ge);
-                            le
-                        };
-                        local_es.push((le, fwd));
+                        local_es.push((*edge_to_local.get(&ge)?, fwd));
                     }
                     local_loops.push(Bound::Edges(local_es));
                 }
                 Bound::Vertex(gv) => {
-                    let lv = intern_vert(*gv, &mut mini.vertices)?;
-                    local_loops.push(Bound::Vertex(lv));
+                    local_loops.push(Bound::Vertex(*vert_to_local.get(gv)?));
                 }
             }
         }
