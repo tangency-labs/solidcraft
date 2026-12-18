@@ -29342,6 +29342,70 @@ fn a_tangent_grid_round_between_two_branches_keeps_its_trims() {
     assert_same_slot_trims(r, with_rim(false), with_rim(true));
 }
 
+fn check_taper_normals(cut: &Body, floor: f64, r: f64) -> solidcore_record::brep::Brep {
+    let (record, order) = cut.to_record().unwrap();
+    // The floor and both sides of the tool are tangent at the bottom of
+    // the cut. Check the narrowing rounds along both rails,
+    // where a closed body alone does not catch a crease.
+    let tip = Vec3::new(0., 25. - floor, 5.);
+    let ends: Vec<_> = record
+        .edges
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| {
+            e.vertices
+                .iter()
+                .any(|&v| Vec3::from(record.vertices[v as usize].point).distance(tip) < 1e-6)
+                .then_some(i)
+        })
+        .collect();
+    assert!(ends.len() >= 4);
+    let angle = 0.5_f64;
+    let report = cut
+        .continuity_report(
+            &order,
+            &ends,
+            65,
+            solidcore_ops::continuity::ContinuityTolerances {
+                gap_mm: 1e-3,
+                angle_rad: angle.to_radians(),
+                curvature_per_mm: 0.,
+                curvature_change_per_mm2: 0.,
+                curvature_change_rate_per_mm3: 0.,
+            },
+        )
+        .unwrap();
+    assert!(report.unmeasured.is_empty());
+    assert_eq!(report.seams.len(), ends.len());
+    for seam in report.seams {
+        let interior: Vec<_> = seam
+            .stations
+            .iter()
+            .filter(|s| s.edge_fraction > 0. && s.edge_fraction < 1.)
+            .collect();
+        assert_eq!(interior.len(), 63);
+        let peak = interior
+            .iter()
+            .map(|s| s.normal_angle_deg)
+            .fold(0., f64::max);
+        assert!(peak < angle, "r={r}, edge {}: {peak} degrees", seam.edge);
+    }
+    record
+}
+
+/// The largest normal turn is between sections, away from the point.
+/// Both orders of the support radii can give a closed but creased solid.
+#[test]
+fn a_tangent_grid_round_holds_its_normal_between_sections() {
+    all_fixes();
+    for (floor, nose, r) in [(5., 2., 0.005), (3., 4., 0.005), (5., 4.5, 0.008)] {
+        let cut = round_slot_at(floor, nose, r, |_, _| {});
+        let record = check_taper_normals(&cut, floor, r);
+        let (read, _) = Body::from_record(&record, true).unwrap();
+        assert!(read.check(CheckLevel::All).unwrap().is_valid());
+    }
+}
+
 /// A horizontal floor round (axis y=20, z=10) meets the rounded end
 /// of a slot at (4,25,9). Its distance from the axis is sqrt(26).
 /// Below r=sqrt(26)-5 the contact crosses the flat side. Above it the
@@ -29362,53 +29426,7 @@ fn a_floor_round_crosses_a_tangent_grid_at_the_end_of_a_slot() {
         (0.2, true),
     ] {
         let cut = round_slot_floor(r, reverse);
-        let (record, order) = cut.to_record().unwrap();
-        // The floor and both sides of the tool are tangent at the bottom of
-        // the cut. Check the narrowing rounds just before that singular point,
-        // where a closed body alone does not catch a crease.
-        let tip = Vec3::new(0., 20., 5.);
-        let ends: Vec<_> = record
-            .edges
-            .iter()
-            .enumerate()
-            .filter_map(|(i, e)| {
-                e.vertices
-                    .iter()
-                    .any(|&v| Vec3::from(record.vertices[v as usize].point).distance(tip) < 1e-6)
-                    .then_some(i)
-            })
-            .collect();
-        assert!(ends.len() >= 4);
-        let angle = 0.5_f64;
-        let report = cut
-            .continuity_report(
-                &order,
-                &ends,
-                65,
-                solidcore_ops::continuity::ContinuityTolerances {
-                    gap_mm: 1e-3,
-                    angle_rad: angle.to_radians(),
-                    curvature_per_mm: 0.,
-                    curvature_change_per_mm2: 0.,
-                    curvature_change_rate_per_mm3: 0.,
-                },
-            )
-            .unwrap();
-        assert!(report.unmeasured.is_empty());
-        assert_eq!(report.seams.len(), ends.len());
-        for seam in report.seams {
-            let interior: Vec<_> = seam
-                .stations
-                .iter()
-                .filter(|s| s.edge_fraction > 0. && s.edge_fraction < 1.)
-                .collect();
-            assert_eq!(interior.len(), 63);
-            let peak = interior
-                .iter()
-                .map(|s| s.normal_angle_deg)
-                .fold(0., f64::max);
-            assert!(peak < angle, "r={r}, edge {}: {peak} degrees", seam.edge);
-        }
+        let record = check_taper_normals(&cut, 5., r);
         let y = 20. + ((5. + r).powi(2) - 1.).sqrt();
         let (xc, yc) = if y < 25. {
             (4., y)
@@ -29559,6 +29577,54 @@ fn a_tangent_grid_round_crosses_the_edge_after_passing_the_vertex() {
                     .any(|v| Vec3::from(v.point).distance(at) <= v.tolerance),
                 "R{r}: no vertex at {at:?}"
             );
+        }
+        let (read, _) = Body::from_record(&record, true).unwrap();
+        assert!(read.check(CheckLevel::All).unwrap().is_valid());
+        let reversed = round_slot_at(floor, nose, r, |_, edges| edges.reverse());
+        assert_same_slot_trims(r, body, reversed);
+    }
+}
+
+/// When the cutter nose is larger than the floor round, the two
+/// offset cylinders touch at the floor end of each rebuilt piece.
+/// Each rail must run from that tip to the contact on its own
+/// cylinder when the rolling centre reaches the seam at y = 25.
+#[test]
+fn a_tangent_grid_round_retraces_from_the_tangent_tip() {
+    all_fixes();
+    for (floor, nose, r) in [(3_f64, 4_f64, 0.1_f64), (2., 3., 0.005), (4., 4.05, 0.01)] {
+        let body = round_slot_at(floor, nose, r, |_, _| {});
+        let (record, order) = body.to_record().unwrap();
+        let ends = body.edge_samples(&order, &[0., 1.]).unwrap();
+        let tip = Vec3::new(0., 25. - floor, 5.);
+        let drop = (r * (2. * floor + r)).sqrt();
+        let dz = floor - nose - drop;
+        let x = ((nose + r).powi(2) - dz.powi(2)).sqrt();
+        for sign in [-1., 1.] {
+            let at_nose = Vec3::new(
+                sign * x * nose / (nose + r),
+                25.,
+                5. + nose + dz * nose / (nose + r),
+            );
+            let at_floor = Vec3::new(
+                sign * x,
+                25. - floor * r / (floor + r),
+                5. + floor - drop * floor / (floor + r),
+            );
+            for at in [at_nose, at_floor] {
+                assert!(
+                    ends.iter().any(|pair| {
+                        let [a, b] = pair.as_slice() else {
+                            return false;
+                        };
+                        let connects = |a, b| {
+                            Vec3::from(a).distance(tip) < 1e-6 && Vec3::from(b).distance(at) < 1e-6
+                        };
+                        connects(*a, *b) || connects(*b, *a)
+                    }),
+                    "R{r}: missing rail between {tip:?} and {at:?}"
+                );
+            }
         }
         let (read, _) = Body::from_record(&record, true).unwrap();
         assert!(read.check(CheckLevel::All).unwrap().is_valid());

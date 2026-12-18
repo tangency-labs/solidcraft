@@ -3869,18 +3869,27 @@ fn c5_self_intersection_patches(ops: &mut dyn FilletSolverOps, cx: &mut Cx<'_>) 
 /// :2630-2662: reverses every geometry's rails (3D curve, and the mate UV trim curve
 /// over the 3D curve's new interval), centre line and fillet surface (`Reverse(U)`).
 fn c5_undo_reversal(ops: &mut dyn FilletSolverOps, cx: &mut Cx<'_>) -> Result<()> {
+    reverse_traced_geoms(cx.k, cx.fillets, fillet_geom_ids(ops))
+}
+
+/// A retrace replaces only the geometry it traced. Its neighbours
+/// still run in the solver's original direction.
+pub(in crate::blend) fn reverse_traced_geoms(
+    k: &Kernel,
+    fillets: &mut FilletBrep,
+    geoms: impl IntoIterator<Item = FilletGeomId>,
+) -> Result<()> {
     use crate::nurbs::b_spline_surface::SurfParamType;
     use crate::topology::edge as edge_unit;
 
     // Reverse the fillet surface & rails
-    for g in fillet_geom_ids(ops) {
+    for g in geoms {
         for kk in 0..2usize {
-            let rail = cx
-                .fillets
+            let rail = fillets
                 .geom(g)?
                 .rail(kk)
                 .ok_or_else(|| invalid("reverse: geometry has no rail"))?;
-            let b = cx.fillets.brep();
+            let b = fillets.brep();
             let rail_curve = edge_unit::curve(b, rail)?.ok_or_else(rail_without_curve)?;
             if bspline_curve_cast(rail_curve).is_none() {
                 return Err(fail(SolverFailure::RailNotBSpline {
@@ -3897,23 +3906,22 @@ fn c5_undo_reversal(ops: &mut dyn FilletSolverOps, cx: &mut Cx<'_>) -> Result<()
             // curve attached to the edge use or its mate is reversed in place
             // fork 66b02de passes this on (SER)
             edgeuse_p3::get_or_create_uv_trim_curve(
-                cx.k,
-                cx.fillets.brep_mut(),
+                k,
+                fillets.brep_mut(),
                 mate_eu,
                 false,
                 false,
                 true,
             )?
             .status?;
-            let (uv_curve, uv_owner) = eu::uv_trim_curve(cx.fillets.brep(), mate_eu)?;
+            let (uv_curve, uv_owner) = eu::uv_trim_curve(fillets.brep(), mate_eu)?;
             let (Some(_), Some(uv_owner)) = (uv_curve, uv_owner) else {
                 return Err(SolidError::blend_null_defect(
                     OP,
                     "a rail edge use's mate has no uv trim curve after one was fetched or made",
                 ));
             };
-            let k = cx.k;
-            let b = cx.fillets.brep_mut();
+            let b = fillets.brep_mut();
             let curve_3d = b.edge_mut(rail)?.curve.as_mut().ok_or_else(|| {
                 SolidError::blend_null_defect(
                     OP,
@@ -3936,8 +3944,7 @@ fn c5_undo_reversal(ops: &mut dyn FilletSolverOps, cx: &mut Cx<'_>) -> Result<()
             uv_curve.reverse_parameterization(k, &ivl1)?;
         }
 
-        let k = cx.k;
-        let geom = cx.fillets.geom_mut(g)?;
+        let geom = fillets.geom_mut(g)?;
         if geom.center_line_curve.is_none() {
             return Err(fail(SolverFailure::FilletGeomWithoutCenterLine {
                 fillet_geom: g,
