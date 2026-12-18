@@ -39230,6 +39230,150 @@ mod named_face_lookup_tests {
         assert_eq!(picked_body(&doc, &st, src), Some(0));
     }
 
+    /// Regression for #34783: when a copy's bore rim is split into two tangent half-circle arcs
+    /// while the original's rim is one closed circle, a feature pattern of a chamfer or fillet with
+    /// `tangent_chain: true` must follow the tangent chain on every copy (both with
+    /// `blend_copies_together: true` and `false`) so all copies are fully blended.
+    #[test]
+    fn a_patterned_blend_with_tangent_chain_follows_split_edges_on_copies() {
+        let base_document = || -> Document {
+            let mut doc = Document::new("split_rim_pattern");
+            let blk: FeatureKind = serde_json::from_value(serde_json::json!({
+                "type": "box",
+                "corner": [-15.0, -15.0, 0.0],
+                "length": "90",
+                "width": "30",
+                "height": "10",
+                "operation": "new_body",
+            }))
+            .unwrap();
+            doc.add_feature(blk, Some("Block")).unwrap();
+            // Three identical radius-10 through-bores at x = 0, 25, 50.
+            for (idx, cx) in [(1, 0.0), (2, 25.0), (3, 50.0)] {
+                let bore: FeatureKind = serde_json::from_value(serde_json::json!({
+                    "type": "cylinder",
+                    "base": [cx, 0.0, -1.0],
+                    "axis": [0.0, 0.0, 1.0],
+                    "radius": "10",
+                    "height": "12",
+                    "operation": "cut",
+                }))
+                .unwrap();
+                doc.add_feature(bore, Some(&format!("Bore{idx}"))).unwrap();
+            }
+            // Split only bores 2 and 3 along the XZ plane (y = 0) so bore 1's top rim remains one
+            // closed circle while bores 2 and 3 each have rims split into two 180-degree tangent
+            // arcs meeting at (cx - 10, 0, 10) and (cx + 10, 0, 10) (matching #34783, where bore 1's
+            // moved edge middle (-10, 0, 10) lands on the copy's split vertex).
+            let split: FeatureKind = serde_json::from_value(serde_json::json!({
+                "type": "split_face",
+                "faces": [[25.0, 10.0, 5.0], [50.0, 10.0, 5.0]],
+                "plane": {"type": "origin", "name": "XZ"},
+            }))
+            .unwrap();
+            doc.add_feature(split, Some("SplitCopyBores")).unwrap();
+            doc
+        };
+
+        let errs = |m: &Model| -> Vec<(String, String)> {
+            m.results.iter().filter_map(|r| r.error.as_deref().map(|e| (r.name.clone(), e.to_string()))).collect()
+        };
+
+        // Verify the base geometry: bore 1's rim is 1 closed edge while bores 2 and 3 are each
+        // split into 2 tangent-connected half-circle arcs.
+        let base_doc = base_document();
+        let mut base_model = Model::new();
+        base_model.evaluate(&base_doc);
+        assert!(errs(&base_model).is_empty(), "{:?}", errs(&base_model));
+        let base_body = &base_model.state().bodies[0].body;
+        let base_vol = kernel::measure(base_body).unwrap().volume;
+        let bore1_chain = kernel::tangent_chain_edges(base_body, &[Vec3::new(-10.0, 0.0, 10.0)]).unwrap();
+        let bore2_chain = kernel::tangent_chain_edges(base_body, &[Vec3::new(15.0, 0.0, 10.0)]).unwrap();
+        let bore3_chain = kernel::tangent_chain_edges(base_body, &[Vec3::new(40.0, 0.0, 10.0)]).unwrap();
+        assert_eq!(bore1_chain.len(), 1, "original bore rim must be 1 closed circle edge");
+        assert!(bore2_chain.len() >= 2, "copy 1 bore rim must be split into >= 2 tangent arcs, got {}", bore2_chain.len());
+        assert!(bore3_chain.len() >= 2, "copy 2 bore rim must be split into >= 2 tangent arcs, got {}", bore3_chain.len());
+
+        // Exact volume removed by a 1 mm 45-degree chamfer on three R = 10 mm circular bores:
+        // 3 * pi * (R + 1/3) = 31 * pi (~97.389 mm^3).
+        let want_chamfer_removed = 3.0 * std::f64::consts::PI * (10.0 + 1.0 / 3.0);
+        // Reference volume for a 1 mm constant fillet across all three bore rims.
+        let mut direct_fillet_doc = base_doc.clone();
+        let direct_fillet: FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "fillet",
+            "edges": [[-10.0, 0.0, 10.0], [15.0, 0.0, 10.0], [40.0, 0.0, 10.0]],
+            "radius": "1",
+            "tangent_chain": true,
+        }))
+        .unwrap();
+        direct_fillet_doc.add_feature(direct_fillet, Some("DirectFillet")).unwrap();
+        let mut direct_model = Model::new();
+        direct_model.evaluate(&direct_fillet_doc);
+        assert!(errs(&direct_model).is_empty(), "{:?}", errs(&direct_model));
+        let want_fillet_removed = base_vol - kernel::measure(&direct_model.state().bodies[0].body).unwrap().volume;
+
+        let with_pattern = |is_fillet: bool, tangent_chain: bool, blend_together: bool| -> Document {
+            let mut doc = base_doc.clone();
+            let blend_kind: FeatureKind = if is_fillet {
+                serde_json::from_value(serde_json::json!({
+                    "type": "fillet",
+                    "edges": [[-10.0, 0.0, 10.0]],
+                    "radius": "1",
+                    "tangent_chain": tangent_chain,
+                }))
+                .unwrap()
+            } else {
+                serde_json::from_value(serde_json::json!({
+                    "type": "chamfer",
+                    "edges": [[-10.0, 0.0, 10.0]],
+                    "distance": "1",
+                    "tangent_chain": tangent_chain,
+                }))
+                .unwrap()
+            };
+            let blend_id = doc.add_feature(blend_kind, Some("RimBlend")).unwrap();
+            let feat_pat: FeatureKind = serde_json::from_value(serde_json::json!({
+                "type": "pattern",
+                "features": [blend_id],
+                "blend_copies_together": blend_together,
+                "pattern": {"type": "rectangular", "dir1": [1.0, 0.0, 0.0], "count1": "3", "spacing1": "25"},
+            }))
+            .unwrap();
+            doc.add_feature(feat_pat, Some("RimPat")).unwrap();
+            doc
+        };
+
+        for (label, is_fillet, blend_together, want_removed) in [
+            ("chamfer together=true", false, true, want_chamfer_removed),
+            ("chamfer together=false", false, false, want_chamfer_removed),
+            ("fillet together=true", true, true, want_fillet_removed),
+            ("fillet together=false", true, false, want_fillet_removed),
+        ] {
+            let doc = with_pattern(is_fillet, true, blend_together);
+            let mut m = Model::new();
+            m.evaluate(&doc);
+            assert!(errs(&m).is_empty(), "{label}: {:?}", errs(&m));
+            let vol = kernel::measure(&m.state().bodies[0].body).unwrap().volume;
+            let removed = base_vol - vol;
+            assert!(
+                (removed - want_removed).abs() < 0.05,
+                "{label}: expected full 3-bore blend removing {want_removed:.3} mm^3, got {removed:.3} mm^3"
+            );
+        }
+
+        // Control: when `tangent_chain: false`, copies do not walk past the single picked arc.
+        let doc_no_chain = with_pattern(false, false, true);
+        let mut m_no_chain = Model::new();
+        m_no_chain.evaluate(&doc_no_chain);
+        assert!(errs(&m_no_chain).is_empty(), "{:?}", errs(&m_no_chain));
+        let removed_no_chain = base_vol - kernel::measure(&m_no_chain.state().bodies[0].body).unwrap().volume;
+        let one_bore_removed = std::f64::consts::PI * (10.0 + 1.0 / 3.0);
+        assert!(
+            removed_no_chain > one_bore_removed + 1.0 && removed_no_chain < want_chamfer_removed - 5.0,
+            "tangent_chain: false should blend only 1 arc per split copy (between {one_bore_removed:.3} and {want_chamfer_removed:.3} mm^3), got {removed_no_chain:.3} mm^3"
+        );
+    }
+
     /// A design saved before face features took the body by its surface keeps the first body whose
     /// box holds the pick, for the features it had; one added since takes the body picked.
     #[test]
