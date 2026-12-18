@@ -1044,11 +1044,11 @@ fn a_views_label_prints_its_name_unless_it_has_its_own() {
     let (mut d, _, [front, _, top]) = three();
     d.give_letter(top).unwrap();
     view_mut(&mut d, top).name = "Lug end".into();
-    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A\nLug end"));
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A\nLug end"));
     view_mut(&mut d, top).label.as_mut().unwrap().name = "BRACKET END".into();
-    assert_eq!(d.label_text(top).as_deref(), Some("VIEW A\nBRACKET END"), "the label's own name line wins");
+    assert_eq!(d.label_text(top, &english).as_deref(), Some("VIEW A\nBRACKET END"), "the label's own name line wins");
     view_mut(&mut d, front).name = "Side".into();
-    assert_eq!(d.label_text(front), None, "no label, nothing printed");
+    assert_eq!(d.label_text(front, &english), None, "no label, nothing printed");
 }
 
 /// A label's letter is one to three capitals, its words one line each, and its offset a point on
