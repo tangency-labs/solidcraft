@@ -3560,7 +3560,15 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // Keys pressed in a dialog's own window meet the same input owners first as the main
     // window's shortcuts (#34244); `shortcuts` drops what is left once this pass ends.
-    if ctx.viewport_id() == egui::ViewportId::ROOT && !popup_owner && !inline_editor && !chat_owner && ctx.memory(|m| m.top_modal_layer().is_none()) {
+    // The command palette keeps them too, as it keeps the main window's shortcuts below.
+    let palette_owner = crate::viewport_status::enabled(app) && app.ui.palette_open;
+    if ctx.viewport_id() == egui::ViewportId::ROOT
+        && !popup_owner
+        && !inline_editor
+        && !chat_owner
+        && !palette_owner
+        && ctx.memory(|m| m.top_modal_layer().is_none())
+    {
         crate::dialog_window::run_keys(app, ctx);
     }
     // Undo and Redo take back an open dialog's last handle drag first, also with the keyboard

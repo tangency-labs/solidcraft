@@ -8267,10 +8267,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // Only a key press does: the OK button and a rebound OK key keep the dialog's choice.
         // The Shift is the one the Enter press itself carried, not the keyboard's state when the
         // frame is read: Shift pressed or released in the same frame must not change the answer.
-        let enter_shift = window_keys.enter_shift
-            || ctx.input(|i| {
+        // An Enter in the dialog's own window carries its own Shift: a Shift+Enter in the main
+        // window in the same frame is another press (#34244 review).
+        let enter_shift = if window_keys.enter {
+            window_keys.enter_shift
+        } else {
+            ctx.input(|i| {
                 i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } if modifiers.shift))
-            });
+            })
+        };
         if (enter || canvas_enter || enter_free) && enter_shift && d.editing.is_none() {
             make_new_body(&mut d);
         }
