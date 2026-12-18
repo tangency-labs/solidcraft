@@ -6727,8 +6727,8 @@ mod tests {
     /// the corners) moves the face with its rounds and corners as one piece, the faces
     /// round it grown along the move; the rounds so grown stay cylinders, so a second move
     /// can take them off again (refused before: a round grown as a B-spline cannot be
-    /// continued exactly). Each move grows the block by 2 times its section across the
-    /// move: across z the rounded square, A = 400 - (4 - pi) 36; across x the 20 x 30 side
+    /// continued exactly). Each move, the first and the second, grows the block by 2 times
+    /// its section across the move: across z the rounded square, A = 400 - (4 - pi) 36; across x the 20 x 30 side
     /// less its four corners rounded R4, 600 - 4 (1 - pi/4) 16; across y after the top
     /// went up 2, the 20 x 32 side less the same corners.
     #[test]
@@ -6737,7 +6737,8 @@ mod tests {
         let corners = 4.0 * (1.0 - crate::math::PI / 4.0) * 16.0;
         let across_z = 400.0 - (4.0 - crate::math::PI) * 36.0;
         // (first face's middle, its normal, by Transform Face, second face's middle, its
-        // normal, the second move's section)
+        // normal, the second move's section); the first move's section is that across its
+        // normal
         let cases = [
             (
                 Vec3::new(10.0, 0.0, 15.0),
@@ -6782,6 +6783,7 @@ mod tests {
         ];
         for (c1, n1, transform, c2, n2, section) in cases {
             let (mut k, mut b) = block_rounded_top_and_bottom(20.0, 20.0, 30.0, 6.0, 4.0);
+            let v0 = volume(&k, &mut b);
             let first = face_where(&b, |p| (p - c1).dot(n1).abs() < 1e-6);
             let moved = if transform {
                 let motion = FaceMotion::new(n1 * 2.0, Vec3::ZERO, Vec3::Z, 0.0).unwrap();
@@ -6795,6 +6797,12 @@ mod tests {
             };
             assert!(moved.is_ok(), "{c1:?} first: {moved:?}");
             let v1 = volume(&k, &mut b);
+            let first_section = if n1.z == 0.0 { 600.0 - corners } else { across_z };
+            let expected = v0 + 2.0 * first_section;
+            assert!(
+                ((v1 - expected) / expected).abs() < 1e-9,
+                "{c1:?} first: {v1} against {expected}"
+            );
             let second = face_where(&b, |p| (p - c2).dot(n2).abs() < 1e-6);
             let moved = OffsetFacesExecutive::new().offset_faces(&mut k, &mut b, &[second], 2.0);
             assert!(moved.is_ok(), "{c1:?} then {c2:?}: {moved:?}");
@@ -6876,7 +6884,7 @@ mod tests {
     /// `deg` about the x axis through its middle by Transform Face with the rim following,
     /// then moved out 2 along its normal, by Offset Face and by Transform Face's move. The
     /// turn grows the vertical rounds past their surfaces; they stay cylinders, so a turn of
-    /// 20 to 35 degrees is no longer refused (the rim was judged against a spline) and the
+    /// 20 or 30 degrees is no longer refused (the rim was judged against a spline) and the
     /// turned top moves again (refused before: its rounds could not be continued exactly).
     /// Every round stays a cylinder and every corner a ball. Moving the top 2 along its
     /// normal lifts each vertical column under it by 2 / cos(deg), the rim and its corners
@@ -7141,18 +7149,14 @@ mod tests {
         );
     }
 
-    /// Not in the fork: an executive used again after a refusal reports the move that
-    /// built, not the one refused before it. The side of the block rounded R12 with an R5 rim
-    /// moved in by 11 through a blind bore is refused (a refusal and a reason); moved in by
-    /// 5.9 by Transform Face, then by Offset Face, each a stretch, it builds with no refusal,
-    /// no reason and no blend followed: a stretch takes no blend off, the rounds move with
-    /// the side.
     /// Not in the fork: a ring face grows along the stretch by the reach its moved boundary
-    /// needs and no more: every point of the cap moves by `t`, so it lies within `|t|` of a
-    /// point of the face, plus the face's boundary's own stand-off from its surface (the
-    /// largest tolerance of its vertices and edges, `tau`). The bottom of the block rounded
-    /// R12 with an R5 rim, x from -21 to 21, its side x = 21 moved out 5: its surface grows
-    /// across both its sides along x by `5 + tau` (no fixed share of the move).
+    /// needs, with no fixed share of the move: every point of the cap moves by `t`, so it
+    /// lies within `|t|` of a point of the face, plus the face's boundary's own stand-off
+    /// from its surface (the largest tolerance of its vertices and edges, `tau`). The
+    /// surface grows on both of its sides that `t` crosses; the face's trims keep only what
+    /// the moved boundary reaches. The bottom of the block rounded R12 with an R5 rim, x from
+    /// -21 to 21, its side x = 21 moved out 5: its surface grows on each side along x by
+    /// `5 + tau` (before, by 5.0501: a share of the move and ten body tolerances more).
     #[test]
     fn a_ring_face_grows_by_the_reach_its_moved_boundary_needs() {
         use crate::math::Point2;
@@ -7199,6 +7203,12 @@ mod tests {
         }
     }
 
+    /// Not in the fork: an executive used again after a refusal reports the move that
+    /// built, not the one refused before it. The side of the block rounded R12 with an R5 rim
+    /// moved in by 11 through a blind bore is refused (a refusal and a reason); moved in by
+    /// 5.9 by Transform Face, then by Offset Face, each a stretch, it builds with no refusal,
+    /// no reason and no blend followed: a stretch takes no blend off, the rounds move with
+    /// the side.
     #[test]
     fn an_executive_used_again_reports_the_stretch_that_built() {
         use crate::boolean::api_brep::boolean_difference;
