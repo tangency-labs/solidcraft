@@ -61,9 +61,7 @@ fn draft_support(app: &mut SolveApp, base: Vec3) -> Option<(extrude::NeutralWall
     let state = crate::open_meshing::session_world(&app.session);
     let (support, mut regions) = match items.as_slice() {
         _ if matches!(d.kind, Kind::Extrude { thin: true, .. }) => {
-            if Slot::Taper.source(d).is_none() {
-                return None;
-            }
+            Slot::Taper.source(d)?;
             let (_, params) = crate::dialogs::dialog_commands(app, d).ok()?.into_iter().find(|(cmd, _)| cmd == "solid.extrude")?;
             // Distance and angle do not change the section. Avoid rebuilding
             // the offset curves on every pointer sample.
