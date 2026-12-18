@@ -444,10 +444,10 @@ impl HeldKernel for DylibKernel {
     }
 
     fn import(&self, exported: &Exported) -> Option<Result<solidcraft_kernel_api::Imported, BackendError>> {
-        let saved = solidcore_record::native::Saved {
+        let saved = solidcraft_kernel_api::record::native::Saved {
             solid: exported.record.clone(),
-            metadata: solidcore_record::brep::envelope::Metadata {
-                version: solidcore_record::brep::envelope::VERSION,
+            metadata: solidcraft_kernel_api::record::brep::envelope::Metadata {
+                version: solidcraft_kernel_api::record::brep::envelope::VERSION,
                 color: None,
                 paint: None,
                 boundaries: None,
@@ -455,9 +455,9 @@ impl HeldKernel for DylibKernel {
                 history: None,
                 preserve_boundaries: false,
             },
-            runtime: solidcore_record::native::Runtime { size: 0.0, coarse_missing: None },
+            runtime: solidcraft_kernel_api::record::native::Runtime { size: 0.0, coarse_missing: None },
         };
-        let bytes = match solidcore_record::native::encode(&saved) {
+        let bytes = match solidcraft_kernel_api::record::native::encode(&saved) {
             Ok(b) => b,
             Err(e) => return Some(Err(BackendError::Exchange(e.to_string()))),
         };
@@ -1036,11 +1036,12 @@ unsafe fn mesh_of(m: &SckMesh) -> HeldMesh {
         let fspan =
             |v: &[u64], o: &[usize], i: usize| o.get(i).zip(o.get(i + 1)).and_then(|(&a, &b)| v.get(a..b)).map(<[_]>::to_vec).unwrap_or_default();
         let flags = |p: *const u8, n: usize| copied(p, n).into_iter().map(|b| b != 0).collect::<Vec<bool>>();
+        let SckMesh { positions, normals, n_positions, triangles, tri_face, n_triangles, .. } = *m;
         HeldMesh {
-            positions: copied(m.positions, m.n_positions),
-            normals: copied(m.normals, m.n_positions),
-            triangles: copied(m.triangles, m.n_triangles),
-            tri_face: copied(m.tri_face, m.n_triangles),
+            positions: copied(positions, n_positions),
+            normals: copied(normals, n_positions),
+            triangles: copied(triangles, n_triangles),
+            tri_face: copied(tri_face, n_triangles),
             edges: (0..m.n_edges).map(|i| span(&edge_points, &edge_offsets, i)).collect(),
             edge_faces: (0..m.n_edges).map(|i| fspan(&edge_faces, &edge_face_offsets, i)).collect(),
             edge_ids: copied(m.edge_ids, m.n_edge_ids),
@@ -1065,7 +1066,7 @@ impl HeldBody for DylibBody {
             None => Err(BackendError::Exchange(format!("kernel library {} gives no record", self.lib.name))),
             Some(Err(e)) => Err(e),
             Some(Ok(())) => {
-                let saved = solidcore_record::native::decode(&bytes).map_err(|e| BackendError::Exchange(e.to_string()))?;
+                let saved = solidcraft_kernel_api::record::native::decode(&bytes).map_err(|e| BackendError::Exchange(e.to_string()))?;
                 Ok(Exported { record: saved.solid, history: None })
             }
         }
@@ -1323,7 +1324,7 @@ impl HeldBody for DylibBody {
         self.query(query::EDGE_DATUM, &(edge,))
     }
 
-    fn region_contacts(&self) -> Option<Result<Vec<solidcore_record::brep::part::RegionContact>, BackendError>> {
+    fn region_contacts(&self) -> Option<Result<Vec<solidcraft_kernel_api::record::brep::part::RegionContact>, BackendError>> {
         self.query(query::REGION_CONTACTS, &())
     }
 

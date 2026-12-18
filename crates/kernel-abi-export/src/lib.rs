@@ -348,67 +348,70 @@ unsafe extern "C" fn body_release(body: *mut SckBody) {
     }
 }
 
-/// The arrays of a mesh handed to the host, kept alive until [`mesh_free`].
+/// The arrays of a mesh handed to the host, kept alive until [`mesh_free`]. A `Vec`'s buffer does
+/// not move when the `Vec` does, so the pointers the host reads stay valid here.
 struct MeshOwner {
-    mesh: HeldMesh,
-    edge_points: Vec<[f64; 3]>,
-    edge_offsets: Vec<usize>,
-    edge_faces: Vec<u64>,
-    edge_face_offsets: Vec<usize>,
-    seams: Vec<u8>,
-    smooth: Vec<u8>,
-    sharp: Vec<u8>,
+    _points: (Vec<[f64; 3]>, Vec<[f64; 3]>),
+    _corners: (Vec<[u32; 3]>, Vec<u64>),
+    _edge_points: Vec<[f64; 3]>,
+    _edge_offsets: Vec<usize>,
+    _edge_faces: Vec<u64>,
+    _edge_face_offsets: Vec<usize>,
+    _edge_ids: Vec<u64>,
+    _flags: [Vec<u8>; 3],
 }
 
+/// `mesh`'s arrays laid out for the host in `out`: they move, nothing is computed.
 fn mesh_out(mesh: HeldMesh, out: &mut SckMesh) {
+    let HeldMesh { positions, normals, triangles, tri_face, edges, edge_faces, edge_ids, seams, smooth, sharp } = mesh;
     let mut edge_points = Vec::new();
     let mut edge_offsets = vec![0usize];
-    for e in &mesh.edges {
+    for e in &edges {
         edge_points.extend_from_slice(e);
         edge_offsets.push(edge_points.len());
     }
-    let mut edge_faces = Vec::new();
+    let mut faces_flat = Vec::new();
     let mut edge_face_offsets = vec![0usize];
-    for f in &mesh.edge_faces {
-        edge_faces.extend_from_slice(f);
-        edge_face_offsets.push(edge_faces.len());
+    for f in &edge_faces {
+        faces_flat.extend_from_slice(f);
+        edge_face_offsets.push(faces_flat.len());
     }
     let flags = |v: &[bool]| v.iter().map(|&b| u8::from(b)).collect::<Vec<u8>>();
-    let owner = Box::new(MeshOwner {
-        seams: flags(&mesh.seams),
-        smooth: flags(&mesh.smooth),
-        sharp: flags(&mesh.sharp),
-        mesh,
-        edge_points,
-        edge_offsets,
-        edge_faces,
-        edge_face_offsets,
-    });
-    let o = &*owner;
+    let (seams, smooth, sharp) = (flags(&seams), flags(&smooth), flags(&sharp));
     *out = SckMesh {
         owner: std::ptr::null_mut(),
-        positions: o.mesh.positions.as_ptr(),
-        normals: o.mesh.normals.as_ptr(),
-        n_positions: o.mesh.positions.len().min(o.mesh.normals.len()),
-        triangles: o.mesh.triangles.as_ptr(),
-        tri_face: o.mesh.tri_face.as_ptr(),
-        n_triangles: o.mesh.triangles.len().min(o.mesh.tri_face.len()),
-        edge_points: o.edge_points.as_ptr(),
-        n_edge_points: o.edge_points.len(),
-        edge_offsets: o.edge_offsets.as_ptr(),
-        edge_faces: o.edge_faces.as_ptr(),
-        n_edge_faces: o.edge_faces.len(),
-        edge_face_offsets: o.edge_face_offsets.as_ptr(),
-        n_edges: o.mesh.edges.len().min(o.mesh.edge_faces.len()),
-        edge_ids: o.mesh.edge_ids.as_ptr(),
-        n_edge_ids: o.mesh.edge_ids.len(),
-        seams: o.seams.as_ptr(),
-        n_seams: o.seams.len(),
-        smooth: o.smooth.as_ptr(),
-        n_smooth: o.smooth.len(),
-        sharp: o.sharp.as_ptr(),
-        n_sharp: o.sharp.len(),
+        positions: positions.as_ptr(),
+        normals: normals.as_ptr(),
+        n_positions: positions.len().min(normals.len()),
+        triangles: triangles.as_ptr(),
+        tri_face: tri_face.as_ptr(),
+        n_triangles: triangles.len().min(tri_face.len()),
+        edge_points: edge_points.as_ptr(),
+        n_edge_points: edge_points.len(),
+        edge_offsets: edge_offsets.as_ptr(),
+        edge_faces: faces_flat.as_ptr(),
+        n_edge_faces: faces_flat.len(),
+        edge_face_offsets: edge_face_offsets.as_ptr(),
+        n_edges: edges.len().min(edge_faces.len()),
+        edge_ids: edge_ids.as_ptr(),
+        n_edge_ids: edge_ids.len(),
+        seams: seams.as_ptr(),
+        n_seams: seams.len(),
+        smooth: smooth.as_ptr(),
+        n_smooth: smooth.len(),
+        sharp: sharp.as_ptr(),
+        n_sharp: sharp.len(),
     };
+    let owner = Box::new(MeshOwner {
+        _points: (positions, normals),
+        _corners: (triangles, tri_face),
+        _edge_points: edge_points,
+        _edge_offsets: edge_offsets,
+        _edge_faces: faces_flat,
+        _edge_face_offsets: edge_face_offsets,
+        _edge_ids: edge_ids,
+        _flags: [seams, smooth, sharp],
+    });
     out.owner = Box::into_raw(owner).cast();
 }
 
@@ -766,10 +769,10 @@ unsafe extern "C" fn body_store(body: *const SckBody, version: *mut SckBytes, by
 unsafe extern "C" fn body_export(body: *const SckBody, out: *mut SckBytes, err: *mut SckBytes) -> SckStatus {
     on_body("export", body, err, |b| {
         let exported = b.export()?;
-        let saved = solidcore_record::native::Saved {
+        let saved = solidcraft_kernel_api::record::native::Saved {
             solid: exported.record,
-            metadata: solidcore_record::brep::envelope::Metadata {
-                version: solidcore_record::brep::envelope::VERSION,
+            metadata: solidcraft_kernel_api::record::brep::envelope::Metadata {
+                version: solidcraft_kernel_api::record::brep::envelope::VERSION,
                 color: None,
                 paint: None,
                 boundaries: None,
@@ -777,9 +780,9 @@ unsafe extern "C" fn body_export(body: *const SckBody, out: *mut SckBytes, err: 
                 history: None,
                 preserve_boundaries: false,
             },
-            runtime: solidcore_record::native::Runtime { size: 0.0, coarse_missing: None },
+            runtime: solidcraft_kernel_api::record::native::Runtime { size: 0.0, coarse_missing: None },
         };
-        let bytes = solidcore_record::native::encode(&saved).map_err(|e| BackendError::Exchange(e.to_string()))?;
+        let bytes = solidcraft_kernel_api::record::native::encode(&saved).map_err(|e| BackendError::Exchange(e.to_string()))?;
         put(out, bytes_out(bytes));
         Ok(())
     })
@@ -1563,7 +1566,7 @@ unsafe extern "C" fn kernel_call(
             }
             op::IMPORT => {
                 let (record,): (wire::Record,) = a!();
-                let saved = solidcore_record::native::decode(&record.0).map_err(|e| BackendError::Exchange(e.to_string()))?;
+                let saved = solidcraft_kernel_api::record::native::decode(&record.0).map_err(|e| BackendError::Exchange(e.to_string()))?;
                 let exported = solidcraft_kernel_api::Exported { record: saved.solid, history: None };
                 let imported = taken(k.import(&exported))?;
                 given(out, (body_number(imported.body), imported.faces, imported.edges))

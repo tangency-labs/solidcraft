@@ -21,3 +21,11 @@ solidcraft-kernel-abi-export = { path = "../kernel-abi-export" }
 solidcraft-kernel-api = { workspace = true }
 # The adapter, with the loopback kernel (solidcore behind the held interface).
 solidcraft-kernel-solidcore = { workspace = true, features = ["backend-loopback"] }
+
+[dev-dependencies]
+# The test and the bench load this kernel back through the host side and compare it with the same
+# kernel compiled in.
+solidcraft-kernel-dylib = { path = "../kernel-dylib" }
+
+[[example]]
+name = "dylib_bench"

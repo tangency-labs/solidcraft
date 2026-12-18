@@ -16,7 +16,6 @@ print_stderr = "deny"
 [dependencies]
 solidcraft-kernel-abi = { path = "../kernel-abi" }
 solidcraft-kernel-api = { workspace = true }
-solidcore-record = { workspace = true }
 log = { workspace = true }
 # The questions' arguments and answers (the ABI's `query` documents).
 serde = { workspace = true }

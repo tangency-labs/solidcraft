@@ -18,16 +18,8 @@ solidcraft-kernel-abi = { path = "../kernel-abi" }
 # The owned forms of borrowed arguments, as the library reads them.
 solidcraft-kernel-abi-export = { path = "../kernel-abi-export" }
 solidcraft-kernel-api = { workspace = true }
-solidcore-record = { workspace = true }
 libloading = "0.8"
 log = { workspace = true }
 # The questions' arguments and answers (the ABI's `query` documents).
 serde = { workspace = true }
 ciborium = { workspace = true }
-
-[dev-dependencies]
-# The bench compares the library against the same kernel compiled in.
-solidcraft-kernel-solidcore = { workspace = true, features = ["backend-loopback"] }
-
-[[example]]
-name = "dylib_bench"

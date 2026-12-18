@@ -93,6 +93,12 @@ pub const TABLE: &[(&str, Class)] = &[
     ("kernel-solidcore", Class::Layer(1)),
     // the kernel router: the app's one door to a kernel; names no solidcore crate itself
     ("kernel", Class::Layer(1)),
+    // kernels built as dynamic libraries (docs/design/kernel-layer.md): the C table (no workspace
+    // dependencies), what a kernel links to put its HeldKernel behind it, and the host side that
+    // loads one and offers it to the router like a compiled-in kernel
+    ("kernel-abi", Class::Standalone),
+    ("kernel-abi-export", Class::Layer(0)),
+    ("kernel-dylib", Class::Layer(1)),
     ("render", Class::Layer(1)),
     // multibody dynamics (rigid bodies, joints, forces, time integration; geom only)
     ("dynamics", Class::Layer(1)),
@@ -159,6 +165,8 @@ pub const TABLE: &[(&str, Class)] = &[
     // apps and tooling
     ("solidcraft", Class::Exempt),
     ("cli", Class::Exempt),
+    // solidcore and its adapter built as a kernel library (KERNEL_LIBRARIES): a binary, as the app is
+    ("kernel-solidcore-dylib", Class::Exempt),
     ("quicklook", Class::Exempt),
     ("web", Class::Exempt),
     // the UI kit's component gallery (docs.solidcraft.io/kit/), desktop and browser
@@ -333,6 +341,9 @@ pub const ROUTER_CRATE: &str = "solidcraft-kernel";
 /// The kernels' adapters behind the router: only [`ROUTER_CRATE`] depends on one, in any
 /// dependency kind, so every caller goes through the router.
 pub const ADAPTER_PACKAGES: &[&str] = &["solidcraft-kernel-solidcore"];
+/// Kernels built as dynamic libraries: each packages a kernel's adapter behind the kernel C table,
+/// so it names the adapter as the router does. The app reaches it only through the router.
+pub const KERNEL_LIBRARIES: &[&str] = &["solidcraft-kernel-solidcore-dylib"];
 
 /// Kernels built against the kernel interface alone, as an adapter outside this tree would be
 /// (docs/design/kernel-layer.md §12): no dependency but `solidcraft-kernel-api`, so a type an
@@ -599,7 +610,7 @@ fn probe_beyond_kernel_api(crates: &[Crate]) -> Vec<Violation> {
 fn adapter_outside_router(crates: &[Crate]) -> Vec<Violation> {
     crates
         .iter()
-        .filter(|c| c.name != ROUTER_CRATE)
+        .filter(|c| c.name != ROUTER_CRATE && !KERNEL_LIBRARIES.contains(&c.name.as_str()))
         .flat_map(|c| {
             c.deps
                 .iter()
