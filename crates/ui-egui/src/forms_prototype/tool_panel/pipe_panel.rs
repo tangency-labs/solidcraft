@@ -1,5 +1,6 @@
 //! Pipe and profile source selection and bounded expression fields for the shared modal preview.
 use super::*;
+use solidcraft_engine::doc::ModelState;
 use solidcraft_engine::doc::forms::{Generator, PipeSource};
 use solidcraft_feature_forms::pipe_network::PipeSettings;
 use solidcraft_feature_forms::profile_extrusion::ExtrudeSettings;
@@ -17,6 +18,10 @@ struct Extrude {
     /// The Form's own corner angle in degrees: kept to its last digit while the field still reads it.
     opened_angle: f64,
     caps: bool,
+    /// The closed loops of the chosen sketch, each as the curves around it ([`closed_loops`]).
+    loops: Vec<Vec<String>>,
+    /// The loop that is the profile: [`UNRESOLVED`] until one of several is chosen.
+    chosen_loop: usize,
 }
 pub(super) struct Inputs {
     extrude: Option<Extrude>,
@@ -38,7 +43,7 @@ pub(super) struct Inputs {
 impl Inputs {
     pub(super) fn new(app: &SolveApp, extrude: bool) -> Self {
         let form = app.session.forms_prototype.as_ref();
-        let before = form.and_then(|f| f.editing_feature).map_or_else(|| app.session.model.state(), |id| app.session.model.state_before(id));
+        let before = source_state(app);
         let sketches: Vec<_> = before
             .sketches
             .iter()
@@ -77,9 +82,11 @@ impl Inputs {
                 corner_angle: settings.corner_angle.to_string(),
                 opened_angle: settings.corner_angle,
                 caps: settings.caps,
+                loops: Vec::new(),
+                chosen_loop: UNRESOLVED,
             }
         });
-        Self {
+        let mut inputs = Self {
             extrude,
             source_kind,
             sketches,
@@ -99,8 +106,52 @@ impl Inputs {
             was_sculpted: pipe.is_some_and(|p| !p.follow_path),
             regenerate: false,
             source_changed: false,
-        }
+        };
+        inputs.list_loops(&before);
+        inputs
     }
+    /// Form Extrude: reads the closed loops of the chosen sketch from `state`. The profile is the
+    /// loop its curves go around; with no curves chosen yet, the only loop of a sketch is taken,
+    /// and one of several waits for a choice.
+    fn list_loops(&mut self, state: &ModelState) {
+        let Some(e) = &mut self.extrude else { return };
+        e.loops = self.sketches.get(self.sketch).map_or_else(Vec::new, |(id, _)| closed_loops(state, *id));
+        if self.curves.is_empty() && e.loops.len() == 1 {
+            self.curves = e.loops[0].clone();
+        }
+        let chosen: BTreeSet<&String> = self.curves.iter().collect();
+        e.chosen_loop = e.loops.iter().position(|ids| ids.iter().collect::<BTreeSet<_>>() == chosen).unwrap_or(UNRESOLVED);
+    }
+    /// Form Extrude: makes loop `index` of the chosen sketch the profile.
+    fn choose_loop(&mut self, index: usize) {
+        let Some(e) = &mut self.extrude else { return };
+        e.chosen_loop = index;
+        self.curves = e.loops.get(index).cloned().unwrap_or_default();
+        self.source_changed = true;
+    }
+}
+/// The model state a Form's source is read from: before the Form when it is a saved feature.
+fn source_state(app: &SolveApp) -> std::sync::Arc<ModelState> {
+    let editing = app.session.forms_prototype.as_ref().and_then(|f| f.editing_feature);
+    editing.map_or_else(|| app.session.model.state(), |id| app.session.model.state_before(id))
+}
+/// The closed loops of sketch `id` in `state`, each as the curves around it, once each and in the
+/// order of the sketch's profiles: the outlines of its profiles that are made of whole curves
+/// (`Profile::whole_outer_curves`), and the flat loops of a 3D sketch. An outline made of pieces
+/// of curves that cross, or that another curve meets, is no loop a Form Extrude takes. Each hole
+/// of a profile is the outline of another profile. The sketch's own profile search finds them;
+/// the panel only reads them.
+fn closed_loops(state: &ModelState, id: u64) -> Vec<Vec<String>> {
+    let Some(solved) = state.sketch(id) else { return Vec::new() };
+    let flat = solved.profiles.iter().filter_map(|p| p.whole_outer_curves()).map(<[String]>::to_vec);
+    let spatial = solved.profiles_3d.iter().map(|p| solidcraft_engine::sketch::distinct_curves(&p.outer_curves));
+    let mut seen = BTreeSet::new();
+    flat.chain(spatial).filter(|ids| !ids.is_empty() && seen.insert(ids.iter().cloned().collect::<BTreeSet<_>>())).collect()
+}
+/// Whether the panel asks for the loop: of several, or of one when the Form's own curves are no
+/// loop of the sketch any more (a curve of it was deleted), so that it can be chosen again.
+fn asks_for_loop(e: &Extrude) -> bool {
+    !e.loops.is_empty() && (e.loops.len() > 1 || e.chosen_loop == UNRESOLVED)
 }
 pub(super) fn select_source(app: &SolveApp, state: &mut State, world: Option<&solidcraft_engine::doc::ModelState>) {
     if let Some(PipeSource::Edges { body, edges }) = app.session.forms_prototype.as_ref().and_then(|f| f.pipe.as_ref()).map(|p| &p.source) {
@@ -143,6 +194,22 @@ pub(super) fn set_regenerate_for_test(state: &mut State) {
 #[cfg(test)]
 pub(super) fn set_extrude_distance_for_test(state: &mut State, distance: &str) {
     state.pipe.as_mut().unwrap().extrude.as_mut().unwrap().distance = distance.into();
+}
+/// The loops the panel offers for the chosen sketch, and the index of the one chosen.
+#[cfg(test)]
+pub(super) fn extrude_loops_for_test(state: &State) -> (Vec<Vec<String>>, usize) {
+    let e = state.pipe.as_ref().unwrap().extrude.as_ref().unwrap();
+    (e.loops.clone(), e.chosen_loop)
+}
+/// Whether the panel shows the loop row.
+#[cfg(test)]
+pub(super) fn extrude_asks_for_loop_for_test(state: &State) -> bool {
+    asks_for_loop(state.pipe.as_ref().unwrap().extrude.as_ref().unwrap())
+}
+/// Chooses loop `index` as the loop row does.
+#[cfg(test)]
+pub(super) fn choose_extrude_loop_for_test(state: &mut State, index: usize) {
+    state.pipe.as_mut().unwrap().choose_loop(index);
 }
 #[cfg(test)]
 pub(super) fn set_extrude_corner_angle_for_test(state: &mut State, corner_angle: &str) {
@@ -211,6 +278,8 @@ fn source(app: &SolveApp, state: &State, p: &Inputs, given: &mut serde_json::Val
             given["sketch"] = json!(id);
             if !p.curves.is_empty() {
                 given["curves"] = json!(p.curves);
+            } else if p.extrude.as_ref().is_some_and(|e| e.loops.len() > 1) {
+                return Err(tr!(app, "forms.extrude.loop_required").to_owned());
             }
         } else {
             let (body, _) = state.supports.get(state.support).ok_or_else(|| tr!(app, "forms.prototype.pipe_source_required").to_owned())?;
@@ -269,6 +338,24 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
                     p.overrides.clear();
                     p.source_changed = true;
                     p.branch = 0;
+                    p.list_loops(&source_state(app));
+                }
+                if let Some(e) = &p.extrude
+                    && asks_for_loop(e)
+                {
+                    let labels: Vec<_> = (1..=e.loops.len()).map(|i| tr!("forms.extrude.loop_index", index = &i.to_string())).collect();
+                    let mut chosen = e.chosen_loop;
+                    let r = crate::ui_kit::choice_row(
+                        ui,
+                        tr!(app, "forms.extrude.loop"),
+                        "forms_extrude_loop",
+                        &mut chosen,
+                        &labels.iter().map(String::as_str).collect::<Vec<_>>(),
+                    );
+                    crate::scenario::publish_handle("forms_extrude_loop", r.rect.center());
+                    if chosen != e.chosen_loop {
+                        p.choose_loop(chosen);
+                    }
                 }
             }
         } else {
@@ -320,6 +407,7 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
             crate::ui_kit::expr_row(ui, tr!(app, "ui.distance"), &mut e.distance);
             let r = crate::ui_kit::checkbox(ui, tr!(app, "ui.symmetric"), &mut e.symmetric);
             crate::scenario::publish_handle("forms_extrude_symmetric", r.rect.center());
+            ui.label(tr!(app, "forms.prototype.segments"));
             crate::ui_kit::expr_row(ui, tr!(app, "forms.extrude.segments"), &mut e.segments);
             crate::ui_kit::expr_row(ui, tr!(app, "forms.extrude.layers"), &mut e.layers);
             crate::ui_kit::expr_row(ui, tr!(app, "forms.extrude.corner_angle"), &mut e.corner_angle);
@@ -366,6 +454,12 @@ pub(super) fn overlay(app: &SolveApp, ui: &egui::Ui, proj: &Proj, state: &State)
     let Some(p) = &state.pipe else {
         return;
     };
+    if let Some(e) = &p.extrude {
+        if p.source_kind == 0 && e.loops.len() > 1 {
+            chosen_loop(app, ui, proj, p);
+        }
+        return;
+    }
     let Some(form) = &app.session.forms_prototype else {
         return;
     };
@@ -375,6 +469,24 @@ pub(super) fn overlay(app: &SolveApp, ui: &egui::Ui, proj: &Proj, state: &State)
     for pair in segment.path.windows(2) {
         if let (Some(a), Some(b)) = (proj.to_screen(form.world_point(pair[0])), proj.to_screen(form.world_point(pair[1]))) {
             ui.painter().line_segment([a, b], Stroke::new(2.5, Tokens::get().accent));
+        }
+    }
+}
+/// Outlines the loop chosen of a sketch's several, as the viewport outlines a profile: the
+/// outline of the profile of the sketch whose whole curves are the chosen ones. A loop of a 3D
+/// sketch is not outlined.
+fn chosen_loop(app: &SolveApp, ui: &egui::Ui, proj: &Proj, p: &Inputs) {
+    let Some((id, _)) = p.sketches.get(p.sketch) else { return };
+    let chosen: BTreeSet<&String> = p.curves.iter().collect();
+    if chosen.is_empty() {
+        return;
+    }
+    let world = crate::open_meshing::session_world(&app.session);
+    let Some(solved) = world.sketch(*id) else { return };
+    let found = solved.profiles.iter().find(|profile| profile.whole_outer_curves().is_some_and(|ids| ids.iter().collect::<BTreeSet<_>>() == chosen));
+    if let Some(found) = found {
+        for part in crate::sketch_display::boundary_parts(&found.region.outer, &solved.plane, proj, app.viewport.pixels_per_point()) {
+            outline(ui, proj, &part, false);
         }
     }
 }

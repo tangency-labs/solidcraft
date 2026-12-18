@@ -2988,7 +2988,11 @@ mod tests {
         curves::install_for_test(&mut h.app, Ok(descriptors));
         h.frames(3);
         let source = h.app.session.forms_prototype.as_ref().unwrap().inspect();
-        crate::test_support::click(&mut h, "forms_insert_points");
+        // Insert Point from the FORM tab: in this 1000 px window the panel's own switch lies
+        // below the part of the panel that is scrolled into view, where a click finds nothing.
+        h.step(&json!({"start":"form.prototype.insert_points"})).unwrap();
+        h.frames(3);
+        assert!(tools::active(&h.app));
         let rect = h.app.viewport.rect.unwrap();
         let projection = crate::viewport::projection(&h.app, rect);
         let (point, position) = h
@@ -3061,7 +3065,9 @@ mod tests {
         }
         assert!(placed_marker, "the placed marker must remain in the paint list while the pointer is over the panel");
         assert!(outside_point && crossing_mesh && panel_text);
-        crate::test_support::click(&mut h, "forms_insert_points");
+        h.step(&json!({"start":"form.prototype.insert_points"})).unwrap();
+        h.frames(3);
+        assert!(!tools::active(&h.app));
         crate::test_support::click(&mut h, "forms_pick_vertex");
         assert!(matches!(h.app.forms_prototype.pick, Pick::Vertex));
         let (index, _, visible) = h.app.forms_prototype.projected.iter().copied().find(|(_, _, p)| rect.shrink(30.0).contains(*p)).unwrap();

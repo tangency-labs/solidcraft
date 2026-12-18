@@ -320,12 +320,13 @@ Form Extrude starts a Form from one closed, flat profile of sketch curves or
 CAD edges and moves it along the normal of its plane: a sketch's own normal,
 or for CAD edges the normal the loop runs anticlockwise about. A negative
 distance goes the other way, and **Symmetric** splits the distance to both
-sides. **Segments around profile** points are set on the profile at equal
-lengths between its corners, and the cage is solved so that the Form's surface
-passes through them. The profile is followed from the exact form of its
-curves, so the points lie within 0.001 mm of it, from a sketch as from CAD
-edges. A corner is where two curves meet, or two pieces of one curve such as
-the straight spans of a control point spline of degree 1 or the two sides of a
+sides. **Around** sets the segments around the profile: their points are set
+on the profile at equal lengths between its corners, and the cage is solved so
+that the Form's surface passes through them. **Along** sets the segments along
+the distance. The profile is followed from the exact form of its curves, so
+the points lie within 0.001 mm of it, from a sketch as from CAD edges. A
+corner is where two curves meet, or two pieces of one curve such as the
+straight spans of a control point spline of degree 1 or the two sides of a
 kink in an edge, never on a curved stretch. One that turns by more than the
 **Corner angle** takes a point of its own and stays a sharp edge along the
 distance. **Close ends** fills each end with one grid of quads behind a sharp
@@ -347,10 +348,18 @@ that is known only as points, such as one taken from a mesh body, is refused:
 draw the curve, or pick the edges of a body. The cage has at most 1875 faces,
 those of closed ends included, so the largest numbers of segments do not go
 together: with open ends 125 around the profile take 15 along the distance. In
-the panel the profile is every curve of the chosen sketch that is not
-construction geometry, or picked CAD edges; the command also takes a list of
-curves. Closed ends are refused for a profile with a sharp corner that turns
-inward, such as an L or a T, and where no grid of quads fills the outline
+the panel the profile is one closed loop of whole curves of the chosen sketch,
+or picked CAD edges. The only such loop of a sketch is taken at once; of
+several, choose one under **Loop**, and in a 2D sketch the viewport outlines
+the chosen one. **Loop** also shows when the Form's own curves are no loop of
+its sketch any more. An outline that other curves cross or cut into regions,
+such as two overlapping circles or a rib with a spar line across it, is not
+offered, and one that another curve touches can drop out as well; a line that
+only runs into an outline from inside leaves it whole. A sketch in which the
+panel finds no such loop is given whole, and the command says why it is not
+one. The command also takes a list of curves.
+Closed ends are refused for a profile with a sharp corner that turns inward,
+such as an L or a T, and where no grid of quads fills the outline
 without folding: clear **Close ends** and close the Form with Fill Hole. The
 grid's four corners go where the outline turns. On an outline of straight
 sides whose corners cannot all be corners of the grid, such as a triangle, one

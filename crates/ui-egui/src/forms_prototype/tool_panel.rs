@@ -1678,7 +1678,7 @@ mod tests {
     fn extrude_ribbon_previews_a_sketch_profile_with_expression_fields_and_cancels_to_its_source() {
         let mut app = SolveApp::new(Default::default(), Default::default());
         app.session.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap();
-        app.session.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        let sides = app.session.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[40,30]})).unwrap()["curves"].clone();
         app.session.execute("sketch.finish", &json!({})).unwrap();
         app.start("form.extrude");
         assert!(app.dialog.is_none());
@@ -1688,10 +1688,13 @@ mod tests {
         assert!(state.mode == Mode::Extrude);
         pipe_panel::set_extrude_distance_for_test(&mut state, "5 mm + 5 mm");
         let given = params(&app, &state).unwrap();
+        // The sketch's one closed loop, the rectangle's four sides, is the profile.
+        let curves = &given["extrude"]["curves"];
+        assert_eq!(sorted_ids(curves), sorted_ids(&sides));
         // The typed distance and the defaults of the other fields: an angle field's 30 is degrees.
         let sketch = given["extrude"]["sketch"].as_u64().unwrap();
-        let expected =
-            json!({"sketch":sketch,"distance":10.0,"symmetric":false,"segments":16,"layers":2,"corner_angle":30.0,"caps":true,"regenerate":false});
+        let expected = json!({"sketch":sketch,"curves":curves,"distance":10.0,"symmetric":false,"segments":16,"layers":2,"corner_angle":30.0,
+            "caps":true,"regenerate":false});
         assert_eq!(given, json!({"extrude":expected}));
         app.forms_prototype.tool_panel = Some(state);
         let revision = app.session.forms_prototype.as_ref().unwrap().revision;
@@ -1744,6 +1747,163 @@ mod tests {
         app.forms_prototype.tool_panel = Some(state);
         cancel(&mut app);
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().definition(), sculpted);
+    }
+    /// The curve ids of a JSON list, sorted.
+    fn sorted_ids(ids: &serde_json::Value) -> Vec<String> {
+        let mut ids: Vec<String> = serde_json::from_value(ids.clone()).unwrap();
+        ids.sort();
+        ids
+    }
+    /// Previews `given` in the open tool and returns the Form it makes.
+    fn preview(app: &mut SolveApp, given: serde_json::Value) -> Box<solidcraft_engine::forms_prototype::Form> {
+        let revision = app.session.forms_prototype.as_ref().unwrap().revision;
+        let prepared = app.session.scratch().compute_commands(&[("form.prototype.tool.preview".into(), given.clone())], None).unwrap();
+        inject(app, revision, given, prepared);
+        tick(app);
+        app.session.forms_prototype.clone().unwrap()
+    }
+    #[test]
+    fn extrude_takes_the_only_closed_loop_of_a_sketch_and_leaves_its_open_curves_out() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap();
+        let sides = app.session.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[40,30]})).unwrap()["curves"].clone();
+        // Two lines beside the rectangle that close nothing.
+        app.session.execute("sketch.line", &json!({"points":[[60,0],[80,0],[80,10]]})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        app.start("form.extrude");
+        let state = app.forms_prototype.tool_panel.take().unwrap();
+        // One closed loop, taken without a choice: the loop row is not shown for it.
+        let (loops, chosen) = pipe_panel::extrude_loops_for_test(&state);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(chosen, 0);
+        let given = params(&app, &state).unwrap();
+        assert_eq!(sorted_ids(&given["extrude"]["curves"]), sorted_ids(&sides));
+        app.forms_prototype.tool_panel = Some(state);
+        // The 40 x 30 rectangle alone, as from a sketch that holds nothing else: in sixteen
+        // segments 5, 3, 5 and 3, two layers of 16 side faces and two caps of 5 by 3.
+        let form = preview(&mut app, given);
+        assert_eq!(form.cage.faces.len(), 2 * 16 + 2 * 15);
+        let solidcraft_engine::doc::forms::PipeSource::Sketch { curves, .. } = &form.pipe.as_ref().unwrap().source else { panic!("a sketch source") };
+        assert_eq!(sorted_ids(&json!(curves)), sorted_ids(&sides));
+        cancel(&mut app);
+    }
+    #[test]
+    fn extrude_asks_for_one_loop_of_a_sketch_with_several_and_takes_only_that_loop() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &json!({"plane":"XY","name":"Shapes"})).unwrap();
+        let sides = app.session.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[40,30]})).unwrap()["curves"].clone();
+        // The circles clear the rectangle, which ends at x = 40: one through its corner would
+        // be cut there, and its outline would not be one of whole curves.
+        app.session.execute("sketch.circle.center", &json!({"center":[60,0],"radius":10,"id":"outer"})).unwrap();
+        app.session.execute("sketch.circle.center", &json!({"center":[60,0],"radius":4,"id":"inner"})).unwrap();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        app.start("form.extrude");
+        assert!(matching(&app));
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        // Three closed loops: the rectangle, and each circle on its own. None is chosen, and
+        // the panel asks for one instead of previewing the whole sketch.
+        let (loops, chosen) = pipe_panel::extrude_loops_for_test(&state);
+        let mut found: Vec<Vec<String>> = loops.iter().map(|ids| sorted_ids(&json!(ids))).collect();
+        found.sort();
+        let mut expected = vec![sorted_ids(&sides), vec!["inner".to_owned()], vec!["outer".to_owned()]];
+        expected.sort();
+        assert_eq!(found, expected);
+        assert_eq!(chosen, usize::MAX);
+        assert_eq!(params(&app, &state).unwrap_err(), tr!(app, "forms.extrude.loop_required"));
+        // The outer circle, chosen, is the profile and nothing else.
+        let outer = loops.iter().position(|ids| ids == &["outer"]).unwrap();
+        pipe_panel::choose_extrude_loop_for_test(&mut state, outer);
+        let given = params(&app, &state).unwrap();
+        assert_eq!(given["extrude"]["curves"], json!(["outer"]));
+        app.forms_prototype.tool_panel = Some(state);
+        let form = preview(&mut app, given);
+        let solidcraft_engine::doc::forms::PipeSource::Sketch { curves, .. } = &form.pipe.as_ref().unwrap().source else { panic!("a sketch source") };
+        assert_eq!(curves, &["outer"]);
+        // Its cage rings the circle of radius 10 about (60, 0): a ring of 16 controls whose
+        // cubic spline passes through points of the circle lies at 10 / ((4 + 2 cos 22.5°) / 6),
+        // about 10.26, and the caps' controls lie inside it. Nothing reaches the rectangle or
+        // stays as close as the inner circle's 4. Compared squared: 10.5² is 110.25.
+        let squares: Vec<f64> = form.control_positions().iter().map(|p| (p.x - 60.0) * (p.x - 60.0) + p.y * p.y).collect();
+        assert!(squares.iter().all(|r| *r < 110.25), "{squares:?}");
+        assert!(squares.iter().any(|r| *r > 100.0), "{squares:?}");
+        cancel(&mut app);
+    }
+    /// What Form Extrude's panel makes of a sketch Plate with a 40 x 30 rectangle and `draw`
+    /// (command, parameters): the rectangle's sides, the loops offered as sorted curve ids, the
+    /// one chosen, whether it asks for one, and what it sends.
+    fn offered(draw: &[(&str, serde_json::Value)]) -> (Vec<String>, Vec<Vec<String>>, usize, bool, Result<serde_json::Value, String>) {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.session.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap();
+        let sides = app.session.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[40,30]})).unwrap()["curves"].clone();
+        for (command, params) in draw {
+            app.session.execute(command, params).unwrap();
+        }
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        app.start("form.extrude");
+        let state = app.forms_prototype.tool_panel.take().unwrap();
+        let (loops, chosen) = pipe_panel::extrude_loops_for_test(&state);
+        let asks = pipe_panel::extrude_asks_for_loop_for_test(&state);
+        let given = params(&app, &state);
+        (sorted_ids(&sides), loops.iter().map(|ids| sorted_ids(&json!(ids))).collect(), chosen, asks, given)
+    }
+    #[test]
+    fn extrude_offers_only_loops_of_whole_curves() {
+        // Two circles that overlap bound a lens and two crescents, each of pieces of both
+        // circles: no loop of whole curves. The rectangle beside them is the only loop, and it
+        // is taken without a question.
+        let (sides, loops, chosen, asks, given) = offered(&[
+            ("sketch.circle.center", json!({"center":[70,0],"radius":10,"id":"left"})),
+            ("sketch.circle.center", json!({"center":[80,0],"radius":10,"id":"right"})),
+        ]);
+        assert_eq!(loops, vec![sides.clone()]);
+        assert_eq!((chosen, asks), (0, false));
+        assert_eq!(sorted_ids(&given.unwrap()["extrude"]["curves"]), sides);
+        // The same circles inside the rectangle make its hole of pieces, and its outline stays
+        // whole: the rectangle is still the one loop.
+        let (sides, loops, chosen, asks, _) = offered(&[
+            ("sketch.circle.center", json!({"center":[15,15],"radius":5,"id":"left"})),
+            ("sketch.circle.center", json!({"center":[22,15],"radius":5,"id":"right"})),
+        ]);
+        assert_eq!(loops, vec![sides]);
+        assert_eq!((chosen, asks), (0, false));
+        // A spar line from side to side cuts the rectangle into two regions of pieces of its
+        // sides: no loop is offered, and the whole sketch goes to the command, which says why.
+        let (_, loops, _, asks, given) = offered(&[("sketch.line", json!({"points":[[20,0],[20,30]]}))]);
+        assert!(loops.is_empty() && !asks, "{loops:?}");
+        assert!(given.unwrap()["extrude"].get("curves").is_none());
+        // A line that only meets the outline from inside leaves no region of its own: the
+        // outline is still one loop of whole curves.
+        let (sides, loops, chosen, asks, _) = offered(&[("sketch.line", json!({"points":[[20,0],[20,10]]}))]);
+        assert_eq!(loops, vec![sides]);
+        assert_eq!((chosen, asks), (0, false));
+    }
+    #[test]
+    fn extrude_asks_again_for_the_loop_when_the_forms_curves_are_gone() {
+        use solidcraft_engine::doc::forms::{Generator, Pipe, PipeSource};
+        use solidcraft_feature_forms::pipe_network::PipeSettings;
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        let sketch = app.session.execute("sketch.create", &json!({"plane":"XY","name":"Plate"})).unwrap()["sketch"].as_u64().unwrap();
+        let sides = app.session.execute("sketch.rectangle.two_point", &json!({"p0":[0,0],"p1":[40,30]})).unwrap()["curves"].clone();
+        app.session.execute("sketch.finish", &json!({})).unwrap();
+        app.run("form.prototype.create", json!({"primitive":"face","segments":[1,1,1],"levels":0})).unwrap();
+        // The Form's profile names a curve the sketch no longer has.
+        let gone = PipeSource::Sketch { sketch: sketch.into(), curves: vec!["gone".into()] };
+        let generator = Some(Generator::Extrude(Default::default()));
+        app.session.forms_prototype.as_mut().unwrap().pipe =
+            Some(Box::new(Pipe { source: gone, settings: PipeSettings::default(), follow_path: true, generator }));
+        start(&mut app, Mode::Extrude);
+        let mut state = app.forms_prototype.tool_panel.take().unwrap();
+        // The sketch's one loop is not the Form's, so the loop row is shown to choose it again.
+        let (loops, chosen) = pipe_panel::extrude_loops_for_test(&state);
+        assert_eq!(loops.len(), 1);
+        assert_eq!(chosen, usize::MAX);
+        assert!(pipe_panel::extrude_asks_for_loop_for_test(&state));
+        assert_eq!(params(&app, &state).unwrap()["extrude"]["curves"], json!(["gone"]));
+        pipe_panel::choose_extrude_loop_for_test(&mut state, 0);
+        assert_eq!(sorted_ids(&params(&app, &state).unwrap()["extrude"]["curves"]), sorted_ids(&sides));
+        assert!(!pipe_panel::extrude_asks_for_loop_for_test(&state));
+        app.forms_prototype.tool_panel = Some(state);
+        cancel(&mut app);
     }
     #[test]
     fn pipe_panel_requires_reselection_for_missing_saved_sketches_and_edges() {
