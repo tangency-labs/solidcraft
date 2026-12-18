@@ -932,9 +932,13 @@ impl Cone {
             // hairpin round the generator, its tip's radius of curvature the radius squared
             // over the major (4e-6 mm), across a sliver no deeper than the tolerance; the
             // check refused it as a cusp. Bare surfaces keep upstream's ellipse.
+            // A generator the plane's patch leaves out gives no line: the ellipse's crossings
+            // inside the patch are still traced below.
             if self.is_cylinder() && zone_tol > 0.0 {
                 if let Some(found) = held.tangent_line(self)? {
-                    return Ok((false, found));
+                    if !found.curves_3d.is_empty() {
+                        return Ok((false, found));
+                    }
                 }
             }
             let vec = axis.cross(axis.cross(normal)).unitize_or_z();
@@ -2467,7 +2471,9 @@ mod tests {
     /// ellipse of major radius 3 / 1e-6. With the dip and the stand-off both within a face's
     /// zone tolerance (1e-5) the plane holds the generator x = 3 and touches the wall along it:
     /// one tangent line on x = 3, y = 0. Bare surfaces keep the ellipse, and so does a face's
-    /// wall the plane dips into by 3e-5, past the zone.
+    /// wall the plane dips into by 3e-5, past the zone. A patch of the plane over y = 0.003 to
+    /// 0.007 leaves the generator out but holds the ellipse's crossings, from y = 0.006 at
+    /// z = 0: those are kept.
     #[test]
     fn a_plane_leaning_a_hair_off_a_cylinders_axis_touches_its_wall_within_the_zone() {
         let k = Kernel::default();
@@ -2485,9 +2491,26 @@ mod tests {
         );
         c.make_nurb(&k).unwrap();
         let normal = Vec3::new(1.0, 0.0, -1e-6).unitize_or_z();
-        let plane_domain = Extent2d::from_bounds(-20.0, -20.0, 20.0, 20.0);
-        let cut = |dip: f64, zone: Option<f64>| {
-            let plane = Plane::from_normal(Vec3::new(3.0 - dip, 0.0, 0.0), normal);
+        let cut_in = |dip: f64, zone: Option<f64>, patch: Option<[f64; 2]>| {
+            let origin = Vec3::new(3.0 - dip, 0.0, 0.0);
+            let plane = Plane::from_normal(origin, normal);
+            let plane_domain = match patch {
+                None => Extent2d::from_bounds(-20.0, -20.0, 20.0, 20.0),
+                Some([y0, y1]) => {
+                    let (u_axis, v_axis) = (plane.position().x_axis(), plane.position().y_axis());
+                    let corners = [[y0, 0.0], [y0, 12.0], [y1, 0.0], [y1, 12.0]]
+                        .map(|[y, z]| Vec3::new(3.0, y, z) - origin)
+                        .map(|d| [d.dot(u_axis), d.dot(v_axis)]);
+                    let lo = |i: usize| corners.iter().map(|c| c[i]).fold(f64::INFINITY, f64::min);
+                    let hi = |i: usize| {
+                        corners
+                            .iter()
+                            .map(|c| c[i])
+                            .fold(f64::NEG_INFINITY, f64::max)
+                    };
+                    Extent2d::from_bounds(lo(0), lo(1), hi(0), hi(1))
+                }
+            };
             let (more, out) = c
                 .intersect_with_plane_owned(
                     &k,
@@ -2502,6 +2525,7 @@ mod tests {
             assert!(!more);
             out
         };
+        let cut = |dip: f64, zone: Option<f64>| cut_in(dip, zone, None);
         let zone = Some(1e-5);
         let out = cut(6e-6, zone);
         assert_eq!(out.curve_types, vec![TsectCurveType::Tangent]);
@@ -2521,6 +2545,12 @@ mod tests {
                 out.curve_types
             );
         }
+        let out = cut_in(6e-6, zone, Some([0.003, 0.007]));
+        assert!(
+            !out.curves_3d.is_empty() && !out.curve_types.contains(&TsectCurveType::Tangent),
+            "patch off the generator: {:?}",
+            out.curve_types
+        );
     }
 
     /// The wall face of the radius-3 cylinder along z swept over `start`..`end` degrees.

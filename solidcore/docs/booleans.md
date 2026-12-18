@@ -1144,7 +1144,7 @@ What the port does today:
   that ends in an exact round, the round's start a hair inside the hole's wall, had the
   marching intersection trace a loop about ten micrometres long across the round, which the
   wall's line of contact with the hole did not meet, and the merge put a face in the wrong
-  sector (#31988; `kernel-solidcore` `tests.rs`,
+  sector (`kernel-solidcore` `tests.rs`,
   `a_hole_along_a_pocket_wall_leaning_a_hair_into_it_at_an_exact_round_cuts`, and
   `solidcore-ops` `boolean.rs`,
   `a_hole_whose_wall_dips_a_hair_into_a_crossing_hole_cuts_as_touching`). Walls overlapping
