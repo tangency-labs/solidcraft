@@ -75,8 +75,9 @@ pub(crate) struct Chords {
     /// The keys bound to Dialog OK and Pop Out Dialog: a modified Enter among them (Ctrl+Enter) is
     /// that command's, not the dialog's Enter.
     pub commands: Vec<String>,
-    /// Something else holds the app's input (an issue report being reviewed): the window's keys
-    /// step nothing and run no command, as the main window's shortcuts don't.
+    /// Something else holds the app's input (an issue report being reviewed, a modal card of the
+    /// main window): the window's keys step nothing and run no command, as the main window's
+    /// shortcuts don't, and a field focus asked for waits.
     pub blocked: bool,
 }
 
@@ -290,8 +291,10 @@ pub(crate) fn show<R: Default>(
     chords: &Chords,
     mut draw: impl FnMut(&egui::Context) -> (R, Option<egui::Rect>),
 ) -> (R, Keys) {
-    let builder = builder(window, title, size.unwrap_or(FIRST_SIZE), ctx.viewport_id());
+    // The window exists (`opens` waited for it): the remembered place went into the request that
+    // made it, and is not asked again, so a place the runner refused stays refused.
     window.placed = true;
+    let builder = builder(window, title, size.unwrap_or(FIRST_SIZE), ctx.viewport_id());
     // An Enter bound to Dialog OK or Pop Out Dialog runs that command, a bare Enter or Shift+Enter
     // too while no field has the keyboard; unbound they stay the dialog's (#18455), and in a field
     // a bare or Shift+Enter stays the field's.
@@ -307,7 +310,9 @@ pub(crate) fn show<R: Default>(
         // A window drawn inside the main one shares its frame; a native one begins its own.
         let _blur = (class != egui::ViewportClass::EmbeddedWindow).then(|| blur.begin(ui.ctx()));
         let ctx = ui.ctx().clone();
-        if let Some((id, length)) = window.focus_next.take() {
+        if !chords.blocked
+            && let Some((id, length)) = window.focus_next.take()
+        {
             select_field(&ctx, id, length);
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }

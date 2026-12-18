@@ -7645,6 +7645,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             if crate::ui_kit::Container::modal_input_blocked(ctx) {
                 chords.undo.clear();
                 chords.redo.clear();
+                chords.blocked = true;
             }
             chords
         } else {
@@ -7772,6 +7773,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 ok = false;
                 enter = false;
                 cancel = false;
+                window_keys.typed = false;
             }
         }
         if window_keys.clicked {

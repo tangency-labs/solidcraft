@@ -9,6 +9,8 @@ use solidcraft_theme::Tokens;
 #[derive(Clone)]
 struct Popup {
     editor: egui::Id,
+    /// The window the editor is drawn in: another window's pass leaves the popup alone (#12266).
+    viewport: egui::ViewportId,
     frame: u64,
     word: String,
     cursor: usize,
@@ -51,6 +53,9 @@ fn popup_id() -> egui::Id {
 /// owns these keys. Raw events are removed too: several expression editors inspect raw Tab.
 pub(crate) fn begin_frame(ctx: &egui::Context) {
     let Some(mut popup) = ctx.data(|d| d.get_temp::<Popup>(popup_id())) else { return };
+    if popup.viewport != ctx.viewport_id() {
+        return;
+    }
     if ctx.memory(|m| m.has_focus(popup.editor))
         && popup.frame.saturating_add(1) >= ctx.cumulative_frame_nr()
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, Key::Space))
@@ -239,8 +244,10 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
     // anywhere else (`rad`, half-way to `radius`) it is a prefix, so it stays armed.
     let after_value = before.is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '.' | ')'));
     let armed = !exact_token(&ctx, &word) || (unit_token(&ctx, &word) && !after_value);
+    let viewport = ctx.viewport_id();
     let mut popup = previous.filter(|p| p.word == word && p.cursor == cursor).unwrap_or(Popup {
         editor: resp.id,
+        viewport,
         frame: 0,
         word,
         cursor,
@@ -257,6 +264,7 @@ fn complete_in(ui: &mut egui::Ui, resp: &egui::Response, text: &mut String, quot
         typed,
     });
     popup.typed = typed;
+    popup.viewport = viewport;
     popup.empty = text.is_empty();
     popup.armed = popup.keyed || armed;
     // Never over a control being dragged: the drag dismisses them.
