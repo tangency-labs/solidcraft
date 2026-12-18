@@ -246,7 +246,7 @@ impl DylibKernel {
 
     /// A body handle the library made, held here.
     fn body(&self, handle: *mut SckBody) -> Arc<dyn HeldBody> {
-        Arc::new(DylibBody { lib: self.lib.clone(), handle })
+        Arc::new(DylibBody { lib: self.lib.clone(), handle, kept: Kept::default() })
     }
 
     /// The library's handle of `b`, when this library holds it.
@@ -977,6 +977,19 @@ impl HeldKernel for DylibKernel {
 pub struct DylibBody {
     lib: Arc<Lib>,
     handle: *mut SckBody,
+    /// The answers to the questions whose answer is fixed for the body ([`DylibBody::query_kept`]).
+    kept: Kept,
+}
+
+/// A body's fixed answers, by question and arguments: each the decoded answer (`Option<T>`, `None`
+/// for a question the kernel does not take). A body never changes, so neither do they.
+#[derive(Default)]
+struct Kept(std::sync::Mutex<std::collections::HashMap<(u32, Vec<u8>), Arc<dyn std::any::Any + Send + Sync>>>);
+
+impl std::fmt::Debug for Kept {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Kept")
+    }
 }
 
 // SAFETY: the library's bodies are its kernel's `Arc<dyn HeldBody>`, which is Send + Sync; the
@@ -1176,19 +1189,19 @@ impl HeldBody for DylibBody {
     }
 
     fn geometry_bytes(&self) -> Option<usize> {
-        self.query(query::GEOMETRY_BYTES, &()).and_then(Result::ok)
+        self.query_kept(query::GEOMETRY_BYTES, &()).and_then(Result::ok)
     }
 
     fn topology(&self) -> Option<Result<HeldTopology, BackendError>> {
-        self.query(query::TOPOLOGY, &())
+        self.query_kept(query::TOPOLOGY, &())
     }
 
     fn history(&self) -> Option<Result<HeldHistory, BackendError>> {
-        self.query(query::HISTORY, &())
+        self.query_kept(query::HISTORY, &())
     }
 
     fn face_surface(&self, face: u64) -> Option<Result<HeldSurface, BackendError>> {
-        self.query(query::FACE_SURFACE, &(face,))
+        self.query_kept(query::FACE_SURFACE, &(face,))
     }
 
     fn face_surface_points(&self, face: u64, points: &[[f64; 3]]) -> Option<Result<Vec<Option<[f64; 3]>>, BackendError>> {
@@ -1196,15 +1209,15 @@ impl HeldBody for DylibBody {
     }
 
     fn vertex_point(&self, vertex: u64) -> Option<Result<[f64; 3], BackendError>> {
-        self.query(query::VERTEX_POINT, &(vertex,))
+        self.query_kept(query::VERTEX_POINT, &(vertex,))
     }
 
     fn face_plane(&self, face: u64) -> Option<Result<Option<HeldPlane>, BackendError>> {
-        self.query(query::FACE_PLANE, &(face,))
+        self.query_kept(query::FACE_PLANE, &(face,))
     }
 
     fn sketch_plane(&self, face: u64) -> Option<Result<Option<HeldPlane>, BackendError>> {
-        self.query(query::SKETCH_PLANE, &(face,))
+        self.query_kept(query::SKETCH_PLANE, &(face,))
     }
 
     fn edge_curve(&self, edge: u64) -> Option<Result<Box<dyn HeldCurve>, BackendError>> {
@@ -1216,7 +1229,7 @@ impl HeldBody for DylibBody {
     }
 
     fn face_exact(&self, face: u64) -> Option<Result<FaceExact, BackendError>> {
-        self.query(query::FACE_EXACT, &(face,))
+        self.query_kept(query::FACE_EXACT, &(face,))
     }
 
     fn queries(&self) -> Option<Result<Box<dyn HeldQueries + '_>, BackendError>> {
@@ -1225,19 +1238,19 @@ impl HeldBody for DylibBody {
     }
 
     fn face_sense(&self, face: u64) -> Option<Result<bool, BackendError>> {
-        self.query(query::FACE_SENSE, &(face,))
+        self.query_kept(query::FACE_SENSE, &(face,))
     }
 
     fn edge_tolerance(&self, edge: u64) -> Option<Result<f64, BackendError>> {
-        self.query(query::EDGE_TOLERANCE, &(edge,))
+        self.query_kept(query::EDGE_TOLERANCE, &(edge,))
     }
 
     fn vertex_tolerance(&self, vertex: u64) -> Option<Result<f64, BackendError>> {
-        self.query(query::VERTEX_TOLERANCE, &(vertex,))
+        self.query_kept(query::VERTEX_TOLERANCE, &(vertex,))
     }
 
     fn planar_edges_tolerance(&self) -> Option<Result<f64, BackendError>> {
-        self.query(query::PLANAR_EDGES_TOLERANCE, &())
+        self.query_kept(query::PLANAR_EDGES_TOLERANCE, &())
     }
 
     fn prove(&self, faces: Option<&[u64]>) -> Option<Result<Vec<(u64, solidcraft_kernel_api::Certainty)>, BackendError>> {
@@ -1245,7 +1258,7 @@ impl HeldBody for DylibBody {
     }
 
     fn face_area(&self, face: u64, accuracy: f64) -> Option<Result<Option<f64>, BackendError>> {
-        self.query(query::FACE_AREA, &(face, accuracy))
+        self.query_kept(query::FACE_AREA, &(face, accuracy))
     }
 
     fn face_line_hit(&self, face: u64, through: [f64; 3], direction: [f64; 3]) -> Option<Result<Option<[f64; 3]>, BackendError>> {
@@ -1329,11 +1342,11 @@ impl HeldBody for DylibBody {
     }
 
     fn edge_datum(&self, edge: u64) -> Option<Result<EdgeDatum, BackendError>> {
-        self.query(query::EDGE_DATUM, &(edge,))
+        self.query_kept(query::EDGE_DATUM, &(edge,))
     }
 
     fn region_contacts(&self) -> Option<Result<Vec<solidcraft_kernel_api::record::brep::part::RegionContact>, BackendError>> {
-        self.query(query::REGION_CONTACTS, &())
+        self.query_kept(query::REGION_CONTACTS, &())
     }
 
     fn parts(&self, groups: &[Vec<usize>]) -> Option<Result<Vec<Arc<dyn HeldBody>>, BackendError>> {
@@ -1382,14 +1395,46 @@ impl DylibBody {
         q: u32,
         args: &(impl serde::Serialize + ?Sized),
     ) -> Option<Result<T, BackendError>> {
+        self.ask_encoded(other, q, &cbor(args))
+    }
+
+    /// Question `q` with its arguments encoded already.
+    fn ask_encoded<T: serde::de::DeserializeOwned>(&self, other: *const SckBody, q: u32, args: &[u8]) -> Option<Result<T, BackendError>> {
         count(&QUERIES_ASKED, q);
-        let args = cbor(args);
         let mut out = SckBytes::EMPTY;
         let mut err = SckBytes::EMPTY;
         // SAFETY: the table's function with this library's handles, readable arguments, writable outs.
         let code = unsafe { (self.t().body_query)(self.h(), other, q, args.as_ptr(), args.len(), &raw mut out, &raw mut err) };
         let bytes = take_bytes(&self.lib, out);
         Some(answer(&self.lib, code, err)?.and_then(|()| uncbor(&self.lib, &bytes)))
+    }
+
+    /// [`DylibBody::query`] for a question whose answer is fixed for the body (its topology, a
+    /// face's surface): asked across once, then given from the body's own copy. An error is not
+    /// kept, so a question that failed is asked again.
+    fn query_kept<T: serde::de::DeserializeOwned + Clone + Send + Sync + 'static>(
+        &self,
+        q: u32,
+        args: &(impl serde::Serialize + ?Sized),
+    ) -> Option<Result<T, BackendError>> {
+        let key = (q, cbor(args));
+        let lock = || self.kept.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(known) = lock().get(&key).and_then(|v| v.downcast_ref::<Option<T>>()) {
+            return known.clone().map(Ok);
+        }
+        // Asked without the lock held: two threads asking at once both ask, and keep the same.
+        let got = self.ask_encoded::<T>(std::ptr::null(), q, &key.1);
+        let mut kept = lock();
+        match &got {
+            None => {
+                kept.insert(key, Arc::new(None::<T>));
+            }
+            Some(Ok(v)) => {
+                kept.insert(key, Arc::new(Some(v.clone())));
+            }
+            Some(Err(_)) => {}
+        }
+        got
     }
 
     /// The handle of `other` when this body's library holds it too.
@@ -1399,7 +1444,7 @@ impl DylibBody {
 
     /// A body handle a question's answer handed out, held here.
     fn held(&self, handle: u64) -> Arc<dyn HeldBody> {
-        Arc::new(DylibBody { lib: self.lib.clone(), handle: handle as usize as *mut SckBody })
+        Arc::new(DylibBody { lib: self.lib.clone(), handle: handle as usize as *mut SckBody, kept: Kept::default() })
     }
 }
 
