@@ -791,6 +791,30 @@ fn contact_all_names_a_body_in_no_component() {
 }
 
 #[test]
+fn contact_check_keeps_shallow_overlap_after_a_common_translation() {
+    let mut s = Session::default();
+    for (name, x) in [("Left", 0.0), ("Right", 9.99)] {
+        run(&mut s, "component.create", json!({"name": name, "parent": "root", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "contact.create", json!({"occurrences": ["Left:1", "Right:1"]}));
+    // Both faces round to the same world coordinate at 1e15 mm if the boxes are
+    // moved before subtracting their common translation.
+    for x in [0.0, 1e15] {
+        for occurrence in &mut s.doc_mut().occurrences {
+            occurrence.transform[3][0] = x;
+        }
+        let reply = run(&mut s, "contact.check", json!({}));
+        assert!(reply.get("unchecked").is_none(), "x={x}: {reply}");
+        let pairs = reply["collisions"].as_array().unwrap();
+        let [pair] = pairs.as_slice() else { panic!("x={x}: {reply}") };
+        let depth = pair["depth_mm"].as_f64().unwrap();
+        let tolerance = 1e-3 * cad_geom::det::sqrt(3.0);
+        assert!((depth - 0.01).abs() <= tolerance, "x={x}: {reply}");
+    }
+}
+
+#[test]
 fn contact_uses_preserved_body_placements_after_component_reassignment() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Transferred"}));
