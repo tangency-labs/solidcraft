@@ -658,7 +658,9 @@ fn similar(region: &Region2, map: &Similarity2) -> Region2 {
                 if super::lines::paper_arc_fits(&s) {
                     vec![s]
                 } else {
-                    s.polyline(OUTLINE_MM).windows(2).filter_map(|w| Some(Seg2::Line { a: *w.first()?, b: *w.get(1)? })).collect()
+                    let mut chords = Vec::new();
+                    super::lines::flatten_paper_arc(s, OUTLINE_MM, &mut chords);
+                    chords
                 }
             })
             .collect(),

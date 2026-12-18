@@ -46,6 +46,37 @@ pub(crate) fn paper_arc_fits(seg: &Seg2) -> bool {
     !matches!(seg, Seg2::Arc { .. }) || seg.check(MAX_VIEW_ARC_MM).is_ok()
 }
 
+/// Deepest halving when flattening an oversized paper arc into chords (4096 chords max).
+const MAX_ARC_HALVINGS: u32 = 12;
+
+/// Chords of `seg` added to `path`, each within `chord` mm of the arc without raising the
+/// tolerance to `radius * 1e-6` as [`Seg2Geom::polyline`] does. Returns `true` when every chord
+/// meets `chord` mm within [`MAX_ARC_HALVINGS`].
+pub(crate) fn flatten_paper_arc(seg: Seg2, chord: f64, path: &mut Vec<Seg2>) -> bool {
+    flatten_paper_arc_depth(seg, chord, 0, path)
+}
+
+fn flatten_paper_arc_depth(seg: Seg2, chord: f64, depth: u32, path: &mut Vec<Seg2>) -> bool {
+    let Seg2::Arc { sweep, .. } = seg else {
+        path.push(seg);
+        return true;
+    };
+    let (a, b) = (seg.start(), seg.end());
+    let mid = seg.point_at(0.5);
+    let sag = mid.dist(a.lerp(b, 0.5));
+    if sweep.abs() <= std::f64::consts::PI && sag <= chord {
+        path.push(Seg2::Line { a, b });
+        return true;
+    }
+    if depth >= MAX_ARC_HALVINGS {
+        path.push(Seg2::Line { a, b });
+        return false;
+    }
+    let (first, second) = seg.split_half();
+    let one = flatten_paper_arc_depth(first, chord, depth + 1, path);
+    flatten_paper_arc_depth(second, chord, depth + 1, path) && one
+}
+
 /// One source's lines in a view: a placed body's edge or silhouette.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewLine {
@@ -818,6 +849,19 @@ mod tests {
         let off_edge = Seg2::Arc { center: Vec2::new(-(MAX_VIEW_ARC_MM + 1.0), 0.0), radius: 100.0, start: 0.0, sweep: 0.5 };
         assert!(!paper_arc_fits(&off_edge));
         assert!(paper_arc_fits(&Seg2::Line { a: Vec2::ZERO, b: Vec2::new(10.0, 0.0) }));
+
+        // Flattening a rejected 98,000 mm arc preserves the requested 0.01 mm chord tolerance.
+        let near_limit = Seg2::Arc { center: Vec2::new(-98_000.0, 0.0), radius: 98_000.0, start: -0.01, sweep: 0.02 };
+        assert!(!paper_arc_fits(&near_limit));
+        let mut chords = Vec::new();
+        assert!(flatten_paper_arc(near_limit, 0.01, &mut chords));
+        assert!(chords.len() >= 16, "expected fine chords, got {}", chords.len());
+        for seg in &chords {
+            let Seg2::Line { a, b } = *seg else { panic!("{seg:?}") };
+            let mid = a.lerp(b, 0.5);
+            let radial_err = (mid.dist(Vec2::new(-98_000.0, 0.0)) - 98_000.0).abs();
+            assert!(radial_err <= 0.01, "chord sag {radial_err} > 0.01");
+        }
     }
 
     /// Reference lines come first, whatever order the lines are in, so the model's paint over them,

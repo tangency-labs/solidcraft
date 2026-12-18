@@ -1889,7 +1889,9 @@ fn wall_outlines(
                 let path = if crate::drawing_view::paper_arc_fits(&seg) {
                     vec![seg]
                 } else {
-                    seg.polyline(request.chord_mm).windows(2).filter_map(|w| Some(Seg2::Line { a: *w.first()?, b: *w.get(1)? })).collect()
+                    let mut chords = Vec::new();
+                    crate::drawing_view::flatten_paper_arc(seg, request.chord_mm, &mut chords);
+                    chords
                 };
                 Item::Stroke { path, closed: false, width_mm: visible_width, pattern: None }
             })

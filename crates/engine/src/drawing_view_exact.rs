@@ -29,7 +29,7 @@ use solidcraft_geom::section::CurveAccuracy;
 use solidcraft_geom::{Aabb2, EPS, Similarity2};
 use solidcraft_kernel::hlr::{self, HlrError, Source, Visibility};
 
-use super::lines::{LineRequest, Piece, ViewLine, continues, joined_sweep, on_arc, paper_arc_fits, within};
+use super::lines::{LineRequest, Piece, ViewLine, continues, flatten_paper_arc, joined_sweep, on_arc, paper_arc_fits, within};
 use super::{SectionEdges, ShownSet};
 use crate::mesh_lines::{self, Index, KeptMeshes, Placed, Scene, Stage};
 
@@ -999,6 +999,10 @@ fn on_paper(geometry: &[Seg2], accuracy: CurveAccuracy, frame: &ViewFrame, chord
         match frame.seg_to_paper(seg) {
             seg @ Seg2::Line { .. } => joined(&mut path, seg),
             seg @ Seg2::Arc { .. } if paper_arc_fits(&seg) => joined(&mut path, seg),
+            seg @ Seg2::Arc { .. } => {
+                flattened = true;
+                proven &= flatten_paper_arc(seg, chord, &mut path);
+            }
             Seg2::Conic { a, apex, b, w } => {
                 match circular(a, apex, b, w).filter(paper_arc_fits).map(|arc| vec![arc]).or_else(|| edge_on(a, apex, b, w)) {
                     Some(segs) => segs.into_iter().for_each(|seg| joined(&mut path, seg)),
