@@ -87,8 +87,18 @@ fn default_word(step_mode: bool) -> &'static str {
 /// and call pair, which reach every command, and the session tools an agent uses on most calls,
 /// `screenshot` among them: an agent asked for a picture of the design must see this server's own
 /// tool, or it reaches for another server's. The others still answer when called by name, and `--all-tools` lists them.
-pub const CORE_TOOLS: &[&str] =
-    &["find_commands", "call_command", "batch", "inspect_design", "measure", "body_topology", "screenshot", "pending", "skill_reference"];
+pub const CORE_TOOLS: &[&str] = &[
+    "find_commands",
+    "call_command",
+    "batch",
+    "run_script",
+    "inspect_design",
+    "measure",
+    "body_topology",
+    "screenshot",
+    "pending",
+    "skill_reference",
+];
 
 /// External-client tools for driving the desktop app's built-in per-tab Assistant.
 /// Unlike CAD commands, these are not in the engine command registry (so `find_commands`
@@ -270,6 +280,23 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             ),
             Effect::Files,
         ),
+        tool(
+            "run_script",
+            "Run a TypeScript script",
+            crate::code_mode::RUN_SCRIPT_DESCRIPTION,
+            object(
+                json!({
+                    "source": string("The TypeScript program"),
+                    "dry_run": {"type": "boolean", "description": "Measure every step, then put the design back; no files written (default false)"},
+                    "rollback": {"type": "boolean", "description": "Go back to the start when the script fails (default true)"},
+                    "deltas": {"type": "boolean", "description": "A delta per step (default true)"},
+                    "allow_invalid": {"type": "boolean", "description": "Carry on past a step that leaves the design invalid (default false)"},
+                    "report": {"type": "boolean", "description": "Add batch's `report` of what changed (default false)"},
+                }),
+                &["source"],
+            ),
+            Effect::Files,
+        ),
         inspect_design_tool(opts),
         tool(
             "measure",
@@ -285,6 +312,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 json!({
                     "body": string("Body name (default: all bodies)"),
                     "names_only": {"type": "boolean", "description": "Only each body's name (assembly occurrences included) and its definition's, without measuring (default false)"},
+                    "count_only": {"type": "boolean"},
+                    "limit": {"type": "integer"},
+                    "offset": {"type": "integer"},
                     "items": {"type": "array", "items": {"type": "object"}, "description": "One or two selections to measure instead of bodies, e.g. {\"type\": \"face\", \"body\": \"Body1\", \"index\": 3, \"point\": [x,y,z]}; or 3 to 64 round edges or hole faces with parallel axes, for the spacing along a row or round a bolt circle (gaps, span, pitch, pitch-circle diameter)"},
                     "summary": {"type": "boolean", "description": "Per body only name, volume_mm3, bbox {min, max}, faces and closed, and total.volume_mm3 (default false: the full reply)"},
                     "within": {"type": "object", "properties": {
@@ -471,6 +501,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "effort": {"type": "number", "description": "urdf: effort limit for joints with none saved, N or N m (default 1000)"},
                     "velocity": {"type": "number", "description": "urdf: velocity limit for joints with none saved, m/s or rad/s (default 10)"},
                     "hierarchy": {"type": "boolean", "description": "glb: false writes every body flat under the root in world coordinates, as SolidCraft 0.40 did (default true: a named node per occurrence)"},
+                    "instance_suffix": {"type": "boolean", "description": "step: false omits the :1, :2 occurrence index suffix on exported STEP assembly occurrence names to preserve clean base names (default true: keep :n suffixes)"},
                     "images": {"type": "boolean", "description": "urdf and usd: also write each picture shown on the model as a textured visual; usd writes it only in a .usdz package (default false)"},
                     "physics": {"type": "boolean", "description": "usd: also write the joints, grounded parts and each component's mass as OpenUSD physics, for a simulator (default false)"},
                     "render_setup": string("usd: the saved render setup whose image textures a .usdz package holds (default: none)"),
@@ -758,6 +789,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              so it is turned by default (`up: \"z\"` keeps its axes). `names` picks what the bodies are named after when the solids' own names say nothing useful. \
              An OpenUSD file (.usd/.usda/.usdc/.usdz) opens as meshes, turned to Z up when the stage says Y is up; `geometry: \"exact\"` brings its exact B-rep \
              where it has one (as SolidCraft's own OpenUSD exports carry) as B-rep bodies of an Import feature instead. \
+             When the desktop app reuses an open tab, the reply includes `already_open: true`, `reloaded: false` and `dirty` (unsaved changes). \
+             The counts describe the tab, which can differ from the file on disk even when clean. \
              A file of another kind opens with an installed importer plugin that claims its extension (the `<plugin>.<entry>` tools \
              titled \"Open .ext files with …\" list them). \
              A KiCad board takes the options `thickness`, `components`, `copper`, `silkscreen`, `color` and `representation`, the same as \
@@ -830,6 +863,7 @@ pub(crate) fn is_document_targeted_tool(name: &str) -> bool {
         "call_command"
             | "execute"
             | "batch"
+            | "run_script"
             | "inspect_design"
             | "measure"
             | "body_topology"
@@ -874,7 +908,8 @@ fn inspect_design_tool(opts: Options) -> Value {
          `joints: \"summary\"` the rigid joints holding an imported assembly's contents are only counted, per component, in \
          `joint_summary`), \
          the active sketch, selection and undo depth. On a large design keep the reply small with `timeline: \"summary\"` \
-         (each feature as id, name, type, and error or warning only when it has one) or false, and `bodies: \"names\"` or false.",
+         (each feature as id, name, type, and error or warning only when it has one) or false, `bodies: \"names\"` or false, \
+         and `limit`/`offset`.",
             object(
                 json!({
                     "measure": {"type": "boolean", "description": "Measure bodies (default true)"},
@@ -882,6 +917,8 @@ fn inspect_design_tool(opts: Options) -> Value {
                     "joints": {"anyOf": [{"type": "boolean"}, {"type": "string"}], "description": JOINTS_ARG},
                     "timeline": timeline_arg(),
                     "bodies": {"anyOf": [{"type": "boolean"}, {"type": "string"}], "description": BODIES_ARG},
+                    "limit": {"type": "integer"},
+                    "offset": {"type": "integer"},
                 }),
                 &[],
             ),
@@ -899,8 +936,8 @@ fn inspect_design_tool(opts: Options) -> Value {
          all with `sketches: true` (large: a 720-point sketch is some 200 KB). Assembly joints: what each origin is \
          attached to (`execute` `joint.inspect {joint}` gives one; the rigid joints holding an imported assembly's \
          contents are only counted, per component, in `joint_summary`). On a large design keep the reply small with \
-         `timeline: \"summary\"` (each feature as id, name, type, and error or warning only when it has one) or false, and \
-         `bodies: \"names\"` or false. Arguments: measure, sketches, bodies, timeline, joints.",
+         `timeline: \"summary\"` (each feature as id, name, type, and error or warning only when it has one) or false, \
+         `bodies: \"names\"` or false, and `limit`/`offset`. Arguments: measure, sketches, bodies, timeline, joints, limit, offset.",
         object(
             json!({
                 "measure": {"type": "boolean", "description": "Measure bodies (default true)"},
@@ -918,6 +955,8 @@ fn inspect_design_tool(opts: Options) -> Value {
                 },
                 "joints": {"anyOf": [{"type": "boolean"}, {"type": "string"}], "description": JOINTS_ARG},
                 "timeline": timeline_arg(),
+                "limit": {"type": "integer"},
+                "offset": {"type": "integer"},
             }),
             &[],
         ),
@@ -946,6 +985,15 @@ fn inspect_words(params: &Value, compact: bool) -> Result<(), String> {
             return Err("inspect_design: `bodies` must be a list of body names, true, false or \"names\"".into());
         }
         return Err("inspect_design: `bodies` must be true, false or \"names\"".into());
+    }
+    Ok(())
+}
+
+/// `joints` takes one word. Any other was read as the default and listed every joint, so a
+/// caller that wrote "none" or "yes" got an answer to a question it had not asked (#32363).
+fn joints_word(a: &Map<String, Value>) -> Result<(), String> {
+    if a.get("joints").and_then(Value::as_str).is_some_and(|w| !w.trim().eq_ignore_ascii_case("summary")) {
+        return Err("inspect_design: `joints` must be true, false or \"summary\"".into());
     }
     Ok(())
 }
@@ -1039,6 +1087,7 @@ const READ_ONLY_COMMANDS: &[&str] = &[
     "inspect.measure",
     "model.edges",
     "model.faces",
+    "model.select",
     "sketch.inspect",
 ];
 
@@ -1160,6 +1209,10 @@ impl Backend for DocumentScopedBackend<'_> {
     fn subscribe_changes(&mut self, on_event: Box<dyn FnMut(crate::backend::ChangeEvent) + Send>) -> crate::backend::SubscribeOutcome {
         self.inner.subscribe_changes(on_event)
     }
+
+    fn disconnect(&mut self) {
+        self.inner.disconnect();
+    }
 }
 
 /// [`call_tool_with`] carrying an MCP [`CallContext`] (progress reporting and out-of-band
@@ -1168,6 +1221,20 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
     if ctx.is_cancelled() {
         return text_result(&Value::String(format!("cancelled: `{name}` was cancelled by client")), true, opts);
     }
+    // A caller that did not come through the server's own check (the in-app assistant, a test)
+    // gets its quoted booleans read here.
+    let read = solidcraft_mcp_server::has_quoted_boolean(args).then(|| {
+        let mut args = args.clone();
+        // A plugin's tool is not among the built-in ones: its own entry says which are flags.
+        let definitions = if crate::plugin_tools::is_plugin_tool(name) {
+            crate::plugin_tools::definition_for(b, name).into_iter().collect()
+        } else {
+            tool_definitions_with(opts)
+        };
+        solidcraft_mcp_server::read_quoted_booleans(&definitions, name, &mut args);
+        args
+    });
+    let args = read.as_ref().unwrap_or(args);
     let empty = Map::new();
     let a = args.as_object().unwrap_or(&empty);
     if let Some(doc) = a.get("document").filter(|v| !v.is_null())
@@ -1188,11 +1255,31 @@ pub fn call_tool_with_context(b: &mut dyn Backend, name: &str, args: &Value, opt
                 opts,
             );
         }
-        let target = if name == "batch" { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
+        let target = if matches!(name, "batch" | "run_script") { if let Some(active) = b.batch_backend() { active } else { b } } else { b };
         let mut scoped = DocumentScopedBackend { inner: target, document: doc.clone() };
-        return call_tool_inner(&mut scoped, name, args, a, opts, ctx);
+        return with_lost_projection_hint(call_tool_inner(&mut scoped, name, args, a, opts, ctx));
     }
-    call_tool_inner(b, name, args, a, opts, ctx)
+    with_lost_projection_hint(call_tool_inner(b, name, args, a, opts, ctx))
+}
+
+/// What a reply that shows a sketch's lost projection gets as one more text block. The message
+/// itself ("… is lost; delete the projection or project it again") is the app's, for a person at
+/// the sketch; an agent reaches the same fixes through commands it would otherwise not know of.
+const LOST_PROJECTION_HINT: &str = "A sketch lost a projection: the face, edge or point it was projected from is gone or was \
+     rebuilt. To mend it without redrawing: `sketch.references {sketch}` lists the sketch's links with their ids and \
+     says which are lost and why; with the sketch open (`sketch.edit {sketch}`), `sketch.repair_link {link, ref}` points a \
+     link at a new source (`ref` as `sketch.project` takes it), keeping its curve and point ids and the constraints on \
+     them, then `sketch.finish`; `sketch.remove_link {link}` removes it; `sketch.update_references {sketch, reproject: \
+     true}` reads every link again where its source is now.";
+
+/// A tool reply with [`LOST_PROJECTION_HINT`] after it when any of its text shows a lost projection
+/// ([`solidcraft_engine::doc::mentions_lost_projection`]); any other reply as it is.
+fn with_lost_projection_hint(mut reply: Value) -> Value {
+    let Some(content) = reply.get_mut("content").and_then(Value::as_array_mut) else { return reply };
+    if content.iter().any(|c| c.get("text").and_then(Value::as_str).is_some_and(solidcraft_engine::doc::mentions_lost_projection)) {
+        content.push(json!({"type": "text", "text": LOST_PROJECTION_HINT}));
+    }
+    reply
 }
 
 fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
@@ -1204,6 +1291,7 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
         "screenshot" => return screenshot(b, a),
         "compare_picture" => return compare_picture(b, a, opts),
         "batch" => return batch(b, a, opts, ctx),
+        "run_script" => return crate::code_mode::run_script(b, a, opts, ctx),
         "check_parameters" => return check_parameters(b, a, opts),
         "execute" => return execute(b, a, opts, ctx),
         "find_commands" => crate::find::find_commands(&solidcraft_engine::command_specs(), a),
@@ -1287,7 +1375,7 @@ fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx:
 /// (`expect`): the numbers an agent computes before building, compared by the server instead
 /// of by hand after a separate `measure` call. Volume and body count hold whatever kernel
 /// builds the design.
-struct Expect {
+pub(crate) struct Expect {
     volume_mm3: Option<f64>,
     tol: f64,
     bodies: Option<u64>,
@@ -1297,7 +1385,7 @@ struct Expect {
 impl Expect {
     /// The tool's `expect` argument: `None` when it was not given. A malformed one is refused
     /// before the call runs, so a typo never builds a design that then goes unchecked.
-    fn parse(a: &Map<String, Value>) -> Result<Option<Expect>, String> {
+    pub(crate) fn parse(a: &Map<String, Value>) -> Result<Option<Expect>, String> {
         let Some(v) = a.get("expect").filter(|v| !v.is_null()) else { return Ok(None) };
         let Some(o) = v.as_object() else { return Err("expect: must be an object {volume_mm3?, tol?, bodies?, bbox?}".into()) };
         if let Some(k) = o.keys().find(|k| !["volume_mm3", "tol", "bodies", "bbox"].contains(&k.as_str())) {
@@ -1451,7 +1539,7 @@ fn xyz_text(c: [f64; 3]) -> String {
     format!("[{}, {}, {}]", num(c[0]), num(c[1]), num(c[2]))
 }
 
-fn evaluate_expect(b: &mut dyn Backend, expect: &Expect) -> Value {
+pub(crate) fn evaluate_expect(b: &mut dyn Backend, expect: &Expect) -> Value {
     match expect.check(b) {
         Ok(e) => e,
         Err(e) => json!({"ok": false, "expected": expect.expected(), "mismatch": [format!("the design could not be measured: {e}")]}),
@@ -1488,7 +1576,7 @@ fn with_expectation(b: &mut dyn Backend, reply: Value, expect: Option<Expect>, o
     attach_expectation(reply, expectation, false, opts)
 }
 
-fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
+pub(crate) fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
     b.call("engine.execute", json!({"command": command, "params": params})).map_err(|error| command_error(command, error))
 }
 
@@ -1554,11 +1642,17 @@ fn is_tool_name(name: &str) -> bool {
 }
 
 /// The reply when a rejected command id is exactly a tool name: the recovery belongs to the
-/// tool namespace, not to a typo's closest-command suggestions.
+/// tool namespace, not to a typo's closest-command suggestions. A tool that stands for one
+/// engine command (`undo` is `edit.undo`) names that command id.
 fn tool_name_error(id: &str) -> String {
-    format!(
-        "unknown command `{id}`: `{id}` is an MCP tool, not an engine command id. Use MCP tools/list for its tool schema, or list_commands for engine command ids."
-    )
+    match solidcraft_engine::agent_tools::tool_command(id) {
+        Some(command) => format!(
+            "unknown command `{id}`: `{id}` is an MCP tool, not an engine command id. Its engine command id is `{command}` (describe_command {{\"id\": \"{command}\"}} gives its parameters), or call the `{id}` tool itself."
+        ),
+        None => format!(
+            "unknown command `{id}`: `{id}` is an MCP tool, not an engine command id. Use MCP tools/list for its tool schema, or list_commands for engine command ids."
+        ),
+    }
 }
 
 /// A `describe_command` rejection of an id that is exactly a tool name gets the namespace
@@ -1616,11 +1710,25 @@ fn measure_region_params(a: &Map<String, Value>) -> Value {
     Value::Object(["within", "mode"].iter().filter_map(|k| a.get(*k).map(|v| (k.to_string(), v.clone()))).collect())
 }
 
+/// `measure`'s arguments with `items`; counting and paging go along for the engine to refuse.
+fn measure_items_params(a: &Map<String, Value>, items: &Value) -> Value {
+    let mut p = measure_region_params(a);
+    for key in ["count_only", "limit", "offset"] {
+        if let Some(v) = a.get(key).filter(|v| !v.is_null()) {
+            p[key] = v.clone();
+        }
+    }
+    p["items"] = items.clone();
+    p
+}
+
 /// `measure`'s arguments (without `items`) as `inspect.measure` takes them.
 fn measure_params(a: &Map<String, Value>) -> Value {
     let mut p = measure_region_params(a);
-    if let Some(v) = a.get("names_only").filter(|v| !v.is_null()) {
-        p["names_only"] = v.clone();
+    for key in ["names_only", "count_only", "limit", "offset"] {
+        if let Some(v) = a.get(key).filter(|v| !v.is_null()) {
+            p[key] = v.clone();
+        }
     }
     if let Some(body) = str_arg(a, "body") {
         p["bodies"] = json!([body]);
@@ -1632,18 +1740,14 @@ fn measure_params(a: &Map<String, Value>) -> Value {
 /// given, so an app from before them is asked as it always was.
 fn inspect_params(a: &Map<String, Value>, measure: bool, keys: &[&str]) -> Value {
     let mut p = pick(a, keys);
-    // Some models quote the flag because `bodies` also takes "names". Keep document.inspect strict.
-    if let Some(flag) = p.get("bodies").and_then(Value::as_str).and_then(|s| s.parse::<bool>().ok()) {
-        p["bodies"] = Value::Bool(flag);
-    }
     p["measure"] = json!(measure);
     p
 }
 
-/// `summary` narrows measured bodies; a `names_only` list has nothing to narrow.
+/// `summary` narrows measured bodies; a `names_only` or `count_only` reply has nothing to narrow.
 fn measure_summary_wanted(a: &Map<String, Value>) -> bool {
     let flag = |k: &str| a.get(k).and_then(Value::as_bool).unwrap_or(false);
-    flag("summary") && !flag("names_only")
+    flag("summary") && !flag("names_only") && !flag("count_only")
 }
 
 fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<Value, String> {
@@ -1677,8 +1781,9 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         }
         "inspect_design" => {
             let measure = a.get("measure").and_then(Value::as_bool).unwrap_or(true);
-            let params = inspect_params(a, measure, &["timeline", "bodies"]);
+            let params = inspect_params(a, measure, &["timeline", "bodies", "limit", "offset"]);
             inspect_words(&params, false)?;
+            joints_word(a)?;
             let mut d = b.call("document.inspect", params)?;
             if a.get("sketches").and_then(Value::as_bool).unwrap_or(true) {
                 let ids: Vec<Value> = d["sketches"].as_array().map(|v| v.iter().map(|s| s["id"].clone()).collect()).unwrap_or_default();
@@ -1694,9 +1799,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
         "pending" => pending(b),
         "measure" => {
             if let Some(items) = a.get("items") {
-                let mut p = measure_region_params(a);
-                p["items"] = items.clone();
-                return exec(b, "inspect.measure", p);
+                return exec(b, "inspect.measure", measure_items_params(a, items));
             }
             let m = exec(b, "inspect.measure", measure_params(a))?;
             Ok(if measure_summary_wanted(a) { measure_summary(m) } else { m })
@@ -1789,6 +1892,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "effort",
                     "velocity",
                     "hierarchy",
+                    "instance_suffix",
                     "mimic",
                     "images",
                     "physics",
@@ -2134,11 +2238,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         }
         "find_commands" => Err("`find_commands` is a tool, not a command: call it on its own".into()),
         "measure" => match a.get("items") {
-            Some(items) => {
-                let mut p = measure_region_params(a);
-                p["items"] = items.clone();
-                mapped("inspect.measure", p)
-            }
+            Some(items) => mapped("inspect.measure", measure_items_params(a, items)),
             None => Ok(("inspect.measure".into(), measure_params(a), measure_summary_wanted(a).then_some(Narrow::MeasureSummary))),
         },
         // A batch step gets the numbers; the overlay picture is the `compare_picture` tool's.
@@ -2147,7 +2247,8 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
             pick(a, &["reference", "view", "camera", "bodies", "crop_px", "crop_fraction", "part_fills_crop", "fit", "rows"]),
         ),
         "inspect_design" => {
-            let keys: &[&str] = if a.get("bodies").is_some_and(Value::is_array) { &["timeline"] } else { &["timeline", "bodies"] };
+            // A step leaves a `bodies` list out, and with it the paging inside that list.
+            let keys: &[&str] = if a.get("bodies").is_some_and(Value::is_array) { &["timeline"] } else { &["timeline", "bodies", "limit", "offset"] };
             mapped("document.inspect", inspect_params(a, a.get("measure").and_then(Value::as_bool).unwrap_or(true), keys))
         }
         "undo" => mapped("edit.undo", json!({})),
@@ -2169,6 +2270,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "effort",
                     "velocity",
                     "hierarchy",
+                    "instance_suffix",
                     "mimic",
                     "images",
                     "physics",
@@ -2195,6 +2297,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         "body_topology" => Err("`body_topology` is a tool, not a command: in a batch use model.edges {body} and model.faces {body}".into()),
         "screenshot" => Err("`screenshot` is a tool, not a command: call it after the batch".into()),
         "batch" => Err("batches don't nest: put the steps in this batch".into()),
+        "run_script" => Err("`run_script` is a tool, not a command: call it on its own".into()),
         "check_parameters" => Err("`check_parameters` is a tool, not a command: call it on its own (it puts the design back itself)".into()),
         "pending" => Err("`pending` is a tool, not a command: call it on its own".into()),
         "running" => Err("`running` is a tool, not a command: call it on its own".into()),
@@ -2211,6 +2314,29 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
         // An engine command: the step goes as it is.
         _ => Ok((String::new(), Value::Null, None)),
     }
+}
+
+/// `args` as tool `name` takes them, a quoted boolean read as the boolean
+/// ([`solidcraft_mcp_server::read_quoted_booleans`]), when its schema accepts them.
+pub(crate) fn checked_arguments(opts: Options, name: &str, mut args: Value) -> Option<Value> {
+    let defs = tool_definitions_with(opts);
+    solidcraft_mcp_server::read_quoted_booleans(&defs, name, &mut args);
+    solidcraft_mcp_server::check_arguments(&defs, name, &args).ok().map(|()| args)
+}
+
+/// A step that names a tool, with the quoted booleans in its `params` read as that tool's own
+/// call reads them. `None`: the step has none, or names no tool, and goes as it is.
+fn step_with_booleans(step: &Value, opts: Options, defs: &mut Option<Vec<Value>>) -> Option<Value> {
+    let tool = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str)?;
+    let params = step.get("params").filter(|p| solidcraft_mcp_server::has_quoted_boolean(p))?;
+    if tool.contains('.') || !TOOL_STEPS.contains(&tool) {
+        return None;
+    }
+    let mut params = params.clone();
+    solidcraft_mcp_server::read_quoted_booleans(defs.get_or_insert_with(|| tool_definitions_with(opts)), tool, &mut params);
+    let mut step = step.clone();
+    step.as_object_mut()?.insert("params".into(), params);
+    Some(step)
 }
 
 /// A step that names a tool takes that tool's arguments as its `params`, so they are checked
@@ -2253,6 +2379,7 @@ const TOOL_STEPS: &[&str] = &[
     "preferences",
     "quit_app",
     "redo",
+    "run_script",
     "running",
     "save",
     "screenshot",
@@ -2284,21 +2411,51 @@ fn inspect_design_compact(b: &mut dyn Backend, a: &Map<String, Value>) -> Result
                 .ok_or("inspect_design: `bodies` must be a list of body names")?,
         ),
     };
-    // With `bodies`, only those are measured.
-    let keys: &[&str] = if bodies.is_some() { &["timeline"] } else { &["timeline", "bodies"] };
+    // With `bodies` as an explicit name list, validate every name before paging and measuring.
+    let keys: &[&str] = if bodies.is_some() { &["timeline"] } else { &["timeline", "bodies", "limit", "offset"] };
     let mut p = inspect_params(a, measure && bodies.is_none(), keys);
     inspect_words(&p, true)?;
+    joints_word(a)?;
     p["sketch_counts"] = json!(true);
     let mut d = b.call("document.inspect", p)?;
     if let Some(want) = bodies {
+        let page_limit = match a.get("limit") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .filter(|&n| n >= 1)
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| "inspect_design: `limit` must be a whole number of at least 1".to_string())?,
+            ),
+        };
+        let page_offset = match a.get("offset") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(
+                v.as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| "inspect_design: `offset` must be a whole number of at least 0".to_string())?,
+            ),
+        };
         let all: Vec<Value> = d["bodies"].as_array().cloned().unwrap_or_default();
         let names: Vec<String> = all.iter().filter_map(|x| x["name"].as_str().map(str::to_string)).collect();
         if let Some(missing) = want.iter().find(|n| !names.contains(n)) {
             return Err(format!("inspect_design: no body `{missing}` (bodies: {})", name_list(&names)));
         }
         let mut kept: Vec<Value> = all.into_iter().filter(|x| x["name"].as_str().is_some_and(|n| want.iter().any(|w| w == n))).collect();
-        if measure && !want.is_empty() {
-            let m = exec(b, "inspect.measure", json!({"bodies": want}))?;
+        let paged = page_limit.is_some() || page_offset.is_some();
+        let req_offset = page_offset.unwrap_or(0);
+        let bodies_total = kept.len();
+        let bodies_truncated = if paged {
+            let start = req_offset.min(bodies_total);
+            let end = page_limit.map_or(bodies_total, |n| start.saturating_add(n).min(bodies_total));
+            kept = kept.into_iter().skip(start).take(end - start).collect();
+            end < bodies_total
+        } else {
+            false
+        };
+        let measure_names: Vec<String> = kept.iter().filter_map(|x| x["name"].as_str().map(str::to_string)).collect();
+        if measure && !measure_names.is_empty() {
+            let m = exec(b, "inspect.measure", json!({"bodies": measure_names}))?;
             for body in &mut kept {
                 let measured = m["bodies"].as_array().and_then(|l| l.iter().find(|x| x["name"] == body["name"])).cloned();
                 if let (Some(Value::Object(fields)), Some(o)) = (measured, body.as_object_mut()) {
@@ -2309,6 +2466,22 @@ fn inspect_design_compact(b: &mut dyn Backend, a: &Map<String, Value>) -> Result
             }
         }
         d["bodies"] = Value::Array(kept);
+        if paged {
+            d["bodies_total"] = json!(bodies_total);
+            d["bodies_truncated"] = json!(bodies_truncated);
+            let mut timeline_truncated = false;
+            if let Some(tl) = d.get("timeline").and_then(Value::as_array).cloned() {
+                let tl_total = tl.len();
+                let start = req_offset.min(tl_total);
+                let end = page_limit.map_or(tl_total, |n| start.saturating_add(n).min(tl_total));
+                d["timeline"] = Value::Array(tl.into_iter().skip(start).take(end - start).collect());
+                d["timeline_total"] = json!(tl_total);
+                timeline_truncated = end < tl_total;
+                d["timeline_truncated"] = json!(timeline_truncated);
+            }
+            d["offset"] = json!(req_offset);
+            d["truncated"] = json!(bodies_truncated || timeline_truncated);
+        }
     }
     let mut sketches: Vec<Value> = d["sketches"].as_array().cloned().unwrap_or_default();
     // An app from before `sketch_counts` leaves out the counts: take them from each sketch.
@@ -2387,7 +2560,8 @@ fn design_joints(b: &mut dyn Backend, a: &Map<String, Value>, d: &mut Value) {
         Some(Value::Bool(false)) => return,
         Some(Value::Bool(true)) => false,
         Some(Value::String(v)) if v.trim().eq_ignore_ascii_case("summary") => true,
-        // Anything else: as the default, every joint.
+        // A word other than "summary" was refused by `joints_word`; a number or a list is
+        // refused by the argument check.
         Some(_) => false,
     };
     let filtered = if summary { exec(b, "joint.inspect", json!({"exclude_rigid_groups": true})).ok() } else { None };
@@ -2428,7 +2602,8 @@ fn script_file(a: &Map<String, Value>) -> Result<Option<Vec<Value>>, String> {
         return Err("give `commands` or `path`, not both".into());
     }
     let text = vfs::read_to_string(path, MAX_SCRIPT_BYTES).map_err(|e| format!("script file `{path}`: {e}"))?;
-    let script: Value = serde_json::from_str(&text).map_err(|e| format!("script file `{path}` is not JSON: {e}"))?;
+    let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+    let script: Value = serde_json::from_str(text).map_err(|e| format!("script file `{path}` is not JSON: {e}"))?;
     let steps = match script {
         Value::Array(steps) => steps,
         Value::Object(mut o) => match o.remove("commands") {
@@ -2463,7 +2638,7 @@ fn undo_depth(b: &mut dyn Backend) -> Option<u64> {
 }
 
 /// How a failed batch goes back to where it started.
-enum Undo {
+pub(crate) enum Undo {
     /// An engine checkpoint: the design, active sketch and undo history exactly as they were.
     Checkpoint(u64),
     /// An app without checkpoints: undo as many steps as the batch added (wrong once the undo
@@ -2473,7 +2648,7 @@ enum Undo {
 }
 
 impl Undo {
-    fn begin(b: &mut dyn Backend) -> Undo {
+    pub(crate) fn begin(b: &mut dyn Backend) -> Undo {
         match exec(b, "edit.checkpoint", json!({})).ok().and_then(|v| v["checkpoint"].as_u64()) {
             Some(id) => Undo::Checkpoint(id),
             None => undo_depth(b).map_or(Undo::None, Undo::Depth),
@@ -2483,7 +2658,7 @@ impl Undo {
     /// Go back: whether the design really is back where the batch started, and the number of
     /// steps undone. A failed rollback says so rather than reporting the flag the caller asked
     /// for (#3242).
-    fn rollback(self, b: &mut dyn Backend, steps: usize) -> (bool, u64) {
+    pub(crate) fn rollback(self, b: &mut dyn Backend, steps: usize) -> (bool, u64) {
         match self {
             Undo::Checkpoint(id) => match exec(b, "edit.restore_checkpoint", json!({"checkpoint": id})) {
                 Ok(_) => (true, steps as u64),
@@ -2506,7 +2681,7 @@ impl Undo {
     }
 
     /// The batch went through: forget the checkpoint.
-    fn finish(self, b: &mut dyn Backend) {
+    pub(crate) fn finish(self, b: &mut dyn Backend) {
         if let Undo::Checkpoint(id) = self {
             let _ = exec(b, "edit.restore_checkpoint", json!({"checkpoint": id, "forget": true}));
         }
@@ -2533,7 +2708,7 @@ impl BatchOutcome {
 
 /// Commands that write to disk, trigger external actions, or mutate state outside a document
 /// checkpoint, and therefore cannot run inside a `batch` with `dry_run: true`.
-fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String> {
+pub(crate) fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String> {
     let Some(spec) = solidcraft_engine::find_command(id) else {
         if id.eq_ignore_ascii_case("view.pick") {
             return None;
@@ -2575,6 +2750,7 @@ fn dry_run_refusal(id: &str, params: Option<&Value>) -> Option<String> {
             | "doc.recovery_discard"
             | "drawing.export"
             | "drawing.print"
+            | "drawing.save_file"
             | "drawing.template.save"
             | "frame.export_cope_dxf"
             | "library.export"
@@ -2637,7 +2813,16 @@ fn finish_dry_run(
         }
         crate::batch_report::attach(b, before, &mut reply);
     }
-    match exec(b, "edit.restore_checkpoint", json!({"checkpoint": checkpoint_id})) {
+    // An app that ran the batch on a copy (`discarded`) left the design as it was: the checkpoint
+    // is dropped, not restored, so the design is not evaluated again.
+    let discarded = reply.as_object_mut().and_then(|o| o.remove("discarded")).and_then(|v| v.as_bool()) == Some(true);
+    let back = if discarded {
+        forget_checkpoint(b, Some(checkpoint_id));
+        Ok(Value::Null)
+    } else {
+        exec(b, "edit.restore_checkpoint", json!({"checkpoint": checkpoint_id}))
+    };
+    match back {
         Ok(_) => {
             if let Some(o) = reply.as_object_mut() {
                 o.insert("dry_run".into(), json!(true));
@@ -2859,6 +3044,8 @@ fn batch_run(
     // The tools' schemas, built when the first step names a tool.
     let mut tool_defs: Option<Vec<Value>> = None;
     for (i, step) in steps.iter().enumerate() {
+        let read = step_with_booleans(step, opts, &mut tool_defs);
+        let step = read.as_ref().unwrap_or(step);
         // Inspect the canonical command after mapping tool names and execute wrappers. A
         // desktop checkpoint is local to its tab, so it cannot roll back across a tab change.
         let step_result = batch_step(step).and_then(|(command, params, narrow)| {
@@ -2954,6 +3141,16 @@ fn batch_run(
         o.insert("timings".into(), Value::Bool(true));
         o.insert("profile".into(), Value::Bool(profile));
     }
+    // A dry run that reads nothing of the simulated design afterwards (no `expect`, no `report`):
+    // an app that can runs it whole on a copy of the design and says so (`discarded`), leaving
+    // the design as it was. An app that does not know the field runs it as before.
+    if dry_run
+        && expect.is_none()
+        && !report
+        && let Some(o) = params.as_object_mut()
+    {
+        o.insert("discard".into(), Value::Bool(true));
+    }
     let fits_transport = params.to_string().len().saturating_add(64 * 1024) <= solidcraft_engine::MAX_LINE;
     let one_request = fits_transport && !step_deltas;
     // Oversized bridged dry runs go step by step: refuse unrecognized commands before taking a checkpoint.
@@ -3004,7 +3201,13 @@ fn batch_run(
                         failed.insert("error".into(), Value::String(error));
                     }
                 }
-                let (reply, is_err) = batch_reply(&r, steps.len(), rollback, verbose, &narrow);
+                let (mut reply, is_err) = batch_reply(&r, steps.len(), rollback, verbose, &narrow);
+                // Ran on a copy: the design never changed, so the dry run's checkpoint is only dropped.
+                if r.get("discarded").and_then(Value::as_bool) == Some(true)
+                    && let Some(o) = reply.as_object_mut()
+                {
+                    o.insert("discarded".into(), Value::Bool(true));
+                }
                 if let Some(reporter) = &ctx.progress
                     && reporter.count() == 0
                 {
@@ -3013,7 +3216,6 @@ fn batch_run(
                     let message = if is_err { format!("batch stopped at step {done}/{total}") } else { format!("completed {done}/{total} steps") };
                     reporter.report(done as f64, Some(total as f64), Some(&message));
                 }
-                let mut reply = reply;
                 if delta && let Some(o) = reply.as_object_mut() {
                     o.insert(
                         "delta_note".into(),
@@ -3245,7 +3447,7 @@ fn batch_run(
 
 /// Before a step that gets a delta: make sure the design as it is now has been read (the step
 /// before usually read it already). Returns the milliseconds that took.
-fn step_before(b: &mut dyn Backend, last: &mut Option<crate::step_delta::Snapshot>) -> f64 {
+pub(crate) fn step_before(b: &mut dyn Backend, last: &mut Option<crate::step_delta::Snapshot>) -> f64 {
     let clock = timing::Clock::start();
     if last.is_none() {
         *last = Some(crate::step_delta::Snapshot::take(b));
@@ -3255,7 +3457,13 @@ fn step_before(b: &mut dyn Backend, last: &mut Option<crate::step_delta::Snapsho
 
 /// After a step that went through: its delta against `last`, which becomes the design as it is
 /// now; and the milliseconds the delta took, `ms_before` included.
-fn step_after(b: &mut dyn Backend, last: &mut Option<crate::step_delta::Snapshot>, command: &str, reply: &Value, ms_before: f64) -> (Value, f64) {
+pub(crate) fn step_after(
+    b: &mut dyn Backend,
+    last: &mut Option<crate::step_delta::Snapshot>,
+    command: &str,
+    reply: &Value,
+    ms_before: f64,
+) -> (Value, f64) {
     let clock = timing::Clock::start();
     let after = crate::step_delta::Snapshot::take(b);
     let d = last.as_ref().map_or(Value::Null, |before| crate::step_delta::between(command, before, &after, reply));
@@ -3415,11 +3623,17 @@ fn measure_summary(v: Value) -> Value {
             Value::Object(s)
         })
         .collect();
-    json!({
+    let mut out = json!({
         "body_count": o.get("body_count").cloned().unwrap_or_else(|| json!(bodies.len())),
         "bodies": bodies,
         "total": {"volume_mm3": o.get("total").and_then(|t| t.get("volume_mm3")).cloned().unwrap_or(Value::Null)},
-    })
+    });
+    for key in ["offset", "truncated"] {
+        if let Some(val) = o.get(key) {
+            out[key] = val.clone();
+        }
+    }
+    out
 }
 
 /// A `[x, y, z]` JSON array as numbers.

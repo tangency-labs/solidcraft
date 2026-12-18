@@ -167,8 +167,8 @@ pub struct EditJointParams {
     /// Shift b relative to a by this vector `[dx, dy, dz]`, in mm in WORLD coordinates (#24112),
     /// including off the joint's offset axis: the joint's `offset` and `offset_x` / `offset_y`
     /// change by the vector's parts along a's frame. A plain rigid joint only; not with `a`, `b`,
-    /// `type`, `offset`, `offset_x` or `offset_y`. An offset that followed an expression becomes
-    /// the number.
+    /// `type`, `offset`, `offset_x` or `offset_y`. An offset that follows an expression keeps it,
+    /// with the shift added to it (`(expression) + 5 mm`).
     #[serde(default, deserialize_with = "present")]
     pub translate_world: Option<Point3>,
     /// Keep both occurrences at their current world placements when changing `a`, `b`,
@@ -1190,8 +1190,8 @@ pub struct JointLimitsParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointKey")]
     pub joint: Option<JointKey>,
-    /// Which value, counted from zero (0 for a revolute joint's angle); a negative number is 0.
-    /// Default: 0.
+    /// Which value, counted from zero (0 for a revolute joint's angle); a negative number is 0
+    /// and a fraction is refused. Default: 0.
     #[serde(default)]
     pub index: Option<f64>,
     /// The lowest the value goes, in degrees or mm, or an expression. With `max`; leave both out
@@ -1241,7 +1241,7 @@ pub struct DeleteJointParams {
     #[serde(default)]
     pub origin: Option<String>,
     /// The motion link to delete, by its index in `joint.list`'s `links` (a negative number is
-    /// 0). Wins over `joint`; not read when `origin` is given.
+    /// 0, a fraction is refused). Wins over `joint`; not read when `origin` is given.
     #[serde(default)]
     pub link: Option<f64>,
     /// The joint to delete, by id or name. Read only without `origin` and `link`.
@@ -3260,10 +3260,12 @@ pub struct MotionLinkParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "JointValue")]
     pub offset: Option<JointValue>,
-    /// Which of a's values drives, counted from zero (a negative number is 0). Default: 0.
+    /// Which of a's values drives, counted from zero (a negative number is 0, a fraction
+    /// is refused). Default: 0.
     #[serde(default)]
     pub ia: Option<f64>,
-    /// Which of b's values follows, counted from zero (a negative number is 0). Default: 0.
+    /// Which of b's values follows, counted from zero (a negative number is 0, a fraction
+    /// is refused). Default: 0.
     #[serde(default)]
     pub ib: Option<f64>,
     /// Replace that motion link (its index in `joint.list`'s `links`) instead of adding one.

@@ -710,8 +710,12 @@ workspace that places it, a ribbon button and read-only enter and exit hooks:
 ```
 
 Names in ribbon groups refer to the plugin's declared command entries. The host invokes the same
-namespaced commands and input-schema forms as the Plugins menu. Icons name the host's icon
-registry. The host supplies all drawing, theme colours, plugin badges and panel headers, and
+namespaced commands and input-schema forms as the Plugins menu. Workspace icons name the host's
+icon registry. A panel button or toolbar button `icon` may name either the host's icon registry
+or a relative `.svg` file inside the plugin's package (any value ending in `.svg`), checked with
+the same path, 64 KiB, 64-image, SVG subset and icon palette rules as `x-solidcraft-icon`; a
+missing or refused package icon is logged and left out so the button shows its label alone, and
+`plugin.check` reports it. The host supplies all drawing, theme colours, plugin badges and panel headers, and
 draws the panels with the same widgets as any docked panel. Workspace panel placements must
 respect each panel's allowed zones and place each panel only once. Each workspace has at most six
 ribbon tabs and 60 ribbon entries. `builtin_panels` names existing host panels to retain, such as
@@ -796,7 +800,7 @@ themselves; to show words instead, list the options as `oneOf`, each `{"const": 
 
 ### Headings, folding sections, units and help links
 
-A long dialog can be grouped and explained with four annotations. They change only how the dialog
+A long dialog can be grouped and explained with five annotations. They change only how the dialog
 is drawn: input checks, tool schemas and the values the plugin receives stay the same.
 
 ```json
@@ -805,7 +809,8 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
     "units": {"type": "string", "enum": ["mm", "in"], "default": "mm", "x-solidcraft-section": "Carcass"},
     "width": {"type": "number", "title": "Width", "default": 600, "x-solidcraft-unit-from": "units",
               "x-solidcraft-help": "https://example.com/woodwork/width"},
-    "drawers": {"type": "integer", "title": "Drawers", "default": 2, "x-solidcraft-section": "Drawers"}
+    "drawers": {"type": "integer", "title": "Drawers", "default": 2, "x-solidcraft-section": "Drawers",
+                "x-solidcraft-section-open": false}
   }}
 ```
 
@@ -813,9 +818,12 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
   The heading belongs to its field, so it hides when a condition hides that field. Headings follow
   the dialog's field order, so use them with `"x-solidcraft-field-order": "declared"`.
 - `"x-solidcraft-sections": "collapsible"` on the root lets each heading fold away the fields under
-  it, down to the next heading or divider. Sections start open each time the dialog
-  opens. Folded fields keep their values and are still sent. A folded field with an error is
-  still drawn.
+  it, down to the next heading or divider. Sections start open each time the dialog opens unless
+  their heading field sets `"x-solidcraft-section-open": false`. Folded fields keep their values and
+  are still sent. A folded field with an error is still drawn.
+- `x-solidcraft-section-open` on a field with a non-empty `x-solidcraft-section` when
+  `"x-solidcraft-sections": "collapsible"` is set controls whether that section starts open (`true`,
+  the default) or folded (`false`) each time the dialog opens.
 - `x-solidcraft-unit-from` on a number field names a string choice in the same schema. The
   choice's current value (for example `mm` or `in`) is drawn after the number instead of `unit`.
 - A number field whose `unit` is `"mm"` (without `x-solidcraft-unit-from`) is a length, drawn as
@@ -826,8 +834,10 @@ is drawn: input checks, tool schemas and the values the plugin receives stay the
   until the link is clicked.
 
 The manifest is refused when a heading is not text or is longer than 80 characters, when
-`x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-unit-from` is not on a
-number field naming another field that is a string choice, or when a help link is not an https URL with a domain name.
+`x-solidcraft-sections` is anything but `"collapsible"`, when `x-solidcraft-section-open` is not a
+boolean or is not on a non-empty `x-solidcraft-section` field of a collapsible schema, when
+`x-solidcraft-unit-from` is not on a number field naming another field that is a string choice, or
+when a help link is not an https URL with a domain name.
 
 ### Command button label
 
@@ -1171,6 +1181,26 @@ the entry. Tool schemas accept omitted keys for hook defaults; the original requ
 checked after the hook. Defaults fill omitted keys; supplied values are preserved. A value outside narrowed
 choices fails with `invalid_input` naming `params.<field>`. An exhausted time/fuel budget returns
 a typed `exhausted` error, and the entry does not run. Programmatic calls never open a dialog.
+
+#### Start a settings dialog from saved data
+
+No extra storage binding is needed. A command entry can save, for example,
+`{"teeth":24}` with `storage.set {"document":{"teeth":24}}`. On the next opening,
+its dialog hook can call `storage.get {}`, read `document.teeth`, and return
+`{"width":{"default":24}}` for a numeric `width` field. Declare `storage@0.1`,
+`dialog@0.1`, a `runtime.data_format`, and `storage.get` in `runtime.commands`,
+and opt the entry into `dialog_hook`. Declare `storage.set` too if an edit entry saves
+these settings. The hook itself cannot save them.
+
+Return an empty patch when no saved setting exists, so the manifest's defaults still
+apply. Validate the saved value against the current field schema before suggesting it;
+old settings may no longer be valid. Use `default` for a suggestion: a user-edited field
+keeps its value. The hook can run again as other fields change, so do not assume it runs
+only once on opening.
+
+For settings that follow the user between designs, use the existing
+[`user-storage@0.1` interface](#per-user-settings-user-storage01) instead. This requires
+its existing capability, with no new file access or storage location.
 
 #### Choices the hook lists
 
@@ -1584,6 +1614,28 @@ An MCP caller uses `execute` with the same `<plugin>.<entry>` command and an env
 and `event`, remain entry data and do not invoke `ui-provider.on-event`. Programmatic calls open
 no forms.
 
+Buttons, including items in a `toolbar`, accept an optional `enabled` property:
+
+```json
+{"widget": {"toolbar": [
+  {"label": "Edit", "icon": null, "entry": "edit", "enabled": {"bind": "/picked"}}
+]}}
+```
+
+Omitting `enabled` keeps the button enabled. A literal `true` or `false` sets its state directly.
+A binding reads a boolean from the panel's data, just like a `controls` flag property:
+set `/picked` to `flag(true)` when a row is picked and `flag(false)` when the selection clears.
+A missing or non-boolean bound value disables the button, as does an invalid binding path.
+The host draws disabled buttons with the UI kit's disabled style; clicking one runs no entry.
+For typed declarations with `enabled`, target `panel-plugin-v2` (or `panel-dialog-plugin-v2`
+for dialog hooks). These worlds use the additive `ui-v2` interface and `ui-provider-v2` export
+within `craft:plugin@0.2`; they do not change the package version. The WIT field is
+`option<bindable-bool>`, whose cases are `literal(bool)` and `bind(string)`.
+Return matching declarations from `ui-provider-v2.describe`. The original `ui`, `ui-provider`
+and panel worlds remain unchanged, so existing compiled plugins keep working.
+Set `min_host_version` to a release that supports these interfaces and `enabled`:
+older hosts refuse unknown button fields or interfaces.
+
 A button's event carries in `row` the selection of the table or item list the user picked in last;
 tables with `select: "none"` leave it alone, and with nothing picked there is no `row`. A
 multi-select table sends its picked row ids joined with commas.
@@ -1775,7 +1827,7 @@ and invalid manifest fields return structured errors (see Errors below). Phase 2
 and exporters (below) and the author tools (`plugin check` and `plugin test`, below); browser
 execution follows.
 
-A `file` or `doc` command names a file in a granted folder by the grant's name, the `name` the manifest gives that folder in `runtime.permissions.files`: `grant:<name>/<path>` (for example `{"path": "grant:exports/part.step"}`), so a plugin never needs the folder's absolute path. After the name come plain names only (no `..`, `.`, root or drive). A name the command may not use is refused before it runs; any command but an input reader such as `file.insert_step` needs a folder granted for reading and writing. Replies name the file by its full path.
+A `file` or `doc` command names a file in a granted folder by the grant's name, the `name` the manifest gives that folder in `runtime.permissions.files`: `grant:<name>/<path>` (for example `{"path": "grant:exports/part.step"}`), so a plugin never needs the folder's absolute path. After the name come plain names only (no `..`, `.`, root or drive). A name the command may not use is refused before it runs; any command but an input reader such as `file.insert_step` needs a folder granted for reading and writing. An input reader never writes in a folder granted for reading only: `file.insert_step` with `split_to_files` writes its `.sc` files only to a folder granted for writing, and is refused, naming the folder that needs write access, when its `split_folder` (by default the STEP file's folder) is read-only. Replies name the file by its full path.
 
 With `doc` granted, `doc.info` tells a plugin which design it runs on: `path` (null until first
 saved), `read_only`, `unsaved`, `disk` (`{len, modified_ns}`, `modified_ns` a decimal string) and
@@ -2228,3 +2280,25 @@ The desktop app fills this cache in the background by itself; existing call beha
 does not change. Scripts and control clients can use `plugin.precompile` with
 `{"plugin":"id"}`, returning `plugin`, `version`, `cached` (`already` or
 `written`) and elapsed `seconds`.
+
+Entry dialogs with supported fields offer **Restore defaults**: it resets schema values and user edits without running the entry. If the entry declares a dialog hook, it refreshes the hook once to apply suggestions. Live preview updates after the hook completes, or directly if there is no hook.
+
+### Reading usage during a command
+
+A command guest can call `control.usage()` to stop a search before exhausting its
+budget and return its best result. The `run-usage` record contains `fuel-used`,
+`fuel-limit`, `host-calls-used`, `host-calls-limit`, `elapsed-ms` and `deadline-ms`
+(all `u64`). These read the same runtime counters as the completed `plugin.run`
+usage report. Limits are effective budgets, including approved settings and job
+limits; elapsed time counts guest execution only, excluding native host work.
+Reading usage does not consume a host call, like `control.cancelled()`.
+`progress` does consume a host call. Fuel still measures the guest instructions
+needed to make these calls. Leave a margin to finish and return your result;
+usage is an observation, not a reservation or an extension of any limit.
+
+This is an additive function in `craft:plugin/control@0.2.0`; existing components
+that import only `progress` and `cancelled` keep working unchanged. Regenerate
+Rust guest bindings with `wit_bindgen::generate!` against the current WIT (or
+TypeScript bindings with `jco types`) to call it. Host bindings are generated by
+Wasmtime from that same WIT during the build; sample guests need rebuilding only
+when they choose to use the new function.

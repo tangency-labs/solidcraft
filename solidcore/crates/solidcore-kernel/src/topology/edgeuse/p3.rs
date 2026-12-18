@@ -2869,31 +2869,7 @@ pub(crate) fn sampled_trim_gap(
     let mut most = 0.0_f64;
     for t in trim_gap_parameters(k, curve, trim, &ivl)? {
         k.check_cancelled(OP)?;
-        let seen = (|| -> Result<f64> {
-            let w = trim.evaluate_point(k, trim_ivl.clamp_value(t))?;
-            let p = surface.evaluate_point(k, Point2::new(w.x, w.y))?;
-            let mut s = t;
-            let mut least = f64::INFINITY;
-            for _ in 0..TRIM_GAP_STEPS {
-                let d = curve.evaluate(k, s, 2, false, false)?;
-                let (Some(&c), Some(&c1), Some(&c2)) = (d.first(), d.get(1), d.get(2)) else {
-                    break;
-                };
-                let r = c - p;
-                least = least.min(r.length());
-                let slope = c1.dot(c1) + r.dot(c2);
-                if !(slope.is_finite() && slope > 0.0) {
-                    break;
-                }
-                let next = ivl.clamp_value(s - r.dot(c1) / slope);
-                if !next.is_finite() || next == s {
-                    break;
-                }
-                s = next;
-            }
-            Ok(least)
-        })();
-        match seen {
+        match sampled_gap_at(k, &surface, curve, trim, &ivl, t) {
             Ok(d) if d.is_finite() => most = most.max(d),
             Err(err) if err.is_unported_or_cancelled() => return Err(err),
             // (a distance not finite, or an evaluation that failed: not sampled)
@@ -2906,18 +2882,154 @@ pub(crate) fn sampled_trim_gap(
     // point of it. An image that stops short of an end, as one whose surface does not reach
     // it, is seen there)
     for t in [ivl.min(), ivl.max()] {
-        let end = (|| -> Result<f64> {
-            let w = trim.evaluate_point(k, t)?;
-            let p = surface.evaluate_point(k, Point2::new(w.x, w.y))?;
-            Ok((curve.evaluate_point(k, t)? - p).length())
-        })();
-        match end {
+        match same_parameter_gap_at(k, &surface, curve, trim, t) {
             Ok(d) if d.is_finite() => most = most.max(d),
             Err(err) if err.is_unported_or_cancelled() => return Err(err),
             Ok(_) | Err(_) => return Ok(None),
         }
     }
     Ok(Some(most))
+}
+
+/// Not upstream: the distance [`sampled_trim_gap`] sees at the parameter `t` of `ivl`: from the
+/// trim's point on `surface` to the curve's points that Newton steps from `t` reach.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn sampled_gap_at(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    trim: &Curve,
+    ivl: &Extent1d,
+    t: f64,
+) -> Result<f64> {
+    let w = trim.evaluate_point(k, trim.natural_interval().clamp_value(t))?;
+    let p = surface.evaluate_point(k, Point2::new(w.x, w.y))?;
+    let mut s = t;
+    let mut least = f64::INFINITY;
+    for _ in 0..TRIM_GAP_STEPS {
+        let d = curve.evaluate(k, s, 2, false, false)?;
+        let (Some(&c), Some(&c1), Some(&c2)) = (d.first(), d.get(1), d.get(2)) else {
+            break;
+        };
+        let r = c - p;
+        least = least.min(r.length());
+        let slope = c1.dot(c1) + r.dot(c2);
+        if !(slope.is_finite() && slope > 0.0) {
+            break;
+        }
+        let next = ivl.clamp_value(s - r.dot(c1) / slope);
+        if !next.is_finite() || next == s {
+            break;
+        }
+        s = next;
+    }
+    Ok(least)
+}
+
+/// Not upstream: the largest distance seen between the image of `trim` on `surface` and `curve`
+/// at equal parameters ([`same_parameter_gap_at`]), at the parameters [`sampled_trim_gap`]
+/// samples (the ends of equal pieces of `ivl` and of each knot span of the trim and of a
+/// B-spline curve within it). MEASURED, not a bound. For "Certify geometry" off:
+/// [`trim_same_parameter_deviation_bound`]. `None` where the trim's interval does not hold
+/// `ivl`, or where an evaluation fails or a distance is not finite.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses.
+fn sampled_same_parameter_gap(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    trim: &Curve,
+    ivl: &Extent1d,
+) -> Result<Option<f64>> {
+    let trim_ivl = trim.natural_interval();
+    if !(trim_ivl.min() <= ivl.min() && ivl.max() <= trim_ivl.max()) {
+        return Ok(None);
+    }
+    let mut most = 0.0_f64;
+    for t in trim_gap_parameters(k, curve, trim, ivl)? {
+        k.check_cancelled(OP)?;
+        match same_parameter_gap_at(k, surface, curve, trim, t) {
+            Ok(d) if d.is_finite() => most = most.max(d),
+            Err(err) if err.is_unported_or_cancelled() => return Err(err),
+            Ok(_) | Err(_) => return Ok(None),
+        }
+    }
+    Ok(Some(most))
+}
+
+/// Not upstream: the distance between the trim's point on `surface` and the curve's point at the
+/// same parameter `t`.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn same_parameter_gap_at(
+    k: &Kernel,
+    surface: &Surface,
+    curve: &Curve,
+    trim: &Curve,
+    t: f64,
+) -> Result<f64> {
+    let w = trim.evaluate_point(k, t)?;
+    let p = surface.evaluate_point(k, Point2::new(w.x, w.y))?;
+    Ok((curve.evaluate_point(k, t)? - p).length())
+}
+
+/// Not upstream: whether `trim`, a UV trim of `eu`, is seen farther than `tol` from its edge: at
+/// the edge's two ends ([`same_parameter_gap_at`]) or at the ends of [`TRIM_GAP_SAMPLES`] equal
+/// pieces of its interval ([`sampled_gap_at`]), stopping at the first. A sample, no proof: it
+/// only says which of two proofs to try first (`keep_trim_covered` in `topology::face::p2`), so
+/// the per-span samples of [`sampled_trim_gap`] are left out: on a dense net they are most of
+/// its cost, paid on every covered trim. False where the trim is not sampled. The kernel's
+/// cancel token is polled before each sample, as [`sampled_trim_gap`] polls it.
+///
+/// # Errors
+///
+/// The kernel's unported and cancelled statuses (any other error only leaves a point unseen).
+pub(crate) fn trim_seen_past(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+    tol: f64,
+) -> Result<bool> {
+    // (what a step gives, an error other than unported or cancelled being nothing seen)
+    fn seen<T>(r: Result<T>) -> Result<Option<T>> {
+        match r {
+            Ok(v) => Ok(Some(v)),
+            Err(err) if err.is_unported_or_cancelled() => Err(err),
+            Err(_) => Ok(None),
+        }
+    }
+    let Some(Some((e, surface))) = seen(trim_pair_surface(b, eu))? else {
+        return Ok(false);
+    };
+    let Some(rec) = seen(b.edge(e))? else {
+        return Ok(false);
+    };
+    let Some(curve) = rec.curve.as_ref() else {
+        return Ok(false);
+    };
+    let ivl = &rec.interval;
+    let past = |d: Option<f64>| d.is_some_and(|d| d.is_finite() && d > tol);
+    for t in [ivl.min(), ivl.max()] {
+        if past(seen(same_parameter_gap_at(k, &surface, curve, trim, t))?) {
+            return Ok(true);
+        }
+    }
+    for i in 0..=TRIM_GAP_SAMPLES {
+        let t = ivl.evaluate(f64::from(i) / f64::from(TRIM_GAP_SAMPLES));
+        k.check_cancelled(OP)?;
+        if past(seen(sampled_gap_at(k, &surface, curve, trim, ivl, t))?) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The parameters of `ivl` [`sampled_trim_gap`] samples at, in order: the ends of
@@ -4226,6 +4338,17 @@ pub fn raised_trim_bound(
                 }
             }
         }
+        // "Certify geometry" off (`Kernel::uncertified`): a trim whose sampled distance from
+        // the edge is within half of `tol` is covered by it, not proved (twice what is seen is
+        // the distance taken, as `keep_trim_covered` takes it, #25181). One seen past that, or
+        // not sampled, is proved as with the setting on, so every raise is the proved one.
+        if k.uncertified() {
+            if let Some(seen) = sampled_trim_gap(k, b, eu, trim)? {
+                if 2.0 * seen <= tol {
+                    return Ok(Some(2.0 * seen));
+                }
+            }
+        }
         // (its only caller, `cover_raised_trims`, raises past `tol` alone: any bound at most
         // `tol` is alike to it, so the bisection may leap, [`trim_deviation_bound_with`])
         return trim_deviation_bound_with(k, b, eu, trim, tol, over, None, true, true);
@@ -4709,6 +4832,40 @@ pub fn trim_deviation_bound(
     trim_deviation_bound_with(k, b, eu, trim, fit, [enough, over], budget, true, false)
 }
 
+/// Not upstream: whether [`trim_deviation_bound`] with `[tol; 2]` and no budget is at most
+/// `tol`, the one thing a caller asks of it, without bisecting a trim shown past `tol`
+/// ([`crate::query::curve_surface_gap::trim_image_gap_within`]).
+///
+/// # Errors
+///
+/// Those of [`trim_deviation_bound`].
+pub(crate) fn trim_deviation_within(
+    k: &Kernel,
+    b: &Brep,
+    eu: EdgeuseId,
+    trim: &Curve,
+    fit: f64,
+    tol: f64,
+) -> Result<bool> {
+    let Some((e, surface)) = trim_pair_surface(b, eu)? else {
+        return Ok(false);
+    };
+    let edge_rec = b.edge(e)?;
+    let Some(curve) = edge_rec.curve.as_ref() else {
+        return Ok(false);
+    };
+    k.work_counters.add_trim_deviation_bound();
+    crate::query::curve_surface_gap::trim_image_gap_within(
+        k,
+        &surface,
+        curve,
+        trim,
+        [edge_rec.interval.min(), edge_rec.interval.max()],
+        TRIM_BOUND_FLOOR * fit,
+        tol,
+    )
+}
+
 fn trim_deviation_bound_exact(
     k: &Kernel,
     b: &Brep,
@@ -4799,6 +4956,17 @@ pub(crate) fn trim_same_parameter_deviation_bound(
         return Ok(None);
     };
     let ivl = edge_rec.interval;
+    // "Certify geometry" off (`Kernel::uncertified`): twice the largest gap sampled at equal
+    // parameters is the bound taken, where it is within `enough`, as the setting takes a trim's
+    // sampled distance (`keep_trim_covered`, #25181). A trim seen past half of `enough`, or not
+    // sampled, is proved as with the setting on, so every bound past it is the proved one.
+    if k.uncertified() {
+        if let Some(seen) = sampled_same_parameter_gap(k, &surface, curve, trim, &ivl)? {
+            if 2.0 * seen <= enough {
+                return Ok(Some(2.0 * seen));
+            }
+        }
+    }
     let floor = TRIM_BOUND_FLOOR * fit;
     k.work_counters.add_trim_deviation_bound();
     crate::query::curve_surface_gap::trim_same_parameter_gap_bound_within(
@@ -7223,6 +7391,54 @@ mod tests {
         b.edgeuse_mut(x).unwrap().uv_trim_curve =
             Some(Curve::from(BSplineCurve::from_nurb(nl, 2, false)));
         Some((k, b, e, x))
+    }
+
+    /// WR-450 (#18923) with "Certify geometry" off: the carried-trim gate samples the gap at
+    /// equal parameters instead of proving it, and still refuses a trim that slips. On a box
+    /// edge a held trim is replaced by a quadratic B-spline on the same UV segment whose middle
+    /// control point is moved `s` of the way along it: the same image (its distance from the edge
+    /// as curves is 0), but at the middle of the edge's interval its point is `s / 2` of the
+    /// edge's length from the edge's point. Both settings give a bound past the tolerance for it
+    /// (the sample sees the slip, so Fast proves it as Certify does), and both pass the trim the
+    /// box came with (Fast from its samples, at twice the gap seen).
+    #[test]
+    fn a_slipped_trim_is_refused_at_equal_parameters_with_certify_off() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::{CPoint, NOW, NOZ};
+        for certify in [true, false] {
+            let (mut k, b, e, x) = box_with_moved_trim(0.0);
+            k.certify_geometry = certify;
+            let tol = b.edge(e).unwrap().tolerance;
+            let iv = b.edge(e).unwrap().interval;
+            let kept = b.edgeuse(x).unwrap().uv_trim_curve.clone().unwrap();
+            let bound = |trim: &Curve| {
+                trim_same_parameter_deviation_bound(&k, &b, x, trim, tol, [tol, tol], Some(64))
+                    .unwrap()
+                    .unwrap()
+            };
+            let held = bound(&kept);
+            assert!(
+                held <= tol,
+                "certify {certify}: the box's own trim {held:e} within {tol:e}"
+            );
+            let [a, z] = [iv.min(), iv.max()].map(|t| kept.evaluate_point(&k, t).unwrap());
+            let s = 0.2;
+            let m = |c: f64, d: f64| 0.5 * (c + d) + s * (d - c);
+            let pw = vec![
+                CPoint::new(a.x, a.y, NOZ, NOW),
+                CPoint::new(m(a.x, z.x), m(a.y, z.y), NOZ, NOW),
+                CPoint::new(z.x, z.y, NOZ, NOW),
+            ];
+            let knots = vec![iv.min(), iv.min(), iv.min(), iv.max(), iv.max(), iv.max()];
+            let nl = NlCurve::new(pw, 2, knots).unwrap();
+            let slipped = Curve::from(BSplineCurve::from_nurb(nl, 2, false));
+            let gap = bound(&slipped);
+            assert!(
+                gap > tol,
+                "certify {certify}: a slipped trim {gap:e} past {tol:e}"
+            );
+        }
     }
 
     /// #20373 review: a joined edge's trim cover ([`cover_joined_edge_trims`]) keeps a raise

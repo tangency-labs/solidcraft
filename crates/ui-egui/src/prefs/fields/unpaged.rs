@@ -10,6 +10,11 @@ macro_rules! unpaged_preferences {
         $next! { $($rest),* ; $($fields)*
             /// "Always allow" answers: per agent, the tools it may use without asking.
             agent_always_allow: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+            /// Read with 24 no longer the default agent chat limit. Missing (false) only in preferences
+            /// saved before this was recorded, where 24 may be the old default: [`migrate`] reads it as
+            /// no limit once and sets this, so 24 chosen from then on stays.
+            #[serde(default)]
+            agent_chat_turn_limit_migrated: bool = true;
             /// Discovered non-model harness configuration options cached per agent id so Preferences displays them even offline.
             agent_config_cache: std::collections::BTreeMap<String, Vec<crate::agent_chat::acp::ConfigOption>> = Default::default();
             /// The agent a new conversation starts with (an agent's id; empty: the first one available).
@@ -120,6 +125,10 @@ macro_rules! unpaged_preferences {
             /// the next, across restarts too. Set by the report's own check box; no Preferences page shows
             /// or resets it. Off until the person first ticks it.
             report_include_design: bool = false;
+            /// Drawn of the last row Add Drawing Revision added: its window opens with it for the next row,
+            /// in any design and across restarts, so a name is typed once. Set by the window; no
+            /// Preferences page shows or resets it. Empty until a row is added with one.
+            revision_drawn_last: String = String::new();
             /// Save as mesh: the last format (`stl` or `3mf`). Older versions also kept a "send to slicer"
             /// choice here (`save_mesh_send`, `save_mesh_slicer`); a settings file that still has them loads,
             /// and they are ignored.

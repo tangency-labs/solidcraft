@@ -5,6 +5,13 @@
 file	fn	pattern	n	status	code	reason
 crates/solidcore-cadir/src/lib.rs	Model::region_tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)
 crates/solidcore-cadir/src/lib.rs	tolerance	f64::clamp	1	proven	clamp(MIN_TOLERANCE, MAX_FIT_TOLERANCE)	constant bounds MIN_TOLERANCE (1e-7) <= MAX_FIT_TOLERANCE (1.0)
+crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	1	proven	chunks_exact(unknowns)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
+crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	2	proven	chunks_exact_mut(free)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
+crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	3	proven	chunks_exact(unknowns)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
+crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	4	proven	chunks_exact_mut(free)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
+crates/solidcore-kernel/src/blend/blend_setback.rs	energy_over	chunks	5	proven	chunks_exact(free)	energy_over returns before any chunking when unknowns is 0, and before the Z columns are chunked when free is 0, so both chunk sizes are nonzero.
+crates/solidcore-kernel/src/blend/blend_setback.rs	least_squares	chunks	1	proven	chunks_exact(cols)	Only inside the loop over k in 0..cols, so cols is at least 1.
+crates/solidcore-kernel/src/blend/blend_setback.rs	least_squares	chunks	2	proven	chunks_exact_mut(cols)	Only inside the loop over k in 0..cols, so cols is at least 1.
 crates/solidcore-kernel/src/eval/forms_view_queries/native_face.rs	eval_tile	chunks	1	proven	chunks_exact(tile.degree[0] + 1)	Private Tile roots come from surface_tiles with degree at most MAX_DEGREE (32); subdivision keeps the parent degree, so the row size is 1..=33.
 crates/solidcore-kernel/src/eval/forms_view_queries/native_face.rs	split_tile	chunks	1	proven	chunks_exact(p + 1)	Private Tile roots have degree at most MAX_DEGREE (32) and split_tile preserves it, so p + 1 is nonzero and at most 33.
 crates/solidcore-kernel/src/eval/forms_view_queries/native_face/enclosure.rs	ChartSpan::u_rows	with_capacity	1	proven	Vec::with_capacity(q + 1)	ChartSpan::new checks both native degrees in 1..=32; at most 33 interval controls are reserved.
@@ -418,6 +425,10 @@ crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::check_stations	window
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::feet_series	f64::clamp	1	proven	clamp(1.0, MAX_PIECES)	constant bounds 1.0 <= MAX_PIECES (1024.0)
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::of_edge	with_capacity	1	proven	Vec::with_capacity(2)	constant capacity
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::of_edge	with_capacity	2	proven	Vec::with_capacity(2)	constant capacity
+crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::prove_chain	Vec::insert	1	proven	insert(0, (half, [p.x, p.y], held))	index 0 is never past the end
+crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::prove_chain	Vec::insert	2	proven	insert(q + 1, (rm, [p.x, p.y], held))	nodes.get(q + 1) matched just above, so q + 1 < nodes.len()
+crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::prove_chain	Vec::insert	3	proven	insert(q + 1, halved + 1)	depth.get(q) matched just above, so q + 1 <= depth.len()
+crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::prove_chain	with_capacity	1	proven	Vec::with_capacity(steps.len())	steps is an allocated Vec of the same length; the capacity is a few times its size
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::segment	int-div	1	proven	div_ceil(spans)	spans = breaks.len().saturating_sub(1).max(1) >= 1 just above
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::segment	windows	1	proven	windows(2)	constant non-zero size
 crates/solidcore-kernel/src/blend/foot_blend.rs	FootBlend::segment	windows	2	proven	windows(2)	constant non-zero size
@@ -977,6 +988,7 @@ crates/solidcore-kernel/src/query/poly.rs	PolyBrep::link_radials	int-rem	2	prove
 crates/solidcore-kernel/src/query/tess.rs	TessSrfCache::implant_uv_segment	Vec::insert	1	proven	insert(0, TessHandle::PolyEdge(segment))	index 0 is never past the end
 crates/solidcore-kernel/src/surface/bspline_coincide.rs	AxisExtraction::apply	Vec::insert	1	proven	insert(k, k_pole)	work.get(k)? established k < len without an intervening mutation. Initial capacity reserves input.len() + insertions.len() using checked_add and try_reserve_exact, and exactly one pole is added per insertion.
 crates/solidcore-kernel/src/surface/bspline_coincide.rs	AxisExtraction::new	Vec::insert	1	proven	insert(at, t)	at = k.checked_add(1)?; the preceding guard rejects at > knots.len(), and knots.try_reserve(1) succeeds before insertion.
+crates/solidcore-kernel/src/surface/bspline_coincide/exact_verify.rs	sort_and_dedup_exact	Vec::insert	1	proven	insert(lo, v)	lo starts at 0 and the binary search keeps lo <= hi <= out.len() (hi starts at out.len(), lo only grows to mid + 1 <= hi), so lo is never past the end.
 crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	int-rem	1	proven	(ii + 1) % cnt	cnt >= 2: the function returns above when it is less
 crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	int-rem	2	proven	(ii + 1) % cnt	cnt >= 2: the function returns above when it is less
 crates/solidcore-kernel/src/surface/cone/p2.rs	ellipse_trim_intervals	int-rem	3	proven	(ii + cnt - 1) % cnt	cnt >= 2: the function returns above when it is less

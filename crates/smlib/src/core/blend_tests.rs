@@ -431,17 +431,6 @@ fn each_room_reason_reaches_the_refusal_as_ops_gives_it() {
             K::Distance,
             [0.0, 5.0],
         ),
-        // the rail on the top, a circle of radius 7 - r, reaches the boss at r = 4.3
-        (
-            "boss",
-            union(Shape::Cylinder([0.0; 3], 7.0, 48.2), Shape::Cylinder([0.0, 0.0, 48.2], 2.7, 2.0)),
-            Blend::Round,
-            vec![rim(7.0, 48.2)],
-            6.9,
-            R::RunsIntoMaterial,
-            K::Radius,
-            [4.28, 4.3],
-        ),
         // the bands meet at 7.5, a full round of the 15 wide end
         (
             "narrow_end",
@@ -472,6 +461,23 @@ fn each_room_reason_reaches_the_refusal_as_ops_gives_it() {
         assert_eq!((why, kind), (reason, fit), "{name}");
         assert!(size > lo && size < hi, "{name}: {size} outside ({lo}, {hi})");
     }
+    // The bossed can's rim, which ran into the boss (`RunsIntoMaterial`, fit 4.3), builds since
+    // tangency-labs/solidcore#3466: the round keeps its radius and the boss's wall, carried on
+    // down, cuts it off. The cylinder (r 7, 48.2 tall) and boss (r 2.7, 2 tall) less, outside
+    // the boss's column, the R6.9 round's depth 6.9 - sqrt(6.9^2 - (rho - 0.1)^2) at the
+    // distance rho from the axis (midpoint, 400000 points over rho in [2.7, 7]).
+    let bossed = union(Shape::Cylinder([0.0; 3], 7.0, 48.2), Shape::Cylinder([0.0, 0.0, 48.2], 2.7, 2.0));
+    let built = timed("boss", move || blend(&bossed, Blend::Round, &[rim(7.0, 48.2)], &[6.9], TOL, &[], &[], Corners::Filled).unwrap());
+    let n = 400_000_u32;
+    let mut taken = 0.0;
+    for i in 0..n {
+        let rho = 2.7 + 4.3 * (f64::from(i) + 0.5) / f64::from(n);
+        taken += rho * (6.9 - (6.9 * 6.9 - (rho - 0.1) * (rho - 0.1)).sqrt());
+    }
+    taken *= 2.0 * PI * 4.3 / f64::from(n);
+    let expected = PI * 49.0 * 48.2 + PI * 2.7 * 2.7 * 2.0 - taken;
+    let v = volume(&built, 1e-10).unwrap();
+    assert!((v - expected).abs() <= 1e-6 * expected, "boss: {v}, expected {expected}");
 }
 
 /// The 4 mm rib's two top edges chamfered 3 mm along the top at 45 degrees (`chamfer_sides`):
@@ -906,6 +912,18 @@ fn a_blend_on_a_cap_that_seals_a_hole_keeps_the_void() {
             assert_eq!(kinds(&rec), surfaces, "{kind:?} at z {z}");
         }
     }
+}
+
+/// The second corner lies halfway along the vertical edge, 10 mm from either vertex.
+/// It misses both with a small pick radius and ties them with a larger one.
+#[test]
+fn setback_corner_pick_reports_the_failed_point() {
+    let b = Shape::Box([0.0; 3], [60.0, 40.0, 20.0]).core();
+    let edges = [[30.0, 40.0, 20.0], [60.0, 20.0, 20.0], [60.0, 40.0, 10.0]];
+    let corners = [[60.0, 40.0, 20.0], [60.0, 40.0, 10.0]];
+    let pick = |tol| blend_holes(&b, Blend::Round, &edges, &[5.0; 3], tol, &corners, &[8.0; 2], Corners::Open).err();
+    assert_eq!(pick(0.1), Some(Error::NoMatch { point: 1 }));
+    assert_eq!(pick(11.0), Some(Error::Ambiguous { point: 1 }));
 }
 
 /// The corner of r5 rounds at (60, 40, 20) on a 60 x 40 x 20 box, set back 8 and left open: the
@@ -1359,4 +1377,6 @@ fn a_fillet_keeps_its_geometric_limit_when_the_corner_does_not_build() {
     assert!(text.contains("geometry limits the radius to 0.5"), "{text}");
     assert!(text.contains("a smaller size may still fail at corners"), "{text}");
     assert!(!text.contains("it builds at"), "{text}");
+    // A curvature bound alone proves no successful trial radius.
+    assert!(!text.contains("largest radius that fits"), "{text}");
 }
