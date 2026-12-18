@@ -14621,28 +14621,31 @@ fn tools_clearly_apart(bodies: &[Body]) -> bool {
     #[cfg(test)]
     cost_tests::count(|c| c.apart_unions += 1);
     match kernel::union_all(&group) {
-        // One union of all of them: it comes out with a piece for each of them when no two of
-        // them meet or touch.
-        Ok(one) => one.material_region_count() == group.len() && one.region_contacts().is_ok_and(|c| c.is_empty()),
+        // One union of all of them: it comes out with every piece of each of them when no two of
+        // them meet or touch. A tool may be several pieces, so the pieces are counted, not the
+        // tools: one piece of a tool crossing another tool would leave as many pieces as tools.
+        Ok(one) => one.material_region_count() == pieces(&group) && one.region_contacts().is_ok_and(|c| c.is_empty()),
         // The union of all of them failed: each pair is tried on its own, as before.
         Err(_) => close.iter().all(|&(i, j)| matches!((bodies.get(i), bodies.get(j)), (Some(a), Some(b)) if apart_by_union(a, b))),
     }
 }
 
-/// Whether the exact union of `a` and `b` comes out in two pieces that share no face, edge or
-/// vertex. Crossing and nested bodies come out in one piece, touching ones in one or in two that
+/// The material pieces of `bodies` together, the count their union has when no two of them meet.
+fn pieces(bodies: &[&Body]) -> usize {
+    bodies.iter().map(|b| b.material_region_count()).fold(0, usize::saturating_add)
+}
+
+/// Whether the exact union of `a` and `b` comes out in as many pieces as they have, sharing no
+/// face, edge or vertex. Crossing and nested bodies come out in one piece, touching ones in one or in two that
 /// share an edge or a face. The fallback of [`tools_clearly_apart`], for a union of all the
 /// bodies that failed, and the pair test of [`split_apart`].
-/// Each of `a` and `b` must be one piece for that to hold: a tool of two pieces, one of them
-/// crossing `b`, also comes out in two pieces. Such a pair is never apart.
+/// The pieces are counted, not the bodies: a body of two pieces, one of them crossing the other
+/// body, also comes out in two pieces, and is not apart from it.
 fn apart_by_union(a: &Body, b: &Body) -> bool {
-    if a.material_region_count() != 1 || b.material_region_count() != 1 {
-        return false;
-    }
     #[cfg(test)]
     cost_tests::count(|c| c.apart_unions += 1);
     match kernel::boolean(a, b, BoolOp::Union) {
-        Ok(Some(u)) => u.material_region_count() == 2 && u.region_contacts().is_ok_and(|c| c.is_empty()),
+        Ok(Some(u)) => u.material_region_count() == pieces(&[a, b]) && u.region_contacts().is_ok_and(|c| c.is_empty()),
         _ => false,
     }
 }

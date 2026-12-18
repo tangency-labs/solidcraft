@@ -5751,7 +5751,9 @@ fn tools_in_any_kind_of_contact_leave_what_cuts_one_by_one_leave() {
 }
 
 /// A tool of two pieces whose second piece crosses another tool is not apart from it, though
-/// their union also comes out in two pieces: the pair test asks each tool to be one piece.
+/// their union also comes out in two pieces: the apart tests count the tools' pieces, both the
+/// pair test and the union of a whole group. Apart from every other tool, a tool of two pieces
+/// is still apart and joined with them.
 #[test]
 fn a_tool_of_two_pieces_crossing_another_is_not_apart_from_it() {
     let piece = |x: f64| kernel::box_solid(Vec3::new(x, 0.0, 0.0), Vec3::new(x + 4.0, 4.0, 4.0)).unwrap();
@@ -5759,13 +5761,18 @@ fn a_tool_of_two_pieces_crossing_another_is_not_apart_from_it() {
     assert_eq!(two.material_region_count(), 2);
     let crossing = piece(22.0);
     assert!(!super::apart_by_union(&two, &crossing), "the second piece crosses the other tool");
-    assert!(super::apart_by_union(&piece(0.0), &crossing), "one piece far from it is apart");
-    // With six tools far off, the two are told from those apart and kept to be cut one by one.
-    let mut bodies = vec![two, crossing];
+    assert!(super::apart_by_union(&two, &piece(10.0)), "a tool between its two pieces meets neither");
+    // With six tools far off: the union of the whole group does not take them as apart, and the
+    // pairs keep the two to be cut one by one.
+    let mut bodies = vec![two.clone(), crossing];
     bodies.extend((0..6).map(|i| piece(100.0 + 10.0 * f64::from(i))));
+    assert!(!super::tools_clearly_apart(&bodies), "the group's union has a piece fewer than its tools have");
     let (apart, meeting) = super::split_apart(&bodies).unwrap();
     assert_eq!(meeting, [0, 1]);
     assert_eq!(apart, [2, 3, 4, 5, 6, 7]);
+    // In place of the crossing tool, one between the two pieces: all of them are apart.
+    *bodies.get_mut(1).unwrap() = piece(10.0);
+    assert!(super::tools_clearly_apart(&bodies));
 }
 
 /// A tool that touches the plate only along a line is cut with the twelve diagonal tools as cuts
