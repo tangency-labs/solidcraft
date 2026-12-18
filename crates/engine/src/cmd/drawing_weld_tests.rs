@@ -360,9 +360,14 @@ fn welds_on_a_view_of_another_design_are_not_drawn_or_exported() {
     let added = run(&mut s, WELD_ADD, json!({"view": view, "controls": edge(top), "at": [10, 25], "weld": fillet(5.0)}));
     let raw_id = ids::decode(added["weld"].as_str().unwrap()).unwrap();
     let sheet = s.drawing("test").unwrap().sheets[0].id;
-    let drawing = s.drawing("test").unwrap().clone();
-    crate::drawing_scene::settle(&mut s, &drawing);
-    assert!(crate::drawing_scene::extract(&mut s, sheet).unwrap().scene.groups.iter().any(|g| g.object == raw_id));
+    let settled = |s: &mut Session| {
+        let mut answer = crate::drawing_scene::extract(s, sheet).unwrap();
+        while crate::drawing_scene::step(s) || answer.waiting_for_fonts {
+            answer = crate::drawing_scene::extract(s, sheet).unwrap();
+        }
+        crate::drawing_scene::extract(s, sheet).unwrap()
+    };
+    assert!(settled(&mut s).scene.groups.iter().any(|g| g.object == raw_id));
 
     // The view now names another design's file: neither the sheet built from it nor the cached
     // scene may draw the weld from the host's geometry.
@@ -380,7 +385,7 @@ fn welds_on_a_view_of_another_design_are_not_drawn_or_exported() {
     s.doc_mut().put_drawing(Arc::new(drawing));
     let drawing = s.drawing("test").unwrap().clone();
     let once = crate::drawing_scene::build(&s, &drawing, sheet).unwrap();
-    let shown = crate::drawing_scene::extract(&mut s, sheet).unwrap();
+    let shown = settled(&mut s);
     for scene in [&once.scene, shown.scene.as_ref()] {
         assert!(!scene.groups.iter().any(|g| g.object == raw_id), "a foreign view's weld must not be drawn");
     }
