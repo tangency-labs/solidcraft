@@ -2297,6 +2297,7 @@ fn mate_exact_pieces(
             }
         }
     }
+    drop_repeated_pieces(k, ssi, tol)?;
     join_through_tangent_points(k, ssi, surfaces, tol, tangency_tol_radians)
 }
 
@@ -2991,6 +2992,86 @@ fn remove_exact_joint_knot_together(joined: &mut [(BSplineCurve, f64); 3]) -> Re
         }
     }
     Ok(bound_3d)
+}
+
+/// Not upstream (#34749): `ssi` without the pieces that repeat another piece. Marching started
+/// again on a curve it has traced already returns that curve again; at a tangent point of the
+/// two surfaces, where several branches of their intersection meet and start points lie, the
+/// 2.5 mm shell of #20595's test body returns one span of a mitre three times. Each repeat is
+/// one more end at each end of the span, so [`join_through_tangent_points`] finds two or three
+/// ends continuing the branch that runs on into it and joins none; the mate keeps that branch
+/// alone, with its end at the tangent point dropped onto it, 0.65 mm from the offset vertex.
+/// Marching methods that trace an intersection in pieces connect the pieces by matching their
+/// ends (Krishnan's dissertation, 4.3.1); a repeated piece has to go first, or an end has more
+/// than one match.
+///
+/// Two pieces are one curve when their ends meet (either way round) and each lies on the other
+/// ([`curve_lies_on`]), within the intersection's tolerance `tol` plus both pieces' deviations:
+/// each lies within its deviation of the surfaces' intersection, so two traces of one curve lie
+/// within the sum of theirs of each other. Of the two, the one with the smaller deviation stays
+/// (the earlier one on a tie). Only pieces whose ends meet are compared along their length, so
+/// the cost is a few end distances per pair of pieces.
+///
+/// # Errors
+///
+/// Those of the evaluations and of the drops.
+fn drop_repeated_pieces(k: &Kernel, ssi: &mut SurfaceIntersection, tol: f64) -> Result<()> {
+    let mut later = 1;
+    while later < ssi.curves_3d.len() {
+        let mut repeated = None;
+        for earlier in 0..later {
+            if repeats(k, ssi, later, earlier, tol)? {
+                repeated = Some(earlier);
+                break;
+            }
+        }
+        let Some(earlier) = repeated else {
+            later += 1;
+            continue;
+        };
+        let deviation = |i: usize| ssi.deviations.get(i).copied().unwrap_or(f64::INFINITY);
+        // the pieces after the dropped one move down by one. With the later piece dropped,
+        // `later` names the next piece not yet compared; with the earlier one dropped, the
+        // kept piece is now at `later - 1`, and is compared again with every piece before it
+        // (those between the two included). Each drop shortens the list, so this ends.
+        let drop = if deviation(later) < deviation(earlier) {
+            later = later.saturating_sub(1);
+            earlier
+        } else {
+            later
+        };
+        drop_index(&mut ssi.surface1_uv_curves, drop);
+        drop_index(&mut ssi.surface2_uv_curves, drop);
+        drop_index(&mut ssi.curves_3d, drop);
+        drop_index(&mut ssi.curve_types, drop);
+        drop_index(&mut ssi.deviations, drop);
+    }
+    Ok(())
+}
+
+/// Whether pieces `a` and `b` of `ssi` are one curve ([`drop_repeated_pieces`]): their ends meet
+/// either way round, and each lies on the other, within `tol` plus their deviations. `false` for
+/// a piece [`piece_ends`] leaves alone.
+fn repeats(k: &Kernel, ssi: &SurfaceIntersection, a: usize, b: usize, tol: f64) -> Result<bool> {
+    let (Some([a0, a1]), Some([b0, b1])) = (piece_ends(k, ssi, a)?, piece_ends(k, ssi, b)?) else {
+        return Ok(false);
+    };
+    let deviation = |i: usize| ssi.deviations.get(i).copied().unwrap_or(f64::INFINITY);
+    let within = tol + deviation(a) + deviation(b);
+    if !within.is_finite() {
+        return Ok(false);
+    }
+    let meet = |p: Point3, q: Point3| p.distance(q) <= within;
+    let ends_meet = (meet(a0.point, b0.point) && meet(a1.point, b1.point))
+        || (meet(a0.point, b1.point) && meet(a1.point, b0.point));
+    let (Some(ca), Some(cb)) = (ssi.curves_3d.get(a), ssi.curves_3d.get(b)) else {
+        return Ok(false);
+    };
+    if !ends_meet {
+        return Ok(false);
+    }
+    let (ia, ib) = (ca.natural_interval(), cb.natural_interval());
+    Ok(curve_lies_on(k, ca, &ia, cb, &ib, within)? && curve_lies_on(k, cb, &ib, ca, &ia, within)?)
 }
 
 /// Removes the element at `index` when it exists; an out-of-range index leaves the list as is.

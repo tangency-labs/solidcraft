@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::p1::{forget_seconds, OffsetExecutive, OffsetOperation};
 use super::p2::OffsetNotifications;
+use crate::curve::crv_on_surf::CrvOnSurf;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::intersect::IntersectFailure;
@@ -37,8 +38,10 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::kernel::Kernel;
 use crate::math::{det, max2, Point2, Point3, Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
+use crate::nurbs::b_spline_curve::p2::ControlPointForm;
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
 use crate::query::edge::closest_point;
@@ -1121,6 +1124,88 @@ impl OffsetExecutive {
                 edge::set_interval(b, e, &new_ivl)?;
                 return Ok(None);
             }
+            // (#34749) The vertex moved into the edge along the iso-parametric line the edge
+            // runs on, but lies off the edge's curve by more than `tol` (0.0007 mm at the 2.5 mm
+            // wall of #20595's test body, where the open face's plane cuts a lofted face's end
+            // section 3.2 mm short of the edge's end): the edge is trimmed to the vertex's place
+            // along it, and the short rest of the gap, across the line, is bridged below like
+            // any gap. Only within a hundredth of the gap, and only on such a line (`iso_line`).
+            let near = max2(tol, 0.01 * vertex_point.distance(gap_end));
+            if !pinched && value <= near {
+                let key = (notifications.result_key_of)(EntityRef::Face(f)).key.0;
+                let margin = self
+                    .offset_extension_margin(f)
+                    .max(vertex_point.distance(gap_end));
+                let ext = self
+                    .get_create_extended_surface(kernel, key, &surface, margin)?
+                    .clone();
+                let ext_domain = ext.natural_uv_domain_with_nurb(kernel)?;
+                let inside = iso_line(
+                    kernel,
+                    &ext,
+                    &ext_domain,
+                    &curve,
+                    [vertex_point, gap_end],
+                    tol,
+                )?
+                .is_some_and(|line| !line.beyond && line.off <= near);
+                let mut keep = if at_curve_start {
+                    Extent1d::from_min_max(at, ivl.max())
+                } else {
+                    Extent1d::from_min_max(ivl.min(), at)
+                };
+                if inside && keep.length() > EFF_ZERO * (1.0 + ivl.max_dimension()) {
+                    curve.trim(kernel, &mut keep, TrimMode::Notify)?;
+                    let kept = curve.natural_interval();
+                    let end = curve.evaluate_point(if at_curve_start {
+                        kept.min()
+                    } else {
+                        kept.max()
+                    })?;
+                    // the edge now ends `value` short of the vertex, across the line. Its end pole
+                    // is its end point (a clamped end), so moving that pole to the vertex ends the
+                    // edge there and moves no point of it by more than `value` (the basis sums to
+                    // one), keeping its parameters: the edge of the face across, which runs to
+                    // the vertex along the same line, still matches it where they are sewn. A
+                    // straight piece joined on instead would take half of the parameter range
+                    // for a length of `value`, and the two copies of the edge would not be sewn
+                    // into one (#34749, a wall of 2.5 mm). A curve whose end is not its pole, or
+                    // a rational one, keeps that join.
+                    let (poles, weights) = curve.control_polygon()?;
+                    let last = if at_curve_start {
+                        Some(0)
+                    } else {
+                        poles.len().checked_sub(1)
+                    };
+                    let clamped = last
+                        .and_then(|i| poles.get(i))
+                        .is_some_and(|p| weights.is_empty() && p.distance(end) <= tol);
+                    match last {
+                        Some(i) if clamped => curve.set_control_point(
+                            ControlPointForm::NonRational,
+                            i,
+                            vertex_point,
+                            1.0,
+                        )?,
+                        _ => {
+                            let mut piece =
+                                BSplineCurve::create_line_segment(3, vertex_point, end)?;
+                            curve.join_with(
+                                kernel,
+                                !at_curve_start,
+                                &mut piece,
+                                true,
+                                Some(value),
+                            )?;
+                        }
+                    }
+                    let joined = curve.natural_interval();
+                    set_edge_curve(kernel, b, e, curve, notifications)?;
+                    edge::set_interval(b, e, &joined)?;
+                    edge::set_tolerance(b, e, value, true, false)?;
+                    return Ok(None);
+                }
+            }
         }
 
         // (#1126) The edge's two vertices met at the gap and its curve misses them: the
@@ -1207,11 +1292,21 @@ impl OffsetExecutive {
                 notifications,
             )? {
                 Some(c) => (c.clone(), Some(c)),
-                None => {
-                    // The bridge could not be established within tolerance. Refuse here,
-                    // before the result is judged.
-                    return Err(self.loop_gap_uncertified(original, f));
-                }
+                None => match iso_bridge(
+                    kernel,
+                    &ext,
+                    &ext_domain,
+                    &curve,
+                    [vertex_point, gap_end],
+                    tol,
+                )? {
+                    Some(c) => (c.clone(), Some(c)),
+                    None => {
+                        // The bridge could not be established within tolerance. Refuse
+                        // here, before the result is judged.
+                        return Err(self.loop_gap_uncertified(original, f));
+                    }
+                },
             }
         };
         curve.join_with(kernel, !at_curve_start, &mut segment, true, Some(tol))?;
@@ -2502,6 +2597,161 @@ fn straight_edge_ends(
 /// # Errors
 ///
 /// Those of the probes' solves; the bound's unported and cancelled statuses.
+/// Not upstream (#34749): `close_loop_gap`'s bridge where the edge at the gap runs along an
+/// iso-parametric line of the face's surface `ext` (as extended) and the vertex lies on that
+/// line's continuation: the piece of the line from the vertex to the gap's end (`ends`, in
+/// that order). A lofted face's offset has such edges, the offsets of its end sections. Where
+/// the shell's open face cuts one, the offset vertex is on the open face's plane, while the
+/// edge's curve ends at the original vertex moved along the face's normal, short of the plane
+/// by the normal's slant (0.65 mm at the 2.5 mm wall of #20595's test body). The straight
+/// segment between the two leaves the curved surface, and no plane holds both ends
+/// ([`OffsetExecutive::plane_section_bridge`]), so without this the gap is refused.
+///
+/// The edge's gap end and its points a quarter, a half and three quarters of the way along
+/// each lie within `tol` of the line (each dropped onto `ext`, then moved to the line's
+/// parameter), and so does the vertex: the line is then the edge's own continuation, not
+/// another curve through both ends. The piece is built on `ext` within `tol`, and its ends lie
+/// within `tol` of `ends`, the checks [`OffsetExecutive::plane_section_bridge`] makes of its
+/// section.
+///
+/// Returns `None` where any of these does not hold.
+///
+/// # Errors
+///
+/// Those of the point solves, the evaluations and the iso-line's construction.
+fn iso_bridge(
+    kernel: &Kernel,
+    ext: &Surface,
+    ext_domain: &Extent2d,
+    edge: &BSplineCurve,
+    [from, to]: [Point3; 2],
+    tol: f64,
+) -> Result<Option<BSplineCurve>> {
+    let Some(line) = iso_line(kernel, ext, ext_domain, edge, [from, to], tol)? else {
+        return Ok(None);
+    };
+    // The vertex continues the line past the gap's end, away from the edge, and lies off it by
+    // a hundredth of the gap at most: the line's own continuation, not a turn.
+    if !line.beyond || line.off > max2(tol, 0.01 * from.distance(to)) {
+        return Ok(None);
+    }
+    let mut rail = CrvOnSurf::from_uv_line(
+        kernel,
+        line.at_from,
+        line.at_to,
+        ext.clone(),
+        Some(*ext_domain),
+        0,
+    )?;
+    let knots = rail.uv_curve().knots(kernel, None)?.0;
+    let (Some(&first), Some(&last)) = (knots.first(), knots.last()) else {
+        return Ok(None);
+    };
+    let breaks: Vec<f64> = (0..=8)
+        .map(|i| first + (last - first) * f64::from(i) / 8.0)
+        .collect();
+    let (bridge, gap) = rail.approximate_curve(kernel, &breaks, tol, true)?;
+    let bridge_ivl = bridge.natural_interval();
+    let ends_meet = bridge.evaluate_point(bridge_ivl.min())?.distance(from) <= tol
+        && bridge.evaluate_point(bridge_ivl.max())?.distance(to) <= tol;
+    Ok((gap <= tol && ends_meet).then_some(bridge))
+}
+
+/// (#34749) An iso-parametric line of `ext` the edge at a gap runs along: the edge's gap end
+/// `to` and its points a quarter, a half and three quarters of the way lie within `tol` of the
+/// line. `from` is the vertex across the gap.
+struct IsoLine {
+    /// `from` and `to` in `ext`'s (u, v).
+    at_from: Point2,
+    at_to: Point2,
+    /// Whether `from` lies past `to` along the line, away from the edge (else within the edge's
+    /// side of `to`).
+    beyond: bool,
+    /// How far `from` lies off the line.
+    off: f64,
+}
+
+/// The [`IsoLine`] the edge at a gap runs along, if any; `None` also where a point does not
+/// drop onto `ext` within `tol`.
+///
+/// # Errors
+///
+/// Those of the point solves and the evaluations.
+fn iso_line(
+    kernel: &Kernel,
+    ext: &Surface,
+    ext_domain: &Extent2d,
+    edge: &BSplineCurve,
+    [from, to]: [Point3; 2],
+    tol: f64,
+) -> Result<Option<IsoLine>> {
+    let drop = |p: Point3| -> Result<Option<Point2>> {
+        let sols = global_point_solve_starts(
+            kernel,
+            ext,
+            ext_domain,
+            SolverOperation::Minimize,
+            p,
+            tol,
+            SolutionRequested::Single,
+        )?;
+        Ok(sols.first().filter(|s| s.solution_value <= tol).map(|s| {
+            let [u, v, ..] = s.parameters;
+            Point2::new(u, v)
+        }))
+    };
+    let (Some(at_from), Some(at_to)) = (drop(from)?, drop(to)?) else {
+        return Ok(None);
+    };
+    let ivl = edge.natural_interval();
+    let mut points = vec![(to, at_to)];
+    for f in [0.25, 0.5, 0.75] {
+        let p = edge.evaluate_point(ivl.evaluate(f))?;
+        let Some(uv) = drop(p)? else {
+            return Ok(None);
+        };
+        points.push((p, uv));
+    }
+    for param in [SurfParamType::U, SurfParamType::V] {
+        // the line's fixed parameter, at the gap's end; the other one runs along it
+        let split = |uv: Point2| {
+            if param == SurfParamType::U {
+                (uv.x, uv.y)
+            } else {
+                (uv.y, uv.x)
+            }
+        };
+        let (fixed, to_free) = split(at_to);
+        let mut on_line = true;
+        for &(p, uv) in &points {
+            let (_, free) = split(uv);
+            let moved = if param == SurfParamType::U {
+                Point2::new(fixed, free)
+            } else {
+                Point2::new(free, fixed)
+            };
+            on_line &= ext.evaluate_point(kernel, moved)?.distance(p) <= tol;
+        }
+        if !on_line {
+            continue;
+        }
+        let (_, from_free) = split(at_from);
+        let (_, mid_free) = split(points.get(2).map_or(at_to, |&(_, uv)| uv));
+        let on_line_at = if param == SurfParamType::U {
+            Point2::new(fixed, from_free)
+        } else {
+            Point2::new(from_free, fixed)
+        };
+        return Ok(Some(IsoLine {
+            at_from,
+            at_to,
+            beyond: (from_free - to_free) * (mid_free - to_free) < 0.0,
+            off: ext.evaluate_point(kernel, on_line_at)?.distance(from),
+        }));
+    }
+    Ok(None)
+}
+
 fn chord_on_surface(
     kernel: &Kernel,
     ext: &Surface,
