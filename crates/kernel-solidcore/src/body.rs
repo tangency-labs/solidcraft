@@ -4408,6 +4408,9 @@ impl Body {
     /// orientation. A mesh body gives one face measured on its stored facets. The chord argument
     /// is retained for callers and has no effect on either measurement.
     pub fn faces(&self, _tol: f64) -> Result<Vec<FaceInfo>> {
+        if crate::watch::stopped() {
+            return Err(KernelError::Stopped("face measurement cancelled".into()));
+        }
         let body = self.own().unwrap_or(self);
         if let Some((points, triangles)) = body.triangle_mesh() {
             return crate::meshbody::face_info(points, triangles).map(|face| vec![face]);
@@ -4415,22 +4418,26 @@ impl Body {
         body.require_brep("faces")?;
         let form = body.exact_form("faces")?;
         let (ops, order) = &*form;
-        (0..body.record.faces.len())
-            .map(|index| {
-                if crate::watch::cancelled() {
-                    return Err(crate::watch::cancelled_error("faces"));
-                }
-                let (area, centroid) =
-                    body.face_centroid(index)?.ok_or_else(|| KernelError::Failed(format!("face {index}: area centroid unavailable")))?;
-                let plane_normal = match ops.face_plane_normal(order, index) {
-                    Ok(normal) => normal.map(|normal| v3(normal.value)),
-                    // A partition has area but no outward side.
-                    Err(solidcore_ops::Error::Unsupported(_)) => None,
-                    Err(error) => return Err(ops_failure("flat face normal", error)),
-                };
-                Ok(FaceInfo { index, area, centroid, plane_normal })
+        guard("faces", || {
+            crate::watch::under_stop(|| {
+                (0..body.record.faces.len())
+                    .map(|index| {
+                        if crate::watch::stopped() {
+                            return Err(KernelError::Stopped("face measurement cancelled".into()));
+                        }
+                        let (area, centroid) =
+                            body.face_centroid(index)?.ok_or_else(|| KernelError::Failed(format!("face {index}: area centroid unavailable")))?;
+                        let plane_normal = match ops.face_plane_normal(order, index) {
+                            Ok(normal) => normal.map(|normal| v3(normal.value)),
+                            // A partition has area but no outward side.
+                            Err(solidcore_ops::Error::Unsupported(_)) => None,
+                            Err(error) => return Err(ops_failure("flat face normal", error)),
+                        };
+                        Ok(FaceInfo { index, area, centroid, plane_normal })
+                    })
+                    .collect()
             })
-            .collect()
+        })
     }
 
     /// Index of the edge closest to `p` (by polyline distance).
@@ -4741,7 +4748,7 @@ impl Body {
         let found = guard("face centroid", || match body.face_centroid(order, face_index, FACE_AREA_ACCURACY) {
             Ok(c) if c.area > 0.0 => Ok(Some((c.area, Vec3::new(c.centroid[0], c.centroid[1], c.centroid[2])))),
             Ok(_) | Err(solidcore_ops::Error::Argument | solidcore_ops::Error::Refused { .. }) => Ok(None),
-            Err(e) => Err(KernelError::Failed(format!("face centroid: {e}"))),
+            Err(e) => Err(ops_failure("face centroid", e)),
         })?;
         if let Some(c) = found
             && let Ok(mut kept) = self.faces_measured.centroids.lock()

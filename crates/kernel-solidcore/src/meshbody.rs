@@ -95,10 +95,9 @@ impl TriMesh {
 
 /// The one face that a mesh body reports, measured on its oriented facets.
 pub(crate) fn face_info(points: &[Vec3], triangles: &[[u32; 3]]) -> Result<FaceInfo> {
-    let stopped = || crate::watch::cancelled() || solidcraft_smlib::stop::token().is_some_and(|t| t.is_cancelled());
-    let measures = cad_geom::mass::faceted_area_properties(points, triangles, stopped);
+    let measures = cad_geom::mass::faceted_area_properties(points, triangles, crate::watch::stopped);
     let (area, centroid, plane_normal) = measures.ok_or_else(|| {
-        if stopped() {
+        if crate::watch::stopped() {
             KernelError::Stopped("mesh face measurement cancelled".into())
         } else {
             KernelError::Invalid("mesh face area or centroid unavailable".into())
