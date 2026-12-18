@@ -4622,7 +4622,9 @@ fn arcs_to_bends(segs: &[Seg2], curves: &[(String, String)], thickness: f64, fli
     for (i, seg) in segs.iter().enumerate() {
         let Seg2::Arc { radius, sweep, .. } = *seg else { continue };
         let id = curves.get(i).map_or("", |(c, _)| c.as_str());
-        let stays = |why: &str| format!("the arc `{id}` is a roll, not a bend: {why} (a bend needs a line on each side and more than a hair's and less than half a turn)");
+        let stays = |why: &str| {
+            format!("the arc `{id}` is a roll, not a bend: {why} (a bend needs a line on each side and more than a hair's and less than half a turn)")
+        };
         if i == 0 || i + 1 == n {
             notes.push(stays("it ends the chain"));
             continue;

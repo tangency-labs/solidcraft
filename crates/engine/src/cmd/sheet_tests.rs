@@ -1569,13 +1569,19 @@ fn an_older_contour_flange_with_an_arc_keeps_its_roll_through_open_and_edit() {
     assert_eq!(f["bends"].as_array().map(Vec::len), Some(0), "{f}");
     assert_eq!(f["rolls"].as_u64(), Some(1), "{f}");
     assert_eq!(names(&mut reopened), before);
-    let name = reopened.doc.features.iter().find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SheetContour { .. })).map(|f| f.name.clone()).unwrap_or_default();
+    let name = reopened
+        .doc
+        .features
+        .iter()
+        .find(|f| matches!(f.kind, solidcraft_doc::FeatureKind::SheetContour { .. }))
+        .map(|f| f.name.clone())
+        .unwrap_or_default();
     run(&mut reopened, "timeline.edit", json!({"feature": name, "set": {"distance": 40}}));
     let (f, sides) = contour_flat(&mut reopened);
     assert!((sides[0] - 40.0).abs() < 1e-6 && (sides[1] - length).abs() < 1e-6, "{sides:?}");
     assert_eq!(f["bends"].as_array().map(Vec::len), Some(0), "{f}");
     assert_eq!(f["rolls"].as_u64(), Some(1), "{f}");
-    assert_eq!(names(&mut reopened).len(), before.len());
+    assert_eq!(names(&mut reopened), before);
 }
 
 /// A single half turn is a half pipe (#6748): an arc of radius 20 round 180°, pushed 50, a sheet

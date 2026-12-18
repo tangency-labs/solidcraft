@@ -978,9 +978,18 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
                 && tools.iter().all(|t| body_owned_by(doc, components, before, &t.0, f.component))
         }
         FeatureKind::SheetBase { sketch, profiles: _, rule: _, flip: _ }
-        | FeatureKind::SheetContour { sketch, curves: _, distance: _, radius: _, rule: _, orientation: _, symmetric: _, flip: _, reverse: _, arcs: _ } => {
-            no_attachments(f) && own_sketch(doc, components, sketch.0, f.component)
-        }
+        | FeatureKind::SheetContour {
+            sketch,
+            curves: _,
+            distance: _,
+            radius: _,
+            rule: _,
+            orientation: _,
+            symmetric: _,
+            flip: _,
+            reverse: _,
+            arcs: _,
+        } => no_attachments(f) && own_sketch(doc, components, sketch.0, f.component),
         FeatureKind::SheetFlange {
             edges: _,
             height: _,
