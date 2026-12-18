@@ -3420,7 +3420,7 @@ pub fn stitch_and_orient_with_identity(
     options: &StitchAndOrientOptions,
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
 ) -> Result<()> {
-    stitch_and_orient_searching(k, b, options, identity, None, true)
+    stitch_and_orient_searching(k, b, options, identity, None, true, false)
 }
 
 /// [`stitch_and_orient_with_identity`] of the faces of one solid, in a B-rep that held
@@ -3443,7 +3443,7 @@ pub(crate) fn stitch_and_orient_one_solid(
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
     outside: FaceuseId,
 ) -> Result<()> {
-    stitch_and_orient_searching(k, b, options, identity, Some(outside), true)
+    stitch_and_orient_searching(k, b, options, identity, Some(outside), true, false)
 }
 
 /// Not upstream (#18166): the edge tolerances of a B-rep before [`stitch_and_orient`]'s
@@ -3552,7 +3552,7 @@ pub fn stitch_and_orient_open(
     options: &StitchAndOrientOptions,
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
 ) -> Result<()> {
-    stitch_and_orient_searching(k, b, options, identity, None, false)
+    stitch_and_orient_searching(k, b, options, identity, None, false, false)
 }
 
 /// Stitches a linear sweep whose walls and caps are built from identical profile curves: matches
@@ -3581,8 +3581,27 @@ pub(crate) fn stitch_and_orient_exact_sweep(
     keep_stitch_raises(k, b, &covered, &joined)
 }
 
+/// [`stitch_and_orient_with_identity`] of faces built on shared curves: where two edges lie
+/// on one B-spline over one interval (to rounding), either is kept without measuring
+/// ([`crate::heal::stitch::p1::SharedCurveStitchCallback`]); every other pair as ever. A
+/// builder whose neighbouring faces take their boundaries from the same curves (a screw
+/// sweep's walls, each turn's the first turn's moved a whole pitch) uses this.
+///
+/// # Errors
+///
+/// Those of [`stitch_and_orient`].
+pub fn stitch_and_orient_on_shared_curves(
+    k: &mut Kernel,
+    b: &mut Brep,
+    options: &StitchAndOrientOptions,
+    identity: Option<crate::query::brep::BrepIdentity<'_>>,
+) -> Result<()> {
+    stitch_and_orient_searching(k, b, options, identity, None, true, true)
+}
+
 /// The stitch passes and the orientation; with `second_pass`, a second pass at the larger
-/// tolerance when the first leaves more than one lamina edge.
+/// tolerance when the first leaves more than one lamina edge; with `shared_curves`, through
+/// [`crate::heal::stitch::p1::SharedCurveStitchCallback`].
 fn stitch_and_orient_searching(
     k: &mut Kernel,
     b: &mut Brep,
@@ -3590,12 +3609,13 @@ fn stitch_and_orient_searching(
     identity: Option<crate::query::brep::BrepIdentity<'_>>,
     outside: Option<FaceuseId>,
     second_pass: bool,
+    shared_curves: bool,
 ) -> Result<()> {
     k.check_cancelled(OP)?;
     let raises = StitchRaises::before(b);
     let mut lamina = 0;
     let mut tolerance = initial_stitch_tolerance(b.tolerance(), options.stitch_tolerance);
-    stitch_faces(
+    stitch_pass(
         k,
         b,
         tolerance,
@@ -3603,6 +3623,7 @@ fn stitch_and_orient_searching(
         &mut lamina,
         identity,
         outside,
+        shared_curves,
     )?;
     if second_pass && lamina > 1 {
         tolerance = if options.stitch_tolerance <= 0.0 {
@@ -3610,7 +3631,7 @@ fn stitch_and_orient_searching(
         } else {
             tolerance * 10.0
         };
-        stitch_faces(
+        stitch_pass(
             k,
             b,
             tolerance,
@@ -3618,6 +3639,7 @@ fn stitch_and_orient_searching(
             &mut lamina,
             identity,
             outside,
+            shared_curves,
         )?;
     }
     let covered = raises.covered(k, b)?;
@@ -3717,6 +3739,40 @@ fn stitch_faces_notified(
         allow_spine,
         None,
         Some(&mut edits),
+    )?;
+    *lamina = usize::try_from(out.lamina_edges)
+        .map_err(|_| SolidError::invalid_input(OP, "lamina edge count"))?;
+    Ok(())
+}
+
+/// One stitch pass of [`stitch_and_orient_searching`]: [`stitch_faces`], or with
+/// `shared_curves` the same stitch through
+/// [`crate::heal::stitch::p1::SharedCurveStitchCallback`] (`outside` is then unused: the
+/// shared-curve caller has no outside face use to give).
+#[allow(clippy::too_many_arguments)] // stitch_faces's arguments and the switch
+fn stitch_pass(
+    k: &mut Kernel,
+    b: &mut Brep,
+    tolerance: f64,
+    allow_spine: bool,
+    lamina: &mut usize,
+    identity: Option<crate::query::brep::BrepIdentity<'_>>,
+    outside: Option<FaceuseId>,
+    shared_curves: bool,
+) -> Result<()> {
+    if !shared_curves {
+        return stitch_faces(k, b, tolerance, allow_spine, lamina, identity, outside);
+    }
+    let mut callback = crate::heal::stitch::p1::SharedCurveStitchCallback;
+    let out = crate::topology::brep::p4::stitch_faces_with_callback(
+        k,
+        b,
+        tolerance,
+        None,
+        allow_spine,
+        identity,
+        None,
+        &mut callback,
     )?;
     *lamina = usize::try_from(out.lamina_edges)
         .map_err(|_| SolidError::invalid_input(OP, "lamina edge count"))?;

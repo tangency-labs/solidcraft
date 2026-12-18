@@ -548,8 +548,10 @@ fn simple_edge_choice(
 
 /// Not upstream: the keep choice of a stitch whose faces were built on shared curves (a
 /// skin's walls and caps: each cap edge is its wall's iso curve, and neighbouring walls
-/// share their boundary rows). Two edges on the same B-spline (equal degree, knots,
-/// control points and weights) over the same interval are one curve: the drop distances
+/// share their boundary rows; a screw sweep's walls, whose boundary helices are the paths
+/// of one crossing point reached from either side). Two edges on the same B-spline (equal
+/// degree, knots and weights, control points equal to rounding) over the same interval are
+/// one curve: the drop distances
 /// [`select_topology_to_keep`] measures from each to the other's faces then only weigh
 /// rounding against rounding, and keeping either glues the same geometry, so the choice is
 /// its simple selection (more faces, then fewer knots, then the first) without measuring,
@@ -581,8 +583,9 @@ impl StitchCallback for SharedCurveStitchCallback {
     }
 }
 
-/// Whether edges `edge1` and `edge2` lie on the same B-spline over the same interval, to
-/// the bit.
+/// Whether edges `edge1` and `edge2` lie on the same B-spline over the same interval: the
+/// interval, degree, knots and weights to the bit, each control point to 16 units in the last
+/// place of its largest coordinate.
 fn one_curve(b: &Brep, edge1: EdgeId, edge2: EdgeId) -> Result<bool> {
     let (i1, i2) = (edge::interval(b, edge1)?, edge::interval(b, edge2)?);
     if i1.min() != i2.min() || i1.max() != i2.max() {
@@ -597,12 +600,23 @@ fn one_curve(b: &Brep, edge1: EdgeId, edge2: EdgeId) -> Result<bool> {
     let (Ok(a), Ok(z)) = (s1.canonical(), s2.canonical()) else {
         return Ok(false);
     };
+    // Control points equal to rounding: the same point reached by two sums (a section's
+    // crossing moved a whole pitch from either side) lands a few units in the last place apart.
+    let near = |p: &Point3, q: &Point3| {
+        let scale = 1.0 + p.x.abs().max(p.y.abs()).max(p.z.abs());
+        let room = 16.0 * f64::EPSILON * scale;
+        (p.x - q.x).abs() <= room && (p.y - q.y).abs() <= room && (p.z - q.z).abs() <= room
+    };
     Ok(a.dim == z.dim
         && a.degree == z.degree
         && a.knot_multiplicities == z.knot_multiplicities
         && a.knots == z.knots
         && a.weights == z.weights
-        && a.control_points == z.control_points)
+        && a.control_points.len() == z.control_points.len()
+        && a.control_points
+            .iter()
+            .zip(&z.control_points)
+            .all(|(p, q)| near(p, q)))
 }
 
 // ---- file-static helpers -------------------------------------------------------------
