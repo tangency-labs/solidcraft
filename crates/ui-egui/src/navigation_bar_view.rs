@@ -27,7 +27,7 @@ pub(crate) fn measured(app: &SolveApp, ctx: &egui::Context, content: Rect) -> Ba
     };
     let (caps, own_pick) = (canvas_caps(app), own_pick(app));
     let has_sheet = crate::drawing_workspace::active(app) && crate::drawing_sheet_page::active_sheet(app).is_some();
-    let shown = |slot: &Slot| shows(slot, caps, own_pick) && (slot.id != SHEET_ZOOM || has_sheet) && (slot.id != LINE_WIDTH || has_sheet);
+    let shown = |slot: &Slot| shows(slot, caps, own_pick) && (!sheet_only(slot) || has_sheet);
     let mut bar = measure(content, &prefs, shown, label_width);
     let Some(_) = app.universal_panel_frame() else {
         return bar;
@@ -119,9 +119,9 @@ fn tip(app: &SolveApp, slot: &Slot, hidden: Option<&str>, key: bool) -> String {
 /// Slot `slot`, at `index` of the stored list, as the bar component draws it.
 fn preview_slot(app: &SolveApp, bar: &BarLayout, slot: &'static Slot, index: usize, rect: Rect, editing: (NavCaps, bool)) -> SlotView<'static> {
     // The editor's Render preview picks through Render's own filter, as Render does;
-    // sheet_zoom appears only on a drawing sheet, so both Design and Render previews dim it.
+    // a slot the bar shows only on a drawing sheet is dimmed in both previews.
     let (caps, render) = editing;
-    let hidden = (!shows(slot, caps, render) || slot.id == SHEET_ZOOM).then_some(if render {
+    let hidden = (!shows(slot, caps, render) || sheet_only(slot)).then_some(if render {
         "navbar.custom.hidden_render"
     } else {
         "navbar.custom.hidden_design"
@@ -359,6 +359,11 @@ fn current_value<'a>(app: &'a SolveApp, slot: &Slot) -> Option<&'a str> {
     }
 }
 
+/// Whether the bar shows `slot` only on a drawing sheet.
+fn sheet_only(slot: &Slot) -> bool {
+    slot.id == SHEET_ZOOM || slot.id == LINE_WIDTH
+}
+
 /// Whether `slot` is a value menu whose Preferences inspector offers "Icon and value" / "Icon only".
 pub(crate) fn has_value_display(slot: &Slot) -> bool {
     !slot.value_icons.is_empty() || slot.id == SHEET_ZOOM
@@ -465,7 +470,7 @@ mod tests {
     fn the_editors_preview_dims_sheet_zoom_and_uses_compact_percent_value() {
         crate::navigation_slots::install();
         let mut app = crate::SolveApp::new(Default::default(), Default::default());
-        app.preferences.navigation_bar.slots.push(SHEET_ZOOM.into());
+        app.preferences.navigation_bar.slots.extend([SHEET_ZOOM.into(), LINE_WIDTH.into()]);
         let slot = find(SHEET_ZOOM).unwrap();
         assert!(has_value_display(slot));
         assert!(!has_value_display(find("display").unwrap()));
@@ -480,6 +485,9 @@ mod tests {
             assert_eq!(view.tip, if render { tr!(app, "navbar.custom.hidden_render") } else { tr!(app, "navbar.custom.hidden_design") }, "{render}");
             assert_eq!(view.text, "100 %");
             assert!(view.show_text, "value menu shows its compact value by default");
+            let line_width = preview_slots(&app, &bar, (caps, render)).into_iter().find(|view| view.id == LINE_WIDTH).unwrap();
+            assert!(line_width.hidden, "the line-width switch is shown only on a sheet too (render={render})");
+            assert_eq!(line_width.tip, view.tip, "{render}");
         }
 
         app.preferences.navigation_bar.slot_options.insert(SHEET_ZOOM.into(), SlotOptions { shows: MenuDisplay::IconOnly });
