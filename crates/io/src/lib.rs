@@ -1053,14 +1053,14 @@ pub fn mesh_import_feature_in_prepared(
     } else if ext == "ply" {
         ply::read_ply_mesh(bytes, &stem)?
     } else if ext == "stl" {
-        let tris = read_stl(bytes)?;
+        let (tris, left_out) = read_stl_counting(bytes)?;
         if tris.is_empty() {
             return Err(IoError::Invalid("STL has no triangles".into()));
         }
         let positions: Vec<Vec3> = tris.iter().flatten().map(|v| Vec3::new(v[0] as f64, v[1] as f64, v[2] as f64)).collect();
         let n = u32::try_from(tris.len()).map_err(|_| IoError::Invalid("STL too large".into()))?;
         let triangles = (0..n).map(|i| [i * 3, i * 3 + 1, i * 3 + 2]).collect();
-        (vec![MeshObject { name: stem.clone(), positions, triangles, ..Default::default() }], Vec::new())
+        (vec![MeshObject { name: stem.clone(), positions, triangles, ..Default::default() }], left_out.warnings())
     } else {
         own_units("3MF")?;
         read_3mf(bytes)?
@@ -2952,6 +2952,38 @@ pub fn json_refusal(doc: &Document) -> Option<String> {
 
 /// Parse a binary or ASCII STL (used by tests and round-trip checks): triangles.
 pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
+    read_stl_counting(bytes).map(|(tris, _)| tris)
+}
+
+/// What [`read_stl_counting`] could not read: facets with a coordinate that is missing, not a
+/// number or beyond 1e9 are left out, and so are the triangles a binary file's header counts that
+/// the file does not hold.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct StlLeftOut {
+    /// Triangles read but unusable: a missing, non-finite or out-of-range coordinate (ASCII: also
+    /// a facet that is not exactly three vertices, or that the file ends in the middle of).
+    pub unusable: usize,
+    /// Triangles a binary header counts that the file ends before.
+    pub missing: usize,
+}
+
+impl StlLeftOut {
+    /// The warnings an import shows for what was left out (none when nothing was).
+    pub fn warnings(self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.unusable > 0 {
+            out.push(format!("{} STL triangle(s) with a missing, non-numeric or out-of-range coordinate were left out", self.unusable));
+        }
+        if self.missing > 0 {
+            out.push(format!("the STL ends early: its header counts {} more triangle(s) than the file holds, and they are missing", self.missing));
+        }
+        out
+    }
+}
+
+/// [`read_stl`], with a count of the triangles it could not use.
+pub fn read_stl_counting(bytes: &[u8]) -> Result<(Vec<[[f32; 3]; 3]>, StlLeftOut)> {
+    let mut left_out = StlLeftOut::default();
     // Binary when the size matches the triangle count in the header (some binary files start
     // with "solid" too); ASCII when the text has facets.
     let count = bytes.get(80..84).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
@@ -2974,11 +3006,15 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
                 }
                 // Each facet takes exactly its three vertices (a bad vertex drops the facet).
                 Some("endfacet") => {
-                    if let [a, b, c] = cur[..]
-                        && [a, b, c].iter().all(ok)
-                    {
-                        tris.push([a, b, c]);
+                    match cur[..] {
+                        [a, b, c] if [a, b, c].iter().all(ok) => tris.push([a, b, c]),
+                        _ => left_out.unusable += 1,
                     }
+                    cur.clear();
+                }
+                // A facet that starts again before it ended has lost its end.
+                Some("facet") if !cur.is_empty() => {
+                    left_out.unusable += 1;
                     cur.clear();
                 }
                 _ => {}
@@ -2987,11 +3023,18 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
                 return Err(IoError::Invalid(format!("STL with more than {MAX_STL_TRIANGLES} triangles")));
             }
         }
-        return Ok(tris);
+        // The file ends inside a facet.
+        if !cur.is_empty() {
+            left_out.unusable += 1;
+        }
+        return Ok((tris, left_out));
     }
     let n = count.ok_or_else(|| IoError::Invalid("short STL".into()))?;
     // A wrong count in the header (some writers leave 0): use the triangles that are there.
     let room = bytes.len().saturating_sub(84) / 50;
+    if n > room {
+        left_out.missing = n - room;
+    }
     let n = if n == 0 || n > room { room } else { n };
     if n == 0 {
         return Err(IoError::Invalid("STL has no triangles".into()));
@@ -3008,9 +3051,11 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
         let t = [v(0), v(1), v(2)];
         if t.iter().all(ok) {
             tris.push(t);
+        } else {
+            left_out.unusable += 1;
         }
     }
-    Ok(tris)
+    Ok((tris, left_out))
 }
 
 /// Most triangles we read from one STL file.
@@ -3229,6 +3274,38 @@ mod tests {
         assert!(mesh_import_feature_in(&stl, "x.stl", 1e12).is_err());
         assert!(mesh_import_feature_in(&stl, "x.3mf", 25.4).is_err());
         assert!(mesh_import_feature_in(&stl, "x.glb", 25.4).is_err());
+    }
+
+    /// An STL's reply says what it left out, as an OBJ's and a PLY's do: triangles with a
+    /// coordinate that is not a number or is beyond 1e9, an ASCII facet with an unreadable vertex
+    /// or cut short, and the triangles a binary header counts that the file ends before. A header
+    /// count of 0 (some writers leave it so) claims nothing.
+    #[test]
+    fn stl_import_says_which_triangles_it_left_out() {
+        let warnings = |bytes: &[u8]| mesh_import_feature(bytes, "x.stl").unwrap().warnings;
+        let clean = cube_stl(&[], b"", None, [0.0; 3]);
+        assert!(warnings(&clean).is_empty());
+        assert!(warnings(&cube_stl(&[], b"", Some(0), [0.0; 3])).is_empty(), "a header count of 0 claims nothing");
+        // Triangle 0 has a NaN x, triangle 1 a coordinate of 1e10: facet bytes start 84 + 50 * k,
+        // after the 12 bytes of its normal.
+        let mut bad = clean.clone();
+        bad[96..100].copy_from_slice(&f32::NAN.to_le_bytes());
+        bad[146..150].copy_from_slice(&1e10_f32.to_le_bytes());
+        let w = warnings(&bad);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("2 STL triangle(s)"), "{w:?}");
+        assert_eq!(read_stl(&bad).unwrap().len(), 10);
+        // A header that counts 12 over a file that holds 10.
+        let w = warnings(&clean[..84 + 10 * 50]);
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].contains("counts 2 more triangle(s)"), "{w:?}");
+        // ASCII: a vertex that is not a number, and a facet the file ends inside.
+        let facet = |last: &str| format!("facet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n  vertex {last}\n endloop\nendfacet\n");
+        let text = format!("solid t\n{}{}{}facet normal 0 0 1\n outer loop\n  vertex 0 0 0\n", facet("0 1 0"), facet("1 1 0"), facet("0 1 x"));
+        let w = warnings(text.as_bytes());
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("2 STL triangle(s)"), "{w:?}");
+        assert_eq!(read_stl(text.as_bytes()).unwrap().len(), 2);
     }
 
     /// An STL holding `triangles` as a binary file.
