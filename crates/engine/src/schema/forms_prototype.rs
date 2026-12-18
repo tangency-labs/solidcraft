@@ -209,6 +209,41 @@ pub struct Project {
     pub direction: Option<[f64; 3]>,
     pub origin: Option<[f64; 3]>,
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SmoothMode {
+    /// Toward the average of the neighbours along the cage edges.
+    #[default]
+    Smooth,
+    /// Only the part of that step along the cage.
+    EvenOut,
+}
+fn one() -> usize {
+    1
+}
+fn control_points() -> ProjectionPoints {
+    ProjectionPoints::Control
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Smooth {
+    /// The points to move; every point when empty.
+    #[serde(default)]
+    pub vertices: Vec<usize>,
+    /// One weight from 0 to 1 for each of `vertices`, which scales `strength` for that point.
+    pub weights: Option<Vec<f64>>,
+    #[serde(default)]
+    pub mode: SmoothMode,
+    /// The part of each step a point takes, above 0 and at most 1.
+    #[serde(default = "half")]
+    pub strength: f64,
+    /// 1 to 100.
+    #[serde(default = "one")]
+    pub iterations: usize,
+    /// Control points unless `surface` is given.
+    #[serde(default = "control_points")]
+    pub points: ProjectionPoints,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Symmetry {
@@ -365,6 +400,7 @@ pub struct ToolPreview {
     pub matching: Option<Match>,
     pub topology: Option<Topology>,
     pub project: Option<Project>,
+    pub smooth: Option<Smooth>,
     pub make_symmetric: Option<MakeSymmetric>,
     pub unweld: Option<Unweld>,
     pub weld: Option<Weld>,

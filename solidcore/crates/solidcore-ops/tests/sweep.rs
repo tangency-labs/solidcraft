@@ -6098,3 +6098,93 @@ fn loft_strip_without_area_finds_curves_on_one_line() {
     let arc = || vec![arc5([1.0, 0.0, 0.0], 0.0, PI)];
     assert_eq!(loft_strip_without_area(&[arc(), arc()], 1, 1e-6), None);
 }
+
+use solidcore_ops::sweep::join_loft_piece_parts;
+
+/// Bézier pieces of different degrees, end to end, are one B-spline of the highest degree: a
+/// line from the origin to (10, 0, 0), then a quarter of the circle of radius 10 about
+/// (10, 10, 0) as a rational quadratic, give one quadratic through the line's middle and the
+/// quarter's end, its weights met at the joint.
+#[test]
+fn loft_piece_parts_of_different_degrees_join_into_one_curve() {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let line = vec![[0.0, 0.0, 0.0, 1.0], [10.0, 0.0, 0.0, 1.0]];
+    // Homogeneous: the corner (20, 0, 0) of weight 1/√2.
+    let quarter = vec![
+        [10.0, 0.0, 0.0, 1.0],
+        [20.0 * w, 0.0, 0.0, w],
+        [20.0, 10.0, 0.0, 1.0],
+    ];
+    let Curve::Nurbs {
+        degree,
+        points,
+        knots,
+    } = join_loft_piece_parts(&[line, quarter]).unwrap()
+    else {
+        panic!("a NURBS curve")
+    };
+    assert_eq!(degree, 2);
+    assert_eq!(points.len(), 5);
+    assert_eq!(knots.len(), points.len() + degree + 1);
+    let at = |i: usize| [points[i][0], points[i][1], points[i][2]];
+    assert_eq!(at(0), [0.0, 0.0, 0.0]);
+    assert!(
+        (at(1)[0] - 5.0).abs() < 1e-12 && (points[1][3] - 1.0).abs() < 1e-12,
+        "{:?}",
+        points[1]
+    );
+    assert_eq!(at(2), [10.0, 0.0, 0.0]);
+    assert!(
+        (at(3)[0] - 20.0).abs() < 1e-12 && (points[3][3] - w).abs() < 1e-12,
+        "{:?}",
+        points[3]
+    );
+    assert_eq!(at(4), [20.0, 10.0, 0.0]);
+    assert!(join_loft_piece_parts(&[]).is_err());
+    assert!(join_loft_piece_parts(&[vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, -1.0]]]).is_err());
+    // A coordinate that is not a number, or infinite.
+    assert!(
+        join_loft_piece_parts(&[vec![[f64::NAN, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]]]).is_err()
+    );
+    assert!(
+        join_loft_piece_parts(&[vec![[0.0, f64::INFINITY, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]]])
+            .is_err()
+    );
+    // Weights that meet only when the second piece's are scaled past the range of the numbers.
+    let heavy = vec![[0.0, 0.0, 0.0, 1e200], [1e200, 0.0, 0.0, 1e200]];
+    let light = vec![[1.0, 0.0, 0.0, 1.0], [2e200, 0.0, 0.0, 1e200]];
+    assert!(join_loft_piece_parts(&[heavy, light]).is_err());
+    // A finite line alone comes back as it was.
+    let Curve::Nurbs { points, .. } =
+        join_loft_piece_parts(&[vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]]]).unwrap()
+    else {
+        panic!("a NURBS curve")
+    };
+    assert_eq!(points, vec![[0.0, 0.0, 0.0, 1.0], [1.0, 0.0, 0.0, 1.0]]);
+    // Three lines through (0,0,0), (1,0,0), (L,0,0), (L,1,0): the last spans a width of 1
+    // after the knot at L. At L = 1e17 that width is lost in rounding (L + 1 is L), leaving
+    // the last line no knot span, and the join is refused; at L = 1e9 every knot stands apart.
+    let lines = |l: f64| {
+        let p = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [l, 0.0, 0.0],
+            [l, 1.0, 0.0],
+        ];
+        (0..3)
+            .map(|i| {
+                vec![
+                    [p[i][0], p[i][1], p[i][2], 1.0],
+                    [p[i + 1][0], p[i + 1][1], p[i + 1][2], 1.0],
+                ]
+            })
+            .collect::<Vec<_>>()
+    };
+    assert!(join_loft_piece_parts(&lines(1e17)).is_err());
+    let Curve::Nurbs { knots, .. } = join_loft_piece_parts(&lines(1e9)).unwrap() else {
+        panic!("a NURBS curve")
+    };
+    let mut breaks = knots.clone();
+    breaks.dedup();
+    assert_eq!(breaks.len(), 4, "{knots:?}");
+}

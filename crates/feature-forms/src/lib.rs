@@ -14,6 +14,7 @@ pub mod pipe_network;
 pub mod primitives;
 pub mod profile_extrusion;
 pub mod projection;
+pub mod smooth;
 pub mod stable_extrusion;
 pub mod symmetry;
 pub mod topology_tools;
