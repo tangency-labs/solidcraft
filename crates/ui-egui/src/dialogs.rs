@@ -7959,7 +7959,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             // before it for a pick it makes (#34244 review): the root pass sees neither.
             if ctx.viewport_id() != egui::ViewportId::ROOT {
                 crate::params_dialog::publish_if_typing(app, ctx);
-                if ctx.input(|i| i.pointer.any_released()) {
+                // Under a modal the form is disabled: a release there is no pick and must not
+                // clear the Undo steps either (#34244 review).
+                if !under_modal && ctx.input(|i| i.pointer.any_released()) {
                     pick_before = Some(crate::dialog_drag_undo::before(&d));
                 }
             }
