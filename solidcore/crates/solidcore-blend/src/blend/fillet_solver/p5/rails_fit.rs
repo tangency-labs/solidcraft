@@ -411,6 +411,19 @@ fn continued_cliff_crossing(
     Ok(None)
 }
 
+/// A flat split is neither concave nor convex. Require the sector on the
+/// void side to pass the same strict test used on the material side for
+/// concavity, so a coplanar neighbour cannot cap the round.
+pub(super) fn convex_end_side(k: &Kernel, target: &mut Brep, side: EdgeId) -> Result<bool> {
+    let Some(inside) = material_use(target, side)? else {
+        return Ok(false);
+    };
+    let Some(outside) = eu::mate(target, inside)? else {
+        return Ok(false);
+    };
+    eu2::is_convex_radial_sector(k, target, outside, 10, false, 0.0)
+}
+
 /// At an open end a round can cross the rim just before the side edge it
 /// would normally end on (#32426). The two walls together close the trim:
 /// the crossed rim clips the round and the short side caps it. Require that
@@ -449,7 +462,7 @@ fn end_wall_past_rim(
                 || side == source
                 || side == rim
                 || !edge::is_manifold(target, side)?
-                || is_concave_edge(k, target, side)?
+                || !convex_end_side(k, target, side)?
             {
                 return Ok(None);
             }
