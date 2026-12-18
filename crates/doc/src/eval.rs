@@ -14960,12 +14960,27 @@ fn warn_empty_cut(
     warning: &mut Option<String>,
     apply: impl FnOnce(&mut ModelState) -> Result<()>,
 ) -> Result<()> {
-    let before: Option<Vec<Body>> = (op == Operation::Cut).then(|| st.bodies.iter().map(|b| b.body.clone()).collect());
+    let before: Option<Vec<Body>> = matches!(op, Operation::Cut | Operation::Join).then(|| st.bodies.iter().map(|b| b.body.clone()).collect());
     apply(st)?;
     if before.as_deref().is_some_and(|before| cut_left_bodies_unchanged(before, st)) {
-        append_warning(warning, format!("the cut removes no material; {} {onto}", overlap_check(f)));
+        if op == Operation::Join {
+            append_warning(warning, join_adds_nothing_note(st, "check where it lies, the direction and the size"));
+        } else {
+            append_warning(warning, format!("the cut removes no material; {} {onto}", overlap_check(f)));
+        }
     }
     Ok(())
+}
+
+/// What a Join says when it left every body as it was: what it builds lies inside a body already,
+/// so it adds nothing (a cut that takes nothing says so, #9969). It names the body when one
+/// is left, and `check` says what to look at.
+fn join_adds_nothing_note(st: &ModelState, check: &str) -> String {
+    let inside = match st.bodies.as_slice() {
+        [only] => format!("`{}`", only.name),
+        _ => "the bodies".to_string(),
+    };
+    format!("the join adds no material: what it builds lies inside {inside} already; {check}")
 }
 
 thread_local! {
@@ -33854,10 +33869,15 @@ fn eval_feature_kind(
             // A cut that removes material usually leaves a face on a surface the body didn't
             // have (a wall of the pocket). Measuring volumes takes far longer than the cut, so
             // they are only compared when the body shows no such face.
-            let before: Option<Vec<Body>> = (*operation == Operation::Cut).then(|| st.bodies.iter().map(|b| b.body.clone()).collect());
+            let before: Option<Vec<Body>> =
+                matches!(operation, Operation::Cut | Operation::Join).then(|| st.bodies.iter().map(|b| b.body.clone()).collect());
             let unchanged = |st: &ModelState, warning: &mut Option<String>| {
                 if before.as_deref().is_some_and(|before| cut_left_bodies_unchanged(before, st)) {
-                    append_warning(warning, "the cut removes no material; check where its profile lies, the direction and the distance".into());
+                    if *operation == Operation::Join {
+                        append_warning(warning, join_adds_nothing_note(st, "check where its profile lies, the direction and the distance"));
+                    } else {
+                        append_warning(warning, "the cut removes no material; check where its profile lies, the direction and the distance".into());
+                    }
                 }
             };
             // An extrude that cuts a sheet made from surfaces leaves pockets as deep as it was drawn,
