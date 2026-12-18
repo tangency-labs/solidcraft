@@ -2702,6 +2702,14 @@ fn solve_station_body(
 ) -> Result<(GnStation, StationCurves)> {
     let law = opts.law;
     let rule = opts.rule;
+    // (the shared profile's equation stands for the heights only where one ball of one
+    // radius closes on both tubes)
+    if rule.and_then(StationRule::shared_profile).is_some() && (r[0] != r[1] || law.is_some()) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a station on a shared profile has a ball of one radius",
+        ));
+    }
     let sides = opts.sides.unwrap_or([0, 0, 0, 0]);
     let pin = opts.pin.unwrap_or(seed);
     if tr.s() > MAX_S {
