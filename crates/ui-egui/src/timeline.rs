@@ -139,6 +139,16 @@ pub(crate) fn transport_availability(app: &SolveApp, control: crate::ui_kit::His
     if info.enabled { Ok(()) } else { Err(info.disabled_reason.unwrap_or_else(|| info.label.to_owned())) }
 }
 
+/// Whether the History panel is a vertical list: anywhere but the bottom row, where it is the strip
+/// or the 2D Timeline.
+pub(crate) fn history_is_list(app: &SolveApp) -> bool {
+    app.panel_runtime().is_none_or(|runtime| {
+        !runtime.layout().layout().sections.iter().any(|section| {
+            section.location.zone() == solidcraft_engine::panels::Zone::Bottom && section.tabs.iter().any(|instance| instance.0 == "history")
+        })
+    })
+}
+
 /// The features the History controls step through: those the bottom bar shows (one component's
 /// and those inside it while the bar shows one, without the components kept out of the bar), or
 /// every feature for the History on the left or in the browser, or when Preferences > Layout
@@ -444,7 +454,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::Pattern { .. } => "pattern_circ",
         FeatureKind::Mirror { .. } => "mirror",
         FeatureKind::ConstructionPlane { plane } => construction_plane_icon(plane),
-        FeatureKind::ConstructionAxis { def } => match def {
+        FeatureKind::ConstructionAxis { def, .. } => match def {
             AxisDef::ThroughFace { .. } => "axis_through_cylinder",
             AxisDef::NormalToFace { .. } => "axis_normal_to_face",
             AxisDef::TwoPlanes { .. } => "axis_two_planes",
@@ -546,7 +556,8 @@ pub(crate) fn folder_kind_icon(app: &SolveApp, id: ObjectId) -> Option<&'static 
 }
 
 fn construction_plane_icon(plane: &PlaneRef) -> &'static str {
-    match plane {
+    // A reversed plane (#30164) shows how it is made.
+    match plane.unreversed().0 {
         PlaneRef::AtAngle { .. } => "plane_angle",
         PlaneRef::Midplane { .. } => "plane_midplane",
         PlaneRef::TwoEdges { .. } => "plane_two_edges",
@@ -2364,7 +2375,7 @@ mod tests {
             ("two_points", AxisDef::TwoPoints { a: point(), b: point() }),
             ("edge", AxisDef::Edge { edge: point() }),
         ] {
-            cases.push((format!("construct.axis.{id}"), FeatureKind::ConstructionAxis { def }));
+            cases.push((format!("construct.axis.{id}"), FeatureKind::ConstructionAxis { def, reverse: false }));
         }
         for (id, def) in [
             ("vertex", PointDef::At { point: point() }),
