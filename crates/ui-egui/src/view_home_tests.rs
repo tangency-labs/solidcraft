@@ -447,6 +447,12 @@ fn orbit_after_end_turns_about_the_framed_selection_until_a_view_change() {
     h.step(&json!({"key":"End"})).unwrap();
     h.settle();
     assert!(h.app.viewport.fitted_pivot.is_some());
+    // A CATIA middle click's centre replaces it.
+    crate::navigation::set_centred_pivot(&mut h.app, Some(Vec3::new(505.0, 5.0, 5.0)));
+    assert_eq!(h.app.viewport.fitted_pivot, None, "a middle-click centre replaces the point");
+    h.step(&json!({"key":"End"})).unwrap();
+    h.settle();
+    assert!(h.app.viewport.fitted_pivot.is_some());
     h.step(&json!({"key":"Home"})).unwrap();
     h.settle();
     assert_eq!(h.app.viewport.fitted_pivot, None, "Home lets the point go");
