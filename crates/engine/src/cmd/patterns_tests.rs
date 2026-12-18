@@ -11562,6 +11562,49 @@ fn a_pattern_of_a_pattern_of_a_later_placement_follows_that_placement_in_the_joi
     }
 }
 
+/// #34451: a pattern of a pattern that copies two placements of one part (one grounded, one on
+/// the slider) ties each chained copy to the placement its source follows: the copies of the
+/// first placement and of its copy stay put with no degree of freedom, those of the second and its
+/// copy have the second's one and move with it. Before, every chained copy of the part was tied
+/// to the first pattern's first seed.
+#[test]
+fn a_pattern_of_a_pattern_of_two_placements_of_one_part_follows_each_in_the_joint_solve() {
+    let (mut s, plate, _, first, second) = shaft_placed_twice_one_on_a_slider();
+    run(&mut s, "occurrence.ground", json!({"occurrence": first, "grounded": true}));
+    let p = json!({"occurrences": [[first], [second]], "dir1": [1, 0, 0], "count1": 2, "spacing1": 104, "name": "Shafts"});
+    let r = run(&mut s, "solid.pattern.rectangular", p);
+    let shafts = r["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {r}"));
+    assert_eq!(pattern_seeds_of(&s.doc, shafts), [first, second]);
+    let p = json!({"features": ["Shafts"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 150, "name": "Rows"});
+    let r = run(&mut s, "solid.pattern.rectangular", p);
+    let rows = r["feature"].as_u64().unwrap_or_else(|| panic!("a timeline feature: {r}"));
+    // The first, its copy, the second and its copy, each copied once more.
+    let chained = pattern_copies(&s.doc, rows);
+    assert_eq!(chained.len(), 4, "{r}");
+    let lineage = s.doc.pattern_occurrence_seeds();
+    let followed: Vec<Option<u64>> = chained.iter().map(|c| lineage.get(c).copied()).collect();
+    assert_eq!(followed, [Some(first), Some(first), Some(second), Some(second)], "{lineage:?}");
+
+    let dofs: std::collections::BTreeMap<u64, u64> = run(&mut s, "joint.list", json!({}))["dof"]
+        .as_array()
+        .expect("dof array")
+        .iter()
+        .map(|e| (e["occurrence"].as_u64().expect("occ"), e["dof"].as_u64().expect("dof")))
+        .collect();
+    assert_eq!((dofs.get(&first), dofs.get(&second)), (Some(&0), Some(&1)));
+    for (copy, want) in chained.iter().zip([0, 0, 1, 1]) {
+        assert_eq!(dofs.get(copy), Some(&want), "chained copy {copy}: {dofs:?}");
+    }
+
+    let ids: Vec<u64> = [plate, first, second].into_iter().chain(chained.iter().copied()).collect();
+    let before: Vec<f64> = ids.iter().map(|id| placed_x(&s, *id)).collect();
+    run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 50}));
+    let moved: Vec<f64> = ids.iter().zip(&before).map(|(id, b)| placed_x(&s, *id) - b).collect();
+    for (got, want) in moved.iter().zip([50.0, 0.0, 50.0, 0.0, 0.0, 50.0, 50.0]) {
+        assert!((got - want).abs() < 1e-6, "the plate, the second placement and its chained copies move 50 mm: {moved:?}");
+    }
+}
+
 /// A pattern of first placements saves no `seeds`, so a design saved before them reads and places
 /// its copies as it did: the file of a pattern of a first placement, marked as saved by a build
 /// without this change, opens to the same design, with its copies in the same places.

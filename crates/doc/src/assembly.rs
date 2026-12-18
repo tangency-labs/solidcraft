@@ -1037,8 +1037,9 @@ impl Document {
     /// Active component-pattern copies mapped to their seed occurrence id.
     /// Each copy's placement is owned by its active `FeatureKind::Pattern` feature relative to
     /// its seed (`reconcile_component_patterns`): the placement its `seeds` name for its
-    /// component; for a chained pattern (no `components`, so no `seeds`), the one the component
-    /// pattern it copies names; else the first placement of its component.
+    /// component; for a chained pattern (no `components`, so no `seeds`), the one the placement it
+    /// copies follows (else the one the component pattern it copies names); else the first
+    /// placement of its component.
     pub fn pattern_occurrence_seeds(&self) -> std::collections::BTreeMap<u64, u64> {
         if self.occurrences.is_empty() {
             return std::collections::BTreeMap::new();
@@ -1051,6 +1052,9 @@ impl Document {
             first_of.entry(o.component).or_insert(o.id);
         }
         let mut out = std::collections::BTreeMap::new();
+        // Each component pattern's placements, its seeds and its copies, in the order
+        // `reconcile_component_patterns` gathers them: a chained pattern copies them in this order.
+        let mut placed_by: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
         for (index, feature) in self.features.iter().enumerate() {
             if index >= marker || feature.suppressed {
                 continue;
@@ -1061,10 +1065,68 @@ impl Document {
             if !self.is_component_pattern(feature.id) {
                 continue;
             }
+            let per = occurrences.len().checked_div(components.len()).unwrap_or(0);
+            let mut placed = Vec::new();
+            let mut seen = std::collections::HashSet::new();
+            if components.is_empty() {
+                // A chained pattern copies each of its sources' placements in turn, as many times
+                // each: every copy follows the placement its source follows (#34451: a source
+                // pattern that copies two placements of one component has copies of each).
+                let mut sources = Vec::new();
+                for f in features {
+                    for &id in placed_by.get(&f.0).map(Vec::as_slice).unwrap_or(&[]) {
+                        if by_id.contains_key(&id) && seen.insert(id) {
+                            sources.push(id);
+                        }
+                    }
+                }
+                let each = occurrences.len().checked_div(sources.len()).unwrap_or(0);
+                let lines_up = each > 0
+                    && each.saturating_mul(sources.len()) == occurrences.len()
+                    && occurrences.iter().enumerate().all(|(i, copy)| {
+                        i.checked_div(each)
+                            .and_then(|s| sources.get(s))
+                            .is_some_and(|src| by_id.get(src).is_some() && by_id.get(src) == by_id.get(copy))
+                    });
+                if lines_up {
+                    let mut seen = std::collections::HashSet::new();
+                    for (i, &copy_id) in occurrences.iter().enumerate() {
+                        let Some(&src) = i.checked_div(each).and_then(|s| sources.get(s)) else { continue };
+                        if seen.insert(src) {
+                            placed.push(src);
+                        }
+                        let seed_id = out.get(&src).copied().unwrap_or(src);
+                        if seed_id != copy_id {
+                            out.entry(copy_id).or_insert(seed_id);
+                        }
+                        if seen.insert(copy_id) {
+                            placed.push(copy_id);
+                        }
+                    }
+                    placed_by.insert(feature.id, placed);
+                    continue;
+                }
+                // Copies that do not line up with their sources (a design changed since it was
+                // last placed) follow their component's seed, as below.
+                placed.extend(sources);
+                placed.extend(occurrences.iter().copied().filter(|id| seen.insert(*id)));
+                placed_by.insert(feature.id, placed);
+            } else {
+                for listing in 0..components.len() {
+                    let Some(seed) = self.pattern_seed_at(components, seeds, listing) else { continue };
+                    let start = listing.saturating_mul(per);
+                    let block = occurrences.get(start..start.saturating_add(per)).unwrap_or(&[]);
+                    for &id in std::iter::once(&seed.id).chain(block) {
+                        if seen.insert(id) {
+                            placed.push(id);
+                        }
+                    }
+                }
+                placed_by.insert(feature.id, placed);
+            }
             // One that lists a component twice copies each listing from its own placement: its
             // copies are a block per listing, in the order of `components` (as reconcile stores them).
             if Self::lists_a_component_twice(components) {
-                let per = occurrences.len().checked_div(components.len()).unwrap_or(0);
                 let listed: Vec<Option<(u64, u64)>> =
                     (0..components.len()).map(|l| self.pattern_seed_at(components, seeds, l).map(|o| (o.id, o.component))).collect();
                 for (i, &copy_id) in occurrences.iter().enumerate() {
