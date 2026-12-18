@@ -35,6 +35,7 @@ pub mod exact;
 pub mod extrude;
 pub mod forms;
 pub mod frame;
+pub mod glyph_layout;
 pub mod hash;
 pub mod interval;
 pub mod lean_geom;

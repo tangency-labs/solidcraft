@@ -95,12 +95,19 @@ pub fn aligned_rotation(
     Ok((rotation.rem_euclid(360.0) + by).rem_euclid(360.0))
 }
 
+/// How squarely a view looks at a plane: the absolute cosine between the view's `sight` and the
+/// plane's unit `normal`, 1 face on and 0 edge on.
+#[must_use]
+pub fn facing_cos(sight: Vec3, normal: Vec3) -> f64 {
+    sight.dot(normal).abs()
+}
+
 #[cfg(test)]
 mod tests {
     use cad_values::{Vec2, Vec3};
 
     use super::{
-        aligned_rotation, in_plane_degrees, longest_straight, paper_sight, same_sight,
+        aligned_rotation, facing_cos, in_plane_degrees, longest_straight, paper_sight, same_sight,
         turned_looking,
     };
 
@@ -156,5 +163,11 @@ mod tests {
         assert!(aligned_rotation([Vec2::ZERO; 2], false, 0.0, 0.0).is_err());
         assert!(aligned_rotation(first, false, f64::NAN, 0.0).is_err());
         assert!(aligned_rotation(first, false, 0.0, f64::INFINITY).is_err());
+    }
+
+    #[test]
+    fn facing_cos_is_one_face_on_and_zero_edge_on() {
+        assert!((facing_cos(Vec3::new(0.0, 0.0, -1.0), Vec3::Z) - 1.0).abs() < 1e-12);
+        assert!(facing_cos(Vec3::Z, Vec3::X).abs() < 1e-12);
     }
 }
