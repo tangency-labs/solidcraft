@@ -662,11 +662,17 @@ impl Frame {
 
     /// Rounded endpoint on the represented frame; never an accuracy certificate.
     pub fn point(&self, offset: f64, t: f64) -> Result<Vec2> {
+        output(self.rounded(offset, t)?)
+    }
+
+    /// The rounded point at `t` on the member at `offset`, not checked against the output range:
+    /// for comparing a stroke's ends, which are output only where they are drawn ([`output`]).
+    pub fn rounded(&self, offset: f64, t: f64) -> Result<Vec2> {
         if !offset.is_finite() || !t.is_finite() {
             return Err(UNCERTAIN);
         }
         let p = self.origin + self.normal() * offset + self.tangent * t;
-        if !p.is_finite() || p.x.abs() > MAX_LENGTH_MM || p.y.abs() > MAX_LENGTH_MM {
+        if !p.is_finite() {
             return Err(Invalid("non-finite or excessive hatch output point"));
         }
         Ok(p)
@@ -686,6 +692,14 @@ impl Frame {
             .div(self.norm_squared)?;
         Ok((t, h))
     }
+}
+
+/// `p`, where it is in the output range.
+pub(super) fn output(p: Vec2) -> Result<Vec2> {
+    if p.x.abs() > MAX_LENGTH_MM || p.y.abs() > MAX_LENGTH_MM {
+        return Err(Invalid("non-finite or excessive hatch output point"));
+    }
+    Ok(p)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

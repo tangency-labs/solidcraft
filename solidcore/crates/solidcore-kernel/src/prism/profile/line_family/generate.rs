@@ -5,7 +5,7 @@ use crate::math::Vec2;
 use crate::prism::profile::Region2;
 
 use super::budget::{Budget, Limits};
-use super::clip::{ClippedLine, Frame, PreparedRegion};
+use super::clip::{output, ClippedLine, Frame, PreparedRegion};
 use super::phase::{Dyadic, Param};
 use super::{require, Invalid, LineFamily, MAX_FAMILIES};
 
@@ -334,10 +334,12 @@ impl Cycle {
 }
 
 /// The rounded ends of the stroke between two parameters of a line, or `None` when they make no
-/// progress along it: the stroke is then shorter than the rounding of its ends.
+/// progress along it: the stroke is then shorter than the rounding of its ends. They are checked
+/// against the output range only where they are drawn ([`push_line`]): a dashed line's chord
+/// ends need not be.
 fn stroke(frame: &Frame, offset: f64, start: f64, end: f64) -> Result<Option<(Vec2, Vec2)>> {
-    let a = frame.point(offset, start)?;
-    let b = frame.point(offset, end)?;
+    let a = frame.rounded(offset, start)?;
+    let b = frame.rounded(offset, end)?;
     let progress = (b - a).dot(frame.tangent());
     if !progress.is_finite() {
         return Err(Invalid("nonfinite hatch arithmetic"));
@@ -346,6 +348,7 @@ fn stroke(frame: &Frame, offset: f64, start: f64, end: f64) -> Result<Option<(Ve
 }
 
 fn push_line((a, b): (Vec2, Vec2), budget: &mut Budget, marks: &mut Vec<Mark>) -> Result<()> {
+    let (a, b) = (output(a)?, output(b)?);
     budget.marks(1)?;
     marks
         .try_reserve(1)

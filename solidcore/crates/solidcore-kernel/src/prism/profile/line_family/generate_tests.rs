@@ -360,6 +360,17 @@ fn a_stroke_retains_boundary_endpoints_without_becoming_a_dot() {
 }
 
 #[test]
+fn a_dotted_line_is_not_refused_for_a_contact_it_does_not_paint() {
+    // The line through x0 = -65536 - 3 * 2^-36 meets the region's right side at t = 165536 +
+    // 3 * 2^-36, which rounds to 165536 + 2^-34. Its point x0 + t = 10^5 + 2^-36 is over the
+    // output limit of 10^5 mm. That contact is not painted: the one dot is at t = 2 * 82767.5.
+    let x0 = -65536.0 - 3.0 * det::powi(2.0_f64, -36);
+    let p = [family([x0, 0.0], 0.0, 2.0, &[0.0, -82_767.5])];
+    let marks = clip(&p, &region(99_998.0, -1.0, 100_000.0, 1.0)).unwrap();
+    assert_marks(&marks, &[], &[[x0 + 165_535.0, 0.0]], 0.0);
+}
+
+#[test]
 fn independent_families_keep_their_own_origins_and_phase() {
     let p = [
         family([0.0, -0.25], 0.0, 10.0, &[1.0, -1.0]),
