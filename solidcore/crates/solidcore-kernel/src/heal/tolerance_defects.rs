@@ -92,7 +92,9 @@ use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1;
-use crate::topology::brep::validation::{check_brep_local, edge_ends, BrepCheck, CheckLevel};
+use crate::topology::brep::validation::{
+    check_local_indexed, edge_ends, BrepCheck, CheckLevel, LocalIndex,
+};
 use crate::topology::edge::{self, NotifyEnv};
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3 as eu3;
@@ -1579,6 +1581,16 @@ pub(super) fn local_check(
     faces: &[FaceId],
     edges: &[EdgeId],
 ) -> Result<Option<LocalCheck>> {
+    local_check_indexed(k, b, faces, edges, &LocalIndex::default())
+}
+
+fn local_check_indexed(
+    k: &mut Kernel,
+    b: &mut Brep,
+    faces: &[FaceId],
+    edges: &[EdgeId],
+    index: &LocalIndex,
+) -> Result<Option<LocalCheck>> {
     if b.naming() == NamingScheme::Unknown {
         return Ok(None);
     }
@@ -1611,7 +1623,7 @@ pub(super) fn local_check(
             edgeuses.insert(eu);
         }
     }
-    let brep = check_brep_local(k, b, CheckLevel::Level2, &live_faces, &live_edges)?;
+    let brep = check_local_indexed(k, b, CheckLevel::Level2, &live_faces, &live_edges, index)?;
     let mut domain_bounds_failures = 0usize;
     for &f in &live_faces {
         let face = b.face(f)?;
@@ -1681,36 +1693,34 @@ pub(super) fn rebind_affected_edges(
     Ok(())
 }
 
-/// Runs `edit` on `b` with per-edit snapshot/rollback checking local check non-regression.
+/// Run a topology-preserving tolerance or trim edit, recording writes by both checks too.
 /// Returns `Ok(true)` if kept, `Ok(false)` if rolled back.
 pub(super) fn try_non_regressing_local(
     k: &mut Kernel,
     b: &mut Brep,
+    index: &LocalIndex,
     faces: &[FaceId],
     edges: &[EdgeId],
     edit: impl FnOnce(&mut Brep) -> Result<()>,
 ) -> Result<bool> {
-    b.with_rollback(
-        |b| {
-            let before = local_check(k, b, faces, edges)?;
-            match edit(b) {
-                Ok(()) => {}
-                Err(e) if is_fatal_error(&e) => return Err(e),
-                Err(_) => return Ok(false),
-            }
-            let after = match local_check(k, b, faces, edges) {
-                Ok(c) => c,
-                Err(e) if is_fatal_error(&e) => return Err(e),
-                Err(_) => return Ok(false),
-            };
-            let regressed = match (before.as_ref(), after.as_ref()) {
-                (Some(before), Some(after)) => after.regressed_from(before),
-                _ => false,
-            };
-            Ok(!regressed)
-        },
-        |r| matches!(r, Ok(true)),
-    )
+    b.with_heal_rollback(|b| {
+        let before = local_check_indexed(k, b, faces, edges, index)?;
+        match edit(b) {
+            Ok(()) => {}
+            Err(e) if is_fatal_error(&e) => return Err(e),
+            Err(_) => return Ok(false),
+        }
+        let after = match local_check_indexed(k, b, faces, edges, index) {
+            Ok(c) => c,
+            Err(e) if is_fatal_error(&e) => return Err(e),
+            Err(_) => return Ok(false),
+        };
+        let regressed = match (before.as_ref(), after.as_ref()) {
+            (Some(before), Some(after)) => after.regressed_from(before),
+            _ => false,
+        };
+        Ok(!regressed)
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -2094,7 +2104,74 @@ pub fn collapse_coincident_two_edge_faces(
     healed: &mut Healed,
 ) -> Result<bool> {
     let mut any = false;
-    for f in p1::faces(b, None)? {
+    let faces = p1::faces(b, None)?;
+    // Pre-screen two-edge faces in parallel when there are enough candidates: fast certified
+    // lower-bound rejection avoids expensive `bounds::curves` refinement on clearly separated
+    // edges, and parallel evaluation speeds up remaining candidates. Once any collapse mutates
+    // the B-rep, subsequent candidates recompute against the mutated state.
+    let mut cand_map: BTreeMap<FaceId, std::result::Result<f64, ()>> = BTreeMap::new();
+    let mut cands: Vec<(FaceId, EdgeId, EdgeId, bool, f64)> = Vec::new();
+    for &f in &faces {
+        if b.face(f).is_err() {
+            continue;
+        }
+        let Some(TwoEdgeFace {
+            keep,
+            gone,
+            reversed,
+            ..
+        }) = two_edge_face(b, f)?
+        else {
+            continue;
+        };
+        let tol = edge::tolerance(b, keep)?;
+        if !within(edge::tolerance(b, gone)?, tol) {
+            continue;
+        }
+        cands.push((f, keep, gone, reversed, tol));
+    }
+    let eval_pair = |b_ref: &Brep,
+                     keep: EdgeId,
+                     gone: EdgeId,
+                     reversed: bool,
+                     tol: f64|
+     -> std::result::Result<f64, ()> {
+        let Ok(ik) = edge::interval(b_ref, keep) else {
+            return Err(());
+        };
+        let Ok(ig) = edge::interval(b_ref, gone) else {
+            return Err(());
+        };
+        let Ok(ck) = curve_of(b_ref, keep) else {
+            return Err(());
+        };
+        let Ok(cg) = curve_of(b_ref, gone) else {
+            return Err(());
+        };
+        let rk = [ik.min(), ik.max()];
+        let rg = if reversed {
+            [ig.max(), ig.min()]
+        } else {
+            [ig.min(), ig.max()]
+        };
+        bounds::curves_within(ck, rk, cg, rg, 0.0, tol).map_err(|_| ())
+    };
+    if cands.len() >= 4 && !crate::beside::declines(k) {
+        let b_ref: &Brep = b;
+        if let Some(made) = crate::beside::work_beside(k, cands.len(), |wk, idx| {
+            let _ = wk.check_cancelled(OP);
+            let &(f, keep, gone, reversed, tol) = cands.get(idx)?;
+            Some((f, eval_pair(b_ref, keep, gone, reversed, tol)))
+        }) {
+            for (item, counted) in made {
+                k.work_counters.add_counted(&counted);
+                if let Some((f, res)) = item {
+                    cand_map.insert(f, res);
+                }
+            }
+        }
+    }
+    for f in faces {
         k.check_cancelled(OP)?;
         if b.face(f).is_err() {
             continue;
@@ -2114,24 +2191,22 @@ pub fn collapse_coincident_two_edge_faces(
             healed.refused_faces.push((f, Refusal::WouldGrow));
             continue;
         }
-        let (ik, ig) = (edge::interval(b, keep)?, edge::interval(b, gone)?);
-        let d = bounds::curves(
-            curve_of(b, keep)?,
-            [ik.min(), ik.max()],
-            curve_of(b, gone)?,
-            if reversed {
-                [ig.max(), ig.min()]
-            } else {
-                [ig.min(), ig.max()]
-            },
-        );
+        let (ik, _ig) = (edge::interval(b, keep)?, edge::interval(b, gone)?);
+        let d = if any {
+            eval_pair(b, keep, gone, reversed, tol)
+        } else {
+            match cand_map.remove(&f) {
+                Some(res) => res,
+                None => eval_pair(b, keep, gone, reversed, tol),
+            }
+        };
         let d = match d {
             Ok(d) if d <= tol => d,
             Ok(d) => {
                 healed.refused_faces.push((f, Refusal::NotCoincident(d)));
                 continue;
             }
-            Err(_) => {
+            Err(()) => {
                 healed
                     .refused_faces
                     .push((f, Refusal::NotCoincident(f64::INFINITY)));
@@ -2992,7 +3067,7 @@ fn install_trim_without_growth(
     gap: f64,
 ) -> Result<bool> {
     let tols = snapshot_tolerances(b, &[e], &[])?;
-    try_non_regressing_local(k, b, &[f], &[e], |b| {
+    try_non_regressing_local(k, b, &LocalIndex::default(), &[f], &[e], |b| {
         eu1::set_uv_trim_curve(
             b,
             holder,
@@ -3214,19 +3289,23 @@ fn ellipse_curve_to_analytic_bound(
 /// points, or a stale/non-monotonic `SmPolarConversion` table, using its exact analytic placement
 /// and radii and certifying movement from the stored conic, vertex endpoints, face gaps, and
 /// non-growing tolerances.
-fn clean_ellipse_edge(
-    k: &mut Kernel,
-    b: &mut Brep,
-    e: EdgeId,
-    env: &mut NotifyEnv<'_>,
-    healed: &mut Healed,
-) -> Result<bool> {
+enum EllipsePrep {
+    Skip,
+    Refused(Refusal),
+    Ready {
+        new_curve: Box<Curve>,
+        cut_gaps: Gaps,
+        moved: f64,
+    },
+}
+
+fn prepare_clean_ellipse_edge(k: &Kernel, b: &Brep, e: EdgeId) -> Result<EllipsePrep> {
     let CurveKind::Ellipse(el) = curve_of(b, e)?.kind() else {
-        return Ok(false);
+        return Ok(EllipsePrep::Skip);
     };
     let old_ellipse = el.clone();
     if old_ellipse.base().gw_nurb().is_none() {
-        return Ok(false);
+        return Ok(EllipsePrep::Skip);
     }
     let has_pole = old_ellipse.base().has_internal_pole(k, PIECE_POLE_TOL)?;
     let (bad_start, bad_end) = has_coincident_end_cpts(old_ellipse.base());
@@ -3235,7 +3314,7 @@ fn clean_ellipse_edge(
             .polar_converter()
             .is_current(k, &old_ellipse, None, ObjectKey(0))?;
     if !has_pole && !bad_start && !bad_end && !bad_polar {
-        return Ok(false);
+        return Ok(EllipsePrep::Skip);
     }
 
     let can = old_ellipse.canonical();
@@ -3246,7 +3325,7 @@ fn clean_ellipse_edge(
     let ry = if circle { can.radius_x } else { can.radius_y };
     let max_r = rx.abs().max(ry.abs());
     if !(rx.is_finite() && ry.is_finite() && positive(rx) && positive(ry) && positive(max_r)) {
-        return Ok(false);
+        return Ok(EllipsePrep::Skip);
     }
 
     let ivl = edge::interval(b, e)?;
@@ -3304,17 +3383,14 @@ fn clean_ellipse_edge(
         let d1 = (a1 - a0).rem_euclid(360.0);
         let d2 = (a2 - a1).rem_euclid(360.0);
         if !positive(d1) || !positive(d2) || d1 + d2 > 360.0 + 1e-6 {
-            return Ok(false);
+            return Ok(EllipsePrep::Skip);
         }
         let span = (d1 + d2).min(360.0 - 1e-9);
         (a0, a0 + span, 0.0)
     };
 
     if !within(seam_snap, tol) {
-        healed
-            .refused_edges
-            .push((e, Refusal::PieceTooLong(seam_snap)));
-        return Ok(false);
+        return Ok(EllipsePrep::Refused(Refusal::PieceTooLong(seam_snap)));
     }
 
     let (placement, deg_ivl) = if full_turn && circle {
@@ -3388,7 +3464,7 @@ fn clean_ellipse_edge(
     };
 
     if rebuilt.base().gw_nurb().is_none() {
-        return Ok(false);
+        return Ok(EllipsePrep::Skip);
     }
     let (new_bad_s, new_bad_e) = has_coincident_end_cpts(rebuilt.base());
     if rebuilt.base().has_internal_pole(k, PIECE_POLE_TOL)?
@@ -3399,7 +3475,7 @@ fn clean_ellipse_edge(
                 .polar_converter()
                 .is_current(k, &rebuilt, None, ObjectKey(0))?)
     {
-        return Ok(false);
+        return Ok(EllipsePrep::Skip);
     }
 
     let new_curve = Curve::from(rebuilt.clone());
@@ -3410,7 +3486,15 @@ fn clean_ellipse_edge(
     let new_c = Curve::from(rebuilt.base().clone());
     let mut certified_moved: Option<f64> = None;
     for new_range in [[range.min(), range.max()], [range.max(), range.min()]] {
-        if let Ok(d) = bounds::curves(&old_c, [ivl.min(), ivl.max()], &new_c, new_range) {
+        let reject = certified_moved.map_or(tol, |prev| prev.min(tol));
+        if let Ok(d) = bounds::curves_within(
+            &old_c,
+            [ivl.min(), ivl.max()],
+            &new_c,
+            new_range,
+            0.0,
+            reject,
+        ) {
             if d.is_finite() {
                 certified_moved = Some(certified_moved.map_or(d, |prev| prev.min(d)));
             }
@@ -3461,32 +3545,54 @@ fn clean_ellipse_edge(
         }
     }
     let Some(certified_moved) = certified_moved else {
-        healed.refused_edges.push((e, Refusal::NotEnclosed));
-        return Ok(false);
+        return Ok(EllipsePrep::Refused(Refusal::NotEnclosed));
     };
     let moved = next_up(certified_moved.max(seam_snap));
     if !within(moved, tol) {
-        healed.refused_edges.push((e, Refusal::PieceTooLong(moved)));
-        return Ok(false);
+        return Ok(EllipsePrep::Refused(Refusal::PieceTooLong(moved)));
     }
 
     // Ensure the rebuilt curve passes end/face certificates.
     let cut_gaps = match face_gaps(k, b, e, &new_curve)? {
         Ok(g) => g,
         Err((f, gap)) => {
-            healed.refused_edges.push((e, Refusal::CutOffFace(f, gap)));
-            return Ok(false);
+            return Ok(EllipsePrep::Refused(Refusal::CutOffFace(f, gap)));
         }
     };
     for (x_v, at) in [(sv, range.min()), (ev, range.max())] {
         if let Err(d) = end_on_vertex(b, x_v, &new_curve, at)? {
-            healed.refused_edges.push((e, Refusal::CutEnd(d)));
-            return Ok(false);
+            return Ok(EllipsePrep::Refused(Refusal::CutEnd(d)));
         }
     }
-
-    let check_faces = affected_faces(b, &[e], &[])?;
     let _ = &mut rebuilt;
+    Ok(EllipsePrep::Ready {
+        new_curve: Box::new(new_curve),
+        cut_gaps,
+        moved,
+    })
+}
+
+fn apply_clean_ellipse_edge(
+    k: &mut Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    prep: EllipsePrep,
+    env: &mut NotifyEnv<'_>,
+    healed: &mut Healed,
+) -> Result<bool> {
+    let (new_curve, cut_gaps, moved) = match prep {
+        EllipsePrep::Skip => return Ok(false),
+        EllipsePrep::Refused(why) => {
+            healed.refused_edges.push((e, why));
+            return Ok(false);
+        }
+        EllipsePrep::Ready {
+            new_curve,
+            cut_gaps,
+            moved,
+        } => (*new_curve, cut_gaps, moved),
+    };
+    let check_faces = affected_faces(b, &[e], &[])?;
     match try_certified_edit(
         k,
         b,
@@ -3645,18 +3751,379 @@ fn trim_is_clean(
     Ok(true)
 }
 
+/// A direct 2D UV trim cleanup whose pass-1 curve-pair bound stopped early once certified within
+/// `target_3d`. Its exact bound is refined only if `coarse_bound_3d` could raise `largest_bound`.
+struct EarlyTrimBound {
+    cut_piece_idx: usize,
+    coarse_bound_3d: f64,
+    orig_trim: BSplineCurve,
+    reparamed: BSplineCurve,
+    lip: Ivl,
+    net2: Ivl,
+}
+
+type DirectTrimResult = (Curve, f64, Option<(BSplineCurve, BSplineCurve, Ivl, Ivl)>);
+
 /// Cleans 2D UV trim B-splines failing `SmBSplineCurve::Test #15` (measured on their face's
 /// surface) or `#3 / #4` (coincident end control points) without growing any edge or vertex
 /// tolerance.
-fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) -> Result<bool> {
+enum TrimCleanupPrep {
+    Clean,
+    Planar { curve: Box<Curve>, gap: f64 },
+    Direct(Box<DirectTrimResult>),
+    Refused(Option<Refusal>),
+}
+
+/// Computes the largest UV-space acceptance bound `accept_uv` such that
+/// `(lip * accept_uv + net2).hi <= target_3d` (outward-rounded).
+fn uv_accept_threshold(lip: Ivl, net2: Ivl, target_3d: f64) -> f64 {
+    let avail_lo = (Ivl::from(target_3d) - net2).lo;
+    let mut accept_uv = if positive(avail_lo) && lip.hi.is_finite() && lip.hi > 0.0 {
+        (avail_lo / lip.hi) * 0.99
+    } else {
+        0.0
+    };
+    while accept_uv > 0.0 && !within((lip * Ivl::from(accept_uv) + net2).hi, target_3d) {
+        accept_uv *= 0.5;
+        if accept_uv < 1e-30 {
+            accept_uv = 0.0;
+        }
+    }
+    accept_uv
+}
+
+fn trim_uv_diff_within(
+    orig_trim: &BSplineCurve,
+    reparamed: &BSplineCurve,
+    accept_uv: f64,
+    reject_uv: f64,
+) -> Result<f64> {
+    let orig_ivl = orig_trim.natural_interval();
+    let (orig_t0, orig_t1) = (orig_ivl.min(), orig_ivl.max());
+    let orig_c = Curve::from(orig_trim.clone());
+    let rep_c = Curve::from(reparamed.clone());
+    let mut cuts = vec![orig_t0, orig_t1];
+    for &u in orig_trim
+        .nurb_ref()?
+        .knots()
+        .iter()
+        .chain(reparamed.nurb_ref()?.knots().iter())
+    {
+        if orig_t0 < u && u < orig_t1 {
+            cuts.push(u);
+        }
+    }
+    cuts.sort_by(f64::total_cmp);
+    cuts.dedup();
+    let mut max_diff = 0.0_f64;
+    for pair in cuts.windows(2) {
+        let &[ta, tb] = pair else {
+            continue;
+        };
+        if ta < tb {
+            let d =
+                bounds::curves_within(&orig_c, [ta, tb], &rep_c, [ta, tb], accept_uv, reject_uv)?;
+            max_diff = max_diff.max(d);
+            if max_diff > reject_uv {
+                break;
+            }
+        }
+    }
+    Ok(max_diff)
+}
+
+fn prepare_direct_trim_cleanup(
+    k: &Kernel,
+    orig_trim: &BSplineCurve,
+    surface: &Surface,
+    face_domain: &Extent2d,
+    edge_tol: f64,
+    closed: [bool; 2],
+    skip: [bool; 2],
+) -> Result<(Option<DirectTrimResult>, Option<Refusal>)> {
+    let mut refusal: Option<Refusal> = None;
+    let orig_ivl = orig_trim.natural_interval();
+    let (orig_t0, orig_t1) = (orig_ivl.min(), orig_ivl.max());
+    let metric = orig_trim.trim_metric_matrix(k, Some(surface))?;
+    if let Some((lu, lv, net_eps)) = surface_uv_lipschitz(k, surface, face_domain, &[orig_trim])? {
+        let budget_3d =
+            (Ivl::from(GAP_SHARE) * Ivl::from(edge_tol) - Ivl::from(2.0) * Ivl::from(net_eps)).lo;
+        if positive(budget_3d) {
+            let max_l = lu.max(lv).max(1e-12);
+            let uv_budget = budget_3d / (2.0 * max_l);
+            let mut work_bs = orig_trim.clone();
+            let mut uv_moved = 0.0_f64;
+            let mut edited = false;
+            let max_rounds = work_bs.nurb_ref()?.knots().len();
+            for _ in 0..max_rounds {
+                k.check_cancelled(OP)?;
+                let cur_nurb = work_bs.nurb_ref()?.clone();
+                let rational = work_bs.is_rational()?;
+                let step = if let Some(res) = cut_one_piece_in(&cur_nurb, rational, 2, metric)? {
+                    Some(res)
+                } else if work_bs.trim_has_internal_pole(k, Some(surface), PIECE_POLE_TOL)? {
+                    clean_non_c0_internal_pole(k, &work_bs, uv_budget, 2, metric, Some(surface))?
+                } else {
+                    None
+                };
+                let Some((next_c, step_uv)) = step else {
+                    break;
+                };
+                let next_uv = next_up(uv_moved + step_uv);
+                if !within(next_uv, uv_budget) {
+                    refusal = Some(Refusal::PieceTooLong(next_up(
+                        (Ivl::from(max_l) * Ivl::from(next_uv)
+                            + Ivl::from(2.0) * Ivl::from(net_eps))
+                        .hi,
+                    )));
+                    break;
+                }
+                if let CurveKind::BSpline(nbs) = next_c.kind() {
+                    work_bs = nbs.clone();
+                    uv_moved = next_uv;
+                    edited = true;
+                } else {
+                    break;
+                }
+            }
+            let (now_s, now_e) = has_coincident_end_cpts(&work_bs);
+            if (now_s && !skip[0]) || (now_e && !skip[1]) {
+                match trim_coincident_end_pair(
+                    k,
+                    &work_bs,
+                    (uv_budget - uv_moved).max(0.0),
+                    2,
+                    Some(surface),
+                    now_s && !skip[0],
+                    now_e && !skip[1],
+                )? {
+                    EndTrimOutcome::Trimmed(next_c, step_uv) => {
+                        if let CurveKind::BSpline(nbs) = next_c.kind() {
+                            work_bs = nbs.clone();
+                            edited = true;
+                        }
+                        let _ = step_uv;
+                    }
+                    EndTrimOutcome::OverBudget(step_uv) => {
+                        refusal = Some(Refusal::PieceTooLong(next_up(
+                            (Ivl::from(max_l) * Ivl::from(uv_moved + step_uv)
+                                + Ivl::from(2.0) * Ivl::from(net_eps))
+                            .hi,
+                        )));
+                    }
+                    EndTrimOutcome::None => {}
+                }
+            }
+            if edited {
+                let mut reparamed = work_bs.clone();
+                let reparam_ok = reparamed
+                    .get_or_create_gw_nurb()
+                    .and_then(|rn| rn.reparam_to_interval(NurbsInterval::new(orig_t0, orig_t1)))
+                    .is_ok()
+                    && reparamed.natural_interval() == orig_ivl;
+                if reparam_ok {
+                    if let Some((lu2, lv2, net_eps2)) =
+                        surface_uv_lipschitz(k, surface, face_domain, &[orig_trim, &reparamed])?
+                    {
+                        let lip = (Ivl::from(lu2) * Ivl::from(lu2)
+                            + Ivl::from(lv2) * Ivl::from(lv2))
+                        .sqrt();
+                        let target_3d = GAP_SHARE * edge_tol;
+                        let net2 = Ivl::from(2.0) * Ivl::from(net_eps2);
+                        let accept_uv = uv_accept_threshold(lip, net2, target_3d);
+                        let avail_hi = (Ivl::from(target_3d) - net2).hi;
+                        let reject_uv = if !positive(avail_hi) {
+                            0.0
+                        } else if lip.lo.is_finite() && lip.lo > 0.0 {
+                            let cand = (avail_hi / lip.lo) * 1.01;
+                            if cand.is_finite()
+                                && !within((lip * Ivl::from(cand) + net2).lo, target_3d)
+                            {
+                                cand
+                            } else {
+                                f64::INFINITY
+                            }
+                        } else {
+                            f64::INFINITY
+                        };
+                        let uv_diff_res: Result<f64> = if within(net2.hi, target_3d) {
+                            trim_uv_diff_within(orig_trim, &reparamed, accept_uv, reject_uv)
+                        } else {
+                            Ok(0.0)
+                        };
+                        if let Ok(uv_diff) = uv_diff_res {
+                            let bound_3d = (lip * Ivl::from(uv_diff) + net2).hi;
+                            if bound_3d.is_finite() && within(bound_3d, target_3d) {
+                                if trim_is_clean(k, &reparamed, surface, face_domain, closed, skip)?
+                                {
+                                    let early = (accept_uv > 0.0 && uv_diff > 0.0)
+                                        .then(|| (orig_trim.clone(), reparamed.clone(), lip, net2));
+                                    return Ok((
+                                        Some((Curve::from(reparamed), bound_3d, early)),
+                                        refusal,
+                                    ));
+                                }
+                            } else if bound_3d.is_finite() {
+                                refusal = Some(Refusal::PieceTooLong(bound_3d));
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            refusal = Some(Refusal::PieceTooLong(next_up(2.0 * net_eps)));
+        }
+    }
+    Ok((None, refusal))
+}
+
+fn prepare_clean_degenerate_trim(
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    holder: EdgeuseId,
+    f: FaceId,
+) -> Result<TrimCleanupPrep> {
+    k.check_cancelled(OP)?;
+    let (trim_opt, _) = eu1::uv_trim_curve(b, holder)?;
+    let Some(trim_curve) = trim_opt else {
+        return Ok(TrimCleanupPrep::Clean);
+    };
+    let CurveKind::BSpline(orig_trim_ref) = trim_curve.kind() else {
+        return Ok(TrimCleanupPrep::Clean);
+    };
+    let orig_trim = orig_trim_ref.clone();
+    let orig_trim = &orig_trim;
+    let face_rec = b.face(f)?;
+    let face_domain = face_rec.uv_domain;
+    let Some(surface) = face_rec.surface.clone() else {
+        return Ok(TrimCleanupPrep::Clean);
+    };
+    let edge_tol = edge::tolerance(b, e)?;
+    let ends = edge_ends(k, b, e)?;
+
+    let has_pole = orig_trim.trim_has_internal_pole(k, Some(&surface), PIECE_POLE_TOL)?;
+    let (bad_s, bad_e) = has_coincident_end_cpts(orig_trim);
+    let skip_s = if bad_s {
+        let p0 = orig_trim
+            .nurb_ref()?
+            .cpts()
+            .first()
+            .copied()
+            .map(to_euclid)
+            .unwrap_or_default();
+        is_zero_speed_tangent_end(
+            orig_trim,
+            0,
+            EFF_ZERO * (1.0 + p0.max_dimension()),
+            Some(&ends),
+        )?
+    } else {
+        false
+    };
+    let skip_e = if bad_e {
+        let pn = orig_trim
+            .nurb_ref()?
+            .cpts()
+            .last()
+            .copied()
+            .map(to_euclid)
+            .unwrap_or_default();
+        is_zero_speed_tangent_end(
+            orig_trim,
+            1,
+            EFF_ZERO * (1.0 + pn.max_dimension()),
+            Some(&ends),
+        )?
+    } else {
+        false
+    };
+    let fix_s = bad_s && !skip_s;
+    let fix_e = bad_e && !skip_e;
+    if !has_pole && !fix_s && !fix_e {
+        return Ok(TrimCleanupPrep::Clean);
+    }
+
+    let dom = surface.natural_uv_domain_with_nurb(k)?;
+    let closed_u = surface
+        .is_closed(k, &dom, SurfParamType::U, Some(edge_tol), false)?
+        .0;
+    let closed_v = surface
+        .is_closed(k, &dom, SurfParamType::V, Some(edge_tol), false)?
+        .0;
+
+    let mut refusal: Option<Refusal> = None;
+
+    // 1. Exact planar trim projection when the face is a plane.
+    if let Some(map) = plane_map(k, &surface, &face_domain)? {
+        if let Some(trimmed) = edge::create_trimmed_nurbs_curve(k, b, e)? {
+            if let Some(mut planar_c) = planar_trim(&trimmed, &map)? {
+                let orig_ivl = orig_trim.natural_interval();
+                if let CurveKind::BSpline(pbs) = planar_c.kind_mut() {
+                    if let Ok(pn) = pbs.get_or_create_gw_nurb() {
+                        let _ = pn.reparam_to_interval(NurbsInterval::new(
+                            orig_ivl.min(),
+                            orig_ivl.max(),
+                        ));
+                    }
+                }
+                if let CurveKind::BSpline(pbs) = planar_c.kind() {
+                    if trim_is_clean(
+                        k,
+                        pbs,
+                        &surface,
+                        &face_domain,
+                        [closed_u, closed_v],
+                        [skip_s, skip_e],
+                    )? {
+                        match face_gaps(k, b, e, &trimmed)? {
+                            Ok(gaps) => {
+                                if let Some((_, g)) = gaps.iter().find(|(gf, _)| *gf == f) {
+                                    return Ok(TrimCleanupPrep::Planar {
+                                        curve: Box::new(planar_c),
+                                        gap: *g,
+                                    });
+                                }
+                            }
+                            Err((gf, g)) => {
+                                refusal = Some(Refusal::CutOffFace(gf, g));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Direct certified 2D B-spline cleanup (cuts/knot removal/end trim + reparam).
+    let (direct, direct_refusal) = prepare_direct_trim_cleanup(
+        k,
+        orig_trim,
+        &surface,
+        &face_domain,
+        edge_tol,
+        [closed_u, closed_v],
+        [skip_s, skip_e],
+    )?;
+    if let Some(direct) = direct {
+        Ok(TrimCleanupPrep::Direct(Box::new(direct)))
+    } else {
+        Ok(TrimCleanupPrep::Refused(direct_refusal.or(refusal)))
+    }
+}
+
+fn clean_degenerate_trims(
+    k: &mut Kernel,
+    b: &mut Brep,
+    healed: &mut Healed,
+    early_trims: &mut Vec<EarlyTrimBound>,
+) -> Result<bool> {
     let mut any = false;
     let mut seen_holders: BTreeSet<EdgeuseId> = BTreeSet::new();
+    let mut holders: Vec<(EdgeId, EdgeuseId, FaceId)> = Vec::new();
     for e in p1::edges(b, None)? {
         k.check_cancelled(OP)?;
-        let edge_tol = edge::tolerance(b, e)?;
-        let ends = edge_ends(k, b, e)?;
         for eu in edge::edgeuses(b, e, None, None)? {
-            k.check_cancelled(OP)?;
             let (trim_opt, holder_opt) = eu1::uv_trim_curve(b, eu)?;
             let Some(holder) = holder_opt else {
                 continue;
@@ -3667,306 +4134,217 @@ fn clean_degenerate_trims(k: &mut Kernel, b: &mut Brep, healed: &mut Healed) -> 
             let Some(trim_curve) = trim_opt else {
                 continue;
             };
-            let CurveKind::BSpline(orig_trim_ref) = trim_curve.kind() else {
+            if !matches!(trim_curve.kind(), CurveKind::BSpline(_)) {
                 continue;
-            };
-            let orig_trim = orig_trim_ref.clone();
-            let orig_trim = &orig_trim;
+            }
             let Some(f) = eu1::face(b, holder)? else {
                 continue;
             };
-            let face_rec = b.face(f)?;
-            let face_domain = face_rec.uv_domain;
-            let Some(surface) = face_rec.surface.clone() else {
-                continue;
-            };
-
-            let has_pole = orig_trim.trim_has_internal_pole(k, Some(&surface), PIECE_POLE_TOL)?;
-            let (bad_s, bad_e) = has_coincident_end_cpts(orig_trim);
-            let skip_s = if bad_s {
-                let p0 = orig_trim
-                    .nurb_ref()?
-                    .cpts()
-                    .first()
-                    .copied()
-                    .map(to_euclid)
-                    .unwrap_or_default();
-                is_zero_speed_tangent_end(
-                    orig_trim,
-                    0,
-                    EFF_ZERO * (1.0 + p0.max_dimension()),
-                    Some(&ends),
-                )?
-            } else {
-                false
-            };
-            let skip_e = if bad_e {
-                let pn = orig_trim
-                    .nurb_ref()?
-                    .cpts()
-                    .last()
-                    .copied()
-                    .map(to_euclid)
-                    .unwrap_or_default();
-                is_zero_speed_tangent_end(
-                    orig_trim,
-                    1,
-                    EFF_ZERO * (1.0 + pn.max_dimension()),
-                    Some(&ends),
-                )?
-            } else {
-                false
-            };
-            let fix_s = bad_s && !skip_s;
-            let fix_e = bad_e && !skip_e;
-            if !has_pole && !fix_s && !fix_e {
+            if b.face(f)?.surface.is_none() {
                 continue;
             }
+            holders.push((e, holder, f));
+        }
+    }
 
-            let dom = surface.natural_uv_domain_with_nurb(k)?;
-            let closed_u = surface
-                .is_closed(k, &dom, SurfParamType::U, Some(edge_tol), false)?
-                .0;
-            let closed_v = surface
-                .is_closed(k, &dom, SurfParamType::V, Some(edge_tol), false)?
-                .0;
-
-            let mut replaced_bound: Option<f64> = None;
-            let mut refusal: Option<Refusal> = None;
-
-            // 1. Exact planar trim projection when the face is a plane.
-            if let Some(map) = plane_map(k, &surface, &face_domain)? {
-                if let Some(trimmed) = edge::create_trimmed_nurbs_curve(k, b, e)? {
-                    if let Some(mut planar_c) = planar_trim(&trimmed, &map)? {
-                        let orig_ivl = orig_trim.natural_interval();
-                        if let CurveKind::BSpline(pbs) = planar_c.kind_mut() {
-                            if let Ok(pn) = pbs.get_or_create_gw_nurb() {
-                                let _ = pn.reparam_to_interval(NurbsInterval::new(
-                                    orig_ivl.min(),
-                                    orig_ivl.max(),
-                                ));
-                            }
-                        }
-                        if let CurveKind::BSpline(pbs) = planar_c.kind() {
-                            if trim_is_clean(
-                                k,
-                                pbs,
-                                &surface,
-                                &face_domain,
-                                [closed_u, closed_v],
-                                [skip_s, skip_e],
-                            )? {
-                                match face_gaps(k, b, e, &trimmed)? {
-                                    Ok(gaps) => {
-                                        if let Some((_, g)) = gaps.iter().find(|(gf, _)| *gf == f) {
-                                            if install_trim_without_growth(
-                                                k, b, e, f, holder, planar_c, *g,
-                                            )? {
-                                                replaced_bound = Some(*g);
-                                            }
-                                        }
-                                    }
-                                    Err((gf, g)) => {
-                                        refusal = Some(Refusal::CutOffFace(gf, g));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
+    let prepped: Vec<TrimCleanupPrep> = if holders.len() >= 8 && !crate::beside::declines(k) {
+        let b_ref: &Brep = b;
+        if let Some(made) = crate::beside::work_beside(k, holders.len(), |wk, idx| {
+            let Some(&(e, holder, f)) = holders.get(idx) else {
+                return Ok(TrimCleanupPrep::Clean);
+            };
+            prepare_clean_degenerate_trim(wk, b_ref, e, holder, f)
+        }) {
+            let mut out = Vec::with_capacity(holders.len());
+            for (res, counted) in made {
+                k.work_counters.add_counted(&counted);
+                out.push(res?);
             }
+            out
+        } else {
+            let mut out = Vec::with_capacity(holders.len());
+            for &(e, holder, f) in &holders {
+                out.push(prepare_clean_degenerate_trim(k, b, e, holder, f)?);
+            }
+            out
+        }
+    } else {
+        let mut out = Vec::with_capacity(holders.len());
+        for &(e, holder, f) in &holders {
+            out.push(prepare_clean_degenerate_trim(k, b, e, holder, f)?);
+        }
+        out
+    };
 
-            // 2. Direct certified 2D B-spline cleanup (cuts/knot removal/end trim + reparam).
-            if replaced_bound.is_none() {
-                let orig_ivl = orig_trim.natural_interval();
-                let (orig_t0, orig_t1) = (orig_ivl.min(), orig_ivl.max());
-                let metric = orig_trim.trim_metric_matrix(k, Some(&surface))?;
-                if let Some((lu, lv, net_eps)) =
-                    surface_uv_lipschitz(k, &surface, &face_domain, &[orig_trim])?
-                {
-                    let budget_3d = (Ivl::from(GAP_SHARE) * Ivl::from(edge_tol)
-                        - Ivl::from(2.0) * Ivl::from(net_eps))
-                    .lo;
-                    if positive(budget_3d) {
-                        let max_l = lu.max(lv).max(1e-12);
-                        let uv_budget = budget_3d / (2.0 * max_l);
-                        let mut work_bs = orig_trim.clone();
-                        let mut uv_moved = 0.0_f64;
-                        let mut edited = false;
-                        let max_rounds = work_bs.nurb_ref()?.knots().len();
-                        for _ in 0..max_rounds {
-                            k.check_cancelled(OP)?;
-                            let cur_nurb = work_bs.nurb_ref()?.clone();
-                            let rational = work_bs.is_rational()?;
-                            let step = if let Some(res) =
-                                cut_one_piece_in(&cur_nurb, rational, 2, metric)?
-                            {
-                                Some(res)
-                            } else if work_bs.trim_has_internal_pole(
-                                k,
-                                Some(&surface),
-                                PIECE_POLE_TOL,
-                            )? {
-                                clean_non_c0_internal_pole(
-                                    k,
-                                    &work_bs,
-                                    uv_budget,
-                                    2,
-                                    metric,
-                                    Some(&surface),
-                                )?
-                            } else {
-                                None
-                            };
-                            let Some((next_c, step_uv)) = step else {
-                                break;
-                            };
-                            let next_uv = next_up(uv_moved + step_uv);
-                            if !within(next_uv, uv_budget) {
-                                refusal = Some(Refusal::PieceTooLong(next_up(
-                                    (Ivl::from(max_l) * Ivl::from(next_uv)
-                                        + Ivl::from(2.0) * Ivl::from(net_eps))
-                                    .hi,
-                                )));
-                                break;
-                            }
-                            if let CurveKind::BSpline(nbs) = next_c.kind() {
-                                work_bs = nbs.clone();
-                                uv_moved = next_uv;
-                                edited = true;
-                            } else {
-                                break;
-                            }
-                        }
-                        let (now_s, now_e) = has_coincident_end_cpts(&work_bs);
-                        if (now_s && !skip_s) || (now_e && !skip_e) {
-                            match trim_coincident_end_pair(
-                                k,
-                                &work_bs,
-                                (uv_budget - uv_moved).max(0.0),
-                                2,
-                                Some(&surface),
-                                now_s && !skip_s,
-                                now_e && !skip_e,
-                            )? {
-                                EndTrimOutcome::Trimmed(next_c, step_uv) => {
-                                    if let CurveKind::BSpline(nbs) = next_c.kind() {
-                                        work_bs = nbs.clone();
-                                        edited = true;
-                                    }
-                                    let _ = step_uv;
-                                }
-                                EndTrimOutcome::OverBudget(step_uv) => {
-                                    refusal = Some(Refusal::PieceTooLong(next_up(
-                                        (Ivl::from(max_l) * Ivl::from(uv_moved + step_uv)
-                                            + Ivl::from(2.0) * Ivl::from(net_eps))
-                                        .hi,
-                                    )));
-                                }
-                                EndTrimOutcome::None => {}
-                            }
-                        }
-                        if edited {
-                            let mut reparamed = work_bs.clone();
-                            let reparam_ok = reparamed
-                                .get_or_create_gw_nurb()
-                                .and_then(|rn| {
-                                    rn.reparam_to_interval(NurbsInterval::new(orig_t0, orig_t1))
-                                })
-                                .is_ok()
-                                && reparamed.natural_interval() == orig_ivl;
-                            if reparam_ok {
-                                let uv_diff_res: Result<f64> = (|| {
-                                    let orig_c = Curve::from(orig_trim.clone());
-                                    let rep_c = Curve::from(reparamed.clone());
-                                    let mut cuts = vec![orig_t0, orig_t1];
-                                    for &u in orig_trim
-                                        .nurb_ref()?
-                                        .knots()
-                                        .iter()
-                                        .chain(reparamed.nurb_ref()?.knots().iter())
-                                    {
-                                        if orig_t0 < u && u < orig_t1 {
-                                            cuts.push(u);
-                                        }
-                                    }
-                                    cuts.sort_by(f64::total_cmp);
-                                    cuts.dedup();
-                                    let mut max_diff = 0.0_f64;
-                                    for pair in cuts.windows(2) {
-                                        let &[ta, tb] = pair else {
-                                            continue;
-                                        };
-                                        if ta < tb {
-                                            let d = bounds::curves(
-                                                &orig_c,
-                                                [ta, tb],
-                                                &rep_c,
-                                                [ta, tb],
-                                            )?;
-                                            max_diff = max_diff.max(d);
-                                        }
-                                    }
-                                    Ok(max_diff)
-                                })();
-                                if let Ok(uv_diff) = uv_diff_res {
-                                    if let Some((lu2, lv2, net_eps2)) = surface_uv_lipschitz(
-                                        k,
-                                        &surface,
-                                        &face_domain,
-                                        &[orig_trim, &reparamed],
-                                    )? {
-                                        let lip = (Ivl::from(lu2) * Ivl::from(lu2)
-                                            + Ivl::from(lv2) * Ivl::from(lv2))
-                                        .sqrt();
-                                        let bound_3d = (lip * Ivl::from(uv_diff)
-                                            + Ivl::from(2.0) * Ivl::from(net_eps2))
-                                        .hi;
-                                        if bound_3d.is_finite()
-                                            && within(bound_3d, GAP_SHARE * edge_tol)
-                                        {
-                                            if trim_is_clean(
-                                                k,
-                                                &reparamed,
-                                                &surface,
-                                                &face_domain,
-                                                [closed_u, closed_v],
-                                                [skip_s, skip_e],
-                                            )? && install_trim_without_growth(
-                                                k,
-                                                b,
-                                                e,
-                                                f,
-                                                holder,
-                                                Curve::from(reparamed),
-                                                0.0,
-                                            )? {
-                                                replaced_bound = Some(bound_3d);
-                                            }
-                                        } else if bound_3d.is_finite() {
-                                            refusal = Some(Refusal::PieceTooLong(bound_3d));
-                                        }
-                                    }
-                                }
-                            }
+    for ((e, holder, f), prep) in holders.into_iter().zip(prepped) {
+        k.check_cancelled(OP)?;
+        let (replaced_bound, early_refine, refusal) = match prep {
+            TrimCleanupPrep::Clean => continue,
+            TrimCleanupPrep::Planar { curve, gap } => {
+                if install_trim_without_growth(k, b, e, f, holder, *curve, gap)? {
+                    (Some(gap), None, None)
+                } else {
+                    // Rare fallback: planar trim was refused by `install_trim_without_growth`;
+                    // run direct cleanup on the original trim identically to serial.
+                    let (trim_opt, _) = eu1::uv_trim_curve(b, holder)?;
+                    let Some(trim_curve) = trim_opt else {
+                        continue;
+                    };
+                    let CurveKind::BSpline(orig_trim_ref) = trim_curve.kind() else {
+                        continue;
+                    };
+                    let orig_trim = orig_trim_ref.clone();
+                    let face_rec = b.face(f)?;
+                    let face_domain = face_rec.uv_domain;
+                    let Some(surface) = face_rec.surface.clone() else {
+                        continue;
+                    };
+                    let edge_tol = edge::tolerance(b, e)?;
+                    let ends = edge_ends(k, b, e)?;
+                    let (bad_s, bad_e) = has_coincident_end_cpts(&orig_trim);
+                    let skip_s = if bad_s {
+                        let p0 = orig_trim
+                            .nurb_ref()?
+                            .cpts()
+                            .first()
+                            .copied()
+                            .map(to_euclid)
+                            .unwrap_or_default();
+                        is_zero_speed_tangent_end(
+                            &orig_trim,
+                            0,
+                            EFF_ZERO * (1.0 + p0.max_dimension()),
+                            Some(&ends),
+                        )?
+                    } else {
+                        false
+                    };
+                    let skip_e = if bad_e {
+                        let pn = orig_trim
+                            .nurb_ref()?
+                            .cpts()
+                            .last()
+                            .copied()
+                            .map(to_euclid)
+                            .unwrap_or_default();
+                        is_zero_speed_tangent_end(
+                            &orig_trim,
+                            1,
+                            EFF_ZERO * (1.0 + pn.max_dimension()),
+                            Some(&ends),
+                        )?
+                    } else {
+                        false
+                    };
+                    let dom = surface.natural_uv_domain_with_nurb(k)?;
+                    let closed_u = surface
+                        .is_closed(k, &dom, SurfParamType::U, Some(edge_tol), false)?
+                        .0;
+                    let closed_v = surface
+                        .is_closed(k, &dom, SurfParamType::V, Some(edge_tol), false)?
+                        .0;
+                    let (direct, dr) = prepare_direct_trim_cleanup(
+                        k,
+                        &orig_trim,
+                        &surface,
+                        &face_domain,
+                        edge_tol,
+                        [closed_u, closed_v],
+                        [skip_s, skip_e],
+                    )?;
+                    if let Some((dc, db, de)) = direct {
+                        if install_trim_without_growth(k, b, e, f, holder, dc, 0.0)? {
+                            (Some(db), de, None)
+                        } else {
+                            (None, None, dr)
                         }
                     } else {
-                        refusal = Some(Refusal::PieceTooLong(next_up(2.0 * net_eps)));
+                        (None, None, dr)
                     }
                 }
             }
-
-            if let Some(bound) = replaced_bound {
-                healed.cut_pieces.push((e, bound));
-                any = true;
-            } else if !healed.refused_edges.iter().any(|(re, _)| *re == e) {
-                healed
-                    .refused_edges
-                    .push((e, refusal.unwrap_or(Refusal::NotEnclosed)));
+            TrimCleanupPrep::Direct(direct) => {
+                let (curve, bound_3d, early_refine) = *direct;
+                if install_trim_without_growth(k, b, e, f, holder, curve, 0.0)? {
+                    (Some(bound_3d), early_refine, None)
+                } else {
+                    (None, None, None)
+                }
             }
+            TrimCleanupPrep::Refused(r) => (None, None, r),
+        };
+        if let Some(bound) = replaced_bound {
+            let idx = healed.cut_pieces.len();
+            healed.cut_pieces.push((e, bound));
+            if let Some((orig_trim, reparamed, lip, net2)) = early_refine {
+                early_trims.push(EarlyTrimBound {
+                    cut_piece_idx: idx,
+                    coarse_bound_3d: bound,
+                    orig_trim,
+                    reparamed,
+                    lip,
+                    net2,
+                });
+            }
+            any = true;
+        } else if !healed.refused_edges.iter().any(|(re, _)| *re == e) {
+            healed
+                .refused_edges
+                .push((e, refusal.unwrap_or(Refusal::NotEnclosed)));
         }
     }
     Ok(any)
+}
+
+/// Refines only those early-accepted direct UV trim bounds whose coarse pass-1 upper bound
+/// strictly exceeds the running `floor_bound` of all other certified edits, guaranteeing the
+/// exact bit-for-bit same maximum `largest_bound` as full refinement on every trim while
+/// avoiding 4,096-cell subdivision on trims proved strictly below the maximum.
+fn refine_early_trim_bounds(
+    k: &Kernel,
+    healed: &mut Healed,
+    mut early_trims: Vec<EarlyTrimBound>,
+) -> Result<()> {
+    if early_trims.is_empty() {
+        return Ok(());
+    }
+    let early_indices: BTreeSet<usize> = early_trims.iter().map(|t| t.cut_piece_idx).collect();
+    let mut floor_bound = healed
+        .squeezed
+        .iter()
+        .map(|s| s.bound)
+        .chain(healed.collapsed.iter().map(|(_, d)| *d))
+        .chain(healed.folded_hairpins.iter().map(|(_, d)| *d))
+        .chain(
+            healed
+                .cut_pieces
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !early_indices.contains(i))
+                .map(|(_, (_, d))| *d),
+        )
+        .chain(std::iter::once(healed.largest_partial_bound))
+        .fold(0.0_f64, f64::max);
+    early_trims.sort_by(|a, b| b.coarse_bound_3d.total_cmp(&a.coarse_bound_3d));
+    for et in early_trims {
+        k.check_cancelled(OP)?;
+        if et.coarse_bound_3d <= floor_bound {
+            break;
+        }
+        let accept_uv = uv_accept_threshold(et.lip, et.net2, floor_bound);
+        if let Ok(uv_diff) =
+            trim_uv_diff_within(&et.orig_trim, &et.reparamed, accept_uv, f64::INFINITY)
+        {
+            let refined_3d = (et.lip * Ivl::from(uv_diff) + et.net2).hi;
+            if refined_3d.is_finite() {
+                if let Some(slot) = healed.cut_pieces.get_mut(et.cut_piece_idx) {
+                    slot.1 = refined_3d;
+                }
+                floor_bound = floor_bound.max(refined_3d);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Cuts the pieces of no length out of each edge's B-spline or ellipse curve ([`cut_one_piece`])
@@ -3982,100 +4360,179 @@ pub fn cut_degenerate_pieces(
     env: &mut NotifyEnv<'_>,
     healed: &mut Healed,
 ) -> Result<bool> {
-    let mut any = false;
-    for e in p1::edges(b, None)? {
-        k.check_cancelled(OP)?;
-        if matches!(curve_of(b, e)?.kind(), CurveKind::Ellipse(_)) {
-            if clean_ellipse_edge(k, b, e, env, healed)? {
-                any = true;
-            }
-            continue;
-        }
-        let tol = edge::tolerance(b, e)?;
-        // each cut removes a piece: at most as many cuts as the curve has knots
-        let knots = match curve_of(b, e)?.kind() {
-            CurveKind::BSpline(s) => s.nurb_ref()?.knots().len(),
-            _ => continue,
-        };
-        if knots == 0 {
-            continue;
-        }
-        let orig_ends = edge_ends(k, b, e)?;
-        let orig_end_pts = match curve_of(b, e)?.kind() {
+    let mut early_trims = Vec::new();
+    let any = cut_degenerate_pieces_with_early(k, b, env, healed, &mut early_trims)?;
+    refine_early_trim_bounds(k, healed, early_trims)?;
+    Ok(any)
+}
+
+fn cut_degenerate_pieces_with_early(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    healed: &mut Healed,
+    early_trims: &mut Vec<EarlyTrimBound>,
+) -> Result<bool> {
+    enum EdgeCutPrep {
+        Skip,
+        Ellipse(EllipsePrep),
+        BSpline(Box<BSplineCutPrep>),
+    }
+    struct BSplineCutPrep {
+        tol: f64,
+        knots: usize,
+        orig_ends: EdgeEnds,
+        orig_end_pts: Option<(Point3, Point3)>,
+        first: std::result::Result<Option<CertifiedCut>, Refusal>,
+    }
+
+    let edges = p1::edges(b, None)?;
+    let prep_edge = |wk: &Kernel, b_ref: &Brep, e: EdgeId| -> Result<EdgeCutPrep> {
+        wk.check_cancelled(OP)?;
+        match curve_of(b_ref, e)?.kind() {
+            CurveKind::Ellipse(_) => Ok(EdgeCutPrep::Ellipse(prepare_clean_ellipse_edge(
+                wk, b_ref, e,
+            )?)),
             CurveKind::BSpline(s) => {
+                let knots = s.nurb_ref()?.knots().len();
+                if knots == 0 {
+                    return Ok(EdgeCutPrep::Skip);
+                }
+                let tol = edge::tolerance(b_ref, e)?;
+                let orig_ends = edge_ends(wk, b_ref, e)?;
                 let pw = s.nurb_ref()?.cpts();
-                match (pw.first(), pw.last()) {
+                let orig_end_pts = match (pw.first(), pw.last()) {
                     (Some(&a), Some(&z)) => Some((to_euclid(a), to_euclid(z))),
                     _ => None,
+                };
+                let first = next_certified_cut(wk, b_ref, e, tol, 0.0, &orig_ends, orig_end_pts)?;
+                Ok(EdgeCutPrep::BSpline(Box::new(BSplineCutPrep {
+                    tol,
+                    knots,
+                    orig_ends,
+                    orig_end_pts,
+                    first,
+                })))
+            }
+            _ => Ok(EdgeCutPrep::Skip),
+        }
+    };
+
+    let prepped: Vec<EdgeCutPrep> = if edges.len() >= 8 && !crate::beside::declines(k) {
+        let b_ref: &Brep = b;
+        if let Some(made) = crate::beside::work_beside(k, edges.len(), |wk, idx| {
+            let Some(&e) = edges.get(idx) else {
+                return Ok(EdgeCutPrep::Skip);
+            };
+            prep_edge(wk, b_ref, e)
+        }) {
+            let mut out = Vec::with_capacity(edges.len());
+            for (res, counted) in made {
+                k.work_counters.add_counted(&counted);
+                out.push(res?);
+            }
+            out
+        } else {
+            let mut out = Vec::with_capacity(edges.len());
+            for &e in &edges {
+                out.push(prep_edge(k, b, e)?);
+            }
+            out
+        }
+    } else {
+        let mut out = Vec::with_capacity(edges.len());
+        for &e in &edges {
+            out.push(prep_edge(k, b, e)?);
+        }
+        out
+    };
+
+    let mut any = false;
+    for (e, prep) in edges.into_iter().zip(prepped) {
+        k.check_cancelled(OP)?;
+        match prep {
+            EdgeCutPrep::Skip => {}
+            EdgeCutPrep::Ellipse(ep) => {
+                if apply_clean_ellipse_edge(k, b, e, ep, env, healed)? {
+                    any = true;
                 }
             }
-            _ => None,
-        };
-        let first = match next_certified_cut(k, b, e, tol, 0.0, &orig_ends, orig_end_pts)? {
-            Ok(Some(first)) => first,
-            Ok(None) => continue,
-            Err(why) => {
-                healed.refused_edges.push((e, why));
-                continue;
-            }
-        };
-        let check_faces = affected_faces(b, &[e], &[])?;
-        match try_certified_edit(
-            k,
-            b,
-            env,
-            EditCheckScope {
-                watched_edges: &[e],
-                extra_vertices: &[],
-                check_faces: &check_faces,
-                check_edges: &[e],
-                cut: true,
-            },
-            |k, b, env| {
-                let CertifiedCut {
-                    curve: first_c,
-                    mut gaps,
-                    mut moved,
-                } = first;
-                edge::replace_3d_curve(b, e, Some(first_c), env)?;
-                let mut follow_up_refusal = None;
-                for _ in 1..knots {
-                    match next_certified_cut(k, b, e, tol, moved, &orig_ends, orig_end_pts)? {
-                        Ok(Some(CertifiedCut {
-                            curve: c,
-                            gaps: cut_gaps,
-                            moved: total,
-                        })) => {
-                            edge::replace_3d_curve(b, e, Some(c), env)?;
-                            gaps = cut_gaps;
-                            moved = total;
+            EdgeCutPrep::BSpline(bs) => {
+                let BSplineCutPrep {
+                    tol,
+                    knots,
+                    orig_ends,
+                    orig_end_pts,
+                    first,
+                } = *bs;
+                let first = match first {
+                    Ok(Some(first)) => first,
+                    Ok(None) => continue,
+                    Err(why) => {
+                        healed.refused_edges.push((e, why));
+                        continue;
+                    }
+                };
+                let check_faces = affected_faces(b, &[e], &[])?;
+                match try_certified_edit(
+                    k,
+                    b,
+                    env,
+                    EditCheckScope {
+                        watched_edges: &[e],
+                        extra_vertices: &[],
+                        check_faces: &check_faces,
+                        check_edges: &[e],
+                        cut: true,
+                    },
+                    |k, b, env| {
+                        let CertifiedCut {
+                            curve: first_c,
+                            mut gaps,
+                            mut moved,
+                        } = first;
+                        edge::replace_3d_curve(b, e, Some(first_c), env)?;
+                        let mut follow_up_refusal = None;
+                        for _ in 1..knots {
+                            match next_certified_cut(k, b, e, tol, moved, &orig_ends, orig_end_pts)?
+                            {
+                                Ok(Some(CertifiedCut {
+                                    curve: c,
+                                    gaps: cut_gaps,
+                                    moved: total,
+                                })) => {
+                                    edge::replace_3d_curve(b, e, Some(c), env)?;
+                                    gaps = cut_gaps;
+                                    moved = total;
+                                }
+                                Ok(None) => break,
+                                Err(why) => {
+                                    follow_up_refusal = Some(why);
+                                    break;
+                                }
+                            }
                         }
-                        Ok(None) => break,
-                        Err(why) => {
-                            follow_up_refusal = Some(why);
-                            break;
+                        if let Err(why) = try_remake_trims(k, b, e, &gaps, true)? {
+                            return Ok(Err(why));
                         }
+                        Ok(Ok((moved, follow_up_refusal)))
+                    },
+                )? {
+                    Ok((moved, follow_up_refusal)) => {
+                        healed.cut_pieces.push((e, moved));
+                        if let Some(why) = follow_up_refusal {
+                            healed.refused_edges.push((e, why));
+                        }
+                        any = true;
+                    }
+                    Err(why) => {
+                        healed.refused_edges.push((e, why));
                     }
                 }
-                if let Err(why) = try_remake_trims(k, b, e, &gaps, true)? {
-                    return Ok(Err(why));
-                }
-                Ok(Ok((moved, follow_up_refusal)))
-            },
-        )? {
-            Ok((moved, follow_up_refusal)) => {
-                healed.cut_pieces.push((e, moved));
-                if let Some(why) = follow_up_refusal {
-                    healed.refused_edges.push((e, why));
-                }
-                any = true;
-            }
-            Err(why) => {
-                healed.refused_edges.push((e, why));
             }
         }
     }
-    if clean_degenerate_trims(k, b, healed)? {
+    if clean_degenerate_trims(k, b, healed, early_trims)? {
         any = true;
     }
     Ok(any)
@@ -4095,7 +4552,8 @@ pub fn heal_short_edges_and_slivers(
     env: &mut NotifyEnv<'_>,
 ) -> Result<Healed> {
     let mut healed = Healed::default();
-    cut_degenerate_pieces(k, b, env, &mut healed)?;
+    let mut early_trims = Vec::new();
+    cut_degenerate_pieces_with_early(k, b, env, &mut healed, &mut early_trims)?;
     let targets = squeeze_targets(k, b)?;
     let rounds = p1::faces(b, None)?.len().saturating_add(1);
     for _ in 0..rounds {
@@ -4115,6 +4573,7 @@ pub fn heal_short_edges_and_slivers(
         }
     }
     super::coincident_edges::rebuild_degenerate_trims_on_valid_edges(k, b, env, &mut healed)?;
+    refine_early_trim_bounds(k, &mut healed, early_trims)?;
     let edges = b.edge_list().to_vec();
     let tightened = super::bad_gaps::tighten_wide_tolerances(k, b, edges)?;
     (healed.tightened_edges, healed.tightened_vertices) = (tightened.edges, tightened.vertices);
@@ -4205,6 +4664,36 @@ mod tests {
         let mut forest = vec![0, 0, 2, 2, 3];
         assert_eq!(root(&mut forest, 4), 2);
         assert_eq!(forest, vec![0, 0, 2, 2, 2]);
+    }
+
+    #[test]
+    fn local_heal_rejection_restores_the_body_and_keeps_the_index_usable() {
+        use super::*;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let e = b.edge_list()[0];
+        let v = edge::start_end_vertices(&b, e).unwrap().0.unwrap();
+        let faces = affected_faces(&b, &[e], &[v]).unwrap();
+        let index = LocalIndex::default();
+        let value = |b: &Brep| format!("{:?}", b.snapshot().unwrap());
+        let before = value(&b);
+
+        // Moving an endpoint off its incident curves must fail the same local tests
+        // with a fresh index and with one reused after the rollback.
+        for _ in 0..2 {
+            let kept = try_non_regressing_local(&mut k, &mut b, &index, &faces, &[e], |b| {
+                b.vertex_mut(v)?.point += Vec3::new(1.0, 0.0, 0.0);
+                reset_vertex_gap_caches(b, v)
+            })
+            .unwrap();
+            assert!(!kept);
+            assert_eq!(value(&b), before);
+        }
+        assert!(
+            try_non_regressing_local(&mut k, &mut b, &index, &faces, &[e], |_| Ok(())).unwrap()
+        );
     }
 
     #[test]
