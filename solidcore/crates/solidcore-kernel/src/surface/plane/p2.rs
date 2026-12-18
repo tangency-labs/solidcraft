@@ -273,6 +273,17 @@ fn zone_tolerance(owner: PlaneOwner) -> Result<f64> {
     }
 }
 
+/// Not upstream (#33610): whether a graze `point` of a clipped curve already lies on the
+/// clip's output, within `tol`: on a touch made before, or on an end of a kept stretch (a
+/// side tangent where the curve crosses into the domain). A point curve must not lie on
+/// another curve, so no touch is made there.
+fn graze_lies_on_output(point: Point3, touches: &[Point3], kept_ends: &[Point3], tol: f64) -> bool {
+    touches
+        .iter()
+        .chain(kept_ends)
+        .any(|q| q.distance(point) <= tol)
+}
+
 impl Plane {
     // ---- new surfaces -----------------------------------------------------------------
 
@@ -1436,11 +1447,7 @@ impl Plane {
                             continue;
                         }
                         let point = curve.evaluate_point(k, t)?;
-                        if touches
-                            .iter()
-                            .chain(&kept_ends)
-                            .any(|q| q.distance(point) <= tol_3d)
-                        {
+                        if graze_lies_on_output(point, &touches, &kept_ends, tol_3d) {
                             continue;
                         }
                         let bsp = BSplineCurve::create_degenerate_curve(3, point)?;
@@ -3024,6 +3031,38 @@ mod tests {
                 assert!(mid.x > 0.5, "{name}: {mid:?} is on the kept side");
             }
         }
+    }
+
+    /// #33610: the decision behind `a_graze_at_a_kept_arc_end_is_no_touch`, which depends
+    /// there on where the solver's graze root rounds: a graze on a kept stretch's end, or
+    /// within the tolerance of it, is on the output already; one on an earlier touch too;
+    /// one clear of both is a new touch.
+    #[test]
+    fn a_graze_on_a_kept_end_or_a_touch_lies_on_the_output() {
+        let tol = 1e-6;
+        let top = Vec3::new(0.0, 1.0, 0.0);
+        let bottom = Vec3::new(0.0, -1.0, 0.0);
+        let kept_ends = [
+            Vec3::new(1.0, 0.0, 0.0),
+            top,
+            bottom,
+            Vec3::new(1.0, 0.0, 0.0),
+        ];
+        assert!(graze_lies_on_output(top, &[], &kept_ends, tol));
+        assert!(graze_lies_on_output(
+            Vec3::new(0.5e-6, -1.0, 0.0),
+            &[],
+            &kept_ends,
+            tol
+        ));
+        assert!(graze_lies_on_output(bottom, &[bottom], &[], tol));
+        assert!(!graze_lies_on_output(
+            Vec3::new(5.0, 0.0, 0.0),
+            &[top],
+            &kept_ends,
+            tol
+        ));
+        assert!(!graze_lies_on_output(top, &[], &[], tol));
     }
 
     #[test]
