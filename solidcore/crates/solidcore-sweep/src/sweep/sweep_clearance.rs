@@ -27,13 +27,30 @@ use crate::Result;
 /// the path does not come back within reach of an end ([`path_comes_back`]) nothing is solved. Only
 /// the end sections' edges are tested, against the faces whose boxes, widened by the solve's
 /// tolerance, overlap theirs: the faces near an end, cheaply. `false` for a profile that spans no
-/// plane; a pair whose solve fails decides nothing.
+/// plane. Only a meeting found refuses: a test that gives up (a solve, a query or a copy that
+/// fails, runs out of fuel or is not certified) decides nothing, and the answer is `false`, the
+/// solid kept as the sweep made it.
 ///
 /// # Errors
 ///
-/// Those of the topology queries, the boxes, the curves' evaluations and their copies; a
-/// cancellation of a solve.
+/// [`crate::error::SolidError::Cancelled`] alone: the caller's stop, passed on.
 pub fn an_end_edge_pierces_a_face(
+    k: &mut Kernel,
+    body: &Brep,
+    profile: &[crate::curve::curve::Curve],
+    path: &[crate::curve::curve::Curve],
+    start: &crate::math::Transform,
+    end: &crate::math::Transform,
+) -> Result<bool> {
+    match pierces(k, body, profile, path, start, end) {
+        Err(e) if matches!(e, crate::error::SolidError::Cancelled { .. }) => Err(e),
+        Err(_) => Ok(false),
+        found => found,
+    }
+}
+
+/// [`an_end_edge_pierces_a_face`], every failure of its tests as it is.
+fn pierces(
     k: &mut Kernel,
     body: &Brep,
     profile: &[crate::curve::curve::Curve],
@@ -296,7 +313,10 @@ fn edge_pierces(
         let hits =
             match solidcore_kernel::intersect::api_intersectors::intersect_curve_face(k, c, b, f) {
                 Ok(h) => h,
-                Err(err) if err.is_unported_or_cancelled() => return Err(err),
+                // (a solve that gives up decides nothing about this pair; a stop is passed on)
+                Err(err) if matches!(err, crate::error::SolidError::Cancelled { .. }) => {
+                    return Err(err)
+                }
                 Err(_) => continue,
             };
         let away = |p: crate::math::Point3| ends.iter().all(|q| (p - *q).length() > near);
