@@ -478,6 +478,12 @@ pub trait Modelling: Backend {
     /// Everything `body` passes through as `motion` carries it (its swept volume), the body
     /// unchanged. A cut, a join or a new body is the caller's boolean on the result.
     fn swept_volume(&self, body: &Self::Form, motion: &SolidMotion) -> Result<Self::Form, Self::Error>;
+    /// Everything `body` passes through as it is carried along `path` without turning (its
+    /// swept volume), the body unchanged: `path` is the motion of the body's points, a chain of
+    /// spans end to end. A kernel builds what it can exactly (a ball's canal, a solid of
+    /// revolution upright along a planar path) and refuses the rest by name, and refuses a path
+    /// that would carry the body back through its own swept volume rather than build it so.
+    fn swept_volume_along(&self, body: &Self::Form, path: &[PathSpan]) -> Result<Self::Form, Self::Error>;
     /// A solid through closed planar sections in order, following 0 to 16 guide `rails`
     /// (polylines from the first section to the last), `fit` saying how they reshape the
     /// sections between.

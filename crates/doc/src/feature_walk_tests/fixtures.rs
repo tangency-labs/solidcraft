@@ -235,6 +235,10 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("pipe", json!({"type": "pipe", "path_sketch": 1, "path": ["l1"], "diameter": "pipe.diameter", "wall": "pipe.wall"})),
         ("cable_body", json!({"type": "cable_body", "route": 7})),
         (
+            "solid_sweep",
+            json!({"type": "solid_sweep", "tool": "T", "motion": "screw", "path_sketch": 1, "path": ["l1"], "axis": ["solid_sweep.ax", "0", "1"], "origin": ["solid_sweep.x", "solid_sweep.y", "solid_sweep.z"], "distance": "solid_sweep.distance", "angle": "solid_sweep.angle", "pitch": "solid_sweep.pitch"}),
+        ),
+        (
             "frame_member",
             json!({"type": "frame_member", "path_sketch": 1, "lines": ["l1"],
                 "profile": {"source": "library", "profile": {"kind": "rect_tube", "width": 40, "height": 40, "wall": 3}}, "angle": "frame_member.angle",
@@ -465,6 +469,7 @@ pub(super) fn with_refs(name: &str, mut v: Value) -> Value {
     let extra = match name {
         "extrude" | "extrude_thin" | "revolve" | "sweep" | "sweep_options" | "pipe" | "coil" | "cell_grid" | "thicken" => json!({"targets": ["B"]}),
         "living_hinge" => json!({"targets": ["B"]}),
+        "solid_sweep" => json!({"targets": ["B"]}),
         "fillet_constant" | "fillet_chord" | "fillet_curvature" | "fillet_variable" | "fillet_spline" | "chamfer" | "vertex_chamfer" | "shell"
         | "dome" | "draft" | "offset_face" | "delete_face" | "replace_face" | "sheet_flange" | "sheet_hem" | "sheet_perforate" | "sheet_path"
         | "sheet_tab" | "sheet_unfold" | "boss" | "lip" | "snap_fit" | "rest" | "surface_offset" | "surface_midsurface" => {

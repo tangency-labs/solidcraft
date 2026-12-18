@@ -1322,7 +1322,7 @@ pub(super) fn check_expr(s: &Session, e: &str, kind: Kind, cmd: &str, what: &str
 /// A number or an expression under `key` that may be left out: `None` when absent, null or blank
 /// (a dialog sends an empty field). A value given that is neither (a number past 1e9, `true`, a
 /// list) is refused naming it, never read as left out, which would build the default instead.
-fn optional_expr(p: &Value, key: &str, cmd: &str) -> Result<Option<Expr>> {
+pub(super) fn optional_expr(p: &Value, key: &str, cmd: &str) -> Result<Option<Expr>> {
     match p.get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(Value::String(t)) if t.trim().is_empty() => Ok(None),
@@ -3176,7 +3176,7 @@ pub(super) fn axis_expr_param(s: &Session, p: &Value, cmd: &str) -> Result<(soli
 
 /// A hole's `direction` (#21932): `[x, y, z]` (or `{x, y, z}`) of numbers or unitless
 /// expressions, read as an axis is but without X, Y or Z by name, evaluated now.
-fn hole_direction_param(s: &Session, v: &Value, cmd: &str) -> Result<(solidcraft_doc::DirExpr, Vec3)> {
+pub(super) fn hole_direction_param(s: &Session, v: &Value, cmd: &str) -> Result<(solidcraft_doc::DirExpr, Vec3)> {
     let d = if v.is_string() { None } else { axis_expr_form(v).ok() };
     let d = d.ok_or_else(|| bad(cmd, "`direction` must be a non-zero [x, y, z] of numbers or unitless expressions such as \"-sin(t)\""))?;
     dir_expr_now(s, d, "direction", cmd)
@@ -8723,7 +8723,7 @@ pub(super) fn sweep_path(s: &Session, p: &Value, cmd: &str) -> Result<(u64, Vec<
 
 /// [`sweep_path`] for a feature whose path is curves of its path sketch only (Pipe, Pattern
 /// on Path): each entry as its curve id. A curve of another sketch is refused.
-fn one_sketch_path(s: &Session, p: &Value, cmd: &str) -> Result<(u64, Vec<String>, Option<BodyName>, Vec<Position>)> {
+pub(super) fn one_sketch_path(s: &Session, p: &Value, cmd: &str) -> Result<(u64, Vec<String>, Option<BodyName>, Vec<Position>)> {
     let (path_sketch, path, path_body, path_edges) = sweep_path(s, p, cmd)?;
     let path = path
         .into_iter()

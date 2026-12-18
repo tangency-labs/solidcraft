@@ -2380,6 +2380,50 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
     },
+    /// A solid sweep: everything a tool body passes through as it is carried along a path of
+    /// sketch curves, slid, turned about an axis or screwed along one (its swept volume), made a
+    /// new body, joined or cut like other features: a cutter's groove, a thread cut by a form
+    /// tool. The tool body itself is left as it is. The kernel builds it exactly or refuses by
+    /// name (`solidcraft_kernel::swept_volume`, `swept_volume_along`); along a path, one that
+    /// comes back within the tool's size of itself is refused, never built through itself.
+    SolidSweep {
+        /// The body carried.
+        tool: BodyName,
+        /// How it is carried.
+        #[serde(default)]
+        motion: SolidSweepMotion,
+        /// Path: the sketch whose curves the tool's points follow, without turning.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path_sketch: Option<SketchId>,
+        /// Path: the curves, end to end.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        path: Vec<String>,
+        /// Slide: the direction; turn and screw: the axis's direction. Unitless expressions,
+        /// normalized when evaluated.
+        #[serde(with = "point_expr", default = "z_axis_expr")]
+        #[walk(direction)]
+        axis: DirExpr,
+        /// Turn and screw: a point on the axis.
+        #[serde(with = "point_expr", default = "origin_point_expr")]
+        #[walk(placement)]
+        origin: PointExpr,
+        /// Slide: how far.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Distance")]
+        distance: Option<Expr>,
+        /// Turn and screw: the turn, right-handed about the axis.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(angle = "Angle")]
+        angle: Option<Expr>,
+        /// Screw: the rise along the axis per whole turn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Pitch")]
+        pitch: Option<Expr>,
+        #[serde(default)]
+        operation: Operation,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        targets: Vec<BodyName>,
+    },
     /// A cable's body along a saved cable route (#3719): the route's outside diameter swept
     /// along the cable where the parts are placed now. A route that holds its cable's lengths
     /// lays the cable as the least-bending curve of those lengths through its anchors
@@ -5690,6 +5734,25 @@ fn z_axis_expr() -> DirExpr {
     dir_expr(Vec3::Z)
 }
 
+fn origin_point_expr() -> PointExpr {
+    point_expr(Vec3::new(0.0, 0.0, 0.0))
+}
+
+/// How a [`FeatureKind::SolidSweep`] carries its tool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SolidSweepMotion {
+    /// Along the curves of a sketch, without turning.
+    #[default]
+    Path,
+    /// In a straight line.
+    Slide,
+    /// About an axis, short of a whole turn.
+    Turn,
+    /// About an axis while rising along it.
+    Screw,
+}
+
 /// Reads a box's `turn`: `null` or nothing is no turn; anything that is not a 4 x 4 matrix of
 /// numbers is refused in words that name `turn`, instead of a bare shape error.
 fn read_box_turn<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<crate::Mat>, D::Error> {
@@ -5844,6 +5907,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMidsurface { .. } => "MidsurfaceFeature",
             FeatureKind::BoundingSolid { .. } => "BoundingSolidFeature",
             FeatureKind::Pipe { .. } => "PipeFeature",
+            FeatureKind::SolidSweep { .. } => "SolidSweepFeature",
             FeatureKind::CableBody { .. } => "CableBodyFeature",
             FeatureKind::FrameEndCap { .. } => "EndCapFeature",
             FeatureKind::FrameEndPlate { .. } => "EndPlateFeature",
@@ -5958,6 +6022,7 @@ impl FeatureKind {
             FeatureKind::DeleteFace { .. } => "delete_face",
             FeatureKind::BoundingSolid { .. } => "bounding_solid",
             FeatureKind::Pipe { .. } => "pipe",
+            FeatureKind::SolidSweep { .. } => "solid_sweep",
             FeatureKind::CableBody { .. } => "cable_body",
             FeatureKind::FrameEndCap { .. } => "frame_end_cap",
             FeatureKind::FrameEndPlate { .. } => "frame_end_plate",
@@ -6110,6 +6175,7 @@ impl FeatureKind {
             "CoilFeature" => "coil",
             "CellGridFeature" => "cell_grid",
             "LivingHingeFeature" => "living_hinge",
+            "SolidSweepFeature" => "solid_sweep",
             "TabSlotFeature" => "tab_slot",
             "ShaftSplineFeature" => "shaft_spline",
             "RibFeature" | "WebFeature" => "rib",
@@ -6202,6 +6268,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMidsurface { .. } => DefaultFeatureKind::Midsurface,
             FeatureKind::BoundingSolid { .. } => DefaultFeatureKind::BoundingSolid,
             FeatureKind::Pipe { .. } => DefaultFeatureKind::Pipe,
+            FeatureKind::SolidSweep { .. } => DefaultFeatureKind::SolidSweep,
             FeatureKind::CableBody { .. } => DefaultFeatureKind::CableBody,
             FeatureKind::FrameEndCap { .. } => DefaultFeatureKind::EndCap,
             FeatureKind::FrameEndPlate { .. } => DefaultFeatureKind::EndPlate,
@@ -6395,6 +6462,7 @@ define_default_feature_kinds!(
     Coil => ("Coil", "feature_name.Coil", Some("ui.coil")),
     CellGrid => ("CellGrid", "feature_name.CellGrid", Some("cmd.solid_cell_grid")),
     LivingHinge => ("LivingHinge", "feature_name.LivingHinge", Some("cmd.solid_living_hinge")),
+    SolidSweep => ("SolidSweep", "feature_name.SolidSweep", Some("cmd.solid_solid_sweep")),
     TabSlot => ("TabSlot", "feature_name.TabSlot", Some("cmd.solid_tab_slot")),
     ShaftSpline => ("Shaft Spline", "feature_name.Shaft Spline", Some("cmd.shaft_spline_insert")),
     Rib => ("Rib", "feature_name.Rib", Some("cmd.solid_rib")),

@@ -141,6 +141,10 @@ pipe
   remap_refs: path_sketch
   remap_bodies: targets[0]
 cable_body
+solid_sweep
+  sketches: [1]
+  remap_refs: path_sketch
+  remap_bodies: targets[0]
 frame_member
   sketches: [1]
   remap_refs: pairs[0].a.feature, path_sketch
