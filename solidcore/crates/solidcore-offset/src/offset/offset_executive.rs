@@ -30,6 +30,7 @@ mod meeting_index;
 mod merge;
 mod open_lens;
 mod open_splits;
+mod open_step;
 mod overhang;
 pub mod p1;
 pub mod p2;
