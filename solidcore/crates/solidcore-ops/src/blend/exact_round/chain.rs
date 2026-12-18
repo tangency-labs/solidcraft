@@ -247,8 +247,11 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
         .filter(|(_, l)| l.len() == 1)
         .map(|(v, _)| *v)
         .collect();
+    // a closed chain only: an open chain's ends meet the rounds and faces beside them in
+    // corners that later edits (Delete Face rebuilding a later round's corner) read as the
+    // sessions build them, so an open chain goes the general way as before
     let closed = ends.is_empty();
-    if !(closed || ends.len() == 2) {
+    if !closed {
         return None;
     }
     let start = if closed {
@@ -385,8 +388,7 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
     }
     // the record: each section's contacts and arc, then each link's contacts and face
     let mut out = rec.clone();
-    // the edges and vertices the rounds make, at the sessions' tolerance (`made_tolerance`)
-    let tol = solidcore::blend::exact_round::made_tolerance(rec.tolerance);
+    let tol = rec.tolerance;
     let mut touched: Vec<(u32, u32)> = Vec::new();
     let mut made: Vec<u32> = Vec::new();
     let mut made_as: Vec<Made> = Vec::new();
