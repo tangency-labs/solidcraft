@@ -597,12 +597,16 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
     }
     // a fillet over a groove (guide BT08, BT09): picked on the bevelled part's face above the
     // groove and the other part, which touch at the groove's root: on the groove weld's flush
-    // face, in the corner of the faces' planes, not down in the groove
+    // face, in the corner of the faces' planes, not down in the groove; on both sides (guide
+    // BT10, a K under the stem) the same in the corner behind the standing part
     if s.weld_type == "fillet"
-        && !s.both_sides
         && two_parts_faces(s, parts)
-        && let Some(built) = planes_fillet(s, parts)
+        && let Some(mut built) = planes_fillet(s, parts)
     {
+        if s.both_sides {
+            let far = far_planes_fillet(s, parts).ok_or(WeldBuildRefusal::Picks("no corner behind the standing part for the other side's fillet"));
+            other_side_added(&mut built, far, false);
+        }
         return Ok((built, None));
     }
     let whole = build_parts(s, parts, task, curved);
@@ -667,6 +671,34 @@ fn planes_fillet(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<BuiltWeld>
     }
     let size = |k: &str| s.size.get(k).copied();
     corner_fillet(parts, [(a.part, a.index, a.at?), (b.part, b.index, b.at?)], &size, fillet_face(s), true)
+}
+
+/// [`planes_fillet`] behind the standing part, for a fillet on both sides (guide BT10: a K under
+/// a stem): of the part a line into it from its picked face comes out of at a flat face looking
+/// the other way, that face with the other part's picked face, over the far groove where there is
+/// one, else in their plain inside corner. `None` where no such corner is found.
+fn far_planes_fillet(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<BuiltWeld> {
+    let line = picked(s, "line", parts).ok()?;
+    let [a, b] = line[..] else { return None };
+    let size = |k: &str| s.size.get(k).copied();
+    for (wall, base) in [(a, b), (b, a)] {
+        let body = parts[wall.part].1;
+        let (Some(at), Some(on)) = (wall.at, base.at) else { continue };
+        let Some(n) = body.face_plane_normal(wall.index).ok().flatten().map(|n| n.value) else { continue };
+        let into = vscale(n, -1.0);
+        let Ok(hits) = body.face_hits_by_ray(vadd(at, vscale(into, 0.01)), into) else { continue };
+        let Some(hit) = hits.iter().find(|h| h.distance > 0.01) else { continue };
+        // the standing part's other face, flat and looking the other way (not a K's root face)
+        if !body.face_plane_normal(hit.face).ok().flatten().is_some_and(|m| dot(m.value, into) > 0.999) {
+            continue;
+        }
+        let faces = [(wall.part, hit.face, hit.point), (base.part, base.index, on)];
+        let fillet = corner_fillet(parts, faces, &size, fillet_face(s), true).or_else(|| corner_fillet(parts, faces, &size, fillet_face(s), false));
+        if fillet.is_some() {
+            return fillet;
+        }
+    }
+    None
 }
 
 /// Whether the picks in `line` are a flat face of each of two parts: a fillet that may lie over

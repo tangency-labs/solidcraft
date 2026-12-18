@@ -15,7 +15,6 @@ use solidcraft_kernel::profiles::ProfileCurve;
 use solidcraft_kernel::{SmlibCheck, box_solid, validity};
 
 use super::*;
-use crate::weld_seam::Turn;
 
 /// The top sheet's thickness, the weld's width.
 const T: f64 = 1.0;
@@ -147,6 +146,38 @@ fn an_arc_over_a_ring_web_is_snapped_to_the_web_s_radius() {
     for piece in built(&got, &s, &web).pieces {
         check(&piece.body, "arc");
     }
+}
+
+/// SE26: a ring web (two cylinders, middle at radius 10) and straight lines clicked between points
+/// over it. A quarter turn becomes the arc round the web, end moved out to the start's radius,
+/// snapped down onto the web and built; start, top and end become two arcs; two clicks opposite
+/// each other are refused, either half being as near.
+#[test]
+fn a_straight_run_over_a_ring_web_follows_the_ring() {
+    let outer = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, -10.0), Vec3::new(0.0, 0.0, 1.0), 10.6, 10.0).unwrap();
+    let bore = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, -11.0), Vec3::new(0.0, 0.0, 1.0), 9.4, 12.0).unwrap();
+    let web = cut(&outer, &bore);
+    let s = skin();
+    let site = |start: [f64; 3], to: &[[f64; 3]]| {
+        let path: Vec<SeamPiece> = to.iter().map(|&to| SeamPiece::Line { to }).collect();
+        stake_site(&s, face_at(&s, start), &web, start, &path, W, StakeTolerances::DEFAULT)
+    };
+    // a quarter turn, the end clicked 0.2 mm further out than the start
+    let got = site([10.0, 0.0, T], &[[0.0, 10.2, T]]).unwrap();
+    let [SeamPiece::Arc { center, to, turn }] = got.path[..] else { panic!("{got:?}") };
+    // the normal points down into the web: +x to +y is clockwise about it
+    assert!(near(center, [0.0; 3]) && near(to, [0.0, 10.0, 0.0]) && turn == Turn::Right, "{got:?}");
+    assert!(near(got.start, [10.0, 0.0, 0.0]) && moved(&got).is_none(), "{got:?}");
+    for piece in built(&got, &s, &web).pieces {
+        check(&piece.body, "quarter");
+    }
+    // start, top and end of a half ring: two quarter arcs
+    let got = site([10.0, 0.0, T], &[[0.0, 10.0, T], [-10.0, 0.0, T]]).unwrap();
+    assert!(got.path.len() == 2 && got.path.iter().all(|p| matches!(p, SeamPiece::Arc { .. })), "{got:?}");
+    assert!(near(got.path_end(), [-10.0, 0.0, 0.0]), "{got:?}");
+    // start and end alone, opposite each other
+    let got = site([10.0, 0.0, T], &[[-10.0, 0.0, T]]);
+    assert!(matches!(got, Err(StakeRefusal::RoundWebHalf)), "{got:?}");
 }
 
 /// An L web and a path turning its corner 0.5 mm off its middle: both legs move 0.5 mm, the corner

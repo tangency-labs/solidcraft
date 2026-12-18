@@ -703,6 +703,57 @@ fn frame_post_on_two_tubes_is_one_weld() {
     assert!(wrong.is_empty(), "{} faults in the post's weld", wrong.len());
 }
 
+/// The post's foot on the frame's two lower tubes (part 27, TF5b): its six foot edges picked, a3.
+/// The south edge's bead came out in two, 4.5 mm apart round the post's south point (x 78.2 to
+/// 82.7), over the lower tube that ends flush with the rail. Each root's bead as sewn and as cut,
+/// with every notice and where each solid reaches: what stops it there. Reported, not judged.
+/// Run with TEST_FRAME naming g25.sc (the post is "Round Tube 38x1").
+#[test]
+#[ignore = "local probe: needs the part 27 frame (TEST_FRAME = g25.sc)"]
+fn frame_post_foot_beads_told() {
+    let (names, bodies) = frame();
+    let parts: Vec<(&str, &Body)> = names.iter().map(String::as_str).zip(&bodies).collect();
+    let (post, body) = *parts.iter().find(|p| p.0 == "Round Tube 38x1").expect("the post");
+    let picks: Vec<WeldPick> = [3, 4, 5, 6, 7, 8]
+        .map(|e| {
+            let c = body.edge_curve(e).expect("a curve");
+            edge_pick(post, e, c.point(0.5 * (c.interval()[0] + c.interval()[1])).expect("a middle").into())
+        })
+        .to_vec();
+    let s = WeldSettings { all_around: false, ..fillet_around(&[("a", 3.0)], "standard", picks) };
+    let roots = curved_joint_roots(&s, &parts).expect("a joint for the curved builder");
+    let covers: Vec<Cover> = parts.iter().map(|p| Cover::new(p.1)).collect();
+    let size = Size { legs: [3.0 * std::f64::consts::SQRT_2; 2], finish: Finish::Convex { height: 0.3 } };
+    for (r, ends) in roots.iter().zip(curved_joint_ends(&s, &parts, &roots)) {
+        let others: Vec<(usize, &Cover)> = covers.iter().enumerate().filter(|(k, _)| *k != r.rest && *k != r.below).collect();
+        let cutters: Vec<&Cover> = others.iter().map(|(_, c)| *c).collect();
+        let joint = Joint { wall: parts[r.rest].1, wall_face: r.wall, edge: r.edge, seat: parts[r.below].1, seat_face: r.support_face, others: &cutters };
+        let what = format!("FOOT edge {} on {} face {}, ends {:?} seats {:?}", r.edge, parts[r.below].0, r.support_face, ends.shapes, ends.seats);
+        let sewn = match fillet_sewn_ended(&joint, size, &ends) {
+            Ok(sewn) => sewn,
+            Err(e) => {
+                println!("{what}: not built: {e}");
+                continue;
+            }
+        };
+        let cut = sewn.trimmed(&cutters);
+        for (stage, made) in [("sewn", &sewn.bead.bodies), ("cut", &cut.bodies)] {
+            let solids: Vec<String> = made
+                .iter()
+                .map(|b| {
+                    let [x0, y0, _, x1, y1, _] = reach(std::slice::from_ref(b));
+                    format!("{:.1} mm3 x {x0:.2}..{x1:.2} y {y0:.2}..{y1:.2}", b.volume_at(1e-6).unwrap_or(f64::NAN))
+                })
+                .collect();
+            println!("{what}, {stage}: {solids:?}");
+        }
+        for note in &cut.notices {
+            let part = note.split("part ").nth(1).and_then(|n| n.split(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse::<usize>().ok()).and_then(|n| others.get(n)).map_or("", |(n, _)| parts[*n].0);
+            println!("{what}, told: {note} {part}");
+        }
+    }
+}
+
 /// His weld of 16 Dec, 16:40, edge by edge and not all around: the diagonal tube's edges at the
 /// rails' inside corner with the rails' own mitre. With a concave face and rounded ends the bead all
 /// but disappeared. Each root's bead is followed from its sewing through its cuts, in every face and
