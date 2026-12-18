@@ -3465,7 +3465,17 @@ fn edge_interval_maximum(
     of: EdgeQuantity,
     surfaces: Option<&[u64]>,
 ) -> Result<Option<(f64, bool, bool)>> {
-    edge_interval_maximum_to(k, b, e, f, tolerance, Slack::Tolerance, bounds, of, surfaces)
+    edge_interval_maximum_to(
+        k,
+        b,
+        e,
+        f,
+        tolerance,
+        Slack::Tolerance,
+        bounds,
+        of,
+        surfaces,
+    )
 }
 
 /// How near the largest bound found must come to the largest value attained before the
@@ -6571,7 +6581,17 @@ mod tests {
         };
         let search = |e: EdgeId, f: &dyn Fn((Dv, Dv), (Dv, Dv), Ivl) -> Result<PieceBound>| {
             let of = EdgeQuantity::Shift(None);
-            edge_interval_maximum(&Kernel::default(), &b, e, f, tol, &mut EdgeBounds::default(), of, None).unwrap()
+            edge_interval_maximum(
+                &Kernel::default(),
+                &b,
+                e,
+                f,
+                tol,
+                &mut EdgeBounds::default(),
+                of,
+                None,
+            )
+            .unwrap()
         };
         for cap in caps {
             let e = edge_between(&b, side, cap);
@@ -6694,9 +6714,10 @@ mod tests {
         };
         let ask = |bounds: &mut EdgeBounds, tol: f64, of: EdgeQuantity, on: Option<&[u64]>| {
             let before = calls.get();
-            let found = edge_interval_maximum(&Kernel::default(), &b, seam, &piece, tol, bounds, of, on)
-                .unwrap()
-                .unwrap();
+            let found =
+                edge_interval_maximum(&Kernel::default(), &b, seam, &piece, tol, bounds, of, on)
+                    .unwrap()
+                    .unwrap();
             (found.0.to_bits(), found.1, calls.get() - before)
         };
         let surfaces = exact_bits(&c).unwrap();
@@ -7983,10 +8004,19 @@ mod tests {
         surfaces.extend(exact_bits(&Exact::Torus(torus)).unwrap());
         let ask = |slack: Slack, held: &mut EdgeBounds| {
             let before = calls.get();
-            let (reach, apart, _) =
-                edge_interval_maximum_to(&Kernel::default(), &b, rim, &piece, tol, slack, held, pair, Some(&surfaces))
-                    .unwrap()
-                    .unwrap();
+            let (reach, apart, _) = edge_interval_maximum_to(
+                &Kernel::default(),
+                &b,
+                rim,
+                &piece,
+                tol,
+                slack,
+                held,
+                pair,
+                Some(&surfaces),
+            )
+            .unwrap()
+            .unwrap();
             assert!(!apart);
             (reach, calls.get() - before)
         };
@@ -8192,9 +8222,17 @@ mod tests {
                 calls.set(calls.get() + 1);
                 quadric_pair_piece(&k, over, mid, dt, a, c)
             };
-            let err =
-                edge_interval_maximum(&Kernel::default(), &b, e, &piece, b.tolerance(), &mut held, of, Some(&surfaces))
-                    .unwrap_err();
+            let err = edge_interval_maximum(
+                &Kernel::default(),
+                &b,
+                e,
+                &piece,
+                b.tolerance(),
+                &mut held,
+                of,
+                Some(&surfaces),
+            )
+            .unwrap_err();
             assert!(matches!(err, SolidError::Cancelled { .. }), "{err:?}");
         }
         assert_eq!(token.polls(), Some(2)); // Newton entered, then cancelled mid-solve.
@@ -8205,15 +8243,32 @@ mod tests {
             calls.set(calls.get() + 1);
             quadric_pair_piece(&k, over, mid, dt, a, c)
         };
-        let first =
-            edge_interval_maximum(&Kernel::default(), &b, e, &piece, b.tolerance(), &mut held, of, Some(&surfaces))
-                .unwrap();
+        let first = edge_interval_maximum(
+            &Kernel::default(),
+            &b,
+            e,
+            &piece,
+            b.tolerance(),
+            &mut held,
+            of,
+            Some(&surfaces),
+        )
+        .unwrap();
         assert!(first.is_some());
         assert!(calls.get() > 1, "cleared cancellation must solve afresh");
         let solved = calls.get();
         assert_eq!(
-            edge_interval_maximum(&Kernel::default(), &b, e, &piece, b.tolerance(), &mut held, of, Some(&surfaces))
-                .unwrap(),
+            edge_interval_maximum(
+                &Kernel::default(),
+                &b,
+                e,
+                &piece,
+                b.tolerance(),
+                &mut held,
+                of,
+                Some(&surfaces)
+            )
+            .unwrap(),
             first
         );
         assert_eq!(calls.get(), solved, "the successful solve is cached");
@@ -9158,10 +9213,18 @@ mod tests {
         };
         let pair = EdgeQuantity::Meeting(Some(cbottom.min(side)), Some(cbottom.max(side)));
         let mut cache = EdgeBounds::default();
-        let (reach, apart, _) =
-            edge_interval_maximum(&Kernel::default(), &cb, arc, &piece, 1e-3, &mut cache, pair, Some(&surfaces))
-                .unwrap()
-                .unwrap();
+        let (reach, apart, _) = edge_interval_maximum(
+            &Kernel::default(),
+            &cb,
+            arc,
+            &piece,
+            1e-3,
+            &mut cache,
+            pair,
+            Some(&surfaces),
+        )
+        .unwrap()
+        .unwrap();
         let first_calls = calls.get();
         assert!(
             reach >= 2.0 - cb.tolerance() && reach <= 2.0 + 1e-3 && !apart,
@@ -9173,10 +9236,18 @@ mod tests {
             first_calls < 2048,
             "linear-predictor plane_net_piece should converge in < 2048 pieces on a full 360° edge at 1e-3 tol, took {first_calls}"
         );
-        let (cached_reach, _, _) =
-            edge_interval_maximum(&Kernel::default(), &cb, arc, &piece, 1e-3, &mut cache, pair, Some(&surfaces))
-                .unwrap()
-                .unwrap();
+        let (cached_reach, _, _) = edge_interval_maximum(
+            &Kernel::default(),
+            &cb,
+            arc,
+            &piece,
+            1e-3,
+            &mut cache,
+            pair,
+            Some(&surfaces),
+        )
+        .unwrap()
+        .unwrap();
         assert_eq!(cached_reach.to_bits(), reach.to_bits());
         assert_eq!(
             calls.get(),

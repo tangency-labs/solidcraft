@@ -2728,7 +2728,8 @@ fn same_row(
         // Reversal on [0, 1]. For binary floats in that interval, x + y = 1
         // is exact only when the subtraction below is exact (Sterbenz).
         ka.iter().zip(kb.iter().rev()).all(|(&x, &y)| {
-            x.is_finite() && y.is_finite()
+            x.is_finite()
+                && y.is_finite()
                 && (0.0..=1.0).contains(&x)
                 && (0.0..=1.0).contains(&y)
                 && ((x >= 0.5 && 1.0 - x == y) || (y >= 0.5 && 1.0 - y == x))
@@ -2736,10 +2737,15 @@ fn same_row(
     } else {
         ka == kb && ka.iter().all(|x| x.is_finite())
     };
-    knots_match && pa.iter().enumerate().all(|(i, a)| {
-        let b = if reversed { pb.get(pb.len() - 1 - i) } else { pb.get(i) };
-        a[3] > 0.0 && a.iter().all(|x| x.is_finite()) && b == Some(a)
-    })
+    knots_match
+        && pa.iter().enumerate().all(|(i, a)| {
+            let b = if reversed {
+                pb.get(pb.len() - 1 - i)
+            } else {
+                pb.get(i)
+            };
+            a[3] > 0.0 && a.iter().all(|x| x.is_finite()) && b == Some(a)
+        })
 }
 
 /// Where the net's boundary row `side` meets the normal sections of a piece of an edge: the
@@ -2892,8 +2898,8 @@ pub(super) fn section_nets_meet(
     h: Ivl,
     guess: &Cell<Option<[f64; 2]>>,
 ) -> Result<Option<(f64, f64, bool)>> {
-    let mut best = section_nets_cross(a, b, over, mid, h, guess)?
-        .map(|(upper, lower)| (upper, lower, true));
+    let mut best =
+        section_nets_cross(a, b, over, mid, h, guess)?.map(|(upper, lower)| (upper, lower, true));
     for side in a.shared_rows(b, a.tolerance.max(b.tolerance)) {
         if let Some((upper, lower)) = section_row_meets(a, side, over, mid, h)? {
             if best.is_none_or(|b| upper < b.0) {
@@ -3042,7 +3048,11 @@ mod tests {
     #[test]
     fn shared_rows_reject_weight_changes_at_large_model_scale() {
         let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
-        let a = [[-1e6, 0.0, 0.0, 1.0], [0.0, 1e6, 0.0, 1.0], [1e6, 0.0, 0.0, 1.0]];
+        let a = [
+            [-1e6, 0.0, 0.0, 1.0],
+            [0.0, 1e6, 0.0, 1.0],
+            [1e6, 0.0, 0.0, 1.0],
+        ];
         let mut b = a;
         let w = 1.0 + 2.0_f64.powi(-30);
         b[1] = [0.0, 1e6 * w, 0.0, w];
@@ -3075,15 +3085,17 @@ mod tests {
             t_rate: [Ivl::from(0.0); 3],
         };
         let hit = section_nets_meet(&a, &b, &section, &section, Ivl::from(0.0), &Cell::new(None))
-            .unwrap().unwrap();
+            .unwrap()
+            .unwrap();
         assert!(hit.2, "a transverse intersection must select mating");
         assert!(hit.0 >= 3.0_f64.sqrt() - 1.5);
         use super::super::{net_pair_piece, Dv, PieceBound};
-        let edge = (Dv::constant(Vec3::new(1.0, 1.5, 1.5)), Dv::constant(Vec3::Z));
-        let piece = net_pair_piece(edge, edge, Ivl::from(0.0), &a, &b, &Cell::new(None))
-            .unwrap();
+        let edge = (
+            Dv::constant(Vec3::new(1.0, 1.5, 1.5)),
+            Dv::constant(Vec3::Z),
+        );
+        let piece = net_pair_piece(edge, edge, Ivl::from(0.0), &a, &b, &Cell::new(None)).unwrap();
         assert!(matches!(piece, PieceBound::Value { crosses: true, .. }));
-
     }
 
     /// A bilinear net over three rows in u and two in v whose middle row is at height
