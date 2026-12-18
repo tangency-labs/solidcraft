@@ -549,13 +549,15 @@ const FORM_CHECK_TEST: &str = r#"(async (recipe, roundTripOnly) => {
         await app.execute('form.prototype.create', {primitive:'face', segments:[1,1,1], levels:0});
         await app.execute('form.prototype.refine', {faces:[0], counts:[2,2]});
     };
+    // Check is on the FORM tab (the shared environment card has no Check button of its own).
     const openCheck = async () => {
+        const button = 'button:form.prototype.validate';
         const handles = await wait(
-            () => app.request('ui.handles', {prefix:'forms_check_cad'}),
-            values => values.some(h => h.name === 'forms_check_cad'),
+            () => app.request('ui.handles', {prefix:button}),
+            values => values.some(h => h.name === button),
             'Form CAD check button did not appear',
         );
-        const {x, y} = handles.find(h => h.name === 'forms_check_cad');
+        const {x, y} = handles.find(h => h.name === button);
         await app.request('ui.click', {x, y});
     };
     const current = () => wait(inspect, value => !value.pending && (value.report || value.error), 'Form CAD check did not settle');
