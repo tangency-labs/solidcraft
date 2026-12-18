@@ -902,9 +902,9 @@ fn a_lapped_rip_moves_each_panels_own_edge() {
     }
 }
 
-/// A lap is refused, saying which, where its gap is not more than 0, where it covers nothing or
-/// more than the sheet's thickness, and where the sheet runs straight on or turns a half turn
-/// and so has no corner to lap.
+/// A lap is refused, saying which, where its gap is not more than 0, where it covers a negative
+/// amount or more than the sheet's thickness, and where the sheet runs straight on or turns a half
+/// turn and so has no corner to lap. Zero overlap is the valid butt representation.
 #[test]
 fn a_lapped_rip_out_of_range_is_refused() {
     let lapped = |amount: f64, gap: f64| Lap::Overlap { covering_a: true, amount: Some(amount), gap };
@@ -916,8 +916,8 @@ fn a_lapped_rip_out_of_range_is_refused() {
         develop(&sheet, &[(0, Rigid2::IDENTITY)])
     };
     let refused = |why: JointRefusal| Err(Refusal::Joint { joint: 0, why });
+    assert!(laid(FRAC_PI_2, lapped(0.0, 0.5)).is_ok(), "zero overlap is a valid butt rip");
     for lap in [
-        lapped(0.0, 0.5),
         lapped(-1.0, 0.5),
         lapped(T + 1.0, 0.5),
         lapped(f64::INFINITY, 0.5),
