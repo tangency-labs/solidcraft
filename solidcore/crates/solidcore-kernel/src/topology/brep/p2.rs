@@ -565,12 +565,19 @@ pub fn create_missing_uv_trim_curves(k: &Kernel, b: &mut Brep) -> Result<()> {
     // Chunk prewarming well below `UV_DROP_MEMO_CAPACITY` (8192) so FIFO eviction never drops
     // freshly prewarmed entries before the serial attachment loop consumes them.
     const PREWARM_CHUNK: usize = 2048;
+    // (the uses lacking a trim, up to the first whose read fails: the walk fails there only
+    // once every use before it has its trim, so that failure waits for them)
     let mut missing = Vec::new();
+    let mut read_failed = None;
     for eu in edgeuses(b, None)? {
-        if eu1::faceuse(b, eu)?.is_none() || eu1::uv_trim_curve_pointer(b, eu)?.is_some() {
-            continue;
+        match lacks_uv_trim(b, eu) {
+            Ok(true) => missing.push(eu),
+            Ok(false) => {}
+            Err(e) => {
+                read_failed = Some(e);
+                break;
+            }
         }
-        missing.push(eu);
     }
     for chunk in missing.chunks(PREWARM_CHUNK) {
         if k.memoize_curve_caches && chunk.len() >= 16 && !crate::beside::declines(k) {
@@ -595,13 +602,20 @@ pub fn create_missing_uv_trim_curves(k: &Kernel, b: &mut Brep) -> Result<()> {
             }
         }
         for &eu in chunk {
-            if eu1::faceuse(b, eu)?.is_none() || eu1::uv_trim_curve_pointer(b, eu)?.is_some() {
+            if !lacks_uv_trim(b, eu)? {
                 continue;
             }
             eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
         }
     }
-    Ok(())
+    read_failed.map_or(Ok(()), Err)
+}
+
+/// Whether [`create_missing_uv_trim_curves`] gives edge use `eu` a trim: it is on a face
+/// ([`eu1::faceuse`]) and its own slot holds no curve ([`eu1::uv_trim_curve_pointer`], read
+/// only for a use on a face).
+fn lacks_uv_trim(b: &Brep, eu: EdgeuseId) -> Result<bool> {
+    Ok(eu1::faceuse(b, eu)?.is_some() && eu1::uv_trim_curve_pointer(b, eu)?.is_none())
 }
 
 /// `sm_CheckAndFixUVTrimCurves` (file static, called by `SmBrep::ReadFromFile`):
@@ -4787,6 +4801,45 @@ mod tests {
                 "topology::brep::p2::seed_brep_attributes"
             ))
         );
+    }
+
+    /// A use whose read fails (an id the B-rep does not hold, listed under the last edge) stops
+    /// the walk there, after every use before it got its trim, as the walk documents (F28, F93):
+    /// listing the uses ahead of the walk does not move that failure before them.
+    #[test]
+    fn create_missing_uv_trim_curves_attaches_the_uses_before_a_failed_read() {
+        use crate::primitive::api_primitives::create_box;
+        for memoize_curve_caches in [false, true] {
+            let mut k = Kernel {
+                memoize_curve_caches,
+                ..Default::default()
+            };
+            let mut b = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+            for eu in edgeuses(&b, None).unwrap() {
+                eu1::delete_uv_trim_curve(&mut b, eu).unwrap();
+            }
+            let last = *b.edge_list().last().unwrap();
+            let dangling = EdgeuseId::from_index(u32::MAX - 1);
+            assert!(b.edgeuse(dangling).is_err());
+            b.edge_mut(last).unwrap().edgeuses.push(dangling);
+            // (the dangling id joins the last edge's radial list, where it is a real use's
+            // mate, so the walk fails at that edge: every use of the edges before it must
+            // have its trim)
+            let before: Vec<EdgeuseId> = edgeuses(&b, None)
+                .unwrap()
+                .into_iter()
+                .filter(|&eu| eu != dangling && eu1::edge(&b, eu).unwrap() != Some(last))
+                .collect();
+            assert!(!before.is_empty());
+            let err = create_missing_uv_trim_curves(&k, &mut b).unwrap_err();
+            assert!(matches!(err, SolidError::NotFound { .. }), "{err:?}");
+            for eu in before {
+                assert!(
+                    eu1::uv_trim_curve(&b, eu).unwrap().0.is_some(),
+                    "memo {memoize_curve_caches}: {eu:?} has no trim"
+                );
+            }
+        }
     }
 
     #[test]
