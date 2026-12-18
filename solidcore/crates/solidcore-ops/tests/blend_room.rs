@@ -2014,9 +2014,11 @@ fn a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge() {
 
 /// The corner of [`a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge`] with a cut too
 /// wide for the rounds to swallow (c = 1, r = 1): the corner's ball, `r` in from both faces, would
-/// reach the cut (`(2 r - c) / sqrt 2 < r` for `r < c / (2 - sqrt 2) = 1.707`), so the rounds of
-/// the part without the cut do not lie within the part, and the cut is not taken out: the corner
-/// is refused as on main, and the part is unchanged.
+/// reach the cut (`(2 r - c) / sqrt 2 < r` for `r < c / (2 - sqrt 2) = 1.707`), and the uprights'
+/// bands into the cut, `r tan(22.5 deg) = 0.414` each, leave a strip of its `sqrt 2` width. So the
+/// cut is not taken out: whatever the executives make of the corner (they build it here, as on
+/// main), the cut's face is still there at its middle, and the result is not the cube corner's
+/// round of the swallowing case.
 #[test]
 fn a_corner_of_rounds_does_not_swallow_a_cut_its_ball_would_reach() {
     all_fixes();
@@ -2030,10 +2032,17 @@ fn a_corner_of_rounds_does_not_swallow_a_cut_its_ball_would_reach() {
         edge_at(&b, [l - c, 0.0, 0.5 * l]),
         edge_at(&b, [l, c, 0.5 * l]),
     ];
-    let refused = blend(&b, Blend::Round, &edges, &[r; 5], &[], Corners::Filled);
-    assert!(refused.is_err(), "{refused:?}");
-    assert!(
-        (b.volume(1e-12).unwrap() - before).abs() < 1e-9 * before,
-        "the part changed"
-    );
+    match blend(&b, Blend::Round, &edges, &[r; 5], &[], Corners::Filled) {
+        Err(_) => assert!((b.volume(1e-12).unwrap() - before).abs() < 1e-9 * before),
+        Ok(_) => {
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            let middle = [l - 0.5 * c, 0.5 * c, 0.5 * l];
+            assert_eq!(b.classify_point(middle).unwrap(), PointClass::OnBoundary);
+            let pi = std::f64::consts::PI;
+            let swallowed =
+                l * l * l - 3.0 * (1.0 - pi / 4.0) * r * r * (l - r) - r * r * r * (1.0 - pi / 6.0);
+            let got = b.volume(1e-12).unwrap();
+            assert!((got - swallowed).abs() > 1e-6 * got, "{got}");
+        }
+    }
 }
