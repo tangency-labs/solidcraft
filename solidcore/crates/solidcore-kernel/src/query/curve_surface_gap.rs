@@ -7812,7 +7812,7 @@ impl MovedTrimPair {
             any_within_enough,
             false,
             true,
-            false,
+            true,
             &self.before,
         )
     }
