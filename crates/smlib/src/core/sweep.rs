@@ -231,7 +231,14 @@ fn parse(k: &Kernel, curves: &[Profile]) -> Out<Vec<Curve>> {
 /// an end, as solidcore-ops' sweep refuses it (a disc swept leaning along a path that comes back
 /// behind its start, found by SCX's truth catalogue, tangency-labs/solidcraft#33632). Open walls
 /// (`cap` false) are not tested.
-fn ends_clear(k: &mut Kernel, b: Brep, profile: &[Curve], path: &[Curve], placed: &[Affine; 3], cap: bool) -> solidcore::Result<Out<Brep>> {
+fn ends_clear(
+    k: &mut Kernel,
+    b: Brep,
+    profile: &[Curve],
+    path: &[Curve],
+    placed: &[Affine; 3],
+    cap: bool,
+) -> std::result::Result<Out<Brep>, SolidError> {
     let at = |a: &Affine| solidcore_ops::sweep::Affine { m: a.m, t: a.t };
     let [start, _, end] = placed;
     if cap && solidcore_ops::sweep::an_end_pierces_its_sweep(k, &b, profile, path, &at(start), &at(end))? {
