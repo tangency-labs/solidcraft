@@ -3777,15 +3777,18 @@ fn a_dimension_drag_with_the_dimension_tool_in_hand_runs_no_inspect() {
     h.frame_with(vec![egui::Event::PointerMoved(from), press]);
     inspects::take();
     let step = |h: &mut Harness, k: u32| h.frame_with(vec![egui::Event::PointerMoved(from + by * (k as f32 / 20.0))]);
-    // The drag starts on the first frames that move: picking it up may read the text's box once.
-    for k in 1..=2 {
-        step(&mut h, k);
-    }
-    assert!(inspects::take() <= 1, "at most one read to pick it up");
-    for k in 3..=20 {
+    // The drag starts once the pointer has moved past egui's click distance; picking the dimension up
+    // may read its text's box once then.
+    let mut k = 0;
+    while crate::dim_view::preview().is_none() && k < 10 {
+        k += 1;
         step(&mut h, k);
     }
     assert!(crate::dim_view::preview().is_some(), "the dimension drags");
+    assert!(inspects::take() <= 1, "at most one read to pick it up");
+    for k in k + 1..=20 {
+        step(&mut h, k);
+    }
     assert_eq!(inspects::take(), 0, "no inspect while the pointer moves");
     release(&mut h, from + by);
     assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
