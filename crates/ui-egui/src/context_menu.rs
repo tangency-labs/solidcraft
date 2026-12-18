@@ -164,7 +164,7 @@ pub enum Target {
     },
     /// A point cloud.
     PointCloud {
-        id: u64,
+        id: solidcraft_engine::doc::ids::ObjectId,
     },
     /// A plane of the Section Analysis in the browser's Analysis folder (its id).
     Section {
