@@ -3,6 +3,9 @@ use std::path::{Path, PathBuf};
 use serde_json::Value;
 use solidcraft_derive::json;
 
+use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::record::Vec3;
+
 use crate::Session;
 
 fn run(s: &mut Session, command: &str, params: Value) -> Value {
@@ -5172,4 +5175,154 @@ fn update_links_keeps_references_off_the_body_that_took_a_deleted_bodys_number()
         }
         let _ = std::fs::remove_dir_all(dir);
     }
+}
+
+/// A small toolhead (#34665): its origin is the tool tip, under a mounting block whose top face is
+/// centred on `(0, mount_y, mount_z)`, where a sketch point named `mount` sits.
+fn toolhead(path: &Path, mount_y: f64, mount_z: f64) {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "mount_y", "expression": format!("{mount_y} mm")}));
+    run(&mut s, "parameters.add", json!({"name": "mount_z", "expression": format!("{mount_z} mm")}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 5, "body_name": "Tip"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 10, "width": 10, "height": 10, "corner": ["-5 mm", "mount_y - 5 mm", "mount_z - 10 mm"], "body_name": "Block"}),
+    );
+    // On YZ the sketch's x runs along Y and its y along Z.
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "Mount"}))["sketch"].as_u64().unwrap();
+    let point = run(&mut s, "sketch.point", json!({"point": ["mount_y", "mount_z"]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    let named = run(&mut s, "parameters.name_point", json!({"sketch": sketch, "point": point, "name": "mount"}));
+    assert_eq!(named["reads"], json!(["mount.x", "mount.y", "mount.z"]), "{named}");
+    run(&mut s, "file.save", json!({"path": path}));
+}
+
+fn occurrence_of(s: &Session, component: &str) -> u64 {
+    let c = s.doc.find_component(component).unwrap_or(0);
+    s.doc.occurrence_of(c).map(|o| o.id).unwrap_or(0)
+}
+
+/// Where the point `p` of `component` is in the world.
+fn place_in(s: &Session, component: &str, p: Vec3) -> Vec3 {
+    solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(&s.doc, occurrence_of(s, component)), p)
+}
+
+/// Where the linked toolhead's tip (its origin) is in the gantry.
+fn tip(s: &Session) -> Vec3 {
+    place_in(s, "head", Vec3::ZERO)
+}
+
+/// A gantry that places a toolhead's tip at (`target_tip_y`, `target_tip_z`): a grounded frame, a
+/// carriage on it by a rigid joint whose offsets read the toolhead's mount (`head::mount.y`), the
+/// toolhead mated to the carriage at its mount, and a belt sketch as long as the carriage's travel.
+fn gantry(head: &Path) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "target_tip_y", "expression": "100 mm"}));
+    run(&mut s, "parameters.add", json!({"name": "target_tip_z", "expression": "50 mm"}));
+    run(&mut s, "component.create", json!({"name": "frame", "grounded": true}));
+    run(&mut s, "solid.box", json!({"length": 400, "width": 400, "height": 20, "corner": [-200, -200, -20], "body_name": "Frame"}));
+    run(&mut s, "component.create", json!({"name": "carriage", "parent": "root"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [-10, -10, 0], "body_name": "Carriage"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let linked = run(&mut s, "component.insert_design", json!({"path": head, "name": "head"}));
+    assert_eq!(s.doc.links.values().next().map(|l| l.points.get("mount").copied()), Some(Some([0.0, 20.0, 30.0])), "{linked}");
+    run(&mut s, "parameters.add", json!({"name": "carriage_y", "expression": "target_tip_y + head::mount.y"}));
+    run(&mut s, "parameters.add", json!({"name": "carriage_z", "expression": "target_tip_z + head::mount.z"}));
+    let (frame, carriage, head) = (occurrence_of(&s, "frame"), occurrence_of(&s, "carriage"), linked["occurrence"].clone());
+    // The carriage's underside sits on the frame's top face, `carriage_z` above it and `carriage_y`
+    // along Y; then the toolhead's mounting face meets the carriage's underside.
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "name": "Rail", "a": {"occurrence": frame, "face": [0, 0, 0], "x": [1, 0, 0]},
+            "b": {"occurrence": carriage, "face": [0, 0, 0], "x": [1, 0, 0]}, "offset": "carriage_z", "offset_y": "carriage_y"}),
+    );
+    let under = place_in(&s, "carriage", Vec3::ZERO);
+    run(
+        &mut s,
+        "joint.create",
+        json!({"type": "rigid", "name": "Mount", "a": {"occurrence": carriage, "face": [under.x, under.y, under.z], "x": [1, 0, 0]},
+            "b": {"occurrence": head, "face": [0, 20, 30], "x": [1, 0, 0]}}),
+    );
+    // A belt as long as the carriage's travel along Y.
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Belt"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, "carriage_y"]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// The belt's length: where its moving end is, as the design is built.
+fn belt(s: &Session) -> f64 {
+    let f = s.doc.features.iter().find(|f| f.name == "Belt").map(|f| f.id).unwrap_or(0);
+    let state = s.model.state();
+    let solved = state.sketches.iter().find(|ss| ss.feature == f).map(|ss| ss.sketch.points.iter().map(|p| p.pos.y).fold(0.0, f64::max));
+    solved.unwrap_or(f64::NAN)
+}
+
+fn near3(a: Vec3, b: Vec3) -> bool {
+    (a - b).length() < 1e-6
+}
+
+#[test]
+fn a_gantry_reads_its_linked_toolheads_named_mount_and_keeps_the_tip_on_target() {
+    let dir = folder("named-mount");
+    let (head, tall) = (dir.join("head.sc"), dir.join("head_tall.sc"));
+    toolhead(&head, 20.0, 30.0);
+    toolhead(&tall, 28.0, 45.0);
+    let mut s = gantry(&head);
+    let values = |s: &mut Session| {
+        let list = run(s, "parameters.list", json!({}));
+        let get =
+            |n: &str| list["parameters"].as_array().unwrap().iter().find(|p| p["name"] == n).and_then(|p| p["value"].as_f64()).unwrap_or(f64::NAN);
+        (get("carriage_y"), get("carriage_z"))
+    };
+    let target = Vec3::new(0.0, 100.0, 50.0);
+    assert_eq!(values(&mut s), (120.0, 80.0));
+    assert!(near3(tip(&s), target), "the tip is at {:?}, the carriage at {:?}", tip(&s), place_in(&s, "carriage", Vec3::ZERO));
+    assert!((belt(&s) - 120.0).abs() < 1e-6, "{}", belt(&s));
+
+    // The toolhead's mount moves: Update Links brings the new place, and the tip stays on target.
+    let mut part = Session::default();
+    run(&mut part, "doc.open", json!({"path": head}));
+    run(&mut part, "parameters.change", json!({"name": "mount_z", "expression": "36 mm"}));
+    run(&mut part, "file.save", json!({"path": head}));
+    run(&mut s, "component.update_links", json!({}));
+    assert_eq!(values(&mut s), (120.0, 86.0));
+    assert!(near3(tip(&s), target), "after Update Links the tip is at {:?}", tip(&s));
+
+    // Relinked to the taller toolhead, the carriage and the belt follow its mount at once.
+    let component = s.doc.links.keys().next().copied().unwrap();
+    run(&mut s, "component.relink", json!({"component": component, "path": tall}));
+    assert_eq!(values(&mut s), (128.0, 95.0));
+    assert!(near3(tip(&s), target), "after relinking the tip is at {:?}", tip(&s));
+    assert!((belt(&s) - 128.0).abs() < 1e-6, "{}", belt(&s));
+
+    // Saved and opened again with the toolhead's files gone, the design reads the kept mount.
+    let saved = dir.join("gantry.sc");
+    run(&mut s, "file.save", json!({"path": saved}));
+    std::fs::remove_file(&head).unwrap();
+    std::fs::remove_file(&tall).unwrap();
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": saved}));
+    assert_eq!(values(&mut opened), (128.0, 95.0));
+    assert!(near3(tip(&opened), target), "opened offline the tip is at {:?}", tip(&opened));
+}
+
+#[test]
+fn relinking_to_a_design_without_the_named_point_says_so_and_fails_what_reads_it() {
+    let dir = folder("named-mount-missing");
+    let head = dir.join("head.sc");
+    let plain = dir.join("plain.sc");
+    toolhead(&head, 20.0, 30.0);
+    part(&plain, 5);
+    let mut s = Session::default();
+    let linked = run(&mut s, "component.insert_design", json!({"path": head, "name": "head"}));
+    run(&mut s, "parameters.add", json!({"name": "carriage_z", "expression": "50 mm + head::mount.z"}));
+    let relinked = run(&mut s, "component.relink", json!({"component": linked["component"], "path": plain}));
+    let said = relinked.to_string();
+    assert!(said.contains("no longer has the named point `head::mount`"), "{said}");
+    let list = run(&mut s, "parameters.list", json!({}));
+    let row = list["parameters"].as_array().unwrap().iter().find(|p| p["name"] == "carriage_z").cloned().unwrap_or_default();
+    assert!(row["error"].as_str().is_some_and(|e| e.contains("the design linked as `head` has no named point or datum `mount`")), "{row}");
 }

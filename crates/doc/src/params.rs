@@ -139,6 +139,20 @@ pub struct DrivenParam {
     pub value: Option<Value>,
     pub is_angle: bool,
     pub active: bool,
+    /// For a named point's or datum's coordinate (`mount.x`, #34665): the point's name.
+    pub point: Option<String>,
+    /// Its value is the one the design keeps, not one an evaluation measures: a linked design's
+    /// point (`head::mount.x`), as the link last read it.
+    pub kept: bool,
+}
+
+/// What a driven value is called in an error: a named driven dimension, or the coordinate of a
+/// named point or datum (#34665).
+pub(crate) fn driven_label(name: &str) -> String {
+    match expr::split_coordinate(name) {
+        Some((point, _)) => format!("the coordinate `{name}` of point `{point}`"),
+        None => format!("driven dimension `{name}`"),
+    }
 }
 
 /// One row of the parameters table.
@@ -202,7 +216,7 @@ impl Document {
                     || sketch.wire_constraints.iter().any(|c| c.driven && c.driven_param.is_some())
             }
             _ => false,
-        })
+        }) || self.has_published_points()
     }
 
     /// Every named driven sketch dimension in timeline order (#14426).
@@ -223,14 +237,42 @@ impl Document {
                     value,
                     is_angle,
                     active,
+                    point: None,
+                    kept: false,
                 });
             }
         }
+        // The coordinates of named points and datums (#34665), each where its feature is.
+        for p in self.published_points() {
+            let active = p.feature_index < marker && self.features.get(p.feature_index).is_some_and(|f| !f.suppressed);
+            let place = self.stored_place(&p).map(|v| [v.x, v.y, v.z]);
+            for (k, name) in expr::coordinate_names(&p.name).into_iter().enumerate() {
+                out.push(DrivenParam {
+                    name,
+                    feature_index: p.feature_index,
+                    feature_id: p.feature_id,
+                    feature_name: p.feature_name.clone(),
+                    constraint_id: p.point_id.clone().unwrap_or_default(),
+                    value: place.and_then(|v| v.get(k).copied()).map(Value::length),
+                    is_angle: false,
+                    active,
+                    point: Some(p.name.clone()),
+                    kept: p.linked.is_some(),
+                });
+            }
+        }
+        out.sort_by_key(|d| d.feature_index);
         out
     }
 
     /// Whether `name` is a read-only driven sketch dimension parameter (#14426).
     pub fn is_driven_param(&self, name: &str) -> bool {
+        if let Some((point, member)) = expr::split_coordinate(name)
+            && expr::COORDINATES.contains(&member)
+            && self.published_points().iter().any(|p| p.name == point)
+        {
+            return true;
+        }
         self.features.iter().any(|f| match &f.kind {
             FeatureKind::Sketch { sketch, .. } => {
                 sketch.constraints.iter().any(|c| c.driven && c.driven_param.as_deref() == Some(name))
@@ -299,6 +341,14 @@ impl Document {
 
     /// Timeline ordering violations for driven sketch dimensions: `(param_errors, first_error)`.
     pub(crate) fn driven_timeline_violations(&self) -> (BTreeMap<String, String>, Option<String>) {
+        let published = self.published_points();
+        let coordinate_names: Vec<(String, usize, &str)> = published
+            .iter()
+            .flat_map(|p| {
+                let owner = self.features.get(p.feature_index).map_or("", |f| f.name.as_str());
+                expr::coordinate_names(&p.name).map(|n| (n, p.feature_index, owner))
+            })
+            .collect();
         let mut driven_owner: BTreeMap<&str, (usize, &str)> = BTreeMap::new();
         for (i, f) in self.features.iter().enumerate() {
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
@@ -306,6 +356,9 @@ impl Document {
                     driven_owner.entry(name).or_insert((i, f.name.as_str()));
                 }
             }
+        }
+        for (name, i, owner) in &coordinate_names {
+            driven_owner.entry(name.as_str()).or_insert((*i, owner));
         }
         if driven_owner.is_empty() {
             return (BTreeMap::new(), None);
@@ -342,15 +395,15 @@ impl Document {
         let first_bad_in = |start: &[String], feat_idx: usize, own: bool| -> Option<String> {
             start.iter().rev().find_map(|name| {
                 let &(owner_idx, driven, owner_name) = reaches.get(name.as_str())?;
-                if owner_idx < feat_idx || (own && owner_idx == feat_idx) {
+                if owner_idx < feat_idx || (own && owner_idx == feat_idx && expr::split_coordinate(driven).is_none()) {
                     return None;
                 }
+                let what = driven_label(driven);
                 Some(if owner_idx == feat_idx {
-                    format!("circular reference: driven dimension `{driven}` cannot be used in the sketch `{owner_name}` that defines it")
+                    let owner_kind = if expr::split_coordinate(driven).is_some() { "feature" } else { "sketch" };
+                    format!("circular reference: {what} cannot be used in the {owner_kind} `{owner_name}` that defines it")
                 } else {
-                    format!(
-                        "forward reference: driven dimension `{driven}` (from `{owner_name}`) cannot be used before `{owner_name}` in the timeline"
-                    )
+                    format!("forward reference: {what} (from `{owner_name}`) cannot be used before `{owner_name}` in the timeline")
                 })
             })
         };
@@ -396,6 +449,13 @@ impl Document {
                         first_error.get_or_insert(err);
                     }
                 }
+                // A point placed by expressions may read a named point's coordinates (#34665).
+                for e in sketch.points.iter().filter_map(|p| p.exprs.as_deref()).flat_map(|e| e.x.iter().chain(&e.y)) {
+                    let refs = expr::references(e);
+                    if let Some(err) = first_bad(&refs, feat_idx) {
+                        first_error.get_or_insert(err);
+                    }
+                }
             }
             if let FeatureKind::CapturePosition { joints, .. } = &f.kind {
                 for e in joints.iter().flat_map(|cj| cj.exprs.iter().flatten()) {
@@ -415,6 +475,8 @@ impl Document {
     /// parameters. The same rule, walked from `name` alone. `index` is
     /// [`Self::param_def_index`].
     fn reads_driven_out_of_order(&self, name: &str, index: &std::collections::HashMap<&str, DefAt<'_>>) -> bool {
+        let coordinate_names: Vec<(String, usize)> =
+            self.published_points().iter().flat_map(|p| expr::coordinate_names(&p.name).map(|n| (n, p.feature_index))).collect();
         let mut driven_owner: BTreeMap<&str, usize> = BTreeMap::new();
         for (i, f) in self.features.iter().enumerate() {
             if let FeatureKind::Sketch { sketch, .. } = &f.kind {
@@ -422,6 +484,9 @@ impl Document {
                     driven_owner.entry(driven).or_insert(i);
                 }
             }
+        }
+        for (name, i) in &coordinate_names {
+            driven_owner.entry(name.as_str()).or_insert(*i);
         }
         if driven_owner.is_empty() {
             return false;
@@ -1521,10 +1586,19 @@ impl Document {
                 unavailable.insert(
                     d.name.clone(),
                     format!(
-                        "driven dimension `{}` (from `{}`) is unavailable because `{}` is suppressed or rolled back",
-                        d.name, d.feature_name, d.feature_name
+                        "{} (from `{}`) is unavailable because `{}` is suppressed or rolled back",
+                        driven_label(&d.name),
+                        d.feature_name,
+                        d.feature_name
                     ),
                 );
+                continue;
+            }
+            // A linked design's point is what the link keeps, evaluated or not (#34665).
+            if d.kept
+                && let Some(v) = d.value
+            {
+                driven.insert(d.name, v);
                 continue;
             }
             match live_driven {
@@ -1536,8 +1610,10 @@ impl Document {
                         unavailable.insert(
                             d.name.clone(),
                             format!(
-                                "driven dimension `{}` (from `{}`) is unavailable because `{}` was not evaluated",
-                                d.name, d.feature_name, d.feature_name
+                                "{} (from `{}`) is unavailable because `{}` was not evaluated",
+                                driven_label(&d.name),
+                                d.feature_name,
+                                d.feature_name
                             ),
                         );
                     }
@@ -1545,6 +1621,12 @@ impl Document {
                 None => match d.value {
                     Some(v) => {
                         driven.insert(d.name, v);
+                    }
+                    None if d.point.is_some() => {
+                        unavailable.insert(
+                            d.name.clone(),
+                            format!("{} (from `{}`) {}", driven_label(&d.name), d.feature_name, crate::datum_coords::KNOWN_ONCE_EVALUATED),
+                        );
                     }
                     None => {
                         unavailable

@@ -193,6 +193,25 @@ editing, asks for a name first, suggesting one from the sketch and what the dime
 (`sketch1_length`, for example). Press Enter or OK to give the dimension that name and insert
 it, or Esc to go back to the value without it.
 
+## Reading where a named point is
+
+Give a sketch point a name (`parameters.name_point` with the sketch, the point's id such as `p3`,
+and a `name`) and expressions can read its place in the part: `mount.x`, `mount.y` and
+`mount.z`, in millimetres from the part's origin. A construction point whose name is a parameter
+name (`mount`, not `Point 1`) is read the same way. Each coordinate is listed in Parameters,
+read-only, as a named driven dimension is.
+
+As with a driven dimension, only what comes after the point in the timeline can read it, and
+joints, which are solved after every feature. The sketch the point is in can't read it by its
+name; its own dimensions and points read it by its id (`p3.x`, in the sketch's own plane).
+
+A design that inserts another one (`component.insert_design`) reads the inserted design's named
+points under the component's name: `head::mount.z` in an assembly that inserted `head.sc` as
+`head`. The link keeps where they were, so the assembly also opens when the file is missing.
+Update Links and Relink Source read them again, and say so when a point an expression reads is
+gone. For example, a carriage placed at `target_tip_z + head::mount.z` keeps a toolhead's tip
+on target when the toolhead's mount moves, or when the link is changed to another toolhead.
+
 ## Checking a design across a parameter's range
 
 **Parameter Sweep** (`inspect.parameter_sweep`) rebuilds a copy of the design at each of a

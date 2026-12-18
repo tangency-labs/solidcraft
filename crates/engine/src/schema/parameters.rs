@@ -127,6 +127,24 @@ pub struct ParamNameDrivenParams {
     pub name: String,
 }
 
+/// Give a sketch point a name, or take its name away (#34665). Expressions anywhere in the
+/// design after the sketch, and the assembly's joints, then read its place in the part as
+/// `<name>.x`, `<name>.y` and `<name>.z`; a design that links this one reads them as
+/// `<component>::<name>.x`. Works outside sketch editing. One undo step.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ParamNamePointParams {
+    /// The sketch feature's id.
+    pub sketch: u64,
+    /// The point: its id (`p3`) or a curve's end (`l1.end`, `c1.center`).
+    #[schemars(length(min = 1))]
+    pub point: String,
+    /// The name to give it, as for a parameter (letters, digits and `_`, starting with a
+    /// letter), unique among the design's named points; `null` or absent takes the name away.
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
 /// Delete a user parameter. It's refused while an expression, a feature input or a dimension
 /// uses it; the message lists them. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -295,6 +313,24 @@ pub struct ParamDrivenNamed {
     pub constraint: String,
     /// The name it now has.
     pub name: String,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
+/// What `parameters.name_point` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ParamPointNamed {
+    /// The sketch feature's id.
+    pub sketch: u64,
+    /// The point's id.
+    pub point: String,
+    /// The name it now has; absent once its name was taken away.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// The names expressions read its coordinates by (`mount.x`, `mount.y`, `mount.z`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,

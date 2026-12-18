@@ -1111,6 +1111,10 @@ fn point_is_protected(sk: &Sketch, idx: usize) -> bool {
 }
 
 fn can_merge_points(sk: &Sketch, survive: usize, remove: usize) -> bool {
+    // Two named points are held coincident instead, each keeping its name (#34665).
+    if sk.points.get(survive).is_some_and(|p| p.name.is_some()) && sk.points.get(remove).is_some_and(|p| p.name.is_some()) {
+        return false;
+    }
     if survive == remove || survive >= sk.points.len() || remove >= sk.points.len() {
         return false;
     }
@@ -1129,6 +1133,13 @@ fn can_merge_points(sk: &Sketch, survive: usize, remove: usize) -> bool {
 fn merge_points(sk: &mut Sketch, survive: usize, remove: usize) -> Option<usize> {
     if !can_merge_points(sk, survive, remove) {
         return None;
+    }
+    // A point's name, which expressions read its place by (#34665), stays with the point it
+    // merges into.
+    if let Some(name) = sk.points.get(remove).and_then(|p| p.name.clone())
+        && let Some(p) = sk.points.get_mut(survive)
+    {
+        p.name = Some(name);
     }
     for c in sk.curves.iter_mut() {
         c.kind.map_points(&|x| if x == remove { survive } else { x });

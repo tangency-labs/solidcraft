@@ -1,0 +1,247 @@
+//! Named points and datums publish their coordinates to expressions (#34665): a sketch point
+//! the user named `mount`, or a construction point whose name is a parameter name, is read as
+//! `mount.x`, `mount.y` and `mount.z` anywhere in the design, in the frame of the part it is
+//! drawn in. The values come from the timeline as a named driven dimension's do
+//! ([`crate::DrivenParam`]): only the features after the sketch or the construction point (and the
+//! assembly's joints, solved after every feature) may read them.
+
+use std::collections::BTreeMap;
+
+use cad_values::Vec3;
+
+use crate::eval::ModelState;
+use crate::expr::{self, Value};
+use crate::{DocError, Document, FeatureKind, Result};
+
+/// One named point or datum of the design, in timeline order.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PublishedPoint {
+    /// The name its coordinates are read by (`mount`).
+    pub name: String,
+    pub feature_index: usize,
+    pub feature_id: u64,
+    pub feature_name: String,
+    /// The sketch point's id (`p3`), or `None` for a construction point or a linked design's.
+    pub point_id: Option<String>,
+    /// A linked design's point (`head::mount`): where the link last read it, which is its value
+    /// from the link's Import feature on.
+    pub linked: Option<[f64; 3]>,
+}
+
+impl Document {
+    /// Every named point and datum, in timeline order: named sketch points, then each
+    /// construction point whose feature name is a parameter name (`mount`, not `Point 1`).
+    pub fn published_points(&self) -> Vec<PublishedPoint> {
+        let mut out = Vec::new();
+        for (feature_index, f) in self.features.iter().enumerate() {
+            match &f.kind {
+                FeatureKind::Sketch { sketch, .. } => {
+                    for (i, name) in sketch.named_points() {
+                        out.push(PublishedPoint {
+                            name: name.to_string(),
+                            feature_index,
+                            feature_id: f.id,
+                            feature_name: f.name.clone(),
+                            point_id: sketch.points.get(i).map(|p| p.id.clone()),
+                            linked: None,
+                        });
+                    }
+                }
+                FeatureKind::ConstructionPoint { .. } if publishes(&f.name) => out.push(PublishedPoint {
+                    name: f.name.clone(),
+                    feature_index,
+                    feature_id: f.id,
+                    feature_name: f.name.clone(),
+                    point_id: None,
+                    linked: None,
+                }),
+                _ => {}
+            }
+        }
+        // A linked design's points, under its component's name (`head::mount`), from its Import.
+        for (component, link) in &self.links {
+            if link.points.is_empty() {
+                continue;
+            }
+            let Some(alias) = self.link_alias(*component) else { continue };
+            let Some(feature_index) = self.features.iter().position(|f| f.id == link.feature) else { continue };
+            let feature_name = self.features.get(feature_index).map(|f| f.name.clone()).unwrap_or_default();
+            for (name, place) in &link.points {
+                out.push(PublishedPoint {
+                    name: format!("{alias}::{name}"),
+                    feature_index,
+                    feature_id: link.feature,
+                    feature_name: feature_name.clone(),
+                    point_id: None,
+                    linked: Some(*place),
+                });
+            }
+        }
+        out
+    }
+
+    /// The name expressions read the linked component `component`'s points under (`head` in
+    /// `head::mount.x`): its own name, when that is a parameter name.
+    pub fn link_alias(&self, component: u64) -> Option<&str> {
+        self.components.iter().find(|c| c.id == component).map(|c| c.name.as_str()).filter(|n| names_link(n))
+    }
+
+    /// Where the named point or datum `p` is in its part, when the design alone says so (a
+    /// sketch on an origin plane or a plane of numbers, a construction point at numbers): the
+    /// place its coordinates have until the design is evaluated. `None` when only an evaluation
+    /// can find it (a sketch on a face, a point on an edge).
+    pub(crate) fn stored_place(&self, p: &PublishedPoint) -> Option<Vec3> {
+        if let Some([x, y, z]) = p.linked {
+            return Some(Vec3::new(x, y, z));
+        }
+        let f = self.features.get(p.feature_index)?;
+        match &f.kind {
+            FeatureKind::Sketch { sketch, plane } => {
+                let plane = match plane {
+                    crate::PlaneRef::Origin { name } => cad_values::Plane::named(name)?,
+                    crate::PlaneRef::Custom { plane } => *plane,
+                    _ => return None,
+                };
+                let at = sketch.point_by_ref(p.point_id.as_deref()?)?.pos;
+                Some(plane.origin + plane.x * at.x + plane.y * at.y)
+            }
+            FeatureKind::ConstructionPoint { def: crate::construct::PointDef::At { point: crate::construct::GeoRef::Point { p } } } => Some(*p),
+            _ => None,
+        }
+    }
+
+    /// Whether the design has a named point or datum.
+    pub fn has_published_points(&self) -> bool {
+        self.features.iter().any(|f| match &f.kind {
+            FeatureKind::Sketch { sketch, .. } => sketch.named_points().next().is_some(),
+            FeatureKind::ConstructionPoint { .. } => publishes(&f.name),
+            _ => false,
+        }) || self.links.values().any(|l| !l.points.is_empty())
+    }
+
+    /// Why `name` cannot name the point `point` of the sketch `sketch_id`: not a parameter name,
+    /// another point's or datum's already, or the id of a point or curve of a sketch (which a
+    /// sketch point's expression reads as that point).
+    pub fn point_name_problem(&self, sketch_id: u64, point: &str, name: &str) -> Option<String> {
+        if let Some(why) = Self::param_name_problem(name) {
+            return Some(why.replace("parameter name", "point name"));
+        }
+        let taken =
+            self.published_points().into_iter().any(|p| p.name == name && !(p.feature_id == sketch_id && p.point_id.as_deref() == Some(point)));
+        if taken {
+            return Some(format!("there is already a point or datum named `{name}`"));
+        }
+        let is_id = self.features.iter().any(|f| match &f.kind {
+            FeatureKind::Sketch { sketch, .. } => sketch.points.iter().any(|p| p.id == name) || sketch.curves.iter().any(|c| c.id == name),
+            _ => false,
+        });
+        if is_id {
+            return Some(format!("`{name}` is the id of a sketch point or curve, so it cannot be a point name"));
+        }
+        None
+    }
+
+    /// Give the point `point` (an id such as `p3` or `l1.end`) of the sketch `sketch_id` a name
+    /// its coordinates are read by (`mount.x`), or take its name away (`None`).
+    pub fn set_point_name(&mut self, sketch_id: u64, point: &str, name: Option<&str>) -> Result<()> {
+        let name = name.map(str::trim).filter(|n| !n.is_empty());
+        let sk = self.sketch(sketch_id)?;
+        let index = sk.resolve_point(point).ok_or_else(|| DocError::Unknown(format!("sketch point `{point}`")))?;
+        let id = sk.points.get(index).map(|p| p.id.clone()).unwrap_or_default();
+        if id == "origin" {
+            return Err(DocError::Invalid("the sketch origin cannot be given a name: name a point of the sketch".into()));
+        }
+        if let Some(n) = name
+            && let Some(why) = self.point_name_problem(sketch_id, &id, n)
+        {
+            return Err(DocError::Invalid(why));
+        }
+        // A name expressions read stays until they read another: they would be left reading nothing.
+        if let Some(old) = sk.points.get(index).and_then(|p| p.name.clone())
+            && name != Some(old.as_str())
+        {
+            let reads = expr::coordinate_names(&old);
+            let used = self.referenced_names();
+            let read: Vec<&String> = reads.iter().filter(|n| used.contains(*n)).collect();
+            if !read.is_empty() {
+                let list = read.iter().map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+                return Err(DocError::Invalid(format!(
+                    "point `{old}` is read as {list}: change the expressions that read it before renaming it or taking its name away"
+                )));
+            }
+        }
+        let mut next = self.clone();
+        if let Some(p) = next.sketch_mut(sketch_id)?.points.get_mut(index) {
+            p.name = name.map(str::to_string);
+        }
+        next.check_driven_timeline()?;
+        *self = next;
+        Ok(())
+    }
+}
+
+impl Document {
+    /// The points of the linked component `component`'s design that this design's expressions
+    /// read (`head::mount.x` reads `mount`) and the link no longer has (#34665): a design relinked
+    /// to one without such a point, or one whose point was renamed. Each once, sorted.
+    pub fn missing_linked_points(&self, component: u64) -> Vec<String> {
+        let (Some(alias), Some(link)) = (self.link_alias(component), self.links.get(&component)) else { return Vec::new() };
+        let prefix = format!("{alias}::");
+        let mut out: Vec<String> = self
+            .referenced_names()
+            .into_iter()
+            .filter_map(|n| {
+                let (point, member) = expr::split_coordinate(&n)?;
+                let inner = point.strip_prefix(&prefix)?;
+                (expr::COORDINATES.contains(&member) && !link.points.contains_key(inner)).then(|| inner.to_string())
+            })
+            .collect();
+        out.sort();
+        out.dedup();
+        out
+    }
+}
+
+/// The end of the error of a coordinate whose point only an evaluation can place: a parameter
+/// reading it is taken, and is worked out once the design is evaluated.
+pub const KNOWN_ONCE_EVALUATED: &str = "is known once the design is evaluated";
+
+/// Whether a construction point named `name` publishes its coordinates: the user named it, with a
+/// parameter name. A name the design gave it (`Point1`) publishes nothing, so a construction
+/// point no expression reads costs nothing and adds no rows to Parameters.
+pub(crate) fn publishes(name: &str) -> bool {
+    let given = name.strip_prefix("Point").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    !given && Document::param_name_problem(name).is_none()
+}
+
+/// Whether a linked component named `name` publishes its design's points under that name.
+fn names_link(name: &str) -> bool {
+    Document::param_name_problem(name).is_none()
+}
+
+/// The coordinates of each named point and datum evaluated so far in `st`, by published name
+/// (`mount.x`), in the frame of the part each is drawn in.
+pub(crate) fn coordinates(st: &ModelState) -> BTreeMap<String, Value> {
+    let mut out = BTreeMap::new();
+    let mut put = |name: &str, p: Vec3| {
+        if [p.x, p.y, p.z].iter().all(|c| c.is_finite()) {
+            for (n, c) in expr::coordinate_names(name).into_iter().zip([p.x, p.y, p.z]) {
+                out.insert(n, Value::length(c));
+            }
+        }
+    };
+    for ss in &st.sketches {
+        for (i, name) in ss.sketch.named_points() {
+            let Some(at) = ss.sketch.points.get(i).map(|p| p.pos) else { continue };
+            put(name, ss.plane.origin + ss.plane.x * at.x + ss.plane.y * at.y);
+        }
+    }
+    for c in &st.construct {
+        if let crate::construct::ConstructGeom::Point(p) = c.geom
+            && publishes(&c.name)
+        {
+            put(&c.name, p);
+        }
+    }
+    out
+}

@@ -2123,9 +2123,10 @@ impl KeptSeparate {
 }
 
 impl ModelState {
-    /// Measured values of every named driven sketch dimension solved up to this state (#14426).
+    /// Measured values of every named driven sketch dimension solved up to this state (#14426),
+    /// and the coordinates of every named point and datum evaluated so far (`mount.x`, #34665).
     pub fn driven_params(&self) -> BTreeMap<String, Value> {
-        let mut out = BTreeMap::new();
+        let mut out = crate::datum_coords::coordinates(self);
         for ss in &self.sketches {
             for (_, name, val, is_angle) in ss.sketch.driven_dimensions() {
                 if let Some(v) = val.filter(|v| v.is_finite()) {
@@ -4192,6 +4193,8 @@ fn param_names(f: &Feature) -> Vec<String> {
         names.extend(sketch.patterns.iter().flat_map(|p| p.expressions.values()).flat_map(|e| expr::references(e)));
         names.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
         names.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
+        // A point placed by expressions reads parameters and named points' coordinates (#34665).
+        names.extend(sketch.points.iter().filter_map(|p| p.exprs.as_deref()).flat_map(|e| e.x.iter().chain(&e.y)).flat_map(|e| expr::references(e)));
     }
     if let FeatureKind::CapturePosition { joints, .. } = &f.kind {
         names.extend(joints.iter().flat_map(|cj| cj.exprs.iter().flatten()).flat_map(|e| expr::references(e)));
@@ -5459,28 +5462,31 @@ fn driven_tables(doc: &Document, feature_index: usize, st: &ModelState, driven_m
         // last and settles ([`Document::settle_own_driven`]).
         let own_sketch =
             d.feature_index == feature_index && doc.features.get(feature_index).is_some_and(|f| matches!(f.kind, FeatureKind::Sketch { .. }));
-        if own_sketch && let Some(v) = d.value {
+        let what = crate::params::driven_label(&d.name);
+        // A named point's own sketch moves it: reading it there would read itself (#34665).
+        if own_sketch
+            && d.point.is_none()
+            && let Some(v) = d.value
+        {
             available.insert(d.name.clone(), v);
         } else if d.feature_index == feature_index {
-            unavailable.insert(
-                d.name.clone(),
-                format!("circular reference: driven dimension `{}` cannot be used in the sketch `{}` that defines it", d.name, d.feature_name),
-            );
+            let owner = if d.point.is_some() { "feature" } else { "sketch" };
+            unavailable
+                .insert(d.name.clone(), format!("circular reference: {what} cannot be used in the {owner} `{}` that defines it", d.feature_name));
         } else if d.feature_index > feature_index {
             unavailable.insert(
                 d.name.clone(),
-                format!(
-                    "forward reference: driven dimension `{}` (from `{}`) cannot be used before `{}` in the timeline",
-                    d.name, d.feature_name, d.feature_name
-                ),
+                format!("forward reference: {what} (from `{}`) cannot be used before `{}` in the timeline", d.feature_name, d.feature_name),
             );
         } else if let Some(&v) = solved.get(&d.name) {
             available.insert(d.name.clone(), v);
+        } else if d.kept
+            && let Some(v) = d.value
+        {
+            available.insert(d.name.clone(), v);
         } else {
-            unavailable.insert(
-                d.name.clone(),
-                format!("driven dimension `{}` (from `{}`) is unavailable because `{}` was not evaluated", d.name, d.feature_name, d.feature_name),
-            );
+            unavailable
+                .insert(d.name.clone(), format!("{what} (from `{}`) is unavailable because `{}` was not evaluated", d.feature_name, d.feature_name));
         }
     }
     (available, unavailable)

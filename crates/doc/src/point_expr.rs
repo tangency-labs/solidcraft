@@ -18,7 +18,7 @@ impl crate::Document {
         let vals: std::cell::OnceCell<BTreeMap<String, Value>> = std::cell::OnceCell::new();
         let lookup =
             |n: &str| vals.get_or_init(|| self.param_values().0).get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")));
-        let members = |point: &str, member: &str| coordinate(sk, point, member);
+        let members = |point: &str, member: &str| coordinate_or_published(sk, &lookup, point, member);
         expr::eval_with_members(e, &lookup, &members)?.to_kind(Kind::Length)
     }
 }
@@ -31,12 +31,22 @@ pub(crate) fn reads(sk: &Sketch, index: usize) -> Vec<String> {
 
 /// The coordinate of a point of the sketch: where it is now. A point that is not placed by an
 /// expression is where it was: the solve may move it later, and a point that reads it does
-/// not follow that move.
-pub(crate) fn coordinate(sk: &Sketch, point: &str, member: &str) -> Result<Value> {
-    let pos = sk.resolve_point(point).and_then(|i| sk.points.get(i)).map(|p| p.pos);
-    let Some(pos) = pos else {
-        return Err(DocError::Expr(format!("unknown sketch point `{point}`")));
-    };
+/// not follow that move. A name that is no point of the sketch is the coordinate a named point
+/// or datum of the design publishes (`mount.x`, #34665), from `vals`: a point's id (`p1`) reads
+/// the sketch's own point, in the sketch's plane; a name reads the published place, in the part.
+pub(crate) fn coordinate_or_published(sk: &Sketch, vals: &dyn Fn(&str) -> Result<Value>, point: &str, member: &str) -> Result<Value> {
+    match sk.resolve_point(point).and_then(|i| sk.points.get(i)).map(|p| p.pos) {
+        Some(pos) => sketch_coordinate(pos, member),
+        None if sk.point_named(point).is_some() => Err(DocError::Expr(format!(
+            "circular reference: point `{point}` is named in this sketch; read its id's coordinate (`{}`) here instead",
+            sk.point_named(point).and_then(|i| sk.points.get(i)).map(|p| format!("{}.{member}", p.id)).unwrap_or_default()
+        ))),
+        None => expr::published_coordinate(vals, point, member),
+    }
+}
+
+/// The coordinate `member` of a sketch point at `pos`, in the sketch's plane.
+fn sketch_coordinate(pos: cad_values::Vec2, member: &str) -> Result<Value> {
     match member {
         "x" => Ok(Value::length(pos.x)),
         "y" => Ok(Value::length(pos.y)),

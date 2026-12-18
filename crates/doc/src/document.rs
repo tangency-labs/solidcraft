@@ -6887,6 +6887,12 @@ pub struct DesignLink {
     /// was kept, or one asked to stay flat.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tree: Option<LinkTree>,
+    /// The linked design's named points and datums (#34665) as Insert Design, Update Links or
+    /// Relink Source last read them: each name's x, y and z in mm, in that design's own frame.
+    /// Expressions here read them as `<component>::<name>.x` (`head::mount.z`), from this record
+    /// when the linked file cannot be read. Empty in a link made before they were kept.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub points: std::collections::BTreeMap<String, [f64; 3]>,
 }
 
 /// The importer a linked source was read with: enough to read the file again, or to say what is
@@ -8009,8 +8015,15 @@ impl Document {
             return None;
         }
         let mut renamed = previous.features.iter().zip(&self.features).filter(|(a, b)| a.id == b.id && a.name != b.name);
-        let (_, b) = renamed.next()?;
+        let (a, b) = renamed.next()?;
         if renamed.next().is_some() {
+            return None;
+        }
+        // A construction point named like a parameter publishes its coordinates by that name
+        // (#34665): its name is read, so a rename is evaluated as any other change.
+        if matches!(b.kind, FeatureKind::ConstructionPoint { .. })
+            && (crate::datum_coords::publishes(&a.name) || crate::datum_coords::publishes(&b.name))
+        {
             return None;
         }
         let mut expected = previous.clone();
@@ -9492,6 +9505,10 @@ impl Document {
                 used.extend(sketch.text_exprs().into_iter().flat_map(|(_, e)| expr::references(e)));
                 // The words of a text read parameters in their own syntax (`'Size ' + number(w)`).
                 used.extend(sketch.text_word_exprs().into_iter().flat_map(|e| crate::text_params::references(e)));
+                // A point placed by expressions (`["mount.x", 0]`, #34665).
+                used.extend(
+                    sketch.points.iter().filter_map(|p| p.exprs.as_deref()).flat_map(|e| e.x.iter().chain(&e.y)).flat_map(|e| expr::references(e)),
+                );
             }
             if let FeatureKind::CapturePosition { joints, .. } = &f.kind {
                 used.extend(joints.iter().flat_map(|cj| cj.exprs.iter().flatten()).flat_map(|e| expr::references(e)));
@@ -9596,7 +9613,8 @@ impl Document {
             }
         }
         let (_, errors) = next.param_values();
-        if let Some(e) = errors.get(name) {
+        // A named point's coordinate that only an evaluation places is no error yet (#34665).
+        if let Some(e) = errors.get(name).filter(|e| !e.ends_with(crate::datum_coords::KNOWN_ONCE_EVALUATED)) {
             return Err(DocError::Expr(e.clone()));
         }
         next.check_driven_timeline()?;
@@ -10009,7 +10027,8 @@ impl Document {
             };
             let Some((ex, ey)) = exprs else { continue };
             let (x, y) = {
-                let members = |point: &str, member: &str| point_expr::coordinate(sk, point, member);
+                let look = |n: &str| vals.get(n).copied().ok_or_else(|| DocError::Expr(format!("unknown parameter `{n}`")));
+                let members = |point: &str, member: &str| point_expr::coordinate_or_published(sk, &look, point, member);
                 let x = match &ex {
                     Some(e) => val_with(vals, e, Kind::Length, Some(&members)).map_err(|error| DocError::Expr(format!("point {} X: {error}", id)))?,
                     None => start.x,
