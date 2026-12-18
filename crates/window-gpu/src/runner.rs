@@ -729,13 +729,15 @@ fn hold_click_after_typing(held: &mut Vec<egui::Event>, events: &mut Vec<egui::E
             egui::Event::Text(_) | egui::Event::Key { .. } | egui::Event::Paste(_) | egui::Event::Copy | egui::Event::Cut | egui::Event::Ime(_)
         )
     };
-    let Some(button) = events.iter().position(|e| matches!(e, egui::Event::PointerButton { .. })) else {
+    // The first button after the first typing: a release before the typing does not hide a press
+    // after it (#34244 review).
+    let Some(typed) = events.iter().position(typing) else {
         return false;
     };
-    if !events.get(..button).is_some_and(|before| before.iter().any(typing)) {
+    let Some(button) = events.iter().skip(typed).position(|e| matches!(e, egui::Event::PointerButton { .. })) else {
         return false;
-    }
-    *held = events.split_off(button);
+    };
+    *held = events.split_off(typed.saturating_add(button));
     true
 }
 
@@ -1276,6 +1278,17 @@ mod tests {
         let mut plain = vec![click.clone(), text("1")];
         assert!(!super::hold_click_after_typing(&mut held, &mut plain));
         assert_eq!(plain.len(), 2);
+        // A release before the typing does not hide the press after it.
+        let release = egui::Event::PointerButton {
+            pos: egui::pos2(5.0, 5.0),
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let mut mixed = vec![release.clone(), text("7"), click.clone()];
+        assert!(super::hold_click_after_typing(&mut held, &mut mixed));
+        assert_eq!(mixed, vec![release, text("7")]);
+        assert_eq!(held, vec![click]);
     }
 
     use std::time::Duration;
