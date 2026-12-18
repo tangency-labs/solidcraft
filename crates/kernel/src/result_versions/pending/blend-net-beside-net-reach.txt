@@ -1,0 +1,1 @@
+blend: a Fillet's run-out fill beside a spline or conic wall of an extruded outline (a root round on an embossed letter) can now move that wall, so the fill unites both faces where it was built from the other face alone (#7794)
