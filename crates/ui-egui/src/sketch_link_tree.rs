@@ -362,8 +362,11 @@ mod tests {
         // Extrusion needs the complete projected perimeter. Deleting a side makes the
         // downstream extrusion fail. Include an independent sketch in the delete so this
         // remains a history-wide check with confirmation; sketch-only deletes defer
-        // that failure to Finish Sketch.
-        h.app.run("solid.extrude", json!({"sketch":sketch,"distance":5,"operation":"new","body_name":"Receiver solid"})).unwrap();
+        // that failure to Finish Sketch. The face around the hole is picked: left to the
+        // default, the extrusion would follow the sketch to the hole's disc (#33362).
+        h.app
+            .run("solid.extrude", json!({"sketch":sketch,"distance":5,"operation":"new","body_name":"Receiver solid","profiles":[{"point":[105,5]}]}))
+            .unwrap();
         let spare = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
         h.app.run("sketch.edit", json!({"sketch":sketch})).unwrap();
