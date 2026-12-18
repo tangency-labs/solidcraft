@@ -3834,8 +3834,45 @@ impl SolvedSketch {
             Some(g) => g.has_other_near(&ends, p, skip, tol),
             None => ends.iter().enumerate().any(|(k, e)| k != skip && (e.1.dist(p) < tol || e.2.dist(p) < tol)),
         };
+        // Walks the chain from curve `start`, leaving it at `at`: the order, or none when the
+        // curves do not join end to end into one chain.
+        let walk = |start: usize, mut at: Vec2| -> Option<(Vec<usize>, Vec2)> {
+            let mut used = vec![false; ends.len()];
+            *used.get_mut(start)? = true;
+            let mut order = Vec::with_capacity(ends.len());
+            order.push(start);
+            while order.len() < ends.len() {
+                let next = match &grid {
+                    Some(g) => g.min_unused_near(&ends, &used, at, tol),
+                    None => ends
+                        .iter()
+                        .enumerate()
+                        .find(|(k, e)| used.get(*k) == Some(&false) && (e.1.dist(at) < tol || e.2.dist(at) < tol))
+                        .map(|(k, _)| k),
+                };
+                let k = next?;
+                let e = ends.get(k)?;
+                at = if e.1.dist(at) < tol { e.2 } else { e.1 };
+                *used.get_mut(k)? = true;
+                order.push(k);
+            }
+            Some((order, at))
+        };
+        // A first curve so short that both its ends join the next curve has no free end to say
+        // which way the chain runs: it runs the way the curve was drawn, so that the chain's
+        // direction (and with it the side its material is on) does not turn on the length of a
+        // hair.
+        if let Some(first) = ends.first()
+            && joined(first.1, 0)
+            && joined(first.2, 0)
+        {
+            // (A chain that comes back to where it began is a loop, not a chain.)
+            if let Some((order, _)) = walk(0, first.2).filter(|(_, end)| end.dist(first.1) >= tol) {
+                return Ok(order.iter().filter_map(|k| ends.get(*k).map(|e| e.0.clone())).collect());
+            }
+        }
         // Start at a curve with a free end, walking away from it.
-        let Some((start, mut at)) = ends.iter().enumerate().find_map(|(k, e)| {
+        let Some((start, at)) = ends.iter().enumerate().find_map(|(k, e)| {
             if !joined(e.1, k) {
                 Some((k, e.2))
             } else if !joined(e.2, k) {
@@ -3846,31 +3883,9 @@ impl SolvedSketch {
         }) else {
             return Err(DocError::Invalid("the curves close into a loop: an open chain is needed".into()));
         };
-        let mut used = vec![false; ends.len()];
-        if let Some(slot) = used.get_mut(start) {
-            *slot = true;
-        }
-        let mut order = Vec::with_capacity(ends.len());
-        order.push(start);
-        while order.len() < ends.len() {
-            let next = match &grid {
-                Some(g) => g.min_unused_near(&ends, &used, at, tol),
-                None => {
-                    ends.iter().enumerate().find(|(k, e)| used.get(*k) == Some(&false) && (e.1.dist(at) < tol || e.2.dist(at) < tol)).map(|(k, _)| k)
-                }
-            };
-            let Some(k) = next else {
-                return Err(DocError::Invalid("the curves are not joined end to end into one chain".into()));
-            };
-            let Some(e) = ends.get(k) else {
-                return Err(DocError::Invalid("the curves are not joined end to end into one chain".into()));
-            };
-            at = if e.1.dist(at) < tol { e.2 } else { e.1 };
-            if let Some(slot) = used.get_mut(k) {
-                *slot = true;
-            }
-            order.push(k);
-        }
+        let Some((order, _)) = walk(start, at) else {
+            return Err(DocError::Invalid("the curves are not joined end to end into one chain".into()));
+        };
         Ok(order.iter().filter_map(|k| ends.get(*k).map(|e| e.0.clone())).collect())
     }
 
