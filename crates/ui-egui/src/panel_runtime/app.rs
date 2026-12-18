@@ -1841,6 +1841,9 @@ impl crate::SolveApp {
     /// The caller keeps the app bar, ribbon, existing
     /// viewport/navigation and late feature/system overlays in their normal flow.
     pub(crate) fn universal_workspace_ui(&mut self, ui: &mut egui::Ui) {
+        // The UI pass up to here (the prompts and questions shown over the design) is a step of
+        // its own, apart from the workspace's steps below.
+        crate::frame_watch::step(self, "before the workspace");
         // Capture before either ribbon or bottom chrome consumes root layout.
         // Rendering and picking always share this full domain below the app bar.
         let render_domain = ui.available_rect_before_wrap();
