@@ -124,7 +124,7 @@ use super::p4::{global_point_solve_starts, NoObject};
 use super::p5::DropPointOptions;
 use super::p7::SsGlobalSolver;
 use super::{Surface, SurfaceKind};
-use crate::surface::surface_cache::p1::PolarMemo;
+use crate::surface::surface_cache::p1::{BaseTreeMemo, PolarMemo};
 
 const OP_CONT: &str = "surface::surface::p6::Surface::calculate_continuities";
 const OP_SAMPLE: &str = "surface::surface::p6::DerivSurfDefinition::sample_values";
@@ -168,9 +168,13 @@ pub(crate) struct SurfaceContinuities {
 /// [`Clone`] (the copy constructor, which may fix the knot vectors up) starts an empty
 /// one, and an edit through `&mut` replaces it with an empty one. A hit gives what a
 /// fresh computation gives, so no result depends on the memo or on who filled it. It also
-/// carries the surface's [`PolarMemo`], which follows the same rules.
+/// carries the surface's [`PolarMemo`] and [`BaseTreeMemo`], which follow the same rules.
 #[derive(Default)]
-pub(crate) struct ContinuityMemo(OnceLock<Arc<Mutex<Option<ContinuityMemoEntry>>>>, PolarMemo);
+pub(crate) struct ContinuityMemo(
+    OnceLock<Arc<Mutex<Option<ContinuityMemoEntry>>>>,
+    PolarMemo,
+    BaseTreeMemo,
+);
 
 /// One memoised computation: its key and its arrays.
 #[derive(Debug)]
@@ -189,7 +193,7 @@ impl core::fmt::Debug for ContinuityMemo {
 impl ContinuityMemo {
     /// An empty memo of its own.
     pub(crate) const fn new() -> Self {
-        Self(OnceLock::new(), PolarMemo::new())
+        Self(OnceLock::new(), PolarMemo::new(), BaseTreeMemo::new())
     }
 
     /// A memo shared with this one (for an exact copy of the surface).
@@ -197,12 +201,17 @@ impl ContinuityMemo {
         let slot = Arc::clone(self.0.get_or_init(Arc::default));
         let shared = OnceLock::new();
         let _ = shared.set(slot);
-        Self(shared, self.1.share())
+        Self(shared, self.1.share(), self.2.share())
     }
 
     /// The surface's polar box memo, shared, started afresh and replaced with this one.
     pub(crate) const fn polar(&self) -> &PolarMemo {
         &self.1
+    }
+
+    /// The surface's base tree memo, shared, started afresh and replaced with this one.
+    pub(crate) const fn base_tree(&self) -> &BaseTreeMemo {
+        &self.2
     }
 
     fn get(&self, key: &CurveMemoKey) -> Option<Arc<SurfaceContinuities>> {
@@ -403,6 +412,25 @@ impl Surface {
         surf_param: SurfParamType,
         reached: &mut Option<ContinuityType>,
     ) -> Result<(ContinuityType, Vec<ContinuityType>)> {
+        self.calculate_continuities_within(k, surf_param, CONTINUITY_ANGLE, reached)
+    }
+
+    /// Not upstream: [`Surface::calculate_continuities`] with the iso curves' tangent
+    /// directions taken as one where they differ by no more than `angle_deg` degrees (upstream:
+    /// [`CONTINUITY_ANGLE`], half a degree, which reads a polyline's corner turning by less
+    /// as carried straight on). A knot where an iso curve turns by more than `angle_deg` is a
+    /// corner (at best G1 by the normals' own one degree), whatever the curves' curvature there.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::calculate_continuities`].
+    pub(crate) fn calculate_continuities_within(
+        &self,
+        k: &Kernel,
+        surf_param: SurfParamType,
+        angle_deg: f64,
+        reached: &mut Option<ContinuityType>,
+    ) -> Result<(ContinuityType, Vec<ContinuityType>)> {
         // Get unique knot values for eSurfParam direction
         let (other_knots, _) = self.knots_with_nurb(k, surf_param, None)?;
 
@@ -483,7 +511,7 @@ impl Surface {
             }
 
             // calculate the iso-curve continuities
-            let (_, mut tmp_conts) = iso.calculate_continuities(k, CONTINUITY_ANGLE)?;
+            let (_, mut tmp_conts) = iso.calculate_continuities(k, angle_deg)?;
 
             // Check the herringbone case: an iso-curve can change direction within the
             // surface, without causing a crease in the surface. The true check is the

@@ -187,16 +187,31 @@ pub(super) fn transform_frame(app: &mut SolveApp, ui: &mut egui::Ui) {
         _ => Axis::View,
     };
 }
+/// The choice in the symmetry row that only shows another plane.
+const OTHER_SYMMETRY: usize = 4;
+/// The symmetry row's choice: 0 off, 1 to 3 the Form's own YZ, XZ and XY planes.
+fn symmetry_choice(symmetry: Option<&solidcraft_feature_forms::symmetry::Symmetry>) -> usize {
+    symmetry.map_or(0, |s| s.own_plane().map_or(OTHER_SYMMETRY, |axis| axis + 1))
+}
 pub(super) fn symmetry(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let current = app.session.forms_prototype.as_ref().and_then(|f| f.symmetry.as_ref().map(|s| s.axis));
-    let mut selected = current.map_or(0, |n| n + 1);
-    let labels: [String; 4] = [msg!("forms.prototype.off"), msg!("forms.prototype.yz"), msg!("forms.prototype.xz"), msg!("forms.prototype.xy")]
-        .map(|s| app.tr(s).to_owned());
+    let symmetry = app.session.forms_prototype.as_ref().and_then(|f| f.symmetry.as_ref());
+    let current = symmetry_choice(symmetry);
+    let mut selected = current;
+    let mut labels: Vec<String> = [msg!("forms.prototype.off"), msg!("forms.prototype.yz"), msg!("forms.prototype.xz"), msg!("forms.prototype.xy")]
+        .map(|s| app.tr(s).to_owned())
+        .into();
+    if current == OTHER_SYMMETRY {
+        labels.push(tr!(app, "forms.symmetry.other_plane").to_owned());
+    }
     let label = tr!(app, "forms.prototype.symmetry").to_owned();
     crate::ui_kit::choice_row(ui, &label, "forms_symmetry", &mut selected, &labels.iter().map(String::as_str).collect::<Vec<_>>());
-    let axis = selected.checked_sub(1);
-    if axis != current {
-        run(app, "form.prototype.symmetry", json!({"axis":axis}));
+    if selected != current && selected != OTHER_SYMMETRY {
+        run(app, "form.prototype.symmetry", json!({"axis":selected.checked_sub(1)}));
+    }
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.symmetry.make_symmetric_button"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_make_symmetric", r.rect.center());
+    if r.clicked() {
+        tool_panel::start(app, tool_panel::Mode::MakeSymmetric);
     }
     ui.horizontal(|ui| {
         if crate::ui_kit::button(ui, tr!(app, "forms.prototype.pivot"), crate::ui_kit::Button::Normal).clicked() {
@@ -441,7 +456,7 @@ pub(super) fn topology(app: &mut SolveApp, ui: &mut egui::Ui) {
                     }
                 };
                 let direction = app.forms_prototype.axis.vector(constraint_axes(app, dirs)).unwrap_or(dirs[2]);
-                let d = solidcraft_kernel::services::form_transform::translate(Vec3::ZERO, direction, distance);
+                let d = solidcraft_kernel::form_maths::translate(Vec3::ZERO, direction, distance);
                 // Numeric extrusion has the same evaluated-surface displacement
                 // contract as dragging. Keep legacy raw topology commands intact.
                 let (faces, edges) = if tool == "extrude_faces" { (faces, Vec::new()) } else { (Vec::new(), edges) };
@@ -576,7 +591,7 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
         .points
         .iter()
         .zip(&targets.weights)
-        .map(|(&point, &weight)| solidcraft_kernel::services::form_transform::numeric(point, center, dirs, t, r, s, weight).map(|p| [p.x, p.y, p.z]))
+        .map(|(&point, &weight)| solidcraft_kernel::form_maths::numeric(point, center, dirs, t, r, s, weight).map(|p| [p.x, p.y, p.z]))
         .collect();
     let Some(positions) = positions else {
         app.set_status(tr!(app, "forms.prototype.invalid_number").to_owned(), true);
@@ -598,6 +613,20 @@ fn transform(app: &mut SolveApp, ctx: &egui::Context) {
 mod tests {
     use super::*;
     use cad_geom::det::DetMath;
+
+    #[test]
+    fn symmetry_row_names_only_the_forms_own_planes() {
+        let mut app = SolveApp::new(Default::default(), Default::default());
+        app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
+        let choice = |app: &SolveApp| symmetry_choice(app.session.forms_prototype.as_ref().and_then(|f| f.symmetry.as_ref()));
+        assert_eq!(choice(&app), 0);
+        app.run("form.prototype.make_symmetric", json!({"axis":1})).unwrap();
+        assert_eq!(choice(&app), 2);
+        // A plane at x = 5 has the YZ normal but is not the Form's YZ plane.
+        app.run("form.prototype.make_symmetric", json!({"plane":{"origin":[5,0,0],"normal":[1,0,0]}})).unwrap();
+        assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().map(|s| (s.axis, s.origin)), Some((0, 5.0)));
+        assert_eq!(choice(&app), OTHER_SYMMETRY);
+    }
 
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -1170,6 +1199,71 @@ mod soft_transform_tests {
         let p = app.session.forms_prototype.as_ref().unwrap().surface.vertices[seed];
         transform(&mut app, &egui::Context::default());
         assert!(app.session.forms_prototype.as_ref().unwrap().surface.vertices[seed].dist(p + Vec3::Z * 2.0) < 1e-6);
+    }
+
+    /// The point of the 5 mm grid of [`plane`] on the X axis at `x`.
+    fn on_axis(app: &SolveApp, x: f64) -> usize {
+        let points = &app.session.forms_prototype.as_ref().unwrap().cage.points;
+        points.iter().position(|p| p.dist(Vec3::X * x) < 1e-9).unwrap()
+    }
+    /// A numeric edit of [`plane`], also refined, while the point at x = 5 is frozen: the frozen control stays
+    /// and the surface at each other point given by its `x` lands on its target.
+    fn check_frozen_transform(setup: impl Fn(&mut SolveApp), expected: &[(f64, Vec3)]) {
+        for refined in [false, true] {
+            let mut app = plane();
+            if refined {
+                let faces: Vec<_> = (0..16).collect();
+                app.session.execute("form.prototype.refine", &json!({"faces":faces,"counts":[2,2]})).unwrap();
+            }
+            app.forms_prototype.pivot = Some(Vec3::ZERO);
+            app.forms_prototype.orientation = 0;
+            app.forms_prototype.controls.translation = ["0".into(), "0".into(), "0".into()];
+            setup(&mut app);
+            let ids: Vec<_> = expected.iter().map(|&(x, _)| on_axis(&app, x)).collect();
+            let frozen = on_axis(&app, 5.0);
+            app.session.execute("form.prototype.freeze", &json!({"vertices":[frozen]})).unwrap();
+            let before = app.session.forms_prototype.as_ref().unwrap().cage.points[frozen];
+            transform(&mut app, &egui::Context::default());
+            let form = app.session.forms_prototype.as_ref().unwrap();
+            // A refined Form holds it through a solve, which rounds.
+            let moved = form.cage.points[frozen].dist(before);
+            assert!(moved <= if refined { 1e-12 } else { 0.0 }, "refined={refined}: {moved}");
+            for (id, (x, target)) in ids.into_iter().zip(expected) {
+                let at = form.surface.vertices[id];
+                assert!(at.dist(*target) < 1e-6, "refined={refined}, x={x}: {at:?} instead of {target:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn numeric_move_rotation_and_scale_of_a_selection_leave_its_frozen_point() {
+        // About the origin, the point at x = -5 goes to (-5, 0, 2), (0, -5, 0) and (-10, 0, 0).
+        let cases: [(fn(&mut SolveApp), Vec3, Vec3); 3] = [
+            (|app| app.forms_prototype.controls.translation[2] = "2 mm".into(), Vec3::new(-5.0, 0.0, 2.0), Vec3::Z * 2.0),
+            (|app| app.forms_prototype.controls.rotation[2] = "90".into(), Vec3::new(0.0, -5.0, 0.0), Vec3::ZERO),
+            (|app| app.forms_prototype.controls.scale[0] = "2".into(), Vec3::new(-10.0, 0.0, 0.0), Vec3::ZERO),
+        ];
+        for (change, outer, middle) in cases {
+            let setup = |app: &mut SolveApp| {
+                app.forms_prototype.soft.enabled = false;
+                app.forms_prototype.selected = [-5.0, 0.0, 5.0].map(|x| on_axis(app, x)).into();
+                app.forms_prototype.elements = app.forms_prototype.selected.iter().copied().map(Element::Vertex).collect();
+                change(app);
+            };
+            check_frozen_transform(setup, &[(-5.0, outer), (0.0, middle)]);
+        }
+    }
+
+    #[test]
+    fn soft_selection_moves_the_points_around_and_behind_a_frozen_one() {
+        // Linear falloff over 20 mm: 2 mm at the middle, 1.5 mm at 5 mm and 1 mm at 10 mm, also behind the frozen point.
+        let setup = |app: &mut SolveApp| {
+            app.forms_prototype.soft.radius = "20 mm".into();
+            app.forms_prototype.soft.falloff = 1;
+            app.forms_prototype.controls.translation[2] = "2 mm".into();
+        };
+        let lifted = [(0.0, 2.0), (-5.0, 1.5), (10.0, 1.0)].map(|(x, z)| (x, Vec3::new(x, 0.0, z)));
+        check_frozen_transform(setup, &lifted);
     }
 
     #[test]

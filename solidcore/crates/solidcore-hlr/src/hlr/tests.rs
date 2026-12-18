@@ -5764,7 +5764,7 @@ fn chords_only_near_each_other_still_meet_their_crossings() {
         track(&view, &line, [0., 1.], 0.),
     ];
     assert!(sag > 4.9 && ((a + out).dist(a) - 1.).abs() < 1e-12);
-    assert_eq!(crossings(&mut tracks, &ctx).unwrap().0, 2);
+    assert_eq!(crossings(&mut tracks, &ctx, &[]).unwrap().0, 2);
     assert!(
         tracks.iter().all(|t| t.splits.len() == 2),
         "{:?}",
@@ -7011,7 +7011,7 @@ fn long_items_poll_cancellation_inside_them() {
     .unwrap();
     let ctx = context(&[], &[], &view, &o, &never).unwrap();
     assert_eq!(
-        body_silhouettes(&two, view.d, &o, &ctx, false)
+        body_silhouettes(&two, view.d, None, &o, &ctx, false)
             .unwrap()
             .len(),
         2
@@ -7020,7 +7020,7 @@ fn long_items_poll_cancellation_inside_them() {
     let second = || polls.fetch_add(1, Ordering::Relaxed) >= 1;
     let ctx = context(&[], &[], &view, &o, &second).unwrap();
     assert!(matches!(
-        body_silhouettes(&two, view.d, &o, &ctx, false),
+        body_silhouettes(&two, view.d, None, &o, &ctx, false),
         Err(HlrError::Cancelled)
     ));
     // One surface in two faces: it asks again before each face its curves are trimmed to, and
@@ -7033,7 +7033,7 @@ fn long_items_poll_cancellation_inside_them() {
     };
     let ctx = context(&[], &[], &view, &o, &counting).unwrap();
     assert_eq!(
-        body_silhouettes(&halves, view.d, &o, &ctx, false)
+        body_silhouettes(&halves, view.d, None, &o, &ctx, false)
             .unwrap()
             .len(),
         1
@@ -7043,7 +7043,7 @@ fn long_items_poll_cancellation_inside_them() {
     let once = || polls.fetch_add(1, Ordering::Relaxed) == 1;
     let ctx = context(&[], &[], &view, &o, &once).unwrap();
     assert!(matches!(
-        body_silhouettes(&halves, view.d, &o, &ctx, false),
+        body_silhouettes(&halves, view.d, None, &o, &ctx, false),
         Err(HlrError::Cancelled)
     ));
     // Many faces: forming the sets asks too, before any surface is traced.
@@ -7057,7 +7057,7 @@ fn long_items_poll_cancellation_inside_them() {
     let boxes = prepare(&Brep { shells }, &o).unwrap();
     let ctx = context(&[], &[], &view, &o, &|| true).unwrap();
     assert!(matches!(
-        body_silhouettes(&boxes, view.d, &o, &ctx, false),
+        body_silhouettes(&boxes, view.d, None, &o, &ctx, false),
         Err(HlrError::Cancelled)
     ));
     // One chord across the boxes of many left-out faces: it asks every 1024 boxes.
@@ -7580,7 +7580,7 @@ fn the_pair_budget_counts_the_places_listed() {
         })
         .collect();
     assert!(matches!(
-        crossings(&mut tracks, &ctx),
+        crossings(&mut tracks, &ctx, &[]),
         Err(HlrError::Budget("crossing pair"))
     ));
 }
@@ -8492,4 +8492,513 @@ fn edge_on_cylinder_caps_project_as_analytic_lines() {
             "[{t0}, {t1}]: got {lo}..{hi}, want {want_lo}..{want_hi}"
         );
     }
+}
+
+/// The uncovered pieces of each end circle of `body` (edges 0 and 1, at z = 0 and z = `h`), seen
+/// along `dir` with up +Z: what is drawn of each rim.
+fn drawn_rims(body: &Brep, dir: Vec3) -> Vec<(usize, Vec<Piece>)> {
+    let opts = Options {
+        threads: 1,
+        ..Options::default()
+    };
+    let view = View::new(dir, Vec3::new(0., 0., 1.)).unwrap();
+    let def = prepare(body, &opts).unwrap();
+    let d = hidden_lines(
+        std::slice::from_ref(&def),
+        &[identity(0, [0.; 3])],
+        &view,
+        &opts,
+        &never,
+    )
+    .unwrap();
+    [0, 1]
+        .into_iter()
+        .map(|edge| {
+            let line = edge_line(&d, 0, edge);
+            (
+                edge,
+                line.pieces.iter().filter(|p| !p.covered).cloned().collect(),
+            )
+        })
+        .collect()
+}
+
+/// The four side views and the phases of the circles' start: the app's 35.1 degrees (#19078) and
+/// others on either side of each fold.
+const EDGE_ON_VIEWS: [[f64; 3]; 4] = [[1., 0., 0.], [-1., 0., 0.], [0., 1., 0.], [0., -1., 0.]];
+const EDGE_ON_PHASES: [f64; 5] = [0.3, 0.6131, 2.0, 3.5, 4.0];
+
+#[test]
+fn an_edge_on_circle_is_one_line_wherever_its_seam_is() {
+    // Seen side-on, a circle is a straight line 2r long. Where its start falls (the seam) must
+    // not split that line in two: the join showed as a dot on the sheet (#19078).
+    let (r, h) = (10., 30.);
+    for phase in EDGE_ON_PHASES {
+        for dir in EDGE_ON_VIEWS {
+            let body = cylinder_phased(r, h, phase);
+            for (edge, pieces) in drawn_rims(&body, Vec3::new(dir[0], dir[1], dir[2])) {
+                let what = format!("phase {phase} view {dir:?} edge {edge}");
+                assert_eq!(
+                    pieces.len(),
+                    1,
+                    "{what}: {} drawn pieces, t {:?}",
+                    pieces.len(),
+                    pieces
+                        .iter()
+                        .map(|p| (p.t, p.visibility, &p.geometry, p.accuracy))
+                        .collect::<Vec<_>>()
+                );
+                assert_eq!(pieces[0].visibility, Visibility::Visible, "{what}");
+                let extent = screen_extent(&pieces[0]);
+                assert!(
+                    (extent - 2. * r).abs() < 1e-9,
+                    "{what}: the line is {extent} mm, not {}",
+                    2. * r
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_edge_on_circle_is_drawn_once() {
+    // The two halves of a circle seen side-on lie on one line: drawn, they cover it once, so what
+    // is drawn adds up to 2r. The back view drew part of it twice (#19078).
+    let (r, h) = (10., 30.);
+    for phase in EDGE_ON_PHASES {
+        for dir in EDGE_ON_VIEWS {
+            let body = cylinder_phased(r, h, phase);
+            for (edge, pieces) in drawn_rims(&body, Vec3::new(dir[0], dir[1], dir[2])) {
+                let drawn: f64 = pieces.iter().map(screen_extent).sum();
+                assert!(
+                    (drawn - 2. * r).abs() < 1e-9,
+                    "phase {phase} view {dir:?} edge {edge}: {drawn} mm drawn of a {} mm line",
+                    2. * r
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn an_edge_on_rim_hidden_in_part_keeps_its_gap() {
+    // A cylinder (r 10, z 0 to 30) with a box in front of half its bottom rim, seen along -Y (the
+    // eye at +Y; screen x is -X, screen y is Z). The box covers X from -20 to 0 at Z -5 to 5, so
+    // on screen the rim is visible from x = -10 to 0 and hidden from 0 to 10: one run each, meeting
+    // at x = 0, wherever the circle's seam falls.
+    let opts = Options {
+        threads: 1,
+        ..Options::default()
+    };
+    let view = View::new(Vec3::new(0., -1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+    for phase in EDGE_ON_PHASES {
+        let cylinder = prepare(&cylinder_phased(10., 30., phase), &opts).unwrap();
+        let front = prepare(&cuboid([-20., 15., -5.], [0., 25., 5.]), &opts).unwrap();
+        let d = hidden_lines(
+            &[cylinder, front],
+            &[identity(0, [0.; 3]), identity(1, [0.; 3])],
+            &view,
+            &opts,
+            &never,
+        )
+        .unwrap();
+        let line = edge_line(&d, 0, 0);
+        let drawn: Vec<&Piece> = line.pieces.iter().filter(|p| !p.covered).collect();
+        let span = |p: &Piece| {
+            let xs: Vec<f64> = p
+                .geometry
+                .iter()
+                .flat_map(|g| [g.point_at(0.).x, g.point_at(1.).x])
+                .collect();
+            (
+                xs.iter().copied().fold(f64::MAX, f64::min),
+                xs.iter().copied().fold(f64::MIN, f64::max),
+            )
+        };
+        let runs = |v: Visibility| {
+            drawn
+                .iter()
+                .filter(|p| p.visibility == v)
+                .map(|p| span(p))
+                .collect::<Vec<_>>()
+        };
+        let (visible, hidden) = (runs(Visibility::Visible), runs(Visibility::Hidden));
+        let what = format!("phase {phase}: visible {visible:?}, hidden {hidden:?}");
+        assert_eq!((visible.len(), hidden.len()), (1, 1), "{what}");
+        let near = |x: f64, want: f64| (x - want).abs() < 1e-6;
+        assert!(near(visible[0].0, -10.) && near(visible[0].1, 0.), "{what}");
+        assert!(near(hidden[0].0, 0.) && near(hidden[0].1, 10.), "{what}");
+    }
+}
+
+/// A piece of an edge-on line from screen x `x0` to `x1` at y = 2, as the geometry step leaves it.
+fn flat_piece(t: [f64; 2], visibility: Visibility, covered: bool, x0: f64, x1: f64) -> Piece {
+    Piece {
+        t,
+        visibility,
+        covered,
+        geometry: vec![Seg2::Line {
+            a: Vec2::new(x0, 2.),
+            b: Vec2::new(x1, 2.),
+        }],
+        accuracy: CurveAccuracy::Analytic,
+        points: vec![[x0, 2.], [x1, 2.]],
+        sag: 0.,
+    }
+}
+
+/// What `join_edge_on` leaves of `pieces`: each uncovered piece's visibility and screen x range.
+fn joined(pieces: Vec<Piece>) -> Vec<(Visibility, f64, f64)> {
+    let mut line = Line {
+        placement: 0,
+        source: Source::Edge {
+            edge: 0,
+            tangent: false,
+        },
+        pieces,
+    };
+    join_edge_on(&mut line, 1e-9);
+    let mut out: Vec<(Visibility, f64, f64)> = line
+        .pieces
+        .iter()
+        .filter(|p| !p.covered)
+        .map(|p| {
+            let (a, b) = (p.geometry[0].point_at(0.).x, p.geometry[0].point_at(1.).x);
+            (p.visibility, a.min(b), a.max(b))
+        })
+        .collect();
+    out.sort_by(|x, y| x.1.total_cmp(&y.1));
+    out
+}
+
+#[test]
+fn an_edge_on_lines_visible_run_wins_over_what_lies_under_it() {
+    // A point of an edge-on line is the image of two points of the curve, and it is drawn as
+    // the more visible of them: a hidden far half under a visible near half is drawn only where
+    // nothing more visible lies, and an uncertain stretch only where nothing visible does.
+    let v = Visibility::Visible;
+    let u = Visibility::Uncertain;
+    let h = Visibility::Hidden;
+    assert_eq!(
+        joined(vec![
+            flat_piece([0., 3.], v, false, -5., 5.),
+            flat_piece([3., 6.], h, false, 10., -10.)
+        ]),
+        [(h, -10., -5.), (v, -5., 5.), (h, 5., 10.)],
+    );
+    assert_eq!(
+        joined(vec![
+            flat_piece([0., 2.], u, false, -10., 0.),
+            flat_piece([2., 4.], v, false, -2., 3.),
+            flat_piece([4., 6.], h, false, -10., 10.),
+        ]),
+        [(u, -10., -2.), (v, -2., 3.), (h, 3., 10.)],
+    );
+    // A covered piece stays as it is and takes no part.
+    assert_eq!(
+        joined(vec![
+            flat_piece([0., 3.], v, false, -5., 5.),
+            flat_piece([3., 6.], v, true, -10., 10.)
+        ]),
+        [(v, -5., 5.)],
+    );
+}
+
+/// #31049: the cube [0, 10]³ seen along (−1, −1, −0.5). The back upright edge x = y = 0 falls on
+/// screen on the front one, x = y = 10, for its lower half, where its rays leave the cube
+/// exactly through that front edge: they run inside the cube first, so the whole back edge is
+/// hidden, not undecided where the front edge lies over it. The front and side edges stay
+/// visible.
+#[test]
+fn a_hidden_edge_under_a_visible_edge_is_hidden() {
+    let cube = cuboid([0.; 3], [10.; 3]);
+    let def = prepare(&cube, &Options::default()).unwrap();
+    let view = View::new(Vec3::new(-1., -1., -0.5), Vec3::new(0., 0., 1.)).unwrap();
+    let d = hidden_lines(
+        &[def],
+        &[identity(0, [0.; 3])],
+        &view,
+        &Options::default(),
+        &never,
+    )
+    .unwrap();
+    let mut upright = 0;
+    for (e, edge) in cube.shells[0].edges.iter().enumerate() {
+        let Curve::Line { start, end } = edge.curve else {
+            continue;
+        };
+        if start[0] != end[0] || start[1] != end[1] {
+            continue;
+        }
+        upright += 1;
+        let want = if start[0] == 0. && start[1] == 0. {
+            Visibility::Hidden
+        } else {
+            Visibility::Visible
+        };
+        let got: Vec<Visibility> = edge_line(&d, 0, e)
+            .pieces
+            .iter()
+            .map(|p| p.visibility)
+            .collect();
+        assert!(
+            !got.is_empty() && got.iter().all(|v| *v == want),
+            "upright edge at ({}, {}): {got:?}",
+            start[0],
+            start[1]
+        );
+    }
+    assert_eq!(upright, 4);
+}
+
+/// A wall 10 high on a closed cubic B-spline profile of two Bézier pieces, as one face whose
+/// seam is the line up from the profile's first point: the teardrop of #31051, its pieces
+/// meeting at a 77° corner at the origin and tangentially at (14, 0). `start_at_corner` starts
+/// the profile at the corner (the seam is a crease), otherwise at (14, 0) (the seam is smooth).
+fn teardrop_wall(start_at_corner: bool) -> Brep {
+    let a = [[0., 0.], [10., -8.], [14., -4.], [14., 0.]];
+    let b = [[14., 0.], [14., 4.], [10., 8.], [0., 0.]];
+    let profile: Vec<[f64; 2]> = if start_at_corner {
+        vec![a[0], a[1], a[2], a[3], b[1], b[2], b[3]]
+    } else {
+        vec![b[0], b[1], b[2], b[3], a[1], a[2], a[3]]
+    };
+    let at = |p: [f64; 2], z: f64| [p[0], p[1], z];
+    let knots = vec![0., 0., 0., 0., 0.5, 0.5, 0.5, 1., 1., 1., 1.];
+    let ring = |z: f64, v: u32| Edge {
+        vertices: [v, v],
+        curve: Curve::Spline {
+            knots: knots.clone(),
+            points: profile.iter().map(|p| at(*p, z)).collect(),
+        },
+    };
+    let first = profile[0];
+    let seam = Edge {
+        vertices: [0, 1],
+        curve: Curve::Line {
+            start: at(first, 0.),
+            end: at(first, 10.),
+        },
+    };
+    let face = Face {
+        loops: vec![vec![
+            uses(0, true),
+            uses(2, true),
+            uses(1, false),
+            uses(2, false),
+        ]],
+        surface: Surface::Spline {
+            u_knots: knots.clone(),
+            v_knots: vec![0., 0., 1., 1.],
+            points: profile
+                .iter()
+                .map(|p| vec![at(*p, 0.), at(*p, 10.)])
+                .collect(),
+        },
+        forward: true,
+    };
+    Brep {
+        shells: vec![Shell {
+            vertices: vec![at(first, 0.), at(first, 10.)],
+            edges: vec![ring(0., 0), ring(10., 1), seam],
+            faces: vec![face],
+        }],
+    }
+}
+
+/// #31051: a face's own seam where its two sides meet at an angle is a crease, and drawn: the
+/// teardrop wall's corner line, seen from the front, is visible as it is when the corner lies
+/// between two faces. A seam across which the face is smooth is still not drawn.
+#[test]
+fn a_crease_along_a_faces_own_seam_is_drawn() {
+    let view = View::new(Vec3::new(1., 0.4, -0.5), Vec3::new(0., 0., 1.)).unwrap();
+    let opts = Options {
+        freeform: true,
+        ..Options::default()
+    };
+    for (start_at_corner, drawn) in [(true, true), (false, false)] {
+        let def = prepare(&teardrop_wall(start_at_corner), &opts).unwrap();
+        assert_eq!(
+            def.report.seam_edges,
+            usize::from(!drawn),
+            "starting at the corner: {start_at_corner}"
+        );
+        let d = hidden_lines(&[def], &[identity(0, [0.; 3])], &view, &opts, &never).unwrap();
+        let seen = d.lines.iter().any(|l| {
+            matches!(l.source, Source::Edge { edge: 2, .. })
+                && l.pieces
+                    .iter()
+                    .any(|p| p.visibility == Visibility::Visible && !p.covered)
+        });
+        assert_eq!(seen, drawn, "starting at the corner: {start_at_corner}");
+    }
+}
+
+/// A scene where bodies hide, cross and lie on each other's lines: two boxes sharing a face (their
+/// edges there coincide, so one covers the other's), a torus over a bar, a cylinder standing in
+/// front of the boxes, a sphere behind them, and a box far off to one side.
+fn overlapping_scene() -> (Vec<Prepared>, Vec<Placement>) {
+    let o = Options::default();
+    let defs = vec![
+        prepare(&cuboid([0.; 3], [10.; 3]), &o).unwrap(),
+        prepare(&cuboid([10., 0., 0.], [20., 10., 10.]), &o).unwrap(),
+        prepare(&torus(8., 2.), &o).unwrap(),
+        prepare(&cuboid([-20., -1., -12.], [30., 1., -10.]), &o).unwrap(),
+        prepare(&cylinder(3., 14.), &o).unwrap(),
+        prepare(&sphere(6.), &o).unwrap(),
+        prepare(&cuboid([200.; 3], [210.; 3]), &o).unwrap(),
+    ];
+    let scene = vec![
+        identity(0, [0.; 3]),
+        identity(1, [0.; 3]),
+        identity(2, [5., 5., 0.]),
+        identity(3, [0.; 3]),
+        identity(4, [10., -6., -2.]),
+        identity(5, [10., 16., 5.]),
+        identity(6, [0.; 3]),
+    ];
+    (defs, scene)
+}
+
+#[test]
+fn lines_drawn_for_some_bodies_are_those_of_the_whole_drawing() {
+    let (defs, scene) = overlapping_scene();
+    for d in [
+        Vec3::new(0., 1., 0.),
+        Vec3::new(0., 0., -1.),
+        Vec3::new(-1., 1.5, -0.7),
+        Vec3::new(1., 0., 0.),
+    ] {
+        let view = View::new(d, Vec3::new(0., 0., 1.))
+            .or_else(|_| View::new(d, Vec3::new(0., 1., 0.)))
+            .unwrap();
+        let opts = Options::default();
+        let whole = hidden_lines(&defs, &scene, &view, &opts, &never).unwrap();
+        assert!(
+            whole.stats.covered_pieces > 0,
+            "{d:?}: no line covers another"
+        );
+        // Every choice of the bodies whose lines are drawn.
+        for mask in 0u32..(1 << scene.len()) {
+            let lines_of: Vec<bool> = (0..scene.len()).map(|i| mask & (1 << i) != 0).collect();
+            let some = hidden_lines_of_on(&defs, &scene, &lines_of, &view, &opts, &never, &Threads)
+                .unwrap();
+            // The wanted lines, in order, are the whole drawing's; the others have no pieces,
+            // or are left out.
+            let drawn = |d: &Drawing| -> Vec<String> {
+                d.lines
+                    .iter()
+                    .filter(|l| lines_of[l.placement])
+                    .map(|l| format!("{l:?}"))
+                    .collect()
+            };
+            assert_eq!(drawn(&some), drawn(&whole), "{d:?}, mask {mask:b}");
+            for l in some.lines.iter().filter(|l| !lines_of[l.placement]) {
+                assert!(l.pieces.is_empty(), "{d:?}, mask {mask:b}: {l:?}");
+            }
+            // With no line wanted, nothing is crossed or classified. (Otherwise the tests
+            // counted need not fall: the grid is sized from the chords there are.)
+            if mask == 0 {
+                assert_eq!(
+                    (some.stats.crossing_tests, some.stats.pieces),
+                    (0, 0),
+                    "{d:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn lines_wanted_must_name_each_placement_or_none() {
+    let (defs, scene) = overlapping_scene();
+    let view = View::new(Vec3::new(0., 1., 0.), Vec3::new(0., 0., 1.)).unwrap();
+    let opts = Options::default();
+    let whole = hidden_lines(&defs, &scene, &view, &opts, &never).unwrap();
+    let all = hidden_lines_of_on(&defs, &scene, &[], &view, &opts, &never, &Threads).unwrap();
+    assert_eq!(format!("{:?}", all.lines), format!("{:?}", whole.lines));
+    assert!(matches!(
+        hidden_lines_of_on(&defs, &scene, &[true], &view, &opts, &never, &Threads),
+        Err(HlrError::Invalid(_))
+    ));
+}
+
+/// Two groups of 250 long thin boxes turned 45 degrees, seen along their stacking axis, the
+/// unwanted group a millimetre aside: every unwanted chord's screen box covers most of the
+/// wanted chords' grid, yet none is near one. Choosing the needed tracks is bounded, so the scene
+/// is refused by the crossing budget at once, as main refuses the whole drawing; unbounded, the
+/// choice tested about 3e9 pairs first (24 s in a debug build).
+#[test]
+fn choosing_the_needed_curves_of_crossed_thin_boxes_is_bounded() {
+    let o = Options::default();
+    let defs = vec![prepare(&cuboid([0.; 3], [100., 0.01, 0.01]), &o).unwrap()];
+    let angle = std::f64::consts::FRAC_PI_4;
+    let mut scene = Vec::new();
+    let mut lines_of = Vec::new();
+    for (group, shift) in [(true, 0.), (false, 1.)] {
+        for i in 0..250 {
+            scene.push(turned_about_z(0, angle, [0., shift, 0.02 * i as f64]));
+            lines_of.push(group);
+        }
+    }
+    let view = View::new(Vec3::new(0., 0., -1.), Vec3::new(0., 1., 0.)).unwrap();
+    let whole = hidden_lines(&defs, &scene, &view, &o, &never);
+    assert!(
+        matches!(whole, Err(HlrError::Budget("crossing pair"))),
+        "{:?}",
+        whole.err()
+    );
+    let start = std::time::Instant::now();
+    // A safety stop for a regression; the call answers long before it.
+    let cancel = || start.elapsed() > std::time::Duration::from_secs(60);
+    let got = hidden_lines_of_on(&defs, &scene, &lines_of, &view, &o, &cancel, &Threads);
+    let took = start.elapsed();
+    assert!(
+        matches!(got, Err(HlrError::Budget("crossing pair"))),
+        "{:?}",
+        got.err()
+    );
+    assert!(
+        took < std::time::Duration::from_secs(5),
+        "took {took:?} to refuse"
+    );
+}
+
+/// Past its work budget, choosing the needed curves gives up and needs them all: the drawing then
+/// classifies every unwanted curve too, and its wanted lines are still the whole drawing's.
+#[test]
+fn needed_curves_past_their_budget_still_draw_the_same_lines() {
+    let (defs, scene) = overlapping_scene();
+    let opts = Options::default();
+    let mut gave_up = 0;
+    for d in [Vec3::new(0., 1., 0.), Vec3::new(-1., 1.5, -0.7)] {
+        let view = View::new(d, Vec3::new(0., 0., 1.)).unwrap();
+        let whole = hidden_lines(&defs, &scene, &view, &opts, &never).unwrap();
+        for mask in 0u32..(1 << scene.len()) {
+            let lines_of: Vec<bool> = (0..scene.len()).map(|i| mask & (1 << i) != 0).collect();
+            let run = |budget| {
+                lines_of_within(
+                    &defs, &scene, &lines_of, &view, &opts, &never, &Threads, budget,
+                )
+                .unwrap()
+            };
+            let (chosen, all) = (run(NEEDED_WORK), run(0));
+            let drawn = |d: &Drawing| -> Vec<String> {
+                d.lines
+                    .iter()
+                    .filter(|l| lines_of[l.placement])
+                    .map(|l| format!("{l:?}"))
+                    .collect()
+            };
+            assert_eq!(drawn(&all), drawn(&whole), "{d:?}, mask {mask:b}");
+            assert_eq!(drawn(&chosen), drawn(&whole), "{d:?}, mask {mask:b}");
+            // With no budget, every unwanted curve that is traced is classified.
+            assert!(
+                all.stats.pieces >= chosen.stats.pieces,
+                "{d:?}, mask {mask:b}"
+            );
+            gave_up += usize::from(all.stats.pieces > chosen.stats.pieces);
+        }
+    }
+    assert!(gave_up > 0, "no choice ran past its budget");
 }

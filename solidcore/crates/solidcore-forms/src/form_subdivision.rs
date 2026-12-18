@@ -446,14 +446,6 @@ pub fn regular_bezier(net: [Vec3; 16]) -> [Vec3; 16] {
     output
 }
 
-/// Project displacement onto its reflection plane and refuse a zero or nonfinite offset.
-pub fn mirror_tangent(delta: Vec3, axis: usize) -> Option<Vec3> {
-    let mut projected = delta.to_array();
-    *projected.get_mut(axis)? = 0.0;
-    let result = Vec3::from_array(projected);
-    (delta.is_finite() && result.len() >= 1e-9).then_some(result)
-}
-
 /// Coordinate geometry of a derived ruled trim-wall preview.
 pub struct TrimWallGeometry {
     /// Translated sampled boundary, in the original directed order.
@@ -782,10 +774,5 @@ mod tests {
             let expected = Vec3::new(1.0 + (i % 4) as f64 / 3.0, 1.0 + (i / 4) as f64 / 3.0, 5.0);
             assert!(p.distance(expected) < 1e-14);
         }
-        assert_eq!(
-            mirror_tangent(Vec3::new(6.0, 2.0, -5.0), 0),
-            Some(Vec3::new(0.0, 2.0, -5.0))
-        );
-        assert_eq!(mirror_tangent(Vec3::X, 0), None);
     }
 }

@@ -102,6 +102,9 @@ pub struct Files {
     pub kept_failed: RefCell<std::collections::HashMap<String, f64>>,
     /// Copies earlier pages left, newer than their design's last save: offered at start.
     pub keep_offered: RefCell<Vec<keep::Entry>>,
+    /// Renames whose copy is not stored yet, as (old name, new name): both names are held until
+    /// it is (`disk::rename_waits`, `disk::save_waits`).
+    renaming: RefCell<Vec<(String, String)>>,
     /// Only one browser write at a time. Each prepared save retains its own acknowledgment.
     writes: RefCell<VecDeque<Write>>,
     writing: Cell<bool>,
@@ -231,6 +234,34 @@ async fn file_handle(dir: &FileSystemDirectoryHandle, name: &str, create: bool) 
     let opts = FileSystemGetFileOptions::new();
     opts.set_create(create);
     JsFuture::from(dir.get_file_handle_with_options(name, &opts)).await.map_err(err)?.dyn_into().map_err(|_| "not a file".to_string())
+}
+
+// Direct-mapped slots cap disk use at 512 MiB per channel. The directory is
+// separate from user files, so startup never loads cache data into the VFS.
+pub(crate) const MESH_SLOTS: usize = 128;
+pub(crate) const MESH_FILE_LIMIT: usize = 4 * 1024 * 1024;
+async fn mesh_file(slot: usize, create: bool) -> Result<FileSystemFileHandle, String> {
+    if !(1..=MESH_SLOTS).contains(&slot) {
+        return Err("invalid mesh slot".into());
+    }
+    let opts = FileSystemGetDirectoryOptions::new();
+    opts.set_create(create);
+    let dir: FileSystemDirectoryHandle =
+        JsFuture::from(root().await?.get_directory_handle_with_options("display-cache", &opts)).await.map_err(err)?.dyn_into().map_err(err)?;
+    file_handle(&dir, &slot.to_string(), create).await
+}
+pub(crate) async fn load_mesh(slot: usize) -> Result<Vec<u8>, String> {
+    let file: web_sys::File = JsFuture::from(mesh_file(slot, false).await?.get_file()).await.map_err(err)?.dyn_into().map_err(err)?;
+    if file.size() > MESH_FILE_LIMIT as f64 {
+        return Err("mesh cache entry too large".into());
+    }
+    blob_bytes(&file).await
+}
+pub(crate) async fn store_mesh(slot: usize, data: &[u8]) -> Result<(), String> {
+    if data.len() > MESH_FILE_LIMIT {
+        return Err("mesh cache entry too large".into());
+    }
+    write_handle(&mesh_file(slot, true).await?, data).await
 }
 
 async fn write_file(name: &str, bytes: &[u8]) -> Result<(), String> {
@@ -443,6 +474,10 @@ pub fn persist_design(files: &Rc<Files>, path: String, bytes: Vec<u8>) -> Receiv
         let _ = done.send(Err(format_write_error(shown, error)));
         return reply;
     }
+    if let Some(why) = path.strip_prefix(OPFS).and_then(|name| disk::save_waits(&files.renaming.borrow(), name)) {
+        let _ = done.send(Err(why));
+        return reply;
+    }
     flush(files);
     let snapshot = vfs::snapshot(&path);
     enqueue(files, Write { path, bytes, done: Some((snapshot, done)), replaces: None });
@@ -584,6 +619,12 @@ pub fn rename(files: &Rc<Files>, from: &str, to: &str) -> Result<Receiver<SaveOu
     if let Some(why) = disk::stored_name_refusal(to, &reserved) {
         return Err(why);
     }
+    if let Some(why) = disk::rename_kind_refusal(from, to) {
+        return Err(why);
+    }
+    if let Some(why) = disk::rename_waits(&files.renaming.borrow(), from, to) {
+        return Err(why);
+    }
     if vfs::exists(&format!("{OPFS}{to}")) || files.entries.borrow().iter().any(|e| e.name == to) {
         return Err(format!("there is already a file named {to}"));
     }
@@ -593,8 +634,16 @@ pub fn rename(files: &Rc<Files>, from: &str, to: &str) -> Result<Receiver<SaveOu
     flush(files);
     let path = format!("{OPFS}{to}");
     let snapshot = vfs::snapshot(&path);
+    // Both names are held until the app has followed the rename (`rename_settled`).
+    files.renaming.borrow_mut().push((from.to_string(), to.to_string()));
     enqueue(files, Write { path, bytes, done: Some((snapshot, done)), replaces: Some(from.to_string()) });
     Ok(reply)
+}
+
+/// A rename of `from` is over (its copy stored or not) and the app has followed it: its two names
+/// may be renamed and saved again.
+pub fn rename_settled(files: &Files, from: &str) {
+    files.renaming.borrow_mut().retain(|(old, _)| old != from);
 }
 
 /// Keep (or drop) the autosave of the open design. A previous asynchronous

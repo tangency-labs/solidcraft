@@ -192,6 +192,20 @@ fn perforated_panel_expected() -> (f64, f64, [f64; 3]) {
     (volume, area, [(160.0 * 10.0 - removed * 7.0) / volume, (160.0 * 5.0 - removed * 2.0) / volume, 0.4])
 }
 
+/// Center of Mass takes a perforated sheet's holes off too, as Measure and Properties do.
+#[test]
+fn center_of_mass_of_a_perforated_sheet_includes_its_holes() {
+    let mut s = Session::default();
+    perforated_panel(&mut s);
+    let (volume, _, center) = perforated_panel_expected();
+    let r = run(&mut s, "inspect.center_of_mass", json!({}));
+    close(&r["volume"], volume);
+    close(&r["bodies"][0]["volume"], volume);
+    for (axis, want) in center.into_iter().enumerate() {
+        close(&r["center"][axis], want);
+    }
+}
+
 #[test]
 fn perforated_sheet_properties_include_holes_and_their_off_centre_volume_moment() {
     let mut s = Session::default();
@@ -435,6 +449,7 @@ fn tensor(v: &Value) -> [[f64; 3]; 3] {
     [0, 1, 2].map(|r| [0, 1, 2].map(|c| v[r][c].as_f64().unwrap_or_else(|| panic!("no [{r}][{c}] in {v}"))))
 }
 
+#[cfg(feature = "solidcore")]
 /// A perforation hole that a fold made after its field runs through is bent with the sheet, as a
 /// press brake bends perforated stock: what it takes off is the bend's own map of it. The sheet
 /// weighs as with the same hole cut into its flat and folded with it, which the kernel measures
@@ -497,6 +512,7 @@ fn perforated_sheet_hole_a_later_fold_runs_through_weighs_as_the_same_hole_cut_a
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// The session's first body's volume, centre and inertia at unit density, integrated by SMLib on
 /// its exact faces (at `solidcraft_smlib::MEASURE_ACCURACY`, 1e-8).
 fn exact_mass(s: &Session) -> solidcraft_geom::MassProperties {
@@ -1155,6 +1171,63 @@ fn a_mesh_body_shows_its_triangle_edges_when_set_to() {
     assert_eq!(s.doc.to_json(), before, "a refused call sets nothing");
     let refused = s.execute("body.triangle_edges", &json!({"body": "Block"})).unwrap_err().to_string();
     assert!(refused.contains("not a mesh body"), "{refused}");
+}
+
+/// #32005: `with` measures other placements together with the one asked for: the bodies and
+/// totals cover them all, and `placements` has a row for each with what its bodies add. A frame
+/// 100 × 50 × 20 (100000 mm³), an arm 40 × 40 × 40 (64000 mm³) and, inside the arm, a pin
+/// 10 × 10 × 80 (8000 mm³): the arm's row holds the pin; the frame and the arm together are
+/// 172000 mm³. The arm given twice counts once; the pin with the arm it is inside is refused.
+#[test]
+fn occurrence_properties_measure_several_placements_together_with_a_row_for_each() {
+    let mut s = Session::default();
+    let placed = |s: &mut Session, name: &str, parent: Option<&str>, size: [f64; 3]| {
+        let mut p = json!({"name": name, "grounded": false});
+        if let Some(parent) = parent {
+            p["parent"] = json!(parent);
+        }
+        let occurrence = run(s, "component.create", p)["occurrence"].as_u64().unwrap();
+        run(s, "solid.box", json!({"length": size[0], "width": size[1], "height": size[2], "body_name": name}));
+        run(s, "component.activate", json!({"component": 0}));
+        occurrence
+    };
+    let frame = placed(&mut s, "frame", None, [100.0, 50.0, 20.0]);
+    let arm = placed(&mut s, "arm", None, [40.0, 40.0, 40.0]);
+    let pin = placed(&mut s, "pin", Some("arm"), [10.0, 10.0, 80.0]);
+
+    let alone = run(&mut s, "occurrence.properties", json!({"occurrence": frame}));
+    assert!(alone.get("placements").is_none(), "{alone}");
+    close(&alone["total"]["volume_mm3"], 100_000.0);
+
+    let both = run(&mut s, "occurrence.properties", json!({"occurrence": frame, "with": [[arm], [arm], [frame]]}));
+    close(&both["total"]["volume_mm3"], 172_000.0);
+    assert_eq!(both["body_count"], 3, "{both}");
+    assert!(both["total"]["center_of_mass"].is_array() && both["total"]["inertia_g_mm2"].is_array(), "{both}");
+    let rows = both["placements"].as_array().cloned().unwrap_or_default();
+    assert_eq!(rows.len(), 2, "{both}");
+    assert_eq!((rows[0]["occurrence"].as_u64(), rows[0]["path"].clone(), rows[0]["body_count"].as_u64()), (Some(frame), json!([frame]), Some(1)));
+    assert_eq!((rows[1]["occurrence"].as_u64(), rows[1]["path"].clone(), rows[1]["body_count"].as_u64()), (Some(arm), json!([arm]), Some(2)));
+    assert!(
+        rows[0]["name"].as_str().is_some_and(|n| n.starts_with("frame")) && rows[1]["name"].as_str().is_some_and(|n| n.starts_with("arm")),
+        "{both}"
+    );
+    close(&rows[0]["volume_mm3"], 100_000.0);
+    close(&rows[1]["volume_mm3"], 72_000.0);
+    close(&rows[0]["area_mm2"], 2.0 * (100.0 * 50.0 + 100.0 * 20.0 + 50.0 * 20.0));
+    let mass = |v: &Value| v["mass_g"].as_f64().unwrap_or(f64::NAN);
+    assert!((mass(&rows[0]) + mass(&rows[1]) - mass(&both["total"])).abs() < 1e-6 * mass(&both["total"]), "{both}");
+    assert!(mass(&rows[1]) > 0.0, "{both}");
+
+    for (with, why) in [
+        (json!([[arm, pin]]), "is inside another of the placements measured"),
+        (json!([[arm], [arm, pin]]), "is inside another of the placements measured"),
+        (json!([[frame, pin]]), "`with`:"),
+        (json!("arm"), "`with` must be a list of placements"),
+    ] {
+        let p = json!({"occurrence": if with == json!([[arm, pin]]) { arm } else { frame }, "with": with});
+        let e = s.execute("occurrence.properties", &p).expect_err(&p.to_string()).to_string();
+        assert!(e.contains(why), "{p}: {e}");
+    }
 }
 
 /// #12721: an occurrence's properties name where it sits, in its parent and in the world, as the

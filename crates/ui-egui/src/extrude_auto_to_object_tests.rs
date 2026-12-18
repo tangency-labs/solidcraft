@@ -247,6 +247,22 @@ fn manual_to_object_accepts_a_parallel_plane_with_automatic_switching_off() {
     assert!((solidcraft_engine::extrude_reach(&h.app.session, &commands[0].1).unwrap() - 25.0).abs() < 1e-9);
 }
 
+/// Two Sides: the second side's To Object takes a construction plane too, as the first side's does
+/// (#32835).
+#[test]
+fn second_side_to_object_accepts_a_parallel_plane() {
+    let mut h = scene_with(false);
+    let d = h.app.dialog.as_mut().unwrap();
+    if let Kind::Extrude { direction, .. } = &mut d.kind {
+        *direction = crate::dialogs::TWO_SIDES;
+    }
+    crate::dialogs::set_object(&mut d.inputs, &mut d.active, crate::dialogs::TO_OBJECT2, true);
+    assert_eq!(dialog(&h).active_input().unwrap().label, crate::dialogs::TO_OBJECT2);
+    assert!(click(&mut h, |_| Hit::Plane { name: "Lid".into(), point: Vec3::new(5.0, 5.0, 25.0), feature: None }));
+    let commands = apply_commands(&h.app, dialog(&h)).unwrap();
+    assert_eq!(commands[0].1["to2"], json!({"plane": "Lid"}), "{commands:?}");
+}
+
 #[test]
 fn manual_to_object_accepts_a_parallel_plane_when_thin_extrude_is_on() {
     let mut h = scene();
@@ -611,8 +627,9 @@ fn targets_chip(h: &Harness) -> Option<&'static str> {
     crate::dialogs::empty_field_prompt(d, d.inputs.iter().find(|i| i.label == "Target Bodies").expect("Target Bodies"))
 }
 
-/// Target Bodies shows what OK stores as soon as it is known: the body the profile was sketched
-/// on, for Join, Cut and Intersect alike, and for a Join To Object the body it runs to (#6424).
+/// Target Bodies shows what OK stores as soon as it is known: for a Join, the body the profile
+/// was sketched on and, To Object, the body it runs to (#6424). A Cut or Intersect starts at All,
+/// every body it meets, wherever it is sketched ([T-6296](https://tickets.solidcraft.io/t/6296)).
 #[test]
 fn target_bodies_follow_the_default_as_the_picks_change() {
     let mut h = join_to_scene();
@@ -625,8 +642,10 @@ fn target_bodies_follow_the_default_as_the_picks_change() {
     assert_eq!(params["participants"], json!([]), "Target Bodies alone say which bodies take part");
     for op in [2, 3] {
         set_operation(&mut h, op);
-        assert_eq!(target_bodies(dialog(&h)), ["Base"], "operation {op}: the profile's body, not the To body");
-        assert_eq!(extrude_params(&h)["targets"], json!(["Base"]));
+        assert!(target_bodies(dialog(&h)).is_empty(), "operation {op}: All, not the profile's body (T-6296)");
+        let params = extrude_params(&h);
+        assert!(params.get("targets").is_none(), "{params}");
+        assert_eq!(params["all_bodies_touched"], json!(true));
     }
     set_operation(&mut h, 1);
     assert_eq!(target_bodies(dialog(&h)), ["Base", "Target"]);
@@ -801,7 +820,7 @@ fn target_bodies_take_the_body_the_second_side_runs_to() {
     pick_to(&mut h, Vec3::new(20.0, 20.0, 40.0));
     assert_eq!(target_bodies(dialog(&h)), ["Base", "Target", "Under"], "each side's To body, the first side's first");
     set_operation(&mut h, 2);
-    assert_eq!(target_bodies(dialog(&h)), ["Base"], "a Cut takes neither");
+    assert!(target_bodies(dialog(&h)).is_empty(), "a Cut takes neither To body, nor the profile's body: All (T-6296)");
     set_operation(&mut h, 1);
     remove_target(&mut h, "Under");
     set_operation(&mut h, 2);
@@ -875,4 +894,47 @@ fn editing_an_older_join_to_object_keeps_its_hidden_to_body_joined() {
     h.frames(8);
     assert!(h.app.dialog.is_none(), "OK closed it");
     assert_eq!(h.app.session.model.state().bodies.len(), 1, "the hidden target stays joined");
+}
+
+/// The frames that draw one To Object pick ask for its height once, not at every frame: on a
+/// face among complex fillets each answer held the window for seconds (#30787).
+#[test]
+fn a_to_object_pick_is_measured_once_for_the_frames_that_draw_it() {
+    let mut h = scene_with(false);
+    h.step(&json!({"click": {"handle": "dialog:Extent Type"}})).unwrap();
+    h.step(&json!({"click": {"handle": "dialog:Extent Type:To Object"}})).unwrap();
+    let before = crate::canvas::heights_found();
+    assert!(click(&mut h, curved_hit));
+    h.frames(10);
+    assert_eq!(crate::canvas::heights_found() - before, 1);
+}
+
+/// A kept height is the one the model gives, for each end, place and model of its own.
+#[test]
+fn a_kept_object_height_is_the_models_own() {
+    use solidcraft_engine::doc::ObjectEnd;
+    let with_radius = |radius: f64| {
+        let mut h = Harness::new();
+        h.app.run("solid.cylinder", json!({"radius": radius, "height": 30, "base": [70, 10, 0]})).unwrap();
+        crate::open_meshing::session_world(&h.app.session)
+    };
+    let worlds = [with_radius(5.0), with_radius(4.0)];
+    let plane = cad_values::Plane::from_normal(Vec3::ZERO, Vec3::X).unwrap();
+    // Both ways along the line through the cylinder's middle, and off it.
+    let asked = [(66.0, 10.0), (74.0, 10.0), (66.0, 12.0)].map(|(x, y)| (Vec3::new(0.0, y, 5.0), Vec3::new(x, y, 5.0)));
+    let mut answers = Vec::new();
+    for _ in 0..3 {
+        for st in &worlds {
+            for end in [ObjectEnd::From, ObjectEnd::To] {
+                for (centre, p) in asked {
+                    let kept = crate::canvas::object_height(st, end, &plane, centre, p);
+                    assert_eq!(crate::canvas::object_height(st, end, &plane, centre, p).to_bits(), kept.to_bits(), "asked again");
+                    assert_eq!(kept.to_bits(), end.height(st, &plane, centre, p).to_bits(), "the model's own");
+                    answers.push(kept);
+                }
+            }
+        }
+    }
+    // The near side of the first cylinder and of the second, along X.
+    assert!((answers[0] - 65.0).abs() < 1e-9 && (answers[6] - 66.0).abs() < 1e-9, "{answers:?}");
 }

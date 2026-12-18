@@ -4771,7 +4771,8 @@ fn render_start_after_render_camera_set_uses_set_camera_not_fit_in_desktop_windo
 
     let got = h.app.run("render.camera.get", json!({})).unwrap();
     assert_eq!(got["explicit_view"], json!(true));
-    assert_eq!(got["camera"], json!(custom));
+    // Test change: a reply's camera always says its frame, null for none (#6455).
+    assert_eq!(got["camera"], json!(custom.captured()));
 
     let scratch_preflight = h.app.session.scratch().execute("render.preflight", &json!({})).unwrap();
     assert_eq!(scratch_preflight["request"]["camera"], json!(custom));

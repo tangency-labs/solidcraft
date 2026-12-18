@@ -1,0 +1,82 @@
+{
+  "ar": {
+    "parameters.hierarchy.child": "مجموعة فرعية جديدة",
+    "parameters.hierarchy.choose_group": "أُزيلت مجموعة المسودة. اختر إضافة معامل في مجموعة أخرى للمتابعة.",
+    "parameters.hierarchy.finish_draft": "أكمل مسودة المعامل الحالية أو تجاهلها أولًا.",
+    "parameters.hierarchy.move": "نقل المجموعة إلى",
+    "parameters.hierarchy.namespace": "استخدام اسم المجموعة في التعبيرات",
+    "parameters.hierarchy.namespace_kind": "نطاق الأسماء",
+    "parameters.hierarchy.root": "المستوى الأعلى",
+    "parameters.hierarchy.to_named": "المسماة ← {name}"
+  },
+  "de": {
+    "parameters.hierarchy.child": "Neue Untergruppe",
+    "parameters.hierarchy.choose_group": "Die Gruppe des Entwurfs wurde entfernt. Wählen Sie „Parameter hinzufügen“ in einer anderen Gruppe.",
+    "parameters.hierarchy.finish_draft": "Den aktuellen Parameterentwurf zuerst abschließen oder verwerfen.",
+    "parameters.hierarchy.move": "Gruppe verschieben nach",
+    "parameters.hierarchy.namespace": "Gruppenname in Ausdrücken verwenden",
+    "parameters.hierarchy.namespace_kind": "Namensraum",
+    "parameters.hierarchy.root": "Oberste Ebene",
+    "parameters.hierarchy.to_named": "Benannt → {name}"
+  },
+  "en": {
+    "parameters.hierarchy.child": "New subgroup",
+    "parameters.hierarchy.choose_group": "The draft’s group was removed. Choose Add parameter in another group to continue.",
+    "parameters.hierarchy.finish_draft": "Finish or discard the current parameter draft first.",
+    "parameters.hierarchy.move": "Move group to",
+    "parameters.hierarchy.namespace": "Use group name in expressions",
+    "parameters.hierarchy.namespace_kind": "Namespace",
+    "parameters.hierarchy.root": "Top level",
+    "parameters.hierarchy.to_named": "Named → {name}"
+  },
+  "he": {
+    "parameters.hierarchy.child": "תת־קבוצה חדשה",
+    "parameters.hierarchy.choose_group": "קבוצת הטיוטה הוסרה. להמשך יש לבחור בהוספת פרמטר בקבוצה אחרת.",
+    "parameters.hierarchy.finish_draft": "יש לסיים את טיוטת הפרמטר הנוכחית או לבטל אותה תחילה.",
+    "parameters.hierarchy.move": "העברת קבוצה אל",
+    "parameters.hierarchy.namespace": "שימוש בשם הקבוצה בביטויים",
+    "parameters.hierarchy.namespace_kind": "מרחב שמות",
+    "parameters.hierarchy.root": "רמה עליונה",
+    "parameters.hierarchy.to_named": "בעלי שם ← {name}"
+  },
+  "ja": {
+    "parameters.hierarchy.child": "サブグループを作成",
+    "parameters.hierarchy.choose_group": "編集中のグループが削除されました。別のグループで「パラメータを追加」を選択してください。",
+    "parameters.hierarchy.finish_draft": "先に編集中のパラメータを確定または破棄してください。",
+    "parameters.hierarchy.move": "グループの移動先",
+    "parameters.hierarchy.namespace": "式でグループ名を使用",
+    "parameters.hierarchy.namespace_kind": "名前空間",
+    "parameters.hierarchy.root": "最上位",
+    "parameters.hierarchy.to_named": "名前付き → {name}"
+  },
+  "ko": {
+    "parameters.hierarchy.child": "새 하위 그룹",
+    "parameters.hierarchy.choose_group": "초안의 그룹이 삭제되었습니다. 계속하려면 다른 그룹에서 매개변수 추가를 선택하세요.",
+    "parameters.hierarchy.finish_draft": "먼저 현재 매개변수 초안을 완료하거나 취소하세요.",
+    "parameters.hierarchy.move": "그룹 이동 위치",
+    "parameters.hierarchy.namespace": "수식에 그룹 이름 사용",
+    "parameters.hierarchy.namespace_kind": "네임스페이스",
+    "parameters.hierarchy.root": "최상위",
+    "parameters.hierarchy.to_named": "이름 지정 → {name}"
+  },
+  "vi": {
+    "parameters.hierarchy.child": "Nhóm con mới",
+    "parameters.hierarchy.choose_group": "Nhóm của bản nháp đã bị xóa. Chọn Thêm tham số trong nhóm khác để tiếp tục.",
+    "parameters.hierarchy.finish_draft": "Hãy hoàn tất hoặc hủy bản nháp tham số hiện tại trước.",
+    "parameters.hierarchy.move": "Di chuyển nhóm đến",
+    "parameters.hierarchy.namespace": "Dùng tên nhóm trong biểu thức",
+    "parameters.hierarchy.namespace_kind": "Không gian tên",
+    "parameters.hierarchy.root": "Cấp cao nhất",
+    "parameters.hierarchy.to_named": "Đã đặt tên → {name}"
+  },
+  "zh": {
+    "parameters.hierarchy.child": "新建子组",
+    "parameters.hierarchy.choose_group": "草稿所在的组已被移除。请在其他组中选择“添加参数”以继续。",
+    "parameters.hierarchy.finish_draft": "请先完成或放弃当前参数草稿。",
+    "parameters.hierarchy.move": "将组移至",
+    "parameters.hierarchy.namespace": "在表达式中使用组名",
+    "parameters.hierarchy.namespace_kind": "命名空间",
+    "parameters.hierarchy.root": "顶层",
+    "parameters.hierarchy.to_named": "已命名 → {name}"
+  }
+}
