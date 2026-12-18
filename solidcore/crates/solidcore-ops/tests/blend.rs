@@ -28981,6 +28981,112 @@ fn a_concave_round_ending_on_a_rim_round_that_runs_into_the_end_face_builds_up_t
     assert!(matches!(refused, Error::TooLarge { .. }), "{refused:?}");
 }
 
+/// T-7366 drawn from primitives: a tray 100 x 100 x 30 with a cavity 5..95 down to z = 15, and a
+/// pocket R12.5 about (48.98, 82.5) from z = 5 up through the cavity's floor, tangent to the
+/// cavity's wall y = 95. The rim's round of 2 runs up to the wall and stops on it, taking off
+/// the closed form of the recorded case below (the same part).
+#[test]
+fn a_trays_pocket_rim_tangent_to_its_wall_is_rounded_up_to_the_wall() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    all_fixes();
+    let (cx, cy, rim, r) = (48.9844377603647_f64, 82.5_f64, 12.5_f64, 2.0_f64);
+    let tray = make_box([0.0; 3], [100.0, 100.0, 30.0]).unwrap();
+    let cavity = make_box([5.0, 5.0, 15.0], [90.0, 90.0, 20.0]).unwrap();
+    let tray = boolean(tray, cavity, BooleanOp::Subtract).unwrap().unwrap();
+    let pocket = make_cylinder([cx, cy, 5.0], rim, 15.0).unwrap();
+    let b = boolean(tray, pocket, BooleanOp::Subtract).unwrap().unwrap();
+    let before = volume(&b);
+    let e = nearest_edge(&b, [cx, cy - rim, 15.0]);
+    let made = blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, [false]);
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let n = 20_000;
+    let dt = 1.0 / f64::from(n);
+    let mut sum = 0.0;
+    for i in 0..=n {
+        let t = f64::from(i) * dt;
+        let rho = rim + r * t * t;
+        let weight = if i == 0 || i == n {
+            1.0
+        } else if i % 2 == 1 {
+            4.0
+        } else {
+            2.0
+        };
+        let depth = r - (r * r - (rim + r - rho).powi(2)).max(0.0).sqrt();
+        let turn = 2.0 * PI - 2.0 * (rim / rho).min(1.0).acos();
+        sum += weight * depth * turn * rho * 2.0 * r * t;
+    }
+    let want = sum * dt / 3.0;
+    let got = before - volume(&b);
+    assert!(rel(got, want) < 1e-9, "{got} vs {want}");
+}
+
+/// T-7366, T-7367 (public test cases): a box hollowed to a cavity 5..95 with its floor at
+/// z = 15, and a pocket R12.5 cut 10 deep into the floor about (48.98, 82.5), drawn tangent to
+/// the cavity's wall y = 95. The pocket touches that wall's foot at (48.98, 95, 15) only, so the
+/// floor between the pocket's rim and the wall narrows to a point there. The rim rounded at 2 or
+/// 0.5, or chamfered at 1, was refused ("narrows to a point"): the column the wall is cut and
+/// given back by was planned for a wall standing inside its foot's loop (a boss), where here
+/// the walls stand outside the floor's outline.
+///
+/// Built as the part is drawn, the blend runs to the wall and stops on the wall carried down:
+/// it takes off its corner section about the rim, h(rho) = r - sqrt(r^2 - (R + r - rho)^2) deep
+/// at rho from the pocket's axis (a chamfer's, d - (rho - R)), all round the rim but where it
+/// lies past y = 95: there, at rho, an angle 2 acos(R / rho) of the turn. So it takes
+/// the integral of h(rho) (2 pi - 2 acos(R / rho)) rho over rho in [R, R + r], with rho = R + r t^2
+/// taking off the roots at R.
+#[test]
+fn a_pocket_rim_tangent_to_a_cavity_wall_is_blended_up_to_the_wall() {
+    all_fixes();
+    let text = include_str!("data/t7366_box_pocket_tangent_to_wall.json");
+    let record: Record = serde_json::from_str(text).unwrap();
+    let rim = 12.5_f64;
+    let taken = |depth: &dyn Fn(f64) -> f64, reach: f64| {
+        let n = 20_000;
+        let dt = 1.0 / f64::from(n);
+        let mut sum = 0.0;
+        for i in 0..=n {
+            let t = f64::from(i) * dt;
+            let rho = rim + reach * t * t;
+            let weight = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            let turn = 2.0 * PI - 2.0 * (rim / rho).min(1.0).acos();
+            sum += weight * depth(rho) * turn * rho * 2.0 * reach * t;
+        }
+        sum * dt / 3.0
+    };
+    let round = |r: f64| move |rho: f64| r - (r * r - (rim + r - rho).powi(2)).max(0.0).sqrt();
+    let cases: [(Blend, f64, f64); 3] = [
+        (Blend::Round, 2.0, taken(&round(2.0), 2.0)),
+        (Blend::Round, 0.5, taken(&round(0.5), 0.5)),
+        (
+            Blend::Chamfer,
+            1.0,
+            taken(&|rho: f64| 1.0 - (rho - rim), 1.0),
+        ),
+    ];
+    for (kind, size, want) in cases {
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        let before = volume(&b);
+        let e = nearest_edge(&b, [48.9844377603647, 70.0, 15.0]);
+        let made = blend(&b, kind, &[e], &[size], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{kind:?} {size}: {e:?}"));
+        assert_eq!(made.dropped, [false], "{kind:?} {size}");
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "{kind:?} {size}"
+        );
+        let got = before - volume(&b);
+        assert!(rel(got, want) < 1e-9, "{kind:?} {size}: {got} vs {want}");
+    }
+}
+
 /// T-7369 (public test case): the body of T-7366 (a cavity's floor at z = 15, a pocket R12.5
 /// cut into it about (48.98, 82.5), its rim touching the foot of the cavity's wall y = 95 at
 /// (48.98, 95, 15)), and the wall's foot rounded: its two edges either side of the touch, a
