@@ -682,7 +682,7 @@ pub(super) fn retained_contact(
         .max(bisector.b0.max_dimension())
         .max(bisector.b1.max_dimension())
         + widths;
-    let rounding = super::meeting_slack(crate::nurbs::math::gamma(32) * coord_scale, tolerance);
+    let rounding = crate::nurbs::math::gamma(32) * coord_scale;
     let overlapping = rounding.is_finite() && rounding < widths && (widths - total_gap) > rounding;
     let rho = a
         .offsets

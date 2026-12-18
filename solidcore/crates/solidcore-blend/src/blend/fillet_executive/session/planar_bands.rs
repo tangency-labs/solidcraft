@@ -583,12 +583,14 @@ fn closest_feet(
 /// is `gap^2 - widths^2 < -(2 widths - rounding) rounding`, compared exactly. A rounding
 /// that reaches the widths leaves no gap proved under them: at such a size the coordinates
 /// do not tell the two bands apart.
-/// The one coincidence rule of two bands on a face: their rims meet, and do not overlap,
-/// while the gap between the bands' edges falls short of their widths by no more than the
-/// edges' tolerance (or the coordinates' roundings, where those are larger). Within it the
+/// The one coincidence rule of two parallel bands on a face: their rims meet, and do not
+/// overlap, while the gap between the bands' edges falls short of their widths by no more than
+/// the edges' tolerance (or the coordinates' roundings, where those are larger). Within it the
 /// two rims are one line and the face between them has no extent: the blends build the
 /// face's limiting topology, as at the size where they meet exactly (a roof of two chamfers
-/// at half a rib's width, built at that width a part per billion over as at it).
+/// at half a rib's width, built at that width a part per billion over as at it). Bands that
+/// are not parallel meet at a point where a corner strip may still need the face beside it
+/// (an open bound): those are compared to the roundings only.
 pub(super) fn meeting_slack(rounding: f64, tolerance: f64) -> f64 {
     rounding.max(tolerance)
 }
