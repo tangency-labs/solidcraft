@@ -14632,8 +14632,13 @@ fn tools_clearly_apart(bodies: &[Body]) -> bool {
 /// Whether the exact union of `a` and `b` comes out in two pieces that share no face, edge or
 /// vertex. Crossing and nested bodies come out in one piece, touching ones in one or in two that
 /// share an edge or a face. The fallback of [`tools_clearly_apart`], for a union of all the
-/// bodies that failed.
+/// bodies that failed, and the pair test of [`split_apart`].
+/// Each of `a` and `b` must be one piece for that to hold: a tool of two pieces, one of them
+/// crossing `b`, also comes out in two pieces. Such a pair is never apart.
 fn apart_by_union(a: &Body, b: &Body) -> bool {
+    if a.material_region_count() != 1 || b.material_region_count() != 1 {
+        return false;
+    }
     #[cfg(test)]
     cost_tests::count(|c| c.apart_unions += 1);
     match kernel::boolean(a, b, BoolOp::Union) {
