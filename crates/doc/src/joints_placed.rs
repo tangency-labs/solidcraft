@@ -215,10 +215,33 @@ pub(crate) fn first_chain(doc: &Document, occurrence: u64) -> Vec<&Occurrence> {
 /// [`occurrence_world`](super::occurrence_world) of every occurrence of `doc`, in their order,
 /// with the lookups made once for all of them instead of a search of the design for each step.
 pub fn occurrence_worlds(doc: &Document) -> Vec<Mat> {
-    let (index, poses) = (Index::of(doc), Poses::of(doc));
-    #[cfg(test)]
-    tests::PASSES.with(|passes| passes.set(passes.get() + 1));
-    doc.occurrences.iter().map(|o| poses.as_ref().map_or_else(|| index.designed(o.id), |poses| poses.along(&index.chain(o.id)))).collect()
+    let worlds = Worlds::of(doc);
+    doc.occurrences.iter().map(|o| worlds.world(o.id)).collect()
+}
+
+/// [`occurrence_world`](super::occurrence_world) of any occurrence of one design, with the lookups
+/// made once, for a step that asks it of many occurrences.
+pub(crate) struct Worlds<'a> {
+    index: Index<'a>,
+    poses: Option<Poses<'a>>,
+}
+
+impl<'a> Worlds<'a> {
+    pub(crate) fn of(doc: &'a Document) -> Self {
+        #[cfg(test)]
+        tests::PASSES.with(|passes| passes.set(passes.get() + 1));
+        Worlds { index: Index::of(doc), poses: Poses::of(doc) }
+    }
+
+    /// Where `occurrence` is in the world, as [`occurrence_world`](super::occurrence_world) says.
+    pub(crate) fn world(&self, occurrence: u64) -> Mat {
+        self.poses.as_ref().map_or_else(|| self.index.designed(occurrence), |poses| poses.along(&self.index.chain(occurrence)))
+    }
+
+    /// Does the design have an occurrence `occurrence`?
+    pub(crate) fn has(&self, occurrence: u64) -> bool {
+        self.index.at.contains_key(&occurrence)
+    }
 }
 
 /// A design's occurrences by id, and each component's first: what a walk of many placements
@@ -279,6 +302,18 @@ impl<'a> Index<'a> {
             };
         }
         None
+    }
+
+    /// The occurrences a copy that has a pose is shown through: the whole placement, from the
+    /// root down, and not from the pose's occurrence `top`: a flexible occurrence above that one
+    /// can have a copy of its own of what a pose kept from the linked design is for, and the
+    /// world shows that copy there.
+    fn shown_chain(&self, top: &Occurrence, through: &[u64], inner: u64) -> Option<Vec<&'a Occurrence>> {
+        let way = self.way_through(top, through, inner)?;
+        let below = way.iter().map(|id| self.at.get(id).copied()).collect::<Option<Vec<_>>>()?;
+        let mut chain = self.chain(top.id);
+        chain.extend(below);
+        Some(chain)
     }
 
     /// The transform from the frame of `inside[from - 1]` (of `top` itself for 0) down to the
@@ -382,6 +417,23 @@ impl Document {
         })
     }
 
+    /// The occurrence path (ids from the root) each copy of [`Self::posed_worlds`] is shown at:
+    /// which placement it is, where two placements may stand in the same place.
+    pub fn posed_paths(&self) -> std::collections::HashSet<Vec<u64>> {
+        if self.assembly.poses.is_empty() {
+            return Default::default();
+        }
+        let index = Index::of(self);
+        self.assembly
+            .poses
+            .iter()
+            .filter_map(|pose| {
+                let top = index.at.get(&pose.occurrence).copied()?;
+                Some(index.shown_chain(top, &pose.through, pose.inner)?.iter().map(|o| o.id).collect())
+            })
+            .collect()
+    }
+
     /// World transform of every copy that has a pose, where the world shows it: below the first
     /// occurrence of each component above the pose's occurrence, as `occurrence_world` places
     /// an occurrence.
@@ -391,13 +443,7 @@ impl Document {
         let mut out = Vec::with_capacity(self.assembly.poses.len());
         for pose in &self.assembly.poses {
             let Some(top) = index.at.get(&pose.occurrence).copied() else { continue };
-            let Some(way) = index.way_through(top, &pose.through, pose.inner) else { continue };
-            let Some(below) = way.iter().map(|id| index.at.get(id).copied()).collect::<Option<Vec<_>>>() else { continue };
-            // The whole placement, from the root down, and not from the pose's occurrence: a
-            // flexible occurrence above that one can have a copy of its own of what a pose kept
-            // from the linked design is for, and the world shows that copy there.
-            let mut chain = index.chain(top.id);
-            chain.extend(below);
+            let Some(chain) = index.shown_chain(top, &pose.through, pose.inner) else { continue };
             out.push(PlacedCopy { occurrence: pose.occurrence, through: pose.through.clone(), inner: pose.inner, world: poses.along(&chain) });
         }
         out
@@ -760,6 +806,12 @@ pub(crate) struct Expanded {
 pub(crate) const WOULD_PLACE: &str = "it would place occurrence ";
 
 impl Expanded {
+    /// The design's occurrence that copy `id` stands for (its inner occurrence); `None` for an id
+    /// that is no copy.
+    pub(crate) fn copied(&self, id: u64) -> Option<u64> {
+        self.bodies.iter().find(|body| body.id == id).map(|body| body.inner)
+    }
+
     /// What the solve starts from, as the design's own joints say it.
     pub(crate) fn start(&self) -> Start {
         self.start

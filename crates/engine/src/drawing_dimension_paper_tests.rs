@@ -1,6 +1,7 @@
 use cad_geom::det::DetMath;
-use cad_values::Vec3;
+use cad_values::{Plane, Vec3};
 use solidcraft_doc::drawing::dimension::{Member, ModelEdge, ModelFace, ModelPoint, Silhouette, Status};
+use solidcraft_doc::drawing::flat_ref::FlatRef;
 use solidcraft_doc::drawing::measure::{Measured, Reading, SilhouetteSide};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::{NamedView, Scale};
@@ -18,7 +19,22 @@ fn view_at(scale: &str) -> ViewFrame {
 }
 
 fn dimension(kind: DimensionKind, offset_mm: f64, text: TextPlace) -> Dimension {
-    Dimension { id: 7, view: 8, kind, offset_mm, text, decimals: 2, override_text: None, tolerance: None, last_good: None, from_model: None }
+    Dimension {
+        id: 7,
+        view: 8,
+        kind,
+        offset_mm,
+        text,
+        decimals: 2,
+        override_text: None,
+        text_height: None,
+        length_format: None,
+        first_end: None,
+        second_end: None,
+        tolerance: None,
+        last_good: None,
+        from_model: None,
+    }
 }
 
 fn edge() -> ModelEdge {
@@ -53,6 +69,7 @@ fn read(points: &[[f64; 2]], text: &str) -> Resolved {
         exact: true,
         // Front view: x along X and y along Z.
         points: points.iter().map(|[x, y]| Vec3::new(*x, 0.0, *y)).collect(),
+        reach: [None, None],
     }
 }
 
@@ -67,7 +84,19 @@ fn laid(dimension: &Dimension, resolved: &Resolved, frame: &ViewFrame) -> Option
 
 /// `dimension` on paper in the built-in font, in English, at `rotation` degrees and `direction`.
 fn laid_as(dimension: &Dimension, resolved: &Resolved, frame: &ViewFrame, rotation: f64, direction: TextDirection) -> Option<OnPaper> {
-    paper_group(dimension, resolved, frame, rotation, None, LineGroup::DEFAULT, direction, &PaperFonts::new("", "en", true), ViewShape::default())
+    paper_group(
+        dimension,
+        resolved,
+        frame,
+        rotation,
+        None,
+        LineGroup::DEFAULT,
+        [EndStyle::default(); 2],
+        direction,
+        &PaperFonts::new("", "en", true),
+        ViewShape::default(),
+        TEXT_MM,
+    )
 }
 
 fn drawn(kind: DimensionKind, offset: f64, points: &[[f64; 2]], text: &str, scale: &str) -> Group {
@@ -105,9 +134,11 @@ fn a_dimensions_lines_are_its_groups_thin_line() {
             0.0,
             None,
             group,
+            [EndStyle::default(); 2],
             TextDirection::Aligned,
             &PaperFonts::new("", "en", true),
             ViewShape::default(),
+            TEXT_MM,
         )
         .unwrap()
         .group;
@@ -120,6 +151,171 @@ fn a_dimensions_lines_are_its_groups_thin_line() {
     let (default, wide) = (widths(LineGroup::DEFAULT), widths(LineGroup::Mm0_7));
     assert!(!default.is_empty() && default.len() == wide.len());
     assert!(default.iter().all(|w| *w == 0.25) && wide.iter().all(|w| *w == 0.35), "{default:?} {wide:?}");
+}
+
+/// How a dimension's lines end moves nothing else: whatever the style, its text sits in the same box
+/// and its arrows' tips are where a filled arrowhead puts them, on a span the arrows fit inside and on
+/// one too short for them.
+#[test]
+fn a_dimensions_text_and_tips_stay_put_whatever_its_lines_end_in() {
+    let d = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
+    for (span, text) in [(40.0, "40.00"), (4.0, "4.00")] {
+        let at = |end| {
+            let on = paper_group(
+                &d,
+                &read(&[[0.0, 0.0], [span, 0.0]], text),
+                &view_at("1:1"),
+                0.0,
+                None,
+                LineGroup::DEFAULT,
+                [end; 2],
+                TextDirection::Aligned,
+                &PaperFonts::new("", "en", true),
+                ViewShape::default(),
+                TEXT_MM,
+            )
+            .unwrap();
+            let texts: Vec<TextRun> = runs(&on.group).into_iter().cloned().collect();
+            (on.layout.text_boxes, on.layout.arrows, texts)
+        };
+        let filled = at(EndStyle::FilledArrow);
+        assert!(!filled.0.is_empty() && !filled.1.is_empty(), "{span}: {filled:?}");
+        for end in EndStyle::ALL {
+            assert_eq!(at(end), filled, "{span} mm, {}", end.name());
+        }
+    }
+}
+
+/// `kind` on paper through a view at 1:1 turned by `rotation` degrees, a dot at its first end and
+/// nothing at its second, its members reading `members`: each arrow's end and tip, and the dots' centres.
+/// Text level on the sheet is laid out on paper's axes, not the view's: the ends are the same.
+fn ended(kind: DimensionKind, points: &[[f64; 2]], rotation: f64, members: &[f64]) -> (Vec<(LineEnd, Vec2)>, Vec<Vec2>) {
+    let mut resolved = read(points, "40.00");
+    let measured = |value| Measured { value, foreshortened: false };
+    resolved.members = members.iter().map(|value| Member { measured: measured(*value), text: "1".into() }).collect();
+    let dimension = dimension(kind, 10.0, TextPlace::Centred);
+    // A turned view's frame already puts its points where they are on paper.
+    let (sin, cos) = solidcraft_doc::drawing::view::turn_sin_cos(rotation);
+    let Plane { origin, x, y } = NamedView::Front.basis();
+    let basis = Plane { origin, x: x * cos - y * sin, y: x * sin + y * cos };
+    let frame = ViewFrame::new(basis, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap();
+    let drawn = |direction| {
+        let on = paper_group(
+            &dimension,
+            &resolved,
+            &frame,
+            rotation,
+            None,
+            LineGroup::DEFAULT,
+            [EndStyle::Dot, EndStyle::None],
+            direction,
+            &PaperFonts::new("", "en", true),
+            ViewShape::default(),
+            TEXT_MM,
+        )
+        .unwrap();
+        assert_eq!(on.layout.arrows.len(), on.layout.arrow_ends.len());
+        let dots = on.group.items.iter().filter(|item| matches!(item, Item::Fill { .. })).map(|item| fill_box(item).center()).collect();
+        let tips = on.layout.arrows.iter().map(|(tip, _)| *tip);
+        (on.layout.arrow_ends.iter().copied().zip(tips).collect::<Vec<_>>(), dots)
+    };
+    let (aligned, level) = (drawn(TextDirection::Aligned), drawn(TextDirection::Unidirectional));
+    let same = aligned.0.len() == level.0.len() && aligned.0.iter().all(|(end, tip)| level.0.iter().any(|(e, t)| e == end && t.dist(*tip) < 1e-6));
+    assert!(same, "{aligned:?} {level:?}");
+    aligned
+}
+
+/// The tips `ended` gives for `end`, after checking a dot is at every first end and nowhere else.
+fn tips_at(drawn: &(Vec<(LineEnd, Vec2)>, Vec<Vec2>), end: LineEnd) -> Vec<Vec2> {
+    let of = |end| drawn.0.iter().filter(move |(at, _)| *at == end).map(|(_, tip)| *tip).collect::<Vec<_>>();
+    let firsts = of(LineEnd::First);
+    assert_eq!(drawn.1.len(), firsts.len(), "{drawn:?}");
+    assert!(firsts.iter().all(|tip| drawn.1.iter().any(|dot| dot.dist(*tip) < 1e-6)), "{drawn:?}");
+    of(end)
+}
+
+/// A line's first end is at the point it measures from, whether that is drawn on its left, its
+/// right, its top or its bottom, and the mark stays at that point when the view is turned half round.
+#[test]
+fn a_lines_first_end_is_at_its_first_point_whichever_way_it_runs() {
+    use LinearDirection::{Aligned, Horizontal, Vertical};
+    let centre = |rotation| {
+        let both = ended(length(Horizontal), &[[0.0, 0.0], [40.0, 0.0]], rotation, &[]);
+        (tips_at(&both, LineEnd::First)[0], tips_at(&both, LineEnd::Second)[0])
+    };
+    let (left, right) = centre(0.0);
+    assert!(close(right.x - left.x, 40.0) && close(right.y, left.y), "{left:?} {right:?}");
+    for (direction, a, b) in [(Horizontal, [0.0, 0.0], [40.0, 0.0]), (Vertical, [0.0, 0.0], [0.0, 40.0]), (Aligned, [0.0, 0.0], [30.0, -40.0])] {
+        for rotation in [0.0, 180.0] {
+            let one = ended(length(direction), &[a, b], rotation, &[]);
+            let other = ended(length(direction), &[b, a], rotation, &[]);
+            let (first, second) = (tips_at(&one, LineEnd::First)[0], tips_at(&one, LineEnd::Second)[0]);
+            // A view turned half round runs the other way on paper; its ends stay at their points.
+            let turned = if rotation == 0.0 { 1.0 } else { -1.0 };
+            let along = (second - first) * turned;
+            let upright = ended(length(direction), &[a, b], 0.0, &[]);
+            let expected = tips_at(&upright, LineEnd::Second)[0] - tips_at(&upright, LineEnd::First)[0];
+            assert!(along.dist(expected) < 1e-6, "{direction:?} {rotation}: {along:?} {expected:?}");
+            let (swapped_first, swapped_second) = (tips_at(&other, LineEnd::First)[0], tips_at(&other, LineEnd::Second)[0]);
+            let back = (swapped_second - swapped_first) * turned;
+            assert!(back.dist(expected * -1.0) < 1e-6, "{direction:?} {rotation}: {back:?} {expected:?}");
+        }
+    }
+}
+
+/// An angle's first end is on the line it names first, whichever way round the lines are and on
+/// either side of the angle.
+#[test]
+fn an_angles_first_end_is_on_its_first_line() {
+    let kind = |other_side| DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side };
+    let (flat, steep) = ([[0.0, 0.0], [40.0, 0.0]], [[0.0, 0.0], [20.0, 34.0]]);
+    let origin = view_at("1:1").to_paper(Vec3::new(0.0, 0.0, 0.0));
+    for other_side in [false, true] {
+        // The flat line is level on paper: an end is on it when its tip is level with the corner.
+        let level = |points: [[f64; 2]; 4], end| {
+            let tips = tips_at(&ended(kind(other_side), &points, 0.0, &[]), end);
+            assert_eq!(tips.len(), 1);
+            (tips[0].y - origin.y).abs() < 1e-6
+        };
+        let (flat_first, steep_first) = ([flat[0], flat[1], steep[0], steep[1]], [steep[0], steep[1], flat[0], flat[1]]);
+        assert!(level(flat_first, LineEnd::First) && !level(flat_first, LineEnd::Second), "{other_side}");
+        assert!(!level(steep_first, LineEnd::First) && level(steep_first, LineEnd::Second), "{other_side}");
+    }
+}
+
+/// Every link of a chain has a first end, at its earlier point, and a second: where two links meet
+/// each draws its own. A baseline set's links all have their first end at the origin.
+#[test]
+fn every_link_of_a_set_has_its_own_first_and_second_end() {
+    let xs = |tips: Vec<Vec2>| tips.iter().map(|tip| (tip.x * 1e6).round() / 1e6).collect::<Vec<_>>();
+    for flip in [1.0, -1.0] {
+        let points = [[0.0, 0.0], [30.0 * flip, 0.0], [70.0 * flip, 0.0]];
+        let chain = DimensionKind::Chain { points: Vec::new(), direction: LinearDirection::Horizontal };
+        let drawn = ended(chain, &points, 0.0, &[30.0, 40.0]);
+        let (first, second) = (xs(tips_at(&drawn, LineEnd::First)), xs(tips_at(&drawn, LineEnd::Second)));
+        assert_eq!((first.len(), second.len()), (2, 2));
+        assert_eq!(second[0], first[1], "both links mark the point they share");
+        assert!(close(second[0] - first[0], 30.0 * flip) && close(second[1] - first[1], 40.0 * flip), "{first:?} {second:?}");
+
+        let baseline = DimensionKind::Baseline { origin: corner(), targets: Vec::new(), direction: LinearDirection::Horizontal };
+        let drawn = ended(baseline, &points, 0.0, &[30.0, 70.0]);
+        let (first, second) = (xs(tips_at(&drawn, LineEnd::First)), xs(tips_at(&drawn, LineEnd::Second)));
+        assert_eq!(first[0], first[1], "both start at the origin");
+        assert!(close(second[0] - first[0], 30.0 * flip) && close(second[1] - first[1], 70.0 * flip), "{first:?} {second:?}");
+    }
+}
+
+/// A diameter's first end is the rim nearest its text; a radius has no second end.
+#[test]
+fn a_diameters_first_end_is_the_rim_nearest_its_text() {
+    let points = [[0.0, 0.0], [20.0, 0.0], [-20.0, 0.0], [20.0, 0.0]];
+    let centre = view_at("1:1").to_paper(Vec3::new(0.0, 0.0, 0.0));
+    let across = ended(DimensionKind::Radial { edge: edge(), diameter: true }, &points, 0.0, &[]);
+    let (first, second) = (tips_at(&across, LineEnd::First), tips_at(&across, LineEnd::Second));
+    assert_eq!((first.len(), second.len()), (1, 1));
+    assert!(first[0].x > centre.x && second[0].x < centre.x, "an unplaced text is up and to the right: {first:?} {second:?}");
+    let radius = ended(DimensionKind::Radial { edge: edge(), diameter: false }, &points, 0.0, &[]);
+    assert_eq!((tips_at(&radius, LineEnd::First).len(), tips_at(&radius, LineEnd::Second).len()), (1, 0));
 }
 
 /// A group's lines, each point by point, and its arrowheads' tips.
@@ -267,7 +463,7 @@ fn an_angle_is_drawn_at_the_point_its_lines_meet() {
 fn a_radial_dimensions_arrows_sit_on_its_rim() {
     let hole = DimensionKind::Radial { edge: edge(), diameter: true };
     let circle = [[0.0, 0.0], [6.0, 0.0], [-6.0, 0.0], [6.0, 0.0]];
-    let tips = parts(&drawn(hole, 10.0, &circle, "Ø12.00", "1:2")).1;
+    let tips = parts(&drawn(hole, 10.0, &circle, "Ã˜12.00", "1:2")).1;
     assert_eq!(tips.len(), 2);
     assert!(tips.iter().all(|t| close(t.len(), 3.0)), "at 1:2: {tips:?}");
     assert!(close((tips[0] + tips[1]).len(), 0.0), "opposite: {tips:?}");
@@ -283,7 +479,7 @@ fn a_radial_dimensions_arrows_sit_on_its_rim() {
     assert!(close(back[0].x, m) && close(back[0].y, m), "{back:?}");
 }
 
-/// A sphere is drawn as its label says: SØ as a whole circle's diameter, an arrow each side of its
+/// A sphere is drawn as its label says: SÃ˜ as a whole circle's diameter, an arrow each side of its
 /// contour; SR as a radius, one arrow on the middle of the arc it reads on.
 #[test]
 fn a_spheres_size_is_drawn_as_its_label_says() {
@@ -293,7 +489,7 @@ fn a_spheres_size_is_drawn_as_its_label_says() {
         parts(&laid(&dimension(sphere(), 10.0, TextPlace::Centred), &r, &view_at("1:1")).unwrap().group).1
     };
     let whole = [[0.0, 0.0], [10.0, 0.0], [-10.0, 0.0], [10.0, 0.0]];
-    let tips = lay(&whole, "SØ20.00", LabelKind::SphericalDiameter);
+    let tips = lay(&whole, "SÃ˜20.00", LabelKind::SphericalDiameter);
     assert!(tips.len() == 2 && close((tips[0] + tips[1]).len(), 0.0), "opposite, on the contour: {tips:?}");
     let m = 10.0 * FRAC_1_SQRT_2;
     let dome = [[0.0, 0.0], [10.0, 0.0], [m, m], [0.0, 10.0]];
@@ -307,7 +503,7 @@ fn a_spheres_size_is_drawn_as_its_label_says() {
 fn a_cones_angle_is_drawn_between_its_silhouettes() {
     let (c, s) = (0.5, 3f64.sqrt() / 2.0);
     let sides = [[0.0, 0.0], [-50.0 * s, -50.0 * c], [0.0, 0.0], [50.0 * s, -50.0 * c]];
-    let tips = parts(&drawn(DimensionKind::Cone { face: face() }, 20.0, &sides, "120.0°", "1:1")).1;
+    let tips = parts(&drawn(DimensionKind::Cone { face: face() }, 20.0, &sides, "120.0Â°", "1:1")).1;
     assert!(tips.len() == 2 && tips.iter().all(|t| close(t.len(), 20.0) && t.y < 0.0), "below the apex: {tips:?}");
     let between = (tips[0].dot(tips[1]) / 400.0).clamp(-1.0, 1.0).det_acos();
     assert!((between - 120f64.to_radians()).abs() < 1e-9, "{tips:?}");
@@ -331,10 +527,45 @@ fn text_crossed(group: &Group, vertex: Vec2, rays: [Vec2; 2]) -> (Vec2, bool) {
     (centre, lines_in || arrows_in)
 }
 
+/// On the 120° sector from 30° to 150° the arc passes the centred value horizontally.
+/// Dragging it past either arrow brings a vertical run-on into the value instead (#29390).
+#[test]
+fn an_angles_arc_and_its_run_on_leave_the_printed_value_clear() {
+    let x = 30.0 * 3f64.sqrt();
+    let rays = [Vec2::new(x, 30.0), Vec2::new(-x, 30.0)].map(|p| p / 60.0);
+    let value = "120.00°";
+    let resolved = read(&[[0.0, 0.0], [x, 30.0], [0.0, 0.0], [-x, 30.0]], value);
+    let gap = GAP_MM + 0.25 / 2.0; // the default thin stroke's round cap
+    for side in [0.0, 1.0, -1.0] {
+        let kind = DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side: true };
+        let place = if side == 0.0 { TextPlace::Centred } else { TextPlace::At([side * 40.0, 0.0]) };
+        let on = laid(&dimension(kind, 40.0, place), &resolved, &view_at("1:1")).unwrap();
+        let (centre, crossed) = text_crossed(&on.group, Vec2::ZERO, rays);
+        assert!(!crossed, "{side}: {:?}", on.layout);
+        assert_eq!(runs(&on.group)[0].text, value);
+        let (lines, tips) = parts(&on.group);
+        assert!(same_points(&tips, &rays.map(|ray| ray * 40.0)));
+        let arcs = &on.layout.painted_dimension_lines;
+        assert_eq!(arcs.len(), 2);
+        assert_eq!(&lines[2..], arcs.as_slice());
+        if side == 0.0 {
+            assert!(centre.dist(Vec2::new(0.0, 40.0)) < 1e-9);
+            let stop = measured(value) / 2.0 + gap;
+            assert!(close(arcs[0].last().unwrap().x, stop));
+            assert!(close(arcs[1][0].x, -stop));
+        } else {
+            assert!(centre.dist(Vec2::new(side * 40.0, 0.0)) < 1e-9);
+            let stop = TEXT_MM / 2.0 + gap;
+            assert!(arcs[1].iter().all(|p| p.y >= stop - 1e-9));
+            assert!(arcs[1].iter().any(|p| close(p.y, stop)));
+        }
+    }
+}
+
 /// A narrow angle's number that doesn't fit inside it goes outside, beyond the arrow at its
 /// counter-clockwise end, a gap past the arrow's tail along the arc's tangent, so neither the part's
-/// edges nor the dimension's own lines cross it (#13937): the issue's wedge, a 10° corner at 1:1 with its
-/// "10.00°" 10 mm out. A cone as narrow does the same; a right angle keeps its number in the middle, and a
+/// edges nor the dimension's own lines cross it (#13937): the issue's wedge, a 10Â° corner at 1:1 with its
+/// "10.00Â°" 10 mm out. A cone as narrow does the same; a right angle keeps its number in the middle, and a
 /// placed number keeps its place.
 #[test]
 fn a_narrow_angles_number_goes_outside_the_angle() {
@@ -342,31 +573,31 @@ fn a_narrow_angles_number_goes_outside_the_angle() {
     let ten = 10f64.to_radians();
     let end = Vec2::from_angle(ten);
     let wedge = [[0.0, 0.0], [100.0, 0.0], [100.0, 100.0 * ten.det_tan()], [0.0, 0.0]];
-    let group = drawn(angle(), 10.0, &wedge, "10.00°", "1:1");
+    let group = drawn(angle(), 10.0, &wedge, "10.00Â°", "1:1");
     let (centre, crossed) = text_crossed(&group, Vec2::ZERO, [Vec2::X, end]);
-    // From the tip at 10°, along the tangent there: a tail of 2 arrows, a gap and the box's half reach.
-    let (out, half) = (end.perp(), Vec2::new(measured("10.00°"), TEXT_MM) * 0.5);
+    // From the tip at 10Â°, along the tangent there: a tail of 2 arrows, a gap and the box's half reach.
+    let (out, half) = (end.perp(), Vec2::new(measured("10.00Â°"), TEXT_MM) * 0.5);
     let want = end * 10.0 + out * (2.0 * SIZES.arrow + SIZES.gap + half.x * out.x.abs() + half.y * out.y.abs());
     assert!(close(centre.x, want.x) && close(centre.y, want.y), "{centre:?} for {want:?}");
     assert!(!crossed, "{:?}", parts(&group));
 
-    // A cone 10° across, its silhouettes running out from its apex: the same.
+    // A cone 10Â° across, its silhouettes running out from its apex: the same.
     let (c, s) = ((ten / 2.0).det_cos(), (ten / 2.0).det_sin());
     let sides = [[0.0, 0.0], [50.0 * c, -50.0 * s], [0.0, 0.0], [50.0 * c, 50.0 * s]];
-    let group = drawn(DimensionKind::Cone { face: face() }, 10.0, &sides, "10.0°", "1:1");
+    let group = drawn(DimensionKind::Cone { face: face() }, 10.0, &sides, "10.0Â°", "1:1");
     let rays = [Vec2::new(c, -s), Vec2::new(c, s)];
     let (centre, crossed) = text_crossed(&group, Vec2::ZERO, rays);
     assert!(!crossed && centre.dot(rays[1].perp()) > 0.0, "beyond the counter-clockwise side: {centre:?} {:?}", parts(&group));
 
     // A right angle 20 mm out has room: its number stays in the middle.
     let square = [[10.0, 0.0], [50.0, 0.0], [0.0, 10.0], [0.0, 50.0]];
-    let (centre, _) = text_crossed(&drawn(angle(), 20.0, &square, "90.00°", "1:1"), Vec2::ZERO, [Vec2::X, Vec2::new(0.0, 1.0)]);
+    let (centre, _) = text_crossed(&drawn(angle(), 20.0, &square, "90.00Â°", "1:1"), Vec2::ZERO, [Vec2::X, Vec2::new(0.0, 1.0)]);
     let middle = Vec2::new(1.0, 1.0) * (20.0 * FRAC_1_SQRT_2);
     assert!(close(centre.x, middle.x) && close(centre.y, middle.y), "{centre:?}");
 
     // A placed number keeps its place in the narrow wedge: the offset out towards it.
     let placed = dimension(angle(), 10.0, TextPlace::At([20.0, 1.0]));
-    let group = laid(&placed, &read(&wedge, "10.00°"), &view_at("1:1")).unwrap().group;
+    let group = laid(&placed, &read(&wedge, "10.00Â°"), &view_at("1:1")).unwrap().group;
     let (centre, _) = text_crossed(&group, Vec2::ZERO, [Vec2::X, end]);
     let towards = Vec2::new(20.0, 1.0).normalized().unwrap() * 10.0;
     assert!(close(centre.x, towards.x) && close(centre.y, towards.y), "{centre:?}");
@@ -498,8 +729,24 @@ fn an_ordinate_leader_on_a_turned_view_starts_past_its_outline() {
     let fonts = PaperFonts::new("", "en", true);
     let leaders = |shape| {
         let d = dimension(kind.clone(), 10.0, TextPlace::Centred);
-        let mut lines =
-            parts(&paper_group(&d, &r, &view_at("1:1"), 90.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, shape).unwrap().group).0;
+        let mut lines = parts(
+            &paper_group(
+                &d,
+                &r,
+                &view_at("1:1"),
+                90.0,
+                None,
+                LineGroup::DEFAULT,
+                [EndStyle::default(); 2],
+                TextDirection::Aligned,
+                &fonts,
+                shape,
+                TEXT_MM,
+            )
+            .unwrap()
+            .group,
+        )
+        .0;
         lines.sort_by(|a, b| a[0].y.total_cmp(&b[0].y));
         lines
     };
@@ -510,6 +757,57 @@ fn an_ordinate_leader_on_a_turned_view_starts_past_its_outline() {
     assert!(clear.len() == 2 && near(&clear, [[0.0, 21.0], [0.0, 30.0]]) && near(&clear, [[60.0, 21.0], [60.0, 30.0]]), "{clear:?}");
     let unknown = leaders(ViewShape::default());
     assert!(unknown.len() == 2 && near(&unknown, [[0.0, 1.0], [0.0, 10.0]]) && near(&unknown, [[60.0, 1.0], [60.0, 10.0]]), "{unknown:?}");
+}
+
+/// A flat pattern dimension to a bend line starts that end's extension line past the flat's outline,
+/// as an edge's does, never across the flat from the bend line inside it. A 60 x 20 outline, a bend
+/// line at x 40 stopping at y 12, measured from the outline's top left corner, 10 above: the bend's
+/// extension line runs up from a gap past the top (y 21), the corner's from a gap past its point (also
+/// y 21). The same from a hole at (40, 12) starts a gap past the hole's centre (y 13), as before.
+#[test]
+fn a_flat_dimension_to_a_bend_line_starts_past_the_flats_outline() {
+    let corners = [[0.0, 0.0], [60.0, 0.0], [60.0, 20.0], [0.0, 20.0]].map(|[x, y]| Vec2::new(x, y));
+    let outline = Group {
+        object: 8,
+        kind: ObjectKind::View,
+        items: vec![Item::Stroke {
+            path: (0..4).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect(),
+            closed: false,
+            width_mm: 0.5,
+            pattern: None,
+        }],
+    };
+    let shape = ViewShape { boundary: Some(corners.into_iter().collect()), lines: Some(&outline), neighbours: &[] };
+    let corner = FlatRef::Corner { at: [0.0, 20.0], away: [[-1.0, 0.0], [0.0, 1.0]] };
+    let fonts = PaperFonts::new("", "en", true);
+    // Where the upright line at x 40 starts: its lower end.
+    let start_at_40 = |other: FlatRef| {
+        let kind = DimensionKind::FlatDistance { body: "B".into(), a: corner.clone(), b: other, direction: LinearDirection::Horizontal };
+        let d = dimension(kind, 10.0, TextPlace::Centred);
+        let r = read(&[[0.0, 20.0], [40.0, 12.0]], "40");
+        let group = paper_group(
+            &d,
+            &r,
+            &view_at("1:1"),
+            0.0,
+            None,
+            LineGroup::DEFAULT,
+            [EndStyle::default(); 2],
+            TextDirection::Aligned,
+            &fonts,
+            shape,
+            TEXT_MM,
+        )
+        .unwrap()
+        .group;
+        let lines = parts(&group).0;
+        let up = lines.iter().find(|l| l.len() == 2 && close(l[0].x, 40.0) && close(l[1].x, 40.0));
+        up.map(|l| l[0].y.min(l[1].y)).expect("the extension line at x 40")
+    };
+    let bend = FlatRef::Bend { at: [40.0, 6.0], along: [0.0, 1.0], apart: None, made: None };
+    assert!(close(start_at_40(bend), 21.0), "{}", start_at_40(FlatRef::Bend { at: [40.0, 6.0], along: [0.0, 1.0], apart: None, made: None }));
+    let hole = FlatRef::Hole { at: [40.0, 12.0], apart: None, made: None };
+    assert!(close(start_at_40(hole.clone()), 13.0), "{}", start_at_40(hole));
 }
 
 /// On a view turned other than square, the box round the view on paper stands out past its outline on
@@ -541,7 +839,24 @@ fn an_ordinate_set_on_a_view_turned_45_degrees_stands_10_past_its_outline() {
     let shape = ViewShape { boundary: Some(corners.into_iter().collect()), lines: Some(&outline), neighbours: &[] };
     let d = dimension(kind, 10.0, TextPlace::Centred);
     let fonts = PaperFonts::new("", "en", true);
-    let lines = parts(&paper_group(&d, &r, &view_at("1:1"), 45.0, None, LineGroup::DEFAULT, TextDirection::Aligned, &fonts, shape).unwrap().group).0;
+    let lines = parts(
+        &paper_group(
+            &d,
+            &r,
+            &view_at("1:1"),
+            45.0,
+            None,
+            LineGroup::DEFAULT,
+            [EndStyle::default(); 2],
+            TextDirection::Aligned,
+            &fonts,
+            shape,
+            TEXT_MM,
+        )
+        .unwrap()
+        .group,
+    )
+    .0;
     let back = |p: Vec2| Vec2::new(cos * p.x + sin * p.y, -sin * p.x + cos * p.y);
     assert_eq!(lines.len(), 2, "{lines:?}");
     for line in &lines {
@@ -678,7 +993,7 @@ fn a_text_of_two_lines_stands_clear_of_its_line() {
     assert!(close(texts[1].origin.y, 10.0 + SIZES.gap), "{texts:?}");
 }
 
-/// The marks a dimension needs are in the built-in font: its Ø, its ° and its R are set as they read,
+/// The marks a dimension needs are in the built-in font: its Ã˜, its Â° and its R are set as they read,
 /// and the fonts it names hold each glyph. A character no font has is said and keeps the lines.
 #[test]
 fn the_marks_are_found_in_the_font_and_a_missing_glyph_is_reported() {
@@ -709,11 +1024,11 @@ fn a_cylinder_is_dimensioned_across_its_silhouettes() {
     // A shaft along X, radius 5, from x = 0 to 40: the end on a positive offset's side is the one
     // furthest along the line's normal.
     let silhouettes = [[0.0, 5.0], [40.0, 5.0], [0.0, -5.0], [40.0, -5.0]];
-    let tips = parts(&drawn(cylinder(), 10.0, &silhouettes, "Ø10.00", "1:1")).1;
+    let tips = parts(&drawn(cylinder(), 10.0, &silhouettes, "Ã˜10.00", "1:1")).1;
     assert_eq!(tips.len(), 2);
     assert!(close((tips[0].y - tips[1].y).abs(), 10.0) && close(tips[0].x, tips[1].x), "{tips:?}");
     // Along X the line's normal is -x: a positive offset is left of the shaft's left end.
-    let out = |offset: f64| parts(&drawn(cylinder(), offset, &silhouettes, "Ø10.00", "1:1")).1[0].x;
+    let out = |offset: f64| parts(&drawn(cylinder(), offset, &silhouettes, "Ã˜10.00", "1:1")).1[0].x;
     assert!(close(out(10.0), -10.0) && close(out(-10.0), 50.0), "{} {}", out(10.0), out(-10.0));
 
     let side = || Silhouette { face: face(), side: SilhouetteSide::Near };
@@ -949,9 +1264,9 @@ fn a_text_the_font_cant_set_has_no_box() {
 }
 
 /// A radius and an angle name their own parts. The quarter arc of radius 5 from east to north, its text
-/// placed up and to the left (135°), 10 past the rim: its one extension line is the arc continued from
+/// placed up and to the left (135Â°), 10 past the rim: its one extension line is the arc continued from
 /// its north end (0, 5), every point 5 from the centre; its one dimension line, the leader, starts at
-/// the centre; its arrow on the rim at 135°, pointing out. The angle between rays along +x and +y, 20
+/// the centre; its arrow on the rim at 135Â°, pointing out. The angle between rays along +x and +y, 20
 /// out: its two rays are extension lines, each from 0.15 of 20 (3, at most three gaps) to the overshoot
 /// past the arc (22); its arc of radius 20 is its dimension line; its arrows at (20, 0) and (0, 20)
 /// point away from each other along the arc.
@@ -996,7 +1311,7 @@ fn off_the_line(layout: &Layout, p: Vec2) -> f64 {
 
 /// A dimension dragged ([`dragged`]) lays out where it was dragged: a text dragged to a point has its
 /// box's centre there, and a line dragged through a point runs through it. A length across, up and at
-/// 30°, with its text of one line or two, at points either side of it; a cylinder and two faces either
+/// 30Â°, with its text of one line or two, at points either side of it; a cylinder and two faces either
 /// side of their ends, and refused between them; an angle's and a cone's arc round their vertex through
 /// the point; a radius's leader turned to it, the text as far out as before; a sphere's text; and a
 /// chain's line, whose text isn't dragged.
@@ -1004,7 +1319,7 @@ fn off_the_line(layout: &Layout, p: Vec2) -> f64 {
 fn a_dragged_dimension_lays_out_where_it_was_dragged() {
     let (frame, fonts) = (view_at("1:1"), PaperFonts::new("", "en", true));
     let after = |d: &Dimension, r: &Resolved, drag: Drag| {
-        let (offset_mm, text) = dragged(d, r, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), drag)
+        let (offset_mm, text) = dragged(d, r, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), drag, TEXT_MM)
             .unwrap_or_else(|why| panic!("{drag:?}: {why:?}"));
         laid(&Dimension { offset_mm, text, ..d.clone() }, r, &frame).unwrap().layout
     };
@@ -1032,7 +1347,7 @@ fn a_dragged_dimension_lays_out_where_it_was_dragged() {
             assert!(box_centre(&after(&d, &shaft, Drag::Text(p))).dist(p) < 1e-9, "{p:?}");
         }
         assert_eq!(
-            dragged(&d, &shaft, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Line(at(20.0, 0.0))),
+            dragged(&d, &shaft, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Line(at(20.0, 0.0)), TEXT_MM),
             Err(NotDragged::BetweenEnds)
         );
     }
@@ -1041,7 +1356,7 @@ fn a_dragged_dimension_lays_out_where_it_was_dragged() {
     let angle = DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side: false };
     let square = read(&[[10.0, 0.0], [50.0, 0.0], [0.0, 10.0], [0.0, 50.0]], "90");
     let (c, s) = (0.5, 3f64.sqrt() / 2.0);
-    let sides = read(&[[0.0, 0.0], [-50.0 * s, -50.0 * c], [0.0, 0.0], [50.0 * s, -50.0 * c]], "120.0°");
+    let sides = read(&[[0.0, 0.0], [-50.0 * s, -50.0 * c], [0.0, 0.0], [50.0 * s, -50.0 * c]], "120.0Â°");
     for (kind, r, p) in [(angle, square, at(15.0, 20.0)), (DimensionKind::Cone { face: face() }, sides, at(-7.0, -24.0))] {
         let d = dimension(kind, 20.0, TextPlace::Centred);
         let arc = after(&d, &r, Drag::Line(p));
@@ -1058,7 +1373,7 @@ fn a_dragged_dimension_lays_out_where_it_was_dragged() {
     let turned = box_centre(&after(&fillet, &arc, Drag::Line(p)));
     assert!(close(turned.normalized().unwrap().dot(p.normalized().unwrap()), 1.0) && close(turned.len(), 15.0), "{turned:?}");
     let ball = dimension(DimensionKind::Sphere { face: face() }, 10.0, TextPlace::Centred);
-    let whole = Resolved { label: Some(LabelKind::SphericalDiameter), ..read(&[[0.0, 0.0], [10.0, 0.0], [-10.0, 0.0], [10.0, 0.0]], "SØ20.00") };
+    let whole = Resolved { label: Some(LabelKind::SphericalDiameter), ..read(&[[0.0, 0.0], [10.0, 0.0], [-10.0, 0.0], [10.0, 0.0]], "SÃ˜20.00") };
     assert!(box_centre(&after(&ball, &whole, Drag::Text(p))).dist(p) < 1e-9);
 
     // A chain's members share one line, through the point; their numbers sit on it.
@@ -1071,7 +1386,7 @@ fn a_dragged_dimension_lays_out_where_it_was_dragged() {
     let moved = after(&chain, &holes, Drag::Line(p));
     assert!(moved.arrows.len() == 6 && moved.arrows.iter().all(|(tip, _)| close(tip.y, p.y)), "{moved:?}");
     assert_eq!(
-        dragged(&chain, &holes, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Text(p)),
+        dragged(&chain, &holes, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Text(p), TEXT_MM),
         Err(NotDragged::MemberTexts)
     );
 }
@@ -1115,7 +1430,7 @@ fn hostile_points_and_offsets_never_panic() {
             let d = dimension(kind, offset, text);
             let direction = if next() % 2 == 0 { TextDirection::Aligned } else { TextDirection::Unidirectional };
             for drag in [Drag::Text(to), Drag::Line(to)] {
-                let _ = dragged(&d, &read(&points, "1"), &view_at("1:5"), 0.0, None, direction, &fonts, ViewShape::default(), drag);
+                let _ = dragged(&d, &read(&points, "1"), &view_at("1:5"), 0.0, None, direction, &fonts, ViewShape::default(), drag, TEXT_MM);
             }
             if let Some(on) = laid_as(&d, &read(&points, "1"), &view_at("1:5"), 0.0, direction) {
                 let layout = on.layout;
@@ -1145,7 +1460,7 @@ fn a_line_inside_a_longer_one_is_drawn_once_whichever_comes_first() {
     }
 }
 
-/// Unidirectional (ASME Y14.5-2018 §1.7.1) linear dimensions at 0°, 45°, 90° and 135° keep their
+/// Unidirectional (ASME Y14.5-2018 Â§1.7.1) linear dimensions at 0Â°, 45Â°, 90Â° and 135Â° keep their
 /// text horizontal (angle 0), centred on the dimension line inside a broken dimension line whose
 /// two pieces stop clear of the horizontal text box.
 #[test]
@@ -1200,7 +1515,7 @@ fn unidirectional_drag_and_rotated_view_keep_text_horizontal() {
 
         for p in [at(25.0, 30.0), at(-15.0, 20.0)] {
             let (offset_mm, text) =
-                dragged(&d, &r, &frame, rotation, None, TextDirection::Unidirectional, &fonts, ViewShape::default(), Drag::Text(p)).unwrap();
+                dragged(&d, &r, &frame, rotation, None, TextDirection::Unidirectional, &fonts, ViewShape::default(), Drag::Text(p), TEXT_MM).unwrap();
             let moved = laid_as(&Dimension { offset_mm, text, ..d.clone() }, &r, &frame, rotation, TextDirection::Unidirectional).unwrap();
             assert!(box_centre(&moved.layout).dist(p) < 1e-9, "rotation {rotation} {p:?}: {:?}", moved.layout);
             assert!(close(runs(&moved.group)[0].angle, 0.0), "rotation {rotation} {p:?}");
@@ -1212,14 +1527,16 @@ fn unidirectional_drag_and_rotated_view_keep_text_horizontal() {
 fn rotated_unidirectional_dimension_breaks_the_line_around_stacked_deviations() {
     let d = dimension(length(LinearDirection::Aligned), 10.0, TextPlace::Centred);
     let resolved = Resolved {
-        tolerance: Some(ResolvedTolerance::Stacked { before: "80.00".into(), upper: "+0.20".into(), lower: "−0.10".into(), after: String::new() }),
+        tolerance: Some(ResolvedTolerance::Stacked {
+            before: "80.00".into(), upper: "+0.20".into(), lower: "âˆ’0.10".into(), after: String::new()
+        }),
         // The points as the quarter-turned view's frame puts them on paper.
-        ..read(&[[0.0, 0.0], [0.0, 80.0]], "80.00 +0.20/−0.10")
+        ..read(&[[0.0, 0.0], [0.0, 80.0]], "80.00 +0.20/âˆ’0.10")
     };
     let on = laid_as(&d, &resolved, &view_at("1:1"), 90.0, TextDirection::Unidirectional).unwrap();
 
     let text = runs(&on.group);
-    assert_eq!(text.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), ["80.00", "+0.20", "−0.10"]);
+    assert_eq!(text.iter().map(|run| run.text.as_str()).collect::<Vec<_>>(), ["80.00", "+0.20", "âˆ’0.10"]);
     assert!(text.iter().all(|run| close(run.angle, 0.0)));
     assert!(text[1].origin.y > text[2].origin.y);
 
@@ -1242,13 +1559,15 @@ fn iso_129_1_stacked_deviations_and_limits_lay_out_in_smaller_stacked_runs() {
 
     // Unequal deviations: nominal at TEXT_MM, upper above lower at TOL_MM to the right.
     let stacked = Resolved {
-        tolerance: Some(ResolvedTolerance::Stacked { before: "40.00".into(), upper: "+0.20".into(), lower: "−0.10".into(), after: String::new() }),
-        ..read(&points, "40.00 +0.20/−0.10")
+        tolerance: Some(ResolvedTolerance::Stacked {
+            before: "40.00".into(), upper: "+0.20".into(), lower: "âˆ’0.10".into(), after: String::new()
+        }),
+        ..read(&points, "40.00 +0.20/âˆ’0.10")
     };
     let on = laid(&d, &stacked, &view_at("1:1")).unwrap();
     let runs: Vec<&TextRun> = on.group.items.iter().filter_map(|i| if let Item::Text(r) = i { Some(r) } else { None }).collect();
     assert_eq!(runs.len(), 3, "{runs:?}");
-    assert_eq!((runs[0].text.as_str(), runs[1].text.as_str(), runs[2].text.as_str()), ("40.00", "+0.20", "−0.10"));
+    assert_eq!((runs[0].text.as_str(), runs[1].text.as_str(), runs[2].text.as_str()), ("40.00", "+0.20", "âˆ’0.10"));
     assert!(runs[1].scale < runs[0].scale && (runs[1].scale - runs[2].scale).abs() < 1e-12);
     assert!(runs[1].origin.x > runs[0].origin.x && runs[2].origin.x > runs[0].origin.x);
     assert!(runs[1].origin.y > runs[2].origin.y);
@@ -1256,27 +1575,27 @@ fn iso_129_1_stacked_deviations_and_limits_lay_out_in_smaller_stacked_runs() {
     scene.add_fonts(on.fonts);
     scene.validate().unwrap();
 
-    // Limits with Ø indicator prefix: Ø at TEXT_MM, upper limit above lower limit.
+    // Limits with Ã˜ indicator prefix: Ã˜ at TEXT_MM, upper limit above lower limit.
     let limits = Resolved {
         label: Some(LabelKind::Diameter),
-        tolerance: Some(ResolvedTolerance::Limits { before: "Ø".into(), upper: "12.018".into(), lower: "12.000".into(), after: String::new() }),
-        ..read(&points, "Ø12.018/Ø12.000")
+        tolerance: Some(ResolvedTolerance::Limits { before: "Ã˜".into(), upper: "12.018".into(), lower: "12.000".into(), after: String::new() }),
+        ..read(&points, "Ã˜12.018/Ã˜12.000")
     };
     let on = laid(&d, &limits, &view_at("1:1")).unwrap();
     let runs: Vec<&TextRun> = on.group.items.iter().filter_map(|i| if let Item::Text(r) = i { Some(r) } else { None }).collect();
     assert_eq!(runs.len(), 3, "{runs:?}");
-    assert_eq!((runs[0].text.as_str(), runs[1].text.as_str(), runs[2].text.as_str()), ("Ø", "12.018", "12.000"));
+    assert_eq!((runs[0].text.as_str(), runs[1].text.as_str(), runs[2].text.as_str()), ("Ã˜", "12.018", "12.000"));
     assert!(runs[1].origin.x > runs[0].origin.x && runs[1].origin.y > runs[2].origin.y);
     let mut scene = Scene::new(Vec2::new(420.0, 297.0), vec![on.group]);
     scene.add_fonts(on.fonts);
     scene.validate().unwrap();
 
     // Inline fit code renders on one baseline and validates cleanly.
-    let fit = Resolved { tolerance: Some(ResolvedTolerance::Inline("H7".into())), ..read(&points, "Ø12.00 H7") };
+    let fit = Resolved { tolerance: Some(ResolvedTolerance::Inline("H7".into())), ..read(&points, "Ã˜12.00 H7") };
     let on = laid(&d, &fit, &view_at("1:1")).unwrap();
     let runs: Vec<&TextRun> = on.group.items.iter().filter_map(|i| if let Item::Text(r) = i { Some(r) } else { None }).collect();
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].text, "Ø12.00 H7");
+    assert_eq!(runs[0].text, "Ã˜12.00 H7");
     let mut scene = Scene::new(Vec2::new(420.0, 297.0), vec![on.group]);
     scene.add_fonts(on.fonts);
     scene.validate().unwrap();
@@ -1310,7 +1629,7 @@ fn a_sets_line_is_dragged_past_its_outermost_point() {
     let ordinate = DimensionKind::Ordinate { origin: corner(), targets: Vec::new(), direction: LinearDirection::Horizontal };
     let drag = |kind: &DimensionKind, shape: ViewShape<'_>, p: Vec2| {
         let d = dimension(kind.clone(), 10.0, TextPlace::Centred);
-        dragged(&d, &holes, &frame, 0.0, None, TextDirection::Aligned, &fonts, shape, Drag::Line(p)).map(|(offset_mm, text)| Dimension {
+        dragged(&d, &holes, &frame, 0.0, None, TextDirection::Aligned, &fonts, shape, Drag::Line(p), TEXT_MM).map(|(offset_mm, text)| Dimension {
             offset_mm,
             text,
             ..d
@@ -1331,7 +1650,7 @@ fn a_sets_line_is_dragged_past_its_outermost_point() {
     for kind in [&baseline, &ordinate] {
         assert_eq!(drag(kind, ViewShape::default(), at(25.0, 4.0)).map(|d| d.offset_mm), Err(NotDragged::WithinSet));
         let d = dimension(kind.clone(), 10.0, TextPlace::Centred);
-        let text = dragged(&d, &holes, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Text(at(25.0, 20.0)));
+        let text = dragged(&d, &holes, &frame, 0.0, None, TextDirection::Aligned, &fonts, ViewShape::default(), Drag::Text(at(25.0, 20.0)), TEXT_MM);
         assert_eq!(text, Err(NotDragged::MemberTexts));
     }
     // The view draws up to y 14: the ordinate's offset is from there, a baseline's from its highest hole.
@@ -1342,4 +1661,145 @@ fn a_sets_line_is_dragged_past_its_outermost_point() {
     // Nearer the view than the shortest set, its leaders end where the layout draws them.
     assert!(close(drag(&ordinate, view(), at(25.0, 14.5)).unwrap().offset_mm, SHORTEST_SET_MM));
     assert_eq!(drag(&ordinate, view(), at(25.0, 10.0)).map(|d| d.offset_mm), Err(NotDragged::WithinSet), "inside what the view draws");
+}
+
+/// The effective text height: the dimension's own when it sets one, the drawing's otherwise.
+#[test]
+fn the_text_height_is_the_dimensions_own_or_the_drawings() {
+    use solidcraft_doc::ids::IdSource;
+    use solidcraft_geom::drawing_sheet::{Orientation, PaperSize, Sheet};
+    let mut ids = IdSource::seeded(3890);
+    let a4 = Sheet::standard(PaperSize::A4, Orientation::Landscape);
+    let mut drawing = Drawing::new("Bare", "en", "Sheet 1", a4, None, &Default::default(), &mut ids).unwrap();
+    let follows = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
+    assert_eq!(text_height_mm(&drawing, &follows), drawing.text_height);
+    drawing.text_height = 7.0;
+    assert_eq!(text_height_mm(&drawing, &follows), 7.0);
+    let own = Dimension { text_height: Some(5.0), ..follows };
+    assert_eq!(text_height_mm(&drawing, &own), 5.0);
+}
+
+/// A dimension's text is set at the height asked for, and a set's spacing follows it, scaled.
+#[test]
+fn a_dimensions_text_and_set_spacing_follow_the_text_height() {
+    let d = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
+    let r = read(&[[0.0, 0.0], [40.0, 0.0]], "40.00");
+    let group_at = |height| {
+        paper_group(
+            &d,
+            &r,
+            &view_at("1:1"),
+            0.0,
+            None,
+            LineGroup::DEFAULT,
+            [EndStyle::default(); 2],
+            TextDirection::Aligned,
+            &PaperFonts::new("", "en", true),
+            ViewShape::default(),
+            height,
+        )
+        .unwrap()
+        .group
+    };
+    // How far the text runs from its line's start to the end of its last glyph, in millimetres.
+    let width = |group: &Group| runs(group)[0].glyphs.last().map_or(0.0, |g| g.x + g.advance);
+    let (small, big) = (group_at(TEXT_MM), group_at(2.0 * TEXT_MM));
+    assert!(close(width(&big), 2.0 * width(&small)), "{} vs {}", width(&big), width(&small));
+    assert!((width(&small) - measured("40.00")).abs() < 1e-6, "{} vs {}", width(&small), measured("40.00"));
+    assert!(close(stack_mm_for(2.0 * TEXT_MM), 2.0 * stack_mm_for(TEXT_MM)));
+}
+
+/// Linear extension lines for edge-on circular rims start `SIZES.gap` past the outer rim endpoint
+/// on the dimension's side instead of from the circle's centre inside the part, on both
+/// unturned and rotated views (aligned ISO and unidirectional ASME text); a reach segment that is
+/// not perpendicular to the measurement direction is ignored.
+#[test]
+fn linear_extension_lines_clear_edge_on_rim_reach_with_gap() {
+    let linear_kind = DimensionKind::Linear {
+        a: solidcraft_doc::drawing::dimension::ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+            body: "Shaft".into(),
+            origin_feature: 1,
+            edges: vec!["F1:rim_a".into()],
+            centre: true,
+            end_of_first: None,
+            path: Vec::new(),
+        }),
+        b: solidcraft_doc::drawing::dimension::ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
+            body: "Shaft".into(),
+            origin_feature: 1,
+            edges: vec!["F1:rim_b".into()],
+            centre: true,
+            end_of_first: None,
+            path: Vec::new(),
+        }),
+        direction: LinearDirection::Horizontal,
+        reading: Reading::Projected,
+    };
+    let mut r = read(&[[-20.0, 0.0], [0.0, 0.0]], "20.00");
+    // Left rim R10 at x = -20 (z in [-10, 10]), right rim R6 at x = 0 (z in [-6, 6]).
+    r.reach = [Some([Vec3::new(-20.0, 0.0, -10.0), Vec3::new(-20.0, 0.0, 10.0)]), Some([Vec3::new(0.0, 0.0, -6.0), Vec3::new(0.0, 0.0, 6.0)])];
+    let fonts = PaperFonts::new("", "en", true);
+    let view = view_at("1:1");
+
+    for (offset, sign) in [(20.0, 1.0), (-20.0, -1.0)] {
+        let d = dimension(linear_kind.clone(), offset, TextPlace::Centred);
+        let on = paper_group(
+            &d,
+            &r,
+            &view,
+            0.0,
+            None,
+            LineGroup::DEFAULT,
+            [EndStyle::default(); 2],
+            TextDirection::Aligned,
+            &fonts,
+            ViewShape::default(),
+            TEXT_MM,
+        )
+        .unwrap();
+        let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
+        assert_eq!(exts.len(), 2, "two extension lines at offset {offset}");
+        assert!(close(exts[0][0].x, -20.0) && close(exts[0][0].y, sign * (10.0 + SIZES.gap)), "left ext start {:?}", exts[0][0]);
+        assert!(close(exts[1][0].x, 0.0) && close(exts[1][0].y, sign * (6.0 + SIZES.gap)), "right ext start {:?}", exts[1][0]);
+    }
+
+    // On a 90°-turned view (`turn.back` maps into view-local axes and `paper_group` turns back
+    // onto paper), both ISO aligned and ASME unidirectional text keep the rim gap.
+    let aligned_kind = match linear_kind.clone() {
+        DimensionKind::Linear { a, b, reading, .. } => DimensionKind::Linear { a, b, direction: LinearDirection::Aligned, reading },
+        other => other,
+    };
+    for text_dir in [TextDirection::Aligned, TextDirection::Unidirectional] {
+        let d = dimension(aligned_kind.clone(), 20.0, TextPlace::Centred);
+        let on =
+            paper_group(&d, &r, &view, 90.0, None, LineGroup::DEFAULT, [EndStyle::default(); 2], text_dir, &fonts, ViewShape::default(), TEXT_MM)
+                .unwrap();
+        let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
+        assert_eq!(exts.len(), 2, "rotated {text_dir:?}");
+        // `turn.back` rotates (-20,0)->(0,20), so `LineCoords::forward` runs +Y and +offset sits
+        // at -X in view-local coords, which turns back to -Y on paper (below the rims).
+        assert!(close(exts[0][0].x, -20.0) && close(exts[0][0].y, -(10.0 + SIZES.gap)), "rotated left {text_dir:?}: {:?}", exts[0][0]);
+        assert!(close(exts[1][0].x, 0.0) && close(exts[1][0].y, -(6.0 + SIZES.gap)), "rotated right {text_dir:?}: {:?}", exts[1][0]);
+    }
+
+    // A reach segment parallel to the measurement direction is ignored (starts at centre + gap).
+    let mut parallel = read(&[[-20.0, 0.0], [0.0, 0.0]], "20.00");
+    parallel.reach = [Some([Vec3::new(-30.0, 0.0, 0.0), Vec3::new(-10.0, 0.0, 0.0)]), None];
+    let d = dimension(linear_kind, 20.0, TextPlace::Centred);
+    let on = paper_group(
+        &d,
+        &parallel,
+        &view,
+        0.0,
+        None,
+        LineGroup::DEFAULT,
+        [EndStyle::default(); 2],
+        TextDirection::Aligned,
+        &fonts,
+        ViewShape::default(),
+        TEXT_MM,
+    )
+    .unwrap();
+    let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
+    assert!(close(exts[0][0].y, SIZES.gap), "parallel reach ignored: {:?}", exts[0][0]);
 }

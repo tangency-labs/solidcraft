@@ -4,6 +4,7 @@
 
 use crate::Refused;
 use crate::vector;
+use cad_values::Vec2;
 
 /// An affine map, `m[row][col]`, in the row-vector convention above.
 pub type Matrix = [[f64; 4]; 4];
@@ -129,6 +130,55 @@ pub fn distance_along(origin: [f64; 3], direction: [f64; 3], point: [f64; 3]) ->
     vector::distance_along(point, origin, direction)
 }
 
+/// A chord of the line through `on` along `axis` that spans the projection of the box onto
+/// that line, with its midpoint nearest the box's centre.
+#[must_use]
+pub fn line_covering_box(
+    on: [f64; 3],
+    axis: [f64; 3],
+    low: [f64; 3],
+    high: [f64; 3],
+) -> Option<[[f64; 3]; 3]> {
+    let axis = directed_unit(axis)?;
+    let size = vector::sub(high, low);
+    let reach = vector::length(size);
+    let center = vector::add(low, vector::scaled(size, 0.5));
+    let middle = vector::add(on, vector::scaled(axis, distance_along(on, axis, center)));
+    let offset = vector::scaled(axis, reach);
+    let start = vector::sub(middle, offset);
+    let end = vector::add(middle, offset);
+    (reach > 0.0 && finite3(start) && finite3(end) && start != end).then_some([start, middle, end])
+}
+
+/// Whether `to` places a body as `from` does but for a turn about the line through `on` along
+/// `dir` (any length), both in the body's own frame: two points of that line `reach` apart stay
+/// within `tol` of where `from` put them, and a point `reach` off it stays as far from each of
+/// them, within `tol`. A body that is a whole solid of revolution about that line fills the same
+/// space under both. `false` for a `dir` of no length or a number that is not finite.
+#[must_use]
+pub fn turned_about_axis(
+    from: &Matrix,
+    to: &Matrix,
+    on: [f64; 3],
+    dir: [f64; 3],
+    reach: f64,
+    tol: f64,
+) -> bool {
+    let Ok([along, side, _]) = vector::unit_ortho_vectors(dir, None) else {
+        return false;
+    };
+    let apart = |a: [f64; 3], b: [f64; 3]| vector::length(vector::sub(a, b));
+    let (p, q) = (on, vector::add(on, vector::scaled(along, reach)));
+    let off = vector::add(on, vector::scaled(side, reach));
+    let still = |v: [f64; 3]| apart(apply_point(from, v), apply_point(to, v)) <= tol;
+    let (pf, qf) = (apply_point(from, p), apply_point(from, q));
+    let (off_from, off_to) = (apply_point(from, off), apply_point(to, off));
+    still(p)
+        && still(q)
+        && (apart(off_from, pf) - apart(off_to, pf)).abs() <= tol
+        && (apart(off_from, qf) - apart(off_to, qf)).abs() <= tol
+}
+
 /// Whether every coordinate is finite.
 fn finite3(v: [f64; 3]) -> bool {
     v[0].is_finite() && v[1].is_finite() && v[2].is_finite()
@@ -139,6 +189,26 @@ fn finite3(v: [f64; 3]) -> bool {
 #[must_use]
 pub fn directed_unit(axis: [f64; 3]) -> Option<[f64; 3]> {
     vector::length_and_unit(axis).map(|(_, v)| v)
+}
+
+/// The cosine of the angle between directions `a` and `b` ([`vector::direction_cosine`]), each
+/// longer than 1e-9.
+#[must_use]
+pub fn direction_cosine(a: [f64; 3], b: [f64; 3]) -> Option<f64> {
+    vector::direction_cosine(a, b, 1e-9)
+}
+
+/// Lines within this angle (radians) of each other, either way along, are one direction: a
+/// hundredth of a degree. An app comparing edges that run parallel passes it to
+/// [`directions_parallel`].
+pub const PARALLEL_ANGLE: f64 = 0.01 * std::f64::consts::PI / 180.0;
+
+/// Whether the directions `a` and `b` run parallel, either way along, within `angle` radians: the
+/// cosine of the angle between them ([`direction_cosine`]) against the cosine of `angle`. A
+/// direction of no length, or one with numbers that are not finite, is parallel to nothing.
+#[must_use]
+pub fn directions_parallel(a: [f64; 3], b: [f64; 3], angle: f64) -> bool {
+    direction_cosine(a, b).is_some_and(|c| c.abs() >= crate::det::cos(angle))
 }
 
 /// The map with axes' images `x`, `y`, `z` that keeps `fixed` where it is.
@@ -385,4 +455,274 @@ pub fn axis_squared_axes(x: [f64; 3], y: [f64; 3], noise: f64) -> Option<[[f64; 
     let (x, y) = (clean(x)?, clean(y)?);
     vector::unit(vector::cross(x, y))?;
     Some([x, y])
+}
+
+/// The point the plane similarity `q -> (c·q.x - s·q.y, s·q.x + c·q.y) + shift` takes to `p`: moved
+/// back, turned back and scaled back. `c` and `s` are the cosine and sine of its turn, each times its
+/// scale, so `c² + s²` is the scale squared. Not finite when that is 0 or a number is not finite.
+#[must_use]
+pub fn similarity_preimage(c: f64, s: f64, shift: Vec2, p: Vec2) -> Vec2 {
+    let (x, y) = (p.x - shift.x, p.y - shift.y);
+    let inverse_scale2 = 1.0 / (c * c + s * s);
+    Vec2::new(
+        (c * x + s * y) * inverse_scale2,
+        (c * y - s * x) * inverse_scale2,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The preimage undoes the similarity at every scale and turn, far points included.
+    #[test]
+    fn a_similarity_preimage_gives_each_point_back() {
+        let shift = Vec2::new(185.0, -143.5);
+        for (scale, angle) in [
+            (0.5_f64, 0.0_f64),
+            (2.0, 1.0),
+            (1e-3, -2.5),
+            (1e3, std::f64::consts::PI),
+        ] {
+            let (sin, cos) = crate::det::sin_cos(angle);
+            let (c, s) = (cos * scale, sin * scale);
+            for q in [
+                Vec2::new(0.0, 0.0),
+                Vec2::new(-40.0, 10.0),
+                Vec2::new(1e6, -3.0),
+            ] {
+                let p = Vec2::new(c * q.x - s * q.y + shift.x, s * q.x + c * q.y + shift.y);
+                let back = similarity_preimage(c, s, shift, p);
+                let error = crate::det::hypot(back.x - q.x, back.y - q.y);
+                assert!(
+                    error <= 1e-9 * crate::det::hypot(q.x, q.y).max(1.0),
+                    "{scale} {angle}: {q:?} -> {back:?}"
+                );
+            }
+        }
+    }
+
+    /// A similarity with no scale has no preimage: the result is not finite, never a panic.
+    #[test]
+    fn a_similarity_with_no_scale_gives_no_finite_point() {
+        let back = similarity_preimage(0.0, 0.0, Vec2::ZERO, Vec2::new(1.0, 2.0));
+        assert!(!back.x.is_finite() || !back.y.is_finite());
+        let nan = similarity_preimage(f64::NAN, 1.0, Vec2::ZERO, Vec2::new(1.0, 2.0));
+        assert!(!nan.x.is_finite());
+    }
+}
+
+/// A unit quaternion `[w, x, y, z]` of the turn whose matrix has the rows `m[0..3]` (the images
+/// of the axes) as an orthonormal right-handed basis.
+fn turn_of(m: &Matrix) -> [f64; 4] {
+    let [c0, c1, c2, _] = rows(m);
+    let tr = c0[0] + c1[1] + c2[2];
+    let q = if tr > 0.0 {
+        let s = crate::det::sqrt(tr + 1.0) * 2.0;
+        [
+            0.25 * s,
+            (c1[2] - c2[1]) / s,
+            (c2[0] - c0[2]) / s,
+            (c0[1] - c1[0]) / s,
+        ]
+    } else if c0[0] > c1[1] && c0[0] > c2[2] {
+        let s = crate::det::sqrt(1.0 + c0[0] - c1[1] - c2[2]) * 2.0;
+        [
+            (c1[2] - c2[1]) / s,
+            0.25 * s,
+            (c1[0] + c0[1]) / s,
+            (c2[0] + c0[2]) / s,
+        ]
+    } else if c1[1] > c2[2] {
+        let s = crate::det::sqrt(1.0 + c1[1] - c0[0] - c2[2]) * 2.0;
+        [
+            (c2[0] - c0[2]) / s,
+            (c1[0] + c0[1]) / s,
+            0.25 * s,
+            (c2[1] + c1[2]) / s,
+        ]
+    } else {
+        let s = crate::det::sqrt(1.0 + c2[2] - c0[0] - c1[1]) * 2.0;
+        [
+            (c0[1] - c1[0]) / s,
+            (c2[0] + c0[2]) / s,
+            (c2[1] + c1[2]) / s,
+            0.25 * s,
+        ]
+    };
+    quat_unit(q)
+}
+
+fn quat_unit(q: [f64; 4]) -> [f64; 4] {
+    let l = crate::det::sqrt(quat_dot(q, q));
+    if l > 0.0 {
+        q.map(|v| v / l)
+    } else {
+        [1.0, 0.0, 0.0, 0.0]
+    }
+}
+
+fn quat_dot(a: [f64; 4], b: [f64; 4]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]
+}
+
+/// Shortest-arc spherical interpolation of unit quaternions.
+fn quat_slerp(a: [f64; 4], b: [f64; 4], t: f64) -> [f64; 4] {
+    let mut d = quat_dot(a, b);
+    let b = if d < 0.0 {
+        d = -d;
+        b.map(|v| -v)
+    } else {
+        b
+    };
+    let mix = |ka: f64, kb: f64| {
+        let [aw, ax, ay, az] = a;
+        let [bw, bx, by, bz] = b;
+        [
+            aw * ka + bw * kb,
+            ax * ka + bx * kb,
+            ay * ka + by * kb,
+            az * ka + bz * kb,
+        ]
+    };
+    if d > 0.9995 {
+        return quat_unit(mix(1.0 - t, t));
+    }
+    let th = crate::det::acos(d.clamp(-1.0, 1.0));
+    let s = crate::det::sin(th);
+    quat_unit(mix(
+        crate::det::sin((1.0 - t) * th) / s,
+        crate::det::sin(t * th) / s,
+    ))
+}
+
+/// The images of the X, Y and Z axes under the turn of a unit quaternion.
+fn turn_axes([w, x, y, z]: [f64; 4]) -> [[f64; 3]; 3] {
+    [
+        [
+            1.0 - 2.0 * (y * y + z * z),
+            2.0 * (x * y + w * z),
+            2.0 * (x * z - w * y),
+        ],
+        [
+            2.0 * (x * y - w * z),
+            1.0 - 2.0 * (x * x + z * z),
+            2.0 * (y * z + w * x),
+        ],
+        [
+            2.0 * (x * z + w * y),
+            2.0 * (y * z - w * x),
+            1.0 - 2.0 * (x * x + y * y),
+        ],
+    ]
+}
+
+/// The part of the way from the rigid map `from` to the rigid map `to` that an eased move shows
+/// at `t` (0 to 1 of its time), eased out (`1 - (1 - t)^3`): the turn by the shortest arc, and
+/// `centre` (the moved bodies' middle) along a straight line. At `t >= 1`, `to` itself; before 0,
+/// `from`.
+#[must_use]
+pub fn eased_pose(from: &Matrix, to: &Matrix, centre: [f64; 3], t: f64) -> Matrix {
+    if t >= 1.0 {
+        return *to;
+    }
+    let u = 1.0 - t.max(0.0);
+    let e = 1.0 - u * u * u;
+    let [c0, c1, c2] = turn_axes(quat_slerp(turn_of(from), turn_of(to), e));
+    let (a, b) = (apply_point(from, centre), apply_point(to, centre));
+    let at = vector::add(a, vector::scaled(vector::sub(b, a), e));
+    let [cx, cy, cz] = centre;
+    let turned = vector::add(
+        vector::add(vector::scaled(c0, cx), vector::scaled(c1, cy)),
+        vector::scaled(c2, cz),
+    );
+    let [sx, sy, sz] = vector::sub(at, turned);
+    [
+        [c0[0], c0[1], c0[2], 0.0],
+        [c1[0], c1[1], c1[2], 0.0],
+        [c2[0], c2[1], c2[2], 0.0],
+        [sx, sy, sz, 1.0],
+    ]
+}
+
+#[cfg(test)]
+mod eased_pose_tests {
+    use super::*;
+
+    fn quarter_turn_about_z() -> Matrix {
+        [
+            [0.0, 1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [5.0, 0.0, 0.0, 1.0],
+        ]
+    }
+
+    #[test]
+    fn the_ends_are_the_two_poses() {
+        let to = quarter_turn_about_z();
+        assert_eq!(eased_pose(&IDENTITY, &to, [1.0, 2.0, 3.0], 1.0), to);
+        let start = eased_pose(&IDENTITY, &to, [1.0, 2.0, 3.0], 0.0);
+        for r in 0..4 {
+            for c in 0..4 {
+                assert!((start[r][c] - IDENTITY[r][c]).abs() < 1e-12, "{start:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_middle_is_half_the_turn_with_the_centre_on_its_line() {
+        let to = quarter_turn_about_z();
+        let centre = [1.0, 2.0, 3.0];
+        let e = 1.0 - 0.5_f64 * 0.5 * 0.5;
+        let m = eased_pose(&IDENTITY, &to, centre, 0.5);
+        let angle = e * std::f64::consts::FRAC_PI_2;
+        assert!(
+            (m[0][0] - crate::det::cos(angle)).abs() < 1e-12
+                && (m[0][1] - crate::det::sin(angle)).abs() < 1e-12,
+            "{m:?}"
+        );
+        let (a, b) = (apply_point(&IDENTITY, centre), apply_point(&to, centre));
+        let at = apply_point(&m, centre);
+        for i in 0..3 {
+            assert!((at[i] - (a[i] + (b[i] - a[i]) * e)).abs() < 1e-12, "{at:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod turned_about_axis_tests {
+    use super::*;
+
+    /// A turn about the line through (5, 0, 0) along Z leaves that line where it was; the same
+    /// turn about the origin moves it, and so does a shift along X.
+    #[test]
+    fn only_a_turn_about_the_line_keeps_it() {
+        let (on, dir) = ([5.0, 0.0, 0.0], [0.0, 0.0, 2.0]);
+        let about_line = rotation(on, dir, 1.0);
+        let about_origin = rotation([0.0; 3], dir, 1.0);
+        assert!(about_line.is_ok_and(|m| turned_about_axis(&IDENTITY, &m, on, dir, 50.0, 1e-9)));
+        assert!(about_origin.is_ok_and(|m| !turned_about_axis(&IDENTITY, &m, on, dir, 50.0, 1e-6)));
+        let shifted = translation([0.01, 0.0, 0.0]);
+        assert!(shifted.is_ok_and(|m| !turned_about_axis(&IDENTITY, &m, on, dir, 50.0, 1e-3)));
+        assert!(!turned_about_axis(
+            &IDENTITY, &IDENTITY, on, [0.0; 3], 50.0, 1e-3
+        ));
+    }
+
+    /// Both placements may move the body: only how the second differs from the first counts.
+    #[test]
+    fn a_common_placement_cancels() {
+        let (on, dir) = ([0.0, 3.0, 0.0], [1.0, 0.0, 0.0]);
+        let place = rotation([1.0, 2.0, 3.0], [0.0, 1.0, 1.0], 0.7);
+        let turn = rotation(on, dir, 2.5);
+        let (Ok(place), Ok(turn)) = (place, turn) else {
+            panic!("rotations")
+        };
+        let turned = concat(&turn, &place);
+        assert!(
+            turned_about_axis(&place, &turned, on, dir, 20.0, 1e-9),
+            "{turned:?}"
+        );
+    }
 }

@@ -108,9 +108,14 @@ pub trait RecordEval {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Unavailable;
 
-/// The curve or surface [`Unavailable`] never makes.
+/// The curve [`Unavailable`] never makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NoEval {}
+
+/// The surface [`Unavailable`] never makes: a type of its own, so a caller with both eval traits
+/// in scope reads a curve's `point` and a surface's `point` unambiguously, as in a kernel's build.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NoSurfaceEval {}
 
 impl CurveEval for NoEval {
     fn point(&self, _: f64) -> Option<Vec3> {
@@ -121,7 +126,7 @@ impl CurveEval for NoEval {
     }
 }
 
-impl SurfaceEval for NoEval {
+impl SurfaceEval for NoSurfaceEval {
     fn point(&self, _: [f64; 2]) -> Option<Vec3> {
         match *self {}
     }
@@ -144,11 +149,11 @@ impl SurfaceEval for NoEval {
 
 impl RecordEval for Unavailable {
     type Curve = NoEval;
-    type Surface = NoEval;
+    type Surface = NoSurfaceEval;
     fn curve(&self, _: &Curve) -> Result<NoEval, EvalRefused> {
         Err(EvalRefused::Unavailable)
     }
-    fn surface(&self, _: &Surface) -> Result<NoEval, EvalRefused> {
+    fn surface(&self, _: &Surface) -> Result<NoSurfaceEval, EvalRefused> {
         Err(EvalRefused::Unavailable)
     }
 }

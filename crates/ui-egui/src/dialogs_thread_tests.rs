@@ -12,7 +12,7 @@ use solidcraft_theme::Tokens;
 /// every row without scrolling the fields.
 fn shaft() -> Harness {
     let mut h = Harness::new();
-    h.call("ui.resize", json!({"width":1600,"height":1400}));
+    h.call("ui.resize", json!({"width":1600,"height":1600}));
     h.app.home.open = false;
     h.app.run("solid.cylinder", json!({"radius":4,"height":10})).unwrap();
     h.app.session.selection = vec![thread_face(&h.app, "Body1")];
@@ -45,7 +45,7 @@ fn click(h: &mut Harness, handles: &[&str]) {
     h.frames(2);
 }
 
-fn choose(h: &mut Harness, row: &str, choice: &str) {
+pub(crate) fn choose(h: &mut Harness, row: &str, choice: &str) {
     click(h, &[&format!("dialog:{row}"), &format!("dialog:{row}:{choice}")]);
 }
 
@@ -222,6 +222,53 @@ fn cosmetic_thread_clears_fade_even_when_ends_are_collapsed() {
     assert!(params(&h).get("ease_out").is_none());
     choose(&mut h, "End", "ui.fade");
     assert_eq!(params(&h)["ease_out"], "standard", "the previous explicit fade length must not return");
+}
+
+/// A full taper still has a direction. The selected rim is optional, reaches the modelled
+/// preview and the command, and can be changed when the thread is edited (#33154).
+#[test]
+fn a_full_taper_thread_keeps_its_start_side_through_preview_and_edit() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1400}));
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner":[-30,-30,0],"length":60,"width":60,"height":20,"body_name":"Plate"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base":[0,0,-1],"radius":10,"height":22,"operation":"cut","targets":["Plate"]})).unwrap();
+    h.app.session.selection = vec![thread_face(&h.app, "Plate")];
+    h.step(&json!({"start":"solid.thread"})).unwrap();
+    h.frames(2);
+    type_in(&mut h, "Designation", "1/2-14 NPT");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Cylindrical face", START_END]);
+    assert_eq!(d.active, 0, "the optional pick does not take the next click");
+    assert!(params(&h).get("from").is_none(), "without a rim the face pick still decides");
+
+    let pick_rim = |h: &mut Harness, z: f64| {
+        let at = scenario::rect_of(&format!("dialog:field:{START_END}")).expect("Start side picker").center();
+        h.step(&json!({"click":[at.x,at.y]})).unwrap();
+        let rim = edge_sel(&h.app.session, Vec3::new(10.0, 0.0, z)).unwrap();
+        let d = h.app.dialog.as_mut().unwrap();
+        assert_eq!(d.active, 1);
+        d.pick(&h.app.session, rim);
+        h.frames(2);
+    };
+    pick_rim(&mut h, 20.0);
+    let p = params(&h);
+    assert_eq!(p["from"], json!([10.0, 0.0, 20.0]));
+    assert!(p.get("extent").is_none() && p.get("length").is_none());
+    let mut preview = h.app.dialog.take().unwrap();
+    preview.extra.insert("modeled".into(), json!(true));
+    let commands = crate::dialogs::preview_commands(&h.app, &preview).unwrap();
+    let [(command, args)] = commands.as_slice() else { panic!("expected one thread preview: {commands:?}") };
+    assert_eq!(command, "solid.thread");
+    assert_eq!(args["modeled"], true);
+    assert_eq!(args["from"], p["from"]);
+
+    let id = h.app.run("solid.thread", p).unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(id);
+    h.frames(2);
+    assert_eq!(params(&h)["params"]["from"], json!([10.0, 0.0, 20.0]));
+    pick_rim(&mut h, 0.0);
+    assert_eq!(params(&h)["params"]["from"], json!([10.0, 0.0, 0.0]));
 }
 
 /// The picks: the end the thread starts from, and a plane or a face to run up to.
@@ -434,10 +481,23 @@ fn pipe_forms_size_the_face_with_one_start_turning_one_way() {
     let mut h = open(true);
     choose_listed(&mut h, "thread.series", "thread.series.bspt_r");
     assert_eq!(size(&h), "Rc 1/2", "ISO 7-1 writes the internal taper thread Rc");
+    let has_side = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs.iter().any(|i| i.label == START_END);
+    assert!(has_side(&h), "the automatic Rc size is tapered");
+    let mut automatic = params(&h);
+    assert!(automatic.get("designation").is_none());
     choose_listed(&mut h, "Size", "Rp 1/2");
     assert_eq!(size(&h), "Rp 1/2");
+    assert!(!has_side(&h), "Rp in the same series is parallel");
     let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
     h.app.session.execute(&cmd, &p).unwrap_or_else(|e| panic!("Rp 1/2 in its hole: {e}"));
+
+    // An automatic thread must recover its start before the dialog refills the picks.
+    let mut h = open(true);
+    automatic["from"] = json!([9.2, 0.0, 12.0]);
+    let id = h.app.run("solid.thread", automatic).unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(id);
+    h.frames(2);
+    assert_eq!(params(&h)["params"]["from"], json!([9.2, 0.0, 12.0]));
 }
 
 /// The face's size follows the form.
@@ -630,6 +690,103 @@ fn ordinary_thread_face_clicks_replace_the_previous_face() {
     }
 }
 
+/// Three 8 mm shafts along x (0, 30, 60), the view fitted, and the Thread window open with no
+/// face in it.
+fn three_shafts_thread() -> Harness {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    for (name, x) in [("First", 0.0), ("Second", 30.0), ("Third", 60.0)] {
+        h.app.run("solid.cylinder", json!({"base":[x,0,0],"radius":4,"height":10,"body_name":name})).unwrap();
+    }
+    h.call("ui.view", json!({"view":"home"}));
+    h.call("ui.view", json!({"view":"fit"}));
+    h.app.session.selection.clear();
+    h.step(&json!({"start":"solid.thread"})).unwrap();
+    h.frames(2);
+    h
+}
+
+/// The bodies of the Thread window's faces, and whether the input takes several.
+fn thread_faces(h: &Harness) -> (Vec<String>, bool) {
+    let d = h.app.dialog.as_ref().unwrap();
+    let bodies = d.inputs[0]
+        .items
+        .iter()
+        .map(|s| match s {
+            Sel::Face { body, .. } => body.clone(),
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    (bodies, d.inputs[0].multi)
+}
+
+/// A click in the view on the side of the shaft at `x`, with `modifier` held.
+fn click_shaft(h: &mut Harness, x: f64, modifier: Option<&str>) -> (Vec<String>, bool) {
+    let mut step = json!({"click": {"world": [x, -4.0, 5.0]}});
+    if let Some(m) = modifier {
+        step[m] = json!(true);
+    }
+    h.step(&step).unwrap();
+    thread_faces(h)
+}
+
+fn names(bodies: &[&str]) -> Vec<String> {
+    bodies.iter().map(|b| b.to_string()).collect()
+}
+
+/// Ctrl+click and Shift+click on another shaft in the view add its face to the open Thread
+/// window, as a box with the add key does, so one Thread threads them all; a plain click still
+/// replaces the one face (#29692). An add click of the first face, or of the face already in,
+/// keeps a single-face thread.
+#[test]
+fn an_add_click_in_the_view_adds_a_face_to_the_open_thread() {
+    let mut h = three_shafts_thread();
+    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["First"]), false), "the first face, even with Ctrl");
+    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["First"]), false), "the same face stays");
+    assert_eq!(click_shaft(&mut h, 30.0, None), (names(&["Second"]), false), "a plain click replaces the face");
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["single_face_selection"], true);
+    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["Second", "First"]), true));
+    assert_eq!(click_shaft(&mut h, 60.0, Some("shift")), (names(&["Second", "First", "Third"]), true));
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    let bodies: Vec<&str> = commands[0].1["faces"].as_array().unwrap().iter().map(|f| f["body"].as_str().unwrap()).collect();
+    assert_eq!(bodies, ["Second", "First", "Third"]);
+    assert!(commands[0].1.get("single_face_selection").is_none());
+    // A face already in comes out again on an add click.
+    assert_eq!(click_shaft(&mut h, 0.0, Some("ctrl")), (names(&["Second", "Third"]), true));
+    crate::dialogs::cancel(&mut h.app);
+}
+
+/// An add pick the face input refuses (an edge) leaves the one face single, so the next plain
+/// click still replaces it (#29692).
+#[test]
+fn a_refused_add_pick_keeps_the_thread_to_one_face() {
+    let mut h = three_shafts_thread();
+    assert_eq!(click_shaft(&mut h, 0.0, None), (names(&["First"]), false));
+    let edge = edge_sel(&h.app.session, Vec3::new(34.0, 0.0, 10.0)).unwrap();
+    let mut d = h.app.dialog.take().unwrap();
+    d.add_thread_face(&h.app.session, &edge);
+    h.app.dialog = Some(d);
+    assert_eq!(thread_faces(&h), (names(&["First"]), false));
+    assert_eq!(click_shaft(&mut h, 30.0, None), (names(&["Second"]), false));
+    crate::dialogs::cancel(&mut h.app);
+}
+
+/// A face chosen with the add key from the Select Other list adds to Thread's faces, as an add
+/// click in the view does (#29692).
+#[test]
+fn a_face_added_from_select_other_joins_the_threads_faces() {
+    let mut h = three_shafts_thread();
+    assert_eq!(click_shaft(&mut h, 0.0, None), (names(&["First"]), false));
+    h.step(&json!({"hold": {"world": [30.0, -4.0, 5.0]}})).unwrap();
+    let rows = crate::select_other::describe(&h.app)["rows"].clone();
+    let row =
+        rows.as_array().unwrap().iter().position(|r| r["sel"]["type"] == "face" && r["sel"]["body"] == "Second").unwrap_or_else(|| panic!("{rows}"));
+    crate::select_other::choose(&mut h.app, row, true, false).unwrap();
+    assert_eq!(thread_faces(&h), (names(&["First", "Second"]), true));
+    crate::dialogs::cancel(&mut h.app);
+}
+
 /// A Ø150 shaft, past ISO metric coarse's last size, takes the size the thread service fits to it
 /// automatically, as any face does: ISO 261's 150 mm size at its coarsest pitch, 8 mm (ISO 261
 /// lists 8, 6, 4, 3 and 2 mm at 150 mm), M150x8. The next face's automatic size replaces it, while
@@ -698,9 +855,9 @@ fn thread_box_selection_keeps_one_face_until_explicit_add() {
         d.take_box(&h.app.session, picks[2..].to_vec(), false);
         assert_eq!(d.inputs[0].items, picks[2..]);
         // Start/Up To inputs keep their existing single-selection contract.
-        let Kind::Thread { options, .. } = &mut d.kind else { panic!("Thread") };
+        let Kind::Thread { options, designation, .. } = &mut d.kind else { panic!("Thread") };
         options.extent = UP_TO_EXTENT;
-        sync_inputs(&mut d.inputs, &mut d.active, options, &h.app.session.doc, &mut Default::default());
+        sync_inputs(&mut d.inputs, &mut d.active, options, designation, &h.app.session.doc, &mut Default::default());
         let up_to = d.inputs.iter().position(|i| i.label == UP_TO).unwrap();
         d.active = up_to;
         d.take_box(&h.app.session, picks[..2].to_vec(), false);
@@ -1134,14 +1291,14 @@ fn an_offset_is_sent_only_when_typed_and_asks_for_the_start_end() {
     let mut p = json!({});
     put_params(&mut p, "", &o, &[]);
     assert_eq!(p.get("offset"), None, "{p}");
-    assert!(!o.starts_at_an_end(&doc));
+    assert!(!o.starts_at_an_end(&doc, "M8"));
     for none in ["  ", "0", "0 mm", "0 in", "lead_in"] {
         o.offset = none.into();
-        assert!(!o.has_offset(&doc) && !o.starts_at_an_end(&doc), "`{none}` is no offset");
+        assert!(!o.has_offset(&doc) && !o.starts_at_an_end(&doc, "M8"), "`{none}` is no offset");
     }
     for given in ["4 mm", "-1 mm", "no_such_param"] {
         o.offset = given.into();
-        assert!(o.has_offset(&doc) && o.starts_at_an_end(&doc), "`{given}` is an offset");
+        assert!(o.has_offset(&doc) && o.starts_at_an_end(&doc, "M8"), "`{given}` is an offset");
     }
     o.offset = "4 mm".into();
     let mut p = json!({});
@@ -1202,6 +1359,18 @@ fn an_offset_typed_in_an_inch_design_is_inches() {
     h.frames(2);
     type_in(&mut h, "Offset", "0.1");
     assert_eq!(params(&h)["offset"], "0.1 in");
+}
+
+/// #4087 (review): a clearance is a length like the offset, so a bare number in an inch design is
+/// inches (sent with its unit), not millimetres.
+#[test]
+fn a_clearance_typed_in_an_inch_design_is_inches() {
+    let mut h = shaft();
+    h.app.run("document.units", json!({ "units": "in" })).unwrap();
+    h.frames(2);
+    click(&mut h, &["dialog:Modeled"]);
+    type_in(&mut h, "ui.thread_clearance", "0.01");
+    assert_eq!(params(&h)["clearance"], "0.01 in");
 }
 
 /// A tapped hole's Series row offers the thread catalogue's Unified series beside UNC and UNF:

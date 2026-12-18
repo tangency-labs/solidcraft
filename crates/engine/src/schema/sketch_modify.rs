@@ -44,7 +44,7 @@ use super::check::whole;
 use super::motion::require;
 use super::sketch_ends::SketchTarget;
 use super::sketch_shapes::Created;
-use super::types::{Direction2, LengthExpr, Move2, Point2, Point3, StringList};
+use super::types::{Direction2, LengthExpr, Move2, Move3, Point2, Point3, StringList};
 use crate::params::{self, expr, num, str_};
 
 /// The most copies a pattern makes, as `sketch.pattern.*` and the handlers' limits have it.
@@ -428,7 +428,10 @@ pub struct BreakParams {
     #[schemars(with = "Point2")]
     pub at: Option<Vec2>,
     /// Positions to break at, 1 to 1000, in mm, projected onto the curve; duplicates are
-    /// merged. When this key is there, `at` is not used.
+    /// merged. A position on a point already held on the curve, such as a Divide Curve point,
+    /// ends both pieces on that point; on a line or arc this includes a point held at another
+    /// line's middle, such as a center rectangle's centre. When this key is there, `at` is not
+    /// used.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<Point2>", length(max = 1000))]
     pub points: Option<Vec<Vec2>>,
@@ -563,6 +566,10 @@ impl ExtendParams {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = fillet_required)]
 pub struct FilletParams {
+    /// Pick on a circle: the side retained when rounding it with a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Point2")]
+    pub at: Option<Vec2>,
     /// The radius: a number in mm or a length expression, above 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "LengthExpr")]
@@ -596,7 +603,8 @@ impl FilletParams {
             Some(_) => return Err("`end` must be \"start\" or \"end\"".into()),
         };
         let sketch = sketch_of(p)?;
-        Ok(FilletParams { radius, corners, end, sketch })
+        let at = p.get("at").map(|_| params::req_vec2("sketch.fillet", p, "at").map_err(|e| e.to_string())).transpose()?;
+        Ok(FilletParams { at, radius, corners, end, sketch })
     }
 }
 
@@ -773,6 +781,14 @@ pub struct OffsetParams {
     /// false.
     #[serde(default)]
     pub construction: Option<bool>,
+    /// The name of the parameter that holds `distance` and drives the offset. Default: a
+    /// generated name.
+    #[serde(default)]
+    pub param: Option<String>,
+    /// The name of the parameter that holds `distance2`, which it needs. Default: a generated
+    /// name.
+    #[serde(default)]
+    pub param2: Option<String>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
@@ -805,6 +821,15 @@ fn length(p: &Value, key: &str) -> Read<Option<Expr>> {
     }
 }
 
+/// `key` as the offset reads a parameter's name: text, and `null` is left out.
+fn name_or_null(p: &Value, key: &str) -> Read<Option<String>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("`{key}` must be a parameter name (a string)")),
+    }
+}
+
 impl OffsetParams {
     fn read(p: &Value) -> Read<Self> {
         let curves = names(p, "curves")?;
@@ -828,8 +853,10 @@ impl OffsetParams {
         let distance2 = length(p, "distance2")?;
         let instances = Self::instances(p)?;
         let construction = flag(p, "construction")?;
+        let param = name_or_null(p, "param")?;
+        let param2 = name_or_null(p, "param2")?;
         let sketch = sketch_of(p)?;
-        Ok(OffsetParams { curves, distance, side, chain, flip, direction, symmetric, distance2, instances, construction, sketch })
+        Ok(OffsetParams { curves, distance, side, chain, flip, direction, symmetric, distance2, instances, construction, param, param2, sketch })
     }
 
     /// `instances`, as `offset_instances` reads it before it looks at the design: a number is a
@@ -977,17 +1004,68 @@ pub struct MoveParams {
     /// Default: 0.
     #[serde(default)]
     pub z: Option<f64>,
+    /// Rigid world-space Move/Copy, instead of `translate`, `angle`, `center` and `z`.
+    /// Off-plane results become 3D curves. A move releases their planar constraints;
+    /// a copy keeps the originals and their constraints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SpatialMoveParams")]
+    pub spatial: Option<SpatialMoveParams>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
 }
 
+/// Translation and pivot are in world millimetres. The rotation is in degrees, first about
+/// world X, then Y, then Z through `center`, followed by `translate`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct SpatialMoveParams {
+    /// The world offset [dx, dy, dz] in mm, applied after rotation. Default: zero.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Move3")]
+    pub translate: Option<Move3>,
+    /// Right-handed turns about world X, Y and Z in degrees. Default: zero.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "spatial_angles_schema")]
+    pub rotation: Option<Point3>,
+    /// The world pivot [x, y, z] in mm. Default: the world origin.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Point3")]
+    pub center: Option<Point3>,
+}
+
+fn spatial_angles_schema(generator: &mut SchemaGenerator) -> Schema {
+    let mut schema = Point3::json_schema(generator);
+    schema.insert("description".into(), json!("Three world-axis rotation angles [x, y, z] in degrees."));
+    schema
+}
+
+const SPATIAL_LEGACY_FIELDS: [&str; 4] = ["translate", "angle", "center", "z"];
+
+impl SpatialMoveParams {
+    pub(crate) fn read(p: &Value) -> Read<Option<Self>> {
+        let Some(value) = p.get("spatial") else { return Ok(None) };
+        if !value.is_object() {
+            return Err("`spatial` must be an object".into());
+        }
+        if SPATIAL_LEGACY_FIELDS.iter().any(|key| p.get(key).is_some()) {
+            return Err("give world movement in `spatial`, without `translate`, `angle`, `center` or `z` at the top level".into());
+        }
+        serde_json::from_value(value.clone()).map(Some).map_err(|e| e.to_string())
+    }
+}
+
 fn move_required(schema: &mut Schema) {
     require(schema, "entities");
+    // Advertise the same exclusion that the command applies in every parameter-check mode.
+    let legacy: Vec<_> = SPATIAL_LEGACY_FIELDS.iter().map(|key| json!({"required": ["spatial", key]})).collect();
+    schema.insert("not".into(), json!({"anyOf": legacy}));
 }
 
 impl MoveParams {
     fn read(p: &Value) -> Read<Self> {
+        let spatial = SpatialMoveParams::read(p)?;
         let translate = point(p, "translate", "`translate` must be a move [x, y]")?;
         let angle = number(p, "angle", "`angle` must be finite")?;
         let copy = flag(p, "copy")?;
@@ -996,7 +1074,7 @@ impl MoveParams {
         let sketch = sketch_of(p)?;
         let center = point_or_id(p, "center")?;
         let z = number(p, "z", "`z` must be a distance in mm")?;
-        Ok(MoveParams { entities, translate, angle, center, copy, rotate_constraints, z, sketch })
+        Ok(MoveParams { entities, translate, angle, center, copy, rotate_constraints, z, spatial, sketch })
     }
 }
 
@@ -1779,6 +1857,13 @@ pub struct MoveResult {
     /// vertical ones it could not keep, as `{id, kind}`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added: Vec<Value>,
+    /// Planar entities converted to 3D curves by the spatial form, or the new IDs of their
+    /// copies. Already drawn 3D curves are not listed here. Absent for the legacy form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted: Option<Vec<String>>,
+    /// Number of released planar constraints for the spatial form. A copy releases none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_constraints: Option<usize>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.

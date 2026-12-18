@@ -6,6 +6,7 @@ use solidcraft_doc::expr::Kind;
 use solidcraft_doc::{BodyName, Dir, FacePick, FeatureKind, Position};
 
 use super::CommandSpec;
+use super::features::built_length;
 use crate::params::{bad, req_expr, str_};
 use crate::schema::dogbone::{DogboneParams, DogboneResult, DogboneSkip};
 use crate::schema::{TypedContract, output_schema_for};
@@ -37,7 +38,7 @@ fn dogbone(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let diameter = req_expr(cmd, p, "diameter")?;
     super::features::check_expr(s, &diameter, Kind::Length, cmd, "diameter")?;
-    let d = s.doc.eval(&diameter, Kind::Length).map_err(|e| bad(cmd, format!("diameter: {e}")))?;
+    let d = built_length(s, &diameter).map_err(|e| bad(cmd, format!("diameter: {e}")))?;
     if !(d.is_finite() && d > 0.0 && d <= MAX_LENGTH) {
         return Err(bad(cmd, format!("`diameter` must be more than 0 and at most {MAX_LENGTH} mm")));
     }
@@ -55,7 +56,7 @@ fn dogbone(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(cmd, "`gap` is for the minimal style"));
         }
         super::features::check_expr(s, g, Kind::Length, cmd, "gap")?;
-        let v = s.doc.eval(g, Kind::Length).map_err(|e| bad(cmd, format!("gap: {e}")))?;
+        let v = built_length(s, g).map_err(|e| bad(cmd, format!("gap: {e}")))?;
         if !(v.is_finite() && (0.0..=MAX_LENGTH).contains(&v)) {
             return Err(bad(cmd, format!("`gap` must be at least 0 and at most {MAX_LENGTH} mm")));
         }

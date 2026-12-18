@@ -139,9 +139,11 @@ impl Walk for crate::document::CellGridMode {}
 impl Walk for solidcraft_feature_cell_grid::data::CellShape {}
 impl Walk for solidcraft_feature_cell_grid::data::DotGrid {}
 impl Walk for solidcraft_feature_cell_grid::data::Clip {}
+impl Walk for solidcraft_feature_cell_grid::living_hinge::data::HingeClip {}
 impl Walk for crate::document::FilletFit {}
 impl Walk for crate::document::FilletCorner {}
 impl Walk for crate::document::FilletTurn {}
+impl Walk for crate::document::FilletOverflow {}
 impl Walk for crate::dogbone::DogboneStyle {}
 impl Walk for crate::dogbone::DogboneSide {}
 impl Walk for crate::document::TabSlotRelief {}
@@ -159,6 +161,8 @@ impl Walk for crate::document::CoilEndCut {}
 impl Walk for crate::document::ThinSide {}
 impl Walk for crate::document::PickedPlacement {}
 impl Walk for crate::document::ExtendMode {}
+impl Walk for crate::document::NetCounts {}
+impl Walk for crate::document::NetContinuity {}
 impl Walk for crate::document::SplitSheet {}
 impl Walk for crate::document::RuledMode {}
 impl Walk for crate::document::RuledCorners {}
@@ -658,7 +662,7 @@ impl GeoRef {
             Self::Axis { feature } | Self::ConstructPoint { feature } => f(Ref::Feature(feature)),
             Self::Plane { plane } => plane.walk_feature_refs(f, depth + 1),
             Self::Snap { of, .. } => of.walk_feature_refs(f, depth + 1),
-            Self::PlacedEdge { body, .. } => f(Ref::Body(body)),
+            Self::PlacedEdge { body, .. } | Self::Face { body: Some(body), .. } => f(Ref::Body(body)),
             Self::Point { .. }
             | Self::Datum { .. }
             | Self::Origin
@@ -680,7 +684,7 @@ impl GeoRef {
             Self::Axis { feature } | Self::ConstructPoint { feature } => f(Ref::Feature(feature)),
             Self::Plane { plane } => plane.walk_feature_refs_mut(f, depth + 1),
             Self::Snap { of, .. } => of.walk_feature_refs_mut(f, depth + 1),
-            Self::PlacedEdge { body, .. } => f(Ref::Body(body)),
+            Self::PlacedEdge { body, .. } | Self::Face { body: Some(body), .. } => f(Ref::Body(body)),
             Self::Point { .. }
             | Self::Datum { .. }
             | Self::Origin
