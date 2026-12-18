@@ -49,7 +49,7 @@ use super::{NetSurface, CLOSE_ABSOLUTE, CLOSE_RELATIVE, MAX_DEPTH, MAX_PIECES, O
 use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::V3;
-use crate::blend::fillet_section::station::{ders_basis, knot, span, Nurbs};
+use crate::blend::fillet_section::station::{knot, span, Nurbs};
 use crate::kernel::Kernel;
 use crate::math::Point2;
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -218,6 +218,21 @@ fn linear_preimage(
 
 /// `1 / j!` enclosed.
 pub(super) fn inverse_factorial(j: usize) -> Ivl {
+    static TABLE: std::sync::OnceLock<[Ivl; 17]> = std::sync::OnceLock::new();
+    let table = TABLE.get_or_init(|| {
+        let mut arr = [Ivl::from(1.0); 17];
+        let mut f = Ivl::from(1.0);
+        for (k, slot) in arr.iter_mut().enumerate() {
+            if k >= 2 {
+                f = f * Ivl::from(k as f64);
+            }
+            *slot = Ivl::from(1.0) / f;
+        }
+        arr
+    });
+    if let Some(&val) = table.get(j) {
+        return val;
+    }
     let mut f = Ivl::from(1.0);
     for i in 2..=j {
         f = f * Ivl::from(i as f64);
@@ -229,16 +244,22 @@ pub(super) fn inverse_factorial(j: usize) -> Ivl {
 /// knot span `k` of `cn` (exact: the span's polynomial has degree `cn.p`).
 pub(super) fn curve_taylor(cn: &NurbsCurve, k: usize, m: f64) -> [Poly; 4] {
     let p = cn.p;
-    let ders = ders_basis(&cn.u, k, p, Ivl::from(m), p);
+    let p_len = p + 1;
+    let mut stack = [zero(); 8 * 8];
+    let mut heap = Vec::new();
+    let buf: &mut [Ivl] = if p <= 7 {
+        stack.get_mut(..p_len * p_len).unwrap_or(&mut [])
+    } else {
+        heap.resize(p_len * p_len, zero());
+        &mut heap
+    };
+    crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice(&cn.u, k, p, Ivl::from(m), p, buf);
     let mut out: [Poly; 4] = std::array::from_fn(|_| vec![zero(); p + 1]);
     for j in 0..=p {
         let f = inverse_factorial(j);
+        let row_off = j * p_len;
         for i in 0..=p {
-            let n = ders
-                .get(j)
-                .and_then(|r| r.get(i))
-                .copied()
-                .unwrap_or_else(zero);
+            let n = buf.get(row_off + i).copied().unwrap_or_else(zero);
             let base = (k + i).checked_sub(p).map(|c| 4 * c);
             for (comp, o) in out.iter_mut().enumerate() {
                 let w = base
@@ -352,8 +373,39 @@ fn cell_quotient(
     w: &[Poly; 4],
 ) -> CellQuotient {
     let (p, q) = (net.p, net.q);
-    let nu = ders_basis(&net.u, ku, p, Ivl::from(u0), p);
-    let nv = ders_basis(&net.v, kv, q, Ivl::from(v0), q);
+    let (p_len, q_len) = (p + 1, q + 1);
+    let mut nu_stack = [zero(); 8 * 8];
+    let mut nv_stack = [zero(); 8 * 8];
+    let mut nu_heap = Vec::new();
+    let mut nv_heap = Vec::new();
+    let nu_buf: &mut [Ivl] = if p <= 7 {
+        nu_stack.get_mut(..p_len * p_len).unwrap_or(&mut [])
+    } else {
+        nu_heap.resize(p_len * p_len, zero());
+        &mut nu_heap
+    };
+    let nv_buf: &mut [Ivl] = if q <= 7 {
+        nv_stack.get_mut(..q_len * q_len).unwrap_or(&mut [])
+    } else {
+        nv_heap.resize(q_len * q_len, zero());
+        &mut nv_heap
+    };
+    crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice(
+        &net.u,
+        ku,
+        p,
+        Ivl::from(u0),
+        p,
+        nu_buf,
+    );
+    crate::nurbs::curve_enclosure::ders_basis_ivl_into_slice(
+        &net.v,
+        kv,
+        q,
+        Ivl::from(v0),
+        q,
+        nv_buf,
+    );
     let [wu, wv, _, ww] = w;
     let uu = sub(wu, &mul(&[Ivl::from(u0)], ww));
     let vv = sub(wv, &mul(&[Ivl::from(v0)], ww));
@@ -368,21 +420,15 @@ fn cell_quotient(
     let (up, vp, wp) = (powers(&uu, p), powers(&vv, q), powers(ww, p + q));
     let mut h: [Poly; 4] = std::array::from_fn(|_| Vec::new());
     for a in 0..=p {
+        let nu_row = a * p_len;
         for b in 0..=q {
+            let nv_row = b * q_len;
             let f = inverse_factorial(a) * inverse_factorial(b);
             let mut s = [zero(); 4];
             for i in 0..=p {
+                let na = nu_buf.get(nu_row + i).copied().unwrap_or_else(zero);
                 for j in 0..=q {
-                    let na = nu
-                        .get(a)
-                        .and_then(|r| r.get(i))
-                        .copied()
-                        .unwrap_or_else(zero);
-                    let nb = nv
-                        .get(b)
-                        .and_then(|r| r.get(j))
-                        .copied()
-                        .unwrap_or_else(zero);
+                    let nb = nv_buf.get(nv_row + j).copied().unwrap_or_else(zero);
                     let li = (ku + i)
                         .checked_sub(p)
                         .zip((kv + j).checked_sub(q))
@@ -606,11 +652,21 @@ struct Reparam {
 /// where a weight vanishes.
 fn point_and_tangent(cn: &NurbsCurve, t: f64) -> Option<([f64; 3], [f64; 3])> {
     let k = span(&cn.u, cn.p, cn.n, t);
-    let ders = ders_basis(&cn.u, k, cn.p, t, 1);
+    let p_len = cn.p + 1;
+    let mut stack = [0.0_f64; 2 * 8];
+    let mut heap = Vec::new();
+    let buf: &mut [f64] = if cn.p <= 7 {
+        stack.get_mut(..2 * p_len)?
+    } else {
+        heap.resize(2 * p_len, 0.0);
+        &mut heap
+    };
+    crate::nurbs::curve_enclosure::ders_basis_into_slice(&cn.u, k, cn.p, t, 1, buf);
     let mut a = [[0.0_f64; 4]; 2];
     for (d, row) in a.iter_mut().enumerate() {
+        let row_off = d * p_len;
         for i in 0..=cn.p {
-            let n = ders.get(d).and_then(|r| r.get(i)).copied()?;
+            let n = buf.get(row_off + i).copied()?;
             let base = 4 * (k + i).checked_sub(cn.p)?;
             for (comp, x) in row.iter_mut().enumerate() {
                 *x += n * cn.pw.get(base + comp).copied()?;

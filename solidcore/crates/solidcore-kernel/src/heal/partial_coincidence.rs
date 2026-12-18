@@ -748,6 +748,44 @@ fn bounded_curve_distance_within(
     r2: [f64; 2],
     tol: f64,
 ) -> Result<Option<f64>> {
+    // Fast lower-bound rejection before trimming/shifting/interval bounding:
+    // 1. Both uniform (`bounds::curves`) and monotone piecewise (`certified_piecewise_curve_distance`)
+    //    pairings map endpoints `r1[0] <-> r2[0]` and `r1[1] <-> r2[1]`.
+    // 2. By the convex-hull property of positive-weight B-splines and lines, any sample point on
+    //    one curve farther than `tol` from the other curve's control-point AABB proves no
+    //    parameterization can achieve distance `<= tol`.
+    if tol.is_finite() && tol >= 0.0 {
+        let guard_tol = tol * (1.0 + 1e-6) + 1e-12;
+        if let (Ok(a0), Ok(b0)) = (c1.evaluate_point(k, r1[0]), c2.evaluate_point(k, r2[0])) {
+            let d0 = a0.distance(b0);
+            if d0.is_finite() && d0 > guard_tol {
+                return Ok(Some(d0));
+            }
+        }
+        if let (Ok(a1), Ok(b1)) = (c1.evaluate_point(k, r1[1]), c2.evaluate_point(k, r2[1])) {
+            let d1 = a1.distance(b1);
+            if d1.is_finite() && d1 > guard_tol {
+                return Ok(Some(d1));
+            }
+        }
+        if let (Some((lo1, hi1)), Some((lo2, hi2))) = (
+            curve_convex_hull_box(k, c1, r1),
+            curve_convex_hull_box(k, c2, r2),
+        ) {
+            if let Ok(m1) = c1.evaluate_point(k, 0.5 * (r1[0] + r1[1])) {
+                let d = point_to_aabb_distance(m1, lo2, hi2);
+                if d.is_finite() && d > guard_tol {
+                    return Ok(Some(d));
+                }
+            }
+            if let Ok(m2) = c2.evaluate_point(k, 0.5 * (r2[0] + r2[1])) {
+                let d = point_to_aabb_distance(m2, lo1, hi1);
+                if d.is_finite() && d > guard_tol {
+                    return Ok(Some(d));
+                }
+            }
+        }
+    }
     if let Ok(origin) = c1.evaluate_point(k, r1[0]) {
         let origin_pt = Point3::new(origin.x, origin.y, origin.z);
         if let (Some((mut sc1, mut err1)), Some((mut sc2, mut err2))) = (
@@ -760,6 +798,28 @@ fn bounded_curve_distance_within(
             } else if let Some((elev, e_err)) = line_in_spline_basis(&sc2, &sc1)? {
                 sc2 = elev;
                 err2 += e_err;
+            }
+            if tol.is_finite() && tol >= 0.0 {
+                let guard_tol = tol * (1.0 + 1e-6) + err1 + err2 + 1e-12;
+                if let (Some((lo1, hi1)), Some((lo2, hi2))) = (
+                    curve_convex_hull_box(k, &sc1, [0.0, 1.0]),
+                    curve_convex_hull_box(k, &sc2, [0.0, 1.0]),
+                ) {
+                    for u in [0.5_f64, 0.25, 0.75] {
+                        if let Ok(p1) = sc1.evaluate_point(k, u) {
+                            let d = point_to_aabb_distance(p1, lo2, hi2);
+                            if d.is_finite() && d > guard_tol {
+                                return Ok(Some(d));
+                            }
+                        }
+                        if let Ok(p2) = sc2.evaluate_point(k, u) {
+                            let d = point_to_aabb_distance(p2, lo1, hi1);
+                            if d.is_finite() && d > guard_tol {
+                                return Ok(Some(d));
+                            }
+                        }
+                    }
+                }
             }
             if let Ok(d) = bounds::curves(&sc1, [0.0, 1.0], &sc2, [0.0, 1.0]) {
                 if d.is_finite() {
@@ -794,6 +854,60 @@ fn bounded_curve_distance_within(
     })
 }
 
+/// Exact axis-aligned convex-hull bounding box of a positive-weight B-spline or line segment on
+/// `range`, returning `None` for any curve kind or non-positive weight where the hull is not
+/// certified.
+fn curve_convex_hull_box(k: &Kernel, c: &Curve, range: [f64; 2]) -> Option<([f64; 3], [f64; 3])> {
+    use crate::nurbs::math::NOW;
+    match c.kind() {
+        CurveKind::BSpline(bs) => {
+            let nurb = bs.gw_nurb()?;
+            let cpts = nurb.cpts();
+            if cpts.is_empty() {
+                return None;
+            }
+            let mut lo = [f64::INFINITY; 3];
+            let mut hi = [f64::NEG_INFINITY; 3];
+            for p in cpts {
+                let w = if p.w == NOW { 1.0 } else { p.w };
+                if !(w.is_finite() && w > 0.0) {
+                    return None;
+                }
+                let coords = [p.x / w, p.y / w, p.z / w];
+                for ((l, h), x) in lo.iter_mut().zip(hi.iter_mut()).zip(coords) {
+                    if !x.is_finite() {
+                        return None;
+                    }
+                    *l = l.min(x);
+                    *h = h.max(x);
+                }
+            }
+            Some((lo, hi))
+        }
+        CurveKind::Line(_) => {
+            let a = c.evaluate_point(k, range[0]).ok()?;
+            let b = c.evaluate_point(k, range[1]).ok()?;
+            let lo = [a.x.min(b.x), a.y.min(b.y), a.z.min(b.z)];
+            let hi = [a.x.max(b.x), a.y.max(b.y), a.z.max(b.z)];
+            if lo.iter().chain(&hi).all(|x| x.is_finite()) {
+                Some((lo, hi))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Lower bound on Euclidean distance from `p` to an axis-aligned box `[lo, hi]`.
+#[inline]
+fn point_to_aabb_distance(p: Point3, lo: [f64; 3], hi: [f64; 3]) -> f64 {
+    let dx = (lo[0] - p.x).max(0.0).max(p.x - hi[0]);
+    let dy = (lo[1] - p.y).max(0.0).max(p.y - hi[1]);
+    let dz = (lo[2] - p.z).max(0.0).max(p.z - hi[2]);
+    (dx * dx + dy * dy + dz * dz).sqrt()
+}
+
 /// Bounds the distance between normalized `[0, 1]` curves `sc1` and `sc2` via an adaptive
 /// strictly monotone piecewise pairing `(u_i, v_i)` covering `[0, 1]` on both curves, so every
 /// sub-piece `[u_i, u_{i+1}] x [v_i, v_{i+1}]` is interval-certified via `bounds::curves`.
@@ -807,6 +921,20 @@ fn certified_piecewise_curve_distance(
     const INIT_N: usize = 32;
     const MAX_DEPTH: u32 = 4;
     const MAX_PIECES: usize = 2048;
+
+    // Exact convex-hull lower bound at the midpoint: every point of `sc2` lies inside its
+    // positive-weight control-point box, so if `sc1(0.5)` is strictly farther than `tol` from
+    // that box (with a generous rounding margin), no pairing can ever certify `<= tol`.
+    if let (Some((lo, hi)), Ok(mid_pt)) = (
+        curve_convex_hull_box(k, sc2, [0.0, 1.0]),
+        sc1.evaluate_point(k, 0.5),
+    ) {
+        let lb = point_to_aabb_distance(mid_pt, lo, hi);
+        let safe_lb = lb - 1e-12 * (1.0 + lb);
+        if safe_lb.is_finite() && !within(safe_lb, tol) {
+            return Ok(None);
+        }
+    }
 
     let mut us = Vec::new();
     let mut vs = Vec::new();
@@ -825,6 +953,15 @@ fn certified_piecewise_curve_distance(
         }
         let v_raw = closest_param_in_range(k, sc2, v_lo, v_hi, pt)?.unwrap_or(0.5 * (v_lo + v_hi));
         let v = clamp_range(v_raw, v_lo, v_hi);
+        // `(u, v)` remains a fixed piece endpoint across all subsequent subdivisions, so every
+        // certified interval upper bound on the adjacent pieces is at least `|sc1(u) - sc2(v)|`.
+        if let Ok(q) = sc2.evaluate_point(k, v) {
+            let d_pt = pt.distance(q);
+            let safe_d = d_pt - 1e-12 * (1.0 + d_pt);
+            if safe_d.is_finite() && !within(safe_d, tol) {
+                return Ok(None);
+            }
+        }
         us.push(u);
         vs.push(v);
         v_prev = v;
@@ -1487,16 +1624,32 @@ fn collect_pair_edgeuses(
 
 /// Folds an equal-endpoint consecutive pair `(eu_a, eu_b)` where both `e_a` and `e_b` bound the
 /// exact same two faces (`face` and `other_face`): removes both edges from both faces' loops,
-/// destroys `e_a` and `e_b`, and cleans up any orphaned tip vertex.
-fn fold_mutual_slit_pair(
-    k: &mut Kernel,
-    b: &mut Brep,
-    env: &mut NotifyEnv<'_>,
+/// Read-only plan for folding a mutual slit pair `(e_a, e_b)` shared by `face` and `other_face`.
+struct MutualSlitPlan {
+    face: FaceId,
+    loop_id: LoopId,
+    lu0: LoopuseId,
+    face_eus: [EdgeuseId; 4],
+    other_face: FaceId,
+    other_loop_id: LoopId,
+    olo0: LoopuseId,
+    other_eus: [EdgeuseId; 4],
+    e_a: EdgeId,
+    e_b: EdgeId,
+    sa: VertexId,
+    ea: VertexId,
+    dist: f64,
+}
+
+/// Plans folding a mutual slit pair without mutating `b`.
+fn plan_mutual_slit_pair(
+    k: &Kernel,
+    b: &Brep,
     face: FaceId,
     loop_id: LoopId,
     eu_a: EdgeuseId,
     eu_b: EdgeuseId,
-) -> Result<Option<f64>> {
+) -> Result<Option<MutualSlitPlan>> {
     let (Some(e_a), Some(e_b)) = (eu1::edge(b, eu_a)?, eu1::edge(b, eu_b)?) else {
         return Ok(None);
     };
@@ -1532,7 +1685,7 @@ fn fold_mutual_slit_pair(
     let Some(other_loop_id) = lu1::loop_(b, luo_a)? else {
         return Ok(None);
     };
-    let (olo0, Some(olo1)) = lu1::loop_loopuses(b, other_loop_id)? else {
+    let (olo0, Some(_olo1)) = lu1::loop_loopuses(b, other_loop_id)? else {
         return Ok(None);
     };
     let (other_eu_a, other_eu_b) = if eu1::loopuse(b, rest_a[0])? == Some(olo0) {
@@ -1592,36 +1745,63 @@ fn fold_mutual_slit_pair(
     else {
         return Ok(None);
     };
-    let _ = olo1;
 
-    ignore_soft(face3::notify(
-        b,
+    Ok(Some(MutualSlitPlan {
         face,
+        loop_id,
+        lu0,
+        face_eus,
+        other_face,
+        other_loop_id,
+        olo0,
+        other_eus,
+        e_a,
+        e_b,
+        sa,
+        ea,
+        dist,
+    }))
+}
+
+/// Applies a certified [`MutualSlitPlan`].
+fn apply_mutual_slit_pair(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    plan: &MutualSlitPlan,
+) -> Result<f64> {
+    ignore_soft(face3::notify(
+        b,
+        plan.face,
         env,
         None,
         NotifyOperation::PreEdit,
-        [Some((env.key_of)(EntityRef::Face(face))), None, None],
+        [Some((env.key_of)(EntityRef::Face(plan.face))), None, None],
     ))?;
     ignore_soft(face3::notify(
         b,
-        other_face,
+        plan.other_face,
         env,
         None,
         NotifyOperation::PreEdit,
-        [Some((env.key_of)(EntityRef::Face(other_face))), None, None],
+        [
+            Some((env.key_of)(EntityRef::Face(plan.other_face))),
+            None,
+            None,
+        ],
     ))?;
 
-    unlink_edgeuses_from_loop(b, loop_id, lu0, &face_eus)?;
-    unlink_edgeuses_from_loop(b, other_loop_id, olo0, &other_eus)?;
+    unlink_edgeuses_from_loop(b, plan.loop_id, plan.lu0, &plan.face_eus)?;
+    unlink_edgeuses_from_loop(b, plan.other_loop_id, plan.olo0, &plan.other_eus)?;
 
-    b.edge_mut(e_a)?.edgeuses.clear();
-    b.edge_mut(e_b)?.edgeuses.clear();
-    edge::destroy(k, b, e_a, env)?;
-    edge::destroy(k, b, e_b, env)?;
-    destroy_orphan_vertex(b, env, sa)?;
-    destroy_orphan_vertex(b, env, ea)?;
+    b.edge_mut(plan.e_a)?.edgeuses.clear();
+    b.edge_mut(plan.e_b)?.edgeuses.clear();
+    edge::destroy(k, b, plan.e_a, env)?;
+    edge::destroy(k, b, plan.e_b, env)?;
+    destroy_orphan_vertex(b, env, plan.sa)?;
+    destroy_orphan_vertex(b, env, plan.ea)?;
 
-    Ok(Some(dist))
+    Ok(plan.dist)
 }
 
 /// Certified plan to stitch `other_keep` and `other_drop` together across `face` by absorbing
@@ -1908,48 +2088,6 @@ fn apply_three_face_stitch(
     Ok(())
 }
 
-/// Folds an equal-endpoint consecutive pair `(eu_a, eu_b)` where `e_a` and `e_b` bound two
-/// distinct adjacent faces (`other_a` and `other_b`): stitches both adjacent faces onto `keep`,
-/// optionally updating `keep` to a certified `midline` curve, and destroys `drop`.
-#[allow(clippy::too_many_arguments)]
-fn fold_three_face_equal_pair(
-    k: &mut Kernel,
-    b: &mut Brep,
-    env: &mut NotifyEnv<'_>,
-    face: FaceId,
-    loop_id: LoopId,
-    eu_a: EdgeuseId,
-    eu_b: EdgeuseId,
-    allow_midline: bool,
-) -> Result<Option<f64>> {
-    let (Some(e_a), Some(e_b)) = (eu1::edge(b, eu_a)?, eu1::edge(b, eu_b)?) else {
-        return Ok(None);
-    };
-    let Some((lu0, _lu1, unlink_eus)) =
-        collect_pair_edgeuses(b, face, loop_id, e_a, e_b, eu_a, eu_b)?
-    else {
-        return Ok(None);
-    };
-    let Some(plan) = plan_three_face_stitch(k, b, face, e_a, e_b, allow_midline, None)? else {
-        return Ok(None);
-    };
-    let bound = plan.bound;
-
-    ignore_soft(face3::notify(
-        b,
-        face,
-        env,
-        None,
-        NotifyOperation::PreEdit,
-        [Some((env.key_of)(EntityRef::Face(face))), None, None],
-    ))?;
-
-    unlink_edgeuses_from_loop(b, loop_id, lu0, &unlink_eus)?;
-    let _ = plan.drop_pair;
-    apply_three_face_stitch(k, b, env, plan)?;
-    Ok(Some(bound))
-}
-
 /// Plans collapsing `f` into its two adjacent faces when `f` is a single-loop two-edge sliver
 /// whose two distinct edges are certified coincident without tolerance growth.
 fn plan_two_edge_face_collapse(
@@ -2030,6 +2168,85 @@ fn collapse_certified_two_edge_faces_round(
     Ok(any)
 }
 
+/// Read-only plan for folding an equal-endpoint hairpin (`oa == ob` or 3-face stitch).
+enum EqualPairPlan {
+    MutualSlit(MutualSlitPlan),
+    ThreeFace {
+        face: FaceId,
+        loop_id: LoopId,
+        lu0: LoopuseId,
+        unlink_eus: [EdgeuseId; 4],
+        plan: Box<ThreeFaceStitchPlan>,
+    },
+}
+
+/// Plans folding an equal-endpoint hairpin without mutating `b` or taking a rollback snapshot.
+fn plan_fold_equal_pair(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    loop_id: LoopId,
+    eu_a: EdgeuseId,
+    eu_b: EdgeuseId,
+    allow_midline: bool,
+) -> Result<Option<EqualPairPlan>> {
+    if let Some(plan) = plan_mutual_slit_pair(k, b, face, loop_id, eu_a, eu_b)? {
+        return Ok(Some(EqualPairPlan::MutualSlit(plan)));
+    }
+    let (Some(e_a), Some(e_b)) = (eu1::edge(b, eu_a)?, eu1::edge(b, eu_b)?) else {
+        return Ok(None);
+    };
+    let Some((lu0, _lu1, unlink_eus)) =
+        collect_pair_edgeuses(b, face, loop_id, e_a, e_b, eu_a, eu_b)?
+    else {
+        return Ok(None);
+    };
+    let Some(plan) = plan_three_face_stitch(k, b, face, e_a, e_b, allow_midline, None)? else {
+        return Ok(None);
+    };
+    Ok(Some(EqualPairPlan::ThreeFace {
+        face,
+        loop_id,
+        lu0,
+        unlink_eus,
+        plan: Box::new(plan),
+    }))
+}
+
+/// Applies a certified [`EqualPairPlan`].
+fn apply_fold_equal_pair(
+    k: &mut Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    plan: EqualPairPlan,
+) -> Result<f64> {
+    match plan {
+        EqualPairPlan::MutualSlit(plan) => apply_mutual_slit_pair(k, b, env, &plan),
+        EqualPairPlan::ThreeFace {
+            face,
+            loop_id,
+            lu0,
+            unlink_eus,
+            plan,
+        } => {
+            let plan = *plan;
+            let bound = plan.bound;
+            ignore_soft(face3::notify(
+                b,
+                face,
+                env,
+                None,
+                NotifyOperation::PreEdit,
+                [Some((env.key_of)(EntityRef::Face(face))), None, None],
+            ))?;
+            unlink_edgeuses_from_loop(b, loop_id, lu0, &unlink_eus)?;
+            let _ = plan.drop_pair;
+            apply_three_face_stitch(k, b, env, plan)?;
+            Ok(bound)
+        }
+    }
+}
+
 /// Folds any certified equal-endpoint hairpin (`oa == ob` mutual slit or `oa != ob` 3-face fold).
 fn try_fold_equal_pair(
     k: &mut Kernel,
@@ -2041,10 +2258,10 @@ fn try_fold_equal_pair(
     eu_b: EdgeuseId,
     allow_midline: bool,
 ) -> Result<Option<f64>> {
-    if let Some(d) = fold_mutual_slit_pair(k, b, env, face, loop_id, eu_a, eu_b)? {
-        return Ok(Some(d));
-    }
-    fold_three_face_equal_pair(k, b, env, face, loop_id, eu_a, eu_b, allow_midline)
+    let Some(plan) = plan_fold_equal_pair(k, b, face, loop_id, eu_a, eu_b, allow_midline)? else {
+        return Ok(None);
+    };
+    Ok(Some(apply_fold_equal_pair(k, b, env, plan)?))
 }
 
 /// Checks if any edge in `b` directly connects distinct vertices `va` and `vb`.
@@ -2059,22 +2276,20 @@ fn has_edge_between(b: &Brep, va: VertexId, vb: VertexId) -> Result<bool> {
     Ok(false)
 }
 
-/// Moves `survivor` vertex to `new_point`, re-ends every incident neighbour edge in `neighbours`
-/// onto `new_point` (except `skip_edges`), merges `drop_vertex` (if `Some`) onto `survivor`, and
-/// updates curves & trims after verifying all re-ended curves are certified within tolerance.
-fn certify_and_reend_vertex_group(
+/// Certifies moving `v_keep` to `new_point` (optionally merging `v_drop`) and re-ending every
+/// incident neighbour edge (except `skip_edges`) without mutating `b`.
+fn plan_reend_vertex_group(
     k: &Kernel,
-    b: &mut Brep,
-    env: &mut NotifyEnv<'_>,
+    b: &Brep,
     v_keep: VertexId,
     v_drop: Option<VertexId>,
     new_point: Point3,
     skip_edges: &[EdgeId],
-) -> Result<bool> {
+) -> Result<Option<Vec<(EdgeId, Curve, FaceGaps)>>> {
     let keep_pt = vertex::point(b, v_keep)?;
     let keep_tol = vertex::tolerance(b, v_keep)?;
     if !bounds::points(new_point, keep_pt).is_ok_and(|d| within(d, GAP_SHARE * keep_tol)) {
-        return Ok(false);
+        return Ok(None);
     }
     let keep_unmoved = new_point == keep_pt;
     let mut edges_to_update: Vec<EdgeId> = Vec::new();
@@ -2099,11 +2314,11 @@ fn certify_and_reend_vertex_group(
     for &n in &edges_to_update {
         let (s, t) = edge::start_end_vertices(b, n)?;
         if s == t || (is_target_v(s) && is_target_v(t)) {
-            return Ok(false);
+            return Ok(None);
         }
         let at_start = is_target_v(s);
         let Some(c) = re_ended_any(k, b, n, at_start, new_point)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let range = c.natural_interval();
         let (end_t, far_t, far_v) = if at_start {
@@ -2113,33 +2328,45 @@ fn certify_and_reend_vertex_group(
         };
         let near = match bounds::point_at_curve(new_point, &c, end_t) {
             Ok(d) if within(d, GAP_SHARE * keep_tol) => d,
-            _ => return Ok(false),
+            _ => return Ok(None),
         };
         let Some(fv) = far_v else {
-            return Ok(false);
+            return Ok(None);
         };
         let fv_tol = vertex::tolerance(b, fv)?;
         if !bounds::point_at_curve(vertex::point(b, fv)?, &c, far_t)
             .is_ok_and(|d| within(d, fv_tol))
         {
-            return Ok(false);
+            return Ok(None);
         }
         let n_tol = edge::tolerance(b, n)?;
         let n_faces = edge::faces(b, n, None)?;
         let Some(gaps) =
             face_gaps_for_curve(k, b, &n_faces, &c, [range.min(), range.max()], n_tol)?
         else {
-            return Ok(false);
+            return Ok(None);
         };
         for &(_, g) in &gaps {
             let off = crate::geom::certified::next_up(g + near);
             if !within(off, GAP_SHARE * keep_tol) {
-                return Ok(false);
+                return Ok(None);
             }
         }
         plans.push((n, c, gaps));
     }
+    Ok(Some(plans))
+}
 
+/// Applies a plan certified by [`plan_reend_vertex_group`].
+fn apply_reend_vertex_group(
+    k: &Kernel,
+    b: &mut Brep,
+    env: &mut NotifyEnv<'_>,
+    v_keep: VertexId,
+    v_drop: Option<VertexId>,
+    new_point: Point3,
+    plans: Vec<(EdgeId, Curve, FaceGaps)>,
+) -> Result<()> {
     b.vertex_mut(v_keep)?.point = new_point;
     if let Some(vd) = v_drop {
         merge_vertex_into(b, env, v_keep, vd)?;
@@ -2152,7 +2379,7 @@ fn certify_and_reend_vertex_group(
         b.edge_mut(n)?.interval = nat;
         remake_trims_certified(k, b, n, &gaps)?;
     }
-    Ok(true)
+    Ok(())
 }
 
 fn eu_vertex(b: &Brep, eu: EdgeuseId) -> Result<Option<VertexId>> {
@@ -2224,19 +2451,18 @@ fn try_vertex_close_merge_and_fold(
     }
 
     for target_p in [p_mid, p_keep, p_drop] {
+        let Some(reend_plans) =
+            plan_reend_vertex_group(k, b, v_keep, Some(v_drop), target_p, &[e_a, e_b])?
+        else {
+            continue;
+        };
+        let mut reend_slot = Some(reend_plans);
         let mut bound_out = 0.0_f64;
         let ok = try_with_rollback_env(k, b, env, 0.0, 0.0, &watch, |k, b, env| {
-            if !certify_and_reend_vertex_group(
-                k,
-                b,
-                env,
-                v_keep,
-                Some(v_drop),
-                target_p,
-                &[e_a, e_b],
-            )? {
+            let Some(plans) = reend_slot.take() else {
                 return Ok(false);
-            }
+            };
+            apply_reend_vertex_group(k, b, env, v_keep, Some(v_drop), target_p, plans)?;
             let Some(folded_bound) =
                 try_fold_equal_pair(k, b, env, face, loop_id, eu_a, eu_b, true)?
             else {
@@ -2283,14 +2509,38 @@ fn try_split_hairpin(
         } = sides;
         let p_mid = vertex::point(b, v_mid)?;
         let ivl_long = edge::interval(b, e_long)?;
-        let c_long = curve_of(b, e_long)?.clone();
-        let Some(t_split) = coincident_edges::closest_interior_param(k, &c_long, &ivl_long, p_mid)?
+        let c_long = curve_of(b, e_long)?;
+        let long_tol = edge::tolerance(b, e_long)?;
+        let mid_tol = vertex::tolerance(b, v_mid)?;
+        let tried_as_found = loop_has_at_least_four_edges(b, loop_id)?;
+        let Some(t_split) = coincident_edges::closest_interior_param(k, c_long, &ivl_long, p_mid)?
         else {
             continue;
         };
         let p_split = c_long.evaluate_point(k, t_split)?;
-        let long_tol = edge::tolerance(b, e_long)?;
-        let mid_tol = vertex::tolerance(b, v_mid)?;
+
+        // As found first (which the coincident pass tried only on loops of four or more edges),
+        // then with `v_mid` moved onto the midpoint of its gap to the long edge.
+        let p_snap = midpoint(p_mid, p_split);
+        let snap = p_snap != p_mid && within(bounds::points(p_mid, p_snap)?, GAP_SHARE * mid_tol);
+        if tried_as_found && !snap {
+            continue;
+        }
+        // Certify the read-only preconditions before taking a full B-rep snapshot and running
+        // local checks: on non-hairpin 3-edge faces `certify_split_hairpin` rejects immediately.
+        let plan_as_found = if tried_as_found {
+            None
+        } else {
+            coincident_edges::certify_split_hairpin(k, b, face, &sides)?
+        };
+        let reend_for_snap = if snap {
+            plan_reend_vertex_group(k, b, v_mid, None, p_snap, &[])?
+        } else {
+            None
+        };
+        if plan_as_found.is_none() && reend_for_snap.is_none() {
+            continue;
+        }
 
         let mut watch = vec![face];
         for e_watch in [e_long, e_short] {
@@ -2323,26 +2573,33 @@ fn try_split_hairpin(
             .max(vertex::tolerance(b, v_far)?)
             .max(long_tol);
 
-        // As found first (which the coincident pass tried only on loops of four or more edges),
-        // then with `v_mid` moved onto the midpoint of its gap to the long edge.
-        let p_snap = midpoint(p_mid, p_split);
-        let snap = p_snap != p_mid && within(bounds::points(p_mid, p_snap)?, GAP_SHARE * mid_tol);
-        let tried_as_found = loop_has_at_least_four_edges(b, loop_id)?;
+        let mut plan_as_found = plan_as_found;
+        let mut reend_for_snap = reend_for_snap;
         for snap_to in [None, Some(p_snap)] {
-            if (snap_to.is_some() && !snap) || (snap_to.is_none() && tried_as_found) {
+            if snap_to.is_none() && plan_as_found.is_none() {
+                continue;
+            }
+            if snap_to.is_some() && reend_for_snap.is_none() {
                 continue;
             }
             let mut bound_out = 0.0_f64;
             let mut collapsed_bound_out: Option<f64> = None;
             let ok = try_with_rollback_env(k, b, env, long_tol, max_v_tol, &watch, |k, b, env| {
-                if let Some(p) = snap_to {
-                    if !certify_and_reend_vertex_group(k, b, env, v_mid, None, p, &[])? {
+                let plan = if let Some(p) = snap_to {
+                    let Some(plans) = reend_for_snap.take() else {
                         return Ok(false);
-                    }
-                }
-                let Some(plan) = coincident_edges::certify_split_hairpin(k, b, face, &sides)?
-                else {
-                    return Ok(false);
+                    };
+                    apply_reend_vertex_group(k, b, env, v_mid, None, p, plans)?;
+                    let Some(plan) = coincident_edges::certify_split_hairpin(k, b, face, &sides)?
+                    else {
+                        return Ok(false);
+                    };
+                    plan
+                } else {
+                    let Some(plan) = plan_as_found.take() else {
+                        return Ok(false);
+                    };
+                    plan
                 };
                 let Ok(d) = coincident_edges::apply_split_hairpin(k, b, env, face, loop_id, plan)?
                 else {
@@ -2435,44 +2692,47 @@ fn fold_hairpins_round(
                 }
                 if eus.len() >= 4 {
                     // 1. Equal-endpoint hairpin fold (`oa == ob` mutual slit OR `oa != ob` 3-face fold).
+                    // Pre-screen read-only before taking a whole-body rollback snapshot or local check.
                     if edges_share_both_vertices(b, eu_a, eu_b)? {
-                        let mut eq_edges = Vec::new();
-                        let mut eq_verts = Vec::new();
-                        for eu in [eu_a, eu_b] {
-                            if let Some(ed) = eu1::edge(b, eu)? {
-                                eq_edges.push(ed);
-                                let (sa, ea) = edge::start_end_vertices(b, ed)?;
-                                if let Some(v) = sa {
-                                    eq_verts.push(v);
-                                }
-                                if let Some(v) = ea {
-                                    eq_verts.push(v);
+                        if let Some(plan) =
+                            plan_fold_equal_pair(k, b, f, loop_id, eu_a, eu_b, true)?
+                        {
+                            let mut eq_edges = Vec::new();
+                            let mut eq_verts = Vec::new();
+                            for eu in [eu_a, eu_b] {
+                                if let Some(ed) = eu1::edge(b, eu)? {
+                                    eq_edges.push(ed);
+                                    let (sa, ea) = edge::start_end_vertices(b, ed)?;
+                                    if let Some(v) = sa {
+                                        eq_verts.push(v);
+                                    }
+                                    if let Some(v) = ea {
+                                        eq_verts.push(v);
+                                    }
                                 }
                             }
-                        }
-                        let mut watch = affected_faces(b, &eq_edges, &eq_verts)?;
-                        if !watch.contains(&f) {
-                            watch.push(f);
-                        }
-                        let mut bound_out = 0.0_f64;
-                        let equal_ok =
-                            try_with_rollback_env(k, b, env, 0.0, 0.0, &watch, |k, b, env| {
-                                if let Some(d) =
-                                    try_fold_equal_pair(k, b, env, f, loop_id, eu_a, eu_b, true)?
-                                {
-                                    bound_out = d;
+                            let mut watch = affected_faces(b, &eq_edges, &eq_verts)?;
+                            if !watch.contains(&f) {
+                                watch.push(f);
+                            }
+                            let mut bound_out = 0.0_f64;
+                            let mut plan_slot = Some(plan);
+                            let equal_ok =
+                                try_with_rollback_env(k, b, env, 0.0, 0.0, &watch, |k, b, env| {
+                                    let Some(plan) = plan_slot.take() else {
+                                        return Ok(false);
+                                    };
+                                    bound_out = apply_fold_equal_pair(k, b, env, plan)?;
                                     Ok(true)
-                                } else {
-                                    Ok(false)
-                                }
-                            })?;
-                        if equal_ok {
-                            healed.partial_folded_hairpins += 1;
-                            healed.largest_partial_bound =
-                                healed.largest_partial_bound.max(bound_out);
-                            any = true;
-                            edited_face = true;
-                            break;
+                                })?;
+                            if equal_ok {
+                                healed.partial_folded_hairpins += 1;
+                                healed.largest_partial_bound =
+                                    healed.largest_partial_bound.max(bound_out);
+                                any = true;
+                                edited_face = true;
+                                break;
+                            }
                         }
                     }
 
@@ -2852,12 +3112,18 @@ fn plan_trim_pole_cuts(
     interval: [f64; 2],
     limits: PoleCutLimits,
 ) -> Result<Option<Curve>> {
-    let mut cur_bs = bs.clone();
     let mut cur_curve: Option<Curve> = None;
     let mut total_move = 0.0_f64;
     for _ in 0..8 {
+        let cur_bs = match cur_curve.as_ref() {
+            Some(c) => match b_spline_of(c) {
+                Some(next_bs) => next_bs,
+                None => return Ok(None),
+            },
+            None => bs,
+        };
         let Some((next_c, step_move)) =
-            cut_one_trim_pole_piece(k, surface, &cur_bs, limits.pole_tol)?
+            cut_one_trim_pole_piece(k, surface, cur_bs, limits.pole_tol)?
         else {
             break;
         };
@@ -2865,10 +3131,6 @@ fn plan_trim_pole_cuts(
         if !within(total_move, limits.max_move) {
             return Ok(None);
         }
-        let Some(next_bs) = b_spline_of(&next_c) else {
-            return Ok(None);
-        };
-        cur_bs = next_bs.clone();
         cur_curve = Some(next_c);
     }
     let Some(cur_curve) = cur_curve else {
@@ -2924,18 +3186,18 @@ fn repair_trim_pole_spans_on_valid_edges(
             let Some(bs) = b_spline_of(trim) else {
                 continue;
             };
-            let Some(surf) = b.face(f)?.surface.clone() else {
+            let Some(surf) = b.face(f)?.surface.as_ref() else {
                 continue;
             };
-            let Some(edge_curve) = b.edge(e)?.curve.clone() else {
+            let Some(edge_curve) = b.edge(e)?.curve.as_ref() else {
                 continue;
             };
             let e_ivl = edge::interval(b, e)?;
             let Some(cur_curve) = plan_trim_pole_cuts(
                 k,
-                &surf,
+                surf,
                 bs,
-                &edge_curve,
+                edge_curve,
                 [e_ivl.min(), e_ivl.max()],
                 PoleCutLimits {
                     pole_tol,
@@ -3076,6 +3338,27 @@ mod tests {
         assert!(
             too_far.is_none_or(|b| b > 2e-3),
             "expected refusal, got {too_far:?}"
+        );
+
+        // Well-separated opposite arcs (convex-hull lower bound rejection path).
+        let opposite = cubic_through([
+            [10.0, 0.0, 0.0],
+            [6.6, 5.0, 0.0],
+            [3.3, 5.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ]);
+        let wide = bounded_curve_distance_within(
+            &k,
+            &line,
+            [livl.min(), livl.max()],
+            &opposite,
+            [1.0, 0.0],
+            1e-3,
+        )
+        .expect("ok");
+        assert!(
+            wide.is_none_or(|b| b > 1e-3),
+            "expected refusal, got {wide:?}"
         );
     }
 

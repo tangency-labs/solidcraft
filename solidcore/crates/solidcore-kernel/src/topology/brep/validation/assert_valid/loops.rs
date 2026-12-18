@@ -48,8 +48,59 @@ fn edges_of(b: &Brep, eus: &[EdgeuseId]) -> Result<Vec<Option<crate::topology::E
     eus.iter().map(|&eu| Ok(b.edgeuse(eu)?.edge)).collect()
 }
 
+/// Results of the read-only geometric loop tests (`is_loopuse_side_in_surface` and
+/// `is_closed_3d`), precomputed in parallel on `&Brep` via [`precompute_loops_readonly`].
+pub(super) struct LoopReadonly {
+    side_in_surface: Option<bool>,
+    closed_3d: Option<tlu::Closed3d>,
+}
+
+/// Precomputes [`LoopReadonly`] across dirty face loops directly on `&Brep` via
+/// [`crate::beside::work_beside`] without cloning the body.
+pub(super) fn precompute_loops_readonly(
+    k: &mut Kernel,
+    b: &Brep,
+    loops: &[LoopId],
+    cx: &Cx<'_>,
+) -> Result<BTreeMap<LoopId, Result<LoopReadonly>>> {
+    let need = cx.rep.need(0);
+    if loops.len() < 4 || crate::beside::declines(k) {
+        return Ok(BTreeMap::new());
+    }
+    let mut work: Vec<(LoopId, LoopuseId)> = Vec::new();
+    for &l in loops {
+        if crate::geom::check_memo::loop_clean(k, l) {
+            continue;
+        }
+        if let Ok(Some(lu)) = b.loop_(l).map(|r| r.loopuse) {
+            work.push((l, lu));
+        }
+    }
+    super::precompute(k, &work, |wk, &(l, lu)| {
+        let res = (|| -> Result<LoopReadonly> {
+            let side_in_surface = if need {
+                Some(tlu::is_loopuse_side_in_surface(wk, b, lu, None, None)?.in_surface)
+            } else {
+                None
+            };
+            let closed_3d = Some(tlu::is_closed_3d(wk, b, lu, true)?);
+            Ok(LoopReadonly {
+                side_in_surface,
+                closed_3d,
+            })
+        })();
+        (l, res)
+    })
+}
+
 /// `SmLoop::AssertValid(SM_NO_WALK)`.
-pub(super) fn loop_(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, l: LoopId) -> Result<bool> {
+pub(super) fn loop_(
+    k: &mut Kernel,
+    b: &mut Brep,
+    cx: &mut Cx<'_>,
+    l: LoopId,
+    pre: Option<Result<LoopReadonly>>,
+) -> Result<bool> {
     const C: i64 = class::LOOP;
     let this = EntityRef::Loop(l);
     let mut rtn = true;
@@ -62,12 +113,22 @@ pub(super) fn loop_(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, l: LoopId) ->
     // not upstream: the geometric tests of a loop whose face's neighbourhood passed them on
     // a body before are skipped ([`crate::geom::check_memo`]); the structural ones run
     let geo = !crate::geom::check_memo::loop_clean(k, l);
+    let pre = match pre {
+        Some(res) => Some(res?),
+        None => None,
+    };
 
     // 0: Loop and the objects it attaches to need to share common contexts
     let primary = b.loop_(l)?.loopuse;
     if let Some(lu) = primary {
         rtn &= cx.rep.this_bool(b, C, this, 0, true)?;
-        let ok = !cx.rep.need(0) || !geo || seams::is_loopuse_side_in_surface(k, b, lu)?;
+        let ok = if !cx.rep.need(0) || !geo {
+            true
+        } else if let Some(in_surface) = pre.as_ref().and_then(|p| p.side_in_surface) {
+            in_surface
+        } else {
+            seams::is_loopuse_side_in_surface(k, b, lu)?
+        };
         rtn &= cx.rep.this_bool(b, C, this, 2, ok)?;
     }
 
@@ -153,11 +214,12 @@ pub(super) fn loop_(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, l: LoopId) ->
         }
     }
 
+    let pre_closed = pre.and_then(|p| p.closed_3d);
     if let Some(lu) = primary {
-        rtn &= loopuse(k, b, cx, lu)?;
+        rtn &= loopuse_with(k, b, cx, lu, pre_closed)?;
     }
     if let Some(lu) = mate {
-        rtn &= loopuse(k, b, cx, lu)?;
+        rtn &= loopuse_with(k, b, cx, lu, None)?;
     }
 
     // all done
@@ -165,11 +227,12 @@ pub(super) fn loop_(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, l: LoopId) ->
 }
 
 /// `SmLoopuse::AssertValid(SM_NO_WALK)`.
-pub(super) fn loopuse(
+fn loopuse_with(
     k: &mut Kernel,
     b: &mut Brep,
     cx: &mut Cx<'_>,
     lu: LoopuseId,
+    pre_closed: Option<tlu::Closed3d>,
 ) -> Result<bool> {
     const C: i64 = class::LOOPUSE;
     let this = EntityRef::Loopuse(lu);
@@ -205,7 +268,10 @@ pub(super) fn loopuse(
     // upstream: skipped for a loop whose face's neighbourhood passed it on a body before
     if let Some(l) = record.loop_ {
         if b.loop_(l)?.loopuse == Some(lu) && !crate::geom::check_memo::loop_clean(k, l) {
-            let closed = tlu::is_closed_3d(k, b, lu, true)?;
+            let closed = match pre_closed {
+                Some(c) => c,
+                None => tlu::is_closed_3d(k, b, lu, true)?,
+            };
             let message = if closed.closed {
                 String::new()
             } else {

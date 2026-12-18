@@ -1207,6 +1207,44 @@ impl Expect {
         })
     }
 
+    /// [`Expect::of_unless_held`] when the caller only wants the `Expect` verdict and discards any
+    /// copied B-rep: checks `is_manifold_solid` and any held outward proof directly on `&Brep`,
+    /// cloning only when `is_outward_solid` must actually be evaluated.
+    ///
+    /// # Errors
+    /// As [`Expect::of`].
+    pub(crate) fn of_readonly_unless_held(
+        k: &mut Kernel,
+        body: &Body,
+        proof: Option<&Proof>,
+    ) -> solidcore::Result<Expect> {
+        let mut copy = {
+            let g = body.lock();
+            if !is_manifold_solid(&g)? {
+                return Ok(Expect {
+                    solid: false,
+                    touching: false,
+                    valid: false,
+                    judge: None,
+                });
+            }
+            let held_outward = proof
+                .and_then(|p| p.outward.as_ref())
+                .is_some_and(|o| o.holds(k))
+                || g.proof().outward.as_ref().is_some_and(|o| o.holds(k));
+            if held_outward {
+                return Ok(Expect {
+                    solid: true,
+                    touching: false,
+                    valid: false,
+                    judge: None,
+                });
+            }
+            brep_copy_mapped(k, &g)?.0
+        };
+        Self::of_unless_held(k, &mut copy, proof)
+    }
+
     /// What a result of an operation on `input` must be under `contract`. [`Contract::Closed`]:
     /// a solid's when `input` is a closed manifold solid, by the topology test alone (the
     /// proof is not looked at). [`Contract::Proved`]: [`Expect::of_held`]'s.

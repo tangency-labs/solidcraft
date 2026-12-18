@@ -256,8 +256,11 @@ pub(super) fn brep(
 /// (upstream's `SM_ERR`), true otherwise.
 fn tolerances(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>) -> Result<bool> {
     let net_gaps = k.memoize_curve_caches.then_some(&mut cx.net_gaps);
+    let memo = (!cx.rep.stitched)
+        .then(|| crate::geom::check_memo::update_salt(k, b, cx.rep.level))
+        .flatten();
     k.with_held_trim_raise(|k| {
-        validate_and_update_body(k, b, &mut cx.rep, true, None, None, net_gaps)
+        validate_and_update_body(k, b, &mut cx.rep, true, memo, None, net_gaps)
     })
     .map(|(ok, _)| ok)
 }
@@ -276,8 +279,11 @@ pub(super) fn edge_tolerances(
 ) -> Result<bool> {
     let only: BTreeSet<EdgeId> = edges.iter().copied().collect();
     let net_gaps = k.memoize_curve_caches.then_some(&mut cx.net_gaps);
+    let memo = (!cx.rep.stitched)
+        .then(|| crate::geom::check_memo::update_salt(k, b, cx.rep.level))
+        .flatten();
     k.with_held_trim_raise(|k| {
-        validate_and_update_body(k, b, &mut cx.rep, true, None, Some(&only), net_gaps)
+        validate_and_update_body(k, b, &mut cx.rep, true, memo, Some(&only), net_gaps)
     })
     .map(|(ok, _)| ok)
 }
@@ -493,6 +499,7 @@ fn prewarm_candidates(
         let Some(fu) = crate::topology::face::p2::upward_faceuse(b, f)? else {
             continue;
         };
+        let face_surface_digest = memo.and_then(|_| crate::geom::check_memo::surface_id(b, f));
         let surface_net_bound = if net_gaps {
             b.face(f)
                 .ok()
@@ -513,10 +520,11 @@ fn prewarm_candidates(
             scan_marked.insert(eu);
             if let Some(m) = eu1::mate(b, eu)? {
                 scan_marked.insert(m);
-                // (a lookup that counts nothing: the walk counts the pairs it skips)
-                if let Some(salt) = memo {
-                    if crate::geom::check_memo::update_pair_digest(b, f, eu, m, salt)
-                        .is_some_and(|d| crate::geom::check_memo::is_update_clean(k, d))
+                if let (Some(salt), Some(s_id)) = (memo, face_surface_digest) {
+                    if crate::geom::check_memo::update_pair_digest_with_surface(
+                        b, s_id, eu, m, salt,
+                    )
+                    .is_some_and(|d| crate::geom::check_memo::is_update_clean(k, d))
                     {
                         continue;
                     }
@@ -613,10 +621,10 @@ fn validate_and_update_body(
     // update, cache-hit decisions and all report ordering on this thread.
     // (the samples go to the fit-gap memo only while the kernel memoizes: off, none is kept
     // and the walk would take each again)
-    if faces.len() >= 8
+    if (faces.len() >= 8 || only.is_some_and(|o| o.len() >= 16))
         && k.memoize_curve_caches
         && !crate::beside::declines(k)
-        && (memo.is_none() || p9::has_screw_wall(b))
+        && (validate_only || memo.is_none() || p9::has_screw_wall(b))
     {
         let to_warm = prewarm_list(k, b, &faces, only, memo, net_gaps.is_some())?;
         if to_warm.len() >= 4 {
@@ -639,8 +647,15 @@ fn validate_and_update_body(
 
     // for every face
     for f in faces {
+        let face_reports_before = rep.array.as_ref().map_or(0, |a| a.len());
         let Some(fu) = crate::topology::face::p2::upward_faceuse(b, f)? else {
             return Err(super::super::invalid("face without faceuse"));
+        };
+        let face_clean = crate::geom::check_memo::face_tolerances_clean(k, f);
+        let face_surface_digest = if face_clean {
+            None
+        } else {
+            memo.and_then(|_| crate::geom::check_memo::surface_id(b, f))
         };
         // get all this face's edgeuses
         let edgeuses = eu1::faceuse_edgeuses(b, fu, false, None)?;
@@ -681,16 +696,27 @@ fn validate_and_update_body(
             // not upstream: a use of a face whose neighbourhood (its edges, vertices and their
             // tolerances) passed this pass on a body before has no gap over its tolerance
             // ([`crate::geom::check_memo`]); only a check reads the memo
-            if crate::geom::check_memo::face_tolerances_clean(k, f) {
+            if face_clean {
                 continue;
             }
             // not upstream: an edge use pair the update found clean on a body before
-            // ([`validate_and_update_remembering`])
-            let digest = match memo {
-                Some(salt) => crate::geom::check_memo::update_pair_digest(b, f, eu, mate, salt),
-                None => None,
+            // ([`validate_and_update_remembering`] or [`edge_tolerances`])
+            let digest = match (memo, face_surface_digest) {
+                (Some(salt), Some(s_id)) => {
+                    crate::geom::check_memo::update_pair_digest_with_surface(
+                        b, s_id, eu, mate, salt,
+                    )
+                }
+                _ => None,
             };
-            if digest.is_some_and(|d| crate::geom::check_memo::update_clean(k, d))
+            let pair_clean = digest.is_some_and(|d| {
+                if validate_only {
+                    crate::geom::check_memo::is_update_clean(k, d)
+                } else {
+                    crate::geom::check_memo::update_clean(k, d)
+                }
+            });
+            if pair_clean
                 && skips_alike(b, f, start_vu, start_v, &marked)?
                 && skips_alike(b, f, end_vu, end_v, &marked)?
             {
@@ -913,6 +939,13 @@ fn validate_and_update_body(
                 crate::geom::check_memo::keep_update_clean(k, d);
             }
         }
+        if only.is_none() && rep.array.as_ref().map_or(0, |a| a.len()) > face_reports_before {
+            crate::geom::check_memo::mark_face_tolerances_dirty(k, f);
+        }
+    }
+
+    if only.is_none() {
+        crate::geom::check_memo::mark_tolerances_completed(k);
     }
 
     // all done
@@ -1061,22 +1094,48 @@ fn sub_topology(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>) -> Result<bool> {
     let mut pre_faces = face::precompute_faces_readonly(k, b, &faces, cx)?;
     for f in faces {
         k.check_cancelled(OP)?;
-        rtn &= face::face(k, b, cx, f, pre_faces.remove(&f))?;
+        let before_reports = cx.rep.array.as_ref().map_or(0, |a| a.len());
+        let ok = face::face(k, b, cx, f, pre_faces.remove(&f))?;
+        if !ok || cx.rep.array.as_ref().map_or(0, |a| a.len()) > before_reports {
+            crate::geom::check_memo::mark_face_geometry_dirty(k, f);
+            crate::geom::check_memo::mark_face_tolerances_dirty(k, f);
+        }
+        rtn &= ok;
     }
+    let mut pre_loops = loops::precompute_loops_readonly(k, b, &face_loops, cx)?;
     for l in face_loops {
         k.check_cancelled(OP)?;
-        rtn &= loops::loop_(k, b, cx, l)?;
+        let before_reports = cx.rep.array.as_ref().map_or(0, |a| a.len());
+        let ok = loops::loop_(k, b, cx, l, pre_loops.remove(&l))?;
+        if !ok || cx.rep.array.as_ref().map_or(0, |a| a.len()) > before_reports {
+            if let Ok(loop_rec) = b.loop_(l) {
+                crate::geom::check_memo::mark_face_geometry_dirty(k, loop_rec.face);
+            }
+        }
+        rtn &= ok;
     }
     let mut pre_edges =
         edge::precompute_edges_readonly(k, b, &edges, cx.rep.level, cx.rep.array.is_some())?;
     for e in edges {
         k.check_cancelled(OP)?;
-        rtn &= edge::edge(k, b, cx, e, pre_edges.remove(&e))?;
+        let before_reports = cx.rep.array.as_ref().map_or(0, |a| a.len());
+        let ok = edge::edge(k, b, cx, e, pre_edges.remove(&e))?;
+        if !ok || cx.rep.array.as_ref().map_or(0, |a| a.len()) > before_reports {
+            crate::geom::check_memo::mark_edge_dirty(k, e);
+        }
+        rtn &= ok;
     }
+    let mut pre_vertices = vertex::precompute_vertices_readonly(k, b, &vertices, cx)?;
     for v in vertices {
         k.check_cancelled(OP)?;
-        rtn &= vertex::vertex(k, b, cx, v)?;
+        let before_reports = cx.rep.array.as_ref().map_or(0, |a| a.len());
+        let ok = vertex::vertex(k, b, cx, v, pre_vertices.remove(&v))?;
+        if !ok || cx.rep.array.as_ref().map_or(0, |a| a.len()) > before_reports {
+            crate::geom::check_memo::mark_vertex_dirty(k, v);
+        }
+        rtn &= ok;
     }
+    crate::geom::check_memo::mark_walk_completed(k);
     Ok(rtn)
 }
 

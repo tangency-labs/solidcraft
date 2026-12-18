@@ -562,11 +562,44 @@ pub fn rebuild_uv_trim_curves(k: &Kernel, b: &mut Brep) -> Result<()> {
 /// [`get_or_create_uv_trim_curve`](eu3::get_or_create_uv_trim_curve), or the failing
 /// status it returned ([`eu3::UvTrimCurveFetch::status`]).
 pub fn create_missing_uv_trim_curves(k: &Kernel, b: &mut Brep) -> Result<()> {
+    // Chunk prewarming well below `UV_DROP_MEMO_CAPACITY` (8192) so FIFO eviction never drops
+    // freshly prewarmed entries before the serial attachment loop consumes them.
+    const PREWARM_CHUNK: usize = 2048;
+    let mut missing = Vec::new();
     for eu in edgeuses(b, None)? {
         if eu1::faceuse(b, eu)?.is_none() || eu1::uv_trim_curve_pointer(b, eu)?.is_some() {
             continue;
         }
-        eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
+        missing.push(eu);
+    }
+    for chunk in missing.chunks(PREWARM_CHUNK) {
+        if k.memoize_curve_caches && chunk.len() >= 16 && !crate::beside::declines(k) {
+            if let Some(results) = crate::beside::work_beside(k, chunk.len(), |wk, i| {
+                if let Some(&eu) = chunk.get(i) {
+                    eu3::prewarm_missing_uv_trim_curve(wk, b, eu)
+                } else {
+                    Ok(())
+                }
+            }) {
+                for (res, counted) in results {
+                    k.work_counters.add_counted(&counted);
+                    if let Err(
+                        e @ (SolidError::Cancelled { .. }
+                        | SolidError::OutOfFuel { .. }
+                        | SolidError::Unported { .. }),
+                    ) = res
+                    {
+                        return Err(e);
+                    }
+                }
+            }
+        }
+        for &eu in chunk {
+            if eu1::faceuse(b, eu)?.is_none() || eu1::uv_trim_curve_pointer(b, eu)?.is_some() {
+                continue;
+            }
+            eu3::get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
+        }
     }
     Ok(())
 }
@@ -4754,5 +4787,42 @@ mod tests {
                 "topology::brep::p2::seed_brep_attributes"
             ))
         );
+    }
+
+    #[test]
+    fn create_missing_uv_trim_curves_prewarm_matches_serial() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k_serial = Kernel {
+            memoize_curve_caches: false,
+            ..Default::default()
+        };
+        let mut k_par = Kernel::default();
+        let mut b_serial = create_box(&mut k_serial, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        let mut b_par = create_box(&mut k_par, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        for b in [&mut b_serial, &mut b_par] {
+            for eu in edgeuses(b, None).unwrap() {
+                eu1::delete_uv_trim_curve(b, eu).unwrap();
+            }
+        }
+        create_missing_uv_trim_curves(&k_serial, &mut b_serial).unwrap();
+        create_missing_uv_trim_curves(&k_par, &mut b_par).unwrap();
+
+        let eus_s = edgeuses(&b_serial, None).unwrap();
+        let eus_p = edgeuses(&b_par, None).unwrap();
+        assert_eq!(eus_s.len(), eus_p.len());
+        for (&eu_s, &eu_p) in eus_s.iter().zip(&eus_p) {
+            let (c_s, d_s) = eu1::uv_trim_curve(&b_serial, eu_s).unwrap();
+            let (c_p, d_p) = eu1::uv_trim_curve(&b_par, eu_p).unwrap();
+            assert_eq!(d_s.is_some(), d_p.is_some());
+            assert_eq!(c_s.is_some(), c_p.is_some());
+            if let (Some(c_s), Some(c_p)) = (c_s, c_p) {
+                assert_eq!(c_s.natural_interval(), c_p.natural_interval());
+                let mid = c_s.natural_interval().evaluate(0.5);
+                let ps = c_s.evaluate_point(&k_serial, mid).unwrap();
+                let pp = c_p.evaluate_point(&k_par, mid).unwrap();
+                assert_eq!(ps.x.to_bits(), pp.x.to_bits());
+                assert_eq!(ps.y.to_bits(), pp.y.to_bits());
+            }
+        }
     }
 }
