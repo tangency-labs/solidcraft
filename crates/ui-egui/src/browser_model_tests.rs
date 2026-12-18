@@ -1196,3 +1196,54 @@ fn clicking_an_occurrence_reveals_its_ancestors_even_while_rows_start_closed() {
     h.frames(2);
     assert!(h.app.tree.reveal_occurrence.is_none());
 }
+
+/// #34384: a pick in the viewport unfolds the Browser down to what it picked (Preferences ›
+/// Layout › "A pick in the view unfolds the Browser"), on by default.
+#[test]
+fn a_pick_in_the_viewport_unfolds_the_browser_by_default() {
+    let mut h = crate::scenario::Harness::new();
+    assert!(h.app.preferences.browser_select_unfolds, "on by default");
+    let outer = h.app.run("component.create", json!({"name": "Outer"})).unwrap()["occurrence"].as_u64().unwrap();
+    let inner = h.app.run("component.create", json!({"name": "Inner"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let path = vec![outer, inner];
+    let outer_key = super::occurrence_key(&[outer]);
+    h.app.ui.show_browser = true;
+    h.frames(2);
+    assert!(!super::is_open(&h.app, &outer_key, false), "the outer placement starts closed");
+
+    crate::viewport::select(&mut h.app, Some(Sel::Occurrence { path: path.clone() }), false, false);
+    assert_eq!(h.app.tree.reveal_occurrence.as_ref(), Some(&path));
+    assert!(super::is_open(&h.app, &outer_key, false), "the pick unfolds the placement above");
+    h.frames(2);
+    assert!(h.app.tree.reveal_occurrence.is_none());
+}
+
+/// #34384: with the preference off, a pick in the viewport still reveals the placement (it is
+/// highlighted and scrolled to), but the rows above it stay closed; Find in Browser still
+/// unfolds them.
+#[test]
+fn a_pick_in_the_viewport_keeps_ancestors_closed_while_browser_select_unfolds_is_off() {
+    let mut h = crate::scenario::Harness::new();
+    assert_eq!(h.call("ui.prefs", json!({"browser_select_unfolds": false}))["ok"], true);
+    let outer = h.app.run("component.create", json!({"name": "Outer"})).unwrap()["occurrence"].as_u64().unwrap();
+    let inner = h.app.run("component.create", json!({"name": "Inner"})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+    h.app.run("component.activate", json!({"component": 0})).unwrap();
+    let path = vec![outer, inner];
+    let outer_key = super::occurrence_key(&[outer]);
+    h.app.ui.show_browser = true;
+    h.frames(2);
+    assert!(!super::is_open(&h.app, &outer_key, false), "the outer placement starts closed");
+
+    crate::viewport::select(&mut h.app, Some(Sel::Occurrence { path: path.clone() }), false, false);
+    assert_eq!(h.app.tree.reveal_occurrence.as_ref(), Some(&path), "the pick still reveals the placement");
+    assert!(!super::is_open(&h.app, &outer_key, false), "the pick does not unfold the placement above");
+    h.frames(2);
+    assert!(h.app.tree.reveal_occurrence.is_none(), "the revealed placement row was drawn and scrolled to");
+
+    // Find in Browser for the same placement still opens the rows down to it.
+    crate::browser::reveal_occurrence(&mut h.app, &path);
+    assert!(super::is_open(&h.app, &outer_key, false), "Find in Browser unfolds the placement above");
+}

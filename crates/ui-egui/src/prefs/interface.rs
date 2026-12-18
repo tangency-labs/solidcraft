@@ -690,6 +690,13 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         key: "browser_rows_start_closed",
                         value: |p| &mut p.browser_rows_start_closed,
                     },
+                    // A pick in the 3D view opens the rows down to what it picked (#34384).
+                    Check {
+                        label: msg!("prefs.browser_select_unfolds"),
+                        help: msg!("prefs.browser_select_unfolds_note"),
+                        key: "browser_select_unfolds",
+                        value: |p| &mut p.browser_select_unfolds,
+                    },
                     Check {
                         label: msg!("prefs.browser_eye_left"),
                         help: msg!("prefs.browser_eye_left_note"),

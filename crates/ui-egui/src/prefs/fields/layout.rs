@@ -43,6 +43,10 @@ macro_rules! layout_preferences {
             /// this only decides how rows are first drawn. Off by default: folders start open and
             /// placements as "Components start open" says.
             browser_rows_start_closed: bool = false, PAGE_LAYOUT;
+            /// A pick in the 3D view expands the Browser rows down to what it picked, as Find in
+            /// Browser does. On by default; off, a pick only highlights and scrolls to the deepest
+            /// row already open, and the tree stays as it is. Find in Browser still unfolds.
+            browser_select_unfolds: bool = true, PAGE_LAYOUT;
             /// Use distinct tab treatments for the focused view, cards, hidden views, and pop-outs.
             clear_view_tabs: bool = true, PAGE_LAYOUT;
             /// Search commands opens centred over the view instead of in the ribbon's top-right corner

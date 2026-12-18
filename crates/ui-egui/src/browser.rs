@@ -44,7 +44,9 @@ pub(crate) fn rows_start_open(app: &SolveApp) -> bool {
 /// Whether the Browser follows the 3D view: a body or placement picked there opens the Browser
 /// down to its row (#3005), and the rows above what is selected or under the pointer are marked
 /// (#3009). It always does: "Browser rows start closed" only decides how rows are first drawn,
-/// and no longer stops picks from revealing their row (#25420).
+/// and no longer stops picks from revealing their row (#25420). Whether a pick unfolds the rows
+/// down to what it picked is "A pick in the view unfolds the Browser" (`browser_select_unfolds`,
+/// #34384), not this.
 fn follows_view(_app: &SolveApp) -> bool {
     true
 }
@@ -105,7 +107,7 @@ pub(crate) fn reveal_body(app: &mut SolveApp, body: &str) {
     app.tree.search.clear();
     app.ui.show_browser = true;
     reveal_shared_panel(app, "browser");
-    find_in_tree(app, body);
+    find_in_tree(app, body, true);
 }
 
 /// Find in Browser for a component placement: show the Browser and open the rows down to it.
@@ -114,7 +116,7 @@ pub(crate) fn reveal_occurrence(app: &mut SolveApp, path: &[u64]) {
     app.tree.search.clear();
     app.ui.show_browser = true;
     reveal_shared_panel(app, "browser");
-    find_occurrence_in_tree(app, path);
+    find_occurrence_in_tree(app, path, true);
 }
 
 /// Find in Browser for a sketch: show the Browser and open the rows down to its Sketches folder.
@@ -238,15 +240,19 @@ fn open_found_item_rows(app: &mut SolveApp, component: u64, path: &[u64], folder
 /// find close again, unless they were opened or closed by hand since or are on this path. The
 /// body's row is scrolled into view, and the path lights the rows leading to it. The path is
 /// looked up once, here: the rows are opened before drawing, because a closed row never draws
-/// what is inside it.
-fn find_in_tree(app: &mut SolveApp, body: &str) {
+/// what is inside it. `unfold` opens the rows down to the body; without it (a pick in the view
+/// while "a pick in the view unfolds the Browser" is off) the row is only highlighted and
+/// scrolled to, and the rows above stay as they are.
+fn find_in_tree(app: &mut SolveApp, body: &str, unfold: bool) {
     app.tree.reveal_feature = None;
     app.tree.reveal_occurrence = None;
     app.tree.reveal_construction = None;
     app.tree.reveal = Some(body.to_string());
     remember_reveal_source(app, body);
     let Some((component, source, path)) = body_placement(app, body) else { return };
-    open_found_item_rows(app, component, &path, "bodies", &source);
+    if unfold {
+        open_found_item_rows(app, component, &path, "bodies", &source);
+    }
     app.tree.found = Some(Found { body: body.to_string(), path, selection: app.session.selection.clone() });
 }
 
@@ -298,8 +304,10 @@ pub(crate) fn reveal_construction(app: &mut SolveApp, id: u64) {
 /// Open the rows above a component placement and no others: the document and each ancestor
 /// placement down to its parent, leaving the placement itself and its Bodies folder as they were.
 /// Rows that started closed and were opened by the previous reveal close again unless toggled by
-/// hand since or needed by this path.
-fn find_occurrence_in_tree(app: &mut SolveApp, path: &[u64]) {
+/// hand since or needed by this path. `unfold` opens the rows above the placement; without it (a
+/// pick in the view while "a pick in the view unfolds the Browser" is off) the placement is only
+/// highlighted and scrolled to, and the rows above stay as they are.
+fn find_occurrence_in_tree(app: &mut SolveApp, path: &[u64], unfold: bool) {
     if path.is_empty() || app.session.doc.placement_frame(path).is_err() {
         return;
     }
@@ -309,6 +317,9 @@ fn find_occurrence_in_tree(app: &mut SolveApp, path: &[u64]) {
     app.tree.reveal_construction = None;
     app.tree.found = None;
     app.tree.reveal_occurrence = Some(path.to_vec());
+    if !unfold {
+        return;
+    }
     let placement_start_open = app.preferences.browser_components_open && rows_start_open(app);
     let mut rows = vec![("c0".to_string(), true)];
     rows.extend((1..path.len()).map(|depth| (occurrence_key(&path[..depth]), placement_start_open)));
@@ -1553,14 +1564,14 @@ pub(crate) fn reveal_pick(app: &mut SolveApp) {
         Some(Sel::Occurrence { path }) if !path.is_empty() => {
             let path = path.clone();
             if app.tree.search.hits().is_none_or(|hits| hits.matches(&path)) {
-                find_occurrence_in_tree(app, &path);
+                find_occurrence_in_tree(app, &path, app.preferences.browser_select_unfolds);
             }
         }
         Some(sel) => {
             if let Some(body) = picked_body(sel).map(str::to_string)
                 && app.tree.search.hits().is_none_or(|hits| hits.found_body(&body))
             {
-                find_in_tree(app, &body);
+                find_in_tree(app, &body, app.preferences.browser_select_unfolds);
             }
         }
         None => {}
