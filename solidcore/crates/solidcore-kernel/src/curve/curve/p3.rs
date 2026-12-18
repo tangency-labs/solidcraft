@@ -2780,6 +2780,19 @@ mod tests {
         ))
     }
 
+    /// A line evaluated into a slice keeps the derivative-order limit of `Curve::evaluate`: an
+    /// order past it is refused and nothing is written.
+    #[test]
+    fn a_line_evaluated_into_a_slice_refuses_an_order_past_the_limit() {
+        let k = Kernel::default();
+        let c = line([0.0; 3], [1.0, 0.0, 0.0], 0.0, 1.0);
+        let mut out = vec![Vec3::ZERO; crate::curve::MAX_EVAL_DERIVS + 2];
+        assert!(c.evaluate_into(&k, 0.5, false, false, &mut out).is_err());
+        assert!(out.iter().all(|p| *p == Vec3::ZERO), "nothing written");
+        let mut within = vec![Vec3::ZERO; crate::curve::MAX_EVAL_DERIVS + 1];
+        assert!(c.evaluate_into(&k, 0.5, false, false, &mut within).is_ok());
+    }
+
     #[test]
     fn projected_minimum_boundary_checks_each_feasible_direction() {
         let k = Kernel::default();
