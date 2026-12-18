@@ -837,7 +837,7 @@ fn a_curve_is_within_the_limit_however_its_weights_crowd_it() {
         .unwrap(),
     );
     let off = farthest_off(&[span], &xy(), 1e-5).unwrap();
-    assert!(off <= 1e-5 && off >= 7.5e-6 * (1.0 - 1e-12), "{off}");
+    assert!((7.5e-6 * (1.0 - 1e-12)..=1e-5).contains(&off), "{off}");
 }
 
 /// The area a section encloses does not hang on how its spans are weighted: a 10 × 10 square of
