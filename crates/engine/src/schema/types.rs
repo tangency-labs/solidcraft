@@ -351,6 +351,14 @@ object_target!(
 );
 
 object_target!(
+    /// Hole's `to`: a point, a plane, a construction point or a sketch point, with the handler's message.
+    HoleToObject,
+    "must be a point [x, y, z] on the face to drill to, a plane ({plane: XY|name}), a construction point ({construct_point: name}) or a sketch point ({sketch, point})",
+    "A plane the hole follows when it moves: XY, XZ, YZ or a construction plane's name. The hole is drilled to where its axis meets the plane; a plane the hole runs along is refused.",
+    "A construction point by name: the hole is drilled level with it, along its axis, and follows it when it moves.",
+    "A point of another sketch, by the sketch's id or name and the point's id: the hole is drilled level with it, along its axis, and follows it when it moves."
+);
+object_target!(
     /// Revolve's `to` other than a planar face: a point, a plane, a construction point or a sketch
     /// point, with the handler's message.
     RevolveToObject,
@@ -819,6 +827,41 @@ impl JsonSchema for StringList {
         json_schema!({
             "description": "A name, or a list of names.",
             "anyOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}, "maxItems": 10000}]
+        })
+    }
+}
+
+/// One upstream feature reference (id or name) or a list of them, at most 10 000.
+/// `MIN_ONE` requires at least one entry when the key is given.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FeatureRefList<const MIN_ONE: bool = false>(pub Vec<Value>);
+
+impl<'de, const MIN_ONE: bool> Deserialize<'de> for FeatureRefList<MIN_ONE> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let is_ref = |v: &Value| v.as_u64().is_some() || v.is_string();
+        let fail = || D::Error::custom("must be a feature id/name or a list of feature ids or names");
+        match Value::deserialize(d)? {
+            v if is_ref(&v) => Ok(FeatureRefList(vec![v])),
+            Value::Array(a) if a.len() > 10_000 => Err(D::Error::custom("must have at most 10000 items")),
+            Value::Array(a) if MIN_ONE && a.is_empty() => Err(D::Error::custom("must list at least one feature")),
+            Value::Array(a) if a.iter().all(is_ref) => Ok(FeatureRefList(a)),
+            _ => Err(fail()),
+        }
+    }
+}
+
+impl<const MIN_ONE: bool> JsonSchema for FeatureRefList<MIN_ONE> {
+    fn schema_name() -> Cow<'static, str> {
+        if MIN_ONE { "FeatureRefListNonEmpty" } else { "FeatureRefList" }.into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let item = json!({"description": "A feature by id (a whole number) or by name.", "type": ["integer", "string"], "minimum": 0});
+        json_schema!({
+            "description": "Upstream feature(s), by id or name, whose live created bodies are dynamically selected.",
+            "anyOf": [
+                item,
+                {"type": "array", "items": item, "minItems": usize::from(MIN_ONE), "maxItems": 10000}
+            ]
         })
     }
 }
@@ -1470,7 +1513,7 @@ impl JsonSchema for ProfilesParam {
             "not": {"items": {"type": "object", "required": ["point"]}}
         });
         json_schema!({
-            "description": "Which sketch profiles to use: \"all\" (the default, any case), an index, or a list of indices, of {\"point\": [x, y]} inside a profile, or of curve selections (a list of curve ids, {\"curves\": [ids]} or {\"loops\": [...]}), or a list mixing those picks, read with the feature's sketch. Picks by index or point are stored by the curves around the profile.",
+            "description": "Which sketch profiles to use: \"all\" (every drawn profile, drawn holes filled, letters keeping their counters; any case), an index, or a list of indices, of {\"point\": [x, y]} inside a profile, or of curve selections (a list of curve ids, {\"curves\": [ids]} or {\"loops\": [...]}), or a list mixing those picks, read with the feature's sketch. Picks by index or point are stored by the curves around the profile. Left out, a solid feature takes every drawn profile, a loop inside another its hole, projected edges neither adding nor cutting; where the sketch has such a loop that is usually saved as {\"type\": \"drawn_material\"}, worked out again on every rebuild (a sketch past the size the nesting is worked out within saves \"all\", and whole faces a projection outlines keep their face pick).",
             "anyOf": [
                 {"type": "string", "pattern": "^[Aa][Ll][Ll]$"},
                 index.clone(),
@@ -1482,6 +1525,7 @@ impl JsonSchema for ProfilesParam {
                     "description": "Internal selections written by the app.",
                     "anyOf": [
                         {"type": "object", "properties": {"type": {"enum": ["whole_boundaries"]}}, "required": ["type"]},
+                        {"type": "object", "properties": {"type": {"enum": ["drawn_material"]}}, "required": ["type"], "additionalProperties": false},
                         {"type": "object", "properties": {"type": {"enum": ["text_regions"]}, "links": associations}, "required": ["type", "links"]},
                         {"type": "object", "properties": {"type": {"enum": ["linked_faces"]}, "links": associations}, "required": ["type", "links"]},
                         {
@@ -1500,7 +1544,7 @@ impl JsonSchema for ProfilesParam {
                         },
                         {
                             "type": "object", "properties": {"offset_boundaries": associations}, "required": ["offset_boundaries"],
-                            "not": {"properties": {"type": {"enum": ["whole_boundaries"]}}, "required": ["type"]}
+                            "not": {"properties": {"type": {"enum": ["whole_boundaries", "drawn_material"]}}, "required": ["type"]}
                         },
                         {
                             "type": "object", "properties": {"type": {"enum": ["offset_boundaries"]}, "associations": associations},
@@ -1817,6 +1861,14 @@ pub(super) fn guide_rails_problem(v: &Value, count_for: Option<&str>, default_sk
             Err(crate::EngineError::BadParams { msg, .. }) => return Some(whole(msg)),
             Err(e) => return Some(whole(e)),
         }
+        if let Some(pieces) = rail.get("curves").and_then(Value::as_array) {
+            for (j, piece) in pieces.iter().enumerate() {
+                if let Some(key) = piece.as_object().and_then(|o| o.keys().find(|k| !matches!(k.as_str(), "sketch" | "curve"))) {
+                    let key = super::check::truncate(key, 64);
+                    return Some(whole(format!("unknown key `{key}` in `rails[{i}].curves[{j}]`: a piece takes `sketch` and `curve`")));
+                }
+            }
+        }
         if let Some(key) = rail.as_object().and_then(|o| o.keys().find(|k| !matches!(k.as_str(), "sketch" | "curves"))) {
             let key = super::check::truncate(key, 64);
             return Some(whole(format!("unknown key `{key}` in `rails[{i}]`: a rail takes `sketch` and `curves`")));
@@ -1830,7 +1882,7 @@ pub(super) fn guide_rails_problem(v: &Value, count_for: Option<&str>, default_sk
 pub(super) fn rail_curves_schema() -> Value {
     let piece = json!({"anyOf": [
         {"type": "string"},
-        {"type": "object", "required": ["sketch", "curve"], "properties": {
+        {"type": "object", "required": ["sketch", "curve"], "additionalProperties": false, "properties": {
             "sketch": {"description": "The sketch the curve is in.", "type": ["number", "string"]},
             "curve": {"type": "string"}
         }}
@@ -2169,6 +2221,7 @@ impl<'de> Deserialize<'de> for AxisLine {
                         None
                     }
                 }
+                Value::Object(_) if crate::cmd::stored_axis_key(&v).is_some() => None,
                 Value::Object(_) => crate::cmd::axis_line_object(&v).err().map(whole),
                 _ => Some(whole("`axis` is required")),
             }
@@ -2190,7 +2243,7 @@ impl JsonSchema for AxisLine {
         let origin = generator.subschema_for::<PointExpr3>();
         let saved = json!({"required": ["type"], "properties": {"type": {"enum": ["edge", "face"]}}});
         json_schema!({
-            "description": "An axis: X, Y or Z (any case), a construction axis's name (the plane follows it as it moves), {\"origin\"?: [x, y, z] of numbers in mm or length expressions such as \"r - 2 mm\" (default: the origin; the plane follows the expressions as the parameters change), \"dir\": [x, y, z] that isn't zero}, or a straight or circular edge, or a cylinder, cone or torus face, of a body ({\"edge\": [x, y, z]} or {\"face\": [x, y, z]}, a point on it, or as saved: {\"type\": \"edge\" or \"face\", \"at\", \"name\"?}), whose axis the plane follows as the model changes.",
+            "description": "An axis: X, Y or Z (any case), a construction axis's name (the plane follows it as it moves), {\"origin\"?: [x, y, z] of numbers in mm or length expressions such as \"r - 2 mm\" (default: the origin; the plane follows the expressions as the parameters change), \"dir\": [x, y, z] that isn't zero}, a construction or origin axis as saved ({\"type\": \"axis\", \"feature\"} or {\"type\": \"datum\", …}), or a straight or circular edge, or a cylinder, cone or torus face, of a body ({\"edge\": [x, y, z]} or {\"face\": [x, y, z]}, a point on it, or as saved: {\"type\": \"edge\" or \"face\", \"at\", \"name\"?}), whose axis the plane follows as the model changes.",
             "anyOf": [
                 {"type": "string"},
                 {
@@ -2201,7 +2254,8 @@ impl JsonSchema for AxisLine {
                 },
                 picked_at("face", &point),
                 picked_at("edge", &point),
-                {"type": "object", "properties": {"type": {"enum": ["edge", "face"]}}, "required": ["type"]}
+                {"type": "object", "properties": {"type": {"enum": ["edge", "face"]}}, "required": ["type"]},
+                {"type": "object", "properties": {"type": {"enum": ["axis", "datum"]}}, "required": ["type"]}
             ]
         })
     }
@@ -2489,6 +2543,28 @@ pub struct PlaneCommon {
     /// construction feature changes no body, whatever this lists.
     #[serde(default)]
     pub participants: Option<StringList>,
+    /// Reverse normal (#30164): the plane, in the same place, faces the other way (its normal and
+    /// y axis reversed), so a sketch on it turns over and an offset plane from it goes to the
+    /// other side. Default false.
+    #[serde(default)]
+    pub reverse: Option<bool>,
+}
+
+/// [`ConstructionCommon`] for a construction axis, which can be reversed.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize, JsonSchema)]
+pub struct AxisCommon {
+    /// The feature's name in the timeline.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The bodies taking part, which every feature records; each an existing body or `*`. A
+    /// construction feature changes no body, whatever this lists.
+    #[serde(default)]
+    pub participants: Option<StringList>,
+    /// Reverse direction (#30164): the axis points the other way, so a circular pattern or a
+    /// plane at an angle about it turns the other way; a revolve keeps its own direction option.
+    /// Default false.
+    #[serde(default)]
+    pub reverse: Option<bool>,
 }
 
 /// The keys `features::add_feature` reads for every feature command, whatever else it takes:

@@ -365,6 +365,15 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
                 || matches!(item, Sel::Profile { sketch, .. } if s.active_sketch == Some(*sketch))
         })
         && ["joints", "occurrences", "components", "canvases", "point_clouds"].iter().all(|key| keys(p, key).is_empty());
+    // The canvases asked for, found before anything goes: one of a component deleted here goes
+    // with it, and a name several share means the one it meant when asked.
+    let images: Vec<(String, Option<ids::ObjectId>)> = keys(p, "canvases")
+        .into_iter()
+        .map(|k| {
+            let id = s.doc.canvases.iter().find(|c| c.id.to_string() == k || c.name == k).map(|c| c.id);
+            (k, id)
+        })
+        .collect();
     let before = s.model.clone();
     let before_doc = s.doc.clone();
     let mut joints = p
@@ -591,13 +600,18 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
         delete_components(s, &components)?;
         done = true;
     }
-    for k in keys(p, "canvases") {
+    for (k, id) in images {
+        let canvas = id.and_then(|id| s.doc.canvases.iter().find(|c| c.id == id));
+        if id.is_some() && canvas.is_none() {
+            done = true;
+            continue;
+        }
         // A locked canvas stays (#12310), as a locked body does.
-        if let Some(c) = s.doc.canvases.iter().find(|c| c.id.to_string() == k || c.name == k).filter(|c| c.locked) {
+        if let Some(c) = canvas.filter(|c| c.locked) {
             skip(super::sketch_canvas::locked_reason(c));
             continue;
         }
-        sub(s, "canvas.delete", json!({ "canvas": k }))?;
+        sub(s, "canvas.delete", json!({ "canvas": id.map_or(k, |id| id.to_string()) }))?;
         done = true;
     }
     for k in keys(p, "point_clouds") {
@@ -819,7 +833,9 @@ mod tests {
             .to_string();
         let hole = run(&mut s, "sketch.circle.center", json!({"center": [30, 15], "radius": 2}))["curves"][0].as_str().unwrap().to_string();
         run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Plate"}));
+        // The plate is picked: left to the default, it would take the hole's circle alone once the
+        // outline is gone, as an extrude made then does (#33362).
+        run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Plate", "profiles": [{"point": [5, 2]}]}));
         for i in 0..6 {
             run(&mut s, "solid.cylinder", json!({"base": [12 + 3 * i, 8, -1], "radius": 1, "height": 10, "operation": "cut"}));
         }

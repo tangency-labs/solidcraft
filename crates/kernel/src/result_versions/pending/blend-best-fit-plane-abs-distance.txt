@@ -1,0 +1,1 @@
+blend: best_fit_plane_to_points measures absolute orthogonal distance so outliers on the negative-normal side are not ignored (#33608)
