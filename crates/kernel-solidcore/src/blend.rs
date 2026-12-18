@@ -1006,8 +1006,8 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
 /// neighbours to the second order exactly (jumps of about 1e-13); a corner solidcore builds some
 /// other way where it was asked to set one back (it takes a setback at an N x N corner whose
 /// blends it does not set back, curvature sections beside a curved face) is only tangent there,
-/// jumping by about 1 / r, and is not taken. A corner with no such edge, or a seam that could not
-/// be sampled, is not shown G2 and is not taken either.
+/// jumping by about 1 / r, and is not taken. A corner with no such edge, or a seam not sampled
+/// at every station, is not shown G2 and is not taken either.
 fn set_back_corners_are_g2(made: &Body, radius: f64, set_back: &[(Vec3, f64)]) -> bool {
     let Ok(rec) = crate::native::brep_record(made) else { return false };
     let point = |v: u32| rec.vertices.get(v as usize).map(|x| v3(x.point));
@@ -1016,15 +1016,23 @@ fn set_back_corners_are_g2(made: &Body, radius: f64, set_back: &[(Vec3, f64)]) -
         let reach = distance * 3f64.sqrt() + 1e-6 * made.size().max(1.0);
         let near: Vec<usize> = (0..rec.edges.len())
             .filter(|&e| {
-                rec.edges.get(e).is_some_and(|edge| edge.uses.len() == 2 && edge.vertices.iter().all(|&v| point(v).is_some_and(|p| p.dist(corner) <= reach)))
+                // A seam between two faces (a periodic face's own seam is no seam to measure).
+                rec.edges.get(e).is_some_and(|edge| {
+                    matches!(edge.uses.as_slice(), [a, b] if a.face != b.face)
+                        && edge.vertices.iter().all(|&v| point(v).is_some_and(|p| p.dist(corner) <= reach))
+                })
             })
             .collect();
         if near.is_empty() {
             return false;
         }
-        let Ok(report) = crate::continuity::seam_diagnostics(made, &near, 17, crate::ContinuityTolerances::default()) else { return false };
+        const SAMPLES: usize = 17;
+        let Ok(report) = crate::continuity::seam_diagnostics(made, &near, SAMPLES, crate::ContinuityTolerances::default()) else { return false };
+        // Every seam measured whole: none left out or unmeasured, no station dropped.
         if report.unmeasured > 0
-            || report.seams.is_empty()
+            || report.skipped > 0
+            || report.seams.len() != near.len()
+            || report.seams.iter().any(|s| s.samples != SAMPLES)
             || !report.seams.iter().flat_map(|s| &s.stations).all(|st| st.curvature_jump_per_mm.is_finite() && st.curvature_jump_per_mm <= tol)
         {
             return false;
