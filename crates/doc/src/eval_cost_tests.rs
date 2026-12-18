@@ -12496,6 +12496,7 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 connectors: Vec::new(),
                 leave: [None, None],
                 sampled_ends: false,
+                sampled_sections: false,
             },
             None,
         )
@@ -14334,6 +14335,27 @@ fn plate_run_through(operation: Operation, y: [f64; 2]) -> Document {
     let kind = FeatureKind::Extrude { sketch: SketchId(sketch), profiles: ProfileSel::All, extent, operation, targets: Vec::new(), thin: None };
     doc.add_feature(kind, Some("Run")).unwrap();
     doc
+}
+
+/// A cut that splits a body says so with each piece's volume (#29302), measured when the note is
+/// read and not while the cut is evaluated: every evaluation of a spline cut through two rounds
+/// spent 161 ms of its 861 integrating its two pieces for a note only `timeline.inspect` reads.
+/// The slot (x 10..20) runs through the 40 x 30 x 10 mm plate, leaving 10 x 30 x 10 and
+/// 20 x 30 x 10 mm³; the bodies measured for the note are the model's own, so the measure stays
+/// with them for whatever asks next.
+#[test]
+fn a_cut_split_measures_its_pieces_only_when_its_note_is_read() {
+    let doc = plate_run_through(Operation::Cut, [-5.0, 35.0]);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let integrated = |model: &Model| -> Vec<bool> {
+        model.state().bodies.iter().filter(|b| b.name.starts_with("Plate")).map(|b| b.body.cached_measure_bits().0.is_some()).collect()
+    };
+    assert_eq!(integrated(&model), [false, false], "a piece was integrated while the cut was evaluated");
+    let note = model.results[3].cut_split_note().expect("the cut split the plate");
+    assert!(note.starts_with("the cut split `Plate` into 2 bodies: `Plate` ("), "{note}");
+    assert!(note.contains("`Plate (1)` (") && note.contains("(3000 mm³)") && note.contains("(6000 mm³)"), "{note}");
+    assert_eq!(integrated(&model), [true, true], "the note measured bodies other than the model's");
 }
 
 /// An Extrude Through All with no target bodies reads every body of the model, each of which says
@@ -18230,7 +18252,10 @@ pub(in crate::eval) mod construction_state {
                 FeatureKind::ConstructionPoint { def: crate::construct::PointDef::At { point: crate::construct::GeoRef::Vertex { at, edges: None } } }
             } else {
                 let at = crate::apply_point(m, Vec3::new(0.0, 3.0, 0.0));
-                FeatureKind::ConstructionAxis { def: crate::construct::AxisDef::Edge { edge: crate::construct::GeoRef::Edge { at, name: None } } }
+                FeatureKind::ConstructionAxis {
+                    def: crate::construct::AxisDef::Edge { edge: crate::construct::GeoRef::Edge { at, name: None } },
+                    reverse: false,
+                }
             };
             let name = format!("Datum {k}");
             let id = doc.add_feature(kind, Some(name.as_str())).unwrap();
@@ -18262,7 +18287,7 @@ pub(in crate::eval) mod construction_state {
                     crate::construct::ConstructGeom::Point(crate::construct::resolve_point(&ctx, def).unwrap()),
                     crate::construct::source_bodies(&ctx, &def.refs()),
                 ),
-                FeatureKind::ConstructionAxis { def } => {
+                FeatureKind::ConstructionAxis { def, .. } => {
                     let (origin, dir) = crate::construct::resolve_axis(&ctx, def).unwrap();
                     (crate::construct::ConstructGeom::Axis { origin, dir }, crate::construct::source_bodies(&ctx, &def.refs()))
                 }
@@ -19372,6 +19397,52 @@ fn cam_profile_uses_retained_curves() {
     let mut points = points;
     points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
     assert_eq!(points, vec![Vec3::new(0.0, 0.0, 10.0), Vec3::new(0.0, 10.0, 10.0), Vec3::new(10.0, 0.0, 10.0), Vec3::new(10.0, 10.0, 10.0),]);
+}
+
+/// A live preview (unchecked, [`kernel::Validation::Off`]) of a design the window has built,
+/// checked, takes the window's results rather than building them again: opening a round's
+/// window rebuilt the round, and every feature before it, unchecked. Never the other way round:
+/// a checked evaluation sharing the cache of an unchecked one builds every feature itself.
+#[test]
+fn a_preview_takes_checked_builds_and_a_checked_evaluation_never_takes_unchecked_ones() {
+    let mut block = Document::new("rounded block");
+    block
+        .add_feature(
+            serde_json::from_value(
+                serde_json::json!({"type": "box", "corner": [0.0, 0.0, 0.0], "length": "10", "width": "10", "height": "10", "operation": "new_body"}),
+            )
+            .unwrap(),
+            Some("Block"),
+        )
+        .unwrap();
+    let (rounded, round) = with_feature(&block, "Round", serde_json::json!({"type": "fillet", "edges": [[10.0, 5.0, 10.0]], "radius": "2"}));
+    for checked in [kernel::Validation::EachFeature, kernel::Validation::EachStep] {
+        let mut window = Model::new();
+        window.set_validation(checked);
+        window.evaluate(&rounded);
+        assert!(window.result(round).unwrap().error.is_none());
+        // A fresh model on the window's cache alone: a copy of the window would carry its
+        // results, which a model reuses before it asks the cache.
+        let mut preview = Model::new();
+        preview.cache = window.cache.clone();
+        preview.set_preview(true);
+        preview.set_validation(kernel::Validation::Off);
+        preview.set_records_unchecked(true);
+        let work = counted(|| preview.evaluate(&rounded));
+        assert_eq!((work.blends, preview.last_recomputed), (0, 0), "{checked:?}: the preview built again what the window built");
+        assert_eq!(preview.state().digest(), window.state().digest(), "{checked:?}");
+
+        // The other way round: unchecked first, then a checked model sharing its cache (a model
+        // keeps its own results when its mode changes, so another model asks the cache).
+        let mut unchecked = Model::new();
+        unchecked.set_validation(kernel::Validation::Off);
+        unchecked.evaluate(&rounded);
+        let mut later = Model::new();
+        later.cache = unchecked.cache.clone();
+        later.set_validation(checked);
+        let work = counted(|| later.evaluate(&rounded));
+        assert_eq!((work.blends, later.last_recomputed), (1, 2), "{checked:?}: a checked evaluation took an unchecked build");
+    }
 }
 
 /// A modelled Thread with continuous flanks (as a new one is made) builds on a shaft and in a

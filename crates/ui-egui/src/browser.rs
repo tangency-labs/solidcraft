@@ -3136,7 +3136,7 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
         if r.clicked {
             if app.dialog.is_some() {
                 if let Some(x) = sel {
-                    pick_from_browser(app, x);
+                    pick_from_browser(app, x, r.how.as_ref());
                 }
             } else {
                 click_select(app, r.how.as_ref(), sel);
@@ -3749,7 +3749,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
 }
 
 /// The menu of a point cloud.
-pub fn point_cloud_items(app: &SolveApp, id: u64) -> Vec<Item> {
+pub fn point_cloud_items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
     point_clouds::items(app, id)
 }
 
@@ -3910,7 +3910,7 @@ pub(crate) fn pick_sketch_into_dialog(app: &mut SolveApp, id: u64) -> bool {
 
 /// Browser picks go only into compatible active dialog inputs. Outside a dialog, planes and
 /// axes become the selection; body rows use the ordinary Ctrl/Shift-aware selection path.
-fn pick_from_browser(app: &mut SolveApp, x: Sel) {
+fn pick_from_browser(app: &mut SolveApp, x: Sel, how: Option<&How>) {
     // The chat's picker takes a body into Bodies whichever list is active (#11318).
     if let (Sel::Body { .. }, Some(d)) = (&x, app.dialog.as_mut()) {
         d.activate_input_taking(crate::selection::BODIES);
@@ -3945,6 +3945,9 @@ fn pick_from_browser(app: &mut SolveApp, x: Sel) {
     };
     if let Some(mut d) = app.dialog.take() {
         if let Some(sel) = d.candidate(&app.session, &hit) {
+            if matches!(how, Some(How::Toggle | How::Range(_) | How::RangeAdd(_))) {
+                d.prepare_add_pick(&app.session, &sel);
+            }
             d.pick(&app.session, sel);
         }
         app.dialog = Some(d);
@@ -4766,7 +4769,7 @@ fn entry_row(
         // asking for the rows between this one and the anchor.
         if folder == "construction" || (folder == "bodies" && !shift && app.dialog.is_some()) {
             if let Some(s) = e.sel.clone() {
-                pick_from_browser(app, s);
+                pick_from_browser(app, s, r.how.as_ref());
             }
         } else if folder == "sketches"
             && !rows.ui().input(|i| i.modifiers.any())
