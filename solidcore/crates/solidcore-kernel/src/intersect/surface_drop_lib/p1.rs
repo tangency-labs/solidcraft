@@ -1115,7 +1115,6 @@ pub fn fix_boundary_curves(
             // How far a neighbour lies across the boundary compared with along it.
             let slope = |across: f64, along: f64| across.abs() <= RUNS_ALONG * along.abs();
             let along_u = slope(p.x - knot.x, p.y - knot.y) && slope(n.x - knot.x, n.y - knot.y);
-            let along_v = slope(p.y - knot.y, p.x - knot.x) && slope(n.y - knot.y, n.x - knot.x);
             // Only a knot inside the tolerance band is considered, as upstream: with a
             // zero or negative tolerance nothing is moved.
             if (knot.x < u0 + uv_tol_x || knot.x > u1 - uv_tol_x)
@@ -1126,6 +1125,13 @@ pub fn fix_boundary_curves(
                 ctrl_poly.get_mut(next).ok_or_else(bad)?.x = knot.x;
                 changed = true;
             }
+            // Snapping U can change both slopes and the distance available
+            // for the V bend. Judge V on the polygon we will actually move.
+            let (p, n) = (
+                *ctrl_poly.get(prev).ok_or_else(bad)?,
+                *ctrl_poly.get(next).ok_or_else(bad)?,
+            );
+            let along_v = slope(p.y - knot.y, p.x - knot.x) && slope(n.y - knot.y, n.x - knot.x);
             if (knot.y < v0 + uv_tol_y || knot.y > v1 - uv_tol_y)
                 && ((knot.y == v0 || knot.y == v1) || along_v)
                 && !flattening_would_cusp([p, knot, n], Axis::V, uv_domain, (uv_tol_x, uv_tol_y))

@@ -788,6 +788,33 @@ fn refinement_receives_rail_index_geom_and_short_list_and_preserves_warning_only
 }
 
 #[test]
+fn a_saved_rail_preserves_an_empty_mate_curve_slot() {
+    let mut f = Fixture::new([&[1.0], &[1.0]], false);
+    let id = f.geom;
+    let rail = f.fb.geom(id).unwrap().rail(0).unwrap();
+    let primary = eu::primary_edgeuse(f.fb.brep(), rail).unwrap().unwrap();
+    let mate = eu::mate(f.fb.brep(), primary).unwrap().unwrap();
+    let both = f.context().rail_copy(id, 0).unwrap();
+    assert!(both.primary_owns_uv);
+    assert!(both.mate_curve.is_some());
+    f.fb.set_edgeuse_uv_curve(primary, None, true, true)
+        .unwrap();
+    let mate_only = f.context().rail_copy(id, 0).unwrap();
+    assert!(!mate_only.primary_owns_uv);
+    assert!(mate_only.mate_curve.is_some());
+    f.fb.set_edgeuse_uv_curve(primary, Some(both.uv_curve), true, true)
+        .unwrap();
+    f.fb.set_edgeuse_uv_curve(mate, None, true, true).unwrap();
+    // Lookup can still return the primary's trim. Restoring that trim
+    // onto the mate would change the surface to which it belongs.
+    assert_eq!(
+        eu::uv_trim_curve(f.fb.brep(), mate).unwrap().1,
+        Some(primary)
+    );
+    assert!(f.context().rail_copy(id, 0).unwrap().mate_curve.is_none());
+}
+
+#[test]
 fn typed_split_adapter_keeps_vertex_backlinks_cached_ends_and_copied_rail_data() {
     let mut f = Fixture::new([&[1.0], &[1.0]], false);
     let id = f.geom;

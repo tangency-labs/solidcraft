@@ -45,6 +45,7 @@ use solidcore::offset::wall_room::{
 use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
 use solidcore::topology::brep::p2::is_manifold_solid;
+use solidcore::topology::brep::sheet::turn_over_sheet;
 use solidcore::{Brep, EntityRef, FaceId, Kernel, SolidError, Vec3};
 
 use crate::body::{finish_closed, finish_proved, finish_under, Body, Contract, Expect, Proof};
@@ -975,9 +976,38 @@ pub fn thicken(body: &Body, thickness: f64, symmetric: bool) -> Result<()> {
         }
         match shell_brep_full(k, b, thickness, &[]) {
             Ok(made) => replace_closed(k, b, made, expect),
+            Err(e) if !symmetric && thickness > 0.0 && extended_face_collapses(&e) => {
+                // (solidcraft#13704) a face whose offset collapses (a bend thickened to its axis
+                // or past it, a half sphere to its centre) is mated across only by an inward
+                // move: the same solid is the sheet turned over and thickened against its new
+                // normals, which is tried once; the sheet is turned back when that fails too
+                turn_over_sheet(k, b)?;
+                #[allow(
+                    clippy::float_arithmetic,
+                    reason = "the same thickness against the turned sheet's normals: a sign"
+                )]
+                let against = -thickness;
+                match shell_brep_full(k, b, against, &[]) {
+                    Ok(made) => replace_closed(k, b, made, expect),
+                    Err(again) if again.is_cancelled() => Err(again),
+                    Err(_) => {
+                        turn_over_sheet(k, b)?;
+                        Ok(Err(status(e, &in_list(b))))
+                    }
+                }
+            }
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }
     })?
+}
+
+/// Whether `e` is the extended offset's refusal of a face whose offset collapses to no surface
+/// ([`OffsetFailure::ExtendedFaceCollapses`]): an outward move does not mate across such a face.
+fn extended_face_collapses(e: &SolidError) -> bool {
+    matches!(
+        e.failure().map(|f| &f.reason),
+        Some(Reason::Offset(OffsetFailure::ExtendedFaceCollapses { .. }))
+    )
 }
 
 /// The closed single-shell sheet `body` thickened into a hollow two-shell solid by `thickness`

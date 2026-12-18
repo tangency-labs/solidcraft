@@ -456,6 +456,7 @@ fn cuts_off_corner(
     span: &crate::intersect::curve_class::p1::CurveInterval<FilletObject>,
     ends: [(EdgeId, VertexId); 2],
 ) -> Result<bool> {
+    use super::super::super::tangent_rollover::derivatives_ahead;
     use crate::geom::tol::ScaledZero;
     use crate::nurbs::math::gamma;
     use crate::topology::{edge, vertex};
@@ -467,14 +468,13 @@ fn cuts_off_corner(
     if !super::super::super::tangent_rollover::clears_vertex(k, curve, corner, 0.0)? {
         return Ok(false);
     }
-    // The rail's start runs into the span, its end back into it.
+    // At a knot, take the rail derivative inside the span and the seam
+    // derivative toward the corner.
     let rail_ends = [
-        (span.start.t_param(), span.interval.min(), 1.0, false),
-        (span.end.t_param(), span.interval.max(), -1.0, true),
+        (span.start.t_param(), span.interval.min(), 1.0),
+        (span.end.t_param(), span.interval.max(), -1.0),
     ];
-    for ((seam_edge, rail_vertex), (seam_param, param, into, from_left)) in
-        ends.into_iter().zip(rail_ends)
-    {
+    for ((seam_edge, rail_vertex), (seam_param, param, into)) in ends.into_iter().zip(rail_ends) {
         let Some(seam) = edge::evaluation_curve(target, seam_edge)? else {
             return Ok(false);
         };
@@ -483,8 +483,8 @@ fn cuts_off_corner(
             (Some(from), Some(to)) if to == grid && from != grid => 1.0,
             _ => return Ok(false),
         };
-        let at_seam = seam.evaluate(k, seam_param, 1, true, false)?;
-        let at_rail = curve.evaluate(k, param, 1, from_left, false)?;
+        let at_seam = derivatives_ahead(k, &seam, seam_param, 1, toward)?;
+        let at_rail = derivatives_ahead(k, curve, param, 1, into)?;
         let (Some(&contact), Some(&along_seam), Some(&along_rail)) =
             (at_seam.first(), at_seam.get(1), at_rail.get(1))
         else {

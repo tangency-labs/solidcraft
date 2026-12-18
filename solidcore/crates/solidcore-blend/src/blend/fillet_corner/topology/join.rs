@@ -1191,7 +1191,11 @@ impl FilletCorner {
         } else if self.seam_pair.is_none() && between.iter().any(|edges| edges.len() > 1) {
             return Ok(JoinTopology::RefusedAcrossEdges);
         }
-        let on_edge = [!between[0].is_empty(), !between[1].is_empty()];
+        // A two-edge wall of a CliffJoin still goes through the vertex.
+        // Only a classified seam pair has a passage across both edges.
+        let on_edge = between
+            .each_ref()
+            .map(|side| side.len() == 1 || (side.len() == 2 && self.seam_pair.is_some()));
         // lFirst = (abOnEdge[0] || !abOnEdge[1]) ? 0 : 1
         let first = usize::from(!on_edge[0] && on_edge[1]);
         let other = 1 - first;
