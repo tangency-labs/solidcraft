@@ -1840,6 +1840,10 @@ pub struct PrefsWindow {
     applied_profile: Option<bool>,
     /// The Kernel preference the router last switched to ([`apply_kernel`]).
     applied_kernel: Option<String>,
+    /// The shown design still owes its rebuild on the kernel switched to: it could not start yet
+    /// (a file being opened or picked, or the command refused), and is started on a later frame
+    /// ([`rebuild_open_designs_shown`]).
+    kernel_rebuild_owed: bool,
     /// The display quality this window's frame set up its views with ([`apply`]), so a result
     /// waiting for it is adopted by what this window set, not by what the process-wide level
     /// reads (another window in the process may have set it since).
@@ -2025,7 +2029,9 @@ pub(crate) fn committed_agent_instructions(app: &SolveApp) -> Option<&str> {
 /// Every setting the dialog changes, for Cancel and Restore Defaults.
 #[derive(Clone)]
 pub struct Snapshot {
-    prefs: Prefs,
+    pub(crate) prefs: Prefs,
+    pub(crate) policy_chosen: std::collections::BTreeSet<&'static str>,
+    pub(crate) policy_untouched: std::collections::BTreeMap<&'static str, crate::policy::Setting>,
     panel_layout: Option<serde_json::Value>,
     panel_layout_state: crate::panel_runtime::PanelLayoutSnapshot,
     panel_visibility: crate::panel_runtime::PanelVisibilitySnapshot,
@@ -2057,6 +2063,8 @@ impl Snapshot {
         let panel_layout_deferred = panel_layout.is_none().then(|| app.panel_layout_preferences.clone());
         Snapshot {
             prefs: app.preferences.clone(),
+            policy_chosen: app.policy.chosen.clone(),
+            policy_untouched: app.policy.untouched.clone(),
             panel_layout,
             panel_layout_state: crate::panel_runtime::panel_layout_snapshot(app),
             panel_visibility: crate::panel_runtime::PanelVisibilitySnapshot::capture(app),
@@ -2101,6 +2109,8 @@ impl Snapshot {
         let library_places = std::mem::take(&mut app.preferences.library_places);
         let my_library_folder = std::mem::take(&mut app.preferences.my_library_folder);
         app.preferences = self.prefs;
+        app.policy.chosen = self.policy_chosen;
+        app.policy.untouched = self.policy_untouched;
         app.preferences.plugin_grants = plugin_grants;
         app.preferences.plugin_importer_options = plugin_importer_options;
         app.preferences.view_window_setups = view_window_setups;
@@ -2150,6 +2160,8 @@ impl Snapshot {
     fn matches(&self, app: &SolveApp) -> bool {
         let Snapshot {
             prefs,
+            policy_chosen,
+            policy_untouched,
             panel_layout: _,
             panel_layout_state,
             panel_visibility: _,
@@ -2186,6 +2198,8 @@ impl Snapshot {
             held == app.preferences
         };
         same_prefs
+            && *policy_chosen == app.policy.chosen
+            && *policy_untouched == app.policy.untouched
             && crate::panel_runtime::panel_layout_matches(app, panel_layout_state)
             && panel_layout_deferred.as_ref().is_none_or(|deferred| *deferred == app.panel_layout_preferences)
             && *dark == app.ui.dark
@@ -2603,6 +2617,9 @@ pub(crate) fn kernel_shown<'a>(pref: &str, offered: &[&'a str]) -> Option<&'a st
 pub(crate) fn apply_kernel(app: &mut SolveApp) {
     let pref = app.preferences.kernel.trim().to_owned();
     if app.prefs_window.applied_kernel.as_deref() == Some(pref.as_str()) {
+        if app.prefs_window.kernel_rebuild_owed {
+            rebuild_open_designs_shown(app);
+        }
         return;
     }
     app.prefs_window.applied_kernel = Some(pref.clone());
@@ -2634,11 +2651,37 @@ pub(crate) fn apply_kernel(app: &mut SolveApp) {
     rebuild_open_designs(app);
 }
 
-/// Every open design built again on the kernel the program switched to.
-fn rebuild_open_designs(app: &mut SolveApp) {
-    app.session.rebuild_on_kernel();
+/// Every open design built again on the kernel the program switched to, off the window thread:
+/// the shown one at once, as Compute All runs (its progress shows, and Cancel stops it), the
+/// others when they are next shown ([`crate::documents::DocSlot::kernel_rebuild_owed`]). Built on
+/// the window thread, a kernel that never answered froze the app (ticket 7072). A rebuild beside
+/// the window (an open's recheck) stops: its model would be the old kernel's, and the design is
+/// built from nothing on the new one anyway.
+pub(crate) fn rebuild_open_designs(app: &mut SolveApp) {
+    rebuild_open_designs_shown(app);
     for slot in app.docs.background_mut() {
-        slot.session.rebuild_on_kernel();
+        slot.session.drop_recheck();
+        slot.kernel_rebuild_owed = true;
+    }
+}
+
+/// The shown design built from nothing on the kernel the program switched to, off the window
+/// thread ([`rebuild_open_designs`]).
+/// One that cannot start now (a file being opened or picked would run it on the window thread;
+/// a command may be refused) stays owed and starts on a later frame: the design is never left
+/// built on the kernel it was switched from without the switch's rebuild pending.
+pub(crate) fn rebuild_open_designs_shown(app: &mut SolveApp) {
+    app.session.drop_recheck();
+    if app.file_load_holds() || app.file_picker.is_some() {
+        app.prefs_window.kernel_rebuild_owed = true;
+        return;
+    }
+    let was_owed = std::mem::replace(&mut app.prefs_window.kernel_rebuild_owed, false);
+    if let Err(e) = app.run_heavy("timeline.compute_all", serde_json::json!({})) {
+        if !was_owed {
+            log::warn!("the design is not built again on the new kernel yet: {e}; it will be once it can");
+        }
+        app.prefs_window.kernel_rebuild_owed = true;
     }
 }
 
@@ -2682,11 +2725,15 @@ pub fn new_drawing_params(app: &SolveApp, params: Value) -> Value {
     new_drawing_params_for(&app.session.doc, &app.preferences, params)
 }
 
+/// The saved template preference that applies to this design, without reading a template file.
+pub(crate) fn new_drawing_template<'a>(doc: &solidcraft_engine::doc::Document, prefs: &'a Prefs) -> &'a str {
+    if template::is_assembly(doc) { &prefs.assembly_drawing_template } else { &prefs.part_drawing_template }
+}
+
 pub(crate) fn new_drawing_params_for(doc: &solidcraft_engine::doc::Document, p: &Prefs, mut params: Value) -> Value {
     let Some(given) = params.as_object_mut() else { return params };
     if !given.contains_key("template") {
-        let chosen = if template::is_assembly(doc) { &p.assembly_drawing_template } else { &p.part_drawing_template };
-        given.insert("template".into(), json!(chosen));
+        given.insert("template".into(), json!(new_drawing_template(doc, p)));
         given.entry("projection").or_insert_with(|| json!(p.default_projection));
         let font = p.ui_font.trim();
         if solidcraft_engine::sketch::check_family(font).is_ok() {
@@ -5570,7 +5617,14 @@ fn apply_preferences(app: &mut SolveApp, new: Prefs, p: &serde_json::Value) -> R
         up_axis_changed(app);
     }
     follow_view_fov(app);
-    preferences_reply(&app.preferences)
+    let result = preferences_reply(&app.preferences)?;
+    for lock in crate::policy::LOCKS {
+        if p.get(lock.pref).is_some() && !app.policy.locks(lock.pref) {
+            app.policy.chosen.insert(lock.pref);
+            app.policy.untouched.remove(lock.pref);
+        }
+    }
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -10169,6 +10223,32 @@ mod tests {
         h.frames(5);
         assert!(shows(&far), "clearing a search shows the theme in use: {far}");
         assert_eq!(h.app.preferences.theme, far, "showing a theme never chooses one");
+        h.call("ui.prefs", json!({"button":"cancel"}));
+    }
+
+    /// #33482: the gradient's colours and its Middle color option stood against each other, with
+    /// no space between them. Each part keeps a gap to the next, on one line.
+    #[test]
+    fn the_gradient_colours_and_the_middle_option_stand_apart() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1600,"height":1100}));
+        h.call("ui.prefs", json!({"language":"en"}));
+        h.call(
+            "ui.prefs",
+            json!({"viewport_background": [250, 200, 120], "viewport_background_middle": [90, 160, 60], "viewport_background_bottom": [20, 40, 90]}),
+        );
+        h.call("ui.prefs", json!({"open":"Interface"}));
+        h.frames(3);
+        super::reveal_preference(&mut h, "prefs:viewport_gradient:bottom");
+        h.frames(2);
+        let gap = solidcraft_theme::Tokens::get().space_6;
+        let parts =
+            ["top", "middle_option", "middle", "bottom"].map(|name| crate::scenario::rect_of(&format!("prefs:viewport_gradient:{name}")).unwrap());
+        for pair in parts.windows(2) {
+            assert!((pair[0].center().y - pair[1].center().y).abs() < pair[0].height() / 2.0, "one line: {parts:?}");
+            assert!(pair[1].left() - pair[0].right() >= gap - 0.5, "a gap of {gap} between the parts: {parts:?}");
+        }
         h.call("ui.prefs", json!({"button":"cancel"}));
     }
 
