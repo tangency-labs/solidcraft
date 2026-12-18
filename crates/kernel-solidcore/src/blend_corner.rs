@@ -38,8 +38,8 @@ pub(crate) struct Rounds {
 /// moved or mirrored ([`moved_rounds`]).
 #[derive(Debug)]
 pub(crate) enum RoundsOf {
-    Made(Rounds),
-    Moved(MovedRounds),
+    Made(Box<Rounds>),
+    Moved(Box<MovedRounds>),
 }
 
 /// The rounds of a body moved or mirrored by a matrix that keeps lengths, made when a later round
@@ -62,7 +62,7 @@ impl RoundsOf {
     /// carry them (the body before them did not move, or its faces and edges are not its own).
     pub(crate) fn get(&self) -> Option<&Rounds> {
         match self {
-            RoundsOf::Made(r) => Some(r),
+            RoundsOf::Made(r) => Some(r.as_ref()),
             RoundsOf::Moved(m) => m.made.get_or_init(|| m.make()).as_ref(),
         }
     }
@@ -70,7 +70,7 @@ impl RoundsOf {
     /// The rounds that made the body itself (over its own history), not ones a move carried.
     pub(crate) fn made(&self) -> Option<&Rounds> {
         match self {
-            RoundsOf::Made(r) => Some(r),
+            RoundsOf::Made(r) => Some(r.as_ref()),
             RoundsOf::Moved(_) => None,
         }
     }
@@ -176,7 +176,7 @@ pub(crate) fn moved_rounds(body: &Body, mut moved: Body, matrix: [[f64; 4]; 4]) 
         return moved;
     }
     let carried = MovedRounds { from: body.clone(), moved: history, matrix, made: std::sync::OnceLock::new() };
-    moved.rounds = Some(std::sync::Arc::new(RoundsOf::Moved(carried)));
+    moved.rounds = Some(std::sync::Arc::new(RoundsOf::Moved(Box::new(carried))));
     moved
 }
 

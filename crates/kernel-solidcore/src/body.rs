@@ -2235,7 +2235,7 @@ impl Body {
     /// ([`crate::blend_corner::Rounds`]).
     pub(crate) fn with_rounds(mut self, before: &Body, edges: Vec<(usize, f64)>, turn: crate::FilletTurn) -> Self {
         let rounds = crate::blend_corner::Rounds { before: before.clone(), edges, turn, step: None };
-        self.rounds = Some(std::sync::Arc::new(crate::blend_corner::RoundsOf::Made(rounds)));
+        self.rounds = Some(std::sync::Arc::new(crate::blend_corner::RoundsOf::Made(Box::new(rounds))));
         self
     }
 
