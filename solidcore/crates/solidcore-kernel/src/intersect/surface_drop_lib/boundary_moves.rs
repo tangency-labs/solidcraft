@@ -1793,11 +1793,6 @@ mod tests {
         assert!(bounded(&mut p, &[0.0, 1.0], &DOM, &b).is_err());
     }
 
-    /// An interior knot strictly inside the domain whose traced neighbours stay inside the
-    /// domain strictly on opposite sides (an oblique monotone departure or arrival within
-    /// `uv_tol` of a boundary) is never flattened where doing so would induce a cusp-scale
-    /// bend, even when the budget would cover upstream's flatten; a gentle isoline with tiny
-    /// monotone drift and a boundary turn at the same knot still flatten as upstream.
     #[test]
     fn an_unmoved_interior_handle_must_still_be_in_the_domain() {
         // Both neighbouring knots are well inside. The shared boundary
@@ -1819,6 +1814,21 @@ mod tests {
         );
     }
 
+    #[test]
+    fn snapping_one_axis_preserves_the_tangent_on_the_other() {
+        let mut p = poly(0, (0.2, 0.004), (0., 0.005), (0.3, 0.006));
+        assert!(fix_boundary_curves(&mut p, &DOM, 0.01, 0.01).expect("corner"));
+        // The knot touches U exactly. After snapping U, flattening V too
+        // would collapse both handles onto the knot.
+        assert_eq!((p[2].x, p[4].x), (0., 0.));
+        assert_eq!((p[2].y, p[4].y), (0.004, 0.006));
+    }
+
+    /// An interior knot strictly inside the domain whose traced neighbours stay inside the
+    /// domain strictly on opposite sides (an oblique monotone departure or arrival within
+    /// `uv_tol` of a boundary) is never flattened where doing so would induce a cusp-scale
+    /// bend, even when the budget would cover upstream's flatten; a gentle isoline with tiny
+    /// monotone drift and a boundary turn at the same knot still flatten as upstream.
     #[test]
     fn a_monotone_in_domain_crossing_is_not_flattened() {
         for side in 0..4 {
