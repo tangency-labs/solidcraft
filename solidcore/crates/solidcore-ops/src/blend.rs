@@ -3795,6 +3795,10 @@ fn blend_impl_in(
                 && !any_swept(turn, edge_turns)
                 && !sizes_fitted()
             {
+                // the kernel error noted so far (the refusal's) put back where this gives up: the
+                // heal's own failures are not the blend's
+                let note = crate::session::note();
+                let code = crate::session::code_now();
                 match crate::attempts::run_opt("ops.blend.consuming_faces", || {
                     consume::blend_consuming_faces(body, order, kind, edges, &each, options)
                 }) {
@@ -3810,7 +3814,10 @@ fn blend_impl_in(
                     ) => {
                         return Err(e);
                     }
-                    Ok(None) | Err(_) => {}
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::code_back(code);
+                    }
                 }
             }
             // (not upstream) a convex round wider than a face beside its edge whose far edge is
@@ -3820,6 +3827,8 @@ fn blend_impl_in(
             if kind == Blend::Round && in_turn == InTurn::No && !any_swept(turn, edge_turns) {
                 let keep_edges =
                     edges.len() == 1 && options.edge_overflow == EdgeOverflow::KeepEdges;
+                let note = crate::session::note();
+                let code = crate::session::code_now();
                 match crate::attempts::run_opt("ops.blend.past_narrow_side", || {
                     blend_running_out(
                         body,
@@ -3844,7 +3853,10 @@ fn blend_impl_in(
                     ) => {
                         return Err(e);
                     }
-                    Ok(None) | Err(_) => {}
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::code_back(code);
+                    }
                 }
             }
             // (#22798) rounds refused only for bands that cross past free ends of their edges,
