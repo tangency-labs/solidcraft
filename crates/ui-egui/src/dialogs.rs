@@ -6808,7 +6808,14 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                     rows.push(Field::content(&group.advice_id, Content::Note(&group.advice)));
                     rows.push(Field::accessory(
                         &group.rows_id,
-                        Accessory::Readouts { namespace: "refused", secondary_label: None, wrapped: true, rows: readout, chosen: choice, hovered: hover },
+                        Accessory::Readouts {
+                            namespace: "refused",
+                            secondary_label: None,
+                            wrapped: true,
+                            rows: readout,
+                            chosen: choice,
+                            hovered: hover,
+                        },
                     ));
                 }
                 fields.push(Field::accessory("refused_faces", Accessory::Scroll { visible_rows: REFUSED_ROWS, children: rows }));
