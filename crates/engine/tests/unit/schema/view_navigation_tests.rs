@@ -3,9 +3,10 @@ use solidcraft_derive::json;
 
 use super::{
     AmbientOcclusionParams, AmbientOcclusionResult, AngleReadoutParams, CameraReply, DisplayToggleParams, FitHomeParams, FitHomeResult,
-    GraphicsPresetParams, GraphicsPresetResult, HistoryLayoutParams, HistoryLayoutResult, LayoutParams, LayoutResult, NavigateParams, NavigateResult,
-    NavigationBarParams, NormalToParams, PerspectiveParams, PerspectiveResult, RenderPanelVisibilityParams, RenderPanelVisibilityResult, RenderStage,
-    RenderStageParams, RenderStageResult, StandardViewParams, TabStep, TabStepParams, ToolParams, ToolResult, VisualStyleParams, VisualStyleResult,
+    GraphicsPresetParams, GraphicsPresetResult, HistoryLayoutParams, HistoryLayoutResult, LayoutParams, LayoutResult, LevelParams, NavigateParams,
+    NavigateResult, NavigationBarParams, NormalToParams, PerspectiveParams, PerspectiveResult, RenderPanelVisibilityParams,
+    RenderPanelVisibilityResult, RenderStage, RenderStageParams, RenderStageResult, StandardViewParams, TabStep, TabStepParams, ToolParams,
+    ToolResult, VisualStyleParams, VisualStyleResult,
 };
 use crate::Session;
 use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, closed_list, conforms, names_of};
@@ -29,8 +30,10 @@ fn schemas_and_the_key_check_agree() {
     assert_keys(input_schema_for::<RenderStageParams>(), &["stage"]);
     assert_keys(
         input_schema_for::<NavigateParams>(),
-        &["action", "anchor", "camera", "degrees", "delta", "direction", "factor", "fit", "free_orbit", "motion", "pivot", "viewport"],
+        // Test change: `nearest` (#29141), the level action's choice of the smaller turn.
+        &["action", "anchor", "camera", "degrees", "delta", "direction", "factor", "fit", "free_orbit", "motion", "nearest", "pivot", "viewport"],
     );
+    assert_keys(input_schema_for::<LevelParams>(), &["nearest"]);
 }
 
 const STANDARD_VIEWS: [&str; 7] = ["view.front", "view.back", "view.left", "view.right", "view.top", "view.bottom", "view.isometric"];
