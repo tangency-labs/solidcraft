@@ -23210,10 +23210,19 @@ fn feature_tools_with_constructor(
                 let shaped: Vec<loft_shape::ShapeSection> =
                     secs.iter().zip(&sketches).map(|((_, r), ss)| loft_shape::ShapeSection { ss, segs: r.outer.segs.as_slice() }).collect();
                 // How smoothly it meets each end section's extrusion (#20545).
+                // Keep circle start points: off, each circle starts where the one before does. On,
+                // between whole circles with no connector given, a connector through each circle's
+                // start pairs them start to start, so circles drawn from other angles twist the walls.
+                let kept_starts = (*keep_circle_starts
+                    && connectors.is_empty()
+                    && *continuity == [kernel::Continuity::G0; 2]
+                    && secs.iter().all(|(_, r)| r.holes.is_empty()))
+                .then(|| loft_shape::circle_start_connector(&shaped))
+                .flatten();
+                let connectors = kept_starts.as_ref().map_or(connectors.as_slice(), std::slice::from_ref);
                 let shape = kernel::LoftShape {
                     continuity: *continuity,
                     draft,
-                    // Keep circle start points: off, each circle starts where the one before does.
                     align_circle_seams: !*keep_circle_starts,
                     ..loft_shape::kernel_shape(connectors, leave, &shaped)?
                 };
