@@ -145,9 +145,7 @@ impl MovedRounds {
             for o in &p.origins {
                 origins.insert(match o {
                     EdgeOrigin::Edge { operand: 0, edge } => EdgeOrigin::Edge { operand: 0, edge: to(&edge_a, *edge)? },
-                    EdgeOrigin::Meet { a, b } => {
-                        EdgeOrigin::meet(a.try_map(|o| face(o).ok_or(())).ok()?, b.try_map(|o| face(o).ok_or(())).ok()?)
-                    }
+                    EdgeOrigin::Meet { a, b } => EdgeOrigin::meet(a.try_map(|o| face(o).ok_or(())).ok()?, b.try_map(|o| face(o).ok_or(())).ok()?),
                     EdgeOrigin::Edge { .. } => return None,
                 });
             }
