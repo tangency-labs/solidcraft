@@ -552,13 +552,38 @@ fn a_closed_rod_compared_at_the_finest_tolerance_has_no_warning() {
     assert_eq!(r["warnings"], json!([]), "{r}");
 }
 
-/// A body some faces of which do not mesh is read without them: the warning names the body and
-/// how many, in words for one; a body every face of which meshes has none.
+/// A body whose comparison mesh leaves faces out (as a mesher that cannot mesh them does) is
+/// read without them: a warning names it and how many faces, in words for one. The two boxes'
+/// meshes, made as `inspect.compare` makes them, hold all six faces each and give no warning;
+/// with the top of `A` and the top and an end of `A (2)` taken out, each box gets its own count.
 #[test]
-fn faces_that_do_not_mesh_make_a_warning() {
-    assert_eq!(super::unmeshed_warning("Part", 0), None);
-    let one = super::unmeshed_warning("Part", 1).unwrap_or_default();
-    assert!(one.starts_with("`Part`: one of its faces does not mesh, so the comparison reads its surface without them"), "{one}");
-    let three = super::unmeshed_warning("Part (2)", 3).unwrap_or_default();
-    assert!(three.starts_with("`Part (2)`: 3 of its faces do not mesh"), "{three}");
+fn faces_the_comparison_mesh_leaves_out_make_a_warning() {
+    let s = two_boxes();
+    let st = s.model.state();
+    let (Some(a), Some(b)) = (st.body("A"), st.body("A (2)")) else { panic!("the boxes are missing") };
+    let chord = solidcraft_kernel::MeshTolerance::chord(0.0025);
+    let (Ok(mesh_a), Ok(mesh_b)) = (a.body.mesh(&chord), b.body.mesh(&chord)) else { panic!("the boxes do not mesh") };
+    assert_eq!((a.body.face_count(), b.body.face_count()), (6, 6));
+    assert!(super::warnings([("A", a, &mesh_a), ("A (2)", b, &mesh_b)]).is_empty());
+    let face_at = |body: &solidcraft_doc::ModelBody, at: [f64; 3]| match body.body.face_at_point(cad_values::Vec3::new(at[0], at[1], at[2])) {
+        Ok(Some(f)) => u32::try_from(f).unwrap_or(u32::MAX),
+        other => panic!("no face of {} at {at:?}: {other:?}", body.name),
+    };
+    let without = |mesh: &solidcraft_geom::Mesh, faces: &[u32]| {
+        let mut kept = mesh.clone();
+        let _ = kept.remap_faces(|f| Ok::<_, ()>((!faces.contains(&f)).then_some(f)));
+        kept
+    };
+    let top = [20.0, 15.0, 10.0];
+    let end = [40.0, 15.0, 5.0];
+    let a_left = without(&mesh_a, &[face_at(a, top)]);
+    let b_left = without(&mesh_b, &[face_at(b, top), face_at(b, end)]);
+    assert_eq!(
+        super::warnings([("A", a, &a_left), ("A (2)", b, &b_left)]),
+        [
+            "`A`: one of its faces does not mesh, so the comparison reads its surface without them and the regions near them are unreliable",
+            "`A (2)`: 2 of its faces do not mesh, so the comparison reads its surface without them and the regions near them are unreliable",
+        ]
+    );
+    assert_eq!(super::warnings([("A", a, &mesh_a), ("A (2)", b, &b_left)]).len(), 1);
 }

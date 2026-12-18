@@ -687,7 +687,8 @@ and centre are not measured (`measured_by: "not measured"`, null values, `not_me
 cut's error), and never estimated; its deviation, area, faces and box are still given, and the
 side's total is null. `identical` is true when no region is found, and `verdict` says it in one
 line. `warnings` lists what makes the result less certain: a body with faces that do not mesh
-(the comparison reads its surface without them), and a cut that could not be made. With `color`, the faces that hold a region turn
+(the comparison reads its surface without them), and a cut that could not be made. With
+`color`, the faces that hold a region turn
 red where only `a` has material and green where only `b` has, on both bodies: the faces mostly
 beyond the tolerance (a small change on a large face leaves the face alone), or, for a region
 with none, the face with the largest share.

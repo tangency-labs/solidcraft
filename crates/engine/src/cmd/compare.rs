@@ -135,23 +135,36 @@ fn difference(ma: &Value, mb: &Value) -> Difference {
     }
 }
 
-/// What makes the comparison less certain: a body with faces the mesher leaves without
-/// triangles ([`solidcraft_kernel::Body::unmeshed_faces`]). The comparison reads the bodies'
-/// meshes, so it reads such a body's surface with a gap there. Nothing else about a body needs a
-/// mesh to tell: its volume is integrated on all its exact faces, and a body that is not closed
-/// (read off its edges) measures no volume, its regions saying why theirs are not measured.
-fn warnings(bodies: [(&str, &solidcraft_doc::ModelBody); 2]) -> Vec<String> {
-    let unmeshed = solidcraft_kernel::map_on_threads(&bodies, 2, |(_, b)| b.body.unmeshed_faces());
-    bodies.iter().zip(unmeshed).filter_map(|((name, b), n)| unmeshed_warning(name, n.unwrap_or_else(|| b.body.face_count()))).collect()
+/// What makes the comparison less certain: a body whose comparison mesh leaves faces out (the
+/// mesher could not mesh them), so the comparison reads its surface with a gap there. Nothing
+/// else about a body needs a mesh to tell: its volume is integrated on its exact faces, and a
+/// body that is not closed (read off its edges) measures no volume, its regions saying why theirs
+/// are not measured.
+fn warnings(bodies: [(&str, &solidcraft_doc::ModelBody, &solidcraft_geom::Mesh); 2]) -> Vec<String> {
+    bodies.iter().filter_map(|(name, body, mesh)| unmeshed_warning(name, faces_left_out(body, mesh))).collect()
 }
 
-/// The warning for body `name` with `unmeshed` faces left without triangles, none for none.
-fn unmeshed_warning(name: &str, unmeshed: usize) -> Option<String> {
-    (unmeshed > 0).then(|| {
-        let faces = if unmeshed == 1 { "one of its faces does".to_string() } else { format!("{unmeshed} of its faces do") };
-        format!(
-            "`{name}`: {faces} not mesh, so the comparison reads its surface without them: its measures and the regions near the gap are unreliable"
-        )
+/// The faces of `body` that `mesh`, the comparison's mesh of it, holds no triangle of. None for
+/// a mesh body, which is its own mesh.
+fn faces_left_out(body: &solidcraft_doc::ModelBody, mesh: &solidcraft_geom::Mesh) -> usize {
+    if body.body.is_mesh() {
+        return 0;
+    }
+    let mut meshed = vec![false; body.body.face_count()];
+    for &f in &mesh.tri_face {
+        if let Some(m) = meshed.get_mut(f as usize) {
+            *m = true;
+        }
+    }
+    meshed.iter().filter(|m| !**m).count()
+}
+
+/// The warning for body `name` with `left_out` faces missing from its comparison mesh, none for
+/// none.
+fn unmeshed_warning(name: &str, left_out: usize) -> Option<String> {
+    (left_out > 0).then(|| {
+        let faces = if left_out == 1 { "one of its faces does".to_string() } else { format!("{left_out} of its faces do") };
+        format!("`{name}`: {faces} not mesh, so the comparison reads its surface without them and the regions near them are unreliable")
     })
 }
 
@@ -646,7 +659,7 @@ fn compare_bodies(s: &mut Session, p: &Value) -> Result<Value> {
     let ((ca, va, sampled_a), (cb, vb, sampled_b)) = (total(Side::OnlyInA), total(Side::OnlyInB));
     let worst = c.a_to_b.max.max(c.b_to_a.max);
     let identical = c.regions.is_empty() && c.unlisted == 0;
-    let mut warnings = warnings([(na.as_str(), ba), (nb.as_str(), bb)]);
+    let mut warnings = warnings([(na.as_str(), ba, &mesh_a), (nb.as_str(), bb, &mesh_b)]);
     // Volumes left out on request make nothing less certain: said on the regions alone.
     if measure_regions {
         warnings.extend(exact_notes);
