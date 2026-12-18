@@ -524,9 +524,8 @@ const ARC_JOINT: f64 = 1e-6;
 fn with_end(seg: &Seg2, p: Vec2, first: bool) -> Option<Seg2> {
     let mut s = *seg;
     match &mut s {
-        Seg2::Line { a, b } => *(if first { a } else { b }) = p,
+        Seg2::Line { a, b } | Seg2::Conic { a, b, .. } => *(if first { a } else { b }) = p,
         Seg2::Cubic { p0, p3, .. } => *(if first { p0 } else { p3 }) = p,
-        Seg2::Conic { a, b, .. } => *(if first { a } else { b }) = p,
         Seg2::Bezier { n, p: pts } => {
             let k = if first { 0 } else { usize::from(*n) };
             *pts.get_mut(k)? = p;
