@@ -2109,11 +2109,12 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
 /// A profile choice is advice for this call, separate from any warning on the evaluated
 /// feature. Both creation and redefinition report it alongside that warning.
 pub(super) fn append_extrude_advice(s: &Session, params: &Value, reply: &mut Value) {
-    if params.get("profiles").is_some() {
-        return;
-    }
     let Some(feature) = reply.get("feature").and_then(Value::as_u64).and_then(|id| s.doc.feature(id)) else { return };
-    if let FeatureKind::Extrude { sketch, profiles: ProfileSel::All, operation: Operation::Join, thin: None, .. } = &feature.kind
+    // Advice about the profile choice is for a call that made none; the flat-profile warning below
+    // is about the sketch, so it also follows an explicit choice of all profiles.
+    let chose_profiles = params.get("profiles").is_some();
+    if !chose_profiles
+        && let FeatureKind::Extrude { sketch, profiles: ProfileSel::All, operation: Operation::Join, thin: None, .. } = &feature.kind
         && s.model.state().sketch(sketch.0).is_some_and(has_projected_rim)
     {
         append_reply_warning(
@@ -2135,11 +2136,12 @@ pub(super) fn append_extrude_advice(s: &Session, params: &Value, reply: &mut Val
     }
 }
 
-/// Whether `p`'s area is a millionth of its outline's length squared or less: a flat profile,
-/// not a thin strip (a 1000 by 0.0005 mm strip is about that).
+/// Whether `p`'s area is half a millionth of its outline's length squared or less: a flat
+/// profile. A strip L long and w wide has an area of about w / (4 L) of that square, so only one
+/// as thin as 1000 by 0.002 mm (w / L = 2e-6) is as flat; the flat 40, 70, 30 triangle is 3e-7.
 fn is_flat_profile(p: &solidcraft_sketch::Profile) -> bool {
     let outline: f64 = p.region.outer.segs.iter().map(cad_values::Seg2::length).sum();
-    outline.is_finite() && outline > 0.0 && p.area.abs() <= 1e-6 * outline * outline
+    outline.is_finite() && outline > 0.0 && p.area.abs() <= 5e-7 * outline * outline
 }
 
 /// A projected outline and its inward offset (#32645). The solved profiles must show just the
