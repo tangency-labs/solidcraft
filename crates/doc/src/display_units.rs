@@ -156,17 +156,22 @@ pub struct DimensionPresentation {
     pub alternate: Option<AlternateUnit>,
 }
 
-impl DimensionPresentation {
+impl AlternateUnit {
+    /// A length unit written without spaces round it, and at most [`MAX_DECIMALS`] decimals.
     pub fn validate(&self) -> Result<()> {
-        if let Some(alternate) = &self.alternate {
-            if alternate.unit.trim() != alternate.unit || !expr::unit_info(&alternate.unit).is_some_and(|(kind, _)| kind == expr::Kind::Length) {
-                return Err(DocError::Invalid("alternate unit must be a length unit".into()));
-            }
-            if alternate.decimals > MAX_DECIMALS {
-                return Err(DocError::Invalid("alternate decimals must be at most 8".into()));
-            }
+        if self.unit.trim() != self.unit || !expr::unit_info(&self.unit).is_some_and(|(kind, _)| kind == expr::Kind::Length) {
+            return Err(DocError::Invalid("alternate unit must be a length unit".into()));
+        }
+        if self.decimals > MAX_DECIMALS {
+            return Err(DocError::Invalid("alternate decimals must be at most 8".into()));
         }
         Ok(())
+    }
+}
+
+impl DimensionPresentation {
+    pub fn validate(&self) -> Result<()> {
+        self.alternate.as_ref().map_or(Ok(()), AlternateUnit::validate)
     }
 }
 
@@ -248,6 +253,23 @@ pub struct AlternateLengthText {
     pub place: AlternatePlacement,
 }
 
+impl AlternateLengthText {
+    /// Writes it after `text` (the text whose number it converts): ` [0.984 in]` on the same line,
+    /// or the number and unit on a line under it.
+    pub fn push_to(&self, text: &mut String) {
+        match self.place {
+            AlternatePlacement::Brackets => text.push_str(" ["),
+            AlternatePlacement::Below => text.push('\n'),
+        }
+        text.push_str(&self.number.text);
+        text.push(' ');
+        text.push_str(self.unit);
+        if self.place == AlternatePlacement::Brackets {
+            text.push(']');
+        }
+    }
+}
+
 /// Convert the original millimetre measurement to the optional alternate length unit.
 pub fn format_alternate_length(
     mm: f64,
@@ -261,13 +283,20 @@ pub fn format_alternate_length(
     }
     // Validate the resolved primary unit even when alternate output is disabled.
     dimension_unit_mark(expr::Kind::Length, drawing_unit, drawing_unit, false)?;
-    let Some(alternate) = &presentation.alternate else {
-        return Ok(None);
-    };
+    presentation.alternate.as_ref().map(|alternate| alternate_length(mm, drawing_unit, alternate, number)).transpose()
+}
+
+/// [`format_alternate_length`] for one alternate unit: `mm` (unrounded) in `alternate`'s unit,
+/// with its unit mark.
+pub fn alternate_length(mm: f64, drawing_unit: &str, alternate: &AlternateUnit, number: &NumberFormat) -> Result<AlternateLengthText> {
+    alternate.validate()?;
+    if !mm.is_finite() {
+        return Err(DocError::Invalid("alternate length measurement must be finite".into()));
+    }
     let unit = dimension_unit_mark(expr::Kind::Length, &alternate.unit, drawing_unit, true)?
         .ok_or_else(|| DocError::Invalid("alternate length needs a unit mark".into()))?;
     let number = format_value(mm, expr::Kind::Length, &alternate.unit, alternate.decimals, number)?;
-    Ok(Some(AlternateLengthText { number, unit, place: alternate.place }))
+    Ok(AlternateLengthText { number, unit, place: alternate.place })
 }
 
 /// Separately laid-out runs for a rounded angle in degrees and decimal minutes.
@@ -673,16 +702,7 @@ impl PresentedDimension {
             }
         }
         if let Some(alternate) = &self.alternate {
-            match alternate.place {
-                AlternatePlacement::Brackets => text.push_str(" ["),
-                AlternatePlacement::Below => text.push('\n'),
-            }
-            text.push_str(&alternate.number.text);
-            text.push(' ');
-            text.push_str(alternate.unit);
-            if alternate.place == AlternatePlacement::Brackets {
-                text.push(']');
-            }
+            alternate.push_to(&mut text);
         }
         text
     }

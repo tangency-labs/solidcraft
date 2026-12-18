@@ -4055,6 +4055,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 second_end: None,
                 text_height: None,
                 length_format: None,
+                alternate_unit: None,
             };
             let at = |x| Vec3::new(centre(i).x + x, centre(i).y, 0.0);
             let resolved = Resolved {

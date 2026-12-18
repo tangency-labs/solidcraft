@@ -411,6 +411,7 @@ pub(crate) fn placed(
         from_model: None,
         text_height: new.text_height,
         length_format: new.length_format,
+        alternate_unit: None,
         first_end: new.first_end,
         second_end: new.second_end,
     };
