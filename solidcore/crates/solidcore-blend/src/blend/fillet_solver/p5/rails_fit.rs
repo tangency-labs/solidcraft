@@ -202,7 +202,7 @@ fn is_concave_edge_at(
     let first_dot = second.face_normal.dot(first.binormal);
     let second_dot = first.face_normal.dot(second.binormal);
     let concave = concave_from_dots(first_dot, second_dot)?;
-    if let Some(cusp_concave) =
+    if let eu2::CuspSector::Decided(cusp_concave) =
         eu2::cusp_sector_is_convex_from_eval(k, target, use_, radial, parameter, &first, &second)?
     {
         return Ok(cusp_concave);
