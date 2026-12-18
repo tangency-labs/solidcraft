@@ -185,9 +185,8 @@ fn section_is_straight_or_circular(profile: &BSplineCurve, tol: f64) -> Result<b
         } else {
             (Vec3::new(c.x / c.w, c.y / c.w, z / c.w), c.w)
         };
-        #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
-        if !(w > 0.0) || !w.is_finite() || !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
-        {
+        let finite = w.is_finite() && p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+        if !finite || w.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
             return Ok(false);
         }
         points.push(p);
@@ -221,9 +220,15 @@ fn section_is_straight_or_circular(profile: &BSplineCurve, tol: f64) -> Result<b
         return Ok(false);
     }
     let mut circle: Option<(Point3, f64, Vec3)> = None;
-    for i in 0..spans {
-        let (p0, p1, p2) = (points[2 * i], points[2 * i + 1], points[2 * i + 2]);
-        let w = weights[2 * i + 1] / (weights[2 * i] * weights[2 * i + 2]).sqrt();
+    for (p, ws) in points
+        .windows(3)
+        .step_by(2)
+        .zip(weights.windows(3).step_by(2))
+    {
+        let (&[p0, p1, p2], &[w0, w1, w2]) = (p, ws) else {
+            return Ok(false);
+        };
+        let w = w1 / (w0 * w2).sqrt();
         let Some(span) = circular_span(p0, p1, p2, w, tol) else {
             return Ok(false);
         };
@@ -263,7 +268,7 @@ fn circular_span(
     let normal = leg0.cross(chord);
     let n = normal.length();
     let sin = n / (a * c);
-    if !(sin > 0.0) {
+    if sin.partial_cmp(&0.0) != Some(core::cmp::Ordering::Greater) {
         return None;
     }
     let radius = a * cos / sin;
