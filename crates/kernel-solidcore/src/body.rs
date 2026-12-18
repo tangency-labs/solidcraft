@@ -2289,6 +2289,12 @@ impl Body {
         history
             .check_counts((self.face_count(), self.edge_count()), &[(from.face_count(), from.edge_count())])
             .map_err(crate::history::history_failed)?;
+        // The rounds are moved only when first asked for, and only over a history that takes each
+        // face and edge of `from` to one of this body's: one that doesn't is refused now, not left
+        // to give the copy no rounds then.
+        if crate::blend_corner::renumbering(history, (from.face_count(), from.edge_count())).is_none() {
+            return Err(bad("the body's history is not one face and edge for each of the body moved"));
+        }
         let moved = crate::blend_corner::moved_rounds(from, self, matrix);
         if moved.rounds.is_none() {
             return Err(bad("the move carries no rounds"));

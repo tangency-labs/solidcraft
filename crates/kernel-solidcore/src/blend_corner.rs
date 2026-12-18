@@ -86,8 +86,8 @@ impl RoundsOf {
 
 /// Each result item's one operand item, for a history that keeps every face and edge of its one
 /// operand (`counts`) as one of its own (a move), with the inverse: `None` for any other.
-type Renumbering = [(Vec<usize>, Vec<usize>); 2];
-fn renumbering(h: &History, counts: (usize, usize)) -> Option<Renumbering> {
+pub(crate) type Renumbering = [(Vec<usize>, Vec<usize>); 2];
+pub(crate) fn renumbering(h: &History, counts: (usize, usize)) -> Option<Renumbering> {
     let faces = h.faces.iter().map(|f| match f.origins.as_slice() {
         [FaceOrigin::Face { operand: 0, face }] => Some(*face),
         _ => None,
