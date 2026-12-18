@@ -71,6 +71,7 @@
 //!
 //! Deviations: not a port.
 
+use crate::blend::fillet_section::station::as_b_spline;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::native_failure;
 use crate::geom::certified::{above, cross_length, dot, next_down, next_up};
@@ -78,8 +79,10 @@ use crate::geom::extent3d::Extent3d;
 use crate::math::det;
 use crate::nurbs::b_spline_surface::p1::BSplineSurfaceForm;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use crate::nurbs::math::{gamma, NOW};
+use crate::nurbs::bezier;
+use crate::nurbs::math::{gamma, CPoint, NOW, NOZ};
 use crate::nurbs::srf_basic::Surface as NlSurface;
+use crate::nurbs::srf_tool::p1::decompose_to_bez;
 use crate::query::api_queries::face_normal_at_uv;
 use crate::query::brep as qbrep;
 use crate::query::face::p1::proved_uv_box;
@@ -754,55 +757,215 @@ fn cos_range_on_arc(lo: f64, width: f64, margin: f64, target: f64) -> [f64; 2] {
     [least, most]
 }
 
-/// Unwraps a monotone or turning sequence of circle angles (radians) into a counter-clockwise
-/// arc `(lo, width)` enclosing every step. Returns `None` if empty, non-finite, or any single
-/// step turns by at least three quarters of a half-turn (`0.75 * pi`, where unwrapping across
-/// `+-pi` would be ambiguous).
-fn unwrap_arc(angles: impl IntoIterator<Item = f64>) -> Option<(f64, f64)> {
+/// Minimal counter-clockwise circular arc `(lo, width)` enclosing every finite angle in
+/// `angles` (radians). `None` if empty or any angle is non-finite.
+fn minimal_arc_of_angles(angles: &[f64]) -> Option<(f64, f64)> {
     let turn = 2.0 * PI;
-    let mut start = None;
-    let (mut prev, mut cur, mut min_s, mut max_s) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
-    for a in angles {
-        if !a.is_finite() {
+    if angles.is_empty() || angles.iter().any(|a| !a.is_finite()) {
+        return None;
+    }
+    let mut norm: Vec<f64> = angles.iter().map(|&a| a.rem_euclid(turn)).collect();
+    norm.sort_by(f64::total_cmp);
+    let first = *norm.first()?;
+    let last = *norm.last()?;
+    let mut best_gap = (first + turn) - last;
+    let mut best_start = first;
+    for (&a, &b) in norm.iter().zip(norm.iter().skip(1)) {
+        let gap = b - a;
+        if gap > best_gap {
+            best_gap = gap;
+            best_start = b;
+        }
+    }
+    let width = (turn - best_gap).max(0.0);
+    (best_start.is_finite() && width.is_finite()).then_some((best_start, width))
+}
+
+/// Minimal counter-clockwise circular arc `(lo, width)` enclosing the union of the circular
+/// arcs `(a_lo, a_width)` on `S^1`, returning `(0.0, 2 * pi)` when the union covers the whole
+/// circle. `None` if empty or any arc is non-finite or has negative width.
+fn union_arcs_on_circle(arcs: &[(f64, f64)]) -> Option<(f64, f64)> {
+    let turn = 2.0 * PI;
+    if arcs.is_empty() {
+        return None;
+    }
+    let mut pieces: Vec<[f64; 2]> = Vec::new();
+    for &(lo, width) in arcs {
+        if !(lo.is_finite() && width.is_finite() && width >= 0.0) {
             return None;
         }
-        if start.is_some() {
-            let delta = (a - prev + PI).rem_euclid(turn) - PI;
-            if !delta.is_finite() || delta.abs() >= 0.75 * PI {
-                return None;
-            }
-            cur += delta;
-            min_s = min_s.min(cur);
-            max_s = max_s.max(cur);
-        } else {
-            start = Some(a);
+        if width >= turn {
+            return Some((0.0, turn));
         }
-        prev = a;
+        let a = lo.rem_euclid(turn);
+        let b = a + width;
+        if b <= turn {
+            pieces.push([a, b]);
+        } else {
+            pieces.push([a, turn]);
+            pieces.push([0.0, (b - turn).min(turn)]);
+        }
     }
-    let start = start?;
-    let lo = start + min_s;
-    let width = max_s - min_s;
-    (lo.is_finite() && width.is_finite()).then_some((lo, width))
+    pieces.sort_by(|x, y| x[0].total_cmp(&y[0]));
+    let mut merged: Vec<[f64; 2]> = Vec::new();
+    for piece in pieces {
+        if let Some(last) = merged.last_mut() {
+            if piece[0] <= last[1] {
+                last[1] = last[1].max(piece[1]);
+                continue;
+            }
+        }
+        merged.push(piece);
+    }
+    let first = *merged.first()?;
+    let last = *merged.last()?;
+    let mut best_gap = (first[0] + turn) - last[1];
+    let mut best_start = first[0];
+    for (prev, next) in merged.iter().zip(merged.iter().skip(1)) {
+        let gap = next[0] - prev[1];
+        if gap > best_gap {
+            best_gap = gap;
+            best_start = next[0];
+        }
+    }
+    if best_gap <= 0.0 {
+        return Some((0.0, turn));
+    }
+    let width = (turn - best_gap).max(0.0);
+    (best_start.is_finite() && width.is_finite()).then_some((best_start, width))
+}
+
+/// Clips the degree-`deg` Bezier control polygon `pts` over `[a, b]` to a sub-polygon
+/// enclosing `[lo, hi]` (`a <= lo <= hi <= b`), nudging the split fractions outward by one
+/// ULP so rounding never shrinks the domain.
+fn clip_bezier_1d(
+    pts: &[CPoint],
+    deg: usize,
+    a: f64,
+    b: f64,
+    lo: f64,
+    hi: f64,
+) -> Result<Option<Vec<CPoint>>> {
+    let span = b - a;
+    if !(span.is_finite() && above(span, 0.0) && lo >= a && hi <= b && hi >= lo) {
+        return Ok(None);
+    }
+    let mut seg = pts.to_vec();
+    let mut cur_a = a;
+    if lo > a {
+        let t_lo = next_down((lo - a) / span).max(0.0);
+        if !(t_lo.is_finite() && t_lo <= 1.0) {
+            return Ok(None);
+        }
+        if t_lo > 0.0 {
+            seg = bezier::split(&seg, deg, t_lo)?.1;
+            cur_a = next_down(a + t_lo * span).min(lo);
+        }
+    }
+    if hi < b {
+        let rem = b - cur_a;
+        let t_hi = if above(rem, 0.0) && hi > cur_a {
+            next_up((hi - cur_a) / rem).min(1.0)
+        } else {
+            0.0
+        };
+        if !(t_hi.is_finite() && t_hi >= 0.0) {
+            return Ok(None);
+        }
+        if t_hi < 1.0 {
+            seg = bezier::split(&seg, deg, t_hi)?.0;
+        }
+    }
+    Ok(Some(seg))
+}
+
+/// Clips a single Bezier surface patch over `[u0, u1] x [v0, v1]` to a control net enclosing
+/// `[u_lo, u_hi] x [v_lo, v_hi]` by exact de Casteljau subdivision.
+fn clip_bezier_patch(
+    patch: &NlSurface,
+    u_lo: f64,
+    u_hi: f64,
+    v_lo: f64,
+    v_hi: f64,
+) -> Result<Option<Vec<Vec<CPoint>>>> {
+    let rect = patch.parameter_bounds();
+    let (p, q) = patch.degrees();
+    let rows = patch.cpts();
+    let n_u = p.saturating_add(1);
+    let n_v = q.saturating_add(1);
+    if rows.len() != n_u || rows.iter().any(|r| r.len() != n_v) {
+        return Ok(None);
+    }
+    // Clip along u (each column j = 0..n_v).
+    let mut u_clipped = vec![vec![CPoint::ZERO; n_v]; n_u];
+    for j in 0..n_v {
+        let mut col = Vec::new();
+        for row in &rows {
+            let Some(&cp) = row.get(j) else {
+                return Ok(None);
+            };
+            col.push(cp);
+        }
+        let Some(clipped_col) = clip_bezier_1d(&col, p, rect.ul, rect.ur, u_lo, u_hi)? else {
+            return Ok(None);
+        };
+        for (dst_row, &cp) in u_clipped.iter_mut().zip(clipped_col.iter()) {
+            let Some(slot) = dst_row.get_mut(j) else {
+                return Ok(None);
+            };
+            *slot = cp;
+        }
+    }
+    // Clip along v (each row i = 0..n_u).
+    let mut out = Vec::new();
+    for row in &u_clipped {
+        let Some(clipped_row) = clip_bezier_1d(row, q, rect.vb, rect.vt, v_lo, v_hi)? else {
+            return Ok(None);
+        };
+        out.push(clipped_row);
+    }
+    Ok(Some(out))
+}
+
+/// Decodes a rational or non-rational `CPoint` into its Euclidean 3D position and strictly
+/// positive weight; `None` for a 2D point (`NOZ`), non-positive weight, or non-finite values.
+fn decode_positive_cpoint(cp: CPoint) -> Option<(Vec3, f64)> {
+    if cp.z == NOZ {
+        return None;
+    }
+    let (p, w) = if cp.w == NOW {
+        (Vec3::new(cp.x, cp.y, cp.z), 1.0)
+    } else {
+        if !(cp.w.is_finite() && above(cp.w, 0.0)) {
+            return None;
+        }
+        (Vec3::new(cp.x / cp.w, cp.y / cp.w, cp.z / cp.w), cp.w)
+    };
+    (p.x.is_finite() && p.y.is_finite() && p.z.is_finite()).then_some((p, w))
 }
 
 /// [`interval`] of a face on an exact ring torus over its proved UV box: its outward normals
-/// are `sigma (cos(psi) (cos(phi) X + sin(phi) Y) + sin(psi) Z)` (`(X, Y, Z)` the placement's
-/// right-handed orthonormal frame, `phi` the major azimuth, `psi` the minor elevation from
-/// the major circle, `sigma` the face's sense). Against `d = dx X + dy Y + dz Z` with
+/// are `sigma (cos(psi) (cos(phi) X + sin(phi) Y) + sin(psi) Z)` (`(X, Y, Z)` a right-handed
+/// orthonormal frame on the torus axis `Z`, `phi` the major azimuth, `psi` the minor elevation
+/// from the major circle, `sigma` the face's sense). Against `d = dx X + dy Y + dz Z` with
 /// `s = sqrt(dx^2 + dy^2)` and `phi_d = atan2(dy, dx)`, the cosine is
 /// `sigma (s cos(phi - phi_d) cos(psi) + dz sin(psi))`.
 ///
 /// For any fixed `psi`, the expression is linear in `c = cos(phi - phi_d)`, so its extremes
 /// over the major arc `[phi_lo, phi_lo + phi_w]` occur at the extremes `[c_min, c_max]` of
 /// `c`. For each `A in {s c_min, s c_max}`, `A cos(psi) + dz sin(psi) = M cos(psi - psi*)`
-/// attains exact closed-form extremes over the minor arc `[psi_lo, psi_lo + psi_w]`. Both
-/// arcs are unwrapped directly from the evaluated surface points across the proved UV box
-/// (as [`cylinder_arc_interval`] does), handling swapped UV parameters and partial or full
-/// sweeps in either direction.
+/// attains exact closed-form extremes over the minor arc `[psi_lo, psi_lo + psi_w]`.
 ///
-/// `None` where the surface is no exact ring torus, its net is fitted, its frame is not
-/// orthonormal, the UV box is not proved, a sampled point leaves the torus or turns too far
-/// in one step, no point gives the sense, or the bound is the whole `0..=pi`.
+/// Both angular enclosures are certified directly from the surface's exact rational Bezier
+/// patches over the proved UV box (never sampled): every overlapping Bezier patch is clipped
+/// by exact de Casteljau subdivision, verified to have strictly positive weights and separable
+/// tensor-product revolution structure, and bounded by the convex cones of its control points
+/// (each strictly below a half-turn), then united on `S^1`. This handles arbitrary non-uniform
+/// knot vectors, swapped UV parameters, and partial or full sweeps in either direction.
+///
+/// `None` where the surface is no exact ring torus, its net is fitted or absent, the UV box is
+/// not proved or leaves the natural domain, any Bezier patch fails positivity, separability or
+/// strict-cone certification, no point gives the sense, or the bound is the whole `0..=pi`.
 fn torus_arc_interval(
     k: &Kernel,
     b: &Brep,
@@ -883,155 +1046,261 @@ fn torus_arc_interval(
     let Some(uv) = proved_uv_box(k, b, f, &mut None)? else {
         return Ok(None);
     };
-    // Read `(phi, psi, rho, p)` directly from the surface at `(nx, ny)` of `uv`, checking
-    // that the point lies on the ring torus `(major, minor)`.
-    let angles_at = |nx: f64, ny: f64| -> Result<Option<(f64, f64, f64, Vec3)>> {
-        let p = match qbrep::evaluate_surface_point(k, Some(surface), uv.evaluate(nx, ny)) {
-            Ok(p) => p,
-            Err(SolidError::InvalidInput { .. }) => return Ok(None),
-            Err(e) => return Err(e),
-        };
-        let v = p - o;
-        let (px, py, h) = (v.dot(x), v.dot(y), v.dot(z));
-        let rho = Vec3::new(px, py, 0.0).length();
-        let dr = rho - major;
-        let r = Vec3::new(dr, h, 0.0).length();
-        let scale = p.length() + o.length() + major + minor;
-        if !(rho.is_finite()
-            && above(rho, 0.0)
-            && r.is_finite()
-            && above(r, 0.0)
-            && scale.is_finite()
-            && (r - minor).abs() <= gamma(256) * scale)
-        {
-            return Ok(None);
-        }
-        Ok(Some((det::atan2(py, px), det::atan2(h, dr), rho, p)))
-    };
-    let turn = 2.0 * PI;
-    let ang_diff = |a: f64, b: f64| ((a - b + PI).rem_euclid(turn) - PI).abs();
-    // Try the revolution's declared UV orientation first, then the swapped one, verifying that
-    // `psi` is constant along the major parameter and `phi` along the minor parameter across
-    // both the midlines and the four corners of the proved UV box.
-    let Some((
-        (c00_phi, c00_psi, _, c00_p),
-        (c10_phi, c10_psi, _, c10_p),
-        (c01_phi, c01_psi, _, c01_p),
-        (c11_phi, c11_psi, _, c11_p),
-    )) = (match (
-        angles_at(0.0, 0.0)?,
-        angles_at(1.0, 0.0)?,
-        angles_at(0.0, 1.0)?,
-        angles_at(1.0, 1.0)?,
-    ) {
-        (Some(a), Some(b), Some(c), Some(d)) => Some((a, b, c, d)),
-        _ => None,
-    })
-    else {
+    let Some(form) = as_b_spline(k, surface)? else {
         return Ok(None);
     };
+    let Some(gw_srf) = form.gw_nurb() else {
+        return Ok(None);
+    };
+    let bounds = gw_srf.parameter_bounds();
+    let (uv_u0, uv_u1, uv_v0, uv_v1) = (uv.min().x, uv.max().x, uv.min().y, uv.max().y);
+    if !(bounds.ul.is_finite()
+        && bounds.ur.is_finite()
+        && bounds.vb.is_finite()
+        && bounds.vt.is_finite()
+        && uv_u0.is_finite()
+        && uv_u1.is_finite()
+        && uv_v0.is_finite()
+        && uv_v1.is_finite()
+        && uv_u1 >= uv_u0
+        && uv_v1 >= uv_v0)
+    {
+        return Ok(None);
+    }
+    let dom_tol = gamma(64)
+        * (bounds
+            .ul
+            .abs()
+            .max(bounds.ur.abs())
+            .max(bounds.vb.abs())
+            .max(bounds.vt.abs())
+            + 1.0);
+    if uv_u0 < bounds.ul - dom_tol
+        || uv_u1 > bounds.ur + dom_tol
+        || uv_v0 < bounds.vb - dom_tol
+        || uv_v1 > bounds.vt + dom_tol
+    {
+        return Ok(None);
+    }
+    let (box_u0, box_u1) = (uv_u0.max(bounds.ul), uv_u1.min(bounds.ur));
+    let (box_v0, box_v1) = (uv_v0.max(bounds.vb), uv_v1.min(bounds.vt));
+    let raw_patches = match decompose_to_bez(gw_srf) {
+        Ok(p) => p,
+        Err(SolidError::InvalidInput { .. } | SolidError::Failed { .. }) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    // Collect every Bezier patch overlapping `uv`, clipped to `uv` by exact de Casteljau.
+    let mut clipped_nets: Vec<Vec<Vec<CPoint>>> = Vec::new();
+    for strip in &raw_patches {
+        for patch in strip {
+            let r = patch.parameter_bounds();
+            if r.ur < box_u0 || r.ul > box_u1 || r.vt < box_v0 || r.vb > box_v1 {
+                continue;
+            }
+            let (pu0, pu1) = (box_u0.max(r.ul), box_u1.min(r.ur));
+            let (pv0, pv1) = (box_v0.max(r.vb), box_v1.min(r.vt));
+            let Some(net) = clip_bezier_patch(patch, pu0, pu1, pv0, pv1)? else {
+                return Ok(None);
+            };
+            clipped_nets.push(net);
+        }
+    }
+    if clipped_nets.is_empty() {
+        return Ok(None);
+    }
+    let turn = 2.0 * PI;
+    let ang_diff = |a: f64, b: f64| ((a - b + PI).rem_euclid(turn) - PI).abs();
+    // Try the revolution's declared UV orientation first, then the swapped one.
     let mut arcs = None;
     for major_along_v in [rev.swap_uv(), !rev.swap_uv()] {
-        let corner_scale = c00_p
-            .length()
-            .max(c10_p.length())
-            .max(c01_p.length())
-            .max(c11_p.length());
-        let psi_lim =
-            (gamma(512) * (2.0 * corner_scale + o.length() + major + minor) / minor).max(1e-9);
-        let phi_lim =
-            (gamma(512) * (2.0 * corner_scale + o.length() + major) / (major - minor)).max(1e-9);
-        let corners_ok = if major_along_v {
-            // v is major (phi varies along v, psi constant along v); u is minor
-            ang_diff(c00_psi, c01_psi) <= psi_lim
-                && ang_diff(c10_psi, c11_psi) <= psi_lim
-                && ang_diff(c00_phi, c10_phi) <= phi_lim
-                && ang_diff(c01_phi, c11_phi) <= phi_lim
-        } else {
-            // u is major (phi varies along u, psi constant along u); v is minor
-            ang_diff(c00_psi, c10_psi) <= psi_lim
-                && ang_diff(c01_psi, c11_psi) <= psi_lim
-                && ang_diff(c00_phi, c01_phi) <= phi_lim
-                && ang_diff(c10_phi, c11_phi) <= phi_lim
-        };
-        if !corners_ok {
-            continue;
-        }
-        let mut major_phis = Vec::new();
-        let mut minor_psis = Vec::new();
-        let (mut least_rho, mut farthest) = (f64::INFINITY, 0.0_f64);
-        let mut ref_psi: Option<f64> = None;
+        let mut phi_arcs: Vec<(f64, f64)> = Vec::new();
+        let mut psi_arcs: Vec<(f64, f64)> = Vec::new();
         let mut ok = true;
-        for i in 0..=ARC_STEPS {
-            let t = f64::from(i) / f64::from(ARC_STEPS);
-            let sample = if major_along_v {
-                angles_at(0.5, t)?
+        for net in &clipped_nets {
+            let n_u = net.len();
+            let n_v = net.first().map_or(0, Vec::len);
+            if n_u == 0 || n_v == 0 || net.iter().any(|r| r.len() != n_v) {
+                ok = false;
+                break;
+            }
+            let (n_maj, n_min) = if major_along_v {
+                (n_v, n_u)
             } else {
-                angles_at(t, 0.5)?
+                (n_u, n_v)
             };
-            let Some((phi, psi, rho, p)) = sample else {
-                return Ok(None);
+            // Decode control net in `(major, minor)` indexing.
+            let mut grid: Vec<Vec<(f64, f64, f64, f64)>> = Vec::new(); // (phi, rho, h, w)
+            let mut max_p_len = 0.0_f64;
+            let mut least_rho = f64::INFINITY;
+            for i in 0..n_maj {
+                let mut row_vals: Vec<(f64, f64, f64, f64)> = Vec::new();
+                for j in 0..n_min {
+                    let cp = if major_along_v {
+                        net.get(j).and_then(|r| r.get(i)).copied()
+                    } else {
+                        net.get(i).and_then(|r| r.get(j)).copied()
+                    };
+                    let Some((p, w)) = cp.and_then(decode_positive_cpoint) else {
+                        ok = false;
+                        break;
+                    };
+                    let v = p - o;
+                    let (px, py, h) = (v.dot(x), v.dot(y), v.dot(z));
+                    let rho = Vec3::new(px, py, 0.0).length();
+                    let p_len = p.length();
+                    if !(rho.is_finite() && h.is_finite() && p_len.is_finite() && above(rho, 0.0)) {
+                        ok = false;
+                        break;
+                    }
+                    let phi = det::atan2(py, px);
+                    if !phi.is_finite() {
+                        ok = false;
+                        break;
+                    }
+                    max_p_len = max_p_len.max(p_len);
+                    least_rho = least_rho.min(rho);
+                    row_vals.push((phi, rho, h, w));
+                }
+                if !ok {
+                    break;
+                }
+                grid.push(row_vals);
+            }
+            if !ok {
+                break;
+            }
+            let scale = max_p_len + o.length() + major + minor;
+            let e_pos = gamma(512) * scale;
+            let e_w = gamma(512);
+            if !(scale.is_finite() && e_pos.is_finite() && above(least_rho, e_pos)) {
+                ok = false;
+                break;
+            }
+            let Some(&(_, rho00, _, w00)) = grid.first().and_then(|r| r.first()) else {
+                ok = false;
+                break;
             };
-            if let Some(psi0) = ref_psi {
-                let drift = ang_diff(psi, psi0);
-                let lim = gamma(512) * (2.0 * p.length() + o.length() + major + minor) / minor;
-                if !(drift.is_finite() && lim.is_finite() && drift <= lim.max(1e-9)) {
+            // Verify all four corners of this Bezier patch lie on the exact ring torus
+            // `(major, minor)` (so the boundary iso-curves at `i = 0` and `i = n_maj - 1` have
+            // unit major-circle scale `|Q| = 1`).
+            for i_c in [0, n_maj.saturating_sub(1)] {
+                for j_c in [0, n_min.saturating_sub(1)] {
+                    let Some(&(_, rho, h, _)) = grid.get(i_c).and_then(|r| r.get(j_c)) else {
+                        ok = false;
+                        break;
+                    };
+                    let r_min = Vec3::new(rho - major, h, 0.0).length();
+                    if !(r_min.is_finite() && (r_min - minor).abs() <= e_pos) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            // Verify exact tensor-product revolution separability across the whole Bezier net:
+            //   h_{i,j} = h_{0,j},  phi_{i,j} = phi_{i,0},
+            //   rho_{i,j} = c_i * rho_{0,j},  w_{i,j} = w^U_i * w^V_j.
+            let Some(row0) = grid.first() else {
+                ok = false;
+                break;
+            };
+            for row in &grid {
+                let Some(&(phi_i0, rho_i0, _, w_i0)) = row.first() else {
+                    ok = false;
+                    break;
+                };
+                for (&(phi, rho, h, w), &(_, rho_0j, h_0j, w_0j)) in row.iter().zip(row0.iter()) {
+                    let phi_lim = e_pos / rho;
+                    let rho_err = (rho * rho00 - rho_i0 * rho_0j).abs();
+                    let rho_lim = e_pos * (rho + rho00 + rho_i0 + rho_0j);
+                    let w_err = (w * w00 - w_i0 * w_0j).abs();
+                    let w_lim = e_w * (w * w00 + w_i0 * w_0j);
+                    if !((h - h_0j).abs() <= e_pos
+                        && ang_diff(phi, phi_i0) <= phi_lim
+                        && rho_err <= rho_lim
+                        && w_err <= w_lim)
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok {
+                    break;
+                }
+            }
+            if !ok {
+                break;
+            }
+            // Certified major cone from every `phi_{i, j}` in the patch: all control points lie
+            // in a strict `< pi` sector, so every positive convex combination stays inside it.
+            let mut phis: Vec<f64> = Vec::new();
+            for row in &grid {
+                for &(phi, _, _, _) in row {
+                    phis.push(phi);
+                }
+            }
+            let Some((phi_p_lo, phi_p_w)) = minimal_arc_of_angles(&phis) else {
+                ok = false;
+                break;
+            };
+            let m_phi_p = e_pos / least_rho + gamma(8);
+            if !(m_phi_p.is_finite() && phi_p_w + 2.0 * m_phi_p < PI) {
+                ok = false;
+                break;
+            }
+            phi_arcs.push((phi_p_lo - m_phi_p, phi_p_w + 2.0 * m_phi_p));
+            // Certified minor cone from boundary column `i = 0` `(rho_{0,j} - major, h_{0,j})`.
+            let mut psis: Vec<f64> = Vec::new();
+            let mut least_r_min = f64::INFINITY;
+            for &(_, rho_0j, h_0j, _) in row0 {
+                let dr = rho_0j - major;
+                let r_min = Vec3::new(dr, h_0j, 0.0).length();
+                if !(r_min.is_finite() && above(r_min, e_pos)) {
                     ok = false;
                     break;
                 }
-            } else {
-                ref_psi = Some(psi);
+                let psi = det::atan2(h_0j, dr);
+                if !psi.is_finite() {
+                    ok = false;
+                    break;
+                }
+                least_r_min = least_r_min.min(r_min);
+                psis.push(psi);
             }
-            major_phis.push(phi);
-            least_rho = least_rho.min(rho);
-            farthest = farthest.max(p.length());
+            if !ok {
+                break;
+            }
+            let Some((psi_p_lo, psi_p_w)) = minimal_arc_of_angles(&psis) else {
+                ok = false;
+                break;
+            };
+            let m_psi_p = 2.0 * e_pos / least_r_min + gamma(8);
+            if !(m_psi_p.is_finite() && psi_p_w + 2.0 * m_psi_p < PI) {
+                ok = false;
+                break;
+            }
+            psi_arcs.push((psi_p_lo - m_psi_p, psi_p_w + 2.0 * m_psi_p));
         }
         if !ok {
             continue;
         }
-        let mut ref_phi: Option<f64> = None;
-        for i in 0..=ARC_STEPS {
-            let t = f64::from(i) / f64::from(ARC_STEPS);
-            let sample = if major_along_v {
-                angles_at(t, 0.5)?
-            } else {
-                angles_at(0.5, t)?
-            };
-            let Some((phi, psi, rho, p)) = sample else {
-                return Ok(None);
-            };
-            if let Some(phi0) = ref_phi {
-                let drift = ang_diff(phi, phi0);
-                let lim = gamma(512) * (2.0 * p.length() + o.length() + rho) / rho;
-                if !(drift.is_finite() && lim.is_finite() && drift <= lim.max(1e-9)) {
-                    ok = false;
-                    break;
-                }
-            } else {
-                ref_phi = Some(phi);
-            }
-            minor_psis.push(psi);
-            least_rho = least_rho.min(rho);
-            farthest = farthest.max(p.length());
-        }
-        if !ok {
-            continue;
-        }
-        if let (Some((phi_lo, phi_width)), Some((psi_lo, psi_width))) =
-            (unwrap_arc(major_phis), unwrap_arc(minor_psis))
-        {
-            arcs = Some((phi_lo, phi_width, psi_lo, psi_width, least_rho, farthest));
+        if let (Some((phi_lo, phi_width)), Some((psi_lo, psi_width))) = (
+            union_arcs_on_circle(&phi_arcs),
+            union_arcs_on_circle(&psi_arcs),
+        ) {
+            arcs = Some((phi_lo, phi_width, psi_lo, psi_width));
             break;
         }
     }
-    let Some((phi_lo, phi_width, psi_lo, psi_width, least_rho, farthest)) = arcs else {
+    let Some((phi_lo, phi_width, psi_lo, psi_width)) = arcs else {
         return Ok(None);
     };
-    let m_phi = gamma(64) * (2.0 * farthest + o.length() + least_rho) / least_rho;
-    let m_psi = gamma(64) * (2.0 * farthest + o.length() + major + minor) / minor;
-    if !(m_phi.is_finite() && m_psi.is_finite()) {
-        return Ok(None);
-    }
+    let (m_phi, m_psi) = (gamma(64), gamma(64));
     // The sense: the outward normal against the vector from the minor circle's centre.
     let first = fp2::uv_domain(b, f)?.evaluate(0.5, 0.5);
     let mut sigma = None;
@@ -1900,6 +2169,93 @@ mod tests {
             if let Some([lo, hi]) = normal_angle_interval_on_arcs(&k, &b, f, fu, d).unwrap() {
                 assert!(lo <= 1e-9 && hi >= PI - 1e-9, "[{lo}, {hi}]");
             }
+        }
+    }
+
+    /// A non-uniformly parameterised rational circle generator covering 330 degrees
+    /// (`0 -> 90 -> 180 -> 270 -> 330` degrees with knot breaks at `0, 0.01, 0.02, 0.03, 1`):
+    /// uniform sampling at 8 steps would jump 275 degrees in the first step and wrap onto the
+    /// complementary 30-degree wedge, missing `psi = 180` degrees. Exact Bezier-patch
+    /// decomposition certifies the true 330-degree arc and exact normal-angle bounds.
+    #[test]
+    fn a_non_uniformly_parameterised_torus_is_certified_without_sampling() {
+        let mut k = Kernel::default();
+        let major = 20.0;
+        let minor = 4.0;
+        let w45 = 0.5_f64.sqrt();
+        let w30 = 0.75_f64.sqrt();
+        let rpt = |x: f64, z: f64, w: f64| CPoint::new(x * w, 0.0, z * w, w);
+        let pw = vec![
+            rpt(major + minor, 0.0, 1.0),
+            rpt(major + minor, minor, w45),
+            rpt(major, minor, 1.0),
+            rpt(major - minor, minor, w45),
+            rpt(major - minor, 0.0, 1.0),
+            rpt(major - minor, -minor, w45),
+            rpt(major, -minor, 1.0),
+            rpt(major + minor / 3.0_f64.sqrt(), -minor, w30),
+            rpt(major + minor * w30, -0.5 * minor, 1.0),
+        ];
+        let knots = vec![
+            0.0, 0.0, 0.0, 0.01, 0.01, 0.02, 0.02, 0.03, 0.03, 1.0, 1.0, 1.0,
+        ];
+        let cur = NurbCurve::new(pw, 2, knots).unwrap();
+        let gen = Curve::from(BSplineCurve::from_nurb(cur, 3, false));
+        let make = |k: &Kernel, swap_uv: bool| {
+            let mut t = Torus::new(
+                k,
+                Vec3::ZERO,
+                Vec3::X,
+                Vec3::Y,
+                Extent2d::from_bounds(-15.0, 0.0, 15.0, 330.0),
+                major,
+                minor,
+                TorusOptions {
+                    swap_uv,
+                    inside_out: false,
+                    circle_nurb: Some(gen.clone()),
+                },
+            )
+            .unwrap();
+            t.make_nurb(k).unwrap();
+            Surface::from(t)
+        };
+        let deg = PI / 180.0;
+        // Direction pointing into the centre of the missing 30-degree minor wedge (-15 deg):
+        // outward normals span [15 deg, 180 deg] from `d_gap`, inward [0 deg, 165 deg].
+        let d_gap = Vec3::new(det::cos(15.0 * deg), 0.0, -det::sin(15.0 * deg));
+        for swap_uv in [false, true] {
+            let s = make(&k, swap_uv);
+            let (b, f) = sheet_on(&mut k, s, 1e-6).unwrap();
+            let (one, other) = fp2::faceuses(&b, f).unwrap();
+            // Against +X, psi = 0 gives angle 0 and psi = 180 gives angle pi: no narrower bound
+            // may be claimed.
+            for fu in [one.unwrap(), other.unwrap()] {
+                if let Some([lo, hi]) =
+                    normal_angle_interval_on_arcs(&k, &b, f, fu, Vec3::X).unwrap()
+                {
+                    assert!(lo <= 1e-9 && hi >= PI - 1e-9, "{swap_uv}: [{lo}, {hi}]");
+                }
+            }
+            // Against `d_gap`, the exact certified intervals are [0, 165 deg] and [15 deg, 180 deg].
+            let mut got = Vec::new();
+            for fu in [one.unwrap(), other.unwrap()] {
+                got.push(
+                    normal_angle_interval_on_arcs(&k, &b, f, fu, d_gap)
+                        .unwrap()
+                        .expect("missing 30-degree wedge yields a nontrivial certified interval"),
+                );
+            }
+            got.sort_by(|a, b| a[0].total_cmp(&b[0]));
+            let (inward, outward) = (got[0], got[1]);
+            assert!(
+                inward[0].abs() < 1e-9 && (inward[1] - 165.0 * deg).abs() < 1e-9,
+                "{swap_uv}: inward={inward:?}"
+            );
+            assert!(
+                (outward[0] - 15.0 * deg).abs() < 1e-9 && (outward[1] - PI).abs() < 1e-9,
+                "{swap_uv}: outward={outward:?}"
+            );
         }
     }
 
