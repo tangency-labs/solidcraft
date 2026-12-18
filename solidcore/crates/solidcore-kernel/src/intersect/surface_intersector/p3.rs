@@ -943,6 +943,20 @@ impl SurfaceIntersector<'_> {
 
                     // For single intersection points
                     if sol.solution_type == SolutionType::SingleValue {
+                        // (not upstream, #34749) the curve's parameter names a point of the
+                        // boundary only where the curve is the boundary's iso curve
+                        if let Some(t) = self.boundary_parameter(
+                            k,
+                            this,
+                            &tgt_curve,
+                            par(&sol.start, 0),
+                            &bsc_ivl,
+                            this_uv,
+                        )? {
+                            if let Some(p) = sol.start.parameters.get_mut(0) {
+                                *p = t;
+                            }
+                        }
                         let mut uvs = [Point2::new(0.0, 0.0); 2];
                         *at_mut(&mut uvs, other) =
                             Point2::new(par(&sol.start, 1), par(&sol.start, 2));
@@ -1328,6 +1342,84 @@ impl SurfaceIntersector<'_> {
     /// The tail of a boundary point solution (single value or small range): the
     /// degenerate classification and the start point lists.
     #[allow(clippy::too_many_arguments)]
+    /// The parameter along this surface's boundary of the point at `t` on the boundary
+    /// curve `curve`, where the surface at `uv_at(t)` is not that point; `None` where it is
+    /// (within a hundredth of the tolerance), or where no better parameter is found.
+    ///
+    /// Not upstream (#34749). A boundary curve that approximates its iso curve (an offset
+    /// surface's, `iso_boundary_curves`) lies within the tolerance of the boundary in space,
+    /// not in parameter: its `t` names a point of the boundary up to micrometres along it
+    /// from the one the curve is at (5.6 um on a 1 mm offset of the dome of #34749, where a
+    /// unit of `u` spans 171 mm). The start point then lies off the intersection, and its
+    /// trace stalls where it starts, a point curve in place of the section. An exact iso
+    /// curve (a B-spline's) is the boundary itself, so its points are kept as they are.
+    ///
+    /// Newton steps along the boundary on the surface itself, from `t`, bounded by the
+    /// curve's interval `ivl` and by eight steps; the answer is taken only where it is
+    /// nearer the curve's point than `uv_at(t)` is.
+    fn boundary_parameter(
+        &self,
+        k: &Kernel,
+        this: SrfIndex,
+        curve: &Curve,
+        t: f64,
+        ivl: &Extent1d,
+        uv_at: impl Fn(f64) -> Point2,
+    ) -> Result<Option<f64>> {
+        let target = curve.evaluate_point(k, t)?;
+        let surface = self.surface(this);
+        let start_gap = (surface.evaluate_point(k, uv_at(t))? - target).length();
+        if start_gap <= self.this_approx_tol_3d / 100.0 {
+            return Ok(None);
+        }
+        // the boundary's direction is the coordinate `uv_at` varies
+        let along_u = (uv_at(t + 1.0).x - uv_at(t).x).abs() > 0.5;
+        let (du, dv) = if along_u { (1, 0) } else { (0, 1) };
+        let mut s = t;
+        let mut gap = start_gap;
+        for _ in 0..8 {
+            let d = surface.evaluate(
+                k,
+                uv_at(s),
+                du,
+                dv,
+                crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags::default(),
+            )?;
+            let point = d.first().and_then(|row| row.first()).copied();
+            let tangent = if along_u {
+                d.get(1).and_then(|row| row.first()).copied()
+            } else {
+                d.first().and_then(|row| row.get(1)).copied()
+            };
+            let (Some(point), Some(tangent)) = (point, tangent) else {
+                break;
+            };
+            let speed = tangent.dot(tangent);
+            if speed.is_nan() || speed <= EFF_ZERO {
+                break;
+            }
+            let step = -(point - target).dot(tangent) / speed;
+            let next = s + step;
+            let next = if next < ivl.min() {
+                ivl.min()
+            } else if next > ivl.max() {
+                ivl.max()
+            } else {
+                next
+            };
+            let next_gap = (surface.evaluate_point(k, uv_at(next))? - target).length();
+            if next_gap.is_nan() || next_gap >= gap {
+                break;
+            }
+            s = next;
+            gap = next_gap;
+            if gap <= self.this_approx_tol_3d / 100.0 {
+                break;
+            }
+        }
+        Ok((gap < start_gap).then_some(s))
+    }
+
     fn use_boundary_point(
         &mut self,
         k: &Kernel,
