@@ -904,8 +904,30 @@ pub fn transform_face_with(
             Ok(None) => return Ok(Ok(false)),
             Err(e) => return Ok(Err(status(e, &in_order(order)))),
         };
-        if let Err(e) = local_operation_simple(k, b, &[picked], vec![surface]) {
-            return Ok(Err(status(e, &in_order(order))));
+        // the face alone first, as always; where that refuses (a face rounded to its
+        // neighbours, whose rounds it would leave behind), from the body as it came in, the
+        // face moved with its rounds following ([`OffsetFacesExecutive::transform_following`]);
+        // where that refuses too, the first refusal stands
+        let alone = b.with_rollback(
+            |b| local_operation_simple(k, b, &[picked], vec![surface.clone()]),
+            std::result::Result::is_ok,
+        );
+        if let Err(e) = alone {
+            if e.is_unported_or_cancelled() {
+                return Ok(Err(status(e, &in_order(order))));
+            }
+            let mut exec = OffsetFacesExecutive::new();
+            let followed = b.with_rollback(
+                |b| exec.transform_following(k, b, picked, &motion, surface),
+                std::result::Result::is_ok,
+            );
+            match followed {
+                Ok(()) => {}
+                Err(f) if f.is_unported_or_cancelled() => {
+                    return Ok(Err(status(f, &in_order(order))));
+                }
+                Err(_) => return Ok(Err(status(e, &in_order(order)))),
+            }
         }
         let moved = std::mem::take(b);
         Ok(match contract {

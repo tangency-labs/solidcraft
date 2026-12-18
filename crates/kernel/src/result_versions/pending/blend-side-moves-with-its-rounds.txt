@@ -1,0 +1,1 @@
+blend: the fillet run-out fill moves faces with Offset Face, which now moves a side with its rounds as one piece, so a fill that was refused there can build, and a fill that grew a round as a B-spline now keeps it a cylinder (#33985)

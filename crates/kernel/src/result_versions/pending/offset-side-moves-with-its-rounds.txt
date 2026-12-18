@@ -1,0 +1,1 @@
+offset: a side of a block rounded all round moves with its rounds as one piece, a turned top keeps its rounds as cylinders, and a face moves again after it moved with its rounds, where they were refused; a move (Offset Face, Draft, Transform Face) that grew a round as a B-spline now keeps it a cylinder (#33985)
