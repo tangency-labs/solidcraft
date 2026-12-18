@@ -268,7 +268,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(crate::schema::output_schema_for::<TimelineInspectResult>)
         .params(
         "group: folder id → group, name, parent, features, joints; or feature: id|name → type, definition (the fields timeline.edit's set changes, with their current values; \
-         a fillet's and a chamfer's always give tangent_chain), pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
+         a fillet's and a chamfer's always give tangent_chain), position_now?: [x,y,z] (a hole placed by expressions or at one sketch point: where they place it now; definition's position keeps the point it was made at), \
+         pick_names?: {edge_names?, edge_refs?, face_names?} (the names the feature follows its picked edges and faces by, \
          as the design file stores them and timeline.export_script writes them; left out when it stores none), \
          inputs: [{label, param, expression, unit}] (named inputs parameters.change can also set), error, warning, \
          report? (what the last build counted, for features that keep it: Living Hinge's slots to band_width_mm)",
@@ -786,6 +787,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     // Pin surviving features' evaluated body names before deleting, so disambiguated names
     // (e.g. `VIS (3)`) do not slide down into freed suffixes.
     s.pin_body_names();
+    let made = s.made_bodies();
     let feature_bodies: Vec<(u64, Vec<String>)> =
         s.doc.features.iter().filter(|f| !f.body_names.is_empty()).map(|f| (f.id, f.body_names.clone())).collect();
     let inputs: Vec<(u64, Vec<String>)> = s.doc.features.iter().map(|f| (f.id, f.param_names.clone())).collect();
@@ -834,6 +836,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.clear_selection();
     s.refresh();
+    s.forget_deleted_bodies(deleted_bodies.into_iter().chain(made.into_iter().filter(|(f, _)| gone_ids.contains(f)).map(|(_, name)| name)).collect());
     let failing = match &rolled_back {
         Some((before_doc, before)) => super::newly_failing_in_history(s, before_doc, before),
         None => super::newly_failing_features(s, &worked),
@@ -1993,6 +1996,9 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let marker = s.doc.marker.unwrap_or(usize::MAX);
     let rolled_back = s.doc.features.iter().position(|x| x.id == id).is_some_and(|i| i >= marker);
     let r = s.model.result(id);
+    // A hole that follows parameters or a sketch point is drilled where they put it now; its
+    // stored `position` is the point it was made at.
+    let position_now = s.doc.hole_position_now(&s.model.state(), f).map(|p| [p.x, p.y, p.z]);
     let info = FeatureInfo {
         id: f.id,
         name: f.name.clone(),
@@ -2001,6 +2007,7 @@ fn inspect_feature(s: &mut Session, p: &Value) -> Result<Value> {
         suppressed: f.suppressed,
         rolled_back,
         definition: def,
+        position_now,
         pick_names: has_pick_names.then_some(pick_names),
         omitted,
         inputs,
@@ -4580,14 +4587,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let FeatureKind::Split { whole_curves, sketch: Some(_), .. } = &old.kind
         && cid == "solid.split_body"
+        && params.get("trim_planes").is_none_or(Value::is_null)
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("whole_curves").or_insert_with(|| json!(whole_curves));
     }
     // Split Body's dialog omits the script's body-local name selector. Keep it when the split
-    // still targets the same body. An explicit point or null takes precedence.
+    // still targets the same body and keeps all pieces. An explicit point or null takes precedence.
     if let FeatureKind::Split { body, keep_name_at: Some(point), .. } = &old.kind
         && cid == "solid.split_body"
+        && params.get("trim_piece").is_none_or(Value::is_null)
         && str_(&params, "body") == Some(body.as_ref())
         && let Some(parameters) = params.as_object_mut()
     {
@@ -5156,6 +5165,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // size: the edit rebuilds it square to the component, which would swing it (and its holes) back.
     if let (FeatureKind::Box { turn: before, .. }, FeatureKind::Box { turn: after, .. })
     | (FeatureKind::Wedge { turn: before, .. }, FeatureKind::Wedge { turn: after, .. }) = (&old.kind, &mut new.kind)
+    {
+        *after = *before;
+    }
+    // A reversed plane stays turned over the way it was saved (#30164): one seen from behind
+    // about its y axis (written by hand or by a script) keeps that, so its x axis does not swing.
+    if let (
+        FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::Flipped { about_y: before, .. } },
+        FeatureKind::ConstructionPlane { plane: solidcraft_doc::PlaneRef::Flipped { about_y: after, .. } },
+    ) = (&old.kind, &mut new.kind)
     {
         *after = *before;
     }
