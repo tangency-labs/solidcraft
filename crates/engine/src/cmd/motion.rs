@@ -348,6 +348,9 @@ fn occurrences_in(s: &Session, p: &Value, cmd: &str, allow_root: bool) -> Result
 
 // ---- Contact ----
 
+/// Maximum kernel depth-search work for a Check Contact command, shared across all sets.
+const CONTACT_CHECK_DEPTH_WORK: usize = 1_000_000;
+
 /// The placed bodies of the design, each with the occurrences it sits in.
 fn placed(s: &Session) -> Vec<(Vec<u64>, Body)> {
     let st = s.model.state();
@@ -445,6 +448,7 @@ fn collisions(s: &Session) -> Result<(Vec<(String, String, f64)>, Vec<Unchecked>
     };
     let st = s.model.state();
     let bodies = placed_named(s, &st);
+    let mut depth_work_left = CONTACT_CHECK_DEPTH_WORK;
     let name = |id: u64| s.doc.occurrences.iter().find(|o| o.id == id).map(|o| o.name.clone()).unwrap_or_default();
     let mut out = Vec::new();
     let mut unchecked = Vec::new();
@@ -476,7 +480,7 @@ fn collisions(s: &Session) -> Result<(Vec<(String, String, f64)>, Vec<Unchecked>
                 Err(why) => skip(o, body_name, *why),
             }
         }
-        let (pairs, unchecked_here) = collide_set(&tagged)?;
+        let (pairs, unchecked_here) = collide_set(&tagged, &mut depth_work_left)?;
         for (a, b, v) in pairs {
             out.push((name(a), name(b), v));
         }
@@ -491,7 +495,7 @@ fn collisions(s: &Session) -> Result<(Vec<(String, String, f64)>, Vec<Unchecked>
 
 /// The confirmed collisions of one contact set, in pair order, and the indices of bodies
 /// in pairs without a complete measurement. The kernel rejects distant pairs using exact boxes.
-fn collide_set(tagged: &[(u64, &Body, &Mat)]) -> Result<(Vec<(u64, u64, f64)>, Vec<(usize, NotChecked)>)> {
+fn collide_set(tagged: &[(u64, &Body, &Mat)], depth_work_left: &mut usize) -> Result<(Vec<(u64, u64, f64)>, Vec<(usize, NotChecked)>)> {
     let mut out = Vec::new();
     let mut unchecked = BTreeSet::new();
     for (i, (oa, ba, fa)) in tagged.iter().enumerate() {
@@ -503,10 +507,11 @@ fn collide_set(tagged: &[(u64, &Body, &Mat)]) -> Result<(Vec<(u64, u64, f64)>, V
                 continue;
             }
             let tol = 1e-4 * ba.size().max(bb.size()).max(1.0);
-            let mut work_left = usize::MAX;
-            let depth = solidcraft_kernel::penetration_at(ba, fa, bb, fb, tol, &mut work_left);
             #[cfg(test)]
-            DEPTH_QUERIES.with(|count| count.set(count.get() + usize::from(work_left < usize::MAX)));
+            let before = *depth_work_left;
+            let depth = solidcraft_kernel::penetration_at(ba, fa, bb, fb, tol, depth_work_left);
+            #[cfg(test)]
+            DEPTH_QUERIES.with(|count| count.set(count.get() + usize::from(*depth_work_left < before)));
             let measured = match depth {
                 Ok(Penetration::Bracket([lower, upper])) if lower > tol => {
                     // A witness proves the collision even if its maximum depth remains open.

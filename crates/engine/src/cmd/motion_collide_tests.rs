@@ -1,6 +1,6 @@
 //! Pair selection and depth checks for `collide_set`.
 
-use super::*;
+use super::{collide_set as collide_placed_set, *};
 use solidcraft_doc::IDENTITY;
 use solidcraft_kernel::box_solid;
 
@@ -10,7 +10,8 @@ fn cube(x: f64, y: f64, z: f64, e: f64) -> Body {
 
 fn collide_set(tagged: &[(u64, &Body)]) -> Result<(Vec<(u64, u64, f64)>, Vec<(usize, NotChecked)>)> {
     let tagged: Vec<_> = tagged.iter().map(|&(member, body)| (member, body, &IDENTITY)).collect();
-    super::collide_set(&tagged)
+    let mut work_left = CONTACT_CHECK_DEPTH_WORK;
+    collide_placed_set(&tagged, &mut work_left)
 }
 
 #[test]
@@ -64,6 +65,18 @@ fn a_pair_with_unavailable_geometry_is_reported_as_unchecked() {
     // A mesh has no B-rep for the depth query. A failed query must not certify the pair clear.
     let b = solidcraft_kernel::mesh_body(&[Vec3::new(1.0, 1.0, 1.0), Vec3::new(9.0, 2.0, 3.0), Vec3::new(2.0, 9.0, 9.0)], &[[0, 1, 2]]).unwrap();
     let (pairs, unchecked) = collide_set(&[(1, &a), (2, &b)]).unwrap();
+    assert!(pairs.is_empty(), "{pairs:?}");
+    assert_eq!(unchecked, [(0, NotChecked::Overlap), (1, NotChecked::Overlap)]);
+}
+
+#[test]
+fn exhausted_depth_work_leaves_only_the_near_pair_unchecked() {
+    let a = cube(0.0, 0.0, 0.0, 10.0);
+    let b = cube(9.0, 0.0, 0.0, 10.0);
+    let far = cube(100.0, 0.0, 0.0, 10.0);
+    let mut work_left = 0;
+    let tagged = [(1, &a, &IDENTITY), (2, &b, &IDENTITY), (3, &far, &IDENTITY)];
+    let (pairs, unchecked) = collide_placed_set(&tagged, &mut work_left).unwrap();
     assert!(pairs.is_empty(), "{pairs:?}");
     assert_eq!(unchecked, [(0, NotChecked::Overlap), (1, NotChecked::Overlap)]);
 }
@@ -124,7 +137,8 @@ mod exact_boxes_first {
                 let fa = placement(t, turned);
                 let fb = placement([t[0], t[1], t[2] + 100.0], false);
                 DEPTH_QUERIES.with(|count| count.set(0));
-                assert_eq!(super::super::collide_set(&[(1, &s, &fa), (2, &cube, &fb)]).unwrap(), (Vec::new(), Vec::new()));
+                let mut work_left = CONTACT_CHECK_DEPTH_WORK;
+                assert_eq!(collide_placed_set(&[(1, &s, &fa), (2, &cube, &fb)], &mut work_left).unwrap(), (Vec::new(), Vec::new()));
                 assert_eq!(DEPTH_QUERIES.with(Cell::get), 0);
             }
         }
@@ -136,7 +150,8 @@ mod exact_boxes_first {
         let b = cube(9.0, 0.0, 0.0, 10.0);
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let frame = placement([bad, 0.0, 0.0], false);
-            let (pairs, unchecked) = super::super::collide_set(&[(1, &a, &IDENTITY), (2, &b, &frame)]).unwrap();
+            let mut work_left = CONTACT_CHECK_DEPTH_WORK;
+            let (pairs, unchecked) = collide_placed_set(&[(1, &a, &IDENTITY), (2, &b, &frame)], &mut work_left).unwrap();
             assert!(pairs.is_empty(), "{pairs:?}");
             assert_eq!(unchecked, [(0, NotChecked::Overlap), (1, NotChecked::Overlap)]);
         }
