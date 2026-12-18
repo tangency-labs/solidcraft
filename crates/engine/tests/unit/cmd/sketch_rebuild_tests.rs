@@ -133,9 +133,10 @@ fn a_closed_spline_curvature_continuous_at_its_seam_is_refused() {
     assert_eq!(sketch(&s).curves, before.curves, "a refusal leaves the splines");
 }
 
-/// A closed fit spline with tangent handles is a Hermite cubic, only tangent-continuous at its
-/// seam: it is rebuilt closed on its closing point, its two end legs parallel and the same way
-/// (the seam stays tangent). Extruded 5 mm, it bounds the same region as the spline it replaces
+/// A closed fit spline whose seam handle has been turned is only tangent-continuous at its seam
+/// (both pieces there take the handle's one derivative, each its own curvature): it is rebuilt
+/// closed on its closing point, its two end legs parallel and the same way (the seam stays
+/// tangent). Extruded 5 mm, it bounds the same region as the spline it replaces
 /// up to the bound along its length: the two volumes differ by at most h L (bound + 2 c), L the
 /// length (under 100 mm: an ellipse 20 by 10 is 96.9 mm round, Ramanujan) and c = 0.001 mm
 /// each mesh's chord sag.
@@ -143,7 +144,11 @@ fn a_closed_spline_curvature_continuous_at_its_seam_is_refused() {
 fn a_closed_spline_tangent_at_its_seam_is_rebuilt_closed_and_extrudes_the_same() {
     let draw = |s: &mut Session| {
         let id = run(s, "sketch.spline.fit_point", json!({"points": ring(), "periodic": true}))["curves"][0].as_str().unwrap().to_string();
-        run(s, "sketch.spline.handles", json!({"curve": id}));
+        let handles = run(s, "sketch.spline.handles", json!({"curve": id}));
+        let seam = handles["handles"][0].as_str().unwrap().to_string();
+        let sk = sketch(s);
+        let at = sk.point(sk.points.iter().position(|p| p.id == seam).unwrap()).unwrap();
+        run(s, "sketch.move_point", json!({"point": seam, "to": [at.x + 0.5, at.y + 0.3]}));
         id
     };
     let mut plain = new_sketch();

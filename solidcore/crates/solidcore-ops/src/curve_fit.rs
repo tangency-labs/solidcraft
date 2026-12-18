@@ -12,6 +12,7 @@
 use solidcore::curve::from_parameters::{from_parameters, record_of as kernel_record, EdgeCurve};
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use solidcore::kernel::Kernel;
+use solidcore::math::{EFF_ZERO, EFF_ZERO_RAD};
 use solidcore::nurbs::crv_deviation::{certified_distance, interpolation_bound};
 use solidcore::nurbs::crv_fit::end_directions::{interp_end_directions, square_to_plane};
 use solidcore::nurbs::crv_fit::p1::{approx_knots, param_values, DerivEnd, ParamMethod};
@@ -399,6 +400,36 @@ pub fn rebuild_within(
     })?
 }
 
+/// Whether a curve whose two ends have the derivatives `lo` (at its start) and `hi` (at its
+/// end), each the position first, is closed and curvature-continuous at that seam: its ends one
+/// point (within the kernel's numeric zero, [`EFF_ZERO`], of the larger end's distance from the
+/// origin, or of 1), its end tangents one direction within the kernel's angle zero
+/// ([`EFF_ZERO_RAD`]), and its two curvature vectors κ = (d1 × d2) × d1 / |d1|⁴ apart by at most
+/// that angle's share of the larger, the same resolution in the curvature's turn and length. A
+/// seam where either tangent vanishes is not judged here (the end then has no curvature of
+/// its own).
+fn closed_curvature_continuous(lo: &[Vec3], hi: &[Vec3]) -> bool {
+    let (Some(&a), Some(&b)) = (lo.first(), hi.first()) else {
+        return false;
+    };
+    if a.distance(b) > EFF_ZERO * a.length().max(b.length()).max(1.0) {
+        return false;
+    }
+    let curvature = |d: &[Vec3]| -> Option<(Vec3, Vec3)> {
+        let d1 = *d.get(1)?;
+        let d2 = d.get(2).copied().unwrap_or_default();
+        let (length, unit) = d1.length_and_unit()?;
+        let speed2 = length * length;
+        Some((unit, d1.cross(d2).cross(d1) * (1.0 / (speed2 * speed2))))
+    };
+    let (Some((ta, ka)), Some((tb, kb))) = (curvature(lo), curvature(hi)) else {
+        return false;
+    };
+    ta.dot(tb) > 0.0
+        && ta.cross(tb).length() <= EFF_ZERO_RAD
+        && (ka - kb).length() <= EFF_ZERO_RAD * ka.length().max(kb.length())
+}
+
 /// A refit search's answer as [`rebuild_within`] and [`rebuild_spline`] give it: refused with
 /// its bound when past `tolerance`, refused (`unheld`) when within it but an end does not leave
 /// along its direction (the search stopped at its limit before the end's reach was positive,
@@ -455,9 +486,12 @@ fn rebuilt(
 /// [`Error::Argument`] for a curve that is not a valid clamped spline, a degree of 0 or past
 /// the record's most ([`MAX_SPLINE_DEGREE`]), a tolerance not finite or not positive, or `most`
 /// below the first fit's control points or past 4096; [`Error::Unsupported`] for a rational
-/// spline (its refit has no certified bound yet), an end the fit cannot bring to leave along
-/// its tangent, or knots that `[0, 1]` cannot keep apart; [`Error::PastTolerance`] with the
-/// bound reached when `most` control points do not reach the tolerance; the kernel's status
+/// spline (its refit has no certified bound yet), a closed curve curvature-continuous at its
+/// seam (the rebuild holds the seam's tangent, not its curvature: refused rather than
+/// lowered), an end the fit cannot bring to leave along its tangent, a count the search
+/// cannot reach, or knots that `[0, 1]` cannot keep apart; [`Error::PastTolerance`] with the
+/// bound the search reaches with `most` control points when that is past the tolerance (the
+/// search's ladder of knots, not every placement of `most` points); the kernel's status
 /// otherwise.
 pub fn rebuild_spline(
     curve: &Curve,
@@ -483,19 +517,48 @@ pub fn rebuild_spline(
         let (Some(&lo), Some(&hi)) = (nurb.knots().first(), nurb.knots().last()) else {
             return Ok(Err(Error::Argument));
         };
-        // the curve's own tangent at an end, from degree 2 (a vanishing one holds no direction)
-        let tangent = |u: f64, side: Side| -> solidcore::Result<Option<Vec3>> {
+        // Each end's derivatives, the position first, up to the curve's own degree.
+        let source_degree = nurb.degree();
+        let (at_lo, at_hi) = (
+            nurb.derivs(lo, Side::Right, source_degree)?,
+            nurb.derivs(hi, Side::Left, source_degree)?,
+        );
+        if closed_curvature_continuous(&at_lo, &at_hi) {
+            return Ok(Err(Error::Unsupported(
+                "a closed curve curvature-continuous at its seam; the rebuild would keep it only tangent-continuous there",
+            )));
+        }
+        // The curve's own direction at an end, from degree 2: its first derivative there, or
+        // where that vanishes (control points repeated at the end) the first derivative k that
+        // does not, the limiting direction: near the start the curve runs as d_k s^k / k!, so
+        // it leaves along d_k; near the end it runs as d_k (-s)^k / k!, so it arrives along
+        // (-1)^(k-1) d_k. None where every derivative vanishes (a curve of one point).
+        let direction = |d: &[Vec3], end: bool| -> Option<Vec3> {
             if degree < 2 {
-                return Ok(None);
+                return None;
             }
-            let d = nurb.derivs(u, side, 1)?;
-            Ok(d.get(1).copied().filter(|t| t.length_and_unit().is_some()))
+            d.iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, t)| t.length_and_unit().is_some())
+                .map(|(k, t)| if end && k.is_multiple_of(2) { -*t } else { *t })
         };
-        let (start, end) = (tangent(lo, Side::Right)?, tangent(hi, Side::Left)?);
+        let (start, end) = (direction(&at_lo, false), direction(&at_hi, true));
         let searched = match tolerance {
             Some(t) => refit_within(&nurb, degree, t, start, end, most),
             None => refit_to_count(&nurb, degree, most, start, end),
         };
+        // a count the search stops short of (its spans have no floating-point room for more
+        // samples) is refused, not given as fewer points
+        if tolerance.is_none()
+            && searched
+                .as_ref()
+                .is_ok_and(|fit| fit.curve.cpts().len() != most)
+        {
+            return Ok(Err(Error::Unsupported(
+                "a count of control points the search cannot reach: its spans have no floating-point room for more",
+            )));
+        }
         rebuilt(
             searched,
             tolerance,

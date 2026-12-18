@@ -413,19 +413,25 @@ fn a_count_gives_its_points_and_a_count_too_small_for_the_tolerance_is_refused_w
     }
 }
 
-/// A closed curve (its ends one point with one tangent: an ellipse 20 by 10 through 24
-/// points, both ends held to +y) is rebuilt closed and tangent at its seam: both end legs run
-/// along +y. A periodic record (unclamped knots) is refused; degree 1 holds no direction.
+/// A closed curve tangent-continuous at its seam (an ellipse 20 by 10 through 24 points from
+/// the angle 0.3, both ends held to the ellipse's tangent there, (-20 sin 0.3, 10 cos 0.3):
+/// the interpolant's two end curvatures differ) is rebuilt closed and tangent at its seam:
+/// both end legs run along that tangent. A periodic record (unclamped knots) is refused;
+/// degree 1 holds no direction.
 #[test]
 fn a_closed_spline_is_rebuilt_closed_and_tangent_at_its_seam() {
+    let t0 = 0.3;
     let mut ring: Vec<[f64; 3]> = (0..24)
         .map(|i| {
-            let t = f64::from(i) / 24.0 * 2.0 * std::f64::consts::PI;
+            let t = t0 + f64::from(i) / 24.0 * 2.0 * std::f64::consts::PI;
             [20.0 * det::cos(t), 10.0 * det::sin(t), 0.0]
         })
         .collect();
     ring.push(ring[0]);
-    let source = ep_curve_with_ends(&ring, 3, Some([0.0, 1.0, 0.0]), Some([0.0, 1.0, 0.0]))
+    let along = [-20.0 * det::sin(t0), 10.0 * det::cos(t0), 0.0];
+    let l = (along[0] * along[0] + along[1] * along[1]).sqrt();
+    let unit = [along[0] / l, along[1] / l];
+    let source = ep_curve_with_ends(&ring, 3, Some(along), Some(along))
         .unwrap()
         .0;
     let (rebuilt, bound) = rebuild_spline(&source, 3, Some(1e-3), 500).unwrap();
@@ -434,7 +440,10 @@ fn a_closed_spline_is_rebuilt_closed_and_tangent_at_its_seam() {
     assert_eq!(p[0], p[p.len() - 1], "closed");
     for end in [false, true] {
         let d = end_leg(&rebuilt, end);
-        assert!(d[0].abs() < 1e-9 && (d[1] - 1.0).abs() < 1e-9, "{d:?}");
+        assert!(
+            (d[0] - unit[0]).abs() < 1e-9 && (d[1] - unit[1]).abs() < 1e-9,
+            "{d:?} {unit:?}"
+        );
     }
     let periodic = closed_cv_curve(&arc_points(), 3).unwrap();
     assert!(rebuild_spline(&periodic, 3, Some(1e-3), 500).is_err());
@@ -473,4 +482,89 @@ fn rebuild_spline_refuses_what_it_cannot_do() {
         rebuild_spline(&quarter, 3, Some(0.01), 500),
         Err(Error::Unsupported(_))
     ));
+}
+
+/// A closed clamped curve curvature-continuous at its seam is refused rather than lowered to
+/// tangent-continuous: two cubic spans (0,0) (1,0) (2,1) (3,2) and (3,2) (-2,1) (-1,0) (0,0)
+/// meet at the seam (0,0) with first derivatives 3 (P1 - P0) = 3 (P6 - P5) = (3, 0) and second
+/// derivatives 6 (P2 - 2 P1 + P0) = 6 (P6 - 2 P5 + P4) = (0, 6). Raising P4 to (-2, 2) makes the
+/// end's second derivative (0, 12): the seam is then only tangent, and it is rebuilt.
+#[test]
+fn a_closed_curve_curvature_continuous_at_its_seam_is_refused() {
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 2.0, 2.0, 2.0, 2.0];
+    let seam_c2 = Curve::Spline {
+        knots: knots.clone(),
+        points: vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [3.0, 2.0, 0.0],
+            [-2.0, 1.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ],
+    };
+    match rebuild_spline(&seam_c2, 3, Some(0.1), 500) {
+        Err(Error::Unsupported(why)) => assert!(why.contains("curvature-continuous"), "{why}"),
+        other => panic!("{other:?}"),
+    }
+    let seam_g1 = Curve::Spline {
+        knots,
+        points: vec![
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [2.0, 1.0, 0.0],
+            [3.0, 2.0, 0.0],
+            [-2.0, 2.0, 0.0],
+            [-1.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ],
+    };
+    assert!(!matches!(
+        rebuild_spline(&seam_g1, 3, None, 12),
+        Err(Error::Unsupported(_))
+    ));
+}
+
+/// An end whose first derivative vanishes keeps its limiting direction: the Bézier (0,0)
+/// (0,0) (1,0) (1,1) has no first derivative at its start, its second, 6 (P2 - 2 P1 + P0) =
+/// (6, 0), leaves along +x; its end arrives along 3 (P3 - P2) = (0, 3), +y. Rebuilt as a
+/// quadratic of four control points, its first leg runs along +x and its last along +y.
+#[test]
+fn a_stationary_end_keeps_its_limiting_direction() {
+    let bezier = Curve::Spline {
+        knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        points: vec![
+            [0.0, 0.0, 0.0],
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ],
+    };
+    let (rebuilt, _) = rebuild_spline(&bezier, 2, None, 4).unwrap();
+    let (first, last) = (end_leg(&rebuilt, false), end_leg(&rebuilt, true));
+    assert!(
+        (first[0] - 1.0).abs() < 2e-6 && first[1].abs() < 2e-6,
+        "{first:?}"
+    );
+    assert!(
+        last[0].abs() < 2e-6 && (last[1] - 1.0).abs() < 2e-6,
+        "{last:?}"
+    );
+}
+
+/// A count the search cannot reach is refused, not given as fewer points: a line on the
+/// parameters 2^20 to eight floats past it has no room to split into two spans of samples.
+#[test]
+fn a_count_the_search_cannot_reach_is_refused() {
+    let a = 1_048_576.0_f64;
+    let mut b = a;
+    for _ in 0..8 {
+        b = f64::from_bits(b.to_bits() + 1);
+    }
+    let line = Curve::Spline {
+        knots: vec![a, a, b, b],
+        points: vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+    };
+    assert!(rebuild_spline(&line, 1, None, 3).is_err());
 }

@@ -6,7 +6,7 @@
 //! and writes the new one. The curve keeps its index and id, so constraints on the curve stay.
 //! Its end points stay (a clamped control spline ends on its first and last control points),
 //! and a closed spline keeps its closing point where it passes through one. A closed spline
-//! curvature-continuous at its seam is refused ([`Sketch::spline_rebuild_source`]). Its other points
+//! curvature-continuous at its seam is refused by the kernel's rebuild. Its other points
 //! and its tangent handles go with the constraints that hold them, unless another curve uses
 //! them.
 
@@ -49,8 +49,8 @@ impl Sketch {
     /// Bézier pieces, a control spline's knots (its own, or none for the uniform ones: then its
     /// pieces). Refused for another curve, and for a spline that must not change on its own: a
     /// projected or fixed one, one in an offset or a pattern, one showing its control polygon, and
-    /// a weighted (rational) one, whose rebuild has no certified bound yet; and for a closed
-    /// spline curvature-continuous at its seam, which the rebuild would leave only tangent there.
+    /// a weighted (rational) one, whose rebuild has no certified bound yet. (A closed spline
+    /// curvature-continuous at its seam is refused by the kernel's rebuild, which judges the seam.)
     pub fn spline_rebuild_source(&self, ci: usize) -> Result<SplineToRebuild> {
         let curve = self.curves.get(ci).ok_or_else(|| SketchError::Unknown(format!("curve {ci}")))?;
         let CurveKind::Spline { pts, control, degree, periodic, nurbs, handles } = &curve.kind else {
@@ -78,18 +78,6 @@ impl Sketch {
         }
         if self.curves.iter().any(|c| c.spline_control_polygon_of.as_deref() == Some(id)) {
             return invalid("remove the control polygon before rebuilding the spline");
-        }
-        // The seam's continuity, from the spline's form: a closed control spline is uniform
-        // periodic, C(degree - 1) there; a closed fit spline is a periodic cubic through its
-        // points, C2, unless it has tangent handles (each piece then a Hermite cubic, tangent-
-        // continuous only); a spline closed on one point with clamped ends holds no more there
-        // than its own two end tangents. The rebuild holds the end tangents, not the curvature,
-        // so a seam that is curvature-continuous would come back only tangent: refused until a
-        // periodic rebuild exists, rather than lowered.
-        if *periodic && if *control { *degree >= 3 } else { handles.is_empty() } {
-            return invalid(
-                "not supported yet: rebuilding a closed spline that is curvature-continuous at its seam; the rebuild would keep it only tangent-continuous there",
-            );
         }
         let pt = |i: &usize| self.point(*i).ok_or_else(|| SketchError::Unknown(format!("point {i}")));
         let p: Vec<Vec2> = pts.iter().map(pt).collect::<Result<_>>()?;
@@ -124,7 +112,8 @@ impl Sketch {
     /// spline passes through none (a closed control spline), a new point is added at `ctrl`'s
     /// first. The other control points are new points. The old points and tangent handles that
     /// no other curve uses are removed, with the constraints on them (coincident points they
-    /// joined stay tied: [`Sketch::keep_ties_through`]). Returns what was removed.
+    /// joined stay tied: [`Sketch::keep_ties_through`]; refused when the sketch has no room
+    /// for those ties). Nothing changes on a refusal. Returns what was removed.
     pub fn replace_with_control_spline(&mut self, ci: usize, ctrl: &[Vec2], degree: u8, knots: Vec<f64>) -> Result<Replaced> {
         let curve = self.curves.get(ci).ok_or_else(|| SketchError::Unknown(format!("curve {ci}")))?;
         let CurveKind::Spline { pts, control, periodic, handles, .. } = &curve.kind else {
@@ -141,24 +130,53 @@ impl Sketch {
         if ctrl.len() < 2 || ctrl.len() > crate::curves::MAX_SPLINE_POINTS || knots.len() != ctrl.len() + usize::from(degree) + 1 {
             return invalid("the rebuilt spline's knots do not fit its control points");
         }
+        // Staged on a copy and committed at the end, so a refusal part way leaves the sketch as
+        // it was. The old points go before the new ones come, so a sketch at its point limit
+        // takes a rebuild with no more points than the spline had.
+        let mut sk = self.clone();
         let start = match (through, old.first()) {
             (true, Some(s)) => *s,
-            _ => self.add_point(first_ctrl, None)?,
+            _ => sk.add_point(first_ctrl, None)?,
         };
         let end = match (closed, through, old.last()) {
             (true, _, _) => start,
             (false, true, Some(e)) => *e,
-            _ => self.add_point(last_ctrl, None)?,
+            _ => sk.add_point(last_ctrl, None)?,
+        };
+        let before: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).collect();
+        // the curve on its two ends only (a straight control spline) while the old points go
+        if let Some(c) = sk.curves.get_mut(ci) {
+            c.kind = CurveKind::Spline { pts: vec![start, end], control: true, degree: 1, periodic: false, nurbs: None, handles: Vec::new() };
+        }
+        // the tangent handle lines (#6502) are part of the old spline
+        let lines: Vec<usize> =
+            sk.curves.iter().enumerate().filter(|(_, c)| c.spline_handle_of.as_deref() == Some(id.as_str())).map(|(i, _)| i).collect();
+        sk.drop_curves(&lines);
+        let mut gone: Vec<usize> = old.iter().chain(&old_handles).copied().filter(|p| *p != 0 && *p != start && *p != end).collect();
+        gone.sort_unstable();
+        gone.dedup();
+        gone.retain(|p| !sk.point_used_by_curve(*p));
+        let point_ids: Vec<String> = gone.iter().filter_map(|p| sk.points.get(*p).map(|q| q.id.clone())).collect();
+        if !sk.keep_ties_through(&gone) {
+            return invalid("the sketch has no room for the constraints that keep the removed points' coincident neighbours together");
+        }
+        sk.remove_points(&gone);
+        // the two ends, renumbered by the removal
+        let ci = sk.curve_index(&id).ok_or_else(|| SketchError::Unknown(id.clone()))?;
+        let Some(CurveKind::Spline { pts: ends, .. }) = sk.curves.get(ci).map(|c| &c.kind) else {
+            return invalid("the rebuilt spline lost its ends");
+        };
+        let (Some(&start), Some(&end)) = (ends.first(), ends.last()) else {
+            return invalid("the rebuilt spline lost its ends");
         };
         let mut new = vec![start];
         for q in ctrl.get(1..ctrl.len() - 1).unwrap_or_default() {
-            new.push(self.add_point(*q, None)?);
+            new.push(sk.add_point(*q, None)?);
         }
         new.push(end);
-        let before: Vec<String> = self.constraints.iter().map(|c| c.id.clone()).collect();
-        if let Some(c) = self.curves.get_mut(ci) {
+        if let Some(c) = sk.curves.get_mut(ci) {
             c.kind = CurveKind::Spline {
-                pts: new.clone(),
+                pts: new,
                 control: true,
                 degree,
                 periodic: false,
@@ -166,18 +184,8 @@ impl Sketch {
                 handles: Vec::new(),
             };
         }
-        // the tangent handle lines (#6502) are part of the old spline
-        let lines: Vec<usize> =
-            self.curves.iter().enumerate().filter(|(_, c)| c.spline_handle_of.as_deref() == Some(id.as_str())).map(|(i, _)| i).collect();
-        self.drop_curves(&lines);
-        let mut gone: Vec<usize> = old.iter().chain(&old_handles).copied().filter(|p| *p != 0 && !new.contains(p)).collect();
-        gone.sort_unstable();
-        gone.dedup();
-        gone.retain(|p| !self.point_used_by_curve(*p));
-        let point_ids: Vec<String> = gone.iter().filter_map(|p| self.points.get(*p).map(|q| q.id.clone())).collect();
-        self.keep_ties_through(&gone);
-        self.remove_points(&gone);
-        let constraints = before.into_iter().filter(|c| !self.constraints.iter().any(|k| &k.id == c)).collect();
+        let constraints = before.into_iter().filter(|c| !sk.constraints.iter().any(|k| &k.id == c)).collect();
+        *self = sk;
         Ok(Replaced { points: point_ids, constraints })
     }
 }
