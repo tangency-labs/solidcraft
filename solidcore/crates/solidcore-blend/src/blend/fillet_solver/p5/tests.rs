@@ -677,7 +677,7 @@ fn tiny_internal_intervals_are_collected_in_reverse_order_and_end_connects_keep_
         false,
     );
     let mut ops = Connect { calls: vec![] };
-    let small = squeeze_rail(&k, &mut fb, r, 1e-5, &mut ops).unwrap();
+    let small = squeeze_rail(&k, &mut fb, r, 1e-5, false, &mut ops).unwrap();
     assert_eq!(small, [4, 2]);
     assert_eq!(ops.calls, [(6, true), (0, false)]);
 }
@@ -710,7 +710,7 @@ fn failed_end_connection_retains_completed_mutations_and_stops_the_walk() {
     let mut fb = FilletBrep::new();
     let r = rail(&k, &mut fb, &[0.1, 0.9999, 1.0], false);
     assert_eq!(
-        squeeze_rail(&k, &mut fb, r, 1e-5, &mut Connect),
+        squeeze_rail(&k, &mut fb, r, 1e-5, false, &mut Connect),
         Err(SolidError::sm_err("connect"))
     );
     assert_eq!(fb.fillet_edge(r).unwrap().curve_class().unwrap().size(), 2);
@@ -1013,7 +1013,15 @@ fn end_squeezing_uses_the_real_connect_intervals_port() {
     use super::super::{squeeze_rail, MissingClassification};
     let mut f = Fixture::new([&[0.01, 0.99, 1.0], &[1.0]], false);
     let rail = f.fb.geom(f.geom).unwrap().rail(0).unwrap();
-    let small = squeeze_rail(&f.k, &mut f.fb, rail, 0.001, &mut MissingClassification).unwrap();
+    let small = squeeze_rail(
+        &f.k,
+        &mut f.fb,
+        rail,
+        0.001,
+        false,
+        &mut MissingClassification,
+    )
+    .unwrap();
     assert!(small.is_empty());
     let cc = f.fb.fillet_edge(rail).unwrap().curve_class().unwrap();
     assert_eq!(cc.size(), 1);

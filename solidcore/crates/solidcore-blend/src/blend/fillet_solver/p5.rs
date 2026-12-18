@@ -354,7 +354,7 @@ impl FilletSolver {
                         curve: Some(context.rail_curve(rail)),
                         interval: Some(interval),
                         uv_curve: context.rail_mate_uv_curve(fillets.brep(), mate),
-                        zone_tol_3d: solver.solver().approx_tol_3d,
+                        zone_tol_3d: solver.solver().trace_tol(),
                         ..ResetOptions::default()
                     },
                 )?;
@@ -367,6 +367,9 @@ impl FilletSolver {
                 fillets.with_rail_classification(rail, |pseudo, cc| {
                     context.classify(k, target, pseudo, face, cc)
                 })?;
+                if let Some(grid) = solver.solver().grid_end {
+                    resolve_grid_crossing(fillets, rail, grid)?;
+                }
                 join_intervals_on_face(fillets, rail)?;
                 finish_classification(
                     solver,
@@ -499,6 +502,58 @@ impl FilletSolver {
     }
 }
 
+fn resolve_grid_crossing(
+    fillets: &mut FilletBrep,
+    rail: EdgeId,
+    grid: crate::topology::VertexId,
+) -> Result<()> {
+    // At a shallow crossing the classifier reports a vertex touch,
+    // a stretch in the edge's zone, then the actual crossing. The
+    // pending Join starts on the continuation. Keep the crossing,
+    // not the earlier closest approach to the vertex.
+    for (index, v) in [
+        edge::start_vertex(fillets.brep(), rail)?,
+        edge::end_vertex(fillets.brep(), rail)?,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let Some(v) = v else { continue };
+        if !fillets.fillet_vertex(v)?.awaits_grid_rollover {
+            continue;
+        }
+        let cc = fillets
+            .fillet_edge_mut(rail)?
+            .curve_class
+            .as_mut()
+            .ok_or_else(|| SolidError::blend_null_defect(OP, JOIN_CLASSIFIED))?;
+        if cc.size() != 3 {
+            continue;
+        }
+        let mid = cc.at(1)?;
+        let (touch, cross, side) = if index == 0 {
+            (mid.start, mid.end, IntervalPosition::Start)
+        } else {
+            (mid.end, mid.start, IntervalPosition::End)
+        };
+        if cc.at(2 * index)?.mid.point_class() == PointClassType::Unknown
+            && touch.point_class() == PointClassType::Vertex
+            && touch
+                .object()
+                .map(FilletClassObject::target_entity)
+                .transpose()?
+                == Some(EntityRef::Vertex(grid))
+            && mid.mid.point_class() == PointClassType::Edge
+            && cross.point_class() == PointClassType::Edge
+            && cc.at(2 - 2 * index)?.mid.point_class() == PointClassType::Face
+        {
+            cc.connect_intervals(1, side, false)?;
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// WR-301 (#485): the rail leaves its face only where it runs outside it. Neighbouring
 /// intervals on the face or on its boundary (a rail touching a vertex of the boundary or
 /// running along a piece of an edge, as a blend whose setback reaches exactly the rim of
@@ -617,7 +672,14 @@ fn finish_classification(
     rail: EdgeId,
     ops: &mut impl ClassificationOps,
 ) -> Result<()> {
-    let small = squeeze_rail(k, fillets, rail, solver.solver().approx_tol_3d, ops)?;
+    let small = squeeze_rail(
+        k,
+        fillets,
+        rail,
+        solver.solver().approx_tol_3d,
+        solver.solver().grid_end.is_some(),
+        ops,
+    )?;
     // Refinement is warning-only upstream, but retain its completed mutations
     // and propagate an unavailable implementation rather than faking success.
     ignored(ops.refine(solver, k, target, fillets, geom, which, rail, &small))?;
@@ -629,6 +691,7 @@ fn squeeze_rail(
     fillets: &mut FilletBrep,
     rail: EdgeId,
     tolerance: f64,
+    on_grid: bool,
     ops: &mut impl ClassificationOps,
 ) -> Result<Vec<usize>> {
     let count = fillets
@@ -653,8 +716,37 @@ fn squeeze_rail(
             })?;
             let start = curve.evaluate_point(k, interval.min())?;
             let end = curve.evaluate_point(k, interval.max())?;
+            // Never remove the only remaining interval on the support
+            // when the crossing and end still resolve separately.
+            if on_grid && count == 2 && start.distance(end) > tolerance {
+                let cc = fillets
+                    .fillet_edge(rail)?
+                    .curve_class()
+                    .ok_or_else(|| SolidError::blend_null_defect(OP, SQUEEZE_CLASSIFIED))?;
+                if cc.size() == 2
+                    && cc.at(index)?.mid.point_class() != PointClassType::Unknown
+                    && cc.at(1 - index)?.mid.point_class() == PointClassType::Unknown
+                {
+                    continue;
+                }
+            }
             if start.distance(end) > 50.0 * tolerance {
                 continue;
+            }
+            // A Join solved on the continuation across a grid needs
+            // this interval to reach its new support. It is a real piece
+            // even if it is shorter than the squeeze threshold.
+            let endpoint = if index == 0 {
+                edge::start_vertex(fillets.brep(), rail)?
+            } else if index == count - 1 {
+                edge::end_vertex(fillets.brep(), rail)?
+            } else {
+                None
+            };
+            if let Some(v) = endpoint {
+                if fillets.fillet_vertex(v)?.awaits_grid_rollover {
+                    continue;
+                }
             }
             if index == 0 {
                 ops.connect(k, fillets, rail, 0, false, true)?;

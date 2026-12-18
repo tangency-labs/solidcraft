@@ -63,6 +63,7 @@ struct Rail {
     class_edge: EdgeId,
     curve: Curve,
     uv_curve: Curve,
+    mate_curve: Option<Curve>,
     count: usize,
     index: usize,
     split_last_time: bool,
@@ -611,7 +612,13 @@ impl Recovery<'_> {
         )?;
         let (uv, _) = eu::uv_trim_curve(self.fillets.brep(), primary)?;
         let uv_curve = caller(uv, Solver::RailWithoutUvCurve { rail })?.copy(self.k)?;
+        let mate = caller(
+            eu::mate(self.fillets.brep(), primary)?,
+            Solver::RailEdgeUseMissing { rail },
+        )?;
+        let mate_curve = eu::uv_trim_curve(self.fillets.brep(), mate)?.0.cloned();
         Ok(Rail {
+            mate_curve,
             edge: rail,
             class_edge: rail,
             curve,
@@ -955,6 +962,7 @@ impl Recovery<'_> {
             Solver::FilletGeomWithoutSurface { fillet_geom: id },
         )?
         .copy(self.k)?;
+        let mut grid_start = false;
         let mut processing_rollover = false;
         let mut corner_eu = None;
         let mut corner_vertex = None;
@@ -1084,7 +1092,19 @@ impl Recovery<'_> {
             let mut guess = 0.0;
             if corner_eu.is_none() {
                 let [p0, p1] = params;
-                if (p0 - p1).abs() < 1.0e-3 {
+                // An interior seam and the other rail's terminal station
+                // cannot be the same event, even when their parameters agree
+                // to the pairing tolerance. Advancing the terminal rail here
+                // would end the walk before the split's last section is built.
+                let [r0, r1] = &rails;
+                let final0 = r0.index == r0.count - 1;
+                let final1 = r1.index == r1.count - 1;
+                let close = (p0 - p1).abs() < 1.0e-3;
+                if close && final0 != final1 {
+                    let i = usize::from(final0);
+                    guess = *get(&params, i)?;
+                    get_mut(&mut rails, i)?.index += 1;
+                } else if close {
                     guess = p0;
                     for r in &mut rails {
                         r.index += 1;
@@ -1295,6 +1315,46 @@ impl Recovery<'_> {
             // its supports keeps its round by its definition, not traced again
             let keeps_round = self.keeps_round(current_geom, geom_type, last, &hits, &saved)?;
             // the Ends at smooth vertices the geometry traced again below ends on
+            // The piece after a grid crossing at the start is still on the
+            // original two offsets. Keep its exact trace and trim at the
+            // split. Re-intersecting from the split loses a tangent far end
+            // where the two offsets have the same normal.
+            if std::mem::take(&mut grid_start)
+                && last
+                && geom_type == FilletGeomType::Default
+                && !self.offset_changed(&saved, 0)?
+                && !self.offset_changed(&saved, 1)?
+            {
+                self.fillets
+                    .geom_mut(current_geom)?
+                    .set_fillet_surface(Some(original_surface.copy(self.k)?));
+                for rail in &rails {
+                    crate::blend::fillet_geom::p1::set_rail_curve(
+                        self.fillets.brep_mut(),
+                        rail.edge,
+                        rail.curve.copy(self.k)?,
+                    )?;
+                    let prim = caller(
+                        eu::primary_edgeuse(self.fillets.brep(), rail.edge)?,
+                        Solver::RailEdgeUseMissing { rail: rail.edge },
+                    )?;
+                    let mate = caller(
+                        eu::mate(self.fillets.brep(), prim)?,
+                        Solver::RailEdgeUseMissing { rail: rail.edge },
+                    )?;
+                    self.fillets.set_edgeuse_uv_curve(
+                        prim,
+                        Some(rail.uv_curve.copy(self.k)?),
+                        true,
+                        true,
+                    )?;
+                    self.fillets
+                        .set_edgeuse_uv_curve(mate, rail.mate_curve.clone(), true, true)?;
+                }
+                ops.cross_sections(self, current_geom)?;
+                ops.trim_rails(self, current_geom)?;
+                break;
+            }
             let mut end_vertices = Vec::new();
             if !keeps_round && (hits.iter().any(|h| h.tangent) || last) {
                 for (at_end, ends_there) in [(false, first), (true, last)] {
@@ -1352,15 +1412,25 @@ impl Recovery<'_> {
                         self.fillets
                             .fillet_vertex_mut(vertex)?
                             .set_status(FilStatus::Unprocessed);
+                        let grid = self.fillets.fillet_vertex(vertex)?.awaits_grid_rollover;
                         if let Some(mate) = self.fillets.fillet_vertex(vertex)?.mate(0) {
                             let record = self.fillets.fillet_vertex_mut(mate)?;
                             record.set_status(FilStatus::Unprocessed);
-                            record.set_point_class(
-                                PointClassType::Face,
-                                get(&adjacent, 1 - which)?.map(EntityRef::Face),
-                            );
+                            // Only a rail that changed support has an adjacent
+                            // face. Its mate stays on its original face.
+                            let changed = *get(&adjacent, 1 - which)?;
+                            if !grid || changed.is_some() {
+                                record.set_point_class(
+                                    PointClassType::Face,
+                                    changed.map(EntityRef::Face),
+                                );
+                            }
                         }
                         ops.corner_vertex(self, vertex, current_geom)?;
+                        if grid && self.fillets.fillet_vertex(vertex)?.is_processed() {
+                            self.fillets.fillet_vertex_mut(vertex)?.awaits_grid_rollover = false;
+                            grid_start = first;
+                        }
                         if self.fillets.fillet_vertex(vertex)?.status()
                             == FilStatus::SolverNotConverge
                         {

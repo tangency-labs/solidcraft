@@ -29215,3 +29215,222 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
         assert!(rel(got, want) < 1e-9, "r {r}: {got} vs {want}");
     }
 }
+
+fn round_slot_floor(r: f64, reverse: bool) -> Body {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let block = make_box([-20., 10., 0.], [40., 20., 11.]).unwrap();
+    let pocket = make_box([-21., 9., 5.], [42., 16., 12.]).unwrap();
+    let body = boolean(block, pocket, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let e = edge_at(&body, [0., 25., 5.]);
+    blend(&body, Blend::Round, &[e], &[5.], &[], Corners::Filled).unwrap();
+    let tool = make_box([-4., 17., 5.], [8., 12., 16.]).unwrap();
+    let nose = [-4., 4.].map(|x| edge_at(&tool, [x, 29., 12.]));
+    blend(&tool, Blend::Round, &nose, &[4.], &[], Corners::Filled).unwrap();
+    let bottom = edge_at(&tool, [4., 20., 5.]);
+    let chain = tangent_chain(&tool, None, &[bottom], &[], PI / 360.).unwrap();
+    blend(
+        &tool,
+        Blend::Round,
+        &chain.members,
+        &[4.],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let cut = boolean(body, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let picks = [-2.4, 2.4].map(|x| edge_at(&cut, [x, 20. + (25. - 4.2_f64.powi(2)).sqrt(), 5.8]));
+    let mut edges = tangent_chain(&cut, None, &picks, &[], PI / 360.)
+        .unwrap()
+        .members;
+    assert_eq!(edges.len(), 6);
+    if reverse {
+        edges.reverse();
+    }
+    let made = blend(&cut, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false; 6]);
+    assert!(cut.check(CheckLevel::All).unwrap().is_valid());
+    cut
+}
+
+/// A horizontal floor round (axis y=20, z=10) meets the rounded end
+/// of a slot at (4,25,9). Its distance from the axis is sqrt(26).
+/// Below r=sqrt(26)-5 the contact crosses the flat side. Above it the
+/// contact crosses the spherical octant and then the upright cylinder.
+#[test]
+fn a_floor_round_crosses_a_tangent_grid_at_the_end_of_a_slot() {
+    all_fixes();
+    for (r, reverse) in [
+        (0.010_f64, false),
+        (0.011, true),
+        (0.012, false),
+        (0.013, true),
+        (0.014, false),
+        (0.015, true),
+        (0.09, false),
+        (0.098, false),
+        (0.1, false),
+        (0.2, true),
+    ] {
+        let cut = round_slot_floor(r, reverse);
+        let (record, order) = cut.to_record().unwrap();
+        // The floor and both sides of the tool are tangent at the bottom of
+        // the cut. Check the narrowing rounds just before that singular point,
+        // where a closed body alone does not catch a crease.
+        let tip = Vec3::new(0., 20., 5.);
+        let ends: Vec<_> = record
+            .edges
+            .iter()
+            .enumerate()
+            .filter_map(|(i, e)| {
+                e.vertices
+                    .iter()
+                    .any(|&v| Vec3::from(record.vertices[v as usize].point).distance(tip) < 1e-6)
+                    .then_some(i)
+            })
+            .collect();
+        assert!(ends.len() >= 4);
+        let angle = 0.5_f64;
+        let report = cut
+            .continuity_report(
+                &order,
+                &ends,
+                65,
+                solidcore_ops::continuity::ContinuityTolerances {
+                    gap_mm: 1e-3,
+                    angle_rad: angle.to_radians(),
+                    curvature_per_mm: 0.,
+                    curvature_change_per_mm2: 0.,
+                    curvature_change_rate_per_mm3: 0.,
+                },
+            )
+            .unwrap();
+        assert!(report.unmeasured.is_empty());
+        assert_eq!(report.seams.len(), ends.len());
+        for seam in report.seams {
+            let interior: Vec<_> = seam
+                .stations
+                .iter()
+                .filter(|s| s.edge_fraction > 0. && s.edge_fraction < 1.)
+                .collect();
+            assert_eq!(interior.len(), 63);
+            let peak = interior
+                .iter()
+                .map(|s| s.normal_angle_deg)
+                .fold(0., f64::max);
+            assert!(peak < angle, "r={r}, edge {}: {peak} degrees", seam.edge);
+        }
+        let y = 20. + ((5. + r).powi(2) - 1.).sqrt();
+        let (xc, yc) = if y < 25. {
+            (4., y)
+        } else {
+            let dy = (y - 25.) * 4. / (4. + r);
+            ((16. - dy * dy).sqrt(), 25. + dy)
+        };
+        for x in [-xc, xc] {
+            let expected = Vec3::new(x, yc, 9.);
+            assert!(
+                record
+                    .vertices
+                    .iter()
+                    .any(|v| (Vec3::from(v.point) - expected).length() < 1e-6),
+                "{r}: {expected:?}"
+            );
+        }
+        let (read, _) = Body::from_record(&record, true).unwrap();
+        assert!(read.check(CheckLevel::All).unwrap().is_valid());
+    }
+}
+
+/// The two trims on a side coincide only when the ball centre lies on
+/// both offsets at the grid. Check the curves themselves: the B-rep can
+/// reuse a nearby vertex inside its tolerance for the shorter trim.
+#[test]
+fn a_floor_round_keeps_both_contacts_up_to_the_tangent_grid() {
+    all_fixes();
+    let crossing = 26_f64.sqrt() - 5.;
+    for (r, reverse) in [
+        (0.0989, false),
+        (crossing - 1.99e-5, false),
+        (0.099, false),
+        (0.099005, false),
+        (0.09901, false),
+        (crossing, false),
+        (0.09903, false),
+        (0.09903, true),
+        (crossing + 2e-5, false),
+        (0.09905, false),
+        (0.0991, false),
+        (0.245, false),
+    ] {
+        let cut = round_slot_floor(r, reverse);
+        let (record, order) = cut.to_record().unwrap();
+        let ends = cut.edge_samples(&order, &[0., 1.]).unwrap();
+        // Intersect the offset floor with the two coordinate planes of
+        // the grid. On the curved side project the centre back to R4.
+        let dy = ((5. + r).powi(2) - 1.).sqrt() - 5.;
+        let dz = 1. - ((5. + r).powi(2) - 25.).sqrt();
+        let (x1, y, x2, z) = if r > crossing {
+            let scale = 4. / (4. + r);
+            let (y, z) = (scale * dy, scale * dz);
+            ((16. - y * y).sqrt(), y, (16. - z * z).sqrt(), z)
+        } else {
+            (4., dy, 4., dz)
+        };
+        for sign in [-1., 1.] {
+            for p in [
+                Vec3::new(sign * x1, 25. + y, 9.),
+                Vec3::new(sign * x2, 25., 9. + z),
+            ] {
+                assert!(
+                    ends.iter()
+                        .flatten()
+                        .any(|&v| Vec3::from(v).distance(p) < 1e-6),
+                    "r={r}: missing trim at {p:?}"
+                );
+                assert!(
+                    record
+                        .vertices
+                        .iter()
+                        .any(|v| Vec3::from(v.point).distance(p) <= v.tolerance),
+                    "r={r}: missing vertex at {p:?}"
+                );
+            }
+        }
+        let (read, _) = Body::from_record(&record, true).unwrap();
+        assert!(read.check(CheckLevel::All).unwrap().is_valid());
+    }
+}
+
+/// A crossing closer than the part resolution has one topological
+/// vertex. Its two predicted contacts must both be within that zone.
+#[test]
+fn a_floor_round_shares_a_tangent_grid_vertex_only_inside_its_zone() {
+    all_fixes();
+    let crossing = 26_f64.sqrt() - 5.;
+    for r in [crossing - 1e-6, 0.09902, crossing + 1e-6] {
+        let cut = round_slot_floor(r, true);
+        let (record, order) = cut.to_record().unwrap();
+        let ends = cut.edge_samples(&order, &[0., 1.]).unwrap();
+        let dy = ((5. + r).powi(2) - 1.).sqrt() - 5.;
+        let dz = 1. - ((5. + r).powi(2) - 25.).sqrt();
+        for sign in [-1., 1.] {
+            let at = Vec3::new(4. * sign, 25., 9.);
+            let common = record
+                .vertices
+                .iter()
+                .find(|v| Vec3::from(v.point).distance(at) < 1e-6)
+                .expect("common grid vertex");
+            for p in [at + Vec3::new(0., dy, 0.), at + Vec3::new(0., 0., dz)] {
+                assert!(Vec3::from(common.point).distance(p) <= common.tolerance);
+                assert!(ends
+                    .iter()
+                    .flatten()
+                    .any(|&v| Vec3::from(v).distance(p) < 1e-5));
+            }
+        }
+        let (read, _) = Body::from_record(&record, true).unwrap();
+        assert!(read.check(CheckLevel::All).unwrap().is_valid());
+    }
+}

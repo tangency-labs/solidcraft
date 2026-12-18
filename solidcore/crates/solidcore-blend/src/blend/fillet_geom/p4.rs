@@ -274,6 +274,39 @@ pub(crate) fn rail_crossing_nearest(
     Ok(best)
 }
 
+// On the short support a rail may pass inside the combined query
+// zones even when both solved ends are outside. Merging its interior
+// with the grid vertex then leaves a dangling trim. Refine the query
+// only for separate ends on this face. Keep the actual edge and vertex
+// tolerances, and leave the common endpoint to the normal merge.
+fn grid_merge_tolerance(
+    k: &Kernel,
+    target: &Brep,
+    solver: &FilletSolver,
+    face: FaceId,
+    curve: &Curve,
+    tolerance: f64,
+) -> Result<f64> {
+    let Some(grid) = solver
+        .grid_end
+        .filter(|_| !solver.trace_across_grid && solver.grid_join.is_none())
+    else {
+        return Ok(tolerance);
+    };
+    let zone = vertex::tolerance(target, grid)?;
+    if zone > target.tolerance() || !vertex::faces(target, grid)?.contains(&face) {
+        return Ok(tolerance);
+    }
+    let at = vertex::point(target, grid)?;
+    let ivl = curve.natural_interval();
+    for t in [ivl.min(), ivl.max()] {
+        if curve.evaluate_point(k, t)?.distance(at) <= zone + tolerance {
+            return Ok(tolerance);
+        }
+    }
+    Ok(FilletSolver::grid_contact_tol(tolerance))
+}
+
 /// `SmPoint3d(SmPoint2d)`: `z = 0`.
 const fn p3(uv: Point2) -> Point3 {
     Point3::new(uv.x, uv.y, 0.0)
@@ -2892,13 +2925,20 @@ impl FilletBrep {
                 if !context.has_attribute_edge(managed_edge)? {
                     continue;
                 }
+                let tolerance = grid_merge_tolerance(
+                    context.kernel(),
+                    target,
+                    solver,
+                    face,
+                    curve,
+                    context.managed_edge_tolerance(managed_edge)?,
+                )?;
                 context.with_rail_base(target, solver_id, ii, |context, target| {
                     context.with_face_scope(
                         target,
                         face,
                         IntersectionFaceRole::Rail,
                         |context, target, marker| {
-                            let tolerance = context.managed_edge_tolerance(managed_edge)?;
                             let merged = context.merge_curve(
                                 self,
                                 target,

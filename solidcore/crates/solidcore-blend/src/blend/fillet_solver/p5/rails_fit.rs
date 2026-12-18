@@ -1050,7 +1050,7 @@ impl FilletSolver {
                         curve: Some(context.rail_curve(rail)),
                         interval: Some(curve.natural_interval()),
                         uv_curve: context.rail_mate_uv_curve(fillets.brep(), mate),
-                        zone_tol_3d: solver.solver().approx_tol_3d,
+                        zone_tol_3d: solver.solver().trace_tol(),
                         ..ResetOptions::default()
                     },
                 )?;
@@ -1099,6 +1099,28 @@ impl FilletSolver {
                     // a point of the face's boundary from outside to outside) leaves the
                     // face once: judged at its first interval, from where it leaves to the
                     // rail's end or start.
+                    // A terminal vertex classification can leave a residual
+                    // interval between the closest approach and the solved
+                    // endpoint. Only coalesce it inside the same grid zone.
+                    if let Some(grid) = solver.solver().grid_end {
+                        let starts = j == 0
+                            && ivl.end.point_class() == PointClassType::Vertex
+                            && !off_face(1);
+                        let ends = j + 1 == n
+                            && j > 0
+                            && ivl.start.point_class() == PointClassType::Vertex
+                            && !off_face(j - 1);
+                        if n >= 2 && (starts || ends) {
+                            let p = crate::topology::vertex::point(target, grid)?;
+                            let tol = target.tolerance();
+                            if curve.evaluate_point(k, ivl.interval.min())?.distance(p) <= tol
+                                && curve.evaluate_point(k, ivl.interval.max())?.distance(p) <= tol
+                                && curve.length(k, &ivl.interval, crate::math::EFF_ZERO)? <= tol
+                            {
+                                continue;
+                            }
+                        }
+                    }
                     if j > 0 && off_face(j - 1) {
                         continue;
                     }

@@ -2476,7 +2476,7 @@ fn c3_trace_start(
     use crate::intersect::surface_intersector::p1::{IntersectionPointType, SrfIndex};
 
     let solver = ops.solver();
-    st.trace.approx_tol_3d = solver.this_approx_tol_3d();
+    st.trace.approx_tol_3d = solver.trace_tol();
     st.trace.angle_tol = solver.this_ang_tol_rad();
     // intersection trace start direction
     st.trace.dir = st.pv_start[1];
@@ -2512,15 +2512,31 @@ fn c3_trace_start(
             }
         }
     }
+    // A Join moved to the continuation of a side edge sits at the
+    // boundary of the new support. A trace starting there can leave
+    // the support and miss its next section. Start at the regular
+    // end and trace toward the solved Join on either orientation.
+    let mut starts_at_grid_join = false;
+    if let (Some(join), Some(&TsRef::Vertexuse(vu))) = (solver.grid_join, st.tsect_pnts.first()) {
+        if let Some(v) = cx.fillets.brep().vertexuse(vu)?.vertex {
+            let end = cx.fillets.fillet_vertex(v)?;
+            if let Some(radial) = eu::radial(cx.target, join.to)? {
+                starts_at_grid_join = end.is_processed()
+                    && end.point_class_object() == Some(crate::error::EntityRef::Edgeuse(radial));
+            }
+        }
+    }
     if let Some(&end) = start_from {
         // Not upstream (#31207): the merged point of a degenerate corner, which
         // `check_and_fix_degeneracy` marks SM_IP_SINGULARITY, is such a tangency too: the
         // rails meet at the vertex there, so the offsets touch at the ball's centre and a
         // trace toward it runs past it.
-        if matches!(
-            st.store.get(cx.fillets, end)?.point_type,
-            IntersectionPointType::TangentPoint | IntersectionPointType::Singularity
-        ) {
+        if starts_at_grid_join
+            || matches!(
+                st.store.get(cx.fillets, end)?.point_type,
+                IntersectionPointType::TangentPoint | IntersectionPointType::Singularity
+            )
+        {
             st.tsect_pnts.reverse();
             st.trace.dir = -st.pv_end[1];
             st.trace.reverse_tracing = true;

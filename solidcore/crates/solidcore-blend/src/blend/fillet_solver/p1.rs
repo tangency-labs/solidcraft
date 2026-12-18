@@ -633,6 +633,19 @@ pub struct RolledEdge {
     pub fan: FanParameter,
 }
 
+/// The side edge at a Join continues across two tangent seams.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GridJoin {
+    /// Vertex common to the side edge and its continuation.
+    pub(crate) grid: VertexId,
+    /// The two contacts are inside the same vertex zone.
+    pub(crate) shared: bool,
+    /// Side edge use on the original triangular support.
+    pub(crate) from: EdgeuseId,
+    /// Its continuation on the new support.
+    pub(crate) to: EdgeuseId,
+}
+
 /// The fillet solver base (`SmFilletSolver`).
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)] // upstream's independent SmBoolean members
@@ -743,6 +756,14 @@ pub struct FilletSolver {
     /// surface before the trace ([`crate::blend::fillet_tangent_rollover`]); the rails are made
     /// on it.
     pub rolled_faces: [Option<FaceId>; 2],
+    /// The side edge use at a Join on a triangular support and its continuation
+    /// on the rolled face across a four-edge tangent grid.
+    pub(crate) grid_join: Option<GridJoin>,
+    /// Grid at a rail end. Also present on the adjoining round, and
+    /// before the triangular support has been consumed.
+    pub(crate) grid_end: Option<VertexId>,
+    /// The neighbouring round whose rail changes support inside the trace.
+    pub(crate) trace_across_grid: bool,
     /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
     /// then names the face beyond it).
     pub rolled_edges: [Option<RolledEdge>; 2],
@@ -919,6 +940,9 @@ impl FilletSolver {
             g1_knots: Vec::new(),
             detached: Vec::new(),
             rolled_faces: [None, None],
+            grid_join: None,
+            grid_end: None,
+            trace_across_grid: false,
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,
             rail_end_names: RailEndNames::TrimCurveSide,
@@ -1060,6 +1084,22 @@ impl FilletSolver {
     #[must_use]
     pub const fn this_approx_tol_3d(&self) -> f64 {
         self.approx_tol_3d
+    }
+
+    // Two independently traced rails meet their re-evaluated end
+    // sections at the split. Allocate a quarter of the error to each
+    // contact. Classify using the same budget as the trace, otherwise
+    // a close pass at the vertex can swallow the crossing of the edge.
+    pub(crate) fn grid_contact_tol(tol: f64) -> f64 {
+        tol * 0.25
+    }
+
+    pub(crate) fn trace_tol(&self) -> f64 {
+        if self.trace_across_grid {
+            Self::grid_contact_tol(self.approx_tol_3d)
+        } else {
+            self.approx_tol_3d
+        }
     }
 
     /// `GetThisAngTolRad`.

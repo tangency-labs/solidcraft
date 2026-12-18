@@ -4306,6 +4306,19 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
         let corner = corners
             .get_mut(id.0 as usize)
             .ok_or_else(|| invalid("corner is not live"))?;
+        // A Join over a grid has its shared section only after the
+        // adjacent rail has rolled. The adjusted pass builds it there.
+        for &v in &corner.vertices {
+            if pseudo.fillet_vertex(v)?.awaits_grid_rollover {
+                if executive.rollover_adjusting {
+                    return Err(SolidError::blend(
+                        "blend::grid_join",
+                        crate::error::blend::BlendFailure::CornerEdgesNotComputed,
+                    ));
+                }
+                return Ok(());
+            }
+        }
         // Not the fork's: the Mitre turn that ends on its end face places Q, where its
         // crease meets that face, once both rounds are traced; its mitre and end ribs are
         // then built between placed ends by their own kinds. A corner whose crease does not
@@ -6768,6 +6781,18 @@ impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
             extended_surfaces,
             ..
         } = self;
+        // No face may be made for a deferred Join whose rollover never ran.
+        let check = corners
+            .get(id.0 as usize)
+            .ok_or_else(|| invalid("corner is not live"))?;
+        for &v in &check.vertices {
+            if pseudo.fillet_vertex(v)?.awaits_grid_rollover {
+                return Err(SolidError::blend(
+                    "blend::grid_join",
+                    crate::error::blend::BlendFailure::CornerEdgesNotComputed,
+                ));
+            }
+        }
         // Not the fork's (#32020): an End that ends on the blend facing it has no patch
         if corners
             .get(id.0 as usize)

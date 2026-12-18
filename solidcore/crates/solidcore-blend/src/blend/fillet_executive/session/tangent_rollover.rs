@@ -26,7 +26,9 @@
 //! face, and the whole rail farther than the solver's fit tolerance and twice the face's
 //! largest edge tolerance (each at least the body's tolerance) from every other face across an
 //! edge of the face, by the certified distance bounds of [`crate::query::distance_bound`] on
-//! the rail's Bézier pieces), or the blend is refused. The proposal's "the face beyond's offset
+//! the rail's Bézier pieces). At a tangent grid a separating plane through the straight
+//! shared edge can instead prove departure from that edge, including a contact at the grid.
+//! Without a proof the blend is refused. The proposal's "the face beyond's offset
 //! by the ball does not fold" is a bound too (`nurb_offset_unfolded`: `I - d II` positive
 //! definite at every point of the face's parameter box, by rounded interval arithmetic).
 //!
@@ -43,7 +45,7 @@ use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
 use crate::blend::fillet_geom::p1::{FilletBrep, FilletSolverId};
 use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover, FilletSolver, FilletSurfaceGenerator,
-    FilletSurfaceGeneratorType, OffsetSurfaceSlot, RolledEdge, RolloverProof, SeamDomain,
+    FilletSurfaceGeneratorType, GridJoin, OffsetSurfaceSlot, RolledEdge, RolloverProof, SeamDomain,
 };
 use crate::blend::fillet_solver::p5::{edge_bounds_material, is_concave_edge};
 use crate::blend::fillet_tangent_rollover::{tangent_rollover_supports, Rollover};
@@ -210,6 +212,7 @@ impl FilletSession<'_> {
             })
             .collect();
         let ends = self.rounds_ends(&ids)?;
+        let mut grids = Vec::new();
         self.objects.rolled_ends_unbuilt.clear();
         // each round's closed-form decision, made once on the faces as they are before any
         // round rolls (rolling changes a solver's offset surfaces, not the body): the round's
@@ -347,13 +350,43 @@ impl FilletSession<'_> {
                         self.objects.rolled_ends_unbuilt.push((id, limit));
                     }
                 }
-                rails_wholly_past(k, on, solver, inputs, onto_edge_only)?
+                rails_wholly_past(
+                    k,
+                    on,
+                    solver,
+                    inputs,
+                    onto_edge_only,
+                    ends.as_deref(),
+                    &mut grids,
+                )?
             };
             for (rail, rollover) in rollovers.into_iter().enumerate() {
                 if let Some(rollover) = rollover {
                     self.roll_rail_over(k, id, rail, rollover)?;
                 }
             }
+        }
+        // Adjacent solvers share the contacts. A coarser fit on either
+        // side would let insertion identify the two ends of the short rail.
+        if let Some(ends) = ends {
+            for (&id, pair) in ids.iter().zip(&ends) {
+                let base = self.objects.solver_mut(id)?.base_mut();
+                base.grid_end = None;
+                base.trace_across_grid = false;
+                for g in &grids {
+                    if pair.contains(&g.at) {
+                        base.grid_end = Some(g.grid);
+                        base.trace_across_grid |= !pair.contains(&g.far);
+                    }
+                }
+            }
+        }
+        if grids.iter().any(|g| g.near) {
+            use super::BrepCreationAccess;
+            for g in grids.iter().filter(|g| g.near) {
+                refine_grid(k, self.objects.target, g.grid, g.shared)?;
+            }
+            self.objects.creation_fit_at_part_tolerance()?;
         }
         Ok(())
     }
@@ -1031,9 +1064,12 @@ fn rails_wholly_past(
     solver: &mut SolverObject,
     inputs: &Inputs,
     onto_edge_only: bool,
+    ends: Option<&[Vec<VertexId>]>,
+    grids: &mut Vec<GridEnd>,
 ) -> Result<[Option<Rollover>; 2]> {
     let none = [None, None];
     // the section solves set the solver's trace state: it is put back after the probe
+    solver.base_mut().grid_join = None;
     let saved = solver.base().clone();
     let probed = probe(sides_wholly_off(k, target, solver, inputs, onto_edge_only));
     *solver.base_mut() = saved;
@@ -1057,7 +1093,7 @@ fn rails_wholly_past(
             } else {
                 &mut *target
             };
-            if carried(k, on, solver, inputs, &sides, trial)? {
+            if carried(k, on, solver, inputs, &sides, &sides.ts, trial)? {
                 *slot = Some(rollover);
                 break;
             }
@@ -1069,11 +1105,269 @@ fn rails_wholly_past(
         } else {
             &mut *target
         };
-        if !carried(k, on, solver, inputs, &sides, out)? {
+        if !carried(k, on, solver, inputs, &sides, &sides.ts, out)? {
             return Ok(none);
         }
     }
+    if out.iter().all(Option::is_none) && !inputs.chamfer && !onto_edge_only {
+        if let Some(ends) = ends {
+            if let Some((trial, join)) =
+                grid_rollover(k, target, solver, inputs, &sides, ends, grids)?
+            {
+                solver.base_mut().grid_join = Some(join);
+                return Ok(trial);
+            }
+        }
+    }
     Ok(out)
+}
+
+/// A round on the triangle runs from `at` to `far`. The round
+/// attached at `at` crosses the other seam.
+struct GridEnd {
+    grid: VertexId,
+    at: VertexId,
+    far: VertexId,
+    near: bool,
+    shared: bool,
+}
+
+/// A generated tangent grid can still carry the fit zones of the earlier
+/// blends. Resolve its incident boundaries at part precision, but only
+/// where the curves actually meet the common vertex to that precision.
+/// The resulting edges are checked at the tighter tolerance as well.
+fn refine_grid(k: &Kernel, target: &mut Brep, grid: VertexId, shared: bool) -> Result<()> {
+    use crate::topology::vertex;
+    let tol = target.tolerance();
+    // Only narrow the query zones if the existing vertex/edge,
+    // vertex/face and edge/face gaps meet the tighter contract.
+    let mut gaps = Vec::new();
+    if vertex::max_gap_3d(k, target, grid, Some(&mut gaps), Some(tol / 2.))?
+        .is_none_or(|m| !m.gap.length().is_finite() || m.gap.length() > tol / 2.)
+    {
+        return Ok(());
+    }
+    let edges = vertex::edges(target, grid, None)?;
+    for &e in &edges {
+        if edge::max_up_dim_gap_3d(k, target, e, false, None)?
+            .max
+            .is_none_or(|m| !m.length().is_finite() || m.length() > tol)
+        {
+            return Ok(());
+        }
+    }
+    if !shared && vertex::tolerance(target, grid)? > tol {
+        vertex::set_tolerance(target, grid, tol, false, false)?;
+    }
+    for e in edges {
+        if edge::tolerance(target, e)? > tol {
+            edge::set_tolerance(target, e, tol, false, false)?;
+        }
+    }
+    Ok(())
+}
+
+/// The last sample on a short rail can miss the part on the original
+/// support just before a four-edge crossing. Check which side owns the
+/// Join at the grid itself. Place the ball there on the original support
+/// and measure its centre against the other offset. Return the signed
+/// distance and its slope along the continuation. Away from the grid
+/// the magnitude must decrease in the proposed direction. This is only
+/// a direction test. The end solve and the trimmed-rail check still have
+/// to prove the proposed rollover.
+fn grid_contact(
+    k: &Kernel,
+    target: &Brep,
+    inputs: &Inputs,
+    rail: usize,
+    grid: VertexId,
+    continuation: EdgeId,
+) -> Result<Option<(f64, f64)>> {
+    let Some(curve) = edge::evaluation_curve(target, continuation)? else {
+        return Ok(None);
+    };
+    let ivl = edge::interval(target, continuation)?;
+    let (a, b) = edge::start_end_vertices(target, continuation)?;
+    let (t, sense) = if a == Some(grid) {
+        (ivl.min(), 1.0)
+    } else if b == Some(grid) {
+        (ivl.max(), -1.0)
+    } else {
+        return Ok(None);
+    };
+    let values = curve.evaluate(k, t, 1, true, false)?;
+    let derivative = values
+        .get(1)
+        .ok_or_else(|| defect("the continuation returned no tangent", SM_ERR))?;
+    let Some(tangent) = crate::geom::certified::unit(*derivative * sense) else {
+        return Ok(None);
+    };
+    let project = |side: usize, p: Point3| -> Result<Option<(Point3, Vec3)>> {
+        let (Some(&face), Some(&offset)) = (inputs.faces.get(side), inputs.offsets.get(side))
+        else {
+            return Err(defect(SOLVER_OFFSETS, SM_ERR_NULL_POINTER));
+        };
+        let Some(surface) = crate::topology::face::p2::surface(target, face)? else {
+            return Ok(None);
+        };
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let foot = surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
+        if !foot.success {
+            return Ok(None);
+        }
+        let normal = surface.evaluate_normal(k, foot.result_uv, KnotSide::Left, KnotSide::Left)?;
+        let base = surface.evaluate_point(k, foot.result_uv)?;
+        Ok(Some((base + normal * offset, normal)))
+    };
+    let point = crate::topology::vertex::point(target, grid)?;
+    let Some((centre, _)) = project(rail, point)? else {
+        return Ok(None);
+    };
+    let Some((opposite, normal)) = project(1 - rail, centre)? else {
+        return Ok(None);
+    };
+    Ok(Some(((centre - opposite).dot(normal), tangent.dot(normal))))
+}
+
+/// A short round can lose its triangular support entirely. Its side edge
+/// ends at a four-edge grid. On the other side of that grid the adjacent
+/// round changes support partway along its rail. The Join moves to the
+/// continuation of the side edge. The original end section then belongs
+/// to the adjacent round, not to this one.
+///
+/// Only propose the change when the original rail was wholly off, both
+/// ends are joined and the new face carries every section except the one
+/// replaced by the Join. The new end must solve on the continuation.
+/// As for every sampled proposal,
+/// the complete trimmed rail is checked by `rolled_rails_on_their_faces`.
+fn grid_rollover(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    inputs: &Inputs,
+    sides: &Sides,
+    ends: &[Vec<VertexId>],
+    grids: &mut Vec<GridEnd>,
+) -> Result<Option<([Option<Rollover>; 2], GridJoin)>> {
+    let (Some(a), Some(b)) = edge::start_end_vertices(target, inputs.edge)? else {
+        return Ok(None);
+    };
+    if a == b
+        || [a, b]
+            .iter()
+            .any(|v| ends.iter().filter(|pair| pair.contains(v)).count() != 2)
+    {
+        return Ok(None);
+    }
+    for (rail, (&face, candidates)) in inputs.faces.iter().zip(&sides.candidates).enumerate() {
+        if sides.wholly_off.get(rail) != Some(&true)
+            || candidates.len() != 2
+            || face_p4::edges(target, face, None, false, None)?.len() != 3
+        {
+            continue;
+        }
+        for r in candidates.iter().filter(|r| !r.onto_edge) {
+            let Some(other) = candidates.iter().find(|c| !c.onto_edge && c.edge != r.edge) else {
+                continue;
+            };
+            let (Some(u), Some(v)) = edge::start_end_vertices(target, r.edge)? else {
+                continue;
+            };
+            let grid = if [a, b].contains(&u) {
+                v
+            } else if [a, b].contains(&v) {
+                u
+            } else {
+                continue;
+            };
+            if [a, b].contains(&grid)
+                || crate::topology::vertex::edges(target, grid, None)?.len() != 4
+            {
+                continue;
+            }
+            let Some(from) = edge::edgeuse_of_face(target, other.edge, Some(face))? else {
+                continue;
+            };
+            let Some(beyond) = crate::blend::blend_corner::end::side_edgeuse_across_rolled_edge(
+                k,
+                target,
+                from,
+                grid,
+                Some(r.face),
+                inputs.tangency,
+            )?
+            else {
+                continue;
+            };
+            let Some(to) = eu1::radial(target, beyond)? else {
+                continue;
+            };
+            let Some(next) = eu1::edge(target, to)? else {
+                continue;
+            };
+            let Some((distance, slope)) = grid_contact(k, target, inputs, rail, grid, next)? else {
+                continue;
+            };
+            if !distance.is_finite() || !slope.is_finite() {
+                return Err(defect("non-finite offset at a tangent grid", SM_ERR));
+            }
+            let Some((_, across)) = grid_contact(k, target, inputs, rail, grid, r.edge)? else {
+                continue;
+            };
+            let near =
+                distance.abs() <= solver.base().approx_tol_3d + edge::tolerance(target, r.edge)?;
+            let (at, far) = if [u, v].contains(&a) { (b, a) } else { (a, b) };
+            // Estimate the travel down *both* incident seams. A small
+            // normal residual alone says nothing at a grazing crossing.
+            let shared = distance.abs() <= EFF_ZERO
+                || (distance.abs() <= target.tolerance()
+                    && distance.abs()
+                        <= crate::topology::vertex::tolerance(target, grid)?
+                            * slope.abs().min(across.abs()));
+            let end = GridEnd {
+                grid,
+                at,
+                far,
+                near,
+                shared,
+            };
+            if !shared {
+                // On either side of the crossing the rail and seam can be
+                // closer than their combined fit. Resolve the short section
+                // at the part tolerance before tracing the joined rounds.
+                if distance * slope >= 0. {
+                    grids.push(end);
+                    continue;
+                }
+            }
+            let mut trial = [None, None];
+            let Some(slot) = trial.get_mut(rail) else {
+                continue;
+            };
+            *slot = Some(*r);
+            // Keep the opposite end. Only the section at the old Join
+            // is outside the span the new support must carry.
+            let span = if [u, v].contains(&a) {
+                sides.ts.split_last().map(|(_, rest)| rest)
+            } else {
+                sides.ts.split_first().map(|(_, rest)| rest)
+            };
+            let Some(span) = span else { continue };
+            if carried(k, target, solver, inputs, sides, span, trial)? {
+                grids.push(end);
+                return Ok(Some((
+                    trial,
+                    GridJoin {
+                        grid,
+                        shared,
+                        from,
+                        to,
+                    },
+                )));
+            }
+        }
+    }
+    Ok(None)
 }
 
 /// The sides of a round whose ball's contact lies off its face at every section, with each
@@ -1330,12 +1624,15 @@ fn carried(
     solver: &mut SolverObject,
     inputs: &Inputs,
     sides: &Sides,
+    ts: &[f64],
     rollovers: [Option<Rollover>; 2],
 ) -> Result<bool> {
     let saved = solver.base().offsets_data()?;
     let saved_rolled = solver.base().rolled_faces;
     let saved_edges = solver.base().rolled_edges;
-    let trial = probe(carried_rolled(k, target, solver, inputs, sides, rollovers));
+    let trial = probe(carried_rolled(
+        k, target, solver, inputs, sides, ts, rollovers,
+    ));
     solver.base_mut().set_offsets_data(&saved)?;
     solver.base_mut().rolled_faces = saved_rolled;
     solver.base_mut().rolled_edges = saved_edges;
@@ -1458,6 +1755,7 @@ fn carried_rolled(
     solver: &mut SolverObject,
     inputs: &Inputs,
     sides: &Sides,
+    ts: &[f64],
     rollovers: [Option<Rollover>; 2],
 ) -> Result<bool> {
     // each rolled side's fan surface and its v range, for an edge the ball rolls onto
@@ -1505,7 +1803,7 @@ fn carried_rolled(
         &inputs.offsets,
         past_domain,
         &sides.curve,
-        &sides.ts,
+        ts,
     )?
     else {
         return Ok(false);
@@ -1905,7 +2203,7 @@ impl SessionObjects<'_> {
         k: &Kernel,
         id: FilletSolverId,
     ) -> Result<bool> {
-        let (rolled, rolled_edges, proof, geoms, fit, edgeuses) = {
+        let (rolled, rolled_edges, proof, geoms, fit, edgeuses, grid) = {
             let base = self.solver(id)?.base();
             (
                 base.rolled_faces,
@@ -1914,6 +2212,7 @@ impl SessionObjects<'_> {
                 base.fillet_geoms(),
                 base.approx_tol_3d,
                 base.edgeuses,
+                base.grid_join,
             )
         };
         if proof == RolloverProof::ClosedForm || rolled.iter().all(Option::is_none) {
@@ -1935,9 +2234,16 @@ impl SessionObjects<'_> {
                     Some(rolled) => {
                         rail_on_edge(k, &*self.target, &self.pseudo, rail, rolled.edge, fit)
                     }
-                    None => {
-                        rail_within_face(k, self.target, &self.pseudo, rail, onto, orig_face, fit)
-                    }
+                    None => rail_within_face(
+                        k,
+                        self.target,
+                        &self.pseudo,
+                        rail,
+                        onto,
+                        orig_face,
+                        fit,
+                        grid,
+                    ),
                 };
                 if probe(within)? != Some(true) {
                     return Ok(false);
@@ -2053,6 +2359,7 @@ fn rail_on_edge(
 ///
 /// # Errors
 /// Those of the lookups, the evaluations, the drop, the classification and the bounds.
+#[allow(clippy::too_many_arguments)]
 fn rail_within_face(
     k: &Kernel,
     target: &mut Brep,
@@ -2061,6 +2368,7 @@ fn rail_within_face(
     face: FaceId,
     orig_face: Option<FaceId>,
     fit: f64,
+    grid: Option<GridJoin>,
 ) -> Result<bool> {
     let Some((curve, lo, hi)) = rail_span(pseudo, rail)? else {
         return Ok(false);
@@ -2145,11 +2453,131 @@ fn rail_within_face(
         if rail_clear_of_shared_edges(target, face, other, &curve, gap)? {
             continue;
         }
+        if let Some(vertex) = grid.filter(|_| Some(other) == orig_face) {
+            if grid_departure(target, &ctx, vertex, middle, &pieces)? {
+                continue;
+            }
+        }
         if !rail_clear_with_end_touches(k, target, pseudo, &ctx, other)? {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// At the end of a grid Join the original face can come right up to
+/// the contact. Its shared boundary must be one straight seam ending
+/// at the grid. Separate the entire rail from that line on the side
+/// containing its classified midpoint. All the other boundaries still
+/// take the usual clearance checks.
+fn grid_departure(
+    target: &Brep,
+    ctx: &RailEndCheck<'_>,
+    join: GridJoin,
+    middle: Point3,
+    pieces: &[RailPiece],
+) -> Result<bool> {
+    let grid = join.grid;
+    let Some(orig) = ctx.orig_face else {
+        return Ok(false);
+    };
+    let mut shared = None;
+    for e in face_p4::edges(target, ctx.face, None, false, None)? {
+        if edge::faces(target, e, None)?.contains(&orig) && shared.replace(e).is_some() {
+            return Ok(false);
+        }
+    }
+    let Some(seam) = shared else { return Ok(false) };
+    let (a, b) = edge::start_end_vertices(target, seam)?;
+    if ![a, b].contains(&Some(grid)) {
+        return Ok(false);
+    }
+    let Some(curve) = edge::curve(target, seam)? else {
+        return Ok(false);
+    };
+    let crate::curve::curve::CurveKind::Line(line) = curve.kind() else {
+        return Ok(false);
+    };
+    let point = crate::topology::vertex::point(target, grid)?;
+    // Relative to the boundary curve itself the rail and boundary
+    // contribute one fit error each. No projection onto the other
+    // face is involved.
+    let margin = ctx.surface_tol + edge::tolerance(target, seam)?;
+    Ok(departs_line(
+        pieces,
+        line.line_point(),
+        line.line_vector(),
+        middle,
+        point,
+        margin,
+        if join.shared {
+            target.tolerance()
+        } else {
+            EFF_ZERO
+        },
+    ))
+}
+
+/// A rational Bezier piece with positive weights is in the convex
+/// hull of its poles. Project the poles perpendicular to the seam.
+/// The test direction comes from the middle, but only the signs of
+/// the whole hull decide. A pole on the grid is allowed only at a
+/// terminal point, never inside a span or between two pieces.
+fn departs_line(
+    pieces: &[RailPiece],
+    origin: Point3,
+    direction: Vec3,
+    middle: Point3,
+    grid: Point3,
+    margin: f64,
+    end_zone: f64,
+) -> bool {
+    use crate::geom::certified::unit;
+    use crate::nurbs::math::gamma;
+    let Some(axis) = unit(direction) else {
+        return false;
+    };
+    let Some(side) = unit(axis.cross(middle - origin)) else {
+        return false;
+    };
+    if pieces.is_empty() || !margin.is_finite() || margin < 0. {
+        return false;
+    }
+    let mut at_grid = false;
+    for (i, piece) in pieces.iter().enumerate() {
+        if piece.h.len() < 2 || !piece.err.is_finite() || piece.err < 0. {
+            return false;
+        }
+        for (j, &[x, y, z, w]) in piece.h.iter().enumerate() {
+            if !w.is_finite() || w <= piece.err {
+                return false;
+            }
+            let p = Vec3::new(x / w, y / w, z / w);
+            let scale = 1. + p.length() + origin.length();
+            // The component division's error as in RailPiece::ball;
+            // two unit vectors, subtraction, cross and dot products
+            // cost less than gamma(64) at the coordinates' scale.
+            let error = 2. * piece.err * (1. + p.length()) / (w - piece.err) + gamma(64) * scale;
+            let d = axis.cross(p - origin).dot(side);
+            if !error.is_finite() || !d.is_finite() {
+                return false;
+            }
+            if d > margin + error {
+                continue;
+            }
+            let end = (i == 0 && j == 0) || (i + 1 == pieces.len() && j + 1 == piece.h.len());
+            // An isolated terminal pole is the solved contact, not a
+            // further fit sample. Require strict separation including
+            // arithmetic error, or a common end in the grid's zone.
+            let inside = d > error && p.distance(grid) <= margin;
+            let shared = p.distance(grid) <= end_zone && d.abs() <= end_zone;
+            if !end || at_grid || !(inside || shared) {
+                return false;
+            }
+            at_grid = true;
+        }
+    }
+    true
 }
 
 /// Parameters shared by [`rail_clear_with_end_touches`] and [`end_inset_clear_of`].
@@ -3023,6 +3451,42 @@ mod tests {
         )
         .unwrap();
         assert!(!nurb_offset_unfolded(&k, &broken, 2.0 * inward, uv_box).unwrap());
+    }
+
+    #[test]
+    fn only_a_terminal_control_point_may_touch_the_grid() {
+        let grid = Vec3::new(0., 0., 0.);
+        let first = [0., 0., 0., 1.];
+        let last = [0., 2., 0., 1.];
+        let clear = [0., 1., 0., 2.];
+        let check = |h| {
+            departs_line(
+                &[RailPiece {
+                    h,
+                    err: 0.,
+                    depth: 0,
+                }],
+                grid,
+                Vec3::new(0., 0., 1.),
+                Vec3::new(0., 1., 0.),
+                grid,
+                0.1,
+                EFF_ZERO,
+            )
+        };
+        assert!(check(vec![first, clear, last]));
+        assert!(check(vec![[0., 0.01, 0., 1.], clear, last]));
+        assert!(!check(vec![[0., -0.01, 0., 1.], clear, last]));
+        assert!(!check(vec![[0., 0.01, 1., 1.], clear, last]));
+        assert!(check(vec![last, clear, first]));
+        assert!(check(vec![clear, last]));
+        assert!(!check(vec![first, clear, first]));
+        assert!(!check(vec![last, first, clear]));
+        assert!(!check(vec![[0., 0., 1., 1.], clear, last]));
+        assert!(!check(vec![first, [0., -1., 0., 1.], last]));
+        assert!(!check(vec![first, [0., 0.19, 0., 2.], last]));
+        assert!(!check(vec![first, [0., 1., 0., -1.], last]));
+        assert!(!check(vec![first, [0., f64::NAN, 0., 1.], last]));
     }
 
     /// A rail with a NaN control point gives no pieces, and a piece with one no ball: the

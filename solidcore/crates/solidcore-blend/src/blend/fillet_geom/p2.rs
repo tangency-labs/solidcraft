@@ -791,7 +791,8 @@ fn rolls_anywhere(fb: &FilletBrep, solvers: &RailSolvers<'_>, g: FilletGeomId) -
 /// parameters, which name a point of the replaced offset, not of its new one; at a Join the
 /// two blends share one section, so the other blend's ball centre, dropped on each of `g`'s
 /// offsets' surfaces, gives parameters on both. `None` where `start` is a ball of `g`'s offsets
-/// already (each offset's point at its parameters the same, within `tol`), where `other` has no
+/// already, except at a pending grid rollover where the old section can
+/// still be close to both offsets but miss the new side edge. Where `other` has no
 /// such ball at `v`, or where its centre is not on both of `g`'s offsets: nothing is changed.
 ///
 /// # Errors
@@ -818,7 +819,7 @@ fn seed_from_joined_ball(
         let [a, b] = points;
         Ok((a.distance(b) <= tol).then(|| a + (b - a) * 0.5))
     };
-    if centre_of(g, start)?.is_some() {
+    if !fb.fillet_vertex(v)?.awaits_grid_rollover && centre_of(g, start)?.is_some() {
         return Ok(None);
     }
     let Some(vu) = fb.vu_at_rail_end(v, Some(other), None, None)? else {
@@ -4195,6 +4196,33 @@ impl FilletBrep {
             }
         }
 
+        // A Join that moved across a tangent grid has two different side
+        // edges until the partial rollover. Solve the original side first,
+        // then let the round already on the continuation place the section.
+        let mut grid_side = None;
+        if let (None, Some(g1), Some(g2)) = (opt_fg, fillet_geom1, fillet_geom2) {
+            if g1 != g2 {
+                for (g, other) in [(g1, g2), (g2, g1)] {
+                    let si = RailSolvers::geom_solver(self, g)?;
+                    let Some(join) = solvers.solver(si)?.grid_join else {
+                        continue;
+                    };
+                    if eu1::edge(target, join.from)? != Some(side_edge)
+                        || rolls_anywhere(self, solvers, other)?
+                    {
+                        continue;
+                    }
+                    side_eu1 = eu1::radial(target, join.from)?
+                        .ok_or_else(|| missing_set_up(OP, FilletSetUp::RadialEdgeUse))?;
+                    fillet_geom1 = Some(other);
+                    fillet_geom2 = Some(g);
+                    vu1 = self.vu_at_rail_end(v, Some(other), None, None)?;
+                    grid_side = Some(join);
+                    break;
+                }
+            }
+        }
+
         // the Join's two blends, before one side may be dropped below
         let joined = (fillet_geom1, fillet_geom2);
 
@@ -4658,6 +4686,7 @@ impl FilletBrep {
                     solvers.solver(id)
                 })?;
 
+            let side_eu2 = grid_side.map_or(side_eu2, |join| join.to);
             let (vu2, mut tsect2) = self.rail_end_tsect(v, Some(g2), vu1, OP)?;
             let mut found = false;
             let mut edgeuse_parameter2 = 0.0;
@@ -4786,12 +4815,50 @@ impl FilletBrep {
                 self.fillet_vertexuse_mut(vu2)?.set_tsect_pnt(&tsect2);
             }
 
+            if let Some(join) = grid_side {
+                let base = solvers
+                    .offset_surface(self, g2, other_rail_index)?
+                    .ok_or_else(|| missing_set_up(OP, FilletSetUp::RailOffsetSurface))?
+                    .base_surface();
+                let contact = base.evaluate_point(k, tsect2.uv_pos(srf(other_rail_index, OP)?))?;
+                let e = side_edge2.ok_or_else(|| edge_use_without_edge(OP, side_eu2))?;
+                let ivl = edge::interval(target, e)?;
+                // At the shared vertex the two rail ends already meet.
+                // There is no interval on the continuation to roll over.
+                let at_grid = join.shared
+                    && contact.distance(vertex::point(target, join.grid)?) <= target.tolerance();
+                if at_grid {
+                    let (a, b) = edge::start_end_vertices(target, e)?;
+                    if a == Some(join.grid) {
+                        edgeuse_parameter2 = ivl.min();
+                    } else if b == Some(join.grid) {
+                        edgeuse_parameter2 = ivl.max();
+                    } else {
+                        return Err(missing_set_up(OP, FilletSetUp::RadialEdgeUse));
+                    }
+                }
+                if !ivl.contains_value(edgeuse_parameter2, 0.) {
+                    self.fillet_vertex_mut(v)?
+                        .set_status(FilStatus::SolverNotConverge);
+                    return Ok(());
+                }
+                set_vertex_point(self.brep_mut(), v, contact)?;
+                let on_neighbour = eu1::radial(target, side_eu2)?
+                    .ok_or_else(|| missing_set_up(OP, FilletSetUp::RadialEdgeUse))?;
+                let vertex = self.fillet_vertex_mut(v)?;
+                vertex.set_point_class(
+                    crate::intersect::point_class::PointClassType::Edgeuse,
+                    Some(EntityRef::Edgeuse(on_neighbour)),
+                );
+                vertex.set_original_t_param(edgeuse_parameter2);
+                vertex.awaits_grid_rollover = !at_grid;
+            }
             // Calculate Mate if needed (at most two)
             for jj in 0..2 {
                 let Some(mate) = self.fillet_vertex(v)?.mate(jj) else {
                     continue;
                 };
-                if self.fillet_vertex(mate)?.is_processed() {
+                if grid_side.is_none() && self.fillet_vertex(mate)?.is_processed() {
                     continue;
                 }
                 if self.vu_at_rail_end(mate, Some(g2), None, None)?.is_none() {
