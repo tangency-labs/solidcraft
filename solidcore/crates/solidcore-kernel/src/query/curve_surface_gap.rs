@@ -6339,6 +6339,22 @@ pub(crate) enum PieceTarget<'a> {
     Curve(&'a Curve, [f64; 2]),
 }
 
+/// The degree-1, two-point NURBS of `l` over `[lo, hi]`, together with each computed end's
+/// per-coordinate rounding bound from [`Line::segment_over`].
+fn line_segment_nurbs(l: &Line, [lo, hi]: [f64; 2]) -> Option<(NurbsCurve, [f64; 2])> {
+    let [(p0, e0), (p1, e1)] =
+        l.segment_over(&crate::geom::extent1d::Extent1d::from_min_max(lo, hi))?;
+    Some((
+        NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![lo, lo, hi, hi],
+            pw: vec![p0.x, p0.y, p0.z, 1.0, p1.x, p1.y, p1.z, 1.0],
+        },
+        [e0, e1],
+    ))
+}
+
 /// The NURBS data a curve evaluates over `[lo, hi]`, with the error bound of its points
 /// against the curve's own: the B-spline a B-spline, ellipse, circle, hyperbola or parabola
 /// evaluates (no error: it is that B-spline), and for a line the segment between its two
@@ -6350,18 +6366,8 @@ fn piece_nurbs(curve: &Curve, [lo, hi]: [f64; 2]) -> Option<(NurbsCurve, f64)> {
     use crate::curve::curve::p2::CurveKind;
     let (cn, err) = match curve.kind() {
         CurveKind::Line(l) => {
-            let [(p0, e0), (p1, e1)] =
-                l.segment_over(&crate::geom::extent1d::Extent1d::from_min_max(lo, hi))?;
-            let err = 2.0 * e0.max(e1);
-            (
-                NurbsCurve {
-                    p: 1,
-                    n: 2,
-                    u: vec![lo, lo, hi, hi],
-                    pw: vec![p0.x, p0.y, p0.z, 1.0, p1.x, p1.y, p1.z, 1.0],
-                },
-                err,
-            )
+            let (cn, [e0, e1]) = line_segment_nurbs(l, [lo, hi])?;
+            (cn, 2.0 * e0.max(e1))
         }
         CurveKind::BSpline(_)
         | CurveKind::Ellipse(_)
@@ -6730,7 +6736,6 @@ fn exact_curve_data_over(
     is_2d: bool,
 ) -> Result<Option<(NurbsCurve, f64)>> {
     use crate::curve::curve::CurveKind;
-    use crate::geom::extent1d::Extent1d;
     use crate::surface::surface::exact_pieces::exact_nurbs_curve_data;
 
     if !(lo.is_finite() && hi.is_finite() && lo < hi) {
@@ -6748,14 +6753,8 @@ fn exact_curve_data_over(
             if !(d0 <= lo && hi <= d1) {
                 return Ok(None);
             }
-            let Some([(p0, _), (p1, _)]) = l.segment_over(&Extent1d::from_min_max(lo, hi)) else {
+            let Some((cn, _)) = line_segment_nurbs(l, [lo, hi]) else {
                 return Ok(None);
-            };
-            let cn = NurbsCurve {
-                p: 1,
-                n: 2,
-                u: vec![lo, lo, hi, hi],
-                pw: vec![p0.x, p0.y, p0.z, 1.0, p1.x, p1.y, p1.z, 1.0],
             };
             return Ok(line_nurb_slack(l, &cn, false).map(|slack| (cn, slack)));
         }
