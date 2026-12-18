@@ -2045,8 +2045,9 @@ mod tests {
         let sk = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}))["sketch"].as_u64().unwrap();
         let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}))["curves"][0].as_str().unwrap().to_string();
         run(&mut s, "sketch.finish", json!({}));
-        let r = run(&mut s, "selection.delete", json!({"items": [{"type": "external_sketch_curve", "sketch": sk, "id": line.clone()}]}));
-        assert!(r["skipped"].to_string().contains("edit `Outline` to delete it"), "{r}");
+        // Nothing else was asked for, so the refusal is the command's error.
+        let e = s.execute("selection.delete", &json!({"items": [{"type": "external_sketch_curve", "sketch": sk, "id": line.clone()}]}));
+        assert!(e.as_ref().is_err_and(|e| e.to_string().contains("edit `Outline` to delete it")), "{e:?}");
         assert!(s.doc.sketch(sk).unwrap().curves.iter().any(|c| c.id == line), "the line stays");
     }
 }
