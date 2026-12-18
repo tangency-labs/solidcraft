@@ -6742,10 +6742,13 @@ fn a_section_dimensions_to_where_its_cut_crosses_a_round_edge() {
     assert_eq!(in_detail["status"], json!("ok"), "{in_detail}");
     assert!((in_detail["value"].as_f64().unwrap() - 4.0).abs() < 1e-9, "{in_detail}");
 
-    // A point where no edge crosses the cut is still no corner, and a view that isn't a section
-    // has no cut to cross.
+    // A point where no edge crosses the cut is still no corner. A view that isn't a section has no
+    // cut to cross: there the same points are the rims' outermost points to the right (#28247).
     assert!(refused(&mut s, linear(&section, [40.0, 0.0, 0.0], [15.0, 0.0, 0.0], "horizontal")).contains("no corner at"));
-    assert!(refused(&mut s, linear(&top, [30.0, 0.0, 0.0], [15.0, 0.0, 0.0], "horizontal")).contains("no corner at"));
+    let rims = run(&mut s, ADD, linear(&top, [30.0, 0.0, 0.0], [15.0, 0.0, 0.0], "horizontal"));
+    let rim = &rims["record"]["kind"]["linear"]["a"];
+    assert!(rim.get("crossing").is_none() && rim["extreme"] == json!("high"), "{rims}");
+    assert!((rims["value"].as_f64().unwrap() - 15.0).abs() < 1e-9, "{rims}");
 }
 
 /// A dimension to where a section's cut crosses a round edge follows the model: the tube's wall

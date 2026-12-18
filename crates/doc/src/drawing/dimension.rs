@@ -1609,7 +1609,8 @@ impl Document {
     /// `along` in the design's frame (`None` for one measured aligned). A point picked where no
     /// corner is can be the outermost point of a circle or an arc along that direction, or
     /// against it: it is saved as that edge with `extreme` (#28247), never as the point. A corner
-    /// at the point comes first, and otherwise the corner's refusal stands.
+    /// at the point comes first, and otherwise the corner's refusal stands. A section's view, or a
+    /// detail of one, names where its cut crosses an edge instead, so it finds no outermost point.
     pub fn corner_reference_along(
         &self,
         model: &Model,
@@ -1620,7 +1621,9 @@ impl Document {
         along: Option<Vec3>,
     ) -> Result<ModelPoint> {
         match (self.corner_reference_on(model, pick, path, view, &drawn), pick, along) {
-            (Err(why), CornerPick::Point(at), Some(along)) => self.extreme_at(model, *at, path, &drawn, along).ok_or(why),
+            (Err(why), CornerPick::Point(at), Some(along)) if view.is_none_or(|v| v.cut.is_none()) => {
+                self.extreme_at(model, *at, path, &drawn, along).ok_or(why)
+            }
             (found, _, _) => found,
         }
     }
