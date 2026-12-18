@@ -76,7 +76,8 @@ pub fn fillet_g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(
 }
 
 /// [`fillet_g2`] (curvature-continuous sections) whose corners where three or more rounded edges
-/// meet are G2 patches, as [`fillet_g2_corners`] builds them ([`adapter::fillet_g2_with_g2_corners`]).
+/// meet are G2, set back as [`fillet_g2_corners`] sets them back: solidcore's setback corner, or
+/// where it builds none the patch [`fillet_g2_corners`] fits ([`adapter::fillet_g2_with_g2_corners`]).
 ///
 /// # Errors
 /// As [`fillet_g2_corners`].

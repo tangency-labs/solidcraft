@@ -892,10 +892,12 @@ pub fn fillet_g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(
 }
 
 /// [`fillet_g2`] (curvature-continuous sections) whose corners where three or more rounded edges
-/// meet are G2 patches, as [`fillet_g2_corners`] builds them: SMLib's own patch at such a corner
-/// is only tangent to the rounds (its curvature jumps across their seams), which no
-/// curvature-continuous fillet may leave. Without such a corner this is [`fillet_g2`]. Refused
-/// as [`fillet_g2_corners`] is.
+/// meet are G2: each is set back as [`fillet_g2_corners`] sets it back and filled by solidcore's
+/// setback corner, whose fill for these sections meets the rounds, the faces and its own parts to
+/// the second order, its conditions met exactly ([`crate::blend_smlib::fillet_g2_setback`]).
+/// Where solidcore builds no such fill, the hole is filled with the patch [`fillet_g2_corners`]
+/// fits. [`fillet_g2`] alone chooses its own corners, G2 only where it sets one back. Without
+/// such a corner this is [`fillet_g2`]. Refused as [`fillet_g2_corners`] is.
 pub fn fillet_g2_with_g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]) -> Result<Body> {
     g2_corners(body, edges, radius, setbacks, true)
 }
@@ -960,6 +962,14 @@ fn g2_corners(body: &Body, edges: &[Vec3], radius: f64, setbacks: &[(Vec3, f64)]
         }
     }
     let set_back: Vec<(Vec3, f64)> = corners.iter().copied().zip(distance).collect();
+    // Curvature-continuous sections: solidcore's own setback corner fills each hole G2 to the
+    // rounds, the faces and its own parts, its conditions met exactly (the setback split,
+    // solidcore#2310, tangency-labs/smlib#104), where the patch fitted below meets curvature
+    // only as closely as a least-squares fit comes. Where solidcore builds no such fill, the
+    // fitted patch is tried as before.
+    if curvature && let Ok(made) = crate::blend_smlib::fillet_g2_setback(body, edges, radius, &set_back).and_then(|b| closed(body, b)) {
+        return Ok(made);
+    }
     let open = crate::blend_smlib::fillet_setback_open(body, edges, radius, &set_back, curvature)?;
     let mut patches = Vec::with_capacity(open.holes.len());
     for hole in &open.holes {
