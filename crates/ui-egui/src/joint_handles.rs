@@ -964,6 +964,30 @@ mod tests {
     }
 
     #[test]
+    fn hinge_offset_grip_over_empty_space_keeps_the_press_from_orbit() {
+        for mods in [egui::Modifiers::CTRL, egui::Modifiers::NONE] {
+            let (mut h, id) = assembly("revolute", Vec3::Z, false);
+            if mods.is_none() {
+                h.app.preferences.nav = crate::prefs::OPENSCAD_NAV.into();
+            }
+            h.app.dialog = crate::dialogs_assembly::edit_joint(&h.app, id);
+            let crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(form)) = &mut h.app.dialog.as_mut().unwrap().kind else {
+                panic!("joint dialog")
+            };
+            // Move the draft endpoint clear of both bodies in the unchanged design.
+            form.offset[1] = "25 mm".into();
+            h.frames(5);
+            let grip = crate::scenario::handle_at("tool/rest_y").unwrap();
+            assert!(crate::viewport::pick(&h.app, &projection(&h), grip).is_empty());
+            h.frame_with(vec![egui::Event::PointerMoved(grip)]);
+            let down = egui::Event::PointerButton { pos: grip, button: egui::PointerButton::Primary, pressed: true, modifiers: mods };
+            h.frame_with_modifiers(vec![down], mods);
+            assert!(h.app.viewport.primary_nav.is_none());
+            assert!(offsets::cancel(&mut h.app), "the grip owns this press with {mods:?}");
+        }
+    }
+
+    #[test]
     fn hinge_offsets_drag_cancels_the_draft_without_driving_the_joint() {
         let (mut h, id) = assembly("revolute", Vec3::Z, false);
         h.app.run("joint.edit", json!({"joint":id,"offset_x":"5 mm","angle":"35 deg"})).unwrap();

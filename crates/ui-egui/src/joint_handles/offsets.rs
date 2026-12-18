@@ -121,19 +121,30 @@ impl State {
     }
 }
 
-fn available(app: &SolveApp, press: Press, revision: u64, key: &Key) -> bool {
-    let Some(state) = app.viewport.joint_offsets.as_ref() else { return false };
-    let Some(rect) = app.viewport.rect else { return false };
-    state.view == press.view
+fn current_view(app: &SolveApp, state: &State, view: Id) -> bool {
+    state.view == view
         && state.design == crate::view_windows::focused_view(app)
         && state.design == app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id)
-        && state.instance == key.instance
-        && session::instance(app).as_ref() == Some(&key.instance)
-        && state.revision(key) == Some(revision)
-        && state.key().is_none()
+        && session::instance(app).as_ref() == Some(&state.instance)
         && !app.viewport.card
         && crate::view_windows::shows_tool(app)
         && app.applying.is_none()
+}
+
+/// Navigation checks the last painted grips before assigning an empty-space orbit.
+pub(crate) fn hit(app: &SolveApp, view: Id, point: egui::Pos2) -> bool {
+    let Some(state) = app.viewport.joint_offsets.as_ref() else { return false };
+    let press = Press { view, point, owner: Owner::Primary, precision: PointerPrecision::Fine };
+    current_view(app, state, view) && !state.index.hits(press, |_| true).is_empty()
+}
+
+fn available(app: &SolveApp, press: Press, revision: u64, key: &Key) -> bool {
+    let Some(state) = app.viewport.joint_offsets.as_ref() else { return false };
+    let Some(rect) = app.viewport.rect else { return false };
+    current_view(app, state, press.view)
+        && state.instance == key.instance
+        && state.revision(key) == Some(revision)
+        && state.key().is_none()
         && !crate::shell::covered(app, press.point)
         && !crate::canvas::owns_pointer(app, &crate::viewport::projection(app, rect), press.point)
         && state.index.hits(press, |_| true).contains(&key)
