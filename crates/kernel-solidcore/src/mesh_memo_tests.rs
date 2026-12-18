@@ -256,47 +256,46 @@ fn a_mesh_kept_by_record_is_the_mesh_made_afresh() {
     assert!(same_mesh(&other.mesh(&ot).unwrap(), &other.mesh_of(&other.mesh_plan(&ot).unwrap()).unwrap()));
 }
 
-/// `Body::faces` reads the triangles of `Body::mesh` at its tolerance, to the bit, without the
-/// display edges' flags: its areas and centroids are those of the flagged mesh, the unflagged
-/// triangles kept by record never stand in for a mesh (the next `mesh` is the flagged one made
-/// afresh), and a flagged mesh kept first is read as it is.
 #[test]
-fn face_centres_read_the_meshes_triangles_without_its_edge_flags() {
-    let faces_of = |m: &Mesh, n: usize| -> Vec<(u64, [u64; 3])> {
-        let mut acc = vec![(0.0_f64, Vec3::ZERO); n];
-        for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-            let [a, b, c] = m.tri(t).unwrap();
-            let ar = (b - a).cross(c - a).len() * 0.5;
-            let slot = &mut acc[*f as usize];
-            slot.0 += ar;
-            slot.1 += (a + b + c) * (ar / 3.0);
+fn face_list_measures_an_eccentric_bore_without_tessellating() {
+    let stock = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 5.0).unwrap();
+    let tool = cylinder(Vec3::new(3.0, 0.0, -1.0), Vec3::Z, 2.0, 7.0).unwrap();
+    let body = boolean(&stock, &tool, BoolOp::Cut).unwrap().unwrap().keeping_meshes();
+    let topo = crate::topo::merged_topology(&body).unwrap();
+    assert_eq!((topo.faces, topo.edges, topo.vertices, body.record().shells.len()), (4, 6, 4, 1));
+
+    for tol in [0.2, 0.001] {
+        let faces = body.faces(tol).unwrap();
+        assert_eq!(faces.len(), topo.faces);
+        assert!(faces.iter().enumerate().all(|(index, f)| f.index == index));
+        for (z, normal) in [(0.0, -Vec3::Z), (5.0, Vec3::Z)] {
+            let cap = faces.iter().find(|f| f.plane_normal.is_some_and(|n| n.dist(normal) < 1e-9)).unwrap();
+            // Subtract a disk of area 4π at x = 3 from one of area 100π at x = 0.
+            let area = 96.0 * std::f64::consts::PI;
+            let centre = Vec3::new(-0.125, 0.0, z);
+            assert!((cap.area - area).abs() < area * 1e-8, "area at chord {tol}: {} vs {area}", cap.area);
+            assert!(cap.centroid.dist(centre) < 1e-8, "centroid at chord {tol}: {:?} vs {centre:?}", cap.centroid);
         }
-        acc.into_iter()
-            .map(|(ar, c)| {
-                let c = if ar > 0.0 { c / ar } else { Vec3::ZERO };
-                (ar.to_bits(), [c.x.to_bits(), c.y.to_bits(), c.z.to_bits()])
-            })
-            .collect()
-    };
-    let bits = |fs: &[FaceInfo]| -> Vec<(u64, [u64; 3])> {
-        fs.iter().map(|f| (f.area.to_bits(), [f.centroid.x.to_bits(), f.centroid.y.to_bits(), f.centroid.z.to_bits()])).collect()
-    };
-    let tol = 0.01;
-    let t = crate::MeshTolerance::chord(tol);
-    // Unflagged first: the faces of the flagged mesh made afresh.
-    let body = plate();
-    let fresh = body.mesh_of(&body.mesh_plan(&t).unwrap()).unwrap();
-    let faces = body.faces(tol).unwrap();
-    assert_eq!(bits(&faces), faces_of(&fresh, body.face_count()));
-    // The triangles kept for the record are not given for a mesh: that is flagged, as made afresh.
-    assert!(same_mesh(&body.mesh(&t).unwrap(), &fresh));
-    // Flagged first (now kept): the same faces again.
-    assert_eq!(bits(&body.faces(tol).unwrap()), bits(&faces));
-    // A body made anew, meshed before its faces are asked for.
-    let other = plate();
-    let mesh = other.mesh(&t).unwrap();
-    assert_eq!(bits(&other.faces(tol).unwrap()), faces_of(&mesh, other.face_count()));
-    assert!(same_mesh(&other.mesh(&t).unwrap(), &mesh));
+        let walls: Vec<_> = faces.iter().filter(|f| f.plane_normal.is_none()).collect();
+        assert_eq!(walls.len(), 2);
+        for (x, radius) in [(0.0, 10.0), (3.0, 2.0)] {
+            let centre = Vec3::new(x, 0.0, 2.5);
+            let area = std::f64::consts::TAU * radius * 5.0;
+            assert!(walls.iter().any(|f| f.centroid.dist(centre) < 1e-8 && (f.area - area).abs() < area * 1e-8), "{walls:?}");
+        }
+    }
+    assert!(body.meshes.as_ref().unwrap().made.lock().unwrap().is_empty());
+}
+
+#[test]
+fn face_list_keeps_the_facets_of_an_imported_mesh() {
+    let body = crate::mesh_body(&[Vec3::ZERO, Vec3::X * 3.0, Vec3::Y * 6.0], &[[0, 1, 2]]).unwrap();
+    let faces = body.faces(0.01).unwrap();
+    assert_eq!(faces.len(), 1);
+    assert_eq!(faces[0].index, 0);
+    assert_eq!(faces[0].area, 9.0);
+    assert_eq!(faces[0].centroid, Vec3::new(1.0, 2.0, 0.0));
+    assert_eq!(faces[0].plane_normal, Some(Vec3::Z));
 }
 
 /// #24520: the export of the issue's 20 x 10 x 5 box with its flat faces compact is the 12
