@@ -28797,3 +28797,56 @@ fn a_concave_round_ending_on_a_rim_round_that_runs_into_the_end_face_builds_up_t
     let refused = blend(&b, Blend::Round, &edges, &[2.0], &[], Corners::Filled).unwrap_err();
     assert!(matches!(refused, Error::TooLarge { .. }), "{refused:?}");
 }
+
+/// T-7369 (public test case): the body of T-7366 (a cavity's floor at z = 15, a pocket R12.5
+/// cut into it about (48.98, 82.5), its rim touching the foot of the cavity's wall y = 95 at
+/// (48.98, 95, 15)), and the wall's foot rounded: its two edges either side of the touch, a
+/// concave round. The two rounds' Join at the touch was refused (`RingEdgesShareNoFace`): the
+/// pocket's rim meets the chain there, and its floor touches itself.
+///
+/// Built as the part is drawn, the round runs along the wall as on the floor before the pocket
+/// was cut, and the pocket is cut through it: at depth s = 95 - y from the wall the round
+/// adds h(s) = r - sqrt(r^2 - (r - s)^2) of height along the foot's 90, less the pocket's chord
+/// 2 sqrt(R^2 - (y - 82.5)^2) there, integrated with s = r t^2 taking off the root at 0.
+#[test]
+fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pocket() {
+    all_fixes();
+    let text = include_str!("data/t7366_box_pocket_tangent_to_wall.json");
+    let record: Record = serde_json::from_str(text).unwrap();
+    let (rim, centre_y, run) = (12.5_f64, 82.5_f64, 90.0_f64);
+    let added = |r: f64| {
+        let n = 20_000;
+        let dt = 1.0 / f64::from(n);
+        let mut sum = 0.0;
+        for i in 0..=n {
+            let t = f64::from(i) * dt;
+            let s = r * t * t;
+            let weight = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 1 {
+                4.0
+            } else {
+                2.0
+            };
+            let h = r - (r * r - (r - s).powi(2)).max(0.0).sqrt();
+            let y = 95.0 - s;
+            let chord = 2.0 * (rim * rim - (y - centre_y).powi(2)).max(0.0).sqrt();
+            sum += weight * h * (run - chord) * 2.0 * r * t;
+        }
+        sum * dt / 3.0
+    };
+    for r in [0.5, 1.0, 1.5, 2.0] {
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        let before = volume(&b);
+        let edges = [
+            nearest_edge(&b, [26.99221888018235, 95.0, 15.0]),
+            nearest_edge(&b, [71.99221888018235, 95.0, 15.0]),
+        ];
+        let made = blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        assert_eq!(made.dropped, [false, false], "r {r}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
+        let (got, want) = (volume(&b) - before, added(r));
+        assert!(rel(got, want) < 1e-9, "r {r}: {got} vs {want}");
+    }
+}
