@@ -730,8 +730,9 @@ fn point_cloud_points_pick_in_view_pick_viewport_and_construct_tools() {
     let mut h = Harness::new();
     // Three points on the z = 12 plane plus one point (index 0) on a back wall at z = 2 behind index 1.
     // Cloud origin is (10, 0, 0), so local (0, 0, 12) -> world (10, 0, 12).
+    let one = solidcraft_engine::doc::ids::ObjectId::numbered(1);
     let cloud = PointCloud {
-        id: 1,
+        id: one,
         name: "Scan".into(),
         file: "scan.ply".into(),
         origin: Vec3::new(10.0, 0.0, 0.0),
@@ -797,13 +798,13 @@ fn point_cloud_points_pick_in_view_pick_viewport_and_construct_tools() {
     let hits = crate::viewport::pick(&h.app, &proj, sp1);
     assert!(
         hits.iter().any(
-            |x| matches!(x, crate::viewport::Hit::PointCloudPoint { cloud: 1, index: 1, point, .. } if point.dist(Vec3::new(10.0, 0.0, 12.0)) < 1e-9)
+            |x| matches!(x, crate::viewport::Hit::PointCloudPoint { cloud, index: 1, point, .. } if *cloud == one && point.dist(Vec3::new(10.0, 0.0, 12.0)) < 1e-9)
         ),
         "{hits:?}"
     );
     h.app.start("construct.point.vertex");
     let picked = crate::viewport::candidate(&h.app, &hits).expect("construct.point.vertex accepts cloud points");
-    assert!(matches!(picked.1, solidcraft_engine::Sel::PointCloudPoint { cloud: 1, index: 1, .. }), "{picked:?}");
+    assert!(matches!(picked.1, solidcraft_engine::Sel::PointCloudPoint { cloud, index: 1, .. } if cloud == one), "{picked:?}");
     let cref = crate::dialogs::construct_ref(&h.app, &picked.1).expect("construct_ref produces {point}");
     assert_eq!(cref, json!({"point": [10.0, 0.0, 12.0]}));
     h.app.dialog = None;
@@ -815,7 +816,7 @@ fn point_cloud_points_pick_in_view_pick_viewport_and_construct_tools() {
         let phits = crate::viewport::pick(&h.app, &proj, sp);
         h.app.start("construct.plane.three_points");
         let cand = crate::viewport::candidate(&h.app, &phits).expect("construct.plane.three_points accepts cloud points");
-        assert!(matches!(cand.1, solidcraft_engine::Sel::PointCloudPoint { cloud: 1, index, .. } if index == want_idx), "{cand:?}");
+        assert!(matches!(cand.1, solidcraft_engine::Sel::PointCloudPoint { cloud, index, .. } if cloud == one && index == want_idx), "{cand:?}");
         plane_refs.push(crate::dialogs::construct_ref(&h.app, &cand.1).expect("construct_ref"));
         h.app.dialog = None;
     }

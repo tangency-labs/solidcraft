@@ -328,7 +328,7 @@ fn copy_provenance(
                 SheetRole::StepWall { edge, .. } => {
                     step_wall_edge.entry(copy_f).or_insert(edge);
                 }
-                SheetRole::ApexCap { .. } => {}
+                SheetRole::ApexCap { .. } | SheetRole::CornerStep { .. } => {}
             }
         }
         if !role_set && step_wall_edge.contains_key(&copy_f) {
@@ -482,7 +482,9 @@ fn collect_step_wall_faces(
         for &(sid, _) in &piece.sources_sigma {
             if let Some(sheet) = raw.sheets.get(sid.0) {
                 match sheet.role {
-                    SheetRole::StepWall { .. } => has_step_wall = true,
+                    SheetRole::StepWall { .. } | SheetRole::CornerStep { .. } => {
+                        has_step_wall = true;
+                    }
                     SheetRole::OffsetFace { .. } => has_offset_face = true,
                     SheetRole::ApexCap { .. } => {}
                 }

@@ -121,7 +121,7 @@ impl crate::session::Answer for Vec<(usize, FaceProof)> {}
 /// Whether face `f` of `b` is a blend, or an offset sheet, built with "Certify geometry" off;
 /// or a weld bead's face in a shaped end's zone, whose bound is stated, never proved
 /// ([`is_unproved_bead`]).
-fn is_unchecked(b: &Brep, f: solidcore::topology::FaceId) -> solidcore::Result<bool> {
+pub(crate) fn is_unchecked(b: &Brep, f: solidcore::topology::FaceId) -> solidcore::Result<bool> {
     Ok(b.face(f)?.surface.as_ref().is_some_and(|s| {
         matches!(
             s.kind(),

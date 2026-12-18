@@ -812,7 +812,8 @@ fn is_doubly_inverted_swallowtail_cell(
                 }
                 SheetRole::OffsetFace { .. }
                 | SheetRole::StepWall { .. }
-                | SheetRole::ApexCap { .. } => {
+                | SheetRole::ApexCap { .. }
+                | SheetRole::CornerStep { .. } => {
                     has_non_regular = true;
                     break;
                 }

@@ -2409,7 +2409,8 @@ fn maybe_emit_overshoot_extension_prism(
                 &c_top,
                 ivl_top,
                 raw.tolerance,
-            )?;
+            )?
+            .surface;
             let r_dom = ruled.natural_uv_domain_with_nurb(k)?;
             let r_mid = r_dom.mid();
             let pt_mid = ruled.evaluate_point(k, r_mid)?;
