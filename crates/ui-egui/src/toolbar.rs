@@ -3758,6 +3758,11 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
                         app.start(tool);
                     } else if command == Some("drawing.print") && !repeat {
                         crate::keymap::press(app, &key, repeat);
+                    } else if command.is_some_and(crate::drawing_workspace::runs_on_sheet) && command != Some("drawing.print") {
+                        // A chord bound to a command the sheet has (Design Properties, Bill of
+                        // Materials) runs it, as its button and the command search do there.
+                        ran.push(index);
+                        crate::keymap::press(app, &key, repeat);
                     }
                 }
                 // Ctrl+W closes the view shown, and the design with it when that is its only view;
@@ -3815,6 +3820,17 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
             app.start(tool);
             ran.push(index);
             continue;
+        }
+        // Any other key bound to a command the sheet has (Design Properties, Bill of Materials, a
+        // drawing command) runs it there, as its button and the command search do. Model
+        // commands stay off the sheet, so they never change the design behind it.
+        if drawing_history {
+            let key = crate::keymap::key_name(k, mods);
+            if crate::keymap::command_for(app, &key).is_some_and(crate::drawing_workspace::runs_on_sheet) {
+                ran.push(index);
+                crate::keymap::press(app, &key, repeat);
+                continue;
+            }
         }
         if !shown {
             continue;
