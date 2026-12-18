@@ -9759,7 +9759,7 @@ impl SessionObjects<'_> {
         );
         // As for the constant-radius solver: reserve the identity first.
         self.solvers.push(None);
-        let solver = VariableRadiusFs::from_edgeuse(
+        let mut solver = VariableRadiusFs::from_edgeuse(
             k,
             self.target,
             &mut self.pseudo,
@@ -9772,6 +9772,8 @@ impl SessionObjects<'_> {
             law,
             reverse,
         )?;
+        // not upstream: the trace runs on past the edge no further than the round can use
+        solver.cap_run_on(k)?;
         *self
             .solvers
             .get_mut(id.0 as usize)
