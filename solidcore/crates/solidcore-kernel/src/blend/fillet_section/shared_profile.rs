@@ -117,7 +117,7 @@ impl SharedProfile {
         [a, b, p]
     }
 
-    /// [`Self::close`] for series: every coefficient `tr` keeps.
+    /// [`Self::close`] for series: every coefficient `tr` computes, the rest 0.
     pub(crate) fn close_series<T: GnScalar>(
         &self,
         d: &[Ser<T>; 3],
@@ -127,6 +127,9 @@ impl SharedProfile {
         let mut out = [(); 3].map(|()| Ser::constant(T::of(0.0)));
         for i in 0..=tr.s() {
             for k in 0..=tr.e() {
+                if !tr.computes(i, k) {
+                    continue;
+                }
                 let at = d.each_ref().map(|c| c.at(i, k));
                 let xs = x.each_ref().map(|c| c.at(i, k));
                 let [a, b, mut p] = self.close(at, &xs);
