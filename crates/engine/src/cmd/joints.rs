@@ -191,7 +191,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<EditJointResult>)
         .params(
             "joint; a?, b?: joint origins as joint.create takes them (a side left out keeps its place; the two must stay on different occurrences); \
-             translate_world?: [dx,dy,dz] mm in world coordinates, shifting b relative to a (plain rigid joint only; not with a, b, type or offsets), \
+             translate_world?: [dx,dy,dz] mm in world coordinates, shifting b relative to a (plain rigid joint only; not with a, b, type or offsets; an offset that follows an expression keeps it, with the shift added), \
              keep_in_place?: bool (default false; true derives flip, offset, offset_x/offset_y, angle and relation values from the current world poses so moving a/b or changing alignment/type keeps the parts in place; refuses if combined with offset/offset_x/offset_y/angle/flip/translate_world, expression-driven offsets/angle, or incompatible origins), \
              type?, flip?, offset_x?, offset_y? (plain joints only; a number, or an expression the joint then follows), offset?, angle? (a number, or an expression the joint then follows), suppressed?, name?; the joint re-solves, keeping \
              its limits and expressions (a relation's values start again where its parts are); an edit that places it again (not a rename alone) \
@@ -4021,23 +4021,69 @@ fn local_shift(s: &Session, j: &Joint, world: Vec3, cmd: &str) -> Result<Vec3> {
     Ok(local)
 }
 
-/// Adds `local` (from [`local_shift`]) to the joint's relative pose. A number that followed an
-/// expression becomes the number, or the expression would put the joint back; a part of the shift
-/// below 1e-9 mm is the rounding of the frame, and changes nothing.
+/// The expression and the shift in `(expression) + 5 mm` (or `- 5 mm`), the form [`shifted_expression`]
+/// writes: `None` for an expression written any other way, which is never read as one.
+fn split_shift(expr: &str) -> Option<(&str, f64)> {
+    let rest = expr.strip_suffix(" mm")?;
+    let (head, number) = rest.rsplit_once(' ')?;
+    let (inner, sign) = head.rsplit_once(' ')?;
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let magnitude: f64 = number.parse().ok().filter(|m: &f64| m.is_finite())?;
+    let inner = inner.strip_prefix('(')?.strip_suffix(')')?;
+    // The first bracket closes at the last one: `(a) + (b)` is not `(…)` around one expression.
+    let mut depth = 0_i64;
+    for c in inner.chars() {
+        depth += i64::from(c == '(') - i64::from(c == ')');
+        if depth < 0 {
+            return None;
+        }
+    }
+    (depth == 0).then_some(())?;
+    match sign {
+        "+" => Some((inner, magnitude)),
+        "-" => Some((inner, -magnitude)),
+        _ => None,
+    }
+}
+
+/// `expr` with `shift` mm added: the expression a number follows keeps its parameters and gains
+/// the shift, so the joint holds the part where it went and still follows them when they change.
+/// A shift this function wrote before is added to, not wrapped again (the parser stops at 64
+/// brackets deep), and a total of nothing gives the expression back as it was.
+fn shifted_expression(expr: &str, shift: f64) -> String {
+    let expr = solidcraft_doc::expr::without_formula_marker(expr).trim();
+    let (base, total) = match split_shift(expr) {
+        Some((base, before)) => (base.trim(), before + shift),
+        None => (expr, shift),
+    };
+    if total.abs() < 1e-9 && base != expr {
+        return base.to_string();
+    }
+    let sign = if total < 0.0 { '-' } else { '+' };
+    format!("({base}) {sign} {} mm", total.abs())
+}
+
+/// Adds `by` mm to one number of a joint's pose and to the expression it follows, if any. A part
+/// of the shift below 1e-9 mm is the rounding of the frame, and changes nothing.
+fn add_to(number: &mut f64, expr: &mut Option<String>, by: f64) {
+    if by.abs() < 1e-9 {
+        return;
+    }
+    *number += by;
+    if let Some(e) = expr {
+        *e = shifted_expression(e, by);
+    }
+}
+
+/// Adds `local` (from [`local_shift`]) to the joint's relative pose. A number that follows an
+/// expression keeps it, with the shift added to it.
 fn add_shift(j: &mut Joint, local: Vec3) {
-    let real = |x: f64| x.abs() >= 1e-9;
-    if real(local.x) {
-        j.offset_xy[0] += local.x;
-        j.exprs.offset_x = None;
-    }
-    if real(local.y) {
-        j.offset_xy[1] += local.y;
-        j.exprs.offset_y = None;
-    }
-    if real(local.z) {
-        j.offset += local.z;
-        j.exprs.offset = None;
-    }
+    let [x, y] = &mut j.offset_xy;
+    add_to(x, &mut j.exprs.offset_x, local.x);
+    add_to(y, &mut j.exprs.offset_y, local.y);
+    add_to(&mut j.offset, &mut j.exprs.offset, local.z);
 }
 
 /// `occurrence.move`'s `keep_joints` (#24112): the joints that hold `occurrence` to the fixed

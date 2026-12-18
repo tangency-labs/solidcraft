@@ -3123,7 +3123,7 @@ fn weld_runs_follow_their_plates_body() {
     assert!(!welds.is_empty() && welds.iter().all(|w| w.plate == "Gusset A"), "{welds:?}");
     // Removed by a later step.
     let mut removed = doc.clone();
-    removed.add_feature(crate::FeatureKind::Remove { bodies: vec!["Joint plate".into()] }, None).unwrap();
+    removed.add_feature(crate::FeatureKind::Remove { bodies: vec!["Joint plate".into()], body_features: Vec::new() }, None).unwrap();
     let mut m = model.clone();
     m.evaluate(&removed);
     assert!(model_ok(&m) && joint_welds(&m, id).is_empty(), "{:?}", m.state().joint_welds);
