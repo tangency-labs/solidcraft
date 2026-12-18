@@ -105,6 +105,7 @@ use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
 mod attempt_features;
 mod carry_on;
+mod consume;
 mod exact_round;
 mod past_opening;
 mod resize;
@@ -3784,6 +3785,32 @@ fn blend_impl_in(
                     return Err(e);
                 }
                 Ok(None) | Err(_) => {}
+            }
+            // (not upstream) a convex blend whose bands swallow a face with two or more of its
+            // edges: the blend of the part with that face taken out and its neighbours extended
+            // to meet, where that lies within the part ([`consume::blend_consuming_faces`])
+            if in_turn == InTurn::No
+                && corners == Corners::Filled
+                && edge_turns.is_empty()
+                && !sizes_fitted()
+            {
+                match crate::attempts::run_opt("ops.blend.consuming_faces", || {
+                    consume::blend_consuming_faces(body, order, kind, edges, &each, options)
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => {
+                        return Err(e);
+                    }
+                    Ok(None) | Err(_) => {}
+                }
             }
             // (not upstream) a convex round wider than a face beside its edge whose far edge is
             // concave (a low step's top edge): the round keeps that edge, or rolled past it is

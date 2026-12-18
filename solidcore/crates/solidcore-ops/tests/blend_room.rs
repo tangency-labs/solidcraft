@@ -1963,3 +1963,51 @@ fn a_round_of_a_tiny_flat_s_edges_swallows_it() {
     let got = b.volume(1e-12).unwrap();
     assert!((got - want).abs() < 1e-9 * want, "volume {got} vs {want}");
 }
+
+/// A 20 cube's top front and right edges and its front-right upright edge, that upright edge cut
+/// `c` back along both sides by a vertical face, rounded `r` all five (the top's three, the cut's
+/// two uprights): the corner of three rounds the executives refused (the corner not built, or
+/// the bands overlapping). The ball rolls off the cut face onto the front and the right: the cut
+/// is swallowed, and the part is the cube's corner rounded as if it were not there, the rounds
+/// of the three edges meeting in a ball. Each round takes `(1 - pi/4) r^2` per length over the
+/// `l - r` outside the corner's cube, the corner's cube `r^3` less its ball's eighth
+/// `(pi/6) r^3`, and the cut's prism `c^2 l / 2` was gone already; its ball, `r` in from both
+/// faces, is clear of the cut for `r >= c / (2 - sqrt 2)`. The cube's 6 faces, the three rounds
+/// and the ball (10); its 12 edges less the three rounded, each round's two rails and its arc on
+/// the face it ends on, and the ball's three edges with the rounds (21); its 8 vertices less the
+/// corner and the rounded edges' far ends, the rails' ends (13).
+#[test]
+fn a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge() {
+    all_fixes();
+    let l = 20.0;
+    for (c, r) in [(0.2, 1.0), (0.5, 2.0)] {
+        let b = prism(&[(0.0, 0.0), (l - c, 0.0), (l, c), (l, l), (0.0, l)], l);
+        let before = b.volume(1e-12).unwrap();
+        let edges = [
+            edge_at(&b, [0.5 * l, 0.0, l]),
+            edge_at(&b, [l - 0.5 * c, 0.5 * c, l]),
+            edge_at(&b, [l, 0.5 * l, l]),
+            edge_at(&b, [l - c, 0.0, 0.5 * l]),
+            edge_at(&b, [l, c, 0.5 * l]),
+        ];
+        let label = format!("r {r} on a cut of {c}");
+        blend(&b, Blend::Round, &edges, &[r; 5], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        let got = b.volume(1e-12).unwrap();
+        let pi = std::f64::consts::PI;
+        let taken = 3.0 * (1.0 - pi / 4.0) * r * r * (l - r) + r * r * r * (1.0 - pi / 6.0)
+            - 0.5 * c * c * l;
+        let want = before - taken;
+        println!(
+            "{label}: counts {:?} volume {got} vs {want}",
+            b.counts().unwrap()
+        );
+        assert_eq!(b.counts().unwrap(), [10, 21, 13], "{label}");
+        assert!(
+            (got - want).abs() < 1e-9 * want,
+            "{label}: volume {got} vs {want}"
+        );
+    }
+}
