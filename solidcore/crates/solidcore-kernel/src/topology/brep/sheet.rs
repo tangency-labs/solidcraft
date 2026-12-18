@@ -490,6 +490,10 @@ pub fn coons_patch_of_loop(sides: Vec<BSplineCurve>, tol: f64) -> Result<BSpline
     BSplineSurface::create_coons_patch(tol, true, &mut quad, &mut [])
 }
 
+/// How far in from each corner of a Coons patch's box (a fraction of each side) its normal is
+/// read for a fold ([`face_spline_sheet`]).
+const CORNER_IN: f64 = 1e-4;
+
 /// Face `f` of `b`, when its surface is a plane, rebuilt as a one-face sheet on the bilinear
 /// Coons patch of its edges: a spline surface whose whole box is the face. The edges are taken
 /// round the face's one loop as its upward use runs it, each as a B-spline copy of its curve
@@ -504,8 +508,8 @@ pub fn coons_patch_of_loop(sides: Vec<BSplineCurve>, tol: f64) -> Result<BSpline
 ///
 /// `Unsupported` for a planar face with holes or with fewer than three or more than four edges,
 /// an edge with no B-spline form, or a patch that folds (its normal not the face's at every
-/// point of a 5 by 5 grid inside its box: a dart-shaped outline); those of the curves, the
-/// compatibility, the patch and the sheet.
+/// point of a 5 by 5 grid inside its box and next to each of its corners: a dart-shaped
+/// outline); those of the curves, the compatibility, the patch and the sheet.
 pub fn face_spline_sheet(k: &mut Kernel, b: &Brep, f: FaceId) -> Result<Option<Brep>> {
     let face = b.face(f)?;
     let surface = face
@@ -549,18 +553,30 @@ pub fn face_spline_sheet(k: &mut Kernel, b: &Brep, f: FaceId) -> Result<Option<B
     let tol = context_zone_tol_3d(k, None, SmallTopoType::NormalSize);
     let patch = coons_patch_of_loop(sides, tol)?;
     let patch = Surface::from(patch);
-    // no fold: the patch faces the face's way inside its box
+    // no fold: the patch faces the face's way inside its box, on a 5 by 5 grid and next to
+    // each corner (not upstream: a dart's Coons patch folds only near its reflex corner, where
+    // the bilinear Jacobian of the outline (0, 0), (4, 0), (t, t), (0, 4) is 8t - 16, and the
+    // grid missed it at t = 1.95, found by SCX's truth catalogue; a corner itself, where a
+    // three-sided patch collapses, has no normal to read)
     let bx = patch.natural_uv_domain_with_nurb(k)?;
-    for i in 1..=5 {
-        for j in 1..=5 {
-            let uv = bx.evaluate(f64::from(i) / 6.0, f64::from(j) / 6.0);
-            let n = patch.evaluate_normal(k, uv, Side::Left, Side::Left)?;
-            #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
-            if !(n.dot(normal) > 0.0) {
-                return Err(not_rebuilt(
-                    "a planar face whose Coons patch folds (its outline is not convex enough)",
-                ));
-            }
+    let steps = (1..=5).map(|i| f64::from(i) / 6.0);
+    let grid = steps
+        .clone()
+        .flat_map(|fu| steps.clone().map(move |fv| (fu, fv)));
+    let corners = [
+        (CORNER_IN, CORNER_IN),
+        (1.0 - CORNER_IN, CORNER_IN),
+        (CORNER_IN, 1.0 - CORNER_IN),
+        (1.0 - CORNER_IN, 1.0 - CORNER_IN),
+    ];
+    for (fu, fv) in grid.chain(corners) {
+        let uv = bx.evaluate(fu, fv);
+        let n = patch.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+        #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+        if !(n.dot(normal) > 0.0) {
+            return Err(not_rebuilt(
+                "a planar face whose Coons patch folds (its outline is not convex enough)",
+            ));
         }
     }
     // the patch's v min side is the loop's first edge (`coons_patch_of_loop`): the sheet lists
