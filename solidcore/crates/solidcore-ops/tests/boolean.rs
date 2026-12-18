@@ -15295,3 +15295,87 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
         }
     }
 }
+
+/// #32208: a cone (base radius 15, height 20, apex up) whose apex sits 0.00002 or 0.00005 inside
+/// a block's underside, joined to or intersected with the block, at sizes 1 and 1000. The
+/// underside cuts the cone in a circle of radius 15/20 times the depth (1.5e-5 at 0.00002),
+/// about 9.4e-5 round, nine body tolerances: a short edge, still longer than its tolerance.
+///
+/// The join keeps the block with the cone below it: the block's six faces, its underside with
+/// the circle as a hole, the cone's side up to the circle and its base. Faces 8; edges 15 (the
+/// block's 12, the circle, the cone's seam, its base circle); vertices 10 (the block's 8, one on
+/// each circle). Volume: the block's plus the cone's, π/3·15²·20 = 1500π scaled, less the
+/// tip π/3·r²·d above the underside. The intersect keeps the tip: the cone's side from the circle
+/// to the apex and the disc of the underside inside the circle. Faces 2, edges 2 (the circle,
+/// the seam), vertices 2 (the circle's, the apex); volume π/3·r²·d.
+#[test]
+fn issue_32208_cone_apex_a_hair_inside_a_block_face_joins_and_intersects() {
+    let mut failures = Vec::new();
+    for all_on in [true, false] {
+        if all_on {
+            all_fixes();
+        } else {
+            session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names().iter().copied())
+                .unwrap();
+        }
+        for scale in [1.0_f64, 1000.0] {
+            for depth in [0.00002_f64, 0.00005] {
+                for (op, name) in [
+                    (BooleanOp::Union, "join"),
+                    (BooleanOp::Intersect, "intersect"),
+                ] {
+                    let label = format!("{name} scale {scale} depth {depth} all_on={all_on}");
+                    let (r0, h) = (15.0 * scale, 20.0 * scale);
+                    let cone = make_cone([30.0 * scale, 20.0 * scale, 0.0], r0, 0.0, h).unwrap();
+                    let block = make_box(
+                        [0.0, 0.0, h - depth],
+                        [60.0 * scale, 40.0 * scale, 25.0 * scale],
+                    )
+                    .unwrap();
+                    let r = r0 / h * depth;
+                    let tip = PI / 3.0 * r * r * depth;
+                    let block_volume = 60.0 * scale * 40.0 * scale * 25.0 * scale;
+                    let (want_counts, want_volume) = match op {
+                        BooleanOp::Union => {
+                            ([8, 15, 10], block_volume + PI / 3.0 * r0 * r0 * h - tip)
+                        }
+                        _ => ([2, 2, 2], tip),
+                    };
+                    match boolean(cone, block, op) {
+                        Ok(Some(res)) => {
+                            let chk = res.check(CheckLevel::All).unwrap();
+                            if !chk.is_valid() {
+                                failures.push(format!("{label}: invalid:\n{}", chk.text));
+                                continue;
+                            }
+                            if !res.is_manifold_solid().unwrap() {
+                                failures.push(format!("{label}: not a manifold solid"));
+                                continue;
+                            }
+                            let counts = res.counts().unwrap();
+                            if counts != want_counts {
+                                failures.push(format!(
+                                    "{label}: counts {counts:?}, want {want_counts:?}"
+                                ));
+                            }
+                            let got = res.volume(1e-9).unwrap();
+                            if !got.is_finite() || (got - want_volume).abs() > 1e-6 * want_volume {
+                                failures
+                                    .push(format!("{label}: volume {got:e}, want {want_volume:e}"));
+                            }
+                        }
+                        Ok(None) => failures.push(format!("{label}: empty result")),
+                        Err(e) => failures.push(format!("{label}: err={e:?}")),
+                    }
+                }
+            }
+        }
+    }
+    all_fixes();
+    assert!(
+        failures.is_empty(),
+        "#32208 failures ({}):\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
+}
