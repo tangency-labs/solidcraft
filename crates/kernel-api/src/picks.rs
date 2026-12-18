@@ -32,6 +32,17 @@ impl CylinderFace {
     }
 }
 
+/// Where a thread on a body's cylinder `cyl` ([`FacePicks::cylinder_face_at`]) starts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CylinderStart {
+    /// Round the axis: the y axis of the frame the cylinder was built on, square to the axis.
+    pub across: Vec3,
+    /// Along the axis: the frame's own axis, the way the cylinder was built, points against
+    /// `cyl.axis`. [`FacePicks::cylinder_face_at`] reads every cylinder with its axis pointing one
+    /// way, so a part turned end over end reads its cylinder the other way round.
+    pub reversed: bool,
+}
+
 /// The circle (or arc of one) an edge's curve lies on, from its exact curve.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct EdgeCircle {
