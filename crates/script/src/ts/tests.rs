@@ -1,5 +1,7 @@
 //! The TypeScript runtime's sandbox, limits and errors, including the code-mode evaluation's probes
 //! (runaway loop, deep recursion, one huge allocation) as tests.
+// These run scripts, so only where QuickJS is built (see mod.rs).
+#![cfg(not(any(all(target_os = "windows", target_arch = "x86"), target_os = "freebsd")))]
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -464,4 +466,55 @@ fn no_code_from_strings() {
         ScriptError::Runtime { message, .. } => assert!(message.contains("TypeError"), "{message}"),
         other => panic!("{other:?}"),
     }
+}
+
+#[test]
+fn imports_are_refused_at_their_line() {
+    let r = plain();
+    for (src, line) in [
+        ("import * as fs from 'fs';\n1", 1),
+        ("import { readFileSync } from 'fs';\n1", 1),
+        ("import fs from 'fs';\n1", 1),
+        ("import 'side-effect';\n1", 1),
+        ("const a = 1;\nimport('x')", 2),
+        ("const a = 1;\nconst p = (globalThis as any).f ?? import('fs');", 2),
+        ("async function f() { return await import('fs') }\nf()", 1),
+    ] {
+        match error(&r, src) {
+            ScriptError::Compile { line: Some(l), message, .. } => {
+                assert_eq!(l, line, "{src}");
+                assert!(message.contains("can't import modules"), "{src}: {message}");
+            }
+            other => panic!("{src}: {other:?}"),
+        }
+    }
+    // A type-only import names nothing at run time: it is blanked, not refused.
+    assert_eq!(value(&r, "import type { A } from './a';\nimport { type B } from './b';\n1"), json!(1));
+}
+
+#[test]
+fn re_exports_are_refused_at_their_line_like_imports() {
+    let r = plain();
+    for (src, line) in [
+        ("export * from 'fs';\n1", 1),
+        ("const a = 1;\nexport * as fs from 'fs';", 2),
+        ("export { readFileSync } from 'fs';\n1", 1),
+        ("export { default } from 'x';\n1", 1),
+        ("export { type A, b } from './m';\n1", 1),
+        ("export {} from 'side-effect';\n1", 1),
+        ("const a = 1;\nconst u = import.meta.url;", 2),
+        ("function f() { return import.meta }\nf()", 1),
+    ] {
+        match error(&r, src) {
+            ScriptError::Compile { line: Some(l), message, .. } => {
+                assert_eq!(l, line, "{src}");
+                assert!(message.contains("can't import modules"), "{src}: {message}");
+            }
+            other => panic!("{src}: {other:?}"),
+        }
+    }
+    // `new.target` is not `import.meta`.
+    assert_eq!(value(&r, "function F(this: any) { return new.target === undefined }\nF()"), json!(true));
+    // Type-only re-exports name nothing at run time: removed whole, not refused.
+    assert_eq!(value(&r, "export type { A } from './a';\nexport type * from './b';\nexport { type C } from './c';\n1"), json!(1));
 }

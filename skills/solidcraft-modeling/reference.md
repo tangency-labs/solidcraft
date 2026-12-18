@@ -1,5 +1,7 @@
 # SolidCraft command reference for agents
 
+Over MCP, build a part as one `run_script` program (TypeScript; each command below is a function taking the same parameters, `solid.box({...})`): see `code-mode.md` next to this file. The command shapes here are the same in a script, a `batch` and `call_command`.
+
 These are the shapes of the commands a part build needs, so an agent rarely has to call `find_commands`. The worked example at the end runs in CI (`skill_reference_example_builds_as_documented` in `crates/mcp/src/tests.rs`).
 
 - Lengths are in mm.
@@ -17,6 +19,7 @@ These are the shapes of the commands a part build needs, so an agent rarely has 
 | `{origin, x_dir, y_dir}` | x_dir | y_dir | x_dir x y_dir |
 
 - `offset: "expr"` on `sketch.create` moves the plane along its normal and follows parameters.
+- **Revolve direction:** a positive `angle` in `solid.revolve` and `surface.revolve` turns the profile out of the sketch plane towards the normal side, whichever way the axis points. It is not the right-hand rule about the axis. `solid.move` and `occurrence.move` do turn by the right-hand rule about their `axis`, and so does `solid.pattern.circular` by default (`reversed: true` or `alignment: left` places its copies the other way).
 - **Front wall (-Y) of a part centred on the origin:**
   - Sketch on `{"plane":"XZ","offset":"-d/2"}`.
   - Draw a feature at height z at sketch y = **-z**.
