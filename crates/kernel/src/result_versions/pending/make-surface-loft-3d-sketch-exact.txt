@@ -1,1 +1,0 @@
-make: a Surface Loft through sections drawn in a 3D sketch, both ends g0 and no guide rails, runs through the sections' own curves instead of a blend through samples (#32055)

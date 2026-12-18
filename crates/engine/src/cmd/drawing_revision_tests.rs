@@ -430,3 +430,17 @@ fn a_revision_tag_draws_on_its_sheet() {
     run(&mut s, TAG_DELETE, json!({"tag": tag}));
     assert!(drawn(&scene(&mut s, &other)).is_empty());
 }
+
+/// The ribbon's Add Drawing Revision (`drawing.revision`) adds a row as `drawing.revision.add` does:
+/// the next revision, the texts given, one undo step.
+#[test]
+fn the_ribbons_add_drawing_revision_adds_a_row() {
+    let mut s = drawing_session();
+    let steps = s.undo.len();
+    let reply = run(&mut s, "drawing.revision", json!({"set": {"description": "First issue", "designer": "RB", "date": "15/12/2026"}}));
+    assert!(reply["row"].as_str().is_some(), "{reply}");
+    assert_eq!(s.undo.len(), steps + 1);
+    let shown = listed(&mut s);
+    assert_eq!((revisions(&shown), shown["next"].as_str()), (vec!["1"], Some("2")), "{shown}");
+    assert_eq!(shown["rows"][0]["description"], json!("First issue"), "{shown}");
+}
