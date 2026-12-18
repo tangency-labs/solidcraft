@@ -1007,7 +1007,8 @@ fn a_hopper_of_leaning_walls_closes_on_its_halfway_planes_and_its_rim() {
     ]);
     let (tan, cos) = (20.0_f64.to_radians().det_tan(), 20.0_f64.to_radians().det_cos());
     let c = 30.0 - 1.5 / cos;
-    let floor = (2.0 * (c + 1.5 * tan)).powi(2);
+    let side = 2.0 * (c + 1.5 * tan);
+    let floor = side * side;
     let wall = 2.0 / cos * (c * 28.5 + tan * (900.0 - 2.25) / 2.0);
     let want = floor + 4.0 * wall;
     let (area, warning) = midsurface_area(&mut s, "Part", json!({"include_review_pairs": true}));
