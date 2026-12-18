@@ -29090,29 +29090,28 @@ fn fillet_copies_together(
     // When the source blend follows tangent chains, expand each copy's moved seeds on the target
     // body so edges split into tangent pieces on copies are all covered (#34783). Fall back to
     // copy-by-copy if any expansion fails or exceeds `kernel_max_picks()`.
-    let mut copies: Vec<Vec<Vec3>> = Vec::new();
-    let mut copy_radii: Vec<Vec<f64>> = Vec::new();
-    for moved in raw_copies {
-        let (pts, rs) = match (chain, per_seed_radii) {
-            (true, Some((r_list, fallback))) => match expand_copy_chain_radii(&before.body, &moved, r_list, fallback) {
-                Ok(pair) => pair,
-                Err(_) => return Ok(false),
-            },
-            (true, None) => match kernel::tangent_chain(&before.body, &moved) {
-                Ok(pts) => (pts, Vec::new()),
-                Err(_) => return Ok(false),
-            },
-            (false, Some((r_list, fallback))) => {
-                let rs: Vec<f64> = (0..moved.len()).map(|i| r_list.get(i).copied().unwrap_or(fallback)).collect();
-                (moved, rs)
-            }
-            (false, None) => (moved, Vec::new()),
-        };
-        copies.push(pts);
-        copy_radii.push(rs);
-    }
+    let expand_on = |body: &Body, raw: &[Vec<Vec3>]| -> Option<(Vec<Vec<Vec3>>, Vec<Vec<f64>>)> {
+        let mut pts_out = Vec::new();
+        let mut radii_out = Vec::new();
+        for moved in raw {
+            let (pts, rs) = match (chain, per_seed_radii) {
+                (true, Some((r_list, fallback))) => expand_copy_chain_radii(body, moved, r_list, fallback).ok()?,
+                (true, None) => (kernel::tangent_chain(body, moved).ok()?, Vec::new()),
+                (false, Some((r_list, fallback))) => {
+                    let rs: Vec<f64> = (0..moved.len()).map(|i| r_list.get(i).copied().unwrap_or(fallback)).collect();
+                    (moved.clone(), rs)
+                }
+                (false, None) => (moved.clone(), Vec::new()),
+            };
+            pts_out.push(pts);
+            radii_out.push(rs);
+        }
+        Some((pts_out, radii_out))
+    };
+    let Some((copies, copy_radii)) = expand_on(&before.body, &raw_copies) else { return Ok(false) };
     let Some((first, rest)) = copies.split_first() else { return Ok(false) };
     let Some((first_r, rest_r)) = copy_radii.split_first() else { return Ok(false) };
+    let Some((_, raw_rest)) = raw_copies.split_first() else { return Ok(false) };
     let rest_count = rest.iter().try_fold(0usize, |acc, c| acc.checked_add(c.len()));
     if rest_count.is_none_or(|n| n > kernel_max_picks()) {
         return Ok(false);
@@ -29127,12 +29126,23 @@ fn fillet_copies_together(
     // The other copies together, on that result: `None` where a check below does not hold.
     let all = || -> Option<ModelBody> {
         let added = one.body.face_count().checked_sub(before.body.face_count())?;
-        // The other copies' edges, picked on that result.
-        let pts: Vec<Vec3> = rest.iter().flatten().copied().collect();
-        let rs: Vec<f64> = rest_r.iter().flatten().copied().collect();
-        let apart = apart && copies_apart(&one.body, rest);
+        // The other copies' edges, picked on that result: re-expand tangent chains on `one.body`
+        // so batching sees the same edge topology as copy-by-copy replay.
+        let expanded_on_one = if chain { Some(expand_on(&one.body, raw_rest)?) } else { None };
+        let (rest_now, rest_r_now): (&[Vec<Vec3>], &[Vec<f64>]) = match &expanded_on_one {
+            Some((pts, rs)) => {
+                if pts.iter().try_fold(0usize, |acc, c| acc.checked_add(c.len())).is_none_or(|n| n > kernel_max_picks()) {
+                    return None;
+                }
+                (pts.as_slice(), rs.as_slice())
+            }
+            None => (rest, rest_r),
+        };
+        let pts: Vec<Vec3> = rest_now.iter().flatten().copied().collect();
+        let rs: Vec<f64> = rest_r_now.iter().flatten().copied().collect();
+        let apart = apart && copies_apart(&one.body, rest_now);
         let together = blend(&one, &pts, &rs).ok()??;
-        let expected = added.checked_mul(rest.len()).and_then(|n| n.checked_add(one.body.face_count()));
+        let expected = added.checked_mul(rest_now.len()).and_then(|n| n.checked_add(one.body.face_count()));
         (expected == Some(together.body.face_count()) && (apart || blends_kept_apart(&before.body, &together.body, &copies)))
             .then(|| one.remade(together))
     };
