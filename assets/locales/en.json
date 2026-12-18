@@ -2573,6 +2573,7 @@
   "file_menu.design": "Design…",
   "file_menu.design_json": "Design as JSON…",
   "file_menu.export": "Export",
+  "file_menu.export_selected": "Export selected bodies",
   "file_menu.glb": "GLB…",
   "file_menu.insert": "Insert",
   "file_menu.mesh": "Mesh",
