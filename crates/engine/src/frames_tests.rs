@@ -3128,6 +3128,106 @@ fn moving_repeated_placements_held_by_a_rigid_group_in_a_grounded_assembly_works
     assert!(s.doc.occurrences.iter().any(|o| o.name.starts_with("Asm") && o.grounded), "Asm stays grounded");
 }
 
+/// #33161: moving only a subset of repeated-part bodies inside a rigid-group assembly must NOT
+/// silently lift the move to the holding parent assembly and move unselected bodies; it refuses
+/// cleanly, while selecting every body in the assembly still moves it as one (#31152).
+#[test]
+fn moving_a_subset_of_repeated_placements_in_a_rigid_group_refuses_without_moving_the_assembly() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Asm"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Frame"}));
+    run(&mut s, "component.create", json!({"name": "Enclosure", "parent": "Asm"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "BoxBody"}));
+    run(&mut s, "occurrence.copy", json!({"occurrence": "Enclosure:1", "translate": [50, 0, 0]}));
+    run(&mut s, "joint.rigid_group", json!({"occurrences": ["Asm:1", "Enclosure:1", "Enclosure:2"]}));
+
+    let frame_before = world_bbox(&s, "Frame");
+    let box_names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).filter(|n| n.starts_with("BoxBody")).collect();
+    assert_eq!(box_names.len(), 2, "{box_names:?}");
+    let boxes_before: Vec<_> = box_names.iter().map(|n| world_bbox(&s, n)).collect();
+
+    let err = s
+        .execute("solid.move", &json!({"bodies": box_names, "translate": [250, 0, 0], "axis": [0, 1, 0], "angle": "-30 deg"}))
+        .expect_err("subset of rigid-group assembly must refuse instead of rotating the whole assembly");
+    let msg = err.to_string();
+    assert!(msg.contains("rigid group"), "expected rigid group refusal, got: {msg}");
+    assert!(near(world_bbox(&s, "Frame").0, frame_before.0), "unselected Frame must not move");
+    for (n, before) in box_names.iter().zip(boxes_before) {
+        assert!(near(world_bbox(&s, n).0, before.0), "{n} must not move on refused subset move");
+    }
+
+    // Selecting all bodies under Asm (Frame + both repeated boxes) still moves Asm as one (#31152).
+    let mut all = vec!["Frame".to_string()];
+    all.extend(box_names);
+    run(&mut s, "solid.move", json!({"bodies": all, "translate": [0, 0, 80]}));
+    assert!(near(world_bbox(&s, "Frame").0, frame_before.0 + Vec3::new(0.0, 0.0, 80.0)), "whole assembly moves when all its bodies are listed");
+    assert!(s.doc.occurrences.iter().any(|o| o.name.starts_with("Asm") && o.grounded), "Asm stays grounded");
+}
+
+/// #33161: moving only a subset of repeated-part bodies inside a linked subassembly must NOT
+/// silently lift the move to the linked subassembly; it refuses cleanly and leaves the subassembly
+/// untouched.
+#[test]
+fn moving_a_subset_of_repeated_placements_in_a_linked_subassembly_refuses_without_moving_the_subassembly() {
+    let mut sub = Session::default();
+    run(&mut sub, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Frame"}));
+    run(&mut sub, "component.create", json!({"name": "Enclosure"}));
+    run(&mut sub, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "BoxBody"}));
+    run(&mut sub, "component.activate", json!({"component": 0}));
+    run(&mut sub, "occurrence.copy", json!({"occurrence": "Enclosure:1", "translate": [50, 0, 0]}));
+    let sub_json = serde_json::to_string(&*sub.doc).unwrap();
+
+    let mut parent = Session::default();
+    run(&mut parent, "component.insert_design", json!({"document": sub_json, "name": "Sub", "structure": true}));
+    let all_names: Vec<String> = parent.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let frame_name = all_names.iter().find(|n| n.starts_with("Frame")).expect("Frame in linked subassembly").clone();
+    let box_names: Vec<String> = all_names.iter().filter(|n| n.starts_with("BoxBody")).cloned().collect();
+    assert_eq!(box_names.len(), 2, "{all_names:?}");
+
+    let frame_before = world_bbox(&parent, &frame_name);
+    let err = parent
+        .execute("solid.move", &json!({"bodies": box_names, "translate": [250, 0, 0], "axis": [0, 1, 0], "angle": "-30 deg"}))
+        .expect_err("subset of linked subassembly must refuse instead of moving the subassembly");
+    let msg = err.to_string();
+    assert!(msg.contains("linked subassembly"), "expected linked subassembly refusal, got: {msg}");
+    assert!(near(world_bbox(&parent, &frame_name).0, frame_before.0), "linked subassembly must not move");
+}
+
+/// #33161: selecting the holding assembly's own body (`Frame`) together with only two of three
+/// repeated children must NOT route `Frame` as `[Asm:1]` and prune/move the unselected third child.
+#[test]
+fn moving_parent_body_and_subset_of_repeated_children_does_not_move_unselected_child() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Asm"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Frame"}));
+    run(&mut s, "component.create", json!({"name": "Enclosure", "parent": "Asm"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "BoxBody"}));
+    run(&mut s, "occurrence.copy", json!({"occurrence": "Enclosure:1", "translate": [50, 0, 0]}));
+    run(&mut s, "occurrence.copy", json!({"occurrence": "Enclosure:1", "translate": [100, 0, 0]}));
+    run(&mut s, "joint.rigid_group", json!({"occurrences": ["Asm:1", "Enclosure:1", "Enclosure:2", "Enclosure:3"]}));
+
+    let box_names: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).filter(|n| n.starts_with("BoxBody")).collect();
+    assert_eq!(box_names.len(), 3, "{box_names:?}");
+    let frame_before = world_bbox(&s, "Frame");
+    let unselected = &box_names[2];
+    let unselected_before = world_bbox(&s, unselected);
+
+    // Rigid group holds all three boxes: selecting Frame + 2 boxes refuses without moving box 3.
+    let partial = vec!["Frame".to_string(), box_names[0].clone(), box_names[1].clone()];
+    let err = s
+        .execute("solid.move", &json!({"bodies": partial, "translate": [0, 0, 80]}))
+        .expect_err("Frame + 2 of 3 rigid-group children must refuse instead of moving unselected child");
+    assert!(err.to_string().contains("rigid group"), "expected rigid group refusal, got: {err}");
+    assert!(near(world_bbox(&s, "Frame").0, frame_before.0), "Frame must stay put on refusal");
+    assert!(near(world_bbox(&s, unselected).0, unselected_before.0), "unselected 3rd box must stay put");
+
+    // Unlock the rigid group: now Frame + 2 boxes move while the unselected 3rd box stays put.
+    run(&mut s, "component.unlock", json!({"component": "Asm"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Frame", box_names[0].clone(), box_names[1].clone()], "translate": [0, 0, 80]}));
+    assert!(near(world_bbox(&s, "Frame").0, frame_before.0 + Vec3::new(0.0, 0.0, 80.0)), "Frame moved");
+    assert!(near(world_bbox(&s, unselected).0, unselected_before.0), "unselected 3rd box still untouched");
+}
+
 /// Surface Trim on a part moved and turned, with the part, the root or another component active,
 /// the moves captured or not: the points to keep and a cutting plane are read where the part is
 /// shown. A 20 x 10 floor (XY, x -10…10) and a 10 x 20 wall (YZ, z -10…10) cut by each other keep
@@ -3698,5 +3798,50 @@ fn every_body_key_of_the_frames_table_is_looked_up_without_its_spaces() {
         for (key, kind) in table(spec.id) {
             assert!(!matches!(kind, K::Body) || BODY_NAME_KEYS.contains(key), "{}: `{key}` names bodies", spec.id);
         }
+    }
+}
+
+/// Moving a repeated parent assembly's body (`Frame` across `Asm:1` and `Asm:2`) with only a
+/// subset of nested children must refuse without moving any unselected box, whereas selecting
+/// every body inside both assemblies moves both placements together.
+#[test]
+fn moving_repeated_parent_body_and_subset_of_children_refuses_without_moving_unselected_bodies() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Asm"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 40, "height": 10, "body_name": "Frame"}));
+    run(&mut s, "component.create", json!({"name": "Enclosure", "parent": "Asm"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "body_name": "BoxBody"}));
+    run(&mut s, "occurrence.copy", json!({"occurrence": "Enclosure:1", "translate": [50, 0, 0]}));
+    run(&mut s, "occurrence.copy", json!({"occurrence": "Enclosure:1", "translate": [100, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "occurrence.copy", json!({"occurrence": "Asm:1", "translate": [0, 200, 0]}));
+
+    let all: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+    let frames: Vec<String> = all.iter().filter(|n| n.starts_with("Frame")).cloned().collect();
+    let boxes: Vec<String> = all.iter().filter(|n| n.starts_with("BoxBody")).cloned().collect();
+    assert_eq!(frames.len(), 2, "{frames:?}");
+    assert_eq!(boxes.len(), 6, "{boxes:?}");
+    let asm1_boxes: Vec<String> = boxes.iter().filter(|n| world_bbox(&s, n).0.y < 100.0).cloned().collect();
+    assert_eq!(asm1_boxes.len(), 3, "{asm1_boxes:?}");
+
+    let before_all: Vec<_> = all.iter().map(|n| world_bbox(&s, n)).collect();
+    let mut partial = frames.clone();
+    partial.push(asm1_boxes[0].clone());
+    partial.push(asm1_boxes[1].clone());
+    assert!(s.move_body_placements(&partial).is_err(), "the Move/Copy window is told before OK");
+    let err = s
+        .execute("solid.move", &json!({"bodies": partial, "translate": [0, 0, 80]}))
+        .expect_err("repeated parent body + subset of nested children must refuse");
+    assert!(err.to_string().contains("unselected bodies in nested subassemblies"), "unexpected refusal message: {err}");
+    for (name, before) in all.iter().zip(&before_all) {
+        assert!(near(world_bbox(&s, name).0, before.0), "body {name} moved despite refusal");
+    }
+
+    // Selecting every body under both assemblies moves both placements together.
+    let mut everything = frames;
+    everything.extend(boxes);
+    run(&mut s, "solid.move", json!({"bodies": everything, "translate": [0, 0, 80]}));
+    for (name, before) in all.iter().zip(&before_all) {
+        assert!(near(world_bbox(&s, name).0, before.0 + Vec3::new(0.0, 0.0, 80.0)), "full selection must move {name}");
     }
 }
