@@ -20252,7 +20252,8 @@ mod tests {
                 app.run("timeline.roll_to", json!({"position":position}))?;
                 assert_eq!(visible_sketches(&app), expected.into_iter().collect::<Vec<_>>(), "position {position}, hidden {explicitly_hidden}");
                 let scene = build_sketch_scene(&app, &projection(&app, rect)).merged();
-                assert_eq!(!scene.lines.is_empty(), expected.is_some(), "sketch lines at position {position}");
+                // A shown sketch is drawn on top (x-ray), so its lines are in the overlay.
+                assert_eq!(!scene.overlay.is_empty(), expected.is_some(), "sketch lines at position {position}");
                 assert_eq!(app.session.visibility, stored, "stepping must preserve stored visibility");
             }
         }
