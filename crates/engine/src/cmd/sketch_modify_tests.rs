@@ -4347,6 +4347,13 @@ fn a_circle_given_a_radius_and_a_diameter_that_disagree_is_refused() {
     run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5, "diameter": 10}));
     run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": "5 mm", "diameter": "10 mm"}));
     assert_eq!(profiles(&s).len(), 2);
+    // A diameter rounded to everyday precision agrees: radius 5 with 10.0001 (a number, and an
+    // expression) draws; one 0.1 % off (10.01) is refused.
+    run(&mut s, "sketch.circle.center", json!({"center": [80, 0], "radius": 5, "diameter": 10.0001}));
+    run(&mut s, "sketch.circle.center", json!({"center": [120, 0], "radius": "5 mm", "diameter": "10.0001 mm"}));
+    assert_eq!(profiles(&s).len(), 4);
+    let err = s.execute("sketch.circle.center", &json!({"center": [160, 0], "radius": 5, "diameter": 10.01})).unwrap_err().to_string();
+    assert!(err.contains("`diameter` 10.01"), "{err}");
 }
 
 /// An ellipse comes with its major and minor axes as construction lines through its centre.

@@ -2949,9 +2949,11 @@ fn rect_three_point(s: &mut Session, p: &Value) -> Result<Value> {
     draw_reply(out, info)
 }
 
-/// Whether a radius and a diameter given for one circle name the same size, to a millionth.
+/// Whether a radius and a diameter given for one circle name the same size, to 1e-4 of it (the
+/// sketch's own point tolerance scaled by the size), so a diameter rounded to four or five
+/// figures still agrees.
 fn radius_and_diameter_agree(radius: f64, diameter: f64) -> bool {
-    (2.0 * radius - diameter).abs() <= 1e-6 * diameter.abs().max((2.0 * radius).abs()).max(1e-9)
+    (2.0 * radius - diameter).abs() <= 1e-4 * diameter.abs().max((2.0 * radius).abs()).max(1e-9)
 }
 
 fn radius_and_diameter_differ(cmd: &str, radius: f64, diameter: f64) -> crate::EngineError {
