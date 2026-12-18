@@ -89,6 +89,52 @@ fn default_names_skip_names_in_use() {
     assert_eq!(names(&s), ["Arm:2", "Arm:3", "Arm:1"]);
 }
 
+/// A contact set, a motion study and an exploded view take a name as every other command takes
+/// one: without the spaces round it, numbered when blank, refused over 128 characters. A study
+/// or set renamed with blank text keeps its name.
+#[test]
+fn motion_item_names_are_trimmed_numbered_when_blank_and_limited() {
+    for (create, edit, key, params, prefix) in [
+        ("contact.create", "contact.edit", "set", json!({"occurrences": ["A", "B"]}), "Contact Set"),
+        ("motion.study", "motion.study", "study", json!({"steps": 10}), "Motion Study"),
+        ("explode.create", "", "view", json!({"moves": [{"occurrence": "B", "translate": [20, 0, 0]}]}), "Exploded View"),
+    ] {
+        let mut s = Session::default();
+        for name in ["A", "B"] {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "component.create", json!({"name": name}));
+        }
+        let made = |s: &mut Session, name: Value| {
+            let mut p = params.clone();
+            p["name"] = name;
+            s.execute(create, &p)
+        };
+        let padded = made(&mut s, json!("  Travel  ")).unwrap_or_else(|e| panic!("{create}: {e}"));
+        assert_eq!(padded["name"], "Travel", "{create}: the name without the spaces round it");
+        let blank = made(&mut s, json!("   ")).unwrap_or_else(|e| panic!("{create}: {e}"));
+        assert_eq!(blank["name"], format!("{prefix}1"), "{create}: blank text numbers the name");
+        let long = "x".repeat(129);
+        let error = made(&mut s, json!(long)).unwrap_err().to_string();
+        assert!(error.contains("`name` must be 1…128 characters"), "{create}: {error}");
+        assert_eq!(made(&mut s, json!("y".repeat(128))).unwrap()["name"], "y".repeat(128), "{create}: 128 characters are fine");
+        if edit.is_empty() {
+            continue;
+        }
+        let id = padded[key].as_u64().unwrap();
+        let change = |s: &mut Session, name: Value| s.execute(edit, &json!({key: id, "name": name}));
+        let error = change(&mut s, json!(long)).unwrap_err().to_string();
+        assert!(error.contains("`name` must be 1…128 characters"), "{edit}: {error}");
+        let held = |s: &Session| match key {
+            "set" => s.doc.assembly.contact_sets.iter().find(|c| c.id == id).map(|c| c.name.clone()),
+            _ => s.doc.assembly.studies.iter().find(|m| m.id == id).map(|m| m.name.clone()),
+        };
+        change(&mut s, json!("  Sweep  ")).unwrap();
+        assert_eq!(held(&s).as_deref(), Some("Sweep"), "{edit}: the new name without the spaces round it");
+        change(&mut s, json!("   ")).unwrap();
+        assert_eq!(held(&s).as_deref(), Some("Sweep"), "{edit}: blank text keeps the name");
+    }
+}
+
 #[test]
 fn ambiguous_motion_item_names_are_refused_without_changing_the_session() {
     for (create, delete, key, kind, params) in [

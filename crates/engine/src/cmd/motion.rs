@@ -318,6 +318,16 @@ fn free_name<'a>(prefix: &str, taken: impl Iterator<Item = &'a str>) -> String {
     format!("{prefix}{n}")
 }
 
+/// The name a call gives a contact set, a motion study or an exploded view, as the other names
+/// are taken: without the spaces round it, and at most 128 characters. Blank text gives none, so
+/// a new one is numbered and an old one keeps its name.
+fn given_name(p: &Value, cmd: &str) -> Result<Option<String>> {
+    match str_(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
+        Some(n) if n.chars().count() > 128 => Err(bad(cmd, "`name` must be 1…128 characters")),
+        n => Ok(n.map(str::to_string)),
+    }
+}
+
 fn occurrences(s: &Session, p: &Value, cmd: &str) -> Result<Vec<u64>> {
     occurrences_in(s, p, cmd, false)
 }
@@ -1182,6 +1192,7 @@ fn disable_all(s: &mut Session, _p: &Value) -> Result<Value> {
 
 fn new_set(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "contact.create";
+    let given = given_name(p, cmd)?;
     let occ = occurrences(s, p, cmd)?;
     if occ.len() < 2 {
         return Err(bad(cmd, "a contact set needs two or more occurrences"));
@@ -1190,8 +1201,7 @@ fn new_set(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "too many contact sets"));
     }
     let id = s.doc_mut().allocate_id()?;
-    let name =
-        str_(p, "name").map(str::to_string).unwrap_or_else(|| free_name("Contact Set", s.doc.assembly.contact_sets.iter().map(|c| c.name.as_str())));
+    let name = given.unwrap_or_else(|| free_name("Contact Set", s.doc.assembly.contact_sets.iter().map(|c| c.name.as_str())));
     let a = &mut s.doc_mut().assembly;
     a.contact_sets.push(ContactSet { id, name: name.clone(), occurrences: occ, suppressed: false });
     a.contact_enabled = true;
@@ -1227,6 +1237,7 @@ fn edit_set(s: &mut Session, p: &Value) -> Result<Value> {
         s.doc_mut().assembly.contact_sets.remove(i);
         return typed_reply(cmd, ContactSetEdited { change: ContactSetChange::Deleted { deleted: true }, param_warnings: Vec::new() });
     }
+    let given = given_name(p, cmd)?;
     let occ = if p.get("occurrences").is_some() { Some(occurrences(s, p, cmd)?) } else { None };
     if occ.as_ref().is_some_and(|o| o.len() < 2) {
         return Err(bad(cmd, "a contact set needs two or more occurrences"));
@@ -1235,8 +1246,8 @@ fn edit_set(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(o) = occ {
         c.occurrences = o;
     }
-    if let Some(n) = str_(p, "name").filter(|n| !n.trim().is_empty()) {
-        c.name = n.to_string();
+    if let Some(n) = given {
+        c.name = n;
     }
     if let Some(x) = bool_(p, "suppressed") {
         c.suppressed = x;
@@ -1283,6 +1294,7 @@ pub(crate) fn study_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
 fn study(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.study";
     let existing = if p.get("study").is_some() { Some(study_index(s, p, cmd)?) } else { None };
+    let given = given_name(p, cmd)?;
     let steps = match p.get("steps") {
         Some(v) => {
             let n = v.as_f64().filter(|n| n.is_finite() && *n >= 1.0 && *n <= 100_000.0).ok_or_else(|| bad(cmd, "`steps` must be 1…100000"))?;
@@ -1384,7 +1396,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
     let eff_keys = if p.get("keys").is_some() { keys.clone() } else { cur_study.map_or_else(Vec::new, |m| m.keys.clone()) };
     let preview_study = MotionStudy {
         id: 0,
-        name: str_(p, "name").map(str::to_string).or_else(|| cur_study.map(|m| m.name.clone())).unwrap_or_else(|| "study".into()),
+        name: given.clone().or_else(|| cur_study.map(|m| m.name.clone())).unwrap_or_else(|| "study".into()),
         steps: total_steps,
         keys: eff_keys,
         configs: eff_configs,
@@ -1427,8 +1439,8 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(ps) = param_keys {
                 m.params = ps;
             }
-            if let Some(n) = str_(p, "name").filter(|n| !n.trim().is_empty()) {
-                m.name = n.to_string();
+            if let Some(n) = given {
+                m.name = n;
             }
             m.clone()
         }
@@ -1438,7 +1450,7 @@ fn study(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let m = MotionStudy {
                 id,
-                name: str_(p, "name").map(str::to_string).unwrap_or_else(|| free_name("Motion Study", a.studies.iter().map(|m| m.name.as_str()))),
+                name: given.unwrap_or_else(|| free_name("Motion Study", a.studies.iter().map(|m| m.name.as_str()))),
                 steps: steps.unwrap_or(100),
                 keys,
                 configs: configs.unwrap_or_default(),
@@ -2469,6 +2481,7 @@ fn explode_scale(scale: Option<f64>) -> Result<f64> {
 
 fn explode_create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "explode.create";
+    let given = given_name(p, cmd)?;
     let moves: Vec<(u64, Vec3)> = match p.get("moves") {
         Some(Value::Array(list)) => {
             if list.len() > MAX_ITEMS {
@@ -2504,8 +2517,7 @@ fn explode_create(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "too many exploded views"));
     }
     let id = s.doc_mut().allocate_id()?;
-    let name =
-        str_(p, "name").map(str::to_string).unwrap_or_else(|| free_name("Exploded View", s.doc.assembly.exploded.iter().map(|v| v.name.as_str())));
+    let name = given.unwrap_or_else(|| free_name("Exploded View", s.doc.assembly.exploded.iter().map(|v| v.name.as_str())));
     s.doc_mut().assembly.exploded.push(ExplodedView { id, name: name.clone(), moves: moves.clone() });
     let moves = moves.iter().map(ExplodeMoveInfo::from).collect();
     typed_reply(cmd, ExplodeCreated { view: id, name, moves, param_warnings: Vec::new() })
