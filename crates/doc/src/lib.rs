@@ -99,6 +99,7 @@ mod names;
 pub mod naming;
 pub mod occurrence_mirror;
 mod occurrence_tree;
+pub mod param_interchange;
 mod params;
 pub mod persistent_name;
 pub mod physical_material;

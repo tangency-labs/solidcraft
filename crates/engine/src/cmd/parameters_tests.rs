@@ -2677,3 +2677,47 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
     let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
 }
+
+#[test]
+fn structured_export_and_opt_in_dotted_import_round_trip_in_one_undo_step() {
+    let mut s = Session::default();
+    let servo = run(&mut s, "parameters.group.create", json!({"name":"servo","namespace":true}))["group"]["id"].as_u64().unwrap();
+    run(&mut s, "parameters.group.create", json!({"name":"mounting","parent":servo,"namespace":true}));
+    let enc = run(&mut s, "parameters.group.create", json!({"name":"Enclosure","namespace":false}))["group"]["id"].as_u64().unwrap();
+    run(&mut s, "parameters.group.create", json!({"name":"Thermal","namespace":false}));
+    run(&mut s, "parameters.add", json!({"name":"servo.width","expression":"25 mm","favorite":true}));
+    run(&mut s, "parameters.add", json!({"name":"servo.mounting.hole","expression":"3.8 mm"}));
+    run(&mut s, "parameters.add", json!({"name":"servo.mounting.hole_fit","expression":"servo.mounting.hole + 0.2 mm"}));
+    run(&mut s, "parameters.add", json!({"name":"plate_thickness","expression":"4 mm"}));
+    run(&mut s, "parameters.group.assign", json!({"name":"plate_thickness","group":enc}));
+
+    // Structured JSON export preserves namespaces, organizational folders, empty groups, and favorites.
+    let exported = run(&mut s, "parameters.export", json!({"format":"json","structured":true}))["text"].as_str().unwrap().to_owned();
+    let mut fresh = Session::default();
+    let imported = run(&mut fresh, "parameters.import", json!({"text":exported}));
+    assert_eq!(imported["created_groups"].as_array().unwrap().len(), 4);
+    assert_eq!(imported["imported"].as_array().unwrap().len(), 4);
+    assert!(fresh.doc.favorites.contains("servo.width"));
+    assert_eq!(run(&mut fresh, "parameters.export", json!({"format":"json","structured":true}))["text"].as_str().unwrap(), exported);
+
+    // Single undo step reverts both parameters and created groups cleanly.
+    run(&mut fresh, "edit.undo", json!({}));
+    assert!(fresh.doc.params.is_empty());
+    assert!(fresh.doc.user_parameter_groups.is_empty());
+
+    // Flat dotted JSON still refuses without opt-in and succeeds atomically with `create_namespace_groups: true`.
+    let flat = run(&mut s, "parameters.export", json!({"format":"json"}))["text"].as_str().unwrap().to_owned();
+    err(&mut fresh, "parameters.import", json!({"text":flat}));
+    assert!(fresh.doc.params.is_empty());
+    assert!(fresh.doc.user_parameter_groups.is_empty());
+    let opted = run(&mut fresh, "parameters.import", json!({"text":flat,"create_namespace_groups":true}));
+    assert_eq!(opted["created_groups"], json!(["servo", "servo.mounting"]));
+    assert_eq!(expr_of(&mut fresh, "servo.mounting.hole_fit"), "servo.mounting.hole + 0.2 mm");
+    // Idempotent second import creates zero duplicate groups.
+    let second = run(&mut fresh, "parameters.import", json!({"text":flat,"create_namespace_groups":true}));
+    assert!(second.get("created_groups").is_none());
+    run(&mut fresh, "edit.undo", json!({}));
+    run(&mut fresh, "edit.undo", json!({}));
+    assert!(fresh.doc.params.is_empty());
+    assert!(fresh.doc.user_parameter_groups.is_empty());
+}

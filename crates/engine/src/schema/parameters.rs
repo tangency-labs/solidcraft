@@ -996,6 +996,10 @@ pub struct ParamExportParams {
     /// `owner` (sketch or feature name) and `input` (input label) to each row. Default: false.
     #[serde(default)]
     pub include_model: Option<bool>,
+    /// Write Generation 3 structured output preserving groups, namespaces, empty groups and tags
+    /// (`solidcraft.parameters/v3` JSON, or CSV with `group` and `tags` columns). Default: false.
+    #[serde(default)]
+    pub structured: Option<bool>,
     /// A file to write the text to. Default: none is written.
     #[serde(default)]
     pub path: Option<String>,
@@ -1036,12 +1040,24 @@ pub struct ParamImportKeys {
     #[serde(default, deserialize_with = "import_text", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "String")]
     pub path: Option<String>,
+    /// Atomically create missing dot-notated namespace groups inferred from dotted parameter names
+    /// in flat JSON or CSV imports. Default: false (preserves legacy refusal semantics).
+    #[serde(default, deserialize_with = "import_create_groups")]
+    pub create_namespace_groups: Option<bool>,
 }
 
 /// `text` and `path`: text; `null` is left out, as `str_` reads it. Anything else gets the
 /// message the handler gives when it finds neither.
 fn import_text<'de, D: Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
     text_or_null(d, "give `text` or `path`")
+}
+
+fn import_create_groups<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    match Value::deserialize(d)? {
+        Value::Null => Ok(None),
+        Value::Bool(b) => Ok(Some(b)),
+        _ => Err(D::Error::custom(whole("`create_namespace_groups` must be true or false"))),
+    }
 }
 
 /// `parameters.import` needs `text` or `path` as text.
@@ -1098,6 +1114,9 @@ impl JsonSchema for ParamImportParams {
 pub struct ParamImportResult {
     /// The names of the parameters added, in order.
     pub imported: Vec<String>,
+    /// Groups and namespaces created during this import, in creation order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub created_groups: Vec<String>,
     /// The features that failed to rebuild with them.
     pub errors: Vec<FailedFeature>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

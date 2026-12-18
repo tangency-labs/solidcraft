@@ -8,7 +8,7 @@ use cad_geom::det::DetMath;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 
 #[path = "params_import_order.rs"]
-mod import_order;
+pub(crate) mod import_order;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
@@ -1078,112 +1078,18 @@ impl Document {
         out
     }
 
-    /// Import user parameters (CSV with a header, or JSON `[{name, expression, unit?, comment?}]`):
-    /// existing ones are updated, new ones added, all checked before anything changes.
+    /// Import user parameters (CSV with a header, legacy flat JSON array, or Generation 3
+    /// structured JSON): existing ones are updated, new ones added, all checked before anything
+    /// changes.
     pub fn import_params(&mut self, text: &str) -> Result<Vec<String>> {
-        let rows: Vec<(String, String, Option<String>, Option<String>)> = if text.trim_start().starts_with('[') {
-            let v: serde_json::Value = serde_json::from_str(text).map_err(|e| DocError::Invalid(format!("parameters JSON: {e}")))?;
-            v.as_array()
-                .ok_or_else(|| DocError::Invalid("parameters JSON must be a list".into()))?
-                .iter()
-                .map(|r| {
-                    let s = |k: &str| r.get(k).and_then(|x| x.as_str().map(str::to_string).or_else(|| x.as_f64().map(|n| n.to_string())));
-                    Ok((
-                        s("name").ok_or_else(|| DocError::Invalid("a parameter without `name`".into()))?,
-                        s("expression").or_else(|| s("value")).unwrap_or_default(),
-                        s("unit"),
-                        s("comment"),
-                    ))
-                })
-                .collect::<Result<_>>()?
-        } else {
-            let mut records = split_csv(text.strip_prefix('\u{feff}').unwrap_or(text), '\n');
-            let header = csv_fields(records.next().unwrap_or_default())?;
-            let col = |n: &str| header.iter().position(|h| h.trim().eq_ignore_ascii_case(n));
-            let (Some(ni), Some(ei)) = (col("name"), col("expression").or(col("value"))) else {
-                return Err(DocError::Invalid("the CSV needs `name` and `expression` columns".into()));
-            };
-            let (ui, ci) = (col("unit"), col("comment"));
-            records
-                .filter(|record| !record.trim().is_empty())
-                .take(MAX_PARAMS + 1)
-                .map(|record| {
-                    let c = csv_fields(record)?;
-                    let get = |i: Option<usize>| i.and_then(|i| c.get(i)).map(|s| s.trim().to_string());
-                    let comment = ci.and_then(|i| c.get(i)).cloned();
-                    Ok((get(Some(ni)).unwrap_or_default(), get(Some(ei)).unwrap_or_default(), get(ui), comment))
-                })
-                .collect::<Result<_>>()?
-        };
-        if rows.len() > MAX_PARAMS {
-            return Err(DocError::Invalid("too many parameters".into()));
-        }
-        let mut row_by_name: BTreeMap<&str, usize> = BTreeMap::new();
-        let mut previous_row = vec![None; rows.len()];
-        let mut text_rows = vec![false; rows.len()];
-        for (index, (name, expression, unit, _)) in rows.iter().enumerate() {
-            // Validate before reference extraction, which caches expressions independently
-            // of the document transaction.
-            if expression.len() > 4096 {
-                return Err(DocError::Expr("expression too long".into()));
-            }
-            previous_row[index] = row_by_name.insert(name, index);
-            let was_text = previous_row[index].map_or(self.text_param(name).is_some(), |previous| text_rows[previous]);
-            text_rows[index] = unit.as_deref().map_or(was_text, crate::text_params::is_text_unit);
-        }
-        let graph: Vec<_> =
-            rows.iter().zip(&text_rows).map(|((name, expression, ..), is_text)| (name.as_str(), expression.as_str(), *is_text)).collect();
-        let ordered_rows =
-            import_order::order(&graph, expr::references).ok_or_else(|| DocError::Expr("circular parameter references in import".into()))?;
-
-        // Evaluate in dependency order, but keep the Parameters table and reply in input
-        // order. Existing parameters retain their positions; new ones follow first appearance.
-        let mut next = self.clone();
-        let (mut vals, _) = next.param_values();
-        let roots: HashSet<String> = next.user_parameter_groups.roots().map(str::to_owned).collect();
-        let namespaces = next.user_parameter_groups.namespaces()?;
-        for index in ordered_rows {
-            let (n, e, u, c) = &rows[index];
-            next.import_row(n, e, u.as_deref(), c.as_deref(), &mut vals, &roots, &namespaces)?;
-        }
-        let numeric_order: BTreeMap<String, usize> =
-            self.params.iter().map(|p| p.name.clone()).chain(rows.iter().map(|(n, ..)| n.clone())).enumerate().fold(
-                BTreeMap::new(),
-                |mut order, (index, name)| {
-                    order.entry(name).or_insert(index);
-                    order
-                },
-            );
-        next.params.sort_by_key(|p| numeric_order.get(&p.name).copied().unwrap_or(usize::MAX));
-        let text_order: BTreeMap<String, usize> =
-            self.text_params.iter().map(|p| p.name.clone()).chain(rows.iter().map(|(n, ..)| n.clone())).enumerate().fold(
-                BTreeMap::new(),
-                |mut order, (index, name)| {
-                    order.entry(name).or_insert(index);
-                    order
-                },
-            );
-        next.text_params.sort_by_key(|p| text_order.get(&p.name).copied().unwrap_or(usize::MAX));
-        let names = rows.iter().map(|(name, ..)| name.clone()).collect();
-        let (vals, errors) = next.param_values();
-        if let Some(e) = rows.iter().find_map(|(n, ..)| errors.get(n)) {
-            return Err(DocError::Expr(e.clone()));
-        }
-        // A text built from parameters must come to a text, as `parameters.add` asks of it: one
-        // that reads an unknown name, or texts built from each other in a circle, are refused.
-        if let Some((n, e)) = rows.iter().find_map(|(n, ..)| next.text_param(n).and_then(|_| next.text_value(n, &vals).err()).map(|e| (n, e))) {
-            return Err(DocError::Expr(format!("`{n}`: {}", e.to_string().trim_start_matches("expression: "))));
-        }
-        next.check_driven_timeline()?;
-        *self = next;
-        Ok(names)
+        self.import_params_with_options(text, crate::param_interchange::ImportOptions::default()).map(|outcome| outcome.imported)
     }
 
     /// One imported row: the checks and change of `change_param` (a feature's parameter) or
     /// `set_param` (a user parameter, a new one taking the unit of its value) without evaluating
     /// every parameter. `vals` are the values so far, for the units of the rows after it.
     #[allow(clippy::too_many_arguments)]
-    fn import_row(
+    pub(crate) fn import_row(
         &mut self,
         name: &str,
         expr_s: &str,
@@ -1402,6 +1308,10 @@ impl UserParameterGroups {
         self.members.remove(name);
     }
 
+    pub(crate) fn roots_iter(&self) -> impl Iterator<Item = &str> {
+        self.roots()
+    }
+
     fn roots(&self) -> impl Iterator<Item = &str> {
         self.groups.iter().filter(|g| g.namespace && g.parent.is_none()).map(|g| g.name.as_str())
     }
@@ -1450,7 +1360,7 @@ impl UserParameterGroups {
         Ok(out)
     }
 
-    fn namespaces(&self) -> Result<BTreeMap<String, u64>> {
+    pub(crate) fn namespaces(&self) -> Result<BTreeMap<String, u64>> {
         Ok(self.tree()?.into_iter().filter(|(g, ..)| g.namespace).map(|(g, path, _)| (path, g.id)).collect())
     }
 
@@ -1636,7 +1546,7 @@ impl Document {
 
     /// Qualified user parameters currently unbound and without a matching namespace (left over
     /// after load repair dropped a damaged or missing namespace folder).
-    fn orphaned_qualified_parameters(&self) -> HashSet<String> {
+    pub(crate) fn orphaned_qualified_parameters(&self) -> HashSet<String> {
         let Ok(paths) = self.user_parameter_groups.namespaces() else {
             return HashSet::new();
         };
@@ -1775,7 +1685,7 @@ impl Document {
     /// Strict invariant check for live group/namespace edits. Unchanged pre-existing orphaned
     /// qualified parameters (left behind by load repair) are allowed while unbound, whereas any
     /// newly invalid path or assignment is still rejected.
-    fn check_user_parameter_groups_allowing(&self, preexisting_orphans: &HashSet<String>) -> Result<()> {
+    pub(crate) fn check_user_parameter_groups_allowing(&self, preexisting_orphans: &HashSet<String>) -> Result<()> {
         if self.user_parameter_groups.groups.iter().any(|g| g.namespace)
             && self.driven_names().any(|name| self.user_parameter_groups.roots().any(|root| name == root))
         {
@@ -1827,7 +1737,7 @@ impl Document {
         Ok(())
     }
 
-    fn dotted_model_names(&self) -> impl Iterator<Item = &str> {
+    pub(crate) fn dotted_model_names(&self) -> impl Iterator<Item = &str> {
         self.params
             .iter()
             .filter(|p| p.model)
@@ -3125,7 +3035,7 @@ impl Document {
 
 /// Split records or fields only outside quotes. A doubled quote toggles twice
 /// before the next separator, leaving it inside the same field.
-fn split_csv(text: &str, separator: char) -> impl Iterator<Item = &str> {
+pub(crate) fn split_csv(text: &str, separator: char) -> impl Iterator<Item = &str> {
     let mut quoted = false;
     text.split(move |c| {
         if c == '"' {
@@ -3135,7 +3045,7 @@ fn split_csv(text: &str, separator: char) -> impl Iterator<Item = &str> {
     })
 }
 
-fn csv_fields(record: &str) -> Result<Vec<String>> {
+pub(crate) fn csv_fields(record: &str) -> Result<Vec<String>> {
     split_csv(record, ',')
         .map(|raw| {
             // `unguard` takes off the `'` an export put before a value a spreadsheet would run.

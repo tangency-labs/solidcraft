@@ -145,15 +145,20 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EXPORT_CONTRACT)
         .output(output_schema_for::<ParamExportResult>)
         .params(
-            "format?: csv|json (default csv, or from the path), path?: write to a file, include_model?: bool (default false: user parameters only; \
-             true: also report sketch dimensions, named driven dimensions and feature inputs, with source, owner and input) → text, \
-             not_exported (dimension parameters left out), note (when nothing was written)",
+            "format?: csv|json (default csv, or from the path), path?: write to a file, structured?: bool (default false; true writes \
+             `solidcraft.parameters/v3` JSON or CSV with `group` and `tags` columns preserving groups, namespaces, empty groups and tags), \
+             include_model?: bool (default false: user parameters only; true: also report sketch dimensions, named driven dimensions and \
+             feature inputs, with source, owner and input) → text, not_exported (dimension parameters left out), note (when nothing was written)",
         ),
     CommandSpec::new("parameters.import", "Import Parameters", crate::checked!("parameters.import", import))
         .icon("import")
         .contract(&IMPORT_CONTRACT)
         .output(output_schema_for::<ParamImportResult>)
-        .params("text: CSV (header with name, expression, unit?, comment?) or JSON [{name, expression, unit?, comment?}] | path; all or nothing"),
+        .params(
+            "text: CSV (header with name, expression, unit?, comment?, favorite?, group?, tags?), flat JSON [{name, expression, unit?, comment?, \
+             favorite?}], or structured JSON (`solidcraft.parameters/v3`) | path, create_namespace_groups?: bool (default false; true atomically \
+             creates missing dot-notated namespace groups for flat imports); all or nothing",
+        ),
     CommandSpec::new("expr.evaluate", "Evaluate Expression", crate::checked!("expr.evaluate", evaluate))
         .icon("params")
         .noundo()
@@ -928,6 +933,14 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Bool(b)) => *b,
         Some(_) => return Err(bad(cmd, "`include_model` must be true or false")),
     };
+    let structured = match p.get("structured") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`structured` must be true or false")),
+    };
+    if structured && include_model {
+        return Err(bad(cmd, "`structured` export writes user parameters for import and cannot be combined with `include_model`"));
+    }
     // Without `include_model` the feature inputs and sketch dimensions are left out; the reply
     // counts them, and says why when nothing was written (#28815).
     let (users, not_exported) = if include_model {
@@ -938,6 +951,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // In both formats `value` is in the parameter's own unit, rounded for reading (#10747).
     let text = match format.as_str() {
+        "csv" if structured => s.doc.export_params_structured_csv(),
         "csv" if !include_model => s.doc.params_csv(),
         "csv" => {
             let q = solidcraft_doc::csv::field;
@@ -958,6 +972,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
             }
             out
         }
+        "json" if structured => s.doc.export_params_structured_json()?,
         "json" => {
             let rows: Vec<Value> = export_rows(s, include_model)
                 .into_iter()
@@ -979,7 +994,8 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(path) = path {
         solidcraft_io::vfs::write(path, text.as_bytes()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     }
-    let note = (users == Some(0) && not_exported > 0).then(|| export_note(not_exported));
+    let has_groups = structured && !s.doc.user_parameter_groups.groups().is_empty();
+    let note = (users == Some(0) && not_exported > 0 && !has_groups).then(|| export_note(not_exported));
     reply(cmd, ParamExportResult { format, path: path.map(str::to_string), text, not_exported, note, param_warnings: Vec::new() })
 }
 
@@ -1005,10 +1021,18 @@ fn import(s: &mut Session, p: &Value) -> Result<Value> {
         }
         _ => return Err(bad(cmd, "give `text` or `path`")),
     };
+    let create_namespace_groups = match p.get("create_namespace_groups") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err(bad(cmd, "`create_namespace_groups` must be true or false")),
+    };
     let solved = s.solved_sketches();
-    let names = s.doc_mut().import_params(&text)?;
+    let outcome = s.doc_mut().import_params_with_options(&text, solidcraft_doc::param_interchange::ImportOptions { create_namespace_groups })?;
     s.settle_value_edit(&solved)?;
-    reply(cmd, ParamImportResult { imported: names, errors: failing(s), param_warnings: Vec::new() })
+    reply(
+        cmd,
+        ParamImportResult { imported: outcome.imported, created_groups: outcome.created_groups, errors: failing(s), param_warnings: Vec::new() },
+    )
 }
 
 fn evaluate(s: &mut Session, p: &Value) -> Result<Value> {

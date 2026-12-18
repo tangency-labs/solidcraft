@@ -468,6 +468,14 @@ fn the_parameter_commands_reply_with_their_schemas() {
     let from_text = other.execute("parameters.import", &json!({"text": "name,expression\nZ,3", "path": 5})).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(from_text["imported"], json!(["Z"]), "{from_text}");
     matches(output_schema_for::<ParamImportResult>(), "parameters.import", &from_text);
+    let structured = run("parameters.export", json!({"format": "json", "structured": true}));
+    assert_eq!(structured["format"], "json", "{structured}");
+    matches(output_schema_for::<ParamExportResult>(), "parameters.export", &structured);
+    let dotted = other
+        .execute("parameters.import", &json!({"text": r#"[{"name":"servo.w","expression":"12 mm"}]"#, "create_namespace_groups": true}))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(dotted["created_groups"], json!(["servo"]), "{dotted}");
+    matches(output_schema_for::<ParamImportResult>(), "parameters.import", &dotted);
 
     // Evaluate: a length, an angle, a unitless number, a definition, an error, a text.
     for p in [
