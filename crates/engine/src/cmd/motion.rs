@@ -2,7 +2,7 @@
 
 use solidcraft_geom::prelude::*;
 use std::cell::{Cell, OnceCell};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
@@ -13,7 +13,7 @@ use solidcraft_geom::{Aabb3, Bvh};
 use solidcraft_kernel::Body;
 
 use super::CommandSpec;
-use super::joints::{apply_solution, cannot_move, drive_solution, effective_values, joint_id, occurrence_id, value};
+use super::joints::{apply_solution, cannot_move, drive_solution, effective_values, joint_id, link_sets, occurrence_id, value};
 use crate::params::{bad, bool_, move3, str_, unique_reference, vec3};
 use crate::schema::motion::{
     ContactCheck, ContactCollision, ContactCreateParams, ContactEditParams, ContactEnableParams, ContactNoParams, ContactSetChange,
@@ -120,7 +120,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&CONTACT_NONE_CONTRACT)
         .output(output_schema_for::<ContactCheck>)
-        .params("→ pairs in contact sets that pass through each other now"),
+        .params(
+            "→ collisions: [{a, b, depth_mm}], one for each pair of bodies that pass through each other now, more than touching, in two occurrences of one contact set that is not suppressed (under Enable All Contact, in any two occurrences); each such set lists its own pairs, so a pair in two such sets is listed once for each; a and b are those occurrences' names, depth_mm how deep; unchecked?: [{occurrence, body, code, reason}], bodies of those sets checked only partly or not at all, so a pair with one of them can be missing from collisions; code: mesh (a mesh body), placement (its placement could not be applied), tessellation (it could not be tessellated), partly (more than 200000 sample points or edges, and no collision among those tested) or not_in_component (under Enable All Contact, a body in no component; occurrence is empty); reason: why, in English. While contact is off, collisions is empty and unchecked is absent.",
+        ),
     CommandSpec::new("motion.study", "Motion Study", crate::checked!("motion.study", study))
         .at("SOLID", "ASSEMBLE")
         .icon("play")
@@ -149,7 +151,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&EXPORT_CONTRACT)
         .output(output_schema_for::<StudyExported>)
-        .params("study; samples? (default steps + 1); path? (.json or .csv) → occurrence positions per step (the design is not changed)"),
+        .params("study; samples? (default steps + 1); path? (.json or .csv) → occurrence positions per step, a part placed again with its sub-assembly named by its path, as `Sub:2/Part:1` (the design is not changed)"),
     CommandSpec::new("motion.export_animation", "Export Motion Animation", crate::checked!("motion.export_animation", animation::export))
         .icon("export")
         .noundo()
@@ -264,7 +266,13 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .read_only()
         .contract(&STUDY_LIST_CONTRACT)
-        .output(output_schema_for::<MotionStudies>),
+        .output(output_schema_for::<MotionStudies>)
+        .params(
+            "no parameters → studies: [{id, name, steps, keys: [{joint, joint_name, index, unit, points: [[step, value]], expressions?, easings?, curves?}], configs?, params?, errors?}], \
+             key values in the units motion.study takes (deg or mm), so a listed study's keys can go back to motion.study unchanged \
+             (to change that study, pass its id as study: motion.study takes no id key); \
+             traces: [{sketch, motion, samples, error}], the design's associative traces. Read-only",
+        ),
     CommandSpec::new("motion.delete", "Delete Motion Study", crate::checked!("motion.delete", delete_study))
         .icon("delete")
         .contract(&STUDY_DELETE_CONTRACT)
@@ -291,7 +299,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .read_only()
         .contract(&EXPLODE_LIST_CONTRACT)
-        .output(output_schema_for::<ExplodeViews>),
+        .output(output_schema_for::<ExplodeViews>)
+        .params("no parameters → views: [{id, name, moves: [[occurrence id, [x,y,z] mm]]}], the design's exploded views as the design saves them. Read-only"),
     CommandSpec::new("explode.delete", "Delete Exploded View", crate::checked!("explode.delete", explode_delete))
         .icon("delete")
         .contract(&EXPLODE_DELETE_CONTRACT)
@@ -909,6 +918,17 @@ enum Drive {
     Apply { stop_at_budget: bool },
 }
 
+#[cfg(any(test, feature = "test-support"))]
+thread_local!(static DRIVES_SOLVED: Cell<usize> = const { Cell::new(0) });
+
+/// Tests only: how many joint drives this thread has solved (`joint.drive`, a contact or motion
+/// drive). An app's tests count the ones its window thread solves.
+#[cfg(any(test, feature = "test-support"))]
+#[doc(hidden)]
+pub fn drives_solved() -> usize {
+    DRIVES_SOLVED.with(Cell::get)
+}
+
 /// [`drive_with_contact`], which with `stop_at_budget` stops at the last placement checked clear
 /// where a contact check runs out of samples or work, rather than failing (#5963):
 /// `stopped_by_budget` {budget, fraction}.
@@ -918,6 +938,8 @@ fn drive_with_contact_within(
     given: &BTreeSet<(u64, usize)>,
     drive: Drive,
 ) -> Result<(Value, joints::Solution)> {
+    #[cfg(any(test, feature = "test-support"))]
+    DRIVES_SOLVED.with(|n| n.set(n.get() + 1));
     let apply = matches!(drive, Drive::Apply { .. });
     let stop_at_budget = matches!(drive, Drive::Apply { stop_at_budget: true });
     let baseline = s.doc.clone();
@@ -1791,15 +1813,7 @@ fn play(s: &mut Session, p: &Value) -> Result<Value> {
     let any_moved = !moved.is_empty();
     let shown: Vec<&(String, Mat)> = if bool_(p, "quiet").unwrap_or(false) { moved } else { after.iter().collect() };
     let positions = shown.iter().map(|(n, t)| part_pose(n, t)).collect();
-    let joints: BTreeSet<u64> = m.keys.iter().map(|k| k.joint).collect();
-    let unmoved = joints
-        .iter()
-        .filter_map(|id| {
-            let (reason, _) = cannot_move(s, &sol, *id)?;
-            let name = s.doc.assembly.joints.iter().find(|j| j.id == *id).map(|j| j.name.clone());
-            Some(UnmovedJoint { joint: *id, name, reason })
-        })
-        .collect();
+    let unmoved = unmoved_joints(s, &sol, &keyed(&m));
     typed_reply(cmd, StudyPlayed { drive, moved: any_moved, positions, unmoved, param_warnings: Vec::new() })
 }
 
@@ -1850,15 +1864,7 @@ fn play_preview(s: &mut Session, raw: &MotionStudy, step: f64, cmd: &str) -> Res
     // Motion Study dialog shows them.
     let poses = (sc.doc.assembly.poses != s.doc.assembly.poses).then(|| sc.doc.assembly.poses.clone());
     let moved = !moves.is_empty() || poses.is_some();
-    let joints: BTreeSet<u64> = m.keys.iter().map(|k| k.joint).collect();
-    let unmoved = joints
-        .iter()
-        .filter_map(|id| {
-            let (reason, _) = cannot_move(&sc, &sol, *id)?;
-            let name = sc.doc.assembly.joints.iter().find(|j| j.id == *id).map(|j| j.name.clone());
-            Some(UnmovedJoint { joint: *id, name, reason })
-        })
-        .collect();
+    let unmoved = unmoved_joints(&sc, &sol, &keyed(&m));
     s.drag_preview = Some(crate::DragPreview { design: s.doc.clone(), moves });
     if let Some(preview) = s.play_preview.as_mut() {
         // Shown poses only replace ones this preview showed, never ones a dialog shows.
@@ -1887,6 +1893,52 @@ fn end_play_preview(s: &mut Session) {
     }
 }
 
+/// The driven joints (of the `given` joint values) that can move nothing, each with why: what
+/// [`cannot_move`] says, or else motion links set every value asked of the joint, from values
+/// that are not asked for themselves (a gear's driven side, keyed alone).
+fn unmoved_joints(t: &Session, sol: &joints::Solution, given: &BTreeSet<(u64, usize)>) -> Vec<UnmovedJoint> {
+    let ids: BTreeSet<u64> = given.iter().map(|(id, _)| *id).collect();
+    ids.into_iter()
+        .filter_map(|id| {
+            let j = t.doc.assembly.joints.iter().find(|j| j.id == id);
+            let linked = || {
+                let j = j?;
+                let mut why = None;
+                for &(_, i) in given.iter().filter(|(g, _)| *g == id) {
+                    let (said, from) = link_sets(t, j, i)?;
+                    // The root of the chain drives it, through any links between: G1 turns G3
+                    // through G2 when G1 and G3 are keyed and G2 is not.
+                    if link_root(t, from).is_none_or(|root| given.contains(&root)) {
+                        return None;
+                    }
+                    why.get_or_insert_with(|| format!("{}'s {said}", j.name));
+                }
+                why
+            };
+            let reason = cannot_move(t, sol, id).map(|(reason, _)| reason).or_else(linked)?;
+            Some(UnmovedJoint { joint: id, name: j.map(|j| j.name.clone()), reason })
+        })
+        .collect()
+}
+
+/// The value that drives `from` at the top of a chain of motion links: `from` itself when no link
+/// sets it, else the source of the link that does, followed upstream. `None` when the links run
+/// round in a circle (nothing then drives them from outside).
+fn link_root(t: &Session, from: (u64, usize)) -> Option<(u64, usize)> {
+    let mut at = from;
+    let mut seen = BTreeSet::new();
+    loop {
+        if !seen.insert(at) {
+            return None;
+        }
+        let Some(j) = t.doc.assembly.joints.iter().find(|j| j.id == at.0) else { return Some(at) };
+        match link_sets(t, j, at.1) {
+            Some((_, up)) => at = up,
+            None => return Some(at),
+        }
+    }
+}
+
 fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "motion.export";
     let i = study_index(s, p, cmd)?;
@@ -1901,6 +1953,7 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
     let mut applier = StudyModelApplier::new(&t);
     let mut rows = Vec::new();
     let mut unmoved = Vec::new();
+    let mut left_out = false;
     for k in 0..samples {
         let step = f64::from(raw.steps) * k as f64 / (samples - 1) as f64;
         let rebuilt = applier.apply(&mut t, &raw, step, cmd)?;
@@ -1912,24 +1965,24 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         // The keyed joints that can move nothing (a picked face gone, a suppressed joint), as
         // `motion.play` names them: their samples stand still, and the reply says why.
         if k == 0 {
-            let keyed_joints: BTreeSet<u64> = m.keys.iter().map(|key| key.joint).collect();
-            unmoved = keyed_joints
-                .into_iter()
-                .filter_map(|id| {
-                    let (reason, _) = cannot_move(&t, &sol, id)?;
-                    let name = t.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.name.clone());
-                    Some(UnmovedJoint { joint: id, name, reason })
-                })
-                .collect();
+            unmoved = unmoved_joints(&t, &sol, &keyed(&m));
         }
         let r = drive_report(cmd, r)?;
         rows.push(StudySample {
             step,
             stopped_by_contact: r.stopped_by_contact,
             stopped_by_loop: r.stopped_by_loop,
-            positions: positions(&t).iter().map(|(n, x)| part_pose(n, x)).collect(),
+            positions: {
+                let (rows, short) = export_positions(&t, samples);
+                left_out |= short;
+                rows.iter().map(|(n, x)| part_pose(n, x)).collect()
+            },
         });
     }
+    let warnings: Vec<String> = left_out
+        .then(|| "the assembly has too many placements to list: further placements of its repeated parts have no row".to_string())
+        .into_iter()
+        .collect();
     if let Some(path) = str_(p, "path").filter(|x| !x.trim().is_empty() && x.len() < 4096) {
         let count = rows.len();
         let text = if path.to_ascii_lowercase().ends_with(".csv") {
@@ -1967,13 +2020,57 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
         solidcraft_io::write_atomic(std::path::Path::new(path), text.as_bytes(), false).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
         return typed_reply(
             cmd,
-            StudyExported { export: StudyExport::Written { path: path.to_string(), samples: count }, unmoved, param_warnings: Vec::new() },
+            StudyExported { export: StudyExport::Written { path: path.to_string(), samples: count }, unmoved, warnings, param_warnings: Vec::new() },
         );
     }
     typed_reply(
         cmd,
-        StudyExported { export: StudyExport::Samples { study: m.name, steps: m.steps, samples: rows }, unmoved, param_warnings: Vec::new() },
+        StudyExported {
+            export: StudyExport::Samples { study: m.name, steps: m.steps, samples: rows },
+            unmoved,
+            warnings,
+            param_warnings: Vec::new(),
+        },
     )
+}
+
+/// Most rows (samples × placements) an export adds placements up to: a few sub-assemblies placed
+/// again and again inside each other give many placements. The rows of [`positions`] are always
+/// written, past it too.
+const MAX_EXPORT_ROWS: usize = if cfg!(test) { 2_000 } else { 1_000_000 };
+
+/// [`positions`], and every other placement of the parts of a sub-assembly placed more than once:
+/// each named by its path of occurrences (`Sub:2/Part:1`), as the copies of a flexible occurrence
+/// are. [`positions`] has a shared occurrence only where the sub-assembly is placed first. An
+/// assembly with more placements than the walk reaches has [`positions`] alone, and the answer
+/// says whether that left rows out: it does where a sub-assembly is placed more than once.
+/// Placements past [`MAX_EXPORT_ROWS`] are left out, and the answer says so too.
+fn export_positions(s: &Session, samples: usize) -> (Vec<(String, Mat)>, bool) {
+    let mut all = positions(s);
+    if !s.doc.placements_complete() {
+        // Rows are missing where a sub-assembly, not a lone part, is placed more than once.
+        let holding: BTreeSet<u64> = s.doc.occurrences.iter().map(|o| o.parent).collect();
+        let mut placed = BTreeSet::new();
+        let short = s.doc.occurrences.iter().any(|o| holding.contains(&o.component) && !placed.insert(o.component));
+        return (all, short);
+    }
+    let occurrences: HashMap<u64, _> = s.doc.occurrences.iter().map(|o| (o.id, o)).collect();
+    let posed = s.doc.posed_paths();
+    let mut first: HashMap<u64, Vec<u64>> = HashMap::new();
+    for (_, path, world) in s.doc.placements() {
+        let Some((leaf, above)) = path.split_last() else { continue };
+        let Some(occurrence) = occurrences.get(leaf) else { continue };
+        // Listed by `positions` already: the first placement, and each flexible copy.
+        if first.entry(occurrence.parent).or_insert_with(|| s.doc.first_path(occurrence.parent)).as_slice() == above || posed.contains(&path) {
+            continue;
+        }
+        let names: Vec<&str> = path.iter().filter_map(|id| occurrences.get(id).map(|o| o.name.as_str())).collect();
+        if all.len().saturating_add(1).saturating_mul(samples) > MAX_EXPORT_ROWS {
+            return (all, true);
+        }
+        all.push((names.join("/"), world));
+    }
+    (all, false)
 }
 
 /// Most samples of a motion trace: each is a solve, and a kept trace keeps every one as a fit
@@ -2041,15 +2138,7 @@ fn sample_trace(s: &Session, p: &Value, cmd: &str) -> Result<(Vec<Vec3>, TraceRu
         // The driven joints that can move nothing (a picked face gone, suppressed), as
         // `motion.play` names them: said below when the point stands still all the way.
         if k == 0 {
-            let driven: BTreeSet<u64> = given.iter().map(|(id, _)| *id).collect();
-            unmoved = driven
-                .into_iter()
-                .filter_map(|id| {
-                    let (reason, _) = cannot_move(&t, &sol, id)?;
-                    let name = t.doc.assembly.joints.iter().find(|j| j.id == id).map(|j| j.name.clone());
-                    Some(UnmovedJoint { joint: id, name, reason })
-                })
-                .collect();
+            unmoved = unmoved_joints(&t, &sol, &given);
         }
         points.push(solidcraft_doc::apply_point(&world(&t)?, local));
         if r["stopped_by_loop"].is_object() || r["stopped_by_contact"].is_object() {
@@ -2425,7 +2514,10 @@ fn explode_create(s: &mut Session, p: &Value) -> Result<Value> {
 fn explode_show(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "explode.show";
     if p.get("view").is_none_or(|v| v.is_null() || v.as_str().is_some_and(|x| x.eq_ignore_ascii_case("none"))) {
-        s.clear_pending_moves();
+        // Only the view's placements go: moves not captured yet are the user's.
+        let own = s.uncaptured_moves().into_owned();
+        s.pending_move_records.retain(|r| own.contains_key(&r.occurrence));
+        s.pending_moves = own;
         s.exploded.clear();
         s.revision += 1;
         return typed_reply(cmd, ExplodeShown { view: None, name: None, param_warnings: Vec::new() });
@@ -2436,10 +2528,25 @@ fn explode_show(s: &mut Session, p: &Value) -> Result<Value> {
     if !moves.values().all(solidcraft_doc::is_placement) {
         return Err(bad(cmd, format!("exploded view `{}` moves an occurrence out of range", v.name)));
     }
+    // A move not captured yet stays beside the view. The view can't be shown over one: its
+    // placement would take the move's place, and nothing would bring the move back.
+    // What a view put there is what `exploded` says, not what a saved view's numbers match.
+    let mut own = s.uncaptured_moves().into_owned();
+    let over: Vec<&str> =
+        s.doc.occurrences.iter().filter(|o| moves.contains_key(&o.id) && own.contains_key(&o.id)).map(|o| o.name.as_str()).collect();
+    if !over.is_empty() {
+        let over = over.join(", ");
+        let why = format!(
+            "{over} moved and not captured yet; component.capture_position keeps the move and component.revert_position puts it back, then show the view"
+        );
+        return Err(bad(cmd, why));
+    }
+    s.pending_move_records.retain(|r| own.contains_key(&r.occurrence));
     // Shown only: `exploded` marks these as the view's, so the design's placements leave them out.
     s.exploded.clone_from(&moves);
-    s.pending_moves = moves;
-    s.pending_move_records.clear();
+    s.exploded_view = Some(v.id);
+    own.extend(moves);
+    s.pending_moves = own;
     s.revision += 1;
     typed_reply(cmd, ExplodeShown { view: Some(v.id), name: Some(v.name), param_warnings: Vec::new() })
 }
@@ -2506,9 +2613,26 @@ fn placements_at(moves: impl Iterator<Item = (u64, Mat, Vec3)>, amount: f64) -> 
 
 fn explode_list(s: &mut Session, _p: &Value) -> Result<Value> {
     let views = s.doc.assembly.exploded.iter().map(ExplodedViewInfo::from).collect();
-    typed_reply("explode.list", ExplodeViews { views, param_warnings: Vec::new() })
+    typed_reply("explode.list", ExplodeViews { views, shown: shown_exploded_view(s), param_warnings: Vec::new() })
 }
 
+/// The exploded view shown now, by id, while the placements it put there are still pending
+/// (moves of the user's beside them don't matter). Of views that move the same way it is the one
+/// `explode.show` showed last. None once the assembled placement is back, the view was deleted
+/// (its placements stay shown) or a part it moved was moved since. Undo can bring back another
+/// view's placements: then it is the first view they match.
+pub fn shown_exploded_view(s: &Session) -> Option<u64> {
+    if s.exploded.is_empty() || s.exploded.iter().any(|(id, m)| s.pending_moves.get(id) != Some(m)) {
+        return None;
+    }
+    let views = &s.doc.assembly.exploded;
+    let shows = |v: &&ExplodedView| exploded_at(&explode_moves(s, v), 1.0) == s.exploded;
+    let last = match s.exploded_view {
+        Some(id) => Some(views.iter().find(|v| v.id == id)?),
+        None => None,
+    };
+    last.filter(shows).or_else(|| views.iter().find(shows)).map(|v| v.id)
+}
 fn explode_delete(s: &mut Session, p: &Value) -> Result<Value> {
     let i = view_index(s, p, "explode.delete")?;
     let v = s.doc_mut().assembly.exploded.remove(i);

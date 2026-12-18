@@ -141,6 +141,10 @@ pub struct Outgoing {
     /// The ticket's number once the server filed it (a resumed report then only uploads).
     #[serde(default)]
     pub filed: Option<u64>,
+    /// The dialog whose form it was sent from in this run (0: none, or an earlier run's): what
+    /// tells two reports with the same text apart (#26540).
+    #[serde(skip)]
+    pub form: u64,
 }
 
 /// What the user typed.
@@ -247,16 +251,16 @@ pub fn build_via(form: &Form, ticks: Ticks, evidence: &Evidence, client: &str, v
     .filter_map(|(on, k)| on.then_some(k))
     .collect();
     let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-    // The app offers no test-set choice: what it sends (the design, a kernel case) reproduces this
-    // report only. Tickets reads a file into SolidCraft's test set only when the reporter agrees
-    // to keep it (`retain`) or to publish it as a CC0 test case (`public_test_case`), which they
-    // choose on the report's page, never here; saying no outright keeps any reader from taking
-    // the app's ticks for that agreement.
+    // A ticked kernel case box is the person's "build a test case from this": the case (and the
+    // model, if it goes too) may be kept privately in SolidCraft's test set (`retain`), which the
+    // box's note says. Nothing else the app sends is: the model alone reproduces this report only.
+    // The public CC0 test case (`public_test_case`) is never chosen here: the report's page asks
+    // it, and that page has the last word on both.
     let mut consent = json!({
         "kinds": kinds,
         "at": solidcraft_engine::crash::utc(now),
         "client": client,
-        "agreements": {"retain": false, "public_test_case": false},
+        "agreements": {"retain": ticks.kernel_case, "public_test_case": false},
     });
     match via {
         Via::Dialog => consent["via"] = json!("dialog"),
@@ -334,7 +338,7 @@ pub fn build_via(form: &Form, ticks: Ticks, evidence: &Evidence, client: &str, v
         add(case.entry_name(), "application/json", "kernel_case", case.entry.clone());
         add(case.bodies_name(), "application/gzip", "kernel_case", case.bodies.clone());
     }
-    Outgoing { ticket, files, filed: None }
+    Outgoing { ticket, files, filed: None, form: 0 }
 }
 
 /// The SolidCraft and solidcore commits a kernel case ran on, as its entry names them.
