@@ -848,6 +848,30 @@ fn a_pattern_along_a_3d_arc_turns_its_copies_with_the_arc() {
     }
 }
 
+/// A path pattern moves its copies, so no operation of the kernel tags it with the make family,
+/// and the saved tag of one made before copies followed a 3D curve itself names none. The model
+/// cache asks for the family (`required_family`), so such a pattern is made again once when it is
+/// opened; saved by this build it is kept as it is.
+#[test]
+fn a_path_pattern_saved_without_the_make_family_is_made_again_once() {
+    use solidcraft_doc::{FeatureKind, Model, SavedModel};
+    use solidcraft_kernel::result_versions::{Family, version};
+    let mut s = plate_with_hole();
+    run(&mut s, "solid.pattern.path", json!({"features": ["Hole1"], "path_sketch": "Path", "path": ["l1"], "count": 3, "spacing": 20}));
+    let at = s.doc.features.iter().position(|f| matches!(f.kind, FeatureKind::Pattern { .. })).unwrap();
+    let saved = s.model.saved(&s.doc).expect("saved model");
+    assert_eq!(saved.records["features"][at]["results"]["make"], json!(version(Family::Make)));
+    let kept = saved.up_to_first_changed(&s.doc).expect("kept");
+    assert_eq!(Model::adopt(&s.doc, &kept).expect("taken").last_recomputed, 0, "saved by this build: kept");
+
+    let mut older = SavedModel { records: saved.records.clone(), bodies: saved.bodies.clone() };
+    older.records["features"][at]["results"] = json!({});
+    let kept = older.up_to_first_changed(&s.doc).expect("kept up to the pattern");
+    assert!(kept.records["features"][at].get("state").is_none(), "the pattern is not kept");
+    assert_eq!(Model::adopt(&s.doc, &kept).expect("taken").last_recomputed, 1, "only the pattern is made again");
+    assert!(Model::adopt(&s.doc, &older).is_err(), "not this build's own model");
+}
+
 /// The bounding boxes of the bodies, `[min, max]` each, in order of their lowest x, then y.
 fn body_boxes(s: &mut Session) -> Vec<[[f64; 3]; 2]> {
     let m = run(s, "inspect.measure", json!({}));
