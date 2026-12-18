@@ -393,8 +393,9 @@ pub(crate) struct Help {
     pub item: Option<String>,
 }
 
-/// `ui.render {path?, width?, height?, grid?, axes?, labels?}`: `grid` and `axes` as the window shows
-/// them when left out.
+/// `ui.render {path?, width?, height?, grid?, axes?, labels?, supersample?, isolate?, hide?,
+/// opacity?}`: `grid` and `axes` as the window shows them when left out; `supersample` 1 or 2, the
+/// device's default when left out.
 #[derive(Deserialize)]
 pub(crate) struct Render {
     pub path: Option<String>,
@@ -405,6 +406,7 @@ pub(crate) struct Render {
     pub grid: Option<bool>,
     pub axes: Option<bool>,
     pub labels: Option<RenderLabels>,
+    pub supersample: Option<u32>,
     /// Bodies shown, hidden or faded in this picture only ([`solidcraft_engine::view::picture_shown`]).
     pub isolate: Option<Value>,
     pub hide: Option<Value>,

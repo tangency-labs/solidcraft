@@ -2839,6 +2839,36 @@ fn tool_name_command_ids_get_namespace_hint_via_describe_command() {
     assert_ne!(r["result"]["isError"], true, "{r}");
 }
 
+/// A tool that stands for one engine command (`undo` is `edit.undo`), given as a command id,
+/// gets that command id in the refusal on every path; a tool that is no command keeps the
+/// plain namespace hint.
+#[test]
+fn tool_name_command_ids_name_the_command_the_tool_stands_for() {
+    let mut s = server();
+    let cases = [
+        ("call_command", json!({"id": "undo"}), "undo", "edit.undo"),
+        ("execute", json!({"command": "redo"}), "redo", "edit.redo"),
+        ("describe_command", json!({"id": "save"}), "save", "file.save"),
+    ];
+    for (tool_name, args, id, command) in cases {
+        let r = raw_tool(&mut s, tool_name, args);
+        assert_eq!(r["result"]["isError"], true, "{tool_name} {id}: {r}");
+        let text = r["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.starts_with(&format!("unknown command `{id}`")), "{text}");
+        assert!(text.contains(&format!("`{id}` is an MCP tool, not an engine command id")), "{text}");
+        assert!(text.contains(&format!("Its engine command id is `{command}`")), "{tool_name} {id}: {text}");
+        assert!(!text.contains("closest:"), "{text}");
+        // The named id is a real command.
+        let r = raw_tool(&mut s, "describe_command", json!({"id": command}));
+        assert_ne!(r["result"]["isError"], true, "{command}: {r}");
+    }
+    let r = raw_tool(&mut s, "call_command", json!({"id": "batch"}));
+    assert_eq!(r["result"]["isError"], true, "{r}");
+    let text = r["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(text.starts_with("unknown command `batch`: `batch` is an MCP tool, not an engine command id. Use MCP tools/list"), "{text}");
+    assert!(!text.contains("Its engine command id"), "{text}");
+}
+
 /// #10678: an engine-id typo keeps its closest-command suggestions; the tool-name hint is
 /// only for exact registered tool names.
 #[test]

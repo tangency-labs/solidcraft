@@ -507,6 +507,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "effort": {"type": "number", "description": "urdf: effort limit for joints with none saved, N or N m (default 1000)"},
                     "velocity": {"type": "number", "description": "urdf: velocity limit for joints with none saved, m/s or rad/s (default 10)"},
                     "hierarchy": {"type": "boolean", "description": "glb: false writes every body flat under the root in world coordinates, as SolidCraft 0.40 did (default true: a named node per occurrence)"},
+                    "instance_suffix": {"type": "boolean", "description": "step: false omits the :1, :2 occurrence index suffix on exported STEP assembly occurrence names to preserve clean base names (default true: keep :n suffixes)"},
                     "images": {"type": "boolean", "description": "urdf and usd: also write each picture shown on the model as a textured visual; usd writes it only in a .usdz package (default false)"},
                     "physics": {"type": "boolean", "description": "usd: also write the joints, grounded parts and each component's mass as OpenUSD physics, for a simulator (default false)"},
                     "render_setup": string("usd: the saved render setup whose image textures a .usdz package holds (default: none)"),
@@ -1647,11 +1648,17 @@ fn is_tool_name(name: &str) -> bool {
 }
 
 /// The reply when a rejected command id is exactly a tool name: the recovery belongs to the
-/// tool namespace, not to a typo's closest-command suggestions.
+/// tool namespace, not to a typo's closest-command suggestions. A tool that stands for one
+/// engine command (`undo` is `edit.undo`) names that command id.
 fn tool_name_error(id: &str) -> String {
-    format!(
-        "unknown command `{id}`: `{id}` is an MCP tool, not an engine command id. Use MCP tools/list for its tool schema, or list_commands for engine command ids."
-    )
+    match solidcraft_engine::agent_tools::tool_command(id) {
+        Some(command) => format!(
+            "unknown command `{id}`: `{id}` is an MCP tool, not an engine command id. Its engine command id is `{command}` (describe_command {{\"id\": \"{command}\"}} gives its parameters), or call the `{id}` tool itself."
+        ),
+        None => format!(
+            "unknown command `{id}`: `{id}` is an MCP tool, not an engine command id. Use MCP tools/list for its tool schema, or list_commands for engine command ids."
+        ),
+    }
 }
 
 /// A `describe_command` rejection of an id that is exactly a tool name gets the namespace
@@ -1891,6 +1898,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     "effort",
                     "velocity",
                     "hierarchy",
+                    "instance_suffix",
                     "mimic",
                     "images",
                     "physics",
@@ -2268,6 +2276,7 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
                     "effort",
                     "velocity",
                     "hierarchy",
+                    "instance_suffix",
                     "mimic",
                     "images",
                     "physics",
