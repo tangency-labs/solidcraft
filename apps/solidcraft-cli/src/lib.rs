@@ -350,7 +350,9 @@ fn load_kernel_libraries(_extra: &[String]) {}
 /// command and is left alone.
 fn kernel_flags(args: &mut Vec<String>) -> Result<KernelFlags, String> {
     let mut flags = KernelFlags::default();
-    while let Some(flag) = args.first().filter(|a| matches!(a.as_str(), "--kernel" | "--kernel-route" | "--kernel-fallback" | "--kernel-lib")).cloned() {
+    while let Some(flag) =
+        args.first().filter(|a| matches!(a.as_str(), "--kernel" | "--kernel-route" | "--kernel-fallback" | "--kernel-lib")).cloned()
+    {
         let Some(value) = args.get(1).cloned() else { return Err(format!("{flag} needs a value")) };
         args.drain(..2);
         match flag.as_str() {
@@ -2898,7 +2900,12 @@ mod tests {
             ["--kernel-route", "fillet=probe", "--kernel", "alt", "--kernel-fallback", "refuse", "kernel-cases", "--kernel", "x"]
                 .map(String::from)
                 .to_vec();
-        let want = super::KernelFlags { kernel: Some("alt".to_owned()), route: Some("fillet=probe".to_owned()), fallback: Some("refuse".to_owned()), libs: Vec::new() };
+        let want = super::KernelFlags {
+            kernel: Some("alt".to_owned()),
+            route: Some("fillet=probe".to_owned()),
+            fallback: Some("refuse".to_owned()),
+            libs: Vec::new(),
+        };
         assert_eq!(super::kernel_flags(&mut args), Ok(want));
         assert_eq!(args, ["kernel-cases", "--kernel", "x"]);
         let mut none: Vec<String> = vec!["run".to_owned()];
