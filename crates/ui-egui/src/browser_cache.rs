@@ -229,6 +229,11 @@ impl Cache {
             .collect()
     }
 
+    /// Index of `component` in `app.session.doc.components`, cached once per document snapshot.
+    pub fn component_index(&self, component: u64) -> Option<usize> {
+        self.components.get(&component).and_then(|c| c.definition)
+    }
+
     /// The row of the placement at `path`, taken out of the cache for the caller to put back, and
     /// made first when the cache has not got it. `None` when `path` leads to no placement of the
     /// design.
