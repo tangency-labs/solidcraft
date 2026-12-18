@@ -6232,7 +6232,7 @@ fn a_torus_a_hair_past_a_coaxial_cylinder_keeps_its_band() {
     let d = a - r;
     let w = ((b - d) * (b + d)).sqrt();
     // 2θ − sin 2θ as its series: θ is under 1e-4
-    let x = 2.0 * (w / b).asin();
+    let x = 2.0 * det::asin(w / b);
     let x_less_sin = x.powi(3) / 6.0 - x.powi(5) / 120.0 + x.powi(7) / 5040.0;
     let area = 0.5 * b * b * x_less_sin;
     let ring = 2.0 * PI * (a * area - 2.0 / 3.0 * w * w * w);
