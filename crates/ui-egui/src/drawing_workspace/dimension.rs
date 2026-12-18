@@ -137,6 +137,24 @@ fn measured_round(app: &SolveApp, view: u64, picked: &Picked) -> Option<Shape> {
     stroke_centre(&picked.stroke).map(Shape::Round)
 }
 
+/// A circle the view shows as an ellipse (a tilted circle's edge, #33120) is round all the same
+/// where the engine finds its centre: it pairs with a line or a circle by that centre, though it has
+/// no radius in this view to measure alone. Its centre on paper only tells which way a dimension
+/// between two centres runs: the middle of the ellipse when its stroke closes, else
+/// [`stroke_centre`]'s.
+fn centre_round(app: &SolveApp, picked: &Picked) -> Option<Shape> {
+    if !picked.has_centre(app) {
+        return None;
+    }
+    let (first, last) = (picked.stroke.first()?.point_at(0.0), picked.stroke.last()?.point_at(1.0));
+    if first.dist(last) > 1e-6 {
+        return stroke_centre(&picked.stroke).map(Shape::Round);
+    }
+    let points = picked.stroke.iter().flat_map(|seg| (0..=24).map(|i| seg.point_at(f64::from(i) / 24.0)));
+    let (lo, hi) = points.fold((first, first), |(lo, hi), p| (Vec2::new(lo.x.min(p.x), lo.y.min(p.y)), Vec2::new(hi.x.max(p.x), hi.y.max(p.y))));
+    Some(Shape::Round((lo + hi) * 0.5))
+}
+
 /// The centre on paper of the circle through a stroke's start, a point in its middle and its end,
 /// as the engine finds an edge's centre (`edge_circle`). The middle point is where the middle
 /// piece starts, a point the view drew on the curve, or the middle of a stroke drawn as one piece
@@ -479,11 +497,13 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             None
         };
         // A curve that is neither a line nor a circle on paper (a tilted circle, a spline) is
-        // picked as round when the engine measures its radius all the same ([`measured_round`]);
-        // otherwise the tool says it can't be dimensioned rather than pick it.
+        // picked as round when the engine measures its radius all the same ([`measured_round`]),
+        // or finds its centre ([`centre_round`]); otherwise the tool says it can't be dimensioned
+        // rather than pick it.
         let hit = match hit {
             Some((view, picked)) if picked.shape == Shape::Other && !picked.is_outline() => match measured_round(app, view, &picked) {
                 Some(shape) => Some((view, Picked { shape, ..picked })),
+                None if let Some(shape) = centre_round(app, &picked) => Some((view, Picked { shape, ..picked })),
                 None => {
                     app.set_status(tr!("ui.drawing_dimension_tool.curve"), true);
                     None

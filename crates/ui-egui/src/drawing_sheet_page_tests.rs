@@ -2172,7 +2172,8 @@ fn dimension_tool_pairs_a_tilted_circle_by_its_centre_with_a_straight_edge() {
     h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
     h.app.run("solid.cylinder", json!({"radius": 8, "height": 20, "base": [30, 20, 10], "axis": "Z", "operation": "join"})).unwrap();
     h.app.run("drawing.create", json!({})).unwrap();
-    let iso = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "iso", "scale": "1:1", "position_mm": [200, 150]})).unwrap()["view"].clone();
+    let view = json!({"sheet": "Sheet 1", "view": "iso", "scale": "1:1", "position_mm": [200, 150]});
+    let iso = h.app.run("drawing.view.base", view).unwrap()["view"].clone();
     crate::drawing_workspace::enter(&mut h.app, true).unwrap();
     settle(&mut h);
     let sheet = solidcraft_engine::doc::ids::encode(h.app.session.drawing("drawing.inspect").unwrap().sheets[0].id);
@@ -2190,9 +2191,11 @@ fn dimension_tool_pairs_a_tilted_circle_by_its_centre_with_a_straight_edge() {
         }
     }
     // The boss's top rim: the highest stroke that closes on itself.
-    let rim = edges.iter().filter(|(_, a, b)| a.dist(*b) < 1e-6).max_by(|p, q| p.0.y.total_cmp(&q.0.y)).expect("the view draws the boss's rim as a closed curve").0;
+    let closed = edges.iter().filter(|(_, a, b)| a.dist(*b) < 1e-6);
+    let rim = closed.max_by(|p, q| p.0.y.total_cmp(&q.0.y)).expect("the view draws the boss's rim as a closed curve").0;
     // The block's leftmost vertical edge.
-    let edge = edges.iter().filter(|(_, a, b)| (a.x - b.x).abs() < 1e-6 && a.dist(*b) > 1.0).min_by(|p, q| p.0.x.total_cmp(&q.0.x)).expect("the view draws the block's vertical edges").0;
+    let upright = edges.iter().filter(|(_, a, b)| (a.x - b.x).abs() < 1e-6 && a.dist(*b) > 1.0);
+    let edge = upright.min_by(|p, q| p.0.x.total_cmp(&q.0.x)).expect("the view draws the block's vertical edges").0;
     assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
     h.frames(4);
     let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
