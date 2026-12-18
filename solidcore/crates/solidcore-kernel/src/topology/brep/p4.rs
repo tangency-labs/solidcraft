@@ -2396,7 +2396,12 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
                 }
             }
         }
-        keep_plane_strip_boundaries_apart(k, surface, &surf_domain, &mut min, &mut max)?;
+        if keep_plane_strip_boundaries_apart(k, surface, &surf_domain, &mut min, &mut max)? {
+            // (not upstream, #32125) a plane given back its bounds both ways is not trimmed
+            // below, so nothing else tells the face its domain is no longer its trims'
+            // rectangle: the notice `remove_uv_trim_curves` sends first
+            loopuse::face_notify_edit(b, f, NotifyOperation::PreEdit)?;
+        }
         let new_domain = Extent2d::from_points(min, max);
         face2::set_uv_domain(b, f, &new_domain)?;
     }
@@ -2450,6 +2455,10 @@ pub fn shrink_geometry(k: &Kernel, b: &mut Brep) -> Result<()> {
 /// only gives a plane more surface, so where it cannot decide (an error of the copy, the
 /// trim or the test) the plane is trimmed as upstream trims it.
 ///
+/// Returns whether it gave a bound back. The face's domain is then no longer the rectangle
+/// of its trims, so the caller resets the face's rectangular-trim flag, which the shrink
+/// otherwise resets only when it trims the surface.
+///
 /// # Errors
 ///
 /// A cancel ([`SolidError::is_cancelled`]) anywhere in the test's error.
@@ -2459,15 +2468,14 @@ pub(crate) fn keep_plane_strip_boundaries_apart(
     surf_domain: &Extent2d,
     min: &mut Point2,
     max: &mut Point2,
-) -> Result<()> {
-    let Err(e) = plane_strip_bounds_kept(k, surface, surf_domain, min, max) else {
-        return Ok(());
-    };
-    if std::iter::successors(Some(&e), |e| e.cause()).any(SolidError::is_cancelled) {
-        Err(e)
-    } else {
-        Ok(())
+) -> Result<bool> {
+    let asked = (*min, *max);
+    if let Err(e) = plane_strip_bounds_kept(k, surface, surf_domain, min, max) {
+        if std::iter::successors(Some(&e), |e| e.cause()).any(SolidError::is_cancelled) {
+            return Err(e);
+        }
     }
+    Ok((*min, *max) != asked)
 }
 
 /// [`keep_plane_strip_boundaries_apart`] with every error passed on.

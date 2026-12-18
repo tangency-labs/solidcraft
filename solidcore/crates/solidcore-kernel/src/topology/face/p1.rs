@@ -2026,7 +2026,9 @@ fn shrink_geometry_notifying(
     }
 
     // Not upstream (solidcraft#32125): a plane keeps its own bounds across a face too thin
-    // for `SmSurface` test #6, as in the B-rep's shrink
+    // for `SmSurface` test #6, as in the B-rep's shrink. Its rectangular-trim flag is reset
+    // below: a plane's trim does not keep its parameterization, so its UV trims are removed
+    // with their notice.
     brep_p4::keep_plane_strip_boundaries_apart(k, surface, &surf_domain, &mut min, &mut max)?;
 
     // set the (revised) face domain
