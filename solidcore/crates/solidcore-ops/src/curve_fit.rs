@@ -484,9 +484,7 @@ pub fn rebuild_spline(
                 return Ok(None);
             }
             let d = nurb.derivs(u, side, 1)?;
-            Ok(d.get(1)
-                .copied()
-                .filter(|t| t.length_and_unit().is_some()))
+            Ok(d.get(1).copied().filter(|t| t.length_and_unit().is_some()))
         };
         let (start, end) = (tangent(lo, Side::Right)?, tangent(hi, Side::Left)?);
         let searched = match tolerance {

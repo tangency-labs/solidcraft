@@ -451,6 +451,7 @@ pub use sketch_project::dimension_operands;
 pub(crate) use sketch_project::model_ref;
 pub(crate) use sketch_project::ref_form;
 mod sketch_rational;
+mod sketch_rebuild;
 pub mod sketch_selection;
 mod sketch_store;
 /// What the command family crates (crates/engine-*) use from this module's private ones. Not
@@ -894,6 +895,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(sketch_create::COMMANDS.iter());
     v.extend(sketch_construction::COMMANDS.iter());
     v.extend(sketch_divide::COMMANDS.iter());
+    v.extend(sketch_rebuild::COMMANDS.iter());
     v.extend(sketch_merge_lines::COMMANDS.iter());
     v.extend(sketch_equation::COMMANDS.iter());
     v.extend(sketch_constraints::COMMANDS.iter());

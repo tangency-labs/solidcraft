@@ -30,6 +30,23 @@ pub struct BezierChain {
     pub curve: Result<Curve, CurveRefused>,
 }
 
+/// A spline to rebuild ([`Curves::rebuild_spline`]): a record spline as it is, or polynomial
+/// Bézier pieces of one degree end to end (each its control points), which are joined exactly
+/// first, each next piece on the knot width that keeps the speed through its joint.
+#[derive(Clone, Copy, Debug)]
+pub enum SplineSource<'a> {
+    Curve(&'a Curve),
+    Pieces(&'a [Vec<[f64; 3]>]),
+}
+
+/// What [`Curves::rebuild_spline`] gives: the rebuilt spline and its certified bound, or the
+/// bound the most control points allowed reach when it is past the tolerance asked.
+#[derive(Clone, Debug, PartialEq)]
+pub enum RebuiltSpline {
+    Built { curve: Curve, bound: f64 },
+    PastTolerance { bound: f64 },
+}
+
 /// A rational B-spline borrowed for a continuous gap query.
 #[derive(Clone, Copy, Debug)]
 pub struct RationalCurveRef<'a> {
@@ -246,6 +263,12 @@ pub trait Curves: Backend {
         start: Option<[f64; 3]>,
         end: Option<[f64; 3]>,
     ) -> Result<(Curve, f64), CurveRefused>;
+    /// `source` rebuilt as a clamped spline of `degree` on `[0, 1]` through its ends, from degree 2
+    /// leaving and reaching them along its own tangents (a closed curve closes tangent): with as
+    /// few control points as keep it within `tolerance` at every parameter, at most `most`, or
+    /// with no tolerance with `most` of them; and the certified bound of how far it is from
+    /// `source`. Refused for a rational source, whose refit has no certified bound yet.
+    fn rebuild_spline(&self, source: SplineSource<'_>, degree: usize, tolerance: Option<f64>, most: usize) -> Result<RebuiltSpline, CurveRefused>;
     /// Splines through `p` (closed when `periodic`), each at most `limit` points.
     fn fit_splines(&self, p: &[Vec2], periodic: bool, limit: usize) -> Result<Vec<PlanarSpline>, CurveRefused>;
     /// Whether `n` control points of `degree` with explicit clamped `knots` and positive `weights`

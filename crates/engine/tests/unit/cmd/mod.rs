@@ -282,6 +282,11 @@ pub(crate) mod sketch_project {
     mod side_tests;
 }
 #[path = "."]
+pub(crate) mod sketch_rebuild {
+    #[path = "sketch_rebuild_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod surface_offset_curve {
     #[path = "surface_offset_curve_tests.rs"]
     mod tests;

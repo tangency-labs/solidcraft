@@ -343,7 +343,11 @@ fn dense_sine() -> Curve {
     let pts: Vec<[f64; 3]> = (0..=200)
         .map(|i| {
             let t = f64::from(i) / 200.0;
-            [50.0 * t, 5.0 * det::sin(4.0 * std::f64::consts::PI * t), 0.0]
+            [
+                50.0 * t,
+                5.0 * det::sin(4.0 * std::f64::consts::PI * t),
+                0.0,
+            ]
         })
         .collect();
     ep_curve(&pts, 3).unwrap().0
@@ -352,7 +356,11 @@ fn dense_sine() -> Curve {
 /// The unit direction of `c`'s first leg (`end` false) or last leg.
 fn end_leg(c: &Curve, end: bool) -> [f64; 3] {
     let (_, p) = spline(c);
-    let (a, b) = if end { (p[p.len() - 2], p[p.len() - 1]) } else { (p[0], p[1]) };
+    let (a, b) = if end {
+        (p[p.len() - 2], p[p.len() - 1])
+    } else {
+        (p[0], p[1])
+    };
     let d = [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let l = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
     [d[0] / l, d[1] / l, d[2] / l]
@@ -374,12 +382,19 @@ fn a_dense_spline_is_rebuilt_with_few_points_ends_and_end_tangents_kept() {
     assert!(p.len() <= 31, "{} control points", p.len());
     assert!(bound <= 0.01, "{bound}");
     assert_eq!(p[0], [0.0, 0.0, 0.0]);
-    assert!((p[p.len() - 1][0] - 50.0).abs() < 1e-12 && p[p.len() - 1][1].abs() < 1e-12, "{:?}", p[p.len() - 1]);
+    assert!(
+        (p[p.len() - 1][0] - 50.0).abs() < 1e-12 && p[p.len() - 1][1].abs() < 1e-12,
+        "{:?}",
+        p[p.len() - 1]
+    );
     // held to the source's own end tangents (its end legs: a clamped spline leaves along its
     // first leg), within the kernel's angle zero, a ten-thousandth of a degree (1.75e-6 rad)
     for end in [false, true] {
         let (got, want) = (end_leg(&rebuilt, end), end_leg(&source, end));
-        assert!((got[0] - want[0]).abs() < 2e-6 && (got[1] - want[1]).abs() < 2e-6, "{got:?} {want:?}");
+        assert!(
+            (got[0] - want[0]).abs() < 2e-6 && (got[1] - want[1]).abs() < 2e-6,
+            "{got:?} {want:?}"
+        );
     }
 }
 
@@ -410,7 +425,9 @@ fn a_closed_spline_is_rebuilt_closed_and_tangent_at_its_seam() {
         })
         .collect();
     ring.push(ring[0]);
-    let source = ep_curve_with_ends(&ring, 3, Some([0.0, 1.0, 0.0]), Some([0.0, 1.0, 0.0])).unwrap().0;
+    let source = ep_curve_with_ends(&ring, 3, Some([0.0, 1.0, 0.0]), Some([0.0, 1.0, 0.0]))
+        .unwrap()
+        .0;
     let (rebuilt, bound) = rebuild_spline(&source, 3, Some(1e-3), 500).unwrap();
     assert!(bound <= 1e-3, "{bound}");
     let (_, p) = spline(&rebuilt);
@@ -438,12 +455,22 @@ fn rebuild_spline_refuses_what_it_cannot_do() {
         (3, None, 5000),
         (3, None, 3),
     ] {
-        assert!(rebuild_spline(&source, degree, tol, most).is_err(), "{degree} {tol:?} {most}");
+        assert!(
+            rebuild_spline(&source, degree, tol, most).is_err(),
+            "{degree} {tol:?} {most}"
+        );
     }
     let w = std::f64::consts::FRAC_1_SQRT_2;
     let quarter = Curve::RationalSpline {
         knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
-        homogeneous: vec![[10.0, 0.0, 0.0, 1.0], [10.0 * w, 10.0 * w, 0.0, w], [0.0, 10.0, 0.0, 1.0]],
+        homogeneous: vec![
+            [10.0, 0.0, 0.0, 1.0],
+            [10.0 * w, 10.0 * w, 0.0, w],
+            [0.0, 10.0, 0.0, 1.0],
+        ],
     };
-    assert!(matches!(rebuild_spline(&quarter, 3, Some(0.01), 500), Err(Error::Unsupported(_))));
+    assert!(matches!(
+        rebuild_spline(&quarter, 3, Some(0.01), 500),
+        Err(Error::Unsupported(_))
+    ));
 }
