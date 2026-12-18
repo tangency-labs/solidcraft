@@ -517,7 +517,7 @@ impl Canvas<'_> {
                 crate::viewport::select(app, Some(pick(self.drawing.id, hit.object)), false, false);
             }
             // One dimension's text snaps as it goes ([`TextSnap`]).
-            state.snap = (hit.kind == ObjectKind::Dimension).then(|| TextSnap::ask(app, hit.object, pointer)).flatten();
+            state.snap = (hit.kind == ObjectKind::Dimension).then(|| TextSnap::ask(app, hit.object, pointer, Vec2::ZERO)).flatten();
             self.begin_preview(app, vec![(dragged(&hit), Vec2::ZERO)], pointer);
         } else if tool {
             // Nothing else of the sheet's own with the tool in hand: its clicks are picks.
@@ -567,11 +567,13 @@ impl Canvas<'_> {
                     let free = ui.input(|input| input.modifiers.alt);
                     let to = state.snap.as_mut().map_or(paper, |snap| snap.pointer(paper, self.at, free));
                     crate::dim_view::drag_to(app, to);
-                    // Moved across what it measures, its line snaps on that side: asked again where it is now.
+                    // Moved across what it measures, its line snaps on that side: asked again where it is now,
+                    // with the way the sheet shows but hasn't moved yet.
                     if let Some(old) = state.snap.take_if(|snap| snap.crossed(paper))
                         && let Some(crate::dim_view::Dragged::Drawing(id)) = crate::dim_view::dragged()
                     {
-                        state.snap = TextSnap::ask(app, id, paper).map(|fresh| old.asked_again(fresh));
+                        let unmoved = crate::dim_view::preview().map_or(Vec2::ZERO, |(_, way, _)| way);
+                        state.snap = TextSnap::ask(app, id, paper, unmoved).map(|fresh| old.asked_again(fresh));
                     }
                 }
                 if let Some(snap) = &state.snap {

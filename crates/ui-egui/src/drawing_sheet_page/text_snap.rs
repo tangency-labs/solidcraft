@@ -34,9 +34,10 @@ pub(crate) struct TextSnap {
 }
 
 impl TextSnap {
-    /// Placed dimension `id`'s snaps for a drag pressed at `press`; none for a dimension without any.
-    pub(crate) fn ask(app: &mut SolveApp, id: u64, press: Vec2) -> Option<TextSnap> {
-        let read = app.run("drawing.dimension.snaps", json!({"dimension": encode(id)})).ok()?;
+    /// Placed dimension `id`'s snaps for a drag pressed at `press`, once it moves `by` the way the
+    /// drag has taken it without moving it yet; none for a dimension without any.
+    pub(crate) fn ask(app: &mut SolveApp, id: u64, press: Vec2, by: Vec2) -> Option<TextSnap> {
+        let read = app.run("drawing.dimension.snaps", json!({"dimension": encode(id), "by_mm": [by.x, by.y]})).ok()?;
         TextSnap::of_reply(&read, press)
     }
 

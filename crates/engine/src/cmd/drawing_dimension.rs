@@ -1534,7 +1534,18 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
 fn snaps(s: &mut Session, p: &Value) -> Result<Value> {
     let request: SnapsParams = crate::schema::read(SNAPS, p)?;
     let id = request.dimension.0;
-    let d = s.drawing(SNAPS)?.clone();
+    let mut d = s.drawing(SNAPS)?.clone();
+    d.dimension(id).ok_or_else(|| no_dimension(SNAPS, id))?;
+    // A drag the sheet shows where it goes hasn't moved it: asked where its way so far puts it, placed
+    // as `drawing.object.move` places it, on a copy.
+    if let Some([x, y]) = request.by_mm.filter(|&way| way != [0.0, 0.0])
+        && let Some(placed) = d.dimensions.iter().position(|o| o.id == id)
+    {
+        let (offset_mm, text) = DimensionDrag::of(s, &d, id, SNAPS)?.place(Vec2::new(x, y))?;
+        if let Some(there) = d.dimensions.get_mut(placed) {
+            (there.offset_mm, there.text) = (offset_mm, text);
+        }
+    }
     let dimension = d.dimension(id).ok_or_else(|| no_dimension(SNAPS, id))?;
     let found = if text_dragged_along_a_line(&dimension.kind) { snaps_on_sheet(s, &d, dimension)? } else { None };
     let list = |snaps: &[Snap]| snaps.iter().copied().map(snap_result).collect();

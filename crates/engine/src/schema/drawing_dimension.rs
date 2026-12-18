@@ -713,6 +713,11 @@ pub struct InspectParams {
 #[schemars(deny_unknown_fields)]
 pub struct SnapsParams {
     pub dimension: DimensionIdParam,
+    /// How far, `[x, y]` in millimetres of paper, a drag has taken its text without moving it yet (a
+    /// drag the sheet shows where it goes): the snaps are those it has once `drawing.object.move`
+    /// moves it that far. Left out, or `[0, 0]`: where it is.
+    #[serde(default)]
+    pub by_mm: Option<[f64; 2]>,
 }
 
 /// One place a dragged dimension's text snaps to (#29986).

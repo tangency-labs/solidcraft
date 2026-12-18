@@ -5866,6 +5866,28 @@ fn a_dimension_alone_snaps_to_the_part_offset_and_its_middle() {
     assert_eq!(snaps["extensions_mm"].as_array().map(Vec::len), Some(2), "{snaps}");
 }
 
+/// A drag the sheet shows where it goes hasn't moved its dimension: asked with the way so far
+/// (`by_mm`), its snaps are those it has once moved that far, across the part as well, and asking
+/// moves nothing.
+#[test]
+fn a_dimension_asked_with_its_way_so_far_snaps_where_the_move_puts_it() {
+    let (mut s, view) = front_view();
+    let id = top_edge(&mut s, view, 23.0);
+    // Far enough down to take its line under the part, and a short way along. Both place it with
+    // the same arithmetic, so the answers are the same to the bit.
+    for way in [[0.0, -60.0], [7.5, 2.0]] {
+        let (undo, before) = (s.undo.len(), s.drawing(SNAPS).unwrap().clone());
+        let asked = s.execute(SNAPS, &json!({"dimension": id, "by_mm": way})).unwrap();
+        assert_eq!(s.undo.len(), undo, "asking takes no undo step");
+        assert!(s.drawing(SNAPS).unwrap() == &before, "asking moves nothing");
+        run(&mut s, "drawing.object.move", json!({"objects": [id], "by_mm": way}));
+        assert_eq!(asked, snaps_of(&mut s, &id), "by {way:?}");
+        run(&mut s, "edit.undo", json!({}));
+    }
+    let still = s.execute(SNAPS, &json!({"dimension": id, "by_mm": [0, 0]})).unwrap();
+    assert_eq!(still, snaps_of(&mut s, &id), "[0, 0] is where it is");
+}
+
 /// A dimension being placed snaps where it will once placed, beside the same neighbours; asking
 /// adds nothing and takes no undo step.
 #[test]
@@ -5950,7 +5972,14 @@ fn a_chain_has_no_snaps_and_a_bad_request_is_refused() {
     let chain = add(&mut s, view, json!({"chain": {"points": [[0, 0, 0], [80, 0, 0], [80, 0, 30]]}}))["dimension"].clone();
     let snaps = snaps_of(&mut s, &chain);
     assert_eq!((snaps["across"].as_array().map(Vec::len), snaps["along"].as_array().map(Vec::len)), (Some(0), Some(0)), "{snaps}");
-    for bad in [json!({}), json!({"dimension": "nope"}), json!({"dimension": ids::encode(987_654)}), json!({"dimension": chain, "extra": 1})] {
+    for bad in [
+        json!({}),
+        json!({"dimension": "nope"}),
+        json!({"dimension": ids::encode(987_654)}),
+        json!({"dimension": chain, "extra": 1}),
+        json!({"dimension": chain, "by_mm": [1]}),
+        json!({"dimension": chain, "by_mm": "far"}),
+    ] {
         let refused = s.execute(SNAPS, &bad).err().map(|e| e.to_string());
         assert!(refused.as_deref().is_some_and(|why| why.contains(SNAPS)), "{bad}: {refused:?}");
     }
