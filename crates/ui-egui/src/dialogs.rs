@@ -8082,6 +8082,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 ok = false;
                 enter = false;
                 cancel = false;
+                // The window's own close waits for the answer too: without this, `cancel |= !keep`
+                // below would still cancel the dialog and drop its draft (#34244 review).
+                keep = true;
                 window_keys.typed = false;
             }
         }
