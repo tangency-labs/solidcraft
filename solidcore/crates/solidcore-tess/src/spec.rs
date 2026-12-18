@@ -3,6 +3,8 @@
 //! Delaunay with an equilateral lattice of seeds, refinement for sag and side length, and
 //! Ruppert shaping; it is slow by design.
 
+use std::collections::{BTreeSet, HashMap};
+
 use solidcore_record::{Vec3, brep};
 
 use crate::hash::BitsMap;
@@ -280,6 +282,8 @@ impl TessPlan {
             shared.insert(key(p), id);
             Ok(id)
         };
+        // The triangles with every corner on a face's boundary: the only ones a twin can have.
+        let mut rims = Vec::new();
         for (f, res) in self.faces.iter().zip(evaluated) {
             let (positions, failure) = match res {
                 Ok(pair) => pair,
@@ -310,11 +314,15 @@ impl TessPlan {
             for t in &f.triangles {
                 let corner = |i: u32| ids.get(i as usize).copied();
                 if let (Some(a), Some(b), Some(c)) = (corner(t[0]), corner(t[1]), corner(t[2])) {
+                    if t.iter().all(|&i| (i as usize) < f.fixed.len()) {
+                        rims.push(out.triangles.len());
+                    }
                     out.triangles.push([a, b, c]);
                     out.tri_face.push(f.face);
                 }
             }
         }
+        cancel_twins(&mut out, &rims);
         for e in &self.edges {
             let line = e
                 .iter()
@@ -324,6 +332,59 @@ impl TessPlan {
         }
         Ok((out, refused))
     }
+}
+
+/// Takes out each pair of triangles of two faces on the same three vertices run opposite ways.
+/// Three nodes of an edge two faces share can lie on one line to within the rounding of each
+/// face's (u, v) (three nodes 0.00001 mm apart at a thin crescent's tip, #33085): each face then
+/// sees the middle node on its own side and fills the sliver between the three. The two copies
+/// bound nothing, and each of their sides is used by the other copy where the faces' other
+/// triangles use it too, so the mesh is closed only without both. `rims`: the triangles with
+/// every corner on a face's boundary, the only ones a face shares with another.
+fn cancel_twins(out: &mut WeldedMesh, rims: &[usize]) {
+    // A triangle by its corners from the smallest, in its own turn.
+    let turned = |t: [u32; 3]| {
+        if t[0] <= t[1] && t[0] <= t[2] {
+            t
+        } else if t[1] <= t[2] {
+            [t[1], t[2], t[0]]
+        } else {
+            [t[2], t[0], t[1]]
+        }
+    };
+    let mut seen: HashMap<[u32; 3], usize> = HashMap::new();
+    let mut gone: BTreeSet<usize> = BTreeSet::new();
+    for &i in rims {
+        let (Some(&t), Some(&face)) = (out.triangles.get(i), out.tri_face.get(i)) else {
+            continue;
+        };
+        let key = turned(t);
+        let twin = [key[0], key[2], key[1]];
+        if let Some(j) = seen
+            .get(&twin)
+            .copied()
+            .filter(|&j| out.tri_face.get(j) != Some(&face))
+        {
+            seen.remove(&twin);
+            gone.insert(i);
+            gone.insert(j);
+            continue;
+        }
+        seen.entry(key).or_insert(i);
+    }
+    if gone.is_empty() {
+        return;
+    }
+    let mut at = 0usize;
+    out.triangles.retain(|_| {
+        at += 1;
+        !gone.contains(&(at - 1))
+    });
+    let mut at = 0usize;
+    out.tri_face.retain(|_| {
+        at += 1;
+        !gone.contains(&(at - 1))
+    });
 }
 
 /// The index of the vertex after `numbered` others, or [`TessError::TooManyVertices`] where a
