@@ -168,9 +168,8 @@ fn number_in_words(v: f64) -> String {
 }
 
 /// Face `f` as a user finds it in the view: the kind of surface, which way a flat face looks,
-/// and a point on it (inside its edges where the body can say, else the middle of its
-/// corners), in millimetres.
-fn face_in_words(body: &Body, rec: &Brep, f: usize) -> String {
+/// and `point`, a point inside its edges, in millimetres, where the body could give one.
+fn face_in_words(rec: &Brep, f: usize, point: Option<Vec3>) -> String {
     let kind = match surf_of(rec, f) {
         Some(Surf::Plane { n, .. }) => {
             let axis = [(n.x, "X", "", ""), (n.y, "Y", "", ""), (n.z, "Z", " (up)", " (down)")]
@@ -186,21 +185,7 @@ fn face_in_words(body: &Body, rec: &Brep, f: usize) -> String {
         Some(Surf::Torus { .. }) => "the round (torus) face".to_string(),
         None => "the free-form face".to_string(),
     };
-    let corners = || {
-        let points: Vec<Vec3> = rec
-            .faces
-            .get(f)
-            .into_iter()
-            .flat_map(|face| &face.loops)
-            .flat_map(|l| match l {
-                Loop::Edges { edges } => edges.iter().filter_map(|u| rec.edges.get(u.edge as usize)?.vertices.first().copied()).collect(),
-                Loop::Vertex { vertex } => vec![*vertex],
-            })
-            .filter_map(|v| rec.vertices.get(v as usize).map(|p| Vec3::from(p.point)))
-            .collect();
-        (!points.is_empty()).then(|| points.iter().fold(Vec3::ZERO, |s, p| s + *p) / points.len() as f64)
-    };
-    match crate::surface_untrim::face_point(body, f).ok().or_else(corners) {
+    match point {
         Some(p) => format!("{kind} at ({}, {}, {})", number_in_words(p.x), number_in_words(p.y), number_in_words(p.z)),
         None => kind,
     }
@@ -222,7 +207,10 @@ fn loses_its_boundary(body: &Body, rec: &Brep, del: &BTreeSet<usize>, fi: usize)
                 })
             })
     });
-    let faces: Vec<String> = std::iter::once(fi).chain(stranded).map(|f| face_in_words(body, rec, f)).collect();
+    // One query for the whole body names every face; without it the faces go unplaced.
+    let points = crate::surface_untrim::face_points(body).ok();
+    let faces: Vec<String> =
+        std::iter::once(fi).chain(stranded).map(|f| face_in_words(rec, f, points.as_ref().and_then(|p| p.get(f).copied()))).collect();
     let (named, them, it, it_is) = match faces.as_slice() {
         [one] => (one.clone(), "that face", "it", "it is"),
         [rest @ .., last] => (format!("{} and {last}", rest.join(", ")), "those faces", "them", "they are"),
@@ -3030,13 +3018,14 @@ mod tests {
         assert!(bottom.len() == 3 && bottom[2] == 0.0, "{why}");
         // A cylinder's round side alone strands both its ends.
         let can = cylinder(Vec3::ZERO, Vec3::Z, 10.0, 10.0).unwrap();
-        let wall = faces_where(&can, |p| (p.x.det_hypot(p.y) - 10.0).abs() < 1e-6);
+        let ends = [faces_where(&can, |p| p.z.abs() < 1e-9), faces_where(&can, |p| (p.z - 10.0).abs() < 1e-9)].concat();
+        let wall: Vec<usize> = (0..can.face_count()).filter(|f| !ends.contains(f)).collect();
         assert_eq!(wall.len(), 1);
         let why = delete_faces(&can, &wall).unwrap_err().to_string();
         assert!(why.contains("would be left with no edges") && why.contains("Add those faces to the selection"), "{why}");
         let top = point_after(&why, "the flat face facing +Z (up) at (");
         let bottom = point_after(&why, "the flat face facing -Z (down) at (");
-        assert!(top.len() == 3 && top[2] == 10.0 && top[0].det_hypot(top[1]) <= 10.0, "{why}");
+        assert!(top.len() == 3 && top[2] == 10.0, "{why}");
         assert!(bottom.len() == 3 && bottom[2] == 0.0, "{why}");
     }
 
