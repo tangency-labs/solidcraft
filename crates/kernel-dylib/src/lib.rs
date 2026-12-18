@@ -962,6 +962,47 @@ impl HeldKernel for DylibKernel {
         self.one(op::PLANAR_FACES, &[], &(loops,))
     }
 
+    fn sweep(
+        &self,
+        plane: &solidcraft_kernel_api::Plane,
+        region: &solidcraft_kernel_api::Region2,
+        path: &[solidcraft_kernel_api::PathSpan],
+        options: &solidcraft_kernel_api::SweepOptions,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let path: Vec<WirePath> = path.iter().map(WirePath::from).collect();
+        self.one(op::SWEEP, &[], &(plane, region, path, options))
+    }
+
+    fn sweep_sheet(
+        &self,
+        plane: &solidcraft_kernel_api::Plane,
+        chains: &[Vec<solidcraft_kernel_api::Seg2>],
+        path: &[solidcraft_kernel_api::PathSpan],
+        options: &solidcraft_kernel_api::SweepOptions,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        let path: Vec<WirePath> = path.iter().map(WirePath::from).collect();
+        self.one(op::SWEEP_SHEET, &[], &(plane, chains, path, options))
+    }
+
+    fn sweep_points(
+        &self,
+        plane: &solidcraft_kernel_api::Plane,
+        region: &solidcraft_kernel_api::Region2,
+        path: &solidcraft_kernel_api::PointPath,
+        options: &solidcraft_kernel_api::SweepOptions,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        self.one(op::SWEEP_POINTS, &[], &(plane, region, solidcraft_kernel_abi_export::wire::point_path(path), options))
+    }
+
+    fn sweep_helix(
+        &self,
+        plane: &solidcraft_kernel_api::Plane,
+        region: &solidcraft_kernel_api::Region2,
+        helix: &solidcraft_kernel_api::Helix<'_>,
+    ) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        self.one(op::SWEEP_HELIX, &[], &(plane, region, solidcraft_kernel_abi_export::wire::Helix::from(helix)))
+    }
+
     fn ball(
         &self,
         center: [f64; 3],
@@ -1419,8 +1460,27 @@ fn cbor<T: serde::Serialize + ?Sized>(v: &T) -> Vec<u8> {
 }
 
 /// An answer's CBOR, read as `T`; one that does not read is the library's error.
+///
+/// The bodies and objects an unread answer handed out are released by the library
+/// (`abandon_handed`), so none leaks. Call it right after the call, on the same thread.
 fn uncbor<T: serde::de::DeserializeOwned>(lib: &Lib, bytes: &[u8]) -> Result<T, BackendError> {
-    ciborium::from_reader(bytes).map_err(|e| BackendError::Failed(format!("kernel library {}: an answer that does not read: {e}", lib.name)))
+    ciborium::from_reader(bytes).map_err(|e| {
+        // SAFETY: the table's function, on the thread of the call whose answer this is.
+        unsafe { (lib.table.abandon_handed)() };
+        BackendError::Failed(format!("kernel library {}: an answer that does not read: {e}", lib.name))
+    })
+}
+
+/// Operation `which` across the table with its answer read as `T` whatever the operation's own
+/// answer: for tests of an answer that does not read.
+#[doc(hidden)]
+pub fn call_reading_as<T: serde::de::DeserializeOwned>(
+    k: &DylibKernel,
+    which: u32,
+    bodies: &[&dyn HeldBody],
+    args: &(impl serde::Serialize + ?Sized),
+) -> Option<Result<T, BackendError>> {
+    k.call(which, bodies, args, None)
 }
 
 impl DylibBody {
@@ -1498,11 +1558,19 @@ struct DylibObj {
     obj: *mut SckObj,
 }
 
-// SAFETY: the library's objects are its kernel's queries and curves, asked from one thread at a
-// time through `&self` as the traits ask them; the handle is only passed back to it.
-unsafe impl Send for DylibObj {}
-// SAFETY: as for Send.
-unsafe impl Sync for DylibObj {}
+// A `DylibObj` is neither Send nor Sync (its raw pointer): a body's queries object stands for the
+// kernel's `HeldQueries`, which need be neither, so it stays on the thread that opened it. A
+// curve's object stands for the kernel's `HeldCurve`, which is Send + Sync, so [`CurveObj`] is.
+
+/// A curve object: the library's `Box<dyn HeldCurve>`, which is Send + Sync.
+#[derive(Debug)]
+struct CurveObj(DylibObj);
+
+// SAFETY: the object is the kernel's `HeldCurve` (Send + Sync by the trait's bounds), reached only
+// through the library's `curve_eval` and `obj_release` with its handle.
+unsafe impl Send for CurveObj {}
+// SAFETY: as for Send: `HeldCurve` is Sync, and `curve_eval` takes it by shared reference.
+unsafe impl Sync for CurveObj {}
 
 impl Drop for DylibObj {
     fn drop(&mut self) {
@@ -1540,7 +1608,7 @@ struct DylibCurve {
     interval: [f64; 2],
     kind: HeldCurveKind,
     exact: Option<EdgeExact>,
-    obj: std::sync::OnceLock<Option<DylibObj>>,
+    obj: std::sync::OnceLock<Option<CurveObj>>,
 }
 
 impl DylibCurve {
@@ -1551,12 +1619,12 @@ impl DylibCurve {
             .get_or_init(|| {
                 let got: Result<u64, BackendError> =
                     ask_body(&self.body.lib, self.body.handle, std::ptr::null(), query::EDGE_CURVE_OBJECT, &cbor(&(self.edge,)))?;
-                got.ok().map(|o| DylibObj { lib: self.body.lib.clone(), obj: o as usize as *mut SckObj })
+                got.ok().map(|o| CurveObj(DylibObj { lib: self.body.lib.clone(), obj: o as usize as *mut SckObj }))
             })
             .as_ref()?;
         let mut out = [0.0; 3];
         // SAFETY: the table's function with this library's curve object and a writable out.
-        (unsafe { (obj.lib.table.curve_eval)(obj.obj, t, tangent, &raw mut out) } == status::OK).then_some(out)
+        (unsafe { (obj.0.lib.table.curve_eval)(obj.0.obj, t, tangent, &raw mut out) } == status::OK).then_some(out)
     }
 }
 
@@ -1663,7 +1731,7 @@ impl HeldQueries for DylibQueries {
 
 // --- Every other operation, by number ([`op`]) ----------------------------------------------------
 
-use solidcraft_kernel_abi_export::wire::{Record, SplitTool, TrimKeep as WireKeep};
+use solidcraft_kernel_abi_export::wire::{PathSpan as WirePath, Record, SplitTool, TrimKeep as WireKeep};
 
 /// A split tool's owned form, and the body it names (after the call's first `first` bodies).
 fn split_tool<'a>(tool: &solidcraft_kernel_api::HeldSplitTool<'a>, first: usize) -> (SplitTool, Option<&'a dyn HeldBody>) {

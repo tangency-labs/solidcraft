@@ -162,6 +162,7 @@ fn table(name: &'static str, version: &'static str, build: &'static str) -> SckK
         obj_release,
         curve_eval,
         kernel_call,
+        abandon_handed,
     }
 }
 
@@ -334,7 +335,49 @@ unsafe extern "C" fn bytes_free(bytes: SckBytes) {
 
 /// A body handed to the host; freed by [`body_release`].
 fn body_out(body: Arc<dyn HeldBody>) -> *mut SckBody {
+    LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     Box::into_raw(Box::new(body)).cast::<SckBody>()
+}
+
+/// Handles handed to the host and not yet released: bodies and objects.
+static LIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// How many handles (bodies and objects) the host holds now. For tests: every handle comes back.
+#[doc(hidden)]
+#[must_use]
+pub fn live_handles() -> usize {
+    LIVE.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A handle a CBOR answer handed out ([`HANDED`]).
+enum Handed {
+    Body(*mut SckBody),
+    Obj(*mut SckObj),
+}
+
+thread_local! {
+    /// The handles the last call on this thread handed out inside its CBOR answer: what
+    /// [`abandon_handed`] releases when the host cannot read that answer, so none leaks.
+    static HANDED: std::cell::RefCell<Vec<Handed>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// A new call starts: the last call's answer was read.
+fn handed_reset() {
+    HANDED.with(|h| h.borrow_mut().clear());
+}
+
+/// The host could not read the last answer of this thread's call: the handles in it are
+/// released, as the host would have released them.
+unsafe extern "C" fn abandon_handed() {
+    let handed = HANDED.with(|h| std::mem::take(&mut *h.borrow_mut()));
+    for h in handed {
+        match h {
+            // SAFETY: handles this thread's last call made and the host never took.
+            Handed::Body(b) => unsafe { body_release(b) },
+            // SAFETY: as for the bodies.
+            Handed::Obj(o) => unsafe { obj_release(o) },
+        }
+    }
 }
 
 /// The body behind a handle the host passed back.
@@ -350,6 +393,7 @@ unsafe extern "C" fn body_release(body: *mut SckBody) {
     if !body.is_null() {
         // SAFETY: made by `body_out`; the host releases each handle once.
         drop(unsafe { Box::from_raw(body.cast::<Arc<dyn HeldBody>>()) });
+        LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -479,6 +523,7 @@ impl From<BackendError> for Fail {
 /// Runs `f`, catching a panic, and writes an error's message to `err`. A body question: never
 /// stopped mid-call.
 fn guard(call: &str, err: *mut SckBytes, f: impl FnOnce() -> Result<(), Fail>) -> SckStatus {
+    handed_reset();
     finish(call, err, catch_unwind(AssertUnwindSafe(|| at_host_rigor(f))))
 }
 
@@ -517,6 +562,7 @@ fn at_host_rigor<R>(f: impl FnOnce() -> R) -> R {
 
 /// [`guard`] for an operation: run under the host's stop over the call ([`stoppable`]).
 fn guard_op(call: &str, err: *mut SckBytes, f: impl FnOnce() -> Result<(), Fail>) -> SckStatus {
+    handed_reset();
     let ran = catch_unwind(AssertUnwindSafe(|| {
         at_host_rigor(|| stoppable(f))
             .unwrap_or_else(|| Err(Fail::Error(BackendError::Failed(format!("{call}: the kernel's stop did not run the call")))))
@@ -911,7 +957,9 @@ fn given<T: serde::Serialize>(out: *mut SckBytes, v: T) -> Result<(), Fail> {
 
 /// A body handed out in an answer: its handle as a number.
 fn body_number(body: Arc<dyn HeldBody>) -> u64 {
-    body_out(body) as usize as u64
+    let b = body_out(body);
+    HANDED.with(|h| h.borrow_mut().push(Handed::Body(b)));
+    b as usize as u64
 }
 
 /// What an object handle stands for. A body's queries borrow the body, so the object holds the
@@ -922,7 +970,10 @@ enum Obj {
 }
 
 fn obj_number(obj: Obj) -> u64 {
-    Box::into_raw(Box::new(obj)) as usize as u64
+    LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let o = Box::into_raw(Box::new(obj)).cast::<SckObj>();
+    HANDED.with(|h| h.borrow_mut().push(Handed::Obj(o)));
+    o as usize as u64
 }
 
 /// `body`'s queries, held with the body they borrow.
@@ -1247,6 +1298,7 @@ unsafe extern "C" fn obj_release(obj: *mut SckObj) {
     if !obj.is_null() {
         // SAFETY: made by `obj_number`; the host releases each handle once.
         drop(unsafe { Box::from_raw(obj.cast::<Obj>()) });
+        LIVE.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -1271,6 +1323,124 @@ pub mod wire {
     pub enum TrimKeep {
         Side(Vec3),
         Regions(Vec<Vec3>),
+    }
+
+    /// A sweep path's span ([`solidcraft_kernel_api::PathSpan`]); a Bézier span as its
+    /// homogeneous control points `[x·w, y·w, z·w, w]`.
+    #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+    pub enum PathSpan {
+        Line { a: Vec3, b: Vec3 },
+        Arc { a: Vec3, center: Vec3, axis: Vec3, angle: f64 },
+        Curve { plane: Plane, seg: Seg2 },
+        Bezier(Vec<[f64; 4]>),
+    }
+
+    impl From<&solidcraft_kernel_api::PathSpan> for PathSpan {
+        fn from(s: &solidcraft_kernel_api::PathSpan) -> PathSpan {
+            use solidcraft_kernel_api::PathSpan as P;
+            match *s {
+                P::Line { a, b } => PathSpan::Line { a, b },
+                P::Arc { a, center, axis, angle } => PathSpan::Arc { a, center, axis, angle },
+                P::Curve { plane, seg } => PathSpan::Curve { plane, seg },
+                P::Bezier(b) => PathSpan::Bezier(b.ctrl().iter().map(|h| [h.x, h.y, h.z, h.w]).collect()),
+            }
+        }
+    }
+
+    impl PathSpan {
+        /// The span itself; `None` for control points no Bézier span takes.
+        #[must_use]
+        pub fn span(&self) -> Option<solidcraft_kernel_api::PathSpan> {
+            use solidcraft_kernel_api::PathSpan as P;
+            Some(match self {
+                PathSpan::Line { a, b } => P::Line { a: *a, b: *b },
+                PathSpan::Arc { a, center, axis, angle } => P::Arc { a: *a, center: *center, axis: *axis, angle: *angle },
+                PathSpan::Curve { plane, seg } => P::Curve { plane: *plane, seg: *seg },
+                PathSpan::Bezier(ctrl) => {
+                    let ctrl: Vec<solidcraft_kernel_api::HPoint> =
+                        ctrl.iter().map(|&[x, y, z, w]| solidcraft_kernel_api::HPoint { x, y, z, w }).collect();
+                    P::Bezier(solidcraft_kernel_api::SpaceBezier::new(&ctrl)?)
+                }
+            })
+        }
+    }
+
+    /// A piece of a path through points ([`solidcraft_kernel_api::PointPiece`]).
+    #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+    pub enum PointPiece {
+        Polyline(Vec<Vec3>),
+        Spline { fit: Vec<Vec3>, reversed: bool },
+        Spans(Vec<PathSpan>),
+    }
+
+    /// The owned forms of a path through points.
+    #[must_use]
+    pub fn point_path(path: &solidcraft_kernel_api::PointPath) -> Vec<PointPiece> {
+        use solidcraft_kernel_api::PointPiece as P;
+        path.pieces
+            .iter()
+            .map(|p| match p {
+                P::Polyline(v) => PointPiece::Polyline(v.clone()),
+                P::Spline { fit, reversed } => PointPiece::Spline { fit: fit.clone(), reversed: *reversed },
+                P::Spans(s) => PointPiece::Spans(s.iter().map(PathSpan::from).collect()),
+            })
+            .collect()
+    }
+
+    /// A path through points from its owned form; `None` for a span that does not read.
+    #[must_use]
+    pub fn point_path_of(pieces: &[PointPiece]) -> Option<solidcraft_kernel_api::PointPath> {
+        use solidcraft_kernel_api::PointPiece as P;
+        let pieces = pieces
+            .iter()
+            .map(|p| {
+                Some(match p {
+                    PointPiece::Polyline(v) => P::Polyline(v.clone()),
+                    PointPiece::Spline { fit, reversed } => P::Spline { fit: fit.clone(), reversed: *reversed },
+                    PointPiece::Spans(s) => P::Spans(s.iter().map(PathSpan::span).collect::<Option<_>>()?),
+                })
+            })
+            .collect::<Option<_>>()?;
+        Some(solidcraft_kernel_api::PointPath { pieces })
+    }
+
+    /// A helix, its law owned ([`solidcraft_kernel_api::Helix`]).
+    #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+    pub struct Helix {
+        pub origin: Vec3,
+        pub axis: Vec3,
+        pub pitch: f64,
+        pub turns: f64,
+        pub law: Option<Vec<(f64, f64)>>,
+        pub continuous_flanks: bool,
+    }
+
+    impl From<&solidcraft_kernel_api::Helix<'_>> for Helix {
+        fn from(h: &solidcraft_kernel_api::Helix<'_>) -> Helix {
+            Helix {
+                origin: h.origin,
+                axis: h.axis,
+                pitch: h.pitch,
+                turns: h.turns,
+                law: h.law.map(<[_]>::to_vec),
+                continuous_flanks: h.continuous_flanks,
+            }
+        }
+    }
+
+    impl Helix {
+        /// The helix, borrowing its law from here.
+        #[must_use]
+        pub fn helix(&self) -> solidcraft_kernel_api::Helix<'_> {
+            solidcraft_kernel_api::Helix {
+                origin: self.origin,
+                axis: self.axis,
+                pitch: self.pitch,
+                turns: self.turns,
+                law: self.law.as_deref(),
+                continuous_flanks: self.continuous_flanks,
+            }
+        }
     }
 
     /// The record of a body to import, as native record bytes (`SCBREP05`).
@@ -1605,6 +1775,28 @@ unsafe extern "C" fn kernel_call(
             op::CONTINUITY_LEVELS => {
                 let (by,): (solidcraft_kernel_api::Construction,) = a!();
                 given(out, k.continuity_levels(by))
+            }
+            op::SWEEP | op::SWEEP_SHEET => {
+                let bad = || Fail::Error(BackendError::Invalid("a sweep path span that does not read".to_owned()));
+                if which == op::SWEEP {
+                    let (plane, region, path, options): (Plane, Region2, Vec<wire::PathSpan>, solidcraft_kernel_api::SweepOptions) = a!();
+                    let path: Vec<_> = path.iter().map(wire::PathSpan::span).collect::<Option<_>>().ok_or_else(bad)?;
+                    one(out, k.sweep(&plane, &region, &path, &options))
+                } else {
+                    let (plane, chains, path, options): (Plane, Vec<Vec<Seg2>>, Vec<wire::PathSpan>, solidcraft_kernel_api::SweepOptions) = a!();
+                    let path: Vec<_> = path.iter().map(wire::PathSpan::span).collect::<Option<_>>().ok_or_else(bad)?;
+                    one(out, k.sweep_sheet(&plane, &chains, &path, &options))
+                }
+            }
+            op::SWEEP_POINTS => {
+                let (plane, region, path, options): (Plane, Region2, Vec<wire::PointPiece>, solidcraft_kernel_api::SweepOptions) = a!();
+                let path = wire::point_path_of(&path)
+                    .ok_or_else(|| Fail::Error(BackendError::Invalid("a sweep path span that does not read".to_owned())))?;
+                one(out, k.sweep_points(&plane, &region, &path, &options))
+            }
+            op::SWEEP_HELIX => {
+                let (plane, region, helix): (Plane, Region2, wire::Helix) = a!();
+                one(out, k.sweep_helix(&plane, &region, &helix.helix()))
             }
             op::IMPORT => {
                 let (record,): (wire::Record,) = a!();

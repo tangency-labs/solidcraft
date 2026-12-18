@@ -146,6 +146,8 @@ typedef struct {
      * CBOR arguments, the host's "one curve?" question for the call (or NULL), a CBOR answer in out */
     SckStatus (*kernel_call)(uint32_t op, const SckBody *const *bodies, size_t n_bodies, const uint8_t *args, size_t args_len,
                              uint8_t (*pred)(void *ctx, const uint8_t *args, size_t args_len), void *pred_ctx, SckBytes *out, SckBytes *err);
+    /* the host could not read the last CBOR answer of a call on this thread: release the handles it handed out */
+    void (*abandon_handed)(void);
 } SckKernelV1;
 
 typedef const SckKernelV1 *(*SckEntryFn)(uint32_t host_major, uint32_t host_minor, const SckHost *host);

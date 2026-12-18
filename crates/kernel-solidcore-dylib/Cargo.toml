@@ -26,6 +26,7 @@ solidcraft-kernel-solidcore = { workspace = true, features = ["backend-loopback"
 # The test and the bench load this kernel back through the host side and compare it with the same
 # kernel compiled in.
 solidcraft-kernel-dylib = { path = "../kernel-dylib" }
+solidcraft-kernel-abi = { path = "../kernel-abi" }
 
 [[example]]
 name = "dylib_bench"

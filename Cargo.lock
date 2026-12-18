@@ -7406,6 +7406,7 @@ dependencies = [
 name = "solidcraft-kernel-solidcore-dylib"
 version = "0.67.1"
 dependencies = [
+ "solidcraft-kernel-abi",
  "solidcraft-kernel-abi-export",
  "solidcraft-kernel-api",
  "solidcraft-kernel-dylib",

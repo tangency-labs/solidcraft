@@ -333,6 +333,12 @@ pub mod op {
     pub const CONTINUITY_LEVELS: u32 = 61;
     /// `(record bytes: SCBREP05, as a CBOR byte string)` -> `(body, [face id], [edge id])`.
     pub const IMPORT: u32 = 62;
+    /// Sweeps: a path's spans in their owned form (a Bézier span as its homogeneous control
+    /// points `[x·w, y·w, z·w, w]`), a helix with its law owned.
+    pub const SWEEP: u32 = 63;
+    pub const SWEEP_SHEET: u32 = 64;
+    pub const SWEEP_POINTS: u32 = 65;
+    pub const SWEEP_HELIX: u32 = 66;
 }
 
 /// The host's answer to a question a call asks it ([`op`]'s "one curve?"): `ctx` as the host
@@ -570,6 +576,9 @@ pub struct SckKernelV1 {
         out: *mut SckBytes,
         err: Err,
     ) -> SckStatus,
+    /// The host could not read the last CBOR answer of a call on this thread: the bodies and
+    /// objects that answer handed out are released, so none leaks.
+    pub abandon_handed: unsafe extern "C" fn(),
 }
 
 // The table is read-only static data: its pointers are to static strings and functions.
