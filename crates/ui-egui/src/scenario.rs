@@ -222,6 +222,13 @@ impl Drop for Harness {
 fn new_app() -> Box<SolveApp> {
     let mut app = Box::new(SolveApp::new(Session::default(), Services::default()));
     app.preferences.my_library_folder.clear();
+    // Nor does a frame read the developer's own opt-out: a scenario starts with statistics as a
+    // user who set nothing has them (#34469).
+    #[cfg(feature = "usage-stats")]
+    #[cfg(feature = "usage-stats")]
+    {
+        app.usage.env_off = false;
+    }
     app
 }
 
@@ -260,6 +267,10 @@ impl Harness {
         // do. No test here is about the time limit; the engine's and the runtime's tests are.
         #[cfg(test)]
         h.app.session.plugin_state.set_time_limit_clock_stopped(true);
+        // Test-owned plugins folder, empty until a test fills it: never the plugins the developer
+        // has installed, which would join every test's Plugins menu, ribbon and panels. A test
+        // with plugins of its own names their folder (`use_plugins_dir`).
+        h.app.session.plugin_state.plugins_dir = Some(h.dir.join("plugins"));
         WIDTHS.with(|m| m.borrow_mut().clear());
         h.install();
         h.ctx.enable_accesskit();
@@ -412,6 +423,8 @@ impl Harness {
             || crate::pattern_skip::busy(&self.app)
             || !crate::drawing_jobs::idle(&self.app)
             || crate::drawing_workspace::drawing_settings::looking(&self.app)
+            // The Form's source curves: their "Updating preview…" line moves the panel's rows.
+            || crate::forms_prototype::source_curves_busy(&self.app)
             // A step solving, unless the study plays on (a looping study never ends).
             || (crate::motion_study_job::solving(&self.app).is_some() && !crate::dialogs_motion::playing(&self.app))
     }

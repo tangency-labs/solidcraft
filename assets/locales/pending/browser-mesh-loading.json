@@ -1,0 +1,50 @@
+{
+  "en": {
+    "file_load.mesh_cache": "Loading meshes from cache · {done}/{total}",
+    "file_load.mesh_generate": "Generating reference meshes · {done}/{total}",
+    "file_load.mesh_preview": "Displaying coarse geometry",
+    "web.mesh_download": "Downloading {name} · {mb} MB"
+  },
+  "de": {
+    "file_load.mesh_cache": "Lade Netze aus dem Cache · {done}/{total}",
+    "file_load.mesh_generate": "Erzeuge Referenznetze · {done}/{total}",
+    "file_load.mesh_preview": "Grobe Geometrie wird angezeigt",
+    "web.mesh_download": "Lade {name} herunter · {mb} MB"
+  },
+  "he": {
+    "file_load.mesh_cache": "טעינת רשתות מהמטמון · {done}/{total}",
+    "file_load.mesh_generate": "יצירת רשתות ייחוס · {done}/{total}",
+    "file_load.mesh_preview": "הצגת גאומטריה גסה",
+    "web.mesh_download": "הורדת {name} · {mb} MB"
+  },
+  "ar": {
+    "file_load.mesh_cache": "تحميل الشبكات من الذاكرة المؤقتة · {done}/{total}",
+    "file_load.mesh_generate": "إنشاء الشبكات المرجعية · {done}/{total}",
+    "file_load.mesh_preview": "عرض هندسة مبسطة",
+    "web.mesh_download": "تنزيل {name} · {mb} MB"
+  },
+  "ja": {
+    "file_load.mesh_cache": "キャッシュからメッシュを読み込み中 · {done}/{total}",
+    "file_load.mesh_generate": "参照メッシュを生成中 · {done}/{total}",
+    "file_load.mesh_preview": "粗い形状を表示中",
+    "web.mesh_download": "{name} をダウンロード中 · {mb} MB"
+  },
+  "ko": {
+    "file_load.mesh_cache": "캐시에서 메시 불러오는 중 · {done}/{total}",
+    "file_load.mesh_generate": "참조 메시 생성 중 · {done}/{total}",
+    "file_load.mesh_preview": "간략한 형상 표시 중",
+    "web.mesh_download": "{name} 다운로드 중 · {mb} MB"
+  },
+  "vi": {
+    "file_load.mesh_cache": "Đang tải lưới từ bộ nhớ đệm · {done}/{total}",
+    "file_load.mesh_generate": "Đang tạo lưới tham chiếu · {done}/{total}",
+    "file_load.mesh_preview": "Đang hiển thị hình học thô",
+    "web.mesh_download": "Đang tải xuống {name} · {mb} MB"
+  },
+  "zh": {
+    "file_load.mesh_cache": "正在从缓存加载网格 · {done}/{total}",
+    "file_load.mesh_generate": "正在生成参考网格 · {done}/{total}",
+    "file_load.mesh_preview": "正在显示粗略几何体",
+    "web.mesh_download": "正在下载 {name} · {mb} MB"
+  }
+}
