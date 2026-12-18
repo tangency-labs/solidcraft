@@ -118,7 +118,7 @@ fn text_fields(ui: &mut egui::Ui, draft: &mut Draft, context: &Context) {
     ui.horizontal_wrapped(|ui| {
         ui_kit::text(ui, tr!("ui.drawing_dimension_window.symbols"), ui_kit::Text::Inline);
         // The symbols every drawing text's palette offers ([`text_symbols::SYMBOLS`]); the GD&T ones follow.
-        for &(glyph, name) in &super::super::text_symbols::SYMBOLS {
+        for &(glyph, name) in super::super::text_symbols::SYMBOLS {
             if ui_kit::button(ui, glyph, ui_kit::Button::Small).on_hover_text(tr(name)).clicked() {
                 insert(ui.ctx(), line, &mut draft.line, glyph);
             }
