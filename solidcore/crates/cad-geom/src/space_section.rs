@@ -64,6 +64,18 @@ pub fn frame_section(spans: &[PathSpan]) -> Result<FramedSection, FrameRefusal> 
     if !spans.iter().all(evaluates) {
         return Err(FrameRefusal::NotFinite);
     }
+    // A rational span of degree three or more: refused as such, before its area (which has no
+    // rounding bound) is asked.
+    let rational = |s: &PathSpan| {
+        in_space(s).is_some_and(|pieces| {
+            pieces
+                .iter()
+                .any(|p| matches!(p, PathSpan::Bezier(b) if standard(b).is_none()))
+        })
+    };
+    if spans.iter().any(rational) {
+        return Err(FrameRefusal::Rational);
+    }
     let frame = section_frame(spans).ok_or(FrameRefusal::NoArea)?;
     let mut out = FramedSection {
         frame,
@@ -91,12 +103,37 @@ pub fn frame_section(spans: &[PathSpan]) -> Result<FramedSection, FrameRefusal> 
 /// section encloses none: rounding of its curves' points, not an area.
 const AREA: f64 = 1e-12;
 
-/// How much rounding [`section_frame`] counts in a vector area, relative to the sum of the
-/// sizes of its terms ([`vector_area_and_rounding`]): each term is a few products, an arc's
-/// one rotation, a conic's one `acos` or `acosh`, or a Gauss–Legendre sum of 128 samples of
-/// a span's de Casteljau, each within some tens of units in the last place (2.2e-16) of the
-/// size of its own term; 1e-13 is that with room to spare.
-const ROUNDING: f64 = 1e-13;
+/// The unit roundoff of `f64`, u = 2^−53.
+const UNIT_ROUNDOFF: f64 = f64::EPSILON / 2.0;
+
+/// How many rounded operations, as Higham's γ_k = k u / (1 − k u) counts them (Accuracy and
+/// Stability of Numerical Algorithms, §3.1), stand between one term of
+/// [`vector_area_and_rounding`] and its exact value, each relative to that term's size `M`:
+/// - a line, ½ (a − o) × (b − o): two differences and a cross product, γ_4 (a component
+///   x₁y₂ − x₂y₁ of v × w is at most |v| |w|, which `M` is);
+/// - an arc, ½ (reach × chord + axis r² θ): the chord is the radius turned (one `sin_cos`,
+///   three scaled vectors added) less the radius, within γ_9 of 4r; reach = (c − o) + along
+///   within γ_7; the cross product and the swept r² θ add γ_6: under γ_24;
+/// - a conic in closed form: the share's `sqrt`, `acos` or `acosh` and its cancellation (at
+///   most 2.6 times where it is taken) under γ_20, and the products and cross products γ_8;
+/// - a Bézier span by Gauss–Legendre, translated to `o` first: de Casteljau of degree d ≤ 9
+///   for the point and its hodograph, γ_27 each, the quotient rule γ_5, the cross product and
+///   weight γ_4, and 128 samples summed, γ_128: γ_191. Its nodes' own rounding moves each
+///   sample by at most 2u in t, worth under 2u · 612 R² over the span (|f′| ≤ |r′|² + |r| |r″|),
+///   and its remainder is under 1e−20 R² (degree 9, integrand degree 17, on 16 pieces), both
+///   inside the 65 operations' slack of 32 R².
+/// So 256 bounds every kind.
+const TERM_OPS: f64 = 256.0;
+
+/// Higham's γ_k = k u / (1 − k u), infinite where k u reaches one half.
+fn gamma(k: f64) -> f64 {
+    let ku = k * UNIT_ROUNDOFF;
+    if ku < 0.5 {
+        ku / (1.0 - ku)
+    } else {
+        f64::INFINITY
+    }
+}
 
 /// The vector area ½∮ (r − `about`) × dr of `spans`, each in turn: a line's and an arc's in closed
 /// form, a Bézier span's by Gauss–Legendre ([`SpaceBezier::vector_area`]). Of a closed section,
@@ -108,22 +145,29 @@ pub fn vector_area(spans: &[PathSpan], about: Vec3) -> Option<Vec3> {
     vector_area_and_rounding(spans, about).map(|(area, _)| area)
 }
 
-/// [`vector_area`], and the most its rounding can be: [`ROUNDING`] times the sum of the sizes
-/// its terms are computed from (an area can't be told from none within that). A line's term is
-/// at most ½ |a − `about`| |b − `about`|; an arc's is computed from ½ |c − `about` + along|
-/// |chord| and ½ r² |angle|, which cancel to a small area when the arc is flat and its centre
-/// far away; a conic's from ½ |p0 − `about`| |p2 − p0| and ½ share |p1 − p0| |p2 − p0|; a
-/// Bézier span's samples of (r − `about`) × r′ from ½ max |q − `about`| times its control
-/// polygon's length, which bound |r − `about`| and ∫ |r′| (the span lies in the hull of its
-/// control points, and its length is at most its polygon's).
-fn vector_area_and_rounding(spans: &[PathSpan], about: Vec3) -> Option<(Vec3, f64)> {
+/// [`vector_area`], and a proved bound on how far its rounding can take it from the exact vector
+/// area of `spans` as given (an area within it can't be told from none).
+///
+/// Each term k is computed within γ_c M_k of its exact value, each component, c = [`TERM_OPS`],
+/// and is itself at most M_k: ½ |a − o| |b − o| for a line; 3 r (|c − o| + r) + r² |θ| for an
+/// arc of radius r through θ about centre c (the radius turned about the origin, so the
+/// chord's rounding is r's, not the centre's distance from the origin); ½ |p2 − p0|
+/// (|p0 − o| + share |p1 − p0|) for a conic in closed form; 32 R² for a Bézier span by
+/// Gauss–Legendre, R its control points' farthest from o (|r′| ≤ 9 Δ ≤ 18 R for a polynomial
+/// of degree d ≤ 9, Δ the longest leg of its control polygon, and for a conic in standard form
+/// with w in [½, 2], whose D ≥ ¾; the quotient rule's products stay under 36 R; its weights sum
+/// to one half). Summing n terms one after another adds γ_{n−1} Σ |term| (Higham's (4.4)), so
+/// each component is within γ_{n−1} (1 + γ_c) Σ M + γ_c Σ M ≤ γ_{n+c} Σ M of the exact one
+/// (his Lemma 3.3), the vector within √3 of that and its length within a few u more: the
+/// bound is 2 γ_{n+c} Σ M. A rational span of degree three or more, which no section frame
+/// takes, has none (infinite).
+pub(crate) fn vector_area_and_rounding(spans: &[PathSpan], about: Vec3) -> Option<(Vec3, f64)> {
     let mut sum = Vec3::new(0.0, 0.0, 0.0);
     let mut size = 0.0;
+    let mut terms = 0.0;
     let line = |a: Vec3, b: Vec3| {
-        (
-            (a - about).cross(b - about) * 0.5,
-            0.5 * (a - about).len() * (b - about).len(),
-        )
+        let (v, w) = (a - about, b - about);
+        (v.cross(w) * 0.5, 0.5 * v.len() * w.len())
     };
     for s in spans {
         if !evaluates(s) {
@@ -139,54 +183,59 @@ fn vector_area_and_rounding(spans: &[PathSpan], about: Vec3) -> Option<(Vec3, f6
                     angle,
                 } => {
                     // About the axis the radius sweeps r² per radian; its part along the
-                    // axis, and the way from `about` to the centre, sweep the chord.
+                    // axis, and the way from `about` to the centre, sweep the chord. The
+                    // radius is turned about the origin, so the chord is as exact as it is.
                     let v = a - center;
                     let along = axis * v.dot(axis);
                     let across = v - along;
-                    let end = rotate_about(a, center, axis, angle);
-                    let (reach, chord) = (center - about + along, end - a);
+                    let chord = rotate_about(v, Vec3::ZERO, axis, angle) - v;
+                    let (out, r) = (center - about, v.len());
+                    let reach = out + along;
                     (
                         (reach.cross(chord) + axis * (across.dot(across) * angle)) * 0.5,
-                        0.5 * (reach.len() * chord.len() + across.dot(across) * angle.abs()),
+                        3.0 * r * (out.len() + r) + r * r * angle.abs(),
                     )
                 }
-                // In the form whose integral is exact or well conditioned: a span of two
-                // points is its line whatever its weights, one of even weights a
-                // polynomial (exact for Gauss–Legendre at these degrees), a rational
-                // quadratic in standard form ([`conic_vector_area`]). Another rational
-                // span, which a section frame refuses anyway, is integrated as it is.
+                // In the form whose integral is exact to rounding: a span of two points is its
+                // line whatever its weights, one of even weights a polynomial (exact for
+                // Gauss–Legendre at these degrees), a rational quadratic in standard form
+                // ([`conic_vector_area`]). Another rational span, which a section frame
+                // refuses anyway, is integrated as it is, with no bound.
                 PathSpan::Bezier(b) => match standard(&b) {
                     Some(PathSpan::Line { a, b }) => line(a, b),
                     Some(PathSpan::Bezier(even)) => match conic_vector_area(&even, about) {
                         Some(conic) => conic,
-                        None => (even.vector_area(about)?, polygon_size(&even, about)?),
+                        None => bezier_area(&even, about)?,
                     },
-                    _ => (b.vector_area(about)?, polygon_size(&b, about)?),
+                    _ => (b.vector_area(about)?, f64::INFINITY),
                 },
                 PathSpan::Curve { .. } => return None,
             };
             sum += term;
             size += of;
+            terms += 1.0;
         }
     }
-    Some((sum, ROUNDING * size))
+    Some((sum, 2.0 * gamma(terms + TERM_OPS) * size))
 }
 
-/// ½ max |q − `about`| over the control points of `b` times its control polygon's length: a
-/// bound on the size of the samples of ½ (r − `about`) × r′ its vector area adds up. `None` for
-/// a control point that is not finite.
-fn polygon_size(b: &SpaceBezier, about: Vec3) -> Option<f64> {
-    let pts: Vec<Vec3> = b
+/// The vector area of the polynomial span or standard conic `b` about `about` by Gauss–Legendre,
+/// its control points moved by −`about` first (so its rounding is its own size's, not its
+/// distance from the origin), and its size 32 R² for [`vector_area_and_rounding`], R its control
+/// points' farthest from `about`. `None` for a control point that is not finite.
+fn bezier_area(b: &SpaceBezier, about: Vec3) -> Option<(Vec3, f64)> {
+    let moved: Vec<HPoint> = b
         .ctrl()
         .iter()
-        .map(|q| q.project())
+        .map(|q| q.project().map(|p| HPoint::weighted(p - about, q.w)))
         .collect::<Option<_>>()?;
-    let reach = pts.iter().map(|p| (*p - about).len()).fold(0.0, f64::max);
-    let length: f64 = pts
-        .windows(2)
-        .map(|w| w.first().zip(w.last()).map_or(0.0, |(a, b)| a.dist(*b)))
-        .sum();
-    Some(0.5 * reach * length)
+    let reach = moved
+        .iter()
+        .filter_map(|q| q.project())
+        .map(|p| p.len())
+        .fold(0.0, f64::max);
+    let area = SpaceBezier::new(&moved)?.vector_area(Vec3::ZERO)?;
+    Some((area, 32.0 * reach * reach))
 }
 
 /// The vector area ½∫ (r − `about`) × dr of `b` when it is a rational quadratic in standard form
