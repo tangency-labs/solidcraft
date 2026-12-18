@@ -217,6 +217,27 @@ fn borders_grid(k: &Kernel, target: &mut Brep, input: &Inputs) -> Result<bool> {
     Ok(false)
 }
 
+/// A short rail shares its endpoints only with rounds in the same
+/// connected selection. A separate pick keeps its own fit.
+fn connected_rounds<V: Copy + Ord>(ends: &[Vec<V>], at: V) -> Vec<usize> {
+    let mut reached = std::collections::BTreeSet::from([at]);
+    loop {
+        let before = reached.len();
+        for pair in ends {
+            if pair.iter().any(|v| reached.contains(v)) {
+                reached.extend(pair.iter().copied());
+            }
+        }
+        if reached.len() == before {
+            break;
+        }
+    }
+    ends.iter()
+        .enumerate()
+        .filter_map(|(i, pair)| pair.iter().any(|v| reached.contains(v)).then_some(i))
+        .collect()
+}
+
 impl FilletSession<'_> {
     /// Trace a uniform open round from its interior out. At a grid, the
     /// first trace seeds its neighbour and the first incident edge at
@@ -235,10 +256,10 @@ impl FilletSession<'_> {
         let mut links = BTreeMap::<VertexId, Vec<_>>::new();
         for ((&id, pair), input) in ids.iter().zip(ends).zip(inputs) {
             let (Some(input), &[a, b]) = (input, pair.as_slice()) else {
-                return Ok(());
+                continue;
             };
-            if a == b || input.chamfer {
-                return Ok(());
+            if a == b {
+                continue;
             }
             let solver = FilletObject::Solver(id);
             links.entry(a).or_default().push((b, solver, input));
@@ -266,7 +287,7 @@ impl FilletSession<'_> {
                 if start >= at
                     || path.len() < 3
                     || path.iter().any(|(_, input)| {
-                        input.offsets.map(f64::abs) != first.offsets.map(f64::abs)
+                        input.chamfer || input.offsets.map(f64::abs) != first.offsets.map(f64::abs)
                     })
                 {
                     continue;
@@ -425,7 +446,7 @@ impl FilletSession<'_> {
                             "a round's own roll-over decision is not there: one is made for \
                              each round with inputs, and each is taken once",
                             SM_ERR,
-                        ))
+                        ));
                     }
                 }
             } else {
@@ -527,13 +548,25 @@ impl FilletSession<'_> {
                     }
                 }
             }
-        }
-        if grids.iter().any(|g| g.near) {
-            use super::BrepCreationAccess;
             for g in grids.iter().filter(|g| g.near) {
-                refine_grid(k, self.objects.target, g.grid, g.shared)?;
+                let members = connected_rounds(&ends, g.at);
+                if members.iter().any(|&i| {
+                    all_inputs
+                        .get(i)
+                        .and_then(Option::as_ref)
+                        .is_none_or(|input| input.chamfer)
+                }) {
+                    continue;
+                }
+                let selected: std::collections::BTreeSet<_> = members
+                    .iter()
+                    .filter_map(|&i| ids.get(i))
+                    .map(|id| id.0 as usize)
+                    .collect();
+                self.objects.fit_rounds(|i| selected.contains(&i));
+                self.grid_zones
+                    .refine(k, self.objects.target, g.grid, g.shared)?;
             }
-            self.objects.creation_fit_at_part_tolerance()?;
         }
         Ok(())
     }
@@ -1351,39 +1384,93 @@ struct GridEnd {
     shared: bool,
 }
 
-/// A generated tangent grid can still carry the fit zones of the earlier
-/// blends. Resolve its incident boundaries at part precision, but only
-/// where the curves actually meet the common vertex to that precision.
-/// The resulting edges are checked at the tighter tolerance as well.
-fn refine_grid(k: &Kernel, target: &mut Brep, grid: VertexId, shared: bool) -> Result<()> {
-    use crate::topology::vertex;
-    let tol = target.tolerance();
-    // Only narrow the query zones if the existing vertex/edge,
-    // vertex/face and edge/face gaps meet the tighter contract.
-    let mut gaps = Vec::new();
-    if vertex::max_gap_3d(k, target, grid, Some(&mut gaps), Some(tol / 2.))?
-        .is_none_or(|m| !m.gap.length().is_finite() || m.gap.length() > tol / 2.)
-    {
-        return Ok(());
+/// Temporary query zones belong to this session. A failed operation
+/// or preview must give the borrowed body back with its original zones.
+#[derive(Debug, Default)]
+pub(super) struct GridZones {
+    applied: f64,
+    vertices: Vec<(VertexId, f64)>,
+    edges: Vec<(EdgeId, f64)>,
+}
+
+impl GridZones {
+    pub(super) fn restore(&mut self, b: &mut Brep) {
+        let tol = self.applied;
+        for (v, old) in self.vertices.drain(..) {
+            if let Ok(rec) = b.vertex_mut(v) {
+                if rec.tolerance == tol {
+                    rec.tolerance = old;
+                }
+            }
+        }
+        for (e, old) in self.edges.drain(..) {
+            if let Ok(rec) = b.edge_mut(e) {
+                if rec.tolerance == tol {
+                    rec.tolerance = old;
+                }
+            }
+        }
     }
-    let edges = vertex::edges(target, grid, None)?;
-    for &e in &edges {
-        if edge::max_up_dim_gap_3d(k, target, e, false, None)?
-            .max
-            .is_none_or(|m| !m.length().is_finite() || m.length() > tol)
+
+    fn refine(&mut self, k: &Kernel, b: &mut Brep, grid: VertexId, shared: bool) -> Result<()> {
+        use crate::topology::{edgeuse::p3::edge_faces_within, vertex};
+        let tol = b.tolerance();
+        let grid_tol = vertex::tolerance(b, grid)?;
+        if self.applied != 0. && self.applied != tol {
+            return Ok(());
+        }
+        self.applied = tol;
+        if vertex::max_gap_3d(k, b, grid, None, Some(tol / 2.))?
+            .is_none_or(|m| !m.gap.length().is_finite() || m.gap.length() > tol / 2.)
         {
             return Ok(());
         }
-    }
-    if !shared && vertex::tolerance(target, grid)? > tol {
-        vertex::set_tolerance(target, grid, tol, false, false)?;
-    }
-    for e in edges {
-        if edge::tolerance(target, e)? > tol {
-            edge::set_tolerance(target, e, tol, false, false)?;
+        let edges = vertex::edges(b, grid, None)?;
+        for &e in &edges {
+            if edge::tolerance(b, e)? <= tol {
+                continue;
+            }
+            if !edge_faces_within(k, b, e, tol)? {
+                return Ok(());
+            }
+            let (Some(a), Some(z)) = edge::start_end_vertices(b, e)? else {
+                return Ok(());
+            };
+            let Some(curve) = edge::curve(b, e)? else {
+                return Ok(());
+            };
+            let ivl = edge::interval(b, e)?;
+            for (v, param) in [(a, ivl.min()), (z, ivl.max())] {
+                let Some(err) = curve.point_error_bound(param) else {
+                    return Ok(());
+                };
+                let gap = curve
+                    .evaluate_point(k, param)?
+                    .distance(vertex::point(b, v)?)
+                    + 3_f64.sqrt() * err;
+                let zone = if v == grid && !shared {
+                    grid_tol.min(tol)
+                } else {
+                    vertex::tolerance(b, v)?
+                };
+                if !gap.is_finite() || gap > tol + zone {
+                    return Ok(());
+                }
+            }
         }
+        if !shared && grid_tol > tol {
+            self.vertices.push((grid, grid_tol));
+            vertex::set_tolerance(b, grid, tol, false, false)?;
+        }
+        for e in edges {
+            let old = edge::tolerance(b, e)?;
+            if old > tol {
+                self.edges.push((e, old));
+                edge::set_tolerance(b, e, tol, false, false)?;
+            }
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 /// The last sample on a short rail can miss the part on the original
@@ -2756,8 +2843,10 @@ fn departs_line(
     if pieces.is_empty() || !margin.is_finite() || margin < 0. {
         return false;
     }
-    let mut at_grid = false;
+    let mut touched = false;
     for (i, piece) in pieces.iter().enumerate() {
+        let mut contact = None;
+        let mut max_slope = 0.0_f64;
         if piece.h.len() < 2 || !piece.err.is_finite() || piece.err < 0. {
             return false;
         }
@@ -2775,19 +2864,34 @@ fn departs_line(
             if !error.is_finite() || !d.is_finite() {
                 return false;
             }
+            let reach = p.distance(grid) + error;
             if d > margin + error {
+                max_slope = max_slope.max(reach / (d - error));
                 continue;
             }
             let end = (i == 0 && j == 0) || (i + 1 == pieces.len() && j + 1 == piece.h.len());
             // An isolated terminal pole is the solved contact, not a
             // further fit sample. Require strict separation including
             // arithmetic error, or a common end in the grid's zone.
-            let inside = d > error && p.distance(grid) <= margin;
-            let shared = p.distance(grid) <= end_zone && d.abs() <= end_zone;
-            if !end || at_grid || !(inside || shared) {
+            if !end || touched {
                 return false;
             }
-            at_grid = true;
+            touched = true;
+            contact = Some((reach, d - error));
+        }
+        // Only this piece can cross the plane at this contact. By the
+        // convex hull property, the other poles' weighted positive
+        // distances at a crossing sum to at most the terminal deficit.
+        // Bound their displacement using this piece's worst ratio.
+        if let Some((reach, lower)) = contact {
+            let inside = if lower > 0. {
+                reach <= margin.max(end_zone)
+            } else {
+                reach + (-lower) * max_slope <= end_zone
+            };
+            if !inside {
+                return false;
+            }
         }
     }
     true
@@ -3694,6 +3798,102 @@ mod tests {
         )
         .unwrap();
         assert!(!nurb_offset_unfolded(&k, &broken, 2.0 * inward, uv_box).unwrap());
+    }
+
+    #[test]
+    fn a_disjoint_pick_does_not_change_the_grid_component() {
+        let ends = [vec![2, 3], vec![7, 8], vec![1, 2], vec![3, 4]];
+        assert_eq!(connected_rounds(&ends, 1), [0, 2, 3]);
+        assert_eq!(connected_rounds(&ends, 4), [0, 2, 3]);
+        assert_eq!(connected_rounds(&ends, 7), [1]);
+    }
+
+    #[test]
+    fn grid_refinement_checks_the_far_end_before_changing_any_zone() {
+        use crate::topology::vertex;
+        let mut k = Kernel::default();
+        for move_far in [false, true] {
+            let mut b =
+                crate::primitive::api_primitives::create_box(&mut k, Vec3::ZERO, 10., 10., 10.)
+                    .unwrap();
+            let e = b.edges().ids().next().unwrap();
+            let (Some(grid), Some(far)) = edge::start_end_vertices(&b, e).unwrap() else {
+                panic!("box edge without ends");
+            };
+            let tol = b.tolerance();
+            edge::set_tolerance(&mut b, e, 2. * tol, false, false).unwrap();
+            vertex::set_tolerance(&mut b, far, 2. * tol, false, false).unwrap();
+            if move_far {
+                // Both old zones cover this gap together. After a
+                // reduction to part tolerance they would leave a gap.
+                b.vertex_mut(far).unwrap().point += Vec3::X * (3.5 * tol);
+            }
+            let mut session = FilletSession::new(&mut k, &mut b).unwrap();
+            session
+                .grid_zones
+                .refine(&k, session.objects.target, grid, false)
+                .unwrap();
+            assert_eq!(
+                edge::tolerance(session.target(), e).unwrap(),
+                if move_far { 2. * tol } else { tol }
+            );
+            drop(session);
+            assert_eq!(edge::tolerance(&b, e).unwrap(), 2. * tol);
+        }
+    }
+
+    #[test]
+    fn an_uncertain_terminal_pole_may_lie_outside_the_grid_zone() {
+        let piece = RailPiece {
+            h: vec![[0., 0., 0., 1.], [0., 1., 0., 1.]],
+            err: 1e-4,
+            depth: 0,
+        };
+        assert!(!departs_line(
+            &[piece],
+            Vec3::ZERO,
+            Vec3::Z,
+            Vec3::Y,
+            Vec3::ZERO,
+            0.1,
+            1e-5
+        ));
+    }
+
+    #[test]
+    fn a_rail_starting_inside_the_grid_zone_can_cross_the_seam_far_away() {
+        let grid = Vec3::ZERO;
+        let check = |y: f64, reverse: bool| {
+            let mut h = vec![[0., y, 0., 1.], [0., 0.2, 10., 1.]];
+            if reverse {
+                h.reverse();
+            }
+            departs_line(
+                &[RailPiece {
+                    h,
+                    err: 0.,
+                    depth: 0,
+                }],
+                grid,
+                Vec3::Z,
+                Vec3::new(0., (y + 0.2) / 2., 5.),
+                grid,
+                0.1,
+                0.1,
+            )
+        };
+        for reverse in [false, true] {
+            // At t = 1/5 the segment reaches y = 0 at z = 2,
+            // twenty times the radius of the shared vertex zone.
+            assert!(!check(-0.05, reverse));
+            // Even a small deficit can put the crossing beyond z=0.1.
+            assert!(!check(-0.0025, reverse));
+            // A crossing proved inside the zone shares the vertex.
+            assert!(check(-0.001, reverse));
+            assert!(check(-f64::EPSILON, reverse));
+            assert!(check(0., reverse));
+            assert!(check(0.05, reverse));
+        }
     }
 
     #[test]
