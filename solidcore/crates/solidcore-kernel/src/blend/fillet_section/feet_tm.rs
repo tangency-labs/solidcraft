@@ -467,7 +467,7 @@ fn system_tm<'a>(
     r: [f64; 2],
     side: [f64; 2],
     law: Option<&'a Ser<Ft>>,
-    equal_setback: Option<f64>,
+    equal_setback: Option<[f64; 2]>,
 ) -> GnSystem<'a, Ft> {
     let [p0, p1] = p;
     GnSystem {
