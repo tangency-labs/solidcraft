@@ -2677,3 +2677,29 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
     let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
 }
+
+/// #23248, kept and flagged: a 10 x `E` rectangle with its two top corners rounded r 1, `E` from
+/// 3 to 2. The rounds' corners would turn over, so the sketch fails; the change is kept, as a
+/// placed point's move that turns its sketch over is elsewhere (sketch_point_expr_tests), and the
+/// reply names the failing sketch in `errors`, one value or in `changes`, so a script sees it.
+#[test]
+fn a_change_its_sketch_cannot_take_is_kept_and_its_failure_reported() {
+    for many in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "E", "expression": "3 mm", "unit": "mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, "E"]}));
+        run(&mut s, "sketch.fillet", json!({"points": ["p2", "p3"], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Plate", "body_name": "Plate"}));
+        let change = if many { json!({"changes": {"E": "2 mm"}}) } else { json!({"name": "E", "expression": "2 mm"}) };
+        let r = run(&mut s, "parameters.change", change);
+        let errors = r["errors"].as_array().cloned().unwrap_or_default();
+        assert!(errors.iter().any(|e| e["feature"] == "S" && e["error"].as_str().is_some_and(|w| w.contains("flip"))), "many {many}: {r}");
+        let list = run(&mut s, "parameters.list", json!({}));
+        assert_eq!(row(&list, "E")["expression"], "2 mm", "many {many}");
+        let d = run(&mut s, "document.inspect", json!({}));
+        let sketch = d["sketches"].as_array().and_then(|k| k.iter().find(|k| k["name"] == "S")).cloned().unwrap_or_default();
+        assert_eq!(sketch["status"], "failed", "many {many}: {sketch}");
+    }
+}
