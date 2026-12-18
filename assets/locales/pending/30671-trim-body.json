@@ -13,7 +13,7 @@
     "ui.split_body.trim.result": "Result"
   },
   "ar": {
-    "ui.split_body.trim.body_required": "حدد الجسم المراد تشذيبه.",
+    "ui.split_body.trim.body_required": "حدد الجسم المراد قصه.",
     "ui.split_body.trim.fixed_plane": "مستوى ثابت {number}",
     "ui.split_body.trim.keep_all": "الاحتفاظ بكل الأجزاء",
     "ui.split_body.trim.keep_one": "الاحتفاظ بجزء واحد",
@@ -21,8 +21,8 @@
     "ui.split_body.trim.piece": "الجزء المراد الاحتفاظ به",
     "ui.split_body.trim.piece_help": "انقر على جزء في المعاينة أو اختره هنا. ستُزال الأجزاء الأخرى.",
     "ui.split_body.trim.piece_required": "حدد الجزء المراد الاحتفاظ به.",
-    "ui.split_body.trim.planes": "مستويات التشذيب",
-    "ui.split_body.trim.planes_required": "حدد مستوى تشذيب واحدًا أو أكثر.",
+    "ui.split_body.trim.planes": "مستويات القص",
+    "ui.split_body.trim.planes_required": "حدد مستوى قص واحدًا أو أكثر.",
     "ui.split_body.trim.result": "النتيجة"
   },
   "de": {
