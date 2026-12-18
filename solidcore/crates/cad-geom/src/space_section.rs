@@ -972,9 +972,11 @@ fn standard(b: &SpaceBezier) -> Option<PathSpan> {
     }
     match (pts.as_slice(), ctrl) {
         ([p0, p1, p2], [w0, w1, w2]) => {
-            // w1 / √(w0 w2), without the product, which can overflow or underflow where the
-            // ratio does not (weights 1e200, 5e199, 1e200 are 1, ½, 1).
-            let k = w1.w / w0.w.sqrt() / w2.w.sqrt();
+            // w1 / √(w0 w2), with the square root of each end weight first: √w0 √w2 is
+            // normal whenever both weights are, where w0 w2 can overflow or underflow (weights
+            // 1e200, 5e199, 1e200 are 1, ½, 1) and w1 / √w0 can underflow before the second
+            // division would bring it back (1e300, 1e-300, 1e-300 have middle weight 1e-300).
+            let k = w1.w / (w0.w.sqrt() * w2.w.sqrt());
             (k.is_finite() && k > 0.0).then_some(())?;
             SpaceBezier::new(&[
                 HPoint::weighted(*p0, 1.0),

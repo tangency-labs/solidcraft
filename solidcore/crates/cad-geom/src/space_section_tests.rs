@@ -970,7 +970,9 @@ fn a_span_a_piece_only_touches_gives_no_part() {
 
 /// A rational quadratic's weights scaled together are the same conic, at any scale (from the
 /// review of #33009): weights 1e200, 5e199, 1e200 and 1e-200, 5e-201, 1e-200 frame as 1, ½, 1
-/// do, to the same plane segment.
+/// do, to the same plane segment. And unequal end weights 1e300, 1e-300 with middle weight
+/// 1e-300 are the conic of middle weight 1e-300 / √(1e300 · 1e-300) = 1e-300 (taken from the
+/// review of #33026; w1 / √w0 alone underflows to zero), which frames as that conic does.
 #[test]
 fn a_conics_weights_scaled_together_are_the_same_conic() {
     let conic = |s: f64| {
@@ -984,6 +986,28 @@ fn a_conics_weights_scaled_together_are_the_same_conic() {
         )
     };
     let one = frame_spans(&[conic(1.0)], &xy()).unwrap();
+    let uneven = |w: [f64; 3]| {
+        PathSpan::Bezier(
+            SpaceBezier::new(&[
+                HPoint::weighted(Vec3::new(0.0, 0.0, 0.0), w[0]),
+                HPoint::weighted(Vec3::new(5.0, 5.0, 0.0), w[1]),
+                HPoint::weighted(Vec3::new(10.0, 0.0, 0.0), w[2]),
+            ])
+            .unwrap(),
+        )
+    };
+    let crowded = frame_spans(&[uneven([1e300, 1e-300, 1e-300])], &xy()).unwrap();
+    let plain = frame_spans(&[uneven([1.0, 1e-300, 1.0])], &xy()).unwrap();
+    assert_eq!(crowded.len(), plain.len());
+    for (a, b) in crowded.iter().zip(&plain) {
+        let (sa, sb) = (
+            span_in_frame(a, &xy()).unwrap(),
+            span_in_frame(b, &xy()).unwrap(),
+        );
+        for t in [0.0, 0.25, 0.5, 0.75, 1.0] {
+            assert!(sa.point_at(t).dist(sb.point_at(t)) < 1e-12, "{sa:?} {sb:?}");
+        }
+    }
     for s in [1e200, 1e-200] {
         let scaled = frame_spans(&[conic(s)], &xy()).unwrap();
         assert_eq!(scaled.len(), one.len());
