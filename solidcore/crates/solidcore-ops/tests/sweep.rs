@@ -6069,3 +6069,93 @@ fn bars_screwed_through_a_rod_as_brep_bench_builds_them_are_cut_not_refused() {
         );
     }
 }
+
+/// brep-bench's short bar screwed through a rod (above), its face z = 1 drawn with the tip's
+/// edge bowed: a cubic from (4.045, 1.5) to (4.045, -1.5) through (4, 0), tangent to the radius
+/// 4 there, so the face's wall still touches the root cylinder along a helix past half a turn.
+/// The section is freeform, so the screw-wall rule (`screw_edge_run`) reads it and the cut is
+/// refused by name, as main refuses it, and alike however the cubic's weights are stored: none,
+/// all equal (a polynomial stored as rational), or symmetric weights 1, 3, 3, 1 (a rational
+/// cubic, no conic). Only the geometry of a section, a line or an arc of a circle, passes the
+/// rule, never the storage of its weights.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's placement, not ops computing geometry
+fn a_freeform_tip_screwed_through_a_rod_is_refused_whatever_its_weights() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let (lead, start, stop) = (6.0, -90.0_f64, 1350.0_f64);
+    let turned = |p: [f64; 3]| {
+        let a: f64 = start * PI / 180.0;
+        let (s, c) = (det::sin(a), det::cos(a));
+        [
+            c * p[0] - s * p[1],
+            s * p[0] + c * p[1],
+            p[2] + lead * start / 360.0,
+        ]
+    };
+    let line = |a: [f64; 3], b: [f64; 3]| Curve::Line {
+        start: turned(a),
+        end: turned(b),
+    };
+    let (x0, x1, z0, z1, y0, y1) = (4.0, 12.0, -1.0, 1.0, -1.5, 1.5);
+    let root = vec![
+        line([x0, 0.0, z0], [x1, 0.0, z0]),
+        line([x1, 0.0, z0], [x1, 0.0, z1]),
+        line([x1, 0.0, z1], [x0, 0.0, z1]),
+        line([x0, 0.0, z1], [x0, 0.0, z0]),
+    ];
+    let tool = |section: &[Curve]| {
+        screw_sweep(
+            section,
+            [0.0; 3],
+            [0.0, 0.0, 1.0],
+            lead,
+            (stop - start) / 360.0,
+            None,
+            6e-4,
+        )
+        .unwrap()
+    };
+    let rod = solidcore_ops::make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let rod = boolean(rod, tool(&root), BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    // the ends at x = 4 + 2.25 k; the middle control points' x so the curve passes (4, 0) at
+    // t = 1/2: with weights 1, w, w, 1 the point there is (2 a + 6 w b) / (2 + 6 w) = 4
+    let k = 0.02;
+    let a = x0 + 2.25 * k;
+    for (name, w, stored) in [
+        ("polynomial", 1.0, 1.0),
+        ("weights all 2", 1.0, 2.0),
+        ("weights 1, 3, 3, 1", 3.0, 1.0),
+    ] {
+        let b = (4.0 * (2.0 + 6.0 * w) - 2.0 * a) / (6.0 * w);
+        let weights = [stored, w * stored, w * stored, stored];
+        let points: Vec<[f64; 4]> = [[a, y1, z1], [b, 0.5, z1], [b, -0.5, z1], [a, y0, z1]]
+            .iter()
+            .zip(weights)
+            .map(|(&p, w)| {
+                let [x, y, z] = turned(p);
+                [x, y, z, w]
+            })
+            .collect();
+        let face = vec![
+            line([a, y0, z1], [x1, y0, z1]),
+            line([x1, y0, z1], [x1, y1, z1]),
+            line([x1, y1, z1], [a, y1, z1]),
+            Curve::Nurbs {
+                degree: 3,
+                points,
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            },
+        ];
+        let got = boolean(rod.copy().unwrap(), tool(&face), BooleanOp::Subtract);
+        assert!(
+            matches!(
+                &got,
+                Err(Error::Refused { operation, .. }) if operation.contains("screw_edge_run")
+            ),
+            "{name}: refused by the screw-wall rule, not {:?}",
+            got.as_ref().map(|r| r.as_ref().map(|b| b.volume(1e-10)))
+        );
+    }
+}
