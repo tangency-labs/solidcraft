@@ -1452,14 +1452,12 @@ pub(crate) fn measure_body_taken<T: Answer>(
     r
 }
 
-/// [`measure_body`] on a copy that maps the body's entities to their copies
-/// ([`brep_copy_mapped`]): `f` gets the map from each of the body's entities to its copy.
-///
-/// # Errors
-/// Those of [`measure_body`].
 /// Runs `f` on `body`'s own B-rep in place under [`Brep::with_local_rollback`] and always rolls
 /// back every local mutation (`|_| false`), avoiding a full `brep_copy_mapped` clone for
 /// read-only checks that only write caches, `validate_only`, tolerances, or lazy UV trims.
+/// Rolled back, the B-rep has the stamps it came in with, and the body keeps its proof, its
+/// template, its kept ray structure and its edit count ([`crate::body::BodyGuard::measure`]), so a
+/// check leaves the body as a read does.
 pub(crate) fn measure_body_in_place<T: Answer>(
     call: &'static str,
     body: &Body,
@@ -1471,13 +1469,18 @@ pub(crate) fn measure_body_in_place<T: Answer>(
     run_on(call, &[("brep", body)], |k| {
         let mut b = body.lock();
         let r = catch_unwind(AssertUnwindSafe(|| {
-            b.with_local_rollback(|br| f(k, br), |_| false)
+            b.measure(|br| br.with_local_rollback(|br| f(k, br), |_| false))
         }));
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
     })
 }
 
+/// [`measure_body`] on a copy that maps the body's entities to their copies
+/// ([`brep_copy_mapped`]): `f` gets the map from each of the body's entities to its copy.
+///
+/// # Errors
+/// Those of [`measure_body`].
 pub(crate) fn measure_body_mapped<T: Answer>(
     call: &'static str,
     body: &Body,
