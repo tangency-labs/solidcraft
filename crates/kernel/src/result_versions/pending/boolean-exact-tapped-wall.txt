@@ -1,1 +1,0 @@
-boolean: tapped-hole wall limits use exact boundary curves rather than rounded reference mesh vertices
