@@ -47,7 +47,7 @@ use crate::blend::fillet_solver::p1::{
     test_manifold_tangent_rollover_at, FilletSolver, FilletSolverOps,
 };
 use crate::blend::fillet_standard_solver::p1::FilletSurfaceGeneratorType;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, CrossingInput, FilletSetUp, SolverFailure};
 use crate::error::{EntityRef, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -521,6 +521,18 @@ fn concave_blend_walls_past<const N: usize>(
             ) || !solver.fsg.as_ref().is_some_and(|g| {
                 g.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
             }) {
+                return Ok(None);
+            }
+            // The end plane clips the whole sheet. A curved rail could
+            // cross it earlier, cutting off a valid part of the round.
+            let straight = |c: &Curve| -> Result<bool> {
+                Ok(match c.kind() {
+                    CurveKind::Line(_) => true,
+                    CurveKind::BSpline(_) => c.number_control_points()? == 2,
+                    _ => false,
+                })
+            };
+            if !straight(rail)? || !straight(filleted_curve(target, fil_edge)?)? {
                 return Ok(None);
             }
             let Some(cap) = end_wall_past_rim(k, target, face, fil_edge, rim)? else {
