@@ -353,6 +353,33 @@ pub(crate) fn smlib_record_ordered_with(
     Ok((brep, order))
 }
 
+/// [`smlib_record_ordered_with`] together with [`solidcraft_smlib::Brep::to_native_prepared`] in
+/// a single native export pass (computing SMLib's numbering from that same canonical export rather
+/// than exporting twice).
+#[allow(clippy::type_complexity)]
+pub(crate) fn smlib_record_prepared_with(
+    record: &solidcore_record::brep::Brep,
+    enclosing_first: bool,
+) -> Result<(
+    solidcraft_smlib::Brep,
+    Option<solidcraft_smlib::history::Order>,
+    solidcore_record::brep::Brep,
+    solidcraft_smlib::history::Order,
+    Option<solidcraft_smlib::Brep>,
+    solidcraft_smlib::export::Report,
+)> {
+    let _span = solidcraft_profile::span("kernel", "smlib_record_prepared");
+    let brep = if enclosing_first {
+        solidcraft_smlib::Brep::from_record_enclosing_first(record, true)
+    } else {
+        solidcraft_smlib::Brep::from_record(record, true)
+    }
+    .map_err(|e| crate::smlib_error("SMLib", e))?;
+    let (canonical, body_order, prepared, exported) = brep.to_native_prepared().map_err(|e| KernelError::Failed(e.to_string()))?;
+    let smlib_order = numbering_from(record, &canonical, &body_order);
+    Ok((brep, smlib_order, canonical, body_order, prepared, exported))
+}
+
 /// Where SMLib's faces and edges of `brep` (imported from `record`) are in the record's order:
 /// `None` where SMLib's export does not number them as the record does.
 ///
