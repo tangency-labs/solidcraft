@@ -600,4 +600,79 @@ fn plane_section_cuts_transverse_revolved_and_tilted_planes() {
         radius: 5.0,
     };
     assert!(!has_plane_section(&tilted, z10, nz, &extent, TOL));
+
+    // Tangent / near-tangent transverse cuts keep their nonzero circle sections:
+    // 1. Torus (R = 10, r = 3) cut tangent at z = 3 -> single circle of radius 10.
+    let got = plane_section(
+        &torus,
+        v(0.0, 0.0, 3.0),
+        nz,
+        &extent,
+        TOL,
+        &[],
+        |_| -> Result<bool, ()> { Ok(true) },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    match got[0] {
+        AxialPiece::Circle { centre, radius } => {
+            assert!(centre.distance(v(0.0, 0.0, 3.0)) < 1e-12, "{centre:?}");
+            assert!((radius - 10.0).abs() < 1e-12, "{radius}");
+        }
+        other => panic!("expected single tangent torus circle, got {other:?}"),
+    }
+    // 2. Sphere (r = 10) cut at d = 9.999995 (within TOL of pole, but r_sec ≈ 0.01 > TOL).
+    let got = plane_section(
+        &sphere,
+        v(0.0, 0.0, 9.999_995),
+        nz,
+        &extent,
+        TOL,
+        &[],
+        |_| -> Result<bool, ()> { Ok(true) },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    match got[0] {
+        AxialPiece::Circle { radius, .. } => {
+            let want = (100.0 - 9.999_995_f64 * 9.999_995_f64).sqrt();
+            assert!((radius - want).abs() < 1e-12, "{radius} vs {want}");
+        }
+        other => panic!("expected near-tangent sphere circle, got {other:?}"),
+    }
+    // 3. Wide cone (half_angle = 1.4 rad) cut 5e-6 above apex (t < TOL, but radius ≈ 2.9e-5 > TOL).
+    let wide_cone = Revolved::Cone {
+        apex: v(0.0, 0.0, 0.0),
+        axis: nz,
+        half_angle: 1.4,
+    };
+    let got = plane_section(
+        &wide_cone,
+        v(0.0, 0.0, 5.0e-6),
+        nz,
+        &extent,
+        TOL,
+        &[],
+        |_| -> Result<bool, ()> { Ok(true) },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(got.len(), 1, "{got:?}");
+    match got[0] {
+        AxialPiece::Circle { radius, .. } => {
+            let (s, c) = det::sin_cos(1.4);
+            let want = 5.0e-6 * (s / c);
+            assert!((radius - want).abs() < 1e-12, "{radius} vs {want}");
+        }
+        other => panic!("expected wide-cone circle near apex, got {other:?}"),
+    }
+    // 4. Near-parallel plane separated by > TOL at a distant reference point, but crossing the
+    //    cutting plane inside `extent` -> must return None (not disjoint empty).
+    let near_parallel = Revolved::Plane {
+        point: v(1.0e6, 0.0, 10.0 + 1.0e6 * 1.0e-7),
+        normal: v(-1.0e-7, 0.0, 1.0),
+    };
+    assert!(!has_plane_section(&near_parallel, z10, nz, &extent, TOL));
 }

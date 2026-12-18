@@ -1990,6 +1990,10 @@ fn fit_section_of_a_four_filleted_box_is_closed() {
         if z > 0.0 && z < 12.0 {
             assert_plate_section(&si, 1e-9);
         } else {
+            let curves = si["curves"].as_array().unwrap();
+            let profiles = si["profiles"].as_array().unwrap();
+            assert!(curves.len() >= 11, "solid mount at z = {z} must keep its outline and holes: {si}");
+            assert!(profiles.len() >= 4, "solid mount at z = {z} must keep closed profiles: {si}");
             assert!(ends_meet(&si), "solid mount at z = {z} must stay closed: {si}");
         }
     }

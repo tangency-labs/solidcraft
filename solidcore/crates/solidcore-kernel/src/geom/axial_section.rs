@@ -354,7 +354,7 @@ fn transverse_meridians(
                 return None;
             }
             let (t, centre) = parallel(apex, axis)?;
-            if t <= tol {
+            if t <= 0.0 {
                 return Some(Vec::new());
             }
             let (sin, cos) = det::sin_cos(half_angle);
@@ -378,7 +378,7 @@ fn transverse_meridians(
                 return None;
             }
             let d = (centre - plane_point).dot(n);
-            if d.abs() >= radius - tol {
+            if d.abs() >= radius {
                 return Some(Vec::new());
             }
             let r_sec = (radius * radius - d * d).sqrt();
@@ -404,14 +404,23 @@ fn transverse_meridians(
             }
             let (_, on_plane) = parallel(centre, axis)?;
             let d = (centre - plane_point).dot(n);
-            if d.abs() >= minor - tol {
+            if d.abs() > minor + tol {
                 return Some(Vec::new());
             }
-            let w = (minor * minor - d * d).sqrt();
+            let w = (minor * minor - d * d).max(0.0).sqrt();
             if !w.is_finite() {
                 return None;
             }
             let (e1, e2) = circle_frame()?;
+            if w <= tol {
+                // Tangent cut: the two concentric circles coincide at the spine circle.
+                return Some(vec![Meridian::Circle {
+                    centre: on_plane,
+                    radius: major,
+                    e1,
+                    e2,
+                }]);
+            }
             let mut out = vec![Meridian::Circle {
                 centre: on_plane,
                 radius: major + w,
@@ -430,17 +439,32 @@ fn transverse_meridians(
         }
         Revolved::Plane { point, normal } => {
             let m = normal.unitize().ok()?;
-            let reach = extent
-                .iter()
-                .map(|p| (*p - plane_point).length())
-                .fold(0.0, f64::max)
-                .max(1.0);
+            let span = if let Some(&first) = extent.first() {
+                let (mut lo, mut hi) = (first, first);
+                for &p in extent.iter().skip(1) {
+                    lo = Point3::new(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+                    hi = Point3::new(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+                }
+                (hi - lo).length().max(1.0)
+            } else {
+                1.0
+            };
             let cross = n.cross(m);
             let cross_len = cross.length();
-            if cross_len * reach <= tol {
-                // Parallel within `tol` over `extent`: disjoint gives an empty section, while a
-                // coplanar face stays `None` for the caller.
-                return ((point - plane_point).dot(n).abs() > tol).then(Vec::new);
+            if cross_len * span <= tol {
+                // Parallel within `tol` over `extent`: disjoint only when the face's plane lies
+                // strictly more than `tol` from the cutting plane on the same side across the
+                // entire extent (independent of reference points); otherwise `None`.
+                let disjoint = if extent.is_empty() {
+                    (point - plane_point).dot(n).abs() > tol
+                } else {
+                    let sep = |c: Point3| {
+                        let on_face = c - m * (c - point).dot(m);
+                        (on_face - plane_point).dot(n)
+                    };
+                    extent.iter().all(|&c| sep(c) > tol) || extent.iter().all(|&c| sep(c) < -tol)
+                };
+                return disjoint.then(Vec::new);
             }
             if cross_len <= 1e-6 {
                 return None;
