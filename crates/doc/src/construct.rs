@@ -700,8 +700,8 @@ fn sketch_curves(st: &ModelState, sketch: u64, curve: &str) -> Result<Vec<(Curve
             return Ok(vec![(c.curve.clone(), c.interval)]);
         }
         if wire.fit.len() >= 3 {
-            let spline = kernel::PathPiece::Spline { fit: wire.fit.clone(), reversed: false };
-            if let Some(spans) = spline.spans()? {
+            let spline = kernel::PointPiece::Spline { fit: wire.fit.clone(), reversed: false };
+            if let Some(spans) = kernel::piece_spans(&spline)? {
                 return Ok(kernel::datum::record_curves(&spans)?);
             }
         }
@@ -2273,6 +2273,23 @@ impl PlaneRef {
             direction_only: false,
             pivot: None,
             through_axis: false,
+            auto_base: false,
+        }
+    }
+
+    /// A construction plane with Reverse normal (#30164): the plane seen from its other side, in
+    /// the same place, its normal and y axis reversed. What is built on it (a sketch, an offset
+    /// plane) turns over with it.
+    pub fn reversed(self) -> PlaneRef {
+        PlaneRef::Flipped { base: Box::new(self), about_y: false }
+    }
+
+    /// A construction plane's own definition and whether it is reversed ([`PlaneRef::reversed`]):
+    /// `Some(about_y)` for a plane seen from its other side, `None` for one as defined.
+    pub fn unreversed(&self) -> (&PlaneRef, Option<bool>) {
+        match self {
+            PlaneRef::Flipped { base, about_y } => (base, Some(*about_y)),
+            plane => (plane, None),
         }
     }
 

@@ -1,1 +1,0 @@
-offset: Surface Extend refuses a moved edge of a curved face that is not proved within the body's tolerance of its surface, instead of building a face whose edge leaves it between the points measured (follow-up to #31256)
