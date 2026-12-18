@@ -224,12 +224,8 @@ fn repair_settings(app: &mut SolveApp, ui: &mut egui::Ui) {
 
 fn header_actions(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
-        let busy = app.forms_prototype.pending.is_some()
-            || app.forms_prototype.interchange.is_some()
-            || tool_panel::active(app)
-            || extrusion::active(app)
-            || transform_job::active(app)
-            || app.session.forms_prototype.as_ref().is_some_and(|f| f.repair.is_some());
+        // The same Finish and Cancel as the FORM tab's, as the sketch panel repeats SKETCH's.
+        let busy = finish_waits(app);
         let r = ui.add_enabled_ui(!busy, |ui| ui_kit::button(ui, tr!(app, "forms.prototype.finish"), ui_kit::Button::Primary)).inner;
         crate::scenario::publish_handle("forms_finish", r.rect.center());
         if r.clicked() {
@@ -238,10 +234,7 @@ fn header_actions(app: &mut SolveApp, ui: &mut egui::Ui) {
         let r = crate::ui_kit::button(ui, tr!(app, "cmd.form.prototype.close"), crate::ui_kit::Button::Normal);
         crate::scenario::publish_handle("forms_cancel", r.rect.center());
         if r.clicked() {
-            app.forms_prototype.pending = None;
-            app.forms_prototype.interchange = None;
-            app.forms_prototype.tool_panel = None;
-            run(app, "form.prototype.close", json!({}));
+            cancel_form(app);
         }
     });
 }
