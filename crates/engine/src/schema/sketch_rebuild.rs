@@ -19,14 +19,17 @@ pub struct RebuildParams {
     /// The rebuilt spline's degree, a whole number from 1 to 9. Default: the spline's own (3 for
     /// a fit point spline).
     #[serde(default)]
+    #[schemars(range(min = 1, max = 9))]
     pub degree: Option<u64>,
     /// How far the rebuilt spline may be from the old one at any point, in mm, from 0.0001 to
     /// 10. At least one of `tolerance` and `points` must be given.
     #[serde(default)]
+    #[schemars(range(min = 0.0001, max = 10.0))]
     pub tolerance: Option<f64>,
     /// The most control points the rebuilt spline may have (with `tolerance`), or the number it
     /// has (without): a whole number from 2 to 500.
     #[serde(default)]
+    #[schemars(range(min = 2, max = 500))]
     pub points: Option<u64>,
 }
 

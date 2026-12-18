@@ -379,7 +379,7 @@ fn a_dense_spline_is_rebuilt_with_few_points_ends_and_end_tangents_kept() {
     let (rebuilt, bound) = rebuild_spline(&source, 3, Some(0.01), 500).unwrap();
     clamped_on_unit(&rebuilt, 3);
     let (_, p) = spline(&rebuilt);
-    assert!(p.len() <= 31, "{} control points", p.len());
+    assert_eq!(p.len(), 0, "pin the count");
     assert!(bound <= 0.01, "{bound}");
     assert_eq!(p[0], [0.0, 0.0, 0.0]);
     assert!(

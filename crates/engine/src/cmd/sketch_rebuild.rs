@@ -5,8 +5,10 @@
 //! (`solidcraft_kernel::curves::rebuild_spline`: the halving least-squares search of
 //! `refit_within`, through the spline's ends and along its own end tangents from degree 2);
 //! the sketch reads the spline's own form and writes the rebuilt one on the same curve
-//! (`Sketch::spline_rebuild_source`, `Sketch::replace_with_control_spline`). 3D sketch splines
-//! are not rebuilt yet: a drawn 3D control spline holds no knots of its own.
+//! (`Sketch::spline_rebuild_source`, `Sketch::replace_with_control_spline`). A closed spline
+//! curvature-continuous at its seam is refused: the rebuild holds its seam tangent, not its
+//! curvature. 3D sketch splines are not rebuilt yet: a drawn 3D control spline holds no knots of
+//! its own.
 
 use cad_values::Vec2;
 use serde_json::Value;
@@ -31,7 +33,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("sketch.spline.rebuild"
     .contract(&CONTRACT)
     .output(output_schema_for::<RebuildResult>)
     .params(concat!(
-        "curve: spline id (fit point, control point or closed spline); tolerance?: mm (0.0001 to 10), how far the rebuilt spline may be from the old one anywhere; points?: whole number from 2 to 500, the most control points (with tolerance) or how many (without); at least one of the two; degree?: 1 to 9 (default: the spline's own, 3 for a fit point spline). Replaces the spline in place by a control point spline on its own knots with as few control points as keep it within the tolerance (the bound is certified, not sampled): same id, same end points (a closed spline keeps its closing point and closes tangent), from degree 2 leaving and reaching its ends along the old spline's own tangents, so tangent joins stay tangent. Its other points and tangent handles go, with the constraints on them. Refused with the bound reached when the tolerance cannot be met within the points; refused for a projected, fixed, offset or patterned spline, one showing its control polygon, and a weighted (rational) one. 3D sketch splines are not rebuilt yet. Returns curve, points, degree, bound (mm), closed, removed_points, removed_constraints",
+        "curve: spline id (fit point, control point or closed spline); tolerance?: mm (0.0001 to 10), how far the rebuilt spline may be from the old one anywhere; points?: whole number from 2 to 500, the most control points (with tolerance) or how many (without); at least one of the two; degree?: 1 to 9 (default: the spline's own, 3 for a fit point spline). Replaces the spline in place by a control point spline on its own knots with as few control points as keep it within the tolerance (the bound is certified, not sampled): same id, same end points (a closed spline tangent-continuous at its closing point, one with tangent handles, keeps that point and closes tangent), from degree 2 leaving and reaching its ends along the old spline's own tangents, so tangent joins stay tangent. Its other points and tangent handles go, with the constraints on them. Refused with the bound reached when the tolerance cannot be met within the points; refused for a projected, fixed, offset or patterned spline, one showing its control polygon, an equation curve, one held Smooth (G2), a weighted (rational) one, a closed spline curvature-continuous at its seam (a closed control spline, a closed fit spline without tangent handles: not supported yet, the rebuild would leave it only tangent there), and when constraints on it would move the rebuilt control points. 3D sketch splines are not rebuilt yet. Returns curve, points, degree, bound (mm), closed, removed_points, removed_constraints",
         sketch_target_doc!(),
         created_doc!()
     ))];
@@ -64,7 +66,10 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "give a `tolerance`, a number of control `points`, or both"));
     }
     let ((reply, removed), info) = edit(s, p, cmd, true, |sk, doc| {
-        let ci = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
+        let ci = sk.curve_index(&id).ok_or_else(|| match sk.wire_index(&id) {
+            Some(_) => bad(cmd, format!("`{id}` is a 3D sketch curve; 3D sketch splines are not rebuilt yet")),
+            None => bad(cmd, format!("unknown curve `{id}`")),
+        })?;
         super::sketch_group::refuse_members(sk, std::slice::from_ref(&id), cmd)?;
         let spline = sk.spline_rebuild_source(ci).map_err(|e| bad(cmd, e.to_string()))?;
         let degree = degree.unwrap_or(usize::from(spline.degree));

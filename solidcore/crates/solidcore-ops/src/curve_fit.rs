@@ -16,7 +16,7 @@ use solidcore::nurbs::crv_deviation::{certified_distance, interpolation_bound};
 use solidcore::nurbs::crv_fit::end_directions::{interp_end_directions, square_to_plane};
 use solidcore::nurbs::crv_fit::p1::{approx_knots, param_values, DerivEnd, ParamMethod};
 use solidcore::nurbs::crv_fit::p2::interp;
-use solidcore::nurbs::crv_fit::within::{refit_to_count, refit_within};
+use solidcore::nurbs::crv_fit::within::{refit_to_count, refit_within, WithinFit};
 use solidcore::nurbs::geom::Interval;
 use solidcore::nurbs::knots::{clamped_uniform, periodic_uniform, KnotVector, Side, MAX_DEGREE};
 use solidcore::topology::edge::create_trimmed_nurbs_curve;
@@ -387,6 +387,29 @@ pub fn rebuild_within(
         }
     };
     let (start, end) = (direction(start)?, direction(end)?);
+    run("curve_fit::rebuild_within", |_| {
+        // The fit is made on the curve's own domain, so its bound is against the curve as it
+        // was given: mapped onto [0, 1] first, two knots the mapping rounds together would
+        // lose the span between them, and the bound would be against another curve.
+        rebuilt(
+            refit_within(&nurb, degree, tolerance, start, end, 4096),
+            Some(tolerance),
+            "an end the fit cannot bring to leave along its direction",
+        )
+    })?
+}
+
+/// A refit search's answer as [`rebuild_within`] and [`rebuild_spline`] give it: refused with
+/// its bound when past `tolerance`, refused (`unheld`) when within it but an end does not leave
+/// along its direction (the search stopped at its limit before the end's reach was positive,
+/// or the end's leg is too short against the rounding of its coordinates to lie along the
+/// direction), else the fit mapped onto `[0, 1]` as every curve of this module, refused when
+/// two of its knots round together there (a span of it lost), with its bound.
+fn rebuilt(
+    searched: solidcore::Result<WithinFit>,
+    tolerance: Option<f64>,
+    unheld: &'static str,
+) -> solidcore::Result<Result<(Curve, f64)>> {
     // How many spans of non-zero length a knot vector has.
     let spans = |knots: &[f64]| {
         knots
@@ -394,39 +417,27 @@ pub fn rebuild_within(
             .filter(|w| matches!(w, [a, b] if a < b))
             .count()
     };
-    run("curve_fit::rebuild_within", |_| {
-        // The fit is made on the curve's own domain, so its bound is against the curve as it
-        // was given: mapped onto [0, 1] first, two knots the mapping rounds together would
-        // lose the span between them, and the bound would be against another curve.
-        let fit = match refit_within(&nurb, degree, tolerance, start, end, 4096) {
-            Ok(fit) => fit,
-            Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
-            Err(e) => return Err(e),
-        };
-        if fit.bound > tolerance {
-            return Ok(Err(Error::PastTolerance { bound: fit.bound }));
-        }
-        // within the tolerance, but an end does not leave along its direction: the search
-        // stopped at its limit before the end's reach was positive, or the end's leg is too
-        // short against the rounding of its coordinates to lie along the direction
-        if !fit.ends_held() {
-            return Ok(Err(Error::Unsupported(
-                "an end the fit cannot bring to leave along its direction",
-            )));
-        }
-        // Onto [0, 1], as every curve of this module. The rebuilt curve's own knots are
-        // mapped; two of them rounded together would lose a span of it.
-        let bound = fit.bound;
-        let mut unit = fit.curve;
-        let before = spans(unit.knots());
-        unit.reparam_to_interval(Interval { ul: 0.0, ur: 1.0 })?;
-        if spans(unit.knots()) != before {
-            return Ok(Err(Error::Unsupported(
-                "a rebuilt curve whose knots cannot be kept apart on [0, 1]",
-            )));
-        }
-        Ok(record_of(&unit).map(|c| (c, bound)))
-    })?
+    let fit = match searched {
+        Ok(fit) => fit,
+        Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
+        Err(e) => return Err(e),
+    };
+    if tolerance.is_some_and(|t| fit.bound > t) {
+        return Ok(Err(Error::PastTolerance { bound: fit.bound }));
+    }
+    if !fit.ends_held() {
+        return Ok(Err(Error::Unsupported(unheld)));
+    }
+    let bound = fit.bound;
+    let mut unit = fit.curve;
+    let before = spans(unit.knots());
+    unit.reparam_to_interval(Interval { ul: 0.0, ur: 1.0 })?;
+    if spans(unit.knots()) != before {
+        return Ok(Err(Error::Unsupported(
+            "a rebuilt curve whose knots cannot be kept apart on [0, 1]",
+        )));
+    }
+    Ok(record_of(&unit).map(|c| (c, bound)))
 }
 
 /// `curve` (a clamped spline) rebuilt as a clamped spline of `degree` on `[0, 1]` with as few
@@ -468,12 +479,6 @@ pub fn rebuild_spline(
     {
         return Err(Error::Argument);
     }
-    let spans = |knots: &[f64]| {
-        knots
-            .windows(2)
-            .filter(|w| matches!(w, [a, b] if a < b))
-            .count()
-    };
     run("curve_fit::rebuild_spline", |_| {
         let (Some(&lo), Some(&hi)) = (nurb.knots().first(), nurb.knots().last()) else {
             return Ok(Err(Error::Argument));
@@ -491,29 +496,11 @@ pub fn rebuild_spline(
             Some(t) => refit_within(&nurb, degree, t, start, end, most),
             None => refit_to_count(&nurb, degree, most, start, end),
         };
-        let fit = match searched {
-            Ok(fit) => fit,
-            Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
-            Err(e) => return Err(e),
-        };
-        if tolerance.is_some_and(|t| fit.bound > t) {
-            return Ok(Err(Error::PastTolerance { bound: fit.bound }));
-        }
-        if !fit.ends_held() {
-            return Ok(Err(Error::Unsupported(
-                "an end the fit cannot bring to leave along the curve's own tangent",
-            )));
-        }
-        let bound = fit.bound;
-        let mut unit = fit.curve;
-        let before = spans(unit.knots());
-        unit.reparam_to_interval(Interval { ul: 0.0, ur: 1.0 })?;
-        if spans(unit.knots()) != before {
-            return Ok(Err(Error::Unsupported(
-                "a rebuilt curve whose knots cannot be kept apart on [0, 1]",
-            )));
-        }
-        Ok(record_of(&unit).map(|c| (c, bound)))
+        rebuilt(
+            searched,
+            tolerance,
+            "an end the fit cannot bring to leave along the curve's own tangent",
+        )
     })?
 }
 

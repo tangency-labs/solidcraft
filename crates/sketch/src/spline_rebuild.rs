@@ -5,7 +5,8 @@
 //! (`solidcraft_kernel::curves::rebuild_spline`); this module only reads the spline's own form
 //! and writes the new one. The curve keeps its index and id, so constraints on the curve stay.
 //! Its end points stay (a clamped control spline ends on its first and last control points),
-//! and a closed spline keeps its closing point where it passes through one. Its other points
+//! and a closed spline keeps its closing point where it passes through one. A closed spline
+//! curvature-continuous at its seam is refused ([`Sketch::spline_rebuild_source`]). Its other points
 //! and its tangent handles go with the constraints that hold them, unless another curve uses
 //! them.
 
@@ -48,7 +49,8 @@ impl Sketch {
     /// Bézier pieces, a control spline's knots (its own, or none for the uniform ones: then its
     /// pieces). Refused for another curve, and for a spline that must not change on its own: a
     /// projected or fixed one, one in an offset or a pattern, one showing its control polygon, and
-    /// a weighted (rational) one, whose rebuild has no certified bound yet.
+    /// a weighted (rational) one, whose rebuild has no certified bound yet; and for a closed
+    /// spline curvature-continuous at its seam, which the rebuild would leave only tangent there.
     pub fn spline_rebuild_source(&self, ci: usize) -> Result<SplineToRebuild> {
         let curve = self.curves.get(ci).ok_or_else(|| SketchError::Unknown(format!("curve {ci}")))?;
         let CurveKind::Spline { pts, control, degree, periodic, nurbs, handles } = &curve.kind else {
@@ -76,6 +78,18 @@ impl Sketch {
         }
         if self.curves.iter().any(|c| c.spline_control_polygon_of.as_deref() == Some(id)) {
             return invalid("remove the control polygon before rebuilding the spline");
+        }
+        // The seam's continuity, from the spline's form: a closed control spline is uniform
+        // periodic, C(degree - 1) there; a closed fit spline is a periodic cubic through its
+        // points, C2, unless it has tangent handles (each piece then a Hermite cubic, tangent-
+        // continuous only); a spline closed on one point with clamped ends holds no more there
+        // than its own two end tangents. The rebuild holds the end tangents, not the curvature,
+        // so a seam that is curvature-continuous would come back only tangent: refused until a
+        // periodic rebuild exists, rather than lowered.
+        if *periodic && if *control { *degree >= 3 } else { handles.is_empty() } {
+            return invalid(
+                "not supported yet: rebuilding a closed spline that is curvature-continuous at its seam; the rebuild would keep it only tangent-continuous there",
+            );
         }
         let pt = |i: &usize| self.point(*i).ok_or_else(|| SketchError::Unknown(format!("point {i}")));
         let p: Vec<Vec2> = pts.iter().map(pt).collect::<Result<_>>()?;
