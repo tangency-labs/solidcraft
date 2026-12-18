@@ -39989,6 +39989,24 @@ mod blend_reference_hardening_tests {
         assert_eq!((refs[0].min, refs[0].max), (Vec3::ZERO, Vec3::new(40.0, 30.0, 10.0)));
         assert_eq!((refs[0].dir.x, refs[0].dir.y.abs(), refs[0].dir.z), (0.0, 1.0, 0.0));
     }
+
+    /// #34766: a pick where an upright cylinder's seam meets its top rim takes the rim, as the
+    /// blend takes it and [`edge_names_for`] names it, so its reference has no direction; a pick
+    /// halfway up the seam takes the seam, which runs along the axis.
+    #[test]
+    fn edge_refs_take_the_edge_the_blend_takes() {
+        let solid = kernel::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 40.0).unwrap();
+        let seams: Vec<_> = (0..solid.edge_count()).filter_map(|e| solid.edge_line(e)).collect();
+        assert_eq!(seams.len(), 1, "an upright cylinder has one straight edge, its seam");
+        let seam = &seams[0];
+        let top = if seam.start.z > seam.end.z { seam.start } else { seam.end };
+        let mut st = ModelState::default();
+        st.bodies.push(ModelBody::new("Upright".into(), solid, 1));
+        let refs = edge_refs(&st, &None, &[top, (seam.start + seam.end) * 0.5]);
+        assert_eq!(refs.len(), 2);
+        assert_eq!(refs[0].dir, Vec3::ZERO, "the rim at {top}");
+        assert_eq!((refs[1].dir.x, refs[1].dir.y, refs[1].dir.z.abs()), (0.0, 0.0, 1.0), "the seam");
+    }
 }
 
 #[cfg(test)]
