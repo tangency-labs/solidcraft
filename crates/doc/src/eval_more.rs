@@ -13,7 +13,21 @@ use solidcraft_geom::{Aabb3, ArcMap, Ring};
 
 pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, st: &mut ModelState, warning: &mut Option<String>) -> Result<()> {
     match &f.kind {
-        FeatureKind::Emboss { sketch, profiles, depth, deboss, targets, target_features, face, more_faces, offset_x, offset_y, angle, direction, stop_at_edge } => {
+        FeatureKind::Emboss {
+            sketch,
+            profiles,
+            depth,
+            deboss,
+            targets,
+            target_features,
+            face,
+            more_faces,
+            offset_x,
+            offset_y,
+            angle,
+            direction,
+            stop_at_edge,
+        } => {
             let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?;
             // The profiles are placed before anything is built from them (#20386), so the wrap, the
             // projection and the plain emboss all get the offsets and the angle the same way.
