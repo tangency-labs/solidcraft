@@ -3363,6 +3363,40 @@ fn a_linked_quantity_reads_driven_dimensions_as_the_links_parameters_solve_them(
     assert!((length - 9700.0_f64.sqrt()).abs() < 1e-3, "{length}");
 }
 
+/// The linked design stays open between the values a link gives it: each change of the link's
+/// `w` reads the diagonal as that value solves it, as a new read of the design does.
+/// 90 x 40 gives 98.489, 120 x 40 gives 126.491.
+#[test]
+fn a_linked_quantity_reads_driven_dimensions_after_each_change_of_the_links_values() {
+    let dir = scratch("driven-quantity-kept");
+    let unit = dir.join("unit.sc");
+    let mut source = Session::default();
+    run(&mut source, "parameters.add", json!({"name": "w", "expression": "30 mm"}));
+    run(&mut source, "sketch.create", json!({"plane": "XY"}));
+    run(&mut source, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [30, 40]}));
+    run(&mut source, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    run(&mut source, "sketch.dimension", json!({"entities": ["l1"], "value": "w"}));
+    run(&mut source, "sketch.dimension", json!({"entities": ["l2"], "value": "40 mm"}));
+    run(&mut source, "sketch.dimension", json!({"entities": ["p1", "p3"], "driven": true, "name": "diag"}));
+    run(&mut source, "sketch.finish", json!({}));
+    run(&mut source, "solid.extrude", json!({"distance": "5 mm"}));
+    run(&mut source, "component.create", json!({"name": "Cable", "virtual": true, "bom_quantity": "diag"}));
+    run(&mut source, "file.save", json!({"path": unit}));
+
+    let mut host = Session::default();
+    run(&mut host, "component.insert_design", json!({"path": unit, "structure": true, "name": "unit", "parameters": {"w": "60 mm"}}));
+    let length = |s: &mut Session| {
+        let bom = run(s, "assembly.bom", json!({"levels": "all"}));
+        let cable = bom["rows"].as_array().unwrap().iter().find(|r| r["definition"] == "Cable").unwrap().clone();
+        cable["quantity"].as_f64().unwrap_or_else(|| panic!("{bom}"))
+    };
+    for (width, diagonal) in [("90 mm", 9700.0_f64.sqrt()), ("120 mm", 16000.0_f64.sqrt())] {
+        run(&mut host, "component.set_link_parameters", json!({"component": "unit", "parameters": {"w": width}}));
+        let read = length(&mut host);
+        assert!((read - diagonal).abs() < 1e-3, "{width}: {read}");
+    }
+}
+
 /// A design saved with a link made before the values were taken holds the expressions of the
 /// linked design's parts, which this design's parameters work out. The source file has not
 /// changed, and Update Links still settles them: 2 x 500 + 50 = 1050 mm and CAB-500.

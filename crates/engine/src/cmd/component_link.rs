@@ -3070,6 +3070,9 @@ fn evaluate_parsed_design(
         next.set_parameters_within_limits(values.pairs()).map_err(|e| EngineError::Other(format!("{shown}: {e}")))?;
         kept.session.share_doc(std::sync::Arc::new(next));
         kept.session.refresh();
+        // A driven dimension reads what the sketch measures as stored: store it as these values
+        // solve it, as a first build with values does below.
+        kept.session.model.adopt_solved_sketches_shared(&mut kept.session.doc);
         if !allow_failing && let Some(failed) = kept.session.model.results.iter().find_map(|r| r.error.clone()) {
             return Err(EngineError::Other(format!("{shown}: with the link's parameters the part fails to build: {failed}")));
         }
