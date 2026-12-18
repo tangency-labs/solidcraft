@@ -4350,10 +4350,27 @@ fn an_arc_whose_end_or_direction_disagrees_with_its_sweep_is_refused() {
         json!({"end": [0, -3], "sweep": -90, "clockwise": true}),
         json!({"sweep": 90}),
         json!({"end": [0, 10]}),
+        // `clockwise: false` beside a negative sweep is accepted (the sweep decides).
+        json!({"sweep": -90, "clockwise": false}),
     ] {
         run(&mut s, "sketch.arc.center_point", with(extra));
     }
-    assert_eq!(sketch(&s).curves.len(), 4);
+    assert_eq!(sketch(&s).curves.len(), 5);
+    // An end rounded to everyday precision agrees with the sweep: radius 10, sweep 30 ends at
+    // (8.660254, 5), and [8.6603, 5] and [8.66, 5] draw; an end 0.01 rad off its ray does not.
+    let mut s = new_sketch();
+    let ten = json!({"center": [0, 0], "start": [10, 0], "sweep": 30});
+    for end in [json!([8.6603, 5]), json!([8.66, 5]), json!([17.3, 10])] {
+        let mut p = ten.clone();
+        p["end"] = end;
+        run(&mut s, "sketch.arc.center_point", p);
+    }
+    assert_eq!(sketch(&s).curves.len(), 3);
+    let mut p = ten.clone();
+    p["end"] = json!([8.6, 5.1]);
+    let err = s.execute("sketch.arc.center_point", &p).unwrap_err().to_string();
+    assert!(err.contains("`sweep` 30"), "{err}");
+    assert_eq!(sketch(&s).curves.len(), 3, "nothing more was drawn");
 }
 
 /// An ellipse comes with its major and minor axes as construction lines through its centre.
