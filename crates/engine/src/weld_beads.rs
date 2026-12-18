@@ -98,6 +98,9 @@ struct Built {
     settings: WeldSettings,
     name: String,
     beads: Result<Vec<ModelBody>, String>,
+    /// Why the weld does not build on `model` when `beads` are its last good ones, kept to draw
+    /// it (Q24): none when they were built there. Such beads are never converted to bodies.
+    failed: Option<String>,
     /// The path its beads' texture runs along ([`course`]).
     course: Option<Arc<Course>>,
     /// The boxes of the weld's parts, its fixed points and its beads on `model` ([`region`]),
@@ -165,6 +168,14 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
     if !others.iter().filter(|b| !parts.contains(b.name.as_str())).all(|b| clear(&b.body, was) && clear(&b.body, &region)) {
         return None;
     }
+    // a part the beads lay on that no pick names and the move left standing (SY20: the plate
+    // under a moved web, the pick an edge of the web): the beads no longer meet it, built again
+    let changed_names: BTreeSet<&str> = others.iter().map(|b| b.name.as_str()).collect();
+    let bead_boxes: Vec<Aabb3> = beads.iter().filter_map(|b| b.body.exact_bounds().ok()).collect();
+    let left_standing = |b: &&ModelBody| !parts.contains(b.name.as_str()) && !changed_names.contains(b.name.as_str());
+    if now.bodies.iter().filter(left_standing).any(|b| b.body.exact_bounds().ok().is_none_or(|c| bead_boxes.iter().any(|r| !apart(r, &c, 0.0)))) {
+        return None;
+    }
     let moved = |b: &ModelBody| {
         solidcraft_kernel::place_matrix(&b.body, m)
             .ok()
@@ -175,7 +186,16 @@ fn carry(built: &Built, now: &Arc<ModelState>, standard: Option<[u8; 3]>) -> Opt
         let up = apply_point(&m, c.up) - apply_point(&m, Vec3::ZERO);
         Arc::new(Course { path: c.path.iter().map(|p| apply_point(&m, *p)).collect(), up, half: c.half })
     });
-    Some(Built { model: now.clone(), settings: built.settings.clone(), name: built.name.clone(), beads: Ok(beads), course, region: Some(region), seen: Vec::new() })
+    Some(Built {
+        model: now.clone(),
+        settings: built.settings.clone(),
+        name: built.name.clone(),
+        beads: Ok(beads),
+        course,
+        region: Some(region),
+        failed: built.failed.clone(),
+        seen: Vec::new(),
+    })
 }
 
 /// The path a weld's texture runs along, for a weld whose bead is several bodies and lengths of one
@@ -298,7 +318,20 @@ fn gap_tolerance(settings: &WeldSettings, parts: &[&ModelBody]) -> f64 {
 /// The bead bodies of `settings` among the bodies of `world` (by name), a floating weld's along
 /// its sketch there, or why none.
 pub(crate) fn build(settings: &WeldSettings, world: &ModelState) -> Result<Vec<Body>, String> {
-    built(settings, world).map(|built| built.bodies).map_err(|e| e.to_string())
+    if settings.path.is_some() {
+        return built(settings, world).map(|built| built.bodies).map_err(|e| e.to_string());
+    }
+    // a placed weld is found again by its picks' names, as weld.status finds it, so the beads
+    // drawn and converted are those of the parts as they are now (SY20, SY21)
+    use solidcraft_doc::weld_follow::{WeldStatus, follow_weld};
+    let parts: Vec<&ModelBody> = world.bodies.iter().collect();
+    let followed = follow_weld(settings, &parts);
+    match (followed.status, followed.built) {
+        (WeldStatus::Built, Some(built)) => Ok(built.bodies),
+        (WeldStatus::Lost(why) | WeldStatus::Failed(why) | WeldStatus::Suppressed(why), _) => Err(why),
+        (WeldStatus::NoLongerFits { why, .. } | WeldStatus::Ambiguous { why, .. }, _) => Err(why),
+        (WeldStatus::Built, None) => Err("it has no bead".into()),
+    }
 }
 
 /// The weld `settings` describe built on `world`: a floating weld along its sketch path there
@@ -573,6 +606,7 @@ struct Stale {
 /// when they cannot be rebuilt.
 fn keep_rebuilt(held: &mut WeldBeads, weld: Stale, beads: Result<Vec<ModelBody>, String>, model: &Arc<ModelState>) {
     let mut beads = beads;
+    let mut failed = None;
     let early = held.early.remove(&weld.id);
     if early {
         held.news.push(match &beads {
@@ -588,6 +622,7 @@ fn keep_rebuilt(held: &mut WeldBeads, weld: Stale, beads: Result<Vec<ModelBody>,
         && kept.name == weld.name
         && kept.beads.as_ref().is_ok_and(|v| !v.is_empty())
     {
+        failed = beads.err();
         beads = kept.beads;
     }
     if held.standard.is_some() {
@@ -595,7 +630,8 @@ fn keep_rebuilt(held: &mut WeldBeads, weld: Stale, beads: Result<Vec<ModelBody>,
     }
     let region = region(&weld.settings, model, &beads);
     let course = course(&weld.settings, model);
-    held.built.insert(weld.id, Built { model: model.clone(), settings: weld.settings, name: weld.name, beads, course, region, seen: Vec::new() });
+    let (model, settings, name) = (model.clone(), weld.settings, weld.name);
+    held.built.insert(weld.id, Built { model, settings, name, beads, course, region, failed, seen: Vec::new() });
 }
 
 /// Says the build off the window thread is over when its thread ends, however it ends.
@@ -650,7 +686,7 @@ impl Session {
             if held.standard.is_some() {
                 paint(&mut beads, &weld.settings, held.standard);
             }
-            held.built.insert(id, Built { model, settings: weld.settings.clone(), name, beads, course, region, seen: Vec::new() });
+            held.built.insert(id, Built { model, settings: weld.settings.clone(), name, beads, course, region, failed: None, seen: Vec::new() });
             held.shown = None;
         }
     }
@@ -708,7 +744,8 @@ impl Session {
             held.news.push(WeldNews::Placed(name.clone()));
             // (built on an empty model, with no region: stale, so the view builds it)
             let model = Arc::new(ModelState::default());
-            held.built.insert(id, Built { model, settings: weld.settings.clone(), name, beads, course: None, region: None, seen: Vec::new() });
+            let settings = weld.settings.clone();
+            held.built.insert(id, Built { model, settings, name, beads, course: None, region: None, failed: None, seen: Vec::new() });
             held.shown = None;
         }
     }
@@ -1005,6 +1042,10 @@ impl Session {
     /// The beads of weld `id` as last built ([`Session::with_weld_beads`]), or why it has none.
     pub(crate) fn built_weld_beads(&self, id: u64) -> Result<Vec<ModelBody>, String> {
         let held = self.weld_beads.lock().map_err(|_| "its beads cannot be read".to_string())?;
+        // the last good beads of a weld that does not build now are no bead of it (SY20, SY21)
+        if let Some(why) = held.built.get(&id).and_then(|b| b.failed.as_ref()) {
+            return Err(why.clone());
+        }
         match held.built.get(&id).map(|b| &b.beads) {
             Some(Ok(beads)) if !beads.is_empty() => Ok(beads.clone()),
             Some(Err(why)) => Err(why.clone()),

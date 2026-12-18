@@ -235,10 +235,11 @@ fn follow_picks_from(settings: &WeldSettings, parts: &[&ModelBody]) -> Result<We
     Ok(now)
 }
 
-/// The picks of `settings` the builder added without a name (a start its intermittent lengths
-/// chose afresh, T345) named from `parts` as they are now, as [`follow_pick`] names a pick saved
-/// before names. A pick it cannot name stays as the builder saved it.
-fn name_new_picks(settings: &mut WeldSettings, parts: &[&ModelBody]) {
+/// The picks of `settings` without a name (a weld just placed, which weld.create saves named so a
+/// later move or edit of its parts finds them, SY20; a start its intermittent lengths chose
+/// afresh, T345) named from `parts` as they are now, as [`follow_pick`] names a pick saved before
+/// names. A pick it cannot name stays as it was.
+pub fn name_new_picks(settings: &mut WeldSettings, parts: &[&ModelBody]) {
     let seam = settings.weld_type == "seam";
     for (kind, picks) in &mut settings.picks {
         let places = kind == "point" || (seam && kind == "line");

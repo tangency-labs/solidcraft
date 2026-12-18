@@ -252,6 +252,51 @@ mod weld_tests {
         let world = s.world_state().unwrap();
         assert!(Arc::ptr_eq(&s.with_weld_beads(world.clone()), &world), "a symbol only draws no bead");
     }
+    /// SY20, SY21 (weld test guide): a weld picked by one edge, as weld.create takes it with no
+    /// name, is saved named, so a move of its part finds it again (it was "lost": "edge 9 is not
+    /// where it was picked"). A weld that does not build any more keeps its last bead drawn (Q24),
+    /// but Convert to Bodies refuses it with why instead of converting that old bead.
+    #[test]
+    fn a_weld_picked_by_an_edge_follows_its_moved_part_and_a_lost_one_is_not_converted() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":200,"width":60,"height":8,"corner":[-100,-30,-8],"operation":"new","body_name":"Plate"})).unwrap();
+        s.execute("solid.box", &json!({"length":100,"width":8,"height":40,"corner":[-50,-4,0],"operation":"new","body_name":"Stem"})).unwrap();
+        let stem = s.world_state().unwrap().body("Stem").unwrap().body.clone();
+        let (edge, _) = stem.nearest_edge([0.0, -4.0, 0.0].into(), 1e-6).unwrap().unwrap();
+        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":4},"picks":{"line":[{"body":"Stem","index":edge,"edge":[0,-4,0]}]}}))
+            .unwrap();
+        let pick = &s.doc.welds[0].settings.picks["line"][0];
+        assert!(pick.name.as_deref().is_some_and(|n| !n.is_empty()), "saved named: {pick:?}");
+        let status = |s: &mut Session| s.execute("weld.status", &json!({})).unwrap()["welds"][0]["status"].as_str().unwrap().to_string();
+
+        // slid 10 mm along the joint: found by its name, built where the stem is now
+        s.execute("solid.move", &json!({"bodies":["Stem"],"translate":[10,0,0]})).unwrap();
+        assert_eq!(status(&mut s), "built");
+        let world = s.world_state().unwrap();
+        let shown = s.with_weld_beads(world.clone());
+        let bead = shown.bodies[world.bodies.len()..].first().map(|b| b.body.exact_bounds().unwrap()).expect("a bead");
+        assert!((bead.min.x - -40.0).abs() < 1e-6 && (bead.max.x - 60.0).abs() < 1e-6, "{bead:?}");
+
+        // lifted 10 mm off the plate: its bead is not carried up with it (the pick names the stem
+        // only), the weld says how far apart the parts are, and it is not converted
+        s.execute("solid.move", &json!({"bodies":["Stem"],"translate":[0,0,10]})).unwrap();
+        let r = s.execute("weld.status", &json!({})).unwrap();
+        let why = r["welds"][0]["why"].as_str().unwrap_or_default().to_string();
+        assert!(why.contains("10.0 mm apart"), "{r}");
+        let refused = s.execute("weld.to_bodies", &json!({}));
+        assert!(matches!(refused, Err(EngineError::BadParams { .. })), "{refused:?}");
+        assert!(s.doc.weld_bodies.is_empty());
+        // set down again: built
+        s.execute("solid.move", &json!({"bodies":["Stem"],"translate":[0,0,-10]})).unwrap();
+        assert_eq!(status(&mut s), "built");
+
+        // the plate gone: no weld; its last bead stays drawn, but is not converted
+        s.execute("selection.delete", &json!({"items":[{"type":"body","name":"Plate"}]})).unwrap();
+        assert_ne!(status(&mut s), "built");
+        let refused = s.execute("weld.to_bodies", &json!({}));
+        assert!(matches!(refused, Err(EngineError::BadParams { .. })), "{refused:?}");
+        assert!(s.doc.weld_bodies.is_empty());
+    }
     /// W78: a weld converted to a body: the bead's own shape in the weld's colour, listed with the
     /// design's bodies; the weld stays and draws no bead of its own beside it. The body keeps the
     /// process's look until a feature changes its shape. Deleting the body, or undo, brings the

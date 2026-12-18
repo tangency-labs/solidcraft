@@ -603,6 +603,24 @@ fn a_butt_weld_round_two_tubes_builds_from_its_record() {
     same_moved_within(&build(false), &build(true), "butt round tubes", 1e-6, 1e-6);
 }
 
+/// BR09 (weld test guide): two tubes 2 mm out of line are refused naming the face off the axis,
+/// not as plates whose outer face "is not a plane".
+#[test]
+fn a_butt_weld_round_two_tubes_out_of_line_names_the_face_off_the_axis() {
+    let l = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] };
+    let tube = |x0: f64, x1: f64, lift: f64| {
+        let outline = [l([x0, 40.0], [x1, 40.0]), l([x1, 40.0], [x1, 48.0]), l([x1, 48.0], [x0, 48.0]), l([x0, 48.0], [x0, 40.0])];
+        profiles::revolve_curves(&outline, [0.0, lift, 0.0], [1.0, 0.0, 0.0], TAU, true, None).unwrap()
+    };
+    let (left, right) = (tube(-30.0, -1.0, 0.0), tube(1.0, 30.0, 2.0));
+    let x = [1.0, 0.0, 0.0];
+    let (lw, rw) = ([-1.0, 44.0, 0.0], [1.0, 46.0, 0.0]);
+    let groove = vec![face("left", face_at(&left, x, lw), lw), face("right", face_at(&right, x, rw), rw)];
+    let s = saved("butt", &[("h", 1.0)], vec![("groove", groove)], |s| s.face = "flat".into());
+    let refused = build_weld(&s, &[("left", &left), ("right", &right)]).map(|_| ()).unwrap_err().to_string();
+    assert!(refused.contains("not turned about the joint's axis"), "{refused}");
+}
+
 #[test]
 fn a_groove_s_passes_build_from_its_record() {
     let build = |there: bool| {

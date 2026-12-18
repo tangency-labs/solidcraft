@@ -174,6 +174,10 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
             let beads = crate::weld_beads::build_saving_start(&mut settings, &state).map_err(|why| bad(CMD, why))?;
             placed = Some((state.clone(), beads));
         }
+        // saved with their names, so a later move or edit of the parts finds them (SY20: a moved
+        // web left its unnamed edge pick "not where it was picked", lost)
+        let parts: Vec<&solidcraft_doc::ModelBody> = state.bodies.iter().collect();
+        solidcraft_doc::weld_follow::name_new_picks(&mut settings, &parts);
     }
     if let Some(old) = replace {
         let at = s.doc.welds.iter().position(|w| w.id == old).ok_or_else(|| bad(CMD, "the weld to replace does not exist"))?;

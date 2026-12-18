@@ -3164,6 +3164,24 @@ fn fillet_side(
             }
             Ok(built)
         }
+        // edges of one part that no other part touches any more (SY20: a web moved 10 mm off its
+        // plate): the nearest part and how far, past the fillet's gap limit, not "a point of joint
+        // 1 lies on no face"
+        // shortcut: a gap under the limit but past BELOW_REACH keeps the kernel's refusal; take the
+        // nearest part into `order` there if such a case turns up
+        Err(e @ (R::FacesApart { .. } | R::NoCorner { .. } | R::NoFace { .. })) if order.len() == 1 && line.iter().all(|p| p.edge) => {
+            let points: Vec<[f64; 3]> = line.iter().filter_map(|p| p.at).collect();
+            let gap = (0..parts.len())
+                .filter(|&i| i != order[0])
+                .map(|i| points.iter().map(|&q| distance_within(parts[i].1, q, NEIGHBOUR_REACH)).fold(f64::INFINITY, f64::min))
+                .fold(f64::INFINITY, f64::min);
+            match crate::weld_joints::max_gap(s, None) {
+                Some(limit) if gap.is_finite() && gap > limit.mm + GAP_SLACK => {
+                    Err(WeldBuildRefusal::TooFarApart { gap, max: limit.mm, what: "a fillet weld", standard: limit.source })
+                }
+                _ => Err(e.into()),
+            }
+        }
         Err(e) => Err(e.into()),
     }
 }
@@ -4617,6 +4635,8 @@ fn butt_bead(
                     Ok(r) => r,
                     // the turned groove's fill refused: its words, with the size that builds
                     Err(fill @ RevolvedRefusal::Groove(GrooveRefusal::Fill { .. })) => return Err(fill.into()),
+                    // tubes out of line (BR09): the face off the axis, not "not a plane"
+                    Err(off @ RevolvedRefusal::NotAboutTheAxis { .. }) => return Err(off.into()),
                     Err(_) => return Err(e.into()),
                 };
                 let notices = groove_notes(r.notes());
