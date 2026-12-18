@@ -8,6 +8,20 @@ small changes that get there. Read it with [`sheet-metal-naming.md`](sheet-metal
 come from history, never from an index) and
 [`persistent-naming-proposal.md`](persistent-naming-proposal.md) (#7990).
 
+## Why
+
+A sheet metal part should come out the same however it was made: whichever tool made each panel,
+and whatever order the features ran in. Main can't promise that, because each route repeats the
+sheet's work in its own way, so a fix made in one route misses the others. A channel's web that
+loses 1.707 mm when returns are added (#19758) is fixed by #34134 only where a sketch drew the web;
+#34161 is the same corner built two other ways, still wrong. A separate corner path for flanges on
+two sheets (#27890) would be one more copy to keep in step.
+
+The aim is exactly one set of sheet master functions that everything builds on: panels, edges with
+their attributes, the rule, and one update. A tool only turns its inputs into surfaces and
+attributes. A fix to a corner, a cut or a name then lands once and reaches every route, and a new
+tool is only its inputs.
+
 ## The rule
 
 Sheet metal is surfaces, edges with attributes, and rules (#6748).
@@ -377,7 +391,10 @@ A sheet is its masters and its rule, and nothing else:
 - **Panels:** a surface, an outline in its chart, and what made it (its recipe, for names).
 - **Edges:** where panels meet, each with its attribute: a bend (angle, radius, datum, K-factor,
   the reliefs at its ends, and a bend style), a seam or a rip (lap or gap). **Corners:** where
-  bends meet, and how they meet.
+  bends meet, and how they meet. A closed corner is a rip with its lap. By default the lap is a
+  mitre that runs only as far as both panels reach: nothing past the end of the shorter flange
+  changes (#34161). A panel that covers the other at full height is another lap on the same rip,
+  never a corner without a rip.
 - **Material:** holes and cut-outs in the outline (every cut, shadowed through), countersinks and
   counterbores made on purpose (tool bodies anchored to panel faces), perforation patterns, forms.
   "Material" below says what each is.
@@ -400,6 +417,10 @@ history (the panel it came from, and the cut). Neither keeps the old panel's pla
 pieces are no longer joined, they are two bodies. Bodies get their names the way the pieces of any
 cut do (#11658), and a later feature that picked what was split gets every piece (#7990).
 `loose`, `Left::Apart` and the tie #31750 breaks all go.
+
+Sheets on one rule whose surfaces share an edge are one sheet with a rip on that edge. They stay
+separate bodies, and a flange on each meets the other at an ordinary corner across the rip, so no
+corner needs a path of its own (step 35).
 
 ### The feature
 
@@ -690,6 +711,11 @@ family's own panel building.
     several parts opens as several bodies and says so.
 34. [#34205][34205] A cut that splits a panel leaves two panels named from history. `loose` and
     `Left::Apart` go, and a sheet that a cut leaves in pieces is several bodies. Needs 2 and 33.
+35. [#34667][34667] Flanges on two sheets that share an edge. The stitch makes the shared edge a
+    rip, the sheets stay two bodies, and a flange on each meets the other at an ordinary corner
+    across that rip, with its lap, whichever features made them. This replaces the cross-body
+    corner path in #27890: no combined sheet, no side list, no outline written back from a build.
+    Sheets of different rules stay separate here. Needs 22 and 33.
 
 Each step leaves every sheet that builds today building the same, except where the step says
 otherwise and tests it.
@@ -722,3 +748,4 @@ otherwise and tests it.
 [34202]: https://github.com/tangency-labs/solidcraft/issues/34202
 [34204]: https://github.com/tangency-labs/solidcraft/issues/34204
 [34205]: https://github.com/tangency-labs/solidcraft/issues/34205
+[34667]: https://github.com/tangency-labs/solidcraft/issues/34667
