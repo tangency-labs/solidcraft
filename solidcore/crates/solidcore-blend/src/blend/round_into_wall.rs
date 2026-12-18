@@ -485,10 +485,7 @@ fn encloses(
     };
     let (px, py) = flat(p);
     let mut winding = 0_i32;
-    for (i, &(ax, ay)) in ring.iter().enumerate() {
-        let Some(&(bx, by)) = ring.get((i + 1) % ring.len()) else {
-            continue;
-        };
+    for (&(ax, ay), &(bx, by)) in ring.iter().zip(ring.iter().cycle().skip(1)) {
         let side = (bx - ax) * (py - ay) - (px - ax) * (by - ay);
         if ay <= py && by > py && side > 0.0 {
             winding += 1;
