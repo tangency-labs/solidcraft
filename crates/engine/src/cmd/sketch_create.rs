@@ -955,7 +955,9 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
         // dropped without a word. Refused when they differ.
         (Some(r), Some(q)) => {
             let implied = through(q)?;
-            if (implied - r).abs() > 1e-6 * implied.max(r).max(1e-9) {
+            // They agree within 1e-4 of the size (the sketch's own point tolerance scaled by it),
+            // so a `minor` point given to four or five figures still draws.
+            if (implied - r).abs() > 1e-4 * implied.max(r).max(1e-9) {
                 return Err(bad(
                     cmd,
                     format!(
