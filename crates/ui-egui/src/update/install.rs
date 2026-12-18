@@ -115,16 +115,19 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 
 /// The command that runs an installer, waits for it to finish and then starts `exe` (the
 /// installed program), so the app comes back after an update. Windows has no `wait && start` in
-/// a plain process spawn, so PowerShell does the waiting; the installer's exit code is ignored on
-/// purpose: when the user cancels it, the old version is still there to start.
-pub fn relaunch_after(installer: &Path, args: &[String], exe: &Path) -> (PathBuf, Vec<String>) {
+/// a plain process spawn, so PowerShell does the waiting. The program starts whatever the
+/// installer returned (when it fails or is cancelled, the old version is still there to start),
+/// but the exit code is written to `result` first, so the next start can say why the version did
+/// not change (#33082: a failed update used to restart the old version without a word).
+pub fn relaunch_after(installer: &Path, args: &[String], exe: &Path, result: &Path) -> (PathBuf, Vec<String>) {
     // PowerShell single-quoted string: only `'` needs doubling.
     let q = |s: &str| format!("'{}'", s.replace('\'', "''"));
     // msiexec splits its command line itself, so an argument with spaces needs its own quotes.
     let list = args.iter().map(|a| if a.contains(' ') { q(&format!("\"{a}\"")) } else { q(a) }).collect::<Vec<_>>().join(",");
     let script = format!(
-        "Start-Process -FilePath {} -ArgumentList {list} -Wait; Start-Process -FilePath {}",
+        "$p = Start-Process -FilePath {} -ArgumentList {list} -Wait -PassThru; Set-Content -LiteralPath {} -Value $p.ExitCode; Start-Process -FilePath {}",
         q(&installer.to_string_lossy()),
+        q(&result.to_string_lossy()),
         q(&exe.to_string_lossy())
     );
     (
@@ -467,6 +470,41 @@ fn make_executable(path: &Path) -> Result<(), String> {
 #[cfg(not(unix))]
 fn make_executable(_: &Path) -> Result<(), String> {
     Ok(())
+}
+
+/// Where the Windows update writes the installer's exit code for the next start
+/// ([`relaunch_after`]).
+pub fn install_result_file() -> PathBuf {
+    std::env::temp_dir().join("solidcraft-update-result.txt")
+}
+
+/// Why an update did not install, read from the installer's exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NotInstalled {
+    /// Windows Installer was still busy with another installation (1618, `ERROR_INSTALL_ALREADY_RUNNING`),
+    /// as when an earlier attempt left `msiexec` running (#33082).
+    InstallerBusy,
+    /// Any other failure, with the installer's exit code.
+    Failed(i32),
+}
+
+/// The meaning of a Windows Installer exit code for the user: `None` when the update installed
+/// (0; 3010 and 1641 also install, with a restart of Windows pending or started) or when the user
+/// cancelled it (1602), since both need no message.
+pub fn not_installed(code: i32) -> Option<NotInstalled> {
+    match code {
+        0 | 1602 | 1641 | 3010 => None,
+        1618 => Some(NotInstalled::InstallerBusy),
+        other => Some(NotInstalled::Failed(other)),
+    }
+}
+
+/// At start: the exit code a previous Windows update left in `file`, read once (the file is
+/// deleted, so the message is shown at one start only). `None` when there is no readable code.
+pub fn take_install_result(file: &Path) -> Option<i32> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let _ = std::fs::remove_file(file);
+    text.trim().parse().ok()
 }
 
 /// At start: delete the executable a previous update moved aside (`solidcraft.exe.old`).

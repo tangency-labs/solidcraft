@@ -783,6 +783,13 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         #[cfg(not(target_arch = "wasm32"))]
         {
             install::clean_up_after_update(std::env::current_exe().ok().as_deref());
+            if let Some(why) = install::take_install_result(&install::install_result_file()).and_then(install::not_installed) {
+                let message = match why {
+                    install::NotInstalled::InstallerBusy => tr!("update.not_installed_busy").to_string(),
+                    install::NotInstalled::Failed(code) => tr!("update.not_installed", code = &code.to_string()).to_string(),
+                };
+                app.set_status(message, true);
+            }
             if std::env::var("SOLIDCRAFT_UPDATE_CHECK").is_ok_and(|v| v == "0") {
                 app.updater.off = true;
                 return;
@@ -1011,7 +1018,7 @@ fn poll_install(app: &mut SolveApp) {
             // Windows the installer is followed by the new version (see install::relaunch_after).
             app.updater.launch = Some(match std::env::current_exe() {
                 #[cfg(windows)]
-                Ok(exe) => install::relaunch_after(program, args, &exe),
+                Ok(exe) => install::relaunch_after(program, args, &exe, &install::install_result_file()),
                 _ => (program.clone(), args.clone()),
             });
             app.updater.graphics_restart = false;

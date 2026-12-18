@@ -338,12 +338,14 @@ fn macos_disk_image_is_quarantined_before_finder_opens_it() {
 fn windows_installer_is_followed_by_the_new_version() {
     let args =
         vec!["/i".to_string(), r"C:\Users\a b\Temp\solidcraft-update\x.msi".to_string(), "/passive".to_string(), "REBOOT=ReallySuppress".to_string()];
-    let (program, out) = relaunch_after(Path::new("msiexec"), &args, Path::new(r"C:\Program Files\SolidCraft\it's.exe"));
+    let result = Path::new(r"C:\Users\a b\Temp\solidcraft-update-result.txt");
+    let (program, out) = relaunch_after(Path::new("msiexec"), &args, Path::new(r"C:\Program Files\SolidCraft\it's.exe"), result);
     assert_eq!(program, PathBuf::from("powershell"));
     assert_eq!(
         out.last().unwrap(),
         &concat!(
-            r#"Start-Process -FilePath 'msiexec' -ArgumentList '/i','"C:\Users\a b\Temp\solidcraft-update\x.msi"','/passive','REBOOT=ReallySuppress' -Wait; "#,
+            r#"$p = Start-Process -FilePath 'msiexec' -ArgumentList '/i','"C:\Users\a b\Temp\solidcraft-update\x.msi"','/passive','REBOOT=ReallySuppress' -Wait -PassThru; "#,
+            r"Set-Content -LiteralPath 'C:\Users\a b\Temp\solidcraft-update-result.txt' -Value $p.ExitCode; ",
             r"Start-Process -FilePath 'C:\Program Files\SolidCraft\it''s.exe'"
         )
     );
@@ -360,8 +362,54 @@ fn windows_passive_update_always_suppresses_system_reboot() {
     assert_eq!(&args[0..3], ["/i", pkg.to_str().unwrap(), "/passive"]);
     assert!(args.iter().any(|arg| arg == "REBOOT=ReallySuppress"));
     assert_eq!(args.iter().filter(|arg| arg.starts_with("REBOOT=")).count(), 1);
-    let (_, command) = relaunch_after(&program, &args, Path::new(r"C:\Program Files\SolidCraft\solidcraft.exe"));
+    let (_, command) = relaunch_after(&program, &args, Path::new(r"C:\Program Files\SolidCraft\solidcraft.exe"), Path::new("r.txt"));
     assert!(command.last().unwrap().contains("'REBOOT=ReallySuppress'"), "suppression survives the PowerShell relaunch");
+}
+
+/// #33082: a failed Windows update restarted the old version without a word. The relaunch now
+/// writes the installer's exit code before it starts the program again, and still starts it
+/// whatever the code is (the old version must come back after a failure or a cancel).
+#[test]
+fn the_windows_relaunch_keeps_the_installers_exit_code_for_the_next_start() {
+    let args = vec!["/i".to_string(), "x.msi".to_string()];
+    let (_, out) = relaunch_after(Path::new("msiexec"), &args, Path::new(r"C:\S\solidcraft.exe"), Path::new(r"C:\T\result.txt"));
+    let script = out.last().unwrap();
+    let wait = script.find("-Wait -PassThru").expect("the installer's process is kept to read its exit code");
+    let keep = script.find(r"Set-Content -LiteralPath 'C:\T\result.txt' -Value $p.ExitCode").expect("the exit code is written");
+    let start = script.find(r"Start-Process -FilePath 'C:\S\solidcraft.exe'").expect("the program still starts");
+    assert!(wait < keep && keep < start, "wait for the installer, keep its code, then start the program: {script}");
+    assert!(!script.contains("exit") && !script.contains("if ("), "the program starts whatever the code is: {script}");
+}
+
+/// #33082: which Windows Installer exit codes mean the update did not install. Success (0), the
+/// two success codes with a restart of Windows (3010 pending, 1641 started) and a cancel by the
+/// user (1602) give no message; 1618 is the busy installer the issue saw; any other code is named.
+#[test]
+fn windows_installer_exit_codes_tell_whether_the_update_installed() {
+    for code in [0, 1602, 1641, 3010] {
+        assert_eq!(not_installed(code), None, "code {code}");
+    }
+    assert_eq!(not_installed(1618), Some(NotInstalled::InstallerBusy));
+    for code in [1603, 1625, 2203, -1] {
+        assert_eq!(not_installed(code), Some(NotInstalled::Failed(code)), "code {code}");
+    }
+}
+
+/// #33082: the exit code is read at one start only (the file is removed), and a file that holds
+/// no number gives nothing rather than a wrong message.
+#[test]
+fn an_update_result_is_read_once() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-update-result-test-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("result.txt");
+    std::fs::write(&file, "1603\r\n").unwrap();
+    assert_eq!(take_install_result(&file), Some(1603));
+    assert!(!file.exists(), "read once");
+    assert_eq!(take_install_result(&file), None);
+    std::fs::write(&file, "not a code").unwrap();
+    assert_eq!(take_install_result(&file), None);
+    assert!(!file.exists());
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
