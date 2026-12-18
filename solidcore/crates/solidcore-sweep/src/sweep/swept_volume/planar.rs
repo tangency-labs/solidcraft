@@ -170,11 +170,10 @@ fn fitted(f: &impl Fn(f64) -> P2, t0: f64, t1: f64, tolerance: f64) -> Option<(V
     let mut out = Vec::new();
     let mut worst = 0.0f64;
     // spans to do, last first
-    let mut todo: Vec<(f64, f64, usize)> = (0..4)
+    let mut todo: Vec<(f64, f64, usize)> = (0..4_i32)
         .rev()
         .map(|k| {
-            #[allow(clippy::cast_precision_loss)]
-            let (a, b) = (k as f64 / 4.0, (k + 1) as f64 / 4.0);
+            let (a, b) = (f64::from(k) / 4.0, f64::from(k + 1) / 4.0);
             (t0 + (t1 - t0) * a, t0 + (t1 - t0) * b, 0)
         })
         .collect();
