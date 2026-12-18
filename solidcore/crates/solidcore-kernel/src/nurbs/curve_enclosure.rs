@@ -609,8 +609,51 @@ fn derivs_over(
     let k1 = piece.unwrap_or_else(|| span(&cn.u, cn.p, cn.n, s.hi));
     let fixed = piece.is_some();
     let p = cn.p;
-    let p_len = p + 1;
-    let ld_len = ld + 1;
+    // The part of span `k` that `s` covers, `None` where it covers none of it.
+    let covered = |k: usize| -> Option<(f64, f64)> {
+        let ki = k as isize;
+        let has_span = knot(&cn.u, ki) < knot(&cn.u, ki + 1);
+        if !has_span {
+            return None; // a knot repeated: no span
+        }
+        let a = if k == p || fixed {
+            s.lo
+        } else {
+            cmax(s.lo, knot(&cn.u, ki))
+        };
+        let b = if k + 1 == cn.n || fixed {
+            s.hi
+        } else {
+            cmin(s.hi, knot(&cn.u, ki + 1))
+        };
+        // an interval that ends on a knot is the span it lies in, not also the next one's
+        // end point
+        if a > b || (a == b && s.lo < s.hi) {
+            return None;
+        }
+        Some((a, b))
+    };
+    // No span covered: refused before any scratch is sized from the curve's degree (a curve's
+    // fields are public, so its degree is checked only for the spans it has).
+    if !(k0..=k1).any(|k| covered(k).is_some()) {
+        return Err(SolidError::blend(
+            OP,
+            BlendFailure::SectionDegenerate(SectionDegeneracy::NoSpanCoversInterval),
+        ));
+    }
+    let sizes = p
+        .checked_add(1)
+        .and_then(|p_len| Some((p_len, p_len.checked_mul(p_len)?, ld.checked_add(1)?)));
+    let Some((p_len, nb_len, ld_len)) = sizes else {
+        return Err(SolidError::blend(
+            OP,
+            BlendFailure::Defect {
+                why:
+                    "the curve's degree or the derivative order is past what its scratch can hold: \
+                      a B-spline curve the kernel holds has more control points than its degree",
+            },
+        ));
+    };
     let mut first = true;
     let mut rd = vec![VZ; ld_len];
 
@@ -630,13 +673,13 @@ fn derivs_over(
     let mut cv_heap = Vec::new();
     let (nb_buf, am, wm): (&mut [Ivl], &mut [V3<Ivl>], &mut [Ivl]) =
         if let (Some(nb), Some(a_s), Some(w_s)) = (
-            nb_stack.get_mut(..p_len * p_len),
+            nb_stack.get_mut(..nb_len),
             am_stack.get_mut(..p_len),
             wm_stack.get_mut(..p_len),
         ) {
             (nb, a_s, w_s)
         } else {
-            nb_heap.resize(p_len * p_len, IZ);
+            nb_heap.resize(nb_len, IZ);
             am_heap.resize(p_len, VZ);
             wm_heap.resize(p_len, IZ);
             (&mut nb_heap, &mut am_heap, &mut wm_heap)
@@ -656,26 +699,9 @@ fn derivs_over(
         };
 
     for k in k0..=k1 {
-        let ki = k as isize;
-        let has_span = knot(&cn.u, ki) < knot(&cn.u, ki + 1);
-        if !has_span {
-            continue; // a knot repeated: no span
-        }
-        let a = if k == p || fixed {
-            s.lo
-        } else {
-            cmax(s.lo, knot(&cn.u, ki))
-        };
-        let b = if k + 1 == cn.n || fixed {
-            s.hi
-        } else {
-            cmin(s.hi, knot(&cn.u, ki + 1))
-        };
-        // an interval that ends on a knot is the span it lies in, not also the next one's
-        // end point
-        if a > b || (a == b && s.lo < s.hi) {
+        let Some((a, b)) = covered(k) else {
             continue;
-        }
+        };
         // the homogeneous curve is a polynomial of degree p on the span: its derivatives
         // over [a, b] are its Taylor polynomials at the middle m, from exact point
         // derivatives (rounding only)
@@ -898,5 +924,39 @@ mod tests {
                 assert!(v.x.lo <= v.x.hi && v.y.lo <= v.y.hi && v.z.lo <= v.z.hi);
             }
         }
+    }
+
+    /// A curve's fields are public: a degree no scratch can hold is refused with the curve's
+    /// other faults. Where no span covers the interval that is the answer, whatever the degree;
+    /// where one does, the degree is refused, never a panic sizing its scratch.
+    #[test]
+    fn a_degree_past_the_scratch_is_refused_after_the_spans() {
+        let no_span = NurbsCurve {
+            p: usize::MAX - 1,
+            n: 0,
+            u: Vec::new(),
+            pw: Vec::new(),
+        };
+        let err = curve_derivs_over(&no_span, Ivl::new(0.0, 1.0), 0, Some(0)).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains(SectionDegeneracy::NoSpanCoversInterval.what()),
+            "{err}"
+        );
+        let spanned = NurbsCurve {
+            p: usize::MAX,
+            n: 0,
+            u: vec![0.0, 1.0],
+            pw: Vec::new(),
+        };
+        let err = curve_derivs_over(&spanned, Ivl::new(0.0, 1.0), 0, Some(0)).unwrap_err();
+        assert!(err.to_string().contains("scratch"), "{err}");
+        let order = NurbsCurve {
+            p: 1,
+            n: 2,
+            u: vec![0.0, 0.0, 1.0, 1.0],
+            pw: vec![0.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0],
+        };
+        assert!(curve_derivs_over(&order, Ivl::new(0.0, 1.0), usize::MAX, None).is_err());
     }
 }
