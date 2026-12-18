@@ -635,32 +635,37 @@ pub(crate) fn click(app: &mut SolveApp, pos: Pos2) -> bool {
         && let Some((s, _)) = hit(pos)
         && s.snapshot.current(app, feature)
     {
-        let at = s.text.left_center();
-        // A bare stored length is millimetres: it opens with its unit, so it still reads as
-        // millimetres when the design's unit is another (`length_input::stored`).
-        let text = match s.input.kind {
-            Kind::Length => crate::length_input::stored(&app.session.doc, &s.input.expression),
-            _ => s.input.expression.clone(),
-        };
-        let entry = if matches!(s.input.kind, Kind::Length | Kind::Angle) {
-            match provider::activate(app, true, feature, &s.input.name) {
-                Some(provider::Route::Edit(mut editor)) => {
-                    editor.text.clone_from(&text);
-                    Entry::Quantity(editor)
-                }
-                Some(provider::Route::Revealed | provider::Route::ReadOnly | provider::Route::Sketch) => {
-                    EDIT.with(|e| e.borrow_mut().take());
-                    return true;
-                }
-                None => return false,
-            }
-        } else {
-            Entry::Other(text.clone())
-        };
-        EDIT.with(|e| *e.borrow_mut() = Some(Edit { snapshot: s.snapshot, input: s.input, entry, preview: None, opened: text, at, focused: false }));
-        return true;
+        return open(app, s);
     }
     app.viewport.edit_dimensions.is_some() && crate::dim_view::model_text_at(pos) && crate::dim_view::model_double_click(app, pos)
+}
+
+fn open(app: &mut SolveApp, s: Shown) -> bool {
+    let feature = s.snapshot.feature;
+    let at = s.text.left_center();
+    // A bare stored length is millimetres: it opens with its unit, so it still reads as
+    // millimetres when the design's unit is another (`length_input::stored`).
+    let text = match s.input.kind {
+        Kind::Length => crate::length_input::stored(&app.session.doc, &s.input.expression),
+        _ => s.input.expression.clone(),
+    };
+    let entry = if matches!(s.input.kind, Kind::Length | Kind::Angle) {
+        match provider::activate(app, true, feature, &s.input.name) {
+            Some(provider::Route::Edit(mut editor)) => {
+                editor.text.clone_from(&text);
+                Entry::Quantity(editor)
+            }
+            Some(provider::Route::Revealed | provider::Route::ReadOnly | provider::Route::Sketch) => {
+                EDIT.with(|e| e.borrow_mut().take());
+                return true;
+            }
+            None => return false,
+        }
+    } else {
+        Entry::Other(text.clone())
+    };
+    EDIT.with(|e| *e.borrow_mut() = Some(Edit { snapshot: s.snapshot, input: s.input, entry, preview: None, opened: text, at, focused: false }));
+    true
 }
 
 /// What a typed value is sent as: a bare number is in the design's unit for a length and in
@@ -687,17 +692,24 @@ pub(crate) fn set_text(text: &str) {
 
 /// The feature's values, their dimension lines and arrowheads, and the box a click opened.
 pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &Proj, hover: Option<Pos2>) {
+    use crate::dim_view::labels::{Batch, Label, Owner};
+    use solidcraft_ui_kit::manipulations::Priority;
     let (view, frame) = (painter.clip_rect(), ui.ctx().cumulative_frame_nr());
-    let Some((feature, shown)) = layout(app, painter, proj) else {
+    let mut batch = Batch::new(view.intersect(ui.clip_rect()));
+    crate::browser::dims_overlay(app, painter, proj, &mut batch);
+    let Some((feature, mut shown)) = layout(app, painter, proj) else {
         cancel();
         remember(view, frame, Vec::new());
+        batch.finish(app, ui, painter, |_, _, _| {});
         return;
     };
-    remember(view, frame, shown.clone());
+    if let Some(editor) = ui.ctx().memory(|m| m.area_rect(egui::Id::unique("feature_value_edit"))).filter(|_| EDIT.with(|e| e.borrow().is_some())) {
+        batch.reserve(editor);
+    }
     let tk = Tokens::get();
     let drag = DRAG.with(|d| d.borrow().as_ref().map(|d| d.name.clone()));
     let under = hover.and_then(hit);
-    for s in &shown {
+    for (index, s) in shown.iter().enumerate() {
         let lit =
             drag.as_deref() == Some(s.input.name.as_str()) || (drag.is_none() && under.as_ref().is_some_and(|(u, _)| u.input.name == s.input.name));
         // The sketch dimensions' colour (the theme's, or the one Preferences sets), the accent
@@ -734,22 +746,59 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
             // An expression's value has no handle to drag: its arrow only marks its end.
             let handle = solidcraft_engine::doc::expr::is_literal(&s.input.expression);
             if handle {
-                solidcraft_ui_registry::publish_handle(&format!("feature_value:{}", s.input.name), grip(tip, toward));
+                let handle = grip(tip, toward);
+                batch.reserve(Rect::from_center_size(handle, vec2(GRAB_PX, GRAB_PX) * 2.0));
+                solidcraft_ui_registry::publish_handle(&format!("feature_value:{}", s.input.name), handle);
             }
         }
-        if let Some(from) = s.leader {
-            painter.line_segment([from, s.text.clamp(from)], Stroke::new(crate::dim_view::MODEL_LINE_PX, colour));
-        }
-        // The value in the box every dimension has over the model (`dim_view::paint_model_value`).
         let words = if s.line.is_some() {
             shown_text(app, &s.input, s.input.value)
         } else {
             format!("{} {}", solidcraft_ui_text::tr_label(s.input.label), shown_text(app, &s.input, s.input.value))
         };
         let galley = painter.layout_no_wrap(words, crate::dim_view::model_value_font(app), colour);
-        crate::dim_view::paint_model_value(painter, s.text, galley, colour, if passive { 0.55 } else { 1.0 });
-        solidcraft_ui_registry::publish_handle(&format!("feature_value_text:{}", s.input.name), s.text.center());
+        let angle = if app.viewport.screen_dimensions {
+            0.0
+        } else {
+            s.tip.and_then(|(_, toward)| cad_geom::dimension::baseline([0.0; 2], scr(toward))).unwrap_or_default() as f32
+        };
+        let priority = if emphasis == Emphasis::Chosen || drag.as_deref() == Some(s.input.name.as_str()) {
+            Priority::Focused
+        } else if s.leader.is_some() {
+            Priority::Placed
+        } else {
+            Priority::Normal
+        };
+        batch.add(
+            egui::Id::unique(("feature_dimension", feature, &s.input.name)),
+            s.text.center(),
+            priority,
+            Label {
+                owner: Owner::Feature(index, s.input.name.clone()),
+                galley,
+                angle,
+                colour,
+                fade: if passive { 0.55 } else { 1.0 },
+                basic: false,
+                leader: s.leader,
+            },
+        );
     }
+    let mut open_row = None;
+    batch.finish(app, ui, painter, |index, rect, clicked| {
+        let Some(s) = shown.get_mut(index) else { return };
+        if clicked {
+            open_row = Some(s.clone());
+        }
+        s.text = rect;
+        if rect.is_positive() {
+            solidcraft_ui_registry::publish_handle(&format!("feature_value_text:{}", s.input.name), rect.center());
+        }
+    });
+    if let Some(s) = open_row {
+        open(app, s);
+    }
+    remember(view, frame, shown);
     if drag.is_some() || under.as_ref().is_some_and(|(s, arrow)| *arrow && s.line.is_some()) {
         ui.ctx().set_cursor_icon(if drag.is_some() { CursorIcon::Grabbing } else { CursorIcon::Grab });
     }

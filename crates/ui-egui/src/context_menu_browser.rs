@@ -233,6 +233,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 replace_sketch_from_file(app, id, at);
             }
         }
+        "ui.screenDimensions" => app.viewport.screen_dimensions = !app.viewport.screen_dimensions,
         "ui.editDimensions" => {
             app.viewport.edit_dimensions = id_of(p, "sketch");
             app.viewport.edit_feature = id_of(p, "feature");

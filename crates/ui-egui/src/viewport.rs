@@ -519,6 +519,8 @@ pub struct ViewportState {
     /// (`crate::feature_dims`): view state only, never saved, hidden with them.
     pub edit_feature: Option<u64>,
     pub(crate) dimension_selection: crate::feature_dims::provider::State,
+    /// View-only comparison. Never feed projected distances back into constraints.
+    pub(crate) screen_dimensions: bool,
     /// Model notes: the callout selected and the one under the pointer (`model_notes`).
     pub(crate) notes: crate::model_notes::State,
     /// Single sketch curve selected by a pen or finger: its quick size label.
@@ -12167,22 +12169,29 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // held Space owns drags, not a still press, so only a navigation that has started cancels
     // it. A preset's modifier binding (Maya Alt, Alias Shift+Alt) or Ctrl+left orbit is a
     // gesture to navigate from the press on, so it still cancels the hold at once.
+    let dimension_list =
+        hover.is_some_and(|p| crate::dim_view::labels::over_badge(ui, app.viewport.bleed.unwrap_or(rect).intersect(ui.clip_rect()), p));
+    // A badge press must not start a handle behind it. Keep routing a drag
+    // that started elsewhere while the pointer crosses the badge.
+    let badge_press = dimension_list && primary_pressed;
     let handle_owned = !skip_picking
         && !flat
+        && !badge_press
         && (crate::canvas::extrude::route(app, ui, &resp, &proj, handle_camera, primary_pressed)
             || crate::joint_handles::offsets::route(app, ui, &resp, &proj, joint_camera, primary_pressed));
-    let navigating_from_press = handle_owned || brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer;
+    let overlay_owned = handle_owned || dimension_list;
+    let navigating_from_press = overlay_owned || brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer;
     let (held, hold_box) = crate::select_other::track_hold(
         app,
         ui.ctx(),
         &proj,
-        inside && !skip_picking && !handle_owned,
+        inside && !skip_picking && !overlay_owned,
         primary_pressed,
         primary_down,
         hover,
         navigating_from_press,
     );
-    let held = held || handle_owned;
+    let held = held || overlay_owned;
     if crate::select_other::is_open(app) {
         app.viewport.hover_profile_behind = false;
     }
@@ -13670,7 +13679,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     paint_lost_sources(app, &painter, &proj);
     overlays(app, &painter, &proj);
     crate::feature_dims::provider::prepare(app);
-    crate::browser::dims_overlay(app, &painter, &proj);
+    crate::feature_dims::show(app, ui, &painter, &proj, hover);
     paint_device_pivot(app, &painter, &proj);
     crate::model_annotations::draw(app, &painter, &proj);
     crate::model_weld_symbols::draw(app, &painter, &proj);
@@ -13683,7 +13692,6 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::dim_view::show(app, ui, &painter, &proj);
     crate::sketch_text_handles::show(app, ui, &painter, &proj, hover);
     crate::plane_resize::show(app, ui, &painter, &proj, hover);
-    crate::feature_dims::show(app, ui, &painter, &proj, hover);
     crate::sketch3d::show(app, &painter, &proj);
     let tracking_cursor = hover.filter(|_| inside && !navigating && !app.esc_handled && !ui.input(|i| i.key_pressed(egui::Key::Escape)));
     crate::inference::track_and_show(app, &painter, &proj, tracking_cursor);

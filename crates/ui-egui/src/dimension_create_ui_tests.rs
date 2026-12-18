@@ -5241,6 +5241,69 @@ fn selection_dimensions_discard_a_stale_arrow_drag_before_it_overwrites_a_new_dr
     assert_eq!(h.app.session.undo.len(), after);
 }
 
+#[test]
+fn annotation_layout_projection_keeps_the_dimension_and_its_undo_history() {
+    let (mut h, _) = shown_dimensions();
+    let before = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    let value = model_text_shape(&h, "d2").galley.text().to_owned();
+    assert!(!h.app.viewport.screen_dimensions);
+    let aligned = model_text_shape(&h, "d2");
+    assert!((aligned.angle.abs() - std::f32::consts::FRAC_PI_2).abs() < 0.01);
+    let item = crate::ui_kit::Item::action("ui.screenDimensions", "Project dimensions", "dimension");
+    crate::context_menu::run_item(&mut h.app, &item, egui::Pos2::ZERO);
+    for distance in [55.0, 100.0, 180.0] {
+        h.app.cam.distance = distance;
+        h.settle();
+        let projected = model_text_shape(&h, "d2");
+        assert_eq!(projected.angle, 0.0);
+        assert_eq!(projected.galley.text(), value);
+        assert_eq!(h.app.session.doc.to_json(), before);
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+}
+
+#[test]
+fn annotation_layout_keeps_a_dragged_label_on_the_sketch_plane() {
+    let (mut h, _) = plate_values_shown();
+    let sketch = h.app.viewport.edit_dimensions.unwrap();
+    let constraint = h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.param.as_deref() == Some("d1")).unwrap().id.clone();
+    let saved = h.app.session.doc.to_json();
+    let undo = h.app.session.undo.len();
+    let [x, y] = model_text(&h, "d1");
+    h.step(&json!({"drag":[[x,y],[x+24.0,y+26.0]],"steps":6})).unwrap();
+    h.settle();
+    let anchor = crate::feature_dims::provider::plane_point(&h.app, sketch, &constraint).unwrap();
+    let from = egui::Pos2::from(model_text(&h, "d1"));
+    let to = from + egui::vec2(18.0, -17.0);
+    drag_label_preview(&mut h, from, to);
+    assert_ne!(crate::feature_dims::provider::plane_point(&h.app, sketch, &constraint), Some(anchor));
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frame_with(vec![label_button(to, false)]);
+    assert_eq!(crate::feature_dims::provider::plane_point(&h.app, sketch, &constraint), Some(anchor));
+    h.call("ui.view", json!({"view":"top"}));
+    h.settle();
+    assert_eq!(crate::feature_dims::provider::plane_point(&h.app, sketch, &constraint), Some(anchor));
+    assert_eq!(h.app.session.doc.to_json(), saved);
+    assert_eq!(h.app.session.undo.len(), undo);
+}
+
+#[test]
+fn annotation_layout_separates_dense_dimensions_at_multiple_scales() {
+    let (mut h, _) = shown_dimensions();
+    h.call("ui.prefs", json!({"dimension_text_scale":1.5}));
+    for distance in [80.0, 280.0, 1100.0] {
+        h.app.cam.distance = distance;
+        h.settle();
+        let first = model_text_shape(&h, "d1").visual_bounding_rect();
+        let second = model_text_shape(&h, "d2").visual_bounding_rect();
+        assert!(!first.intersects(second), "{distance}: {first:?} {second:?}");
+        let at = model_text(&h, "d1");
+        h.frames(2);
+        assert_eq!(model_text(&h, "d1"), at);
+    }
+}
+
 fn label_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
     egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }
 }

@@ -1076,3 +1076,129 @@ fn selection_dimensions_edit_one_driver_and_reveal_its_linked_result() {
     ));
     assert_eq!(session.draft(), &[18.0, 36.0]);
 }
+
+/// Reordering a provider or changing DPI cannot change which dimension
+/// gets the first lane. A grip is fixed, then the focused editor wins.
+#[test]
+fn dimension_layout_keeps_the_grip_editor_and_stable_mark_order() {
+    use egui::{Id, Rect, pos2, vec2};
+    use manipulations::{LabelBox, LabelLayout, Priority};
+    for scale in [0.75, 1.0, 1.5, 2.0] {
+        let view = Rect::from_min_size(pos2(313., 47.), vec2(390., 260.) * scale);
+        let at = view.center();
+        let wanted = Rect::from_center_size(at, vec2(70., 18.) * scale);
+        let grip = Rect::from_center_size(at, vec2(20., 18.) * scale);
+        let make = |n, rank| LabelBox::new(Id::unique(("mark", n)), wanted, rank);
+        let mut labels = vec![
+            make(1, Priority::Normal),
+            make(2, Priority::Placed),
+            make(3, Priority::Focused),
+            LabelBox::new(Id::unique("grip"), grip, Priority::Grip),
+            make(4, Priority::Normal),
+        ];
+        let mut backwards = labels.clone();
+        backwards.reverse();
+        let mut layout = LabelLayout::new(view, 2. * scale);
+        assert!(layout.arrange(&mut labels).is_empty());
+        assert_eq!(labels[3].rect, grip);
+        assert!(labels[2].rect.bottom() < grip.top());
+        assert!(labels[1].rect.top() > grip.bottom());
+        assert!(layout.overflow_rect().is_none());
+        for (i, b) in labels.iter().enumerate() {
+            assert!(view.contains_rect(b.rect));
+            assert!(labels[..i].iter().all(|other| !other.rect.intersects(b.rect)));
+        }
+        let mut other = LabelLayout::new(view, 2. * scale);
+        assert!(other.arrange(&mut backwards).is_empty());
+        backwards.reverse();
+        assert_eq!(labels, backwards);
+    }
+}
+
+#[test]
+fn dimension_layout_protects_the_actual_overlay_editor_and_preserves_focus() {
+    use egui::{Id, Rect, pos2, vec2};
+    use manipulations::{Editor, Label, LabelBox, LabelLayout, Overlay, Priority};
+    let ctx = context();
+    let module = description(
+        json!({"value":{"label":{"user":"Width"},"ty":"length","value":{"length":12.0},"revision":0,"availability":"enabled","commit":"on_submit"}}),
+    );
+    let mut editor = Editor::open(&module.instance, &module.root).unwrap();
+    let pane = Rect::from_min_size(pos2(250., 10.), vec2(600., 300.));
+    let grip = pane.center();
+    let labels = [Label { field: &module.root, pivot: pane.left_center(), anchor: grip, text: "12 mm" }];
+    let mut overlay = Overlay::default();
+    let mut editor_id = None;
+    for _ in 0..2 {
+        raw_frame(&ctx, egui::RawInput { screen_rect: Some(pane), focused: true, ..Default::default() }, |ui| {
+            let mut layout = LabelLayout::new(ui.clip_rect(), 2.);
+            let result =
+                overlay.show_with_layout(ui, &module.instance, Some((grip, PointerPrecision::Coarse)), &labels, Some(&mut editor), &mut layout);
+            let r = result.editor.unwrap();
+            assert!(ui.memory(|m| m.has_focus(r.id)));
+            assert_eq!(r.id, *editor_id.get_or_insert(r.id));
+            let mut dimensions = [LabelBox::new(Id::unique("pitch"), r.rect, Priority::Placed)];
+            assert!(layout.arrange(&mut dimensions).is_empty());
+            assert!(!dimensions[0].rect.intersects(r.rect));
+            assert!(!dimensions[0].rect.contains(grip));
+        });
+    }
+}
+
+#[test]
+fn dimension_layout_exposes_dense_overflow_to_the_keyboard_in_its_own_pane() {
+    use egui::{Id, Rect, pos2, vec2};
+    use manipulations::{LabelBox, LabelLayout, Priority};
+    let ctx = context();
+    let pane = Rect::from_min_size(pos2(140., 10.), vec2(370., 240.));
+    let preferred = Rect::from_center_size(pane.center(), vec2(92., 18.));
+    let mut labels: Vec<_> = (0..60).map(|i| LabelBox::new(Id::unique(("constraint", i)), preferred, Priority::Normal)).collect();
+    let mut layout = LabelLayout::new(pane, 2.);
+    let hidden = layout.arrange(&mut labels);
+    assert!(!hidden.is_empty());
+    let button = layout.overflow_rect().unwrap();
+    assert!(pane.contains_rect(button));
+    for (i, b) in labels.iter().enumerate() {
+        if hidden.contains(&i) {
+            assert_eq!(b.rect, preferred);
+        } else {
+            assert!(!b.rect.intersects(button));
+        }
+    }
+    let rows: Vec<_> = hidden.iter().map(|&i| (labels[i].id, format!("Pitch {i}"))).collect();
+    let mut frame = |events, focus| {
+        let input = egui::RawInput { screen_rect: Some(pane), events, focused: true, ..Default::default() };
+        let mut picked = None;
+        raw_frame(&ctx, input, |ui| {
+            ui.set_clip_rect(pane);
+            let id = ui.make_persistent_id("dimension-overflow");
+            if focus {
+                ui.memory_mut(|m| m.request_focus(id));
+            }
+            if let Some(key) = layout.overflow_ui(ui, &rows) {
+                picked = Some(key);
+            }
+        });
+        picked
+    };
+    let _ = frame(vec![], true);
+    let _ = frame(key(egui::Key::Enter), false);
+    let _ = frame(vec![], false);
+    assert!(crate::Menu::any_open(&ctx));
+    let selected = frame(key(egui::Key::Enter), false).unwrap();
+    assert!(rows.iter().any(|(id, _)| *id == selected));
+}
+
+#[test]
+fn dimension_layout_does_not_move_invalid_boxes_or_offscreen_grips_into_another_pane() {
+    use egui::{Id, Rect, pos2, vec2};
+    use manipulations::{LabelBox, LabelLayout, Priority};
+    let pane = Rect::from_min_size(pos2(200., 0.), vec2(120., 120.));
+    let mut layout = LabelLayout::new(pane, 2.);
+    let remote = Rect::from_center_size(pos2(100., 50.), vec2(18., 18.));
+    let mut labels =
+        [LabelBox::new(Id::unique("offscreen"), remote, Priority::Grip), LabelBox::new(Id::unique("missing"), Rect::NOTHING, Priority::Normal)];
+    assert_eq!(layout.arrange(&mut labels), [0, 1]);
+    assert_eq!(labels[0].rect, remote);
+    assert_eq!(labels[1].rect, Rect::NOTHING);
+}

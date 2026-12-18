@@ -1,5 +1,8 @@
 //! Screen-only controls for the spatial presentation of existing Value nodes.
 //! Hosts own input routing, capture and the outer viewport surface.
+mod layout;
+pub use layout::{LabelBox, LabelLayout, Priority};
+
 use super::{present::semantics, text::resolve, values, widget_id};
 use egui::{Color32, Painter, Pos2, Rect, Response, Shape, Stroke, Ui, Vec2, vec2};
 use solidcraft_theme::Tokens;
@@ -285,19 +288,34 @@ impl Overlay {
         labels: &[Label<'_>],
         editor: Option<&mut Editor>,
     ) -> OverlayResponse {
-        let mut occupied = Vec::new();
+        let mut layout = LabelLayout::new(ui.clip_rect(), Tokens::get().space_2);
+        self.show_with_layout(ui, instance, active, labels, editor, &mut layout)
+    }
+
+    /// Place the captured grip and exact editor before passive dimensions.
+    /// Use the same pane's layout for subsequent annotation batches.
+    pub fn show_with_layout(
+        &mut self,
+        ui: &mut Ui,
+        instance: &InstanceEpoch,
+        active: Option<(Pos2, PointerPrecision)>,
+        labels: &[Label<'_>],
+        editor: Option<&mut Editor>,
+        layout: &mut LabelLayout,
+    ) -> OverlayResponse {
         if let Some((grip, precision)) = active
             && grip.is_finite()
         {
             let radius = hit_radius(precision);
-            occupied.push(Rect::from_center_size(grip, Vec2::splat(radius * 2.0)));
+            layout.reserve(Rect::from_center_size(grip, Vec2::splat(radius * 2.0)));
         }
+        let occupied = &mut layout.occupied;
         let mut result = OverlayResponse::default();
         let mut previous = std::mem::take(&mut self.placements);
         if let Some(edit) = editor {
             let mut placement = previous.remove(&edit.field).unwrap_or_default();
             if let Some(label) = labels.iter().find(|label| edit.matches(instance, label.field)) {
-                result.editor = edit.show_at(ui, label, &mut placement, &mut occupied);
+                result.editor = edit.show_at(ui, label, &mut placement, occupied);
             }
             self.placements.insert(edit.field.clone(), placement);
             if result.editor.is_none() {
@@ -308,7 +326,7 @@ impl Overlay {
             let field = label.field;
             let std::collections::btree_map::Entry::Vacant(slot) = self.placements.entry(field.id.clone()) else { continue };
             let placement = slot.insert(previous.remove(&field.id).unwrap_or_default());
-            let Some(rect) = placement.hint(ui.painter(), label.pivot, label.anchor, label.text.into(), &mut occupied) else {
+            let Some(rect) = placement.hint(ui.painter(), label.pivot, label.anchor, label.text.into(), occupied) else {
                 result.panel.push(field.id.clone());
                 continue;
             };

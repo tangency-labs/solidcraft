@@ -1555,6 +1555,9 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(crate::timeline::naming_profile_sketch(app, profile, sketch));
         let values = sketch.is_some() || feature.is_some_and(|f| !crate::feature_dims::inputs(app, f).is_empty());
         v.push(act("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": sketch, "feature": feature })).on(values));
+        if app.viewport.edit_dimensions.is_some() || app.viewport.edit_feature.is_some() {
+            v.push(act("ui.screenDimensions", tr!("ui.screen_dimensions"), "dimension").checked(app.viewport.screen_dimensions));
+        }
         v.push(act("ui.lookAt", "Look At", "lookat").on(sel.iter().any(|s| planar(&s))));
         let marked = matches!(sel, [Sel::Face { body, index, .. }] if crate::print_face_ui::is_print_face(app, body, *index));
         v.push(cmd(app, "body.print_face", if marked { "Clear Print Face" } else { "Print Face" }).on(one_flat));

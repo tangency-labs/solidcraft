@@ -27,6 +27,7 @@ pub(crate) struct State {
 #[derive(Clone, Copy, Default)]
 struct Placement {
     offset: egui::Vec2,
+    point: Option<cad_values::Vec2>,
 }
 
 struct Grab {
@@ -39,6 +40,7 @@ struct Grab {
     press: egui::Pos2,
     original: Placement,
     preview: Placement,
+    plane: Option<(cad_values::Plane, egui::Vec2)>,
 }
 
 impl Grab {
@@ -171,12 +173,17 @@ pub(crate) fn offset(app: &SolveApp, feature: bool, owner: u64, local: &str) -> 
     placement(app, feature, owner, local).unwrap_or_default().offset
 }
 
+pub(crate) fn plane_point(app: &SolveApp, owner: u64, local: &str) -> Option<cad_values::Vec2> {
+    placement(app, false, owner, local)?.point
+}
+
 /// Only transient labels come here. Published annotations keep their
 /// owning-plane drag and sketch.dimension_text command.
 pub(crate) fn start_label(app: &mut SolveApp, resp: &egui::Response, proj: &crate::viewport::Proj, press: egui::Pos2) -> bool {
     if app.viewport.dimension_selection.grab.is_some() || !proj.rect.contains(press) || view(app) != crate::view_windows::focused_view(app) {
         return false;
     }
+    let mut plane = None;
     let target = if let Some((s, arrow)) = super::hit(press) {
         let Some(id) = super::target(app) else { return false };
         if arrow || !s.snapshot.current(app, id) {
@@ -184,9 +191,13 @@ pub(crate) fn start_label(app: &mut SolveApp, resp: &egui::Response, proj: &crat
         }
         identity("feature", id, &s.input.name)
     } else {
-        crate::dim_view::model_hit(press)
-            .filter(|m| m.on_plane.is_none() && Some(m.sketch) == app.viewport.edit_dimensions)
-            .and_then(|m| identity("sketch", m.sketch, &m.id))
+        crate::dim_view::model_hit(press).filter(|m| m.on_plane.is_none() && Some(m.sketch) == app.viewport.edit_dimensions).and_then(|m| {
+            if !app.viewport.screen_dimensions {
+                let st = crate::open_meshing::still_world(app);
+                plane = Some((st.sketch(m.sketch)?.plane, m.text.center() - press));
+            }
+            identity("sketch", m.sketch, &m.id)
+        })
     };
     let Some(id) = target else { return false };
     let key = (view(app), id);
@@ -202,6 +213,7 @@ pub(crate) fn start_label(app: &mut SolveApp, resp: &egui::Response, proj: &crat
         press,
         original,
         preview: original,
+        plane,
     });
     true
 }
@@ -251,9 +263,14 @@ pub(crate) fn move_label(app: &mut SolveApp, ui: &egui::Ui, resp: &egui::Respons
         }
     });
     let Some(p) = pos.filter(|p| proj.rect.contains(*p)) else { return true };
-    grab.preview.offset = grab.original.offset + (p - grab.press);
-    if !grab.preview.offset.is_finite() {
-        return true;
+    if let Some((plane, delta)) = grab.plane {
+        let Some(point) = crate::dim_view::on_plane(&grab.proj, &plane, p + delta).filter(|p| p.is_finite()) else { return true };
+        grab.preview = Placement { offset: egui::Vec2::ZERO, point: Some(point) };
+    } else {
+        grab.preview.offset = grab.original.offset + (p - grab.press);
+        if !grab.preview.offset.is_finite() {
+            return true;
+        }
     }
     if released {
         state.labels.insert(grab.key, grab.preview);
