@@ -1,0 +1,1 @@
+offset: Surface Extend with neighbours off runs the extension's sides square to the edge on a sheet of one plane face, and refuses it as not supported yet on curved or several-face sheets (#32057)
