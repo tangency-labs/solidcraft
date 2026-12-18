@@ -3632,4 +3632,78 @@ mod tests {
             "{z:?} {o:?}"
         );
     }
+
+    /// SCX catalogue 85: the nearest point of a spindle torus (tube radius `r` above major
+    /// radius `R`). In the plane through the axis and a point at distance `rho` from the
+    /// axis and height `h`, the torus is two circles of radius `r` centred at `+R` and `-R`,
+    /// so the distance is `min(|d1 - r|, |d2 - r|)`, `d1 = |(rho - R, h)|`,
+    /// `d2 = |(rho + R, h)|`. The `-R` circle is the tube's part past the axis swung to the
+    /// far side; the drop must reach it. The returned point is on the torus at that distance.
+    #[test]
+    fn spindle_torus_nearest_point_reaches_the_tube_past_the_axis() {
+        use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+        use crate::surface::surface::p4::NoObject;
+        use crate::surface::surface::Surface;
+        let k = Kernel::default();
+        for (big, small, q) in [
+            (1.3558, 2.4325, [0.3, 0.0, 0.0]),
+            (1.3558, 2.4325, [0.2, 0.3, 0.5]),
+            (1.3558, 2.4325, [-0.7, -0.4, 0.1]),
+            (1.1456, 2.0119, [0.1, 0.05, 0.9]),
+            (1.0, 0.5, [2.0, 0.3, 0.2]),
+            (1.0, 0.5, [0.2, -0.1, 0.05]),
+        ] {
+            let t = Torus::create_canonical(
+                &k,
+                &Axis2Placement::IDENTITY,
+                big,
+                small,
+                TorusOptions::default(),
+                None,
+            )
+            .expect("torus");
+            let surface = Surface::from(t);
+            let dom = surface.natural_uv_domain_with_nurb(&k).expect("domain");
+            let q = Vec3::new(q[0], q[1], q[2]);
+            let sols = surface
+                .global_point_solve::<NoObject>(
+                    &k,
+                    None,
+                    &dom,
+                    SolverOperation::Minimize,
+                    q,
+                    1e-10,
+                    None,
+                    SolutionRequested::Single,
+                )
+                .expect("solve");
+            let got = sols
+                .as_slice()
+                .iter()
+                .map(|sol| {
+                    let uv = Point2::new(sol.start.param(0).unwrap(), sol.start.param(1).unwrap());
+                    surface.evaluate_point(&k, uv).unwrap()
+                })
+                .min_by(|a, b| a.distance(q).total_cmp(&b.distance(q)))
+                .expect("an answer");
+            let rho = det::hypot(q.x, q.y);
+            let d1 = det::hypot(rho - big, q.z);
+            let d2 = det::hypot(rho + big, q.z);
+            let want = (d1 - small).abs().min((d2 - small).abs());
+            assert!(
+                (got.distance(q) - want).abs() < 1e-8,
+                "R {big} r {small} q {q:?}: {} against {want}",
+                got.distance(q)
+            );
+            // on the torus: |(|xy| - R, z)| = r for the near circle or |(|xy| + R, z)| = r
+            // for the far one, with the point on the far side of the axis from q
+            let g_rho = det::hypot(got.x, got.y);
+            let on_near = (det::hypot(g_rho - big, got.z) - small).abs();
+            let on_far = (det::hypot(g_rho + big, got.z) - small).abs();
+            assert!(
+                on_near.min(on_far) < 1e-8,
+                "R {big} r {small}: {got:?} off the torus"
+            );
+        }
+    }
 }
