@@ -1137,8 +1137,18 @@ pub fn keep_definitions(
             let form = crate::blend::fillet_section::station::as_b_spline(k, surface)?
                 .ok_or_else(missing)?
                 .into_owned();
-            *surface = crate::surface::implicit::AnalyticSupport::derive_revolution(k, &form)?;
+            let mut revolution =
+                crate::surface::implicit::AnalyticSupport::derive_revolution(k, &form)?;
+            // the face owns it as it owned the torus, at the face's tolerance
+            revolution.set_owner(surface.set_owner(None));
+            *surface = revolution;
+            b.sync_face_surface_tolerance(round.face)?;
         }
+        let surface = b
+            .face_mut(round.face)?
+            .surface
+            .as_mut()
+            .ok_or_else(missing)?;
         definition.recertify(k, surface)?;
         surface.set_exact_round(Some(definition));
     }
