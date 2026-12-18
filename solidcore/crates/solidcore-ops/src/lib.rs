@@ -130,6 +130,8 @@ pub mod provenance;
 pub mod pull_side;
 pub mod query;
 pub mod rational_rim;
+/// The log of the construction paths each blend tries (feature `attempts`; off, nothing).
+pub use solidcore::attempts;
 #[doc(hidden)]
 pub use solidcore::eval::ray_spline;
 #[doc(hidden)]
@@ -234,6 +236,7 @@ pub use blend::StepCause;
 pub use blend::StepFailure;
 pub use blend::Turn;
 pub use blend::FIT_CANDIDATES;
+pub use blend::{chamfers_as_before, ChamfersAsBeforeScope};
 pub use body::backward_sheet_faces;
 pub use body::make_box;
 pub use body::make_cone;
