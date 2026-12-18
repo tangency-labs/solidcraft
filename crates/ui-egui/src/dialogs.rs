@@ -7953,6 +7953,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         let under_modal = own_window && crate::ui_kit::Container::modal_input_blocked_here_or_root(ctx);
         // The dialog's values before a click in its own window, for a pick that click makes.
         let mut pick_before = None;
+        // The key name of a Tab that moved a pick in the window's pass, taken back from the
+        // window's queue once the window state is back in `app` (below).
+        let mut tab_taken = None;
         let mut own = own_window.then(|| (std::mem::take(&mut app.dialog_window), std::mem::take(&mut app.blur)));
         // Drawn once docked; in its own window once per pass of that window's frame.
         let mut draw = |ctx: &egui::Context| {
@@ -7974,16 +7977,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 // the main window's pass does for a docked card (#34244 review).
                 // The window queued the press for the app's shortcuts before the form drew: a
                 // press that moved the pick is taken back from that queue, so a command bound to
-                // Tab does not run too (#34244 review).
+                // Tab does not run too (#34244 review). The queue is in the window state `show`
+                // holds while the form draws, so it is taken back once that state is restored.
                 if own_window
                     && !under_modal
                     && let Some(back) = crate::sketch_modify_ui::tab_between_picks_taken(&mut d, ctx)
                 {
                     let mods = if back { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
-                    let name = crate::keymap::key_name(egui::Key::Tab, mods);
-                    if let Some(at) = app.dialog_window.keys_out.iter().rposition(|n| *n == name) {
-                        app.dialog_window.keys_out.remove(at);
-                    }
+                    tab_taken = Some(crate::keymap::key_name(egui::Key::Tab, mods));
                 }
             }
             // An Escape a popup or menu of the card takes closes that alone (#34244 review).
@@ -8087,7 +8088,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
             None => draw(ctx).0,
         };
-        if let Some((state, blur)) = own {
+        if let Some((mut state, blur)) = own {
+            if let Some(name) = tab_taken
+                && let Some(at) = state.keys_out.iter().rposition(|n| *n == name)
+            {
+                state.keys_out.remove(at);
+            }
             app.dialog_window = state;
             app.blur = blur;
         }
