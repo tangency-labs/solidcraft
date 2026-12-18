@@ -144,6 +144,34 @@ impl ApexCone {
             && (c.radius(at_foot).abs() - self.foot[0]).abs() <= self.zone)
     }
 
+    /// Whether face `f` of `b` bounds the region the chamfer takes off: it lies on the flat
+    /// face's plane, on the ball's sphere or on the chamfer's cone ([`Self::is_cone_face`]).
+    /// The part's material within the cutter is the chamfer's alone only where every face of it
+    /// is one of these: any other face (a second lump over the flat face, a floor the cone runs
+    /// into) bounds other material.
+    ///
+    /// # Errors
+    /// The kernel's errors reading the face.
+    pub fn bounds_the_chamfer(&self, b: &Brep, f: FaceId) -> Result<bool> {
+        if self.is_cone_face(b, f)? {
+            return Ok(true);
+        }
+        let Some(surface) = crate::topology::face::p2::surface(b, f)? else {
+            return Ok(false);
+        };
+        Ok(match AnalyticSupport::of(surface).map(|a| a.implicit()) {
+            Some(Implicit::Plane { origin, normal }) => {
+                normal.cross(self.axis).length() <= SAME_AXIS.max(self.zone)
+                    && (origin - self.centre).dot(self.axis).abs() <= self.zone
+            }
+            Some(Implicit::Sphere { centre, radius }) => {
+                (centre - (self.centre + self.axis * self.lift)).length() <= self.zone
+                    && (radius - self.ball).abs() <= self.zone
+            }
+            _ => false,
+        })
+    }
+
     /// The faces of `b` on the chamfer's cone ([`Self::is_cone_face`]), by index in its face
     /// list: the face the cut made.
     ///

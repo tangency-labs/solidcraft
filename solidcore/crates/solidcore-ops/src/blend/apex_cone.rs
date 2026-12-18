@@ -6,10 +6,12 @@
 //! part's material within it is the chamfer's alone, and cuts it.
 
 use solidcore::blend::apex_cone::{flat_face, plan, ApexCone, DownTheBall};
+use solidcore::blend::chamfer_side::faces_along;
 use solidcore::topology::{Brep, EdgeId};
+use solidcore::Vec3;
 
-use super::{done, first_faces, Along};
-use crate::body::{Body, Contract, Expect, Proof};
+use super::{blend_expect, done, first_faces, Along};
+use crate::body::{Body, Contract, Expect};
 use crate::boolean::boolean;
 use crate::session::{read_body, with_body};
 use crate::sweep::{revolve, Curve};
@@ -89,6 +91,17 @@ pub(super) fn chamfer_to_apex(
                 let Some(faces) = first_faces(k, b, copied_order.as_ref(), &picked, along)? else {
                     return Ok(Ok(None));
                 };
+                // a named first face that is not one of its edge's faces is the executive's to
+                // refuse (ChamferFaceNotOfEdge), as on main
+                if faces.len() != picked.len() {
+                    return Ok(Ok(None));
+                }
+                for (&e, &f) in picked.iter().zip(&faces) {
+                    let [(f0, _), (f1, _)] = faces_along(k, b, e, Vec3::new(0.0, 0.0, 1.0))?;
+                    if f != f0 && f != f1 {
+                        return Ok(Ok(None));
+                    }
+                }
                 let on = faces.iter().filter(|&&f| f == flat).count();
                 match second {
                     // every first distance along the flat face, or every one down the ball
@@ -107,7 +120,8 @@ pub(super) fn chamfer_to_apex(
         let Some(cone) = plan(k, b, &picked, on_flat, down)? else {
             return Ok(Ok(None));
         };
-        let expect = Expect::under(k, b, Proof::default(), contract)?;
+        // a valid input is held to a valid result, as every other chamfer is
+        let expect = blend_expect(k, b, contract)?;
         Ok(Ok::<_, Error>(Some((cone, expect))))
     })??;
     let Some((cone, expect)) = planned else {
@@ -136,7 +150,19 @@ fn cut_by_cone(
             "the cone of a chamfer to a flat face's centre holds none of the part",
         ));
     };
-    if !cone.takes_only_the_chamfer(within.volume(1e-9)?) {
+    // the material within the cutter is the chamfer's alone: its volume, and every face of it
+    // on the flat face's plane, the ball or the cone (another face bounds other material, which
+    // could make the volume up by coincidence)
+    let only_the_chamfer = cone.takes_only_the_chamfer(within.volume(1e-9)?)
+        && with_body("chamfer_to_apex", &within, |_, b| {
+            for &f in b.face_list().to_vec().iter() {
+                if !cone.bounds_the_chamfer(b, f)? {
+                    return Ok(Ok::<_, Error>(false));
+                }
+            }
+            Ok(Ok(true))
+        })??;
+    if !only_the_chamfer {
         let p = cone.at(cone.foot);
         return Err(Error::TooLarge {
             size: 0.0,
