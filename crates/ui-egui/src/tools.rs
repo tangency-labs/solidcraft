@@ -34,6 +34,12 @@ pub const REGISTRATIONS: &[solidcraft_ui_intent::form::registration::Definition]
     },
     || {
         Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
+            command: "form.prototype.smooth",
+            reason: "Applies the supplied smoothing settings directly to the active Form cage.",
+        })
+    },
+    || {
+        Ok(solidcraft_ui_intent::form::registration::Registration::NonInteractive {
             command: "frame.joint_plate",
             reason: "The engine builds the plate from the supplied joint and settings without opening a tool.",
         })

@@ -141,7 +141,12 @@ pub fn describe(app: &mut SolveApp, handle: Handle, view_basis: Option<[Vec3; 2]
         let (u, v) = Triad::plane_axes(i);
         [t.frame[u], t.frame[v]]
     } else {
-        let [Some(u), Some(v)] = view_basis.ok_or("missing Move view basis")?.map(|axis| cad_geom::affine::directed_unit(axis.into())) else {
+        // Keep the grab's unit directions bit-for-bit. Normalizing them a
+        // second time can change the exact panel text on oblique views.
+        let [Some(u), Some(v)] = view_basis.ok_or("missing Move view basis")?.map(|axis| {
+            let direction = axis.into();
+            if cad_geom::vector::length_squared(direction) == 1.0 { Some(direction) } else { cad_geom::affine::directed_unit(direction) }
+        }) else {
             return Err("invalid Move view basis".into());
         };
         [u.into(), v.into()]
