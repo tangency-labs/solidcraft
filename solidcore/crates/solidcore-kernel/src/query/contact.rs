@@ -2490,11 +2490,11 @@ mod tests {
         );
         let tm = 0.5 * (t0 + t1);
         let r = 2.0;
-        let mid = r / (0.5 * (t1 - t0)).cos();
+        let mid = r / det::cos(0.5 * (t1 - t0));
         let pts = vec![
-            [r * t0.cos(), r * t0.sin()],
-            [mid * tm.cos(), mid * tm.sin()],
-            [r * t1.cos(), r * t1.sin()],
+            [r * det::cos(t0), r * det::sin(t0)],
+            [mid * det::cos(tm), mid * det::sin(tm)],
+            [r * det::cos(t1), r * det::sin(t1)],
         ];
         let (lo, hi) =
             pts.iter()
@@ -2511,14 +2511,14 @@ mod tests {
         };
         // a small square in the box's outer corner, 0.05 outside the circle
         let corner = [hi[0] - 0.01, hi[0], hi[1] - 0.01, hi[1]];
-        assert!((hi[0].hypot(hi[1]) - r) > 0.05);
+        assert!((det::hypot(hi[0], hi[1]) - r) > 0.05);
         assert!(!part.may_meet(corner));
         // and one on the arc still meets it
         let on = [
-            r * tm.cos() - 0.005,
-            r * tm.cos() + 0.005,
-            r * tm.sin() - 0.005,
-            r * tm.sin() + 0.005,
+            r * det::cos(tm) - 0.005,
+            r * det::cos(tm) + 0.005,
+            r * det::sin(tm) - 0.005,
+            r * det::sin(tm) + 0.005,
         ];
         assert!(part.may_meet(on));
     }
