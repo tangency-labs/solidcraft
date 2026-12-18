@@ -282,6 +282,13 @@ impl<'de> Deserialize<'de> for WholeProfileBoundary {
 pub enum ProfileSel {
     /// Every profile.
     All,
+    /// What a solid feature takes when `profiles` is left out and the sketch has a loop inside
+    /// another or a gap that crossing loops close off (`profile_refs::default_profile_selection`):
+    /// every drawn profile, a loop inside another its hole, projected references neither adding
+    /// to it nor cutting it (as for `All`). Worked out again from the sketch on
+    /// every evaluation, so it follows an outline drawn again with new curves (#33362). Saved as
+    /// `{"type": "drawn_material"}`; older designs saved the curves of the profiles it took.
+    DrawnMaterial,
     /// Profiles by index in the solved sketch's profile list.
     Indices { indices: Vec<usize> },
     /// Profiles whose outer loop is made of exactly these curves, or pieces of them where other
@@ -1396,6 +1403,9 @@ pub enum FeatureKind {
         /// Target body names for join/cut/intersect (empty = all bodies).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
+        /// Target features whose live created bodies take part in join/cut/intersect.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_features: Vec<FeatureId>,
         /// Thin: a wall along sketch curves instead of the profiles (which are then unused).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         thin: Option<ThinWall>,
@@ -1411,6 +1421,8 @@ pub enum FeatureKind {
         operation: Operation,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_features: Vec<FeatureId>,
         /// Two Sides: the angle on the other side.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(angle = "Angle 2")]
@@ -1689,6 +1701,9 @@ pub enum FeatureKind {
     Combine {
         target: BodyName,
         tools: Vec<BodyName>,
+        /// Features whose live created bodies are dynamically resolved as tool bodies.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tool_features: Vec<FeatureId>,
         operation: Operation,
         #[serde(default)]
         keep_tools: bool,
@@ -2055,6 +2070,8 @@ pub enum FeatureKind {
         operation: Operation,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_features: Vec<FeatureId>,
         /// Guide rails (one or two) the loft follows between its sections.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         rails: Vec<SweepRail>,
@@ -2118,6 +2135,8 @@ pub enum FeatureKind {
         operation: Operation,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_features: Vec<FeatureId>,
         /// Sweep each run of spans of one spline or ellipse (and of lines in one straight line)
         /// as one wall, as Extrude's walls are. Designs saved before keep a wall per segment, so
         /// their stored face names resolve.
@@ -2275,6 +2294,8 @@ pub enum FeatureKind {
     /// Scale bodies about a point (uniform, or per axis).
     Scale {
         bodies: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        body_features: Vec<FeatureId>,
         /// The fixed point it scales about when `about` is not given (the design origin in
         /// designs saved before `about`).
         #[serde(default)]
@@ -2337,6 +2358,8 @@ pub enum FeatureKind {
     /// A box around bodies, grown by a margin.
     BoundingSolid {
         bodies: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        body_features: Vec<FeatureId>,
         /// Bound every body placed inside the feature's own component instead of `bodies`: its
         /// subcomponents' at any depth and each of their placements, where they stand in its
         /// frame. The box is that component's envelope: it moves with the component, and stands
@@ -2372,6 +2395,8 @@ pub enum FeatureKind {
         operation: Operation,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_features: Vec<FeatureId>,
     },
     /// A cable's body along a saved cable route (#3719): the route's outside diameter swept
     /// along the cable where the parts are placed now. A route that holds its cable's lengths
@@ -2615,6 +2640,8 @@ pub enum FeatureKind {
         face: Option<EmbossFace>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_features: Vec<FeatureId>,
         /// A shift of the picked profiles along the sketch's x before they are laid on the face
         /// (#20386); the sketch is not changed. `None`: no shift.
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2680,6 +2707,8 @@ pub enum FeatureKind {
     /// Move bodies so that `from` lands on `to` (and, with normals, the faces meet face to face).
     Align {
         bodies: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        body_features: Vec<FeatureId>,
         from: Position,
         to: Position,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2837,6 +2866,8 @@ pub enum FeatureKind {
         /// Target body names (empty = the feature's participants, else all bodies of its component).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_features: Vec<FeatureId>,
     },
     /// A living hinge (#17484): rows of staggered slots cut through a plate inside a sketch's
     /// closed profiles (an outer loop is the area, a loop inside it a keep-out), so the plate can
@@ -3159,6 +3190,8 @@ pub enum FeatureKind {
         operation: Operation,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_features: Vec<FeatureId>,
     },
     /// Sheet metal base flange: a sheet from a closed profile (thickness from the rule).
     SheetBase {
@@ -3671,6 +3704,8 @@ pub enum FeatureKind {
     /// tools and outside the rest), each picked by a point inside it.
     BoundaryFill {
         tools: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tool_features: Vec<FeatureId>,
         /// Planes (origin or construction planes) that also bound the cells, each cutting space
         /// like an infinite plane: a cell lies on the side of it its point is on.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3685,6 +3720,8 @@ pub enum FeatureKind {
     /// Remove bodies from the model (from here on in the timeline).
     Remove {
         bodies: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        body_features: Vec<FeatureId>,
     },
     /// Surface bodies: planar patches filling sketch regions (`profiles` of `sketch`), or a
     /// closed loop of a body's edges (`edges`: points on them, on `body`).
@@ -3721,6 +3758,8 @@ pub enum FeatureKind {
     /// Surface bodies sewn along shared edges into the first one (a solid when they close).
     Stitch {
         bodies: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        body_features: Vec<FeatureId>,
         #[serde(default = "zero_expr")]
         #[walk(length = "Tolerance")]
         tolerance: Expr,
@@ -3735,6 +3774,8 @@ pub enum FeatureKind {
     /// `symmetric`).
     Thicken {
         bodies: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        body_features: Vec<FeatureId>,
         #[walk(length = "Thickness")]
         thickness: Expr,
         #[serde(default)]
@@ -3750,6 +3791,8 @@ pub enum FeatureKind {
         operation: Operation,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         targets: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_features: Vec<FeatureId>,
     },
     /// A surface body swept straight along the sketch normal from open curve chains and the
     /// boundaries of profiles: walls only, no caps.
@@ -4284,6 +4327,8 @@ pub enum FeatureKind {
     },
     Move {
         bodies: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        body_features: Vec<FeatureId>,
         #[walk(length = ["X distance", "Y distance", "Z distance"])]
         translate: [Expr; 3],
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6267,6 +6312,95 @@ impl FeatureKind {
             FeatureKind::CapturePosition { .. } => DefaultFeatureKind::CapturePosition,
         }
     }
+
+    /// Whether this feature resolves any of its body/tool/target inputs dynamically from earlier
+    /// features (`body_features`, `tool_features` or `target_features`).
+    pub fn has_feature_body_inputs(&self) -> bool {
+        match self {
+            FeatureKind::Combine { tool_features, .. } | FeatureKind::BoundaryFill { tool_features, .. } => !tool_features.is_empty(),
+            FeatureKind::Move { body_features, .. }
+            | FeatureKind::Scale { body_features, .. }
+            | FeatureKind::Remove { body_features, .. }
+            | FeatureKind::Align { body_features, .. }
+            | FeatureKind::BoundingSolid { body_features, .. }
+            | FeatureKind::Stitch { body_features, .. } => !body_features.is_empty(),
+            FeatureKind::Thicken { body_features, target_features, .. } => !body_features.is_empty() || !target_features.is_empty(),
+            FeatureKind::Extrude { target_features, .. }
+            | FeatureKind::Revolve { target_features, .. }
+            | FeatureKind::Loft { target_features, .. }
+            | FeatureKind::Sweep { target_features, .. }
+            | FeatureKind::Pipe { target_features, .. }
+            | FeatureKind::Emboss { target_features, .. }
+            | FeatureKind::Coil { target_features, .. }
+            | FeatureKind::CellGrid { target_features, .. } => !target_features.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Upstream features whose live created bodies are dynamically targeted by this feature's
+    /// boolean operation, if it has a `target_features` list.
+    pub fn target_features(&self) -> &[FeatureId] {
+        match self {
+            FeatureKind::Extrude { target_features, .. }
+            | FeatureKind::Revolve { target_features, .. }
+            | FeatureKind::Loft { target_features, .. }
+            | FeatureKind::Sweep { target_features, .. }
+            | FeatureKind::Pipe { target_features, .. }
+            | FeatureKind::Emboss { target_features, .. }
+            | FeatureKind::Coil { target_features, .. }
+            | FeatureKind::CellGrid { target_features, .. }
+            | FeatureKind::Thicken { target_features, .. } => target_features,
+            _ => &[],
+        }
+    }
+
+    /// Every upstream feature id referenced dynamically as a body/tool/target input
+    /// (`body_features`, `tool_features`, `target_features`).
+    pub fn feature_body_ids(&self) -> Vec<FeatureId> {
+        match self {
+            FeatureKind::Combine { tool_features, .. } | FeatureKind::BoundaryFill { tool_features, .. } => tool_features.clone(),
+            FeatureKind::Move { body_features, .. }
+            | FeatureKind::Scale { body_features, .. }
+            | FeatureKind::Remove { body_features, .. }
+            | FeatureKind::Align { body_features, .. }
+            | FeatureKind::BoundingSolid { body_features, .. }
+            | FeatureKind::Stitch { body_features, .. } => body_features.clone(),
+            FeatureKind::Thicken { body_features, target_features, .. } => {
+                let mut ids = body_features.clone();
+                for id in target_features {
+                    if !ids.contains(id) {
+                        ids.push(*id);
+                    }
+                }
+                ids
+            }
+            FeatureKind::Extrude { target_features, .. }
+            | FeatureKind::Revolve { target_features, .. }
+            | FeatureKind::Loft { target_features, .. }
+            | FeatureKind::Sweep { target_features, .. }
+            | FeatureKind::Pipe { target_features, .. }
+            | FeatureKind::Emboss { target_features, .. }
+            | FeatureKind::Coil { target_features, .. }
+            | FeatureKind::CellGrid { target_features, .. } => target_features.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Whether a feature of this kind can ever produce or leave live bodies for downstream
+    /// feature-body picks (false for sketches, construction geometry, capture position, and
+    /// pure removal/check features).
+    pub fn can_supply_bodies(&self) -> bool {
+        !matches!(
+            self,
+            FeatureKind::Sketch { .. }
+                | FeatureKind::ConstructionPlane { .. }
+                | FeatureKind::ConstructionAxis { .. }
+                | FeatureKind::ConstructionPoint { .. }
+                | FeatureKind::CapturePosition { .. }
+                | FeatureKind::Remove { .. }
+                | FeatureKind::FrameMemberTurn { .. }
+        )
+    }
 }
 
 macro_rules! define_default_feature_kinds {
@@ -6501,6 +6635,18 @@ pub struct Feature {
     /// names mean that order.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub least_face_piece_order: bool,
+    /// Which piece keeps a body's name when this cut splits it (#29302): the id of the feature that
+    /// made the body and the least name of the faces the cut made on that piece
+    /// (`lineage::order_lumps`), saved as `[[id, name]]`. `Some([])` on a cut made since then until
+    /// it first splits a body. If it then splits one body, its largest piece keeps the name, and the
+    /// next command that pins body names (not a drag or deferred evaluation) stores its key here,
+    /// after which the name stays on that piece; a cut whose one split body cannot be measured
+    /// (open, or the measure fails) stays `Some([])`. If it first splits several bodies, or one of
+    /// several bodies one feature made, the record becomes `None`. `None` on older cuts and other
+    /// features too. Those, and a body split only after the record was stored, have their pieces
+    /// ordered by their faces alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name_kept_by: Option<Vec<(u64, String)>>,
     /// A Frame Member's tube faces are named by the section segment or cap each was built from
     /// (`<line>:face:<k>`, #23812), each tube's after its own line, instead of `face:<k>` in the
     /// kernel's face order. That order can change with a tube's length, and every tube had the
@@ -7712,6 +7858,23 @@ pub fn non_contiguous_timeline_group(features: &[Feature], groups: &[TimelineGro
 fn default_format() -> String {
     crate::format::format_string(crate::format::FORMAT)
 }
+/// A placed body's name (`KB (K:2)`, or `"KB"@occ[3/7]` when that would be ambiguous) with its
+/// source body renamed by `renames`; `None` when `name` is not a placement of a renamed body.
+fn renamed_placement(name: &str, renames: &std::collections::HashMap<&str, &str>) -> Option<String> {
+    if name.ends_with(')') {
+        // A source or occurrence name may hold " (" itself: the source is the renamed prefix.
+        for (at, _) in name.match_indices(" (") {
+            if let Some(new) = name.get(..at).and_then(|source| renames.get(source)) {
+                return Some(format!("{new}{}", name.get(at..).unwrap_or_default()));
+            }
+        }
+    }
+    let (encoded, ids) = name.split_once("@occ[")?;
+    let source: String = serde_json::from_str(encoded).ok()?;
+    let new = renames.get(source.as_str())?;
+    Some(format!("{}@occ[{ids}", serde_json::to_string(new).ok()?))
+}
+
 fn default_units() -> String {
     "mm".into()
 }
@@ -7965,13 +8128,23 @@ impl Document {
                 f.body = new.to_string();
             }
         }
-        // A saved intended contact's body side follows its body, so a body that later takes the
-        // old name is not paired in its place (#32248).
-        for side in self.assembly.intended_contacts.iter_mut().flat_map(|c| [&mut c.a, &mut c.b]) {
-            if let crate::motion::ContactSide::Body(name) = side
-                && let Some(&new) = renames.get(name.as_str())
-            {
-                *name = new.to_string();
+        // A saved intended contact's body side follows its body, also by a placed name (`KB (K:2)`
+        // becomes `KC (K:2)`), so a body that later takes the old name is not paired in its place
+        // (#32248). No body has the new name yet, so a side saved under it names a body that is
+        // gone: it stays gone rather than pairing this body, as a saved selection does.
+        if !self.assembly.intended_contacts.is_empty() {
+            let sources: std::collections::HashSet<&str> = self.features.iter().flat_map(|f| f.body_names.iter().map(String::as_str)).collect();
+            for side in self.assembly.intended_contacts.iter_mut().flat_map(|c| [&mut c.a, &mut c.b]) {
+                let crate::motion::ContactSide::Body(name) = side else { continue };
+                if let Some(&new) = renames.get(name.as_str()) {
+                    *name = new.to_string();
+                } else if targets.contains(name.as_str()) {
+                    *side = crate::motion::ContactSide::GoneBody(std::mem::take(name));
+                } else if !sources.contains(name.as_str())
+                    && let Some(placed) = renamed_placement(name, &renames)
+                {
+                    *name = placed;
+                }
             }
         }
         for column in &mut self.configs.columns {
@@ -8569,7 +8742,7 @@ impl Document {
                         !bodies.is_empty() && components.is_empty() && occurrences.is_empty()
                     }
                     FeatureKind::Mirror { bodies, .. } => !bodies.is_empty(),
-                    FeatureKind::Move { bodies, copy: true, .. } => !bodies.is_empty(),
+                    FeatureKind::Move { bodies, body_features, copy: true, .. } => !bodies.is_empty() || !body_features.is_empty(),
                     _ => false,
                 }
         });
@@ -8590,7 +8763,7 @@ impl Document {
                         !bodies.is_empty() && components.is_empty() && occurrences.is_empty()
                     }
                     FeatureKind::Mirror { bodies, .. } => !bodies.is_empty(),
-                    FeatureKind::Move { bodies, copy: true, .. } => !bodies.is_empty(),
+                    FeatureKind::Move { bodies, body_features, copy: true, .. } => !bodies.is_empty() || !body_features.is_empty(),
                     _ => false,
                 };
                 if !is_copy {
@@ -9333,6 +9506,7 @@ impl Document {
             shell_piece_order: false,
             kernel_piece_order: false,
             least_face_piece_order: false,
+            name_kept_by: None,
             section_face_order: false,
             plate_face_history: false,
             pattern_names_in_order: false,
@@ -10384,6 +10558,7 @@ pub(crate) enum CopyMaterialSources<'a> {
 /// body and each seed it was copied from grew with the bodies times the timeline.
 pub(crate) struct BodyCreators<'a> {
     features: &'a [Feature],
+    has_occurrences: bool,
     /// The index, built on the first lookup; `None` searches the timeline for each lookup.
     index: Option<std::cell::OnceCell<std::collections::HashMap<&'a str, (&'a Feature, usize)>>>,
 }
@@ -10391,12 +10566,12 @@ pub(crate) struct BodyCreators<'a> {
 impl<'a> BodyCreators<'a> {
     /// For a single lookup: the timeline is searched.
     pub(crate) fn search(doc: &'a Document) -> Self {
-        BodyCreators { features: doc.lineage_features(), index: None }
+        BodyCreators { features: doc.lineage_features(), has_occurrences: !doc.occurrences.is_empty(), index: None }
     }
 
     /// For many lookups: the timeline is indexed on the first one.
     pub(crate) fn indexed(doc: &'a Document) -> Self {
-        BodyCreators { features: doc.lineage_features(), index: Some(std::cell::OnceCell::new()) }
+        BodyCreators { features: doc.lineage_features(), has_occurrences: !doc.occurrences.is_empty(), index: Some(std::cell::OnceCell::new()) }
     }
 
     /// The last active feature whose `body_names` holds `body`, and the first slot it has there.
@@ -10470,12 +10645,140 @@ impl<'a> BodyCreators<'a> {
                     (!bodies.iter().any(|b| b.0.as_str() == body)).then_some(CopyMaterialSources::Unanimous(bodies.as_slice()))
                 }
             }
-            FeatureKind::Move { bodies, copy: true, .. } if !bodies.is_empty() => {
-                bodies.get(idx).map(|b| b.0.as_str()).filter(|s| *s != body).map(CopyMaterialSources::Single)
+            FeatureKind::Move { bodies, body_features, copy: true, .. } if !bodies.is_empty() || !body_features.is_empty() => {
+                if body_features.is_empty() {
+                    bodies.get(idx).map(|b| b.0.as_str()).filter(|s| *s != body).map(CopyMaterialSources::Single)
+                } else {
+                    let seeds = self.move_copy_seeds(f.id, bodies, body_features);
+                    seeds
+                        .filter(|seeds| seeds.len() <= f.body_names.len())
+                        .and_then(|seeds| seeds.get(idx).copied())
+                        .filter(|s| *s != body)
+                        .map(CopyMaterialSources::Single)
+                }
             }
             _ => None,
         };
         sources.unwrap_or(CopyMaterialSources::None)
+    }
+
+    /// Ordered live seed body names for a `Move` copy that references `body_features`, matching
+    /// `resolve_body_inputs` order so each copied output inherits its source body's material even
+    /// when an earlier static or feature seed is suppressed, removed, or consumed. Returns `None`
+    /// if an explicit seed might come from a placed occurrence whose liveness cannot be proven
+    /// from `self.features` alone, preventing misaligned material inheritance.
+    fn move_copy_seeds(&self, move_id: u64, bodies: &'a [BodyName], body_features: &'a [FeatureId]) -> Option<Vec<&'a str>> {
+        let mut live: Vec<&'a str> = Vec::new();
+        let mut ever_seen: Vec<&'a str> = Vec::new();
+        let mut feature_bodies: std::collections::HashMap<u64, Vec<&'a str>> = std::collections::HashMap::new();
+        let resolve = |live: &[&'a str],
+                       ever_seen: &[&'a str],
+                       feature_bodies: &std::collections::HashMap<u64, Vec<&'a str>>,
+                       explicit: &'a [BodyName],
+                       features: &'a [FeatureId],
+                       strict_unknown: bool|
+         -> Option<Vec<&'a str>> {
+            let mut out = Vec::with_capacity(explicit.len() + features.len());
+            for b in explicit {
+                let name = b.0.as_str();
+                if live.contains(&name) {
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                } else if strict_unknown && self.has_occurrences && !ever_seen.contains(&name) {
+                    return None;
+                }
+            }
+            for id in features {
+                if let Some(names) = feature_bodies.get(&id.0) {
+                    // Emit in `live` (model) order, matching `ModelState::feature_body_names`.
+                    for &name in live {
+                        if names.contains(&name) && !out.contains(&name) {
+                            out.push(name);
+                        }
+                    }
+                }
+            }
+            Some(out)
+        };
+        for g in self.features.iter().take_while(|g| g.id != move_id) {
+            for name in g.body_names.iter().chain(&g.kept_names) {
+                let s = name.as_str();
+                if !s.is_empty() && !ever_seen.contains(&s) {
+                    ever_seen.push(s);
+                }
+            }
+            if g.suppressed {
+                continue;
+            }
+            match &g.kind {
+                FeatureKind::Remove { bodies, body_features } => {
+                    let gone = resolve(&live, &ever_seen, &feature_bodies, bodies, body_features, false).unwrap_or_default();
+                    live.retain(|n| !gone.contains(n));
+                }
+                FeatureKind::Combine { target, tools, tool_features, keep_tools: false, .. } => {
+                    let gone = resolve(&live, &ever_seen, &feature_bodies, tools, tool_features, false).unwrap_or_default();
+                    live.retain(|n| *n == target.0.as_str() || !gone.contains(n));
+                }
+                FeatureKind::BoundaryFill { tools, tool_features, remove_tools: true, .. } => {
+                    let gone = resolve(&live, &ever_seen, &feature_bodies, tools, tool_features, false).unwrap_or_default();
+                    live.retain(|n| !gone.contains(n));
+                }
+                _ => {}
+            }
+            let mut owned: Vec<&'a str> = Vec::new();
+            for name in g.body_names.iter().chain(&g.kept_names) {
+                let s = name.as_str();
+                if s.is_empty() {
+                    continue;
+                }
+                if !live.contains(&s) {
+                    live.push(s);
+                }
+                if !owned.contains(&s) {
+                    owned.push(s);
+                }
+            }
+            match &g.kind {
+                FeatureKind::Combine { target, .. } => {
+                    let s = target.0.as_str();
+                    if live.contains(&s) && !owned.contains(&s) {
+                        owned.push(s);
+                    }
+                }
+                FeatureKind::Split { body, .. } => {
+                    let s = body.0.as_str();
+                    if live.contains(&s) && !owned.contains(&s) {
+                        owned.push(s);
+                    }
+                }
+                FeatureKind::Move { bodies, body_features, copy: false, .. }
+                | FeatureKind::Scale { bodies, body_features, .. }
+                | FeatureKind::Align { bodies, body_features, .. }
+                    if owned.is_empty() =>
+                {
+                    owned = resolve(&live, &ever_seen, &feature_bodies, bodies, body_features, false).unwrap_or_default();
+                }
+                FeatureKind::Fillet { body: Some(b), .. }
+                | FeatureKind::Chamfer { body: Some(b), .. }
+                | FeatureKind::Shell { body: Some(b), .. }
+                | FeatureKind::Draft { body: Some(b), .. }
+                | FeatureKind::OffsetFace { body: Some(b), .. }
+                | FeatureKind::SheetPerforate { body: Some(b), .. }
+                    if owned.is_empty() =>
+                {
+                    let s = b.0.as_str();
+                    if live.contains(&s) {
+                        owned.push(s);
+                    }
+                }
+                _ => {}
+            }
+            if !owned.is_empty() {
+                feature_bodies.insert(g.id, owned);
+            }
+        }
+        resolve(&live, &ever_seen, &feature_bodies, bodies, body_features, true)
     }
 
     /// The feature that made `body` as a copy of a body picked at a placement (a body pattern or a
