@@ -364,6 +364,33 @@ mod imp {
         Ok(if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body })
     }
 
+    /// [`body_of`] for a result valid by construction ([`crate::validation::step_certified`]):
+    /// checked only where the evaluation checks every step, and never left for the feature's end.
+    /// Its SMLib form is made now, from its record, as the check at the feature's end made it
+    /// (and kept it for the operations after): only the check is skipped, not the form. A record
+    /// SMLib's import refuses is not taken as proved: it goes to the check as [`body_of`]'s does.
+    fn body_of_certified(brep: Brep, what: &str) -> Result<Body> {
+        use crate::validation::Step;
+        let body = crate::native::body_from_smlib(&brep)?;
+        drop(brep);
+        if body.smlib().is_err() {
+            let step = crate::validation::step();
+            if step == Step::Check
+                && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), body.record())?
+            {
+                return Err(failed(what, format!("SMLib's check refuses the result: {detail}")));
+            }
+            return Ok(if step == Step::Defer { body.left_unchecked(&format!("SMLib {what}"), &[]) } else { body });
+        }
+        let step = crate::validation::step_certified();
+        if step == Step::Check
+            && let crate::validation::DecodedCheck::Refused(detail) = crate::validation::check_decoded(&format!("SMLib {what}"), body.record())?
+        {
+            return Err(failed(what, format!("SMLib's check refuses the result: {detail}")));
+        }
+        Ok(body)
+    }
+
     /// The body (a solid or a sheet) a schema 4 record describes, taken by SMLib as a
     /// modeller's own record (no healing) and checked there.
     pub(crate) fn body_from_record(record: &solidcore_record::brep::Brep, what: &str) -> Result<Body> {
@@ -842,7 +869,9 @@ mod imp {
         let lean = draft.map_or(0.0, |d| -d.taper);
         let rule = draft.map_or(DraftCorner::default(), |d| corner(d.corner));
         let brep = Brep::extrude(&c, p(dir), distance, lean, rule, true).map_err(|e| failed("extrude", e))?;
-        let body = body_of(brep, "extrude")?;
+        // A straight prism over a region proven simple is a valid solid by construction.
+        let certified = draft.is_none() && region.is_some_and(|r| cad_geom::simple_region::prism_proven(r, distance));
+        let body = if certified { body_of_certified(brep, "extrude")? } else { body_of(brep, "extrude")? };
         named_extrusion(body, plane, pieces, region, &base, &top, &edges, draft.is_none() && sign > 0.0)
     }
 
@@ -2172,7 +2201,7 @@ mod imp {
     /// as the exact cylinder: a profile of such circles alone is swept untwisted, and such holes
     /// in another outer loop are cut from the sweep of the rest. Other loops are skinned, and an
     /// arc centred on the line within a loop of other curves still is.
-    pub(crate) fn sweep_controlled(plane: &Plane, region: &NumberedRegion, path: &[crate::PathSeg], ctl: &crate::SweepControl) -> Result<Body> {
+    pub(crate) fn sweep_controlled(plane: &Plane, region: &NumberedRegion, path: &[crate::PathSeg], ctl: &crate::SweepOptions) -> Result<Body> {
         let pieces = pieces(region.loops());
         // A profile drawn away from the path's start is carried there as it is: it is the start
         // section, and the twist and the scale run from there.
@@ -2246,7 +2275,7 @@ mod imp {
     /// and its length, when the sweep's laws only turn the profile about that line through the
     /// path's start (no end scale, no rails): each station is then the profile turned about the
     /// axis and moved along it.
-    fn straight_axis(plane: &Plane, path: &[crate::PathSeg], ctl: &crate::SweepControl, start: Vec3) -> Option<(Vec3, f64)> {
+    fn straight_axis(plane: &Plane, path: &[crate::PathSeg], ctl: &crate::SweepOptions, start: Vec3) -> Option<(Vec3, f64)> {
         if ctl.scale != 1.0 || !ctl.rails.is_empty() {
             return None;
         }
@@ -2300,7 +2329,7 @@ mod imp {
         plane: &Plane,
         region: &NumberedRegion,
         path: &[crate::PathSeg],
-        ctl: &crate::SweepControl,
+        ctl: &crate::SweepOptions,
         start: Vec3,
         bores: &[(Vec3, f64)],
         straight: Option<(Vec3, f64)>,
@@ -2400,7 +2429,7 @@ mod imp {
         region: &NumberedRegion,
         path: &[crate::PathSeg],
         runs: &[std::ops::Range<usize>],
-        ctl: &crate::SweepControl,
+        ctl: &crate::SweepOptions,
     ) -> Result<Body> {
         let translate = ctl.orientation == crate::SweepOrientation::Parallel;
         let pieces = pieces(region.loops());
@@ -2459,7 +2488,7 @@ mod imp {
                 crate::SweepOrientation::Direction(_) if ri > 0 => direction_offset(plane, start, first_t, a0, t0, u0, ctl, &at_start)?,
                 _ => 0.0,
             };
-            let run_ctl = crate::SweepControl {
+            let run_ctl = crate::SweepOptions {
                 orientation: ctl.orientation,
                 twist: ctl.twist * (u1 - u0) - back,
                 scale: law(u1) / law(u0),
@@ -2565,10 +2594,10 @@ mod imp {
         a0: Vec3,
         t0: Vec3,
         u0: f64,
-        ctl: &crate::SweepControl,
+        ctl: &crate::SweepOptions,
         at_start: &Affine,
     ) -> Result<f64> {
-        let law = crate::SweepControl { twist: ctl.twist * u0, scale: 1.0 + (ctl.scale - 1.0) * u0, rails: Vec::new(), ..ctl.clone() };
+        let law = crate::SweepOptions { twist: ctl.twist * u0, scale: 1.0 + (ctl.scale - 1.0) * u0, rails: Vec::new(), ..ctl.clone() };
         // A two-station path from the start to here with the two directions: the law's section here.
         let st = crate::sweep_path::controlled_stations(plane, &[start, a0], &[first_t, t0], &[], &law)?;
         let want = st.last().map(|s| s.apply(plane.x)).ok_or_else(|| KernelError::Invalid("sweep path".into()))?;

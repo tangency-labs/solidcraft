@@ -849,10 +849,15 @@ impl Default for Options {
 }
 
 impl Options {
-    /// Does the thread start at one end of the face (a length or an Up To extent, an offset, a
-    /// runout or a tip)? Then the end to start from can be picked.
-    pub fn starts_at_an_end(&self, doc: &Document) -> bool {
-        self.extent != FULL || self.has_offset(doc) || self.ease_out.fade || self.tip != ThreadTip::None
+    /// A taper has a direction even at full length. Use the actual size, since a single
+    /// series can include both tapered and parallel threads (Rc and Rp).
+    pub fn starts_at_an_end(&self, doc: &Document, designation: &str) -> bool {
+        self.extent != FULL
+            || self.has_offset(doc)
+            || self.ease_out.fade
+            || self.tip != ThreadTip::None
+            || (!designation.trim().is_empty()
+                && thread(designation).or_else(|| thread(&evaluated_designation(doc, designation))).is_some_and(|t| t.taper.is_some()))
     }
 
     /// Is an offset given? Then the thread starts inside the face, not at its end. A blank one, or
@@ -1228,9 +1233,8 @@ pub(crate) fn rows(
         }
         enter |= render(host, [Field::expr("length", "Length", length, "")]);
     }
-    // How far in from the end it starts at the thread starts: a plain stretch at that end. The end
-    // to start from, shown for an extent, an offset, a chamfer or a fade, stands under it: the last
-    // of those rows above the Ends.
+    // A plain stretch before the thread starts. When the start side matters, its optional
+    // picker goes just below the offset, above Ends.
     enter |= render(host, [Field::positive("offset", "Offset", &mut o.offset, "").reveals(&[START_END])]);
 
     // Cosmetic threads cannot cut a runout, even when the Ends section is closed.
@@ -1536,9 +1540,16 @@ fn picked_face(s: &Session, picks: &[Sel]) -> Option<(bool, f64)> {
 
 /// Add the picks the options use, and take away the others: the end to start from (optional,
 /// so it does not take the next click), and the Up To place (which does).
-pub(crate) fn sync_inputs(inputs: &mut Vec<SelInput>, active: &mut usize, o: &Options, doc: &Document, drafts: &mut crate::dialogs::ModeDrafts) {
+pub(crate) fn sync_inputs(
+    inputs: &mut Vec<SelInput>,
+    active: &mut usize,
+    o: &Options,
+    designation: &str,
+    doc: &Document,
+    drafts: &mut crate::dialogs::ModeDrafts,
+) {
     let was = *active;
-    drafts.pick(inputs, active, START_END, EDGES, o.starts_at_an_end(doc));
+    drafts.pick(inputs, active, START_END, EDGES, o.starts_at_an_end(doc, designation));
     *active = was.min(inputs.len().saturating_sub(1));
     drafts.pick(inputs, active, UP_TO, UP_TO_ACCEPT, o.extent == UP_TO_EXTENT);
 }
@@ -1730,7 +1741,10 @@ pub(crate) fn reopen(d: &mut Dialog, s: &Session, feature: &Feature) {
             .filter_map(|(slot, pick)| refill(slot, pick.0))
             .collect();
     }
-    sync_inputs(&mut d.inputs, &mut d.active, &options, &s.doc, &mut Default::default());
+    // Automatic sizes have no saved designation. Resolve the size before restoring the
+    // start edge so its input already exists when we refill the picks.
+    let size = designation.clone().or_else(|| d.inputs.first().and_then(|i| suggested(s, &i.items, &options)));
+    sync_inputs(&mut d.inputs, &mut d.active, &options, size.as_deref().unwrap_or_default(), &s.doc, &mut Default::default());
     // A place no pick finds again (the model changed) is still the place saved.
     let place = |sel: Option<Sel>, p| sel.unwrap_or(Sel::Vertex { body: String::new(), point: p });
     let set = |d: &mut Dialog, label: &str, sel: Sel| {
