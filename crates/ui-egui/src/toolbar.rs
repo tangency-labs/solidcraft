@@ -698,7 +698,12 @@ impl FileAction {
             Self::Save => save(app),
             Self::SaveAs => save_as(app),
             Self::SaveAll => save_all(app),
-            Self::Undo => drop(app.run("edit.undo", json!({}))),
+            // While a spline is being placed, Undo takes its last point back first, as Ctrl+Z does.
+            Self::Undo => {
+                if !crate::tools::undo_spline_point(app) {
+                    drop(app.run("edit.undo", json!({})));
+                }
+            }
             Self::Redo => drop(app.run("edit.redo", json!({}))),
             Self::SaveJson => save_as_with_extension(app, "json"),
             Self::Revert => crate::documents::revert(app),
