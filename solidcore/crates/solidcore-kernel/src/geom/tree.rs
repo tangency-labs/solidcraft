@@ -471,8 +471,15 @@ pub struct Tree<O> {
 /// tree is: two trees that differ only here are equal. A copy with the same nodes and links (a
 /// clone, a curve cache's tree retagged for a caller) shares the cell, so a height one of them
 /// checks serves the others; a `&mut self` method gives its tree a cell of its own.
-#[derive(Debug)]
 struct HeightMemo(std::sync::OnceLock<Arc<HeightCell>>);
+
+/// Shows nothing of the cell, as equality reads nothing of it: a tree a solve has checked
+/// prints as it did before, so a read-only solve leaves a tree that prints as a fresh copy.
+impl std::fmt::Debug for HeightMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeightMemo")
+    }
+}
 
 /// The checked top node and the height below it.
 type HeightCell = std::sync::OnceLock<(NodeId, usize)>;
