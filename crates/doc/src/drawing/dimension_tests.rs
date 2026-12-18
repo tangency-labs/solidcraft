@@ -90,6 +90,8 @@ fn measured() -> (Drawing, [u64; 3]) {
             from_model: None,
             text_height: None,
             length_format: None,
+            first_end: None,
+            second_end: None,
         })]);
     }
     d.validate().unwrap();
@@ -235,6 +237,39 @@ fn dimensions_save_what_they_measure_and_read_back_as_saved() {
         "sheets": [{"id": "0000000000001", "name": "S", "sheet": {"size": {"standard": "a4"}}}]
     });
     assert!(Drawing::from_json(&older.to_string()).unwrap().dimensions.is_empty());
+}
+
+/// A drawing saved before end styles reads with none, ends every line in a filled arrow and saves
+/// the same bytes again. A sheet's style and those of a dimension's two ends save by name and read
+/// back; an end's own wins over its sheet's, alone, and a name no style has is refused.
+#[test]
+fn end_styles_save_by_name_and_older_drawings_keep_filled_arrows() {
+    use solidcraft_geom::paper::annotate::EndStyle;
+    let (d, [linear, length, angle]) = measured();
+    let saved = d.to_json().unwrap();
+    assert!(["terminator", "first_end", "second_end"].iter().all(|key| !saved.contains(key)), "no end style, none written");
+    let reopened = Drawing::from_json(&saved).unwrap();
+    assert_eq!(reopened.to_json().unwrap(), saved);
+    assert!(reopened.dimensions.iter().all(|one| reopened.dimension_ends(one) == [EndStyle::FilledArrow; 2]));
+    assert_eq!(reopened.sheet_terminator(0), EndStyle::FilledArrow);
+
+    let mut v = file(&d);
+    v["sheets"][0]["terminator"] = json!("oblique");
+    dim(&mut v, &ids::encode(linear))["first_end"] = json!("dot");
+    dim(&mut v, &ids::encode(angle))["second_end"] = json!("none");
+    let styled = Drawing::from_json(&v.to_string()).unwrap();
+    assert_eq!(styled.sheet_terminator(0), EndStyle::Oblique);
+    let ends = |id| styled.dimension_ends(styled.dimension(id).unwrap());
+    assert_eq!(ends(linear), [EndStyle::Dot, EndStyle::Oblique], "only its first end is its own");
+    assert_eq!(ends(angle), [EndStyle::Oblique, EndStyle::None], "only its second end is its own");
+    assert_eq!(ends(length), [EndStyle::Oblique; 2], "the sheet's");
+    assert_eq!(Drawing::from_json(&styled.to_json().unwrap()).unwrap(), styled);
+    assert_eq!(file(&styled)["sheets"][0]["terminator"], json!("oblique"));
+
+    let unknown = refused(&d, |v| v["sheets"][0]["terminator"] = json!("arrow"));
+    assert!(unknown.contains("arrow"), "{unknown}");
+    let unknown = refused(&d, |v| dim(v, &ids::encode(linear))["second_end"] = json!(3));
+    assert_ne!(unknown, "read");
 }
 
 /// What reading refuses, each rule by name, on both sides of every cap: the view a dimension is
@@ -400,6 +435,8 @@ fn a_radial_dimension_saves_its_edge_and_whether_it_is_a_diameter() {
         from_model: None,
         text_height: None,
         length_format: None,
+        first_end: None,
+        second_end: None,
     })]);
     d.validate().unwrap();
     let radial_id = ids::encode(id);
@@ -443,6 +480,8 @@ fn a_chain_saves_its_points_in_order_and_keeps_its_rules() {
         from_model: None,
         text_height: None,
         length_format: None,
+        first_end: None,
+        second_end: None,
     })]);
     d.validate().unwrap();
     let chain_id = ids::encode(id);
@@ -500,6 +539,8 @@ fn a_baseline_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         from_model: None,
         text_height: None,
         length_format: None,
+        first_end: None,
+        second_end: None,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -562,6 +603,8 @@ fn an_ordinate_set_saves_its_origin_and_targets_and_keeps_its_rules() {
         from_model: None,
         text_height: None,
         length_format: None,
+        first_end: None,
+        second_end: None,
     };
     d.add_dimensions([Arc::new(dimension)]);
     d.validate().unwrap();
@@ -615,6 +658,8 @@ fn a_cylinder_sphere_or_cone_dimension_saves_its_face() {
             from_model: None,
             text_height: None,
             length_format: None,
+            first_end: None,
+            second_end: None,
         })]);
         d.validate().unwrap();
         let encoded = ids::encode(id);
@@ -759,6 +804,8 @@ fn a_silhouettes_dimension_saves_each_face_and_side() {
         from_model: None,
         text_height: None,
         length_format: None,
+        first_end: None,
+        second_end: None,
     })]);
     d.validate().unwrap();
     let silhouettes = ids::encode(id);
@@ -1517,6 +1564,8 @@ fn a_line_intersection_point_saves_validates_and_exposes_both_references() {
         last_good: None,
         from_model: None,
         text_height: None,
+        first_end: None,
+        second_end: None,
         length_format: None,
     })]);
     d.validate().unwrap();

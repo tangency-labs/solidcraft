@@ -1788,12 +1788,16 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             (Surf::Boundary { continuity: g, join: *operation == solidcraft_engine::doc::Operation::Join, curves: settings }, fill)
         }
-        FeatureKind::SurfaceLoft { sections, rails, rail_fit, continuity, crown, connectors, leave, .. } => {
-            // What the dialog does not show is kept as it was: each end's crown, and the
-            // connectors and end leaves the canvas handles edit (#16528). Each end's continuity
-            // is the dialog's own (#20545).
+        FeatureKind::SurfaceLoft { sections, rails, rail_fit, continuity, crown, connectors, leave, sampled_sections, .. } => {
+            // What the dialog does not show is kept as it was: each end's crown, a loft saved
+            // before #32055 sampling its 3D sketch sections (so an edit, a rename too, leaves its
+            // surface as it was), and the connectors and end leaves the canvas handles edit
+            // (#16528). Each end's continuity is the dialog's own (#20545).
             if *crown != [0.0, 0.0] {
                 kept.insert("crown".into(), json!(crown));
+            }
+            if *sampled_sections {
+                kept.insert("sampled_sections".into(), json!(true));
             }
             crate::loft_handles::restore(&mut kept, connectors, leave);
             let picked: Vec<Sel> = sections
@@ -2087,7 +2091,15 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                     Some(body) => vec![Sel::Body { name: body.to_string() }],
                     None => match plane {
                         PlaneRef::Custom { plane } if tool.is_none() => {
-                            kept.insert("plane".into(), crate::dialogs::fixed_plane_value(frame, plane));
+                            // Surface Trim evaluates a fixed plane in the sheet's own frame,
+                            // even when a different component owns the trim (#32940). The frame
+                            // is the one the sheet is shown in, with the moves not captured yet,
+                            // as `surface.trim` takes the plane back out of it.
+                            let frames = s.placed_document().body_frames_with_source(&s.model.state());
+                            let sheet =
+                                frames.iter().find(|(world, ..)| world == body).or_else(|| frames.iter().find(|(_, source, ..)| source == body));
+                            let placed = sheet.map_or(frame, |(.., m)| m);
+                            kept.insert("plane".into(), crate::dialogs::fixed_plane_value(placed, plane));
                             Vec::new()
                         }
                         _ => tool_sel(app, plane, tool.as_ref()).into_iter().collect(),
