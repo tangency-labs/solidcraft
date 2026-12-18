@@ -1839,7 +1839,8 @@ fn pass_on(
         Err(refusal) => {
             b.refresh_cached_topology();
             return Ok(Err(match refusal {
-                Refused::Error(e @ Error::TooLarge { .. }) => {
+                // the edge the size was found for, or the unsized refusal was refused on
+                Refused::Error(e @ (Error::TooLarge { .. } | Error::NoRoomBecause { .. })) => {
                     Refused::Error(sized_on(k, b, fit_edge, e)?)
                 }
                 r => r,
