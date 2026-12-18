@@ -32,7 +32,7 @@ use crate::geom::certified::above;
 use crate::geom::extent2d::Extent2d;
 use crate::kernel::Kernel;
 use crate::math::Point3;
-use crate::nurbs::knots::BEZIER_POLL_STRIDE;
+use crate::nurbs::knots::BEZIER_POLL_MASK;
 use crate::nurbs::math::{gamma, NOW, NOZ};
 use crate::nurbs::srf_tool::p1::decompose_to_bez_with_poll;
 use crate::offset::construction::bernstein::Bernstein2;
@@ -316,14 +316,14 @@ fn measurable_with_poll(k: &Kernel, surf: &Surface, poll: impl Fn() -> Result<()
         return Ok(false);
     };
     for row in nurb.rows() {
-        for chunk in row.chunks(BEZIER_POLL_STRIDE) {
-            poll()?;
-            for q in chunk {
-                let w = if q.w == NOW { 1.0 } else { q.w };
-                let finite = q.x.is_finite() && q.y.is_finite() && q.z.is_finite() && w.is_finite();
-                if q.z == NOZ || !finite || !above(w, 0.0) {
-                    return Ok(false);
-                }
+        for (i, q) in row.iter().enumerate() {
+            if i & BEZIER_POLL_MASK == 0 {
+                poll()?;
+            }
+            let w = if q.w == NOW { 1.0 } else { q.w };
+            let finite = q.x.is_finite() && q.y.is_finite() && q.z.is_finite() && w.is_finite();
+            if q.z == NOZ || !finite || !above(w, 0.0) {
+                return Ok(false);
             }
         }
     }
@@ -664,16 +664,16 @@ impl BezierPatches {
         // the net's largest homogeneous coefficient, for the extraction's and the form's rounding
         let mut net_size = 0.0_f64;
         for row in nurb.rows() {
-            for chunk in row.chunks(BEZIER_POLL_STRIDE) {
-                poll()?;
-                for q in chunk {
-                    let w = if q.w == NOW { 1.0 } else { q.w };
-                    net_size = net_size
-                        .max(q.x.abs())
-                        .max(q.y.abs())
-                        .max(q.z.abs())
-                        .max(w.abs());
+            for (i, q) in row.iter().enumerate() {
+                if i & BEZIER_POLL_MASK == 0 {
+                    poll()?;
                 }
+                let w = if q.w == NOW { 1.0 } else { q.w };
+                net_size = net_size
+                    .max(q.x.abs())
+                    .max(q.y.abs())
+                    .max(q.z.abs())
+                    .max(w.abs());
             }
         }
         let (np, nq) = (nurb.p(), nurb.q());
@@ -688,7 +688,7 @@ impl BezierPatches {
                 let mut m = 1;
                 while knots.get(i + m) == Some(&u) {
                     m += 1;
-                    if m % BEZIER_POLL_STRIDE == 0 {
+                    if m & BEZIER_POLL_MASK == 0 {
                         poll()?;
                     }
                 }

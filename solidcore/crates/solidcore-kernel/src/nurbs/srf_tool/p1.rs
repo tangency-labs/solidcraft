@@ -49,7 +49,7 @@ use std::borrow::Cow;
 use crate::error::{nurbs::NurbsFailure, Result, SolidError};
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::geom::Rectangle;
-use crate::nurbs::knots::{KnotVector, Side, BEZIER_POLL_STRIDE, MAX_DEGREE};
+use crate::nurbs::knots::{KnotVector, Side, BEZIER_POLL_MASK, MAX_DEGREE};
 use crate::nurbs::math::CPoint;
 use crate::nurbs::srf_basic::{Direction, Surface};
 
@@ -756,7 +756,7 @@ pub(crate) fn decompose_to_bez_with_poll(
         v: zeros1(succ(twice(q, OP)?, OP)?, OP)?,
     };
     let mut sur_a = allocate_patches(ix(nsu, OP)?, ix(nsv, OP)?, &blank, &poll)?;
-    let stride = BEZIER_POLL_STRIDE as isize;
+    let poll_mask = BEZIER_POLL_MASK as isize;
 
     let mut bw: Net = zeros2(p, m, OP)?;
     let mut nbw: Net = zeros2(p, m, OP)?;
@@ -775,7 +775,7 @@ pub(crate) fn decompose_to_bez_with_poll(
 
     for i in 0..=p {
         for l in 0..=m {
-            if l % stride == 0 {
+            if l & poll_mask == 0 {
                 poll()?;
             }
             put2(&mut bw, i, l, at2(&pw, i, l, OP)?, OP)?;
@@ -791,7 +791,7 @@ pub(crate) fn decompose_to_bez_with_poll(
         let i0 = ieu;
         while ieu < r && at(up, ieu, OP)? == at(up, ieu + 1, OP)? {
             ieu += 1;
-            if (ieu - i0) % stride == 0 {
+            if (ieu - i0) & poll_mask == 0 {
                 poll()?;
             }
         }
@@ -815,7 +815,7 @@ pub(crate) fn decompose_to_bez_with_poll(
                 let mut j = p;
                 while j >= su {
                     for l in 0..=m {
-                        if l % stride == 0 {
+                        if l & poll_mask == 0 {
                             poll()?;
                         }
                         let c = CPoint::combine2(
@@ -830,7 +830,7 @@ pub(crate) fn decompose_to_bez_with_poll(
                 }
                 if ieu < r {
                     for l in 0..=m {
-                        if l % stride == 0 {
+                        if l & poll_mask == 0 {
                             poll()?;
                         }
                         put2(&mut nbw, save, l, at2(&bw, p, l, OP)?, OP)?;
@@ -863,7 +863,7 @@ pub(crate) fn decompose_to_bez_with_poll(
             let i0 = iev;
             while iev < s && at(vp, iev, OP)? == at(vp, iev + 1, OP)? {
                 iev += 1;
-                if (iev - i0) % stride == 0 {
+                if (iev - i0) & poll_mask == 0 {
                     poll()?;
                 }
             }
@@ -938,7 +938,7 @@ pub(crate) fn decompose_to_bez_with_poll(
         if ieu < r {
             for i in ru..=p {
                 for l in 0..=m {
-                    if l % stride == 0 {
+                    if l & poll_mask == 0 {
                         poll()?;
                     }
                     put2(&mut nbw, i, l, at2(&pw, ieu - p + i, l, OP)?, OP)?;

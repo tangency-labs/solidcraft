@@ -57,7 +57,7 @@ use crate::nurbs::bezier::{
 };
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::geom::dist_cpt_cpt_homo;
-use crate::nurbs::knots::{KnotVector, Side, BEZIER_POLL_STRIDE, MAX_DEGREE};
+use crate::nurbs::knots::{KnotVector, Side, BEZIER_POLL_MASK, MAX_DEGREE};
 use crate::nurbs::math::CPoint;
 use crate::nurbs::srf_basic::{WEIGHT_MAX, WEIGHT_MIN};
 
@@ -311,7 +311,7 @@ impl Curve {
         poll: impl Fn() -> Result<()>,
     ) -> Result<Vec<Curve>> {
         const OP: &str = "nurbs::crv_tool::p1::Curve::decompose_bez";
-        let stride = BEZIER_POLL_STRIDE as isize;
+        let poll_mask = BEZIER_POLL_MASK as isize;
         let pw = self.cpts();
         let up = self.knots();
         let pu = self.degree();
@@ -340,7 +340,7 @@ impl Curve {
 
         // Skip over first knot over-multiplicity (bad data correction).
         while ie < m && get(up, ie - 1, OP)? == get(up, ie, OP)? {
-            if (ie - p) % stride == 0 {
+            if (ie - p) & poll_mask == 0 {
                 poll()?;
             }
             is += 1;
@@ -375,7 +375,7 @@ impl Curve {
             let i0 = ie;
             while ie < m && get(up, ie, OP)? == get(up, ie + 1, OP)? {
                 ie += 1;
-                if (ie - i0) % stride == 0 {
+                if (ie - i0) & poll_mask == 0 {
                     poll()?;
                 }
             }

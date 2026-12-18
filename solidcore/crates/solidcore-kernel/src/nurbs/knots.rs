@@ -58,9 +58,8 @@ use crate::nurbs::math::{gamma, UNIT};
 /// Upstream `NL_MAXDEG`: the largest degree NLib supports.
 pub const MAX_DEGREE: usize = 17;
 
-/// Bound the number of consecutive entries visited by a Bézier extraction loop
-/// before it debits work and checks for cancellation.
-pub(crate) const BEZIER_POLL_STRIDE: usize = 256;
+/// Mask for debiting work and checking cancellation every 256 entries during extraction.
+pub(crate) const BEZIER_POLL_MASK: usize = 256 - 1;
 
 /// Absolute rounding error of each linear B-spline basis quotient on one span.
 /// [`KnotVector::basis_eval_into`] computes L=t-k0, R=k1-t, D=L+R, then L/D and R/D.
@@ -476,7 +475,7 @@ impl<'a> KnotVector<'a> {
         };
         let mut count = 0;
         for (i, pair) in knots.windows(2).enumerate() {
-            if i % BEZIER_POLL_STRIDE == 0 {
+            if i & BEZIER_POLL_MASK == 0 {
                 poll()?;
             }
             count += usize::from(matches!(pair, [a, b] if a != b));
