@@ -1779,6 +1779,8 @@ impl Curve {
                 .len()
                 .checked_sub(1)
                 .ok_or_else(|| SolidError::curve(OP_EVAL, CurveFailure::NoEvaluationSlots))?;
+            // The order limit `Curve::evaluate` enforces, before anything is written.
+            crate::curve::check_eval_derivs(num_derivs, OP_EVAL)?;
             self.charge_query_evaluation(k, num_derivs, non_zero_tangents)?;
             l.evaluate_into(t, num_derivs, out);
             return Ok(());
