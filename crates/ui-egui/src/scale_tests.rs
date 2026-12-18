@@ -1233,53 +1233,31 @@ fn viewport_menu_items_cost_by_selected_bodies() {
 }
 
 /// #34268: the highlight scene of a design with a large imported mesh body (a closed ball of
-/// some 356,000 triangles, as the report's 356,098) beside a few solids, timed for each way the
-/// mesh or a solid is hovered or picked, in each of the view's drawing modes. The report saw
-/// frames held for 17 s in `highlight scene` without knowing what was hovered or selected: the
-/// case that takes seconds here is the one to fix. Run with `--ignored --nocapture`.
+/// some 356,000 triangles, as the report's 356,098; the count is printed as `mesh_triangles`)
+/// beside a few solids, timed for each way the mesh or a solid is hovered or picked, in each of
+/// the view's drawing modes. The report saw frames held for 17 s in `highlight scene` without
+/// knowing what was hovered or selected: the case that takes seconds here is the one to fix. The
+/// ball is a sphere the app meshes itself, saved as STL at a 1 µm chord and inserted back, so the
+/// test computes no geometry. Run with `--ignored --nocapture`.
 #[test]
 #[ignore = "manual highlight measurement"]
 fn large_mesh_body_highlight_cost() {
     use crate::viewport::Hit;
-    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use solidcraft_engine::Sel;
-    let (rings, segments) = (600usize, 297usize);
-    let at = |i: usize, j: usize| {
-        let (theta, phi) = (std::f64::consts::PI * i as f64 / rings as f64, std::f64::consts::TAU * j as f64 / segments as f64);
-        [20.0 * theta.det_sin() * phi.det_cos(), 20.0 * theta.det_sin() * phi.det_sin(), 20.0 * theta.det_cos()]
-    };
-    let mut tris: Vec<[[f64; 3]; 3]> = Vec::new();
-    for i in 0..rings {
-        for j in 0..segments {
-            let (a, b, c, d) = (at(i, j), at(i + 1, j), at(i + 1, j + 1), at(i, j + 1));
-            if i > 0 {
-                tris.push([a, b, d]);
-            }
-            if i + 1 < rings {
-                tris.push([b, c, d]);
-            }
-        }
-    }
-    let mut stl = vec![0u8; 80];
-    stl.extend((tris.len() as u32).to_le_bytes());
-    for t in &tris {
-        stl.extend([0u8; 12]);
-        for p in t {
-            for c in p {
-                stl.extend((*c as f32).to_le_bytes());
-            }
-        }
-        stl.extend([0u8; 2]);
-    }
+    // A sphere's triangles at a chord c are about 3.6 r / c: r = 100 mm at the finest chord
+    // export takes (0.001 mm) gives the report's count.
+    const R: i64 = 100;
     let mut h = Harness::new();
     let path = h.dir.join("ball.stl");
-    std::fs::write(&path, stl).unwrap();
+    h.app.run("solid.sphere", json!({"radius": R})).unwrap();
+    h.app.run("file.export", json!({"path": path.to_string_lossy(), "chord": 0.001})).unwrap();
+    h.app.run("file.new", json!({})).unwrap();
     h.app.run("file.insert_mesh", json!({"path": path.to_string_lossy()})).unwrap();
     h.app.run("component.activate", json!({"component": "root"})).unwrap();
     for k in 0..3 {
         h.app
-            .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40 + 20 * k, 0, 0], "body_name": format!("Block{k}")}))
+            .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [R + 20 + 20 * k, 0, 0], "body_name": format!("Block{k}")}))
             .unwrap();
     }
     h.app.fit_view();
@@ -1296,7 +1274,7 @@ fn large_mesh_body_highlight_cost() {
     let solid = st.bodies.iter().find(|b| !b.body.is_mesh()).map(|b| (b.name.clone(), b.body.face_count())).unwrap();
     drop(st);
     println!("MESHHL mesh_triangles={triangles} mesh_edges={edges} pickable_edges={pickable}");
-    let on_ball = Vec3::new(0.0, -20.0, 0.0);
+    let on_ball = Vec3::new(0.0, -(R as f64), 0.0);
     let cases: Vec<(&str, Option<Hit>, Vec<String>, Vec<Sel>, bool)> = vec![
         ("nothing", None, vec![], vec![], false),
         ("hover_mesh_face", Some(Hit::Face { body: ball.clone(), index: 0, point: on_ball }), vec![], vec![], false),
