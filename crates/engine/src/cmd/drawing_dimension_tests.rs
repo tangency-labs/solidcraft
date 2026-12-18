@@ -2521,17 +2521,21 @@ fn a_dimension_to_a_rims_outermost_point_says_when_the_rim_no_longer_reaches_it(
 /// A rim another body's rim lies on is the one the view draws (#25952, #28247): a 2 mm lid of
 /// radius 50 on the ring, a separate body, has its lower rim on the ring's outer one. While both
 /// are drawn, the point on them is refused; with the lid hidden, the ring's rim is measured, 100.
+/// A hidden 10 x 40 x 2 bar on the ring's left has its straight lower edge through the rim's
+/// outermost point, along y at x = -50 and z = 10: it never keeps the drawn rim from being found.
 #[test]
 fn a_rim_another_bodys_rim_lies_on_is_the_one_the_view_draws() {
     let mut s = Session::default();
     run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 10, "body_name": "Ring"}));
     run(&mut s, "solid.cylinder", json!({"radius": 40, "height": 12, "base": [0, 0, -1], "operation": "cut", "targets": ["Ring"]}));
     run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 2, "base": [0, 0, 10], "operation": "new", "body_name": "Lid"}));
+    let bar = json!({"length": 10, "width": 40, "height": 2, "corner": [-60, -20, 10], "operation": "new", "body_name": "Bar"});
+    run(&mut s, "solid.box", bar);
     let (mut s, top) = drawn_from(s, NamedView::Top);
     let v = ids::encode(top);
     let across = json!({"view": v, "kind": {"linear": {"a": [-50, 0, 10], "b": [50, 0, 10], "direction": "horizontal"}}});
     refused(&mut s, across.clone());
-    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"hide_bodies": [{"path": [], "body": "Lid"}]}}));
+    run(&mut s, "drawing.view.edit", json!({"view": v, "set": {"hide_bodies": [{"path": [], "body": "Lid"}, {"path": [], "body": "Bar"}]}}));
     let added = run(&mut s, ADD, across);
     reads(&added, 100.0, "100.00");
     let a = &added["record"]["kind"]["linear"]["a"];

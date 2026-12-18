@@ -3641,35 +3641,35 @@ impl<'a> Picker<'a> {
 
     /// The edge `pick` names: its body's index and its own.
     fn edge(&mut self, pick: &EdgePick) -> Result<(usize, usize)> {
-        let on = self.edges_on(pick)?;
+        let on = self.edges_on(pick, &|_| true)?;
         one_edge(pick, &on)
     }
 
     /// As [`Picker::edge`], with edges of bodies `drawn` turns away set aside when an edge of a
-    /// drawn body is at the pick too (#25952). When none there are drawn, every edge stays.
+    /// drawn body is at the pick too (#25952). When none there are drawn, every edge stays. The
+    /// drawn bodies are looked through first, so a hidden body's edge through the point never
+    /// keeps a drawn curve's from being found.
     fn edge_drawn(&mut self, pick: &EdgePick, drawn: impl Fn(&str) -> bool) -> Result<(usize, usize)> {
-        let mut on = self.edges_on(pick)?;
-        let shown: Vec<_> = on.iter().filter(|(i, _)| self.state.bodies.get(*i).is_some_and(|b| drawn(&b.name))).copied().collect();
-        if !shown.is_empty() {
-            on = shown;
-        }
+        let state = Arc::clone(&self.state);
+        let shown = self.edges_on(pick, &|i| state.bodies.get(i).is_some_and(|b| drawn(&b.name)))?;
+        let on = if shown.is_empty() { self.edges_on(pick, &|_| true)? } else { shown };
         one_edge(pick, &on)
     }
 
-    /// Every edge `pick` can name: each body's index and the edge's own.
-    fn edges_on(&mut self, pick: &EdgePick) -> Result<Vec<(usize, usize)>> {
+    /// Every edge `pick` can name on the bodies `keep` takes: each body's index and the edge's own.
+    fn edges_on(&mut self, pick: &EdgePick, keep: &dyn Fn(usize) -> bool) -> Result<Vec<(usize, usize)>> {
         Ok(match pick {
             EdgePick::Index { body, index } => {
                 let b = self.named(body, "edge")?;
                 let count = self.placed(b).map_or(0, Vec::len);
                 require(*index < count, || format!("body `{body}` has no edge {index}"))?;
-                vec![(b, *index)]
+                if keep(b) { vec![(b, *index)] } else { Vec::new() }
             }
             EdgePick::Point(p) => {
                 // A point on a curve lies off its chords by up to what the body was meshed to, so
                 // that is looked for only when no edge passes through the point itself.
                 let (mut on, mut curved) = (Vec::new(), Vec::new());
-                for i in 0..self.state.bodies.len() {
+                for i in (0..self.state.bodies.len()).filter(|i| keep(*i)) {
                     let meshed_to = self.state.bodies.get(i).map_or(0.0, |b| b.display_tol());
                     let Some(lines) = self.placed(i) else { continue };
                     for (e, line) in lines.iter().enumerate() {
