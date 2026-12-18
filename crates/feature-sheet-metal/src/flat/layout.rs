@@ -42,6 +42,12 @@ const RIP_TOL: f64 = 1e-9;
 /// along it are looked at.
 const TEAR_TOL: f64 = 1e-3;
 const MAX_TEAR_SPANS: usize = 16;
+
+/// How far apart (mm) two pieces of a cut under a bend ([`Zone::cuts`]) may end and start where
+/// neither can be moved onto the other: the document's planar booleans close a loop whose segments
+/// end within 1e-7 of each other (`CLOSE` in the document's `sheet_surface`), less a nanometre for
+/// each of the two points the document rounds onto its grid before it cuts.
+const CUT_CLOSE: f64 = 1e-7 - 2e-9;
 const TEAR_SAMPLES: usize = 64;
 
 /// A joint's frame in the flat: where its `a` anchor lies, the joint's direction, and the
@@ -2127,8 +2133,9 @@ fn notches(segs: &[Seg2], frame: &JointFrame, sharp: f64, way: f64) -> Vec<Vec<S
 /// `on_b`), and each piece before it left where the panel has it, so that the loop crosses the
 /// zone's edge where the panel's outline does. A stretch square across the joint or along it stays
 /// a line; any other is carried by cubic pieces proved within three quarters of [`TEAR_TOL`] of
-/// its image (see [`follow`]), and each piece's start is moved onto the end of the one before it
-/// within the last quarter. `None` where no such pieces are had.
+/// its image (see [`follow`]), and each line's or cubic's start is moved onto the end of the piece
+/// before it within the last quarter. Any other piece (an arc kept as the panel has it) can't be
+/// moved, and must start within [`CUT_CLOSE`] of it. `None` where no such pieces are had.
 fn laid_under(segs: &[Seg2], frame: &JointFrame, map: &BendMap, on_b: bool) -> Option<Vec<Seg2>> {
     let (tangent, way) = map.side(on_b);
     let along = |q: Vec2| frame.coords(q).0;
@@ -2166,15 +2173,19 @@ fn laid_under(segs: &[Seg2], frame: &JointFrame, map: &BendMap, on_b: bool) -> O
     joined(out)
 }
 
-/// The loop `out` of carried pieces, each moved to start where the one before it ends: a carried
-/// piece ends where the map puts the point it ends at, a rounding off where the next is read to
-/// start. `None` where one starts more than a quarter of [`TEAR_TOL`] from there.
+/// The loop `out` of carried and kept pieces, each moved to start where the one before it ends: a
+/// carried piece ends where the map puts the point it ends at, a rounding off where the next is
+/// read to start. Only a line's or a cubic's start moves onto it ([`with_ends`]); any other piece
+/// (an arc kept as the panel has it) must already start within [`CUT_CLOSE`] of it, where the
+/// booleans close the loop. `None` where one starts further off than that, or than a quarter of
+/// [`TEAR_TOL`] for a line or a cubic.
 fn joined(mut out: Vec<Seg2>) -> Option<Vec<Seg2>> {
     let n = out.len();
     for k in 0..n {
         let before = out.get((k + n - 1) % n).map(Seg2::end)?;
         let piece = out.get_mut(k)?;
-        if !(before.dist(piece.start()) <= TEAR_TOL / 4.0) {
+        let reach = if matches!(piece, Seg2::Line { .. } | Seg2::Cubic { .. }) { TEAR_TOL / 4.0 } else { CUT_CLOSE };
+        if !(before.dist(piece.start()) <= reach) {
             return None;
         }
         *piece = with_ends(piece, Some(before), None);
