@@ -1116,3 +1116,45 @@ fn a_tagged_union_is_the_union_of_tagged_copies() {
     assert_eq!(after.to_native_ordered().unwrap(), before.to_native_ordered().unwrap());
     assert_eq!(after.history().unwrap(), before.history().unwrap());
 }
+
+/// A limit on a call's work set on a thread that solidcore's own work started (a STEP read's
+/// faces worked out beside each other), whose only token is solidcore-ops' (the read's stop,
+/// handed over), is linked to that token: a stop reaches the call at its next check, as it
+/// does on the thread that started the work, and it is no spent limit.
+#[test]
+fn a_work_limit_under_only_solidcore_ops_token_stops_with_it() {
+    let token = solidcore_ops::cancel::CancelToken::new();
+    let (started, is_started) = std::sync::mpsc::channel();
+    let running = {
+        let token = token.clone();
+        std::thread::spawn(move || {
+            solidcore_ops::cancel::within(&token, || {
+                stop::within_polls(u64::MAX, || {
+                    core::run("ops_stopped_limit", |k| {
+                        let _ = started.send(());
+                        loop {
+                            k.check_cancelled("ops_stopped_limit")?;
+                            std::thread::yield_now();
+                        }
+                    })
+                })
+            })
+        })
+    };
+    is_started.recv().unwrap();
+    token.cancel();
+    let (stopped, spent): (Result<()>, bool) = answered(move || running.join().unwrap());
+    assert!(stopped.is_err_and(|e| e.to_string().contains("cancel")));
+    assert!(!spent, "stopped by the token, not the limit");
+    // Stopped already: refused at the first check.
+    let (refused, spent): (Result<()>, bool) = solidcore_ops::cancel::within(&token, || {
+        stop::within_polls(u64::MAX, || core::run("ops_stopped_limit", |k| k.check_cancelled("ops_stopped_limit")))
+    });
+    assert!(refused.is_err() && !spent);
+    // Without a stop the limit alone counts, as before.
+    let fresh = solidcore_ops::cancel::CancelToken::new();
+    let (ran, spent): (Result<()>, bool) = solidcore_ops::cancel::within(&fresh, || {
+        stop::within_polls(u64::MAX, || core::run("ops_stopped_limit", |k| k.check_cancelled("ops_stopped_limit")))
+    });
+    assert!(ran.is_ok() && !spent);
+}
