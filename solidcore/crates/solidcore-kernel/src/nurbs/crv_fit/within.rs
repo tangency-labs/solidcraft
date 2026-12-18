@@ -725,8 +725,8 @@ mod tests {
 
     /// A count is reached exactly: each round adds one break, so a fit of degree `p` stops on
     /// `count` control points (`count - p` spans), and the knots of a smaller count are the
-    /// first a larger count takes (the halving choice does not look at the count). Its bound is
-    /// the certificate's, at least the same-parameter gap sampled on the fit's parameters.
+    /// first a larger count takes (the halving choice does not look at the count). Each bound is
+    /// the certificate's, at least the same-parameter gap sampled inside every span (`holds`).
     #[test]
     fn a_count_is_reached_exactly_and_a_smaller_counts_knots_come_first() {
         let source = through(involute, 0.0, 1.5, 30);
@@ -738,11 +738,8 @@ mod tests {
             assert!(large.curve.knots().contains(k), "{k} of the smaller count is not taken by the larger");
         }
         assert!(large.bound < small.bound, "{} {}", large.bound, small.bound);
-        for i in 0..=200 {
-            let t = 1.5 * f64::from(i) / 200.0;
-            let gap = (source.eval(t, Side::Left).unwrap() - large.curve.eval(t, Side::Left).unwrap()).length();
-            assert!(gap <= large.bound, "{gap} past {}", large.bound);
-        }
+        holds(&source, &small, 3);
+        holds(&source, &large, 3);
         assert!(refit_to_count(&source, 3, 3, None, None).is_err(), "below the first fit's four control points");
     }
 

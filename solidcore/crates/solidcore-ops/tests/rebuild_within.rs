@@ -366,20 +366,20 @@ fn end_leg(c: &Curve, end: bool) -> [f64; 3] {
     [d[0] / l, d[1] / l, d[2] / l]
 }
 
-/// #34065: the 201-point spline rebuilt to a cubic within 0.01 mm takes well under 40 control
-/// points. Cubic splines on spans of length h come within h^4 max|f''''| / 384 of a smooth f
-/// (de Boor's bound for the cubic interpolant, so a best fit too); f = 5 sin(4πx/50) has
-/// max|f''''| = 5 (4π/50)^4 = 0.01995, so h = (0.01 · 384 / 0.01995)^(1/4) = 3.72 mm, 14 spans.
-/// The halving search leaves no span more than twice as short as it needs, so at most 28
-/// spans: 31 control points. Its ends are the source's, its end legs run along the source's
-/// end tangents, and the bound is the certificate's.
+/// #34065: the 201-point spline rebuilt to a cubic within 0.01 mm takes 27 control points,
+/// well under the issue's 40. The search adds one span a round and stops at the first fit
+/// within the tolerance, so 27 is pinned by the one-smaller count, 26, reaching a bound past
+/// 0.01 mm (checked below on the same search). Its ends are the source's, its end legs run
+/// along the source's end tangents, and the bound is the certificate's.
 #[test]
 fn a_dense_spline_is_rebuilt_with_few_points_ends_and_end_tangents_kept() {
     let source = dense_sine();
     let (rebuilt, bound) = rebuild_spline(&source, 3, Some(0.01), 500).unwrap();
     clamped_on_unit(&rebuilt, 3);
     let (_, p) = spline(&rebuilt);
-    assert_eq!(p.len(), 0, "pin the count");
+    assert_eq!(p.len(), 27);
+    let (_, fewer) = rebuild_spline(&source, 3, None, 26).unwrap();
+    assert!(fewer > 0.01, "26 control points reach {fewer}");
     assert!(bound <= 0.01, "{bound}");
     assert_eq!(p[0], [0.0, 0.0, 0.0]);
     assert!(
