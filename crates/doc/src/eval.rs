@@ -17645,11 +17645,11 @@ pub(crate) fn blend_edges_on(
             continue;
         };
         // The body changed since the pick: the pick may now sit at an end of the edge. `None`: no
-        // box was saved with the pick.
+        // box was saved with the pick. The box now is the exact one, as [`edge_refs`] saves it; a
+        // body whose box cannot be measured counts as moved.
         let moved_since = f.edge_refs.get(i).map(|r| {
-            let now = mb.mesh().bounds();
             let tight = (mb.body.size() * 2e-3).max(1e-3);
-            now.min.dist(r.min) > tight || now.max.dist(r.max) > tight
+            !mb.body.exact_bounds().is_ok_and(|now| now.min.dist(r.min) <= tight && now.max.dist(r.max) <= tight)
         });
         let named = trusted_edge_name(f, i, p);
         // On the body the pick was made on, a pick on an edge named alike but for its faces' tie
