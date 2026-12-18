@@ -16,14 +16,21 @@
 //!
 //! Deviations: not upstream. Pure data shapes and functions with no executive state, no global
 //! state, deterministic `BTreeMap`/`Vec` ordering, and cancellation polled inside loops.
+//!
+//! The merges run in one frame (#33598): when the union box of `∂B` and `Σ` is far from the
+//! origin, every operand moves once by the boolean's own rule
+//! ([`temporary_shift_of_box`]) and the complex moves back once, so the merges in between do
+//! not each move the whole accumulated complex to the origin and back.
 
 use std::collections::{BTreeMap, VecDeque};
 
 use solidcore_kernel::boolean::api_brep::piecewise_merge;
+use solidcore_kernel::boolean::merge::p1::temporary_shift_of_box;
 use solidcore_kernel::boolean::merge::p3::copy_brep;
 use solidcore_kernel::error::intersect::IntersectFailure;
 use solidcore_kernel::error::offset::OffsetFailure;
 use solidcore_kernel::error::{EntityRef, Failure, Reason, Result, SolidError, SM_ERR};
+use solidcore_kernel::geom::axis2_placement::Axis2Placement;
 use solidcore_kernel::geom::extent3d::Extent3d;
 use solidcore_kernel::geom::global_solver::{SolutionRequested, SolverOperation};
 use solidcore_kernel::geom::tol::USE_DEFAULT;
@@ -35,12 +42,14 @@ use solidcore_kernel::math::{det, PI};
 use solidcore_kernel::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore_kernel::nurbs::knots::Side;
 use solidcore_kernel::query::api_queries::face_bounding_box;
+use solidcore_kernel::query::brep::{calculate_bounding_box, BoundingBoxOptions};
 use solidcore_kernel::query::face::p1 as qf1;
 use solidcore_kernel::surface::surface::p2::{Surface, SurfaceKind};
 use solidcore_kernel::surface::surface::p4::NoObject;
 use solidcore_kernel::topology::brep::p1 as bp1;
 use solidcore_kernel::topology::brep::p2::{self as bp2, ArenaNotifyState};
 use solidcore_kernel::topology::brep::p3 as bp3;
+use solidcore_kernel::topology::brep::p5 as bp5;
 use solidcore_kernel::topology::brep::p7::FaceCurvesInput;
 use solidcore_kernel::topology::brep::p8::{
     create_face_in_region_from_surface, make_faces_with_curves, FaceBuildEnv,
@@ -709,6 +718,44 @@ fn check_ref_face_coincidence(
     Ok(Some(if n_ref_out.dot(n_p) >= 0.0 { 1 } else { -1 }))
 }
 
+/// The frame the merges of [`build_arrangement`] run in (#33598): the translation the
+/// boolean's temporary shift ([`temporary_shift_of_box`]) picks for the union box of the source
+/// `source` and every group of `Σ`, or `None` when that box's center is near the origin.
+///
+/// Each merge's two operands lie inside that union box, so once everything has moved by it the
+/// center of any merge's operand boxes is at most the box's half-diagonal from the origin: a
+/// complex under twice the boolean's threshold across needs no temporary shift in any merge.
+/// Without the frame, each merge of a far complex moved the whole accumulated complex to the
+/// origin and back (with its content digests and trim proofs), so the arrangement's work grew
+/// with the square of the number of faces.
+///
+/// # Errors
+///
+/// Those of the box queries.
+pub fn arrangement_frame<'a>(
+    k: &Kernel,
+    source: Option<&Brep>,
+    sigma: impl IntoIterator<Item = &'a Brep>,
+) -> Result<Option<Vec3>> {
+    let opts = BoundingBoxOptions::default();
+    let mut bbox = match source {
+        Some(b) => calculate_bounding_box(k, b, opts)?,
+        None => Extent3d::new(),
+    };
+    for b in sigma {
+        k.check_cancelled(OP)?;
+        bbox = bbox.union(&calculate_bounding_box(k, b, opts)?);
+    }
+    Ok(temporary_shift_of_box(&bbox))
+}
+
+/// Translates `b` by `shift` (no scale; tolerances kept, as the boolean's temporary shift).
+fn translate_brep(k: &mut Kernel, b: &mut Brep, shift: Vec3) -> Result<()> {
+    let mut xfm = Axis2Placement::IDENTITY;
+    xfm.translate(shift);
+    bp5::transform(k, b, &xfm, None, true)
+}
+
 /// Builds the Stage S3 surface arrangement of `∂B` (`source_brep`, `Some` for shell/solid
 /// offset or `None` for thicken) and the closed Stage S2 raw offset surface `raw` (`Σ`).
 ///
@@ -778,8 +825,13 @@ pub fn build_arrangement(
     // as its own B-rep, keep an untouched reference copy for multiplicity classification,
     // and sequentially `piecewise_merge` into `dest`.
     let sigma_face_breps = raw_offset_surface_to_face_breps(k, raw)?;
+    // One frame for every merge (#33598); the reference copies stay where they are.
+    let frame = arrangement_frame(k, source_brep, sigma_face_breps.iter().map(|(b, _)| b))?;
+    if let Some(shift) = frame {
+        translate_brep(k, &mut dest, shift)?;
+    }
     let mut sigma_ref_groups: Vec<(Brep, Vec<RefFaceMeta>)> = Vec::new();
-    for (face_brep, face_records) in sigma_face_breps {
+    for (mut face_brep, face_records) in sigma_face_breps {
         k.check_cancelled(OP)?;
         let mut sigma_copy_map: CopyBrepMap<EntityRef> = CopyBrepMap::new();
         let ref_brep = copy_brep(k, &face_brep, Some(&mut sigma_copy_map), None, false, true)?;
@@ -815,11 +867,17 @@ pub fn build_arrangement(
         }
         sigma_ref_groups.push((ref_brep, metas));
 
+        if let Some(shift) = frame {
+            translate_brep(k, &mut face_brep, shift)?;
+        }
         dest.set_editing_enabled(true);
         let outcome = piecewise_merge(k, dest, face_brep, true)?;
         dest = outcome.result;
     }
     let mut complex = dest;
+    if let Some(shift) = frame {
+        translate_brep(k, &mut complex, -shift)?;
+    }
     complex.refresh_cached_topology();
 
     let complex_regions = bp1::regions(&complex, None)?;
