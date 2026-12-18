@@ -1534,7 +1534,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
 fn snaps(s: &mut Session, p: &Value) -> Result<Value> {
     let request: SnapsParams = crate::schema::read(SNAPS, p)?;
     let id = request.dimension.0;
-    let mut d = s.drawing(SNAPS)?.clone();
+    let mut d = (**s.drawing(SNAPS)?).clone();
     d.dimension(id).ok_or_else(|| no_dimension(SNAPS, id))?;
     // A drag the sheet shows where it goes hasn't moved it: asked where its way so far puts it, placed
     // as `drawing.object.move` places it, on a copy.
