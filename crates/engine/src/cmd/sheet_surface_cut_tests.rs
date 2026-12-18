@@ -198,6 +198,32 @@ fn an_edge_flange_on_an_edge_a_flat_cut_across_a_bend_leaves_is_refused_where_it
     assert!((exact_volume(&s) - v0).abs() < 1e-9 * v0, "{} vs {v0}", exact_volume(&s));
 }
 
+/// `sheet-flange-cut-across-bend-near-end-0.67.1.sc` was saved by the released SolidCraft 0.67.1
+/// (`solidcraft-cli run`, headless) from [`cut_across_the_wall`] with a 15 high edge flange
+/// inside, `Lip`, picked at (199, 80): that release built it on the base's end at x = 200, 80
+/// long. Opened now, the design is shown as saved at first, the rebuild beside the window says the
+/// plate came out differently and keeps it as saved, and Undo shows the flange on the cut's edge
+/// (#25042). A file another release saved is evaluated again whatever its fingerprints
+/// (`native_cache.rs` `standing`); the edge flange's own salt, for a model kept by fingerprint, is
+/// checked in `crates/doc` (`eval_cost_tests.rs`).
+#[test]
+fn an_edge_flange_picked_near_the_end_of_a_cut_edge_saved_by_0_67_1_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/sheet-flange-cut-across-bend-near-end-0.67.1.sc");
+    let mut fresh = cut_across_the_wall();
+    let (v0, c0) = (exact_volume(&fresh), cylinders(&mut fresh));
+    run(&mut fresh, "sheet.flange", json!({"edges": [[199, 80, T]], "height": 15, "position": "inside", "name": "Lip"}));
+    let rebuilt = exact_volume(&fresh);
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = exact_volume(&opened);
+    assert!((saved - rebuilt).abs() > 1.0, "shown as 0.67.1 saved it at first: {saved} mm³, rebuilt {rebuilt} mm³");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!((exact_volume(&opened) - saved).abs() < 1e-6, "kept as saved: {}", exact_volume(&opened));
+    run(&mut opened, "edit.undo", json!({}));
+    flanged_on_the_cut_edge(&mut opened, v0, c0);
+}
+
 /// A vertical base carries a web with two parallel flanges bent down from it. A triangle below
 /// the bends clips the free corner of each flange in one Through All cut.
 #[test]
