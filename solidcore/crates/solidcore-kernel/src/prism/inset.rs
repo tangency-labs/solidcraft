@@ -100,12 +100,15 @@ pub fn inset_convex_loop(lp: &Loop2, t: f64, tol: f64) -> Option<Loop2> {
     }
     let tans: Vec<(Vec2, Vec2, f64)> = lp.segs.iter().map(tangents).collect::<Option<_>>()?;
     // Each joint `i` (where segment `i` ends and `i + 1` starts): its moved place, and the turning.
-    let mut joints = Vec::with_capacity(n);
+    let mut joints = Vec::new();
     let mut turning = 0.0_f64;
     for i in 0..n {
-        let j = (i + 1) % n;
-        let (s, next) = (lp.segs.get(i)?, lp.segs.get(j)?);
-        let ((_, out, sweep), (into, _, _)) = (*tans.get(i)?, *tans.get(j)?);
+        let (s, next) = (
+            lp.segs.get(i)?,
+            lp.segs.get(i + 1).or_else(|| lp.segs.first())?,
+        );
+        let ((_, out, sweep), (into, _, _)) =
+            (*tans.get(i)?, *tans.get(i + 1).or_else(|| tans.first())?);
         turning += sweep;
         let at = s.end();
         if at.distance(next.start()) > tol {
@@ -129,9 +132,11 @@ pub fn inset_convex_loop(lp: &Loop2, t: f64, tol: f64) -> Option<Loop2> {
     if (turning - std::f64::consts::TAU).abs() > TURN_SLACK {
         return None;
     }
-    let mut segs = Vec::with_capacity(n);
+    let mut segs = Vec::new();
     for i in 0..n {
-        let from = *joints.get((i + n - 1) % n)?;
+        let from = *i
+            .checked_sub(1)
+            .map_or_else(|| joints.last(), |p| joints.get(p))?;
         let to = *joints.get(i)?;
         let moved = match *lp.segs.get(i)? {
             Seg2::Line { a, b } => {
