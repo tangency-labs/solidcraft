@@ -273,11 +273,14 @@ pub(super) fn face(
     b: &mut Brep,
     cx: &mut Cx<'_>,
     f: FaceId,
-    mut pre: Option<Result<FaceShapeReadonly>>,
+    pre: Option<Result<FaceShapeReadonly>>,
 ) -> Result<bool> {
     let this = EntityRef::Face(f);
     let mut rtn = true;
     let stamps_before = b.write_stamps();
+    // (a precomputed failure is the walk's to meet: it tests the face itself, so the failure
+    // comes where a walk on one thread meets it, after tests 27 and 28 have reported)
+    let mut pre = pre.filter(Result::is_ok);
 
     // call the base class AssertValid
     if cx.bases() {
@@ -752,4 +755,60 @@ fn assert_test_face39(b: &Brep, f: FaceId) -> Result<bool> {
 
     // arrive here when no Vertex is shared by two Face Loops
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::math::Point3;
+    use crate::primitive::api_primitives::create_box;
+    use std::collections::BTreeSet;
+
+    /// [`face`] of face `f` on a copy of `b` at level 2 with `pre` precomputed: its result and
+    /// its reports, as text.
+    fn face_checked(
+        k: &mut Kernel,
+        b: &Brep,
+        f: FaceId,
+        pre: Option<Result<FaceShapeReadonly>>,
+    ) -> (String, Vec<String>) {
+        let mut b = b.clone_standing_for_self().unwrap();
+        let keys = |x: EntityRef| {
+            crate::topology::owner_identity_of(crate::topology::NamingScheme::Notify, None, x)
+        };
+        let index = base::Index::new(&b);
+        let given = BTreeSet::new();
+        let mut reports = AssertArray::new();
+        let got = {
+            let mut cx = Cx {
+                rep: super::super::Rep {
+                    array: Some(&mut reports),
+                    level: 2,
+                    stitched: false,
+                },
+                keys: &keys,
+                given: &given,
+                index: &index,
+                edge_sets: super::super::edge::EdgeSets::default(),
+                net_gaps: super::super::NetGapCache::default(),
+            };
+            format!("{:?}", face(k, &mut b, &mut cx, f, pre))
+        };
+        let lines = reports.reports().iter().map(|r| format!("{r:?}")).collect();
+        (got, lines)
+    }
+
+    /// A face whose precomputed shape tests failed is tested by the walk itself (F32): the same
+    /// result and reports as with nothing precomputed, tests 27 and 28 reported before any
+    /// failure of tests 32 to 34, as a walk on one thread reports them.
+    #[test]
+    fn a_precomputed_face_failure_is_left_to_the_walk() {
+        let mut k = Kernel::default();
+        let b = create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        for &f in b.face_list() {
+            let want = face_checked(&mut k, &b, f, None);
+            let failed = Err(crate::SolidError::invalid_input("test", "test 33 failed"));
+            assert_eq!(face_checked(&mut k, &b, f, Some(failed)), want, "{f:?}");
+        }
+    }
 }
