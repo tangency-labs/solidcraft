@@ -8565,3 +8565,20 @@ fn joint_origin_body_picks_its_placement_and_refuses_a_body_not_there() {
     assert!(why.contains("not on that occurrence"), "{why}");
     assert!(on(&s, "BadMissing").is_none() && on(&s, "BadElsewhere").is_none());
 }
+
+/// A number of 1e9 or more for a joint's value index or a motion link's number names nothing: it
+/// is refused as no such value or link, not read as left out (index 0, or a delete naming no link).
+#[test]
+fn a_huge_joint_index_or_link_number_names_nothing_and_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "joint.as_built", json!({"type": "revolute", "a": 0, "b": "Part", "name": "Joint", "limits": [[-90, 90]]}));
+    let before = s.doc.to_json();
+    for huge in [serde_json::json!(1e9), serde_json::json!(1e12), serde_json::json!(1e300)] {
+        let e = s.execute("joint.limits", &serde_json::json!({"joint": "Joint", "index": huge, "min": -10, "max": 10})).unwrap_err().to_string();
+        assert!(e.contains("no such value"), "index {huge}: {e}");
+        let e = s.execute("joint.delete", &serde_json::json!({"link": huge})).unwrap_err().to_string();
+        assert!(e.contains("no such motion link"), "link {huge}: {e}");
+    }
+    assert_eq!(s.doc.to_json(), before, "nothing changed");
+}
