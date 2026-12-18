@@ -1,0 +1,1 @@
+offset: a Shell, Thicken or Offset Faces whose put-back round ends at a vertex reads that vertex's convexity the same way a Fillet does, so the round can end otherwise
