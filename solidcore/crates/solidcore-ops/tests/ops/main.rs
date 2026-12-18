@@ -157,6 +157,8 @@ mod round_on_noisy_cylinders;
 mod round_runs_out_past_its_side_edge;
 #[path = "../sheet_reverse.rs"]
 mod sheet_reverse;
+#[path = "../shell_rib_at_width.rs"]
+mod shell_rib_at_width;
 #[path = "../step_assembly_real.rs"]
 mod step_assembly_real;
 #[path = "../stitch.rs"]

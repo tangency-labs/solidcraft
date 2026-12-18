@@ -71,8 +71,12 @@ in particular has to mix with ordinary modelling:
    it in place, and Finish rebuilds what follows it; a later feature that fails shows its error
    at that feature, and the Form edit is kept.
 4. **Downstream faces lead back.** Double-clicking a face that came from a Form, even one trimmed
-   by a later boolean, opens Form mode on the original Form feature, with later features shown as
-   ghosts.
+   by a later boolean, opens Form mode on the original Form feature (the face is traced to the
+   feature that made it, as for any feature), with what later features made of the Form drawn as
+   ghost edges that are never picked and never hide the cage.
+5. **Form results are ordinary bodies.** An open Form is a normal surface body and a closed one a
+   normal solid: stitch, extend, trim, thicken and booleans take them like any other, with no
+   Form-only body kind or special cases.
 
 ## Editing spline faces (planned)
 
