@@ -167,7 +167,9 @@ pub fn numeric_preview_ready(ctx: &egui::Context) -> bool {
         ctx.request_repaint();
         return false;
     }
-    if ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
+    // A field in another window may still hold a key queued for its next pass: there the timer
+    // path below waits for that pass (#34244 review).
+    if here && ctx.input(|i| i.key_pressed(egui::Key::Enter)) {
         return true;
     }
     let deadline = edit.edited_at + UNIT_PREFIX_PAUSE.as_secs_f64();

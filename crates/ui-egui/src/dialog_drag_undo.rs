@@ -172,6 +172,15 @@ pub(crate) fn typed(ctx: &egui::Context) -> bool {
 }
 
 /// Forgets the dialog's handle drags and picks, as typing does ([`typed`]).
+/// The click under way was no edit of the form (the docked header's Pop Out Dialog, which only
+/// moves the form to its own window): it is dropped unsettled, so the drags and picks before it
+/// stay on the Undo stack (#34244 review).
+pub(crate) fn drop_click(d: &mut Dialog) {
+    let track = &mut d.drag_undo;
+    track.clicked = None;
+    track.picked = false;
+}
+
 pub(crate) fn forget(d: &mut Dialog) {
     d.drag_undo.forget();
 }

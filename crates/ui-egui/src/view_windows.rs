@@ -1634,6 +1634,10 @@ fn window_content(app: &mut SolveApp, ui: &mut Ui, id: WindowId, chrome: Chrome,
     if app.view_windows.child_tool_owner(tab) == Some(id) {
         crate::view_confirm::show(app, ui.ctx());
         crate::dialogs::show(app, ui.ctx());
+        // A dialog this view holds in its own window: the keys pressed there run here, while this
+        // view's design is the app's, as the main window's pass runs them for its own dialog
+        // (#34244 review).
+        crate::dialog_window::run_keys_of_held(app, ui.ctx());
         if app.dialog.is_none() {
             app.view_windows.tool_owner.remove(&tab);
         }

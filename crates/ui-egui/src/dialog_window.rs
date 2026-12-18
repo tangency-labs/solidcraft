@@ -137,6 +137,19 @@ pub(crate) fn drop_keys(app: &mut SolveApp) {
     app.dialog_window.keys_out.clear();
 }
 
+/// [`run_keys`] where the dialog the app holds now is the window's (a design view's pass, with its
+/// own design selected): otherwise the keys stay queued for the pass of the design that holds it.
+/// A modal layer open in this window, as in the main window's, keeps them from running.
+pub(crate) fn run_keys_of_held(app: &mut SolveApp, ctx: &egui::Context) {
+    if app.dialog_window.keys_out.is_empty()
+        || !app.dialog.as_ref().is_some_and(|d| shows(&app.dialog_window, d))
+        || ctx.memory(|m| m.top_modal_layer().is_some())
+    {
+        return;
+    }
+    run_keys(app, ctx);
+}
+
 /// Runs the dialog commands bound to keys pressed in the dialog's window (Dialog OK, Undo and
 /// Redo of the design), once the dialog is back in the app: a key the main window would have
 /// run for the docked card does the same from the window. Keys whose dialog has closed or left

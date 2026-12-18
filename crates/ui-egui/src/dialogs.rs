@@ -7972,8 +7972,18 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 }
                 // Tab and Shift+Tab with no field focused move between Sketch Mirror's picks, as
                 // the main window's pass does for a docked card (#34244 review).
-                if own_window && !under_modal {
-                    crate::sketch_modify_ui::tab_between_picks_of(&mut d, ctx);
+                // The window queued the press for the app's shortcuts before the form drew: a
+                // press that moved the pick is taken back from that queue, so a command bound to
+                // Tab does not run too (#34244 review).
+                if own_window
+                    && !under_modal
+                    && let Some(back) = crate::sketch_modify_ui::tab_between_picks_taken(&mut d, ctx)
+                {
+                    let mods = if back { egui::Modifiers::SHIFT } else { egui::Modifiers::NONE };
+                    let name = crate::keymap::key_name(egui::Key::Tab, mods);
+                    if let Some(at) = app.dialog_window.keys_out.iter().rposition(|n| *n == name) {
+                        app.dialog_window.keys_out.remove(at);
+                    }
                 }
             }
             // An Escape a popup or menu of the card takes closes that alone (#34244 review).
@@ -8135,6 +8145,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             crate::dialog_drag_undo::forget(&mut d);
         }
         if window_pressed.get() {
+            // the header's press and release went to the workspace tracker as a click that
+            // picked nothing, which would clear the drags' Undo steps when it settles
+            crate::dialog_drag_undo::drop_click(&mut d);
             crate::dialog_window::flip(&mut app.dialog_window, d.opened);
         }
         if let Some(size) = &sized {
