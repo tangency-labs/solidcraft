@@ -4407,6 +4407,9 @@ impl Body {
     /// B-rep at [`FACE_AREA_ACCURACY`], and planar normals come from the faces' geometry and
     /// orientation. A mesh body gives one face measured on its stored facets. The chord argument
     /// is retained for callers and has no effect on either measurement.
+    ///
+    /// A body held by another kernel needs a canonical B-rep export when solidcore cannot read
+    /// its own form directly. A refused export or failed integration returns an error.
     pub fn faces(&self, _tol: f64) -> Result<Vec<FaceInfo>> {
         if crate::watch::stopped() {
             return Err(KernelError::Stopped("face measurement cancelled".into()));
