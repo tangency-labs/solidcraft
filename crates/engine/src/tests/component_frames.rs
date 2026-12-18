@@ -458,6 +458,24 @@ fn boundary_fill_of_root_tools_moves_with_its_component() {
     }
 }
 
+/// The fill may name its tool by the feature that makes it: it moves with its component all the
+/// same, and keeps its place when that feature is moved into the component.
+#[test]
+fn boundary_fill_of_a_root_tool_feature_moves_with_its_component() {
+    let mut s = Session::default();
+    let half = cube_and_plane_with_a_component_beside_them(&mut s);
+    let cube = s.model.state().body("Cube").unwrap().feature;
+    let fill = json!({"tools": [], "tool_features": [cube], "planes": ["Cut"], "cells": [[15, 10, 10]], "body_name": "Fill"});
+    run(&mut s, "solid.boundary_fill", fill);
+    assert_half_cube(&s, "Fill", 10.0, "as made");
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    capture_50_along_x(&mut s, half);
+    assert_half_cube(&s, "Fill", 60.0, "after the move");
+    let plane = s.doc.features.iter().find(|f| f.name == "Cut").unwrap().id;
+    run(&mut s, "component.move_features", json!({"features": [cube, plane], "component": "Half"}));
+    assert_half_cube(&s, "Fill", 60.0, "with its tool's feature in its component");
+}
+
 /// The plane that cuts the root's cube may be the fill's own component's: it keeps the place it
 /// had on the cube when the fill was made.
 #[test]

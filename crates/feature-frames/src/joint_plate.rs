@@ -13,6 +13,15 @@
 //! | [`overhang_runs`]   | members' side edges under the plate, off its edge                     |
 //! | [`contact_area`]    | the area of the plate lying on one member's face                      |
 //! | [`packer_region`]   | the packer under the plate on one member                              |
+//! | [`trim_packer`]     | a packer piece cut back to its member's body                          |
+//! | [`hole_loops`]      | the hole circles, clockwise, for subtracting from packers             |
+//! | [`plate_region`]    | the plate's boundary less its hole circles                            |
+//! | [`joint_frame`]     | J and the plate's frame, where the members' lines meet on a face      |
+//! | [`axes`]            | a member line's direction at J, through or a branch, and its frame    |
+//! | [`laid`]            | the layout member from its body's bounds in that frame                |
+//! | [`lifted`]          | a frame moved along its normal: a plate's or a packer's plane         |
+//! | [`levels`]          | the plates' heights and ranges and each member's gap under them       |
+//! | [`thin_gaps`]       | the gaps too thin for a packer                                        |
 //!
 //! The geometry is SolidCore's, in `cad_geom::plate_layout`: this module holds the plate's
 //! choices (its members, the rule values and limits it lays out with, its checks and the words of
@@ -24,8 +33,12 @@
 
 use std::f64::consts::{PI, TAU};
 
-use cad_geom::plate_layout::{self, Arm, CornerCut, EPS, OutlineLimits, OutlineRefused, OutlineShape, Strip, seg_length, strip_point};
-use cad_values::{Loop2, Seg2, Vec2};
+use cad_geom::Aabb3;
+use cad_geom::plate_layout::{
+    self, Arm, CornerCut, EPS, LineInPlane, OutlineLimits, OutlineRefused, OutlineShape, Strip, any_pair_within, circle_loops, line_at_origin,
+    lines_pass_near, meets_mean, member_frame, plane_is_orthonormal, plane_point, seg_distance, seg_length, strip_point,
+};
+use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_math::prelude::*;
 
 use crate::{Refused, Result};
@@ -34,6 +47,40 @@ use crate::{Refused, Result};
 pub const MAX_SEGMENTS: usize = 8192;
 
 type Point2 = Vec2;
+type Point3 = Vec3;
+
+/// An orthonormal 3D frame as arrays: its origin and its x and y axes (the normal is x × y), the
+/// [`Plane`] the layout works in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    pub origin: [f64; 3],
+    pub x_axis: [f64; 3],
+    pub y_axis: [f64; 3],
+}
+
+impl Frame {
+    pub fn from_plane(p: &Plane) -> Self {
+        Self { origin: p.origin.to_array(), x_axis: p.x.to_array(), y_axis: p.y.to_array() }
+    }
+
+    pub fn to_plane(&self) -> Plane {
+        Plane { origin: Vec3::from_array(self.origin), x: Vec3::from_array(self.x_axis), y: Vec3::from_array(self.y_axis) }
+    }
+}
+
+trait Vec3Array: Sized {
+    fn to_array(self) -> [f64; 3];
+    fn from_array(a: [f64; 3]) -> Self;
+}
+
+impl Vec3Array for Vec3 {
+    fn to_array(self) -> [f64; 3] {
+        [self.x, self.y, self.z]
+    }
+    fn from_array(a: [f64; 3]) -> Self {
+        Vec3::new(a[0], a[1], a[2])
+    }
+}
 
 /// Fewest members a plate joins.
 pub const MIN_MEMBERS: usize = 2;
@@ -78,6 +125,9 @@ pub struct Member {
     /// Where a branch's body begins along `dir` (0 at J; negative where it runs past J). Ignored
     /// when `through`.
     pub start: f64,
+    /// Where the body begins and ends along `dir`, which its holes keep inside; `None` where it
+    /// isn't known.
+    pub ends: Option<(f64, f64)>,
     /// Reach L: the plate corner's distance from J along `dir`.
     pub reach: f64,
 }
@@ -400,9 +450,11 @@ pub fn holes(members: &[Member], boundary: &Loop2, spec: &HoleSpec) -> Result<Ve
         // A through member ignores branches.
         let others: Vec<Strip> =
             members.iter().enumerate().filter(|&(qi, q)| qi != mi && (q.through || !m.through)).map(|(_, q)| q.strip()).collect();
-        let r = m.reach + m.width;
+        // Centres keep `edge` from the body's own far ends, as from any edge.
+        let (first, last) = m.ends.map_or((f64::NEG_INFINITY, f64::INFINITY), |(a, b)| (a + edge, b - edge));
+        let r = (m.reach + m.width).min(last);
         // A branch's centres keep `edge` from its own end and never sit before J.
-        let lo = if m.through { -r } else { (m.start + edge).max(0.0) };
+        let lo = if m.through { (-m.reach - m.width).max(first) } else { (m.start + edge).max(0.0) };
         // Runs end on the 0.5 mm grid (the approved prototype's values), so `place` tests every
         // centre again. At most 4·1500/0.5 + 1 samples (validate); none past the far end.
         let samples = if lo > r { 0 } else { ((r - lo) / STEP + SLACK).floor() as usize + 1 };
@@ -500,13 +552,14 @@ const FIT_UPS: usize = 75;
 /// Most steps back: the reach 20 mm down already fell short.
 const FIT_DOWNS: usize = 4;
 
-/// Fitted reaches, and the members that can't get their holes within [`MAX_REACH`].
+/// Fitted reaches, and the members that can't get their holes within [`MAX_REACH`] and their own
+/// length.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Fit {
     /// Each member's reach, in member order.
     pub reaches: Vec<f64>,
     /// The members short of their holes on the plate laid out with `reaches`, ascending: at
-    /// [`MAX_REACH`], or below it where another member's reach took holes the fit had found.
+    /// their cap, or below it where another member's reach took holes the fit had found.
     pub short: Vec<usize>,
 }
 
@@ -514,12 +567,12 @@ pub struct Fit {
 ///
 /// Two passes over the members in order, since a member's reach moves its neighbours' edges.
 /// Each member starts at its width rounded up to 5 mm and climbs 20 mm at a time, capped at
-/// [`MAX_REACH`], until the plate laid out by `outline_spec` and `hole_spec` gives it its count;
-/// it then steps back 5 mm while the count holds and the reach stays at least its width; a member
-/// that never gets its count stays at [`MAX_REACH`]. A later member's climb can take an earlier
-/// member's holes, so each member short on the plate the reaches then give climbs once more, and
+/// [`MAX_REACH`] and at its body's far end ([`Member::ends`]) rounded up to 5 mm, until the plate
+/// laid out by `outline_spec` and `hole_spec` gives it its count; it then steps back 5 mm while
+/// the count holds and the reach stays at least its width; a member that never gets its count
+/// stays at that cap. A later member's climb can take an earlier member's holes, so each member short on the plate the reaches then give climbs once more, and
 /// `short` lists the members short of their count on the plate the returned reaches give (one
-/// may sit below [`MAX_REACH`]). A reach whose plate [`outline`] or [`holes`] refuses gives that
+/// may sit below its cap). A reach whose plate [`outline`] or [`holes`] refuses gives that
 /// member no holes.
 ///
 /// # Errors
@@ -546,13 +599,16 @@ pub fn fit_reaches(members: &[Member], outline_spec: &OutlineSpec, hole_spec: &H
     };
     let climb = |ms: &mut [Member], i: usize, n: usize| {
         let width = ms.get(i).map_or(MAX_REACH, |m| m.width);
-        let mut reach = ((width / FIT_DOWN).ceil() * FIT_DOWN).min(MAX_REACH);
+        let up = |x: f64| ((x / FIT_DOWN).ceil() * FIT_DOWN).min(MAX_REACH);
+        let mut reach = up(width);
+        // Past its body's end a member gains no holes, only bare plate.
+        let most = ms.get(i).and_then(|m| m.ends).map_or(MAX_REACH, |(a, b)| up(b.max(-a)).max(reach));
         set(ms, i, reach);
         for _ in 0..FIT_UPS {
-            if reach >= MAX_REACH || count(ms, i) >= n {
+            if reach >= most || count(ms, i) >= n {
                 break;
             }
-            reach = (reach + FIT_UP).min(MAX_REACH);
+            reach = (reach + FIT_UP).min(most);
             set(ms, i, reach);
         }
         if count(ms, i) < n {
@@ -745,13 +801,13 @@ pub fn contact_area(members: &[Member], i: usize, boundary: &Loop2) -> Result<f6
 pub const MIN_PACKER: f64 = 0.5;
 
 /// The packer under the plate on member `i`: its band inside the plate, less the footprint of
-/// every member whose face is nearer the plate (`gaps[q] < gaps[i]`), as disjoint pieces (convex
-/// when the plate outline is). Empty when its gap is under [`MIN_PACKER`] or nothing is left;
-/// stage 2 may join touching pieces into one body. Members with equal gaps don't clip each other,
-/// so their packers overlap where their regions do; stage 2 decides between them.
+/// every member whose face is nearer the plate (`gaps[q] < gaps[i]`) or as near and earlier in
+/// member order (`gaps[q] == gaps[i]` and `q < i`), as disjoint pieces (convex when the plate
+/// outline is). Empty when its gap is under [`MIN_PACKER`] or nothing is left. So no two members'
+/// packers overlap: where their regions do, the nearer member's, or the earlier one's, takes it.
 ///
 /// `boundary` is clipped by member `i`'s side edges and a branch's start line. Then, for each
-/// nearer member in member order, every piece is replaced by its non-empty clips to the three
+/// such member in member order, every piece is replaced by its non-empty clips to the three
 /// parts of the plane outside that member: past its left side edge, past its right side edge, and,
 /// for a branch, its band behind its start line. Pieces are listed in that order, so there are at
 /// most 3^5 = 243 of them.
@@ -778,8 +834,326 @@ pub fn packer_region(members: &[Member], i: usize, gaps: &[f64], boundary: &Loop
     if gap < MIN_PACKER {
         return Ok(Vec::new());
     }
-    let nearer: Vec<Strip> = members.iter().zip(gaps).filter(|&(_, &g)| g < gap).map(|(q, _)| q.strip()).collect();
+    // (gap, index) in lexicographic order: nearer, or as near and earlier. No gap is NaN.
+    let nearer: Vec<Strip> = members.iter().zip(gaps).enumerate().filter(|&(j, (_, &g))| (g, j) < (gap, i)).map(|(_, (q, _))| q.strip()).collect();
     Ok(plate_layout::packer_pieces(boundary, &m.strip(), &nearer))
+}
+
+/// A [`packer_region`] piece of `laid`'s member cut back to where its body is along the member
+/// (`laid.along`): a member shorter than the reach doesn't get a packer past its end. `None` when
+/// nothing is left.
+///
+/// # Errors
+///
+/// `InvalidInput` for a piece [`clip_half_plane`] refuses, and a piece that is not one simple loop
+/// (a concave plate's packer in two parts, not supported yet): it would not extrude as one solid.
+pub fn trim_packer(piece: &Loop2, laid: &Laid) -> Result<Option<Loop2>> {
+    let (dir, (lo, hi)) = (laid.member.dir, laid.along);
+    let mut piece = clip_half_plane(piece, dir * hi, dir)?;
+    // A branch's start is its strip's already; a through member's body ends either way.
+    if laid.member.through && !piece.segs.is_empty() {
+        piece = clip_half_plane(&piece, dir * lo, -dir)?;
+    }
+    if piece.segs.is_empty() {
+        return Ok(None);
+    }
+    if solidcraft_kernel::affine::loop_crosses_itself(&piece, SIMPLE) != Some(false) {
+        return Err(invalid("not supported yet: a packer in two parts"));
+    }
+    Ok(Some(piece))
+}
+
+/// The hole circles of diameter `d0` at each hole, clockwise, each one full arc from angle 0:
+/// for the caller's packer subtraction.
+///
+/// # Errors
+///
+/// `InvalidInput` for a `d0` under 1 mm, past 1e6 mm or not finite, and a hole centre coordinate
+/// past 1e6 mm or not finite.
+pub fn hole_loops(holes: &[Hole], d0: f64) -> Result<Vec<Loop2>> {
+    // Written so a NaN refuses too.
+    if !(MIN_HOLE..=MAX_COORD).contains(&d0) {
+        return Err(invalid("a hole under 1 mm, past 1e6 mm or not finite"));
+    }
+    if !holes.iter().all(|h| h.at.x.abs() <= MAX_COORD && h.at.y.abs() <= MAX_COORD) {
+        return Err(invalid("a hole centre past 1e6 mm or not finite"));
+    }
+    let centres: Vec<Point2> = holes.iter().map(|h| h.at).collect();
+    Ok(circle_loops(&centres, 0.5 * d0))
+}
+
+/// Least distance (mm) a hole circle keeps from the plate edge, and from another hole circle,
+/// past touching it.
+const HOLE_CLEAR: f64 = 1e-6;
+
+/// The plate: `boundary` (counter-clockwise) less the [`hole_loops`] circle of diameter `d0` at
+/// each hole. Every circle lies strictly inside the boundary and clear of every other circle, so
+/// the region's loops are disjoint; [`holes`] alone doesn't promise that (a pitch of `d0`, a gauge
+/// under `d0`, or holes on two members near J can touch).
+///
+/// `boundary` is a simple loop, as [`outline`] gives; a self-crossing loop is not refused and
+/// gives meaningless results, without panicking.
+///
+/// # Errors
+///
+/// Those of [`hole_loops`], more than [`MAX_SEGMENTS`] boundary segments, a segment other than a
+/// line or an arc (not supported yet), a boundary number that is not finite or out of range, a
+/// boundary that doesn't run counter-clockwise, a hole centre outside the boundary, a hole centre
+/// no more than `d0 / 2` + 1e-6 mm from it, and two hole centres no more than `d0` + 1e-6 mm
+/// apart.
+pub fn plate_region(boundary: &Loop2, holes: &[Hole], d0: f64) -> Result<Region2> {
+    check_boundary(boundary)?;
+    // Written so a NaN area (ends far enough apart to overflow) refuses too.
+    if !(boundary.signed_area() > 0.0) {
+        return Err(invalid("the plate outline must run counter-clockwise"));
+    }
+    let loops = hole_loops(holes, d0)?;
+    for h in holes {
+        if !boundary.contains(h.at) {
+            return Err(invalid("a hole centre outside the plate"));
+        }
+        if boundary.segs.iter().any(|s| seg_distance(s, h.at) <= 0.5 * d0 + HOLE_CLEAR) {
+            return Err(invalid("edge distance must be more than half the hole"));
+        }
+    }
+    let centres: Vec<Point2> = holes.iter().map(|h| h.at).collect();
+    if any_pair_within(&centres, d0 + HOLE_CLEAR) {
+        return Err(invalid("holes that overlap or touch"));
+    }
+    Ok(Region2 { outer: boundary.clone(), holes: loops })
+}
+
+/// Farthest (mm) the members' lines may pass from J, and a branch's end may be from it.
+pub const MEET_TOLERANCE: f64 = 0.5;
+/// [`joint_frame`]'s refusal of lines that don't all pass near one point: the joint doesn't meet.
+pub const NO_MEETING: &str = "not supported yet: members must meet at one point";
+/// [`axes`]' refusal of a line that neither runs through J nor ends there: the joint doesn't meet.
+pub const NO_REACH: &str = "a member doesn't reach the joint";
+/// [`laid`]'s refusal of bounds other than the section's sides.
+pub const OFF_SQUARE: &str = "not supported yet: a member turned off square to the plate";
+/// Most a member line's unit direction may rise out of the plate's plane.
+const FLAT: f64 = 1e-6;
+/// Farthest (mm) from the world origin a member line's end, or a body bound, may be.
+const MAX_COORD: f64 = 1e6;
+
+/// The plate's frame at a joint: `origin` is J on the picked face's plane, `x`/`y` lie in it, `z` is
+/// the face's outward normal.
+#[derive(Clone, Debug, PartialEq)]
+pub struct JointFrame {
+    /// The frame: origin J, the face's x and y axes.
+    pub frame: Frame,
+}
+
+/// One member at the joint before its body is measured.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Axes {
+    /// Unit direction away from J, in the joint frame's x/y.
+    pub dir: Vec2,
+    /// Runs past J on both sides (a chord).
+    pub through: bool,
+    /// World → the member's own frame at J: x along `dir`, y its left normal in the plate plane,
+    /// z the plate normal, origin J. Column-major as `transform_matrix` takes it: `m[column][row]`,
+    /// the translation in `m[3]`, so `local[r] = m[0][r] x + m[1][r] y + m[2][r] z + m[3][r]`.
+    pub to_local: [[f64; 4]; 4],
+}
+
+/// A member measured: the layout member plus its faces' heights above the plate plane (local z).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Laid {
+    /// The layout member.
+    pub member: Member,
+    /// Where its body begins and ends along `member.dir` (local x): its packers stop there.
+    pub along: (f64, f64),
+    /// Height of its body's top above the plate plane.
+    pub top: f64,
+    /// Height of its body's bottom above the plate plane.
+    pub bottom: f64,
+}
+
+/// `line` in `frame`'s plane: its two ends and its unit direction there.
+fn in_plane(frame: &Frame, (a, b): (Point3, Point3)) -> Result<(Point2, Point2, Vec2)> {
+    let ok = |p: Point3| p.to_array().iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD);
+    if !(ok(a) && ok(b)) {
+        return Err(invalid("a member line not finite or past 1e6 mm"));
+    }
+    // Finite: both ends and the frame are.
+    plate_layout::line_in_plane(&frame.to_plane(), a, b, FLAT).map_err(|e| match e {
+        LineInPlane::NoLength => invalid("a member line of no length"),
+        LineInPlane::NotParallel => invalid("not supported yet: a member must lie parallel to the plate"),
+    })
+}
+
+/// J and the plate's frame: J is the mean of the pairwise meets of the members' lines projected
+/// into `face`'s plane (parallel pairs skipped), on that plane; the frame keeps `face`'s axes.
+///
+/// # Errors
+///
+/// `InvalidInput` for a `face` whose axes are not orthonormal, fewer than 2 or more than
+/// [`MAX_MEMBERS`] lines, a line not finite, past 1e6 mm or of no length, a line not parallel to
+/// the face's plane (not supported yet), and lines that don't all pass within [`MEET_TOLERANCE`]
+/// of J (not supported yet).
+pub fn joint_frame(face: &Frame, lines: &[(Point3, Point3)]) -> Result<JointFrame> {
+    let plane = face.to_plane();
+    if !plane_is_orthonormal(&plane) {
+        return Err(invalid("a face frame that is not orthonormal"));
+    }
+    if !(MIN_MEMBERS..=MAX_MEMBERS).contains(&lines.len()) {
+        return Err(invalid("a plate joins 2 to 6 members"));
+    }
+    let flat = lines.iter().map(|&l| in_plane(face, l)).collect::<Result<Vec<_>>>()?;
+    // No meets at all (every pair parallel) refuses too.
+    let Some(j) = meets_mean(&flat).filter(|&j| lines_pass_near(&flat, j, MEET_TOLERANCE)) else {
+        return Err(invalid(NO_MEETING));
+    };
+    Ok(JointFrame { frame: Frame { origin: plane_point(&plane, j, 0.0).to_array(), x_axis: face.x_axis, y_axis: face.y_axis } })
+}
+
+/// `line`'s axes at J: through when J lies within [`MEET_TOLERANCE`] of the line and inside it by
+/// more than that from both ends (`dir` from its first end to its second), a branch when one end
+/// is within [`MEET_TOLERANCE`] of J (`dir` away from J).
+///
+/// # Errors
+///
+/// `InvalidInput` for a joint frame whose axes are not orthonormal, a line not finite, past 1e6 mm
+/// or of no length, a line not parallel to the plate (not supported yet), and a line that neither
+/// passes through J nor ends at it.
+pub fn axes(joint: &JointFrame, line: (Point3, Point3)) -> Result<Axes> {
+    let frame = &joint.frame;
+    let plane = frame.to_plane();
+    if !plane_is_orthonormal(&plane) {
+        return Err(invalid("a joint frame that is not orthonormal"));
+    }
+    let (a, b, u) = in_plane(frame, line)?;
+    let (dir, through) = line_at_origin(a, b, u, MEET_TOLERANCE).ok_or_else(|| invalid(NO_REACH))?;
+    Ok(Axes { dir, through, to_local: member_frame(&plane, dir) })
+}
+
+/// How far (relative) a body's y and z spans may differ from its section's sides and still be
+/// square to the plate.
+const SQUARE: f64 = 1e-6;
+
+/// The layout member from its body's exact bounds `lo`, `hi` in its [`Axes::to_local`] frame:
+/// `side` the middle of y, `width` its span, `flat` the width less two `outer_radius`, `start`
+/// `lo.x` for a branch (0 for a through member), `ends` the span of x, and `top`, `bottom` the
+/// bounds' z. `section` is the tube's stored width and height: the y and z spans must be those sides, in either order,
+/// to within 1e-6 of their size, or the tube is turned about its axis and its bounds aren't it.
+///
+/// # Errors
+///
+/// `InvalidInput` for a number not finite or past 1e6 mm, a section side not positive, bounds
+/// with a low end past the high end or no width, spans other than the section's sides (a member
+/// turned off square to the plate, not supported yet), and an `outer_radius` negative or over
+/// half the width.
+pub fn laid(axes: &Axes, lo: Point3, hi: Point3, section: [f64; 2], outer_radius: f64, reach: f64) -> Result<Laid> {
+    let [w, h] = section;
+    let numbers = [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z, w, h, outer_radius, reach];
+    if !numbers.iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD) {
+        return Err(invalid("a body bound, section, radius or reach not finite or past 1e6 mm"));
+    }
+    if !(w > 0.0 && h > 0.0) {
+        return Err(invalid("a section side not positive"));
+    }
+    if !(lo.x <= hi.x && lo.y < hi.y && lo.z <= hi.z) {
+        return Err(invalid("body bounds with a low end past the high end"));
+    }
+    let bounds = Aabb3 { min: lo, max: hi };
+    let (size, middle) = (bounds.size(), bounds.center());
+    let (width, depth) = (size.y, size.z);
+    let same = |a: f64, b: f64| (a - b).abs() <= SQUARE * a.max(b);
+    if !(same(width, w) && same(depth, h) || same(width, h) && same(depth, w)) {
+        return Err(invalid(OFF_SQUARE));
+    }
+    let flat = width - 2.0 * outer_radius;
+    if outer_radius < 0.0 || flat < 0.0 {
+        return Err(invalid("an outer corner radius negative or over half the member width"));
+    }
+    Ok(Laid {
+        member: Member {
+            dir: axes.dir,
+            side: middle.y,
+            width,
+            flat,
+            through: axes.through,
+            start: if axes.through { 0.0 } else { lo.x },
+            ends: Some((lo.x, hi.x)),
+            reach,
+        },
+        along: (lo.x, hi.x),
+        top: hi.z,
+        bottom: lo.z,
+    })
+}
+
+/// `frame` moved `by` along its normal (`x × y`), its axes kept: the plane a plate or a packer
+/// sits on at that height.
+///
+/// # Errors
+///
+/// `InvalidInput` for a frame whose axes are not orthonormal and a `by` not finite or past 1e6 mm.
+pub fn lifted(frame: &Frame, by: f64) -> Result<Frame> {
+    let plane = frame.to_plane();
+    if !plane_is_orthonormal(&plane) {
+        return Err(invalid("a frame that is not orthonormal"));
+    }
+    if !(by.is_finite() && by.abs() <= MAX_COORD) {
+        return Err(invalid("a height not finite or past 1e6 mm"));
+    }
+    Ok(Frame::from_plane(&plate_layout::lifted(&plane, by)))
+}
+
+/// Where a joint's plates sit and how far each member's faces stop short of them, in the joint
+/// frame's z.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Levels {
+    /// The highest top: the near plate's plane and the near packers' end.
+    pub top: f64,
+    /// The lowest bottom: the far plate's plane and the far packers' start.
+    pub bottom: f64,
+    /// The near plate's extrusion range from its plane: 0 to the thickness.
+    pub near_plate: (f64, f64),
+    /// The far plate's extrusion range from its plane: minus the thickness to 0.
+    pub far_plate: (f64, f64),
+    /// Each member's gap under the near plate: `top` less its top.
+    pub near_gaps: Vec<f64>,
+    /// Each member's gap over the far plate: its bottom less `bottom`.
+    pub far_gaps: Vec<f64>,
+}
+
+/// The plates' levels over the members `laid` for a plate `thickness` thick.
+///
+/// # Errors
+///
+/// `InvalidInput` for fewer than 2 or more than [`MAX_MEMBERS`] members, a top or bottom not finite
+/// or past 1e6 mm, and a thickness not positive, finite and within 1e6 mm.
+pub fn levels(laid: &[Laid], thickness: f64) -> Result<Levels> {
+    if !(MIN_MEMBERS..=MAX_MEMBERS).contains(&laid.len()) {
+        return Err(invalid("a plate joins 2 to 6 members"));
+    }
+    if !laid.iter().all(|l| [l.top, l.bottom].iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD)) {
+        return Err(invalid("a member top or bottom not finite or past 1e6 mm"));
+    }
+    if !(thickness.is_finite() && thickness > 0.0 && thickness <= MAX_COORD) {
+        return Err(invalid("a plate thickness not positive, finite and within 1e6 mm"));
+    }
+    let top = laid.iter().map(|l| l.top).fold(f64::NEG_INFINITY, f64::max);
+    let bottom = laid.iter().map(|l| l.bottom).fold(f64::INFINITY, f64::min);
+    Ok(Levels {
+        top,
+        bottom,
+        near_plate: (0.0, thickness),
+        far_plate: (-thickness, 0.0),
+        near_gaps: laid.iter().map(|l| top - l.top).collect(),
+        far_gaps: laid.iter().map(|l| l.bottom - bottom).collect(),
+    })
+}
+
+/// Gaps (mm) this small are none: the faces are flush.
+const FLUSH: f64 = 1e-6;
+
+/// The gaps too thin for a packer, as (member index, gap): over 1e-6 mm (flush) and under
+/// [`MIN_PACKER`], in member order. For [`Levels::near_gaps`] or [`Levels::far_gaps`].
+pub fn thin_gaps(gaps: &[f64]) -> Vec<(usize, f64)> {
+    gaps.iter().copied().enumerate().filter(|&(_, g)| FLUSH < g && g < MIN_PACKER).collect()
 }
 
 #[cfg(test)]

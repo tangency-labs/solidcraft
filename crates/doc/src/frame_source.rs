@@ -20,9 +20,27 @@ pub fn frame_source(doc: &Document, st: &ModelState, component: u64, kind: &Feat
     if let Some(sketch) = kind.constructor_profile_sketch() {
         return doc.feature(sketch).map(|f| FrameSource { feature: Some(sketch), component: f.component });
     }
-    let FeatureKind::BoundaryFill { tools, planes, .. } = kind else { return None };
-    let bodies = tools.iter().filter_map(|t| st.body(t)).map(|b| FrameSource { feature: Some(b.feature), component: doc.model_body_component(b) });
+    let FeatureKind::BoundaryFill { planes, .. } = kind else { return None };
+    let bodies = fill_tools(st, kind)
+        .into_iter()
+        .filter_map(|t| st.body(&t))
+        .map(|b| FrameSource { feature: Some(b.feature), component: doc.model_body_component(b) });
     bodies.chain(planes.iter().filter_map(|p| plane_source(doc, p))).find(|source| source.component != component)
+}
+
+/// The tool bodies a Boundary Fill of `st` reads, in its order: those it names, then those of the
+/// features it names, as it is built.
+pub fn fill_tools(st: &ModelState, kind: &FeatureKind) -> Vec<String> {
+    let FeatureKind::BoundaryFill { tools, tool_features, .. } = kind else { return Vec::new() };
+    let mut out: Vec<String> = tools.iter().filter(|t| st.body(t).is_some()).map(|t| t.0.clone()).collect();
+    for id in tool_features {
+        for name in st.feature_body_names(id.0) {
+            if !out.iter().any(|o| o == name) {
+                out.push(name.to_string());
+            }
+        }
+    }
+    out
 }
 
 /// The component a plane is kept in, for a plane found again in its owner's frame. `None` for one
@@ -42,8 +60,8 @@ fn plane_source(doc: &Document, plane: &PlaneRef) -> Option<FrameSource> {
 
 /// Whether each tool, then each plane, of a Boundary Fill of `component` is another component's.
 fn foreign_inputs(doc: &Document, st: &ModelState, component: u64, kind: &FeatureKind) -> Vec<bool> {
-    let FeatureKind::BoundaryFill { tools, planes, .. } = kind else { return Vec::new() };
-    let tools = tools.iter().map(|t| st.body(t).is_some_and(|b| doc.model_body_component(b) != component));
+    let FeatureKind::BoundaryFill { planes, .. } = kind else { return Vec::new() };
+    let tools = fill_tools(st, kind).into_iter().map(|t| st.body(&t).is_some_and(|b| doc.model_body_component(b) != component));
     tools.chain(planes.iter().map(|p| plane_source(doc, p).is_some_and(|s| s.component != component))).collect()
 }
 
