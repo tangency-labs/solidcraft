@@ -2770,6 +2770,23 @@ fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
 }
 
 #[test]
+fn panel_toolbar_enabled_flags_validate_and_round_trip() {
+    for enabled in [json!(true), json!(false), json!({"bind": "/picked"}), json!({"bind": "bad"})] {
+        let mut value = panel_manifest();
+        value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] =
+            json!({"toolbar": [{"label": "Make", "entry": "make", "enabled": enabled}]});
+        let parsed = parse(&value).unwrap();
+        let ui = parsed.runtime.unwrap().ui.unwrap();
+        let encoded = serde_json::to_value(&ui).unwrap();
+        assert_eq!(encoded["panels"][0]["layout"]["nodes"][0]["widget"]["toolbar"][0]["enabled"], enabled);
+        assert_eq!(serde_json::from_value::<ui::Declarations>(encoded).unwrap(), ui);
+    }
+    let old = parse(&panel_manifest()).unwrap().runtime.unwrap().ui.unwrap();
+    let encoded = serde_json::to_value(old).unwrap();
+    assert!(encoded["panels"][0]["layout"]["nodes"][0]["widget"]["button"].get("enabled").is_none());
+}
+
+#[test]
 fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
     let long_svg = format!("icons/{}.svg", "a".repeat(118));
     assert_eq!(long_svg.len(), 128);

@@ -20,7 +20,8 @@ use super::CommandSpec;
 use super::interference::{BothOrders, CheckedOrder};
 use crate::params::{bad, num, str_, string_list};
 use crate::schema::clearance::{
-    Clearance as ClearanceReply, ClearanceParams, MAX_CLEARANCE, MAX_NEAREST, NearPair, Neighbour, Overlap, OverlapBounds, Unchecked,
+    Clearance as ClearanceReply, ClearanceParams, IntendedPair, MAX_CLEARANCE, MAX_NEAREST, NearPair, Neighbour, Overlap, OverlapBounds,
+    SavedContactSides, Unchecked,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -38,7 +39,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.clearance", "C
      min_volume?: mm³ (default 0.01: smaller overlaps count as contact); clearance?: mm (default 0: report pairs closer than this); \
      nearest?: n (each body of `bodies` gets its n nearest others); pairs?: [[body_a, body_b], …] (exactly these pairs, no `bodies` × `against` product: not with `bodies` or `against`; a body paired with itself is refused, a pair listed twice or in both orders is checked once); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \
      \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null; envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope is never paired with a body inside it); tolerance?: mm (default 1e-6: a gap \
-     below it is contact, 0) → overlaps: [{a, b, volume_mm3, area_mm2, bbox, center}]; near: [{a, b, distance_mm, from, to, overlap_mm3?: \
+     below it is contact, 0) → overlaps: [{a, b, volume_mm3, area_mm2, bbox, center}] and near (below) leave out the pairs declared intended, for the session (inspect.interference exclude_pairs with a reason) or saved in the design (assembly.intended_contact.add): those are intended?: [{a, b, reason, volume_mm3? | distance_mm?, saved?: {a, b: {body? | occurrence? | gone_body?}} (the saved contact's sides: pass each one's value, a body's name or an occurrence's id, to assembly.intended_contact.remove; absent for a pair declared for this session only), session?: true (declared for this session, whose reason is shown; removing the saved contact leaves it intended until the session ends)}]; near: [{a, b, distance_mm, from, to, overlap_mm3?: \
      a contact's shared volume below min_volume, exact?: false when measured on the meshes}], nearest by body (the same for pairs that overlap: 0); \
      nearest: {body: [{body, distance_mm}]} (omits pairs in unchecked); unchecked: [{a, b, reason, distance_mm?, exact?}] (pairs whose overlap could not be worked out, with non-boolean minimum distance when computable and exact: false when measured on the meshes; each mesh body, STL/3MF/OBJ import, is not measured and is listed as {a: name, b: null, reason: \"mesh body: not checked\"}, also when named in `bodies` or `against`; each pair with an open body (surface body or open shell) that touches or lies inside the other is listed with reason \"open body: not checked ...\" (and distance_mm when computable); the result's `bodies` counts the solid bodies only); unchecked_count (length of `unchecked`; non-zero means the check is incomplete); pairs_checked; \
      pairs_reused (of those, measured by an earlier call: neither body changed or moved since); pairs_pruned (ruled out by their boxes); pairs_tested (the pairs measured or taken from an earlier call, as pairs_checked); ms and elapsed_ms (how long it took); note?: string (when `bodies` names one body and there is no `against`: no pair, nothing checked). Distances are measured on the exact faces and edges, the meshes only rule pairs out",
@@ -918,6 +919,47 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let near = engaged.sift(summary.near, |n| (n.a.as_str(), n.b.as_str()), ignore_engaged, &mut thread_engagements);
     let thread_hand_mismatches =
         engaged.hand_mismatches(overlaps.iter().map(|o| (o.a.as_str(), o.b.as_str())).chain(near.iter().map(|n| (n.a.as_str(), n.b.as_str()))));
+    // Pairs declared intended, for the session or saved in the design (#32248), are listed apart.
+    let declared = super::interference::Declared::new(s);
+    let mut intended = Vec::new();
+    let overlaps: Vec<_> = overlaps
+        .into_iter()
+        .filter(|o| match declared.declaration(&o.a, &o.b) {
+            Some(d) => {
+                let (reason, saved, session) = (d.reason.to_string(), d.saved.map(SavedContactSides::of), d.session);
+                intended.push(IntendedPair {
+                    a: o.a.clone(),
+                    b: o.b.clone(),
+                    reason,
+                    volume_mm3: Some(o.volume_mm3),
+                    distance_mm: None,
+                    saved,
+                    session,
+                });
+                false
+            }
+            None => true,
+        })
+        .collect();
+    let near: Vec<_> = near
+        .into_iter()
+        .filter(|n| match declared.declaration(&n.a, &n.b) {
+            Some(d) => {
+                let (reason, saved, session) = (d.reason.to_string(), d.saved.map(SavedContactSides::of), d.session);
+                intended.push(IntendedPair {
+                    a: n.a.clone(),
+                    b: n.b.clone(),
+                    reason,
+                    volume_mm3: None,
+                    distance_mm: Some(n.distance_mm),
+                    saved,
+                    session,
+                });
+                false
+            }
+            None => true,
+        })
+        .collect();
     let unchecked_count = unchecked.len();
     let ms = started.elapsed().as_secs_f64() * 1000.0;
     // One body and nothing to check it against: empty lists must not read as "clear" (#26389).
@@ -928,6 +970,7 @@ pub(super) fn clearance(s: &mut Session, p: &Value) -> Result<Value> {
     let reply = ClearanceReply {
         overlaps,
         near,
+        intended,
         thread_engagements,
         thread_hand_mismatches,
         nearest: summary.nearest,
