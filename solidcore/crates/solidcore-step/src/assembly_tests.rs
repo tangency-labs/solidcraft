@@ -2559,3 +2559,52 @@ fn parallel_face_pcurves_plane_pctol_only_and_multiwave_match_serial() {
         assert_eq!(a.tolerance.to_bits(), b.tolerance.to_bits());
     }
 }
+
+/// A face's loops that touch at two vertices are left as written and the note names the
+/// touching point of the lower vertex: worked out on its own (beside the other faces, on a copy
+/// of its edges and vertices), the face names the same point as worked out in turn, whichever
+/// contact its loops reach first.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_face_worked_out_on_its_own_names_the_touch_its_loops_are_left_at() {
+    let sheet = |right_first: bool| -> R<Assembly<'static>> {
+        let mut asm = Assembly::new(1e-6, None);
+        let (right, left) = if right_first {
+            let r = asm.add_vertex([10.0, 5.0, 0.0])?;
+            (r, asm.add_vertex([0.0, 5.0, 0.0])?)
+        } else {
+            let l = asm.add_vertex([0.0, 5.0, 0.0])?;
+            (asm.add_vertex([10.0, 5.0, 0.0])?, l)
+        };
+        let mut at = |p: [f64; 3]| asm.add_vertex(p);
+        let (c0, c1, c2, c3) = (at([0.0, 0.0, 0.0])?, at([10.0, 0.0, 0.0])?, at([10.0, 10.0, 0.0])?, at([0.0, 10.0, 0.0])?);
+        let (low, high) = (at([5.0, 3.0, 0.0])?, at([5.0, 7.0, 0.0])?);
+        let mut origin = 100;
+        let mut ring = |asm: &mut Assembly<'static>, vs: &[u32]| -> R<Vec<(u32, bool)>> {
+            let mut uses = Vec::new();
+            for k in 0..vs.len() {
+                let (a, z) = (vs[k], vs[(k + 1) % vs.len()]);
+                let (pa, pz) = (asm.vertex_point(a).ok_or("vertex")?, asm.vertex_point(z).ok_or("vertex")?);
+                origin += 1;
+                uses.push(asm.add_edge(origin, BCurve::Line { start: pa, end: pz }, [0.0, 1.0], [a, z])?);
+            }
+            Ok(uses)
+        };
+        // The outer loop counter-clockwise from the left contact, the hole clockwise from the
+        // right one: they touch at both.
+        let outer = ring(&mut asm, &[left, c0, c1, right, c2, c3])?;
+        let hole = ring(&mut asm, &[right, low, left, high])?;
+        let plane = BSurface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+        asm.add_face(7, plane, vec![Bound::Edges(outer), Bound::Edges(hole)], Some(0), true)?;
+        Ok(asm)
+    };
+    for (right_first, named) in [(true, [10.0, 5.0, 0.0]), (false, [0.0, 5.0, 0.0])] {
+        let asm = sheet(right_first).unwrap();
+        let mut serial = asm.clone();
+        let made = serial.face_pcurves_with_patch_retry(0);
+        assert!(made.is_ok(), "{:?}", made.err());
+        assert_eq!(serial.loops_left_touching, [(7, named)], "right first: {right_first}");
+        let spec = asm.speculate_one_face_pcurves(0).expect("worked out on its own");
+        assert_eq!(spec.loops_left_touching, serial.loops_left_touching, "right first: {right_first}");
+    }
+}
