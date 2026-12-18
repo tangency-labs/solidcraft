@@ -75,7 +75,6 @@ pub(super) fn blend_consuming_faces(
         }
         Ok(Ok::<_, Error>(plan(k, b, &picked, size)?))
     })??;
-    eprintln!("CONSUME planned {planned:?}");
     let Some(Consume {
         swallowed,
         beyond,
@@ -96,14 +95,7 @@ pub(super) fn blend_consuming_faces(
         match crate::trim::remove_extending_neighbours(&snapshot, &record_order, &swallowed) {
             Ok(Some(healed)) => healed,
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-            Ok(None) => {
-                eprintln!("CONSUME heal none");
-                return Ok(None);
-            }
-            Err(e) => {
-                eprintln!("CONSUME heal err {e:?}");
-                return Ok(None);
-            }
+            Ok(None) | Err(_) => return Ok(None),
         };
     let (_, healed_order) = healed.to_record()?;
     // the edges to blend on the healed part: the picked edges kept, through their middles, and
@@ -152,7 +144,6 @@ pub(super) fn blend_consuming_faces(
         }
         Ok(Ok(Some(at.into_iter().collect::<Vec<usize>>())))
     })??;
-    eprintln!("CONSUME at {at:?} history edges {:?}", history.edges);
     let Some(at) = at else {
         return Ok(None);
     };
@@ -174,10 +165,7 @@ pub(super) fn blend_consuming_faces(
     ) {
         Ok(Blended { made, .. }) => made,
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-        Err(e) => {
-            eprintln!("CONSUME blend err {e:?}");
-            return Ok(None);
-        }
+        Err(_) => return Ok(None),
     };
     // the blend within the part as it was: what the heal added all taken off again
     let outside =
@@ -187,7 +175,6 @@ pub(super) fn blend_consuming_faces(
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Err(_) => return Ok(None),
         };
-    eprintln!("CONSUME outside {outside}");
     if outside.abs() > within || outside.is_nan() {
         return Ok(None);
     }
