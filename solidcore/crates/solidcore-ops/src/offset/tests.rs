@@ -4321,6 +4321,17 @@ fn two_holes_grown_until_they_merge_are_cut_by_their_rings_together() {
         ]
     };
 
+    // the general move alone is refused here (its walls cross uncut), so what follows is the
+    // rings' retry, made from the body as it was before that move
+    let b = plate();
+    let o = order(&b);
+    let picked: Vec<_> = walls(&b, &o).iter().map(|&i| o.faces[i]).collect();
+    let general = session::with_body("probe", &b, |k, kb| {
+        let mut exec = solidcore::offset::offset_faces::OffsetFacesExecutive::new();
+        Ok(exec.offset_faces(k, kb, &picked, -3.0).is_err())
+    })
+    .unwrap();
+    assert!(general, "the general move of the two walls is refused");
     let b = plate();
     let o = order(&b);
     let (moved, rings) = session::counted(WorkCounters::cylinder_rings, || {

@@ -302,7 +302,7 @@ pub fn offset_complete_cylinders(
     faces: &[FaceId],
     distance: f64,
 ) -> Result<Option<()>> {
-    let mut rings = Vec::with_capacity(faces.len());
+    let mut rings = Vec::new();
     for &f in faces {
         let Some(ring) = complete_cylinder_ring(k, b, f, distance)? else {
             return Ok(None);
@@ -318,7 +318,7 @@ pub fn offset_complete_cylinders(
     }
     // Only where two rings reach each other: walls whose rings stay apart are moved the
     // general way, as before, which crosses nothing it has to merge.
-    let mut boxes = Vec::with_capacity(rings.len());
+    let mut boxes = Vec::new();
     for ring in &mut rings {
         boxes.push(calculate_bounding_box(
             k,
