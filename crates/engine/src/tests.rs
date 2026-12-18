@@ -12650,6 +12650,36 @@ fn a_round_whose_contact_line_misses_the_seam_it_joins_across_names_the_radius_t
     }
 }
 
+/// #26811 / #34107: the slanted flat (cylinder r 100, h 100, seam at 35.128°, cut by y + 0.4 z = 60)
+/// with its +X edge rounded at 3.5, 4.91 and 10, saved with the 0.67.1 release CLI alongside its
+/// seam-free (180°) twins: reopens cleanly at this head, each round's volume matches its twin to
+/// 1e-9, and settling the background recheck emits no "came out differently" note.
+#[test]
+fn a_slanted_flat_round_saved_by_0_67_1_reopens_matching_its_twin() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-slanted-flat-seam-0.67.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "unexpected recheck note: {said}");
+    let measure = run(&mut opened, "inspect.measure", json!({}));
+    let vol_of = |name: &str| {
+        measure["bodies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|b| b["name"].as_str() == Some(name))
+            .and_then(|b| b["volume_mm3"].as_f64())
+            .unwrap_or_else(|| panic!("missing body {name} in {measure}"))
+    };
+    for (seam, twin) in [("Seam3_5", "Twin3_5"), ("Seam4_91", "Twin4_91"), ("Seam10", "Twin10")] {
+        let (v_seam, v_twin) = (vol_of(seam), vol_of(twin));
+        assert!(rel(v_seam, v_twin) < 1e-9, "{seam} ({v_seam}) vs {twin} ({v_twin})");
+    }
+    for b in &opened.model.state().bodies {
+        assert!(b.body.validity().is_empty(), "{}: {:?}", b.name, b.body.validity());
+    }
+}
+
 fn block_with_a_square_notch() -> Session {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 25, "center": [0, 0, 12.5], "operation": "new", "body_name": "Base"}));
