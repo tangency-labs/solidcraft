@@ -45,7 +45,7 @@ fn click(h: &mut Harness, handles: &[&str]) {
     h.frames(2);
 }
 
-fn choose(h: &mut Harness, row: &str, choice: &str) {
+pub(crate) fn choose(h: &mut Harness, row: &str, choice: &str) {
     click(h, &[&format!("dialog:{row}"), &format!("dialog:{row}:{choice}")]);
 }
 
@@ -222,6 +222,53 @@ fn cosmetic_thread_clears_fade_even_when_ends_are_collapsed() {
     assert!(params(&h).get("ease_out").is_none());
     choose(&mut h, "End", "ui.fade");
     assert_eq!(params(&h)["ease_out"], "standard", "the previous explicit fade length must not return");
+}
+
+/// A full taper still has a direction. The selected rim is optional, reaches the modelled
+/// preview and the command, and can be changed when the thread is edited (#33154).
+#[test]
+fn a_full_taper_thread_keeps_its_start_side_through_preview_and_edit() {
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width":1600,"height":1400}));
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"corner":[-30,-30,0],"length":60,"width":60,"height":20,"body_name":"Plate"})).unwrap();
+    h.app.run("solid.cylinder", json!({"base":[0,0,-1],"radius":10,"height":22,"operation":"cut","targets":["Plate"]})).unwrap();
+    h.app.session.selection = vec![thread_face(&h.app, "Plate")];
+    h.step(&json!({"start":"solid.thread"})).unwrap();
+    h.frames(2);
+    type_in(&mut h, "Designation", "1/2-14 NPT");
+    let d = h.app.dialog.as_ref().unwrap();
+    assert_eq!(d.inputs.iter().map(|i| i.label).collect::<Vec<_>>(), ["Cylindrical face", START_END]);
+    assert_eq!(d.active, 0, "the optional pick does not take the next click");
+    assert!(params(&h).get("from").is_none(), "without a rim the face pick still decides");
+
+    let pick_rim = |h: &mut Harness, z: f64| {
+        let at = scenario::rect_of(&format!("dialog:field:{START_END}")).expect("Start side picker").center();
+        h.step(&json!({"click":[at.x,at.y]})).unwrap();
+        let rim = edge_sel(&h.app.session, Vec3::new(10.0, 0.0, z)).unwrap();
+        let d = h.app.dialog.as_mut().unwrap();
+        assert_eq!(d.active, 1);
+        d.pick(&h.app.session, rim);
+        h.frames(2);
+    };
+    pick_rim(&mut h, 20.0);
+    let p = params(&h);
+    assert_eq!(p["from"], json!([10.0, 0.0, 20.0]));
+    assert!(p.get("extent").is_none() && p.get("length").is_none());
+    let mut preview = h.app.dialog.take().unwrap();
+    preview.extra.insert("modeled".into(), json!(true));
+    let commands = crate::dialogs::preview_commands(&h.app, &preview).unwrap();
+    let [(command, args)] = commands.as_slice() else { panic!("expected one thread preview: {commands:?}") };
+    assert_eq!(command, "solid.thread");
+    assert_eq!(args["modeled"], true);
+    assert_eq!(args["from"], p["from"]);
+
+    let id = h.app.run("solid.thread", p).unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(id);
+    h.frames(2);
+    assert_eq!(params(&h)["params"]["from"], json!([10.0, 0.0, 20.0]));
+    pick_rim(&mut h, 0.0);
+    assert_eq!(params(&h)["params"]["from"], json!([10.0, 0.0, 0.0]));
 }
 
 /// The picks: the end the thread starts from, and a plane or a face to run up to.
@@ -434,10 +481,23 @@ fn pipe_forms_size_the_face_with_one_start_turning_one_way() {
     let mut h = open(true);
     choose_listed(&mut h, "thread.series", "thread.series.bspt_r");
     assert_eq!(size(&h), "Rc 1/2", "ISO 7-1 writes the internal taper thread Rc");
+    let has_side = |h: &Harness| h.app.dialog.as_ref().unwrap().inputs.iter().any(|i| i.label == START_END);
+    assert!(has_side(&h), "the automatic Rc size is tapered");
+    let mut automatic = params(&h);
+    assert!(automatic.get("designation").is_none());
     choose_listed(&mut h, "Size", "Rp 1/2");
     assert_eq!(size(&h), "Rp 1/2");
+    assert!(!has_side(&h), "Rp in the same series is parallel");
     let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
     h.app.session.execute(&cmd, &p).unwrap_or_else(|e| panic!("Rp 1/2 in its hole: {e}"));
+
+    // An automatic thread must recover its start before the dialog refills the picks.
+    let mut h = open(true);
+    automatic["from"] = json!([9.2, 0.0, 12.0]);
+    let id = h.app.run("solid.thread", automatic).unwrap()["feature"].as_u64().unwrap();
+    h.app.edit_feature(id);
+    h.frames(2);
+    assert_eq!(params(&h)["params"]["from"], json!([9.2, 0.0, 12.0]));
 }
 
 /// The face's size follows the form.
@@ -795,9 +855,9 @@ fn thread_box_selection_keeps_one_face_until_explicit_add() {
         d.take_box(&h.app.session, picks[2..].to_vec(), false);
         assert_eq!(d.inputs[0].items, picks[2..]);
         // Start/Up To inputs keep their existing single-selection contract.
-        let Kind::Thread { options, .. } = &mut d.kind else { panic!("Thread") };
+        let Kind::Thread { options, designation, .. } = &mut d.kind else { panic!("Thread") };
         options.extent = UP_TO_EXTENT;
-        sync_inputs(&mut d.inputs, &mut d.active, options, &h.app.session.doc, &mut Default::default());
+        sync_inputs(&mut d.inputs, &mut d.active, options, designation, &h.app.session.doc, &mut Default::default());
         let up_to = d.inputs.iter().position(|i| i.label == UP_TO).unwrap();
         d.active = up_to;
         d.take_box(&h.app.session, picks[..2].to_vec(), false);
@@ -1231,14 +1291,14 @@ fn an_offset_is_sent_only_when_typed_and_asks_for_the_start_end() {
     let mut p = json!({});
     put_params(&mut p, "", &o, &[]);
     assert_eq!(p.get("offset"), None, "{p}");
-    assert!(!o.starts_at_an_end(&doc));
+    assert!(!o.starts_at_an_end(&doc, "M8"));
     for none in ["  ", "0", "0 mm", "0 in", "lead_in"] {
         o.offset = none.into();
-        assert!(!o.has_offset(&doc) && !o.starts_at_an_end(&doc), "`{none}` is no offset");
+        assert!(!o.has_offset(&doc) && !o.starts_at_an_end(&doc, "M8"), "`{none}` is no offset");
     }
     for given in ["4 mm", "-1 mm", "no_such_param"] {
         o.offset = given.into();
-        assert!(o.has_offset(&doc) && o.starts_at_an_end(&doc), "`{given}` is an offset");
+        assert!(o.has_offset(&doc) && o.starts_at_an_end(&doc, "M8"), "`{given}` is an offset");
     }
     o.offset = "4 mm".into();
     let mut p = json!({});

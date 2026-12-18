@@ -630,6 +630,91 @@ fn design_host(session: Session) -> SolidCraftHost {
     }
 }
 
+/// Host calls carry the same world picks as scripts, even while plugin.run is on the stack.
+#[test]
+fn host_world_picks_on_linked_and_unlinked_bodies() {
+    fn guest_call(host: &mut SolidCraftHost, command: &str, params: &Value) -> Value {
+        // Reproduce the ambient stack of plugin.run without needing a compiled guest.
+        let (_guest, outer) = crate::frames::Nested::enter("plugin.run");
+        assert!(outer);
+        let reply = host.run_command(command, params).unwrap();
+        assert_eq!(crate::frames::depth(), 1);
+        reply
+    }
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-world-picks-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("part.sc");
+    let mut part = Session::default();
+    part.execute("solid.box", &json!({"length":10,"width":10,"height":4,"body_name":"Block"})).unwrap();
+    part.execute("file.save", &json!({"path":path})).unwrap();
+    for linked in [false, true] {
+        let mut session = if linked { Session::default() } else { part.scratch() };
+        if linked {
+            let inserted = session.execute("component.insert_design", &json!({"path":path,"name":"P"})).unwrap();
+            let occurrence = inserted["occurrence"].clone();
+            session.execute("occurrence.ground", &json!({"occurrence":occurrence,"grounded":false})).unwrap();
+            session.execute("occurrence.move", &json!({"occurrence":occurrence,"matrix":[[1,0,0,100],[0,1,0,50],[0,0,1,5]]})).unwrap();
+        }
+        let mut script = session.scratch();
+        let mut host = design_host(session);
+        host.begin_transaction().unwrap();
+        let faces = guest_call(&mut host, "model.faces", &json!({"body":"Block"}));
+        let top = faces["faces"].as_array().unwrap().iter().find(|f| f["plane_normal"] == json!([0., 0., 1.])).unwrap();
+        let point = top["point"].clone();
+        assert_eq!(point[2], if linked { json!(9.) } else { json!(4.) });
+        let params = json!({"body":"Block","faces":[point],"color":"#ff0000"});
+        guest_call(&mut host, "appearance.assign", &params);
+        script.execute("appearance.assign", &params).unwrap();
+        let painted = guest_call(&mut host, "appearance.list", &json!({"body":"Block"}));
+        assert_eq!(painted["body"]["faces"].as_array().unwrap().len(), 1);
+        assert_eq!(painted["body"]["faces"][0]["face"], top["index"]);
+        assert_eq!(host.transaction.as_ref().unwrap().doc.appearances, script.doc.appearances);
+        // Other commands use the same face/edge mapping table. Exercise both kinds with
+        // fresh sessions so neither operation changes the other's picked topology.
+        let edges = guest_call(&mut host, "model.edges", &json!({"body":"Block"}));
+        for (command, params) in [
+            ("solid.shell", json!({"body":"Block","faces":[point],"thickness":"1 mm"})),
+            ("solid.chamfer", json!({"body":"Block","edges":[edges["edges"][0]["mid"]],"distance":"0.5 mm"})),
+        ] {
+            let mut expected = script.scratch();
+            let expected_reply = expected.execute(command, &params).unwrap();
+            let mut other = design_host(script.scratch());
+            other.begin_transaction().unwrap();
+            let reply = guest_call(&mut other, command, &params);
+            assert_eq!(reply, expected_reply, "{command}, linked={linked}");
+            assert!(other.transaction.as_ref().unwrap().model.results.iter().all(|r| r.error.is_none()), "{command}");
+        }
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Assemble permits geometry made by a running plug-in, just as on the nested host path.
+#[test]
+fn host_geometry_stays_nested_in_assemble_mode() {
+    let mut session = Session::default();
+    session.execute("assemble.begin", &json!({})).unwrap();
+    let params = json!({"length":10,"width":6,"height":4});
+    // A direct geometry command is blocked, so success below exercises the nested gate.
+    assert!(session.execute("solid.box", &params).is_err());
+    let mut host = design_host(session);
+    let (_guest, outer) = crate::frames::Nested::enter("plugin.run");
+    assert!(outer);
+    host.begin_transaction().unwrap();
+    let history = host.transaction.as_ref().unwrap().undo.len();
+    host.run_command("solid.box", &params).unwrap();
+    let scratch = host.transaction.as_ref().unwrap();
+    assert!(scratch.assembling());
+    assert_eq!(scratch.undo.len(), history, "a host call must not save its own outermost undo step");
+    assert!(crate::frames::inner_undoable(), "the enclosing command must see the geometry edit");
+    assert_eq!(crate::frames::depth(), 1);
+    host.commit_transaction().unwrap();
+    assert!(host.session.assembling());
+    let measured = host.session.execute("inspect.measure", &json!({})).unwrap();
+    // Rectangular prism: 10 * 6 * 4 = 240 cubic millimetres.
+    assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - 240.0).abs() < 1e-6);
+    assert_eq!(host.session.model.state().bodies.len(), 1);
+}
+
 /// A 6 mm wall does not fit in a 10 mm cube, so this shell fails to compute.
 fn failing_shell(suppressed: bool) -> Value {
     json!({"feature": {"type": "shell", "name": "Thin", "faces": [[5, 5, 10]], "thickness": "6 mm", "suppressed": suppressed}})
@@ -720,6 +805,92 @@ fn a_feature_that_failed_before_the_run_refuses_it_only_when_the_run_changes_it(
     host.run_command("timeline.edit", &json!({"feature": "Block", "set": {"height": "1.5"}})).unwrap();
     let refused = host.commit_transaction();
     assert!(matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains("`Walls`")), "{refused:?}");
+}
+
+/// Sketches, origin items, Isolate and locks changed inside a transaction land as they do from a
+/// script, on top of what the live session hid or showed meanwhile.
+#[test]
+fn a_transaction_keeps_the_sketches_origin_items_isolate_and_locks_it_changed() {
+    let design = || {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+        let sketch = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("component.create", &json!({"name": "Part"})).unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        (s, sketch)
+    };
+    let sketch = design().1;
+    let show = |visible: bool, items: Value| json!({"items": items, "visible": visible});
+    let isolate = json!({"items": ["Body1"], "visible": true, "isolate": true});
+    let cases = [
+        (vec![], show(false, json!([sketch]))),
+        (vec![show(false, json!([sketch]))], show(true, json!([sketch]))),
+        (vec![], show(false, json!(["XY"]))),
+        (vec![show(false, json!(["XY"]))], show(true, json!(["XY"]))),
+        (vec![], json!({"folder": "all", "visible": false})),
+        (vec![], isolate.clone()),
+        (vec![isolate], json!({"visible": true, "unisolate": true})),
+    ];
+    for (setup, params) in cases {
+        let mut direct = design().0;
+        let mut host = design_host(design().0);
+        for earlier in &setup {
+            direct.execute("browser.visibility", earlier).unwrap();
+            host.session.execute("browser.visibility", earlier).unwrap();
+        }
+        direct.execute("browser.visibility", &params).unwrap();
+        host.begin_transaction().unwrap();
+        host.run_command("browser.visibility", &params).unwrap();
+        host.commit_transaction().unwrap();
+        assert_eq!(host.session.visibility, direct.visibility, "{params}");
+    }
+
+    let mut host = design_host(design().0);
+    host.begin_transaction().unwrap();
+    host.run_command("browser.visibility", &show(false, json!([sketch]))).unwrap();
+    host.session.execute("browser.visibility", &show(false, json!(["XZ"]))).unwrap();
+    host.commit_transaction().unwrap();
+    assert_eq!(host.session.visibility.hidden_sketches, [sketch]);
+    assert_eq!(host.session.visibility.hidden_origin, ["XZ"]);
+
+    let mut host = design_host(design().0);
+    host.session.visibility.locked_bodies = vec!["Body1".into()];
+    host.begin_transaction().unwrap();
+    host.run_command("body.rename", &json!({"body": "Body1", "name": "Base"})).unwrap();
+    host.commit_transaction().unwrap();
+    assert_eq!(host.session.visibility.locked_bodies, ["Base"]);
+}
+
+/// What a computation hid or showed beside this session's own changes: a sketch the computation
+/// showed is not also hidden, and Isolate that this session ended stays ended after a rename.
+#[test]
+fn accepting_a_computation_keeps_sketch_flags_apart_and_a_live_unisolate() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+    let mut computed = s.scratch();
+    computed.visibility.shown_sketches.push(7);
+    s.visibility.hidden_sketches.push(7);
+    s.accept_computed(computed).unwrap();
+    assert!(s.visibility.hidden_sketches.is_empty(), "{:?}", s.visibility);
+    assert_eq!(s.visibility.shown_sketches, [7]);
+
+    let isolate = json!({"items": ["Body1"], "visible": true, "isolate": true});
+    for unisolated in [false, true] {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "name": "Block"})).unwrap();
+        s.execute("browser.visibility", &isolate).unwrap();
+        let mut computed = s.scratch();
+        computed.execute("body.rename", &json!({"body": "Body1", "name": "Base"})).unwrap();
+        if unisolated {
+            s.execute("browser.visibility", &json!({"visible": true, "unisolate": true})).unwrap();
+        }
+        s.accept_computed(computed).unwrap();
+        match &s.visibility.before_isolate {
+            None => assert!(unisolated),
+            Some(before) => assert!(before.shown_bodies.contains("Base"), "{before:?}"),
+        }
+    }
 }
 
 fn panel_host() -> SolidCraftHost {

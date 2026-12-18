@@ -916,7 +916,7 @@ fn canonical(s: &Surface, reversed: &mut bool) -> Option<BSurface> {
             }
             // STEP's normal is the profile's tangent × the vector: out of the axis when the
             // vector runs along the circle's axis.
-            *reversed = d.dot(n) < 0.0;
+            *reversed ^= d.dot(n) < 0.0;
             Some(BSurface::Cylinder { frame: frame(position), radius: *radius })
         }
         Surface::Revolution { axis, .. } => {
@@ -937,7 +937,7 @@ fn canonical(s: &Surface, reversed: &mut bool) -> Option<BSurface> {
             let (cx, cy) = (v3(position.ref_direction), v3(position.y()));
             let at = centre + cx * *radius;
             let step_normal = k.cross(at - o).cross(cy * *radius);
-            *reversed = step_normal.dot(cx) < 0.0;
+            *reversed ^= step_normal.dot(cx) < 0.0;
             Some(BSurface::Torus {
                 frame: solidcore_record::brep::Frame { origin: p3(foot), x_axis: p3(x), y_axis: p3(k.cross(x)) },
                 major_radius: big,
@@ -987,7 +987,11 @@ fn map_surface_in(s: &Surface, ext: &Extent, tol: f64, depth: usize, reversed: &
                 mapped
             }
         }
-        Surface::RectangularTrimmed { basis, .. } => map_surface_in(basis, ext, tol, depth + 1, reversed, recognise_bspline)?,
+        Surface::RectangularTrimmed { basis, u_sense, v_sense, .. } => {
+            let b = map_surface_in(basis, ext, tol, depth + 1, reversed, recognise_bspline)?;
+            *reversed ^= *u_sense != *v_sense;
+            b
+        }
         Surface::Revolution { profile, axis } => revolution(profile, axis, ext)?,
         Surface::Extrusion { profile, direction, magnitude } => extrusion(profile, *direction, *magnitude, ext)?,
         Surface::Offset { basis, distance, .. } => {
