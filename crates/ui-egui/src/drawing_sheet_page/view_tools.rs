@@ -682,7 +682,7 @@ impl Canvas<'_> {
         for one in live {
             if std::mem::take(&mut one.picked_up) {
                 one.shown = Some(Shown { way: Vec2::ZERO, tolerance: sheet.tolerance, marks: None });
-            } else if one.shown.as_ref().is_none_or(&moved_on) {
+            } else if one.shown.as_ref().is_none_or(moved_on) {
                 let laid = one.drag.as_ref().and_then(|drag| {
                     #[cfg(test)]
                     live_layouts::count();
