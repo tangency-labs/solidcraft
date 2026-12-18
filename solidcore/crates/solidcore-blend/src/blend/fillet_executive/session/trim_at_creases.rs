@@ -509,8 +509,12 @@ fn meets_across_at_rail(
 
 /// Whether the crease piece `crease` lies along the boundary of sheet face `s` its whole length:
 /// the face's classification of it ([`face::p2::classify_free_curve_on_face`]) runs over its
-/// whole interval, every run along an edge of the face. Such a piece is the sheet's own
-/// boundary (the rail a face holds), crossing nothing.
+/// whole interval, every run along an edge of the face, each classified so through its two ends
+/// (on an edge or a vertex of the face), not by the classifier's one point inside a run whose
+/// ends it could not classify. Such a piece is the sheet's own boundary (the rail a face
+/// holds), crossing nothing. A crossing taken for such a piece is dropped, and the trim is then
+/// refused as taking off the body past the sheet (`takes_off_past_the_sheet`): never a wrong
+/// body.
 fn runs_along_sheet_boundary(
     k: &Kernel,
     sheet: &mut Brep,
@@ -526,7 +530,16 @@ fn runs_along_sheet_boundary(
         && runs
             .last()
             .is_some_and(|r| r.interval.max() >= natural.max());
-    Ok(covers && runs.iter().all(|r| r.mid == PointClassType::Edge))
+    let on_boundary = |c: PointClassType| {
+        matches!(
+            c,
+            PointClassType::Edge | PointClassType::Edgeuse | PointClassType::Vertex
+        )
+    };
+    Ok(covers
+        && runs.iter().all(|r| {
+            r.mid == PointClassType::Edge && on_boundary(r.start.0) && on_boundary(r.end.0)
+        }))
 }
 
 fn distance_to_line_bound(crease: &Curve, a: Point3, b: Point3) -> Option<f64> {
