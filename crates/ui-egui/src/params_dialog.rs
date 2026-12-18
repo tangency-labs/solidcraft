@@ -2301,8 +2301,8 @@ impl ui_kit::Expressions for DocExpressions {
         if crate::value_step::enabled(ctx) { crate::value_step::column_width() } else { 0.0 }
     }
 
-    fn wheel_steps(&self, ui: &egui::Ui, id: egui::Id, hovered: bool) -> i64 {
-        crate::value_step::drag_notches(ui, id, hovered)
+    fn numeric_step_delta(&self, ui: &egui::Ui, id: egui::Id, hovered: bool) -> f64 {
+        crate::value_step::numeric_delta(ui, id, hovered)
     }
 
     fn unit_scale(&self, units: &str) -> (f64, &'static str) {
