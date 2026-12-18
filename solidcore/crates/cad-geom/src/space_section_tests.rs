@@ -825,7 +825,7 @@ fn whether_a_section_encloses_an_area_is_decided_past_its_rounding() {
 /// The bound holds for the loft's most pieces, 4096, and is what decides (from the review of
 /// #33009). A quarter annulus between radii 10 and 10 − δ about the origin, each rim in 2048
 /// arcs and closed by two radial lines, encloses π/4 (100 − (10 − δ)²) = π/4 (20 δ − δ²). Its
-/// bound about the centre, f0 = 2 γ_{4098+256} Σ M with M = 3 r (|c − o| + r) + r² θ, is about
+/// bound about the centre, f0 = 2 γ(4098+256) Σ M with M = 3 r (|c − o| + r) + r² θ, is about
 /// 1.2e-6; about the centroid the frame takes (|c − o| ≤ 9) it is at most 1.9 f0. So with δ
 /// for 4 f0 of area it has its frame and with δ for f0 / 4 it has none, whatever the rounding
 /// (far smaller) left. And the bound is the section's own size's: a circle of radius 10 in

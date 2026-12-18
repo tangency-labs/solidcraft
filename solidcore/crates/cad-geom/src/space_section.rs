@@ -106,26 +106,27 @@ const AREA: f64 = 1e-12;
 /// The unit roundoff of `f64`, u = 2^−53.
 const UNIT_ROUNDOFF: f64 = f64::EPSILON / 2.0;
 
-/// How many rounded operations, as Higham's γ_k = k u / (1 − k u) counts them (Accuracy and
+/// How many rounded operations, as Higham's γ(k) = k u / (1 − k u) counts them (Accuracy and
 /// Stability of Numerical Algorithms, §3.1), stand between one term of
 /// [`vector_area_and_rounding`] and its exact value, each relative to that term's size `M`:
-/// - a line, ½ (a − o) × (b − o): two differences and a cross product, γ_4 (a component
+/// - a line, ½ (a − o) × (b − o): two differences and a cross product, γ(4) (a component
 ///   x₁y₂ − x₂y₁ of v × w is at most |v| |w|, which `M` is);
 /// - an arc, ½ (reach × chord + axis r² θ): the chord is the radius turned (one `sin_cos`,
-///   three scaled vectors added) less the radius, within γ_9 of 4r; reach = (c − o) + along
-///   within γ_7; the cross product and the swept r² θ add γ_6: under γ_24;
+///   three scaled vectors added) less the radius, within γ(9) of 4r; reach = (c − o) + along
+///   within γ(7); the cross product and the swept r² θ add γ(6): under γ(24);
 /// - a conic in closed form: the share's `sqrt`, `acos` or `acosh` and its cancellation (at
-///   most 2.6 times where it is taken) under γ_20, and the products and cross products γ_8;
+///   most 2.6 times where it is taken) under γ(20), and the products and cross products γ(8);
 /// - a Bézier span by Gauss–Legendre, translated to `o` first: de Casteljau of degree d ≤ 9
-///   for the point and its hodograph, γ_27 each, the quotient rule γ_5, the cross product and
-///   weight γ_4, and 128 samples summed, γ_128: γ_191. Its nodes' own rounding moves each
+///   for the point and its hodograph, γ(27) each, the quotient rule γ(5), the cross product and
+///   weight γ(4), and 128 samples summed, γ(128): γ(191). Its nodes' own rounding moves each
 ///   sample by at most 2u in t, worth under 2u · 612 R² over the span (|f′| ≤ |r′|² + |r| |r″|),
 ///   and its remainder is under 1e−20 R² (degree 9, integrand degree 17, on 16 pieces), both
 ///   inside the 65 operations' slack of 32 R².
+///
 /// So 256 bounds every kind.
 const TERM_OPS: f64 = 256.0;
 
-/// Higham's γ_k = k u / (1 − k u), infinite where k u reaches one half.
+/// Higham's γ(k) = k u / (1 − k u), infinite where k u reaches one half.
 fn gamma(k: f64) -> f64 {
     let ku = k * UNIT_ROUNDOFF;
     if ku < 0.5 {
@@ -148,18 +149,18 @@ pub fn vector_area(spans: &[PathSpan], about: Vec3) -> Option<Vec3> {
 /// [`vector_area`], and a proved bound on how far its rounding can take it from the exact vector
 /// area of `spans` as given (an area within it can't be told from none).
 ///
-/// Each term k is computed within γ_c M_k of its exact value, each component, c = [`TERM_OPS`],
-/// and is itself at most M_k: ½ |a − o| |b − o| for a line; 3 r (|c − o| + r) + r² |θ| for an
+/// Each term k is computed within γ(c) M(k) of its exact value, each component, c = [`TERM_OPS`],
+/// and is itself at most M(k): ½ |a − o| |b − o| for a line; 3 r (|c − o| + r) + r² |θ| for an
 /// arc of radius r through θ about centre c (the radius turned about the origin, so the
 /// chord's rounding is r's, not the centre's distance from the origin); ½ |p2 − p0|
 /// (|p0 − o| + share |p1 − p0|) for a conic in closed form; 32 R² for a Bézier span by
 /// Gauss–Legendre, R its control points' farthest from o (|r′| ≤ 9 Δ ≤ 18 R for a polynomial
 /// of degree d ≤ 9, Δ the longest leg of its control polygon, and for a conic in standard form
 /// with w in [½, 2], whose D ≥ ¾; the quotient rule's products stay under 36 R; its weights sum
-/// to one half). Summing n terms one after another adds γ_{n−1} Σ |term| (Higham's (4.4)), so
-/// each component is within γ_{n−1} (1 + γ_c) Σ M + γ_c Σ M ≤ γ_{n+c} Σ M of the exact one
+/// to one half). Summing n terms one after another adds γ(n−1) Σ |term| (Higham's (4.4)), so
+/// each component is within γ(n−1) (1 + γ(c)) Σ M + γ(c) Σ M ≤ γ(n+c) Σ M of the exact one
 /// (his Lemma 3.3), the vector within √3 of that and its length within a few u more: the
-/// bound is 2 γ_{n+c} Σ M. A rational span of degree three or more, which no section frame
+/// bound is 2 γ(n+c) Σ M. A rational span of degree three or more, which no section frame
 /// takes, has none (infinite).
 pub(crate) fn vector_area_and_rounding(spans: &[PathSpan], about: Vec3) -> Option<(Vec3, f64)> {
     let mut sum = Vec3::new(0.0, 0.0, 0.0);
@@ -232,7 +233,7 @@ fn bezier_area(b: &SpaceBezier, about: Vec3) -> Option<(Vec3, f64)> {
     let reach = moved
         .iter()
         .filter_map(|q| q.project())
-        .map(|p| p.len())
+        .map(crate::vec_geom::Vec3Geom::len)
         .fold(0.0, f64::max);
     let area = SpaceBezier::new(&moved)?.vector_area(Vec3::ZERO)?;
     Some((area, 32.0 * reach * reach))
