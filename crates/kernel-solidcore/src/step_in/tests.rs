@@ -2948,6 +2948,34 @@ fn hand_written_part_in_inches_with_colour() {
     assert_eq!(imp.tree[0].name, "Widget");
 }
 
+/// A part whose length unit the file leaves out, or writes so it cannot be sized, is read as it
+/// always was (a millimetre, or the metre of an unknown prefix); the import's warnings now say so,
+/// with the size it read. A unit that can be read says nothing.
+#[test]
+fn a_length_unit_the_file_cannot_state_is_named_in_the_warnings() {
+    let part = |unit: &str| {
+        let mut t = String::from(HEAD);
+        t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+        t += &cube_entities();
+        t += &context(20, unit);
+        t += &product(50, "Widget");
+        t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#62);\n#62=SHAPE_REPRESENTATION('',(),#20);\n#63=SHAPE_REPRESENTATION_RELATIONSHIP('','',#62,#60);\n";
+        t += TAIL;
+        step_import(&t).unwrap().warnings
+    };
+    assert!(part("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))").is_empty());
+    let prefix = part("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.WIBBLE.,.METRE.))");
+    assert_eq!(prefix.len(), 1, "{prefix:?}");
+    assert!(
+        prefix[0].contains("representation context #20") && prefix[0].contains(".WIBBLE.") && prefix[0].contains("1000 mm per unit"),
+        "{prefix:?}"
+    );
+    let radian = part("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.RADIAN.))");
+    assert!(radian.iter().any(|w| w.contains("length unit #22") && w.contains("1 mm per unit")), "{radian:?}");
+    let none = part("(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.))");
+    assert!(none.iter().any(|w| w.contains("names no length unit") && w.contains("1 mm per unit")), "{none:?}");
+}
+
 /// A cube part (in cm) placed twice in a millimetre assembly: the file asks one brep item for
 /// two bodies.
 fn two_instance_assembly() -> String {
