@@ -39,6 +39,9 @@ const SIGN_SAMPLES: usize = 16;
 const BISECTIONS: usize = 60;
 const DEEPEST: usize = 40;
 
+/// The shortest segment a piece keeps (a profile's segments must have ends apart).
+const SHORTEST: f64 = 1e-9;
+
 type P2 = [f64; 2];
 
 /// A segment of a piece's loop in the plane.
@@ -399,11 +402,12 @@ fn patch(
 /// `lp` added counter-clockwise, without its segments of no length; a loop of no area (an edge
 /// that only slides along itself) is left out.
 fn push_oriented(pieces: &mut Vec<Vec<Seg>>, lp: Vec<Seg>, tolerance: f64) {
+    // a segment shorter than a profile takes (an envelope's end met at an edge's end) is left
+    // out: the gap it leaves is far inside the loop's closure tolerance
     let lp: Vec<Seg> = lp
         .into_iter()
         .filter(|s| match s {
-            Seg::Line(a, b) => dist2(*a, *b) > 0.0,
-            Seg::Cubic(_) => true,
+            Seg::Line(a, b) | Seg::Cubic([a, _, _, b]) => dist2(*a, *b) > SHORTEST,
         })
         .collect();
     let area = signed_area(&lp);

@@ -1205,7 +1205,53 @@ pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
         x: v3(plane.x),
         y: v3(plane.y),
     };
-    crate::prism::extrude_planar_regions(&sketch, &regions, low, high)
+    // the pieces united in the plane a batch at a time (a profile holds at most
+    // MOST_SEGMENTS_UNITED segments), then extruded
+    let mut united: Vec<solidcore_record::Region2> = Vec::new();
+    let mut batch: Vec<solidcore_record::Region2> = Vec::new();
+    let mut count = 0usize;
+    for r in regions {
+        let n = r.outer.segs.len();
+        if count.saturating_add(n) > MOST_SEGMENTS_UNITED && !batch.is_empty() {
+            united = unite(united, std::mem::take(&mut batch))?;
+            count = 0;
+        }
+        count = count.saturating_add(n);
+        batch.push(r);
+    }
+    united = unite(united, batch)?;
+    crate::prism::extrude_planar_regions(&sketch, &united, low, high)
+}
+
+/// The most segments one union of a moved prism's pieces takes in (with what is united so far).
+const MOST_SEGMENTS_UNITED: usize = 3000;
+
+/// `a` and `b` united in the plane, `b` alone where `a` is empty.
+fn unite(
+    a: Vec<solidcore_record::Region2>,
+    b: Vec<solidcore_record::Region2>,
+) -> Result<Vec<solidcore_record::Region2>> {
+    if b.is_empty() {
+        return Ok(a);
+    }
+    let (first, rest) = if a.is_empty() {
+        let mut b = b.into_iter();
+        let Some(first) = b.next() else {
+            return Ok(Vec::new());
+        };
+        (vec![first], b.collect::<Vec<_>>())
+    } else {
+        (a, b)
+    };
+    if rest.is_empty() {
+        return Ok(first);
+    }
+    crate::prism::planar_regions_boolean(
+        &first,
+        &rest,
+        crate::boolean::BooleanOp::Union,
+        crate::prism::EXTRUDE_TOLERANCE,
+    )
 }
 
 fn unsupported_moved() -> Error {
