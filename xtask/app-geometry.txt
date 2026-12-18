@@ -268,9 +268,7 @@ crates/doc/src/joints_handles.rs:motion_axes cross=1,dot=1
 crates/doc/src/joints_reach.rs:ball_values_from_rotation_vector exp=1
 crates/doc/src/lineage.rs:order_legacy_family closest_on_triangle=1,triangles=1
 crates/doc/src/midsurface.rs:round_about components=2
-crates/doc/src/name_lookup.rs:face_triangles triangles=1
 crates/doc/src/name_lookup.rs:hole_entry_face dot=1
-crates/doc/src/name_lookup.rs:incircle cross=1
 crates/doc/src/name_lookup.rs:nearest_on_face triangles=1
 crates/doc/src/naming.rs:Curves::nearest components=4
 crates/doc/src/naming.rs:FaceIndex::new triangles=1
