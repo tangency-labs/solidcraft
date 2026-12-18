@@ -67,6 +67,13 @@ impl Sketch {
         if self.patterns.iter().any(|p| p.contains(id)) {
             return invalid("not supported yet: rebuilding a patterned spline");
         }
+        if self.equation_of(id).is_some() {
+            return invalid("an equation curve follows its formulas; it can't be rebuilt");
+        }
+        // G2 needs curvature the rebuild does not hold at the ends; the solve would move it
+        if self.constraints.iter().any(|k| matches!(k.kind, crate::model::ConstraintKind::Smooth { .. }) && k.kind.indices().1.contains(&ci)) {
+            return invalid("the spline is held curvature-continuous (Smooth) to another curve; remove that constraint first");
+        }
         if self.curves.iter().any(|c| c.spline_control_polygon_of.as_deref() == Some(id)) {
             return invalid("remove the control polygon before rebuilding the spline");
         }

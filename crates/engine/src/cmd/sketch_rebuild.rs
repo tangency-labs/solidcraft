@@ -63,12 +63,18 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
     if tolerance.is_none() && most.is_none() {
         return Err(bad(cmd, "give a `tolerance`, a number of control `points`, or both"));
     }
-    let ((reply, removed), info) = edit(s, p, cmd, false, |sk, _| {
+    let ((reply, removed), info) = edit(s, p, cmd, true, |sk, doc| {
         let ci = sk.curve_index(&id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))?;
         super::sketch_group::refuse_members(sk, std::slice::from_ref(&id), cmd)?;
         let spline = sk.spline_rebuild_source(ci).map_err(|e| bad(cmd, e.to_string()))?;
         let degree = degree.unwrap_or(usize::from(spline.degree));
         let limit = most.unwrap_or(MAX_SPLINE_POINTS);
+        // the first fit: degree + 1 control points, two spans (degree + 2) for a quadratic held
+        // along both end tangents
+        let least = degree + 1 + usize::from(degree == 2);
+        if limit < least {
+            return Err(bad(cmd, format!("a degree {degree} spline needs at least {least} control points here")));
+        }
         let xyz = |q: &Vec2| [q.x, q.y, 0.0];
         let (pieces, own);
         let source = match &spline.source {
@@ -100,6 +106,19 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
         let ctrl: Vec<Vec2> = points.iter().map(|q| Vec2::new(q[0], q[1])).collect();
         let degree_u8 = u8::try_from(degree).map_err(|_| bad(cmd, "`degree` must be a whole number from 1 to 9"))?;
         let removed = sk.replace_with_control_spline(ci, &ctrl, degree_u8, knots).map_err(|e| bad(cmd, e.to_string()))?;
+        // The bound is the rebuilt curve's: a constraint on the curve that the solve would
+        // satisfy by moving its control points (a point held on it, a tangent inside it) would
+        // leave a curve the bound does not describe, so such a rebuild is refused.
+        let placed = spline_points(sk, &id);
+        super::sketch::solve_current(sk, doc)?;
+        let solved = spline_points(sk, &id);
+        let size = placed.iter().fold(1.0_f64, |m, q| m.max(q.x.abs()).max(q.y.abs()));
+        if placed.len() != solved.len() || placed.iter().zip(&solved).any(|(a, b)| (a.x - b.x).abs().max((a.y - b.y).abs()) > 1e-9 * size) {
+            return Err(bad(
+                cmd,
+                "constraints on the spline would move the rebuilt control points away from the certified fit; remove the constraints on its inside (points on it, tangents, Divide points) first",
+            ));
+        }
         let reply = RebuildResult {
             curve: id.clone(),
             points: ctrl.len(),
@@ -116,4 +135,13 @@ fn rebuild(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     let reply = RebuildResult { removed_points: removed.points, removed_constraints: removed.constraints, sketch: info, ..reply };
     serde_json::to_value(reply).map_err(|e| EngineError::Other(e.to_string()))
+}
+
+/// The positions of spline `id`'s points, in order (none for another curve).
+fn spline_points(sk: &solidcraft_sketch::Sketch, id: &str) -> Vec<Vec2> {
+    let kind = sk.curve_index(id).and_then(|c| sk.curves.get(c)).map(|c| &c.kind);
+    match kind {
+        Some(solidcraft_sketch::CurveKind::Spline { pts, .. }) => pts.iter().filter_map(|q| sk.point(*q)).collect(),
+        _ => Vec::new(),
+    }
 }

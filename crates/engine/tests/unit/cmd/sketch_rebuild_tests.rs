@@ -73,8 +73,10 @@ fn the_issue_s_201_point_spline_is_rebuilt_in_place_within_the_tolerance() {
     assert_eq!(after.points[new[0]].id, first);
     assert_eq!(after.points[*new.last().unwrap()].id, last);
     assert_eq!(after.point(new[0]).unwrap(), cad_values::Vec2::new(0.0, 0.0));
-    assert!(after.point(*new.last().unwrap()).unwrap().dist(cad_values::Vec2::new(50.0, 0.0)) < 1e-9);
-    assert!(r["removed_points"].as_array().unwrap().len() >= 199, "{r}");
+    let end = after.point(*new.last().unwrap()).unwrap();
+    assert!((end.x - 50.0).abs() < 1e-9 && end.y.abs() < 1e-9, "{end:?}");
+    // the 199 inner fit points; a fit spline drawn by command has no tangent handles
+    assert_eq!(r["removed_points"].as_array().unwrap().len(), 199, "{r}");
 }
 
 /// A count alone gives that many control points and reports the bound; a count too small for
@@ -110,6 +112,7 @@ fn a_closed_spline_is_rebuilt_closed_on_its_closing_point() {
     let seam = before.points[spline(&before, &id).0[0]].id.clone();
     let r = run(&mut s, CMD, json!({"curve": id, "tolerance": 0.001}));
     assert_eq!(r["closed"], true, "{r}");
+    assert!(r["bound"].as_f64().unwrap() <= 0.001, "{r}");
     let after = sketch(&s);
     let (pts, _, _) = spline(&after, &id);
     assert_eq!(pts.first(), pts.last());

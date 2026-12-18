@@ -723,7 +723,6 @@ mod tests {
         holds(&source, &few, 3);
     }
 
-    /// Degree 2 with both directions starts on two spans: it is refitted, its reaches positive.
     /// A count is reached exactly: each round adds one break, so a fit of degree `p` stops on
     /// `count` control points (`count - p` spans), and the knots of a smaller count are the
     /// first a larger count takes (the halving choice does not look at the count). Its bound is
@@ -747,6 +746,7 @@ mod tests {
         assert!(refit_to_count(&source, 3, 3, None, None).is_err(), "below the first fit's four control points");
     }
 
+    /// Degree 2 with both directions starts on two spans: it is refitted, its reaches positive.
     #[test]
     fn a_quadratic_with_both_directions_starts_on_two_spans() {
         let source = through(arc, 0.0, 2.0, 30);
