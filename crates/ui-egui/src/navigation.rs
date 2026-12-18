@@ -1069,7 +1069,7 @@ fn handle_input(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, resp: &egui::
     // value under the pointer (Preferences › Design, value stepping).
     let wheel_inside = inside
         || (ui.is_enabled()
-            && !crate::value_step::enabled(ui.ctx())
+            && !hover.is_some_and(|p| crate::value_step::covers_wheel_target(ui.ctx(), p))
             && !hover.is_some_and(|p| crate::dim_view::window::covers(ui.ctx(), p))
             && hover.is_some_and(|p| {
                 input_rect.contains(p) && !on_control(p) && ui.ctx().layer_id_at(p).is_some_and(crate::ui_kit::container::is_canvas)
@@ -7606,11 +7606,11 @@ mod tests {
         assert!(h.app.preferences.touchscreen_navigation_set_by_user);
         let mut next_launch = crate::SolveApp::new(Default::default(), Default::default());
         next_launch.load_prefs(&h.app.prefs());
-        next_launch.raw_input_hook_with_pointers(&egui::Context::default(), &mut egui::RawInput::default(), pen(Phase::Down));
+        next_launch.raw_input_hook_with_input(&egui::Context::default(), &mut egui::RawInput::default(), pen(Phase::Down));
         assert!(!next_launch.preferences.touchscreen_navigation, "and in the next launch, on the desktop too");
 
         let mut desktop = crate::SolveApp::new(Default::default(), Default::default());
-        desktop.raw_input_hook_with_pointers(&egui::Context::default(), &mut egui::RawInput::default(), pen(Phase::Enter));
+        desktop.raw_input_hook_with_input(&egui::Context::default(), &mut egui::RawInput::default(), pen(Phase::Enter));
         assert!(desktop.preferences.touchscreen_navigation, "a pen on the desktop");
     }
 
