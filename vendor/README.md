@@ -142,6 +142,15 @@ SolidCraft changes to egui and eframe:
 - `crates/egui/src/containers/scene.rs`: `Scene::new`'s zoom range starts at `<f32>::EPSILON`, the
   primitive's constant. The file's `use core::f32` made the bare `f32::EPSILON` the deprecated
   module constant, a `deprecated` warning wherever egui is built from this folder.
+- `crates/epaint/src/text/text_layout.rs`: backport of emilk/egui#8804 (merged upstream after
+  0.37). Fallback faces share the family's baseline (`glyph.font_ascent`) instead of centering
+  each face's own `font_face_height` inside `font_height`. A fallback face whose `hhea` table
+  carries a large `line_gap` (such as Windows' Yu Gothic at 0.5 em or Meiryo) or differing
+  ascent/descent otherwise shifted glyphs vertically relative to both the primary Latin face and
+  another CJK fallback on the same line, and broke `Glyph::logical_rect`'s shared vertical bounds
+  for selection highlights and underlines. Tests:
+  `fallback_glyphs_share_the_family_baseline` (`epaint`) and
+  `fallback_faces_with_different_vertical_metrics_share_a_baseline` (`crates/ui-egui`).
 
 The SolidCraft 3D view uses `repaint_on_pointer_move` to skip frames for pointer motion that
 changes nothing it draws (`viewport::follow_pointer_without_frame` in `crates/ui-egui`). The
