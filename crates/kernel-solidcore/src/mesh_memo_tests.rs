@@ -135,6 +135,67 @@ fn cylinder_end_at_distinguishes_a_bore_from_a_mesh_body() {
     assert!(crate::cylinder_end_at(&triangles, Vec3::Z * 3.0).is_none());
 }
 
+/// The faces of `body` that `face_surface` gives as cylinders, with their radii.
+fn cylinder_walls(body: &Body) -> Vec<(usize, f64)> {
+    (0..body.face_count())
+        .filter_map(|f| match crate::face_surface(body, f) {
+            Some(crate::FaceSurface::Cylinder { radius, .. }) => Some((f, radius)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A shaft of radius 4 and a bore of radius 1 through it, 5 long from `base` along `axis`: each
+/// wall runs exactly from `base` to `base + 5 axis` (its rims are circles square to the axis),
+/// the shaft's material inside it, the bore's outside.
+#[test]
+fn cylinder_face_reads_a_shaft_and_a_bore_on_a_turned_axis() {
+    let base = Vec3::new(1.0, 2.0, 3.0);
+    for axis in [Vec3::Z, Vec3::new(-2.0, 3.0, 6.0) / 7.0] {
+        let stock = cylinder(base, axis, 4.0, 5.0).unwrap();
+        let tool = cylinder(base - axis, axis, 1.0, 7.0).unwrap();
+        let tube = boolean(&stock, &tool, BoolOp::Cut).unwrap().unwrap();
+        // The outer wall, the bore, two ring caps; each rim a closed edge with one vertex, and
+        // the two walls' seams.
+        let topology = crate::topo::merged_topology(&tube).unwrap();
+        assert_eq!((topology.faces, topology.edges, topology.vertices, tube.record().shells.len()), (4, 6, 4, 1), "{axis:?}");
+        let walls = cylinder_walls(&tube);
+        assert_eq!(walls.len(), 2, "{axis:?}: {walls:?}");
+        let mesh = tube.mesh(&display_tolerance(tube.size())).unwrap();
+        for (face, radius) in walls {
+            let c = crate::cylinder_face(&tube, &mesh, face).unwrap();
+            assert!((c.radius - radius).abs() < 1e-12 && c.axis.dot(axis).abs() > 1.0 - 1e-12, "{axis:?}: {c:?}");
+            assert_eq!(c.internal, radius < 2.0, "{axis:?}: {c:?}");
+            let (start, end) = (c.axis_point + c.axis * c.start, c.axis_point + c.axis * c.end);
+            let ends = if c.axis.dot(axis) > 0.0 { (start, end) } else { (end, start) };
+            assert!(ends.0.dist(base) < 1e-9 && ends.1.dist(base + axis * 5.0) < 1e-9, "{axis:?}: {c:?}");
+        }
+    }
+}
+
+/// A tube of radius 5 along z cut by the plane through (0, 0, 10) holding x and (0, 2, -1):
+/// on x² + y² = 25 the cut is z = 10 - y/2, highest at y = -5, so the lower piece's wall runs
+/// 12.5 along its axis from its flat bottom. Its exact boundary gives that whichever mesh is
+/// passed, and turned and moved too; the mesh's points on the slanted rim miss its peak.
+#[test]
+fn cylinder_face_reaches_the_peak_of_a_slanted_rim_whatever_the_mesh() {
+    let tube = cylinder(Vec3::ZERO, Vec3::Z, 5.0, 20.0).unwrap();
+    let slant = solidcore_record::Plane { origin: Vec3::Z * 10.0, x: Vec3::X, y: Vec3::new(0.0, 2.0, -1.0).normalized().unwrap() };
+    let lower = crate::split_by_plane(&tube, &slant).unwrap().into_iter().find(|body| body.exact_bounds().unwrap().min.z < 1.0).unwrap();
+    let (angle, shift) = (0.7f64, Vec3::new(50.0, -20.0, 5.0));
+    let turned = crate::transform(&lower, shift, Vec3::ZERO, Vec3::X, angle).unwrap();
+    let up = Vec3::new(0.0, -angle.det_sin(), angle.det_cos());
+    for (what, body, axis) in [("as cut", &lower, Vec3::Z), ("turned", &turned, up)] {
+        let [(wall, _)] = cylinder_walls(body)[..] else { panic!("{what}: {:?}", cylinder_walls(body)) };
+        for chord in [display_tolerance(body.size()).chord, 0.5] {
+            let mesh = body.mesh(&crate::MeshTolerance::chord(chord)).unwrap();
+            let c = crate::cylinder_face(body, &mesh, wall).unwrap();
+            assert!(c.axis.dot(axis).abs() > 1.0 - 1e-12 && (c.radius - 5.0).abs() < 1e-12 && !c.internal, "{what}: {c:?}");
+            assert!(((c.end - c.start) - 12.5).abs() < 1e-9, "{what}, chord {chord}: the wall runs {} along its axis", c.end - c.start);
+        }
+    }
+}
+
 /// A placed copy that shows its original's display is planned as the original, moved: the same
 /// triangles on every face, its points the original's placed (so within the original's chord of
 /// the copy's surfaces), and the original planned once for every copy.

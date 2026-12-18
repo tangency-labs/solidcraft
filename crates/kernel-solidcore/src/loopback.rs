@@ -2230,6 +2230,10 @@ mod tests {
             for p in probes {
                 assert_eq!(crate::cylinder_face_at(&held, p), crate::cylinder_face_at(&solid, p), "{what}: at {p:?}");
             }
+            let mesh = solid.mesh(&crate::display_tolerance(solid.size())).unwrap();
+            for face in 0..solid.face_count() {
+                assert_eq!(crate::cylinder_face(&held, &mesh, face), crate::cylinder_face(&solid, &mesh, face), "{what}: face {face}");
+            }
             assert!(!held.held_record_reads().is_some_and(|(made, _)| made), "{what}: {:?}", crate::record_reads().sites);
         }
     }
