@@ -1033,11 +1033,14 @@ const CROSSING_COS: f64 = 0.999_847_695_156_391;
 /// Whether `piece` (one face, part of one-face `body`'s extension) crosses `body`'s face: where
 /// the two meet (SMLib's imprint each way; where an imprint refuses, as it can on a piece that
 /// crosses the face, the piece split by the face's surface, a face tool, [`crate::splitface`]),
-/// some point of a meeting curve lies on the face itself (within [`on_tolerance`]), clear of
-/// every edge of `body` by far more than that (the picked edges, along which the piece
-/// continues the face, among them), with the two faces' normals there apart by more than 1°
-/// ([`CROSSING_COS`]). Touching the face, lying on it, or meeting it only along or next to its
-/// edges is no crossing.
+/// some point of a meeting curve lies on both faces (within [`on_tolerance`]) with their normals
+/// there apart by more than 1° ([`CROSSING_COS`], solidcore's
+/// [`solidcore_ops::Body::faces_cross_at`]), clear of every edge of `body` (the picked edges,
+/// along which the piece continues the face, among them) by a thousandth of the face's least
+/// extent ([`solidcore_ops::Body::face_box_least_side`]), and never less than a hundred times
+/// that tolerance. A kernel failure or a stop in those reads ends the work
+/// ([`crate::body::ops_failure`]). Touching the face, lying on it, or meeting it only along or
+/// next to its edges is no crossing.
 fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
     let stopping = |e: &KernelError| halts(e) || matches!(e, KernelError::Stopped(_));
     let mut points = Vec::new();
@@ -1067,23 +1070,22 @@ fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
         }
     }
     let tol = on_tolerance(piece, body);
-    let clear = (body.size() * 1e-3).max(100.0 * tol);
+    let mesh = || KernelError::Invalid("a mesh body has no faces to cross".into());
+    let (was, extension) = (body.ops_body_result("a crossing", mesh)?, piece.ops_body_result("a crossing", mesh)?);
+    let ((ops, order), (piece_ops, piece_order)) = (&*was, &*extension);
+    let face = solidcore_ops::FaceIn { body: ops, order, face: 0 };
+    let other = solidcore_ops::FaceIn { body: piece_ops, order: piece_order, face: 0 };
+    let ops_failed = |e| crate::body::ops_failure("reading where the extension meets the face", e);
+    // Clear of the edges by a share of the face's least extent (a tall narrow face's width, not
+    // its height), at least a hundred times the tolerance the points lie on it within.
+    let clear = (ops.face_box_least_side(order, 0).map_err(ops_failed)? * 1e-3).max(100.0 * tol);
     let all_edges: Vec<usize> = (0..body.edge_count()).collect();
     for p in points {
-        let Some(on) = body.point_lies_on_face(0, p, tol)? else { continue };
-        let near_edge = body.closest_to_point(&[], &all_edges, [on.x, on.y, on.z])?.is_none_or(|c| c.distance <= clear);
-        if near_edge {
+        let Some(on) = solidcore_ops::Body::faces_cross_at(face, other, [p.x, p.y, p.z], tol, CROSSING_COS).map_err(ops_failed)? else {
             continue;
-        }
-        let Some(there) = piece.point_lies_on_face(0, p, tol)? else { continue };
-        let normal = |b: &Body, q: Vec3| match b.face_normal_at(0, q) {
-            Ok(n) => Ok(n),
-            Err(e) if stopping(&e) => Err(e),
-            // no normal there (a pole, an apex): no crossing read at this point
-            Err(_) => Ok(None),
         };
-        let (Some(n), Some(m)) = (normal(body, on)?, normal(piece, there)?) else { continue };
-        if n.dot(m).abs() < CROSSING_COS {
+        let near_edge = ops.closest_to_point(order, &[], &all_edges, on).map_err(ops_failed)?.is_none_or(|c| c.distance <= clear);
+        if !near_edge {
             return Ok(true);
         }
     }
@@ -1111,12 +1113,16 @@ fn extension_pieces(body: &Body, out: &Body, edges: &[usize]) -> Result<Vec<Body
     let tool = crate::splitface::curves3d_tool(out, &[0], wires, None)?;
     let Some((split, _, _)) = crate::splitface::split_counted_if_crossed(out, &[0], &tool)? else { return Ok(Vec::new()) };
     let tol = on_tolerance(out, body);
+    let was = body.ops_body_result("a piece of the extension", || KernelError::Invalid("a mesh body has no faces to extend".into()))?;
+    let (ops, order) = &*was;
     let r = split.record();
     let mut pieces = Vec::new();
     for f in 0..split.face_count() {
         let piece = crate::surfaces::taken(&split, r, &[(f, false)])?;
         let inside = crate::surface_untrim::face_point(&piece, 0)?;
-        if body.point_lies_on_face(0, inside, tol)?.is_none() {
+        let on =
+            ops.point_on_face(order, 0, [inside.x, inside.y, inside.z], tol).map_err(|e| crate::body::ops_failure("a piece of the extension", e))?;
+        if on.is_none() {
             pieces.push(piece);
         }
     }
@@ -2726,6 +2732,22 @@ mod tests {
         let short = extend_surface(&c, &[side], &tangent(15.0)).unwrap();
         assert_eq!(short.face_count(), 1);
         let e = extend_surface(&c, &[side], &tangent(26.0)).unwrap_err().to_string();
+        assert!(e.contains("run back through the face it extends"), "{e}");
+    }
+
+    /// The strip of [`a_tangent_extension_curling_back_through_its_own_face_is_refused`] made
+    /// 10 000 tall, extended 26 mm the same way: the extension's cross-section is the same, so it
+    /// crosses the face as it was along the generator at 26.7° (from (10, 0) to (8.93, 4.49), a
+    /// chord of 2 · 10 · sin 13.35° = 4.62 from the nearest edge, the generator at 0°). A
+    /// clearance from the edges taken from the whole body's size (about 10 000 · 1e-3 = 10) would
+    /// skip every point of that line; taken from the face's least extent (its box is 10 across)
+    /// it is a tenth of a millimetre at most (a hundred times the tolerance), so it is refused too.
+    #[test]
+    fn a_tall_strip_curling_back_through_its_own_face_is_refused_too() {
+        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 }];
+        let tall = crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 10_000.0).unwrap();
+        let tangent = with(ExtendMode::Tangent, ExtendLimit::Distance(26.0), true);
+        let e = extend_surface(&tall, &[Vec3::new(0.0, 10.0, 5_000.0)], &tangent).unwrap_err().to_string();
         assert!(e.contains("run back through the face it extends"), "{e}");
     }
 
