@@ -196,9 +196,10 @@ pub(crate) fn heal_curve_cusps_given_check(body: &Body, own: Option<&CheckFailur
     let skipped_by_check = own.is_some_and(|check| !has_curve_cusp_failure(check));
     let mut ops_was_settled = false;
     let healed = if skipped_by_check { Ok(None) } else { curve_cusp_heal_of(body, own, &mut ops_was_settled) };
-    let settled = crate::validation::settled(body)
-        || (ops_was_settled && !stopped() && !crate::watch::cancelled())
-        || (skipped_by_check && !stopped() && !crate::watch::cancelled() && body.smlib_kept().is_some());
+    // A skip decided on the check given is not the heal's answer: a call given no check runs
+    // the heal (whose key it would share when the check given is the body's own), so it is not
+    // remembered.
+    let settled = !skipped_by_check && (crate::validation::settled(body) || (ops_was_settled && !stopped() && !crate::watch::cancelled()));
     if let Some(untaken) = crate::validation::Untaken::of(&healed).filter(|_| settled) {
         let on = crate::validation::decided_on(body, own);
         crate::validation::know(body, |k| k.tried.cusps = Some(crate::validation::Heal { untaken, on }));
@@ -517,9 +518,8 @@ pub(crate) fn heal_periodic_seams(body: &Body, own: Option<&CheckFailure>) -> Re
         Ok(SeamHealOutcome::Healed(..)) => None,
         Err(e) => crate::validation::Untaken::of::<()>(&Err(e.clone())),
     };
-    let settled = crate::validation::settled(body)
-        || (ops_was_settled && !stopped() && !crate::watch::cancelled())
-        || (skipped_by_check && !stopped() && !crate::watch::cancelled() && crate::validation::tried(body).cusps.is_some());
+    // As [`heal_curve_cusps_given_check`]: a skip decided on the check given is not remembered.
+    let settled = !skipped_by_check && (crate::validation::settled(body) || (ops_was_settled && !stopped() && !crate::watch::cancelled()));
     if let Some(untaken) = untaken.filter(|_| settled) {
         let on = crate::validation::decided_on(body, own);
         crate::validation::know(body, |k| k.tried.seams = Some(crate::validation::Heal { untaken, on }));
@@ -906,5 +906,26 @@ mod tests {
         let refused = crate::validation::with_check_refused(|| repair_bad_gaps(&bad, 0.2, None));
         assert!(matches!(refused, Err(KernelError::Heal(HealFailure::CouldNotRun(_)))), "{:?}", refused.as_ref().err());
         assert!(crate::validation::tried_gap(&bad, 0.2, &None).is_some(), "the refused repair is remembered");
+    }
+
+    /// The cusp and seam heals skipped because the check given has no failure of theirs are not
+    /// remembered under the key of a call given no check, which runs the heal itself: the check
+    /// given here is the body's own, so both keys are the same.
+    #[test]
+    fn a_heal_skipped_on_a_given_check_is_not_remembered_for_a_call_without_one() {
+        let v = solidcore_record::Vec3::new;
+        let b = crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0)).unwrap();
+        let mut r = b.record().clone();
+        r.edges[0].tolerance = 0.25;
+        let body = Body::from_record(r).unwrap();
+        let own = crate::validation::failing_check(&body).unwrap().into_failure().expect("the inflated tolerance fails the check");
+        assert!(!has_curve_cusp_failure(&own) && !has_periodic_seam_failure(&own), "{own:?}");
+        assert_eq!(crate::validation::decided_on(&body, Some(&own)), crate::validation::decided_on(&body, None));
+        assert!(heal_curve_cusps_given_check(&body, Some(&own)).unwrap().is_none());
+        assert!(matches!(heal_periodic_seams(&body, Some(&own)), Ok(SeamHealOutcome::Unchanged)));
+        let unfiltered = crate::validation::decided_on(&body, None);
+        let tried = crate::validation::tried(&body);
+        assert!(tried.cusps.as_ref().is_none_or(|h| h.on != unfiltered), "{tried:?}");
+        assert!(tried.seams.as_ref().is_none_or(|h| h.on != unfiltered), "{tried:?}");
     }
 }
