@@ -207,6 +207,11 @@ fn the_wall_edges_of_a_scalloped_knob_round_without_setbacks() {
             {
                 let proved = blend.recertify(&rk).unwrap();
                 assert!(proved <= blend.bound(), "R{radius}: {proved:e}");
+                // each runs up its mitre to the tip where the rails cross the top
+                assert!(
+                    bounds.max().z >= 15.0 - rb.tolerance(),
+                    "R{radius}: {bounds:?}"
+                );
                 rounds += 1;
             }
         }
