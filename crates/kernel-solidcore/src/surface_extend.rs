@@ -1006,7 +1006,7 @@ fn runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)],
     let edges: Vec<usize> = picked.iter().map(|(e, _)| *e).collect::<BTreeSet<_>>().into_iter().collect();
     let crosses = || -> Result<bool> {
         for piece in extension_pieces(body, out, &edges)? {
-            if crosses_the_face(&piece, body, &edges)? {
+            if crosses_the_face(&piece, body)? {
                 return Ok(true);
             }
         }
@@ -1022,54 +1022,105 @@ fn runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)],
     }
 }
 
-/// Whether `piece` (part of one-face `body`'s extension) meets `body`'s face off its edges
-/// `shared` ([`meets_off_shared`]). Where SMLib's imprint of the two refuses (it can, on a piece
-/// that crosses the face), the piece is split by the face's surface instead (a face tool,
-/// [`crate::splitface`]): it crosses the face where a point of a line the split makes lies on
-/// the face (within [`on_tolerance`]), not on the face's surface past it.
-fn crosses_the_face(piece: &Body, body: &Body, shared: &[usize]) -> Result<bool> {
-    match meets_off_shared(piece, body, 0, shared) {
-        Err(e) if !(halts(&e) || matches!(e, KernelError::Stopped(_))) => {}
-        met => return met,
+/// Points along each meeting curve [`crosses_the_face`] reads, besides its ends.
+const CROSSING_SAMPLES: usize = 8;
+
+/// The cosine of the least angle between two faces' normals at a point where they cross (1°):
+/// nearer parallel, they touch there or lie on one another, as a continuation does along the
+/// edge it leaves, rather than cross.
+const CROSSING_COS: f64 = 0.999_847_695_156_391;
+
+/// Whether `piece` (one face, part of one-face `body`'s extension) crosses `body`'s face: where
+/// the two meet (SMLib's imprint each way; where an imprint refuses, as it can on a piece that
+/// crosses the face, the piece split by the face's surface, a face tool, [`crate::splitface`]),
+/// some point of a meeting curve lies on the face itself (within [`on_tolerance`]), clear of
+/// every edge of `body` by far more than that (the picked edges, along which the piece
+/// continues the face, among them), with the two faces' normals there apart by more than 1°
+/// ([`CROSSING_COS`]). Touching the face, lying on it, or meeting it only along or next to its
+/// edges is no crossing.
+fn crosses_the_face(piece: &Body, body: &Body) -> Result<bool> {
+    let stopping = |e: &KernelError| halts(e) || matches!(e, KernelError::Stopped(_));
+    let mut points = Vec::new();
+    let mut refused = false;
+    for got in
+        [crate::intersection::imprinted_edges(piece, None, body, Some(&[0])), crate::intersection::imprinted_edges(body, Some(&[0]), piece, None)]
+    {
+        match got {
+            Ok(Some((cut, made))) => curve_points(&cut, made, &mut points)?,
+            Ok(None) => {}
+            Err(e) if stopping(&e) => return Err(e),
+            Err(_) => refused = true,
+        }
     }
-    let tool = SplitTool::Face { body, face: 0 };
-    let Some((split, _, _)) = crate::splitface::split_counted_if_crossed(piece, &[0], &tool)? else { return Ok(false) };
-    let h = split.history().ok_or_else(|| failed("crossing", "the split has no history"))?;
+    if refused {
+        let tool = SplitTool::Face { body, face: 0 };
+        if let Some((split, _, _)) = crate::splitface::split_counted_if_crossed(piece, &[0], &tool)? {
+            let h = split.history().ok_or_else(|| failed("crossing", "the split has no history"))?;
+            let made: Vec<usize> = h
+                .edges
+                .iter()
+                .enumerate()
+                .filter(|(_, prov)| !prov.origins.iter().any(|o| matches!(o, crate::history::EdgeOrigin::Edge { .. })))
+                .map(|(i, _)| i)
+                .collect();
+            curve_points(&split, made, &mut points)?;
+        }
+    }
     let tol = on_tolerance(piece, body);
-    for (e, prov) in split.record().edges.iter().zip(&h.edges) {
-        if prov.origins.iter().any(|o| matches!(o, crate::history::EdgeOrigin::Edge { .. })) {
+    let clear = (body.size() * 1e-3).max(100.0 * tol);
+    let all_edges: Vec<usize> = (0..body.edge_count()).collect();
+    for p in points {
+        let Some(on) = body.point_lies_on_face(0, p, tol)? else { continue };
+        let near_edge = body.closest_to_point(&[], &all_edges, [on.x, on.y, on.z])?.is_none_or(|c| c.distance <= clear);
+        if near_edge {
             continue;
         }
-        let c = ExactCurve::read(e.parameters()).map_err(|err| failed("crossing", err.to_string()))?;
-        let [t0, t1] = e.interval;
-        for s in [0.25, 0.5, 0.75] {
-            let Some(p) = c.point(t0 + (t1 - t0) * s) else { continue };
-            if body.faces_within(p, tol)?.iter().any(|(f, _)| *f == 0) {
-                return Ok(true);
-            }
+        let Some(there) = piece.point_lies_on_face(0, p, tol)? else { continue };
+        let normal = |b: &Body, q: Vec3| match b.face_normal_at(0, q) {
+            Ok(n) => Ok(n),
+            Err(e) if stopping(&e) => Err(e),
+            // no normal there (a pole, an apex): no crossing read at this point
+            Err(_) => Ok(None),
+        };
+        let (Some(n), Some(m)) = (normal(body, on)?, normal(piece, there)?) else { continue };
+        if n.dot(m).abs() < CROSSING_COS {
+            return Ok(true);
         }
     }
     Ok(false)
 }
 
+/// Points along record edges `edges` of `b` ([`CROSSING_SAMPLES`] inside each), added to `out`.
+fn curve_points(b: &Body, edges: Vec<usize>, out: &mut Vec<Vec3>) -> Result<()> {
+    for i in edges {
+        let e = b.record().edges.get(i).ok_or_else(|| failed("crossing", "a meeting edge is missing"))?;
+        let c = ExactCurve::read(e.parameters()).map_err(|err| failed("crossing", err.to_string()))?;
+        let [t0, t1] = e.interval;
+        out.extend((1..CROSSING_SAMPLES).filter_map(|k| c.point(t0 + (t1 - t0) * k as f64 / CROSSING_SAMPLES as f64)));
+    }
+    Ok(())
+}
+
 /// The pieces of `out` (one-face `body` continued past its edges `edges`) that are the extension:
 /// its face split along those edges as they were, each swept along the face's normal
-/// ([`crate::splitface::curves3d_tool`]), less the piece holding a point inside the face as it
-/// was. The sweeps may cut the extension again where it curls back across them: every piece
-/// but that one is the extension's.
+/// ([`crate::splitface::curves3d_tool`]). A sweep may cut the face as it was too, and the
+/// extension again where it curls back across it: a piece a point inside which lies on the face
+/// as it was (within [`on_tolerance`]) is part of that face; every other piece is the extension's.
 fn extension_pieces(body: &Body, out: &Body, edges: &[usize]) -> Result<Vec<Body>> {
     let wires = edges.iter().map(|e| crate::point_path::edge_path(body, *e)).collect::<Result<Vec<_>>>()?;
     let tool = crate::splitface::curves3d_tool(out, &[0], wires, None)?;
     let Some((split, _, _)) = crate::splitface::split_counted_if_crossed(out, &[0], &tool)? else { return Ok(Vec::new()) };
-    let inside = crate::surface_untrim::face_point(body, 0)?;
-    let reach = split.size().max(1e-6) * 1e-3;
-    let (was, _) = split
-        .faces_within(inside, reach)?
-        .into_iter()
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .ok_or_else(|| failed("crossing", "no piece of the extended face holds the face as it was"))?;
+    let tol = on_tolerance(out, body);
     let r = split.record();
-    (0..split.face_count()).filter(|f| *f != was).map(|f| crate::surfaces::taken(&split, r, &[(f, false)])).collect()
+    let mut pieces = Vec::new();
+    for f in 0..split.face_count() {
+        let piece = crate::surfaces::taken(&split, r, &[(f, false)])?;
+        let inside = crate::surface_untrim::face_point(&piece, 0)?;
+        if body.point_lies_on_face(0, inside, tol)?.is_none() {
+            pieces.push(piece);
+        }
+    }
+    Ok(pieces)
 }
 
 /// Whether side `side` of face `f`, grown past edge `e`, may run on free past its end at record
