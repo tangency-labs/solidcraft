@@ -1,0 +1,1 @@
+blend: the G2 corner patch spaces its stations along each side's length and fills with a weaker fairness only when the strongest cannot, so a box corner of three Curvature fillets builds and other G2 corners move slightly

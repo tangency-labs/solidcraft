@@ -23,7 +23,8 @@
 //!
 //!   Each row is weighed to a length on the grid's scale (the G1 rows times a cell, the G2 rows
 //!   times a cell squared), and the heights minimise their squared misfit plus a small multiple
-//!   of the thin-plate energy ([`FAIRNESS`]), which decides what the conditions leave free.
+//!   of the thin-plate energy ([`FAIRNESS`]), which decides what the conditions leave free: the
+//!   strongest that fills the loop.
 //! - **At a corner** of the loop the two faces' conditions meet, and where their curvatures
 //!   across the corner differ (a round ending on a plane: the round's section has the round's
 //!   curvature where it reaches the plane, which is flat across its own curve) no surface is G2
@@ -36,7 +37,9 @@
 //!   and hold everywhere else. G1 rows fade likewise from a corner whose faces' tangent planes
 //!   disagree (`clash`), where no surface is G1 to both.
 //! - **Grids** of 4 to [`MAX_MATCHED_SPANS`] spans across the box's longer side are tried in turn,
-//!   with denser sampling when a grid's cells are finer than twice the stations' step: the first
+//!   with denser sampling when a grid's cells are finer than twice the stations' step (the
+//!   stations spaced evenly along each side's length, not its parameter, and each side given
+//!   stations in proportion to its length, so the step is even round the loop): the first
 //!   whose surface is within `tol` of every station, whose normal is within `angle_tol` of the
 //!   face's at every G1/G2 station clear of clashing corners, and whose normal curvature across
 //!   the loop is within `curvature_tol` of the face's at every G2 station clear of the corners'
@@ -58,17 +61,31 @@ use cad_values::Vec3;
 pub const MAX_MATCHED_SPANS: usize = 128;
 /// Fewest spans (the first grid tried).
 const MIN_SPANS: usize = 4;
+/// Stations of a side's [`ArcMap`] (even parameters, both ends).
+const ARC_SAMPLES: usize = 64;
+/// Fitted stations on the loop's longest side in the first round, and fewest on any side; the
+/// others get theirs in proportion to their length. Each round doubles them.
+const FIRST_PER_SIDE: usize = 16;
+const MIN_PER_SIDE: usize = 4;
 /// The share of the run from a corner to the next over which the conditions the corner cannot
 /// hold fade in.
 pub const FADE_SHARE: f64 = 0.15;
-/// The thin-plate energy's weight per fitted station: a thousand times
-/// [`crate::fill::fill_loop`]'s. Its fill only passes through points, which leave the inside to
-/// the energy alone; here the slope and curvature rows also act a little way inside the loop,
-/// and with the weaker energy they pull the surface up past a plane it is G2 to, a millimetre or
-/// two in from the plane's curve (by 0.06 at a box corner's r5 rounds set back 8). This weight
-/// keeps it under the plane but where it passes from a round's curvature to the plane's, and
-/// costs the loop little (2e-5 mm, 0.025° and 4e-4 per mm there).
-const FAIRNESS: f64 = 1e3 * SMOOTHNESS;
+/// The thin-plate energy's weights per fitted station, tried in turn (every grid at one before
+/// the next): a thousand, three hundred and a hundred times [`crate::fill::fill_loop`]'s. Its
+/// fill only passes through points, which leave the inside to the energy alone; here the slope
+/// and curvature rows also act a little way inside the loop, and with a weaker energy they pull
+/// the surface up past a plane it is G2 to, a millimetre or two in from the plane's curve (by
+/// 0.06 at a box corner's r5 rounds set back 8 at `fill_loop`'s own). A thousand times keeps it
+/// under the plane but where it passes from a round's curvature to the plane's (by under 1e-4 r
+/// at the corner of three rounds of radius r set back 1.5 to 3 r), and costs the loop little;
+/// but it holds the surface flatter than the faces' curvature asks where curvature-continuous
+/// rounds meet: at a box corner of three of them (set back 1.5 r) it missed the rounds'
+/// curvature by 1.02 times its tolerance (0.5% of 1/r) on the finest grid, at every radius,
+/// where three hundred times meets it to 0.7 of the tolerance on 64 spans (a hundred times, to
+/// 0.4) and rises past the planes by about 2e-6 r. The weaker energies rise further at long
+/// setbacks (four hundred times, by 5.4e-4 r set back 2.4 r), so only a loop the stronger cannot
+/// fill is filled with them.
+const FAIRNESS: [f64; 3] = [1e3 * SMOOTHNESS, 300.0 * SMOOTHNESS, 100.0 * SMOOTHNESS];
 /// A face beside the loop whose normal is closer than this cosine to square with the plane's
 /// stands along the plane's normal: the height field cannot be tangent to it.
 const MIN_NORMAL_COS: f64 = 0.05;
@@ -120,48 +137,80 @@ pub fn fill_matched(
     if !(positive(spec.tol) && positive(spec.angle_tol) && positive(spec.curvature_tol)) {
         return invalid("the fill tolerances must be positive");
     }
-    let mut sample = |ts: &[f64]| -> SplineResult<Vec<Vec<Station>>> {
-        (0..sides)
-            .map(|k| {
-                let got = stations(k, ts).map_err(SplineError::Invalid)?;
-                if got.len() == ts.len() && got.iter().all(finite_station) {
-                    Ok(got)
-                } else {
-                    Err(SplineError::Invalid(format!("side {k} has no finite stations")))
-                }
-            })
-            .collect()
+    let mut sample = |k: usize, ts: &[f64]| -> SplineResult<Vec<Station>> {
+        let got = stations(k, ts).map_err(SplineError::Invalid)?;
+        if got.len() == ts.len() && got.iter().all(finite_station) {
+            Ok(got)
+        } else {
+            Err(SplineError::Invalid(format!("side {k} has no finite stations")))
+        }
     };
-    let mut per = 16usize;
-    let mut fit = sample(&(0..per).map(|i| i as f64 / per as f64).collect::<Vec<_>>())?;
+    // Each side's stations are spaced evenly along it, not in its parameter, and each side gets
+    // stations in proportion to its length: the grid waits for the stations' largest step, so
+    // a side whose parameter runs unevenly, or a short side sampled as finely as a long one,
+    // would spend the sampling where the grid does not need it.
+    let maps: Vec<ArcMap> = (0..sides)
+        .map(|k| {
+            let ts: Vec<f64> = (0..=ARC_SAMPLES).map(|i| i as f64 / ARC_SAMPLES as f64).collect();
+            sample(k, &ts).map(|st| ArcMap::new(&ts, &st))
+        })
+        .collect::<SplineResult<_>>()?;
+    let longest = maps.iter().map(|m| m.length).fold(0.0f64, f64::max);
+    let mut per: Vec<usize> = maps
+        .iter()
+        .map(|m| {
+            let share = if longest > 0.0 { m.length / longest } else { 1.0 };
+            ((FIRST_PER_SIDE as f64 * share).ceil() as usize).clamp(MIN_PER_SIDE, FIRST_PER_SIDE)
+        })
+        .collect();
+    let mut at = |k: usize, n: usize, offset: f64| -> SplineResult<Vec<Station>> {
+        let map = maps.get(k).ok_or_else(|| SplineError::Invalid("side".into()))?;
+        sample(k, &(0..n).map(|i| map.parameter((i as f64 + offset) / n as f64)).collect::<Vec<_>>())
+    };
+    // Each round's stations, sampled once: the fitted and the checked per side. A round's
+    // stations, side by side, are the next round's fitted ones.
+    let mut rounds: Vec<[Vec<Vec<Station>>; 2]> = Vec::new();
     let mut best = Shortfall::default();
-    let mut level = MIN_SPANS;
-    loop {
-        let check = sample(&(0..per).map(|i| (i as f64 + 0.5) / per as f64).collect::<Vec<_>>())?;
-        // The loop in order: fitted and checked stations alternating, side by side.
-        let mut all: Vec<(Station, bool)> = Vec::with_capacity(2 * per * sides);
-        for (f, c) in fit.iter().zip(&check) {
-            for (a, b) in f.iter().zip(c) {
-                all.push((*a, true));
-                all.push((*b, false));
+    for &fairness in &FAIRNESS {
+        let mut level = MIN_SPANS;
+        for round in 0usize.. {
+            if rounds.len() <= round {
+                let fit: Vec<Vec<Station>> = match rounds.last() {
+                    None => per.iter().enumerate().map(|(k, &n)| at(k, n, 0.0)).collect::<SplineResult<_>>()?,
+                    Some([f, c]) => {
+                        if 2 * f.iter().map(Vec::len).sum::<usize>() * 2 > MAX_LOOP_POINTS {
+                            break;
+                        }
+                        for n in &mut per {
+                            *n *= 2;
+                        }
+                        f.iter().zip(c).map(|(f, c)| f.iter().zip(c).flat_map(|(a, b)| [*a, *b]).collect()).collect()
+                    }
+                };
+                let check: Vec<Vec<Station>> = per.iter().enumerate().map(|(k, &n)| at(k, n, 0.5)).collect::<SplineResult<_>>()?;
+                rounds.push([fit, check]);
+            }
+            let Some([fit, check]) = rounds.get(round) else { break };
+            // The loop in order: fitted and checked stations alternating, side by side.
+            let mut all: Vec<(Station, bool)> = Vec::with_capacity(2 * fit.iter().map(Vec::len).sum::<usize>());
+            for (f, c) in fit.iter().zip(check) {
+                for (a, b) in f.iter().zip(c) {
+                    all.push((*a, true));
+                    all.push((*b, false));
+                }
+            }
+            match fit_round(&all, spec, level, fairness)? {
+                Round::Done(fill) => return Ok(*fill),
+                Round::Denser(s, at) => {
+                    best = best.min(s);
+                    level = at;
+                }
+                Round::Exhausted(s) => {
+                    best = best.min(s);
+                    break;
+                }
             }
         }
-        match fit_round(&all, spec, level)? {
-            Round::Done(fill) => return Ok(*fill),
-            Round::Denser(s, at) => {
-                best = best.min(s);
-                level = at;
-            }
-            Round::Exhausted(s) => {
-                best = best.min(s);
-                break;
-            }
-        }
-        if all.len() * 2 > MAX_LOOP_POINTS {
-            break;
-        }
-        fit = fit.iter().zip(&check).map(|(f, c)| f.iter().zip(c).flat_map(|(a, b)| [*a, *b]).collect()).collect();
-        per *= 2;
     }
     Err(SplineError::Unsupported(format!(
         "filling this loop with one surface meeting its neighbours: the closest fit stays {:e} off the loop (tolerance {:e}), turns {:.4}° from \
@@ -177,6 +226,52 @@ pub fn fill_matched(
 
 fn finite_station(s: &Station) -> bool {
     s.p.is_finite() && s.across.is_none_or(|a| a.leave.is_finite() && a.normal.is_finite() && a.bend.is_none_or(|b| b.is_finite()))
+}
+
+/// A side's parameter against its length: chords through stations at even parameters, so
+/// [`ArcMap::parameter`] of an even share of the length is a station spaced evenly along the side
+/// (to the chords' accuracy, which is all the spacing needs). 0 maps to 0 exactly, so a corner
+/// station stays one.
+struct ArcMap {
+    /// The parameters sampled, increasing from 0 to 1.
+    t: Vec<f64>,
+    /// The share of the side's length up to each, from 0 to 1, never decreasing.
+    s: Vec<f64>,
+    length: f64,
+}
+
+impl ArcMap {
+    fn new(ts: &[f64], stations: &[Station]) -> ArcMap {
+        let mut s = Vec::with_capacity(ts.len());
+        let mut total = 0.0f64;
+        for (k, st) in stations.iter().enumerate() {
+            if let Some(prev) = k.checked_sub(1).and_then(|j| stations.get(j)) {
+                total += prev.p.dist(st.p);
+            }
+            s.push(total);
+        }
+        if total > 0.0 && total.is_finite() {
+            for x in &mut s {
+                *x /= total;
+            }
+            ArcMap { t: ts.to_vec(), s, length: total }
+        } else {
+            // No length to share: the parameter as it is.
+            ArcMap { t: ts.to_vec(), s: ts.to_vec(), length: 0.0 }
+        }
+    }
+
+    /// The parameter at `share` of the side's length.
+    fn parameter(&self, share: f64) -> f64 {
+        if !(share > 0.0) {
+            return 0.0;
+        }
+        let i = self.s.partition_point(|&x| x < share).clamp(1, self.s.len().saturating_sub(1).max(1));
+        let (Some(&s0), Some(&s1), Some(&t0), Some(&t1)) = (self.s.get(i - 1), self.s.get(i), self.t.get(i - 1), self.t.get(i)) else {
+            return share;
+        };
+        if s1 > s0 { t0 + (t1 - t0) * ((share - s0) / (s1 - s0)).clamp(0.0, 1.0) } else { t1 }
+    }
 }
 
 /// How close a grid came.
@@ -315,7 +410,7 @@ fn derivatives(grid: &Grid, heights: &[f64], q: [f64; 2]) -> Option<[f64; 6]> {
 }
 
 /// One grid's fit of the rows: the normal equations of the weighed rows and the energy.
-fn solve(grid: &Grid, rows: &[Row], cell: f64) -> SplineResult<Vec<f64>> {
+fn solve(grid: &Grid, rows: &[Row], cell: f64, fairness: f64) -> SplineResult<Vec<f64>> {
     let [cu, cv] = grid.count;
     let n = cu * cv;
     let mut band = Band::new(n, 3 * cu + 3)?;
@@ -380,7 +475,7 @@ fn solve(grid: &Grid, rows: &[Row], cell: f64) -> SplineResult<Vec<f64>> {
             }
         }
     }
-    let lambda = FAIRNESS * fitted as f64 / n as f64 * grid.cell(0) * grid.cell(1);
+    let lambda = fairness * fitted as f64 / n as f64 * grid.cell(0) * grid.cell(1);
     grid.add_energy(&mut band, lambda);
     band.solve(rhs).map_err(Into::into)
 }
@@ -422,7 +517,7 @@ fn achieved(grid: &Grid, heights: &[f64], rows: &[Row], f: &LoopFrame) -> Spline
 }
 
 /// One round: the grids from `level` up, on these stations.
-fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize) -> SplineResult<Round> {
+fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize, fairness: f64) -> SplineResult<Round> {
     let fitted: Vec<Vec3> = all.iter().filter(|(_, f)| *f).map(|(s, _)| s.p).collect();
     let frame = loop_frame(&fitted)?;
     let points: Vec<Vec3> = all.iter().map(|(s, _)| s.p).collect();
@@ -466,7 +561,7 @@ fn fit_round(all: &[(Station, bool)], spec: &MatchedSpec, level: usize) -> Splin
         }
         let grid = Grid::new(spans, lo, hi);
         let cell = grid.cell(0).max(grid.cell(1));
-        let heights = solve(&grid, &rows, cell)?;
+        let heights = solve(&grid, &rows, cell, fairness)?;
         let [dev, ang, ang_all, cur, cur_all] = achieved(&grid, &heights, &rows, &frame)?;
         let s = Shortfall { deviation: dev, angle: ang, curvature: cur };
         best = best.min(s);

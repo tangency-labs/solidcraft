@@ -1491,6 +1491,7 @@ mod component_frames;
 mod curvature_radius;
 mod curved_seam_round;
 mod flush_join_loft;
+mod g2_corner;
 mod gltf_import;
 mod import_component;
 mod kernel_pool;

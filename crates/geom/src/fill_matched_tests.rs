@@ -186,3 +186,75 @@ fn a_setback_g2_fill_stays_under_its_planes() {
         assert!(over < 1e-3, "set back {s}: {over}");
     }
 }
+
+/// The hole of [`setback_hole`] with each side's parameter run unevenly (`t³`, crowded at its
+/// start: a spline edge's parameter seldom runs with its length). The stations are spaced along
+/// the sides' length, not their parameter, so the fill is nearly the one the even parameter
+/// gives: the same grid and number of stations, and a surface within 2e-4 r of it (the stations
+/// differ by the chords' error in the spacing, which the fit's freedom inside the loop takes up;
+/// 4.5e-4 measured). Sampled by parameter, the crowded loop took twice the stations and a
+/// surface 0.02 away.
+#[test]
+fn an_unevenly_parametrised_loop_is_sampled_along_its_length() {
+    let even = fill_matched(6, &mut setback_hole(5.0, 8.0, true), &spec()).unwrap();
+    let mut inner = setback_hole(5.0, 8.0, true);
+    let mut crowded = move |k: usize, ts: &[f64]| -> Result<Vec<Station>, String> {
+        let cubed: Vec<f64> = ts.iter().map(|t| t * t * t).collect();
+        inner(k, &cubed)
+    };
+    let uneven = fill_matched(6, &mut crowded, &spec()).unwrap();
+    eprintln!("even {:?} {} stations, uneven {:?} {} stations", even.spans, even.stations, uneven.spans, uneven.stations);
+    assert_eq!((even.spans, even.stations), (uneven.spans, uneven.stations));
+    let [du, dv] = even.fill.surface.domain();
+    let mut apart = 0.0f64;
+    for i in 0..=20 {
+        for j in 0..=20 {
+            let u = (du[0] + (du[1] - du[0]) * i as f64 / 20.0).min(du[1]);
+            let v = (dv[0] + (dv[1] - dv[0]) * j as f64 / 20.0).min(dv[1]);
+            let p = even.fill.surface.eval(u, v).unwrap();
+            let d = p - uneven.fill.origin;
+            let q = uneven.fill.surface.eval(d.dot(uneven.fill.axes[0]), d.dot(uneven.fill.axes[1]));
+            if let Ok(q) = q {
+                apart = apart.max((p - q).dot(uneven.fill.normal).abs());
+            }
+        }
+    }
+    eprintln!("apart {apart:.2e}");
+    assert!(apart < 1e-3, "{apart}");
+}
+
+/// The G2 fill at radii 1 to 8 set back 1.5 r (the default), 2.4 r and 3 r (long setbacks, whose
+/// sides on the faces are up to twice as long as the rounds' sections): within the tolerances, the
+/// curvature's scaled with 1/r (half a percent of the rounds' 1/r), and under the planes it meets
+/// but by under 2e-4 r where it passes from a round's curvature to the plane's.
+#[test]
+fn a_setback_g2_fill_holds_at_every_radius_and_long_setbacks() {
+    for r in [1.0, 2.0, 3.0, 5.0, 8.0] {
+        for s in [1.5 * r, 2.4 * r, 3.0 * r] {
+            let spec = MatchedSpec { tol: TOL, angle_tol: ANGLE, curvature_tol: 5e-3 / r };
+            let f = fill_matched(6, &mut setback_hole(r, s, true), &spec).unwrap();
+            let over = over_the_planes(&f, r, s);
+            eprintln!(
+                "r {r} set back {s}: spans {:?}, {} stations, curvature {:.2e}, over the planes {over:.2e}",
+                f.spans, f.stations, f.curvature_mismatch
+            );
+            assert!(f.fill.deviation <= TOL && f.normal_deviation <= ANGLE && f.curvature_mismatch <= 5e-3 / r);
+            assert!(over < 2e-4 * r, "r {r} set back {s}: {over}");
+        }
+    }
+}
+
+/// Asked for the curvature closer than the strongest fairness meets it on any grid (set back 2.2 r,
+/// a thousand times `fill_loop`'s energy meets the rounds' curvature to 3.9e-4 at r5, three
+/// hundred times to 2.3e-4), the hole is filled with a weaker energy, not refused, and stays under
+/// the planes but by under 2e-4 r.
+#[test]
+fn a_loop_the_strongest_fairness_cannot_fill_is_filled_with_a_weaker_one() {
+    let (r, s) = (5.0, 11.0);
+    let spec = MatchedSpec { tol: TOL, angle_tol: ANGLE, curvature_tol: 3e-4 };
+    let f = fill_matched(6, &mut setback_hole(r, s, true), &spec).unwrap();
+    let over = over_the_planes(&f, r, s);
+    eprintln!("weaker: spans {:?}, curvature {:.2e}, over the planes {over:.2e}", f.spans, f.curvature_mismatch);
+    assert!(f.curvature_mismatch <= 3e-4 && f.fill.deviation <= TOL && f.normal_deviation <= ANGLE);
+    assert!(over < 2e-4 * r, "{over}");
+}
