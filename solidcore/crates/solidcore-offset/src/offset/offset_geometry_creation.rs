@@ -4029,6 +4029,17 @@ struct TrimGap {
     above: Option<f64>,
 }
 
+/// Neighbour across a collapsed face recorded while collecting edge trim candidates.
+#[derive(Clone, Copy)]
+pub(crate) struct CollapsedAcross<O> {
+    /// Original edge use on the surviving face beyond the collapsed face.
+    pub(crate) across: O,
+    /// Offset edge use corresponding to `across`.
+    pub(crate) off_across: O,
+    /// Distance from the base vertex to the nearer original endpoint of `across`.
+    pub(crate) span: f64,
+}
+
 /// Not upstream: bounds on how far the UV curve `uv` on the plane `surface` lies from the 3D line
 /// `c3` ([`TrimGap`]); `None` where the surface is not a plane, `c3` is not a line, the line's ends
 /// are not apart, or an evaluation is not finite. Each end of `uv` is put on the plane as the
@@ -6102,6 +6113,7 @@ impl OffsetGeometryCreation {
 
             // Let's first try to take care of start vertex of pBaseEdgeuse
             let mut off_adj_eus: Vec<O> = Vec::new(); // list of
+            let mut collapsed_across: Vec<CollapsedAcross<O>> = Vec::new();
             let mut tan_eus: Vec<O> = Vec::new(); // list of NextEdgeuses between tangent faces
             let mut tan_uvs: Vec<Option<O>> = Vec::new(); // list of BaseCurve UVTrimCurves when NextEdgeuse is a tangent sector
 
@@ -6133,6 +6145,7 @@ impl OffsetGeometryCreation {
                         &mut tan_eus,
                         &mut tan_uvs,
                         &mut off_adj_eus,
+                        &mut collapsed_across,
                     )?;
                 }
 
@@ -6163,6 +6176,7 @@ impl OffsetGeometryCreation {
                             &mut tan_eus,
                             &mut tan_uvs,
                             &mut off_adj_eus,
+                            &mut collapsed_across,
                         )?;
                     }
                 }
@@ -6195,6 +6209,7 @@ impl OffsetGeometryCreation {
                         &mut tan_eus,
                         &mut tan_uvs,
                         &mut off_adj_eus,
+                        &mut collapsed_across,
                     )?;
                 }
 
@@ -6225,6 +6240,7 @@ impl OffsetGeometryCreation {
                             &mut tan_eus,
                             &mut tan_uvs,
                             &mut off_adj_eus,
+                            &mut collapsed_across,
                         )?;
                     }
                 }
@@ -6328,6 +6344,7 @@ impl OffsetGeometryCreation {
                 tan_eus.clear();
                 tan_uvs.clear();
                 off_adj_eus.clear();
+                collapsed_across.clear();
             }
 
             let genuine_pair = match other_base_edgeuse {
@@ -6669,9 +6686,9 @@ impl OffsetGeometryCreation {
             // (WR-666) each adjacent face's candidates in `solutions`
             let mut face_solutions: Vec<(usize, usize)> = Vec::new();
             let mut crossing_surfaces = Vec::new();
-            // (not upstream, #3495) the adjacent faces' extended surfaces that cut the curve
-            // nowhere
-            let mut uncut: Vec<(O, Extent2d)> = Vec::new();
+            // The adjacent faces' extended surfaces that cut the curve nowhere,
+            // together with any span across a collapsed face to that neighbour.
+            let mut uncut: Vec<(O, Extent2d, f64)> = Vec::new();
             for &off_adj_eu in &off_adj_eus {
                 let f = brep
                     .edgeuse_face(off_adj_eu)?
@@ -6684,6 +6701,12 @@ impl OffsetGeometryCreation {
 
                 // Extend pF->Surface
                 last_face = Some(f);
+                let mut collapsed_span = 0.0_f64;
+                for entry in &collapsed_across {
+                    if brep.edgeuse_face(entry.off_across)? == Some(f) {
+                        collapsed_span = collapsed_span.max(entry.span);
+                    }
+                }
                 let tol_3d = brep.brep_tolerance(f)?;
                 let f_surface = brep
                     .face_surface(f)?
@@ -6703,7 +6726,7 @@ impl OffsetGeometryCreation {
                     tol_3d,
                 ))?
                 else {
-                    uncut.push((ext_surface, ext_domain));
+                    uncut.push((ext_surface, ext_domain, collapsed_span));
                     continue;
                 };
 
@@ -6786,7 +6809,7 @@ impl OffsetGeometryCreation {
                 }
                 if let Some(&(lo, hi)) = face_solutions.last() {
                     if lo == hi {
-                        uncut.push((ext_surface, ext_domain));
+                        uncut.push((ext_surface, ext_domain, collapsed_span));
                     } else {
                         crossing_surfaces.push((lo..hi, (ext_surface, ext_domain)));
                     }
@@ -6809,6 +6832,21 @@ impl OffsetGeometryCreation {
                 solutions = ends;
                 face_solutions.clear();
                 crossing_surfaces.clear();
+            }
+
+            // Across a collapsed face whose rails are already mated, when the
+            // face beyond meets this offset curve tangentially (no transversal
+            // cut), use the mated rail's corner vertex where it lies on this
+            // curve within tolerance.
+            if solutions.is_empty() && !collapsed_across.is_empty() {
+                self.mated_collapsed_rail_ends(
+                    k,
+                    brep,
+                    curve_3d,
+                    mark,
+                    &collapsed_across,
+                    &mut solutions,
+                )?;
             }
 
             let mut found = false;
@@ -7668,7 +7706,7 @@ impl OffsetGeometryCreation {
         executive: &mut impl OffsetExecutive<O>,
         edgeuses: [Option<O>; 2],
         curve_3d: O,
-        uncut: &[(O, Extent2d)],
+        uncut: &[(O, Extent2d, f64)],
         drops: &SolutionArray<O>,
         tol: f64,
     ) -> Result<Option<SolutionArray<O>>> {
@@ -7701,9 +7739,9 @@ impl OffsetGeometryCreation {
         let [(s1, d1), (s2, d2)] = &own[..] else {
             return Ok(None);
         };
-        let reach = self.offset_distance().abs();
+        let base_reach = self.offset_distance().abs();
         let mut best: Option<(f64, Point3)> = None;
-        for (ext, domain) in uncut {
+        for (ext, domain, collapsed_span) in uncut {
             let s3 = surface_of(brep, *ext)?.clone();
             let (found, sss) = s1.local_surface_surface_intersect_xyz::<NoObject>(
                 k, d1, s2, d2, &s3, domain, from, None,
@@ -7713,7 +7751,7 @@ impl OffsetGeometryCreation {
             }
             let at = s1.evaluate_point(k, Point2::new(sss.start.param(0)?, sss.start.param(1)?))?;
             let moved = distance(at, from);
-            if moved <= reach && best.is_none_or(|(d, _)| moved < d) {
+            if moved <= base_reach + *collapsed_span && best.is_none_or(|(d, _)| moved < d) {
                 best = Some((moved, at));
             }
         }
@@ -8051,6 +8089,7 @@ impl OffsetGeometryCreation {
         tan_eus: &mut Vec<O>,
         tan_uvs: &mut Vec<Option<O>>,
         off_adj_eus: &mut Vec<O>,
+        collapsed_across: &mut Vec<CollapsedAcross<O>>,
     ) -> Result<()> {
         // Not upstream (WR-346): across a collapsed face, trim to the extended surface
         // of the face beyond it.
@@ -8060,7 +8099,13 @@ impl OffsetGeometryCreation {
                 self.edgeuse_across_collapsed_face(k, brep, &*executive, radial, Some(base_vertex))?
             {
                 if let Some(off_across) = executive.offset_edgeuse(across) {
+                    let span = Self::collapsed_across_span(brep, base_vertex, across)?;
                     off_adj_eus.push(off_across);
+                    collapsed_across.push(CollapsedAcross {
+                        across,
+                        off_across,
+                        span,
+                    });
                 }
                 return Ok(());
             }
@@ -8092,6 +8137,84 @@ impl OffsetGeometryCreation {
                     .ok_or(dangling("edge use without radial"))?;
                 if let Some(off_adj_eu) = executive.offset_edgeuse(adj_eu) {
                     off_adj_eus.push(off_adj_eu);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Distance from `base_vertex` to the nearer original endpoint of `across`, the
+    /// surviving rail on the far side of a collapsed face.
+    pub(crate) fn collapsed_across_span<O: ClassObject + SolutionObject>(
+        brep: &impl OffsetBrep<O>,
+        base_vertex: O,
+        across: O,
+    ) -> Result<f64> {
+        let base_pt = brep.vertex_point(base_vertex)?;
+        let Some(v0) = brep.edgeuse_vertex(across)? else {
+            return Ok(0.0);
+        };
+        let mut span = distance(base_pt, brep.vertex_point(v0)?);
+        if let Some(edge) = brep.edgeuse_edge(across)? {
+            if let Some(v1) = brep.edge_other_vertex(edge, v0)? {
+                let d1 = distance(base_pt, brep.vertex_point(v1)?);
+                if d1 < span {
+                    span = d1;
+                }
+            }
+        }
+        Ok(span)
+    }
+
+    /// When a face beyond a collapsed face meets `curve_3d` tangentially with no
+    /// transversal cut, checks whether the already-mated offset rail across that
+    /// collapsed face has an endpoint lying on `curve_3d` within tolerance.
+    pub(crate) fn mated_collapsed_rail_ends<O: ClassObject + SolutionObject>(
+        &self,
+        k: &Kernel,
+        brep: &mut impl OffsetBrep<O>,
+        curve_3d: O,
+        mark: MarkType,
+        collapsed_across: &[CollapsedAcross<O>],
+        solutions: &mut SolutionArray<O>,
+    ) -> Result<()> {
+        let tol_3d = self.this_approx_tol_3d * 10.0;
+        let mut seen_edges: Vec<O> = Vec::new();
+        for entry in collapsed_across {
+            if !brep.edgeuse_is_marked(k, entry.across, mark)? {
+                continue;
+            }
+            let across_mate = brep
+                .edgeuse_mate(entry.across)?
+                .ok_or(dangling("edge use without mate"))?;
+            if !brep.edgeuse_is_marked(k, across_mate, mark)? {
+                continue;
+            }
+            let off_edge = brep
+                .edgeuse_edge(entry.off_across)?
+                .ok_or(dangling("edge use without edge"))?;
+            if seen_edges.contains(&off_edge) {
+                continue;
+            }
+            seen_edges.push(off_edge);
+            let v0 = brep
+                .edgeuse_vertex(entry.off_across)?
+                .ok_or(dangling("edge use without vertex"))?;
+            let v1 = brep.edge_other_vertex(off_edge, v0)?;
+            for v in [Some(v0), v1].into_iter().flatten() {
+                let point = brep.vertex_point(v)?;
+                let sols2 = Self::point_solve(
+                    k,
+                    brep,
+                    curve_3d,
+                    SolverOperation::Minimize,
+                    point,
+                    tol_3d,
+                    Some(tol_3d),
+                    SolutionRequested::All,
+                )?;
+                if !sols2.is_empty() {
+                    solutions.append(&sols2);
                 }
             }
         }
