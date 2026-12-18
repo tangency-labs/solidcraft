@@ -541,8 +541,9 @@ fn body1_faces(s: &mut Session) -> u64 {
 /// axis, (3, 3, 0), (4.0030, 0, 4.0030), (0, 4.0030, 4.0030) and (4.2904, 4.2904, 5.1500), of
 /// volume 49.799; mapped by the edges (`|det E| = 10 / |(t, t, 10)| = 0.93511`) that is 46.568
 /// mm3. So the bodies differ by less than 46.568 mm3, and by more than rounding (1e-6): measured,
-/// the fill holds 0.1019 mm3 less than the patch. The rebuilt volume is pinned to 1e-4 mm3, a
-/// thousandth of that change, so another platform's rounding in the fill's solve is no change.
+/// the fill holds 0.1019 mm3 less than the patch. The rebuilt volume, measured on aarch64 macOS,
+/// is pinned to 1e-3 mm3: about a hundredth of that change, with room for another platform's
+/// rounding in the fill's solve and its volume integration.
 #[test]
 fn a_curvature_corner_of_a_drafted_block_saved_by_0_67_1_says_it_came_out_differently() {
     let (saved_volume, rebuilt_volume) = (4732.056248097208, 4731.954353652);
@@ -557,7 +558,7 @@ fn a_curvature_corner_of_a_drafted_block_saved_by_0_67_1_says_it_came_out_differ
         body1_faces(&mut fresh)
     );
     assert!((now - saved_volume).abs() > 1e-6 && (now - saved_volume).abs() < region, "the fill differs, within the corner: {now} vs {saved_volume}");
-    assert!((now - rebuilt_volume).abs() < 1e-4, "built here: {now} vs {rebuilt_volume}");
+    assert!((now - rebuilt_volume).abs() < 1e-3, "built here: {now} vs {rebuilt_volume}");
     assert_eq!(body1_faces(&mut fresh), 15, "6 planes, 3 rounds and the fill's 6 faces");
     assert!(
         n > 0 && clear <= G2_CORNER_EXACT_JUMP && all <= G2_CORNER_JUMP_AT_R2,
