@@ -9846,8 +9846,10 @@ impl Document {
             Some(u) => u.trim().to_string(),
             None => next.infer_unit(expr_s),
         };
+        let mut is_model = false;
         match next.params.iter_mut().find(|p| p.name == name) {
             Some(p) => {
+                is_model = p.model;
                 p.expr = expr_s.trim().to_string();
                 if let Some(u) = unit {
                     p.unit = u.trim().to_string();
@@ -9869,7 +9871,9 @@ impl Document {
                 })
             }
         }
-        next.user_parameter_groups.bind(name, namespace);
+        if !is_model {
+            next.user_parameter_groups.bind(name, namespace);
+        }
         let (_, errors) = next.param_values();
         if let Some(e) = errors.get(name) {
             return Err(DocError::Expr(e.clone()));

@@ -899,11 +899,10 @@ pub(super) fn run_group_action(app: &mut SolveApp, d: &mut ParamsDialog, all: &[
         && let Ok(tree) = app.session.doc.user_parameter_groups.tree()
     {
         let paths: BTreeMap<_, _> = tree.into_iter().map(|(g, path, _)| (g.id, path)).collect();
-        // An explicitly qualified draft can name an otherwise empty namespace.
+        // An explicitly qualified draft can name an otherwise empty or bound namespace.
         // Its old path is still in the dialog until the next listing refresh.
         if d.adding
-            && d.new_group.is_none()
-            && let Some((prefix, leaf)) = d.new_name.rsplit_once('.')
+            && let Some((prefix, leaf)) = d.new_name.trim().rsplit_once('.')
             && let Some((id, _)) = d.group_paths.iter().find(|(_, path)| path.as_str() == prefix)
             && let Some(path) = paths.get(id)
             && path != prefix
@@ -966,6 +965,7 @@ pub(super) fn edit_group_name(ctx: &egui::Context, d: &mut ParamsDialog) {
         });
     } else if closed || action == ui_kit::Action::Cancel {
         d.group_name = None;
+        d.group_action = None;
         d.error = None;
     }
 }

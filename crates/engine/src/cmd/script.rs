@@ -418,6 +418,54 @@ fn millimetre_lengths(p: &mut Value, fields: impl IntoIterator<Item = (&'static 
     }
 }
 
+/// Pick a temporary flat staging alias for `original` that fits within the 4,096-byte formula
+/// limit across all dependent expressions, even when `_p0` is already taken.
+fn stage_alias_rename(staged: &mut Document, original: &str, index: usize) -> Result<String> {
+    const CHARS: &[u8] = b"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_";
+    let mut try_alias = |cand: &str| -> Option<String> {
+        if staged.flat_parameter_name_problem(cand).is_some() || staged.has_parameter(cand) || staged.is_driven_param(cand) {
+            return None;
+        }
+        staged.rename_param(original, cand).ok().map(|_| cand.to_string())
+    };
+    let preferred = format!("_p{index}");
+    if let Some(alias) = try_alias(&preferred) {
+        return Ok(alias);
+    }
+    for k in 0..10 {
+        let cand = format!("_p{k}");
+        if let Some(alias) = try_alias(&cand) {
+            return Ok(alias);
+        }
+    }
+    for &c in CHARS {
+        let cand = format!("_{}", char::from(c));
+        if let Some(alias) = try_alias(&cand) {
+            return Ok(alias);
+        }
+    }
+    for c in ('A'..='Z').chain('a'..='z') {
+        if matches!(c, 'e' | 'E' | 't') {
+            continue;
+        }
+        let cand = c.to_string();
+        if let Some(alias) = try_alias(&cand) {
+            return Ok(alias);
+        }
+    }
+    for &a in CHARS {
+        for &b in CHARS {
+            let cand = format!("_{}{}", char::from(a), char::from(b));
+            if let Some(alias) = try_alias(&cand) {
+                return Ok(alias);
+            }
+        }
+    }
+    let fallback = staged.free_param_name(&preferred);
+    staged.rename_param(original, &fallback)?;
+    Ok(fallback)
+}
+
 fn step(command: &str, params: Value) -> Value {
     serde_json::to_value(ScriptStep { command: command.to_string(), params }).unwrap_or_default()
 }
@@ -692,8 +740,7 @@ fn timeline_steps(
             let mut staged = doc.clone();
             let mut restore = Vec::new();
             for p in doc.params.iter().filter(|p| !p.model && doc.user_parameter_groups.membership(&p.name).is_some_and(|id| late.contains(&id))) {
-                let alias = staged.free_param_name(&format!("_p{}", restore.len()));
-                staged.rename_param(&p.name, &alias)?;
+                let alias = stage_alias_rename(&mut staged, &p.name, restore.len())?;
                 restore.push(step("parameters.rename", json!({"name":alias,"new_name":p.name})));
             }
             let (mut steps, omissions) = timeline_steps(&staged, has_body, own, required_ns, false)?;
@@ -707,13 +754,10 @@ fn timeline_steps(
     // has to let each one evaluate).
     let mut known: BTreeSet<String> = BTreeSet::new();
     let mut pending: Vec<&Param> = doc.params.iter().filter(|p| !p.model).collect();
-    let flush = |pending: &mut Vec<&Param>, known: &mut BTreeSet<String>, namespace_ids: &BTreeMap<u64, u64>, out: &mut Vec<Value>| {
+    let flush = |pending: &mut Vec<&Param>, known: &mut BTreeSet<String>, ready_ns: &BTreeMap<u64, u64>, out: &mut Vec<Value>| {
         while let Some(i) = pending.iter().position(|p| {
-            let ns_ready = doc
-                .user_parameter_groups
-                .membership(&p.name)
-                .filter(|gid| required_ns.contains(gid))
-                .is_none_or(|gid| namespace_ids.contains_key(&gid));
+            let ns_ready =
+                doc.user_parameter_groups.membership(&p.name).filter(|gid| required_ns.contains(gid)).is_none_or(|gid| ready_ns.contains_key(&gid));
             ns_ready && expr::references(&p.expr).iter().all(|r| known.contains(r))
         }) {
             let p = pending.remove(i);
@@ -730,19 +774,40 @@ fn timeline_steps(
             known.insert(p.name.clone());
         }
     };
+    let mut req_by_id = req_tree.clone();
+    req_by_id.sort_by_key(|g| g.id);
+    let mut used_temp_ns: BTreeSet<String> = doc.user_parameter_groups.groups().iter().map(|g| g.name.clone()).collect();
+    let mut next_temp_ns = || -> String {
+        for k in 0u64..u64::MAX {
+            let cand = format!("_ns{k}");
+            if Document::param_name_problem(&cand).is_none()
+                && !doc.has_parameter(&cand)
+                && !doc.is_driven_param(&cand)
+                && !used_temp_ns.contains(&cand)
+            {
+                used_temp_ns.insert(cand.clone());
+                return cand;
+            }
+        }
+        String::from("_ns")
+    };
     let mut sim_next = 1u64;
-    let mut namespace_ids: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut created_ns: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut ready_ns: BTreeMap<u64, u64> = BTreeMap::new();
+    let mut deferred_parent: BTreeSet<u64> = BTreeSet::new();
     let mut used_ns_ids: BTreeSet<u64> = BTreeSet::new();
     let emit_namespace = |g: &solidcraft_doc::UserParameterGroup,
+                          parent: Option<u64>,
+                          emitted_name: &str,
                           sim_next: &mut u64,
-                          namespace_ids: &mut BTreeMap<u64, u64>,
+                          created_ns: &mut BTreeMap<u64, u64>,
                           used_ns_ids: &mut BTreeSet<u64>,
-                          out: &mut Vec<Value>| {
-        if namespace_ids.contains_key(&g.id) {
-            return;
+                          out: &mut Vec<Value>|
+     -> u64 {
+        if let Some(&existing) = created_ns.get(&g.id) {
+            return existing;
         }
-        let parent = g.parent.and_then(|id| namespace_ids.get(&id).copied());
-        let mut params = json!({"name": g.name, "namespace": true, "parent": parent});
+        let mut params = json!({"name": emitted_name, "namespace": true, "parent": parent});
         let replay_id = if interleaved && g.id >= *sim_next {
             // Preserve gaps and the next implicit constructor's counter position.
             if g.id != *sim_next {
@@ -776,9 +841,24 @@ fn timeline_steps(
             id
         };
         out.push(step("parameters.group.create", params));
-        namespace_ids.insert(g.id, replay_id);
+        created_ns.insert(g.id, replay_id);
         used_ns_ids.insert(replay_id);
+        replay_id
     };
+    let reparent_ready =
+        |created_ns: &BTreeMap<u64, u64>, ready_ns: &mut BTreeMap<u64, u64>, deferred_parent: &mut BTreeSet<u64>, out: &mut Vec<Value>| {
+            for g in &req_tree {
+                if deferred_parent.contains(&g.id)
+                    && let Some(parent_orig) = g.parent
+                    && let Some(&parent_replay) = ready_ns.get(&parent_orig)
+                    && let Some(&child_replay) = created_ns.get(&g.id)
+                {
+                    out.push(step("parameters.group.rename", json!({"group": child_replay, "name": g.name, "parent": parent_replay})));
+                    deferred_parent.remove(&g.id);
+                    ready_ns.insert(g.id, child_replay);
+                }
+            }
+        };
     // The ids a replay gives the components and occurrences (deleted steps
     // leave gaps its allocator does not cross), and the identification colour
     // number its component creations hand out.
@@ -786,18 +866,48 @@ fn timeline_steps(
     let mut occ_map: BTreeMap<u64, u64> = BTreeMap::new();
     let mut color_index = 0u64;
     for (idx, (event_id, event)) in events.iter().enumerate() {
-        for g in &req_tree {
-            if !namespace_ids.contains_key(&g.id)
-                && (earliest_needed.get(&g.id).copied() == Some(idx) || g.id < *event_id)
-                && g.parent.is_none_or(|p| namespace_ids.contains_key(&p))
-            {
-                emit_namespace(g, &mut sim_next, &mut namespace_ids, &mut used_ns_ids, &mut out);
+        if interleaved {
+            for g in &req_by_id {
+                if !created_ns.contains_key(&g.id) && (earliest_needed.get(&g.id).copied() == Some(idx) || g.id < *event_id) {
+                    match g.parent {
+                        None => {
+                            let replay_id = emit_namespace(g, None, &g.name, &mut sim_next, &mut created_ns, &mut used_ns_ids, &mut out);
+                            ready_ns.insert(g.id, replay_id);
+                            reparent_ready(&created_ns, &mut ready_ns, &mut deferred_parent, &mut out);
+                        }
+                        Some(p) if ready_ns.contains_key(&p) => {
+                            let parent_replay = ready_ns.get(&p).copied();
+                            let replay_id = emit_namespace(g, parent_replay, &g.name, &mut sim_next, &mut created_ns, &mut used_ns_ids, &mut out);
+                            ready_ns.insert(g.id, replay_id);
+                            reparent_ready(&created_ns, &mut ready_ns, &mut deferred_parent, &mut out);
+                        }
+                        Some(_) => {
+                            // A child moved beneath a newer parent keeps its earlier slot by
+                            // creating a temporary root namespace, then reparenting once the parent exists.
+                            let temp = next_temp_ns();
+                            emit_namespace(g, None, &temp, &mut sim_next, &mut created_ns, &mut used_ns_ids, &mut out);
+                            deferred_parent.insert(g.id);
+                        }
+                    }
+                }
+            }
+            reparent_ready(&created_ns, &mut ready_ns, &mut deferred_parent, &mut out);
+        } else {
+            for g in &req_tree {
+                if !created_ns.contains_key(&g.id)
+                    && (earliest_needed.get(&g.id).copied() == Some(idx) || g.id < *event_id)
+                    && g.parent.is_none_or(|p| ready_ns.contains_key(&p))
+                {
+                    let parent_replay = g.parent.and_then(|p| ready_ns.get(&p).copied());
+                    let replay_id = emit_namespace(g, parent_replay, &g.name, &mut sim_next, &mut created_ns, &mut used_ns_ids, &mut out);
+                    ready_ns.insert(g.id, replay_id);
+                }
             }
         }
         match event {
             Event::Feature(f) => {
                 sim_next = sim_next.max(f.id.saturating_add(1));
-                flush(&mut pending, &mut known, &namespace_ids, &mut out);
+                flush(&mut pending, &mut known, &ready_ns, &mut out);
                 // The feature keeps its id; its references follow the items to
                 // the ids the replay gives them.
                 let mut feature = serde_json::to_value(f).map_err(|e| EngineError::Other(e.to_string()))?;
@@ -966,10 +1076,38 @@ fn timeline_steps(
             }
         }
     }
-    for g in &req_tree {
-        emit_namespace(g, &mut sim_next, &mut namespace_ids, &mut used_ns_ids, &mut out);
+    if interleaved {
+        for g in &req_by_id {
+            if !created_ns.contains_key(&g.id) {
+                match g.parent {
+                    None => {
+                        let replay_id = emit_namespace(g, None, &g.name, &mut sim_next, &mut created_ns, &mut used_ns_ids, &mut out);
+                        ready_ns.insert(g.id, replay_id);
+                        reparent_ready(&created_ns, &mut ready_ns, &mut deferred_parent, &mut out);
+                    }
+                    Some(p) if ready_ns.contains_key(&p) => {
+                        let parent_replay = ready_ns.get(&p).copied();
+                        let replay_id = emit_namespace(g, parent_replay, &g.name, &mut sim_next, &mut created_ns, &mut used_ns_ids, &mut out);
+                        ready_ns.insert(g.id, replay_id);
+                        reparent_ready(&created_ns, &mut ready_ns, &mut deferred_parent, &mut out);
+                    }
+                    Some(_) => {
+                        let temp = next_temp_ns();
+                        emit_namespace(g, None, &temp, &mut sim_next, &mut created_ns, &mut used_ns_ids, &mut out);
+                        deferred_parent.insert(g.id);
+                    }
+                }
+            }
+        }
+        reparent_ready(&created_ns, &mut ready_ns, &mut deferred_parent, &mut out);
+    } else {
+        for g in &req_tree {
+            let parent_replay = g.parent.and_then(|p| ready_ns.get(&p).copied());
+            let replay_id = emit_namespace(g, parent_replay, &g.name, &mut sim_next, &mut created_ns, &mut used_ns_ids, &mut out);
+            ready_ns.insert(g.id, replay_id);
+        }
     }
-    flush(&mut pending, &mut known, &namespace_ids, &mut out);
+    flush(&mut pending, &mut known, &ready_ns, &mut out);
     if let Some(p) = pending.first() {
         return Err(EngineError::Other(format!(
             "parameter `{}` refers to a parameter this design does not define (or to itself): fix it before exporting a script",

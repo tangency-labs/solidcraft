@@ -506,7 +506,9 @@ pub(crate) fn cancel_on_escape(app: &mut SolveApp, ctx: &egui::Context) -> bool 
         && (d.group_name.is_some() || d.redesign.naming.is_some() || d.redesign.demote.is_some())
         && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
-        d.group_name = None;
+        if d.group_name.take().is_some() {
+            d.group_action = None;
+        }
         d.redesign.naming = None;
         d.redesign.demote = None;
         d.renaming = None;
@@ -564,6 +566,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let sort = d.sort;
     // The modal owns Enter before the underlying parameter table consumes it.
     redesign::edit_group_name(ctx, &mut d);
+    let group_modal = d.group_name.is_some().then(|| ["dialog:ok", "dialog:cancel", "dialog:close"].map(|id| (id, crate::scenario::rect_of(id))));
     ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     let viewport = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
     if !viewport.is_finite() || !viewport.is_positive() {
@@ -677,6 +680,15 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     if let Some(rect) = crate::scenario::rect_of("dialog:header") {
         crate::scenario::publish_handle("params:title", rect.center());
+    }
+    if let Some(modal) = group_modal
+        && d.group_name.is_some()
+    {
+        for (id, rect) in modal {
+            if let Some(rect) = rect {
+                crate::scenario::publish_target(id, rect);
+            }
+        }
     }
     if d.sort != sort {
         let chosen = d.sort;
@@ -5928,5 +5940,96 @@ mod tests {
         assert_eq!(d.applying.get("c.note").map(String::as_str), Some("'Val ' + number(c.n, 0)"), "built applying draft must rewrite");
         assert_eq!(d.applying.get("span").map(String::as_str), Some("c.n * 3"), "numeric applying draft must rewrite");
         h.app.params = Some(d);
+    }
+
+    #[test]
+    fn namespace_rename_reconciles_qualified_bound_add_draft_and_preserves_bare_leaf() {
+        let mut h = redesign_model();
+        let ns = h.app.run("parameters.group.create", json!({"name": "a", "namespace": true})).unwrap()["group"]["id"].as_u64().unwrap();
+        let mut d = h.app.params.take().unwrap();
+        let _ = redesign::listed(&mut h.app, &mut d);
+
+        // Explicitly qualified draft inside a bound namespace follows the parent rename.
+        d.adding = true;
+        d.new_group = Some(ns);
+        d.new_name = "a.gap".into();
+        d.new_expr = "5 mm".into();
+        redesign::run_group_action(&mut h.app, &mut d, &[], "parameters.group.rename", json!({"group": ns, "name": "b"}));
+        assert_eq!(d.new_name, "b.gap");
+        add_parameter(&mut h.app, &d, "mm").unwrap();
+        assert_eq!(h.app.session.doc.param("b.gap").unwrap().expr, "5 mm");
+
+        // Bare leaf drafts stay bare and resolve against the renamed namespace on submit.
+        let _ = redesign::listed(&mut h.app, &mut d);
+        d.adding = true;
+        d.new_group = Some(ns);
+        d.new_name = "leaf".into();
+        d.new_expr = "6 mm".into();
+        redesign::run_group_action(&mut h.app, &mut d, &[], "parameters.group.rename", json!({"group": ns, "name": "c"}));
+        assert_eq!(d.new_name, "leaf");
+        assert_eq!(draft_name(&h.app, d.new_group, &d.new_name), "c.leaf");
+        h.app.params = Some(d);
+    }
+
+    #[test]
+    fn cancelling_group_prompt_while_busy_clears_queued_group_action() {
+        for how in ["escape", "cancel", "close"] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.home.open = false;
+            h.call("ui.resize", json!({"width": 1200, "height": 900}));
+            let ns = h.app.run("parameters.group.create", json!({"name": "a", "namespace": true})).unwrap()["group"]["id"].as_u64().unwrap();
+            h.app.run("parameters.add", json!({"name": "a.w", "expression": "10 mm"})).unwrap();
+            h.app.start("parameters.change");
+            h.frames(4);
+
+            // Open the rename prompt, enter a new name, simulate an in-flight worker, and submit Save.
+            h.step(&json!({"click": {"handle": format!("params:user-group:{ns}")}, "button": "right"})).unwrap();
+            h.frames(2);
+            h.step(&json!({"click": {"handle": "menu:rename"}})).unwrap();
+            h.frames(2);
+            h.step(&json!({"click": {"handle": "params:user-group:name"}})).unwrap();
+            h.call("ui.key", json!({"key": "A", "cmd": true}));
+            h.call("ui.text", json!({"text": "b"}));
+            let (job, hold) = crate::deferred::Deferred::held("parameters.change");
+            h.app.deferred = Some(job);
+            h.app.params.as_mut().unwrap().applying.insert("a.w".into(), "12 mm".into());
+            h.call("ui.key", json!({"key": "Enter"}));
+            h.frames(2);
+
+            {
+                let d = h.app.params.as_ref().unwrap();
+                assert!(d.group_name.is_some(), "{how}: prompt stays open while worker is busy");
+                assert!(d.group_action.is_some(), "{how}: rename action is queued");
+            }
+
+            match how {
+                "escape" => {
+                    h.call("ui.key", json!({"key": "Escape"}));
+                }
+                "cancel" => {
+                    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+                }
+                "close" => {
+                    h.step(&json!({"click": {"handle": "dialog:close"}})).unwrap();
+                }
+                _ => unreachable!(),
+            }
+            h.frames(2);
+
+            {
+                let d = h.app.params.as_mut().unwrap();
+                assert!(d.group_name.is_none(), "{how}: prompt closes on cancel");
+                assert!(d.group_action.is_none(), "{how}: queued action cleared on cancel");
+                d.applying.clear();
+            }
+            h.app.deferred = None;
+            drop(hold);
+            h.frames(3);
+            assert_eq!(
+                h.app.session.doc.user_parameter_groups.group(ns).unwrap().name,
+                "a",
+                "{how}: cancelled rename must not execute once worker settles"
+            );
+        }
     }
 }

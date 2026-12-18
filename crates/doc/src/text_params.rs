@@ -396,6 +396,12 @@ pub fn eval_with_numbers(s: &str, lookup: &dyn Fn(&str, Show) -> Result<String>,
     Ok(out)
 }
 
+/// Classify whether `input` builds text from parameters against a known namespace map.
+pub(crate) fn builds_text_in(input: &str, namespaces: &BTreeMap<String, u64>) -> bool {
+    is_built(input)
+        && (!input.contains('.') || references(input).iter().all(|n| !n.contains('.') || crate::params::qualified_group(n, namespaces).is_ok()))
+}
+
 impl Document {
     /// Only opt into dotted words in a namespace that exists in this design.
     /// Stored parameters retain their explicit built flag across edits and reloads.
@@ -493,13 +499,30 @@ impl Document {
     /// Set text parameter `name` to `text` (as typed: [`unquote`]), adding it when new.
     pub fn set_text_param(&mut self, name: &str, text: &str, comment: Option<&str>) -> Result<()> {
         let namespace = self.user_parameter_namespace(name)?;
+        let built = self.builds_text(text);
+        self.set_text_param_resolved(name, text, comment, namespace, built)
+    }
+
+    pub(crate) fn set_text_param_with_namespaces(
+        &mut self,
+        name: &str,
+        text: &str,
+        comment: Option<&str>,
+        roots: &std::collections::HashSet<String>,
+        namespaces: &BTreeMap<String, u64>,
+    ) -> Result<()> {
+        let namespace = crate::params::user_parameter_namespace_with(name, roots, namespaces)?;
+        let built = builds_text_in(text, namespaces);
+        self.set_text_param_resolved(name, text, comment, namespace, built)
+    }
+
+    fn set_text_param_resolved(&mut self, name: &str, text: &str, comment: Option<&str>, namespace: Option<u64>, built: bool) -> Result<()> {
         if text.len() > MAX_LEN {
             return Err(DocError::Expr("text too long".into()));
         }
         if comment.is_some_and(|c| c.len() > 4096) {
             return Err(DocError::Invalid("comment too long".into()));
         }
-        let built = self.builds_text(text);
         let text = if built { text.trim().to_string() } else { unquote(text) };
         if let Some(p) = self.text_params.iter_mut().find(|p| p.name == name) {
             p.text = text;

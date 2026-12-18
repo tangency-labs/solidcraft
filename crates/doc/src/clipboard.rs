@@ -198,25 +198,10 @@ fn mapped_name(n: &mut String, names: &BTreeMap<String, String>) {
 
 /// Simultaneous generated-parameter substitution: map values may themselves be old keys.
 pub fn clone_expression(source: &str, parameters: &BTreeMap<String, String>) -> String {
-    // Only the names the expression uses: each substitution below is checked against every new
-    // name, so a paste of thousands of inputs would otherwise compare millions of names for each
-    // expression, most of which name nothing.
-    let used = crate::expr::references(source);
-    let parameters: Vec<(&String, &String)> = parameters.iter().filter(|(old, _)| used.contains(old)).collect();
-    let mut result = source.to_string();
-    let mut temporary = Vec::new();
-    for (index, (old, new)) in parameters.iter().enumerate() {
-        let mut token = format!("__clone_reference_{index}");
-        while source.contains(&token) || parameters.iter().any(|(_, n)| **n == token) {
-            token.push('_');
-        }
-        result = crate::expr::rename_reference(&result, old, &token);
-        temporary.push((token, new));
+    if parameters.is_empty() {
+        return source.to_string();
     }
-    for (token, new) in temporary {
-        result = crate::expr::rename_reference(&result, &token, new);
-    }
-    result
+    crate::expr::rename_references(source, &|name| parameters.get(name).map(String::as_str))
 }
 
 /// The occurrence IDs allocated for a component copy and the root of the copied subtree.
@@ -1029,6 +1014,15 @@ fn checked_link(source: &solidcraft_sketch::LinkSource, depth: usize) -> crate::
 #[cfg(test)]
 mod clone_tests {
     use super::*;
+
+    #[test]
+    fn namespace_copy_substitutes_once_even_at_the_expression_limit() {
+        let map = BTreeMap::from([("q.w".into(), "q_w".into()), ("q_w".into(), "q.w".into())]);
+        let spaces = " ".repeat(4089);
+        let source = format!("q.w{spaces}+q_w");
+        assert_eq!(source.len(), 4096);
+        assert_eq!(clone_expression(&source, &map), format!("q_w{spaces}+q.w"));
+    }
 
     #[test]
     fn remapping_in_place_keeps_mirror_datum_and_distinguishes_body_and_feature_sources() {
