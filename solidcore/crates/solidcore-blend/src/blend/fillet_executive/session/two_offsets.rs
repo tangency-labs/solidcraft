@@ -575,7 +575,7 @@ impl FilletSession<'_> {
         second: &[f64],
         generators: &[FilletSurfaceGenerator],
     ) -> Result<()> {
-        self.prepare_two_offsets(k, edges, first, second, generators, &[])
+        self.prepare_two_offsets(k, edges, first, second, generators, &[], &[])
     }
 
     fn prepare_two_offsets(
@@ -586,6 +586,7 @@ impl FilletSession<'_> {
         second: &[f64],
         generators: &[FilletSurfaceGenerator],
         chamfers: &[Option<ChamferDefinition>],
+        on_curves: &[bool],
     ) -> Result<()> {
         check_lists(
             OP,
@@ -634,7 +635,7 @@ impl FilletSession<'_> {
             let r1 = value(OP, first, index)?;
             let angle = 20.0 * (crate::math::PI / 180.0);
             let solver = if chamfer
-                .and_then(ChamferDefinition::constant_setback)
+                .and_then(ChamferDefinition::station_setbacks)
                 .is_some()
             {
                 // The constant-distance solver seeds a radius of chord / sqrt(2).
@@ -671,6 +672,8 @@ impl FilletSession<'_> {
                     }
                 }
                 retained.base_mut().chamfer = Some(definition);
+                retained.base_mut().chamfer_on_curves =
+                    on_curves.get(index).copied().unwrap_or(false);
                 self.prepare_closed_chamfer_supports(k, id, solver)?;
             }
             self.load_solver(k, solver)?;
@@ -1128,7 +1131,24 @@ impl FilletSession<'_> {
             // beyond tolerance (for example, a rim crossing from a flat face onto rounds,
             // #30528) — solve the offset at each station so every edge keeps its setback
             // and meets its neighbours at their common wedge.
-            let equal_chamfer = uniform && matches!(size, ChamferSize::Distances([a, b]) if a == b);
+            // two distances, equal or not (T-7073): each held at every station where the
+            // wedge varies, wherever every edge of the chain has positive offsets for them (two
+            // setbacks that differ at a wedge sharper than `acos(smaller/larger)` put one
+            // offset at or below 0, where no ball touches both feet, #31223: there the chain
+            // keeps its one offset)
+            let equal_chamfer = uniform
+                && match size {
+                    ChamferSize::Distances([a, b]) if a == b => true,
+                    ChamferSize::Distances(_) => on_chain.iter().all(|&other| {
+                        wedges.get(other).copied().is_some_and(|w| {
+                            matches!(
+                                ChamferDefinition::new(size, w).and_then(|c| c.offsets()),
+                                Ok([r1, r2]) if r1 > 0.0 && r2 > 0.0
+                            )
+                        })
+                    }),
+                    _ => false,
+                };
             let mut varying_chain = conflicting_planes;
             if !conic
                 && equal_chamfer
@@ -1312,6 +1332,14 @@ impl FilletSession<'_> {
                                 })?;
                                 Some((c, along_first))
                             }
+                            chamfer_section::Section::NoChamfer(_) if conic => {
+                                // a two-distance round's conic stands on the same section: with
+                                // no chamfer of these sizes there, the straight section's would
+                                // be another round, built without a word (3 on a bored ball and
+                                // 0.1 down its bore came out 3% off, its conic out of the ball).
+                                // Refused.
+                                return Err(size_invalid(id));
+                            }
                             chamfer_section::Section::NoChamfer(_) => {
                                 let landing = chamfer_section::blocked_by(wedge, bends, size)
                                     .zip(asked.offsets().ok())
@@ -1368,6 +1396,7 @@ impl FilletSession<'_> {
                 .map(|(_, r)| r)
         };
         let mut chamfers = Vec::new();
+        let mut on_curves = Vec::new();
         let mut first = Vec::new();
         let mut second = Vec::new();
         for (index, &id) in edges.iter().enumerate() {
@@ -1389,6 +1418,7 @@ impl FilletSession<'_> {
                 first.push(d);
                 second.push(d);
                 chamfers.push(None);
+                on_curves.push(false);
                 continue;
             };
             let whole_chain = chain_takes_curved(
@@ -1397,10 +1427,11 @@ impl FilletSession<'_> {
                     .map(curved_offsets),
                 chain_tol,
             );
-            let chamfer = match curved {
-                Some((c, _)) if whole_chain && !stationwise => c,
-                _ => straight,
+            let (chamfer, on_curve) = match curved {
+                Some((c, _)) if whole_chain && !stationwise => (c, true),
+                _ => (straight, false),
             };
+            on_curves.push(on_curve);
             let [r1, r2] = chamfer.offsets().map_err(|_| size_invalid(id))?;
             // A negative offset (an acute wedge with unequal setbacks, #31223) puts the
             // offsets' meeting point past one face; the conic takes it (`tangent_conic`
@@ -1421,7 +1452,15 @@ impl FilletSession<'_> {
             }));
         }
         let offsets: Vec<[f64; 2]> = first.iter().zip(&second).map(|(&a, &b)| [a, b]).collect();
-        self.prepare_two_offsets(k, edges, &first, &second, &[generator], &chamfers)?;
+        self.prepare_two_offsets(
+            k,
+            edges,
+            &first,
+            &second,
+            &[generator],
+            &chamfers,
+            &on_curves,
+        )?;
         self.objects.knife_chamfers.extend(knives);
         Ok(offsets)
     }

@@ -545,6 +545,29 @@ impl ContactGeometry {
         self.pairs.retain(|(a, b, _, _)| !excluded.iter().any(|&(x, y)| (under(*a, x) && under(*b, y)) || (under(*a, y) && under(*b, x))));
     }
 
+    /// Leaves out the pairs of bodies `intended` gives a reason for (declared intended: for the
+    /// session, or saved in the design, #32248), and returns each with the reason. `intended`
+    /// takes each body as its name in its component and the occurrence path it is placed
+    /// through, and answers with the two bodies' world names and the reason.
+    pub(super) fn set_aside(
+        &mut self,
+        intended: impl Fn((&str, &[u64]), (&str, &[u64])) -> Option<(String, String, String)>,
+    ) -> Vec<(String, String, String)> {
+        let bodies = &self.bodies;
+        let mut out = Vec::new();
+        self.pairs.retain(|(a, b, _, _)| {
+            let (Some(x), Some(y)) = (bodies.get(*a), bodies.get(*b)) else { return true };
+            match intended((&x.name, &x.path), (&y.name, &y.path)) {
+                Some(found) => {
+                    out.push(found);
+                    false
+                }
+                None => true,
+            }
+        });
+        out
+    }
+
     /// The occurrence path (ids, from the top) body `i` is placed through.
     pub(super) fn body_path(&self, i: usize) -> &[u64] {
         self.bodies.get(i).map_or(&[], |b| b.path.as_slice())
