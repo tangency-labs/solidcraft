@@ -264,10 +264,11 @@ pub trait Curves: Backend {
         end: Option<[f64; 3]>,
     ) -> Result<(Curve, f64), CurveRefused>;
     /// `source` rebuilt as a clamped spline of `degree` on `[0, 1]` through its ends, from degree 2
-    /// leaving and reaching them along its own tangents (a closed curve closes tangent): with as
-    /// few control points as keep it within `tolerance` at every parameter, at most `most`, or
-    /// with no tolerance with `most` of them; and the certified bound of how far it is from
-    /// `source`. Refused for a rational source, whose refit has no certified bound yet.
+    /// leaving and reaching them along its own tangents: with the fewest control points the
+    /// kernel's halving search needs to keep it within `tolerance` at every parameter, at most
+    /// `most`, or with no tolerance with `most` of them; and the certified bound of how far it is
+    /// from `source`. Refused for a rational source, whose refit has no certified bound yet, and
+    /// for a closed source curvature-continuous at its seam, which would come back only tangent.
     fn rebuild_spline(&self, source: SplineSource<'_>, degree: usize, tolerance: Option<f64>, most: usize) -> Result<RebuiltSpline, CurveRefused>;
     /// Splines through `p` (closed when `periodic`), each at most `limit` points.
     fn fit_splines(&self, p: &[Vec2], periodic: bool, limit: usize) -> Result<Vec<PlanarSpline>, CurveRefused>;

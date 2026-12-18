@@ -442,8 +442,9 @@ fn rebuilt(
     Ok(record_of(&unit).map(|c| (c, bound)))
 }
 
-/// `curve` (a clamped spline) rebuilt as a clamped spline of `degree` on `[0, 1]` with as few
-/// control points as keep it within `tolerance` of `curve` at every parameter, at most `most`;
+/// `curve` (a clamped spline) rebuilt as a clamped spline of `degree` on `[0, 1]` with the
+/// fewest control points the halving search needs to keep it within `tolerance` of `curve` at
+/// every parameter, at most `most`;
 /// or, with no tolerance, with `most` control points; and the kernel's certified bound of how
 /// far it is from `curve`. The kernel's halving search makes both ([`refit_within`],
 /// [`refit_to_count`]): least squares on simple knots through `curve`'s two ends, the span with
