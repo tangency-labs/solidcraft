@@ -531,6 +531,12 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
     {
         return Ok((built, None));
     }
+    // the same corner from outside: an edge or butt weld fills the notch between the walls' ends
+    if matches!(s.weld_type.as_str(), "edge" | "butt")
+        && let Some(built) = notch_fill(s, parts)
+    {
+        return Ok((built, None));
+    }
     if let Some((name, halves, split)) = one_part_halves(s, parts) {
         let mut all: Vec<(&str, &Body)> = parts.iter().copied().filter(|(n, _)| *n != name).collect();
         all.extend(halves.iter().map(|(n, b)| (n.as_str(), b)));
@@ -620,6 +626,81 @@ fn planes_fillet(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<BuiltWeld>
     let length = t1 - t0;
     let (start, end) = if dot(cross(u1, y), d) > 0.0 { (0.0, length) } else { (-length, 0.0) };
     let body = extrude_planar_regions(&frame, &[section], start, end).ok()?;
+    Some(BuiltWeld { bodies: vec![body], notices: vec![WeldNotice::PathLength { length }] })
+}
+
+/// An outside corner weld on a notched corner of one part (a folded box whose two walls stop
+/// short of each other's outer faces): the notch between the walls' flat end faces filled flush
+/// with the walls' outer faces, along the stretch both end faces span. The picks are the two end
+/// faces, or an edge of each wall's end (of the faces round each edge, the pair making the
+/// smallest notch is taken). `None` where the picks are not two of one part, or no pair of
+/// their flat faces bounds a notch.
+/// shortcut: flush, whole (no convex face, lengths, From/To or end shapes); upgrade when a
+/// notched corner is welded with a face or in lengths.
+fn notch_fill(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<BuiltWeld> {
+    let picks: Vec<Picked> = ["line", "area", "groove"].iter().filter_map(|k| picked(s, k, parts).ok()).flatten().collect();
+    let [a, b] = picks[..] else { return None };
+    if a.part != b.part {
+        return None;
+    }
+    let body = parts[a.part].1;
+    let edges = body.edge_faces_and_points();
+    let faces = |p: &Picked| -> Vec<usize> {
+        if p.edge { edges.get(p.index).map_or(Vec::new(), |(fs, _)| fs.iter().map(|&f| f as usize).collect()) } else { vec![p.index] }
+    };
+    let points = |f: usize| -> Vec<[f64; 3]> {
+        edges.iter().filter(|(fs, _)| fs.contains(&(f as u32))).flat_map(|(_, ps)| ps.iter().map(|v| [v.x, v.y, v.z])).collect()
+    };
+    let normal = |f: usize| body.face_plane_normal(f).ok().flatten().map(|n| n.value);
+    let range = |ps: &[[f64; 3]], n: [f64; 3]| {
+        let ts = ps.iter().map(|p| dot(*p, n));
+        (ts.clone().fold(f64::INFINITY, f64::min), ts.fold(f64::NEG_INFINITY, f64::max))
+    };
+    // each candidate: (area, the notch's bounds along each end face's normal, the stretch along the corner, the normals)
+    let mut best: Option<(f64, [f64; 4], [f64; 2], [[f64; 3]; 3])> = None;
+    for fa in faces(&a) {
+        for fb in faces(&b) {
+            let (Some(na), Some(nb)) = (normal(fa), normal(fb)) else { continue };
+            let Some(d) = vunit(cross(na, nb)) else { continue };
+            let (pa, pb) = (points(fa), points(fb));
+            if pa.is_empty() || pb.is_empty() {
+                continue;
+            }
+            // from each end face's plane out to the other wall's outer face
+            let ((ha, _), (_, ma)) = (range(&pa, na), range(&pb, na));
+            let ((hb, _), (_, mb)) = (range(&pb, nb), range(&pa, nb));
+            // a wall reaching past the other's end leaves no gap: no notch
+            if ma - ha < 1e-6 || mb - hb < 1e-6 || range(&pb, na).0 < ha - 1e-6 || range(&pa, nb).0 < hb - 1e-6 {
+                continue;
+            }
+            let ((lo1, hi1), (lo2, hi2)) = (range(&pa, d), range(&pb, d));
+            let (t0, t1) = (lo1.max(lo2), hi1.min(hi2));
+            if t1 - t0 < 1e-6 {
+                continue;
+            }
+            let area = (ma - ha) * (mb - hb);
+            if best.as_ref().is_none_or(|(x, ..)| area < *x) {
+                best = Some((area, [ha, ma, hb, mb], [t0, t1], [na, nb, d]));
+            }
+        }
+    }
+    let (_, [ha, ma, hb, mb], [t0, t1], [na, nb, d]) = best?;
+    // the point at `alpha` along na, `beta` along nb, `t` along d
+    let den = dot(na, cross(nb, d));
+    let at = |alpha: f64, beta: f64| vscale(vadd(vadd(vscale(cross(nb, d), alpha), vscale(cross(d, na), beta)), vscale(cross(na, nb), t0)), 1.0 / den);
+    let origin = at(ha, hb);
+    let y = vunit(vsub(nb, vscale(na, dot(na, nb))))?;
+    let flat = |p: [f64; 3]| Vec2::new(dot(vsub(p, origin), na), dot(vsub(p, origin), y));
+    let mut corners = [at(ha, hb), at(ma, hb), at(ma, mb), at(ha, mb)].map(flat);
+    let area = (corners[1].x - corners[0].x) * (corners[2].y - corners[0].y) - (corners[2].x - corners[0].x) * (corners[1].y - corners[0].y);
+    if area < 0.0 {
+        corners.reverse();
+    }
+    let section = Region2 { outer: Loop2::polygon(&corners), holes: Vec::new() };
+    let frame = Plane { origin: Vec3::from(origin), x: Vec3::from(na), y: Vec3::from(y) };
+    // the frame's normal (x × y) runs along d: na × nb is d's own direction
+    let length = t1 - t0;
+    let body = extrude_planar_regions(&frame, &[section], 0.0, length).ok()?;
     Some(BuiltWeld { bodies: vec![body], notices: vec![WeldNotice::PathLength { length }] })
 }
 

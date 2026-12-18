@@ -378,6 +378,35 @@ fn a_fillet_in_the_corner_seam_of_one_folded_part_builds() {
     }
 }
 
+/// The same notched corner welded from outside: an edge weld on the walls' two end faces, or on
+/// an outer edge of each wall's end, and a butt weld on their inner edges, each fill the notch
+/// square flush with the walls' outer faces, up the seam (SM01).
+#[test]
+fn an_outside_weld_on_the_notched_corner_of_one_folded_part_fills_the_notch() {
+    let union = |a: Body, b: Body| solidcraft_kernel::boolean(&a, &b, BoolOp::Union).unwrap().unwrap();
+    let base = block([0.0, 0.0, 0.0], [60.0, 60.0, 2.0]);
+    let front = block([2.14, 0.0, 2.0], [60.0, 2.0, 40.0]);
+    let side = block([0.0, 2.14, 2.0], [2.0, 60.0, 40.0]);
+    let tray = union(union(base, front), side);
+    let on_face = |p: [f64; 3]| face("tray", tray.nearest_face(p.into()).unwrap().1, p);
+    let on_edge = |p: [f64; 3]| edge_pick("tray", tray.nearest_edge(p.into(), 1e-3).unwrap().unwrap().0, p);
+    let cases = [
+        ("edge", "line", vec![on_face([2.14, 1.0, 20.0]), on_face([1.0, 2.14, 20.0])]),
+        ("edge", "line", vec![on_edge([2.14, 0.0, 20.0]), on_edge([0.0, 2.14, 20.0])]),
+        ("butt", "groove", vec![on_edge([2.14, 2.0, 20.0]), on_edge([2.0, 2.14, 20.0])]),
+    ];
+    for (kind, group, picks) in cases {
+        let size: &[(&str, f64)] = if kind == "butt" { &[("h", 1.0)] } else { &[] };
+        let s = saved(kind, size, vec![(group, picks)], |_| {});
+        let beads = built(&s, &[("tray", &tray)]);
+        assert_eq!(beads.len(), 1, "{kind}: one fill");
+        let r = beads[0].exact_bounds().unwrap();
+        let near = |x: f64, want: f64| (x - want).abs() < 1e-3;
+        assert!(near(r.min.x, 0.0) && near(r.min.y, 0.0) && near(r.max.x, 2.14) && near(r.max.y, 2.14), "{kind}: the notch square: {r:?}");
+        assert!(near(r.min.z, 2.0) && near(r.max.z, 40.0), "{kind}: up the seam: {r:?}");
+    }
+}
+
 /// T264: a 20 × 6 tab through a slot 0.3 wider all round, 3 mm out on top, its four sides and the
 /// plate's top picked: one fillet across the clearance round the tab, its corners wrapped (the
 /// legs-2.5 triangle along 52 mm and turned a quarter round each corner, 178.862 mm³).
