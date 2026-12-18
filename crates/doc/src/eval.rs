@@ -38102,7 +38102,7 @@ mod display_preparation_tests {
     }
 
     /// The time [`ModelState::warm_display`] takes on a scene as a design opens:
-    /// `SOLIDCRAFT_SCALE_PARTS` plates with 20 holes (default 10), each placed
+    /// `SOLIDCRAFT_SCALE_PARTS` plates with `SOLIDCRAFT_SCALE_HOLES` holes (default 10 plates, 20 holes), each placed
     /// `SOLIDCRAFT_SCALE_COPIES` times side by side (default 30), and `SOLIDCRAFT_SCALE_SIMPLE`
     /// simple parts (default 150). Before: the cold bodies in body order; after: one copy of each
     /// part first. `SOLIDCRAFT_WARM_ORDER=old` or `new` times one side only, else both, alternated,
@@ -38114,6 +38114,7 @@ mod display_preparation_tests {
     fn bench_warm_display_with_copies() {
         let var = |name: &str, default: usize| std::env::var(name).ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
         let (parts, copies, simple) = (var("SOLIDCRAFT_SCALE_PARTS", 10), var("SOLIDCRAFT_SCALE_COPIES", 30), var("SOLIDCRAFT_SCALE_SIMPLE", 150));
+        let holes = var("SOLIDCRAFT_SCALE_HOLES", 20);
         let passes = var("SOLIDCRAFT_SCALE_PASSES", 5).max(1);
         let (old, new): (fn(&ModelState), fn(&ModelState)) = (warm_display_in_body_order, warm_display_now);
         let sides = match std::env::var("SOLIDCRAFT_WARM_ORDER").unwrap_or_default().trim() {
@@ -38129,7 +38130,7 @@ mod display_preparation_tests {
             }
             for side in turn {
                 let (name, warm) = sides[side];
-                let scene = open_scene(parts, 20, copies, simple);
+                let scene = open_scene(parts, holes, copies, simple);
                 let started = std::time::Instant::now();
                 warm(&scene);
                 let ms = started.elapsed().as_secs_f64() * 1e3;
