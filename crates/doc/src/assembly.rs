@@ -1086,7 +1086,7 @@ impl Document {
                     && occurrences.iter().enumerate().all(|(i, copy)| {
                         i.checked_div(each)
                             .and_then(|s| sources.get(s))
-                            .is_some_and(|src| by_id.get(src).is_some() && by_id.get(src) == by_id.get(copy))
+                            .is_some_and(|src| by_id.contains_key(src) && by_id.get(src) == by_id.get(copy))
                     });
                 if lines_up {
                     let mut seen = std::collections::HashSet::new();
