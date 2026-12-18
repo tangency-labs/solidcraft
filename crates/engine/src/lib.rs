@@ -13,6 +13,7 @@ pub mod apps;
 pub mod batch_failing;
 pub mod batch_params;
 pub mod batch_preflight;
+pub mod browser_ahead;
 pub mod browser_find;
 pub mod capture;
 pub mod cmd;
@@ -1162,6 +1163,16 @@ impl Ahead {
     /// [`Ahead::evaluate`], setting `step` to the number of the command running (from 1), so a
     /// front end can say how far a batch has got.
     pub fn evaluate_counting(self, commands: &[(String, Value)], step: &std::sync::atomic::AtomicUsize) -> Result<Evaluated> {
+        self.evaluate_with_document(commands, step).map(|(_, evaluated)| evaluated)
+    }
+
+    /// [`Ahead::evaluate_counting`], also giving the document the commands end with: what the
+    /// evaluation is of, for writing it down ([`browser_ahead`]).
+    pub(crate) fn evaluate_with_document(
+        self,
+        commands: &[(String, Value)],
+        step: &std::sync::atomic::AtomicUsize,
+    ) -> Result<(Arc<Document>, Evaluated)> {
         let Ahead(mut copy, rollback) = self;
         let stop = copy.stop.clone();
         stop.within(|| {
@@ -1179,7 +1190,7 @@ impl Ahead {
             if !solidcraft_doc::progress::cancelled() {
                 copy.world_state()?.warm_display();
             }
-            Ok(Evaluated(copy.model))
+            Ok((copy.doc.clone(), Evaluated(copy.model)))
         })
     }
 
