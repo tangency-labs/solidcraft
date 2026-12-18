@@ -286,9 +286,10 @@ The constructed cavity is still checked by the shell operation.
 A cavity two zone tolerances thick has side faces that thin. When the implicit offsets are
 replaced, every surface is shrunk to its face (`topology/brep/p4.rs`, `shrink_geometry`); a
 plane trimmed that thin would have its two opposite boundary lines within their intersection
-tolerance, which `SmSurface` test #6 refuses as a closure without a seam, so the plane keeps its
-own bounds in that direction (`keep_plane_strip_boundaries_apart`). Whether the trimmed width
-came out just over or just under the tolerance went by the rounding of the block's placement.
+tolerance, which `SmSurface` test #6 refuses as a closure without a seam. Where the untrimmed
+plane passes that test, the plane keeps its own bounds in that direction
+(`keep_plane_strip_boundaries_apart`), so the cavity does not depend on whether the trimmed width
+rounds to just over or just under the tolerance at the block's placement.
 An open shell, face offset, or inward thickening of a closed sheet uses ten zone tolerances.
 The search starts from 5 × 5 samples per face. It first steps inward by the wall plus the
 required width. Then it climbs away from the nearest offset face, halving a step that fails to
