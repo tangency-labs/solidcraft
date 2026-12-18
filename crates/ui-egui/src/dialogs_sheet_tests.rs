@@ -12,6 +12,11 @@ fn corner_join_ui_distinguishes_miter_from_butt_and_overlap() {
     assert_eq!(corner_kind(1, ""), CornerJoinKind::FullOverlap);
     assert_eq!(corner_kind(1, "1 mm"), CornerJoinKind::PartialOverlap);
     assert_eq!(corner_kind(2, ""), CornerJoinKind::Miter);
+    assert_eq!(corner_icons(false), &CORNER_ICONS);
+    assert_eq!(corner_icons(true), &FLIPPED_CORNER_ICONS);
+    assert_ne!(corner_icon(0, false), corner_icon(2, false));
+    assert_eq!(corner_icon(2, false), corner_icons(false)[2]);
+    assert_eq!(corner_icon(2, true), corner_icons(true)[2]);
 }
 
 #[test]

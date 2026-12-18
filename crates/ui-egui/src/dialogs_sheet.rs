@@ -34,6 +34,8 @@ const HARDWARE_LABELS: [&str; 4] = ["ui.hardware_kind_nut", "ui.hardware_kind_fl
 const HARDWARE_OWN_KEYS: [&str; 5] = ["single_point", "flip", "position_exprs", "all_points", "diameter_for"];
 
 const CORNER_KINDS: [CornerJoinKind; 3] = [CornerJoinKind::Butt, CornerJoinKind::PartialOverlap, CornerJoinKind::Miter];
+const CORNER_ICONS: [&str; 3] = ["sheet_corner_butt", "sheet_corner_overlap", "sheet_corner_miter"];
+const FLIPPED_CORNER_ICONS: [&str; 3] = ["sheet_corner_butt", "sheet_corner_overlap_flipped", "sheet_corner_miter"];
 
 fn corner_kind_index(kind: CornerJoinKind) -> usize {
     match kind {
@@ -897,12 +899,12 @@ pub(crate) fn corner_overlap_error(doc: &solidcraft_engine::doc::Document, kind:
     }
 }
 
-fn corner_icon(overlap: bool, flipped: bool) -> &'static str {
-    match (overlap, flipped) {
-        (false, _) => "sheet_corner_butt",
-        (true, false) => "sheet_corner_overlap",
-        (true, true) => "sheet_corner_overlap_flipped",
-    }
+fn corner_icon(kind: usize, flipped: bool) -> &'static str {
+    corner_icons(flipped).get(kind).copied().unwrap_or(CORNER_ICONS[0])
+}
+
+fn corner_icons(flipped: bool) -> &'static [&'static str; 3] {
+    if flipped { &FLIPPED_CORNER_ICONS } else { &CORNER_ICONS }
 }
 
 fn corner_fields<'a>(
@@ -916,11 +918,7 @@ fn corner_fields<'a>(
 ) -> Vec<Field<'a>> {
     *kind = (*kind).min(CORNER_KINDS.len() - 1);
     let overlap_selected = *kind == 1;
-    let icons: &[&str] = if flipped {
-        &["sheet_corner_butt", "sheet_corner_overlap_flipped", "sheet_corner_butt"]
-    } else {
-        &["sheet_corner_butt", "sheet_corner_overlap", "sheet_corner_butt"]
-    };
+    let icons: &[&str] = corner_icons(flipped);
     let mut fields = vec![Field::control(
         "sm_corner_type",
         Control::Icons {
@@ -1051,7 +1049,7 @@ fn corner_section<'a>(rows: &'a mut [CornerRow], can_add: bool) -> Field<'a> {
         .iter_mut()
         .map(|row| {
             let corner = &mut row.corner;
-            let icon = corner_icon(corner.kind == 1, row.flipped);
+            let icon = corner_icon(corner.kind, row.flipped);
             let children =
                 corner_fields(&mut corner.kind, &mut corner.overlap, &mut corner.gap, row.error.as_deref(), true, row.flipped, &mut row.swapped);
             Field::reference(&row.id, &row.label, children)
