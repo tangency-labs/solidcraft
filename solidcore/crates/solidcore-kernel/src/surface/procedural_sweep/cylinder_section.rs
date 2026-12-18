@@ -1201,6 +1201,11 @@ fn curve_crossings(
             }
         }
         for (s0, s1) in joined {
+            // a band over a whole piece: the profile may lie on the radius (the wall on the
+            // cylinder, a coincident region, not a crossing), so the whole goes the general way
+            if s0 == 0.0 && s1 == 1.0 {
+                return Ok(None);
+            }
             if first_piece && s0 == 0.0 {
                 roots.push(lo);
             } else if last_piece && s1 == 1.0 {
@@ -1659,8 +1664,9 @@ mod tests {
     /// from [`curve_crossings`] (its distance sampled densely and each sign change bisected): a
     /// quadratic flank in the plane `y = 0` and a rational quarter circle each crossing radius 5
     /// once; a quarter circle of radius 2 about `x = 5` crossing radius 6 at 60°, where its
-    /// point is `(6, 0, √3)` in closed form; and the flank, wholly outside radius 3, crossing
-    /// none.
+    /// point is `(6, 0, √3)` in closed form; a profile wholly on the radius, which is no crossing
+    /// (`None`: the general way reads the coincidence); and the flank, wholly outside radius 3,
+    /// crossing none.
     #[test]
     fn a_curved_profile_crosses_the_radius_where_its_distance_does() {
         use crate::nurbs::b_spline_curve::p1::CanonicalData;
@@ -1761,6 +1767,22 @@ mod tests {
         assert!(
             (p.x - 6.0).abs() <= 1e-12 && (p.z - 3f64.sqrt()).abs() <= 1e-12,
             "{p:?}"
+        );
+        // a profile wholly on radius 5 (a wall on the cylinder) is no crossing: it goes the
+        // general way, which reads the coincidence
+        let on_radius = curve(
+            &[
+                Point3::new(5.0, 0.0, 0.0),
+                Point3::new(5.0, 0.0, 0.5),
+                Point3::new(5.0, 0.0, 1.0),
+            ],
+            None,
+            &[0.0, 1.0],
+            &[3, 3],
+        );
+        assert_eq!(
+            curve_crossings(&on_radius, Point3::ZERO, Vec3::Z, 5.0, 0.0, 1.0, 1e-6).unwrap(),
+            None
         );
         // the flank's nearest point to the axis is its start, x = 4: radius 3 is never reached
         assert_eq!(
