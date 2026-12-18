@@ -2067,7 +2067,15 @@ impl ProceduralBlend {
         // scales, and takes in the motion's own rounding where the round now lies
         self.def.bound = self.def.bound * factor
             + crate::blend::fillet_section::recertify::transform_rounding(&self.net)?;
-        self.def.shared = self.def.shared_again(k)?;
+        // (the old rule's plane is the unmoved supports': where deriving it again fails, as
+        // on a cancel, the moved definition keeps the general system)
+        match self.def.shared_again(k) {
+            Ok(shared) => self.def.shared = shared,
+            Err(error) => {
+                self.def.shared = None;
+                return Err(error);
+            }
+        }
         Ok(())
     }
 }
