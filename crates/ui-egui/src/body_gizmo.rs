@@ -434,8 +434,9 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
     if focused_view && app.preferences.navigator_turn_around {
         navigator_controls::turn_around(app, ui, &painter, c, scale, active, t);
     }
-    // Only while the view is rolled: a level view has nothing to level (#29141).
-    if focused_view && navigator_controls::rolled(app) {
+    // Only while the view is rolled and its roll is free: a level view has nothing to level, and a
+    // locked roll would stay (#29141).
+    if focused_view && navigator_controls::can_level(app) {
         navigator_controls::level(app, ui, &painter, c, scale, active, t);
     }
 }
@@ -869,6 +870,16 @@ mod tests {
             assert!((cam.distance - before.distance).abs() < 1e-9, "roll {roll}: same zoom");
             assert!(crate::scenario::rect_of("axis_view:level").is_none(), "roll {roll}: the button goes once level");
         }
+
+        // A roll locked in the view angles card stays, so Level would do nothing: no button
+        // (CodeRabbit on #31613).
+        h.app.cam.roll = 0.4;
+        h.app.ui.view_angles_lock_roll = true;
+        h.frames(2);
+        assert!(crate::scenario::rect_of("axis_view:level").is_none(), "a locked roll has no Level button");
+        h.app.ui.view_angles_lock_roll = false;
+        h.frames(2);
+        assert!(crate::scenario::rect_of("axis_view:level").is_some(), "unlocked, the button is back");
     }
 
     /// #27674: with the view panned so the camera looks past the model, Turn Around on the custom

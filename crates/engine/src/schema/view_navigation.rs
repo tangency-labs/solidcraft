@@ -1143,8 +1143,10 @@ pub struct FitHomeParams {}
 #[schemars(deny_unknown_fields)]
 pub struct LevelParams {
     /// Level by the smallest turn: upright, or upside down when that is nearer (a view past the
-    /// top of a free orbit). Default: false, which always stands the view upright.
-    #[serde(default)]
+    /// top of a free orbit). Default: false, which always stands the view upright. A value that
+    /// is not a boolean (`null` too) is refused, as the command refuses it.
+    #[serde(default, deserialize_with = "navigate_nearest")]
+    #[schemars(with = "bool")]
     pub nearest: Option<bool>,
 }
 

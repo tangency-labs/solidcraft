@@ -183,10 +183,15 @@ pub(super) fn turn_around(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui:
     );
 }
 
-/// Whether the view's horizon is tilted, so the Level button has a level to turn to: upright
-/// and upside-down views (past the top of a free orbit) are level. Judged where a glide in
-/// flight is going, so a view on its way to level counts as level.
-pub(crate) fn rolled(app: &SolveApp) -> bool {
+/// Whether Level can turn the view: its horizon is tilted, so there is a level to turn to, and the
+/// roll is not locked in the view angles card (a locked roll stays, so Level would do nothing).
+/// Upright and upside-down views (past the top of a free orbit) are level. Judged where a glide
+/// in flight is going, so a view on its way to level counts as level. The Level button and the
+/// Level View menu entry both ask this.
+pub(crate) fn can_level(app: &SolveApp) -> bool {
+    if crate::view_angles::locked_angle(app, "roll") {
+        return false;
+    }
     let cam = app.cam_anim.map_or(app.cam, |a| a.end());
     let half = std::f64::consts::PI;
     let off = (cam.roll + half).rem_euclid(half) - half / 2.0;

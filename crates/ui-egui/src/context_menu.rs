@@ -1700,7 +1700,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         // (#29141); greyed out while the horizon is level.
         let mut level = cmd(app, "view.level", "Level View").with(json!({ "nearest": true }));
         level.icon = "level_view".into();
-        v.push(level.on(crate::viewport::view_rolled(app)));
+        v.push(level.on(crate::viewport::view_can_level(app)));
         v.push(Item::sep());
         let can_unisolate = !app.session.visibility.hidden_bodies.is_empty() || !app.session.visibility.hidden_occurrences.is_empty();
         let anything_hidden =
@@ -4314,6 +4314,13 @@ mod tests {
             assert!(cam.target.dist(before.target) < 1e-9, "roll {roll}: same target");
             assert!(!level_item(&h.app).enabled, "roll {roll}: level now, so the entry is greyed out again");
         }
+        // A roll locked in the view angles card stays, so Level View is greyed out, as the
+        // navigator's Level button is hidden (CodeRabbit on #31613).
+        h.app.cam.roll = 0.4;
+        h.app.ui.view_angles_lock_roll = true;
+        assert!(!level_item(&h.app).enabled, "a locked roll greys out Level View");
+        h.app.ui.view_angles_lock_roll = false;
+        assert!(level_item(&h.app).enabled);
     }
 
     #[test]

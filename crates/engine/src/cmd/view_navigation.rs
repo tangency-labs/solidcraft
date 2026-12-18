@@ -1454,6 +1454,13 @@ mod tests {
         }
         assert_eq!(s.execute("view.level", &json!({"nearest": true})).unwrap(), json!({}));
         assert!(s.execute("view.level", &json!({"nearest": 1})).is_err(), "nearest is a boolean");
+        // The contract agrees with the command: a null `nearest` is refused by both (CodeRabbit on
+        // #31613), and leaving it out is still fine.
+        assert!(s.execute("view.level", &json!({"nearest": null})).is_err(), "a null nearest is refused");
+        assert!(serde_json::from_value::<LevelParams>(json!({"nearest": null})).is_err(), "the contract refuses null too");
+        assert!(serde_json::from_value::<LevelParams>(json!({})).is_ok_and(|p| p.nearest.is_none()));
+        let schema = serde_json::to_value(schemars::schema_for!(LevelParams)).unwrap_or_default();
+        assert_eq!(schema["properties"]["nearest"]["type"], json!("boolean"), "the schema does not offer null");
         let cam = Camera::default();
         assert!(s.execute("view.navigate", &json!({"camera": cam, "action": "level", "nearest": "yes"})).is_err());
         for roll in [f64::NAN, f64::INFINITY, -f64::INFINITY, 1e300] {
