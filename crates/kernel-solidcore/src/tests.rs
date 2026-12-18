@@ -5811,3 +5811,25 @@ fn a_torus_cut_a_hair_below_its_top_keeps_the_rest() {
     let volume = measure(&cut).unwrap().volume;
     assert!((volume - want).abs() < 1e-10 * want, "{volume} vs {want}");
 }
+
+/// (#34750) A torus 8.0005/8, its hole 0.0005 across, less a coaxial cylinder of radius 0.00052:
+/// the band the cylinder crosses the tube's inner side in lies nearer the axis than a witness
+/// step, so the band's witness would land past the axis. The band is left to the boundary
+/// solve, which builds it: the torus less the sliver inside the cylinder, 2π² a b² − 2π x̄ A,
+/// with A the tube's segment past d = a − r and x̄ its centre's distance from the axis.
+#[test]
+fn a_torus_less_a_cylinder_in_its_tiny_hole_keeps_the_rest() {
+    let (a, b, r) = (8.0005, 8.0, 0.00052);
+    let tube = torus(Vec3::ZERO, a, b).unwrap();
+    let core = cylinder(Vec3::new(0.0, 0.0, -16.0), Vec3::Z, r, 32.0).unwrap();
+    let cut = boolean(&tube, &core, BoolOp::Cut).unwrap_or_else(|e| panic!("{e}")).unwrap();
+    assert!(cut.validity().is_empty(), "{:?}", cut.validity());
+    assert_eq!(cut.record().shells.len(), 1);
+    let d = a - r;
+    let w = ((b - d) * (b + d)).sqrt();
+    let area = b * b * (d / b).acos() - d * w;
+    let centre = a - 2.0 / 3.0 * w * w * w / area;
+    let want = 2.0 * PI * PI * a * b * b - 2.0 * PI * centre * area;
+    let volume = measure(&cut).unwrap().volume;
+    assert!((volume - want).abs() < 1e-10 * want, "{volume} vs {want}");
+}

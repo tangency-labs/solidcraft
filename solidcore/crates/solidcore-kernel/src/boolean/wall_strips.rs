@@ -677,7 +677,12 @@ fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result
             })
             .fold(f64::INFINITY, f64::min);
         let step = (WITNESS_STEP * reach).min(0.5 * smallest);
-        return Ok(Some(at(mine + step.copysign(mine - theirs))));
+        let off = mine + step.copysign(mine - theirs);
+        // a band nearer the axis than the step has no witness on its own side of the axis
+        if middle.0 + off * normal.0 <= 0.0 {
+            continue;
+        }
+        return Ok(Some(at(off)));
     }
     Ok(None)
 }
