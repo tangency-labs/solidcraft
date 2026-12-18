@@ -1618,6 +1618,9 @@ pub enum ToNextEnd<B> {
 /// half-space box past it is refused, and the refusal names it in the design's unit.
 pub const BUILD_PARAMETER_LIMIT: f64 = 1e7;
 
+/// Where primitives start their circles (radians from the frame's x axis).
+pub const SEAM_ANGLE: f64 = 0.6131;
+
 /// A revolve to the extremum of signed distance from the target plane
 /// (`revolve_plane::sweep_to_plane`), and which side of the plane the profile starts on.
 #[derive(Clone, Copy, Debug, PartialEq)]

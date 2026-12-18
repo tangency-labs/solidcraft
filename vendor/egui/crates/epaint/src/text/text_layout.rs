@@ -1097,7 +1097,13 @@ fn galley_from_rows(
         for glyph in &mut row.glyphs {
             let format = &job.sections[glyph.section_index as usize].format;
 
-            glyph.pos.y = glyph.font_face_ascent
+            // SolidCraft: backport of emilk/egui#8804. Align fallback faces to the family's
+            // baseline (`font_ascent`) instead of centering each face's own `font_face_height`
+            // inside `font_height`. A fallback face with a large `line_gap` (such as Windows'
+            // Yu Gothic or Meiryo) or different `ascent`/`descent` otherwise shifts glyphs
+            // vertically relative to both Latin and other CJK fallbacks in the same word, and
+            // breaks `Glyph::logical_rect`'s shared y range.
+            glyph.pos.y = glyph.font_ascent
 
                 // Apply valign to the difference in height of the entire row,
                 // and the line height of this glyph (which is the font height, unless explicitly set):
@@ -1106,11 +1112,7 @@ fn galley_from_rows(
                 // If the line height was set explicitly (e.g. taller than the font),
                 // we always center the text within that line height, like CSS does.
                 // When `line_height` is not set, this is zero.
-                + 0.5 * (glyph.line_height - glyph.font_height)
-
-                // When mixing different `FontImpl` (e.g. latin and emojis),
-                // we always center the difference:
-                + 0.5 * (glyph.font_height - glyph.font_face_height);
+                + 0.5 * (glyph.line_height - glyph.font_height);
 
             glyph.pos.y = point_scale.round_to_pixel(glyph.pos.y);
         }
@@ -2714,5 +2716,61 @@ mod tests {
         let glyphs = &galley.rows[0].row.glyphs;
         let details: Vec<_> = glyphs.iter().map(|g| (g.chr, g.advance_width)).collect();
         (galley.size().x, glyphs.len(), details)
+    }
+
+    // SolidCraft: backport of emilk/egui#8804 — a fallback face with a large `hhea.lineGap`
+    // (like Windows' Yu Gothic) must keep its glyphs on the same baseline and `logical_rect`
+    // y-range as the primary face.
+    #[cfg(feature = "default_fonts")]
+    #[test]
+    fn fallback_glyphs_share_the_family_baseline() {
+        let mut defs = FontDefinitions::default();
+        let mut tall_fallback = defs.font_data["Hack"].bytes().to_vec();
+        // Patch `hhea.lineGap` to +0.5 em (1024/2048) to mirror Yu Gothic's vertical metrics.
+        let num_tables = u16::from_be_bytes([tall_fallback[4], tall_fallback[5]]) as usize;
+        let mut patched = false;
+        for i in 0..num_tables {
+            let record = 12 + i * 16;
+            if &tall_fallback[record..record + 4] == b"hhea" {
+                let offset = u32::from_be_bytes(
+                    tall_fallback[record + 8..record + 12].try_into().unwrap(),
+                ) as usize;
+                tall_fallback[offset + 8..offset + 10].copy_from_slice(&1024_i16.to_be_bytes());
+                patched = true;
+                break;
+            }
+        }
+        assert!(patched, "Hack has an hhea table");
+
+        defs.font_data.insert(
+            "tall-fallback".to_owned(),
+            Arc::new(crate::text::FontData::from_owned(tall_fallback)),
+        );
+        defs.families
+            .get_mut(&FontFamily::Proportional)
+            .unwrap()
+            .push("tall-fallback".to_owned());
+
+        let mut fonts = FontsImpl::new(TextOptions::default(), defs);
+        let job = LayoutJob::simple(
+            "A▲".to_owned(), // 'A' from Ubuntu-Light, '▲' from tall-fallback (Hack)
+            FontId::proportional(14.0),
+            Color32::WHITE,
+            f32::INFINITY,
+        );
+        let galley = layout(&mut fonts, 1.0, job.into());
+        let glyphs = &galley.rows[0].row.glyphs;
+        assert_eq!(glyphs.len(), 2);
+        assert!(
+            (glyphs[1].font_face_height - glyphs[0].font_face_height).abs() > 4.0,
+            "guard: fallback face height ({}) must differ substantially from primary ({})",
+            glyphs[1].font_face_height,
+            glyphs[0].font_face_height,
+        );
+        assert_eq!(glyphs[0].pos.y, glyphs[1].pos.y);
+        assert_eq!(
+            glyphs[0].logical_rect().y_range(),
+            glyphs[1].logical_rect().y_range(),
+        );
     }
 }
