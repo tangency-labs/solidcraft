@@ -212,6 +212,9 @@ impl Sketch {
             .map(|(i, _)| i)
             .collect();
         let across = if sides.is_empty() || at == 0 || at == last { None } else { pts.get(at - 1).copied().zip(pts.get(at + 1).copied()) };
+        if across.is_some_and(|(a, b)| a == b) {
+            return Err(SketchError::Invalid("removing that point would put the same control point twice in a row; remove another one".into()));
+        }
         let mut left = pts;
         left.remove(at);
         if periodic {

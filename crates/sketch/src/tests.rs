@@ -2533,6 +2533,18 @@ fn a_point_removed_from_a_control_spline_rebuilds_its_control_polygon() {
     assert_eq!(sk.remove_spline_point(c, start), Ok(true));
     assert_eq!(polygon(&sk), vec![(places[2], places[3]), (places[3], places[4])]);
     sk.validate_spline_handles().unwrap();
+
+    // A spline through the same control point twice, [a, b, a, c]: without b, a would follow
+    // itself and no polygon side can join them, so b stays.
+    let mut sk = Sketch::new();
+    let [a, b, c] = [v(0.0, 0.0), v(10.0, 10.0), v(20.0, 0.0)].map(|q| sk.add_point(q, None).unwrap());
+    let s = sk
+        .add_curve(CurveKind::Spline { pts: vec![a, b, a, c], control: true, degree: 2, periodic: false, nurbs: None, handles: Vec::new() }, None)
+        .unwrap();
+    sk.add_spline_control_polygon(s).unwrap();
+    let before = sk.clone();
+    assert!(sk.remove_spline_point(s, b).is_err());
+    assert_eq!(sk, before, "a refused removal changes nothing");
 }
 
 /// #755: a line drawn through a junction of a loop, but 2e-5 off it, still splits the loop. The
