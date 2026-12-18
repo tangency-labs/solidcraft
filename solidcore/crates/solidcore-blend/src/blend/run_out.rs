@@ -604,7 +604,7 @@ fn far_side(
             continue;
         }
         let width = (ow.start - w.start).dot(into);
-        if !(width > tolerance) {
+        if width <= tolerance || width.is_nan() {
             continue;
         }
         // spanning the edge: the far edge's ends, along the edge's line, at or past its ends
@@ -682,11 +682,7 @@ fn past_narrow_side(
         [_, f] if f == narrow_face => far.normals[0],
         _ => return Ok(None),
     };
-    // the frame's coordinates of a point and of a direction
-    let at = |p: Point3| {
-        let d = p - round.origin;
-        [d.dot(round.x), d.dot(round.y)]
-    };
+    // the frame's coordinates of a direction
     let dir = |v: Vec3| [v.dot(round.x), v.dot(round.y)];
     let a_in = dir(a_in3);
     let a_out = dir(a_out3);
@@ -724,7 +720,7 @@ fn past_narrow_side(
         // face's contact point
         let t0 = [a_in[0] * t, a_in[1] * t];
         let side = |p: [f64; 2]| dot(sub(p, foot), g_out);
-        if !(side(t0) > tolerance) {
+        if side(t0) <= tolerance || side(t0).is_nan() {
             return Ok(None);
         }
         // the line foot + u g_t, g_t along the floor's line; points with |p - c| = r
@@ -732,7 +728,7 @@ fn past_narrow_side(
         let rel = sub(foot, centre);
         let (bq, cq) = (dot(rel, g_t), dot(rel, rel) - r * r);
         let disc = bq * bq - cq;
-        if !(disc > 0.0) {
+        if disc <= 0.0 || disc.is_nan() {
             return Ok(None);
         }
         // the plain arc runs from the first face's contact point through `round_sweep`: from
@@ -755,7 +751,7 @@ fn past_narrow_side(
             if turn.abs() >= toward.abs() {
                 continue;
             }
-            if best.map_or(true, |(_, bt)| turn.abs() < bt.abs()) {
+            if best.is_none_or(|(_, bt)| turn.abs() < bt.abs()) {
                 best = Some((q, turn));
             }
         }
@@ -793,7 +789,7 @@ fn past_narrow_side(
         centre[1] + r * det::sin(mid_angle),
     ];
     let chord_mid = [(t0[0] + end[0]) * 0.5, (t0[1] + end[1]) * 0.5];
-    if !(len(mid) < len(chord_mid)) {
+    if len(mid) >= len(chord_mid) || len(mid).is_nan() {
         return Ok(None);
     }
     // the loop after the arc: on along the floor's plane to the foot (rolled past), out into
