@@ -527,6 +527,24 @@ fn to_singular_points(t: &Traceable<'_>, mut chain: Vec<[f64; 2]>) -> Vec<[f64; 
     chain
 }
 
+/// The most points a chain's first fit goes through: the grid's crossings are far closer than a
+/// smooth characteristic needs, and every point a fit goes through is a knot of the curve, so
+/// the fit starts from a few of them, evenly along the chain, and the refinement adds points
+/// only where the measured distance asks.
+const SEEDS: usize = 16;
+
+/// `uv` cut down to at most [`SEEDS`] points evenly along it by index, its ends and (for a
+/// closed chain) its closure kept.
+fn seeds(uv: &[[f64; 2]]) -> Vec<[f64; 2]> {
+    let n = uv.len();
+    if n <= SEEDS {
+        return uv.to_vec();
+    }
+    (0..SEEDS)
+        .filter_map(|k| uv.get(k * (n - 1) / (SEEDS - 1)).copied())
+        .collect()
+}
+
 /// `chain` thinned so no two neighbours lie much closer than the chain's usual spacing: grid
 /// crossings either side of a node the characteristic passes near are near-duplicates, which a
 /// fit would swing between. The ends are kept.
@@ -691,6 +709,7 @@ pub fn traced(
     };
     for chain in chains(&t).ok_or(Refusal::SurfaceKind)? {
         let uv = thinned(&t, to_singular_points(&t, chain)).ok_or(Refusal::SurfaceKind)?;
+        let uv = seeds(&uv);
         // a fragment shorter than the tolerance (where the characteristic only grazes a corner
         // of the box) cuts nothing
         let pts: Vec<V> = uv
