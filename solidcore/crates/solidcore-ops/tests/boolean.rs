@@ -15295,3 +15295,28 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
         }
     }
 }
+
+/// tangency-labs/solidcraft#17597 and #33918: Press Pull +2.5 mm (a join) on the side face of a
+/// rib of an imported part (CADGenBench task 249, `input.step`, ODC-BY 1.0, HuggingAI4Engineering;
+/// the issue's pick at (-69.73, 1.74, -11.45)). The two operands are SolidCraft's, as it hands
+/// them to the union: the part and the 2.5 mm slab on the rib's side face. The join built on
+/// 0.57.0 and has been refused since 0.58.0 in `set_relationships` ("another entity is already
+/// related to the other one": an edge of the part related to one edge of the slab was asked
+/// for a second edge of the slab between the same two vertices). The union of two solids
+/// holds each of them and no more than both, so its volume lies between the larger operand's
+/// and the sum of the two; it is one closed solid.
+#[test]
+fn a_slab_pressed_onto_an_imported_rib_side_joins_the_part() {
+    all_fixes();
+    let part = smb_gz(include_bytes!("data/issue_17597_ribbed_part.smb.gz"));
+    let slab = smb_gz(include_bytes!("data/issue_17597_rib_side_slab.smb.gz"));
+    let (vp, vs) = (volume(&part), volume(&slab));
+    let joined = union_copies(&part, &slab).unwrap().unwrap();
+    assert_eq!(joined.solid_count().unwrap(), 1);
+    assert!(joined.check(CheckLevel::Geometry).unwrap().is_valid());
+    let v = volume(&joined);
+    assert!(
+        v >= vp.max(vs) * (1.0 - 1e-7) && v <= (vp + vs) * (1.0 + 1e-7),
+        "{v} vs {vp} + {vs}"
+    );
+}
