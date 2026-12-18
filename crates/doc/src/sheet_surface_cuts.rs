@@ -2882,6 +2882,10 @@ mod tests {
         let joined = format!("An earlier note; {warning}; a later note");
         assert_eq!(crate::slanted_cut_parts(&joined), Some(("An earlier note; ", "Plate", "Hole1", "; a later note")));
         assert_eq!(crate::slanted_cut_parts("`Plate`: Hole1 is not square to the sheet"), None);
+        // One cut through two sheets warns for each; the rest after the first is read in turn.
+        let two = format!("{warning}; {}", super::slanted_cut_warning("Lid", "Hole1"));
+        let (_, _, _, rest) = crate::slanted_cut_parts(&two).unwrap();
+        assert_eq!(crate::slanted_cut_parts(rest), Some(("; ", "Lid", "Hole1", "")));
     }
 
     /// A rip's edge as a wall's end has it in the wall's chart: x = 1, y 0..−34.

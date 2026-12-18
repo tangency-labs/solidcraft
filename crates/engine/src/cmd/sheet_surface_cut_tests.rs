@@ -432,6 +432,18 @@ fn a_hole_at_a_slant_warns_that_the_sheet_cuts_its_shadow() {
     assert_eq!(w.matches("not square to the sheet").count(), 1, "one warning for one cut: {w:?}");
 }
 
+/// A box tool turned about Y has two walls leaning to the plate and two square to it: the cut
+/// warns once for the sheet, as a cut with only leaning walls does.
+#[test]
+fn a_turned_box_cut_with_some_square_walls_warns_once() {
+    let mut s = plate();
+    run(&mut s, "solid.box", json!({"corner": [40, 20, -9], "length": 20, "width": 20, "height": 20, "body_name": "Cutter"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Cutter"], "origin": [50, 30, 1], "axis": [0, 1, 0], "angle": "20 deg"}));
+    let reply = run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Cutter"], "operation": "cut"}));
+    let w = warning(&reply);
+    assert_eq!(w.matches("not square to the sheet").count(), 1, "{w:?}");
+}
+
 /// A slanted hole's warning belongs to its own feature: a square hole cut after it, in the same
 /// sheet, says nothing, and a second slanted one warns once on its own.
 #[test]

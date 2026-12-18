@@ -73,6 +73,12 @@ fn a_slanted_cut_warning_in_a_sheet_is_translated_in_the_timeline() {
     assert!(shown.contains("`Plate`") && shown.contains("Vent"), "{shown}");
     let joined = format!("An earlier note; {warning}");
     assert_eq!(crate::i18n::tr_diagnostic(&joined), format!("An earlier note; {shown}"));
+    // One cut through two sheets warns for each, joined: both are translated, names kept.
+    let second = warning.replace("`Plate`", "`Lid`");
+    let both = crate::i18n::tr_diagnostic(&format!("{warning}; {second}; a later note"));
+    assert!(!both.contains("is not square"), "{both}");
+    assert!(both.contains("`Plate`") && both.contains("`Lid`") && both.ends_with("; a later note"), "{both}");
+    assert_eq!(both.matches("steht nicht rechtwinklig").count(), 2, "{both}");
 }
 
 #[test]
