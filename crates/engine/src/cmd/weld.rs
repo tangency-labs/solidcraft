@@ -46,7 +46,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "weld.create";
     // Deserialize the contract even in schema-off mode: wrong types must never turn into defaults.
     let _: WeldCreateParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
-    let (settings, symbol) = settings_from(s, CMD, p)?;
+    let (mut settings, symbol) = settings_from(s, CMD, p)?;
     // Validate saved references against exact topology, never the display mesh.
     if settings.picks.values().flatten().any(|pick| pick.body.is_some()) {
         let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
@@ -65,6 +65,17 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 }
             }
+        }
+    }
+    // Its picks saved with their faces' and edges' names, as `weld.status` names them, so the weld
+    // follows its faces through a change that moves them (#34924: a thicker plate left it lost,
+    // its picks found only by the points they were given at). A pick the parts do not hold as
+    // given stays as given, for `weld.status` to say why.
+    if settings.picks.values().flatten().any(|pick| pick.body.is_some()) {
+        let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
+        let parts: Vec<_> = state.bodies.iter().collect();
+        if let Ok(named) = solidcraft_doc::weld_follow::follow_picks(&settings, &parts) {
+            settings = named;
         }
     }
     if s.doc.welds.len() >= MAX_WELDS {
@@ -381,3 +392,7 @@ fn symbol_place(s: &mut Session, p: &Value) -> Result<Value> {
     serde_json::to_value(WeldSymbolPlaced { id: params.id, offset: place.offset, along: place.along, param_warnings: Vec::new() })
         .map_err(|e| bad(CMD, e.to_string()))
 }
+
+#[cfg(test)]
+#[path = "weld_tests.rs"]
+mod tests;
