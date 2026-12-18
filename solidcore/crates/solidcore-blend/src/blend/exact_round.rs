@@ -1125,6 +1125,20 @@ pub fn keep_definitions(
             .surface
             .as_mut()
             .ok_or_else(missing)?;
+        // a round along an arc held as its torus is held as the fillet sessions hold the
+        // circle class's rounds: the surface of revolution its net is (the section turned about
+        // the axis, the same net and parameters), which its record keeps with its definition
+        if round.arc
+            && matches!(
+                surface.kind(),
+                crate::surface::surface::SurfaceKind::Torus(_)
+            )
+        {
+            let form = crate::blend::fillet_section::station::as_b_spline(k, surface)?
+                .ok_or_else(missing)?
+                .into_owned();
+            *surface = crate::surface::implicit::AnalyticSupport::derive_revolution(k, &form)?;
+        }
         definition.recertify(k, surface)?;
         surface.set_exact_round(Some(definition));
     }
