@@ -15295,3 +15295,65 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
         }
     }
 }
+
+/// #34616: two round cross holes overlapping by 0.00002 mm at right angles (one along Z, one
+/// along Y) must cut cleanly on a 60 m block just as they do at 60 mm and 0.6 mm.
+#[test]
+fn two_cross_holes_overlapping_by_twenty_nanometres_cut_at_large_scale() {
+    all_fixes();
+
+    let seam = 0.6131;
+    let cyl = |base: [f64; 3], axis: [f64; 3], reference: [f64; 3], r: f64, h: f64| {
+        let circle = Curve::Arc {
+            center: base,
+            axis,
+            reference,
+            radius: r,
+            start: seam,
+            end: seam + TAU,
+        };
+        extrude(&[circle], axis, h, 0.0, DraftCorner::default(), true).unwrap()
+    };
+
+    let overlap = 2.0e-5;
+    for &(label, scale) in &[("0.6 mm", 0.01), ("60 mm", 1.0), ("60 m", 1000.0)] {
+        let lx = 60.0 * scale;
+        let ly = 40.0 * scale;
+        let lz = 25.0 * scale;
+        let r = 5.0 * scale;
+
+        let block = make_box([0.0, 0.0, 0.0], [lx, ly, lz]).unwrap();
+        let hole_z = cyl([20.0 * scale, 20.0 * scale, 0.0], [0.0, 0.0, 1.0], [1.0, 0.0, 0.0], r, lz);
+        let after_z = boolean(block, hole_z, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{label}: first cut failed: {e:?}"))
+            .expect("first cut must not be empty");
+
+        let hole_y = cyl(
+            [20.0 * scale + 2.0 * r - overlap, 0.0, 12.5 * scale],
+            [0.0, 1.0, 0.0],
+            [1.0, 0.0, 0.0],
+            r,
+            ly,
+        );
+
+        let result = boolean(after_z, hole_y, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("{label}: second cut failed: {e:?}"))
+            .expect("second cut must not be empty");
+
+        assert!(
+            result.is_manifold_solid().unwrap(),
+            "{label}: result is not a manifold solid"
+        );
+        let report = result.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: invalid body: {}", report.text);
+        let [faces, _, _] = result.counts().unwrap();
+        assert_eq!(faces, 8, "{label}: expected 8 faces");
+
+        let want = lx * ly * lz - PI * r * r * (lz + ly);
+        let got = result.volume(1e-8).unwrap();
+        assert!(
+            (got - want).abs() <= 1e-6 * want,
+            "{label}: volume {got} vs expected {want}"
+        );
+    }
+}
