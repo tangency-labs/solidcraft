@@ -834,6 +834,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
             "export",
             vec![
                 row("file.export_step", tr!(app, "file_menu.step"), &key("file.export_step"), "export", shown),
+                row("file.export_selected_step", &format!("{}…", tr!(app, "file_menu.export_selected")), "", "export", shown),
                 row("export_iges", tr!(app, "file_menu.iges"), "", "export", shown),
                 row("file.export_view_dxf", tr!(app, "file_menu.view_dxf"), &key("file.export_view_dxf"), "export", shown),
             ],
@@ -995,6 +996,13 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "file.export_stl" => FileAction::Command("file.export_stl").run(app),
         "file.export_3mf" => FileAction::Command("file.export_3mf").run(app),
         "file.export_step" => FileAction::Command("file.export_step").run(app),
+        // The selected bodies only (#34386): the same file-operation guards as the File › Export
+        // items, so a picker or load under way doesn't race it.
+        "file.export_selected_step" => {
+            if FileAction::Export("step").enabled(app) {
+                export_selected(app, "step");
+            }
+        }
         "file.export_view_dxf" => FileAction::Command("file.export_view_dxf").run(app),
         "file.export_obj" => FileAction::Command("file.export_obj").run(app),
         "file.export_urdf" => FileAction::Command("file.export_urdf").run(app),
@@ -1303,6 +1311,29 @@ fn export_as(app: &mut SolveApp, ext: &str, format: Option<&str>) {
         params["instance_suffix"] = json!(app.preferences.step_export_instance_suffix);
         // Written on the file worker. A refused export says why on the status line (`run`
         // reports nothing by itself).
+        crate::file_load::export(app, &path, params, true);
+    });
+}
+
+/// Export only the selected bodies, as STEP (File › Export selected bodies…, #34386): the same
+/// flow as the browser's context-menu Export…, with the file named by the bodies. The bodies the
+/// selection touches, so a selected face or edge exports its body too. With nothing selected it
+/// says so and exports nothing.
+fn export_selected(app: &mut SolveApp, ext: &str) {
+    let bodies = crate::context_menu::touched_bodies(app);
+    if bodies.is_empty() {
+        app.set_status(tr!(app, "select bodies first").to_owned(), true);
+        return;
+    }
+    let name = format!("{}.{ext}", crate::export_name::default_for_bodies(app, &bodies));
+    app.pick_save(&name, std::slice::from_ref(&ext), move |app, path| {
+        let Some(path) = path else { return };
+        let mut params = json!({"bodies": bodies, "path": path});
+        with_export_writer(app, &path, &mut params);
+        // STEP only, and not read for the other formats (#31153).
+        params["instance_suffix"] = json!(app.preferences.step_export_instance_suffix);
+        // Written on the file worker, as File › Export is (`status_error`, so a refused export
+        // says why on the status line).
         crate::file_load::export(app, &path, params, true);
     });
 }
@@ -4528,6 +4559,58 @@ mod header_report_tests {
         let text = std::fs::read_to_string(h.dir.join("Bracket.igs")).unwrap();
         // IGES's fixed 80-column lines: column 73 of the first line is the Start section's `S`.
         assert_eq!(text.lines().next().and_then(|line| line.chars().nth(72)), Some('S'), "an IGES file is written: {text}");
+    }
+
+    /// File › Export › Export selected bodies… exports only the bodies the selection touches
+    /// (#34386), as the browser's context-menu Export… does: the file is named by the selected
+    /// body and the STEP it writes names that body, not the one left unselected. A selected face
+    /// exports its body too.
+    #[test]
+    fn file_menu_exports_only_the_selected_bodies() {
+        let mut h = crate::scenario::Harness::new();
+        let offered = std::rc::Rc::new(std::cell::RefCell::new(Vec::<(String, Vec<String>)>::new()));
+        let (seen, dir) = (offered.clone(), h.dir.clone());
+        h.app.services.pick_save = Some(Box::new(move |name, extensions| {
+            seen.borrow_mut().push((name.to_string(), extensions.iter().map(|e| e.to_string()).collect()));
+            Box::pin(std::future::ready(Some(dir.join(name).to_string_lossy().into_owned())))
+        }));
+        for (name, x) in [("Base", 0.0), ("Lid", 5.0)] {
+            h.app.run("solid.box", json!({"length":2,"width":3,"height":4,"corner":[x,0,0],"operation":"new_body","body_name":name})).unwrap();
+        }
+        h.app.session.doc_mut().name = "Bracket".into();
+
+        h.app.run("select.set", json!({"items": [{"type": "body", "name": "Lid"}]})).unwrap();
+        run_file_row(&mut h.app, "file.export_selected_step");
+        h.frames(3);
+        h.settle();
+        assert_eq!(offered.borrow().last().cloned(), Some(("Lid.step".to_string(), vec!["step".to_string()])));
+        let text = std::fs::read_to_string(h.dir.join("Lid.step")).unwrap();
+        assert!(text.contains("Lid"), "the selected body is written: {}", &text[..text.len().min(2000)]);
+        assert!(!text.contains("Base"), "the unselected body is left out: {}", &text[..text.len().min(2000)]);
+
+        // A selected face exports the body it belongs to, as the context menu does.
+        h.app.run("select.set", json!({"items": [{"type": "face", "body": "Base", "index": 0}]})).unwrap();
+        run_file_row(&mut h.app, "file.export_selected_step");
+        h.frames(3);
+        h.settle();
+        assert_eq!(offered.borrow().last().cloned(), Some(("Base.step".to_string(), vec!["step".to_string()])));
+    }
+
+    /// Export selected bodies… with nothing selected exports nothing and says so on the status
+    /// line, as the selection-required messages do.
+    #[test]
+    fn export_selected_bodies_without_a_selection_says_so_and_exports_nothing() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.services.pick_save = Some(Box::new(|_, _| Box::pin(std::future::ready(None::<String>))));
+        h.app.run("solid.box", json!({"length":2,"width":3,"height":4})).unwrap();
+        run_file_row(&mut h.app, "file.export_selected_step");
+        h.frames(3);
+        h.settle();
+        assert_eq!(
+            h.app.status.clone().map(|(text, _, error)| (text, error)),
+            Some((tr!(h.app, "select bodies first").to_owned(), true)),
+            "nothing selected"
+        );
     }
 
     /// File › Export SDF Model… first asks whether gravity pulls on the links (on unless unticked),
