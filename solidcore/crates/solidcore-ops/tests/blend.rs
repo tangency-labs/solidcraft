@@ -6611,6 +6611,124 @@ fn collinear_edges_share_a_run_out_only_as_one_prism() {
     assert_eq!(planned(&tilted, &[l, r], &[0.5, 0.5]), None);
 }
 
+/// A shelf at z = 12 meets a wall at x = 25. An optional rib crosses its foot
+/// from y = 7 to 11. Each 30° bore of radius 3 cuts the shelf in an ellipse
+/// reaching 1.35 past the foot, between the two round sizes tested below.
+fn bored_step(rib: bool, ports: &[f64]) -> Body {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp::{Subtract, Union};
+    let b = make_box([0.0; 3], [60.0, 40.0, 30.0]).unwrap();
+    let step = make_box([25.0, -1.0, 12.0], [36.0, 42.0, 19.0]).unwrap();
+    let mut b = boolean(b, step, Subtract).unwrap().unwrap();
+    if rib {
+        let across = make_box([24.0, 7.0, 11.0], [23.0, 4.0, 10.0]).unwrap();
+        b = boolean(b, across, Union).unwrap().unwrap();
+    }
+    for &y in ports {
+        let bore = make_cylinder([0.0; 3], 3.0, 75.0).unwrap();
+        let (s, c) = (0.5, 0.75_f64.sqrt());
+        let x = 25.0 + 1.35 - 3.0 / c;
+        bore.transform(&[
+            [-c, 0.0, -s, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [s, 0.0, -c, 0.0],
+            [x - 24.0 * s / c, y, 36.0, 1.0],
+        ])
+        .unwrap();
+        b = boolean(b, bore, Subtract).unwrap().unwrap();
+    }
+    b
+}
+
+/// Half the chord at x = 25. The ellipse's x radius is 3 / cos(30°).
+fn bore_half_crossing() -> f64 {
+    3.0 * (1.0 - (1.0 - 0.45 * 0.75_f64.sqrt()).powi(2)).sqrt()
+}
+
+/// The prism used above the bore's reach used to bridge the bore and the rib.
+/// A point 0.2 off each face lies in either round and outside a sharp corner.
+#[test]
+fn a_round_run_out_leaves_the_unpicked_spans_of_its_line_sharp() {
+    use solidcore_ops::PointClass::{Inside, Outside};
+    all_fixes();
+    let cases = [
+        (true, 34.0, [Outside, Outside, Inside]),
+        (false, 6.0, [Inside, Inside, Outside]),
+    ];
+    for (rib, pick, expect) in cases {
+        for (r, past) in [(1.3499, Inside), (1.5, Outside)] {
+            let b = bored_step(rib, &[20.0]);
+            let e = edge_at(&b, [25.0, pick, 12.0]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "rib={rib} r={r}"
+            );
+            let at = |y: f64| b.classify_point([25.2, y, 12.2]).unwrap();
+            assert_eq!(
+                [at(3.0), at(15.0), at(34.0)],
+                expect,
+                "rib={rib} pick={pick} r={r}"
+            );
+            if !rib {
+                // At x = 25.2 and z = 12.2 the bore starts at y ≈ 17.86.
+                // The smaller round runs past the foot's end (17.62) to
+                // the wall. The wider one would bridge the gap.
+                assert_eq!(at(17.75), past, "r={r}");
+            }
+        }
+    }
+}
+
+/// With a bore at each end, check the two stops on the built solid one
+/// micron to either side. Picking both outside spans leaves the middle sharp.
+#[test]
+fn a_round_between_two_bores_stops_at_both_picked_ends() {
+    use solidcore_ops::PointClass::{Inside, Outside};
+    all_fixes();
+    let b = bored_step(false, &[12.0, 28.0]);
+    let e = edge_at(&b, [25.0, 20.0, 12.0]);
+    blend(&b, Blend::Round, &[e], &[1.5], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let at = |y| b.classify_point([25.2, y, 12.2]).unwrap();
+    let a = 12.0 + bore_half_crossing();
+    let z = 28.0 - bore_half_crossing();
+    assert_eq!([at(5.0), at(20.0), at(35.0)], [Outside, Inside, Outside]);
+    assert_eq!([at(a - 0.001), at(a + 0.001)], [Outside, Inside]);
+    assert_eq!([at(z - 0.001), at(z + 0.001)], [Inside, Outside]);
+
+    let b = bored_step(false, &[12.0, 28.0]);
+    let ends = [5.0, 35.0].map(|y| edge_at(&b, [25.0, y, 12.0]));
+    blend(&b, Blend::Round, &ends, &[1.5], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b.classify_point([25.2, 20.0, 12.2]).unwrap(), Outside);
+}
+
+/// An intentional through selection carries the round through in either order.
+#[test]
+fn a_round_picked_either_side_of_a_bore_builds_alike_in_either_order() {
+    all_fixes();
+    let picks = [[25.0, 6.0, 12.0], [25.0, 34.0, 12.0]];
+    for r in [1.3499, 1.5] {
+        let mut volumes = Vec::new();
+        for order in [[0, 1], [1, 0]] {
+            let b = bored_step(false, &[20.0]);
+            let edges: Vec<usize> = order.iter().map(|&i| edge_at(&b, picks[i])).collect();
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{order:?}");
+            for y in [3.0, 15.0, 34.0] {
+                assert_eq!(
+                    b.classify_point([25.2, y, 12.2]).unwrap(),
+                    solidcore_ops::PointClass::Inside,
+                    "{order:?} y={y}"
+                );
+            }
+            volumes.push(volume(&b));
+        }
+        assert!(rel(volumes[0], volumes[1]) < 1e-9, "r={r} {volumes:?}");
+    }
+}
+
 /// The kernel rig's fix set (SolidCraft's preset, `solidcraft_fixes.rs`), as the rig runs its
 /// entries.
 fn rig_fixes() {
