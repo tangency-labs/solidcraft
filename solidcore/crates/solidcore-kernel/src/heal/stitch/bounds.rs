@@ -1729,7 +1729,7 @@ fn centred(
     b: [f64; 2],
     br: Ivl,
     target: Option<(f64, f64)>,
-) -> Result<f64> {
+) -> Result<Screened> {
     let mapped = |range: [f64; 2], s: Ivl, clip: Ivl| {
         let x = Ivl::from(range[0]) * (Ivl::from(1.0) - s) + Ivl::from(range[1]) * s;
         // Clip only the rounding spill of the affine parameter map.
@@ -1807,7 +1807,7 @@ fn centred(
             used += 1;
             let (bound, small, rejected) = cell(s0, s1)?;
             if let Some(lb) = rejected {
-                return Ok(lb);
+                return Ok(Screened::Beyond(lb));
             }
             let m = 0.5 * (s0 + s1);
             if small || level == CENTRED_DEPTH || !(s0 < m && m < s1) {
@@ -1832,12 +1832,48 @@ fn centred(
             break;
         }
     }
-    Ok(upper)
+    Ok(Screened::Upper(upper))
+}
+
+/// What a pair bound with decision thresholds proved ([`curves_screened`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Screened {
+    /// An upper bound on the distance of the pair over the whole range, as [`curves`]'.
+    Upper(f64),
+    /// A certified lower bound past the rejection threshold: the pair is at least this far apart
+    /// somewhere, and may be farther elsewhere. Never a bound on the whole range.
+    Beyond(f64),
+}
+
+/// The upper bound of a pair bound that has no rejection threshold.
+fn upper_only(screened: Screened) -> Result<f64> {
+    match screened {
+        Screened::Upper(upper) => Ok(upper),
+        Screened::Beyond(_) => Err(invalid("a pair bound without a threshold rejected")),
+    }
 }
 
 /// Bounds both directed curve gaps under the stated endpoint correspondence.
 pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) -> Result<f64> {
-    curves_impl(first, a, second, b, None)
+    upper_only(curves_impl(first, a, second, b, None)?)
+}
+
+/// Like [`curves`], but any cell certified `<= accept_bound` stops refining immediately: still an
+/// upper bound on the whole range, `<= accept_bound` where every cell is.
+pub(crate) fn curves_accepting(
+    first: &Curve,
+    a: [f64; 2],
+    second: &Curve,
+    b: [f64; 2],
+    accept_bound: f64,
+) -> Result<f64> {
+    upper_only(curves_impl(
+        first,
+        a,
+        second,
+        b,
+        Some((accept_bound, f64::INFINITY)),
+    )?)
 }
 
 /// Like [`curves`], but with decision thresholds:
@@ -1845,7 +1881,28 @@ pub(crate) fn curves(first: &Curve, a: [f64; 2], second: &Curve, b: [f64; 2]) ->
 ///   `<= accept_bound`); set `accept_bound = 0.0` when the caller needs the full tight bound on
 ///   accepted pairs.
 /// - Any station or cell whose certified lower bound strictly exceeds `reject_bound` returns
-///   that lower bound immediately (sound proof that the true supremum exceeds `reject_bound`).
+///   that lower bound immediately as [`Screened::Beyond`] (sound proof that the true supremum
+///   exceeds `reject_bound`, and no bound on it).
+pub(crate) fn curves_screened(
+    first: &Curve,
+    a: [f64; 2],
+    second: &Curve,
+    b: [f64; 2],
+    accept_bound: f64,
+    reject_bound: f64,
+) -> Result<Screened> {
+    if reject_bound.is_finite() {
+        if let Ok(lb) = curves_lower_sample(first, a, second, b) {
+            if lb > reject_bound {
+                return Ok(Screened::Beyond(lb));
+            }
+        }
+    }
+    curves_impl(first, a, second, b, Some((accept_bound, reject_bound)))
+}
+
+/// [`curves_screened`]'s number, the upper bound or the rejection witness alike.
+#[cfg(test)]
 pub(crate) fn curves_within(
     first: &Curve,
     a: [f64; 2],
@@ -1854,14 +1911,11 @@ pub(crate) fn curves_within(
     accept_bound: f64,
     reject_bound: f64,
 ) -> Result<f64> {
-    if reject_bound.is_finite() {
-        if let Ok(lb) = curves_lower_sample(first, a, second, b) {
-            if lb > reject_bound {
-                return Ok(lb);
-            }
-        }
-    }
-    curves_impl(first, a, second, b, Some((accept_bound, reject_bound)))
+    Ok(
+        match curves_screened(first, a, second, b, accept_bound, reject_bound)? {
+            Screened::Upper(d) | Screened::Beyond(d) => d,
+        },
+    )
 }
 
 fn curves_impl(
@@ -1870,7 +1924,7 @@ fn curves_impl(
     second: &Curve,
     b: [f64; 2],
     target: Option<(f64, f64)>,
-) -> Result<f64> {
+) -> Result<Screened> {
     let ar = checked_range(a)?;
     let br = checked_range(b)?;
     // With a common positive rational basis the difference is a convex combination
@@ -1879,11 +1933,11 @@ fn curves_impl(
     if a == b {
         if let (CurveKind::Conic(x), CurveKind::Conic(y)) = (first.kind(), second.kind()) {
             if let Some(bound) = conic_difference(x, y, ar)? {
-                return Ok(bound);
+                return Ok(Screened::Upper(bound));
             }
         }
         if let (CurveKind::Hermite(x), CurveKind::Hermite(y)) = (first.kind(), second.kind()) {
-            return hermite_difference(x, y, ar);
+            return hermite_difference(x, y, ar).map(Screened::Upper);
         }
         let x = rational_base(first)?;
         let y = if x.is_some() {
@@ -1915,7 +1969,7 @@ fn curves_impl(
                         }
                     }))?);
                 }
-                return Ok(upper);
+                return Ok(Screened::Upper(upper));
             }
             // Local single-span identity: if `[ar.lo, ar.hi]` lies inside one knot span of `x`
             // and one knot span of `y` with identical degree, identical active `2 * p` knots, and
@@ -1961,7 +2015,7 @@ fn curves_impl(
                     let xc = x.cpts().get(kx - p..=kx);
                     let yc = y.cpts().get(ky - p..=ky);
                     if xk.is_some() && xk == yk && xc.is_some() && xc == yc {
-                        return Ok(0.0);
+                        return Ok(Screened::Upper(0.0));
                     }
                 }
             }
@@ -1976,7 +2030,7 @@ fn curves_impl(
         if let (Some(p), Some(q)) = (polynomial(first, a)?, polynomial(second, b)?) {
             let delta: Cubic =
                 core::array::from_fn(|k| difference(coefficient(&p, k), coefficient(&q, k)));
-            return norm(bernstein_hull(&delta)?);
+            return norm(bernstein_hull(&delta)?).map(Screened::Upper);
         }
     }
     // Curves without an affine parameter difference: the mean-value form on bisected cells
@@ -2031,7 +2085,7 @@ fn curves_impl(
             ))?);
         }
     }
-    Ok(upper)
+    Ok(Screened::Upper(upper))
 }
 
 #[cfg(test)]
@@ -3369,5 +3423,53 @@ mod tests {
             vec![0.0, 0.0, 1.0, 2.0, 2.0],
         );
         assert_eq!(curves(&x, [0.0, 1.0], &y, [0.0, 1.0]).unwrap(), 0.0);
+    }
+
+    /// The direct trim cleanup bounds how far it moves a trim knot window by window: each window
+    /// reads the two splines whole a few times (their checks and their data), as the bound of
+    /// one pair does, and no enclosure at sample stations adds whole reads of both splines to
+    /// every window of a long trim whose cut is local.
+    #[test]
+    fn a_trim_cleanup_reads_each_spline_a_few_times_per_knot_window() {
+        use crate::geom::extent2d::Extent2d;
+        use crate::surface::plane::Plane;
+        use crate::surface::surface::Surface;
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::from_normal(Point3::ZERO, Vec3::new(0.0, 0.0, 1.0)));
+        // A UV polyline on a gentle zigzag whose 100th point is doubled: one piece of no length.
+        let mut points: Vec<CPoint> = (0..200_u32)
+            .map(|i| CPoint {
+                x: 0.001 * f64::from(i),
+                y: 0.0001 * f64::from((i % 20).abs_diff(10)),
+                z: NOZ,
+                w: NOW,
+            })
+            .collect();
+        points.insert(100, points[100]);
+        let m = points.len();
+        let mut knots = vec![0.0, 0.0];
+        knots.extend((1..m - 1).map(|i| i as f64));
+        knots.extend([(m - 1) as f64; 2]);
+        let trim = BSplineCurve::from_nurb(Nurbs::new(points, 1, knots).unwrap(), 2, true);
+        let domain = Extent2d::from_bounds(-1.0, -1.0, 3.0, 1.0);
+        let before = whole_spline_reads();
+        let (cleaned, refused) = crate::heal::tolerance_defects::prepare_direct_trim_cleanup(
+            &k,
+            &trim,
+            &plane,
+            &domain,
+            1.0e-2,
+            [false, false],
+            [false, false],
+        )
+        .unwrap();
+        let reads = whole_spline_reads() - before;
+        assert!(cleaned.is_some(), "the doubled point is cut: {refused:?}");
+        // the knots of the trim and of the cut trim reparameterized onto its interval
+        let windows = 2 * m;
+        assert!(
+            reads <= 8 * windows,
+            "{reads} whole-spline reads over about {windows} windows"
+        );
     }
 }
