@@ -1640,18 +1640,21 @@ fn slanted_overhang_unsupported_outside_band_is_trimmed_without_relief_slot() {
         develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap()
     };
 
-    // Bend ends at x = 125 (where the 45° side meets the tangent line y = 5): nothing on the kept
-    // side runs past 125, so the 5 mm triangular overhang in the band must be trimmed past x = 130
-    // with no separate relief slot trim.
-    let unsupported = build(125.0);
-    let trims_a: Vec<_> = unsupported.trims.iter().filter(|tr| tr.panel == 0).collect();
-    assert_eq!(trims_a.len(), 1, "no relief slot cut through unsupported overhang: {trims_a:?}");
-    let max_x = trims_a[0].region.outer.segs.iter().map(|s| s.start().x).fold(f64::NEG_INFINITY, f64::max);
-    assert!(max_x > 130.0, "band trim must extend past the 45° overhang (x = 130), got {max_x}");
+    // Bend ends at x = 125 (where the 45° side meets the tangent line y = 5) and x = 122 (where
+    // the tangent line reaches 125 > 122 + 2.5, but the 1.25 mm relief depth reaches y = 6.25 where
+    // the slanted edge is only at x = 123.75 < 124.5): in both cases cutting the relief slot would
+    // sever the triangular overhang, so the band trim must extend past x = 130 with no relief slot.
+    for bend_end in [125.0, 122.0] {
+        let unsupported = build(bend_end);
+        let trims_a: Vec<_> = unsupported.trims.iter().filter(|tr| tr.panel == 0).collect();
+        assert_eq!(trims_a.len(), 1, "bend_end={bend_end}: no relief slot cut through unsupported overhang: {trims_a:?}");
+        let max_x = trims_a[0].region.outer.segs.iter().map(|s| s.start().x).fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_x > 130.0, "bend_end={bend_end}: band trim must extend past x = 130, got {max_x}");
+    }
 
-    // Control: bend ends at x = 120 (5 mm short of where the 45° side meets y = 5, wider than the
-    // 2.5 mm relief slot): the kept side supports material past x = 122.5, so the band stops at
-    // 120 and the relief slot is cut.
+    // Control: bend ends at x = 120 (at y = 6.25 past the relief depth, the slanted edge is at
+    // x = 123.75 > 120 + 2.5 = 122.5): the kept side supports material past the full relief
+    // footprint, so the band stops at 120 and the relief slot is cut.
     let supported = build(120.0);
     let trims_a: Vec<_> = supported.trims.iter().filter(|tr| tr.panel == 0).collect();
     assert_eq!(trims_a.len(), 2, "supported panel keeps its relief slot: {trims_a:?}");

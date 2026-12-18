@@ -1409,20 +1409,20 @@ fn add_zone(
         let sign = depth.signum();
         let extent = if tail == Tail::Keep { band_extent(region, region_place, frame, line, depth) } else { None };
         // Material in the band past an end (and its bend relief slot) only stays attached to the
-        // panel if the post-rip panel also reaches past it outside the band; otherwise keeping it
-        // (and cutting a slot through it) severs a loose triangular corner (#34871).
-        let outside = match (
-            band_extent(region, region_place, frame, line - sign * 2.0 * EDGE_TOL, 0.0),
-            band_extent(region, region_place, frame, line + depth + sign * 2.0 * EDGE_TOL, 0.0),
-        ) {
-            (Some((a0, a1)), Some((b0, b1))) => Some((a0.min(b0), a1.max(b1))),
-            (Some(x), None) | (None, Some(x)) => Some(x),
-            (None, None) => None,
-        };
+        // panel if the post-rip panel also reaches past it beyond the full relief footprint (both
+        // width and depth); otherwise keeping it and cutting the slot severs a loose triangular
+        // corner (#34871).
+        let far_outside = band_extent(region, region_place, frame, line + depth + sign * 2.0 * EDGE_TOL, 0.0);
         let supported = |r: &Relief, u: f64, out_dir: f64| {
-            let w = match *r {
-                Relief::Slot { width, .. } | Relief::Obround { width, .. } => width.max(0.0),
-                _ => 0.0,
+            let (w, slot_depth) = match *r {
+                Relief::Slot { width, depth: d } | Relief::Obround { width, depth: d } if width > 0.0 => (width, d.max(0.0)),
+                _ => (0.0, 0.0),
+            };
+            let kept = band_extent(region, region_place, frame, line - sign * (slot_depth + 2.0 * EDGE_TOL), 0.0);
+            let outside = match (kept, far_outside) {
+                (Some((a0, a1)), Some((b0, b1))) => Some((a0.min(b0), a1.max(b1))),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
             };
             outside.is_some_and(|(klo, khi)| if out_dir < 0.0 { klo < u - w - EDGE_TOL } else { khi > u + w + EDGE_TOL })
         };
