@@ -245,52 +245,77 @@ pub fn check(brep: &View<'_>) -> Result<()> {
     if crate::beside::declines(&kernel) || (brep.edges.len() < 64 && brep.faces.len() < 16) {
         return walk(brep, &mut within);
     }
-    let points: Vec<[crate::math::Vec3; 3]> = if brep.edges.len() >= 64 {
-        if let Some(done) = crate::beside::work_beside(&kernel, brep.edges.len(), |_, i| {
+    let mut points: Vec<[crate::math::Vec3; 3]> = Vec::new();
+    in_rounds(
+        &kernel,
+        brep.edges.len(),
+        brep.edges.len() >= 64,
+        |_, i| {
             let at = Record::Edge(index(i));
             let e = brep
                 .edges
                 .get(i)
                 .ok_or_else(|| unevaluable(at, "edge reference"))?;
             check_edge(brep, i, e, &mut within)
-        }) {
-            let mut out = Vec::with_capacity(done.len());
-            for (res, _) in done {
-                out.push(res?);
-            }
-            out
-        } else {
-            brep.edges
-                .iter()
-                .enumerate()
-                .map(|(i, e)| check_edge(brep, i, e, &mut within))
-                .collect::<Result<Vec<_>>>()?
-        }
-    } else {
-        brep.edges
-            .iter()
-            .enumerate()
-            .map(|(i, e)| check_edge(brep, i, e, &mut within))
-            .collect::<Result<Vec<_>>>()?
-    };
-
-    if brep.faces.len() >= 16 {
-        if let Some(done) = crate::beside::work_beside(&kernel, brep.faces.len(), |wk, fi| {
+        },
+        |p| points.push(p),
+    )?;
+    let points = &points;
+    in_rounds(
+        &kernel,
+        brep.faces.len(),
+        brep.faces.len() >= 16,
+        |wk, fi| {
             let at = Record::Face(index(fi));
             let f = brep
                 .faces
                 .get(fi)
                 .ok_or_else(|| unevaluable(at, "face reference"))?;
-            check_face(wk, brep, &points, fi, f, &mut within)
-        }) {
-            for (res, _) in done {
-                res?;
+            check_face(wk, brep, points, fi, f, &mut within)
+        },
+        |()| {},
+    )
+}
+
+/// `work(kernel, i)` for each `i` in `0..n` in order, each answer handed to `keep`, up to the
+/// first mismatch, which is returned. With `beside`, a round of items at a time is worked out
+/// on threads beside each other ([`crate::beside::work_beside`]) and its answers taken in order
+/// before the next round starts, so past the first mismatch at most the rest of its round is
+/// worked out, as one after another none is; a round the threads decline is worked out here.
+fn in_rounds<T: Send>(
+    k: &crate::Kernel,
+    n: usize,
+    beside: bool,
+    work: impl Fn(&crate::Kernel, usize) -> Result<T> + Sync,
+    mut keep: impl FnMut(T),
+) -> Result<()> {
+    // (a few items for each thread: enough to keep them busy, few past a mismatch)
+    let round = if beside {
+        crate::beside::one_round().saturating_mul(4)
+    } else {
+        n
+    };
+    let mut start = 0;
+    while start < n {
+        let end = n.min(start.saturating_add(round.max(1)));
+        let done = if beside {
+            crate::beside::work_beside(k, end - start, |wk, j| work(wk, start + j))
+        } else {
+            None
+        };
+        match done {
+            Some(done) => {
+                for (answer, _) in done {
+                    keep(answer?);
+                }
             }
-            return Ok(());
+            None => {
+                for i in start..end {
+                    keep(work(k, i)?);
+                }
+            }
         }
-    }
-    for (fi, f) in brep.faces.iter().enumerate() {
-        check_face(&kernel, brep, &points, fi, f, &mut within)?;
+        start = end;
     }
     Ok(())
 }
@@ -599,4 +624,58 @@ pub fn signed_area(ring: &[[f64; 2]]) -> f64 {
         .zip(ring.iter().cycle().skip(1))
         .map(|(p, q)| p[0] * q[1] - q[0] * p[1])
         .sum::<f64>()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn off(i: usize) -> Mismatch {
+        Mismatch {
+            record: Record::Face(index(i)),
+            problem: Problem::Unevaluable(format!("item {i}")),
+        }
+    }
+
+    /// The check's stages take their items a round at a time: past the first mismatch at most
+    /// the rest of its round is worked out, not every item of the stage, and the mismatch and
+    /// the answers kept before it are those of the items in order, as one after another.
+    #[test]
+    fn a_mismatch_ends_its_stage_within_one_round() {
+        let kernel = crate::Kernel::default();
+        let n = 10_000;
+        for beside in [false, true] {
+            let worked = AtomicUsize::new(0);
+            let mut kept = Vec::new();
+            let first = in_rounds(
+                &kernel,
+                n,
+                beside,
+                |_, i| {
+                    worked.fetch_add(1, Ordering::Relaxed);
+                    if i == 3 || i == 7 {
+                        Err(off(i))
+                    } else {
+                        Ok(i)
+                    }
+                },
+                |i| kept.push(i),
+            );
+            assert_eq!(first, Err(off(3)), "beside: {beside}");
+            assert_eq!(kept, [0, 1, 2], "beside: {beside}");
+            let round = crate::beside::one_round() * 4;
+            let worked = worked.load(Ordering::Relaxed);
+            assert!(
+                worked <= round.max(4),
+                "beside: {beside}: {worked} items worked out for a mismatch at the 4th"
+            );
+        }
+        // Without a mismatch every item is kept, in order.
+        for beside in [false, true] {
+            let mut kept = Vec::new();
+            in_rounds(&kernel, 1000, beside, |_, i| Ok(i), |i| kept.push(i)).unwrap();
+            assert!(kept.iter().copied().eq(0..1000), "beside: {beside}");
+        }
+    }
 }
