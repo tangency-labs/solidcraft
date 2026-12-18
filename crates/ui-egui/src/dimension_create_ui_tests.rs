@@ -5167,3 +5167,75 @@ fn measure_the_window_held_by_a_shown_dimension_value() {
         }
     }
 }
+
+#[test]
+fn selection_dimensions_reveal_the_sketch_driver_and_apply_one_change() {
+    use crate::feature_dims::provider::emphasis;
+    use solidcraft_ui_intent::manipulation::selection::Emphasis;
+    let (mut h, distance) = plate_values_shown();
+    let feature = h.app.viewport.edit_feature.unwrap();
+    let sketch = h.app.viewport.edit_dimensions.unwrap();
+    h.app.run("parameters.change", json!({"name":distance, "expression":"d2"})).unwrap();
+    h.settle();
+    let driver = h.app.session.doc.sketch(sketch).unwrap().constraints.iter().find(|c| c.param.as_deref() == Some("d2")).unwrap().id.clone();
+    let before = h.app.session.undo.len();
+    let selected = h.app.session.selection.clone();
+    assert_eq!(emphasis(&h.app, true, feature, &distance), Emphasis::Passive);
+    let at = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+    h.step(&json!({"click":[at.x,at.y]})).unwrap();
+    h.frames(2);
+    assert!(!crate::feature_dims::editing());
+    assert_eq!(h.app.session.selection, selected);
+    assert_eq!(h.app.session.undo.len(), before);
+    assert_eq!(emphasis(&h.app, true, feature, &distance), Emphasis::Active);
+    assert_eq!(emphasis(&h.app, false, sketch, &driver), Emphasis::Chosen);
+    let at = model_text(&h, "d2");
+    h.step(&json!({"click":at,"double":true})).unwrap();
+    assert!(crate::dim_view::editing());
+    type_value(&mut h, "14");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    h.settle();
+    assert_eq!(plate_height(&h), 14.0);
+    assert_eq!(plate_max(&h), [20.0, 14.0]);
+    assert_eq!(h.app.session.undo.len(), before + 1);
+    let inputs = crate::feature_dims::inputs(&h.app, feature);
+    assert_eq!(inputs.iter().find(|i| i.name == distance).unwrap().expression, "d2");
+}
+
+#[test]
+fn selection_dimensions_share_a_hidden_sketch_and_drag_only_the_label() {
+    let (mut h, distance) = plate_values_shown();
+    let sketch = h.app.viewport.edit_dimensions.unwrap();
+    h.app.session.visibility.shown_dimensions.push(sketch);
+    h.settle();
+    assert_eq!(crate::dim_view::model_drawn().len(), 2);
+    let saved = h.app.session.doc.to_json();
+    let before = h.app.session.undo.len();
+    let name = format!("feature_value_text:{distance}");
+    let from = crate::scenario::handle_at(&name).unwrap();
+    let to = from + egui::vec2(44.0, 24.0);
+    h.step(&json!({"drag":[[from.x,from.y],[to.x,to.y]], "steps":6})).unwrap();
+    h.settle();
+    assert!(crate::scenario::handle_at(&name).unwrap().distance(to) < 3.0);
+    assert_eq!(h.app.session.doc.to_json(), saved);
+    assert_eq!(h.app.session.undo.len(), before);
+    assert!(!crate::feature_dims::editing());
+}
+
+#[test]
+fn selection_dimensions_discard_a_stale_arrow_drag_before_it_overwrites_a_new_driver() {
+    let (mut h, distance) = plate_values_shown();
+    let grip = crate::scenario::handle_at(&format!("feature_value:{distance}")).unwrap();
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    assert!(crate::feature_dims::drag_start(&h.app, &proj, grip));
+    crate::feature_dims::drag_to(&proj, grip - egui::vec2(0.0, 40.0), true);
+    h.app.run("parameters.change", json!({"name":distance, "expression":"d2"})).unwrap();
+    let after = h.app.session.undo.len();
+    // The press coordinates still refer to the frame with a literal Distance.
+    crate::feature_dims::drag_end(&mut h.app);
+    assert!(!crate::feature_dims::drag_start(&h.app, &proj, grip));
+    h.settle();
+    let values = crate::feature_dims::inputs(&h.app, h.app.viewport.edit_feature.unwrap());
+    assert_eq!(values.iter().find(|i| i.name == distance).unwrap().expression, "d2");
+    assert_eq!(h.app.session.undo.len(), after);
+}

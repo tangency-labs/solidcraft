@@ -518,6 +518,7 @@ pub struct ViewportState {
     /// The feature whose own values Edit Dimensions shows beside its sketch's dimensions
     /// (`crate::feature_dims`): view state only, never saved, hidden with them.
     pub edit_feature: Option<u64>,
+    pub(crate) dimension_selection: crate::feature_dims::provider::State,
     /// Model notes: the callout selected and the one under the pointer (`model_notes`).
     pub(crate) notes: crate::model_notes::State,
     /// Single sketch curve selected by a pen or finger: its quick size label.
@@ -13481,6 +13482,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
             && !axes.contains(a)
             && !crate::joint_handles::start_drag(app, &proj, a)
             && !crate::feature_dims::drag_start(app, &proj, a)
+            && !crate::feature_dims::provider::start_label(app, a)
             && !crate::plane_resize::drag_start(app, &proj, a)
             && !crate::occurrence_drag::start(app, &proj, a)
             && !crate::joint_drag::start(app, &proj, a)
@@ -13584,6 +13586,10 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         crate::feature_dims::drag_end(app);
     }
+    if app.viewport.dimension_selection.moving() {
+        let p = ui.input(|i| i.pointer.interact_pos());
+        app.viewport.dimension_selection.move_label(p, primary_down && !resp.drag_stopped());
+    }
     // Box selection also follows a pen or finger moved on after a hold, including in a tool.
     // Placing the anchor never adds or removes entity picks.
     if app.viewport.pen_sketch_stroke.is_none()
@@ -13604,6 +13610,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         && !crate::sketch_text_handles::dragging(app)
         && !crate::plane_resize::dragging()
         && !crate::feature_dims::dragging()
+        && !app.viewport.dimension_selection.moving()
     {
         // The release frame (#26394) moves a running box to where the button went up, from the
         // press kept beside it; it never starts one, so a box dropped earlier stays dropped.
@@ -13659,6 +13666,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::joint_handles::offsets::paint(app, ui, &painter, resp.id);
     paint_lost_sources(app, &painter, &proj);
     overlays(app, &painter, &proj);
+    crate::feature_dims::provider::prepare(app);
     crate::browser::dims_overlay(app, &painter, &proj);
     paint_device_pivot(app, &painter, &proj);
     crate::model_annotations::draw(app, &painter, &proj);

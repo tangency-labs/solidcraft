@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod edit;
+pub mod selection;
 pub use edit::{Candidate, Capture, Edit, EditSession, PairEdit, PreviewTag};
 
 pub const VERSION: u16 = 1;
@@ -158,54 +159,11 @@ impl ManipulationSet {
         let NodeKind::Group { children, .. } = &fallback.kind else {
             return Err("expected a fallback field group".into());
         };
-        let mut fields = BTreeMap::new();
+        let bindings = checked_fields(&self.bindings, children)?;
         let mut ids = BTreeSet::from([&fallback.id]);
         for child in children {
             if !ids.insert(&child.id) {
                 return Err(format!("duplicate field {}", child.id));
-            }
-            if let NodeKind::Value(value) = &child.kind {
-                fields.insert(&child.id, value);
-            }
-        }
-        let mut revision = None;
-        let mut bindings = BTreeMap::new();
-        for binding in &self.bindings {
-            let id = &binding.field;
-            if bindings.insert(id, binding).is_some() {
-                return Err(format!("duplicate binding {id}"));
-            }
-            let value = fields.get(id).ok_or_else(|| format!("missing field {id}"))?;
-            let current = match (binding.unit, &value.ty, &value.value) {
-                (Unit::Millimetres, ValueType::Length, ValueData::Length(n)) | (Unit::Radians, ValueType::Angle, ValueData::Angle(n)) => *n,
-                _ => return Err(format!("wrong unit for {id}")),
-            };
-            if value.label.is_none()
-                || !matches!(
-                    (&binding.authority, &value.availability),
-                    (Authority::Input, Availability::Enabled) | (Authority::Linked { .. } | Authority::Result, Availability::Disabled(_))
-                )
-            {
-                return Err(format!("unlabelled or incompatible fallback for {id}"));
-            }
-            if binding.authority == Authority::Input && revision.replace(value.revision).is_some_and(|r| r != value.revision) {
-                return Err("inconsistent driver revisions".into());
-            }
-            if !binding.accepts(current) {
-                return Err(format!("invalid limits for {id}"));
-            }
-        }
-        // Every link must terminate at an independent driver. Bound traversal
-        // by the table size even when the cycle does not contain its start.
-        for binding in &self.bindings {
-            let mut current = binding;
-            let mut remaining = bindings.len();
-            while let Authority::Linked { driver } = &current.authority {
-                remaining = remaining.checked_sub(1).ok_or_else(|| format!("cyclic link at {driver}"))?;
-                current = bindings.get(driver).ok_or_else(|| format!("missing driver {driver}"))?;
-                if current.unit != binding.unit || current.authority == Authority::Result {
-                    return Err(format!("invalid driver {driver}"));
-                }
             }
         }
         let mut writes = BTreeSet::new();
@@ -220,7 +178,9 @@ impl ManipulationSet {
                 if !direction.iter().all(|v| v.is_finite()) || *direction == [0.0; 3] {
                     return Err(format!("invalid direction at {}", op.id));
                 }
-                if !bindings.get(field).is_some_and(|b| b.unit == unit && b.authority == Authority::Input) || !writes.insert(field.clone()) {
+                if !bindings.get(field).is_some_and(|b| b.binding.unit == unit && b.binding.authority == Authority::Input)
+                    || !writes.insert(field.clone())
+                {
                     return Err(format!("missing, incompatible or repeated driver {field}"));
                 }
                 Ok(())
@@ -243,4 +203,81 @@ impl ManipulationSet {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Copy)]
+struct Bound<'a> {
+    binding: &'a Binding,
+    node: &'a Node,
+    driver: Option<&'a Node>,
+}
+
+/// A selection may show only readouts, without a manipulation operation.
+/// Both projections must agree on field identity, units and write authority.
+fn checked_fields<'a>(bindings: &'a [Binding], children: &'a [Node]) -> Result<BTreeMap<&'a NodeId, Bound<'a>>, String> {
+    let mut fields = BTreeMap::new();
+    for child in children {
+        if fields.insert(&child.id, child).is_some() {
+            return Err(format!("duplicate field {}", child.id));
+        }
+    }
+    let mut revision = None;
+    let mut index = BTreeMap::new();
+    for binding in bindings {
+        let id = &binding.field;
+        let node = *fields.get(id).ok_or_else(|| format!("missing field {id}"))?;
+        let NodeKind::Value(value) = &node.kind else { return Err(format!("missing field {id}")) };
+        let driver = (binding.authority == Authority::Input).then_some(node);
+        if index.insert(id, Bound { binding, node, driver }).is_some() {
+            return Err(format!("duplicate binding {id}"));
+        }
+        let current = match (binding.unit, &value.ty, &value.value) {
+            (Unit::Millimetres, ValueType::Length, ValueData::Length(n)) | (Unit::Radians, ValueType::Angle, ValueData::Angle(n)) => *n,
+            _ => return Err(format!("wrong unit for {id}")),
+        };
+        if value.label.is_none()
+            || !matches!(
+                (&binding.authority, &value.availability),
+                (Authority::Input, Availability::Enabled) | (Authority::Linked { .. } | Authority::Result, Availability::Disabled(_))
+            )
+        {
+            return Err(format!("unlabelled or incompatible fallback for {id}"));
+        }
+        if binding.authority == Authority::Input && revision.replace(value.revision).is_some_and(|r| r != value.revision) {
+            return Err("inconsistent driver revisions".into());
+        }
+        if !binding.accepts(current) {
+            return Err(format!("invalid limits for {id}"));
+        }
+    }
+    // Resolve each chain once. A large sketch may share a driver across
+    // many intervals. A repeated link cannot exceed the number of fields.
+    let mut path = Vec::new();
+    for binding in bindings {
+        if !matches!(binding.authority, Authority::Linked { .. }) {
+            continue;
+        }
+        let mut id = &binding.field;
+        let driver = loop {
+            let current = *index.get(id).ok_or_else(|| format!("missing driver {id}"))?;
+            if current.binding.unit != binding.unit || current.binding.authority == Authority::Result {
+                return Err(format!("invalid driver {id}"));
+            }
+            if let Some(driver) = current.driver {
+                break driver;
+            }
+            if path.len() >= index.len() {
+                return Err(format!("cyclic link at {id}"));
+            }
+            path.push(id);
+            let Authority::Linked { driver } = &current.binding.authority else { return Err(format!("missing driver {id}")) };
+            id = driver;
+        };
+        for link in path.drain(..) {
+            if let Some(current) = index.get_mut(link) {
+                current.driver = Some(driver);
+            }
+        }
+    }
+    Ok(index)
 }

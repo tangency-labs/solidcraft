@@ -702,13 +702,13 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
         || app.dialog.as_ref().is_some_and(|d| matches!(&d.kind, Kind::Measure { labels, .. } if labels.contains(p)))
         || app.dialog.as_ref().is_some_and(|d| crate::loft_handles::owns_pointer(d, p))
         || app.dialog.as_ref().and_then(|d| d.path_plane_grip).is_some_and(|grip| grip.contains(p))
-        || app.quick_measure.details().is_some() && app.quick_measure.labels.contains(p)
+        || app.quick_measure.details(app).is_some() && app.quick_measure.labels.contains(p)
 }
 
 /// Quick measurement's open X, Y and Z distances (#24308): the measured line and its X, Y and Z
 /// path with their labels, drawn and dragged as the Measure tool's are.
 fn quick_measure_paths(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj) {
-    let Some(r) = app.quick_measure.details().cloned() else { return };
+    let Some(r) = app.quick_measure.details(app).cloned() else { return };
     let mut labels = std::mem::take(&mut app.quick_measure.labels);
     labels.start_frame();
     if !ui.input(|i| i.pointer.primary_down()) {

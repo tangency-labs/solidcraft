@@ -2004,3 +2004,23 @@ fn clearing_sketch_draw_dim_box_does_not_error_and_draws_freely() {
     let sketch = state.sketch(h.app.session.active_sketch.unwrap()).unwrap();
     assert_eq!(sketch.sketch.curves.len(), 4, "Two-Point Rectangle should place all 4 edges");
 }
+
+#[test]
+fn selection_dimensions_keep_the_cursor_hint_distinct_from_typed_input() {
+    use solidcraft_ui_intent::manipulation::selection::Emphasis;
+    let mut h = drawing("sketch.rectangle.two_point");
+    let dims = &h.app.tool.as_ref().unwrap().dims;
+    assert_eq!(super::emphasis(&dims[0], true), Emphasis::Chosen);
+    assert!(!super::is_typed(&dims[0]));
+    assert_eq!(super::emphasis(&dims[1], false), Emphasis::Passive);
+    type_value(&mut h, "span=2 cm");
+    tab(&mut h, false);
+    assert_focus(&h, 1);
+    let tool = h.app.tool.as_ref().unwrap();
+    assert_eq!(super::emphasis(&tool.dims[0], false), Emphasis::Active);
+    assert_eq!(super::locked_value(&h.app, tool, "Width"), Some(20.0));
+    assert_eq!(super::locked_value(&h.app, tool, "Height"), None);
+    type_value(&mut h, "12 mm");
+    h.step(&json!({"key":"Enter"})).unwrap();
+    assert!(h.app.session.doc.param("span").is_some());
+}

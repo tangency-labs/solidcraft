@@ -1204,3 +1204,101 @@ fn registration_resolved_expressions_keep_scope_identity_and_source() {
     let linked = Visit::new(id("tool")).resolved_expression(field.clone(), "", false).unwrap();
     assert!(linked.evaluate(Binding::angle(field), |_| Ok(0.1)).is_err());
 }
+
+#[test]
+fn selection_dimensions_deduplicate_across_witnesses_and_keep_the_same_activation() {
+    use manipulation::{
+        Binding,
+        selection::{Access, DimensionId, Emphasis, Measurement, Selection, Witness},
+    };
+
+    let mut selection = Selection::default();
+    let mut instance = InstanceEpoch { module: "tool".into(), instance: 1 };
+    let fields = [node("tool/depth", value(ValueType::Length, ValueData::Length(12.0)))];
+    let bindings = [Binding::length(id("tool/depth"))];
+    let depth = Measurement { id: DimensionId { owner: id("sketch/1"), local: id("constraint/1") }, field: Some(id("saved/depth")), published: true };
+    let other = Measurement { id: DimensionId { owner: id("sketch/2"), local: id("constraint/1") }, field: None, published: false };
+    let reports = [
+        (Witness::Face(id("face/top")), depth.clone()),
+        (Witness::Edge(id("edge/rim")), depth.clone()),
+        (Witness::Sketch(id("sketch/1")), depth.clone()),
+        (Witness::Face(id("face/top")), depth.clone()),
+        (Witness::Sketch(id("sketch/2")), other.clone()),
+    ];
+    let draft = [(depth.id.clone(), fields[0].id.clone())];
+    let mut dims = selection.collect(&instance, &bindings, &fields, &draft, reports.clone()).unwrap();
+    assert_eq!(dims.marks().count(), 2);
+    let mark = dims.marks().find(|m| m.measurement.id == depth.id).unwrap();
+    assert_eq!(mark.witnesses.len(), 3);
+    assert!(mark.measurement.published);
+    assert_eq!(mark.field(), Some(&fields[0]));
+    assert_eq!(mark.binding(), Some(&bindings[0]));
+    assert_eq!(dims.emphasis(&depth.id), Some(Emphasis::Passive));
+    assert!(dims.access().is_none());
+    assert!(dims.activate(&depth.id));
+    assert_eq!(dims.emphasis(&depth.id), Some(Emphasis::Chosen));
+    assert_eq!(dims.emphasis(&other.id), Some(Emphasis::Active));
+    assert!(matches!(dims.access(), Some(Access::Edit(n)) if std::ptr::eq(n, &fields[0])));
+
+    let mut dims = selection.collect(&instance, &bindings, &fields, &draft, reports.clone().into_iter().rev()).unwrap();
+    assert_eq!(dims.emphasis(&depth.id), Some(Emphasis::Chosen));
+    assert!(dims.activate(&other.id));
+    assert!(matches!(dims.access(), Some(Access::ReadOnly)));
+    let invalid = [(other.id.clone(), fields[0].id.clone())];
+    assert!(selection.collect(&instance, &bindings, &fields, &invalid, [reports[4].clone()]).is_err());
+    let mut dims = selection.collect(&instance, &bindings, &fields, &draft, reports.clone()).unwrap();
+    assert!(dims.activate(&other.id));
+    instance.instance += 1;
+    let mut dims = selection.collect(&instance, &bindings, &fields, &draft, reports.clone()).unwrap();
+    assert!(dims.access().is_none());
+    assert!(dims.activate(&depth.id));
+    assert_eq!(selection.collect(&instance, &[], &[], &[], []).unwrap().marks().count(), 0);
+    assert!(selection.collect(&instance, &bindings, &fields, &draft, reports).unwrap().access().is_none());
+}
+
+#[test]
+fn selection_dimensions_resolve_links_and_reject_ambiguous_or_stale_fields() {
+    use manipulation::{
+        Authority, Binding,
+        selection::{Access, DimensionId, Measurement, Selection, Witness},
+    };
+
+    let mut selection = Selection::default();
+    let instance = InstanceEpoch { module: "tool".into(), instance: 1 };
+    let mut fields =
+        ["tool/interval", "tool/span", "tool/depth", "tool/result"].map(|path| node(path, value(ValueType::Length, ValueData::Length(5.0))));
+    for i in [0, 1, 3] {
+        let NodeKind::Value(v) = &mut fields[i].kind else { panic!() };
+        v.availability = Availability::Disabled(label());
+    }
+    let mut bindings = fields.each_ref().map(|n| Binding::length(n.id.clone()));
+    bindings[0].authority = Authority::Linked { driver: fields[1].id.clone() };
+    bindings[1].authority = Authority::Linked { driver: fields[2].id.clone() };
+    bindings[3].authority = Authority::Result;
+    let report = |i: usize| {
+        (
+            Witness::Face(id("face/top")),
+            Measurement {
+                id: DimensionId { owner: id("feature/1"), local: fields[i].id.clone() },
+                field: Some(fields[i].id.clone()),
+                published: false,
+            },
+        )
+    };
+    let reports = [report(0), report(3)];
+    let mut dims = selection.collect(&instance, &bindings, &fields, &[], reports.clone()).unwrap();
+    assert!(dims.activate(&reports[1].1.id));
+    assert!(matches!(dims.access(), Some(Access::ReadOnly)));
+    assert!(dims.activate(&reports[0].1.id));
+    assert!(matches!(dims.access(), Some(Access::Reveal(n)) if std::ptr::eq(n, &fields[2])));
+
+    let mut conflict = report(3);
+    conflict.1.id = reports[0].1.id.clone();
+    assert!(selection.collect(&instance, &bindings, &fields, &[], [report(0), conflict]).is_err());
+    assert!(selection.collect(&instance, &bindings, &fields, &[], reports.clone()).unwrap().access().is_none());
+    assert!(selection.collect(&instance, &bindings[..2], &fields, &[], reports.clone()).is_err());
+    let other = InstanceEpoch { module: "other".into(), instance: 1 };
+    assert!(selection.collect(&other, &bindings, &fields, &[], reports.clone()).is_err());
+    bindings[1].authority = Authority::Linked { driver: fields[0].id.clone() };
+    assert!(selection.collect(&instance, &bindings, &fields, &[], reports).is_err());
+}

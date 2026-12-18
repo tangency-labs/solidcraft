@@ -982,3 +982,76 @@ fn viewport_manipulation_overlay_prioritizes_grip_then_editor_and_falls_back_to_
     v.revision += 1;
     assert!(!editor.matches(&module.instance, &changed));
 }
+
+#[test]
+fn selection_dimensions_edit_one_driver_and_reveal_its_linked_result() {
+    use manipulation::{
+        Authority, Binding, Datum, EditSession, Frame, ManipulationSet, Motion, Operation,
+        selection::{Access, DimensionId, Measurement, Selection, Witness},
+    };
+
+    let module = description(
+        json!({"value":{"label":{"user":"Depth"},"ty":"length","value":{"length":12.0},"revision":41,"availability":"enabled","commit":"on_release"}}),
+    );
+    let id = |path: &str| NodeId::new(path).unwrap();
+    let mut depth = module.root;
+    depth.id = id("test/depth");
+    let mut span = depth.clone();
+    span.id = id("test/span");
+    let NodeKind::Value(v) = &mut span.kind else { panic!() };
+    v.value = ValueData::Length(24.0);
+    v.availability = Availability::Disabled(Text::User("Linked".into()));
+    let bindings = [
+        Binding::length(depth.id.clone()),
+        Binding { authority: Authority::Linked { driver: depth.id.clone() }, ..Binding::length(span.id.clone()) },
+    ];
+    let operation = Operation {
+        id: id("test/pull"),
+        datum: Datum { reference: id("test/base"), frame: Frame::World, origin_mm: [0.0; 3] },
+        motion: Motion::Span { length: depth.id.clone(), direction: [0.0, 0.0, 1.0] },
+    };
+    let fallback = Node {
+        id: id("test/fields"),
+        kind: NodeKind::Group { purpose: GroupPurpose::Section, label: None, children: vec![depth, span] },
+        hints: Hints::default(),
+    };
+    let canvas = Node {
+        id: id("test/canvas"),
+        kind: ManipulationSet::new(bindings.to_vec(), vec![operation]).canvas(fallback).unwrap(),
+        hints: Hints::default(),
+    };
+    let NodeKind::Canvas { fallback, .. } = &canvas.kind else { panic!() };
+    let NodeKind::Group { children, .. } = &fallback.kind else { panic!() };
+    let reports = bindings.each_ref().map(|b| {
+        (
+            Witness::Edge(id("edge/rim")),
+            Measurement { id: DimensionId { owner: id("feature/1"), local: b.field.clone() }, field: Some(b.field.clone()), published: false },
+        )
+    });
+    let mut selection = Selection::default();
+    let mut dims = selection.collect(&module.instance, &bindings, children, &[], reports.clone()).unwrap();
+    assert!(dims.activate(&reports[1].1.id));
+    assert!(matches!(dims.access(), Some(Access::Reveal(n)) if std::ptr::eq(n, &children[0])));
+    assert!(manipulations::Editor::open(&module.instance, &children[1]).is_none());
+    assert!(dims.activate(&reports[0].1.id));
+    let Some(Access::Edit(field)) = dims.access() else { panic!() };
+    let mut editor = manipulations::Editor::open(&module.instance, field).unwrap();
+    editor.text = "18".into();
+    let intent = editor.intent(&context(), Phase::Commit).unwrap();
+    assert_eq!(intent.act, Act::SetAt { revision: 41, value: ValueData::Length(18.0) });
+    let stale = intent.clone();
+    let mut session = EditSession::new(module.instance, &canvas, [12.0, 24.0]).unwrap();
+    session
+        .handle(HostInstance(0), intent, |draft, writes| {
+            let [(target, ValueData::Length(n))] = writes else { panic!() };
+            assert_eq!(target, &children[0].id);
+            *draft = [*n, *n * 2.0];
+            Ok(())
+        })
+        .unwrap();
+    assert!(matches!(
+        session.handle(HostInstance(0), stale, |_, _| panic!("stale editor wrote twice")),
+        Err(solidcraft_ui_intent::Rejection::Stale(_))
+    ));
+    assert_eq!(session.draft(), &[18.0, 36.0]);
+}
