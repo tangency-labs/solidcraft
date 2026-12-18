@@ -2157,11 +2157,42 @@ pub fn bulges_out(surface: &Surface, p: V, n: V) -> bool {
     }
 }
 
+/// A polynomial spline whose control points all lie on the line through its first and last
+/// (within 1e-12 of their distance, rounding) as a [`Curve::Line`] between those two: the spline
+/// lies in the hull of its control points, so on that line, between its ends where the points run
+/// one way along it. `None` for any other curve.
+fn straight_spline(curve: &Curve) -> Option<Curve> {
+    let Curve::Spline { points, .. } = curve else {
+        return None;
+    };
+    let (&start, &end) = (points.first()?, points.last()?);
+    let span = sub(end, start);
+    let length = norm(span);
+    let d = unit(span)?;
+    let mut along = 0.0_f64;
+    for &p in points {
+        let r = sub(p, start);
+        let t = dot(r, d);
+        // on the line, and never back along it
+        if norm(cross(r, d)) > 1e-12 * length || t < along - 1e-12 * length {
+            return None;
+        }
+        along = along.max(t);
+    }
+    Some(Curve::Line { start, end })
+}
+
 /// Whether the angle between two faces along an edge on `curve` stays the same all along it:
 /// a line on planes, on cylinders it runs along and cones whose apex it passes through; a circle
 /// on planes square to its axis, and on cylinders, cones, spheres and tori about that axis.
 #[must_use]
 pub fn edge_turn_constant(curve: &Curve, faces: [&Surface; 2]) -> bool {
+    // a polynomial spline whose control points lie on one line is that line's segment (not
+    // upstream: a loft's edges are degree-1 splines, and a creased bar lofted at degree 1 was
+    // refused its envelope, found by SCX's truth catalogue)
+    if let Some(line) = straight_spline(curve) {
+        return edge_turn_constant(&line, faces);
+    }
     match curve {
         Curve::Line { start, end } => {
             let Some(d) = unit(sub(*end, *start)) else {
@@ -2374,6 +2405,32 @@ mod tests {
     }
 
     use super::*;
+
+    /// A degree-1 spline from (0, 0, 0) to (0, 0, 4) between two planes turns between them as the
+    /// line does (a lofted bar's edges are such splines); a spline whose middle point stands off
+    /// that line, or one that runs back along it, is no line.
+    #[test]
+    fn a_straight_spline_turns_its_faces_as_its_line_does() {
+        let plane = |u: V, v: V| Surface::Plane {
+            origin: [0.0; 3],
+            u_axis: u,
+            v_axis: v,
+        };
+        let (a, b) = (
+            plane([0.0, 0.0, 1.0], [1.0, 0.0, 0.0]),
+            plane([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]),
+        );
+        let spline = |points: Vec<V>| Curve::Spline {
+            knots: vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            points,
+        };
+        let straight = spline(vec![[0.0; 3], [0.0, 0.0, 2.0], [0.0, 0.0, 4.0]]);
+        assert!(edge_turn_constant(&straight, [&a, &b]));
+        let bent = spline(vec![[0.0; 3], [0.1, 0.0, 2.0], [0.0, 0.0, 4.0]]);
+        assert!(!edge_turn_constant(&bent, [&a, &b]));
+        let back = spline(vec![[0.0; 3], [0.0, 0.0, 5.0], [0.0, 0.0, 4.0]]);
+        assert!(!edge_turn_constant(&back, [&a, &b]));
+    }
 
     fn close(a: V, b: V) -> bool {
         norm(sub(a, b)) <= 1e-12 * (1.0 + norm(a))

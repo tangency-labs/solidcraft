@@ -1099,11 +1099,10 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         set_items_visible(s, &items, visible);
         let changed = Some(before.changed(&s.visibility));
         s.refresh_display();
+        // A group around the shown one can still be hidden.
+        let hidden_by_folder = if visible { still_hidden_by_folder(s, &items) } else { Vec::new() };
         let visibility = VisibilityState::from(&s.visibility);
-        return reply(
-            cmd,
-            BrowserVisibilityResult { visible, changed, isolated: None, hidden_by_folder: Vec::new(), visibility, param_warnings: Vec::new() },
-        );
+        return reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, hidden_by_folder, visibility, param_warnings: Vec::new() });
     }
     if let Some(value) = p.get("paths") {
         if ["items", "folder", "features", "joints"].iter().any(|k| p.get(*k).is_some_and(|v| !v.is_null())) {
@@ -1260,14 +1259,7 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     set_items_visible(s, &items, visible);
     let changed = Some(before.changed(&s.visibility));
     s.refresh_display();
-    // A folder keeps its own state, so a body shown in a hidden one is still not drawn (#31170).
-    let hidden_by_folder = items
-        .iter()
-        .filter_map(|item| match item {
-            Shown::Body(body) if visible => Some(HiddenByFolder { folder: s.body_hiding_folder(body)?, body: body.clone() }),
-            _ => None,
-        })
-        .collect();
+    let hidden_by_folder = if visible { still_hidden_by_folder(s, &items) } else { Vec::new() };
     let visibility = VisibilityState::from(&s.visibility);
     reply(cmd, BrowserVisibilityResult { visible, changed, isolated: None, hidden_by_folder, visibility, param_warnings: Vec::new() })
 }
@@ -1391,6 +1383,18 @@ fn set_items_visible(s: &mut Session, items: &[Shown], visible: bool) {
             }
         }
     }
+}
+
+/// The bodies among `items`, just shown, that a hidden folder or group still keeps out of the view.
+/// A folder keeps its own state, so a body shown in a hidden one is still not drawn (#31170).
+fn still_hidden_by_folder(s: &Session, items: &[Shown]) -> Vec<HiddenByFolder> {
+    items
+        .iter()
+        .filter_map(|item| match item {
+            Shown::Body(body) => Some(HiddenByFolder { folder: s.body_hiding_folder(body)?, body: body.clone() }),
+            _ => None,
+        })
+        .collect()
 }
 
 /// `contents` (#26012): the group keys given, each followed by the keys of the groups inside it, and
@@ -6547,6 +6551,27 @@ mod tests {
         run(&mut s, "browser.visibility", json!({"tree_folders": [key], "visible": false}));
         let r = hide_then_show(&mut s, json!({"items": ["A"]}));
         assert_eq!(r["hidden_by_folder"], json!([{"body": "A", "folder": key}]), "{r}");
+    }
+
+    /// #31170: showing a group with its contents says which group around it still hides them.
+    #[test]
+    fn showing_a_groups_contents_names_the_hidden_group_around_it() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "Box1", "body_name": "A"}));
+        let outer = run(&mut s, "browser.group", json!({"component": 0, "folder": "bodies", "items": [], "name": "Outer"}))["group"].clone();
+        let inner = run(&mut s, "browser.group", json!({"component": 0, "parent": outer, "items": ["A"], "name": "Inner"}))["group"].clone();
+        let (outer, inner) = (format!("c0/g{outer}"), format!("c0/g{inner}"));
+        let contents = |s: &mut Session, key: &str, visible: bool| {
+            run(s, "browser.visibility", json!({"tree_folders": [key], "contents": true, "visible": visible}))
+        };
+
+        let r = contents(&mut s, &outer, false);
+        assert!(r.get("hidden_by_folder").is_none(), "hiding says nothing of folders: {r}");
+        let r = contents(&mut s, &inner, true);
+        assert_eq!(r["hidden_by_folder"], json!([{"body": "A", "folder": outer}]), "{r}");
+        assert!(!s.body_visible("A") && s.folder_hidden(&outer));
+        let r = contents(&mut s, &outer, true);
+        assert!(r.get("hidden_by_folder").is_none() && s.body_visible("A"), "{r}");
     }
 
     /// #31170: a copy of a part has a Bodies folder of its own: only the copy whose folder is
