@@ -25,6 +25,11 @@ fn ray(proj: &Proj, p: Pos2) -> Sample {
     Sample::Ray { origin: xyz(o), direction: xyz(d) }
 }
 
+pub(super) fn plane_available(proj: &Proj, t: &Triad, point: Pos2, axis: usize) -> bool {
+    let (u, v) = t.basis(axis);
+    Pair::new(xyz(t.center), [xyz(u), xyz(v)], ray(proj, point), solidcraft_kernel::lines::line_line_closest).is_some()
+}
+
 pub(super) fn guide(painter: &Painter, proj: &Proj, from: Pos2, to: Pos2) {
     let delta = to - from;
     let Some([x, y, _]) = vector::unit([delta.x.into(), delta.y.into(), 0.]) else { return };
@@ -202,20 +207,16 @@ fn position(response: &Response, started: bool, pointers: &Pointers, contact: Op
     let ctx = &response.ctx;
     // A native cancellation may be paired with a synthetic egui Up while focused.
     let frame = pointers.frame();
-    if !ctx.input(|i| i.focused)
-        || frame.lost
-        || frame.dropped != 0
-        || frame.events.iter().any(|e| e.phase == crate::input_sources::Phase::Cancel && contact.map_or(e.is_primary && e.on_canvas, |c| c.owns(e)))
-    {
+    if !ctx.input(|i| i.focused) || frame.lost || frame.dropped != 0 {
         return None;
     }
-    if let Some(point) = edge(ctx, false) {
-        return Some((point, true));
-    }
-    if (!started && !response.dragged()) || !ctx.input(|i| i.pointer.primary_down()) {
+    let release = edge(ctx, false);
+    if release.is_none() && ((!started && !response.dragged()) || !ctx.input(|i| i.pointer.primary_down())) {
         return None;
     }
-    Some((response.interact_pointer_pos().or_else(|| ctx.input(|i| i.pointer.interact_pos()))?, false))
+    let merged = response.interact_pointer_pos().or_else(|| ctx.input(|i| i.pointer.interact_pos()));
+    let at = input::tracked_point(pointers, contact, release, merged, false)?;
+    at.is_finite().then_some((at, release.is_some()))
 }
 
 /// The projection and support frame are fixed until Up. Recomputing a

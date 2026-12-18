@@ -1699,6 +1699,41 @@ fn viewport_manipulation_fixture_routes_only_the_chosen_view_and_rolls_back_lost
     let proj = Proj { cam, vp: cam.view_proj(1.0, 100.0), rect, bounds: None };
     let view = egui::Id::unique("left");
     let other = egui::Id::unique("right");
+    // The full authored span is behind the eye, but its half-distance
+    // display is visible. Reserve its pivot for the host's base control.
+    {
+        let mut eye = cam;
+        eye.distance = 9.;
+        eye.fov = 0.95;
+        let mut mapped = Index::new(view, Proj { cam: eye, vp: eye.view_proj(1., 100.), rect, bounds: None });
+        let span = op("fixture/depth_span", Motion::Span { length: id("fixture/depth"), direction: [0.01, 0., 1.] });
+        let set = ManipulationSet::new(vec![Binding::length(id("fixture/depth"))], vec![span]);
+        let fields = node(
+            "fixture/lengths",
+            NodeKind::Group {
+                purpose: GroupPurpose::Section,
+                label: None,
+                children: vec![field("fixture/depth", ValueType::Length, ValueData::Length(12.))],
+            },
+        );
+        let canvas = node("fixture/mapped", set.canvas(fields).unwrap());
+        mapped.add(&instance, &canvas).unwrap();
+        let key = crate::viewport_manipulation::Key { instance: instance.clone(), canvas: canvas.id.clone(), operation: id("fixture/depth_span") };
+        assert_eq!(mapped.marks().count(), 0);
+        let map = |scale| solidcraft_manipulation::SpanMap::new(scale, 0.).unwrap();
+        let reserve = Some(Rect::from_center_size(rect.center(), vec2(12., 12.)));
+        mapped.span(&key, map(0.5), |_, _, _| true, reserve, |_| None).unwrap();
+        let (_, mark) = mapped.marks().next().unwrap();
+        let grip = mark.grip().unwrap();
+        let inside = mark.pivot() + (grip - mark.pivot()) * 0.1;
+        let press = |point| Press { view, point, owner: Owner::Primary, precision: PointerPrecision::Coarse };
+        assert!(mark.hit(inside, PointerPrecision::Coarse));
+        assert!(mapped.hits(press(inside), |_| true).is_empty());
+        assert_eq!(mapped.hits(press(grip), |_| true), vec![&key]);
+        assert!(mapped.span(&key, map(1.), |_, _, _| true, None, |_| None).is_err());
+        assert!(mapped.hits(press(grip), |_| true).is_empty());
+        assert!(mapped.motion(&key).is_some());
+    }
     let mut front = cam;
     front.set_view(StandardView::Front);
     let mut edge = Index::new(view, Proj { cam: front, vp: front.view_proj(1.0, 100.0), rect, bounds: None });
@@ -2067,6 +2102,21 @@ fn viewport_manipulation_input(
         let messages = queue.drain();
         assert_eq!(messages.len(), 3);
         assert_eq!(messages[2].intent.phase, solidcraft_ui_intent::Phase::Commit);
+        assert!(router.has_next_press());
+        let next = pointers(vec![mouse(Phase::Move, destination)]);
+        assert!(matches!(frame(&mut h, &mut router, motion(destination), next), Route::Pending));
+        assert_eq!(router.pending_key(), Some(key));
+        assert!(queue.drain().is_empty());
+        let up = pointers(vec![mouse(Phase::Up, destination)]);
+        assert!(matches!(frame(&mut h,&mut router,pointer(destination,false),up),Route::Commit(Candidate::Span(n)) if n == 18.));
+        let next = queue.drain();
+        assert_eq!(next.len(), 2);
+        let capture_id = |act: &Act| {
+            let Act::Canvas(begin) = act else { panic!() };
+            let Edit::Begin { capture, .. } = serde_json::from_value(begin.clone()).unwrap() else { panic!() };
+            capture.id
+        };
+        assert_ne!(capture_id(&messages[0].intent.act), capture_id(&next[0].intent.act));
     }
 
     // From +45 to +270 degrees in one paint. The short path between

@@ -33,7 +33,10 @@ fn docked(slot: Slot, kind: &Kind) -> bool {
 }
 
 pub(super) fn focus(controls: &mut Controls, app: &mut SolveApp, ctx: &egui::Context, slot: Slot, released: bool) {
-    controls.exact = None;
+    if !controls.settle_exact(app) {
+        ctx.request_repaint();
+        return;
+    }
     let Some(d) = app.dialog.as_mut() else { return };
     let dock = docked(slot, &d.kind);
     ctx.data_mut(|m| m.insert_temp(canvas::taper_box_id(d.opened), dock && slot == Slot::Taper));
@@ -156,6 +159,29 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, controls: &mut Control
 }
 
 impl Controls {
+    // Grip selection and Select Other can transfer focus before the
+    // old editor receives lost_focus, including when it is clipped.
+    pub(super) fn settle_exact(&mut self, app: &mut SolveApp) -> bool {
+        let Some(mut entry) = self.exact.take() else { return true };
+        let Some(d) = app.dialog.as_ref() else { return false };
+        if !entry.dirty(d) {
+            return true;
+        }
+        let Some(editor) = &entry.editor else { return true };
+        if !field(&self.display.node, entry.slot, matches!(d.kind, Kind::Surface(_))).is_some_and(|node| editor.matches(&self.instance, node)) {
+            return false;
+        }
+        match session::commit_expression(app, &self.display.node, entry.slot, &editor.text) {
+            Ok(()) => true,
+            Err(reason) => {
+                entry.rejection = Some(reason);
+                entry.suspended = true;
+                self.exact = Some(entry);
+                false
+            }
+        }
+    }
+
     // Defer opening the next editor until show has a fresh declaration.
     // A rejected change leaves keyboard ownership with the original field.
     pub(crate) fn finish_exact(

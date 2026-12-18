@@ -141,8 +141,9 @@ impl Selection {
             }
             mark.witnesses.insert(witness);
         }
-        self.chosen = previous
-            .filter(|(epoch, measurement)| epoch == instance && marks.get(&measurement.id).is_some_and(|mark| mark.measurement == *measurement));
+        self.chosen = previous.filter(|(epoch, measurement)| {
+            epoch == instance && marks.get(&measurement.id).is_some_and(|mark| mark.measurement.field == measurement.field)
+        });
         Ok(Dimensions { instance, selection: self, marks })
     }
 }

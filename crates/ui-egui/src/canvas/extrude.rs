@@ -148,7 +148,7 @@ struct Presentation {
 }
 
 fn stem(p: Pos2, a: Pos2, b: Pos2) -> bool {
-    !super::base_dot_area(a).contains(p) && !crate::place_gizmo::drawn_at(p) && super::to_segment(p, a, b) <= super::ARROW_STEM_REACH
+    !crate::place_gizmo::drawn_at(p) && super::to_segment(p, a, b) <= super::ARROW_STEM_REACH
 }
 
 impl Presentation {
@@ -187,6 +187,11 @@ impl Presentation {
         let mut turns = Vec::new();
         let first = if to.is_some() { Slot::ToOffset } else { Slot::Distance };
         let primary = SpanMap::new(scale, baseline)?;
+        let dot = if super::base_dot_enabled(d) && crate::place_gizmo::arrow_clearance(app, d) == 0. {
+            proj.to_screen(base).map(super::base_dot_area)
+        } else {
+            None
+        };
         // Through All keeps its existing distance arrow. Only use its signed
         // reach to project and limit the taper, never as an editable Distance.
         let length = if to.is_none() && matches!(d.kind, Kind::Extrude { all: true, .. }) {
@@ -206,7 +211,13 @@ impl Presentation {
                 Slot::StartOffset => (base, normal, -slot.value(d, app).ok()?, 1.),
                 Slot::Taper | Slot::Taper2 => {
                     let DraftSupport { wall, radii, face_on } = draft?;
-                    let second = if both { Some(length2?) } else { None };
+                    // The model rejects either taper with a Through All or
+                    // To Object second side. An independent first angle
+                    // need not wait for an incomplete Distance 2 expression.
+                    if both && Slot::Distance2.source(d).is_none() {
+                        return None;
+                    }
+                    let second = if both && (linked || slot == Slot::Taper2) { Some(length2?) } else { length2 };
                     let height = draft_height(slot, length?, second, linked)?;
                     let (axis, l) = if slot == Slot::Taper2 || (both && linked && length?.abs() <= 1e-9) { (n2, length2?) } else { (n, length?) };
                     let [zero, turn] = if face_on {
@@ -240,7 +251,7 @@ impl Presentation {
             #[cfg(test)]
             maps.push((slot, map));
             if index
-                .span(&key, map, stem, move |end| {
+                .span(&key, map, stem, dot.filter(|_| slot != Slot::StartOffset), move |end| {
                     if !matches!(slot, Slot::Distance | Slot::ToOffset) {
                         return None;
                     }
@@ -397,7 +408,9 @@ impl Controls {
                 }
                 let step = (!free && self.stop.is_none() && !matches!(active, Slot::ToOffset | Slot::ToOffset2)).then_some(self.display.step);
                 session::flush(app, step)?;
-                self.focus(app, ui.ctx(), active, release);
+                if !self.router.has_next_press() {
+                    self.focus(app, ui.ctx(), active, release);
+                }
                 crate::tool_modifiers::set_manipulator_dragging(!release);
             }
         }
@@ -463,7 +476,7 @@ pub(crate) fn cancel_gesture(app: &mut SolveApp) -> bool {
         app.viewport.drag_extrude.controls = None;
     } else {
         let Some(mut controls) = app.viewport.drag_extrude.controls.take() else { return false };
-        if !controls.pending && controls.router.drag().is_none() {
+        if !controls.pending && controls.router.drag().is_none() && !controls.router.has_next_press() {
             controls.last_arrow = None;
             let consumed = controls.exact.take().is_some();
             app.viewport.drag_extrude.controls = Some(controls);
@@ -480,7 +493,13 @@ pub(crate) fn cancel_gesture(app: &mut SolveApp) -> bool {
 /// Painting a sibling pane is harmless. Only losing the captured view's
 /// focus invalidates its gesture, even if the router never gets another sample.
 pub(crate) fn cancel_unfocused(app: &mut SolveApp, focused: u64) {
-    if app.viewport.drag_extrude.controls.as_ref().is_some_and(|s| s.design != focused && (s.pending || s.router.drag().is_some())) {
+    if app
+        .viewport
+        .drag_extrude
+        .controls
+        .as_ref()
+        .is_some_and(|s| s.design != focused && (s.pending || s.router.drag().is_some() || s.router.has_next_press()))
+    {
         cancel_gesture(app);
     }
 }
@@ -520,23 +539,41 @@ pub(crate) fn route(app: &mut SolveApp, ui: &egui::Ui, surface: &egui::Response,
         }) {
             return false;
         }
-        let Some(display) = Presentation::new(app, view, *proj, &instance, pressed) else { return false };
-        let (overlay, exact, last_arrow) = state.map(|s| (s.overlay, s.exact, s.last_arrow)).unwrap_or_default();
-        state = Some(Controls {
-            view,
-            design,
-            instance,
-            router: Router::new(view, design),
-            overlay,
-            exact,
-            display,
-            pending: false,
-            last_arrow,
-            reverse: false,
-            stop: None,
-        });
+        let Some(display) = Presentation::new(app, view, *proj, &instance, pressed || state.as_ref().is_some_and(|s| s.router.has_next_press()))
+        else {
+            return false;
+        };
+        let mut router = Router::new(view, design);
+        let (overlay, exact, last_arrow) = state
+            .map(|s| {
+                if s.router.has_next_press() {
+                    router = s.router;
+                }
+                (s.overlay, s.exact, s.last_arrow)
+            })
+            .unwrap_or_default();
+        state = Some(Controls { view, design, instance, router, overlay, exact, display, pending: false, last_arrow, reverse: false, stop: None });
     }
     let Some(mut controls) = state else { return false };
+    if pressed
+        && surface.is_pointer_button_down_on()
+        && controls.exact.as_ref().is_some_and(|e| app.dialog.as_ref().is_some_and(|d| e.dirty(d)))
+        && let Some(point) = crate::viewport_manipulation::input::primary_press(ui)
+    {
+        let press = Press { view, point, owner: Owner::Primary, precision: crate::viewport_manipulation::input::press_precision(app, ui, point) };
+        if !crate::shell::covered(app, point)
+            && !crate::canvas::owns_pointer(app, proj, point)
+            && !controls.display.index.hits(press, |_| true).is_empty()
+        {
+            if !controls.settle_exact(app) {
+                app.viewport.drag_extrude.controls = Some(controls);
+                return true;
+            }
+            // The previous expression advanced the session revision.
+            let Some(display) = Presentation::new(app, view, *proj, &controls.instance, true) else { return true };
+            controls.display = display;
+        }
+    }
     // A grip press, like a press in the panel, may transfer keyboard
     // ownership from this tool's own expression field.
     if pressed
@@ -582,8 +619,25 @@ pub(super) fn reverse(app: &SolveApp) -> bool {
     app.viewport.drag_extrude.controls.as_ref().is_some_and(|s| s.reverse)
 }
 
+// A sibling owns no edit state. Reproject only the one-sided taper
+// from this view, without registering any hit target or exact editor.
+pub(crate) fn sibling_taper(app: &mut SolveApp, view: egui::Id, proj: Proj) -> Option<solidcraft_ui_kit::manipulations::Mark> {
+    if !matches!(app.dialog.as_ref()?.kind, Kind::Extrude { direction: 0 | 1, .. }) {
+        return None;
+    }
+    let instance = session::instance(app)?;
+    let display = Presentation::new(app, view, proj, &instance, false)?;
+    display.index.marks().find(|(k, _)| display.slot(k) == Some(Slot::Taper)).map(|(_, m)| m.clone())
+}
+
 pub(super) fn paint(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj) {
-    if !super::TOOL_WINDOW.get() {
+    let design = app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id);
+    if !super::TOOL_WINDOW.get() || design != crate::view_windows::focused_view(app) {
+        if !app.viewport.card
+            && let Some(mark) = sibling_taper(app, ui.id(), *proj)
+        {
+            mark.paint(&painter.with_clip_rect(proj.rect), false, None);
+        }
         return;
     }
     let Some(mut controls) = app.viewport.drag_extrude.controls.take() else { return };

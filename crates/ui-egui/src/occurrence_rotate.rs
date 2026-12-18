@@ -50,7 +50,6 @@ pub struct Turn {
     /// How far the pointer has gone round the ring, unwrapped, and how far the part has turned
     /// (the pointer's way with the sticky angles).
     winding: Winding,
-    proj: Proj,
     turned: f64,
     /// What Escape goes back to (`edit.checkpoint`).
     checkpoint: Option<u64>,
@@ -145,26 +144,13 @@ pub fn start(app: &mut SolveApp, proj: &Proj, a: Pos2, about_face: bool) -> bool
     let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|r| r["checkpoint"].as_u64());
     let document = app.session.document_id.clone();
     let ghost = Arc::new(crate::occurrence_drag::moving_bodies(app, &path, &group));
-    app.viewport.occurrence_turn = Some(Turn {
-        path,
-        pivot,
-        axis,
-        grip,
-        pointer: grip,
-        winding,
-        proj: *proj,
-        turned: 0.0,
-        checkpoint,
-        step: None,
-        document,
-        ghost,
-        spent: false,
-    });
+    app.viewport.occurrence_turn =
+        Some(Turn { path, pivot, axis, grip, pointer: grip, winding, turned: 0.0, checkpoint, step: None, document, ghost, spent: false });
     true
 }
 
 /// Turn the part as far round the ring as the pointer at `p` has gone.
-pub fn to(app: &mut SolveApp, _proj: &Proj, p: Pos2) {
+pub fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
     let Some(t) = app.viewport.occurrence_turn.clone().filter(|t| !t.spent) else { return };
     // Another document came up without `leave`, Assemble mode ended, or undo took the turn's
     // step mid-turn: the turn stops where it is.
@@ -175,7 +161,7 @@ pub fn to(app: &mut SolveApp, _proj: &Proj, p: Pos2) {
         stop(app);
         return;
     }
-    let Some(now) = crate::place_gizmo::ring_angle(&t.proj, p, t.pivot, t.axis, t.pointer) else { return };
+    let Some(now) = crate::place_gizmo::ring_angle(proj, p, t.pivot, t.axis, t.pointer) else { return };
     let Some((winding, swept)) = t.winding.advance(sample(now)) else { return };
     let target = crate::gizmo::sticky_angle(swept);
     let by = target - t.turned;

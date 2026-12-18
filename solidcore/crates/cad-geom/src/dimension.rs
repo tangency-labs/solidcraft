@@ -98,6 +98,28 @@ pub fn projected_baseline(
     baseline(project(at)?, project(end)?)
 }
 
+/// Clip an aligned dimension stroke against the text and its clearance.
+/// A label wholly beyond either arrow tail extends the stroke to the near
+/// side of the text. A partly overlapping label only shortens the stroke.
+pub fn aligned_strokes(start: Vec2, end: Vec2, text: Vec2, clearance: f64) -> Vec<Vec<Vec2>> {
+    if !text.is_finite() || !clearance.is_finite() || clearance < 0. {
+        return Vec::new();
+    }
+    let Some(axis) = (end - start).normalized() else {
+        return Vec::new();
+    };
+    let before = text - axis * clearance;
+    let after = text + axis * clearance;
+    let mut strokes = Vec::with_capacity(2);
+    if before.is_finite() && (before - start).dot(axis) > 0. {
+        strokes.push(vec![start, before]);
+    }
+    if after.is_finite() && (end - after).dot(axis) > 0. {
+        strokes.push(vec![after, end]);
+    }
+    strokes
+}
+
 /// Intersections of the witnesses through a and b with the dimension line
 /// through the label, for an aligned distance. Work on one plane at a time.
 /// For screen layout project all three points first. No distances calculated
@@ -245,7 +267,9 @@ impl ArcWitness {
         }
         let delta = label - self.centre;
         let along = delta.dot(ray);
-        let radius = if along > crate::vec_geom::EPS {
+        // An explicit floor applies on both sides of the endpoint ray.
+        // Standalone angle witnesses retain their stored fallback radius.
+        let radius = if minimum > 0. || along > crate::vec_geom::EPS {
             along.max(minimum)
         } else {
             self.radius
@@ -364,6 +388,17 @@ mod tests {
                     < 1e-12
             );
             assert!((leader.back(2.).unwrap().dist(leader.contact) - 2.).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn annotation_angle_is_continuous_across_the_endpoint_normal() {
+        for x in [2e-9, 0., -2e-9] {
+            let at = Vec2::new(x, -10.);
+            let leader = ArcWitness::angular_label(Vec2::ZERO, Vec2::X, TAU / 4., at, 1.).unwrap();
+            assert!(leader.extension);
+            assert!(leader.contact.dist(Vec2::X) < 1e-12);
+            assert!(leader.label.dist(Vec2::new(1., -10.)) < 1e-12);
         }
     }
 

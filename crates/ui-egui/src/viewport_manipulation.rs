@@ -35,7 +35,7 @@ struct Target {
     initial: Candidate,
     span: Option<Span>,
     turn: Option<[f64; 3]>,
-    mark: Mark,
+    mark: Option<Mark>,
 }
 
 /// The host chooses face stops. The resolver owns endpoint conversion,
@@ -44,6 +44,7 @@ struct Target {
 struct Span {
     map: SpanMap,
     stem: fn(Pos2, Pos2, Pos2) -> bool,
+    reserved: Option<egui::Rect>,
     nearest: Arc<dyn Fn(f64) -> Option<f64> + Send + Sync>,
 }
 
@@ -169,10 +170,11 @@ impl Index {
                     (Candidate::Translate([x, field(b)?.0]), r)
                 }
             };
-            if let Some(mark) = project(&self.proj, op, initial, None) {
-                let key = Key { instance: instance.clone(), canvas: canvas.id.clone(), operation: op.id.clone() };
-                self.targets.push(Target { key, set: Arc::clone(&set), revision, initial, span: None, turn: None, mark });
-            }
+            // The authored endpoint can be behind the eye while the
+            // displayed endpoint (e.g. half of a total span) is visible.
+            let mark = project(&self.proj, op, initial, None);
+            let key = Key { instance: instance.clone(), canvas: canvas.id.clone(), operation: op.id.clone() };
+            self.targets.push(Target { key, set: Arc::clone(&set), revision, initial, span: None, turn: None, mark });
         }
         Ok(())
     }
@@ -191,14 +193,16 @@ impl Index {
         key: &Key,
         map: SpanMap,
         stem: fn(Pos2, Pos2, Pos2) -> bool,
+        reserved: Option<egui::Rect>,
         nearest: impl Fn(f64) -> Option<f64> + Send + Sync + 'static,
     ) -> Result<(), String> {
         let target = self.targets.iter_mut().find(|t| t.key == *key).ok_or("missing target")?;
         let op = target.set.operations.iter().find(|op| op.id == key.operation).ok_or("missing operation")?;
         let Candidate::Span(n) = target.initial else { return Err("expected span".into()) };
         let shown = map.display(n).ok_or("invalid span")?;
-        target.mark = project(&self.proj, op, Candidate::Span(shown), None).ok_or("projection unavailable")?;
-        target.span = Some(Span { map, stem, nearest: Arc::new(nearest) });
+        target.mark = project(&self.proj, op, Candidate::Span(shown), None);
+        target.mark.as_ref().ok_or("projection unavailable")?;
+        target.span = Some(Span { map, stem, reserved, nearest: Arc::new(nearest) });
         Ok(())
     }
 
@@ -209,13 +213,17 @@ impl Index {
         if !matches!(op.motion, Motion::Turn { .. }) {
             return Err("expected turn".into());
         }
-        target.mark = project(&self.proj, op, target.initial, Some(zero)).ok_or("projection unavailable")?;
+        target.mark = project(&self.proj, op, target.initial, Some(zero));
+        target.mark.as_ref().ok_or("projection unavailable")?;
         target.turn = Some(zero);
         Ok(())
     }
 
     pub fn marks(&self) -> impl Iterator<Item = (&Key, &Mark)> {
-        self.targets.iter().filter(|t| t.mark.grip().is_some_and(|p| self.proj.rect.contains(p))).map(|t| (&t.key, &t.mark))
+        self.targets.iter().filter_map(|t| {
+            let mark = t.mark.as_ref()?;
+            self.proj.rect.contains(mark.grip()?).then_some((&t.key, mark))
+        })
     }
 
     pub fn paint(&self, p: &Painter, focus: Option<&Key>, drag: Option<&Drag>) {
@@ -241,7 +249,16 @@ impl Index {
         if press.view != self.view || press.owner != Owner::Primary || !self.proj.rect.contains(press.point) {
             return Vec::new();
         }
-        let grips: Vec<_> = self.marks().filter(|(k, m)| m.hit(press.point, press.precision) && visible(k)).map(|(k, _)| k).collect();
+        let eligible = |t: &&Target| !t.span.as_ref().and_then(|s| s.reserved).is_some_and(|r| r.contains(press.point));
+        let grips: Vec<_> = self
+            .targets
+            .iter()
+            .filter(eligible)
+            .filter_map(|t| {
+                let m = t.mark.as_ref()?;
+                (self.proj.rect.contains(m.grip()?) && m.hit(press.point, press.precision) && visible(&t.key)).then_some(&t.key)
+            })
+            .collect();
         if !grips.is_empty() {
             return grips;
         }
@@ -249,11 +266,13 @@ impl Index {
         // segment. The host chooses whether a span responds along its line.
         self.targets
             .iter()
+            .filter(eligible)
             .filter_map(|t| {
                 let span = t.span.as_ref()?;
-                let a = t.mark.pivot();
-                let b = t.mark.grip()?;
-                (self.proj.rect.contains(b) && (span.stem)(press.point, a, b) && visible(&t.key)).then_some((&t.key, t.mark.stem_length()?))
+                let mark = t.mark.as_ref()?;
+                let a = mark.pivot();
+                let b = mark.grip()?;
+                (self.proj.rect.contains(b) && (span.stem)(press.point, a, b) && visible(&t.key)).then_some((&t.key, mark.stem_length()?))
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .map(|(key, _)| key)
@@ -270,11 +289,12 @@ impl Index {
         }
         let target = self.targets.iter().find(|t| t.key == *key).ok_or("missing operation")?;
         let operation = target.set.operations.iter().find(|op| op.id == key.operation).ok_or("missing operation")?.clone();
-        let start = target.mark.grip().ok_or("grip unavailable")?;
+        let mark = target.mark.as_ref().ok_or("grip unavailable")?;
+        let start = mark.grip().ok_or("grip unavailable")?;
         // An extended short arrow snaps its tip to the pointer as soon as
         // the drag begins. A stem press preserves its distance to the tip.
         let grab = match (&target.span, &operation.motion, target.initial) {
-            (Some(span), Motion::Span { direction, .. }, Candidate::Span(n)) if target.mark.hit(press.point, press.precision) => {
+            (Some(span), Motion::Span { direction, .. }, Candidate::Span(n)) if mark.hit(press.point, press.precision) => {
                 let axis = affine::directed_unit(*direction).ok_or("invalid span direction")?;
                 Sample::Point(affine::translated_point(operation.datum.origin_mm, vector::scaled(axis, span.map.display(n).ok_or("invalid span")?)))
             }
@@ -293,7 +313,7 @@ impl Index {
             span: target.span.clone(),
             zero: target.turn,
             sequence: 0,
-            mark: target.mark.clone(),
+            mark: mark.clone(),
             last: target.initial,
             operation,
             start,
@@ -346,7 +366,7 @@ impl Drag {
     }
 
     fn belongs_to(&self, index: &Index) -> bool {
-        self.active && self.view == index.view && index.targets.iter().any(|t| t.key == self.key)
+        self.active && self.view == index.view && index.targets.iter().any(|t| t.key == self.key && t.mark.is_some())
     }
 
     fn resolve_sample(&mut self, sample: Sample, snap: Snap<'_>) -> Result<Candidate, solidcraft_manipulation::ResolveError> {

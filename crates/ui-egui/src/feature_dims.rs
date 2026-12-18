@@ -744,11 +744,13 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &Painter, proj: &
             }
             let back = pos(cad_geom::dimension::behind(scr(tip.to_vec2()), scr(toward), f64::from(ARROW_PX)));
             crate::icons::markers::dimension_arrow(painter, tip, back, colour);
-            // An expression's value has no handle to drag: its arrow only marks its end.
-            let handle = solidcraft_engine::doc::expr::is_literal(&s.input.expression);
-            if handle {
-                let handle = grip(tip, toward);
-                batch.reserve(Rect::from_center_size(handle, vec2(GRAB_PX, GRAB_PX) * 2.0));
+            // Hit testing checks both regions before text, even when
+            // clicking the arrow reveals a driver instead of dragging it.
+            let handle = grip(tip, toward);
+            for at in [tip, handle] {
+                batch.reserve(Rect::from_center_size(at, vec2(GRAB_PX, GRAB_PX) * 2.0));
+            }
+            if solidcraft_engine::doc::expr::is_literal(&s.input.expression) {
                 solidcraft_ui_registry::publish_handle(&format!("feature_value:{}", s.input.name), handle);
             }
         }

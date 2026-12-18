@@ -1251,10 +1251,21 @@ fn selection_dimensions_deduplicate_across_witnesses_and_keep_the_same_activatio
     assert_eq!(dims.emphasis(&other.id), Some(Emphasis::Active));
     assert!(matches!(dims.access(), Some(Access::Edit(n)) if std::ptr::eq(n, &fields[0])));
 
+    let mut unpublished = reports.clone();
+    for (_, m) in &mut unpublished {
+        m.published = false;
+    }
+    let dims = selection.collect(&instance, &bindings, &fields, &draft, unpublished.clone()).unwrap();
+    assert_eq!(dims.emphasis(&depth.id), Some(Emphasis::Chosen));
+    assert!(matches!(dims.access(),Some(Access::Edit(n)) if std::ptr::eq(n,&fields[0])));
+    assert!(!dims.marks().find(|m| m.measurement.id == depth.id).unwrap().measurement.published);
+
     let mut dims = selection.collect(&instance, &bindings, &fields, &draft, reports.clone().into_iter().rev()).unwrap();
     assert_eq!(dims.emphasis(&depth.id), Some(Emphasis::Chosen));
     assert!(dims.activate(&other.id));
     assert!(matches!(dims.access(), Some(Access::ReadOnly)));
+    unpublished[0].1.published = true;
+    assert!(selection.collect(&instance, &bindings, &fields, &draft, unpublished).is_err());
     let invalid = [(other.id.clone(), fields[0].id.clone())];
     assert!(selection.collect(&instance, &bindings, &fields, &invalid, [reports[4].clone()]).is_err());
     let mut dims = selection.collect(&instance, &bindings, &fields, &draft, reports.clone()).unwrap();

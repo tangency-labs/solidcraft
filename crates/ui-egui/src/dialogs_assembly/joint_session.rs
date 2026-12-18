@@ -257,7 +257,7 @@ fn write(app: &SolveApp, d: &mut Dialog, field: &NodeId, value: &ValueData, init
     let Kind::Assembly(Asm::Joint(f)) = &mut d.kind else { return Err("missing joint draft".into()) };
     let (n, unit, text) = match (i, value) {
         (3, ValueData::Angle(a)) => (*a, ValueKind::Angle, format!("{} deg", a.to_degrees())),
-        (0..=2, ValueData::Length(n)) => (*n, ValueKind::Length, crate::length_input::model(&app.session.doc, *n)),
+        (0..=2, ValueData::Length(n)) => (*n, ValueKind::Length, crate::length_input::exact_model(&app.session.doc, *n)),
         _ => return Err("incompatible joint offset".into()),
     };
     let old = crate::length_input::eval_or_zero(&app.session.doc, &initial[i], unit).ok();

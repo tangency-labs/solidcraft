@@ -108,7 +108,18 @@ impl Sample {
         let p = self.on_plane(pivot, axis)?;
         // Remove axial travel before normalising. A large displacement
         // parallel to the axis must not shrink a valid in-plane radius.
-        let tangent = vector::cross(axis, vector::sub(p, pivot));
+        let offset = vector::sub(p, pivot);
+        let tangent = vector::cross(axis, offset);
+        // Normalising an oblique axis can leave a residual even at a point
+        // exactly on it. Bound cancellation separately in each determinant:
+        // a long axial component alone says nothing about the radial error.
+        if !(0..3).any(|i| {
+            let (j, k) = ((i + 1) % 3, (i + 2) % 3);
+            let scale = (axis[j] * offset[k]).abs() + (axis[k] * offset[j]).abs();
+            tangent[i].abs() > 4. * f64::EPSILON * scale
+        }) {
+            return None;
+        }
         affine::directed_unit(vector::cross(tangent, axis))
     }
 }
@@ -305,7 +316,7 @@ pub fn quantise_bounded(value: f64, step: f64, min: Option<f64>, max: Option<f64
     if min.is_some_and(|v| !v.is_finite()) || max.is_some_and(|v| !v.is_finite()) {
         return None;
     }
-    let bounded = if let Some(lo) = min
+    let count = if let Some(lo) = min
         && snapped < lo
     {
         // The reconstructed tick may round just outside the interval.
@@ -313,11 +324,11 @@ pub fn quantise_bounded(value: f64, step: f64, min: Option<f64>, max: Option<f64
         let adjacent = (tick - 1.) * step;
         let point = tick * step;
         if adjacent >= lo {
-            adjacent
+            tick - 1.
         } else if point < lo {
-            (tick + 1.) * step
+            tick + 1.
         } else {
-            point
+            tick
         }
     } else if let Some(hi) = max
         && snapped > hi
@@ -326,16 +337,20 @@ pub fn quantise_bounded(value: f64, step: f64, min: Option<f64>, max: Option<f64
         let adjacent = (tick + 1.) * step;
         let point = tick * step;
         if adjacent <= hi {
-            adjacent
+            tick + 1.
         } else if point > hi {
-            (tick - 1.) * step
+            tick - 1.
         } else {
-            point
+            tick
         }
     } else {
-        snapped
+        return Some(snapped);
     };
-    let result = quantise(bounded, step)?;
+    // Dividing the selected tick by step again can cross a half-integer.
+    let result = count * step;
+    if count.abs() > 4_503_599_627_370_496.0 || !result.is_finite() {
+        return None;
+    }
     (min.is_none_or(|lo| result >= lo) && max.is_none_or(|hi| result <= hi)).then_some(result)
 }
 
@@ -474,6 +489,10 @@ mod tests {
 
     #[test]
     fn turn_radius_ignores_large_axial_offsets() {
+        let axis = [1., 1., 6.];
+        assert!(Turn::new([0.; 3], axis, Sample::Point(axis)).is_none());
+        let oblique = Turn::new([0.; 3], axis, Sample::Point([1., -1., 0.])).unwrap();
+        assert!(oblique.advance(Sample::Point(axis)).is_none());
         let turn = Turn::new([0.; 3], [0., 0., 1.], Sample::Point([0., 1., 1e15])).unwrap();
         for z in [0., 1e15, -1e15] {
             let (_, angle) = turn.advance(Sample::Point([1., 0., z])).unwrap();
@@ -484,6 +503,13 @@ mod tests {
 
     #[test]
     fn bounded_ticks_move_one_step_inward_only_if_required() {
+        for tick in [4_503_599_627_369_497., -4_503_599_627_369_497.] {
+            let single = tick * 0.1;
+            assert_eq!(
+                quantise_bounded(0., 0.1, Some(single), Some(single)),
+                Some(single)
+            );
+        }
         let bound = 3. * 0.1;
         assert_eq!(
             quantise_bounded(0.2, 0.1, Some(bound), Some(0.35)),

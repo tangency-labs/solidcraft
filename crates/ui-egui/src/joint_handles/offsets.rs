@@ -174,7 +174,7 @@ fn activate(app: &mut SolveApp, ctx: &Context, press: Press, revision: u64, key:
 
 pub(crate) fn cancel(app: &mut SolveApp) -> bool {
     let Some(mut old) = app.viewport.joint_offsets.take() else { return false };
-    if old.key().is_none() {
+    if old.key().is_none() && !old.router.has_next_press() {
         return false;
     }
     let _ = old.router.cancel();
@@ -207,6 +207,9 @@ pub(crate) fn route(app: &mut SolveApp, ui: &Ui, surface: &Response, proj: &Proj
     if previous.as_ref().is_none_or(|s| s.key().is_none()) {
         let Some(mut fresh) = State::new(app, proj, view, design) else { return false };
         if let Some(old) = previous {
+            if old.router.has_next_press() {
+                fresh.router = old.router;
+            }
             fresh.overlay = old.overlay
         }
         previous = Some(fresh);
@@ -219,6 +222,9 @@ pub(crate) fn route(app: &mut SolveApp, ui: &Ui, surface: &Response, proj: &Proj
     };
     if used && state.key().is_none() {
         let Some(mut fresh) = State::new(app, proj, view, design) else { return used };
+        if state.router.has_next_press() {
+            fresh.router = state.router;
+        }
         fresh.overlay = state.overlay;
         state = fresh;
     }

@@ -2252,7 +2252,7 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
             }
         }
         let Some(tc) = to(lay.text) else { continue };
-        let angle = labels::angle(&lay, px, !aligned, to);
+        let angle = labels::angle(&lay, px, aligned.then_some(lay.text_dir), to);
         let r = labels::bounds(tc, size, angle);
         if !is_draft && !r.intersects(painter.clip_rect()) {
             continue;
@@ -3405,20 +3405,31 @@ mod tests {
     fn annotation_layout_points_inward_on_bores_and_clamps_to_partial_arcs() {
         for px in [0.02, 0.25, 1.5] {
             for arc in [None, Some((0.0, std::f64::consts::FRAC_PI_2))] {
-                let frame = DimFrame::Radial { center: Vec2::ZERO, radius: 8.0, diameter: true, arc };
-                let half = Vec2::new(8.0, 4.0) * px;
-                let mut lay = dim_layout_reaching(&frame, Some(Vec2::new(-20.0, 4.0)), px, half, [None; 2]);
-                let label = lay.text;
-                assert!(labels::witnesses(frame, &mut lay, px, half, [None; 2]).is_none());
-                let [(tip, dir)] = lay.arrows.as_slice() else { panic!() };
-                assert!((tip.len() - 8.0).abs() < 1e-8);
-                assert!(tip.dot(*dir) < 0.0);
-                if arc.is_some() {
-                    assert!(tip.dist(Vec2::new(0.0, 8.0)) < 1e-8);
-                } else {
-                    assert!(tip.x < 0.0);
+                for diameter in [false, true] {
+                    let frame = DimFrame::Radial { center: Vec2::ZERO, radius: 8.0, diameter, arc };
+                    let half = Vec2::new(8.0, 4.0) * px;
+                    let mut lay = dim_layout_reaching(&frame, Some(Vec2::new(-20.0, 4.0)), px, half, [None; 2]);
+                    let label = lay.text;
+                    let strokes = lay.lines.clone();
+                    assert!(labels::witnesses(frame, &mut lay, px, half, [None; 2]).is_none());
+                    if diameter && arc.is_none() {
+                        assert_eq!(lay.lines, strokes);
+                        let [(a, _), (b, _)] = lay.arrows.as_slice() else { panic!() };
+                        assert!((*a + *b).len() < 1e-8);
+                    } else {
+                        let [(tip, _)] = lay.arrows.as_slice() else { panic!() };
+                        if arc.is_some() {
+                            assert!(tip.dist(Vec2::new(0.0, 8.0)) < 1e-8);
+                        } else {
+                            assert!(tip.x < 0.);
+                        }
+                    }
+                    for (tip, dir) in &lay.arrows {
+                        assert!((tip.len() - 8.0).abs() < 1e-8);
+                        assert!(tip.dot(*dir) < 0.);
+                    }
+                    assert_eq!(lay.text, label);
                 }
-                assert_eq!(lay.text, label);
             }
         }
     }

@@ -1,0 +1,26 @@
+{
+  "ar": {
+    "ui.dimension_alignment_screen_tip": "تبقى نصوص الأبعاد أفقية في وضع مساحة الشاشة."
+  },
+  "de": {
+    "ui.dimension_alignment_screen_tip": "Im Bildschirmmodus bleibt der Maßtext waagerecht."
+  },
+  "en": {
+    "ui.dimension_alignment_screen_tip": "Dimension text stays horizontal in screen space."
+  },
+  "he": {
+    "ui.dimension_alignment_screen_tip": "טקסט המידות נשאר אופקי במרחב המסך."
+  },
+  "ja": {
+    "ui.dimension_alignment_screen_tip": "画面空間では寸法文字は水平に表示されます。"
+  },
+  "ko": {
+    "ui.dimension_alignment_screen_tip": "화면 공간에서는 치수 문자가 수평으로 표시됩니다."
+  },
+  "vi": {
+    "ui.dimension_alignment_screen_tip": "Chữ kích thước luôn nằm ngang trong không gian màn hình."
+  },
+  "zh": {
+    "ui.dimension_alignment_screen_tip": "在屏幕空间中，尺寸文字保持水平。"
+  }
+}

@@ -1616,6 +1616,8 @@ fn taper_angle_2_is_hidden_and_not_sent_for_an_all_or_to_object_second_side() {
         h.step(&json!({"click":{"handle":"dialog:section:Advanced"}})).unwrap();
         h.frames(2);
         assert!(h.widget("Taper Angle").is_some(), "{second}: the first side's taper row stays");
+        // The build refuses a nonzero taper on either side in these two modes.
+        assert!(crate::scenario::handle_at("taper").is_none());
         assert!(h.widget("ui.taper_angle_2").is_none() && h.widget("Taper Angle 2").is_none(), "{second}: Taper Angle 2 is hidden");
         let Some(crate::dialogs::Dialog { kind: crate::dialogs::Kind::Extrude { taper2, .. }, .. }) = &mut h.app.dialog else { panic!("extrude") };
         *taper2 = "3 deg".into();
@@ -4212,4 +4214,85 @@ fn simulated_pilot_surface_extrude_replays_both_directions_and_symmetric_distanc
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.find_feature("Wall").unwrap(), &before);
     }
+}
+
+#[test]
+fn independent_first_taper_survives_an_incomplete_second_distance() {
+    let mut h = make(json!({"distance2":"8 mm","taper":"1 deg","taper2":"2 deg"}));
+    open(&mut h);
+    let crate::dialogs::Kind::Extrude { distance2, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+    *distance2 = "-".into();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("taper").is_some());
+}
+
+#[test]
+fn extrude_exact_entry_keeps_a_clipped_draft_on_grip_transfer() {
+    use crate::extrude_fields::Slot;
+    for (text, accepted) in [("4 mm +", false), ("4 mm", true)] {
+        let mut h = offset_editor();
+        h.step(&json!({"key":"A","cmd":true})).unwrap();
+        h.step(&json!({"text":text})).unwrap();
+        tiny_exact_pane(&mut h, None);
+        tiny_exact_pane(&mut h, Some(Slot::Distance));
+        let d = h.app.dialog.as_ref().unwrap();
+        let controls = h.app.viewport.drag_extrude.controls.as_ref().unwrap();
+        if accepted {
+            assert_eq!(Slot::StartOffset.source(d), Some("4 mm"));
+            assert!(controls.exact_slot().is_none());
+        } else {
+            assert_eq!(Slot::StartOffset.source(d), Some("1 mm"));
+            assert_eq!(controls.exact_slot(), Some(Slot::StartOffset));
+            assert!(controls.exact_rejection().is_some());
+            assert!(!crate::extrude_session::can_apply(&h.app, d));
+        }
+    }
+}
+
+#[test]
+fn extrude_escape_revokes_a_queued_ok_before_the_operation_check_finishes() {
+    let mut h = offset_editor();
+    let history = h.app.session.undo.len();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"4 mm +"})).unwrap();
+    assert!(crate::canvas::extrude::editing(&h.app, h.app.dialog.as_ref().unwrap()));
+    // Simulate an earlier confirmation still waiting on the operation check.
+    let d = h.app.dialog.as_mut().unwrap();
+    d.op_auto.ok_waiting = Some(false);
+    d.op_auto.pending = false;
+    h.step(&json!({"key":"Escape"})).unwrap();
+    h.frames(3);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(d.op_auto.ok_waiting.is_none());
+    assert_eq!(h.app.session.undo.len(), history);
+}
+
+#[test]
+fn recalled_symmetric_offset_with_a_from_object_has_no_taper_driver() {
+    use crate::extrude_fields::Slot;
+    let mut h = make(json!({"from":[0,0,5],"start_offset":"0 mm","direction":"symmetric","distance":"12 mm","symmetric_offset":true}));
+    open(&mut h);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(Slot::Taper.source(d).is_none());
+    assert!(h.widget("Taper Angle").is_none());
+    let (_, args) = crate::dialogs::apply_commands(&h.app, d).unwrap().remove(0);
+    assert!(args.get("taper").is_none());
+}
+
+#[test]
+fn sibling_taper_uses_the_local_projection_without_taking_capture() {
+    let mut h = make(json!({"distance":"10 mm","taper":"3 deg"}));
+    open(&mut h);
+    let rect = h.app.viewport.rect.unwrap();
+    let before = crate::extrude_session::revision(&h.app);
+    let project = |h: &mut Harness, rect| {
+        let proj = crate::viewport::projection(&h.app, rect);
+        crate::canvas::extrude::sibling_taper(&mut h.app, egui::Id::unique("sibling"), proj).unwrap().grip().unwrap()
+    };
+    let a = project(&mut h, rect);
+    let shift = egui::vec2(80., 16.);
+    let b = project(&mut h, rect.translate(shift));
+    assert!((b - a - shift).length() < 0.01);
+    assert_eq!(crate::extrude_session::revision(&h.app), before);
+    assert!(crate::extrude_session::can_apply(&h.app, h.app.dialog.as_ref().unwrap()));
 }

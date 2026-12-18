@@ -1116,6 +1116,9 @@ pub(crate) fn change_views<T>(app: &mut SolveApp, change: impl FnOnce(&mut ViewS
     let active = app.docs.views.active();
     if active.id != before {
         let active = active.clone();
+        crate::drag_extrude::end(app, false);
+        crate::move_session::cancel(app);
+        crate::move_session::exact_pair::leave(app);
         crate::workspace::remember_view(app, before);
         switch_navigation(app, before, active.id);
         let perspective = app.ui.perspective;

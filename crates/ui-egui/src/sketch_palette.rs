@@ -823,8 +823,19 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                 cloud_snap_clicked = crate::ui_kit::checkbox_row(ui, "snap_to_point_clouds", tr!("ui.palette_snap_to_point_clouds"), cloud_snap);
             }
             if key == "show_dimensions" {
-                toggle_alignment =
-                    crate::ui_kit::checkbox_row(ui, "align_dimension_text", tr!("ui.align_dimension_text"), app.viewport.align_dimension_text);
+                let screen = app.viewport.screen_dimensions;
+                let align = ui.add_enabled_ui(!screen, |ui| {
+                    crate::ui_kit::checkbox_row(
+                        ui,
+                        "align_dimension_text",
+                        tr!("ui.align_dimension_text"),
+                        !screen && app.viewport.align_dimension_text,
+                    )
+                });
+                if screen {
+                    align.response.backing_on_disabled_hover_text(tr!("ui.dimension_alignment_screen_tip"));
+                }
+                toggle_alignment = align.inner;
                 toggle_projection = crate::ui_kit::checkbox_row(ui, "screen_dimensions", tr!("ui.screen_dimensions"), app.viewport.screen_dimensions);
                 toggle_hide_design_unit = crate::ui_kit::checkbox_row(
                     ui,
@@ -1077,6 +1088,9 @@ mod tests {
             let at = crate::scenario::handle_at("sketch_palette:toggle:screen_dimensions").unwrap();
             h.call("ui.click", json!({"x": at.x, "y": at.y}));
             assert_eq!(h.app.viewport.screen_dimensions, expected);
+            let at = crate::scenario::handle_at("sketch_palette:toggle:align_dimension_text").unwrap();
+            h.call("ui.click", json!({"x":at.x,"y":at.y}));
+            assert_eq!(h.app.viewport.align_dimension_text, !expected);
             assert_eq!(h.app.session.doc.to_json(), before);
             assert_eq!(h.app.session.undo.len(), undo);
         }

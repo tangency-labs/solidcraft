@@ -218,7 +218,7 @@ pub fn handle(app: &mut SolveApp, host: HostInstance, intent: Intent) -> Result<
             if let Some(axis) = s.plane {
                 let (u, v) = Triad::plane_axes(axis);
                 let slot = if index == 0 { u } else { v };
-                updated[slot] = dialogs_move::exact_length(app, *n);
+                updated[slot] = crate::length_input::exact_model(&app.session.doc, *n);
             }
         }
         if s.plane.is_none() {

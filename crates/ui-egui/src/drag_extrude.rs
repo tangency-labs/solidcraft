@@ -55,6 +55,7 @@ fn step_index(base: usize, dx: f32) -> usize {
 /// A press on a surface that may turn into a pull.
 #[derive(Clone, Debug)]
 pub struct Gesture {
+    view: u64,
     press: Pos2,
     sel: Sel,
     /// A point on the surface where it was pressed, and its unit normal.
@@ -91,6 +92,22 @@ pub fn started(app: &SolveApp) -> bool {
     app.viewport.drag_extrude.gesture.as_ref().is_some_and(|g| g.started)
 }
 
+fn view(app: &SolveApp) -> u64 {
+    app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id)
+}
+
+/// Unfocused tiles see neutral input before the focused tile sees Up.
+/// Only the capturing view can settle its pull on an ordinary release.
+pub(crate) fn release(app: &mut SolveApp, released: bool) {
+    if let Some(g) = &app.viewport.drag_extrude.gesture {
+        if g.view == view(app) {
+            end(app, released);
+        } else if app.docs.views.get(g.view).is_none() {
+            end(app, false);
+        }
+    }
+}
+
 /// Note a press at `at` when it is on a planar face or a profile.
 pub fn press(app: &mut SolveApp, proj: &Proj, at: Pos2) {
     end(app, false);
@@ -116,6 +133,7 @@ pub fn press(app: &mut SolveApp, proj: &Proj, at: Pos2) {
     };
     let Some(_) = crate::canvas::along(proj, at, base, normal) else { return };
     app.viewport.drag_extrude.gesture = Some(Gesture {
+        view: view(app),
         press: at,
         sel,
         base,
@@ -149,7 +167,7 @@ fn pulls(g: &Gesture, p: Pos2) -> bool {
 
 /// The pointer is at `p` with the button down.
 pub fn to(app: &mut SolveApp, p: Pos2) {
-    let Some(mut g) = app.viewport.drag_extrude.gesture.clone() else { return };
+    let Some(mut g) = app.viewport.drag_extrude.gesture.as_ref().filter(|g| g.view == view(app)).cloned() else { return };
     if !g.started {
         if app.dialog.is_some() || !pulls(&g, p) {
             return;
@@ -274,7 +292,7 @@ pub fn step_note(app: &SolveApp) -> Option<String> {
 /// The ladder of steps beside the pointer while pulling: the one in use between its neighbours.
 /// It sits below the pointer, clear of the distance box at the arrow tip.
 pub fn show(app: &SolveApp, painter: &egui::Painter) {
-    let Some(g) = app.viewport.drag_extrude.gesture.as_ref().filter(|g| g.started) else { return };
+    let Some(g) = app.viewport.drag_extrude.gesture.as_ref().filter(|g| g.started && g.view == view(app)) else { return };
     let t = solidcraft_theme::Tokens::get();
     let scale = step_scale(&app.session.doc);
     let now = nearest_step(g.step / scale);
@@ -323,6 +341,7 @@ mod tests {
         let at = proj.to_screen(base).unwrap();
         let normal = Vec3::new(0., 0., 1.);
         h.app.viewport.drag_extrude.gesture = Some(Gesture {
+            view: view(&h.app),
             press: at,
             sel: Sel::Profile { sketch, index: 0 },
             base,
@@ -363,7 +382,15 @@ mod tests {
             assert!(!session::can_apply(&h.app, d));
             assert_eq!(fields::Slot::Distance.value(d, &h.app).unwrap(), mm);
         }
-        end(&mut h.app, true);
+        let owner = view(&h.app);
+        h.app.viewport.compass_view = Some(owner.wrapping_add(1));
+        to(&mut h.app, below);
+        release(&mut h.app, false);
+        assert!(started(&h.app));
+        assert_eq!(fields::Slot::Distance.value(h.app.dialog.as_ref().unwrap(), &h.app).unwrap(), 18.);
+        h.app.viewport.compass_view = Some(owner);
+        release(&mut h.app, true);
+        assert!(!started(&h.app));
         let d = h.app.dialog.as_ref().unwrap();
         assert!(session::can_apply(&h.app, d));
         assert_eq!(fields::Slot::Distance.value(d, &h.app).unwrap(), 18.);

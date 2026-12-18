@@ -246,3 +246,21 @@ fn move_projection_assemble_modifiers_choose_world_or_grabbed_face_axis() {
         assert_eq!(h.app.cam, camera);
     }
 }
+
+#[test]
+fn alt_turn_uses_the_displayed_ring_after_zoom() {
+    let (mut h, _, free) = two_parts();
+    let centre = Vec3::new(25., 5., 5.);
+    h.app.cam.target = Vec3::ZERO;
+    h.frames(3);
+    let at = screen(&mut h, centre + Vec3::X * 3.);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    assert!(crate::occurrence_rotate::start(&mut h.app, &proj, at, false));
+    h.app.cam.distance *= 0.6;
+    let live = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let last = live.to_screen(centre + Vec3::Y * 3.).unwrap();
+    crate::occurrence_rotate::to(&mut h.app, &live, last);
+    crate::occurrence_rotate::end(&mut h.app);
+    assert!(world(&h, &[free], centre).dist(centre) < 1e-6);
+    assert!(world(&h, &[free], Vec3::new(30., 0., 10.)).dist(Vec3::new(30., 10., 10.)) < 1e-6);
+}

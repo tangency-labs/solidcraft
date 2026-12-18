@@ -110,7 +110,12 @@ impl<Cx> Runtime<Cx> {
                     frame.modules.push(Described { module: id.clone(), role: module.role(), instance, root });
                 }
                 Err(errors) => {
-                    invalid.push((id.clone(), errors));
+                    // A rejection can refresh the frame without changing this
+                    // module. Report each distinct failure once per frame.
+                    let failure = (id.clone(), errors);
+                    if !invalid.contains(&failure) {
+                        invalid.push(failure);
+                    }
                 }
             }
         }

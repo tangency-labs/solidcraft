@@ -7229,6 +7229,39 @@ fn joint_rest_replacing_a_grounded_support_enables_the_free_side() {
 }
 
 #[test]
+fn joint_rest_exact_offset_preserves_precision_and_original_expression() {
+    use crate::joint_session as rest;
+    use solidcraft_ui_intent::{
+        NodeId,
+        manipulation::{Candidate, Capture, Edit},
+    };
+    let mut app = two_boxes();
+    let at = |name| json!({"occurrence":name,"point":[0,0,5]});
+    let id = app.run("joint.create", json!({"type":"revolute","a":at("A"),"b":at("B"),"offset":"3 mm"})).unwrap()["joint"].as_u64().unwrap();
+    for mm in [3., 14.23400000004] {
+        app.dialog = edit_joint(&app, id);
+        let Kind::Assembly(Asm::Joint(f)) = &mut app.dialog.as_mut().unwrap().kind else { panic!() };
+        f.offset[2] = "6 mm / 2".into();
+        let (epoch, node, _) = rest::offsets(&app).unwrap();
+        rest::open(&mut app, &node).unwrap();
+        let capture = Capture { id: 1, revision: 0 };
+        for edit in [
+            Edit::Begin { operation: NodeId::new("tool/rest_z").unwrap(), capture },
+            Edit::Commit { capture, sequence: 1, value: Candidate::Span(mm) },
+        ] {
+            rest::sink(&app).post(edit.intent(epoch.clone(), node.id.clone()).unwrap()).unwrap();
+        }
+        rest::flush(&mut app).unwrap();
+        let Kind::Assembly(Asm::Joint(f)) = &app.dialog.as_ref().unwrap().kind else { panic!() };
+        assert_eq!(crate::length_input::eval(&app.session.doc, &f.offset[2], ValueKind::Length).unwrap(), mm);
+        if mm == 3. {
+            assert_eq!(f.offset[2], "6 mm / 2");
+        }
+        rest::cancel(&mut app);
+    }
+}
+
+#[test]
 fn joint_rest_unrelated_revision_restores_only_the_live_field() {
     use crate::joint_session as rest;
     use solidcraft_ui_intent::{

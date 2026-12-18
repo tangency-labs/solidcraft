@@ -5240,3 +5240,99 @@ mod exact_move_pairs {
         }
     }
 }
+
+#[test]
+fn move_projection_preserves_a_shallow_resolvable_plane_patch() {
+    use crate::gizmo::{Handle, Triad, supports};
+    let mut h = translated_box();
+    h.app.cam = h.app.cam.looking_from(Vec3::new(1., -1., 0.14));
+    h.app.cam.target = Vec3::ZERO;
+    h.app.cam.fov = 0.;
+    h.frames(3);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let t = Triad::world(Vec3::ZERO, true, false);
+    assert!(supports(&proj, &t, Handle::Plane(2)));
+}
+
+#[test]
+fn move_capture_retracts_live_values_after_revision_pick_or_view_change() {
+    use crate::{gizmo::Handle, move_session as edit};
+    use solidcraft_ui_intent::manipulation::Candidate;
+    for cause in ["document", "pick", "view", "cancel", "text"] {
+        let mut h = translated_box();
+        let app = &mut h.app;
+        let Kind::Move { x, .. } = &mut app.dialog.as_mut().unwrap().kind else { panic!() };
+        *x = "4 mm + 6 mm".into();
+        let t = triad(app, app.dialog.as_ref().unwrap()).unwrap();
+        let g = Drag { handle: Handle::Axis(0), change: Change::Translate(Vec3::ZERO), started: true, done: false };
+        edit::drag(app, &t, g, Candidate::Span(18.), [t.frame[0], Vec3::ZERO]).unwrap();
+        let d = app.dialog.as_mut().unwrap();
+        let Kind::Move { x, y, .. } = &mut d.kind else { panic!() };
+        assert_eq!(crate::length_input::eval(&app.session.doc, x, ValueKind::Length).unwrap(), 18.);
+        *y = "2 mm + 1 mm".into();
+        match cause {
+            "view" => {
+                let first = app.docs.views.active().id;
+                assert_ne!(crate::documents::view_open(app, solidcraft_views::ViewKind::Model, None, false), first);
+            }
+            "text" => {
+                *x = "12 mm + 1 mm".into();
+                assert!(!edit::prepare(app));
+            }
+            "pick" => {
+                d.inputs[0].items.clear();
+                assert!(!edit::prepare(app));
+                assert!(app.dialog.as_ref().unwrap().inputs[0].items.is_empty());
+            }
+            _ => {
+                app.session.execute("parameters.add", &json!({"name":"gap","expression":"2 mm"})).unwrap();
+                assert!(!edit::can_apply(app, app.dialog.as_ref().unwrap()));
+                if cause == "cancel" {
+                    edit::cancel(app);
+                } else {
+                    assert!(!edit::prepare(app));
+                }
+            }
+        }
+        let d = app.dialog.as_ref().unwrap();
+        let Kind::Move { x, y, .. } = &d.kind else { panic!() };
+        assert_eq!(x, if cause == "text" { "12 mm + 1 mm" } else { "4 mm + 6 mm" }, "{cause}");
+        assert_eq!(y, "2 mm + 1 mm", "{cause}");
+        assert!(!d.extra.contains_key("drag0"));
+        assert!(edit::progress(app).is_none());
+        assert!(edit::can_apply(app, d));
+    }
+}
+
+#[test]
+fn move_pen_drag_ignores_a_merged_palm_position() {
+    use crate::input_sources::{Phase, PointerEvent, PointerFrame, Source};
+    let mut h = move_triad_fixture();
+    h.call("ui.view", json!({"view":"top"}));
+    h.frames(5);
+    let start = h.at(&json!({"gizmo":"x"})).unwrap();
+    let moved = [start[0] + 45., start[1]];
+    let palm = [moved[0] + 80., moved[1]];
+    let native = |phase, p: [f64; 2]| PointerFrame {
+        events: vec![PointerEvent {
+            button: Some(0),
+            buttons: u16::from(phase != Phase::Up),
+            ..PointerEvent::new(Source::Pen, 11, phase, egui::pos2(p[0] as f32, p[1] as f32), 0.)
+        }],
+        ..Default::default()
+    };
+    let value = |h: &crate::scenario::Harness| {
+        let Kind::Move { x, .. } = &h.app.dialog.as_ref().unwrap().kind else { panic!() };
+        x.clone()
+    };
+    let initial = value(&h);
+    h.frame_with(vec![pointer_at(start)]);
+    h.frame_with_input(vec![pointer_button(start, true)], native(Phase::Down, start));
+    h.frame_with_input(vec![pointer_at(moved)], native(Phase::Move, moved));
+    let live = value(&h);
+    assert_ne!(live, initial);
+    h.frame_with(vec![pointer_at(palm)]);
+    assert_eq!(value(&h), live);
+    h.frame_with_input(vec![pointer_button(palm, false)], native(Phase::Up, moved));
+    assert_eq!(value(&h), live);
+}

@@ -28,7 +28,9 @@ impl NeutralWall {
             return None;
         }
         let zero = if span < 0. { -axis } else { axis };
-        let [zero, _, turn] = vector::unit_ortho_vectors(zero.into(), Some(self.outward)).ok()?;
+        let zero = affine::directed_unit(zero.into())?;
+        let [tangent, _] = affine::frame_axes(zero, self.outward)?;
+        let turn = vector::scaled(tangent, -1.);
         Some([zero, turn])
     }
 }
@@ -141,6 +143,25 @@ mod tests {
             assert!(neutral_wall(&plane, start, &[&region], Vec3::X, Vec3::Z).is_none());
         }
         assert!(neutral_wall(&plane, start, &[], Vec3::X, Vec3::Y).is_none());
+    }
+
+    #[test]
+    fn wall_turn_requires_an_outward_projection() {
+        for outward in [[1., 0., 0.], [-1., 0., 0.], [0.; 3], [0., f64::NAN, 0.]] {
+            let wall = NeutralWall {
+                foot: [0.; 3],
+                outward,
+            };
+            assert!(wall.turn(Vec3::X, 10.).is_none());
+        }
+        let wall = NeutralWall {
+            foot: [0.; 3],
+            outward: [1., 1., 0.],
+        };
+        assert_eq!(
+            wall.turn(Vec3::X, 10.).unwrap(),
+            [[1., 0., 0.], [0., 0., 1.]]
+        );
     }
 
     #[test]

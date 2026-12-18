@@ -407,6 +407,25 @@ fn filled_node_receives_intents_after_validation() {
 }
 
 #[test]
+fn rejection_refresh_reports_an_unchanged_invalid_module_once() {
+    let (mut runtime, mut cx, mut host) = fixture();
+    let other = ModuleId::new("other").unwrap();
+    runtime.visible.insert(other.clone());
+    runtime.register(Box::new(Counter { id: other.clone(), session: 1 }));
+    // This root belongs to the counter alone. Both descriptions of the
+    // other module fail, including the refresh after the rejected action.
+    cx.override_root = Some(node(id("counter"), NodeKind::FocusScope { children: vec![node(id("counter/more"), NodeKind::Separator)] }));
+    let trigger = Intent { node: id("counter/more"), ..intent(Act::Activate, Phase::Commit) };
+    let posted = runtime.post().post_tracked(trigger).unwrap();
+    let report = runtime.frame(&mut cx, &mut host);
+    assert_eq!(report.outcomes[&posted], IntentOutcome::Invalid);
+    assert!(cx.details_removed);
+    assert_eq!(cx.describes.get(), 4);
+    assert_eq!(report.invalid.len(), 1);
+    assert_eq!(report.invalid[0].0, other);
+}
+
+#[test]
 fn rejection_revokes_removed_fill_and_row_targets_but_keeps_the_rest() {
     let (mut runtime, mut cx, mut host) = fixture();
     cx.row_badges.push(node(id("counter/badge"), NodeKind::Separator));

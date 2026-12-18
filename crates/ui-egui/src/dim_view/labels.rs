@@ -40,14 +40,22 @@ pub(crate) fn over_badge(ui: &egui::Ui, view: Rect, p: Pos2) -> bool {
 /// dimension from its constraint, independent of placement and camera.
 pub(crate) fn witnesses(frame: DimFrame, lay: &mut DimLayout, px: f64, half: Vec2, reach: [Option<(Vec2, Vec2)>; 2]) -> Option<[Vec2; 2]> {
     match frame {
-        DimFrame::Radial { center, radius, arc, .. } => {
+        DimFrame::Radial { center, radius, arc, diameter } => {
             let (start, sweep) = arc.unwrap_or((0.0, std::f64::consts::TAU));
             let leader = ArcWitness { centre: center, radius, start, sweep }.radial(lay.text)?;
             // The leader follows the label. The tip remains on the
             // available rim and points toward the centre, even for a bore.
-            lay.lines = vec![vec![leader.contact, leader.label]];
-            lay.arrows = vec![(leader.contact, -leader.tangent)];
-            lay.extensions = 0;
+            if diameter && arc.is_none() {
+                // A full bore has two real rim witnesses. Preserve the
+                // diameter stroke and its gap, with both arrows pointing in.
+                for (_, direction) in &mut lay.arrows {
+                    *direction = -*direction;
+                }
+            } else {
+                lay.lines = vec![vec![leader.contact, leader.label]];
+                lay.arrows = vec![(leader.contact, -leader.tangent)];
+                lay.extensions = 0;
+            }
             lay.text_dir = leader.tangent;
         }
         DimFrame::Angular { vertex, d0, sweep } => {
@@ -95,11 +103,9 @@ pub(crate) fn screen_point(p: Vec2) -> Option<Pos2> {
     pos.is_finite().then_some(pos)
 }
 
-pub(crate) fn angle(lay: &DimLayout, px: f64, screen: bool, to: impl Fn(Vec2) -> Option<Pos2>) -> f32 {
-    if screen {
-        return 0.0;
-    }
-    projected_baseline(lay.text, lay.text_dir, px * 20.0, |p| to(p).map(|p| [f64::from(p.x), f64::from(p.y)])).unwrap_or_default() as f32
+pub(crate) fn angle(lay: &DimLayout, px: f64, direction: Option<Vec2>, to: impl Fn(Vec2) -> Option<Pos2>) -> f32 {
+    let Some(direction) = direction else { return 0. };
+    projected_baseline(lay.text, direction, px * 20.0, |p| to(p).map(|p| [f64::from(p.x), f64::from(p.y)])).unwrap_or_default() as f32
 }
 
 pub(crate) fn dots(painter: &Painter, pts: &[Pos2], stroke: Stroke) {

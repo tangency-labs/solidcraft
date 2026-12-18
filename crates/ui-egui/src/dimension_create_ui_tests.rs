@@ -5594,3 +5594,117 @@ fn simulated_pilot_selection_dimensions_keep_named_driven_measurements_read_only
     assert_eq!(h.app.session.undo.len(), history);
     assert_eq!(h.app.session.selection, selection);
 }
+
+#[test]
+fn selection_dimensions_cancel_on_batched_excursions_scope_reset_and_embed_escape() {
+    use crate::feature_dims::provider::offset;
+    for cause in ["excursion", "clear", "switch", "embed"] {
+        let (mut h, distance) = plate_values_shown();
+        if cause == "embed" {
+            h.app.embedded = true;
+            h.settle();
+        }
+        let feature = h.app.viewport.edit_feature.unwrap();
+        let from = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+        let to = from + egui::vec2(38., 22.);
+        drag_label_preview(&mut h, from, to);
+        assert_ne!(offset(&h.app, true, feature, &distance), egui::Vec2::ZERO, "{cause}");
+        match cause {
+            "excursion" => {
+                let outside = h.app.viewport.rect.unwrap().right_center() + egui::vec2(20., 0.);
+                h.frame_with(vec![egui::Event::PointerMoved(outside), egui::Event::PointerMoved(to)]);
+            }
+            "embed" => h.step(&json!({"key":"Escape"})).unwrap(),
+            _ => {
+                h.app.viewport.edit_feature = None;
+                if cause == "clear" {
+                    h.app.viewport.edit_dimensions = None;
+                }
+                crate::feature_dims::provider::prepare(&mut h.app);
+            }
+        }
+        assert_eq!(offset(&h.app, true, feature, &distance), egui::Vec2::ZERO, "{cause}");
+        h.frame_with(vec![egui::Event::PointerMoved(to + egui::vec2(6., 5.))]);
+        assert!(h.app.viewport.boxsel.is_none(), "{cause}");
+        h.frame_with(vec![label_button(to, false)]);
+        assert_eq!(offset(&h.app, true, feature, &distance), egui::Vec2::ZERO, "{cause}");
+    }
+}
+
+#[test]
+fn selection_dimensions_reveal_an_offscreen_driver_without_reviving_every_label() {
+    use crate::feature_dims::provider::{Route, activate};
+    let (mut h, distance) = plate_values_shown();
+    let feature = h.app.viewport.edit_feature.unwrap();
+    h.app.run("parameters.change", json!({"name":distance,"expression":"d2"})).unwrap();
+    h.settle();
+    let rect = h.app.viewport.rect.unwrap();
+    h.app.cam.pan(2. * f64::from(rect.width()), 0., f64::from(rect.height()));
+    h.settle();
+    assert!(crate::dim_view::model_drawn().is_empty());
+    assert!(matches!(activate(&mut h.app, true, feature, &distance), Some(Route::Revealed)));
+    h.settle();
+    let at = egui::Pos2::from(model_text(&h, "d2"));
+    assert!(rect.contains(at));
+    assert_eq!(crate::dim_view::model_hit(at).unwrap().param.as_deref(), Some("d2"));
+    assert_eq!(crate::dim_view::model_drawn().len(), 1);
+}
+
+#[test]
+fn annotation_layout_published_text_defaults_to_the_projected_plane_axis() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.box", json!({"length":80,"width":40,"height":30,"body_name":"Box"})).unwrap();
+    let plane = h.app.run("annotation.plane.add", json!({"on":{"view":"top"}})).unwrap()["plane"].as_u64().unwrap();
+    h.app.run("sketch.dimension", json!({"sketch":plane,"entities":[{"edge":[0,20,30],"body":"Box"}],"text_at":[-10,20]})).unwrap();
+    h.call("ui.view", json!({"view":"top"}));
+    h.settle();
+    h.app.cam.roll = 0.35;
+    h.settle();
+    let (_, id, _) = crate::dim_view::model_drawn().into_iter().find(|d| d.0 == plane).unwrap();
+    let angle = |h: &Harness| model_text_shape_of(h, plane, &id).angle.abs();
+    assert!((angle(&h) - 0.35).abs() < 0.01);
+    h.app.viewport.align_dimension_text = true;
+    h.settle();
+    assert!((angle(&h) - (std::f32::consts::FRAC_PI_2 - 0.35)).abs() < 0.01);
+    h.app.viewport.screen_dimensions = true;
+    h.settle();
+    assert_eq!(angle(&h), 0.);
+}
+
+#[test]
+fn annotation_layout_expression_arrow_leaves_moved_text_clickable() {
+    let (mut h, distance) = plate_values_shown();
+    let handle = format!("feature_value:{distance}");
+    let name = format!("feature_value_text:{distance}");
+    let at = crate::scenario::handle_at(&handle).unwrap();
+    h.app.run("parameters.change", json!({"name":distance,"expression":"2 mm + 3 mm"})).unwrap();
+    h.settle();
+    assert!(crate::scenario::handle_at(&handle).is_none());
+    assert_eq!(crate::feature_dims::under(at), Some((distance.clone(), true)));
+    let from = crate::scenario::handle_at(&name).unwrap();
+    drag_label_preview(&mut h, from, at);
+    h.frame_with(vec![label_button(at, false)]);
+    h.settle();
+    let text = crate::scenario::handle_at(&name).unwrap();
+    assert_eq!(crate::feature_dims::under(text), Some((distance, false)));
+}
+
+#[test]
+fn annotation_layout_screen_projection_disables_alignment_and_keeps_the_choice() {
+    let (mut h, _) = plate_values_shown();
+    h.app.viewport.align_dimension_text = true;
+    h.app.viewport.screen_dimensions = true;
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let align = items.iter().find(|i| i.id == "ui.alignDimensionText").unwrap();
+    assert!(!align.enabled);
+    assert_eq!(align.checked, Some(false));
+    assert!(align.tip.is_some());
+    crate::context_menu::run_item(&mut h.app, align, egui::Pos2::ZERO);
+    assert!(h.app.viewport.align_dimension_text);
+    h.app.viewport.screen_dimensions = false;
+    let items = crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport);
+    let align = items.iter().find(|i| i.id == "ui.alignDimensionText").unwrap();
+    assert!(align.enabled);
+    assert_eq!(align.checked, Some(true));
+}

@@ -13609,10 +13609,11 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     // A modal supplies neutral pointer state. Keep the grab through the
     // block and settle a missed release on the first real pointer frame.
-    if lost_pull || (!pull_blocked && (resp.drag_stopped() || !primary_down)) {
-        let released =
-            !lost_pull && resp.drag_stopped_by(egui::PointerButton::Primary) && ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
-        crate::drag_extrude::end(app, released);
+    if lost_pull {
+        crate::drag_extrude::end(app, false);
+    } else if !pull_blocked && (resp.drag_stopped() || !primary_down) {
+        let released = resp.drag_stopped_by(egui::PointerButton::Primary) && ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
+        crate::drag_extrude::release(app, released);
     }
     if crate::plane_resize::dragging() && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         // A move and the release in one frame (#8265): the plane goes where the button went up,

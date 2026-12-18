@@ -5242,9 +5242,13 @@ pub(crate) fn sketch_dims(
                 batch.reserve(Rect::from_center_size(t, vec2(8.0, 8.0)));
             }
         }
-        let Some(tc) = to(lay.text).filter(|p| p.is_finite() && (moved || point.is_some() || rect.contains(*p))) else { continue };
-        let angle = labels::angle(&lay, px, !aligned, to);
-        let priority = if emphasis == Emphasis::Chosen || crate::dim_view::focused_model(id, c.param.as_deref()) {
+        let focused = emphasis == Emphasis::Chosen || crate::dim_view::focused_model(id, c.param.as_deref());
+        let Some(tc) = to(lay.text).filter(|p| p.is_finite() && (focused || moved || point.is_some() || rect.contains(*p))) else { continue };
+        // Published annotations were lettered along their plane's X axis
+        // before optional line alignment and screen projection.
+        let direction = aligned.then_some(lay.text_dir).or((annotation && !app.viewport.screen_dimensions).then_some(Vec2::X));
+        let angle = labels::angle(&lay, px, direction, to);
+        let priority = if focused {
             Priority::Focused
         } else if annotation || moved || point.is_some() || c.text.is_some() {
             Priority::Placed

@@ -128,6 +128,13 @@ pub(crate) fn stored(doc: &Document, text: &str) -> String {
     }
 }
 
+/// Keep document units whenever their normal spelling round-trips.
+/// Exact entries and mechanical stops must survive field evaluation.
+pub(crate) fn exact_model(doc: &Document, mm: f64) -> String {
+    let text = model(doc, mm);
+    if eval(doc, &text, Kind::Length).is_ok_and(|v| v == mm) { text } else { format!("{mm} mm") }
+}
+
 /// A computed model-space value written back to an editable field. Keeps 12 significant digits:
 /// display precision must never round a value that will be sent back to the model, but binary
 /// noise ("2.8000000000000003") must not reach the field or the stored command (#15195). Snapped

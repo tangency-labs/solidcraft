@@ -7785,6 +7785,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && !app.esc_handled
         && (crate::canvas::extrude::cancel_gesture(app) || crate::joint_handles::offsets::cancel(app))
     {
+        // Cancelling a detached draft must also revoke an earlier OK
+        // queued while the operation check was still pending.
+        if let Some(dialog) = &mut app.dialog {
+            dialog.op_auto.ok_waiting = None;
+        }
         app.esc_handled = true;
     }
     // A click in the view's corner is for the dialog open this frame, or for none.

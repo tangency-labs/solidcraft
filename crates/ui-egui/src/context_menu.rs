@@ -1556,7 +1556,12 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         let values = sketch.is_some() || feature.is_some_and(|f| !crate::feature_dims::inputs(app, f).is_empty());
         v.push(act("ui.editDimensions", "Edit Dimensions", "dimension").with(json!({ "sketch": sketch, "feature": feature })).on(values));
         if app.viewport.edit_dimensions.is_some() || app.viewport.edit_feature.is_some() {
-            v.push(act("ui.alignDimensionText", tr!("ui.align_dimension_text"), "dimension").checked(app.viewport.align_dimension_text));
+            let screen = app.viewport.screen_dimensions;
+            v.push(
+                act("ui.alignDimensionText", tr!("ui.align_dimension_text"), "dimension")
+                    .checked(!screen && app.viewport.align_dimension_text)
+                    .off_because(screen.then(|| tr!("ui.dimension_alignment_screen_tip").to_owned())),
+            );
             v.push(act("ui.screenDimensions", tr!("ui.screen_dimensions"), "dimension").checked(app.viewport.screen_dimensions));
         }
         v.push(act("ui.lookAt", "Look At", "lookat").on(sel.iter().any(|s| planar(&s))));

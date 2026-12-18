@@ -76,7 +76,7 @@ pub(crate) fn prepare(app: &mut SolveApp) {
     }
     if v.edit_feature.is_none() && v.edit_dimensions.is_none() {
         if state.scope.is_some() {
-            *state = State::default();
+            state.reset_scope();
         }
         return;
     }
@@ -86,7 +86,7 @@ pub(crate) fn prepare(app: &mut SolveApp) {
         .as_ref()
         .is_some_and(|(doc, feature, sketch)| *doc == app.session.document_id && *feature == v.edit_feature && *sketch == v.edit_dimensions)
     {
-        *state = State::default();
+        state.reset_scope();
         if !suspended {
             state.scope = Some((app.session.document_id.clone(), v.edit_feature, v.edit_dimensions));
         }
@@ -222,6 +222,12 @@ pub(crate) fn start_label(app: &mut SolveApp, resp: &egui::Response, proj: &crat
 }
 
 impl State {
+    fn reset_scope(&mut self) {
+        // A scope owns placements, but the original press still belongs to
+        // the cancelled label until primary goes up or a new press begins.
+        *self = Self { consumed: self.consumed || self.grab.is_some(), ..Self::default() };
+    }
+
     pub(crate) fn cancel_label(&mut self) -> bool {
         let cancelled = self.grab.take().is_some();
         self.consumed |= cancelled;
@@ -245,7 +251,13 @@ pub(crate) fn move_label(app: &mut SolveApp, ui: &egui::Ui, resp: &egui::Respons
     if active.key.0 != view(app) {
         return true;
     }
+    // The compact embed does not run toolbar shortcuts.
+    let escape = !blocked && ui.input(|i| i.key_pressed(egui::Key::Escape));
+    if escape {
+        app.esc_handled = true;
+    }
     let cancelled = interrupted
+        || escape
         || !active.current(app)
         || app.session.active_sketch.is_some()
         || app.tool.is_some()
@@ -272,17 +284,23 @@ pub(crate) fn move_label(app: &mut SolveApp, ui: &egui::Ui, resp: &egui::Respons
     state.consumed = !released && ui.input(|i| i.pointer.primary_down());
     // Response::dragged_by reads the same egui input lock.
     let dragging = resp.dragged_by(primary);
+    let started = resp.drag_started_by(primary);
     let pos = ui.input(|input| {
-        if released {
-            input.events.iter().find_map(|e| match e {
-                egui::Event::PointerButton { pos, button, pressed: false, .. } if *button == primary => Some(*pos),
-                _ => None,
-            })
-        } else if dragging && !input.events.iter().any(|e| matches!(e, egui::Event::PointerGone)) {
-            input.pointer.interact_pos()
-        } else {
-            None
+        // Only the owning press matters: ignore earlier hover samples
+        // and stop at its up event, including a release followed by motion.
+        let press = |event: &egui::Event| matches!(event, egui::Event::PointerButton { button, pressed:true, .. } if *button == primary);
+        let start = if started { input.events.iter().rposition(press).map_or(0, |i| i + 1) } else { 0 };
+        for event in &input.events[start..] {
+            match event {
+                egui::Event::PointerMoved(p) if !proj.rect.contains(*p) => return None,
+                egui::Event::PointerGone => return None,
+                egui::Event::PointerButton { pos, button, pressed, .. } if *button == primary => {
+                    return (released && !*pressed).then_some(*pos);
+                }
+                _ => {}
+            }
         }
+        if dragging && !released { input.pointer.interact_pos() } else { None }
     });
     let Some(p) = pos.filter(|p| proj.rect.contains(*p)) else { return true };
     if let Some((plane, delta)) = grab.plane {

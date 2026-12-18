@@ -9,7 +9,7 @@
 //! top of the angles.
 
 mod controls;
-use cad_geom::{affine, det::DetMath};
+use cad_geom::det::DetMath;
 pub(crate) use controls::{Controls, Dial, ViewDrag, change, show_controls, take_cancel};
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
@@ -363,15 +363,13 @@ pub(crate) fn contains_pointer(proj: &Proj, t: &Triad, p: Pos2) -> bool {
 
 fn declared_shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
     let mut sh = shapes(proj, t, l)?;
-    let view = controls::xyz(proj.ray(sh.ball).1);
+    let center = sh.ball;
     // Only the declared plane resolver needs a nonsingular projected
     // basis. Sketch triads keep their original axes and plane patches,
     // including the two planes incident to a head-on lift arrow.
     sh.planes.retain(|(axis, _)| {
         let (a, b) = Triad::plane_axes(*axis);
-        let (x, y) = t.basis(*axis);
-        affine::direction_cosine(view, controls::xyz(t.frame[*axis])).is_some_and(|cos| cos.abs() >= 0.1)
-            && affine::direction_cosine(controls::xyz(x), controls::xyz(y)).is_some_and(|cos| cos.abs() < 0.999)
+        controls::plane_available(proj, t, center, *axis)
             && sh.arrows.iter().filter(|(j, _, _, head)| (*j == a || *j == b) && head.is_none()).count() == 2
     });
     // The legacy Section centre edits its pivot even with translation disabled.

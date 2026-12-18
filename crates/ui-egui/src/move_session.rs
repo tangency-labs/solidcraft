@@ -27,7 +27,8 @@ enum Source {
 
 struct Transaction {
     instance: InstanceEpoch,
-    document: u64,
+    document: (u64, u64),
+    last: Writes,
     mode: Option<usize>,
     copying: bool,
     picks: Vec<Vec<Sel>>,
@@ -89,11 +90,64 @@ fn design(app: &SolveApp) -> u64 {
     app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id)
 }
 
+// A ring can bake an earlier rotation and recenter the pivot as well as
+// changing its angle. Track just the fields the reducer can write.
+const SUPPORT: [&str; 8] = ["pivot", "origin", "order", "chain", "drag0", "drag0_fields", "ring_set", "value_field"];
+
+struct Writes {
+    fields: Vec<String>,
+    support: [Option<serde_json::Value>; SUPPORT.len()],
+}
+
+impl Writes {
+    fn read(d: &Dialog) -> Self {
+        let fields = match &d.kind {
+            Kind::Move { x, y, z, rx, ry, rz, angle, .. } => [x, y, z, rx, ry, rz, angle].into_iter().cloned().collect(),
+            Kind::RotateMember(c) => vec![c.angle.clone()],
+            _ => Vec::new(),
+        };
+        Self { fields, support: SUPPORT.map(|key| d.extra.get(key).cloned()) }
+    }
+
+    fn current(&self, d: &Dialog) -> bool {
+        let same = match &d.kind {
+            Kind::Move { x, y, z, rx, ry, rz, angle, .. } => [x, y, z, rx, ry, rz, angle].into_iter().eq(&self.fields),
+            Kind::RotateMember(c) => self.fields.first() == Some(&c.angle),
+            _ => false,
+        };
+        // Changing which value box has focus does not change the move.
+        same && SUPPORT.iter().zip(&self.support).all(|(&key, old)| key == "value_field" || d.extra.get(key) == old.as_ref())
+    }
+
+    fn restore(&self, d: &mut Dialog, before: &Dialog) {
+        let original = Self::read(before);
+        let fields = match &mut d.kind {
+            Kind::Move { x, y, z, rx, ry, rz, angle, .. } => vec![x, y, z, rx, ry, rz, angle],
+            Kind::RotateMember(c) => vec![&mut c.angle],
+            _ => return,
+        };
+        for ((target, last), old) in fields.into_iter().zip(&self.fields).zip(original.fields) {
+            if target == last {
+                *target = old;
+            }
+        }
+        for ((key, last), old) in SUPPORT.into_iter().zip(&self.support).zip(original.support) {
+            if d.extra.get(key) == last.as_ref() {
+                if let Some(value) = old {
+                    d.extra.insert(key.into(), value);
+                } else {
+                    d.extra.remove(key);
+                }
+            }
+        }
+    }
+}
+
 impl Transaction {
     fn matches(&self, app: &SolveApp, d: &Dialog) -> bool {
         self.instance.instance == d.opened
-            && self.document == app.session.revision
-            && matches!(d.kind, Kind::Move { .. } | Kind::RotateMember(_))
+            && self.document == (app.session.uid, app.session.revision)
+            && self.last.current(d)
             && self.mode == mode(d)
             && self.copying == copying(d)
             && d.inputs.iter().map(|i| &i.items).eq(self.picks.iter())
@@ -109,7 +163,8 @@ pub(crate) fn dial_controls(app: &SolveApp, d: &Dialog, centre: Vec3, axis: Vec3
 }
 
 pub(crate) fn can_apply(app: &SolveApp, d: &Dialog) -> bool {
-    app.move_session.active.as_ref().is_none_or(|t| !t.matches(app, d)) && !exact_pair::editing(app, d)
+    app.move_session.active.as_ref().is_none_or(|t| t.document.0 != app.session.uid || t.instance.instance != d.opened)
+        && !exact_pair::editing(app, d)
 }
 
 /// Forget captures whose document or selected support has been replaced.
@@ -118,12 +173,7 @@ pub(crate) fn prepare(app: &mut SolveApp) -> bool {
     exact_pair::prepare(app);
     let Some(t) = app.move_session.active.as_ref() else { return true };
     if app.dialog.as_ref().is_none_or(|d| !t.matches(app, d)) {
-        if let Some(d) = app.dialog.as_mut().filter(|d| d.opened == t.instance.instance) {
-            for key in ["drag0", "drag0_fields", "ring_set"] {
-                d.extra.remove(key);
-            }
-        }
-        app.move_session.active = None;
+        cancel(app);
         return false;
     }
     true
@@ -140,13 +190,18 @@ pub(crate) fn progress(app: &SolveApp) -> Option<(u64, u64)> {
 }
 
 pub(crate) fn cancel(app: &mut SolveApp) {
-    if let Some(mut t) = app.move_session.active.take()
-        && app.dialog.as_ref().is_some_and(|d| t.matches(app, d))
+    let Some(mut t) = app.move_session.active.take() else { return };
+    let mut before = None;
+    if t.document.0 == app.session.uid
+        && let Some(d) = app.dialog.as_mut()
+        && d.opened == t.instance.instance
+        && matches!(d.kind, Kind::Move { .. } | Kind::RotateMember(_))
+        && t.mode == mode(d)
+        && t.edit.with_draft(&mut before, |edit| edit.disconnect(HostInstance::default()))
+        && let Some(original) = before
     {
-        t.edit.with_draft(&mut app.dialog, |edit| edit.disconnect(HostInstance::default()));
-        if let Some(d) = app.dialog.as_mut() {
-            d.drag_undo.cancel_handle();
-        }
+        t.last.restore(d, &original);
+        d.drag_undo.cancel_handle();
     }
 }
 
@@ -171,11 +226,13 @@ fn begin(app: &mut SolveApp, source: Source, basis: [Vec3; 2], triad: Option<&Tr
     let picks = d.inputs.iter().map(|i| i.items.clone()).collect();
     let mode = mode(d);
     let copying = copying(d);
+    let last = Writes::read(d);
     edit.with_draft(&mut app.dialog, |edit| edit.handle(HostInstance::default(), intent, |_, _| Ok(()))).map_err(|_| "stale Move capture")?;
     app.move_session.serial = serial;
     app.move_session.active = Some(Box::new(Transaction {
         instance,
-        document: app.session.revision,
+        document: (app.session.uid, app.session.revision),
+        last,
         mode,
         copying,
         picks,
@@ -286,6 +343,9 @@ fn submit(app: &mut SolveApp, source: Source, candidate: Candidate, done: bool) 
     }
     app.dialog = dialog;
     if !done && result.is_ok() {
+        if let Some(d) = app.dialog.as_ref() {
+            t.last = Writes::read(d);
+        }
         app.move_session.active = Some(t);
     }
     result.map(|_| ()).map_err(|_| "invalid Move input".into())

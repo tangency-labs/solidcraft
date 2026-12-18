@@ -1429,7 +1429,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // A second side through all or to an object has no distance to drag.
     let second_is_distance = !crate::dialogs::object_on(&d.inputs, crate::dialogs::TO_OBJECT2) && !matches!(d.kind, Kind::Extrude { all2: true, .. });
     // An extrude whose base dot offsets it (#25590): the first arrow leaves the dot its presses.
-    let base_dot = second_is_distance && matches!(d.kind, Kind::Extrude { direction, .. } if direction < 2 || crate::dialogs::two_sided(direction));
+    let base_dot = base_dot_enabled(d);
     // Where Distance 2's arrow is on screen, which the first arrow gives way to along it.
     let mut second_line = None;
     // Distance 2 stays on the side Direction gives it, whatever the sign of Distance 1. With
@@ -2753,6 +2753,11 @@ pub(crate) fn box_size(ui: &egui::Ui, area: egui::Id, label: &str, note: Option<
 
 /// How far (logical points) from an arrow's stem a press still takes the arrow.
 const ARROW_STEM_REACH: f32 = 6.0;
+
+fn base_dot_enabled(d: &Dialog) -> bool {
+    !crate::dialogs::object_on(&d.inputs, crate::dialogs::TO_OBJECT2)
+        && matches!(d.kind, Kind::Extrude { direction, all2:false, .. } if direction < 2 || crate::dialogs::two_sided(direction))
+}
 
 /// Where a press takes an extrude's base dot at `bs`.
 fn base_dot_area(bs: Pos2) -> egui::Rect {

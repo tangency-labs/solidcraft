@@ -96,7 +96,7 @@ impl Slot {
                 let object2 = dialogs::object_on(&d.inputs, dialogs::TO_OBJECT2);
                 let next = d.extra.get("to_next").and_then(serde_json::Value::as_bool).unwrap_or(false);
                 let from = dialogs::object_on(&d.inputs, dialogs::FROM_OBJECT);
-                let draft = dialogs::extrude_taper_shown(*direction, *thin, !from && *offset_start && *symmetric_offset);
+                let draft = dialogs::extrude_taper_shown(*direction, *thin, *offset_start && *symmetric_offset);
                 match self {
                     Self::Distance if !object && !next && !all => Some(distance),
                     Self::ToOffset if object => Some(to_offset),

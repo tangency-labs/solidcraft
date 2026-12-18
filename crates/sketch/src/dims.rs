@@ -762,19 +762,14 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
                 let tc = m + n * h + dir * s;
                 let start = lo - dir * tail;
                 let end = hi + dir * tail;
-                if aligned && s.abs() <= span * 0.5 + tail {
-                    if s + span * 0.5 + tail > meet {
-                        out.lines.push(vec![start, tc - dir * meet]);
-                    }
-                    if span * 0.5 + tail - s > meet {
-                        out.lines.push(vec![tc + dir * meet, end]);
-                    }
+                if aligned {
+                    out.lines.extend(cad_geom::dimension::aligned_strokes(start, end, tc, meet));
                 } else {
                     out.lines.push(vec![start, end]);
                 }
                 // A text outside the extension lines gets a leader along the line.
                 let reach = (tc - m - n * h).dot(dir);
-                if reach.abs() > span * 0.5 + tail {
+                if !aligned && reach.abs() > span * 0.5 + tail {
                     let end = if reach > 0.0 { hi + dir * tail } else { lo - dir * tail };
                     // Level text ends the leader where it meets the text box; text above it has
                     // the leader run on under it.
@@ -918,6 +913,18 @@ mod tests {
         let short = DimLayout::line_aligned(&frame(60.), text, 1., half, [None; 2]);
         let horizontal = dim_layout_reaching(&frame(60.), text, 1., half, [None; 2]);
         assert_eq!(short.arrows[0].1, -horizontal.arrows[0].1);
+    }
+
+    #[test]
+    fn annotation_layout_clips_labels_beyond_either_arrow_tail() {
+        let frame = DimFrame::Linear { p0: Vec2::ZERO, p1: Vec2::Y * 60., dir: Vec2::Y };
+        for s in [60., -60., 90., -90.] {
+            let lay = DimLayout::line_aligned(&frame, Some(Vec2::new(s, 12.)), 1., Vec2::new(30., 5.), [None; 2]);
+            let [stroke] = &lay.lines[lay.extensions..] else { panic!() };
+            assert!(stroke[0].y < stroke[1].y);
+            let edge = if s > 0. { stroke[1] } else { stroke[0] };
+            assert!((edge.dist(lay.text) - 33.).abs() < 1e-9);
+        }
     }
 
     #[test]

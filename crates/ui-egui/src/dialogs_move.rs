@@ -1299,13 +1299,6 @@ fn len(app: &SolveApp, s: &str) -> Result<f64, String> {
         .and_then(|v| if v.is_finite() { Ok(v) } else { Err("not a number".into()) })
 }
 
-/// Keep document units whenever their normal spelling round-trips.
-/// Exact entries and mechanical stops must survive field evaluation.
-pub(crate) fn exact_length(app: &SolveApp, mm: f64) -> String {
-    let text = crate::length_input::model(&app.session.doc, mm);
-    if len(app, &text).is_ok_and(|v| v == mm) { text } else { format!("{mm} mm") }
-}
-
 fn ang(app: &SolveApp, s: &str) -> Result<f64, String> {
     crate::length_input::eval_or_zero(&app.session.doc, s, ValueKind::Angle)
         .map_err(|e| e.to_string())
@@ -1822,7 +1815,7 @@ pub(crate) fn apply_drag(app: &SolveApp, d: &mut Dialog, g: Drag, exact: bool) {
     let f0: Option<[String; 3]> = d.extra.get("drag0_fields").and_then(|v| serde_json::from_value(v.clone()).ok());
     let fmt_drag = |mm: f64| {
         if exact {
-            exact_length(app, mm)
+            crate::length_input::exact_model(&app.session.doc, mm)
         } else if crate::tool_modifiers::manipulator_free() {
             crate::length_input::model(&app.session.doc, mm)
         } else {
@@ -1858,7 +1851,7 @@ pub(crate) fn apply_drag(app: &SolveApp, d: &mut Dialog, g: Drag, exact: bool) {
                     let delta = |stop: f64| if j.as_b { stop - base } else { base - stop };
                     clamped == delta(lo) || clamped == delta(hi)
                 });
-                *slot = if at_stop || clamped != requested { exact_length(app, clamped) } else { fmt_drag(clamped) };
+                *slot = if at_stop || clamped != requested { crate::length_input::exact_model(&app.session.doc, clamped) } else { fmt_drag(clamped) };
             }
         }
         (Change::Rotate { axis, angle }, MoveConstraint::SingleJoint(j)) => {
