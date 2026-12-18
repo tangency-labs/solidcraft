@@ -122,6 +122,8 @@ pub enum PanelAction {
     NavigateEntity(super::entity_links::EntityRef),
     /// Toggle whether Assistant-opened tabs automatically become the active tab.
     SetFollowOpenedTabs(bool),
+    /// Turn the design's notes on or off (`design_notes.record`, #33142).
+    SetSaveNotes(bool),
     /// Insert a quoted excerpt from an Assistant reply into the composer.
     QuoteSelection {
         text: String,
@@ -200,6 +202,11 @@ pub fn run(app: &mut SolveApp, ctx: &egui::Context, action: PanelAction) {
         PanelAction::SwitchTab(index) => crate::documents::switch(app, index),
         PanelAction::NavigateEntity(entity) => super::entity_links::navigate(app, ctx, &entity),
         PanelAction::SetFollowOpenedTabs(follow) => app.preferences.agent_follow_opened_tabs = follow,
+        PanelAction::SetSaveNotes(on) => {
+            if let Err(e) = app.run("design_notes.record", json!({"on": on})) {
+                app.agent_chat.notice(e, true);
+            }
+        }
         PanelAction::QuoteSelection { text } => super::quote_selection(app, ctx, &text),
     }
 }
@@ -288,6 +295,8 @@ pub struct PanelView {
     pub(super) entity_index: Arc<super::entity_links::EntityIndex>,
     /// Switch to design tabs opened by the Assistant (`agent_follow_opened_tabs`).
     pub follow_opened_tabs: bool,
+    /// The open design records what each turn changed in its notes (`design_notes.record`).
+    pub save_notes: bool,
 }
 
 impl PanelView {
@@ -326,6 +335,7 @@ impl PanelView {
             busy_other_tab: super::busy_other_tab(app),
             entity_index,
             follow_opened_tabs: app.preferences.agent_follow_opened_tabs,
+            save_notes: app.session.doc.design_notes.record,
         }
     }
 }
@@ -1591,6 +1601,15 @@ fn composer(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, state: St
                         .inner
                         .backing_on_hover_text(tr!("ui.agent_chat_attach_selection_tip"));
                     solidcraft_ui_registry::publish_handle("agent_chat:attach_selection", pick.rect.center());
+                    // The design keeps what each turn changed in its notes: a choice saved with
+                    // the design, not with the conversation (#33142).
+                    let mut save_notes = view.save_notes;
+                    let notes = ui_kit::checkbox(ui, tr!("ui.agent_chat_save_notes"), &mut save_notes)
+                        .backing_on_hover_text(tr!("ui.agent_chat_save_notes_tip"));
+                    solidcraft_ui_registry::publish_handle("agent_chat:save_notes", notes.rect.center());
+                    if save_notes != view.save_notes {
+                        chat.actions.push(PanelAction::SetSaveNotes(save_notes));
+                    }
                     // Choose faces, edges, features and bodies on purpose, then OK.
                     let picker = ui_kit::button(ui, tr!("ui.agent_chat_pick_context"), ui_kit::Button::Enabled(input_enabled && !view.dialog_open))
                         .backing_on_hover_text(tr!("ui.agent_chat_pick_context_tip"));
@@ -4319,6 +4338,7 @@ mod tests {
             busy_other_tab: None,
             entity_index: Default::default(),
             follow_opened_tabs: true,
+            save_notes: false,
         }
     }
 

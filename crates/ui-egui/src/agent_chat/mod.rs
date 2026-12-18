@@ -445,6 +445,9 @@ struct Turn {
     replied: bool,
     edit_requested: bool,
     label: String,
+    /// What was asked, for the design's notes (#33142): the message's words, cut to what an entry
+    /// keeps.
+    request: String,
     /// When it was sent, and when the agent last said or did something (ms since the epoch).
     began: f64,
     heard: f64,
@@ -3459,6 +3462,7 @@ fn start_turn_with_on(
     // The undo step is named after the message, or its first file when it has no words.
     let first_line = text.lines().find(|l| !l.trim().is_empty()).or_else(|| files.first().map(|f| f.name.as_str())).unwrap_or("");
     let label: String = first_line.chars().take(48).collect();
+    let request: String = text.trim().chars().take(solidcraft_engine::doc::design_notes::MAX_REQUEST_CHARS + 1).collect();
     chat.turn_warning = None;
     let now = crate::now_ms();
     chat.turn = Some(Turn {
@@ -3476,6 +3480,7 @@ fn start_turn_with_on(
         tool_called: false,
         replied: false,
         edit_requested: requests_edit(&text),
+        request,
         began: now,
         heard: now,
         current_stage: None,
@@ -3971,6 +3976,9 @@ fn finish_turn(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
     let Some(turn) = chat.turn.take() else { return };
     turn.active.store(false, std::sync::atomic::Ordering::Relaxed);
     let steps = merge_turn(&mut session.undo, &turn);
+    if steps > 0 {
+        record_design_note(&chat.agent, session, &turn);
+    }
     // A turn the agent never answered (a sign-in, an error before its reply) showed it nothing.
     if turn.replied || turn.tool_called || turn.requests > 0 {
         chat.seen = Some(Revision::of(&session.doc));
@@ -4000,6 +4008,21 @@ fn finish_turn(chat: &mut AgentChat, session: &mut solidcraft_engine::Session) {
         && let Some(stamp) = chat.times.last_mut()
     {
         stamp.took = Some((took, answered));
+    }
+}
+
+/// With the design's notes on (`design_notes.record`, #33142), keep one entry for a turn that changed
+/// features or parameters: when it ended, the agent, the request and what changed, by id. It joins
+/// the turn's undo step, so undoing the turn takes it away too.
+fn record_design_note(agent: &str, session: &mut solidcraft_engine::Session, turn: &Turn) {
+    use solidcraft_engine::doc::design_notes::DesignNote;
+    if !session.doc.design_notes.record {
+        return;
+    }
+    let Some(before) = turn.start.get::<solidcraft_engine::doc::Document>() else { return };
+    let at = crate::now_ms().max(0.0) as u64;
+    if let Some(note) = DesignNote::between(&before, &session.doc, at, agent, &turn.request) {
+        session.doc_mut().design_notes.push(note);
     }
 }
 

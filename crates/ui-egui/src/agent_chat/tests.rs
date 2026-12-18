@@ -572,6 +572,78 @@ fn a_messages_changes_undo_as_one_step() {
     assert!(matches!(app.agent_chat.items[n], Item::Changes { undone: true, .. }));
 }
 
+/// #33142: with the design's notes off (the default), a turn that changes the design records
+/// nothing and the design saves no notes.
+#[test]
+fn a_turn_records_no_design_note_while_notes_are_off() {
+    let (mut app, tx) = app_in_a_turn();
+    let reply = ask(&tx, "engine.execute", boxed(0.0));
+    frame(&mut app);
+    assert_eq!(reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], true);
+    app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+    end_turn(&mut app);
+    assert!(app.agent_chat.items.iter().any(|i| matches!(i, Item::Changes { steps: 1, .. })), "the turn changed the design");
+    assert!(app.session.doc.design_notes.is_empty(), "{:?}", app.session.doc.design_notes);
+    assert!(!app.session.doc.to_json().contains("design_notes"));
+}
+
+/// #33142: with the design's notes on, each turn that changes the design adds one entry (the
+/// request, the agent, the features it added and edited, by id), a turn that changes nothing adds
+/// none, and undoing the turn's changes takes its entry away with them.
+#[test]
+fn each_turn_that_changes_the_design_records_one_design_note() {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    assert!(!panel::PanelView::of(&mut app, &crate::fonts::test_context()).save_notes, "off by default");
+    app.run("design_notes.record", json!({"on": true})).unwrap();
+    assert!(panel::PanelView::of(&mut app, &crate::fonts::test_context()).save_notes, "the checkbox shows the design's choice");
+    let (tx, rx) = channel();
+    app.agent_chat.tools_rx = Some(rx);
+    app.agent_chat.state = Some(State::Busy);
+    app.agent_chat.agent = "Test agent".into();
+    let had: HashSet<u64> = app.session.doc.features.iter().map(|f| f.id).collect();
+    start_turn(&mut app, "  two boxes, 10 mm apart  ".into(), false, None, Vec::new());
+    let replies: Vec<_> = [0.0, 20.0].into_iter().map(|x| ask(&tx, "engine.execute", boxed(x))).collect();
+    frame(&mut app);
+    for r in replies {
+        assert_eq!(r.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], true);
+    }
+    app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+    end_turn(&mut app);
+    let entries = &app.session.doc.design_notes.entries;
+    assert_eq!(entries.len(), 1, "one entry for the turn: {entries:?}");
+    let added: Vec<u64> = app.session.doc.features.iter().map(|f| f.id).filter(|id| !had.contains(id)).collect();
+    assert_eq!(added.len(), 2, "two boxes");
+    assert_eq!(entries[0].added, added, "the two boxes, by id");
+    assert!(entries[0].edited.is_empty() && entries[0].deleted.is_empty());
+    assert_eq!(entries[0].request, "two boxes, 10 mm apart", "trimmed");
+    assert_eq!(entries[0].agent, "Test agent");
+    assert!(entries[0].at > 0 && entries[0].text.is_empty(), "a time, and no text the turn did not write");
+    let back = solidcraft_engine::doc::format::read(&app.session.doc.to_json()).unwrap();
+    assert_eq!(back.design_notes, app.session.doc.design_notes, "saved with the design");
+
+    // A turn that only talks adds nothing.
+    app.agent_chat.state = Some(State::Busy);
+    start_turn(&mut app, "why 10 mm?".into(), false, None, Vec::new());
+    app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+    end_turn(&mut app);
+    assert_eq!(app.session.doc.design_notes.entries.len(), 1);
+
+    // A second changing turn adds a second entry; undoing it from the chat takes the entry too.
+    app.agent_chat.state = Some(State::Busy);
+    start_turn(&mut app, "one more".into(), false, None, Vec::new());
+    let reply = ask(&tx, "engine.execute", boxed(40.0));
+    frame(&mut app);
+    assert_eq!(reply.recv_timeout(std::time::Duration::from_secs(30)).unwrap()["ok"], true);
+    app.agent_chat.on_event(Event::TurnEnded { reason: String::new() });
+    end_turn(&mut app);
+    assert_eq!(app.session.doc.design_notes.entries.len(), 2);
+    assert_eq!(app.session.doc.design_notes.entries[1].request, "one more");
+    let n = app.agent_chat.items.iter().rposition(|i| matches!(i, Item::Changes { .. })).unwrap();
+    undo_changes(&mut app, n);
+    assert!(matches!(app.agent_chat.items[n], Item::Changes { undone: true, .. }), "the entry does not stop the chat's Undo");
+    assert_eq!(app.session.doc.design_notes.entries.len(), 1);
+}
+
 fn hole_proposal(diameter: f64) -> Value {
     json!({
         "command": HOLE_REVIEW_COMMAND,

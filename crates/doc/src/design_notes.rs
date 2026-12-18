@@ -115,13 +115,11 @@ impl DesignNote {
                 None => note.parameters.push(ParamChange { name: p.name.clone(), from: None, to: Some(p.expr.clone()) }),
             }
         }
-        note.parameters.extend(
-            before
-                .params
-                .iter()
-                .filter(|p| !p.model && !new_params.contains_key(p.name.as_str()))
-                .map(|p| ParamChange { name: p.name.clone(), from: Some(p.expr.clone()), to: None }),
-        );
+        note.parameters.extend(before.params.iter().filter(|p| !p.model && !new_params.contains_key(p.name.as_str())).map(|p| ParamChange {
+            name: p.name.clone(),
+            from: Some(p.expr.clone()),
+            to: None,
+        }));
         let changed = !(note.added.is_empty() && note.edited.is_empty() && note.deleted.is_empty() && note.parameters.is_empty());
         changed.then(|| note.bounded())
     }
@@ -202,7 +200,7 @@ mod tests {
     fn a_design_saved_before_design_notes_opens_with_recording_off() {
         // A design without the key, as every older one is, and one saved with recording off and no
         // entries, which leaves the key out.
-        let json = serde_json::to_string(&crate::Document::new("Old")).unwrap();
+        let json = crate::Document::new("Old").to_json();
         assert!(!json.contains("design_notes"), "nothing is saved while off and empty");
         let back = crate::format::read(&json).unwrap();
         assert!(back.design_notes.is_empty() && !back.design_notes.record);
@@ -211,7 +209,8 @@ mod tests {
     #[test]
     fn hostile_notes_are_cut_to_the_caps_on_reading() {
         let mut doc = crate::Document::new("Long");
-        doc.design_notes.entries = (0..MAX_ENTRIES as u64 + 5).map(|id| DesignNote { id, request: "x".repeat(MAX_REQUEST_CHARS * 3), ..entry() }).collect();
+        doc.design_notes.entries =
+            (0..MAX_ENTRIES as u64 + 5).map(|id| DesignNote { id, request: "x".repeat(MAX_REQUEST_CHARS * 3), ..entry() }).collect();
         let back: crate::Document = serde_json::from_str(&serde_json::to_string(&doc).unwrap()).unwrap();
         assert_eq!(back.design_notes.entries.len(), MAX_ENTRIES);
         assert_eq!(back.design_notes.entries[0].id, 5, "the newest are kept");
@@ -228,7 +227,11 @@ mod tests {
         let note = DesignNote::between(&before, &after, 7, "Agent", "  add a wall  ").unwrap();
         assert_eq!(note.request, "add a wall");
         assert_eq!(note.at, 7);
-        assert_eq!(note.parameters, vec![ParamChange { name: "wall".into(), from: None, to: Some("3 mm".into()) }], "a feature's own parameter is left out");
+        assert_eq!(
+            note.parameters,
+            vec![ParamChange { name: "wall".into(), from: None, to: Some("3 mm".into()) }],
+            "a feature's own parameter is left out"
+        );
         assert!(note.added.is_empty() && note.edited.is_empty() && note.deleted.is_empty());
     }
 
