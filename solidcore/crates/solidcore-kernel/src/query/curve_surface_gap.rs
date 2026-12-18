@@ -3527,6 +3527,7 @@ fn curve_face_gap_base_digest(
     d.f64(k.blend_net_tolerance.get());
     d.bool(k.certify_geometry);
     surface.eval_content(&mut d)?;
+    write_out_of_bounds_flags(surface, &mut d)?;
     match face_zone_tol {
         Some(tol) => {
             d.bool(true);
@@ -3540,6 +3541,43 @@ fn curve_face_gap_base_digest(
     d.f64(range[1]);
     d.f64(floor);
     Some(d)
+}
+
+/// Writes into `d` the out-of-bounds flag ([`crate::surface::surface::p3::out_of_bounds_enabled`])
+/// of every surface [`Surface::eval_content`] digests, in its order: the content leaves the
+/// flags out (they say how a solve uses the surface, not what it is), but the bounds read them
+/// (a plane's net bound past its box, [`plane_net_to_surface_bound`]), so two surfaces of one
+/// content with the flag set apart are two keys. `None` past the surfaces that digest has.
+fn write_out_of_bounds_flags(
+    surface: &Surface,
+    d: &mut crate::geom::content::Digest,
+) -> Option<()> {
+    use crate::surface::surface::SurfaceKind;
+    const MAX_EVAL_SURFACES: usize = 32;
+    let mut stack = vec![surface];
+    let mut visited = 0usize;
+    while let Some(surface) = stack.pop() {
+        visited += 1;
+        if visited > MAX_EVAL_SURFACES {
+            return None;
+        }
+        d.u64(
+            match crate::surface::surface::p3::out_of_bounds_enabled(surface) {
+                None => 0,
+                Some(false) => 1,
+                Some(true) => 2,
+            },
+        );
+        match surface.kind() {
+            SurfaceKind::ProceduralBlend(pb) => {
+                stack.push(&pb.def.supports[1]);
+                stack.push(&pb.def.supports[0]);
+            }
+            SurfaceKind::OffsetSurface(s) => stack.push(s.base_surface()),
+            _ => {}
+        }
+    }
+    Some(())
 }
 
 /// [`curve_face_gap_bound`] for a caller that takes the bound only through a maximum with `cap`
@@ -16350,5 +16388,73 @@ mod tests {
             ref_within.0.map(f64::to_bits)
         );
         assert_eq!(got_within_2.1, ref_within.1);
+    }
+
+    /// A unit box's top face and a diagonal line lifted `6.8e-5` above it (the memo test's).
+    fn lifted_diagonal_over_a_box_top(
+        k: &mut Kernel,
+    ) -> (crate::topology::Brep, crate::topology::FaceId, BSplineCurve) {
+        let b =
+            crate::primitive::api_primitives::create_box(k, Point3::ZERO, 1.0, 2.0, 3.0).unwrap();
+        let z = 3.0 + 6.8e-5;
+        let line = NurbCurve::new(
+            vec![CPoint::new(0.1, 0.2, z, NOW), CPoint::new(0.9, 1.8, z, NOW)],
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let line = BSplineCurve::from_nurb(line, 3, false);
+        let top = *b
+            .face_list()
+            .iter()
+            .find(|&&f| {
+                let s = b.face(f).unwrap().surface.as_ref().unwrap();
+                let p = s.evaluate_point(k, Point2::new(0.5, 0.5)).unwrap();
+                (p.z - 3.0).abs() < 1e-9
+            })
+            .unwrap();
+        (b, top, line)
+    }
+
+    /// A plane's out-of-bounds flag is no part of its content but its net bound reads it: the
+    /// answers kept for the face with the flag on are not served once the flag is off.
+    #[test]
+    fn a_face_gap_kept_with_the_out_of_bounds_flag_on_is_not_served_with_it_off() {
+        use crate::surface::surface::p3::set_out_of_bounds_enabled;
+        let k_uncached = Kernel {
+            memoize_curve_caches: false,
+            ..Default::default()
+        };
+        let mut k = Kernel::default();
+        let (mut b, top, line) = lifted_diagonal_over_a_box_top(&mut k);
+        let within = [1e-4, 1e-4];
+        let set_flag = |b: &mut crate::topology::Brep, on: bool| {
+            set_out_of_bounds_enabled(b.face_mut(top).unwrap().surface.as_mut().unwrap(), on);
+        };
+        set_flag(&mut b, true);
+        curve_face_gap_bound_capped(&k, &b, top, &line, [0.0, 1.0], 1e-7, None).unwrap();
+        curve_face_gap_bound_within_counted(&k, &b, top, &line, [0.0, 1.0], 1e-7, within).unwrap();
+        set_flag(&mut b, false);
+        let fresh_exact =
+            curve_face_gap_bound_capped(&k_uncached, &b, top, &line, [0.0, 1.0], 1e-7, None)
+                .unwrap();
+        let fresh_within = curve_face_gap_bound_within_counted(
+            &k_uncached,
+            &b,
+            top,
+            &line,
+            [0.0, 1.0],
+            1e-7,
+            within,
+        )
+        .unwrap();
+        let exact =
+            curve_face_gap_bound_capped(&k, &b, top, &line, [0.0, 1.0], 1e-7, None).unwrap();
+        let (g, pieces) =
+            curve_face_gap_bound_within_counted(&k, &b, top, &line, [0.0, 1.0], 1e-7, within)
+                .unwrap();
+        assert_eq!(exact.map(f64::to_bits), fresh_exact.map(f64::to_bits));
+        assert_eq!(g.map(f64::to_bits), fresh_within.0.map(f64::to_bits));
+        assert_eq!(pieces, fresh_within.1);
     }
 }
