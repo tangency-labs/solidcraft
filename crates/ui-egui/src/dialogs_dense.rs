@@ -34,6 +34,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::InsertDesign(_) => Some("component.insert_design"),
         Kind::Sketch => Some("sketch.create"),
         Kind::ScaleInk { .. } => Some(crate::brush_3d::SCALE),
+        Kind::PartingDraft { .. } => Some("solid.parting_draft"),
         Kind::EditInk(_) => Some(crate::brush_3d::EDIT),
         Kind::SketchIntersect { .. } => Some("sketch.intersect"),
         Kind::SketchProject { .. } => Some("sketch.project"),
@@ -94,7 +95,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             crate::dialogs_surface::Surf::Ruled { .. } => "surface.ruled",
             crate::dialogs_surface::Surf::Trim { .. } => "surface.trim",
             crate::dialogs_surface::Surf::Untrim { .. } => "surface.untrim",
-            crate::dialogs_surface::Surf::SplitFace => "solid.split_face",
+            crate::dialogs_surface::Surf::SplitFace { .. } => "solid.split_face",
             _ => k.simple_metadata().map_or("", |(command, _)| command),
         }),
         Kind::Sheet(k) => match k {
@@ -838,6 +839,18 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     {
         render(host, [Field::hint("trim_missing_input", &reason).target("dialog:trim_missing_input")]);
     }
+    // Split Face says why OK cannot take what is picked (a direction with a plane or face tool,
+    // curves of two sketches, a curve since deleted) while it is disabled, not only once OK or
+    // Enter is pressed. What is still to pick ("select the faces to split first") the waiting
+    // pick field and the disabled OK already say, as before.
+    if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. }))
+        && d.error.is_none()
+        && app.preview.error.is_none()
+        && let Err(reason) = apply_commands(app, d)
+        && !crate::dialogs::awaiting_selection(&reason)
+    {
+        render(host, [Field::hint("split_face_refusal", &reason).target("dialog:split_face_refusal")]);
+    }
     let manage_hint = match &d.kind {
         Kind::Appearance(_) => Some("manage.appearance_hint"),
         Kind::Sheet(crate::dialogs_sheet::Sm::Rules { .. }) | Kind::Plastic(crate::dialogs_plastic::Pl::Rules { .. }) => Some("manage.rules_hint"),
@@ -855,6 +868,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     }
     placement_row(d, host, app);
     delete_mode_row(app, d, host);
+    split_trim::mode(host, d);
     crate::dialogs_sweep::grow_loft_rails(d);
     if crate::hole_refs::takes(d) {
         // Each reference edge with its distance (#37, #6380).
@@ -901,6 +915,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     } else if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Boundary { .. })) {
         // A list of a network's curves names each curve, with its own continuity and strength (#24168).
         enter |= crate::boundary_curves::input_rows(app, d, host);
+    } else if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
+        // The faces and the splitting tool, the tool's curves one card each, then the direction.
+        crate::dialogs_surface::sync_split_tool(&app.session, &mut d.inputs);
+        picks_range(host, d, &app.session, 0..crate::dialogs_surface::SPLIT_TOOL + 1, PickLayout::Group);
+        crate::dialogs_surface::split_curve_cards(app, d, host);
+        let n = d.inputs.len();
+        picks_range(host, d, &app.session, crate::dialogs_surface::SPLIT_TOOL + 1..n, PickLayout::Group);
+        crate::command_sketch::offer_row(app, d, host);
     } else if matches!(d.kind, Kind::Frame(_)) {
         // The group switcher determines which path the pick row edits.
         crate::dialogs_frame::group_rows(host, d);
@@ -917,13 +939,14 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         let range = 0..d.inputs.len();
         picks_range(host, d, &app.session, range, PickLayout::Group);
     } else {
-        let range = 0..d.inputs.len();
+        let range = 0..d.visible_input_count();
         if !range.is_empty() {
             picks_range(host, d, &app.session, range, PickLayout::Group);
         }
         crate::command_sketch::offer_row(app, d, host);
     }
     host.advance_focus(d);
+    split_trim::piece_row(app, d, host);
     d.sync_material(&app.session);
     // The pick boxes a control shows, each presented right under the field that reveals it.
     let picks = crate::dialogs::PickSlots::new(d, &app.session, app.preferences.origin_plane_names.facing(&app.cam), host.keyboard_elsewhere());
@@ -1011,7 +1034,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         Kind::SketchModify(k) => {
             let two_parallel_lines = crate::sketch_modify_ui::picks_two_parallel_lines(app, &d.inputs);
-            enter |= crate::sketch_modify_ui::rows(host, k, &app.session.doc, two_parallel_lines);
+            let allow_spatial = !app.session.sheet_sketching();
+            enter |= crate::sketch_modify_ui::rows(host, k, &app.session.doc, two_parallel_lines, allow_spatial, &mut d.extra);
+            if matches!(k, crate::sketch_modify_ui::Mod::Move { .. }) && crate::sketch_move_ui::enabled(&d.extra) && d.active > 1 {
+                d.active = 0;
+                d.awaiting_pick = false;
+            }
         }
         Kind::Text(k) => enter |= crate::sketch_text::rows(host, k, &mut d.inputs, &mut d.active),
         Kind::TextMove(k) => enter |= crate::sketch_text_move::rows(host, k),
@@ -1460,6 +1488,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         }
         _ => enter |= additional_rows(app, d, host),
     }
+    reverse_row(d, host);
     fixed_plane_rows(app, d, host);
     if let Some(picks) = picks.take().or_else(|| host.release_picks()) {
         picks.finish(d, host, &app.session);
@@ -1882,6 +1911,14 @@ fn align_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> b
     enter
 }
 
+/// A construction plane's Reverse normal, or an axis's Reverse direction (#30164), under the
+/// method's own rows: it stays ticked whichever method the Type row or the picks choose.
+fn reverse_row(d: &mut Dialog, host: &mut impl ToolBody) {
+    let Some(command) = d.command().filter(|command| super::reversible(command)) else { return };
+    let label = if command.starts_with("construct.axis.") { tr!("ui.construct_reverse_direction") } else { tr!("ui.construct_reverse_normal") };
+    render(host, [Field::options("construct_options", vec![Field::toggle("construct_reverse", label, &mut d.reverse)])]);
+}
+
 fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody) -> bool {
     if matches!(d.kind, Kind::ScanAlign(_)) {
         crate::dialogs_scan_align::fields(host, app, d);
@@ -2023,8 +2060,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         // A face tool cuts with that face extended, with the picked faces as they are, or with
         // the whole surface body (#9305). The choice shows once a face is the tool.
-        Kind::Split { sheet } => {
-            let face_tool = d.inputs.get(1).and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Face { .. }));
+        Kind::Split { sheet, trim } => {
+            let face_tool = !*trim && d.inputs.get(1).and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Face { .. }));
             if face_tool {
                 let options = SPLIT_SHEETS.map(solidcraft_ui_text::tr_by_id);
                 render(
@@ -2123,6 +2160,40 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             extra_options(host, "feature_options", &mut d.extra, &[("Flip direction", "flip")]);
             pattern_skip_group(app, d, host);
         }
+        Kind::PartingDraft { angle, enlarge, split, pos_name, neg_name } => {
+            enter |= render(host, [Field::expr("pd_angle", "Angle", angle, "").with_help(tr!("ui.parting_draft.angle_tip"))]);
+            let method_tip = format!(
+                "{}\n{}: {}\n{}: {}",
+                tr!("ui.parting_draft.method_tip"),
+                tr!("parting_draft.method_enlarge"),
+                tr!("ui.parting_draft.enlarge_tip"),
+                tr!("parting_draft.method_shrink"),
+                tr!("ui.parting_draft.shrink_tip")
+            );
+            let mut method = usize::from(!*enlarge);
+            render(
+                host,
+                [Field::segments("pd_method", "Method", &mut method, &["parting_draft.method_enlarge", "parting_draft.method_shrink"], &[])
+                    .with_help(&method_tip)],
+            );
+            *enlarge = method == 0;
+            // A plane on a face of the part leaves one side: nothing to split, and the row says why.
+            let flat_back =
+                crate::dialogs::parting_draft_flat_back_kept(app, &d.parting_flat_back, &d.inputs, d.extra.get("plane"), d.editing.map(|(id, _)| id));
+            let split_tip = if flat_back { tr!("ui.parting_draft.split_flat_back") } else { tr!("ui.parting_draft.split_tip") };
+            render(host, [Field::toggle("pd_split", "ui.parting_draft.split", split).enabled(!flat_back).with_help(split_tip)]);
+            if *split && !flat_back {
+                let pos_tip = tr!("ui.parting_draft.pos_name_tip");
+                let neg_tip = tr!("ui.parting_draft.neg_name_tip");
+                enter |= render(
+                    host,
+                    [
+                        Field::text("pd_pos_name", "ui.parting_draft.pos_name", pos_name, "<body> (pos)").with_help(pos_tip),
+                        Field::text("pd_neg_name", "ui.parting_draft.neg_name", neg_name, "<body> (neg)").with_help(neg_tip),
+                    ],
+                );
+            }
+        }
         Kind::ScaleInk { factor, .. } => {
             enter |= render(host, [Field::positive("scale_factor", "Scale factor", factor, "")]);
             if let Err(message) = ink_scale_factor(app, factor) {
@@ -2141,7 +2212,7 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             if reset {
                 of.clear();
             }
-            crate::dialogs_thread::sync_inputs(&mut d.inputs, &mut d.active, options, &app.session.doc, &mut d.mode_drafts);
+            crate::dialogs_thread::sync_inputs(&mut d.inputs, &mut d.active, options, designation, &app.session.doc, &mut d.mode_drafts);
         }
         Kind::Loft { operation, .. } => {
             crate::op_auto::component_op_row(host, "lf_op", operation, &mut d.op_auto);

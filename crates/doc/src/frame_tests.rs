@@ -863,3 +863,386 @@ fn a_tapered_flange_changes_by_half_its_length_times_the_slope_tangent() {
     // A non-finite input gives a non-finite answer, never a panic.
     assert!(tapered_flange_ends(f64::NAN, 1.0, 5.0).0.is_nan());
 }
+
+/// A frame sketch line: its id and ends.
+type FrameLine = (&'static str, (f64, f64), (f64, f64));
+
+/// SHS `size` from the library.
+fn shs(size: &str) -> serde_json::Value {
+    serde_json::json!({"source": "library", "profile": {"size": size}})
+}
+
+/// A design of Frame Members with Auto corners, each a profile, a sketch's origin plane and its
+/// lines, then a Joint Plate on the top face (facing +z, the highest) of `joint`'s first line's
+/// body joining `joint`'s lines in order, reach 260, t 10, straight edges, no holes, changed by
+/// `extra`. Evaluated: the design, the model and the joint plate's id.
+fn joint_design(
+    members: &[(serde_json::Value, &str, Vec<FrameLine>)],
+    joint: &[&str],
+    extra: serde_json::Value,
+) -> (crate::Document, crate::Model, u64) {
+    let mut doc = crate::Document::new("joint");
+    let mut feature_of = std::collections::BTreeMap::new();
+    for (profile, plane, lines) in members {
+        let mut sk = solidcraft_sketch::Sketch::new();
+        for &(id, a, b) in lines {
+            let a = sk.add_point(Vec2::new(a.0, a.1), None).unwrap();
+            let b = sk.add_point(Vec2::new(b.0, b.1), None).unwrap();
+            sk.add_line_pts(a, b, Some(id)).unwrap();
+        }
+        let s = doc.add_feature(crate::FeatureKind::Sketch { plane: crate::PlaneRef::Origin { name: (*plane).into() }, sketch: sk }, None).unwrap();
+        let member = serde_json::json!({"type": "frame_member", "path_sketch": s, "profile": profile, "corner": "auto"});
+        let m = doc.add_feature(serde_json::from_value(member).unwrap(), None).unwrap();
+        feature_of.extend(lines.iter().map(|l| (l.0, m)));
+    }
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+    let st = model.state();
+    let body = st.bodies.iter().find(|b| b.frame_member_line.as_deref() == Some(joint[0])).unwrap();
+    let (index, top) = (0..body.body.face_count())
+        .filter_map(|i| Some((i, body.body.face_plane(i)?)))
+        .filter(|(_, p)| p.normal().z > 1.0 - 1e-9)
+        .max_by(|a, b| a.1.origin.z.total_cmp(&b.1.origin.z))
+        .unwrap();
+    let anchor = doc.capture_face_anchor(body, index, &top, &[], 0, &[]).unwrap();
+    let plane = crate::PlaneRef::Face { plane: top, at: top.origin, name: None, anchor: Some(Box::new(anchor)), centred: false };
+    let members: Vec<_> = joint.iter().map(|line| serde_json::json!({"member": {"feature": feature_of[line], "line": line}})).collect();
+    let mut p = serde_json::json!({"type": "frame_joint_plate",
+        "joints": [{"plane": plane, "members": members}],
+        "reach": "260", "edges": "straight", "thickness": "10", "sides": "one", "cutback": "0", "setback": "0",
+        "lines": "none", "pattern": "opposite", "hole_diameter": "22", "edge_distance": "30", "pitch": "60", "gauge": "60",
+        "end_clearance": "30"});
+    for (k, v) in extra.as_object().into_iter().flatten() {
+        p[k] = v.clone();
+    }
+    let id = doc.add_feature(serde_json::from_value(p).unwrap(), None).unwrap();
+    model.evaluate(&doc);
+    (doc, model, id)
+}
+
+/// The K joint of Joint Plate (#21885), as a design: on XY a chord `chord` (−500,0)→(500,0) and
+/// braces `b1` from `b1` to (300,300) and `b2` (0,0)→(−300,300), as one Frame Member in SHS
+/// 100×100×5 with Auto corners; or, with `braces` (a profile and an origin plane), the chord alone
+/// and the braces drawn on that plane as a Frame Member of that profile. Then a Joint Plate on
+/// the chord's top face (z = 50) joining all three, reach 260, t 10, straight edges, no holes,
+/// changed by `extra` ([`joint_design`]).
+fn k_joint(braces: Option<(serde_json::Value, &str)>, b1: (f64, f64), extra: serde_json::Value) -> (crate::Document, crate::Model, u64) {
+    let chord = ("chord", (-500.0, 0.0), (500.0, 0.0));
+    let brace_lines = vec![("b1", b1, (300.0, 300.0)), ("b2", (0.0, 0.0), (-300.0, 300.0))];
+    let members = match braces {
+        None => vec![(shs("SHS 100x100x5"), "XY", [vec![chord], brace_lines].concat())],
+        Some((profile, plane)) => vec![(shs("SHS 100x100x5"), "XY", vec![chord]), (profile, plane, brace_lines)],
+    };
+    joint_design(&members, &["chord", "b1", "b2"], extra)
+}
+
+/// The error feature `id`'s evaluation gave, or "".
+fn error_of(model: &crate::Model, id: u64) -> String {
+    model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone()).unwrap_or_default()
+}
+
+/// The joint plate's bodies: (name, volume, exact bounds), in the order it made them.
+fn joint_plate_bodies(model: &crate::Model, id: u64) -> Vec<(String, f64, solidcraft_geom::Aabb3)> {
+    let error = model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone());
+    assert!(error.is_none(), "{error:?}");
+    let st = model.state();
+    st.bodies
+        .iter()
+        .filter(|b| b.feature == id)
+        .map(|b| (b.name.clone(), solidcraft_kernel::measure_mass(&b.body).unwrap().volume, b.body.exact_bounds().unwrap()))
+        .collect()
+}
+
+/// The plate stage 2's K joint gets: the area feature-frames' `k_joint_one_plate` works out, 10 thick,
+/// on the picked (top) side of the chord.
+#[test]
+fn joint_plate_k_plate_volume() {
+    let (_, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({}));
+    let bodies = joint_plate_bodies(&model, id);
+    let [(name, volume, bounds)] = bodies.as_slice() else { panic!("one plate: {bodies:?}") };
+    assert_eq!(name, "Joint plate");
+    let want = 103792.8066 * 10.0;
+    assert!((volume - want).abs() <= 1e-3 * want, "{volume} vs {want}");
+    assert!((bounds.min.z - 50.0).abs() < 1e-6 && (bounds.max.z - 60.0).abs() < 1e-6, "{bounds:?}");
+}
+
+#[test]
+fn joint_plate_holes_cut_the_plate() {
+    let (_, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "one"}));
+    let bodies = joint_plate_bodies(&model, id);
+    let [(_, volume, _)] = bodies.as_slice() else { panic!("one plate: {bodies:?}") };
+    let want = (103792.8066 - 12.0 * PI * 121.0) * 10.0;
+    assert!((volume - want).abs() <= 1e-3 * want, "{volume} vs {want}");
+}
+
+#[test]
+fn joint_plate_packers_for_smaller_braces() {
+    let shs80 = serde_json::json!({"source": "library", "profile": {"size": "SHS 80x80x5"}});
+    let (doc, model, id) = k_joint(Some((shs80, "XY")), (0.0, 0.0), serde_json::json!({}));
+    let bodies = joint_plate_bodies(&model, id);
+    let names: Vec<&str> = bodies.iter().map(|b| b.0.as_str()).collect();
+    assert_eq!(names, ["Joint plate", "Joint plate packer 1", "Joint plate packer 2"]);
+    for (name, _, bounds) in &bodies[1..] {
+        assert!((bounds.max.z - bounds.min.z - 10.0).abs() < 1e-6, "{name}: {bounds:?}");
+    }
+    // The checks name them, and nothing else.
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    let texts: Vec<_> = checks.iter().map(|c| (c.level, c.text.as_str())).collect();
+    let info = crate::joint_plate::Level::Info;
+    assert_eq!(texts, [(info, "Packer 10 mm under b1"), (info, "Packer 10 mm under b2")]);
+}
+
+#[test]
+fn a_joint_that_no_longer_meets_fails_by_name() {
+    // Off the chord, and on its own line through J but stopping short of it.
+    for b1 in [(0.0, 5.0), (100.0, 100.0)] {
+        let (_, model, id) = k_joint(None, b1, serde_json::json!({}));
+        let error = model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone()).unwrap_or_default();
+        assert!(error.contains("joint of chord, b1, b2 doesn't meet at one point: "), "{b1:?}: {error}");
+        // Why, in the layout's words: off the chord the lines miss J; on its line, b1 stops short.
+        let why = if b1.0 == 0.0 { "members must meet at one point" } else { "a member doesn't reach the joint" };
+        assert!(error.ends_with(why), "{b1:?}: {error}");
+        assert!(model.results.iter().filter(|r| r.id != id).all(|r| r.error.is_none()), "{:?}", model.results);
+    }
+}
+
+/// The checks of the K joint with `extra` settings, as (level, text).
+fn k_joint_checks(extra: serde_json::Value) -> Vec<(crate::joint_plate::Level, String)> {
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), extra);
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    checks.into_iter().map(|c| (c.level, c.text)).collect()
+}
+
+/// Fitted reaches come from the holes alone: the typed reach, even one shorter than the members
+/// are wide, changes nothing.
+#[test]
+fn joint_plate_fitted_reaches_ignore_the_typed_reach() {
+    let built: Vec<_> = ["260", "400", "50"]
+        .iter()
+        .map(|reach| {
+            let (_, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "one", "fit_holes": 2, "reach": reach}));
+            let bodies = joint_plate_bodies(&model, id);
+            (bodies.len(), bodies.iter().map(|b| b.1).sum::<f64>())
+        })
+        .collect();
+    assert_eq!(built[0].0, 1, "{built:?}");
+    for (count, volume) in &built[1..] {
+        assert_eq!(*count, built[0].0);
+        assert!((volume - built[0].1).abs() <= 1e-9 * built[0].1, "{built:?}");
+    }
+    // Sixty holes at a 60 mm pitch don't fit within 1500 mm on any member.
+    let checks = k_joint_checks(serde_json::json!({"lines": "one", "fit_holes": 60}));
+    let warn = crate::joint_plate::Level::Warn;
+    for line in ["chord", "b1", "b2"] {
+        let want = (warn, format!("Can't fit 60 holes on {line} within 1500 mm"));
+        assert!(checks.contains(&want), "{want:?} in {checks:?}");
+    }
+}
+
+/// Both sides: the near plate on the picked face, the far one under the lowest bottom, and the
+/// 80 mm braces packed on both sides, near first.
+#[test]
+fn joint_plate_both_sides_plates_and_packs_both() {
+    let shs80 = serde_json::json!({"source": "library", "profile": {"size": "SHS 80x80x5"}});
+    let (_, model, id) = k_joint(Some((shs80, "XY")), (0.0, 0.0), serde_json::json!({"sides": "both"}));
+    let bodies = joint_plate_bodies(&model, id);
+    let got: Vec<(&str, f64, f64)> = bodies.iter().map(|(n, _, b)| (n.as_str(), b.min.z, b.max.z)).collect();
+    let want = [
+        ("Joint plate", 50.0, 60.0),
+        ("Joint plate (2)", -60.0, -50.0),
+        ("Joint plate packer 1", 40.0, 50.0),
+        ("Joint plate packer 2", 40.0, 50.0),
+        ("Joint plate packer 3", -50.0, -40.0),
+        ("Joint plate packer 4", -50.0, -40.0),
+    ];
+    assert_eq!(got.len(), want.len(), "{got:?}");
+    for (g, w) in got.iter().zip(want) {
+        assert!(g.0 == w.0 && (g.1 - w.1).abs() < 1e-6 && (g.2 - w.2).abs() < 1e-6, "{got:?}");
+    }
+}
+
+/// What the outline changed is a warning, in the words solidcore's notes are given.
+#[test]
+fn joint_plate_checks_warn_of_an_arc_refused_and_a_cutback_limited() {
+    let warn = crate::joint_plate::Level::Warn;
+    // The K joint's corners all sit on one circle; a longer first brace takes its corners off it.
+    let (mut doc, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"edges": "arc"}));
+    let Some(crate::FeatureKind::FrameJointPlate { joints, .. }) = doc.feature_mut(id).map(|f| &mut f.kind) else { panic!("a joint plate") };
+    joints[0].members[1].reach = Some("400".into());
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    let arc = crate::joint_plate::Check { level: warn, text: "Arc refused: the corners don't sit on one circle; straight edges used".into() };
+    assert!(checks.contains(&arc), "{checks:?}");
+    let limited = (warn, "Corner cut-back limited by a short edge".to_string());
+    assert!(k_joint_checks(serde_json::json!({"cutback": "200"})).contains(&limited));
+}
+
+#[test]
+fn round_and_tilted_members_are_refused() {
+    let error = |model: &crate::Model, id: u64| model.results.iter().find(|r| r.id == id).and_then(|r| r.error.clone()).unwrap_or_default();
+    let chs = serde_json::json!({"source": "library", "profile": {"kind": "round_tube", "diameter": "80", "wall": "5"}});
+    let (_, model, id) = k_joint(Some((chs, "XY")), (0.0, 0.0), serde_json::json!({}));
+    let e = error(&model, id);
+    assert!(e.contains("not supported yet: a joint plate takes rectangular hollow sections"), "{e}");
+    let shs = serde_json::json!({"source": "library", "profile": {"size": "SHS 100x100x5"}});
+    let (_, model, id) = k_joint(Some((shs, "XZ")), (0.0, 0.0), serde_json::json!({}));
+    let e = error(&model, id);
+    assert!(e.contains("not supported yet: a member must lie parallel to the plate"), "{e}");
+}
+
+/// A tube turned about its axis has bounds wider than the tube: refused, not a wrong plate. A
+/// quarter turn of a square tube is square again.
+#[test]
+fn joint_plate_refuses_a_member_turned_about_its_axis() {
+    for (angle, refused) in [("45 deg", true), ("3 deg", true), ("90 deg", false)] {
+        let (mut doc, _, id) = k_joint(Some((shs("SHS 100x100x5"), "XY")), (0.0, 0.0), serde_json::json!({}));
+        let braces = doc.features.iter().filter(|f| matches!(f.kind, crate::FeatureKind::FrameMember { .. })).nth(1).unwrap().id;
+        let Some(crate::FeatureKind::FrameMember { angle: a, .. }) = doc.feature_mut(braces).map(|f| &mut f.kind) else { panic!("a member") };
+        *a = Some(angle.into());
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        assert!(error_of(&model, braces).is_empty(), "{angle}: {}", error_of(&model, braces));
+        let e = error_of(&model, id);
+        assert_eq!(e.contains("not supported yet: a member turned off square to the plate"), refused, "{angle}: {e}");
+        assert_eq!(e.is_empty(), !refused, "{angle}: {e}");
+    }
+}
+
+/// Deleting the member the face was picked on fails the joint plate by its joint, not by the
+/// face's body, and a feature after it still builds.
+#[test]
+fn a_joint_whose_picked_member_is_deleted_fails_by_name() {
+    // A spare line first, so the chord's body name goes with it.
+    let chords = vec![("spare", (-500.0, 1000.0), (500.0, 1000.0)), ("chord", (-500.0, 0.0), (500.0, 0.0))];
+    let braces = vec![("b1", (0.0, 0.0), (300.0, 300.0)), ("b2", (0.0, 0.0), (-300.0, 300.0))];
+    let members = [(shs("SHS 100x100x5"), "XY", chords), (shs("SHS 100x100x5"), "XY", braces)];
+    let (mut doc, _, id) = joint_design(&members, &["chord", "b1", "b2"], serde_json::json!({}));
+    let box_ = serde_json::json!({"type": "box", "corner": [0, 0, 500], "length": "10", "width": "10", "height": "10"});
+    let later = doc.add_feature(serde_json::from_value(box_).unwrap(), None).unwrap();
+    let sketch = doc.features.iter().find(|f| matches!(f.kind, crate::FeatureKind::Sketch { .. })).unwrap().id;
+    let Some(crate::FeatureKind::Sketch { sketch, .. }) = doc.feature_mut(sketch).map(|f| &mut f.kind) else { panic!("a sketch") };
+    let chord = sketch.curve_index("chord").unwrap();
+    sketch.remove_curves(&[chord]);
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let e = error_of(&model, id);
+    assert!(e.contains("joint of chord, b1, b2 doesn't meet at one point"), "{e}");
+    assert!(model.results.iter().filter(|r| r.id != id).all(|r| r.error.is_none()), "{:?}", model.results);
+    assert!(model.state().bodies.iter().any(|b| b.feature == later));
+}
+
+/// A packer renamed (its stored name) keeps the name when a rebuild keeps the body count.
+#[test]
+fn a_renamed_packer_keeps_its_name_over_a_rebuild() {
+    let (mut doc, model, id) = k_joint(Some((shs("SHS 80x80x5"), "XY")), (0.0, 0.0), serde_json::json!({}));
+    // The slot of the second body built, the first packer: the far plate's, before it, is empty.
+    let left_out = model.state().pattern_left_out.get(&id).cloned().unwrap();
+    let slot = (0..).filter(|k| !left_out.contains(k)).nth(1).unwrap();
+    assert!(slot > 1, "{left_out:?}");
+    let f = doc.feature_mut(id).unwrap();
+    f.body_names = vec![String::new(); slot];
+    f.body_names.push("Left packer".into());
+    let crate::FeatureKind::FrameJointPlate { thickness, .. } = &mut f.kind else { panic!("a joint plate") };
+    *thickness = "12".into();
+    let mut model = crate::Model::new();
+    model.evaluate(&doc);
+    let bodies = joint_plate_bodies(&model, id);
+    let names: Vec<&str> = bodies.iter().map(|b| b.0.as_str()).collect();
+    assert_eq!(names, ["Joint plate", "Left packer", "Joint plate packer 1"]);
+    let (_, _, plate) = &bodies[0];
+    assert!((plate.max.z - plate.min.z - 12.0).abs() < 1e-6, "{plate:?}");
+    let (_, _, packer) = &bodies[1];
+    assert!((packer.min.z - 40.0).abs() < 1e-6 && (packer.max.z - 50.0).abs() < 1e-6, "{packer:?}");
+}
+
+/// Braces 0.3 mm shallower than the chord get no packer, on either side: each gap is reported.
+#[test]
+fn joint_plate_checks_report_gaps_too_thin_for_a_packer() {
+    let tube = serde_json::json!({"source": "library", "profile": {"kind": "rect_tube", "width": "100", "height": "99.4", "wall": "5"}});
+    let (doc, model, id) = k_joint(Some((tube, "XY")), (0.0, 0.0), serde_json::json!({"sides": "both"}));
+    assert_eq!(joint_plate_bodies(&model, id).len(), 2);
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    let texts: Vec<_> = checks.iter().map(|c| (c.level, c.text.as_str())).collect();
+    let info = crate::joint_plate::Level::Info;
+    let want = [
+        (info, "Gap 0.3 mm under b1: no packer"),
+        (info, "Gap 0.3 mm under b2: no packer"),
+        (info, "Gap 0.3 mm over the far plate at b1: no packer"),
+        (info, "Gap 0.3 mm over the far plate at b2: no packer"),
+    ];
+    assert_eq!(texts, want);
+}
+
+/// A chord whose packer the through brace cuts in two: one check line a side, though it is two
+/// slabs, and the far one says where it sits.
+#[test]
+fn joint_plate_checks_name_each_packer_once() {
+    let braces = vec![("b1", (-300.0, -300.0), (300.0, 300.0)), ("b2", (0.0, 0.0), (-300.0, 300.0))];
+    let members = [(shs("SHS 80x80x5"), "XY", vec![("chord", (-500.0, 0.0), (500.0, 0.0))]), (shs("SHS 100x100x5"), "XY", braces)];
+    let (doc, model, id) = joint_design(&members, &["chord", "b1", "b2"], serde_json::json!({"sides": "both"}));
+    let bodies = joint_plate_bodies(&model, id);
+    assert!(bodies.len() >= 2 + 4, "two plates and the chord's packer in two each side: {bodies:?}");
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    let texts: Vec<_> = checks.iter().map(|c| (c.level, c.text.as_str())).collect();
+    let info = crate::joint_plate::Level::Info;
+    assert_eq!(texts, [(info, "Packer 10 mm under chord"), (info, "Packer 10 mm over the far plate at chord")]);
+}
+
+/// A T: a chord in SHS 100 and a branch in SHS 80 along y from J. The plate is the triangle
+/// (−260, −50), (260, −50), (0, 260) (the chord's corners on the open side, the branch's on its
+/// axis); the branch's packer is its 80 mm band above the chord (y = 50) up to the triangle's
+/// sides, 10 mm thick: 2 × (210 × 40 − (310 / 260) × 40² / 2) × 10 mm³.
+#[test]
+fn joint_plate_packer_volume_is_analytic() {
+    let members = [
+        (shs("SHS 100x100x5"), "XY", vec![("chord", (-500.0, 0.0), (500.0, 0.0))]),
+        (shs("SHS 80x80x5"), "XY", vec![("b", (0.0, 0.0), (0.0, 300.0))]),
+    ];
+    let (_, model, id) = joint_design(&members, &["chord", "b"], serde_json::json!({}));
+    let bodies = joint_plate_bodies(&model, id);
+    let [(_, plate, _), (_, packer, _)] = bodies.as_slice() else { panic!("a plate and a packer: {bodies:?}") };
+    let want = 0.5 * 520.0 * 310.0 * 10.0;
+    assert!((plate - want).abs() <= 1e-9 * want, "{plate} vs {want}");
+    let want = 2.0 * (210.0 * 40.0 - (310.0 / 260.0) * 40.0 * 40.0 / 2.0) * 10.0;
+    assert!((packer - want).abs() <= 1e-9 * want, "{packer} vs {want}");
+}
+
+/// The usual truss sketch: the chord drawn as two segments node to node. Two branches along the
+/// chord lay out the plate a through chord gets.
+#[test]
+fn joint_plate_on_a_chord_of_two_segments() {
+    let lines = vec![
+        ("c1", (-500.0, 0.0), (0.0, 0.0)),
+        ("c2", (0.0, 0.0), (500.0, 0.0)),
+        ("b1", (0.0, 0.0), (300.0, 300.0)),
+        ("b2", (0.0, 0.0), (-300.0, 300.0)),
+    ];
+    let (_, model, id) = joint_design(&[(shs("SHS 100x100x5"), "XY", lines)], &["c1", "c2", "b1", "b2"], serde_json::json!({}));
+    let bodies = joint_plate_bodies(&model, id);
+    let [(name, volume, _)] = bodies.as_slice() else { panic!("one plate: {bodies:?}") };
+    assert_eq!(name, "Joint plate");
+    let want = 103792.8066 * 10.0;
+    assert!((volume - want).abs() <= 1e-3 * want, "{volume} vs {want}");
+}
+
+/// Hole lines that miss a member's flat face (a 70 mm gauge on an 80 mm flat) give it no hole:
+/// the checks say so; with no hole lines asked for, they don't.
+#[test]
+fn joint_plate_checks_name_a_member_without_holes() {
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "two", "gauge": "70"}));
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    let bare: Vec<&str> = checks.iter().filter(|c| c.text.starts_with("No holes fit on ")).map(|c| c.text.as_str()).collect();
+    assert_eq!(bare.len(), 3, "{checks:?}");
+    assert!(checks.iter().filter(|c| c.text.starts_with("No holes fit on ")).all(|c| c.level == crate::joint_plate::Level::Warn), "{checks:?}");
+    assert!(bare[0].starts_with("No holes fit on chord: "), "{bare:?}");
+    let (doc, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"gauge": "70"}));
+    let f = doc.feature(id).unwrap();
+    let checks = crate::joint_plate::checks(&doc, &doc.evaluation_values(), f, &model.state_before(id)).unwrap();
+    assert!(!checks.iter().any(|c| c.text.starts_with("No holes fit")), "{checks:?}");
+}
