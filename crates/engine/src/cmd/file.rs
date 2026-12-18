@@ -4147,13 +4147,24 @@ impl Session {
             })
             .map(|f| (f.id, f.body_names.clone(), f.kept_names.clone(), f.pattern_names_in_order))
             .collect();
+        // What a cut past the marker decided the first time it split bodies (#29302), the piece
+        // that kept the name or the face order (`None`), stored only in a record still empty here.
+        let piece_pins: Vec<(u64, Option<Vec<(u64, String)>>)> = whole
+            .doc
+            .features
+            .iter()
+            .filter(|f| self.doc.feature(f.id).is_some_and(|mine| mine.name_kept_by.as_ref().is_some_and(Vec::is_empty)))
+            .filter(|f| f.name_kept_by.as_ref().is_none_or(|kept_by| !kept_by.is_empty()))
+            .map(|f| (f.id, f.name_kept_by.clone()))
+            .collect();
         let reserve: Vec<String> = whole.doc.reserved_body_names.difference(&self.doc.reserved_body_names).cloned().collect();
-        if pins.is_empty() && reserve.is_empty() && link_pins.is_empty() {
+        if pins.is_empty() && piece_pins.is_empty() && reserve.is_empty() && link_pins.is_empty() {
             return;
         }
         // As `pin_body_names` stores names: the bodies keep the names they have, so no result
         // changes and none is evaluated again.
-        let renamed: Vec<u64> = pins.iter().map(|(id, ..)| *id).chain(link_pins.iter().map(|(id, ..)| *id)).collect();
+        let renamed: Vec<u64> =
+            pins.iter().map(|(id, ..)| *id).chain(piece_pins.iter().map(|(id, _)| *id)).chain(link_pins.iter().map(|(id, ..)| *id)).collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
         for (id, names, kept, in_order) in pins {
@@ -4161,6 +4172,11 @@ impl Session {
                 f.body_names = names;
                 f.kept_names = kept;
                 f.pattern_names_in_order = in_order;
+            }
+        }
+        for (id, kept_by) in piece_pins {
+            if let Some(f) = doc.feature_mut(id) {
+                f.name_kept_by = kept_by;
             }
         }
         store_link_names(doc, link_pins);

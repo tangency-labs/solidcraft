@@ -1058,7 +1058,7 @@ fn build_to(
                     if live_in_scratch.contains(&body_name) {
                         let rem_name = unique(&format!("{body_name} External Update"), &mut used_features, false);
                         let rem_id = scratch.doc_mut().add_feature_in(
-                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())] },
+                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())], body_features: Vec::new() },
                             Some(&rem_name),
                             into_comp,
                         )?;
@@ -1087,7 +1087,7 @@ fn build_to(
                             let into_comp = components.get(&comp_id).copied().unwrap_or(root);
                             let rem_name = unique(&format!("{body_name} External Remove"), &mut used_features, false);
                             let rem_id = scratch.doc_mut().add_feature_in(
-                                FeatureKind::Remove { bodies: vec![BodyName(new_name)] },
+                                FeatureKind::Remove { bodies: vec![BodyName(new_name)], body_features: Vec::new() },
                                 Some(&rem_name),
                                 into_comp,
                             )?;
@@ -1127,7 +1127,7 @@ fn build_to(
                     if live_in_scratch.contains(b_key) {
                         let rem_name = unique(&format!("{b_key} External Update"), &mut used_features, false);
                         let rem_id = scratch.doc_mut().add_feature_in(
-                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())] },
+                            FeatureKind::Remove { bodies: vec![BodyName(new_name.clone())], body_features: Vec::new() },
                             Some(&rem_name),
                             into_comp,
                         )?;
@@ -1290,6 +1290,9 @@ fn build_to(
         f.component = *components.get(&src_comp).ok_or_else(|| bad(CMD, "missing component mapping"))?;
         // A copied insert made the copy of the component its original made, or nothing copied.
         f.made_component = old.made_component.and_then(|made| components.get(&made).copied());
+        // A copied cut chooses anew which piece keeps a body's name (#29302): the original's
+        // record names its bodies' features and faces after the original.
+        f.name_kept_by = old.name_kept_by.as_ref().map(|_| Vec::new());
         if let Some(names) = shown.get(&old.id) {
             // Stored as `X`, `X`, `X` and built as `X`, `X (2)`, `X (3)`: the copy is stored under the
             // names of the bodies, so that it builds the names the copied features after it use.
@@ -1529,8 +1532,11 @@ fn build_to(
         .collect();
     if !moved_out.is_empty() {
         let name = unique("Assigned-out bodies", &mut used_features, origin.other_design);
-        let id =
-            scratch.doc_mut().add_feature_in(FeatureKind::Remove { bodies: moved_out.into_iter().map(BodyName).collect() }, Some(&name), root)?;
+        let id = scratch.doc_mut().add_feature_in(
+            FeatureKind::Remove { bodies: moved_out.into_iter().map(BodyName).collect(), body_features: Vec::new() },
+            Some(&name),
+            root,
+        )?;
         new_ids.push(id);
     }
     let mut left_out_face_appearances = BTreeSet::new();
@@ -1829,6 +1835,11 @@ fn build_to(
                 if !features.contains_key(&id.0) {
                     notices.push(format!("{} retains external feature reference {id}", feature.name));
                 }
+            }
+        }
+        for id in feature.kind.feature_body_ids() {
+            if !features.contains_key(&id.0) {
+                notices.push(format!("{} retains external feature reference {id}", feature.name));
             }
         }
         for expression in feature.kind.expressions() {
