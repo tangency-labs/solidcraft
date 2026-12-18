@@ -464,3 +464,42 @@ fn a_tab_in_the_hollow_of_a_bend_builds_and_one_into_its_metal_is_refused() {
     assert!(contains(&s, [99.2, 5.5, 5.5]));
     assert_eq!(flat(&mut s)["outline"].as_array().map(Vec::len), Some(1));
 }
+
+/// Regression for #34870: a 45-degree edge flange and a 90-degree edge flange meet at a closed
+/// corner (`JointKind::Rip`). A tab on the flat of the 45-degree flange (20 mm clear of its bend)
+/// carrying the flange out to x = 0 across the closed-corner rip edge must build instead of being
+/// refused as reaching into a bend (`TAB_IN_BEND`), while a tab that extends into the 90-degree
+/// flange's metal must still be refused as overlapping (`TAB_OVERLAPS`).
+#[test]
+fn a_tab_extending_a_flange_across_a_closed_corner_rip_builds() {
+    let mut s = crate::session();
+    run(
+        &mut s,
+        "sheet.manage_rules",
+        json!({"name": "S25", "thickness": "2.5 mm", "bend_radius": "2.5 mm", "k_factor": 0.44, "gap": "0.2 mm", "corner_relief_shape": "round", "corner_relief": "8 mm", "active": true}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [200, 100]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch": "Base", "flip": true}));
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[100, 0, 0]], "height": "42.43 mm", "angle": "45 deg", "position": "inside", "flip": true, "name": "Diagonal"}),
+    );
+    run(
+        &mut s,
+        "sheet.flange",
+        json!({"type": "edge", "edges": [[0, 50, 0]], "height": "30 mm", "angle": "90 deg", "position": "inside", "flip": true, "name": "End"}),
+    );
+    let before = volume(&mut s);
+    let diag_plane =
+        json!({"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, -std::f64::consts::FRAC_1_SQRT_2, -std::f64::consts::FRAC_1_SQRT_2]});
+    run(&mut s, "sketch.create", json!({"plane": diag_plane, "name": "T"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 20], "p1": [3, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let r = run(&mut s, "sheet.tab", json!({"sketch": "T"}));
+    assert_eq!(r["changed_bodies"], json!(["Body1"]));
+    assert!(volume(&mut s) > before + 50.0, "expected tab to add material (~66 mm^3), delta={}", volume(&mut s) - before);
+    assert_eq!(flat(&mut s)["outline"].as_array().map(Vec::len), Some(1));
+}
