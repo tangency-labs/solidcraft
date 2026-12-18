@@ -94,6 +94,9 @@ pub struct InsertGerberParams {
     /// A KiCad board only: `brep` (the default: a solid board) or `mesh`.
     #[serde(default)]
     pub representation: Option<String>,
+    /// A KiCad board only: STEP component models as `mesh` (the default) or `solid`.
+    #[serde(default)]
+    pub component_bodies: Option<String>,
 }
 
 /// A board's image layers, each optional: a Gerber file's path (or text, in `layers_text`).
