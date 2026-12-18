@@ -266,8 +266,10 @@ impl Router {
         let free = crate::prefs::manipulator_free_held(app, input.camera.mods);
         let mut crossed_on_release = false;
         if let Some(pending) = self.pending.take() {
+            // The press owns the gesture. A drag can cross a floating
+            // panel on the very sample that clears the drag threshold.
+            // Recheck the origin and keep both ends guarded for clicks.
             if !input.uncovered(pending.press.point)
-                || !input.uncovered(point)
                 || !picking::available(app)
                 || crate::canvas::owns_pointer(app, &index.proj, pending.press.point)
                 || !index.hits(pending.press, &visible).contains(&&pending.key)
@@ -283,7 +285,7 @@ impl Router {
             if released {
                 self.contact = None;
                 let tap = app.pointers.tool_tap(input.ui.input(|i| i.pointer.could_any_button_be_click()));
-                let clicked = input.surface.clicked_by(PointerButton::Primary);
+                let clicked = input.surface.clicked_by(PointerButton::Primary) && input.uncovered(point);
                 let tap = tap.is_some_and(|(from, to)| {
                     input.uncovered(from)
                         && input.uncovered(to)

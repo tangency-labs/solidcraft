@@ -3721,6 +3721,8 @@ fn extrude_exact_entry_completion_takes_enter_without_submitting() {
 fn extrude_exact_entry_resumes_the_stepped_draft_after_clipping() {
     use crate::extrude_fields::Slot;
     let mut h = offset_editor();
+    h.app.preferences.step_values = true;
+    h.frames(2);
     let editor = h.ctx.memory(|m| m.focused()).unwrap();
     h.step(&json!({"key":"ArrowUp"})).unwrap();
     assert!(crate::canvas::extrude::editing(&h.app));
