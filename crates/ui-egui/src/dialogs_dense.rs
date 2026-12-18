@@ -1755,12 +1755,25 @@ fn coil_size_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, V
 /// The coil's Height row, its text kept with the dialog's other options, and with a section of
 /// its own, what it measures: the helix's centre line (the default, kept out of the parameters)
 /// or the coil end to end (#20736).
-fn coil_height_row(host: &mut impl ToolBody, extra: &mut serde_json::Map<String, Value>, from_sketch: bool) -> bool {
+/// A centre-line height is not an overall one (they differ by the section's size), so each
+/// measure keeps the height typed for it in `other` while the other is shown, and gets it back
+/// on return; the first visit starts at `default` (owner, 2026-12-17: a mode switch never
+/// relabels a value).
+fn coil_height_row(
+    host: &mut impl ToolBody,
+    extra: &mut serde_json::Map<String, Value>,
+    from_sketch: bool,
+    other: &mut Option<String>,
+    default: &str,
+) -> bool {
     let overall = !from_sketch && extra.get("height_measure").and_then(Value::as_str) == Some("overall");
     if !from_sketch {
         let mut selected = usize::from(overall);
         render(host, [Field::choice("coil_height_measure", "ui.coil_height_measure", &mut selected, &["ui.coil_center_line", "ui.coil_overall"])]);
         if selected != usize::from(overall) {
+            let shown = extra.get("coil_height").and_then(Value::as_str).unwrap_or_default().to_string();
+            let next = other.replace(shown).unwrap_or_else(|| default.to_string());
+            extra.insert("coil_height".into(), json!(next));
             if selected == 1 {
                 extra.insert("height_measure".into(), json!("overall"));
             } else {
@@ -2134,7 +2147,9 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             enter |= quantity_row(host, &app.session.doc, "quantity", "Quantity", count);
             // What the length below is (#32876): the gap from one copy to the next, or the way
             // from the first copy to the last, which the command takes as `distance` and
-            // divides by the quantity. The value typed stays as it is when the type changes.
+            // divides by the quantity. A pitch is not an extent, so each type keeps the length
+            // typed for it and gets it back on return; the first visit starts at the dialog's
+            // own length (owner, 2026-12-17: a mode switch never relabels a value).
             let extent = d.extra.contains_key("distance");
             let mut distance_type = usize::from(extent);
             render(
@@ -2142,6 +2157,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                 [Field::segments("pp_distance_type", "ui.pattern_distance_type", &mut distance_type, &["ui.spacing", "ui.pattern_extent"], &[])],
             );
             if (distance_type == 1) != extent {
+                d.mode_drafts.path_length_other.get_or_insert_with(|| length_default(&app.session, "20"));
+                if let Some(other) = d.mode_drafts.path_length_other.as_mut() {
+                    std::mem::swap(spacing, other);
+                }
                 if extent {
                     d.extra.remove("distance");
                 } else {
@@ -2303,7 +2322,13 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     }
                     // Sized by height: the Height row takes the slot of the field it replaces.
                     if (coil_by == 1 && *k == "revolutions") || (coil_by == 2 && *k == "pitch") {
-                        enter |= coil_height_row(host, &mut d.extra, from_sketch);
+                        enter |= coil_height_row(
+                            host,
+                            &mut d.extra,
+                            from_sketch,
+                            &mut d.mode_drafts.coil_height_other,
+                            &length_default(&app.session, "20"),
+                        );
                         continue;
                     }
                     // Revolutions steps by whole turns like the other counts (#7481).
