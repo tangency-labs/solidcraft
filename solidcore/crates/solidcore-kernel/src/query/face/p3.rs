@@ -490,6 +490,52 @@ pub fn check_face_coordinates(
     Ok(())
 }
 
+/// Refuses a single loop use whose vertices or loose edge boxes reach a coordinate beyond
+/// [`crate::limits::MAX_COORDINATE_MAGNITUDE`] (`1e150`, HANG-29), matching the per-entity
+/// checks of [`check_face_coordinates`] for incremental face caches.
+pub(crate) fn check_loopuse_coordinates(
+    k: &Kernel,
+    b: &Brep,
+    lu: crate::topology::LoopuseId,
+    operation: &'static str,
+) -> Result<()> {
+    use crate::limits::exceeds_coordinate_bound as beyond;
+    let point_beyond = |p: Point3| beyond(p.x) || beyond(p.y) || beyond(p.z);
+    let box_beyond = |e: &Extent3d| {
+        (0..3).any(|i| {
+            let (lo, hi) = (e.min_at(i), e.max_at(i));
+            lo <= hi && (beyond(lo) || beyond(hi))
+        })
+    };
+    let refuse = || {
+        Err(SolidError::invalid_input(
+            operation,
+            "face geometry coordinate above 1e150 (HANG-29)",
+        ))
+    };
+    for v in loopuse::vertices(b, lu, None)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+    {
+        if b.vertex(v).is_ok_and(|v| point_beyond(v.point)) {
+            return refuse();
+        }
+    }
+    for e in loopuse::edges(b, lu, None)
+        .unwrap_or_default()
+        .into_iter()
+        .flatten()
+    {
+        if let Ok(boxes) = qe::calculate_bounding_box(k, b, e, EDGE_NORMAL_BOX, false) {
+            if boxes.normal.as_ref().is_some_and(box_beyond) {
+                return refuse();
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn box_exceeds_coordinate_bound(e: &Extent3d) -> bool {
     use crate::limits::exceeds_coordinate_bound as beyond;
     (0..3).any(|i| {

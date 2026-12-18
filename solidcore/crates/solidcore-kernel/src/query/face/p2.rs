@@ -181,7 +181,9 @@ use crate::kernel::Kernel;
 use crate::math::{max2, Point2, Point3, Vec3, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
-use crate::query::r#loop::{contains_uv_point_with_topology, UvContainment, WalkExclusion};
+use crate::query::r#loop::{
+    contains_uv_point_with_topology, FaceLoopIndex, UvContainment, WalkExclusion,
+};
 use crate::surface::surface::p1::{
     get_surface_cache_with_face, get_trim_surface_cache, make_surface_cache, make_trim_srf_cache,
     make_trim_srf_cache_with_face,
@@ -195,7 +197,9 @@ use crate::topology::face::p2 as fp2;
 use crate::topology::loopuse;
 use crate::topology::loopuse::QueryTopology;
 use crate::topology::proto_topology::{ProtoTopologyManager, ProtoVertex};
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, LoopId, VertexId, VertexuseId};
+use crate::topology::{
+    Brep, EdgeId, EdgeuseId, FaceId, FaceTopologyStamps, LoopId, LoopuseId, VertexId, VertexuseId,
+};
 
 const OP_CLASSIFY: &str = "query::face::p2::point_classify";
 const OP_CURVE: &str = "query::face::p2::curve_on_classify";
@@ -981,6 +985,7 @@ pub fn point_classify(
         opts,
         None,
         None,
+        None,
     )
 }
 
@@ -1012,6 +1017,7 @@ pub fn point_classify_prepared(
         opts,
         None,
         None,
+        None,
     )
 }
 
@@ -1033,6 +1039,7 @@ pub(crate) fn point_classify_requested(
         opts,
         None,
         None,
+        None,
     )
 }
 
@@ -1045,6 +1052,24 @@ pub(crate) fn point_classify_live(
     opts: PointClassifyOptions<'_>,
     cache: Option<&SurfaceCache<crate::topology::brep_cache::CacheObject>>,
 ) -> Result<()> {
+    point_classify_live_cached(k, b, f, uv, pc, opts, cache, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn point_classify_live_cached(
+    k: &Kernel,
+    b: crate::topology::BrepEdit<'_>,
+    f: FaceId,
+    uv: Point2,
+    pc: &mut PointClassification<EntityRef>,
+    opts: PointClassifyOptions<'_>,
+    cache: Option<&SurfaceCache<crate::topology::brep_cache::CacheObject>>,
+    point_cache: Option<&FacePointCache>,
+) -> Result<()> {
+    let (vtx_idx, loop_idx) = match point_cache {
+        Some(c) => (Some(&c.vertex_index), Some(&c.loop_index)),
+        None => (None, None),
+    };
     point_classify_with_topology(
         k,
         &mut QueryTopology::Mutable(b),
@@ -1053,18 +1078,26 @@ pub(crate) fn point_classify_live(
         pc,
         opts,
         cache,
-        None,
+        vtx_idx,
+        loop_idx,
     )
 }
 
 /// The vertices of a face in [`face_vertices`] order (all loops) with a box search
 /// over their points, for a run of [`point_classify_indexed`] calls on a face whose
 /// topology does not change between them (the fork's `SmFaceVertexIndex`, #431).
+///
+/// Validated by [`FaceTopologyStamps`]: while fresh, a box-search miss provably rules out
+/// every face vertex without falling back to a full linear scan. Supports incremental
+/// loop-vertex append via a bounded linear tail folded on amortized doubling.
 pub(crate) struct FaceVertexIndex {
     face: FaceId,
-    vertices: Vec<VertexId>,
+    indexed_vertices: Vec<VertexId>,
+    tail_vertices: Vec<VertexId>,
     search: SpatialIndex,
     max_vertex_tol: f64,
+    all_tols_finite: bool,
+    stamps: FaceTopologyStamps,
 }
 
 impl FaceVertexIndex {
@@ -1073,37 +1106,216 @@ impl FaceVertexIndex {
     pub(crate) fn new(b: &Brep, f: FaceId) -> Option<Self> {
         let vertices = face_vertices(b, f, false, None).ok()?;
         let mut points = Vec::new();
-        let mut max_vertex_tol = f64::NEG_INFINITY;
+        let mut max_vertex_tol = 0.0_f64;
+        let mut all_tols_finite = true;
         for &v in &vertices {
             let vertex = b.vertex(v).ok()?;
             points.push(Some(Extent3d::from_point(vertex.point)));
-            max_vertex_tol = max2(max_vertex_tol, vertex.tolerance);
+            if vertex.tolerance.is_finite() && vertex.tolerance >= 0.0 {
+                max_vertex_tol = max_vertex_tol.max(vertex.tolerance);
+            } else {
+                all_tols_finite = false;
+            }
         }
         Some(Self {
             face: f,
-            vertices,
+            indexed_vertices: vertices,
+            tail_vertices: Vec::new(),
             search: SpatialIndex::new(points),
             max_vertex_tol,
+            all_tols_finite,
+            stamps: b.face_topology_stamps(),
         })
     }
 
-    /// The vertices a box search finds within `pad` of `p`, in [`face_vertices`]
-    /// order (all of them when `p` or `pad` is not finite).
+    /// Whether the B-rep's face/loop/edge/vertex arenas are untouched since this index
+    /// was built or last synced.
+    #[must_use]
+    pub(crate) fn is_fresh(&self, b: &Brep) -> bool {
+        self.stamps.matches_all(b)
+    }
+
+    /// Advances the cached write stamps after caller-verified edits that left this face's
+    /// vertices, points, and tolerances untouched.
+    pub(crate) fn advance_stamps(&mut self, b: &Brep) {
+        self.stamps = b.face_topology_stamps();
+    }
+
+    /// Appends the vertices of newly added loop use `lu` (in `loopuse::vertices` order,
+    /// matching `face_vertices`), folding the tail into the spatial index on amortized
+    /// doubling.
+    pub(crate) fn append_loopuse_vertices(&mut self, b: &Brep, lu: LoopuseId) -> Option<()> {
+        let new_verts = loopuse::vertices(b, lu, None).ok()?;
+        for v in new_verts {
+            let v = v?;
+            let vertex = b.vertex(v).ok()?;
+            if vertex.tolerance.is_finite() && vertex.tolerance >= 0.0 {
+                self.max_vertex_tol = self.max_vertex_tol.max(vertex.tolerance);
+            } else {
+                self.all_tols_finite = false;
+            }
+            self.tail_vertices.push(v);
+        }
+        if self.tail_vertices.len() >= 128
+            || (self.tail_vertices.len() >= 64
+                && self.tail_vertices.len().saturating_mul(2) >= self.indexed_vertices.len())
+        {
+            self.indexed_vertices.append(&mut self.tail_vertices);
+            let mut points = Vec::new();
+            for &v in &self.indexed_vertices {
+                let vertex = b.vertex(v).ok()?;
+                points.push(Some(Extent3d::from_point(vertex.point)));
+            }
+            self.search = SpatialIndex::new(points);
+        }
+        self.stamps = b.face_topology_stamps();
+        Some(())
+    }
+
+    /// The vertices a box search finds within `pad` of `p`, plus any unindexed tail
+    /// vertices, in [`face_vertices`] order (all of them when `p` or `pad` is not finite).
     fn near(&self, p: Point3, pad: f64) -> Vec<VertexId> {
-        self.search
+        let mut out: Vec<VertexId> = self
+            .search
             .near_point(p, pad)
             .into_iter()
-            .filter_map(|i| self.vertices.get(i).copied())
-            .collect()
+            .filter_map(|i| self.indexed_vertices.get(i).copied())
+            .collect();
+        out.extend_from_slice(&self.tail_vertices);
+        out
+    }
+}
+
+/// Call-local spatial & coordinate-bound cache for repeated point classifications on one
+/// face (not upstream).
+pub(crate) struct FacePointCache {
+    face: FaceId,
+    face_tolerance: f64,
+    uv_domain: Extent2d,
+    coords_ok: bool,
+    vertex_index: FaceVertexIndex,
+    loop_index: FaceLoopIndex,
+}
+
+impl FacePointCache {
+    /// Builds a fresh cache for `face`. When `check_coords` is true, validates
+    /// `check_face_coordinates` first so any HANG-29 error propagates in exact original order.
+    pub(crate) fn new(
+        k: &Kernel,
+        b: &Brep,
+        face: FaceId,
+        check_coords: bool,
+        operation: &'static str,
+    ) -> Result<Option<Self>> {
+        if check_coords {
+            crate::query::face::p3::check_face_coordinates(k, b, face, operation)?;
+        }
+        let Ok(face_rec) = b.face(face) else {
+            return Ok(None);
+        };
+        let (Some(vertex_index), Some(loop_index)) = (
+            FaceVertexIndex::new(b, face),
+            FaceLoopIndex::new(k, b, face),
+        ) else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            face,
+            face_tolerance: face_rec.tolerance,
+            uv_domain: face_rec.uv_domain,
+            coords_ok: check_coords,
+            vertex_index,
+            loop_index,
+        }))
+    }
+
+    #[must_use]
+    pub(crate) fn is_fresh(&self, b: &Brep) -> bool {
+        self.vertex_index.is_fresh(b) && self.loop_index.is_fresh(b)
+    }
+
+    #[must_use]
+    pub(crate) fn coords_verified_fresh(&self, b: &Brep) -> bool {
+        self.coords_ok && self.is_fresh(b)
+    }
+
+    /// Incrementally updates this cache after a caller (such as `create_faces_with_curves`)
+    /// appended one disjoint new inner loop onto `self.face` without modifying pre-existing
+    /// loops, vertices, edges, trims, or surface geometry. Returns `false` if any invariant
+    /// does not hold (the caller must then drop this cache and rebuild lazily on next use).
+    pub(crate) fn sync_after_disjoint_loop_append(
+        &mut self,
+        k: &Kernel,
+        b: &Brep,
+        operation: &'static str,
+    ) -> bool {
+        let Ok(face_rec) = b.face(self.face) else {
+            return false;
+        };
+        if face_rec.tolerance.to_bits() != self.face_tolerance.to_bits()
+            || face_rec.uv_domain != self.uv_domain
+            || !self.loop_index.all_have_trims()
+        {
+            return false;
+        }
+        let Ok(Some(up_fu)) = fp2::upward_faceuse(b, self.face) else {
+            return false;
+        };
+        let Ok(fu_rec) = b.faceuse(up_fu) else {
+            return false;
+        };
+        let prev_lus = self.loop_index.loopuses();
+        if fu_rec.loopuses.len() != prev_lus.len() + 1 || !fu_rec.loopuses.starts_with(prev_lus) {
+            return false;
+        }
+        let Some(&new_lu) = fu_rec.loopuses.last() else {
+            return false;
+        };
+        if self.coords_ok
+            && crate::query::face::p3::check_loopuse_coordinates(k, b, new_lu, operation).is_err()
+        {
+            return false;
+        }
+        self.vertex_index
+            .append_loopuse_vertices(b, new_lu)
+            .is_some()
+            && self.loop_index.append_inner_loopuse(k, b, new_lu).is_some()
+    }
+
+    /// Advances write stamps for an untouched face after an edit on a different face that
+    /// created only disjoint entities. Returns `false` if this face's tolerance, domain, or
+    /// loop-use list changed.
+    pub(crate) fn advance_stamps_for_untouched_face(&mut self, b: &Brep) -> bool {
+        let Ok(face_rec) = b.face(self.face) else {
+            return false;
+        };
+        if face_rec.tolerance.to_bits() != self.face_tolerance.to_bits()
+            || face_rec.uv_domain != self.uv_domain
+            || !self.loop_index.all_have_trims()
+        {
+            return false;
+        }
+        let Ok(Some(up_fu)) = fp2::upward_faceuse(b, self.face) else {
+            return false;
+        };
+        let Ok(fu_rec) = b.faceuse(up_fu) else {
+            return false;
+        };
+        if fu_rec.loopuses.as_slice() != self.loop_index.loopuses() {
+            return false;
+        }
+        self.vertex_index.advance_stamps(b);
+        self.loop_index.advance_stamps(b);
+        true
     }
 }
 
 /// [`point_classify`] with the index of the face's vertices `vertex_index` (built by
 /// [`FaceVertexIndex::new`] on the same face and topology), for `SmFace::AssertValid`
 /// test 12, which reads only the class: the same class without listing the face's
-/// vertices on every call. The vertex reported is upstream's (the first in
-/// [`face_vertices`] order at the point) unless a vertex tolerance grew after the
-/// index was built (a UV trim curve made since), when it can be a later one.
+/// vertices on every call. While `vertex_index` is fresh on `b`, a box-search miss proves
+/// no face vertex lies within tolerance; if `b` was mutated since build, falls back to a
+/// full vertex scan.
 ///
 /// # Errors
 ///
@@ -1126,6 +1338,7 @@ pub(crate) fn point_classify_indexed(
         opts,
         None,
         vertex_index,
+        None,
     )
 }
 
@@ -1235,6 +1448,7 @@ fn classify_by_trim_cache(
     classify_trim_cache(k, tsc.base(), uv, pc, Ok)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn point_classify_with_topology(
     k: &Kernel,
     b: &mut QueryTopology<'_>,
@@ -1244,6 +1458,7 @@ fn point_classify_with_topology(
     opts: PointClassifyOptions<'_>,
     prepared_cache: Option<&SurfaceCache<crate::topology::brep_cache::CacheObject>>,
     vertex_index: Option<&FaceVertexIndex>,
+    loop_index: Option<&FaceLoopIndex>,
 ) -> Result<()> {
     let PointClassifyOptions {
         tgt_loops_only,
@@ -1383,42 +1598,50 @@ fn point_classify_with_topology(
 
     {
         // begin Scope for TargetPoint/Vertex intersection
-        // (#431) with the caller's index of this face's vertices, those a box search
-        // finds within the largest vertex tolerance of the point are tested first, in
-        // GetVertices order, and all of them only when none of those is at the point
-        let index = vertex_index.filter(|index| !tgt_loops_only && index.face == f);
-        let mut verts = match index {
+        // (#431) with a fresh index of this face's vertices (validated via Brep stamps),
+        // every vertex within max(face_tol, max_vertex_tol, pc.tol) of surf_pt is returned
+        // in `face_vertices` order (non-finite tolerances or query coords fall back to all
+        // indexed vertices), so a miss requires no full linear fallback scan.
+        let index =
+            vertex_index.filter(|index| !tgt_loops_only && index.face == f && index.is_fresh(b));
+        let verts = match index {
             Some(index) => {
-                let pad = max2(max2(face_tolerance, index.max_vertex_tol), pc.tolerance());
-                index.near(surf_pt, pad)
+                if index.indexed_vertices.is_empty() && index.tail_vertices.is_empty() {
+                    Vec::new()
+                } else {
+                    let pad = if index.all_tols_finite
+                        && face_tolerance.is_finite()
+                        && pc.tolerance().is_finite()
+                        && surf_pt.x.is_finite()
+                        && surf_pt.y.is_finite()
+                        && surf_pt.z.is_finite()
+                    {
+                        face_tolerance.max(index.max_vertex_tol).max(pc.tolerance())
+                    } else {
+                        f64::NAN
+                    };
+                    index.near(surf_pt, pad)
+                }
             }
             None => face_vertices(b, f, tgt_loops_only, tgt_loops)?,
         };
-        let mut searched = index.is_some();
 
-        loop {
-            // see if the target point is on a vertex location
-            for v in verts {
-                let vert = b.vertex(v)?;
-                let mut vert_tol = max2(face_tolerance, vert.tolerance);
-                vert_tol = max2(vert_tol, pc.tolerance());
+        // see if the target point is on a vertex location
+        for v in verts {
+            let vert = b.vertex(v)?;
+            let mut vert_tol = max2(face_tolerance, vert.tolerance);
+            vert_tol = max2(vert_tol, pc.tolerance());
 
-                if vert.point.closer_than(vert_tol, surf_pt) {
-                    pc.set_class_object(PointClassType::Vertex, Some(EntityRef::Vertex(v)));
+            if vert.point.closer_than(vert_tol, surf_pt) {
+                pc.set_class_object(PointClassType::Vertex, Some(EntityRef::Vertex(v)));
 
-                    // Need to calculate the deviation.
-                    pc.set_deviation(vert.point.distance(surf_pt));
-                    pc.set_src_zone_tol_3d(vert_tol);
-                    pc.set_pre_snap_param(BIG_DOUBLE);
-                    return Ok(());
-                }
-            } // end iter every face vertex
-            if !searched {
-                break;
+                // Need to calculate the deviation.
+                pc.set_deviation(vert.point.distance(surf_pt));
+                pc.set_src_zone_tol_3d(vert_tol);
+                pc.set_pre_snap_param(BIG_DOUBLE);
+                return Ok(());
             }
-            searched = false;
-            verts = face_vertices(b, f, tgt_loops_only, tgt_loops)?;
-        }
+        } // end iter every face vertex
     }
 
     // arrive here when TargetPoint is not on a vertex,
@@ -1426,13 +1649,6 @@ fn point_classify_with_topology(
     let mut type_inner = PointContainment::Unknown;
     let mut type_outer = PointContainment::Unknown;
     let mut checked_outer_loop = false;
-    let outer_loop = fp2::outer_loops(b, f)?.first().copied();
-    let loops = fp2::loops(b, f, tgt_loops_only, tgt_loops)?;
-
-    // no work - no loops to check
-    if loops.is_empty() {
-        return Ok(());
-    }
 
     // Get tolerance
     let tol_3d = max2(face_tolerance, pc.tolerance());
@@ -1448,51 +1664,141 @@ fn point_classify_with_topology(
         None
     };
 
-    // For every loop: check containment
-    for l in loops {
-        let is_outer = Some(l) == outer_loop;
-        if !is_outer && exclusion.is_some_and(|x| x.excludes(k, b, l)) {
-            continue; // neither in nor on this InnerLoop
-        }
+    let indexed_loops = if !tgt_loops_only && k.memoize_curve_caches {
+        loop_index.filter(|idx| idx.face() == f && idx.is_fresh(b) && idx.outer_is_first())
+    } else {
+        None
+    };
 
-        // check TargetPoint containment
-        let UvContainment {
-            containment,
-            on_edge,
-            edge_param,
-            ..
-        } = contains_uv_point_with_topology(k, b, l, Some(surface), uv, tol_3d)?;
-        // when checking an outerloop
-        if is_outer {
+    if let (Some(loop_idx), Some(excl)) = (indexed_loops, exclusion) {
+        if let Some(outer) = loop_idx.outer_loop() {
+            let UvContainment {
+                containment,
+                on_edge,
+                edge_param,
+                ..
+            } = contains_uv_point_with_topology(k, b, outer, Some(surface), uv, tol_3d)?;
             type_outer = containment;
-
-            // remember outer loop has been checked
             checked_outer_loop = true;
 
-            // Exit Case: when outside the outer loop - outside the face
             if type_outer == PointContainment::Outside {
                 return Ok(());
-            }
-            // Exit Case: when on outer loop - on a Face->Edge - Get Deviation
-            else if type_outer == PointContainment::OnBoundary {
+            } else if type_outer == PointContainment::OnBoundary {
                 return set_on_edge(k, b, pc, on_edge, edge_param, surf_pt, tol_3d);
             }
-            // arrive here when TargetPoint is 'in' OuterLoop
-        } else {
-            // when checking an InnerLoop branch
-            type_inner = containment;
 
-            // Exit Case: Inside an InnerLoop = Outside Face
-            if type_inner == PointContainment::Inside {
-                return Ok(());
+            // Use the dual 2D UV ∪ 3D edge spatial index if walking the outer loop left
+            // the B-rep's topology/trims/tolerances untouched; if any walk lazily edits
+            // the B-rep, finish remaining loops via the direct scan.
+            let mut resume_after: Option<LoopId> = None;
+            let mut need_fallback = !loop_idx.is_fresh(b);
+            if !need_fallback {
+                for l in loop_idx.candidate_inner_loops(b, &excl) {
+                    let UvContainment {
+                        containment,
+                        on_edge,
+                        edge_param,
+                        ..
+                    } = contains_uv_point_with_topology(k, b, l, Some(surface), uv, tol_3d)?;
+                    type_inner = containment;
+                    if type_inner == PointContainment::Inside {
+                        return Ok(());
+                    } else if type_inner == PointContainment::OnBoundary {
+                        return set_on_edge(k, b, pc, on_edge, edge_param, surf_pt, tol_3d);
+                    }
+                    if !loop_idx.is_fresh(b) {
+                        resume_after = Some(l);
+                        need_fallback = true;
+                        break;
+                    }
+                }
             }
-            // Exit Case: On an InnerLoop bound = On a Face->Edge - Get Deviation
-            else if type_inner == PointContainment::OnBoundary {
-                return set_on_edge(k, b, pc, on_edge, edge_param, surf_pt, tol_3d);
+            if need_fallback {
+                let loops = fp2::loops(b, f, false, None)?;
+                let mut skipping = resume_after.is_some();
+                for l in loops {
+                    if l == outer {
+                        continue;
+                    }
+                    if skipping {
+                        if Some(l) == resume_after {
+                            skipping = false;
+                        }
+                        continue;
+                    }
+                    if excl.excludes(k, b, l) {
+                        continue;
+                    }
+                    let UvContainment {
+                        containment,
+                        on_edge,
+                        edge_param,
+                        ..
+                    } = contains_uv_point_with_topology(k, b, l, Some(surface), uv, tol_3d)?;
+                    type_inner = containment;
+                    if type_inner == PointContainment::Inside {
+                        return Ok(());
+                    } else if type_inner == PointContainment::OnBoundary {
+                        return set_on_edge(k, b, pc, on_edge, edge_param, surf_pt, tol_3d);
+                    }
+                }
             }
-            // arrive here when TargetPoint is 'Out' of this InnerLoop
         }
-    } // end iter every Loop to Check
+    } else {
+        let outer_loop = fp2::outer_loops(b, f)?.first().copied();
+        let loops = fp2::loops(b, f, tgt_loops_only, tgt_loops)?;
+
+        // no work - no loops to check
+        if loops.is_empty() {
+            return Ok(());
+        }
+
+        // For every loop: check containment
+        for l in loops {
+            let is_outer = Some(l) == outer_loop;
+            if !is_outer && exclusion.is_some_and(|x| x.excludes(k, b, l)) {
+                continue; // neither in nor on this InnerLoop
+            }
+
+            // check TargetPoint containment
+            let UvContainment {
+                containment,
+                on_edge,
+                edge_param,
+                ..
+            } = contains_uv_point_with_topology(k, b, l, Some(surface), uv, tol_3d)?;
+            // when checking an outerloop
+            if is_outer {
+                type_outer = containment;
+
+                // remember outer loop has been checked
+                checked_outer_loop = true;
+
+                // Exit Case: when outside the outer loop - outside the face
+                if type_outer == PointContainment::Outside {
+                    return Ok(());
+                }
+                // Exit Case: when on outer loop - on a Face->Edge - Get Deviation
+                else if type_outer == PointContainment::OnBoundary {
+                    return set_on_edge(k, b, pc, on_edge, edge_param, surf_pt, tol_3d);
+                }
+                // arrive here when TargetPoint is 'in' OuterLoop
+            } else {
+                // when checking an InnerLoop branch
+                type_inner = containment;
+
+                // Exit Case: Inside an InnerLoop = Outside Face
+                if type_inner == PointContainment::Inside {
+                    return Ok(());
+                }
+                // Exit Case: On an InnerLoop bound = On a Face->Edge - Get Deviation
+                else if type_inner == PointContainment::OnBoundary {
+                    return set_on_edge(k, b, pc, on_edge, edge_param, surf_pt, tol_3d);
+                }
+                // arrive here when TargetPoint is 'Out' of this InnerLoop
+            }
+        } // end iter every Loop to Check
+    }
 
     // When TargetPoint is 'in' Face
     if type_outer == PointContainment::Inside
@@ -4075,6 +4381,188 @@ pub(crate) mod tests {
         for eu in &loops[0].edges {
             assert_eq!(objects.curve(eu.edge.curve).unwrap().dim(), 3);
             assert_eq!(objects.curve(eu.trim_curve.unwrap()).unwrap().dim(), 2);
+        }
+    }
+
+    #[test]
+    fn face_vertex_index_stale_nan_and_miss_soundness() {
+        let k = Kernel::default();
+        let mut b = Brep::new();
+        let f = square(&mut b);
+        let index = FaceVertexIndex::new(&b, f).unwrap();
+        assert!(index.is_fresh(&b));
+
+        // Interior point misses every vertex via spatial index without fallback.
+        let mut pc = PointClassification::new(1e-5);
+        point_classify_indexed(
+            &k,
+            &mut b,
+            f,
+            Point2::new(0.5, 0.5),
+            &mut pc,
+            PointClassifyOptions::default(),
+            Some(&index),
+        )
+        .unwrap();
+        assert_eq!(pc.point_class(), PointClassType::Face);
+
+        // Mutating vertex tolerance invalidates the index; lookup falls back and hits!
+        let v0 = face_vertices(&b, f, false, None).unwrap()[0];
+        b.vertex_mut(v0).unwrap().tolerance = 0.25;
+        assert!(!index.is_fresh(&b));
+        let mut pc_grown = PointClassification::new(1e-5);
+        point_classify_indexed(
+            &k,
+            &mut b,
+            f,
+            Point2::new(0.1, 0.1),
+            &mut pc_grown,
+            PointClassifyOptions::default(),
+            Some(&index),
+        )
+        .unwrap();
+        assert_eq!(pc_grown.point_class(), PointClassType::Vertex);
+        assert_eq!(pc_grown.object(), Some(EntityRef::Vertex(v0)));
+
+        // A NaN vertex tolerance must not be masked by later finite tolerances.
+        b.vertex_mut(v0).unwrap().tolerance = f64::NAN;
+        let nan_index = FaceVertexIndex::new(&b, f).unwrap();
+        assert!(!nan_index.all_tols_finite);
+        assert!(nan_index.is_fresh(&b));
+        let mut pc_nan = PointClassification::new(1e-5);
+        point_classify_indexed(
+            &k,
+            &mut b,
+            f,
+            Point2::new(1.0, 0.0),
+            &mut pc_nan,
+            PointClassifyOptions::default(),
+            Some(&nan_index),
+        )
+        .unwrap();
+        assert_eq!(pc_nan.point_class(), PointClassType::Vertex);
+    }
+
+    #[test]
+    fn face_point_cache_matches_unindexed_on_collinear_rectangular_holes() {
+        use crate::primitive::api_curves::create_line_segment;
+        use crate::primitive::api_trim_ops::create_planar_faces;
+
+        let mut k = Kernel {
+            memoize_curve_caches: true,
+            ..Kernel::default()
+        };
+        let rect = |x0: f64, y0: f64, x1: f64, y1: f64| -> Vec<Curve> {
+            let pts = [
+                Point3::new(x0, y0, 0.0),
+                Point3::new(x1, y0, 0.0),
+                Point3::new(x1, y1, 0.0),
+                Point3::new(x0, y1, 0.0),
+                Point3::new(x0, y0, 0.0),
+            ];
+            pts.windows(2)
+                .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
+                .collect()
+        };
+        // 4x4 grid of collinear square holes inside a 100x100 plate.
+        let mut curves = rect(0.0, 0.0, 100.0, 100.0);
+        for ix in 0..4 {
+            for iy in 0..4 {
+                let x = 10.0 + f64::from(ix) * 20.0;
+                let y = 10.0 + f64::from(iy) * 20.0;
+                curves.extend(rect(x, y, x + 8.0, y + 8.0));
+            }
+        }
+        k.work_counters.reset();
+        let mut b = create_planar_faces(&mut k, &curves).unwrap();
+        // 16 collinear rectangular holes placed in one call: 2 natural-face walks + 1 plate
+        // outer-loop walk per hole, 0 inner-hole walks (collinear Line holes excluded cleanly).
+        assert_eq!(k.work_counters.loop_walks(), 3 * 16);
+        let f = b.face_list()[0];
+        // Drop any stored TrimSrfCache so the direct FaceLoopIndex path runs on every sample.
+        if let Some(s) = b.face(f).unwrap().surface.as_ref() {
+            let _ = s.take_trim_cache();
+        }
+        let cache = FacePointCache::new(&k, &b, f, true, OP_CLASSIFY)
+            .unwrap()
+            .unwrap();
+        let surf = b
+            .face(f)
+            .unwrap()
+            .surface
+            .as_ref()
+            .unwrap()
+            .clone_for_evaluation()
+            .unwrap();
+        let dom = surf.natural_uv_domain_with_nurb(&k).unwrap();
+        let to_uv = |x: f64, y: f64| {
+            surf.drop_point::<crate::surface::surface::p4::NoObject>(
+                &k,
+                Point3::new(x, y, 0.0),
+                &dom,
+                &crate::surface::surface::p5::DropPointOptions::default(),
+            )
+            .unwrap()
+            .result_uv
+        };
+
+        // Sample points: plate interior collinear with hole rows/cols, hole centers,
+        // hole edges, hole vertices, and exterior points.
+        let samples = [
+            (5.0, 10.0, true),   // collinear with bottom row of 4 holes, in plate
+            (10.0, 5.0, true),   // collinear with left col of 4 holes, in plate
+            (14.0, 14.0, false), // inside hole (0,0) -> Unknown
+            (10.0, 14.0, false), // on edge of hole (0,0) -> Edge
+            (10.0, 10.0, false), // on vertex of hole (0,0) -> Vertex
+            (44.0, 44.0, true),  // in plate between holes -> Face
+            (50.0, 50.0, false), // on vertex of hole (2,2) -> Vertex
+            (-5.0, 50.0, false), // outside plate -> Unknown
+        ];
+        for (x, y, expect_outer_only) in samples {
+            let uv = to_uv(x, y);
+            let mut pc_cached = PointClassification::new(1e-5);
+            k.work_counters.reset();
+            point_classify_live_cached(
+                &k,
+                (&mut b).into(),
+                f,
+                uv,
+                &mut pc_cached,
+                PointClassifyOptions::default(),
+                None,
+                Some(&cache),
+            )
+            .unwrap();
+            let cached_walks = k.work_counters.loop_walks();
+
+            let k_off = Kernel {
+                memoize_curve_caches: false,
+                ..Kernel::default()
+            };
+            let mut pc_full = PointClassification::new(1e-5);
+            point_classify(
+                &k_off,
+                &mut b,
+                f,
+                uv,
+                &mut pc_full,
+                PointClassifyOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(
+                pc_cached.point_class(),
+                pc_full.point_class(),
+                "pt=({x},{y})"
+            );
+            assert_eq!(pc_cached.object(), pc_full.object(), "pt=({x},{y})");
+
+            // Collinear interior point walks ONLY the outer loop (1 walk, 0 inner holes).
+            if expect_outer_only {
+                assert_eq!(
+                    cached_walks, 1,
+                    "collinear interior point ({x},{y}) should walk only outer loop"
+                );
+            }
         }
     }
 }
