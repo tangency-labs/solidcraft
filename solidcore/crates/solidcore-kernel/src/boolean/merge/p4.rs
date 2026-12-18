@@ -269,6 +269,10 @@ pub trait ManifoldIntersector {
     fn mapped_vertices(&self) -> Result<Vec<VertexId>>;
     /// `GetCommonEdges`, in primary B-rep list order, paired with other mates.
     fn common_edges(&self, primary: &Brep, other: &Brep) -> Result<(Vec<EdgeId>, Vec<EdgeId>)>;
+    /// Not upstream: the 3D tolerance the face pairs were intersected at
+    /// (`m_dThisApproxTol3d`), which the joined screw wall backstop
+    /// (`boolean::screw_edge_run`) asks the closed-form section at.
+    fn approx_tol_3d(&self) -> f64;
     /// `GetCommonVertices`, in primary B-rep list order.
     fn common_vertices(
         &self,
@@ -1674,6 +1678,16 @@ fn classify_edge_faces(
             {
                 continue;
             }
+            // Not upstream: a screw-swept wall past half a turn read as coincident with a face on
+            // an analytic surface is refused (`boolean::screw_edge_run`)
+            crate::boolean::screw_edge_run::refuse_coincident_screw_wall(
+                kernels.primary,
+                primary,
+                pf,
+                other,
+                of,
+                intersector.approx_tol_3d(),
+            )?;
             let first_equal = void(primary, pf_regions.0)? == void(other, of_regions.0)?;
             let second_equal = void(primary, pf_regions.1)? == void(other, of_regions.1)?;
             let same_side = first_equal && second_equal;

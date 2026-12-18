@@ -1315,7 +1315,8 @@ fn build_scene(
     // A route can join independently moving occurrences and change shape between frames.
     // Do not freeze the line in the first scene of an animation that only updates motion slots.
     let track_motions = tracked_out.is_some() && s.doc.cable_routes.is_empty();
-    let st = s.world_state()?;
+    // The welds' beads are drawn after the bodies, display only (`Session::drawn_world_state`).
+    let st = s.drawn_world_state()?;
     let section: Vec<SectionPlane> =
         section.iter().filter(|c| c.origin.is_finite() && c.normal.is_finite() && c.normal.len() > 1e-9).take(MAX_SECTION_PLANES).copied().collect();
     let mut sc = Scene {
@@ -1906,13 +1907,24 @@ pub fn sketch_shown_at(s: &Session, id: u64, path: &[u64]) -> bool {
     sketch_shown_in(s, id, Some(path))
 }
 
+/// Is this sketch open for editing?
+fn sketch_open(s: &Session, id: u64) -> bool {
+    s.active_sketch == Some(id) || s.feature_edit_sketch == Some(id)
+}
+
+/// Is this sketch open and drawn at the placement `path` whatever is hidden? The open sketch is
+/// drawn where it is edited; its copies at other placements follow their own folders.
+pub fn open_sketch_drawn_at(s: &Session, id: u64, path: &[u64]) -> bool {
+    sketch_open(s, id) && s.feature_path(s.doc.feature(id).map_or(0, |f| f.component)) == path
+}
+
 fn sketch_shown_in(s: &Session, id: u64, path: Option<&[u64]>) -> bool {
     let v = &s.visibility;
     let placement_hidden = match path {
         None => !s.feature_placement_visible(id) || s.feature_folder_hidden(id, "sketches"),
         Some(path) => !s.occurrence_visible(path) || s.feature_folder_hidden_at(id, path, "sketches"),
     };
-    if s.active_sketch == Some(id) || s.feature_edit_sketch == Some(id) {
+    if sketch_open(s, id) {
         // The open sketch is drawn where it is edited, its copies where their parts are shown.
         return path.is_none() || !placement_hidden;
     }
@@ -1964,6 +1976,7 @@ fn consumed_sketches(doc: &solidcraft_doc::Document) -> impl Iterator<Item = u64
         FeatureKind::Extrude { sketch, .. }
         | FeatureKind::Revolve { sketch, .. }
         | FeatureKind::CellGrid { sketch, .. }
+        | FeatureKind::LivingHinge { sketch, .. }
         | FeatureKind::SheetBase { sketch, .. }
         | FeatureKind::SheetContour { sketch, .. }
         | FeatureKind::SheetTab { sketch, .. }
