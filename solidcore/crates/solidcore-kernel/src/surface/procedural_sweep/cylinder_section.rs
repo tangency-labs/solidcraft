@@ -418,6 +418,19 @@ pub(crate) fn intersect(
         side.signum()
     };
     let wall_chart = normal.then(|| Surface::from(net.clone_exact_shared()));
+    // A live wall (not a label) is read as its definition S, and the rail lies on its net B, at
+    // the same parameters as the wall's line: each edge's deviation adds the net's certified
+    // distance from S. A label's wall is its net. The offset's branch proves its rail on the
+    // definition itself ([`prove_wall_trim`]).
+    let definition_error = if normal || sweep.is_label() {
+        None
+    } else {
+        let bound = sweep.bound();
+        if !(bound.is_finite() && bound >= 0.0) {
+            return Ok(None);
+        }
+        Some(bound)
+    };
     let mut result = SurfaceIntersection::default();
     for p0 in roots {
         let residual = gap(p0)?.abs();
@@ -590,6 +603,8 @@ pub(crate) fn intersect(
                 residual.max(off_radius) + 2.0 * ARC_SLACK * radius + misaligned + rounding;
             let mut deviation = if normal {
                 (Ivl::from(deviation) + Ivl::from(source_error)).hi
+            } else if let Some(bound) = definition_error {
+                (Ivl::from(deviation) + Ivl::from(bound)).hi
             } else {
                 deviation
             };

@@ -2456,6 +2456,58 @@ fn cylinder_along(base: Point3, x: Vec3, y: Vec3, radius: f64, height: f64) -> S
     ))
 }
 
+/// A live joined flank is read as its definition S, while the closed-form section's rail is the
+/// net's iso curve: every rail point lies within the reported deviation of S at the wall line's
+/// parameters (the net's lift error, up to the sweep's tolerance, is part of the deviation).
+#[test]
+fn a_screw_sections_deviation_covers_the_walls_definition() {
+    let mut k = Kernel::default();
+    let flanks = m10_joined_flanks(&mut k, 3.0);
+    let cyl = cylinder_along(O + Z * -2.0, Vec3::X, Vec3::Y, 4.5, 10.0);
+    let cyl_dom = cyl.natural_uv_domain_with_nurb(&k).unwrap();
+    let mut rails = 0;
+    let mut widest: f64 = 0.0;
+    for wall in &flanks {
+        let sweep = wall.kept_sweep().unwrap();
+        let wall_dom = wall.natural_uv_domain_with_nurb(&k).unwrap();
+        k.work_counters.reset();
+        let (out, status) = wall.global_surface_intersect_with_partial(
+            &k,
+            &wall_dom,
+            &cyl,
+            &cyl_dom,
+            [true, true],
+            None,
+            None,
+        );
+        assert!(status.is_ok(), "{status:?}");
+        assert_eq!(k.work_counters.ssi_starts_solved(), 0, "the closed form");
+        for (i, curve) in out.curves_3d.iter().enumerate() {
+            let deviation = out.deviations[i];
+            let on_wall = out.surface1_uv_curves[i].as_ref().unwrap();
+            let ivl = curve.natural_interval();
+            for j in 0..=512 {
+                let t = ivl.min() + ivl.length() * f64::from(j) / 512.0;
+                let at = curve.evaluate_point(&k, t).unwrap();
+                let uv = on_wall.evaluate_point(&k, t).unwrap();
+                let s = sweep
+                    .evaluate_definition_point(Point2::new(uv.x, uv.y))
+                    .unwrap();
+                let gap = at.distance(s);
+                widest = widest.max(gap);
+                assert!(
+                    gap <= deviation,
+                    "rail {i}: {gap} from S, deviation {deviation}"
+                );
+            }
+            rails += 1;
+        }
+    }
+    assert!(rails >= 6, "{rails} rails");
+    // the wall's lift error is real at this sweep tolerance: the test measures something
+    assert!(widest > 1e-6, "{widest}");
+}
+
 /// A cylinder tilted off the screw's axis within a thousandth of the tolerance over the wall's
 /// reach, but not over the heights its face covers: the closed form either declines or reports
 /// a deviation that holds every rail point's distance from the tilted cylinder. A coaxial one
