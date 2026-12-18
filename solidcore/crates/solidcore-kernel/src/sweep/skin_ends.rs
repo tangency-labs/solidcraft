@@ -183,6 +183,44 @@ impl Leave {
     }
 }
 
+/// Where a skin starts each closed section (not upstream).
+///
+/// [`SkinStarts::default`] is the skin as it was before this choice existed: a section whose
+/// plane turns from the one before (or faces back from it) has its start moved to the one
+/// nearest the section before, and a loop that is one full circle, after a full circle on a
+/// parallel section, is started at the angle the circle before starts at, so the wall between
+/// them does not twist (tangency-labs/solidcraft#33724).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkinStarts {
+    /// The sections come matched, wound and started alike
+    /// ([`crate::sweep::loft_sections::match_loft_section_runs`]): every start is kept as given
+    /// (a turned section is only wound the way the one before winds), circles included.
+    pub matched: bool,
+    /// On sections not `matched`: a full circle after a full circle on a parallel section is
+    /// started at the angle the circle before starts at (`true`, the default). `false` keeps
+    /// each circle's start where it was drawn from, so a ruled skin between two circles drawn
+    /// from angles a quarter turn apart joins the point at angle θ on one to θ + 90° on the
+    /// other: a hyperboloid of one sheet, not a cylinder.
+    pub align_circle_seams: bool,
+}
+
+impl SkinStarts {
+    /// Sections matched and started alike: every start kept.
+    pub const MATCHED: Self = Self {
+        matched: true,
+        align_circle_seams: true,
+    };
+}
+
+impl Default for SkinStarts {
+    fn default() -> Self {
+        Self {
+            matched: false,
+            align_circle_seams: true,
+        }
+    }
+}
+
 /// How a skin of planar sections leaves an end section.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum SkinEnd {
