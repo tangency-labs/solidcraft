@@ -120,7 +120,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&CONTACT_NONE_CONTRACT)
         .output(output_schema_for::<ContactCheck>)
-        .params("→ pairs in contact sets that pass through each other now"),
+        .params(
+            "→ collisions: [{a, b, depth_mm}], one for each pair of bodies that pass through each other now, more than touching, in two occurrences of one contact set that is not suppressed (under Enable All Contact, in any two occurrences); each such set lists its own pairs, so a pair in two such sets is listed once for each; a and b are those occurrences' names, depth_mm how deep; unchecked?: [{occurrence, body, code, reason}], bodies of those sets checked only partly or not at all, so a pair with one of them can be missing from collisions; code: mesh (a mesh body), placement (its placement could not be applied), tessellation (it could not be tessellated), partly (more than 200000 sample points or edges, and no collision among those tested) or not_in_component (under Enable All Contact, a body in no component; occurrence is empty); reason: why, in English. While contact is off, collisions is empty and unchecked is absent.",
+        ),
     CommandSpec::new("motion.study", "Motion Study", crate::checked!("motion.study", study))
         .at("SOLID", "ASSEMBLE")
         .icon("play")
