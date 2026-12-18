@@ -4365,6 +4365,19 @@ mod tests {
         assert_eq!(s.visibility.hidden_bodies, ["Gone"]);
     }
 
+    /// A body folder forgets a deleted body, so a new body given its name does not join the folder.
+    #[test]
+    fn a_new_body_does_not_join_the_folder_of_a_deleted_body_of_its_name() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "name": "FA", "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [10, 0, 0], "name": "FB", "body_name": "B"}));
+        run(&mut s, "browser.group", json!({"folder": "bodies", "items": ["A", "B"], "name": "G"}));
+        run(&mut s, "timeline.delete", json!({"features": ["FA"]}));
+        run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [0, 20, 0], "name": "FN", "body_name": "A"}));
+        let items: Vec<_> = s.doc.browser_groups.iter().flat_map(|g| g.items.iter().filter_map(|e| e.as_item())).collect();
+        assert_eq!(items, ["B"]);
+    }
+
     fn two_boxes(s: &mut Session) {
         run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "A"}));
         run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [10, 0, 0], "body_name": "B"}));
