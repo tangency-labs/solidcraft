@@ -3913,3 +3913,28 @@ fn editing_a_trim_coped_to_a_members_body_keeps_the_cope() {
     run_all(&mut app, c);
     assert_eq!(app.session.doc.feature(id).unwrap().kind, before);
 }
+
+#[test]
+fn move_projection_member_dial_changes_profile_roll_without_a_placement_move() {
+    let mut h = post_harness();
+    h.app.preferences.nav = "openscad".into();
+    h.step(&json!({"call":"ui.view","params":{"view":"top"}})).unwrap();
+    h.app.start("frame.rotate_member");
+    h.frames(3);
+    let (side, face) = post_side(&h.app);
+    h.app.dialog.as_mut().unwrap().inputs[0].items = vec![side];
+    h.frames(5);
+    let before = h.app.session.doc.to_json();
+    let camera = h.app.cam;
+    let start = h.at(&json!({"handle":"rotate_member"})).unwrap();
+    let centre = h.at(&json!({"world":[0,0,150]})).unwrap();
+    // In the top view screen Y points down, so a positive quarter turn
+    // takes (x,y) relative to the projected centre to (y,-x).
+    let end = [centre[0] + start[1] - centre[1], centre[1] - start[0] + centre[0]];
+    h.step(&json!({"drag":[start,end],"steps":12})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    let commands = apply_commands(&h.app, d).unwrap();
+    assert_eq!(commands, [("frame.rotate_member".to_string(), json!({"face":face,"angle":"90 deg"}))]);
+    assert_eq!(h.app.cam, camera);
+    assert_eq!(h.app.session.doc.to_json(), before);
+}

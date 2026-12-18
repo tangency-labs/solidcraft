@@ -8,7 +8,9 @@
 //! applies it to the values it had when the drag started: [`ring_order`] says how a turn goes on
 //! top of the angles.
 
-use cad_geom::det::DetMath;
+mod controls;
+use cad_geom::{affine, det::DetMath};
+pub(crate) use controls::{Controls, Dial, ViewDrag, change, show_controls, take_cancel};
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
 
@@ -82,7 +84,7 @@ impl Triad {
         }
     }
 
-    fn plane_axes(i: usize) -> (usize, usize) {
+    pub(crate) fn plane_axes(i: usize) -> (usize, usize) {
         match i {
             0 => (1, 2),
             1 => (2, 0),
@@ -90,12 +92,15 @@ impl Triad {
         }
     }
 
+    /// The centre grip follows a two-axis support. Only fully free
+    /// translation uses the view plane.
+    pub(crate) fn ball_plane(&self) -> Option<usize> {
+        if self.translate && self.axes.iter().filter(|on| **on).count() == 2 { self.axes.iter().position(|on| !on) } else { None }
+    }
+
     /// A free drag on the ball: in the plane of the shown arrows (a flat sketch), else the view plane.
     fn ball_normal(&self, view: Vec3) -> Vec3 {
-        match self.axes.iter().position(|on| !on) {
-            Some(i) if self.axes.iter().filter(|on| **on).count() == 2 => self.frame[i],
-            _ => view,
-        }
+        self.ball_plane().map_or(view, |i| self.frame[i])
     }
 }
 
@@ -238,12 +243,14 @@ struct Shapes {
     planes: Vec<(usize, Ring<Pos2>)>,
     rings: Vec<(usize, Vec<Pos2>)>,
     ball: Pos2,
+    disc: bool,
 }
 
 fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
     let c = t.center;
     let ball = proj.to_screen(c)?;
-    let mut s = Shapes { arrows: Vec::new(), planes: Vec::new(), rings: Vec::new(), ball };
+    let mut s =
+        Shapes { arrows: Vec::new(), planes: Vec::new(), rings: Vec::new(), ball, disc: t.translate && t.axes.iter().filter(|a| **a).count() >= 2 };
     if t.translate {
         for (i, d) in t.frame.iter().enumerate().filter(|(i, _)| t.axes[*i]) {
             if let (Some(a), Some(b)) = (proj.to_screen(c + *d * (0.18 * l)), proj.to_screen(c + *d * l)) {
@@ -286,7 +293,7 @@ fn shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
 }
 
 fn hit(s: &Shapes, p: Pos2) -> Option<Handle> {
-    if s.ball.distance(p) < HIT_TOLERANCE {
+    if s.disc && s.ball.distance(p) < HIT_TOLERANCE {
         return Some(Handle::Ball);
     }
     if let Some((i, ..)) = s.arrows.iter().find(|(_, a, b, _)| seg_dist(p, *a, *b) < 6.0) {
@@ -341,11 +348,38 @@ fn snap_plane(delta: Vec3, basis: [Vec3; 2], step: f64, free: bool) -> Vec3 {
 /// Discard a suspended pointer gesture without reporting a final model change.
 pub(crate) fn cancel(ctx: &egui::Context, id: egui::Id) {
     ctx.data_mut(|d| d.remove::<State>(id));
+    controls::cancel(ctx, id);
 }
 
 /// Hit-test before registering the dynamic egui drag widget or changing the camera.
 pub(crate) fn contains_pointer(proj: &Proj, t: &Triad, p: Pos2) -> bool {
     mm_per_px(proj, t.center).and_then(|scale| shapes(proj, t, scale * LEN_PX)).is_some_and(|sh| hit(&sh, p).is_some())
+}
+
+fn declared_shapes(proj: &Proj, t: &Triad, l: f64) -> Option<Shapes> {
+    let mut sh = shapes(proj, t, l)?;
+    let view = controls::xyz(proj.ray(sh.ball).1);
+    // Only the declared plane resolver needs a nonsingular projected
+    // basis. Sketch triads keep their original axes and plane patches,
+    // including the two planes incident to a head-on lift arrow.
+    sh.planes.retain(|(axis, _)| {
+        let (a, b) = Triad::plane_axes(*axis);
+        let (x, y) = t.basis(*axis);
+        affine::direction_cosine(view, controls::xyz(t.frame[*axis])).is_some_and(|cos| cos.abs() >= 0.1)
+            && affine::direction_cosine(controls::xyz(x), controls::xyz(y)).is_some_and(|cos| cos.abs() < 0.999)
+            && sh.arrows.iter().filter(|(j, _, _, head)| (*j == a || *j == b) && head.is_none()).count() == 2
+    });
+    if let Some(axis) = t.ball_plane() {
+        sh.disc = on_plane(proj, sh.ball, t.center, t.frame[axis]).is_some();
+    }
+    // A collapsed ring has no unique angular coordinate at the press.
+    // The standalone dial, in contrast, has an explicit initial grip.
+    sh.rings.retain(|(axis, _)| affine::direction_cosine(view, controls::xyz(t.frame[*axis])).is_some_and(|cos| cos.abs() > 0.05));
+    Some(sh)
+}
+
+pub(crate) fn controls_contain_pointer(proj: &Proj, t: &Triad, p: Pos2) -> bool {
+    mm_per_px(proj, t.center).and_then(|scale| declared_shapes(proj, t, scale * LEN_PX)).is_some_and(|sh| hit(&sh, p).is_some())
 }
 
 /// The region the triad's handles occupy on screen: where a press takes one of them. A value
@@ -390,6 +424,143 @@ pub fn take_click(ui: &egui::Ui, id: egui::Id) -> Option<Handle> {
     })
 }
 
+enum Style {
+    Move,
+    Scale,
+    Declared,
+}
+
+fn interact(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    proj: &Proj,
+    id: egui::Id,
+    t: &Triad,
+    state: Option<Handle>,
+    style: Style,
+) -> Option<(egui::Response, Handle, Pos2, Shapes)> {
+    let tk = Tokens::get();
+    ui.data_mut(|d| d.remove::<Handle>(id.with("click")));
+    let l = mm_per_px(proj, t.center)? * LEN_PX;
+    LAST.with(|x| *x.borrow_mut() = Some((t.center, l, t.frame)));
+    let sh = if matches!(style, Style::Declared) { declared_shapes(proj, t, l)? } else { shapes(proj, t, l)? };
+    let scale = matches!(style, Style::Scale);
+    // Handles by name for scenarios ("move_x", "move_rz", "move_ball"…), as drawn.
+    let shown = |n: &str| match n {
+        "rx" => sh.rings.iter().any(|(i, _)| *i == 0),
+        "ry" => sh.rings.iter().any(|(i, _)| *i == 1),
+        "rz" => sh.rings.iter().any(|(i, _)| *i == 2),
+        "ball" => sh.disc,
+        "xy" => sh.planes.iter().any(|(i, _)| *i == 2),
+        "yz" => sh.planes.iter().any(|(i, _)| *i == 0),
+        "xz" => sh.planes.iter().any(|(i, _)| *i == 1),
+        _ => {
+            t.translate
+                && n.chars().all(|c| match c {
+                    'x' => t.axes[0],
+                    'y' => t.axes[1],
+                    _ => t.axes[2],
+                })
+        }
+    };
+    for n in ["x", "y", "z", "xy", "yz", "xz", "rx", "ry", "rz", "ball"].into_iter().filter(|n| shown(n)) {
+        let arrow =
+            ["x", "y", "z"].iter().position(|a| *a == n).and_then(|i| sh.arrows.iter().find(|a| a.0 == i)).map(|(_, a, b, _)| *a + (*b - *a) * 0.75);
+        if let Some(q) = arrow.or_else(|| handle_point(n, Vec3::ZERO, 60.0).and_then(|p| proj.to_screen(p))) {
+            crate::scenario::publish_handle(&format!("move_{n}"), q);
+        }
+    }
+    let (pointer, press) = ui.input(|i| {
+        let press = i.pointer.primary_down().then(|| i.pointer.press_origin()).flatten();
+        (i.pointer.hover_pos(), press)
+    });
+    // egui starts a drag after the pointer has moved. Pick the handle under the
+    // original press so that a fast first move cannot switch the constraint.
+    let yielding = YIELD.with(|y| y.replace(false));
+    let hovered =
+        if state.is_none() && !yielding { press.or(pointer).filter(|_| ui.rect_contains_pointer(proj.rect)).and_then(|p| hit(&sh, p)) } else { None };
+    let active = state.or(hovered);
+    let hot = |h: Handle| active == Some(h) || matches!((active,h),(Some(Handle::Plane(i)),Handle::Axis(j)) if i!=j);
+    if matches!(style, Style::Declared)
+        && let Some(Handle::Axis(i)) = hovered
+        && let Some((_, a, b, _)) = sh.arrows.iter().find(|(j, ..)| *j == i)
+    {
+        controls::guide(painter, proj, *a, *b);
+    }
+    let col = |h: Handle, i: usize| if hot(h) { tk.accent } else { tk.axes()[i.min(2)] };
+    for (i, pts) in &sh.rings {
+        painter.add(Shape::line(pts.clone(), Stroke::new(if hot(Handle::Ring(*i)) { 3.0 } else { 1.8 }, col(Handle::Ring(*i), *i))));
+    }
+    for (i, q) in &sh.planes {
+        let c = col(Handle::Plane(*i), *i);
+        painter.extend(projected_polygon(q, c.gamma_multiply(if hot(Handle::Plane(*i)) { 0.7 } else { 0.35 }), Stroke::new(1.0, c)));
+    }
+    for (i, a, b, _) in &sh.arrows {
+        if scale {
+            let color = col(Handle::Axis(*i), *i);
+            painter.line_segment([*a, *b], Stroke::new(2.0, color));
+            painter.rect_filled(Rect::from_center_size(*b, vec2(10.0, 10.0)), 1.0, color);
+        } else {
+            arrow(painter, *a, *b, col(Handle::Axis(*i), *i), hot(Handle::Axis(*i)));
+        }
+    }
+    if sh.disc {
+        let bc = if hot(Handle::Ball) { tk.accent } else { tk.manipulator };
+        if scale {
+            painter.rect_filled(Rect::from_center_size(sh.ball, vec2(12.0, 12.0)), 1.0, bc);
+        } else {
+            painter.circle(sh.ball, 6.0, bc, Stroke::new(1.5, tk.overlay));
+        }
+    }
+    // The handle under the press itself, owned as `hovered` is (this layer, inside the view): a
+    // press and release in one frame can end with the pointer somewhere else, even off the triad.
+    let pressed = || {
+        let at = ui.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, pos, .. } => Some(*pos),
+                _ => None,
+            })
+        })?;
+        let owned = ui.clip_rect().intersect(proj.rect).contains(at) && ui.ctx().layer_id_at(at) == Some(ui.layer_id());
+        owned.then(|| hit(&sh, at)).flatten()
+    };
+    let click = |h: Option<Handle>| {
+        if let Some(h) = h {
+            ui.data_mut(|d| d.insert_temp(id.with("click"), h));
+        }
+    };
+    let pointer = pointer.or_else(|| state.and_then(|_| controls::edge(ui.ctx(), false)));
+    let (Some(p), Some(h)) = (pointer, active) else {
+        if state.is_none() {
+            click(pressed());
+        }
+        return None;
+    };
+    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    let r = crate::motion::handle(ui, Rect::from_center_size(p, vec2(24.0, 24.0)), id.with("hit"), Sense::drag());
+    if state.is_none() && !r.drag_started() {
+        click(pressed());
+        return None;
+    }
+    Some((r, h, p, sh))
+}
+
+#[cfg(test)]
+pub(crate) fn plane_patch(proj: &Proj, t: &Triad, axis: usize) -> Option<Vec<Pos2>> {
+    shapes(proj, t, mm_per_px(proj, t.center)? * LEN_PX)?.planes.into_iter().find(|(i, _)| *i == axis).map(|(_, q)| q.to_vec())
+}
+
+#[cfg(test)]
+pub(crate) fn supports(proj: &Proj, t: &Triad, handle: Handle) -> bool {
+    let Some(s) = mm_per_px(proj, t.center).and_then(|scale| declared_shapes(proj, t, scale * LEN_PX)) else { return false };
+    match handle {
+        Handle::Axis(i) => s.arrows.iter().any(|(j, ..)| *j == i),
+        Handle::Plane(i) => s.planes.iter().any(|(j, _)| *j == i),
+        Handle::Ring(i) => s.rings.iter().any(|(j, _)| *j == i),
+        Handle::Ball => s.disc,
+    }
+}
+
 /// Draw the triad and run a drag on it. `step` is the distance snap step in millimetres.
 pub fn show(ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id, t: &Triad, step: f64) -> Option<Drag> {
     show_mode(ui, painter, proj, id, t, step, false)
@@ -422,93 +593,9 @@ fn show_with(
     scale: bool,
     sticky: bool,
 ) -> Option<Drag> {
-    let tk = Tokens::get();
-    ui.data_mut(|d| d.remove::<Handle>(id.with("click")));
-    let l = mm_per_px(proj, t.center)? * LEN_PX;
-    LAST.with(|x| *x.borrow_mut() = Some((t.center, l, t.frame)));
-    let sh = shapes(proj, t, l)?;
-    // Handles by name for scenarios ("move_x", "move_rz", "move_ball"…), as drawn.
-    let shown = |n: &str| match n {
-        "rx" => t.rotate && t.rings[0],
-        "ry" => t.rotate && t.rings[1],
-        "rz" => t.rotate && t.rings[2],
-        "ball" => true,
-        _ => {
-            t.translate
-                && n.chars().all(|c| match c {
-                    'x' => t.axes[0],
-                    'y' => t.axes[1],
-                    _ => t.axes[2],
-                })
-        }
-    };
-    for n in ["x", "y", "z", "xy", "yz", "xz", "rx", "ry", "rz", "ball"].into_iter().filter(|n| shown(n)) {
-        let arrow =
-            ["x", "y", "z"].iter().position(|a| *a == n).and_then(|i| sh.arrows.iter().find(|a| a.0 == i)).map(|(_, a, b, _)| *a + (*b - *a) * 0.75);
-        if let Some(q) = arrow.or_else(|| handle_point(n, Vec3::ZERO, 60.0).and_then(|p| proj.to_screen(p))) {
-            crate::scenario::publish_handle(&format!("move_{n}"), q);
-        }
-    }
     let state: Option<State> = ui.data(|d| d.get_temp(id));
-    let (pointer, press) = ui.input(|i| {
-        let press = i.pointer.primary_down().then(|| i.pointer.press_origin()).flatten();
-        (i.pointer.hover_pos(), press)
-    });
-    // egui starts a drag after the pointer has moved. Pick the handle under the
-    // original press so that a fast first move cannot switch the constraint.
-    let yielding = YIELD.with(|y| y.replace(false));
-    let hovered =
-        if state.is_none() && !yielding { press.or(pointer).filter(|_| ui.rect_contains_pointer(proj.rect)).and_then(|p| hit(&sh, p)) } else { None };
-    let active = state.map(|s| s.handle).or(hovered);
-    let hot = |h: Handle| active == Some(h);
-    let col = |h: Handle, i: usize| if hot(h) { tk.accent } else { tk.axes()[i.min(2)] };
-    for (i, pts) in &sh.rings {
-        painter.add(Shape::line(pts.clone(), Stroke::new(if hot(Handle::Ring(*i)) { 3.0 } else { 1.8 }, col(Handle::Ring(*i), *i))));
-    }
-    for (i, q) in &sh.planes {
-        let c = col(Handle::Plane(*i), *i);
-        painter.extend(projected_polygon(q, c.gamma_multiply(if hot(Handle::Plane(*i)) { 0.7 } else { 0.35 }), Stroke::new(1.0, c)));
-    }
-    for (i, a, b, _) in &sh.arrows {
-        if scale {
-            let color = col(Handle::Axis(*i), *i);
-            painter.line_segment([*a, *b], Stroke::new(2.0, color));
-            painter.rect_filled(Rect::from_center_size(*b, vec2(10.0, 10.0)), 1.0, color);
-        } else {
-            arrow(painter, *a, *b, col(Handle::Axis(*i), *i), hot(Handle::Axis(*i)));
-        }
-    }
-    let bc = if hot(Handle::Ball) { tk.accent } else { Color32::from_gray(235) };
-    if scale {
-        painter.rect_filled(Rect::from_center_size(sh.ball, vec2(12.0, 12.0)), 1.0, bc);
-    } else {
-        painter.circle(sh.ball, 6.0, bc, Stroke::new(1.5, Color32::from_gray(60)));
-    }
-    // The handle under the press itself, owned as `hovered` is (this layer, inside the view): a
-    // press and release in one frame can end with the pointer somewhere else, even off the triad.
-    let pressed = || {
-        let at = ui.input(|i| {
-            i.events.iter().find_map(|e| match e {
-                egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, pos, .. } => Some(*pos),
-                _ => None,
-            })
-        })?;
-        let owned = ui.clip_rect().intersect(proj.rect).contains(at) && ui.ctx().layer_id_at(at) == Some(ui.layer_id());
-        owned.then(|| hit(&sh, at)).flatten()
-    };
-    let click = |h: Option<Handle>| {
-        if let Some(h) = h {
-            ui.data_mut(|d| d.insert_temp(id.with("click"), h));
-        }
-    };
-    let (Some(p), Some(_)) = (pointer, active) else {
-        if state.is_none() {
-            click(pressed());
-        }
-        return None;
-    };
-    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-    let r = crate::motion::handle(ui, Rect::from_center_size(p, vec2(24.0, 24.0)), id.with("hit"), Sense::drag());
+    let style = if scale { Style::Scale } else { Style::Move };
+    let (r, h, p, sh) = interact(ui, painter, proj, id, t, state.map(|s| s.handle), style)?;
     // Free drag is driven by the per-frame thread-local set from prefs::manipulator_free_held.
     let free = crate::tool_modifiers::manipulator_free() || step.is_none();
     let step = step.unwrap_or(0.0);
@@ -524,11 +611,6 @@ fn show_with(
     let mut st = match state {
         Some(s) => s,
         None => {
-            if !r.drag_started() {
-                click(pressed());
-                return None;
-            }
-            let h = hovered?;
             let from = ui.input(|i| i.pointer.press_origin()).unwrap_or(p);
             let c = t.center;
             let mut s = State { handle: h, center: c, grab: c, t0: 0.0, last: 0.0, turned: 0.0, head_on: None };
@@ -619,8 +701,8 @@ fn arrow(painter: &egui::Painter, a: Pos2, b: Pos2, col: Color32, hot: bool) {
     }
     let u = v / len;
     let n = vec2(-u.y, u.x);
-    painter.line_segment([a, b], Stroke::new(if hot { 3.0 } else { 2.0 }, col));
     let head = 12.0f32.min(len * 0.5);
+    painter.line_segment([a, b - u * (head * 0.75)], Stroke::new(if hot { 3.0 } else { 2.0 }, col));
     painter.add(Shape::convex_polygon(vec![b + u * 2.0, b - u * head + n * head * 0.4, b - u * head - n * head * 0.4], col, Stroke::NONE));
 }
 

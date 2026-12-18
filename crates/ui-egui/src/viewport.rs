@@ -11964,6 +11964,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // The face under a still pointer keeps its highlight while the view moves under it
     // (#2130); a mouse drag owns the pointer instead, and its hover goes off.
     let hover_frozen = crate::navigation::hover_is_frozen(&input, app);
+    let handle_camera = crate::viewport_manipulation::input::Navigation::from(&input);
     let CameraInput { hover, scroll, mods, middle, secondary_down, primary_down, primary_pressed, inside, axes, pinch, pan, primary_nav, mode } =
         input;
     // A drag that began on the canvas keeps following the pointer over a panel inside the view
@@ -12161,10 +12162,20 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // held Space owns drags, not a still press, so only a navigation that has started cancels
     // it. A preset's modifier binding (Maya Alt, Alias Shift+Alt) or Ctrl+left orbit is a
     // gesture to navigate from the press on, so it still cancels the hold at once.
+    let extrude_owned = !skip_picking && !flat && crate::canvas::extrude::route(app, ui, &resp, &proj, handle_camera, primary_pressed);
     let navigating_from_press =
-        brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer || canvas_handle_pointer;
-    let (held, hold_box) =
-        crate::select_other::track_hold(app, ui.ctx(), &proj, inside && !skip_picking, primary_pressed, primary_down, hover, navigating_from_press);
+        extrude_owned || brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer || canvas_handle_pointer;
+    let (held, hold_box) = crate::select_other::track_hold(
+        app,
+        ui.ctx(),
+        &proj,
+        inside && !skip_picking && !extrude_owned,
+        primary_pressed,
+        primary_down,
+        hover,
+        navigating_from_press,
+    );
+    let held = held || extrude_owned;
     if crate::select_other::is_open(app) {
         app.viewport.hover_profile_behind = false;
     }
@@ -13543,11 +13554,17 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // is already running: the release never starts one.
     let pulling =
         resp.dragged_by(egui::PointerButton::Primary) || (resp.drag_stopped_by(egui::PointerButton::Primary) && crate::drag_extrude::started(app));
-    if pulling && let Some(p) = drag_at {
-        crate::drag_extrude::to(app, &proj, p);
+    let lost_pull = app.pointers.frame().lost || app.pointers.frame().dropped != 0 || !ui.input(|i| i.focused) || app.esc_handled;
+    if pulling
+        && !lost_pull
+        && let Some(p) = drag_at
+    {
+        crate::drag_extrude::to(app, p);
     }
-    if resp.drag_stopped() || !primary_down {
-        crate::drag_extrude::end(app);
+    if lost_pull || resp.drag_stopped() || !primary_down {
+        let released =
+            !lost_pull && resp.drag_stopped_by(egui::PointerButton::Primary) && ui.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
+        crate::drag_extrude::end(app, released);
     }
     if crate::plane_resize::dragging() && (resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down())) {
         // A move and the release in one frame (#8265): the plane goes where the button went up,

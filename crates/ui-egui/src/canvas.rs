@@ -5,6 +5,8 @@
 //! command has its geometry, so typing a number sets the value at once; Enter applies, Tab
 //! moves on, Esc cancels.
 
+pub(crate) mod extrude;
+use crate::extrude_fields::Slot;
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
 use cad_geom::det::DetMath;
@@ -671,7 +673,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
     // The triad only registers an egui hit widget after a handle is under the pointer.
     // Test its geometry before navigation, including the first frame entering a handle.
     crate::joint_handles::owns_pointer(app, proj, p)
-        || app.dialog.as_ref().and_then(|d| crate::dialogs_move::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || app.dialog.as_ref().and_then(|d| crate::dialogs_move::triad(app, d)).is_some_and(|t| crate::gizmo::controls_contain_pointer(proj, &t, p))
         || app.dialog.as_ref().and_then(|d| crate::dialogs::section_triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app
             .dialog
@@ -731,6 +733,29 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
         return;
     }
     quick_measure_paths(app, ui, painter, proj);
+    extrude::paint(app, ui, painter, proj);
+    let move_id = egui::Id::unique("sc_move_triad");
+    let reset = |ctx: &egui::Context| {
+        for id in [move_id, egui::Id::unique(("sc_rotator", "move_rotate")), egui::Id::unique(("sc_rotator", "rotate_member"))] {
+            crate::gizmo::cancel(ctx, id);
+        }
+    };
+    if !crate::move_session::prepare(app) {
+        reset(ui.ctx());
+    }
+    let ((dragged, released), rotation) =
+        if crate::move_session::owns_view(app) && app.dialog.as_ref().is_some_and(|d| matches!(d.kind, Kind::Move { .. } | Kind::RotateMember(_))) {
+            let before = crate::move_session::progress(app);
+            let feedback = (draw_move_triad(app, ui, painter, proj, move_id), draw_move_rotation(app, ui, painter, proj));
+            // A vanished support or an unprojectable dial cannot send Up.
+            if before.is_some() && before == crate::move_session::progress(app) {
+                reset(ui.ctx());
+                crate::move_session::cancel(app);
+            }
+            feedback
+        } else {
+            ((false, false), None)
+        };
     let Some(mut d) = app.dialog.take() else {
         crate::gizmo::cancel(ui.ctx(), sketch_move_id);
         return;
@@ -776,27 +801,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     // one sets it. The triad is the manipulator here, so the box comes without the drag arrow
     // every other dialog's value gets (`dir` is None below).
     if matches!(d.kind, Kind::Move { .. }) {
-        // A handle with a value of its own (an arrow, a ring) dragged this frame, and one let go
-        // or clicked with no drag. The ball and the plane squares drive no one value, so they
-        // leave the keyboard where it was.
-        let (mut dragged, mut released) = (false, false);
-        let triad_id = egui::Id::unique("sc_move_triad");
-        if let Some(t) = crate::dialogs_move::triad(app, &d) {
-            if let Some(g) = crate::gizmo::show(ui, painter, proj, triad_id, &t, snap_step(app.cam.half_height())) {
-                dragged = crate::dialogs_move::handle_value_field(&d, g.handle).is_some();
-                released = dragged && g.done;
-                crate::dialogs_move::drag(app, &mut d, g);
-            } else if let Some(handle) = crate::gizmo::take_click(ui, triad_id) {
-                // A click on a handle, with no drag, still shows the value it drives.
-                released = crate::dialogs_move::show_handle_value(&mut d, handle);
-            }
-        }
         // Read the triad again after the drag, so the box follows it in the same frame. Move
         // types with no triad put the box on the picked bodies, or beside Rotate's handle
         // once an axis is selected.
         let triad = crate::dialogs_move::triad(app, &d);
-        let rotation = draw_move_rotation(app, ui, painter, proj, &mut d);
-        dragged |= rotation.is_some_and(|(_, changed)| changed);
+        let dragged = dragged || rotation.is_some_and(|(_, changed)| changed);
         let handled = dragged || released;
         box_takes_keyboard(ui.ctx(), &mut d, dragged, released);
         // The box stays clear of the triad's handles: it is a foreground area, so a box over a
@@ -827,7 +836,6 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     }
     // Rotate Member: the dial round the member's line sets its Angle.
     if matches!(d.kind, Kind::RotateMember(_)) {
-        draw_move_rotation(app, ui, painter, proj, &mut d);
         app.dialog = Some(d);
         return;
     }
@@ -1024,44 +1032,64 @@ fn move_rotation(app: &SolveApp, d: &Dialog, proj: &Proj) -> Option<MoveRotation
         Kind::RotateMember(c) => (&c.angle, crate::dialogs_rotate_member::dial(app, &d.inputs)?),
         _ => return None,
     };
-    let angle = crate::length_input::eval(&app.session.doc, angle, ValueKind::Angle).ok().filter(|a| a.is_finite()).unwrap_or(0.0);
+    let angle = crate::length_input::eval_or_zero(&app.session.doc, angle, ValueKind::Angle).ok().filter(|a| a.is_finite())?;
     Some(MoveRotation { centre, axis, radius: crate::gizmo::ring_radius(proj, centre)?, angle })
 }
 
-/// Reuse the angular handle's snapping and edge-on projection for Move's selected axis and Rotate
-/// Member's line.
-fn draw_move_rotation(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) -> Option<(Pos2, bool)> {
+/// Let the generic gizmo arbitrate capture. The dialog owns the fields and
+/// hands the resolved absolute values to the same reducer for both sides
+/// of a plane drag, including a screen-plane drag on the centre disc.
+fn draw_move_triad(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &Proj, id: egui::Id) -> (bool, bool) {
+    use crate::{gizmo, move_session};
+    let Some(d) = app.dialog.as_ref() else { return (false, false) };
+    let Some(t) = crate::dialogs_move::triad(app, d) else { return (false, false) };
+    let declare = |h, b| move_session::controls(app, d, &t, h, b);
+    let controls = gizmo::Controls { epoch: d.opened, declare: &declare };
+    let sample = gizmo::show_controls(ui, painter, proj, id, &t, snap_step(app.cam.half_height()), controls);
+    if gizmo::take_cancel(ui.ctx(), id) {
+        move_session::cancel(app);
+    } else if let Some((g, candidate, basis)) = sample {
+        let single = crate::dialogs_move::handle_value_field(d, g.handle).is_some();
+        if move_session::drag(app, &t, g, candidate, basis).is_ok() {
+            return (single, single && g.done);
+        }
+        gizmo::cancel(ui.ctx(), id);
+        move_session::cancel(app);
+    } else if let Some(handle) = gizmo::take_click(ui, id)
+        && let Some(d) = app.dialog.as_mut()
+    {
+        return (false, crate::dialogs_move::show_handle_value(d, handle));
+    }
+    (false, false)
+}
+
+/// Both dials use the same signed turn resolver. The picked line defines
+/// the axis. Member roll has no implied world-axis colour or world pivot.
+fn draw_move_rotation(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj) -> Option<(Pos2, bool)> {
+    use crate::{gizmo, move_session};
+    let d = app.dialog.as_ref()?;
     let r = move_rotation(app, d, proj)?;
-    let points: Vec<_> = (0..=64).filter_map(|i| proj.to_screen(r.point(i as f64 / 64.0 * std::f64::consts::TAU))).collect();
-    painter.add(egui::Shape::line(points, Stroke::new(1.8, Tokens::get().manipulator)));
-    let (angle, name) = match &mut d.kind {
-        Kind::Move { angle, .. } => (angle, "move_rotate"),
-        Kind::RotateMember(c) => (&mut c.angle, "rotate_member"),
+    let name = match &d.kind {
+        Kind::Move { .. } => "move_rotate",
+        Kind::RotateMember(_) => "rotate_member",
         _ => return None,
     };
-    let before = angle.clone();
-    let e1 = r.axis.any_perp();
-    // Keep full turns in the expression while the shared handle works near zero.
-    let boundary = r.angle % std::f64::consts::TAU;
-    let offset = r.angle - boundary;
-    let span = 2.0 * std::f64::consts::TAU;
-    let end = rotation_handle(
-        ui,
-        painter,
-        proj,
-        r.centre,
-        e1,
-        r.axis.cross(e1),
-        r.axis,
-        r.radius,
-        boundary,
-        1.0,
-        offset,
-        (offset - span, offset + span),
-        name,
-        angle,
-    )?;
-    Some((end, *angle != before))
+    let points: Vec<_> = (0..=64).filter_map(|i| proj.to_screen(r.point(i as f64 / 64.0 * std::f64::consts::TAU))).collect();
+    painter.add(egui::Shape::line(points, Stroke::new(1.8, Tokens::get().manipulator)));
+    let end = proj.to_screen(r.point(r.angle))?;
+    let response = rotation_grip(ui, painter, end, name);
+    let dial = gizmo::Dial { centre: r.centre, axis: r.axis, radius: r.radius, epoch: d.opened };
+    let sample = dial.sample(proj, &response, || move_session::dial_controls(app, d, r.centre, r.axis));
+    if gizmo::take_cancel(ui.ctx(), response.id) {
+        move_session::cancel(app);
+    } else if let Some((candidate, started, done)) = sample {
+        if move_session::dial(app, r.centre, r.axis, candidate, started, done).is_ok() {
+            return Some((end, true));
+        }
+        gizmo::cancel(ui.ctx(), response.id);
+        move_session::cancel(app);
+    }
+    Some((end, false))
 }
 
 /// Move/Copy Sketch Entities' triad at `pivot` moved so far, in the sketch's x, y and normal.
@@ -1248,15 +1276,9 @@ fn offset_plane_quad(proj: &Proj, c: Vec3, n: Vec3, h: f64) -> Option<Vec<Pos2>>
     [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].iter().map(|(a, b)| proj.to_screen(c + u * (a * h) + v * (b * h))).collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, base: Vec3, bs: Pos2, dir: Option<Vec3>) {
-    let t = Tokens::get();
-    let to_span = dir.and_then(|n| {
-        let plane = cad_values::Plane::from_normal(base, n)?;
-        reference_height(app, d, ObjectEnd::To, &plane, base)
-    });
-    let all_on = matches!(d.kind, Kind::Extrude { all: true, .. });
-    let all_span = if all_on {
+/// Keep the Through All taper and its legacy distance arrow on the same side and reach.
+fn through_all_span(app: &SolveApp, d: &Dialog, base: Vec3, dir: Option<Vec3>) -> Option<f64> {
+    if matches!(d.kind, Kind::Extrude { all: true, .. }) {
         dir.and_then(|n| {
             let state = crate::open_meshing::session_world(&app.session);
             let plane = match d.inputs.first()?.items.first()? {
@@ -1284,7 +1306,18 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         })
     } else {
         None
-    };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog, base: Vec3, bs: Pos2, dir: Option<Vec3>) {
+    let t = Tokens::get();
+    let to_span = dir.and_then(|n| {
+        let plane = cad_values::Plane::from_normal(base, n)?;
+        reference_height(app, d, ObjectEnd::To, &plane, base)
+    });
+    let all_on = matches!(d.kind, Kind::Extrude { all: true, .. });
+    let all_span = through_all_span(app, d, base, dir);
     let sign = match (to_span, &d.kind) {
         (Some(span), _) => {
             if span < 0.0 {
@@ -1383,25 +1416,28 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         && second_is_distance
     {
         let before = distance2.clone();
+        let shared_second = extrude::grip(app, Slot::Distance2);
         // While its text does not evaluate (cleared, or a `-` typed first) there is no arrow,
         // but the box stays below the base so the typing can be finished there.
-        let ts = crate::length_input::eval(&app.session.doc, distance2, ValueKind::Length).ok().filter(|v| v.is_finite()).and_then(|l2| {
-            drag_arrow(
-                &app.session.doc,
-                ui,
-                painter,
-                proj,
-                base,
-                bs,
-                n2,
-                l2,
-                true,
-                egui::Id::unique("sc_manipulator2"),
-                half_height,
-                0.0,
-                decimals,
-                distance2,
-            )
+        let ts = shared_second.or_else(|| {
+            crate::length_input::eval(&app.session.doc, distance2, ValueKind::Length).ok().filter(|v| v.is_finite()).and_then(|l2| {
+                drag_arrow(
+                    &app.session.doc,
+                    ui,
+                    painter,
+                    proj,
+                    base,
+                    bs,
+                    n2,
+                    l2,
+                    true,
+                    egui::Id::unique("sc_manipulator2"),
+                    half_height,
+                    0.0,
+                    decimals,
+                    distance2,
+                )
+            })
         });
         if let Some(tip) = ts {
             handles.push(arrow_grab(bs, tip));
@@ -1613,41 +1649,11 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // Holes: the depth arrow points into the material (empty depth: through all); the
     // diameter is typed in the box.
     let mut dir = dir;
-    // Extrude taper: a handle beside the arrow tip; dragging it sideways tilts the walls.
-    let mut taper_grabbed = false;
-    let cam_right = app.cam.basis().0;
-    if let (Kind::Extrude { direction: 0 | 1, distance, taper, taper_present, to_offset, smart, .. }, Some(n)) = (&mut d.kind, dir) {
-        let n = n * sign;
-        let span =
-            to_span.map(|span| span.abs() + crate::length_input::eval(&app.session.doc, to_offset, ValueKind::Length).unwrap_or(0.0)).or(all_span);
-        if let Ok(l) = span.map(Ok).unwrap_or_else(|| crate::length_input::eval(&app.session.doc, distance, ValueKind::Length))
-            && l.is_finite()
-            && l.abs() > 1e-9
-            && let Some(e) = (cam_right - n * cam_right.dot(n)).normalized()
-        {
-            let px = 2.0 * half_height / f64::from(proj.rect.height().max(1.0));
-            let ang = crate::length_input::eval(&app.session.doc, taper, ValueKind::Angle).ok().filter(|v| v.is_finite()).unwrap_or(0.0);
-            let before = taper.clone();
-            let st = crate::open_meshing::session_world(&app.session);
-            let regions: Vec<&cad_values::Region2> = d
-                .inputs
-                .first()
-                .map(|i| &i.items[..])
-                .unwrap_or(&[])
-                .iter()
-                .filter_map(|x| match x {
-                    Sel::Profile { sketch, index } => st.sketch(*sketch).and_then(|ss| ss.profiles.get(*index)).map(|pr| &pr.region),
-                    _ => None,
-                })
-                .collect();
-            let limits = taper_limits(taper_radii_kept(&mut smart.taper_radii, &regions), l.abs());
-            taper_grabbed = taper_handle(ui, painter, proj, base - e * (40.0 * px), n * l, -e, ang, limits, taper, &mut handles);
-            if taper_grabbed {
-                ui.ctx().data_mut(|m| m.insert_temp(taper_box_id(d.opened), true));
-            }
-            if *taper != before {
-                *taper_present = true;
-            }
+    // Extrude updates the displayed field during capture and focuses it
+    // on release. Taking the keyboard mid-drag would cancel the next sample.
+    for slot in [Slot::Taper, Slot::Taper2] {
+        if let Some(tip) = extrude::grip(app, slot) {
+            handles.push(egui::Rect::from_center_size(tip, egui::Vec2::splat(t.space_24)));
         }
     }
     if let (Kind::Hole { depth, opts, .. }, Some(n)) = (&mut d.kind, dir) {
@@ -1845,32 +1851,37 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
         let mut shown_value = format_len(&app.session.doc, half + baseline);
         let original_shown = shown_value.clone();
         let dragged = if to_span.is_some() || symmetric_scale != 1.0 { &mut shown_value } else { &mut *value };
-        let drawn = drag_arrow_to(
-            &app.session.doc,
-            ui,
-            painter,
-            proj,
-            ArrowLine {
-                base,
-                bs,
-                n,
-                l: half + baseline,
-                signed,
-                clear_px: clear,
-                look: look1,
-                max: blend_cap,
-                head_on_value,
-                give_way: second_line,
-                base_dot: base_dot && clear == 0.0 && !dot_under,
-            },
-            arrow_id,
-            half_height,
-            &stops,
-            decimals,
-            dragged,
-            [t.manipulator, t.accent],
-        );
-        if let Some((_, Some(stop), _)) = &drawn {
+        let shared = extrude::grip(app, if to_span.is_some() { Slot::ToOffset } else { Slot::Distance });
+        let drawn = shared.map(|tip| (tip, extrude::stop(app), extrude::reverse(app))).or_else(|| {
+            drag_arrow_to(
+                &app.session.doc,
+                ui,
+                painter,
+                proj,
+                ArrowLine {
+                    base,
+                    bs,
+                    n,
+                    l: half + baseline,
+                    signed,
+                    clear_px: clear,
+                    look: look1,
+                    max: blend_cap,
+                    head_on_value,
+                    give_way: second_line,
+                    base_dot: base_dot && clear == 0.0 && !dot_under,
+                },
+                arrow_id,
+                half_height,
+                &stops,
+                decimals,
+                dragged,
+                [t.manipulator, t.accent],
+            )
+        });
+        if shared.is_none()
+            && let Some((_, Some(stop), _)) = &drawn
+        {
             crate::extrude_face_snap::outline(app, painter, proj, stop);
         }
         crate::extrude_face_snap::set(drawn.as_ref().and_then(|(_, stop, _)| stop.clone()));
@@ -1956,7 +1967,6 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     // must give this field the keyboard, or the previously focused form row takes it back.
     let changed = dragged1
         || dragged2
-        || taper_grabbed
         || *value != before
         || match (&second, &second_before) {
             (Some(now), Some(was)) => now != was,
@@ -2009,7 +2019,7 @@ fn draw(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj,
     if let Some(k) = editing_now {
         set_chamfer_editing(d, k);
     }
-    if (two_distances || taper_grabbed) && changed && box_has_keyboard && boxes_shown(ui.ctx()) && TOOL_WINDOW.get() {
+    if two_distances && changed && box_has_keyboard && boxes_shown(ui.ctx()) && TOOL_WINDOW.get() {
         // The viewport press queued restoring the old form field after release. The canvas
         // editor now has the keyboard, so that stale restoration must not take it back.
         d.restore_value_focus = false;
@@ -3890,56 +3900,6 @@ pub(crate) fn taper_radii_worked_out() -> usize {
     TAPER_RADII_WORKED_OUT.with(std::cell::Cell::get)
 }
 
-/// The taper handle: a line from `foot` along the extrude (`span`) leaning by `angle` towards
-/// `e`, with a ring at its end; dragging the ring sideways sets the angle (1° steps, Alt/Ctrl:
-/// free), within `limits` ([`taper_limits`]).
-#[allow(clippy::too_many_arguments)]
-fn taper_handle(
-    ui: &mut egui::Ui,
-    painter: &egui::Painter,
-    proj: &Proj,
-    foot: Vec3,
-    span: Vec3,
-    e: Vec3,
-    angle: f64,
-    limits: (f64, f64),
-    value: &mut String,
-    handles: &mut Vec<egui::Rect>,
-) -> bool {
-    let t = Tokens::get();
-    let l = span.len();
-    let end = foot + span + e * (l * angle.det_tan().clamp(-10.0, 10.0));
-    let (Some(fs), Some(es)) = (proj.to_screen(foot), proj.to_screen(end)) else { return false };
-    let r = crate::motion::handle(ui, egui::Rect::from_center_size(es, vec2(16.0, 16.0)), egui::Id::unique("sc_taper"), egui::Sense::DRAG);
-    handles.push(r.rect);
-    crate::scenario::publish_handle("taper", es);
-    let hot = r.hovered() || r.dragged();
-    let col = if hot { t.accent } else { t.manipulator };
-    painter.extend(crate::ui_kit::dashed_line(&[fs, es], painter.clip_rect(), Stroke::new(1.2, col), 5.0, 3.0));
-    painter.circle(es, if hot { 6.5 } else { 5.0 }, t.overlay, Stroke::new(2.0, col));
-    if hot {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-    }
-    if r.dragged()
-        && let Some(p) = r.interact_pointer_pos()
-        && let Some(s) = along(proj, p, foot + span, e)
-    {
-        crate::tool_modifiers::set_manipulator_dragging(true);
-        let mut deg = s.det_atan2(l).to_degrees();
-        let (lo, hi) = limits;
-        if crate::tool_modifiers::manipulator_free() {
-            deg = deg.clamp(lo, hi);
-        } else {
-            // Whole degrees, rounded towards zero at a limit so they stay inside it.
-            deg = deg.round().clamp(lo.ceil().min(0.0), hi.floor().max(0.0));
-        }
-        let txt = format!("{deg:.1}");
-        *value = format!("{}°", txt.trim_end_matches('0').trim_end_matches('.'));
-    }
-    // A press by another button is the view's (its menu, the camera), not a grab.
-    (r.is_pointer_button_down_on() && ui.input(|i| i.pointer.primary_down())) || r.dragged()
-}
-
 /// Whether the extrude window opened as `opened` ([`Dialog::opened`]) shows Taper Angle in the
 /// view's box: its taper handle was grabbed after its distance arrow (#31135).
 fn taper_box_id(opened: u64) -> egui::Id {
@@ -4554,15 +4514,7 @@ fn rotation_handle(
     value: &mut String,
 ) -> Option<Pos2> {
     let end = proj.to_screen(centre + (e1 * boundary.det_cos() + e2 * boundary.det_sin()) * radius)?;
-    crate::scenario::publish_handle(name, end);
-    let response =
-        crate::motion::handle(ui, egui::Rect::from_center_size(end, vec2(20.0, 20.0)), egui::Id::unique(("sc_rotator", name)), egui::Sense::DRAG);
-    let hot = response.hovered() || response.dragged();
-    let color = if hot { Tokens::get().accent } else { Tokens::get().manipulator };
-    painter.circle(end, if hot { 7.0 } else { 5.5 }, color, Stroke::new(1.5, Color32::WHITE));
-    if hot {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-    }
+    let response = rotation_grip(ui, painter, end, name);
     if response.dragged()
         && let Some(pointer) = response.interact_pointer_pos()
     {
@@ -4595,6 +4547,19 @@ fn rotation_handle(
         }
     }
     Some(end)
+}
+
+fn rotation_grip(ui: &egui::Ui, painter: &egui::Painter, end: Pos2, name: &str) -> egui::Response {
+    crate::scenario::publish_handle(name, end);
+    let response =
+        crate::motion::handle(ui, egui::Rect::from_center_size(end, vec2(20.0, 20.0)), egui::Id::unique(("sc_rotator", name)), egui::Sense::DRAG);
+    let hot = response.hovered() || response.dragged();
+    let color = if hot { Tokens::get().accent } else { Tokens::get().manipulator };
+    painter.circle(end, if hot { 7.0 } else { 5.5 }, color, Stroke::new(1.5, Color32::WHITE));
+    if hot {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+    response
 }
 
 /// An edge-on ring has two equally valid depths; retain the branch nearest the current handle.
@@ -5614,6 +5579,22 @@ mod taper_limit_tests {
     use cad_geom::det::DetMath;
     use cad_values::{Loop2, Region2, Vec2};
     use solidcraft_engine::geom::prelude::*;
+
+    #[test]
+    fn taper_limits_follow_both_reaches_and_a_surface_hole() {
+        use super::extrude::draft_height;
+        use crate::extrude_fields::Slot::{Taper, Taper2};
+        let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, 10.0), holes: vec![Loop2::circle(Vec2::ZERO, 6.0).reversed()] };
+        let radii = taper_radii(&[&ring]);
+        let limits = |slot, linked| taper_limits(radii, draft_height(slot, -10., Some(-30.), linked).unwrap());
+        let first = limits(Taper, false);
+        let second = limits(Taper2, false);
+        assert!(first.0 < second.0 && first.1 > second.1 && first.1 < 89.);
+        assert_eq!(limits(Taper, true), second);
+        assert!(draft_height(Taper, 10., Some(-30.), false).is_none());
+        assert!(draft_height(Taper2, 10., None, false).is_none());
+        assert!(draft_height(Taper, 0., None, false).is_none());
+    }
 
     /// #1602: a drag stops just short of the taper that closes the profile, either way.
     #[test]
