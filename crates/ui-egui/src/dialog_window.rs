@@ -51,6 +51,9 @@ pub(crate) struct Keys {
     pub enter: bool,
     /// Shift held on that Enter (#18455: Shift+Enter makes an Extrude a new body).
     pub enter_shift: bool,
+    /// An Enter pressed in the window, also one a field of the window took: its Shift is
+    /// `enter_shift`, never the main window's (#34244 review).
+    pub enter_pressed: bool,
     pub escape: bool,
     /// Undo (`true`) or Redo pressed for the dialog's last handle drag or pick.
     pub step: Option<bool>,
@@ -388,6 +391,13 @@ pub(crate) fn show<R: Default>(
             }
             window.keys_out.extend(names);
         }
+        // The window's Enter before the form draws: a field that takes it removes the event.
+        let enter_before = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Key { key: egui::Key::Enter, pressed: true, modifiers, .. } => Some(modifiers.shift),
+                _ => None,
+            })
+        });
         let (out, card) = draw(&ctx);
         let focused = ctx.memory(|m| m.focused());
         let (enter, escape, outer, inner, closing) = ctx.input(|i| {
@@ -410,7 +420,8 @@ pub(crate) fn show<R: Default>(
         }
         // A bare Enter applies, as in the docked card; one typed into a field is the field's.
         keys.enter |= enter.is_some() && focused.is_none();
-        keys.enter_shift |= enter == Some(true);
+        keys.enter_shift |= enter.or(enter_before) == Some(true);
+        keys.enter_pressed |= enter.or(enter_before).is_some();
         // An Escape a popup or menu of the window takes closes that alone, as in the docked card.
         keys.escape |= escape && !popup;
         keys.step = keys.step.or(step);

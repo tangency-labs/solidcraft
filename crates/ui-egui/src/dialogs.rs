@@ -8273,7 +8273,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         // frame is read: Shift pressed or released in the same frame must not change the answer.
         // An Enter in the dialog's own window carries its own Shift, also one a field of the window
         // took: a Shift+Enter in the main window in the same frame is another press (#34244 review).
-        let enter_shift = if window_keys.enter || window_keys.enter_shift {
+        let enter_shift = if window_keys.enter_pressed {
             window_keys.enter_shift
         } else {
             ctx.input(|i| {
