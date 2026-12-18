@@ -19578,6 +19578,25 @@ fn a_box_added_with_an_id_an_earlier_feature_names_walks_the_design() {
     assert_as_fresh(&model, &doc, "named box");
 }
 
+/// #27041: an evaluation cancelled while it opens keeps no tail. Its skipped rows carry no error
+/// and no stale mark, so without the check a box added next would resume after rows that were
+/// never built and leave them empty. Here the whole pass is cancelled before it starts: the next
+/// evaluation must walk every feature and match a fresh one.
+#[test]
+fn an_evaluation_cancelled_while_opening_keeps_no_tail() {
+    let mut doc = boxes("cancelled", 3, 5.0);
+    let mut model = Model::new();
+    let progress = std::sync::Arc::new(crate::progress::Progress::default());
+    progress.cancel();
+    crate::progress::watch(progress, || model.evaluate(&doc));
+    assert!(model.tail.is_none(), "a cancelled pass keeps no tail");
+    let b = serde_json::json!({"type": "box", "corner": [100.0, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+    doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, doc.features.len(), "the design is walked again");
+    assert_as_fresh(&model, &doc, "after a cancelled pass");
+}
+
 /// #27041: a name a pin reserves is not given to the next new body of a resumed evaluation.
 /// The design's reservations are where a walk starts its names from; when a pin adds one (the
 /// counted `BodyN` it made), the tail takes it too. Here the name the next box would get is

@@ -11637,7 +11637,10 @@ impl Model {
                         lost_projections: None,
                         ms: 0.0,
                         skipped: true,
-                        stale: false,
+                        // A row a Cancel skipped was never built: stale, so neither the next
+                        // evaluation's reuse nor a resumed tail takes it as current. Suppressed and
+                        // rolled-back rows stay reusable.
+                        stale: cancelled,
                         fingerprint: fp,
                         results: Some(kernel::result_versions::Used::default()),
                         unkept: false,
