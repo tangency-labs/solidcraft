@@ -161,10 +161,13 @@ pub struct Caches {
     /// layer (the offset's sampled nets, `offset::construction::sheets::SampledNetMemo`, which
     /// this base layer cannot name). Clearing it changes no result, only speed.
     pub(crate) layer_memo: Arc<Mutex<Option<Box<dyn std::any::Any + Send>>>>,
-    /// Not upstream: bounded content-keyed memo of certified curve-to-face gap bounds
-    /// (`query::curve_surface_gap::CurveFaceGapMemo`), reused across healing passes and checks.
-    /// Off when [`Kernel::memoize_curve_caches`] is false; clearing it changes no result.
-    pub(crate) curve_face_gap_memo: Arc<Mutex<crate::query::curve_surface_gap::CurveFaceGapMemo>>,
+    /// Not upstream: the memos modules above the kernel's base keep here, one per type
+    /// ([`TypedMemos`]), so the base names none of their types (solidcore/layers.toml): the
+    /// certified curve-to-face gap bounds (`query::curve_surface_gap`), reused across healing
+    /// passes and checks, and the orientations the 3D walk of a face loop found
+    /// (`geom::check_memo`). Shared as [`Self::uv_drop_memo`] is. Off when
+    /// [`Kernel::memoize_curve_caches`] is false; clearing it changes no result.
+    pub(crate) typed_memos: TypedMemos,
     /// Not upstream (#18166): whether a lazily built UV trim raises its edge's tolerance by
     /// the trim's proved distance from the edge (`topology::edgeuse::p3::trim_raise_distance`),
     /// as it does by default, or by upstream's sampled distance, as a file's translation asks
@@ -229,7 +232,7 @@ impl Default for Caches {
             uv_drop_memo: Arc::default(),
             face_box_memo: Arc::default(),
             layer_memo: Arc::default(),
-            curve_face_gap_memo: Arc::default(),
+            typed_memos: TypedMemos::default(),
             prove_lazy_trim_raise: true,
             hold_trim_raise: Cell::new(false),
             refit_raising_trims: Cell::new(false),
@@ -257,6 +260,60 @@ impl Caches {
             ),
             ..Self::default()
         };
+    }
+}
+
+/// Not upstream: memos of modules above the kernel's base ([`Caches::typed_memos`]), one per
+/// type, each made empty on its first use ([`TypedMemos::get`]). The base so keeps and shares
+/// them without naming their types. A clone holds the same memos: what a kernel holding
+/// either keeps, both read.
+#[derive(Clone, Default)]
+pub(crate) struct TypedMemos(
+    Arc<
+        std::sync::RwLock<
+            std::collections::HashMap<std::any::TypeId, Arc<dyn std::any::Any + Send + Sync>>,
+        >,
+    >,
+);
+
+impl std::fmt::Debug for TypedMemos {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let memos = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        write!(f, "TypedMemos({} memos)", memos.len())
+    }
+}
+
+impl TypedMemos {
+    /// The memo of type `M`, made empty on its first use. A panic elsewhere while the map was
+    /// held left only whole memos in it (each insert is one), so the map is read on.
+    pub(crate) fn get<M: Default + Send + 'static>(&self) -> Arc<Mutex<M>> {
+        let id = std::any::TypeId::of::<Mutex<M>>();
+        let kept = self
+            .0
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&id)
+            .cloned();
+        if let Some(Ok(memo)) = kept.map(Arc::downcast::<Mutex<M>>) {
+            return memo;
+        }
+        let mut memos = self
+            .0
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let slot = memos
+            .entry(id)
+            .or_insert_with(|| Arc::new(Mutex::new(M::default())));
+        if let Ok(memo) = Arc::clone(slot).downcast::<Mutex<M>>() {
+            return memo;
+        }
+        // (never: a slot is keyed by its own type; an empty memo changes no result)
+        let memo = Arc::new(Mutex::new(M::default()));
+        *slot = Arc::clone(&memo) as Arc<dyn std::any::Any + Send + Sync>;
+        memo
     }
 }
 
@@ -2487,12 +2544,11 @@ pub struct SharedMemos {
     certificates: crate::geom::certificates::SharedCertificates,
     loop_area: crate::mass::loop_area::LoopAreaMemo,
     check_clean: crate::geom::check_memo::CleanDigests,
-    check_walks: crate::geom::check_memo::WalkMemo,
     curve_analysis: Arc<Mutex<crate::nurbs::b_spline_curve::analysis::AnalysisMemo>>,
     fit_gap_memo: Arc<Mutex<crate::topology::edgeuse::p3::FitGapMemo>>,
     uv_drop_memo: Arc<Mutex<crate::topology::edgeuse::p3::UvDropMemo>>,
     face_box_memo: Arc<Mutex<crate::query::face::bounds_memo::FaceBoxMemo>>,
-    curve_face_gap_memo: Arc<Mutex<crate::query::curve_surface_gap::CurveFaceGapMemo>>,
+    typed_memos: TypedMemos,
 }
 
 impl Clone for SharedMemos {
@@ -2502,12 +2558,11 @@ impl Clone for SharedMemos {
             certificates: Arc::clone(&self.certificates),
             loop_area: self.loop_area.shared(),
             check_clean: Arc::clone(&self.check_clean),
-            check_walks: Arc::clone(&self.check_walks),
             curve_analysis: Arc::clone(&self.curve_analysis),
             fit_gap_memo: Arc::clone(&self.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.uv_drop_memo),
             face_box_memo: Arc::clone(&self.face_box_memo),
-            curve_face_gap_memo: Arc::clone(&self.curve_face_gap_memo),
+            typed_memos: self.typed_memos.clone(),
         }
     }
 }
@@ -2521,12 +2576,11 @@ impl Kernel {
             certificates: Arc::clone(&self.certificates),
             loop_area: self.loop_area_memo.borrow().shared(),
             check_clean: self.check_memo.borrow().clean_digests(),
-            check_walks: self.check_memo.borrow().walk_memo(),
             curve_analysis: Arc::clone(&self.caches.curve_analysis),
             fit_gap_memo: Arc::clone(&self.caches.fit_gap_memo),
             uv_drop_memo: Arc::clone(&self.caches.uv_drop_memo),
             face_box_memo: Arc::clone(&self.caches.face_box_memo),
-            curve_face_gap_memo: Arc::clone(&self.caches.curve_face_gap_memo),
+            typed_memos: self.caches.typed_memos.clone(),
         }
     }
 
@@ -2535,16 +2589,12 @@ impl Kernel {
     pub fn share_memos(&mut self, memos: &SharedMemos) {
         self.certificates = Arc::clone(&memos.certificates);
         *self.loop_area_memo.get_mut() = memos.loop_area.shared();
-        {
-            let cm = self.check_memo.get_mut();
-            cm.share_clean(&memos.check_clean);
-            cm.share_walks(&memos.check_walks);
-        }
+        self.check_memo.get_mut().share_clean(&memos.check_clean);
         self.caches.curve_analysis = Arc::clone(&memos.curve_analysis);
         self.caches.fit_gap_memo = Arc::clone(&memos.fit_gap_memo);
         self.caches.uv_drop_memo = Arc::clone(&memos.uv_drop_memo);
         self.caches.face_box_memo = Arc::clone(&memos.face_box_memo);
-        self.caches.curve_face_gap_memo = Arc::clone(&memos.curve_face_gap_memo);
+        self.caches.typed_memos = memos.typed_memos.clone();
     }
 
     /// Diagnostic `(entries, hits, misses)` of the per-face tight bounding-box memo (#25037).
@@ -2574,7 +2624,7 @@ impl Kernel {
                 face_box_memo: Arc::clone(&k.caches.face_box_memo),
                 // (the offset's sampled nets: a view starts empty, as upstream's)
                 layer_memo: Arc::default(),
-                curve_face_gap_memo: Arc::clone(&k.caches.curve_face_gap_memo),
+                typed_memos: k.caches.typed_memos.clone(),
                 // (shared with the parent, as the fit gaps: a hit is what working it out gives)
                 curve_analysis: Arc::clone(&k.caches.curve_analysis),
                 prove_lazy_trim_raise: k.caches.prove_lazy_trim_raise,
@@ -2611,7 +2661,6 @@ impl Kernel {
             loop_area_memo: RefCell::new(k.loop_area_memo.borrow().shared()),
             check_memo: RefCell::new(crate::geom::check_memo::CheckMemo::sharing(
                 &k.check_memo.borrow().clean_digests(),
-                &k.check_memo.borrow().walk_memo(),
             )),
             memo_key_text: MemoKeyText::default(),
             // (shared with the parent: a hit returns what recertifying the same blend again
