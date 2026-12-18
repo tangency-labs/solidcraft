@@ -132,7 +132,7 @@ const MAX_POINTS: usize = 1 << 22;
 /// How far from a mark's true path its flattened lines may stray, in physical pixels.
 const TOLERANCE_PX: f64 = 0.2;
 /// How close the pointer must come to an object's box to be over it, in points.
-const HOVER_BAND: f64 = 6.0;
+pub(crate) const HOVER_BAND: f64 = 6.0;
 /// How close a table's side, or the placing tool's pointer, must come to a line to snap onto it, in
 /// points: twice the hover band, as a corner is easier to reach than an edge.
 const TABLE_SNAP_BAND: f64 = 2.0 * HOVER_BAND;
