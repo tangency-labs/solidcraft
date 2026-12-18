@@ -79,6 +79,7 @@ pub mod dialogs;
 pub mod dialogs_align;
 pub mod dialogs_appearance;
 pub mod dialogs_assembly;
+pub(crate) use dialogs_assembly::joint_session;
 pub mod dialogs_capture;
 pub mod dialogs_cell_grid;
 pub mod dialogs_combine;
@@ -1077,6 +1078,7 @@ pub struct SolveApp {
     pub dialog: Option<dialogs::Dialog>,
     pub(crate) extrude_session: extrude_session::State,
     pub(crate) move_session: move_session::State,
+    pub(crate) joint_session: joint_session::State,
     /// The joint dialogs' picked and hovered snaps ([`dialogs_assembly::picked_snap`]).
     pub(crate) snaps: dialogs_assembly::SnapMemo,
     /// Each command dialog's options and values as last applied (this session only).
@@ -1639,6 +1641,7 @@ impl SolveApp {
             dialog: None,
             extrude_session: Default::default(),
             move_session: Default::default(),
+            joint_session: Default::default(),
             snaps: Default::default(),
             remembered_commands: Vec::new(),
             last_fillet_radius: String::new(),

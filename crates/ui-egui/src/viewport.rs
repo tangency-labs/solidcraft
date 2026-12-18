@@ -652,6 +652,7 @@ pub struct ViewportState {
     /// A part that joints place, being dragged.
     pub(crate) joint_drag: Option<crate::joint_drag::Drag>,
     pub(crate) joint_handles: Option<crate::joint_handles::Mode>,
+    pub(crate) joint_offsets: Option<crate::joint_handles::offsets::State>,
     /// A joint drag drawn by moving its bodies on the GPU (`viewport_joint_motions.rs`).
     pub(crate) joint_motions: Option<joint_motions::DragMotions>,
     /// A free part being dragged to a new place (#2804).
@@ -11972,6 +11973,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // (#2130); a mouse drag owns the pointer instead, and its hover goes off.
     let hover_frozen = crate::navigation::hover_is_frozen(&input, app);
     let handle_camera = crate::viewport_manipulation::input::Navigation::from(&input);
+    let joint_camera = crate::viewport_manipulation::input::Navigation::from(&input);
     let CameraInput { hover, scroll, mods, middle, secondary_down, primary_down, primary_pressed, inside, axes, pinch, pan, primary_nav, mode } =
         input;
     // A drag that began on the canvas keeps following the pointer over a panel inside the view
@@ -12164,19 +12166,22 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // held Space owns drags, not a still press, so only a navigation that has started cancels
     // it. A preset's modifier binding (Maya Alt, Alias Shift+Alt) or Ctrl+left orbit is a
     // gesture to navigate from the press on, so it still cancels the hold at once.
-    let extrude_owned = !skip_picking && !flat && crate::canvas::extrude::route(app, ui, &resp, &proj, handle_camera, primary_pressed);
-    let navigating_from_press = extrude_owned || brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer;
+    let handle_owned = !skip_picking
+        && !flat
+        && (crate::canvas::extrude::route(app, ui, &resp, &proj, handle_camera, primary_pressed)
+            || crate::joint_handles::offsets::route(app, ui, &resp, &proj, joint_camera, primary_pressed));
+    let navigating_from_press = handle_owned || brush_pointer || mode.is_some() || app.viewport.primary_nav.is_some() || joint_handle_pointer;
     let (held, hold_box) = crate::select_other::track_hold(
         app,
         ui.ctx(),
         &proj,
-        inside && !skip_picking && !extrude_owned,
+        inside && !skip_picking && !handle_owned,
         primary_pressed,
         primary_down,
         hover,
         navigating_from_press,
     );
-    let held = held || extrude_owned;
+    let held = held || handle_owned;
     if crate::select_other::is_open(app) {
         app.viewport.hover_profile_behind = false;
     }
@@ -13657,6 +13662,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::dialogs_assembly::joint_glyphs(app, &painter, &proj);
     }
     crate::joint_handles::show(app, ui, &painter, &proj);
+    crate::joint_handles::offsets::paint(app, ui, &painter, resp.id);
     paint_lost_sources(app, &painter, &proj);
     overlays(app, &painter, &proj);
     crate::browser::dims_overlay(app, &painter, &proj);

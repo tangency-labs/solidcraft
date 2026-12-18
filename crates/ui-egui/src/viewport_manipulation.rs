@@ -175,6 +175,14 @@ impl Index {
         Ok(())
     }
 
+    /// Reuse the validated operation for presentation and exact entry.
+    /// The initial grip may be outside the pane before its zero direction
+    /// is assigned, so this lookup does not depend on screen visibility.
+    pub(crate) fn motion(&self, key: &Key) -> Option<&Motion> {
+        let target = self.targets.iter().find(|t| t.key == *key)?;
+        target.set.operations.iter().find(|op| op.id == key.operation).map(|op| &op.motion)
+    }
+
     /// Associate the host's stem and optional face stops with this span.
     pub(crate) fn span(
         &mut self,

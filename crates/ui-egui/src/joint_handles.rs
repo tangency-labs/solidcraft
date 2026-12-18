@@ -1,8 +1,14 @@
 //! Explicit assembly Move: only the selected part's allowed joint axes are shown. Distances
 //! and angles are relative to the current drag, and each drag is one cancellable undo step.
+pub(crate) mod offsets;
 use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use solidcraft_engine::geom::prelude::*;
+use solidcraft_manipulation::{Resolver, Sample, Snap};
+use solidcraft_ui_intent::{
+    NodeId,
+    manipulation::{Binding, Candidate, Datum, Frame, ManipulationSet, Motion, Operation, TurnDomain},
+};
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
@@ -42,10 +48,8 @@ struct Drag {
     initial: f64,
     world: Mat,
     last_world: Mat,
-    start: f64,
-    last: f64,
-    raw: f64,
-    snapped: f64,
+    projection: Proj,
+    travel: Resolver,
     anchor_raw: f64,
     anchor_value: f64,
     fine: bool,
@@ -473,27 +477,31 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
     active(app) || hit(app, proj, p).is_some()
 }
 
-fn along(proj: &Proj, p: Pos2, a: &joints::MotionAxis) -> Option<f64> {
-    let (o, d) = proj.ray(p);
-    let w = a.origin - o;
-    let b = a.axis.dot(d);
-    let den = 1.0 - b * b;
-    (den.abs() > 1e-6).then_some((b * d.dot(w) - a.axis.dot(w)) / den)
+fn sample(proj: &Proj, p: Pos2) -> Sample {
+    let (eye, dir) = proj.ray(p);
+    Sample::Ray { origin: eye.into(), direction: dir.into() }
 }
 
-fn polar(proj: &Proj, p: Pos2, a: &joints::MotionAxis) -> Option<(f64, f64)> {
-    let (o, d) = proj.ray(p);
-    let den = a.axis.dot(d);
-    if den.abs() < 1e-5 {
-        return None;
-    }
-    let q = o + d * ((a.origin - o).dot(a.axis) / den) - a.origin;
-    let (u, v) = basis(a.axis)?;
-    // Ignore the singular centre rather than making an arbitrary half turn through it.
-    if q.len() < mm_per_px(proj, a.origin)? * 6.0 {
-        return None;
-    }
-    Some((q.dot(v).det_atan2(q.dot(u)), q.len()))
+/// Resolve signed travel from the grab. This displacement of an allowed
+/// degree of freedom is independent of the joint's rest offsets.
+fn drive(a: &joints::MotionAxis, proj: &Proj, at: Pos2) -> Option<Resolver> {
+    let ray = sample(proj, at);
+    let pivot = a.origin.into();
+    let axis = a.axis.into();
+    let reference = NodeId::new(format!("joint/j_{}/axis_{}", a.joint, a.index)).ok()?;
+    let datum = Datum { reference: reference.clone(), frame: Frame::Joint(reference), origin_mm: pivot };
+    let id = NodeId::new("joint/drive").ok()?;
+    let field = NodeId::new("joint/travel").ok()?;
+    let (motion, binding, initial) = if a.angular {
+        if ray.turn_radius(pivot, axis)? < mm_per_px(proj, a.origin)? * 6. {
+            return None;
+        }
+        (Motion::Turn { angle: field.clone(), axis, domain: TurnDomain::Accumulated }, Binding::angle(field), Candidate::Turn(0.))
+    } else {
+        (Motion::Span { length: field.clone(), direction: axis }, Binding::length(field), Candidate::Span(0.))
+    };
+    let set = ManipulationSet::new(vec![binding], vec![Operation { id: id.clone(), datum, motion }]);
+    Resolver::begin(&set, &id, initial, ray).ok()
 }
 
 /// Starts a drag when `p` is on a handle: keeps the joint's value, where the part stands and
@@ -503,8 +511,7 @@ pub(crate) fn start_drag(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let Some(axis) = hit(app, proj, p) else { return false };
     let initial = joints::joint_values(&app.session.doc.active_assembly().assembly).get(&axis.joint).and_then(|q| q.get(axis.index)).copied();
     let Some(initial) = initial else { return false };
-    let start = if axis.angular { polar(proj, p, &axis).map(|q| q.0) } else { along(proj, p, &axis) };
-    let Some(start) = start else { return false };
+    let Some(travel) = drive(&axis, proj, p) else { return false };
     let frames = if on_the_design(app) {
         let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|v| v["checkpoint"].as_u64());
         Frames::Applied { step: None, checkpoint }
@@ -526,10 +533,8 @@ pub(crate) fn start_drag(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
         initial,
         world,
         last_world: world,
-        start,
-        last: start,
-        raw: 0.0,
-        snapped: 0.0,
+        projection: *proj,
+        travel,
         anchor_raw: 0.0,
         anchor_value: 0.0,
         fine: false,
@@ -539,33 +544,36 @@ pub(crate) fn start_drag(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     true
 }
 
-fn wrapped(angle: f64) -> f64 {
-    (angle + std::f64::consts::PI).rem_euclid(std::f64::consts::TAU) - std::f64::consts::PI
-}
-
 impl Drag {
-    fn rotate(&mut self, angle: f64, distance: f64, radius: f64, coarse: f64, fine: f64) -> f64 {
-        self.raw += wrapped(angle - self.last);
-        self.last = angle;
-        // Hysteresis prevents flicker at the 2-radius boundary. Rebase at a switch, so
-        // moving radially changes precision without moving the part or losing its pose.
+    fn amount(&mut self, point: Pos2, coarse: f64, fine: f64) -> Option<f64> {
+        let ray = sample(&self.projection, point);
+        if !self.axis.angular {
+            let Candidate::Span(n) = self.travel.resolve(ray, Snap::Free).ok()? else { return None };
+            return Some(n);
+        }
+        let distance = ray.turn_radius(self.axis.origin.into(), self.axis.axis.into())?;
+        let radius = radius(&self.projection, &self.axis)?;
+        if distance < mm_per_px(&self.projection, self.axis.origin)? * 6. {
+            return None;
+        }
+        let Candidate::Turn(raw) = self.travel.resolve(ray, Snap::Free).ok()? else { return None };
+        // Rebase at the pose reached by the solver when precision changes,
+        // even at a limit where that differs from the requested travel.
         let next = if self.fine { distance > radius * 1.85 } else { distance > radius * 2.15 };
         if next != self.fine {
             self.fine = next;
-            self.anchor_raw = self.raw;
+            self.anchor_raw = raw;
             self.anchor_value = self.actual;
-            self.snapped = self.actual;
         }
         let step = if self.fine { fine } else { coarse }.to_radians();
-        self.snapped = self.anchor_value + ((self.raw - self.anchor_raw) / step).round() * step;
-        self.snapped
+        Snap::Step(step).apply(self.anchor_value, raw - self.anchor_raw, None)
     }
 }
 
 /// The pointer is at `p` during a drag: drives the handle's joint to the value that follows it,
 /// inside the joint's limits. The whole drag stays one undo step however often the joint is
 /// driven, and it ends when that step is no longer the last one made.
-pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
+pub(crate) fn to(app: &mut SolveApp, _proj: &Proj, p: Pos2) {
     let Some(mut mode) = app.viewport.joint_handles.take() else { return };
     let Some(mut d) = mode.drag.take() else {
         app.viewport.joint_handles = Some(mode);
@@ -586,14 +594,7 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         }
         _ => {}
     }
-    let amount = if d.axis.angular {
-        polar(proj, p, &d.axis).and_then(|(a, r)| {
-            radius(proj, &d.axis)
-                .map(|handle_radius| d.rotate(a, r, handle_radius, app.preferences.joint_rotation_coarse, app.preferences.joint_rotation_fine))
-        })
-    } else {
-        along(proj, p, &d.axis).map(|v| v - d.start)
-    };
+    let amount = d.amount(p, app.preferences.joint_rotation_coarse, app.preferences.joint_rotation_fine);
     if let Some(amount) = amount.filter(|v| v.is_finite() && v.abs() < 1e8) {
         let mut wanted = d.initial + amount / d.axis.scale;
         match &mut d.frames {
@@ -960,6 +961,66 @@ mod tests {
         assert_eq!(h.app.session.doc.to_json(), before);
         h.app.run("edit.redo", json!({})).unwrap();
         assert_eq!(h.app.session.doc.to_json(), moved);
+    }
+
+    #[test]
+    fn hinge_offsets_drag_cancels_the_draft_without_driving_the_joint() {
+        let (mut h, id) = assembly("revolute", Vec3::Z, false);
+        h.app.run("joint.edit", json!({"joint":id,"offset_x":"5 mm","angle":"35 deg"})).unwrap();
+        h.app.dialog = crate::dialogs_assembly::edit_joint(&h.app, id);
+        h.frames(5);
+        let text = |h: &Harness| {
+            let crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::Joint(form)) = &h.app.dialog.as_ref().unwrap().kind else {
+                panic!("joint dialog")
+            };
+            form.offset[0].clone()
+        };
+        let before = text(&h);
+        let undo = h.app.session.undo.len();
+        let joint = h.app.session.doc.assembly.joints[0].clone();
+        let grip = crate::scenario::handle_at("tool/rest_x").unwrap();
+        let to = grip + vec2(60., 0.);
+        pointer(&mut h, grip, true);
+        move_to(&mut h, to);
+        assert_ne!(before, text(&h));
+        assert!(offsets::cancel(&mut h.app));
+        pointer(&mut h, to, false);
+        h.frames(2);
+        assert_eq!(before, text(&h));
+        assert_eq!(h.app.session.doc.assembly.joints[0], joint);
+        assert_eq!(h.app.session.undo.len(), undo);
+    }
+
+    #[test]
+    fn hinge_drive_crosses_zero_without_rewriting_rest_fields() {
+        let (mut h, id) = assembly("revolute", Vec3::Z, false);
+        let picked = h.app.session.selection.clone();
+        h.app.run("joint.edit", json!({"joint":id,"offset":"3 mm","angle":"15 deg"})).unwrap();
+        h.app.session.selection = picked;
+        let joint = |h: &Harness| h.app.session.doc.assembly.joints.iter().find(|j| j.id == id).unwrap().clone();
+        let before = joint(&h);
+        let undo = h.app.session.undo.len();
+        h.app.start("occurrence.move");
+        h.frames(3);
+        let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
+        let r = radius(&projection(&h), &axis).unwrap();
+        let from = angle_point(&h, &axis, r, 180.);
+        let first = angle_point(&h, &axis, r, 210.);
+        let back = angle_point(&h, &axis, r, 150.);
+        pointer(&mut h, from, true);
+        move_to(&mut h, first);
+        let ahead = drag_data(&h).actual;
+        move_to(&mut h, back);
+        assert!(ahead * drag_data(&h).actual < 0.);
+        pointer(&mut h, back, false);
+        let after = joint(&h);
+        assert_ne!(before.values, after.values);
+        assert_eq!(before.offset_xy, after.offset_xy);
+        assert_eq!(before.offset, after.offset);
+        assert_eq!(before.angle, after.angle);
+        assert_eq!(before.exprs.angle, after.exprs.angle);
+        assert_eq!(before.exprs.offset, after.exprs.offset);
+        assert_eq!(h.app.session.undo.len(), undo + 1);
     }
 
     #[test]

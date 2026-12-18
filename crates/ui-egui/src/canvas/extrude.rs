@@ -292,7 +292,15 @@ impl Controls {
                     .collect::<Option<Vec<_>>>()
                     .ok_or("missing field label")?;
                 let held = crate::tool_modifiers::Held::from_modifiers(ui.input(|i| i.modifiers));
-                crate::select_other::open_handles(app, press, held, session::revision(app), marks, choices.model);
+                crate::select_other::open_handles(
+                    app,
+                    press,
+                    held,
+                    session::revision(app),
+                    marks,
+                    choices.model,
+                    crate::select_other::HandleActions { available, activate },
+                );
             }
             Route::Cancelled => {
                 if self.pending || previous.is_some() {

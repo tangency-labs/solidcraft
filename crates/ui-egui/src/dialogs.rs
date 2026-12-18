@@ -7679,7 +7679,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // Editors can consume Escape while dropping focus. Keep the press for the command's
     // late cancellation handler; escape_routed_here still gives overlays first refusal.
     let escape_pressed = ctx.input(|i| i.key_pressed(egui::Key::Escape)) && !egui::Popup::is_any_open(ctx) && !crate::ui_kit::Menu::any_open(ctx);
-    if escape_routed_here && escape_pressed && !app.esc_handled && crate::canvas::extrude::cancel_gesture(app) {
+    if escape_routed_here
+        && escape_pressed
+        && !app.esc_handled
+        && (crate::canvas::extrude::cancel_gesture(app) || crate::joint_handles::offsets::cancel(app))
+    {
         app.esc_handled = true;
     }
     // A click in the view's corner is for the dialog open this frame, or for none.
@@ -7833,7 +7837,10 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         accept: (!ok_label.is_empty()).then_some(ok_label),
         cancel: close_label,
         secondary: (if weld { Some("ui.weld.new_bead") } else { repeatable.then_some("Apply") }).map(SecondaryAction::ApplyAndContinue),
-        valid: valid && crate::extrude_session::can_apply(app, &d) && crate::move_session::can_apply(app, &d),
+        valid: valid
+            && crate::extrude_session::can_apply(app, &d)
+            && crate::move_session::can_apply(app, &d)
+            && crate::joint_session::can_apply(app, &d),
         applying: app.applying.is_some(),
     };
     let ok_enabled = actions.can_accept();
@@ -8116,6 +8123,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         && enter_applies
         && crate::extrude_session::can_apply(app, &d)
         && crate::move_session::can_apply(app, &d)
+        && crate::joint_session::can_apply(app, &d)
         && app.applying.is_none()
         && (enter || canvas_enter || (enter_free && nothing_focused) || confirm)
     {
@@ -8182,7 +8190,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         crate::preview::decide_mirror_operation(app, &mut d);
     }
     // A window still choosing its operation applies once its check is in (#6901).
-    let ready = crate::extrude_session::can_apply(app, &d) && crate::move_session::can_apply(app, &d);
+    let ready = crate::extrude_session::can_apply(app, &d) && crate::move_session::can_apply(app, &d) && crate::joint_session::can_apply(app, &d);
     let ok = crate::op_auto::hold_ok(&mut d, ok && ready, &mut apply_again, cancel);
     if ready && ok && !cancel && app.applying.is_none() {
         d.repeat_after_apply = apply_again;

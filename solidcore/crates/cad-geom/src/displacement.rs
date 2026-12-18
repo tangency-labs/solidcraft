@@ -95,6 +95,15 @@ impl Sample {
         (a.is_finite() && b.is_finite()).then_some([a, b])
     }
 
+    /// Distance from a turn axis in the plane through its pivot, without
+    /// advancing the winding when the caller rejects a small radius.
+    pub fn turn_radius(self, pivot: Triple, axis: Triple) -> Option<f64> {
+        let axis = affine::directed_unit(axis)?;
+        let point = self.on_plane(pivot, axis)?;
+        let length = vector::length(vector::cross(axis, vector::sub(point, pivot)));
+        length.is_finite().then_some(length)
+    }
+
     fn radial(self, pivot: Triple, axis: Triple) -> Option<Triple> {
         let p = self.on_plane(pivot, axis)?;
         let direction = vector::direction_between(pivot, p)?;

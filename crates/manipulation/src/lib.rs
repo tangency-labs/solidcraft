@@ -27,7 +27,7 @@ pub enum ResolveError {
     InvalidSnap,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct Field {
     binding: Binding,
     start: f64,
@@ -54,7 +54,7 @@ impl Field {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum Constraint {
     Span { length: Field, axis: Axis },
     Translate { offsets: [Field; 2], plane: Pair },
@@ -63,7 +63,7 @@ enum Constraint {
 
 /// A frozen datum and grab. Changes to a travelling preview never feed back
 /// into the start of the next sample. View frames keep their capture depth.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct Resolver {
     datum: Datum,
     constraint: Constraint,

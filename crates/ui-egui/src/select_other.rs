@@ -261,8 +261,15 @@ struct Cycle {
 
 /// Canvas operations stay distinct from model selections. Model indices
 /// still address the native rows used by hover, choose and ui.selectOther.
+#[derive(Clone, Copy)]
+pub(crate) struct HandleActions {
+    pub available: fn(&SolveApp, Press, u64, &Key) -> bool,
+    pub activate: fn(&mut SolveApp, &egui::Context, Press, u64, &Key),
+}
+
 #[derive(Clone)]
 struct Handles {
+    actions: HandleActions,
     press: Press,
     revision: u64,
     scene: u64,
@@ -989,7 +996,15 @@ fn install(app: &mut SolveApp, at: Pos2, held: Held, rows: Vec<Row>, total: usiz
     });
 }
 
-pub(crate) fn open_handles(app: &mut SolveApp, press: Press, held: Held, revision: u64, handles: Vec<(Key, String)>, rows: Vec<Row>) {
+pub(crate) fn open_handles(
+    app: &mut SolveApp,
+    press: Press,
+    held: Held,
+    revision: u64,
+    handles: Vec<(Key, String)>,
+    rows: Vec<Row>,
+    actions: HandleActions,
+) {
     close(app);
     let total = rows.len();
     install(app, press.point, held, rows, total);
@@ -997,7 +1012,7 @@ pub(crate) fn open_handles(app: &mut SolveApp, press: Press, held: Held, revisio
     let state = &mut app.viewport.select_other;
     state.hold = None;
     state.held = true;
-    state.handles = Some(Handles { press, revision, scene, handles, hovered: None, fresh: true });
+    state.handles = Some(Handles { actions, press, revision, scene, handles, hovered: None, fresh: true });
 }
 
 pub(crate) fn hovered_handle(app: &SolveApp) -> Option<&Key> {
@@ -2009,7 +2024,7 @@ fn show_handles(app: &mut SolveApp, ctx: &egui::Context, p: &Popup, list: Handle
     use crate::ui_kit::{Item, Menu, MenuAnchor};
     if list.scene != cycle_key(app)
         || !ctx.input(|i| i.focused)
-        || list.handles.iter().any(|(key, _)| !crate::canvas::extrude::available(app, list.press, list.revision, key))
+        || list.handles.iter().any(|(key, _)| !(list.actions.available)(app, list.press, list.revision, key))
     {
         close(app);
         return;
@@ -2037,7 +2052,7 @@ fn show_handles(app: &mut SolveApp, ctx: &egui::Context, p: &Popup, list: Handle
     if let Some(item) = out.picked.as_ref() {
         if let Some(key) = mark(item) {
             close(app);
-            crate::canvas::extrude::activate(app, ctx, list.press, list.revision, &key);
+            (list.actions.activate)(app, ctx, list.press, list.revision, &key);
         } else if let Some(i) = model(item) {
             let held = Held::from_modifiers(ctx.input(|i| i.modifiers));
             let (add, toggle) = crate::tool_modifiers::selection_click(held, app.preferences.selection_shift_add_only);
