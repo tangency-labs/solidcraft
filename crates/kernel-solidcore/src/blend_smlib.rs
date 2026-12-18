@@ -843,10 +843,8 @@ mod imp {
                     if let Some(why) = why {
                         beside = format!("{beside}: {}", why.words_for(kind));
                     }
-                    // A size solidcore built at is named as one it builds at; else its estimate of
-                    // the largest that fits.
-                    // A size solidcore built at is named as one it builds at; else its estimate of
-                    // the largest that fits, or none where that estimate was built and refused (0).
+                    // A refused estimate is only a geometric bound. Keep it out of the fit
+                    // wording parsed by the app, which offers named fits as usable sizes.
                     let fits = match kind {
                         _ if !(size > 0.0) => below.filter(|v| v.is_finite() && *v > 0.0).map(|limit| format!(
                             "; the geometry limits the {} to {} mm; a smaller size may still fail at corners",
