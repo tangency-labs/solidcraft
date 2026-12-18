@@ -765,10 +765,11 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
                 let mut onset: Option<(usize, Onset)> = None;
                 exact_failed.set(None);
                 let mut cut_by_time = false;
-                if keep_steps && (lo_v != from || coarse_undecided.is_some()) {
-                    // Across unresolved samples the upper end is the first
-                    // placement we can use to look for an earlier volume onset.
-                    let end = if coarse_undecided.is_some() { coarse_end } else { (lo_doc.clone(), lo_v) };
+                let depth_bracket_open = coarse_undecided.is_some() || refinement_undecided;
+                if keep_steps && (lo_v != from || depth_bracket_open) {
+                    // A proved upper end lets the volume search start even
+                    // when the depth query cannot advance the clear end.
+                    let end = if depth_bracket_open { coarse_end } else { (lo_doc.clone(), lo_v) };
                     let end_doc = end.0.clone();
                     let (placements, gap) = reached_steps(&early, &late, let_go, end);
                     let start = placements.first().map(|(doc, _)| doc.clone());
