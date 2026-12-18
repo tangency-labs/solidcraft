@@ -3129,6 +3129,7 @@ fn section_mut<'a>(
 /// at the centre, so a turn of at most a requires length <= 2r sin(a).
 /// Knot insertion preserves both rail curves.
 fn refine_point_span(
+    k: &Kernel,
     rail1: &mut BSplineCurve,
     rail2: &mut BSplineCurve,
     knots: &mut Vec<f64>,
@@ -3142,7 +3143,11 @@ fn refine_point_span(
     let position = 2.0 * (tol * (2.0 * radius - tol)).sqrt();
     let tangent = 2.0 * radius * crate::math::det::sin(crate::geom::tol::ANG_TOL_RAD);
     let chord = position.min(tangent);
+    // Allow one bisection per significand bit, even at a zero end
+    // parameter where halving can otherwise run through the exponent range.
+    let mut halvings = 0;
     loop {
+        k.check_cancelled(OP_CIRC)?;
         let n = knots.len();
         let (end, near) = if at_start {
             (0, 1)
@@ -3165,6 +3170,16 @@ fn refine_point_span(
         {
             return Ok(());
         }
+        if halvings == f64::MANTISSA_DIGITS as usize {
+            return Err(SolidError::blend(
+                OP_CIRC,
+                crate::error::blend::BlendFailure::NotCertified {
+                    halvings,
+                    stations: n,
+                },
+            ));
+        }
+        halvings += 1;
         rail1.insert_one_knot(mid, 1)?;
         rail2.insert_one_knot(mid, 1)?;
         *knots = rail1.knots(None)?.0;
@@ -3606,7 +3621,7 @@ impl CircularCrossSectionFsg {
             }
             if !ball_radius_varies && !self.approximate_arcs {
                 let radius = meet.distance(center_line.evaluate_point(k, t)?);
-                refine_point_span(rail1, rail2, &mut knots, end == 0, radius, approx_tol_3d)?;
+                refine_point_span(k, rail1, rail2, &mut knots, end == 0, radius, approx_tol_3d)?;
             }
         }
 
@@ -4128,6 +4143,37 @@ pub struct RailSurface<'a> {
 mod tests {
     use super::*;
     use crate::math::det;
+
+    #[test]
+    fn point_span_cancellation_precedes_knot_insertion() {
+        let mut a = line(p(0., 0., 0.), p(1., 0., 0.));
+        let mut b = line(p(0., 0., 0.), p(1., 1., 0.));
+        let mut knots = a.knots(None).unwrap().0;
+        let token = crate::kernel::CancelToken::new();
+        token.cancel();
+        let mut k = Kernel::default();
+        k.set_cancel_token(token);
+        let err = refine_point_span(&k, &mut a, &mut b, &mut knots, true, 1., 1e-5).unwrap_err();
+        assert!(err.is_cancelled());
+        assert_eq!(knots, [0., 1.]);
+        assert_eq!(a.knots(None).unwrap().0, knots);
+        assert_eq!(b.knots(None).unwrap().0, knots);
+
+        // Here the sagitta bound gives 2 sqrt(1e-5 (2 - 1e-5)) ≈ 0.00894,
+        // tighter than 2 sin(0.5°). The width is t, so 1/128 is the
+        // first dyadic station below both limits.
+        refine_point_span(
+            &Kernel::default(),
+            &mut a,
+            &mut b,
+            &mut knots,
+            true,
+            1.,
+            1e-5,
+        )
+        .unwrap();
+        assert_eq!(knots[1], 1. / 128.);
+    }
 
     /// A fixed ball has a vanishing arc angle at the tip. A shrinking
     /// ball can keep a finite angle all the way to its last section.

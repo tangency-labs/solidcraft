@@ -1339,20 +1339,32 @@ fn pyramid_apex_of_four_equal_chamfers_is_a_facet() {
 }
 
 // The mitre of four or more chamfers is not built (the planes meet in one point only by
-// coincidence; their general meeting, a roof of mitre lines, is not designed): refused,
-// naming why, even at the regular apex where the facet builds.
+// coincidence; their general meeting, a roof of mitre lines, is not designed). Four or more
+// chamfers close in the patch through their crossings whichever type was asked
+// (tangency-labs/solidcore#2345, the owner's answer), and through crossings in one plane
+// that patch is the facet: asked for the mitre, the regular apex is the facet of
+// `pyramid_apex_of_four_equal_chamfers_is_a_facet`, the same closed form 3776/3.
 #[test]
-fn a_mitre_of_four_chamfers_is_refused() {
+fn a_mitre_of_four_chamfers_whose_crossings_lie_in_one_plane_is_the_facet() {
     let (mut k, mut b, edges) = pyramid();
     let r = 2.0 * std::f64::consts::SQRT_2;
-    let refused = chamfer(&mut k, &mut b, &edges, &[r; 4], BlendChamferCorner::Mitre).unwrap_err();
-    eprintln!("{refused:?}");
-    assert_eq!(refused.code, 9, "CornerUnsupported");
-    assert!(
-        refused.comment.contains("mitre of four or more chamfers"),
-        "{}",
-        refused.comment
+    chamfer(&mut k, &mut b, &edges, &[r; 4], BlendChamferCorner::Mitre).unwrap();
+    let (n, lines, v) = report(&mut k, &mut b);
+    let xs = [
+        Point3::new(2.0, 0.0, 8.0),
+        Point3::new(0.0, 2.0, 8.0),
+        Point3::new(-2.0, 0.0, 8.0),
+        Point3::new(0.0, -2.0, 8.0),
+    ];
+    let off = facet_off(&k, &b, &xs, Vec3::Z);
+    let want = 3776.0 / 3.0;
+    eprintln!(
+        "pyramid mitre asked: volume {v:.12} want {want:.12}; {n:?}; off {off:.3e}; {lines:?}"
     );
+    assert!(lines.is_empty(), "{lines:?}");
+    assert_eq!(n, (10, 20, 12));
+    assert!(off <= EXACT * 20.0, "{off}");
+    assert!((v - want).abs() <= 1e-12 * want, "{v}");
 }
 
 // An irregular N = 4 apex: corner cuts l = r / sqrt 2 of 1, 3, 2, 2 on the edges towards
