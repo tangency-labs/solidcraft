@@ -1,0 +1,1 @@
+exchange: with Certify geometry off, a sampled trim raise that would take an edge past the record's 1 mm is left to the proof, which keeps upstream's raise where it does not enclose the trim
