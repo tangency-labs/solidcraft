@@ -782,6 +782,11 @@ still be added through `set`. The fields of the common features:
 
 For any other feature, `timeline.inspect` shows the fields.
 
+A hole placed by length expressions keeps them in `at`, and one placed at a single sketch point
+follows that point; its `position` stays the point it was given when it was made. For such a hole
+`timeline.inspect` also returns `position_now`: where the expressions or the point place it now,
+after a parameter or the sketch changed.
+
 Where a command takes a face as a point (`face.delete`, `solid.shell`, `solid.draft`,
 `solid.offset_face`, `solid.transform_face`, `solid.split_face`, the `faces` of `solid.replace_face`, and the `face` of
 `sheet.convert`), a script can give the face's name instead, as `model.faces` lists it:
