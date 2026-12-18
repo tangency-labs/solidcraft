@@ -1025,7 +1025,7 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         if let Some(kind) = kind
             && !at.is_some_and(|at| crate::drawing_workspace::edit_in_place(app, hit.object, at))
         {
-            crate::drawing_workspace::edit_object(app, kind, hit.object);
+            crate::drawing_workspace::edit_elsewhere(app, kind, hit.object);
         }
     }
     // A text cell of the title block likewise: what it shows is typed where it is.
@@ -1760,6 +1760,27 @@ impl Marks {
     /// Whether `object`'s `kind` group drew any marks of its own.
     fn draws(&self, object: u64, kind: ObjectKind) -> bool {
         self.groups.iter().any(|group| group.owner == object && group.kind == kind && !group.marks.is_empty())
+    }
+
+    /// Every mark in `ink`, fitted whole inside `rect` round its middle at no more than `most` points
+    /// a millimetre: one object's preview in a window, away from its sheet (#32090). Nothing is drawn
+    /// when there are no marks.
+    pub(crate) fn paint_fitted(&self, painter: &egui::Painter, rect: Rect, most: f64, ink: Color32) {
+        let bounds = self.groups.iter().flat_map(|group| &group.marks).fold(Aabb2::EMPTY, |all, mark| {
+            all.union(&match mark {
+                Mark::Line { bounds, width_mm, .. } | Mark::Dashed { bounds, width_mm, .. } => bounds.inflated(*width_mm),
+                Mark::Fill { bounds, .. } => *bounds,
+                Mark::Picture { rect, .. } => *rect,
+            })
+        });
+        let size = bounds.size();
+        let fit = (f64::from(rect.width()) / size.x).min(f64::from(rect.height()) / size.y).min(most);
+        // No marks, a box of no room, or marks of no size in both directions: nothing to fit.
+        if bounds.is_empty() || !rect.is_positive() || !fit.is_finite() || fit <= 0.0 {
+            return;
+        }
+        let at = OnScreen { centre: rect.center(), target: bounds.center(), scale: fit };
+        at.paint_preview(&painter.with_clip_rect(rect.intersect(painter.clip_rect())), self, Vec2::ZERO, ink);
     }
 
     #[cfg(test)]

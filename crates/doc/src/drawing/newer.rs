@@ -11,8 +11,8 @@ use super::image::{self, ImageFile, SheetImage};
 use super::table::{Kind, SheetTable};
 use super::view::{View, ViewKind};
 use super::{
-    Anchor, Balloon, Dimension, Drawing, FillPaint, Note, Owner, PatternSnapshot, PlacedSymbol, RECORD_FIELDS, RevisionRecord, Sheet, SheetSketch,
-    SketchFill, Source, Symbol, damaged, ids,
+    Anchor, Balloon, Drawing, FillPaint, Note, Owner, PatternSnapshot, PlacedSymbol, RECORD_FIELDS, RevisionRecord, Sheet, SheetSketch, SketchFill,
+    Source, Symbol, damaged, ids,
 };
 use crate::blob::{self, Blob};
 use crate::format::{CheckNumbers as _, DRAWING, Newer};
@@ -182,7 +182,7 @@ impl NewerDrawing {
             };
             [Some(view.sheet), model]
         })?;
-        plan.read(value, "dimensions", "dimension", super::dimension::MAX_DIMENSIONS, |d: Dimension| [Some(d.view), None])?;
+        plan.read(value, "dimensions", "dimension", super::dimension::MAX_DIMENSIONS, |d: super::dimension::Readable| [Some(d.0.view), None])?;
         plan.read(value, "balloons", "balloon", super::balloon::MAX_BALLOONS, |b: Balloon| [Some(b.view), b.parts_list])?;
         plan.read(value, "notes", "note", super::note::MAX_NOTES, |note: Note| [owner(&note.anchor), None])?;
         plan.read(value, "tables", "table", super::table::MAX_TABLES, |table: SheetTable| {

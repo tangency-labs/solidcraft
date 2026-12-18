@@ -150,6 +150,9 @@ pub const MAX_DPI: f64 = 2400.0;
 pub const DEFAULT_TEXT_MM: f64 = 3.5;
 /// The heights a drawing's text may be set at, in millimetres on paper.
 pub const TEXT_HEIGHT_MM: std::ops::RangeInclusive<f64> = 1.0..=50.0;
+/// The gaps a dimension may keep between its text and its line, in millimetres on paper
+/// ([`dimension::Dimension::text_gap_mm`]). Above 0, which the layout would read as no gap given.
+pub const TEXT_GAP_MM: std::ops::RangeInclusive<f64> = 0.1..=10.0;
 
 /// When a drawing's views follow what they draw.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

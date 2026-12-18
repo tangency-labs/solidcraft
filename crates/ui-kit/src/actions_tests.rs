@@ -202,6 +202,46 @@ fn apply_with_nothing_to_apply_is_disabled_for_pointer_keyboard_and_accessibilit
     }
 }
 
+/// A painted button (#32090) is a square as high as a control, its picture painted inside it; it
+/// gives its name to accessibility and its handle, and a click presses it unless it is disabled.
+#[test]
+fn a_painted_button_paints_its_icon_and_publishes_its_name() {
+    use solidcraft_theme::Tokens;
+    for enabled in [true, false] {
+        let ctx = context();
+        ctx.enable_accesskit();
+        let painted = std::cell::Cell::new(None);
+        let clicks = std::cell::Cell::new(0_usize);
+        let icon = |_: &egui::Painter, rect: egui::Rect, _: egui::Color32| painted.set(Some(rect));
+        let run = |events| {
+            raw_frame(&ctx, egui::RawInput { events, focused: true, ..Default::default() }, |ui| {
+                scope(ui, |ui| {
+                    let response = painted_button(ui, "Position", &icon, Button::Enabled(enabled));
+                    registry::publish_target("test:painted", response.rect);
+                    if response.clicked() {
+                        clicks.set(clicks.get() + 1);
+                    }
+                });
+            })
+        };
+        run(vec![]);
+        let output = run(vec![]);
+        let rect = registry::rect_of("test:painted").unwrap();
+        let side = Tokens::get().control_height;
+        assert!((rect.width() - side).abs() < 0.5 && (rect.height() - side).abs() < 0.5, "enabled {enabled}: {rect:?}");
+        let inside = painted.get().unwrap_or_else(|| panic!("enabled {enabled}: the picture is painted"));
+        assert!(rect.contains_rect(inside) && inside.width() < rect.width(), "enabled {enabled}: {inside:?} in {rect:?}");
+        assert_eq!(registry::rect_of("dialog:button::Position"), Some(rect), "enabled {enabled}: its name is its handle");
+        let update = output.platform_output.accesskit_update.as_ref().unwrap();
+        let named = update.nodes.iter().find(|(_, node)| node.label() == Some("Position")).map(|(_, node)| node.clone());
+        let node = named.unwrap_or_else(|| panic!("enabled {enabled}: an accessible button named Position"));
+        assert_eq!((node.role(), node.is_disabled()), (egui::accesskit::Role::Button, !enabled));
+        run(pointer(rect.center(), true));
+        run(pointer(rect.center(), false));
+        assert_eq!(clicks.get(), usize::from(enabled), "enabled {enabled}");
+    }
+}
+
 #[test]
 fn positioned_shared_buttons_center_text_and_respect_disabled_clicks_in_both_themes() {
     use egui::{Pos2, RawInput, Rect, RichText, Shape, vec2};

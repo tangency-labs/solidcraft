@@ -730,7 +730,7 @@ fn right_click_opens_the_shared_menu_on_what_is_under_the_pointer() {
     h.frames(3);
     assert_eq!(picked(&h), [dimension], "the right-click selects the dimension under it");
     let rows = labels(&h);
-    assert_eq!(&rows[..2], ["Edit Text", "Delete"], "{rows:?}");
+    assert_eq!(&rows[..3], ["Edit Text", "Edit Dimension…", "Delete"], "{rows:?}");
     for row in ["Base View", "Dimension", "Center Mark", "Center Line", "Note", "Undo", "Redo"] {
         assert!(rows.iter().any(|label| label == row), "{row} is offered: {rows:?}");
     }
@@ -8343,4 +8343,388 @@ fn a_view_wholly_in_a_dash_gap_keeps_its_empty_view_selection_fallback() {
     let marks = Marks::of(&scene, 1, 0.01);
     assert!(marks.error.is_none());
     assert!(!marks.draws(1, ObjectKind::View), "no visible dash: selection still uses the view box");
+}
+
+/// The plate sheet's dimension, its text's centre on screen and the Edit Dimension window's title,
+/// for the window's tests (#32090).
+fn dimension_window_sheet() -> (Harness, u64, [f32; 2], String) {
+    let (mut h, _) = plate_sheet();
+    let id = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
+    let (centre, _) = text_of(&mut h, id);
+    let at = on_screen(centre.x, centre.y);
+    let title = tr!(h.app, "ui.drawing_dimension_window.title").to_owned();
+    (h, id, at, title)
+}
+
+fn dimension_record(h: &mut Harness, id: u64) -> Value {
+    h.app.run("drawing.dimension.inspect", json!({"dimension": solidcraft_engine::doc::ids::encode(id)})).unwrap()["record"].clone()
+}
+
+/// Type `text` into the Edit Dimension window's field `field` (`above`, `line` or `below`).
+fn type_in_dimension_window(h: &mut Harness, field: &str, text: &str) {
+    h.step(&json!({"click": {"handle": format!("dimension_window:{field}")}})).unwrap();
+    h.step(&json!({"text": text})).unwrap();
+    h.frames(3);
+}
+
+/// A dimension's menu offers Edit Dimension… beside Edit Text (#32090), and it opens the dimension's
+/// window in place of its options panel. A note's menu has no such row.
+#[test]
+fn a_dimensions_menu_opens_its_edit_dimension_window() {
+    let (mut h, id, at, title) = dimension_window_sheet();
+    h.step(&json!({"click": at, "button": "right"})).unwrap();
+    h.frames(3);
+    let rows = menu_labels(&h);
+    let edit = rows.iter().position(|row| row == "Edit Text").expect("Edit Text is offered");
+    assert_eq!(rows.get(edit + 1).map(String::as_str), Some("Edit Dimension…"), "beside Edit Text: {rows:?}");
+    crate::context_menu::pick(&mut h.app, "Edit Dimension…").unwrap();
+    h.frames(4);
+    assert!(crate::drawing_workspace::dimension_window::editing(&h.app), "the menu opens the window");
+    assert!(h.widget(&title).is_some(), "titled Edit Dimension");
+    assert!(!crate::drawing_workspace::inspector_visible(&h.app), "the options panel gives way to the window");
+    assert_eq!(dimension_record(&mut h, id)["override_text"], Value::Null, "opening it changes nothing");
+
+    h.step(&json!({"click": {"handle": "dialog:Cancel"}})).unwrap();
+    h.frames(3);
+    let note = h.app.run("drawing.note.add", json!({"anchor": {"sheet": "Sheet 1"}, "at": [300, 230], "content": "DEBURR"})).unwrap();
+    let note = solidcraft_engine::doc::ids::decode(note["note"].as_str().unwrap()).unwrap();
+    settle(&mut h);
+    let bounds = {
+        let sheet = crate::drawing_sheet_page::active_sheet(&h.app).unwrap();
+        let view = drawing_scene::extract(&mut h.app.session, sheet).unwrap();
+        view.objects.iter().find(|object| object.object == note).unwrap().bounds_mm
+    };
+    h.step(&json!({"click": on_screen((bounds.min.x + bounds.max.x) / 2.0, (bounds.min.y + bounds.max.y) / 2.0), "button": "right"})).unwrap();
+    h.frames(3);
+    let rows = menu_labels(&h);
+    assert!(!rows.iter().any(|row| row == "Edit Dimension…"), "a note has no Edit Dimension…: {rows:?}");
+}
+
+/// The window's Apply sends one `drawing.dimension.edit`, one undo step, and keeps the window; with
+/// nothing left to apply it sends nothing. OK sends what changed since and closes it. Cancel sends
+/// nothing (#32090).
+#[test]
+fn the_dimension_windows_apply_is_one_undo_step_and_ok_closes_it() {
+    let (mut h, id, _, title) = dimension_window_sheet();
+    crate::drawing_workspace::dimension_window::open(&mut h.app, id);
+    h.frames(4);
+    let undo = h.app.session.undo.len();
+    type_in_dimension_window(&mut h, "below", "EQS");
+    h.step(&json!({"click": {"handle": "dialog:Apply"}})).unwrap();
+    h.frames(3);
+    assert_eq!(dimension_record(&mut h, id)["override_text"], "{value}\nEQS", "the note goes under the number's line");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    assert!(crate::drawing_workspace::dimension_window::editing(&h.app) && h.widget(&title).is_some(), "Apply keeps the window");
+    h.step(&json!({"click": {"handle": "dialog:Apply"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "nothing left to apply sends nothing");
+
+    h.step(&json!({"click": {"handle": "dimension_window:decimals:arrow"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dimension_window:decimals:preset:3"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.frames(3);
+    let record = dimension_record(&mut h, id);
+    assert_eq!((record["decimals"].as_u64(), record["override_text"].as_str()), (Some(3), Some("{value}\nEQS")));
+    assert_eq!(h.app.session.undo.len(), undo + 2, "OK is one more undo step");
+    assert!(!crate::drawing_workspace::dimension_window::editing(&h.app) && h.widget(&title).is_none(), "OK closes the window");
+
+    crate::drawing_workspace::dimension_window::open(&mut h.app, id);
+    h.frames(4);
+    type_in_dimension_window(&mut h, "above", "2 HOLES");
+    h.step(&json!({"click": {"handle": "dialog:Cancel"}})).unwrap();
+    h.frames(3);
+    assert_eq!(dimension_record(&mut h, id)["override_text"], "{value}\nEQS", "Cancel sends nothing");
+    assert_eq!(h.app.session.undo.len(), undo + 2);
+    assert!(!crate::drawing_workspace::dimension_window::editing(&h.app), "Cancel closes the window");
+}
+
+/// The window's Gap to line can be changed (#32090): a gap picked from its list goes to the
+/// dimension through `drawing.dimension.edit` on Apply, one undo step, and the field then holds what
+/// was saved, so Apply again sends nothing.
+#[test]
+fn the_dimension_windows_gap_to_line_runs_the_edit() {
+    let (mut h, id, _, _) = dimension_window_sheet();
+    assert_eq!(dimension_record(&mut h, id).get("text_gap_mm"), None, "the usual gap, saved as no key");
+    crate::drawing_workspace::dimension_window::open(&mut h.app, id);
+    h.frames(4);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click": {"handle": "dimension_window:gap:arrow"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dimension_window:gap:preset:3"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:Apply"}})).unwrap();
+    h.frames(3);
+    assert_eq!(dimension_record(&mut h, id)["text_gap_mm"], json!(2.0), "the 2 mm preset");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    assert!(crate::drawing_workspace::dimension_window::editing(&h.app), "Apply keeps the window");
+    h.step(&json!({"click": {"handle": "dialog:Apply"}})).unwrap();
+    h.frames(3);
+    assert_eq!(h.app.session.undo.len(), undo + 1, "the field holds the gap saved: nothing left to apply");
+}
+
+/// The window's GD&T group (#32090) offers each of the 14 symbols, drawn, under its frame's name. A
+/// click puts the symbol's name in at the value line's caret (at its end while it has never had
+/// one), the caret then after it, so the next click and the next key follow it.
+#[test]
+fn the_gdt_group_inserts_each_symbols_token_at_the_caret() {
+    use solidcraft_engine::doc::drawing::dimension::symbol_name;
+    use solidcraft_engine::geom::gdt::Characteristic;
+    let (mut h, id, _, _) = dimension_window_sheet();
+    crate::drawing_workspace::dimension_window::open(&mut h.app, id);
+    h.frames(4);
+    for &c in Characteristic::ALL {
+        let handle = format!("dimension_window:gdt:{}", symbol_name(c));
+        let rect = crate::scenario::rect_of(&handle).unwrap_or_else(|| panic!("{handle} is drawn"));
+        let name = crate::drawing_workspace::gdt::name(c);
+        assert_eq!(crate::scenario::rect_of(&format!("dialog:button::{name}")), Some(rect), "{handle} is called {name}");
+    }
+    h.step(&json!({"click": {"handle": "dimension_window:gdt:position"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dimension_window:gdt:flatness"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"text": " TYP"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:Apply"}})).unwrap();
+    h.frames(3);
+    assert_eq!(dimension_record(&mut h, id)["override_text"], "{value}{position}{flatness} TYP", "each at the caret, in turn");
+}
+
+/// A GD&T symbol put in from the window (#32090) goes to the dimension through one
+/// `drawing.dimension.edit` on Apply, one undo step, as its frame's name; the preview and the sheet
+/// draw it with strokes, and its mark is in no text.
+#[test]
+fn the_dimension_windows_gdt_symbol_runs_the_edit() {
+    let (mut h, id, _, _) = dimension_window_sheet();
+    crate::drawing_workspace::dimension_window::open(&mut h.app, id);
+    h.frames(4);
+    let undo = h.app.session.undo.len();
+    let strokes = |items: &[solidcraft_engine::geom::paper::Item]| {
+        items.iter().filter(|item| matches!(item, solidcraft_engine::geom::paper::Item::Stroke { .. })).count()
+    };
+    let before = strokes(&drawn_group(&mut h, id).items);
+    h.step(&json!({"click": {"handle": "dimension_window:gdt:position"}})).unwrap();
+    h.frames(3);
+    let shown = match crate::drawing_workspace::dimension_window::preview(&h.app) {
+        Some(Ok(scene)) => scene.groups.clone(),
+        other => panic!("a preview: {:?}", other.map(|shown| shown.map(|scene| scene.groups.len()))),
+    };
+    assert!(strokes(&shown[0].items) >= before + 3, "the preview draws position's strokes");
+    h.step(&json!({"click": {"handle": "dialog:Apply"}})).unwrap();
+    h.frames(3);
+    assert_eq!(dimension_record(&mut h, id)["override_text"], "{value}{position}", "its frame's name");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    let drawn = drawn_group(&mut h, id);
+    assert!(strokes(&drawn.items) >= before + 3, "the sheet draws position's strokes");
+    let marked = |text: &str| text.chars().any(|c| ('\u{FDD0}'..='\u{FDDD}').contains(&c));
+    assert!(!drawn.items.iter().any(|item| matches!(item, solidcraft_engine::geom::paper::Item::Text(run) if marked(&run.text))));
+}
+
+/// A double-click on a one-line dimension text still edits it where it is drawn; on a text of
+/// several lines, which that box can't hold, it opens the Edit Dimension window (#32090).
+#[test]
+fn a_double_click_on_a_multi_line_dimension_text_opens_its_window() {
+    let (mut h, id, at, _) = dimension_window_sheet();
+    h.step(&json!({"click": at, "double": true})).unwrap();
+    h.frames(4);
+    assert!(crate::dim_view::editing(), "a one-line text is edited in place");
+    assert!(!crate::drawing_workspace::dimension_window::editing(&h.app), "and opens no window");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(4);
+    assert!(!crate::dim_view::editing());
+
+    let encode = solidcraft_engine::doc::ids::encode;
+    h.app.run("drawing.dimension.edit", json!({"dimension": encode(id), "set": {"override_text": "2 HOLES\n{value}"}})).unwrap();
+    settle(&mut h);
+    let (centre, _) = text_of(&mut h, id);
+    h.step(&json!({"click": on_screen(centre.x, centre.y), "double": true})).unwrap();
+    h.frames(4);
+    assert!(!crate::dim_view::editing(), "a text of several lines isn't edited in place");
+    assert!(crate::drawing_workspace::dimension_window::editing(&h.app), "it opens the window");
+}
+
+/// The window's preview is what OK draws: item for item the group the sheet draws once the draft is
+/// saved (#32090).
+#[test]
+fn the_dimension_windows_preview_is_what_ok_draws() {
+    let (mut h, id, _, _) = dimension_window_sheet();
+    crate::drawing_workspace::dimension_window::open(&mut h.app, id);
+    h.frames(4);
+    type_in_dimension_window(&mut h, "above", "2 HOLES");
+    type_in_dimension_window(&mut h, "below", "BOTH SIDES");
+    let shown = match crate::drawing_workspace::dimension_window::preview(&h.app) {
+        Some(Ok(scene)) => scene.groups.clone(),
+        other => panic!("a preview: {:?}", other.map(|shown| shown.map(|scene| scene.groups.len()))),
+    };
+    let [shown] = &shown[..] else { panic!("one group: {}", shown.len()) };
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.frames(3);
+    assert_eq!(dimension_record(&mut h, id)["override_text"], "2 HOLES\n{value}\nBOTH SIDES");
+    assert_eq!(drawn_items(shown), drawn_items(&drawn_group(&mut h, id)), "the preview is what OK saved");
+}
+
+/// The window belongs to the app window it opened in, as a revision table's does (#20937). Another
+/// window showing the sheet draws no second copy and gives it no Esc; one showing a model doesn't
+/// close it (#32090).
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_dimension_window_stays_in_the_window_it_opened_in() {
+    let (mut h, id, _, title) = dimension_window_sheet();
+    let windows = other_windows(&mut h);
+    crate::drawing_workspace::dimension_window::open(&mut h.app, id);
+    h.frames(4);
+    assert!(h.widget(&title).is_some(), "the window opens in the main window");
+    for window in windows {
+        let editing = crate::view_windows::with_strip(&mut h.app, Some(window), |app| {
+            let tab = std::mem::replace(&mut app.ui.tab, crate::documents::view_workspace(app.docs.views.active().kind).into());
+            let editing = crate::drawing_workspace::dimension_window::editing(app);
+            app.ui.tab = tab;
+            Ok(editing)
+        })
+        .unwrap();
+        assert!(!editing, "window {window} gives it no Esc");
+        let (_, drawn) = paint_window(&mut h, window, &title);
+        assert!(!drawn, "window {window} draws no copy of it");
+    }
+    h.frames(2);
+    assert!(crate::drawing_workspace::dimension_window::editing(&h.app), "it is still open in the main window");
+    assert!(h.widget(&title).is_some(), "and drawn there");
+}
+
+/// With a number's list open in the window, Esc closes the list and leaves the window; the next Esc
+/// closes the window, sending nothing (#32090).
+#[test]
+fn escape_closes_the_dimension_windows_list_before_the_window() {
+    let (mut h, id, _, _) = dimension_window_sheet();
+    crate::drawing_workspace::dimension_window::open(&mut h.app, id);
+    h.frames(4);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"click": {"handle": "dimension_window:text_height:arrow"}})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::rect_of("dimension_window:text_height:list").is_some(), "the list opens");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::rect_of("dimension_window:text_height:list").is_none(), "Esc closes the list");
+    assert!(crate::drawing_workspace::dimension_window::editing(&h.app), "and leaves the window");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(3);
+    assert!(!crate::drawing_workspace::dimension_window::editing(&h.app), "the next Esc closes the window");
+    assert_eq!(h.app.session.undo.len(), undo, "sending nothing");
+}
+
+/// The plate's sheet with two Ø6 holes through it at x = 30 and x = 60 (z = 10), and on its front
+/// view one dimension of `kind` from the plate's bottom front corner through the holes' centres: a
+/// `chain`, a `baseline` set or an `ordinate` set. Its id, and its first member's text centre on
+/// screen (#32090).
+fn member_set_sheet(kind: &str) -> (Harness, u64, [f32; 2]) {
+    let (mut h, front) = plate_sheet();
+    crate::drawing_workspace::enter(&mut h.app, false).unwrap();
+    for x in [30, 60] {
+        let cut = json!({"radius": 3, "height": 100, "base": [x, -10, 10], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": format!("Hole {x}")});
+        h.app.run("solid.cylinder", cut).unwrap();
+    }
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    // A point on each hole's rim at 45°, away from where its edges meet.
+    let rim = |x: f64| {
+        let off = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+        json!({"centre": [x + off, 0.0, 10.0 + off]})
+    };
+    let (corner, targets) = (json!([0, 0, 0]), json!([rim(30.0), rim(60.0)]));
+    let kind = match kind {
+        "chain" => json!({"chain": {"points": [corner, rim(30.0), rim(60.0)], "direction": "horizontal"}}),
+        "baseline" => json!({"baseline": {"origin": corner, "targets": targets, "direction": "horizontal"}}),
+        _ => json!({"ordinate": {"origin": corner, "targets": targets, "direction": "horizontal"}}),
+    };
+    let added = h.app.run("drawing.dimension.add", json!({"view": front, "kind": kind})).unwrap();
+    let id = solidcraft_engine::doc::ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    settle(&mut h);
+    let (centre, _) = text_of(&mut h, id);
+    (h, id, on_screen(centre.x, centre.y))
+}
+
+/// A right-click on a member of a chain, a baseline set or an ordinate set offers Edit Dimension…
+/// too, and it opens the window of the whole chain or set (#32090). There is no text to edit, as each
+/// member shows its own number, and the window says so; an ordinate set has no Gap to line. The
+/// precision and the gap it applies reach every member through one `drawing.dimension.edit`, one
+/// undo step, which one Undo takes back.
+#[test]
+fn a_chain_or_a_sets_member_opens_the_edit_dimension_window_for_the_whole_set() {
+    for kind in ["chain", "baseline", "ordinate"] {
+        let (mut h, id, at) = member_set_sheet(kind);
+        let members = tr!(h.app, "ui.drawing_dimension_window.members").to_owned();
+        h.step(&json!({"click": at, "button": "right"})).unwrap();
+        h.frames(3);
+        let rows = menu_labels(&h);
+        assert!(rows.iter().any(|row| row == "Edit Dimension…"), "{kind}: {rows:?}");
+        assert!(!rows.iter().any(|row| row == "Edit Text"), "{kind}: no Edit Text, which would open the same window: {rows:?}");
+        crate::context_menu::pick(&mut h.app, "Edit Dimension…").unwrap();
+        h.frames(4);
+        assert!(crate::drawing_workspace::dimension_window::editing(&h.app), "{kind}: the menu opens the window");
+        assert!(h.widget(&members).is_some(), "{kind}: the window says why it has no text");
+        for field in ["above", "line", "below", "gdt:position"] {
+            assert_eq!(crate::scenario::rect_of(&format!("dimension_window:{field}")), None, "{kind}: no {field}");
+        }
+        let gap = kind != "ordinate";
+        assert_eq!(crate::scenario::rect_of("dimension_window:gap:arrow").is_some(), gap, "{kind}: Gap to line");
+        assert!(matches!(crate::drawing_workspace::dimension_window::preview(&h.app), Some(Ok(_))), "{kind}: the preview draws it");
+
+        let (before, undo) = (dimension_record(&mut h, id), h.app.session.undo.len());
+        h.step(&json!({"click": {"handle": "dimension_window:decimals:arrow"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dimension_window:decimals:preset:3"}})).unwrap();
+        h.frames(3);
+        if gap {
+            h.step(&json!({"click": {"handle": "dimension_window:gap:arrow"}})).unwrap();
+            h.frames(3);
+            h.step(&json!({"click": {"handle": "dimension_window:gap:preset:3"}})).unwrap();
+            h.frames(3);
+        }
+        h.step(&json!({"click": {"handle": "dialog:Apply"}})).unwrap();
+        h.frames(3);
+        let read = h.app.run("drawing.dimension.inspect", json!({"dimension": solidcraft_engine::doc::ids::encode(id)})).unwrap();
+        assert_eq!(read["record"]["decimals"], json!(3), "{kind}: {read}");
+        assert_eq!(read["record"].get("text_gap_mm"), gap.then_some(&json!(2.0)), "{kind}: {read}");
+        assert_eq!(read["record"].get("override_text"), None, "{kind}: still no text of its own");
+        let texts: Vec<&str> = read["members"].as_array().into_iter().flatten().filter_map(|member| member["text"].as_str()).collect();
+        assert!(texts.len() >= 2 && texts.iter().all(|text| text.ends_with(".000")), "{kind}: every member shows 3 decimals: {texts:?}");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{kind}: in one undo step");
+
+        h.app.run("edit.undo", json!({})).unwrap();
+        h.frames(3);
+        assert_eq!(dimension_record(&mut h, id), before, "{kind}: one Undo takes it all back");
+        h.step(&json!({"click": {"handle": "dialog:Cancel"}})).unwrap();
+        h.frames(3);
+        assert!(!crate::drawing_workspace::dimension_window::editing(&h.app), "{kind}: Cancel closes the window");
+    }
+}
+
+/// A double-click on a member of a chain, a baseline set or an ordinate set opens the same Edit
+/// Dimension window as its menu's Edit Dimension…, for the whole chain or set, not its options in the
+/// right panel (#32091): a member has no text of its own to edit where it is drawn. What OK applies
+/// reaches the chain or set, in one undo step.
+#[test]
+fn a_double_click_on_a_chain_or_a_sets_member_opens_the_edit_dimension_window() {
+    for kind in ["chain", "baseline", "ordinate"] {
+        let (mut h, id, at) = member_set_sheet(kind);
+        let members = tr!(h.app, "ui.drawing_dimension_window.members").to_owned();
+        h.step(&json!({"click": at, "double": true})).unwrap();
+        h.frames(4);
+        assert!(!crate::dim_view::editing(), "{kind}: no text box opens");
+        assert!(crate::drawing_workspace::dimension_window::editing(&h.app), "{kind}: the double-click opens the window");
+        assert!(h.widget(&members).is_some(), "{kind}: the window of the whole chain or set");
+        assert!(!crate::drawing_workspace::inspector_visible(&h.app), "{kind}: not the options panel");
+
+        let undo = h.app.session.undo.len();
+        h.step(&json!({"click": {"handle": "dimension_window:decimals:arrow"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dimension_window:decimals:preset:3"}})).unwrap();
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+        h.frames(3);
+        assert!(!crate::drawing_workspace::dimension_window::editing(&h.app), "{kind}: OK closes the window");
+        assert_eq!(dimension_record(&mut h, id)["decimals"], json!(3), "{kind}: OK edits the chain or set");
+        assert_eq!(h.app.session.undo.len(), undo + 1, "{kind}: in one undo step");
+    }
 }

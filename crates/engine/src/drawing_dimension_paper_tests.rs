@@ -1,9 +1,11 @@
 use cad_geom::det::DetMath;
 use cad_values::{Plane, Vec3};
-use solidcraft_doc::drawing::dimension::{Member, ModelEdge, ModelFace, ModelPoint, Silhouette, Status};
+use solidcraft_doc::drawing::dimension::{Member, ModelEdge, ModelFace, ModelPoint, Silhouette, Status, symbol_name, text_shown};
+use solidcraft_doc::drawing::dimension::{text_with_fields, text_with_quantity};
 use solidcraft_doc::drawing::flat_ref::FlatRef;
 use solidcraft_doc::drawing::measure::{Measured, Reading, SilhouetteSide};
 use solidcraft_geom::Aabb2;
+use solidcraft_geom::cell::Source as FieldSource;
 use solidcraft_geom::drawing_view::{NamedView, Scale};
 use solidcraft_geom::paper::Scene;
 use solidcraft_geom::paper::line::LineGroup;
@@ -28,6 +30,7 @@ fn dimension(kind: DimensionKind, offset_mm: f64, text: TextPlace) -> Dimension 
         decimals: 2,
         override_text: None,
         text_height: None,
+        text_gap_mm: None,
         length_format: None,
         first_end: None,
         second_end: None,
@@ -1601,6 +1604,35 @@ fn iso_129_1_stacked_deviations_and_limits_lay_out_in_smaller_stacked_runs() {
     scene.validate().unwrap();
 }
 
+/// A text's lines above and below its value's line (#32090) stay lines of their own beside stacked
+/// deviations or limits: only the value's line stacks, its nominal between the upper and the lower
+/// deviation, the note above all of it and the note below under it, each line starting where the
+/// nominal does; and the text's box holds every line.
+#[test]
+fn notes_above_and_below_stand_outside_a_stacked_tolerance() {
+    use solidcraft_doc::drawing::dimension::ResolvedTolerance;
+
+    let d = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
+    let points = [[0.0, 0.0], [40.0, 0.0]];
+    let stacked = |before: &str, after: &str| Resolved {
+        tolerance: Some(ResolvedTolerance::Stacked { before: before.into(), upper: "+0.20".into(), lower: "−0.10".into(), after: after.into() }),
+        ..read(&points, &format!("{before} +0.20/−0.10{after}"))
+    };
+    let alone = laid(&d, &stacked("40.00", ""), &view_at("1:1")).unwrap();
+    let noted = laid(&d, &stacked("NOTE A\n40.00", "TYP\nNOTE B"), &view_at("1:1")).unwrap();
+    let texts = runs(&noted.group);
+    let at = |text: &str| texts.iter().find(|run| run.text == text).map(|run| run.origin).unwrap_or_else(|| panic!("no {text}: {texts:?}"));
+    let (above, nominal, upper, lower, typ, below) = (at("NOTE A"), at("40.00"), at("+0.20"), at("−0.10"), at("TYP"), at("NOTE B"));
+    assert!(above.y > upper.y && upper.y > nominal.y && nominal.y > lower.y && lower.y > below.y, "{texts:?}");
+    assert!(close(typ.y, nominal.y) && typ.x > upper.x, "the words after the value stay on its line: {texts:?}");
+    assert!(close(above.x, nominal.x) && close(below.x, nominal.x), "{texts:?}");
+    let height = |on: &OnPaper| on.layout.text_boxes[0][3].dist(on.layout.text_boxes[0][0]);
+    assert!(height(&noted) > height(&alone) + 2.0 * TEXT_MM, "two lines more: {} and {}", height(&noted), height(&alone));
+    let mut scene = Scene::new(Vec2::new(420.0, 297.0), vec![noted.group]);
+    scene.add_fonts(noted.fonts);
+    scene.validate().unwrap();
+}
+
 /// A drag keeps the first side, positive then negative, whose offset is on it ([`side_of`]: -0.0 is on
 /// the positive side), and is refused when neither is.
 #[test]
@@ -1802,4 +1834,290 @@ fn linear_extension_lines_clear_edge_on_rim_reach_with_gap() {
     .unwrap();
     let exts: Vec<&Vec<Vec2>> = on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).map(|(_, l)| l).collect();
     assert!(close(exts[0][0].y, SIZES.gap), "parallel reach ignored: {:?}", exts[0][0]);
+}
+
+/// A length, an angle and a diameter, each with what it measures and its text.
+fn gap_cases() -> Vec<(DimensionKind, Vec<[f64; 2]>, &'static str)> {
+    vec![
+        (length(LinearDirection::Horizontal), vec![[0.0, 0.0], [40.0, 0.0]], "40.00"),
+        (
+            DimensionKind::Angle { a: edge(), b: edge(), reading: Reading::Projected, other_side: false },
+            vec![[0.0, 0.0], [30.0, 0.0], [0.0, 0.0], [20.0, 20.0]],
+            "45.00\u{b0}",
+        ),
+        (DimensionKind::Radial { edge: edge(), diameter: true }, vec![[0.0, 0.0], [6.0, 0.0], [-6.0, 0.0], [6.0, 0.0]], "\u{d8}12.00"),
+    ]
+}
+
+/// A dimension that sets no text gap draws item for item as one that sets the gap every dimension
+/// keeps, 1 mm, on each kind and in both text directions: a drawing saved before a dimension could
+/// set its own gap draws as it did (#32090).
+#[test]
+fn a_dimension_without_its_own_text_gap_draws_as_one_at_the_usual_gap() {
+    assert!(close(GAP_MM, 1.0) && close(SIZES.gap, 1.0), "the gaps every drawing was drawn with");
+    for (kind, points, text) in gap_cases() {
+        let r = read(&points, text);
+        let follows = dimension(kind, 10.0, TextPlace::Centred);
+        let own = Dimension { text_gap_mm: Some(1.0), ..follows.clone() };
+        for direction in [TextDirection::Aligned, TextDirection::Unidirectional] {
+            let a = laid_as(&follows, &r, &view_at("1:1"), 0.0, direction).unwrap();
+            let b = laid_as(&own, &r, &view_at("1:1"), 0.0, direction).unwrap();
+            assert_eq!(a.group, b.group, "{text} {direction:?}");
+            assert_eq!(a.layout, b.layout, "{text} {direction:?}");
+        }
+    }
+}
+
+/// A dimension's own text gap never moves its extension lines: they keep their gap from what they
+/// measure, on each kind and in both text directions. Above an unbroken line only the text moves,
+/// by the gap's change (#32090).
+#[test]
+fn a_dimensions_text_gap_moves_its_text_and_never_its_extension_lines() {
+    let extensions = |on: &OnPaper| on.layout.lines.iter().filter(|(role, _)| *role == LineRole::Extension).cloned().collect::<Vec<_>>();
+    for (kind, points, text) in gap_cases() {
+        let r = read(&points, text);
+        let at = |gap, direction| {
+            let d = Dimension { text_gap_mm: Some(gap), ..dimension(kind.clone(), 10.0, TextPlace::Centred) };
+            laid_as(&d, &r, &view_at("1:1"), 0.0, direction).unwrap()
+        };
+        for direction in [TextDirection::Aligned, TextDirection::Unidirectional] {
+            assert_eq!(extensions(&at(1.0, direction)), extensions(&at(5.0, direction)), "{text} {direction:?}");
+        }
+    }
+    let r = read(&[[0.0, 0.0], [40.0, 0.0]], "40.00");
+    let at = |gap| {
+        laid(&Dimension { text_gap_mm: Some(gap), ..dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred) }, &r, &view_at("1:1"))
+            .unwrap()
+    };
+    let (near, far) = (at(1.0), at(5.0));
+    assert_eq!(extensions(&near).len(), 2);
+    assert_eq!((&near.layout.lines, &near.layout.arrows), (&far.layout.lines, &far.layout.arrows));
+    assert_eq!(near.layout.painted_dimension_lines, far.layout.painted_dimension_lines);
+    let (a, b) = (near.layout.text_boxes[0], far.layout.text_boxes[0]);
+    assert!(a.iter().zip(&b).all(|(p, q)| close(q.x, p.x) && close(q.y, p.y + 4.0)), "4 mm higher: {a:?} {b:?}");
+}
+
+/// A dimension's text `template` as the drawing shows it, `number` for `{value}`: a GD&T symbol's
+/// token is its mark ([`text_shown`]).
+fn shown(template: &str, number: &str) -> String {
+    text_shown(template, Some(number))
+}
+
+/// The last `n` items of `group`: a text's GD&T symbols are drawn after its runs.
+fn last(group: &Group, n: usize) -> &[Item] {
+    &group.items[group.items.len() - n..]
+}
+
+/// `item`'s numbers in order (a stroke's width and whether it closes, then each piece's points,
+/// radius and angles; a fill's pieces), to compare drawings within a tolerance.
+fn numbers(item: &Item) -> Vec<f64> {
+    let piece = |seg: &Seg2| match *seg {
+        Seg2::Line { a, b } => vec![a.x, a.y, b.x, b.y],
+        Seg2::Arc { center, radius, start, sweep } => vec![center.x, center.y, radius, start, sweep],
+        _ => vec![f64::NAN],
+    };
+    match item {
+        Item::Stroke { path, closed, width_mm, .. } => {
+            [*width_mm, f64::from(u8::from(*closed))].into_iter().chain(path.iter().flat_map(piece)).collect()
+        }
+        Item::Fill { region } => std::iter::once(&region.outer).chain(&region.holes).flat_map(|l| l.segs.iter().flat_map(piece)).collect(),
+        _ => vec![f64::NAN],
+    }
+}
+
+/// Whether `a` and `b` are the same items, number for number within 1e-9.
+fn same_items(a: &[Item], b: &[Item]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            let (a, b) = (numbers(a), numbers(b));
+            a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| close(*x, *y))
+        })
+}
+
+/// The box round `items`' strokes and fills.
+fn ink_box(items: &[Item]) -> Aabb2 {
+    let segs = |item: &Item| match item {
+        Item::Stroke { path, .. } => path.clone(),
+        Item::Fill { region } => region.outer.segs.clone(),
+        _ => Vec::new(),
+    };
+    items.iter().flat_map(segs).fold(Aabb2::EMPTY, |all, seg| all.union(&seg.bounds()))
+}
+
+/// The middle of a box.
+fn middle(b: &Aabb2) -> Vec2 {
+    (b.min + b.max) * 0.5
+}
+
+/// Each of the 14 GD&T symbols, alone in a dimension's text at 3.5 mm (#32090), is its feature
+/// control frame's symbol item for item ([`gdt::symbol`] at that height), moved to its text's
+/// place: its square from the text box's start, centred half a capital above the baseline, its lines
+/// 0.35 mm wide. No text run holds a symbol's mark, beside words either.
+#[test]
+fn a_gdt_symbol_in_dimension_text_is_the_frames_strokes_at_its_text_height() {
+    let d = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
+    let points = [[0.0, 0.0], [80.0, 0.0]];
+    for c in Characteristic::ALL.iter().copied() {
+        let on = laid(&d, &read(&points, &shown(&format!("{{{}}}", symbol_name(c)), "80.00")), &view_at("1:1")).unwrap();
+        assert!(on.why.is_none() && runs(&on.group).is_empty(), "{c:?}: {:?} {:?}", on.why, runs(&on.group));
+        assert_eq!(on.layout.text_boxes.len(), 1, "{c:?}: {:?}", on.layout);
+        let [start, end, ..] = on.layout.text_boxes[0];
+        assert!(close(end.x - start.x, 2.0 * TEXT_MM) && close(end.y, start.y), "{c:?}: the frame's square wide: {start:?} {end:?}");
+        let frame = gdt::symbol(c, Style { text_height_mm: TEXT_MM }).unwrap();
+        let by = start - Vec2::new(0.0, TEXT_MM * 0.5);
+        let want = crate::drawing_scene::moved(&Group { object: 0, kind: ObjectKind::Dimension, items: frame.items }, by).items;
+        let drawn = last(&on.group, want.len());
+        assert!(same_items(drawn, &want), "{c:?}: {drawn:?} for {want:?}");
+        assert!(drawn.iter().all(|item| !matches!(item, Item::Stroke { width_mm, .. } if !close(*width_mm, 0.35))), "{c:?}: h/10");
+    }
+    let on = laid(&d, &read(&points, &shown("{position} {value} {total_runout}", "80.00")), &view_at("1:1")).unwrap();
+    let texts: Vec<&str> = runs(&on.group).iter().map(|run| run.text.as_str()).collect();
+    assert!(on.why.is_none() && !texts.is_empty(), "{:?} {texts:?}", on.why);
+    assert!(texts.iter().all(|text| !text.chars().any(|c| ('\u{FDD0}'..='\u{FDDD}').contains(&c))), "no run holds a mark: {texts:?}");
+}
+
+/// A text height outside the frame's lettering range (1.8 to 20 mm), still a dimension's (1 to 50),
+/// scales the symbol and never refuses it: perpendicularity's upright stroke stands from the
+/// baseline to the capitals' height, its lines a tenth of that wide, its square 2 × the height.
+#[test]
+fn a_symbol_below_or_above_the_frames_lettering_range_is_scaled_not_refused() {
+    let d = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
+    let r = read(&[[0.0, 0.0], [80.0, 0.0]], &shown("{perpendicularity}", "80.00"));
+    for cap in [1.0, 1.79, 1.8, 20.0, 20.01, 50.0] {
+        let fonts = PaperFonts::new("", "en", true);
+        let on = paper_group(
+            &d,
+            &r,
+            &view_at("1:1"),
+            0.0,
+            None,
+            LineGroup::DEFAULT,
+            [EndStyle::default(); 2],
+            TextDirection::Aligned,
+            &fonts,
+            ViewShape::default(),
+            cap,
+        )
+        .unwrap();
+        assert!(on.why.is_none(), "{cap}: {:?}", on.why);
+        let [start, end, ..] = on.layout.text_boxes[0];
+        assert!(close(start.dist(end), 2.0 * cap), "{cap}: {start:?} {end:?}");
+        let marks = last(&on.group, 2);
+        let ink = ink_box(marks);
+        assert!(close(ink.min.y, start.y) && close(ink.max.y, start.y + cap), "{cap}: ink {ink:?} from {start:?}");
+        assert!(marks.iter().all(|item| matches!(item, Item::Stroke { width_mm, .. } if close(*width_mm, cap / 10.0))), "{cap}: {marks:?}");
+    }
+}
+
+/// A symbol turns with its text: aligned along a line at 0, 45, 90 and 135 degrees (and upright,
+/// reading from the right) and level on views turned that far, its ink's middle stays one capital
+/// along the text box from its start and half a capital up.
+#[test]
+fn a_symbol_turns_with_its_text_at_0_45_90_and_135_degrees() {
+    let s = FRAC_1_SQRT_2;
+    let d = dimension(length(LinearDirection::Aligned), 10.0, TextPlace::Centred);
+    let text = shown("{position}", "80.00");
+    let at_its_place = |on: &OnPaper, case: &str| {
+        let [start, end, ..] = on.layout.text_boxes[0];
+        let dir = (end - start).normalized().unwrap();
+        let want = start + dir * TEXT_MM + dir.perp() * (TEXT_MM * 0.5);
+        let got = middle(&ink_box(last(&on.group, 3)));
+        assert!(got.dist(want) < 1e-9, "{case}: {got:?} for {want:?}");
+    };
+    for points in
+        [[[0.0, 0.0], [80.0, 0.0]], [[0.0, 0.0], [80.0, 80.0]], [[0.0, 0.0], [0.0, 80.0]], [[80.0, 0.0], [0.0, 80.0]], [[0.0, 80.0], [0.0, 0.0]]]
+    {
+        let on = laid(&d, &read(&points, &text), &view_at("1:1")).unwrap();
+        at_its_place(&on, &format!("aligned {points:?}"));
+    }
+    for rotation in [0.0, 45.0, 90.0, 135.0] {
+        let on = laid_as(&d, &read(&[[0.0, 0.0], [80.0 * s, 80.0 * s]], &text), &view_at("1:1"), rotation, TextDirection::Unidirectional).unwrap();
+        let [start, end, ..] = on.layout.text_boxes[0];
+        assert!(close(end.y, start.y), "unidirectional at {rotation}: level");
+        at_its_place(&on, &format!("unidirectional at {rotation}"));
+    }
+}
+
+/// A symbol at the start or the end of a text widens its box by its square (2 × the capitals), the
+/// words starting after a symbol before them; a text of a symbol alone has a box all the same. The
+/// arrows fit by the wider box: inside just past the span that holds it, outside just short.
+#[test]
+fn a_symbol_at_the_start_or_end_or_alone_widens_the_text_box_by_its_advance() {
+    let d = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
+    let points = [[0.0, 0.0], [80.0, 0.0]];
+    let width = |on: &OnPaper| on.layout.text_boxes[0][1].x - on.layout.text_boxes[0][0].x;
+    let words = measured("80.00");
+    for template in ["{position}{value}", "{value}{flatness}"] {
+        let on = laid(&d, &read(&points, &shown(template, "80.00")), &view_at("1:1")).unwrap();
+        assert!(on.why.is_none() && on.layout.text_boxes.len() == 1, "{template}: {:?}", on.why);
+        assert!(close(width(&on), words + 2.0 * TEXT_MM), "{template}: {}", width(&on));
+        let run = runs(&on.group)[0];
+        let from = if template.starts_with("{position}") { 2.0 * TEXT_MM } else { 0.0 };
+        assert!(close(run.origin.x - on.layout.text_boxes[0][0].x, from), "{template}: {:?}", run.origin);
+    }
+    let alone = laid(&d, &read(&points, &shown("{position}", "80.00")), &view_at("1:1")).unwrap();
+    assert!(alone.layout.text_boxes.len() == 1 && close(width(&alone), 2.0 * TEXT_MM), "{:?}", alone.layout);
+    let outside = |span: f64| {
+        let on = laid(&d, &read(&[[0.0, 0.0], [span, 0.0]], &shown("{position}{value}", "80.00")), &view_at("1:1")).unwrap();
+        parts(&on.group).0.iter().flatten().any(|p| p.x < -1.0 || p.x > span + 1.0)
+    };
+    let fits = words + 2.0 * TEXT_MM + 2.0 * SIZES.gap + 2.0 * SIZES.arrow;
+    assert!(!outside(fits + 0.01) && outside(fits - 0.01), "the arrows flip at {fits}");
+}
+
+/// A symbol beside a stacked tolerance stays on the value's line: one before the nominal stands
+/// level with it, half a capital up, before it; one after the stack likewise, after the stack; the
+/// notes above and below stay lines of their own (#32090).
+#[test]
+fn a_symbol_beside_a_stacked_tolerance_stays_on_the_value_line() {
+    let d = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
+    let points = [[0.0, 0.0], [40.0, 0.0]];
+    let (position, flatness) = (shown("{position}", ""), shown("{flatness}", ""));
+    let (before, after) = (format!("NOTE A\n{position} 40.00"), format!(" {flatness}\nNOTE B"));
+    let stacked = Resolved {
+        tolerance: Some(ResolvedTolerance::Stacked { before: before.clone(), upper: "+0.20".into(), lower: "−0.10".into(), after: after.clone() }),
+        ..read(&points, &format!("{before} +0.20/−0.10{after}"))
+    };
+    let on = laid(&d, &stacked, &view_at("1:1")).unwrap();
+    assert!(on.why.is_none(), "{:?}", on.why);
+    let texts = runs(&on.group);
+    let at = |text: &str| texts.iter().find(|run| run.text.trim() == text).map(|run| run.origin).unwrap_or_else(|| panic!("no {text}: {texts:?}"));
+    let (above, nominal, upper, below) = (at("NOTE A"), at("40.00"), at("+0.20"), at("NOTE B"));
+    // Position's three strokes, then flatness's one, after every run.
+    let marks = last(&on.group, 4);
+    let (p, f) = (middle(&ink_box(&marks[..3])), middle(&ink_box(&marks[3..])));
+    assert!(close(p.y, nominal.y + TEXT_MM * 0.5) && close(f.y, nominal.y + TEXT_MM * 0.5), "on the value's line: {p:?} {f:?} {nominal:?}");
+    assert!(p.x < nominal.x && f.x > upper.x, "before the nominal and after the stack: {p:?} {f:?}");
+    assert!(above.y > p.y && below.y < nominal.y, "the notes stay lines of their own: {texts:?}");
+    let mut scene = Scene::new(Vec2::new(420.0, 297.0), vec![on.group]);
+    scene.add_fonts(on.fonts);
+    scene.validate().unwrap();
+}
+
+/// One text holding a field of its sheet, `{qty}` and a GD&T symbol together (#32090) is drawn in
+/// the order written: the field's value and the count as words, then the symbol's own strokes,
+/// then the number, each after the one before it along the line.
+#[test]
+fn a_field_a_count_and_a_symbol_in_one_dimension_text_are_drawn_in_order() {
+    let field = |source: FieldSource, key: &str| match (source, key) {
+        (FieldSource::Sheet, "number") => "2".to_owned(),
+        _ => String::new(),
+    };
+    let template = "SHEET {sheet.number} {qty}X {position} {value}";
+    let text = shown(&text_with_quantity(&text_with_fields(template, field), Some(4)), "80.00");
+    let d = dimension(length(LinearDirection::Horizontal), 10.0, TextPlace::Centred);
+    let on = laid(&d, &read(&[[0.0, 0.0], [80.0, 0.0]], &text), &view_at("1:1")).unwrap();
+    assert!(on.why.is_none() && on.layout.text_boxes.len() == 1, "{:?} {:?}", on.why, on.layout);
+    let mut texts = runs(&on.group);
+    texts.sort_by(|a, b| a.origin.x.total_cmp(&b.origin.x));
+    let words: Vec<&str> = texts.iter().flat_map(|run| run.text.split_whitespace()).collect();
+    assert_eq!(words, ["SHEET", "2", "4X", "80.00"], "the field's value, the count, then the number");
+    let frame = gdt::symbol(Characteristic::Position, Style { text_height_mm: TEXT_MM }).unwrap();
+    let marks = last(&on.group, frame.items.len());
+    assert!(marks.iter().all(|item| matches!(item, Item::Stroke { width_mm, .. } if close(*width_mm, 0.35))), "the frame's strokes: {marks:?}");
+    let ink = ink_box(marks);
+    let at = |words: &str| texts.iter().find(|run| run.text.contains(words)).unwrap_or_else(|| panic!("no {words}: {texts:?}"));
+    let (count, number) = (at("4X"), at("80.00"));
+    assert!(count.origin.x + count.reach() <= ink.min.x + 1e-9, "the symbol after the count: {ink:?} {count:?}");
+    assert!(ink.max.x <= number.origin.x + 1e-9, "and before the number: {ink:?} {number:?}");
 }

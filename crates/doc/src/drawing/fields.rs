@@ -208,6 +208,22 @@ pub fn unknown_field(content: &Content) -> Option<String> {
     content.0.iter().find_map(unknown)
 }
 
+/// The field a text written on a sheet names as `source.key` (`sheet.number`,
+/// `component.properties.Finish`): any source of [`Source`] but a placed symbol's prompt and a table's
+/// row, which a text on a sheet has none of, and a key that source has ([`has_key`]). Otherwise why
+/// not, naming what it can't read.
+pub fn sheet_field(name: &str) -> std::result::Result<(Source, &str), String> {
+    let (source, key) = name.split_once('.').ok_or_else(|| format!("`{name}` names no field: a field is written `source.key`"))?;
+    let readable = serde_json::from_value::<Source>(serde_json::Value::String(source.to_owned()))
+        .ok()
+        .filter(|source| !matches!(source, Source::Prompt | Source::Row));
+    let source = readable.ok_or_else(|| format!("a text on a sheet reads the fields of its drawing, not `{source}`"))?;
+    match no_field(source, key) {
+        Some(why) => Err(why),
+        None => Ok((source, key)),
+    }
+}
+
 /// Whether `block` has a text cell `name`: what a sheet's override may name.
 pub fn overridable(block: Option<&TitleBlock>, name: &str) -> bool {
     block.is_some_and(|block| block.cells.iter().any(|cell| cell.name == name && matches!(cell.kind, CellKind::Text(_))))

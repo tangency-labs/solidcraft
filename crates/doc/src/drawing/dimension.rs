@@ -80,11 +80,15 @@ use super::measure::{self, AngleFrom, Cone, Cylinder, LinearDirection, Measured,
 use cad_values::{Plane, Seg2, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
 use solidcraft_geom::drawing_view::{Invalid, is_paper_coordinate};
+use solidcraft_geom::gdt::Characteristic;
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::record::brep::{Curve, Frame};
 
+use solidcraft_geom::cell::{Content, Part, Source as FieldSource};
+
 use super::coverage::{edge_makers, face_maker};
+use super::fields;
 use super::flat_ref::{self, FlatFeatures, FlatPlace, FlatRef};
 use super::length_format::{LengthFormat, fractional_inches, rounded_to_fraction};
 use super::view::{MAX_BODY_BYTES, ResolvedView, ViewKind};
@@ -215,17 +219,167 @@ fn profiled_label(kind: LabelKind, value: f64, units: &str, decimals: u8, format
 /// its own: with its R or diameter sign, in the drawing's units, with the dimension's decimals.
 pub const VALUE_TOKEN: &str = "{value}";
 
-/// A piece of a dimension's text ([`Dimension::override_text`]): words as they are, or the
-/// measured number.
+/// The token of a dimension's text that stands for how many holes alike it measures (#32090): the
+/// count [`super::hole_callout::resolve`] gives the hole, the number alone, so the text says where
+/// it goes (`{qty}× {value}`, `{value} ({qty}X)`).
+pub const QUANTITY_TOKEN: &str = "{qty}";
+
+/// The names of the tokens a dimension's text can hold, as a template field takes them: `value`
+/// ([`VALUE_TOKEN`]), `qty` ([`QUANTITY_TOKEN`]), then each GD&T characteristic's symbol (#32090),
+/// by the name a feature control frame saves it under, in [`Characteristic::ALL`]'s order
+/// ([`symbol_name`]). A field's name (`sheet.number`) is no fixed name: [`is_text_token`] checks it,
+/// and takes these too.
+pub const TEXT_TOKENS: &[&str] = &[
+    "value",
+    "qty",
+    "straightness",
+    "flatness",
+    "roundness",
+    "cylindricity",
+    "line_profile",
+    "surface_profile",
+    "parallelism",
+    "perpendicularity",
+    "angularity",
+    "position",
+    "concentricity",
+    "symmetry",
+    "circular_runout",
+    "total_runout",
+];
+
+/// How many of [`TEXT_TOKENS`] come before the GD&T symbols' names.
+const SYMBOLS_FROM: usize = 2;
+
+/// The first of the marks a shown text holds a GD&T symbol by ([`shown_pieces`]): U+FDD0, the first
+/// of the noncharacters Unicode keeps for a program's own use, which no font draws. Each symbol's
+/// mark is this plus its place in [`Characteristic::ALL`].
+const FIRST_MARK: u32 = 0xFDD0;
+
+/// The characteristic whose symbol a dimension's text names `{name}` by, if any.
+fn symbol_named(name: &str) -> Option<Characteristic> {
+    let at = TEXT_TOKENS.iter().skip(SYMBOLS_FROM).position(|token| *token == name)?;
+    Characteristic::ALL.get(at).copied()
+}
+
+/// The name a dimension's text holds `characteristic`'s symbol by (`flatness` for `{flatness}`): the
+/// name its feature control frame is saved under.
+pub fn symbol_name(characteristic: Characteristic) -> &'static str {
+    let at = Characteristic::ALL.iter().position(|c| *c == characteristic);
+    at.and_then(|at| TEXT_TOKENS.get(SYMBOLS_FROM + at)).copied().unwrap_or_default()
+}
+
+/// The mark a shown text holds `characteristic`'s symbol by.
+fn symbol_mark(characteristic: Characteristic) -> char {
+    let at = Characteristic::ALL.iter().position(|c| *c == characteristic).and_then(|at| u32::try_from(at).ok());
+    at.and_then(|at| char::from_u32(FIRST_MARK + at)).unwrap_or(char::REPLACEMENT_CHARACTER)
+}
+
+/// The characteristic whose symbol `mark` stands for in a shown text, if it is one's mark.
+fn marked(mark: char) -> Option<Characteristic> {
+    let at = u32::from(mark).checked_sub(FIRST_MARK)?;
+    Characteristic::ALL.get(usize::try_from(at).ok()?).copied()
+}
+
+/// `c` as typed words show it: a GD&T symbol's mark typed among them is U+FFFD, so it never draws one.
+fn unmarked(c: char) -> char {
+    if marked(c).is_some() { char::REPLACEMENT_CHARACTER } else { c }
+}
+
+/// A piece of a dimension's shown text ([`Resolved::text`] and its tolerance's words): words to set
+/// in the drawing's lettering, or a GD&T symbol to draw as its feature control frame draws it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shown<'a> {
+    Words(&'a str),
+    Symbol(Characteristic),
+}
+
+/// `shown` (a dimension's shown text) piece by piece, in reading order: the words between its GD&T
+/// symbols, and the symbols. A text without one is one piece of words; an empty one has none.
+pub fn shown_pieces(shown: &str) -> Vec<Shown<'_>> {
+    let mut pieces = Vec::new();
+    let mut from = 0;
+    for (at, c) in shown.char_indices() {
+        let Some(symbol) = marked(c) else { continue };
+        if let Some(words) = shown.get(from..at).filter(|words| !words.is_empty()) {
+            pieces.push(Shown::Words(words));
+        }
+        pieces.push(Shown::Symbol(symbol));
+        from = at + c.len_utf8();
+    }
+    if let Some(words) = shown.get(from..).filter(|words| !words.is_empty()) {
+        pieces.push(Shown::Words(words));
+    }
+    pieces
+}
+
+/// Whether `shown` (a dimension's shown text) holds a GD&T symbol.
+pub fn holds_symbol(shown: &str) -> bool {
+    shown.chars().any(|c| marked(c).is_some())
+}
+
+/// `shown` (a dimension's shown text) for a person or an agent to read: each GD&T symbol as its
+/// character ([`Characteristic::text`], ⌖ for position).
+pub fn readable(shown: &str) -> String {
+    let mut out = String::with_capacity(shown.len());
+    for piece in shown_pieces(shown) {
+        match piece {
+            Shown::Words(words) => out.push_str(words),
+            Shown::Symbol(symbol) => out.push_str(symbol.text()),
+        }
+    }
+    out
+}
+
+/// Whether `{name}` is a token a dimension's text can hold: `value`, `qty`, a field the notes on its
+/// sheet can read, written `source.key` ([`fields::sheet_field`]), or a GD&T symbol's name.
+pub fn is_text_token(name: &str) -> bool {
+    piece_named(name).is_ok()
+}
+
+/// The text a dimension keeps for `template`: none (its number, measured) for an empty one or
+/// `{value}` alone, which say nothing the number doesn't, else the template as it is.
+pub fn own_text(template: &str) -> Option<&str> {
+    (!template.is_empty() && template != VALUE_TOKEN).then_some(template)
+}
+
+/// A piece of a dimension's text ([`Dimension::override_text`]): words as they are, the measured
+/// number, the hole's count, a field of its sheet by its name as written (`sheet.number`), or a
+/// GD&T symbol.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum TextPiece {
     Words(String),
     Value,
+    Quantity,
+    Field { source: FieldSource, name: String },
+    Symbol(Characteristic),
 }
 
-/// A dimension's text read as a template: `{value}` is the measured number, `{{` and `}}` are a
-/// brace each, everything else is itself. A brace on its own, or a name in braces other than
-/// `value`, is refused, saying which.
+/// The piece `{name}` is, or why a dimension's text can't hold it.
+fn piece_named(name: &str) -> std::result::Result<TextPiece, String> {
+    let refused = |why: &str| format!("`{{{name}}}` is not something a dimension's text can show: {why}");
+    match name {
+        "value" => Ok(TextPiece::Value),
+        "qty" => Ok(TextPiece::Quantity),
+        // A field, as a note on its sheet reads it; refused naming the source or key it lacks.
+        _ if name.contains('.') => match fields::sheet_field(name) {
+            Ok((source, _)) => Ok(TextPiece::Field { source, name: name.to_owned() }),
+            Err(why) => Err(refused(&why)),
+        },
+        _ => symbol_named(name).map(TextPiece::Symbol).ok_or_else(|| {
+            refused(
+                "`{value}` is its measured number, `{qty}` its hole's count, `{source.key}` a field of its sheet, \
+                 `{straightness}` to `{total_runout}` a GD&T symbol by its feature control frame's name",
+            )
+        }),
+    }
+}
+
+/// A dimension's text read as a template: `{value}` is the measured number, `{qty}` the count of
+/// the hole it measures, `{source.key}` a field of its sheet as its notes read it (`{sheet.number}`),
+/// `{flatness}` and the other GD&T names of [`TEXT_TOKENS`] a symbol, `{{` and `}}` are a brace
+/// each, everything else is itself. A brace on its own, or a name in braces it can't show, is
+/// refused, saying which.
 fn text_pieces(text: &str) -> std::result::Result<Vec<TextPiece>, String> {
     let mut pieces = Vec::new();
     let mut words = String::new();
@@ -240,14 +394,11 @@ fn text_pieces(text: &str) -> std::result::Result<Vec<TextPiece>, String> {
             return Err("a `}` on its own: write `}}` for a brace".into());
         } else {
             let end = tail.find('}').ok_or("a `{` on its own: write `{{` for a brace, or `{value}` for the measured number")?;
-            let name = &tail[1..end];
-            if name != "value" {
-                return Err(format!("`{{{name}}}` is not something a dimension's text can show: `{{value}}` is its measured number"));
-            }
+            let piece = piece_named(&tail[1..end])?;
             if !words.is_empty() {
                 pieces.push(TextPiece::Words(std::mem::take(&mut words)));
             }
-            pieces.push(TextPiece::Value);
+            pieces.push(piece);
             rest = &tail[end + 1..];
         }
     }
@@ -265,16 +416,86 @@ pub fn text_shows_value(text: &str) -> bool {
 }
 
 /// `text` as a dimension shows it, with `number` where it says `{value}` (a question mark while
-/// there is nothing measured to show). A text that can't be read as a template is shown as typed.
+/// there is nothing measured to show), a question mark where it says `{qty}` or names a field
+/// and nothing was written in ([`text_with_quantity`], [`text_with_fields`]), and each GD&T
+/// symbol as its mark ([`shown_pieces`]). A text that can't be read as a template is shown as typed.
 pub fn text_shown(text: &str, number: Option<&str>) -> String {
+    match text_pieces(text) {
+        Ok(pieces) => shown_text(&pieces, number),
+        Err(_) => text.chars().map(unmarked).collect(),
+    }
+}
+
+/// `pieces` as [`text_shown`] shows them: one rule for a whole text and for the words beside a
+/// stacked tolerance ([`split_single_value_template`]). A mark typed among the words shows as
+/// U+FFFD, so only a symbol's token draws a symbol.
+fn shown_text(pieces: &[TextPiece], number: Option<&str>) -> String {
+    let mut out = String::new();
+    for piece in pieces {
+        match piece {
+            TextPiece::Words(words) => out.extend(words.chars().map(unmarked)),
+            TextPiece::Value => out.push_str(number.unwrap_or("?")),
+            TextPiece::Quantity | TextPiece::Field { .. } => out.push('?'),
+            TextPiece::Symbol(symbol) => out.push(symbol_mark(*symbol)),
+        }
+    }
+    out
+}
+
+/// The fields `text` names, as a cell's content holds them, in order: what a sheet's fields are read
+/// for ([`fields::Values`]). Empty for a text that names none or can't be read.
+pub fn text_fields(text: &str) -> Content {
+    let field = |piece: TextPiece| match piece {
+        TextPiece::Field { source, name } => Some(Part::Field { source, key: field_key(&name).to_owned(), format: Default::default() }),
+        _ => None,
+    };
+    Content(text_pieces(text).map(|pieces| pieces.into_iter().filter_map(field).collect()).unwrap_or_default())
+}
+
+/// `text` with each field it names written in as `read` gives it (its source and key), the rest
+/// kept as a template, so `{value}` and `{qty}` are still filled after. A text that can't be read
+/// as a template is kept as it is.
+pub fn text_with_fields(text: &str, read: impl Fn(FieldSource, &str) -> String) -> String {
     let Ok(pieces) = text_pieces(text) else { return text.to_owned() };
-    pieces
-        .iter()
-        .map(|piece| match piece {
-            TextPiece::Words(words) => words.as_str(),
-            TextPiece::Value => number.unwrap_or("?"),
-        })
-        .collect()
+    rewritten(&pieces, |piece| match piece {
+        TextPiece::Field { source, name } => Some(read(*source, field_key(name))),
+        _ => None,
+    })
+}
+
+/// A field's key, from its name as a text writes it (`sheet.number`: `number`).
+fn field_key(name: &str) -> &str {
+    name.split_once('.').map_or("", |(_, key)| key)
+}
+
+/// `pieces` written back as a template, with each piece `fill` gives words for written in as those
+/// very words: the one way a text is filled in part ([`text_with_quantity`], [`text_with_fields`]).
+fn rewritten(pieces: &[TextPiece], fill: impl Fn(&TextPiece) -> Option<String>) -> String {
+    let piece = |piece: &TextPiece| match fill(piece) {
+        Some(words) => text_literal(&words),
+        None => match piece {
+            TextPiece::Words(words) => text_literal(words),
+            TextPiece::Value => VALUE_TOKEN.to_owned(),
+            TextPiece::Quantity => QUANTITY_TOKEN.to_owned(),
+            TextPiece::Field { name, .. } => format!("{{{name}}}"),
+            TextPiece::Symbol(symbol) => format!("{{{}}}", symbol_name(*symbol)),
+        },
+    };
+    pieces.iter().map(piece).collect()
+}
+
+/// Whether `text` shows the count of the hole it measures somewhere ([`QUANTITY_TOKEN`]).
+pub fn text_shows_quantity(text: &str) -> bool {
+    text_pieces(text).is_ok_and(|pieces| pieces.contains(&TextPiece::Quantity))
+}
+
+/// `text` with `count` written where it says `{qty}` (a question mark when it can't be counted),
+/// the rest kept as a template, so the measured number still fills `{value}`. A text that can't be
+/// read as a template is kept as it is.
+pub fn text_with_quantity(text: &str, count: Option<usize>) -> String {
+    let Ok(pieces) = text_pieces(text) else { return text.to_owned() };
+    let count = count.map_or_else(|| "?".to_owned(), |n| n.to_string());
+    rewritten(&pieces, |piece| (*piece == TextPiece::Quantity).then(|| count.clone()))
 }
 
 /// `text` written so that a template reads it back as these very characters: each brace doubled.
@@ -330,6 +551,11 @@ pub struct Dimension {
     /// drawing's height ([`super::Drawing::text_height`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_height: Option<f64>,
+    /// The gap between its text and its line on paper, in millimetres, when it sets its own
+    /// (#32090), 0.1 to 10 ([`super::TEXT_GAP_MM`]); otherwise the gap every dimension keeps. An
+    /// ordinate set has none: its numbers stand at their leaders' ends.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text_gap_mm: Option<f64>,
     /// How it writes a length, when it sets its own (#27833): a decimal with its own `decimals`, or
     /// fractional inches; otherwise the drawing's ([`super::Drawing::length_format`]). An angle is
     /// always a decimal.
@@ -353,6 +579,21 @@ pub struct Dimension {
     /// How its dimension lines end at the other end, over its sheet's end style.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub second_end: Option<solidcraft_geom::paper::annotate::EndStyle>,
+}
+
+/// A dimension of a drawing a newer build saved, read only when this build can read its text too:
+/// one whose text names a token or a field only a newer build knows is set aside whole, as a record
+/// with a field this build doesn't know is ([`super::newer`]), and the rest of the drawing opens.
+pub(super) struct Readable(pub(super) Dimension);
+
+impl<'de> Deserialize<'de> for Readable {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> std::result::Result<Self, D::Error> {
+        let d = Dimension::deserialize(deserializer)?;
+        if let Some(text) = &d.override_text {
+            text_pieces(text).map_err(serde::de::Error::custom)?;
+        }
+        Ok(Readable(d))
+    }
 }
 
 /// One of the model's own dimensions, by what defines it: ids, so it is still the same one after
@@ -625,6 +866,13 @@ impl Drawing {
         require(d.text_height.is_none_or(|height| super::TEXT_HEIGHT_MM.contains(&height)), || {
             format!("its text height is {} to {} mm", super::TEXT_HEIGHT_MM.start(), super::TEXT_HEIGHT_MM.end())
         })?;
+        // `contains` is false for NaN, so a gap that isn't a number is refused here too.
+        require(d.text_gap_mm.is_none_or(|gap| super::TEXT_GAP_MM.contains(&gap)), || {
+            format!("its text gap is {} to {} mm", super::TEXT_GAP_MM.start(), super::TEXT_GAP_MM.end())
+        })?;
+        require(d.kind.takes_text_gap() || d.text_gap_mm.is_none(), || {
+            "an ordinate set's numbers stand at their leaders' ends, never a text gap".into()
+        })?;
         require(d.length_format.is_none_or(|format| format.validate().is_ok()), || {
             "its length format rounds to 1/2, 1/4, 1/8, 1/16, 1/32 or 1/64".into()
         })?;
@@ -671,6 +919,18 @@ impl DimensionKind {
             DimensionKind::Ordinate { .. } => Some(SetKind::Ordinate),
             _ => None,
         }
+    }
+
+    /// Whether a text of its own can stand round its number ([`Dimension::override_text`]): not a
+    /// chain's or a set's, which show each member's number.
+    pub fn takes_text(&self) -> bool {
+        !matches!(self, DimensionKind::Chain { .. }) && self.set().is_none()
+    }
+
+    /// Whether its text keeps a gap of its own from its line ([`Dimension::text_gap_mm`]): not an
+    /// ordinate set's, whose numbers stand at their leaders' ends.
+    pub fn takes_text_gap(&self) -> bool {
+        !matches!(self, DimensionKind::Ordinate { .. })
     }
 }
 
@@ -804,7 +1064,8 @@ pub struct Resolved {
     pub measured: Option<Measured>,
     /// What it shows: the text given instead of its number, else the number in the drawing's
     /// units with its decimals (degrees for an angle, after R or Ø for a radius or a diameter, SR
-    /// or SØ for a sphere's). `None` with neither, and for a chain, which shows its members'.
+    /// or SØ for a sphere's). `None` with neither, and for a chain, which shows its members'. A GD&T
+    /// symbol in it is a mark ([`shown_pieces`]): [`readable`] gives the text to read.
     pub text: Option<String>,
     /// Its measured number as it reads with no text of its own (R, the diameter sign and the
     /// degree sign included), whenever it was measured; none for a chain.
@@ -1660,8 +1921,15 @@ impl Document {
     /// design's) has them now: what each measures found again by name, measured on its view, and
     /// the text it shows. A body is looked up and its edge names worked out once for the call,
     /// however many dimensions name it; a body none names isn't touched. `Err` only for an id the
-    /// drawing doesn't have, or a damaged record.
+    /// drawing doesn't have, or a damaged record. A field a text names reads `?`: the sheet's fields
+    /// are read where the design's other files are ([`Document::resolve_dimensions_with`]).
     pub fn resolve_dimensions(&self, model: &Model, drawing: &Drawing, wanted: &[u64]) -> Result<Vec<Resolved>> {
+        self.resolve_dimensions_with(model, drawing, wanted, &BTreeMap::new())
+    }
+
+    /// [`Document::resolve_dimensions`], each dimension in `texts` showing that text in place of its
+    /// own: its own with its sheet's fields written in ([`text_with_fields`]).
+    pub fn resolve_dimensions_with(&self, model: &Model, drawing: &Drawing, wanted: &[u64], texts: &BTreeMap<u64, String>) -> Result<Vec<Resolved>> {
         let units = self.drawing_units(drawing);
         let number = drawing.dimension_number_format(units);
         let mut lookup = Lookup::new(self, model);
@@ -1670,7 +1938,8 @@ impl Document {
             .map(|id| {
                 let d = drawing.dimension(*id).ok_or_else(|| DocError::Unknown(format!("dimension {}", ids::encode(*id))))?;
                 let view = drawing.resolve_view(d.view)?;
-                Ok(lookup.resolve(d, &view, units, d.length_format.unwrap_or(drawing.length_format), number))
+                let format = d.length_format.unwrap_or(drawing.length_format);
+                Ok(lookup.resolve(d, texts.get(id).map(String::as_str), &view, units, format, number))
             })
             .collect()
     }
@@ -1691,6 +1960,9 @@ pub(super) struct Lookup<'a> {
     leads: BTreeMap<usize, Leads>,
     /// Each sheet metal body a flat pattern dimension names: its flat's places, by body name.
     flats: BTreeMap<String, std::result::Result<Arc<FlatFeatures>, Status>>,
+    /// Each hole a text's `{qty}` counts, by its feature and point: its count, or why it has none,
+    /// worked out once however many dimensions show it.
+    quantities: BTreeMap<(u64, Option<String>), std::result::Result<usize, String>>,
 }
 
 /// The plane a section view cuts with, for the points where an edge crosses it, or why the view
@@ -2068,10 +2340,47 @@ fn gone(model: &Model, makers: &[FeatureId], lost: String) -> Status {
 
 impl<'a> Lookup<'a> {
     pub(super) fn new(doc: &'a Document, model: &'a Model) -> Lookup<'a> {
-        Lookup { doc, model, state: model.state(), named: BTreeMap::new(), curved: BTreeMap::new(), leads: BTreeMap::new(), flats: BTreeMap::new() }
+        Lookup {
+            doc,
+            model,
+            state: model.state(),
+            named: BTreeMap::new(),
+            curved: BTreeMap::new(),
+            leads: BTreeMap::new(),
+            flats: BTreeMap::new(),
+            quantities: BTreeMap::new(),
+        }
     }
 
-    fn resolve(&mut self, d: &Dimension, view: &ResolvedView, units: &str, format: LengthFormat, number: NumberFormat) -> Resolved {
+    /// How many holes alike the hole `d` measures is ([`super::hole_callout::resolve`]'s count), or
+    /// why it can't say: it measures no Hole feature's hole, or the callout fails (a copied body,
+    /// sheet metal).
+    fn quantity(&mut self, d: &Dimension) -> std::result::Result<usize, String> {
+        let hole = super::hole_callout::hole_measured(self.doc, &d.kind.references())?;
+        let key = (hole.feature, hole.point.clone());
+        if let Some(known) = self.quantities.get(&key) {
+            return known.clone();
+        }
+        let counted = match super::hole_callout::resolve(self.doc, self.model, &hole) {
+            Ok(super::hole_callout::Resolution::Resolved { callout }) => Ok(callout.count),
+            Ok(super::hole_callout::Resolution::Suppressed) => Err("its hole is suppressed".to_owned()),
+            Ok(super::hole_callout::Resolution::Failed { reason } | super::hole_callout::Resolution::Lost { reason }) => Err(reason),
+            Err(e) => Err(e.to_string()),
+        };
+        self.quantities.insert(key, counted.clone());
+        counted
+    }
+
+    /// `d` as the model has it now, showing `text` (its own with its fields written in) when given.
+    fn resolve(
+        &mut self,
+        d: &Dimension,
+        text: Option<&str>,
+        view: &ResolvedView,
+        units: &str,
+        format: LengthFormat,
+        number: NumberFormat,
+    ) -> Resolved {
         let (status, found) = match self.measure(d, view) {
             // A text that shows the measured number follows the model, as a plain dimension does:
             // only one that hides the number is typed over it.
@@ -2080,12 +2389,22 @@ impl<'a> Lookup<'a> {
             }
             Err(status) => (status, None),
         };
+        // `{qty}` is counted only for a text that shows it; one that can't be counted reads `?` and
+        // says why, as a number that can't be measured does.
+        let own = text.or(d.override_text.as_deref());
+        let quantity = own.filter(|text| text_shows_quantity(text)).map(|_| self.quantity(d));
+        let status = match (status, &quantity) {
+            (Status::Ok | Status::Overridden, Some(Err(why))) => Status::Failed(format!("its quantity can't be counted: {why}")),
+            (status, _) => status,
+        };
+        let filled = quantity.as_ref().zip(own).map(|(count, text)| text_with_quantity(text, count.as_ref().ok().copied()));
+        let template = filled.as_deref().or(own);
         let measured = found.as_ref().map(|f| f.measured);
         let label = found.as_ref().and_then(|f| f.label.or_else(|| label_of(&d.kind)));
         let length = |m: Measured| profiled_label(LabelKind::Length, m.value, units, d.decimals, format, number);
         let number = measured.zip(label).map(|(m, kind)| profiled_label(kind, m.value, units, d.decimals, format, number));
         let (members, points, reach, exact) = found.map_or_else(Default::default, |f| (f.members, f.points, f.reach, f.exact));
-        let (text, tolerance, warnings) = resolve_display(d, measured, label, number.as_deref(), units, format);
+        let (text, tolerance, warnings) = resolve_display(d, template, measured, label, number.as_deref(), units, format);
         Resolved {
             status,
             text,
@@ -3210,41 +3529,54 @@ fn needed_decimals(display_val: f64) -> u8 {
     MAX_DECIMALS
 }
 
-/// Splits a valid `override_text` containing a single `{value}` token into `(before, after)`.
+/// The decimals a tolerance's two numbers `a` and `b` are written with, `scale` taking them to the
+/// units shown: the dimension's own `decimals`, or more where either needs them to read exactly.
+fn deviation_decimals(decimals: u8, a: f64, b: f64, scale: f64) -> u8 {
+    decimals.max(needed_decimals(a * scale)).max(needed_decimals(b * scale)).min(MAX_DECIMALS)
+}
+
+/// The decimals `d`'s ± or limits tolerance is written with on a drawing in `units` (degrees for an
+/// angle) (#32090). None without one, or for a fit, which has no numbers of its own.
+pub fn tolerance_decimals(d: &Dimension, units: &str) -> Option<u8> {
+    let (a, b) = match d.tolerance.as_ref()? {
+        DimensionTolerance::PlusMinus { plus, minus } => (*plus, *minus),
+        DimensionTolerance::Limits { upper, lower } => (*upper, *lower),
+        DimensionTolerance::Fit { .. } => return None,
+    };
+    let scale = if d.kind.is_angle() { 180.0 / PI } else { unit_scale(units).0 };
+    Some(deviation_decimals(d.decimals, a, b, scale))
+}
+
+/// Splits a valid `override_text` containing a single `{value}` token into `(before, after)`, each
+/// shown as [`text_shown`] shows it: a count not written in ([`text_with_quantity`]) a question mark,
+/// a GD&T symbol its mark.
 fn split_single_value_template(text: &str) -> Option<(String, String)> {
     let pieces = text_pieces(text).ok()?;
     let pos = pieces.iter().position(|p| *p == TextPiece::Value)?;
     if pieces[pos + 1..].contains(&TextPiece::Value) {
         return None;
     }
-    let collect = |slice: &[TextPiece]| -> String {
-        slice
-            .iter()
-            .filter_map(|p| match p {
-                TextPiece::Words(w) => Some(w.as_str()),
-                TextPiece::Value => None,
-            })
-            .collect()
-    };
-    Some((collect(&pieces[..pos]), collect(&pieces[pos + 1..])))
+    Some((shown_text(&pieces[..pos], None), shown_text(&pieces[pos + 1..], None)))
 }
 
-/// Formats `d`'s displayed text, optional structured ISO 129-1 tolerance layout, and any warnings
-/// from `measured` and `label` in `units`.
+/// Formats `d`'s displayed text from `template` (its text with its hole's count written in,
+/// [`text_with_quantity`]), optional structured ISO 129-1 tolerance layout, and any warnings from
+/// `measured` and `label` in `units`.
 fn resolve_display(
     d: &Dimension,
+    template: Option<&str>,
     measured: Option<Measured>,
     label: Option<LabelKind>,
     number: Option<&str>,
     units: &str,
     format: LengthFormat,
 ) -> (Option<String>, Option<ResolvedTolerance>, Vec<String>) {
-    let plain_fallback = || d.override_text.as_deref().map_or_else(|| number.map(str::to_string), |t| Some(text_shown(t, number)));
+    let plain_fallback = || template.map_or_else(|| number.map(str::to_string), |t| Some(text_shown(t, number)));
     let (Some(m), Some(kind), Some(num_str), Some(tol)) = (measured, label, number, d.tolerance.as_ref()) else {
         return (plain_fallback(), None, Vec::new());
     };
-    if d.override_text.as_deref().is_some_and(|t| !text_shows_value(t)) {
-        return (d.override_text.clone(), None, Vec::new());
+    if template.is_some_and(|t| !text_shows_value(t)) {
+        return (plain_fallback(), None, Vec::new());
     }
     let is_angle = kind == LabelKind::Angle;
     let unit = if is_angle { "deg" } else { units };
@@ -3252,7 +3584,7 @@ fn resolve_display(
     let display_scale = if is_angle { 180.0 / PI } else { unit_scale(units).0 };
     let prefix = label_prefix(kind);
     let suffix = if is_angle { "°" } else { "" };
-    let wrap_override = |core: &str| match d.override_text.as_deref() {
+    let wrap_override = |core: &str| match template {
         Some(tpl) => text_shown(tpl, Some(core)),
         None => core.to_string(),
     };
@@ -3263,7 +3595,7 @@ fn resolve_display(
             (Some(wrap_override(&core)), Some(ResolvedTolerance::Inline(fit.clone())), warnings)
         }
         DimensionTolerance::PlusMinus { plus, minus } => {
-            let tol_decimals = d.decimals.max(needed_decimals(*plus * display_scale)).max(needed_decimals(*minus * display_scale)).min(MAX_DECIMALS);
+            let tol_decimals = deviation_decimals(d.decimals, *plus, *minus, display_scale);
             let style = DimensionStyle {
                 unit: unit.into(),
                 number: NumberFormat::default(),
@@ -3309,7 +3641,7 @@ fn resolve_display(
                     let upper = if upper == "0" { upper } else { format!("{upper}{suffix}") };
                     let lower = if lower == "0" { lower } else { format!("{lower}{suffix}") };
                     let core = format!("{num_str} {upper}/{lower}");
-                    match d.override_text.as_deref() {
+                    match template {
                         Some(tpl) => match split_single_value_template(tpl) {
                             Some((pre, post)) => (
                                 Some(format!("{pre}{core}{post}")),
@@ -3329,7 +3661,7 @@ fn resolve_display(
             }
         }
         DimensionTolerance::Limits { upper, lower } => {
-            let tol_decimals = d.decimals.max(needed_decimals(*upper * display_scale)).max(needed_decimals(*lower * display_scale)).min(MAX_DECIMALS);
+            let tol_decimals = deviation_decimals(d.decimals, *upper, *lower, display_scale);
             let style = DimensionStyle {
                 unit: unit.into(),
                 number: NumberFormat::default(),
@@ -3343,7 +3675,7 @@ fn resolve_display(
             let upper_s = format!("{upper_str}{suffix}");
             let lower_s = format!("{lower_str}{suffix}");
             let core = format!("{prefix}{upper_s}/{prefix}{lower_s}");
-            match d.override_text.as_deref() {
+            match template {
                 Some(tpl) => match split_single_value_template(tpl) {
                     Some((pre, post)) => (
                         Some(format!("{pre}{core}{post}")),

@@ -732,7 +732,6 @@ crates/engine/src/drawing_dimension_paper.rs:angular dot=3,normalized=2
 crates/engine/src/drawing_dimension_paper.rs:crosses_inside components=4
 crates/engine/src/drawing_dimension_paper.rs:meet dot=2,normalized=2
 crates/engine/src/drawing_dimension_paper.rs:pieces dot=1
-crates/engine/src/drawing_dimension_paper.rs:placed components=2
 crates/engine/src/drawing_dimension_paper.rs:radial normalized=2
 crates/engine/src/drawing_dimension_paper.rs:stop_at_base dot=1,normalized=1
 crates/engine/src/drawing_revision_paper.rs:tag_group components=2

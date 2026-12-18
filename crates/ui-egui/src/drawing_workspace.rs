@@ -18,6 +18,7 @@ pub(crate) mod centre_line;
 pub(crate) mod centre_mark;
 pub(crate) mod detail;
 pub(crate) mod dimension;
+pub(crate) mod dimension_window;
 pub(crate) mod drawing_settings;
 pub(crate) mod edge_pick;
 pub(crate) mod export;
@@ -93,6 +94,8 @@ pub struct State {
     settings: Option<Rect>,
     /// A table's editor open in its own window ([`table_window`]).
     table_window: Option<table_window::TableWindow>,
+    /// A dimension's Edit Dimension window ([`dimension_window`]).
+    dimension_window: Option<dimension_window::DimensionWindow>,
     /// What was selected in the other workspace when Drawing was entered (Design's selection while
     /// in Drawing, the drawing's while not): each workspace gets its own back when entered again.
     selection_away: Vec<solidcraft_engine::Sel>,
@@ -805,13 +808,25 @@ pub(crate) fn edit(app: &mut SolveApp, object: u64, at: egui::Pos2) {
     if on_sheet && edit_in_place(app, object, at) {
         return;
     }
-    edit_object(app, kind, object);
+    edit_elsewhere(app, kind, object);
+}
+
+/// What a double-click on `object` (a `kind` of [`page_for`]) opens when its text isn't edited where
+/// it is drawn: a dimension whose text has several lines, or a member of a chain or a set, opens its
+/// Edit Dimension window (#32090), as the menu's Edit Dimension… does; anything else its options
+/// ([`edit_object`]).
+pub(crate) fn edit_elsewhere(app: &mut SolveApp, kind: &str, object: u64) {
+    if kind == "dimension" && dimension_window::opens_on_double_click(app, object) {
+        dimension_window::open(app, object);
+    } else {
+        edit_object(app, kind, object);
+    }
 }
 
 /// A double-click on a dimension or a one-line note edits its text where it is, in the box a
 /// sketch dimension's value is typed in (true: the box opened at `at`). Anything else (a view, a
-/// table, a chain dimension, a note with fields or several lines) has no single text: its options
-/// open instead ([`edit_object`]).
+/// table, a chain dimension, a note with fields or several lines) has no single text: it opens
+/// where [`edit_elsewhere`] says instead.
 pub(crate) fn edit_in_place(app: &mut SolveApp, object: u64, at: egui::Pos2) -> bool {
     use crate::dim_view::SheetText;
     use solidcraft_engine::geom::cell::Part;
@@ -1595,6 +1610,7 @@ pub(crate) fn show_add_sheet(app: &mut SolveApp, ctx: &egui::Context) {
     show_sheet_menu(app, ctx);
     show_delete_sheet(app, ctx);
     table_window::show(app, ctx);
+    dimension_window::show(app, ctx);
     drawing_settings::show(app, ctx);
     templates::show(app, ctx);
     if app
@@ -5080,5 +5096,31 @@ mod tests {
         assert_eq!(views(&h), 1);
         assert_eq!(h.app.session.doc.features.len(), features);
         assert_eq!(h.app.session.open_drawing, drawing);
+    }
+
+    /// The Edit Dimension window is an editor like the others (#32090): opening it finishes an open
+    /// sketch first, and a dimension that isn't there finishes nothing and opens nothing.
+    #[test]
+    fn the_dimension_window_finishes_the_previous_sketch_at_entry() {
+        use serde_json::json;
+        let mut h = Harness::new();
+        drawing_with_a_view(&mut h).unwrap();
+        let view = h.app.session.drawing("test").unwrap().views[0].id;
+        h.app
+            .run("drawing.dimension.add", json!({"view": solidcraft_engine::doc::ids::encode(view), "kind": {"length": {"edge": [20, 0, 3]}}}))
+            .unwrap();
+        let dimension = h.app.session.drawing("test").unwrap().dimensions[0].id;
+        h.app.run("sketch.create", json!({"plane": "XY", "name": "Before the window"})).unwrap();
+        h.app.run("sketch.line", json!({"points": [[0, 0], [10, 0]]})).unwrap();
+        let sketch = h.app.session.active_sketch;
+        assert!(sketch.is_some());
+        dimension_window::open(&mut h.app, u64::MAX);
+        assert!(h.app.drawing_workspace.dimension_window.is_none(), "no window for a dimension that isn't there");
+        assert_eq!(h.app.session.active_sketch, sketch, "and the sketch stays open");
+        let drawing = h.app.session.drawing("test").unwrap().clone();
+        dimension_window::open(&mut h.app, dimension);
+        assert!(h.app.drawing_workspace.dimension_window.is_some(), "the window opens");
+        assert!(h.app.session.active_sketch.is_none(), "the sketch finishes before the window opens");
+        assert_eq!(h.app.session.drawing("test").unwrap().as_ref(), drawing.as_ref(), "opening the window changes nothing");
     }
 }

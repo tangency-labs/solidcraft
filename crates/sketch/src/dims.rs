@@ -62,6 +62,9 @@ pub struct DimSizes {
     pub arrow: f64,
     /// The gap between what is measured and an extension line.
     pub gap: f64,
+    /// The gap between the text and its dimension line or leader, and round the text where the
+    /// line breaks for it.
+    pub text_gap: f64,
     /// How far an extension line runs past the dimension line.
     pub overshoot: f64,
     /// How far across a linear dimension's text sits when it has no place of its own. The other
@@ -73,12 +76,12 @@ pub struct DimSizes {
 }
 
 impl DimSizes {
-    /// On screen, where one pixel is `px` long in the sketch: a 9 px arrowhead, a 3 px gap, a 4 px
+    /// On screen, where one pixel is `px` long in the sketch: a 9 px arrowhead, 3 px gaps, a 4 px
     /// overshoot and the text 22 px across, level in the line. A `px` that isn't a finite number
     /// above 0 counts as 1.
     pub fn screen(px: f64) -> DimSizes {
         let px = if px.is_finite() && px > 0.0 { px } else { 1.0 };
-        DimSizes { arrow: 9.0 * px, gap: 3.0 * px, overshoot: 4.0 * px, offset: 22.0 * px, above: false }
+        DimSizes { arrow: 9.0 * px, gap: 3.0 * px, text_gap: 3.0 * px, overshoot: 4.0 * px, offset: 22.0 * px, above: false }
     }
 
     /// Each size as on a screen of 1 px unless it is a finite number above 0 and at most
@@ -90,6 +93,7 @@ impl DimSizes {
         DimSizes {
             arrow: or(self.arrow, one.arrow),
             gap: or(self.gap, one.gap),
+            text_gap: or(self.text_gap, one.text_gap),
             overshoot: or(self.overshoot, one.overshoot),
             offset: or(self.offset, one.offset),
             above: self.above,
@@ -627,10 +631,10 @@ const TAIL: f64 = 1.8;
 const ARC_TAIL: f64 = 2.0;
 
 /// Half a dimension's text along its line where that runs along the unit `dir` (level, or running
-/// along it when `above`), and a gap.
+/// along it when `above`), and its text gap.
 fn half_along(sizes: &DimSizes, dir: Vec2, half: Vec2) -> f64 {
     let text = if sizes.above { half.x } else { half.x * dir.x.abs() + half.y * dir.y.abs() };
-    text + sizes.gap
+    text + sizes.text_gap
 }
 
 /// Whether a dimension's arrows go inside its `span` (a length along its line or arc): it holds them and
@@ -679,7 +683,7 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
         (DimText::Default | DimText::Across(_), _) => default,
     };
     let sizes = sizes.usable();
-    let (arrow, gap, over) = (sizes.arrow, sizes.gap, sizes.overshoot);
+    let (arrow, gap, text_gap, over) = (sizes.arrow, sizes.gap, sizes.text_gap, sizes.overshoot);
     // The default text places as on screen, in 22nds of the offset: a linear one 22 across, the
     // others 18, 48 and 20 out.
     let px = sizes.offset / 22.0;
@@ -722,13 +726,13 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
             out.text = m + n * h + dir * s;
             if sizes.above {
                 // Along the line, read from the bottom of the sheet or, for a vertical line, from
-                // the right, `gap` clear of the line on its upper side.
+                // the right, `text_gap` clear of the line on its upper side.
                 out.text_dir = if dir.x.abs() > 1e-9 { dir * dir.x.signum() } else { Vec2::new(0.0, 1.0) };
-                out.text += out.text_dir.perp() * (gap + half.y);
+                out.text += out.text_dir.perp() * (text_gap + half.y);
             }
             // The line stops where it meets the text box (`meet`): `along` for text above it, the box's
             // edge along the line for level text.
-            let meet = if sizes.above { along } else { box_exit(half, dir) + gap };
+            let meet = if sizes.above { along } else { box_exit(half, dir) + text_gap };
             if fits(span, s, along, arrow) {
                 // Arrows inside, pointing out, the line broken around level text.
                 out.arrows.push((lo, -dir));
@@ -775,7 +779,7 @@ pub fn dim_layout_sized(f: &DimFrame, text: DimText, sizes: &DimSizes, half: Vec
             }
             out.extensions = out.lines.len();
             // The leader stops where it meets the (level) text box.
-            let rim = box_exit(half, u) + gap;
+            let rim = box_exit(half, u) + text_gap;
             let from = if diameter { center - u * radius } else { center };
             if d > radius {
                 // Leader from the far side (or centre) out to the text, arrows on the rim.
@@ -1126,7 +1130,7 @@ mod tests {
     }
 
     /// Example paper sizes in millimetres, round numbers rather than any standard's.
-    const PAPER: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, overshoot: 2.0, offset: 10.0, above: false };
+    const PAPER: DimSizes = DimSizes { arrow: 3.0, gap: 1.0, text_gap: 1.0, overshoot: 2.0, offset: 10.0, above: false };
 
     /// One frame of each kind.
     fn each_kind() -> [DimFrame; 4] {
@@ -1199,6 +1203,29 @@ mod tests {
         let lay = dim_layout_sized(&edge(0.05), DimText::Default, &PAPER, half, [None, None]);
         assert!(close(lay.arrows[0].1, Vec2::X) && close(lay.arrows[1].1, -Vec2::X), "{lay:?}");
         assert!(close(lay.lines[2][0], Vec2::new(-5.4, 10.0)) && close(lay.lines[2][1], Vec2::new(10.4, 10.0)), "{lay:?}");
+    }
+
+    /// The text's own gap moves only what stands round the text: every extension line, on every
+    /// kind, stays where the measured gap puts it (#32090).
+    #[test]
+    fn the_text_gap_moves_the_text_and_never_an_extension_line() {
+        let half = Vec2::new(4.0, 1.75);
+        for sizes in [PAPER, DimSizes { above: true, ..PAPER }] {
+            let wide = DimSizes { text_gap: 3.0, ..sizes };
+            for f in each_kind() {
+                let a = dim_layout_sized(&f, DimText::Default, &sizes, half, [None, None]);
+                let b = dim_layout_sized(&f, DimText::Default, &wide, half, [None, None]);
+                assert_eq!(a.extensions, b.extensions, "{f:?}");
+                assert_eq!(a.lines[..a.extensions], b.lines[..b.extensions], "{f:?}");
+            }
+        }
+        // A level text breaks its line 2 mm further off on each side; a text above stands 2 mm higher.
+        let f = DimFrame::Linear { p0: Vec2::ZERO, p1: Vec2::new(100.0, 0.0), dir: Vec2::X };
+        let at = DimText::At(Vec2::new(0.0, 10.0));
+        let level = dim_layout_sized(&f, at, &DimSizes { text_gap: 3.0, ..PAPER }, half, [None, None]);
+        assert!(close(level.lines[2][1], Vec2::new(43.0, 10.0)) && close(level.lines[3][0], Vec2::new(57.0, 10.0)), "{level:?}");
+        let above = dim_layout_sized(&f, at, &DimSizes { text_gap: 3.0, above: true, ..PAPER }, half, [None, None]);
+        assert!(close(above.text, Vec2::new(50.0, 14.75)), "{above:?}");
     }
 
     #[test]

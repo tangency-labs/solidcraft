@@ -2451,3 +2451,211 @@ fn a_focused_value_field_is_known_and_a_text_cell_is_not() {
     assert_eq!(focused(value_id), Some(value_id));
     assert_eq!(focused(text_id), None);
 }
+
+// The template field of the Edit Dimension window (#32090): no edit leaves half a token.
+
+/// The names a dimension's text template reads. The kit takes them as data; doc owns the grammar.
+const TEMPLATE_TOKENS: &[&str] = &["value", "qty"];
+
+/// A focused token field, driven through egui events as a person drives it.
+struct TokenField {
+    ctx: egui::Context,
+    id: egui::Id,
+    text: RefCell<TokenText>,
+    rect: Cell<egui::Rect>,
+}
+
+impl TokenField {
+    fn new(text: &str) -> Self {
+        let field = Self {
+            ctx: crate::test_support::context(),
+            id: egui::Id::unique("token_field"),
+            text: RefCell::new(TokenText::new(text, TEMPLATE_TOKENS, 1024)),
+            rect: Cell::new(egui::Rect::NOTHING),
+        };
+        field.frame(vec![]);
+        let at = field.rect.get().center();
+        field.frame(pointer(at, true));
+        field.frame(pointer(at, false));
+        assert!(field.ctx.memory(|m| m.has_focus(field.id)), "the click puts the keyboard in the field");
+        field
+    }
+
+    fn frame(&self, events: Vec<egui::Event>) -> egui::FullOutput {
+        menu_frame(&self.ctx, events, |ui| self.rect.set(token_text_area(ui, "Text", self.id, &mut self.text.borrow_mut(), 3, 1024).rect))
+    }
+
+    /// The caret at `from` (`to` past it selects), then one frame of `events`.
+    fn at(&self, from: usize, to: usize, events: Vec<egui::Event>) -> egui::FullOutput {
+        select(&self.ctx, self.id, from, to);
+        self.frame(events)
+    }
+
+    fn text(&self) -> String {
+        self.text.borrow().text().to_owned()
+    }
+
+    fn caret(&self) -> Option<(usize, usize)> {
+        selection(&self.ctx, self.id)
+    }
+}
+
+fn chord(key: egui::Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+    vec![egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }]
+}
+
+fn copied(output: &egui::FullOutput) -> Vec<String> {
+    output.platform_output.commands.iter().filter_map(|c| if let egui::OutputCommand::CopyText(t) = c { Some(t.clone()) } else { None }).collect()
+}
+
+/// The galley the field painted for `text`.
+fn painted_galley(output: &egui::FullOutput, text: &str) -> (egui::Pos2, std::sync::Arc<egui::text::Galley>) {
+    let mut found = None;
+    for clipped in &output.shapes {
+        each_shape(&clipped.shape, &mut |shape| {
+            if let egui::Shape::Text(t) = shape
+                && t.galley.job.text == text
+            {
+                found = Some((t.pos, t.galley.clone()));
+            }
+        });
+    }
+    found.unwrap_or_else(|| panic!("the field paints {text:?}"))
+}
+
+#[test]
+fn backspace_and_delete_beside_a_token_remove_the_whole_token() {
+    let field = TokenField::new("Ø{value} mm");
+    field.at(8, 8, key(egui::Key::Backspace));
+    assert_eq!(field.text(), "Ø mm", "Backspace after the token takes all of it");
+    assert_eq!(field.caret(), Some((1, 1)), "the caret stays where the token began");
+
+    let field = TokenField::new("{qty}× Ø{value}");
+    field.at(8, 8, key(egui::Key::Delete));
+    assert_eq!(field.text(), "{qty}× Ø", "Delete before the token takes all of it");
+    field.at(5, 5, key(egui::Key::Backspace));
+    assert_eq!(field.text(), "× Ø", "the quantity is a token too");
+    assert_eq!(field.caret(), Some((0, 0)));
+}
+
+#[test]
+fn a_word_delete_never_leaves_half_a_token() {
+    // egui's word runs stop at the braces: alone, Ctrl+Backspace leaves "{" and Ctrl+Delete "}".
+    let field = TokenField::new("4× {value} THRU");
+    field.at(10, 10, chord(egui::Key::Backspace, egui::Modifiers::CTRL));
+    assert_eq!(field.text(), "4×  THRU");
+    let field = TokenField::new("4× {value} THRU");
+    field.at(3, 3, chord(egui::Key::Delete, egui::Modifiers::CTRL));
+    assert_eq!(field.text(), "4×  THRU");
+}
+
+#[test]
+fn a_cut_whose_selection_ends_inside_a_token_takes_the_whole_token() {
+    let field = TokenField::new("Ø{value} THRU");
+    let output = field.at(0, 4, vec![egui::Event::Cut]);
+    assert_eq!(field.text(), " THRU");
+    assert_eq!(copied(&output), ["Ø{value}"], "the clipboard gets what left the text");
+    // The selection's other end inside the token.
+    let field = TokenField::new("a{value}b");
+    let output = field.at(3, 9, vec![egui::Event::Cut]);
+    assert_eq!(field.text(), "a");
+    assert_eq!(copied(&output), ["{value}b"]);
+}
+
+#[test]
+fn a_paste_inside_a_token_lands_after_it() {
+    let field = TokenField::new("{value} mm");
+    field.at(3, 3, vec![egui::Event::Paste("Ø".into())]);
+    assert_eq!(field.text(), "{value}Ø mm");
+    assert_eq!(field.caret(), Some((8, 8)), "the caret follows the pasted text");
+    field.at(2, 2, vec![egui::Event::Text("x".into())]);
+    assert_eq!(field.text(), "{value}xØ mm", "typed text too");
+    // The buffer itself, as the template field's owner calls it.
+    let mut text = TokenText::new("R{qty}", TEMPLATE_TOKENS, 1024);
+    assert_eq!(egui::TextBuffer::insert_text(&mut text, "?", egui::text::CharIndex(3)), 1);
+    assert_eq!(text.text(), "R{qty}?");
+}
+
+#[test]
+fn doubled_braces_stay_literal_braces() {
+    let field = TokenField::new("{{value}} {value}");
+    assert_eq!(field.text.borrow().spans(), [std::ops::Range { start: 10, end: 17 }], "doubled braces read as words, not as a token");
+    let output = field.frame(vec![]);
+    let (_, galley) = painted_galley(&output, "{{value}} {value}");
+    let chips: Vec<&str> = galley
+        .job
+        .sections
+        .iter()
+        .filter(|s| s.format.background != egui::Color32::TRANSPARENT)
+        .filter_map(|s| galley.job.text.get(s.byte_range.start.0..s.byte_range.end.0))
+        .collect();
+    assert_eq!(chips, ["{value}"], "only the token is drawn as a chip");
+    field.at(17, 17, key(egui::Key::Backspace));
+    assert_eq!(field.text(), "{{value}} ");
+    field.at(9, 9, key(egui::Key::Backspace));
+    assert_eq!(field.text(), "{{value} ", "a literal brace goes one character at a time");
+    assert_eq!(TokenText::new("{{{value}}}", TEMPLATE_TOKENS, 1024).spans(), [std::ops::Range { start: 2, end: 9 }], "a brace, the token, a brace");
+}
+
+#[test]
+fn input_method_and_pointer_placed_text_land_outside_tokens() {
+    let field = TokenField::new("{value} mm");
+    field.at(
+        3,
+        3,
+        vec![
+            egui::Event::Ime(egui::ImeEvent::Preedit { text: "寸".into(), active_range_chars: None }),
+            egui::Event::Ime(egui::ImeEvent::Commit("寸".into())),
+        ],
+    );
+    assert_eq!(field.text(), "{value}寸 mm", "the composition and its commit go after the token");
+
+    // egui has no text drag-and-drop; the text placed where the pointer is comes as a middle-click
+    // paste (the web's dropped text arrives as typed text: `a_paste_inside_a_token_lands_after_it`).
+    let field = TokenField::new("{value}");
+    let (origin, galley) = painted_galley(&field.frame(vec![]), "{value}");
+    let at = origin + galley.pos_from_cursor(egui::text::CCursor::new(3)).center().to_vec2();
+    field.frame(vec![egui::Event::PointerMoved(at), egui::Event::MiddleClickPaste { pos: at, text: "Ø".into() }]);
+    assert_eq!(field.text(), "{value}Ø");
+}
+
+#[test]
+fn a_hostile_paste_stays_within_the_templates_cap() {
+    let field = TokenField::new("");
+    field.at(0, 0, vec![egui::Event::Paste("Ø".repeat(5000))]);
+    let text = field.text();
+    assert_eq!(text.len(), 1024, "the cap is the template's bytes, not the field's characters");
+    assert!(text.chars().all(|c| c == 'Ø'));
+    let field = TokenField::new("");
+    field.at(0, 0, vec![egui::Event::Paste("{value}".repeat(800))]);
+    assert_eq!(field.text(), "{value}".repeat(1024 / 7), "the cut falls before the token it would split");
+}
+
+#[test]
+fn arrow_keys_step_over_a_token() {
+    let field = TokenField::new("Ø{value} mm");
+    field.at(8, 8, key(egui::Key::ArrowLeft));
+    assert_eq!(field.caret(), Some((1, 1)), "Left from the token's end goes to its start");
+    field.frame(key(egui::Key::ArrowLeft));
+    assert_eq!(field.caret(), Some((0, 0)));
+    field.frame(key(egui::Key::ArrowRight));
+    field.frame(key(egui::Key::ArrowRight));
+    assert_eq!(field.caret(), Some((8, 8)), "Right from the token's start goes to its end");
+    field.at(3, 3, vec![]);
+    assert_eq!(field.caret(), Some((1, 1)), "a caret put inside goes to the nearer edge");
+}
+
+/// A token text can take its names by a rule (#32090): a template's fields can't be listed, so each
+/// name the rule takes is a token, and only those. A name ends at the next brace, which must close
+/// it, and doubled braces stay words. Equal texts are equal however their tokens are told.
+#[test]
+fn a_ruled_token_text_takes_each_name_its_rule_takes() {
+    let dotted = |name: &str| name == "value" || name.starts_with("sheet.");
+    let text = TokenText::ruled("{value} {sheet.number} {other} {sheet.{x}} {{sheet.name}}", dotted, 1024);
+    assert_eq!(text.spans(), [0..7, 8..22]);
+    let mut taken = text.clone();
+    egui::TextBuffer::delete_char_range(&mut taken, egui::text::CharIndex(12)..egui::text::CharIndex(13));
+    assert_eq!(taken.text(), "{value}  {other} {sheet.{x}} {{sheet.name}}", "a deletion inside a field takes it whole");
+    assert_eq!(TokenText::ruled("{value}", dotted, 1024), TokenText::new("{value}", TEMPLATE_TOKENS, 1024));
+    assert_eq!(TokenText::ruled("{sheet.number}", dotted, 5).text(), "", "the cap falls before the field it would split");
+}

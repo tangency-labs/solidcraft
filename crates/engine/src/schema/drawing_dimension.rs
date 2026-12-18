@@ -694,6 +694,11 @@ pub struct DimensionSet {
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub text_height: Option<Option<f64>>,
+    /// The gap between its text and its line, in paper millimetres, 0.1 to 10 (not an ordinate
+    /// set's), or `null` to keep the usual 1 mm gap again.
+    #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64")]
+    pub text_gap_mm: Option<Option<f64>>,
     /// How it writes its length, `decimal` or `fractional_inch`, or `null` to write it as the
     /// drawing does again.
     #[serde(deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
@@ -854,8 +859,9 @@ pub struct DimensionResult {
     /// Whether a measured line leaves the view's plane, so the view shows it shorter.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub foreshortened: Option<bool>,
-    /// What it shows: its text with `{value}` filled in, else the number in the drawing's units;
-    /// none for a chain or a set, which show their members'.
+    /// What it shows: its text with `{value}` filled in and each GD&T symbol as its character
+    /// (`{position}` as ⌖), else the number in the drawing's units; none for a chain or a set, which
+    /// show their members'.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
     /// Its measured number as it reads with no text of its own, whenever it is measured: what a

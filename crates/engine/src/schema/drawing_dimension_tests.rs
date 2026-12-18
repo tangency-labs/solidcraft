@@ -49,6 +49,7 @@ fn schemas_and_the_key_check_agree() {
             "second_end",
             "targets",
             "text",
+            "text_gap_mm",
             "text_height",
             "text_to_mm",
             "tolerance",

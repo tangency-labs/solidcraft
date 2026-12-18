@@ -2900,6 +2900,316 @@ pub fn text_area(ui: &mut Ui, label: &str, id: egui::Id, value: &mut String, row
     response
 }
 
+/// A template text for [`token_text_area`]. `{name}` is a token for each name the caller gives
+/// (a dimension's `{value}`, `{qty}`), or each name the caller's rule takes (its fields, such as
+/// `{sheet.number}`), and `{{` and `}}` are literal braces, as the template reads them. Every edit
+/// egui makes goes through this buffer: typing, Backspace and Delete, word deletes, cut, paste,
+/// middle-click paste, input methods and undo. So each keeps tokens whole: a deletion that touches a
+/// token takes all of it, and text put inside one goes after it. The text never grows past
+/// `max_bytes` (the template's cap); an insert that would pass it is cut before any token it would
+/// split. Two are equal when they hold the same text under the same cap: the tokens say how it is
+/// edited, not what it says.
+#[derive(Clone, Debug)]
+pub struct TokenText {
+    text: String,
+    tokens: TokenNames,
+    max_bytes: usize,
+}
+
+impl PartialEq for TokenText {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.text, self.max_bytes) == (&other.text, other.max_bytes)
+    }
+}
+
+impl Eq for TokenText {}
+
+/// Which `{name}`s a [`TokenText`] holds as tokens: the caller's names, or each name its rule takes.
+/// A name never holds a brace.
+#[derive(Clone, Copy, Debug)]
+enum TokenNames {
+    Listed(&'static [&'static str]),
+    Ruled(fn(&str) -> bool),
+}
+
+impl TokenNames {
+    fn take(self, name: &str) -> bool {
+        match self {
+            TokenNames::Listed(names) => names.contains(&name),
+            TokenNames::Ruled(rule) => rule(name),
+        }
+    }
+}
+
+impl TokenText {
+    /// `text`, cut to `max_bytes`, whose `{name}` for each of `tokens` is a token.
+    pub fn new(text: &str, tokens: &'static [&'static str], max_bytes: usize) -> Self {
+        Self::with(text, TokenNames::Listed(tokens), max_bytes)
+    }
+
+    /// `text`, cut to `max_bytes`, whose `{name}` is a token for each name `rule` takes: names the
+    /// caller can't list, such as a template's fields.
+    pub fn ruled(text: &str, rule: fn(&str) -> bool, max_bytes: usize) -> Self {
+        Self::with(text, TokenNames::Ruled(rule), max_bytes)
+    }
+
+    fn with(text: &str, tokens: TokenNames, max_bytes: usize) -> Self {
+        let mut this = Self { text: String::new(), tokens, max_bytes };
+        egui::TextBuffer::insert_text(&mut this, text, egui::text::CharIndex(0));
+        this
+    }
+
+    /// The text as typed.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    /// Where each token is, in characters (the end is not part of it), in reading order.
+    pub fn spans(&self) -> Vec<std::ops::Range<usize>> {
+        let (mut spans, mut chars, mut seen) = (Vec::new(), 0, 0);
+        for bytes in token_bytes(&self.text, self.tokens) {
+            chars += self.text.get(seen..bytes.start).map_or(0, |s| s.chars().count());
+            let len = self.text.get(bytes.clone()).map_or(0, |s| s.chars().count());
+            spans.push(chars..chars + len);
+            chars += len;
+            seen = bytes.end;
+        }
+        spans
+    }
+
+    /// Where text put at character `at` goes: after the token `at` falls inside, else `at`.
+    fn insert_point(&self, at: usize) -> usize {
+        self.spans().into_iter().find(|t| t.start < at && at < t.end).map_or(at, |t| t.end)
+    }
+
+    /// Remove the characters of `range` (within the text), grown to take whole every token it
+    /// touches. Returns what went; an empty range removes nothing.
+    fn remove(&mut self, range: std::ops::Range<usize>) -> std::ops::Range<usize> {
+        let len = self.text.chars().count();
+        let (mut start, mut end) = (range.start.min(len), range.end.min(len));
+        if start >= end {
+            return start..start;
+        }
+        // Tokens never overlap, so one pass in reading order grows the range far enough.
+        for t in self.spans() {
+            if t.start < end && start < t.end {
+                (start, end) = (start.min(t.start), end.max(t.end));
+            }
+        }
+        self.text.replace_range(byte_at(&self.text, start)..byte_at(&self.text, end), "");
+        start..end
+    }
+
+    /// `range` with no end resting inside a token. A caret a key moved into one steps over it
+    /// the way it was going (`before` is the selection before this frame's keys); a click goes
+    /// to the nearer edge; a selection grows to take the token whole, so Cut and Copy take the
+    /// characters a deletion takes. `pointer`: a pointer button is down, so `before` says nothing
+    /// about direction.
+    fn clamp(&self, range: egui::text::CCursorRange, before: Option<egui::text::CCursorRange>, pointer: bool) -> egui::text::CCursorRange {
+        let spans = self.spans();
+        let inside = |at: usize| spans.iter().find(|t| t.start < at && at < t.end);
+        let (p, s) = (range.primary.index.0, range.secondary.index.0);
+        let primary = inside(p).map_or(p, |t| match before.filter(|_| !pointer).map(|b| b.primary.index.0) {
+            Some(from) if from <= t.start => t.end,
+            Some(from) if from >= t.end => t.start,
+            _ if p < s => t.start,
+            _ if p > s => t.end,
+            _ if p - t.start < t.end - p => t.start,
+            _ => t.end,
+        });
+        let secondary = if s == p { primary } else { inside(s).map_or(s, |t| if s < p { t.start } else { t.end }) };
+        if (primary, secondary) == (p, s) {
+            return range;
+        }
+        let at = |c: egui::text::CCursor, index| egui::text::CCursor { index: egui::text::CharIndex(index), ..c };
+        egui::text::CCursorRange { primary: at(range.primary, primary), secondary: at(range.secondary, secondary), h_pos: None }
+    }
+}
+
+/// Where each `{name}` `tokens` takes is in `text`, in bytes, read as a template reads it: `{{` and
+/// `}}` are literal braces, and a brace that starts no token is plain text. A name runs to the next
+/// brace, which must close it, and is looked at once, so a hostile run of braces costs no more than
+/// reading the text twice.
+fn token_bytes(text: &str, tokens: TokenNames) -> Vec<std::ops::Range<usize>> {
+    let mut found = Vec::new();
+    let mut at = 0;
+    while let Some(brace) = text.get(at..).and_then(|rest| rest.find(['{', '}'])) {
+        let start = at + brace;
+        let tail = text.get(start..).unwrap_or_default();
+        // The name after an opening brace, when the next brace closes it.
+        let name = tail.strip_prefix('{').and_then(|rest| {
+            let end = rest.find(['{', '}'])?;
+            (rest.as_bytes().get(end) == Some(&b'}')).then(|| rest.get(..end)).flatten()
+        });
+        at = if tail.starts_with("{{") || tail.starts_with("}}") {
+            start + 2
+        } else if let Some(name) = name.filter(|name| tokens.take(name)) {
+            found.push(start..start + name.len() + 2);
+            start + name.len() + 2
+        } else {
+            start + 1
+        };
+    }
+    found
+}
+
+/// The longest head of `text` within `max_bytes` that splits none of its tokens.
+fn head_within(text: &str, max_bytes: usize, tokens: TokenNames) -> &str {
+    if text.len() <= max_bytes {
+        return text;
+    }
+    let cut = text.floor_char_boundary(max_bytes);
+    let cut = token_bytes(text, tokens).into_iter().find(|t| t.start < cut && cut < t.end).map_or(cut, |t| t.start);
+    text.get(..cut).unwrap_or_default()
+}
+
+/// The byte index of character `n` in `text` (its end past the last character).
+fn byte_at(text: &str, n: usize) -> usize {
+    text.char_indices().nth(n).map_or(text.len(), |(b, _)| b)
+}
+
+impl egui::TextBuffer for TokenText {
+    fn is_mutable(&self) -> bool {
+        true
+    }
+
+    fn as_str(&self) -> &str {
+        &self.text
+    }
+
+    fn insert_text(&mut self, text: &str, at: egui::text::CharIndex) -> usize {
+        let at = self.insert_point(at.0.min(self.text.chars().count()));
+        let text = head_within(text, self.max_bytes.saturating_sub(self.text.len()), self.tokens);
+        self.text.insert_str(byte_at(&self.text, at), text);
+        text.chars().count()
+    }
+
+    fn delete_char_range(&mut self, range: std::ops::Range<egui::text::CharIndex>) {
+        self.remove(range.start.0..range.end.0);
+    }
+
+    // egui puts the caret where these three return, so each says where the text really went.
+
+    fn insert_text_at(&mut self, ccursor: &mut egui::text::CCursor, text: &str, char_limit: usize) {
+        let at = self.insert_point(ccursor.index.0.min(self.text.chars().count()));
+        let room = char_limit.saturating_sub(self.text.chars().count());
+        let text = text.char_indices().nth(room).map_or(text, |(cut, _)| head_within(text, cut, self.tokens));
+        ccursor.index = egui::text::CharIndex(at + self.insert_text(text, egui::text::CharIndex(at)));
+    }
+
+    /// An empty range removes nothing and gives the insert point: every edit that replaces the
+    /// selection (typing, paste, an input method) then inserts outside a token.
+    fn delete_selected_ccursor_range(&mut self, [min, max]: [egui::text::CCursor; 2]) -> egui::text::CCursor {
+        let at = if min.index == max.index {
+            self.insert_point(min.index.0.min(self.text.chars().count()))
+        } else {
+            self.remove(min.index.0..max.index.0).start
+        };
+        egui::text::CCursor { index: egui::text::CharIndex(at), prefer_next_row: true }
+    }
+
+    fn delete_surrounding_chars(&mut self, range: egui::text::CCursorRange, before: usize, after: usize) -> egui::text::CCursorRange {
+        // Each cursor follows the characters removed before it.
+        let moved = |range: egui::text::CCursorRange, gone: std::ops::Range<usize>| {
+            let at = |c: egui::text::CCursor| {
+                let i = c.index.0;
+                let i = if i >= gone.end { i - (gone.end - gone.start) } else { i.min(gone.start) };
+                egui::text::CCursor { index: egui::text::CharIndex(i), ..c }
+            };
+            egui::text::CCursorRange { primary: at(range.primary), secondary: at(range.secondary), ..range }
+        };
+        let mut range = range;
+        if after > 0 {
+            let [_, max] = range.sorted_cursors();
+            range = moved(range, self.remove(max.index.0..max.index.0.saturating_add(after)));
+        }
+        if before > 0 {
+            let [min, _] = range.sorted_cursors();
+            range = moved(range, self.remove(min.index.0.saturating_sub(before)..min.index.0));
+        }
+        range
+    }
+
+    fn type_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+}
+
+/// Clamp the selection egui keeps for the field `id` with `clamp`; returns the selection after.
+fn clamp_stored_selection(
+    ctx: &egui::Context,
+    id: egui::Id,
+    clamp: impl FnOnce(egui::text::CCursorRange) -> egui::text::CCursorRange,
+) -> Option<egui::text::CCursorRange> {
+    let mut state = egui::text_edit::TextEditState::load(ctx, id)?;
+    let range = state.cursor.char_range()?;
+    let clamped = clamp(range);
+    if clamped != range {
+        state.cursor.set_char_range(Some(clamped));
+        state.store(ctx, id);
+    }
+    Some(clamped)
+}
+
+/// [`text_area`] for a template ([`TokenText`]): its tokens are drawn as chips and edited whole,
+/// and no caret rests inside one. The window around it owns the layout; this is only the field.
+/// Tokens: control_height/fill, form_inset, font_label, form_ink, accent_soft, selected_ink.
+pub fn token_text_area(ui: &mut Ui, label: &str, id: egui::Id, text: &mut TokenText, rows: usize, limit: usize) -> Response {
+    let t = Tokens::get();
+    let font = egui::FontId::monospace(t.font_label);
+    let plain = egui::TextFormat { font_id: font.clone(), color: t.form_ink, ..Default::default() };
+    let chip = egui::TextFormat { color: t.selected_ink, background: t.accent_soft, ..plain.clone() };
+    let tokens = text.tokens;
+    // A selection made since the last frame (a drag, the owner) takes its tokens whole before egui
+    // reads it, so a cut puts on the clipboard what the buffer deletes. A caret is left where it
+    // is: what is typed there goes after the token.
+    let before = clamp_stored_selection(ui.ctx(), id, |range| if range.is_empty() { range } else { text.clamp(range, None, true) });
+    let mut layouter = |ui: &Ui, buffer: &dyn egui::TextBuffer, wrap_width: f32| {
+        ui.fonts_mut(|fonts| fonts.layout_job(token_job(buffer.as_str(), tokens, &plain, &chip, wrap_width)))
+    };
+    let rows = rows.clamp(1, 16);
+    let mut response = ui.add_sized(
+        vec2(dimension(ui.available_width()), row_height() * rows as f32),
+        text_input(egui::TextEdit::multiline(text))
+            .id(id)
+            .desired_rows(rows)
+            .char_limit(limit)
+            .font(font)
+            .background_color(t.input_fill())
+            .layouter(&mut layouter),
+    );
+    let pointer = ui.input(|i| i.pointer.any_down());
+    clamp_stored_selection(ui.ctx(), id, |range| text.clamp(range, before, pointer));
+    super::text_menu::menu(ui, &mut response, text, super::text_menu::Field::LINES.limited(limit));
+    t.input_bevel(ui, &response);
+    response.widget_info(|| {
+        let mut info = egui::WidgetInfo::labeled(egui::Role::MultilineTextInput, ui.is_enabled(), label);
+        info.current_text_value = Some(text.text().to_owned());
+        info
+    });
+    response
+}
+
+/// `text` as a layout job with each token drawn as a chip. Every character stays, so the caret and
+/// the selection are the editor's own.
+fn token_job(text: &str, tokens: TokenNames, plain: &egui::TextFormat, chip: &egui::TextFormat, wrap_width: f32) -> egui::text::LayoutJob {
+    let mut job = egui::text::LayoutJob::default();
+    job.wrap.max_width = wrap_width;
+    job.keep_trailing_whitespace = true;
+    let mut at = 0;
+    for token in token_bytes(text, tokens) {
+        if let Some(words) = text.get(at..token.start).filter(|w| !w.is_empty()) {
+            job.append(words, 0.0, plain.clone());
+        }
+        job.append(text.get(token.clone()).unwrap_or_default(), 0.0, chip.clone());
+        at = token.end;
+    }
+    if let Some(rest) = text.get(at..).filter(|rest| !rest.is_empty() || job.sections.is_empty()) {
+        job.append(rest, 0.0, plain.clone());
+    }
+    job
+}
+
 /// Secret input with a stable ID. Never publishes its value in accessibility/scenario metadata.
 /// Tokens: cell_editor tokens.
 pub fn password_field(ui: &mut Ui, id: egui::Id, value: &mut String, hint: &str) -> Response {

@@ -828,6 +828,35 @@ pub fn button(ui: &mut Ui, label: impl Into<egui::WidgetText>, options: Button) 
     response
 }
 
+/// [`button`] as a square that shows a picture instead of a label: `icon` paints it in the button's
+/// ink, as a [`super::search_picker`] row paints its symbol ([`super::SearchIcon`]), for a symbol no
+/// font draws. `name`, already in the user's language, is what it is called: its hover, its
+/// accessible label and its handle, as a labelled button's text is. Tokens: the shared button
+/// colours and bevel; `control_height` for its side, `space_4` round the picture.
+pub fn painted_button(ui: &mut Ui, name: &str, icon: super::SearchIcon<'_>, options: Button) -> Response {
+    if super::settings_search::suppress_chrome(ui) && !super::settings_search::texts_hit(ui, &[name]) {
+        return super::settings_search::hidden_response(ui);
+    }
+    let t = Tokens::get();
+    let side = vec2(t.control_height, t.control_height);
+    let enabled = !matches!(options, Button::Enabled(false));
+    let response = ui.add_enabled_ui(enabled, |ui| ui.add_sized(side, button_widget(egui::WidgetText::default(), options))).inner;
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, name));
+    if !matches!(options, Button::Ghost) {
+        t.button_bevel(ui, &response, matches!(options, Button::SmallSelected));
+    }
+    let tone = match options {
+        Button::SmallSelected => ButtonTone::Selected,
+        Button::Primary => ButtonTone::Primary,
+        Button::DangerOutlined => ButtonTone::DangerOutlined,
+        _ => ButtonTone::Normal,
+    };
+    icon(ui.painter(), response.rect.shrink(t.space_4), button_appearance(ui, Some(&response), tone).ink);
+    pointer_on_hover(ui, &response);
+    publish_button(ui, &response, name);
+    response.on_hover_text(name)
+}
+
 /// A named icon on the standard button, including its selected and disabled appearances.
 pub(crate) fn named_icon_button(ui: &mut Ui, label: &str, icon: &str, style: Button) -> Response {
     let response = button(ui, super::fields::leading_icon_text(label), style);

@@ -2189,7 +2189,9 @@ fn draw_dimensions<'a>(
     let notes: Vec<&Arc<Note>> = wanted.iter().filter_map(|a| if let Annotation::Note(n, _) = a { Some(n) } else { None }).collect();
     let balloons: Vec<&Arc<Balloon>> = wanted.iter().filter_map(|a| if let Annotation::Balloon(b) = a { Some(b) } else { None }).collect();
     let on: Vec<(u64, u64)> = records.iter().map(|record| (record.id, record.view)).collect();
-    let read = read_with(s, sessions.as_deref_mut(), d, &on, solidcraft_doc::Document::resolve_dimensions);
+    // Each text with the fields of its sheet it names read, as the sheet's notes read theirs.
+    let texts = title_block_text::dimension_texts(s, d, &records.iter().map(|record| record.id).collect::<Vec<_>>());
+    let read = read_with(s, sessions.as_deref_mut(), d, &on, |doc, model, d, ids| doc.resolve_dimensions_with(model, d, ids, &texts));
     let lettering = PaperFonts::new(&d.font, &d.language, wait);
     let text_direction = crate::drawing_dimension_paper::TextDirection::of(d);
     let mut noted = drawn_notes(s, sessions.as_deref_mut(), d, &notes, &frame, &lettering).into_iter();

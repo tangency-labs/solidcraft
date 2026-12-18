@@ -120,7 +120,12 @@ pub(crate) fn face_maker(name: &str) -> Option<FeatureId> {
 
 /// The features that made the faces an edge's name says it separates.
 pub(crate) fn edge_makers(name: &str) -> Vec<FeatureId> {
-    EdgeName::parse(name).map_or_else(|_| Vec::new(), |edge| edge.faces.iter().filter_map(FaceName::feature).collect())
+    edge_faces(name).iter().filter_map(FaceName::feature).collect()
+}
+
+/// The faces an edge's name says it separates; none for a name that can't be read.
+pub(crate) fn edge_faces(name: &str) -> Vec<FaceName> {
+    EdgeName::parse(name).map_or_else(|_| Vec::new(), |edge| edge.faces)
 }
 
 /// Whether the face named `name` is a whole cap of feature `feature`: an extrude's face at its start

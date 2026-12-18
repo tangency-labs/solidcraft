@@ -79,9 +79,11 @@ use solidcraft_geom::prelude::*;
 use solidcraft_kernel::PointClass;
 use solidcraft_kernel::affine;
 
+use super::coverage::edge_faces;
 use super::dimension::DIAMETER_SIGN;
 use crate::display_units::NumberFormat;
 use crate::expr::{Kind, Value};
+use crate::persistent_name::{Base, FaceName};
 use crate::thread_forms::ThreadHand;
 use crate::{DocError, Document, Feature, FeatureKind, HoleKind, Mat, Model, ModelState, Operation, Result, display_units};
 
@@ -258,6 +260,56 @@ impl HoleRef {
             return Err(DocError::Invalid(format!("a sketch point id is 1 to {MAX_POINT_BYTES} bytes, without control characters")));
         }
         Ok(())
+    }
+}
+
+/// The one hole a dimension measures by `references` (its edges, corners and faces, as saved), for
+/// its text's `{qty}` (#32090): the hole of a bore face it names or its edges separate, by the Hole
+/// feature that drilled it and the sketch point it drilled at, read from the face's name
+/// ([`bore_of`]). A copy a pattern or mirror made names the same hole, which [`resolve`] counts with
+/// its copies. Why there is none, when there isn't: it names no Hole feature's bore, more than one
+/// hole, or a part placed in the design.
+pub fn hole_measured(doc: &Document, references: &[crate::model_ref::Reference<'_>]) -> std::result::Result<HoleRef, String> {
+    use crate::model_ref::Reference;
+    let mut found: Option<HoleRef> = None;
+    for reference in references {
+        if !reference.path().is_empty() {
+            return Err("not supported yet: the quantity of a hole in a part placed in the design".into());
+        }
+        let faces: Vec<FaceName> = match reference {
+            Reference::Edge(edge) => edge_faces(&edge.name),
+            Reference::Point(point) => point.edges.iter().flat_map(|edge| edge_faces(edge)).collect(),
+            Reference::Face(face) => FaceName::parse(&face.name).ok().into_iter().collect(),
+        };
+        for hole in faces.iter().filter_map(|face| hole_of_bore(doc, face)) {
+            match &found {
+                Some(other) if *other != hole => return Err("the quantity counts one hole's copies, and this dimension measures two holes".into()),
+                Some(_) => {}
+                None => found = Some(hole),
+            }
+        }
+    }
+    found.ok_or_else(|| "the quantity counts a Hole feature's holes, and this dimension measures none".into())
+}
+
+/// The hole whose bore `face` is, by its name (`F<id>:bore:…`, or `F<id>:<point role>:bore:…` at a
+/// sketch point, [`bore_prefix`]): the feature its base names, which drilled it, never the pattern
+/// or mirror a copy's mark names ([`FaceName::feature`] gives that one); none for a face of no Hole
+/// feature's bore.
+fn hole_of_bore(doc: &Document, face: &FaceName) -> Option<HoleRef> {
+    let Base::Made { feature, role } = &face.base else { return None };
+    let role = role.to_string();
+    if !is_bore_role(&role) {
+        return None;
+    }
+    let FeatureKind::Hole { points, .. } = &doc.feature(feature.0)?.kind else { return None };
+    let name = format!("F{}:{role}", feature.0);
+    let drilled_at = |point: Option<&str>| name.starts_with(&bore_prefix(feature.0, point));
+    // A hole at sketch points names each point's bore with the point's role; one placed by position, none.
+    let point = points.as_ref().and_then(|sp| sp.ids.iter().take(MAX_HOLES).find(|id| drilled_at(Some(id.as_str()))));
+    match point {
+        Some(id) => Some(HoleRef { feature: feature.0, point: Some(id.clone()) }),
+        None => drilled_at(None).then_some(HoleRef { feature: feature.0, point: None }),
     }
 }
 

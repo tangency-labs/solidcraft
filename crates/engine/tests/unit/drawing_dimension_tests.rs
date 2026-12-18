@@ -169,6 +169,7 @@ impl Fixture {
             last_good: None,
             from_model: None,
             text_height: None,
+            text_gap_mm: None,
             length_format: None,
             first_end: None,
             second_end: None,

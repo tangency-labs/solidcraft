@@ -643,6 +643,19 @@ impl<'a> ViewSessions<'a> {
         }
         Ok(out.into_iter().flatten().collect())
     }
+
+    /// The dimensions `records` of `d` as [`ViewSessions::read_on`] reads them, each text showing the
+    /// fields of its sheet it names as the notes there read them, on the design as it places its parts
+    /// ([`crate::title_block_text::dimension_texts`]): what a dimension shows wherever it is read.
+    pub fn read_dimensions(
+        &mut self,
+        d: &Drawing,
+        records: &[(u64, u64)],
+    ) -> solidcraft_doc::Result<Vec<solidcraft_doc::drawing::dimension::Resolved>> {
+        let ids: Vec<u64> = records.iter().map(|(id, _)| *id).collect();
+        let texts = crate::title_block_text::dimension_texts(self.placed, d, &ids);
+        self.read_on(d, records, |doc, model, d, ids| doc.resolve_dimensions_with(model, d, ids, &texts))
+    }
 }
 
 /// A copy of `placed` as a view drawing `choice` draws it: its configuration row put on it as

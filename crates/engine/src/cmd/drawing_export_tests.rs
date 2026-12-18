@@ -2309,6 +2309,31 @@ fn a_sheet_exports_as_dxf_with_a_layer_for_each_kind_of_line() {
     assert_eq!(shaded["report"]["pictures_left_out"], json!(1), "{}", shaded["report"]);
 }
 
+/// A GD&T symbol in a dimension's text (#32090) exports as strokes, as a feature control frame's
+/// symbol does, in every format: position's circle and two lines are three more stroked paths in
+/// the PDF, with no more text set (the words stay one run of real text), three more polylines on
+/// the DXF's THIN layer (0.35 mm at a 3.5 mm text) and three more paths in the SVG.
+#[test]
+fn a_gdt_symbol_in_a_dimension_exports_as_the_same_strokes_to_pdf_dxf_and_svg() {
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let added = run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(front), "kind": {"length": {"edge": [50, 0, 20]}}}));
+    let exports = |s: &mut Session| {
+        let pdf = pdf_pages(&exported(s, json!({"sheet": ids::encode(sheet), "format": "pdf"})))[0].1.clone();
+        let dxf = run(s, CMD, json!({"sheet": ids::encode(sheet), "format": "dxf"}))["dxf"].as_str().unwrap().to_owned();
+        (pdf, dxf, String::from_utf8(scene_svg(s, sheet)).unwrap())
+    };
+    let (pdf, dxf, svg) = exports(&mut s);
+    run(&mut s, "drawing.dimension.edit", json!({"dimension": added["dimension"], "set": {"override_text": "{position} {value}"}}));
+    let (pdf_with, dxf_with, svg_with) = exports(&mut s);
+    let ops = |content: &str, op: &str| content.split_whitespace().filter(|t| *t == op).count();
+    let strokes = |content: &str| ops(content, "S") + ops(content, "s");
+    assert!(strokes(&pdf_with) >= strokes(&pdf) + 3, "{} and {}", strokes(&pdf_with), strokes(&pdf));
+    assert_eq!(ops(&pdf_with, "Tj"), ops(&pdf, "Tj"), "no more text set");
+    let thin = |text: &str| dxf_entities(text).0.iter().filter(|(_, layer, _)| layer == "THIN").count();
+    assert!(thin(&dxf_with) >= thin(&dxf) + 3, "{} and {}", thin(&dxf_with), thin(&dxf));
+    assert!(svg_with.matches("<path").count() >= svg.matches("<path").count() + 3, "{svg_with}");
+}
+
 /// `drawing.print` is the whole drawing's PDF, as `drawing.export` makes it with no sheet named:
 /// every sheet a page, asking to print at actual size (an export doesn't), written to its path.
 /// The app's own print takes the same bytes in-process (`print_pdf`); the command never puts them
