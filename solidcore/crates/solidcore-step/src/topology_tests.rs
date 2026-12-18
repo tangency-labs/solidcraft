@@ -9853,4 +9853,63 @@ fn issue_33611_offset_of_spline_past_curvature_is_refused() {
     assert!(matches!(map_offset(flank, (0.05, 0.95), (0.05, 0.95), -2.5), Ok(BSurface::Spline { .. } | BSurface::RationalSpline { .. })));
     let err_flank = map_offset(flank, (0.05, 0.95), (0.05, 0.95), -3.0).unwrap_err();
     assert!(err_flank.contains("fold") || err_flank.contains("curvature"), "flank d=-3.0: {err_flank}");
+
+    // 3. Regular offset whose regularity proof is inconclusive (`NotCertified` with no collapse)
+    // must still import via main's certified-fit offset path, not be refused.
+    // Non-degenerate rational Bezier equatorial ellipsoid patch (a = 2.0, c = 2.001, theta in
+    // [0, pi/2], phi in [-pi/4, pi/4]): differs from a sphere by 1e-3 (1000x TOL) so canonical()
+    // keeps it as a rational spline and routes it through spline_offset(). Everywhere on the patch,
+    // both principal radii of curvature exceed 1.9995. At d = -1.999 (well clear of 1.9995 - TOL),
+    // the offset is strictly regular (`least_wall > |d| + TOL`), yet Q stays ~1e-7 across the
+    // whole 2D patch and spends `certify_regular`'s patch budget (`NotCertified`). STEP import
+    // must still build the certified offset spline just as on main.
+    {
+        use solidcore::nurbs::math::CPoint;
+        use solidcore::nurbs::srf_basic::Surface as Nurb;
+        use solidcore::offset::construction::sheets::{Regularity, certify_regular, least_wall};
+
+        let d_tight = -1.999;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let (a, c) = (2.0, 2.001);
+        let u_arc = [(1.0, 0.0, 1.0), (1.0, 1.0, w), (0.0, 1.0, 1.0)];
+        let v_arc = [(w, -w, 1.0), (std::f64::consts::SQRT_2, 0.0, w), (w, w, 1.0)];
+        let net: Vec<Vec<CPoint>> = u_arc
+            .iter()
+            .map(|&(ux, uy, uw)| {
+                v_arc
+                    .iter()
+                    .map(|&(vr, vz, vw)| {
+                        let wt = uw * vw;
+                        CPoint::new(a * vr * ux * wt, a * vr * uy * wt, c * vz * wt, wt)
+                    })
+                    .collect()
+            })
+            .collect();
+        let ku = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let kv = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let patch = Nurb::new(net, 2, 2, ku, kv).unwrap();
+        let k = solidcore::kernel::Kernel::default();
+        assert_eq!(certify_regular(&k, &patch, d_tight, None).unwrap(), Regularity::NotCertified);
+        let wall = least_wall(&patch, d_tight, None).unwrap();
+        assert!(wall.is_some_and(|m| m > d_tight.abs() + TOL), "wall={wall:?}");
+
+        let mut pts = String::new();
+        let mut idx = 20;
+        for &(ux, uy, _) in &u_arc {
+            for &(vr, vz, _) in &v_arc {
+                pts.push_str(&format!("#{idx}=CARTESIAN_POINT('',({},{},{}));", real(a * vr * ux), real(a * vr * uy), real(c * vz)));
+                idx += 1;
+            }
+        }
+        let ellipsoid_patch = format!(
+            "{pts}#11=(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,((#20,#21,#22),(#23,#24,#25),(#26,#27,#28)),.UNSPECIFIED.,.F.,.F.,.F.)\
+             B_SPLINE_SURFACE_WITH_KNOTS((3,3),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.)\
+             GEOMETRIC_REPRESENTATION_ITEM()\
+             RATIONAL_B_SPLINE_SURFACE(((1.,{w},1.),({w},0.5,{w}),(1.,{w},1.)))\
+             REPRESENTATION_ITEM('')SURFACE());",
+            w = real(w),
+        );
+        let mapped = map_offset(&ellipsoid_patch, (0.05, 0.95), (0.05, 0.95), d_tight).unwrap();
+        assert!(matches!(mapped, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "ellipsoid patch offset: {mapped:?}");
+    }
 }

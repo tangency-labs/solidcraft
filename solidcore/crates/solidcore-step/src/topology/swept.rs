@@ -708,7 +708,8 @@ fn spline_offset(s: &BSurface, d: f64, tol: f64) -> R<BSurface> {
             {
                 return Err("an offset spline that collapses or folds past its curvature".into());
             }
-            return Err(unsupported("an OFFSET_SURFACE of a spline whose offset cannot be certified regular"));
+            // Inconclusive proof with no detected collapse or fold: fall through to main's
+            // certified-fit offset path rather than refusing a regular offset.
         }
     }
     let made = solidcore::offset::construction::sheets::certified_offset(&kernel, &base, d, tol)
