@@ -4,11 +4,12 @@
 //!
 //! Upstream: none (not upstream; solidcore-native).
 //!
-//! | Rust               | Upstream |
-//! |--------------------|----------|
-//! | [`WithinFit`]      | none     |
-//! | [`refit_within`]   | none     |
-//! | [`refit_to_count`] | none     |
+//! | Rust                            | Upstream |
+//! |---------------------------------|----------|
+//! | [`WithinFit`]                   | none     |
+//! | [`refit_within`]                | none     |
+//! | [`refit_to_count`]              | none     |
+//! | [`closed_curvature_continuous`] | none     |
 //!
 //! The search starts with one span (two even spans for degree 2 with both directions given:
 //! one span of degree 2 has a single inner control point, which cannot lie on both end
@@ -57,7 +58,7 @@ use std::f64::consts::PI;
 use crate::error::query::QueryFailure;
 use crate::error::{Result, SolidError};
 use crate::limits;
-use crate::math::{Vec3, EFF_ZERO_RAD};
+use crate::math::{Vec3, EFF_ZERO, EFF_ZERO_RAD};
 use crate::nurbs::crv_basic::Curve;
 use crate::nurbs::crv_deviation::{
     certified_distance_by_span, certified_distance_floor, SpanDistance,
@@ -149,6 +150,38 @@ pub fn refit_within(
         ));
     }
     search(source, p, Some(tolerance), start, end, most)
+}
+
+/// Whether a curve whose two ends have the derivatives `lo` (at its start) and `hi` (at its
+/// end), each the position first, is closed and curvature-continuous at that seam: its ends one
+/// point (within the kernel's numeric zero, [`EFF_ZERO`], of the larger end's distance from the
+/// origin, or of 1), its end tangents one direction within the kernel's angle zero
+/// ([`EFF_ZERO_RAD`]), and its two curvature vectors κ = (d1 × d2) × d1 / |d1|⁴ apart by at most
+/// that angle's share of the larger, the same resolution in the curvature's turn and length. A
+/// seam where either tangent vanishes is not judged here (the end then has no curvature of
+/// its own). A rebuild that holds only the seam's tangent ([`refit_within`] with end
+/// directions) would lower such a seam to tangent-continuous.
+#[must_use]
+pub fn closed_curvature_continuous(lo: &[Vec3], hi: &[Vec3]) -> bool {
+    let (Some(&a), Some(&b)) = (lo.first(), hi.first()) else {
+        return false;
+    };
+    if a.distance(b) > EFF_ZERO * a.length().max(b.length()).max(1.0) {
+        return false;
+    }
+    let curvature = |d: &[Vec3]| -> Option<(Vec3, Vec3)> {
+        let d1 = *d.get(1)?;
+        let d2 = d.get(2).copied().unwrap_or_default();
+        let (length, unit) = d1.length_and_unit()?;
+        let speed2 = length * length;
+        Some((unit, d1.cross(d2).cross(d1) * (1.0 / (speed2 * speed2))))
+    };
+    let (Some((ta, ka)), Some((tb, kb))) = (curvature(lo), curvature(hi)) else {
+        return false;
+    };
+    ta.dot(tb) > 0.0
+        && ta.cross(tb).length() <= EFF_ZERO_RAD
+        && (ka - kb).length() <= EFF_ZERO_RAD * ka.length().max(kb.length())
 }
 
 /// `source` refitted as [`refit_within`] refits it, with no tolerance: the same halving search

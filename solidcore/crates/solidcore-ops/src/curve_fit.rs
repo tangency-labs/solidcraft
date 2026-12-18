@@ -12,12 +12,13 @@
 use solidcore::curve::from_parameters::{from_parameters, record_of as kernel_record, EdgeCurve};
 use solidcore::geom::tol::{context_zone_tol_3d, SmallTopoType};
 use solidcore::kernel::Kernel;
-use solidcore::math::{EFF_ZERO, EFF_ZERO_RAD};
 use solidcore::nurbs::crv_deviation::{certified_distance, interpolation_bound};
 use solidcore::nurbs::crv_fit::end_directions::{interp_end_directions, square_to_plane};
 use solidcore::nurbs::crv_fit::p1::{approx_knots, param_values, DerivEnd, ParamMethod};
 use solidcore::nurbs::crv_fit::p2::interp;
-use solidcore::nurbs::crv_fit::within::{refit_to_count, refit_within, WithinFit};
+use solidcore::nurbs::crv_fit::within::{
+    closed_curvature_continuous, refit_to_count, refit_within, WithinFit,
+};
 use solidcore::nurbs::geom::Interval;
 use solidcore::nurbs::knots::{clamped_uniform, periodic_uniform, KnotVector, Side, MAX_DEGREE};
 use solidcore::topology::edge::create_trimmed_nurbs_curve;
@@ -398,36 +399,6 @@ pub fn rebuild_within(
             "an end the fit cannot bring to leave along its direction",
         )
     })?
-}
-
-/// Whether a curve whose two ends have the derivatives `lo` (at its start) and `hi` (at its
-/// end), each the position first, is closed and curvature-continuous at that seam: its ends one
-/// point (within the kernel's numeric zero, [`EFF_ZERO`], of the larger end's distance from the
-/// origin, or of 1), its end tangents one direction within the kernel's angle zero
-/// ([`EFF_ZERO_RAD`]), and its two curvature vectors κ = (d1 × d2) × d1 / |d1|⁴ apart by at most
-/// that angle's share of the larger, the same resolution in the curvature's turn and length. A
-/// seam where either tangent vanishes is not judged here (the end then has no curvature of
-/// its own).
-fn closed_curvature_continuous(lo: &[Vec3], hi: &[Vec3]) -> bool {
-    let (Some(&a), Some(&b)) = (lo.first(), hi.first()) else {
-        return false;
-    };
-    if a.distance(b) > EFF_ZERO * a.length().max(b.length()).max(1.0) {
-        return false;
-    }
-    let curvature = |d: &[Vec3]| -> Option<(Vec3, Vec3)> {
-        let d1 = *d.get(1)?;
-        let d2 = d.get(2).copied().unwrap_or_default();
-        let (length, unit) = d1.length_and_unit()?;
-        let speed2 = length * length;
-        Some((unit, d1.cross(d2).cross(d1) * (1.0 / (speed2 * speed2))))
-    };
-    let (Some((ta, ka)), Some((tb, kb))) = (curvature(lo), curvature(hi)) else {
-        return false;
-    };
-    ta.dot(tb) > 0.0
-        && ta.cross(tb).length() <= EFF_ZERO_RAD
-        && (ka - kb).length() <= EFF_ZERO_RAD * ka.length().max(kb.length())
 }
 
 /// A refit search's answer as [`rebuild_within`] and [`rebuild_spline`] give it: refused with
