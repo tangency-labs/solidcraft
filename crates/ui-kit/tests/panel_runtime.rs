@@ -647,11 +647,7 @@ fn layout_save_and_restore_via_panel_layout_store() {
 #[test]
 fn panel_menu_and_tab_overflow_buttons_toggle_closed_on_second_click() {
     let mut host = TestHost::new(false, None, StubProbe::default());
-    host.dispatch(vec![
-        open_in_zone("menu-a", "sec-a", Zone::Left, 0),
-        open_in_zone("menu-b", "sec-b", Zone::Right, 0),
-    ])
-    .unwrap();
+    host.dispatch(vec![open_in_zone("menu-a", "sec-a", Zone::Left, 0), open_in_zone("menu-b", "sec-b", Zone::Right, 0)]).unwrap();
     host.frame(Vec::new());
 
     // 1. Open menu-a, then click menu-a's `...` button again -> must close.
@@ -678,10 +674,20 @@ fn panel_menu_and_tab_overflow_buttons_toggle_closed_on_second_click() {
     //    and a subsequent click on menu-b's `...` must reopen it.
     let pos_b = host.control_center(&HostControlTarget::Pointer(HostPointerTarget::Menu { instance: id("menu-b") }));
     host.frame(vec![egui::Event::PointerMoved(pos_b)]);
-    host.frame(vec![egui::Event::PointerButton { pos: pos_b, pressed: true, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE }]);
+    host.frame(vec![egui::Event::PointerButton {
+        pos: pos_b,
+        pressed: true,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    }]);
     let away = egui::pos2(640.0, 360.0);
     host.frame(vec![egui::Event::PointerMoved(away)]);
-    host.frame(vec![egui::Event::PointerButton { pos: away, pressed: false, button: egui::PointerButton::Primary, modifiers: egui::Modifiers::NONE }]);
+    host.frame(vec![egui::Event::PointerButton {
+        pos: away,
+        pressed: false,
+        button: egui::PointerButton::Primary,
+        modifiers: egui::Modifiers::NONE,
+    }]);
     let after_drag_away = host.frame(Vec::new());
     assert!(after_drag_away.menu_bounds.is_none(), "pressing on `...` and releasing away must leave the menu closed");
     let reopened_b = host.open_menu(id("menu-b"));
