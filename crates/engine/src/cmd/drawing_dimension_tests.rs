@@ -3548,7 +3548,7 @@ fn each_slot_reaches_its_own_reference() {
                 Ok(Slot::Point(ModelPoint::Body(p))) => Some(p.edges.concat()),
                 Ok(Slot::Point(ModelPoint::Intersection(_))) => Some("intersection".into()),
                 Ok(Slot::Point(ModelPoint::Crossing(c))) => Some(c.crossing.edge.name.clone()),
-                Ok(Slot::Point(ModelPoint::Outline(_)) | Slot::Outline(_)) => Some("outline".into()),
+                Ok(Slot::Point(ModelPoint::Outline(_)) | Slot::Arm(AngleArm::Outline(_))) => Some("outline".into()),
                 Ok(Slot::Face(f)) => Some(f.name.clone()),
                 Ok(Slot::Arm(AngleArm::Edge(e))) => Some(e.name.clone()),
                 Ok(Slot::Arm(AngleArm::Axis(line))) => Some(line.axis.name.clone()),
