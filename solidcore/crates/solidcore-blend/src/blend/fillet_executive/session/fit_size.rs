@@ -1233,7 +1233,7 @@ fn sizing_of(solver: &SolverObject) -> Result<Option<Sizing>> {
         if on_edge {
             return Ok(None); // a radius law: no single size
         }
-    } else if solver_type == FilletSolverType::ConstDist && base.station_setback().is_none() {
+    } else if solver_type == FilletSolverType::ConstDist && base.station_setbacks().is_none() {
         kind = FitKind::Chord; // a ball of any radius, sized by its chord
         max = 20.0 * smos_max(off[0], off[1]);
     } else if solver_type == FilletSolverType::ConstRadius && off[0] > 0.0 && off[1] > 0.0 {

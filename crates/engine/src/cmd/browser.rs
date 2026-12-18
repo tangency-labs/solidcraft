@@ -1155,12 +1155,27 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
                 },
             );
         }
+        // Showing a placement shows the bodies hidden one by one under it too (#33539): hiding
+        // one stores its world name in `hidden_bodies`, and showing the placement used to clear
+        // only the hidden occurrences, so such a body stayed hidden under a shown component.
+        // Every shown path's bodies are expanded before anything changes, as the folder keys
+        // above are: an invalid path or an expansion over the limit leaves the state as it was.
+        let shown = if visible && !s.visibility.hidden_bodies.is_empty() {
+            let mut shown = HashSet::new();
+            for path in &paths {
+                shown.extend(s.occurrence_bodies(path, true)?);
+            }
+            shown
+        } else {
+            HashSet::new()
+        };
         for path in &paths {
             s.visibility.hidden_occurrences.retain(|p| p != path);
             if !visible {
                 s.visibility.hidden_occurrences.push(path.clone());
             }
         }
+        s.visibility.hidden_bodies.retain(|n| !shown.contains(n));
         let changed = Some(before.changed(&s.visibility));
         s.refresh_display();
         let visibility = VisibilityState::from(&s.visibility);
@@ -2652,7 +2667,7 @@ fn rename_body(s: &mut Session, p: &Value) -> Result<Value> {
     let mut owed = None;
     for (old, target) in olds.iter().zip(&targets) {
         // A removed body of that name moves aside in the design as evaluated.
-        if s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies } if bodies.iter().any(|b| b == target))) {
+        if s.doc.features.iter().any(|f| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == target))) {
             s.finish_renames(&mut owed);
         }
         let before = s.doc.clone();
@@ -2686,7 +2701,7 @@ fn numbered_names(s: &Session, olds: &[String], name: &str) -> Vec<String> {
     // linear search per candidate would make the command cubic in the list.
     let mut taken: HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).chain(olds.iter().map(String::as_str)).collect();
     for f in &s.doc.features {
-        if let FeatureKind::Remove { bodies } = &f.kind {
+        if let FeatureKind::Remove { bodies, .. } = &f.kind {
             taken.extend(bodies.iter().map(|b| b.0.as_str()));
         }
     }
@@ -2753,7 +2768,7 @@ fn removed_body_new_name(s: &Session, name: &str, at: usize, sources: &[String])
     let mut taken: HashSet<&str> = s.model.results.iter().flat_map(|r| r.state.bodies.iter().map(|b| b.name.as_str())).collect();
     for f in &s.doc.features {
         taken.extend(f.body_names.iter().map(String::as_str));
-        if let FeatureKind::Remove { bodies } = &f.kind {
+        if let FeatureKind::Remove { bodies, .. } = &f.kind {
             taken.extend(bodies.iter().map(|b| b.0.as_str()));
         }
     }
@@ -2776,7 +2791,7 @@ fn move_removed_body_aside(s: &mut Session, cmd: &str, name: &str, sources: &[St
         .features
         .iter()
         .enumerate()
-        .filter(|(_, f)| matches!(&f.kind, FeatureKind::Remove { bodies } if bodies.iter().any(|b| b == name)))
+        .filter(|(_, f)| matches!(&f.kind, FeatureKind::Remove { bodies, .. } if bodies.iter().any(|b| b == name)))
         .map(|(at, _)| at)
         .collect();
     let Some(&at) = holders.first() else { return Ok(Aside::Free) };
@@ -2934,6 +2949,16 @@ fn remap_feature_bodies(f: &mut solidcraft_doc::Feature, cmd: &str, renames: &BT
     if let FeatureKind::FrameGusset { supports, .. } = &mut f.kind {
         for support in supports {
             if let Some(anchor) = super::sketch::face::anchor_mut(&mut support.plane)
+                && renames.contains_key(&anchor.target.body)
+            {
+                let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
+                anchor.remap_target(&ids, renames)?;
+            }
+        }
+    }
+    if let FeatureKind::FrameJointPlate { joints, .. } = &mut f.kind {
+        for joint in joints {
+            if let Some(anchor) = super::sketch::face::anchor_mut(&mut joint.plane)
                 && renames.contains_key(&anchor.target.body)
             {
                 let ids = BTreeMap::from([(anchor.target.origin_feature, anchor.target.origin_feature)]);
@@ -3101,7 +3126,7 @@ fn apply_feature_body_renames(
         taken.extend(st.bodies.iter().map(|b| b.name.clone()));
         for f in &s.doc.features {
             taken.extend(f.body_names.iter().cloned());
-            if let FeatureKind::Remove { bodies } = &f.kind {
+            if let FeatureKind::Remove { bodies, .. } = &f.kind {
                 taken.extend(bodies.iter().map(|b| b.0.clone()));
             }
         }
@@ -3333,7 +3358,7 @@ pub(super) fn rename_import_bodies_batch(
     let mut live_names: HashSet<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
     let mut remove_targets: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for f in &s.doc.features {
-        if let FeatureKind::Remove { bodies } = &f.kind {
+        if let FeatureKind::Remove { bodies, .. } = &f.kind {
             for b in bodies {
                 remove_targets.entry(b.0.clone()).or_insert_with(|| f.name.clone());
             }
@@ -4232,6 +4257,114 @@ mod tests {
     }
 
     /// Two 5 mm boxes, `A` and `B`, as the #9737 repro script makes them.
+    /// A body's hide and see-through go with it when it is deleted: the next body, which takes
+    /// its name, starts shown and opaque. Undo brings them back with the body.
+    #[test]
+    fn a_new_body_does_not_take_a_deleted_bodys_hide_or_opacity() {
+        for command in ["timeline.delete", "component.delete"] {
+            let mut s = Session::default();
+            let component = (command == "component.delete").then(|| run(&mut s, "component.create", json!({"name": "K"}))["component"].clone());
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "name": "Old"}));
+            let shown = names(&s);
+            let body = s.world_state().unwrap().bodies[0].name.clone();
+            run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": [body]}));
+            run(&mut s, "browser.visibility", json!({"items": [body], "visible": false}));
+            let before = s.visibility.clone();
+            match &component {
+                Some(id) => run(&mut s, command, json!({"component": id})),
+                None => run(&mut s, command, json!({"feature": "Old"})),
+            };
+            run(&mut s, "component.activate", json!({"component": 0}));
+            run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [20, 0, 0]}));
+            assert_eq!(names(&s), shown, "{command}: the new body takes the freed name");
+            assert!(s.body_visible(&body), "{command}: {:?}", s.visibility.hidden_bodies);
+            assert!(s.visibility.opacity.bodies().is_empty(), "{command}: {:?}", s.visibility.opacity);
+            while s.doc.features.iter().all(|f| f.name != "Old") {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            assert_eq!(s.visibility, before, "{command}: undo gives the deleted body its hide back");
+        }
+    }
+
+    /// The same for a body whose feature is suppressed at the delete, and for a body built
+    /// outside a deleted component from a sketch inside it.
+    #[test]
+    fn a_delete_forgets_the_hide_of_a_suppressed_or_cascaded_body() {
+        for (command, suppressed) in [("timeline.delete", true), ("component.delete", true), ("component.delete", false)] {
+            let mut s = Session::default();
+            let component = run(&mut s, "component.create", json!({"name": "K"}))["component"].clone();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [5, 5]}));
+            run(&mut s, "sketch.finish", json!({}));
+            // Outside the component when it is not suppressed: deleted only for its sketch.
+            if !suppressed {
+                run(&mut s, "component.activate", json!({"component": 0}));
+            }
+            run(&mut s, "solid.extrude", json!({"sketch": "S", "distance": 5, "name": "Old"}));
+            let body = s.world_state().unwrap().bodies[0].name.clone();
+            run(&mut s, "browser.visibility", json!({"items": [body], "visible": false}));
+            if suppressed {
+                run(&mut s, "timeline.suppress", json!({"feature": "Old"}));
+            }
+            match command {
+                "component.delete" => run(&mut s, command, json!({"component": component})),
+                _ => run(&mut s, command, json!({"feature": "Old"})),
+            };
+            assert!(s.visibility.hidden_bodies.is_empty(), "{command} suppressed={suppressed}: {:?}", s.visibility.hidden_bodies);
+        }
+    }
+
+    /// Delete takes several components in one change: each one's body loses its hide, lock and
+    /// see-through with it, and Undo brings them all back.
+    #[test]
+    fn deleting_two_components_together_forgets_both_bodies_hides() {
+        let mut s = Session::default();
+        let components: Vec<Value> = ["K", "L"]
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                run(&mut s, "component.activate", json!({"component": 0}));
+                let component = run(&mut s, "component.create", json!({"name": name}))["component"].clone();
+                run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [10 * i, 0, 0]}));
+                component
+            })
+            .collect();
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let shown = names(&s);
+        let bodies: Vec<String> = s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect();
+        assert_eq!(bodies.len(), 2);
+        run(&mut s, "browser.opacity", json!({"percent": 30, "bodies": bodies}));
+        run(&mut s, "browser.visibility", json!({"items": bodies, "visible": false}));
+        s.visibility.locked_bodies.extend(bodies.iter().cloned());
+        let before = s.visibility.clone();
+        run(&mut s, "selection.delete", json!({"components": components}));
+        assert!(s.visibility.hidden_bodies.is_empty(), "{:?}", s.visibility.hidden_bodies);
+        assert!(s.visibility.locked_bodies.is_empty(), "{:?}", s.visibility.locked_bodies);
+        assert!(s.visibility.opacity.bodies().is_empty(), "{:?}", s.visibility.opacity);
+        for i in 0..2 {
+            run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [10 * i, 20, 0]}));
+        }
+        assert_eq!(names(&s), shown, "the new bodies take the freed names");
+        assert!(bodies.iter().all(|b| s.body_visible(b)), "{:?}", s.visibility.hidden_bodies);
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.visibility, before, "undo gives the deleted bodies their hide back");
+    }
+
+    #[test]
+    fn a_world_state_that_fails_forgets_no_hide() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "K"}));
+        s.visibility.hidden_bodies.push("Gone".to_string());
+        s.world_state().unwrap();
+        // The placed model this session holds, now one that could not be placed.
+        s.world_cache.lock().unwrap().as_mut().unwrap().world = Err("cannot place".into());
+        assert!(s.world_state().is_err());
+        s.forget_deleted_bodies(["Gone".to_string()].into());
+        assert_eq!(s.visibility.hidden_bodies, ["Gone"]);
+    }
+
     fn two_boxes(s: &mut Session) {
         run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "body_name": "A"}));
         run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [10, 0, 0], "body_name": "B"}));
@@ -4800,7 +4933,7 @@ mod tests {
     /// The bodies Remove feature `remove` removes.
     fn removed_by(s: &Session, remove: &str) -> Vec<String> {
         match &s.doc.find_feature(remove).unwrap().kind {
-            solidcraft_doc::FeatureKind::Remove { bodies } => bodies.iter().map(|b| b.0.clone()).collect(),
+            solidcraft_doc::FeatureKind::Remove { bodies, .. } => bodies.iter().map(|b| b.0.clone()).collect(),
             other => panic!("{remove} is not a Remove feature: {other:?}"),
         }
     }

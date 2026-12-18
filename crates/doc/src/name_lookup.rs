@@ -463,8 +463,9 @@ fn recover_align_projected_edge(b: &ModelBody, saved_body: &str, name: &str, nea
     // Bound the walk even for an unusually long or damaged naming chain.
     for _ in 0..400 {
         let origin = ancestor.names.origin.as_ref()?;
-        if let FeatureKind::Align { bodies, .. } = &origin.feature.kind
-            && bodies.iter().any(|body| *body == ancestor.name)
+        if let FeatureKind::Align { bodies, body_features, .. } = &origin.feature.kind
+            && (bodies.iter().any(|body| *body == ancestor.name)
+                || body_features.iter().any(|id| origin.before.feature_has_body(id.0, &ancestor.name)))
             && read.faces.iter().any(|face| matches!(&face.base, Base::Made { feature, role: Role::Index(_) } if feature.0 == origin.feature.id))
         {
             if !from_saved_body {
@@ -1732,28 +1733,21 @@ impl FaceHit {
         b.body.face_line_hit(self.face, p, dir)
     }
 
-    /// A point that picks the face found again by itself: [`point`](Self::point) when the
-    /// reference's point still lies on the face clear of its edges; else the point of the face
-    /// nearest `p` that keeps clear of every edge of it. The nearest point of a face the
+    /// A point that picks the face found again by itself: a point of the face near `p` that keeps
+    /// clear of every edge of it (the nearest one past an edge or a square corner), the face's
+    /// point nearest `p` when that is clear already. The nearest point of a face the
     /// reference's point no longer lies on is on the face's boundary (a parameter moved the face
     /// away from the pick), where a pick by point finds the face beside it as well (#2531).
-    /// The chosen interior point is projected onto the exact trimmed face when that finds it (a
-    /// curved face's triangle lies off its surface by the display deviation); when the exact
-    /// query finds nothing the unprojected point is returned, as it always was.
+    /// Clear means a few pick tolerances from the face's edges, or less on a face narrower than
+    /// that, decided on the exact surface, trims and edges
+    /// ([`solidcraft_kernel::Body::face_point_clear_of_edges`]), never the display mesh (#33408).
+    /// [`point`](Self::point) when the exact query finds none, or the body is gone.
     pub fn pick_point(&self, st: &ModelState, p: Vec3) -> Vec3 {
         let Some(b) = st.bodies.get(self.body) else { return self.point };
-        let m = b.mesh();
-        // Clear of the edges by a few pick tolerances, or by half the face's roomiest triangle
-        // on a face narrower than that.
-        let margin = roomiest_inradius(&m, self.face).map(|r| (4.0 * (b.body.size() * 1e-3).max(1e-3)).min(r * 0.5));
-        let point = match margin {
-            Some(margin) if self.on_point && edge_clearance(&m, self.face, self.point) >= margin => self.point,
-            Some(margin) => inside_nearest(&m, self.face, p, margin).unwrap_or(self.point),
-            None => self.point,
-        };
-        match solidcraft_kernel::point_closest(point, &b.body, solidcraft_kernel::Members::Faces(&[self.face])) {
-            Ok(Some(nearest)) => nearest.to,
-            _ => point,
+        let reach = 4.0 * (b.body.size() * 1e-3).max(1e-3);
+        match b.body.face_point_clear_of_edges(self.face, p, reach) {
+            Ok(Some(point)) => point,
+            _ => self.point,
         }
     }
 
@@ -1787,57 +1781,6 @@ impl FaceHit {
 /// of the edge; the extrude's edge pick reads a pick this near an edge as on it, so the two agree.
 pub(crate) fn on_tolerance(b: &ModelBody) -> f64 {
     b.body.tolerance().max(1e-7)
-}
-
-/// The incentre and inradius of triangle abc (`None`: degenerate).
-fn incircle(a: Vec3, b: Vec3, c: Vec3) -> Option<(Vec3, f64)> {
-    // The incentre weighs each corner by the side opposite it; the inradius is area / half the perimeter.
-    let (la, lb, lc) = (b.dist(c), c.dist(a), a.dist(b));
-    let perimeter = la + lb + lc;
-    let radius = (b - a).cross(c - a).len() / perimeter;
-    let centre = (a * la + b * lb + c * lc) / perimeter;
-    (radius.is_finite() && radius > 0.0 && centre.is_finite()).then_some((centre, radius))
-}
-
-/// The triangles of face `face` of a mesh.
-fn face_triangles(m: &Mesh, face: usize) -> impl Iterator<Item = [Vec3; 3]> + '_ {
-    m.triangles.iter().zip(&m.tri_face).filter(move |(_, f)| **f as usize == face).filter_map(|(t, _)| m.tri(t))
-}
-
-/// The greatest inradius of the triangles of face `face` of a mesh (`None`: it has none).
-fn roomiest_inradius(m: &Mesh, face: usize) -> Option<f64> {
-    face_triangles(m, face).filter_map(|[a, b, c]| incircle(a, b, c)).map(|(_, r)| r).reduce(f64::max)
-}
-
-/// How far `q` is from the nearest edge bounding face `face` of a mesh (infinite: it has none).
-fn edge_clearance(m: &Mesh, face: usize, q: Vec3) -> f64 {
-    m.edges
-        .iter()
-        .zip(&m.edge_faces)
-        .filter(|(_, fs)| fs.iter().any(|f| *f as usize == face))
-        .flat_map(|(e, _)| e.windows(2).map(|w| q.dist_to_segment(w[0], w[1])))
-        .filter(|d| d.is_finite())
-        .fold(f64::INFINITY, f64::min)
-}
-
-/// The point of face `face` of a mesh nearest `p` among the points at least `margin` inside one
-/// of its triangles (each triangle shrunk about its incentre by `margin`): such a point is at
-/// least `margin` from every edge of the face, which runs along the sides of its triangles.
-/// `None`: no triangle of the face is roomier than `margin`.
-fn inside_nearest(m: &Mesh, face: usize, p: Vec3, margin: f64) -> Option<Vec3> {
-    let mut best: Option<(f64, Vec3)> = None;
-    for [a, b, c] in face_triangles(m, face) {
-        let Some((centre, radius)) = incircle(a, b, c).filter(|(_, r)| *r > margin) else { continue };
-        // Shrunk about the incentre so each side moves in by `margin`.
-        let s = (radius - margin) / radius;
-        let shrink = |v: Vec3| centre + (v - centre) * s;
-        let q = closest(p, shrink(a), shrink(b), shrink(c));
-        let d = q.dist(p);
-        if d.is_finite() && best.is_none_or(|(old, _)| d < old) {
-            best = Some((d, q));
-        }
-    }
-    best.map(|(_, q)| q)
 }
 
 /// A stored name as a message quotes it: whole up to about 80 characters, else its start and
@@ -3987,5 +3930,56 @@ mod tests {
             1,
         );
         assert!(locate_vertex(&mesh_body, modern_name, Vec3::ZERO).is_err());
+    }
+
+    /// A pick that no longer lies on its face comes back on the face clear of the face's exact
+    /// edges (#33408): a pick in the bore of a ring, 1 mm in from the bore's rim, goes to the
+    /// ring's top face straight across from it, the margin out from the rim, at every turn
+    /// around the axis, for a ring along z and one turned off every axis. On the display mesh
+    /// the rim was its chords, which the exact rim bulges past between their ends.
+    #[test]
+    fn a_pick_in_a_bore_comes_back_on_the_ring_face_clear_of_its_exact_rim() {
+        use crate::{Document, Model, dir_expr, point_expr};
+        use solidcraft_kernel::{Members, point_closest};
+        // The ring's axis and two directions square to it and to each other.
+        let third = 1.0 / 3.0;
+        let frames = [(Vec3::Z, Vec3::X, Vec3::Y), (Vec3::new(1., 2., 2.) * third, Vec3::new(2., 1., -2.) * third, Vec3::new(-2., 2., -1.) * third)];
+        for (axis, across, other) in frames {
+            let cylinder = |base: Vec3, radius: &str, height: &str, operation| FeatureKind::Cylinder {
+                base: point_expr(base),
+                axis: dir_expr(axis),
+                radius: radius.into(),
+                height: height.into(),
+                operation,
+                references: Vec::new(),
+            };
+            let mut doc = Document::default();
+            doc.add_feature(cylinder(Vec3::ZERO, "100", "10", Operation::NewBody), None).unwrap();
+            doc.add_feature(cylinder(axis * -1.0, "70", "12", Operation::Cut), None).unwrap();
+            let mut model = Model::new();
+            model.evaluate(&doc);
+            let st = model.state();
+            let b = &st.bodies[0];
+            let top = axis * 10.0;
+            let face = b.body.face_at_point(top + across * 85.0).unwrap().unwrap();
+            let topology = b.body.topology();
+            let edges: Vec<usize> =
+                (0..topology.edge_count()).filter(|&e| topology.edge_uses(e).is_some_and(|mut uses| uses.any(|u| u.face as usize == face))).collect();
+            assert_eq!(edges.len(), 2, "the ring's top face is bounded by its outer rim and the bore's rim");
+            // Four pick tolerances: the margin a face this wide keeps from its edges.
+            let margin = 4.0 * (b.body.size() * 1e-3).max(1e-3);
+            for k in 0..16 {
+                let (sin, cos) = (std::f64::consts::TAU * f64::from(k) / 16.0).det_sin_cos();
+                let out = across * cos + other * sin;
+                let hit = FaceHit { body: 0, face, point: top + out * 70.0, verified: false, on_point: false };
+                let q = hit.pick_point(&st, top + out * 69.0);
+                assert_eq!(b.body.face_at_point(q).unwrap(), Some(face), "turn {k}/16: {q:?} picks the top face");
+                let clear = point_closest(q, &b.body, Members::Edges(&edges)).unwrap().unwrap().distance;
+                assert!(clear >= margin, "turn {k}/16: {q:?} is {clear} from the exact rim, less than the margin {margin}");
+                // The face's nearest point that clear of the rim, to within a quarter of the margin.
+                let want = top + out * (70.0 + margin);
+                assert!(q.dist(want) <= margin / 4.0, "turn {k}/16: {q:?} is {} from {want:?}", q.dist(want));
+            }
+        }
     }
 }
