@@ -1847,6 +1847,64 @@ impl Document {
     }
 }
 
+/// What a sheet feature that edits a sheet goes through, the same for each (step 17 of
+/// `docs/design/sheet-kinds.md`): the sheet it found, refused laid flat where the feature says so;
+/// the sheet's rule, read at the sheet's own thickness; the feature's edit, with the panels it adds
+/// keyed (see [`tag_panels`]); and the sheet put back and built again. Each feature still finds its
+/// sheet its own way.
+struct SheetFront<'a> {
+    doc: &'a Document,
+    vals: &'a BTreeMap<String, Value>,
+    feature: u64,
+    at: usize,
+    /// The sheet the feature edits: a copy of the model's, until [`Self::build`] puts it back.
+    sheet: crate::SurfaceSheet,
+}
+
+impl<'a> SheetFront<'a> {
+    /// The sheet at `at` among the model's, which feature `f` edits. Laid flat, it is refused with
+    /// `flat` where the feature gives it (what to do first, "refold the sheet before ..."), and
+    /// taken as it is where not.
+    fn open(doc: &'a Document, vals: &'a BTreeMap<String, Value>, f: &Feature, st: &ModelState, at: usize, flat: Option<&str>) -> Result<Self> {
+        let sheet = st.surface_sheets.get(at).cloned().ok_or_else(|| DocError::Invalid("sheet".into()))?;
+        if let Some(why) = flat.filter(|_| sheet.unfolded) {
+            return Err(DocError::Invalid(why.into()));
+        }
+        Ok(Self { doc, vals, feature: f.id, at, sheet })
+    }
+
+    /// The sheet's rule, its values at the sheet's own thickness.
+    fn rule(&self) -> Result<crate::sheet::RuleValues> {
+        self.doc.rule_values_at(self.vals, &self.doc.sheet_rule(Some(&self.sheet.rule)), Some(self.sheet.thickness))
+    }
+
+    /// The length `given`, else the one of the rule's values that `of` reads (its bend radius, its
+    /// hem gap): the rule is read only where no length is given.
+    fn length_or(&self, given: Option<&crate::Expr>, of: impl FnOnce(&crate::sheet::RuleValues) -> f64) -> Result<f64> {
+        match given {
+            Some(e) => val(self.vals, e, Kind::Length),
+            None => Ok(of(&self.rule()?)),
+        }
+    }
+
+    /// The feature's `edit` of the sheet, the panels it adds keyed by `by` (see [`tag_panels`]).
+    fn keyed<T>(&mut self, by: PanelsBy<'_>, edit: impl FnOnce(&mut crate::SurfaceSheet) -> Result<T>) -> Result<T> {
+        let before = self.sheet.clone();
+        let from = self.sheet.sheet.panels.len();
+        let out = edit(&mut self.sheet)?;
+        tag_panels(&mut self.sheet, Some(&before), from, self.feature, by);
+        Ok(out)
+    }
+
+    /// The sheet put back among the model's, and built again.
+    fn build(self, st: &mut ModelState) -> Result<()> {
+        if !st.surface_sheets.set(self.at, self.sheet) {
+            return Err(DocError::Invalid("sheet".into()));
+        }
+        rebuild_surface_sheet(st, self.at)
+    }
+}
+
 /// Builds a sheet made from surfaces again after a change to it, and puts its body in place, its
 /// faces named from what the sheet says each was made for (see `lineage::sheet_lineage`).
 fn rebuild_surface_sheet(st: &mut ModelState, i: usize) -> Result<()> {
@@ -2085,11 +2143,8 @@ pub(super) fn sheet_eval(
             let at_free = surface_sheet_at(doc, st, body, f.edge_names.first().map(String::as_str), edges.first().map(|e| e.point.0), f.component);
             let i = at_free.or_else(|| surface_flange_sheet(doc, st, body, f, edges)).ok_or_else(|| DocError::Invalid("sheet".into()))?;
             let (h, a) = (val(vals, height, Kind::Length)?, val(vals, angle, Kind::Angle)?);
-            let sk = st.surface_sheets.get(i).ok_or_else(|| DocError::Invalid("sheet".into()))?;
-            if sk.unfolded {
-                return Err(DocError::Invalid("refold the sheet before adding flanges".into()));
-            }
-            let rv = doc.rule_values_at(vals, &doc.sheet_rule(Some(&sk.rule)), Some(sk.thickness))?;
+            let mut front = SheetFront::open(doc, vals, f, st, i, Some("refold the sheet before adding flanges"))?;
+            let rv = front.rule()?;
             let rr = match radius {
                 Some(e) => val(vals, e, Kind::Length)?,
                 None => rv.bend_radius,
@@ -2116,7 +2171,7 @@ pub(super) fn sheet_eval(
             // Each edge's own height and angle, else the feature's, and the stretches it bends in:
             // the whole edge, or each run of its segments (see `segment_runs`). Every segment is
             // checked before any edge is looked for, so a refusal names the segment written.
-            let t = sk.sheet.thickness;
+            let t = front.sheet.sheet.thickness;
             let least = |angle: f64| from.before_leg(angle, rr, t);
             let mut runs_of = Vec::with_capacity(edges.len());
             for (k, e) in edges.iter().enumerate() {
@@ -2131,8 +2186,8 @@ pub(super) fn sheet_eval(
                 runs_of.push(segment_runs(k, e, vals, (height, angle, *flip), &least)?);
             }
             // Every edge is found on the sheet as it was before any of them.
-            let mut sk = sk.clone();
-            let before = sk.clone();
+            let before = front.sheet.clone();
+            let sk = &mut front.sheet;
             let mut picks = Vec::with_capacity(edges.len());
             for (k, (e, runs)) in edges.iter().zip(runs_of).enumerate() {
                 let edge = match surface_edge_pick(st, &before, f.edge_names.get(k), e.point.0) {
@@ -2313,7 +2368,7 @@ pub(super) fn sheet_eval(
             }
             let made: Vec<usize> = made.into_iter().flatten().collect();
             sk.clear_of_neighbours(&made)?;
-            tag_panels(&mut sk, Some(&before), n0, f.id, PanelsBy::Bends(&[], offset.abs()));
+            tag_panels(sk, Some(&before), n0, f.id, PanelsBy::Bends(&[], offset.abs()));
             // The profile's holes are its panel's: their walls are named after the profile's
             // curves, as a cut's are (see `SurfaceSheet::name_hole`), under the flange and the key
             // its panel has just been given.
@@ -2333,7 +2388,7 @@ pub(super) fn sheet_eval(
                 let mut built = st.body(&before.body).cloned().ok_or_else(|| DocError::reselect(&before.body))?;
                 let depth = built.names.depth().unwrap_or(0).saturating_add(1);
                 let lineage =
-                    crate::lineage::SheetBefore::of(&built, &prev).and_then(|previous| crate::lineage::sheet_lineage(Some(previous), &sk, &solid));
+                    crate::lineage::SheetBefore::of(&built, &prev).and_then(|previous| crate::lineage::sheet_lineage(Some(previous), sk, &solid));
                 replace_traced_sheet_body(&mut built, solid, lineage.clone(), &sk.frames);
                 built.names = crate::naming::NameCell::traced(
                     Some(std::sync::Arc::new(crate::naming::NamingOrigin {
@@ -2350,12 +2405,11 @@ pub(super) fn sheet_eval(
                     if !joints.iter().any(|joint| made.contains(joint)) {
                         return Err(DocError::Invalid("a flange corner choice must include one of this feature's bends".into()));
                     }
-                    corner.apply(&mut sk, |source| sources.bend_joint_for_edge_name(source, &built), |expr| val(vals, expr, Kind::Length))?;
+                    corner.apply(sk, |source| sources.bend_joint_for_edge_name(source, &built), |expr| val(vals, expr, Kind::Length))?;
                 }
                 sk.parts = prev;
             }
-            st.surface_sheets.set(i, sk);
-            rebuild_surface_sheet(st, i)?;
+            front.build(st)?;
             for note in st.surface_sheets.get(i).map(|s| s.notes.clone()).unwrap_or_default() {
                 append_warning(warning, note);
             }
@@ -2380,21 +2434,10 @@ pub(super) fn sheet_eval(
             // The path's lines, in its order: each panel past the first is keyed by its own.
             let lines = drawn_lines(&ss, &order);
             let i = surface_sheet_at(doc, st, body, None, Some(edge.0), f.component).ok_or_else(|| DocError::Invalid("sheet".into()))?;
-            let sk = st.surface_sheets.get(i).ok_or_else(|| DocError::Invalid("sheet".into()))?;
-            if sk.unfolded {
-                return Err(DocError::Invalid("refold the sheet before adding flanges".into()));
-            }
-            let rr = match radius {
-                Some(e) => val(vals, e, Kind::Length)?,
-                None => doc.rule_values_at(vals, &doc.sheet_rule(Some(&sk.rule)), Some(sk.thickness))?.bend_radius,
-            };
-            if let Some(sk) = st.surface_sheets.get_mut(i) {
-                let before = sk.clone();
-                let n0 = sk.sheet.panels.len();
-                sk.add_path_flange(edge.0, &path, rr)?;
-                tag_panels(sk, Some(&before), n0, f.id, PanelsBy::Bends(&lines, 0.0));
-            }
-            rebuild_surface_sheet(st, i)
+            let mut front = SheetFront::open(doc, vals, f, st, i, Some("refold the sheet before adding flanges"))?;
+            let rr = front.length_or(radius.as_ref(), |rule| rule.bend_radius)?;
+            front.keyed(PanelsBy::Bends(&lines, 0.0), |sk| sk.add_path_flange(edge.0, &path, rr))?;
+            front.build(st)
         }
         FeatureKind::SheetPath { edge, body, .. } => Err(no_free_edge(doc, st, body, Some(edge.0), f.component)),
         FeatureKind::SheetPerforate { diameter, pitch, margin, pattern, body, sketch, profiles, cut } => {
@@ -2469,58 +2512,47 @@ pub(super) fn sheet_eval(
             let i = surface_sheet_at(doc, st, body, f.edge_names.first().map(String::as_str), edges.first().map(|p| p.0), f.component)
                 .ok_or_else(|| DocError::Invalid("sheet".into()))?;
             let l = val(vals, length, Kind::Length)?;
-            let mut sk = st.surface_sheets.get(i).cloned().ok_or_else(|| DocError::Invalid("sheet".into()))?;
-            if sk.unfolded {
-                return Err(DocError::Invalid("refold the sheet before adding hems".into()));
-            }
-            let g = match gap {
-                Some(e) => val(vals, e, Kind::Length)?,
-                None => doc.rule_values_at(vals, &doc.sheet_rule(Some(&sk.rule)), Some(sk.thickness))?.hem_gap,
-            };
-            let before = sk.clone();
+            let mut front = SheetFront::open(doc, vals, f, st, i, Some("refold the sheet before adding hems"))?;
+            let g = front.length_or(gap.as_ref(), |rule| rule.hem_gap)?;
+            let before = &front.sheet;
             let mut found = Vec::with_capacity(edges.len());
             for (k, p) in edges.iter().enumerate() {
-                let whole = surface_edge_pick(st, &before, f.edge_names.get(k), p.0)?;
+                let whole = surface_edge_pick(st, before, f.edge_names.get(k), p.0)?;
                 let edge = before.edge_left_by_cuts(whole, p.0)?;
                 found.push((edge, before.hole_corners(&whole, &edge)));
             }
-            let n0 = sk.sheet.panels.len();
-            for ((edge, corners), p) in found.into_iter().zip(edges) {
-                // An end at a bend across the edge: the hem stops where the bend starts (#29606).
-                let back = sk.bend_setbacks_at_ends(&edge);
-                if back.iter().any(|&s| s > 1e-9) {
-                    append_warning(
-                        warning,
-                        format!(
-                            "the hem on the edge at ({:.3}, {:.3}, {:.3}) {} ({:.3} mm short of the edge's end)",
-                            p.0.x,
-                            p.0.y,
-                            p.0.z,
-                            crate::HEM_STOPS_AT_BEND,
-                            back[0].max(back[1])
-                        ),
-                    );
+            front.keyed(PanelsBy::Bends(&[], 0.0), |sk| {
+                for ((edge, corners), p) in found.into_iter().zip(edges) {
+                    // An end at a bend across the edge: the hem stops where the bend starts (#29606).
+                    let back = sk.bend_setbacks_at_ends(&edge);
+                    if back.iter().any(|&s| s > 1e-9) {
+                        append_warning(
+                            warning,
+                            format!(
+                                "the hem on the edge at ({:.3}, {:.3}, {:.3}) {} ({:.3} mm short of the edge's end)",
+                                p.0.x,
+                                p.0.y,
+                                p.0.z,
+                                crate::HEM_STOPS_AT_BEND,
+                                back[0].max(back[1])
+                            ),
+                        );
+                    }
+                    sk.add_hem_on(edge, corners, l, g, *flip)?;
                 }
-                sk.add_hem_on(edge, corners, l, g, *flip)?;
-            }
-            tag_panels(&mut sk, Some(&before), n0, f.id, PanelsBy::Bends(&[], 0.0));
-            st.surface_sheets.set(i, sk);
-            rebuild_surface_sheet(st, i)
+                Ok(())
+            })?;
+            front.build(st)
         }
         FeatureKind::SheetHem { edges, body, .. } => Err(no_free_edge(doc, st, body, edges.first().map(|p| p.0), f.component)),
         FeatureKind::SheetFold { sketch, curve, a, b, angle, radius, position, flip, fixed, stays, body }
             if surface_fold_sheet(doc, st, body, sketch, curve, a, b, f.component).is_some() =>
         {
             let (i, a, b) = surface_fold_sheet(doc, st, body, sketch, curve, a, b, f.component).ok_or_else(|| DocError::Invalid("sheet".into()))?;
-            let sk = st.surface_sheets.get(i).ok_or_else(|| DocError::Invalid("sheet".into()))?;
-            if sk.unfolded {
-                return Err(DocError::Invalid("refold the sheet before folding it".into()));
-            }
+            let mut front = SheetFront::open(doc, vals, f, st, i, Some("refold the sheet before folding it"))?;
             let ang = val(vals, angle, Kind::Angle)?;
-            let rr = match radius {
-                Some(e) => val(vals, e, Kind::Length)?,
-                None => doc.rule_values_at(vals, &doc.sheet_rule(Some(&sk.rule)), Some(sk.thickness))?.bend_radius,
-            };
+            let rr = front.length_or(radius.as_ref(), |rule| rule.bend_radius)?;
+            let sk = &front.sheet;
             // The side that stays is the fold's own, decided when it was made; a fold saved
             // before it kept one decides it as it was made (and keeps it once opened), by its
             // fixed point where it has one, wherever that point lies now.
@@ -2535,14 +2567,9 @@ pub(super) fn sheet_eval(
             };
             let markers = sk.fold_markers(a, b, ang, rr, *flip, stays)?;
             let sheet_body = sk.body.clone();
-            if let Some(sk) = st.surface_sheets.get_mut(i) {
-                let before = sk.clone();
-                let n0 = sk.sheet.panels.len();
-                sk.add_fold(a, b, ang, rr, position, *flip, stays)?;
-                tag_panels(sk, Some(&before), n0, f.id, PanelsBy::Fold([a, b]));
-            }
+            front.keyed(PanelsBy::Fold([a, b]), |sk| sk.add_fold(a, b, ang, rr, position, *flip, stays))?;
             st.fold_runs.insert(f.id, crate::eval::FoldRun { body: sheet_body, a, b, radius: rr, markers });
-            rebuild_surface_sheet(st, i)
+            front.build(st)
         }
         FeatureKind::SheetFold { sketch, curve, body, .. } => {
             // No sheet takes the fold: its sketch line is gone or no line, the named body is no
@@ -2570,36 +2597,28 @@ pub(super) fn sheet_eval(
             }
             let (i, a, b) = surface_fold_sheet(doc, st, body, sketch, curve, a, b, f.component)
                 .ok_or_else(|| DocError::Invalid("the jog line must lie on a flat face of a sheet metal body".into()))?;
-            let sk = st.surface_sheets.get(i).ok_or_else(|| DocError::Invalid("sheet".into()))?;
-            if sk.unfolded {
-                return Err(DocError::Invalid("refold the sheet before jogging it".into()));
-            }
+            let mut front = SheetFront::open(doc, vals, f, st, i, Some("refold the sheet before jogging it"))?;
             let off = val(vals, offset, Kind::Length)?;
             let ang = val(vals, angle, Kind::Angle)?;
             // The rule's radius at the sheet's own thickness, as Fold takes it.
-            let rr = match radius {
-                Some(e) => val(vals, e, Kind::Length)?,
-                None => doc.rule_values_at(vals, &doc.sheet_rule(Some(&sk.rule)), Some(sk.thickness))?.bend_radius,
-            };
+            let rr = front.length_or(radius.as_ref(), |rule| rule.bend_radius)?;
             let step = crate::sheet_surface_jog::JogStep { offset: off, measure, angle: ang, radius: rr, position, flip: *flip };
             // The side that stays is the jog's own, decided when it was made.
             let stays = match stays {
                 Some(side) => *side,
                 None => {
-                    let sheet_comp = st.body(&sk.body).map(|b| doc.model_body_component(b)).unwrap_or(f.component);
+                    let sheet_comp = st.body(&front.sheet.body).map(|b| doc.model_body_component(b)).unwrap_or(f.component);
                     let m = relative_transform(doc, f.component, sheet_comp).unwrap_or(crate::IDENTITY);
-                    sk.jog_side(a, b, step, fixed.map(|p| apply_point(&m, p.0)))?
+                    front.sheet.jog_side(a, b, step, fixed.map(|p| apply_point(&m, p.0)))?
                 }
             };
-            if let Some(sk) = st.surface_sheets.get_mut(i) {
-                // Each of the two folds keys its new panels as a fold does, on the panel it
-                // folds and along its own line.
-                let mut made = |sk: &mut crate::SurfaceSheet, before: &crate::SurfaceSheet, line: [Vec3; 2]| {
-                    tag_panels(sk, Some(before), before.sheet.panels.len(), f.id, PanelsBy::Fold(line));
-                };
-                sk.add_jog(a, b, step, stays, &mut made)?;
-            }
-            rebuild_surface_sheet(st, i)
+            // Each of the two folds keys its new panels as a fold does, on the panel it folds and
+            // along its own line, so the jog keys its own rather than through the front's.
+            let mut made = |sk: &mut crate::SurfaceSheet, before: &crate::SurfaceSheet, line: [Vec3; 2]| {
+                tag_panels(sk, Some(before), before.sheet.panels.len(), f.id, PanelsBy::Fold(line));
+            };
+            front.sheet.add_jog(a, b, step, stays, &mut made)?;
+            front.build(st)
         }
         FeatureKind::SheetTab { sketch, profiles, body } => {
             let ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
@@ -2697,12 +2716,9 @@ pub(super) fn sheet_eval(
                     }
                 }
             };
-            let sk = st.surface_sheets.get(i).ok_or_else(|| DocError::Invalid("sheet".into()))?;
-            if sk.unfolded {
-                return Err(DocError::Invalid("refold the sheet before adding beads".into()));
-            }
-            let rv = doc.rule_values_at(vals, &doc.sheet_rule(Some(&sk.rule)), Some(sk.thickness))?;
-            let t = sk.sheet.thickness;
+            let mut front = SheetFront::open(doc, vals, f, st, i, Some("refold the sheet before adding beads"))?;
+            let rv = front.rule()?;
+            let t = front.sheet.sheet.thickness;
             let d = val(vals, depth, Kind::Length)?;
             let w = val(vals, width, Kind::Length)?;
             let a = match (angle, crown_width) {
@@ -2723,13 +2739,13 @@ pub(super) fn sheet_eval(
             };
             let (rb, rc) = (or(base_radius, rv.bend_radius)?, or(crown_radius, rv.bend_radius)?);
             let (el, m) = (or(end_length, 3.0 * d)?, or(margin, 3.0 * t)?);
-            if sk.beads.len().saturating_add(lines.len()) > crate::sheet_surface_bead::MAX_BEADS {
+            if front.sheet.beads.len().saturating_add(lines.len()) > crate::sheet_surface_bead::MAX_BEADS {
                 return Err(DocError::Invalid(format!("a sheet takes at most {} beads", crate::sheet_surface_bead::MAX_BEADS)));
             }
-            let mut sk = sk.clone();
+            let sk = &mut front.sheet;
             let mut notes = Vec::new();
             for (curve, pa, pb) in lines {
-                let (panel, qa, qb, far) = on(&sk, pa, pb)?;
+                let (panel, qa, qb, far) = on(sk, pa, pb)?;
                 let bead = crate::SurfaceBead {
                     feature: f.id,
                     curve: curve.clone(),
@@ -2752,8 +2768,7 @@ pub(super) fn sheet_eval(
             if !notes.is_empty() {
                 append_warning(warning, notes.join("; "));
             }
-            st.surface_sheets.set(i, sk);
-            rebuild_surface_sheet(st, i)
+            front.build(st)
         }
         FeatureKind::SheetUnfold { body, refold, fixed } => {
             let i = surface_sheet_for(st, body, |s| s.unfolded == *refold).ok_or_else(|| match body {
