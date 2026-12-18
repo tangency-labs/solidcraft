@@ -326,13 +326,17 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
     if let Some(tried) = crate::validation::tried_gap(body, max_gap, &crate::validation::decided_on(body, own)) {
         return tried.map(|refused| GapRepairOutcome::Unchanged { refused });
     }
-    let repaired = repair_bad_gaps_exempt(body, max_gap, own, &[]);
+    let mut ops_was_settled = false;
+    let repaired = gap_repair_of(body, max_gap, own, &[], &mut ops_was_settled);
     let tried = match &repaired {
         Ok(GapRepairOutcome::Unchanged { refused }) => Some(Ok(refused.clone())),
         Ok(GapRepairOutcome::Healed(..)) | Err(KernelError::Heal(HealFailure::Stopped) | KernelError::Internal(_)) => None,
         Err(e) => Some(Err(e.clone())),
     };
-    if let Some(tried) = tried.filter(|_| crate::validation::settled(body)) {
+    // As [`heal_given_check`]: the repair releases the solidcore-ops form it made, so whether
+    // that form was settled is read before the release.
+    let settled = crate::validation::settled(body) || (ops_was_settled && !stopped() && !crate::watch::cancelled());
+    if let Some(tried) = tried.filter(|_| settled) {
         let on = crate::validation::decided_on(body, own);
         crate::validation::know(body, |k| k.gaps.push((max_gap.to_bits(), on, tried)));
     }
@@ -342,6 +346,12 @@ pub(crate) fn repair_bad_gaps(body: &Body, max_gap: f64, own: Option<&CheckFailu
 /// [`repair_bad_gaps`], ignoring test numbers in `exempt` when judging SMLib's check of `body`
 /// and the repaired result (used after sewing, where tolerance-bound tests are exempted).
 pub(crate) fn repair_bad_gaps_exempt(body: &Body, max_gap: f64, own: Option<&CheckFailure>, exempt: &[u32]) -> Result<GapRepairOutcome> {
+    gap_repair_of(body, max_gap, own, exempt, &mut false)
+}
+
+/// [`repair_bad_gaps_exempt`], run, telling whether `body`'s solidcore-ops form was settled before
+/// the repair released it (`ops_was_settled`).
+fn gap_repair_of(body: &Body, max_gap: f64, own: Option<&CheckFailure>, exempt: &[u32], ops_was_settled: &mut bool) -> Result<GapRepairOutcome> {
     let before_forms = body.kernel_forms_snapshot();
     let Some(form) = body.ops_body() else {
         return Ok(GapRepairOutcome::Unchanged { refused: Vec::new() });
@@ -381,6 +391,7 @@ pub(crate) fn repair_bad_gaps_exempt(body: &Body, max_gap: f64, own: Option<&Che
     };
     let solidcore_ops::heal::HealedBody { body: repaired_ops, record, face_source } = repaired;
     drop(repaired_ops);
+    *ops_was_settled = body.ops_settled();
     drop(form);
     body.release_kernel_forms_since(before_forms);
     let out = Body::from_record(record)?.with_color(body.color()).inherit_regularization_protection(body);
@@ -860,5 +871,40 @@ mod tests {
         let (out_warm, heal_warm) = heal_given_check(&warm, own.as_ref()).unwrap().expect("warm heal kept");
         assert_eq!(heal_cold, heal_warm);
         assert_eq!(out_cold.record(), out_warm.record());
+    }
+
+    /// A gap repair whose healed body's check cannot run is remembered as tried, as when its
+    /// body's solidcore-ops form was settled before the repair released it: the release makes a
+    /// cold body's form unsettled again, so settlement is read before it.
+    #[test]
+    fn a_gap_repair_refused_after_releasing_its_form_is_remembered() {
+        let v = solidcore_record::Vec3::new;
+        let b = crate::box_solid(v(0.0, 0.0, 0.0), v(10.0, 20.0, 30.0)).unwrap();
+        let faces: Vec<Body> = [[5.0, 10.0, 0.0], [5.0, 10.0, 30.0], [0.0, 10.0, 15.0], [10.0, 10.0, 15.0], [5.0, 0.0, 15.0], [5.0, 20.0, 15.0]]
+            .iter()
+            .map(|p| crate::copy_faces(&b, &[v(p[0], p[1], p[2])]).unwrap())
+            .collect();
+        let open = crate::stitch(&[&faces[0], &faces[2], &faces[3], &faces[4], &faces[5]], 0.0).unwrap();
+        let lid = crate::transform(&faces[1], v(0.0, 0.0, 0.03), v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 0.0).unwrap();
+        let part = crate::stitch(&[&open, &lid], 1e-6).unwrap();
+        let (sewn, _) = crate::repair(&part, &crate::RepairOptions { gap: 0.2, patch_holes: false, heal_first: true }).unwrap();
+        let mut r = sewn.record().clone();
+        let mut moved = false;
+        for e in &mut r.edges {
+            if let solidcore_record::brep::Curve::Line { start, end } = &mut e.curve
+                && start[2].abs() < 1e-6
+                && end[2].abs() < 1e-6
+            {
+                start[2] += 3.0e-4;
+                end[2] += 3.0e-4;
+                moved = true;
+                break;
+            }
+        }
+        assert!(moved);
+        let bad = Body::from_record(r).unwrap();
+        let refused = crate::validation::with_check_refused(|| repair_bad_gaps(&bad, 0.2, None));
+        assert!(matches!(refused, Err(KernelError::Heal(HealFailure::CouldNotRun(_)))), "{:?}", refused.as_ref().err());
+        assert!(crate::validation::tried_gap(&bad, 0.2, &None).is_some(), "the refused repair is remembered");
     }
 }
