@@ -3661,8 +3661,10 @@ impl OffsetFacesExecutive {
                 b.refresh_cached_topology();
                 return match r {
                     Ok(true) => {
+                        // the stretch's diagnostics, not those of the move it replaces
                         self.refusal = OffsetFacesRefusal::None;
                         self.reason.clear();
+                        self.followed = 0;
                         Ok(())
                     }
                     Err(e) if e.is_unported_or_cancelled() => Err(e),
@@ -6692,6 +6694,9 @@ mod tests {
                     };
                     let what = format!("{deg} deg, end y = {}, transform {transform}", 10.0 * side);
                     assert!(moved.is_ok(), "{what}: {moved:?}");
+                    // the stretch in pieces takes no blend off: its rounds move with the end
+                    assert_eq!(ex.followed_blends(), 0, "{what}");
+                    assert_eq!(ex.refusal(), OffsetFacesRefusal::None, "{what}");
                     let lowest = b
                         .vertices()
                         .ids()
