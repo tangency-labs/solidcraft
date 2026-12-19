@@ -23,6 +23,7 @@ fn schemas_and_the_key_check_agree() {
             "sketch",
             "slot_length",
             "slot_width",
+            "target_features",
             "targets",
         ],
     );

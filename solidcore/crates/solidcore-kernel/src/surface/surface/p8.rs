@@ -845,12 +845,32 @@ impl Surface {
         max_continuity: ContinuityType,
         at_continuity: bool,
     ) -> Result<(Vec<f64>, Vec<f64>)> {
+        self.find_knots_by_max_continuity_within(k, max_continuity, at_continuity, None)
+    }
+
+    /// [`Surface::find_knots_by_max_continuity`] with, for `Some(angle_deg)`, the continuities
+    /// read with tangents that differ by no more than `angle_deg` degrees taken as one
+    /// ([`Surface::calculate_continuities_within`]); `None` is upstream's half a degree.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::find_knots_by_max_continuity`].
+    pub(crate) fn find_knots_by_max_continuity_within(
+        &self,
+        k: &Kernel,
+        max_continuity: ContinuityType,
+        at_continuity: bool,
+        angle_deg: Option<f64>,
+    ) -> Result<(Vec<f64>, Vec<f64>)> {
         let mut found = [Vec::new(), Vec::new()];
         for (dir, out) in [SurfParamType::U, SurfParamType::V]
             .into_iter()
             .zip(found.iter_mut())
         {
-            let (_, continuities) = self.calculate_continuities(k, dir)?;
+            let (_, continuities) = match angle_deg {
+                Some(angle) => self.calculate_continuities_within(k, dir, angle, &mut None)?,
+                None => self.calculate_continuities(k, dir)?,
+            };
             let (knots, _) = self.knots_with_nurb(k, dir, None)?;
             // note: can't say knots.len() - 1
             let mut i = 1;
