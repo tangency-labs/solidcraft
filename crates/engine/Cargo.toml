@@ -32,6 +32,7 @@ bundled-render-library = []
 raytrace-cpu = ["solidcraft-render/raytrace-cpu"]
 # Solidcore's own profiler, dumped as JSON Lines through `kernel::write_kernel_profiles`.
 solidcore-profile = ["solidcraft-kernel/solidcore-profile"]
+solidcore-attempts = ["solidcraft-kernel/solidcore-attempts"]
 # solidcore held as if it were another kernel (`SOLIDCRAFT_KERNEL=loopback`), for measurement only
 # (solidcraft-kernel's `backend-loopback`); no build we ship turns it on.
 kernel-loopback = ["solidcraft-kernel/backend-loopback"]
