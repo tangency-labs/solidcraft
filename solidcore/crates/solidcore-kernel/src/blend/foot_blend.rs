@@ -66,6 +66,9 @@ use bead_end::{
     continuing_faces, held_on_any, reach_box, reaching_support, with_holes, FacesWithHoles,
 };
 
+/// A piece `cut_stretch` gives back: its two stations and the index that goes with them.
+type CutPiece = (FootStation, FootStation, usize);
+
 use crate::blend::fillet_executive::supported::is_radius_supported;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::curve::curve::Curve;
@@ -9108,7 +9111,7 @@ impl FootBlend {
         law: LegLaw,
         a: FootStation,
         b: FootStation,
-    ) -> Result<std::result::Result<Vec<(FootStation, FootStation, usize)>, SideMiss>> {
+    ) -> Result<std::result::Result<Vec<CutPiece>, SideMiss>> {
         // the smaller leg at a parameter: the weld's, or in a zone the law's there
         let least = |t: f64| law.at(t).iter().fold(f64::INFINITY, |m, leg| m.min(*leg));
         let reach = least(a.t).min(least(b.t)) * PIECE_OF_LEG;
