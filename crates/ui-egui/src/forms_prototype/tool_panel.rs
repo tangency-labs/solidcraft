@@ -649,29 +649,72 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     Ok(json!({"topology":topology}))
 }
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let Some(mut state) = app.forms_prototype.tool_panel.take() else {
-        ui.label(tr!(app, "forms.prototype.external_preview"));
-        if crate::ui_kit::button(ui, tr!(app, "forms.prototype.apply"), crate::ui_kit::Button::Enabled(live_cad::mesh(app).is_some())).clicked() {
-            run(app, "form.prototype.tool.apply", json!({}));
-        }
-        if crate::ui_kit::button(ui, tr!(app, "forms.prototype.cancel"), crate::ui_kit::Button::Normal).clicked() {
-            run(app, "form.prototype.tool.cancel", json!({}));
-        }
-        return;
-    };
-    ui.heading(app.tr_by_id(state.mode.title()));
+    let mut state = app.forms_prototype.tool_panel.take();
+    if let Some(tool) = &state {
+        ui.heading(app.tr_by_id(tool.mode.title()));
+    }
+    // Process this frame's edits before deciding whether Apply is ready.
+    let height = (ui.available_height() - Tokens::get().form_footer_height - ui.spacing().item_spacing.y).max(0.0);
+    let body = egui::ScrollArea::vertical()
+        .id_salt("forms_active_tool_scroll")
+        .min_scrolled_height(0.0)
+        .max_height(height)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if let Some(tool) = &mut state {
+                show_body(app, ui, tool);
+            } else {
+                ui.label(tr!(app, "forms.prototype.external_preview"));
+            }
+            if !app.preferences.forms_compact_editor {
+                diagnostics::show_status(app, ui);
+                diagnostics::show_legacy_details(app, ui);
+            }
+        });
+    crate::scenario::publish_rect("forms_tool_body", body.inner_rect);
+    let ready = state.as_ref().is_none_or(|tool| can_apply(tool) && context::complete(app)) && live_cad::mesh(app).is_some();
+    let mut done = false;
+    crate::ui_kit::Panel::editor_footer(ui, "forms_tool_footer", |ui| {
+        ui.horizontal(|ui| {
+            let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.apply"), crate::ui_kit::Button::Enabled(ready));
+            crate::scenario::publish_target("forms_tool_apply", r.rect);
+            if r.clicked() {
+                done = run(app, "form.prototype.tool.apply", json!({}));
+            }
+            let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.cancel"), crate::ui_kit::Button::Normal);
+            crate::scenario::publish_target("forms_tool_cancel", r.rect);
+            if r.clicked() && run(app, "form.prototype.tool.cancel", json!({})) {
+                if let Some(tool) = &state {
+                    app.forms_prototype.elements = tool.elements.clone();
+                    app.forms_prototype.pivot = tool.pivot;
+                    selection::sync(app);
+                }
+                done = true;
+            }
+        });
+    });
+    if !done {
+        app.forms_prototype.tool_panel = state;
+    } else {
+        app.forms_prototype.other_preview = None;
+        app.forms_prototype.matching_preview = false;
+        app.forms_prototype.mirror_face_pick = false;
+    }
+}
+
+fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     if state.mode == Mode::Collapse && app.session.forms_prototype.as_ref().is_some_and(|form| form.hierarchy.is_some()) {
         ui.add(egui::Label::new(tr!(app, "forms.collapse.help")).wrap());
     }
     if state.mode == Mode::Pipe {
-        pipe_panel::show(app, ui, &mut state);
+        pipe_panel::show(app, ui, state);
     }
     if state.mode == Mode::MakeSymmetric {
-        mirror_panel::show(app, ui, &mut state);
+        mirror_panel::show(app, ui, state);
         app.forms_prototype.mirror_face_pick = state.picking_support;
     }
     if state.mode == Mode::Smooth {
-        smooth_panel::show(app, ui, &mut state);
+        smooth_panel::show(app, ui, state);
     }
     if matches!(state.mode, Mode::Match | Mode::Surface) {
         let bodies: Vec<_> = state.supports.iter().map(|(name, _)| name.as_str()).collect();
@@ -920,15 +963,15 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.add(egui::Label::new(tr!(app, "forms.prototype.bridge_bakes_local")).wrap());
     }
     let now = ui.input(|i| i.time);
-    let request = params(app, &state);
-    update_request(&mut state, request, now);
+    let request = params(app, state);
+    update_request(state, request, now);
     if state.pending.is_none()
         && state.desired != state.applied
         && !state.failed.as_ref().is_some_and(|(given, _)| state.desired.as_ref() == Some(given))
         && let Some(given) = state.desired.clone()
     {
         if now >= state.deadline {
-            compute(app, ui.ctx(), &mut state, given);
+            compute(app, ui.ctx(), state, given);
         } else {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(125));
         }
@@ -941,30 +984,6 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if let Some(error) = state.error.as_ref().or(app.forms_prototype.live.error.as_ref()).or(app.forms_prototype.context.error.as_ref()) {
         ui.add(egui::Label::new(egui::RichText::new(error).color(Tokens::get().error)).wrap());
-    }
-    let ready = can_apply(&state) && context::complete(app) && live_cad::mesh(app).is_some();
-    let mut done = false;
-    ui.horizontal(|ui| {
-        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.apply"), crate::ui_kit::Button::Enabled(ready));
-        crate::scenario::publish_handle("forms_tool_apply", r.rect.center());
-        if r.clicked() && run(app, "form.prototype.tool.apply", json!({})) {
-            done = true;
-        }
-        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.cancel"), crate::ui_kit::Button::Normal);
-        crate::scenario::publish_handle("forms_tool_cancel", r.rect.center());
-        if r.clicked() && run(app, "form.prototype.tool.cancel", json!({})) {
-            app.forms_prototype.elements = state.elements.clone();
-            app.forms_prototype.pivot = state.pivot;
-            selection::sync(app);
-            done = true;
-        }
-    });
-    if !done {
-        app.forms_prototype.tool_panel = Some(state);
-    } else {
-        app.forms_prototype.other_preview = None;
-        app.forms_prototype.matching_preview = false;
-        app.forms_prototype.mirror_face_pick = false;
     }
 }
 fn opening_choices(openings: &[Vec<usize>]) -> Vec<String> {

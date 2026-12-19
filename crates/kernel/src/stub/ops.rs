@@ -101,6 +101,15 @@ pub fn draft(_b: &Body, _faces: &[Vec3], _neutral: &Plane, _pull: Vec3, _angle: 
     refused("draft")
 }
 
+/// Tilt the faces of `b` at indices `faces` by `angle` about their line on the neutral plane, as
+/// [`draft`] tilts the faces near points.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn draft_faces(_b: &Body, _faces: &[usize], _neutral: &Plane, _pull: Vec3, _angle: f64) -> Result<Body> {
+    refused("draft faces")
+}
+
 /// `region` extruded `length` along `dir_sign` × the plane's normal with its sides sloping by
 /// `taper` (radians), sharp corners closed as `corner` says.
 ///
