@@ -2220,6 +2220,9 @@ impl Local {
                 return Err(op_err());
             };
             let (g1, g2) = (v1 - b, v2 - b);
+            // the mirrored points' bound, every row's: a row's second point carries its own
+            // row's errors, not those of the rows solved before it
+            let mirrored = err;
             for (row, q) in self.rows.iter().zip(ext.iter_mut()) {
                 let mut back = row.iter().rev();
                 let (Some(&pn), Some(&pn1), Some(&pn2)) = (back.next(), back.next(), back.next())
@@ -2242,7 +2245,7 @@ impl Local {
                     .flatten()
                     .fold(0.0_f64, |m, c| m.max(c.abs()));
                 let gain = 1.0 + g2 * (2.0 * g1 / h1 * (1.0 / h1 + 1.0 / h2) + 2.0 / g1);
-                err = err.max(gain * (err + self.err) + gamma(12) * gain * m);
+                err = err.max(gain * (mirrored + self.err) + gamma(12) * gain * m);
             }
         }
         let mut out = self.joined(ext, &knots)?;
@@ -2618,6 +2621,7 @@ mod blend;
 pub mod local_iso;
 mod measure;
 mod sides;
+mod uniform;
 pub use sides::round_the_axis;
 pub use sides::{ExtendedSides, SideExtension};
 
