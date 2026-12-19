@@ -265,6 +265,7 @@ fn labels(record: &Sheet) -> Set {
             font: String::new(),
             text_direction: crate::drawing_dimension_paper::TextDirection::Aligned,
             text_height: solidcraft_doc::drawing::DEFAULT_TEXT_MM,
+            ends: Vec::new(),
         },
         &[],
         true,
@@ -4050,6 +4051,8 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 tolerance: None,
                 last_good: None,
                 from_model: None,
+                first_end: None,
+                second_end: None,
                 text_height: None,
                 length_format: None,
             };
@@ -4065,7 +4068,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 members: vec![],
                 exact: true,
                 points: vec![at(0.0), at(0.5), at(-0.5), at(0.5)],
-                reach: [None, None],
+                reach: [Vec::new(), Vec::new()],
             };
             let paper = crate::drawing_dimension_paper::paper_group(
                 &dimension,
@@ -4074,6 +4077,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
                 0.0,
                 None,
                 LineGroup::DEFAULT,
+                [EndStyle::default(); 2],
                 crate::drawing_dimension_paper::TextDirection::of(drawing),
                 &lettering,
                 Default::default(),
@@ -4207,16 +4211,21 @@ fn a_dimensions_text_is_in_the_reply_and_the_export() {
     assert_eq!(exported["dimensions"][0]["drawn"], json!(true), "{exported}");
 }
 
-/// A dimension's text is set in its drawing's language and font: changing either reads it again,
-/// as changing the units does.
+/// A dimension's text is set in its drawing's language and font, and its lines end as its sheet
+/// says: changing any of them reads it again, as changing the units does.
 #[test]
-fn a_new_language_or_font_reads_the_dimensions_again() {
+fn a_new_language_font_or_end_style_reads_the_dimensions_again() {
     let (mut s, sheet, [front, _]) = front_and_top();
     let id = top_edge(&mut s, front);
     settled(&mut s, sheet);
     assert!(extract(&mut s, sheet).unwrap().stale_dimensions.is_empty());
-    for change in [json!({"language": "de"}), json!({"font": solidcraft_sketch::DEFAULT_FONT_FAMILY})] {
-        run(&mut s, "drawing.set", change.clone());
+    let changes = [
+        ("drawing.set", json!({"language": "de"})),
+        ("drawing.set", json!({"font": solidcraft_sketch::DEFAULT_FONT_FAMILY})),
+        ("drawing.sheet.set", json!({"sheet": ids::encode(sheet), "terminator": "oblique"})),
+    ];
+    for (command, change) in changes {
+        run(&mut s, command, change.clone());
         assert_eq!(extract(&mut s, sheet).unwrap().stale_dimensions, vec![id], "{change}");
         let again = settled(&mut s, sheet);
         assert!(again.stale_dimensions.is_empty() && again.dimensions.iter().any(|d| d.dimension == id && d.drawn), "{change}");
@@ -11216,6 +11225,21 @@ fn simplify_view_group_compacts_dense_polylines_within_chord() {
     Scene::new(Vec2::new(420.0, 297.0), vec![compact]).validate().unwrap();
 }
 
+/// A line that goes to a point and straight back (a tiny edge an assembly's view draws twice) keeps
+/// its turn when it is shorter than the chord: without it, the line's ends are one point and the sheet
+/// refuses the whole view as a "collapsed curve" (#33381).
+#[test]
+fn simplify_view_group_keeps_the_turn_of_a_line_shorter_than_the_chord() {
+    let (a, b) = (Vec2::new(148.486, 110.567), Vec2::new(148.491, 110.566));
+    assert!(a.dist(b) < CHORD_MM);
+    let there_and_back = vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: a }];
+    let stroke = Item::Stroke { path: there_and_back, closed: true, width_mm: 0.5, pattern: None };
+    let group = Group { object: 42, kind: ObjectKind::View, items: vec![stroke] };
+    let compact = simplify_view_group(&group, CHORD_MM);
+    assert_eq!(compact, group);
+    assert_eq!(Scene::new(Vec2::new(420.0, 297.0), vec![compact]).validate(), Ok(()));
+}
+
 /// Multi-view sheets whose combined views exceed `MAX_RECORDS` compact their drawn views'
 /// over-sampled polylines to `chord_mm` so all views fit, while sheets already under
 /// `MAX_RECORDS` are left byte-for-byte untouched (Part of #860).
@@ -11719,7 +11743,12 @@ fn ordinate_search_builds_one_leader_per_member() {
         let shape = view_shape_now(&s, d, view).unwrap();
         assert_eq!(shape.neighbours.len(), 4, "only the ISO sheet edges bound the view");
         let fonts = PaperFonts::new(&d.font, &d.language, true);
-        let local = paper::ViewShape { boundary: shape.boundary, lines: shape.lines.as_deref(), neighbours: &shape.neighbours };
+        let local = paper::ViewShape {
+            boundary: shape.boundary,
+            lines: shape.lines.as_deref(),
+            neighbours: &shape.neighbours,
+            centre_strokes: &shape.centre_strokes,
+        };
 
         LEADERS.with(|count| count.set(0));
         let laid = paper::paper_group(
@@ -11729,6 +11758,7 @@ fn ordinate_search_builds_one_leader_per_member() {
             on.rotation,
             None,
             on.line_group,
+            d.dimension_ends(dimension),
             paper::TextDirection::of(d),
             &fonts,
             local,
@@ -11907,4 +11937,79 @@ mod dropped_view_jobs {
         let (new, old) = (median(&mut times[0]), median(&mut times[1]));
         println!("| 41 bodies, front and top | {old} | {new} | {} | {} |", prepared[1], prepared[0]);
     }
+}
+
+/// Adding, editing (`overshoot_mm`), or removing a hole centre mark on a settled sheet invalidates
+/// cached linear dimensions on that view and refreshes the view's centre strokes before relayout so
+/// the extension line starts past the updated centre mark end (and matches one-shot `build`).
+#[test]
+fn centre_mark_add_edit_and_remove_invalidate_cached_linear_dimensions() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 6, "corner": [-50, -30, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [-20, 0, 6], "direction": [0, 0, -1], "diameter": 8, "targets": ["Plate"]}));
+    run(&mut s, "solid.hole", json!({"position": [20, 0, 6], "direction": [0, 0, -1], "diameter": 12, "targets": ["Plate"]}));
+    run(&mut s, "drawing.create", json!({}));
+    let view_out = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [200, 150]}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    let (rim_a, rim_b) = {
+        let state = s.model.state();
+        let mesh = state.body("Plate").unwrap().mesh();
+        let at_xy = |cx: f64, r: f64| {
+            mesh.edges
+                .iter()
+                .position(|l| !l.is_empty() && l.iter().all(|p| (p.z - 6.0).abs() < 1e-4 && (cad_geom::det::hypot(p.x - cx, p.y) - r).abs() < 1e-3))
+                .unwrap()
+        };
+        (at_xy(-20.0, 4.0), at_xy(20.0, 6.0))
+    };
+    let added = run(
+        &mut s,
+        "drawing.dimension.add",
+        json!({
+            "view": view_out["view"],
+            "kind": {
+                "linear": {
+                    "a": {"centre": {"body": "Plate", "index": rim_a}},
+                    "b": {"centre": {"body": "Plate", "index": rim_b}},
+                    "direction": "horizontal"
+                }
+            },
+            "line_through_mm": [200, 195]
+        }),
+    );
+    let dim_id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    let left_ext_y = |s: &Session| {
+        let entry = s.drawing_scenes.dimensions.get(&dim_id).expect("dimension cached");
+        entry.drawn.layout.lines.iter().find(|(role, _)| *role == crate::drawing_dimension_paper::LineRole::Extension).expect("extension line").1[0].y
+    };
+
+    // 1. Settle with no centre marks: extension starts 1.0 mm above the hole centre (view-local y = 1.0).
+    let initial = settled(&mut s, sheet);
+    assert!(initial.stale_dimensions.is_empty());
+    assert!((left_ext_y(&s) - 1.0).abs() < 1e-4, "no mark: {}", left_ext_y(&s));
+    assert_eq!(bytes(&initial.scene), bytes(&built(&s, sheet).scene));
+
+    // 2. Add a centre mark (R4 + 2 mm overshoot) on the settled sheet -> dimension becomes stale and
+    // refreshes to y = 4 + 2 + 1 = 7.0.
+    let mark =
+        run(&mut s, "drawing.center_mark.add", json!({"view": view_out["view"], "edge": {"body": "Plate", "index": rim_a}, "overshoot_mm": 2.0}));
+    assert!(extract(&mut s, sheet).unwrap().stale_dimensions.contains(&dim_id), "add must invalidate cached linear dimension");
+    let after_add = settled(&mut s, sheet);
+    assert!((left_ext_y(&s) - 7.0).abs() < 1e-4, "after add: {}", left_ext_y(&s));
+    assert_eq!(bytes(&after_add.scene), bytes(&built(&s, sheet).scene));
+
+    // 3. Edit overshoot_mm from 2 to 10 on the settled sheet -> dimension becomes stale and
+    // refreshes to y = 4 + 10 + 1 = 15.0.
+    run(&mut s, "drawing.center_mark.edit", json!({"mark": mark["mark"], "overshoot_mm": 10.0}));
+    assert!(extract(&mut s, sheet).unwrap().stale_dimensions.contains(&dim_id), "edit must invalidate cached linear dimension");
+    let after_edit = settled(&mut s, sheet);
+    assert!((left_ext_y(&s) - 15.0).abs() < 1e-4, "after edit: {}", left_ext_y(&s));
+    assert_eq!(bytes(&after_edit.scene), bytes(&built(&s, sheet).scene));
+
+    // 4. Remove the centre mark on the settled sheet -> dimension becomes stale and returns to y = 1.0.
+    run(&mut s, "drawing.center_mark.remove", json!({"mark": mark["mark"]}));
+    assert!(extract(&mut s, sheet).unwrap().stale_dimensions.contains(&dim_id), "remove must invalidate cached linear dimension");
+    let after_remove = settled(&mut s, sheet);
+    assert!((left_ext_y(&s) - 1.0).abs() < 1e-4, "after remove: {}", left_ext_y(&s));
+    assert_eq!(bytes(&after_remove.scene), bytes(&built(&s, sheet).scene));
 }
