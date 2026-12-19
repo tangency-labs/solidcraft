@@ -11758,3 +11758,32 @@ fn only_missing_glyphs_path_text_and_whitespace_font_warn_once_through_roundtrip
     let reopened_warn = reopened.model.result(sketch_id).and_then(|res| res.warning.as_deref()).unwrap_or_default();
     assert_eq!(reopened_warn, warn);
 }
+
+#[test]
+fn offset_names_owning_sketch_when_given_curve_ids_from_another_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "BaseSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "EmptySketch"}));
+    let err = s
+        .execute("sketch.offset", &json!({"curves": ["l2", "l4", "l1"], "distance": "2", "chain": true, "flip": false, "instances": 1}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unknown curve `l2`"), "{err}");
+    assert!(err.contains("BaseSketch"), "{err}");
+    assert!(err.contains("project"), "{err}");
+
+    let missing = s.execute("sketch.offset", &json!({"curves": ["l999"], "distance": "2"})).unwrap_err().to_string();
+    assert!(missing.contains("unknown curve `l999`"), "{missing}");
+    assert!(!missing.contains("BaseSketch"), "{missing}");
+
+    // When two other sketches contain `l1`, both are named.
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "ThirdSketch"}));
+    let both = s.execute("sketch.offset", &json!({"curves": ["l1"], "distance": "2"})).unwrap_err().to_string();
+    assert!(both.contains("unknown curve `l1`"), "{both}");
+    assert!(both.contains("BaseSketch") && both.contains("EmptySketch"), "{both}");
+}

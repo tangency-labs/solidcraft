@@ -38,7 +38,7 @@ use std::rc::Rc;
 
 use crate::patches::surface3::Surf;
 
-use crate::patch::ExactPatchSource;
+use crate::patch::{solver_pieces, ExactPatchSource};
 use crate::patches::algebraic::{Algebraic, Fitter, MAX_DEGREE};
 use crate::patches::bspline_coincide;
 use crate::patches::coincide::{self, Spacing};
@@ -249,8 +249,8 @@ pub fn intersect_bodies(
 }
 
 /// Internal entry point used by `global_surface_intersect` to supply untouched original
-/// homogeneous B-spline nets (prior to `split_srf` and `c / w` projection) for exact `ExactRat`
-/// coincidence certification.
+/// homogeneous B-spline nets for exact coincidence certification and certified
+/// homogeneous restrictions for the solver.
 pub(crate) fn intersect_bodies_with_exact(
     body_a: &[Patch],
     body_b: &[Patch],
@@ -479,12 +479,24 @@ fn intersect_pass(
     let sets_a: Vec<Vec<Piece>> = body_a
         .iter()
         .enumerate()
-        .map(|(i, p)| p.bezier_pieces(i))
+        .map(|(i, p)| {
+            solver_pieces(
+                p,
+                exact_a.and_then(|s| s.get(i)).and_then(Option::as_ref),
+                i,
+            )
+        })
         .collect::<Result<_, _>>()?;
     let sets_b: Vec<Vec<Piece>> = body_b
         .iter()
         .enumerate()
-        .map(|(i, p)| p.bezier_pieces(i))
+        .map(|(i, p)| {
+            solver_pieces(
+                p,
+                exact_b.and_then(|s| s.get(i)).and_then(Option::as_ref),
+                i,
+            )
+        })
         .collect::<Result<_, _>>()?;
     let pieces_a: Vec<Piece> = sets_a.iter().flatten().cloned().collect();
     let pieces_b: Vec<Piece> = sets_b.iter().flatten().cloned().collect();
