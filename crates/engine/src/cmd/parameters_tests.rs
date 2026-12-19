@@ -2677,3 +2677,196 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
     let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
 }
+
+/// One step of a case's preparation: the command's reply, or what refused it, naming the case.
+fn prepare(s: &mut Session, label: &str, id: &str, params: Value) -> Result<Value, String> {
+    s.execute(id, &params).map_err(|e| format!("{label}: preparation refused: {id} {params}: {e}"))
+}
+
+/// A turned part's profile in the XY plane, revolved about X: a wall of radius 12.5 up from the
+/// axis, a top line of length 100, a 0.5 chamfer at its end and an end face down to the axis.
+/// The chamfer line carries its own length; `by_angle` fixes its slope with a 45 degree angle to
+/// the top line, otherwise the end face's own length (12) places its lower end. With `by_param`
+/// the top line's length is the user parameter `len` (no point of it is held when `len` changes),
+/// else its own dimension (its first point is held). Returns the session, the sketch feature, the
+/// references of the profile's five corners (the lines are named by what the drawing reply says)
+/// and the name of the parameter to change, or what refused a step of the preparation.
+fn chamfered_profile(label: &str, by_param: bool, by_angle: bool) -> Result<(Session, u64, Vec<String>, String, Option<String>), String> {
+    let (r, c, l) = (12.5, 0.5, 100.0);
+    let mut s = Session::default();
+    if by_param {
+        prepare(&mut s, label, "parameters.add", json!({"name": "len", "expression": "100 mm"}))?;
+    }
+    prepare(&mut s, label, "sketch.create", json!({"plane": "XY", "name": "Profile"}))?;
+    let drawn = prepare(&mut s, label, "sketch.line", json!({"points": [[0, 0], [0, r], [l, r], [l + c, r - c], [l + c, 0]], "closed": true}))?;
+    // The lines, in the order drawn: wall, top, chamfer, end face, bottom.
+    let lines: Vec<String> = drawn["created"]["curves"].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(str::to_string)).collect();
+    if lines.len() != 5 {
+        return Err(format!("{label}: preparation refused: the drawing created {} lines, not 5: {drawn}", lines.len()));
+    }
+    let corners = vec![
+        format!("{}.start", lines[0]),
+        format!("{}.end", lines[0]),
+        format!("{}.end", lines[1]),
+        format!("{}.end", lines[2]),
+        format!("{}.end", lines[3]),
+    ];
+    prepare(&mut s, label, "sketch.constraint.coincident", json!({"a": corners[0].as_str(), "b": "origin"}))?;
+    for (line, mode) in [(0, "vertical"), (1, "horizontal"), (3, "vertical"), (4, "horizontal")] {
+        prepare(&mut s, label, "sketch.constraint.horizontal_vertical", json!({"line": lines[line].as_str(), "mode": mode}))?;
+    }
+    prepare(&mut s, label, "sketch.dimension", json!({"entities": [lines[0].as_str()], "value": r}))?;
+    let top = if by_param { Value::from("len") } else { Value::from(l) };
+    let top = prepare(&mut s, label, "sketch.dimension", json!({"entities": [lines[1].as_str()], "value": top}))?;
+    prepare(&mut s, label, "sketch.dimension", json!({"entities": [lines[2].as_str()], "value": c * 2f64.sqrt()}))?;
+    let mut face = None;
+    if by_angle {
+        prepare(&mut s, label, "sketch.dimension", json!({"entities": [lines[1].as_str(), lines[2].as_str()], "type": "angle", "value": "45 deg"}))?;
+    } else {
+        let made = prepare(&mut s, label, "sketch.dimension", json!({"entities": [lines[3].as_str()], "value": r - c}))?;
+        face = made["param"].as_str().map(str::to_string);
+    }
+    prepare(&mut s, label, "sketch.finish", json!({}))?;
+    let feature =
+        s.doc.find_feature("Profile").map(|f| f.id).ok_or_else(|| format!("{label}: preparation refused: no sketch feature named Profile"))?;
+    let changed = if by_param { "len".to_string() } else { top["param"].as_str().unwrap_or_default().to_string() };
+    if changed.is_empty() {
+        return Err(format!("{label}: preparation refused: the top line's dimension names no parameter: {top}"));
+    }
+    Ok((s, feature, corners, changed, face))
+}
+
+/// The profile's corners as the evaluated sketch has them now.
+fn profile_points(s: &Session, feature: u64, corners: &[String]) -> Vec<[f64; 2]> {
+    let state = s.model.state();
+    let Some(solved) = state.sketch(feature) else { return Vec::new() };
+    let sk = &solved.sketch;
+    corners.iter().filter_map(|c| sk.resolve_point(c).and_then(|p| sk.point(p))).map(|p| [p.x, p.y]).collect()
+}
+
+/// Lengthen the profile's top line by `step` and report what happened (printed, for a run that
+/// shows every case): the corners of the chamfer must move by `step` along X and keep their
+/// shape, the sketch must say nothing, and the revolved volume must grow by that of the cylinder
+/// added. Returns what did not hold, or what refused the preparation, so one case never stops
+/// the others.
+fn lengthen_chamfered_profile(label: &str, by_param: bool, by_angle: bool, step: f64) -> Vec<String> {
+    let label = format!("{label} (step {step})");
+    let (mut s, feature, corners, changed, _) = match chamfered_profile(&label, by_param, by_angle) {
+        Ok(made) => made,
+        Err(refused) => {
+            println!("{refused}");
+            return vec![refused];
+        }
+    };
+    let revolved = s.execute("solid.revolve", &json!({"sketch": "Profile", "axis": "x", "body_name": "Turned"}));
+    let before = profile_points(&s, feature, &corners);
+    let volume_before = revolved.is_ok().then(|| volume(&mut s));
+    let reply = s.execute("parameters.change", &json!({"name": changed, "expression": format!("{} mm", 100.0 + step)}));
+    let after = profile_points(&s, feature, &corners);
+    let warning = s.model.result(feature).and_then(|r| r.warning.clone());
+    let volume_after = revolved.is_ok().then(|| volume(&mut s));
+    println!("{label}: revolve {:?}", revolved.as_ref().map(|_| ()).map_err(|e| e.to_string()));
+    println!("{label}: before {before:?}");
+    println!("{label}: after  {after:?}");
+    println!("{label}: warning {warning:?}, volume {volume_before:?} -> {volume_after:?}");
+    println!("{label}: reply {reply:?}");
+    let mut failed = Vec::new();
+    match &reply {
+        Ok(v) if v["errors"].as_array().is_some_and(|e| e.is_empty()) => {}
+        other => failed.push(format!("{label}: the change reported {other:?}")),
+    }
+    if warning.is_some() {
+        failed.push(format!("{label}: the sketch warns: {warning:?}"));
+    }
+    if before.len() != 5 || after.len() != 5 {
+        failed.push(format!("{label}: the profile's corners were not found ({before:?}, {after:?})"));
+        return failed;
+    }
+    // The first two corners stay; the others move by `step` along X and keep their heights.
+    for (i, (b, a)) in before.iter().zip(&after).enumerate() {
+        let moves = if i < 2 { 0.0 } else { step };
+        if (a[0] - (b[0] + moves)).abs() > 1e-6 || (a[1] - b[1]).abs() > 1e-6 {
+            failed.push(format!("{label}: corner {} went from {b:?} to {a:?}, expected x + {moves}", i + 1));
+        }
+    }
+    if let (Some(v0), Some(v1)) = (volume_before, volume_after) {
+        let added = std::f64::consts::PI * 12.5 * 12.5 * step;
+        if (v1 - v0 - added).abs() > 1e-6 * added.abs().max(1.0) {
+            failed.push(format!("{label}: the volume grew by {} instead of {added}", v1 - v0));
+        }
+    }
+    failed
+}
+
+/// Variants of the change that lengthens a revolved profile whose end is chamfered by a line with
+/// its own dimension: each prints its corners before and after, and the test fails at the end if
+/// any case moved the chamfer other than with the line it ends (the corner turned over, or the
+/// profile changed shape), or the sketch warned, or a case's preparation was refused.
+#[test]
+fn lengthening_a_profile_moves_its_dimensioned_chamfer_along_with_the_end() {
+    let mut failed = Vec::new();
+    for step in [1.0, 10.0, 50.0, -10.0] {
+        // The top line's own dimension (its first point is held): chamfer by length and angle,
+        // and by length and the end face's length.
+        failed.extend(lengthen_chamfered_profile("own dimension, length and angle", false, true, step));
+        failed.extend(lengthen_chamfered_profile("own dimension, length and end face", false, false, step));
+        // The length is the user parameter `len` (no point held).
+        failed.extend(lengthen_chamfered_profile("user parameter, length and angle", true, true, step));
+        failed.extend(lengthen_chamfered_profile("user parameter, length and end face", true, false, step));
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// An end face made longer than the wall's top turns the chamfer's corner over on purpose (the
+/// bevel becomes a bump): the solve keeps the only solution there is, and says so on the sketch,
+/// naming it, the dimension and where, and asking to check it, without saying it is wrong. (The
+/// face's first point cannot be held there: the wall and the axis place the other end.)
+#[test]
+fn a_corner_a_value_turns_over_on_purpose_is_told_neutrally() {
+    let (mut s, feature, corners, _, face) = chamfered_profile("bump", false, false).expect("the profile");
+    let face = face.expect("the end face's dimension");
+    let reply = run(&mut s, "parameters.change", json!({"name": face.as_str(), "expression": "13 mm"}));
+    let warning = s.model.result(feature).and_then(|r| r.warning.clone()).unwrap_or_default();
+    println!("reply {reply}\nwarning {warning}");
+    let notes: Vec<String> = reply["sketch_notes"].as_array().into_iter().flatten().filter_map(|n| n.as_str().map(str::to_string)).collect();
+    let told: Vec<&String> = notes.iter().chain(std::iter::once(&warning)).filter(|n| n.contains("turned")).collect();
+    assert!(
+        told.iter().any(|n| n.contains("Profile") && n.contains(&format!("`{face}`")) && n.contains("check that this is intended")),
+        "{reply} / {warning}"
+    );
+    assert!(!told.iter().any(|n| n.contains("allow both sides")), "{told:?}");
+    // The chamfer's end is above the top line now, as the new value gives it.
+    let points = profile_points(&s, feature, &corners);
+    assert!(points.get(3).is_some_and(|p| (p[1] - 13.0).abs() < 1e-6), "{points:?}");
+}
+
+/// A contour that is not anchored: an L of (0,0) (40,0) (40,20) (20,20) (20,10) (0,10) with every
+/// line level or upright. Its right side from 20 to 5 keeps its first point (40, 0) where it is
+/// (#6070), whether or not a corner turns on the way.
+#[test]
+fn a_dimension_keeps_the_first_point_of_an_unanchored_contour_where_it_is() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+    let drawn = run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 20], [20, 20], [20, 10], [0, 10]], "closed": true}));
+    let lines: Vec<String> = drawn["created"]["curves"].as_array().into_iter().flatten().filter_map(|id| id.as_str().map(str::to_string)).collect();
+    assert_eq!(lines.len(), 6, "{drawn}");
+    for (i, line) in lines.iter().enumerate() {
+        let mode = if i % 2 == 0 { "horizontal" } else { "vertical" };
+        run(&mut s, "sketch.constraint.horizontal_vertical", json!({"line": line.as_str(), "mode": mode}));
+    }
+    run(&mut s, "sketch.dimension", json!({"entities": [lines[0].as_str()], "value": 40}));
+    let right = run(&mut s, "sketch.dimension", json!({"entities": [lines[1].as_str()], "value": 20}));
+    run(&mut s, "sketch.dimension", json!({"entities": [lines[2].as_str()], "value": 20}));
+    run(&mut s, "sketch.dimension", json!({"entities": [lines[3].as_str()], "value": 10}));
+    run(&mut s, "sketch.finish", json!({}));
+    let feature = s.doc.find_feature("L").map(|f| f.id).unwrap_or_default();
+    let corner = format!("{}.start", lines[1]);
+    let right = right["param"].as_str().unwrap_or_default().to_string();
+    let before = profile_points(&s, feature, std::slice::from_ref(&corner));
+    run(&mut s, "parameters.change", json!({"name": right, "expression": "5 mm"}));
+    let after = profile_points(&s, feature, std::slice::from_ref(&corner));
+    println!("first point {before:?} -> {after:?}");
+    let at = |points: &[[f64; 2]]| points.first().is_some_and(|p| (p[0] - 40.0).abs() < 1e-6 && p[1].abs() < 1e-6);
+    assert!(at(&before), "{before:?}");
+    assert!(at(&after), "{after:?}");
+}

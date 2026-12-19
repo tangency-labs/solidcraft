@@ -400,9 +400,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
     {
         e = Some(flipped);
     }
-    if e.is_some() {
-        keep_dimension_start(s, &name);
-    }
+    let sketch_notes = if e.is_some() { keep_dimension_start(s, &name) } else { Vec::new() };
     s.settle_value_edit(&solved)?;
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
@@ -422,6 +420,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
         recomputed: s.model.last_recomputed,
         restored: s.model.last_restored,
         errors: failing(s),
+        sketch_notes,
         name,
         expression: e,
     };
@@ -563,8 +562,10 @@ fn held_for_parameter(sketch: &Sketch, exprs: &HashMap<&str, &str>, name: &str) 
 /// the design evaluates from its stored positions. Where holding them can't solve (a symmetry
 /// moves both ends), evaluation solves as before. A sketch that already has offset curves pins
 /// that dimension's first point and runs the full solve, so a tangent cap does not jump to
-/// another branch (#4823).
-fn keep_dimension_start(s: &mut Session, name: &str) {
+/// another branch (#4823). A corner of two lines that the new value turned over is solved again
+/// from a start that carries what the dimension leaves behind; one that stays turned is stored
+/// as solved and told in the notes returned: the sketch, the dimensions and where.
+fn keep_dimension_start(s: &mut Session, name: &str) -> Vec<String> {
     let exprs = param_exprs(&s.doc);
     let targets: Vec<(u64, Vec<usize>)> = s
         .doc
@@ -576,9 +577,10 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         })
         .collect();
     if targets.is_empty() {
-        return;
+        return Vec::new();
     }
     let vals = s.doc.evaluation_values();
+    let mut notes = Vec::new();
     for (id, points) in targets {
         let Ok(stored) = sketch_store::read(&s.doc, id) else { continue };
         let mut trial = stored.clone();
@@ -588,7 +590,14 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         let reference: Vec<_> = stored.points.iter().map(|p| p.pos).collect();
         let solved = if trial.offsets.is_empty() && trial.freeform_offsets.is_empty() && trial.freeform_chain_offsets.is_empty() {
             let hold = Hold { points, radii: Vec::new() };
-            solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None).keeps_orientation()
+            let first = solve_with(&mut trial, &hold, Some(&reference), Analysis::StatusOnly, None);
+            let kept = first.keeps_orientation();
+            if kept {
+                let _ = solidcraft_sketch::solve_carried(&mut trial, stored, &hold.points, |t| {
+                    solve_with(t, &hold, Some(&reference), Analysis::StatusOnly, None)
+                });
+            }
+            kept
         } else {
             // A solve against stale offset points can stretch an attached cap into a different
             // tangency branch. Keep the start through the complete solve/refresh sequence.
@@ -601,6 +610,10 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
         };
         if !solved {
             continue;
+        }
+        if let Some((dimensions, corners)) = solidcraft_sketch::turned_corners(&trial, stored) {
+            let sketch = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
+            notes.push(solidcraft_doc::turned_corners_note(&sketch, &dimensions, &corners));
         }
         if stored.points.len() == trial.points.len() {
             // Only the points move: the stored dimensions keep their own values, and the order of
@@ -616,6 +629,7 @@ fn keep_dimension_start(s: &mut Session, name: &str) {
             let _ = sketch_store::write(s.doc_mut(), id, kept);
         }
     }
+    notes
 }
 
 /// `parameters.change {changes}`: several existing parameters set at once, so a design is
@@ -642,15 +656,23 @@ fn change_many(s: &mut Session, changes: &Value, solved: &crate::SketchValues) -
     s.doc_mut().change_params_atomic(&list)?;
     let switched = switch_by_rules(s, &before);
     s.doc.check_edit_limits()?;
+    let mut sketch_notes = Vec::new();
     for (name, expr) in &list {
         normalize_negative_dimension(s, name, expr);
-        keep_dimension_start(s, name);
+        sketch_notes.extend(keep_dimension_start(s, name));
     }
     s.settle_value_edit(solved)?;
     let live_driven = s.model.state().driven_params();
     let (vals, _) = s.doc.param_values_with(Some(&live_driven));
     let changed = list.iter().map(|(n, _)| (n.clone(), vals.get(n).map(|v| expr::round_reported(expr::reported_value(*v))))).collect();
-    let body = ParamChangedBody::Many { changed, recomputed: s.model.last_recomputed, restored: s.model.last_restored, errors: failing(s), switched };
+    let body = ParamChangedBody::Many {
+        changed,
+        recomputed: s.model.last_recomputed,
+        restored: s.model.last_restored,
+        errors: failing(s),
+        sketch_notes,
+        switched,
+    };
     reply(cmd, ParamChanged { body, param_warnings: Vec::new() })
 }
 
