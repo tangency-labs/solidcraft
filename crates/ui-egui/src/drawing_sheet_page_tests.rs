@@ -3662,6 +3662,78 @@ fn dimension_tool_measures_a_view_turned_on_its_sheet() {
     }
 }
 
+/// Hovering over a corner in the Dimension tool shades a vertex (`Shape::Point`), clicking two
+/// corners places a linear dimension (horizontal, vertical, or aligned by cursor placement),
+/// clicking a corner and an edge or hole pairs them cleanly, and Esc clears a lone picked vertex.
+#[test]
+fn dimension_tool_picks_and_dimensions_vertices_on_the_sheet() {
+    use crate::drawing_workspace::{
+        dimension::picked_shapes,
+        edge_pick::{Shape, hovered_shape},
+    };
+    let (mut h, _) = holed_plate_dimensioning();
+    let known = |h: &Harness| -> Vec<u64> { h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect() };
+    let hover = |h: &mut Harness, x: f32, y: f32| {
+        let paper = crate::scenario::rect_of("sheet:paper").unwrap();
+        h.step(&json!({"move": [paper.left() + paper.width() * x / 420.0, paper.bottom() - paper.height() * y / 297.0]})).unwrap();
+        h.frames(2);
+        hovered_shape(&h.app)
+    };
+
+    // Plate (100 x 20 at 1:2, centred at (140, 180)): corners at (115, 175), (165, 175), (165, 185), (115, 185).
+    assert!(matches!(hover(&mut h, 115.0, 175.0), Some(Shape::Point(p)) if p.dist(Vec2::new(115.0, 175.0)) < 1e-3), "bottom-left vertex");
+    // Midpoint of bottom edge still picks the edge.
+    assert!(matches!(hover(&mut h, 140.0, 175.0), Some(Shape::Straight(_))), "edge midpoint stays straight");
+
+    // First vertex pick waits for a second pick; Esc clears it while keeping the tool open.
+    click_paper(&mut h, 115.0, 175.0);
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Point(_)]), "{:?}", picked_shapes(&h.app));
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(picked_shapes(&h.app).is_empty(), "Esc clears the picked vertex");
+
+    // Vertex to vertex (diagonal corners (115, 175) and (165, 185)):
+    // - between ends (140, 200) -> aligned (sqrt(100^2 + 20^2))
+    let before = known(&h);
+    click_paper(&mut h, 115.0, 175.0);
+    click_paper(&mut h, 165.0, 185.0);
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Point(_), Shape::Point(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 140.0, 200.0);
+    let read = added_dimension(&mut h, &before);
+    assert!((number(&read["value"]) - (100.0_f64.hypot(20.0))).abs() < 1e-6, "aligned vertex-to-vertex: {read}");
+    assert_eq!(read["record"]["kind"]["linear"]["direction"], "aligned", "{read}");
+
+    // - pulled up past the right end (167, 205) -> horizontal 100 mm
+    let before = known(&h);
+    click_paper(&mut h, 115.0, 175.0);
+    click_paper(&mut h, 165.0, 185.0);
+    click_paper(&mut h, 167.0, 205.0);
+    let read = added_dimension(&mut h, &before);
+    assert!((number(&read["value"]) - 100.0).abs() < 1e-6, "horizontal vertex-to-vertex: {read}");
+    assert_eq!(read["record"]["kind"]["linear"]["direction"], "horizontal", "{read}");
+
+    // Vertex to straight edge: bottom-left vertex (115, 175) to top edge (140, 185) -> vertical 20 mm.
+    let before = known(&h);
+    click_paper(&mut h, 115.0, 175.0);
+    click_paper(&mut h, 140.0, 185.0);
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Point(_), Shape::Straight(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 100.0, 180.0);
+    let read = added_dimension(&mut h, &before);
+    assert!((number(&read["value"]) - 20.0).abs() < 1e-6, "vertex-to-edge: {read}");
+    assert_eq!(read["record"]["kind"]["linear"]["direction"], "vertical", "{read}");
+
+    // Vertex to hole circle: bottom-left vertex (115, 175) to hole rim (143, 180), pulled up past
+    // the centre (140, 180) at (142, 205) -> horizontal 50 mm.
+    let before = known(&h);
+    click_paper(&mut h, 115.0, 175.0);
+    click_paper(&mut h, 143.0, 180.0);
+    assert!(matches!(picked_shapes(&h.app)[..], [Shape::Point(_), Shape::Round(_)]), "{:?}", picked_shapes(&h.app));
+    click_paper(&mut h, 142.0, 205.0);
+    let read = added_dimension(&mut h, &before);
+    assert!((number(&read["value"]) - 50.0).abs() < 1e-6, "vertex-to-hole: {read}");
+    assert_eq!(read["record"]["kind"]["linear"]["direction"], "horizontal", "{read}");
+}
+
 /// The overall size is offered only for an edge that runs across or up the sheet (#20123): along it, as
 /// the view shows it, a slanted edge has no overall width or height, so the option isn't offered rather
 /// than placing the edge's own length with the option ticked.

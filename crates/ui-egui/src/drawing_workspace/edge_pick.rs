@@ -2,17 +2,17 @@
 //! Center Mark, Center Line): what is under the pointer ([`pick`]), shaded before the click and looked up once
 //! for each place the pointer rests ([`hovered`]), and how the drawing commands name it
 //! ([`Picked::edge`]). One tool is in hand at a time, so they share the one hover.
-use cad_values::{Seg2, Vec2};
+use cad_values::{Seg2, Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_engine::cmd::DrawingOutline;
 use solidcraft_engine::{
     doc::drawing::{
-        dimension::{EdgePick, ModelEdge, RoundFace},
+        dimension::{CornerPick, EdgePick, ModelEdge, RoundFace},
         flat_ref::FlatRef,
     },
     drawing_dimension_paper::Turn,
     drawing_scene,
-    geom::{Seg2Geom, Vec2Geom},
+    geom::{Seg2Geom, Vec2Geom, Vec3Geom},
 };
 use solidcraft_kernel::hlr::Source;
 use solidcraft_theme::Tokens;
@@ -67,18 +67,23 @@ pub(crate) struct Picked {
     pub(super) ends: Option<[usize; 2]>,
 }
 
-/// What drew a picked line: an edge of the body, or the outline (silhouette) of its curved face, by
-/// their index among the body's edges or faces. A cylinder seen side on shows two outline lines. On
-/// a flat pattern view, for the Dimension tool only, a place of the body's flat: a straight edge, a
-/// bend line or a round cut-out (#19754).
+/// What drew a picked item: an edge of the body, the outline (silhouette) of its curved face, a
+/// model vertex (corner), or—on a flat pattern view for the Dimension tool only—a place of the
+/// body's flat (#19754).
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum Of {
     Edge(usize),
     Outline(usize),
     Flat(FlatRef),
+    /// A model vertex on the view: its topological vertex index on the uncut body (`None` on a
+    /// section-cut body) and its exact 3D position in the view's world frame.
+    Vertex {
+        vertex: Option<usize>,
+        point: Vec3,
+    },
 }
 
-/// What a picked edge is on paper, read from the stroke the view draws for it.
+/// What a picked edge or vertex is on paper, read from the view's strokes or projected vertices.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum Shape {
     /// A line from one end to the other.
@@ -86,6 +91,8 @@ pub(crate) enum Shape {
     /// A circle or an arc about its centre: drawn as arcs, or as short lines that all lie on one
     /// circle.
     Round(Vec2),
+    /// A model vertex (corner) at its position on the sheet.
+    Point(Vec2),
     /// Neither: a spline, or an ellipse a tilted circle makes.
     Other,
 }
@@ -132,8 +139,8 @@ impl Picked {
     fn index(&self) -> usize {
         match self.of {
             Of::Edge(index) | Of::Outline(index) => index,
-            // A flat's place is named by where it lies ([`Picked::flat_place`]), never by an index.
-            Of::Flat(_) => usize::MAX,
+            // A flat's place or a vertex is never named by a single edge/face index.
+            Of::Flat(_) | Of::Vertex { .. } => usize::MAX,
         }
     }
 
@@ -151,18 +158,41 @@ impl Picked {
         json!({"centre": {"body": self.body, "index": edge}, "path": self.path})
     }
 
+    /// A picked vertex as a `drawing.dimension.add` corner parameter: prefers naming the vertex by
+    /// its body's incident edges so touching bodies stay unambiguous (#25108), falling back to its
+    /// exact 3D point when two edges share both ends so `which_end` disambiguates.
+    pub(super) fn corner(&self, app: &SolveApp) -> Option<Value> {
+        let Of::Vertex { vertex, point } = self.of else { return None };
+        match app.session.doc.vertex_corner_pick(&app.session.model, &self.body, &self.path, vertex, point).ok()? {
+            CornerPick::Edges(edges) => {
+                let edges: Vec<Value> = edges
+                    .into_iter()
+                    .filter_map(|e| match e {
+                        EdgePick::Index { body, index } => Some(json!({"body": body, "index": index})),
+                        EdgePick::Point(_) => None,
+                    })
+                    .collect();
+                (!edges.is_empty()).then(|| json!({"edges": edges, "path": self.path}))
+            }
+            CornerPick::Point(p) => Some(json!({"point": [p.x, p.y, p.z], "path": self.path})),
+            CornerPick::Centre(_) | CornerPick::Intersection { .. } => None,
+        }
+    }
+
     /// Whether the engine finds this edge's centre: it is a circle or an arc in the model. A curve
     /// round only as the view sees it, such as where two fillets meet (#25975), has a radius the
     /// engine measures but no centre to measure from.
     pub(super) fn has_centre(&self, app: &SolveApp) -> bool {
-        let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
+        let (Of::Edge(index) | Of::Outline(index)) = self.of else { return false };
+        let pick = EdgePick::Index { body: self.body.clone(), index };
         app.session.doc.edge_is_round(&app.session.model, &pick, &self.path)
     }
 
     /// The edge as a drawing's record names it, found on the model now: `None` when it isn't found
     /// as one edge.
     pub(super) fn reference(&self, app: &SolveApp) -> Option<ModelEdge> {
-        let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
+        let (Of::Edge(index) | Of::Outline(index)) = self.of else { return None };
+        let pick = EdgePick::Index { body: self.body.clone(), index };
         app.session.doc.edge_reference(&app.session.model, &pick, &self.path).ok()
     }
 
@@ -173,12 +203,17 @@ impl Picked {
         match self.shape {
             Shape::Straight(ends) => Shape::Straight(ends.map(|p| self.turn.back(p))),
             Shape::Round(centre) => Shape::Round(self.turn.back(centre)),
+            Shape::Point(point) => Shape::Point(self.turn.back(point)),
             Shape::Other => Shape::Other,
         }
     }
 
     pub(crate) fn is_outline(&self) -> bool {
         matches!(self.of, Of::Outline(_))
+    }
+
+    pub(super) fn is_vertex(&self) -> bool {
+        matches!(self.of, Of::Vertex { .. })
     }
 
     /// Its place on a flat pattern view's flat, as `drawing.dimension.add`'s flat kinds take one.
@@ -193,10 +228,15 @@ impl Picked {
         self.outline.is_some_and(|outline| !outline.whole())
     }
 
-    /// Whether `other` is this pick again: the same edge, or the same outline line (a cylinder's two
-    /// outline lines share their face, so their strokes tell them apart).
+    /// Whether `other` is this pick again: the same edge, the same vertex, or the same outline
+    /// line (a cylinder's two outline lines share their face, so their strokes tell them apart).
     pub(super) fn same(&self, other: &Picked) -> bool {
-        self.body == other.body && self.of == other.of && self.path == other.path && (!self.is_outline() || self.stroke == other.stroke)
+        self.body == other.body
+            && self.path == other.path
+            && match (&self.of, &other.of) {
+                (Of::Vertex { point: a, .. }, Of::Vertex { point: b, .. }) => a.dist(*b) <= 1e-6,
+                (a, b) => a == b && (!self.is_outline() || self.stroke == other.stroke),
+            }
     }
 
     /// One end of a straight edge as a corner: named by the edges of this body that meet there
@@ -204,7 +244,8 @@ impl Picked {
     /// start point if no unique edge set names an end, or to the circle's centre when the edge is
     /// a round edge seen edge-on (#25581).
     pub(super) fn end(&self, app: &SolveApp) -> Option<Value> {
-        let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
+        let (Of::Edge(index) | Of::Outline(index)) = self.of else { return None };
+        let pick = EdgePick::Index { body: self.body.clone(), index };
         if let Ok(edges) = app.session.doc.edge_corner_edges(&app.session.model, &pick, &self.path) {
             let edges: Vec<Value> = edges.into_iter().map(|index| json!({"body": self.body, "index": index})).collect();
             return Some(json!({"edges": edges, "path": self.path}));
@@ -243,11 +284,63 @@ pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw:
     )))
 }
 
-/// [`pick`], and on a flat pattern view, which draws no model lines, a place of its body's flat
-/// (#19754): what the Dimension tool picks. The other tools never pick a flat's place.
+/// The paper span of a line hit's stroke, used to keep the middle half of short edges and arcs
+/// pickable without endpoint vertices swallowing them at fit-sheet zoom.
+fn stroke_span(path: &[Seg2]) -> f64 {
+    path.iter().map(Seg2Geom::bounds).reduce(|a, b| a.union(&b)).map_or(0.0, |b| b.diagonal())
+}
+
+/// [`pick`], with visible model vertices (with corner priority over incident edges) and, on a flat
+/// pattern view, places of its body's flat (#19754): what the Dimension tool picks. The other tools
+/// pick edges only ([`pick`]).
 pub(super) fn pick_with_flat(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
-    if let Some(hit) = pick(app, sheet, point, band, draw)? {
-        return Ok(Some(hit));
+    let vertex_fn = if draw { drawing_scene::vertex_at } else { drawing_scene::vertex_shown_at };
+    let line_fn = if draw { drawing_scene::line_at } else { drawing_scene::line_shown_at };
+    let vertex = vertex_fn(&mut app.session, sheet, point, band).map_err(|error| error.to_string())?;
+    let line = line_fn(&mut app.session, sheet, point, band).map_err(|error| error.to_string())?;
+    let vertex_wins = match (&vertex, &line) {
+        (Some(_), None) => true,
+        (Some(v), Some(l)) => {
+            let priority = (band * 0.5).min(stroke_span(&l.path) * 0.25);
+            v.distance_mm <= priority || v.distance_mm <= l.distance_mm + 1e-3
+        }
+        (None, _) => false,
+    };
+    if vertex_wins && let Some(hit) = vertex {
+        return Ok(Some((
+            hit.view,
+            Picked {
+                body: hit.body.body,
+                of: Of::Vertex { vertex: hit.vertex, point: hit.point_3d },
+                path: hit.body.path,
+                shape: Shape::Point(hit.point_mm),
+                stroke: Vec::new(),
+                turn: hit.turn,
+                outline: None,
+                round: None,
+                ends: None,
+            },
+        )));
+    }
+    if let Some(hit) = line {
+        let of = match hit.source {
+            Source::Edge { edge, .. } => Of::Edge(edge),
+            Source::Silhouette { face } => Of::Outline(face),
+        };
+        return Ok(Some((
+            hit.view,
+            Picked {
+                body: hit.body.body,
+                of,
+                path: hit.body.path,
+                shape: shape_of(&hit.path),
+                stroke: hit.path,
+                turn: hit.turn,
+                outline: None,
+                round: None,
+                ends: None,
+            },
+        )));
     }
     let flat = drawing_scene::flat_line_at(&mut app.session, sheet, point, band, draw).map_err(|error| error.to_string())?;
     Ok(flat.map(|hit| {
@@ -277,9 +370,16 @@ pub(super) fn with_outline(app: &SolveApp, view: u64, picked: Picked) -> Picked 
     Picked { outline: read.and_then(|r| r.outline), round: read.map(|r| r.round), ends: read.and_then(|r| r.ends), ..picked }
 }
 
-/// Paints a picked edge's stroke, so the picks show.
+/// Paints a picked edge's stroke or a picked vertex's marker, so the picks show.
 pub(super) fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, path: &[Seg2]) {
-    let stroke = egui::Stroke::new(2.5, Tokens::get().accent);
+    let accent = Tokens::get().accent;
+    if let Shape::Point(p) = shape {
+        let sp = at.screen(p);
+        painter.circle_filled(sp, 3.5, accent);
+        painter.circle_stroke(sp, 6.0, egui::Stroke::new(1.5, accent));
+        return;
+    }
+    let stroke = egui::Stroke::new(2.5, accent);
     if let Shape::Straight([a, b]) = shape {
         painter.line_segment([at.screen(a), at.screen(b)], stroke);
         return;

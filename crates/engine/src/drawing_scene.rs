@@ -81,7 +81,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cad_values::{Loop2, Region2, Seg2, Vec2};
+use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
 use solidcraft_doc::bom::{Tree, Unlisted};
 use solidcraft_doc::drawing::balloon::{Balloon, RowRead, balloon_rows};
 use solidcraft_doc::drawing::cutting_line::CuttingLine;
@@ -611,6 +611,27 @@ pub struct LineHit {
     pub turn: crate::drawing_dimension_paper::Turn,
 }
 
+/// A model vertex on a drawn view ([`vertex_at`]): the body that owns it, its exact 3D position,
+/// and where it appears on the sheet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VertexHit {
+    pub view: u64,
+    pub body: Shown,
+    /// Its topological vertex index on the uncut model body (`None` for a section-cut body).
+    pub vertex: Option<usize>,
+    /// Its position on the sheet, in paper millimetres from the sheet's lower-left corner.
+    pub point_mm: Vec2,
+    /// Its exact 3D position in the view's world frame.
+    pub point_3d: Vec3,
+    /// How far the query point is from it on paper.
+    pub distance_mm: f64,
+    /// How far the view is turned on its sheet, as `point_mm` is drawn.
+    pub turn: crate::drawing_dimension_paper::Turn,
+}
+
+/// How close two projected vertices must be on paper to break ties by visibility and depth.
+const COINCIDENT_VERTEX_MM: f64 = 1e-3;
+
 /// The line under `point_mm` on sheet `sheet` of the drawing open, within `band_mm`: in the view
 /// [`hit`] there, the nearest of its strokes ([`nearest_stroke`]). The sheet's views out of date are
 /// drawn first, as the page draws them ([`step`]), so the line is one the page shows. A view that
@@ -638,8 +659,26 @@ pub fn has_pickable_lines(s: &Session, view: u64) -> bool {
     })
 }
 
-/// [`line_at`], drawing the sheet's views out of date first when `draw`, else leaving them out.
-fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Option<LineHit>> {
+/// The model vertex under `point_mm` on sheet `sheet` of the drawing open, within `band_mm`: in
+/// the view [`hit`] there, the nearest drawn B-rep vertex (preferring visible over hidden, then
+/// closer to the viewer, when vertices project to the same 2D point). Out-of-date views are drawn
+/// first, as [`line_at`] does.
+pub fn vertex_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<VertexHit>> {
+    vertex_in(s, sheet, point_mm, band_mm, true)
+}
+
+/// [`vertex_at`] as the sheet shows it now, drawing nothing: safe for pointer hover on the window
+/// thread, as [`line_shown_at`] is.
+pub fn vertex_shown_at(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64) -> Result<Option<VertexHit>> {
+    vertex_in(s, sheet, point_mm, band_mm, false)
+}
+
+/// Resolves the drawn view and its sheet centre under `point_mm` (within `band_mm`), drawing
+/// out-of-date views first when `draw` is true. Shared by [`line_in`] and [`vertex_in`].
+fn view_under(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Option<(u64, Vec2)>> {
+    if !point_mm.is_finite() || !band_mm.is_finite() || band_mm < 0.0 {
+        return Ok(None);
+    }
     let d = s.drawing(CMD)?.clone();
     let answer = if draw {
         extract(s, sheet)?;
@@ -658,7 +697,13 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
         return Ok(None);
     }
     let centre = views_on(s, &d, sheet)?.into_iter().find(|(id, ..)| *id == view).map(|(.., centre)| centre);
-    let (Some(centre), Some(entry)) = (centre, s.drawing_scenes.views.get(&view)) else { return Ok(None) };
+    Ok(centre.map(|centre| (view, centre)))
+}
+
+/// [`line_at`], drawing the sheet's views out of date first when `draw`, else leaving them out.
+fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Option<LineHit>> {
+    let Some((view, centre)) = view_under(s, sheet, point_mm, band_mm, draw)? else { return Ok(None) };
+    let Some(entry) = s.drawing_scenes.views.get(&view) else { return Ok(None) };
     let Drawn { group: Some(group), owners: Some(owners), .. } = &entry.drawn else { return Ok(None) };
     // The group is centred on the view, as it was drawn.
     // Break marks and section outlines can touch a genuine model edge. Only strokes with a
@@ -676,6 +721,36 @@ fn line_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool
     };
     let turn = crate::drawing_dimension_paper::Turn::of(entry.view.rotation);
     Ok(Some(LineHit { view, body, source, distance_mm, path, turn }))
+}
+
+/// [`vertex_at`], drawing the sheet's views out of date first when `draw`, else leaving them out.
+fn vertex_in(s: &mut Session, sheet: u64, point_mm: Vec2, band_mm: f64, draw: bool) -> Result<Option<VertexHit>> {
+    let Some((view, centre)) = view_under(s, sheet, point_mm, band_mm, draw)? else { return Ok(None) };
+    let Some(entry) = s.drawing_scenes.views.get(&view) else { return Ok(None) };
+    let Drawn { owners: Some(owners), .. } = &entry.drawn else { return Ok(None) };
+    let local = point_mm - centre;
+    let mut best: Option<(&DrawnVertex, f64)> = None;
+    for candidate in &owners.vertices {
+        let distance = candidate.point_mm.dist(local);
+        if distance > band_mm {
+            continue;
+        }
+        let better = match best {
+            None => true,
+            Some((prev, _)) if candidate.point_mm.dist(prev.point_mm) <= COINCIDENT_VERTEX_MM => {
+                // Coincident projections break ties by visibility first, then front-most depth.
+                (candidate.visible && !prev.visible) || (candidate.visible == prev.visible && candidate.depth > prev.depth)
+            }
+            Some((_, prev_dist)) => distance < prev_dist,
+        };
+        if better {
+            best = Some((candidate, distance));
+        }
+    }
+    let Some((picked, distance_mm)) = best else { return Ok(None) };
+    let Some(body) = owners.bodies.get(picked.shown).cloned() else { return Ok(None) };
+    let turn = crate::drawing_dimension_paper::Turn::of(entry.view.rotation);
+    Ok(Some(VertexHit { view, body, vertex: picked.vertex, point_mm: picked.point_mm + centre, point_3d: picked.point_3d, distance_mm, turn }))
 }
 
 /// A place of a flat pattern view's flat under a point (#19754): a straight edge, a bend line or a
@@ -1469,12 +1544,30 @@ impl Drawn {
     }
 }
 
+/// One selectable model vertex on a drawn view, in view-local paper coordinates.
+#[derive(Clone, Debug)]
+struct DrawnVertex {
+    /// Index into [`Owners::bodies`].
+    shown: usize,
+    /// Topological vertex index on the uncut body (`None` for a section-cut body).
+    vertex: Option<usize>,
+    /// Position in view-local paper millimetres (after [`ViewFrame`] and any [`BreakMap`]).
+    point_mm: Vec2,
+    /// Exact 3D position in the view's world frame.
+    point_3d: Vec3,
+    /// Signed height above the view's basis plane (larger is closer to the viewer).
+    depth: f64,
+    /// Whether at least one drawn visible (solid) stroke ends at this vertex.
+    visible: bool,
+}
+
 /// What drew each item of a view's group: for a stroke, the body (its index among `bodies`) and what
-/// of it; nothing for a picture.
+/// of it; nothing for a picture. Also caches selectable vertices extracted once during view draw.
 #[derive(Debug)]
 struct Owners {
     bodies: Vec<Shown>,
     items: Vec<Option<(usize, Source)>>,
+    vertices: Vec<DrawnVertex>,
 }
 
 /// A dimension's lines for a sheet scene, centred on its view, and how it read; or a note's or a
@@ -1776,6 +1869,7 @@ fn draw(
                 drew.push(None);
             }
             let mut unbroken = None;
+            let mut break_map = None;
             let (mut group, drew, boundary) = if let Some(definition) = &view.breaks {
                 let map = match definition.map(view.scale.value) {
                     Ok(map) => map,
@@ -1790,6 +1884,7 @@ fn draw(
                     Err(e) => return none(Status::Failed(e.to_string())),
                 };
                 unbroken = Some(Arc::new(group));
+                break_map = Some(map);
                 (shortened, drew, boundary)
             } else {
                 (group, drew, boundary)
@@ -1805,7 +1900,8 @@ fn draw(
                 Err(why) => return none(Status::Failed(why)),
             };
             let owner = |at: usize| lines.lines.get(at).map(|line| (line.shown, line.source));
-            let items = std::iter::repeat_n(None, under.len()).chain(drew.into_iter().map(|at| at.and_then(owner))).collect();
+            let items: Vec<Option<(usize, Source)>> =
+                std::iter::repeat_n(None, under.len()).chain(drew.into_iter().map(|at| at.and_then(owner))).collect();
             group.items.splice(0..0, under);
             // A body the hatcher refused is drawn unhatched, and the view says so.
             let refused = hatched.refused.iter().map(|(at, why)| {
@@ -1836,7 +1932,8 @@ fn draw(
             if group.records() > MAX_RECORDS {
                 return none(Status::Failed(format!("its lines are more than a paper scene's {MAX_RECORDS} records: choose a smaller scale")));
             }
-            let owners = Some(Arc::new(Owners { bodies: set.into_owned().bodies, items }));
+            let vertices = collect_vertices(s, &set, &group, &items, &frame, break_map.as_ref(), request.chord_mm);
+            let owners = Some(Arc::new(Owners { bodies: set.into_owned().bodies, items, vertices }));
             Drawn {
                 group: Some(Arc::new(group)),
                 status: Status::Drawn,
@@ -1854,6 +1951,89 @@ fn draw(
         }
         Err(e) => none(Status::Failed(reason(e))),
     }
+}
+
+/// Extracts selectable model vertices on a drawn view: B-rep edge endpoints whose projected 2D
+/// position (after [`ViewFrame`] and any view [`BreakMap`]) coincides with an endpoint of a drawn
+/// stroke for that edge.
+///
+/// Requiring coincidence with a drawn stroke endpoint excludes occluded vertices, detail-clipped
+/// vertices, break-removed vertices, and HLR T-junctions without re-running HLR. Closed edges
+/// (`v0 == v1`) are skipped so seam points on full circles are not offered as corners. On
+/// section-cut bodies, synthetic cut-plane vertices absent from the uncut model are skipped.
+fn collect_vertices(
+    s: &Session,
+    set: &ShownSet,
+    group: &Group,
+    items: &[Option<(usize, Source)>],
+    frame: &ViewFrame,
+    breaks: Option<&solidcraft_geom::drawing_break::BreakMap>,
+    chord_mm: f64,
+) -> Vec<DrawnVertex> {
+    let endpoint_tol = chord_mm.max(1e-2);
+    let basis = frame.basis();
+    let mut by_vertex: BTreeMap<(usize, u32), DrawnVertex> = BTreeMap::new();
+    for (item, owner) in group.items.iter().zip(items) {
+        let (Item::Stroke { path, pattern, .. }, Some((shown_idx, Source::Edge { edge, .. }))) = (item, *owner) else {
+            continue;
+        };
+        if path.is_empty() {
+            continue;
+        }
+        let Some(shown) = set.bodies.get(shown_idx) else { continue };
+        let Some(model_body) = set.body(shown) else { continue };
+        if model_body.body.is_mesh() {
+            continue;
+        }
+        let Some([v0, v1]) = model_body.body.topology().edge_vertices(edge) else { continue };
+        if v0 == v1 {
+            continue;
+        }
+        let is_cut = set.cut.contains_key(&shown.index);
+        let visible = pattern.is_none();
+        let touches =
+            |target: Vec2| path.iter().any(|seg| seg.point_at(0.0).dist(target) <= endpoint_tol || seg.point_at(1.0).dist(target) <= endpoint_tol);
+        for v in [v0, v1] {
+            if let Some(existing) = by_vertex.get_mut(&(shown_idx, v)) {
+                // Only upgrade a hidden vertex to visible if this visible stroke actually reaches it.
+                if !existing.visible && visible && touches(existing.point_mm) {
+                    existing.visible = true;
+                }
+                continue;
+            }
+            let Ok(v_usize) = usize::try_from(v) else { continue };
+            let Some(point_3d) = model_body.body.vertex_point(v_usize) else { continue };
+            if !point_3d.is_finite() {
+                continue;
+            }
+            let paper = frame.to_paper(point_3d);
+            let shown_2d = match breaks {
+                Some(map) => match solidcraft_feature_drawing::view_break::paper_point(frame, map, paper) {
+                    Ok(Some(p)) => p,
+                    _ => continue,
+                },
+                None => paper,
+            };
+            if !shown_2d.is_finite() || !touches(shown_2d) {
+                continue;
+            }
+            if is_cut && s.doc.vertex_corner_pick(&s.model, &shown.body, &shown.path, None, point_3d).is_err() {
+                continue;
+            }
+            by_vertex.insert(
+                (shown_idx, v),
+                DrawnVertex {
+                    shown: shown_idx,
+                    vertex: (!is_cut).then_some(v_usize),
+                    point_mm: shown_2d,
+                    point_3d,
+                    depth: basis.height(point_3d),
+                    visible,
+                },
+            );
+        }
+    }
+    by_vertex.into_values().collect()
 }
 
 /// Simplifies contiguous `Seg2::Line` runs inside a view group's strokes to within `chord_mm`

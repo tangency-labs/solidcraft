@@ -1,0 +1,32 @@
+{
+  "en": {
+    "ui.drawing_dimension_tool.second_vertex": "Pick a second vertex or edge to dimension to."
+  },
+  "ar": {
+    "ui.drawing_dimension_tool.second_vertex": "اختر رأسًا أو حافة ثانية لقياس البُعد إليها."
+  },
+  "de": {
+    "ui.drawing_dimension_tool.second_vertex": "Wählen Sie einen zweiten Eckpunkt oder eine Kante zum Bemaßen."
+  },
+  "es": {
+    "ui.drawing_dimension_tool.second_vertex": "Selecciona un segundo vértice o arista para acotar hasta él."
+  },
+  "fr": {
+    "ui.drawing_dimension_tool.second_vertex": "Sélectionnez un second sommet ou une arête pour coter la distance."
+  },
+  "he": {
+    "ui.drawing_dimension_tool.second_vertex": "בחרו קודקוד או צלע שנייה למדידת המרחק אליה."
+  },
+  "ja": {
+    "ui.drawing_dimension_tool.second_vertex": "2 つ目の頂点またはエッジを選んで寸法を配置します。"
+  },
+  "ko": {
+    "ui.drawing_dimension_tool.second_vertex": "치수를 기입할 두 번째 꼭짓점이나 모서리를 선택하세요."
+  },
+  "vi": {
+    "ui.drawing_dimension_tool.second_vertex": "Hãy chọn đỉnh hoặc cạnh thứ hai để ghi kích thước đến đó."
+  },
+  "zh": {
+    "ui.drawing_dimension_tool.second_vertex": "请选择第二个顶点或边以标注到该处的距离。"
+  }
+}
