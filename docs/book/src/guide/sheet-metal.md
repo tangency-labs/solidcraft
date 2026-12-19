@@ -474,7 +474,10 @@ one plane (level returns on a tray's walls, whatever the walls' angle) then meet
 bisector, like the sides of a picture frame. Each panel ends on a slanted line in the flat.
 Each bend stops square where all of it keeps half the gap from that plane, at the latest at
 the end of the flange it stands on, which can leave a short stretch of that flange's edge bare.
-Returns turned opposite ways pass each other. A return that meets no other at a corner ends
+Returns turned opposite ways pass each other. A return beside a panel that runs on past it, as on
+the side wall of a contour flange's channel beside its web, leaves that panel whole and stops the
+rule's gap off its face. Where that panel is itself a flange or a fold, or Convert made it,
+the two are mitred as a tray's walls are. A return that meets no other at a corner ends
 with the flange it stands on; where the flange beside that one leans in over it, the return is
 cut back until it keeps as clear of that flange as the end of the flange it stands on does.
 Returns that can't be closed stay open with a warning, as on the base.
