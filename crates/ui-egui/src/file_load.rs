@@ -83,6 +83,8 @@ impl Kind {
 }
 
 pub struct Request {
+    archive_staging: Option<Arc<solidcraft_engine::io::open_zip::ArchiveStaging>>,
+
     /// The file, or for a recovery the design's name.
     pub path: String,
     /// Name of a web copy whose path is only a temporary download.
@@ -168,6 +170,7 @@ impl Request {
 
     pub fn new(path: &str, kind: Kind) -> Self {
         Request {
+            archive_staging: None,
             path: path.into(),
             linked_name: None,
             kind,
@@ -554,6 +557,9 @@ fn update_running_summary(file_load: &FileLoad) {
 }
 
 pub struct FileLoad {
+    zip_read: std::collections::VecDeque<Receiver<Result<(Request, Vec<solidcraft_engine::io::open_zip::Entry>), String>>>,
+    zip_options: Vec<(String, Request)>,
+    zip_pick: Option<(Request, Vec<solidcraft_engine::io::open_zip::Entry>, usize)>,
     summary_id: u64,
     cancelled_preview: Option<u64>,
     import_questions: Option<Receiver<solidcraft_engine::plugin::import_consent::Question>>,
@@ -586,6 +592,9 @@ pub struct FileLoad {
 impl Default for FileLoad {
     fn default() -> Self {
         Self {
+            zip_read: Default::default(),
+            zip_options: Vec::new(),
+            zip_pick: None,
             summary_id: SUMMARY_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             import_questions: None,
             import_question: None,
@@ -677,7 +686,7 @@ impl FileLoad {
     }
     /// A file operation is under way: the design waits for it.
     pub fn busy(&self) -> bool {
-        self.running.as_ref().is_some_and(|r| !r.cancelled()) || !self.queued.is_empty()
+        !self.zip_read.is_empty() || self.zip_pick.is_some() || self.running.as_ref().is_some_and(|r| !r.cancelled()) || !self.queued.is_empty()
     }
     /// Whether a file operation is busy or has a ready in-place result waiting to land on `tab`,
     /// so new design mutations on that tab wait until it lands.
@@ -713,6 +722,9 @@ impl FileLoad {
     }
     /// Signal cancellation, release the import slot and drop queued requests.
     pub fn cancel(&mut self) {
+        self.zip_read.clear();
+        self.zip_pick = None;
+        self.zip_options.clear();
         self.cancel_running();
         for w in std::mem::take(&mut self.waiting) {
             w.request.answer(Err("file operation cancelled".into()));
@@ -978,8 +990,60 @@ pub(crate) fn preferred_options(app: &SolveApp, path: &str) -> serde_json::Map<S
     out
 }
 
+/// Give the staged loader the chosen entry's real path and retained resource tree.
+#[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
+fn stage_zip_request(request: &mut Request) -> Result<(), String> {
+    if request.kind != Kind::Open || request.plugin_import || !solidcraft_engine::io::is_zip_path(&request.path) {
+        return Ok(());
+    }
+    let Some(entry) = request.options.get("entry").and_then(Value::as_str) else { return Ok(()) };
+    let bytes = solidcraft_engine::io::open_zip::read_path(&request.path)?;
+    let entries = solidcraft_engine::io::open_zip::read(&bytes)?;
+    let selected = entries.iter().find(|candidate| candidate.name == entry).ok_or("Zip entry not found")?;
+    let (staging, path) = solidcraft_engine::io::open_zip::stage_archive(&bytes, selected)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        request.scope = request.scope.take().map(|scope| scope.with_staging_folder(staging.path()));
+    }
+    request.archive_staging = Some(Arc::new(staging));
+    request.path = path;
+    request.options.remove("entry");
+    request.options.insert("archive_source".into(), json!(true));
+    Ok(())
+}
+
 /// Queue a file operation; on the web (no threads) it runs now.
 pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), String> {
+    if let Some(index) = app.file_load.zip_options.iter().position(|(path, _)| path == &request.path) {
+        let (_, mut archive) = app.file_load.zip_options.remove(index);
+        archive.options.extend(request.options);
+        request = archive;
+    }
+    #[cfg(target_arch = "wasm32")]
+    stage_zip_request(&mut request)?;
+    if request.kind == Kind::Open
+        && request.reply.is_none()
+        && !request.plugin_import
+        && !request.options.contains_key("entry")
+        && solidcraft_engine::io::is_zip_path(&request.path)
+    {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let read = move || {
+            let result = solidcraft_engine::io::vfs::scoped(request.scope.clone(), || {
+                let bytes = solidcraft_engine::io::open_zip::read_path(&request.path)?;
+                solidcraft_engine::io::open_zip::read(&bytes)
+            })
+            .map(|entries| (request, entries));
+            let _ = tx.send(result);
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        std::thread::Builder::new().name("zip-open".into()).spawn(read).map_err(|e| e.to_string())?;
+        #[cfg(target_arch = "wasm32")]
+        read();
+        app.file_load.zip_read.push_back(rx);
+        return Ok(());
+    }
+
     // Starting `doc.open` closed Home before the file was chosen: `home_at_start` remembers it.
     let started_from_home = std::mem::take(&mut app.file_load.home_at_start);
     if request.kind == Kind::Open && request.reply.is_none() {
@@ -1076,6 +1140,11 @@ pub fn begin_request(app: &mut SolveApp, mut request: Request) -> Result<(), Str
             }
             Kind::Open => {
                 let r = app.open_path_with(&request.path, &request.options);
+                #[cfg(target_arch = "wasm32")]
+                if r.is_ok() && request.archive_staging.is_some() {
+                    app.session.archive_staging = request.archive_staging.clone();
+                    app.session.path = None;
+                }
                 // Opened in place of the blank tab it made, with no switch to it.
                 crate::edit_in_place::attach(app);
                 r.map(|()| Value::Null)
@@ -1394,6 +1463,7 @@ pub fn control(app: &mut SolveApp, req: crate::control::ControlRequest) -> Optio
     let tab = (req.chat_turn.is_some() && !app.preferences.agent_shared_session && !opens_own_tab && !background_open).then(|| app.docs.active_tab());
     let confined_active_design = !opens_own_tab && crate::control::confined_request_scope(&app.session, &req).is_some();
     let request = Request {
+        archive_staging: None,
         path: path.into(),
         linked_name: None,
         kind,
@@ -1878,7 +1948,15 @@ fn step_staged(running: &mut Running) {
     let progress = running.progress.clone();
     let scope = running.request.scope.clone();
     let path = running.request.path.clone();
+    let archive_staging = running.request.archive_staging.clone();
     let send = |staged: &mut Staged, job: Job| {
+        let job = job.map(|mut made| {
+            if archive_staging.is_some() {
+                made.session.archive_staging = archive_staging.clone();
+                made.session.path = None;
+            }
+            made
+        });
         let _ = staged.tx.send(job);
         staged.session = None;
         staged.reading = None;
@@ -3344,6 +3422,8 @@ fn load_steps(
 }
 
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+    show_zip(app, ctx);
+
     // The operations panel shows the file operation as a row with its progress and Cancel; the
     // card is the fallback where it cannot: Home, "Wait for files to open", the panel turned off,
     // or no room for it in the view. The panel is laid out after this decision, so the last frame's
@@ -3577,8 +3657,161 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
+/// A zip entry's size for the picker: bytes, KB or MB, one decimal past bytes.
+fn zip_entry_size(bytes: u64) -> String {
+    const KB: u64 = 1024;
+    if bytes < KB {
+        format!("{bytes} B")
+    } else if bytes < KB * KB {
+        format!("{:.1} KB", bytes as f64 / KB as f64)
+    } else {
+        format!("{:.1} MB", bytes as f64 / (KB * KB) as f64)
+    }
+}
+
+pub(crate) fn cancel_zip_options(app: &mut SolveApp, path: &str) {
+    if let Some(index) = app.file_load.zip_options.iter().position(|(entry, _)| entry == path) {
+        app.file_load.zip_options.remove(index);
+    }
+}
+
+fn begin_zip_entry(app: &mut SolveApp, request: Request, entry: &str) -> Result<(), String> {
+    if crate::mesh_units::ask(app, entry, false) || crate::import_options::ask(app, entry, false) {
+        app.file_load.zip_options.push((entry.into(), request));
+        Ok(())
+    } else {
+        begin_request(app, request)
+    }
+}
+
+fn show_zip(app: &mut SolveApp, ctx: &egui::Context) {
+    if let Some(rx) = app.file_load.zip_pick.is_none().then(|| app.file_load.zip_read.pop_front()).flatten() {
+        match rx.try_recv() {
+            Ok(Ok((mut request, entries))) => {
+                if entries.len() == 1 {
+                    if let Some(entry) = entries.first() {
+                        request.options.insert("entry".into(), json!(entry.name));
+                        if let Err(e) = begin_zip_entry(app, request, &entry.name) {
+                            app.set_status(e, true);
+                        }
+                    }
+                } else {
+                    app.file_load.zip_pick = Some((request, entries, 0));
+                }
+            }
+            Ok(Err(e)) => app.set_status(e, true),
+            Err(TryRecvError::Empty) => {
+                app.file_load.zip_read.push_front(rx);
+                ctx.request_repaint();
+            }
+            Err(TryRecvError::Disconnected) => app.set_status(tr!(app, "ui.open_zip.stopped"), true),
+        }
+    }
+    let Some((mut request, entries, mut selected)) = app.file_load.zip_pick.take() else {
+        return;
+    };
+    let (closed, action) = ui_kit::Window::new(egui::Id::unique("open_zip"), "import", tr!(app, "ui.open_zip.title"))
+        .actions(tr!(app, "ui.open"), tr!(app, "ui.cancel"), None)
+        .show(ctx, entries.get(selected).is_some(), |ui| {
+            for (index, entry) in entries.iter().enumerate() {
+                let label = format!("{} · {} · {}", entry.name, zip_entry_size(entry.size), entry.format.to_uppercase());
+                let response = ui_kit::list_picker(ui, &format!("open_zip:{index}"), &label, selected == index);
+                crate::scenario::publish_handle(&format!("open_zip:{index}"), response.rect.center());
+                if response.clicked() {
+                    selected = index;
+                }
+            }
+        });
+    match action {
+        ui_kit::Action::Ok => {
+            if let Some(entry) = entries.get(selected) {
+                request.options.insert("entry".into(), json!(entry.name));
+                if let Err(e) = begin_zip_entry(app, request, &entry.name) {
+                    app.set_status(e, true);
+                }
+            }
+        }
+        ui_kit::Action::None if !closed => app.file_load.zip_pick = Some((request, entries, selected)),
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn open_zip_chosen_bytes_use_staged_loading_and_cancel() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-open-zip-staged-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bytes = solidcraft_engine::io::write_design_container(&solidcraft_engine::doc::Document::new("Chosen")).unwrap();
+        let zip = dir.join("parts.zip");
+        std::fs::write(&zip, solidcraft_engine::io::safe_zip::write(&[("chosen.sc", &bytes)]).unwrap()).unwrap();
+        let mut request = Request::new(&zip.to_string_lossy(), Kind::Open);
+        request.options.insert("entry".into(), json!("chosen.sc"));
+        stage_zip_request(&mut request).unwrap();
+        assert!(staged_kind(&request));
+        assert_eq!(solidcraft_engine::io::vfs::read(&request.path, 256 << 20).unwrap(), bytes);
+        assert!(!request.options.contains_key("entry"));
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.file_load.queued.push_back(request);
+        start_staged(&mut app);
+        assert!(app.file_load.running.as_ref().unwrap().staged.is_some());
+        app.file_load.cancel();
+        assert!(app.file_load.running.is_none());
+        assert!(app.session.doc.links.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_zip_entry_prompts_and_cancellation() {
+        for (entry, handle) in [("part.stl", "mesh_units:cancel"), ("part.step", "import_options:cancel")] {
+            let mut h = crate::scenario::Harness::new();
+            let mut request = Request::new("parts.zip", Kind::Open);
+            request.options.insert("entry".into(), json!(entry));
+            begin_zip_entry(&mut h.app, request, entry).unwrap();
+            h.frames(3);
+            assert_eq!(h.app.file_load.zip_options.len(), 1);
+            if entry.ends_with(".stl") {
+                assert_eq!(h.app.mesh_units.as_ref().unwrap().path, entry);
+            } else {
+                assert_eq!(h.app.import_options.as_ref().unwrap().path, entry);
+            }
+            h.step(&json!({"click": {"handle": handle}})).unwrap();
+            h.frames(2);
+            assert!(h.app.file_load.zip_options.is_empty());
+            assert!(h.app.file_load.idle());
+        }
+    }
+
+    #[test]
+    fn open_zip_picker_lists_entries() {
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        let bytes = solidcraft_engine::io::safe_zip::write(&[("one.step", b"STEP"), ("two.stl", b"STL")]).unwrap();
+        let entries = solidcraft_engine::io::open_zip::read(&bytes).unwrap();
+        app.file_load.zip_pick = Some((Request::new("parts.zip", Kind::Open), entries, 0));
+        let ctx = crate::fonts::test_context();
+        ctx.run_ui(Default::default(), |ui| show_zip(&mut app, ui.ctx())).drop_without_applying_deltas();
+        assert!(crate::scenario::handle_at("open_zip:0").is_some());
+        assert!(crate::scenario::handle_at("open_zip:1").is_some());
+        assert_eq!(super::zip_entry_size(4), "4 B");
+        assert_eq!(super::zip_entry_size(1536), "1.5 KB");
+        assert_eq!(super::zip_entry_size(3 * 1024 * 1024), "3.0 MB");
+    }
+    #[test]
+    fn open_zip_cancel_disconnects_all_queued_reads() {
+        let mut load = FileLoad::default();
+        let (first, rx) = std::sync::mpsc::channel();
+        load.zip_read.push_back(rx);
+        let (second, rx) = std::sync::mpsc::channel();
+        load.zip_read.push_back(rx);
+        load.zip_pick = Some((Request::new("parts.zip", Kind::Open), Vec::new(), 0));
+        load.cancel();
+        assert!(load.zip_read.is_empty());
+        assert!(load.zip_pick.is_none());
+        assert!(first.send(Err("late first".into())).is_err());
+        assert!(second.send(Err("late second".into())).is_err());
+    }
+
     use super::*;
 
     /// A board picked in a design that is no longer the one being worked in is refused, and a

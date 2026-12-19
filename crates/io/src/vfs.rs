@@ -722,6 +722,14 @@ impl PathScope {
         self
     }
 
+    /// Permit a private staging folder without changing any existing scope restrictions.
+    pub fn with_staging_folder(mut self, dir: &std::path::Path) -> Self {
+        if let Some(root) = canonical(dir) {
+            self.roots.push(root);
+        }
+        self
+    }
+
     /// The folders named on purpose.
     pub fn roots(&self) -> &[std::path::PathBuf] {
         &self.roots

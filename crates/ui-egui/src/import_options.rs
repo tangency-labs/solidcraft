@@ -373,6 +373,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         // Esc gives this question up only: Home, drawn after this, must not close on it too.
         _ => {
+            file_load::cancel_zip_options(app, &ask.path);
             ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         }
     }
