@@ -169,12 +169,15 @@ pub struct LoftSection {
 pub fn loft_row_params(rows: &[Vec<Vec3>], apex: Vec3) -> Option<Vec<f64>> {
     let mut stops = Vec::new();
     for row in rows {
-        if row.is_empty() {
-            return None;
-        }
         let n = row.len() as f64;
-        let sum = row.iter().fold(Vec3::new(0.0, 0.0, 0.0), |s, p| s + *p);
-        stops.push(sum * (1.0 / n));
+        // summed about the row's first point, not the origin: far from the origin a sum of world
+        // coordinates rounds the centre off by far more than the rows' spacing (#34991 review)
+        // (an empty row has no first point: `None`)
+        let &base = row.first()?;
+        let sum = row
+            .iter()
+            .fold(Vec3::new(0.0, 0.0, 0.0), |s, p| s + (*p - base));
+        stops.push(base + sum * (1.0 / n));
     }
     if stops.is_empty() {
         return None;

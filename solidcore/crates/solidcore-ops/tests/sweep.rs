@@ -3001,6 +3001,19 @@ fn loft_to_point_through_a_bulge_and_its_refusals() {
 /// distance: centres (0, 0, 0), (3, 0, 4), apex (3, 0, 9) give lengths 5 and 5, so 0, 1/2, 1.
 /// No row, an empty row, an apex at the last centre (a zero length) and a non-finite coordinate
 /// are refused.
+/// Rows far from the origin keep their spacing (#34991 review): two rows of 8192 points at
+/// z = M + d and M + 2 d and the apex at M + 3 d, with M = 2^29 mm and d = 2^-12 mm, are evenly
+/// spaced, so 0, 1/2, 1. A centre summed in world coordinates rounds the first row to M + d/2
+/// and gives about 0, 0.6, 1.
+#[test]
+fn loft_rows_far_from_the_origin_keep_their_spacing() {
+    let m = 536_870_912.0;
+    let d = 1.0 / 4096.0;
+    let row = |z: f64| vec![[0.0, 0.0, z]; 8192];
+    let params = loft_row_params(&[row(m + d), row(m + 2.0 * d)], [0.0, 0.0, m + 3.0 * d]).unwrap();
+    assert_eq!(params, vec![0.0, 0.5, 1.0]);
+}
+
 #[test]
 fn loft_rows_are_spaced_by_the_distances_between_their_centres() {
     let square = |c: [f64; 3], h: f64| -> Vec<[f64; 3]> {
