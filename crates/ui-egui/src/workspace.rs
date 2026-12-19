@@ -885,6 +885,13 @@ pub const SECTIONS: &[Section] = &[
         promoted: 4,
         ids: &["occurrence.move", "occurrence.ground", "component.capture_position", "component.revert_position"],
     },
+    // Pattern and Mirror of components only: their copies are listed under the pattern.
+    Section {
+        tab: "ASSEMBLE",
+        panel: "ARRANGE",
+        promoted: 2,
+        ids: &["component.pattern.rectangular", "component.mirror", "component.pattern.circular"],
+    },
     Section {
         tab: "ASSEMBLE",
         panel: "MOTION",
@@ -1236,6 +1243,8 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("component.create", "New Comp."),
     ("component.from_bodies", "From Bodies"),
     ("component.insert_design", "Insert"),
+    ("component.mirror", "Mirror"),
+    ("component.pattern.rectangular", "Pattern"),
     ("component.properties", "Properties"),
     ("component.revert_position", "Revert Pos."),
     ("config.table", "Config Table"),

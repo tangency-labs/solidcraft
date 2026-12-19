@@ -200,6 +200,7 @@ pub mod weld_import;
 pub mod weld_import_place;
 
 pub use assembly::BomType;
+pub use assembly::ComponentCopy;
 pub use assembly::ExpressedAt;
 pub use assembly::ExpressedMove;
 pub use assembly::ExpressedShift;

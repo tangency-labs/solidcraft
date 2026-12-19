@@ -433,6 +433,19 @@ fn identity() -> Mat {
     IDENTITY
 }
 
+/// A placement an active Pattern or Mirror of components made ([`Document::component_copies`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ComponentCopy {
+    /// The Pattern or Mirror feature.
+    pub feature: u64,
+    /// The copy.
+    pub occurrence: u64,
+    /// The placement it was copied from.
+    pub seed: u64,
+    /// Made by a Mirror, which places it by its mirror relation, not from its seed.
+    pub mirror: bool,
+}
+
 /// How a component counts in the bill of materials of an assembly it is placed in. It is a part
 /// property (the `bom_type` key of the component's [`Metadata`](crate::Metadata)); a component
 /// without one is [`BomType::Normal`]. One occurrence can count as another type
@@ -957,7 +970,7 @@ impl Document {
         self.validate_component_pattern(feature_id).unwrap_or(false)
     }
 
-    /// The occurrences of inactive component patterns. They remain in the design so their
+    /// The occurrences of inactive component patterns and mirrors. They remain in the design so their
     /// identity and assembly references survive suppression and history rollback.
     pub fn inactive_pattern_occurrences(&self) -> std::collections::BTreeSet<u64> {
         if self.occurrences.is_empty() {
@@ -968,12 +981,7 @@ impl Document {
             .iter()
             .enumerate()
             .filter(|(index, feature)| *index >= marker || feature.suppressed)
-            .filter_map(|(_, feature)| match &feature.kind {
-                crate::FeatureKind::Pattern { occurrences, .. } => Some(occurrences),
-                _ => None,
-            })
-            .flatten()
-            .copied()
+            .flat_map(|(_, feature)| feature.kind.placed_occurrences().iter().copied())
             .collect()
     }
 
@@ -1018,8 +1026,19 @@ impl Document {
     /// component; for a chained pattern (no `components`, so no `seeds`), the one the component
     /// pattern it copies names; else the first placement of its component.
     pub fn pattern_occurrence_seeds(&self) -> std::collections::BTreeMap<u64, u64> {
+        let mut out = std::collections::BTreeMap::new();
+        for copy in self.component_copies().into_iter().filter(|copy| !copy.mirror) {
+            out.entry(copy.occurrence).or_insert(copy.seed);
+        }
+        out
+    }
+
+    /// The copies the active Patterns and Mirrors of components placed, in timeline then
+    /// placement order. A pattern's seed is chosen as [`Document::pattern_occurrence_seeds`]
+    /// describes; a mirror's is the occurrence it mirrors.
+    pub fn component_copies(&self) -> Vec<ComponentCopy> {
         if self.occurrences.is_empty() {
-            return std::collections::BTreeMap::new();
+            return Vec::new();
         }
         let marker = self.marker.unwrap_or(self.features.len());
         let mut by_id = std::collections::HashMap::with_capacity(self.occurrences.len());
@@ -1028,34 +1047,40 @@ impl Document {
             by_id.insert(o.id, o.component);
             first_of.entry(o.component).or_insert(o.id);
         }
-        let mut out = std::collections::BTreeMap::new();
+        let mut out = Vec::new();
         for (index, feature) in self.features.iter().enumerate() {
             if index >= marker || feature.suppressed {
                 continue;
             }
-            let crate::FeatureKind::Pattern { occurrences, seeds, components, features, .. } = &feature.kind else {
-                continue;
-            };
-            if !self.is_component_pattern(feature.id) {
-                continue;
-            }
-            // A chained pattern's lineage is walked once per component, not once per copy.
-            let mut chained = std::collections::HashMap::new();
-            for &copy_id in occurrences {
-                let Some(&comp) = by_id.get(&copy_id) else { continue };
-                let named = seeds.iter().copied().find(|seed| by_id.get(seed) == Some(&comp));
-                // A chained pattern's copies follow the placement its source pattern copies.
-                let named = named.or_else(|| {
-                    if components.is_empty() {
-                        *chained.entry(comp).or_insert_with(|| self.chained_pattern_seed(features, comp, &by_id))
-                    } else {
-                        None
+            match &feature.kind {
+                crate::FeatureKind::Mirror { components, occurrences, .. } => {
+                    for (&seed, &occurrence) in components.iter().zip(occurrences) {
+                        if by_id.contains_key(&occurrence) {
+                            out.push(ComponentCopy { feature: feature.id, occurrence, seed, mirror: true });
+                        }
                     }
-                });
-                let Some(seed_id) = named.or_else(|| first_of.get(&comp).copied()) else { continue };
-                if seed_id != copy_id {
-                    out.entry(copy_id).or_insert(seed_id);
                 }
+                crate::FeatureKind::Pattern { occurrences, seeds, components, features, .. } if self.is_component_pattern(feature.id) => {
+                    // A chained pattern's lineage is walked once per component, not once per copy.
+                    let mut chained = std::collections::HashMap::new();
+                    for &occurrence in occurrences {
+                        let Some(&comp) = by_id.get(&occurrence) else { continue };
+                        let named = seeds.iter().copied().find(|seed| by_id.get(seed) == Some(&comp));
+                        // A chained pattern's copies follow the placement its source pattern copies.
+                        let named = named.or_else(|| {
+                            if components.is_empty() {
+                                *chained.entry(comp).or_insert_with(|| self.chained_pattern_seed(features, comp, &by_id))
+                            } else {
+                                None
+                            }
+                        });
+                        let Some(seed) = named.or_else(|| first_of.get(&comp).copied()) else { continue };
+                        if seed != occurrence {
+                            out.push(ComponentCopy { feature: feature.id, occurrence, seed, mirror: false });
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         out

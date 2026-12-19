@@ -6688,7 +6688,9 @@ fn edit_pattern_and_mirror_of_bodies_keep_copying_every_placement() {
         h.app.run("component.activate", json!({"component": "root"})).unwrap();
         h.app.run("occurrence.move", json!({"occurrence": occ(&h.app, "Part"), "translate": [40, 15, 5]})).unwrap();
         if twice {
-            h.app.run("component.mirror", json!({"components": ["Part"], "plane": "YZ", "symmetry": "X"})).unwrap();
+            // A plain second placement: a following mirror's copy belongs to a Mirror feature later in
+            // the timeline (#21316), so an edit of this earlier pattern could not pick a body there.
+            h.app.run("component.mirror", json!({"components": ["Part"], "plane": "YZ", "symmetry": "X", "follow": false})).unwrap();
         }
         h.app.run("component.activate", json!({"component": "Part"})).unwrap();
         let shown = |app: &SolveApp, id: u64| {
