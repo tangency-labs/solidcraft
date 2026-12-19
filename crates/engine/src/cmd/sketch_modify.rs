@@ -3503,7 +3503,13 @@ fn meet_touching_or_crossing(sk: &mut Sketch, p: &Value, far_end: bool, cmd: &st
 
     // Case 1: T-junction — an end of one curve lies on the interior of the other.
     let end_on = |ends: [usize; 2], target_shape: &Shape| -> Option<(usize, f64)> {
-        ends.into_iter().find_map(|e| Some((e, target_shape.param_on(sk.point(e)?, touch)?)))
+        // Near enough within `touch`, but kept clear of the other curve's ends by `BREAK_GAP` as
+        // before: the end's foot on the curve must lie in its middle.
+        ends.into_iter().find_map(|e| {
+            let q = sk.point(e)?;
+            (target_shape.dist(q) <= touch).then_some(())?;
+            Some((e, target_shape.param_on(target_shape.project(q), BREAK_GAP)?))
+        })
     };
     let junction = end_on([a0, a1], &sb).map(|(q, t)| (cb, q, t)).or_else(|| end_on([b0, b1], &sa).map(|(q, t)| (ca, q, t)));
     if let Some((bar, q, t_bar)) = junction {

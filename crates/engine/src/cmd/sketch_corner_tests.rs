@@ -690,6 +690,14 @@ fn a_fillet_rounds_a_corner_standing_a_hair_off_an_edge_that_runs_past_it() {
         });
         assert!(reaches, "broken {broken}: the plate's edge from the corner to (-45, -17) is kept");
     }
+    // An end exactly on a line, 5e-6 mm from the line's held end (the origin): still a T-junction
+    // split there, as before, though that end lies within `END_TOL` of the origin.
+    let mut s = new_sketch();
+    let line = |s: &mut Session, pts: Value| curves(&run(s, "sketch.line", json!({"points": pts, "connect": false, "infer": false})))[0].clone();
+    let bar = line(&mut s, json!(["origin", [10, 0]]));
+    let stem = line(&mut s, json!([[5e-6, 0], [5e-6, 10]]));
+    let r = run(&mut s, "sketch.fillet", json!({"a": bar, "b": stem, "end": "end", "radius": 0.1}));
+    assert!(solved(&s), "{r}");
 }
 
 /// Two parallel lines are joined by a half circle at the chosen end, tangent to both, and each
