@@ -261,6 +261,11 @@ pub struct SweepResult {
     /// revolution, such as a shaft in its bearing: those bodies were not measured, as such a turn
     /// cannot take them further into each other.
     pub turning_in_place: Vec<[String; 2]>,
+    /// Pairs of bodies declared intended, for the session (`inspect.interference`'s
+    /// `exclude_pairs` with a reason) or saved in the design (`assembly.intended_contact.add`):
+    /// not checked, so they never stop the sweep. Absent when none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intended: Vec<super::motion_analysis::DeclaredPair>,
     /// The time budget asked for, in seconds, or `null`.
     pub budget_s: Option<f64>,
     /// Whether a budget ran out before the sweep was done.
