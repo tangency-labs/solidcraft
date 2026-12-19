@@ -1532,7 +1532,7 @@ impl FilletCorner {
                                                        // meet at the vertex itself (not where the rails, run on past it,
                                                        // cross), and the corner has no patch
                         let mut pinched = !is_chamfer_corner;
-                        for &eu in solver_eus.iter() {
+                        for &eu in solver_eus {
                             if !pinched {
                                 break;
                             }
