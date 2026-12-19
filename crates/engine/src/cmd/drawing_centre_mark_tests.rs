@@ -949,17 +949,17 @@ fn a_dimension_between_centres_starts_its_extension_lines_past_the_annotations()
     let read = s.doc.resolve_dimensions(&s.model, &drawing, &[across, up, slant]).unwrap();
     let (left_hole, right_hole, top_hole) =
         (Vec3::new(24.019_237_886_466_84, 0.0, 35.0), Vec3::new(75.980_762_113_533_16, 0.0, 35.0), Vec3::new(50.0, 0.0, 80.0));
-    let close = |got: Option<[Vec3; 2]>, want: [Vec3; 2]| got.is_some_and(|[p, q]| p.dist(want[0]) < 1e-6 && q.dist(want[1]) < 1e-6);
+    let close = |got: &[[Vec3; 2]], want: [Vec3; 2]| matches!(got, [[p, q]] if p.dist(want[0]) < 1e-6 && q.dist(want[1]) < 1e-6);
     let z = Vec3::new(0.0, 0.0, 1.0);
     let x = Vec3::new(1.0, 0.0, 0.0);
     // Each mark's arm square to the distance: the hole's radius, 4, and the arm's overshoot, 2 at 1:1.
     let arm = |hole: Vec3, way: Vec3| [[hole - way * 6.0, hole + way * 6.0], [hole + way * 6.0, hole - way * 6.0]];
-    let either = |got: Option<[Vec3; 2]>, hole: Vec3, way: Vec3| arm(hole, way).into_iter().any(|want| close(got, want));
-    assert!(either(read[0].reach[0], left_hole, z) && either(read[0].reach[1], right_hole, z), "up and down the marks' arms: {:?}", read[0].reach);
+    let either = |got: &[[Vec3; 2]], hole: Vec3, way: Vec3| arm(hole, way).into_iter().any(|want| close(got, want));
+    assert!(either(&read[0].reach[0], left_hole, z) && either(&read[0].reach[1], right_hole, z), "up and down the marks' arms: {:?}", read[0].reach);
     // The line's own end `a`, at the left hole, and its 3 mm overshoot out past it, away from `b`.
-    assert!(close(read[1].reach[0], [left_hole, left_hole - x * 3.0]), "the line's overshoot: {:?}", read[1].reach);
-    assert!(either(read[1].reach[1], top_hole, x), "across the top mark's arms: {:?}", read[1].reach);
-    assert_eq!(read[2].reach, [None, None], "a slanted distance reaches over no arm");
+    assert!(close(&read[1].reach[0], [left_hole, left_hole - x * 3.0]), "the line's overshoot: {:?}", read[1].reach);
+    assert!(either(&read[1].reach[1], top_hole, x), "across the top mark's arms: {:?}", read[1].reach);
+    assert!(read[2].reach.iter().all(Vec::is_empty), "a slanted distance reaches over no arm: {:?}", read[2].reach);
 }
 /// A chain and a set can run through centre annotations (#32487): a centre mark's centre, a centre
 /// line's own end and a pitch circle's centre are points among model corners, saved by id as a
