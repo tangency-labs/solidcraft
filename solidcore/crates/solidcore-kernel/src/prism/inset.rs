@@ -325,7 +325,7 @@ mod tests {
     /// Only a convex loop of lines and counter-clockwise arcs is covered: a right turn, a
     /// clockwise loop, an arc meeting a line at a corner, or a cubic is left to the general route.
     /// A circle, a line or a rounded rectangle with a NaN or infinite coordinate is not inset:
-    /// every acceptance test rejects NaN (rev-51 on #33419).
+    /// every acceptance test rejects NaN (#33419).
     #[test]
     fn a_loop_with_a_coordinate_not_finite_is_not_inset() {
         for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
