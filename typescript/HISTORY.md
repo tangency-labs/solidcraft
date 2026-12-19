@@ -9,22 +9,50 @@ example to the full feature history, export a copy of the compact source and cho
 **Replace Source with Editable History** in the editor's context menu. This explicit
 conversion replaces the compact syntax, including any comments, in one undo step.
 
-Pick a feature in History to find its declaration. For an unambiguous pick in the
-viewport the panel uses the same feature identity as the timeline. Right-click a
-declaration and choose **Show in History** to go back.
+### Navigate between the model and the code
 
-Edit a dimension in the panel and press Ctrl+Enter (Cmd+Enter on macOS). A draft
-is checked on a scratch session. An error leaves the applied design intact. Change
-the same dimension in the usual native feature editor and check the source. Design
-undo and redo move both together. Save to a native container. Save includes only
-the applied revision, so use **Export TSX copy** to keep a draft separately.
+Use the applied source with no pending edits or conflicts.
 
-Right-click clean code and choose **Check Geometry** for a separate check of the
-current pose. Review positive overlap, contact, positive gaps below 0.1 mm and
-milling findings separately. Check what was tested before drawing conclusions
-about clearance. Contact may be deliberate. An untested check establishes nothing
-about the design. The [stdio language server](language-server/README.md) adds
-diagnostics, completions and navigation for other editors.
+- Select one feature in History. The panel reveals its declaration by native ID.
+  If you have keyboard focus in the editor, right-click and choose **Select source**.
+- Pick a face, edge or sketch entity in the viewport. Code follows History's
+  selection when it resolves to an indexed feature. An edge pick uses its body,
+  so it may lead to a different feature than the one that first created the edge.
+  Multiple selections and unmapped picks have no source jump.
+- Place the caret inside a feature declaration, right-click and choose
+  **Show in History**. This selects and reveals the feature in the Browser or
+  the separate History panel, depending on your workspace.
+
+### Edit and check a design
+
+Change a dimension in the panel. After 350 ms without typing, SolidCraft checks
+the draft in a scratch session. New edits cancel the previous check. The editor
+shows errors above the code. Right-click and choose **Go to problem** when the
+error identifies a source location or feature. Some engine errors have no range.
+
+Press Ctrl+Enter (Cmd+Enter on macOS) to apply. A failed check leaves the applied
+design intact. Double-click the same feature in History, change the dimension
+in its native editor and confirm. Design undo and redo move both together.
+Save to a native container. Save includes only the applied revision, so use
+**Export TSX copy** to keep a draft separately.
+
+For an additional check of the current pose, right-click applied code and choose
+**Check Geometry**. Use **Cancel geometry check** to stop it. Step through the
+findings and click a body name to reveal its linked feature. Review positive overlap,
+contact, positive gaps below 0.1 mm and three-axis milling findings separately.
+Contact may be deliberate. An untested check establishes nothing about clearance
+or machinability. This manual scan does not run after every edit.
+
+### Completions in an external editor
+
+Configure the editor's TSX language client to start the
+[stdio language server](language-server/README.md) from this checkout. Open a
+TSX buffer and invoke the editor's completion command (often Ctrl+Space) or type
+`<`, `.`, `"` or `{` in a supported context. Use Go to Definition for supported
+references and the symbol outline for declarations. The server sends diagnostics
+as the buffer changes. It has separate scan thresholds and cannot open linked
+parts. These completion lists and definition requests are external editor
+features. The native Code panel uses its own checks and navigation.
 
 ## Source
 
@@ -54,9 +82,16 @@ file name and transient selection are outside the source.
 
 The reader parses a single literal JSX export without running a module. There
 are no imports, callbacks or computed properties. The source has a 64 MiB limit
-before ZIP compression and the parser bounds nesting and token count. There is
-no 64-command or 64-feature limit. The separate compact compiler has its own
-memory, size, execution and cancellation budgets.
+before ZIP compression. The History parser allows up to 4,000,000 tokens and
+a nesting depth of 32. There is no 64-command or 64-feature limit.
+
+The compact reader separately budgets 4 MiB each for input and lowered script,
+16 MiB for output and 30 seconds for script execution. Memory, recursion and
+cancellation checks still apply. Large flat sequences no longer consume a quota
+of 64 declarations, assembly children or emitted commands. The compact desktop
+shortcuts for editing plate fields and joint endpoints still use narrower
+recognizers (16 KiB and 3,800 bytes respectively, with additional syntax
+checks). These recognizers do not set the size of a stored History document.
 
 ## Headless
 
