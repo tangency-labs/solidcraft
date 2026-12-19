@@ -356,11 +356,7 @@ fn to_detail_window(windows: &BTreeMap<u64, solidcraft_geom::drawing_detail::Sha
     }
 }
 
-fn automatic(
-    view: u64,
-    result: std::result::Result<Group, String>,
-    rim: Option<(solidcraft_doc::drawing::dimension::ModelEdge, bool)>,
-) -> Mark {
+fn automatic(view: u64, result: std::result::Result<Group, String>, rim: Option<(solidcraft_doc::drawing::dimension::ModelEdge, bool)>) -> Mark {
     let (group, why) = match result {
         Ok(group) => (Some(group), None),
         Err(why) => (None, Some(why)),

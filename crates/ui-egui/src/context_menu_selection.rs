@@ -1,7 +1,10 @@
 //! Context-menu actions for the selection, model geometry, sketches, notes and drawings.
 
 use crate::SolveApp;
-use crate::context_menu::{COPY_TO_SHEET, HIDE_AUTO_MARK, MOVE_TO_SHEET, SHOW_HIDDEN_AUTO_MARKS, TITLE_LOGO, TITLE_LOGO_REMOVE, id_of, restore_picked, strs, title_logo, to_sheet};
+use crate::context_menu::{
+    COPY_TO_SHEET, HIDE_AUTO_MARK, MOVE_TO_SHEET, SHOW_HIDDEN_AUTO_MARKS, TITLE_LOGO, TITLE_LOGO_REMOVE, id_of, restore_picked, strs, title_logo,
+    to_sheet,
+};
 use crate::ui_kit::Item;
 use egui::Pos2;
 use serde_json::{Value, json};
