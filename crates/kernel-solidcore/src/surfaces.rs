@@ -1353,7 +1353,15 @@ pub fn stitch(bodies: &[&Body], tol: f64) -> Result<Body> {
     let records: Vec<&Brep> = bodies.iter().map(|b| b.kernel_record().as_ref()).collect();
     let (parts, offsets) = Parts::joined(&records)?;
     let c = without_t_junctions(parts.canonical()?, &offsets, tol)?;
-    let (body, h) = imp::stitched(&c.brep, tol)?;
+    // Under an evaluation that checks each kept body at its feature's end, the stitch leaves its
+    // check there, with its operands: the carried-fault verdict (`check_kept`) needs them, as a
+    // sweep's or a boolean's does. The other modes check here.
+    let (body, h) = if crate::validation::step() == crate::validation::Step::Defer {
+        let (body, h) = imp::stitched_deferred(&c.brep, tol)?;
+        (body.left_unchecked("SMLib stitch", bodies), h)
+    } else {
+        imp::stitched(&c.brep, tol)?
+    };
     let h = h.and_then(|h| carried(&h, &c, &offsets, bodies.len(), |operand, face| FaceOrigin::Face { operand, face }));
     Ok(body.with_checked_history(h, &record::counts(bodies)))
 }
@@ -3185,26 +3193,54 @@ mod imp {
     }
 
     /// [`checked`] for a body a stitch produced: its gaps are held to the sums of the zones they
-    /// span, each proven to reach no topology it does not bound (`Brep::check_stitched`).
-    fn checked_stitched(r: &SmBrep, what: &'static str) -> Result<Brep> {
-        let check = r.check_stitched(CheckLevel::All).map_err(sm(what))?;
+    /// span, each proven to reach no topology it does not bound (`Brep::check_stitched`). A result
+    /// whose check refuses only curve faults `input` (the body sewn, the operands joined) already
+    /// fails is taken ([`crate::validation::carried_curve_faults_of_stitch`], per curve over `h`,
+    /// the record-level history `stitched_with` proves before this runs): the sewn curves are the
+    /// operands' own, so the stitch carried those faults over rather than making them. Anything
+    /// else the check refuses is the stitch's own.
+    fn checked_stitched(input: &SmBrep, sewn: &SmBrep, what: &'static str, h: Option<&crate::history::History>) -> Result<Brep> {
+        let check = sewn.check_stitched(CheckLevel::All).map_err(sm(what))?;
         if !check.is_valid() {
-            return Err(failed(format!("SMLib {what}: SMLib's check refuses the result: {check}")));
+            let carried = match (input.to_native(), h) {
+                (Ok(input), Some(h)) => crate::validation::carried_curve_faults_of_stitch(
+                    &sewn.to_native().map_err(|e| failed(format!("SMLib {what}: {e}")))?,
+                    Some(h),
+                    &[&input],
+                    &check.to_string(),
+                ),
+                // the input's record or the stitch's history could not be proven: nothing says
+                // the faults were carried in
+                _ => Ok(false),
+            };
+            match carried {
+                Ok(true) => {}
+                Ok(false) => return Err(failed(format!("SMLib {what}: SMLib's check refuses the result: {check}"))),
+                // a cancelled local check is a cancellation, not a refusal
+                Err(cancelled) => return Err(sm(what)(cancelled)),
+            }
         }
-        r.to_native().map_err(|e| failed(format!("SMLib {what}: {e}")))
+        sewn.to_native().map_err(|e| failed(format!("SMLib {what}: {e}")))
+    }
+
+    /// The record `r` sewn by SMLib at `tol` with no check of the result: the evaluation's check
+    /// of the body the stitch keeps runs at the feature's end instead, with the stitch's operands
+    /// ([`crate::validation::check_kept`]).
+    pub(super) fn stitched_deferred(r: &Brep, tol: f64) -> Result<(Body, Option<History>)> {
+        stitched_with(r, tol, true, |_, _, _| Ok(()))
     }
 
     /// The record `r` sewn by SMLib at `tol` (`smlib_stitch`), with its history over `[r]` (faces
     /// and edges by their index in `r`); none where SMLib's import of `r` does not number it as
     /// `r` does.
     pub(super) fn stitched(r: &Brep, tol: f64) -> Result<(Body, Option<History>)> {
-        stitched_with(r, tol, true, |_, sewn| checked_stitched(sewn, "stitch").map(|_| ()))
+        stitched_with(r, tol, true, |input, sewn, h| checked_stitched(input, sewn, "stitch", h).map(|_| ()))
     }
 
     /// [`stitched`] for Surface Offset's faces, not checked when the evaluation's validation mode
     /// is off (`crate::validation`). Under the other modes the stitch is checked here, as before.
     pub(super) fn stitched_offsets(r: &Brep, tol: f64) -> Result<(Body, Option<History>)> {
-        if crate::validation::skipped() { stitched_with(r, tol, true, |_, _| Ok(())) } else { stitched(r, tol) }
+        if crate::validation::skipped() { stitched_with(r, tol, true, |_, _, _| Ok(())) } else { stitched(r, tol) }
     }
 
     /// [`stitched`], taking a result whose check fails no more tests outside `exempt` than the
@@ -3218,7 +3254,7 @@ mod imp {
         exempt: &[u32],
     ) -> Result<(Body, Option<History>, Option<crate::GapRepair>)> {
         let mut checks = None;
-        let (body, h) = stitched_with(r, tol, false, |before, after| {
+        let (body, h) = stitched_with(r, tol, false, |before, after, _| {
             let before_check = before.check(CheckLevel::All).map_err(sm("stitch"))?;
             let before_failure = crate::validation::check_failure_of(&before_check);
             let was = crate::tolerance_heal::non_exempt_failures(before_failure.as_ref(), exempt);
@@ -3290,17 +3326,25 @@ mod imp {
     }
 
     /// The record `r` sewn at `tol`, the result taken when `accept` (given SMLib's input and
-    /// result) does; sewn with the body's tolerance raised over its widest item when `cover`.
-    fn stitched_with(r: &Brep, tol: f64, cover: bool, mut accept: impl FnMut(&SmBrep, &SmBrep) -> Result<()>) -> Result<(Body, Option<History>)> {
+    /// result, and the record-level history over `r`) does; sewn with the body's tolerance raised
+    /// over its widest item when `cover`.
+    fn stitched_with(
+        r: &Brep,
+        tol: f64,
+        cover: bool,
+        mut accept: impl FnMut(&SmBrep, &SmBrep, Option<&crate::history::History>) -> Result<()>,
+    ) -> Result<(Body, Option<History>)> {
         // Import can rotate a loop's start, reverse a support's orientation, or
         // choose a different canonical traversal without changing its topology.
         // Use the same verified record/native correspondence as booleans.
         let (brep, order) = crate::native::smlib_record_ordered(r)?;
         let tagged = brep.tagged(0).map_err(sm("stitch"))?;
         let (sewn, _closed) = if cover { tagged.stitch(tol) } else { tagged.stitch_uncovered(tol) }.map_err(sm("stitch"))?;
-        accept(&brep, &sewn)?;
+        // The record-level history the carried-fault verdict judges per curve is proven before the
+        // result is accepted, so the check of the result sees the same history the body keeps.
         let (record, kept) = sewn.to_native_ordered().map_err(|e| failed(format!("SMLib stitch: {e}")))?;
         let h = order.and_then(|order| sewn.history().ok().and_then(|raw| raw.history(&[order], &kept).ok()));
+        accept(&brep, &sewn, h.as_ref())?;
         Ok((Body::from_smlib_record(record)?, h))
     }
 
@@ -3863,6 +3907,61 @@ mod tests {
         let closed = morph(Closed);
         assert_eq!(closed, morph(Proved));
         assert!(crate::Body::from_record(closed).unwrap().volume_at(1e-8).unwrap() > 199.0);
+    }
+
+    /// The carried-fault stitch of #28680: a patch whose boundary spline ends in a cusp of
+    /// radius ~1e-10 (SMLib's `Bad CurveCusp`) sews to a neighbour, though
+    /// the result's own check refuses for the fault the operands carried in.
+    #[test]
+    fn stitch_takes_its_operands_curve_faults() {
+        use crate::validation::{Validation, check_kept, validating};
+        use solidcraft_smlib::{Brep as SmBrep, CheckLevel};
+
+        let bad_side = |plane: &Plane, up: bool| {
+            // A cubic whose last two control points are 1e-7 apart: its end's radius of curvature
+            // is ~1e-10, SMLib's `Test #14` (3D) and `Test #13` (its pcurve, the same shape in
+            // the plane) refuse it, and the fault survives the import as the curve itself does.
+            let (start, cusp) = if up { (10.0, 10.0 + 1e-7) } else { (0.0, 1e-7) };
+            let cubic = Seg2::Cubic { p0: Vec2::new(10.0, start), p1: Vec2::new(5.0, start), p2: Vec2::new(0.0, start), p3: Vec2::new(0.0, cusp) };
+            let rest = if up {
+                vec![
+                    Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(10.0, 0.0) },
+                    Seg2::Line { a: Vec2::new(10.0, 0.0), b: Vec2::new(10.0, 10.0) },
+                    cubic,
+                    Seg2::Line { a: Vec2::new(0.0, cusp), b: Vec2::new(0.0, 0.0) },
+                ]
+            } else {
+                vec![
+                    cubic,
+                    Seg2::Line { a: Vec2::new(0.0, cusp), b: Vec2::new(0.0, -10.0) },
+                    Seg2::Line { a: Vec2::new(0.0, -10.0), b: Vec2::new(10.0, -10.0) },
+                    Seg2::Line { a: Vec2::new(10.0, -10.0), b: Vec2::new(10.0, 0.0) },
+                ]
+            };
+            patch_region(plane, &Region2 { outer: Loop2 { segs: rest }, holes: vec![] }).unwrap()
+        };
+        let bad = bad_side(&Plane::XY, true);
+        let side = bad_side(&Plane { origin: Vec3::new(0.0, 10.0, 0.0), ..Plane::XZ }, false);
+        // The operands carry the fault in: both patches hold the bad curve, each check refusing
+        // its near-kink warnings.
+        let bad_check = SmBrep::from_record(bad.record(), false).unwrap().check(CheckLevel::All).unwrap();
+        assert!(bad_check.text.contains("Bad CurveCusp"), "{bad_check}");
+        let side_check = SmBrep::from_record(side.record(), false).unwrap().check(CheckLevel::All).unwrap();
+        assert!(side_check.text.contains("Bad CurveCusp"), "{side_check}");
+        // Under each mode the stitch takes the result the fault was carried into.
+        for mode in [Validation::Off, Validation::EachFeature, Validation::EachStep] {
+            let sewn = validating(mode, || stitch(&[&bad, &side], 1e-6)).0.unwrap();
+            assert_eq!(sewn.face_count(), 2, "{mode:?}");
+            // The fault is still there, carried: the sewn body's own check refuses it, so a
+            // later feature that changes the curve must heal or refuse it as its own.
+            let check = SmBrep::from_record(sewn.record(), true).unwrap().check(CheckLevel::All).unwrap();
+            assert!(check.text.contains("Bad CurveCusp"), "{check}");
+            // Under the mode that leaves a kept body's check to the feature's end, that check
+            // takes it too: the verdict sees the operands the stitch carried the fault in on.
+            if mode == Validation::EachFeature {
+                validating(mode, || check_kept(&sewn)).0.unwrap();
+            }
+        }
     }
 
     #[test]
