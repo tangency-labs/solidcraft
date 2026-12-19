@@ -8021,11 +8021,16 @@ fn chamfer_sides_once(
     // (not upstream) a chamfer of the rim where a bore meets a ball that runs down the bore its
     // whole length, which takes the bore whole: the cut by its cone from the bore's far rim to
     // its foot on the ball, which the executives refuse ([`bore_cone::chamfer_through_bore`])
-    // any failure of it leaves the chamfer to the executives, as on main (the body untouched)
-    if let Ok(Some(_)) = crate::attempts::run_opt("ops.chamfer_sides.through_bore", || {
+    // any other failure of it leaves the chamfer to the executives, as on main (the body
+    // untouched); a cancel, a spent budget or a change meanwhile stands
+    match crate::attempts::run_opt("ops.chamfer_sides.through_bore", || {
         bore_cone::chamfer_through_bore(body, order, edges, along, distance, second, contract)
     }) {
-        return Ok(());
+        Ok(Some(_)) => return Ok(()),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
+        Ok(None) | Err(_) => {}
     }
     let size = match second {
         ChamferSecond::Distance(d) => ChamferSize::Distances([distance, d]),

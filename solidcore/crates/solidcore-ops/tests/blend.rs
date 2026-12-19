@@ -30491,3 +30491,44 @@ fn an_open_edge_whose_wedge_varies_keeps_both_its_chamfer_setbacks_everywhere() 
         );
     }
 }
+
+/// A cancel while the chamfer through a bore is cut stands: the chamfer returns `Cancelled` and
+/// nothing polls the token after the poll that cancelled it (the executives are not run after
+/// the cone's cut was cancelled). The poll to cancel at is half of those the whole chamfer
+/// makes, all of them the cone's (it builds the case).
+#[test]
+fn a_cancel_during_the_chamfer_through_a_bore_stands() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::cancel::{within, CancelToken};
+    use solidcore_ops::{make_sphere, BooleanOp};
+    all_fixes();
+    let h = 21.0_f64.sqrt();
+    let bored = || {
+        let ball = make_sphere([0.0; 3], 5.0).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();
+        boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let chamfer = |b: &Body| {
+        let rim = edge_at(b, [0.0, 2.0, h]);
+        let faces = edge_faces_along(b, rim, [0.0, 0.0, 1.0]).unwrap();
+        let ball = if faces[0].1 > faces[1].1 {
+            faces[0].0
+        } else {
+            faces[1].0
+        };
+        chamfer_sides(b, &[rim], &[ball], 1.0, ChamferSecond::Distance(2.0 * h))
+    };
+    let b = bored();
+    let counted = CancelToken::after_polls(u64::MAX);
+    within(&counted, || chamfer(&b)).unwrap();
+    let all = counted.polls().unwrap();
+    assert!(all > 4, "{all} polls");
+    let m = all / 2;
+    let b = bored();
+    let before = volume(&b);
+    let token = CancelToken::after_polls(m);
+    let r = within(&token, || chamfer(&b));
+    assert_eq!(r, Err(Error::Cancelled));
+    assert_eq!(token.polls(), Some(m + 1), "polled after the cancel");
+    assert_eq!(volume(&b), before, "cancelled, yet changed");
+}
