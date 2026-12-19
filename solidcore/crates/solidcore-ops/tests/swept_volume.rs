@@ -2000,3 +2000,91 @@ fn a_ball_turned_while_slid() {
         TAU * length + 4.0 * PI,
     );
 }
+
+/// swept/square-on-a-planet-carrier: a square bar (side 2, from z = 0 to 2, centred at (5, 0))
+/// carried once round the z axis while it turns about its own centre by −2 turns against the
+/// world (−3 against the carrier): a planet's motion, its own turn then the carrier's. A prism
+/// moved in the plane of its section: its section's swept region extruded. The bench's value
+/// is three kernels' agreement.
+#[test]
+fn a_square_on_a_planet_carrier() {
+    let bar = make_box([4.0, -1.0, 0.0], [2.0, 2.0, 2.0]).unwrap();
+    let moves = Moves {
+        steps: vec![
+            Motion::Turn {
+                point: [5.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                angle: -3.0 * TAU,
+            },
+            Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                angle: TAU,
+            },
+        ],
+    };
+    let swept = swept_volume_moved(&bar, &moves).unwrap();
+    matches(
+        "square on a planet carrier",
+        &swept,
+        155.336_677_534_3,
+        282.192_712_007_3,
+    );
+}
+
+/// swept/rack-cut-tooth-space: a rack tooth (the trapezoid with corners (18, ±0.842856) and
+/// (24, ±3.026666) in (x, z), from y = −2 to 8) rolled round a blank (radius 22 about the y
+/// axis, y from 0 to 6) on its pitch circle of radius 20, from 60° on one side to 60° on the
+/// other. Seen from the blank the rack turns about y by −ψ and slides by −20ψ along its pitch
+/// line; started at ψ = −60°, that is a slide along the pitch line turned 60° about y, then the
+/// turn. The bench's value is two kernels' agreement.
+#[test]
+fn a_rack_cut_tooth_space() {
+    let blank = make_cylinder([0.0; 3], 22.0, 6.0).unwrap();
+    // z onto y: a quarter turn about x the other way
+    blank
+        .transform(&affine::rotation([0.0; 3], [1.0, 0.0, 0.0], -FRAC_PI_2).unwrap())
+        .unwrap();
+    let section = polygon(&[
+        [18.0, -2.0, -0.842_856],
+        [24.0, -2.0, -3.026_666],
+        [24.0, -2.0, 3.026_666],
+        [18.0, -2.0, 0.842_856],
+    ]);
+    let tooth = extrude(
+        &section,
+        [0.0, 1.0, 0.0],
+        10.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    let span = 2.0 * PI / 3.0;
+    tooth
+        .transform(&affine::translation([0.0, 0.0, 20.0 * PI / 3.0]).unwrap())
+        .unwrap();
+    tooth
+        .transform(&affine::rotation([0.0; 3], [0.0, 1.0, 0.0], PI / 3.0).unwrap())
+        .unwrap();
+    let half_root3 = det::sqrt(3.0) / 2.0;
+    let moves = Moves {
+        steps: vec![
+            Motion::Slide {
+                by: [-20.0 * span * half_root3, 0.0, -20.0 * span * 0.5],
+            },
+            Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 1.0, 0.0],
+                angle: -span,
+            },
+        ],
+    };
+    let swept = swept_volume_moved(&tooth, &moves).unwrap();
+    matches(
+        "rack-cut tooth space",
+        &cut(blank, swept),
+        9_042.502_788_955,
+        3_872.683_532_26,
+    );
+}
