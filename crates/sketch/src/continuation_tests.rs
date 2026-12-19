@@ -9,7 +9,99 @@ use solidcraft_geom::prelude::*;
 
 use crate::construct::switch;
 use crate::model::{ConstraintKind, CurveKind, Sketch};
-use crate::solver::{DrivingValues, edit_work_override, lm_work, solve, solve_after_value_edit};
+use crate::solver::{Analysis, DrivingValues, edit_work_override, lm_work, solve, solve_after_edit_with_analysis, solve_after_value_edit};
+
+#[test]
+fn narrowing_a_gap_between_tangent_arcs_keeps_their_orientation() {
+    let mut sketch = Sketch::new();
+    let point = |sketch: &mut Sketch, x, y| sketch.add_point(Vec2::new(x, y), None).unwrap();
+    let top = point(&mut sketch, 0.0, 10.0);
+    let top_tangent = point(&mut sketch, 32.608, 10.0);
+    let upper_side = point(&mut sketch, 34.272, 8.336);
+    let upper_center = point(&mut sketch, 32.608, 8.336);
+    let lower_side = point(&mut sketch, 34.272, 3.868);
+    let bottom_tangent = point(&mut sketch, 30.404, 0.0);
+    let lower_center = point(&mut sketch, 30.404, 3.868);
+    let bottom = point(&mut sketch, 0.0, 0.0);
+
+    let top_line = sketch.add_line_pts(top, top_tangent, None).unwrap();
+    let upper_arc = sketch
+        .add_arc(
+            Vec2::new(32.608, 8.336),
+            Vec2::new(34.272, 8.336),
+            Vec2::new(32.608, 10.0),
+            [Some(upper_center), Some(upper_side), Some(top_tangent)],
+            None,
+        )
+        .unwrap();
+    let side = sketch.add_line_pts(upper_side, lower_side, None).unwrap();
+    let lower_arc = sketch
+        .add_arc(
+            Vec2::new(30.404, 3.868),
+            Vec2::new(30.404, 0.0),
+            Vec2::new(34.272, 3.868),
+            [Some(lower_center), Some(bottom_tangent), Some(lower_side)],
+            None,
+        )
+        .unwrap();
+    let bottom_line = sketch.add_line_pts(bottom_tangent, bottom, None).unwrap();
+    sketch.curves[upper_arc].reversed = true;
+    sketch.curves[lower_arc].reversed = true;
+    let spare_start = point(&mut sketch, 50.0, 20.0);
+    let spare_end = point(&mut sketch, 55.0, 24.0);
+    sketch.add_line_pts(spare_start, spare_end, None).unwrap();
+
+    for constraint in [
+        ConstraintKind::Horizontal { l: top_line },
+        ConstraintKind::VerticalPoints { p: top, q: 0 },
+        ConstraintKind::Tangent { a: top_line, b: upper_arc },
+        ConstraintKind::Vertical { l: side },
+        ConstraintKind::Tangent { a: side, b: lower_arc },
+        ConstraintKind::Horizontal { l: bottom_line },
+        ConstraintKind::VerticalPoints { p: bottom, q: 0 },
+        ConstraintKind::Tangent { a: lower_arc, b: bottom_line },
+        ConstraintKind::Tangent { a: upper_arc, b: side },
+        ConstraintKind::PointLineDistance { p: top, l: bottom_line, value: 10.0 },
+        ConstraintKind::Coincident { p: bottom, q: 0 },
+    ] {
+        sketch.add_constraint(constraint, None).unwrap();
+    }
+
+    let old = sketch.driving_values();
+    let positions: Vec<_> = sketch.points.iter().map(|p| p.pos).collect();
+    for (gap, stored, analysis) in [
+        (7.2, None, Analysis::Full),
+        (7.1, Some(positions.as_slice()), Analysis::StatusOnly),
+        (6.0, Some(positions.as_slice()), Analysis::Full),
+        (1.0, Some(positions.as_slice()), Analysis::Full),
+    ] {
+        let mut edited = sketch.clone();
+        let dimension = edited.constraints.iter_mut().find(|c| matches!(c.kind, ConstraintKind::PointLineDistance { .. })).unwrap();
+        dimension.kind.set_value(gap);
+        let report = solve_after_edit_with_analysis(&mut edited, &old, stored, analysis);
+        assert!(report.keeps_orientation(), "gap {gap}: {report:?}");
+        let position = |point: usize| edited.points[point].pos;
+        assert!((position(top).y - position(bottom).y - gap).abs() < 1e-6);
+        assert!(position(upper_side).y > position(lower_side).y);
+        assert!(position(top_tangent).y > position(upper_center).y);
+        assert!(position(lower_center).y > position(bottom_tangent).y);
+        assert_eq!(position(spare_start), positions[spare_start]);
+        assert_eq!(position(spare_end), positions[spare_end]);
+    }
+
+    // At 1 mm the two original radii no longer fit. When both are fixed, leave the sketch
+    // where it was and refuse the edit.
+    for (arc, edge, center) in [(upper_arc, top_tangent, upper_center), (lower_arc, bottom_tangent, lower_center)] {
+        let value = positions[edge].dist(positions[center]);
+        sketch.add_constraint(ConstraintKind::Radius { c: arc, value }, None).unwrap();
+    }
+    let old = sketch.driving_values();
+    let dimension = sketch.constraints.iter_mut().find(|c| matches!(c.kind, ConstraintKind::PointLineDistance { .. })).unwrap();
+    dimension.kind.set_value(1.0);
+    let report = solve_after_edit_with_analysis(&mut sketch, &old, Some(&positions), Analysis::Full);
+    assert!(!report.keeps_orientation(), "{report:?}");
+    assert!(sketch.points.iter().map(|p| p.pos).eq(positions));
+}
 
 struct Lcg(u64);
 impl Lcg {
