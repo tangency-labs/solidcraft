@@ -1,0 +1,1 @@
+blend: a round no longer passes a cross-section through a knot of its edge curve at or past the edge's ends, where the faces can be tangent (#35160)

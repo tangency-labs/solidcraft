@@ -9726,7 +9726,17 @@ impl SolverLoadingAccess<FilletObject> for SessionObjects<'_> {
             })?;
             entry.insert(cache);
         }
-        self.edge_caches
+        // Not upstream: only the knots strictly inside the edge's own interval. An edge
+        // can use a piece of a longer curve (a round made before it trims its neighbours'
+        // edges back to where it ends), so the curve's G1 knot can lie at the edge's end or
+        // past it. The trace's end points already stand at the ends, and a through point
+        // there is no interior point at all: where the faces are tangent at that end, as
+        // where two crossing creases fade out to nothing, no cross-section exists there
+        // and the trace failed (`CrossSectionNotFound`).
+        let ivl = crate::topology::edge::interval(self.target, id)?;
+        let inside = (ivl.max() - ivl.min()).abs() * 1e-9;
+        let all: Vec<f64> = self
+            .edge_caches
             .get(&id)
             .ok_or_else(|| invalid("curve cache not retained"))?
             .continuities()
@@ -9739,7 +9749,11 @@ impl SolverLoadingAccess<FilletObject> for SessionObjects<'_> {
                     .copied()
                     .ok_or_else(|| invalid("curve knot/cache count mismatch"))
             })
-            .collect()
+            .collect::<Result<_>>()?;
+        Ok(all
+            .into_iter()
+            .filter(|&knot| knot > ivl.min() + inside && knot < ivl.max() - inside)
+            .collect())
     }
     fn load_solver_edgeuse(
         &self,
