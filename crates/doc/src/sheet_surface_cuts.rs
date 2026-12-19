@@ -1834,10 +1834,31 @@ fn outline_edge(body: &str, f: &Feature) -> Option<String> {
     ))
 }
 
+/// What a cut in a flat panel says when its walls lean to the panel: the sheet is cut square
+/// through its thickness, so more material leaves it than the cut shows.
+const SLANTED_CUT: &str =
+    " is not square to the sheet. Sheet metal is cut square through its thickness, so this removes more material than the slanted cut shows";
+
+/// The warning of `feature`'s cut in the sheet `body` whose walls lean to a flat panel.
+pub(crate) fn slanted_cut_warning(body: &str, feature: &str) -> String {
+    format!("`{body}`: {feature}{SLANTED_CUT}")
+}
+
+/// A slanted cut's warning ([`slanted_cut_warning`]) read back from its text: the text before it
+/// (other notes of the same feature), the body, the feature, and the text after it. `None` for
+/// any other text.
+pub fn slanted_cut_parts(text: &str) -> Option<(&str, &str, &str, &str)> {
+    let (head, after) = text.split_once(SLANTED_CUT)?;
+    let (rest, feature) = head.rsplit_once("`: ")?;
+    let (before, body) = rest.rsplit_once('`')?;
+    Some((before, body, feature, after))
+}
+
 /// What [`absorb`] made of a sheet: the sheet read with its body built again, or why the sheet
 /// can't hold the change.
 pub(crate) enum Absorbed {
-    Read(Box<(SurfaceSheet, Body)>),
+    /// The sheet, its body built again, and whether the cut leans to a flat panel (see [`Read::slanted`]).
+    Read(Box<(SurfaceSheet, Body, bool)>),
     Refused(String),
 }
 
@@ -1876,7 +1897,7 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
             continue;
         }
         match cut(sk, &was.body, &now.body, weigh, drawn) {
-            Ok((cut, built)) => {
+            Ok((cut, built, slanted)) => {
                 let drilled_tip = matches!(
                     &f.kind,
                     FeatureKind::Hole { hole: crate::HoleKind::Drilled { .. } | crate::HoleKind::Counterbore { tip_angle: Some(_), .. }, .. }
@@ -1885,7 +1906,7 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
                 if drilled_tip {
                     out.push((i, Absorbed::Refused(format!("`{}`: what {} cut {NOT_SQUARE}: not supported yet (a drill point)", sk.body, f.name))));
                 } else {
-                    out.push((i, Absorbed::Read(Box::new((cut, built)))));
+                    out.push((i, Absorbed::Read(Box::new((cut, built, slanted)))));
                 }
             }
             Err(e) => {
@@ -1901,14 +1922,15 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
 /// flat panels, and its body built again. Every face the cut made must lie in a panel or a piece
 /// of the flat it was read in. Weighed (`weigh`), the body built again must also weigh what `now`
 /// does: a check of the reading itself, which costs more than the rest of it. The extrude `drawn`
-/// that made the cut, if one did, gives its pockets their depths.
+/// that made the cut, if one did, gives its pockets their depths. It also says whether a flat
+/// panel's cut had walls leaning to it, which the sheet takes as their shadow.
 pub(crate) fn cut(
     sk: &SurfaceSheet,
     was: &Body,
     now: &Body,
     weigh: bool,
     drawn: Option<&Drawn>,
-) -> std::result::Result<(SurfaceSheet, Body), String> {
+) -> std::result::Result<(SurfaceSheet, Body, bool), String> {
     let walls = made(was, now, tolerance(was));
     let (mut out, read) = onto_panels(sk, was, now, Some(&walls), drawn, tolerance(was))?;
     // Nothing else may have been cut: a bend's material, or anything the panels' faces don't show.
@@ -1919,7 +1941,7 @@ pub(crate) fn cut(
     if weigh {
         weighed(sk, &out, &built, now, read.shadowed)?;
     }
-    Ok((out, built))
+    Ok((out, built, read.slanted))
 }
 
 /// Whether `built`, the sheet `out` that the cut of `sk` to `now` was read into, weighs what `now`
@@ -2039,6 +2061,10 @@ fn names(sk: &SurfaceSheet, pieces: &[(Piece, Region2)], reach: &BTreeSet<usize>
 #[derive(Default)]
 struct Read {
     shadowed: bool,
+    /// A flat panel's cut had walls leaning to it (a hole at a slant, a taper), read as their
+    /// shadow: more leaves the sheet than the cut took. A cut across a seam, a joint or a roll,
+    /// or one square to the panel, never sets it.
+    slanted: bool,
     claimed: BTreeSet<usize>,
 }
 
@@ -2487,6 +2513,7 @@ fn onto_panels(
             kept
         } else if strict && !others.is_empty() {
             taken.shadowed = true;
+            taken.slanted |= leaning;
             shadow(now, &qb, &slab, &others, &panel.name, 0.0, tol, sag)?
         } else if strict {
             // Its walls here run on past the panel.
@@ -2845,6 +2872,21 @@ mod tests {
 
     /// How near points are one, as a body reads them.
     const NEAR: f64 = 1e-6;
+
+    /// A slanted cut's warning reads back to its body and feature, after other notes and before
+    /// more, and no other text reads as one.
+    #[test]
+    fn a_slanted_cuts_warning_reads_back_to_its_body_and_feature() {
+        let warning = super::slanted_cut_warning("Plate", "Hole1");
+        assert_eq!(crate::slanted_cut_parts(&warning), Some(("", "Plate", "Hole1", "")));
+        let joined = format!("An earlier note; {warning}; a later note");
+        assert_eq!(crate::slanted_cut_parts(&joined), Some(("An earlier note; ", "Plate", "Hole1", "; a later note")));
+        assert_eq!(crate::slanted_cut_parts("`Plate`: Hole1 is not square to the sheet"), None);
+        // One cut through two sheets warns for each; the rest after the first is read in turn.
+        let two = format!("{warning}; {}", super::slanted_cut_warning("Lid", "Hole1"));
+        let (_, _, _, rest) = crate::slanted_cut_parts(&two).unwrap();
+        assert_eq!(crate::slanted_cut_parts(rest), Some(("; ", "Lid", "Hole1", "")));
+    }
 
     /// A rip's edge as a wall's end has it in the wall's chart: x = 1, y 0..−34.
     fn edge() -> Seg2 {

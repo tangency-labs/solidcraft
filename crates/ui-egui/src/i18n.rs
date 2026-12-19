@@ -550,6 +550,23 @@ impl LocaleNames for Locale {
             let message = tr!(self, "diagnostic.stitch_open_edges", body = &body, count = count);
             return format!("{before}{message}{after}");
         }
+        // A slanted cut in a sheet's flat panel: the engine keeps the English wording.
+        // One cut through several sheets warns once for each, and a feature can carry other notes
+        // too, all joined with "; ": the text on each side is translated the same way.
+        // Scan in a loop, not by recursion, so the depth stays fixed however many sheets warn:
+        // each fragment between slanted notes has none left and goes through the other handlers.
+        if solidcraft_engine::doc::slanted_cut_parts(text).is_some() {
+            let mut out = String::new();
+            let mut rest = text;
+            while let Some((before, body, feature, after)) = solidcraft_engine::doc::slanted_cut_parts(rest) {
+                let (body, feature) = (self.given_name(body), self.given_name(feature));
+                out.push_str(&self.diagnostic(before));
+                out.push_str(&tr!(self, "diagnostic.sheet_slanted_cut", body = &body, feature = &feature));
+                rest = after;
+            }
+            out.push_str(&self.diagnostic(rest));
+            return out;
+        }
         // The profile search reuses a close profile when an exact pick is gone. The engine keeps
         // the English wording; this warning is shown in the timeline, so translate it here.
         // A feature can warn about more than one profile selection; `append_warning` joins the

@@ -64,6 +64,37 @@ fn marked_by(app: &mut SolveApp, draw: fn(&mut SolveApp, &mut egui::Ui), prefix:
 }
 
 #[test]
+fn a_slanted_cut_warning_in_a_sheet_is_translated_in_the_timeline() {
+    crate::i18n::install();
+    let _language = solidcraft_ui_text::scope("de");
+    let warning = "`Plate`: Vent is not square to the sheet. Sheet metal is cut square through its thickness, so this removes more material than the slanted cut shows";
+    let shown = crate::i18n::tr_diagnostic(warning);
+    assert_ne!(shown, warning);
+    assert!(shown.contains("`Plate`") && shown.contains("Vent"), "{shown}");
+    let joined = format!("An earlier note; {warning}");
+    assert_eq!(crate::i18n::tr_diagnostic(&joined), format!("An earlier note; {shown}"));
+    // One cut through two sheets warns for each, joined: both are translated, names kept.
+    let second = warning.replace("`Plate`", "`Lid`");
+    let both = crate::i18n::tr_diagnostic(&format!("{warning}; {second}; a later note"));
+    assert!(!both.contains("is not square"), "{both}");
+    assert!(both.contains("`Plate`") && both.contains("`Lid`") && both.ends_with("; a later note"), "{both}");
+    assert_eq!(both.matches("steht nicht rechtwinklig").count(), 2, "{both}");
+    // A profile note before and after a slanted one: all three are translated, names kept.
+    let profile =
+        "the profile of Sketch1 bounded by `l1`, `a2` is cut by another curve now; using the 3 pieces inside it (islands inside it stay holes)";
+    let mixed = crate::i18n::tr_diagnostic(&format!("{profile}; {warning}; {profile}"));
+    assert!(!mixed.contains("the profile of") && !mixed.contains("is not square"), "{mixed}");
+    assert!(mixed.contains("`l1`") && mixed.contains("`a2`") && mixed.contains("`Plate`") && mixed.contains("Vent"), "{mixed}");
+    assert_eq!(mixed.matches("steht nicht rechtwinklig").count(), 1, "{mixed}");
+    // Many sheets, each slanted note between profile notes: all translated, in order, in one pass.
+    let many: Vec<String> = (0..300).flat_map(|i| [profile.to_string(), warning.replace("Plate", &format!("Plate{i:04}"))]).collect();
+    let many = crate::i18n::tr_diagnostic(&many.join("; "));
+    assert!(!many.contains("the profile of") && !many.contains("is not square"), "{}", &many[..200.min(many.len())]);
+    assert_eq!(many.matches("steht nicht rechtwinklig").count(), 300);
+    assert!(many.contains("`Plate0000`") && many.contains("`Plate0299`"));
+}
+
+#[test]
 fn a_failed_feature_is_marked_in_the_bottom_timeline() {
     let mut app = failing_sample();
     let want = features(&app);

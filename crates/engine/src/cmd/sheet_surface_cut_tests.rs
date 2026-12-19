@@ -413,6 +413,55 @@ fn a_hole_at_a_slant_is_cut_from_the_flat_as_its_shadow() {
     assert!((exact_volume(&s) - want).abs() < 1e-5 * hole * T, "{} vs {want}", exact_volume(&s));
 }
 
+/// A hole at a slant takes more than the hole from the sheet, so the cut says so (#34076): a
+/// slanted one warns, and a hole square to the plate does not.
+#[test]
+fn a_hole_at_a_slant_warns_that_the_sheet_cuts_its_shadow() {
+    let drill = |tilt_deg: f64| {
+        let mut s = plate();
+        let tilt = tilt_deg.to_radians();
+        let axis = [tilt.det_sin(), 0.0, tilt.det_cos()];
+        let base = [50.0 - 10.0 * axis[0], 30.0, 1.0 - 10.0 * axis[2]];
+        let reply = run(&mut s, "solid.cylinder", json!({"radius": 4.0, "height": 20, "base": base, "axis": axis, "operation": "cut"}));
+        warning(&reply)
+    };
+    assert_eq!(drill(0.0), "", "a hole square to the plate is cut as made");
+    let w = drill(15.0);
+    assert!(w.contains("not square to the sheet") && w.contains("cut square through its thickness"), "{w:?}");
+    assert!(drill(30.0).contains("not square to the sheet"));
+    assert_eq!(w.matches("not square to the sheet").count(), 1, "one warning for one cut: {w:?}");
+}
+
+/// A box tool turned about Y has two walls leaning to the plate and two square to it: the cut
+/// warns once for the sheet, as a cut with only leaning walls does.
+#[test]
+fn a_turned_box_cut_with_some_square_walls_warns_once() {
+    let mut s = plate();
+    run(&mut s, "solid.box", json!({"corner": [40, 20, -9], "length": 20, "width": 20, "height": 20, "body_name": "Cutter"}));
+    run(&mut s, "solid.move", json!({"bodies": ["Cutter"], "origin": [50, 30, 1], "axis": [0, 1, 0], "angle": "20 deg"}));
+    let reply = run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Cutter"], "operation": "cut"}));
+    let w = warning(&reply);
+    assert_eq!(w.matches("not square to the sheet").count(), 1, "{w:?}");
+}
+
+/// A slanted hole's warning belongs to its own feature: a square hole cut after it, in the same
+/// sheet, says nothing, and a second slanted one warns once on its own.
+#[test]
+fn a_slanted_holes_warning_stays_with_its_own_feature() {
+    let mut s = plate();
+    let tilt = 20f64.to_radians();
+    let axis = [tilt.det_sin(), 0.0, tilt.det_cos()];
+    let slanted =
+        |x: f64| json!({"radius": 4.0, "height": 20, "base": [x - 10.0 * axis[0], 30.0, 1.0 - 10.0 * axis[2]], "axis": axis, "operation": "cut"});
+    let first = warning(&run(&mut s, "solid.cylinder", slanted(25.0)));
+    assert_eq!(first.matches("not square to the sheet").count(), 1, "{first:?}");
+    let square =
+        warning(&run(&mut s, "solid.cylinder", json!({"radius": 4.0, "height": 20, "base": [50, 30, -9], "axis": [0, 0, 1], "operation": "cut"})));
+    assert_eq!(square, "", "a square hole after a slanted one is silent");
+    let second = warning(&run(&mut s, "solid.cylinder", slanted(75.0)));
+    assert_eq!(second.matches("not square to the sheet").count(), 1, "{second:?}");
+}
+
 /// The same slanted hole in a plate 1500 long: the shadow reads the walls in steps of a hundredth
 /// of the body's size, at most 1 mm but never under ten times the sag its edges are read within,
 /// and past a metre that sag (a ten-thousandth of the size) puts the floor above the cap. The
