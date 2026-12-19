@@ -1,6 +1,7 @@
 //! Headless integration tests of the real desktop and embedded source path.
 //! Supply a fixture in a writable scratch folder. Set SOLIDCRAFT_TEST_V2 to run
 //! the numeric and read-only assembly regressions against the same desktop binary.
+//! Unset SOLIDCRAFT_TSX_PANEL with refs-contract.tsx to test native saves without the panel.
 
 mod numeric;
 use serde_json::{Value, json};
@@ -108,6 +109,37 @@ impl Host {
         Ok(())
     }
 }
+fn panel_off(mut session: Session, folder: &Path, initial: &str, index: &hinge::Index) -> Check {
+    let original = session.doc.container_generator.clone();
+    let edited = index.angle_edit(initial, 60.).ok_or("fixture needs an editable joint angle")?;
+    let (command, args) = solid_code::command(&session.doc, &edited)?;
+    session.execute(command, &args).map_err(|e| e.to_string())?;
+    assert_eq!(solid_code::verified(&session.doc)?, edited);
+    for (command, wanted) in [("edit.undo", initial), ("edit.redo", edited.as_str())] {
+        session.execute(command, &json!({})).map_err(|e| e.to_string())?;
+        assert_eq!(solid_code::verified(&session.doc)?, wanted);
+    }
+    let saved = folder.join("native.sc");
+    session.execute("file.save_as", &json!({"path":saved})).map_err(|e| e.to_string())?;
+    let mut reopened = checked(&saved, &edited)?;
+    let bytes = fs::read(&saved).map_err(|e| e.to_string())?;
+    let loose = folder.join("native.json");
+    let json_save = json!({"path":loose, "format":"json"});
+    let error = reopened.execute("file.save_as", &json_save).unwrap_err().to_string();
+    assert!(error.contains("Solid Code") && !loose.exists(), "{error}");
+    // Simulate a stale native document from an earlier build. The last good
+    // container must survive even an explicit overwrite.
+    reopened.doc_mut().container_generator = original;
+    let error = reopened.execute("file.save_as", &json!({"path":saved,"overwrite":true})).unwrap_err().to_string();
+    assert!(error.contains("Solid Code"), "{error}");
+    assert_eq!(fs::read(&saved).unwrap(), bytes);
+    let mut plain = Session::default();
+    plain.execute("file.save_as", &json_save).map_err(|e| e.to_string())?;
+    assert!(serde_json::from_slice::<Value>(&fs::read(loose).unwrap()).is_ok());
+    println!("Panel off: native edit, undo/redo, reopen, JSON refusal, stale overwrite refusal and ordinary JSON save passed.");
+    Ok(())
+}
+
 fn run() -> Check {
     solidcraft_engine_app::install();
     solidcraft_engine::io::set_source_commit(solidcraft_cli::COMMIT);
@@ -123,6 +155,9 @@ fn run() -> Check {
     println!("Built {}", file.display());
     let folder = file.parent().unwrap();
     let session = checked(&file, &initial)?;
+    if std::env::var_os("SOLIDCRAFT_TSX_PANEL").is_none() {
+        return panel_off(session, folder, &initial, &index);
+    }
     let original = model(&session);
     let ctx = egui::Context::default();
     solidcraft_look::install(&ctx);

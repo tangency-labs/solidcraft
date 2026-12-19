@@ -5935,6 +5935,8 @@ impl Session {
             Err(EngineError::BadParams { cmd, msg }) if cmd.is_empty() => Err(EngineError::BadParams { cmd: spec.id.to_string(), msg }),
             Err(e) => Err(e),
         };
+        // The UI switch controls visibility only. An embedded source revision
+        // belongs to the native document, including in headless sessions.
         #[cfg(not(target_arch = "wasm32"))]
         let r = match r {
             Ok(done)
@@ -5943,8 +5945,7 @@ impl Session {
                     && self.replacements == replacements
                     && !Arc::ptr_eq(&self.doc, &before.doc)
                     && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
-                    && solid_code::source(&before.doc).is_some()
-                    && std::env::var_os("SOLIDCRAFT_TSX_PANEL").as_deref() == Some(std::ffi::OsStr::new("1")) =>
+                    && solid_code::source(&before.doc).is_some() =>
             {
                 match solid_code::reflect(&before.doc, &self.doc, spec.id) {
                     Ok(metadata) => {

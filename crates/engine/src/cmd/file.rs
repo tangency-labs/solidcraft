@@ -3332,7 +3332,7 @@ fn write(
     signing_key: Option<&str>,
 ) -> Result<Value> {
     #[cfg(not(target_arch = "wasm32"))]
-    if crate::solid_code::source(&s.doc).is_some() && std::env::var_os("SOLIDCRAFT_TSX_PANEL").as_deref() == Some(std::ffi::OsStr::new("1")) {
+    if crate::solid_code::source(&s.doc).is_some() {
         if format == "json" {
             return Err(bad(cmd, "Save this Solid Code document as an .sc container to keep its source"));
         }
