@@ -575,3 +575,65 @@ fn back_and_rotated_footprint_edge_arcs_keep_exact_wall_positions() {
     }
     let _ = std::fs::remove_dir_all(path.parent().unwrap());
 }
+
+#[test]
+fn exact_step_components_and_update_links_keep_two_occurrences_and_colours() {
+    use solidcraft_kernel::api::record::Vec3;
+    let body = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(4.0, 2.0, 1.0)).unwrap().with_paint(Some(solidcraft_kernel::Paint {
+        opacity: 1.0,
+        faces: vec![solidcraft_kernel::FacePaint { face: 0, color: [0.0, 0.0, 1.0], opacity: 1.0, name: None }],
+        name: None,
+        layer: None,
+    }));
+    let step = solidcraft_kernel::step_export_bodies(
+        &[solidcraft_kernel::ExportBody { name: "box".into(), body: &body, color: Some([1.0, 0.0, 0.0]) }],
+        &Default::default(),
+    )
+    .unwrap();
+    let path = board_with_model_files("exact-components", "part.step", &[("part.step", step.into_bytes())]);
+    let source = r#"(kicad_pcb (general (thickness 1.6))
+      (gr_rect (start 0 0) (end 30 20) (layer "Edge.Cuts"))
+      (footprint "part" (layer "F.Cu") (at 5 5 90) (property "Reference" "U1")
+        (model "part.step" (offset (xyz 1 2 3)) (rotate (xyz 0 0 90))))
+      (footprint "part" (layer "B.Cu") (at 15 10 90) (property "Reference" "U2")
+        (model "part.step" (offset (xyz 1 2 3)) (rotate (xyz 0 0 90)))))"#;
+    std::fs::write(&path, source).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy(), "component_bodies": "solid", "copper": "none", "silkscreen": false}));
+    let check = |s: &Session| {
+        let component = s.doc.components.iter().find(|c| c.name == "part").unwrap().id;
+        assert_eq!(s.doc.occurrences.iter().filter(|o| o.component == component).count(), 2);
+        let state = s.model.state();
+        let bodies: Vec<_> = state.bodies.iter().filter(|b| s.doc.body_component(&b.name, b.feature) == component).collect();
+        assert_eq!(bodies.len(), 1);
+        let body = &bodies[0].body;
+        assert!(!body.is_mesh());
+        // Whole 4 × 2 × 1 mm box: 8 mm³, with blue face paint on the same body.
+        assert!((solidcraft_kernel::measure(body).unwrap().volume - 8.0).abs() < 1e-6);
+        assert!(body.paint().unwrap().faces.iter().any(|f| f.color == [0.0, 0.0, 1.0]));
+        let options = &s.doc.links.values().next().unwrap().importer.as_ref().unwrap().options;
+        assert_eq!(options["component_bodies"], json!("solid"));
+    };
+    check(&s);
+    let before: Vec<_> = s.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect();
+    std::fs::write(&path, source.replace("(at 15 10 90)", "(at 16 10 90)")).unwrap();
+    let reply = run(&mut s, "component.update_links", json!({}));
+    assert_eq!(reply["updated"].as_array().unwrap().len(), 1);
+    check(&s);
+    run(&mut s, "edit.undo", json!({}));
+    check(&s);
+    assert_eq!(s.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect::<Vec<_>>(), before);
+    run(&mut s, "edit.redo", json!({}));
+    check(&s);
+    // A legacy link has no representation choice: Update Links must use meshes.
+    let component = *s.doc.links.keys().next().unwrap();
+    s.doc_mut().links.get_mut(&component).unwrap().importer.as_mut().unwrap().options.as_object_mut().unwrap().remove("component_bodies");
+    std::fs::write(&path, source.replace("(at 15 10 90)", "(at 17 10 90)")).unwrap();
+    run(&mut s, "component.update_links", json!({}));
+    let model_components: Vec<_> = s.doc.components.iter().filter(|c| c.id != component && c.parent == component).map(|c| c.id).collect();
+    assert!(!model_components.is_empty());
+    let state = s.model.state();
+    let meshes: Vec<_> = state.bodies.iter().filter(|b| model_components.contains(&s.doc.body_component(&b.name, b.feature))).collect();
+    assert!(!meshes.is_empty());
+    assert!(meshes.iter().all(|b| b.body.is_mesh()));
+}
