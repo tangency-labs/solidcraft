@@ -40,6 +40,9 @@ pub(crate) struct Nodes {
     /// exceeds its rules (its sag over the tolerance, its length over the side asked, its turn
     /// over a quarter turn; past 1 for a rule broken).
     pub capped: Option<(crate::EdgeCap, f64, f64)>,
+    /// The chord tolerance the edge was sampled to (mm): the plan's, or a finer one where a
+    /// narrow band asked for it (#33085), so a capped edge is reported against its own.
+    pub tol: f64,
 }
 
 /// Nodes of edge `ei` of `b` from its start to its end: every chord within the tolerance of
@@ -49,14 +52,46 @@ pub(crate) struct Nodes {
 /// exactly. A curve that does not evaluate somewhere on its interval is an error naming the
 /// edge.
 pub(crate) fn sample_edge(b: &brep::Brep, ei: usize, rules: &Rules, h: f64) -> Result<Nodes> {
-    sample_edge_sized(b, ei, rules, h, None)
+    sample_edge_sized(b, ei, rules, h, None, true)
+}
+
+/// What a chord of an edge measures against the rules ([`excess`]): its length and sag (mm),
+/// the turn of the curve over it, the turn between the curve's direction at its middle and the
+/// chord (radians), and the sag such a turn would have on an arc across the chord (mm).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Chord {
+    pub length: f64,
+    pub sag: f64,
+    pub bend: f64,
+    pub across: f64,
+    pub across_sag: f64,
+}
+
+/// By how much a chord a bound stopped breaks its rules: the largest of every rule the sampling
+/// applies, each its measure over its limit, so above 1 exactly where the rule is broken: the sag
+/// over the tolerance, the length over the side `h`, the bend over a quarter turn, the turn across
+/// the chord over half a quarter turn, and each turn (bend, across) over the facet angle where
+/// that angle applies to it.
+pub(crate) fn excess(turn: Option<super::size::Turn>, tol: f64, h: f64, c: Chord) -> f64 {
+    // A turn past the facet angle: its share of the angle (2 for an angle of 0), else 0.
+    let facet = |angle: f64, sag: f64| turn.filter(|t| t.exceeds(angle, sag)).map_or(0.0, |t| if t.angle > 0.0 { angle / t.angle } else { 2.0 });
+    (c.sag / tol)
+        .max(if h > 0.0 { c.length / h } else { 0.0 })
+        .max(c.bend / QUARTER_TURN)
+        .max(c.across / (0.5 * QUARTER_TURN))
+        .max(facet(c.bend, c.sag))
+        .max(facet(c.across, c.across_sag))
 }
 
 /// [`sample_edge`], where no segment is longer than the size function `size_at` asks at its
 /// middle either (the mesh path's, [`super::Purpose::Mesh`]; `None`: `h` alone). A line is
 /// divided evenly by `h` as there, then its segments are halved, on the line, wherever the
 /// function asks for less; a curve is bisected to both.
-pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64, size_at: Option<SizeAt<'_>>) -> Result<Nodes> {
+///
+/// `directed`: whether a chord must also follow the curve's direction at its middle (see
+/// [`bisect_at`]), as the display's edges do (#33085); the mesh path (an export) samples by
+/// points alone, as before that rule, so its triangles are unchanged.
+pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64, size_at: Option<SizeAt<'_>>, directed: bool) -> Result<Nodes> {
     let fail = |why: String| TessError::Failed(format!("tessellation: edge {ei}: {why}"));
     let edge = b.edges.get(ei).ok_or_else(|| fail("no such edge".into()))?;
     let vertex = |k: usize| {
@@ -88,7 +123,7 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
             let along = back - front;
             let on_line = |t: f64| -> Result<Vec3> { Ok(front + along * ((t - t0) / (t1 - t0))) };
             let local = |pa: Vec3, pb: Vec3| super::size::local(h, Some(f), (pa + pb) * 0.5);
-            return bisect_at(&on_line, [t0, t1], [front, back], initial, rules, &local);
+            return bisect_at(&on_line, &|_: f64| None, [t0, t1], [front, back], initial, rules, &local);
         }
         let mut pts: Vec<Vec3> = (0..=n).map(|i| front + (back - front) * (i as f64 / n as f64)).collect();
         let mut params: Vec<f64> = (0..=n).map(|i| t0 + (t1 - t0) * (i as f64 / n as f64)).collect();
@@ -99,7 +134,7 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
         // A line's chords lie on it; past the node bound its sides are longer than asked.
         let side = front.dist(back) / n as f64;
         let capped = (h > 0.0 && side > h * (1.0 + 1e-9)).then(|| (crate::EdgeCap::Nodes, 0.0, side / h));
-        return Ok(Nodes { points: pts, params, snapped: Vec::new(), capped });
+        return Ok(Nodes { points: pts, params, snapped: Vec::new(), capped, tol: rules.tol });
     }
     let curve_value = kernel::curve(edge.parameters()).map_err(|e| fail(e.to_string()))?;
     let curve = CurveEval::new(&curve_value).map_err(|e| fail(crate::eval_message(e)))?;
@@ -108,24 +143,48 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
     // A closed curve's chord between its ends is empty: start it from a few segments. An open
     // one starts whole, so an arc the tolerance leaves flat stays one segment.
     let initial: u32 = if edge.vertices[0] == edge.vertices[1] { 4 } else { 1 };
+    let direction = |t: f64| if directed { curve.derivs(t).map(|d| d.1).filter(|d| d.is_finite()) } else { None };
     match size_at {
-        None => bisect(&at, [t0, t1], [front, back], initial, rules, h),
-        Some(f) => bisect_at(&at, [t0, t1], [front, back], initial, rules, &|pa: Vec3, pb: Vec3| super::size::local(h, Some(f), (pa + pb) * 0.5)),
+        None => bisect(&at, &direction, [t0, t1], [front, back], initial, rules, h),
+        Some(f) => bisect_at(&at, &direction, [t0, t1], [front, back], initial, rules, &|pa: Vec3, pb: Vec3| super::size::local(h, Some(f), (pa + pb) * 0.5)),
     }
 }
 
 /// The nodes of a curve over `[t0, t1]` by bisection: from `initial` even segments, each split
 /// until its chord is within the tolerance of the curve (checked at the quarter points), at most
 /// `h` long, within the rules' facet angle and spanning at most a quarter turn. The end nodes
-/// are `ends` themselves, not the curve's points there. `at` evaluates the curve.
-pub(crate) fn bisect(at: &impl Fn(f64) -> Result<Vec3>, ts: [f64; 2], ends: [Vec3; 2], initial: u32, rules: &Rules, h: f64) -> Result<Nodes> {
-    bisect_at(at, ts, ends, initial, rules, &|_: Vec3, _: Vec3| h)
+/// are `ends` themselves, not the curve's points there. `at` evaluates the curve, `direction`
+/// its derivative where it has one (see [`bisect_at`]).
+pub(crate) fn bisect(
+    at: &impl Fn(f64) -> Result<Vec3>,
+    direction: &dyn Fn(f64) -> Option<Vec3>,
+    ts: [f64; 2],
+    ends: [Vec3; 2],
+    initial: u32,
+    rules: &Rules,
+    h: f64,
+) -> Result<Nodes> {
+    bisect_at(at, direction, ts, ends, initial, rules, &|_: Vec3, _: Vec3| h)
 }
 
 /// [`bisect`], with the longest side asked of each segment given by `h` from its two end
 /// points (the mesh path's size function, [`sample_edge_sized`]).
+///
+/// `direction` is the curve's derivative at a parameter (`None` where it has none, as a
+/// line's or a traced intersection's). The chord of a segment lies in the cone of the curve's
+/// directions over it, so the angle between the chord and the direction at its middle is a
+/// lower bound on how far the curve turns there. Points alone cannot show that: a segment
+/// spanning whole turns of a coil has its quarter points and middle back at the same angle,
+/// on its chord (no sag, no bend), while the coil runs across the chord there (#33085: four
+/// turns of a ball screw's crest helix taken as one 20 mm chord, 84 degrees off the coil). A
+/// segment whose middle direction leaves its chord by more than half a quarter turn, or by
+/// more than the facet angle where such a turn would sag past the angle's floor, is split.
+/// The half quarter turn holds where no facet angle does (a crowded face's relaxed rules): an
+/// arc's middle direction runs along its chord, so arcs split as before, and a segment it
+/// splits besides is only divided finer.
 pub(crate) fn bisect_at(
     at: &impl Fn(f64) -> Result<Vec3>,
+    direction: &dyn Fn(f64) -> Option<Vec3>,
     [t0, t1]: [f64; 2],
     [front, back]: [Vec3; 2],
     initial: u32,
@@ -165,16 +224,23 @@ pub(crate) fn bisect_at(
         let done = sg.depth >= MAX_DEPTH || out.len() + stack.len() >= MAX_EDGE_NODES;
         let sag = [q1, pm, q3].iter().map(|q| q.dist_to_segment(pa, pb)).fold(0.0, f64::max);
         let h = h(pa, pb);
+        // The two half chords of an arc turning θ differ by θ/2.
+        let bend = 2.0 * turn(pm - pa, pb - pm);
+        // The curve's own direction at the middle against the chord, and the sag such a turn
+        // would have on an arc across the chord.
+        let across = direction(m).map_or(0.0, |d| turn(d, pb - pa));
+        let across_sag = 0.5 * pa.dist(pb) * det::tan(0.5 * across.min(QUARTER_TURN));
         let fine = || {
             let short = !(pa.dist(pb) > h * (1.0 + 1e-9));
-            // The two half chords of an arc turning θ differ by θ/2.
-            let bend = 2.0 * turn(pm - pa, pb - pm);
             let straight = rules.turn.is_none_or(|t| !t.exceeds(bend, sag));
             // Whatever the tolerance, no segment spans more than a quarter turn of its curve: a
             // small circle split into two half arcs would otherwise be two chords on one line,
             // a hole of no area (the 1 mm hole of a 990 mm plate at its 2 mm chord).
             let quarter = bend <= QUARTER_TURN;
-            short && straight && quarter && sag <= tol
+            // The chord follows the curve's direction; the sag decides, as for the bend, whether
+            // the facet angle applies.
+            let follows = across <= 0.5 * QUARTER_TURN && rules.turn.is_none_or(|t| !t.exceeds(across, across_sag));
+            short && straight && quarter && follows && sag <= tol
         };
         let ok = fine();
         if !done && !ok {
@@ -185,8 +251,7 @@ pub(crate) fn bisect_at(
             if !ok {
                 // A bound stopped a chord that still wants splitting: named, with by how much.
                 let cap = if sg.depth >= MAX_DEPTH { crate::EdgeCap::Depth } else { crate::EdgeCap::Nodes };
-                let bend = 2.0 * turn(pm - pa, pb - pm);
-                let over = (sag / tol).max(if h > 0.0 { pa.dist(pb) / h } else { 0.0 }).max(bend / QUARTER_TURN);
+                let over = excess(rules.turn, tol, h, Chord { length: pa.dist(pb), sag, bend, across, across_sag });
                 capped = Some(match capped {
                     Some((c, _, x)) => (if c == cap { c } else { crate::EdgeCap::Nodes }, 0.0, x.max(over)),
                     None => (cap, 0.0, over),
@@ -199,7 +264,7 @@ pub(crate) fn bisect_at(
         *p = (t1, back);
     }
     let capped = capped.map(|(c, _, x)| (c, worst_sag, x));
-    Ok(Nodes { points: out.iter().map(|p| p.1).collect(), params: out.iter().map(|p| p.0).collect(), snapped: Vec::new(), capped })
+    Ok(Nodes { points: out.iter().map(|p| p.1).collect(), params: out.iter().map(|p| p.0).collect(), snapped: Vec::new(), capped, tol })
 }
 
 /// Merge exact bounded display parameters once per native edge, preserving its
@@ -391,18 +456,43 @@ pub(crate) fn snap(ei: usize, nodes: &mut Nodes, add: &[(f64, Vec3)]) -> Result<
     Ok(())
 }
 
-/// Angle (radians) between two directions; zero when either is empty.
+/// Angle (radians) between two directions; zero when either is empty or not finite. Each is first
+/// scaled by its largest component, so a derivative as long as 1e160 (a spline on a knot span of
+/// 1e-160) gives its direction rather than an overflowed length.
 pub(crate) fn turn(a: Vec3, b: Vec3) -> f64 {
-    let (la, lb) = (a.len(), b.len());
-    if !(la > 0.0 && lb > 0.0) {
+    let unit = |v: Vec3| {
+        // `max` passes over a NaN, so each component is checked on its own.
+        let finite = v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        let m = v.x.abs().max(v.y.abs()).max(v.z.abs());
+        (finite && m > 0.0).then(|| Vec3::new(v.x / m, v.y / m, v.z / m))
+    };
+    let (Some(a), Some(b)) = (unit(a), unit(b)) else {
         return 0.0;
-    }
-    det::acos((a.dot(b) / (la * lb)).clamp(-1.0, 1.0))
+    };
+    det::acos((a.dot(b) / (a.len() * b.len())).clamp(-1.0, 1.0))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A direction's angle does not depend on its length: a derivative of 1e160 along a chord
+    /// turns 0 from it, not a quarter turn (its squared length overflowed before), and the
+    /// angles of ordinary and tiny vectors are kept. A direction that is not finite, also with
+    /// one NaN component, turns 0 (none is known), never NaN.
+    #[test]
+    fn a_turn_is_the_same_whatever_the_lengths() {
+        let x = Vec3::new(1.0, 0.0, 0.0);
+        assert_eq!(turn(Vec3::new(1e160, 0.0, 0.0), x), 0.0);
+        let quarter = turn(Vec3::new(0.0, 1e160, 0.0), x);
+        assert!((quarter - std::f64::consts::FRAC_PI_2).abs() < 1e-12, "{quarter}");
+        let tiny = turn(Vec3::new(1e-300, 1e-300, 0.0), x);
+        assert!((tiny - std::f64::consts::FRAC_PI_4).abs() < 1e-12, "{tiny}");
+        let subnormal = turn(Vec3::new(1e-310, 0.0, 0.0), x);
+        assert_eq!(subnormal, 0.0, "a subnormal direction is still a direction");
+        assert_eq!(turn(Vec3::new(f64::INFINITY, 0.0, 0.0), x), 0.0);
+        assert_eq!(turn(Vec3::new(f64::NAN, 1.0, 0.0), x), 0.0);
+    }
 
     fn sample(b: &brep::Brep, ei: usize, rules: &Rules, h: f64) -> Nodes {
         match sample_edge(b, ei, rules, h) {
@@ -519,5 +609,42 @@ mod tests {
             }
         }
         assert!(edges > 0 && checked > 20, "{edges} edges, {checked} nodes");
+    }
+
+    /// #33085: four whole turns of a coil (radius 8, lead 5, the crest helix of the reported ball
+    /// screw) taken from one segment, at the display's chord of 0.8 mm and its facet angle. Its
+    /// quarter points and middle fall at whole turns, back on the chord, so on points alone the
+    /// four turns stayed one 20 mm chord through the coil. With the coil's direction at the
+    /// middle checked, every chord stays within the tolerance of the coil along its whole length
+    /// (checked at 64 points of each), and no chord spans more than a quarter turn: with the
+    /// facet angle, and without it, as a crowded face's relaxed rules sample its edges.
+    #[test]
+    fn a_coil_taken_whole_turns_at_a_time_is_followed_by_its_chords() {
+        use crate::tolerance::ToleranceRules as _;
+        let (r, lead, turns) = (8.0, 5.0, 4.0);
+        let tau = std::f64::consts::TAU;
+        let point = |t: f64| Vec3::new(r * det::cos(tau * t), lead * t, r * det::sin(tau * t));
+        let at = |t: f64| -> Result<Vec3> { Ok(point(t)) };
+        let direction = |t: f64| Some(Vec3::new(-r * tau * det::sin(tau * t), lead, r * tau * det::cos(tau * t)));
+        let (tol, turn) = crate::MeshTolerance { chord: 0.8, angle: Some(crate::DISPLAY_ANGLE) }.rules(0.0);
+        for turn in [turn, None] {
+        let rules = Rules { tol, max_len: f64::INFINITY, turn };
+        let nodes = bisect(&at, &direction, [0.0, turns], [point(0.0), point(turns)], 1, &rules, f64::INFINITY).unwrap();
+        assert!(nodes.capped.is_none());
+        let mut worst = 0.0f64;
+        for (w, p) in nodes.params.windows(2).zip(nodes.points.windows(2)) {
+            assert!(w[1] - w[0] <= 0.25 + 1e-9, "a chord spans {} of a turn", w[1] - w[0]);
+            for k in 0..=64 {
+                let t = w[0] + (w[1] - w[0]) * f64::from(k) / 64.0;
+                worst = worst.max(point(t).dist_to_segment(p[0], p[1]));
+            }
+        }
+        assert!(worst <= tol * (1.0 + 1e-9), "a chord lies {worst} mm off the coil (tolerance {tol})");
+        assert!(nodes.points.len() > 4 * 4, "{} nodes", nodes.points.len());
+        // With no direction (the mesh path's sampling, as before the rule) the four turns stay
+        // one chord: the rule alone splits it, so an export is left as it was.
+        let undirected = bisect(&at, &|_: f64| None, [0.0, turns], [point(0.0), point(turns)], 1, &rules, f64::INFINITY).unwrap();
+        assert_eq!(undirected.points.len(), 2, "points alone see no sag on whole turns");
+        }
     }
 }
