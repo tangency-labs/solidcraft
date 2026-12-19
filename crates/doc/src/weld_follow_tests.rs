@@ -60,7 +60,7 @@ fn face(part: &ModelBody, index: usize, p: [f64; 3]) -> WeldPick {
 
 /// `s` saved as a weld and read back.
 fn saved(s: WeldSettings) -> WeldSettings {
-    let record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol: None, symbol_place: None };
+    let record = WeldRecord { id: 1, number: 1, label: None, settings: s, symbol: None, symbol_place: None, suppressed: false };
     serde_json::from_value::<WeldRecord>(serde_json::to_value(&record).unwrap()).unwrap().settings
 }
 
@@ -481,7 +481,7 @@ fn design(features: Vec<Value>, marker: Option<usize>, welds: Vec<WeldSettings>)
     let welds = welds
         .into_iter()
         .zip(1u32..)
-        .map(|(settings, n)| WeldRecord { id: u64::from(n), number: n, label: None, settings, symbol: None, symbol_place: None })
+        .map(|(settings, n)| WeldRecord { id: u64::from(n), number: n, label: None, settings, symbol: None, symbol_place: None, suppressed: false })
         .collect();
     let doc = crate::Document { features: serde_json::from_value(Value::Array(features)).unwrap(), marker, welds, ..crate::Document::default() };
     let doc = crate::format::read(&doc.to_json()).unwrap();
@@ -740,7 +740,7 @@ fn a_built_weld_s_beads_are_shown_apart_from_the_bodies() {
     assert_eq!(st.bodies.len(), 2);
     assert!(model.weld_beads().is_empty());
     let weld = fillet(&st, 0.0);
-    doc.welds = vec![WeldRecord { id: 3, number: 1, label: None, settings: weld.clone(), symbol: None, symbol_place: None }];
+    doc.welds = vec![WeldRecord { id: 3, number: 1, label: None, settings: weld.clone(), symbol: None, symbol_place: None, suppressed: false }];
     model.lay_weld_beads(&doc);
     // the state is the timeline's own: the bead is not a body of the model
     assert!(std::sync::Arc::ptr_eq(&model.state(), &st));
@@ -795,7 +795,7 @@ fn a_hole_notice_names_the_part_by_its_name_after_a_rename() {
     model.evaluate(&doc);
     let st = model.state();
     let old = part(&st, 1).name.clone();
-    doc.welds = vec![WeldRecord { id: 7, number: 1, label: None, settings: fillet(&st, 0.0), symbol: None, symbol_place: None }];
+    doc.welds = vec![WeldRecord { id: 7, number: 1, label: None, settings: fillet(&st, 0.0), symbol: None, symbol_place: None, suppressed: false }];
     model.lay_weld_beads(&doc);
     let part_named = |model: &Model| -> Option<String> {
         let notices = model.weld_notices(7)?;
@@ -828,7 +828,7 @@ fn a_built_weld_s_notices_are_kept_with_its_beads() {
     model.evaluate(&doc);
     assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
     let st = model.state();
-    doc.welds = vec![WeldRecord { id: 7, number: 1, label: None, settings: fillet(&st, 0.0), symbol: None, symbol_place: None }];
+    doc.welds = vec![WeldRecord { id: 7, number: 1, label: None, settings: fillet(&st, 0.0), symbol: None, symbol_place: None, suppressed: false }];
     assert_eq!(model.weld_notices(7), None, "not laid yet");
     model.lay_weld_beads(&doc);
     let notices = model.weld_notices(7).expect("laid");
@@ -859,7 +859,7 @@ fn a_weld_s_notices_are_those_of_the_beads_laid_on_the_model_s_state() {
     model.evaluate(&doc);
     let st = model.state();
     let old = part(&st, 1).name.clone();
-    doc.welds = vec![WeldRecord { id: 7, number: 1, label: None, settings: fillet(&st, 0.0), symbol: None, symbol_place: None }];
+    doc.welds = vec![WeldRecord { id: 7, number: 1, label: None, settings: fillet(&st, 0.0), symbol: None, symbol_place: None, suppressed: false }];
     model.lay_weld_beads(&doc);
     let gap_told = |model: &Model| {
         model.weld_notices(7).is_some_and(|n| n.iter().filter_map(crate::weld_build::WeldNotice::told).any(|t| t.code == "stops_at_gap"))
@@ -897,7 +897,7 @@ fn a_weld_s_notices_follow_a_feature_rename_that_replaces_the_state() {
     let mut model = Model::new();
     model.evaluate(&doc);
     let st = model.state();
-    doc.welds = vec![WeldRecord { id: 7, number: 1, label: None, settings: fillet(&st, 0.0), symbol: None, symbol_place: None }];
+    doc.welds = vec![WeldRecord { id: 7, number: 1, label: None, settings: fillet(&st, 0.0), symbol: None, symbol_place: None, suppressed: false }];
     model.lay_weld_beads(&doc);
     let gap_told = |model: &Model| {
         model.weld_notices(7).is_some_and(|n| n.iter().filter_map(crate::weld_build::WeldNotice::told).any(|t| t.code == "stops_at_gap"))
@@ -945,7 +945,7 @@ fn a_spot_s_fit_up_notice_names_a_sheet_it_found_by_its_new_name() {
         ..WeldSettings::default()
     });
     let doc = crate::Document {
-        welds: vec![WeldRecord { id: 7, number: 1, label: None, settings: s, symbol: None, symbol_place: None }],
+        welds: vec![WeldRecord { id: 7, number: 1, label: None, settings: s, symbol: None, symbol_place: None, suppressed: false }],
         ..crate::Document::default()
     };
     let state = |upper: &str| {
