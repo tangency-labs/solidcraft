@@ -525,18 +525,15 @@ fn command_runs_now(app: &SolveApp, command: &solidcraft_engine::CommandSpec) ->
     command.allowed(&app.session).is_ok()
 }
 
-/// The commands a device app may put on its keys that would not start now ([`job_runs_now`]
-/// false for them), in catalogue order. A device app on the navigation bridge greys these keys.
-/// The commands looked at are the ribbons' (a ribbon tab of their own, or a place the design
-/// ribbon gives them, [`crate::workspace::destination`]), except planned ones, which never run:
-/// the whole catalogue also holds commands only scripts and agents use, and the drawing commands
-/// alone would not fit the bridge's line.
-pub fn commands_not_running_now(app: &SolveApp) -> Vec<&'static str> {
-    solidcraft_engine::command_specs()
-        .into_iter()
-        .filter(|command| command.planned.is_none() && (!command.tab.is_empty() || crate::workspace::destination(command).is_some()))
-        .filter(|command| !command_runs_now(app, command))
-        .map(|command| command.id)
+/// The commands of `watched` that would not start now, in the order given: one SolidCraft does not
+/// know, a planned one (it never runs), or one the engine does not let start in the current state
+/// ([`command_runs_now`], the toolbar's check). A device app on the navigation bridge names the
+/// commands on its keys and greys these.
+pub fn commands_not_running_now<'a>(app: &SolveApp, watched: &'a [String]) -> Vec<&'a str> {
+    watched
+        .iter()
+        .map(String::as_str)
+        .filter(|id| !solidcraft_engine::find_command(id).is_some_and(|command| command.planned.is_none() && command_runs_now(app, command)))
         .collect()
 }
 
@@ -1498,18 +1495,26 @@ mod tests {
         }
     }
 
-    /// The commands that would not start now are ribbon commands a key would not run: the sketch
-    /// tools without a sketch, never a planned command.
+    /// Of the commands a device app names, the ones that would not start now: the sketch tools
+    /// without a sketch, an id SolidCraft does not know and a planned command; not one that can
+    /// start, also when no ribbon shows it.
     #[test]
-    fn the_commands_not_running_now_are_the_ones_a_key_would_not_run() {
+    fn the_commands_not_running_now_are_the_named_ones_a_key_would_not_run() {
         let app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
-        let off = commands_not_running_now(&app);
-        assert!(off.contains(&"sketch.line") && !off.contains(&"edit.undo"), "{off:?}");
-        for id in &off {
-            let command = solidcraft_engine::find_command(id).unwrap();
-            assert!(command.planned.is_none() && !job_runs_now(&app, &ButtonJob::Command((*id).into())), "{id}");
-            assert!(!command.tab.is_empty() || crate::workspace::destination(command).is_some(), "{id} is on a ribbon");
+        let specs = solidcraft_engine::command_specs();
+        let off_ribbon = |command: &&solidcraft_engine::CommandSpec| command.tab.is_empty() && crate::workspace::destination(command).is_none();
+        let hidden_runs = specs.iter().find(|c| off_ribbon(c) && c.planned.is_none() && command_runs_now(&app, c)).map(|c| c.id);
+        let planned = specs.iter().find(|c| c.planned.is_some()).map(|c| c.id);
+        let mut watched: Vec<String> = ["sketch.line", "edit.undo", "no.such.command", "sketch.line"].map(String::from).to_vec();
+        watched.extend(hidden_runs.into_iter().chain(planned).map(String::from));
+        let off = commands_not_running_now(&app, &watched);
+        let mut want = vec!["sketch.line", "no.such.command", "sketch.line"];
+        want.extend(planned);
+        assert_eq!(off, want, "in the order named, each as often as named");
+        for id in off.iter().filter(|id| solidcraft_engine::find_command(id).is_some_and(|c| c.planned.is_none())) {
+            assert!(!job_runs_now(&app, &ButtonJob::Command((*id).into())), "{id}: a key would not run it either");
         }
+        assert!(commands_not_running_now(&app, &[]).is_empty());
     }
 
     /// An Enterprise through smed: T, R and F held give the opposite views, its keys past 32 and the

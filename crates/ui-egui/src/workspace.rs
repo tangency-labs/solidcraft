@@ -1585,6 +1585,16 @@ pub fn choosable_tabs() -> impl Iterator<Item = &'static str> {
     TABS.iter().copied().chain(SPECIALTY_TABS.iter().map(|o| o.tab))
 }
 
+/// Every ribbon tab SolidCraft itself has, the ones a sketch, Assemble mode or a form opens and the
+/// drawing and render tabs included; not a plugin workspace's own. Besides the workspaces, these
+/// are the places [`where_now`] can name.
+pub fn builtin_tabs() -> impl Iterator<Item = &'static str> {
+    choosable_tabs()
+        .chain(DRAWING_TABS.iter().copied())
+        .chain(RENDER_TABS.iter().copied())
+        .chain(crate::environment::ENVIRONMENTS.iter().map(|environment| environment.tab()))
+}
+
 /// The person's choice. Every tab is on until explicitly hidden.
 pub fn tab_turned_on(app: &crate::SolveApp, tab: &str) -> bool {
     choosable_tabs().any(|t| t == tab) && !app.preferences.hidden_toolbar_tabs.iter().any(|t| t == tab)

@@ -18,8 +18,9 @@
 //!
 //! A device app that asks for it in its hello (`"state": 1`) also hears what SolidCraft is doing,
 //! so its display can show a screen for each place and grey the keys that would do nothing:
-//! `context`, where the user is, most specific first (`sketch`, the ribbon tab, the workspace), and
-//! `unavailable`, the commands that would not start now. The egui thread works both out at most
+//! `context`, where the user is, most specific first (`sketch`, the ribbon tab, the workspace), and,
+//! once the app named the commands on its keys (`watch`), `unavailable`, the ones of those that would
+//! not start now. The egui thread works both out at most
 //! [`STATE_EVERY`] apart and leaves the latest of each in [`Shared`]; a writer thread of the
 //! connection sends what is new, so neither the window nor the reader waits on the device app.
 //! Without the request nothing more than the hello is sent.
@@ -68,6 +69,36 @@ const WRITE_WAIT: Duration = Duration::from_secs(2);
 const MAX_CONTEXTS: usize = 8;
 /// The longest place id, in characters (ASCII).
 const MAX_CONTEXT_ID: usize = 40;
+/// The longest command id a `watch` line may name, in characters (ASCII).
+const MAX_COMMAND_ID: usize = 64;
+
+/// The places SolidCraft names to a device app, by the name SolidCraft keeps for them, with the
+/// id the app hears. The ids are part of the protocol (docs/3d-mouse.md): they stay when a tab is
+/// renamed or translated, and a test keeps every tab of SolidCraft's own in this list. A plugin's
+/// own tabs and workspaces get ids made from their names ([`made_id`]).
+const PLACES: &[(&str, &str)] = &[
+    ("SKETCH", "sketch"),
+    ("MODEL", "model"),
+    ("SURFACE", "surface"),
+    ("ASSEMBLE", "assemble"),
+    ("INSERT", "insert"),
+    ("INSPECT", "inspect"),
+    ("ANNOTATE", "annotate"),
+    ("MANAGE", "manage"),
+    ("VIEW", "view"),
+    ("SHEET METAL", "sheetmetal"),
+    ("WELDMENTS", "weldments"),
+    ("ASSEMBLE MODE", "assemblemode"),
+    ("FORM", "form"),
+    ("DRAWING LAYOUT", "drawinglayout"),
+    ("DRAWING ANNOTATE", "drawingannotate"),
+    ("DRAWING PARTS", "drawingparts"),
+    ("DRAWING REVIEW", "drawingreview"),
+    ("RENDER", "render"),
+    ("design", "design"),
+    ("drawing", "drawing"),
+    ("render", "render"),
+];
 
 /// A device app's 3D mouse, from the first `motion` or `button` it sent on this connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -114,6 +145,9 @@ struct Shared {
     generation: u32,
     /// Whether the connected device app asked for state lines (`"state": 1` in its hello).
     state: bool,
+    /// The commands the device app named in its last `watch` line; none before it sent one, and
+    /// then no `unavailable` line goes.
+    watch: Option<Vec<String>>,
     /// The state lines the writer has not sent yet, the latest of each kind.
     outbox: Outbox,
     /// Wakes the connection's writer; none without a connection.
@@ -233,6 +267,10 @@ fn consume_at(line: &[u8], mode: &mut Mode, shared: &mut Shared, now: Instant) -
             }
             true
         }
+        Some("watch") => {
+            shared.watch = Some(watched(&msg));
+            true
+        }
         Some("hello") => {
             shared.connected = name(msg.get("server")).or_else(|| shared.connected.clone());
             shared.device = name(msg.get("device"));
@@ -285,14 +323,22 @@ fn hello() -> Value {
     json!({"t": "hello", "app": "solidcraft", "version": env!("CARGO_PKG_VERSION")})
 }
 
-/// A place's id for a device app, from the name the app keeps for it ([`where_now`]): lowercase
-/// ASCII letters, digits, `.` and `-`, starting with a letter, at most [`MAX_CONTEXT_ID`] long.
-/// Spaces go ("SHEET METAL" is `sheetmetal`), `:` and `/` become `.` and `_` becomes `-` (a plugin
-/// workspace `plugin:maker/cam` is `plugin.maker.cam`), other characters go. None when nothing is
-/// left.
+/// A place's id for a device app, from the name SolidCraft keeps for it ([`where_now`]): its id in
+/// [`PLACES`], else (a plugin's tab or workspace) one made from the name ([`made_id`]).
 ///
 /// [`where_now`]: solidcraft_ui_egui::workspace::where_now
 fn context_id(name: &str) -> Option<String> {
+    match PLACES.iter().find(|(place, _)| *place == name) {
+        Some((_, id)) => Some((*id).to_string()),
+        None => made_id(name),
+    }
+}
+
+/// An id made from a plugin's name for a place: lowercase ASCII letters, digits, `.` and `-`,
+/// starting with a letter, at most [`MAX_CONTEXT_ID`] long. Spaces go, `:` and `/` become `.` and
+/// `_` becomes `-` (a plugin workspace `plugin:maker/cam` is `plugin.maker.cam`), other characters
+/// go. None when nothing is left.
+fn made_id(name: &str) -> Option<String> {
     let kept = name.chars().filter_map(|c| match c.to_ascii_lowercase() {
         c @ ('a'..='z' | '0'..='9' | '.' | '-') => Some(c),
         ':' | '/' => Some('.'),
@@ -319,35 +365,38 @@ fn context_line(ids: &[String]) -> String {
     format!("{}\n", json!({"t": "context", "ids": ids}))
 }
 
-/// The `unavailable` line for `commands`, sorted and each once, with its newline. A list too long
-/// for a line shorter than [`MAX_LINE`] keeps the commands that fit, in sorted order, and says
-/// `"more": true`.
-fn unavailable_line(commands: &[&str]) -> String {
-    let mut commands = commands.to_vec();
-    commands.sort_unstable();
-    commands.dedup();
-    let line = |commands: &[&str], more: bool| {
-        let line =
-            if more { json!({"t": "unavailable", "commands": commands, "more": true}) } else { json!({"t": "unavailable", "commands": commands}) };
-        format!("{line}\n")
-    };
-    let whole = line(&commands, false);
-    if whole.len() < MAX_LINE {
-        return whole;
-    }
-    // Each command takes its JSON string, and a comma after the first; the line without any
-    // command is the rest.
-    let mut room = MAX_LINE.saturating_sub(1 + line(&[], true).len());
-    let mut fit = 0;
-    for command in &commands {
-        let size = json!(command).to_string().len() + usize::from(fit > 0);
-        if size > room {
+/// Whether `id` has a command id's shape: `^[a-z][a-z0-9._-]{0,63}$`.
+fn command_id(id: &str) -> bool {
+    let mut chars = id.chars();
+    chars.next().is_some_and(|c| c.is_ascii_lowercase())
+        && chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '.' | '_' | '-'))
+        && id.len() <= MAX_COMMAND_ID
+}
+
+/// The commands a `watch` line names, in its order: each a string with a command id's shape, each
+/// once, and only as many as an `unavailable` line naming all of them carries in under
+/// [`MAX_LINE`] bytes, so no `unavailable` line is ever cut. Anything else is passed over.
+fn watched(msg: &Value) -> Vec<String> {
+    let mut commands: Vec<String> = Vec::new();
+    for id in msg.get("commands").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+        if !command_id(id) || commands.iter().any(|command| command == id) {
+            continue;
+        }
+        commands.push(id.to_string());
+        if unavailable_line(&commands).len() >= MAX_LINE {
+            commands.pop();
             break;
         }
-        room -= size;
-        fit += 1;
     }
-    line(commands.get(..fit).unwrap_or_default(), true)
+    commands
+}
+
+/// The `unavailable` line for `commands`, sorted and each once, with its newline.
+fn unavailable_line<S: AsRef<str>>(commands: &[S]) -> String {
+    let mut commands: Vec<&str> = commands.iter().map(AsRef::as_ref).collect();
+    commands.sort_unstable();
+    commands.dedup();
+    format!("{}\n", json!({"t": "unavailable", "commands": commands}))
 }
 
 /// Sends one connection's state lines as the egui thread leaves them, until the connection ends
@@ -483,7 +532,7 @@ struct Reported {
     /// When the state was last looked at, for [`STATE_EVERY`].
     at: Option<Instant>,
     context: Option<Vec<String>>,
-    unavailable: Option<Vec<&'static str>>,
+    unavailable: Option<Vec<String>>,
 }
 
 impl NavBridge {
@@ -581,12 +630,13 @@ impl NavBridge {
     }
 
     /// Leaves the state lines that changed for the writer, while the connected device app asked
-    /// for them: where the user is and the commands that would not start, worked out at most every
-    /// [`STATE_EVERY`]. A frame sooner than that asks for one when it is up, so the last state
-    /// always goes. A new connection is told both, even when nothing is unavailable.
+    /// for them: where the user is and, once it named the commands on its keys, the ones of those
+    /// that would not start, worked out at most every [`STATE_EVERY`]. A frame sooner than that asks
+    /// for one when it is up, so the last state always goes. A new connection is told where the user
+    /// is, and the first `watch` is answered, even when nothing is unavailable.
     fn report_state(&mut self, app: &SolveApp, ctx: &Context, now: Instant) {
-        let Some((wanted, generation)) =
-            lock(&self.shared).map(|shared| (shared.state && shared.wake.is_some() && shared.wanted.is_some(), shared.generation))
+        let Some((wanted, generation, watch)) = lock(&self.shared)
+            .map(|shared| (shared.state && shared.wake.is_some() && shared.wanted.is_some(), shared.generation, shared.watch.clone()))
         else {
             return;
         };
@@ -605,13 +655,15 @@ impl NavBridge {
         }
         self.reported.at = Some(now);
         let context = context_ids(&solidcraft_ui_egui::workspace::where_now(app));
-        let unavailable = solidcraft_ui_egui::space_mouse::commands_not_running_now(app);
+        let unavailable: Option<Vec<String>> = watch
+            .as_deref()
+            .map(|watch| solidcraft_ui_egui::space_mouse::commands_not_running_now(app, watch).into_iter().map(String::from).collect());
         let context = (self.reported.context.as_ref() != Some(&context)).then(|| {
             let line = context_line(&context);
             self.reported.context = Some(context);
             line
         });
-        let unavailable = (self.reported.unavailable.as_ref() != Some(&unavailable)).then(|| {
+        let unavailable = unavailable.filter(|unavailable| self.reported.unavailable.as_ref() != Some(unavailable)).map(|unavailable| {
             let line = unavailable_line(&unavailable);
             self.reported.unavailable = Some(unavailable);
             line
@@ -1061,36 +1113,55 @@ mod tests {
         assert_eq!(line, json!({"t": "context", "ids": ["sketch", "design"]}));
     }
 
+    /// Every tab of SolidCraft's own and each workspace has a fixed id, listed in the protocol's
+    /// documentation: renaming a tab cannot change what a device app hears.
     #[test]
-    fn the_unavailable_line_is_sorted_each_command_once_and_cut_to_fit_with_more() {
+    fn every_place_of_solidcrafts_own_has_a_fixed_documented_id() {
+        let docs = include_str!("../../../docs/3d-mouse.md");
+        let names: Vec<&str> = solidcraft_ui_egui::workspace::builtin_tabs().chain(["design", "drawing", "render"]).collect();
+        for name in &names {
+            let id = PLACES.iter().find(|(place, _)| place == name).map(|(_, id)| *id);
+            let id = id.unwrap_or_else(|| panic!("{name} has no id in PLACES"));
+            assert!(fits_the_pattern(id), "{id}");
+            assert!(docs.contains(&format!("`{id}`")), "{id} is missing from docs/3d-mouse.md");
+            assert_eq!(context_ids(&[name]), [id]);
+        }
+        for (place, _) in PLACES {
+            assert!(names.contains(place), "{place} is no longer a place of SolidCraft's");
+        }
+    }
+
+    #[test]
+    fn the_unavailable_line_is_sorted_and_names_each_command_once() {
         let line = unavailable_line(&["sketch.line", "drawing.view", "sketch.line", "sketch.arc"]);
         assert!(line.ends_with('\n') && line.matches('\n').count() == 1);
         let read: Value = serde_json::from_str(&line).unwrap();
         assert_eq!(read, json!({"t": "unavailable", "commands": ["drawing.view", "sketch.arc", "sketch.line"]}));
-        assert_eq!(serde_json::from_str::<Value>(&unavailable_line(&[])).unwrap(), json!({"t": "unavailable", "commands": []}), "all can run");
-        // Far more than fits: the line stays under 4,096 bytes, newline included, with the first
-        // commands in sorted order and as many as fit.
-        let many: Vec<String> = (0..600).rev().map(|n| format!("family{}.command.{n:03}", n % 7)).collect();
-        let many: Vec<&str> = many.iter().map(String::as_str).collect();
-        let line = unavailable_line(&many);
-        assert!(line.len() < MAX_LINE, "{}", line.len());
-        let read: Value = serde_json::from_str(&line).unwrap();
-        assert_eq!(read["more"], json!(true));
-        let mut sorted = many.clone();
-        sorted.sort_unstable();
-        let sent: Vec<&str> = read["commands"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
-        assert!(!sent.is_empty() && sent.len() < sorted.len());
-        assert_eq!(sent, sorted[..sent.len()], "a prefix of the sorted list");
-        let one_more = json!({"t": "unavailable", "commands": &sorted[..=sent.len()], "more": true}).to_string();
-        assert!(one_more.len() + 1 >= MAX_LINE, "as many as fit");
-        // A list that just fits whole is sent whole, without `more`.
-        let mut fits = sorted.clone();
-        while unavailable_line(&fits).contains("\"more\"") {
+        let none: [&str; 0] = [];
+        assert_eq!(serde_json::from_str::<Value>(&unavailable_line(&none)).unwrap(), json!({"t": "unavailable", "commands": []}), "all can run");
+    }
+
+    /// A `watch` line keeps the strings with a command id's shape, in its order and each once, and
+    /// only as many as an `unavailable` line naming all of them carries, so that line is never cut.
+    #[test]
+    fn a_watch_line_names_command_ids_each_once_and_no_more_than_an_unavailable_line_carries() {
+        let msg = json!({"t": "watch", "commands": ["sketch.line", "solid.press_pull", "sketch.line", "Sketch.Line", "", "1st", "a b",
+            "x".repeat(MAX_COMMAND_ID + 1), "x".repeat(MAX_COMMAND_ID), 7, null, "edit.undo"]});
+        assert_eq!(watched(&msg), ["sketch.line".to_string(), "solid.press_pull".into(), "x".repeat(MAX_COMMAND_ID), "edit.undo".into()]);
+        assert!(watched(&json!({"t": "watch"})).is_empty() && watched(&json!({"t": "watch", "commands": "sketch.line"})).is_empty());
+        // As many ids as a line that is read can hold: the answer still fits, with all it names.
+        let many: Vec<String> = (0..400).map(|n| format!("family{}.command.{n:03}", n % 7)).collect();
+        let mut fits = many.clone();
+        while format!("{}\n", json!({"t": "watch", "commands": &fits})).len() > MAX_LINE {
             fits.pop();
         }
-        let read: Value = serde_json::from_str(&unavailable_line(&fits)).unwrap();
-        assert_eq!(read["commands"].as_array().map(Vec::len), Some(fits.len()));
-        assert!(read.get("more").is_none());
+        let kept = watched(&json!({"t": "watch", "commands": &fits}));
+        let answer = unavailable_line(&kept);
+        assert!(answer.len() < MAX_LINE, "{}", answer.len());
+        assert_eq!(kept, fits[..kept.len()], "the first ones, in their order");
+        assert!(kept.len() + 2 >= fits.len(), "only the last one or two can be left out: {} of {}", kept.len(), fits.len());
+        let one_more = unavailable_line(&fits[..=kept.len().min(fits.len() - 1)]);
+        assert!(kept.len() == fits.len() || one_more.len() >= MAX_LINE, "as many as fit");
     }
 
     /// A bridge whose device app asked for the state, with the writer's wake-ups in the receiver.
@@ -1117,15 +1188,12 @@ mod tests {
         let start = Instant::now();
         let at = |ms: u64| start + Duration::from_millis(ms);
         bridge.tick_at(&mut app, &ctx, at(0));
-        let first = left(&bridge);
-        assert_eq!(first.len(), 2, "a new connection hears both: {first:?}");
-        assert_eq!(first[0], json!({"t": "context", "ids": ["model", "design"]}));
-        let off = first[1]["commands"].as_array().unwrap();
-        assert!(off.contains(&json!("sketch.line")) && !off.contains(&json!("edit.undo")), "{off:?}");
+        assert_eq!(left(&bridge), [json!({"t": "context", "ids": ["model", "design"]})], "where the user is, and no commands before a watch");
         assert!(woken.try_recv().is_ok(), "the writer is woken");
-        // Nothing changed: nothing goes.
+        // The app names the commands on its keys: the ones that would not start are answered.
+        feed(&mut bridge.shared.lock().unwrap(), &mut Mode::default(), "{\"t\":\"watch\",\"commands\":[\"sketch.line\",\"edit.undo\"]}\n");
         bridge.tick_at(&mut app, &ctx, at(150));
-        assert!(left(&bridge).is_empty());
+        assert_eq!(left(&bridge), [json!({"t": "unavailable", "commands": ["sketch.line"]})], "and only that: the place did not change");
         // A change sooner than 100 ms after the last look waits for the next look, then goes alone.
         app.ui.tab = "SHEET METAL".into();
         bridge.tick_at(&mut app, &ctx, at(160));
@@ -1137,8 +1205,7 @@ mod tests {
         bridge.tick_at(&mut app, &ctx, at(350));
         let both = left(&bridge);
         assert_eq!(both.first(), Some(&json!({"t": "context", "ids": ["sketch", "sheetmetal", "design"]})), "{both:?}");
-        let off = both.get(1).and_then(|line| line["commands"].as_array()).expect("what can run changed");
-        assert!(!off.contains(&json!("sketch.line")), "{off:?}");
+        assert_eq!(both.get(1), Some(&json!({"t": "unavailable", "commands": []})), "what can run changed: {both:?}");
         // Two changes inside one look's wait: only the last state goes, and it does go.
         app.ui.tab = "INSPECT".into();
         app.ui.mode_return_tab = None;
@@ -1160,6 +1227,13 @@ mod tests {
         bridge.shared.lock().unwrap().generation += 1;
         bridge.tick_at(&mut app, &ctx, at(660));
         assert_eq!(left(&bridge).len(), 2);
+        // A watch without a command that changes the answer sends nothing; one that does, sends it.
+        feed(&mut bridge.shared.lock().unwrap(), &mut Mode::default(), "{\"t\":\"watch\",\"commands\":[\"edit.undo\",\"sketch.line\"]}\n");
+        bridge.tick_at(&mut app, &ctx, at(760));
+        assert!(left(&bridge).is_empty());
+        feed(&mut bridge.shared.lock().unwrap(), &mut Mode::default(), "{\"t\":\"watch\",\"commands\":[\"edit.undo\"]}\n");
+        bridge.tick_at(&mut app, &ctx, at(860));
+        assert_eq!(left(&bridge), [json!({"t": "unavailable", "commands": []})]);
     }
 
     /// Lines worked out for one connection are left only for it: not for a connection that took its
@@ -1243,6 +1317,9 @@ mod tests {
         }
         bridge.tick_at(&mut app, &ctx, Instant::now());
         assert!(left(&bridge).is_empty());
+        feed(&mut bridge.shared.lock().unwrap(), &mut Mode::default(), "{\"t\":\"watch\",\"commands\":[\"sketch.line\"]}\n");
+        bridge.tick_at(&mut app, &ctx, Instant::now());
+        assert!(left(&bridge).is_empty(), "a watch alone does not ask for the state");
         feed(&mut bridge.shared.lock().unwrap(), &mut Mode::default(), "{\"t\":\"hello\",\"state\":1}\n");
         bridge.tick_at(&mut app, &ctx, Instant::now());
         assert_eq!(left(&bridge).len(), 2);
@@ -1281,14 +1358,14 @@ mod tests {
         wait_for("the connection", || bridge.shared.lock().is_ok_and(|s| s.wake.is_some()));
         // Frames before the app asks leave nothing to send.
         bridge.tick_at(&mut app, &ctx, at(0));
-        server.write_all(b"{\"t\":\"hello\",\"server\":\"Open Orbital\",\"state\":1}\n").unwrap();
-        wait_for("the request", || bridge.shared.lock().is_ok_and(|s| s.state));
+        server
+            .write_all(b"{\"t\":\"hello\",\"server\":\"Open Orbital\",\"state\":1}\n{\"t\":\"watch\",\"commands\":[\"sketch.line\",\"edit.undo\"]}\n")
+            .unwrap();
+        wait_for("the request", || bridge.shared.lock().is_ok_and(|s| s.state && s.watch.is_some()));
         bridge.tick_at(&mut app, &ctx, at(16));
         // The first line after the hello is the state: nothing went before it.
         assert_eq!(read_line(), json!({"t": "context", "ids": ["model", "design"]}));
-        let off = read_line();
-        assert_eq!(off["t"], "unavailable");
-        assert!(off["commands"].as_array().is_some_and(|commands| commands.contains(&json!("sketch.line"))));
+        assert_eq!(read_line(), json!({"t": "unavailable", "commands": ["sketch.line"]}));
         app.ui.tab = "INSPECT".into();
         bridge.tick_at(&mut app, &ctx, at(116));
         assert_eq!(read_line(), json!({"t": "context", "ids": ["inspect", "design"]}));
@@ -1297,7 +1374,7 @@ mod tests {
         drop(server);
         worker.join().unwrap();
         let after = bridge.shared.lock().unwrap();
-        assert!(after.wake.is_none() && !after.state && after.outbox.context.is_none());
+        assert!(after.wake.is_none() && !after.state && after.watch.is_none() && after.outbox.context.is_none());
     }
 
     /// A device app that stops reading ends the connection once a state line has waited
