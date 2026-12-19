@@ -577,3 +577,27 @@ fn dragging_one_member_of_a_group_moves_the_whole_group_rigidly() {
         assert!((start.x - 10.0).det_hypot(start.y - 5.0) > 1.0, "{entity}: the group moved");
     }
 }
+
+/// #33881: a circle and a small circle on it, both in a 9x circular pattern (a few hundred
+/// unknowns), its small circle's centre dragged 3 degrees round and 0.1 mm off the big circle
+/// in one live frame. The frame's dense arithmetic was charged one work unit an operation, so
+/// the cursor correction ran out of the frame's work inside its first step and the point did
+/// not move (`reached` 0, no retry). It reaches the circle as the same step does not live.
+#[test]
+fn a_live_frame_of_a_patterned_circle_on_a_circle_moves_its_point() {
+    let mut s = Session::default();
+    for (c, p) in [
+        ("sketch.create", json!({"plane": "XY"})),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 9})),
+        ("sketch.circle.center", json!({"center": [0, 9], "radius": 2.6})),
+        ("sketch.constraint.coincident", json!({"a": "c2.center", "b": "c1"})),
+        ("sketch.dimension", json!({"entities": ["c1"], "value": 18})),
+        ("sketch.dimension", json!({"entities": ["c2"], "value": 5.2})),
+        ("sketch.pattern.circular", json!({"entities": ["c1", "c2", "origin"], "center": "origin", "count": 9, "angle": 360})),
+    ] {
+        run(&mut s, c, p);
+    }
+    let r = run(&mut s, "sketch.drag", json!({"entity": "c2.center", "to": [-0.48, 9.09], "live": true}));
+    let reached = r["reached"].as_f64().unwrap_or(0.0);
+    assert!(reached > 0.9, "the live frame reached {reached}: {r}");
+}
