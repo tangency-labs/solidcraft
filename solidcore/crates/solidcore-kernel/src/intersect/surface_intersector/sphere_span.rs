@@ -142,12 +142,35 @@ pub fn sphere_span_image_kept(
         *slot = x.to_bits();
     }
     let memo = surface.continuity_memo().sphere_spans();
-    if let Some(image) = memo.get(&key) {
+    if let Some(image) = memo.get(&key).and_then(decode) {
         return image;
     }
     let image = sphere_span_image(surface, uv, xyz, tol);
-    memo.put(key, image);
+    memo.put(key, encode(image));
     image
+}
+
+/// `image` as the surface's memo keeps it: a tag and the bound's bits.
+fn encode(image: SpanImage) -> [u64; 2] {
+    match image {
+        SpanImage::NotASphere => [0, 0],
+        SpanImage::Certified(bound) => [1, bound.to_bits()],
+        SpanImage::NotCertified(Refusal::Off) => [2, 0],
+        SpanImage::NotCertified(Refusal::Depth) => [3, 0],
+        SpanImage::NotCertified(Refusal::Enclosure) => [4, 0],
+    }
+}
+
+/// The image [`encode`] gave `value`; `None` for a value it never gives.
+fn decode(value: [u64; 2]) -> Option<SpanImage> {
+    match value {
+        [0, _] => Some(SpanImage::NotASphere),
+        [1, bits] => Some(SpanImage::Certified(f64::from_bits(bits))),
+        [2, _] => Some(SpanImage::NotCertified(Refusal::Off)),
+        [3, _] => Some(SpanImage::NotCertified(Refusal::Depth)),
+        [4, _] => Some(SpanImage::NotCertified(Refusal::Enclosure)),
+        _ => None,
+    }
 }
 
 /// Not upstream (#16669): [`sphere_span_image`] for spans given as cubic Bezier control

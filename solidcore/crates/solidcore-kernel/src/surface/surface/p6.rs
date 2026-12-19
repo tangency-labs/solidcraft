@@ -305,30 +305,29 @@ pub(crate) fn closed_memo_key(
 }
 
 /// The bits of a sphere span certificate's inputs: the UV span's and the 3D span's
-/// Hermite data, then the tolerance ([`sphere_span_image`](
-/// crate::intersect::surface_intersector::sphere_span::sphere_span_image)).
+/// Hermite data, then the tolerance (the intersector's `sphere_span_image`).
 pub(crate) type SphereSpanKey = [u64; 25];
+
+/// A sphere span certificate as its owner encodes it: this layer keeps it without reading
+/// it.
+pub(crate) type SphereSpanValue = [u64; 2];
 
 /// How many certificates one surface's [`SphereSpanMemo`] keeps; past it, none is added.
 const SPHERE_SPAN_MEMO_ENTRIES: usize = 4096;
 
-/// Not upstream: the certificates of spans on a sphere ([`sphere_span_image`](
-/// crate::intersect::surface_intersector::sphere_span::sphere_span_image)), by their inputs'
-/// bits. A trace certifies a span when it steps ([`SurfaceIntersector::test_span_accuracy`](
-/// crate::intersect::surface_intersector::SurfaceIntersector::test_span_accuracy)) and again
-/// when it checks the span it kept (`span_keeps_accuracy`), and a bead's cut certified about
-/// one span in five twice. The certificate reads the sphere's net and its inputs alone, so it
-/// follows the rules of the surface's continuity memo: an exact copy shares it, a [`Clone`]
-/// starts an empty one and an edit through `&mut` replaces it with an empty one, and a hit is
-/// what certifying again gives.
+/// Not upstream: the certificates of spans on a sphere (the intersector's
+/// `sphere_span_image`), by their inputs' bits, each as an opaque [`SphereSpanValue`] its
+/// owner encodes and decodes. A trace certifies a span when it steps (`test_span_accuracy`)
+/// and again when it checks the span it kept (`span_keeps_accuracy`), and a bead's cut
+/// certified about one span in five twice. The certificate reads the sphere's net and its
+/// inputs alone, so it follows the rules of the surface's continuity memo: an exact copy
+/// shares it, a [`Clone`] starts an empty one and an edit through `&mut` replaces it with
+/// an empty one, and a hit is what certifying again gives.
 #[derive(Default)]
 pub(crate) struct SphereSpanMemo(OnceLock<Arc<Mutex<SphereSpans>>>);
 
 /// The certificates one [`SphereSpanMemo`] keeps.
-type SphereSpans = std::collections::HashMap<
-    SphereSpanKey,
-    crate::intersect::surface_intersector::sphere_span::SpanImage,
->;
+type SphereSpans = std::collections::HashMap<SphereSpanKey, SphereSpanValue>;
 
 impl core::fmt::Debug for SphereSpanMemo {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -352,10 +351,7 @@ impl SphereSpanMemo {
     }
 
     /// The certificate kept for `key`.
-    pub(crate) fn get(
-        &self,
-        key: &SphereSpanKey,
-    ) -> Option<crate::intersect::surface_intersector::sphere_span::SpanImage> {
+    pub(crate) fn get(&self, key: &SphereSpanKey) -> Option<SphereSpanValue> {
         let slot = self.0.get()?;
         let kept = slot
             .lock()
@@ -364,11 +360,7 @@ impl SphereSpanMemo {
     }
 
     /// Keeps `image`, the certificate of `key`, while the memo has room.
-    pub(crate) fn put(
-        &self,
-        key: SphereSpanKey,
-        image: crate::intersect::surface_intersector::sphere_span::SpanImage,
-    ) {
+    pub(crate) fn put(&self, key: SphereSpanKey, image: SphereSpanValue) {
         let slot = self.0.get_or_init(Arc::default);
         let mut kept = slot
             .lock()
