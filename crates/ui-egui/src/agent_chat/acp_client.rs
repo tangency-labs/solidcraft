@@ -570,15 +570,7 @@ pub fn test_agent(argv: &[String], cwd: &std::path::Path) -> Result<String, Test
 mod tests {
     use super::*;
     use crate::agent_chat::backend::StartContext;
-
-    fn alive(pid: u32) -> bool {
-        #[cfg(target_os = "linux")]
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            return !stat.rsplit(')').next().is_some_and(|s| s.trim_start().starts_with('Z'));
-        }
-        let Ok(pid) = i32::try_from(pid) else { return false };
-        nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None).is_ok()
-    }
+    use crate::agent_chat::process::alive;
 
     #[test]
     fn a_new_chat_releases_the_previous_agents_helpers() {
@@ -742,7 +734,7 @@ done
                         std::thread::sleep(Duration::from_millis(20));
                     }
                 }
-                assert!(pids.iter().copied().all(|pid| !alive(pid)), "disconnect left a process alive: {pids:?}");
+                assert!(pids.iter().copied().all(|pid| !alive(pid)), "disconnect left a process alive: {pids:?}; queued={queued}, wait={wait}");
             }
         }
     }

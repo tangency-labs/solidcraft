@@ -292,19 +292,38 @@ impl Drop for AgentProcess {
     }
 }
 
+/// Tests check execution, not whether an exited process still has an entry in /proc.
+#[cfg(all(test, unix))]
+pub(super) fn alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        return stat_is_alive(&stat);
+    }
+    let Ok(pid) = i32::try_from(pid) else { return false };
+    nix::sys::signal::kill(Pid::from_raw(pid), None).is_ok()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn stat_is_alive(stat: &str) -> bool {
+    !stat.rsplit(')').next().is_some_and(|s| matches!(s.trim_start().chars().next(), Some('Z' | 'X')))
+}
+
 #[cfg(test)]
 #[cfg(unix)]
 mod tests {
     use super::*;
 
-    fn alive(pid: u32) -> bool {
-        // `kill -0` checks that the process exists without touching it. A zombie still counts
-        // on Linux, so /proc's state is checked there too.
-        #[cfg(target_os = "linux")]
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            return !stat.rsplit(')').next().is_some_and(|s| s.trim_start().starts_with('Z'));
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn reaping_a_zombie_does_not_make_it_alive_again() {
+        // A zombie briefly reports X (dead) while it is reaped, before /proc removes it.
+        // The name may contain spaces and parentheses; the state follows the last ')'.
+        for state in ['Z', 'X'] {
+            assert!(!stat_is_alive(&format!("42 (fake (agent)) {state} 1 42 42 0 -1 0")), "{state} is an exited process");
         }
-        Command::new("kill").args(["-0", &pid.to_string()]).stderr(Stdio::null()).status().is_ok_and(|s| s.success())
+        for state in ['R', 'S', 'D', 'T', 't', 'I'] {
+            assert!(stat_is_alive(&format!("42 (fake (agent)) {state} 1 42 42 0 -1 0")), "{state} can still run");
+        }
     }
 
     /// Start a fake agent that leaves helpers behind, read the helpers' ids from it, end it.
