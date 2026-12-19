@@ -2175,6 +2175,8 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             active_sheet_sketch: s.active_sheet_sketch.clone(),
             pending_moves: entry.pending_moves.clone(),
             exploded: entry.exploded.clone(),
+            // The entry holds the placements, not the view that put them there: Undo names the first view they match.
+            exploded_view: None,
             pending_move_records: entry.pending_move_records.clone(),
             pending_joint_bases: entry.pending_joint_bases.clone(),
             last_capture_state: entry.last_capture_state.clone(),

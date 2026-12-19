@@ -6453,3 +6453,23 @@ fn the_view_shown_is_reported_beside_a_move_and_after_undo() {
         run(&mut s, "edit.redo", json!({}));
     }
 }
+
+/// Undo of the step that made the view just shown brings back the placements of the view shown
+/// before it: the list names that view, and Redo names the view it brings back.
+#[test]
+fn undo_names_the_view_it_brings_back_when_the_view_last_shown_is_gone() {
+    let mut s = rail();
+    let view = |s: &mut Session, name: &str, z: i32| {
+        run(s, "explode.create", json!({"name": name, "moves": [{"occurrence": "B", "translate": [0, 0, z]}]}))["view"].clone()
+    };
+    let low = view(&mut s, "Low", 20);
+    run(&mut s, "explode.show", json!({"view": "Low"}));
+    let extra = view(&mut s, "Extra", 70);
+    run(&mut s, "explode.show", json!({"view": "Extra"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], extra);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["views"].as_array().map(Vec::len), Some(1), "Extra is gone");
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], low, "Low's placements are back");
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], extra, "Extra's placements are back");
+}
