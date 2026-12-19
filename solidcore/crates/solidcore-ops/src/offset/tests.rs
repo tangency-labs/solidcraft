@@ -19292,11 +19292,11 @@ mod full_round_follow {
         }
     }
 
-    /// The rounds a tip hole holds, read without drafting: none just inside the tip-hole limit,
-    /// the rib's round just outside it (the round `full_round_followers` finds no follower for),
-    /// and the body is left as it was.
+    /// What a draft does with the rib's round, read without drafting: just inside the tip-hole
+    /// limit the round follows and none is held; just outside it the round is held and none
+    /// follows (`full_round_followers` finds no follower there); and the body is left as it was.
     #[test]
-    fn the_rounds_a_tip_hole_holds_are_read_without_drafting() {
+    fn a_draft_s_full_rounds_are_read_without_drafting() {
         all_fixes();
         let b = rib_with_a_tip_hole();
         let o = order(&b);
@@ -19305,8 +19305,8 @@ mod full_round_follow {
             .iter()
             .map(|&p| through(&b, &o, p))
             .collect();
-        let held = |angle| {
-            crate::offset::draft_rounds_held_by_holes(
+        let read = |angle| {
+            crate::offset::draft_full_rounds(
                 &b,
                 &o,
                 &walls,
@@ -19317,11 +19317,15 @@ mod full_round_follow {
             )
             .unwrap()
         };
-        assert!(held(JUST_INSIDE).is_empty());
-        let outside = held(JUST_OUTSIDE);
+        let (following, held) = read(JUST_INSIDE);
         assert!(
-            outside.len() == 1 && outside.iter().all(|f| !walls.contains(f)),
-            "{outside:?}"
+            following.len() == 1 && !walls.contains(&following[0]) && held.is_empty(),
+            "{following:?} {held:?}"
+        );
+        let (following, held) = read(JUST_OUTSIDE);
+        assert!(
+            following.is_empty() && held.len() == 1 && !walls.contains(&held[0]),
+            "{following:?} {held:?}"
         );
         assert_eq!(volume(&b).to_bits(), before.to_bits());
     }

@@ -183,7 +183,7 @@ mod modelling;
 #[cfg(feature = "solidcore")]
 pub use modelling::{
     boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cylinder, delete_faces,
-    delete_faces_grown, draft, draft_faces, draft_rounds_held_by_holes, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between,
+    delete_faces_grown, draft, draft_faces, draft_full_rounds, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between,
     extrude_whole_sides, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions, loft_to_point, loft_to_point_tangent,
     loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs,
     revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, sphere, split_body, split_body_by_faces,

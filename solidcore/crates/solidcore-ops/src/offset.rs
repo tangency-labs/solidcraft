@@ -1334,15 +1334,16 @@ pub fn draft(
     )
 }
 
-/// The faces (record indices through `order`) of the full rounds that [`draft`] of `faces` would
-/// leave as they are because a hole through their tip is wider than the drafted round
-/// ([`solidcore::offset::draft::full_rounds_held_by_holes`]): read only, nothing drafted
-/// (Parting Draft lists them). A face the kernel can't draft gives no rounds.
+/// What [`draft`] of `faces` would do with the full rounds beside them, read without drafting
+/// ([`solidcore::offset::draft::full_round_outcomes`]): the faces (record indices through
+/// `order`) of the rounds that follow the drafted walls, then those of the rounds a hole through
+/// their tip keeps as they are. Parting Draft decides by it before drafting. A picked face the
+/// kernel refuses to draft gives no rounds either way: the draft itself refuses it.
 ///
 /// # Errors
-/// [`Error::Argument`] for a draft [`draft`] refuses as one, or a face index it can't take; the
-/// kernel's failures reading the body.
-pub fn draft_rounds_held_by_holes(
+/// [`Error::Argument`] for arguments [`draft`] refuses as such ([`draft_arguments_fit`], a
+/// face twice or not of the body); the kernel's failures reading the body; a cancelled run.
+pub fn draft_full_rounds(
     body: &Body,
     order: &Order,
     faces: &[usize],
@@ -1350,36 +1351,45 @@ pub fn draft_rounds_held_by_holes(
     neutral_normal: [f64; 3],
     pull: [f64; 3],
     angle: f64,
-) -> Result<Vec<usize>> {
+) -> Result<(Vec<usize>, Vec<usize>)> {
     let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
     let Ok(the_draft) = Draft::new(v(neutral_origin), v(neutral_normal), v(pull), angle) else {
         return Err(Error::Argument);
     };
-    let held = read_body("Draft", body, |k, b| {
-        let mut picked = Vec::new();
-        for &i in faces {
-            let Ok(f) = order::face(order, i) else {
-                return Ok(None);
-            };
-            picked.push(f);
-        }
+    if !draft_arguments_fit(faces, neutral_origin, angle) {
+        return Err(Error::Argument);
+    }
+    read_body("Draft", body, |k, b| {
+        let picked = match faces_of(b, order, faces) {
+            Ok(f) => f,
+            Err(e) => return Ok(Err(e)),
+        };
         let mut surfaces = Vec::new();
         for &f in &picked {
             match draft_surface(k, b, f, &the_draft)? {
                 Ok(s) => surfaces.push(s),
-                Err(_) => return Ok(Some(Vec::new())),
+                Err(_) => return Ok(Ok((Vec::new(), Vec::new()))),
             }
         }
-        let held = solidcore::offset::draft::full_rounds_held_by_holes(
-            k, b, &picked, &surfaces, &the_draft,
-        )?;
-        Ok(Some(
-            held.iter()
+        let rounds =
+            solidcore::offset::draft::full_round_outcomes(k, b, &picked, &surfaces, &the_draft)?;
+        let numbered = |faces: &[FaceId]| -> Vec<usize> {
+            faces
+                .iter()
                 .filter_map(|f| order.faces.iter().position(|g| g == f))
-                .collect::<Vec<usize>>(),
-        ))
-    })?;
-    held.ok_or(Error::Argument)
+                .collect()
+        };
+        Ok(Ok((numbered(&rounds.following), numbered(&rounds.held))))
+    })?
+}
+
+/// Whether [`draft`] takes these arguments: some faces, an angle that is not 0 and under
+/// [`MAX_DRAFT_ANGLE`], and a neutral origin within [`MAX_NEUTRAL_ORIGIN`] on each axis.
+fn draft_arguments_fit(faces: &[usize], neutral_origin: [f64; 3], angle: f64) -> bool {
+    !faces.is_empty()
+        && angle != 0.0
+        && angle.abs().partial_cmp(&MAX_DRAFT_ANGLE) == Some(std::cmp::Ordering::Less)
+        && neutral_origin.iter().all(|x| x.abs() <= MAX_NEUTRAL_ORIGIN)
 }
 
 /// [`draft`] under `contract`: [`Contract::Proved`] takes only a body proved valid and facing
@@ -1406,11 +1416,7 @@ pub fn draft_with(
     let Ok(the_draft) = Draft::new(v(neutral_origin), v(neutral_normal), v(pull), angle) else {
         return Err(Error::Argument);
     };
-    if faces.is_empty()
-        || angle == 0.0
-        || angle.abs().partial_cmp(&MAX_DRAFT_ANGLE) != Some(std::cmp::Ordering::Less)
-        || !neutral_origin.iter().all(|x| x.abs() <= MAX_NEUTRAL_ORIGIN)
-    {
+    if !draft_arguments_fit(faces, neutral_origin, angle) {
         return Err(Error::Argument);
     }
     with_body_proof("Draft", body, |k, b, proof, kept| {

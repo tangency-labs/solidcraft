@@ -837,28 +837,44 @@ pub fn full_round_followers(
     Ok(full_rounds(k, b, picked, drafted, draft)?.0)
 }
 
-/// The faces of the full rounds that a hole through their tip keeps from following the drafted
-/// walls ([`holes_fit`]): rounds [`full_round_followers`] would grow but for that hole, for a
-/// caller to name before drafting (Parting Draft lists them).
+/// What a draft does with the full rounds beside its picked faces, read before drafting: the
+/// faces of the rounds that follow the drafted walls ([`full_round_followers`]), and those of
+/// the rounds a hole through their tip keeps as they are ([`holes_fit`]). Any other full round
+/// is left as the draft finds it. A caller decides by it before drafting (Parting Draft lets only
+/// the following rounds through, and lists the held ones).
+#[derive(Debug, Clone, Default)]
+pub struct FullRoundOutcomes {
+    /// The faces of the rounds the draft gives a new cylinder tangent to both drafted walls.
+    pub following: Vec<FaceId>,
+    /// The faces of the rounds a hole through their tip keeps as they are.
+    pub held: Vec<FaceId>,
+}
+
+/// The [`FullRoundOutcomes`] of drafting `picked` to `drafted`: the same search as
+/// [`full_round_followers`], nothing drafted.
 ///
 /// # Errors
 ///
 /// Those of [`full_round_followers`].
-pub fn full_rounds_held_by_holes(
+pub fn full_round_outcomes(
     k: &Kernel,
     b: &Brep,
     picked: &[FaceId],
     drafted: &[Surface],
     draft: &Draft,
-) -> Result<Vec<FaceId>> {
-    Ok(full_rounds(k, b, picked, drafted, draft)?.1)
+) -> Result<FullRoundOutcomes> {
+    let (following, held) = full_rounds(k, b, picked, drafted, draft)?;
+    Ok(FullRoundOutcomes {
+        following: following.into_iter().map(|(f, _)| f).collect(),
+        held,
+    })
 }
 
 /// Each round face that follows and the surface it takes ([`full_round_followers`]).
 type Followers = Vec<(FaceId, Surface)>;
 
 /// [`full_round_followers`]'s followers, and the faces of the rounds a hole through their tip
-/// holds ([`full_rounds_held_by_holes`]).
+/// holds ([`full_round_outcomes`]).
 fn full_rounds(
     k: &Kernel,
     b: &Brep,
@@ -952,7 +968,7 @@ fn full_rounds(
 /// round a hole through its tip holds ([`holes_fit`]) puts its faces in `held`.
 #[allow(
     clippy::too_many_arguments,
-    reason = "the rounds a tip hole holds are gathered on the way, for Parting Draft to list"
+    reason = "the rounds a tip hole holds are gathered on the way, for full_round_outcomes"
 )]
 fn follow_round(
     k: &Kernel,

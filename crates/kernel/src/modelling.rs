@@ -664,15 +664,17 @@ pub fn draft_faces(b: &Body, faces: &[usize], neutral: &Plane, pull: Vec3, angle
     }
 }
 
-/// The faces of `b` (by number in its face order) of the full rounds that [`draft_faces`] of
-/// `faces` would leave as they are because a hole through their tip is wider than the drafted
-/// round (Parting Draft lists them). Read only.
+/// What [`draft_faces`] of `faces` would do with the full rounds beside them, read without
+/// drafting: the faces of `b` (by number in its face order) of the rounds that follow the
+/// drafted walls, then those of the rounds a hole through their tip keeps as they are (Parting
+/// Draft decides by it).
 ///
 /// # Errors
-/// A body the kernel can't read exactly; the kernel's refusal of the draft's arguments.
-pub fn draft_rounds_held_by_holes(b: &Body, faces: &[usize], neutral: &Plane, pull: Vec3, angle: f64) -> Result<Vec<usize>> {
+/// A body the kernel can't read exactly; the kernel's refusal of the draft's arguments; a stop
+/// ([`crate::KernelError::Stopped`]).
+pub fn draft_full_rounds(b: &Body, faces: &[usize], neutral: &Plane, pull: Vec3, angle: f64) -> Result<(Vec<usize>, Vec<usize>)> {
     match which(OpKind::Draft) {
-        Which::Solidcore => solidcraft_kernel_solidcore::draft_rounds_held_by_holes(b, faces, neutral, pull, angle),
+        Which::Solidcore => solidcraft_kernel_solidcore::draft_full_rounds(b, faces, neutral, pull, angle),
     }
 }
 
