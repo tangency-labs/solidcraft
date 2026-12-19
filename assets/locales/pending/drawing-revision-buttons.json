@@ -1,0 +1,82 @@
+{
+  "en": {
+    "cmd.drawing_revision": "Add Drawing Revision",
+    "cmd.drawing_revision_table": "Revision Table",
+    "help.drawing.revision": "Adds a revision row to the drawing, dated today, with Drawn the name you gave last time. Use it each time the drawing is changed and issued again.",
+    "help.drawing.revision_table": "Puts the drawing's revision table on this sheet. Use it to show the drawing's revision history.",
+    "revision.checked": "Checked",
+    "revision.date": "Date",
+    "revision.description": "Description",
+    "revision.drawn": "Drawn"
+  },
+  "ar": {
+    "cmd.drawing_revision": "إضافة مراجعة للرسم",
+    "cmd.drawing_revision_table": "جدول المراجعات",
+    "help.drawing.revision": "يضيف صف مراجعة إلى الرسم بتاريخ اليوم، وفي خانة الرسام الاسم الذي أدخلته آخر مرة. استخدمه كلما عُدل الرسم وأُصدر من جديد.",
+    "help.drawing.revision_table": "يضع جدول مراجعات الرسم على هذه الورقة. استخدمه لإظهار سجل مراجعات الرسم.",
+    "revision.checked": "دققه",
+    "revision.date": "التاريخ",
+    "revision.description": "الوصف",
+    "revision.drawn": "رسمه"
+  },
+  "de": {
+    "cmd.drawing_revision": "Zeichnungsrevision hinzufügen",
+    "cmd.drawing_revision_table": "Revisionstabelle",
+    "help.drawing.revision": "Fügt der Zeichnung eine Revisionszeile mit dem heutigen Datum hinzu, als Zeichner der zuletzt eingegebene Name. Verwenden Sie es bei jeder Änderung und Neuausgabe.",
+    "help.drawing.revision_table": "Setzt die Revisionstabelle der Zeichnung auf dieses Blatt. Damit ist der Revisionsverlauf der Zeichnung sichtbar.",
+    "revision.checked": "Geprüft",
+    "revision.date": "Datum",
+    "revision.description": "Beschreibung",
+    "revision.drawn": "Gezeichnet"
+  },
+  "he": {
+    "cmd.drawing_revision": "הוספת גרסת שרטוט",
+    "cmd.drawing_revision_table": "טבלת גרסאות",
+    "help.drawing.revision": "מוסיף לשרטוט שורת גרסה עם תאריך היום, ובשדה השרטט השם שהוזן בפעם הקודמת. השתמשו בו בכל פעם שהשרטוט משתנה ומונפק מחדש.",
+    "help.drawing.revision_table": "מציב את טבלת הגרסאות של השרטוט בגיליון זה. השתמשו בה כדי להציג את היסטוריית הגרסאות.",
+    "revision.checked": "נבדק ע״י",
+    "revision.date": "תאריך",
+    "revision.description": "תיאור",
+    "revision.drawn": "שורטט ע״י"
+  },
+  "ja": {
+    "cmd.drawing_revision": "図面改訂を追加",
+    "cmd.drawing_revision_table": "改訂表",
+    "help.drawing.revision": "今日の日付で図面に改訂行を追加します。作成者には前回入力した名前が入ります。図面を変更して再発行するたびに使います。",
+    "help.drawing.revision_table": "図面の改訂表をこのシートに置きます。図面の改訂履歴を示すときに使います。",
+    "revision.checked": "照査",
+    "revision.date": "日付",
+    "revision.description": "説明",
+    "revision.drawn": "作図"
+  },
+  "ko": {
+    "cmd.drawing_revision": "도면 개정 추가",
+    "cmd.drawing_revision_table": "개정 표",
+    "help.drawing.revision": "오늘 날짜로 도면에 개정 행을 추가합니다. 작성자에는 지난번에 입력한 이름이 들어갑니다. 도면을 바꿔 다시 발행할 때마다 사용합니다.",
+    "help.drawing.revision_table": "도면의 개정 표를 이 시트에 넣습니다. 도면의 개정 이력을 보여 줄 때 사용합니다.",
+    "revision.checked": "검토",
+    "revision.date": "날짜",
+    "revision.description": "설명",
+    "revision.drawn": "작도"
+  },
+  "vi": {
+    "cmd.drawing_revision": "Thêm sửa đổi bản vẽ",
+    "cmd.drawing_revision_table": "Bảng sửa đổi",
+    "help.drawing.revision": "Thêm một dòng sửa đổi vào bản vẽ, ghi ngày hôm nay, người vẽ là tên bạn nhập lần trước. Dùng mỗi lần bản vẽ được sửa và phát hành lại.",
+    "help.drawing.revision_table": "Đặt bảng sửa đổi của bản vẽ lên tờ này. Dùng để cho thấy lịch sử sửa đổi của bản vẽ.",
+    "revision.checked": "Người kiểm tra",
+    "revision.date": "Ngày",
+    "revision.description": "Mô tả",
+    "revision.drawn": "Người vẽ"
+  },
+  "zh": {
+    "cmd.drawing_revision": "添加图纸修订",
+    "cmd.drawing_revision_table": "修订表",
+    "help.drawing.revision": "为图纸添加一行修订，日期为今天，绘制人为上次填写的姓名。每次修改并重新发布图纸时使用。",
+    "help.drawing.revision_table": "把图纸的修订表放到这张图纸上。用它显示图纸的修订历史。",
+    "revision.checked": "校对",
+    "revision.date": "日期",
+    "revision.description": "说明",
+    "revision.drawn": "绘制"
+  }
+}
