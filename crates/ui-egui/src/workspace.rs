@@ -872,11 +872,14 @@ pub const SECTIONS: &[Section] = &[
             "joint.rigid_group",
             "assembly.constraint.create",
             "joint.limits",
+            "joint.gear",
+            "joint.rack_pinion",
             "joint.screw",
             "joint.cam",
             "joint.reach",
         ],
     },
+    // Shortcuts to the two motion links of a drivetrain. They stay in the JOINTS menu, their home.
     Section { tab: "ASSEMBLE", panel: "POWER TRANSMISSION", promoted: 2, ids: &["joint.gear", "joint.rack_pinion"] },
     Section {
         tab: "ASSEMBLE",
@@ -1282,8 +1285,8 @@ pub const RIBBON_LABELS: &[(&str, &str)] = &[
     ("inspect.section", "Section"),
     ("inspect.socket_reach", "Socket Reach"),
     ("inspect.zebra", "Zebra"),
-    ("joint.rack_pinion", "Rack"),
     ("joint.as_built", "As-Built"),
+    ("joint.rack_pinion", "Rack & Pinion"),
     ("material.assign", "Material"),
     // The drawing's Annotate tab says Note; the model's says the same.
     ("note.add", "Note"),
@@ -2729,16 +2732,16 @@ mod tests {
 
     #[test]
     fn gear_links_have_their_own_power_transmission_section() {
-        let specs = solidcraft_engine::command_specs();
+        let specs = solidcraft_engine_app::command_specs();
         let (commands, promoted) = layout("ASSEMBLE", "POWER TRANSMISSION", &specs).unwrap();
         assert_eq!(promoted, 2);
         assert_eq!(commands.iter().map(|command| command.id).collect::<Vec<_>>(), ["joint.gear", "joint.rack_pinion"]);
-        assert!(!layout("ASSEMBLE", "JOINTS", &specs).unwrap().0.iter().any(|command| matches!(command.id, "joint.gear" | "joint.rack_pinion")));
-
+        let joints = layout("ASSEMBLE", "JOINTS", &specs).unwrap().0;
         for id in ["joint.gear", "joint.rack_pinion"] {
-            let command = solidcraft_engine::find_command(id).unwrap();
-            assert_eq!(destination(command), Some(("ASSEMBLE", "POWER TRANSMISSION")));
-            assert_eq!(legacy_destination("SOLID", "ASSEMBLE", id), Some(("ASSEMBLE", "POWER TRANSMISSION")));
+            assert!(joints.iter().any(|command| command.id == id), "{id} stays in the Joints menu");
+            // Saved toolbars and command search keep the home they had.
+            assert_eq!(destination(solidcraft_engine::find_command(id).unwrap()), Some(("ASSEMBLE", "JOINTS")));
+            assert_eq!(legacy_destination("SOLID", "ASSEMBLE", id), Some(("ASSEMBLE", "JOINTS")));
         }
     }
 
