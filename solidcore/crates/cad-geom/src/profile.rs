@@ -1402,8 +1402,8 @@ const INTEGRAL_BUDGET: usize = 1 << 16;
 /// the parameter alone needs ever finer steps at the ends. A part is kept when its 5-point
 /// Gauss–Legendre rule and its halves' agree within `1e-13 · scale` plus `1e-12` of their size
 /// (`scale` that of the integral: the reach for a length, its square for an area term). `None`
-/// when a part is still unsettled 100 halvings down or `budget` rules are spent: the sum is not
-/// trusted then, and the caller says what to do.
+/// when a part is still unsettled 100 halvings down or would take the rules spent past `budget`:
+/// the sum is not trusted then, and the caller says what to do.
 ///
 /// [`rational_piece::halves`]: crate::rational_piece::halves
 fn integrate_pieces(
@@ -1420,12 +1420,15 @@ fn integrate_pieces(
     let mut stack = vec![(start, rule(&start), 0u8)];
     let (mut sum, mut spent) = (0.0, 1usize);
     while let Some((piece, whole, depth)) = stack.pop() {
+        if spent + 2 > budget {
+            return None;
+        }
         let (a, b) = crate::rational_piece::halves(&piece)?;
         let (left, right) = (rule(&a), rule(&b));
         spent += 2;
         if (left + right - whole).abs() <= 1e-13 * scale + 1e-12 * (left.abs() + right.abs()) {
             sum += left + right;
-        } else if depth >= 100 || spent >= budget {
+        } else if depth >= 100 {
             return None;
         } else {
             stack.push((a, left, depth + 1));
@@ -1624,10 +1627,10 @@ pub(crate) mod tests {
     /// 1e6, 1e-6, 1e-6. The middle weight holds the curve at (10, 0) for all but slivers of its
     /// parameter at each end, so it runs from (0, 10) to about (10, 0) and on to (30, 30): its
     /// length is past √200 + √1300 = 50.1976… less a hair, where halving the parameter ran out of
-    /// budget at 36.06. Checked against the length and the shoelace sum of its polyline at 1e-7
-    /// (chords within 1e-7 of the curve: a chord is shorter than its arc, by a tiny fraction of
-    /// 1e-7 each, and the area between them is at most ⅔ · 1e-7 times the chord's length).
-    fn spiked() -> Seg2 {
+    /// budget at 36.06. Checked against the length and the shoelace sum of its polyline at 1e-5
+    /// (under 4096 chords, each within 1e-5 of the curve: a chord is no longer than its arc, and
+    /// the area between them is at most ⅔ · 1e-5 times the chord's length, 3.4e-4 in all).
+    pub(crate) fn spiked() -> Seg2 {
         let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
         p[..4].copy_from_slice(&[
             Vec2::new(0.0, 10.0),
@@ -1649,17 +1652,17 @@ pub(crate) mod tests {
             length > 50.19 && length < 200f64.sqrt() + 1300f64.sqrt() + 1e-6,
             "{length}"
         );
-        let pts = s.polyline(1e-7);
-        assert!(pts.len() < 1 << 16, "{}", pts.len());
+        let pts = s.polyline(1e-5);
+        assert!(pts.len() < 4096, "{}", pts.len());
         let chordal: f64 = pts.windows(2).map(|x| x[0].dist(x[1])).sum();
         let shoelace: f64 = pts.windows(2).map(|x| 0.5 * x[0].cross(x[1])).sum();
         assert!(
-            (s.length() - chordal).abs() < 1e-6,
+            (0.0..1e-4).contains(&(s.length() - chordal)),
             "{} {chordal}",
             s.length()
         );
         assert!(
-            (s.area_term() - shoelace).abs() < 1e-5,
+            (s.area_term() - shoelace).abs() < 5e-4,
             "{} {shoelace}",
             s.area_term()
         );
@@ -1668,9 +1671,9 @@ pub(crate) mod tests {
     /// Pieces of degree 3 to 9 with controls in ±100 and weights anywhere in 1e-12…1e12 (200 of
     /// them, drawn by a fixed linear congruential sequence) each settle their length and area
     /// term within a sixteenth of the budget, and the length is at least that of the polyline at
-    /// 1e-6 of the reach (inscribed in the curve, so no longer) and at most 1e-5 of the reach
-    /// more (each chord within 1e-6 of the reach of its arc). With a budget of 8 rules a piece
-    /// that needs more is not trusted: `None`, not a sum.
+    /// 1e-5 of the reach (inscribed in the curve, so no longer) and at most 1e-4 of the reach
+    /// more (each chord within 1e-5 of the reach of its arc). With a budget of 8 rules a piece
+    /// that needs more is not trusted: `None`, not a sum, and no more than 8 rules are spent.
     #[test]
     fn the_piece_integral_converges_across_the_weight_range() {
         let mut state = 0x2545_f491_4f6c_dd1d_u64;
@@ -1698,19 +1701,22 @@ pub(crate) mod tests {
                 panic!("case {case}: {s:?}");
             };
             let chordal: f64 = s
-                .polyline(1e-6 * r)
+                .polyline(1e-5 * r)
                 .windows(2)
                 .map(|x| x[0].dist(x[1]))
                 .sum();
             assert!(
-                (-1e-9 * r..1e-5 * r).contains(&(length - chordal)),
+                (-1e-9 * r..1e-4 * r).contains(&(length - chordal)),
                 "case {case}: {length} {chordal} {s:?}"
             );
         }
-        assert_eq!(
-            integrate_pieces(&spiked(), 1.0, 8, |s, t| s.derivative(t).len()),
-            None
-        );
+        let calls = std::cell::Cell::new(0usize);
+        let counted = integrate_pieces(&spiked(), 1.0, 8, |s, t| {
+            calls.set(calls.get() + 1);
+            s.derivative(t).len()
+        });
+        assert_eq!(counted, None);
+        assert!(calls.get() <= 8 * GL5.len(), "{}", calls.get());
     }
 
     fn square(x: f64, y: f64, size: f64) -> Loop2 {

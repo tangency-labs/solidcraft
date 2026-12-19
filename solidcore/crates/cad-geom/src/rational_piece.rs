@@ -476,8 +476,9 @@ fn sign_changes(c: &[f64]) -> usize {
 /// The parameters in (0, 1) where the polynomial with Bernstein coefficients `c` changes sign,
 /// ascending: each interval is halved (its coefficients split by de Casteljau) until its
 /// coefficients change sign once, which holds one root, then halved in its parameter on the sign
-/// of [`bernstein_at`] to the last bit. A cluster still showing more changes 52 halvings down, or
-/// a polynomial that is 0 throughout, gives the cluster's middle or nothing.
+/// of [`bernstein_at`] to the last bit; a split that lands on a root keeps it. A cluster still
+/// showing more changes 52 halvings down, or a polynomial that is 0 throughout, gives the
+/// cluster's middle or nothing.
 fn bernstein_roots(c: &[f64]) -> Vec<f64> {
     let mut out = Vec::new();
     let mut stack = vec![(0.0, 1.0, c.to_vec(), 0u8)];
@@ -513,6 +514,10 @@ fn bernstein_roots(c: &[f64]) -> Vec<f64> {
             _ => {
                 let mid = 0.5 * (lo + hi);
                 let (left, right) = bernstein_halves(&coefficients);
+                // A root exactly at the split is an end of both halves, which neither counts.
+                if left.last().is_some_and(|x| *x == 0.0) {
+                    out.push(mid);
+                }
                 stack.push((mid, hi, right, depth + 1));
                 stack.push((lo, mid, left, depth + 1));
             }
@@ -526,10 +531,10 @@ fn bernstein_roots(c: &[f64]) -> Vec<f64> {
 /// weights `w`, whose end is taken as `end` (the start of the next segment of its loop). As for
 /// any segment of a loop, the piece is taken in parts along which y only rises or only falls, each
 /// holding its lower end and not its upper one, so a ray through a corner counts once. Everything
-/// is read in the Bernstein form, where weights far apart in size do not cancel (#34064): the
-/// parts end where [`slope_along`] `+y` changes sign ([`bernstein_roots`]); a part crossing the
-/// ray's level holds one root of `Σ wᵢ (yᵢ − q.y) Bᵢ`, which has the sign of `y − q.y` (the weight
-/// sum is positive), found by halving on [`bernstein_at`]; and x there is [`point_at`].
+/// is read in the Bernstein form, where weights far apart in size do not cancel (#34064), and each
+/// half of the piece from its own end ([`half_crossings`]): weights far apart can crowd the curve
+/// into the last 1e-13 of the parameter, where `t` near 1 keeps only a few digits of `1 − t` and
+/// `1 − t` keeps them all. The count does not depend on which way a part is read.
 pub fn ray_crossings(
     n: u8,
     p: &[Vec2; MAX_BEZIER_CTRL],
@@ -537,21 +542,35 @@ pub fn ray_crossings(
     end: Vec2,
     q: Vec2,
 ) -> usize {
-    let k = degree(n) + 1;
+    let (mid, left, mut right) = casteljau(&homogeneous(n, p, w), 0.5);
+    right.reverse();
+    let (first, middle) = (p.first().copied().unwrap_or(end), project(mid));
+    half_crossings(&left, first, middle, q) + half_crossings(&right, end, middle, q)
+}
+
+/// [`ray_crossings`] of the piece over homogeneous controls `h`, its start taken as `first` and its
+/// end as `last`: its parts end where [`slope_along`] `+y` changes sign ([`bernstein_roots`]); a
+/// part crossing the ray's level holds one root of `Σ wᵢ (yᵢ − q.y) Bᵢ`, which has the sign of
+/// `y − q.y` (the weight sum is positive), found by halving on [`bernstein_at`]; and x there is
+/// [`point_at`]. 0 for controls that make no piece.
+fn half_crossings(h: &[Homogeneous], first: Vec2, last: Vec2, q: Vec2) -> usize {
+    let Some(Seg2::Rational { n, p, w }) = from_homogeneous(h) else {
+        return 0;
+    };
     let counts = |y0: f64, y1: f64| (y0 > q.y) != (y1 > q.y);
     let at = |t: f64| match t {
-        t if t <= 0.0 => p.first().copied().unwrap_or(end),
-        t if t >= 1.0 => end,
-        t => point_at(n, p, w, t),
+        t if t <= 0.0 => first,
+        t if t >= 1.0 => last,
+        t => point_at(n, &p, &w, t),
     };
     let level: Vec<f64> = p
         .iter()
-        .zip(w)
-        .take(k)
-        .map(|(c, wi)| wi * (c.y - q.y))
+        .zip(&w)
+        .take(h.len())
+        .map(|(c, k)| k * (c.y - q.y))
         .collect();
     let mut stops = vec![0.0];
-    stops.extend(bernstein_roots(&slope_along(n, p, w, Vec2::Y).0));
+    stops.extend(bernstein_roots(&slope_along(n, &p, &w, Vec2::Y).0));
     stops.push(1.0);
     stops
         .windows(2)
@@ -904,7 +923,8 @@ mod tests {
     /// Ray crossings read in the Bernstein form match dense sampling: the review's degree-9 piece
     /// (controls (i, i² mod 7), weights 1e6 then 1e-6), whose power basis put a crossing on the
     /// ray from (8.9, 3.7) where there is none, and a degree-5 piece with weights 1 to 1e9 that
-    /// winds up and down; each read from a grid of ray origins at levels no control sits on.
+    /// winds up and down, and [`dipped`]; each read from a grid of ray origins at levels no control
+    /// sits on.
     #[test]
     fn ray_crossings_match_dense_sampling() {
         let mut nine = ([Vec2::ZERO; MAX_BEZIER_CTRL], [1e-6; MAX_BEZIER_CTRL]);
@@ -926,7 +946,8 @@ mod tests {
             Vec2::new(15.0, 3.0),
         ]);
         five.1[..6].copy_from_slice(&[1.0, 1e3, 1.0, 1e9, 1e-3, 1.0]);
-        for (n, (p, w)) in [(9u8, nine), (5, five)] {
+        let dip = dipped();
+        for (n, (p, w)) in [(9u8, nine), (5, five), (4, dip)] {
             let end = p[usize::from(n)];
             let mut ts: Vec<f64> = (0..=200_000).map(|i| f64::from(i) / 200_000.0).collect();
             ts.extend((1..20_000).map(|i| f64::from(i) / 2e6));
@@ -934,8 +955,8 @@ mod tests {
             ts.sort_by(f64::total_cmp);
             let samples: Vec<(f64, Vec2)> =
                 ts.iter().map(|t| (*t, point_at(n, &p, &w, *t))).collect();
-            for py in [-2.3, 0.7, 1.9, 2.45, 3.7, 3.85, 5.3] {
-                for px in [-1.0, 2.1, 5.5, 8.0, 8.5, 8.9, 9.05, 11.3, 14.7] {
+            for py in [-2.3, 0.25, 0.7, 1.9, 2.45, 3.7, 3.85, 5.3] {
+                for px in [-1.0, 2.0, 2.1, 5.5, 8.0, 8.5, 8.9, 9.05, 11.3, 14.7] {
                     let q = Vec2::new(px, py);
                     assert_eq!(
                         ray_crossings(n, &p, &w, end, q),
@@ -945,5 +966,52 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The review's degree-4 piece: x controls 0…4, y controls 0, 1, −2, 1, 0, weights 1, 2, 1, 2,
+    /// 1. It is symmetric about x = 2, where (t = ½, Bernstein values 1, 4, 6, 4, 1 over 16) y is
+    /// (8 − 12 + 8) / (1 + 8 + 6 + 8 + 1) = 1/6, and y turns there: an exact root of its slope at
+    /// the middle of the parameter, where a split of its coefficients lands.
+    fn dipped() -> ([Vec2; MAX_BEZIER_CTRL], [f64; MAX_BEZIER_CTRL]) {
+        let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        for (i, (y, k)) in [(0.0, 1.0), (1.0, 2.0), (-2.0, 1.0), (1.0, 2.0), (0.0, 1.0)]
+            .into_iter()
+            .enumerate()
+        {
+            p[i] = Vec2::new(i as f64, y);
+            w[i] = k;
+        }
+        (p, w)
+    }
+
+    /// [`dipped`] rises past ¼, dips to 1/6 at x = 2 and rises past ¼ again before falling to 0:
+    /// a ray from (2, ¼) crosses it twice to its right (x > 2), mirrors of the two crossings to its
+    /// left; a ray from (2, 0.1), below the dip, crosses only its falling end (at x > 2). Both are
+    /// even and odd as the closed loop needs; the turn at the split must be a stop for either.
+    #[test]
+    fn a_turn_where_the_coefficients_split_is_a_stop() {
+        let (p, w) = dipped();
+        assert!((point_at(4, &p, &w, 0.5) - Vec2::new(2.0, 1.0 / 6.0)).len() < 1e-15);
+        assert_eq!(ray_crossings(4, &p, &w, p[4], Vec2::new(2.0, 0.25)), 2);
+        assert_eq!(ray_crossings(4, &p, &w, p[4], Vec2::new(2.0, 0.1)), 1);
+    }
+
+    /// The review's crowded end: controls (0, 0), (1, 0), (2, 0), (3, 1), weights 1, 1, 1, 1e-12.
+    /// y rises all along; at the level ½ the last control holds half the weight sum and the others,
+    /// with x at most 2, the rest, so x there is at most (2 + 3) / 2 = 2.5, and at least 2.49 (the
+    /// others' weight sits almost all on (2, 0) so close to the end). A ray from x = 2.50001 misses
+    /// it and one from 2.49 crosses it, though the crossing is 3e-13 from the end of the parameter.
+    #[test]
+    fn a_crossing_crowded_at_the_end_is_read_from_that_end() {
+        let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        p[..4].copy_from_slice(&[
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(2.0, 0.0),
+            Vec2::new(3.0, 1.0),
+        ]);
+        w[..4].copy_from_slice(&[1.0, 1.0, 1.0, 1e-12]);
+        assert_eq!(ray_crossings(3, &p, &w, p[3], Vec2::new(2.50001, 0.5)), 0);
+        assert_eq!(ray_crossings(3, &p, &w, p[3], Vec2::new(2.49, 0.5)), 1);
     }
 }
