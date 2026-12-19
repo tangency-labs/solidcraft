@@ -119,15 +119,26 @@ struct Followed {
 
 /// Which parts of `parts` touch and have no weld between them. `reach` is how far apart two parts
 /// may be and still count as a joint ([`DEFAULT_REACH_MM`] unless the caller gives its own);
-/// `excluded` are pairs that are meant to have no weld, by name in either order. Nothing is built
+/// `excluded` are pairs that are meant to have no weld, matched by name in either order;
+/// `selected`, when given, limits the reported pairs and parts (the welds are still followed
+/// against every part, so a weld that names an unselected part keeps building). Nothing is built
 /// on the design: the welds are followed on the parts as they are, in place, and nothing is saved.
 pub fn unwelded(
     parts: &[&ModelBody],
     welds: &[WeldRecord],
     reach: f64,
     excluded: &BTreeSet<[String; 2]>,
+    selected: Option<&BTreeSet<String>>,
     sealed: bool,
 ) -> Result<WeldUnwelded, String> {
+    let excluded: BTreeSet<[String; 2]> = excluded
+        .iter()
+        .map(|p| {
+            let mut pair = p.clone();
+            pair.sort();
+            pair
+        })
+        .collect();
     let mut report = WeldUnwelded::default();
     for part in parts {
         if part.body.is_mesh() {
@@ -155,6 +166,7 @@ pub fn unwelded(
     // finder cannot read is reported on its own, so the rest still comes back.
     let mut joints: Vec<(usize, usize, PickedJoint)> = Vec::new();
     let mut failed: BTreeSet<usize> = BTreeSet::new();
+    let mut reduced: BTreeSet<usize> = BTreeSet::new();
     match find_joints_among(&bodies, reach) {
         Ok(found) => {
             for picked in found {
@@ -167,6 +179,10 @@ pub fn unwelded(
                 for &j in exact.iter().skip(a + 1) {
                     match find_joints([&parts[i].body, &parts[j].body], reach) {
                         Ok(found) => {
+                            if !found.is_empty() {
+                                reduced.insert(i);
+                                reduced.insert(j);
+                            }
                             for joint in found {
                                 joints.push((i, j, PickedJoint { parts: [0, 1], joint, stretch: None, contact: None }));
                             }
@@ -181,6 +197,17 @@ pub fn unwelded(
             for i in failed {
                 if !report.unchecked.iter().any(|u| u.name == parts[i].name) {
                     report.unchecked.push(UncheckedPart { name: parts[i].name.clone(), reason: "the joint finder cannot read this part".into() });
+                }
+            }
+            // The pairwise fallback runs without the other parts clipping the runs, so such a
+            // pair is reported as unchecked too: a reduced-coverage reply is never mistaken for a
+            // fully inspected one.
+            for i in reduced {
+                if !report.unchecked.iter().any(|u| u.name == parts[i].name) {
+                    report.unchecked.push(UncheckedPart {
+                        name: parts[i].name.clone(),
+                        reason: "the joints from this part were found without the other parts clipping them".into(),
+                    });
                 }
             }
         }
@@ -252,6 +279,10 @@ pub fn unwelded(
             if excluded_pair(*i, *j) {
                 continue;
             }
+            // A pair with no weld that joins it is in `unwelded`, never in `unsealed`.
+            if !followed.iter().any(|w| w.status == "built" && !w.tack && w.touched.contains(i) && w.touched.contains(j)) {
+                continue;
+            }
             let welded = followed.iter().any(|w| {
                 w.status == "built"
                     && !w.tack
@@ -271,6 +302,18 @@ pub fn unwelded(
                 });
             }
         }
+    }
+
+    // The parts named in `selected`, when given: the welds were followed against every part, so
+    // only what is reported is cut down.
+    if let Some(selected) = selected {
+        report.unwelded.retain(|p| p.parts.iter().all(|n| selected.contains(n)));
+        report.unchecked.retain(|u| selected.contains(&u.name));
+        report.unsealed.retain(|s| s.parts.iter().all(|n| selected.contains(n)));
+        for group in &mut report.groups {
+            group.retain(|n| selected.contains(n));
+        }
+        report.groups.retain(|g| !g.is_empty());
     }
     Ok(report)
 }
@@ -307,8 +350,10 @@ fn spot_sheets(settings: &WeldSettings, parts: &[&ModelBody]) -> BTreeSet<usize>
     let mut below: BTreeSet<usize> = named.iter().copied().collect();
     if named.is_empty() {
         for at in places {
+            // The builder accepts at most the first two sheets of the stack it finds under a
+            // place, so a separate sheet below them is not joined by the spot.
             if let Some(found) = found_below(top, at, parts) {
-                below.extend(found);
+                below.extend(found.into_iter().take(2));
             }
         }
     }
@@ -319,11 +364,16 @@ fn spot_sheets(settings: &WeldSettings, parts: &[&ModelBody]) -> BTreeSet<usize>
 /// on one of its two faces, on the part that face belongs to.
 fn covers(settings: &WeldSettings, i: usize, j: usize, joint: &FoundJoint, parts: &[&ModelBody]) -> bool {
     let on_part = |part: usize, pick: &WeldPick| pick.body.as_deref() == Some(parts[part].name.as_str());
-    let faces = joint.faces;
-    settings.picks.values().flatten().any(|pick| {
-        (pick.edge.is_some() && joint.edge.1 == pick.index.unwrap_or(usize::MAX) && on_part(if joint.edge.0 == 0 { i } else { j }, pick))
-            || pick.face.is_some()
-                && faces.iter().any(|face| face.face == pick.index.unwrap_or(usize::MAX) && on_part(if face.part == 0 { i } else { j }, pick))
+    // One shared face is not enough: the joint on the far side of a tee shares its supporting
+    // face with the covered one, so every face of the joint must be picked.
+    let picks = settings.picks.values().flatten();
+    let edge = picks
+        .clone()
+        .any(|pick| pick.edge.is_some() && joint.edge.1 == pick.index.unwrap_or(usize::MAX) && on_part(if joint.edge.0 == 0 { i } else { j }, pick));
+    edge || joint.faces.iter().all(|face| {
+        picks
+            .clone()
+            .any(|pick| pick.face.is_some() && face.face == pick.index.unwrap_or(usize::MAX) && on_part(if face.part == 0 { i } else { j }, pick))
     })
 }
 

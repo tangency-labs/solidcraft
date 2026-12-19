@@ -393,17 +393,20 @@ fn unwelded(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "weld.unwelded";
     let params: WeldUnweldedParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
     let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
-    let parts: Vec<&solidcraft_doc::ModelBody> = match &params.bodies {
+    // The welds are followed against every part: picking parts to report on must not make another
+    // weld's operand disappear from the follower.
+    let selected: Option<std::collections::BTreeSet<String>> = match &params.bodies {
         Some(names) => {
-            let mut parts = Vec::new();
             for name in names {
-                let body = state.body(name).ok_or_else(|| bad(CMD, format!("body `{name}` does not exist")))?;
-                parts.push(body);
+                if state.body(name).is_none() {
+                    return Err(bad(CMD, format!("body `{name}` does not exist")));
+                }
             }
-            parts
+            Some(names.iter().cloned().collect())
         }
-        None => state.bodies.iter().collect(),
+        None => None,
     };
+    let parts: Vec<&solidcraft_doc::ModelBody> = state.bodies.iter().collect();
     let mut excluded = std::collections::BTreeSet::new();
     for [a, b] in params.exclude_pairs.unwrap_or_default() {
         if state.body(&a).is_none() {
@@ -420,7 +423,8 @@ fn unwelded(s: &mut Session, p: &Value) -> Result<Value> {
     if !reach.is_finite() || reach < 0. {
         return Err(bad(CMD, "reach must be a finite length in mm"));
     }
-    let report = solidcraft_doc::weld_unwelded::unwelded(&parts, &s.doc.welds, reach, &excluded, params.sealed).map_err(|e| bad(CMD, e))?;
+    let report =
+        solidcraft_doc::weld_unwelded::unwelded(&parts, &s.doc.welds, reach, &excluded, selected.as_ref(), params.sealed).map_err(|e| bad(CMD, e))?;
     let pair_of = |pair: &[String; 2]| [pair[0].clone(), pair[1].clone()];
     let out = WeldUnwelded {
         unwelded: report
