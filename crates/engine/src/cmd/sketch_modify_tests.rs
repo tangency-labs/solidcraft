@@ -4347,6 +4347,21 @@ fn an_ellipse_given_a_minor_point_and_a_minor_radius_that_disagree_is_refused() 
     let err =
         s.execute("sketch.ellipse", &json!({"center": [60, 0], "major": [70, 0], "minor": [60, 4.01], "minor_radius": 4})).unwrap_err().to_string();
     assert!(err.contains("minor radius 4.01"), "{err}");
+    // A point at the major end, where the radius cannot be read off it, is still checked against the
+    // given radius: [9.999999999999, 1.788854381999832e-6] lies on the radius-4 ellipse (it drew
+    // before the agreement check was added), [10, 1] does not.
+    run(
+        &mut s,
+        "sketch.ellipse",
+        json!({"center": [0, 80], "major": [10, 80], "minor": [9.999999999999, 80.000001788854381999832], "minor_radius": 4}),
+    );
+    assert_eq!(profiles(&s).len(), 3);
+    let err = s
+        .execute("sketch.ellipse", &json!({"center": [0, 120], "major": [10, 120], "minor": [10, 121], "minor_radius": 4}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("disagree") && err.contains("at its end"), "{err}");
+    assert_eq!(profiles(&s).len(), 3);
 }
 
 /// An ellipse comes with its major and minor axes as construction lines through its centre.
