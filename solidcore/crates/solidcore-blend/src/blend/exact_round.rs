@@ -1522,5 +1522,7 @@ pub fn is_plane(surface: &Surface) -> bool {
     Plane::of(surface).is_some()
 }
 
+pub mod chain;
+
 #[cfg(test)]
 mod tests;
