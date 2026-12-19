@@ -578,9 +578,21 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
             while cs.get(i).is_some_and(|(_, c)| c.is_alphanumeric() || *c == '_') {
                 i += 1;
             }
-            // Only .x and .y select sketch coordinates. Keep those as member tokens
-            // even outside sketches. A qualified parameter is one identifier and one
-            // source span for lookup, dependency scans and reference rewrites.
+            // A name of a linked design's (`head::mount`, #34665, the `alias::name` of #33407): the
+            // alias and the name are one name, read from what the link keeps.
+            while cs.get(i).is_some_and(|(_, c)| *c == ':')
+                && cs.get(i + 1).is_some_and(|(_, c)| *c == ':')
+                && cs.get(i + 2).is_some_and(|(_, c)| c.is_alphabetic() || *c == '_')
+            {
+                i += 2;
+                while cs.get(i).is_some_and(|(_, c)| c.is_alphanumeric() || *c == '_') {
+                    i += 1;
+                }
+            }
+            // Only .x, .y and .z select a point's coordinates (.z only a named point's or datum's,
+            // #34665). Keep those as member tokens even outside sketches. A qualified parameter is
+            // one identifier and one source span for lookup, dependency scans and reference
+            // rewrites.
             let first_end = i;
             let mut leaf = st;
             while cs.get(i).is_some_and(|(_, c)| *c == '.') && cs.get(i + 1).is_some_and(|(_, c)| c.is_alphabetic() || *c == '_') {
@@ -591,7 +603,7 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
                 }
             }
             let id = |a, b| (Tok::Id(s.get(at(a)..at(b)).unwrap_or_default().to_string()), at(a), at(b));
-            if leaf != st && matches!(s.get(at(leaf)..at(i)), Some("x" | "y")) {
+            if leaf != st && matches!(s.get(at(leaf)..at(i)), Some("x" | "y" | "z")) {
                 out.push(id(st, first_end));
                 let mut dot = first_end;
                 while dot < i {
@@ -759,7 +771,8 @@ pub fn references(s: &str) -> Vec<String> {
     out
 }
 
-/// [`references`], worked out.
+/// [`references`], worked out. A point's coordinate (`mount.x`) is one name, with its dots: the
+/// value a named point or datum publishes (#34665).
 fn scan_references(s: &str) -> Vec<String> {
     let Ok(toks) = lex(s) else { return Vec::new() };
     let mut out: Vec<String> = Vec::new();
@@ -771,7 +784,29 @@ fn scan_references(s: &str) -> Vec<String> {
             out.push(id.clone());
         }
     }
+    for (point, member) in scan_point_members(s) {
+        let name = format!("{point}.{member}");
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
     out
+}
+
+/// The coordinates a named point or datum publishes (#34665): `x`, `y` and `z`, in its part's
+/// frame.
+pub const COORDINATES: [&str; 3] = ["x", "y", "z"];
+
+/// The names a named point or datum `name` publishes its coordinates under: `name.x`, `name.y`
+/// and `name.z`.
+pub fn coordinate_names(name: &str) -> [String; 3] {
+    COORDINATES.map(|c| format!("{name}.{c}"))
+}
+
+/// The point or datum a published coordinate's name (`mount.x`, `head::mount.z`) is of, and the
+/// coordinate. `None` for a name without a dot.
+pub fn split_coordinate(name: &str) -> Option<(&str, &str)> {
+    name.rsplit_once('.')
 }
 
 /// The points an expression reads the coordinate of: the point's name and the coordinate
@@ -1019,10 +1054,11 @@ pub(crate) fn is_name_shaped(s: &str) -> bool {
     matches!(cs.next(), Some(c) if c.is_alphabetic() || c == '_') && cs.all(|c| c.is_alphanumeric() || c == '_')
 }
 
-/// The spelling of a parameter path. The two coordinate suffixes always
-/// belong to sketch points, independent of the contents of a design.
+/// The spelling of a parameter path. The coordinate suffixes always belong to points (`.x` and
+/// `.y` to sketch points, all three to named points and datums, #34665), independent of the
+/// contents of a design.
 pub(crate) fn parameter_path(s: &str) -> bool {
-    !s.ends_with(".x") && !s.ends_with(".y") && s.split('.').all(is_name_shaped)
+    !s.ends_with(".x") && !s.ends_with(".y") && !s.ends_with(".z") && s.split('.').all(is_name_shaped)
 }
 
 /// A value typed as a definition, `name = expression` (or `#name = expression`, #2371): the name
@@ -1279,9 +1315,6 @@ impl Parser<'_> {
     /// The coordinate of a point: a name with dots (`p1.x`, `l1.start.x`). The name before the
     /// last dot is the point; the one after it is the coordinate (`x` or `y`).
     fn coordinate(&mut self, first: String) -> Result<Value, DocError> {
-        let Some(members) = self.members else {
-            return Err(DocError::Expr("a point's coordinate is only available in a sketch point's expression".into()));
-        };
         let mut segments = vec![first];
         while matches!(self.peek(), Some(Tok::Op('.'))) {
             self.pos += 1;
@@ -1293,8 +1326,29 @@ impl Parser<'_> {
         let last = segments.len().saturating_sub(1);
         let member = segments.get(last).cloned().unwrap_or_default();
         let point = segments[..last].join(".");
-        members(&point, &member)
+        match self.members {
+            Some(members) => members(&point, &member),
+            None => published_coordinate(self.lookup, &point, &member),
+        }
     }
+}
+
+/// The coordinate `member` of the named point or datum `point` (#34665), as the design publishes
+/// it: the value of the name `point.member` (`mount.x`).
+pub fn published_coordinate(lookup: &dyn Fn(&str) -> Result<Value, DocError>, point: &str, member: &str) -> Result<Value, DocError> {
+    if !COORDINATES.contains(&member) {
+        return Err(DocError::Expr(format!("a point's coordinate is `x`, `y` or `z`, not `{member}` (in `{point}.{member}`)")));
+    }
+    let name = format!("{point}.{member}");
+    lookup(&name).map_err(|e| match e {
+        DocError::Expr(m) if m == format!("unknown parameter `{name}`") => DocError::Expr(match point.split_once("::") {
+            Some((alias, inner)) => format!(
+                "the design linked as `{alias}` has no named point or datum `{inner}` (or no linked component is named `{alias}`): `{name}` reads the coordinate of a point the linked design names"
+            ),
+            None => format!("no named point or datum `{point}`: `{name}` reads the coordinate of a point given a name"),
+        }),
+        e => e,
+    })
 }
 
 /// A unit-less number next to a value with these powers, in that value's default unit.
@@ -1860,6 +1914,8 @@ pub(crate) fn eval_params_uncached_with(
                 Read::Known(Err(DocError::Expr(format!("`{name}` has an error: {}", quoted_error(e)))))
             } else if let Some(def) = index.get(name.as_str()).copied() {
                 place.get(name.as_str()).map_or(Read::Open(def), |at| Read::Loop(*at))
+            } else if let Some((point, member)) = split_coordinate(&name) {
+                Read::Known(published_coordinate(&|n| Err(DocError::Expr(format!("unknown parameter `{n}`"))), point, member))
             } else {
                 Read::Known(Err(DocError::Expr(format!("unknown parameter `{name}`"))))
             };
@@ -2696,7 +2752,12 @@ mod tests {
         assert!(point_members(e).is_empty());
         assert_eq!(rename_reference(e, "width", "other"), e);
         let mixed = "servo.width + servo.x + line.start.y";
-        assert_eq!(references(mixed), ["servo.width"]);
+        // A point's coordinate is still read as the value a named point publishes (#34665), so it
+        // is a reference too, after the parameters, and never renamed as a parameter.
+        assert_eq!(references(mixed), ["servo.width", "servo.x", "line.start.y"]);
+        assert_eq!(references("mount.z + head::mount.z"), ["mount.z", "head::mount.z"]);
+        assert_eq!(point_members("mount.z"), [("mount".into(), "z".into())]);
+        assert!(definition("mount.z = 1").is_none(), "`.z` is a point's coordinate, never a parameter's name");
         assert_eq!(point_members(mixed), [("servo".into(), "x".into()), ("line.start".into(), "y".into())]);
         assert_eq!(rename_reference(mixed, "servo.width", "pcb.width"), "pcb.width + servo.x + line.start.y");
         let defs = [def("servo.width", "2.5 cm", "mm"), def("servo.mounting.hole", "1 mm", "mm"), def("answer", e, "mm")];

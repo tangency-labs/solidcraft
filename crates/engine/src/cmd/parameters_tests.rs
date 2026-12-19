@@ -2525,6 +2525,71 @@ fn feature_commands_read_bare_numbers_beside_a_parameter_as_the_rebuild_does() {
     }
 }
 
+/// #34665: a named sketch point and a construction point named like a parameter publish their
+/// place in the part, which features after them, and parameters, read as `name.x/.y/.z`.
+#[test]
+fn named_points_drive_later_features_and_follow_the_geometry() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "40 mm"}));
+    let sketch = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}))["sketch"].as_u64().unwrap();
+    let rect = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": ["w", 30]}));
+    let corner = rect["corners"]["top_right"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "parameters.name_point", json!({"sketch": sketch, "point": corner, "name": "corner"}));
+    // The extrusion after the sketch reads the corner's place.
+    run(&mut s, "solid.extrude", json!({"sketch": "Outline", "distance": "corner.x / 4", "body_name": "Block"}));
+    assert!(rel(volume(&mut s), 40.0 * 30.0 * 10.0) < 1e-9, "{}", volume(&mut s));
+    // A construction point at the block's top corner, named like a parameter.
+    run(&mut s, "construct.point.vertex", json!({"point": {"vertex": [40, 30, 10]}, "name": "top"}));
+    run(&mut s, "parameters.add", json!({"name": "height", "expression": "top.z"}));
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert_eq!(row(&list, "height")["value"].as_f64(), Some(10.0), "{list}");
+    assert_eq!(row(&list, "corner.y")["value"].as_f64(), Some(30.0), "the coordinates are listed, read-only: {list}");
+
+    // The geometry changes: everything that reads the corner follows.
+    run(&mut s, "parameters.change", json!({"name": "w", "expression": "60 mm"}));
+    assert!(rel(volume(&mut s), 60.0 * 30.0 * 15.0) < 1e-9, "{}", volume(&mut s));
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert_eq!(row(&list, "height")["value"].as_f64(), Some(15.0), "{list}");
+
+    // A name is unique, and the sketch's own dimensions cannot read its own named point.
+    let e = err(&mut s, "parameters.name_point", json!({"sketch": sketch, "point": rect["corners"]["top_left"], "name": "corner"}));
+    assert!(e.contains("already a point or datum named `corner`"), "{e}");
+    let e = err(&mut s, "construct.point.vertex", json!({"point": {"vertex": [0, 0, 10]}, "name": "corner"}));
+    assert!(e.contains("already a point or datum named `corner`"), "{e}");
+    // A construction point that expressions read keeps its name until they read another.
+    let e = err(&mut s, "timeline.rename", json!({"feature": "top", "name": "lid"}));
+    assert!(e.contains("`top.z`"), "{e}");
+    run(&mut s, "sketch.edit", json!({"sketch": "Outline"}));
+    let own = s
+        .execute("sketch.circle.center", &json!({"center": [10, 10], "radius": "corner.y / 6"}))
+        .map(|_| String::new())
+        .unwrap_or_else(|e| e.to_string());
+    let own = if own.is_empty() { s.execute("sketch.finish", &json!({})).map(|_| String::new()).unwrap_or_else(|e| e.to_string()) } else { own };
+    let failing: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(own.contains("circular reference") || failing.iter().any(|e| e.contains("circular reference")), "{own} {failing:?}");
+}
+
+/// #34665 with #11258: two components may each hold a construction point of the same name.
+/// Neither publishes its coordinates then, so `P.x` never reads the wrong one; a second `P` is
+/// refused only while expressions read the first one's.
+#[test]
+fn a_point_name_two_components_share_publishes_nothing_unless_it_is_read() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "A"}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [1, 0, 0]}, "name": "P"}));
+    run(&mut s, "parameters.add", json!({"name": "px", "expression": "P.x"}));
+    let list = run(&mut s, "parameters.list", json!({}));
+    assert_eq!(row(&list, "px")["value"].as_f64(), Some(1.0), "{list}");
+    run(&mut s, "component.create", json!({"name": "B", "parent": 0}));
+    let e = err(&mut s, "construct.point.vertex", json!({"point": {"point": [2, 0, 0]}, "name": "P"}));
+    assert!(e.contains("already a point or datum named `P`") && e.contains("expressions read them"), "{e}");
+    run(&mut s, "parameters.delete", json!({"name": "px"}));
+    run(&mut s, "construct.point.vertex", json!({"point": {"point": [2, 0, 0]}, "name": "P"}));
+    let e = err(&mut s, "parameters.add", json!({"name": "px", "expression": "P.x"}));
+    assert!(e.contains("`P`"), "{e}");
+}
+
 #[test]
 fn parameter_group_paths_drive_geometry_and_survive_history() {
     let mut s = Session::default();

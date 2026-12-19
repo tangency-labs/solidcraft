@@ -218,6 +218,11 @@ pub struct SPoint {
     /// Not saved when false, so a design without one is written as it was.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub construction: bool,
+    /// A name of the user's (`mount`), as a parameter has one: expressions anywhere in the design
+    /// read the point's coordinates in its part's frame as `mount.x`, `mount.y` and `mount.z`
+    /// (#34665). Not saved when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
 }
 
 /// The expressions of a point placed by parameters, over the design's parameters; a coordinate
@@ -1290,7 +1295,8 @@ impl Sketch {
 
     pub fn new() -> Self {
         Sketch {
-            points: vec![SPoint { id: "origin".into(), pos: Vec2::ZERO, fixed: true, link: None, exprs: None, construction: false }].into(),
+            points: vec![SPoint { id: "origin".into(), pos: Vec2::ZERO, fixed: true, link: None, exprs: None, construction: false, name: None }]
+                .into(),
             curves: SharedVec::default(),
             constraints: Vec::new(),
             patterns: Vec::new(),
@@ -1477,7 +1483,7 @@ impl Sketch {
             return Err(SketchError::TooLarge);
         }
         let id = self.new_id(id, "p", taken)?;
-        self.points.push(SPoint { id, pos: p, fixed: false, link: None, exprs: None, construction: false });
+        self.points.push(SPoint { id, pos: p, fixed: false, link: None, exprs: None, construction: false, name: None });
         Ok(self.points.len() - 1)
     }
 
@@ -3406,6 +3412,16 @@ impl Sketch {
         }
         let (cid, role) = r.rsplit_once('.')?;
         Self::curve_point(self.curves.get(self.curve_index(cid)?)?, role)
+    }
+
+    /// The points with a name of the user's (#34665): (index, name), in the sketch's order.
+    pub fn named_points(&self) -> impl Iterator<Item = (usize, &str)> {
+        self.points.iter().enumerate().filter_map(|(i, p)| p.name.as_deref().map(|n| (i, n)))
+    }
+
+    /// The point named `name` by the user (#34665), not by its id.
+    pub fn point_named(&self, name: &str) -> Option<usize> {
+        self.named_points().find(|(_, n)| *n == name).map(|(i, _)| i)
     }
 
     /// The point a reference names, read as [`Sketch::resolve_point`] reads it. A point that a

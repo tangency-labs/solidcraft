@@ -17,8 +17,8 @@ use crate::schema::parameters::{
     ParamCommentParams, ParamCommented, ParamDeleted, ParamDrivenNamed, ParamExportParams, ParamExportResult, ParamFavoriteParams, ParamFavorited,
     ParamGraphParams, ParamGraphResult, ParamGroupAssign, ParamGroupAssigned, ParamGroupCreate, ParamGroupDelete, ParamGroupDeleted,
     ParamGroupRename, ParamGroupSaved, ParamImportParams, ParamImportResult, ParamListParams, ParamListResult, ParamMoveParams, ParamMoved,
-    ParamNameDrivenParams, ParamNameParams, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams, ParamUsersResult, ParameterGroup,
-    ParameterRow, ParameterUser, SwitchedFeature,
+    ParamNameDrivenParams, ParamNameParams, ParamNamePointParams, ParamPointNamed, ParamRename, ParamRenameParams, ParamRenamed, ParamUsersParams,
+    ParamUsersResult, ParameterGroup, ParameterRow, ParameterUser, SwitchedFeature,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -28,6 +28,7 @@ const RENAME_CONTRACT: TypedContract<ParamRenameParams> = TypedContract::new();
 const NAME_CONTRACT: TypedContract<ParamNameParams> = TypedContract::new();
 const COMMENT_CONTRACT: TypedContract<ParamCommentParams> = TypedContract::new();
 const NAME_DRIVEN_CONTRACT: TypedContract<ParamNameDrivenParams> = TypedContract::new();
+const NAME_POINT_CONTRACT: TypedContract<ParamNamePointParams> = TypedContract::new();
 const FAVORITE_CONTRACT: TypedContract<ParamFavoriteParams> = TypedContract::new();
 const MOVE_CONTRACT: TypedContract<ParamMoveParams> = TypedContract::new();
 const CHANGE_CONTRACT: TypedContract<ParamChangeParams> = TypedContract::new();
@@ -127,6 +128,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&NAME_DRIVEN_CONTRACT)
         .output(output_schema_for::<ParamDrivenNamed>)
         .params("sketch: the sketch feature's id, constraint: a driven dimension's id that has no name, name: the parameter name to give it. The dimension then shows in Parameters, read-only, and other dimensions of its sketch can use it; use parameters.rename to change a name later"),
+    CommandSpec::new("parameters.name_point", "Name Point", crate::checked!("parameters.name_point", name_point))
+        .icon("point")
+        .contract(&NAME_POINT_CONTRACT)
+        .output(output_schema_for::<ParamPointNamed>)
+        .params("sketch: the sketch feature's id, point: a point's id (p3) or a curve's end (l1.end), name?: the name to give it, as for a parameter, or null to take it away. Expressions after the sketch, and joints, read its place in the part as name.x, name.y and name.z (mm); a design linking this one reads component::name.x. A construction point whose name is a parameter name is read the same way"),
     CommandSpec::new("parameters.users", "Parameter Users", crate::checked!("parameters.users", users))
         .icon("graph")
         .noundo()
@@ -268,6 +274,12 @@ fn pending_joint_base_users(s: &Session, name: &str) -> Vec<solidcraft_doc::Para
         }
     }
     out
+}
+
+/// [`check_pending_move_delete`] for each coordinate of the named point `point` (#34665): a
+/// rename or an unnaming would leave what is pending reading nothing.
+pub(super) fn check_pending_point_reads(s: &Session, point: &str, cmd: &str) -> Result<()> {
+    expr::coordinate_names(point).iter().try_for_each(|n| check_pending_move_delete(s, n, cmd))
 }
 
 fn check_pending_move_delete(s: &Session, name: &str, cmd: &str) -> Result<()> {
@@ -850,6 +862,27 @@ fn name_driven(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.doc_mut().set_driven_dimension_param(sketch, &constraint, Some(&name))?;
     reply(cmd, ParamDrivenNamed { sketch, constraint, name, param_warnings: Vec::new() })
+}
+
+fn name_point(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "parameters.name_point";
+    let sketch = p.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "`sketch` must be a sketch feature id"))?;
+    let point = str_(p, "point").filter(|c| !c.is_empty()).ok_or_else(|| bad(cmd, "`point` must be a sketch point's id"))?.to_string();
+    let name = match p.get("name") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(n)) => Some(n.trim().to_string()).filter(|n| !n.is_empty()),
+        Some(_) => return Err(bad(cmd, "`name` must be text, or null to take the name away")),
+    };
+    let sk = sketch_store::read(&s.doc, sketch)?;
+    let (id, old) =
+        sk.point_by_ref(&point).map(|q| (q.id.clone(), q.name.clone())).ok_or_else(|| bad(cmd, format!("the sketch has no point `{point}`")))?;
+    // A captured joint's position not yet kept may read the old name: it would come back reading nothing.
+    if let Some(old) = old.filter(|o| name.as_deref() != Some(o.as_str())) {
+        check_pending_point_reads(s, &old, cmd)?;
+    }
+    s.doc_mut().set_point_name(sketch, &id, name.as_deref()).map_err(|e| bad(cmd, e.to_string()))?;
+    let reads = name.as_deref().map(|n| expr::coordinate_names(n).to_vec()).unwrap_or_default();
+    reply(cmd, ParamPointNamed { sketch, point: id, name, reads, param_warnings: Vec::new() })
 }
 
 fn users(s: &mut Session, p: &Value) -> Result<Value> {

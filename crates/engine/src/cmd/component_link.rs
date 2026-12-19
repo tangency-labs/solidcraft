@@ -3505,6 +3505,7 @@ fn session_bodies(part: &Session, shown: &str, structure: bool, joints: bool) ->
     // The root component's free properties are the linked design's, mirrored under
     // `step.properties` so Insert Design and Update Links carry them beside the metadata.
     let mut metadata = part.doc.metadata.clone();
+    put_points(&mut metadata, part);
     part.doc.settle_part_properties([&mut metadata]);
     if metadata.get("step.properties").is_none()
         && let Some(root) = part.doc.components.iter().find(|c| c.parent == 0)
@@ -4414,7 +4415,39 @@ pub(super) fn settle_old_links(s: &mut Session) {
 /// properties the component lacks. Free properties are only added: a value set in this design
 /// stays, and one the design no longer has is kept. Session::execute makes this part of the
 /// command's undo step.
-fn inherit_metadata(s: &mut Session, component: u64, source: &solidcraft_doc::Metadata) -> (bool, Vec<String>) {
+///
+/// Returns whether anything changed, whether the design's named points moved (expressions here
+/// read them, so the design is evaluated again before its warnings are gathered), and the warnings.
+fn inherit_metadata(s: &mut Session, component: u64, source: &solidcraft_doc::Metadata) -> (bool, bool, Vec<String>) {
+    let (source, points) = take_points(source);
+    let (moved, mut warnings) = inherit_points(s, component, points);
+    let (changed, more) = inherit_properties_metadata(s, component, &source);
+    warnings.extend(more);
+    (changed || moved, moved, warnings)
+}
+
+/// Keep the linked design's named points on the link of `component` (#34665): whether they
+/// changed, and a warning naming each point this design reads that the design no longer has.
+fn inherit_points(s: &mut Session, component: u64, points: std::collections::BTreeMap<String, [f64; 3]>) -> (bool, Vec<String>) {
+    let Some(link) = s.doc.links.get(&component) else { return (false, Vec::new()) };
+    let moved = link.points != points;
+    if moved && let Some(link) = s.doc_mut().links.get_mut(&component) {
+        link.points = points;
+    }
+    let missing = s.doc.missing_linked_points(component);
+    let warnings = match (missing.is_empty(), s.doc.link_alias(component)) {
+        (false, Some(alias)) => vec![format!(
+            "the design linked as `{alias}` no longer has the named point{} {}, which expressions here read",
+            if missing.len() == 1 { "" } else { "s" },
+            missing.iter().map(|n| format!("`{alias}::{n}`")).collect::<Vec<_>>().join(", ")
+        )],
+        _ => Vec::new(),
+    };
+    (moved, warnings)
+}
+
+/// [`inherit_metadata`] for the design's properties (`source` without its named points).
+fn inherit_properties_metadata(s: &mut Session, component: u64, source: &solidcraft_doc::Metadata) -> (bool, Vec<String>) {
     let Some(taken) = s.doc.links.get(&component).map(|l| l.inherited_metadata.clone()) else { return (false, Vec::new()) };
     let Some(c) = s.doc.components.iter().find(|c| c.id == component) else { return (false, Vec::new()) };
     let (name, before, before_props) = (c.name.clone(), c.metadata.clone(), c.properties.clone());
@@ -4467,6 +4500,60 @@ fn inherit_metadata(s: &mut Session, component: u64, source: &solidcraft_doc::Me
         }
     }
     (changed, warnings)
+}
+
+/// Where a linked design's named points travel with its metadata from the read to the link
+/// (#34665), through every remembered read: [`take_points`] takes them out again before the
+/// metadata reaches a component or [`DesignLink::inherited_metadata`], so they are never a part
+/// property; the link keeps them in [`DesignLink::points`].
+const POINTS_KEY: &str = "design.points";
+
+/// Add the evaluated design `part`'s named points and datums (`mount`, and those of the designs it
+/// links, `sub::mount`) to its `metadata`, each as `[x, y, z]` in mm in its part's frame.
+fn put_points(metadata: &mut solidcraft_doc::Metadata, part: &Session) {
+    // Only the evaluation says where the points are: an entry the design's own saved metadata
+    // has under the key is never taken for them.
+    metadata.0.remove(POINTS_KEY);
+    let live = part.model.state().driven_params();
+    let mut points = serde_json::Map::new();
+    for p in part.doc.published_points() {
+        let place = match p.linked {
+            Some(place) => Some(place),
+            None => {
+                let [x, y, z] = solidcraft_doc::expr::coordinate_names(&p.name);
+                match (live.get(&x), live.get(&y), live.get(&z)) {
+                    (Some(x), Some(y), Some(z)) => Some([x.v, y.v, z.v]),
+                    _ => None,
+                }
+            }
+        };
+        if let Some(place) = place {
+            points.insert(p.name, json!(place));
+        }
+    }
+    if !points.is_empty() {
+        metadata.0.insert(POINTS_KEY.to_string(), Value::Object(points));
+    }
+}
+
+/// `metadata` without the named points [`put_points`] added, and those points.
+fn take_points(metadata: &solidcraft_doc::Metadata) -> (solidcraft_doc::Metadata, std::collections::BTreeMap<String, [f64; 3]>) {
+    let mut rest = metadata.clone();
+    let points = rest
+        .0
+        .remove(POINTS_KEY)
+        .and_then(|v| v.as_object().cloned())
+        .map(|m| {
+            m.into_iter()
+                .filter_map(|(name, v)| {
+                    let a = v.as_array()?;
+                    let c = |i: usize| a.get(i).and_then(Value::as_f64).filter(|x| x.is_finite());
+                    Some((name, [c(0)?, c(1)?, c(2)?]))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    (rest, points)
 }
 
 /// The free properties a linked design's root metadata mirrors under `step.properties`.
@@ -4831,6 +4918,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
     let made = super::component::new_component(s, &create)?;
     let comp = made["component"].as_u64().ok_or_else(|| bad(cmd, "the component was not created"))?;
     let occ = made["occurrence"].as_u64();
+    let (metadata, points) = take_points(&metadata);
     // Seed only a new definition: reused links keep any locally edited part properties.
     if let Some(c) = s.doc_mut().components.iter_mut().find(|c| c.id == comp) {
         c.metadata = metadata.clone();
@@ -4871,6 +4959,7 @@ pub(super) fn insert_design(s: &mut Session, p: &Value) -> Result<Value> {
         importer: record,
         canvases: None,
         tree: structure.then(solidcraft_doc::LinkTree::default),
+        points,
     };
     s.doc_mut().links.insert(comp, link);
     s.refresh();
@@ -5364,8 +5453,11 @@ fn apply_evaluated_link(
     if images_changed {
         *ctx.needs_first_refresh = true;
     }
-    let (took, kept_metadata) = inherit_metadata(ctx.s, comp, &eval.metadata);
+    let (took, points_moved, kept_metadata) = inherit_metadata(ctx.s, comp, &eval.metadata);
     ctx.link_warnings[slot].extend(kept_metadata);
+    if points_moved {
+        *ctx.needs_first_refresh = true;
+    }
     let mesh_changed = set_link_meshes(ctx.s, comp, link, &cname, &file.display().to_string(), eval.meshes)?;
     if mesh_changed {
         *ctx.needs_first_refresh = true;
@@ -5911,10 +6003,10 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                         }
                     }
                     link_warnings[slot].extend(known);
-                    let (took, kept) = inherit_metadata(s, comp, &metadata);
+                    let (took, points_moved, kept) = inherit_metadata(s, comp, &metadata);
                     link_warnings[slot].extend(kept);
                     let threads_changed = apply_link_threads(s, link.feature, &properties);
-                    if threads_changed {
+                    if threads_changed || points_moved {
                         needs_first_refresh = true;
                     }
                     post_entries.push(PostRefreshEntry::Inherit { comp, cname, properties, changed: took || threads_changed });
@@ -6017,10 +6109,10 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                     link_warnings[slot].extend(known);
                     // Another component or session may have evaluated this source first. Its
                     // cached geometry says nothing about this link's inherited properties.
-                    let (took, kept) = inherit_metadata(s, comp, &metadata);
+                    let (took, points_moved, kept) = inherit_metadata(s, comp, &metadata);
                     link_warnings[slot].extend(kept);
                     let threads_changed = apply_link_threads(s, link.feature, &properties);
-                    if threads_changed {
+                    if threads_changed || points_moved {
                         needs_first_refresh = true;
                     }
                     post_entries.push(PostRefreshEntry::Inherit { comp, cname, properties, changed: took || threads_changed });
@@ -8204,7 +8296,7 @@ fn take_design(
         Some(slots) => hide_hidden_source_placements(s, comp, link.feature, &properties, &[], Some(slots)),
         None => {}
     }
-    let (_, kept_metadata) = inherit_metadata(s, comp, &metadata);
+    let (_, _, kept_metadata) = inherit_metadata(s, comp, &metadata);
     warnings.extend(kept_metadata);
     s.refresh();
     // A face the new design names otherwise (its feature made again, a STEP imported again) is
