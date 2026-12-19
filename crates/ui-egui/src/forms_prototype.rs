@@ -2831,6 +2831,7 @@ mod tests {
         crate::test_support::click(&mut h, "forms_repair_reattach");
         h.frames(3);
         assert_eq!(tool_panel::inspect(&h.app)["desired"], serde_json::Value::Null, "an explicit mapping is required before preview");
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_tool_cancel");
         assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().definition(), retained);
         assert!(h.app.session.forms_prototype.as_ref().unwrap().repair.is_some());
@@ -3007,11 +3008,13 @@ mod tests {
         h.frames(2);
         assert_eq!(handle("forms_insert_edge"), Some(edge_button), "fit feedback must never move the insertion tabs");
         assert_eq!(handle("forms_cancel_insertion"), Some(cancel_button), "fit feedback must never move Cancel");
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_insert_edge");
         h.frames(2);
         assert!(handle("forms_insert_whole_loop").is_some());
         assert!(handle("forms_commit_chain").is_none());
         assert!(handle("forms_refine_selected").is_none());
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_cancel_insertion");
         h.frames(2);
         assert!(!tools::active(&h.app));
@@ -3028,6 +3031,7 @@ mod tests {
         h.app.preferences.forms_compact_editor = false;
         h.frames(3);
         assert!(handle("forms_create_primitive").is_some(), "the legacy layout retains its open primitive settings");
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_insert_points");
         h.frames(2);
         assert!(handle("forms_refine_selected").is_some());
@@ -3048,6 +3052,7 @@ mod tests {
         curves::install_for_test(&mut h.app, Ok(descriptors));
         h.frames(3);
         let source = h.app.session.forms_prototype.as_ref().unwrap().inspect();
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_insert_points");
         let rect = h.app.viewport.rect.unwrap();
         let projection = crate::viewport::projection(&h.app, rect);
@@ -3657,6 +3662,7 @@ mod tests {
         h.app.cam.fov = 0.0;
         live_cad::install_for_test(&mut h.app);
         h.frames(3);
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_pick_face");
         let at_face = |h: &crate::scenario::Harness, id: usize| {
             let form = h.app.session.forms_prototype.as_ref().unwrap();
@@ -3791,6 +3797,7 @@ mod tests {
         h.app.forms_prototype.elements = BTreeSet::from([Element::Vertex(face[0]), Element::Vertex(face[1])]);
         selection::sync(&mut h.app);
         h.frames(3);
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_freeze");
         let frozen = h.app.session.forms_prototype.as_ref().unwrap().frozen.clone();
         assert_eq!(frozen, BTreeSet::from([face[0], face[1]]));
@@ -3806,6 +3813,7 @@ mod tests {
         assert!(frozen.iter().all(|id| targets.influence.get(id).is_none_or(|w| *w == 0.0)));
         h.app.forms_prototype.soft.enabled = false;
         h.frames(2);
+        settle(&mut h);
         crate::test_support::click(&mut h, "forms_unfreeze_all");
         assert!(h.app.session.forms_prototype.as_ref().unwrap().frozen.is_empty());
     }
