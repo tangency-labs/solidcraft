@@ -11100,6 +11100,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 if lone_edges {
                     p["tangent_chain"] = json!(false);
                 }
+                if let Some(corner) = dense::chamfer_corner_param(&d.extra, *ctype == 0) {
+                    p["corner"] = json!(corner);
+                }
                 ("solid.chamfer", p)
             } else {
                 let style = d.extra.get("type").and_then(Value::as_str);
@@ -12493,6 +12496,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 continue;
             }
             if fillet && !dense::fillet_option_applies(&d.extra, k) {
+                continue;
+            }
+            // A chamfer's Corners choice is sent as `corner` with its edges, for an equal chamfer
+            // only (`dense::chamfer_corner_param`).
+            if matches!(d.kind, Kind::Fillet { chamfer: true, .. }) && k == "corner" {
                 continue;
             }
             if matches!(d.kind, Kind::Fillet { .. }) && k == KEPT_EDGE_RADII {
@@ -14366,6 +14374,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 && !corner.is_rolling()
             {
                 d.extra.insert("corner".into(), json!("g2"));
+            }
+            // the chamfer's own corner type, so editing it keeps it (Mitre, the default, is not sent)
+            if let FeatureKind::Chamfer { corner, .. } = &f.kind
+                && !corner.is_mitre()
+            {
+                d.extra.insert("corner".into(), json!(corner.word()));
             }
             // the fillet's own turn, so editing it keeps it: Auto, the dialog's default, is not sent
             if let FeatureKind::Fillet { turn, .. } = &f.kind {

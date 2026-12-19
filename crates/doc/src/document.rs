@@ -1552,6 +1552,13 @@ pub enum FeatureKind {
         /// `format/pending/chamfer-measure.rs`), so it rebuilds as it was.
         #[serde(default = "ChamferMeasure::missing")]
         measure: ChamferMeasure,
+        /// How the chamfers close a corner where every edge meeting it is chamfered (#14244):
+        /// `mitre`, the chamfer faces running on until they meet in a point, or `chamfer`, the
+        /// corner cut off by a flat face through the points where the chamfers' edges cross. A
+        /// chamfer saved without it, as every chamfer before the option, is mitred
+        /// (`format/pending/chamfer-corner.rs`). Equal-distance chamfers only.
+        #[serde(default, skip_serializing_if = "ChamferCorner::is_mitre")]
+        corner: ChamferCorner,
     },
     /// Chamfered vertices (#24590): each picked corner where three straight edges meet is cut
     /// off by the plane through the points `distance` along its edges from the vertex, leaving
@@ -4661,6 +4668,46 @@ impl ChamferMeasure {
     /// Whether the kernel's chamfers are made as before ([`solidcraft_kernel::chamfers_as_before_scope`]).
     pub fn as_before(self) -> bool {
         self == ChamferMeasure::AsBefore
+    }
+}
+
+/// Why a chamfered corner is refused with `distance2` or `angle`, and what a design that asks for
+/// one there builds instead.
+pub const CHAMFER_CORNER_EQUAL_ONLY: &str = "a chamfered corner (`corner: chamfer`) is built for equal-distance chamfers only: a chamfer of two distances or an angle meets at its corners in a mitre";
+
+/// How a Chamfer's chamfers close a corner where every edge meeting it is chamfered (#14244).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChamferCorner {
+    /// The chamfer faces run on until they meet in a point. What a chamfer saved without the
+    /// field reads as, and what a new chamfer gets until a maintainer decides the default.
+    #[default]
+    Mitre,
+    /// The corner itself is chamfered: cut off by a flat face through the points where the
+    /// chamfers' edges cross (a triangle where three chamfers meet).
+    Chamfer,
+}
+
+impl ChamferCorner {
+    /// Whether it is the mitre (not saved: what a chamfer without the field reads as).
+    pub fn is_mitre(&self) -> bool {
+        *self == ChamferCorner::Mitre
+    }
+
+    /// The word `solid.chamfer`'s `corner` takes and a design saves.
+    pub fn word(self) -> &'static str {
+        match self {
+            ChamferCorner::Mitre => "mitre",
+            ChamferCorner::Chamfer => "chamfer",
+        }
+    }
+
+    /// The kernel's corner type ([`solidcraft_kernel::chamfer_corner_scope`]).
+    pub fn kernel(self) -> solidcraft_kernel::ChamferCorner {
+        match self {
+            ChamferCorner::Mitre => solidcraft_kernel::ChamferCorner::Mitre,
+            ChamferCorner::Chamfer => solidcraft_kernel::ChamferCorner::Facet,
+        }
     }
 }
 
