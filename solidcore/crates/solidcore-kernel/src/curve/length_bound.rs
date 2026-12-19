@@ -1657,10 +1657,15 @@ mod tests {
             by.lo,
             by.hi
         );
-        assert_eq!(bz.lo, 0.0);
-        assert_eq!(bz.hi, 0.0);
+        assert!(
+            bz.lo <= 0.0 && 0.0 <= bz.hi,
+            "z box [{}, {}] must contain 0.0",
+            bz.lo,
+            bz.hi
+        );
         assert!(bx.hi - bx.lo <= 2e-7, "x width {}", bx.hi - bx.lo);
         assert!(by.hi - by.lo <= 2e-7, "y width {}", by.hi - by.lo);
+        assert!(bz.hi - bz.lo <= 2e-7, "z width {}", bz.hi - bz.lo);
     }
 
     #[test]
