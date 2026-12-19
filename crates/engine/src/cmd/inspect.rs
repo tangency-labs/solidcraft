@@ -209,7 +209,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "bodies/faces/components: appearance.assign targets, and no look keys: the look is the one appearance.copy put in the clipboard. \
              Applies it atomically in one undo step; no dialogs.",
         ),
-    CommandSpec::new("appearance.favorite", "Favorite Look", crate::checked!("appearance.favorite", appearance_gestures::favorite)).icon("star").noundo().doc_only()
+    CommandSpec::new("appearance.favorite", "Favorite Look", crate::checked!("appearance.favorite", appearance_gestures::favorite)).icon("favorite_look").noundo().doc_only()
         .contract(&FAVORITE_CONTRACT).output(crate::schema::output_schema_for::<AppearanceFavoriteResult>)
         .params("look: appearance.assign look keys (appearance, or color/name/opacity/pbr); favorite: true to mark, false to unmark → the validated look and the preference; UI library preference only, no document change or dialogs."),
     CommandSpec::new("appearance.chain", "Appearance Chain", crate::checked!("appearance.chain", appearance_chain::chain)).icon("inspect").noundo()
@@ -1139,7 +1139,8 @@ pub(super) fn face_rows(b: &solidcraft_doc::ModelBody) -> Result<Vec<ModelFace>>
                 Some(x) => x.surface,
                 None => solidcraft_kernel::face_surface(&b.body, f.index),
             };
-            let SurfaceFields { surface_type, cylinder, cone, sphere, torus } = surface_fields(FaceSurfaceKind::of_found(&b.body, f.index, found));
+            let SurfaceFields { surface_type, cylinder, cone, sphere, torus } =
+                surface_fields(solidcraft_kernel::face_surface_kind_of_found(&b.body, f.index, found));
             ModelFace {
                 index: f.index,
                 name: names.get(f.index).cloned(),
@@ -1568,6 +1569,15 @@ fn appearance_look_kept(cmd: &str, p: &Value, kept: Option<&str>) -> Result<Opti
     if copied_name.is_some() && (p.get("color").is_none_or(Value::is_null) || p.get("appearance").is_some_and(|value| !value.is_null())) {
         return Err(bad(cmd, "`name` requires an explicit color and cannot be combined with `appearance`"));
     }
+    if let Some(value) = p.get("appearance")
+        && !value.is_null()
+        && !value.is_string()
+    {
+        return Err(bad(
+            cmd,
+            "`appearance` must be a preset name string, not an object; pass `color`, `opacity`, and `pbr` (`{\"metallic\": ..., \"roughness\": ..., \"dielectric_ior\": 1.5}`) as top-level keys",
+        ));
+    }
     // Both the stable ID and a registered display name explicitly select a recipe.
     // Copied labels use `name`, so color overrides cannot bypass unsupported optics.
     let preset = str_(p, "appearance").and_then(solidcraft_doc::appearance_pack::find);
@@ -1933,7 +1943,7 @@ fn face_kernel_info(s: &mut Session, p: &Value) -> Result<Value> {
         .ok_or_else(|| bad(CMD, format!("`{}` has {} faces; there is no face {face}", b.name, b.body.face_count())))?;
     let name = solidcraft_doc::naming::face_names(b).get(face).cloned().filter(|n| !n.is_empty());
     let found = if b.body.is_mesh() { None } else { solidcraft_kernel::face_surface(&b.body, face) };
-    let SurfaceFields { cylinder, cone, sphere, torus, .. } = surface_fields(FaceSurfaceKind::of_found(&b.body, face, found));
+    let SurfaceFields { cylinder, cone, sphere, torus, .. } = surface_fields(solidcraft_kernel::face_surface_kind_of_found(&b.body, face, found));
     let feature_time = |id: u64| {
         let name = s.doc.feature(id)?.name.clone();
         Some(KernelFeatureTime { id, name, ms: s.model.result(id).map(|r| r.ms) })
