@@ -23483,10 +23483,8 @@ fn mirror_join_of(
 ) -> Option<crate::sheet_surface_convert::MirrorJoin> {
     use crate::lineage::FaceName;
     use crate::sheet_surface_convert::{MirrorJoin, MirrorJoinFace, SheetFace};
-    let original: Vec<(usize, &SheetFace)> =
-        sheet.parts.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|p| (i, p))).collect();
-    let copy: Vec<(usize, &SheetFace)> =
-        copy_parts.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|p| (i, p))).collect();
+    let original: Vec<(usize, &SheetFace)> = sheet.parts.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|p| (i, p))).collect();
+    let copy: Vec<(usize, &SheetFace)> = copy_parts.iter().enumerate().filter_map(|(i, p)| p.as_ref().map(|p| (i, p))).collect();
     let source_names = crate::naming::names(source);
     let suffix = format!("@F{feature}.1");
     // Where the joined body has each original or copy half's face. A joined face merged across
@@ -33436,8 +33434,7 @@ fn eval_feature_kind(
                             // sheet record grows.
                             let doubled = if parts.len() == 1 {
                                 st.surface_sheets.iter().position(|s| s.body == p.mb.name).and_then(|i| {
-                                    doubled_sheet(st.surface_sheets.get(i)?, &p.mb, &parts[0].0, parts[0].1.as_ref(), f.id, &p.own)
-                                        .map(|s| (i, s))
+                                    doubled_sheet(st.surface_sheets.get(i)?, &p.mb, &parts[0].0, parts[0].1.as_ref(), f.id, &p.own).map(|s| (i, s))
                                 })
                             } else {
                                 None
@@ -33504,15 +33501,8 @@ fn eval_feature_kind(
                     // The same doubling as a unique target's mirror (see above).
                     let doubled = if pieces.len() == 1 {
                         st.surface_sheets.iter().position(|s| s.body == mb.name).and_then(|i| {
-                            doubled_sheet(
-                                st.surface_sheets.get(i)?,
-                                &mb,
-                                &pieces[0],
-                                lineages.first().and_then(|l| l.as_ref()),
-                                f.id,
-                                &p.own,
-                            )
-                            .map(|s| (i, s))
+                            doubled_sheet(st.surface_sheets.get(i)?, &mb, &pieces[0], lineages.first().and_then(|l| l.as_ref()), f.id, &p.own)
+                                .map(|s| (i, s))
                         })
                     } else {
                         None

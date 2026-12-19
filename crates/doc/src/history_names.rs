@@ -457,11 +457,7 @@ impl<'a> OperandNames<'a> {
                 edges: OnceLock::new(),
                 no_mesh: false,
             }),
-            Operand::Halves { .. }
-            | Operand::Made(_)
-            | Operand::CopiedTool { .. }
-            | Operand::Rebuilt { .. }
-            | Operand::Grown { body: None, .. } => {
+            Operand::Halves { .. } | Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => {
                 Some(OperandNames { operand, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: false })
             }
             // Grown from a body before the feature: named after its faces.
@@ -497,11 +493,7 @@ impl<'a> OperandNames<'a> {
                 let names = body.names.cached_names()?;
                 Some(OperandNames { operand, names, body: Some(body.as_ref().clone()), edges: OnceLock::new(), no_mesh: true })
             }
-            Operand::Halves { .. }
-            | Operand::Made(_)
-            | Operand::CopiedTool { .. }
-            | Operand::Rebuilt { .. }
-            | Operand::Grown { body: None, .. } => {
+            Operand::Halves { .. } | Operand::Made(_) | Operand::CopiedTool { .. } | Operand::Rebuilt { .. } | Operand::Grown { body: None, .. } => {
                 Some(OperandNames { operand, body: None, names: Arc::default(), edges: OnceLock::new(), no_mesh: true })
             }
             Operand::Stage(stage) => {

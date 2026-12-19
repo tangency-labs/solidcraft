@@ -3150,11 +3150,7 @@ impl SurfaceSheet {
     /// grids would have to run over both halves). The body is not built here: see
     /// [`Self::build`].
     pub fn doubled(&self, m: &crate::Mat) -> Option<(SurfaceSheet, Vec<Option<crate::sheet_surface_convert::SheetFace>>)> {
-        if self.altered_by.is_some()
-            || self.mirror_join.is_some()
-            || !self.perforations.is_empty()
-            || !self.perforation_joints.is_empty()
-        {
+        if self.altered_by.is_some() || self.mirror_join.is_some() || !self.perforations.is_empty() || !self.perforation_joints.is_empty() {
             return None;
         }
         let mut copy = self.copied(&self.body, m)?;

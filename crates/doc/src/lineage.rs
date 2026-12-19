@@ -1053,10 +1053,7 @@ impl<'a> SheetBefore<'a> {
 /// The names of a doubled sheet's faces before a later build rebuilt it, from the source body the
 /// mirror doubled: each face of the original or copy half after that source face, the copy's
 /// carrying the mirror's instance suffix. None where the source names or the mapping is not known.
-fn halves_names(
-    model: &crate::ModelBody,
-    mirror: &crate::sheet_surface_convert::MirrorJoin,
-) -> Option<Arc<Vec<Option<FaceName>>>> {
+fn halves_names(model: &crate::ModelBody, mirror: &crate::sheet_surface_convert::MirrorJoin) -> Option<Arc<Vec<Option<FaceName>>>> {
     if !mirror.names.is_empty() {
         return Some(Arc::new(mirror.names.clone()));
     }
@@ -1119,10 +1116,7 @@ pub(crate) fn sheet_lineage(before: Option<SheetBefore<'_>>, sheet: &crate::Surf
     // A sheet a combined mirror doubled: its parts belong to the doubled build, not to the
     // joined body the model keeps. They are named from the two halves' source names, and their
     // faces map to the joined body's through the mirror's record.
-    let mirror = sheet
-        .mirror_join
-        .as_ref()
-        .filter(|j| before.as_ref().is_some_and(|b| b.parts.len() == j.faces.len()));
+    let mirror = sheet.mirror_join.as_ref().filter(|j| before.as_ref().is_some_and(|b| b.parts.len() == j.faces.len()));
     // A face index of the doubled build as a face of the joined body the model keeps.
     let joined_face = |j: usize| -> Option<usize> {
         match mirror {

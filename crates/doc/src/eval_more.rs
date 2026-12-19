@@ -1306,14 +1306,7 @@ fn convert_to_sheet(
     let none = vec![None; source.body.face_count()];
     let before = match &plain {
         Some((p, traced)) => {
-            crate::lineage::SheetBefore {
-                name: &mb.name,
-                body: &p.body,
-                model: &mb,
-                faces: p.body.face_count(),
-                parts: &none,
-                made: Some(traced),
-            }
+            crate::lineage::SheetBefore { name: &mb.name, body: &p.body, model: &mb, faces: p.body.face_count(), parts: &none, made: Some(traced) }
         }
         None => crate::lineage::SheetBefore::found(&mb, &none),
     };
