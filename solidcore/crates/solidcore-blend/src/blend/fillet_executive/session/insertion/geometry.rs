@@ -23,7 +23,7 @@ use crate::surface::surface::Surface;
 use crate::surface::volume::Volume;
 use crate::topology::brep::p3::topology_ref;
 use crate::topology::proto_topology::p1::{ProtoGeometry, ProtoTopology};
-use crate::topology::{Brep, BrepId, FaceId};
+use crate::topology::{Brep, BrepId, FaceId, VertexId};
 use crate::{EntityRef, Result, SolidError};
 
 const OP: &str = "blend::fillet_executive::insertion_geometry";
@@ -132,6 +132,22 @@ impl SurfaceBinding {
     }
 }
 
+/// The zone a merge holds one curve's contact with the grid vertex of a target face to,
+/// finer than the curve's own. It bounds that vertex's drop in the curve's query of that
+/// face alone (`CurveClassification::set_vertex_zone`): every other contact, and
+/// everything the merge reads from the classification, keeps the curve's own zone.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ContactQuery {
+    /// The merged curve.
+    pub(super) curve: FilletObject,
+    /// The target face it is merged into.
+    pub(super) face: FaceId,
+    /// The grid vertex of the target.
+    pub(super) vertex: VertexId,
+    /// The source zone of that vertex's drop.
+    pub(super) zone: f64,
+}
+
 /// Mutable borrows of the three actual bodies; no topology or geometry is copied.
 pub struct InsertionGeometry<'a> {
     target: &'a mut Brep,
@@ -140,6 +156,7 @@ pub struct InsertionGeometry<'a> {
     curves: Option<&'a mut InsertionCurves>,
     notifications: Option<InsertionNotifications<'a>>,
     topology_keys: Option<BodyKeys<'a>>,
+    contact_query: Option<ContactQuery>,
 }
 
 type TopologyKey<'a> = Box<dyn Fn(EntityRef) -> ObjectRef + 'a>;
@@ -183,6 +200,7 @@ impl<'a> InsertionGeometry<'a> {
             curves: None,
             notifications: None,
             topology_keys: None,
+            contact_query: None,
         };
         let mut identities = Vec::new();
         for role in [
@@ -238,6 +256,11 @@ impl<'a> InsertionGeometry<'a> {
         self.curves = Some(curves);
         self.notifications = Some(notifications);
         Ok(self)
+    }
+    /// Hold one curve's contact with a target face's grid vertex to a finer zone
+    /// ([`ContactQuery`]), or to the curve's own again with `None`.
+    pub(super) fn set_contact_query(&mut self, query: Option<ContactQuery>) {
+        self.contact_query = query;
     }
     /// Retain a real curve copy and return its actual issued operation handle.
     /// # Errors
@@ -1543,6 +1566,259 @@ mod tests {
                 Ok(())
             })
             .unwrap();
+    }
+    /// The objects `chord` meets on `face`, in curve order, at the managed tolerance `own`
+    /// under the merge's contact query naming `vertex` (a quarter of `own` wide). The
+    /// classification keeps its own source zone, and no vertex zone, after the query.
+    fn chord_contacts(
+        k: &Kernel,
+        geometry: &mut InsertionGeometry<'_>,
+        chord: FilletObject,
+        face: FaceId,
+        own: f64,
+        vertex: Option<VertexId>,
+    ) -> Result<Vec<FilletObject>> {
+        use crate::blend::fillet_solver::p1::FilletSolver;
+        use crate::intersect::curve_class::CurveClassification;
+        geometry.set_contact_query(vertex.map(|vertex| ContactQuery {
+            curve: chord,
+            face,
+            vertex,
+            zone: FilletSolver::grid_contact_tol(own),
+        }));
+        let on = FilletObject::Topology(FilletBody::Target, EntityRef::Face(face));
+        let interval = geometry.curve(chord).unwrap().natural_interval();
+        let mut cc = CurveClassification::with_curve_interval(k, chord, interval, own);
+        cc.set_surface1(geometry.face_surface(on).unwrap());
+        geometry.face_curve_on_classify_mut(k, on, true, &mut cc)?;
+        assert!(cc.vertex_zone().is_none() && cc.src_zone_tol_3d() == own);
+        let mut met = Vec::new();
+        for i in 0..cc.size() {
+            let interval = cc.at(i)?;
+            met.extend(interval.start.object());
+            met.extend(interval.end.object());
+        }
+        Ok(met)
+    }
+    /// A merge's contact query holds its curve's contact with the grid vertex it names to
+    /// the finer zone, and no other contact: a chord across a corner of the rail's face,
+    /// nearer the corner than the managed tolerance `T` reaches and farther than a quarter
+    /// of it, meets the corner with no query and under a query naming another vertex, and
+    /// under the query naming the corner does not, its ends staying on the corner's edges.
+    #[test]
+    fn a_contact_query_holds_the_grid_vertex_alone_to_its_zone() {
+        use crate::blend::fillet_executive::session::FilletSession;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::topology::EdgeId;
+        let mut k = Kernel::default();
+        let mut target = box_at(&mut k, 0.0);
+        let edge = target.edges().ids().next().unwrap();
+        let mut session = FilletSession::new(&mut k, &mut target).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &[edge], 0.5, 1, 1, 1.0)
+            .unwrap();
+        session.create_corners(&k, None).unwrap();
+        session.create_fillet_brep(&mut k, None).unwrap();
+        session.shrink_fillet_faces(&mut k).unwrap();
+        session.set_fillet_brep_edge_map(&mut k).unwrap();
+        session
+            .with_insertion_geometry(&mut k, |k, _, geometry| {
+                let rail = geometry.pseudo.geom(FilletGeomId(0))?.rail(0).unwrap();
+                let record = geometry.pseudo.fillet_edge(rail)?;
+                let face = record.original_face().unwrap();
+                let managed = record.fillet_brep_edge().unwrap();
+                let own = geometry.intermediate.edge(managed)?.tolerance;
+                let target = &*geometry.target;
+                let corners = crate::topology::face::p4::vertices(target, face, None, false, None)?;
+                let (grid, other) = (corners[0], corners[1]);
+                let corner = target.vertex(grid)?.point;
+                let zone = target.vertex(grid)?.tolerance;
+                // the corner's edges on the face, and the unit directions they leave it along
+                let sides = crate::topology::vertex::edges(target, grid, Some(face))?;
+                assert_eq!(sides.len(), 2, "fixture: a corner of two edges");
+                let leaving = |e: EdgeId| -> Result<Point3> {
+                    let (start, end) = crate::topology::edge::start_end_vertices(target, e)?;
+                    let far = if start == Some(grid) { end } else { start }.unwrap();
+                    let along = target.vertex(far)?.point - corner;
+                    Ok(along * (1.0 / along.length()))
+                };
+                let (a, b) = (leaving(sides[0])?, leaving(sides[1])?);
+                // the chord passes `d` from the corner, its ends `e` along the edges from it
+                let d = zone + 0.8 * own;
+                let e = d / (0.5 * (1.0 + a.dot(b))).sqrt();
+                assert!(
+                    e > zone + own,
+                    "fixture: the chord's ends are off the corner"
+                );
+                let chord = BSplineCurve::create_line_segment(3, corner + a * e, corner + b * e)?;
+                let chord = geometry.insert_curve_copy(Curve::from(chord))?;
+                let at = |entity| FilletObject::Topology(FilletBody::Target, entity);
+                let control = chord_contacts(k, geometry, chord, face, own, None)?;
+                assert!(
+                    control.contains(&at(EntityRef::Vertex(grid))),
+                    "fixture: the chord meets the corner at T: {control:?}"
+                );
+                assert_eq!(
+                    chord_contacts(k, geometry, chord, face, own, Some(other))?,
+                    control
+                );
+                let refined = chord_contacts(k, geometry, chord, face, own, Some(grid))?;
+                assert!(
+                    !refined.contains(&at(EntityRef::Vertex(grid))),
+                    "{refined:?}"
+                );
+                assert_eq!(
+                    (refined.first(), refined.last()),
+                    (
+                        Some(&at(EntityRef::Edge(sides[0]))),
+                        Some(&at(EntityRef::Edge(sides[1])))
+                    )
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+    /// The class and object of the far end of the box round's first rail, classified on
+    /// its face as a merge classifies it (in fillet mode, at the managed edge's tolerance
+    /// `T`), the rail stopped `cut(T, E)` short of that end, `E` being the tolerance the
+    /// box's edges share. `query` is the merge's contact query, holding the face's vertex
+    /// nearest that end to a quarter of `T`: for the rail's face (`Some(true)`), for another
+    /// face (`Some(false)`), or none. Each call builds its own session, so no
+    /// classification sees another's edits.
+    fn far_end_contact(
+        cut: impl Fn(f64, f64) -> f64,
+        query: Option<bool>,
+    ) -> (
+        crate::intersect::point_class::PointClassType,
+        Option<FilletObject>,
+    ) {
+        use crate::blend::fillet_executive::session::FilletSession;
+        use crate::blend::fillet_solver::p1::FilletSolver;
+        use crate::geom::extent1d::Extent1d;
+        use crate::intersect::curve_class::CurveClassification;
+        let mut k = Kernel::default();
+        let mut target = box_at(&mut k, 0.0);
+        let edge = target.edges().ids().next().unwrap();
+        let mut session = FilletSession::new(&mut k, &mut target).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &[edge], 0.5, 1, 1, 1.0)
+            .unwrap();
+        session.create_corners(&k, None).unwrap();
+        k.context.set_doing_boolean(true);
+        session.executive.intersector.doing_fillets = true;
+        session.create_fillet_brep(&mut k, None).unwrap();
+        session.shrink_fillet_faces(&mut k).unwrap();
+        session.set_fillet_brep_edge_map(&mut k).unwrap();
+        session
+            .with_insertion_geometry(&mut k, |k, ti, geometry| {
+                let rail = geometry.pseudo.geom(FilletGeomId(0))?.rail(0).unwrap();
+                let record = geometry.pseudo.fillet_edge(rail)?;
+                let face = record.original_face().unwrap();
+                let managed = record.fillet_brep_edge().unwrap();
+                let own = geometry.intermediate.edge(managed)?.tolerance;
+                let zones: Vec<f64> = geometry
+                    .target
+                    .edges()
+                    .ids()
+                    .map(|e| geometry.target.edge(e).unwrap().tolerance)
+                    .collect();
+                let boundary = zones[0];
+                assert!(
+                    own > 0.0 && zones.iter().all(|&zone| zone == boundary),
+                    "fixture: a managed tolerance, and one tolerance for the box's edges: \
+                     {own} {zones:?}"
+                );
+                let elsewhere = geometry
+                    .target
+                    .faces()
+                    .ids()
+                    .find(|&other| other != face)
+                    .unwrap();
+                let curve = FilletObject::Curve(FilletBody::Pseudo, rail);
+                let on = FilletObject::Topology(FilletBody::Target, EntityRef::Face(face));
+                let cut = cut(own, boundary);
+                let interval = {
+                    let line = geometry.curve(curve).unwrap();
+                    let span = line.natural_interval();
+                    if cut > 0.0 {
+                        // the parameter `cut` before the far end, by bisection on the
+                        // distance to it
+                        let end = line.evaluate_point(k, span.max())?;
+                        let (mut before, mut after) = (span.min(), span.max());
+                        for _ in 0..80 {
+                            let middle = 0.5 * (before + after);
+                            if line.evaluate_point(k, middle)?.distance(end) > cut {
+                                before = middle;
+                            } else {
+                                after = middle;
+                            }
+                        }
+                        let stop = line.evaluate_point(k, before)?.distance(end);
+                        assert!(
+                            (stop - cut).abs() <= 1e-3 * cut,
+                            "fixture: the rail stops {stop} short of its end, not {cut}"
+                        );
+                        Extent1d::from_min_max(span.min(), before)
+                    } else {
+                        span
+                    }
+                };
+                let vertex = {
+                    let line = geometry.curve(curve).unwrap();
+                    let far = line.evaluate_point(k, line.natural_interval().max())?;
+                    let target = &*geometry.target;
+                    let gap = |v: VertexId| target.vertex(v).unwrap().point.distance(far);
+                    crate::topology::face::p4::vertices(target, face, None, false, None)?
+                        .into_iter()
+                        .min_by(|&a, &b| gap(a).total_cmp(&gap(b)))
+                        .unwrap()
+                };
+                geometry.target.set_editing_enabled(true);
+                geometry.set_contact_query(query.map(|own_face| ContactQuery {
+                    curve,
+                    face: if own_face { face } else { elsewhere },
+                    vertex,
+                    zone: FilletSolver::grid_contact_tol(own),
+                }));
+                let mut cc = CurveClassification::with_curve_interval(k, curve, interval, own);
+                cc.set_fillet_data(None, true);
+                cc.set_ignore_tangency(ti.ignore_tangency);
+                cc.set_surface1(geometry.face_surface(on).unwrap());
+                geometry.face_curve_on_classify_mut(k, on, true, &mut cc)?;
+                let last = cc.at(cc.size() - 1)?;
+                Ok((last.end.point_class(), last.end.object()))
+            })
+            .unwrap()
+    }
+    /// A refined contact query holds only its curve's contact with the grid vertex it
+    /// names to the finer zone: every other contact with its face's boundary, the ends
+    /// away from that vertex too, keeps the managed tolerance. A rail end half the
+    /// managed tolerance (past the edge's own) short of the boundary edge it ends on is
+    /// in contact with that edge at the managed tolerance, and has to stay so under the
+    /// refined query; an end twice the tolerance short is in contact under neither.
+    #[test]
+    fn a_refined_contact_query_keeps_a_far_end_contact_within_the_managed_tolerance() {
+        use crate::intersect::point_class::PointClassType as Pc;
+        let on_boundary = |class: Pc| matches!(class, Pc::Edge | Pc::Vertex | Pc::Edgeuse);
+        let whole = far_end_contact(|_, _| 0.0, None);
+        assert!(
+            on_boundary(whole.0) && whole.1.is_some(),
+            "fixture: the whole rail ends on its face's boundary: {whole:?}"
+        );
+        let half = |own: f64, boundary: f64| boundary + 0.5 * own;
+        let twice = |own: f64, boundary: f64| boundary + 2.0 * own;
+        // controls: the managed tolerance holds the contact half of it away, with no
+        // query and with one for another face, and none twice as far
+        assert_eq!(far_end_contact(half, None), whole);
+        assert_eq!(far_end_contact(half, Some(false)), whole);
+        assert!(!on_boundary(far_end_contact(twice, None).0));
+        assert!(!on_boundary(far_end_contact(twice, Some(true)).0));
+        // the probe: the refined query for this face keeps that contact
+        assert_eq!(
+            far_end_contact(half, Some(true)),
+            whole,
+            "the refined contact query lost an end contact the managed tolerance holds"
+        );
     }
     #[test]
     fn actual_constructed_first_rail_merges_with_the_retained_intersector() {

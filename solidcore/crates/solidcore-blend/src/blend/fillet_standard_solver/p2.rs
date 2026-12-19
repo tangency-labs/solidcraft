@@ -2889,19 +2889,20 @@ impl FilletSolverOps for ConstantDistanceFs {
 /// A surface's parameter scale can make the product of two valid
 /// derivatives smaller than the zero-vector threshold. Compare the
 /// directions, retaining the angle check for a singular tangent plane.
+/// Every vector here is computed from the skin and its rails, so a zero,
+/// parallel or non-finite one is the construction's defect, not the caller's input.
 fn normal_turn(along: Vec3, across: Vec3, circle: Vec3) -> Result<f64> {
+    const OP: &str = "blend::fillet_standard_solver::p2::normal_turn";
     let direction = |v: Vec3| {
         v.length_and_unit()
             .map(|(_, u)| u)
-            .ok_or(SolidError::InvalidInput {
-                operation: "blend::fillet_standard_solver::p2::normal_turn",
-                reason: "a tangent is zero or non-finite",
-            })
+            .ok_or_else(|| defect(OP, "a skin tangent is zero or not finite"))
     };
     let along = direction(along)?;
     along
         .cross(direction(across)?)
         .angle_between(along.cross(direction(circle)?))
+        .map_err(|_| defect(OP, "the skin's tangent plane is singular"))
 }
 
 /// A constant-radius round that closes to a point has short cross tangents.
@@ -2951,6 +2952,45 @@ fn rail_normal_turn(
     Ok(worst)
 }
 
+/// One span `[a, b]` of the refit in [`CircularCrossSectionFsg::create_surface`]:
+/// the station it may add (its midpoint) and the largest normal turn sampled
+/// over it.
+fn span_turn(
+    skin: &BSplineSurface,
+    centre: &BSplineCurve,
+    rails: [&BSplineCurve; 2],
+    [a, b]: [f64; 2],
+    tolerance: f64,
+) -> Result<(Option<f64>, f64)> {
+    use crate::blend::fillet_intersector::SKIN_SHARES;
+    let [rail1, rail2] = rails;
+    let mid = f64::midpoint(a, b);
+    let left = rail1.evaluate_point(mid)?;
+    let right = rail2.evaluate_point(mid)?;
+    // A second point section cannot supply a tangent, and a refit must not
+    // reinsert a section that the point-span refinement stopped short of.
+    // Check the normals even where the span cannot be subdivided: a share
+    // of point width is exempt by itself, a wider one is not.
+    let mut split = None;
+    if left.distance(right) >= tolerance {
+        let center = centre.evaluate_point(mid)?;
+        let angle = (left - center)
+            .unitize()?
+            .angle_between((right - center).unitize()?)?;
+        if (EFF_ZERO_SQRT..=PI - EFF_ZERO_SQRT).contains(&angle) {
+            split = Some(mid);
+        }
+    }
+    let mut worst: f64 = 0.;
+    for share in SKIN_SHARES {
+        if share > 0. && share < 1. {
+            let t = a + (b - a) * share;
+            worst = worst.max(rail_normal_turn(skin, centre, rails, t, tolerance)?);
+        }
+    }
+    Ok((split, worst))
+}
+
 impl CircularCrossSectionFsg {
     /// `SmCircularCrossSectionFSG::CreateSurface(rFilletSolver, pCenterLine,
     /// pRail1Curve, pRail2Curve, crFilletPoints, pSurf1, pUV1, pSurf2, pUV2,
@@ -2977,7 +3017,7 @@ impl CircularCrossSectionFsg {
         rail1: &mut BSplineCurve,
         rail2: &mut BSplineCurve,
     ) -> Result<BSplineSurface> {
-        use crate::blend::fillet_intersector::{SKIN_ROUNDS, SKIN_SHARES};
+        use crate::blend::fillet_intersector::SKIN_ROUNDS;
         use crate::geom::tol::ANG_TOL_RAD;
         const OP: &str =
             "blend::fillet_standard_solver::p2::CircularCrossSectionFsg::create_surface";
@@ -3019,33 +3059,15 @@ impl CircularCrossSectionFsg {
                 let [a, b] = *pair else {
                     return Err(defect(OP, "a span has two knots"));
                 };
-                let mid = f64::midpoint(a, b);
-                // A second point section cannot supply a tangent.
-                if rail1
-                    .evaluate_point(mid)?
-                    .distance(rail2.evaluate_point(mid)?)
-                    < approx_tol_3d
-                {
-                    continue;
-                }
-                splits.push(mid);
-                for share in SKIN_SHARES {
-                    if share > 0. && share < 1. {
-                        let t = a + (b - a) * share;
-                        worst = worst.max(rail_normal_turn(
-                            &skin,
-                            center_line,
-                            [rail1, rail2],
-                            t,
-                            approx_tol_3d,
-                        )?);
-                    }
-                }
+                let (split, turn) =
+                    span_turn(&skin, center_line, [rail1, rail2], [a, b], approx_tol_3d)?;
+                splits.extend(split);
+                worst = worst.max(turn);
             }
             if worst < ANG_TOL_RAD {
                 return Ok(skin);
             }
-            if rounds == SKIN_ROUNDS {
+            if rounds == SKIN_ROUNDS || splits.is_empty() {
                 return Err(SolidError::blend(
                     OP,
                     BlendFailure::SkinNormalPastStationCap {
@@ -4670,6 +4692,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_refit_preserves_the_last_constructible_section() {
+        // At t = 1/4 the sweep is 1.6e-6. Refining the last
+        // span must not split that first span below the angular limit.
+        for (half_width, fits) in [(320., true), (1e7, false)] {
+            let k = Kernel::default();
+            let mut a = line(p(0., 0., 0.), p(1e4, -320., 0.));
+            let mut b = line(p(0., 0., 0.), p(1e4, 320., 0.));
+            let mut c = line(p(0., 0., 1e8), p(1e4, 0., 1e8));
+            for t in [0.25, 0.5, 0.75] {
+                a.insert_one_knot(t, 1).unwrap();
+                b.insert_one_knot(t, 1).unwrap();
+                c.insert_one_knot(t, 1).unwrap();
+            }
+            let form = crate::nurbs::b_spline_curve::ControlPointForm::EuclideanRational;
+            let z = 1e8 - (1e16_f64 - half_width * half_width).sqrt();
+            a.set_control_point(form, 4, p(1e4, -half_width, z), 1.)
+                .unwrap();
+            b.set_control_point(form, 4, p(1e4, half_width, z), 1.)
+                .unwrap();
+            let fsg = CircularCrossSectionFsg {
+                approximate_arcs: false,
+                ..Default::default()
+            };
+            let result = fsg.create_surface(
+                &k,
+                1e-5,
+                FilletSolverType::ConstRadius,
+                &mut c,
+                &mut a,
+                &mut b,
+            );
+            if fits {
+                result.unwrap();
+            } else {
+                // The normals still miss after all permitted refinements.
+                assert_eq!(
+                    result.unwrap_err().kind(),
+                    crate::error::ErrorKind::NotWithinTolerance
+                );
+            }
+            let knots = a.knots(None).unwrap().0;
+            assert_eq!(knots[1], 0.25);
+            assert_eq!(knots, b.knots(None).unwrap().0);
+        }
+    }
+
+    #[test]
     fn normal_turn_is_independent_of_tangent_speeds() {
         let diagonal = Vec3::Y + Vec3::Z;
         for speed in [1., 1e-8, 1e-16] {
@@ -4678,6 +4747,70 @@ mod tests {
         }
         assert!(normal_turn(Vec3::X, Vec3::X, diagonal).is_err());
         assert!(normal_turn(Vec3::ZERO, Vec3::Y, diagonal).is_err());
+    }
+
+    /// A computed skin tangent that is zero, parallel or not finite is the
+    /// construction's defect: a named cause with its status, which loading
+    /// the equations flattens to `SM_ERR` like any other cause.
+    #[test]
+    fn a_degenerate_skin_tangent_is_a_named_defect() {
+        let diagonal = Vec3::Y + Vec3::Z;
+        let nan = Vec3::X * f64::NAN;
+        for (along, across) in [
+            (Vec3::ZERO, Vec3::Y),
+            (Vec3::X, Vec3::X),
+            (nan, Vec3::Y),
+            (Vec3::X, nan),
+        ] {
+            let e = normal_turn(along, across, diagonal).unwrap_err();
+            assert!(
+                matches!(e.blend_failure(), Some(BlendFailure::Defect { .. })),
+                "{e:?}"
+            );
+            assert_eq!(e.upstream_status(), Some(crate::error::SM_ERR));
+            let flat = as_sm_err(e.clone(), "op");
+            assert_eq!(flat.upstream_status(), Some(crate::error::SM_ERR));
+            assert_eq!(flat.cause(), Some(&e));
+        }
+        // Control: an argument the caller got wrong is still `InvalidInput`.
+        let k = Kernel::default();
+        let mut c = line(p(0., 0., 1.), p(1., 0., 1.));
+        let mut a = line(p(0., 0., 0.), p(1., 0., 0.));
+        let mut b = line(p(0., 0., 0.), p(1., 0.2, 0.));
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        let solver = FilletSolverType::ConstRadius;
+        let e = fsg
+            .create_surface(&k, f64::NAN, solver, &mut c, &mut a, &mut b)
+            .unwrap_err();
+        assert!(matches!(e, SolidError::InvalidInput { .. }), "{e:?}");
+        assert_eq!(as_sm_err(e.clone(), "op"), e);
+    }
+
+    /// The rails meet at t = 0 and lie level, `2 half` t apart, below a
+    /// centre 0.5 above them, so the flat skin between them turns away
+    /// from the circles. At a tolerance of 1, the midpoint of a span with
+    /// `half` 0.75 is a point, but its shares from 3/4 on are wider.
+    #[test]
+    fn a_point_midpoint_still_checks_the_wider_shares() {
+        use crate::geom::tol::ANG_TOL_RAD;
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        let centre = line(p(0., 0., 0.5), p(1., 0., 0.5));
+        let turn = |half: f64, tolerance: f64| {
+            let a = line(p(0., 0., 0.), p(1., -half, 0.));
+            let b = line(p(0., 0., 0.), p(1., half, 0.));
+            let skin = BSplineSurface::create_ruled_surface(&a, &b, SurfParamType::V).unwrap();
+            span_turn(&skin, &centre, [&a, &b], [0., 1.], tolerance).unwrap()
+        };
+        let (split, worst) = turn(0.75, 1.);
+        assert_eq!(split, None);
+        assert!(worst > ANG_TOL_RAD, "{worst}");
+        // Control: shares of point width stay individually exempt.
+        assert_eq!(turn(0.4, 1.), (None, 0.));
+        // Control: a span wide at its midpoint is still split there.
+        assert_eq!(turn(0.75, 0.5).0, Some(0.5));
     }
 
     /// A G^n section certificate that spent its work budget is not flattened to `SM_ERR`.

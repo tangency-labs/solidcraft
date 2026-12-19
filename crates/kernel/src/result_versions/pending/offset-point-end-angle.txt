@@ -1,0 +1,1 @@
+offset: an offset cap closing to a point gets stations until its first chord turns within the angular tolerance of the end tangent (#35014)

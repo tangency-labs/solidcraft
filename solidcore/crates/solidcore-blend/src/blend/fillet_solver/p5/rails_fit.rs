@@ -805,6 +805,49 @@ fn at_end_vertex(
     Ok(None)
 }
 
+/// Whether the off-face interval `j` of a grid round's `rail` (classified as `intervals`)
+/// is only the residue between the rail's closest approach to the grid vertex `grid` and
+/// its solved end. It must be the first or last interval, next to one on the face, and
+/// its boundary there must be `grid` itself. Another vertex whose zone reaches the grid is
+/// a separate contact. The whole interval lies within the part tolerance of the grid.
+///
+/// # Errors
+/// Those of the vertex lookup and the rail's evaluations.
+pub(super) fn grid_end_residue(
+    k: &Kernel,
+    target: &Brep,
+    rail: &Curve,
+    intervals: &[crate::intersect::curve_class::p1::CurveInterval<FilletClassObject>],
+    j: usize,
+    grid: crate::topology::VertexId,
+) -> Result<bool> {
+    let n = intervals.len();
+    let Some(ivl) = intervals.get(j) else {
+        return Ok(false);
+    };
+    let off_face = |i: usize| {
+        intervals
+            .get(i)
+            .is_some_and(|i| i.mid.point_class() == PointClassType::Unknown)
+    };
+    let at_grid = |point: &PointClassification<FilletClassObject>| {
+        point.point_class() == PointClassType::Vertex
+            && point.object().and_then(|o| o.target_entity().ok()) == Some(EntityRef::Vertex(grid))
+    };
+    let starts = j == 0 && at_grid(&ivl.end) && !off_face(1);
+    let ends = j + 1 == n && j > 0 && at_grid(&ivl.start) && !off_face(j - 1);
+    if n < 2 || !(starts || ends) {
+        return Ok(false);
+    }
+    let p = crate::topology::vertex::point(target, grid)?;
+    let tol = target.tolerance();
+    Ok(
+        rail.evaluate_point(k, ivl.interval.min())?.distance(p) <= tol
+            && rail.evaluate_point(k, ivl.interval.max())?.distance(p) <= tol
+            && rail.length(k, &ivl.interval, crate::math::EFF_ZERO)? <= tol,
+    )
+}
+
 /// A stretch of an off-face run of a closed rail on an open edge that lies in span, where
 /// the edge point nearest the rail is not an end ([`beyond_end_section`] finds none). Each
 /// bound is the run's own crossing of its face's boundary (`None`) or the cross section of
@@ -1103,22 +1146,8 @@ impl FilletSolver {
                     // interval between the closest approach and the solved
                     // endpoint. Only coalesce it inside the same grid zone.
                     if let Some(grid) = solver.solver().grid_end {
-                        let starts = j == 0
-                            && ivl.end.point_class() == PointClassType::Vertex
-                            && !off_face(1);
-                        let ends = j + 1 == n
-                            && j > 0
-                            && ivl.start.point_class() == PointClassType::Vertex
-                            && !off_face(j - 1);
-                        if n >= 2 && (starts || ends) {
-                            let p = crate::topology::vertex::point(target, grid)?;
-                            let tol = target.tolerance();
-                            if curve.evaluate_point(k, ivl.interval.min())?.distance(p) <= tol
-                                && curve.evaluate_point(k, ivl.interval.max())?.distance(p) <= tol
-                                && curve.length(k, &ivl.interval, crate::math::EFF_ZERO)? <= tol
-                            {
-                                continue;
-                            }
+                        if grid_end_residue(k, target, &curve, &intervals, j, grid)? {
+                            continue;
                         }
                     }
                     if j > 0 && off_face(j - 1) {

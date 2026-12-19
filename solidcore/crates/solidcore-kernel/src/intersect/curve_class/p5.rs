@@ -922,6 +922,12 @@ impl<O: ClassObject> CurveClassification<O> {
         // again after the surf/surf/surf block may edit the curve; `None` until taken
         let mut reach: Option<Option<Extent3d>> = None;
         for &vertex in vertices {
+            // Not upstream: the vertex the caller names is dropped within its own source
+            // zone (`CurveClassification::vertex_zone`), every other within the curve's
+            let source_zone = match self.vertex_zone {
+                Some((named, zone)) if named == vertex => zone,
+                _ => source_zone,
+            };
             let geometry = access.geometry();
             let vertex_zone = object_zone_tol_3d(k, geometry, Some(vertex))?;
             // Not upstream: a vertex the face surrounds on every side (a pole) bounds no
@@ -2360,6 +2366,49 @@ mod tests {
                 assert_eq!(cc.src_zone_tol_3d(), 4e-5);
             }
         }
+    }
+
+    /// A vertex zone (`set_vertex_zone`) bounds the drop of the vertex it names alone: a
+    /// vertex 2e-5 off the curve is met within the curve's source zone 4e-5, with no
+    /// vertex zone or one naming another object, and not within its own zone of 1e-5.
+    /// The classification keeps its source zone and its vertex zone.
+    #[test]
+    fn a_vertex_zone_bounds_the_drop_of_the_vertex_it_names_alone() {
+        let k = Kernel::default();
+        let point = Vec3::new(0.5, 2e-5, 0.0);
+        let mut body = Brep::new();
+        body.set_tolerance(1e-5);
+        let vertex = body.add_vertex(point).unwrap();
+        let g = VertexGeometry {
+            curve: geometry().0,
+            point: Some(point),
+            gap_calls: core::cell::Cell::new(0),
+            body_vertex: Some((body, vertex)),
+        };
+        let surface = Surface::from(crate::surface::plane::Plane::from_normal(
+            Vec3::ZERO,
+            Vec3::new(0.0, 0.0, 1.0),
+        ));
+        let met = |named: Option<(VertexTestObject, f64)>| {
+            let mut cc = vertex_classification(&k);
+            cc.set_size(&k, 1).unwrap();
+            cc.at_mut(0)
+                .unwrap()
+                .set_interval(&Extent1d::from_min_max(0.0, 1.0));
+            cc.set_src_zone_tol_3d(4e-5);
+            cc.set_vertex_zone(named);
+            cc.intersect_vertices(&k, &g, &[VertexTestObject::Vertex], &surface, false, true)
+                .unwrap();
+            assert_eq!(cc.src_zone_tol_3d(), 4e-5);
+            assert!(cc.vertex_zone() == named);
+            cc.intervals().iter().any(|i| {
+                i.start.object() == Some(VertexTestObject::Vertex)
+                    || i.end.object() == Some(VertexTestObject::Vertex)
+            })
+        };
+        assert!(met(None));
+        assert!(met(Some((VertexTestObject::Face, 1e-5))));
+        assert!(!met(Some((VertexTestObject::Vertex, 1e-5))));
     }
 
     #[test]

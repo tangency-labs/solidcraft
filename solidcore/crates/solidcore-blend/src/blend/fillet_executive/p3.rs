@@ -2126,6 +2126,15 @@ pub trait RailClassificationAccess<O: ClassObject + SolutionObject + Ord>:
         corner: O,
         executive: &mut FilletExecutive<O>,
     ) -> Result<()>;
+    /// Not upstream: whether `corner` has a grid Join whose edges still wait for the
+    /// rollover that brings the other round's rail onto its continuation. `false` (the
+    /// default) for an access without grid Joins.
+    ///
+    /// # Errors
+    /// Actual corner or vertex resolution failures.
+    fn rails_corner_awaits_rollover(&self, _corner: O) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 impl<O, A> RailClassificationAccess<O> for A
@@ -4660,7 +4669,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     ///
     /// # Errors
     /// Genuine missing capabilities propagate; ordinary operation failures retain
-    /// the native solver/corner failure metadata and every completed mutation.
+    /// the native solver/corner failure metadata and every completed mutation. A grid
+    /// Join whose rollover never came, whether or not the rollover ran, is the corner's
+    /// failure, caused by [`BlendFailure::JoinBlendsRollOffSection`].
     pub fn classify_solver_rails(
         &mut self,
         k: &mut Kernel,
@@ -4685,7 +4696,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         // the fork's (WR-631): not in a cliff overflow, which rolls over no tangent edge
         // (refused before) and whose rails run on past the cliffs, on their faces'
         // continuations
-        if self.options.classification && !self.cliff_overflow {
+        let rolls_over = self.options.classification && !self.cliff_overflow;
+        if rolls_over {
             let mut index = 0;
             while let Some(solver) = self.solvers.get(index).copied() {
                 k.check_cancelled(OP)?;
@@ -4699,6 +4711,24 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 }
                 index += 1;
             }
+        }
+        // Not upstream: a grid Join's edges wait for the rollover that brings the other
+        // round's rail onto the continuation. Every rollover has run here (or none runs), so
+        // a Join still waiting has no section to end on: refused before the adjusted
+        // corners' pass and the faces, never built as if its rollover had come.
+        let mut index = 0;
+        while let Some(corner) = self.corners.get(index).copied() {
+            index += 1;
+            if access.rails_corner_awaits_rollover(corner)? {
+                self.corner_vertex_failure(
+                    access,
+                    corner,
+                    "Fillet Corner Error: a Join's grid rollover never reached it",
+                    SolidError::blend(OP, BlendFailure::JoinBlendsRollOffSection),
+                )?;
+            }
+        }
+        if rolls_over {
             for corner in adjusted.iter().copied() {
                 ignore(access.rails_reinitialize_corner(k, corner, self))?;
                 self.rollover_adjusting = true;

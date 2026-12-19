@@ -638,6 +638,12 @@ pub struct CurveClassification<O> {
     /// two edges share, be the contact they have at that vertex
     /// ([`super::shared_vertex_run`]).
     pub(super) own_edge: Option<O>,
+    /// Not upstream: one vertex whose drop onto the classified curve
+    /// ([`CurveClassification::intersect_vertices_mut`]) takes this source zone in place of
+    /// the classification's, and the zone. Every other contact keeps the classification's
+    /// source zone. A fillet rail's merge holds its contact with the grid vertex to the
+    /// grid's contact budget this way, for one face query.
+    pub(super) vertex_zone: Option<(O, f64)>,
     /// Explicit ordinary face classification policy, retained with that face's result.
     pub(super) native_material_face: Option<O>,
     pub(super) native_foreign_support: Option<NativeForeignSupport<O>>,
@@ -795,6 +801,7 @@ impl<O: ClassObject> CurveClassification<O> {
             seam_hint: None,
             tangency_partner: None,
             own_edge: None,
+            vertex_zone: None,
             native_material_face: None,
             native_foreign_support: None,
             tgt_loops_only: false,
@@ -880,6 +887,10 @@ impl<O: ClassObject> CurveClassification<O> {
                 .transpose()?,
             tangency_partner: self.tangency_partner.map(&mut *f).transpose()?,
             own_edge: self.own_edge.map(&mut *f).transpose()?,
+            vertex_zone: self
+                .vertex_zone
+                .map(|(v, zone)| f(v).map(|v| (v, zone)))
+                .transpose()?,
             tgt_loops_only: self.tgt_loops_only,
             tgt_loops,
             other_classification: self.other_classification.map(&mut *f).transpose()?,
@@ -1221,6 +1232,19 @@ impl<O: ClassObject> CurveClassification<O> {
     /// classified here (see the field).
     pub fn set_own_edge(&mut self, edge: Option<O>) {
         self.own_edge = edge;
+    }
+
+    /// Not upstream: the vertex whose drop takes its own source zone, and the zone (see
+    /// the field).
+    #[must_use]
+    pub const fn vertex_zone(&self) -> Option<(O, f64)> {
+        self.vertex_zone
+    }
+
+    /// Not upstream: gives the drop of one vertex its own source zone, or none with
+    /// `None` (see the field).
+    pub fn set_vertex_zone(&mut self, zone: Option<(O, f64)>) {
+        self.vertex_zone = zone;
     }
 
     /// Not upstream: whether the classification's face is known to have no seam edge, so

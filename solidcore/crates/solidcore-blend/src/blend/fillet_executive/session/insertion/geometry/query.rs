@@ -253,8 +253,19 @@ pub(super) fn classify(
         return Err(invalid("handle is not a Face"));
     };
     geometry.body(role).face(face)?;
+    // A merge may hold this curve's contact with this face's grid vertex to a zone finer
+    // than the curve's own ([`super::ContactQuery`]): that vertex's drop alone, for this
+    // query alone. The classification's earlier vertex zone is back on every return.
+    let earlier = cc.vertex_zone();
+    let refined = geometry.contact_query.filter(|query| {
+        role == InsertionBody::Target && query.face == face && cc.curve() == Some(query.curve)
+    });
+    if let Some(query) = refined {
+        let grid = InsertionGeometry::handle(role, EntityRef::Vertex(query.vertex));
+        cc.set_vertex_zone(Some((grid, query.zone)));
+    }
     let mut objects = FaceObjectsMut { geometry, role };
-    curve_on_classify_mut(
+    let modified = curve_on_classify_mut(
         k,
         face,
         &mut objects,
@@ -263,7 +274,9 @@ pub(super) fn classify(
         false,
         false,
         true,
-    )
+    );
+    cc.set_vertex_zone(earlier);
+    modified
 }
 
 /// Legacy const query entry; owning native paths call `classify` instead.
