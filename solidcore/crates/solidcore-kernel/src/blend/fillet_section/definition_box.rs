@@ -2,8 +2,9 @@
 //! certificate of a blend on it (not upstream): its feet over the box's s by
 //! Krawczyk's operator on the faces under them (every polynomial piece the feet's box
 //! covers, hulled), then its arc in rounded interval arithmetic, in the centred form where
-//! one order more is held. Only a round of the ball's circle (a constant radius) between
-//! NURBS faces is enclosed.
+//! one order more is held. The blend certificate reads a constant-radius circular section
+//! between NURBS faces. The volume enclosure also reads circular sections with a single
+//! linear radius span and constant-radius G^n sections with a fixed thumbweight.
 //!
 //! Not in the pinned upstream: the SolidCraft fork's `source/SMLib/src/SmFilletSection.cpp`
 //! (tangency-labs/smlib@c5b6bb7, smlib#101, merged at 852dd8c). A round of one radius
@@ -45,8 +46,8 @@
 
 use super::certificate::{
     every_crossing_face_held, feet_cross_a_knot, gn_enclose_on_held_pieces, gn_enclose_over_using,
-    is_foot_past_domain_end, knot_cuts, no_part_of_the_box, onto_leader_ends, partials_hull,
-    Enclosure, EndContinuation, GnLaw, NurbsCurve, SpanAt,
+    is_foot_past_domain_end, knot_cuts, law_series, no_part_of_the_box, onto_leader_ends,
+    partials_hull, Enclosure, EndContinuation, GnLaw, NurbsCurve, SpanAt,
 };
 use super::definition::{t2_pow, tv_dot, T2Of, TvOf};
 use super::feet_tm::Ft;
@@ -60,7 +61,9 @@ use super::station::{
 use crate::error::blend::{BlendFailure, SectionLimit, SectionProof};
 use crate::error::{Failure, Result, SolidError};
 use crate::kernel::Kernel;
+use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface::BSplineSurface;
+use crate::nurbs::math::NOW;
 use crate::surface::procedural_blend::{ProceduralBlend, PROCEDURAL_BLEND_TYPE};
 use crate::surface::surface::{Surface, SurfaceKind};
 use std::sync::Arc;
@@ -111,6 +114,8 @@ pub struct GnDefFace<'a> {
     /// `adR`, `adSide`.
     pub r: [f64; 2],
     side: [f64; 2],
+    /// The radius along the leader, for a circular section with one linear law span.
+    law: Option<GnLaw<'a>>,
     /// Not the fork's: how its stations close on supports of one height profile
     /// ([`super::shared_profile`]); `None` for the offsets of fixed lengths.
     closes: Option<GnLaw<'static>>,
@@ -186,6 +191,10 @@ fn enclosable_of_order(surface: &Surface, takes: impl Fn(u32) -> bool) -> bool {
     if !takes(d.order()) || d.law().is_some() {
         return false;
     }
+    has_nurbs_supports(d)
+}
+
+fn has_nurbs_supports(d: &ProceduralBlend) -> bool {
     for i in 0..2 {
         let Some(sup) = d.support(i) else {
             return false;
@@ -199,8 +208,32 @@ fn enclosable_of_order(surface: &Surface, takes: impl Fn(u32) -> bool) -> bool {
     true
 }
 
+/// One finite, non-rational span of degree one. Raw curve data can have a knot
+/// count or control weights that disagree with the degree.
+fn is_linear_radius_law(law: &BSplineCurve) -> bool {
+    let Ok(curve) = law.nurb_ref() else {
+        return false;
+    };
+    let [first, lo, hi, last] = curve.knots() else {
+        return false;
+    };
+    let [a, b] = curve.cpts() else {
+        return false;
+    };
+    curve.degree() == 1
+        && first.is_finite()
+        && last.is_finite()
+        && first <= lo
+        && lo < hi
+        && hi <= last
+        && (hi - lo).is_finite()
+        && [a, b]
+            .into_iter()
+            .all(|p| p.w == NOW && p.to_array().into_iter().all(f64::is_finite))
+}
+
 /// Not the fork's (#13644): a definition the volume enclosure reads on its section, the
-/// ball's circle ([`definition_enclosable`]) or a G^n section (order 2 to
+/// ball's circle at constant radius or with one linear radius span, or a G^n section (order 2 to
 /// [`GN_MAX_ORDER`]) of a fixed thumbweight below 1, of constant offsets (no radius law;
 /// the feet are enclosed on each support's offset) between two NURBS faces, whose form's
 /// coefficients are finite (a thumbweight far enough below 0 overflows them).
@@ -215,7 +248,14 @@ pub fn section_enclosable(surface: &Surface) -> bool {
     };
     let order = d.order() as usize;
     if order == 1 {
-        return definition_enclosable(surface);
+        let Some(law) = d.law() else {
+            return definition_enclosable(surface);
+        };
+        // The feet's solve reads the supports themselves. The interval solve must see
+        // those same surfaces in their NURBS form, including supports with kept definitions.
+        return has_nurbs_supports(d)
+            && (0..2).all(|i| d.support(i).is_some_and(|s| !s.net_is_fitted()))
+            && is_linear_radius_law(law);
     }
     let w = d.def.thumbweight;
     let fixed = w != GN_THUMBWEIGHT_EQUAL_AREA && w.is_finite() && w < 1.0;
@@ -228,13 +268,7 @@ pub fn section_enclosable(surface: &Surface) -> bool {
         .iter()
         .chain(form.g.iter().flatten().flatten())
         .all(|x| x.is_finite());
-    finite
-        && (0..2).all(|i| {
-            d.support(i).is_some_and(|sup| {
-                sup.is_kind_of(BSplineSurface::TYPE).unwrap_or(false)
-                    && !sup.is_kind_of(PROCEDURAL_BLEND_TYPE).unwrap_or(true)
-            })
-        })
+    finite && has_nurbs_supports(d)
 }
 
 /// `sm_GnDefFaceOf`: the face `surface`, a blend by its definition, for the certificate.
@@ -275,7 +309,8 @@ pub fn gn_chord_or_arc_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<G
 }
 
 /// Not the fork's (#13644): [`gn_def_face_of`] for the volume enclosure, which also reads a
-/// G^n section of a fixed thumbweight on its definition ([`section_enclosable`]).
+/// G^n section of a fixed thumbweight or a round with one linear radius span on its
+/// definition ([`section_enclosable`]).
 ///
 /// # Errors
 ///
@@ -286,7 +321,7 @@ pub fn gn_section_face_of<'a>(k: &Kernel, surface: &'a Surface) -> Result<GnDefF
         SurfaceKind::ProceduralBlend(d) if section_enclosable(surface) => def_face(k, d),
         _ => Err(SolidError::invalid_input(
             OP,
-            "a blend by its definition whose section is not enclosed (the ball's circle of one radius or a G^n section of a fixed thumbweight and constant offsets, between NURBS faces, is)",
+            "a blend whose section is not enclosed (circular sections with a constant or linear radius and fixed-thumbweight G^n sections with constant offsets, between NURBS faces, are enclosed)",
         )),
     }
 }
@@ -327,6 +362,7 @@ fn def_face<'a>(k: &Kernel, def: &'a ProceduralBlend) -> Result<GnDefFace<'a>> {
             def.offset(0).unwrap_or(f64::NAN),
             def.offset(1).unwrap_or(f64::NAN),
         ],
+        law: def.law().map(GnLaw::of).transpose()?,
         side: [
             def.side(0).unwrap_or(f64::NAN),
             def.side(1).unwrap_or(f64::NAN),
@@ -342,6 +378,31 @@ fn def_face<'a>(k: &Kernel, def: &'a ProceduralBlend) -> Result<GnDefFace<'a>> {
         form: (n >= 2).then(|| Arc::new(gn_form(n, def.def.thumbweight))),
         ends_cut: false,
     })
+}
+
+impl GnDefFace<'_> {
+    /// The touch circle takes one more order of the ball centre for its tangent.
+    fn max_partials_order(&self) -> usize {
+        MAX_S - usize::from(self.law.is_some())
+    }
+
+    fn law_covers(&self, s: Ivl) -> bool {
+        match &self.law {
+            None => true,
+            Some(GnLaw::Curve { curve, .. }) => {
+                let domain = curve.natural_interval();
+                curve.is_out_of_bounds_enabled() || (s.lo >= domain.min() && s.hi <= domain.max())
+            }
+            Some(GnLaw::EqualSetback(_) | GnLaw::SharedProfile(_)) => false,
+        }
+    }
+
+    /// What the enclosure of the feet reads besides the offsets: the radius law, or how the
+    /// stations close on a shared profile. A definition has at most one of them, since a
+    /// shared profile is only derived for a ball of one radius.
+    fn enclosure_law(&self) -> Option<&GnLaw<'_>> {
+        self.law.as_ref().or(self.closes.as_ref())
+    }
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -485,11 +546,15 @@ fn solve_piece(
         .into_error();
         Box::new((e, later))
     })?;
-    let opts = StationOptions {
-        rule: d.closes.as_ref().and_then(GnLaw::rule),
-        ..StationOptions::default()
-    };
-    match gn_solve_station_with(k, d.sup, def.leader(), s, seed, d.r, d.side, tr, tol, opts).0 {
+    let station = law_series(d.law.as_ref(), s, tr.s(), false).and_then(|radius| {
+        let opts = StationOptions {
+            law: radius.as_ref(),
+            rule: d.closes.as_ref().and_then(GnLaw::rule),
+            ..StationOptions::default()
+        };
+        gn_solve_station_with(k, d.sup, def.leader(), s, seed, d.r, d.side, tr, tol, opts).0
+    });
+    match station {
         Ok((st, _)) => {
             let mut ax = [[0.0_f64; 4]; 3];
             for (i, row) in ax.iter_mut().enumerate() {
@@ -674,6 +739,14 @@ fn box_st(d: &GnDefFace<'_>, ua: f64, ub: f64, va: f64, vb: f64) -> Result<(Ivl,
 /// lies on (a point on a knot: once with each side's piece), so each part's definition is
 /// that of one polynomial piece of the leader, exact (#2570).
 fn leader_parts(d: &GnDefFace<'_>, s: Ivl) -> Result<Vec<(Ivl, usize)>> {
+    // The box proof continues its polynomial. With continuation disabled, the
+    // definition clamps the law outside its domain.
+    if !d.law_covers(s) {
+        return Err(SolidError::Unsupported {
+            operation: OP,
+            reason: "a box outside the domain of a radius law without continuation",
+        });
+    }
     let l = &d.leader;
     let s = if d.ends_cut {
         onto_leader_ends(l, s)
@@ -785,13 +858,11 @@ fn partials_on(
     lk: usize,
     use_lk: usize,
 ) -> Result<(Partials<Ivl>, bool, bool)> {
-    if lk > MAX_S {
+    let most = d.max_partials_order();
+    if lk > most {
         return Err(SolidError::blend(
             OP,
-            BlendFailure::SectionUnsupported(SectionLimit::OrderPastSeries {
-                order: lk,
-                most: MAX_S,
-            }),
+            BlendFailure::SectionUnsupported(SectionLimit::OrderPastSeries { order: lk, most }),
         ));
     }
     // the net's piece that holds the part: the caller names the piece its own box's middle is
@@ -822,6 +893,7 @@ fn partials_on(
         *xb = c0 + db * (c1 + db * c2);
     }
     let [n0, n1] = &d.sup_n;
+    let feet_order = lk + usize::from(d.law.is_some());
     let mut on_piece: Option<[bool; 2]> = None;
     let e = match gn_enclose_over_using(
         k,
@@ -831,8 +903,8 @@ fn partials_on(
         d.r,
         d.side,
         d.n,
-        lk,
-        d.closes.as_ref(),
+        feet_order,
+        d.enclosure_law(),
         None,
         d.ends,
         use_lk,
@@ -844,12 +916,12 @@ fn partials_on(
         Err(e @ SolidError::Unsupported { .. }) => return Err(e),
         // the enclosure not proved over the feet's box (a narrower box may prove it); across a
         // face's knot line below C^2, on the face's piece the net's piece holds (T-4812)
-        Ok(None) => match on_the_held_pieces(k, d, net, kk, &piece, &at, lk)? {
+        Ok(None) => match on_the_held_pieces(k, d, net, kk, &piece, &at, feet_order)? {
             Some((e, p)) => {
                 on_piece = Some(p);
                 e
             }
-            None => match reseeded(k, d, net, kk, &piece, &at, lk, use_lk)? {
+            None => match reseeded(k, d, net, kk, &piece, &at, feet_order, use_lk)? {
                 Some((e, p)) => {
                     on_piece = p;
                     e
@@ -879,7 +951,7 @@ fn partials_on(
 
     let sum = match &d.form {
         Some(form) => form_over(&e, form, d.n, t, lk)?,
-        None => arc_over(&e, t, lk, d.def.order() == 0)?,
+        None => arc_over(&e, t, lk, d.def.order() == 0, d.law.is_some())?,
     };
 
     // to the surface's (u, v): d/du = b_s d/ds (b_t d/dt when swapped), d/dv the other
@@ -917,8 +989,8 @@ fn partials_on(
     Ok((out, crossed, held))
 }
 
-/// The ball's circle over `s x t` from the feet's enclosure `e` (its rails and centre in s):
-/// the arc from the first rail to the second about the ball's centre, weights 1,
+/// The circle over `s x t` from the feet's enclosure `e` (its rails and centre in s):
+/// the arc from the first rail to the second about the ball's or touch circle's centre, weights 1,
 /// cos(theta / 2), 1, as `EvaluateDefinition` makes it, in `(sigma, dt)` to total order `lk`
 /// (the rest is not asked for). With `chord`, a chamfer's chord between the rails instead,
 /// `(1 - t) rho_1 + t rho_2` (#20432).
@@ -926,7 +998,7 @@ fn partials_on(
 /// # Errors
 ///
 /// `SM_ERR` where a radius or the arc's weight is not proved positive.
-fn arc_over(e: &Enclosure, t: Ivl, lk: usize, chord: bool) -> Result<Tv> {
+fn arc_over(e: &Enclosure, t: Ivl, lk: usize, chord: bool, touch: bool) -> Result<Tv> {
     let one = Ivl::from(1.0);
     let mut rho1 = Tv::zero_with_order(lk, lk, lk);
     let mut rho2 = rho1.clone();
@@ -959,6 +1031,17 @@ fn arc_over(e: &Enclosure, t: Ivl, lk: usize, chord: bool) -> Result<Tv> {
         });
         let [bs0, bs1] = &basis;
         return Ok(rho1.times(bs0).add(&rho2.times(bs1)));
+    }
+    if touch {
+        let mut tangent = Tv::zero_with_order(lk, lk, lk);
+        for (dc, c) in tangent.a.iter_mut().zip(&e.v.a) {
+            for i in 0..=lk {
+                dc.set(i, 0, Ivl::from((i + 1) as f64) * c.at(i + 1, 0));
+            }
+        }
+        let inv_speed2 = t2_pow(&tv_dot(&tangent, &tangent), -1.0)?;
+        let along = tv_dot(&rho1.sub(&m), &tangent).mul(&inv_speed2);
+        m = m.add(&tangent.times(&along));
     }
     let b1 = rho1.sub(&m);
     let b2 = rho2.sub(&m);
@@ -1114,7 +1197,7 @@ fn reseeded(
         d.side,
         d.n,
         lk,
-        d.closes.as_ref(),
+        d.enclosure_law(),
         None,
         d.ends,
         use_lk,
@@ -1174,6 +1257,11 @@ fn on_the_held_pieces(
     at: &SpanAt,
     lk: usize,
 ) -> Result<Option<(Enclosure, [bool; 2])>> {
+    // A law round's net may have been refitted across a support knot. Its net
+    // stations cannot certify which support piece contains the feet.
+    if d.law.is_some() {
+        return Ok(None);
+    }
     let knots = if d.swapped { &net.v } else { &net.u };
     let (Some(&k0), Some(&k1)) = (knots.get(kk), knots.get(kk + 1)) else {
         return Ok(None);
@@ -1259,7 +1347,7 @@ pub(crate) fn definition_partials_over_box_centred(
     lk: usize,
 ) -> Result<(Partials<Ivl>, Option<CentredPartials>)> {
     crate::profile::profile_scope!(k, "blend::certificate::definition_partials_over_box");
-    if !(lk < MAX_S && (ub > ua || vb > va)) {
+    if !(lk < d.max_partials_order() && (ub > ua || vb > va)) {
         return Ok((
             definition_partials_naive(k, d, net, ku, kv, ua, ub, va, vb, lk)?,
             None,
@@ -1337,13 +1425,11 @@ pub fn definition_partials_tm(
     lk: usize,
 ) -> Result<Partials<Ft>> {
     let refused = || SolidError::blend(OP, BlendFailure::SectionNotProved(SectionProof::Enclosure));
-    if lk > MAX_S {
+    let most = d.max_partials_order();
+    if lk > most {
         return Err(SolidError::blend(
             OP,
-            BlendFailure::SectionUnsupported(SectionLimit::OrderPastSeries {
-                order: lk,
-                most: MAX_S,
-            }),
+            BlendFailure::SectionUnsupported(SectionLimit::OrderPastSeries { order: lk, most }),
         ));
     }
     let um = u.c.first().map_or(f64::NAN, |c| c.mid());
@@ -1362,7 +1448,7 @@ pub fn definition_partials_tm(
     let (ua, ub) = (cmin(ur.lo, um), cmax(ur.hi, um));
     let (va, vb) = (cmin(vr.lo, vm), cmax(vr.hi, vm));
     let kk = if d.swapped { kv } else { ku };
-    let top = MAX_S.min(lk + TM_DEPTH);
+    let top = most.min(lk + TM_DEPTH);
     let (s, t) = box_st(d, ua, ub, va, vb)?;
     let parts = leader_parts(d, s)?;
     let [(part, leader)] = parts.as_slice() else {
@@ -1528,6 +1614,30 @@ pub mod rows;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_linear_radius_law_requires_complete_finite_curve_data() {
+        use crate::nurbs::math::CPoint;
+
+        let points = [
+            CPoint::new(1.0, 0.0, 0.0, NOW),
+            CPoint::new(2.0, 0.0, 0.0, NOW),
+        ];
+        let full = [0.0, 0.0, 1.0, 1.0];
+        let make =
+            |u: &[f64], p: &[CPoint]| BSplineCurve::from_data(3, 1, u.len() - 1, 1, p, u).unwrap();
+        assert!(is_linear_radius_law(&make(&full, &points)));
+        assert!(!is_linear_radius_law(&make(&[0.0, 0.0, 1.0], &points)));
+        let [a, b] = points;
+        let nonfinite = [
+            a,
+            CPoint {
+                x: f64::INFINITY,
+                ..b
+            },
+        ];
+        assert!(!is_linear_radius_law(&make(&full, &nonfinite)));
+    }
 
     /// [`onto_net`] cuts a finite box to the net's knots, and leaves a side with a NaN or an
     /// infinite end as it is, so that the box is still refused later: `f64::max` and `min` drop
