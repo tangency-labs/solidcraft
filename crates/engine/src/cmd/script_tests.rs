@@ -408,6 +408,27 @@ fn left_out(s: &mut Session, reason: &str) {
     assert!(t.doc.configs.is_empty(), "the table is left out whole");
 }
 
+/// A text parameter the export leaves out (it reads a parameter the script does not create) is no
+/// column for the replay to configure: the table is left out whole, as for any such column.
+#[test]
+fn a_column_for_a_text_parameter_the_script_leaves_out_leaves_the_table_out() {
+    let mut s = Session::default();
+    plate(&mut s);
+    s.doc_mut().text_params.push(solidcraft_doc::text_params::TextParam {
+        name: "Full".into(),
+        text: "'x' + number(ghost, 0)".into(),
+        comment: String::new(),
+        built: true,
+    });
+    run(&mut s, "config.configure", json!({"params": ["Full"]}));
+    let r = run(&mut s, "timeline.export_script", json!({}));
+    let omitted = r["omitted"].to_string();
+    assert!(omitted.contains("text parameters built from a parameter the script does not create (Full)"), "{r}");
+    assert!(omitted.contains("configurations (") && omitted.contains("parameter `Full`"), "{r}");
+    let t = replay(&r["script"]);
+    assert!(t.doc.configs.is_empty(), "the table is left out whole");
+}
+
 /// Text parameters replay as `parameters.add` steps: their text (quoted, built from a number and
 /// another text), comment and favourite, the sketch text that reads one, and a configuration
 /// column that sets one. A favourite text parameter used to break the replay at its

@@ -1210,7 +1210,10 @@ fn timeline_steps(
 
     // The configuration table, once the features, parameters and bodies its columns name exist.
     if !doc.configs.is_empty() {
-        match config_steps(doc, has_body, &mut omitted) {
+        // A text parameter the script left out (it reads a parameter the script does not create)
+        // is no column for a replay to configure.
+        let left_out: Vec<&str> = texts.iter().map(|p| p.name.as_str()).collect();
+        match config_steps(doc, has_body, &left_out, &mut omitted) {
             Ok(steps) => out.extend(steps),
             Err(why) => omitted.push(format!("configurations ({why})")),
         }
@@ -1226,7 +1229,12 @@ fn timeline_steps(
 /// active row. Row ids are not kept (a row is found by its name). `Err` says why the table
 /// can't be written, and then none of it is: a replay that stops at one of its steps is worse
 /// than a table listed as left out.
-fn config_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, omitted: &mut Vec<String>) -> std::result::Result<Vec<Value>, String> {
+fn config_steps(
+    doc: &Document,
+    has_body: &dyn Fn(&str) -> bool,
+    left_out_texts: &[&str],
+    omitted: &mut Vec<String>,
+) -> std::result::Result<Vec<Value>, String> {
     let table = &doc.configs;
     let mut out = Vec::new();
     // The parameters the script creates: the design's own, the inputs the features name, and the
@@ -1235,7 +1243,8 @@ fn config_steps(doc: &Document, has_body: &dyn Fn(&str) -> bool, omitted: &mut V
     for column in &table.columns {
         let params = match column {
             Column::Param(name) => {
-                if !known.iter().any(|(known, _, _)| known == name) && doc.text_param(name).is_none() {
+                let text = doc.text_param(name).is_some() && !left_out_texts.contains(&name.as_str());
+                if !known.iter().any(|(known, _, _)| known == name) && !text {
                     return Err(format!("a column for parameter `{name}`, which the script does not create"));
                 }
                 json!({"param": name})
