@@ -1,0 +1,1 @@
+offset: surface-surface intersection no longer snaps a crossing trace onto a transverse boundary start point of the opposite crossing branch across a near-saddle (#34578).
