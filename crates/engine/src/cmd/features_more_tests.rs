@@ -40,7 +40,7 @@ fn knurl_keeps_a_named_face_and_rebuilds_its_dimensional_pitch() {
         assert_eq!(out[field], explicit_out[field]);
     }
     let id = out["feature"].as_u64().unwrap();
-    assert_eq!(s.doc.feature(id).unwrap().face_names, [name.clone()]);
+    assert_eq!(s.doc.feature(id).unwrap().face_names.as_slice(), std::slice::from_ref(name));
     assert_eq!(out["groove_count"], 94);
     assert!((out["effective_pitch"].as_f64().unwrap() - 1.002635953).abs() < 1e-8);
     assert!((out["root_diameter"].as_f64().unwrap() - 29.4).abs() < 1e-8);
@@ -207,7 +207,7 @@ fn knurl_whole_rim_blends_survive_recount_but_refuse_consumption() {
         let knurl = run(&mut s, "solid.knurl", grip.clone())["feature"].as_u64().unwrap();
         // This azimuth lies in the land between the first two grooves in the 20-groove fixture.
         let a = 44.0_f64.to_radians();
-        let pick = [15.0 * a.cos(), 15.0 * a.sin(), 28.0];
+        let pick = [15.0 * a.det_cos(), 15.0 * a.det_sin(), 28.0];
         let mut blend = json!({"body":"Stock","name":"Blend","edges":[pick]});
         blend[size] = json!(0.5);
         run(&mut s, command, blend);
@@ -254,8 +254,7 @@ fn knurl_whole_rim_blends_survive_recount_but_refuse_consumption() {
         check(&mut s, 32.0, 30.0, 20);
         run(&mut s, "parameters.change", json!({"name":"grip_pitch","expression":"4 mm"}));
         check(&mut s, 32.0, 30.0, 25);
-        let mut reopened = Session::default();
-        reopened.doc = solidcraft_doc::format::read(&s.doc.to_json()).unwrap().into();
+        let mut reopened = Session { doc: solidcraft_doc::format::read(&s.doc.to_json()).unwrap().into(), ..Default::default() };
         reopened.refresh();
         check(&mut reopened, 32.0, 30.0, 25);
 

@@ -17,6 +17,7 @@ const CONTRACT: TypedContract<KnurlParams> = TypedContract::new();
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new(CMD, "Knurl", crate::checked!("solid.knurl", knurl))
+        .icon("knurl")
         .begins_edit_when(|params| {
             // A refused pattern must not finish an active sketch before validation.
             params.get("pattern").is_none_or(|value| value.as_str().and_then(KnurlPattern::from_id).is_some_and(KnurlPattern::is_available))

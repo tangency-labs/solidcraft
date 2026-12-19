@@ -5758,7 +5758,7 @@ fn knurl_round_trips_and_rebuilds_with_stable_groove_names() {
         assert_eq!(measured.shells, 1);
         measured.volume
     };
-    let stock_volume = std::f64::consts::PI * 15.0_f64.powi(2) * 28.0;
+    let stock_volume = std::f64::consts::PI * 15.0_f64.det_powi(2) * 28.0;
     let knurled_volume = stock_volume - 168.088_524_863_051;
     let assert_volume = |model: &Model, expected: f64| assert!((volume(&model.state()) - expected).abs() < 1e-6);
     assert_volume(&model, knurled_volume);

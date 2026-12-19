@@ -15225,6 +15225,7 @@ fn cached_feature_replay_clones_carried_bodies_once() {
         named_faces: None,
         added_threads: Arc::from([]),
         modelled_threads: None,
+        knurl_report: None,
         clear_of: Arc::from([]),
         clear_read_indices: Arc::from([]),
         relative: Some(Arc::new(Relative { read: Vec::new(), made: vec![made], counter: CARRIED + 1 })),

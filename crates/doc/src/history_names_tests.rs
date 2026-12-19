@@ -995,6 +995,7 @@ mod one_pass_lineage {
 mod knurl {
     use crate::knurl::KnurlPattern;
     use crate::{Document, FacePick, FeatureKind, Model, Operation, dir_expr, point_expr};
+    use cad_geom::det::DetMath;
     use cad_values::Vec3;
     use serde_json::{Value, json};
 
@@ -1088,7 +1089,7 @@ mod knurl {
         let stock = model.state();
         assert_eq!(stock.bodies.len(), 1);
         let stock_volume = solidcraft_kernel::measure(&stock.bodies[0].body).unwrap().volume;
-        assert!((stock_volume - std::f64::consts::PI * 15.0f64.powi(2) * 28.0).abs() < 1e-6);
+        assert!((stock_volume - std::f64::consts::PI * 15.0f64.det_powi(2) * 28.0).abs() < 1e-6);
         assert!(stock_volume > valid_volume);
         let saved_unavailable: Value = serde_json::from_str(&unavailable.to_json()).unwrap();
         assert_eq!(saved_unavailable["features"][knurl_index]["pattern"], "diagonal_left");
@@ -1125,7 +1126,7 @@ mod knurl {
             // The circular sector less the triangle from the axis to the two mouths and root
             // has area r² asin(y/r) - root*y.
             let mouth_half = ((2.0 * radius * radius - root * root).sqrt() - root) / 2.0;
-            let groove_area = radius * radius * (mouth_half / radius).asin() - root * mouth_half;
+            let groove_area = radius * radius * (mouth_half / radius).det_asin() - root * mouth_half;
             let expected = std::f64::consts::PI * radius * radius * 28.0 - groove_area * 20.0 * f64::from(count);
             let [body] = state.bodies.as_slice() else { panic!("one stock solid expected") };
             assert_eq!(body.body.material_region_count(), 1);
@@ -1135,7 +1136,9 @@ mod knurl {
 
         doc.set_param("stock_height", "35 mm", Some("mm"), None).unwrap();
         let origin = Vec3::new(50.0, 25.0, -10.0);
-        let FeatureKind::Cylinder { base, axis, .. } = &mut doc.feature_mut(cylinder).unwrap().kind else { unreachable!() };
+        let FeatureKind::Cylinder { base, axis, .. } = &mut doc.feature_mut(cylinder).unwrap().kind else {
+            panic!("the stock feature must be a Cylinder")
+        };
         (*base, *axis) = (point_expr(origin), dir_expr(Vec3::X));
         model.evaluate(&doc);
         assert!(model.result(knurl).unwrap().error.is_none(), "{:?}", model.result(knurl).unwrap().error);
@@ -1144,9 +1147,11 @@ mod knurl {
         let body = &state.bodies[0];
         let middle_root = root_edge(body, knurl, 20, Vec3::ZERO).1.point;
         assert!((middle_root.x - 63.0).abs() < 1e-8);
-        assert!(((middle_root.y - origin.y).hypot(middle_root.z - origin.z) - 14.7).abs() < 1e-8);
+        assert!(((middle_root.y - origin.y).det_hypot(middle_root.z - origin.z) - 14.7).abs() < 1e-8);
 
-        let FeatureKind::Knurl { length, offset, .. } = &mut doc.feature_mut(knurl).unwrap().kind else { unreachable!() };
+        let FeatureKind::Knurl { length, offset, .. } = &mut doc.feature_mut(knurl).unwrap().kind else {
+            panic!("the feature under test must be a Knurl")
+        };
         (*length, *offset) = (None, "0 mm".into());
         for (height, centre) in [(35, 67.5), (38, 69.0)] {
             doc.set_param("stock_height", &format!("{height} mm"), Some("mm"), None).unwrap();
@@ -1191,7 +1196,9 @@ mod knurl {
             ("4.7 mm", "0.3 mm", "3 mm", Some("20 mm"), 13.0, true),
         ];
         for (pitch_expr, depth_expr, start, span, edge_z, cap_present) in unchanged_count {
-            let FeatureKind::Knurl { pitch, depth, offset, length, .. } = &mut doc.feature_mut(knurl).unwrap().kind else { unreachable!() };
+            let FeatureKind::Knurl { pitch, depth, offset, length, .. } = &mut doc.feature_mut(knurl).unwrap().kind else {
+                panic!("the feature under test must be a Knurl")
+            };
             (*pitch, *depth, *offset, *length) = (pitch_expr.into(), depth_expr.into(), start.into(), span.map(Into::into));
             model.evaluate(&doc);
             assert!(model.result(knurl).unwrap().error.is_none(), "{:?}", model.result(knurl).unwrap().error);
@@ -1204,7 +1211,7 @@ mod knurl {
             assert!(check(&st, &cap).is_some());
         }
 
-        let FeatureKind::Knurl { pitch, .. } = &mut doc.feature_mut(knurl).unwrap().kind else { unreachable!() };
+        let FeatureKind::Knurl { pitch, .. } = &mut doc.feature_mut(knurl).unwrap().kind else { panic!("the feature under test must be a Knurl") };
         *pitch = "4.5 mm".into();
         model.evaluate(&doc);
         let changed = model.state();
@@ -1256,7 +1263,7 @@ mod knurl {
         assert!(!state.knurl_reports.contains_key(&knurl));
         assert_eq!(state.bodies.len(), 2);
         let other = state.bodies.iter().find(|body| body.feature == independent).unwrap();
-        assert!((solidcraft_kernel::measure(&other.body).unwrap().volume - std::f64::consts::PI * 15.0f64.powi(2) * 28.0).abs() < 1e-6);
+        assert!((solidcraft_kernel::measure(&other.body).unwrap().volume - std::f64::consts::PI * 15.0f64.det_powi(2) * 28.0).abs() < 1e-6);
         doc.feature_mut(cylinder).unwrap().kind = original;
         model.evaluate(&doc);
         assert!(model.result(knurl).unwrap().error.is_none());

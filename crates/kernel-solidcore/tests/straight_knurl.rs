@@ -2,6 +2,7 @@
 
 use std::f64::consts::TAU;
 
+use cad_geom::det::DetMath;
 use kernel::history::{BodyHistory, Change, EdgeOrigin, FaceOrigin};
 use kernel::knurl::{Algorithm, Knurled, Request, SideOfGroove, straight};
 use kernel::{Body, BoolOp, FaceSurface, PointClass, boolean, cylinder};
@@ -41,11 +42,11 @@ fn actual(body: &Body, radius: f64, request: Request, algorithm: Algorithm, coun
     // from the production planner or a measured body.
     let a = request.angle_deg.to_radians() / 2.0;
     let root = radius - request.depth;
-    let mouth = a - (root / radius * a.sin()).asin();
+    let mouth = a - (root / radius * a.det_sin()).det_asin();
     let dx = mouth / 4096.0;
     let area = (0..4096)
         .map(|i| {
-            let flank = root * a.sin() / (a - (f64::from(i) + 0.5) * dx).sin();
+            let flank = root * a.det_sin() / (a - (f64::from(i) + 0.5) * dx).det_sin();
             (radius * radius - flank * flank) * dx
         })
         .sum::<f64>();
@@ -266,7 +267,7 @@ fn intact_and_consumed_rims_have_distinct_coverage_of_their_exact_source_edge() 
         let request = Request { pitch, ..ask(radius, count) };
         let untouched = actual(&body, radius, request, Algorithm::Direct, count)?;
         let consumed = actual(&body, radius, Request { offset: 0.0, length: height, ..request }, Algorithm::Direct, count)?;
-        let half_mouth_angle = std::f64::consts::FRAC_PI_4 - ((radius - request.depth) * std::f64::consts::FRAC_1_SQRT_2 / radius).asin();
+        let half_mouth_angle = std::f64::consts::FRAC_PI_4 - ((radius - request.depth) * std::f64::consts::FRAC_1_SQRT_2 / radius).det_asin();
         let remaining_span = TAU - 2.0 * f64::from(count) * half_mouth_angle;
         for (result, expected_span, expected_cap_change) in [(&untouched.body, TAU, Change::Kept), (&consumed.body, remaining_span, Change::Modified)]
         {
@@ -284,7 +285,7 @@ fn intact_and_consumed_rims_have_distinct_coverage_of_their_exact_source_edge() 
                 if origins.contains(&source) {
                     let circle = kernel::edge_circle(result, edge).ok_or("noncircular rim descendant")?;
                     let centre = circle.center - top;
-                    assert!(centre.x.hypot(centre.y).hypot(centre.z) < 1e-8);
+                    assert!(centre.x.det_hypot(centre.y).det_hypot(centre.z) < 1e-8);
                     assert!((circle.radius - radius).abs() < 1e-8);
                     span += circle.angle.abs();
                     let vertices = topology.edge_vertices(edge).ok_or("rim edge vertices missing")?;

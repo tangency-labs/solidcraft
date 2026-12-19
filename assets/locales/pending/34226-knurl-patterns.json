@@ -14,7 +14,7 @@
   },
   "ar": {
     "cmd.solid_knurl": "تخريش",
-    "feature_name.Knurl": "تخريش",
+    "feature_name.Knurl": "تخريش {number}",
     "knurl.pattern.cross_raised": "متقاطع بارز",
     "knurl.pattern.cross_recessed": "متقاطع غائر",
     "knurl.pattern.diagonal_left": "مائل إلى اليسار",
@@ -29,7 +29,7 @@
   },
   "de": {
     "cmd.solid_knurl": "Rändeln",
-    "feature_name.Knurl": "Rändeln",
+    "feature_name.Knurl": "Rändeln {number}",
     "knurl.pattern.cross_raised": "Kreuzrändel erhaben",
     "knurl.pattern.cross_recessed": "Kreuzrändel vertieft",
     "knurl.pattern.diagonal_left": "Schräg links",
@@ -44,7 +44,7 @@
   },
   "he": {
     "cmd.solid_knurl": "חספוס",
-    "feature_name.Knurl": "חספוס",
+    "feature_name.Knurl": "חספוס{number}",
     "knurl.pattern.cross_raised": "מצולב בולט",
     "knurl.pattern.cross_recessed": "מצולב שקוע",
     "knurl.pattern.diagonal_left": "אלכסוני לשמאל",
@@ -59,7 +59,7 @@
   },
   "ja": {
     "cmd.solid_knurl": "ローレット",
-    "feature_name.Knurl": "ローレット",
+    "feature_name.Knurl": "ローレット{number}",
     "knurl.pattern.cross_raised": "凸のクロス",
     "knurl.pattern.cross_recessed": "凹のクロス",
     "knurl.pattern.diagonal_left": "左斜め",
@@ -74,7 +74,7 @@
   },
   "ko": {
     "cmd.solid_knurl": "널링",
-    "feature_name.Knurl": "널링",
+    "feature_name.Knurl": "널링{number}",
     "knurl.pattern.cross_raised": "양각 교차",
     "knurl.pattern.cross_recessed": "음각 교차",
     "knurl.pattern.diagonal_left": "왼쪽 사선",
@@ -89,7 +89,7 @@
   },
   "vi": {
     "cmd.solid_knurl": "Khía nhám",
-    "feature_name.Knurl": "Khía nhám",
+    "feature_name.Knurl": "Khía nhám {number}",
     "knurl.pattern.cross_raised": "Chữ thập nổi",
     "knurl.pattern.cross_recessed": "Chữ thập lõm",
     "knurl.pattern.diagonal_left": "Chéo trái",
@@ -104,7 +104,7 @@
   },
   "zh": {
     "cmd.solid_knurl": "滚花",
-    "feature_name.Knurl": "滚花",
+    "feature_name.Knurl": "滚花{number}",
     "knurl.pattern.cross_raised": "凸十字纹",
     "knurl.pattern.cross_recessed": "凹十字纹",
     "knurl.pattern.diagonal_left": "左斜纹",

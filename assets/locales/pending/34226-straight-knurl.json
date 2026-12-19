@@ -1,6 +1,10 @@
 {
   "en": {
     "cmd.solid_knurl": "Knurl",
-    "feature_name.Knurl": "Knurl"
+    "feature_name.Knurl": "Knurl{number}"
+  },
+  "fr": {
+    "cmd.solid_knurl": "Moletage",
+    "feature_name.Knurl": "Moletage{number}"
   }
 }
