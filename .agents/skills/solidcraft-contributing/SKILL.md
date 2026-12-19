@@ -307,8 +307,12 @@ solidcraft-cli snapshot script.json --out /tmp/solidcraft-result.png
 For UI behaviour, launch the desktop app with a free control port:
 
 ```sh
-cargo run --release -p solidcraft -- --sample --control 7878
+cargo run -p solidcraft --config profile.dev.opt-level=0 -- --sample --control 7878
 ```
+
+This build is the quickest to rebuild after an edit
+([faster builds](../../../docs/building.md#faster-builds-while-developing)). Use
+`--release` instead when the screenshot or check is about speed.
 
 Follow [the control protocol](../../../docs/control-protocol.md): connect to
 `127.0.0.1:7878`, read the launch token from its documented location, and send JSON
