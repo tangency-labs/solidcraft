@@ -529,6 +529,7 @@ impl UnitDiff for Runner {
             })
         } else {
             let opts = PlanarSectionOptions {
+                shared_for_each_face: false,
                 approx_tol_3d: i.tol,
                 ang_tol_rad: i.ang_tol,
                 outputs: SectionOutputs {
@@ -748,6 +749,7 @@ mod section_certificate {
             return Ok(intersect_brep_with_plane(k, b, point, normal)?.into_iter().map(|c| (c, None)).collect());
         }
         let opts = PlanarSectionOptions {
+            shared_for_each_face: false,
             approx_tol_3d: i.tol,
             ang_tol_rad: i.ang_tol,
             // the 3D curves are traced whether or not the row records them

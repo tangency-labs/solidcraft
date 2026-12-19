@@ -2424,10 +2424,14 @@ fn isoparametric_curves_of_a_cylinder() {
     let st = s.model.state();
     let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
     let w = &sk.wires[sk.wire_index(r["wires"][0].as_str().unwrap()).unwrap()];
-    let zs: Vec<f64> = w.pts.iter().map(|p| p.z).collect();
-    assert!(zs.iter().cloned().fold(f64::MIN, f64::max) > 19.9 && zs.iter().cloned().fold(f64::MAX, f64::min) < 0.1, "{zs:?}");
-    // Within the mesh's sag: the cut runs across facets unless a seam happens to lie there.
-    assert!(w.pts.iter().all(|p| (p.x - 6.0).abs() < 1e-2 && p.y.abs() < 1e-2), "{:?}", w.pts);
+    // x² + y² = 36 at angular parameter zero gives (6, 0, z).
+    // The cap planes z = 0 and z = 20 trim this generator exactly.
+    let mut ends = [*w.pts.first().unwrap(), *w.pts.last().unwrap()];
+    ends.sort_by(|a, b| a.z.total_cmp(&b.z));
+    for (end, z) in ends.iter().zip([0.0, 20.0]) {
+        // Within rounding of cos 0 and sin 2π on a radius of 6.
+        assert!((end.x - 6.0).abs() < 1e-12 && end.y.abs() < 1e-12 && (end.z - z).abs() < 1e-12, "{ends:?}");
+    }
 }
 
 #[test]
@@ -3951,6 +3955,37 @@ fn intersect_through_a_face_with_no_closed_form_cuts_the_other_faces_exactly() {
     assert!(!ends.iter().any(|e| sagged(e[1]) || sagged(e[3])), "a rim or bore end from the mesh: {ends:?}");
 }
 
+/// Points along a control-point spline without weights, both ends and five in every knot span,
+/// by de Boor's algorithm.
+fn control_spline_points(curve: &Value) -> Vec<[f64; 2]> {
+    let numbers = |v: &Value| v.as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect::<Vec<_>>();
+    assert!(curve["weights"].as_array().is_none_or(|w| w.iter().all(|w| w.as_f64() == Some(1.0))), "{curve:?}");
+    let degree = curve["degree"].as_u64().unwrap() as usize;
+    let knots = numbers(&curve["knots"]);
+    let control: Vec<Vec<f64>> = curve["points_at"].as_array().unwrap().iter().map(numbers).collect();
+    assert_eq!(knots.len(), control.len() + degree + 1, "{curve:?}");
+    let mut out = Vec::new();
+    for span in degree..control.len() {
+        let (a, b) = (knots[span], knots[span + 1]);
+        if a == b {
+            continue;
+        }
+        for k in 0..=5 {
+            let t = a + (b - a) * f64::from(k) / 5.0;
+            let mut d: Vec<[f64; 2]> = control[span - degree..=span].iter().map(|p| [p[0], p[1]]).collect();
+            for r in 1..=degree {
+                for j in (r..=degree).rev() {
+                    let (lo, hi) = (knots[j + span - degree], knots[j + 1 + span - r]);
+                    let s = (t - lo) / (hi - lo);
+                    d[j] = [0, 1].map(|i| (1.0 - s) * d[j - 1][i] + s * d[j][i]);
+                }
+            }
+            out.push(d[degree]);
+        }
+    }
+    out
+}
+
 /// Where Intersect's cut is already exact it stays as it is: a box's outline (through it and on
 /// its bottom face), a cylinder's and a sphere's circle, a tilted cylinder's 21 segments.
 #[test]
@@ -3967,23 +4002,51 @@ fn intersect_keeps_its_exact_cuts() {
         let c = intersect_curves(&steps, plane).unwrap();
         assert!(c.len() == 1 && c[0]["type"] == "circle" && (c[0]["radius"].as_f64().unwrap() - radius).abs() < 1e-4, "{c:?}");
     }
-    // The tilted cylinder's cut is an ellipse the section leaves as the mesh's segments, as many
-    // as the tessellation crosses (21 on truck's mesh, 20 on SMLib's): each end on the cylinder
-    // within the section's own reach of the surface, the display tolerance (a thousandth of the
-    // mesh's size, doc::project::fit_segments), which the old pin of one end to 1e-4 assumed of
-    // one mesh.
+    // For axis (1,0,1)/√2, squared distance to the axis on z = 10 is
+    // (x - 10)²/2 + y² = 25: an ellipse centred at (10,0), semiaxes 5√2 and 5.
+    // Cut from the surface, it comes back as one curve or a few, with no line pieces from a mesh.
     let tilted = [("solid.cylinder", json!({"base": [0, 0, 0], "radius": 5, "height": 40, "axis": [1, 0, 1]}))];
     let curves = intersect_curves(&tilted, json!({"plane": "XY", "offset": 10})).unwrap();
-    let ends = line_ends(&curves);
-    assert!(ends.len() == curves.len() && ends.len() >= 16, "{curves:?}");
-    let axis = cad_values::Vec3::new(1.0, 0.0, 1.0).normalized().unwrap();
-    // The cylinder's box: its axis 40 along (1, 0, 1)/√2 and its ends' discs of radius 5 span
-    // (40 + 2·5)/√2 in x and z and 10 in y.
-    let span = 50.0 * std::f64::consts::FRAC_1_SQRT_2;
-    let reach = 1e-3 * (2.0 * span * span + 100.0).sqrt();
-    for e in &ends {
-        for p in [cad_values::Vec3::new(e[0], e[1], 10.0), cad_values::Vec3::new(e[2], e[3], 10.0)] {
-            assert!(((p - axis * p.dot(axis)).len() - 5.0).abs() < reach, "{p:?}");
+    assert!(!curves.is_empty(), "{curves:?}");
+    assert!(curves.iter().all(|c| matches!(c["type"].as_str(), Some("spline" | "ellipse" | "conic"))), "{curves:?}");
+    // r = 5 and a = pi/4: semi-axes r and r/cos(a) = 5 and 5 sqrt(2).
+    let on_ellipse = |point: &Value| {
+        let point = point.as_array().unwrap();
+        let (x, y) = (point[0].as_f64().unwrap(), point[1].as_f64().unwrap());
+        assert!(((x - 10.0) * (x - 10.0) / 2.0 + y * y - 25.0).abs() < 1e-3, "off the ellipse: {point:?}");
+    };
+    for curve in &curves {
+        match curve["type"].as_str().unwrap() {
+            "ellipse" => {
+                let center = curve["center_at"].as_array().unwrap();
+                assert!((center[0].as_f64().unwrap() - 10.0).abs() < 1e-4);
+                assert!(center[1].as_f64().unwrap().abs() < 1e-4);
+                assert!((curve["minor_radius"].as_f64().unwrap() - 5.0).abs() < 1e-4);
+                let major = curve["major_at"].as_array().unwrap();
+                let dx = major[0].as_f64().unwrap() - 10.0;
+                let dy = major[1].as_f64().unwrap();
+                assert!((dx.det_hypot(dy) - 5.0 * 2f64.sqrt()).abs() < 1e-4);
+                on_ellipse(&curve["major_at"]);
+            }
+            "spline" => {
+                let points = curve["points_at"].as_array().unwrap();
+                assert!(!points.is_empty(), "{curve:?}");
+                if curve["control"] == true {
+                    // Control points stand off the curve: the curve itself is on the ellipse.
+                    for point in control_spline_points(curve) {
+                        on_ellipse(&json!(point));
+                    }
+                } else {
+                    for point in points {
+                        on_ellipse(point);
+                    }
+                }
+            }
+            "conic" => {
+                on_ellipse(&curve["start_at"]);
+                on_ellipse(&curve["end_at"]);
+            }
+            kind => panic!("unexpected section type {kind}"),
         }
     }
 }
