@@ -45,16 +45,21 @@
 //! band end at points inside T beside the points where the coincident pair's copy of E
 //! splits T's edge along E, two vertices and two edges of T for one, and `Relate` refused
 //! them. Such a curve is read as a chain: consecutive intervals on F whose ends all lie on E
-//! or its vertices, each a run along E or a detour (its middle on no edge or vertex), at
-//! least one a detour. The whole chain is dropped from both faces when:
+//! or its vertices, each a run along E or a detour (its middle inside F, or left unknown as
+//! the #33918 wall's is; any other class ends the chain), at least one a detour. The whole
+//! chain is dropped from both faces when:
 //! - no interval of it is vertex/edge/vertex on T;
+//! - no other interval of the intersection ends on E strictly inside the chain's stretch of
+//!   E (between its outer ends): that end would be left with nothing to meet;
 //! - a coincident pair (B, T) as above (B the other face of E, the same sides) has a curve
 //!   that is E whole on B, whatever it is on T (the copy of E it imprints);
 //! - B and T are one surface over E's box: one plane by [`same_surface`]'s plane test (every
 //!   point of either within `tol` of the other there, its rounding counted), or one
 //!   analytic surface as above;
-//! - the chain's first and last ends, where T's classification puts them on an edge or
-//!   vertex of T, are ends that pair places there, as for a run;
+//! - the chain's first and last ends, and every inner end that T's classification puts on a
+//!   vertex of T or on an edge of T other than the ones the pair's copy of E runs along,
+//!   are ends that pair places there, as for a run (an edge of T crossing E inside the
+//!   chain must be split where the pair splits it);
 //! - every detour's strip is certified within `tol` of T's surface by
 //!   [`detour_within`]: F's net over the boxes bounding the region of F's parameter plane
 //!   between the detour's UV curve and E's trim between its two ends, enclosed against T's
@@ -63,10 +68,14 @@
 //!
 //! Then F lies within the tolerance of T over the whole strip between each detour and E, so
 //! at that tolerance F meets T along the strip and E bounds it as well as the detour does,
-//! and the runs are E within its band: the chain is E, which the pair copies. A detour
-//! across which F crosses T at an angle θ is kept unless the strip lies within
-//! `tol / sin θ` of E, where the crossing is itself undetermined; F rising off T between E
-//! and the detour by more than `tol` fails the enclosure. Curved pairs are covered where B
+//! and the runs are E within its band: the chain is E, which the pair copies. The
+//! certificate bounds F's distance from T over the strip, not F's angle to T: F may really
+//! cross T at the detour (F tangent to T at E with height `a s² (d − s)` at distance `s`
+//! from E passes while `4 a d³ / 27 <= tol`, and crosses T at `s = d`). The drop is still
+//! right at the tolerance: moving the cut from the detour to E only changes the side of
+//! the cut a strip falls on that lies within `tol` of T everywhere, which no result at that
+//! tolerance tells apart. F rising off T between E and the detour by more than `tol` fails
+//! the enclosure, and the curve is kept. Curved pairs are covered where B
 //! and T are one cone or cylinder (the enclosure takes planes and cones); spheres and tori
 //! are not, nor an F whose net is not certified (only B-spline faces and procedural blends
 //! have one; an analytic F meets T in a curve from the two definitions, which does not
@@ -95,8 +104,8 @@ use crate::topology::{edge, face, Brep, EdgeId, FaceId, VertexId};
 use crate::EntityRef;
 
 use super::coincident_strip::FacePairIntersection;
-use super::curved_strip::detour_within;
-use super::duplicate_edge_run::{edge_ends, end_on_edge, is_whole_edge, point_of};
+use super::curved_strip::{detour_faces, detour_within};
+use super::duplicate_edge_run::{edge_ends, end_on_edge, is_whole_edge, point_of, vertex_of};
 use super::p2::IntersectorBrepP2;
 
 const OP: &str =
@@ -194,8 +203,23 @@ impl<O: ClassObject> CoincidentSide<'_, O> {
         Ok(false)
     }
 
-    /// Whether every end of the run (`run_ends`: its two ends as T's classification reads
-    /// them, each with the curve's parameter there, on `run_cc`'s curve) classified to an
+    /// The edges of T the pair's copies of E whole run along on T (the middles, classified
+    /// to an edge, of its intervals that are E whole on B).
+    fn copy_edges_on_t(&self, g: &impl ClassGeometry<O>, ends: EdgeEnds<'_>) -> Result<Vec<O>> {
+        let mut out = Vec::new();
+        for (bc, tc) in self.on_b.iter().zip(self.on_t) {
+            for m in 0..bc.size().min(tc.size()) {
+                let (bi, ti) = (bc.at(m)?, tc.at(m)?);
+                if is_whole_edge(g, bi, ends) && ti.mid.point_class() == PointClassType::Edge {
+                    out.extend(ti.mid.object());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Whether every end of the run (`run_ends`: its ends as T's classification reads them,
+    /// each with the curve's parameter there, on `run_cc`'s curve) classified to an
     /// edge or vertex G of T is an end of an interval of the pair classified
     /// to G on T and to E or one of its vertices on B, at the same point: for a vertex, G
     /// itself; for an edge, within the larger of G's and E's zone tolerances.
@@ -205,9 +229,9 @@ impl<O: ClassObject> CoincidentSide<'_, O> {
         g: &impl ClassGeometry<O>,
         ends: EdgeEnds<'_>,
         run_cc: &CurveClassification<O>,
-        run_ends: [(&PointClassification<O>, f64); 2],
+        run_ends: &[(&PointClassification<O>, f64)],
     ) -> Result<bool> {
-        for (end, t) in run_ends {
+        for &(end, t) in run_ends {
             let class = end.point_class();
             if class != PointClassType::Edge && class != PointClassType::Vertex {
                 continue;
@@ -334,7 +358,7 @@ fn copied_by_coincident_pair<O: ClassObject>(
             (&on_t.start, run.interval.min()),
             (&on_t.end, run.interval.max()),
         ];
-        if pair.keeps_ends(k, g, ends, run_cc, run_ends)? {
+        if pair.keeps_ends(k, g, ends, run_cc, &run_ends)? {
             return Ok(true);
         }
     }
@@ -372,10 +396,18 @@ fn chain_edge<'g, O: ClassObject>(
         .and_then(|end| edge_ends(g, end.object()?))
 }
 
+/// Whether a middle classified `class` on F may be a detour's: inside the face (`Face`), or
+/// left undecided (`Unknown`, as the classification leaves a piece it finds neither on the
+/// edge nor clearly inside: the #33918 wall's detour); the certificate decides it. Any other
+/// class (a region, nothing, an edge or a vertex) ends a chain.
+fn detour_class(class: PointClassType) -> bool {
+    matches!(class, PointClassType::Face | PointClassType::Unknown)
+}
+
 /// How interval `ivl` on F continues a chain along E (`ends`): `Some(false)` when it runs
 /// along E (its middle classified to E), `Some(true)` when it leaves E and comes back (a
-/// detour: its middle classified to anything but an edge or a vertex), `None` when it
-/// does neither (an end off E, or a middle on another edge or a vertex).
+/// detour: [`detour_class`]), `None` when it does neither (an end off E, or any other
+/// middle).
 fn chain_link<O: ClassObject>(
     g: &impl ClassGeometry<O>,
     ivl: &CurveInterval<O>,
@@ -390,26 +422,113 @@ fn chain_link<O: ClassObject>(
         PointClassType::Edge => {
             end_on_edge(g, ends, PointClassType::Edge, ivl.mid.object()).then_some(false)
         }
-        PointClassType::Vertex => None,
-        _ => Some(true),
+        class => detour_class(class).then_some(true),
     }
 }
 
+/// The chains in the links of a curve's intervals to one edge E ([`chain_link`], in the
+/// curve's order): the maximal runs of consecutive linked intervals (first and last index)
+/// that hold at least one detour. A run along E alone is the run rule's.
+fn chains(links: &[Option<bool>]) -> Vec<[usize; 2]> {
+    let mut out = Vec::new();
+    let mut start: Option<(usize, bool)> = None;
+    for (i, link) in links.iter().chain(core::iter::once(&None)).enumerate() {
+        match (link, start) {
+            (Some(detour), None) => start = Some((i, *detour)),
+            (Some(detour), Some((a, any))) => start = Some((a, any || *detour)),
+            (None, Some((a, any))) => {
+                if any {
+                    out.push([a, i - 1]);
+                }
+                start = None;
+            }
+            (None, None) => {}
+        }
+    }
+    out
+}
+
+/// E's parameter at an end of an interval on F classified to E (its parameter on E) or to
+/// an end vertex of E that is not also its other end; `None` otherwise.
+fn param_on_edge<O: ClassObject>(
+    g: &impl ClassGeometry<O>,
+    ends: EdgeEnds<'_>,
+    end: &PointClassification<O>,
+) -> Option<f64> {
+    let (b, e, _, _) = ends;
+    match end.point_class() {
+        PointClassType::Edge => {
+            end_on_edge(g, ends, PointClassType::Edge, end.object()).then(|| end.t_param())
+        }
+        PointClassType::Vertex => {
+            let v = vertex_of(g, b, end.object()?)?;
+            let ivl = b.edge(e).ok()?.interval;
+            let (s, z) = (
+                edge::start_vertex(b, e).ok()??,
+                edge::end_vertex(b, e).ok()??,
+            );
+            match (v == s, v == z) {
+                (true, false) => Some(ivl.min()),
+                (false, true) => Some(ivl.max()),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Whether an interval of the intersection other than the chain's own (`own`: pair,
+/// curve, side and the chain's first and last index) ends on E strictly between E's
+/// parameters `lo` and `hi` (or at a parameter that is not a number): dropping the chain
+/// would leave that end with nothing of this curve to meet on E.
+fn other_end_on_stretch<O: ClassObject>(
+    g: &impl ClassGeometry<O>,
+    all: &[FacePairIntersection<O>],
+    own: (usize, usize, usize, [usize; 2]),
+    ends: EdgeEnds<'_>,
+    [lo, hi]: [f64; 2],
+) -> Result<bool> {
+    let (pi, ci, side, [first, last]) = own;
+    for (pj, (_, _, _, fi, _)) in all.iter().enumerate() {
+        for (cj, (c1, c2)) in fi.cc1.iter().zip(&fi.cc2).enumerate() {
+            for (sj, cc) in [(0, c1), (1, c2)] {
+                for l in 0..cc.size() {
+                    if (pj, cj, sj) == (pi, ci, side) && first <= l && l <= last {
+                        continue;
+                    }
+                    let ivl = cc.at(l)?;
+                    for end in [&ivl.start, &ivl.end] {
+                        if end.point_class() == PointClassType::Edge
+                            && end_on_edge(g, ends, PointClassType::Edge, end.object())
+                            && !(end.t_param() <= lo || end.t_param() >= hi)
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Whether the intervals `chain` (from the first to the last, consecutive in the curve's
-/// classifications) of a pair's curve, `run_cc` on face `f` and `t_cc` on face `t`, are
-/// one copy of an edge E of `f` that a coincident pair copies onto `t`, though some of them
-/// leave E's band over a strip of `f` tangent to `t` (module docs, "Tangent along E"):
-/// every interval runs along E or is a detour whose strip [`detour_within`] certifies,
-/// none is vertex/edge/vertex on T, and a coincident pair (B, T) with B the other face of
-/// E copies E whole, B and T are one surface over E's box (one plane, or
-/// [`Surface::same_analytic_surface`]) and the chain's two outer ends are ends that pair
-/// places on T ([`CoincidentSide::keeps_ends`]).
+/// classifications) of a pair's curve `own` (pair, curve, side), `run_cc` on face `f` and
+/// `t_cc` on face `t`, are one copy of an edge E of `f` that a coincident pair copies onto
+/// `t`, though some of them leave E's band over a strip of `f` tangent to `t` (module docs,
+/// "Tangent along E"): none is vertex/edge/vertex on T; no other interval ends on E inside
+/// the chain's stretch; a coincident pair (B, T) with B the other face of E copies E whole,
+/// B and T are one surface over E's box (one plane, or
+/// [`Surface::same_analytic_surface`]), and every end of the chain's intervals that T reads
+/// on a vertex of T or on an edge of T the copy does not run along is an end that pair
+/// places on T ([`CoincidentSide::keeps_ends`]); and every detour's strip is certified by
+/// [`detour_within`].
 #[allow(clippy::too_many_arguments)]
 fn tangent_chain_copied<O: ClassObject + SolutionObject + Ord>(
     k: &Kernel,
     brep: &impl IntersectorBrepP2<O>,
     all: &[FacePairIntersection<O>],
-    side: usize,
+    (pi, ci, side): (usize, usize, usize),
     (run_cc, t_cc): (&CurveClassification<O>, &CurveClassification<O>),
     (ends, chain): (EdgeEnds<'_>, [usize; 2]),
     (f, t): (O, O),
@@ -429,6 +548,22 @@ fn tangent_chain_copied<O: ClassObject + SolutionObject + Ord>(
     ) else {
         return Ok(false);
     };
+    // the chain's stretch of E, between its outer ends, holds no other curve's end
+    let (Some(e0), Some(e1)) = (
+        param_on_edge(g, ends, &run_cc.at(first)?.start),
+        param_on_edge(g, ends, &run_cc.at(last)?.end),
+    ) else {
+        return Ok(false);
+    };
+    if other_end_on_stretch(
+        g,
+        all,
+        (pi, ci, side, chain),
+        ends,
+        [e0.min(e1), e0.max(e1)],
+    )? {
+        return Ok(false);
+    }
     let (eb, e, _, _) = ends;
     let Some((tb, tf)) = face_of(g, t) else {
         return Ok(false);
@@ -436,14 +571,15 @@ fn tangent_chain_copied<O: ClassObject + SolutionObject + Ord>(
     let Some(t_surface) = face::p2::surface(tb, tf)? else {
         return Ok(false);
     };
-    let Some(region) = edge_box(k, eb, e) else {
-        return Ok(false);
-    };
     let e_faces = edge::faces(eb, e, None)?;
-    let run_ends = [
-        (&t_cc.at(first)?.start, run_cc.at(first)?.interval.min()),
-        (&t_cc.at(last)?.end, run_cc.at(last)?.interval.max()),
-    ];
+    // every end of the chain's intervals as T reads them, with the curve's parameter there
+    let mut t_ends: Vec<(&PointClassification<O>, f64)> = Vec::new();
+    for l in first..=last {
+        let (on_t, run) = (t_cc.at(l)?, run_cc.at(l)?);
+        t_ends.push((&on_t.start, run.interval.min()));
+        t_ends.push((&on_t.end, run.interval.max()));
+    }
+    let mut region: Option<Extent3d> = None;
     let mut copied = false;
     for (q1, q2, are_coincident, qfi, _) in all {
         if !*are_coincident {
@@ -480,12 +616,35 @@ fn tangent_chain_copied<O: ClassObject + SolutionObject + Ord>(
         let Some(b_surface) = face::p2::surface(bb, bf)? else {
             continue;
         };
-        if !(one_plane(b_surface, t_surface, tol, &region)
-            || b_surface.same_analytic_surface(t_surface, tol, &region) == Some(true))
+        if region.is_none() {
+            region = edge_box(k, eb, e);
+        }
+        let Some(region) = region.as_ref() else {
+            return Ok(false);
+        };
+        if !(one_plane(b_surface, t_surface, tol, region)
+            || b_surface.same_analytic_surface(t_surface, tol, region) == Some(true))
         {
             continue;
         }
-        if pair.keeps_ends(k, g, ends, run_cc, run_ends)? {
+        // (the chain's outer ends, and its inner ends that T reads on a vertex of T or on an
+        // edge of T other than the ones the copy runs along: those the drop removes from T
+        // must be ends the pair makes there too)
+        let along = pair.copy_edges_on_t(g, ends)?;
+        let last_end = t_ends.len().saturating_sub(1);
+        let checked: Vec<(&PointClassification<O>, f64)> = t_ends
+            .iter()
+            .enumerate()
+            .filter(|&(i, &(end, _))| {
+                i == 0
+                    || i == last_end
+                    || end.point_class() == PointClassType::Vertex
+                    || (end.point_class() == PointClassType::Edge
+                        && end.object().is_none_or(|o| !along.contains(&o)))
+            })
+            .map(|(_, &x)| x)
+            .collect();
+        if pair.keeps_ends(k, g, ends, run_cc, &checked)? {
             copied = true;
             break;
         }
@@ -493,11 +652,15 @@ fn tangent_chain_copied<O: ClassObject + SolutionObject + Ord>(
     if !copied {
         return Ok(false);
     }
+    // (A's net and B's equation, once for the chain)
+    let Some(faces) = detour_faces(brep, f, t)? else {
+        return Ok(false);
+    };
     for l in first..=last {
         k.check_cancelled(OP)?;
         let ivl = run_cc.at(l)?;
         if chain_link(g, ivl, ends) == Some(true)
-            && !detour_within(k, brep, (f, t), ivl, curve, uv, tol)?
+            && !detour_within(k, brep, &faces, ivl, curve, uv, tol)?
         {
             return Ok(false);
         }
@@ -560,41 +723,36 @@ pub(super) fn drop_runs_along_coincident_copies<O: ClassObject + SolutionObject 
                     ((c2, c1), (*f2, *f1), cc_uv2)
                 };
                 let uv = at.and_then(|j| uv_list.get(j).copied());
-                let mut first = 0;
-                while first < n {
-                    let Some(ends) = chain_edge(g, ccs.0.at(first)?) else {
-                        first += 1;
-                        continue;
-                    };
-                    let (mut next, mut detours) = (first, 0_usize);
-                    while next < n {
-                        match chain_link(g, ccs.0.at(next)?, ends) {
-                            Some(detour) => detours += usize::from(detour),
-                            None => break,
+                // (each edge E an interval may chain along, once, in the curve's order)
+                let mut edges: Vec<EdgeEnds<'_>> = Vec::new();
+                for l in 0..n {
+                    if let Some(x) = chain_edge(g, ccs.0.at(l)?) {
+                        if !edges.iter().any(|y| core::ptr::eq(y.0, x.0) && y.1 == x.1) {
+                            edges.push(x);
                         }
-                        next += 1;
                     }
-                    if next == first {
-                        first += 1;
-                        continue;
+                }
+                for ends in edges {
+                    let mut links = Vec::new();
+                    for l in 0..n {
+                        links.push(chain_link(g, ccs.0.at(l)?, ends));
                     }
-                    let chain = [first, next - 1];
-                    if detours > 0
-                        && tangent_chain_copied(
+                    for chain in chains(&links) {
+                        if tangent_chain_copied(
                             k,
                             brep,
                             intersections,
-                            side,
+                            (pi, ci, side),
                             ccs,
                             (ends, chain),
                             faces,
                             uv,
                             tol,
-                        )?
-                    {
-                        dropped.extend((first..next).map(|l| [pi, ci, l]));
+                        )? {
+                            let [a, z] = chain;
+                            dropped.extend((a..=z).map(|l| [pi, ci, l]));
+                        }
                     }
-                    first = next;
                 }
             }
         }
@@ -612,4 +770,41 @@ pub(super) fn drop_runs_along_coincident_copies<O: ClassObject + SolutionObject 
         }
     }
     Ok(dropped.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chain is a maximal run of linked intervals holding a detour: run, detour, run, then
+    /// an interval off E, then a detour alone at the end, gives the first three only when
+    /// the lone detour is linked to nothing (it is a chain of its own: one detour); runs
+    /// along E alone give none.
+    #[test]
+    fn chains_are_the_linked_runs_that_hold_a_detour() {
+        let (run, detour) = (Some(false), Some(true));
+        assert_eq!(
+            chains(&[run, detour, run, None, detour]),
+            vec![[0, 2], [4, 4]]
+        );
+        assert_eq!(chains(&[run, detour, run, None, run]), vec![[0, 2]]);
+        assert!(chains(&[run, run, None, run]).is_empty());
+        assert!(chains(&[]).is_empty());
+    }
+
+    /// Only a middle inside the face or left unknown can be a detour's; a region, nothing,
+    /// an edge or a vertex ends the chain.
+    #[test]
+    fn a_detour_runs_inside_the_face_or_unknown() {
+        assert!(detour_class(PointClassType::Face));
+        assert!(detour_class(PointClassType::Unknown));
+        for class in [
+            PointClassType::Region,
+            PointClassType::Nothing,
+            PointClassType::Edge,
+            PointClassType::Vertex,
+        ] {
+            assert!(!detour_class(class), "{class:?}");
+        }
+    }
 }

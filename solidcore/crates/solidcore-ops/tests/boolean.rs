@@ -15440,6 +15440,49 @@ fn a_slab_pressed_onto_an_imported_rib_side_joins_the_part() {
     let (of_part, of_union) = (findings(&part), findings(&joined));
     assert_eq!(of_part.len(), 9, "{of_part:#?}");
     assert_eq!(of_union, of_part, "the union adds or changes a finding");
+    // Those that name an edge of the union lie away from the slab: no point of the edge
+    // within 1e-3 of the slab's box (the box of its edges' points). The others name a
+    // surface or curve kind only (a cylinder, two B-spline nets), which the report does
+    // not place.
+    let corners = |b: &Body| {
+        let order = b.own_order();
+        let mut lo = [f64::INFINITY; 3];
+        let mut hi = [f64::NEG_INFINITY; 3];
+        for i in 0..order.edges.len() {
+            for p in b.edge_points(&order, i, 17).unwrap() {
+                for c in 0..3 {
+                    lo[c] = lo[c].min(p[c]);
+                    hi[c] = hi[c].max(p[c]);
+                }
+            }
+        }
+        (lo, hi)
+    };
+    let (lo, hi) = corners(&slab);
+    let order = joined.own_order();
+    let mut named = 0;
+    for line in &of_union {
+        let Some(n) = line
+            .rsplit_once("[edge ")
+            .and_then(|(_, n)| n.strip_suffix(']'))
+            .and_then(|n| n.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        named += 1;
+        let at = order
+            .edges
+            .iter()
+            .position(|e| usize::try_from(e.index()).ok() == Some(n))
+            .unwrap();
+        for p in joined.edge_points(&order, at, 64).unwrap() {
+            assert!(
+                (0..3).any(|c| p[c] < lo[c] - 1e-3 || p[c] > hi[c] + 1e-3),
+                "edge {n} at {p:?} is by the slab {lo:?} {hi:?}"
+            );
+        }
+    }
+    assert_eq!(named, 6, "{of_union:#?}");
     let v = volume(&joined);
     assert!(
         v >= vp.max(vs) * (1.0 - 1e-7) && v <= (vp + vs) * (1.0 + 1e-7),

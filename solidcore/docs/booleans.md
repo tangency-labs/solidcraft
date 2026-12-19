@@ -423,14 +423,17 @@ inside T that no other curve reaches, beside the split points the coincident pai
 makes on T's edge along E: two vertices and two edges of T for one, which `Relate` refuses.
 The rule above then reads the curve as a chain: consecutive intervals of the curve on F whose
 ends all lie on E (on E or at its vertices), each running along E (its middle classified to E)
-or leaving E and coming back to it (a detour, at least one). The whole chain is dropped from
-the pair, on both faces, when:
+or leaving E and coming back to it (a detour, at least one: its middle inside F, or left
+unknown by the classification; any other class ends the chain). The whole chain is dropped
+from the pair, on both faces, when:
 - B and T are proved one surface over E's box, one plane by the plane test of
   `query::same_surface` (its rounding counted) or by `same_analytic_surface`;
 - the coincident pair (B, T) has a curve that is E whole on B (it imprints E's copy on T);
-- no interval of the chain is vertex/edge/vertex on T, and the chain's two outer ends, where
-  T's classification puts them on an edge or vertex of T, are ends the coincident pair
-  places there (as for a run);
+- no interval of the chain is vertex/edge/vertex on T, and its two outer ends, and every
+  inner end T's classification puts on a vertex of T or on an edge of T other than the ones
+  the pair's copy of E runs along, are ends the coincident pair places there (as for a run);
+- no other interval of the intersection ends on E strictly inside the chain's stretch of E,
+  where the drop would leave it with nothing to meet;
 - every detour is certified tangent: the strip of F between the detour and E's trim between
   its two ends lies within the intersection tolerance of T's surface (a plane or a cone),
   by the certificate of a curve over a strip of a curved face within the tolerance of a
@@ -443,11 +446,12 @@ the pair, on both faces, when:
 Then every point of F between the detour and E is within the tolerance of T, so at that
 tolerance F meets T along the whole strip and E bounds it as well as the detour does; and the
 pieces along E are E within its band. The copy of E that the coincident pair imprints is the
-chain's one edge. A detour that is a real crossing is never dropped: F crossing T at an angle
-θ leaves the tolerance band within tol / sin θ of the crossing, so the strip's bound exceeds
-the tolerance unless the whole detour lies within that distance of E, where the crossing is
-itself undetermined; F leaving the plane between E and the detour by more than the tolerance
-fails the enclosure too. A curved coincident pair is covered where `same_analytic_surface`
+chain's one edge. The certificate bounds F's distance from T over the strip, not its angle:
+F may really cross T at the detour (tangent to T at E with height a s² (d − s) at distance s
+from E, it passes while 4 a d³ / 27 ≤ tol and crosses T at s = d). The drop is still right at
+the tolerance: moving the cut from the detour to E only changes the side of the cut a strip
+falls on that lies within the tolerance of T everywhere. F leaving T between E and the detour
+by more than the tolerance fails the enclosure, and the curve is kept. A curved coincident pair is covered where `same_analytic_surface`
 proves B and T one cone or cylinder (the strip is enclosed against a cone); spheres and tori
 are not (the enclosure takes planes and cones only). F must be a B-spline face or a procedural
 blend, whose net is certified (`net_of`); an analytic F meets a plane or a cone in a curve
