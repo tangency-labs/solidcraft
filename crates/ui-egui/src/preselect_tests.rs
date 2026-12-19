@@ -4569,13 +4569,14 @@ fn untrim_dialog_keeps_a_full_outer_boundary_through_an_edit() {
     let fid = app.session.doc.features.last().unwrap().id;
     let mut back = crate::dialogs::for_feature(&app, fid, None).unwrap();
     assert!(matches!(back.kind, Kind::Surface(crate::dialogs_surface::Surf::Untrim { outer: true, full: true, .. })));
+    // (an edit: the command's parameters under `params`)
     let (_, p) = apply_commands(&app, &back).unwrap().remove(0);
-    assert_eq!(p["outer"], json!("full"), "{p}");
+    assert_eq!(p["params"]["outer"], json!("full"), "{p}");
     if let Kind::Surface(crate::dialogs_surface::Surf::Untrim { outer, .. }) = &mut back.kind {
         *outer = false;
     }
     let (_, p) = apply_commands(&app, &back).unwrap().remove(0);
-    assert!(p.get("outer").is_none(), "{p}");
+    assert!(p["params"].get("outer").is_none(), "{p}");
 }
 
 #[test]
