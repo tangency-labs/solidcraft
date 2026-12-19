@@ -3004,7 +3004,7 @@ fn a_spline_with_its_own_knots_is_its_spans_exactly() {
 /// T-4688: a projected rim the kernel carries as a rational cubic (an ellipse's quarters raised
 /// from conics, each joint knot three times) is its conics exactly, one a span, not 24 chords a
 /// span: an extrusion of the chords had a flat wall each (11,522 faces, 144 s). A rational cubic
-/// that is not a raised conic still has no exact pieces.
+/// that is not a raised conic is its rational cubic spans (#34064).
 #[test]
 fn a_rational_cubic_raised_from_conics_is_its_conics() {
     let mut sk = Sketch::new();
@@ -3049,10 +3049,56 @@ fn a_rational_cubic_raised_from_conics_is_its_conics() {
         let q = nurbs.point(&ctrl, 3, k as f64 / 40.0).unwrap() - c;
         assert!(((q.x / 5.0).det_powi(2) + (q.y / 2.0).det_powi(2) - 1.0).abs() < 1e-12, "{k}");
     }
-    // One weight moved: a cubic no conic was raised to, which keeps no exact pieces.
+    // One weight moved: a cubic no conic was raised to. Its first span is a rational cubic and
+    // its second, untouched, still the raised conic; each piece's point at t is the spline's at
+    // (k + t) / 2, the knot 0.5 between the spans.
     let mut bent = nurbs.clone();
     bent.weights[1] *= 1.01;
-    assert!(bent.segs(&ctrl, 3).is_none());
+    let pieces = bent.segs(&ctrl, 3).unwrap();
+    assert!(matches!(pieces.as_slice(), [Seg2::Rational { n: 3, .. }, Seg2::Conic { .. }]), "{pieces:?}");
+    for (k, piece) in pieces.iter().enumerate() {
+        for i in 0..=8 {
+            let t = i as f64 / 8.0;
+            let want = bent.point(&ctrl, 3, (k as f64 + t) / 2.0).unwrap();
+            assert!(piece.point_at(t).dist(want) < 1e-12, "{k} {t}");
+        }
+    }
+}
+
+/// #34064: a spline of every degree from 3 with weights 1 has exactly the pieces of the same
+/// spline without weights (the polynomial path, bit for bit); with unequal weights each span is
+/// a rational Bézier of the spline's degree, and a degree-1 weighted spline is its sides.
+#[test]
+fn weights_at_any_degree_give_rational_pieces_and_weight_one_changes_nothing() {
+    for degree in 3u8..=5 {
+        let n = usize::from(degree) + 2;
+        let ctrl: Vec<Vec2> = (0..n).map(|i| v(i as f64 * 10.0, if i % 2 == 0 { 0.0 } else { 7.0 })).collect();
+        let mut knots = vec![0.0; usize::from(degree) + 1];
+        knots.extend([1.0, 2.0]);
+        knots.extend(vec![3.0; usize::from(degree) + 1]);
+        let plain = Nurbs { knots: knots.clone(), weights: Vec::new() }.segs(&ctrl, degree).unwrap();
+        let ones = Nurbs { knots: knots.clone(), weights: vec![1.0; n] }.segs(&ctrl, degree).unwrap();
+        assert_eq!(plain, ones, "degree {degree}");
+        let mut weights = vec![1.0; n];
+        weights[1] = 3.0;
+        let weighted = Nurbs { knots, weights };
+        let pieces = weighted.segs(&ctrl, degree).unwrap();
+        assert_eq!(pieces.len(), 3);
+        for (k, piece) in pieces.iter().enumerate() {
+            assert!(matches!(piece, Seg2::Rational { n, .. } if *n == degree), "{piece:?}");
+            for i in 0..=4 {
+                let t = i as f64 / 4.0;
+                let want = weighted.point(&ctrl, degree, (k as f64 + t) / 3.0).unwrap();
+                assert!(piece.point_at(t).dist(want) < 1e-11, "{degree} {k} {t}");
+            }
+        }
+    }
+    let ctrl = [v(0.0, 0.0), v(4.0, 3.0), v(9.0, 3.0)];
+    let lines = Nurbs { knots: vec![0.0, 0.0, 1.0, 2.0, 2.0], weights: vec![1.0, 5.0, 2.0] }.segs(&ctrl, 1).unwrap();
+    let [Seg2::Line { a: a0, b: b0 }, Seg2::Line { a: a1, b: b1 }] = lines[..] else { panic!("{lines:?}") };
+    for (got, want) in [(a0, ctrl[0]), (b0, ctrl[1]), (a1, ctrl[1]), (b1, ctrl[2])] {
+        assert!(got.dist(want) < 1e-12, "{got:?} {want:?}");
+    }
 }
 
 /// #8639: two rounded rectangles drawn as closed control-point splines with the same straight

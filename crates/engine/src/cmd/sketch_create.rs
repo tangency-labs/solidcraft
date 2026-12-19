@@ -1143,8 +1143,8 @@ fn number_list(p: &Value, key: &str, cmd: &str) -> Result<Vec<f64>> {
 }
 
 /// `sketch.spline.control_knots`: a control spline of the degree, knots and weights it is given.
-/// A weighted spline is exact only at degree 2, where each span is a conic: a higher degree with
-/// unequal weights has no exact profile, so it is refused rather than drawn as a polyline.
+/// Weights at any degree make it rational: each knot span is a conic at degree 2 and a rational
+/// Bézier of the spline's degree above it, both exact in the profile (#34064).
 fn spline_knots(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.spline.control_knots";
     let degree = p
@@ -1158,12 +1158,6 @@ fn spline_knots(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => Vec::new(),
         Some(_) => number_list(p, "weights", cmd)?,
     };
-    if weights.windows(2).any(|w| w[0] != w[1]) && degree != 2 {
-        return Err(bad(
-            cmd,
-            "a weighted spline has an exact profile only at degree 2 (a rational quadratic); give equal weights or none at this degree",
-        ));
-    }
     spline(s, p, cmd, true, degree, Some(solidcraft_sketch::Nurbs { knots, weights }))
 }
 

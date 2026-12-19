@@ -80,6 +80,26 @@ fn lowered_exactly(span: &[HPoint]) -> Option<Vec<HPoint>> {
     Some(q)
 }
 
+/// The homogeneous span `span` (degree 3 to [`cad_values::MAX_BEZIER_DEGREE`]) as the rational
+/// piece of its degree: its control points and their weights, as the spline gives them.
+fn rational_piece(span: &[HPoint]) -> Option<Seg2> {
+    let n = u8::try_from(span.len().checked_sub(1)?).ok()?;
+    if !(3..=cad_values::MAX_BEZIER_DEGREE).contains(&usize::from(n)) {
+        return None;
+    }
+    let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+    let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+    for ((slot, weight), q) in p.iter_mut().zip(w.iter_mut()).zip(span) {
+        if !(q.w > 0.0 && q.w.is_finite()) {
+            return None;
+        }
+        let at = q.project()?;
+        *slot = Vec2::new(at.x, at.y);
+        *weight = q.w;
+    }
+    Some(Seg2::Rational { n, p, w })
+}
+
 /// The Bézier pieces of the closed control spline of `degree` over `ctrl`: the closed uniform
 /// B-spline with one piece per control point. The wrap takes the first `degree` points again
 /// after the last, so the open uniform knot vector `0, 1, …, n + 2·degree` covers the `n` spans
@@ -214,10 +234,11 @@ impl Nurbs {
             .map_err(|e| SketchError::Invalid(e.to_string()))
     }
 
-    /// The spline over `p` as its exact [`Seg2`] pieces, one a knot span: Béziers, or conics
-    /// for a rational spline whose spans are conics, of degree two or raised from it (a
-    /// conic's edge the kernel carries as a cubic, T-4688). `None` for other rational splines,
-    /// which have no such pieces.
+    /// The spline over `p` as its exact [`Seg2`] pieces, one a knot span: Béziers; for a
+    /// rational spline, conics where a span is one, of degree two or raised from it (a conic's
+    /// edge the kernel carries as a cubic, T-4688), lines at degree one (weights only move the
+    /// parameter along a straight span), and rational Béziers of the spline's degree otherwise
+    /// (#34064). `None` for knots that do not fit the points.
     pub fn segs(&self, p: &[Vec2], degree: u8) -> Option<Vec<Seg2>> {
         let spans = self.spans(p, degree)?;
         let rational = self.weights.windows(2).any(|w| w[0] != w[1]);
@@ -229,9 +250,15 @@ impl Nurbs {
                     let pts: Vec<Vec2> = span.iter().map(flat).collect::<Option<_>>()?;
                     return solidcraft_geom::bezier(&pts);
                 }
+                if let [a, b] = span.as_slice() {
+                    return Some(Seg2::Line { a: flat(a)?, b: flat(b)? });
+                }
                 let mut h = span.clone();
                 while h.len() > 3 {
-                    h = lowered_exactly(&h)?;
+                    match lowered_exactly(&h) {
+                        Some(lower) => h = lower,
+                        None => return rational_piece(span),
+                    }
                 }
                 let [a, apex, b] = h.as_slice() else { return None };
                 let w = apex.w / (a.w * b.w).sqrt();

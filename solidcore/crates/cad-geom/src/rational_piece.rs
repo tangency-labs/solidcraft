@@ -8,6 +8,7 @@
 
 use cad_values::{MAX_BEZIER_CTRL, MAX_BEZIER_DEGREE, Seg2, Vec2};
 
+use crate::prelude::*;
 use crate::profile::binom;
 
 /// The highest derivative order [`derivatives`] gives (the shared limit of the profile maths).
@@ -151,4 +152,81 @@ pub fn chords(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL], to
     let reach = pts.iter().map(|q| (*q - pts.first().copied().unwrap_or(Vec2::ZERO)).len()).fold(0.0, f64::max);
     let d2 = (second + reach) * (k * k) as f64 * (hi / lo).powi(2);
     (d2 / (8.0 * tol)).sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::Seg2Geom;
+
+    /// The quarter circle of radius 10 from (10, 0) to (0, 10), the conic of apex (10, 10) and
+    /// middle weight w = 1/√2, raised to degree 3 in homogeneous points (Q0, Q1, Q2) →
+    /// (Q0, (Q0 + 2 Q1) / 3, (2 Q1 + Q2) / 3, Q2): control points (10, 0),
+    /// ((10, 0) + 2w (10, 10)) / (1 + 2w), (2w (10, 10) + (0, 10)) / (1 + 2w), (0, 10), weights
+    /// 1, (1 + 2w) / 3, (1 + 2w) / 3, 1.
+    fn quarter() -> Seg2 {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let (a, apex, b) = (Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0));
+        let mut p = [Vec2::ZERO; MAX_BEZIER_CTRL];
+        let mut k = [0.0; MAX_BEZIER_CTRL];
+        let inner = (1.0 + 2.0 * w) / 3.0;
+        for (i, (q, wt)) in [
+            (a, 1.0),
+            ((a + apex * (2.0 * w)) / (1.0 + 2.0 * w), inner),
+            ((apex * (2.0 * w) + b) / (1.0 + 2.0 * w), inner),
+            (b, 1.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            p[i] = q;
+            k[i] = wt;
+        }
+        Seg2::Rational { n: 3, p, w: k }
+    }
+
+    /// Every point of the raised quarter lies on the circle of radius 10 to rounding, its middle
+    /// at 45° ((5√2, 5√2): the weights are symmetric), and its start velocity is the conic's,
+    /// 2w (apex − a) = (0, 10√2) (for a rational Bézier, n (w1 / w0) (P1 − P0)).
+    #[test]
+    fn a_raised_quarter_circle_stays_on_its_circle() {
+        let s = quarter();
+        for i in 0..=64 {
+            let q = s.point_at(f64::from(i) / 64.0);
+            assert!((q.len() - 10.0).abs() < 1e-13 * 10.0, "{i}: {}", q.len());
+        }
+        let half = 5.0 * std::f64::consts::SQRT_2;
+        assert!(s.point_at(0.5).dist(Vec2::new(half, half)) < 1e-13 * 10.0);
+        let d = s.derivative(0.0);
+        assert!(d.dist(Vec2::new(0.0, 10.0 * std::f64::consts::SQRT_2)) < 1e-12, "{d:?}");
+        // The speed's square on the circle: x · x' = 0 everywhere, the first derivatives agree
+        // with derivatives(), and the second derivative points inward (x · x'' = −|x'|²).
+        for i in 1..8 {
+            let t = f64::from(i) / 8.0;
+            let ds = s.derivatives(t, 2).unwrap();
+            let x = s.point_at(t);
+            assert!(x.dot(ds[0]).abs() < 1e-10, "{t}");
+            assert!((x.dot(ds[1]) + ds[0].dot(ds[0])).abs() < 1e-9 * ds[0].dot(ds[0]), "{t}");
+            assert!(ds[0].dist(s.derivative(t)) < 1e-12 * ds[0].len(), "{t}");
+        }
+    }
+
+    /// Split at 0.3, the parts meet at the point at 0.3, keep the circle, and run the whole
+    /// piece; reversed, the piece runs from (0, 10) back through the same points.
+    #[test]
+    fn split_and_reversed_rational_pieces_keep_their_curve() {
+        let s = quarter();
+        let (l, r) = s.split_at(0.3);
+        let at = s.point_at(0.3);
+        assert!(l.end().dist(at) < 1e-12 && r.start().dist(at) < 1e-12);
+        for i in 0..=16 {
+            let t = f64::from(i) / 16.0;
+            assert!(l.point_at(t).dist(s.point_at(0.3 * t)) < 1e-12, "{t}");
+            assert!(r.point_at(t).dist(s.point_at(0.3 + 0.7 * t)) < 1e-12, "{t}");
+            assert!(s.reversed().point_at(t).dist(s.point_at(1.0 - t)) < 1e-12, "{t}");
+        }
+        let area = std::f64::consts::FRAC_PI_4 * 100.0;
+        // Green's term of the arc: the quarter disc's area (the chords from the origin add none).
+        assert!((s.area_term() - area).abs() < 1e-9 * area, "{}", s.area_term());
+    }
 }
