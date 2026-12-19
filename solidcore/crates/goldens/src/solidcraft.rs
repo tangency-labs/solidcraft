@@ -2641,17 +2641,22 @@ mod tests {
     }
 
     #[test]
-    fn a_round_taller_than_its_wall_keeps_the_bottom_rim() {
-        // SolidCraft #190, generic-blend §3.4: in a radial section the arc touches
-        // the top at radius a and passes through (13, 0). Revolve the cut above
-        // the arc: 2π ∫₀ˣ (a + u)(r - sqrt(r² - u²)) du.
+    fn a_round_past_its_wall_within_the_tolerance_is_trimmed_at_its_crease() {
+        // SolidCraft #190, generic-blend §3.4: a round that passes the rim within the
+        // tolerance is trimmed at its crease. In a radial section the arc keeps radius
+        // r, tangent to the top and to the wall continued below the bottom: centre
+        // (a, -(r - h)) with a = 13 - r. The bottom cuts it at a + x, x = sqrt(r² -
+        // (r - h)²), 2.5e-7 inside the rim. Revolve the cut above the arc,
+        // 2π ∫₀ˣ (a + u)(r - sqrt(r² - u²)) du, and the ring a + x .. 13 of height h.
         use std::f64::consts::PI;
-        let (r, h) = (2.001_f64, 2.0);
+        let (r, h, rim) = (2.001_f64, 2.0, 13.0);
         let x = (2.0 * r * h - h * h).sqrt();
-        let a = 13.0 - x;
+        let a = rim - r;
         let q = (x * (r - h) + r * r * det::atan2(x, r - h)) / 2.0;
         let moment = r * x * x / 2.0 + (det::powi(r - h, 3) - det::powi(r, 3)) / 3.0;
-        let removed = 2.0 * PI * (a * (r * x - q) + moment);
+        let ring = PI * h * (rim * rim - det::powi(a + x, 2));
+        let removed = 2.0 * PI * (a * (r * x - q) + moment) + ring;
+        let disc = PI * rim * rim * h;
         let case: Case = serde_json::from_value(json!({
             "name": "disc-round-too-tall",
             "steps": [
@@ -2661,9 +2666,11 @@ mod tests {
                  "radius": 2.001}
             ],
             "expect": {"lumps": 1, "manifold": true, "cylinder_faces_max": 0,
-                       "volume": {"value": PI * 13.0 * 13.0 * h - removed,
-                                  "tol": removed * 0.001,
-                                  "formula": "disc minus the cut above the arc through the bottom rim"}}
+                       // the integrator's relative accuracy; the arc through the rim
+                       // itself would be 3.9e-5 larger, a round of 2.000 or 2.002 0.066
+                       "volume": {"value": disc - removed,
+                                  "tol": disc * VOLUME_ACCURACY,
+                                  "formula": "disc minus the cut above the crease-trimmed arc"}}
         }))
         .unwrap();
         validate(&case).unwrap();
