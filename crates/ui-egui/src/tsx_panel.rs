@@ -23,6 +23,32 @@ pub struct Panel {
 
 type Reply = io::Result<Revision>;
 
+/// Build a snapshot in its own new directory. Native History is literal data.
+/// Never send it to an executable or grant it sibling files as implicit assets.
+pub(crate) fn build(file: Revision, reader: Option<&Path>) -> io::Result<Revision> {
+    if solidcraft_engine::solid_code::is_history(&file.text) {
+        let source = file.text.clone();
+        return file.build(create_atomic, |_, output| build_history(&source, output));
+    }
+    let reader = reader.ok_or_else(|| io::Error::other("Set SOLIDCRAFT_TSX_RUNTIME to the trusted static reader"))?;
+    file.build(create_atomic, |input, output| run_reader(reader, input, output))
+}
+
+fn build_history(source: &str, output: &Path) -> io::Result<PathBuf> {
+    use solidcraft_engine::{Session, solid_code};
+    let mut session = Session::default();
+    session.execute("code.apply", &serde_json::json!({"source":source})).map_err(io::Error::other)?;
+    let text = solid_code::verified(&session.doc).map_err(io::Error::other)?;
+    let bytes = session.design_container(solidcraft_engine::io::DesignCompression::Fast, false, true).map_err(io::Error::other)?;
+    let reopened = solidcraft_engine::io::read_design(&bytes).map_err(io::Error::other)?;
+    if solid_code::verified(&reopened).map_err(io::Error::other)? != text {
+        return Err(io::Error::other("The saved design did not retain the verified History source"));
+    }
+    let linked = output.with_file_name("linked.sc");
+    create_atomic(&linked, &bytes)?;
+    Ok(linked)
+}
+
 pub fn configured() -> Option<Panel> {
     Some(Panel { visible: std::env::var_os("SOLIDCRAFT_TSX_SHOW").is_some(), ..Default::default() })
 }
@@ -55,12 +81,7 @@ impl Panel {
             let file = source.ok_or_else(|| io::Error::other("Missing revision"))?;
             match change {
                 Change::Save => file.save_as(path, text, create_atomic),
-                Change::Build => {
-                    let reader = std::env::var_os("SOLIDCRAFT_TSX_RUNTIME")
-                        .map(PathBuf::from)
-                        .ok_or_else(|| io::Error::other("Set SOLIDCRAFT_TSX_RUNTIME to the trusted static reader"))?;
-                    file.build(create_atomic, |input, output| run_reader(&reader, input, output))
-                }
+                Change::Build => build(file, std::env::var_os("SOLIDCRAFT_TSX_RUNTIME").map(PathBuf::from).as_deref()),
                 _ => {
                     file.verify()?;
                     Ok(file)
@@ -115,7 +136,7 @@ impl Panel {
     }
 
     fn body(&mut self, app: &mut SolveApp, ui: &mut egui::Ui) {
-        if solidcraft_engine::solid_code::source(&app.session.doc).is_some() {
+        if solidcraft_engine::solid_code::source(&app.session.doc).is_some() || self.pending(app.session.uid) {
             if !self.files {
                 let editor = self.documents.entry(app.session.uid).or_default();
                 self.files = editor.body(app, ui);
@@ -198,13 +219,23 @@ impl Panel {
 }
 
 pub(crate) fn available(app: &SolveApp) -> bool {
-    solidcraft_engine::solid_code::source(&app.session.doc).is_some() || app.tsx.as_ref().is_some_and(|panel| panel.files)
+    solidcraft_engine::solid_code::source(&app.session.doc).is_some()
+        || app.tsx.as_ref().is_some_and(|panel| panel.files || panel.pending(app.session.uid))
 }
 
 // Workers finish even while a tab, collapsed section or hidden panel owns the editor.
 pub(crate) fn poll(app: &mut SolveApp) {
     let Some(mut panel) = app.tsx.take() else { return };
     panel.poll(app);
+    // A queued Apply belongs to the active editor only. Do not let it fire
+    // unexpectedly after a tab switch, or keep a closed tab's model cache.
+    let active = panel.visible && !panel.files && !app.home.open;
+    panel.documents.retain(|uid, editor| {
+        if !active || *uid != app.session.uid {
+            editor.suspend();
+        }
+        crate::documents::tab_for_uid(app, *uid).is_some() || editor.dirty()
+    });
     app.tsx = Some(panel);
 }
 
@@ -212,4 +243,31 @@ pub(crate) fn shared_content(app: &mut SolveApp, ui: &mut egui::Ui) {
     let Some(mut panel) = app.tsx.take() else { return };
     panel.body(app, ui);
     app.tsx = Some(panel);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn build_history_uses_no_reader_and_opens_a_verified_editable_copy() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"length":20,"width":10,"height":4})).unwrap();
+        h.app.run("code.enable", json!({})).unwrap();
+        let source = solidcraft_engine::solid_code::verified(&h.app.session.doc).unwrap().to_owned();
+        let input = h.dir.join("blank.tsx");
+        create_atomic(&input, source.as_bytes()).unwrap();
+        let file = build(Revision::open(input.clone()).unwrap(), None).unwrap();
+        file.verify().unwrap();
+        let design = file.design().unwrap();
+        assert_eq!(design.file_name().unwrap(), "linked.sc");
+        let mut session = solidcraft_engine::Session::default();
+        session.execute("doc.open", &json!({"path":design})).unwrap();
+        assert_eq!(solidcraft_engine::solid_code::verified(&session.doc).unwrap(), source);
+        session.execute("timeline.edit", &json!({"feature":1,"set":{"length":"24 mm"}})).unwrap();
+        assert_ne!(solidcraft_engine::solid_code::verified(&session.doc).unwrap(), source);
+        assert_eq!(std::fs::read_to_string(input).unwrap(), source);
+    }
 }

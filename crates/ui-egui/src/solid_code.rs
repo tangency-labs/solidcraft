@@ -3,7 +3,60 @@ use crate::{SolveApp, timeline, ui_kit};
 use serde_json::json;
 use solidcraft_engine::doc::Document;
 use solidcraft_engine::solid_code::{self, Form, hinge};
+use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::{Arc, Weak};
+
+mod geometry;
+mod validation;
+
+pub(crate) fn can_enable(app: &SolveApp) -> bool {
+    !app.home.open
+        && !crate::drawing_workspace::active(app)
+        && app.session.doc.container_generator.is_none()
+        && app.tsx.as_ref().is_some_and(|panel| !panel.pending(app.session.uid))
+        && editable(app)
+}
+
+fn editable(app: &SolveApp) -> bool {
+    !app.session.provisional
+        && !app.session.read_only
+        && app.session.active_sketch.is_none()
+        && app.session.forms_prototype.is_none()
+        && app.dialog.is_none()
+        && !app.file_picker_busy()
+}
+
+pub(crate) fn enable(app: &mut SolveApp) {
+    if !can_enable(app) {
+        return;
+    }
+    if let Err(error) = app.run("code.enable", json!({})) {
+        app.set_status(error, true);
+        return;
+    }
+    if let Some(panel) = &mut app.tsx {
+        panel.files = false;
+        panel.visible = true;
+    }
+    crate::browser::reveal_shared_panel(app, "code");
+}
+
+/// Select by the same native ID as the History row. A name is neither required nor unique.
+fn show_in_history(app: &mut SolveApp, feature: u64) {
+    if app.session.doc.feature(feature).is_none() {
+        return;
+    }
+    timeline::select_one(app, feature);
+    if app.preferences.history_in_browser {
+        crate::browser::reveal_in_history(app, feature);
+    } else {
+        app.ui.show_timeline = true;
+        crate::timeline_left::reveal_feature(app, feature);
+        crate::browser::request_timeline_reveal(app, feature);
+        crate::browser::reveal_shared_panel(app, "history");
+    }
+}
 
 // A fixed, trusted starter. Construct the native model in an isolated session
 // before opening a tab. No reader, script evaluation or file writes are needed.
@@ -72,6 +125,9 @@ pub(crate) struct Editor {
     observed: Weak<Document>,
     base: String,
     draft: String,
+    features: BTreeMap<u64, Range<usize>>,
+    inspection: geometry::Inspection,
+    checks: validation::Checks,
     form: Option<Form>,
     joint: Option<hinge::Index>,
     conflict: Option<String>,
@@ -85,6 +141,11 @@ pub(crate) struct Editor {
 }
 
 impl Editor {
+    pub(super) fn suspend(&mut self) {
+        self.checks.suspend();
+        self.inspection.cancel();
+    }
+
     pub fn dirty(&self) -> bool {
         self.base != self.draft
     }
@@ -96,6 +157,19 @@ impl Editor {
             return;
         }
         self.observed = key;
+        self.inspection.cancel();
+        self.checks.reset();
+        self.message = None;
+        if solid_code::source(doc).is_none() {
+            // Undo can detach Code while the editor still owns a draft. Keep it
+            // available for export until explicitly discarded, even without {}.
+            if force {
+                *self = Self::default();
+            } else {
+                self.conflict = Some(tr!("tsx.conflict").to_owned());
+            }
+            return;
+        }
         let source = match solid_code::verified(doc) {
             Ok(source) => source,
             Err(e) => {
@@ -114,37 +188,49 @@ impl Editor {
         if force || self.base != source {
             self.base = source.to_owned();
             self.draft.clone_from(&self.base);
-            self.form = Form::parse(&self.base);
-            self.joint = hinge::Index::parse(&self.base);
+            self.features.clear();
+            self.form = None;
+            self.joint = None;
+            if solid_code::is_history(source) {
+                self.checks.index();
+            } else {
+                self.form = Form::parse(source);
+                self.joint = hinge::Index::parse(source);
+            }
+            self.selected = None;
             self.generation = self.generation.wrapping_add(1);
+        } else if self.dirty() {
+            self.checks.schedule();
+        } else if self.features.is_empty() && solid_code::is_history(source) {
+            self.checks.index();
         }
     }
 
-    fn selection(&self, app: &SolveApp) -> Option<(&str, std::ops::Range<usize>)> {
-        let selected = timeline::selected_feature_ids(app);
-        let feature = match selected.as_slice() {
-            [only] => *only,
-            [] if app.session.selection.len() == 1 => timeline::picked_feature(app)?,
-            _ => return None,
+    fn selection<'a>(&'a self, app: &'a SolveApp) -> Option<(&'a str, Range<usize>)> {
+        if self.dirty() || self.conflict.is_some() {
+            return None;
+        }
+        let [item] = app.session.selection.as_slice() else { return None };
+        let feature = match item {
+            solidcraft_engine::Sel::Feature { id } => *id,
+            _ => timeline::picked_feature(app)?,
         };
+        if let Some(span) = self.features.get(&feature) {
+            return Some((&app.session.doc.feature(feature)?.name, span.clone()));
+        }
         let i = app.session.doc.features.iter().position(|f| f.id == feature)?;
         let form = self.form.as_ref().filter(|f| f.source == self.draft)?;
         let (id, span) = form.plate.as_ref()?.tags.get(i)?;
         Some((id, span.clone()))
     }
 
-    fn apply(&mut self, app: &mut SolveApp) -> Result<(), String> {
-        if solid_code::verified(&app.session.doc)? != self.base {
-            return Err(tr!("tsx.conflict").to_owned());
+    fn feature_at(&self, app: &SolveApp, caret: usize) -> Option<u64> {
+        let byte = self.draft.char_indices().nth(caret)?.0;
+        if !self.features.is_empty() {
+            return self.features.iter().find_map(|(id, span)| span.contains(&byte).then_some(*id));
         }
-        let (command, data) = solid_code::command(&app.session.doc, &self.draft)?;
-        if command == hinge::PROMOTE {
-            hinge::promote(&mut app.session, &data)?;
-        } else {
-            app.run(command, data)?;
-        }
-        self.load(app, false);
-        Ok(())
+        let index = self.form.as_ref()?.plate.as_ref()?.tags.iter().position(|(_, span)| span.contains(&byte))?;
+        Some(app.session.doc.features.get(index)?.id)
     }
 
     fn reveal(&self, ctx: &egui::Context, id: egui::Id, span: std::ops::Range<usize>) {
@@ -162,9 +248,11 @@ impl Editor {
 
     pub fn body(&mut self, app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         self.load(app, false);
-        let ready = self.conflict.is_none() && !app.session.provisional && !app.session.read_only;
+        let ready = self.conflict.is_none() && editable(app);
         let id = egui::Id::unique(("solid-code-buffer", app.session.uid, self.generation));
-        let selected = self.selection(app).map(|(_, span)| span);
+        let selection = self.selection(app);
+        let selected = selection.as_ref().map(|(_, span)| span.clone());
+        let tag = selection.map(|(tag, _)| tag.to_owned());
         if selected != self.selected {
             if let Some(span) = selected.clone()
                 && !ui.ctx().egui_wants_keyboard_input()
@@ -173,20 +261,34 @@ impl Editor {
             }
             self.selected = selected;
         }
-        if let Some(reason) = self.conflict.as_ref().or(self.message.as_ref()) {
+        let dirty = self.dirty();
+        if let Some(reason) = self.conflict.as_deref().or(self.message.as_deref()).or_else(|| self.checks.problem()) {
             ui_kit::text(ui, reason, ui_kit::Text::Error("error"));
-        }
-        if let Some((name, why)) = app.session.model.results.iter().find_map(|r| r.error.as_ref().or(r.warning.as_ref()).map(|v| (&r.name, v))) {
+        } else if !dirty
+            && let Some((name, why)) = app.session.model.results.iter().find_map(|r| r.error.as_ref().or(r.warning.as_ref()).map(|v| (&r.name, v)))
+        {
             ui_kit::text(ui, &format!("{name} · {why}"), ui_kit::Text::Error("error"));
         }
-        let dirty = self.dirty();
         let mut menu = vec![
             ui_kit::Item::action("apply", tr!("tsx.apply"), "").key(&ui_kit::chord_label("Ctrl+Enter")).on_if(ready && dirty),
             ui_kit::Item::action("undo", tr!("tsx.undo"), "").on_if(!dirty && !app.session.undo.is_empty()),
             ui_kit::Item::action("redo", tr!("tsx.redo"), "").on_if(!dirty && !app.session.redo.is_empty()),
         ];
-        if let Some((tag, _)) = self.selection(app) {
+        let inspect = !dirty && ready && app.session.model.results.iter().all(|step| step.error.is_none());
+        if let Some(feature) = self.inspection.show(app, ui, &mut menu, inspect) {
+            show_in_history(app, feature);
+            if let Some(span) = self.selection(app).map(|(_, span)| span) {
+                self.reveal(ui.ctx(), id, span);
+            }
+        }
+        if let Some(tag) = tag {
             menu.push(ui_kit::Item::action("select", &format!("{}  {tag}", tr!("tsx.select")), ""));
+        }
+        if !dirty && self.conflict.is_none() && (!self.features.is_empty() || self.form.is_some()) {
+            menu.push(ui_kit::Item::action("history", tr!("tsx.history_jump"), ""));
+        }
+        if self.checks.problem_span().is_some() {
+            menu.push(ui_kit::Item::action("problem", tr!("tsx.problem"), ""));
         }
         let mut frames = Vec::new();
         if let Some(index) = &self.joint
@@ -209,6 +311,9 @@ impl Editor {
         menu.push(ui_kit::Item::sep());
         menu.push(ui_kit::Item::action("open", tr!("tsx.open"), ""));
         menu.push(ui_kit::Item::action("export", tr!("tsx.export"), ""));
+        if ready && !dirty && !solid_code::is_history(&self.base) {
+            menu.push(ui_kit::Item::action("convert", tr!("tsx.history_replace"), ""));
+        }
         if dirty || self.conflict.is_some() {
             menu.push(ui_kit::Item::action("reload", tr!("tsx.reset"), ""));
         }
@@ -219,12 +324,38 @@ impl Editor {
         let (changed, action) = self.search.draw(ui, id, &mut self.draft, menu);
         if changed {
             self.message = None;
+            self.inspection.cancel();
+            self.checks.reset();
+            if self.dirty() {
+                self.checks.schedule();
+            } else if self.features.is_empty() && solid_code::is_history(&self.base) {
+                self.checks.index();
+            }
         }
         match action.as_deref() {
+            Some("geometry") if inspect && !self.dirty() => self.inspection.start(app, ui.ctx()),
             Some("select") => {
                 if let Some(span) = self.selected.clone() {
                     self.reveal(ui.ctx(), id, span);
                 }
+            }
+            Some("history") if !self.dirty() && self.conflict.is_none() => {
+                let feature = egui::TextEdit::load_state(ui.ctx(), id)
+                    .and_then(|s| s.cursor.char_range())
+                    .and_then(|r| self.feature_at(app, r.as_sorted_char_range().start.0));
+                if let Some(feature) = feature {
+                    show_in_history(app, feature);
+                } else {
+                    app.set_status(tr!("tsx.history_caret").to_owned(), false);
+                }
+            }
+            Some("problem") => {
+                if let Some(span) = self.checks.problem_span() {
+                    self.reveal(ui.ctx(), id, span);
+                }
+            }
+            Some("convert") if ready && !self.dirty() && !solid_code::is_history(&self.base) => {
+                self.message = app.run("code.enable", json!({"replace":true})).err();
             }
             Some("undo") => self.message = app.run("edit.undo", json!({})).err(),
             Some("redo") => self.message = app.run("edit.redo", json!({})).err(),
@@ -242,14 +373,21 @@ impl Editor {
                     self.draft = text;
                     self.message = None;
                     self.generation = self.generation.wrapping_add(1);
+                    self.checks.schedule();
                 }
             }
             _ => {}
         }
-        if (apply || action.as_deref() == Some("apply")) && self.dirty() {
-            self.message = if ready { self.apply(app).err() } else { Some(tr!("tsx.readonly").to_owned()) };
+        let apply = (apply || action.as_deref() == Some("apply")) && self.dirty();
+        if apply && !ready {
+            self.message = Some(tr!("tsx.readonly").to_owned());
         }
+        if self.observed.ptr_eq(&Arc::downgrade(&app.session.doc)) && self.conflict.is_none() {
+            self.checks.poll(app, ui.ctx(), &self.draft, &mut self.features, ready, apply && ready);
+        }
+        self.load(app, false);
         if self.dirty()
+            && (changed || action.is_some())
             && let Err(e) = self.recovery.record(&self.draft)
         {
             self.message = Some(e.to_string());
@@ -383,6 +521,38 @@ impl Search {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn enabling_code_uses_the_file_menu_and_navigates_by_native_id() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"name":"Ø Base","length":36,"width":30,"height":10})).unwrap();
+        h.app.run("solid.sphere", json!({"name":"Ball","radius":2,"center":[50,0,0]})).unwrap();
+        assert!(solid_code::source(&h.app.session.doc).is_none());
+        assert!(crate::toolbar::file_rows(&h.app).iter().any(|item| item.id == "code.enable" && item.enabled));
+        crate::toolbar::run_file_row(&mut h.app, "code.enable");
+        assert!(h.app.tsx.as_ref().is_some_and(|panel| panel.visible && !panel.files));
+        assert!(!crate::toolbar::file_rows(&h.app).iter().any(|item| item.id == "code.enable"));
+        let mut editor = Editor::default();
+        editor.load(&h.app, false);
+        editor.features = solid_code::parse_history(&editor.base).unwrap().features;
+        let id = h.app.session.doc.features[1].id;
+        let caret = editor.base[..editor.features[&id].start].chars().count() + 1;
+        assert_eq!(editor.feature_at(&h.app, caret), Some(id));
+        show_in_history(&mut h.app, id);
+        assert_eq!(timeline::selected_feature_ids(&h.app), [id]);
+        assert_eq!(editor.selection(&h.app).unwrap().1, editor.features[&id]);
+        editor.draft.push_str("\n");
+        assert!(editor.selection(&h.app).is_none());
+        h.app.run("edit.undo", json!({})).unwrap();
+        editor.load(&h.app, false);
+        assert!(editor.conflict.is_some() && editor.dirty());
+        editor.load(&h.app, true);
+        assert!(!editor.dirty());
+        assert!(solid_code::source(&h.app.session.doc).is_none());
+    }
+
     #[test]
     fn search_wraps_in_both_directions_on_unicode_boundaries() {
         let source = "π.ø β.ø";

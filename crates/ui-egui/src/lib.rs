@@ -543,8 +543,7 @@ mod tsx_panel;
 mod tsx_source;
 #[cfg(not(target_arch = "wasm32"))]
 pub fn build_solid_code(source: std::path::PathBuf, reader: &std::path::Path) -> std::io::Result<std::path::PathBuf> {
-    let job = tsx_source::Revision::open(source)?
-        .build(solidcraft_engine::io::safe_write::create_atomic, |input, output| tsx_source::run_reader(reader, input, output))?;
+    let job = tsx_panel::build(tsx_source::Revision::open(source)?, Some(reader))?;
     job.design().map(std::path::Path::to_owned).ok_or_else(|| std::io::Error::other("Missing built design"))
 }
 use solidcraft_ui_intent as ui_intent;

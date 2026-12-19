@@ -912,6 +912,10 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     }
     rows.push(Item::sep());
     rows.push(row("document.metadata", &format!("{}…", app.tr_label("Design Properties")), "", "settings", shown));
+    #[cfg(not(target_arch = "wasm32"))]
+    if shown && !crate::drawing_workspace::active(app) && solidcraft_engine::solid_code::source(&app.session.doc).is_none() {
+        rows.push(row("code.enable", tr!(app, "tsx.enable"), "", "", crate::solid_code::can_enable(app)));
+    }
     // The open drawing's own settings, beside the design's: only while a drawing is open in Drawing.
     if crate::drawing_workspace::drawing_settings::available(app) {
         let id = crate::drawing_workspace::drawing_settings::COMMAND;
@@ -1019,6 +1023,8 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
         "file.export_mjcf" => FileAction::Command("file.export_mjcf").run(app),
         "file.export_sdf" => FileAction::Command("file.export_sdf").run(app),
         "document.metadata" => FileAction::Command("document.metadata").run(app),
+        #[cfg(not(target_arch = "wasm32"))]
+        "code.enable" => crate::solid_code::enable(app),
         "drawing.export" | "drawing.print" => app.start(id),
         "drawing.set" => FileAction::Command("drawing.set").run(app),
         "pointcloud.insert" | "file.send_to_slicer" | "file.send_to_app" => app.start(id),

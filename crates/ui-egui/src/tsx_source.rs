@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const LIMIT: usize = 512 * 1024;
+const LIMIT: usize = 64 * 1024 * 1024;
 const HISTORY: usize = 16;
 type Create = fn(&Path, &[u8]) -> io::Result<()>;
 
@@ -37,7 +37,7 @@ fn read(path: &Path) -> io::Result<String> {
     let mut text = String::new();
     regular(path)?.take((LIMIT + 1) as u64).read_to_string(&mut text)?;
     if text.len() > LIMIT || text.contains('\0') {
-        return Err(io::Error::other("Expected UTF-8 source of at most 512 KiB without NUL"));
+        return Err(io::Error::other("Expected UTF-8 source of at most 64 MiB without NUL"));
     }
     Ok(text)
 }
@@ -136,18 +136,21 @@ pub fn run_reader(reader: &Path, input: &Path, output: &Path) -> io::Result<Path
     link_build(input, &cached)
 }
 
-/// Wrap a supported, verified plate in the existing generator header. Copy the
+/// Bind a verified build to a dedicated, integrity-checked source entry. Copy the
 /// compressed model, document, thumbnails and all other entries without decoding them.
 pub(crate) fn link_build(input: &Path, output: &Path) -> io::Result<PathBuf> {
     use std::io::{Cursor, Write};
     let text = read(input)?;
     let preview = || Ok(output.to_owned());
-    if text.len() > 3800 || regular(output)?.metadata()?.len() > 16 * 1024 * 1024 {
+    if regular(output)?.metadata()?.len() > 256 * 1024 * 1024 {
         return preview();
     }
     let bytes = fs::read(output)?;
     let doc = solidcraft_engine::io::read_design(&bytes).map_err(io::Error::other)?;
     let Ok(metadata) = solidcraft_engine::solid_code::initial(&doc, &text) else { return preview() };
+    let Some((record, source_path, source)) = solidcraft_engine::io::code_generator_part(&metadata).map_err(io::Error::other)? else {
+        return preview();
+    };
     let mut zip = zip::ZipArchive::new(Cursor::new(&bytes)).map_err(io::Error::other)?;
     let mut dest = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let mut found = false;
@@ -162,7 +165,7 @@ pub(crate) fn link_build(input: &Path, output: &Path) -> io::Result<PathBuf> {
             if obj.contains_key("generator") {
                 return preview();
             }
-            obj.insert("generator".into(), metadata.clone());
+            obj.insert("generator".into(), record.clone());
             let encoded = serde_json::to_vec(&header).map_err(io::Error::other)?;
             if encoded.len() > 4096 {
                 return preview();
@@ -171,7 +174,8 @@ pub(crate) fn link_build(input: &Path, output: &Path) -> io::Result<PathBuf> {
             dest.write_all(&encoded)?;
             found = true;
         } else {
-            if entry.name().map_err(io::Error::other)?.starts_with("provenance/") {
+            let name = entry.name().map_err(io::Error::other)?;
+            if name.starts_with("provenance/") || name == source_path {
                 return preview();
             }
             dest.raw_copy_file(entry).map_err(io::Error::other)?;
@@ -180,6 +184,9 @@ pub(crate) fn link_build(input: &Path, output: &Path) -> io::Result<PathBuf> {
     if !found {
         return preview();
     }
+    dest.start_file(source_path, zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated))
+        .map_err(io::Error::other)?;
+    dest.write_all(source.as_bytes())?;
     let result = dest.finish().map_err(io::Error::other)?.into_inner();
     let check = solidcraft_engine::io::read_design(&result).map_err(io::Error::other)?;
     if solidcraft_engine::solid_code::verified(&check).ok() != Some(text.as_str()) {
