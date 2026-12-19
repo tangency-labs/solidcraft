@@ -1,12 +1,15 @@
 #!/usr/bin/env bun
 // solidcraft-ts build <part.tsx> -o part.sc [--param name=value]... [--script replay.json]
 import { resolve } from "node:path";
-import { build } from "./build.ts";
+import { build, buildHistory } from "./build.ts";
+import { SolidCraftError } from "./cli.ts";
 import type { Module } from "./params.ts";
 
-const USAGE = "usage: solidcraft-ts build <part.tsx> -o <part.sc> [--param NAME=VALUE]... [--asset NAME=design.sc]... [--script replay.json] [--no-verify]";
+const USAGE = "usage: solidcraft-ts build <part.tsx> -o <part.sc> [--history] [--param NAME=VALUE]... [--asset NAME=design.sc]... [--script replay.json] [--no-verify]\nUse --history for untrusted input. Other TSX modules are imported as programs.";
 
 async function main(argv: string[]): Promise<number> {
+  const staticOnly = argv.includes("--history");
+  if (staticOnly) argv = argv.filter(arg => arg !== "--history");
   if (argv[0] !== "build" || !argv[1]) {
     console.error(USAGE);
     return 2;
@@ -15,7 +18,7 @@ async function main(argv: string[]): Promise<number> {
   let out = "";
   let script = "";
   let verify = true;
-  const params: Record<string, unknown> = {};
+  const params: Record<string, unknown> = Object.create(null);
   const assets: Record<string, string> = Object.create(null);
   for (let i = 2; i < argv.length; i++) {
     const a = argv[i]!;
@@ -41,8 +44,17 @@ async function main(argv: string[]): Promise<number> {
     console.error(USAGE);
     return 2;
   }
-  const mod = (await import(file)) as Module;
-  const r = await build(mod, { out, params, assets, verify });
+  // Canonical history is data. Even malformed histories must fail in the
+  // static reader, never fall back to the programmatic module importer.
+  const source = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(await Bun.file(file).arrayBuffer());
+  const history = staticOnly || /<history\b/.test(source);
+  if (history && script && [file, resolve(out), ...Object.values(assets).map(p => resolve(p))]
+    .some(p => p.toLowerCase() === resolve(script).toLowerCase()))
+    throw new SolidCraftError("Choose a separate replay script path");
+  if (history && Object.keys(params).length) throw new SolidCraftError("Edit <parameter> expressions in History instead of --param");
+  const r = history
+    ? await buildHistory(source, { out, assets, verify })
+    : await build((await import(file)) as Module, { out, params, assets, verify });
   if (script) await Bun.write(script, JSON.stringify(r.script, null, 1) + "\n");
   for (const b of r.bodies) console.log(`${b.name}: ${b.volume.toFixed(3)} mm³, ${b.faces} faces`);
   for (const line of r.report.expanded) console.log(`expanded: ${line}`);

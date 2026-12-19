@@ -71,6 +71,9 @@ test("a typed intrinsic tree can describe new history without evaluating compone
 test("reject ambiguous identities, reserved fields and lossy JavaScript values", () => {
   const f = { id: 2, type: "sphere", name: "Ball" };
   const doc = { format: "solidcraft/96", units: "mm", params: [], features: [f] };
+  // @ts-expect-error Stored radii are native expression strings.
+  const invalid = <feature id={4} type="fillet" name="Blend" radius={3} />;
+  expect(() => historyToDocument(<history format="solidcraft/96" units="mm">{invalid}</history>)).toThrow("radius");
   expect(() => historyToTsx({ ...doc, features: [f, f] })).toThrow("duplicate feature");
   expect(() => historyToTsx({ ...doc, features: [{ ...f, features: ["2"] }] })).toThrow("feature references");
   const p = { name: "step", unit: "", expr: "2" };

@@ -2,7 +2,7 @@
 // (.sc) with editable history and parameters; `Session` runs any engine command directly.
 export { defineParams, parameterEntries, model, link, Lin, type Expression, type ParamSchema, type ParamSpec, type ParamValues, type Module } from "./params.ts";
 export { edges, Sel, resolveEdges, type ModelEdge } from "./select.ts";
-export { build, reopen, type BuildOptions, type BuildResult, type BodyMeasure } from "./build.ts";
+export { build, buildHistory, reopen, type BuildOptions, type HistoryBuildOptions, type BuildResult, type BodyMeasure } from "./build.ts";
 export { Compiler, CompileError, type CompileReport } from "./compile.ts";
 export { documentToTsx } from "./to-tsx.ts";
 export { historyToDocument, historyToTsx, type HistoryDocument, type HistoryFeature, type HistoryParameter, type FeatureId } from "./history.ts";

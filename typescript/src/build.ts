@@ -2,11 +2,13 @@
 // then a save; and checking the saved file the way a user opens it.
 import { spawnSync } from "node:child_process";
 import { mkdirSync, realpathSync, statSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, isAbsolute, resolve } from "node:path";
 import { locateCli, SolidCraftError } from "./cli.ts";
 import { Compiler, type CompileReport } from "./compile.ts";
 import { link, paramExpression, type Module } from "./params.ts";
 import { Session } from "./session.ts";
+import type { Element } from "./element.ts";
+import { historyToDocument, historyToTsx } from "./history.ts";
 
 export interface BuildOptions {
   /** Where to save the design (.sc, or .json for SolidCraft's plain JSON form). */
@@ -17,6 +19,15 @@ export interface BuildOptions {
   assets?: Record<string, string>;
   cli?: string;
   /** Reopen the saved file and check it rebuilds to the same bodies (default true). */
+  verify?: boolean;
+}
+
+export interface HistoryBuildOptions {
+  /** Native container to save. Plain JSON cannot carry attached code. */
+  out: string;
+  /** Explicit grants keyed by the basename of each absolute local .sc or .scprt path. */
+  assets?: Record<string, string>;
+  cli?: string;
   verify?: boolean;
 }
 
@@ -60,19 +71,44 @@ export async function build(mod: Module, opts: BuildOptions): Promise<BuildResul
       await s.run("parameters.add" as never, { name, expression, unit, ...(comment ? { comment } : {}) } as never);
     }
     await c.document(linked.nodes);
-    const m = await s.run("inspect.measure" as never, {} as never);
-    await s.run("file.save" as never, { path: out } as never);
-    const result: BuildResult = {
-      out,
-      script: { commands: [...s.log] },
-      bodies: measures(m),
-      report: { ...c.report, structural: linked.structural, nonlinear: linked.nonlinear },
-    };
-    if (opts.verify !== false) result.reopened = reopen(cli, out);
-    return result;
+    return await save(s, cli, out, { ...c.report, structural: linked.structural, nonlinear: linked.nonlinear }, opts.verify);
   } finally {
     await s.close();
   }
+}
+
+/** Parse literal history in the native engine. Source text is never imported as a module.
+ * For a trusted JSX tree use buildHistory(<history ...>...</history>, options). */
+export async function buildHistory(source: string | Element, opts: HistoryBuildOptions): Promise<BuildResult> {
+  const text = typeof source === "string" ? source : historyToTsx(historyToDocument(source));
+  const out = resolve(opts.out);
+  if (!/\.(sc|scprt|scasm)$/i.test(out)) throw new SolidCraftError("History requires a .sc, .scprt or .scasm output");
+  const assets: Record<string, string> = Object.create(null);
+  for (const [name, path] of Object.entries(opts.assets ?? {})) {
+    if (!isAbsolute(path) || /^[\\/]{2}/.test(path) || basename(path) !== name || !/\.(sc|scprt)$/i.test(name) || /[:/\\\0]/.test(name))
+      throw new SolidCraftError(`bind ${name} to an absolute local .sc or .scprt path with the same name`);
+    const file = realpathSync(path);
+    if (basename(file) !== name || !statSync(file).isFile() || file.toLowerCase() === out.toLowerCase())
+      throw new SolidCraftError(`invalid history asset ${name}`);
+    assets[name] = file;
+  }
+  const cli = opts.cli ?? (await locateCli()).path;
+  mkdirSync(dirname(out), { recursive: true });
+  const s = await Session.open({ cli, allowPaths: [dirname(out), ...Object.values(assets)] });
+  try {
+    await s.run("code.apply", { source: text, assets });
+    return await save(s, cli, out, { expanded: [], fixed: [], parts: [], structural: [], nonlinear: [] }, opts.verify);
+  } finally {
+    await s.close();
+  }
+}
+
+async function save(s: Session, cli: string, out: string, report: BuildResult["report"], verify = true): Promise<BuildResult> {
+  const m = await s.run("inspect.measure", {});
+  await s.run("file.save", { path: out });
+  const result: BuildResult = { out, script: { commands: [...s.log] }, bodies: measures(m), report };
+  if (verify) result.reopened = reopen(cli, out);
+  return result;
 }
 
 /** Opens a saved design with `solidcraft-cli eval`, which rebuilds its timeline, with parameter values. */

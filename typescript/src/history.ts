@@ -14,7 +14,13 @@ export type HistoryParameter = Fields & {
 
 /** A native timeline ID, independent of the displayed name and position in the timeline. */
 export type FeatureId = number;
-export type HistoryFeature = Fields & {
+// Top-level Expr fields of FeatureKind, stored as text even for constant lengths.
+// Positions and directions remain numeric vectors.
+const dimensionFields = ["length", "width", "height", "radius", "diameter", "distance", "angle",
+  "thickness", "depth", "major", "minor", "wall"] as const;
+type Dimensions = { readonly [K in typeof dimensionFields[number]]?: string | null };
+
+export type HistoryFeature = Fields & Dimensions & {
   readonly id: FeatureId;
   readonly type: string;
   readonly name: string;
@@ -115,6 +121,9 @@ function document(input: unknown): HistoryDocument {
     for (const key of ["body_names", "edge_names", "face_names", "param_names"]) {
       const names = f[key];
       check(names === undefined || (Array.isArray(names) && names.every(v => typeof v === "string")), "invalid " + key);
+    }
+    for (const key of dimensionFields) {
+      check(f[key] == null || typeof f[key] === "string", `feature ${f.id}: expected an expression string for ${key}`);
     }
     ids.add(f.id);
   }
