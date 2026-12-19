@@ -1037,6 +1037,67 @@ impl PatchEval {
         }
     }
 
+    /// [`Self::point_and_normal`] at every `(us[i], vs[j])` of this patch, as `out[i][j]`, each
+    /// Bernstein form evaluated on the whole grid at once ([`Bernstein2::values_on`]) rather
+    /// than by de Casteljau at each point: the same values to a few ULPs. `None` for a patch
+    /// with a pole (its own limit form, point by point) or one whose form failed; the error
+    /// of a point whose normal vanishes.
+    fn points_and_normals_on<const N: usize>(
+        &self,
+        us: &[f64; N],
+        vs: &[f64; N],
+    ) -> Option<Result<[[(Vec3, Vec3); N]; N]>> {
+        let Ok(PatchForm::Plain { p, pu, pv, w }) = self.form.as_ref() else {
+            return None;
+        };
+        let ss: [f64; N] =
+            core::array::from_fn(|i| local(self.range, us.get(i).copied().unwrap_or(0.0), 0.0).0);
+        let ts: [f64; N] =
+            core::array::from_fn(|j| local(self.range, 0.0, vs.get(j).copied().unwrap_or(0.0)).1);
+        let grid = |b: &Bernstein2| {
+            let (du, dv) = b.degrees();
+            b.values_on(&basis_table(du, &ss)?, &basis_table(dv, &ts)?)
+        };
+        let grid3 = |b: &Bernstein3| {
+            let [x, y, z] = b;
+            Some([grid(x)?, grid(y)?, grid(z)?])
+        };
+        let (gp, gu, gv) = (grid3(p)?, grid3(pu)?, grid3(pv)?);
+        let gw = match w {
+            None => None,
+            Some((w, wu, wdv)) => Some((grid(w)?, grid(wu)?, grid(wdv)?)),
+        };
+        let at3 = |g: &[[[f64; N]; N]; 3], i: usize, j: usize| {
+            let [x, y, z] = g;
+            let pick = |a: &[[f64; N]; N]| a.get(i).and_then(|r| r.get(j)).copied();
+            Some(Vec3::new(pick(x)?, pick(y)?, pick(z)?))
+        };
+        let at1 = |a: &[[f64; N]; N], i: usize, j: usize| a.get(i).and_then(|r| r.get(j)).copied();
+        let mut out = [[(Vec3::default(), Vec3::default()); N]; N];
+        for (i, row) in out.iter_mut().enumerate() {
+            for (j, slot) in row.iter_mut().enumerate() {
+                let (p, pu, pv) = (at3(&gp, i, j)?, at3(&gu, i, j)?, at3(&gv, i, j)?);
+                let (point, au, av) = match &gw {
+                    None => (p, pu, pv),
+                    Some((w, wu, wdv)) => {
+                        let (wv, wu, wdv) = (at1(w, i, j)?, at1(wu, i, j)?, at1(wdv, i, j)?);
+                        (p * (1.0 / wv), pu * wv - p * wu, pv * wv - p * wdv)
+                    }
+                };
+                let n = au.cross(av);
+                let len = n.length();
+                if !positive(len) {
+                    return Some(Err(SolidError::Degenerate {
+                        operation: OP,
+                        entity: None,
+                    }));
+                }
+                *slot = (point, n * (1.0 / len));
+            }
+        }
+        Some(Ok(out))
+    }
+
     /// The point `S` and unit normal `n` (`S_u x S_v`, normalised) of the surface at `(u, v)`
     /// on this patch. On a patch with a collapsed boundary side (order-1 pole), factors out
     /// the vanishing boundary parameter so the exact limit normal is evaluated all the way to
@@ -2754,15 +2815,33 @@ fn sampled_patch_bound(
                 z.values_on(&bu, &bv)?,
             ])
         });
+    // the base at every sample at once where they all lie on one plain patch of it (the net's
+    // breakpoints hold the base's, so its patches lie within the base's); else point by point
+    let us: [f64; SAMPLES] = core::array::from_fn(|i| a + (bb - a) * at(i));
+    let vs: [f64; SAMPLES] = core::array::from_fn(|j| c + (e - c) * at(j));
+    let one_span = |knots: &[f64], xs: &[f64; SAMPLES]| {
+        let first = span_of(knots, xs.first().copied().unwrap_or(0.0));
+        xs.iter()
+            .all(|&x| span_of(knots, x) == first)
+            .then_some(first)
+    };
+    let base = one_span(ub, &us)
+        .zip(one_span(vb, &vs))
+        .and_then(|(iu, iv)| evals.get(iu)?.get(iv))
+        .and_then(|pe| pe.points_and_normals_on(&us, &vs))
+        .transpose()?;
     let mut exact = [[Vec3::default(); SAMPLES]; SAMPLES];
     let mut worst: f64 = 0.0;
     for (i, row) in exact.iter_mut().enumerate() {
         let s = at(i);
-        let u = a + (bb - a) * s;
+        let u = us.get(i).copied().unwrap_or(a);
         for (j, o) in row.iter_mut().enumerate() {
             let t = at(j);
-            let v = c + (e - c) * t;
-            let (point, n) = point_and_normal_in(ub, vb, evals, u, v)?;
+            let v = vs.get(j).copied().unwrap_or(c);
+            let (point, n) = match base.as_ref().and_then(|g| g.get(i)?.get(j).copied()) {
+                Some(pn) => pn,
+                None => point_and_normal_in(ub, vb, evals, u, v)?,
+            };
             *o = point + n * d;
             let on = candidate
                 .as_ref()

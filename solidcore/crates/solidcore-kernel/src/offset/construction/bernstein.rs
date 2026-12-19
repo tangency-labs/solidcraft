@@ -975,6 +975,38 @@ pub fn unbounded3(a: Bounded3) -> Bernstein3 {
     [x.f, y.f, z.f]
 }
 
+/// The Bernstein basis of degree `n` at the parameters `ts`: `out[k][i]` is
+/// `C(n, k) ts[i]^k (1 - ts[i])^(n - k)`, for [`Bernstein2::values_on`]. `None` past
+/// [`MAX_DEGREE`].
+#[must_use]
+pub fn basis_table<const N: usize>(n: usize, ts: &[f64; N]) -> Option<Vec<[f64; N]>> {
+    if n > MAX_DEGREE {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut binom = 1.0_f64;
+    for k in 0..=n {
+        let mut row = [0.0; N];
+        for (slot, &t) in row.iter_mut().zip(ts) {
+            let (mut a, mut b) = (1.0_f64, 1.0_f64);
+            for _ in 0..k {
+                a *= t;
+            }
+            for _ in k..n {
+                b *= 1.0 - t;
+            }
+            *slot = binom * a * b;
+        }
+        out.push(row);
+        // C(n, k + 1) = C(n, k) (n - k) / (k + 1)
+        #[allow(clippy::cast_precision_loss)] // n <= MAX_DEGREE
+        {
+            binom = binom * (n - k) as f64 / (k + 1) as f64;
+        }
+    }
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     /// The tensor product of basis tables is the de Casteljau value at every grid point, to a
@@ -1409,36 +1441,4 @@ mod tests {
             );
         }
     }
-}
-
-/// The Bernstein basis of degree `n` at the parameters `ts`: `out[k][i]` is
-/// `C(n, k) ts[i]^k (1 - ts[i])^(n - k)`, for [`Bernstein2::values_on`]. `None` past
-/// [`MAX_DEGREE`].
-#[must_use]
-pub fn basis_table<const N: usize>(n: usize, ts: &[f64; N]) -> Option<Vec<[f64; N]>> {
-    if n > MAX_DEGREE {
-        return None;
-    }
-    let mut out = Vec::new();
-    let mut binom = 1.0_f64;
-    for k in 0..=n {
-        let mut row = [0.0; N];
-        for (slot, &t) in row.iter_mut().zip(ts) {
-            let (mut a, mut b) = (1.0_f64, 1.0_f64);
-            for _ in 0..k {
-                a *= t;
-            }
-            for _ in k..n {
-                b *= 1.0 - t;
-            }
-            *slot = binom * a * b;
-        }
-        out.push(row);
-        // C(n, k + 1) = C(n, k) (n - k) / (k + 1)
-        #[allow(clippy::cast_precision_loss)] // n <= MAX_DEGREE
-        {
-            binom = binom * (n - k) as f64 / (k + 1) as f64;
-        }
-    }
-    Some(out)
 }
