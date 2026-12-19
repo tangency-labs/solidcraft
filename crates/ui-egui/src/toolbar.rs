@@ -1838,6 +1838,8 @@ struct Panel<'a> {
     icon: Option<&'static str>,
     enabled: bool,
     open: bool,
+    /// Shortcuts that only take room the other panels leave.
+    spare: bool,
     large: Vec<PanelButton<'a>>,
     gallery: Vec<PanelButton<'a>>,
 }
@@ -1990,6 +1992,9 @@ impl<'n> RibbonPanels<'n> {
                 enabled: !commands.is_empty() || panel == "SELECT",
                 commands,
                 open: open_menu == Some(popup_id),
+                // Its links are in the Joints menu too, so it gives up its room first; buttons the
+                // person put there themselves stay.
+                spare: panel == "POWER TRANSMISSION" && !app.toolbar_custom.has_buttons(tab, panel),
                 popup_id,
                 large,
                 gallery,
@@ -2054,6 +2059,7 @@ impl<'n> RibbonPanels<'n> {
                     open: p.open,
                     running: self.running.as_deref(),
                     more: Vec::new(),
+                    spare: p.spare,
                 })
                 .chain(self.plugins.iter().map(|g| {
                     let button = |(b, size): (&'a crate::plugin_menu::RibbonButton, &ButtonSize)| ribbon::Button {
@@ -2098,6 +2104,7 @@ impl<'n> RibbonPanels<'n> {
                                 item
                             })
                             .collect(),
+                        spare: false,
                     }
                 }))
                 .collect(),

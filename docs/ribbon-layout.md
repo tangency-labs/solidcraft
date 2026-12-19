@@ -123,7 +123,9 @@ Explicit command-id lists override the default placement mapping. Shared command
 ## Placement decisions and missing commands
 
 - ASSEMBLE / POWER TRANSMISSION holds buttons for the Gear and Rack and Pinion motion links. Both stay
-  in the JOINTS menu, which remains their home for saved toolbars and command search.
+  in the JOINTS menu, which remains their home for saved toolbars and command search. The group is
+  last on the tab and only takes room the other groups leave: in a window too narrow for it, it is
+  not shown, and no other button moves or goes into a menu for it.
 - Save As Mesh (`file.save_mesh`), previously MESH / MODIFY, is in INSERT / FILES. The existing File menu continues to offer it.
 - The selection filter, previously in SELECT on multiple tabs including UTILITIES, is in VIEW / SELECT. This is a populated control group, although it has no command ids.
 - MODEL’s Pattern button uses the existing `solid.pattern.rectangular` command; Circular and Path stay in its menu. No generic pattern command is registered.

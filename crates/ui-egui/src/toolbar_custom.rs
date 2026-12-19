@@ -145,6 +145,11 @@ impl ToolbarCustom {
         value
     }
 
+    /// The person's own list for this panel has a button in it.
+    pub(crate) fn has_buttons(&self, tab: &str, panel: &str) -> bool {
+        self.panels.get(&key(tab, panel)).is_some_and(|ids| !ids.is_empty())
+    }
+
     pub fn plugin_pinned(&self, id: &str) -> bool {
         !self.plugin_unpinned.contains(id)
     }

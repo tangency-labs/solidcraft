@@ -879,8 +879,6 @@ pub const SECTIONS: &[Section] = &[
             "joint.reach",
         ],
     },
-    // Shortcuts to the two motion links of a drivetrain. They stay in the JOINTS menu, their home.
-    Section { tab: "ASSEMBLE", panel: "POWER TRANSMISSION", promoted: 2, ids: &["joint.gear", "joint.rack_pinion"] },
     Section {
         tab: "ASSEMBLE",
         panel: "POSITION",
@@ -899,6 +897,9 @@ pub const SECTIONS: &[Section] = &[
         promoted: 2,
         ids: &["contact.enable_sets", "contact.check", "contact.enable_all", "contact.disable_all", "contact.create", "contact.edit", "contact.list"],
     },
+    // Shortcuts to the two motion links of a drivetrain. They stay in the JOINTS menu, their home.
+    // Last and spare (`toolbar.rs`), so the group never moves or hides another button.
+    Section { tab: "ASSEMBLE", panel: "POWER TRANSMISSION", promoted: 2, ids: &["joint.gear", "joint.rack_pinion"] },
     // The tab Assemble mode opens while it runs, as SKETCH opens for a sketch: the tools that
     // put parts together, and Finish and Cancel pinned at the right as on SKETCH. After the
     // ASSEMBLE sections, so every command keeps its home there.
@@ -2735,6 +2736,7 @@ mod tests {
         let specs = solidcraft_engine_app::command_specs();
         let (commands, promoted) = layout("ASSEMBLE", "POWER TRANSMISSION", &specs).unwrap();
         assert_eq!(promoted, 2);
+        assert_eq!(panels("ASSEMBLE").last(), Some(&"POWER TRANSMISSION"), "after every other group, so none shifts");
         assert_eq!(commands.iter().map(|command| command.id).collect::<Vec<_>>(), ["joint.gear", "joint.rack_pinion"]);
         let joints = layout("ASSEMBLE", "JOINTS", &specs).unwrap().0;
         for id in ["joint.gear", "joint.rack_pinion"] {
