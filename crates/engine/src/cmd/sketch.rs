@@ -1134,7 +1134,7 @@ fn can_merge_points(sk: &Sketch, survive: usize, remove: usize) -> bool {
     })
 }
 
-fn merge_points(sk: &mut Sketch, survive: usize, remove: usize) -> Option<usize> {
+pub(super) fn merge_points(sk: &mut Sketch, survive: usize, remove: usize) -> Option<usize> {
     if !can_merge_points(sk, survive, remove) {
         return None;
     }
