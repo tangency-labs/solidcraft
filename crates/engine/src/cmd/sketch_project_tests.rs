@@ -7926,3 +7926,109 @@ fn offset_curve_from_an_imported_ellipse_rim_lies_its_distance_away() {
         serde_json::json!({"found": found, "curves": r.curves, "edge_at": [e.x, e.y, e.z], "deviation": r.deviation, "clipped": r.clipped})
     );
 }
+
+/// A wall of radius 10 from 0 to `gz` is cut by a window, and a line is tied to the wall's
+/// end at `gz`.
+fn tied_end_wall() -> Session {
+    tied_end_wall_at("12 mm", "20 mm", "10 mm - 40*(12 mm - gz)", [[14.0, -12.0], [16.0, -25.0]])
+}
+
+/// [`tied_end_wall`] with the plane at `gz`, the first extrusion `top` high, the window cut
+/// `cut` deep and the tied line from `line[0]` to `line[1]`.
+fn tied_end_wall_at(gz: &str, top: &str, cut: &str, line: [[f64; 2]; 2]) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"gz","expression":gz,"unit":"mm"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"S1"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":10}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"S1","distance":top}));
+    run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":"gz","name":"P"}));
+    run(&mut s, "sketch.create", json!({"plane":"P","name":"S2"}));
+    run(&mut s, "sketch.line", json!({"points":[[6,-5],[12,-5],[12,5],[6,5],[6,-5]]}));
+    run(&mut s, "sketch.line", json!({"points":[[-12,-5],[-6,-5],[-6,5],[-12,5],[-12,-5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"S2","distance":cut,"operation":"cut"}));
+    run(&mut s, "sketch.create", json!({"plane":"XZ","name":"S3"}));
+    run(&mut s, "sketch.intersect", json!({"refs":[{"face":[0,10,5]}],"construction":false}));
+    run(&mut s, "sketch.line", json!({"points":line,"connect":false}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a":"l3.start","b":"l1.end"}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+/// Where the line S3 tied to the wall's end starts (the made-up cup of [`tied_end_wall`]).
+fn tied_line_start(s: &mut Session) -> [f64; 2] {
+    let r = run(s, "sketch.inspect", json!({"sketch":"S3"}));
+    let curves = r["curves"].as_array().cloned().unwrap_or_default();
+    let tied = curves.iter().find(|c| c["id"] == "l3").cloned().unwrap_or_default();
+    [tied["start_at"][0].as_f64().unwrap_or(f64::NAN), tied["start_at"][1].as_f64().unwrap_or(f64::NAN)]
+}
+
+/// `json` with every `end_edges` left out, as a design saved before the field was.
+fn without_end_edges(json: &str) -> String {
+    fn strip(v: &mut Value) {
+        match v {
+            Value::Object(o) => {
+                o.remove("end_edges");
+                o.values_mut().for_each(strip);
+            }
+            Value::Array(a) => a.iter_mut().for_each(strip),
+            _ => {}
+        }
+    }
+    let mut v: Value = serde_json::from_str(json).unwrap_or_default();
+    strip(&mut v);
+    v.to_string()
+}
+
+#[test]
+fn a_link_saved_without_its_ends_is_read_as_before() {
+    let s = tied_end_wall();
+    let saved = s.doc.to_json();
+    assert!(saved.contains("end_edges"), "the pick saved the ends");
+    let mut old = Session::new(solidcraft_doc::Document::from_json(&without_end_edges(&saved)).unwrap());
+    run(&mut old, "parameters.change", json!({"name":"gz","expression":"11.8 mm"}));
+    let at = tied_line_start(&mut old);
+    assert!((at[1] + 20.0).abs() < 1e-3, "a link that saved no ends is matched by place, as before: {at:?}");
+}
+
+#[test]
+fn a_tie_to_the_end_of_a_section_stays_put_when_its_edge_goes_away() {
+    let mut s = tied_end_wall();
+    run(&mut s, "timeline.suppress", json!({"feature": "Extrude2"}));
+    let at = tied_line_start(&mut s);
+    assert!((at[1] + 12.0).abs() < 1e-3, "the end's edge is gone: the line stays where it was, it does not jump to another end: {at:?}");
+}
+
+#[test]
+fn a_tie_to_the_end_of_a_section_stays_put_when_its_edge_goes_away_far_from_the_origin() {
+    // Far out a re-read within the nearness of a point (0.005 mm) once moved the tie by 0.004 mm.
+    let mut s = tied_end_wall_at("5000 mm", "5000.004 mm", "10 mm", [[14.0, -5000.0], [16.0, -5013.0]]);
+    run(&mut s, "timeline.suppress", json!({"feature": "Extrude2"}));
+    let at = tied_line_start(&mut s);
+    assert!((at[1] + 5000.0).abs() < 1e-6, "the line stays where it was: {at:?}");
+}
+
+#[test]
+fn a_tie_to_the_end_of_a_section_holds_through_undo_and_reopening() {
+    let mut s = tied_end_wall();
+    run(&mut s, "parameters.change", json!({"name":"gz","expression":"11.8 mm"}));
+    s.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let at = tied_line_start(&mut s);
+    assert!((at[1] + 12.0).abs() < 1e-3, "undone, the tie is back at 12: {at:?}");
+    let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut reopened, "parameters.change", json!({"name":"gz","expression":"11.8 mm"}));
+    let at = tied_line_start(&mut reopened);
+    assert!((at[1] + 11.8).abs() < 1e-3, "after saving and reopening, the tie follows its edge: {at:?}");
+}
+
+#[test]
+fn a_tie_to_the_end_of_a_section_follows_its_edge_when_the_end_moves() {
+    let mut s = tied_end_wall();
+    run(&mut s, "parameters.change", json!({"name":"gz","expression":"11.8 mm"}));
+    let at = tied_line_start(&mut s);
+    assert!((at[0] - 10.0).abs() < 1e-3 && (at[1] + 11.8).abs() < 1e-3, "the tied end followed the wall's end to 11.8, not another end: {at:?}");
+    run(&mut s, "parameters.change", json!({"name":"gz","expression":"11.95 mm"}));
+    let at = tied_line_start(&mut s);
+    assert!((at[1] + 11.95).abs() < 1e-3, "and to 11.95: {at:?}");
+}

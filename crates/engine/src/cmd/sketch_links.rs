@@ -887,6 +887,8 @@ fn repair_link(s: &mut Session, p: &Value) -> Result<Value> {
         // Deleted members were edges of the old source.
         l.omit_edges.clear();
         l.curve_edges.clear();
+        // The ends it saved were ends of the old source's section.
+        l.end_edges.clear();
     }
     sk.set_link_wires(&link, &wires)?;
     let update = sk.relink(&link, &geom, &new.curve_edges)?;
