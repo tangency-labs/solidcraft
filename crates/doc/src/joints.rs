@@ -1029,18 +1029,33 @@ impl Joint {
 
     /// The placement path down to [`Joint::owner`]: empty for a joint of the design itself.
     pub fn owner_path(&self, doc: &Document) -> Vec<u64> {
+        self.attaches(doc).0
+    }
+
+    /// [`Joint::owner_path`], and on each side the placement one level below the owner that the
+    /// joint attaches: a part or subassembly placed in the owning assembly. `None` for a side on
+    /// the owner's own bodies.
+    pub fn attaches(&self, doc: &Document) -> (Vec<u64>, Option<u64>, Option<u64>) {
+        let (mut a, b) = self.side_paths(doc);
+        let mut shared = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+        if shared == a.len() && shared == b.len() {
+            shared = shared.saturating_sub(1);
+        }
+        let (at_a, at_b) = (a.get(shared).copied(), b.get(shared).copied());
+        a.truncate(shared);
+        (a, at_a, at_b)
+    }
+
+    /// Each side's way down from the design, as [`Joint::owner_path`] reads it: its occurrence's
+    /// parent placements (each through its component's first placement), then the occurrences
+    /// the side names. Empty for a side on the design's own bodies.
+    fn side_paths(&self, doc: &Document) -> (Vec<u64>, Vec<u64>) {
         let way = |side: &JointOrigin| -> Vec<u64> {
             let mut path = doc.occurrences.iter().find(|o| o.id == side.occurrence).map(|o| doc.first_path(o.parent)).unwrap_or_default();
             path.extend(side.occurrences().filter(|o| *o != 0));
             path
         };
-        let (mut a, b) = (way(&self.a), way(&self.b));
-        let mut shared = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
-        if shared == a.len() && shared == b.len() {
-            shared = shared.saturating_sub(1);
-        }
-        a.truncate(shared);
-        a
+        (way(&self.a), way(&self.b))
     }
 
     /// Whether either side of the joint refers to one of these occurrences.
@@ -5471,6 +5486,71 @@ mod tests {
     use crate::FeatureKind;
     use crate::construct::DatumItem;
     use std::cell::Cell;
+
+    #[test]
+    fn round_origin_ends_ignore_reference_tessellation() {
+        use std::sync::Arc;
+        let plate = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(40.0, 40.0, 8.0)).unwrap();
+        let tool = solidcraft_kernel::cylinder(Vec3::new(20.0, 20.0, -1.0), Vec3::Z, 3.0, 10.0).unwrap();
+        let shape = solidcraft_kernel::boolean(&plate, &tool, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+        let wall = (0..shape.face_count()).find(|&f| solidcraft_kernel::cylinder_between_rims(&shape, f).is_some()).unwrap();
+        // The hole axis is (20, 20, z); the plate bounds its circles at z = 0 and
+        // z = 8. A pick at z = 4 ties and takes the bottom; z = 7 takes the top.
+        // These exact centres come from the planes, independently of chord tolerance.
+        for chord in [0.5, 0.01, 0.001] {
+            let b = crate::ModelBody::new("Plate".into(), shape.clone(), 1);
+            let mesh = shape.mesh(&solidcraft_kernel::MeshTolerance { chord, angle: Some(0.4) }).unwrap();
+            b.mesh_cell().upgrade().unwrap().set(Arc::new(mesh)).unwrap();
+            for (z, expected, axis) in [(4.0, Vec3::new(20.0, 20.0, 0.0), -Vec3::Z), (7.0, Vec3::new(20.0, 20.0, 8.0), Vec3::Z)] {
+                let pick = Vec3::new(23.0, 20.0, z);
+                let nf = face::NamedFace { body: &b, face: wall, point: pick, offset: IDENTITY };
+                let end = nf.round(pick).unwrap();
+                assert_eq!(end.centre, expected, "chord {chord}, pick {z}");
+                assert_eq!(end.z, axis);
+                // Named-face lookup projects onto display triangles. Even if that
+                // projection shifts axially, the saved pick must choose the end.
+                for shift in [-0.01, 0.01] {
+                    let projected = face::NamedFace { point: pick + Vec3::Z * shift, ..nf };
+                    let end = projected.round(pick).unwrap();
+                    assert_eq!(end.centre, expected, "chord {chord}, pick {z}, shift {shift}");
+                    assert_eq!(end.z, axis);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn round_origin_keeps_named_end_and_axis_after_oblique_cut() {
+        let cylinder = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::Z, 3.0, 10.0).unwrap();
+        // The plane z = 7 + x leaves the bottom circle z = 0 intact and makes
+        // an elliptical top. The Z axis still passes through (0, 0, z).
+        let plane = Plane::from_normal(Vec3::new(0.0, 0.0, 7.0), Vec3::new(-1.0, 0.0, 1.0)).unwrap();
+        let shape =
+            solidcraft_kernel::trim_keep(&cylinder, &solidcraft_kernel::SplitTool::Plane(plane), solidcraft_kernel::TrimKeep::Side(Vec3::ZERO))
+                .unwrap();
+        let wall = (0..shape.face_count())
+            .find(|&f| matches!(solidcraft_kernel::face_surface(&shape, f), Some(solidcraft_kernel::FaceSurface::Cylinder { .. })))
+            .unwrap();
+        assert!(solidcraft_kernel::cylinder_between_rims(&shape, wall).is_none());
+        let bottom = (0..shape.face_count())
+            .find(|&f| matches!(solidcraft_kernel::face_surface(&shape, f), Some(solidcraft_kernel::FaceSurface::Plane { point, .. }) if point.z == 0.0))
+            .unwrap();
+        let mut st = ModelState::default();
+        st.bodies.push(crate::ModelBody::new("Cylinder".into(), shape, 1));
+        let names = crate::naming::face_names(&st.bodies[0]);
+        let doc = Document::default();
+        let pick = Vec3::new(3.0, 0.0, 8.0);
+        let end = face::named_round(&doc, &st, 0, pick, &names[wall], Some(&names[bottom])).unwrap().unwrap();
+        assert!(end.centre.dist(Vec3::ZERO) < 1e-8);
+        assert!(end.z.dist(-Vec3::Z) < 1e-8);
+        assert_eq!(face::named_end_meets(&doc, &st, 0, pick, &names[wall], &names[bottom]), Some(true));
+        // A removed name leaves selection to the existing distance fallback.
+        assert!(face::named_round(&doc, &st, 0, pick, &names[wall], Some("missing end")).unwrap().is_none());
+        let reference = XRef::Face { face: names[wall].clone(), pick: Some(pick) };
+        let direction = face::x_axis(&doc, &st, 0, Some(&reference), Vec3::new(5.0, 4.0, 2.0)).unwrap().unwrap();
+        // Projection from (5, 4, 2) onto the Z axis gives (0, 0, 2).
+        assert!(direction.dist(Vec3::new(-5.0, -4.0, 0.0)) < 1e-8);
+    }
 
     thread_local! {
         pub(super) static PLACEMENT_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };

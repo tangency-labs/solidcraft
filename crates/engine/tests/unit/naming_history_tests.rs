@@ -3508,3 +3508,45 @@ fn a_pushed_piece_of_a_split_face_takes_no_name_while_another_piece_has_the_face
     let moved = listed(&mut s, &body);
     assert_eq!(named_at(&moved, [7.5, 15.0, 15.0]), format!("F{push}:top"), "{moved:?}");
 }
+
+/// #11196: two pocket floors share a cap stem but their neighbour-qualified names are
+/// distinct. Both saved wall halves together recover the whole rim; either alone asks again.
+#[test]
+fn numbered_round_wall_rim_keeps_its_qualified_cap_on_reopen() {
+    let mut s = crate::session();
+    block(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Holes"}));
+    for x in [10, 30] {
+        run(&mut s, "sketch.circle.center", json!({"center": [x, 15], "radius": 3}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 4, "start_offset": 6, "operation": "cut", "name": "Pockets"}));
+    let producer = id(&s, "Pockets");
+    run(&mut s, "solid.chamfer", json!({"edges": [[7, 15, 6]], "distance": 1, "name": "Rim"}));
+    let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let rim = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Rim").unwrap();
+    let names: Vec<String> = [1, 2].into_iter().map(|k| format!("F{producer}:top#[F{producer}:side:c1]|F{producer}:side:c1#{k}")).collect();
+    rim["edge_names"] = json!(names);
+    rim["edges"] = json!([[7, 15, 6], [13, 15, 6]]);
+    rim["edge_refs"] = json!([]);
+    let reopen = |saved: &Value| crate::session_new(solidcraft_doc::Document::from_json(&saved.to_string()).unwrap());
+    let cold = reopen(&saved);
+    assert_eq!(error(&cold, "Rim"), None);
+    // 40*30*10 minus two radius-3, depth-4 pockets. The inside chamfer adds
+    // integral_0^1 pi*(3^2-(2+z)^2) dz = 8*pi/3 to the left floor only.
+    let expected = 12000.0 - 72.0 * std::f64::consts::PI + 8.0 * std::f64::consts::PI / 3.0;
+    assert!(has_volume(&cold, "Body1", expected));
+    assert!(solid_at(&cold, [12.8, 15.0, 6.2]));
+    assert!(!solid_at(&cold, [32.8, 15.0, 6.2]));
+    for name in &names {
+        let mut lone = saved.clone();
+        let rim = lone["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Rim").unwrap();
+        rim["edge_names"] = json!([name]);
+        rim["edges"] = json!([[7, 15, 6]]);
+        assert!(reselect(&reopen(&lone), "Rim").is_some());
+    }
+    // The other pocket is no substitute for the named cap, even at an exact rim point.
+    let rim = saved["features"].as_array_mut().unwrap().iter_mut().find(|f| f["name"] == "Rim").unwrap();
+    rim["edges"] = json!([[27, 15, 6], [33, 15, 6]]);
+    assert!(reselect(&reopen(&saved), "Rim").is_some());
+}
