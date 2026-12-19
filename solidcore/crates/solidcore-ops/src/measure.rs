@@ -2583,14 +2583,15 @@ impl Body {
         if !(max_cos.is_finite() && (0.0..=1.0).contains(&max_cos)) {
             return Err(Error::Argument);
         }
-        let p = a.body.edge_middle(a.order, edge)?;
-        let Some(on_b) = b.body.point_on_face(b.order, b.face, p, tolerance)? else {
-            return Ok(None);
-        };
+        // The normal first: it refuses an edge that does not bound `a`, wherever its middle lies.
         let n = match a.body.face_normal_at_edge(a.order, edge, a.face) {
             Ok(n) => n.value,
             Err(Error::Degenerate | Error::Unsupported(_)) => return Ok(None),
             Err(e) => return Err(e),
+        };
+        let p = a.body.edge_middle(a.order, edge)?;
+        let Some(on_b) = b.body.point_on_face(b.order, b.face, p, tolerance)? else {
+            return Ok(None);
         };
         let Some(m) = normal_or_none(b, on_b)? else {
             return Ok(None);
