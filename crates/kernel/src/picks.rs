@@ -11,7 +11,7 @@ use solidcraft_kernel_api::FacePicks;
 use solidcraft_kernel_api::record::Vec3;
 use solidcraft_kernel_api::{Mesh, OpKind};
 
-pub use solidcraft_kernel_api::picks::{CylinderFace, EdgeCircle, FieldKind, PieceSides};
+pub use solidcraft_kernel_api::picks::{CylinderFace, CylinderStart, EdgeCircle, FieldKind, PieceSides};
 
 #[cfg(not(feature = "solidcore"))]
 use crate::stub::{NO_KERNEL, unanswered};
@@ -74,6 +74,17 @@ pub fn cylinder_face(b: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace>
         Which::Solidcore => Solidcore.cylinder_face(b, mesh, face),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => unanswered("cylinder_face", None),
+    }
+}
+
+/// A cylindrical face's extent and side from exact geometry.
+#[must_use]
+pub fn exact_cylinder_face(b: &Body, face: usize) -> Option<CylinderFace> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.exact_cylinder_face(b, face),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("exact_cylinder_face", None),
     }
 }
 

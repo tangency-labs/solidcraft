@@ -41,7 +41,7 @@ pub(crate) fn render<'a>(ui: &mut egui::Ui, fields: impl IntoIterator<Item = Fie
 pub(crate) fn unknown_variable(doc: &solidcraft_engine::doc::Document, error: Option<&str>) -> Option<String> {
     let (_, rest) = error?.split_once("unknown parameter `")?;
     let (name, _) = rest.split_once('`')?;
-    if solidcraft_engine::doc::Document::param_name_problem(name).is_some() || doc.free_param_name(name) != name {
+    if doc.user_parameter_namespace(name).is_err() || doc.free_param_name(name) != name {
         return None;
     }
     Some(name.to_owned())
