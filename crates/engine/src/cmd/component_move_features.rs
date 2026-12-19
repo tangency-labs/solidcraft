@@ -38,10 +38,13 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "already in that component"));
     }
     let moved: Vec<Feature> = s.doc.features.iter().filter(|f| moving.contains(&f.id)).cloned().collect();
-    // One placement each: a component placed twice has no single frame to keep the geometry in.
-    let placements = |c: u64| s.doc.occurrences.iter().filter(|o| o.component == c).count();
+    // One placement each: a component the world shows twice, through its own occurrences or an
+    // ancestor's, has no single frame to keep the geometry in.
+    let shown_more_than_once = |c: u64| {
+        s.doc.occurrences.iter().filter(|o| o.component == c).count() > 1 || s.doc.component_placement_paths(c).is_none_or(|paths| paths.len() > 1)
+    };
     let sources: BTreeSet<u64> = moved.iter().map(|f| f.component).collect();
-    if sources.iter().chain([&dest]).any(|c| *c != 0 && placements(*c) > 1) {
+    if sources.iter().chain([&dest]).any(|c| *c != 0 && shown_more_than_once(*c)) {
         return Err(bad(cmd, "a component placed more than once can't take part in this move"));
     }
     if moved.iter().any(|f| matches!(f.kind, FeatureKind::BodyTransfer { .. })) {
@@ -142,6 +145,22 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Attached sketches and embossed faces carry the placement of the body they sit on and of
     // the component they were authored in: those that moved are rewritten, nothing else changes.
+    // A copied body picked at the placement the move keeps it at is picked at the target's now:
+    // gives the (body, old placement) pairs it changed.
+    let carry_picked_placements = |bodies: &[solidcraft_doc::BodyName], placements: &mut [Vec<u64>]| {
+        let mut carried = Vec::new();
+        for (body, path) in bodies.iter().zip(placements.iter_mut()) {
+            let kept_at = origins
+                .get(body.as_ref())
+                .filter(|origin| moving.contains(*origin))
+                .and_then(|origin| s.doc.feature(*origin))
+                .map(|old| s.doc.first_path(old.component));
+            if kept_at.as_ref() == Some(path) {
+                carried.push((body.as_ref().to_string(), std::mem::replace(path, dest_path.clone())));
+            }
+        }
+        carried
+    };
     for f in &mut doc.features {
         let authored_here = moving.contains(&f.id);
         let rewrite = |body: &str, path: &mut Vec<u64>, author_path: &mut Vec<u64>| {
@@ -192,6 +211,28 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                         anchor.component = dest;
                     }
                 }
+            }
+            // A body pattern or mirror copies each body where the placement it was picked at
+            // shows it. A moved body is shown by the target component's placement now (the move
+            // keeps it in place in the world), so the copies stay the same (#33878). Only the
+            // placement the move keeps the body at is carried over: any other path is left as it
+            // was, and evaluation refuses the move if it no longer shows the body. A pattern's
+            // excluded copies name their body by the same placement, so they follow it.
+            FeatureKind::Pattern { bodies, placements, pattern, .. } => {
+                let carried = carry_picked_placements(bodies, placements);
+                let (solidcraft_doc::PatternKind::Rectangular { skip_members, .. }
+                | solidcraft_doc::PatternKind::Circular { skip_members, .. }
+                | solidcraft_doc::PatternKind::Path { skip_members, .. }) = pattern;
+                for member in skip_members {
+                    if let solidcraft_doc::PatternMemberKey::Stable(solidcraft_doc::PatternMemberIdentity::Body { body, path }) = &mut member.2
+                        && carried.iter().any(|(b, p)| b == body.as_ref() && p == path)
+                    {
+                        *path = dest_path.clone();
+                    }
+                }
+            }
+            FeatureKind::Mirror { bodies, placements, .. } => {
+                carry_picked_placements(bodies, placements);
             }
             FeatureKind::Emboss { face: Some(face), .. } => {
                 let body = face.body.as_ref().to_string();
