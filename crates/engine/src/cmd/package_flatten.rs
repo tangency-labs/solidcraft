@@ -262,6 +262,7 @@ fn flat_document(doc: &Document, bodies: &BTreeSet<&str>, left_out: &mut Vec<Str
     if !doc.welds.is_empty() {
         left_out.push(format!("{} weld symbols", doc.welds.len()));
         flat.welds.clear();
+        flat.weld_sequence.clear();
     }
     if !doc.plugin_data.is_empty() {
         let plugins: BTreeSet<&str> = doc.plugin_data.keys().filter_map(|k| k.split('/').next()).collect();

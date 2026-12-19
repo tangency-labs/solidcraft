@@ -5193,6 +5193,24 @@ fn package_without_history_keeps_joints_for_brep_and_refuses_unknown_bodies() {
     assert!(flattened(&linked, &FlattenOptions::default()).is_err());
 }
 
+/// Packaging without history takes the welds and the weld sequence with it (#29436): a flattened
+/// copy never keeps a weld_sequence pointing at welds it no longer has.
+#[test]
+fn package_without_history_clears_the_weld_sequence_with_the_welds() {
+    use crate::cmd::package_flatten::{FlattenOptions, flattened};
+    use solidcraft_doc::weld::{WeldRecord, WeldSettings};
+
+    let mut s = flatten_assembly();
+    let settings = WeldSettings::default();
+    settings.validate().unwrap();
+    s.doc_mut().welds.push(WeldRecord { id: 7, number: 1, label: None, settings, symbol: None, symbol_place: None });
+    s.doc_mut().weld_sequence = vec![7];
+    let out = flattened(&s, &FlattenOptions::default()).unwrap();
+    assert!(out.left_out.iter().any(|l| l.contains("weld")), "{:?}", out.left_out);
+    assert!(out.session.doc.welds.is_empty());
+    assert!(out.session.doc.weld_sequence.is_empty(), "no sequence left pointing at welds that are gone");
+}
+
 /// `direction: null` on a hole (#24113) clears an explicit direction: the hole drills along its
 /// face's normal again, in one undoable step.
 #[test]
