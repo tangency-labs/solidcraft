@@ -4590,6 +4590,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // the target's modelled place rather than where it is shown (#31347): they rebuild once.
         "extend-up-to-shown-31347".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SurfaceExtend { picks_on_bodies: false, .. }) && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) {
+        // Saved extensions in a design with placed components read their points, kept in the
+        // feature's component frame, on a sheet in another component where it is modelled
+        // (#32918): they now take them into the sheet's frame first, and rebuild once.
+        "extend-picks-read-where-saved-32918".hash(&mut h);
+    }
     if matches!(&f.kind, FeatureKind::Thicken { operation, .. } if *operation != Operation::NewBody)
         && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty())
     {
@@ -9645,6 +9651,38 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         FeatureKind::SurfaceBlend { from, to, .. } => {
             reads.placed_body(st, &from.body);
             reads.placed_body(st, &to.body);
+        }
+        // An extension keeps its points on the bodies they lie on (#32918) and reads a body or
+        // face it extends up to where it is shown from the sheet: moving the sheet's part or the
+        // target's extends it again. One saved before it keeps its points in the frame of its
+        // component, and a plane the design names is found there: each is taken into the frame of
+        // its body, so moving a body that lies outside that component, relative to it, extends it
+        // again (one in it is read in its own frame, wherever the component goes).
+        FeatureKind::SurfaceExtend { body, up_to, picks_on_bodies, .. } => {
+            let target = match up_to {
+                Some(crate::ExtendTo::Body(t) | crate::ExtendTo::Face(crate::FaceAt { body: t, .. })) => Some(t),
+                _ => None,
+            };
+            let named_plane = matches!(up_to, Some(crate::ExtendTo::Plane(p)) if p.found_in_component());
+            if !*picks_on_bodies || named_plane {
+                // A body outside the feature's component (or moved into it with an offset), or
+                // not found: its placement relative to the feature's frame is read.
+                let outside = |name: &str| match st.and_then(|st| st.body(name)) {
+                    Some(b) => {
+                        doc.model_body_component_with(b, |id| components.component(doc, id)) != f.component || doc.model_body_offset(b).is_some()
+                    }
+                    None => true,
+                };
+                for name in std::iter::once(&**body).chain(target.map(|t| &**t)) {
+                    if outside(name) {
+                        reads.placed_body(st, name);
+                    }
+                }
+            } else if let Some(target) = target {
+                frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
+                reads.placed_body(st, body);
+                reads.placed_body(st, target);
+            }
         }
         // A mutual trim, and a fillet or chamfer of two surfaces, cut the second body where it is
         // shown from the first.
