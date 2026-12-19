@@ -54,8 +54,8 @@ pub const MAX_FACES: usize = 20_000;
 /// wall's sides are drafted a few degrees, and a wall whose sides lean further apart is a taper
 /// or a wedge a shell of one thickness models poorly. Two faces facing each other across material
 /// within the thickness limits but tilted further apart are left unpaired, as
-/// [`Reason::Steep`]. Faces parallel within the kernel's angular tolerance (half a degree) are a
-/// flat wall.
+/// [`Reason::Steep`]. Faces whose lean apart moves the far end of their reach by no more than the
+/// kernel's zone tolerance are a flat wall; any more, however small the angle, is drafted.
 pub const MAX_DRAFT_DEGREES: f64 = 10.0;
 
 /// How far past [`MAX_DRAFT_DEGREES`] a draft read from two faces' normals may come out and still
@@ -2407,8 +2407,8 @@ fn pair_of(look: &Look, faces: [usize; 2], a: &Flat, b: &Flat, gap: f64, mid: Ou
     let between = |p: Vec2, skip: &[usize]| -> std::result::Result<Option<(f64, usize)>, usize> {
         let Ok(on_a) = ms::from_frame(&frame_of(&a.plane), [p.x, p.y]) else { return Ok(None) };
         // Only as far as the partner: a face past it (or a freeform one only past it) is not
-        // asked. The partner stands where the kernel measures it from this point: faces parallel
-        // within the angular tolerance stand off by more than `gap` far along the wall.
+        // asked. The partner stands where the kernel measures it from this point: faces paired as
+        // parallel stand off from each other by up to the zone tolerance far along the wall.
         // (`on_a` is on `a`'s face: every point of it lies within twice its reach of `on_a`)
         let over = [2.0 * reach(a, body, tol), reach(b, body, tol)];
         let here = facing_planes(&OutwardPlane { point: on_a, outward: array(a.out) }, &outward(b), over).ok().flatten().map_or(gap, |f| f.thickness);
