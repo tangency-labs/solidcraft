@@ -24,6 +24,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::SaveMesh(k) => Some(crate::dialogs_save_mesh::command_id(k)),
         Kind::UrdfExport(_) => Some("file.export"),
         Kind::SdfExport(_) => Some("file.export"),
+        Kind::StepExport { .. } => Some("file.export_step"),
         Kind::Package(_) => Some("file.package"),
         Kind::ViewDxf { .. } => Some("file.export_view_dxf"),
         Kind::ViewNavigator(_) => Some("view.navigator"),
@@ -34,6 +35,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::InsertDesign(_) => Some("component.insert_design"),
         Kind::Sketch => Some("sketch.create"),
         Kind::ScaleInk { .. } => Some(crate::brush_3d::SCALE),
+        Kind::PartingDraft { .. } => Some("solid.parting_draft"),
         Kind::EditInk(_) => Some(crate::brush_3d::EDIT),
         Kind::SketchIntersect { .. } => Some("sketch.intersect"),
         Kind::SketchProject { .. } => Some("sketch.project"),
@@ -960,6 +962,16 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
         Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),
+        Kind::StepExport { named_selections } => {
+            enter |= render(
+                host,
+                [
+                    Field::toggle("named_selections", tr!(app, "step_export.named_selections"), named_selections)
+                        .target("dialog:step:named_selections"),
+                    Field::content("step_names_help", crate::tool_form::Content::Note(tr!(app, "step_export.named_selections_help"))),
+                ],
+            )
+        }
         Kind::Package(f) => crate::dialogs_package::rows(host, f),
         Kind::ViewDxf { dashed, tolerance, zero_origin } => crate::dialogs_view_dxf::rows(app, host, dashed, tolerance, zero_origin),
         Kind::ViewNavigator(form) => crate::view_gizmo::rows(app, host, form, &d.inputs),
@@ -2158,6 +2170,40 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             );
             extra_options(host, "feature_options", &mut d.extra, &[("Flip direction", "flip")]);
             pattern_skip_group(app, d, host);
+        }
+        Kind::PartingDraft { angle, enlarge, split, pos_name, neg_name } => {
+            enter |= render(host, [Field::expr("pd_angle", "Angle", angle, "").with_help(tr!("ui.parting_draft.angle_tip"))]);
+            let method_tip = format!(
+                "{}\n{}: {}\n{}: {}",
+                tr!("ui.parting_draft.method_tip"),
+                tr!("parting_draft.method_enlarge"),
+                tr!("ui.parting_draft.enlarge_tip"),
+                tr!("parting_draft.method_shrink"),
+                tr!("ui.parting_draft.shrink_tip")
+            );
+            let mut method = usize::from(!*enlarge);
+            render(
+                host,
+                [Field::segments("pd_method", "Method", &mut method, &["parting_draft.method_enlarge", "parting_draft.method_shrink"], &[])
+                    .with_help(&method_tip)],
+            );
+            *enlarge = method == 0;
+            // A plane on a face of the part leaves one side: nothing to split, and the row says why.
+            let flat_back =
+                crate::dialogs::parting_draft_flat_back_kept(app, &d.parting_flat_back, &d.inputs, d.extra.get("plane"), d.editing.map(|(id, _)| id));
+            let split_tip = if flat_back { tr!("ui.parting_draft.split_flat_back") } else { tr!("ui.parting_draft.split_tip") };
+            render(host, [Field::toggle("pd_split", "ui.parting_draft.split", split).enabled(!flat_back).with_help(split_tip)]);
+            if *split && !flat_back {
+                let pos_tip = tr!("ui.parting_draft.pos_name_tip");
+                let neg_tip = tr!("ui.parting_draft.neg_name_tip");
+                enter |= render(
+                    host,
+                    [
+                        Field::text("pd_pos_name", "ui.parting_draft.pos_name", pos_name, "<body> (pos)").with_help(pos_tip),
+                        Field::text("pd_neg_name", "ui.parting_draft.neg_name", neg_name, "<body> (neg)").with_help(neg_tip),
+                    ],
+                );
+            }
         }
         Kind::ScaleInk { factor, .. } => {
             enter |= render(host, [Field::positive("scale_factor", "Scale factor", factor, "")]);
