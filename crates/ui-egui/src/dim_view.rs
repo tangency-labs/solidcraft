@@ -2165,12 +2165,13 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
         let display_doc =
             if is_draft { draft.as_ref().map(|(_, d)| d.preview_doc.as_ref()).unwrap_or(app.session.doc.as_ref()) } else { app.session.doc.as_ref() };
         let expr = c.param.as_ref().and_then(|p| display_doc.param(p)).map(|p| p.expr.as_str());
-        let failing = source.report.failing.contains(&c.id);
+        let failing = c.drives() && source.report.failing.contains(&c.id);
         let col = if failing {
             crate::viewport::Conflict::glyph_colour(app, &tk)
         } else if is_sel(&c.id) || hover.as_deref() == Some(c.id.as_str()) {
             tk.accent
-        } else if !is_draft && held.contains(c.id.as_str()) {
+        } else if !is_draft && (c.suppressed || held.contains(c.id.as_str())) {
+            // Suppressed, or held by a group: kept, not solved. Faded, never the conflict colour.
             // A group holds it: kept, not solved, until the group is ungrouped.
             crate::prefs::dimension_colour(&app.preferences, c.driven).gamma_multiply(crate::sketch_group_canvas::HELD_FADE)
         } else {
@@ -2221,7 +2222,14 @@ pub fn show(app: &mut SolveApp, ui: &egui::Ui, painter: &egui::Painter, proj: &P
                 if let Some(rim) = rim {
                     crate::icons::markers::rounded_rim_line(painter, &run, 3.0, rim);
                 }
-                painter.add(Shape::line(run, stroke));
+                // A suppressed dimension is drawn dashed (#26053).
+                if c.suppressed && !is_draft {
+                    // Cut to the view first: zoomed far in, a run reaches millions of points
+                    // off screen, and epaint makes one shape per dash.
+                    painter.extend(crate::ui_kit::dashed_line(&run, proj.rect, stroke, 5.0, 3.0));
+                } else {
+                    painter.add(Shape::line(run, stroke));
+                }
             }
         }
         for (tip, dir) in &lay.arrows {
@@ -3563,6 +3571,94 @@ mod tests {
             assert_ne!(c, tk.sketch_fixed, "{name}");
         }
         cancel();
+    }
+
+    /// A suppressed dimension is drawn faded, in the dimension colour at the held-fade strength, not
+    /// in the full colour and not in the conflict colour.
+    #[test]
+    fn a_suppressed_dimension_draws_in_the_faded_colour() {
+        fn strokes(s: &Shape, out: &mut std::collections::BTreeSet<[u8; 4]>) {
+            match s {
+                Shape::LineSegment { stroke, .. } => {
+                    out.insert(stroke.color.to_array());
+                }
+                Shape::Path(p) => {
+                    if let egui::epaint::ColorMode::Solid(c) = p.stroke.color {
+                        out.insert(c.to_array());
+                    }
+                }
+                Shape::Vec(v) => v.iter().for_each(|s| strokes(s, out)),
+                _ => {}
+            }
+        }
+        cancel();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[30,0]],"connect":false,"infer":false})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":30})).unwrap();
+        let id = drawn_id_of_first_dimension(&h);
+        h.app.run("sketch.suppress", json!({"constraints":[id]})).unwrap();
+        h.app.session.selection.clear();
+        h.call("ui.view", json!({"view":"top"}));
+        h.settle();
+        h.frames(2);
+        assert_eq!(drawn().len(), 1, "a suppressed dimension is still drawn, and so still pickable");
+        let tk = Tokens::get();
+        let faded = tk.dimension.gamma_multiply(crate::sketch_group_canvas::HELD_FADE);
+        let mut seen = std::collections::BTreeSet::new();
+        h.shapes.iter().for_each(|s| strokes(&s.shape, &mut seen));
+        assert!(seen.contains(&faded.to_array()), "no line drawn in the faded colour {faded:?}: {seen:?}");
+        assert!(!seen.contains(&tk.dimension.to_array()), "the full colour is not used: {seen:?}");
+        assert!(!seen.contains(&crate::viewport::Conflict::glyph_colour(&h.app, &tk).to_array()), "never the conflict colour");
+        cancel();
+    }
+
+    /// A suppressed dimension's dashes are cut to the view: zoomed in until its 100 mm run is
+    /// millions of points long, epaint's one shape per dash would make hundreds of thousands of
+    /// them each frame; cut, only the dashes on screen are made.
+    #[test]
+    fn a_suppressed_dimension_zoomed_far_in_makes_few_dashes() {
+        fn faded_segments(s: &Shape, faded: egui::Color32) -> usize {
+            match s {
+                Shape::LineSegment { stroke, .. } => usize::from(stroke.color == faded),
+                Shape::Vec(v) => v.iter().map(|s| faded_segments(s, faded)).sum(),
+                _ => 0,
+            }
+        }
+        cancel();
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[100,0]],"connect":false,"infer":false})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":100})).unwrap();
+        let id = drawn_id_of_first_dimension(&h);
+        h.app.run("sketch.suppress", json!({"constraints":[id],"suppressed":true})).unwrap();
+        h.app.session.selection.clear();
+        h.call("ui.view", json!({"view":"top"}));
+        h.settle();
+        h.call("ui.camera", json!({"target":[50,0,0],"distance":0.01}));
+        h.frames(2);
+        assert_eq!(drawn().len(), 1, "the suppressed dimension is drawn");
+        // An orthographic sketch view shows 2 * half_height mm across its height, which is at least
+        // 300 points: the 100 mm run is longer than 1e6 points.
+        assert!(100.0 * 300.0 / (2.0 * h.app.cam.half_height()) > 1e6, "{:?}", h.app.cam);
+        let faded = Tokens::get().dimension.gamma_multiply(crate::sketch_group_canvas::HELD_FADE);
+        let dashes: usize = h.shapes.iter().map(|s| faded_segments(&s.shape, faded)).sum();
+        assert!(dashes > 0 && dashes < 2000, "{dashes} dashes");
+        cancel();
+    }
+
+    fn drawn_id_of_first_dimension(h: &crate::scenario::Harness) -> String {
+        crate::open_meshing::session_world(&h.app.session)
+            .sketch(h.app.session.active_sketch.unwrap())
+            .unwrap()
+            .sketch
+            .constraints
+            .iter()
+            .find(|c| c.param.is_some())
+            .map(|c| c.id.clone())
+            .expect("the dimension")
     }
 
     /// #17575: a dimension's lines draw over a rim in the theme's halo colour, so they read on a

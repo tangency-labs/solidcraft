@@ -79,11 +79,13 @@ pub enum SkipReason {
     ValueDiffers,
     /// A sketch in a component placed through an occurrence.
     InComponent,
+    /// A suppressed sketch dimension, which is out of the sketch until it is unsuppressed.
+    Suppressed,
 }
 
 impl SkipReason {
     /// Every reason, in the order the schema lists them.
-    pub const ALL: [SkipReason; 9] = [
+    pub const ALL: [SkipReason; 10] = [
         SkipReason::AlreadyShown,
         SkipReason::NotSupported,
         SkipReason::Driven,
@@ -93,6 +95,7 @@ impl SkipReason {
         SkipReason::Unmeasurable,
         SkipReason::ValueDiffers,
         SkipReason::InComponent,
+        SkipReason::Suppressed,
     ];
 }
 

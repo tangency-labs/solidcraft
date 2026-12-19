@@ -215,7 +215,8 @@ impl Sketch {
             on(&is_output) && within
         };
         let dimensioned = self.constraints.iter().any(|c| {
-            !c.driven
+            c.drives()
+                && !c.driven
                 && c.kind.is_dimension()
                 && !matches!(c.kind, ConstraintKind::OffsetDistance { .. } | ConstraintKind::PatternSpacing { .. })
                 && reads(c)

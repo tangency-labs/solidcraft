@@ -446,7 +446,7 @@ fn normalize_negative_dimension(s: &mut Session, name: &str, expr_text: &str) ->
                 let matched: Vec<ConstraintKind> = sketch
                     .constraints
                     .iter()
-                    .filter(|c| !c.driven && c.param.as_deref() == Some(name) && !c.kind.is_angle())
+                    .filter(|c| c.drives() && !c.driven && c.param.as_deref() == Some(name) && !c.kind.is_angle())
                     .map(|c| c.kind.clone())
                     .collect();
                 (!matched.is_empty()).then_some((f.id, matched))
@@ -536,7 +536,7 @@ fn param_exprs(doc: &solidcraft_doc::Document) -> HashMap<&str, &str> {
 /// direct dimension. A construction offset is the expression match that does hold its reference.
 fn held_for_parameter(sketch: &Sketch, exprs: &HashMap<&str, &str>, name: &str) -> Option<Vec<usize>> {
     let mut offset = None;
-    for c in sketch.constraints.iter().filter(|c| !c.driven) {
+    for c in sketch.driving_constraints().filter(|c| !c.driven) {
         let Some(param) = c.param.as_deref() else { continue };
         if param == name {
             let points = dimension_held_points(sketch, &c.kind);

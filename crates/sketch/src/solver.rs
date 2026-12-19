@@ -272,7 +272,8 @@ fn layout(sk: &Sketch, hold: &Hold) -> Layout {
         })
         .collect();
     let mut slide = vec![false; n];
-    for c in &sk.constraints {
+    // A suppressed constraint is as if deleted (#26053): it neither slides nor weighs a point.
+    for c in sk.constraints.iter().filter(|c| c.drives()) {
         if let ConstraintKind::PointOnCurve { p, .. } | ConstraintKind::PointAlong { p, .. } | ConstraintKind::Midpoint { p, .. } = c.kind
             && let Some(Some(v)) = pvar.get(p)
         {
@@ -285,7 +286,7 @@ fn layout(sk: &Sketch, hold: &Hold) -> Layout {
     }
     let mut heavy = vec![false; n];
     // Mirror axes are expensive to move, so they stay put when the mirrored geometry is edited.
-    for c in &sk.constraints {
+    for c in sk.constraints.iter().filter(|c| c.drives()) {
         if let ConstraintKind::Symmetric { l, .. } | ConstraintKind::SymmetricLines { l, .. } = c.kind
             && let Some(CurveKind::Line { a, b }) = sk.curves.get(l).map(|cc| &cc.kind)
         {
@@ -1391,6 +1392,7 @@ pub(crate) fn points_on_curves(sk: &Sketch) -> Vec<(usize, usize)> {
     let mut on: Vec<(usize, usize)> = sk
         .constraints
         .iter()
+        .filter(|c| c.drives())
         .filter_map(|c| match c.kind {
             ConstraintKind::PointOnCurve { p, c } => Some((p, c)),
             _ => None,
@@ -1408,7 +1410,7 @@ pub(crate) struct TouchIndex {
     /// Points from `on_curve` (`PointOnCurve`) with `p < sk.points.len()`, grouped by curve
     /// index in exact `on_curve` order.
     on_curve_by_curve: std::collections::HashMap<usize, Vec<usize>>,
-    /// Non-driven `Midpoint` points with `p < sk.points.len()`, grouped by line index in exact
+    /// Non-driven, driving (not suppressed) `Midpoint` points with `p < sk.points.len()`, grouped by line index in exact
     /// constraint order.
     midpoints_by_line: std::collections::HashMap<usize, Vec<usize>>,
 }
@@ -1418,7 +1420,7 @@ impl TouchIndex {
         let n = sk.points.len();
         let mut parent: Vec<usize> = (0..n).collect();
         let mut midpoints_by_line: std::collections::HashMap<usize, Vec<usize>> = std::collections::HashMap::new();
-        for c in sk.constraints.iter().filter(|c| !c.driven) {
+        for c in sk.constraints.iter().filter(|c| !c.driven && c.drives()) {
             match c.kind {
                 ConstraintKind::Coincident { p, q } if p != q && p < n && q < n => {
                     union(&mut parent, p, q);
@@ -3151,14 +3153,15 @@ pub fn keep_sides_at_zero(sk: &mut Sketch, before: &[Vec2]) {
     // distance between two of them is a distance along that axis, and has a side all the same.
     let aligned: Vec<(usize, usize, bool)> = constraints
         .iter()
-        .filter(|c| !c.driven)
+        .filter(|c| !c.driven && c.drives())
         .filter_map(|c| match c.kind {
             ConstraintKind::HorizontalPoints { p, q } => Some((p, q, true)),
             ConstraintKind::VerticalPoints { p, q } => Some((p, q, false)),
             _ => None,
         })
         .collect();
-    for c in constraints.iter_mut() {
+    // A suppressed distance is as if deleted (#26053): it keeps its points as they are.
+    for c in constraints.iter_mut().filter(|c| c.drives()) {
         if let ConstraintKind::Distance { p, q, value } = c.kind
             && value.abs() <= TOL
             && !c.driven
@@ -3213,6 +3216,7 @@ fn solve_in_steps(start: &Sketch, old: &DrivingValues, analysis: Analysis, budge
         .constraints
         .iter()
         .enumerate()
+        .filter(|(_, c)| c.drives())
         .filter_map(|(i, c)| {
             let new = c.kind.value()?;
             let was = *old.get(&c.id)?;
@@ -3573,7 +3577,10 @@ fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -
     let held = sk.held_mask();
     let mut touch_index = None;
     for (i, c) in sk.constraints.iter().enumerate() {
+        // A suppressed constraint is as if deleted (#26053); skipping it keeps `i` the index in
+        // `sk.constraints`, as for a driven one.
         if c.driven
+            || !c.drives()
             || copied.contains(&i)
             || matches!(c.kind, ConstraintKind::OffsetDistance { .. } | ConstraintKind::PatternSpacing { .. })
             || sk.follows_its_source(&c.kind)
@@ -3597,8 +3604,82 @@ fn build_blocks<'a>(sk: &'a Sketch, lay: &Layout, on_curve: &[(usize, usize)]) -
     (blocks, reads_constant)
 }
 
-#[cfg(not(test))]
+/// The one funnel of every solve: [`solve_driving`] over the constraints that drive. A suppressed
+/// constraint ([`Constraint::drives`]) is set aside for the solve and put back after it, so the
+/// solve is that of the sketch without it: the same geometry, status, freedoms and lists. Each
+/// goes back after the constraint that stood before it, as a solve may drop pattern relations.
+/// With nothing suppressed this is [`solve_driving`] itself.
 fn solve_from(
+    sk: &mut Sketch,
+    hold: &Hold,
+    reference: Option<&[Vec2]>,
+    analysis: Analysis,
+    old_values: Option<&[Option<f64>]>,
+    budget: &mut Budget,
+) -> SolveReport {
+    if sk.constraints.iter().all(crate::Constraint::drives) {
+        return solve_driving(sk, hold, reference, analysis, old_values, budget);
+    }
+    let ids: Vec<String> = sk.constraints.iter().map(|c| c.id.clone()).collect();
+    let all = std::mem::take(&mut sk.constraints);
+    let kept_values: Option<Vec<Option<f64>>> =
+        old_values.map(|old| all.iter().enumerate().filter(|(_, c)| c.drives()).map(|(i, _)| old.get(i).copied().flatten()).collect());
+    let mut aside: Vec<(usize, crate::Constraint)> = Vec::new();
+    for (i, c) in all.into_iter().enumerate() {
+        if c.drives() {
+            sk.constraints.push(c);
+        } else {
+            aside.push((i, c));
+        }
+    }
+    let report = solve_driving(sk, hold, reference, analysis, kept_values.as_deref(), budget);
+    restore_aside(sk, &ids, aside);
+    report
+}
+
+/// Puts the constraints [`solve_from`] set aside back into `sk`: each `(i, c)`, `i` its place
+/// among `ids` (the list before the solve), goes right after the nearest earlier constraint that
+/// is still there, at the front when none is. One pass over the list, as a sketch can have many
+/// suppressed constraints and this runs on every solve.
+pub(crate) fn restore_aside(sk: &mut Sketch, ids: &[String], aside: Vec<(usize, crate::Constraint)>) {
+    let kept = std::mem::take(&mut sk.constraints);
+    let place: std::collections::HashMap<&str, usize> = ids.iter().enumerate().map(|(i, id)| (id.as_str(), i)).collect();
+    let places: Vec<Option<usize>> = kept.iter().map(|k| place.get(k.id.as_str()).copied()).collect();
+    // The kept constraints that were there before, by their places before the solve.
+    let known: Vec<usize> = places.iter().flatten().copied().collect();
+    if !known.windows(2).all(|w| w[0] < w[1]) {
+        // A solve that reordered the kept constraints: the nearest earlier one is a search.
+        let mut out = kept;
+        for (i, c) in aside {
+            let at = ids[..i].iter().rev().find_map(|id| out.iter().position(|k| k.id == *id)).map_or(0, |p| p + 1);
+            out.insert(at.min(out.len()), c);
+        }
+        sk.constraints = out;
+        return;
+    }
+    let mut aside = aside.into_iter().peekable();
+    let mut out = Vec::with_capacity(kept.len() + aside.len());
+    // The set-aside constraints from before `before`, which go where the list now ends.
+    let take_before =
+        |out: &mut Vec<crate::Constraint>, aside: &mut std::iter::Peekable<std::vec::IntoIter<(usize, crate::Constraint)>>, before: usize| {
+            while let Some((_, c)) = aside.next_if(|(i, _)| *i < before) {
+                out.push(c);
+            }
+        };
+    take_before(&mut out, &mut aside, known.first().copied().unwrap_or(usize::MAX));
+    let mut next = known.iter().copied().skip(1);
+    for (k, at) in kept.into_iter().zip(places) {
+        out.push(k);
+        if at.is_some() {
+            take_before(&mut out, &mut aside, next.next().unwrap_or(usize::MAX));
+        }
+    }
+    out.extend(aside.map(|(_, c)| c));
+    sk.constraints = out;
+}
+
+#[cfg(not(test))]
+fn solve_driving(
     sk: &mut Sketch,
     hold: &Hold,
     reference: Option<&[Vec2]>,
@@ -3616,7 +3697,7 @@ fn solve_from(
 /// one solves. Which constraints a failed solve leaves violated depends on where the iteration
 /// stopped; the seed may only narrow it.
 #[cfg(test)]
-fn solve_from(
+fn solve_driving(
     sk: &mut Sketch,
     hold: &Hold,
     reference: Option<&[Vec2]>,
@@ -3807,7 +3888,7 @@ fn set_point(x: &mut [f64], v: usize, at: Vec2) {
 /// Exactly opposite directions sit on the wrapped angle's derivative discontinuity: nudge one
 /// free endpoint of each such line into a continuous branch before Newton iterations.
 fn nudge_line_angles(sk: &Sketch, lay: &Layout, x: &mut [f64]) {
-    for constraint in &sk.constraints {
+    for constraint in sk.constraints.iter().filter(|c| c.drives()) {
         if constraint.driven {
             continue;
         }
@@ -3855,7 +3936,7 @@ impl ChordArc {
     /// one it measures now: the solver has to move the centre off the chord to reach it, and it
     /// has no direction to do it where the centre lies on the chord.
     fn wants_another_radius(&self, sk: &Sketch) -> bool {
-        sk.constraints.iter().filter(|k| !k.driven).any(|k| {
+        sk.constraints.iter().filter(|k| !k.driven && k.drives()).any(|k| {
             let want = match k.kind {
                 ConstraintKind::Radius { c, value } if c == self.arc => value,
                 ConstraintKind::Diameter { c, value } if c == self.arc => value / 2.0,
@@ -3882,7 +3963,7 @@ fn chord_arcs(sk: &Sketch, lay: &Layout, x: &[f64]) -> Vec<ChordArc> {
     // The arcs a driving radius or diameter sizes, in one pass over the constraints: the scan
     // runs on every solve, and a sketch may hold tens of thousands of curves and constraints.
     let mut sized: Vec<usize> = Vec::new();
-    for k in sk.constraints.iter().filter(|k| !k.driven) {
+    for k in sk.constraints.iter().filter(|k| !k.driven && k.drives()) {
         match k.kind {
             ConstraintKind::Radius { c, .. } | ConstraintKind::Diameter { c, .. } => sized.push(c),
             _ => {}
@@ -4390,7 +4471,7 @@ fn orients(s: &State, sub: &[(Block, Vec<usize>)]) -> Vec<(Orient, Vec<usize>)> 
                 lines_at.entry(b).or_default().push(l);
             }
         }
-        for c in &s.sk.constraints {
+        for c in s.sk.driving_constraints() {
             match c.kind {
                 ConstraintKind::PointOnCurve { p, c } if line(c).is_some() => lines_at.entry(p).or_default().push(c),
                 ConstraintKind::Coincident { p, q } => together.push((p, q)),
@@ -4529,7 +4610,7 @@ fn senses(before: &State, now: &State, sub: &[(Block, Vec<usize>)], reach: f64) 
 fn given_points(sk: &Sketch) -> Vec<bool> {
     let n = sk.points.len();
     let mut parent: Vec<usize> = (0..n).collect();
-    for c in &sk.constraints {
+    for c in sk.constraints.iter().filter(|c| c.drives()) {
         if let ConstraintKind::Coincident { p, q } = c.kind
             && p < n
             && q < n
@@ -4641,8 +4722,7 @@ struct ArcSense {
 /// linked) with the lines tangent at their ends, read at `pos`.
 fn arc_senses(sk: &Sketch, pos: &dyn Fn(usize) -> Vec2) -> Vec<ArcSense> {
     let swept: std::collections::BTreeSet<usize> = sk
-        .constraints
-        .iter()
+        .driving_constraints()
         .filter(|c| !c.driven)
         .filter_map(|c| match c.kind {
             ConstraintKind::ArcSweep { c, .. } => Some(c),
@@ -4656,7 +4736,7 @@ fn arc_senses(sk: &Sketch, pos: &dyn Fn(usize) -> Vec2) -> Vec<ArcSense> {
     let mut touch_index: Option<TouchIndex> = None;
     let mut out: Vec<ArcSense> = Vec::new();
     let mut out_index: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-    for (ci, c) in sk.constraints.iter().enumerate().filter(|(_, c)| !c.driven) {
+    for (ci, c) in sk.constraints.iter().enumerate().filter(|(_, c)| !c.driven && c.drives()) {
         let ConstraintKind::Tangent { a, b } = c.kind else { continue };
         let (arc, line) = if arc(a) && line(b) {
             (a, b)
@@ -4861,7 +4941,7 @@ fn solve_sensed(
         if !matches!(t, Turn::Swap) {
             continue;
         }
-        for (ci, c) in sk.constraints.iter().enumerate() {
+        for (ci, c) in sk.constraints.iter().enumerate().filter(|(_, c)| c.drives()) {
             if matches!(c.kind, ConstraintKind::Midpoint { l, .. } if l == *arc)
                 && constraint_residual(sk, ci).is_some_and(|r| r > 1e-6)
                 && !folded.contains(&c.id)
@@ -5081,7 +5161,7 @@ fn solve_inner(
     sk.refresh_pattern_shapes();
     place_pierced_points(sk);
     let mut orientation_before = Vec::new();
-    for constraint in &sk.constraints {
+    for constraint in sk.constraints.iter().filter(|c| c.drives()) {
         if !constraint.driven
             && let ConstraintKind::ArcSweep { c, value } = constraint.kind
             && value.is_finite()
@@ -5949,6 +6029,7 @@ mod typed_dimension_tests {
             param: None,
             driven: false,
             driven_param: None,
+            suppressed: false,
             text: None,
             tolerance: None,
             role: Default::default(),

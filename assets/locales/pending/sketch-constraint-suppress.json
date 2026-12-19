@@ -1,0 +1,42 @@
+{
+  "en": {
+    "cmd.sketch.constraint_list": "List Constraints",
+    "cmd.sketch.suppress": "Suppress Constraints",
+    "help.sketch.suppress": "Sets chosen sketch constraints aside without deleting them. A suppressed constraint stays in the sketch with its value, and its geometry is free to move until you unsuppress it. Use it to try a change that the constraints would otherwise block."
+  },
+  "ar": {
+    "cmd.sketch.constraint_list": "قائمة القيود",
+    "cmd.sketch.suppress": "تعليق القيود",
+    "help.sketch.suppress": "يضع قيود الرسم المحددة جانباً دون حذفها. يبقى القيد المعلّق في الرسم بقيمته، وتكون هندسته حرة الحركة حتى تلغي تعليقه. استخدمه لتجربة تغيير كانت القيود ستمنعه."
+  },
+  "de": {
+    "cmd.sketch.constraint_list": "Bedingungen auflisten",
+    "cmd.sketch.suppress": "Bedingungen unterdrücken",
+    "help.sketch.suppress": "Stellt gewählte Skizzenbedingungen beiseite, ohne sie zu löschen. Eine unterdrückte Bedingung bleibt mit ihrem Wert in der Skizze, und ihre Geometrie ist frei beweglich, bis Sie die Unterdrückung aufheben. Nutzen Sie sie, um eine Änderung auszuprobieren, die die Bedingungen sonst verhindern würden."
+  },
+  "he": {
+    "cmd.sketch.constraint_list": "רשימת אילוצים",
+    "cmd.sketch.suppress": "השהיית אילוצים",
+    "help.sketch.suppress": "מניח בצד אילוצי סקיצה שנבחרו בלי למחוק אותם. אילוץ מושהה נשאר בסקיצה עם ערכו, והגיאומטריה שלו חופשית לזוז עד שתבטלו את ההשהיה. השתמשו בו כדי לנסות שינוי שהאילוצים היו חוסמים."
+  },
+  "ja": {
+    "cmd.sketch.constraint_list": "拘束の一覧",
+    "cmd.sketch.suppress": "拘束を抑制",
+    "help.sketch.suppress": "選んだスケッチ拘束を削除せずに脇へ置きます。抑制した拘束は値を保ったままスケッチに残り、抑制を解除するまで形状は自由に動きます。拘束が邪魔をする変更を試すときに使います。"
+  },
+  "ko": {
+    "cmd.sketch.constraint_list": "구속조건 목록",
+    "cmd.sketch.suppress": "구속조건 억제",
+    "help.sketch.suppress": "선택한 스케치 구속조건을 삭제하지 않고 옆으로 치워 둡니다. 억제된 구속조건은 값을 유지한 채 스케치에 남고, 억제를 해제할 때까지 형상이 자유롭게 움직입니다. 구속조건 때문에 막히는 변경을 시험할 때 사용합니다."
+  },
+  "vi": {
+    "cmd.sketch.constraint_list": "Liệt kê ràng buộc",
+    "cmd.sketch.suppress": "Tạm tắt ràng buộc",
+    "help.sketch.suppress": "Đặt các ràng buộc phác thảo đã chọn sang một bên mà không xóa chúng. Ràng buộc bị tạm tắt vẫn nằm trong bản phác thảo cùng giá trị của nó, và hình học được tự do di chuyển cho đến khi bạn bật lại. Dùng để thử một thay đổi mà các ràng buộc sẽ chặn."
+  },
+  "zh": {
+    "cmd.sketch.constraint_list": "列出约束",
+    "cmd.sketch.suppress": "抑制约束",
+    "help.sketch.suppress": "将所选草图约束搁置而不删除。被抑制的约束连同其数值仍保留在草图中，其几何在取消抑制前可自由移动。可用它来尝试原本会被约束阻止的修改。"
+  }
+}

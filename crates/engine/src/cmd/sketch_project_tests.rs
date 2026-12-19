@@ -7926,3 +7926,35 @@ fn offset_curve_from_an_imported_ellipse_rim_lies_its_distance_away() {
         serde_json::json!({"found": found, "curves": r.curves, "edge_at": [e.x, e.y, e.z], "deviation": r.deviation, "clipped": r.clipped})
     );
 }
+
+/// A suppressed tie is as if deleted (#26053): cutting that piece again ties it anew.
+#[test]
+fn a_piece_whose_tie_is_suppressed_is_tied_again_when_cut_again() {
+    let after = |suppress: bool| {
+        let mut s = Session::default();
+        let (sid, _, right) = top_face_sketch(&mut s);
+        run(&mut s, "sketch.break", json!({"curve": right, "points": [[40, 12]]}));
+        let sk = s.doc.sketch(sid).unwrap();
+        let pieces = pieces_of(sk, &right);
+        let low = |p: &String| piece_ends(sk, p).iter().map(|e| e[1]).fold(f64::MAX, f64::min);
+        let piece = pieces.iter().min_by(|a, b| low(a).total_cmp(&low(b))).unwrap().clone();
+        let tie = sk.constraints.iter().find(|k| k.kind.indices().1.contains(&sk.curve_index(&piece).unwrap())).unwrap().id.clone();
+        if suppress {
+            run(&mut s, "sketch.suppress", json!({"constraints": [tie], "suppressed": true}));
+        } else {
+            run(&mut s, "sketch.delete", json!({"entities": [tie]}));
+        }
+        run(&mut s, "sketch.break", json!({"curve": piece, "points": [[40, 6]]}));
+        let sk = s.doc.sketch(sid).unwrap();
+        pieces_of(sk, &right)
+            .iter()
+            .map(|p| {
+                let i = sk.curve_index(p);
+                sk.driving_constraints()
+                    .filter(|k| matches!(k.kind, solidcraft_sketch::ConstraintKind::Collinear { a, b } if Some(a) == i || Some(b) == i))
+                    .count()
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(after(true), after(false));
+}

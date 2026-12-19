@@ -114,7 +114,7 @@ fn edge_of(bodies: &[&ModelBody], edge: &ModelEdge) -> Result<PmiEdge, String> {
 /// edge's name is its faces' names), else through the model point it was projected from.
 fn size_faces(bodies: &[&ModelBody], plane: &AnnotationPlane, constraint: &str) -> Result<Vec<PmiFace>, String> {
     let sketch = &plane.sketch;
-    let c = sketch.constraints.iter().find(|c| c.id == constraint).ok_or_else(|| format!("its dimension `{constraint}` is gone"))?;
+    let c = sketch.driving_constraints().find(|c| c.id == constraint).ok_or_else(|| format!("its dimension `{constraint}` is gone"))?;
     let (ConstraintKind::Diameter { c: curve, .. } | ConstraintKind::Radius { c: curve, .. }) = c.kind else {
         return Err("its dimension is not a Ø or R; other sizes are not written yet".into());
     };
@@ -321,7 +321,7 @@ fn items(bodies: &[&ModelBody], plane: &AnnotationPlane, controls: &ModelControl
         ModelControls::Face { face, .. } => face_of(bodies, face).map(|f| vec![PmiItem::Face(f)]),
         ModelControls::Edge { edge, .. } => edge_of(bodies, edge).map(|e| vec![PmiItem::Edge(e)]),
         ModelControls::Dimension { constraint } => {
-            if plane.sketch.constraints.iter().any(|c| c.id == *constraint && c.count.is_some_and(|n| n > 1)) {
+            if plane.sketch.driving_constraints().any(|c| c.id == *constraint && c.count.is_some_and(|n| n > 1)) {
                 return Err("it is on a size of several like features; a pattern of features is written for the size only yet".into());
             }
             Ok(size_faces(bodies, plane, constraint)?.into_iter().map(PmiItem::Face).collect())
@@ -346,7 +346,7 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
             }
             if let ModelControls::Dimension { constraint } = &d.controls
                 && !on_sizes.iter().any(|(p, id, _)| *p == index && id == constraint)
-                && let Some(c) = plane.sketch.constraints.iter().find(|c| c.id == *constraint)
+                && let Some(c) = plane.sketch.driving_constraints().find(|c| c.id == *constraint)
             {
                 match dimension(bodies, plane, c) {
                     Ok(PmiDimension { measured: PmiMeasured::Size { .. }, .. }) => {
@@ -407,7 +407,8 @@ pub(crate) fn step_pmi(annotations: &Annotations, units: &str, bodies: &[&ModelB
         }
     }
     for (index, plane) in annotations.planes.iter().enumerate() {
-        for c in plane.sketch.constraints.iter().filter(|c| c.kind.is_dimension()) {
+        // A suppressed dimension, which a paste can bring onto a plane, is as if deleted (#26053).
+        for c in plane.sketch.driving_constraints().filter(|c| c.kind.is_dimension()) {
             match dimension(bodies, plane, c) {
                 Ok(mut d) => {
                     d.datum = on_sizes.iter().find(|(p, id, _)| *p == index && *id == c.id).map(|(_, _, letters)| letters.clone());

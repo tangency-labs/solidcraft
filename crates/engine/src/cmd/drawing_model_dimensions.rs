@@ -320,6 +320,9 @@ fn sketch_measure(s: &Session, ss: &SolvedSketch, c: &Constraint, basis: &Plane)
     if c.driven {
         return Err((SkipReason::Driven, "a driven sketch dimension measures the sketch; it doesn't define the part".into()));
     }
+    if c.suppressed {
+        return Err((SkipReason::Suppressed, "a suppressed sketch dimension doesn't define the part".into()));
+    }
     // A distance between two circles is read between their walls' silhouettes, which a view that
     // sees the circles face on doesn't show; every other kind needs that view.
     let face_on = ss.plane.normal().dot(basis.normal()).abs() >= 1.0 - FACE_ON;

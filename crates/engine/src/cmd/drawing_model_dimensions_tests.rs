@@ -220,6 +220,28 @@ fn a_turned_view_measures_along_the_sketchs_axis_and_a_side_view_skips_it() {
     assert!(record["kind"]["linear"]["direction"].get("along").is_some(), "{record}");
 }
 
+/// A suppressed sketch dimension is out of the sketch until it is unsuppressed, so it defines the
+/// part no more than a driven one: of the plate's two, with its 60 suppressed, the top view brings
+/// in only the 100 and skips the 60 as suppressed, saying so.
+#[test]
+fn a_suppressed_sketch_dimension_is_skipped() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Plate"}));
+    let sides = run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]}))["sides"].clone();
+    run(&mut s, "sketch.dimension", json!({"entities": [sides["bottom"]], "value": 100}));
+    run(&mut s, "sketch.dimension", json!({"entities": [sides["right"]], "value": 60}));
+    let [width, height] = <[String; 2]>::try_from(dimensions_of(&s, "Plate")).unwrap();
+    run(&mut s, "sketch.suppress", json!({"constraints": [height.clone()], "suppressed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Plate", "distance": 10}));
+    let top = view(&mut s, json!("top"), [150.0, 150.0]);
+    let reply = brought(&mut s, &top, json!({"sketch": "Plate"}));
+    let read = added(&mut s, &reply);
+    assert!(read.len() == 1 && read[0].0 == width && near(read[0].1, 100.0), "{reply}");
+    assert_eq!(skipped(&reply), vec![(height, "suppressed".to_string())], "{reply}");
+    assert_eq!(reply["skipped"][0]["why"], json!("a suppressed sketch dimension doesn't define the part"), "{reply}");
+}
+
 /// A sketch line on a longer edge of an older box: its middle finds the box's 100 mm edge, which
 /// reads another value than the sketch's 40, so it is skipped with both values, never shown as 40.
 #[test]
