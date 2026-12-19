@@ -2143,6 +2143,14 @@ const SETS_A_VALUE: &[&str] = &[
     "timeline.edit",
 ];
 
+/// Whether `a` is `b` but for the counter ids are given from: the raise an edit makes past the ids
+/// already given out (#28014) is not a change of what the design holds.
+fn same_but_for_the_id_counter(a: &Document, b: &Document) -> bool {
+    let mut a = a.clone();
+    a.next_id = b.next_id;
+    a == *b
+}
+
 impl Session {
     /// The Section Analysis as an undo step keeps it.
     pub fn section_state(&self) -> SectionState {
@@ -5843,6 +5851,7 @@ impl Session {
         } else {
             None
         };
+        let was_raised = raised.is_some();
         let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match live {
             Some(run) => run(self, params),
             None => (spec.run)(self, params).map(|v| (v, None)),
@@ -5919,7 +5928,7 @@ impl Session {
             && SETS_A_VALUE.contains(&spec.id)
             && r.is_ok()
             && !Arc::ptr_eq(&self.doc, &before.doc)
-            && *self.doc == *before.doc
+            && (*self.doc == *before.doc || was_raised && same_but_for_the_id_counter(&self.doc, &before.doc))
         {
             self.doc = before.doc.clone();
         }
