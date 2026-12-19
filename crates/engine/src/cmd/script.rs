@@ -469,6 +469,7 @@ fn timeline_steps(
         (doc.named_views.is_empty(), "named views"),
         (doc.home_view.is_none(), "the Home view"),
         (doc.saved_sections.is_empty(), "saved section analyses"),
+        (doc.display_states.is_empty() && doc.config_display_states.is_empty() && doc.config_display_state_choice.is_empty(), "display states"),
         (doc.browser_groups.is_empty() && doc.browser_order.is_empty(), "Browser folders and order"),
         (doc.timeline_groups.is_empty(), "timeline folders"),
         (!doc.user_parameter_groups.groups().iter().any(|g| !required_ns.contains(&g.id)), "user parameter groups"),

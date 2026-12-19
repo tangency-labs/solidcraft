@@ -24,6 +24,7 @@ pub mod crash;
 pub mod crash_share;
 #[cfg(not(target_arch = "wasm32"))]
 mod crash_symbols;
+pub mod display_state;
 pub mod drawing_balloon_paper;
 pub mod drawing_dimension_paper;
 pub mod drawing_hardware_callout;
@@ -1907,6 +1908,9 @@ pub struct Session {
     /// undo step of its own ([`Snapshot::visibility`]). A design brings its saved visibility when
     /// it opens (`Session::new`).
     pub visibility: Visibility,
+    /// The display state last saved or applied (view state, not saved): when several states show
+    /// the same thing, it is the one marked active, as long as it still matches.
+    pub last_display_state: Option<String>,
     /// The camera `view.apply` asked the view to use (view state, not saved). The desktop app
     /// moves its viewport there and takes it; headless renders keep using it until a standard
     /// view is chosen.
@@ -2862,6 +2866,7 @@ impl Session {
             scratch_doc: None,
             opened_import: None,
             visibility,
+            last_display_state: None,
             camera: None,
             render_camera: None,
             render_viewport: None,
@@ -6651,6 +6656,7 @@ impl Session {
             next_checkpoint: 1,
             replacements: 0,
             visibility: self.visibility.clone(),
+            last_display_state: self.last_display_state.clone(),
             camera: self.camera,
             render_camera: self.render_camera,
             render_viewport: self.render_viewport.clone(),
@@ -6898,6 +6904,7 @@ impl Session {
             next_checkpoint: 1,
             replacements: 0,
             visibility: Default::default(),
+            last_display_state: None,
             camera: None,
             render_camera: None,
             render_viewport: None,
@@ -8473,6 +8480,9 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         named_selections,
         home_view,
         saved_sections,
+        display_states,
+        config_display_states,
+        config_display_state_choice,
         notes,
         annotations,
         welds,
@@ -8540,6 +8550,9 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *browser_groups == b.browser_groups
         && *timeline_groups == b.timeline_groups
         && *browser_order == b.browser_order
+        && *display_states == b.display_states
+        && *config_display_states == b.config_display_states
+        && *config_display_state_choice == b.config_display_state_choice
         && *named_views == b.named_views
         && *named_selections == b.named_selections
         && *home_view == b.home_view
