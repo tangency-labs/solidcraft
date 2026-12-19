@@ -1331,6 +1331,11 @@ pub struct ComputedCommands {
 struct ComputedCommand {
     id: String,
     params: Value,
+    /// Each command run into this step, in order: its parameters and whether it changed anything.
+    /// One the next ones with its id were folded into ([`ComputedCommands::execute_step`]) holds
+    /// them all, and the recovery journal replays them all: a frame's parameters can say where to
+    /// go from where the one before left the design (`joint.reach`'s `at`).
+    runs: Vec<(Value, bool)>,
     before: Arc<Document>,
     after: Arc<Document>,
     changed: bool,
@@ -1360,7 +1365,15 @@ impl ComputedCommand {
             || pending_move_records != computed.pending_move_records
             || pending_joint_bases != computed.pending_joint_bases
             || id.starts_with("select.");
-        Ok(ComputedCommand { id: id.to_string(), params: params.clone(), before, after: computed.doc.clone(), changed, reply })
+        Ok(ComputedCommand {
+            id: id.to_string(),
+            params: params.clone(),
+            runs: vec![(params.clone(), changed)],
+            before,
+            after: computed.doc.clone(),
+            changed,
+            reply,
+        })
     }
 }
 
@@ -1370,7 +1383,8 @@ impl ComputedCommands {
     /// command with the same id as the last one run here is folded into it: one step from the
     /// first one's start to this one's result, with this one's parameters and reply, and one undo
     /// step, the first one's, so a long gesture keeps one copy of the design in its history rather
-    /// than one per frame. The source is not touched.
+    /// than one per frame; the recovery journal still gets every frame, as when each runs on the
+    /// design. The source is not touched.
     pub fn execute_step(&mut self, id: &str, params: &Value) -> Result<Value> {
         let undo = self.computed.undo.len();
         let stop = self.computed.stop.clone();
@@ -1383,6 +1397,7 @@ impl ComputedCommands {
                     self.computed.undo.truncate(undo);
                 }
                 last.params = step.params;
+                last.runs.extend(step.runs);
                 last.changed |= step.changed;
                 last.after = step.after;
                 last.reply = step.reply;
@@ -7119,7 +7134,15 @@ impl Session {
                 reply
             };
             let changed = !Arc::ptr_eq(&before, &computed.doc);
-            steps.push(ComputedCommand { id: "timeline.roll_to".into(), params, before, after: computed.doc.clone(), changed, reply });
+            steps.push(ComputedCommand {
+                id: "timeline.roll_to".into(),
+                runs: vec![(params.clone(), changed)],
+                params,
+                before,
+                after: computed.doc.clone(),
+                changed,
+                reply,
+            });
         }
         for (id, params) in commands {
             steps.push(ComputedCommand::run(&mut computed, id, params)?);
@@ -7168,7 +7191,13 @@ impl Session {
             before.visibility.clone_from(&self.visibility);
         }
         for step in &prepared.steps {
-            crash::accepted_command(self, &step.before, &step.after, &step.id, &step.params, step.changed);
+            // Every command folded into the step, in order, as a replay runs them: the first from
+            // the design the step began on, the others each from where the one before left it.
+            let mut before = &step.before;
+            for (params, changed) in &step.runs {
+                crash::accepted_command(self, before, &step.after, &step.id, params, *changed);
+                before = &step.after;
+            }
             // Computed off the window thread on a scratch copy, which counts nothing: each command
             // that changed the design is the person's operation here, with the time it took.
             #[cfg(feature = "usage-stats")]
