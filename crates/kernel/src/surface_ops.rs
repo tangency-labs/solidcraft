@@ -208,13 +208,14 @@ pub fn extend_surface(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_
     adapter::extend_surface(body, at, opts)
 }
 
-/// [`extend_surface`], and a note where the result is not quite what was asked
-/// ([`adapter::extend_surface_noted`]: a tangent extension that follows the surface, bending,
-/// where it could not run off flat). Numbered with the offset family, as [`extend_surface`] is.
+/// [`extend_surface`], with what the caller may want to say about the extension
+/// ([`adapter::extend_surface_noted`]: an extension by a distance met at the side's middle only,
+/// where it could not be met all along the edge; a tangent extension that follows the surface,
+/// bending, where it could not run off flat).
 ///
 /// # Errors
-/// The kernel's refusal (no edge at a point, an extension it cannot make).
-pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_>) -> Result<(Body, Option<String>)> {
+/// Those of [`extend_surface`].
+pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_>) -> Result<(Body, Vec<crate::ExtendNote>)> {
     crate::result_versions::mark_family(crate::result_versions::Family::Offset);
     adapter::extend_surface_noted(body, at, opts)
 }
