@@ -458,12 +458,27 @@ pub(crate) struct Quit {
     pub force: bool,
 }
 
-/// `assistant.read {document?, since?, limit?, summary_only?, include_model_summary?}` (#23624,
-/// #24085): `document` is a tab's document id, tab id, path or title (the shown tab when left
-/// out); `since` the first transcript item to return (the newest `limit` when left out).
+/// Which conversation on a resolved design tab a bridge request addresses (#26674).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum ConversationParam {
+    /// The Main conversation (`shared_session: true`: the shared Main conversation even on a tab
+    /// with a Dedicated assistant open; `shared_session: false`: that tab's standard conversation).
+    Main,
+    /// The tab's Dedicated assistant (refused if none is open on that tab).
+    Dedicated,
+}
+
+/// `assistant.read {document?, conversation?, since?, limit?, summary_only?, include_model_summary?}`
+/// (#23624, #24085, #26674): `document` is a tab's document id, tab id, path or title (the shown
+/// tab when left out); `conversation` selects `"main"` or `"dedicated"` (default: dedicated on a
+/// tab with one open, else main); `since` the first transcript item to return (the newest `limit`
+/// when left out).
 #[derive(Default, Deserialize)]
 pub(crate) struct AssistantRead {
     pub document: Option<IdOrName>,
+    #[serde(default)]
+    pub conversation: Option<ConversationParam>,
     pub since: Option<u64>,
     pub limit: Option<usize>,
     #[serde(default)]
@@ -472,35 +487,44 @@ pub(crate) struct AssistantRead {
     pub include_model_summary: bool,
 }
 
-/// `assistant.send {prompt, document?}`.
+/// `assistant.send {prompt, document?, conversation?}`.
 #[derive(Deserialize)]
 pub(crate) struct AssistantSend {
     pub prompt: String,
     pub document: Option<IdOrName>,
+    #[serde(default)]
+    pub conversation: Option<ConversationParam>,
 }
 
-/// `assistant.stop {document?}`.
+/// `assistant.stop {document?, conversation?}`.
 #[derive(Deserialize)]
 pub(crate) struct AssistantStop {
     pub document: Option<IdOrName>,
+    #[serde(default)]
+    pub conversation: Option<ConversationParam>,
 }
 
-/// `assistant.reset {document?, agent?}` (#24085): stop any running turn, clear the tab's
-/// conversation to a fresh zero-context session (leaving the person's unsent composer text and
-/// the design geometry untouched), and optionally switch the tab's agent profile.
+/// `assistant.reset {document?, conversation?, agent?}` (#24085, #26674): stop any running turn,
+/// clear the selected conversation to a fresh zero-context session (leaving the person's unsent
+/// composer text and the design geometry untouched), and optionally switch its agent profile.
 #[derive(Deserialize)]
 pub(crate) struct AssistantReset {
     pub document: Option<IdOrName>,
+    #[serde(default)]
+    pub conversation: Option<ConversationParam>,
     pub agent: Option<String>,
 }
 
-/// `assistant.wait {document?, documents?, since?, timeout_ms?, limit?, summary_only?, include_model_summary?}`
-/// (#24085): wait without polling until an Assistant tab settles, pauses for approval, emits items
-/// past `since`, closes, or `timeout_ms` elapses.
+/// `assistant.wait {document?, documents?, conversation?, since?, timeout_ms?, limit?, summary_only?, include_model_summary?}`
+/// (#24085, #26674): wait without polling until an Assistant conversation settles, pauses for
+/// approval, emits items past `since`, closes, or `timeout_ms` elapses. With `documents`, `conversation`
+/// applies to every watched tab; an accepted wait stays bound to the selected conversation.
 #[derive(Default, Deserialize)]
 pub(crate) struct AssistantWait {
     pub document: Option<IdOrName>,
     pub documents: Option<Vec<IdOrName>>,
+    #[serde(default)]
+    pub conversation: Option<ConversationParam>,
     pub since: Option<u64>,
     pub timeout_ms: Option<u64>,
     pub limit: Option<usize>,
@@ -665,5 +689,33 @@ mod tests {
         let q: Points<[f64; 2]> = parse(&json!({ "points": many })).unwrap();
         assert_eq!(q.points.len(), MAX_POINTS);
         assert!(parse::<Points<[f64; 3]>>(&json!({"points": [[1, 2]]})).is_err());
+    }
+
+    #[test]
+    fn conversation_param_parses_main_dedicated_and_rejects_other_strings() {
+        for (raw, want) in [
+            (json!({}), None),
+            (json!({"conversation": null}), None),
+            (json!({"conversation": "main"}), Some(ConversationParam::Main)),
+            (json!({"conversation": "dedicated"}), Some(ConversationParam::Dedicated)),
+        ] {
+            let r: AssistantRead = parse(&raw).unwrap();
+            assert_eq!(r.conversation, want);
+            let st: AssistantStop = parse(&raw).unwrap();
+            assert_eq!(st.conversation, want);
+            let rs: AssistantReset = parse(&raw).unwrap();
+            assert_eq!(rs.conversation, want);
+            let w: AssistantWait = parse(&raw).unwrap();
+            assert_eq!(w.conversation, want);
+            let mut with_prompt = raw.clone();
+            with_prompt["prompt"] = json!("hi");
+            let s: AssistantSend = parse(&with_prompt).unwrap();
+            assert_eq!(s.conversation, want);
+        }
+        assert!(parse::<AssistantRead>(&json!({"conversation": "other"})).is_err());
+        assert!(parse::<AssistantSend>(&json!({"prompt": "hi", "conversation": "MAIN"})).is_err());
+        assert!(parse::<AssistantStop>(&json!({"conversation": "bg"})).is_err());
+        assert!(parse::<AssistantReset>(&json!({"conversation": "dedicated_chat"})).is_err());
+        assert!(parse::<AssistantWait>(&json!({"conversation": 1})).is_err());
     }
 }

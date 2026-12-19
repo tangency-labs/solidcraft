@@ -1,0 +1,86 @@
+{
+  "en": {
+    "ui.agent_chat_open_dedicated": "+ Dedicated",
+    "ui.agent_chat_open_dedicated_tip": "Open a dedicated assistant for this tab alongside the main shared assistant",
+    "ui.agent_chat_view_main": "Main",
+    "ui.agent_chat_view_main_busy": "Main (working)",
+    "ui.agent_chat_view_main_tip": "Switch panel view to the main shared assistant",
+    "ui.agent_chat_view_dedicated": "Dedicated (this tab)",
+    "ui.agent_chat_view_dedicated_tip": "Switch panel view to this tab's dedicated assistant",
+    "ui.agent_chat_close_dedicated_tip": "Close this tab's dedicated assistant",
+    "ui.agent_chat_dedicated_locked_banner": "This tab is write-locked by its dedicated assistant. Main can only inspect it read-only until the dedicated assistant is closed.",
+    "ui.agent_chat_many_dedicated_warning": "{count} dedicated tab assistants are active simultaneously. Close unused ones to save resources."
+  },
+  "fr": {
+    "ui.agent_chat_open_dedicated": "+ Dédié",
+    "ui.agent_chat_open_dedicated_tip": "Ouvrir un assistant dédié pour cet onglet en parallèle de l'assistant principal partagé",
+    "ui.agent_chat_view_main": "Principal",
+    "ui.agent_chat_view_main_busy": "Principal (en cours)",
+    "ui.agent_chat_view_main_tip": "Afficher l'assistant principal partagé",
+    "ui.agent_chat_view_dedicated": "Dédié (cet onglet)",
+    "ui.agent_chat_view_dedicated_tip": "Afficher l'assistant dédié de cet onglet",
+    "ui.agent_chat_close_dedicated_tip": "Fermer l'assistant dédié de cet onglet",
+    "ui.agent_chat_dedicated_locked_banner": "Cet onglet est verrouillé en écriture par son assistant dédié. L'assistant principal peut seulement l'inspecter en lecture seule tant que l'assistant dédié est ouvert.",
+    "ui.agent_chat_many_dedicated_warning": "{count} assistants dédiés d'onglet sont actifs simultanément. Fermez ceux qui sont inutilisés pour économiser des ressources."
+  },
+  "ar": {
+    "ui.agent_chat_open_dedicated": "+ مخصص",
+    "ui.agent_chat_open_dedicated_tip": "افتح مساعدًا مخصصًا لهذا التبويب إلى جانب المساعد الرئيسي المشترك",
+    "ui.agent_chat_view_main": "الرئيسي",
+    "ui.agent_chat_view_main_busy": "الرئيسي (يعمل)",
+    "ui.agent_chat_view_main_tip": "بدّل عرض اللوحة إلى المساعد الرئيسي المشترك",
+    "ui.agent_chat_view_dedicated": "مخصص (هذا التبويب)",
+    "ui.agent_chat_view_dedicated_tip": "بدّل عرض اللوحة إلى المساعد المخصص لهذا التبويب",
+    "ui.agent_chat_close_dedicated_tip": "أغلق المساعد المخصص لهذا التبويب",
+    "ui.agent_chat_dedicated_locked_banner": "هذا التبويب مقفل عن الكتابة بواسطة مساعده المخصص. يمكن للمساعد الرئيسي فحصه للقراءة فقط حتى يُغلق المساعد المخصص.",
+    "ui.agent_chat_many_dedicated_warning": "يعمل {count} من مساعدي التبويبات المخصصين في الوقت نفسه. أغلق غير المستخدم منها لتوفير الموارد."
+  },
+  "he": {
+    "ui.agent_chat_open_dedicated": "+ ייעודי",
+    "ui.agent_chat_open_dedicated_tip": "פתח עוזר ייעודי ללשונית זו לצד העוזר הראשי המשותף",
+    "ui.agent_chat_view_main": "ראשי",
+    "ui.agent_chat_view_main_busy": "ראשי (עובד)",
+    "ui.agent_chat_view_main_tip": "החלף את תצוגת החלונית לעוזר הראשי המשותף",
+    "ui.agent_chat_view_dedicated": "ייעודי (לשונית זו)",
+    "ui.agent_chat_view_dedicated_tip": "החלף את תצוגת החלונית לעוזר הייעודי של לשונית זו",
+    "ui.agent_chat_close_dedicated_tip": "סגור את העוזר הייעודי של לשונית זו",
+    "ui.agent_chat_dedicated_locked_banner": "לשונית זו נעולה לכתיבה על ידי העוזר הייעודי שלה. העוזר הראשי יכול לבדוק אותה לקריאה בלבד עד לסגירת העוזר הייעודי.",
+    "ui.agent_chat_many_dedicated_warning": "{count} עוזרי לשונית ייעודיים פעילים במקביל. סגור את אלה שאינם בשימוש כדי לחסוך במשאבים."
+  },
+  "ja": {
+    "ui.agent_chat_open_dedicated": "+ 専用",
+    "ui.agent_chat_open_dedicated_tip": "共有メイン アシスタントと並行して、このタブ専用のアシスタントを開きます",
+    "ui.agent_chat_view_main": "メイン",
+    "ui.agent_chat_view_main_busy": "メイン (処理中)",
+    "ui.agent_chat_view_main_tip": "パネル表示を共有メイン アシスタントに切り替えます",
+    "ui.agent_chat_view_dedicated": "専用 (このタブ)",
+    "ui.agent_chat_view_dedicated_tip": "パネル表示をこのタブの専用アシスタントに切り替えます",
+    "ui.agent_chat_close_dedicated_tip": "このタブの専用アシスタントを閉じます",
+    "ui.agent_chat_dedicated_locked_banner": "このタブは専用アシスタントによって書き込みロックされています。専用アシスタントが閉じられるまで、メインは読み取り専用の検査のみ可能です。",
+    "ui.agent_chat_many_dedicated_warning": "{count} 個の専用タブ アシスタントが同時に稼働しています。リソースを節約するため、未使用のものを閉じてください。"
+  },
+  "vi": {
+    "ui.agent_chat_open_dedicated": "+ Riêng",
+    "ui.agent_chat_open_dedicated_tip": "Mở trợ lý riêng cho thẻ này song song với trợ lý chính dùng chung",
+    "ui.agent_chat_view_main": "Chính",
+    "ui.agent_chat_view_main_busy": "Chính (đang chạy)",
+    "ui.agent_chat_view_main_tip": "Chuyển chế độ xem bảng điều khiển sang trợ lý chính dùng chung",
+    "ui.agent_chat_view_dedicated": "Riêng (thẻ này)",
+    "ui.agent_chat_view_dedicated_tip": "Chuyển chế độ xem bảng điều khiển sang trợ lý riêng của thẻ này",
+    "ui.agent_chat_close_dedicated_tip": "Đóng trợ lý riêng của thẻ này",
+    "ui.agent_chat_dedicated_locked_banner": "Thẻ này đang bị khóa ghi bởi trợ lý riêng của nó. Trợ lý chính chỉ có thể kiểm tra ở chế độ chỉ đọc cho đến khi trợ lý riêng được đóng.",
+    "ui.agent_chat_many_dedicated_warning": "Có {count} trợ lý thẻ riêng đang hoạt động cùng lúc. Hãy đóng những trợ lý không dùng để tiết kiệm tài nguyên."
+  },
+  "zh": {
+    "ui.agent_chat_open_dedicated": "+ 专用",
+    "ui.agent_chat_open_dedicated_tip": "与共享主助手并行打开此标签页的专用助手",
+    "ui.agent_chat_view_main": "主助手",
+    "ui.agent_chat_view_main_busy": "主助手 (运行中)",
+    "ui.agent_chat_view_main_tip": "将面板视图切换回共享主助手",
+    "ui.agent_chat_view_dedicated": "专用 (当前标签页)",
+    "ui.agent_chat_view_dedicated_tip": "将面板视图切换到此标签页的专用助手",
+    "ui.agent_chat_close_dedicated_tip": "关闭此标签页的专用助手",
+    "ui.agent_chat_dedicated_locked_banner": "此标签页已被其专用助手写入锁定。在关闭专用助手之前，主助手仅可进行只读检查。",
+    "ui.agent_chat_many_dedicated_warning": "当前有 {count} 个专用标签页助手同时运行。请关闭未使用的助手以节省资源。"
+  }
+}
