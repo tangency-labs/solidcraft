@@ -3012,6 +3012,14 @@ fn blend_curve3d_g2_meets_the_curvature_of_the_issues_line_and_arc_and_follows_t
     // Its inner control points are the curves' to set.
     let e = s.execute("sketch.move3d", &json!({"wire": id, "index": 2, "by": [0, 0, 1]})).unwrap_err().to_string();
     assert!(e.contains("follows its curves"), "{e}");
+    let e = s.execute("sketch.move", &json!({"entities": [format!("{id}@2")], "spatial": {"translate": [0, 0, 1]}})).unwrap_err().to_string();
+    assert!(e.contains("follows its curves"), "{e}");
+    // A point index past any curve's is refused as no such point, never overflowing.
+    let huge = format!("{id}@18446744073709551615");
+    for params in [json!({"entities": [&huge], "translate": [1, 0]}), json!({"entities": [&huge], "spatial": {"translate": [0, 0, 1]}})] {
+        let e = s.execute("sketch.move", &params).unwrap_err();
+        assert!(!matches!(e, crate::EngineError::Internal(..)), "{e}");
+    }
     // It is saved knowing what it follows.
     let restored = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
     assert_eq!(restored.sketch(sketch).unwrap().wires, s.doc.sketch(sketch).unwrap().wires);

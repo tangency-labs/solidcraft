@@ -1769,7 +1769,11 @@ impl Sketch {
     /// freedoms it says.
     pub fn solve_wires_with(&mut self, hold: Option<&WirePoint>, count: bool) -> WireReport {
         let mut rep = self.solve_wire_constraints(hold, count);
-        rep.blends_kept = self.follow_blends();
+        if self.wires.iter().any(|w| w.blend.is_some()) {
+            rep.blends_kept = self.follow_blends();
+            // A driven dimension measures the blends as they now are.
+            self.measure_driven();
+        }
         rep
     }
 

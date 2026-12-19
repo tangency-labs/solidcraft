@@ -418,7 +418,8 @@ fn a_g1_blend_follows_a_turned_line_and_a_broken_one() {
 /// with it, so for a moment its points are 1, 1, 2, 3, which make no curve; made again from the
 /// lines they are 1, 5/3, 7/3, 3 (a third of the chord of 2 along each tangent), and the move
 /// stands. The same when the 3D solve moves the end (a Fix at x = 1 on the joined ends). A
-/// driven dimension to an inner control point only measures: the blend still follows.
+/// driven dimension to an inner control point only measures: the blend still follows, and the
+/// dimension measures it where it follows to.
 #[test]
 fn a_blend_is_judged_after_it_follows_its_curves() {
     let make = |sk: &mut Sketch| {
@@ -446,4 +447,17 @@ fn a_blend_is_judged_after_it_follows_its_curves() {
     assert!(rep.ok && rep.blends_kept.is_empty(), "{rep:?}");
     assert!(matches(&wire(&sk, &id).fit), "{:?}", wire(&sk, &id).fit);
     assert!(sk.is_following_blend(&id));
+
+    // The driven dimension measures the blend as it follows: with the first line's start fixed
+    // at (−1, 1, 0) the line runs along (1, −1, 0)/√2 into (0, 0, 0), so the control point a
+    // third of the chord of 3 on is (1/√2, −1/√2, 0), √(10 − 3√2) from (3, 0, 0).
+    let mut sk = Sketch::new();
+    let (a, id) = make(&mut sk);
+    let driven = sk.add_wire_dimension(WireConstraintKind::Distance { a: point(&id, 1), b: point(&id, 3), value: 2.0 }, None, true).unwrap();
+    sk.add_wire_constraint(WireConstraintKind::Fix { p: point(&a, 0), at: v(-1.0, 1.0, 0.0), exprs: None }).unwrap();
+    assert!(sk.solve_wires(None).ok);
+    let h = 0.5_f64.sqrt();
+    assert!(near(wire(&sk, &id).fit[1], v(h, -h, 0.0)), "{:?}", wire(&sk, &id).fit);
+    let value = sk.wire_constraints.iter().find(|c| c.id == driven).and_then(|c| c.kind.value()).unwrap();
+    assert!((value - (10.0 - 3.0 * 2.0_f64.sqrt()).sqrt()).abs() < 1e-9, "{value}");
 }
