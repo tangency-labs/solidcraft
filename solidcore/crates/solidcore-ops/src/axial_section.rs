@@ -280,6 +280,26 @@ pub fn holds_axis(
     )
 }
 
+/// Whether [`plane_section`] has a closed-form section of `on` by the plane through `plane_point`
+/// square to `plane_normal` over `extent` within `tol` (the kernel's [`k::has_plane_section`]).
+#[must_use]
+pub fn has_plane_section(
+    on: &Revolved,
+    plane_point: [f64; 3],
+    plane_normal: [f64; 3],
+    extent: &[[f64; 3]],
+    tol: f64,
+) -> bool {
+    let extent: Vec<Vec3> = extent.iter().map(|p| vec(*p)).collect();
+    k::has_plane_section(
+        &surface(on),
+        vec(plane_point),
+        vec(plane_normal),
+        &extent,
+        tol,
+    )
+}
+
 /// Whether the record surface `surface` is one of revolution about the line through `origin`
 /// along `axis` (any length): a cylinder, cone, sphere or torus whose frame's z, or a placed
 /// revolution whose axis mapped by its matrix, is that line (the axis its seam is a profile
@@ -321,6 +341,37 @@ pub fn axial_section<E>(
     let cuts: Vec<Vec3> = cuts.iter().map(|p| vec(*p)).collect();
     let extent: Vec<Vec3> = extent.iter().map(|p| vec(*p)).collect();
     let made = k::axial_section(
+        &surface(on),
+        vec(plane_point),
+        vec(plane_normal),
+        &extent,
+        tol,
+        &cuts,
+        |p| on_face(p.to_array()),
+    )?;
+    Ok(made.map(|pieces| pieces.into_iter().map(piece).collect()))
+}
+
+/// The closed-form section of a face on `on` by the plane through `plane_point` square to
+/// `plane_normal` over `extent` within `tol` (the kernel's [`k::plane_section`]): everything
+/// [`axial_section`] covers plus circles for cylinders, cones and tori cut square to their axis
+/// and spheres at any offset, and lines for non-parallel planes.
+///
+/// # Errors
+///
+/// `on_face`'s error.
+pub fn plane_section<E>(
+    on: &Revolved,
+    plane_point: [f64; 3],
+    plane_normal: [f64; 3],
+    extent: &[[f64; 3]],
+    tol: f64,
+    cuts: &[[f64; 3]],
+    mut on_face: impl FnMut([f64; 3]) -> Result<bool, E>,
+) -> Result<Option<Vec<AxialPiece>>, E> {
+    let cuts: Vec<Vec3> = cuts.iter().map(|p| vec(*p)).collect();
+    let extent: Vec<Vec3> = extent.iter().map(|p| vec(*p)).collect();
+    let made = k::plane_section(
         &surface(on),
         vec(plane_point),
         vec(plane_normal),

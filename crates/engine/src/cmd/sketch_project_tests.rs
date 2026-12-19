@@ -2021,6 +2021,62 @@ fn a_noisy_mesh_section_keeps_its_outlines_closed() {
     }
 }
 
+/// Fit Curves to Mesh Section on a solid box with four vertical fillets closes cleanly: every
+/// corner arc meets its tangent lines at the exact tangent points, forming a closed profile
+/// (#34571).
+#[test]
+fn fit_section_of_a_four_filleted_box_is_closed() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 80, "width": 60, "height": 20, "body_name": "B"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 10], [80, 0, 10], [80, 60, 10], [0, 60, 10]], "radius": 5}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S"}));
+    run(&mut s, "sketch.fit_curves_to_section", json!({"body": "B"}));
+    let si = run(&mut s, "sketch.inspect", json!({"sketch": "S"}));
+    let curves = si["curves"].as_array().unwrap();
+    let lines = curves.iter().filter(|c| c["type"] == "line").count();
+    let arcs = curves.iter().filter(|c| c["type"] == "arc").count();
+    assert_eq!((lines, arcs, curves.len()), (4, 4, 8), "{si}");
+    assert!(ends_meet(&si), "every line and arc end must meet its neighbour: {si}");
+    let profiles = si["profiles"].as_array().unwrap();
+    assert_eq!(profiles.len(), 1, "section must form one closed profile: {si}");
+    let want_area = 80.0 * 60.0 - (4.0 - std::f64::consts::PI) * 25.0;
+    let area = profiles[0]["area_mm2"].as_f64().unwrap();
+    assert!((area - want_area).abs() < 1e-9, "area {area} vs {want_area}: {si}");
+    // Every arc end lands on its exact tangent point, not pulled inward along the arc.
+    let exact_corners = [
+        ([5.0, 5.0], [0.0, 5.0], [5.0, 0.0]),
+        ([5.0, 55.0], [5.0, 60.0], [0.0, 55.0]),
+        ([75.0, 5.0], [75.0, 0.0], [80.0, 5.0]),
+        ([75.0, 55.0], [80.0, 55.0], [75.0, 60.0]),
+    ];
+    for (want_c, want_a, want_b) in exact_corners {
+        let found = curves.iter().any(|c| {
+            c["type"] == "arc"
+                && (at(&c["center_at"])[0] - want_c[0]).det_hypot(at(&c["center_at"])[1] - want_c[1]) < 1e-9
+                && (c["radius"].as_f64().unwrap() - 5.0).abs() < 1e-9
+                && (at(&c["start_at"])[0] - want_a[0]).det_hypot(at(&c["start_at"])[1] - want_a[1]) < 1e-9
+                && (at(&c["end_at"])[0] - want_b[0]).det_hypot(at(&c["end_at"])[1] - want_b[1]) < 1e-9
+        });
+        assert!(found, "missing exact corner arc centred at {want_c:?}: {si}");
+    }
+
+    // Solid mount (4 vertical fillets, cylindrical boss and 3 vertical holes): exact to 1e-9.
+    let mut m = Session::default();
+    mount(&mut m);
+    for z in [0.0, 6.0, 12.0] {
+        let si = fit_section_at(&mut m, "Mount", z);
+        if z > 0.0 && z < 12.0 {
+            assert_plate_section(&si, 1e-9);
+        } else {
+            let curves = si["curves"].as_array().unwrap();
+            let profiles = si["profiles"].as_array().unwrap();
+            assert!(curves.len() >= 11, "solid mount at z = {z} must keep its outline and holes: {si}");
+            assert!(profiles.len() >= 4, "solid mount at z = {z} must keep closed profiles: {si}");
+            assert!(ends_meet(&si), "solid mount at z = {z} must stay closed: {si}");
+        }
+    }
+}
+
 /// A prism of radius 7 and 30 mm tall with `n` sides, as a mesh without normals: its sides, a
 /// quad of two triangles each, and a fan at each end.
 fn prism(n: u32) -> Session {

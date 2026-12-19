@@ -43,6 +43,10 @@ impl SurfaceAxes for Solidcore {
         pieces(sk::revolved_face_section(body, face, plane))
     }
 
+    fn plane_face_section(&self, body: &Body, face: usize, plane: &Plane) -> Result<Option<Vec<AxialPiece>>> {
+        pieces(sk::plane_face_section(body, face, plane))
+    }
+
     fn weld_section_ends(&self, body: &Body, found: &mut [AxialPiece]) {
         let mut welded: Vec<ops::AxialPiece> = found.iter().copied().map(ops_piece).collect();
         sk::weld_section_ends(body, &mut welded);
