@@ -232,7 +232,10 @@ fn clear_default_place(s: &Session, d: &Drawing, table: &mut SheetTable) {
         return;
     }
     let Some(sheet) = d.sheets.iter().find(|one| one.id == table.sheet) else { return };
-    let Ok(room) = Room::on(sheet, ADD) else { return };
+    // The sheet as it is drawn: on an explicit-ASME sheet the zone strip moves the drawing space
+    // and the title block in, as the inspect reply above reads them.
+    let Ok(sheet) = d.resolved_sheet(sheet) else { return };
+    let Ok(room) = Room::on(&sheet, ADD) else { return };
     let fonts = PaperFonts::new(&d.font, &d.language, true);
     let others: Vec<Aabb2> = d
         .tables
