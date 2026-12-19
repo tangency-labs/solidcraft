@@ -19,6 +19,11 @@ impl Form {
     ) -> Result<()> {
         let mut next = self.surface_extrusion_candidate(state, faces, edges, displacement, checkpoint, true)?;
         let mut gesture = next.extrusion.take().ok_or_else(|| error("missing surface extrusion gesture"))?;
+        // The candidate checked and renumbered its frozen points; only rebinding Match, always on a
+        // hierarchy, can still move them.
+        if next.hierarchy.is_some() {
+            self.check_frozen(&next.cage, next.hierarchy.as_ref(), None)?;
+        }
         // Preserve staged objects, authoring frame, tool state and the live
         // draft identity. The fresh candidate owns only the edited source.
         let mut candidate = self.clone();
