@@ -199,12 +199,18 @@ pub fn origin_frame(st: &ModelState, at: Vec3, dir: Vec3, carry: Option<&crate::
         return Err(DocError::Invalid("the origin reference needs a finite hole point".into()));
     }
     let b = body_for(st, at, &[])?.ok_or_else(|| DocError::Invalid("no body at the hole for its origin reference".into()))?;
-    // (a hole replayed in its own opening finds no flat face at `at`, and was placed square to
-    // its face when it was made)
-    if let Some((_, _, normal)) = flat_face(b, at, down, &[])?
-        && normal.dot(down).abs() < 1.0 - 1e-9
-    {
-        return Err(DocError::Invalid("the origin reference needs the drill square to the face: tilt the hole or pick edges instead".into()));
+    // (a hole replayed in its own opening finds no face at `at` at all, while a point on a face
+    // the drill runs along finds that face but no flat face it enters: that one is refused)
+    let square = || DocError::Invalid("the origin reference needs the drill square to the face: tilt the hole or pick edges instead".into());
+    match flat_face(b, at, down, &[])? {
+        Some((_, _, normal)) if normal.dot(down).abs() < 1.0 - 1e-9 => return Err(square()),
+        Some(_) => {}
+        None => {
+            let tol = (b.body.size().max(1e-9) * 1e-4).max(1e-6);
+            if nearest_exact_face(b, at)?.is_some_and(|(d, _)| d <= tol) {
+                return Err(square());
+            }
+        }
     }
     let [x, y] = offset_axes_turned(down, carry)?;
     let lift = solidcraft_kernel::affine::distance_along(origin.into(), down.into(), at.into());

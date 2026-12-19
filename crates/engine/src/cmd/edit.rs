@@ -2705,6 +2705,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             s.flush_deferred_edits();
         }
         nf.param_names = matching_input_names(s, &f, &nf);
+        keep_datum_frames(&f.kind, &mut nf.kind);
         if nf.param_names.iter().any(String::is_empty) {
             for (slot, fresh) in nf.param_names.iter_mut().filter(|name| name.is_empty()).zip(s.doc.free_d_names()) {
                 *slot = fresh;
@@ -4127,6 +4128,24 @@ fn input_names_read_model(f: &Feature) -> bool {
     }
 }
 
+/// The frame a Move into a placed component gave a hole's, cylinder's or cone's origin and axis
+/// references (`datum_frame`) is kept through an edit that names the same datums: the command
+/// that sends them back cannot carry it, and without it the feature would leave its place.
+fn keep_datum_frames(old: &FeatureKind, new: &mut FeatureKind) {
+    let (FeatureKind::Hole { references: before, .. }
+    | FeatureKind::Cylinder { references: before, .. }
+    | FeatureKind::Cone { references: before, .. }) = old
+    else {
+        return;
+    };
+    let (FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. }) = new else {
+        return;
+    };
+    for r in references.iter_mut().filter(|r| r.datum.is_some() && r.datum_frame.is_none()) {
+        r.datum_frame = before.iter().find(|b| b.datum == r.datum).and_then(|b| b.datum_frame);
+    }
+}
+
 /// Whether a reference edge of `f` other than a datum has no stored name: a datum has none to
 /// recover, and is keyed by what it is ([`input_keys`]).
 fn missing_edge_name(f: &Feature, refs: &[solidcraft_doc::HoleReference]) -> bool {
@@ -5393,6 +5412,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         }
         *corners = saved;
     }
+    keep_datum_frames(&old.kind, &mut new.kind);
     let mut param_names = matching_input_names(s, &old, &new);
     for (i, name) in param_names.iter_mut().enumerate() {
         if name.is_empty() {

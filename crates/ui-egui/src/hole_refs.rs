@@ -628,6 +628,12 @@ pub(crate) fn references_now(s: &Session, at: Vec3, dir: Option<Vec3>, reference
     out
 }
 
+/// The frame a Move into a placed component gave the datum references of `refs`, which the
+/// feature is placed in ([`HoleReference::datum_frame`]).
+fn carried(refs: &[HoleReference]) -> Option<&solidcraft_engine::doc::Mat> {
+    refs.iter().find_map(|r| r.datum_frame.as_ref())
+}
+
 /// Where saved references `refs` that name the origin or an axis put a hole at about `at`,
 /// drilled along `dir`, with their values worked out now; `None` where they place nothing.
 fn datum_place(s: &Session, at: Vec3, dir: Vec3, refs: &[HoleReference], names: &[String]) -> Option<Vec3> {
@@ -641,10 +647,10 @@ fn datum_place(s: &Session, at: Vec3, dir: Vec3, refs: &[HoleReference], names: 
             Some(o) => [length(&o.x)?, length(&o.y)?],
             None => [0.0, 0.0],
         };
-        return solidcraft_engine::doc::hole_reference::origin_frame(&st, at, dir, None).ok()?.place(offset).ok();
+        return solidcraft_engine::doc::hole_reference::origin_frame(&st, at, dir, r.datum_frame.as_ref()).ok()?.place(offset).ok();
     }
     let distances: Option<Vec<f64>> = refs.iter().map(|r| length(&r.distance)).collect();
-    let lines = solidcraft_engine::doc::hole_reference::line_refs(refs, names, None);
+    let lines = solidcraft_engine::doc::hole_reference::line_refs(refs, names, carried(refs));
     solidcraft_engine::doc::hole_reference::reference_frame_with(&st, at, dir, &lines, false).ok()?.place(at, &distances?).ok()
 }
 
@@ -664,15 +670,18 @@ fn keep_up(s: &Session, d: &mut Dialog) {
     if let [r] = kept.as_mut_slice()
         && r.datum == Some(solidcraft_engine::doc::HoleDatum::Origin)
     {
-        let Ok(frame) = solidcraft_engine::doc::hole_reference::origin_frame(&st, p, dir, None) else { return };
+        let Ok(frame) = solidcraft_engine::doc::hole_reference::origin_frame(&st, p, dir, r.datum_frame.as_ref()) else { return };
         let [x, y] = frame.offset_of(p);
-        r.circle = Some(solidcraft_engine::doc::CircleOffset { x: x.to_string().into(), y: y.to_string().into() });
+        // measured in mm: written with its unit, so a design in inches reads it as measured
+        let (x, y) = (crate::length_input::model(&s.doc, x), crate::length_input::model(&s.doc, y));
+        r.circle = Some(solidcraft_engine::doc::CircleOffset { x: x.into(), y: y.into() });
     } else {
-        let lines = solidcraft_engine::doc::hole_reference::line_refs(&kept, &names, None);
+        let carry = carried(&kept).copied();
+        let lines = solidcraft_engine::doc::hole_reference::line_refs(&kept, &names, carry.as_ref());
         let Ok(frame) = solidcraft_engine::doc::hole_reference::reference_frame_with(&st, p, dir, &lines, false) else { return };
         let ds = frame.distances(p);
         for (r, d) in kept.iter_mut().zip(ds) {
-            r.distance = d.to_string().into();
+            r.distance = crate::length_input::model(&s.doc, d).into();
         }
     }
     if let Some(refs) = refs_mut(d) {
