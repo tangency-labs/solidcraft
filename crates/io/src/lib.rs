@@ -2398,8 +2398,8 @@ fn same_moved_point(p: [f64; 3], q: [f64; 3], m: &solidcraft_doc::Mat, eps: f64)
 
 fn same_moved_vector(u: [f64; 3], v: [f64; 3], m: &solidcraft_doc::Mat) -> bool {
     let target = Vec3::new(v[0], v[1], v[2]);
-    let tol = 1e-6 * target.dist(Vec3::ZERO).max(1.0);
-    solidcraft_doc::apply_vector(m, Vec3::new(u[0], u[1], u[2])).dist(target) <= tol
+    let len = target.dist(Vec3::ZERO);
+    len.is_finite() && solidcraft_doc::apply_vector(m, Vec3::new(u[0], u[1], u[2])).dist(target) <= 1e-6 * len.max(1e-12)
 }
 
 fn same_moved_frame(
@@ -2415,9 +2415,9 @@ fn same_moved_homogeneous(h: [f64; 4], k: [f64; 4], m: &solidcraft_doc::Mat, eps
     let (wa, wb) = (h[3], k[3]);
     wa.is_finite()
         && wb.is_finite()
-        && wa != 0.0
-        && wb != 0.0
-        && (wa - wb).abs() <= 1e-9
+        && wa > 0.0
+        && wb > 0.0
+        && (wa - wb).abs() <= 1e-9 * wa.max(wb)
         && same_moved_point([h[0] / wa, h[1] / wa, h[2] / wa], [k[0] / wb, k[1] / wb, k[2] / wb], m, eps)
 }
 
@@ -2519,10 +2519,9 @@ fn same_curve(
         (C::RationalSpline { knots: ka, homogeneous: pa }, C::RationalSpline { knots: kb, homogeneous: pb }) => {
             same_knots(ka, kb) && pa.len() == pb.len() && pa.iter().zip(pb).all(|(h, k)| same_moved_homogeneous(*h, *k, m, eps))
         }
-        (
-            C::SurfaceIntersection { surfaces: sa, leader: la, tolerance: ta },
-            C::SurfaceIntersection { surfaces: sb, leader: lb, tolerance: tb },
-        ) => (ta - tb).abs() <= 1e-9 && same_surface(&sa[0], &sb[0], m, eps) && same_surface(&sa[1], &sb[1], m, eps) && same_curve(la, lb, m, eps),
+        (C::SurfaceIntersection { surfaces: sa, leader: la, tolerance: ta }, C::SurfaceIntersection { surfaces: sb, leader: lb, tolerance: tb }) => {
+            (ta - tb).abs() <= 1e-9 && same_surface(&sa[0], &sb[0], m, eps) && same_surface(&sa[1], &sb[1], m, eps) && same_curve(la, lb, m, eps)
+        }
         _ => false,
     }
 }
@@ -5175,13 +5174,7 @@ mod tests {
         assert_eq!(same_meshes, 1, "the same spline solid moved shares the leader's mesh");
         let ((diff_stl, _), diff_meshes) = export(26.0);
         assert_eq!(diff_meshes, 2, "moved spline control points are not the leader moved: the copy is meshed on its own");
-        let copy_max_y = read_stl(&diff_stl)
-            .unwrap()
-            .into_iter()
-            .flatten()
-            .filter(|p| p[0] > 40.0)
-            .map(|p| p[1])
-            .fold(f32::NEG_INFINITY, f32::max);
+        let copy_max_y = read_stl(&diff_stl).unwrap().into_iter().flatten().filter(|p| p[0] > 40.0).map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
         assert!(copy_max_y > 22.0, "the reshaped spline copy exports its outward side (max_y = {copy_max_y})");
     }
 
@@ -5232,13 +5225,8 @@ mod tests {
         assert_eq!(same_meshes, 1, "the same inward arc solid moved shares the leader's mesh");
         let ((flipped_stl, _), flipped_meshes) = export(true);
         assert_eq!(flipped_meshes, 2, "an outward arc with the same radius is not the leader moved: the copy is meshed on its own");
-        let copy_max_y = read_stl(&flipped_stl)
-            .unwrap()
-            .into_iter()
-            .flatten()
-            .filter(|p| p[0] > 40.0)
-            .map(|p| p[1])
-            .fold(f32::NEG_INFINITY, f32::max);
+        let copy_max_y =
+            read_stl(&flipped_stl).unwrap().into_iter().flatten().filter(|p| p[0] > 40.0).map(|p| p[1]).fold(f32::NEG_INFINITY, f32::max);
         assert!(copy_max_y > 24.0, "the outward arc copy exports its outward side (max_y = {copy_max_y})");
     }
 
