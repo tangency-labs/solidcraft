@@ -349,6 +349,8 @@ pub struct KicadPad {
     /// `(drill … (offset dx dy))`. The hole stays at `at`.
     pub offset: [f64; 2],
     pub roundrect_ratio: f64,
+    /// A trapezoid pad's `(rect_delta dx dy)`: how much each pair of opposite sides is skewed.
+    pub rect_delta: [f64; 2],
 }
 
 /// A polyline of a schematic or copper object in its containing frame.
@@ -553,12 +555,17 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
     let general = field(&root, "general");
     // Vias are tented on both sides unless the board says otherwise (KiCad's default).
     let tented = field(&root, "setup").map_or([true, true], |setup| tenting(setup, [true, true]));
-    let thickness = general
-        .and_then(|g| field(g, "thickness"))
-        .and_then(|e| numbers(e, 1).ok())
-        .and_then(|n| n.first().copied())
-        .filter(|v| (BOARD_THICKNESS_MIN_MM..=BOARD_THICKNESS_MAX_MM).contains(v))
-        .unwrap_or(1.6);
+    let stated_thickness = general.and_then(|g| field(g, "thickness"));
+    let read_thickness = stated_thickness.and_then(|e| numbers(e, 1).ok()).and_then(|n| n.first().copied());
+    let thickness = read_thickness.filter(|v| (BOARD_THICKNESS_MIN_MM..=BOARD_THICKNESS_MAX_MM).contains(v)).unwrap_or(1.6);
+    // A thickness the board states but the import does not believe is replaced, and says so.
+    let thickness_note = match (stated_thickness, read_thickness) {
+        (Some(_), Some(v)) if thickness != v => {
+            Some(format!("the board's thickness {v} mm is outside {BOARD_THICKNESS_MIN_MM} to {BOARD_THICKNESS_MAX_MM} mm, so 1.6 mm is used"))
+        }
+        (Some(_), None) => Some("the board's thickness could not be read, so 1.6 mm is used".to_string()),
+        _ => None,
+    };
 
     let color = options.color.map(|c| [c[0] as f32 / 255.0, c[1] as f32 / 255.0, c[2] as f32 / 255.0]).unwrap_or(DEFAULT_BOARD_COLOR);
     let mut board = KicadBoard {
@@ -749,6 +756,8 @@ pub fn parse_kicad_board_with(bytes: &[u8], file: &str, options: KicadOptions) -
     if let Some(warning) = unmodelled.warning() {
         board.warnings.push(warning);
     }
+    board.warnings.extend(approximated_pad_warnings(&board));
+    board.warnings.extend(thickness_note);
     collect_embedded_files(&root, &mut board.embedded_files, &mut board.warnings);
     board.inner_layers = inner_layer_depths(&root, &board);
     expand_text_variables(&mut board, &root);
@@ -4659,6 +4668,32 @@ impl UnmodelledText {
     }
 }
 
+/// One warning for each kind of pad the import draws as a plain rectangle of its size, with how
+/// many there are: a trapezoid with skewed sides, a custom pad (its own shapes are not read), or a
+/// shape this import does not know.
+fn approximated_pad_warnings(board: &KicadBoard) -> Vec<String> {
+    let (mut trapezoid, mut custom, mut other) = (0usize, 0usize, 0usize);
+    for pad in board.footprints.iter().flat_map(|f| &f.pads) {
+        match pad.shape.to_ascii_lowercase().as_str() {
+            "circle" | "rect" | "oval" | "roundrect" => {}
+            "trapezoid" if pad.rect_delta.iter().all(|d| d.abs() < 1e-9) => {}
+            "trapezoid" => trapezoid += 1,
+            "custom" => custom += 1,
+            _ => other += 1,
+        }
+    }
+    let line = |n: usize, kind: &str| {
+        (n > 0).then(|| {
+            format!(
+                "{n} {kind} pad{} drawn as a plain rectangle of {} size",
+                if n == 1 { " is" } else { "s are" },
+                if n == 1 { "its" } else { "their" }
+            )
+        })
+    };
+    [line(trapezoid, "trapezoid"), line(custom, "custom"), line(other, "other-shaped")].into_iter().flatten().collect()
+}
+
 fn parse_footprint(
     expr: &Expr<'_>,
     model_count: &mut usize,
@@ -4844,7 +4879,8 @@ fn parse_pad(expr: &Expr<'_>) -> std::result::Result<KicadPad, String> {
         .and_then(|n| n.first().copied())
         .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 0.5)
         .unwrap_or(0.0);
-    Ok(KicadPad { at: [x, y, angle], size: [sx, sy], kind, shape, layers, drill, offset, roundrect_ratio })
+    let rect_delta = field(expr, "rect_delta").and_then(|e| numbers(e, 2).ok()).and_then(|n| Some([*n.first()?, *n.get(1)?])).unwrap_or([0.0, 0.0]);
+    Ok(KicadPad { at: [x, y, angle], size: [sx, sy], kind, shape, layers, drill, offset, roundrect_ratio, rect_delta })
 }
 
 fn numeric_atoms(expr: &Expr<'_>) -> Option<Vec<f64>> {
