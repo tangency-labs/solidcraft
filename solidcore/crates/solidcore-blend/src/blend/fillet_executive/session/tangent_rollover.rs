@@ -66,7 +66,7 @@ use crate::surface::surface::Surface;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::face::p1 as face_p1;
 use crate::topology::face::p4 as face_p4;
-use crate::topology::{edge, Brep, EdgeId, FaceId, FaceuseId, VertexId};
+use crate::topology::{edge, Brep, EdgeId, FaceId, VertexId};
 
 const OP: &str = "blend::fillet_executive::session::tangent_rollover";
 
@@ -936,9 +936,9 @@ pub(super) fn contact_at(
 }
 
 /// Whether an end section's contact `uv` on rail `rail`, rolled onto `face`, lies off the face
-/// only by the turn of a tangent edge: a certified lower bound of its distance from the face is
-/// at most the ball's radius times the tangent of the roll-over's angle budget
-/// (`inputs.tangency`), and the body's tolerance. At an end of its edge the round ends on the
+/// only by the turn of a tangent edge: a point of the face, as trimmed, lies within the ball's
+/// radius times the tangent of the roll-over's angle budget (`inputs.tangency`), and the body's
+/// tolerance ([`face_within`]). At an end of its edge the round ends on the
 /// end face, which trims the rolled rail there; a face beyond turned from the face the round
 /// rolls off by up to that angle puts the end contact that far past its own end (a leg's
 /// strip and the loft beside it, a quarter of a degree apart, meeting the floor). The rail as
@@ -949,7 +949,7 @@ pub(super) fn contact_at(
 #[allow(clippy::too_many_arguments)]
 fn end_contact_beside(
     k: &Kernel,
-    target: &Brep,
+    target: &mut Brep,
     solver: &SolverObject,
     inputs: &Inputs,
     rail: usize,
@@ -965,9 +965,50 @@ fn end_contact_beside(
     if !want.is_finite() {
         return Ok(false);
     }
-    let lower =
-        crate::query::distance_bound::face_distance_lower_bound(k, target, face, contact, want)?;
-    Ok(lower <= want)
+    face_within(k, target, face, contact, want)
+}
+
+/// Whether a point of `face` (of the face as trimmed, not only of its surface) lies within
+/// `want` of `p`. The certified lower bound of the distance over the surface's box
+/// ([`crate::query::distance_bound::face_distance_lower_bound`]) only rejects: a contact over
+/// a hole in the face, or past its trims, can bound zero there. A point is near only with a
+/// witness on the face itself: the surface's foot from `p` within `want` of it and classified
+/// in the face or on its boundary ([`point_on_face`]), or the nearest point of one of the
+/// face's edges within `want`.
+///
+/// # Errors
+/// Those of the bound, the lookups, the drop, the classification and the edge solves.
+fn face_within(k: &Kernel, target: &mut Brep, face: FaceId, p: Point3, want: f64) -> Result<bool> {
+    let lower = crate::query::distance_bound::face_distance_lower_bound(k, target, face, p, want)?;
+    if lower.is_nan() || lower > want {
+        return Ok(false);
+    }
+    if let Some(surface) = crate::topology::face::p2::surface(target, face)? {
+        let surface = surface.clone_for_evaluation()?;
+        let face_domain = crate::topology::face::p2::uv_domain(target, face)?;
+        let domain = surface.natural_uv_domain_with_nurb(k)?;
+        let tolerance = target.tolerance();
+        if point_on_face(
+            k,
+            target,
+            face,
+            &surface,
+            &face_domain,
+            &domain,
+            p,
+            want,
+            tolerance,
+            false,
+        )? {
+            return Ok(true);
+        }
+    }
+    for e in crate::topology::face::p4::edges(target, face, None, false, None)? {
+        if crate::query::edge::closest_point(k, target, e, p)?.is_some_and(|c| c.distance <= want) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `surface` continues past its box as itself, exactly: a plane, cone, sphere or torus
@@ -1250,6 +1291,8 @@ fn rails_wholly_past(
     // a trial rolling onto an edge runs on a copy: its classifications build edge uses' UV trims
     let mut copy: Option<Brep> = None;
     let mut out = none;
+    // both sides carried in one trial already: the trial of the pair after is not run again
+    let mut pair_carried = false;
     for (rail, (slot, found)) in out.iter_mut().zip(&sides.candidates).enumerate() {
         if sides.wholly_off.get(rail) != Some(&true) {
             continue;
@@ -1299,12 +1342,13 @@ fn rails_wholly_past(
                     if let Some(slot) = out.get_mut(rail) {
                         *slot = Some(rollover);
                     }
+                    pair_carried = trial.iter().all(Option::is_some);
                     break;
                 }
             }
         }
     }
-    if out.iter().all(Option::is_some) {
+    if out.iter().all(Option::is_some) && !pair_carried {
         let on: &mut Brep = if out.iter().flatten().any(|r| r.onto_edge) {
             copy_of(&mut copy, target)?
         } else {
@@ -1628,7 +1672,7 @@ fn sides_wholly_off(
 /// Those of the evaluation and the distance bound.
 fn end_on_far_edge(
     k: &Kernel,
-    target: &Brep,
+    target: &mut Brep,
     solver: &SolverObject,
     inputs: &Inputs,
     rail: usize,
@@ -1645,10 +1689,7 @@ fn end_on_far_edge(
         return Ok(false);
     }
     for r in candidates.iter().filter(|r| !r.onto_edge) {
-        let lower = crate::query::distance_bound::face_distance_lower_bound(
-            k, target, r.face, contact, want,
-        )?;
-        if lower <= want {
+        if face_within(k, target, r.face, contact, want)? {
             return Ok(true);
         }
     }
@@ -1711,26 +1752,6 @@ fn onto_edge_roll(
     )))
 }
 
-/// The use of `face` whose side is a void region (the side its outward normal points to).
-///
-/// # Errors
-/// Those of the topology queries.
-fn void_faceuse(target: &Brep, face: FaceId) -> Result<Option<FaceuseId>> {
-    let (first, mate) = crate::topology::face::p2::faceuses(target, face)?;
-    for faceuse in [first, mate].into_iter().flatten() {
-        let Some(shell) = target.faceuse(faceuse)?.shell else {
-            continue;
-        };
-        let Some(region) = crate::topology::shell::shell_region(target, shell)? else {
-            continue;
-        };
-        if target.region(region)?.is_void() != 0 {
-            return Ok(Some(faceuse));
-        }
-    }
-    Ok(None)
-}
-
 /// The pipe about `rollover.edge` as `rail`'s support: its fan runs from the faces' outward
 /// normals at the edge's middle, the rolled-off face `inputs.faces[rail]` and `rollover.face`
 /// (`None` where a face has no surface or the drop fails), with those normals.
@@ -1762,7 +1783,7 @@ fn edge_pipe_support(
         if !dropped.success {
             return Ok(None);
         }
-        let Some(away) = void_faceuse(target, face)? else {
+        let Some(away) = crate::blend::contact_crossings::void_faceuse(target, face)? else {
             return Ok(None);
         };
         *normal = face_normal_at_uv(k, target, face, dropped.result_uv, away)?.value;

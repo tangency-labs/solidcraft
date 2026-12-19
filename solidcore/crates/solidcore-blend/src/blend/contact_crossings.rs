@@ -215,7 +215,8 @@ pub fn may_cross_seams(k: &Kernel, b: &mut Brep, edges: &[EdgeId], radii: &[f64]
 
 /// Each edge of `edges` split at its contact crossings for a round of the matching size of
 /// `radii` ([`contact_crossings`]): for each, the pieces in the order of its parameter, or the
-/// edge alone where it has none (or where they are not found). `None` where no edge is split.
+/// edge alone where it has none (or where they are not found). `None` where no edge is split,
+/// a crossing the split takes as an end vertex's own included.
 ///
 /// # Errors
 /// Those of [`contact_crossings`] and of the split.
@@ -237,6 +238,8 @@ pub fn split_at_contact_crossings(
         return Ok(None);
     }
     let mut out = Vec::new();
+    // whether the editor made any split: a crossing it took as the end vertex's own makes none
+    let mut any_split = false;
     for (&e, ts) in edges.iter().zip(&found) {
         let mut pieces = vec![e];
         // split the last piece at each crossing in turn: it is the one holding the rest
@@ -273,10 +276,11 @@ pub fn split_at_contact_crossings(
             pieces.pop();
             pieces.push(low);
             pieces.push(high);
+            any_split = true;
         }
         out.push(pieces);
     }
-    Ok(Some(out))
+    Ok(any_split.then_some(out))
 }
 
 /// The faces of `face`'s side of the round along `e`: `face`, the faces across its other edges
@@ -544,7 +548,7 @@ fn foot_on(
 }
 
 /// The face use of `face` that faces the void: its normal points out of the material.
-fn void_faceuse(b: &Brep, face: FaceId) -> Result<Option<FaceuseId>> {
+pub(crate) fn void_faceuse(b: &Brep, face: FaceId) -> Result<Option<FaceuseId>> {
     let (first, mate) = crate::topology::face::p2::faceuses(b, face)?;
     for faceuse in [first, mate].into_iter().flatten() {
         let Some(shell) = b.faceuse(faceuse)?.shell else {
