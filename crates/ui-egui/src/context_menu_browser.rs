@@ -213,9 +213,14 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 app.edit_sketch(id);
             }
         }
+        "ui.editSketchInPlace" => {
+            if let Some(id) = id_of(p, "sketch") {
+                app.open_sketch(id, None, None, crate::SketchOpen::InPlace);
+            }
+        }
         "ui.enterBrush3d" => {
             if let Some(id) = id_of(p, "sketch") {
-                app.open_sketch(id, None, None, false);
+                app.open_sketch(id, None, None, crate::SketchOpen::KeepView);
                 if app.session.active_sketch == Some(id) {
                     app.start(crate::brush_3d::COMMAND);
                 }
@@ -374,12 +379,12 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
             }
         }
         "ui.editPointCloud" => {
-            if let Some(c) = id_of(p, "cloud") {
+            if let Some(c) = p.get("cloud").and_then(ObjectId::from_json) {
                 app.tree.cloud_panel = Some(crate::browser::CloudPanel::new(app, c));
             }
         }
         "scan.align" if item.params.is_some() => {
-            if let Some(c) = id_of(p, "cloud") {
+            if let Some(c) = p.get("cloud").and_then(ObjectId::from_json) {
                 app.dialog = Some(crate::dialogs_scan_align::start_for_cloud(&app.session, c));
             } else {
                 app.start("scan.align");
