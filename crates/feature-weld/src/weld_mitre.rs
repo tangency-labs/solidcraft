@@ -263,17 +263,19 @@ fn chained(mut runs: Vec<Vec<[f64; 3]>>) -> Result<Vec<Vec<[f64; 3]>>> {
     let ends = |r: &Vec<[f64; 3]>| [r[0], r[r.len() - 1]];
     let meets =
         |p: [f64; 3], others: &[Vec<[f64; 3]>], me: usize| others.iter().enumerate().any(|(k, r)| k != me && ends(r).iter().any(|&q| near(p, q)));
-    // an open end: an edge's end that meets no other edge
-    let start = (0..runs.len()).find_map(|k| {
-        let [s, e] = ends(&runs[k]);
-        if !meets(s, &runs, k) {
-            Some((k, false))
-        } else if !meets(e, &runs, k) {
-            Some((k, true))
-        } else {
-            None
-        }
-    });
+    // an open end: an edge's end that meets no other edge; of the seam's two, the lowest (then
+    // least x, then y), so the seam runs the same way however the part's faces are numbered
+    // (their order changes with what the process built before: the gap-apart mitre after a
+    // rolled tube was walked from the top and refused)
+    let below = |p: [f64; 3], q: [f64; 3]| [2, 0, 1].iter().map(|&i| p[i] - q[i]).find(|d| d.abs() > 1e-6).is_some_and(|d| d < 0.0);
+    let start = (0..runs.len())
+        .flat_map(|k| {
+            let [s, e] = ends(&runs[k]);
+            [(!meets(s, &runs, k)).then_some((k, false, s)), (!meets(e, &runs, k)).then_some((k, true, e))]
+        })
+        .flatten()
+        .reduce(|best, next| if below(next.2, best.2) { next } else { best })
+        .map(|(k, turn, _)| (k, turn));
     let Some((k, turn)) = start else {
         return Err(if runs.is_empty() { MitreRefusal::SeamNotOneRun } else { MitreRefusal::SeamClosed });
     };
@@ -595,4 +597,23 @@ fn perp(a: [f64; 2]) -> [f64; 2] {
 /// `a` or its opposite, whichever runs towards `sign` across the mitre.
 fn toward(a: [f64; 2], sign: f64) -> [f64; 2] {
     if a[0] * sign >= 0.0 { a } else { scale2(a, -1.0) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::chained;
+
+    /// The seam runs from its lowest open end whatever order its edges come in: a part's faces are
+    /// numbered differently after other work in the process (the gap-apart mitre after a rolled
+    /// tube was walked from the top and refused).
+    #[test]
+    fn a_seam_runs_from_its_lowest_end_whatever_order_its_edges_come_in() {
+        let top = vec![[0.0, 0.0, 35.0], [0.0, 0.0, 4.0]];
+        let bend = vec![[0.0, 0.0, 4.0], [2.0, -2.0, 0.5], [4.0, -4.0, 0.0]];
+        let bottom = vec![[35.0, -35.0, 0.0], [4.0, -4.0, 0.0]];
+        let a = chained(vec![top.clone(), bend.clone(), bottom.clone()]).unwrap();
+        let b = chained(vec![bottom, bend, top]).unwrap();
+        assert_eq!(a, b, "the same way round");
+        assert_eq!(a[0][0], [35.0, -35.0, 0.0], "from the lowest end");
+    }
 }

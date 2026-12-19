@@ -34,6 +34,7 @@
 //! (T264), runs all round the slot ([`crate::weld_tab_slot`]): the butt weld fills the clearance
 //! through the plate (with none, a flat mark round the tab), the edge weld caps it on top.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::bead::End;
@@ -3256,6 +3257,12 @@ fn fillet_side(
                 if share < 1.0 {
                     notices.push(WeldNotice::SizeReduced { share });
                 }
+                // runs along bends ending in reliefs: on round the corners (SM16)
+                // shortcut: not with a size cut to a sheet or deep penetration's roots (which pair
+                // each pick with its bead), until a bend in such a weld asks for it
+                if share >= 1.0 && !s.size.contains_key("s") {
+                    quick_bodies = relief_corners(&done_picks, parts, size, face, quick_bodies);
+                }
                 if let Some(&deep) = s.size.get("s") {
                     match fused_roots(&done_picks, parts, &quick_bodies, scaled(share), deep, false) {
                         Ok(roots) => quick_bodies.extend(roots),
@@ -4268,10 +4275,240 @@ fn lying_fillet(
     on: [(usize, usize, [f64; 3]); 2],
     parts: &[(&str, &Body)],
     flat: usize,
-    (o, axis, radius): ([f64; 3], [f64; 3], f64),
+    cylinder: ([f64; 3], [f64; 3], f64),
     size: FilletSize,
     face: FilletFace,
 ) -> Option<Body> {
+    lying_run(pair, on, parts, flat, cylinder, size, face)?.prism()
+}
+
+/// A [`lying_fillet`] before it is extruded: its section in its frame (x across the flat face, y
+/// off it, the origin on the face under the cylinder's axis, along the axis `x × y`), from `from`
+/// to `to` along the axis.
+struct LyingRun {
+    frame: Plane,
+    region: Region2,
+    from: f64,
+    to: f64,
+    /// Where the leg on the flat face ends, across from the axis (its sign: the bead's side).
+    toe: f64,
+    /// Halfway between the axis and the toe, across, where the section lies on the flat face.
+    middle: f64,
+    /// The part the flat face is on.
+    flat_part: usize,
+}
+
+impl LyingRun {
+    fn prism(&self) -> Option<Body> {
+        extrude_planar_regions(&self.frame, std::slice::from_ref(&self.region), self.from, self.to).ok()
+    }
+
+    /// The point on the flat face under the axis at end `e` (0 `from`, 1 `to`), and the way out
+    /// of the run there.
+    fn end(&self, e: usize) -> ([f64; 3], [f64; 3]) {
+        let along = cross(arr(self.frame.x), arr(self.frame.y));
+        let (t, way) = if e == 1 { (self.to, 1.0) } else { (self.from, -1.0) };
+        (vadd(arr(self.frame.origin), vscale(along, t)), vscale(along, way))
+    }
+
+    /// Where end `e` of this run and end `f` of `other`, on the same flat face, meet when carried
+    /// on along their axes: how far each is carried and the point, on the face. `None` for runs
+    /// in line or on other faces, or ends farther from the point than a few of the bead's widths
+    /// (or already that far past it).
+    fn meets(&self, e: usize, other: &LyingRun, f: usize) -> Option<(f64, f64, [f64; 3])> {
+        let n = arr(self.frame.y);
+        if self.flat_part != other.flat_part || dot(n, arr(other.frame.y)) < 1.0 - 1e-9 {
+            return None;
+        }
+        let ((p, d), (q, g)) = (self.end(e), other.end(f));
+        if dot(vsub(q, p), n).abs() > TOUCH {
+            return None;
+        }
+        // p + d·s = q + g·u on the face
+        let det = dot(cross(d, g), n);
+        if det.abs() < RUNS_TURN_LEAST.det_sin() {
+            return None;
+        }
+        let w = vsub(q, p);
+        let (s, u) = (dot(cross(w, g), n) / det, dot(cross(w, d), n) / det);
+        // shortcut: a reach of a few bead widths (the reliefs and notches met so far, r3 on a1),
+        // a measured gap in the parts once reliefs wider than that need joining
+        let wide = self.toe.abs().max(other.toe.abs());
+        let reach = -wide..=CORNER_REACH * wide;
+        (reach.contains(&s) && reach.contains(&u)).then(|| (s, u, vadd(p, vscale(d, s))))
+    }
+
+    /// Carries end `e` on by `s` (never back).
+    fn carry(&mut self, e: usize, s: f64) {
+        if s > 0.0 {
+            if e == 1 {
+                self.to += s;
+            } else {
+                self.from -= s;
+            }
+        }
+    }
+}
+
+/// The least turn between two lying runs joined at a corner (radians): runs nearer in line are
+/// left apart.
+const RUNS_TURN_LEAST: f64 = 10.0 * std::f64::consts::PI / 180.0;
+/// How many of the bead's widths an end of a lying run may lie from the corner it is carried to.
+const CORNER_REACH: f64 = 4.0;
+
+fn arr(v: Vec3) -> [f64; 3] {
+    [v.x, v.y, v.z]
+}
+
+/// The lying run ([`LyingRun`]) of a fillet pick, where its joint is a flat face and a cylinder
+/// lying along it ([`quick_fillet`]'s case for [`lying_fillet`]).
+fn lying_of(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace) -> Option<LyingRun> {
+    let (pair, on) = joint_faces(pick, parts)?;
+    let surface = |i: usize| face_surface(parts[on[i].0].1, on[i].1);
+    let (flat, (origin, axis, radius)) = match (surface(0)?, surface(1)?) {
+        (FaceSurface::Plane { .. }, FaceSurface::Cylinder { origin, axis, radius }) => (0, (origin, axis, radius)),
+        (FaceSurface::Cylinder { origin, axis, radius }, FaceSurface::Plane { .. }) => (1, (origin, axis, radius)),
+        _ => return None,
+    };
+    let (o, a) = (arr(origin), arr(axis.vec()));
+    if dot(a, on[flat].2).abs() >= 1e-6 {
+        return None;
+    }
+    lying_run(pair, on, parts, flat, (o, a, radius), size, face)
+}
+
+/// Beads of one fillet along bends that end in reliefs, the runs meeting round a corner (SM16,
+/// Alexander 19 Dec: one ring, past the reliefs): two lying runs ([`LyingRun`]) on the same flat
+/// face whose ends lie near where their axes cross are each carried on to that point and, at an
+/// outside corner, the section is turned round it from the one run's to the other's, the pieces
+/// joined into one bead. In the corner the bead lies on the flat face in the relief. `beads[k]`
+/// is `picks[k]`'s bead; the beads of other joints are kept as they are.
+fn relief_corners(picks: &[FilletPick], parts: &[(&str, &Body)], size: FilletSize, face: FilletFace, beads: Vec<Body>) -> Vec<Body> {
+    let _span = solidcraft_profile::span("weld", "relief_corners");
+    if beads.len() < 2 || beads.len() != picks.len() {
+        return beads;
+    }
+    let mut runs: Vec<Option<LyingRun>> = picks.iter().map(|pick| lying_of(pick, parts, size, face)).collect();
+    if runs.iter().flatten().count() < 2 {
+        return beads;
+    }
+    // each end joined to the nearest end it meets
+    let mut used = vec![[false; 2]; runs.len()];
+    let mut corners: Vec<(usize, usize, usize, usize, [f64; 3])> = Vec::new();
+    for i in 0..runs.len() {
+        for e in 0..2 {
+            let mut best: Option<(f64, usize, usize, f64, f64, [f64; 3])> = None;
+            for j in (0..runs.len()).filter(|&j| j != i) {
+                for f in 0..2 {
+                    let (Some(a), Some(b)) = (&runs[i], &runs[j]) else { continue };
+                    if used[i][e] || used[j][f] {
+                        continue;
+                    }
+                    if let Some((s, u, p)) = a.meets(e, b, f) {
+                        let far = s.abs().max(u.abs());
+                        if best.is_none_or(|nearest| far < nearest.0) {
+                            best = Some((far, j, f, s, u, p));
+                        }
+                    }
+                }
+            }
+            if let Some((_, j, f, s, u, p)) = best {
+                used[i][e] = true;
+                used[j][f] = true;
+                corners.push((i, e, j, f, p));
+                if let Some(run) = runs[i].as_mut() {
+                    run.carry(e, s);
+                }
+                if let Some(run) = runs[j].as_mut() {
+                    run.carry(f, u);
+                }
+            }
+        }
+    }
+    if corners.is_empty() {
+        return beads;
+    }
+    // the runs carried on, each its own group to begin with
+    let mut groups: Vec<Option<Body>> = beads.into_iter().map(Some).collect();
+    for (i, run) in runs.iter().enumerate() {
+        if used[i].contains(&true)
+            && let Some(prism) = run.as_ref().and_then(LyingRun::prism)
+        {
+            groups[i] = Some(prism);
+        }
+    }
+    let mut owner: Vec<usize> = (0..groups.len()).collect();
+    let find = |owner: &[usize], mut k: usize| {
+        while owner[k] != k {
+            k = owner[k];
+        }
+        k
+    };
+    let union = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Union).ok().flatten();
+    let mut apart: Vec<Body> = Vec::new();
+    for (i, e, j, f, p) in corners {
+        let (Some(a), Some(b)) = (runs[i].as_ref(), runs[j].as_ref()) else { continue };
+        let wedge = corner_turn(a, e, b, f, p);
+        let (gi, gj) = (find(&owner, i), find(&owner, j));
+        let Some(mut joined) = groups[gi].take() else { continue };
+        if let Some(w) = &wedge {
+            match union(&joined, w) {
+                Some(one) => joined = one,
+                None => apart.push(w.clone()),
+            }
+        }
+        if gj != gi
+            && let Some(other) = groups[gj].take()
+        {
+            match union(&joined, &other) {
+                Some(one) => {
+                    joined = one;
+                    owner[gj] = gi;
+                }
+                None => groups[gj] = Some(other),
+            }
+        }
+        groups[gi] = Some(joined);
+    }
+    groups.into_iter().flatten().chain(apart).collect()
+}
+
+/// The piece that turns run `a`'s section round the corner `p` where its end `e` meets end `f` of
+/// run `b`: `a`'s section revolved about the face's normal through `p` until it faces along `b`.
+/// `None` at an inside corner (the bead on the inside of the turn: the two runs carried to `p`
+/// already overlap there) and where the turn is near a full reversal.
+fn corner_turn(a: &LyingRun, e: usize, b: &LyingRun, f: usize, p: [f64; 3]) -> Option<Body> {
+    let n = arr(a.frame.y);
+    let (d, leave) = (a.end(e).1, vscale(b.end(f).1, -1.0));
+    let (out_a, out_b) = (vscale(arr(a.frame.x), a.toe.signum()), vscale(arr(b.frame.x), b.toe.signum()));
+    if dot(leave, out_a) >= 0.0 {
+        return None;
+    }
+    let turn = dot(d, leave).clamp(-1.0, 1.0).det_acos();
+    if turn > std::f64::consts::PI - RUNS_TURN_LEAST {
+        return None;
+    }
+    let frame = Plane { origin: Vec3::from(p), x: a.frame.x, y: a.frame.y };
+    // a point in the turned piece: halfway round, halfway out along the face, just above it
+    let inside = vadd(vadd(p, vscale(vunit(vadd(out_a, out_b))?, a.middle.abs())), vscale(n, 0.1));
+    // (which way a revolve turns depends on the side of the axis its section lies on: both tried)
+    [1.0, -1.0].into_iter().find_map(|sign| {
+        let mut made = revolve(&frame, std::slice::from_ref(&a.region), Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), sign * turn).ok()?;
+        let piece = made.pop().filter(|_| made.is_empty())?;
+        piece.contains(Vec3::from(inside)).then_some(piece)
+    })
+}
+
+/// [`lying_fillet`]'s run, before it is extruded.
+fn lying_run(
+    pair: [[f64; 3]; 2],
+    on: [(usize, usize, [f64; 3]); 2],
+    parts: &[(&str, &Body)],
+    flat: usize,
+    (o, axis, radius): ([f64; 3], [f64; 3], f64),
+    size: FilletSize,
+    face: FilletFace,
+) -> Option<LyingRun> {
     let round = 1 - flat;
     let body = |i: usize| parts[on[i].0].1;
     let touches = |i: usize, p: [f64; 3]| body(i).face_within(p.into(), TOUCH).ok().flatten().is_some();
@@ -4292,134 +4529,141 @@ fn lying_fillet(
     let out = if dot(on[round].2, vsub(v, vscale(along, dot(v, along)))) >= 0.0 { 1.0 } else { -1.0 };
     // the side of the axis the joint was picked on: by the flat face's point, else the round one's
     let side_of = |p: [f64; 3]| dot(vsub(p, origin), across);
-    let side = if side_of(pair[flat]).abs() > 1e-6 { side_of(pair[flat]).signum() } else { side_of(pair[round]).signum() };
-    // the root, where the face meets the cylinder on that side, and its angle round the axis
-    let root_x = side * half_width;
-    let root_angle = (-height).atan2(root_x);
-    // the cosine of half the angle the two legs leave the root at
-    let half = ((1.0 + out * height / radius) / 2.0).max(0.0).sqrt();
-    let dip = match face {
-        FilletFace::Concave { depth } => depth,
-        _ => 0.0,
-    };
-    // a cylinder that only touches the face (a round bar lying on a plate) meets it at no angle:
-    // the wedge between them closes to nothing at the line of contact (here under 18°), so legs
-    // measured from there leave a sliver (a3 on a 20 mm rod: 1.2 mm high). Round a bar the legs
-    // are then read as a leg gauge reads them, from the corner the face makes with the bar's side
-    // where it is widest, out along the face and up the side, a throat's legs those of that right
-    // angle (a·√2); the groove under that corner, a flare-bevel groove (AWS D1.1:2025 clause 3),
-    // is filled flush (4.5.1.4). A bar sunk deeper meets the face at a real angle: legs from its root.
-    let touching = out * height / radius > 0.95;
-    let gauge = touching && out > 0.0;
-    let legs = match size {
-        FilletSize::Legs(legs) => legs,
-        FilletSize::Throat(a) if gauge => [(a + dip) * std::f64::consts::SQRT_2; 2],
-        FilletSize::Throat(_) if half < 1e-6 => return None,
-        FilletSize::Throat(a) => [(a + dip) / half; 2],
-    };
-    let (on_flat, on_round) = (legs[flat], legs[round]);
-    let on_circle = |angle: f64| Vec2::new(radius * angle.cos(), height + radius * angle.sin());
-    let (toe_flat, toe_angle) = if gauge {
-        // the toe up the side: the bar's point that high above the face, below its top
-        let up = on_round - height;
-        if up >= radius {
+    let picked = if side_of(pair[flat]).abs() > 1e-6 { side_of(pair[flat]).signum() } else { side_of(pair[round]).signum() };
+    // where the bead does not fit on that side, the round face's own pick names the side (SM16:
+    // one plate pick for the four bends round a box lies outside only two of them)
+    let other = side_of(pair[round]);
+    let other = (other.abs() > 1e-6 && other.signum() != picked).then_some(-picked);
+    let run = |side: f64| -> Option<LyingRun> {
+        // the root, where the face meets the cylinder on that side, and its angle round the axis
+        let root_x = side * half_width;
+        let root_angle = (-height).det_atan2(root_x);
+        // the cosine of half the angle the two legs leave the root at
+        let half = ((1.0 + out * height / radius) / 2.0).max(0.0).sqrt();
+        let dip = match face {
+            FilletFace::Concave { depth } => depth,
+            _ => 0.0,
+        };
+        // a cylinder that only touches the face (a round bar lying on a plate) meets it at no angle:
+        // the wedge between them closes to nothing at the line of contact (here under 18°), so legs
+        // measured from there leave a sliver (a3 on a 20 mm rod: 1.2 mm high). Round a bar the legs
+        // are then read as a leg gauge reads them, from the corner the face makes with the bar's side
+        // where it is widest, out along the face and up the side, a throat's legs those of that right
+        // angle (a·√2); the groove under that corner, a flare-bevel groove (AWS D1.1:2025 clause 3),
+        // is filled flush (4.5.1.4). A bar sunk deeper meets the face at a real angle: legs from its root.
+        let touching = out * height / radius > 0.95;
+        let gauge = touching && out > 0.0;
+        let legs = match size {
+            FilletSize::Legs(legs) => legs,
+            FilletSize::Throat(a) if gauge => [(a + dip) * std::f64::consts::SQRT_2; 2],
+            FilletSize::Throat(_) if half < 1e-6 => return None,
+            FilletSize::Throat(a) => [(a + dip) / half; 2],
+        };
+        let (on_flat, on_round) = (legs[flat], legs[round]);
+        let on_circle = |angle: f64| Vec2::new(radius * angle.det_cos(), height + radius * angle.det_sin());
+        let (toe_flat, toe_angle) = if gauge {
+            // the toe up the side: the bar's point that high above the face, below its top
+            let up = on_round - height;
+            if up >= radius {
+                return None;
+            }
+            (Vec2::new(side * (radius + on_flat), 0.0), up.det_atan2(side * (radius * radius - up * up).sqrt()))
+        } else {
+            // the leg on the cylinder runs along its arc, less than a quarter turn; inside a tube the
+            // flat leg stays inside it
+            let turn = on_round / radius;
+            if turn >= std::f64::consts::FRAC_PI_2 || (out < 0.0 && on_flat >= 2.0 * half_width) {
+                return None;
+            }
+            (Vec2::new(root_x + out * side * on_flat, 0.0), root_angle + side * turn)
+        };
+        let toe_round = on_circle(toe_angle);
+        // round a bar the face from toe to toe clears the bar
+        if out > 0.0 && (toe_flat.x - toe_round.x) * toe_round.x + (toe_flat.y - toe_round.y) * (toe_round.y - height) < 0.0 {
             return None;
         }
-        (Vec2::new(side * (radius + on_flat), 0.0), up.atan2(side * (radius * radius - up * up).sqrt()))
-    } else {
-        // the leg on the cylinder runs along its arc, less than a quarter turn; inside a tube the
-        // flat leg stays inside it
-        let turn = on_round / radius;
-        if turn >= std::f64::consts::FRAC_PI_2 || (out < 0.0 && on_flat >= 2.0 * half_width) {
+        // where the legs start: at the root, or (a cylinder that only touches the face meets it at
+        // no angle) where the two are ROOT_GAP apart
+        let (start_flat, start_angle) = if touching {
+            if out < 0.0 {
+                return None;
+            }
+            let low = ROOT_GAP - height;
+            let gap_x = (radius * radius - low * low).max(0.0).sqrt();
+            (Vec2::new(side * gap_x, 0.0), low.det_atan2(side * gap_x))
+        } else {
+            (Vec2::new(root_x, 0.0), root_angle)
+        };
+        // the bar's wall from the toe down to where the section starts, the short way round
+        let mut sweep = start_angle - toe_angle;
+        if sweep > std::f64::consts::PI {
+            sweep -= std::f64::consts::TAU;
+        } else if sweep <= -std::f64::consts::PI {
+            sweep += std::f64::consts::TAU;
+        }
+        // each leg reaches past where the section starts
+        if (toe_flat.x - start_flat.x) * out * side <= 0.05 || -sweep * side * radius <= 0.05 {
             return None;
         }
-        (Vec2::new(root_x + out * side * on_flat, 0.0), root_angle + side * turn)
-    };
-    let toe_round = on_circle(toe_angle);
-    // round a bar the face from toe to toe clears the bar
-    if out > 0.0 && (toe_flat.x - toe_round.x) * toe_round.x + (toe_flat.y - toe_round.y) * (toe_round.y - height) < 0.0 {
-        return None;
-    }
-    // where the legs start: at the root, or (a cylinder that only touches the face meets it at
-    // no angle) where the two are ROOT_GAP apart
-    let (start_flat, start_angle) = if touching {
-        if out < 0.0 {
+        // how far along the corner both faces reach
+        let reach = |i: usize| -> Option<(f64, f64)> {
+            let face = on[i].1 as u32;
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (faces, points) in body(i).edge_faces_and_points() {
+                if !faces.contains(&face) {
+                    continue;
+                }
+                for p in points {
+                    let t = dot(vsub([p.x, p.y, p.z], origin), along);
+                    lo = lo.min(t);
+                    hi = hi.max(t);
+                }
+            }
+            (hi > lo).then_some((lo, hi))
+        };
+        let (first, second) = (reach(0)?, reach(1)?);
+        let (from, to) = (first.0.max(second.0), first.1.min(second.1));
+        if to - from <= 0.1 {
             return None;
         }
-        let low = ROOT_GAP - height;
-        let gap_x = (radius * radius - low * low).max(0.0).sqrt();
-        (Vec2::new(side * gap_x, 0.0), low.atan2(side * gap_x))
-    } else {
-        (Vec2::new(root_x, 0.0), root_angle)
-    };
-    // the bar's wall from the toe down to where the section starts, the short way round
-    let mut sweep = start_angle - toe_angle;
-    if sweep > std::f64::consts::PI {
-        sweep -= std::f64::consts::TAU;
-    } else if sweep <= -std::f64::consts::PI {
-        sweep += std::f64::consts::TAU;
-    }
-    // each leg reaches past where the section starts
-    if (toe_flat.x - start_flat.x) * out * side <= 0.05 || -sweep * side * radius <= 0.05 {
-        return None;
-    }
-    // how far along the corner both faces reach
-    let reach = |i: usize| -> Option<(f64, f64)> {
-        let face = on[i].1 as u32;
-        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        for (faces, points) in body(i).edge_faces_and_points() {
-            if !faces.contains(&face) {
-                continue;
-            }
-            for p in points {
-                let t = dot(vsub([p.x, p.y, p.z], origin), along);
-                lo = lo.min(t);
-                hi = hi.max(t);
-            }
+        // the faces meet, and each leg lies on its part, in the middle and at both ends
+        let place = |p: Vec2, t: f64| vadd(vadd(origin, vscale(along, t)), vadd(vscale(across, p.x), vscale(n, p.y)));
+        let holds = |t: f64| {
+            touches(flat, place(Vec2::new(root_x + out * side * 0.02, 0.0), t))
+                && touches(round, place(on_circle(root_angle + side * 0.02 / radius), t))
+                && touches(flat, place(Vec2::new(toe_flat.x - out * side * on_flat * 0.02, 0.0), t))
+                && touches(round, place(on_circle(toe_angle + 0.02 * sweep), t))
+        };
+        let middle = (from + to) / 2.0;
+        if !holds(middle) {
+            return None;
         }
-        (hi > lo).then_some((lo, hi))
-    };
-    let (first, second) = (reach(0)?, reach(1)?);
-    let (from, to) = (first.0.max(second.0), first.1.min(second.1));
-    if to - from <= 0.1 {
-        return None;
-    }
-    // the faces meet, and each leg lies on its part, in the middle and at both ends
-    let place = |p: Vec2, t: f64| vadd(vadd(origin, vscale(along, t)), vadd(vscale(across, p.x), vscale(n, p.y)));
-    let holds = |t: f64| {
-        touches(flat, place(Vec2::new(root_x + out * side * 0.02, 0.0), t))
-            && touches(round, place(on_circle(root_angle + side * 0.02 / radius), t))
-            && touches(flat, place(Vec2::new(toe_flat.x - out * side * on_flat * 0.02, 0.0), t))
-            && touches(round, place(on_circle(toe_angle + 0.02 * sweep), t))
-    };
-    let middle = (from + to) / 2.0;
-    if !holds(middle) {
-        return None;
-    }
-    // an end where a face is cut back under the legs (a bend ending in round reliefs, SM16 B13:
-    // the toe up the bend leaves it): the bead stops where both legs lie on their faces, found
-    // stepping in and then halving to END_FIT
-    let end = |at: f64, way: f64| -> Option<f64> {
-        let i = PULL_IN.iter().take_while(|d| (at + way * **d - middle) * way < 0.0).position(|d| holds(at + way * d))?;
-        let mut good = PULL_IN[i];
-        let mut bad = if i == 0 { good } else { PULL_IN[i - 1] };
-        while good - bad > END_FIT {
-            let mid = (bad + good) / 2.0;
-            if holds(at + way * mid) {
-                good = mid;
-            } else {
-                bad = mid;
+        // an end where a face is cut back under the legs (a bend ending in round reliefs, SM16 B13:
+        // the toe up the bend leaves it): the bead stops where both legs lie on their faces, found
+        // stepping in and then halving to END_FIT
+        let end = |at: f64, way: f64| -> Option<f64> {
+            let i = PULL_IN.iter().take_while(|d| (at + way * **d - middle) * way < 0.0).position(|d| holds(at + way * d))?;
+            let mut good = PULL_IN[i];
+            let mut bad = if i == 0 { good } else { PULL_IN[i - 1] };
+            while good - bad > END_FIT {
+                let mid = (bad + good) / 2.0;
+                if holds(at + way * mid) {
+                    good = mid;
+                } else {
+                    bad = mid;
+                }
             }
-        }
-        // (checked PULL_IN[0] in from the bead's end, as before)
-        Some(at + way * (good - PULL_IN[0]))
+            // (checked PULL_IN[0] in from the bead's end, as before)
+            Some(at + way * (good - PULL_IN[0]))
+        };
+        let (from, to) = (end(from, 1.0)?, end(to, -1.0)?);
+        let wall_flat = vec![Seg2::Line { a: toe_flat, b: start_flat }];
+        let wall_round = vec![Seg2::Arc { center: Vec2::new(0.0, height), radius, start: toe_angle, sweep }];
+        let region = faced_section(start_flat, [toe_flat, toe_round], [wall_flat, wall_round], face)?;
+        let frame = Plane { origin: Vec3::from(origin), x: Vec3::from(across), y: Vec3::from(n) };
+        Some(LyingRun { frame, region, from, to, toe: toe_flat.x, middle: (start_flat.x + toe_flat.x) / 2.0, flat_part: on[flat].0 })
     };
-    let (from, to) = (end(from, 1.0)?, end(to, -1.0)?);
-    let wall_flat = vec![Seg2::Line { a: toe_flat, b: start_flat }];
-    let wall_round = vec![Seg2::Arc { center: Vec2::new(0.0, height), radius, start: toe_angle, sweep }];
-    let region = faced_section(start_flat, [toe_flat, toe_round], [wall_flat, wall_round], face)?;
-    let frame = Plane { origin: Vec3::from(origin), x: Vec3::from(across), y: Vec3::from(n) };
-    extrude_planar_regions(&frame, &[region], from, to).ok()
+    run(picked).or_else(|| other.and_then(run))
 }
 
 /// How thick the thinner of the two parts of a fillet's first joint is there (mm, to 0.01): each

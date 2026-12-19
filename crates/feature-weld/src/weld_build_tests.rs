@@ -841,6 +841,40 @@ fn a_fillet_on_a_bend_ending_in_round_reliefs_builds_in_the_curve() {
     assert!(r.min.z > -0.01 && r.max.z < 4.1 && r.min.y > -4.5 && r.max.y < 1.6, "in the curve: {r:?}");
 }
 
+/// SM16 (Alexander 19 Dec: one ring): fillets on two bends meeting at a corner cut out by a round
+/// relief (r3 at the middle of both bends) run on round the corner as one bead, lying on the plate
+/// in the relief. The plate picked once, outside one bend only (as round a box's four bends).
+#[test]
+fn fillets_on_two_bends_ending_in_a_relief_run_on_round_the_corner_as_one_bead() {
+    use solidcraft_kernel::api::Vec3;
+    let relief = solidcraft_kernel::cylinder(Vec3::new(2.0, -2.0, -1.0), Vec3::new(0.0, 0.0, 1.0), 3.0, 6.0).unwrap();
+    let cut = |b: Body| solidcraft_kernel::boolean(&b, &relief, BoolOp::Cut).unwrap().unwrap();
+    // the bends' outer faces round y = -4 (along x) and x = 4 (along y), both at z = 4, r 4
+    let (a, b) = (cut(mitred_angle(true, 0.0)), cut(mitred_angle(false, 0.0)));
+    let plate = block([-10.0, -70.0, -8.0], [70.0, 10.0, 0.0]);
+    let s45 = std::f64::consts::FRAC_1_SQRT_2;
+    let on_a = [10.0, -4.0 + 4.0 * s45, 4.0 - 4.0 * s45];
+    let on_b = [4.0 - 4.0 * s45, -10.0, 4.0 - 4.0 * s45];
+    // outside the first bend only: the second's own pick names its side
+    let on_plate = [10.0, 5.0, 0.0];
+    let picks = vec![
+        face("a", a.nearest_face(on_a.into()).unwrap().1, on_a),
+        face("b", b.nearest_face(on_b.into()).unwrap().1, on_b),
+        face("plate", plate.nearest_face(on_plate.into()).unwrap().1, on_plate),
+    ];
+    let s = saved("fillet", &[("a", 1.0)], vec![("line", picks)], |_| {});
+    let built = build_weld(&s, &[("a", &a), ("b", &b), ("plate", &plate)]).unwrap_or_else(|e| panic!("{e}"));
+    let report: Vec<String> = built.bodies.iter().map(|b| format!("{:?}", b.exact_bounds().ok())).collect();
+    assert_eq!(built.bodies.len(), 1, "one bead round the corner: {report:?}");
+    let bead = &built.bodies[0];
+    let r = bead.exact_bounds().unwrap();
+    // round the corner point (4, -4): the toes 1.41 past the outer faces, out to x -1.41 and y 1.41
+    assert!(r.min.x < -1.0 && r.max.y > 1.0 && r.max.x > 55.0 && r.min.y < -55.0, "both runs and the corner: {r:?}");
+    assert!(r.min.z > -0.01 && r.max.z < 4.1, "in the curves: {r:?}");
+    // on the plate in the relief, halfway round the corner
+    assert!(bead.contains(Vec3::new(4.0 - 2.05, -4.0 + 2.05, 0.1)), "the corner filled in the relief");
+}
+
 /// B3 SM33: a bulkhead fitted in a bent channel (walls y 0 and 56 inside, floor z 2, inner bends
 /// r2 round x-axes at y 2 and 54, z 4), its x = 40 face's five rim edges picked (wall, bend arc,
 /// floor, bend arc, wall): one fillet round both bends. Three straight beads were built and the
