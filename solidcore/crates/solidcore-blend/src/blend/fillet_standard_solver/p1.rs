@@ -3238,12 +3238,19 @@ pub(super) fn retains_arc(gap: f64, tolerance: f64) -> bool {
 /// A prospective section must survive the same radius and angle checks
 /// as the generator. A radial gap alone does not determine an arc.
 pub(super) fn usable_section(r: Vec3, s: Vec3) -> Result<bool> {
+    Ok(section_sweep(r, s)?.is_some_and(usable_sweep))
+}
+
+fn usable_sweep(angle: f64) -> bool {
+    (EFF_ZERO_SQRT..=PI - EFF_ZERO_SQRT).contains(&angle)
+}
+
+fn section_sweep(r: Vec3, s: Vec3) -> Result<Option<f64>> {
     let (a, b) = (r.length(), s.length());
     if a < EFF_ZERO || b < EFF_ZERO || section_radii_disagree(a, b) {
-        return Ok(false);
+        return Ok(None);
     }
-    let angle = r.unitize()?.angle_between(s.unitize()?)?;
-    Ok((EFF_ZERO_SQRT..=PI - EFF_ZERO_SQRT).contains(&angle))
+    Ok(Some(r.unitize()?.angle_between(s.unitize()?)?))
 }
 
 /// At most one station per halving on each rail at either end.
@@ -3262,8 +3269,8 @@ const POINT_REPAIR_PASSES: usize = 2 * 2 * 2 * f64::MANTISSA_DIGITS as usize;
 /// The chord of a circle of radius r and sagitta h has length squared
 /// 4h(2r - h). Its angle to the end tangent is half the angle subtended
 /// at the centre, so a turn of at most a requires length <= 2r sin(a).
-/// Knot insertion preserves both rail curves. When a midpoint would be
-/// another point, search the wider half for a usable minor arc. A gap in
+/// Knot insertion preserves both rails. When the midpoint is another
+/// point or its sweep is too small, search the wider half for an arc. A gap in
 /// the radii instead moves the outer bound toward the tip. A complementary
 /// arc has a different limit and is checked in `cross_section_at`.
 ///
@@ -3290,6 +3297,9 @@ fn refine_point_span(
     let position = 2.0 * (tol * (2.0 * radius - tol)).sqrt();
     let tangent = 2.0 * radius * crate::math::det::sin(crate::geom::tol::ANG_TOL_RAD);
     let chord = position.min(tangent);
+    // A subminimum sweep can grow toward the wider end only if
+    // the smallest constructible arc fits the tip's chord budget.
+    let min_arc_fits = 2. * radius * crate::math::det::sin(EFF_ZERO_SQRT / 2.) <= chord;
     // A row of point sections can precede the first chord. Start the
     // search at the last point so a midpoint never crosses a held knot.
     let mut offset = 1;
@@ -3331,7 +3341,18 @@ fn refine_point_span(
             && s.length() >= EFF_ZERO
             && section_radii_disagree(r.length(), s.length());
         let point = p.distance(q) < tol;
-        let unusable = !point && !skip && !usable_section(r, s)?;
+        let sweep = if point || skip {
+            None
+        } else {
+            section_sweep(r, s)?
+        };
+        let unusable = !point && !skip && !sweep.is_some_and(usable_sweep);
+        // A radial gap alone is not an opening. Apply the same point
+        // test to the chord after projecting both ends to the tip radius.
+        let wider = min_arc_fits
+            && sweep.is_some_and(|a| {
+                a < EFF_ZERO_SQRT && 2. * radius * crate::math::det::sin(a / 2.) >= tol
+            });
         let exhausted = mid == inner || mid == outer || halvings == f64::MANTISSA_DIGITS as usize;
         // A point midpoint does not rule out an angular arc farther
         // out. Only fall back there if every chord meeting the angular
@@ -3339,7 +3360,7 @@ fn refine_point_span(
         if width <= position && (unusable || (point && chord < tol)) {
             return Ok(());
         }
-        if exhausted || unusable {
+        if exhausted || (unusable && !wider) {
             return Err(SolidError::blend(
                 OP_CIRC,
                 crate::error::blend::BlendFailure::NotCertified {
@@ -3349,8 +3370,8 @@ fn refine_point_span(
             ));
         }
         halvings += 1;
-        if point {
-            // Search between this second point and the wider station:
+        if point || wider {
+            // Search between this probe and the wider station:
             // a steeply opening span can have an arc between them.
             inner = mid;
             continue;
@@ -4500,6 +4521,30 @@ mod tests {
             }
             assert_eq!(knots, expected);
             assert_eq!(knots, b.knots(None).unwrap().0);
+        }
+    }
+
+    #[test]
+    fn point_span_searches_past_a_subminimum_sweep() {
+        for (start, left, right, expected) in [(true, 0., 60., 0.875), (false, 60., 0., 0.125)] {
+            let mut a = line(p(0., -left, 0.), p(1., -right, 0.));
+            let mut b = line(p(0., left, 0.), p(1., right, 0.));
+            let centre = Curve::from(line(p(0., 0., 1e8), p(1., 0., 1e8)));
+            let mut knots = a.knots(None).unwrap().0;
+            let mut passes = POINT_REPAIR_PASSES;
+            refine_point_span(
+                &Kernel::default(),
+                [&mut a, &mut b],
+                &mut knots,
+                start,
+                &mut passes,
+                &centre,
+                1.5e-5,
+            )
+            .unwrap();
+            assert_eq!(knots, [0., expected, 1.]);
+            assert_eq!(a.knots(None).unwrap().0, knots);
+            assert_eq!(b.knots(None).unwrap().0, knots);
         }
     }
 

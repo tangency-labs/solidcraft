@@ -527,7 +527,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 };
                 Ok((own, shown, placed))
             };
-            let out = match up_to {
+            let (out, notes) = match up_to {
                 None => {
                     let d = val(vals, distance, Kind::Length)?;
                     let (out, notes) = kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::Distance(d)))?;
@@ -535,10 +535,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     for said in notes.iter().filter_map(|n| middle_only(n, d)) {
                         super::append_warning(warning, said);
                     }
-                    out
+                    (out, notes)
                 }
-                Some(crate::ExtendTo::Bounds) => kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::Bounds))?,
-                Some(crate::ExtendTo::EachOther) => kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::EachOther))?,
+                Some(crate::ExtendTo::Bounds) => (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::Bounds))?, Vec::new()),
+                Some(crate::ExtendTo::EachOther) => (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::EachOther))?, Vec::new()),
                 Some(crate::ExtendTo::Plane(plane)) => {
                     // A plane given by its place is kept in the sheet's frame; one the design
                     // names (a construction plane, an origin plane, a datum: [`crate::PlaneRef::found_in_component`])
@@ -555,7 +555,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         None => plane,
                     };
                     let tool = kernel::SplitTool::Plane(plane);
-                    kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
+                    kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
                 }
                 Some(crate::ExtendTo::Body(name)) => {
                     if name == body {
@@ -582,9 +582,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                                 *slot = own.remade(Traced::step(grown, &[&own.traced()]));
                             }
                         }
-                        out
+                        (out, Vec::new())
                     } else {
-                        kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpToBody(&shown.body)))?
+                        (kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpToBody(&shown.body)))?, Vec::new())
                     }
                 }
                 Some(crate::ExtendTo::Face(t)) => {
@@ -604,9 +604,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let face = crate::appearance::face_index_at(&shown, point)
                         .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at the target point", t.body)))?;
                     let tool = kernel::SplitTool::Face { body: &shown.body, face };
-                    kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
+                    kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
                 }
             };
+            // Never silent: a tangent extension that bends with the surface says so.
+            for said in notes.iter().filter_map(tangent_bends) {
+                append_warning(warning, said);
+            }
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = ModelBody { sheet: mb.sheet || *stays_surface, ..ModelBody::new(mb.name, out, mb.feature) };
             }
@@ -1267,13 +1271,15 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface, shown_pick } => {
+        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface, shown_pick, corners } => {
             let d = val(vals, distance, Kind::Length)?;
             let tol = match tolerance {
                 Some(t) => val(vals, t, Kind::Length)?,
                 None => 0.01,
             };
-            let made = from_shown(doc, st, f, *shown_pick, |st| {
+            // a design saved before `corners` moves each face on its own, as it always did (#32027)
+            let corners = corners.unwrap_or(kernel::OffsetCorners::Apart);
+            let (made, kept_apart) = from_shown(doc, st, f, *shown_pick, |st| {
                 let i = body_at(st, body, &crate::plain(faces))?;
                 let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
                 let picks = if *chain { smooth_chain(mb, &crate::plain(faces)) } else { crate::plain(faces) };
@@ -1285,8 +1291,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         picked.push(fi);
                     }
                 }
-                Ok(Traced::step(kernel::offset_surface(&mb.body, &picked, d, tol)?, &[&mb.traced()]))
+                let (moved, kept_apart) = kernel::offset_surface_with(&mb.body, &picked, d, tol, corners)?;
+                Ok((Traced::step(moved, &[&mb.traced()]), kept_apart))
             })?;
+            // faces extended corners could not join move apart: never silently (#32027)
+            for note in kept_apart {
+                append_warning(warning, format!("Offset: {note}"));
+            }
             let name = new_name(st, f, 0);
             st.bodies.push(ModelBody::traced_new(name, made, f.id));
             stays_a_surface(st, *stays_surface);
@@ -2589,6 +2600,15 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
         .into_iter()
         .map(|f| kernel::Frame { p: f.p.into(), leave: f.leave.into(), bend: f.bend.into(), bend_change: f.bend_change.into() })
         .collect())
+}
+
+/// What a Surface Extend says of a tangent extension that could not run off flat and follows
+/// the surface instead (#31971); nothing of another note.
+fn tangent_bends(n: &kernel::ExtendNote) -> Option<String> {
+    match n {
+        kernel::ExtendNote::TangentFollowsSurface => Some(format!("Surface Extend: {}.", kernel::TANGENT_FOLLOWS_THE_SURFACE)),
+        _ => None,
+    }
 }
 
 /// What Surface Extend says about an edge whose distance `d` is met at the middle of its side

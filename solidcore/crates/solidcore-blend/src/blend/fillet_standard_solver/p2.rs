@@ -3260,7 +3260,8 @@ impl CircularCrossSectionFsg {
 
     /// Require the radius bound over the full fitting domain, including
     /// for modes without normal refinement. Publish the three curves only
-    /// with a certified skin.
+    /// with a certified skin. A mirrored skin is bounded about the centre
+    /// reflected across each chord, a complement about the centre itself.
     pub(crate) fn create_radius_checked_skin(
         &self,
         k: &Kernel,
@@ -3296,6 +3297,7 @@ impl CircularCrossSectionFsg {
         [rail1, rail2]: [&mut BSplineCurve; 2],
         radius: Option<f64>,
     ) -> Result<BSplineSurface> {
+        use crate::blend::fillet_intersector::mirrored_round_within_radius;
         use crate::blend::fillet_intersector::round_within_radius;
         use crate::blend::fillet_intersector::SKIN_ROUNDS;
         use crate::geom::tol::ANG_TOL_RAD;
@@ -3324,7 +3326,21 @@ impl CircularCrossSectionFsg {
             || (width(span.min())? >= approx_tol_3d && width(span.max())? >= approx_tol_3d)
         {
             if let Some(r) = radius {
-                if !round_within_radius(k, &skin, center_line, r, approx_tol_3d)? {
+                // A mirrored section is the circle about the centre reflected
+                // across its chord. A complement keeps the centre.
+                let certified = if self.mirror {
+                    mirrored_round_within_radius(
+                        k,
+                        &skin,
+                        center_line,
+                        [&*rail1, &*rail2],
+                        r,
+                        approx_tol_3d,
+                    )?
+                } else {
+                    round_within_radius(k, &skin, center_line, r, approx_tol_3d)?
+                };
+                if !certified {
                     return Err(SolidError::blend(
                         OP,
                         BlendFailure::NotCertified {
@@ -3350,7 +3366,6 @@ impl CircularCrossSectionFsg {
             .saturating_mul(crate::blend::fillet_intersector::SKIN_STATION_FACTOR);
         // A single sequence of fits serves both checks. Do not start a
         // new sequence for every subdivision of the original rails.
-        let mut radius_unproved = false;
         let mut rounds = 0;
         loop {
             let knots = rail1.knots(None)?.0;
@@ -3377,11 +3392,8 @@ impl CircularCrossSectionFsg {
                     Some(r) => round_within_radius(k, &skin, center_line, r, approx_tol_3d)?,
                     None => true,
                 };
-                if worst < ANG_TOL_RAD {
-                    if certified {
-                        return Ok(skin);
-                    }
-                    radius_unproved = true;
+                if worst < ANG_TOL_RAD && certified {
+                    return Ok(skin);
                 }
             }
             // Only a failed fit needs to test proposed knots.
@@ -3410,7 +3422,9 @@ impl CircularCrossSectionFsg {
                 }
             }
             if splits.is_empty() {
-                if radius_unproved {
+                // A fit inside the normal limit could only reach this
+                // point by failing its own radius check.
+                if worst < ANG_TOL_RAD {
                     return Err(SolidError::blend(
                         OP,
                         BlendFailure::NotCertified {
@@ -6100,6 +6114,85 @@ mod tests {
                 &mut b,
             )
             .unwrap();
+        }
+    }
+
+    /// WR-21288's wide round between z = 0 and x = 5 (radius 2), mirrored with and
+    /// without its complement, through the checked entry with exact circles: each
+    /// section is the circle about x = 5, z = 0, the centre x = 3, z = 2 reflected
+    /// across the chord. The skin is certified about those centres, which the
+    /// unmirrored centre cannot certify.
+    #[test]
+    fn a_checked_mirrored_skin_is_certified_about_the_reflected_centres() {
+        let k = Kernel::default();
+        let tolerance = 0.01;
+        for complement in [true, false] {
+            let fsg = CircularCrossSectionFsg {
+                approximate_arcs: false,
+                mirror: true,
+                complement,
+                ..Default::default()
+            };
+            let mut c = line(p(3., -5., 2.), p(3., 15., 2.));
+            let mut a = line(p(3., -5., 0.), p(3., 15., 0.));
+            let mut b = line(p(5., -5., 2.), p(5., 15., 2.));
+            a.insert_one_knot(0.25, 1).unwrap();
+            let snapshot =
+                |curves: [&BSplineCurve; 3]| curves.map(|c| c.nurb_ref().unwrap().clone());
+            let before = snapshot([&c, &a, &b]);
+            let result =
+                fsg.create_radius_checked_skin(&k, tolerance, 2.5, &mut c, [&mut a, &mut b]);
+            assert!(result.is_err_and(|e| e.is_not_certified()));
+            assert_eq!(snapshot([&c, &a, &b]), before);
+            let skin = fsg
+                .create_radius_checked_skin(&k, tolerance, 2., &mut c, [&mut a, &mut b])
+                .unwrap();
+            assert!(!crate::blend::fillet_intersector::round_within_radius(
+                &k, &skin, &c, 2., tolerance
+            )
+            .unwrap());
+            let d = skin.natural_uv_domain();
+            let (mut reflected, mut unmirrored): (f64, f64) = (0., 0.);
+            for i in 0..=8 {
+                for j in 0..=16 {
+                    let uv = Point2::new(
+                        d.min().x + (d.max().x - d.min().x) * f64::from(i) / 8.,
+                        d.min().y + (d.max().y - d.min().y) * f64::from(j) / 16.,
+                    );
+                    let q = *skin
+                        .evaluate(uv, 0, 0, EvaluateFlags::default())
+                        .unwrap()
+                        .first()
+                        .unwrap()
+                        .first()
+                        .unwrap();
+                    reflected = reflected.max((q.distance(p(5., q.y, 0.)) - 2.).abs());
+                    unmirrored = unmirrored.max((q.distance(p(3., q.y, 2.)) - 2.).abs());
+                }
+            }
+            assert!(
+                reflected <= tolerance,
+                "{reflected:e} off the radius about x = 5, z = 0"
+            );
+            assert!(unmirrored > tolerance, "{unmirrored:e}: not a wide section");
+        }
+    }
+
+    #[test]
+    fn a_mirror_with_unequal_rails_uses_the_chord_line() {
+        let k = Kernel::default();
+        for complement in [true, false] {
+            let fsg = CircularCrossSectionFsg {
+                approximate_arcs: false,
+                mirror: true,
+                complement,
+                ..Default::default()
+            };
+            let mut c = line(p(0., -5., 0.), p(0., 15., 0.));
+            let mut a = line(p(0., -5., -2.005), p(0., 15., -2.005));
+            let mut b = line(p(1.995, -5., 0.), p(1.995, 15., 0.));
+            fsg.create_radius_checked_skin(&k, 0.01, 2., &mut c, [&mut a, &mut b])
+                .unwrap();
         }
     }
 

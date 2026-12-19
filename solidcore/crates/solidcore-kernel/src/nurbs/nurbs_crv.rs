@@ -446,7 +446,7 @@ pub fn knots_fixup_would_move(knots: &[f64], tol2d: f64) -> Option<[f64; 2]> {
 /// Poll before each whole-vector pass. A cancelled check caches nothing.
 ///
 /// # Errors
-/// A polling error or a repair that has not settled close enough to
+/// A non-finite station or tolerance, a polling error, or a repair too unsettled to
 /// decide whether inserting this station would affect the rail.
 pub fn knot_insertion_check(
     knots: &[f64],
@@ -460,6 +460,12 @@ pub fn knot_insertion_check(
     let fixed = zero.is_some_and(|z| knots_already_fixed(knots, tol2d, z));
     let mut repaired = None;
     move |t, poll| {
+        if !t.is_finite() || !tol2d.is_finite() {
+            return Err(SolidError::InvalidInput {
+                operation: "knot_insertion_check",
+                reason: "non-finite station or tolerance",
+            });
+        }
         let at = knots.partition_point(|&u| u <= t);
         let (Some(zero), Some(&a), Some(&b)) = (
             zero,
@@ -2959,6 +2965,21 @@ mod tests {
 
     fn knot_insertion_fixup_would_move(knots: &[f64], t: f64, tol: f64) -> Option<[f64; 2]> {
         knot_insertion_check(knots, tol)(t, &mut || Ok(())).unwrap()
+    }
+
+    #[test]
+    fn knot_insertion_refuses_nonfinite_proposals() {
+        let knots = [0., 0., 0.5, 1., 1.];
+        let tol = crate::math::EFF_ZERO_PARAM;
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            for (t, tolerance) in [(bad, tol), (0.5 + 1e-9, bad)] {
+                assert!(matches!(
+                    knot_insertion_check(&knots, tolerance)(t, &mut || Ok(())),
+                    Err(SolidError::InvalidInput { .. })
+                ));
+            }
+        }
+        assert_eq!(knot_insertion_fixup_would_move(&knots, 0.5, tol), None);
     }
 
     #[test]
