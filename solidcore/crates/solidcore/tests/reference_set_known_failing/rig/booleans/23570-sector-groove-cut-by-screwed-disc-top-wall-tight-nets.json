@@ -1,0 +1,9 @@
+{
+ "why": "body 0: check: 6 failed: SmFace::Test #36 Face Near missing Seam: Face Surface Seam has suspicious Edge near seam [owner SmFace]; body 0: not a closed outward solid: the body is not a closed solid facing out: its validity check fails",
+ "distance": {
+  "body_count": 0.0,
+  "built": 0.0,
+  "valid": 1.0,
+  "volume": 0.0
+ }
+}

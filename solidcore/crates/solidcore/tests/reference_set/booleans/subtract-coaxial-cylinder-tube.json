@@ -1,0 +1,77 @@
+{
+ "case": "subtract-coaxial-cylinder-tube",
+ "family": "booleans",
+ "what": "a cylinder of radius 10, height 20, less a longer coaxial cylinder of radius 6: a tube",
+ "derivation": [
+  "V = pi (100 - 36) 20 = 12566.370614",
+  "A = 2 pi 10 20 + 2 pi 6 20 + 2 pi (100 - 36) = 2412.743158",
+  "F = 2 cylinders + 2 annuli; E = 4 circles + 2 seams; V = 4",
+  "Topology as the B-rep writes it (solidcore docs/validity-and-tolerances.md section 6): a closed curve is one edge with one vertex, a face across its closed surface's seam carries one seam edge, a pole is a vertex; a plane has no seam."
+ ],
+ "cross_check": "Euler-Poincare: V - E + F - R = 4 - 6 + 4 - 2 = 0 = 2 (S - G) = 2 (1 - 1)",
+ "calls": [
+  {
+   "op": "make_cylinder",
+   "inputs": [],
+   "params": {
+    "origin": [
+     0,
+     0,
+     0
+    ],
+    "radius": 10,
+    "height": 20
+   },
+   "outputs": [
+    "a"
+   ]
+  },
+  {
+   "op": "make_cylinder",
+   "inputs": [],
+   "params": {
+    "origin": [
+     0,
+     0,
+     -5
+    ],
+    "radius": 6,
+    "height": 30
+   },
+   "outputs": [
+    "b"
+   ]
+  },
+  {
+   "op": "boolean",
+   "inputs": [
+    "a",
+    "b"
+   ],
+   "params": {
+    "op": "subtract"
+   },
+   "outputs": [
+    "c"
+   ]
+  }
+ ],
+ "result": [
+  {
+   "made": "c"
+  }
+ ],
+ "expected": {
+  "body_count": 1,
+  "volume_mm3": 4021.238597,
+  "area_mm2": 2412.743158,
+  "faces": 4,
+  "edges": 6,
+  "vertices": 4,
+  "genus": 1,
+  "source": "analytic",
+  "tolerance": {
+   "rel": 1e-06
+  }
+ }
+}
