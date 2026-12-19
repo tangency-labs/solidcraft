@@ -1,0 +1,1 @@
+offset: radial-sector convexity at a 0-degree knife-edge cusp resolves concave vs convex sectors from second-order normal curvatures instead of returning false
