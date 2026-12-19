@@ -28,7 +28,7 @@ macro_rules! sketch_preferences {
             /// Draw the theme's halo colour as a rim under dimension lines, their arrows and fully
             /// constrained sketch lines, so they read on a lit face in the Dark theme (#17575). Off draws
             /// them bare, as before.
-            dimension_rim: bool = true, PAGE_SKETCH => check_tr("prefs.dimension_rim");
+            dimension_rim: bool = true, PAGE_SKETCH => check_id_help("prefs.dimension_rim", "prefs.dimension_rim_tip");
             dimension_step_deg: f64 = 1.0, PAGE_SKETCH, accept(DIMENSION_STEP_DEG);
             /// What the dimension window's arrows, Up/Down and the wheel add to a length (millimetres,
             /// converted to the unit the value is written in) and to an angle (degrees).
@@ -150,7 +150,7 @@ macro_rules! sketch_preferences {
             sketch_snap_to_visible_grid: bool = true, PAGE_SKETCH;
             /// Shift while drawing a Two-Point, Center, Rounded or 3-Point Rectangle makes it a square and adds an Equal
             /// constraint (#18114). Off (the default): Shift prefers a line midpoint there, as it always has.
-            sketch_square_rectangles: bool = false, PAGE_SKETCH => check_tr("prefs.sketch_square_rectangles");
+            sketch_square_rectangles: bool = false, PAGE_SKETCH => check_id_help("prefs.sketch_square_rectangles", "prefs.sketch_square_rectangles_tip");
             /// A sketch's icon in History and the browser takes the colour of its solve state, and its
             /// tooltip names the state (#7245). Off: every sketch has the same icon, as before.
             sketch_state_icons: bool = true, PAGE_SKETCH;

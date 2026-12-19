@@ -12,9 +12,10 @@ use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
 use solidcraft_doc::drawing::dimension::{
-    Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, LinePick, ModelEdge, ModelFace, ModelPoint,
-    Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length, check_set_targets,
+    AngleArm, Candidate, CornerPick, DEFAULT_DECIMALS, Dimension, DimensionKind, DimensionTolerance, EdgePick, LinePick, ModelEdge, ModelFace,
+    ModelPoint, Reference, Resolved, RoundFace, SeenCylinder, SetKind, Silhouette, Status, TextPlace, check_chain_length, check_set_targets,
 };
+use solidcraft_doc::drawing::flat_ref::{FlatFeatures, FlatKind, FlatRef};
 use solidcraft_doc::drawing::length_format::LengthFormat;
 use solidcraft_doc::drawing::line_maths::LineCoords;
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
@@ -24,6 +25,7 @@ use solidcraft_geom::Aabb2;
 use solidcraft_geom::prelude::*;
 
 use solidcraft_geom::paper::Scene;
+use solidcraft_geom::paper::annotate::EndStyle;
 use solidcraft_sketch::PaperFonts;
 
 use super::CommandSpec;
@@ -33,8 +35,9 @@ use crate::drawing_scene::{NO_PLACE, moved};
 use crate::drawing_view::Room;
 use crate::params::bad;
 use crate::schema::drawing_dimension::{
-    AddParams, ArrowResult, CandidateResult, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet, EdgeParam, EditParams, EditResult,
-    FaceParam, InspectParams, KindParam, MemberResult, OverallAxis, PickParam, RepairParams, SilhouetteParam, SlotParam, ToleranceParam,
+    AddParams, ArmParam, ArrowResult, BendParam, CandidateResult, CornerParam, DimensionLayoutResult, DimensionResult, DimensionSet, EdgeParam,
+    EditParams, EditResult, FaceParam, FlatPlaceParam, InspectParams, KindParam, MemberResult, OverallAxis, PickParam, RepairParams, SilhouetteParam,
+    SlotParam, ToleranceParam,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
@@ -65,8 +68,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DimensionResult>)
         .params(
             "view: a saved view's id; kind: {linear: {a, b: corners, direction?: aligned (default), horizontal, vertical or {along: [x, y]}, \
-             reading?: projected (default) or true}}, {length: {edge, direction?, reading?}}, {angle: {a, b: straight edges, reading?, \
-             other_side?}}, {radial: {edge: a circle or an arc the view sees face on, diameter?: by default for a whole circle or \
+             reading?: projected (default) or true}}, {length: {edge, direction?, reading?}}, {angle: {a, b: lines, each an edge \
+             (straight, or round and seen edge-on; also as {edge: an edge}) or {axis: a cylinder or cone face} for its axis; reading?, other_side?}}, \
+             {radial: {edge: a circle or an arc the view sees face on, diameter?: by default for a whole circle or \
              half a turn or more}}, {cylinder: {face: a face of a whole cylinder the view doesn't see end-on, read as Ø between its \
              silhouettes}}, {sphere: {face: a face of a sphere, read as SØ when the body's faces on it are the whole sphere, else as SR \
              on the arc of its outline in the view that is on them}}, {cone: {face: a face of a cone whose two silhouettes in the view \
@@ -85,10 +89,15 @@ pub static COMMANDS: &[CommandSpec] = &[
              nearest first; a target before the origin along the line, or in line with it, can't be measured} or {ordinate: as a \
              baseline's, with 1 to 64 targets: each target's distance at the end of a leader from it, the origin's as 0, numbers that \
              would overlap moved apart; a horizontal line runs right and a vertical one up, an aligned line or one along a direction runs from the origin \
-             toward the last target, and a target before the origin reads negative}; an edge is a point on it [x, y, z] in the design's frame, {point} or {body, index}, and a \
+             toward the last target, and a target before the origin reads negative}; on a flat pattern view, which draws no model edges, its body's flat (#19754): \
+             {flat_distance: {a, b: places, direction?: as a linear one's, aligned being square to a line}: a corner or a hole's centre to another, a point to a line square to it, \
+             or across two parallel lines (an edge and a bend line, two opposite edges)}, {flat_length: {line: an edge or a bend, direction?}} or {flat_radial: {hole, diameter?: \
+             true (default) or false for its radius}}, a place being {edge: [x, y]}, {bend: [x, y] or its number in the bend table}, {corner: [x, y]} or {hole: [x, y]} in the flat's own mm \
+             (sheet.flat_pattern's, before the view's turn; drawing.scene.line's flat names one), the nearest of its kind: saved by where it lies and which way it faces, found again \
+             as the nearest of its kind facing that way within 5 sheet thicknesses of where it was (an edge or a corner that is the only one facing its way however far it moved), lost when there is none, ambiguous when two are as near or none of several is in reach; an edge is a point on it [x, y, z] in the design's frame, {point} or {body, index}, and a \
              corner a point, {point}, {edges: [2 to 16 edges, or one: its end that no other edge reaches, as a dome's tip on its axis]}, {centre: an edge that is a circle or an arc} or {intersection: {a, b}} (the virtual sharp where two lines meet, each {edge} or {axis: a cylinder or cone face}, with its own path?), and a face a point on \
              it, {point} or {body, index}, each with path?: the \
-             occurrences its body is placed through, from the top; offset_mm?: the dimension line's distance on paper, signed, on the view's own axes: a linear, length, chain or set one's line \n             is above or left of what it measures when positive, below or right when negative, and a turned view turns those sides with it (default 10; \n             a linear, length, chain or set one's on the side away from what it measures; a single linear, radial or overall dimension, chain or baseline uses the other side if only that side fits in the drawing space; a chain or baseline can also move closer if both sides cross the border; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper); \n             text?: centred (default) or {at: [x, y]} from the view's centre; text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: \n             [x, y], a point its line, arc or leader passes through, in paper mm from the sheet's lower-left corner, as edit's drag \n             (instead of offset_mm and text; not a set's yet); decimals?: 0..6 (default 2); text_height?: the height its \n             text is set at, in millimetres, 1 to 50 (default: the drawing's); length_format?: decimal (with its own decimals) or \n             fractional_inch, where the drawing's unit is the inch (default: the drawing's), with fraction_denominator?: 2, 4, 8, 16, 32 or 64; override_text?: its text, in which \n             {value} is its measured number as it reads alone (Ø12.00), so `2× {value} THRU` follows the model, and {{ and }} are a brace each (not a \n             chain's or a set's); tolerance?: {plus, minus}, {upper, lower} (in the drawing's units, degrees for an angle) or {fit: \"H7\"} \n             shown in ISO 129-1 layout (not a chain's or a set's); dry_run?: true to answer what it would add, adding nothing (no id is taken, no undo step) → what \n             drawing.dimension.inspect answers for it. Saved by the edges' names, never the points picked; one the \
+             occurrences its body is placed through, from the top; offset_mm?: the dimension line's distance on paper, signed, on the view's own axes: a linear, length, chain or set one's line is above or left of what it measures when positive, below or right when negative, and a turned view turns those sides with it (default 10; a linear, length, chain or set one's on the side away from what it measures; a single linear, radial or overall dimension, chain or baseline uses the other side if only that side fits in the drawing space; a chain or baseline can also move closer if both sides cross the border; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper); text?: centred (default) or {at: [x, y]} from the view's centre; text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], a point its line, arc or leader passes through, in paper mm from the sheet's lower-left corner, as edit's drag (instead of offset_mm and text; not a set's yet); decimals?: 0..6 (default 2); text_height?: the height its text is set at, in millimetres, 1 to 50 (default: the drawing's); length_format?: decimal (with its own decimals) or fractional_inch, where the drawing's unit is the inch (default: the drawing's), with fraction_denominator?: 2, 4, 8, 16, 32 or 64; override_text?: its text, in which {value} is its measured number as it reads alone (Ø12.00), so `2× {value} THRU` follows the model, and {{ and }} are a brace each (not a chain's or a set's); first_end?, second_end?: how its lines end at the first thing it measures from and at the other end, each over its sheet's, filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none (a chain's or a set's at every member; a radius has a first end only, a diameter's first is the rim nearest its text, and an ordinate set has neither); tolerance?: {plus, minus}, {upper, lower} (in the drawing's units, degrees for an angle) or {fit: \"H7\"} shown in ISO 129-1 layout (not a chain's or a set's); dry_run?: true to answer what it would add, adding nothing (no id is taken, no undo step) → what drawing.dimension.inspect answers for it. Saved by the edges' names, never the points picked; one the \
              view can't measure, or on a part it doesn't draw, is refused. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. This is the way to dimension a view, never a free line or text note; drawing.dimension.from_model brings the model's own dimensions in. One undo step; no model is evaluated.",
         ),
     CommandSpec::new(EDIT, "Edit Drawing Dimension", crate::checked!("drawing.dimension.edit", edit)).begins_edit_when(crate::edit_start::changes_editor_fields)
@@ -98,7 +107,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&EDIT_CONTRACT)
         .output(output_schema_for::<EditResult>)
         .params(
-            "dimension: its id; set: {offset_mm?: signed, as add's, on the view's own axes (positive above or left, and a turned view turns those sides with it; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper), text?: centred or {at: [x, y]}, decimals?: 0..6, text_height?: the height its text is set at, in millimetres, 1 to 50, or null to set it at the drawing's again, length_format?: decimal or fractional_inch, or null to write its length as the drawing does again, fraction_denominator?: 2, 4, 8, 16, 32 or 64 (alone, the fraction of a fractional one), override_text?: its text ({value} is its measured number as it reads alone, {{ and }} \n             a brace each; without {value} it is shown instead of the number), or null to show the number again; tolerance?: {plus, minus}, {upper, lower}, {fit: \"H7\"}, or null to remove it; direction?, reading?: a linear or length dimension's, reading? and other_side?: an angle's, diameter?: a \n             radial dimension's, direction?: a chain's, a set's or a silhouettes one's, targets?: a set's {remove?: [numbers from 0, \n             each once], add?: [corners]}, taken out first, then added after the rest, the set kept as one dimension; a drag (not a \n             set's yet), instead of offset_mm and text: text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], \n             a point its line, arc or leader (a baseline set's nearest line, the end of an ordinate set's leaders) passes through, each in paper mm from the sheet's lower-left corner, as inspect's layout} → \n             {dimension, changed: [fields]}. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. What it measures stays, a set's targets aside: to measure something else, add a new \n             one; a set its view can't measure after the change, or a target on a part the view doesn't draw, is refused. One undo \n             step, none when nothing changes; no model is evaluated.",
+            "dimension: its id; set: {offset_mm?: signed, as add's, on the view's own axes (positive above or left, and a turned view turns those sides with it; an ordinate set uses the other side, or moves closer, where its own would lie over another view or off the paper), text?: centred or {at: [x, y]}, decimals?: 0..6, text_height?: the height its text is set at, in millimetres, 1 to 50, or null to set it at the drawing's again, length_format?: decimal or fractional_inch, or null to write its length as the drawing does again, fraction_denominator?: 2, 4, 8, 16, 32 or 64 (alone, the fraction of a fractional one), override_text?: its text ({value} is its measured number as it reads alone, {{ and }} a brace each; without {value} it is shown instead of the number), or null to show the number again; first_end?, second_end?: as add's, each filled_arrow, closed_arrow, open_arrow, oblique, dot, open_circle or none, or null for its sheet's; tolerance?: {plus, minus}, {upper, lower}, {fit: \"H7\"}, or null to remove it; direction?, reading?: a linear or length dimension's, reading? and other_side?: an angle's, diameter?: a radial dimension's, direction?: a chain's, a set's or a silhouettes one's, targets?: a set's {remove?: [numbers from 0, each once], add?: [corners]}, taken out first, then added after the rest, the set kept as one dimension; a drag (not a set's yet), instead of offset_mm and text: text_to_mm?: [x, y], where its text's centre goes, or line_through_mm?: [x, y], a point its line, arc or leader (a baseline set's nearest line, the end of an ordinate set's leaders) passes through, each in paper mm from the sheet's lower-left corner, as inspect's layout} → {dimension, changed: [fields]}. For cylinder, faces and silhouettes dimensions, a drag can refuse a line between the measured ends. If so, place it past an end. What it measures stays, a set's targets aside: to measure something else, add a new one; a set its view can't measure after the change, or a target on a part the view doesn't draw, is refused. One undo step, none when nothing changes; no model is evaluated.",
         ),
     CommandSpec::new(REPAIR, "Repair Drawing Dimension", crate::checked!("drawing.dimension.repair", repair)).begins_edit()
         .icon("dimension")
@@ -108,9 +117,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DimensionResult>)
         .params(
             "dimension: its id, one that reads lost or ambiguous; slot: which of its references, a or b (a linear dimension's corners, \
-             an angle's edges, the faces of silhouettes or of faces), edge (a length's or a radial one's), face (a cylinder's, a sphere's or a cone's), origin (a \
+             an angle's lines, the faces of silhouettes or of faces), edge (a length's or a radial one's), face (a cylinder's, a sphere's or a cone's), origin (a \
              set's) or a chain's point or a set's target by its number from 0, one that no longer finds the one thing it names; pick: what that reference names \
-             now, {edge}, {corner} or {face}, each as add takes it but without path (it keeps its own); a candidate inspect lists \
+             now, {edge}, {corner} or {face} (an angle's axis takes a face of its cylinder or cone, its edge an edge), each as add takes it but without path \
+             (it keeps its own); a candidate inspect lists \
              of the slot's kind passes back as it stands → what drawing.dimension.inspect answers for it. Saved by name; its id, \
              view, place and settings stay, and one the view can't measure is refused. One undo step; no model is evaluated.",
         ),
@@ -123,11 +133,11 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<DimensionResult>)
         .params(
             "dimension: its id → {dimension, view, record: as saved, status: ok, overridden, ambiguous, suppressed, failed, lost or unmeasurable, \
-             why?, value? (model mm, or degrees for an angle; a chain's overall, a set's farthest target), foreshortened?, text? \n             (none for a chain or a set; its text with {value} filled in), measured_text?: its number as it reads with no text of its own, \n             members?: a chain's [{value, text}] from its first point, or a set's for each target, last_good? (the value it last read, kept when the design \n             is saved, when it has none now), exact, candidates?: [{edge: {body, index}}, {corner: [x, y, z]} or {face: {body, index}}]: \
+             why?, value? (model mm, or degrees for an angle; a chain's overall, a set's farthest target), foreshortened?, first_end, second_end: how its lines end at each end, its own or its sheet's, text? (none for a chain or a set; its text with {value} filled in), measured_text?: its number as it reads with no text of its own, members?: a chain's [{value, text}] from its first point, or a set's for each target, last_good? (the value it last read, kept when the design is saved, when it has none now), exact, candidates?: [{edge: {body, index}}, {corner: [x, y, z]} or {face: {body, index}}]: \
              what an ambiguous name finds, or a lost one's leads; one of a slot's kind passes back to drawing.dimension.repair as it \
              stands, warnings?: its view edited since to leave out a part it measures, layout?: where it sits on its view's sheet \
              now, in paper mm from the sheet's lower-left corner, its lines before an arrowhead stops one: {extension_lines, \
-             dimension_lines: [[[x, y], ..]], arrows: [{tip, points: the unit direction}], text_boxes: [[4 corners]]: start and end \
+             dimension_lines: [[[x, y], ..]], arrows: [{tip, points: the unit direction, end: first or second}], text_boxes: [[4 corners]]: start and end \
              on the line's side, then end and start on the far side} (none when it isn't drawn; one the sheet leaves out for its \
              limits, or on a view whose lines fail, still has one, and drawing.scene's drawn says; none while its text waits for a \
              font, which is never waited for here), layout_why?: why it has no layout, or no box for its text, when status \
@@ -170,11 +180,18 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
     let (doc, model) = (&s.doc, &s.model);
     let edge = |e: &EdgeParam| doc.edge_reference(model, &e.pick, &e.path).map_err(|why| bad(ADD, why.to_string()));
     let corner = |c: &CornerParam| {
-        doc.corner_reference_drawn(model, &c.pick, &c.path, |name| body_is_drawn(drawn.as_ref(), &c.path, name))
+        doc.corner_reference_on(model, &c.pick, &c.path, drawn.as_ref().map(|d| &d.view), |name| body_is_drawn(drawn.as_ref(), &c.path, name))
             .map_err(|why| bad(ADD, why.to_string()))
     };
     let face = |f: &FaceParam| doc.face_reference(model, &f.pick, &f.path).map_err(|why| bad(ADD, why.to_string()));
+    let arm = |a: &ArmParam| match a {
+        ArmParam::Edge(e) => edge(e).map(AngleArm::Edge),
+        ArmParam::Line(line) => doc.line_reference(model, line).map(AngleArm::from).map_err(|why| bad(ADD, why.to_string())),
+    };
     let choose_diameter = matches!(request.kind, KindParam::Radial { diameter: None, .. });
+    // The flat a flat pattern dimension names its places on: its view's body's, read only for one.
+    let flat_kind = matches!(request.kind, KindParam::FlatDistance { .. } | KindParam::FlatLength { .. } | KindParam::FlatRadial { .. });
+    let flat = if flat_kind { flat_of_view(s, &record, view) } else { Err(bad(ADD, "not a flat pattern dimension")) };
     let kind = match request.kind {
         KindParam::Linear { a, b, direction, reading } => DimensionKind::Linear {
             a: corner(&a)?,
@@ -188,7 +205,7 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
             reading: reading.unwrap_or(Reading::Projected),
         },
         KindParam::Angle { a, b, reading, other_side } => {
-            DimensionKind::Angle { a: edge(&a)?, b: edge(&b)?, reading: reading.unwrap_or(Reading::Projected), other_side }
+            DimensionKind::Angle { a: arm(&a)?, b: arm(&b)?, reading: reading.unwrap_or(Reading::Projected), other_side }
         }
         KindParam::Radial { edge: e, diameter } => DimensionKind::Radial { edge: edge(&e)?, diameter: diameter.unwrap_or(false) },
         KindParam::Cylinder { face: f } => DimensionKind::Cylinder { face: face(&f)? },
@@ -203,6 +220,19 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
             DimensionKind::Faces { a: face(&a)?, b: face(&b)?, direction: direction.unwrap_or(LinearDirection::Aligned) }
         }
         KindParam::Overall { .. } => overall.ok_or_else(|| bad(ADD, "no overall size was worked out"))?,
+        KindParam::FlatDistance { a, b, direction } => {
+            let (body, flat) = flat?;
+            let (a, b) = (flat_place(&flat, a)?, flat_place(&flat, b)?);
+            DimensionKind::FlatDistance { body, a, b, direction: direction.unwrap_or(LinearDirection::Aligned) }
+        }
+        KindParam::FlatLength { line, direction } => {
+            let (body, flat) = flat?;
+            DimensionKind::FlatLength { body, line: flat_place(&flat, line)?, direction: direction.unwrap_or(LinearDirection::Aligned) }
+        }
+        KindParam::FlatRadial { hole, diameter } => {
+            let (body, flat) = flat?;
+            DimensionKind::FlatRadial { body, hole: flat_place(&flat, hole)?, diameter: diameter.unwrap_or(true) }
+        }
         KindParam::Chain { points, direction } => {
             // Counted before any point is looked up.
             check_chain_length(points.len()).map_err(|why| bad(ADD, why.to_string()))?;
@@ -249,6 +279,8 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         text_height: request.text_height,
         length_format,
         tolerance,
+        first_end: request.first_end.map(|style| style.0),
+        second_end: request.second_end.map(|style| style.0),
         choose_diameter,
         fit_sheet,
     };
@@ -265,6 +297,43 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         Ok(())
     })?;
     answer(s, ADD, id)
+}
+
+/// The body a flat pattern view `view` of `record` draws, and its flat's places: refused on any
+/// other view, and where the body's flat can't be read.
+fn flat_of_view(s: &Session, record: &Drawing, view: u64) -> Result<(String, FlatFeatures)> {
+    let resolved = record.resolve_view(view).map_err(|e| bad(ADD, e.to_string()))?;
+    let Some(of) = resolved.flat else {
+        return Err(bad(ADD, "a flat pattern dimension goes on a flat pattern view: this view draws the model, so dimension it by its edges"));
+    };
+    let state = s.model.state();
+    let sheet = state.surface_sheets.iter().find(|sheet| sheet.body == of.body);
+    let sheet = sheet.ok_or_else(|| bad(ADD, solidcraft_doc::sheet::not_sheet_metal(&of.body)))?;
+    sheet.flat_matches_body()?;
+    Ok((of.body, FlatFeatures::of(sheet)))
+}
+
+/// The place `param` names on `flat`: the nearest of its kind to its point, or bend by its number.
+fn flat_place(flat: &FlatFeatures, param: FlatPlaceParam) -> Result<FlatRef> {
+    let p = |[x, y]: [f64; 2]| Vec2::new(x, y);
+    let nearest = |at: [f64; 2], kind: FlatKind| flat.nearest(p(at), f64::INFINITY, &[kind]);
+    let (found, kind) = match param {
+        FlatPlaceParam::Edge(at) => (nearest(at, FlatKind::Edge), FlatKind::Edge),
+        FlatPlaceParam::Corner(at) => (nearest(at, FlatKind::Corner), FlatKind::Corner),
+        FlatPlaceParam::Hole(at) => (flat.hole_at(p(at)), FlatKind::Hole),
+        FlatPlaceParam::Bend(BendParam::At(at)) => (nearest(at, FlatKind::Bend), FlatKind::Bend),
+        FlatPlaceParam::Bend(BendParam::Number(n)) => {
+            let none = || bad(ADD, format!("the flat pattern has no bend {n}: its bend table numbers them from 1"));
+            return flat.bend(n).ok_or_else(none);
+        }
+    };
+    let what = match kind {
+        FlatKind::Edge => "straight edge",
+        FlatKind::Bend => "bend line",
+        FlatKind::Corner => "corner between straight edges",
+        FlatKind::Hole => "round cut-out",
+    };
+    found.ok_or_else(|| bad(ADD, format!("the flat pattern has no {what}")))
 }
 
 /// The kind of an overall width or height of `body` on view `view` of `record`: its two bounding
@@ -291,6 +360,9 @@ pub(crate) struct NewDimension {
     /// How it writes its length; the drawing's when none.
     pub length_format: Option<LengthFormat>,
     pub tolerance: Option<DimensionTolerance>,
+    /// How its lines end at each end over its sheet's, when given.
+    pub first_end: Option<EndStyle>,
+    pub second_end: Option<EndStyle>,
     /// A radial dimension whose diameter is left to the default.
     pub choose_diameter: bool,
     /// A radial, overall, chain or baseline dimension placed without a drag.
@@ -345,6 +417,8 @@ pub(crate) fn placed(
         from_model: None,
         text_height: new.text_height,
         length_format: new.length_format,
+        first_end: new.first_end,
+        second_end: new.second_end,
     };
     // Read before it is added: a dimension its view can't measure would show nothing. Its id is the
     // newest, so taking it out again leaves the record as it was.
@@ -386,6 +460,13 @@ pub(crate) fn placed(
     {
         dimension.offset_mm = DEFAULT_OFFSET_MM * side_by_default(from, record, new.view, *direction, &r.points);
     }
+    if new.offset_mm.is_none()
+        && let DimensionKind::FlatDistance { direction, .. } | DimensionKind::FlatLength { direction, .. } = &dimension.kind
+        && let Some(r) = read.first()
+        && let Some(offset) = outside_the_flat(from, record, new.view, *direction, &r.points)
+    {
+        dimension.offset_mm = offset;
+    }
     if fit_sheet
         && let Some(r) = read.first()
         && let Some(offset) = fitting_offset(s, record, &dimension, r, cmd)
@@ -406,7 +487,7 @@ fn fitting_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Re
     } else {
         Room { space: sheet.drawing_space().ok()?, block: None }
     };
-    let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, cmd).ok()?;
+    let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, dimension.kind.flat_body().is_none(), cmd).ok()?;
     let fonts = PaperFonts::new(&d.font, &d.language, false);
     let text_height_mm = crate::drawing_dimension_paper::text_height_mm(d, dimension);
     let fits = |dimension: &Dimension| {
@@ -417,6 +498,7 @@ fn fitting_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Re
             on.rotation,
             on.breaks.as_ref(),
             on.line_group,
+            d.dimension_ends(dimension),
             TextDirection::of(d),
             &fonts,
             Default::default(),
@@ -498,6 +580,8 @@ pub(super) enum Slot<'a> {
     Edge(&'a mut ModelEdge),
     Point(&'a mut ModelPoint),
     Face(&'a mut ModelFace),
+    /// An angle's line: an edge, or a cylinder's or cone's axis by its face.
+    Arm(&'a mut AngleArm),
 }
 
 impl Slot<'_> {
@@ -509,8 +593,9 @@ impl Slot<'_> {
         let (doc, model) = (&s.doc, &s.model);
         let finds_one = match &self {
             Slot::Edge(edge) => doc.finds_one(model, Reference::Edge(edge)),
-            Slot::Point(point) => doc.finds_one_point(model, point),
+            Slot::Point(point) => doc.finds_one_point_on(model, point, drawn.map(|d| &d.view)),
             Slot::Face(face) => doc.finds_one(model, Reference::Face(face)),
+            Slot::Arm(arm) => doc.finds_one(model, arm.reference()),
         };
         if finds_one {
             return Err(bad(cmd, "this reference still finds what it names: only a lost or ambiguous one is repaired"));
@@ -523,6 +608,7 @@ impl Slot<'_> {
                     let (path_a, path_b) = match &*point {
                         ModelPoint::Intersection(old) => (old.intersection.a.path().to_vec(), old.intersection.b.path().to_vec()),
                         ModelPoint::Body(old) => (old.path.clone(), old.path.clone()),
+                        ModelPoint::Crossing(old) => (old.crossing.edge.path.clone(), old.crossing.edge.path.clone()),
                     };
                     let with_path = |line: &LinePick, path: Vec<u64>| match line {
                         LinePick::Edge { pick, .. } => LinePick::Edge { pick: pick.clone(), path },
@@ -533,6 +619,7 @@ impl Slot<'_> {
                 } else {
                     let path = match &*point {
                         ModelPoint::Body(old) => old.path.clone(),
+                        ModelPoint::Crossing(old) => old.crossing.edge.path.clone(),
                         ModelPoint::Intersection(old) if old.intersection.a.path() == old.intersection.b.path() => old.intersection.a.path().to_vec(),
                         ModelPoint::Intersection(_) => {
                             return Err(bad(
@@ -541,10 +628,22 @@ impl Slot<'_> {
                             ));
                         }
                     };
-                    *point = doc.corner_reference_drawn(model, p, &path, |name| body_is_drawn(drawn, &path, name)).map_err(named)?;
+                    *point =
+                        doc.corner_reference_on(model, p, &path, drawn.map(|d| &d.view), |name| body_is_drawn(drawn, &path, name)).map_err(named)?;
                 }
             }
             (Slot::Face(face), PickParam::Face(p)) => *face = doc.face_reference(model, p, &face.path).map_err(named)?,
+            // An axis is named by its face, and stays an axis; an edge stays an edge.
+            (Slot::Arm(arm), PickParam::Edge(p)) if matches!(arm, AngleArm::Edge(_)) => {
+                let path = arm.reference().path().to_vec();
+                *arm = AngleArm::Edge(doc.edge_reference(model, p, &path).map_err(named)?);
+            }
+            (Slot::Arm(arm), PickParam::Face(p)) if matches!(arm, AngleArm::Axis(_)) => {
+                let line = LinePick::Axis { pick: p.clone(), path: arm.reference().path().to_vec() };
+                *arm = doc.line_reference(model, &line).map(AngleArm::from).map_err(named)?;
+            }
+            (Slot::Arm(AngleArm::Edge(_)), _) => return Err(bad(cmd, "this reference is an edge: give {edge: …}")),
+            (Slot::Arm(AngleArm::Axis(_)), _) => return Err(bad(cmd, "this reference is an axis: give {face: …}, a face of the cylinder or cone")),
             (Slot::Edge(_), _) => return Err(bad(cmd, "this reference is an edge: give {edge: …}")),
             (Slot::Point(_), _) => return Err(bad(cmd, "this reference is a corner: give {corner: …}")),
             (Slot::Face(_), _) => return Err(bad(cmd, "this reference is a face: give {face: …}")),
@@ -572,7 +671,7 @@ pub(super) fn repair_reference(s: &mut Session, cmd: &str, now: Status, put: imp
 }
 
 /// The reference of `kind` that `slot` names: a linear dimension's corners `a` and `b`, a length's
-/// or a radial one's `edge`, an angle's edges `a` and `b`, a chain's points by number, a set's `origin`
+/// or a radial one's `edge`, an angle's lines `a` and `b`, a chain's points by number, a set's `origin`
 /// and its targets by number, a cylinder's,
 /// a sphere's or a cone's `face`, and the faces `a` and `b` of silhouettes (each keeps its side) or of faces.
 fn slot(kind: &mut DimensionKind, slot: SlotParam) -> Result<Slot<'_>> {
@@ -580,7 +679,7 @@ fn slot(kind: &mut DimensionKind, slot: SlotParam) -> Result<Slot<'_>> {
     let found = match kind {
         DimensionKind::Linear { a, b, .. } => a_or_b(slot, a, b).map(Slot::Point),
         DimensionKind::Length { edge, .. } | DimensionKind::Radial { edge, .. } => (slot == SlotParam::Edge).then_some(Slot::Edge(edge)),
-        DimensionKind::Angle { a, b, .. } => a_or_b(slot, a, b).map(Slot::Edge),
+        DimensionKind::Angle { a, b, .. } => a_or_b(slot, a, b).map(Slot::Arm),
         DimensionKind::Chain { points, .. } => match slot {
             SlotParam::Point(k) => points.get_mut(k).map(Slot::Point),
             _ => None,
@@ -595,6 +694,8 @@ fn slot(kind: &mut DimensionKind, slot: SlotParam) -> Result<Slot<'_>> {
         }
         DimensionKind::Silhouettes { a, b, .. } => a_or_b(slot, &mut a.face, &mut b.face).map(Slot::Face),
         DimensionKind::Faces { a, b, .. } => a_or_b(slot, a, b).map(Slot::Face),
+        // A flat's places are found again by where they lie, never repaired by a pick.
+        DimensionKind::FlatDistance { .. } | DimensionKind::FlatLength { .. } | DimensionKind::FlatRadial { .. } => None,
     };
     found.ok_or_else(|| bad(REPAIR, format!("this dimension's slots are {fits}")))
 }
@@ -613,13 +714,16 @@ fn slots(kind: &DimensionKind) -> String {
     match kind {
         DimensionKind::Linear { .. } => "`a` and `b`, its corners".into(),
         DimensionKind::Length { .. } | DimensionKind::Radial { .. } => "`edge`".into(),
-        DimensionKind::Angle { .. } => "`a` and `b`, its edges".into(),
+        DimensionKind::Angle { .. } => "`a` and `b`, its lines".into(),
         DimensionKind::Chain { points, .. } => format!("its points, 0 to {}", points.len().saturating_sub(1)),
         DimensionKind::Baseline { targets, .. } | DimensionKind::Ordinate { targets, .. } => {
             format!("`origin`, and its targets, 0 to {}", targets.len().saturating_sub(1))
         }
         DimensionKind::Cylinder { .. } | DimensionKind::Sphere { .. } | DimensionKind::Cone { .. } | DimensionKind::Torus { .. } => "`face`".into(),
         DimensionKind::Silhouettes { .. } | DimensionKind::Faces { .. } => "`a` and `b`, its faces".into(),
+        DimensionKind::FlatDistance { .. } | DimensionKind::FlatLength { .. } | DimensionKind::FlatRadial { .. } => {
+            "none: a flat pattern dimension finds its places by where they lie on the flat; add a new one instead".into()
+        }
     }
 }
 
@@ -670,7 +774,9 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             .map(|resolved| crate::drawing_view::DrawnView::new(s, resolved));
             let name = |c: &CornerParam| {
                 s.doc
-                    .corner_reference_drawn(&s.model, &c.pick, &c.path, |body| body_is_drawn(drawn.as_ref(), &c.path, body))
+                    .corner_reference_on(&s.model, &c.pick, &c.path, drawn.as_ref().map(|d| &d.view), |body| {
+                        body_is_drawn(drawn.as_ref(), &c.path, body)
+                    })
                     .map_err(|why| bad(EDIT, why.to_string()))
             };
             let added = targets.add.iter().map(name).collect::<Result<Vec<_>>>()?;
@@ -767,7 +873,7 @@ fn drag_on_sheet(s: &Session, d: &Drawing, id: u64, drag: Drag, cmd: &str) -> Re
         .read_on(d, &[(id, dimension.view)], solidcraft_doc::Document::resolve_dimensions)
         .map_err(|e| bad(cmd, e.to_string()))?;
     let r = read.into_iter().next().ok_or_else(|| bad(cmd, format!("dimension {} wasn't read", ids::encode(id))))?;
-    let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, cmd).map_err(|why| bad(cmd, why))?;
+    let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, dimension.kind.flat_body().is_none(), cmd).map_err(|why| bad(cmd, why))?;
     let lettering = PaperFonts::new(&d.font, &d.language, false);
     // What an ordinate set's leaders stand off, as its layout reads it.
     let drawn =
@@ -843,6 +949,22 @@ fn side_by_default(s: &Session, drawing: &Drawing, view: u64, direction: LinearD
     }
 }
 
+/// A new flat pattern dimension's offset on view `view`: its line [`DEFAULT_OFFSET_MM`] past the
+/// flat's outline on the side the measured places are nearer, so it never lies across the flat. None
+/// where the view or its flat can't be read.
+fn outside_the_flat(s: &Session, drawing: &Drawing, view: u64, direction: LinearDirection, points: &[Vec3]) -> Option<f64> {
+    let resolved = crate::drawing_view::drawn_view(s, drawing, view).ok()?;
+    let (_, flat) = flat_of_view(s, drawing, view).ok()?;
+    let basis = resolved.basis;
+    let (a, b) = (basis.to_local(*points.first()?), basis.to_local(*points.last()?));
+    let n = LineCoords::forward(direction, b - a)?.normal;
+    let ends: Vec<Vec2> = flat.edges.iter().flat_map(|e| [e.a, e.b]).map(|p| basis.to_local(p.extend(0.0))).collect();
+    let [low, high] = cad_geom::vec_geom::reach_from_middle(&ends, a, b, n)?;
+    // The view's paper only scales and shifts its own axes.
+    let factor = resolved.scale.value.factor();
+    Some(if high <= -low { high * factor + DEFAULT_OFFSET_MM } else { low * factor - DEFAULT_OFFSET_MM })
+}
+
 /// `set` made on dimension `id` of `d`, `targets` being a set's whole new list of targets when it
 /// changes them (counted and named by `edit`, before this), with a drag's offset and text place when
 /// `placed`: the fields it changes, by name.
@@ -892,7 +1014,13 @@ fn change(
     if let Some(tol) = tolerance {
         dimension.tolerance = tol;
     }
-    if set.diameter.is_some() && !matches!(dimension.kind, DimensionKind::Radial { .. }) {
+    if let Some(style) = set.first_end {
+        dimension.first_end = style.map(|style| style.0);
+    }
+    if let Some(style) = set.second_end {
+        dimension.second_end = style.map(|style| style.0);
+    }
+    if set.diameter.is_some() && !matches!(dimension.kind, DimensionKind::Radial { .. } | DimensionKind::FlatRadial { .. }) {
         return Err(bad(EDIT, "`diameter` is a radial dimension's"));
     }
     match &mut dimension.kind {
@@ -905,7 +1033,7 @@ fn change(
         }
         DimensionKind::Angle { reading, other_side, .. } => {
             if set.direction.is_some() {
-                return Err(bad(EDIT, "an angle has no `direction`: it measures between its edges' lines"));
+                return Err(bad(EDIT, "an angle has no `direction`: it measures between its lines"));
             }
             *reading = set.reading.unwrap_or(*reading);
             *other_side = set.other_side.unwrap_or(*other_side);
@@ -943,6 +1071,18 @@ fn change(
             }
             *direction = set.direction.unwrap_or(*direction);
         }
+        DimensionKind::FlatDistance { direction, .. } | DimensionKind::FlatLength { direction, .. } => {
+            if set.reading.is_some() || set.other_side.is_some() {
+                return Err(bad(EDIT, "a flat pattern dimension has only `direction`: a flat is read as it lies"));
+            }
+            *direction = set.direction.unwrap_or(*direction);
+        }
+        DimensionKind::FlatRadial { diameter, .. } => {
+            if set.direction.is_some() || set.reading.is_some() || set.other_side.is_some() {
+                return Err(bad(EDIT, "a cut-out's radius or diameter has only `diameter`"));
+            }
+            *diameter = set.diameter.unwrap_or(*diameter);
+        }
         DimensionKind::Cylinder { .. } => {
             if set.direction.is_some() || set.reading.is_some() || set.other_side.is_some() {
                 return Err(bad(EDIT, "a cylinder's diameter has no direction, reading or side: it reads between its silhouettes"));
@@ -979,7 +1119,10 @@ fn kind_settings(kind: &DimensionKind) -> (Option<LinearDirection>, Option<Readi
         | DimensionKind::Baseline { direction, .. }
         | DimensionKind::Ordinate { direction, .. }
         | DimensionKind::Silhouettes { direction, .. }
-        | DimensionKind::Faces { direction, .. } => (Some(*direction), None, false, false),
+        | DimensionKind::Faces { direction, .. }
+        | DimensionKind::FlatDistance { direction, .. }
+        | DimensionKind::FlatLength { direction, .. } => (Some(*direction), None, false, false),
+        DimensionKind::FlatRadial { diameter, .. } => (None, None, false, *diameter),
         DimensionKind::Cylinder { .. } | DimensionKind::Sphere { .. } | DimensionKind::Cone { .. } | DimensionKind::Torus { .. } => {
             (None, None, false, false)
         }
@@ -1034,6 +1177,8 @@ fn changed_fields(a: &Dimension, b: &Dimension) -> Vec<String> {
         ("text_height", a.text_height != b.text_height),
         ("length_format", a.length_format != b.length_format),
         ("tolerance", a.tolerance != b.tolerance),
+        ("first_end", a.first_end != b.first_end),
+        ("second_end", a.second_end != b.second_end),
         ("direction", x.0 != y.0),
         ("reading", x.1 != y.1),
         ("other_side", x.2 != y.2),
@@ -1072,10 +1217,13 @@ fn answer(s: &mut Session, cmd: &str, id: u64) -> Result<Value> {
     let (status, why, candidates) = status_words(r.status);
     let angle = dimension.kind.is_angle();
     let shown = |value: f64| if angle { value.to_degrees() } else { value };
+    let [first_end, second_end] = d.dimension_ends(dimension);
     let reply = DimensionResult {
         dimension: ids::encode(id),
         view: ids::encode(dimension.view),
         record: serde_json::to_value(dimension).map_err(|e| EngineError::Other(e.to_string()))?,
+        first_end,
+        second_end,
         status: status.to_string(),
         why,
         value: r.measured.map(|m| shown(m.value)),
@@ -1152,7 +1300,9 @@ fn layout_on_sheet(s: &Session, d: &Drawing, dimension: &Dimension, r: &Resolved
     let layout = DimensionLayoutResult {
         extension_lines: lines(LineRole::Extension),
         dimension_lines: lines(LineRole::Dimension),
-        arrows: paper.layout.arrows.iter().map(|(tip, dir)| ArrowResult { tip: at(tip), points: [dir.x, dir.y] }).collect(),
+        arrows: (paper.layout.arrows.iter().zip(&paper.layout.arrow_ends))
+            .map(|((tip, dir), end)| ArrowResult { tip: at(tip), points: [dir.x, dir.y], end: Some(*end) })
+            .collect(),
         text_boxes: paper.layout.text_boxes.iter().map(|corners| corners.each_ref().map(at)).collect(),
     };
     (Some(layout), paper.why)
@@ -1169,18 +1319,38 @@ fn alone_on_sheet(
 ) -> std::result::Result<(crate::drawing_dimension_paper::OnPaper, Vec2, Scene), Option<String>> {
     // The view draws from where the design places its parts, as the sheet does; a dimension reads the
     // same either way, as it reads the model, not the session's moves.
-    let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, true, INSPECT).map_err(|why| Some(why.to_string()))?;
+    let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, dimension.kind.flat_body().is_none(), INSPECT)
+        .map_err(|why| Some(why.to_string()))?;
     let centre = on.centre;
-    // An ordinate set keeps clear of what its view draws, as on the sheet: read only for one.
-    let drawn =
-        if matches!(dimension.kind, DimensionKind::Ordinate { .. }) { crate::drawing_scene::view_shape_now(s, d, dimension.view) } else { None };
+    // An ordinate set keeps clear of what its view draws, and a linear dimension to a hole centre
+    // starts its extension line past any centre mark or centreline on the view: read only when needed.
+    let needs_centre = matches!(dimension.kind, DimensionKind::Linear { .. })
+        && (d.view(dimension.view).is_some_and(|v| v.centre_marks.is_some())
+            || d.centre_marks.iter().any(|m| m.view == dimension.view)
+            || d.centre_lines.iter().any(|l| l.view == dimension.view)
+            || d.centre_circles.iter().any(|c| c.view == dimension.view));
+    let drawn = if matches!(dimension.kind, DimensionKind::Ordinate { .. }) || needs_centre {
+        crate::drawing_scene::view_shape_now(s, d, dimension.view)
+    } else {
+        None
+    };
     let shape = crate::drawing_scene::ShapeNow::shape(drawn.as_ref());
     // Asks for a font to fall back to and doesn't wait: add and its dry run run on the window thread.
     let fonts = PaperFonts::new(&d.font, &d.language, false);
     let text_height_mm = crate::drawing_dimension_paper::text_height_mm(d, dimension);
-    let Some(paper) =
-        paper_group(dimension, r, &on.frame, on.rotation, on.breaks.as_ref(), on.line_group, TextDirection::of(d), &fonts, shape, text_height_mm)
-    else {
+    let Some(paper) = paper_group(
+        dimension,
+        r,
+        &on.frame,
+        on.rotation,
+        on.breaks.as_ref(),
+        on.line_group,
+        d.dimension_ends(dimension),
+        TextDirection::of(d),
+        &fonts,
+        shape,
+        text_height_mm,
+    ) else {
         return Err((!r.points.is_empty()).then(|| NO_PLACE.to_string()));
     };
     let alone = alone_scene(&paper, centre, on.size).map_err(Some)?;
