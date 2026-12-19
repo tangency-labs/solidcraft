@@ -375,7 +375,7 @@ pub fn plan(
             .map(|a| a.implicit()))
     };
     let (i0, i1) = (implicit(*f0)?, implicit(*f1)?);
-    let ((cyl, origin, axis, bore), (sph, centre, ball)) = match (i0, i1) {
+    let ((cyl, origin, axis, bore, tan_angle), (sph, centre, ball)) = match (i0, i1) {
         (
             Some(Implicit::Cone {
                 origin,
@@ -384,7 +384,10 @@ pub fn plan(
                 tan_angle,
             }),
             Some(Implicit::Sphere { centre, radius: r }),
-        ) if tan_angle == 0.0 => ((*f0, origin, axis, radius.abs()), (*f1, centre, r)),
+        ) => (
+            (*f0, origin, axis, radius.abs(), tan_angle),
+            (*f1, centre, r),
+        ),
         (
             Some(Implicit::Sphere { centre, radius: r }),
             Some(Implicit::Cone {
@@ -393,10 +396,13 @@ pub fn plan(
                 radius,
                 tan_angle,
             }),
-        ) if tan_angle == 0.0 => ((*f1, origin, axis, radius.abs()), (*f0, centre, r)),
+        ) => (
+            (*f1, origin, axis, radius.abs(), tan_angle),
+            (*f0, centre, r),
+        ),
         _ => return Ok(None),
     };
-    if !(ball > zone && bore > zone && bore < ball - zone) {
+    if tan_angle != 0.0 || !(ball > zone && bore > zone && bore < ball - zone) {
         return Ok(None);
     }
     let Ok(axis) = axis.unitize() else {
