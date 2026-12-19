@@ -2893,7 +2893,7 @@ mod tests {
         let along = Vec3::new(0.0, ch / n, sh / n);
         let toward = Vec3::new(0.0, -sh / n, ch / n);
         let section = |domain: Extent2d| {
-            let mut plane = crate::surface::plane::Plane::new(
+            let mut plane = Plane::new(
                 touch,
                 along,
                 toward,
