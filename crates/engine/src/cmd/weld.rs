@@ -172,6 +172,8 @@ fn create_parsed(s: &mut Session, mut settings: WeldSettings, symbol: Option<Sym
         let state = s.world_state().map_err(|e| bad(CMD, e.to_string()))?;
         // Tangent Chain on a pick by command, as the Weld panel's picks bring it (FO44)
         solidcraft_doc::weld_path::chain_edge_picks(&mut settings, &state);
+        // a seam clicked at the ends of a guide sketch's curves follows them (SE16)
+        solidcraft_doc::weld_path::seam_clicks_on_sketch(&mut settings, &state);
         // the bead the weld tool previewed for exactly this weld on this model is placed as it
         // is: building it again here would hold the window for as long as the preview took
         // (either way the weld keeps the start its From/To or intermittent lengths chose, T345)

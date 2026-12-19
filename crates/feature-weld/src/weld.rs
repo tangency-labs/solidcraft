@@ -936,7 +936,8 @@ impl WeldSettings {
         }
         if let Some(path) = &self.path {
             path.validate()?;
-            if self.picks.values().any(|group| !group.is_empty()) {
+            // (a seam along a guide sketch keeps the picks that name its sheets, SE16)
+            if self.weld_type != "seam" && self.picks.values().any(|group| !group.is_empty()) {
                 return Err("a floating weld's path takes the place of its picks: give one or the other".into());
             }
         } else if self.angle.is_some()

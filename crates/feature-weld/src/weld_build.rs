@@ -75,7 +75,7 @@ use crate::weld_joints::{DEFAULT_REACH_MM, FoundJoint, JointKind, cut, find_join
 use crate::weld_passes::{PassRefusal, Section, auto_layout, check_layout, pass_limits};
 use crate::weld_plug::{PROPOSED_CROWN, PlugFace, PlugFill, PlugRefusal, PlugStyle, gap_below, plug_weld};
 use crate::weld_projection::{Projection, ProjectionRefusal, ProjectionShape, projection_weld_as_found};
-use crate::weld_seam::{NUGGET_DEPTH, SeamNotice, SeamPiece, SeamRefusal, SeamShows, seam_site_as_found, seam_weld_fitted};
+use crate::weld_seam::{NUGGET_DEPTH, SeamNotice, SeamPiece, SeamRefusal, SeamShows, Turn, seam_site_as_found, seam_weld_fitted};
 use crate::weld_spot::{
     SpotFound, SpotLook, SpotNotice, SpotRefusal, SpotSide, SpotSite, SpotWeld, apart_on_curved, spot_site, spot_site_as_found, spot_site_curved,
     spot_weld_fitted, spot_weld_on,
@@ -397,6 +397,10 @@ impl WeldNotice {
             Self::Tack(TackNotice::Overlap { tack }) => Some(format!("Tack {} overlaps another tack.", tack + 1)),
             Self::Tack(TackNotice::Moved { tack, distance }) => Some(format!("Tack {}'s point lay {distance:.2} mm off the joint: moved onto it.", tack + 1)),
             Self::Tack(TackNotice::Gap { tack, gap }) => Some(format!("At tack {} the parts stand {gap:.2} mm apart: the tack bridges the gap.", tack + 1)),
+            Self::Stake(StakeNotice::OneHalf) => Some(
+                "The ends lie opposite each other on the round web: the stake weld runs the half counterclockwise seen from the top sheet. Click a point on the other half to run there."
+                    .to_owned(),
+            ),
             _ => None,
         }
     }
@@ -967,7 +971,11 @@ fn build_parts(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&W
     let mut passes_done = false;
     let mut built = match s.weld_type.as_str() {
         "fillet" => {
-            // (with the curved builder first, it has had its go above)
+            // (with the curved builder first, it has had its go above; a tube on a tube opening
+            // past 135° goes to it first anyway, item 25)
+            if !curved && let Some(built) = curved::first(s, parts, task)? {
+                return Ok((built, None));
+            }
             let current = fillet(s, parts, level);
             let chosen = if curved { current.map(|(b, c)| curved::Chosen::Current(b, c)) } else { curved::instead_of(s, parts, task, current) };
             let (mut built, chosen) = match chosen? {
@@ -6178,8 +6186,82 @@ fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<
     let [first, rest @ ..] = &line[..] else {
         return Err(WeldBuildRefusal::Picks("a seam weld needs a click on the top sheet (or two for its start and end)"));
     };
-    let mut start = at(first)?;
-    let mut path = rest.iter().map(|p| Ok(SeamPiece::Line { to: at(p)? })).collect::<Result<Vec<_>>>()?;
+    let start = at(first)?;
+    let path = rest.iter().map(|p| Ok(SeamPiece::Line { to: at(p)? })).collect::<Result<Vec<_>>>()?;
+    seam_on(s, parts, &line, &area, start, path)
+}
+
+/// A seam weld along a sketch's curves on the top sheet (SE16, Alexander 18 Dec): `segs`, a
+/// floating weld's path as the model reads it, laid on the flat face of a part it lies on, the
+/// parts picked first, then any. The sheets under it are the ones picked on other parts, else
+/// those the path's start lies over. Lines and arcs only.
+///
+/// # Errors
+/// [`WeldBuildRefusal::Picks`] where no flat face of a part carries the path's start, or the path
+/// is empty or has a spline; the seam's own refusals.
+pub fn seam_along(s: &WeldSettings, parts: &[(&str, &Body)], segs: &[PathSeg]) -> Result<BuiltWeld> {
+    let _span = solidcraft_profile::span("weld", "seam_along");
+    let Some(first) = segs.first() else { return Err(WeldBuildRefusal::Picks("a seam weld along a sketch needs a curve")) };
+    let start = first.start();
+    let start = [start.x, start.y, start.z];
+    let mut all = picked(s, "line", parts)?;
+    all.extend(picked(s, "area", parts)?);
+    // the parts picked first: their flat face the path's start lies on (a sketch drawn on it)
+    let reach = 0.01;
+    let mut order: Vec<usize> = all.iter().map(|p| p.part).collect();
+    order.extend(0..parts.len());
+    order.dedup();
+    let (top, face) = order
+        .into_iter()
+        .find_map(|k| {
+            let body = parts.get(k)?.1;
+            let f = body.face_within(start.into(), reach).ok().flatten()?;
+            body.planar_face(f).map(|_| (k, f))
+        })
+        .ok_or(WeldBuildRefusal::Picks("the sketch curve lies on no flat face of a part: draw it on the top sheet's face"))?;
+    // into the stack: the face's outward normal turned round
+    let out = parts[top].1.face_normal_at(face, start.into())?.ok_or(WeldBuildRefusal::Picks("the sketch curve lies on no flat face of a part"))?;
+    let into = [-out.x, -out.y, -out.z];
+    let mut path = Vec::with_capacity(segs.len());
+    for seg in segs {
+        match *seg {
+            PathSeg::Line { b, .. } => path.push(SeamPiece::Line { to: [b.x, b.y, b.z] }),
+            PathSeg::Arc { a, center, axis, angle } => {
+                let (a, center, axis): ([f64; 3], [f64; 3], [f64; 3]) = (a.into(), center.into(), axis.into());
+                // a turn about the stack's normal; an arc of half a turn or more in two
+                let turn = if angle * dot(axis, into) > 0.0 { Turn::Left } else { Turn::Right };
+                let halves = if angle.abs() >= std::f64::consts::PI { 2 } else { 1 };
+                let k = vscale(axis, 1.0 / dot(axis, axis).sqrt());
+                for i in 1..=halves {
+                    // `a` turned about the unit axis `k` through `center` (Rodrigues)
+                    let (sin, cos) = cad_geom::det::DetMath::det_sin_cos(angle * f64::from(i) / f64::from(halves));
+                    let v = vsub(a, center);
+                    let to = vadd(center, vadd(vadd(vscale(v, cos), vscale(cross(k, v), sin)), vscale(k, dot(k, v) * (1.0 - cos))));
+                    path.push(SeamPiece::Arc { center, to, turn });
+                }
+            }
+            _ => return Err(WeldBuildRefusal::Picks("a seam weld follows a sketch's lines and arcs only for now: this path has a spline")),
+        }
+    }
+    let line: Vec<Picked> =
+        std::iter::once(start).chain(path.iter().map(SeamPiece::to)).map(|p| Picked { part: top, index: face, at: Some(p), edge: false }).collect();
+    let area: Vec<Picked> = all.into_iter().filter(|p| p.part != top).collect();
+    seam_on(s, parts, &line, &area, start, path).map(|(built, _)| built)
+}
+
+/// [`seam`] once its path is known: from `start` along `path` on the sheet and face of `line`'s
+/// first pick, the other sheets named by `line` and `area`.
+fn seam_on(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    line: &[Picked],
+    area: &[Picked],
+    mut start: [f64; 3],
+    mut path: Vec<SeamPiece>,
+) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    let Some(first) = line.first() else {
+        return Err(WeldBuildRefusal::Picks("a seam weld needs a click on the top sheet (or two for its start and end)"));
+    };
     // From/To on a straight seam: its path cut to it; intermittent lengths: each a seam of its own
     // with both its ends (shortcut: one straight piece only; a seam through several points builds
     // whole until From/To runs over corners)
@@ -6204,7 +6286,7 @@ fn seam(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<
         }
         _ => row_not_shown(s, &mut told),
     }
-    let (mut order, mut sheets) = stack(&line, &area, parts);
+    let (mut order, mut sheets) = stack(line, area, parts);
     let mut picked_sheet = place(&order, first.part);
     // the top sheet alone picked: the sheets (or the web) under the path's start, as for a spot
     if sheets.len() < 2 {

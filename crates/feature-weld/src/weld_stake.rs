@@ -90,6 +90,9 @@ pub enum StakeNotice {
     /// Under piece `piece` the web does not run whole along the path: it turns off, ends or has a
     /// hole or a gap there, coming `by` nearer the path than at the start.
     WebNotAlong { piece: usize, by: f64 },
+    /// Two clicks lie so nearly opposite each other on a round web that either half is as near:
+    /// the weld runs the half counterclockwise as seen from the top sheet (SE26, his ruling 18 Dec).
+    OneHalf,
 }
 
 /// Why a stake weld is refused.
@@ -116,10 +119,6 @@ pub enum StakeRefusal {
     /// web's middle lies from the line, sideways, if the line across the start meets a web at all.
     #[error("no web under the stake weld{}", nearest_text(.nearest))]
     NoWebUnder { nearest: Option<f64> },
-    /// A straight run between two clicks over a round web, the clicks so nearly opposite each other
-    /// that the weld could follow either half of the web.
-    #[error("the stake weld's ends lie opposite each other on the round web: click a point between them on the side it runs")]
-    RoundWebHalf,
     /// The web stands `gap` under the top sheet at the path's start, as far as the zone reaches
     /// (a new weld's depth, the sheet's thickness) or further: the zone cannot reach it. (Less is
     /// built, with [`StakeNotice::Gap`].)
@@ -301,7 +300,7 @@ pub fn stake_site(
     let normal = out.value.map(|v| -v);
     let tol = profiles::zone_tolerance()?;
     // a straight run between clicks over a round web follows the web round (SE26)
-    let rounded = round_web(web, start, path, normal, width, tolerances.offset)?;
+    let (rounded, half) = round_web(web, start, path, normal, width, tolerances.offset)?;
     let path = rounded.as_deref().unwrap_or(path);
     let laid = lay(start, path, normal, tol)?;
     let quarter = affine::rotation([0.0; 3], normal, FRAC_PI_2)?;
@@ -439,6 +438,9 @@ pub fn stake_site(
     }
     notices.extend(uneven.map(|(piece, by)| StakeNotice::SkinUneven { piece, by }));
     notices.extend(off.map(|(piece, by)| StakeNotice::WebNotAlong { piece, by }));
+    if half {
+        notices.push(StakeNotice::OneHalf);
+    }
     Ok(StakeSite { start: new_start, path: new_path, normal, skin: t, notices })
 }
 
@@ -538,14 +540,15 @@ fn moved_radius(piece: &Laid, normal: [f64; 3], by: f64, tol: f64) -> Result<f64
 /// web's middle by more than `offset` turned into the arc about the web's axis, the shorter way
 /// round, its end moved radially to its start's radius: a stake weld follows the web it is welded
 /// into (SE26), and [`stake_site`] then snaps it onto the web's middle. None when no piece is such.
+/// With it, whether a piece's ends lay so nearly opposite each other that the two ways round
+/// differ by under the weld's `width`: that piece runs counterclockwise as seen from the top sheet.
 ///
 /// shortcut: a drawn arc right after a turned line keeps its own start, so `lay` refuses it if the
 /// line's end moved; take the moved end into that arc if such paths turn up.
 ///
 /// # Errors
-/// [`StakeRefusal::RoundWebHalf`] where a piece's ends lie so nearly opposite each other that the
-/// two ways round differ by under the weld's `width`; the kernel's.
-fn round_web(web: &Body, start: [f64; 3], path: &[SeamPiece], normal: [f64; 3], width: f64, offset: f64) -> Result<Option<Vec<SeamPiece>>> {
+/// The kernel's.
+fn round_web(web: &Body, start: [f64; 3], path: &[SeamPiece], normal: [f64; 3], width: f64, offset: f64) -> Result<(Option<Vec<SeamPiece>>, bool)> {
     // the web's round walls square to the skin, paired where they face each other across metal
     let walls: Vec<midsurface::CylinderFace> = (0..web.face_count())
         .filter_map(|f| solidcraft_kernel::exact_cylinder_face(web, f))
@@ -565,13 +568,14 @@ fn round_web(web: &Body, start: [f64; 3], path: &[SeamPiece], normal: [f64; 3], 
         }
     }
     if rings.is_empty() {
-        return Ok(None);
+        return Ok((None, false));
     }
     // how far `p` lies off the ring's middle, radially
     let off = |r: &midsurface::FacingCylinders, p: [f64; 3]| solidcraft_kernel::distance_to_line(r.axis_point, r.axis, p) - r.mid_radius;
     let mut out = Vec::with_capacity(path.len());
     let mut from = start;
     let mut turned_any = false;
+    let mut half = false;
     for piece in path {
         let next = match *piece {
             SeamPiece::Line { to } => {
@@ -588,10 +592,12 @@ fn round_web(web: &Body, start: [f64; 3], path: &[SeamPiece], normal: [f64; 3], 
                             return bad("a stake weld end on the round web's axis");
                         }
                         let turned = affine::signed_unit_angle(normal, scale(a, 1.0 / ra), scale(b, 1.0 / rb))?;
-                        if 2.0 * (PI - turned.abs()) * ra < width {
-                            return Err(StakeRefusal::RoundWebHalf);
-                        }
-                        let turn = if turned > 0.0 { Turn::Left } else { Turn::Right };
+                        // ends so nearly opposite that either half is as near: one half by
+                        // default, counterclockwise seen from the top sheet (`normal` points
+                        // down, away from the viewer, so that is a right turn about it)
+                        let opposite = 2.0 * (PI - turned.abs()) * ra < width;
+                        half |= opposite;
+                        let turn = if turned > 0.0 && !opposite { Turn::Left } else { Turn::Right };
                         SeamPiece::Arc { center: c, to: add(c, scale(b, ra / rb)), turn }
                     }
                 }
@@ -603,7 +609,7 @@ fn round_web(web: &Body, start: [f64; 3], path: &[SeamPiece], normal: [f64; 3], 
         };
         out.push(next);
     }
-    Ok(turned_any.then_some(out))
+    Ok((turned_any.then_some(out), half))
 }
 
 /// The skin's thickness at `p` on its picked face `face`, along `normal`, and the point under it

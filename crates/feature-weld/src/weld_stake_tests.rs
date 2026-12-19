@@ -151,7 +151,8 @@ fn an_arc_over_a_ring_web_is_snapped_to_the_web_s_radius() {
 /// SE26: a ring web (two cylinders, middle at radius 10) and straight lines clicked between points
 /// over it. A quarter turn becomes the arc round the web, end moved out to the start's radius,
 /// snapped down onto the web and built; start, top and end become two arcs; two clicks opposite
-/// each other are refused, either half being as near.
+/// each other build one half, counterclockwise seen from the top sheet, and say so (his ruling
+/// 18 Dec).
 #[test]
 fn a_straight_run_over_a_ring_web_follows_the_ring() {
     let outer = solidcraft_kernel::cylinder(Vec3::new(0.0, 0.0, -10.0), Vec3::new(0.0, 0.0, 1.0), 10.6, 10.0).unwrap();
@@ -176,8 +177,13 @@ fn a_straight_run_over_a_ring_web_follows_the_ring() {
     assert!(got.path.len() == 2 && got.path.iter().all(|p| matches!(p, SeamPiece::Arc { .. })), "{got:?}");
     assert!(near(got.path_end(), [-10.0, 0.0, 0.0]), "{got:?}");
     // start and end alone, opposite each other
-    let got = site([10.0, 0.0, T], &[[-10.0, 0.0, T]]);
-    assert!(matches!(got, Err(StakeRefusal::RoundWebHalf)), "{got:?}");
+    let got = site([10.0, 0.0, T], &[[-10.0, 0.0, T]]).unwrap();
+    let [SeamPiece::Arc { center, to, turn }] = got.path[..] else { panic!("{got:?}") };
+    assert!(near(center, [0.0; 3]) && near(to, [-10.0, 0.0, 0.0]) && turn == Turn::Right, "{got:?}");
+    assert!(got.notices.contains(&StakeNotice::OneHalf), "{got:?}");
+    for piece in built(&got, &s, &web).pieces {
+        check(&piece.body, "half");
+    }
 }
 
 /// An L web and a path turning its corner 0.5 mm off its middle: both legs move 0.5 mm, the corner

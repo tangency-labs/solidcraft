@@ -1780,6 +1780,33 @@ fn a_resistance_seam_on_curved_sheets_builds_from_its_record() {
     assert!(((cx * cx + cy * cy).sqrt() - (52.5 + super::MARK_HEIGHT / 2.0)).abs() < 1e-3 && cz.abs() < 1e-3, "{b:?}");
 }
 
+/// SE16 (Alexander, 18 Dec): a seam along a guide sketch's line, quarter arc and line on the upper
+/// sheet's top face follows them to their end at (10, 15), with the sheets picked and with the
+/// curve alone (the sheet under it found) (seamalongsketch).
+#[test]
+fn a_seam_follows_a_sketch_s_line_arc_line_seamalongsketch() {
+    use solidcraft_kernel::PathSeg;
+    let [lower, upper] = sheets(false);
+    let parts = [("lower", &lower), ("upper", &upper)];
+    let z = 2.5;
+    let segs = [
+        PathSeg::Line { a: [-15.0, -10.0, z].into(), b: [0.0, -10.0, z].into() },
+        PathSeg::Arc { a: [0.0, -10.0, z].into(), center: [0.0, 0.0, z].into(), axis: [0.0, 0.0, 1.0].into(), angle: std::f64::consts::FRAC_PI_2 },
+        PathSeg::Line { a: [10.0, 0.0, z].into(), b: [10.0, 15.0, z].into() },
+    ];
+    let top = [0.0, 0.0, z];
+    let picked = saved("seam", &[("w", 4.0)], vec![("line", vec![face("upper", face_at(&upper, UP, top), top)])], |_| ());
+    let alone = saved("seam", &[("w", 4.0)], Vec::new(), |_| ());
+    for (what, s) in [("picked", picked), ("alone", alone)] {
+        let built = super::seam_along(&s, &parts, &segs).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(!built.bodies.is_empty(), "{what}");
+        let reach =
+            built.bodies.iter().map(|b| b.exact_bounds().unwrap()).fold([f64::NEG_INFINITY; 2], |m, b| [m[0].max(b.max.x), m[1].max(b.max.y)]);
+        // the band's half width past the path's end at x 10, its end at y 15
+        assert!((reach[0] - 12.0).abs() < 0.5 && reach[1] > 14.5 && reach[1] < 17.5, "{what}: {reach:?}");
+    }
+}
+
 #[test]
 fn a_fusion_seam_builds_from_its_record() {
     let build = |there| on_sheets("seam", Some("52"), &[("w", 3.0)], "line", &SEAM, there);
@@ -1950,6 +1977,17 @@ fn curved_beadsjoined_where_they_touch() {
     let joined = super::curved::joined(pieces);
     assert_eq!(joined.len(), 2, "the two touching beads as one, the third apart");
     assert!((volume(&joined) - before).abs() < 1e-6, "{} of {before}", volume(&joined));
+    // the Test Frame's top ring (18 Dec): a chain of beads, a thin slice between two, united two
+    // at a time where they cannot be at once; one apart stays its own
+    let ring = [
+        block([0.0, 0.0, 0.0], [10.0, 2.0, 2.0]),
+        block([10.0, 0.0, 0.0], [10.8, 2.0, 2.0]),
+        block([10.8, 0.0, 0.0], [20.0, 2.0, 2.0]),
+        block([30.0, 0.0, 0.0], [40.0, 2.0, 2.0]),
+    ];
+    let one = super::curved::one_by_one(&ring);
+    assert_eq!(one.len(), 2, "the chain as one, the fourth apart");
+    assert!((volume(&one) - volume(&ring)).abs() < 1e-6, "{} of {}", volume(&one), volume(&ring));
 }
 
 /// Item 26: a fillet too large for its joint is refused in words with the leg that fits, not the
@@ -5054,6 +5092,35 @@ fn a_fillet_the_current_builder_leaves_bare_is_built_curved_curvedfallback() {
     // beads all round both posts: they stay
     let whole = super::build_weld_with(&s, &parts, true).unwrap();
     assert!(matches!(instead_of(&s, &parts, None, Ok((whole, None))), Ok(Chosen::Current(..))), "a whole joint stays");
+}
+
+/// Item 25 (Alexander, 18 Dec): a rod r6 leaning at 30° on a tube r20, coped to sit on it: their
+/// faces open to about 150° at the toe, past the 135° stop, so the curved builder goes first and
+/// builds it; square on the tube they open at most about 110° and the current builder keeps its
+/// go (tubepast135).
+#[test]
+fn a_tube_on_a_tube_past_135_goes_to_the_curved_builder_first_tubepast135() {
+    let tube = solidcraft_kernel::cylinder([-80.0, 0.0, 0.0].into(), [1.0, 0.0, 0.0].into(), 20.0, 160.0).unwrap();
+    let weld = |degrees: f64| {
+        let (s, c) = degrees.to_radians().det_sin_cos();
+        let rod = solidcraft_kernel::cylinder([0.0; 3].into(), [c, 0.0, s].into(), 6.0, 60.0).unwrap();
+        let rod = solidcraft_kernel::boolean(&rod, &tube, BoolOp::Cut).unwrap().unwrap();
+        // the rod's foot: every edge lying on the tube's skin
+        let edges = rod.edge_faces_and_points();
+        let picks: Vec<WeldPick> = (0..edges.len())
+            .filter(|&i| !edges[i].1.is_empty() && edges[i].1.iter().all(|q| (q.y.det_hypot(q.z) - 20.0).abs() < 1e-3))
+            .map(|i| edge_pick("rod", i, [edges[i].1[0].x, edges[i].1[0].y, edges[i].1[0].z]))
+            .collect();
+        assert!(!picks.is_empty(), "{degrees}: no foot");
+        (rod, saved("fillet", &[("a", 3.0)], vec![("line", picks)], |_| ()))
+    };
+    let (rod, s) = weld(30.0);
+    let parts = [("rod", &rod), ("tube", &tube)];
+    assert!(super::curved::tube_past_fillet_stop(&s, &parts), "30°: past 135 at the toe");
+    let first = super::curved::first(&s, &parts, None).unwrap();
+    assert!(first.is_some_and(|b| !b.bodies.is_empty()), "30°: the curved builder's bead");
+    let (rod, s) = weld(90.0);
+    assert!(!super::curved::tube_past_fillet_stop(&s, &[("rod", &rod), ("tube", &tube)]), "90°: within 135");
 }
 
 /// Item 18 (Test_Frame's round tube on a box section's rounded edge, picked by its faces): the

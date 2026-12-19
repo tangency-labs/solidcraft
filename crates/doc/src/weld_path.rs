@@ -74,6 +74,52 @@ pub fn chain_edge_picks(s: &mut WeldSettings, state: &ModelState) {
     }
 }
 
+/// A seam clicked at the two ends of a run of sketch curves (SE16, Alexander 18 Dec): the seam
+/// follows those curves, as one picked as its path does, its clicks kept to name the sheet. Each
+/// click within [`ON_CURVE_END`] of a curve's end; the curves met end to end from one click to the
+/// other, each drawn (not construction) curve of one sketch once. Left as it is for any other
+/// weld, or where no sketch runs so.
+///
+/// shortcut: where several curves go on from one end, the first drawn is followed; search the
+/// branches if a guide sketch with forks turns up.
+pub fn seam_clicks_on_sketch(s: &mut WeldSettings, state: &ModelState) {
+    if s.weld_type != "seam" || s.path.is_some() {
+        return;
+    }
+    let Some(line) = s.picks.get("line") else { return };
+    let clicks: Vec<Vec3> = line.iter().filter_map(|p| p.face.or(p.point)).map(|q| Vec3::new(q[0], q[1], q[2])).collect();
+    let [from, to] = clicks[..] else { return };
+    for ss in &state.sketches {
+        // each drawn curve's ends in the world
+        let ends: Vec<(String, Vec3, Vec3)> = ss
+            .sketch
+            .curves
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| !c.construction)
+            .filter_map(|(ci, c)| {
+                let segs = ss.sketch.segs(ci);
+                Some((c.id.clone(), ss.plane.to_world(segs.first()?.start()), ss.plane.to_world(segs.last()?.end())))
+            })
+            .collect();
+        let mut chain: Vec<String> = Vec::new();
+        let (mut at, mut reach) = (from, ON_CURVE_END);
+        while let Some((id, a, b)) = ends.iter().find(|(id, a, b)| !chain.contains(id) && (a.dist(at) <= reach || b.dist(at) <= reach)) {
+            chain.push(id.clone());
+            at = if a.dist(at) <= reach { *b } else { *a };
+            // curves drawn end to end share their ends
+            reach = 1e-6;
+            if at.dist(to) <= ON_CURVE_END {
+                s.path = Some(WeldPath { sketch: ss.feature, curves: chain, contours: Vec::new() });
+                return;
+            }
+        }
+    }
+}
+
+/// How near a click lies to a sketch curve's end to be on it (mm, [`seam_clicks_on_sketch`]).
+const ON_CURVE_END: f64 = 0.5;
+
 /// Whether the floating weld `s` has the same path on `was` as on `now`, so beads built on `was`
 /// still hold: its parts are none, so a sketch edit changes only this. True for a weld picked on
 /// parts.
@@ -89,6 +135,12 @@ pub fn same_float_path(s: &WeldSettings, was: &ModelState, now: &ModelState) -> 
 /// in the model, and the builder's.
 pub fn build_floating(s: &WeldSettings, state: &ModelState) -> Result<BuiltWeld, WeldBuildRefusal> {
     let path = float_path(s, state).ok_or(WeldBuildRefusal::Picks("a floating weld needs a path"))??;
+    // a seam along a sketch curve on the top sheet (SE16): on the parts it lies on
+    if s.weld_type == "seam" {
+        let parts: Vec<(&str, &solidcraft_kernel::Body)> = state.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
+        let segs = path.paths.first().ok_or(WeldBuildRefusal::Picks("a seam weld along a sketch needs a curve"))?;
+        return crate::weld_build::seam_along(s, &parts, segs);
+    }
     crate::weld_build::build_floating(s, path)
 }
 

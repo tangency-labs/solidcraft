@@ -17,7 +17,7 @@ use super::contact::{JointRun, ModelSnapshot, WeldTask, contact_edges, joint_run
 use super::{BuiltWeld, Result, TOUCH, WeldNotice, fillet_face, fillet_runs_closed, fillet_size, picked, wants_passes};
 use crate::weld::{WeldPick, WeldSettings};
 use crate::weld_contact::{ContactEdge, Root, fillet_legs};
-use crate::weld_fillet::FilletFace;
+use crate::weld_fillet::{FilletFace, MAX_TUBE_FILLET_DEGREES};
 
 /// The most reasons for a missing bead named one by one.
 const MOST_REASONS: usize = 4;
@@ -391,10 +391,59 @@ pub(super) fn joined(bodies: Vec<Body>) -> Vec<Body> {
             return None;
         }
         // boxes that meet without the beads touching come back as lumps of their own
-        let whole = solidcraft_kernel::union_all(&pieces.iter().collect::<Vec<_>>()).ok()?;
-        whole.lumps().ok().filter(|lumps| !lumps.is_empty())
+        let lumps = solidcraft_kernel::union_all(&pieces.iter().collect::<Vec<_>>())
+            .ok()
+            .and_then(|whole| whole.lumps().ok())
+            .filter(|lumps| !lumps.is_empty());
+        if lumps.as_ref().is_some_and(|l| l.len() == 1) {
+            return lumps;
+        }
+        // not united at once, or into several lumps: those that touch united two at a time
+        let left = one_by_one(lumps.as_deref().unwrap_or(pieces));
+        if std::env::var_os("PG_FRAME_TRACE").is_some() {
+            let at_once = lumps.as_ref().map_or("failed".to_owned(), |l| format!("{} lumps", l.len()));
+            eprintln!("WAIT   in that: {} beads whose boxes meet: united at once {at_once}, one by one {} bodies", pieces.len(), left.len());
+        }
+        Some(left)
     });
     groups.into_iter().zip(united).flat_map(|(pieces, united)| united.flatten().unwrap_or(pieces)).collect()
+}
+
+/// `pieces` united one at a time, where the kernel cannot unite them all at once (the Test Frame's
+/// top ring: five beads, two of them 11 mm3 slices, left in pieces; Alexander 18 Dec: one solid
+/// like the bottom ring): each piece into the first body it unites with as one lump, round after
+/// round while any does; a piece the kernel unites with none stays a body of its own.
+pub(super) fn one_by_one(pieces: &[Body]) -> Vec<Body> {
+    let mut out: Vec<Body> = pieces.to_vec();
+    let mut joined_any = true;
+    while joined_any && out.len() > 1 {
+        joined_any = false;
+        let mut i = 1;
+        while i < out.len() {
+            let into = (0..i).find_map(|j| {
+                let (Ok(a), Ok(b)) = (out[j].exact_bounds(), out[i].exact_bounds()) else { return None };
+                let apart = a.min.x > b.max.x + TOUCH
+                    || b.min.x > a.max.x + TOUCH
+                    || a.min.y > b.max.y + TOUCH
+                    || b.min.y > a.max.y + TOUCH
+                    || a.min.z > b.max.z + TOUCH
+                    || b.min.z > a.max.z + TOUCH;
+                if apart {
+                    return None;
+                }
+                let whole = solidcraft_kernel::boolean(&out[j], &out[i], solidcraft_kernel::BoolOp::Union).ok().flatten()?;
+                (whole.lumps().ok()?.len() == 1).then_some((j, whole))
+            });
+            if let Some((j, whole)) = into {
+                out[j] = whole;
+                out.remove(i);
+                joined_any = true;
+            } else {
+                i += 1;
+            }
+        }
+    }
+    out
 }
 
 /// The roots with no bead, by reason: the reason most of them have first.
@@ -480,6 +529,67 @@ pub(super) fn instead_of(s: &WeldSettings, parts: &[(&str, &Body)], task: Option
         }
         Err(_) => told_bare(current, &lines, now.unwrap_or(0.0)),
     }
+}
+
+/// This builder's fillet before the current builder's, where a picked edge runs where a tube meets
+/// a tube and their outer faces open past [`MAX_TUBE_FILLET_DEGREES`] somewhere (item 25,
+/// Alexander 18 Dec): the current builder stops its bead there after some 30 s, then this one
+/// builds the same bead in 3 to 4. `None` for every other weld, and where this builder lays no
+/// bead: the current builder has its go then ([`instead_of`]).
+pub(super) fn first(s: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask>) -> Result<Option<BuiltWeld>> {
+    if !takes(s) || !tube_past_fillet_stop(s, parts) {
+        return Ok(None);
+    }
+    let Some(joint) = joint(s, parts, task) else { return Ok(None) };
+    match build(s, parts, &joint, task) {
+        Ok(built) => Ok(Some(built)),
+        Err(why) if stopped(task) => Err(why),
+        Err(_) => Ok(None),
+    }
+}
+
+/// Whether a picked edge of `s` lies where the outer faces of two round tubes meet, opening past
+/// [`MAX_TUBE_FILLET_DEGREES`] at one of its [`COVER_STEPS`] stretches: the local dihedral angle
+/// Ψ is 180° less the angle between the two faces' outward normals there. Of the picked part's
+/// faces along the edge, the one opening widest is its outer face (a cope's face looks into the
+/// other tube).
+pub(super) fn tube_past_fillet_stop(s: &WeldSettings, parts: &[(&str, &Body)]) -> bool {
+    let Ok(line) = picked(s, "line", parts) else { return false };
+    let boxes: Vec<_> = parts.iter().map(|p| p.1.exact_bounds().ok()).collect();
+    let near = |o: usize, p: Vec3| {
+        boxes[o].as_ref().is_some_and(|b| {
+            p.x >= b.min.x - TOUCH
+                && p.x <= b.max.x + TOUCH
+                && p.y >= b.min.y - TOUCH
+                && p.y <= b.max.y + TOUCH
+                && p.z >= b.min.z - TOUCH
+                && p.z <= b.max.z + TOUCH
+        })
+    };
+    let tube = |b: &Body, f: usize| solidcraft_kernel::exact_cylinder_face(b, f).is_some_and(|c| !c.internal);
+    let normal = |b: &Body, f: usize, p: Vec3| {
+        let v = b.face_normal_at(f, p).ok().flatten()?;
+        let l = v.len();
+        (l > 0.0).then(|| [v.x / l, v.y / l, v.z / l])
+    };
+    // Ψ past the stop: the normals less than 180° - stop apart
+    let least = cad_geom::det::DetMath::det_cos(std::f64::consts::PI - MAX_TUBE_FILLET_DEGREES.to_radians());
+    line.iter().filter(|p| p.edge).any(|pick| {
+        let Some(&(_, body)) = parts.get(pick.part) else { return false };
+        let Some(faces) = body.edge_faces_and_points().get(pick.index).map(|e| e.0.clone()) else { return false };
+        stretches(parts, &[(pick.part, pick.index)]).iter().any(|&(p, _)| {
+            parts.iter().enumerate().filter(|&(o, _)| o != pick.part && near(o, p)).any(|(_, &(_, other))| {
+                let Some(f) = other.face_within(p, TOUCH).ok().flatten().filter(|&f| tube(other, f)) else { return false };
+                let Some(m) = normal(other, f, p) else { return false };
+                faces
+                    .iter()
+                    .map(|&g| g as usize)
+                    .filter(|&g| tube(body, g))
+                    .filter_map(|g| normal(body, g, p))
+                    .any(|n| n[0] * m[0] + n[1] * m[1] + n[2] * m[2] > least)
+            })
+        })
+    })
 }
 
 /// The current builder's fillet, told how much of the joint's `lines` its beads leave bare where
