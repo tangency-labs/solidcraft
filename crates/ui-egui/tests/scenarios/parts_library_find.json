@@ -1,0 +1,21 @@
+[
+  {
+    "call": "ui.prefs",
+    "params": {
+      "check_updates": true
+    }
+  },
+  {
+    "call": "ui.library",
+    "params": {
+      "open": true,
+      "index_fixture": true
+    }
+  },
+  {
+    "frames": 6
+  },
+  {
+    "shot": "parts-library-find"
+  }
+]
