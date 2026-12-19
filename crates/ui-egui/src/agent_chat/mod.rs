@@ -446,7 +446,7 @@ struct Turn {
     edit_requested: bool,
     label: String,
     /// What was asked, for the design's notes (#33142): the user's own words, cut to what an entry
-    /// keeps ([`own_request`]).
+    /// keeps ([`typed_request`], carried with the message: [`Outgoing`], [`Pending::request`]).
     request: String,
     /// The features and user parameters the agent's own requests changed in this turn (by id, by
     /// name), for the design's notes: changes the user made by hand meanwhile are not the turn's.
@@ -459,6 +459,12 @@ struct Turn {
     current_stage: Option<String>,
 }
 
+/// A message on its way to the agent: the prompt (quotes written out, the selection after the
+/// words), whether the view goes with it, its place in the conversation, its files, and what the
+/// user asked as typed, for the design's notes (#33142). The request travels with the message, so a
+/// note never reads it back from a conversation item that may have gone or been replaced.
+type Outgoing = (String, bool, Option<usize>, Vec<attach::Attachment>, String);
+
 /// A message typed while the agent works: shown in the transcript as "Queued" until it is sent.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Pending {
@@ -469,6 +475,10 @@ pub struct Pending {
     pub files: Vec<attach::Attachment>,
     /// Quoted passages from Assistant replies referenced by quote pills in `text`.
     pub quotes: Vec<QuotePill>,
+    /// What the user asked, for the design's notes, when `text` is already the prompt sent to the
+    /// agent (a message moved here from the startup queue); `None`: `text` itself, without its quote
+    /// pills ([`typed_request`]).
+    pub request: Option<String>,
 }
 
 impl Pending {
@@ -663,9 +673,9 @@ pub struct AgentChat {
     input_chars: usize,
     auth: Vec<acp::AuthMethod>,
     auth_status: Option<String>,
-    /// A message typed before the agent was ready: its text, whether the view goes with it, its
-    /// place in the conversation, and its files.
-    queued: Option<(String, bool, Option<usize>, Vec<attach::Attachment>)>,
+    /// A message typed before the agent was ready: its prompt, whether the view goes with it, its
+    /// place in the conversation, its files and the request as typed ([`Outgoing`]).
+    queued: Option<Outgoing>,
     /// Messages typed while the agent works, in order. They go as one prompt when the turn ends
     /// (or at once with Send now); after Stop they wait for Send.
     pub pending: Vec<Pending>,
@@ -705,10 +715,10 @@ pub struct AgentChat {
     /// Select All (Ctrl+A) in the transcript took the whole conversation (#10676).
     all_selected: bool,
     /// The last message sent, kept to send again after a sign-in (its files too).
-    last: Option<(String, bool, Option<usize>, Vec<attach::Attachment>)>,
+    last: Option<Outgoing>,
     /// The task of a turn the agent could not finish (the provider's usage limit, or any other
     /// error): it waits to be continued, with its files, when the agent can work again (#16318).
-    unfinished: Option<(String, bool, Option<usize>, Vec<attach::Attachment>)>,
+    unfinished: Option<Outgoing>,
     /// Files for the next message (pictures, text files, imported parts), shown as chips.
     pub(crate) attachments: Vec<attach::Attachment>,
     /// Pictures pasted so far, to name the next one.
@@ -1136,7 +1146,7 @@ impl AgentChat {
     }
     #[cfg(test)]
     pub(crate) fn start_test_turn(&mut self, session: &solidcraft_engine::Session, target_tab: Option<u64>) {
-        start_turn_with_on(self, session, target_tab, "task".into(), false, None, Vec::new(), None, None);
+        start_turn_with_on(self, session, target_tab, "task".into(), false, None, Vec::new(), None, None, None);
     }
     #[cfg(test)]
     pub(crate) fn is_stopped(&self) -> bool {
@@ -2533,12 +2543,13 @@ pub(crate) fn leave_document(app: &mut SolveApp) {
     chat.unfinished = None;
     // A prompt waiting for startup or sign-in has not reached the backend yet. Keep it
     // with the explicit queue so a late Ready event cannot send it on returning to the tab.
-    if let Some((text, image, at, files)) = chat.queued.take() {
+    if let Some((text, image, at, files, request)) = chat.queued.take() {
         if let Some(at) = at.filter(|&at| matches!(chat.items.get(at), Some(Item::User { .. }))) {
             chat.remove_item(at);
         }
-        // The text already carries the selection and quotes, so there is no context to show again.
-        chat.pending.insert(0, Pending { text, image, context: Context::default(), files, quotes: Vec::new() });
+        // The text already carries the selection and quotes, so there is no context to show again;
+        // what the user asked stays as typed.
+        chat.pending.insert(0, Pending { text, image, context: Context::default(), files, quotes: Vec::new(), request: Some(request) });
     }
     if !chat.pending.is_empty() {
         chat.stopped = true;
@@ -3107,17 +3118,18 @@ pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
     if app.agent_chat.state() == State::Busy {
         let chat = &mut app.agent_chat;
         let files = std::mem::take(&mut chat.attachments);
-        chat.pending.push(Pending { text, image, context, files, quotes });
+        chat.pending.push(Pending { text, image, context, files, quotes, request: None });
         return;
     }
     let files = std::mem::take(&mut app.agent_chat.attachments);
     // Messages left waiting by Stop go first, in one prompt with this one.
     if !app.agent_chat.pending.is_empty() {
-        app.agent_chat.pending.push(Pending { text, image, context, files, quotes });
+        app.agent_chat.pending.push(Pending { text, image, context, files, quotes, request: None });
         send_queue(app, ctx, false);
         return;
     }
-    submit(app, ctx, text, image, context, files, quotes, false);
+    let request = typed_request(&text);
+    submit(app, ctx, text, image, context, files, quotes, request, false);
 }
 
 /// Put `text` in the conversation and send it with its files (`interrupted`: the agent is told it
@@ -3131,6 +3143,7 @@ fn submit(
     context: Context,
     files: Vec<attach::Attachment>,
     quotes: Vec<QuotePill>,
+    request: String,
     interrupted: bool,
 ) {
     // Attached pictures show as thumbnails with the viewer, as the view's picture does; the other
@@ -3158,9 +3171,9 @@ fn submit(
     let prompt: String = format_prompt_with_quotes(&text, &quotes).chars().take(MAX_PROMPT).collect();
     let text = context::with_context(&prompt, &context);
     match app.agent_chat.state() {
-        State::Ready => start_turn_with(app, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE)),
+        State::Ready => start_turn_with(app, text, image, at, files, Some(request), interrupted.then_some(INTERRUPT_NOTE)),
         s => {
-            app.agent_chat.queued = Some((text, image, at, files));
+            app.agent_chat.queued = Some((text, image, at, files, request));
             #[cfg(not(target_arch = "wasm32"))]
             if !s.running() {
                 connect(app, ctx);
@@ -3185,6 +3198,7 @@ fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
     let mut context = Context::default();
     let mut quotes = Vec::new();
     let mut texts = Vec::new();
+    let mut requests = Vec::new();
     for p in all {
         // Each message's pills and quotes are numbered from 1: the later ones follow the earlier ones' numbers.
         let by = context.last_group();
@@ -3194,11 +3208,16 @@ fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
         for q in p.quotes {
             quotes.push(QuotePill { id: q.id.saturating_add(quote_by), label: q.label, full_text: q.full_text });
         }
+        let request = p.request.unwrap_or_else(|| typed_request(&p.text));
+        if !request.is_empty() {
+            requests.push(request);
+        }
         if !p.text.trim().is_empty() {
             let shifted = pills::shift(&p.text, by);
             texts.push(pills::shift_quotes(&shifted, quote_by));
         }
     }
+    let request = typed_request(&requests.join("\n\n"));
     // One message carries at most MAX_FILES files (MAX_ON_MESSAGE to a coding agent, of which the
     // contents of MAX_FILES go with it); the rest are named, not sent.
     let (files, left) = within_caps(files, max);
@@ -3208,7 +3227,7 @@ fn send_queue(app: &mut SolveApp, ctx: &egui::Context, interrupted: bool) {
     }
     let text = texts.join("\n\n");
     let text: String = text.chars().take(MAX_PROMPT).collect();
-    submit(app, ctx, text, image, context, files, quotes, interrupted);
+    submit(app, ctx, text, image, context, files, quotes, request, interrupted);
 }
 
 /// The files that fit on one message, in order, and the names of those that don't: past `max` in
@@ -3248,13 +3267,13 @@ pub fn continue_task(app: &mut SolveApp) {
     if app.agent_chat.state() != State::Ready {
         return;
     }
-    let Some((text, image, at, files)) = app.agent_chat.unfinished.take() else {
+    let Some((text, image, at, files, request)) = app.agent_chat.unfinished.take() else {
         return;
     };
     // The task's place in the conversation is where its picture is kept: it is only still there
     // when the conversation has not changed since.
     let at = at.filter(|&at| matches!(app.agent_chat.items.get(at), Some(Item::User { .. })));
-    start_turn_with(app, text, image, at, files, Some(CONTINUE_NOTE));
+    start_turn_with(app, text, image, at, files, Some(request), Some(CONTINUE_NOTE));
 }
 /// New chat: stop what runs (as Stop does), clear the conversation and the queue, and start a
 /// fresh session with the selected agent; the agent and its mode stay, the design's undo
@@ -3378,21 +3397,34 @@ fn after_turn(app: &mut SolveApp, ctx: &egui::Context, ended_on_other_tab: bool)
     }
 }
 
+/// A message whose text is the user's words, as tests send it.
+#[cfg(test)]
 fn start_turn(app: &mut SolveApp, text: String, image: bool, at: Option<usize>, files: Vec<attach::Attachment>) {
-    start_turn_with(app, text, image, at, files, None);
+    start_turn_with(app, text, image, at, files, None, None);
 }
 
 /// Start a message; `note` goes before the text for the agent, not into the conversation, and so
 /// does what changed in the design since the agent's last turn ([`changed_note`]). The
 /// files are named after the text (text files in full), and pictures go as images to an agent
 /// that takes them. `at` is the message's place in the conversation, where its picture is kept.
-fn start_turn_with(app: &mut SolveApp, text: String, image: bool, at: Option<usize>, files: Vec<attach::Attachment>, note: Option<&str>) {
+/// `request`: what the user asked, for the design's notes, when `text` is not just that (`None`:
+/// `text` is the user's words).
+#[allow(clippy::too_many_arguments)]
+fn start_turn_with(
+    app: &mut SolveApp,
+    text: String,
+    image: bool,
+    at: Option<usize>,
+    files: Vec<attach::Attachment>,
+    request: Option<String>,
+    note: Option<&str>,
+) {
     if let Some(instructions) = crate::prefs::committed_agent_instructions(app).map(str::to_owned) {
         sync_chat_instructions(&mut app.agent_chat, &instructions);
     }
     let view_png = image.then(|| crate::control::view_png(app, VIEW_IMAGE.0, VIEW_IMAGE.1));
     let target_tab = Some(app.docs.active_tab());
-    start_turn_with_on(&mut app.agent_chat, &app.session, target_tab, text, image, at, files, note, view_png);
+    start_turn_with_on(&mut app.agent_chat, &app.session, target_tab, text, image, at, files, request, note, view_png);
 }
 
 fn sync_chat_instructions(chat: &mut AgentChat, instructions: &str) {
@@ -3427,6 +3459,7 @@ fn start_turn_with_on(
     image: bool,
     at: Option<usize>,
     files: Vec<attach::Attachment>,
+    request: Option<String>,
     note: Option<&str>,
     view_png: Option<Result<Vec<u8>, String>>,
 ) {
@@ -3466,7 +3499,7 @@ fn start_turn_with_on(
     // The undo step is named after the message, or its first file when it has no words.
     let first_line = text.lines().find(|l| !l.trim().is_empty()).or_else(|| files.first().map(|f| f.name.as_str())).unwrap_or("");
     let label: String = first_line.chars().take(48).collect();
-    let request = own_request(chat, at, &text);
+    let request = request.unwrap_or_else(|| typed_request(&text));
     chat.turn_warning = None;
     let now = crate::now_ms();
     chat.turn = Some(Turn {
@@ -3484,14 +3517,14 @@ fn start_turn_with_on(
         tool_called: false,
         replied: false,
         edit_requested: requests_edit(&text),
-        request,
+        request: request.clone(),
         made_features: HashSet::new(),
         made_params: HashSet::new(),
         began: now,
         heard: now,
         current_stage: None,
     });
-    chat.last = Some((text, image, at, files));
+    chat.last = Some((text, image, at, files, request));
     chat.unfinished = None;
     chat.state = Some(State::Busy);
     chat.stopped = false;
@@ -3503,16 +3536,11 @@ fn start_turn_with_on(
     }
 }
 
-/// The request a message's design note keeps: the user's words as the conversation shows them at
-/// `at`, without its quote pills (the prompt the agent gets has the quotes written out and the
-/// selection after the words, which are not what was asked); else `text`. Cut to what an entry keeps.
-fn own_request(chat: &AgentChat, at: Option<usize>, text: &str) -> String {
-    let typed = match at.and_then(|at| chat.items.get(at)) {
-        Some(Item::User { text: shown, .. }) => {
-            pills::quote_spans(shown).iter().rev().fold(shown.clone(), |t, span| pills::remove(&t, span.start, span.end))
-        }
-        _ => text.to_owned(),
-    };
+/// What the user asked in `text` as typed in the message box, for the design's notes (#33142): its
+/// quote pills left out (the agent gets the quoted passages written out, and the selection after the
+/// words, which are not what was asked), trimmed and cut to what an entry keeps.
+fn typed_request(text: &str) -> String {
+    let typed = pills::quote_spans(text).iter().rev().fold(text.to_owned(), |t, span| pills::remove(&t, span.start, span.end));
     typed.trim().chars().take(solidcraft_engine::doc::design_notes::MAX_REQUEST_CHARS + 1).collect()
 }
 
@@ -4654,11 +4682,11 @@ fn poll_background_events(
         }
         if (ready || configured)
             && !chat.config_pending
-            && let Some((text, image, at, files)) = chat.queued.take()
+            && let Some((text, image, at, files, request)) = chat.queued.take()
         {
             let view_png =
                 image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
-            start_turn_with_on(chat, session, None, text, image, at, files, None, view_png);
+            start_turn_with_on(chat, session, None, text, image, at, files, Some(request), None, view_png);
         }
     }
     turn_ended
@@ -4694,6 +4722,7 @@ fn after_turn_background(
     let mut context = Context::default();
     let mut quotes = Vec::new();
     let mut texts = Vec::new();
+    let mut requests = Vec::new();
     for p in all {
         let by = context.last_group();
         let quote_by = quotes.iter().map(|q: &QuotePill| q.id).max().unwrap_or(0);
@@ -4702,11 +4731,16 @@ fn after_turn_background(
         for q in p.quotes {
             quotes.push(QuotePill { id: q.id.saturating_add(quote_by), label: q.label, full_text: q.full_text });
         }
+        let request = p.request.unwrap_or_else(|| typed_request(&p.text));
+        if !request.is_empty() {
+            requests.push(request);
+        }
         if !p.text.trim().is_empty() {
             let shifted = pills::shift(&p.text, by);
             texts.push(pills::shift_quotes(&shifted, quote_by));
         }
     }
+    let request = typed_request(&requests.join("\n\n"));
     let (files, left) = within_caps(files, max);
     if !left.is_empty() {
         let max = if files.len() >= max { max } else { attach::MAX_FILES }.to_string();
@@ -4733,7 +4767,7 @@ fn after_turn_background(
     let prompt: String = format_prompt_with_quotes(&text, &quotes).chars().take(MAX_PROMPT).collect();
     let text = context::with_context(&prompt, &context);
     let view_png = image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
-    start_turn_with_on(chat, session, None, text, image, at, files, interrupted.then_some(INTERRUPT_NOTE), view_png);
+    start_turn_with_on(chat, session, None, text, image, at, files, Some(request), interrupted.then_some(INTERRUPT_NOTE), view_png);
 }
 
 fn poll_background_chats(app: &mut SolveApp, ctx: &egui::Context) {
@@ -4957,9 +4991,9 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
         }
         if (ready || configured)
             && !app.agent_chat.config_pending
-            && let Some((text, image, at, files)) = app.agent_chat.queued.take()
+            && let Some((text, image, at, files, request)) = app.agent_chat.queued.take()
         {
-            start_turn(app, text, image, at, files);
+            start_turn_with(app, text, image, at, files, Some(request), None);
         }
     }
     // Looking at the panel is seeing a turn's end, however long ago it came (or just now).

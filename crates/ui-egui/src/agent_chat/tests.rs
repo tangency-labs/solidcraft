@@ -664,11 +664,45 @@ fn a_design_note_keeps_the_request_as_typed_not_the_prompt() {
     app.agent_chat.input.push_str("and the floor 2 mm");
     let typed = std::mem::take(&mut app.agent_chat.input);
     send(&mut app, &ctx, typed);
-    let (text, image, at, files) = app.agent_chat.queued.take().unwrap();
+    let (text, image, _at, files, request) = app.agent_chat.queued.take().unwrap();
     assert!(text.contains("> an earlier reply"), "the queued prompt carries the quote: {text}");
+    assert_eq!(request, "and the floor 2 mm", "the queue carries the request as typed");
+    // The conversation's copy is gone by the time it goes: the request does not depend on it.
+    app.agent_chat.items.clear();
     app.agent_chat.state = Some(State::Ready);
-    start_turn(&mut app, text, image, at, files);
+    start_turn_with(&mut app, text, image, None, files, Some(request), None);
     assert_eq!(app.agent_chat.turn.as_ref().map(|t| t.request.as_str()), Some("and the floor 2 mm"));
+}
+
+/// #33142 (review): a message sent while the agent is starting, then held by a tab switch
+/// (`leave_document` moves the prompt, quotes written out, to the queue and takes its item out of
+/// the conversation), keeps the request as typed when the queue is sent later.
+#[test]
+fn a_startup_message_held_by_a_tab_switch_keeps_its_typed_request() {
+    let (mut app, script, ctx) = app_with_script();
+    app.preferences.agent_shared_session = true;
+    let mut other = solidcraft_engine_app::session();
+    other.doc_mut().name = "TabB".into();
+    crate::documents::open_tab(&mut app, other).unwrap();
+    crate::documents::switch(&mut app, 0);
+    app.agent_chat.state = Some(State::Starting);
+    quote_selection(&mut app, &ctx, &"an earlier reply ".repeat(50));
+    app.agent_chat.input.push_str("change tab A");
+    let typed = std::mem::take(&mut app.agent_chat.input);
+    send(&mut app, &ctx, typed);
+    assert!(app.agent_chat.queued.is_some(), "queued while starting");
+
+    crate::documents::switch(&mut app, 1);
+    assert!(app.agent_chat.queued.is_none() && app.agent_chat.pending.len() == 1, "held in the queue");
+    assert!(app.agent_chat.pending[0].text.contains("> an earlier reply"), "the queue holds the prompt");
+    script.report(Event::Ready { agent: "fake".into(), images: false });
+    poll(&mut app, &ctx);
+    crate::documents::switch(&mut app, 0);
+    assert_eq!(app.agent_chat.state(), State::Ready, "the agent is ready");
+    send_now(&mut app, &ctx);
+    let prompts = script.prompts();
+    assert!(prompts.last().is_some_and(|p| text_of(p).contains("> an earlier reply")), "the agent gets the quote");
+    assert_eq!(app.agent_chat.turn.as_ref().map(|t| t.request.as_str()), Some("change tab A"));
 }
 
 /// #33142 (review): a turn that changes the model and then a drawing has no merged step (each part
@@ -5042,7 +5076,7 @@ fn modern_model_restore_then_mode_restore_are_acknowledged_before_queued_prompt(
     app.agent_chat.running_id = "modern".into();
     app.preferences.agent_models.insert("modern".into(), "smart".into());
     app.agent_chat.restore_mode = Some("plan".into());
-    app.agent_chat.queued = Some(("describe the model".into(), false, None, Vec::new()));
+    app.agent_chat.queued = Some(("describe the model".into(), false, None, Vec::new(), "describe the model".into()));
     script.report(Event::ConfigOptions(modern_options("fast")));
     script.report(Event::Ready { agent: "modern".into(), images: false });
     poll(&mut app, &ctx);
@@ -7048,7 +7082,7 @@ fn a_full_queue_keeps_the_words_and_their_picks() {
     let sels = box_selection(&mut app);
     app.agent_chat.state = Some(State::Busy);
     app.agent_chat.pending = (0..MAX_PENDING)
-        .map(|_| Pending { text: "x".into(), image: false, context: Context::default(), files: Vec::new(), quotes: Vec::new() })
+        .map(|_| Pending { text: "x".into(), image: false, context: Context::default(), files: Vec::new(), quotes: Vec::new(), request: None })
         .collect();
     app.agent_chat.input = "see ".into();
     pick_pill(&mut app, 4, &sels[3..]);
@@ -8710,6 +8744,7 @@ fn shared_assistant_header_uses_live_status_and_one_click_starts_one_new_chat() 
         context: Context::default(),
         files: Vec::new(),
         quotes: Vec::new(),
+        request: None,
     });
     h.app.preferences.agents =
         (0..24).map(|n| agents::AgentConfig { id: format!("review-{n}"), name: format!("Review provider {n}"), ..Default::default() }).collect();
@@ -8858,8 +8893,14 @@ fn editing_a_queued_message_keeps_its_marks_and_groups_together() {
     let mut context = context::describe(&mut app.session, &sels[3..]).in_group(1, "Body1");
     context.merge(context::describe(&mut app.session, &sels[2..3]).in_group(2, "the feature"));
     context.merge(context::describe(&mut app.session, &sels[..1]));
-    let mut queued =
-        Pending { text: "fit «1: Body1» to «2: the feature» now".into(), image: false, context, files: Vec::new(), quotes: Vec::new() };
+    let mut queued = Pending {
+        text: "fit «1: Body1» to «2: the feature» now".into(),
+        image: false,
+        context,
+        files: Vec::new(),
+        quotes: Vec::new(),
+        request: None,
+    };
     queued.text = "fit «2: the feature» to «9: typed» now".into();
     queued.regroup();
     assert_eq!(queued.text, "fit «1: the feature» to ‹9: typed› now");
