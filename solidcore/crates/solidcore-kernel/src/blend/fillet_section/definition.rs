@@ -46,6 +46,7 @@ use super::form::{gn_form, gn_form_t, Bern, GnSectionFormT};
 use super::interval::Ivl;
 use super::section::gn_equal_area_w;
 use super::series::{Ser, Trunc, VSer, MAX_E, MAX_K, MAX_S};
+use super::shared_profile::StationRule;
 use super::station::{
     feet_on_knots, foot_pieces, gn_solve_station_with, may_kink, FootPiece, GnStation,
     StationOptions,
@@ -562,9 +563,11 @@ pub fn evaluate_definition(
         }
     }
     let mut r = def.offsets;
-    let equal_setback = def
+    let rule = def
         .chamfer
-        .and_then(crate::surface::procedural_blend::chamfer::ChamferDefinition::constant_setback);
+        .and_then(crate::surface::procedural_blend::chamfer::ChamferDefinition::station_setbacks)
+        .map(StationRule::EqualSetback)
+        .or_else(|| def.shared.map(StationRule::SharedProfile));
     let mut law_ser = Ser::constant(0.0_f64);
     let mut law: Option<&Ser<f64>> = None;
     if let Some(curve) = &def.law {
@@ -695,7 +698,7 @@ pub fn evaluate_definition(
         let pinned = seeded.iter().any(|&q| q != 0);
         let opts = StationOptions {
             law,
-            equal_setback,
+            rule,
             top,
             sides: pinned.then_some(seeded),
             pin: Some(pin),
@@ -729,7 +732,7 @@ pub fn evaluate_definition(
         if if pinned { sides != seeded } else { other } {
             let opts = StationOptions {
                 law,
-                equal_setback,
+                rule,
                 top,
                 sides: Some(sides),
                 pin: Some(again),
