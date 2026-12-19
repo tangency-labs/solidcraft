@@ -189,7 +189,7 @@ impl<'de> Deserialize<'de> for AngleArm {
                 Saved::Edge(edge) => AngleArm::Edge(edge),
                 Saved::Axis(line) => AngleArm::Axis(line),
             })
-            .map_err(D::Error::custom)
+            .map_err(|_| D::Error::custom("data did not match any variant of untagged enum AngleArm"))
     }
 }
 
@@ -291,38 +291,14 @@ pub struct CrossingPoint {
 }
 
 /// A named point: a corner or circle/arc centre on one body ([`BodyPoint`]), the virtual sharp
-/// where two named lines intersect ([`IntersectionPoint`]), where a named edge crosses a section's
-/// cutting plane ([`CrossingPoint`]), or an outline line ([`OutlineRef`]), kept only so a file that
-/// has one opens (an outline is a line of an angle, and refused as a point when checked).
-#[derive(Clone, Debug, PartialEq, Serialize)]
+/// where two named lines intersect ([`IntersectionPoint`]), or where a named edge crosses a
+/// section's cutting plane ([`CrossingPoint`]).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum ModelPoint {
     Body(BodyPoint),
     Intersection(IntersectionPoint),
     Crossing(CrossingPoint),
-    Outline(OutlineRef),
-}
-
-impl<'de> Deserialize<'de> for ModelPoint {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
-        let v = serde_json::Value::deserialize(d)?;
-        if v.get("outline").is_some() {
-            return OutlineRef::deserialize(v).map(ModelPoint::Outline).map_err(D::Error::custom);
-        }
-        #[derive(Deserialize)]
-        #[serde(untagged)]
-        enum Saved {
-            Body(BodyPoint),
-            Intersection(IntersectionPoint),
-            Crossing(CrossingPoint),
-        }
-        let saved = Saved::deserialize(v).map_err(|_| D::Error::custom("data did not match any variant of untagged enum ModelPoint"))?;
-        Ok(match saved {
-            Saved::Body(point) => ModelPoint::Body(point),
-            Saved::Intersection(point) => ModelPoint::Intersection(point),
-            Saved::Crossing(point) => ModelPoint::Crossing(point),
-        })
-    }
 }
 
 impl ModelPoint {
@@ -348,7 +324,6 @@ impl ModelPoint {
         match self {
             ModelPoint::Body(point) => vec![Reference::Point(point)],
             ModelPoint::Intersection(point) => vec![point.intersection.a.reference(), point.intersection.b.reference()],
-            ModelPoint::Outline(line) => vec![Reference::Face(&line.outline.face)],
             ModelPoint::Crossing(point) => vec![Reference::Edge(&point.crossing.edge)],
         }
     }

@@ -173,12 +173,13 @@ crates/doc/src/eval_frame.rs:plane_up cross=1,dot=1,normalized=1
 crates/doc/src/eval_frame.rs:section_plane components=1
 crates/doc/src/eval_frame.rs:section_view normalized=1
 crates/doc/src/eval_frame.rs:turned_at components=2
+crates/doc/src/eval_more.rs:FaceSlice::outline dot=2,triangles=2
 crates/doc/src/eval_more.rs:cone cross=1,normalized=1
 crates/doc/src/eval_more.rs:drill_box normalized=1
 crates/doc/src/eval_more.rs:extend_rib_ends normalized=1
 crates/doc/src/eval_more.rs:extrusion_tool_span cross=2,dot=3
 crates/doc/src/eval_more.rs:local_frame cross=1,dot=1,normalized=2
-crates/doc/src/eval_more.rs:plastic_eval cross=4,dot=1
+crates/doc/src/eval_more.rs:plastic_eval cross=4,dot=1,normalized=1
 crates/doc/src/eval_more.rs:rib_tool normalized=1,raycast=1
 crates/doc/src/eval_more.rs:rib_tool_normal dot=1,normalized=3,raycast=1
 crates/doc/src/eval_more.rs:stops_inside cross=1,dot=2
@@ -1589,6 +1590,8 @@ crates/kernel-solidcore/src/sew.rs:outward cross=1,dot=1
 crates/kernel-solidcore/src/sew.rs:plane_normal components=1,cross=4,normalized=1
 crates/kernel-solidcore/src/sew.rs:plane_of cross=2,dot=2,normalized=3
 crates/kernel-solidcore/src/sew.rs:revolved cross=3,dot=3,normalized=4
+crates/kernel-solidcore/src/shell_groups.rs:meshes_meet triangles=1
+crates/kernel-solidcore/src/shell_groups.rs:triangles_meet cross=5,dot=1
 crates/kernel-solidcore/src/shell_groups.rs:unit normalized=1
 crates/kernel-solidcore/src/smlib_sweeps.rs:imp::affine_apply components=2
 crates/kernel-solidcore/src/smlib_sweeps.rs:imp::affine_inverse dot=3
@@ -2075,6 +2078,7 @@ crates/smlib/src/core/sweep.rs:arc dot=1
 crates/smlib/src/core/sweep.rs:circular dot=1
 crates/smlib/src/core/sweep.rs:drafted dot=1
 crates/smlib/src/core/sweep.rs:placed components=6
+crates/smlib/src/core/sweep.rs:planar_loft cross=1,dot=1
 crates/smlib/src/core/sweep.rs:segmented cross=2,dot=1
 crates/smlib/src/core/sweep.rs:straight dot=1
 crates/smlib/src/core/sweep.rs:turned components=1,cross=1,dot=1

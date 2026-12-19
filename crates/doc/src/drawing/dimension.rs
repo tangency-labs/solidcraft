@@ -704,9 +704,6 @@ pub(crate) fn check_face(face: &ModelFace) -> Result<()> {
     check_reference_name(&face.name)
 }
 
-/// Why an outline isn't a point: it is a line of a view, so only an angle's lines can be one.
-const OUTLINE_NOT_A_POINT: &str = "an outline can only be a line of an angle dimension";
-
 /// The smallest a saved `toward` may be (its largest part): below it no direction can be read off it.
 const MIN_TOWARD: f64 = 1e-9;
 
@@ -770,7 +767,6 @@ pub(super) fn check_point(point: &ModelPoint) -> Result<()> {
             })?;
             check_edge(&point.crossing.edge)
         }
-        ModelPoint::Outline(_) => Err(DocError::Invalid(OUTLINE_NOT_A_POINT.into())),
     }
 }
 
@@ -978,7 +974,16 @@ impl Document {
                 }
                 let toward =
                     UnitVec3::new(*way).map(|way| *way).ok_or_else(|| DocError::Invalid("an outline's `toward` can't be made a direction".into()))?;
-                (toward, Lookup::new(self, model).surface_axis(&face).map_err(as_error)?)
+                let axis = Lookup::new(self, model).surface_axis(&face).map_err(as_error)?;
+                // A way along the surface's axis faces no side of it: both lines lean the same, so none is meant.
+                let across = Vec3::new(toward.x, toward.y, toward.z) - axis * Vec3::new(toward.x, toward.y, toward.z).dot(axis);
+                if across.len() <= OUTLINE_TIE {
+                    return Err(DocError::Invalid(
+                        "an outline's `toward` runs along the surface's axis, so it faces neither of its two lines: give a way across the axis"
+                            .into(),
+                    ));
+                }
+                (toward, axis)
             }
             OutlineFacing::Left | OutlineFacing::Right => {
                 let mut lookup = Lookup::new(self, model);
@@ -1356,7 +1361,7 @@ impl Document {
         let mut lookup = Lookup::new(self, model);
         let mut at = |p: &ModelPoint| match p {
             ModelPoint::Body(point) => lookup.corner(point).ok().map(|(q, _)| q),
-            ModelPoint::Intersection(_) | ModelPoint::Crossing(_) | ModelPoint::Outline(_) => None,
+            ModelPoint::Intersection(_) | ModelPoint::Crossing(_) => None,
         };
         let (from, to) = (at(&a)?, at(&b)?);
         let measured = measure::linear(basis, from, to, direction, Reading::Projected).ok()?;
@@ -2690,7 +2695,6 @@ impl<'a> Lookup<'a> {
             ModelPoint::Body(body_point) => self.corner(body_point).map(|(at, exact)| ResolvedPoint { at, exact, in_3d: true }),
             ModelPoint::Intersection(int) => self.intersection(&int.intersection, basis),
             ModelPoint::Crossing(crossing) => self.crossing(&crossing.crossing, section).map(|(at, exact)| ResolvedPoint { at, exact, in_3d: true }),
-            ModelPoint::Outline(_) => Err(Status::Unmeasurable(OUTLINE_NOT_A_POINT.into())),
         }
     }
 

@@ -2205,6 +2205,41 @@ fn a_cones_outline_and_an_edge_or_a_cylinders_outline_read_the_angle_between_the
     }
 }
 
+/// A cone's axis and its own outline line are two lines of one angle (#33251 and an outline): the
+/// cone r6 to r3 over 100 along X has its axis along X and each outline line atan(3/100) from it,
+/// whichever line, whichever order.
+#[test]
+fn a_cones_axis_and_its_own_outline_read_the_cones_half_angle() {
+    let mut s = Session::default();
+    let cone = json!({"radius": 6, "top_radius": 3, "height": 100, "base": [0, 0, 0], "axis": "X", "operation": "new", "body_name": "Cone"});
+    run(&mut s, "solid.cone", cone);
+    let (mut s, view) = drawn_from_the_front(s);
+    let face = json!([50, 4.5, 0]);
+    let alpha = (0.03f64).det_atan().to_degrees();
+    for side in ["left", "right"] {
+        for axis_first in [true, false] {
+            let (line, axis) = (outline_line(face.clone(), side), json!({"axis": face}));
+            let (a, b) = if axis_first { (axis, line) } else { (line, axis) };
+            let added = add(&mut s, view, json!({"angle": {"a": a, "b": b}}));
+            reads_angle(&added, alpha, &format!("{side}, axis first {axis_first}"));
+        }
+    }
+}
+
+/// An outline picked by `toward` along the surface's own axis faces neither of its two lines, so it
+/// is refused saying so, not left to read as a quarter turn of the view.
+#[test]
+fn an_outline_toward_the_surfaces_axis_is_refused_saying_it_names_no_side() {
+    let (mut s, view, rod, edge) = rod_and_slant();
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let along = json!({"outline": {"face": rod, "toward": [1, 0, 0]}});
+    let p = json!({"view": ids::encode(view), "kind": {"angle": {"a": along, "b": edge}}});
+    let why = refused(&mut s, p);
+    assert!(why.contains("runs along the surface's axis"), "{why}");
+    assert!(!why.contains("quarter turn"), "{why}");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+}
+
 /// The cone's lines follow the cone as it changes: Ø12 to Ø16 at the large end (the upper line then
 /// runs down by atan(5/100)), then 120 long (atan(5/120)), each side keeping to its own line and
 /// reading what its slope gives; neither change turns the surface's axis, so nothing asks for the
@@ -3548,7 +3583,7 @@ fn each_slot_reaches_its_own_reference() {
                 Ok(Slot::Point(ModelPoint::Body(p))) => Some(p.edges.concat()),
                 Ok(Slot::Point(ModelPoint::Intersection(_))) => Some("intersection".into()),
                 Ok(Slot::Point(ModelPoint::Crossing(c))) => Some(c.crossing.edge.name.clone()),
-                Ok(Slot::Point(ModelPoint::Outline(_)) | Slot::Arm(AngleArm::Outline(_))) => Some("outline".into()),
+                Ok(Slot::Arm(AngleArm::Outline(_))) => Some("outline".into()),
                 Ok(Slot::Face(f)) => Some(f.name.clone()),
                 Ok(Slot::Arm(AngleArm::Edge(e))) => Some(e.name.clone()),
                 Ok(Slot::Arm(AngleArm::Axis(line))) => Some(line.axis.name.clone()),

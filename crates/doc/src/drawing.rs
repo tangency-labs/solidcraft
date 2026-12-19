@@ -1578,7 +1578,6 @@ impl Drawing {
                         }
                     }
                 }
-                ModelPoint::Outline(p) => name(&mut p.outline.face.body, old, new),
                 ModelPoint::Crossing(p) => name(&mut p.crossing.edge.body, old, new),
             }
         }

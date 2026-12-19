@@ -293,41 +293,32 @@ fn an_outline_is_saved_as_a_face_a_direction_and_an_axis_and_a_damaged_one_is_re
 }
 
 /// An outline is a line, so only an angle's lines can be one: a file that has one as a point (an end
-/// of a linear dimension, a point of a chain) still opens as a file but fails validation, saying so.
+/// of a linear dimension) is refused as it is read, as any shape that is no point is.
 #[test]
-fn an_outline_as_a_point_is_refused_by_validation_saying_only_an_angle_takes_one() {
-    let (mut d, added) = measured();
-    let face = ModelFace { body: "Box".into(), origin_feature: 7, name: "F1:side".into(), path: Vec::new() };
-    let outline = || ModelPoint::Outline(OutlineRef { outline: ModelOutline { face: face.clone(), toward: [0.0, 0.0, 1.0], axis: [1.0, 0.0, 0.0] } });
-    let ends = d.dimensions.iter().position(|x| x.id == added[0]).unwrap();
-    if let DimensionKind::Linear { b, .. } = &mut Arc::make_mut(&mut d.dimensions[ends]).kind {
-        *b = outline();
+fn an_outline_as_a_point_is_refused_when_the_file_is_read() {
+    let (d, added) = measured();
+    let linear_id = ids::encode(added[0]);
+    let face = json!({"body": "Box", "origin_feature": 7, "name": "F1:side"});
+    let outline = json!({"outline": {"face": face, "toward": [0.0, 0.0, 1.0], "axis": [1.0, 0.0, 0.0]}});
+    for end in ["a", "b"] {
+        let why = refused(&d, |v| dim(v, &linear_id)["kind"]["linear"][end] = outline.clone());
+        assert_ne!(why, "read", "an outline is no point (end {end})");
     }
-    let why = d.validate().unwrap_err().to_string();
-    assert!(why.contains("only be a line of an angle dimension"), "{why}");
-    let (mut d, _) = measured();
-    let (view, id) = (d.views[0].id, d.allocate_id(&mut IdSource::seeded(SEED + 1)).unwrap());
-    let points = vec![corner(&["F1:front|F1:bottom", "F1:front|F1:left"]), outline(), corner(&["F1:front|F1:top", "F1:front|F1:left"])];
-    let kind = DimensionKind::Chain { points, direction: LinearDirection::Horizontal };
-    let one = Dimension {
-        id,
-        view,
-        kind,
-        offset_mm: 8.0,
-        text: TextPlace::Centred,
-        decimals: 1,
-        override_text: None,
-        tolerance: None,
-        last_good: None,
-        from_model: None,
-        text_height: None,
-        length_format: None,
-        first_end: None,
-        second_end: None,
-    };
-    d.add_dimensions([Arc::new(one)]);
-    let why = d.validate().unwrap_err().to_string();
-    assert!(why.contains("only be a line of an angle dimension"), "{why}");
+}
+
+/// An angle's line that is no outline is refused with the text an untagged enum gives, as a point's
+/// is, not the outline's own errors; an outline's own are kept.
+#[test]
+fn an_angle_line_that_is_no_edge_axis_or_outline_is_refused_with_the_untagged_text() {
+    let face = json!({"body": "B", "origin_feature": 1, "name": "F2:side"});
+    for bad in [json!({"edge": face}), json!({"axis": face, "side": "near"}), json!(7), json!([1.0, 2.0, 3.0])] {
+        let why = serde_json::from_value::<AngleArm>(bad.clone()).unwrap_err().to_string();
+        assert_eq!(why, "data did not match any variant of untagged enum AngleArm", "{bad}");
+    }
+    let why = serde_json::from_value::<AngleArm>(json!({"outline": {"face": face, "toward": [0.0, 0.0], "axis": [1.0, 0.0, 0.0]}}))
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("`toward`"), "{why}");
 }
 
 /// A drawing saved before end styles reads with none, ends every line in a filled arrow and saves
