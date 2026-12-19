@@ -40,9 +40,11 @@ pub enum BandFeatureKind {
 /// Where one does, each island's probe is classified against the body (a hole's in its void,
 /// a boss's in its material; an island whose probe reads otherwise is not watched), the round
 /// is made as before on a copy (`normal`, given the copy and its order), and the probes are
-/// classified again. An island whose probe changed side was lost: the round is refused
-/// ([`Error::BandFeatureLost`]) and the body left as it was. Otherwise the round stands, its
-/// refusal included, and `body` holds it.
+/// classified again. An island whose probe is read on the other side was lost: the round is
+/// refused ([`Error::BandFeatureLost`]) and the body left as it was. A probe read On, or one
+/// that cannot be read, keeps the round as main makes it. Otherwise the round stands, its
+/// refusal included, and `body` holds it, installed only if nothing changed it meanwhile
+/// ([`Error::ChangedMeanwhile`]).
 ///
 /// # Errors
 /// Those of `normal`; [`Error::BandFeatureLost`]; the classifications'.
@@ -111,26 +113,32 @@ pub(super) fn round_over(
     if watched.is_empty() {
         return Ok(None);
     }
-    // the round as before, on a fresh copy (the search above may have built trims on its own)
-    let (plain, plain_order) = body.copy_with_order(&order)?;
+    // the round as before, on a fresh copy (the search above may have built trims on its own),
+    // and how often the body had been opened to change when it was taken
+    let (plain, plain_order, seen) = body.copy_counted_with_order(&order)?;
     let made = normal(&plain, &plain_order)?;
     for (kind, island) in &watched {
-        let now = plain.classify_point([island.probe.x, island.probe.y, island.probe.z])?;
-        let kept = match kind {
-            BandFeatureKind::Hole => now == PointClass::Outside,
-            BandFeatureKind::Boss => now == PointClass::Inside,
+        // only a probe read on the other side is a loss: one read On, or not read at all
+        // (a classification that fails), keeps the round as main makes it
+        let now = match plain.classify_point([island.probe.x, island.probe.y, island.probe.z]) {
+            Ok(now) => now,
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            Err(_) => continue,
         };
-        if !kept {
+        let lost = match kind {
+            BandFeatureKind::Hole => now == PointClass::Inside,
+            BandFeatureKind::Boss => now == PointClass::Outside,
+        };
+        if lost {
             return Err(Error::BandFeatureLost {
                 kind: *kind,
                 at: [island.at.x, island.at.y, island.at.z],
             });
         }
     }
-    let result = plain.into_inner();
-    crate::session::with_body("blend_band_features_result", body, |_, b| {
-        *b = result;
-        Ok(())
-    })?;
+    // the result installed in one step, and only on the body as it was copied
+    if !body.take_from_unchanged(&plain, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
     Ok(Some(made))
 }
