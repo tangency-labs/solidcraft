@@ -6434,3 +6434,33 @@ fn elliptical_arcs_with_unequal_curvature_are_not_smooth() {
     // The major endpoint has curvature A/B²: 15/100 versus 15/25.
     assert!(kind_residual(&sk, &ConstraintKind::Smooth { a, b }) > CONSISTENT);
 }
+
+/// A circle arc ending at the major-axis end of an elliptical arc, held Smooth to it: the
+/// ellipse's curvature there is A / B² (A = 15, B = 10: 0.15), so the solve moves the arc from
+/// the radius it was drawn at (5) to B² / A, about 6.667, with its centre on the major axis.
+#[test]
+fn a_circle_arc_held_smooth_to_an_ellipse_at_its_major_end_takes_its_curvature() {
+    let mut sk = Sketch::new();
+    let c = sk.add_point(Vec2::ZERO, None).unwrap();
+    let m = sk.add_point(v(15.0, 0.0), None).unwrap();
+    let joint = sk.add_point(v(15.0, 0.0), None).unwrap();
+    let top = sk.add_point(v(0.0, 10.0), None).unwrap();
+    let ellipse = sk.add_curve(CurveKind::EllipticalArc { c, m, r: 10.0, a: joint, b: top }, None).unwrap();
+    let centre = sk.add_point(v(10.0, 0.0), None).unwrap();
+    let start = sk.add_point(v(12.5, -2.5 * 3f64.sqrt()), None).unwrap();
+    let arc = sk.add_curve(CurveKind::Arc { c: centre, a: start, b: joint }, None).unwrap();
+    for p in [c, m, joint, top] {
+        sk.add_constraint(ConstraintKind::Fix { p }, None).unwrap();
+    }
+    sk.add_constraint(ConstraintKind::Smooth { a: arc, b: ellipse }, None).unwrap();
+    let rep = solve(&mut sk);
+    assert_eq!(rep.status, SolveStatus::Solved, "{rep:?}");
+    let CurveKind::EllipticalArc { r: minor, .. } = sk.curves[ellipse].kind else { panic!() };
+    let p = |i: usize| sk.points[i].pos;
+    let major = p(m).dist(p(c));
+    let radius = p(joint).dist(p(centre));
+    assert!((p(start).dist(p(centre)) - radius).abs() < 1e-9, "the arc stays round");
+    assert!((radius - 5.0).abs() > 1.0, "the solve moved the arc: radius {radius}");
+    assert!((1.0 / radius - major / (minor * minor)).abs() < 1e-6, "curvature 1/{radius} vs A/B² {}", major / (minor * minor));
+    assert!(p(centre).y.abs() < 1e-6, "the arc's centre lies on the major axis: {:?}", p(centre));
+}

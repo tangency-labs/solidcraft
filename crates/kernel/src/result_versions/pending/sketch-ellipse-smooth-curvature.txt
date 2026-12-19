@@ -1,0 +1,1 @@
+sketch: a Smooth constraint at an ellipse or elliptical arc matches the ellipse's own curvature there, where it compared against none before, so a saved sketch with one can solve to a different shape (#28814)
