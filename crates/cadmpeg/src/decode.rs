@@ -240,7 +240,17 @@ pub(crate) fn validated(name: &str, format: &str, ir: &mut CadIr, bytes: &[u8], 
             )
         }));
     }
-    let validation = check(ir)?;
+    let mut validation = check(ir)?;
+    // Local build: a SolidWorks or Fusion history cadmpeg reads only in part can fail the
+    // history rules (`design.*`) while its bodies are sound. Only the bodies are imported, so
+    // such a history is left out, with a warning, and the bodies are checked on their own.
+    let errors = || validation.findings.iter().filter(|f| f.severity >= cadmpeg_ir::report::Severity::Error);
+    if matches!(format, "sldprt" | "f3d") && !validation.is_ok() && errors().all(|f| f.rule.as_str().starts_with("design.")) {
+        let reasons: Vec<String> = errors().map(|f| f.message.clone()).collect();
+        warnings.push(format!("{name}: the feature history was left out and only the bodies imported ({})", reasons.join("; ")));
+        ir.design = Default::default();
+        validation = check(ir)?;
+    }
     warnings.extend(validation.findings.iter().map(|f| format!("{}: {}", f.severity, f.message)));
     if !validation.is_ok() {
         let mut errors: Vec<&str> = Vec::new();

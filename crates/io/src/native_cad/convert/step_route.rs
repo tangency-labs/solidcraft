@@ -40,7 +40,7 @@ pub(crate) fn invisible_items(step: &str) -> std::collections::HashSet<u64> {
 
 fn to_step(name: &str, bytes: &[u8]) -> Result<(String, Vec<String>), String> {
     if !crate::NATIVE_CAD_EXTS.contains(&super::super::extension(name).as_str()) {
-        return Err(format!("{name}: not supported (FreeCAD .FCStd and Rhino .3dm only)"));
+        return Err(format!("{name}: not supported (FreeCAD .FCStd, Rhino .3dm, SolidWorks .sldprt and Fusion .f3d/.f3z only)"));
     }
     solidcraft_cadmpeg::staged::restate_as_step(name, bytes, super::super::cadmpeg_limit())
 }
