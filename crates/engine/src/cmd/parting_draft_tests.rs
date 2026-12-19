@@ -774,6 +774,7 @@ fn a_side_within_the_threshold_of_square_is_refused_with_what_to_do() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 30, "direction": "symmetric", "name": "Block", "operation": "new"}));
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5})).expect_err("refused").to_string();
+    // #31696 reworded this refusal; it read "is within 0.01° of square to the pull, but not exactly"
     assert!(
         e.contains("almost, but not exactly, along the pull (within 0.01°)")
             && e.contains("make them exactly along the pull where they're made")
@@ -891,6 +892,8 @@ fn a_kept_round_tangent_to_a_drafted_wall_is_refused() {
     run(&mut s, "solid.fillet", json!({"edges": [[20, 15, 10]], "radius": 5, "name": "Corner"}));
     let at = [20.0 - 5.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 15.0 - 5.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 10.0];
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5, "exclude": [at]})).expect_err("refused").to_string();
+    // #31696 reworded this refusal; it read "is kept undrafted but is tangent to a drafted wall, so it can't stay as drawn",
+    // with the advice "take them out of Keep undrafted, or keep the walls they touch too"
     assert!(
         e.contains("is tangent to a drafted wall and cannot be kept undrafted")
             && e.contains("remove the listed face from Keep undrafted, or add the walls next to the listed face to Keep undrafted"),
