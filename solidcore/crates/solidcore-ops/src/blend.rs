@@ -7394,7 +7394,7 @@ impl Prism {
     fn body(&self) -> Result<Body> {
         if let Some((pieces, axis)) = &self.turned {
             use solidcore::blend::run_out::SectionPiece;
-            let a3 = |v: solidcore::Vec3| [v.x, v.y, v.z];
+            let a3 = |v: Vec3| [v.x, v.y, v.z];
             let profile: Vec<crate::sweep::Curve> = pieces
                 .iter()
                 .map(|piece| match *piece {
