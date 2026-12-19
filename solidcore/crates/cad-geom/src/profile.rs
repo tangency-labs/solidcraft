@@ -1683,9 +1683,9 @@ pub(crate) mod tests {
         for case in 0..200 {
             let n = 3 + (next() * 7.0) as u8;
             let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
-            for i in 0..=usize::from(n) {
-                p[i] = Vec2::new(200.0 * next() - 100.0, 200.0 * next() - 100.0);
-                w[i] = crate::det::powf(10.0, 24.0 * next() - 12.0);
+            for (q, k) in p.iter_mut().zip(w.iter_mut()).take(usize::from(n) + 1) {
+                *q = Vec2::new(200.0 * next() - 100.0, 200.0 * next() - 100.0);
+                *k = det::powf(10.0, 24.0 * next() - 12.0);
             }
             let s = Seg2::Rational { n, p, w };
             let r = reach(&s);
