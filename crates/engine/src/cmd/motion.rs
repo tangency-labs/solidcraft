@@ -891,7 +891,7 @@ fn drive_with_contact_within(
             // Where the last position checked has the bodies and the joints' values.
             let (mut at, mut was) = (cache.frames(s)?, joint_values(s));
             // How far on the next position goes: guessed from the whole move, then from the last stretch.
-            let whole = stretch(&cache, &[&at, &cache.frames(&end)?], &[&was, &joint_values(&end)]);
+            let whole = stretch(&cache, &[&at, &cache.frames(&end)?], &[&was, &joint_values(&end)], 1.0 / finest);
             let mut ahead = if whole > 0.0 { (0.9 / whole).min(1.0) } else { 1.0 };
             let mut checked = 0;
             // The last stretch was cut where a joint turns back: the next is not let grow across it.
@@ -919,7 +919,10 @@ fn drive_with_contact_within(
                     if stands != b {
                         set(s, b);
                     }
-                    bracket = Some((lo, b, hits, rest_at == Some(lo)));
+                    // At rest only where the pairs the bracket closes on are: narrowing can find others
+                    // there than the ones first found at rest, still some way off.
+                    let rest = rest_at == Some(lo) && cache.at_rest(&at, &hits)?;
+                    bracket = Some((lo, b, hits, rest));
                     break;
                 }
                 // Past what is left of a frame's checks, the drive stops at the last clear position once it
@@ -964,7 +967,7 @@ fn drive_with_contact_within(
                         set(s, hi);
                         let (frames, values) = (cache.frames(s)?, joint_values(s));
                         let Some((mf, mv)) = middle else {
-                            let share = stretch(&cache, &[&at, &frames], &[&was, &values]);
+                            let share = stretch(&cache, &[&at, &frames], &[&was, &values], (hi - lo) / finest);
                             break (frames, values, share);
                         };
                         if !one_way(&was, &mv, &values) {
@@ -972,7 +975,7 @@ fn drive_with_contact_within(
                             turned_back = true;
                             continue;
                         }
-                        let share = stretch(&cache, &[&at, &mf, &frames], &[&was, &mv, &values]);
+                        let share = stretch(&cache, &[&at, &mf, &frames], &[&was, &mv, &values], (hi - lo) / finest);
                         if share > 1.0 {
                             hi = lo + ((hi - lo) * (0.9 / share).min(0.5)).max(finest);
                             continue;
@@ -1122,14 +1125,17 @@ fn put_back(doc: &mut solidcraft_doc::Document, baseline: &solidcraft_doc::Docum
     assert!(*doc == *baseline, "a design put back in place is the one the drive started from");
 }
 
-/// The values of the design's joints, in order, each marked whether it is an angle (a value the file
-/// leaves out is 0): what a stretch of a drive turns, and whether a joint turns back in it, is read off
-/// them.
+/// The values of the design's joints, in order, each marked whether it is an angle: what a stretch of a
+/// drive turns, and whether a joint turns back in it, is read off them. They are the values the joints
+/// take ([`joints::joint_values`], as the even spacing reads them): a follower of a motion link in an open
+/// chain takes its value from its link, and does not store it.
 fn joint_values(s: &Session) -> Vec<(bool, f64)> {
+    let values = joints::joint_values(&s.doc.assembly);
     let mut out = Vec::new();
     for joint in s.doc.assembly.joints.iter().filter(|j| !j.suppressed) {
+        let q = values.get(&joint.id);
         for index in 0..joint.kind.dofs().len() {
-            out.push((joint.kind.is_angle(index), joint.values.get(index).copied().unwrap_or(0.0)));
+            out.push((joint.kind.is_angle(index), q.and_then(|q| q.get(index)).copied().unwrap_or(0.0)));
         }
     }
     out
@@ -1148,12 +1154,12 @@ fn one_way(a: &[(bool, f64)], m: &[(bool, f64)], b: &[(bool, f64)]) -> bool {
 /// the joints' values at each, in order) takes: the pairs' share
 /// ([`contact_sweep::ContactGeometry::stretch_share`], each pair's travel longer by the arc of the turn), or
 /// the turn's share of [`contact_sweep::STRETCH_TURN`], the larger. Up to 1 the checks at its two ends
-/// cover it.
-fn stretch(cache: &contact_sweep::ContactGeometry, path: &[&[Mat]], values: &[&[(bool, f64)]]) -> f64 {
+/// cover it. `spacings`: how many even spacings it spans.
+fn stretch(cache: &contact_sweep::ContactGeometry, path: &[&[Mat]], values: &[&[(bool, f64)]], spacings: f64) -> f64 {
     let turn: f64 = values.windows(2).map(|w| w[0].iter().zip(w[1]).filter(|(x, _)| x.0).map(|(x, y)| (x.1 - y.1).abs()).sum::<f64>()).sum();
     let half = 0.5 * turn.min(std::f64::consts::PI);
     let arc = if half > 1e-9 { half / half.det_sin() } else { 1.0 };
-    cache.stretch_share(path, arc).max(turn / contact_sweep::STRETCH_TURN)
+    cache.stretch_share(path, arc, spacings).max(turn / contact_sweep::STRETCH_TURN)
 }
 
 /// The design a drive placed its last position in. It is held weakly: while it is remembered, no

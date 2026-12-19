@@ -91,8 +91,8 @@ enum Frames {
     /// is (an undo took it back), the drag ends. The length tells it from an earlier step that goes
     /// back to the same design: hiding or showing something leaves the design as it was.
     /// `behind`: the last frame moved the part but ran out of its contact checks short of the
-    /// pointer ([`FRAME_CHECKS`]), or of the intersections its drive may make: the next frame goes
-    /// on without waiting for the pointer.
+    /// pointer ([`FRAME_CHECKS`]), or of the intersections or work its drive may make: the next frame
+    /// goes on without waiting for the pointer.
     Applied { step: Option<(usize, Arc<Document>)>, behind: bool },
 }
 
@@ -139,8 +139,8 @@ struct Checked {
     /// accepts it as one undo step.
     frames: ComputedCommands,
     /// The last frame moved the part and stopped short of the pointer on its contact checks
-    /// ([`FRAME_CHECKS`]) or on the intersections its drive may make: the next frame goes on
-    /// without waiting for the pointer.
+    /// ([`FRAME_CHECKS`]) or on the intersections or work its drive may make: the next frame goes
+    /// on without waiting for the pointer.
     behind: bool,
     reported: BTreeSet<u64>,
     observed: Option<crate::preview::JointPose>,
@@ -655,8 +655,8 @@ fn show(app: &mut SolveApp, occurrence: u64, path: &[u64], local: Vec3, scope: j
 /// the first frame's, kept on top while the others run (not truncated by depth, which a full
 /// history would make lose its oldest steps frame by frame). `pushed`: that step is on top
 /// already; returns whether it is now, and whether the frame moved the part and stopped short on
-/// its `frame_checks` or on the intersections one drive may make, so that the next goes on from
-/// there.
+/// its `frame_checks` or on the intersections or work one drive may make ([`stopped_short`]), so
+/// that the next goes on from there.
 fn apply(app: &mut SolveApp, params: Value, pushed: bool) -> (bool, bool) {
     let own = if pushed { app.session.undo.pop() } else { None };
     // A frame that changes the design adds an undo step (a full history drops its oldest for it,
@@ -678,19 +678,20 @@ fn apply(app: &mut SolveApp, params: Value, pushed: bool) -> (bool, bool) {
     (pushed, behind)
 }
 
-/// Whether a frame's `joint.reach` reply stopped short on its contact checks or intersections. A
-/// frame that moved nothing would do the same again. One that ran out of intersections goes on
-/// only where its drive got past its start, at least one of the positions it spaces evenly: each
-/// such frame takes the part that much nearer where it is going.
+/// Whether a frame's `joint.reach` reply stopped short on its contact checks, or on the
+/// intersections or work one drive may make. A frame that moved nothing would do the same again.
+/// One that ran out of intersections or work goes on only where its drive got past its start, at
+/// least one of the positions it spaces evenly: each such frame takes the part that much nearer
+/// where it is going.
 fn stopped_short(reply: &Value) -> bool {
     let budget = &reply["stopped_by_budget"];
     budget["budget"] == solidcraft_engine::cmd::FRAME_BUDGET
-        || (budget["budget"] == "intersections" && budget["fraction"].as_f64().is_some_and(|f| f > 0.0))
+        || ((budget["budget"] == "intersections" || budget["budget"] == "work") && budget["fraction"].as_f64().is_some_and(|f| f > 0.0))
 }
 
 /// Whether the drag's part trails the pointer: its last frame stopped short on its contact checks
-/// ([`FRAME_CHECKS`]) or intersections. The view then draws again at once, and that frame goes on
-/// with the pointer where it is.
+/// ([`FRAME_CHECKS`]), intersections or work. The view then draws again at once, and that frame goes
+/// on with the pointer where it is.
 pub fn behind(app: &SolveApp) -> bool {
     app.viewport.joint_drag.as_ref().is_some_and(|d| match &d.frames {
         Frames::Applied { behind, .. } => *behind,
@@ -919,6 +920,22 @@ mod tests {
         h.app.synthetic.push(egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers });
         h.app.synthetic.extend((1..=12).map(|k| egui::Event::PointerMoved(a + (b - a) * (k as f32 / 12.0))));
         play(h);
+    }
+
+    /// A frame that ran out of its contact checks goes on with the pointer still, and so does one
+    /// that ran out of the intersections or the work one drive may make once it got past its start;
+    /// one that got nowhere, or stopped for anything else, waits for the pointer.
+    #[test]
+    fn a_frame_out_of_intersections_or_work_past_its_start_goes_on_with_the_pointer_still() {
+        let reply = |budget: &str, fraction: f64| json!({"moved": true, "stopped_by_budget": {"budget": budget, "fraction": fraction}});
+        for budget in [solidcraft_engine::cmd::FRAME_BUDGET, "intersections", "work"] {
+            assert!(super::stopped_short(&reply(budget, 0.4)), "{budget}");
+        }
+        for budget in ["intersections", "work"] {
+            assert!(!super::stopped_short(&reply(budget, 0.0)), "{budget}");
+        }
+        assert!(!super::stopped_short(&reply("samples", 0.4)));
+        assert!(!super::stopped_short(&json!({"moved": true})));
     }
 
     fn release(h: &mut Harness, b: egui::Pos2) {
