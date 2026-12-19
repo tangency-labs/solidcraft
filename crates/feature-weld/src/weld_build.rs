@@ -153,6 +153,16 @@ impl WeldNotice {
                 values: vec![("joint", *joint as f64), ("throat", *throat), ("size", *size)],
                 words: vec![("source", (*source).to_owned())],
             }),
+            // A bead round a tube on a tube stopped short of the joint's whole length (#28999): a
+            // design saved before the stop builds its weld shorter, so the panel says why.
+            WeldNotice::Fillet(crate::weld_fillet::FilletNotice::StopsPastFilletAngle { joint, degrees, source, .. }) => Some(Told {
+                code: "stops_past_fillet_angle",
+                values: vec![("joint", *joint as f64), ("degrees", *degrees)],
+                words: vec![("source", (*source).to_owned())],
+            }),
+            WeldNotice::Fillet(crate::weld_fillet::FilletNotice::StopsWhereLegLeavesFace { joint, degrees, .. }) => {
+                Some(Told { code: "stops_where_leg_leaves_face", values: vec![("joint", *joint as f64), ("degrees", *degrees)], words: Vec::new() })
+            }
             WeldNotice::HoleUnderToe { joint, part } => {
                 Some(Told { code: "hole_under_toe", values: vec![("joint", *joint as f64)], words: vec![("part", part.clone())] })
             }
