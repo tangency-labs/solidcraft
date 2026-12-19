@@ -39,8 +39,7 @@ use solidcore::offset::offset_executive::closed_thicken::{
 };
 use solidcore::offset::offset_executive::p1::certified_offset_surface;
 use solidcore::offset::offset_executive::p2::{
-    inset_cutting_necks, offset_brep_simple, shell_brep_simple,
-    OffsetOptions, ShellOptions,
+    inset_cutting_necks, offset_brep_simple, shell_brep_simple, OffsetOptions, ShellOptions,
 };
 use solidcore::offset::offset_executive::past_axis::torus_grown_past_its_hole;
 use solidcore::offset::offset_executive::tube_pinch::offset_with_pinched_rims;
