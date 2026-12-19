@@ -3,10 +3,10 @@
 //! measured in the face's plane. The edges are found again by their persistent names, else by
 //! their stored points, so the hole follows them when the part changes.
 
-use solidcore_record::Vec3;
-use solidcraft_geom::Mesh;
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 
+use crate::kernel::KernelError;
 use crate::{DocError, ModelBody, ModelState, Result};
 
 /// The most reference edges a hole takes.
@@ -47,7 +47,7 @@ pub struct ReferenceFrame {
     /// The face's outward unit normal.
     pub normal: Vec3,
     pub lines: Vec<ReferenceLine>,
-    /// The reference edges found (their indices in the body's mesh), one per line.
+    /// The reference edges found (their canonical indices in the body), one per line.
     pub edges: Vec<usize>,
 }
 
@@ -104,14 +104,13 @@ pub fn reference_frame(st: &ModelState, at: Vec3, dir: Vec3, edges: &[(Vec3, Opt
         return Err(DocError::Invalid("reference edges need finite points".into()));
     }
     let points: Vec<Vec3> = edges.iter().map(|(p, _)| *p).collect();
-    let b = body_for(st, at, &points).ok_or_else(|| DocError::Invalid("no body at the hole for its reference edges".into()))?;
-    let m = b.mesh();
+    let b = body_for(st, at, &points)?.ok_or_else(|| DocError::Invalid("no body at the hole for its reference edges".into()))?;
     let size = b.body.size().max(1e-9);
     let mut found = Vec::with_capacity(edges.len());
     for (k, (p, name)) in edges.iter().enumerate() {
-        found.push(find_edge(b, &m, k, *p, *name, exact)?);
+        found.push(find_edge(b, k, *p, *name, exact)?);
     }
-    let (face, origin, normal) = flat_face(b, &m, at, dir, &found).ok_or_else(|| {
+    let (face, origin, normal) = flat_face(b, at, dir, &found)?.ok_or_else(|| {
         DocError::Invalid("reference edges need the hole on a flat face: no flat face facing the drill at the hole or along its edges".into())
     })?;
     let mut lines = Vec::with_capacity(found.len());
@@ -123,7 +122,7 @@ pub fn reference_frame(st: &ModelState, at: Vec3, dir: Vec3, edges: &[(Vec3, Opt
         let mid = (a + z) * 0.5;
         // The side the face is on next to the edge; an edge the face doesn't border (or borders
         // on both sides) takes the side the hole is on.
-        let side = face_side(&m, face, mid, across, normal, size).unwrap_or_else(|| if (at - mid).dot(across) < 0.0 { -1.0 } else { 1.0 });
+        let side = face_side(b, face, mid, across, normal, size).unwrap_or_else(|| if (at - mid).dot(across) < 0.0 { -1.0 } else { 1.0 });
         lines.push(ReferenceLine { point: mid, along, toward: across * side });
     }
     if let [a, b] = lines.as_slice()
@@ -183,14 +182,15 @@ pub fn circle_frame(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&s
     if !at.is_finite() || !p.is_finite() {
         return Err(DocError::Invalid("a reference circle needs a finite point".into()));
     }
-    let b = body_for(st, at, &[p]).ok_or_else(|| DocError::Invalid("no body at the hole for its reference circle".into()))?;
+    let b = body_for(st, at, &[p])?.ok_or_else(|| DocError::Invalid("no body at the hole for its reference circle".into()))?;
     let size = b.body.size().max(1e-9);
     let index = match name.filter(|n| !n.is_empty()) {
         Some(n) => crate::naming::locate_edge(b, n, p).map_err(|_| DocError::reselect(n))?.edge,
         None => {
             let reach = if exact { (size * 1e-2).max(1e-3) } else { size * 0.25 };
-            match b.body.nearest_edge(p, reach) {
+            match b.body.nearest_edge(p, (size * 1e-4).max(1e-6)) {
                 Ok(Some((i, d))) if d <= reach => i,
+                Err(e @ KernelError::Stopped(_)) => return Err(e.into()),
                 _ if exact => return Err(DocError::Invalid(format!("reference circle: no edge at [{}, {}, {}]", p.x, p.y, p.z))),
                 _ => return Err(DocError::Invalid("the reference circle no longer exists".into())),
             }
@@ -234,13 +234,13 @@ pub fn on_reference_face(st: &ModelState, frame: &ReferenceFrame, p: Vec3) -> bo
 /// (empty where an edge has none).
 pub fn reference_edge_names(st: &ModelState, at: Vec3, edges: &[Vec3]) -> Vec<String> {
     match body_for(st, at, edges) {
-        Some(b) => crate::naming::edge_names_at(b, edges),
-        None => Vec::new(),
+        Ok(Some(b)) => crate::naming::edge_names_at(b, edges),
+        _ => Vec::new(),
     }
 }
 
-/// The persistent names of a cylinder's reference edges (#6380), on the body it stands on at
-/// `base` (its coordinates are numbers when it has reference edges).
+/// The persistent names of a cylinder's (#6380) or a cone's (#24230) reference edges, on the body
+/// it stands on at `base` (its coordinates are numbers when it has reference edges).
 pub fn cylinder_edge_names(st: &ModelState, base: &crate::PointExpr, references: &[crate::HoleReference]) -> Vec<String> {
     let [x, y, z] = base.clone().map(|c| c.parse::<f64>().unwrap_or(0.0));
     let edges: Vec<Vec3> = references.iter().map(|r| r.edge.0).collect();
@@ -250,28 +250,27 @@ pub fn cylinder_edge_names(st: &ModelState, base: &crate::PointExpr, references:
 /// The (non-mesh) body whose surface is nearest `p`; of the bodies equally near (parts that touch
 /// at `p`), the one the `edges` run along, so a reference edge picked on one part is not looked
 /// for on the part beside it.
-fn body_for<'a>(st: &'a ModelState, p: Vec3, edges: &[Vec3]) -> Option<&'a ModelBody> {
-    let near: Vec<(f64, &ModelBody)> =
-        st.bodies.iter().filter(|b| !b.body.is_mesh()).filter_map(|b| crate::appearance::nearest_face(b, p).map(|(d, _)| (d, b))).collect();
-    let nearest = near.iter().map(|(d, _)| *d).min_by(f64::total_cmp)?;
+fn body_for<'a>(st: &'a ModelState, p: Vec3, edges: &[Vec3]) -> Result<Option<&'a ModelBody>> {
+    let mut near = Vec::new();
+    for b in st.bodies.iter().filter(|b| !b.body.is_mesh()) {
+        if let Some((d, _)) = nearest_exact_face(b, p)? {
+            near.push((d, b));
+        }
+    }
+    let Some(nearest) = near.iter().map(|(d, _)| *d).min_by(f64::total_cmp) else { return Ok(None) };
     let tied: Vec<&ModelBody> = near.iter().filter(|(d, b)| *d <= nearest + (b.body.size() * 1e-4).max(1e-6)).map(|(_, b)| *b).collect();
     let has_edges = |b: &ModelBody| {
         let reach = (b.body.size() * 1e-2).max(1e-3);
-        edges.iter().all(|q| matches!(b.body.nearest_edge(*q, reach), Ok(Some((_, d))) if d <= reach))
+        edges.iter().all(|q| matches!(b.body.nearest_edge(*q, (b.body.size() * 1e-4).max(1e-6)), Ok(Some((_, d))) if d <= reach))
     };
-    tied.iter().find(|b| has_edges(b)).or(tied.first()).copied()
+    Ok(tied.iter().find(|b| has_edges(b)).or(tied.first()).copied())
 }
 
-/// How far `p` is from an edge's polyline.
-fn to_polyline(p: Vec3, e: &[Vec3]) -> f64 {
-    e.windows(2).map(|w| p.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min)
-}
-
-/// Reference edge `k` (its ends, and its index in the mesh), found by `name` (a name that finds
+/// Reference edge `k` (its ends, and its canonical index), found by `name` (a name that finds
 /// no edge fails, asking for the edge to be picked again), else by the edge nearest `p`: one
 /// that runs through `p` for a fresh pick, within a quarter of the body for a stored one. It
 /// must be straight.
-fn find_edge(b: &ModelBody, m: &Mesh, k: usize, p: Vec3, name: Option<&str>, exact: bool) -> Result<(Vec3, Vec3, usize)> {
+fn find_edge(b: &ModelBody, k: usize, p: Vec3, name: Option<&str>, exact: bool) -> Result<(Vec3, Vec3, usize)> {
     let size = b.body.size().max(1e-9);
     let by_name = match name.filter(|n| !n.is_empty()) {
         Some(n) => Some(crate::naming::locate_edge(b, n, p).map_err(|_| DocError::reselect(n))?.edge),
@@ -281,32 +280,28 @@ fn find_edge(b: &ModelBody, m: &Mesh, k: usize, p: Vec3, name: Option<&str>, exa
         Some(i) => i,
         None => {
             let reach = if exact { (size * 1e-2).max(1e-3) } else { size * 0.25 };
-            m.edges
-                .iter()
-                .enumerate()
-                .map(|(i, e)| (to_polyline(p, e), i))
-                .filter(|(d, _)| d.is_finite())
-                .min_by(|a, b| a.0.total_cmp(&b.0))
-                .filter(|(d, _)| *d <= reach)
-                .map(|(_, i)| i)
-                .ok_or_else(|| {
-                    DocError::Invalid(if exact {
-                        format!("reference edge {}: no edge at [{}, {}, {}]", k + 1, p.x, p.y, p.z)
-                    } else {
-                        format!("reference edge {} no longer exists", k + 1)
-                    })
-                })?
+            b.body.nearest_edge(p, (size * 1e-4).max(1e-6))?.filter(|(_, d)| *d <= reach).map(|(i, _)| i).ok_or_else(|| {
+                DocError::Invalid(if exact {
+                    format!("reference edge {}: no edge at [{}, {}, {}]", k + 1, p.x, p.y, p.z)
+                } else {
+                    format!("reference edge {} no longer exists", k + 1)
+                })
+            })?
         }
     };
-    let e = m.edges.get(i).ok_or_else(|| DocError::Invalid(format!("reference edge {} no longer exists", k + 1)))?;
-    let (Some(a), Some(z)) = (e.first().copied(), e.last().copied()) else {
-        return Err(DocError::Invalid(format!("reference edge {} no longer exists", k + 1)));
+    let ends = if let Some(line) = b.body.edge_line(i) {
+        Some((line.start, line.end))
+    } else {
+        // Sample the exact curve, never the cached display tessellation. Keep main's
+        // chord test for straight splines and intersection curves.
+        let curves = b.body.edge_polylines((size * 1e-7).max(1e-8))?;
+        curves.get(i).and_then(|e| {
+            let (a, z) = (*e.first()?, *e.last()?);
+            let len = a.dist(z);
+            (len > size * 1e-9 && e.iter().all(|q| q.dist_to_segment(a, z) <= 1e-5 * (1.0 + len))).then_some((a, z))
+        })
     };
-    let len = a.dist(z);
-    let straight = len > size * 1e-9 && e.iter().all(|q| q.dist_to_segment(a, z) <= 1e-5 * (1.0 + len));
-    if !straight {
-        return Err(DocError::Invalid(format!("reference edge {} is not straight: pick a straight edge", k + 1)));
-    }
+    let (a, z) = ends.ok_or_else(|| DocError::Invalid(format!("reference edge {} is not straight: pick a straight edge", k + 1)))?;
     Ok((a, z, i))
 }
 
@@ -316,7 +311,7 @@ fn find_edge(b: &ModelBody, m: &Mesh, k: usize, p: Vec3, name: Option<&str>, exa
 /// still picks the outer wall, #23221), else, for a centre in a drilled opening, the flat face in
 /// its plane most square to the drill, then nearest (#23504), else the one the edges border that
 /// faces it most.
-fn flat_face(b: &ModelBody, m: &Mesh, at: Vec3, dir: Vec3, edges: &[(Vec3, Vec3, usize)]) -> Option<(usize, Vec3, Vec3)> {
+fn flat_face(b: &ModelBody, at: Vec3, dir: Vec3, edges: &[(Vec3, Vec3, usize)]) -> Result<Option<(usize, Vec3, Vec3)>> {
     let size = b.body.size().max(1e-9);
     let tol = (size * 1e-4).max(1e-6);
     let plane = |f: usize| match crate::kernel::face_surface(&b.body, f) {
@@ -329,23 +324,23 @@ fn flat_face(b: &ModelBody, m: &Mesh, at: Vec3, dir: Vec3, edges: &[(Vec3, Vec3,
         _ => None,
     };
     // The faces every edge borders.
-    let mut faces: Vec<usize> =
-        edges.first().and_then(|(_, _, i)| m.edge_faces.get(*i)).map(|fs| fs.iter().map(|f| *f as usize).collect()).unwrap_or_default();
+    let topology = b.body.topology();
+    let mut faces = edges.first().map(|(_, _, i)| topology.edge_faces(*i)).unwrap_or_default();
     for (_, _, i) in edges.iter().skip(1) {
-        let theirs = m.edge_faces.get(*i).map(Vec::as_slice).unwrap_or(&[]);
-        faces.retain(|f| theirs.iter().any(|g| *g as usize == *f));
+        let theirs = topology.edge_faces(*i);
+        faces.retain(|f| theirs.contains(f));
     }
-    let at_face = crate::appearance::nearest_face(b, at).filter(|(d, _)| *d <= tol).and_then(|(_, f)| plane(f));
+    let at_face = nearest_exact_face(b, at)?.filter(|(d, _)| *d <= tol).and_then(|(_, f)| plane(f));
     if let Some(hit) = at_face
         && faces.contains(&hit.0)
     {
-        return Some(hit);
+        return Ok(Some(hit));
     }
     let shared: Vec<(usize, Vec3, Vec3)> = faces.into_iter().filter_map(plane).collect();
     let by_drill = |x: &(usize, Vec3, Vec3), y: &(usize, Vec3, Vec3)| x.2.dot(dir).total_cmp(&y.2.dot(dir));
     let coplanar = shared.iter().copied().filter(|hit| b.body.planar_face(hit.0).is_some_and(|pl| pl.height(at).abs() <= tol)).min_by(by_drill);
     if let Some(hit) = coplanar {
-        return Some(hit);
+        return Ok(Some(hit));
     }
     // A hole already drilled (a mirror or pattern replaying it) has its centre in the opening,
     // with no face under it: the face it was drilled into is a flat face in the centre's plane
@@ -365,20 +360,43 @@ fn flat_face(b: &ModelBody, m: &Mesh, at: Vec3, dir: Vec3, edges: &[(Vec3, Vec3,
             })
             .map(|(_, hit)| hit)
     };
-    at_face.or_else(drilled_into).or_else(|| shared.into_iter().min_by(by_drill))
+    Ok(at_face.or_else(drilled_into).or_else(|| shared.into_iter().min_by(by_drill)))
 }
 
 /// Which side of an edge (through `mid`, square to it in the plane along `across`) face `face`
 /// lies on: +1 or −1, or `None` when both sides or neither are that face.
-fn face_side(m: &Mesh, face: usize, mid: Vec3, across: Vec3, normal: Vec3, size: f64) -> Option<f64> {
+fn face_side(b: &ModelBody, face: usize, mid: Vec3, across: Vec3, normal: Vec3, size: f64) -> Option<f64> {
     let step = (size * 1e-3).max(1e-6);
     let lands = |s: f64| {
-        let from = mid + across * (s * step) + normal * step;
-        m.raycast(from, -normal).is_some_and(|(t, tri)| t <= 2.0 * step && m.tri_face.get(tri).is_some_and(|f| *f as usize == face))
+        let point = solidcraft_kernel::affine::parallelogram_point(mid.into(), across.into(), normal.into(), s * step, 0.0);
+        matches!(b.body.point_lies_on_face(face, point.into(), step * 1e-3), Ok(Some(_)))
     };
     match (lands(1.0), lands(-1.0)) {
         (true, false) => Some(1.0),
         (false, true) => Some(-1.0),
         _ => None,
     }
+}
+
+/// Nearest face by exact trimmed-surface distance, independent of the display plan.
+fn nearest_exact_face(b: &ModelBody, p: Vec3) -> Result<Option<(f64, usize)>> {
+    let mut near: Option<(f64, usize)> = None;
+    for f in 0..b.body.face_count() {
+        // A face solved in closed form has no check of its own.
+        if solidcraft_kernel::stop_token().is_some_and(|token| token.is_cancelled()) {
+            return Err(KernelError::Stopped("the nearest face to a hole: cancelled".into()).into());
+        }
+        let hit = match b.body.closest_to_point(&[f], &[], p.into()) {
+            Ok(hit) => hit,
+            Err(e @ KernelError::Stopped(_)) => return Err(e.into()),
+            // A face that cannot be measured does not take the others' place.
+            Err(_) => None,
+        };
+        if let Some(hit) = hit
+            && near.is_none_or(|(d, _)| hit.distance < d)
+        {
+            near = Some((hit.distance, f));
+        }
+    }
+    Ok(near)
 }

@@ -7,7 +7,7 @@ use crate::{
     },
     surface_patterns::ShadingSurface,
 };
-use solidcore_record::Vec3;
+use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
 use solidcraft_viewport::surface::{OpaqueSurface, srgb8_to_linear};
 

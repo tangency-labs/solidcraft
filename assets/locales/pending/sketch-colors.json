@@ -1,0 +1,42 @@
+{
+  "en": {
+    "cmd.sketch_set_color": "Sketch Color",
+    "ui.sketch_clear_color": "Clear Color"
+  },
+  "en-GB": {
+    "cmd.sketch_set_color": "Sketch Colour",
+    "ui.sketch_clear_color": "Clear Colour"
+  },
+  "ar": {
+    "cmd.sketch_set_color": "لون الرسم",
+    "ui.sketch_clear_color": "مسح اللون"
+  },
+  "de": {
+    "cmd.sketch_set_color": "Skizzenfarbe",
+    "ui.sketch_clear_color": "Farbe entfernen"
+  },
+  "he": {
+    "cmd.sketch_set_color": "צבע הסקיצה",
+    "ui.sketch_clear_color": "ניקוי הצבע"
+  },
+  "ja": {
+    "cmd.sketch_set_color": "スケッチの色",
+    "ui.sketch_clear_color": "色をクリア"
+  },
+  "ko": {
+    "cmd.sketch_set_color": "스케치 색상",
+    "ui.sketch_clear_color": "색상 지우기"
+  },
+  "pl": {
+    "cmd.sketch_set_color": "Kolor szkicu",
+    "ui.sketch_clear_color": "Wyczyść kolor"
+  },
+  "vi": {
+    "cmd.sketch_set_color": "Màu phác thảo",
+    "ui.sketch_clear_color": "Xóa màu"
+  },
+  "zh": {
+    "cmd.sketch_set_color": "草图颜色",
+    "ui.sketch_clear_color": "清除颜色"
+  }
+}

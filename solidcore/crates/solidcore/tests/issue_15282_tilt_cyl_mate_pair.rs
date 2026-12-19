@@ -256,8 +256,10 @@ fn tilt_cyl_fixture_mate_is_the_exact_ellipse() {
     let Some((k, b)) = offset(false) else {
         return;
     };
-    let data: serde_json::Value =
-        serde_json::from_str(include_str!("data/issue_15282_tilt_cyl_mate_pair.json")).unwrap();
+    let data: serde_json::Value = serde_json::from_str(include_str!(
+        "../../solidcore-kernel/tests/data/issue_15282_tilt_cyl_mate_pair.json"
+    ))
+    .unwrap();
     let f64s = |v: &serde_json::Value| -> Vec<f64> { serde_json::from_value(v.clone()).unwrap() };
     let same_net = |s: &Surface, net: &serde_json::Value| match s.kind() {
         SurfaceKind::BSpline(bs) => Nurbs::of(bs).is_ok_and(|n| {

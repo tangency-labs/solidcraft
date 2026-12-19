@@ -17,12 +17,22 @@
 //! the tolerance of each other, and its edges leave every loop they are in. In both the face's
 //! neighbours meet where it was, and the body is read again: if that read is refused the first
 //! refusal stands, so a body that does not close is refused as it was.
+//!
+//! One shape is collapsed whether the read refuses it or not ([`Assembly::collapse_coincident_pairs`]):
+//! a face whose one loop is two edges between the same two vertices, proved within the
+//! tolerance of each other everywhere, on a surface where such a loop bounds only what lies
+//! between its two edges (a plane, a cylinder or a cone). Every point of that face lies within
+//! the tolerance of either edge, so it is no face at the tolerance: kept, it fails SMLib's check
+//! (`SmFace` tests #33 and #34, two coincident edges of one face) and every operation on the
+//! body after it. It has no short edges, so it is no chamfer a few µm wide either (that has
+//! four). The faces either side of it meet along the edge kept.
 
 use crate::vec::Vec3Geom as _;
 use std::collections::{HashMap, HashSet};
 
-use crate::kernel;
+use crate::kernel::{self, CurveEval};
 use solidcore_record::Vec3;
+use solidcore_record::brep::Surface as BSurface;
 
 use super::{Assembly, Bound, R, index};
 
@@ -36,6 +46,11 @@ use super::{Assembly, Bound, R, index};
 /// without ever settling, on every such edge of every such file.
 const SHORT_EDGE_PIECES: usize = 64;
 
+/// The pieces [`Assembly::edges_alongside`] cuts an edge into to match it in order with
+/// another, and the most times it halves a piece whose proof fails.
+const ORDER_PIECES: usize = 16;
+const ORDER_HALVINGS: u32 = 4;
+
 /// Union-find root of `v` in `parent` (a vertex not in it is its own).
 fn root(parent: &HashMap<u32, u32>, mut v: u32) -> u32 {
     while let Some(&p) = parent.get(&v) {
@@ -48,6 +63,7 @@ fn root(parent: &HashMap<u32, u32>, mut v: u32) -> u32 {
 }
 
 /// Two long edges of a sliver made one.
+#[derive(Clone)]
 struct Pair {
     /// The long edge kept, the one made it, and whether that one runs against it.
     kept: u32,
@@ -59,6 +75,7 @@ struct Pair {
 }
 
 /// What collapsing one sliver face does.
+#[derive(Clone)]
 struct Collapse {
     face: usize,
     /// The short edges, left out wherever they are used.
@@ -108,8 +125,15 @@ impl Assembly<'_> {
                 dropped.push((origin, c.wide));
             }
         }
+        let mut shells = shells;
+        self.drop_faces(&gone, &mut shells)?;
+        Ok((shells, dropped))
+    }
+
+    /// Faces `gone` out of the assembly, the rest renumbered in `shells`.
+    fn drop_faces(&mut self, gone: &HashSet<usize>, shells: &mut [Vec<(u32, bool)>]) -> R<()> {
         if gone.is_empty() {
-            return Ok((shells, Vec::new()));
+            return Ok(());
         }
         let mut renumber = vec![None; self.faces.len()];
         let mut next = 0usize;
@@ -124,11 +148,238 @@ impl Assembly<'_> {
             at += 1;
             !gone.contains(&(at - 1))
         });
-        let shells = shells
-            .into_iter()
-            .map(|s| s.into_iter().filter_map(|(f, fwd)| renumber.get(f as usize).copied().flatten().map(|n| (n, fwd))).collect())
+        // Faces the read has marked by index, renumbered with them.
+        self.reseamed = self.reseamed.iter().filter_map(|&f| renumber.get(f).copied().flatten().map(|n| n as usize)).collect();
+        for shell in shells.iter_mut() {
+            shell.retain_mut(|(f, _)| match renumber.get(*f as usize).copied().flatten() {
+                Some(n) => {
+                    *f = n;
+                    true
+                }
+                None => false,
+            });
+        }
+        Ok(())
+    }
+
+    /// Leaves out each face that is two coincident edges (module docs), whether or not the read
+    /// would refuse it, its two edges made one, and renumbers the rest in `shells`. Returns how
+    /// many faces were left out. Run once every edge has its label and form, just before the
+    /// pcurves ([`Self::finish_as_given`]).
+    ///
+    /// A face is a candidate where: one loop of exactly two uses of two different edges between
+    /// the same two vertices, both longer than the tolerance; each edge used by one other face,
+    /// not the same one for both; no other edge run from a vertex to itself and no other loop
+    /// left empty (all [`Self::sliver`]'s); the two proved within the tolerance of each other
+    /// ([`Self::edges_together`]) and, piece by piece in order, running alongside each other
+    /// ([`Self::edges_alongside`]: two halves of one small circle lie within the tolerance of each
+    /// other as sets, and are no sliver); and the face on a plane, a cylinder or a cone, where its
+    /// loop bounds only what lies between its edges, never the rest of a closed surface round
+    /// them (a sphere's or a torus's outside, which [`Self::complete_outsides`] reads).
+    ///
+    /// The collapse is then decided on the read's own construction, before it is made, not by
+    /// reading the body twice: for each of the two edges as the one kept, the collapse is made on
+    /// a copy, and the copy's pcurves are made with [`Self::face_pcurves`], the read's own step
+    /// (each edge's gap to the face's surface measured and covered as the read covers it, then
+    /// its pcurves made), face by face in the read's order up to the last face that uses the
+    /// edge kept. The faces up to there are in the copy exactly what they are in the read after
+    /// the collapse, and made in the same order from the same state, so they get the same
+    /// pcurves, or the same refusal. Where neither choice makes them all, the face stays as
+    /// written and the body reads as it did. Of two that do, the edge kept is the one the read
+    /// holds to the smaller tolerance once it has covered its gaps (the one that lies nearer the
+    /// faces it bounds), then the earlier edge: the geometry's choice, not the loop's order.
+    /// The faces after that one use neither edge; the collapse leaves them as they were, but for
+    /// the tolerances of the vertices at the two edges' ends, which only grow (each covers the
+    /// edges at it), and a face's pcurves are made within its vertices' tolerances.
+    ///
+    /// What the record's checks read and the collapse changes, past the pcurves: each edge kept
+    /// is used twice, once by each of the two faces across (a manifold edge, as the gone edge
+    /// was), and the gone edge by none, so it leaves the record ([`Self::finish_as_given`] walks
+    /// the faces for the edges it writes); the two loops that take the kept edge over stay
+    /// closed, its ends being the gone edge's (the same two vertices, run the way the gone one
+    /// ran there: [`Self::apply`] turns the use where the two run opposite ways); no vertex is
+    /// moved, merged or added, and a vertex's tolerance only grows; the face left out goes from
+    /// its shell and every face after it is renumbered with the shells ([`Self::drop_faces`]), so
+    /// no face, edge or vertex id in a shell or loop names a face, edge or vertex that is gone.
+    pub(crate) fn collapse_coincident_pairs(&mut self, shells: &mut [Vec<(u32, bool)>]) -> R<usize> {
+        let mut left_out = 0;
+        let mut fi = 0;
+        let mut tol_log: Option<BaselineTolLog> = None;
+        while fi < self.faces.len() {
+            if let Some(chosen) = self.coincident_pair(fi, &mut tol_log)? {
+                self.apply(&chosen);
+                self.drop_faces(&HashSet::from([fi]), shells)?;
+                tol_log = None;
+                left_out += 1;
+                continue;
+            }
+            fi += 1;
+        }
+        Ok(left_out)
+    }
+
+    /// The collapse of face `fi`, where it is a face of two coincident edges that the read's own
+    /// pcurves take collapsed ([`Self::collapse_coincident_pairs`]), with the edge kept chosen.
+    fn coincident_pair(&self, fi: usize, tol_log: &mut Option<BaselineTolLog>) -> R<Option<Collapse>> {
+        let Some(face) = self.faces.get(fi) else { return Ok(None) };
+        let [Bound::Edges(es)] = face.loops.as_slice() else { return Ok(None) };
+        if es.len() != 2
+            || !matches!(face.surface, BSurface::Plane { .. } | BSurface::PlaneThrough { .. } | BSurface::Cylinder { .. } | BSurface::Cone { .. })
+        {
+            return Ok(None);
+        }
+        let Some(c) = self.sliver(fi)? else { return Ok(None) };
+        let ([pair], true, true) = (c.pairs.as_slice(), c.short.is_empty(), c.merged.is_empty()) else { return Ok(None) };
+        if !self.edges_alongside(pair.kept, pair.gone, pair.against, self.tol)? {
+            return Ok(None);
+        }
+        // Build the baseline tolerance log once on demand so `read_takes` can replay only the
+        // faces affected by the collapse while preserving exact earlier-face tolerance writes.
+        let log = tol_log.get_or_insert_with(|| BaselineTolLog::build(self));
+        // Each edge as the one kept, on a copy: the tolerance the read holds it to, where the
+        // read's pcurves take the collapse.
+        let mut best: Option<(f64, u32, Collapse)> = None;
+        for (kept, gone) in [(pair.kept, pair.gone), (pair.gone, pair.kept)] {
+            let mut choice = c.clone();
+            if let Some(p) = choice.pairs.first_mut() {
+                (p.kept, p.gone) = (kept, gone);
+            }
+            let Some(tolerance) = self.read_takes(fi, &choice, log)? else { continue };
+            if best.as_ref().is_none_or(|(t, k, _)| (tolerance, kept) < (*t, *k)) {
+                best = Some((tolerance, kept, choice));
+            }
+        }
+        Ok(best.map(|(_, _, chosen)| chosen))
+    }
+
+    /// Whether the read's pcurves take face `fi` collapsed as `c` says, and if so the tolerance
+    /// the read then holds the edge kept to: the collapse made on a copy, and the copy's faces'
+    /// pcurves made by the read's own step ([`Self::face_pcurves`]) in the read's order, up to
+    /// the last face that uses the edge kept. `None` where any of them is refused.
+    fn read_takes(&self, fi: usize, c: &Collapse, log: &BaselineTolLog) -> R<Option<f64>> {
+        let Some(kept) = c.pairs.first().map(|p| p.kept) else { return Ok(None) };
+        let mut copy = self.clone();
+        copy.apply(c);
+        copy.drop_faces(&HashSet::from([fi]), &mut [])?;
+        let uses_kept = |f: &super::FaceB| f.loops.iter().any(|l| matches!(l, Bound::Edges(es) if es.iter().any(|u| u.0 == kept)));
+        let Some(last) = copy.faces.iter().rposition(uses_kept) else { return Ok(None) };
+        let kept_verts = copy.edges.get(kept as usize).map(|e| e.vertices);
+        // Any face in `0..=last` that uses `kept` or touches its endpoints is replayed directly
+        // on `copy`; every other face in `0..=last` is unaffected by collapsing `fi`, so we apply
+        // its recorded vertex/edge tolerance writes from `log` in exact original face order.
+        let mut replay_mask = vec![false; last + 1];
+        for (idx, slot) in replay_mask.iter_mut().enumerate() {
+            *slot = copy.faces.get(idx).is_some_and(|f| {
+                f.loops.iter().any(|l| match l {
+                    Bound::Edges(es) => es.iter().any(|&(e, _)| {
+                        e == kept
+                            || kept_verts.is_some_and(|[va, vb]| {
+                                copy.edges
+                                    .get(e as usize)
+                                    .is_some_and(|ed| ed.vertices[0] == va || ed.vertices[0] == vb || ed.vertices[1] == va || ed.vertices[1] == vb)
+                            })
+                    }),
+                    Bound::Vertex(v) => kept_verts.is_some_and(|[va, vb]| *v == va || *v == vb),
+                })
+            });
+        }
+        // Map `copy`'s face index back to `self`'s face index (dropping `fi` shifted `>= fi` down by 1).
+        for (copy_idx, &must_replay) in replay_mask.iter().enumerate() {
+            if must_replay {
+                if copy.face_pcurves(copy_idx).is_err() {
+                    return Ok(None);
+                }
+            } else {
+                let orig_idx = if copy_idx >= fi { copy_idx + 1 } else { copy_idx };
+                if log.failed.contains(&orig_idx) {
+                    return Ok(None);
+                }
+                if let Some((v_raises, e_raises)) = log.raises.get(orig_idx) {
+                    for &(v, tol) in v_raises {
+                        if let Some(vert) = copy.vertices.get_mut(v as usize) {
+                            vert.tolerance = vert.tolerance.max(tol);
+                        }
+                    }
+                    for &(e, tol) in e_raises {
+                        if let Some(edge) = copy.edges.get_mut(e as usize) {
+                            edge.tolerance = edge.tolerance.max(tol);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(copy.edges.get(kept as usize).map(|e| e.tolerance))
+    }
+
+    /// Whether edges `a` and `b`, between the same two vertices (`b` running from `a`'s end
+    /// where `against`), run alongside each other within `tol`: not only does each lie within
+    /// `tol` of the other as a set (two halves of one small circle do), but the two are matched
+    /// in order. `a` is cut into [`ORDER_PIECES`] equal pieces of its parameter; each cut's
+    /// nearest point on `b` (the kernel's drop of the cut onto `b`, [`kernel::CurveNearest`])
+    /// must lie within `tol` of it, strictly inside `b`, and strictly
+    /// further along `b` than the cut before's, and each piece of `a` must be proved within `tol`
+    /// of the piece of `b` between its ends' nearest points, both ways ([`kernel::curves_within`],
+    /// the kernel's enclosure). A piece whose proof fails is halved, at most
+    /// [`ORDER_HALVINGS`] times, its middle matched the same way; any piece out of order or
+    /// still not proved keeps the face. The nearest points only choose the matching; what
+    /// decides is the order of the matched points and the proofs of the pieces between them.
+    pub(crate) fn edges_alongside(&self, a: u32, b: u32, against: bool, tol: f64) -> R<bool> {
+        let (ea, eb) = (self.edges.get(a as usize).ok_or("edge reference")?, self.edges.get(b as usize).ok_or("edge reference")?);
+        let Ok(ca) = CurveEval::new(&ea.curve) else { return Ok(false) };
+        let ([a0, a1], [b0, b1]) = (ea.interval, eb.interval);
+        if !(a0 < a1 && b0 < b1) {
+            return Ok(false);
+        }
+        let Some(nb) = kernel::CurveNearest::new(&eb.curve, eb.interval) else { return Ok(false) };
+        // Where along `b` (0 at the vertex `a` starts at, 1 at its end) parameter `s` is.
+        let along = |s: f64| if against { (b1 - s) / (b1 - b0) } else { (s - b0) / (b1 - b0) };
+        let at = |u: f64| if against { b1 - u * (b1 - b0) } else { b0 + u * (b1 - b0) };
+        let ta = |k: f64| a0 + (a1 - a0) * k;
+        // The cut at `k` (of `a`'s parameter, 0 to 1) matched to `b`: where along `b`, where
+        // its nearest point lies within `tol` of it, strictly inside `b`.
+        let matched = |k: f64| -> Option<f64> {
+            let p = ca.point(ta(k))?;
+            let (s, d) = nb.nearest(p, tol)?;
+            let u = along(s);
+            (d <= tol && 0.0 < u && u < 1.0).then_some(u)
+        };
+        let mut cuts: Vec<(f64, f64)> = vec![(0.0, 0.0)];
+        for i in 1..ORDER_PIECES {
+            let k = i as f64 / ORDER_PIECES as f64;
+            let Some(u) = matched(k) else { return Ok(false) };
+            cuts.push((k, u));
+        }
+        cuts.push((1.0, 1.0));
+        if !cuts.windows(2).all(|w| matches!(w, [(_, u), (_, v)] if u < v)) {
+            return Ok(false);
+        }
+        // Each piece, `a` from k to l matched to `b` from u to v, proved or halved.
+        let mut pieces: Vec<(f64, f64, f64, f64, u32)> = cuts
+            .windows(2)
+            .filter_map(|w| match w {
+                [(k, u), (l, v)] => Some((*k, *u, *l, *v, 0)),
+                _ => None,
+            })
             .collect();
-        Ok((shells, dropped))
+        while let Some((k, u, l, v, halvings)) = pieces.pop() {
+            let (s, t) = (at(u), at(v));
+            let on_b = [s.min(t), s.max(t)];
+            if matches!(kernel::curves_within(&ea.curve, [ta(k), ta(l)], &eb.curve, on_b, tol), Ok(Some(true))) {
+                continue;
+            }
+            if halvings >= ORDER_HALVINGS {
+                return Ok(false);
+            }
+            let m = 0.5 * (k + l);
+            match matched(m) {
+                Some(w) if u < w && w < v => {
+                    pieces.push((k, u, m, w, halvings + 1));
+                    pieces.push((m, w, l, v, halvings + 1));
+                }
+                _ => return Ok(false),
+            }
+        }
+        Ok(true)
     }
 
     /// How face `fi` collapses, where it is a sliver: one loop of edges, the long ones in pairs
@@ -348,5 +599,75 @@ impl Assembly<'_> {
                 kept.tolerance = kept.tolerance.max(gone_tolerance).max(p.apart);
             }
         }
+    }
+}
+
+/// Per-face vertex/edge tolerance raises recorded by running `face_pcurves` once on an unmodified
+/// copy of the assembly, so `read_takes` can replay only faces touching the collapsed pair while
+/// preserving exact earlier-face tolerance writes in face order.
+struct BaselineTolLog {
+    raises: Vec<(Vec<(u32, f64)>, Vec<(u32, f64)>)>,
+    failed: HashSet<usize>,
+}
+
+impl BaselineTolLog {
+    fn build(asm: &Assembly<'_>) -> Self {
+        let mut copy = asm.clone();
+        let mut raises = Vec::new();
+        let mut failed = HashSet::new();
+        for fi in 0..copy.faces.len() {
+            let mut touched_edges = Vec::new();
+            let mut touched_verts = Vec::new();
+            if let Some(f) = copy.faces.get(fi) {
+                for l in &f.loops {
+                    match l {
+                        Bound::Edges(es) => {
+                            for &(e, _) in es {
+                                if !touched_edges.contains(&e) {
+                                    touched_edges.push(e);
+                                    if let Some(ed) = copy.edges.get(e as usize) {
+                                        for v in ed.vertices {
+                                            if !touched_verts.contains(&v) {
+                                                touched_verts.push(v);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Bound::Vertex(v) => {
+                            if !touched_verts.contains(v) {
+                                touched_verts.push(*v);
+                            }
+                        }
+                    }
+                }
+            }
+            let prev_v: Vec<(u32, f64)> = touched_verts.iter().filter_map(|&v| copy.vertices.get(v as usize).map(|x| (v, x.tolerance))).collect();
+            let prev_e: Vec<(u32, f64)> = touched_edges.iter().filter_map(|&e| copy.edges.get(e as usize).map(|x| (e, x.tolerance))).collect();
+            if copy.face_pcurves(fi).is_err() {
+                failed.insert(fi);
+                raises.push((Vec::new(), Vec::new()));
+                continue;
+            }
+            let mut v_raises = Vec::new();
+            for (v, before) in prev_v {
+                if let Some(after) = copy.vertices.get(v as usize).map(|x| x.tolerance)
+                    && after > before
+                {
+                    v_raises.push((v, after));
+                }
+            }
+            let mut e_raises = Vec::new();
+            for (e, before) in prev_e {
+                if let Some(after) = copy.edges.get(e as usize).map(|x| x.tolerance)
+                    && after > before
+                {
+                    e_raises.push((e, after));
+                }
+            }
+            raises.push((v_raises, e_raises));
+        }
+        Self { raises, failed }
     }
 }

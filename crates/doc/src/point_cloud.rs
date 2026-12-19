@@ -9,10 +9,11 @@
 use solidcraft_geom::prelude::*;
 use std::sync::Arc;
 
+use cad_values::Vec3;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use solidcore_record::Vec3;
 
 use crate::canvas::base64_decode;
+use crate::ids::ObjectId;
 pub use crate::point_cloud_complex::{Column, Complex, Filter, Floats, Indices, Keep, MAX_CELLS, MAX_COLUMNS, MAX_NAMES, Names, On};
 use crate::{DocError, IDENTITY, Mat, Result};
 
@@ -36,7 +37,8 @@ pub fn unit_scale(unit: &str) -> Option<f64> {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PointCloud {
-    pub id: u64,
+    #[serde(deserialize_with = "read_numbered_cloud_id")]
+    pub id: ObjectId,
     pub name: String,
     /// The file it was read from (its name only).
     #[serde(default)]
@@ -91,6 +93,13 @@ pub struct PointCloud {
     /// reader's default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_points: Option<u64>,
+}
+
+// A point cloud's id loads only as a whole number, as before point clouds held an ObjectId: no
+// version writes a text id yet. This refusal stays until the stage that gives point clouds random
+// ids (#1017).
+fn read_numbered_cloud_id<'de, D: Deserializer<'de>>(d: D) -> std::result::Result<ObjectId, D::Error> {
+    u64::deserialize(d).map(ObjectId::numbered)
 }
 
 /// Where a property's values come from on one kind of element.
@@ -692,7 +701,7 @@ mod tests {
 
     fn cloud(points: Vec<f32>, colors: Vec<u8>) -> PointCloud {
         PointCloud {
-            id: 7,
+            id: ObjectId::numbered(7),
             name: "Scan".into(),
             file: "scan.ply".into(),
             origin: Vec3::new(1000.0, 0.0, 0.0),

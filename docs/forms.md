@@ -54,7 +54,9 @@ and segments, or **CAD diagnostics** to run a CAD check.
    be refined. A mirrored face moves with its partner. If they share a seam,
    the drag follows the mirror plane to keep the seam joined.
    Enable **Soft selection** to influence nearby connected points with a radius
-   and falloff. Pinned source rims remain fixed. **Snap translations** quantises
+   and falloff. Pinned source rims remain fixed. On a Form with an extruded trim
+   wall, soft selection works while its influence stays clear of the wall's two
+   outer rim handles. **Snap translations** quantises
    movement in the gesture's axis or plane; its increment is frozen until release.
    The configured manipulator bypass modifier temporarily disables snapping.
    The numeric **Extrude Faces** and **Extrude Edges** actions use the same
@@ -67,14 +69,46 @@ and segments, or **CAD diagnostics** to run a CAD check.
    Desktop drags on refined forms process the latest transform target in the
    background. Release accepts the final target and Escape cancels the gesture.
 4. Use Insert Edge, Insert Point or Refine Selected Faces for local detail.
+   In Insert Point, use Undo or Backspace to take back the last pick and continue the chain.
    The panel shows the active insertion tool's options until you cancel it.
    Tools with an Apply/Cancel preview stage their result before accepting it.
-   Delete faces and Dissolve edge act immediately and can be undone.
+   Delete faces, Delete edges, Delete points and Dissolve edge act immediately and can be undone.
+   Delete edges and Delete points take the selected edges and points out of the cage of a Form
+   without local refinement or dissolved seams: the faces beside a deleted edge merge, the edges
+   between selected points go too, and a point left with two edges is removed. Delete neighbouring
+   loops by points one at a time, because the edges between the loops would go too. Deleting a
+   whole loop that Insert Edge added gives back the faces from before the insert; every other point
+   stays where it is. Every face that the deletion changes must end with four sides, and a closed
+   ring keeps at least three loops; otherwise the tool says why and changes nothing.
+   With symmetry on, the mirrored edges and points go too. The surface changes where points are
+   removed; Dissolve edge only hides a seam and keeps every point.
    With Insert Edge active, **Whole edge loop** previews a midpoint cut on the
    hovered face. Press **M** to switch between the face's U and V axes. On refined
    forms the loop can continue through aligned T-junctions and existing fine
    seams. Compatible mirrored strips insert together. Clicking accepts the
    preview as one transaction, and Undo restores the previous hierarchy.
+   With **Whole edge loop** on, **Position** is **Middle** by default. Choose
+   **At cursor** to insert the loop where you point: hover an edge, and the
+   preview shows the loop that crosses it there. The position snaps to whole
+   percent and to the exact middle, and a label at the cursor shows the
+   percentage from the nearer end. Type a **Distance** such as `25 %` or `12 mm`
+   to keep the position fixed from the end nearest the cursor. A percentage is
+   a share of the edge's parameter, a length is measured along the edge; on a
+   strongly bent edge 25 % can lie at about 21 % of the length.
+   On a refined Form the loop's points land at the chosen place. The surface
+   between them stays when the loop is in the middle, and otherwise moves
+   slightly. An unrefined Form splits its cage edges at that percentage, which
+   moves the surface: the loop lands where the preview shows it, often further
+   from the end than the length you typed, and the label then shows both. When
+   the length must hold, first refine all faces along the loop equally. Where
+   they are refined to different depths, only some positions work; the panel
+   says which, and the Form stays as it was. With mirror symmetry the mirrored
+   loop is inserted in the same Undo step, on an unrefined Form too. On a
+   refined Form an edge that crosses the mirror plane takes a loop only in its
+   middle, and a loop whose mirrored loop cuts the same face in the other
+   direction, as across a diagonal mirror plane, is refused.
+   The browser does not compute the whole loop's preview, at either Position:
+   there the click inserts the loop without one, and Undo takes it back.
 5. Choose **Finish Form** to save the editable feature, or **Cancel Form**
    to discard the editing session. Edit the saved timeline feature to reopen it.
 
@@ -121,9 +155,16 @@ endpoints must be exclusive to the same quad and its opposite edge must
 retain one uncut neighbor. Subsequent edits must preserve the exact planar
 trim. The original endpoint handles and ordinal face aliases are retired.
 
-In the Form editor, Thicken offers Normal or Sharp construction and Reverse
-for base cages. To thicken the fitted CAD surface, Finish the open Form and use **Surface
-Thicken** on the fitted sheet. A negative thickness reverses the offset. The
+In the Form editor, **Thicken** duplicates an open base cage and joins the two
+skins at their rims. **Thickness** sets how far each copied control point moves
+along its cage normal. With **Sharp rims** off, existing rim creases keep their
+sharpness on both skins. Subdivision rounds uncreased rim edges, so the
+finished wall can be thinner than the cage offset. Turn **Sharp rims** on to
+give every rim edge full sharpness on both skins. Use **Reverse** to move the
+copy to the other side.
+
+To offset the fitted CAD surface by a specified distance, finish the open Form
+and apply **Surface Thicken** to the fitted sheet. A negative thickness reverses the offset. The
 result is a separate timeline feature and the Form stays editable. Symmetric
 thickness grows half the distance on each side. For a coplanar Form with
 spline boundaries, SolidCraft joins two exact skins with walls swept from
@@ -135,6 +176,53 @@ The alignment section provides directed or best-fit Flatten and Straighten.
 These tools can act on control points or points on the evaluated Form. Some
 topology operations require a base cage; unsupported inputs leave the accepted
 source intact.
+
+**Smooth** in the same section takes bumps and uneven spacing out of the
+selected points, or out of every point when none is selected. The mode
+**Smooth** steps each point toward the average of the points it shares a cage
+edge with; repeated, it shrinks a curved region. The mode **Even out** takes
+only the part of that step that lies along the cage, which evens the spacing
+and keeps the shape approximately. **Strength** (above 0, at most 1) is the
+share of each step a point takes, and **Iterations** (1 to 100) repeats the
+step. At strength 1 the finest ripple only flips over at each step; a lower
+strength with several iterations settles it. Smooth is refused when no point
+would move. Apply is one Undo step; scripts use `form.prototype.smooth`.
+
+In both modes a point on an open rim or on a crease slides only along it,
+toward the middle of its two neighbours there, on the straight edges between
+the points as they are when Smooth starts. So a straight rim stays straight
+and a bump of the rim cannot grow. A round rim with unevenly spaced points
+loses a little size, because its points slide on those straight edges; evenly
+spaced it does not move. Where a rim or crease turns by more than 75 degrees
+it has a corner, and the point there stays, like the corners of a rectangular
+hole. Sheet corners, crease ends, points where creases meet, sharp points and
+the rim of a Form Surface stay too. The rim of a capped opening is a rim, and
+the cap follows it. With soft selection on, the points it reaches move by
+their weights, 256 points at most. With symmetry on, the mirror image of each
+point moves with it.
+
+**Move control points** is on when Smooth opens, whatever the section has.
+With it off the surface points move, and SolidCraft solves for the control
+points that put them there: 256 at once at most, and fewer at a high display
+level. The same holds for all points of a refined Form. A refusal says how
+many points would move. A solved edit changes only the control points of the
+points that Smooth moves. The others keep their control values, not always
+their place: the surface beside a moved surface point follows it, and on a
+refined Form the control points beside a moved one go part of the way with it,
+finer ones most.
+
+On a refined Form each control point steps toward the control points of its
+own level, at the positions shown, and every edit is a solved one with the
+limit above. A control point stays where its level shows another rim or crease
+than the Form has. A crease that has faded on the refined Form still guides
+the control points of its own level. Where a rim has control points of two
+levels, each level slides on its own line and ignores the other: the rim there
+can bend a little, and a point that slides far can pass a neighbour of the
+other level, selected or not. A refined Form
+shows the corner of a sheet inside its control point, and so do surface
+points. The rim points beside the corner therefore step toward even spacing on
+show, and with more iterations their neighbours follow: a flat, even sheet
+stays exactly as it is only unrefined and with control points.
 
 Crease edits on refined forms follow the selected logical edge or point into
 the active refinement. The operation is available on forms without Match or a
@@ -178,6 +266,61 @@ Detached pieces exclude the sibling's material from selection and automatic
 Fill Hole. Use **New cap** to close a qualifying rim. Refined Unweld is a
 desktop tool and requires one complete native edge per logical seam side.
 
+### Symmetry
+
+**Symmetry** in the Edit Form panel turns on a mirror about the Form's own YZ,
+XZ or XY plane when the cage is already mirror-symmetric about it. While it is
+on, a moved point carries its partner, points on the plane stay on it, and a
+mirrored face or free edge extrudes with its partner.
+
+**Make symmetric…** sets up the mirror on a cage that is not symmetric yet,
+about one of the Form's own planes, a named origin or construction plane, or a
+planar CAD face picked in the view. Choose the side that keeps its shape
+(**Positive side** is the side the plane's normal points to) or **Average of
+both**. Points pair by the cage layout, not by distance, so a side that was
+pulled far out still finds its counterpart. The other side becomes the mirror
+image, points paired with themselves move onto the plane, creases follow, and
+symmetry stays on through later edits, Finish and reopening. A point of the kept
+side that strayed onto the plane or across it is put back beside its neighbours.
+Both sides must have the same layout, and the plane must lie between them: when
+it cuts into the kept side, move the plane or keep the other side. The symmetry
+row shows a plane other than the Form's own three as **Other plane**.
+
+Make symmetric works on an unrefined Form without Match or Form Surface, and
+Apply is one Undo step.
+
+### Freeze
+
+**Freeze** in the Edit Form panel freezes the selected points; a selected edge
+or face freezes its points. Frozen points are drawn in their own colour and keep
+their place while you shape the rest: drags, numeric moves and Flatten or
+Straighten move only the other selected points, and soft selection holds them
+like the rim of a Form Surface. On a refined Form, a frozen point that a moved
+coarser point would carry along is held where it is. Freezing holds control
+points, not the surface: the surface through a frozen point still follows its
+free neighbours, and an edit that adds faces at a frozen point keeps the point
+but changes the surface there.
+
+A tool that would move or remove a frozen point, such as Delete of its face, a
+Weld that merges it, Make symmetric where it has to move it or a dimension
+change, is refused and names the point. Tools that leave it in place keep it
+frozen, also when they renumber the points: Delete of another face, Extrude,
+Insert Edge and Bridge. Thicken cannot move a frozen point, because it leaves
+the points of the sheet where they are and builds the second skin from new ones.
+Make symmetric also freezes the mirror partners of the frozen points. Unweld
+keeps each frozen point in the part it lands in, and a point on the cut stays
+frozen on both sides. Weld refuses another Form that has frozen points; unfreeze
+them there first. Refine adds a finer level; the frozen points keep their place
+on the coarser level, and the surface does not change.
+
+Moving or scaling the whole Form, by Place or by moving all its points, takes
+frozen points along, and so does a support that Match or a Form Surface follows
+when it changes. With symmetry on, a point and its mirror partner freeze and
+unfreeze together. **Unfreeze** and **Unfreeze all** free them again. Each
+change is one Undo step, and the frozen points are saved with the Form. Freezing
+a point of a Form Pipe stops it from following its path, like any other
+sculpting.
+
 ## Geometry and source references
 
 Local refinement retains logical leaf identities and sparse details over
@@ -206,6 +349,33 @@ is not judged here, the fit's tolerance holds it. Creases are sharp by design
 and are not counted. Two cage faces that share a creased and an uncreased edge
 are not told apart by edge, so all their seams are counted by their kind, as
 are the seams of a sharp cage point (a vertex crease).
+
+Finish fits each patch on its own. At a smooth star point (other than four cage
+edges meet there, none of them creased for good) the patches then meet with
+normals a few degrees apart, and an inward offset gaps there. A Shell with the
+direction Inside, and a Surface Thicken to one side, therefore fit the Form
+again, from its definition, with one tangent plane at each such point. They
+offset that fit under the body's own face and edge names. Both fits lie within
+the Form's tolerance of the subdivision surface, so the outside of the wall can
+differ from the Form's body by a little: 0.018 mm was measured at a tolerance of
+0.02 mm. The Form itself stays as Finish fitted it, whatever comes after it.
+
+This holds wherever Moves and components have put the body. Offset as they are:
+
+- a body whose shape a feature changed after the Form, and a copy of it;
+- a Form with a point where only two cage edges meet, with refined faces, a
+  Match, a pipe or a surface filling;
+- a Shell with the direction Outside or Both, and a symmetric Thicken.
+
+If an Inside Shell or a one-sided Thicken of another Form with star points fails,
+the error says whether the Form was fitted again, and if not, why. The wall still
+has to fit the Form: beside a tightly curved star point its offset folds and is
+refused.
+
+An open Form thickens if at most two patches meet at each point of its rim, as
+after deleting a whole side of a box. Where three or more meet, as after deleting
+one of several patches of a side, the surface bends too sharply at the rim for
+the fit, and Thicken is refused.
 
 In the browser, Check Form CAD runs in a background worker for independent
 Forms within its source and refinement limits. It checks the saved refinement
@@ -251,6 +421,8 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.refine` | Add local hierarchical leaves |
 | `form.prototype.insert_edge`, `form.prototype.insert_points`, `form.prototype.insert_loop` | Insert topology |
 | `form.prototype.match` | Associate an opening with CAD support |
+| `form.prototype.symmetry`, `form.prototype.make_symmetric` | Mirror about the Form's planes, or make a cage symmetric about any plane |
+| `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
 | `form.surface`, `form.pipe` | Start source-driven Forms |
 | `form.prototype.commit`, `form.prototype.close` | Finish or discard editing |
 | `form.prototype.finish_options` | Stage the CAD tolerance and output operation |
@@ -268,6 +440,9 @@ an active Form for export does not finish or mutate the live editor.
 
 ## Known gaps and review boundaries
 
+- With symmetry on, Insert Point, Bridge, Weld, Unweld, refined Erase and Fill,
+  Collapse, New cap, derived caps, trim walls and Form Surface stay unavailable.
+  Make symmetric does not add or remove points.
 - Some topology operations require a base cage. Shift extrusion also supports
   trimmed boundary edges, mirrored free boundary edges and matched faces.
   Extrusion retains the matched opening; a candidate that fails the requested

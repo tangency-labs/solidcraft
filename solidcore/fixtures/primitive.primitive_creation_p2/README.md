@@ -46,8 +46,7 @@ yet and defer there (no value is compared):
 Before the production adapter, a one-B-rep fixture keyed faces in its own namespace,
 which the B-rep caches cannot resolve to a face: the ray fire then treated the faces'
 surfaces as untrimmed and 12 pipe, skin and planar-path cases matched C++'s status on
-that path. With the production keys they reach the trimmed cache like C++ and defer
-(see `plan/findings.md`).
+that path. With the production keys they reach the trimmed cache like C++ and defer.
 
 The upstream skin (`TestSmCreateSkinPrimitive`), draft sweep (`TestSmCreateDraftSweep`),
 taper (`TestSmTaperExtrude`) and pipe (`TestSmPipeSweep`) cases run the real C++ and

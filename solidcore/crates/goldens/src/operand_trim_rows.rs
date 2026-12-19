@@ -322,6 +322,7 @@ fn vertex_need(b: &Brep, certs: &[crate::trims_on_edges::TrimCertificate], v: Ve
 }
 
 /// Where a moved value of `topology.brep_mirror`'s record or `graph`'s geometry lies.
+#[derive(Debug, PartialEq, Eq)]
 enum Site {
     /// Coordinate `c` of sample `s` of edge `e`'s curve.
     EdgeSample { e: usize, s: usize, c: usize },
@@ -336,6 +337,11 @@ enum Site {
     FaceDomain { f: usize, c: usize },
     /// A bound of the natural UV domain of face `f`'s surface in the record.
     RecordDomain { f: usize },
+    /// Bound `c` (`t0, t1`) of the parameter interval of the edge numbered `e` in the
+    /// geometry record (`graph`'s walk order).
+    EdgeInterval { e: usize, c: usize },
+    /// A bound of the natural interval of edge `e`'s curve in the record.
+    RecordInterval { e: usize },
 }
 
 /// The site of record index `i`: the edge count at `head`, each edge use taking `slot`
@@ -345,6 +351,9 @@ fn record_site_in(rec: &[f64], i: usize, head: usize, slot: usize) -> Site {
     for e in 0..rec[head] as usize {
         let n = curve_block(rec, j);
         if i < j + n {
+            if i > j && i < j + 3 {
+                return Site::RecordInterval { e };
+            }
             let mut at = j + 3;
             for s in 0..5 {
                 if rec[at] == 0.0 {
@@ -396,6 +405,25 @@ fn record_site_in(rec: &[f64], i: usize, head: usize, slot: usize) -> Site {
     panic!("record[{i}] is past the faces");
 }
 
+/// The most ulps a moved interval bound may move by when none of its edge's samples moves
+/// ([`certify_body`]): a rounding move of the bound, which the samples' evaluation does not
+/// see.
+const INTERVAL_ULPS: u64 = 16;
+
+/// Whether `a` and `b` are finite, of one sign and at most `ulps` representable values apart.
+fn within_ulps(a: f64, b: f64, ulps: u64) -> bool {
+    if !(a.is_finite() && b.is_finite()) {
+        return false;
+    }
+    if a == b {
+        return true;
+    }
+    if a.is_sign_negative() != b.is_sign_negative() {
+        return false;
+    }
+    a.to_bits().abs_diff(b.to_bits()) <= ulps
+}
+
 /// The site of geometry index `i` (`graph`'s layout: vertex uses' UV, vertices' point and
 /// tolerance, faces, edges).
 fn geometry_site(ints: &[i64], i: usize) -> Site {
@@ -416,10 +444,10 @@ fn geometry_site(ints: &[i64], i: usize) -> Site {
         return Site::FaceDomain { f: r / 5, c: r % 5 };
     }
     let r = r - 5 * nf;
-    assert!(
-        r < 3 * ne && r % 3 == 2,
-        "geometry[{i}] is not a vertex's or an edge's tolerance"
-    );
+    assert!(r < 3 * ne, "geometry[{i}] is past the edges");
+    if r % 3 < 2 {
+        return Site::EdgeInterval { e: r / 3, c: r % 3 };
+    }
     Site::EdgeTolerance { e: r / 3 }
 }
 
@@ -633,6 +661,11 @@ pub(crate) fn certify_body(
     // the faces whose domain moved, each classed with its moved samples
     let mut domain_faces: Vec<FaceId> = Vec::new();
     let mut sample_class: Vec<(FaceId, Class)> = Vec::new();
+    // the edges whose interval moved, each classed with its moved samples
+    let mut interval_edges: Vec<EdgeId> = Vec::new();
+    // each moved interval bound: its edge, main's value and this branch's
+    let mut interval_moves: Vec<(EdgeId, f64, f64)> = Vec::new();
+    let mut edge_sample_class: Vec<(EdgeId, Class)> = Vec::new();
     // this body's moved values, keyed `record` / `geometry`
     let moved: Vec<Moved> = moved
         .iter()
@@ -680,7 +713,9 @@ pub(crate) fn certify_body(
                 eprintln!("  edge {e} sample {s}: main {main:?}, now {now:?}");
                 touched.push(edges[e]);
                 let faces = edge_faces(b, edges[e]);
-                classes.push(point_class(&k, b, &faces, main, now));
+                let class = point_class(&k, b, &faces, main, now);
+                edge_sample_class.push((edges[e], class));
+                classes.push(class);
             }
             Site::FaceSample { f, s, c } => {
                 // a sample of the face's own surface at a fixed point of its natural domain:
@@ -709,6 +744,24 @@ pub(crate) fn certify_body(
                 assert_eq!(at[c], n, "{name}: face {f} domain {c}");
                 eprintln!("  face {} domain {c}: main {m:e}, now {n:e}", fid.index());
                 domain_faces.push(fid);
+            }
+            Site::EdgeInterval { e, c } => {
+                let (m, n) = (main_of("geometry", i, geometry[i]), geometry[i]);
+                let eid = walked_edges[e];
+                let ivl = b.edge(eid).unwrap().interval;
+                let at = [ivl.min(), ivl.max()];
+                assert_eq!(at[c], n, "{name}: edge {e} interval {c}");
+                eprintln!("  edge {} interval {c}: main {m:e}, now {n:e}", eid.index());
+                touched.push(eid);
+                interval_edges.push(eid);
+                interval_moves.push((eid, m, n));
+            }
+            Site::RecordInterval { e } => {
+                let (m, n) = (main_of("record", i, record[i]), record[i]);
+                eprintln!("  edge {e} record interval (record[{i}]): main {m:e}, now {n:e}");
+                touched.push(edges[e]);
+                interval_edges.push(edges[e]);
+                interval_moves.push((edges[e], m, n));
             }
             Site::RecordDomain { f } => {
                 eprintln!("  face {f} record domain: index {i}");
@@ -818,6 +871,41 @@ pub(crate) fn certify_body(
             Class::Closer
         };
         eprintln!("  face {} domain: {class:?}", f.index());
+        classes.push(class);
+    }
+    // a moved interval bound moves the edge's samples taken on it, like a face's domain: it
+    // is classed as the most distant of the edge's moved samples. Where none moved (a bound
+    // moved by a few ulps that the samples' evaluation does not see), every point the record
+    // takes on the edge is main's bit for bit (the digests): `equal`, once every trim on the
+    // edge is certified on it (below, as a touched edge) and the body's Level 2, which checks
+    // the curve's ends against their vertices, is main's (above)
+    interval_edges.sort();
+    interval_edges.dedup();
+    for e in interval_edges {
+        let of_edge: Vec<Class> = edge_sample_class
+            .iter()
+            .filter(|(g, _)| *g == e)
+            .map(|(_, c)| *c)
+            .collect();
+        if of_edge.is_empty() {
+            // no sample saw the move, so it is a rounding move: a few ulps, no more
+            for &(_, m, n) in interval_moves.iter().filter(|x| x.0 == e) {
+                assert!(
+                    within_ulps(m, n, INTERVAL_ULPS),
+                    "{name}: edge {} interval {m:e} -> {n:e}: past {INTERVAL_ULPS} ulps \
+                     with no sample moved",
+                    e.index()
+                );
+            }
+        }
+        let class = if of_edge.contains(&Class::Farther) {
+            Class::Farther
+        } else if of_edge.is_empty() || of_edge.contains(&Class::Equal) {
+            Class::Equal
+        } else {
+            Class::Closer
+        };
+        eprintln!("  edge {} interval: {class:?}", e.index());
         classes.push(class);
     }
     // trims on the touched edges: every other value is the main's (the digests), its trims
@@ -1092,13 +1180,21 @@ mod local_operation {
 
     /// The trims of [`CASES`]' bodies whose kernel bound is over their edge's tolerance and
     /// which the mean-value certifier proves instead (#22037): edge 89 of the four `fc`
-    /// cases (bound 6.4e-3, proved 9.0e-7, tolerance 1e-5), and two each of `gen0000`,
-    /// `gen0031`, `gen0041` and `gen0070` (bounds 8.5e-4 to 1.9e-2, proved at most 2.6e-6,
-    /// tolerances 1e-5 and 2e-5), and edges 23 and 24 of `gen0050`, whose revolved circle's
-    /// side round the axis is turned on as its torus (#14370; bounds 3.5e-4 and 2.5e-4,
-    /// proved 4.8e-7 and 2.5e-6, tolerances 1e-5 and 2e-5). A change in the kernel's
-    /// enclosure shows here.
-    const MEAN_VALUE_CERTIFIED: usize = 14;
+    /// cases, a UV line on a B-spline face (bound 6.4e-3, proved 9.0e-7, tolerance 1e-5).
+    /// A change in the kernel's enclosure shows here.
+    ///
+    /// Ten more were counted here until the kernel's bound took a piece whose box crosses a
+    /// knot line of a plain net below `C^1` by a sliver to the second order as well
+    /// (tangency-labs/solidcraft#25065): each is within its tolerance by the kernel's own
+    /// bound since, as the mean-value certifier had proved it (at most 2.6e-6). Their
+    /// bounds before and now, and their tolerances: `gen0000` edge 27 (2.8e-3, 7.4e-7,
+    /// 2e-5) and edge 39 (4.3e-3, 7.4e-7, 2e-5); `gen0031` edge 27 (2.5e-3, 7.4e-7, 2e-5)
+    /// and edge 39 (8.5e-4, 7.4e-7, 1e-5); `gen0041` edge 27 (1.3e-2, 1.0e-8, 1e-5) and
+    /// edge 30 (1.4e-3, 9.1e-9, 1e-5); `gen0070` edge 36 (1.2e-3, 2.1e-6, 2e-5) and edge 39
+    /// (1.9e-2, 1.0e-8, 1e-5); and `gen0050`, whose revolved circle's side round the axis
+    /// is turned on as its torus (#14370), edge 23 (3.5e-4, 6.8e-9, 1e-5) and edge 24
+    /// (2.5e-4, 1.3e-6, 2e-5).
+    const MEAN_VALUE_CERTIFIED: usize = 4;
 
     /// The cases whose input model's `check_brep` level 2 reports lines of its own, with
     /// their count: `Solids/nurb_fillet.smb`'s B-spline surface discontinuity across a knot
@@ -1117,7 +1213,7 @@ mod local_operation {
 /// `graph`; each row is replayed with [`plain_digest`] (nothing blinded: every moved value is
 /// listed), and each body's moved values are classed by [`certify_body`]: edge and vertex
 /// tolerances against the trims' certified bounds, edge and surface samples by enclosed
-/// distances, a moved surface domain as the samples it moves.
+/// distances, a moved surface domain or edge interval as the samples it moves.
 ///
 /// The two rows re-recorded on this kernel list every value that differs from main's row:
 /// `extended_surface_7_LShape_I` 16 (values a few ulps from main's in both bodies) and
@@ -1125,6 +1221,13 @@ mod local_operation {
 /// vertex's gap, 4.7505e-4 in both bodies (`base_geometry[267]`, `feature0_geometry[171]`,
 /// main 4.4536e-4), and three values of `feature0_geometry` move from main's 2.2107e-4 to
 /// 4.2002e-4. All are classed against main's values like any moved value.
+///
+/// `add_by_faces_extrusion` and `attributes_add_by_faces_extrusion` list 32 values each,
+/// 16 in each body, since #30942 extends a side whose rows are straight lines as Ruled
+/// instead of mirroring it (`surface::extend`). The two forms give the same lines, so only
+/// last bits move: each value is 1 or 2 ulps from main's, at 2.5, 5, 7.5 and 10 mm. 30 of
+/// the 32 come closer to those round coordinates, and two leave 10 by one ulp. Over the 32
+/// values the distance to the round coordinates goes from 8.0e-14 to 4.7e-14.
 mod feature_executive {
     use super::{certify_body, plain_digest, Class, FALSE_POSITIVES};
     use crate::units::blend_feature_executive::{result_breps, Runner};
@@ -1886,5 +1989,79 @@ mod fillet_p3 {
             "a listed measured vertex did not move"
         );
         assert_eq!(ROWS.len(), 2);
+    }
+}
+
+/// The sites of moved values in the two layouts [`certify_body`] reads, and the ulp bound of
+/// an interval bound no sample sees.
+#[cfg(test)]
+mod site_tests {
+    use super::{geometry_site, record_site_in, within_ulps, Site};
+
+    /// A `graph` whose counts are 1 face, 2 edges, 1 vertex use and 1 vertex (the counts
+    /// [`geometry_site`] reads, at 3, 7, 8 and 9).
+    fn graph() -> Vec<i64> {
+        vec![0, 0, 0, 1, 0, 0, 0, 2, 1, 1]
+    }
+
+    #[test]
+    fn geometry_edge_values_are_interval_bounds_then_the_tolerance() {
+        let g = graph();
+        // 2 vertex-use UV values, 4 vertex values, 5 face values, then 3 per edge
+        let edges = 2 + 4 + 5;
+        assert_eq!(geometry_site(&g, 2), Site::Vertex { v: 0, c: 0 });
+        assert_eq!(geometry_site(&g, 6), Site::FaceDomain { f: 0, c: 0 });
+        assert_eq!(geometry_site(&g, edges), Site::EdgeInterval { e: 0, c: 0 });
+        assert_eq!(
+            geometry_site(&g, edges + 1),
+            Site::EdgeInterval { e: 0, c: 1 }
+        );
+        assert_eq!(geometry_site(&g, edges + 2), Site::EdgeTolerance { e: 0 });
+        assert_eq!(
+            geometry_site(&g, edges + 4),
+            Site::EdgeInterval { e: 1, c: 1 }
+        );
+        assert_eq!(geometry_site(&g, edges + 5), Site::EdgeTolerance { e: 1 });
+    }
+
+    #[test]
+    #[should_panic(expected = "past the edges")]
+    fn a_geometry_index_past_the_edges_is_refused() {
+        let _ = geometry_site(&graph(), 2 + 4 + 5 + 6);
+    }
+
+    #[test]
+    fn record_curve_interval_bounds_are_interval_sites() {
+        // one edge: its curve block (type, interval, five samples), one edge use and no
+        // trim slot, then no faces
+        let mut rec = vec![1.0, 7.0, 0.0, 10.0];
+        for s in 0..5 {
+            rec.extend([0.0, f64::from(s), 0.0, 0.0]);
+        }
+        rec.extend([1.0, 0.0]);
+        assert_eq!(record_site_in(&rec, 2, 0, 0), Site::RecordInterval { e: 0 });
+        assert_eq!(record_site_in(&rec, 3, 0, 0), Site::RecordInterval { e: 0 });
+        assert_eq!(
+            record_site_in(&rec, 5, 0, 0),
+            Site::EdgeSample { e: 0, s: 0, c: 0 }
+        );
+        assert_eq!(
+            record_site_in(&rec, 9, 0, 0),
+            Site::EdgeSample { e: 0, s: 1, c: 0 }
+        );
+    }
+
+    #[test]
+    fn interval_ulps_count_representable_values() {
+        // add_by_faces_extrusion's edge end: one ulp at 10, two from 10 itself
+        assert!(within_ulps(10.000000000000004, 10.000000000000002, 1));
+        assert!(!within_ulps(10.000000000000004, 10.0, 1));
+        assert!(within_ulps(10.000000000000004, 10.0, 2));
+        // one ulp below 10, in the same binade [8, 16)
+        assert!(within_ulps(10.0, 9.999999999999998, 1));
+        // multi_feature_extrusion's domain bound is a 1e-5 move, never a rounding one
+        assert!(!within_ulps(-1.0000000000000016e-5, 0.0, 16));
+        assert!(!within_ulps(1.0, f64::NAN, 16));
+        assert!(!within_ulps(-0.0, 1e-300, 16));
     }
 }

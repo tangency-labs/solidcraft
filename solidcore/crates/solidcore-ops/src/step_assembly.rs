@@ -662,6 +662,71 @@ REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(#{})SHAPE_REPRESENTATION_RELATIO
         assert_matrix(body_transform(&placed, 101), translated(754.0, 0.0, 0.0));
     }
 
+    /// The two-part assembly of [`two_parts`] with `rep_1` the child, its transformation's items
+    /// `items`, and the root and the child listing `root_items` and `child_items` (beside body
+    /// #101). #300 is the root's placement at 754, #400 the origin.
+    fn two_parts_listing(
+        items: (u64, u64),
+        root_items: &str,
+        child_items: &str,
+    ) -> Vec<PlacedBody> {
+        use fixtures::{at, occurrence, part, placed, solid};
+        let data = [
+            solid(101),
+            at(300, [754.0, 0.0, 0.0]),
+            at(400, [0.0, 0.0, 0.0]),
+            part(10, 1000, root_items),
+            part(20, 2000, &format!("#101{child_items}")),
+            occurrence(500, (10, 20), (2000, 1000), items),
+        ]
+        .concat();
+        placed(&data)
+    }
+
+    /// HOOPS Exchange (Onshape's exports) lists one identity placement in every representation,
+    /// so the child's item is listed by the root too and says nothing: the root's placement,
+    /// written as `item_1` and listed by the root alone, says the items are crossed. +754.
+    #[test]
+    fn a_child_is_placed_at_the_parent_placement_when_its_origin_is_listed_by_both() {
+        let placed = two_parts_listing((300, 400), "#300,#400", ",#400");
+        assert_eq!(placed.len(), 1);
+        assert_matrix(body_transform(&placed, 101), translated(754.0, 0.0, 0.0));
+    }
+
+    /// The child's origin listed by a representation the child's own one is linked to without a
+    /// transformation, and by the root, which also lists its placement: the origin is listed on
+    /// both sides once the linked representation counts as the child's, so the root's
+    /// placement, written as `item_1`, says the items are crossed. +754, as the kernel's reader
+    /// places it.
+    #[test]
+    fn a_child_is_placed_at_the_parent_placement_when_a_linked_representation_lists_its_origin() {
+        use fixtures::{at, occurrence, part, placed, solid};
+        let data = [
+            solid(101),
+            at(300, [754.0, 0.0, 0.0]),
+            at(400, [0.0, 0.0, 0.0]),
+            part(10, 1000, "#300,#400"),
+            part(20, 2000, "#101"),
+            "#2100=SHAPE_REPRESENTATION('',(#400),$);\n\
+#2101=SHAPE_REPRESENTATION_RELATIONSHIP('','',#2000,#2100);\n"
+                .to_string(),
+            occurrence(500, (10, 20), (2000, 1000), (300, 400)),
+        ]
+        .concat();
+        let placed = placed(&data);
+        assert_eq!(placed.len(), 1);
+        assert_matrix(body_transform(&placed, 101), translated(754.0, 0.0, 0.0));
+    }
+
+    /// Both items listed by the root alone, `item_1` the origin: the usual order, read as
+    /// written, so the child sits at +754 (the kernel's reader reads it the same way).
+    #[test]
+    fn a_child_is_placed_at_the_parent_placement_when_the_root_lists_both_items() {
+        let placed = two_parts_listing((400, 300), "#300,#400", "");
+        assert_eq!(placed.len(), 1);
+        assert_matrix(body_transform(&placed, 101), translated(754.0, 0.0, 0.0));
+    }
+
     /// Root, then A turned a quarter turn about Z (child placement identity, parent placement
     /// with `z = +Z`, `x = +Y`), then B moved 10 along X inside A. Row vectors: `p·F` takes a
     /// point from a part's frame to its parent's, so a point `p` of B is at

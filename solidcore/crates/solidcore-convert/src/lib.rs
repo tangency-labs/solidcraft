@@ -40,12 +40,8 @@
 
 pub mod blend;
 pub mod brep;
-pub mod cell_grid;
-pub mod develop;
-pub mod frame;
-pub mod round_face;
-pub mod shaft_spline;
 pub mod sweep;
+pub mod threads;
 
 use solidcore::eval as k;
 use solidcore::prism::profile as kp;
@@ -92,6 +88,12 @@ pub type Table = [[Vec3; k::MAX_PARTIAL_ORDER + 1]; k::MAX_PARTIAL_ORDER + 1];
 #[must_use]
 pub fn record_table(d: &k::Partials) -> Table {
     d.map(|row| row.map(record_vec3))
+}
+
+/// A table of partial derivatives in the record's vectors as the kernel's ([`k::Partials`]).
+#[must_use]
+pub fn table(d: &Table) -> k::Partials {
+    d.map(|row| row.map(vec3))
 }
 
 /// A record frame as the kernel's.

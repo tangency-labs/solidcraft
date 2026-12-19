@@ -152,12 +152,19 @@ impl Session {
     /// Apply a still-current result, leaving document history, moves, view,
     /// model and selection in place. The boolean records a real authored
     /// change, so a constrained no-op cannot consume the first checkpoint.
-    pub fn accept_form_transform(&mut self, prepared: PreparedFormTransform) -> Result<(bool, Value)> {
+    pub fn accept_form_transform(&mut self, mut prepared: PreparedFormTransform) -> Result<(bool, Value)> {
         if self.stop_token().is_stopped() || !prepared.source.is_current(self) {
             return Err(error("the Form changed while its transform was computing"));
         }
+        // Show Only This Form is a view choice outside the source stamp: one made while this
+        // result was computing stays, in the Form and in the reply.
+        let isolated = self.forms_prototype.as_ref().is_some_and(|form| form.isolated);
+        if let Some(reply) = prepared.reply.get_mut("isolated") {
+            *reply = isolated.into();
+        }
         let changed = prepared.form.is_some();
-        if let Some(form) = prepared.form {
+        if let Some(mut form) = prepared.form {
+            form.isolated = isolated;
             let before = self.forms_prototype.replace(form);
             if self.checkpoints.last().is_some_and(|checkpoint| checkpoint.form.is_none()) {
                 self.store_form_at_checkpoints(before);
@@ -212,8 +219,8 @@ impl FormTransformJob {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use solidcore_record::Vec3;
     use solidcraft_geom::Vec3Geom;
+    use solidcraft_kernel::api::Vec3;
     use std::sync::Arc;
 
     pub(super) fn capped_form() -> (Session, usize) {
@@ -268,16 +275,9 @@ mod tests {
                 let targets: Vec<_> = ids
                     .iter()
                     .map(|&id| {
-                        let point = solidcraft_kernel::services::form_transform::numeric(
-                            points[id],
-                            center,
-                            source_form.placement.axes,
-                            translation,
-                            rotation,
-                            scale,
-                            1.0,
-                        )
-                        .unwrap();
+                        let point =
+                            solidcraft_kernel::form_maths::numeric(points[id], center, source_form.placement.axes, translation, rotation, scale, 1.0)
+                                .unwrap();
                         [point.x, point.y, point.z]
                     })
                     .collect();
