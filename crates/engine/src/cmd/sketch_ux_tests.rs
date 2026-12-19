@@ -3002,8 +3002,12 @@ fn cancel_refuses_once_undo_has_gone_back_past_where_the_sketch_was_opened() {
     assert!(s.active_sketch.is_some());
     let before = s.doc.to_json();
     let e = s.execute("sketch.cancel", &json!({})).unwrap_err().to_string();
-    assert!(e.contains("Undo"), "{e}");
+    // What it names leaves the sketch from here; Undo, which led here, doesn't (#35188).
+    assert!(e.contains("Finish Sketch") && !e.contains("use Undo"), "{e}");
     assert_eq!(s.doc.to_json(), before, "nothing changed");
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(s.active_sketch, None);
+    assert!(s.doc.sketch(s.doc.features[0].id).unwrap().curves.is_empty(), "the sketch stays as Undo left it");
 }
 
 /// A line tangent to a free circle, one end dragged off the line: the other end stays where it
