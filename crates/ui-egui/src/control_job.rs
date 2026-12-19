@@ -1568,13 +1568,14 @@ fn batch_runs(p: &Value) -> Vec<Option<(String, Value)>> {
         .collect()
 }
 
+/// Per-frame time budget for draining control and background-tab queues on the UI thread.
+/// Each drain pass always processes at least one request to guarantee forward progress, then
+/// yields to rendering and requests a repaint when more work remains.
+pub(crate) const CONTROL_DRAIN_BUDGET: std::time::Duration = std::time::Duration::from_millis(8);
+
 /// Wait the app's wait for a worker: `Some(result)` when it finished within it.
 fn within_wait(app: &SolveApp, rx: &Receiver<Option<Value>>) -> Option<Option<Value>> {
-    within_wait_duration(app.apply_off_thread, rx)
-}
-
-fn within_wait_duration(wait: Option<std::time::Duration>, rx: &Receiver<Option<Value>>) -> Option<Option<Value>> {
-    let wait = wait?;
+    let wait = app.apply_off_thread?;
     if wait.is_zero() {
         return None;
     }
@@ -2563,11 +2564,17 @@ impl SolveApp {
     /// Drain queued per-tab chat requests on all background tabs, offloading slow reads/exports
     /// and `Ahead` modeling commands onto worker threads and executing the rest directly against
     /// each background `DocSlot`.
+    #[cfg(test)]
     pub(crate) fn drain_background_chat_jobs(&mut self, ctx: &egui::Context) {
+        self.drain_background_chat_jobs_with_budget(ctx, CONTROL_DRAIN_BUDGET);
+    }
+
+    pub(crate) fn drain_background_chat_jobs_with_budget(&mut self, ctx: &egui::Context, budget: std::time::Duration) {
         const PER_FRAME: usize = 64;
         if !self.docs.background_mut().any(|slot| !slot.jobs.chat_jobs.held.is_empty()) {
             return;
         }
+        let started = web_time::Instant::now();
         // Snapshot which background tabs are held by `file_load` or linked-hierarchy reservations
         // before mutably borrowing `self.docs`.
         let mut held_tabs: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
@@ -2607,6 +2614,8 @@ impl SolveApp {
         let mut check_idle_release = false;
         // A request waits for its design's checks: a frame looks at them again soon.
         let mut checks_running = false;
+        let mut processed = 0usize;
+        let mut hit_budget = false;
         let (saved_events, saved_recent_paths, revoked_plugins) = {
             let SolveApp { docs, preferences, policy, keymap, help, plugins, agent_chat, frame_watch, .. } = self;
             let mut shared_chat = preferences.agent_shared_session.then_some(agent_chat);
@@ -2631,11 +2640,18 @@ impl SolveApp {
                 revoked_plugins: Vec::new(),
                 read_answers: None,
             };
-            for slot in docs.background_mut() {
-                if held_tabs.contains(&slot.tab) {
+            'tabs: for slot in docs.background_mut() {
+                if held_tabs.contains(&slot.tab) || slot.jobs.chat_jobs.held.is_empty() {
                     continue;
                 }
                 for _ in 0..PER_FRAME {
+                    if slot.jobs.chat_jobs.held.is_empty() {
+                        break;
+                    }
+                    if processed > 0 && started.elapsed() >= budget {
+                        hit_budget = true;
+                        break 'tabs;
+                    }
                     while slot.jobs.chat_jobs.held.front().is_some_and(|r| crate::control::chat_turn_cancelled(r.chat_turn.as_deref())) {
                         if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
                             req.refuse_cancelled_chat();
@@ -2661,6 +2677,7 @@ impl SolveApp {
                         if let Some(req) = slot.jobs.chat_jobs.held.pop_front() {
                             let _ = req.reply.send(json!({"ok": false, "error": reason}));
                             check_idle_release = true;
+                            processed += 1;
                         }
                         continue;
                     }
@@ -2680,6 +2697,7 @@ impl SolveApp {
                         break;
                     }
                     let Some(mut req) = slot.jobs.chat_jobs.held.pop_front() else { break };
+                    processed += 1;
                     check_idle_release = true;
                     if req.refuse_cancelled_chat() || crate::agent_chat::refuse_stale_review(&mut slot.session, &req) {
                         continue;
@@ -2696,11 +2714,9 @@ impl SolveApp {
                     need_repaint = true;
                     // A frame stuck in it names it (#29140), until the end of this request's turn.
                     let _named = crate::frame_watch::background_request(frame_watch, &req);
-                    let req_shared = shared_chat.as_deref_mut().filter(|_| req.chat_turn.is_some());
                     let Some(req) = offload_background_chat_control(
                         slot,
-                        &mut bg,
-                        req_shared,
+                        &bg,
                         req,
                         apply_off_thread,
                         quality,
@@ -2720,7 +2736,7 @@ impl SolveApp {
         if check_idle_release {
             crate::documents::release_idle_background_forms(self);
         }
-        if need_repaint {
+        if need_repaint || hit_budget {
             ctx.request_repaint();
         } else if checks_running {
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
@@ -2788,8 +2804,7 @@ impl SolveApp {
             };
             if let Some(req) = offload_background_chat_control(
                 slot,
-                &mut bg,
-                None,
+                &bg,
                 req,
                 apply_off_thread,
                 quality,
@@ -2955,11 +2970,10 @@ fn apply_background_plugin_view(session: &mut solidcraft_engine::Session, cam: &
 /// Run a read/export command on a copy of a background tab's session off the window thread.
 fn answer_on_a_copy_for(
     slot: &mut crate::documents::DocSlot,
-    bg: &mut crate::control::BackgroundContext<'_>,
+    bg: &crate::control::BackgroundContext<'_>,
     req: ControlRequest,
     id: &'static str,
     params: Value,
-    apply_off_thread: Option<std::time::Duration>,
     #[cfg(test)] apply_gate: &Option<Arc<std::sync::Mutex<Receiver<()>>>>,
 ) -> Option<ControlRequest> {
     let Ok(scope) = crate::control::request_scope_for_control(&slot.session, &req) else { return Some(req) };
@@ -3004,13 +3018,10 @@ fn answer_on_a_copy_for(
         started: crate::now_ms(),
         steps: None,
     };
-    match within_wait_duration(apply_off_thread, &job.done) {
-        Some(reply) => answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply),
-        None => {
-            job.req.ticket.computing(writes_file);
-            slot.jobs.chat_jobs.answering.push(job);
-        }
-    }
+    // Background tabs never block the active viewport for `APPLY_AT_ONCE`: hand the worker
+    // straight to `poll_background_chat_jobs`, which delivers its reply on the next frame.
+    job.req.ticket.computing(writes_file);
+    slot.jobs.chat_jobs.answering.push(job);
     None
 }
 
@@ -3035,9 +3046,9 @@ fn draw_beside(
 /// every feature checked, whatever `SOLIDCRAFT_AGENT_BACKGROUND_CHECKS` says). In the desktop app
 /// it waits for them held in the tab's queue instead, as a request on the active design does
 /// (`SolveApp::control_checks_hold`, #29136), and runs on a frame that finds them ended, with the
-/// same answer. Checks that end within [`crate::dialogs::APPLY_AT_ONCE`] are waited for here, once
-/// per hold. What [`offload_background_chat_control`] answers on a copy of the design does not
-/// wait for the checks, as before.
+/// same answer. Background tabs settle non-blockingly so they never stall the active viewport.
+/// What [`offload_background_chat_control`] answers on a copy of the design does not wait for the
+/// checks, as before.
 pub(crate) fn background_checks_hold(
     session: &mut solidcraft_engine::Session,
     waiting: &mut bool,
@@ -3056,18 +3067,7 @@ pub(crate) fn background_checks_hold(
     if answered_on_a_copy_now(session, answering, req, agent_off_thread) {
         return false;
     }
-    if *waiting || cfg!(target_arch = "wasm32") {
-        session.settle_feature_checks(false);
-    } else {
-        let deadline = std::time::Instant::now() + crate::dialogs::APPLY_AT_ONCE;
-        while std::time::Instant::now() < deadline {
-            std::thread::sleep(std::time::Duration::from_millis(1));
-            session.settle_feature_checks(false);
-            if !checking(session) {
-                break;
-            }
-        }
-    }
+    session.settle_feature_checks(false);
     *waiting = checking(session);
     *waiting
 }
@@ -3090,8 +3090,7 @@ pub(crate) fn answered_on_a_copy_now(session: &solidcraft_engine::Session, answe
 /// agent chat onto worker threads; returns `Some(req)` when it should run inline now.
 fn offload_background_chat_control(
     slot: &mut crate::documents::DocSlot,
-    bg: &mut crate::control::BackgroundContext<'_>,
-    shared_chat: Option<&mut crate::agent_chat::AgentChat>,
+    bg: &crate::control::BackgroundContext<'_>,
     req: ControlRequest,
     apply_off_thread: Option<std::time::Duration>,
     quality: solidcraft_engine::doc::display_quality::DisplayQuality,
@@ -3182,7 +3181,6 @@ fn offload_background_chat_control(
                 req,
                 id,
                 params,
-                apply_off_thread,
                 #[cfg(test)]
                 apply_gate,
             );
@@ -3206,13 +3204,8 @@ fn offload_background_chat_control(
         };
         let label = label_for(&bg.preferences.language, "ui.render");
         let job = ControlJob { label, req, work: Work::Answer { inspection: None, writes_file }, done, started: crate::now_ms(), steps: None };
-        match within_wait_duration(apply_off_thread, &job.done) {
-            Some(reply) => answered_on(&mut slot.session, bg.inspection_versions, bg.preferences, job, reply),
-            None => {
-                job.req.ticket.computing(writes_file);
-                slot.jobs.chat_jobs.answering.push(job);
-            }
-        }
+        job.req.ticket.computing(writes_file);
+        slot.jobs.chat_jobs.answering.push(job);
         return None;
     }
     if !bg.preferences.agent_off_thread {
@@ -3226,7 +3219,6 @@ fn offload_background_chat_control(
                 req,
                 id,
                 params,
-                apply_off_thread,
                 #[cfg(test)]
                 apply_gate,
             );
@@ -3243,16 +3235,8 @@ fn offload_background_chat_control(
     let Some(first) = reads.first().or(commands.first()).map(|(c, _)| c.clone()) else { return Some(req) };
     let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &req, commands, reads, 0) else { return Some(req) };
     let job = ControlJob { label: label_for(&bg.preferences.language, &first), req, work, done: rx, started: crate::now_ms(), steps: Some(steps) };
-    if within_wait_duration(apply_off_thread, &job.done).is_some() {
-        let Work::Ahead { kept, answers, .. } = job.work else { return Some(job.req) };
-        bg.read_answers = answers;
-        slot.session.model.keep(Some(kept));
-        let reply = crate::control::handle_background_slot(slot, bg, shared_chat, &job.req);
-        slot.session.model.keep(None);
-        bg.read_answers = None;
-        let _ = job.req.reply.send(reply);
-        return None;
-    }
+    // Never block the active viewport for `APPLY_AT_ONCE` on a background tab; `poll_background_chat_jobs`
+    // picks up the result once the worker finishes.
     job.req.ticket.computing(false);
     slot.jobs.chat_jobs.job = Some(job);
     None
@@ -3958,20 +3942,28 @@ mod tests {
             ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {"length": 4, "width": 4, "height": 4}}));
         tx.send(edit_req).unwrap();
 
-        // Drain all 71 requests into `control_held` over 2 frames (`PER_FRAME = 64`) while checks hold.
-        h.frames(2);
+        // Drain all 71 requests into `control_held` while checks hold.
+        let queue_deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while h.app.control_held.len() < 71 {
+            assert!(std::time::Instant::now() < queue_deadline, "queued only {} of 71 requests", h.app.control_held.len());
+            h.frames(1);
+        }
         assert_eq!(h.app.control_held.len(), 71, "all 71 requests queued in control_held");
         assert!(h.app.control_checks_waiting);
 
         // End the checks, then stop on the first frame that runs held requests: the frames before
-        // it only settle the checks. It runs 64 reads; 6 reads + solid.box remain held.
+        // it only settle the checks. The per-frame count/time budget stops before `solid.box`.
         end();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         while h.app.control_held.len() == 71 {
             assert!(std::time::Instant::now() < deadline, "the held requests run once the check ended");
             h.frames(1);
         }
-        assert_eq!(h.app.control_held.len(), 7, "budget of 64 left remaining requests held");
+        assert!(
+            (7..71).contains(&h.app.control_held.len()),
+            "per-frame count/time budget left remaining requests held (remaining={})",
+            h.app.control_held.len()
+        );
         assert!(edit_reply.try_recv().is_err(), "box still waits in control_held");
 
         // Send a newer read while `solid.box` is still waiting in `control_held`.
@@ -4687,5 +4679,115 @@ mod tests {
         assert_eq!(untimed(&beside), untimed(&here));
         assert!(*h.app.session.doc == *twin.app.session.doc);
         assert_eq!(undo_len, twin.app.session.undo.len());
+    }
+
+    #[test]
+    fn drain_background_chat_jobs_respects_time_budget_and_guarantees_forward_progress() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = None;
+        let tab_a = h.app.docs.active_tab();
+        crate::documents::new_tab(&mut h.app);
+        assert_ne!(h.app.docs.current_tab(), tab_a);
+
+        let mut replies = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let (req, rx) = ControlRequest::new("document.revision", json!({}));
+            h.app.docs.slot_for_tab_mut(tab_a).unwrap().jobs.chat_jobs.held.push_back(req);
+            replies.push(rx);
+        }
+
+        // Zero budget still guarantees at least 1 request per drain pass (forward progress),
+        // leaving the rest queued for later frames.
+        h.app.drain_background_chat_jobs_with_budget(&h.ctx, std::time::Duration::ZERO);
+        assert_eq!(replies[0].try_recv().expect("first request processed")["ok"], true);
+        for (i, rx) in replies.iter().enumerate().skip(1) {
+            assert!(rx.try_recv().is_err(), "request {i} should wait for a later frame");
+        }
+        assert_eq!(h.app.docs.slot_for_tab(tab_a).unwrap().jobs.chat_jobs.held.len(), 4);
+
+        // Second zero-budget pass processes exactly 1 more request.
+        h.app.drain_background_chat_jobs_with_budget(&h.ctx, std::time::Duration::ZERO);
+        assert_eq!(replies[1].try_recv().expect("second request processed")["ok"], true);
+        assert_eq!(h.app.docs.slot_for_tab(tab_a).unwrap().jobs.chat_jobs.held.len(), 3);
+
+        // Generous budget drains the remaining queued requests cleanly.
+        h.app.drain_background_chat_jobs_with_budget(&h.ctx, std::time::Duration::from_secs(1));
+        assert!(h.app.docs.slot_for_tab(tab_a).unwrap().jobs.chat_jobs.held.is_empty());
+        for (i, rx) in replies.iter().enumerate().skip(2) {
+            assert_eq!(rx.try_recv().unwrap_or_else(|_| panic!("request {i} answered"))["ok"], true);
+        }
+    }
+
+    #[test]
+    fn drain_control_respects_time_budget_and_guarantees_forward_progress() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.apply_off_thread = None;
+        let (tx, rx) = std::sync::mpsc::channel();
+        h.app.control_rx = Some(rx);
+
+        let mut replies = Vec::with_capacity(4);
+        for _ in 0..4 {
+            let (req, rep) = ControlRequest::new("document.revision", json!({}));
+            tx.send(req).unwrap();
+            replies.push(rep);
+        }
+
+        // Zero budget still processes 1 request and leaves the rest on the channel.
+        h.app.drain_control_with_budget(&h.ctx, std::time::Duration::ZERO);
+        assert_eq!(replies[0].try_recv().expect("first request processed")["ok"], true);
+        for (i, rep) in replies.iter().enumerate().skip(1) {
+            assert!(rep.try_recv().is_err(), "request {i} should stay queued for a later frame");
+        }
+
+        h.app.drain_control_with_budget(&h.ctx, std::time::Duration::from_secs(1));
+        for (i, rep) in replies.iter().enumerate().skip(1) {
+            assert_eq!(rep.try_recv().unwrap_or_else(|_| panic!("request {i} answered"))["ok"], true);
+        }
+    }
+
+    #[test]
+    fn background_offload_and_checks_hold_never_block_ui_thread_for_apply_at_once() {
+        // 1. Background `Ahead` offload returns immediately even with a large `apply_off_thread` wait.
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        let tab_a = h.app.docs.active_tab();
+        crate::documents::new_tab(&mut h.app);
+        h.app.apply_off_thread = Some(std::time::Duration::from_secs(5));
+        h.app.preferences.agent_off_thread = true;
+
+        let (req, reply) =
+            ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}));
+        h.app.docs.slot_for_tab_mut(tab_a).unwrap().jobs.chat_jobs.held.push_back(req);
+        let started = std::time::Instant::now();
+        h.app.drain_background_chat_jobs(&h.ctx);
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(1),
+            "background offload must not block the UI thread waiting for worker completion"
+        );
+        assert!(h.app.docs.slot_for_tab(tab_a).unwrap().jobs.chat_jobs.job.is_some(), "background Ahead job handed to poll loop");
+        assert!(reply.try_recv().is_err(), "background job completes via poll_background_chat_jobs");
+        let got = frames_until(&mut h, &reply);
+        assert_eq!(got["ok"], true, "{got}");
+        assert_eq!(h.app.docs.slot_for_tab(tab_a).unwrap().session.model.state().bodies.len(), 1);
+
+        // 2. Background feature-checks hold settles non-blockingly without sleeping for `APPLY_AT_ONCE`.
+        let mut s = solidcraft_engine_app::session();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.settle_feature_checks(true);
+        let end = s.model.running_feature_checks_for_tests(std::time::Duration::ZERO);
+        let (rev, _rep) = ControlRequest::new("engine.execute", json!({"command": "document.revision", "params": {}}));
+        let mut waiting = false;
+        let check_started = std::time::Instant::now();
+        assert!(background_checks_hold(&mut s, &mut waiting, 0, &rev, Some(crate::dialogs::APPLY_AT_ONCE), false));
+        assert!(
+            check_started.elapsed() < crate::dialogs::APPLY_AT_ONCE / 2,
+            "background_checks_hold must not sleep for APPLY_AT_ONCE on the UI thread (took {:?})",
+            check_started.elapsed()
+        );
+        assert!(waiting);
+        end();
+        s.settle_feature_checks(true);
     }
 }

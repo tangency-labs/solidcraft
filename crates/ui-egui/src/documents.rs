@@ -304,6 +304,110 @@ impl LayoutFill {
     }
 }
 
+#[derive(Default)]
+struct TabLinkKey {
+    tab: u64,
+    uid: u64,
+    path: Option<String>,
+    link_paths: Vec<String>,
+    eip: Option<(String, String)>,
+}
+
+/// Cached connected components of open tabs linked via external component links or active Edit in
+/// Place. Invalidated automatically whenever any open tab's identity, saved path, component link
+/// paths, active/pending Edit in Place context, or network-location policy changes.
+#[derive(Default)]
+struct LinkGraphCache {
+    valid: bool,
+    network_locations: bool,
+    network_hosts: Vec<String>,
+    tabs: Vec<TabLinkKey>,
+    components: Vec<usize>,
+    #[cfg(test)]
+    rebuilds: usize,
+}
+
+impl LinkGraphCache {
+    fn matches<'a>(
+        &self,
+        app: &'a SolveApp,
+        sessions: &[&'a Session],
+        tab_of: &impl Fn(usize) -> u64,
+        eip_of: &impl Fn(usize) -> Option<&'a crate::edit_in_place::PartContext>,
+    ) -> bool {
+        if !self.valid
+            || self.tabs.len() != sessions.len()
+            || self.network_locations != app.preferences.network_locations
+            || self.network_hosts != app.preferences.network_hosts
+        {
+            return false;
+        }
+        self.tabs.iter().enumerate().all(|(i, cached)| {
+            let sess = sessions[i];
+            let eip_match = match (&cached.eip, eip_of(i)) {
+                (None, None) => true,
+                (Some((asm, part)), Some(ctx)) => asm == &ctx.assembly && part == &ctx.part,
+                _ => false,
+            };
+            cached.tab == tab_of(i)
+                && cached.uid == sess.uid
+                && cached.path.as_deref() == sess.path.as_deref()
+                && cached.link_paths.len() == sess.doc.links.len()
+                && cached.link_paths.iter().map(String::as_str).eq(sess.doc.links.values().map(|l| l.path.as_str()))
+                && eip_match
+        })
+    }
+
+    fn refresh<'a>(
+        &mut self,
+        app: &'a SolveApp,
+        sessions: &[&'a Session],
+        tab_of: &impl Fn(usize) -> u64,
+        eip_of: &impl Fn(usize) -> Option<&'a crate::edit_in_place::PartContext>,
+    ) {
+        if self.matches(app, sessions, tab_of, eip_of) {
+            return;
+        }
+        let n = sessions.len();
+        let mut parent: Vec<usize> = (0..n).collect();
+        fn find(parent: &mut [usize], mut x: usize) -> usize {
+            while parent[x] != x {
+                parent[x] = parent[parent[x]];
+                x = parent[x];
+            }
+            x
+        }
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let ri = find(&mut parent, i);
+                let rj = find(&mut parent, j);
+                if ri != rj && tabs_directly_linked(sessions[i], eip_of(i), sessions[j], eip_of(j)) {
+                    parent[ri] = rj;
+                }
+            }
+        }
+        for i in 0..n {
+            parent[i] = find(&mut parent, i);
+        }
+        self.valid = true;
+        self.network_locations = app.preferences.network_locations;
+        self.network_hosts.clone_from(&app.preferences.network_hosts);
+        self.tabs.clear();
+        self.tabs.extend(sessions.iter().enumerate().map(|(i, sess)| TabLinkKey {
+            tab: tab_of(i),
+            uid: sess.uid,
+            path: sess.path.clone(),
+            link_paths: sess.doc.links.values().map(|l| l.path.clone()).collect(),
+            eip: eip_of(i).map(|c| (c.assembly.clone(), c.part.clone())),
+        }));
+        self.components = parent;
+        #[cfg(test)]
+        {
+            self.rebuilds += 1;
+        }
+    }
+}
+
 /// The open designs: one slot per tab; the active tab's slot is empty (its design is in the app).
 #[derive(Default)]
 pub struct Documents {
@@ -383,6 +487,9 @@ pub struct Documents {
     /// Recently active tab ids, oldest first and current last, so `document.close` returns to
     /// the previously active tab instead of jumping to a neighbour.
     recent_tabs: Vec<u64>,
+    /// Cached linked-tab hierarchy components for [`linked_hierarchy_reserved`], avoiding repeated
+    /// filesystem canonicalization scans when open tabs and their links have not changed.
+    link_graph_cache: std::cell::RefCell<LinkGraphCache>,
 }
 
 /// A view of the shown design whose name is being typed: the view, the text and whether the
@@ -615,6 +722,11 @@ impl Documents {
     /// Number of open designs (at least the active one).
     pub fn count(&self) -> usize {
         self.slots.len().max(1)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn link_graph_rebuilds(&self) -> usize {
+        self.link_graph_cache.borrow().rebuilds
     }
 }
 
@@ -2591,6 +2703,7 @@ pub(crate) fn linked_hierarchy_reserved(
         app.docs.tab_index(target_tab).unwrap_or(app.docs.active)
     };
     let sessions = open_sessions(app);
+    let tab_of = |i: usize| -> u64 { if i == app.docs.active { app.docs.current_tab() } else { app.docs.slot(i).map_or(0, |s| s.tab) } };
     let eip_of = |i: usize| -> Option<&crate::edit_in_place::PartContext> {
         if i == app.docs.active {
             app.edit_in_place.active.as_ref().or(app.edit_in_place.pending.as_ref())
@@ -2598,24 +2711,12 @@ pub(crate) fn linked_hierarchy_reserved(
             app.docs.slot(i).and_then(|s| s.edit_in_place.as_ref())
         }
     };
-    let mut visited = vec![false; sessions.len()];
-    let mut queue = std::collections::VecDeque::new();
-    visited[target_idx] = true;
-    queue.push_back(target_idx);
-    while let Some(cur) = queue.pop_front() {
-        for next in 0..sessions.len() {
-            if visited[next] {
-                continue;
-            }
-            if tabs_directly_linked(sessions[cur], eip_of(cur), sessions[next], eip_of(next)) {
-                visited[next] = true;
-                queue.push_back(next);
-            }
-        }
-    }
+    let mut cache = app.docs.link_graph_cache.borrow_mut();
+    cache.refresh(app, &sessions, &tab_of, &eip_of);
+    let target_comp = cache.components[target_idx];
     let active_turn = app.agent_chat.active_turn();
-    for (idx, is_linked) in visited.into_iter().enumerate() {
-        if !is_linked || idx == target_idx {
+    for (idx, &comp) in cache.components.iter().enumerate() {
+        if comp != target_comp || idx == target_idx {
             continue;
         }
         let name = tab_name(app, sessions[idx]);
@@ -10442,5 +10543,83 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn linked_hierarchy_reserved_caches_graph_and_invalidates_on_link_and_edit_in_place_changes() {
+        let dir = solidcraft_engine::io::vfs::temp_dir().join("sc_35349_linked_cache");
+        let asm_path = dir.join("asm.scasm").to_string_lossy().into_owned();
+        let part_b_path = dir.join("part_b.scprt").to_string_lossy().into_owned();
+        let part_c_path = dir.join("part_c.scprt").to_string_lossy().into_owned();
+
+        let mut a = app();
+        a.session.doc_mut().name = "Assembly".into();
+        a.session.path = Some(asm_path.clone());
+        let tab_a = a.docs.active_tab();
+
+        let mut part_b = solidcraft_engine_app::session();
+        part_b.doc_mut().name = "PartB".into();
+        part_b.path = Some(part_b_path.clone());
+        part_b.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        assert!(part_b.active_sketch.is_some());
+        open_tab_behind(&mut a, part_b).unwrap();
+        let tab_b = a.docs.slot(1).expect("PartB slot").tab;
+
+        let mut part_c = solidcraft_engine_app::session();
+        part_c.doc_mut().name = "PartC".into();
+        part_c.path = Some(part_c_path.clone());
+        open_tab_behind(&mut a, part_c).unwrap();
+        let tab_c = a.docs.slot(2).expect("PartC slot").tab;
+
+        // First call populates the graph cache; repeated calls with unchanged tabs/links do 0 rebuilds.
+        assert_eq!(a.docs.link_graph_rebuilds(), 0);
+        assert_eq!(linked_hierarchy_reserved(&a, tab_a, None), None);
+        assert_eq!(a.docs.link_graph_rebuilds(), 1);
+        for _ in 0..5 {
+            assert_eq!(linked_hierarchy_reserved(&a, tab_a, None), None);
+            assert_eq!(linked_hierarchy_reserved(&a, tab_b, None), None);
+            assert_eq!(linked_hierarchy_reserved(&a, tab_c, None), None);
+        }
+        assert_eq!(a.docs.link_graph_rebuilds(), 1, "unchanged link graph must not rebuild");
+
+        // Adding a component link from Assembly -> PartB invalidates immediately and blocks mutations.
+        a.session.doc_mut().links.insert(1, solidcraft_engine::doc::DesignLink { path: "part_b.scprt".into(), ..Default::default() });
+        let reason = linked_hierarchy_reserved(&a, tab_a, None).expect("PartB active sketch must block linked Assembly");
+        assert!(reason.contains("PartB") && reason.contains("active sketch"), "{reason}");
+        assert_eq!(a.docs.link_graph_rebuilds(), 2);
+        // Repeat checks reuse the rebuilt cache (both for linked Assembly and unlinked PartC).
+        assert!(linked_hierarchy_reserved(&a, tab_a, None).is_some());
+        assert_eq!(linked_hierarchy_reserved(&a, tab_c, None), None);
+        assert_eq!(a.docs.link_graph_rebuilds(), 2);
+
+        // Retargeting the link to PartC (which has no active sketch) invalidates and unblocks Assembly.
+        a.session.doc_mut().links.get_mut(&1).unwrap().path = "part_c.scprt".into();
+        assert_eq!(linked_hierarchy_reserved(&a, tab_a, None), None);
+        assert_eq!(a.docs.link_graph_rebuilds(), 3);
+
+        // Activating Edit in Place linking Assembly <-> PartB invalidates immediately and reserves PartB.
+        a.edit_in_place.active = Some(crate::edit_in_place::PartContext {
+            assembly: asm_path,
+            assembly_name: "Assembly".into(),
+            part: part_b_path,
+            component: 1,
+            placement: Vec::new(),
+            configuration: None,
+            restore: None,
+            bodies: 0,
+            meshes: std::sync::Arc::new(Vec::new()),
+            bounds: solidcraft_engine::geom::Aabb3::default(),
+            opened: false,
+        });
+        let eip_reason = linked_hierarchy_reserved(&a, tab_b, None).expect("Edit in Place must reserve linked PartB");
+        assert!(eip_reason.contains("Edit in Place"), "{eip_reason}");
+        assert_eq!(a.docs.link_graph_rebuilds(), 4);
+        assert!(linked_hierarchy_reserved(&a, tab_b, None).is_some());
+        assert_eq!(a.docs.link_graph_rebuilds(), 4);
+
+        // Clearing Edit in Place invalidates and lifts the reservation.
+        a.edit_in_place.active = None;
+        assert_eq!(linked_hierarchy_reserved(&a, tab_b, None), None);
+        assert_eq!(a.docs.link_graph_rebuilds(), 5);
     }
 }
