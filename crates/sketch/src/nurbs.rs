@@ -149,7 +149,9 @@ impl Nurbs {
     }
 
     /// A weighted spline with no exact `Seg2` form, as a rational curve over [0, 1].
-    /// A common weight scale preserves the shape and keeps the homogeneous coordinates finite.
+    /// Its weights as given, or over the largest where one lies outside 10⁻⁹…10⁹ (as
+    /// [`rational_piece`]'s): a common weight scale preserves the shape and keeps the homogeneous
+    /// coordinates finite.
     pub fn rational_record(&self, points: &[Vec2], degree: u8) -> Option<solidcraft_kernel::api::record::brep::Curve> {
         if degree == 2 || !self.weights.windows(2).any(|pair| pair[0] != pair[1]) {
             return None;
@@ -158,6 +160,8 @@ impl Nurbs {
         let (lo, hi) = self.domain(points.len(), usize::from(degree))?;
         let knots = self.knots.iter().map(|t| (t - lo) / (hi - lo)).collect();
         let scale = self.weights.iter().copied().fold(0.0, f64::max);
+        let low = self.weights.iter().copied().fold(f64::INFINITY, f64::min);
+        let scale = if low > 1e-9 && scale < 1e9 { 1.0 } else { scale };
         let homogeneous = points
             .iter()
             .zip(&self.weights)
