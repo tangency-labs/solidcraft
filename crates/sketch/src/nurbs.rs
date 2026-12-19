@@ -81,18 +81,18 @@ fn lowered_exactly(span: &[HPoint]) -> Option<Vec<HPoint>> {
 }
 
 /// The homogeneous span `span` (degree 3 to [`cad_values::MAX_BEZIER_DEGREE`]) as the rational
-/// piece of its degree: its control points and their weights as the spline gives them, or over
-/// the largest of them where one lies outside 10⁻⁹…10⁹, the range the kernel takes (a common
-/// factor of the weights leaves the curve and its parameter as they are; the largest 1 brings
-/// any ratio up to 10⁹ into range).
-fn rational_piece(span: &[HPoint]) -> Option<Seg2> {
+/// piece of its degree: its control points and their weights on the scale the spline's own
+/// weights have, `scale` the largest of those (the span's homogeneous points come over it), or
+/// over the span's largest weight for `scale` 0, used where the spline's weights reach outside
+/// 10⁻⁹…10⁹, the range the kernel takes (a common factor of the weights leaves the curve and its
+/// parameter as they are; the largest 1 brings any ratio up to 10⁹ into range). A span's weights
+/// are convex combinations of the spline's, so on the spline's scale they stay within its range.
+fn rational_piece(span: &[HPoint], scale: f64) -> Option<Seg2> {
     let n = u8::try_from(span.len().checked_sub(1)?).ok()?;
     if !(3..=cad_values::MAX_BEZIER_DEGREE).contains(&usize::from(n)) {
         return None;
     }
-    let top = span.iter().map(|q| q.w).fold(0.0, f64::max);
-    let low = span.iter().map(|q| q.w).fold(f64::INFINITY, f64::min);
-    let top = if low > 1e-9 && top < 1e9 { 1.0 } else { top };
+    let top = if scale > 0.0 { 1.0 / scale } else { span.iter().map(|q| q.w).fold(0.0, f64::max) };
     let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
     let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
     for ((slot, weight), q) in p.iter_mut().zip(w.iter_mut()).zip(span) {
@@ -252,6 +252,10 @@ impl Nurbs {
     pub fn segs(&self, p: &[Vec2], degree: u8) -> Option<Vec<Seg2>> {
         let spans = self.spans(p, degree)?;
         let rational = self.weights.windows(2).any(|w| w[0] != w[1]);
+        // the homogeneous points come over the largest weight: a piece takes the spline's own
+        // scale back when its weights lie in the kernel's range
+        let (top, low) = self.weights.iter().fold((0.0_f64, f64::INFINITY), |(t, l), w| (t.max(*w), l.min(*w)));
+        let scale = if low > 1e-9 && top < 1e9 { top } else { 0.0 };
         let flat = |q: &HPoint| q.project().map(|v| Vec2::new(v.x, v.y));
         spans
             .iter()
@@ -267,7 +271,7 @@ impl Nurbs {
                 while h.len() > 3 {
                     match lowered_exactly(&h) {
                         Some(lower) => h = lower,
-                        None => return rational_piece(span),
+                        None => return rational_piece(span, scale),
                     }
                 }
                 let [a, apex, b] = h.as_slice() else { return None };
