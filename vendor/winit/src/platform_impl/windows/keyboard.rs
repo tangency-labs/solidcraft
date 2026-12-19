@@ -168,11 +168,24 @@ impl KeyEventBuilder {
                 WM_CHAR | WM_SYSCHAR => {
                     let mut event_info = self.event_info.lock().unwrap();
                     if event_info.is_none() {
-                        trace!(
-                            "Received a CHAR message but no `event_info` was available. The \
-                             message is probably IME, returning."
-                        );
-                        return MatchResult::Nothing;
+                        // SolidCraft: Alt+Numpad character entry, e.g. Alt+0177 for `±`, posts the
+                        // composed character as WM_CHAR / WM_SYSCHAR (while Alt is released) with
+                        // no preceding keydown to hang the text on, so without this the character
+                        // was silently dropped and no text field ever saw it (#35171). Synthesise
+                        // the key event from the character itself while Alt is still held; anything
+                        // else that arrives without an outstanding keydown — IME text, which the
+                        // IME context answers through its own messages — keeps being ignored.
+                        match Self::alt_numpad_char_event(wparam) {
+                            Some(event) =>
+                                return MatchResult::MessagesToDispatch(vec![event]),
+                            None => {
+                                trace!(
+                                    "Received a CHAR message but no `event_info` was available. The \
+                                     message is probably IME, returning."
+                                );
+                                return MatchResult::Nothing;
+                            },
+                        }
                     }
                     let pending_token = self.pending.add_pending();
                     *result = ProcResult::Value(0);
@@ -411,6 +424,38 @@ impl KeyEventBuilder {
         }
 
         key_events
+    }
+
+    /// SolidCraft: the key event for one Alt+Numpad composed character, `None` if this
+    /// WM_CHAR / WM_SYSCHAR is not one. See the `WM_CHAR | WM_SYSCHAR` arm above.
+    fn alt_numpad_char_event(wparam: WPARAM) -> Option<MessageAsKeyEvent> {
+        Self::alt_numpad_char_event_for(wparam, &get_kbd_state())
+    }
+
+    fn alt_numpad_char_event_for(wparam: WPARAM, kbd_state: &[u8; 256]) -> Option<MessageAsKeyEvent> {
+        let ch = char::from_u32(wparam as u32)?;
+        if ch.is_control() {
+            return None;
+        }
+        if !WindowsModifiers::active_modifiers(kbd_state).contains(WindowsModifiers::ALT) {
+            return None;
+        }
+        let mut utf16parts = [0u16; 2];
+        let len = ch.encode_utf16(&mut utf16parts).len();
+        let utf16parts = utf16parts[..len].to_vec();
+        let mut utf8 = [0u8; 4];
+        let event_info = PartialKeyEventInfo {
+            vkey: VK_MENU,
+            key_state: ElementState::Pressed,
+            is_repeat: false,
+            physical_key: PhysicalKey::Unidentified(NativeKeyCode::Windows(VK_MENU)),
+            location: KeyLocation::Standard,
+            logical_key: PartialLogicalKey::TextOr(Key::Unidentified(NativeKey::Windows(VK_MENU))),
+            key_without_modifiers: Key::Character(SmolStr::new(ch.encode_utf8(&mut utf8))),
+            utf16parts: utf16parts.clone(),
+            text: PartialText::System(utf16parts),
+        };
+        Some(MessageAsKeyEvent { event: event_info.finalize(), is_synthetic: false })
     }
 
     fn create_synthetic(
@@ -1240,4 +1285,40 @@ pub(crate) fn scancode_to_physicalkey(scancode: u32) -> PhysicalKey {
         0xe030 => KeyCode::AudioVolumeUp,
         _ => return PhysicalKey::Unidentified(NativeKeyCode::Windows(scancode as u16)),
     })
+}
+
+/// SolidCraft: tests for the Alt+Numpad composed-character synthesis (#35171).
+#[cfg(test)]
+mod alt_numpad_tests {
+    use super::*;
+
+    fn kbd_state(alt_down: bool) -> [u8; 256] {
+        let mut kbd_state = [0u8; 256];
+        if alt_down {
+            kbd_state[VK_MENU as usize] = 0x80;
+        }
+        kbd_state
+    }
+
+    #[test]
+    fn an_alt_numpad_char_becomes_a_pressed_key_event_with_its_text() {
+        let event = KeyEventBuilder::alt_numpad_char_event_for(0xB1, &kbd_state(true)).unwrap();
+        let event = event.event;
+        assert_eq!(event.state, ElementState::Pressed);
+        assert_eq!(event.text.as_deref(), Some("\u{b1}"));
+        assert_eq!(event.logical_key, Key::Character("\u{b1}".into()));
+    }
+
+    #[test]
+    fn a_char_without_alt_held_is_left_to_its_old_fate() {
+        assert!(KeyEventBuilder::alt_numpad_char_event_for(0xB1, &kbd_state(false)).is_none());
+    }
+
+    #[test]
+    fn control_characters_and_invalid_units_stay_unsynthesised() {
+        let alt_down = kbd_state(true);
+        assert!(KeyEventBuilder::alt_numpad_char_event_for('\r' as usize, &alt_down).is_none());
+        // A lone high surrogate cannot name a character on its own.
+        assert!(KeyEventBuilder::alt_numpad_char_event_for(0xd800, &alt_down).is_none());
+    }
 }
