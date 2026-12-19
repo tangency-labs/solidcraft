@@ -2892,6 +2892,26 @@ mod tests {
     use crate::primitive::api_primitives::{create_box, create_cone};
 
     #[test]
+    fn a_gap_between_cylinder_rims_separates_the_solids() {
+        use crate::primitive::api_primitives::create_cylinder;
+
+        let mut k = Kernel::default();
+        let at = Point3::new(1200.0, -700.0, 20.0);
+        let mut a = create_cylinder(&mut k, at, 40.0, 90.0).unwrap();
+        // Offsetting the axes along (3, 4, 0) leaves the coordinate boxes overlapping.
+        // The heights overlap, so the gap is the axis spacing less the two radii.
+        for gap in [0.05, 0.5] {
+            let d = 100.0 + gap;
+            let center = at + Vec3::new(d * 0.6, d * 0.8, 12.0);
+            let mut b = create_cylinder(&mut k, center, 60.0, 30.0).unwrap();
+            let tol = 0.03;
+            let result = meets(&k, &mut a, &mut b, tol).unwrap();
+            assert_eq!(result.verdict, Verdict::No);
+            assert!(result.lower > tol && result.lower <= gap);
+        }
+    }
+
+    #[test]
     fn a_trim_curve_charges_for_extracting_its_bezier_spans() {
         use crate::nurbs::crv_basic::Curve;
         use crate::nurbs::math::{CPoint, NOW};
