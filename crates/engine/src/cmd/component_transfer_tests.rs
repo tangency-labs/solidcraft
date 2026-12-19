@@ -765,6 +765,34 @@ fn move_features_keeps_a_hole_placed_from_the_origin_in_the_world() {
     }
 }
 
+/// #34880 review: an edit that sends the hole's parameter names with references that carry no
+/// frame (the command cannot send it back) still keeps the frame the move gave the origin, so
+/// the bore stays at (5, 5) in the world instead of following the component's placement.
+#[test]
+fn an_edit_with_parameter_names_keeps_the_origin_frame_of_a_moved_hole() {
+    let (mut s, part) = block_and_part();
+    run(&mut s, "solid.hole", json!({"position": [3, 3, 5], "diameter": 2, "name": "H", "references": [{"origin": true, "offset": [5, 5]}]}));
+    run(&mut s, "component.move_features", json!({"features": ["S", "Extrude1", "Top", "H"], "component": part}));
+    let names = s.doc.find_feature("H").unwrap().param_names.clone();
+    // the stored references as an edit sends them back: without the frame, which it cannot carry
+    let mut sent = match &s.doc.find_feature("H").unwrap().kind {
+        FeatureKind::Hole { references, .. } => serde_json::to_value(references).unwrap(),
+        k => panic!("{k:?}"),
+    };
+    for r in sent.as_array_mut().unwrap() {
+        r.as_object_mut().unwrap().remove("datum_frame");
+    }
+    run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"references": sent, "param_names": names}}));
+    let bored = |s: &Session, p: Vec3| {
+        s.world_state().unwrap().bodies.iter().all(|b| b.body.classify_point(p).unwrap() != solidcraft_kernel::PointClass::Inside)
+    };
+    assert!(bored(&s, Vec3::new(5.0, 5.0, 3.0)) && !bored(&s, Vec3::new(7.0, 5.0, 3.0)), "the bore is still at (5, 5) in the world");
+    match &s.doc.find_feature("H").unwrap().kind {
+        FeatureKind::Hole { references, .. } => assert!(references[0].datum_frame.is_some(), "the frame is kept"),
+        k => panic!("{k:?}"),
+    }
+}
+
 #[test]
 fn move_features_refusals_change_nothing() {
     let (mut s, part) = block_and_part();

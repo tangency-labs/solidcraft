@@ -273,9 +273,6 @@ fn a_hole_is_placed_from_the_designs_origin_and_axes() {
     bore_at(&t, 35.0, 0.0, 10.0);
 }
 
-/// #33236: what a datum reference cannot be. An axis square to the face (Z on the top) has no
-/// line on it; the origin is the only reference, as a circle is; an axis takes a distance and
-/// the origin an offset; a datum takes no edge; an unknown axis is named.
 /// #34880 review: the origin stays where it is while a later Move carries the body, so a pattern
 /// of a hole placed from it starts from the hole as carried. A hole 5, -3 from the origin, the
 /// plate moved 10 mm along +x: the hole is at (15, -3), and a pattern 20 mm along +x puts its copy
@@ -464,6 +461,89 @@ fn datum_distances_keep_their_names_when_the_axes_change_places() {
     assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "x_gap"}))["value"], 5.0);
 }
 
+/// #34880 review: a pattern copies from where a turning Move took them a hole placed from the
+/// origin, a cone placed from the axes, and a hole placed from two edges alone, and its markers
+/// before OK are there too. The plate turned 90 degrees about Z puts the origin's hole (5, -3)
+/// at (3, 5), the cone 12 from the Y axis and 7 from the X axis at (-7, 12), and the hole 20 in
+/// from the right edge (x = 50) and 12 in from the back edge (y = 20), at (30, 8), at (-8, 30); a
+/// pattern 10 mm along +y copies them to (3, 15), (-7, 22) and (-8, 40).
+#[test]
+fn datum_and_edge_features_turned_by_a_move_are_patterned_from_there() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 70, "width": 40, "height": 10, "corner": [-20, -20, 0], "body_name": "Plate"}));
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 8, 10], "diameter": 5, "depth": 4, "name": "H", "references": [{"origin": true, "offset": [5, -3]}]}),
+    );
+    run(
+        &mut s,
+        "solid.cone",
+        json!({"base": [12, 7, 10], "axis": [0, 0, 1], "radius": 3, "top_radius": 1, "height": 5, "operation": "join", "name": "K", "references": [{"axis": "y", "distance": 12}, {"axis": "x", "distance": 7}]}),
+    );
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [30, 8, 10], "diameter": 5, "depth": 4, "name": "E", "references": [{"edge": [50, 10, 10], "distance": 20}, {"edge": [10, 20, 10], "distance": 12}]}),
+    );
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "angle": "90 deg"}));
+    let pattern = json!({"features": ["H", "K", "E"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 10, "name": "P"});
+    let markers = s.pattern_markers("solid.pattern.rectangular", &pattern).expect("the pattern's markers");
+    let shown = |x: f64, y: f64| markers.iter().any(|m| m.positions.iter().any(|p| (p.x - x).abs() < 1e-6 && (p.y - y).abs() < 1e-6));
+    for (x, y) in [(3.0, 15.0), (-8.0, 40.0)] {
+        assert!(shown(x, y), "a marker at ({x}, {y}): {:?}", markers.iter().map(|m| m.positions).collect::<Vec<_>>());
+    }
+    run(&mut s, "solid.pattern.rectangular", pattern);
+    for f in &s.doc.features {
+        assert!(s.model.result(f.id).is_some_and(|r| r.error.is_none()), "{}: {:?}", f.name, s.model.result(f.id).map(|r| &r.error));
+    }
+    for (x, y) in [(3.0, 5.0), (3.0, 15.0), (-8.0, 30.0), (-8.0, 40.0)] {
+        bore_at(&s, x, y, 10.0);
+    }
+    cone_at(&s, -7.0, 12.0);
+    cone_at(&s, -7.0, 22.0);
+}
+
+/// #34880 review: an edge reference saved without its name (older designs) beside an axis keeps
+/// each distance's parameter name when the two change places in an edit: the edge's name is
+/// found again from the model, the axis is keyed by what it is, so a parameter that read the
+/// edge's distance (5) still reads 5 after the swap.
+#[test]
+fn an_unnamed_edge_and_an_axis_keep_their_names_when_they_change_places() {
+    let mut s = plate();
+    run(&mut s, "solid.hole", referenced(json!([{"edge": [50, 20, 10], "distance": "5"}, {"axis": "x", "distance": "7"}])));
+    let id = s.doc.find_feature("H").unwrap().id;
+    if let Some(f) = s.doc_mut().feature_mut(id) {
+        f.edge_names = vec![String::new(), String::new()];
+    }
+    s.refresh();
+    let names = |s: &Session| {
+        let f = s.doc.find_feature("H").unwrap();
+        f.kind
+            .inputs()
+            .into_iter()
+            .zip(&f.param_names)
+            .filter(|((label, _, _), _)| *label == "Reference distance")
+            .map(|(_, name)| name.clone())
+            .collect::<Vec<_>>()
+    };
+    let original = names(&s);
+    let [edge_name, axis_name] = original.as_slice() else { panic!("expected two distances: {original:?}") };
+    run(&mut s, "parameters.add", json!({"name": "edge_gap", "expression": edge_name}));
+    let stored = match &s.doc.find_feature("H").unwrap().kind {
+        FeatureKind::Hole { references, .. } => serde_json::to_value(references).unwrap(),
+        _ => panic!("H is a hole"),
+    };
+    let reversed: Vec<Value> = stored.as_array().unwrap().iter().rev().cloned().collect();
+    run(&mut s, "timeline.edit", json!({"feature": "H", "set": {"references": reversed}}));
+    assert_eq!(names(&s), [axis_name.clone(), edge_name.clone()]);
+    assert_eq!(run(&mut s, "expr.evaluate", json!({"expression": "edge_gap"}))["value"], 5.0);
+    bore_at(&s, 45.0, 7.0, 10.0);
+}
+
+/// #33236: what a datum reference cannot be. An axis square to the face (Z on the top) has no
+/// line on it; the origin is the only reference, as a circle is; an axis takes a distance and
+/// the origin an offset; a datum takes no edge; an unknown axis is named.
 #[test]
 fn a_datum_reference_that_cannot_place_a_hole_is_refused() {
     let mut s = plate();

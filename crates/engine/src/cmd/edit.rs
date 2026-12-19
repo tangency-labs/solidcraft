@@ -2699,13 +2699,14 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         s.pending_joint_bases = pending_bases;
     }
+    // Every edit, with or without names: the command cannot send the frame back.
+    keep_datum_frames(&f.kind, &mut nf.kind);
     if set.get("param_names").is_none() {
         // Allocate before replacing the feature so even a name removed in this edit is still taken.
         if input_names_read_model(&f) || input_names_read_model(&nf) {
             s.flush_deferred_edits();
         }
         nf.param_names = matching_input_names(s, &f, &nf);
-        keep_datum_frames(&f.kind, &mut nf.kind);
         if nf.param_names.iter().any(String::is_empty) {
             for (slot, fresh) in nf.param_names.iter_mut().filter(|name| name.is_empty()).zip(s.doc.free_d_names()) {
                 *slot = fresh;
