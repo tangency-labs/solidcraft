@@ -16,7 +16,7 @@ use std::f64::consts::{FRAC_1_SQRT_2, PI, TAU};
 
 use cad_values::{Seg2, Vec2, Vec3};
 use solidcraft_doc::drawing::Drawing;
-use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, Resolved, ResolvedTolerance, TextPlace};
+use solidcraft_doc::drawing::dimension::{Dimension, DimensionKind, LabelKind, ModelPoint, Resolved, ResolvedTolerance, TextPlace};
 use solidcraft_doc::drawing::flat_ref::FlatRef;
 use solidcraft_doc::drawing::line_maths::{LineCoords, covers, side_of, spread_along};
 use solidcraft_doc::drawing::measure::LinearDirection;
@@ -134,6 +134,10 @@ pub struct ViewShape<'a> {
     /// (not turned): what a set moved off its place keeps off, so it never lands over another view or
     /// off the paper.
     pub neighbours: &'a [Aabb2],
+    /// Straight centre-mark and centreline strokes drawn on this view (view-local paper coordinates),
+    /// so linear dimensions anchored to a circle or hole centre start their extension lines a gap
+    /// past the end of the centre mark or centreline instead of from the centre.
+    pub centre_strokes: &'a [(Vec2, Vec2)],
 }
 
 /// Whether a dimension of `kind` is laid out from its view's lines ([`ViewShape::lines`]): an ordinate
@@ -423,7 +427,12 @@ pub(crate) fn laid_out(
         ordinate(&on, *direction, dimension.offset_mm, resolved, &outline, &set, stack_mm_for(text_height_mm), &mut drawn)?;
     } else {
         let edges = Edges { lines: shape.lines, turn, width_mm: LineKind::Visible.width_mm(group) };
-        for piece in pieces(dimension, resolved, &on, reach, edges, &set, text, text_height_mm)? {
+        let centre_strokes: Vec<(Vec2, Vec2)> = if matches!(dimension.kind, DimensionKind::Linear { .. }) && !shape.centre_strokes.is_empty() {
+            shape.centre_strokes.iter().map(|&(a, b)| (turn.back(a), turn.back(b))).collect()
+        } else {
+            Vec::new()
+        };
+        for piece in pieces(dimension, resolved, &on, &reach, &centre_strokes, edges, &set, text, text_height_mm)? {
             let piece = if in_paper { turn_piece(turn, rotation, piece) } else { piece };
             let swapped = piece.swapped;
             let layout = dim_layout_sized(&piece.frame, piece.at, &sizes, piece.text.half, piece.reach);
@@ -495,9 +504,9 @@ fn anchor_points(resolved: &Resolved, frame: &ViewFrame, turn: Turn, breaks: Opt
 /// stretch across the measuring direction through it that the flat's outline spans, so its
 /// extension line starts a gap past the outline as an edge's does, never drawn across the flat
 /// from the bend line inside it. A hole's or an edge's end starts from its point as before.
-fn flat_reach(on: &[Vec2], refs: [&FlatRef; 2], direction: LinearDirection, shape: ViewShape<'_>, turn: Turn) -> [Option<(Vec2, Vec2)>; 2] {
-    let (Some(&a), Some(&b)) = (on.first(), on.get(1)) else { return [None, None] };
-    let Some(coords) = LineCoords::forward(direction, b - a) else { return [None, None] };
+fn flat_reach(on: &[Vec2], refs: [&FlatRef; 2], direction: LinearDirection, shape: ViewShape<'_>, turn: Turn) -> [Vec<(Vec2, Vec2)>; 2] {
+    let (Some(&a), Some(&b)) = (on.first(), on.get(1)) else { return [Vec::new(), Vec::new()] };
+    let Some(coords) = LineCoords::forward(direction, b - a) else { return [Vec::new(), Vec::new()] };
     let lines: Vec<[Vec2; 2]> = Outline::of(shape, turn)
         .lines
         .iter()
@@ -507,16 +516,18 @@ fn flat_reach(on: &[Vec2], refs: [&FlatRef; 2], direction: LinearDirection, shap
         })
         .collect();
     let reach = |r: &FlatRef, p: Vec2| match r {
-        FlatRef::Bend { .. } => cad_geom::vec_geom::span_through(&lines, p, coords.normal).map(|[s, e]| (s, e)),
-        _ => None,
+        FlatRef::Bend { .. } => cad_geom::vec_geom::span_through(&lines, p, coords.normal).map(|[s, e]| (s, e)).into_iter().collect(),
+        _ => Vec::new(),
     };
     [reach(refs[0], a), reach(refs[1], b)]
 }
 
-/// Maps optional 3D edge-on reach segments onto the view's own 2D axes; a segment clipped by a view
-/// break falls back to `None` rather than failing the dimension.
-fn reach_segments(resolved: &Resolved, frame: &ViewFrame, turn: Turn, breaks: Option<&BreakMap>) -> [Option<(Vec2, Vec2)>; 2] {
-    resolved.reach.map(|seg| seg.and_then(|[a, b]| Some((point_on_view(a, frame, turn, breaks)?, point_on_view(b, frame, turn, breaks)?))))
+/// Maps optional 3D reach segments onto the view's own 2D axes; a segment clipped by a view break
+/// is skipped rather than failing the dimension.
+fn reach_segments(resolved: &Resolved, frame: &ViewFrame, turn: Turn, breaks: Option<&BreakMap>) -> [Vec<(Vec2, Vec2)>; 2] {
+    resolved.reach.each_ref().map(|segs| {
+        segs.iter().filter_map(|&[a, b]| Some((point_on_view(a, frame, turn, breaks)?, point_on_view(b, frame, turn, breaks)?))).collect()
+    })
 }
 
 /// The box of a text `half` in size centred on `centre` and running along `dir`, its corners as
@@ -643,16 +654,54 @@ fn merge_fonts(groups: impl IntoIterator<Item = Vec<Font>>) -> Vec<Font> {
     by_id.into_values().collect()
 }
 
+/// Expands a linear dimension endpoint's `reach` segment along `coords`'s extension-line axis with
+/// any straight segment in `segments` (an edge-on circular rim, a corner's incident edge, or a
+/// hole's centre mark/centreline) that runs square to `coords.unit` through `anchor`, so extension
+/// lines start a gap past the nearest outer end instead of running across the part.
+fn extend_reach(anchor: Vec2, coords: LineCoords, segments: &[(Vec2, Vec2)], existing: Option<(Vec2, Vec2)>) -> Option<(Vec2, Vec2)> {
+    if segments.is_empty() {
+        return existing;
+    }
+    let ta = coords.across(anchor);
+    let mut acc = existing.map(|(r0, r1)| {
+        let (t0, t1) = (coords.across(r0), coords.across(r1));
+        if t0 <= t1 { (r0, t0, r1, t1) } else { (r1, t1, r0, t0) }
+    });
+    for &(s0, s1) in segments {
+        let len = s0.dist(s1);
+        if len <= EPS || coords.along(s1 - s0).abs() > 1e-5 * len || coords.along(anchor - s0).abs() > 1e-3 {
+            continue;
+        }
+        let (t0, t1) = (coords.across(s0), coords.across(s1));
+        let (lo_p, lo_t, hi_p, hi_t) = if t0 <= t1 { (s0, t0, s1, t1) } else { (s1, t1, s0, t0) };
+        if ta < lo_t - 1e-3 || ta > hi_t + 1e-3 {
+            continue;
+        }
+        acc = Some(match acc {
+            Some((a_p, a_t, b_p, b_t)) => {
+                let (min_p, min_t) = if lo_t < a_t { (lo_p, lo_t) } else { (a_p, a_t) };
+                let (max_p, max_t) = if hi_t > b_t { (hi_p, hi_t) } else { (b_p, b_t) };
+                (min_p, min_t, max_p, max_t)
+            }
+            None => (lo_p, lo_t, hi_p, hi_t),
+        });
+    }
+    acc.map(|(lo, _, hi, _)| (lo, hi))
+}
+
 /// What `dimension` lays out, from what it measures on paper (`on`, as [`Resolved::points`] orders
 /// them), a member's text set by `set` and its own by `text`, its texts `cap_mm` high (a baseline
 /// set's lines stand apart by it). A linear dimension's extension lines reach along a rim seen edge-on
-/// (`reach`), else along a visible edge of its view in line with them (`edges`), as a length, chain or
-/// baseline dimension's do.
+/// or a corner's edge (`reach`) and, from a hole's centre, past its centre mark or line
+/// (`centre_strokes`); else along a visible edge of its view in line with them (`edges`), as a length,
+/// chain or baseline dimension's do.
+#[allow(clippy::too_many_arguments)]
 fn pieces(
     dimension: &Dimension,
     resolved: &Resolved,
     on: &[Vec2],
-    reach: [Option<(Vec2, Vec2)>; 2],
+    reach: &[Vec<(Vec2, Vec2)>; 2],
+    centre_strokes: &[(Vec2, Vec2)],
     edges: Edges<'_>,
     set: &impl Fn(Option<&str>) -> Text,
     text: &dyn Fn() -> Text,
@@ -660,16 +709,23 @@ fn pieces(
 ) -> Option<Vec<Piece>> {
     let (offset, place) = (dimension.offset_mm, &dimension.text);
     match (&dimension.kind, on) {
-        (DimensionKind::Linear { direction, .. }, &[a, b]) => {
+        (DimensionKind::Linear { a: a_ref, b: b_ref, direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
-            // A rim seen edge-on first (#31612), else a visible edge in line (#32542).
-            let from = |p: Vec2, rim| square_reach(&coords, rim).or_else(|| square_reach(&coords, edges.reach(p, coords.normal)));
-            let reach = [from(a, reach[0]), from(b, reach[1])];
+            // A rim seen edge-on or a corner's edge (#31612), past a hole's centre mark, else a
+            // visible edge in line (#32542).
+            let is_centre = |p: &ModelPoint| matches!(p, ModelPoint::Body(bp) if bp.centre);
+            let for_end = |anchor: Vec2, point: &ModelPoint, segs: &[(Vec2, Vec2)]| {
+                let r = extend_reach(anchor, coords, segs, None);
+                let r = if is_centre(point) { extend_reach(anchor, coords, centre_strokes, r) } else { r };
+                r.or_else(|| square_reach(&coords, edges.reach(anchor, coords.normal)))
+            };
+            let reach = [for_end(a, a_ref, &reach[0]), for_end(b, b_ref, &reach[1])];
             Some(vec![Piece { reach, ..linear(a, b, coords, offset, place, text()) }])
         }
         // A flat's bend line is reached past the flat's outline ([`flat_reach`]).
         (DimensionKind::FlatDistance { direction, .. }, &[a, b]) => {
             let coords = LineCoords::forward(*direction, b - a)?;
+            let reach = [reach[0].first().copied(), reach[1].first().copied()];
             Some(vec![Piece { reach, ..linear(a, b, coords, offset, place, text()) }])
         }
         (DimensionKind::Length { direction, .. } | DimensionKind::FlatLength { direction, .. }, &[a, b]) => {

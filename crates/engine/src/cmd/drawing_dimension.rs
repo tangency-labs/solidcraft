@@ -1848,7 +1848,7 @@ fn alone_on_sheet(
     let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, dimension.kind.flat_body().is_none(), INSPECT)
         .map_err(|why| Some(why.to_string()))?;
     let centre = on.centre;
-    // Its view's lines, as on the sheet: read only for a dimension laid out from them.
+    // Its view's lines and centre strokes, as on the sheet: read only for a dimension laid out from them.
     let drawn = if crate::drawing_dimension_paper::reads_view_lines(&dimension.kind) {
         crate::drawing_scene::view_shape_now(s, d, dimension.view)
     } else {

@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use solidcraft_engine::cmd::DrawingOutline;
 use solidcraft_engine::{
     doc::drawing::{
-        dimension::{EdgePick, RoundFace},
+        dimension::{EdgePick, ModelEdge, RoundFace},
         flat_ref::FlatRef,
     },
     drawing_dimension_paper::Turn,
@@ -157,6 +157,13 @@ impl Picked {
     pub(super) fn has_centre(&self, app: &SolveApp) -> bool {
         let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
         app.session.doc.edge_is_round(&app.session.model, &pick, &self.path)
+    }
+
+    /// The edge as a drawing's record names it, found on the model now: `None` when it isn't found
+    /// as one edge.
+    pub(super) fn reference(&self, app: &SolveApp) -> Option<ModelEdge> {
+        let pick = EdgePick::Index { body: self.body.clone(), index: self.index() };
+        app.session.doc.edge_reference(&app.session.model, &pick, &self.path).ok()
     }
 
     /// Its shape on the view's own axes, before the view's turn on the sheet: what
