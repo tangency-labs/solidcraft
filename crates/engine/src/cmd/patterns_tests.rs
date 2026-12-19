@@ -6898,6 +6898,33 @@ fn copies_of_a_tapped_hole_are_threaded() {
     assert_eq!(s.world_state().unwrap().threads.len(), 2, "the original hole's thread and its copy's");
 }
 
+/// #34820: a Through All tapped hole runs on past its plate across the edge of a post below,
+/// so its bore leaves only part of a cylinder in the post. Every copy of a circular pattern
+/// finds that partial wall and is threaded on it, whichever side of the hole the wall lies on;
+/// some copies used to be left unthreaded with a warning.
+#[test]
+fn a_through_all_tapped_hole_copy_threads_a_wall_that_is_part_of_a_cylinder() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 20, "name": "Post"}));
+    run(&mut s, "solid.box", json!({"length": 60, "width": 60, "height": 10, "corner": [-30, -30, 20], "name": "Plate"}));
+    run(&mut s, "solid.hole", json!({"position": [20, 0, 30], "thread": "M6", "name": "Tap"}));
+    let r = run(&mut s, "solid.pattern.circular", json!({"features": ["Tap"], "axis": "Z", "count": 4, "name": "Taps"}));
+    assert!(r["error"].is_null() && !r.to_string().contains("not threaded"), "{r}");
+    // Each hole is threaded in the plate (z 20..30) and in the post below it (z 0..20).
+    let st = s.world_state().unwrap();
+    let mut spots: Vec<(i64, i64, bool)> = st
+        .threads
+        .iter()
+        .map(|t| {
+            let low = (t.axis_point + t.axis * t.start).z.min((t.axis_point + t.axis * t.end).z);
+            (t.axis_point.x.round() as i64, t.axis_point.y.round() as i64, low < 19.0)
+        })
+        .collect();
+    spots.sort_unstable();
+    let want = [(-20, 0, false), (-20, 0, true), (0, -20, false), (0, -20, true), (0, 20, false), (0, 20, true), (20, 0, false), (20, 0, true)];
+    assert_eq!(spots, want, "every hole's thread in the plate and in the post");
+}
+
 /// #27215: a tapped hole drilled over a bore that is already there removes nothing, and says so.
 /// A thread depth longer than that bore's wall threads the whole wall and says so too (#30844).
 #[test]
