@@ -5191,14 +5191,16 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
     use crate::browser::{Row, Spec, is_open, node_row, toggle};
     let mut joints: Vec<(u64, String, JointKind, bool, Option<Constraint>)> =
         app.session.doc.assembly.joints.iter().map(|j| (j.id, j.name.clone(), j.kind, j.suppressed, j.constraint)).collect();
+    let mut origins: Vec<String> = app.session.doc.assembly.origins.iter().map(|o| o.name.clone()).collect();
     app.tree.picked_joints.retain(|p| joints.iter().any(|j| j.0 == *p));
     // A search keeps the joints that match (the folder's eye stays the folder's own), from every
     // level: the subassemblies' Joints rows aren't drawn while searching.
     let searching = app.tree.search.on();
     if let Some(hits) = app.tree.search.hits() {
         joints.retain(|j| hits.joint(j.0));
+        origins.retain(|name| hits.joint_origin(name));
     }
-    if joints.is_empty() {
+    if joints.is_empty() && origins.is_empty() {
         return None;
     }
     // Otherwise it lists the design's own joints; a subassembly lists the joints inside it. The
@@ -5244,6 +5246,8 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
     let mut dialog: Option<Dialog> = None;
     let mut hovered = None;
     let hidden = joint_eye_note(folder_shown);
+    // A match on an origin alone does not bring unrelated motion links into the search.
+    let links = if searching && joints.is_empty() { Vec::new() } else { link_rows(&app.session) };
     for (id, name, kind, suppressed, constraint) in joints {
         let visible = app.session.joint_visible(id);
         let selected = app.tree.picked_joints.contains(&id);
@@ -5302,9 +5306,9 @@ pub fn browser_joints(app: &mut SolveApp, rows: &mut crate::ui_kit::browser::Row
             crate::context_menu::open_for(app, at, crate::context_menu::Target::Joint { id });
         }
     }
+    crate::browser::joint_origin_rows(app, rows, depth + 1, origins, hidden.as_deref());
     // Then a row per motion link (Motion Link, Gear, Rack and Pinion, Screw and Cam): the links
     // were only ever in `joint.list`, so they could not be seen, changed or deleted here (#6825).
-    let links = link_rows(&app.session);
     let n = app.session.doc.assembly.links.len();
     app.tree.picked_links.retain(|i| *i < n);
     for (index, label, icon, tip) in links {
@@ -5771,18 +5775,7 @@ mod pick_tests;
 /// Is a named joint origin's triad drawn: its occurrence shown (with its parents), and the
 /// Joints folder shown in the design and on that placement. Hidden hardware keeps no triad.
 pub fn origin_drawn(s: &Session, name: &str) -> bool {
-    let Some(o) = s.doc.assembly.origins.iter().find(|o| o.name == name) else { return false };
-    if s.folder_hidden("c0/joints") {
-        return false;
-    }
-    if o.origin.occurrence == 0 {
-        return true;
-    }
-    let Some(occ) = s.doc.occurrences.iter().find(|x| x.id == o.origin.occurrence) else { return false };
-    // The origin's own placement, not its component's first one (copies hide separately).
-    let mut path = s.doc.first_path(occ.parent);
-    path.push(occ.id);
-    s.occurrence_visible(&path) && !s.folder_hidden(&format!("{}/joints", Session::folder_scope(&path)))
+    s.joint_origin_drawn(name)
 }
 
 /// Named joint origins in the viewport: a small triad where each sits.
@@ -5800,7 +5793,9 @@ pub fn origins(app: &SolveApp, painter: &egui::Painter, proj: &Proj) {
                 painter.line_segment([c, tip], Stroke::new(2.0, col));
             }
         }
-        painter.circle(c, 4.5, t.panel, Stroke::new(1.5, t.text));
+        let picked = app.session.selection.iter().any(|s| matches!(s, Sel::JointOrigin { name: n } if *n == name));
+        let rim = if picked { Stroke::new(2.5, t.sel_edge) } else { Stroke::new(1.5, t.text) };
+        painter.circle(c, 4.5, t.panel, rim);
     }
 }
 
