@@ -1014,7 +1014,9 @@ const COPIES_IN_A_QUIET_FRAME: usize = 3;
 /// Where a joint tried alone puts the parts, worked out on a copy of the design alone, is where a
 /// copy of the session with those values stored and solved has them, to the last bit, and the
 /// values the solve leaves are the same: on a rail with a cross slide, the same with the rail's
-/// offset an expression, and a four-bar, whose loop the solve closes again.
+/// offset an expression, then with limits on the rail that a value tried past them is held to, then
+/// with the cross slide's value an expression that a value tried for it goes back to, and a
+/// four-bar, whose loop the solve closes again.
 #[test]
 fn a_joint_tried_alone_places_the_design_as_a_copy_of_the_session_does() {
     use std::collections::BTreeMap;
@@ -1048,6 +1050,16 @@ fn a_joint_tried_alone_places_the_design_as_a_copy_of_the_session_does() {
     check(&s, &slides);
     run(&mut s, "parameters.add", json!({"name": "gap", "expression": "1.5 mm"}));
     run(&mut s, "joint.edit", json!({"joint": "Rail", "offset": "gap"}));
+    check(&s, &slides);
+    // Limits on the rail, which has an expression: a value tried past them is held to them.
+    run(&mut s, "joint.limits", json!({"joint": "Rail", "min": -2, "max": 2}));
+    check(&s, &slides);
+    // The cross slide's value set by an expression (as a captured position sets one): a value tried
+    // for it goes back to the expression's.
+    for j in s.doc_mut().assembly.joints.iter_mut().filter(|j| j.name == "Cross") {
+        j.exprs.set_value(0, Some("gap * 4".into()));
+    }
+    super::resolve_uncaptured(&mut s, solidcraft_doc::joints::Analysis::Placement);
     check(&s, &slides);
     let (s, _, _) = four_bar();
     let turns: [&[(&str, Vec<f64>)]; 3] = [&[("Crank", vec![0.3])], &[("Crank", vec![-1.1])], &[("Rocker", vec![0.2])]];
