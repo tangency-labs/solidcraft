@@ -74,8 +74,76 @@ pub fn stamp(path: &str) -> Option<FileStamp> {
 }
 
 /// The file at `path` is not the one stamped `known`: something else wrote it since. A file that
-/// is gone counts as unchanged (saving puts it back and replaces nobody's work).
+/// is gone counts as unchanged (saving puts it back and replaces nobody's work). A file rewritten
+/// in place by this process only to add its own caches keeps the content it replaced known, so an
+/// open tab still holding those replaced bytes stays in sync while a tab holding an older version
+/// is still warned.
 pub fn changed_since(path: &str, known: &FileStamp) -> bool {
+    differs(path, known) && after_cache_rewrites(path, known).is_none_or(|after| differs(path, &after))
+}
+
+struct CacheRewrite {
+    path: PathBuf,
+    from: [u8; 32],
+    after: FileStamp,
+}
+
+/// This process's own rewrites of a design's caches: the canonical file path, the digest of the
+/// bytes replaced, and the stamp of the file written. A design that holds the replaced bytes is
+/// still the one on disk, without colliding across separate files that started with equal bytes.
+static CACHE_REWRITES: std::sync::Mutex<Vec<CacheRewrite>> = std::sync::Mutex::new(Vec::new());
+
+const MAX_CACHE_REWRITES: usize = 4096;
+
+fn rewrite_key(path: &Path) -> PathBuf {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        let raw = path.to_string_lossy();
+        if crate::vfs::check(&raw).is_ok()
+            && let Ok(full) = crate::vfs::canonicalize(&raw)
+        {
+            return full;
+        }
+        std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        path.to_path_buf()
+    }
+}
+
+/// A cache-only rewrite replaced the file at `path` holding `before` with the one stamped `after`.
+pub fn note_cache_rewrite(path: &Path, before: &[u8], after: FileStamp) {
+    let from = solidcraft_format::container::sha256(before);
+    if after.sha256 == Some(from) {
+        return;
+    }
+    let key = rewrite_key(path);
+    let mut rewrites = CACHE_REWRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    rewrites.retain(|entry| entry.path != key || entry.from != from);
+    if rewrites.len() >= MAX_CACHE_REWRITES {
+        rewrites.remove(0);
+    }
+    rewrites.push(CacheRewrite { path: key, from, after });
+}
+
+/// The stamp of the file at `path` after this process's cache rewrites of the one stamped `known`.
+fn after_cache_rewrites(path: &str, known: &FileStamp) -> Option<FileStamp> {
+    let mut at = known.sha256;
+    let key = rewrite_key(Path::new(path));
+    let rewrites = CACHE_REWRITES.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut found = None;
+    for _ in 0..rewrites.len() {
+        let Some(entry) = rewrites.iter().find(|entry| entry.path == key && Some(entry.from) == at) else {
+            break;
+        };
+        found = Some(entry.after);
+        at = entry.after.sha256;
+    }
+    found
+}
+
+fn differs(path: &str, known: &FileStamp) -> bool {
     if cfg!(target_arch = "wasm32") {
         return false;
     }

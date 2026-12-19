@@ -313,6 +313,26 @@ impl Writer {
         self.zip.raw_copy_file(file).map_err(invalid)?;
         Ok(true)
     }
+
+    /// Copy `name` verbatim from `reader` (same stored/deflated payload, CRC-32, and metadata)
+    /// without re-encoding or changing its bytes.
+    pub fn copy_raw<R: Read + Seek>(&mut self, reader: &mut Reader<R>, name: &str) -> Result<(), FormatError> {
+        if self.limits.cancelled.is_some_and(|cancelled| cancelled()) {
+            return Err(FormatError::Cancelled);
+        }
+        let file = reader.zip.by_name(name).map_err(invalid)?;
+        let size = usize::try_from(file.size()).map_err(|_| invalid("part too large"))?;
+        if size > (self.limits.part_limit)(name) {
+            return Err(invalid("part too large"));
+        }
+        if self.names.contains(name) {
+            return Ok(());
+        }
+        self.expanded = self.expanded_with(size)?;
+        self.names.insert(name.to_owned());
+        self.zip.raw_copy_file(file).map_err(invalid)?;
+        Ok(())
+    }
 }
 
 /// Whether `part` reads back as exactly `bytes`, to its end, which is where its CRC-32 is checked:
