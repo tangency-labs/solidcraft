@@ -84,6 +84,38 @@ fn surface_lies_on(k: &Kernel, b: &Brep, face: FaceId, locus: &Implicit) -> Resu
     }
 }
 
+/// How many points along an edge [`on_within_tolerance`] measures.
+const SAMPLES: u32 = 32;
+
+/// Whether points along `edge` (its ends and [`SAMPLES`] spans between) all lie within its
+/// tolerance (at least the part's zone tolerance) of both `plane` and `locus`.
+fn on_within_tolerance(
+    k: &Kernel,
+    b: &Brep,
+    edge: crate::topology::EdgeId,
+    plane: &Implicit,
+    locus: &Implicit,
+) -> Result<bool> {
+    let tolerance =
+        b.edge(edge)?
+            .tolerance
+            .max(tol::brep_zone_tol_3d(k, b, SmallTopoType::default()));
+    if !(tolerance > 0.0 && tolerance.is_finite()) {
+        return Ok(false);
+    }
+    let Some(curve) = edge::evaluation_curve(b, edge)? else {
+        return Ok(false);
+    };
+    let interval = b.edge(edge)?.interval;
+    for i in 0..=SAMPLES {
+        let p = curve.evaluate_point(k, interval.evaluate(f64::from(i) / f64::from(SAMPLES)))?;
+        if plane.distance(p) > tolerance || locus.distance(p) > tolerance {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Prove each trimmed edge lies on the cross-section and travels monotonically
 /// around it. The closed edge chain must cover one turn, also for a split circle.
 fn full_circle(
@@ -110,7 +142,12 @@ fn full_circle(
         let CurveKind::BSpline(net) = curve.kind() else {
             return Ok(false);
         };
-        if !curve_lies_on(net, &plane)? || !curve_lies_on(net, locus)? {
+        // proved on the circle's plane and the support where the edge's spline is exactly on
+        // them, else measured there to within the edge's tolerance: a boolean's intersection
+        // edge (a cylinder's rim cut by a cone) is a fitted spline that is no exact circle,
+        // and the circle it stands for is its support's to that tolerance
+        let proved = curve_lies_on(net, &plane)? && curve_lies_on(net, locus)?;
+        if !proved && !on_within_tolerance(k, b, edge, &plane, locus)? {
             return Ok(false);
         }
         let (a, z) = edge_vertices(b, edge)?;
