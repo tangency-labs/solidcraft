@@ -456,7 +456,7 @@ pub fn bezier_hull_area_sign(curves: &[(&NurbsCurve, bool)]) -> Option<bool> {
                 .collect();
             hull = hull.min((spread(&s) * spread(&t) / dd).hi);
         }
-        let turns = ((p + 1) / 2) as f64;
+        let turns = p.div_ceil(2) as f64;
         slack = slack + Ivl::from(turns) * Ivl::from(hull);
     }
     let area = polygon + Ivl::new(-slack.hi, slack.hi);
@@ -764,13 +764,23 @@ mod tests {
         let (mut pw, mut u) = (Vec::new(), vec![0.0; 3]);
         for i in 0..pieces {
             let a = 2.0 * half * i as f64;
-            let (w, m) = (half.cos(), r / half.cos());
-            pw.extend([r * a.cos(), r * a.sin(), 0.0, 1.0]);
-            pw.extend([m * (a + half).cos() * w, m * (a + half).sin() * w, 0.0, w]);
-            u.extend(if i + 1 < pieces { [(i + 1) as f64; 2].to_vec() } else { vec![pieces as f64; 3] });
+            let (cos, sin) = (crate::math::det::cos, crate::math::det::sin);
+            let (w, m) = (cos(half), r / cos(half));
+            pw.extend([r * cos(a), r * sin(a), 0.0, 1.0]);
+            pw.extend([m * cos(a + half) * w, m * sin(a + half) * w, 0.0, w]);
+            u.extend(if i + 1 < pieces {
+                [(i + 1) as f64; 2].to_vec()
+            } else {
+                vec![pieces as f64; 3]
+            });
         }
         pw.extend([r, 0.0, 0.0, 1.0]);
-        NurbsCurve { p: 2, n: 2 * pieces + 1, u, pw }
+        NurbsCurve {
+            p: 2,
+            n: 2 * pieces + 1,
+            u,
+            pw,
+        }
     }
 
     /// The control polygons decide a square and a circle of eight Bézier pieces both ways,

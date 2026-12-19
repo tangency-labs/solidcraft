@@ -2762,16 +2762,15 @@ fn redistribute_inner_loops(
             )?;
             (b.vertex(v)?.point, b.vertex(v)?.tolerance)
         };
-        let (new_outer_box, kept_outer_box) = match boxes {
-            Some(both) => both,
-            None => {
-                let both = (
-                    new_face_outer_box(k, b, face, new_face, missing_new)?,
-                    new_face_outer_box(k, b, new_face, face, missing_original)?,
-                );
-                boxes = Some(both);
-                both
-            }
+        let (new_outer_box, kept_outer_box) = if let Some(both) = boxes {
+            both
+        } else {
+            let both = (
+                new_face_outer_box(k, b, face, new_face, missing_new)?,
+                new_face_outer_box(k, b, new_face, face, missing_original)?,
+            );
+            boxes = Some(both);
+            both
         };
         // (WR-527) no move - the test point is outside the new face's outer loop
         // box, even at the retry tolerance below
