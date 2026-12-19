@@ -3733,7 +3733,7 @@
   "settings.msaa_reset": "{setting}: {requested}× tidak didukung oleh perangkat grafis ini; sekarang menjadi {reset}× (didukung: {supported}).",
   "settings.msaa_unsupported": "Tidak didukung oleh perangkat grafis ini",
   "settings.reference_geometry_through_bodies": "Tampilkan geometri referensi menembus bodi",
-  "settings.reference_geometry_through_bodies_help": "Gambar kontur sketsa tidak aktif dan bidang datum di atas bodi yang diarsir",
+  "settings.reference_geometry_through_bodies_help": "Gambar bidang, sumbu, dan titik datum di atas bodi yang diarsir (sketsa yang ditampilkan selalu digambar di atasnya)",
   "settings.reset_intro": "Pengaturan ini tidak berfungsi di komputer ini dan akan mencegah SolidCraft dimulai, sehingga diubah:",
   "settings.reset_title": "Pengaturan diubah",
   "settings.supersampling_note": "Menggambar tampilan pada resolusi lebih tinggi lalu menyaringnya turun: tepi, garis, dan grid lebih halus pada layar di bawah 4K. Membutuhkan waktu GPU: sekitar 2,25× piksel pada 1,5× dan 4× pada 2×.",

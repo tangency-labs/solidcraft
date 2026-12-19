@@ -3733,7 +3733,7 @@
   "settings.msaa_reset": "{setting}: {requested}× tidak disokong oleh peranti grafik ini; kini {reset}× (disokong: {supported}).",
   "settings.msaa_unsupported": "Tidak disokong oleh peranti grafik ini",
   "settings.reference_geometry_through_bodies": "Papar geometri rujukan menembusi jasad",
-  "settings.reference_geometry_through_bodies_help": "Lukis kontur lakaran tidak aktif dan satah datum di atas jasad berbayang",
+  "settings.reference_geometry_through_bodies_help": "Lukis satah, paksi dan titik datum di atas jasad berbayang (lakaran yang dipaparkan sentiasa dilukis di atasnya)",
   "settings.reset_intro": "Tetapan ini menghalang SolidCraft bermula pada komputer ini, jadi telah diubah:",
   "settings.reset_title": "Tetapan telah diubah",
   "settings.supersampling_note": "Lukis pada resolusi tinggi, kemudian kecilkan: tepi, garis dan grid lebih licin pada skrin bawah 4K. Lebih masa GPU: kira-kira 2.25× piksel pada 1.5× dan 4× pada 2×.",

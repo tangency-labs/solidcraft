@@ -309,6 +309,26 @@ pub fn reach_past(b: &Body, end: solidcore_record::Vec3, toward: solidcore_recor
         .map_err(|e| crate::KernelError::Invalid(format!("how far the body runs past its end can't be measured: {e}")))
 }
 
+/// The turn (radians, in (-PI/2, PI/2]) about `axis` that makes a direction square to `axis`
+/// (with normal `face_normal`) parallel to `line`: solidcore's, its refusal as kernel-api's
+/// [`solidcraft_kernel_api::measure::ParallelTurnError`], case for case.
+///
+/// # Errors
+/// [`solidcraft_kernel_api::measure::ParallelTurnError`], see its variants.
+pub fn turn_to_parallel(
+    axis: [f64; 3],
+    face_normal: [f64; 3],
+    line: [f64; 3],
+) -> std::result::Result<f64, solidcraft_kernel_api::measure::ParallelTurnError> {
+    use solidcore_ops::measure::ParallelTurnError as Ops;
+    use solidcraft_kernel_api::measure::ParallelTurnError as Api;
+    solidcore_ops::measure::turn_to_parallel(axis, face_normal, line).map_err(|e| match e {
+        Ops::NotASide => Api::NotASide,
+        Ops::NotALine => Api::NotALine,
+        Ops::AlongAxis => Api::AlongAxis,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -582,15 +602,14 @@ mod tests {
         assert_eq!(copy.clone().solid_id(), id, "a clone shares the id");
     }
 
-    /// Pair contact uses exact geometry even inside the former meshing margin. Batch contact
-    /// still runs the mesh test inside that margin and skips it for distant tools.
+    /// Contact tests mesh neither body: clearly apart bodies are told from their exact boxes, and
+    /// a pair just past the contact gap from its exact faces.
     #[test]
     fn meets_rejects_apart_bodies_without_meshing() {
         let a = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap().keeping_meshes();
         let far = crate::box_solid(Vec3::new(50.0, 0.0, 0.0), Vec3::new(60.0, 10.0, 10.0)).unwrap().keeping_meshes();
-        // Size is ~17.32, so `tol = size * 1e-4 ≈ 0.00173`, `gap = 2 * tol ≈ 0.00346`, and
-        // `gap + 2 * tol ≈ 0.00693`. A 0.005 gap exceeds the reach but is inside the
-        // chord margin used by the batch query.
+        // Size is ~17.32, so `tol = size * 1e-4 ≈ 0.00173` and `gap = 2 * tol ≈ 0.00346`: boxes
+        // 0.005 apart do not touch.
         let near_chord = crate::box_solid(Vec3::new(10.005, 0.0, 0.0), Vec3::new(20.005, 10.0, 10.0)).unwrap().keeping_meshes();
         let touching = crate::box_solid(Vec3::new(10.0, 0.0, 0.0), Vec3::new(20.0, 10.0, 10.0)).unwrap().keeping_meshes();
         assert!(!a.meets(&far).unwrap());
@@ -598,12 +617,13 @@ mod tests {
         assert_eq!(a.cached_mesh_count(), 0);
         assert_eq!(far.cached_mesh_count(), 0);
         assert!(!a.meets(&near_chord).unwrap());
+        assert_eq!(a.cached_mesh_count(), 0, "a contact is decided on the exact faces");
         assert!(a.meets(&touching).unwrap());
         assert_eq!(a.cached_mesh_count(), 0);
         assert_eq!(near_chord.cached_mesh_count(), 0);
         assert_eq!(touching.cached_mesh_count(), 0);
         assert_eq!(a.meets_each(&[near_chord]).unwrap(), vec![false]);
-        assert!(a.cached_mesh_count() > 0, "the batch still meshes a pair inside the chord margin");
+        assert_eq!(a.cached_mesh_count(), 0, "the batch uses the same exact query as the pair");
         assert_eq!(a.meets_each(&[far, touching]).unwrap(), vec![false, true]);
     }
 

@@ -7,7 +7,7 @@ use cad_geom::loop_corner::{arc_between, circles_cross, moved_corner, opening_co
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::prelude::*;
 
-pub use solidcore_ops::prism::{symmetric_offset_intervals, symmetric_offset_probe_points};
+pub use solidcore_ops::prism::symmetric_offset_probe_points;
 
 use crate::body::Body;
 use crate::draft_corners::DraftCorner;
@@ -17,7 +17,7 @@ use crate::sweep_path::RailFit;
 use crate::{KernelError, Result};
 
 pub(crate) const MAX_SEGS: usize = 20_000;
-pub const BUILD_PARAMETER_LIMIT: f64 = 1e7;
+pub use solidcraft_kernel_api::op_values::{BUILD_PARAMETER_LIMIT, SEAM_ANGLE};
 
 pub(crate) fn build_parameter_in_range(x: f64) -> bool {
     x.is_finite() && x.abs() < BUILD_PARAMETER_LIMIT
@@ -528,9 +528,6 @@ pub fn wedge(corner: Vec3, size: Vec3, top_x: [f64; 2], top_z: [f64; 2]) -> Resu
         Body::from_record(record)
     })
 }
-
-/// Where primitives start their circles (radians from the frame's x axis).
-pub(crate) const SEAM_ANGLE: f64 = 0.6131;
 
 /// Cylinder with base centre `base`, axis direction `axis`, radius and height.
 pub fn cylinder(base: Vec3, axis: Vec3, radius: f64, height: f64) -> Result<Body> {
@@ -1942,7 +1939,7 @@ fn smlib_sweep(
     plane: &Plane,
     region: &Region2,
     path: &[PathSeg],
-    ctl: &crate::SweepControl,
+    ctl: &crate::SweepOptions,
     one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>,
 ) -> Result<Body> {
     ctl.check()?;
@@ -1981,13 +1978,13 @@ pub fn path_polyline(path: &[PathSeg]) -> Result<Vec<Vec3>> {
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
 /// the path; at sharp corners the walls meet in mitres. [`sweep_with`] with the default options.
 pub fn sweep(plane: &Plane, region: &Region2, path: &[PathSeg]) -> Result<Body> {
-    sweep_with(plane, region, path, &crate::SweepControl::default())
+    sweep_with(plane, region, path, &crate::SweepOptions::default())
 }
 
 /// Sweep a planar region along a chain of path segments, keeping the profile perpendicular to
 /// the path (at sharp corners the walls meet in mitres), with sweep options: a twist, an end
 /// scale, guide rails or an orientation direction place the profile at stations along the path.
-pub fn sweep_with(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &crate::SweepControl) -> Result<Body> {
+pub fn sweep_with(plane: &Plane, region: &Region2, path: &[PathSeg], ctl: &crate::SweepOptions) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "sweep_with");
     smlib_sweep(plane, region, path, ctl, None)
 }
@@ -2001,7 +1998,7 @@ pub fn sweep_whole_sides(
     plane: &Plane,
     region: &Region2,
     path: &[PathSeg],
-    ctl: &crate::SweepControl,
+    ctl: &crate::SweepOptions,
     one_curve: &dyn Fn(&Seg2, &Seg2) -> bool,
 ) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "sweep_whole_sides");
