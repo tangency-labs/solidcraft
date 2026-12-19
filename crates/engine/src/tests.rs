@@ -2818,10 +2818,19 @@ fn an_occurrence_given_a_bodys_name_says_it_is_a_body() {
     assert!(error.ends_with("no occurrence `Nothing`"), "{error}");
 }
 
-/// Common verbs recover the command in the same namespace, without executing an alias.
+/// Common verbs recover the command in the same namespace, and the design file's namespaces
+/// (`doc`, `document`, `file`) the same verb in a sibling one, without executing an alias.
 #[test]
 fn unknown_commands_suggest_equivalent_verbs_in_the_same_namespace() {
-    for (id, candidate) in [("note.create", "notes.add"), ("render.lights.create", "render.cameras.add"), ("create", "add"), (".create", ".add")] {
+    for (id, candidate) in [
+        ("note.create", "notes.add"),
+        ("render.lights.create", "render.cameras.add"),
+        ("create", "add"),
+        (".create", ".add"),
+        ("doc.", "file."),
+        ("doc.save", "file.open"),
+        ("doc.save", "view.save"),
+    ] {
         assert!(!crate::cmd::command_verb_alternative(id, candidate), "{id}: {candidate}");
     }
     let mut s = Session::default();
@@ -2833,6 +2842,12 @@ fn unknown_commands_suggest_equivalent_verbs_in_the_same_namespace() {
         ("parameters.create", "parameters.add"),
         ("render.lights.create", "render.lights.add"),
         ("render.lights.delete", "render.lights.remove"),
+        // The design file's namespaces: the same verb in a sibling namespace comes first.
+        ("doc.save", "file.save"),
+        ("document.save", "file.save"),
+        ("doc.export", "file.export"),
+        ("file.open", "doc.open"),
+        ("file.close", "document.close"),
     ] {
         let error = s.execute(id, &json!({})).unwrap_err();
         assert!(matches!(error, crate::EngineError::UnknownCommand(_)), "{id}: {error}");
