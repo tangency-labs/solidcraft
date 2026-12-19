@@ -301,7 +301,9 @@ pub(crate) fn retied_edge(b: &ModelBody, m: &Mesh, name: &str, found: Option<usi
     let j = edge_through(b, m, near).filter(|j| Some(*j) != found)?;
     let names = naming::edge_name_index(b);
     let current = names.names.get(j)?;
-    if old_numbered_cap_edge(b, name, current, near) {
+    // Only when the saved name locates no edge (`found` is `None`): a blend whose
+    // old name still finds an edge keeps that edge, so nothing that builds today moves.
+    if found.is_none() && old_numbered_cap_edge(b, name, current, near) {
         return Some(j);
     }
     if let Some(current) = without_face_ties(current) {
@@ -318,7 +320,8 @@ pub(crate) fn retied_edge(b: &ModelBody, m: &Mesh, name: &str, found: Option<usi
 
 /// Older offset cuts called both caps `top#k` and numbered their round wall too.
 /// The ordinal cannot select a cap: only an exact, unique edge at the saved pick can.
-/// Called only for a blend whose saved body has not moved.
+/// Called only for a blend whose saved body has not moved and whose saved name
+/// locates no edge, so a result that builds today never changes.
 fn old_numbered_cap_edge(b: &ModelBody, saved: &str, now: &str, near: Vec3) -> bool {
     let Some(parts) = numbered_edge_whole_faces(saved) else { return false };
     let [a, z] = parts.as_slice() else { return false };
