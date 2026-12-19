@@ -132,7 +132,7 @@ planes work as in Align from the model. It is one undo step, made with `occurren
 rims, too.
 
 **Move along the joint's free axes.** Select a face or a single assembly part, then choose
-**Assemble → Move**, or right-click the selected face and choose **Move**. Thick straight
+**Assemble → Move**, or right-click the selected face and choose **Move/Copy**. Thick straight
 arrows move along the allowed axes; circular arrows turn about them. Grounded parts, rigid
 joints, fixed coordinates and coordinates controlled by parameter expressions have no handle.
 The handles appear only after Move is started and disappear when Measure or another command
