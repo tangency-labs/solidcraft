@@ -2649,9 +2649,9 @@ mod tests {
         let (r, h) = (2.001_f64, 2.0);
         let x = (2.0 * r * h - h * h).sqrt();
         let a = 13.0 - x;
-        let q = (x * (r - h) + r * r * (x / r).asin()) / 2.0;
-        let removed =
-            2.0 * PI * (a * (r * x - q) + r * x * x / 2.0 + ((r - h).powi(3) - r.powi(3)) / 3.0);
+        let q = (x * (r - h) + r * r * det::atan2(x, r - h)) / 2.0;
+        let moment = r * x * x / 2.0 + (det::powi(r - h, 3) - det::powi(r, 3)) / 3.0;
+        let removed = 2.0 * PI * (a * (r * x - q) + moment);
         let case: Case = serde_json::from_value(json!({
             "name": "disc-round-too-tall",
             "steps": [
