@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use cad_geom::rigid::{convex_overlap, segments_along};
 use cad_values::{Vec2, Vec3};
 use serde_json::{Value, json};
 use solidcraft_doc::display_units::unit_scale;
@@ -30,7 +31,7 @@ use solidcraft_sketch::PaperFonts;
 
 use super::CommandSpec;
 use super::drawing_view::{check_drawn, drawn_warning};
-use crate::drawing_dimension_paper::{Drag, LineRole, NotDragged, SET_STEP_MM, TextDirection, dragged, paper_group};
+use crate::drawing_dimension_paper::{Drag, Layout, LineRole, NotDragged, OnPaper, SET_STEP_MM, TextDirection, dragged, paper_group};
 use crate::drawing_scene::{NO_PLACE, moved};
 use crate::drawing_view::Room;
 use crate::params::bad;
@@ -283,6 +284,8 @@ fn added(s: &mut Session, request: AddParams) -> Result<Value> {
         second_end: request.second_end.map(|style| style.0),
         choose_diameter,
         fit_sheet,
+        // A drag sets its offset itself.
+        clear_of_others: drag.is_none(),
     };
     let (mut dimension, _) = placed(s, &mut record, ADD, new)?.map_err(Refused::error)?;
     let id = dimension.id;
@@ -367,6 +370,9 @@ pub(crate) struct NewDimension {
     pub choose_diameter: bool,
     /// A radial, overall, chain or baseline dimension placed without a drag.
     pub fit_sheet: bool,
+    /// Whether, with no offset given, it steps out past the dimensions already on its view
+    /// ([`clear_offset`]).
+    pub clear_of_others: bool,
 }
 
 /// Why [`placed`] won't place a new dimension, as the command would say it.
@@ -390,7 +396,9 @@ impl Refused {
 /// a diameter when it is a whole circle, if left to the default; a linear, length or chain one,
 /// with no offset given, on the side away from what it measures. A single linear, radial or overall
 /// dimension, chain or baseline uses the other side if only that side fits in the drawing space.
-/// A chain or baseline can also move in closer. It is read on `record` itself,
+/// A chain or baseline can also move in closer. Asked to keep clear of the dimensions already on its
+/// view, one whose offset is its line's distance steps out past them ([`clear_offset`]). It is read on
+/// `record` itself,
 /// which is left as it was, on the session its view draws from, so on a view that draws its parts
 /// apart it measures them where the view draws them (#13048). One rule for every command that adds
 /// a dimension.
@@ -473,6 +481,13 @@ pub(crate) fn placed(
     {
         dimension.offset_mm = offset;
     }
+    if new.clear_of_others
+        && new.offset_mm.is_none()
+        && let Some(r) = read.first()
+        && let Some(offset) = clear_offset(s, record, &dimension, r, fit_sheet, cmd)
+    {
+        dimension.offset_mm = offset;
+    }
     Ok(Ok((dimension, read.into_iter().next())))
 }
 
@@ -480,36 +495,9 @@ pub(crate) fn placed(
 /// side first, then try a chain or baseline closer on each side, as for an ordinate set.
 /// A placement we cannot lay out leaves the default alone.
 fn fitting_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Resolved, cmd: &str) -> Option<f64> {
-    let sheet = crate::drawing_view::sheet(d, d.view(dimension.view)?.sheet, cmd).ok()?;
-    // Single linear dimensions also need to clear the title block.
-    let room = if matches!(dimension.kind, DimensionKind::Linear { .. }) {
-        Room::on(sheet, cmd).ok()?
-    } else {
-        Room { space: sheet.drawing_space().ok()?, block: None }
-    };
-    let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, dimension.kind.flat_body().is_none(), cmd).ok()?;
-    let fonts = PaperFonts::new(&d.font, &d.language, false);
+    let on_view = OnItsView::new(s, d, dimension, cmd)?;
     let text_height_mm = crate::drawing_dimension_paper::text_height_mm(d, dimension);
-    let fits = |dimension: &Dimension| {
-        let paper = paper_group(
-            dimension,
-            resolved,
-            &on.frame,
-            on.rotation,
-            on.breaks.as_ref(),
-            on.line_group,
-            d.dimension_ends(dimension),
-            TextDirection::of(d),
-            &fonts,
-            Default::default(),
-            text_height_mm,
-        )?;
-        let bounds = crate::drawing_scene::group_bounds(&paper.group, &paper.fonts);
-        if paper.pending || bounds.is_empty() {
-            return None;
-        }
-        Some(room.holds(&Aabb2 { min: bounds.min + on.centre, max: bounds.max + on.centre }))
-    };
+    let fits = |dimension: &Dimension| on_view.fits(dimension, resolved);
     if fits(dimension)? {
         return None;
     }
@@ -536,6 +524,204 @@ fn fitting_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Re
         }
     }
     None
+}
+
+/// A new dimension's view as its sheet draws it, for laying the dimension out where it might go: the
+/// view's place on its sheet, the room the dimension must stay in, and the drawing's lettering.
+struct OnItsView<'a> {
+    d: &'a Drawing,
+    on: crate::drawing_view::ViewOnSheet,
+    room: Room,
+    fonts: PaperFonts,
+}
+
+impl<'a> OnItsView<'a> {
+    /// `dimension`'s view of `d`: none when its view or sheet can't be read. A single linear
+    /// dimension's room keeps clear of the title block too.
+    fn new(s: &Session, d: &'a Drawing, dimension: &Dimension, cmd: &str) -> Option<OnItsView<'a>> {
+        let sheet = crate::drawing_view::sheet(d, d.view(dimension.view)?.sheet, cmd).ok()?;
+        let room = if matches!(dimension.kind, DimensionKind::Linear { .. }) {
+            Room::on(sheet, cmd).ok()?
+        } else {
+            Room { space: sheet.drawing_space().ok()?, block: None }
+        };
+        let on = crate::drawing_view::view_on_sheet(s, d, dimension.view, dimension.kind.flat_body().is_none(), cmd).ok()?;
+        Some(OnItsView { d, on, room, fonts: PaperFonts::new(&d.font, &d.language, false) })
+    }
+
+    /// `dimension`, read as `resolved`, laid out on the view as the sheet draws it, centred on the
+    /// view; an ordinate set keeps clear of `shape`. None when it has no place there, or while its
+    /// text waits for a font.
+    fn paper(&self, dimension: &Dimension, resolved: &Resolved, shape: crate::drawing_dimension_paper::ViewShape<'_>) -> Option<OnPaper> {
+        let on = &self.on;
+        let text_height_mm = crate::drawing_dimension_paper::text_height_mm(self.d, dimension);
+        let paper = paper_group(
+            dimension,
+            resolved,
+            &on.frame,
+            on.rotation,
+            on.breaks.as_ref(),
+            on.line_group,
+            self.d.dimension_ends(dimension),
+            TextDirection::of(self.d),
+            &self.fonts,
+            shape,
+            text_height_mm,
+        )?;
+        (!paper.pending).then_some(paper)
+    }
+
+    /// Whether `dimension`, read as `resolved`, lies inside the room on its sheet; none when it
+    /// can't be laid out.
+    fn fits(&self, dimension: &Dimension, resolved: &Resolved) -> Option<bool> {
+        let paper = self.paper(dimension, resolved, Default::default())?;
+        let bounds = crate::drawing_scene::group_bounds(&paper.group, &paper.fonts);
+        if bounds.is_empty() {
+            return None;
+        }
+        Some(self.room.holds(&Aabb2 { min: bounds.min + self.on.centre, max: bounds.max + self.on.centre }))
+    }
+}
+
+/// How many set spacings [`clear_offset`] steps a new dimension out, on each side, at most.
+const CLEAR_STEPS: u32 = 16;
+/// How many it steps out, on its own side, to get a line off a text it only crosses.
+const CROSSING_STEPS: u32 = 2;
+
+/// A new dimension's offset clear of the dimensions already on its view (#29387), or none when it is
+/// clear where it is, or when it finds no clear place (it stays where it is then). Only a dimension
+/// whose offset is its line's distance from what it measures moves: a linear, length, chain,
+/// baseline, ordinate, cylinder, silhouettes or faces one. It steps out a set's line spacing at its text height
+/// ([`crate::drawing_dimension_paper::stack_mm_for`]) at a time, as a baseline set's lines stand,
+/// until no text of it shares area with another's text, no dimension line of one runs along a text of
+/// the other, and none of its dimension lines runs nearer a parallel one of another's than its text
+/// height and a gap ([`clash`]). A line that only crosses a text ([`crossed`]) is stepped off where
+/// one of the first [`CROSSING_STEPS`] places is clear of that too, and otherwise left: a dimension
+/// doesn't go far for it, so Check Drawing may still list it. One that fits in its sheet's room must still fit there; one that keeps to it by
+/// default (`fit_sheet`) tries the other side when its own has no clear place that fits.
+fn clear_offset(s: &Session, d: &Drawing, dimension: &Dimension, resolved: &Resolved, fit_sheet: bool, cmd: &str) -> Option<f64> {
+    if !matches!(
+        dimension.kind,
+        DimensionKind::Linear { .. }
+            | DimensionKind::Length { .. }
+            | DimensionKind::Chain { .. }
+            | DimensionKind::Baseline { .. }
+            | DimensionKind::Ordinate { .. }
+            | DimensionKind::Cylinder { .. }
+            | DimensionKind::Silhouettes { .. }
+            | DimensionKind::Faces { .. }
+    ) {
+        return None;
+    }
+    let others: Vec<(u64, u64)> = d.dimensions.iter().filter(|o| o.view == dimension.view && o.id != dimension.id).map(|o| (o.id, o.view)).collect();
+    if others.is_empty() {
+        return None;
+    }
+    let on_view = OnItsView::new(s, d, dimension, cmd)?;
+    let read = crate::drawing_view::ViewSessions::new(s).read_on(d, &others, solidcraft_doc::Document::resolve_dimensions).ok()?;
+    if read.len() != others.len() {
+        return None;
+    }
+    // An ordinate set keeps clear of what its view draws, as on the sheet: read only for one.
+    let is_ordinate = |o: &Dimension| matches!(o.kind, DimensionKind::Ordinate { .. });
+    let ordinate = is_ordinate(dimension) || d.dimensions.iter().any(|o| o.view == dimension.view && is_ordinate(o));
+    let drawn = if ordinate { crate::drawing_scene::view_shape_now(s, d, dimension.view) } else { None };
+    let shape = crate::drawing_scene::ShapeNow::shape(drawn.as_ref());
+    let shape_of = |o: &Dimension| if is_ordinate(o) { shape } else { Default::default() };
+    let taken: Vec<Layout> = others
+        .iter()
+        .zip(&read)
+        .filter_map(|((id, _), r)| {
+            let other = d.dimension(*id)?;
+            Some(on_view.paper(other, r, shape_of(other))?.layout)
+        })
+        .collect();
+    // Two parallel lines stand at least a text set above the lower one apart.
+    let apart = crate::drawing_dimension_paper::text_height_mm(d, dimension) + crate::drawing_dimension_paper::GAP_MM;
+    // Whether it is clear of every clash, and, when `crossings` count, of every crossed text too.
+    let clear = |dimension: &Dimension, crossings: bool| {
+        let laid = on_view.paper(dimension, resolved, shape_of(dimension))?.layout;
+        Some(!taken.iter().any(|other| clash(&laid, other, apart) || (crossings && crossed(&laid, other))))
+    };
+    if clear(dimension, true)? {
+        return None;
+    }
+    // Kept to its sheet's room when it fits there now: a step never takes it out. One that doesn't
+    // fit now only moves clear of the others. A place that can't be laid out isn't clear.
+    let keep_in_room = on_view.fits(dimension, resolved) == Some(true);
+    let mut candidate = dimension.clone();
+    let mut clear_at = |offset: f64, crossings: bool| {
+        candidate.offset_mm = offset;
+        clear(&candidate, crossings) == Some(true) && (!keep_in_room || on_view.fits(&candidate, resolved) == Some(true))
+    };
+    let offset = dimension.offset_mm;
+    let step = crate::drawing_dimension_paper::stack_mm_for(crate::drawing_dimension_paper::text_height_mm(d, dimension));
+    let side = if offset < 0.0 { -1.0 } else { 1.0 };
+    let near = (1..=CROSSING_STEPS).map(|k| side * (offset.abs() + step * f64::from(k))).find(|&at| clear_at(at, true));
+    if near.is_some() || clear(dimension, false)? {
+        return near;
+    }
+    // Only one that keeps to its sheet's room by default turns to the other side, as [`fitting_offset`] does.
+    let sides: &[f64] = if fit_sheet && keep_in_room { &[1.0, -1.0] } else { &[1.0] };
+    for turn in sides {
+        let first = if *turn > 0.0 { 1 } else { 0 };
+        for k in first..=CLEAR_STEPS {
+            let at = side * turn * (offset.abs() + step * f64::from(k));
+            if clear_at(at, false) {
+                return Some(at);
+            }
+        }
+    }
+    None
+}
+
+/// How far into one another two parts of a layout must reach to clash, in paper mm: less is contact.
+pub(super) const CLASH_MM: f64 = 1e-3;
+/// How near a dimension line passes a text it runs on, in paper mm: nearer is on it, as a line along
+/// the foot of a text is.
+pub(super) const TOUCH_MM: f64 = 0.25;
+
+/// Whether layout `a`, a new dimension's, clashes with layout `b`, both on one view: a text of one shares area with a
+/// text of the other, a dimension line of one runs along a text of the other on it or touching it, or
+/// parallel dimension lines of the two run nearer than `apart` beside each other for more than a
+/// point. An ordinate set, which has no dimension line, also clashes where a line of the other runs
+/// over one of its numbers: they all step out past it together. Any other crossing of a line or a
+/// text, and extension lines, are left to whoever placed them: stepping out seldom clears one.
+fn clash(a: &Layout, b: &Layout, apart: f64) -> bool {
+    let dimension_lines = |l: &Layout| -> Vec<[Vec2; 2]> {
+        l.lines.iter().filter(|(role, _)| *role == LineRole::Dimension).flat_map(|(_, line)| segments(line)).collect()
+    };
+    let (a_lines, b_lines) = (dimension_lines(a), dimension_lines(b));
+    let texts_meet = a.text_boxes.iter().any(|t| b.text_boxes.iter().any(|o| convex_overlap(t, o, CLASH_MM)));
+    // A text box's first side is its foot, along its text.
+    let along = |l: &[Vec2; 2], t: &[Vec2; 4]| runs_on(l, t) && segments_along([t[0], t[1]], *l, apart, CLASH_MM);
+    let on_texts = |lines: &[[Vec2; 2]], texts: &[[Vec2; 4]]| lines.iter().any(|l| texts.iter().any(|t| along(l, t)));
+    let beside = a_lines.iter().any(|l| b_lines.iter().any(|o| segments_along(*l, *o, apart - CLASH_MM, CLASH_MM)));
+    let on_numbers = a_lines.is_empty() && b_lines.iter().any(|l| a.text_boxes.iter().any(|t| runs_on(l, t)));
+    texts_meet || on_texts(&a_lines, &b.text_boxes) || on_texts(&b_lines, &a.text_boxes) || beside || on_numbers
+}
+
+/// Whether a dimension line of layout `a` or `b` runs on a text of the other, at whatever angle: what
+/// Check Drawing lists, so placement gets off it too where a short step can.
+fn crossed(a: &Layout, b: &Layout) -> bool {
+    let on = |lines: &Layout, texts: &Layout| {
+        let mut pieces = lines.lines.iter().filter(|(role, _)| *role == LineRole::Dimension).flat_map(|(_, line)| segments(line));
+        pieces.any(|piece| texts.text_boxes.iter().any(|t| runs_on(&piece, t)))
+    };
+    on(a, b) || on(b, a)
+}
+
+/// The straight pieces of `line`, each by its ends.
+pub(super) fn segments(line: &[Vec2]) -> impl Iterator<Item = [Vec2; 2]> + '_ {
+    line.windows(2).filter_map(|w| match w {
+        [p, q] => Some([*p, *q]),
+        _ => None,
+    })
+}
+
+/// Whether the piece of line `line` passes over the text box `text` or within [`TOUCH_MM`] of it.
+pub(super) fn runs_on(line: &[Vec2; 2], text: &[Vec2; 4]) -> bool {
+    convex_overlap(line, text, -TOUCH_MM)
 }
 
 fn repair(s: &mut Session, p: &Value) -> Result<Value> {

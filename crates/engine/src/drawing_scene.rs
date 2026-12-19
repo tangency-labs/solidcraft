@@ -409,6 +409,9 @@ pub struct SheetScene {
     pub sketches: Vec<SketchState>,
     /// Sheet-owned fills, by drawing-global id.
     pub fills: Vec<FillState>,
+    /// The dimension lines of each dimension in the scene, on the sheet, by its id: its extension
+    /// lines aren't among them.
+    pub dimension_lines: BTreeMap<u64, Vec<Vec<Vec2>>>,
     /// Each note of a view on the sheet, by view and id, then each note on the sheet, by id.
     pub notes: Vec<NoteState>,
     /// Centre annotations omitted and why.
@@ -476,6 +479,9 @@ pub struct SheetView {
     pub tables: Vec<TableState>,
     /// Each revision tag on the sheet, in the drawing's order, as it last was.
     pub tags: Vec<TagState>,
+    /// The dimension lines of each dimension in the scene, on the sheet, by its id, as they were last
+    /// drawn: its extension lines aren't among them.
+    pub dimension_lines: BTreeMap<u64, Vec<Vec<Vec2>>>,
     /// A title block's, a dimension's, a note's, a balloon's or a table's text waits for the search for a font to fall back to: the
     /// page extracts again on its next tick, and the text is set once the search has answered.
     pub waiting_for_fonts: bool,
@@ -1087,6 +1093,7 @@ fn built_sheet(
     let sketches = std::mem::take(&mut assembly.sketches);
     let tags = std::mem::take(&mut assembly.tags);
     let annotation_failures = std::mem::take(&mut assembly.annotation_failures);
+    let dimension_lines = std::mem::take(&mut assembly.dimension_lines);
     let (scene, views, objects, dimensions, notes, balloons) = assembly.finish()?;
     // Drawn at once, so nothing is as it last was.
     let out_of_date = Vec::new();
@@ -1124,6 +1131,7 @@ fn built_sheet(
         drawn: owned,
         sketches,
         fills,
+        dimension_lines,
     };
     Ok(BuiltSheet { scene, recorded })
 }
@@ -1239,6 +1247,7 @@ pub fn as_shown(s: &mut Session, d: &Drawing, sheet: u64) -> Result<SheetScene> 
         drawn,
         sketches: shown.sketches,
         fills: shown.fills,
+        dimension_lines: shown.dimension_lines,
     })
 }
 
@@ -2797,6 +2806,8 @@ struct Assembly {
     notes: Vec<NoteState>,
     annotation_failures: Vec<AnnotationFailure>,
     gap_obstacles: solidcraft_feature_drawing::drawing_centre_mark::GapObstacles,
+    /// The dimension lines of each dimension that joined, on the sheet ([`SheetScene::dimension_lines`]).
+    dimension_lines: BTreeMap<u64, Vec<Vec<Vec2>>>,
     balloons: Vec<BalloonState>,
     tags: Vec<TagState>,
     sketches: Vec<SketchState>,
@@ -2860,6 +2871,9 @@ impl Assembly {
                                 }));
                             }
                             self.gap_obstacles.boxes.extend(one.layout.text_boxes.iter().map(|corners| corners.map(|p| p + centre)));
+                            let on_sheet = one.layout.lines.iter().filter(|(role, _)| *role == crate::drawing_dimension_paper::LineRole::Dimension);
+                            self.dimension_lines
+                                .insert(one.dimension, on_sheet.map(|(_, line)| line.iter().map(|p| *p + centre).collect()).collect());
                         }
                         self.objects.extend(SheetObject::on_paper(one.dimension, one.kind, bounds_mm, None).map(banded(DrawnFor::View)));
                     }
@@ -3289,6 +3303,7 @@ fn assemble<D: Borrow<Drawn>>(
         fills,
         annotation_failures: Vec::new(),
         gap_obstacles: Default::default(),
+        dimension_lines: Default::default(),
     };
     let views: Vec<(u64, Vec2, D)> = views.collect();
     // Only when the sheet's views would exceed `MAX_RECORDS` do we decimate over-sampled polyline
@@ -4476,7 +4491,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
     let (stale_dimensions, stale_notes, stale_balloons) = (of(ObjectKind::Dimension), of(ObjectKind::Note), of(ObjectKind::Balloon));
     let waiting_for_fonts = pending || handed_back || !cache.waiting_dimensions(&d, &on, &state, &lettering, revision).is_empty();
     let inputs = cache.inputs(&d, record, &on);
-    let (scene, views, objects, dimensions, notes_drawn, balloons, table_states, tags, sketches, fills, annotation_failures, generation) =
+    let (scene, views, objects, dimensions, notes_drawn, balloons, table_states, tags, sketches, fills, annotation_failures, lines, generation) =
         match cache.last.take() {
             // Text set while a font was looked for can differ with the same cells and faces.
             Some(last)
@@ -4509,6 +4524,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                     answer.sketches,
                     answer.fills,
                     answer.annotation_failures,
+                    answer.dimension_lines,
                     answer.generation,
                 )
             }
@@ -4542,6 +4558,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                 let sketches = std::mem::take(&mut assembly.sketches);
                 let tags = std::mem::take(&mut assembly.tags);
                 let annotation_failures = std::mem::take(&mut assembly.annotation_failures);
+                let lines = std::mem::take(&mut assembly.dimension_lines);
                 let (scene, views, objects, dimensions, notes, balloons) = assembly.finish()?;
                 let generation = GENERATION.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
                 (
@@ -4556,6 +4573,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
                     sketches,
                     fills,
                     annotation_failures,
+                    lines,
                     generation,
                 )
             }
@@ -4581,6 +4599,7 @@ pub fn extract(s: &mut Session, sheet: u64) -> Result<SheetView> {
         stale_sketches,
         fills,
         stale_fills,
+        dimension_lines: lines,
         pictures,
         drawing_pictures,
     };
