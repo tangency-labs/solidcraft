@@ -12,7 +12,7 @@ fn refused(s: &mut Session, p: Value) -> String {
 
 fn weld(s: &mut Session, id: u64, number: u32, settings: WeldSettings) {
     settings.validate().unwrap();
-    s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol: None, symbol_place: None });
+    s.doc_mut().welds.push(WeldRecord { id, number, label: None, settings, symbol: None, symbol_place: None, suppressed: false });
 }
 
 /// A fillet on both sides of its joint, five 40 mm elements a side, with every manufacturing field
@@ -372,4 +372,28 @@ fn the_status_is_filled_when_asked_for_and_filters_the_list() {
 
 fn run_command(s: &mut Session, cmd: &str, p: Value) -> Value {
     s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
+}
+
+/// A suppressed weld says suppressed and why in the default export, without building anything
+/// (#29599): the shop's list does not show a weld that is not on the part as standing.
+#[test]
+fn a_suppressed_weld_says_suppressed_in_the_default_export() {
+    let mut s = Session::default();
+    weld(&mut s, 1, 1, spot());
+    weld(&mut s, 2, 2, spot());
+    s.doc_mut().welds[1].suppressed = true;
+    let before = s.doc.clone();
+
+    let plain = run(&mut s, json!({}));
+    let list: Value = serde_json::from_str(plain["text"].as_str().unwrap()).unwrap();
+    let welds = list["welds"].as_array().unwrap();
+    let of = |id: u64| welds.iter().find(|w| w["id"] == id).unwrap();
+    assert_eq!(of(1)["status"], Value::Null, "a weld that stands keeps no status unless asked: {list}");
+    assert_eq!(of(2)["status"], "suppressed", "{list}");
+    assert_eq!(of(2)["status_reason"], "W2 is suppressed", "{list}");
+
+    let only = run(&mut s, json!({"statuses": ["suppressed"]}));
+    assert_eq!(only["welds"], 1, "{only}");
+
+    assert_eq!(s.doc, before, "nothing saved");
 }

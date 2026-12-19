@@ -97,7 +97,8 @@ impl Beads {
         let mut taken: BTreeSet<String> = base.bodies.iter().map(|b| b.name.clone()).chain(base.reserved_body_names.iter().cloned()).collect();
         let mut shown = Vec::new();
         let mut built = BTreeMap::new();
-        for record in &doc.welds {
+        // A suppressed weld adds no bead (#24180 W36).
+        for record in doc.welds.iter().filter(|w| !w.suppressed) {
             let read = parts_read(record, base);
             // a notice naming a part the weld found itself (a spot's upper sheet) is kept only
             // while that part keeps its name (CodeRabbit on #29090)
