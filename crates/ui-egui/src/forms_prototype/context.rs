@@ -464,6 +464,21 @@ pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
     json!({"bodies":app.forms_prototype.context.entries.len(),"isolated":isolated(app),"ghosts":app.forms_prototype.context.ghosts.len(),"ghost_bounds":ghost_bounds,"busy":busy(app),"ready":complete(app),"error":app.forms_prototype.context.error})
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Tests: wait for the context and its ghosts to be built (see [`super::wait_for_workers`]).
+pub(super) fn wait_for_worker(app: &mut SolveApp) {
+    let state = &mut app.forms_prototype.context;
+    if let Some((_, ghosts)) = state.ghost_job.as_mut() {
+        super::wait_for_answer(ghosts);
+    }
+    if let Some(pending) = state.pending.as_mut() {
+        super::wait_for_answer(&mut pending.done);
+    }
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(super) fn in_flight(app: &SolveApp) -> bool {
+    app.forms_prototype.context.pending.is_some() || app.forms_prototype.context.ghost_job.is_some()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
