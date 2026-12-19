@@ -6494,7 +6494,7 @@ fn fit_up_notices_have_words_fitwords() {
 }
 
 /// Two square posts on a plate, a fillet a3 all around both picked by one foot edge each: a
-/// joint of several parts, which the curved builder takes.
+/// joint of several parts, which the curved builder can take (when told to take every one).
 fn two_posts_all_around() -> ([Body; 3], WeldSettings) {
     let plate = block([-60.0, -40.0, -8.0], [60.0, 40.0, 0.0]);
     let posts = [block([-40.0, -10.0, 0.0], [-20.0, 10.0, 40.0]), block([20.0, -10.0, 0.0], [40.0, 10.0, 40.0])];
@@ -6511,48 +6511,14 @@ fn two_posts_all_around() -> ([Body; 3], WeldSettings) {
     ([one, two, plate], s)
 }
 
-/// Item 25 (bead coverage): a bead along half a picked edge covers half of it and leaves it
-/// bare; a bead along all of it does not.
+/// Curved beads chosen up front from the picks (Alexander, 19 Dec night): a rod coped onto a tube,
+/// picked by its foot, goes to the curved builder before any build, leaning or square; a ring
+/// round a rod on a plate and box posts picked by straight edges stay the current builder's
+/// (curvedchosen).
 #[test]
-fn a_bead_along_half_its_edge_leaves_it_bare_coverage() {
-    let ([one, _, plate], _) = two_posts_all_around();
-    let parts = [("one", &one), ("plate", &plate)];
-    let foot = edge_where(&one, |q| q[2].abs() < 1e-9 && (q[1] + 10.0).abs() < 1e-9);
-    let lines = super::curved::stretches(&parts, &[(0, foot)]);
-    let all = super::curved::length(&lines);
-    assert!((all - 20.0).abs() < 1e-6, "{all}");
-    let half = super::curved::held(&[block([-40.0, -13.0, 0.0], [-30.0, -10.0, 3.0])], &lines);
-    assert!((half - 10.0).abs() < 1.0 && super::curved::bare(all, half), "{half}");
-    let whole = super::curved::held(&[block([-40.0, -13.0, 0.0], [-20.0, -10.0, 3.0])], &lines);
-    assert!(!super::curved::bare(all, whole), "{whole}");
-}
-
-/// Item 25 (Alexander, 18 Dec): a fillet the current builder refuses, or lays leaving part of its
-/// joint bare, is built by the curved builder; one the current builder lays whole stays its own
-/// (curvedfallback).
-#[test]
-fn a_fillet_the_current_builder_leaves_bare_is_built_curved_curvedfallback() {
-    use super::curved::{Chosen, instead_of};
-    let ([one, two, plate], s) = two_posts_all_around();
-    let parts = [("one", &one), ("two", &two), ("plate", &plate)];
-    let refused = instead_of(&s, &parts, None, Err(WeldBuildRefusal::Picks("refused here")));
-    assert!(matches!(&refused, Ok(Chosen::Curved(b)) if !b.bodies.is_empty()), "a refusal goes to the curved builder");
-    // one short bead on the first post's picked side: the joint all around is mostly bare
-    let short = super::BuiltWeld { bodies: vec![block([-40.0, -13.0, 0.0], [-30.0, -10.0, 3.0])], notices: Vec::new() };
-    assert!(matches!(instead_of(&s, &parts, None, Ok((short, None))), Ok(Chosen::Curved(_))), "a bare joint goes to the curved builder");
-    // beads all round both posts: they stay
-    let whole = super::build_weld_with(&s, &parts, true).unwrap();
-    assert!(matches!(instead_of(&s, &parts, None, Ok((whole, None))), Ok(Chosen::Current(..))), "a whole joint stays");
-}
-
-/// Item 25 (Alexander, 18 Dec): a rod r6 leaning at 30° on a tube r20, coped to sit on it: their
-/// faces open to about 150° at the toe, past the 135° stop, so the curved builder goes first and
-/// builds it; square on the tube they open at most about 110° and the current builder keeps its
-/// go (tubepast135).
-#[test]
-fn a_tube_on_a_tube_past_135_goes_to_the_curved_builder_first_tubepast135() {
+fn the_curved_builder_is_chosen_from_the_picks_curvedchosen() {
     let tube = solidcraft_kernel::cylinder([-80.0, 0.0, 0.0].into(), [1.0, 0.0, 0.0].into(), 20.0, 160.0).unwrap();
-    let weld = |degrees: f64| {
+    for degrees in [30.0_f64, 90.0] {
         let (s, c) = degrees.to_radians().det_sin_cos();
         let rod = solidcraft_kernel::cylinder([0.0; 3].into(), [c, 0.0, s].into(), 6.0, 60.0).unwrap();
         let rod = solidcraft_kernel::boolean(&rod, &tube, BoolOp::Cut).unwrap().unwrap();
@@ -6563,15 +6529,16 @@ fn a_tube_on_a_tube_past_135_goes_to_the_curved_builder_first_tubepast135() {
             .map(|i| edge_pick("rod", i, [edges[i].1[0].x, edges[i].1[0].y, edges[i].1[0].z]))
             .collect();
         assert!(!picks.is_empty(), "{degrees}: no foot");
-        (rod, saved("fillet", &[("a", 3.0)], vec![("line", picks)], |_| ()))
-    };
-    let (rod, s) = weld(30.0);
-    let parts = [("rod", &rod), ("tube", &tube)];
-    assert!(super::curved::tube_past_fillet_stop(&s, &parts), "30°: past 135 at the toe");
-    let first = super::curved::first(&s, &parts, None).unwrap();
-    assert!(first.is_some_and(|b| !b.bodies.is_empty()), "30°: the curved builder's bead");
-    let (rod, s) = weld(90.0);
-    assert!(!super::curved::tube_past_fillet_stop(&s, &[("rod", &rod), ("tube", &tube)]), "90°: within 135");
+        let s = saved("fillet", &[("a", 3.0)], vec![("line", picks)], |_| ());
+        assert!(super::curved::chosen(&s, &[("rod", &rod), ("tube", &tube)]), "{degrees}°: a cope's foot is curved");
+    }
+    let plate = block([-20.0, -20.0, -8.0], [20.0, 20.0, 0.0]);
+    let rod = solidcraft_kernel::cylinder([0.0; 3].into(), [0.0, 0.0, 1.0].into(), 6.0, 30.0).unwrap();
+    let foot = edge_where(&rod, |q| q[2].abs() < 1e-9);
+    let ring = saved("fillet", &[("a", 3.0)], vec![("line", vec![edge_pick("rod", foot, [6.0, 0.0, 0.0])])], |_| ());
+    assert!(!super::curved::chosen(&ring, &[("rod", &rod), ("plate", &plate)]), "a ring stays the current builder's");
+    let ([one, two, plate], s) = two_posts_all_around();
+    assert!(!super::curved::chosen(&s, &[("one", &one), ("two", &two), ("plate", &plate)]), "straight edges stay the current builder's");
 }
 
 /// Item 18 (Test_Frame's round tube on a box section's rounded edge, picked by its faces): the

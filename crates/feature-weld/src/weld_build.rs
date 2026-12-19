@@ -643,11 +643,11 @@ pub fn build_saving_start(settings: &mut WeldSettings, parts: &[(&str, &Body)]) 
 
 /// [`build_weld`], and the `start` pick a fillet's intermittent lengths chose afresh.
 fn build(settings: &WeldSettings, parts: &[(&str, &Body)]) -> Result<(BuiltWeld, Option<WeldPick>)> {
-    build_with(settings, parts, None, curved::on())
+    build_with(settings, parts, None, false)
 }
 
-/// [`build`], for an open weld editor's `task`, with the joints the curved bead builder takes
-/// ([`curved`]) built by it where `curved`. A fillet's beads are kept out of the parts
+/// [`build`], for an open weld editor's `task`: the joints [`curved::chosen`] gives the curved bead
+/// builder are built by it, and with `curved` every joint it can take at all (tests). A fillet's beads are kept out of the parts
 /// ([`out_of_parts`]) and, with `merge_crossing`, those that cross are one ([`crossings_joined`]).
 fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask>, curved: bool) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let (mut built, start) = build_any(settings, parts, task, curved)?;
@@ -1885,7 +1885,8 @@ fn facing_across(body: &Body, faces: &[usize], q: [f64; 3], reach: f64) -> Optio
 /// [`build_with`] once a weld on both sides apart is split: the weld on `parts` as they are.
 fn build_parts(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask>, curved: bool) -> Result<(BuiltWeld, Option<WeldPick>)> {
     let s = settings;
-    if curved && let Some(joint) = curved::joint(s, parts, task) {
+    // chosen up front from the picks: never the current builder first and then this one
+    if (curved || curved::chosen(s, parts)) && let Some(joint) = curved::joint(s, parts, task) {
         return Ok((curved::build(s, parts, &joint, task)?, None));
     }
     let level = level(s);
@@ -1894,17 +1895,7 @@ fn build_parts(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&W
     let mut passes_done = false;
     let mut built = match s.weld_type.as_str() {
         "fillet" => {
-            // (with the curved builder first, it has had its go above; a tube on a tube opening
-            // past 135° goes to it first anyway, item 25)
-            if !curved && let Some(built) = curved::first(s, parts, task)? {
-                return Ok((built, None));
-            }
-            let current = fillet(s, parts, level);
-            let chosen = if curved { current.map(|(b, c)| curved::Chosen::Current(b, c)) } else { curved::instead_of(s, parts, task, current) };
-            let (mut built, chosen) = match chosen? {
-                curved::Chosen::Current(built, chosen) => (built, chosen),
-                curved::Chosen::Curved(built) => return Ok((built, None)),
-            };
+            let (mut built, chosen) = fillet(s, parts, level)?;
             larger_than_parts(s, parts, &mut built);
             start = chosen;
             passes_done = fillet_passes(s, parts, &mut built)?;
