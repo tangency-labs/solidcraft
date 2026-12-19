@@ -81,7 +81,7 @@
     "ui.drawing_template.saved": "Kaydedilmiş şablon {path}",
     "ui.drawing_template.stay": "Görünümler oldukları yerde kalır.",
     "ui.drawing_template.unchanged": "Bu teknik resim zaten bu şablonu kullanıyor.",
-    "ui.fillet_keep_edges_not_yet": "Değişken, kiriş genişlikli veya eğrilik yuvarlatmaları, azaltılmış ya da konik yarıçap veya aynı anda birkaç kenar için henüz değil: bunlar şimdilik kenarın ötesine yuvarlanır.",
+    "ui.fillet_keep_edges_not_yet": "Değişken, kiriş genişlikli veya eğrilik yuvarlatmaları ya da azaltılmış veya konik yarıçap için henüz değil: bunlar şimdilik kenarın ötesine yuvarlanır.",
     "ui.fillet_keep_edges_tip": "Kenarının yanındaki bir yüzden büyük bir yuvarlatma o yüzün uzak kenarında biter, böylece kenar ve ötesindeki yüz oldukları yerde kalır. Kapalıyken: yuvarlatma kenarın ötesine yuvarlanır ve onu yutar; bu seçenekten önceki yuvarlatmalar gibi.",
     "ui.midsurface.build": "Bu çifti oluştur",
     "ui.midsurface.carry_holes": "Delikleri tut",

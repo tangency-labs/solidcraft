@@ -106,8 +106,8 @@ fn recorded_stepped_wall() -> Body {
     Body::from_record(&record, true).unwrap().0
 }
 
-/// The overflow trimmed at its crease (docs/generic-blend.md section 3.4), as a round of
-/// several is: the round on the continued faces, centred on x = y = 20 - r, is trimmed at
+/// The overflow trimmed at its crease (docs/generic-blend.md section 3.4), as a round rolling
+/// past is: the round on the continued faces, centred on x = y = 20 - r, is trimmed at
 /// its crease with the wall's inner face x = 16. Each section z in (-40, 2) loses the square
 /// [16, 20] x [20 - r, 20] less the disc's part in it,
 /// A(r) = 4 r - int_{r - 4}^{r} sqrt(r^2 - t^2) dt, over the wall's 42.
@@ -152,11 +152,13 @@ fn the_recorded_wall_s_round_past_the_wall_overflows() {
 }
 
 /// Both rounds past the ledge's 3 mm on the record body (solidcraft#12342, case 2): the wall's
-/// round is trimmed at its crease ([`trimmed_at_its_crease`]) and the ledge's takes its whole
-/// corner over its 10 mm, the part of it under the wall taken off by the wall's round above.
-/// The two take material in z apart, so their volumes add. It failed with status 1001: the
-/// wall's foot edge on the ledge's top (x = 20, z = -40) was imprinted, then split by the
-/// ledge round's end arc, and only one piece kept the imprinted edge. On the record body it
+/// round keeps the back face's inner edge ([`keeping_the_inner_edge`]), as it does alone, now
+/// that rounds of several edges keep the edges past their faces too (solidcraft#30568; before,
+/// a round of several was trimmed at its crease, [`trimmed_at_its_crease`]), and the ledge's
+/// takes its whole corner over its 10 mm. The two take material in z apart (the wall's over
+/// z in (-40, 2), the ledge's below z = -40), so their volumes add. It failed with status
+/// 1001: the wall's foot edge on the ledge's top (x = 20, z = -40) was imprinted, then split by
+/// the ledge round's end arc, and only one piece kept the imprinted edge. On the record body it
 /// was the piece past the arc, so the piece from the wall's rail to the arc, which fences the
 /// ledge's top from what the wall's round takes off, was not imprinted: the trim took every
 /// face. The same L made from boxes kept the other piece and built.
@@ -171,7 +173,7 @@ fn the_recorded_wall_and_ledge_past_the_ledge_build() {
         assert!(report.is_valid(), "r {r}: {report}");
         let v = volume(&b);
         let ledge = (1.0 - std::f64::consts::FRAC_PI_4) * r * r * 10.0;
-        let want = trimmed_at_its_crease(r) - ledge;
+        let want = keeping_the_inner_edge(r) - ledge;
         assert!((v - want).abs() <= 1e-9 * v, "r {r}: {v} against {want}");
     }
 }

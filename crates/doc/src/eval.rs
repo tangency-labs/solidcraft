@@ -33548,7 +33548,7 @@ fn eval_feature(
         eval_feature_kind(doc, vals, f, st, warning, import_report, repair, heal, prepared_meshes, prepared_import, previous_import, history, sources)
     };
     // Rolled past only where keeping the edges changed what the kernel did: where none of its
-    // blends kept edges (a round of several edges rolls past whatever is asked), the blends
+    // blends kept edges (no round was bigger than a face beside it), the blends
     // rolling past are the ones that just failed, step for step, and fail the same way.
     let kept = forced || overflow_scope.as_ref().is_some_and(kernel::FilletOverflowScope::kept_edges);
     // (a cancelled evaluation stops the retry at the kernel's next check, as it stopped the first)

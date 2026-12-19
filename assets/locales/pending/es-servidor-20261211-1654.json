@@ -15,7 +15,7 @@
     "ui.drawing_export.lines": "Colores de línea",
     "ui.drawing_export.lines_black": "Todo en negro",
     "ui.drawing_export.lines_kinds": "Según el tipo de línea",
-    "ui.fillet_keep_edges_not_yet": "Aún no disponible para redondeos variables, por longitud de cuerda o de curvatura continua, con radio reducido o cónico, ni para varias aristas a la vez: por ahora, esos pasan más allá de la arista.",
+    "ui.fillet_keep_edges_not_yet": "Aún no disponible para redondeos variables, por longitud de cuerda o de curvatura continua, ni con radio reducido o cónico: por ahora, esos pasan más allá de la arista.",
     "ui.sheet_page.colour.white_one_ink": "Blanco, una sola tinta",
     "ui.sheet_page.lines.centre": "Color de las líneas de eje",
     "ui.sheet_page.lines.help": "Se usa en las hojas blancas y oscuras y en los archivos exportados e impresos. Un tema puede definir sus propios colores; los tuyos tienen prioridad. Restablecer recupera los del tema.",

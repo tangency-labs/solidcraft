@@ -422,8 +422,8 @@ pub struct BlendOptions {
     pub input_checked: bool,
 }
 
-/// What a lone constant round bigger than a face beside its edge does at that face's far
-/// edge (#30466, `docs/generic-blend.md` section 3.4).
+/// What a constant round bigger than a face beside its edge does at that face's far edge
+/// (#30466; of several rounds, #30568; `docs/generic-blend.md` section 3.4).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum EdgeOverflow {
     /// The round keeps the far edge: the ball stays tangent to the other face and passes
@@ -1334,8 +1334,11 @@ struct ConcaveTrim {
     auto_turn_asked: std::cell::Cell<bool>,
     /// A session of the blend came to a Turn corner ([`FilletSession::met_a_turn`]).
     met_a_turn: std::cell::Cell<bool>,
-    /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
+    /// Rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
     keep_edges: bool,
+    /// A session of the blend kept such an edge, its round ending on the body's outline
+    /// ([`FilletSession::kept_edges_on_outline`]).
+    kept: std::cell::Cell<bool>,
 }
 
 impl ConcaveTrim {
@@ -1352,6 +1355,7 @@ impl ConcaveTrim {
             auto_turn_asked: std::cell::Cell::new(false),
             met_a_turn: std::cell::Cell::new(false),
             keep_edges: true,
+            kept: std::cell::Cell::new(false),
         }
     }
 
@@ -1726,6 +1730,9 @@ fn pass_on(
         // [`blend_session`]'s retry
         if s.took_concave_overflow_trim() {
             p.trim.taken.set(true);
+        }
+        if s.kept_edges_on_outline() {
+            p.trim.kept.set(true);
         }
         if s.auto_turn_asked() {
             p.trim.auto_turn_asked.set(true);
@@ -5159,14 +5166,9 @@ fn blend_session(
         }
         ran?
     };
-    // A round asked alone keeps the edges past a face it is bigger than (#30466); a round
-    // overflowing beside others is built first on its own (overflow first), and keeping its
-    // edges there can leave the others no corner to meet it in: those roll past, as before.
-    let overflow = if edges.len() == 1 {
-        options.edge_overflow
-    } else {
-        EdgeOverflow::RollPast
-    };
+    // A round keeps the edges past a face it is bigger than (#30466), alone or beside others
+    // (#30568), as the blend asks.
+    let overflow = options.edge_overflow;
     if overflow == EdgeOverflow::KeepEdges {
         EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
     }
@@ -5183,6 +5185,23 @@ fn blend_session(
             crossing.clear();
             crate::attempts::run("ops.session.untrimmed_retry", || {
                 run(crossing, &ConcaveTrim::with(false).overflowing(overflow))
+            })
+        }
+        // Rounds of several edges that kept an edge past a face and then failed: built again
+        // rolling past, as such a blend was built before it kept edges (#30568), so keeping
+        // them never refuses a blend that built. (A lone round's failure is its caller's to
+        // retry: SolidCraft's Fillet rolls past then and says so.)
+        Err(e)
+            if edges.len() > 1
+                && trim.kept.get()
+                && !matches!(e, Error::Cancelled | Error::OutOfFuel { .. }) =>
+        {
+            crossing.clear();
+            crate::attempts::run("ops.session.rolled_past_retry", || {
+                run(
+                    crossing,
+                    &ConcaveTrim::on().overflowing(EdgeOverflow::RollPast),
+                )
             })
         }
         other => other,

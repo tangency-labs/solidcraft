@@ -915,7 +915,7 @@
     "ui.fillet_drop_missing_edges": "Vypustit chybějící hrany a použít",
     "ui.fillet_flip_sides": "Prohodit strany",
     "ui.fillet_flip_sides_tip": "Prohodí, která plocha dostane Vzdálenost 1 a Vzdálenost 2. Vzdálenost 1 začíná na ploše natočené víc nahoru.",
-    "ui.fillet_keep_edges_not_yet": "Zatím ne u proměnných zaoblení, zaoblení se šířkou tětivy nebo s řízenou křivostí, u zmenšeného nebo zužujícího se poloměru ani u několika hran najednou: ta zatím přejedou přes hranu.",
+    "ui.fillet_keep_edges_not_yet": "Zatím ne u proměnných zaoblení, zaoblení se šířkou tětivy nebo s řízenou křivostí ani u zmenšeného nebo zužujícího se poloměru: ta zatím přejedou přes hranu.",
     "ui.fillet_keep_edges_tip": "Zaoblení větší než plocha vedle hrany skončí na vzdálené hraně této plochy, takže hrana i plocha za ní zůstanou na místě. Vypnuto: zaoblení přejede přes hranu a pohltí ji, jako zaoblení vytvořená před touto volbou.",
     "ui.fillet_missing_edge": "Chybějící hrana v ({point})",
     "ui.fillet_missing_edges": "Uložené hrany, které už neexistují: {count}. Jsou červeně nahoře v seznamu Hrany. Odeberte je tam, nebo je všechny vypusťte a použijte.",

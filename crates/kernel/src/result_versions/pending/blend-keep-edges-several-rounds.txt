@@ -1,0 +1,1 @@
+blend: rounds of several edges bigger than a face beside them keep that face's far edge, as a lone round does (#30568)
