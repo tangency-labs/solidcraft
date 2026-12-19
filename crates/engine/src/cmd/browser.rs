@@ -2231,6 +2231,10 @@ fn view_save(s: &mut Session, p: &Value) -> Result<Value> {
     if !has_frame(c) {
         v.frame = s.doc.view_frame;
     }
+    // Saved for `view.apply` to go to, as Home is: a view it would refuse is not kept.
+    if !usable_camera(&camera_of(&v)) {
+        return Err(bad(cmd, "the camera's field of view must be 0 or more"));
+    }
     let n = s.doc.named_views.len();
     v.name = match str_(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
         Some(n) if n.chars().count() <= 128 => n.to_string(),
@@ -6203,6 +6207,22 @@ mod tests {
 
     /// The design keeps its own Home view (#19972): set from a camera, saved with the design,
     /// taken by `view.apply` home, undone in one step and reset to the iso view framing the model.
+    #[test]
+    fn a_named_view_the_camera_could_not_go_to_is_not_saved() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30}));
+        // A field of view below 0 is a camera `view.apply` refuses, so it is refused here, not listed.
+        let unusable = json!({"name": "Bad", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": -1}});
+        let why = s.execute("view.save", &unusable).unwrap_err().to_string();
+        assert!(why.contains("field of view"), "{why}");
+        assert!(s.doc.named_views.is_empty(), "nothing was saved");
+        let ok = json!({"name": "Good", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": 0.5}});
+        run(&mut s, "view.save", ok);
+        let applied = run(&mut s, "view.apply", json!({"view": "Good"}));
+        assert_eq!(applied["camera"]["fov"], 0.5);
+        assert_eq!(run(&mut s, "view.list", json!({}))["views"].as_array().map(Vec::len), Some(1));
+    }
+
     #[test]
     fn the_home_view_is_set_saved_applied_and_reset() {
         let mut s = Session::default();
