@@ -1242,6 +1242,16 @@ fn merge_boolean_with_driver_in(
     // (not upstream: WR-754) the operands' self-touch edge copies glued first
     glue_self_touching_edges(k, &mut brep1)?;
     glue_self_touching_edges(k, &mut brep2)?;
+    // (not upstream: #13802, #16349) rotate an unattributed full-period cylinder/cone seam
+    // away from any planar face of the peer it grazes so an arbitrary parameter seam never
+    // splits a face into a near-coincident sliver
+    if matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
+    ) && options.is_none_or(|o| !o.keep_other_brep)
+    {
+        relocate_grazing_operand_seams(k, &mut brep1, &mut brep2)?;
+    }
     let primary_orig_slots = u32::try_from(brep1.faces().slot_count()).unwrap_or(u32::MAX);
     let other_orig_slots = u32::try_from(brep2.faces().slot_count()).unwrap_or(u32::MAX);
     let mut primary = Some(brep1);
@@ -1472,6 +1482,311 @@ fn move_seams_off_new_edges(k: &mut Kernel, b: &mut Brep, edges: &[EdgeId]) -> R
         Err(e) if e.is_cancelled() => Err(e),
         Ok(_) | Err(_) => Ok(()),
     }
+}
+
+/// Not upstream (#13802, #16349): before a boolean merge, relocates the seam edge of any
+/// plain full-period cylinder or cone face on either operand whose straight seam edge
+/// transversely grazes a planar face of the other operand.
+///
+/// A seam on a closed periodic surface is an arbitrary parameterisation cut, not a geometric
+/// feature. When it runs nearly parallel to and crosses (or lies within a few tolerances of)
+/// a planar face of the peer transversely — as when a rounded plane misses a cylinder's axis
+/// by ~4.5e-7 rad and drifts 2.35e-5 mm off the seam at one cap — the intersector splits the
+/// seam and leaves a long near-coincident sliver face between the seam and the intersection
+/// curve. Rotating the seam in place to a non-grazing angle preserves the operand's exact
+/// point set, entity ids, and attributes while growing no tolerance
+/// (`heal::periodic_seams::relocate_full_period_seam`).
+///
+/// A seam lying on a tangent contact with a peer plane is left alone so tangent contacts keep
+/// their unsplit topology (#21104). Any non-cancellation error rolls back cleanly.
+fn relocate_grazing_operand_seams(
+    k: &mut Kernel,
+    primary: &mut Brep,
+    other: &mut Brep,
+) -> Result<()> {
+    relocate_grazing_seams_against(k, primary, other)?;
+    relocate_grazing_seams_against(k, other, primary)?;
+    Ok(())
+}
+
+struct PeerPlane {
+    origin: crate::math::Point3,
+    normal: crate::math::Vec3,
+    bbox: crate::geom::extent3d::Extent3d,
+}
+
+fn segment_grazes_plane(
+    p0: crate::math::Point3,
+    p1: crate::math::Point3,
+    dir: crate::math::Vec3,
+    surf_normal: Option<crate::math::Vec3>,
+    tol: f64,
+    plane: &PeerPlane,
+) -> bool {
+    const MAX_SIN_ANGLE: f64 = 1e-2;
+    const MAX_TANGENT_COS: f64 = 0.95;
+    let margin = (tol * 10.0).max(1e-4);
+    let box_margin = margin.max(1e-2);
+
+    let seg_min = crate::math::Point3::new(p0.x.min(p1.x), p0.y.min(p1.y), p0.z.min(p1.z));
+    let seg_max = crate::math::Point3::new(p0.x.max(p1.x), p0.y.max(p1.y), p0.z.max(p1.z));
+    if seg_max.x < plane.bbox.min.x - box_margin
+        || seg_min.x > plane.bbox.max.x + box_margin
+        || seg_max.y < plane.bbox.min.y - box_margin
+        || seg_min.y > plane.bbox.max.y + box_margin
+        || seg_max.z < plane.bbox.min.z - box_margin
+        || seg_min.z > plane.bbox.max.z + box_margin
+    {
+        return false;
+    }
+    if plane.normal.dot(dir).abs() >= MAX_SIN_ANGLE {
+        return false;
+    }
+    if let Some(n) = surf_normal {
+        if n.dot(plane.normal).abs() >= MAX_TANGENT_COS {
+            return false;
+        }
+    }
+    let s0 = (p0 - plane.origin).dot(plane.normal);
+    let s1 = (p1 - plane.origin).dot(plane.normal);
+    if surf_normal.is_some() && s0.abs().max(s1.abs()) <= crate::math::EFF_ZERO * 1000.0 {
+        // Exact coincidence along the whole seam (within `has_near_misses`'s 1e-9 threshold)
+        // puts the intersection line directly on the seam with no near-miss or sliver.
+        return false;
+    }
+    let near_or_crosses = (s0 * s1 <= 0.0) || s0.abs().min(s1.abs()) <= margin;
+    if !near_or_crosses {
+        return false;
+    }
+    // Check that the point along the segment closest to the plane lies within the plane's face box.
+    let t = if (s0 - s1).abs() > crate::math::EFF_ZERO {
+        (s0 / (s0 - s1)).clamp(0.0, 1.0)
+    } else {
+        0.5
+    };
+    let closest = p0 + (p1 - p0) * t;
+    closest.x >= plane.bbox.min.x - box_margin
+        && closest.x <= plane.bbox.max.x + box_margin
+        && closest.y >= plane.bbox.min.y - box_margin
+        && closest.y <= plane.bbox.max.y + box_margin
+        && closest.z >= plane.bbox.min.z - box_margin
+        && closest.z <= plane.bbox.max.z + box_margin
+}
+
+fn relocate_grazing_seams_against(k: &mut Kernel, a: &mut Brep, b: &Brep) -> Result<()> {
+    use crate::curve::curve::CurveKind;
+    use crate::nurbs::b_spline_surface::p1::SurfParamType;
+    use crate::surface::surface::SurfaceKind;
+    use crate::topology::{edge, face::p4 as fp4, vertex};
+    use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+    const ANGLES: [f64; 7] = [
+        PI,
+        FRAC_PI_2,
+        3.0 * FRAC_PI_2,
+        FRAC_PI_4,
+        3.0 * FRAC_PI_4,
+        5.0 * FRAC_PI_4,
+        7.0 * FRAC_PI_4,
+    ];
+
+    // Fast pre-scan: collect plain full-period cylinder/cone seam candidates on `a`.
+    struct SeamCandidate {
+        face: crate::topology::FaceId,
+        seam_edge: EdgeId,
+        angle_dir: SurfParamType,
+        origin: crate::math::Point3,
+        x: crate::math::Vec3,
+        y: crate::math::Vec3,
+        z: crate::math::Vec3,
+        v0: f64,
+        v1: f64,
+        r0: f64,
+        r1: f64,
+        p0: crate::math::Point3,
+        p1: crate::math::Point3,
+        dir: crate::math::Vec3,
+        surf_normal: crate::math::Vec3,
+        tol: f64,
+    }
+
+    let mut seam_candidates = Vec::new();
+    for &f in a.face_list() {
+        let Some(surface) = a.face(f)?.surface.as_ref() else {
+            continue;
+        };
+        let SurfaceKind::Cone(cone) = surface.kind() else {
+            continue;
+        };
+        let angle_dir = if cone.rev.swap_uv {
+            SurfParamType::V
+        } else {
+            SurfParamType::U
+        };
+        let mut seam_edge = None;
+        for e in fp4::edges(a, f, None, false, None)? {
+            if edge::face_on_both_sides(a, e, f)? {
+                seam_edge = Some(e);
+                break;
+            }
+        }
+        let Some(seam_edge) = seam_edge else {
+            continue;
+        };
+        let (Some(va), Some(vb)) = edge::start_end_vertices(a, seam_edge)? else {
+            continue;
+        };
+        if va == vb {
+            continue;
+        }
+        // Only relocate on a plain full-turn face whose seam vertices each meet only the
+        // seam and one closed circular boundary edge (no features anchored to the seam).
+        if vertex::edges(a, va, None)?.len() != 2 || vertex::edges(a, vb, None)?.len() != 2 {
+            continue;
+        }
+        let edge_rec = a.edge(seam_edge)?;
+        let Some(curve) = edge_rec.curve.as_ref() else {
+            continue;
+        };
+        if !matches!(curve.kind(), CurveKind::Line(_)) {
+            continue;
+        }
+        let p0 = curve.evaluate_point(k, edge_rec.interval.min())?;
+        let p1 = curve.evaluate_point(k, edge_rec.interval.max())?;
+        let Ok(dir) = (p1 - p0).unitize() else {
+            continue;
+        };
+        let (origin, x, y) = cone.rev.position.canonical();
+        let z = x.cross(y);
+        let d0 = p0 - origin;
+        let d1 = p1 - origin;
+        let v0 = d0.dot(z);
+        let v1 = d1.dot(z);
+        let rad0 = d0 - z * v0;
+        let rad1 = d1 - z * v1;
+        let r0 = rad0.length();
+        let r1 = rad1.length();
+        if !(r0.is_finite() && r1.is_finite() && r0.max(r1) > crate::math::EFF_ZERO) {
+            continue;
+        }
+        let Ok(radial) = (if r0 >= r1 { rad0 } else { rad1 }).unitize() else {
+            continue;
+        };
+        let Ok(surf_normal) = z.cross(radial).cross(dir).unitize() else {
+            continue;
+        };
+        seam_candidates.push(SeamCandidate {
+            face: f,
+            seam_edge,
+            angle_dir,
+            origin,
+            x,
+            y,
+            z,
+            v0,
+            v1,
+            r0,
+            r1,
+            p0,
+            p1,
+            dir,
+            surf_normal,
+            tol: edge_rec.tolerance.max(a.tolerance()).max(b.tolerance()),
+        });
+    }
+    if seam_candidates.is_empty() {
+        return Ok(());
+    }
+
+    // Collect planar faces of `b` and `b`'s overall bounding box.
+    let mut planes = Vec::new();
+    let mut b_box = crate::geom::extent3d::Extent3d::new();
+    for &gf in b.face_list() {
+        let fbox = crate::query::api_queries::face_bounding_box(k, b, gf, true)?;
+        b_box = b_box.union(&fbox);
+        let Some(surface) = b.face(gf)?.surface.as_ref() else {
+            continue;
+        };
+        let SurfaceKind::Plane(plane) = surface.kind() else {
+            continue;
+        };
+        let (origin, x, y) = plane.position().canonical();
+        let normal = x.cross(y);
+        planes.push(PeerPlane {
+            origin,
+            normal,
+            bbox: fbox,
+        });
+    }
+    if planes.is_empty() {
+        return Ok(());
+    }
+
+    for cand in seam_candidates {
+        if a.face(cand.face).is_err() || a.edge(cand.seam_edge).is_err() {
+            continue;
+        }
+        if !planes.iter().any(|pl| {
+            segment_grazes_plane(
+                cand.p0,
+                cand.p1,
+                cand.dir,
+                Some(cand.surf_normal),
+                cand.tol,
+                pl,
+            )
+        }) {
+            continue;
+        }
+        // Score candidate rotation angles: reject any that also graze a peer plane (whether
+        // transversely or tangentially), and prefer angles whose generator midpoint lies
+        // outside the peer's bounding box (then farthest from all peer planes).
+        let mut ranked: Vec<(bool, f64, f64)> = Vec::new();
+        for &theta in &ANGLES {
+            let (sin, cos) = crate::math::det::sin_cos(theta);
+            let radial = cand.x * cos + cand.y * sin;
+            let q0 = cand.origin + cand.z * cand.v0 + radial * cand.r0;
+            let q1 = cand.origin + cand.z * cand.v1 + radial * cand.r1;
+            let Ok(qdir) = (q1 - q0).unitize() else {
+                continue;
+            };
+            if planes
+                .iter()
+                .any(|pl| segment_grazes_plane(q0, q1, qdir, None, cand.tol, pl))
+            {
+                continue;
+            }
+            let mid = q0 + (q1 - q0) * 0.5;
+            let outside_box = mid.x < b_box.min.x
+                || mid.x > b_box.max.x
+                || mid.y < b_box.min.y
+                || mid.y > b_box.max.y
+                || mid.z < b_box.min.z
+                || mid.z > b_box.max.z;
+            let min_plane_dist = planes
+                .iter()
+                .map(|pl| (mid - pl.origin).dot(pl.normal).abs())
+                .fold(f64::INFINITY, f64::min);
+            ranked.push((outside_box, min_plane_dist, theta));
+        }
+        ranked.sort_by(|x, y| y.0.cmp(&x.0).then_with(|| y.1.total_cmp(&x.1)));
+        let angles: Vec<f64> = ranked.into_iter().map(|(_, _, theta)| theta).collect();
+        if angles.is_empty() {
+            continue;
+        }
+        match crate::heal::periodic_seams::relocate_full_period_seam(
+            k,
+            a,
+            cand.face,
+            cand.seam_edge,
+            cand.angle_dir,
+            &angles,
+        ) {
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// Not upstream (tangency-labs/solidcraft#33627): every face of the result on one of the

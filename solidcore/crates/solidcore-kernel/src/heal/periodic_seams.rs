@@ -260,6 +260,307 @@ pub fn move_seams_of(k: &mut Kernel, b: &mut Brep, faces: &[FaceId]) -> Result<P
     heal_seams_of(k, b, faces, Plans::MoveOnly)
 }
 
+/// Moves the seam edge `seam_edge` of a plain full-period cylinder or cone face `f` to the
+/// first verified rotation angle in `candidates` (radians about the surface axis) in periodic
+/// direction `dir`, keeping the body's point set, entity ids and tolerances unchanged
+/// (#13802, #16349).
+///
+/// Requires `seam_edge` to be a straight generator between two distinct degree-2 vertices
+/// whose other incident edges are distinct closed coaxial circles (e.g. a cylinder or cone
+/// primitive, a revolved cylinder/cone, or a cylindrical boss/hole). Rotates the surface
+/// frame, both coaxial circle frames, the seam line and both end vertices in place, then
+/// rebuilds UV trims on the affected faces on a candidate copy before committing atomically.
+/// Returns `Ok(true)` if a candidate passed all checks and was committed, or `Ok(false)` with
+/// `b` unchanged if none did.
+///
+/// # Errors
+/// Cancellation or unported dependencies, and initial topology reads.
+pub(crate) fn relocate_full_period_seam(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    seam_edge: EdgeId,
+    dir: SurfParamType,
+    candidates: &[f64],
+) -> Result<bool> {
+    use crate::curve::ellipse::Ellipse;
+    use crate::curve::line::Line;
+    use crate::topology::vertex;
+
+    if candidates.is_empty() {
+        return Ok(false);
+    }
+    let Some(surface) = b.face(f)?.surface.clone() else {
+        return Ok(false);
+    };
+    let SurfaceKind::Cone(cone) = surface.kind() else {
+        return Ok(false);
+    };
+    let (_, sx, sy) = cone.rev.position.canonical();
+    let sz = sx.cross(sy);
+
+    let (Some(va), Some(vb)) = edge::start_end_vertices(b, seam_edge)? else {
+        return Ok(false);
+    };
+    if va == vb {
+        return Ok(false);
+    }
+    let peer_circle = |v: VertexId| -> Result<Option<(EdgeId, Ellipse)>> {
+        let es = vertex::edges(b, v, None)?;
+        let [e0, e1] = es.as_slice() else {
+            return Ok(None);
+        };
+        let other = if *e0 == seam_edge {
+            *e1
+        } else if *e1 == seam_edge {
+            *e0
+        } else {
+            return Ok(None);
+        };
+        if edge::start_end_vertices(b, other)? != (Some(v), Some(v)) {
+            return Ok(None);
+        }
+        let Some(curve) = b.edge(other)?.curve.as_ref() else {
+            return Ok(None);
+        };
+        let CurveKind::Ellipse(el) = curve.kind() else {
+            return Ok(None);
+        };
+        if !el.is_circle() || (el.anal_domain.length() - 360.0).abs() > 1e-6 {
+            return Ok(None);
+        }
+        let (_, cx, cy) = el.position.canonical();
+        let cz = cx.cross(cy);
+        if cz.dot(sz).abs() < 1.0 - 1e-7 {
+            return Ok(None);
+        }
+        Ok(Some((other, el.clone())))
+    };
+    let (Some((ea, el_a)), Some((eb, el_b))) = (peer_circle(va)?, peer_circle(vb)?) else {
+        return Ok(false);
+    };
+    if ea == eb {
+        return Ok(false);
+    }
+
+    // Collect every face whose UV trims touch the relocated seam or either circle.
+    let mut touched_orig = vec![f];
+    for e in [ea, eb] {
+        for adj in edge::faces(b, e, None)? {
+            if !touched_orig.contains(&adj) {
+                touched_orig.push(adj);
+            }
+        }
+    }
+
+    let tol_snap = ToleranceSnapshot::capture(b)?;
+    let orig_local = capture_local_baseline(k, b, f)?;
+    let orig_touched_local = {
+        let (mut snap, map) = brep_copy_mapped(k, b)?;
+        let mut s_faces = Vec::new();
+        for &tf in &touched_orig {
+            if let Some(EntityRef::Face(sf)) = map.get_at(Some(EntityRef::Face(tf)))? {
+                s_faces.push(sf);
+            }
+        }
+        let mut s_edges = Vec::new();
+        for e in [seam_edge, ea, eb] {
+            if let Some(EntityRef::Edge(se)) = map.get_at(Some(EntityRef::Edge(e)))? {
+                s_edges.push(se);
+            }
+        }
+        local_failure_counts(k, &mut snap, &s_faces, &s_edges)?
+    };
+
+    let rotate_circle = |k: &Kernel, el: &Ellipse, at: f64| -> Result<(Curve, Point3)> {
+        let (co, cx, cy) = el.position.canonical();
+        let cz = cx.cross(cy);
+        let signed = if cz.dot(sz) >= 0.0 { at } else { -at };
+        let (ncx, ncy) = rotate_axes(cx, cy, cz, signed);
+        let new_el = Ellipse::create_canonical_circle(
+            k,
+            &Axis2Placement::new(co, ncx, ncy),
+            el.radius_x,
+            Some(&el.anal_domain),
+            Some(el.inside_out),
+        )?;
+        let curve = Curve::from(new_el);
+        let ivl = curve.natural_interval();
+        let pt = curve.evaluate_point(k, ivl.min())?;
+        Ok((curve, pt))
+    };
+
+    let apply_in_place = |k: &mut Kernel,
+                          brep: &mut Brep,
+                          face: FaceId,
+                          seam: EdgeId,
+                          (v_a, e_a, p_a, c_a): (VertexId, EdgeId, Point3, Curve),
+                          (v_b, e_b, p_b, c_b): (VertexId, EdgeId, Point3, Curve),
+                          c_seam: Curve,
+                          new_surf: Surface,
+                          faces_to_trim: &[FaceId]|
+     -> Result<()> {
+        edit_brep(k, brep, |k, brep, scope| {
+            brep.vertex_mut(v_a)?.point = p_a;
+            brep.vertex_mut(v_b)?.point = p_b;
+            for (eid, mut curve) in [(e_a, c_a), (e_b, c_b), (seam, c_seam)] {
+                let rec = brep.edge_mut(eid)?;
+                let owner = rec.curve.as_ref().and_then(Curve::owner);
+                let _ = curve.set_owner(owner, None);
+                rec.interval = curve.natural_interval();
+                rec.curve = Some(curve);
+            }
+            let this = (scope.env.key_of)(EntityRef::Face(face));
+            k.with_held_trim_raise_ref(|k| {
+                let prev_refit = k.caches.refit_raising_trims.replace(true);
+                let res = (|| -> Result<()> {
+                    brep_p2::replace_surface(
+                        k,
+                        brep,
+                        scope.env,
+                        face,
+                        new_surf,
+                        this,
+                        OldSurface::Delete,
+                        false,
+                    )?;
+                    for &tf in faces_to_trim {
+                        // Drop stale trims on this face so they are rebuilt cleanly on the
+                        // rotated surface and rotated circle curves.
+                        if let Some(fu) = fp2::upward_faceuse(brep, tf)? {
+                            for lu in brep.faceuse(fu)?.loopuses.clone() {
+                                if matches!(
+                                    brep.loopuse(lu)?.start,
+                                    crate::topology::LoopuseStart::Vertexuse(_)
+                                ) {
+                                    continue;
+                                }
+                                for eu in eu1::loopuse_edgeuses(brep, lu)? {
+                                    eu1::delete_uv_trim_curve(brep, eu)?;
+                                }
+                            }
+                        }
+                        fp3::create_uv_trim_curves_notified(
+                            k,
+                            brep,
+                            tf,
+                            false,
+                            None,
+                            Some(scope.env),
+                        )?;
+                    }
+                    Ok(())
+                })();
+                k.caches.refit_raising_trims.set(prev_refit);
+                res
+            })
+        })
+    };
+
+    for &at in candidates {
+        k.check_cancelled(OP)?;
+        let Some(new_surface) = reframe_surface_to(k, b, f, &surface, dir, at)? else {
+            continue;
+        };
+        let Ok((c_a, p_a)) = rotate_circle(k, &el_a, at) else {
+            continue;
+        };
+        let Ok((c_b, p_b)) = rotate_circle(k, &el_b, at) else {
+            continue;
+        };
+        let Ok(seam_line) = Line::create_line_segment(3, p_a, p_b, None) else {
+            continue;
+        };
+        let c_seam = Curve::from(seam_line);
+
+        let (mut cand, map) = brep_copy_mapped(k, b)?;
+        let (
+            Some(EntityRef::Face(cf)),
+            Some(EntityRef::Edge(c_seam_e)),
+            Some(EntityRef::Vertex(c_va)),
+            Some(EntityRef::Vertex(c_vb)),
+            Some(EntityRef::Edge(c_ea)),
+            Some(EntityRef::Edge(c_eb)),
+        ) = (
+            map.get_at(Some(EntityRef::Face(f)))?,
+            map.get_at(Some(EntityRef::Edge(seam_edge)))?,
+            map.get_at(Some(EntityRef::Vertex(va)))?,
+            map.get_at(Some(EntityRef::Vertex(vb)))?,
+            map.get_at(Some(EntityRef::Edge(ea)))?,
+            map.get_at(Some(EntityRef::Edge(eb)))?,
+        )
+        else {
+            continue;
+        };
+        let mut c_touched = Vec::new();
+        for &tf in &touched_orig {
+            if let Some(EntityRef::Face(ctf)) = map.get_at(Some(EntityRef::Face(tf)))? {
+                c_touched.push(ctf);
+            }
+        }
+        let apply_res = apply_in_place(
+            k,
+            &mut cand,
+            cf,
+            c_seam_e,
+            (c_va, c_ea, p_a, c_a.clone()),
+            (c_vb, c_eb, p_b, c_b.clone()),
+            c_seam.clone(),
+            new_surface.clone(),
+            &c_touched,
+        );
+        match apply_res {
+            Ok(()) => {}
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => continue,
+        }
+        if !tol_snap.verify_mapped(&cand, &map, None) {
+            continue;
+        }
+        match verify_healed_faces(k, &mut cand, &[cf], dir, &orig_local) {
+            Ok(Ok(())) => {
+                // Also verify adjacent cap faces whose circular boundary edges were rotated.
+                let after_touched =
+                    local_failure_counts(k, &mut cand, &c_touched, &[c_seam_e, c_ea, c_eb])?;
+                let touched_regressed = after_touched.iter().any(|(key, &after_n)| {
+                    let before_n = orig_touched_local.get(key).copied().unwrap_or(0);
+                    after_n > before_n || (key.0 == 12225 && after_n > 0)
+                });
+                if touched_regressed {
+                    continue;
+                }
+                let committed = b.with_rollback(
+                    |b| {
+                        apply_in_place(
+                            k,
+                            b,
+                            f,
+                            seam_edge,
+                            (va, ea, p_a, c_a),
+                            (vb, eb, p_b, c_b),
+                            c_seam,
+                            new_surface,
+                            &touched_orig,
+                        )
+                    },
+                    Result::is_ok,
+                );
+                match committed {
+                    Ok(()) => {
+                        b.refresh_cached_topology();
+                        return Ok(true);
+                    }
+                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Ok(Err(_)) | Err(_) => {}
+        }
+    }
+    Ok(false)
+}
+
 /// Whether edge `e` runs along a seam of face `f`'s surface: in a periodic direction of the
 /// surface, every point sampled along the edge's trim on `f` lies within a hundredth of the
 /// period of the seam. Only such an edge can leave the face a seam problem that
@@ -2314,6 +2615,81 @@ mod tests {
         let healed = assert_heals_cleanly(&mut k, &mut b);
         assert_eq!(healed.healed_faces.len(), 1);
         assert_eq!(healed.healed_faces[0].kind, SeamHealKind::SplitAtSeam);
+    }
+
+    #[test]
+    fn relocate_full_period_cylinder_seam_by_pi() {
+        let mut k = Kernel::default();
+        let mut b = create_cylinder(&mut k, Point3::ZERO, 8.0, 71.0).unwrap();
+        let mut target = None;
+        for &f in b.face_list() {
+            for e in fp4::edges(&b, f, None, false, None).unwrap() {
+                if edge::face_on_both_sides(&b, e, f).unwrap() {
+                    target = Some((f, e));
+                    break;
+                }
+            }
+        }
+        let (f, e) = target.unwrap();
+        let ok = relocate_full_period_seam(&mut k, &mut b, f, e, SurfParamType::U, &[PI]).unwrap();
+        assert!(ok, "relocate_full_period_seam returned false");
+        let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert!(check.is_valid(), "{:?}", check.reports);
+        assert_eq!(b.face_list().len(), 3);
+        assert_eq!(b.edge_list().len(), 3);
+        assert_eq!(b.vertex_list().len(), 2);
+        // Verify seam vertex moved from (+8, 0, _) to (-8, 0, _)
+        for &v in b.vertex_list() {
+            let p = b.vertex(v).unwrap().point;
+            assert!(
+                (p.x + 8.0).abs() < 1e-12 && p.y.abs() < 1e-12,
+                "vertex {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn relocate_full_period_frustum_seam_preserves_ids_and_attributes() {
+        use crate::geom::attribute::{ids, Attribute, Behavior};
+        use crate::primitive::api_primitives::create_cone;
+
+        let mut k = Kernel::default();
+        let mut b = create_cone(&mut k, Point3::ZERO, 6.0, 3.0, 12.0).unwrap();
+        let mut target = None;
+        for &f in b.face_list() {
+            for e in fp4::edges(&b, f, None, false, None).unwrap() {
+                if edge::face_on_both_sides(&b, e, f).unwrap() {
+                    target = Some((f, e));
+                    break;
+                }
+            }
+        }
+        let (f, e) = target.unwrap();
+        let (Some(va), Some(vb)) = edge::start_end_vertices(&b, e).unwrap() else {
+            panic!("frustum seam has no end vertices");
+        };
+        let face_attr = Attribute::long(ids::USER_1, 101, Behavior::Copy);
+        let edge_attr = Attribute::long(ids::USER_1 + 1, 202, Behavior::Copy);
+        b.add_attribute(EntityRef::Face(f), face_attr).unwrap();
+        b.add_attribute(EntityRef::Edge(e), edge_attr).unwrap();
+
+        let ok = relocate_full_period_seam(&mut k, &mut b, f, e, SurfParamType::U, &[PI]).unwrap();
+        assert!(ok, "relocate_full_period_seam returned false on frustum");
+        let check = check_brep(&mut k, &mut b, CheckLevel::Level2).unwrap();
+        assert!(check.is_valid(), "{:?}", check.reports);
+        assert_eq!(b.face_list().len(), 3);
+        assert_eq!(b.edge_list().len(), 3);
+        assert_eq!(b.vertex_list().len(), 2);
+        assert_eq!(
+            edge::start_end_vertices(&b, e).unwrap(),
+            (Some(va), Some(vb))
+        );
+        assert_eq!(b.entity_attributes(EntityRef::Face(f)).len(), 1);
+        assert_eq!(b.entity_attributes(EntityRef::Edge(e)).len(), 1);
+        let pa = b.vertex(va).unwrap().point;
+        let pb = b.vertex(vb).unwrap().point;
+        assert!(pa.x < 0.0 && pa.y.abs() < 1e-12, "va {pa:?}");
+        assert!(pb.x < 0.0 && pb.y.abs() < 1e-12, "vb {pb:?}");
     }
 
     #[test]

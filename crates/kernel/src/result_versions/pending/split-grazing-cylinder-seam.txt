@@ -1,0 +1,1 @@
+split: relocate a full-period cylinder or cone seam that transversely grazes a peer plane before merging (#13802, #16349)
