@@ -508,6 +508,14 @@ fn accept_plugin_session(live: &mut Session, computed: Session) -> Result<()> {
         live.selection_all_bodies = computed.selection_all_bodies;
         live.refresh_display();
     }
+    // A surface analysis the run turned on stays on, as after the same command called directly.
+    // (The run starts with none, so a run cannot be seen turning one off.)
+    if let Some(analysis) = computed.analysis.filter(|a| live.analysis != Some(*a)) {
+        live.analysis = Some(analysis);
+        live.analyses_off(Some(analysis.command()));
+        live.status_analysis_changed(Some(crate::status_items::StatusId::SurfaceAnalysis));
+        live.refresh_display();
+    }
     live.plugin_state.link_changes = computed.plugin_state.link_changes;
     std::sync::Arc::make_mut(&mut live.plugin_state.link_reads).extend(computed.plugin_state.link_reads.iter().copied());
     for message in computed.log {
