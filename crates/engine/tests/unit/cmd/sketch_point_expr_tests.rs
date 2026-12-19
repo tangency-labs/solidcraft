@@ -242,13 +242,17 @@ fn a_tangent_from_a_placed_point_keeps_the_side_it_was_drawn_on() {
     no_trouble(&s);
     let f = s.doc.find_feature("S").unwrap().id;
     // +1: the tangent point left of origin -> E, as drawn.
-    let side = |s: &Session| {
+    // The flank's two ends: the placed point, then the tangent point.
+    let ends = |s: &Session| {
         let st = s.model.state();
         let sk = &st.sketch(f).unwrap().sketch;
         let Some(solidcraft_sketch::CurveKind::Line { a, b }) = sk.curves.iter().find(|c| c.id == "flank").map(|c| &c.kind) else {
             panic!("no flank")
         };
-        let (e, t) = (sk.points[*a].pos, sk.points[*b].pos);
+        (sk.points[*a].pos, sk.points[*b].pos)
+    };
+    let side = |s: &Session| {
+        let (e, t) = ends(s);
         (e.cross(t).signum(), (t.len() - r).abs() < 1e-6)
     };
     assert_eq!(side(&s), (1.0, true));
@@ -258,10 +262,15 @@ fn a_tangent_from_a_placed_point_keeps_the_side_it_was_drawn_on() {
         // corner one coordinate at a time. A move that would turn the sketch over is refused, the
         // values as they were (#23248): that says so as much as a warning does.
         let mut refused = false;
+        let before = ends(&s);
         match s.execute("parameters.change", &json!({"changes": {"ex": format!("{x} mm"), "ey": format!("{y} mm")}})) {
             Ok(_) => {}
             Err(e) if e.to_string().contains("the values were not changed") => refused = true,
             Err(e) => panic!("({x}, {y}): {e}"),
+        }
+        // A refused move leaves the flank where it was, not just a warning beside it.
+        if refused {
+            assert_eq!(ends(&s), before, "({x}, {y}): refused, but the flank moved");
         }
         let (sd, on) = side(&s);
         let warned = refused || s.model.results.iter().any(|r| r.warning.is_some() || r.error.is_some());
