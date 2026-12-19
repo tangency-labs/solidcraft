@@ -2979,8 +2979,9 @@ impl Dialog {
 
     /// The face under the cursor (the nearest face the pick ray meets, first among `hits`), looked
     /// up once for all the sketch points and round edges' centres among `hits` when the active
-    /// input snaps face places to them (the Single hole's); `None` otherwise.
-    pub(crate) fn face_snap(&self, s: &Session, hits: &[Hit]) -> Option<FaceSnap> {
+    /// input snaps face places to them (the Single hole's); `None` otherwise. A Single hole also
+    /// takes points off the face, dropped onto it, when `drops` ([`crate::hole_place::drops_off_face`]).
+    pub(crate) fn face_snap(&self, s: &Session, hits: &[Hit], drops: bool) -> Option<FaceSnap> {
         if !self.active_input().is_some_and(|i| snaps_to_points(i.accept)) {
             return None;
         }
@@ -2998,7 +2999,7 @@ impl Dialog {
             return None;
         }
         // A Single hole also takes a point off the face, dropped onto it (#34771).
-        let drops = matches!(self.kind, Kind::Hole { .. });
+        let drops = drops && matches!(self.kind, Kind::Hole { .. });
         Some(FaceSnap::new(s, body, *index, &near, drops))
     }
 
@@ -4311,7 +4312,8 @@ fn single_profile(s: &Session, sketch: u64) -> Vec<Sel> {
 /// opened at, else a point a shown sketch shows exactly there (where a pick snapped to it).
 fn single_hole_point(app: &SolveApp, d: &Dialog, x: &Sel) -> Option<(u64, String)> {
     let Sel::Face { body, index, point } = x else { return None };
-    single_point_at(app, &d.extra, *point).or_else(|| single_point_over(app, body, *index, *point))
+    single_point_at(app, &d.extra, *point)
+        .or_else(|| crate::hole_place::drops_off_face(app).then(|| single_point_over(app, body, *index, *point)).flatten())
 }
 
 /// The shown sketch point off planar face `face` of `body` that lands on the face at `point`
@@ -4722,6 +4724,7 @@ mod face_snap_tests {
             plane: Some((Vec3::ZERO, Vec3::Z, ON_FACE)),
             tris: vec![([a, b, c], bb)],
             budget: std::cell::Cell::new(SNAP_BUDGET),
+            drops: false,
         };
         for p in off {
             assert!(crate::preview::point_triangle_dist(p, a, b, c) < ON_FACE, "the inside test alone takes {p:?}");

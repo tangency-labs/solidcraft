@@ -81,7 +81,7 @@ fn places(app: &SolveApp, d: &Dialog) -> Vec<Place> {
 /// refused with why.
 fn move_to(app: &SolveApp, d: &mut Dialog, hits: &[Hit], key: usize) -> bool {
     let s = &app.session;
-    let Some(to) = face_pick(d, s, hits) else { return false };
+    let Some(to) = face_pick(app, d, hits) else { return false };
     match crate::hole_refs::freedom(s, d, key) {
         Freedom::Plane if crate::hole_place::several(app, d) => crate::hole_place::several_change_item(s, d, key, Some(to)),
         Freedom::Plane => crate::hole_place::move_place(d, s, key, to),

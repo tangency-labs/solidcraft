@@ -121,6 +121,12 @@ pub(crate) fn placing(app: &SolveApp) -> bool {
     })
 }
 
+/// Does a Single hole's pick near a sketch point off the picked face take the point, where it lands
+/// on the face (the preference `hole_off_face_points` is on, #34771)?
+pub(crate) fn drops_off_face(app: &SolveApp) -> bool {
+    app.preferences.hole_off_face_points
+}
+
 /// Do picks snap while a Single hole is placed (the preference is on)?
 pub(crate) fn snapping(app: &SolveApp) -> bool {
     app.preferences.hole_snaps && placing(app)

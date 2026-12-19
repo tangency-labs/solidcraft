@@ -590,6 +590,23 @@ fn a_single_hole_picked_near_a_sketch_point_off_the_face_under_it_goes_where_the
 }
 
 #[test]
+fn a_single_hole_picked_near_a_sketch_point_off_the_face_stays_where_it_was_clicked_with_the_snap_off() {
+    // Create Hole › Snap to sketch points off the face off: the click keeps the face point under
+    // the cursor, as before #34771.
+    let (mut h, centre) = block_and_circle_on(json!({"plane": "XY", "offset": 30}), [12.0, 9.0]);
+    h.app.preferences.hole_off_face_points = false;
+    let click = near(&mut h, centre);
+    h.step(&json!({"start": "solid.hole"})).unwrap();
+    let raw = hovered_face_point(&mut h, click);
+    h.step(&json!({"click": click})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    assert!(h.app.dialog.is_none(), "OK closed the dialog: {:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    let (_, position, at_points) = hole(&h);
+    assert!(!at_points, "the hole is not at the point");
+    assert!(position.dist(raw) < 1e-9 && position.dist(Vec3::new(12.0, 9.0, 20.0)) > 0.1, "it stays where it was clicked {raw:?}, not at {position:?}");
+}
+
+#[test]
 fn select_other_offers_the_face_as_clicked_beside_a_sketch_point_off_it() {
     // The plain face point stays one row away from the snapped one (#34771).
     let (mut h, centre) = block_and_circle_on(json!({"plane": "XY", "offset": 30}), [12.0, 9.0]);

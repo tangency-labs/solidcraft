@@ -258,7 +258,7 @@ fn move_to(app: &SolveApp, d: &mut Dialog, hits: &[Hit], _: usize) -> bool {
         _ => None,
     };
     if crate::hole_refs::takes(d) {
-        let Some(to) = face_pick(d, s, hits) else { return false };
+        let Some(to) = face_pick(app, d, hits) else { return false };
         let Some((p, n)) = planar(&to) else { return false };
         // One reference edge holds it on a line at the typed distance, as it holds a hole; where
         // the line leaves the face it stays. On another body the edge is let go (below).

@@ -17,6 +17,12 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
                         ),
                         (setting::hole_moves, "prefs.design_tools.hole_moves_help", "hole_moves", "Move holes by clicking or dragging"),
                         (setting::hole_several, "prefs.design_tools.hole_several_help", "hole_several", "Several holes on one face"),
+                        (
+                            setting::hole_off_face_points,
+                            "prefs.design_tools.hole_off_face_points_help",
+                            "hole_off_face_points",
+                            "Snap to sketch points off the face",
+                        ),
                         (setting::hole_group, "prefs.design_tools.hole_group_help", "hole_group", "Group holes made together"),
                     ] {
                         ui.horizontal_wrapped(|ui| {
