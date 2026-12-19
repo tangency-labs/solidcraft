@@ -610,6 +610,7 @@ impl LocaleNames for Locale {
         for id in [
             "diagnostic.pattern_circular_coordinate_range",
             "diagnostic.pattern_spacing_coordinate_range",
+            "diagnostic.airfoil_binary_file",
             "diagnostic.blend_open_rim",
             "diagnostic.thread_flat_face",
         ] {
@@ -690,6 +691,7 @@ pub fn tr_engine_error(error: &str) -> String {
     let text = error.strip_prefix("invalid parameters for `").and_then(|rest| rest.split_once("`: ")).map_or(error, |(_, text)| text);
     let locale = solidcraft_ui_text::locale();
     if let Some(message) = revolve_axis_hint(locale, text)
+        .or_else(|| translated_detail(locale, text, "diagnostic.airfoil_binary_file"))
         .or_else(|| translated_detail(locale, text, "diagnostic.blend_open_rim"))
         .or_else(|| translated_detail(locale, text, "diagnostic.thread_flat_face"))
     {
@@ -876,6 +878,23 @@ mod tests {
         assert_eq!(super::tr_engine_error(&message), expected);
         assert_eq!(super::tr_engine_error(&format!("invalid parameters for `component.delete`: {message}")), expected);
         assert_eq!(super::tr_engine_error("another error"), "another error");
+    }
+
+    #[test]
+    fn binary_airfoil_errors_keep_the_filename_in_commands_and_previews() {
+        install();
+        let id = "diagnostic.airfoil_binary_file";
+        let english = "Insert Airfoil needs a Selig or Lednicer .dat coordinate file. This file contains binary data.";
+        assert_eq!(Locale::for_language("en").text(id), english);
+        let message = format!("wing.png: {english}");
+        for language in ["en-GB", "ar", "de", "he", "ja", "ko", "vi", "zh"] {
+            let _scope = scope(language);
+            let translated = Locale::for_language(language).text(id);
+            assert_ne!(translated, english, "{language}");
+            let expected = format!("wing.png: {translated}");
+            assert_eq!(super::tr_engine_error(&message), expected);
+            assert_eq!(super::tr_diagnostic(&message), expected);
+        }
     }
 
     #[test]
