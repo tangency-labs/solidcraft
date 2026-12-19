@@ -962,12 +962,27 @@ impl SurfaceIntersector<'_> {
                             // singular-start check below; a cancelled or unported
                             // evaluation stops the solve
                             ;
-                        let this_t = ignored(this_t)?
-                            .flatten()
-                            .unwrap_or_else(|| par(&sol.start, 0));
+                        let solver_t = par(&sol.start, 0);
+                        let other_uv = Point2::new(par(&sol.start, 1), par(&sol.start, 2));
+                        // the boundary's parameter is taken only where its point is also
+                        // nearer the other surface's point than the solver's was: the
+                        // solution's deviation, kept for the start point, then still bounds
+                        // the gap between the two (#34749 review)
+                        let this_t = match ignored(this_t)?.flatten() {
+                            Some(t)
+                                if ignored(self.nearer_other(
+                                    k,
+                                    [this, other],
+                                    other_uv,
+                                    [this_uv(t), this_uv(solver_t)],
+                                ))? == Some(true) =>
+                            {
+                                t
+                            }
+                            _ => solver_t,
+                        };
                         let mut uvs = [Point2::new(0.0, 0.0); 2];
-                        *at_mut(&mut uvs, other) =
-                            Point2::new(par(&sol.start, 1), par(&sol.start, 2));
+                        *at_mut(&mut uvs, other) = other_uv;
                         *at_mut(&mut uvs, this) = this_uv(this_t);
 
                         // skip start points which are on surface singularities
@@ -1365,6 +1380,25 @@ impl SurfaceIntersector<'_> {
     /// Newton steps along the boundary on the surface itself, from `t`, bounded by the
     /// curve's interval `ivl` and by eight steps; the answer is taken only where it is
     /// nearer the curve's point than `uv_at(t)` is.
+    /// (#34749) Whether surface `this`'s point at `moved` lies nearer surface `other`'s point
+    /// at `other_uv` than its point at `was` does.
+    ///
+    /// # Errors
+    ///
+    /// Those of the three evaluations.
+    fn nearer_other(
+        &self,
+        k: &Kernel,
+        [this, other]: [SrfIndex; 2],
+        other_uv: Point2,
+        [moved, was]: [Point2; 2],
+    ) -> Result<bool> {
+        let there = self.surface(other).evaluate_point(k, other_uv)?;
+        let surface = self.surface(this);
+        Ok((surface.evaluate_point(k, moved)? - there).length()
+            < (surface.evaluate_point(k, was)? - there).length())
+    }
+
     fn boundary_parameter(
         &self,
         k: &Kernel,

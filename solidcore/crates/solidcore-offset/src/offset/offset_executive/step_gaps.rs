@@ -1129,7 +1129,8 @@ impl OffsetExecutive {
             // wall of #20595's test body, where the open face's plane cuts a lofted face's end
             // section 3.2 mm short of the edge's end): the edge is trimmed to the vertex's place
             // along it, and the short rest of the gap, across the line, is bridged below like
-            // any gap. Only within a hundredth of the gap, and only on such a line (`iso_line`).
+            // any gap. Only within a hundredth of the gap, and only on such a line (`iso_line`,
+            // which only chooses to try this; the edit is installed on its own proofs below).
             let near = max2(tol, 0.01 * vertex_point.distance(gap_end));
             if !pinched && value <= near {
                 let key = (notifications.result_key_of)(EntityRef::Face(f)).key.0;
@@ -2647,12 +2648,14 @@ fn straight_edge_ends(
 /// segment between the two leaves the curved surface, and no plane holds both ends
 /// ([`OffsetExecutive::plane_section_bridge`]), so without this the gap is refused.
 ///
-/// The edge's gap end and its points a quarter, a half and three quarters of the way along
-/// each lie within `tol` of the line (each dropped onto `ext`, then moved to the line's
-/// parameter), and so does the vertex: the line is then the edge's own continuation, not
-/// another curve through both ends. The piece is built on `ext` within `tol`, and its ends lie
-/// within `tol` of `ends`, the checks [`OffsetExecutive::plane_section_bridge`] makes of its
-/// section.
+/// The line is chosen by samples ([`iso_line`]: the edge's gap end and its points a quarter, a
+/// half and three quarters of the way along lie within `tol` of it). The samples only choose
+/// which line to try; they prove nothing of the edge between them, and nothing rests on that:
+/// what is installed is the bridge, and its own properties are proved. It is built on `ext`,
+/// a proved bound on its distance from `ext` over its whole length is within `tol`, and its ends
+/// lie within `tol` of `ends`, the checks [`OffsetExecutive::plane_section_bridge`] makes of
+/// its section. A line the edge does not in fact follow gives a bridge on the face between the
+/// gap's ends all the same.
 ///
 /// Returns `None` where any of these does not hold.
 ///
@@ -2721,9 +2724,11 @@ fn iso_bridge(
     Ok(bound.is_some_and(|g| g <= tol).then_some(bridge))
 }
 
-/// (#34749) An iso-parametric line of `ext` the edge at a gap runs along: the edge's gap end
-/// `to` and its points a quarter, a half and three quarters of the way lie within `tol` of the
-/// line. `from` is the vertex across the gap.
+/// (#34749) An iso-parametric line of `ext` the edge at a gap seems to run along: the edge's
+/// gap end `to` and its points a quarter, a half and three quarters of the way lie within `tol`
+/// of the line. A choice of which repair to try, not a proof about the edge between the
+/// samples: each repair proves its own result ([`iso_bridge`], the near trim in
+/// `close_loop_gap`). `from` is the vertex across the gap.
 struct IsoLine {
     /// `from` and `to` in `ext`'s (u, v).
     at_from: Point2,
