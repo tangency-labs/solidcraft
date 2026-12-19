@@ -11,7 +11,8 @@ use std::collections::HashMap;
 /// tests never rely on SolidCraft's.
 static ENGLISH: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("en", "English", include_str!("test_support/catalog.json"));
 static GERMAN: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("de", "Deutsch", include_str!("test_support/catalog.de.json"));
-static CATALOGS: [&solidcraft_ui_text::Catalog; 2] = [&ENGLISH, &GERMAN];
+static PERSIAN: solidcraft_ui_text::Catalog = solidcraft_ui_text::Catalog::new("fa", "فارسی", "{}");
+static CATALOGS: [&solidcraft_ui_text::Catalog; 3] = [&ENGLISH, &GERMAN, &PERSIAN];
 
 /// Install the kit's test catalog (once per process) and read the system language as English.
 pub fn install_catalog() {
