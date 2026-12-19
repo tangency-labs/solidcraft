@@ -126,7 +126,7 @@ A folder `crashes/<YYYYMMDD-HHMMSS>-<signature>/`:
   - `message`, `location` (file:line), `thread`
   - `run`: `{pid, start}` of the run the report is about. The app's log starts with the same run on its first line (`SolidCraft log of process <pid>, started <start>`), so Report… attaches the end of that run's own log, even several starts later: each start keeps the last 5 runs' logs (`solidcraft.previous.log`, `solidcraft.previous.2.log` … `.5.log`, the older ones within 8 MB together).
   - `backtrace`: frames `symbol (file:line)`, without the panic machinery, std internals or the user's home folder. The symbol comes from the package's symbol index on macOS, Linux and FreeBSD (see the end of this page; Windows has none yet); the line from line tables, when the build keeps them.
-  - `app` (version, commit, build date), `system` (OS, architecture, renderer and GPU), `session.uptime_s`
+  - `app` (version, commit, build date), `system` (OS, architecture, renderer and GPU; on Windows, `system.memory` gives the commit charge, the commit limit and the app's private bytes, read before the command that was running, and the commit charge and limit read when the app ended (`exit_...`)), `session.uptime_s`
   - `command`: the command that crashed, with its parameters
   - `recent_commands`: up to 32, with ok or error
   - `base`: what the replay starts from (the design before the command, an autosave, a saved file or a new design)

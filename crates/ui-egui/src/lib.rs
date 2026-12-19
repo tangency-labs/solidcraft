@@ -1236,6 +1236,9 @@ pub struct SolveApp {
     /// The status message is a refused JSON save of a design with binary data in it, and offers
     /// Save as .sc, so that data is never left out.
     pub status_save_sc: bool,
+    /// Session `uid` whose automatic background link update was postponed due to low Windows commit
+    /// headroom; surfaces an explicit per-session Update Links notice in [`modules::notices`].
+    pub(crate) links_postponed: Option<u64>,
     /// The status message that came at this time stays until it is dismissed, instead of going
     /// after a few seconds (an export that left bodies out).
     pub status_sticky_at: Option<f64>,
@@ -1715,6 +1718,7 @@ impl SolveApp {
             status_is_tool_hint: false,
             status_undo: false,
             status_save_sc: false,
+            links_postponed: None,
             status_sticky_at: None,
             status_clock_ms: None,
             quit_requested: false,
