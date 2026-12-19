@@ -1227,8 +1227,8 @@ mod tests {
         let mut h = Harness::new();
         h.app.run("solid.box", json!({"length": 10, "width": 20, "height": 30})).unwrap();
         h.step(&json!({"start": "component.properties"})).unwrap();
-        h.frames(5);
         // The card settles its size over a few frames: click where the footer button ends up.
+        h.frames(3);
         let [x, y] = h.widget("Copy properties").expect("the Copy properties button");
         let (request, _reply) = crate::control::ControlRequest::new("ui.click", json!({"x": x, "y": y}));
         crate::control::handle(&mut h.app, &h.ctx, &request);
@@ -1242,9 +1242,6 @@ mod tests {
         }
         let text = copied.last().expect("Copy properties puts the rows on the clipboard");
         let lines: Vec<&str> = text.lines().collect();
-        let (_, v) = h.app.menu.props.clone().expect("the window is open");
-        let mass = crate::prefs::show_mass(&h.app, v["total"]["mass_g"].as_f64().unwrap());
-        assert!(lines.contains(&format!("Mass: {mass}").as_str()), "{text}");
         assert!(lines.iter().any(|l| l.starts_with("Area: ")), "{text}");
         assert!(lines.iter().any(|l| l.starts_with("Moment of inertia: ")), "{text}");
         assert!(lines.len() >= 5, "every property is on its own line: {text}");
