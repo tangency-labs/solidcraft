@@ -1331,10 +1331,32 @@ impl Document {
             // Attached by the sheet's name for a face, which no sheet gives a face now.
             if crate::sheet::plane_sheet_face(plane).is_some()
                 && crate::eval::state_in_frame(self, &model.state_before(feature.id), feature.component)
-                    .and_then(|framed| crate::eval::legacy_flange_plane(&framed, plane))
+                    .and_then(|framed| crate::eval::legacy_sheet_plane(self, &self.evaluation_values(), &framed, plane, feature.component))
                     .is_err()
             {
-                return FaceAttachmentStatus::Lost { message: crate::eval::lost_sheet_face(plane).to_string(), repair_plane: current };
+                // The saved plane is a repair guide only: it must not make evaluation or
+                // the Legacy path accept an unresolved sheet face. Keep outer offsets and
+                // rotations, and use the same unique author occurrence as the solved guide.
+                let repair_plane = current.or_else(|| {
+                    let mut saved = plane.clone();
+                    let mut base = &mut saved;
+                    for _ in 0..=32 {
+                        match base {
+                            PlaneRef::Face { name, .. } => {
+                                *name = None;
+                                break;
+                            }
+                            PlaneRef::Offset { base: inner, .. }
+                            | PlaneRef::ThroughPoint { base: inner, .. }
+                            | PlaneRef::AtAngle { base: inner, .. }
+                            | PlaneRef::Flipped { base: inner, .. } => base = inner,
+                            _ => return None,
+                        }
+                    }
+                    let saved = self.resolve_plane(&self.evaluation_values(), &saved, 0).ok()?;
+                    map_plane(&world?, &saved).ok()
+                });
+                return FaceAttachmentStatus::Lost { message: crate::eval::lost_sheet_face(plane).to_string(), repair_plane };
             }
             return if has_face_reference(plane) {
                 FaceAttachmentStatus::Legacy { plane: current }
@@ -1700,6 +1722,7 @@ mod tests {
                     extent,
                     operation: crate::Operation::NewBody,
                     targets: vec![],
+                    target_features: Vec::new(),
                 },
                 None,
             )
@@ -1811,6 +1834,7 @@ mod tests {
                     extent,
                     operation: crate::Operation::NewBody,
                     targets: vec![],
+                    target_features: Vec::new(),
                 },
                 Some("Boss"),
             )

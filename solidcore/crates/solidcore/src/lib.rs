@@ -10,7 +10,8 @@ pub use solidcore_deform::deform;
 pub use solidcore_develop::develop;
 pub use solidcore_faceted::{faceted_exchange, mesh_reduce};
 pub use solidcore_forms::{
-    form_cage, form_curves, form_match, form_pipe, form_subdivision, form_symmetry,
+    form_cage, form_clearance, form_curves, form_limit, form_match, form_pipe, form_subdivision,
+    form_symmetry,
 };
 pub use solidcore_hlr::hlr;
 pub use solidcore_kernel::*;
