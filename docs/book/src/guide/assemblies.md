@@ -224,6 +224,13 @@ with the motion axis along that edge. A revolute joint turns about the picked ed
 moves along it. Round edges use their circle's centre and normal. Existing saved joint origins
 keep their axes.
 
+The Browser lists named joint origins under **Joints**, even before you create a joint.
+Click the eye beside an origin to hide its marker. The folder eye hides all the markers
+and remembers the individual choices. To remove an origin, select its row and press **Delete**.
+Scripts hide one with `browser.visibility {"joints": [{"origin": "Hinge seat"}], "visible": false}`
+and select it with `select.set {"items": [{"type": "joint_origin", "name": "Hinge seat"}]}`. A
+plain name in `joints` means the joint of that name first, and the origin when no joint has it.
+
 A joint origin picked on a part inside a sub-assembly that is placed more than once stays on the
 copy it was picked on. A joint at it holds or moves that copy as a whole, since every copy shares
 the part inside. Scripts give the copy with `"path"`: the occurrence ids from the root down to the
@@ -1002,6 +1009,17 @@ designation) and a description; **Change Part Size** renumbers them, keeping a f
   For an inseparable part, only its purchased descendants become children; a purchased part
   still has no children listed. Parts without a part number are not grouped this way.
 - `component` lists one subassembly's parts instead of the design's.
+
+A part whose bodies a body pattern or mirror in the assembly copied through its placement
+(`solid.pattern.* {bodies, placements}`, `solid.mirror {bodies, placements}`) counts once more for
+each whole copy of its bodies, in every view: a bolt placed once and patterned as bodies 4 times
+counts 4, and its row weighs one bolt. A mirror image counts only when the part is its own mirror
+image (symmetric about one of the mid-planes of its frame, as a bolt or a plain L bracket is): the
+image of a handed part (a left bracket, a handed clip) is the other hand, another part, so it doesn't
+count, and then none of that part's copies count. Copies of some of its bodies only (one more often than another), copies given their own
+material or appearance, copies that join another component (the part or what holds it is placed
+more than once) and copies the part's own features make (a part of several bodies) don't count.
+Copies that don't count stay bodies of the part, weighed as they are.
 
 A list walks at most 64 levels and 100,000 placements in all, the children of folded parts
 included; a larger assembly is refused rather than listed in part.

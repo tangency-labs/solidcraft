@@ -1,0 +1,50 @@
+{
+  "en": {
+    "ui.drawing_hole_pick.no_hole": "No hole edge here. Click on the edge of a hole in a drawing view.",
+    "ui.drawing_hole_pick.no_lines": "This view has no lines to pick yet. Wait until it is drawn, or pick in another view.",
+    "ui.drawing_hole_pick.shaded": "This view is shaded with no edges, so it has no hole edges to pick. Give it a style that shows its edges.",
+    "ui.drawing_tool_card.covers_sheet": "That click was on the tool's card. Drag the card by its title to reach the sheet under it."
+  },
+  "ar": {
+    "ui.drawing_hole_pick.no_hole": "لا توجد حافة ثقب هنا. انقر على حافة ثقب في عرض رسم.",
+    "ui.drawing_hole_pick.no_lines": "لا توجد في هذا العرض خطوط للاختيار بعد. انتظر حتى يُرسم، أو اختر في عرض آخر.",
+    "ui.drawing_hole_pick.shaded": "هذا العرض مظلل بلا حواف، لذا لا توجد فيه حواف ثقوب للاختيار. اختر له نمطًا يُظهر حوافه.",
+    "ui.drawing_tool_card.covers_sheet": "كانت تلك النقرة على بطاقة الأداة. اسحب البطاقة من عنوانها للوصول إلى الورقة تحتها."
+  },
+  "he": {
+    "ui.drawing_hole_pick.no_hole": "אין כאן קצה של חור. לחצו על קצה של חור בתצוגת שרטוט.",
+    "ui.drawing_hole_pick.no_lines": "בתצוגה הזו עדיין אין קווים לבחירה. המתינו עד שתשורטט, או בחרו בתצוגה אחרת.",
+    "ui.drawing_hole_pick.shaded": "התצוגה הזו מוצללת ללא קצוות, ולכן אין בה קצוות של חורים לבחירה. בחרו לה סגנון שמציג את הקצוות.",
+    "ui.drawing_tool_card.covers_sheet": "הלחיצה הייתה על כרטיס הכלי. גררו את הכרטיס בכותרת שלו כדי להגיע לגיליון שמתחתיו."
+  },
+  "ja": {
+    "ui.drawing_hole_pick.no_hole": "ここに穴のエッジはありません。図面ビューの穴のエッジをクリックしてください。",
+    "ui.drawing_hole_pick.no_lines": "このビューにはまだ選択できる線がありません。描画が終わるまで待つか、別のビューで選択してください。",
+    "ui.drawing_hole_pick.shaded": "このビューはエッジなしのシェーディングのため、選択できる穴のエッジがありません。エッジを表示するスタイルにしてください。",
+    "ui.drawing_tool_card.covers_sheet": "そのクリックはツールのカード上でした。カードをタイトルでドラッグして、下のシートに届くようにしてください。"
+  },
+  "vi": {
+    "ui.drawing_hole_pick.no_hole": "Không có cạnh lỗ ở đây. Hãy nhấp vào cạnh của một lỗ trong hình chiếu.",
+    "ui.drawing_hole_pick.no_lines": "Hình chiếu này chưa có đường nào để chọn. Hãy đợi đến khi nó được vẽ xong, hoặc chọn trong hình chiếu khác.",
+    "ui.drawing_hole_pick.shaded": "Hình chiếu này được tô bóng không có cạnh, nên không có cạnh lỗ nào để chọn. Hãy chọn cho nó một kiểu hiển thị cạnh.",
+    "ui.drawing_tool_card.covers_sheet": "Cú nhấp đó nằm trên thẻ công cụ. Hãy kéo thẻ bằng tiêu đề để chạm tới bản vẽ bên dưới."
+  },
+  "zh": {
+    "ui.drawing_hole_pick.no_hole": "此处没有孔的边。请单击图纸视图中孔的边。",
+    "ui.drawing_hole_pick.no_lines": "此视图还没有可选择的线。请等待其绘制完成，或在其他视图中选择。",
+    "ui.drawing_hole_pick.shaded": "此视图为无边着色，没有可选择的孔边。请为其选择显示边的样式。",
+    "ui.drawing_tool_card.covers_sheet": "该单击落在工具卡片上。请拖动卡片标题，以便操作其下方的图纸。"
+  },
+  "de": {
+    "ui.drawing_hole_pick.no_hole": "Hier ist keine Bohrungskante. Klicken Sie auf die Kante einer Bohrung in einer Zeichnungsansicht.",
+    "ui.drawing_hole_pick.no_lines": "Diese Ansicht hat noch keine wählbaren Linien. Warten Sie, bis sie gezeichnet ist, oder wählen Sie in einer anderen Ansicht.",
+    "ui.drawing_hole_pick.shaded": "Diese Ansicht ist schattiert ohne Kanten und hat daher keine wählbaren Bohrungskanten. Geben Sie ihr einen Stil, der die Kanten zeigt.",
+    "ui.drawing_tool_card.covers_sheet": "Dieser Klick lag auf der Karte des Werkzeugs. Ziehen Sie die Karte an ihrem Titel beiseite, um das Blatt darunter zu erreichen."
+  },
+  "ko": {
+    "ui.drawing_hole_pick.no_hole": "여기에는 구멍 모서리가 없습니다. 도면 뷰에서 구멍의 모서리를 클릭하세요.",
+    "ui.drawing_hole_pick.no_lines": "이 뷰에는 아직 선택할 선이 없습니다. 그려질 때까지 기다리거나 다른 뷰에서 선택하세요.",
+    "ui.drawing_hole_pick.shaded": "이 뷰는 모서리 없이 음영 처리되어 선택할 구멍 모서리가 없습니다. 모서리가 보이는 스타일로 바꾸세요.",
+    "ui.drawing_tool_card.covers_sheet": "그 클릭은 도구 카드 위였습니다. 카드 제목을 끌어 옮기면 아래의 시트를 클릭할 수 있습니다."
+  }
+}

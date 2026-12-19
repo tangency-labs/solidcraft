@@ -4,7 +4,8 @@
 //! else solidcore runs it.
 //!
 //! Faces taken out or away: [`copy_faces`], [`unstitch`], [`remove_faces`], [`reverse_faces`].
-//! Faces added or grown: [`patch_edges`], [`patch_edges_on_face`], [`extend`], [`blend_between`].
+//! Faces added or grown: [`patch_edges`], [`patch_edges_on_face`], [`extend`],
+//! [`extend_surface`], [`blend_between`].
 //! Bodies joined or reshaped: [`stitch`], [`morph_surface`].
 
 use std::sync::Arc;
@@ -13,8 +14,8 @@ use solidcraft_kernel_api::record::Vec3;
 use solidcraft_kernel_api::{BackendError, HeldBody, HeldKernel};
 
 use crate::{Body, Continuity, Result};
+use solidcraft_kernel_api::op_values::MorphOptions;
 use solidcraft_kernel_solidcore as adapter;
-use solidcraft_kernel_solidcore::services::morph::MorphOptions;
 use solidcraft_kernel_solidcore::{adopt, checks};
 
 /// What the kernel interface gives back for one body made.
@@ -192,6 +193,30 @@ pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
         return made;
     }
     crate::held_kernel::reran("extend", || adapter::extend(body, at, distance))
+}
+
+/// The boundary edges of `body` picked by points on them, extended as `opts` says
+/// ([`adapter::extend_surface`]). Its results are numbered with the offset family
+/// ([`crate::result_versions::Family::Offset`]): a saved result keeps that family's number in its
+/// tag, so a change to what it makes (one `offset-` file in `result_versions/pending/`) rebuilds
+/// saved Surface Extend and Midsurface features once.
+///
+/// # Errors
+/// The kernel's refusal (no edge at a point, an extension it cannot make).
+pub fn extend_surface(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_>) -> Result<Body> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    adapter::extend_surface(body, at, opts)
+}
+
+/// [`extend_surface`], with what the caller may want to say about the extension
+/// ([`adapter::extend_surface_noted`]: an extension by a distance met at the side's middle only,
+/// where it could not be met all along the edge).
+///
+/// # Errors
+/// Those of [`extend_surface`].
+pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &adapter::ExtendOptions<'_>) -> Result<(Body, Vec<crate::ExtendNote>)> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    adapter::extend_surface_noted(body, at, opts)
 }
 
 /// A blend surface between edge chains of two bodies, sewn to them when `stitch` says, with the
