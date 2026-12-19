@@ -415,7 +415,7 @@ const SAME_PLANE: f64 = 1e-9;
 /// two of them. Round a boss's foot the round adds material over that plane only, so keeping
 /// what it adds within the plane's faces loses nothing past the edges. `None` where that does
 /// not apply: fewer than two edges, no common plane, a vertex not at exactly two of the edges,
-/// or a body without size.
+/// an edge that is not concave, or a body without size.
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a reach that is not finite and positive; the evaluators'
@@ -495,6 +495,13 @@ pub fn carried_loop(
     }
     if at_vertex.values().any(|&n| n != 2) {
         return Ok(None);
+    }
+    // Round a convex edge (a pocket's rim) the round takes material off: carried on, the face
+    // would close the pocket, and nothing the round adds is there to keep.
+    for &e in &edges {
+        if !is_concave_edge(k, b, e)? {
+            return Ok(None);
+        }
     }
     // Every planar face of the body on that plane facing that way, read at one of its vertices.
     let mut faces = Vec::new();
@@ -929,6 +936,30 @@ mod tests {
             past_edge_outline(f64::NAN, [0.0, 0.25], &leaning, 1.0, 8.0),
             Err(SolidError::InvalidInput { .. })
         ));
+    }
+
+    /// The rim of the same L's top closes on itself in one plane, as a boss's foot does, but its
+    /// edges are convex: a round there takes material off, so no face is carried on.
+    #[test]
+    fn a_rim_of_convex_edges_is_no_foot() {
+        let mut k = Kernel::default();
+        let l = [
+            (0.0, 0.0),
+            (40.0, 0.0),
+            (40.0, 20.0),
+            (20.0, 20.0),
+            (20.0, 40.0),
+            (0.0, 40.0),
+        ];
+        let mut b = prism(&mut k, &l, 10.0);
+        let rim: Vec<EdgeId> = (0..l.len())
+            .map(|i| {
+                let (p, q) = (l[i], l[(i + 1) % l.len()]);
+                let middle = Point3::new(0.5 * (p.0 + q.0), 0.5 * (p.1 + q.1), 10.0);
+                edge_at(&k, &b, middle)
+            })
+            .collect();
+        assert_eq!(carried_loop(&k, &mut b, &rim, 2.0).unwrap(), None);
     }
 
     /// A convex edge of the same L has nothing to carry on, and neither has a concave edge
