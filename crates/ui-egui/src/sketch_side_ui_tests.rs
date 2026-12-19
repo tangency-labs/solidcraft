@@ -7,6 +7,114 @@ use serde_json::json;
 use solidcraft_engine::doc::{FeatureKind, PlaneRef};
 use solidcraft_engine::geom::prelude::*;
 
+#[test]
+fn create_sketch_exposes_its_plane_offset() {
+    let mut h = Harness::new();
+    h.step(&json!({"start":"sketch.create"})).unwrap();
+    h.frames(3);
+    capture_creation_dialog(&mut h, "create-sketch");
+    assert!(crate::scenario::rect_of("dialog:widget:Offset").is_some(), "Create Sketch draws its Offset field before the plane is picked");
+}
+
+#[test]
+fn create_sketch_offset_can_be_typed_and_cancelled() {
+    let mut h = Harness::new();
+    let before = h.app.session.doc.to_json();
+    h.step(&json!({"start":"sketch.create"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:Offset"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"10 mm"})).unwrap();
+    assert_eq!(h.app.dialog.as_ref().unwrap().extra["offset"], "10 mm");
+    capture_creation_dialog(&mut h, "offset-entered");
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.doc.to_json(), before, "cancelling the offset does not make a sketch");
+}
+
+fn capture_creation_dialog(h: &mut Harness, stage: &str) {
+    let Ok(dir) = std::env::var("SOLIDCRAFT_SKETCH_OFFSET_EVIDENCE") else { return };
+    std::fs::create_dir_all(&dir).unwrap();
+    for (width, height) in [(1280.0, 720.0), (900.0, 600.0)] {
+        h.ctx = crate::fonts::test_context();
+        h.ctx.enable_accesskit();
+        solidcraft_theme::apply(&h.ctx);
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+        let mut textures = std::collections::HashMap::new();
+        let mut output = egui::FullOutput::default();
+        for _ in 0..8 {
+            output = h.ctx.run_ui(egui::RawInput { screen_rect: Some(bounds), focused: true, ..Default::default() }, |ui| {
+                h.app.logic(ui.ctx());
+                h.app.ui(ui);
+            });
+            crate::ui_kit::test_textures_update(&mut textures, &output.textures_delta);
+            output.textures_delta.clear();
+        }
+        crate::ui_kit::test_raster(&h.ctx, output.shapes, output.pixels_per_point, bounds, &textures)
+            .save(std::path::Path::new(&dir).join(format!("{stage}-{width:.0}x{height:.0}.png")))
+            .unwrap();
+    }
+}
+
+#[test]
+fn create_sketch_uses_signed_offsets_in_the_designs_units() {
+    for (units, text, expected_y) in [("mm", "10", 10.0), ("mm", "-4 mm", -4.0), ("in", "2", 50.8)] {
+        let mut h = Harness::new();
+        h.app.preferences.look_at_anim = false;
+        h.app.session.doc_mut().units = units.into();
+        h.step(&json!({"start":"sketch.create"})).unwrap();
+        h.app.dialog.as_mut().unwrap().extra.insert("offset".into(), json!(text));
+        h.step(&json!({"click":{"plane":"XZ"}})).unwrap();
+        h.settle();
+        let world = h.app.session.world_state().unwrap();
+        let plane = world.sketches.first().expect("a sketch on the selected plane").plane;
+        assert!((plane.origin.y - expected_y).abs() < 1e-9, "{units}, {text}: expected y={expected_y}, got {:?}", plane.origin);
+        if units == "mm" && text == "10" && std::env::var_os("SOLIDCRAFT_SKETCH_OFFSET_EVIDENCE").is_some() {
+            h.app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[10,5]})).unwrap();
+            h.frames(3);
+            capture_creation_dialog(&mut h, "sketch-result");
+        }
+    }
+}
+
+#[test]
+fn create_sketch_keeps_a_driving_offset_expression() {
+    let mut h = Harness::new();
+    h.app.preferences.look_at_anim = false;
+    h.app.run("parameters.add", json!({"name":"height","expression":"20 mm"})).unwrap();
+    h.step(&json!({"start":"sketch.create"})).unwrap();
+    h.app.dialog.as_mut().unwrap().extra.insert("offset".into(), json!("height / 2"));
+    h.step(&json!({"click":{"plane":"XY"}})).unwrap();
+    h.settle();
+    let sketch = h.app.session.active_sketch.unwrap();
+    let z = |h: &Harness| h.app.session.world_state().unwrap().sketch(sketch).unwrap().plane.origin.z;
+    assert!((z(&h) - 10.0).abs() < 1e-9);
+    h.app.run("parameters.change", json!({"name":"height","expression":"30 mm"})).unwrap();
+    assert!((z(&h) - 15.0).abs() < 1e-9, "the offset follows its parameter");
+}
+
+#[test]
+fn create_sketch_refuses_an_invalid_offset_without_making_a_sketch() {
+    let mut h = Harness::new();
+    let before = h.app.session.doc.to_json();
+    h.step(&json!({"start":"sketch.create"})).unwrap();
+    h.app.dialog.as_mut().unwrap().extra.insert("offset".into(), json!("not_a_length"));
+    h.step(&json!({"click":{"plane":"XY"}})).unwrap();
+    h.frames(3);
+    assert!(h.app.session.active_sketch.is_none());
+    assert_eq!(h.app.session.doc.to_json(), before);
+    assert!(h.app.dialog.as_ref().unwrap().error.is_some());
+    h.step(&json!({"click":{"handle":"dialog:Offset"}})).unwrap();
+    h.step(&json!({"key":"A","cmd":true})).unwrap();
+    h.step(&json!({"text":"1"})).unwrap();
+    h.frames(2);
+    assert!(h.app.session.active_sketch.is_none(), "a valid prefix must not create the sketch while its offset is being typed");
+    h.step(&json!({"text":"2 mm"})).unwrap();
+    h.step(&json!({"key":"Enter"})).unwrap();
+    let sketch = h.app.session.active_sketch.expect("Enter retries the picked plane with the corrected offset");
+    assert!((h.app.session.world_state().unwrap().sketch(sketch).unwrap().plane.origin.z - 12.0).abs() < 1e-9);
+}
+
 fn sketch_from(yaw: f64, pitch: f64, name: &str) -> (Harness, Vec3, Plane) {
     let mut h = Harness::new();
     h.app.preferences.look_at_anim = false;
