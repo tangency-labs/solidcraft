@@ -32,9 +32,21 @@ pub(super) struct Hover {
     /// since, as Update draws a held drawing's, may show other lines there.
     drawn: u64,
     at: Vec2,
+    want: Want,
     /// Whether places of a flat pattern view's flat were picked too ([`pick_with_flat`]).
     flat: bool,
     hit: Option<(u64, Picked)>,
+}
+
+/// Which of the strokes within the pick band a pick takes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Want {
+    /// The nearest.
+    Nearest,
+    /// The nearest circle or arc with a centre to mark ([`Picked::marks_centre`]), or when there is
+    /// none the nearest stroke: a filleted edge draws several strokes almost on top of each other,
+    /// and the nearest may be an outline.
+    Centre,
 }
 
 /// A line picked on a view: what drew it, how the drawing commands name that, and its shape on
@@ -65,6 +77,9 @@ pub(crate) struct Picked {
     /// the outline's own length runs between their centres. None for an edge, a hover, or a face
     /// without exactly two.
     pub(super) ends: Option<[usize; 2]>,
+    /// For the outline of a torus or of part of a cylinder, the edge it traces where it was clicked
+    /// ([`Picked::traced_edge`]), read once at the click ([`with_traced`]).
+    pub(super) traced: Option<usize>,
 }
 
 /// What drew a picked line: an edge of the body, or the outline (silhouette) of its curved face, by
@@ -170,6 +185,12 @@ impl Picked {
         }
     }
 
+    /// Whether it has a centre to mark: a circle or an arc in the model, not a line, an outline, an
+    /// ellipse or a curve round only as the view sees it ([`Picked::has_centre`]).
+    pub(super) fn marks_centre(&self, app: &SolveApp) -> bool {
+        !self.is_outline() && matches!(self.shape, Shape::Round(_)) && self.has_centre(app)
+    }
+
     pub(crate) fn is_outline(&self) -> bool {
         matches!(self.of, Of::Outline(_))
     }
@@ -187,9 +208,16 @@ impl Picked {
     }
 
     /// Whether `other` is this pick again: the same edge, or the same outline line (a cylinder's two
-    /// outline lines share their face, so their strokes tell them apart).
+    /// outline lines share their face, so their strokes tell them apart), or the same line taken as
+    /// the edge it traces.
     pub(super) fn same(&self, other: &Picked) -> bool {
-        self.body == other.body && self.of == other.of && self.path == other.path && (!self.is_outline() || self.stroke == other.stroke)
+        self.body == other.body && self.path == other.path && (self.stroke == other.stroke || (self.of == other.of && !self.is_outline()))
+    }
+
+    /// This outline pick as the edge it traces, drawn or not (#33716): what a tool takes when the
+    /// outline itself makes no dimension. None for an edge, or an outline that traces none.
+    pub(super) fn traced_edge(&self) -> Option<Picked> {
+        self.traced.map(|index| Picked { of: Of::Edge(index), outline: None, round: None, ends: None, traced: None, ..self.clone() })
     }
 
     /// One end of a straight edge as a corner: named by the edges of this body that meet there
@@ -214,26 +242,39 @@ impl Picked {
 /// a hover reads the sheet as it shows, so moving the pointer never draws a view on the window's
 /// thread.
 pub(super) fn pick(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool) -> Result<Option<(u64, Picked)>, String> {
-    let line = if draw { drawing_scene::line_at } else { drawing_scene::line_shown_at };
-    let Some(hit) = line(&mut app.session, sheet, point, band).map_err(|error| error.to_string())? else { return Ok(None) };
-    let of = match hit.source {
-        Source::Edge { edge, .. } => Of::Edge(edge),
-        Source::Silhouette { face } => Of::Outline(face),
+    pick_want(app, sheet, point, band, draw, Want::Nearest)
+}
+
+/// [`pick`], taking among the lines within `band` the one `want` says.
+pub(super) fn pick_want(app: &mut SolveApp, sheet: u64, point: Vec2, band: f64, draw: bool, want: Want) -> Result<Option<(u64, Picked)>, String> {
+    let hits = drawing_scene::lines_at(&mut app.session, sheet, point, band, draw).map_err(|error| error.to_string())?;
+    let picked = |hit: drawing_scene::LineHit| {
+        let of = match hit.source {
+            Source::Edge { edge, .. } => Of::Edge(edge),
+            Source::Silhouette { face } => Of::Outline(face),
+        };
+        (
+            hit.view,
+            Picked {
+                body: hit.body.body,
+                of,
+                path: hit.body.path,
+                shape: shape_of(&hit.path),
+                stroke: hit.path,
+                turn: hit.turn,
+                outline: None,
+                round: None,
+                ends: None,
+                traced: None,
+            },
+        )
     };
-    Ok(Some((
-        hit.view,
-        Picked {
-            body: hit.body.body,
-            of,
-            path: hit.body.path,
-            shape: shape_of(&hit.path),
-            stroke: hit.path,
-            turn: hit.turn,
-            outline: None,
-            round: None,
-            ends: None,
-        },
-    )))
+    let mut hits = hits.into_iter();
+    let Some(nearest) = hits.next().map(picked) else { return Ok(None) };
+    if want == Want::Nearest || nearest.1.marks_centre(app) {
+        return Ok(Some(nearest));
+    }
+    Ok(Some(hits.map(picked).find(|(_, p)| p.marks_centre(app)).unwrap_or(nearest)))
 }
 
 /// [`pick`], and on a flat pattern view, which draws no model lines, a place of its body's flat
@@ -254,6 +295,7 @@ pub(super) fn pick_with_flat(app: &mut SolveApp, sheet: u64, point: Vec2, band: 
             outline: None,
             round: None,
             ends: None,
+            traced: None,
         };
         (hit.view, picked)
     }))
@@ -268,6 +310,19 @@ pub(super) fn with_outline(app: &SolveApp, view: u64, picked: Picked) -> Picked 
     let at = picked.stroke.first().map(|seg| seg.point_at(0.5));
     let read = at.and_then(|at| solidcraft_engine::cmd::drawing_picked_outline(&app.session, view, &picked.body, face, &picked.path, at));
     Picked { outline: read.and_then(|r| r.outline), round: read.map(|r| r.round), ends: read.and_then(|r| r.ends), ..picked }
+}
+
+/// `picked`, read by [`with_outline`], with the edge its outline traces at `point`, where it was
+/// clicked ([`Picked::traced`]).
+pub(super) fn with_traced(app: &SolveApp, view: u64, picked: Picked, point: Vec2) -> Picked {
+    let Of::Outline(face) = picked.of else { return picked };
+    // Only these trace an edge a dimension can use instead: a whole cylinder's outline lines run
+    // along none, and a cone's or a sphere's outline is its own size.
+    if picked.round != Some(RoundFace::Torus) && !picked.is_part_of_cylinder() {
+        return picked;
+    }
+    let traced = solidcraft_engine::cmd::drawing_traced_edge(&app.session, view, &picked.body, face, &picked.path, &picked.stroke, point, false);
+    Picked { traced, ..picked }
 }
 
 /// Paints a picked edge's stroke, so the picks show.
@@ -286,15 +341,21 @@ pub(super) fn paint_pick(painter: &egui::Painter, at: OnScreen, shape: Shape, pa
 /// The edge a click at `point` would pick, kept while the pointer rests there. None when the tool
 /// picks nothing more (`more` false), where a click places what it picked instead.
 pub(super) fn hovered(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool) -> Option<(u64, Picked)> {
-    hovered_in(app, at, sheet, point, band, more, false)
+    hovered_want(app, at, sheet, point, band, more, Want::Nearest)
+}
+
+/// [`hovered`], taking among the lines within `band` the one `want` says.
+pub(super) fn hovered_want(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool, want: Want) -> Option<(u64, Picked)> {
+    hovered_in(app, at, sheet, point, band, more, want, false)
 }
 
 /// [`hovered`], with a flat pattern view's places too ([`pick_with_flat`]): the Dimension tool's.
 pub(super) fn hovered_with_flat(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool) -> Option<(u64, Picked)> {
-    hovered_in(app, at, sheet, point, band, more, true)
+    hovered_in(app, at, sheet, point, band, more, Want::Nearest, true)
 }
 
-fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool, flat: bool) -> Option<(u64, Picked)> {
+#[allow(clippy::too_many_arguments)]
+fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f64, more: bool, want: Want, flat: bool) -> Option<(u64, Picked)> {
     if !more {
         app.drawing_workspace.edge_hover = None;
         return None;
@@ -310,14 +371,16 @@ fn hovered_in(app: &mut SolveApp, at: OnScreen, sheet: u64, point: Vec2, band: f
         // as drawn when it was picked.
         .filter(|h| {
             h.sheet == sheet
+                && h.want == want
                 && h.revision == revision
                 && h.drawn == drawn
                 && h.flat == flat
                 && h.hit.is_some()
                 && h.at.dist(point) * at_scale(at) <= RELAYOUT_PX
         });
-    let looked_up = |app: &mut SolveApp| if flat { pick_with_flat(app, sheet, point, band, false) } else { pick(app, sheet, point, band, false) };
-    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, flat, hit: looked_up(app).ok().flatten() });
+    let looked_up =
+        |app: &mut SolveApp| if flat { pick_with_flat(app, sheet, point, band, false) } else { pick_want(app, sheet, point, band, false, want) };
+    let hover = kept.unwrap_or_else(|| Hover { sheet, revision, drawn, at: point, want, flat, hit: looked_up(app).ok().flatten() });
     let hit = hover.hit.clone();
     app.drawing_workspace.edge_hover = Some(hover);
     hit

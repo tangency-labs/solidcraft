@@ -141,6 +141,7 @@ pub use design_link::component_link_open_warning;
 pub use drawing_dimension::Outline as DrawingOutline;
 pub use drawing_dimension::picked_outline as drawing_picked_outline;
 pub use drawing_dimension::preview_scene as drawing_dimension_preview;
+pub use drawing_dimension::traced_edge as drawing_traced_edge;
 pub(crate) use drawing_note::alone_on_view as note_alone_on_view;
 pub(crate) use drawing_sketch::refuse_outside_drawing;
 pub use drawing_ui::{icon as drawing_icon, pending_icon as drawing_pending_icon};

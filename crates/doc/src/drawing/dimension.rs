@@ -73,7 +73,7 @@
 //! refuse a pick that doesn't name one thing.
 
 use cad_geom::det::DetMath;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
@@ -994,16 +994,39 @@ impl Document {
     /// a rounded corner's two end arcs. The length that face's outline shows runs between their
     /// centres. None unless the face has exactly two.
     pub fn face_round_ends(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Option<[usize; 2]> {
-        let mut picker = Picker::new(self, model, path);
-        let (body, face) = picker.face(pick).ok()?;
-        let edges = solidcraft_kernel::face_edge_indices(&picker.state.bodies.get(body)?.body, face);
-        let mut round: Vec<usize> = edges.into_iter().filter(|&edge| picker.round(body, edge).is_ok()).collect();
-        round.sort_unstable();
-        round.dedup();
-        match round.as_slice() {
+        match self.face_round_edges(model, pick, path).as_slice() {
             [a, b] => Some([*a, *b]),
             _ => None,
         }
+    }
+
+    /// Every round edge (circle or arc, as [`Document::edge_is_round`] reads them) that bounds the
+    /// face `pick` names, by their index among its body's edges, in order: all of them, where
+    /// [`Document::face_round_ends`] wants exactly two (a fillet's torus has more than two).
+    pub fn face_round_edges(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Vec<usize> {
+        let mut picker = Picker::new(self, model, path);
+        let Ok((body, face)) = picker.face(pick) else { return Vec::new() };
+        let Some(state) = picker.state.bodies.get(body) else { return Vec::new() };
+        let edges = solidcraft_kernel::face_edge_indices(&state.body, face);
+        let mut round: Vec<usize> = edges.into_iter().filter(|&edge| picker.round(body, edge).is_ok()).collect();
+        round.sort_unstable();
+        round.dedup();
+        round
+    }
+
+    /// The edges between the face `pick` names and another face of its body, by their index among
+    /// the body's edges: the lines a view may draw where it draws the face's outline instead, such
+    /// as where a fillet runs into the face beside it. A seam, with this face on both sides, is none.
+    pub fn face_border_edges(&self, model: &Model, pick: &EdgePick, path: &[u64]) -> Vec<usize> {
+        let mut picker = Picker::new(self, model, path);
+        let Ok((body, face)) = picker.face(pick) else { return Vec::new() };
+        let Some(state) = picker.state.bodies.get(body) else { return Vec::new() };
+        let beside: BTreeSet<usize> = solidcraft_kernel::face_neighbours(&state.body, face)
+            .into_iter()
+            .flat_map(|other| solidcraft_kernel::face_edge_indices(&state.body, other))
+            .collect();
+        let edges = solidcraft_kernel::face_edge_indices(&state.body, face);
+        edges.into_iter().filter(|edge| beside.contains(edge)).collect()
     }
 
     /// The surface the named `face` lies on, found on `model` as a dimension finds it and read
