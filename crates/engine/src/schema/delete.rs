@@ -35,7 +35,7 @@ pub struct SelectionDeleteParams {
     #[serde(default)]
     pub preserve_projection_link: bool,
     /// What to delete, as selection items: `{"type": "feature", "id": 3}`, `{"type": "body",
-    /// "name": "Body1"}`, `{"type": "sketch_curve", "id": "c1"}` and so on. At most 10000. Items
+    /// "name": "Body1"}`, `{"type": "joint_origin", "name": "Seat"}` and so on. At most 10000. Items
     /// that can't be deleted (an origin plane, an edge or vertex, a profile outside the sketch
     /// being edited) are named in `skipped`.
     #[serde(default)]
@@ -125,6 +125,7 @@ impl JsonSchema for SelectionItems {
             "items": {"anyOf": [
                 item("occurrence", &[("path", &path)], &[]),
                 item("body", &[("name", &text)], &[]),
+                item("joint_origin", &[("name", &text)], &[]),
                 item("edge", &[("body", &text), ("index", &count), ("point", &point)], &[]),
                 item("face", &[("body", &text), ("index", &count), ("point", &point)], &[]),
                 item("feature", &[("id", &count)], &[]),
@@ -235,6 +236,10 @@ pub struct SelectionDeleteResult {
     /// The ids of the joints that went (or would go): the ones asked for, and those on an
     /// occurrence deleted.
     pub deleted_joints: Vec<u64>,
+    /// The names of the named joint origins that went (or would go): the ones asked for, and
+    /// those on an occurrence deleted. Left out when none went.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub deleted_joint_origins: Vec<String>,
     /// The bodies still there that got a Remove feature, by name.
     pub bodies: Vec<String>,
     /// The names of the features that would fail (or now fail) to rebuild without what went,

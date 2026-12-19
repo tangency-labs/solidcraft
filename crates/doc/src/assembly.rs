@@ -602,6 +602,24 @@ impl ExpressedMove {
 pub const MAX_PLACEMENT_DEPTH: usize = 64;
 pub const MAX_PLACEMENTS: usize = 100_000;
 
+impl PlaneRef {
+    /// Whether the plane is found again each time in its feature's component (#32918): a plane
+    /// the design names (an origin plane, a construction plane, a datum), one found on model
+    /// geometry, or one offset, turned about a fixed axis or flipped from such a plane. A plane
+    /// given by its place (explicit, with its origin's expressions, or a face's plane kept as it
+    /// was picked) is not: it stays where it was given ([`map_plane_ref`] moves it with a frame,
+    /// and leaves the names to their component).
+    pub fn found_in_component(&self) -> bool {
+        match self {
+            PlaneRef::Custom { .. } | PlaneRef::Placed { .. } | PlaneRef::Face { .. } => false,
+            PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } | PlaneRef::AtAngle { base, line: None, pivot: None, .. } => {
+                base.found_in_component()
+            }
+            _ => true,
+        }
+    }
+}
+
 /// `p` moved by `m` (as [`FeatureKind::transform_geometry`] moves a feature's planes).
 pub fn map_plane_ref(m: &Mat, p: &mut PlaneRef) {
     match p {
@@ -741,6 +759,38 @@ pub fn map_dir_expr(m: &Mat, d: &mut crate::DirExpr) {
 }
 
 impl FeatureKind {
+    /// The feature moved into another component by `m`, as [`Self::transform_geometry`] moves it,
+    /// except where its points are kept on the bodies they lie on (a Surface Extend saved since
+    /// #32918): each of those moves only with its body, by `moved(body)` for a body that moves
+    /// to the new component (re-expressed there), and stays as it is kept for one that does not.
+    /// A plane given by its place is kept in the sheet's frame, so it moves with the sheet; one
+    /// found in the feature's component ([`PlaneRef::found_in_component`]) moves by `m`.
+    pub fn transform_geometry_with_bodies(&mut self, m: &Mat, moved: &dyn Fn(&str) -> Option<Mat>) {
+        let FeatureKind::SurfaceExtend { body, edges, up_to, picks_on_bodies: true, .. } = self else {
+            return self.transform_geometry(m);
+        };
+        let sheet = moved(body);
+        if let Some(d) = sheet {
+            for e in edges.iter_mut() {
+                e.0 = apply_point(&d, e.0);
+            }
+        }
+        match up_to {
+            Some(crate::ExtendTo::Face(t)) => {
+                if let Some(d) = moved(&t.body) {
+                    t.point.0 = apply_point(&d, t.point.0);
+                }
+            }
+            Some(crate::ExtendTo::Plane(p)) if p.found_in_component() => map_plane_ref(m, p),
+            Some(crate::ExtendTo::Plane(p)) => {
+                if let Some(d) = sheet {
+                    map_plane_ref(&d, p);
+                }
+            }
+            Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Bounds | crate::ExtendTo::EachOther) | None => {}
+        }
+    }
+
     /// Map the feature's world geometry (points, directions, explicit planes) by `m`.
     pub fn transform_geometry(&mut self, m: &Mat) {
         if matches!(self, FeatureKind::CapturePosition { .. }) {
@@ -1065,6 +1115,35 @@ impl Document {
     pub fn active_occurrences(&self) -> impl Iterator<Item = &Occurrence> {
         let inactive = self.inactive_pattern_occurrences();
         self.occurrences.iter().filter(move |o| !inactive.contains(&o.id))
+    }
+
+    /// The active occurrences another one places, each with the one it follows and how: a mirror
+    /// image kept following its source (`component.mirror`), and a component-pattern copy, placed
+    /// from its seed. Neither moves on its own, whatever its own joints leave it.
+    pub fn followed_occurrences(&self) -> std::collections::HashMap<u64, (u64, &'static str)> {
+        let present: std::collections::HashSet<u64> = self.active_occurrences().map(|o| o.id).collect();
+        let mut follows = std::collections::HashMap::new();
+        for m in &self.assembly.mirrors {
+            if m.occurrence != m.source && present.contains(&m.occurrence) && present.contains(&m.source) {
+                follows.entry(m.occurrence).or_insert((m.source, "mirror"));
+            }
+        }
+        for (copy, seed) in self.pattern_occurrence_seeds() {
+            follows.entry(copy).or_insert((seed, "pattern"));
+        }
+        follows
+    }
+
+    /// The active top-level occurrences that are not grounded and that the joints leave free, in
+    /// document order, with how many degrees of freedom `dof` (a joint solve's) gives each. One
+    /// no joint reaches is missing from `dof` and has all 6. Mirror images and pattern copies are
+    /// in it too: [`Self::followed_occurrences`] tells them apart.
+    pub fn loose_occurrences(&self, dof: &std::collections::BTreeMap<u64, usize>) -> Vec<(u64, usize)> {
+        self.active_occurrences()
+            .filter(|o| o.parent == 0 && !o.grounded)
+            .map(|o| (o.id, dof.get(&o.id).copied().unwrap_or(6)))
+            .filter(|(_, left)| *left > 0)
+            .collect()
     }
 
     /// The first occurrence of a component (its placement for authoring).
@@ -1952,8 +2031,8 @@ pub fn eval_captured_joint(
         && let Some(joint) = doc.assembly.joints.iter().find(|j| j.id == cj.joint)
     {
         let dofs = joint.kind.dofs();
-        for (i, e) in cj.exprs.iter().enumerate().take(dofs.len()) {
-            let Some(e) = e.as_deref() else { continue };
+        for (i, expr) in out.exprs.iter_mut().enumerate().take(dofs.len()) {
+            let Some(e) = expr.as_deref() else { continue };
             let kind = if joint.kind.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
             let v = crate::eval::val(vals, e, kind)?;
             if !v.is_finite() || v.abs() >= 1e9 {
@@ -1965,6 +2044,15 @@ pub fn eval_captured_joint(
             if let Some(slot) = out.values.get_mut(i) {
                 *slot = v;
             }
+            // Capture Position keeps the typed text on the feature, including literals like
+            // "1 mm". As for joint.create, only a parameter reference drives the live joint.
+            // A literal sets its pose without removing that degree of freedom (#32849).
+            if crate::expr::references(e).is_empty() {
+                *expr = None;
+            }
+        }
+        while out.exprs.last().is_some_and(Option::is_none) {
+            out.exprs.pop();
         }
     }
     if out.values.iter().any(|v| !v.is_finite() || v.abs() >= 1e9) {
