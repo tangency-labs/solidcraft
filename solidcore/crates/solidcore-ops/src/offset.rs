@@ -651,6 +651,17 @@ pub fn shell_with(
             reason = "the asked thickness's size: a sign, not geometry"
         )]
         let inward = -thickness;
+        // A uniform prism opened at one end face: the body less the prism of its section moved
+        // in by the wall, in closed form, where the kernel proves the route covers it
+        // (`prism_shell`); every other shell as before.
+        if thickness < 0.0 && expect.solid() {
+            if let Some(made) = solidcore::prism::shell::prism_shell(k, b, &open, inward)? {
+                return match contract {
+                    Contract::Proved => replace_keeping(k, b, made, expect, kept),
+                    Contract::Closed => replace_closed(k, b, made, expect),
+                };
+            }
+        }
         if thickness < 0.0 && expect.solid() {
             // Proved: the expect proved the input a valid solid facing out just now. Closed: the
             // input counts as a solid by its topology (the contract), so its orientation is
@@ -778,11 +789,36 @@ pub fn offset_faces_with(
             _ => false,
         };
         if !ring {
+            // (the general move leaves its B-rep unspecified where it fails: the rings' retry
+            // below starts from this copy of the body as it was)
+            let before = if picked.len() > 1 {
+                Some(b.clone_standing_for_self()?)
+            } else {
+                None
+            };
             let mut exec = OffsetFacesExecutive::new();
             if let Err(e) = exec.offset_faces(k, b, &picked, distance) {
-                return Ok(Err(
-                    faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)))
-                ));
+                let refused =
+                    faces_move_refused(&exec).unwrap_or_else(|| status(e, &in_order(order)));
+                if let Some(before) = before {
+                    *b = before;
+                }
+                // (not upstream) several complete cylinder walls whose rings reach each other
+                // (two holes grown until they merge): the general move leaves the walls that
+                // cross uncut and is refused; they move by their rings together instead
+                let rings = picked.len() > 1
+                    && match solidcore::topology::brep::local_operation::offset_complete_cylinders(
+                        k, b, &picked, distance,
+                    ) {
+                        Ok(found) => found.is_some(),
+                        Err(e) => match ring_failed(status(e, &in_order(order))) {
+                            Some(stop) => return Ok(Err(stop)),
+                            None => false,
+                        },
+                    };
+                if !rings {
+                    return Ok(Err(refused));
+                }
             }
         }
         let moved = std::mem::take(b);
