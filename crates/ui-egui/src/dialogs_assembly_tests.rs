@@ -7071,3 +7071,89 @@ fn intended_pairs_stay_in_the_pair_choice_beside_many_clashes() {
         "the intended pair is offered"
     );
 }
+
+/// Regression test for #35034: while the Joint tool waits for its Component picks, the Angle field
+/// must not steal keyboard focus; clicking a body in the Browser selects it and lets the visibility
+/// shortcut (`V`) hide and show it without writing into `Angle`, both before and after picking
+/// Components.
+#[test]
+fn joint_tool_keeps_angle_unfocused_and_allows_visibility_shortcut_on_selected_body() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.home.open = false;
+    h.app.set_origin_shown(false);
+    // Add a root body visible directly under Bodies in the Browser.
+    h.app
+        .run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 30, 0], "operation": "new", "body_name": "Cover"}))
+        .unwrap();
+    h.call("ui.view", json!({"view": "iso"}));
+    h.app.fit_view();
+    h.settle();
+
+    let angle_text = |h: &crate::scenario::Harness| -> String {
+        match h.app.dialog.as_ref().map(|d| &d.kind) {
+            Some(Kind::Assembly(Asm::Joint(f))) => f.angle.clone(),
+            other => panic!("expected Joint dialog, got {other:?}"),
+        }
+    };
+    let focused = |h: &crate::scenario::Harness| h.ctx.memory(|m| m.focused());
+
+    // 1. Open Joint with on-canvas value boxes off: Angle must not steal focus while picks are empty.
+    h.app.preferences.value_boxes_in_view = false;
+    h.step(&json!({"start": "joint.create"})).unwrap();
+    h.frames(4);
+    assert_eq!(focused(&h), None, "Joint must not focus Angle before required picks are made");
+
+    // 2. Click Cover in the Browser and press V: Cover must be selected and hidden, Angle untouched.
+    h.step(&json!({"widget": "Cover"})).unwrap();
+    h.frames(3);
+    assert!(
+        h.app.session.selection.contains(&Sel::Body { name: "Cover".into() }),
+        "clicking a body row in the Browser during Joint must select it: {:?}",
+        h.app.session.selection
+    );
+    h.step(&json!({"key": "v"})).unwrap();
+    h.frames(2);
+    assert!(
+        h.app.session.visibility.hidden_bodies.contains(&"Cover".to_string()),
+        "V must hide the selected body while Joint is open"
+    );
+    assert_eq!(angle_text(&h), "0 deg", "Angle must not absorb V");
+    h.step(&json!({"key": "v"})).unwrap();
+    h.frames(2);
+    assert!(!h.app.session.visibility.hidden_bodies.contains(&"Cover".to_string()), "V must show Cover again");
+
+    // 3. Pick Component 1 in the 3D view (Component 2 still missing): Angle must still not steal focus.
+    h.app.preferences.value_boxes_in_view = true;
+    h.step(&json!({"click": {"world": [10, 10, 10]}})).unwrap();
+    h.frames(6);
+    assert!(!h.app.dialog.as_ref().unwrap().inputs[0].items.is_empty(), "Component 1 was picked");
+    assert!(h.app.dialog.as_ref().unwrap().inputs[1].items.is_empty(), "Component 2 is still empty");
+    assert_eq!(focused(&h), None, "Angle must not steal focus while Component 2 is still missing");
+    h.step(&json!({"key": "v"})).unwrap();
+    h.frames(2);
+    assert!(
+        h.app.session.visibility.hidden_bodies.contains(&"Cover".to_string()),
+        "V must still hide Cover after picking Component 1"
+    );
+    assert_eq!(angle_text(&h), "0 deg", "Angle must not absorb V after picking Component 1");
+    h.step(&json!({"key": "v"})).unwrap();
+    h.frames(2);
+
+    // 4. Pick Component 2 in the 3D view: both required picks are now in, so Angle may focus.
+    //    Then clicking Cover in the Browser to toggle visibility before selecting Alignments
+    //    must release Angle focus so V hides Cover instead of typing into Angle.
+    h.step(&json!({"click": {"world": [40, 10, 10]}})).unwrap();
+    h.frames(6);
+    assert!(!h.app.dialog.as_ref().unwrap().inputs[1].items.is_empty(), "Component 2 was picked");
+    assert!(focused(&h).is_some(), "both required picks are in: Angle may take focus");
+    h.step(&json!({"widget": "Cover"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"key": "v"})).unwrap();
+    h.frames(2);
+    assert!(
+        h.app.session.visibility.hidden_bodies.contains(&"Cover".to_string()),
+        "V must hide Cover after selecting it in Browser with both components picked"
+    );
+    assert_eq!(angle_text(&h), "0 deg", "Angle must stay 0 deg when toggling visibility for Alignments");
+}
