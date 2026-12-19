@@ -29,6 +29,7 @@ solidcraft-feature-drawing = { path = "crates/feature-drawing" }
 solidcraft-feature-holes = { path = "crates/feature-holes", default-features = false }
 solidcraft-feature-frames = { path = "crates/feature-frames", default-features = false }
 solidcraft-feature-route = { path = "crates/feature-route" }
+solidcraft-feature-ink = { path = "crates/feature-ink" }
 solidcraft-feature-cell-grid = { path = "crates/feature-cell-grid", default-features = false }
 # Without its default `mesh-convert` (Convert Mesh's Standard method, which still needs
 # solidcore): solidcraft-doc's `mesh-convert` turns it on, and the app roots turn that on.
