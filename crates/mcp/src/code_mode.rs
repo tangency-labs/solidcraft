@@ -412,7 +412,8 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
     let start = Undo::begin(b);
     let mut steps = Steps::default();
     let result = on_worker(b, ctx, &mode, source, &mut steps);
-    let mut reply = json!({"ok": result.is_ok(), "steps": steps.rows, "commands": steps.ran.len() - steps.reads, "reads": steps.reads});
+    let commands = steps.ran.len().saturating_sub(steps.reads);
+    let mut reply = json!({"ok": result.is_ok(), "steps": steps.rows, "commands": commands, "reads": steps.reads});
     match &result {
         Ok(outcome) => {
             reply["value"] = outcome.value.clone();
@@ -433,16 +434,20 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
         crate::batch_report::attach(b, before.as_ref(), &mut reply);
     }
     let go_back = dry_run || (result.is_err() && rollback);
-    if go_back {
-        let (went_back, undone) = start.rollback(b, steps.ran.len());
+    if go_back && commands > 0 {
+        let (went_back, undone) = start.rollback(b, commands);
         reply["rolled_back"] = json!(went_back);
         reply["undone"] = json!(undone);
     } else {
         start.finish(b);
+        if go_back {
+            reply["rolled_back"] = json!(false);
+            reply["undone"] = json!(0);
+        }
     }
     if dry_run {
         reply["dry_run"] = json!(true);
-    } else if result.is_err() && !rollback && !steps.ran.is_empty() {
+    } else if result.is_err() && !rollback && commands > 0 {
         reply["note"] = json!("rollback: false, so the steps that ran stay in the design");
     }
     text_result(&reply, result.is_err(), opts)
