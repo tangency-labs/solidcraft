@@ -4658,6 +4658,33 @@ fn wall_from(region: &[(Patch, bool)], side: f64, face: &dyn FaceRegion, fold: [
 mod tests {
     use super::*;
 
+    /// The grid evaluation of a base patch is the point-by-point one to a stated rounding
+    /// bound: on the rational quarter cylinder (r 10, 20 high) and the parabola, every point
+    /// of a 7 x 7 grid on every patch is within 1e-12 of `point_and_normal`'s (about 50 ULPs of
+    /// the coordinates) and every unit normal within 1e-12.
+    #[test]
+    fn a_base_patch_on_its_sample_grid_is_its_points_one_by_one() {
+        for s in [quarter_cylinder(), parabola(true)] {
+            let (_, _, ps) = patches(&s).unwrap();
+            for patch in ps.iter().flatten() {
+                let pe = PatchEval::of(patch);
+                let [u0, u1, v0, v1] = pe.range;
+                let us: [f64; 7] =
+                    core::array::from_fn(|i| u0 + (u1 - u0) * (i as f64 + 0.5) / 7.0);
+                let vs: [f64; 7] =
+                    core::array::from_fn(|j| v0 + (v1 - v0) * (j as f64 + 0.5) / 7.0);
+                let grid = pe.points_and_normals_on(&us, &vs).unwrap().unwrap();
+                for (i, row) in grid.iter().enumerate() {
+                    for (j, &(p, n)) in row.iter().enumerate() {
+                        let (q, m) = pe.point_and_normal(us[i], vs[j]).unwrap();
+                        assert!((p - q).length() <= 1e-12, "{p:?} {q:?}");
+                        assert!((n - m).length() <= 1e-12, "{n:?} {m:?}");
+                    }
+                }
+            }
+        }
+    }
+
     /// The quadratic Bezier `(-10, 0), (0, 10), (10, 0)` in xy extruded 20 along z
     /// (`two_spans`: a knot inserted at 1/2), u along the curve, v along z.
     pub(crate) fn parabola(two_spans: bool) -> Nurb {
