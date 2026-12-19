@@ -1,0 +1,1 @@
+boolean: a cut beside a seam its plane, cylinder or sphere provably misses makes no seam contact (#26776)
