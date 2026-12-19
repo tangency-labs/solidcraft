@@ -445,7 +445,7 @@ fn groups(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect, workspace: &W
     use crate::ribbon;
     use crate::ui_kit::BackingTooltipExt as _;
     let t = solidcraft_theme::Tokens::get();
-    let labels = app.preferences.ribbon_labels;
+    let labels = crate::toolbar::labels(app);
     let built: Vec<(String, Vec<EntryButton>)> = tab
         .groups
         .iter()
