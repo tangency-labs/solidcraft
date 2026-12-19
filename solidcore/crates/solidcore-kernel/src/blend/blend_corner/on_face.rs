@@ -483,7 +483,7 @@ pub fn fit_cylindrical_spring(
             lo = lo.min(bound.lo);
             hi = hi.max(bound.hi);
         }
-        if !(lo < hi) {
+        if lo.partial_cmp(&hi) != Some(std::cmp::Ordering::Less) {
             return Ok(None);
         }
         near = chord.max(lo).min(hi);
