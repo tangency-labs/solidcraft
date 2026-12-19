@@ -3141,24 +3141,10 @@ mod imp {
             return Err(KernelError::Invalid("a loft to a point needs a section".into()));
         };
         let rows = sections.iter().map(|(pl, pieces)| curves(pl, pieces)).collect::<Result<Vec<_>>>()?;
-        let centre = |(pl, pieces): &(Plane, Vec<Piece>)| {
-            let n = pieces.len().max(1) as f64;
-            pieces.iter().fold(Vec3::ZERO, |sum, x| sum + pl.to_world(x.seg.start())) * (1.0 / n)
-        };
-        let mut stops: Vec<Vec3> = sections.iter().map(centre).collect();
-        stops.push(apex);
-        let mut along = vec![0.0];
-        for w in stops.windows(2) {
-            if let [a, b] = w {
-                let last = along.last().copied().unwrap_or(0.0);
-                along.push(last + (*b - *a).length());
-            }
-        }
-        let total = along.last().copied().unwrap_or(0.0);
-        if !(total.is_finite() && total > 0.0) || along.windows(2).any(|w| !matches!(w, [a, b] if a < b)) {
-            return Err(KernelError::Invalid("a loft to a point needs its sections and the point apart from one another".into()));
-        }
-        let along: Vec<f64> = along.iter().map(|d| d / total).collect();
+        // each row given by its pieces' starts; solidcore places the rows along the loft
+        let starts: Vec<Vec<[f64; 3]>> = sections.iter().map(|(pl, pieces)| pieces.iter().map(|x| p(pl.to_world(x.seg.start()))).collect()).collect();
+        let along = solidcore_ops::sweep::loft_row_params(&starts, p(apex))
+            .map_err(|_| KernelError::Invalid("a loft to a point needs its sections and the point apart from one another".into()))?;
         let brep = Brep::loft_to_point_through(&rows, p(apex), &along).map_err(|e| failed("loft to a point", e))?;
         name_loft_to_point(body_of(brep, "loft to a point")?, plane, base)
     }

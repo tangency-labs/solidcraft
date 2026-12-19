@@ -1476,6 +1476,17 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// A loft through two or more closed planar `sections`, in order, closing at `apex` past the
+    /// last, held by this kernel, with its history over no operands. `None`: the router runs
+    /// solidcore's (#15860).
+    fn loft_sections_to_point(
+        &self,
+        _sections: &[(crate::Plane, crate::Loop2)],
+        _apex: crate::Vec3,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// A loft through `sections` (each a loop on its plane), guided by `rails` fitted as `fit`
     /// says, held by this kernel, with its history over no operands. `None`: the router runs
     /// solidcore's.
