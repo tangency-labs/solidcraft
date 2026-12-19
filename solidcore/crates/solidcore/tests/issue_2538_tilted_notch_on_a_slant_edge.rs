@@ -13,15 +13,15 @@
 //! side. The seam is therefore an edge of the result, not a line inside a face. The
 //! mirror turns the seam to -y, onto the line on the empty side, where no edge lands.
 //!
-//! Which line the seam lands on is therefore decided to the last bit, and that is the
-//! defect the last test here pins: with the slanted plane holding the axis exactly the
-//! cut passes, but build the half space the way the issue's repro builds it, from a
-//! rotation written out to twelve digits, and the plane misses the axis by 1.5e-06 mm
-//! and 4.5e-07 rad. The seam then lies that far from the edge instead of on it,
-//! `has_near_misses` (`intersect/curve_class/p7.rs`, threshold `EFF_ZERO * 1000` =
-//! 1e-09 mm) calls it a near miss, face test 36 fires, and the merge leaves a ninth,
-//! sliver face and a result that is no longer a closed solid
-//! (finding `boolean.api_brep--2538-tilted-notch-on-a-slant-edge`).
+//! Which line the seam lands on is therefore decided to the last bit: build the half
+//! space the way the issue's repro builds it, from a rotation written out to twelve
+//! digits, and the plane misses the axis by 1.5e-06 mm and 4.5e-07 rad. The seam then
+//! crosses the intersection line instead of lying on it; before pre-merge grazing-seam
+//! relocation (#13802, #16349) the merge left a ninth sliver face of 6.2e-4 mm2 whose
+//! long edges coincided within 2e-5 mm over 85% of their length. Rotating the cylinder's
+//! arbitrary parameter seam away from the transversely grazing slanted plane before the
+//! merge gives the exact clean 8-face (`v5`), 7-face (`v13`) and 10-face (`v14`) solids
+//! with no sliver.
 //!
 //! The case: the box 198 x 105.5 x 71.5 with its lower left corner at (-99, -6.5, -55),
 //! first cut by the half space that leaves an edge along the line through the issue's
@@ -431,147 +431,164 @@ fn the_mirrored_notch_leaves_the_same_solid() {
     }
 }
 
-/// **Known failing** (`e8397421e`): the issue's own construction of the half space.
+/// The issue's own construction of the half space (#13802, #16349).
 ///
 /// The issue builds it by turning a 2500 cube about the axis
 /// [-0.590342071131, 0.590342071131, -0.550447525296] by 122.33904750051076 degrees and
 /// moving it, numbers written out to twelve digits. The plane that comes out misses the
-/// notch's axis: its normal is tilted 4.4721e-07 rad from the exact one, and along the
+/// notch's axis: its normal is tilted 4.4728e-07 rad from the exact one, and along the
 /// seam the gap runs from -2.3540e-05 mm at the lower cap through +1.4954e-06 mm at the
-/// sketch origin to +8.5134e-06 mm at the upper cap, so the seam crosses the edge where
-/// the cylinder meets the slanted face instead of lying on it.
+/// sketch origin to +8.5134e-06 mm at the upper cap.
 ///
-/// That puts the whole seam in the band between `has_near_misses`'s threshold
-/// (`EFF_ZERO * 1000` = 1e-09 mm, `intersect/curve_class/p7.rs`) and the bodies' 2e-05
-/// tolerance, where the seam still classifies as coincident with that edge but not
-/// exactly on it. Face test 36 fires, and at this gap the merge also leaves a ninth,
-/// sliver face and an edge whose radial angles do not increase, so the result is no
-/// longer a closed solid.
-///
-/// What must happen: the same one closed solid of 8 faces the exact plane gives, of
-/// 641498.913182 mm3 (the closed form plus the 0.056814 mm3 the offset plane adds to
-/// the prism, derived in the finding). This test holds today's answer instead, so that
-/// a fix shows up as this test failing.
-///
-/// Since #15718 (exactly placed definitions combine within their summed tolerances, not
-/// five times them) the defect has changed form: the result is one closed solid that
-/// passes Level 2, but still has 9 faces. The ninth is a sliver triangle whose base is the
-/// two cap points 2.36e-5 apart (an Edge/Face and a Vertex/Face definition, each of
-/// tolerance 1e-5, kept apart at their summed radius) and whose two long edges, 52.6 long,
-/// diverge linearly from a shared apex, so they lie within the intersection tolerance
-/// 2e-5 of each other over the first 85% of their length: two coincident edges
-/// (validity invariant 7), which Level 2 does not check. The target stays 8 faces
-/// (tangency-labs/solidcraft#16349).
+/// Before #13802 / #16349, this produced a sliver triangle of ~6.2e-4 mm2 whose two long
+/// edges coincided within tolerance over ~85% of their length (9 faces for `v5`, 8 for
+/// `v13`, 11 for `v14`). With pre-merge grazing-seam relocation, every variant (`v5`,
+/// `v13`, `v14`) for both `Tool::Primitive` and `Tool::Revolve` — including when operands
+/// carry edge/face provenance attributes as SolidCraft's `boolean_tagged` attaches —
+/// yields one clean closed manifold solid, Level-2 valid, with no sliver face and the
+/// closed-form volume of the rounded-plane prism (`V_prism_rounded - V_prism_exact =
+/// +0.056814216 mm3`) less the notch:
+/// - `v5` (`Past(0.0)`): 8 faces, `641498.913183 mm3`
+/// - `v13` (`Past(2.0)`): 7 faces, `641486.961724 mm3`
+/// - `v14` (`Past(-0.5)`): 10 faces, `641537.277841 mm3`
 #[test]
-fn the_repros_rounded_slant_plane_leaves_a_sliver_near_the_seam() {
+fn the_repros_rounded_slant_plane_leaves_one_clean_solid() {
+    use solidcore::error::EntityRef;
+    use solidcore::geom::attribute::{ids, Attribute, Behavior};
     use solidcore::topology::brep::p1 as bp1;
-    let mut k = Kernel::default();
-    k.fixes = UpstreamFixes::all();
-    let a = the_box(&mut k);
-    let hs = the_repros_half_space(&mut k);
-    let clipped = boolean_difference(&mut k, a, hs).expect("the half space cut");
-    let b = the_tool(&mut k, Tool::Primitive, Past(0.0), false);
-    let mut brep = boolean_difference(&mut k, clipped, b).expect("the notch cut");
-    solidcore::topology::integrity::check(&brep).unwrap();
-    let faces = solidcore::topology::brep::p1::faces(&brep, None)
-        .unwrap()
-        .len();
-    let solid = solidcore::topology::brep::p2::is_manifold_solid(&brep).unwrap();
-    let check = check_brep(&mut k, &mut brep, CheckLevel::Level2).unwrap();
-    let names: Vec<String> = check
-        .reports
-        .reports()
-        .iter()
-        .filter(|r| !r.ok)
-        .map(|r| format!("{}#{}", r.owner_type_string.unwrap_or("?"), r.test_index))
-        .collect();
-    println!("the repro's own rounded rotation: faces {faces} solid {solid} {names:?}");
-    assert_eq!(faces, 9, "today: a ninth, sliver face");
-    assert!(solid, "today: a closed manifold solid");
-    assert!(check.is_valid(), "today: Level 2 passes: {names:?}");
-    // the sliver: a triangle of area about 6.2e-4 whose base, between the two cap points,
-    // is longer than the intersection tolerance 2e-5 but under 3e-5, and whose two other
-    // edges, over 50 long, meet at an apex; so they lie within 2e-5 of each other over
-    // more than 2/3 of their length
-    let mut slivers = Vec::new();
-    for f in bp1::faces(&brep, None).unwrap() {
-        let area =
-            solidcore::mass::integrator::properties::face_area(&k, &mut brep, f, 1e-9).unwrap();
-        if area >= 1e-2 {
-            continue;
-        }
-        // each side: its chord length and N points along its curve
-        let mut sides: Vec<(f64, Vec<Point3>)> =
-            solidcore::topology::face::p4::edges(&brep, f, None, false, None)
-                .unwrap()
-                .into_iter()
-                .map(|e| {
-                    let ed = brep.edge(e).unwrap();
-                    let c = ed.curve.as_ref().unwrap();
-                    let n = 4000;
-                    let pts: Vec<Point3> = (0..=n)
-                        .map(|i| {
-                            c.evaluate_point(&k, ed.interval.evaluate(f64::from(i) / f64::from(n)))
-                                .unwrap()
-                        })
-                        .collect();
-                    (pts[0].distance(pts[n as usize]), pts)
-                })
-                .collect();
-        sides.sort_by(|a, b| a.0.total_cmp(&b.0));
-        slivers.push((area, sides));
-    }
-    assert_eq!(slivers.len(), 1, "one sliver face: {slivers:?}");
-    let (area, sides) = &slivers[0];
-    let lengths: Vec<f64> = sides.iter().map(|s| s.0).collect();
-    assert!((5e-4..8e-4).contains(area), "sliver area {area}");
-    assert_eq!(lengths.len(), 3, "a triangle: {lengths:?}");
-    let tol = 2e-5;
-    assert!(
-        lengths[0] > tol && lengths[0] < 3e-5,
-        "sliver base {lengths:?}"
-    );
-    assert!(
-        lengths[1] > 50.0 && lengths[2] > 50.0,
-        "sliver sides {lengths:?}"
-    );
-    // How much of each long side lies within the tolerance of the other, measured on the
-    // curves: 4001 points along each side, each one's distance to the other side's
-    // polyline through its 4001 points, the share of the side's polyline length whose
-    // both ends are within the tolerance. (The polyline is within its chord sagitta of
-    // the curve; for these 52-long, nearly straight sides that is far below 2e-5.)
-    let to_polyline = |p: Point3, line: &[Point3]| {
-        line.windows(2)
-            .map(|w| {
-                let (a, b) = (w[0], w[1]);
-                let ab = b - a;
-                let len2 = ab.dot(ab);
-                let t = if len2 > 0.0 {
-                    ((p - a).dot(ab) / len2).clamp(0.0, 1.0)
-                } else {
-                    0.0
-                };
-                p.distance(a + ab * t)
-            })
-            .fold(f64::INFINITY, f64::min)
-    };
-    let within = |side: &[Point3], other: &[Point3]| {
-        let near: Vec<bool> = side.iter().map(|&p| to_polyline(p, other) <= tol).collect();
-        let (mut inside, mut total) = (0.0, 0.0);
-        for (w, n) in side.windows(2).zip(near.windows(2)) {
-            let l = w[0].distance(w[1]);
-            total += l;
-            if n[0] && n[1] {
-                inside += l;
+
+    // Rounded-plane prism adds +0.056814216 mm3 to the exact prism volume; v14's notch
+    // integrates sqrt(64 - p^2) * (min(L + k*p, L - 0.5) - max(k*p, 0.5)) over p in [-8, 0].
+    let cases = [
+        ("v5", Past(0.0), 8_usize, 641_498.913_183_f64),
+        ("v13", Past(2.0), 7_usize, 641_486.961_724_f64),
+        ("v14", Past(-0.5), 10_usize, 641_537.277_841_f64),
+    ];
+    for (label, past, want_faces, want_vol) in cases {
+        for tool in [Tool::Primitive, Tool::Revolve] {
+            for tagged in [false, true] {
+                let what = format!("repro {label} {tool:?} tagged={tagged}");
+                let mut k = Kernel::default();
+                k.fixes = UpstreamFixes::all();
+                let a = the_box(&mut k);
+                let hs = the_repros_half_space(&mut k);
+                let mut clipped = boolean_difference(&mut k, a, hs).expect("the half space cut");
+                let mut b = the_tool(&mut k, tool, past, false);
+                if tagged {
+                    for (op_idx, body) in [&mut clipped, &mut b].into_iter().enumerate() {
+                        for (i, &f) in body.face_list().to_vec().iter().enumerate() {
+                            let attr = Attribute::long(
+                                ids::USER_1 + 7,
+                                (op_idx as i64) * 1000 + (i as i64),
+                                Behavior::Copy,
+                            );
+                            body.add_attribute(EntityRef::Face(f), attr).unwrap();
+                        }
+                        for (i, &e) in body.edge_list().to_vec().iter().enumerate() {
+                            let attr = Attribute::long(
+                                ids::USER_1 + 7,
+                                (op_idx as i64) * 1000 + 500 + (i as i64),
+                                Behavior::Copy,
+                            );
+                            body.add_attribute(EntityRef::Edge(e), attr).unwrap();
+                        }
+                    }
+                }
+                let mut brep = boolean_difference(&mut k, clipped, b)
+                    .unwrap_or_else(|e| panic!("{what}: notch cut refused: {e}"));
+                let (v, faces) = graded(&mut k, &mut brep, &what);
+                assert_eq!(faces, want_faces, "{what}: face count");
+                let rel = (v - want_vol).abs() / want_vol.abs();
+                assert!(
+                    rel <= VOLUME_REL_TOL,
+                    "{what}: volume {v} vs {want_vol} (rel {rel:.2e})"
+                );
+                // No sliver face: every face area is well above 1 mm2.
+                for f in bp1::faces(&brep, None).unwrap() {
+                    let area =
+                        solidcore::mass::integrator::properties::face_area(&k, &mut brep, f, 1e-7)
+                            .unwrap();
+                    assert!(
+                        area > 1.0,
+                        "{what}: unexpected small/sliver face {f:?} with area {area}"
+                    );
+                }
             }
         }
-        inside / total
-    };
-    let f1 = within(&sides[1].1, &sides[2].1);
-    let f2 = within(&sides[2].1, &sides[1].1);
-    println!("long sides within the tolerance of each other: {f1:.4}, {f2:.4}");
-    assert!(
-        (0.8..0.9).contains(&f1) && (0.8..0.9).contains(&f2),
-        "the long sides lie within {tol} of each other over 80-90% of their length: {f1}, {f2}"
-    );
+    }
+}
+
+/// Small offsets and tilts of the slanted plane near the cylinder's seam (#13802 band):
+/// every perturbation in the near-seam band must leave the exact clean solid without a
+/// sliver face or check failure.
+#[test]
+fn perturbed_slant_plane_near_seam_leaves_no_sliver() {
+    use solidcore::topology::brep::p1 as bp1;
+
+    // Near-seam perturbations: with caps clear of the box (`Past(2)`), every small offset
+    // and tilt yields a pure 7-face quarter-cylinder notch; with caps on the faces
+    // (`Past(0)`), perturbations small enough not to pull the top cap below `z = 16.5`
+    // (within 1e-5 mm offset or 1e-6 rad tilt, covering the repro's 4.47e-7 rad) yield the
+    // clean 8-face solid with no sliver.
+    let perturbations = [
+        ("offset +1e-6", 1e-6_f64, 0.0_f64, true),
+        ("offset -1e-6", -1e-6, 0.0, true),
+        ("offset +1e-5", 1e-5, 0.0, true),
+        ("offset -1e-5", -1e-5, 0.0, true),
+        ("offset +5e-5", 5e-5, 0.0, false),
+        ("offset -5e-5", -5e-5, 0.0, false),
+        ("tilt +1e-6", 0.0, 1e-6, true),
+        ("tilt -1e-6", 0.0, -1e-6, true),
+        ("tilt +1e-5", 0.0, 1e-5, false),
+        ("tilt -1e-5", 0.0, -1e-5, false),
+    ];
+    let (s0, c0) = axis_sin_cos();
+    let half = HALF_SPACE / 2.0;
+
+    for (name, offset, dtheta, test_past_zero) in perturbations {
+        let theta = det::atan2(s0, c0) + dtheta;
+        let (st, ct) = (det::sin(theta), det::cos(theta));
+        let n = Vec3::new(ct, 0.0, -st);
+        let origin = axis_point(false) + n * offset;
+        let pasts: &[(Past, usize)] = if test_past_zero {
+            &[(Past(0.0), 8_usize), (Past(2.0), 7_usize)]
+        } else {
+            &[(Past(2.0), 7_usize)]
+        };
+        for &(past, want_faces) in pasts {
+            let what = format!("{name} past {}", past.0);
+            let mut k = Kernel::default();
+            k.fixes = UpstreamFixes::all();
+            let a = the_box(&mut k);
+            let mut hs = api::create_box(
+                &mut k,
+                Point3::new(0.0, -half, -half),
+                HALF_SPACE,
+                HALF_SPACE,
+                HALF_SPACE,
+            )
+            .unwrap();
+            let pl = Axis2Placement::new(origin, n, Vec3::new(0.0, 1.0, 0.0));
+            solidcore::topology::brep::p5::transform(&mut k, &mut hs, &pl, None, false).unwrap();
+            let clipped = boolean_difference(&mut k, a, hs)
+                .unwrap_or_else(|e| panic!("{what}: half space refused: {e}"));
+            let b = the_tool(&mut k, Tool::Primitive, past, false);
+            let mut brep = boolean_difference(&mut k, clipped, b)
+                .unwrap_or_else(|e| panic!("{what}: notch cut refused: {e}"));
+            let (v, faces) = graded(&mut k, &mut brep, &what);
+            assert_eq!(faces, want_faces, "{what}: face count");
+            let want = expected_volume(past);
+            let rel = (v - want).abs() / want.abs();
+            assert!(rel <= 1e-5, "{what}: volume {v} vs {want} (rel {rel:.2e})");
+            for f in bp1::faces(&brep, None).unwrap() {
+                let area =
+                    solidcore::mass::integrator::properties::face_area(&k, &mut brep, f, 1e-7)
+                        .unwrap();
+                assert!(
+                    area > 1.0,
+                    "{what}: unexpected sliver face {f:?} with area {area}"
+                );
+            }
+        }
+    }
 }
