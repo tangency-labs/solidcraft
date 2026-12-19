@@ -12,6 +12,7 @@
 
 pub use cad_geom::carried::PathEnd;
 use cad_geom::carried::{Station, rail, rail_knots, stations};
+use cad_geom::det::DetMath;
 use solidcore_record::brep::{Brep, Curve, Curve2, Edge, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, Surface, VERSION, Vertex};
 use solidcore_record::{Plane, Region2, Seg2, Vec2};
 use solidcraft_geom::prelude::*;
@@ -39,7 +40,7 @@ impl Side {
             Seg2::Arc { center, radius, start, sweep } => {
                 let n = (sweep.abs() / std::f64::consts::FRAC_PI_2 - 1e-9).ceil().max(1.0);
                 let half = sweep / n / 2.0;
-                let w = half.cos();
+                let w = half.det_cos();
                 let on = |angle: f64, r: f64| center + Vec2::from_angle(angle) * r;
                 let mut controls = vec![(seg.start(), 1.0)];
                 let mut knots = vec![0.0; 3];

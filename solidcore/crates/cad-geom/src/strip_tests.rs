@@ -196,16 +196,16 @@ fn rounded_bar() -> Mesh {
     let crown = arc(&|f| on(6. * (1. - f), 6. * f));
     let floor = arc(&|f| {
         v(
-            60. + 6. * (f * turn / 2.).sin(),
-            6. * (f * turn / 2.).cos(),
+            60. + 6. * (f * turn / 2.).det_sin(),
+            6. * (f * turn / 2.).det_cos(),
             0.,
         )
     });
     let wall = arc(&|f| {
         v(
-            60. + 6. * (f * turn / 2.).sin(),
+            60. + 6. * (f * turn / 2.).det_sin(),
             0.,
-            6. * (f * turn / 2.).cos(),
+            6. * (f * turn / 2.).det_cos(),
         )
     });
     let (o, y, z, tip) = (v(0., 0., 0.), v(0., 6., 0.), v(0., 0., 6.), v(66., 0., 0.));
@@ -348,7 +348,7 @@ fn a_hole_in_a_face_leaves_its_long_sides() {
     let ring: Vec<Vec3> = (0..=12)
         .map(|k| {
             let a = std::f64::consts::TAU * f64::from(k % 12) / 12.;
-            v(50. + a.cos(), 3. + a.sin(), 0.)
+            v(50. + a.det_cos(), 3. + a.det_sin(), 0.)
         })
         .collect();
     mesh.edges.push(ring);
@@ -365,7 +365,7 @@ fn a_ring_s_places_go_once_round_and_do_not_jump_inside_a_triangle() {
         (0..=n)
             .map(|k| {
                 let a = std::f64::consts::TAU * f64::from(k % n) / f64::from(n);
-                v(r * a.cos(), r * a.sin(), z)
+                v(r * a.det_cos(), r * a.det_sin(), z)
             })
             .collect()
     };
@@ -464,7 +464,7 @@ fn a_blended_cap_round_a_ring_keeps_its_places_over_the_smooth_edges() {
             .map(|k| {
                 let k = if back { from + n - k } else { from + k };
                 let a = std::f64::consts::TAU * (k % n) as f64 / n as f64;
-                v(r * a.cos(), r * a.sin(), 0.)
+                v(r * a.det_cos(), r * a.det_sin(), 0.)
             })
             .collect()
     };

@@ -15,6 +15,7 @@
 //!
 //! Presentation only: nothing is decided about a model from it.
 
+use crate::det::DetMath;
 use crate::vec_geom::Vec3Geom;
 use cad_mesh::Mesh;
 use cad_values::Vec3;
@@ -123,7 +124,7 @@ fn ends(mesh: &Mesh, placed: &mut [Option<[[f64; 2]; 3]>], widths: &mut BTreeMap
         let (mut middle, mut area) = (Vec3::ZERO, 0.0);
         for [a, b, c] in own().filter_map(|(t, _)| mesh.tri(t)) {
             let twice = (b - a).cross(c - a).len();
-            middle = middle + (a + b + c) * (twice / 3.0);
+            middle += (a + b + c) * (twice / 3.0);
             area += twice;
         }
         if area <= 0.0 {
@@ -162,7 +163,10 @@ fn ends(mesh: &Mesh, placed: &mut [Option<[[f64; 2]; 3]>], widths: &mut BTreeMap
             let of = mesh.triangles.iter().zip(&mesh.tri_face).zip(placed.iter());
             of.filter(|((_, f), _)| **f == beside)
                 .filter_map(|((t, _), at)| Some((mesh.tri(t)?, (*at)?)))
-                .flat_map(|(tri, at)| [0, 1, 2].map(|k| (tri[k].dist(p), at[k])))
+                .flat_map(|(tri, at)| {
+                    let ([p0, p1, p2], [a0, a1, a2]) = (tri, at);
+                    [(p0.dist(p), a0), (p1.dist(p), a1), (p2.dist(p), a2)]
+                })
                 .min_by(|x, y| x.0.total_cmp(&y.0))
                 .map(|(_, at)| at)
         };
@@ -173,8 +177,9 @@ fn ends(mesh: &Mesh, placed: &mut [Option<[[f64; 2]; 3]>], widths: &mut BTreeMap
         let place = |p: Vec3| {
             let t = (p - a).dot(dir);
             let down = (p - (a + dir * t)).len();
-            let on = |k: usize| from[k] + (to[k] - from[k]) * t / l;
-            [on(0) + down, on(1).clamp(-1.0, 1.0)]
+            let on = |f: f64, e: f64| f + (e - f) * t / l;
+            let ([f0, f1], [e0, e1]) = (from, to);
+            [on(f0, e0) + down, on(f1, e1).clamp(-1.0, 1.0)]
         };
         let tris = mesh.triangles.iter().zip(&mesh.tri_face).enumerate();
         more.extend(
@@ -268,7 +273,7 @@ fn patch(mesh: &Mesh) -> Option<Strips> {
         .collect();
     let mut up = Vec3::ZERO;
     for [a, b, c] in tris.iter().flatten() {
-        up = up + (*b - *a).cross(*c - *a);
+        up += (*b - *a).cross(*c - *a);
     }
     let up = up.normalized()?;
     let seed = if up.x.abs() < 0.9 {
@@ -285,24 +290,28 @@ fn patch(mesh: &Mesh) -> Option<Strips> {
         let seen = (t[1] - t[0]).cross(t[2] - t[0]).dot(up).abs();
         let [a, b, c] = t.map(|p| [p.dot(u), p.dot(v)]);
         let sum = [a[0] + b[0] + c[0], a[1] + b[1] + c[1]];
-        let moment = |i: usize, j: usize| {
-            seen * (a[i] * a[j] + b[i] * b[j] + c[i] * c[j] + sum[i] * sum[j]) / 12.0
+        let ([a0, a1], [b0, b1], [c0, c1], [s0, s1]) = (a, b, c, sum);
+        let moment = |x: [f64; 4], y: [f64; 4]| {
+            seen * (x[0] * y[0] + x[1] * y[1] + x[2] * y[2] + x[3] * y[3]) / 12.0
         };
+        let (xs, ys) = ([a0, b0, c0, s0], [a1, b1, c1, s1]);
         area += seen;
         first = [
             first[0] + seen * sum[0] / 3.0,
             first[1] + seen * sum[1] / 3.0,
         ];
         second = [
-            second[0] + moment(0, 0),
-            second[1] + moment(1, 1),
-            second[2] + moment(0, 1),
+            second[0] + moment(xs, xs),
+            second[1] + moment(ys, ys),
+            second[2] + moment(xs, ys),
         ];
     }
-    let about = |total: f64, i: usize, j: usize| total - first[i] * first[j] / area;
-    let turn =
-        0.5 * (2.0 * about(second[2], 0, 1)).atan2(about(second[0], 0, 0) - about(second[1], 1, 1));
-    let dir = u * turn.cos() + v * turn.sin();
+    let [f0, f1] = first;
+    let about = |total: f64, x: f64, y: f64| total - x * y / area;
+    let turn = 0.5
+        * (2.0 * about(second[2], f0, f1))
+            .det_atan2(about(second[0], f0, f0) - about(second[1], f1, f1));
+    let dir = u * turn.det_cos() + v * turn.det_sin();
     let side = dir.cross(up);
     let extent = |axis: Vec3| {
         let at = tris.iter().flatten().flatten().map(|p| p.dot(axis));
@@ -1080,7 +1089,7 @@ fn mark(mesh: &Mesh, cut: &Cut, strip: &Strip, edges: &mut Known) {
             if let (Some(p), Some(out)) = (middle, out) {
                 edges
                     .entry(*e)
-                    .or_insert(Edge::Across(strip.place(p), way.signum(), out));
+                    .or_insert_with(|| Edge::Across(strip.place(p), way.signum(), out));
             }
         }
     }
@@ -1132,12 +1141,11 @@ fn side_by_side(mesh: &Mesh, found: &BTreeMap<u32, (Strip, Cut)>) -> BTreeMap<u3
                 let (here, way) = if *second { (b, b - a) } else { (a, a - b) };
                 let there = here + way.signum() * width(*g);
                 let sides = if *other { [there, here] } else { [here, there] };
-                match at.get(g) {
-                    Some(was) => round |= (was[0] - sides[0]).abs() > 0.5 * width(*g),
-                    None => {
-                        at.insert(*g, sides);
-                        next.push(*g);
-                    }
+                if let Some(was) = at.get(g) {
+                    round |= (was[0] - sides[0]).abs() > 0.5 * width(*g);
+                } else {
+                    at.insert(*g, sides);
+                    next.push(*g);
                 }
             }
         }
@@ -1196,7 +1204,7 @@ fn normal(mesh: &Mesh, face: u32) -> Option<(Vec3, bool)> {
     {
         let [a, b, c] = mesh.tri(t)?;
         let twice = (b - a).cross(c - a);
-        sum = sum + twice;
+        sum += twice;
         area += twice.len();
     }
     Some((sum.normalized()?, sum.len() > FLAT * area))
