@@ -1,4 +1,5 @@
 use cad_geom::det::DetMath;
+use solidcore_ops::form_clearance;
 use solidcore_record::Vec3;
 use solidcore_record::brep::{self, Brep, Curve, Loop, Shell, Surface};
 use solidcraft_geom::prelude::*;
@@ -5447,6 +5448,57 @@ impl Body {
         let (body, order) = &*form;
         let c = body.closest_to_point(order, faces, edges, p).map_err(|e| ops_failure("closest to a point", e))?;
         Ok(c.map(members_closest))
+    }
+
+    /// [`Body::closest_to_point`] of each of `points` against faces `faces`, in order, in one
+    /// kernel call ([`solidcore_ops::Body::closest_to_points`]): the faces' shape and the solve's
+    /// search structures are made once for all the points, where a call a point makes them again
+    /// each time. `None` for a point the solve finds no points for or fails on alone. Stops with
+    /// the work over this thread: a stop is the call's error, never a point's `None`.
+    ///
+    /// # Errors
+    /// [`KernelError::Invalid`] for an index past the faces or a point that is not finite;
+    /// [`KernelError::Failed`] for a mesh body, the kernel's failure and a stop.
+    pub fn closest_to_points(&self, faces: &[usize], points: &[[f64; 3]]) -> Result<Vec<Option<solidcraft_kernel_api::MembersClosest>>> {
+        let form = self.exact_form("closest to points")?;
+        let (body, order) = &*form;
+        let found = crate::watch::under_stop(|| body.closest_to_points(order, faces, points)).map_err(|e| ops_failure("closest to points", e))?;
+        Ok(found.into_iter().map(|c| c.map(members_closest)).collect())
+    }
+
+    /// Whether the evaluated Form over `faces` of `cage` keeps an offset from this body, proved for
+    /// every point of it ([`solidcore_ops::Body::form_clearance`]). Stops with the work over this
+    /// thread.
+    ///
+    /// # Errors
+    /// [`KernelError::Failed`] for a mesh body, a cage or distances the kernel refuses, and a stop.
+    pub fn form_clearance(
+        &self,
+        cage: &form_clearance::FormCage,
+        faces: &[usize],
+        want: form_clearance::Want,
+        looks: &mut usize,
+    ) -> Result<form_clearance::Clearance> {
+        let form = self.exact_form("Form clearance")?;
+        crate::watch::under_stop(|| form.0.form_clearance(cage, faces, want, looks)).map_err(|e| ops_failure("Form clearance", e))
+    }
+
+    /// The smallest raises a search finds that bring the evaluated Form to an offset from this
+    /// body ([`solidcore_ops::Body::form_raises`]). Stops with the work over this thread.
+    ///
+    /// # Errors
+    /// As [`Body::form_clearance`].
+    pub fn form_raises(
+        &self,
+        cage: &form_clearance::FormCage,
+        faces: &[usize],
+        want: form_clearance::Want,
+        raises: &[Vec<(usize, Vec3)>],
+        cap: f64,
+        looks: &mut usize,
+    ) -> Result<form_clearance::Raises> {
+        let form = self.exact_form("Form raises")?;
+        crate::watch::under_stop(|| form.0.form_raises(cage, faces, want, raises, cap, looks)).map_err(|e| ops_failure("Form raises", e))
     }
 
     /// The nearest points of face `face` of this body and face `other_face` of `other` held to

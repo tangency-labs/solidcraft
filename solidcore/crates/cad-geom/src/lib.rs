@@ -56,6 +56,7 @@ pub mod profile;
 pub mod random_shapes;
 pub mod ray_frame;
 pub mod retained_triangle;
+pub mod ribbon;
 pub mod rigid;
 pub mod ring;
 pub mod rolling_circle;

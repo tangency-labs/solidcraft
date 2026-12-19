@@ -580,6 +580,7 @@ dependencies = [
  "cad-values",
  "solidcore-numerics",
  "solidcore-par",
+ "thiserror",
 ]
 
 [[package]]

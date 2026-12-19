@@ -111,12 +111,12 @@ impl Family {
 /// `result_versions/pending/` (its `README.md`), and the release folds those files into this table
 /// (`scripts/fold-result-versions-pending.sh`, run by `scripts/fold-format-pending.sh`).
 const BASE: [(Family, u32); Family::ALL.len()] = [
-    (Family::Make, 98),
-    (Family::Boolean, 107),
-    (Family::Blend, 200),
-    (Family::Offset, 213),
-    (Family::Split, 74),
-    (Family::Exchange, 71),
+    (Family::Make, 113),
+    (Family::Boolean, 121),
+    (Family::Blend, 239),
+    (Family::Offset, 253),
+    (Family::Split, 86),
+    (Family::Exchange, 84),
     (Family::Sketch, 14),
 ];
 
