@@ -2498,6 +2498,8 @@ fn synchronize_section_curves(
     let keep_centre = domain == rail2.natural_interval() && span != domain;
     if keep_centre
         && (span.min() > domain.min() || span.max() < domain.max())
+        // A line extrapolates analytically even when its backing NURB clamps.
+        && !matches!(centre.kind(), CurveKind::Line(_))
         && !axis.is_out_of_bounds_enabled()
     {
         return Err(SolidError::invalid_input(
@@ -4677,6 +4679,43 @@ mod tests {
         assert_eq!(a.knots(None).unwrap(), b.knots(None).unwrap());
         for t in [0., 0.25, 0.75, 1.] {
             assert_eq!(centre.evaluate_point(&k, t).unwrap(), p(t, 0., 0.));
+        }
+    }
+
+    #[test]
+    fn section_sync_keeps_a_short_analytic_line() {
+        let k = Kernel::default();
+        let rail = |y, z| {
+            BSplineCurve::from_nurb(
+                NurbCurve::new(
+                    vec![CPoint::new(0., y, z, NOW), CPoint::new(2., y, z, NOW)],
+                    1,
+                    vec![0., 0., 2., 2.],
+                )
+                .unwrap(),
+                3,
+                false,
+            )
+        };
+        for extra in [false, true] {
+            let (mut a, mut b) = (rail(1., 0.), rail(0., 1.));
+            if extra {
+                a.insert_one_knot(0.75, 1).unwrap();
+            }
+            let mut centre = Curve::from(crate::curve::line::Line::from_points(
+                p(0., 0., 0.),
+                p(1., 0., 0.),
+                3,
+            ));
+            let skin = CircularCrossSectionFsg {
+                approximate_arcs: false,
+                ..Default::default()
+            }
+            .create_surface_from_curves(&k, &mut centre, &mut a, &mut b, 1e-5, false)
+            .unwrap();
+            let q = skin.evaluate_point(Point2::new(1.5, 0.5)).unwrap();
+            assert!((q.distance(p(1.5, 0., 0.)) - 1.).abs() <= 1e-5, "{q:?}");
+            assert_eq!(centre.evaluate_point(&k, 2.).unwrap(), p(2., 0., 0.));
         }
     }
 

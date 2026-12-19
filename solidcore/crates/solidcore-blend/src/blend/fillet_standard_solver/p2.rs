@@ -3258,8 +3258,9 @@ impl CircularCrossSectionFsg {
         )
     }
 
-    /// At a collapsed end, require both the normal check and the radius
-    /// bound over the full fitting domain before returning a circular skin.
+    /// Require the radius bound over the full fitting domain, including
+    /// for modes without normal refinement. Publish the three curves only
+    /// with a certified skin.
     pub(crate) fn create_radius_checked_skin(
         &self,
         k: &Kernel,
@@ -3311,17 +3312,28 @@ impl CircularCrossSectionFsg {
             )
         };
         let mut skin = fit(center_line, rail1, rail2)?;
+        let span = rail1.natural_interval();
+        let width =
+            |t| -> Result<f64> { Ok(rail1.evaluate_point(t)?.distance(rail2.evaluate_point(t)?)) };
+        // Refinement is specific to collapsed circular sections. A caller
+        // asking for a radius bound still needs it on a single-pass fit.
         if solver_type != FilletSolverType::ConstRadius
             || self.approximate_arcs
             || self.mirror
             || self.complement
+            || (width(span.min())? >= approx_tol_3d && width(span.max())? >= approx_tol_3d)
         {
-            return Ok(skin);
-        }
-        let span = rail1.natural_interval();
-        let width =
-            |t| -> Result<f64> { Ok(rail1.evaluate_point(t)?.distance(rail2.evaluate_point(t)?)) };
-        if width(span.min())? >= approx_tol_3d && width(span.max())? >= approx_tol_3d {
+            if let Some(r) = radius {
+                if !round_within_radius(k, &skin, center_line, r, approx_tol_3d)? {
+                    return Err(SolidError::blend(
+                        OP,
+                        BlendFailure::NotCertified {
+                            halvings: 0,
+                            stations: rail1.knots(None)?.0.len(),
+                        },
+                    ));
+                }
+            }
             return Ok(skin);
         }
 
@@ -3356,14 +3368,21 @@ impl CircularCrossSectionFsg {
                 }
                 worst = worst.max(turn);
             }
-            if worst < ANG_TOL_RAD {
-                let Some(r) = radius else {
-                    return Ok(skin);
+            // Detect an unsupported continuation on the very first fit.
+            // Refining the rails cannot change the centre's end polynomial.
+            let domain = center_line.natural_interval();
+            let extended = span.min() < domain.min() || span.max() > domain.max();
+            if worst < ANG_TOL_RAD || (rounds == 0 && extended) {
+                let certified = match radius {
+                    Some(r) => round_within_radius(k, &skin, center_line, r, approx_tol_3d)?,
+                    None => true,
                 };
-                if round_within_radius(k, &skin, center_line, r, approx_tol_3d)? {
-                    return Ok(skin);
+                if worst < ANG_TOL_RAD {
+                    if certified {
+                        return Ok(skin);
+                    }
+                    radius_unproved = true;
                 }
-                radius_unproved = true;
             }
             // Only a failed fit needs to test proposed knots.
             let mut splits = Vec::new();
@@ -4990,28 +5009,40 @@ mod tests {
             approximate_arcs: false,
             ..Default::default()
         };
-        let mut c = line(p(0., 0., 0.), p(1., 0., 0.));
-        let mut a = line(p(0., 0., 1.), p(1., 0., 1.));
-        // (t, 4t / (1 + 4t²), (1 - 4t²) / (1 + 4t²)), in Bernstein form.
-        let controls = vec![
-            CPoint::new(0., 0., 1., 1.),
-            CPoint::new(1. / 3., 4. / 3., 1., 1.),
-            CPoint::new(2. / 3., 8. / 3., -1. / 3., 7. / 3.),
-            CPoint::new(5., 4., -3., 5.),
-        ];
-        let mut b = BSplineCurve::from_nurb(
-            NurbCurve::new(controls, 3, vec![0., 0., 0., 0., 1., 1., 1., 1.]).unwrap(),
-            3,
-            true,
-        );
-        let tolerance = 1e-5;
-        let skin = fsg
-            .create_radius_checked_skin(&k, tolerance, 1., &mut c, [&mut a, &mut b])
-            .unwrap();
-        assert!(crate::blend::fillet_intersector::round_within_radius(
-            &k, &skin, &c, 1., tolerance
-        )
-        .unwrap());
+        for end in [1., 0.5] {
+            let mut c = BSplineCurve::from_nurb(
+                NurbCurve::new(
+                    vec![CPoint::new(0., 0., 0., 1.), CPoint::new(end, 0., 0., 1.)],
+                    1,
+                    vec![0., 0., end, end],
+                )
+                .unwrap(),
+                3,
+                true,
+            );
+            c.set_out_of_bounds_enabled(end < 1.);
+            let mut a = line(p(0., 0., 1.), p(1., 0., 1.));
+            // (t, 4t / (1 + 4t²), (1 - 4t²) / (1 + 4t²)), in Bernstein form.
+            let controls = vec![
+                CPoint::new(0., 0., 1., 1.),
+                CPoint::new(1. / 3., 4. / 3., 1., 1.),
+                CPoint::new(2. / 3., 8. / 3., -1. / 3., 7. / 3.),
+                CPoint::new(5., 4., -3., 5.),
+            ];
+            let mut b = BSplineCurve::from_nurb(
+                NurbCurve::new(controls, 3, vec![0., 0., 0., 0., 1., 1., 1., 1.]).unwrap(),
+                3,
+                true,
+            );
+            let tolerance = 1e-5;
+            let skin = fsg
+                .create_radius_checked_skin(&k, tolerance, 1., &mut c, [&mut a, &mut b])
+                .unwrap();
+            assert!(crate::blend::fillet_intersector::round_within_radius(
+                &k, &skin, &c, 1., tolerance
+            )
+            .unwrap());
+        }
     }
 
     /// The checked entry preserves both the normal refusal and the caller's
@@ -6021,6 +6052,55 @@ mod tests {
             3,
             false,
         )
+    }
+
+    #[test]
+    fn a_checked_skin_cannot_skip_the_radius_bound() {
+        let k = Kernel::default();
+        for (approximate_arcs, mirror, complement) in [
+            (true, false, false),
+            (false, true, false),
+            (false, false, true),
+            (false, false, false),
+        ] {
+            let fsg = CircularCrossSectionFsg {
+                approximate_arcs,
+                mirror,
+                complement,
+                ..Default::default()
+            };
+            let mut c = line(p(0., 0., 0.), p(1., 0., 0.));
+            let mut a = line(p(0., 1., 0.), p(1., 1., 0.));
+            // A narrow sector keeps the approximate arc, or its reflection
+            // across the chord, inside the same radial band.
+            let t = if mirror {
+                0.0005
+            } else if approximate_arcs {
+                0.05
+            } else {
+                1.
+            };
+            let (y, z) = ((1. - t * t) / (1. + t * t), 2. * t / (1. + t * t));
+            let mut b = line(p(0., y, z), p(1., y, z));
+            a.insert_one_knot(0.25, 1).unwrap();
+            let snapshot =
+                |curves: [&BSplineCurve; 3]| curves.map(|c| c.nurb_ref().unwrap().clone());
+            let before = snapshot([&c, &a, &b]);
+            let result = fsg.create_radius_checked_skin(&k, 1e-5, 2., &mut c, [&mut a, &mut b]);
+            assert!(result.is_err_and(|e| e.is_not_certified()));
+            assert_eq!(snapshot([&c, &a, &b]), before);
+            fsg.create_radius_checked_skin(&k, 1e-5, 1., &mut c, [&mut a, &mut b])
+                .unwrap();
+            fsg.create_surface(
+                &k,
+                1e-5,
+                FilletSolverType::ConstRadius,
+                &mut c,
+                &mut a,
+                &mut b,
+            )
+            .unwrap();
+        }
     }
 
     #[test]
