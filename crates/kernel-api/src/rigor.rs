@@ -153,3 +153,25 @@ pub fn within_retry<R>(retried: bool, f: impl FnOnce() -> R) -> (R, bool) {
 pub fn worded_by_rigor() {
     WORDING_LEFT.with(|c| c.set(true));
 }
+
+/// What proving a body's unchecked faces gave: the certainty of every face looked at after the
+/// proof.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Proved {
+    /// Each face looked at (its index in the body's face order) and its certainty after the proof.
+    pub faces: Vec<(usize, crate::Certainty)>,
+}
+
+impl Proved {
+    /// How many faces came out with `certainty`.
+    #[must_use]
+    pub fn count(&self, certainty: crate::Certainty) -> usize {
+        self.faces.iter().filter(|(_, c)| *c == certainty).count()
+    }
+
+    /// The faces still unchecked after the proof, in order.
+    #[must_use]
+    pub fn unchecked(&self) -> Vec<usize> {
+        self.faces.iter().filter(|(_, c)| *c == crate::Certainty::Unchecked).map(|(f, _)| *f).collect()
+    }
+}
