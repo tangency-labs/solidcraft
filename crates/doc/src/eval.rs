@@ -30439,6 +30439,8 @@ fn replay_planned(
             let mut source_boxes: std::collections::HashMap<usize, Vec<kernel::EdgeBox>> = std::collections::HashMap::new();
             let mut target_boxes: std::collections::HashMap<usize, cad_geom::vector::BoxIndex> = std::collections::HashMap::new();
             let mut approved = Vec::new();
+            let mut first_missing = None;
+            let mut already_blended = matches!(f.kind, FeatureKind::Pattern { .. }) && st.blend_edges.contains_key(&src.id);
             let picks = PickFrames::new(doc, st, own, src);
             let per_instance = instance_body_targets(doc, st, f.id, src.id, body, mats, true);
             for (k, placement) in mats.iter().enumerate() {
@@ -30447,7 +30449,10 @@ fn replay_planned(
                 }
                 let m = &placement.transform;
                 let instance_body = match per_instance.as_ref().and_then(|per| per.get(k)) {
-                    Some(InstanceBodyTarget::AlreadyApplied) => continue,
+                    Some(InstanceBodyTarget::AlreadyApplied) => {
+                        already_blended = true;
+                        continue;
+                    }
                     Some(InstanceBodyTarget::Apply(names)) => Some(names.as_slice()),
                     None => None,
                 };
@@ -30570,10 +30575,28 @@ fn replay_planned(
                     }
                 }
                 if missing {
+                    if first_missing.is_none() {
+                        first_missing = moved_all.first().copied();
+                    }
                     append_warning(warning, format!("{} copy {} skipped: copied edges do not match", src.name, placement.slot.number));
                     continue;
                 }
                 approved.push((placement, each, moved_all, groups));
+            }
+            // Refuse a replay that blends nothing. A pattern includes its already
+            // blended original even when every translated copy is skipped; a mirror
+            // has only its reflected placement and must not silently become a no-op.
+            if approved.is_empty()
+                && !already_blended
+                && let Some(p) = first_missing
+            {
+                return Err(copied_edge_missing(
+                    DocError::Kernel(solidcraft_kernel::KernelError::Invalid(format!(
+                        "no edge near the pick at ({:.3}, {:.3}, {:.3})", p.x, p.y, p.z
+                    ))),
+                    src,
+                    f,
+                ));
             }
             // Batch only placements whose copied edges passed the same preflight.
             let approved_mats: Vec<&PatternPlacement> = approved.iter().map(|(placement, ..)| *placement).collect();
