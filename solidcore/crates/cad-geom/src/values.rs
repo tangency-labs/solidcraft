@@ -237,6 +237,40 @@ impl Aabb3 {
             && p.y <= self.max.y
             && p.z <= self.max.z
     }
+    /// Whether `p` may lie within `reach` of a point of the box, up to the rounding of a distance
+    /// worked out to such a point (a point on a segment between two of its corners, say):
+    /// `false` only when `p` lies past a side by more than `reach` and a margin of `1e-6` of the
+    /// largest coordinate (and `1e-9`). Conservative (`true`) on an empty box, numbers that are
+    /// not finite, a negative `reach` and coordinates above `1e100`, so a caller may skip what
+    /// the box holds only where this is `false`.
+    ///
+    /// ```
+    /// use cad_geom::Aabb3;
+    /// use cad_values::Vec3;
+    /// let b = Aabb3 { min: Vec3::ZERO, max: Vec3::new(10.0, 10.0, 10.0) };
+    /// assert!(b.may_reach(Vec3::new(11.0, 5.0, 5.0), 1.0));
+    /// assert!(!b.may_reach(Vec3::new(11.1, 5.0, 5.0), 1.0));
+    /// assert!(Aabb3::EMPTY.may_reach(Vec3::ZERO, 1.0));
+    /// ```
+    pub fn may_reach(&self, p: Vec3, reach: f64) -> bool {
+        let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
+        if self.is_empty()
+            || !finite(self.min)
+            || !finite(self.max)
+            || !finite(p)
+            || !reach.is_finite()
+            || reach < 0.0
+        {
+            return true;
+        }
+        let scale = [self.min, self.max, p].iter().fold(0.0_f64, |m, v| {
+            m.max(v.x.abs()).max(v.y.abs()).max(v.z.abs())
+        });
+        if scale > 1e100 {
+            return true;
+        }
+        self.inflated(reach + scale * 1e-6 + 1e-9).contains(p)
+    }
     /// How far `p` lies from the box: 0 in it or on its sides, infinite from an empty box. Not
     /// meaningful for a point or box that is not finite.
     ///

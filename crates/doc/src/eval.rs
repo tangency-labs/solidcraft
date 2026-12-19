@@ -17260,11 +17260,33 @@ fn resolve_edges(b: &Body, pts: &[Vec3], refs: &[Option<&EdgeRef>], allow_neares
     let edges = b.edges((size * 1e-3).max(1e-3))?;
     let tight = (size * 2e-3).max(1e-3);
     let reach = blend_edge_reach(size);
-    let dist = |p: Vec3, e: &kernel::EdgeInfo| e.points.windows(2).map(|w| p.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min);
+    let dist = |p: Vec3, e: &kernel::EdgeInfo| {
+        #[cfg(test)]
+        cost_tests::count(|c| c.pick_edge_measures += 1);
+        e.points.windows(2).map(|w| p.dist_to_segment(w[0], w[1])).fold(f64::INFINITY, f64::min)
+    };
+    // (#6478) Each edge's sampled points' box, `None` with a point that is not finite: a point
+    // farther than `tight` from the box is farther from every segment between its points, so the
+    // on-edge tests below skip that edge without measuring it. Each pick on a plate with hundreds
+    // of holes measured every hole's edges before it; the answer is the same.
+    let boxes: Vec<Option<cad_geom::Aabb3>> = edges
+        .iter()
+        .map(|e| {
+            let mut bx = cad_geom::Aabb3::EMPTY;
+            for &q in &e.points {
+                if !q.is_finite() {
+                    return None;
+                }
+                bx.add(q);
+            }
+            Some(bx)
+        })
+        .collect();
+    let near = |p: Vec3, i: usize| boxes.get(i).copied().flatten().is_none_or(|bx| bx.may_reach(p, tight));
     let now = b.mesh(&solidcraft_kernel::MeshTolerance::chord((size * 1e-2).max(1e-2))).map(|m| m.bounds()).ok();
     let (mut out, mut moved, mut lost) = (Vec::new(), 0usize, 0usize);
     for (k, &p) in pts.iter().enumerate() {
-        let on = edges.iter().any(|e| dist(p, e) <= tight);
+        let on = edges.iter().enumerate().any(|(i, e)| near(p, i) && dist(p, e) <= tight);
         if on {
             out.push((k, p));
             continue;
@@ -17282,11 +17304,11 @@ fn resolve_edges(b: &Body, pts: &[Vec3], refs: &[Option<&EdgeRef>], allow_neares
                 map(p.y, r.min.y, r.max.y, nb.min.y, nb.max.y),
                 map(p.z, r.min.z, r.max.z, nb.min.z, nb.max.z),
             );
-            let fits = |e: &kernel::EdgeInfo| {
+            let fits = |(i, e): (usize, &kernel::EdgeInfo)| {
                 let d = edge_dir(e);
-                dist(q, e) <= tight && (r.dir.len() < 0.5 || d.cross(r.dir).len() < 1e-3)
+                near(q, i) && dist(q, e) <= tight && (r.dir.len() < 0.5 || d.cross(r.dir).len() < 1e-3)
             };
-            if edges.iter().any(fits) {
+            if edges.iter().enumerate().any(fits) {
                 out.push((k, q));
                 continue;
             }
