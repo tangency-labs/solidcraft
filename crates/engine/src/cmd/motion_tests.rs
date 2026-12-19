@@ -6482,3 +6482,49 @@ fn the_view_shown_is_reported_beside_a_move_and_after_undo() {
         run(&mut s, "edit.redo", json!({}));
     }
 }
+
+/// Two views that move the placements alike differ only by which was shown, and that is not a
+/// change of the design. Cancel Assemble after showing the other one puts the first back and adds
+/// no undo step, so what Undo undid is still there to Redo.
+#[test]
+fn cancel_assemble_after_showing_a_view_that_places_alike_keeps_redo_and_names_the_first() {
+    let mut s = rail();
+    let view = |s: &mut Session, name: &str| {
+        run(s, "explode.create", json!({"name": name, "moves": [{"occurrence": "B", "translate": [0, 0, 20]}]}))["view"].clone()
+    };
+    let first = view(&mut s, "First");
+    let second = view(&mut s, "Second");
+    run(&mut s, "explode.show", json!({"view": "First"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [500, 0, 0], "operation": "new"}));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "assemble.begin", json!({}));
+    let (undo, redo) = (s.undo.len(), s.redo.len());
+    assert!(redo > 0, "the box can be redone");
+    run(&mut s, "explode.show", json!({"view": "Second"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], second);
+    run(&mut s, "assemble.cancel", json!({}));
+    assert_eq!((s.undo.len(), s.redo.len()), (undo, redo), "no step for showing a view, and Redo kept");
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], first, "the view shown at the start is shown again");
+}
+
+/// A command cancelled after it restored a checkpoint puts back the view shown before it, also
+/// when the two views place alike (so the placements need no rolling back).
+#[test]
+fn a_cancelled_restore_checkpoint_keeps_the_view_shown_when_the_views_place_alike() {
+    use crate::doc::progress::{Progress, watch};
+    let mut s = rail();
+    let view = |s: &mut Session, name: &str| {
+        run(s, "explode.create", json!({"name": name, "moves": [{"occurrence": "B", "translate": [0, 0, 20]}]}))["view"].clone()
+    };
+    let _first = view(&mut s, "First");
+    let second = view(&mut s, "Second");
+    run(&mut s, "explode.show", json!({"view": "First"}));
+    let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+    run(&mut s, "explode.show", json!({"view": "Second"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], second);
+    let progress = std::sync::Arc::new(Progress::default());
+    progress.cancel();
+    let reply = watch(progress, || s.execute("edit.restore_checkpoint", &json!({"checkpoint": checkpoint})));
+    assert!(matches!(reply, Err(crate::EngineError::Cancelled(_))), "{reply:?}");
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], second, "the cancelled command changed nothing");
+}
