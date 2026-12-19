@@ -2902,10 +2902,9 @@ fn detail(s: &mut Session, p: &Value) -> Result<Value> {
     let frame = crate::drawing_view::view_frame(&resolved, &on.extents.model, parent_centre, DETAIL)?;
     let boundary = detail_region(request.boundary, request.boundary_mm, || Ok(frame.paper_map()), DETAIL)?;
     let region = boundary.geometry().map_err(|e| bad(DETAIL, e.to_string()))?;
-    let factor = resolved.scale.value.factor() * 2.0;
     let scale = match request.scale {
         Some(scale) => scale.0,
-        None => Scale::new(factor.max(1.0), (1.0 / factor).max(1.0)).map_err(|e| bad(DETAIL, e.to_string()))?,
+        None => resolved.scale.value.doubled().map_err(|e| bad(DETAIL, e.to_string()))?,
     };
     let half = |b: Aabb2| (b.max - b.min) * 0.5;
     let window = region.shape().bounds();

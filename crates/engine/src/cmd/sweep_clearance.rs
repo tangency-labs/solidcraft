@@ -516,7 +516,8 @@ fn sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let pairs_culled = (moving.len() * candidates.len()).saturating_sub(tested.len());
     // Pairs declared intended, for the session or saved in the design (#32248), are not tested:
-    // listed apart, with why.
+    // listed apart, with why. `Declared` indexes the declarations, so each pair costs a few hash
+    // probes however many are saved, and the pair limit below still counts the rest.
     let declared = super::interference::Declared::new(s);
     let mut intended = Vec::new();
     tested.retain(|(a, b)| match declared.reason(a, b) {
