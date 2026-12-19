@@ -681,9 +681,9 @@ mod tests {
     /// toward the start; a start on the axis has none.
     #[test]
     fn a_circle_frame_is_square_to_its_normal() {
-        let centre = [56_999.9999, 8_000.000_000_000_002, 21_999.9999];
+        let centre = [56_999.999_9, 8_000.000_000_000_002, 21_999.999_9];
         let [x, y, z] =
-            circle_axes(centre, [56_999.9999, 8_000.0, 22_000.0], [0.0, 2.0, 0.0]).unwrap();
+            circle_axes(centre, [56_999.999_9, 8_000.0, 22_000.0], [0.0, 2.0, 0.0]).unwrap();
         let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
         assert_eq!(z, [0.0, 1.0, 0.0]);
         for (a, b) in [(x, y), (x, z), (y, z)] {
@@ -694,7 +694,7 @@ mod tests {
         }
         assert!((x[2] - 1.0).abs() <= 1e-12 && x[0].abs() <= 1e-7, "{x:?}");
         assert!(
-            circle_axes(centre, [56_999.9999, 9_000.0, 21_999.9999], [0.0, 1.0, 0.0]).is_none()
+            circle_axes(centre, [56_999.999_9, 9_000.0, 21_999.999_9], [0.0, 1.0, 0.0]).is_none()
         );
     }
 
