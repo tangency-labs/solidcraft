@@ -58,6 +58,22 @@ fn a_shell_is_a_child_of_the_feature_that_made_its_body() {
     assert_eq!(parents(&r, shell), vec![(base, kinds(&[RelationKind::Body]))]);
 }
 
+/// A sketch's helix wound on a body's face is a projection of that body: the sketch is a child
+/// of the feature that made it, as with every other link that reads a body.
+#[test]
+fn a_helix_link_names_the_feature_that_made_its_body() {
+    use crate::sketch::{HelixSpec, Link, LinkKind, LinkSource, Sketch};
+    let mut doc = Document::new("helix");
+    let base = block(&mut doc, "Spring", 0.0);
+    doc.feature_mut(base).unwrap().body_names = vec!["Spring".into()];
+    let mut sketch = Sketch::default();
+    let source = LinkSource::Helix { body: "Spring".into(), at: cad_values::Vec3::new(5.0, 5.0, 10.0), helix: Box::new(HelixSpec::default()) };
+    sketch.links.push(Link::new("j1".into(), LinkKind::Project, source));
+    let wound = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, Some("Wound")).unwrap();
+    let r = Relations::of(&doc);
+    assert_eq!(parents(&r, wound), vec![(base, kinds(&[RelationKind::Projection]))]);
+}
+
 /// A construction plane built on another one, and a plane on the origin: the first names the
 /// plane under it as construction, and the origin plane is listed by name.
 #[test]
@@ -107,6 +123,7 @@ fn a_trim_by_planes_is_a_child_of_each_of_its_planes() {
                 tool_sheet: Default::default(),
                 tool_faces: Vec::new(),
                 tool_bodies: Vec::new(),
+                tool_body_features: Vec::new(),
                 sketch: None,
                 line: None,
                 curves: Vec::new(),

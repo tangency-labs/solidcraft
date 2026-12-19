@@ -235,6 +235,7 @@ impl Found<'_> {
             | LinkSource::Body { body: b }
             | LinkSource::Vertex { body: b, .. }
             | LinkSource::Iso { body: b, .. }
+            | LinkSource::Helix { body: b, .. }
             | LinkSource::Spun { body: b, .. } => body(self, b),
             LinkSource::Intersection { a, b } => {
                 self.link_source(a, bodies, depth + 1);
