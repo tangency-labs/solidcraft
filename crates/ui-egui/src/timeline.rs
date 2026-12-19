@@ -1123,6 +1123,8 @@ pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_secs_f32(OPEN_REBUILD_IDLE));
         return;
     }
+    // Its bodies are new ones: meshed on the rebuild's threads, not in the frame that takes them.
+    app.session.draw_recheck_at(crate::prefs::drawn_quality(app));
     app.session.begin_recheck();
     let wake = ctx.clone();
     app.session.on_recheck_end(std::sync::Arc::new(move || wake.request_repaint()));
