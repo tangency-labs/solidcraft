@@ -1674,7 +1674,7 @@ fn a_block_resting_on_a_plate_closes_in_on_a_wall_it_meets_within_the_first_even
     let value = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
     // Short of it by up to the tolerance of the contact meshes, a thousandth of the block's size (0.017),
     // not by the even spacing (1.3).
-    assert!(value <= 1.0 + 1e-9 && value >= 1.0 - 0.02, "stopped at {value}, the wall is 1 ahead");
+    assert!((1.0 - 0.02..=1.0 + 1e-9).contains(&value), "stopped at {value}, the wall is 1 ahead");
     assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
 }
 
@@ -1705,7 +1705,7 @@ fn a_corner_clipped_for_longer_than_the_even_spacing_stops_the_drive() {
     // tolerance of the contact meshes, a thousandth of the cubes' size (0.017 mm, 0.024 along the slider).
     let value = s.doc.assembly.joints.iter().find(|j| j.name == "Joint").unwrap().values[0];
     let touch = 0.4 * 2_f64.sqrt();
-    assert!(value <= touch + 1e-6 && value >= touch - 0.03, "stopped at {value}, the cubes touch at {touch}");
+    assert!((touch - 0.03..=touch + 1e-6).contains(&value), "stopped at {value}, the cubes touch at {touch}");
     assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
 }
 
@@ -1728,7 +1728,7 @@ fn a_corner_clipped_by_a_slow_follower_for_many_even_spacings_stops_the_drive() 
     assert!(r["stopped_by_contact"].is_object(), "{r}");
     // A fifth of the way, 1 degree, less the tolerance of the contact meshes (0.024 mm along the slider).
     let value = s.doc.assembly.joints.iter().find(|j| j.name == "Input Joint").unwrap().values[0].to_degrees();
-    assert!(value <= 1.0 + 1e-6 && value >= 1.0 - 0.05, "stopped at {value} degrees, the cubes touch at 1");
+    assert!((1.0 - 0.05..=1.0 + 1e-6).contains(&value), "stopped at {value} degrees, the cubes touch at 1");
     assert!(run(&mut s, "contact.check", json!({}))["collisions"].as_array().unwrap().is_empty());
 }
 
