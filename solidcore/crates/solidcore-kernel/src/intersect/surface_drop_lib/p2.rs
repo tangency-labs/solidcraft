@@ -2053,6 +2053,106 @@ mod tests {
         assert_eq!(left, knots);
     }
 
+    /// The review's corner through the flush (tolerances 0.01, breakpoints 0, 1, 2): `A =
+    /// (-0.0003, -0.000199)`, outside u = 0 and v = 0 at `K = (0.0001, 0.000001)`, and `B =
+    /// (0.0005, 0.000201)`, slope 0.5 through K. Flattened, A and B were stored on K's v: left
+    /// and right derivatives (0.0003, 0) and (0.0012, 0), slope 0 with no turn. Now A is kept at
+    /// (0.000098, 0) on its own direction: left (6e-6, 3e-6), right (0.0012, 0.0006), by
+    /// upstream's fix-up and the bounded one alike (its bound 4/9 0.000597 counted); the same
+    /// mirrored to the corner (1, 1) with u and v swapped and the curve reversed. Past a small
+    /// budget nothing is stored and the breakpoints are kept.
+    #[test]
+    fn a_flush_keeps_the_tangent_of_a_corner_handle_outside_both_coordinates() {
+        use crate::nurbs::b_spline_surface::p1::BSplineSurface;
+        use crate::nurbs::math::CPoint;
+        type Uv = (f64, f64);
+        type Frame = fn(Uv) -> Uv;
+        let plane = |budget: f64| {
+            let w = |u: f64, v: f64| CPoint::new(u, v, 0.0, 1.0);
+            let pw = vec![
+                vec![w(0.0, 0.0), w(0.0, 1.0)],
+                vec![w(1.0, 0.0), w(1.0, 1.0)],
+            ];
+            let kn = [0.0, 0.0, 1.0, 1.0];
+            let s = BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &pw, &kn, &kn).unwrap();
+            MoveBound::of(&Kernel::default(), &Surface::from(s), budget).unwrap()
+        };
+        // (the frame, whether the curve runs from B to A)
+        let frames: [(Frame, bool); 2] =
+            [(|p: Uv| p, false), (|(u, v): Uv| (1.0 - v, 1.0 - u), true)];
+        let knots = [0.0, 1.0, 2.0];
+        for (to, reversed) in frames {
+            let (a, k, b) = (
+                to((-0.0003, -0.000199)),
+                to((0.0001, 0.000001)),
+                to((0.0005, 0.000201)),
+            );
+            let kept = to((0.000098, 0.0));
+            // the handles in the curve's order, as traced and as stored
+            let (prev, next, prev_kept, next_kept) = if reversed {
+                (b, a, b, kept)
+            } else {
+                (a, b, kept, b)
+            };
+            for budget in [None, Some(0.1)] {
+                let bound = budget.map(plane);
+                let (r, curves, changed, left) = flush_about(prev, k, next, knots, bound.as_ref());
+                r.unwrap();
+                assert!(
+                    changed && left.is_empty() && curves.len() == 1,
+                    "{budget:?}"
+                );
+                let (p, sin) = stored_turn(&curves[0], 1.0);
+                assert!(sin.abs() < 1e-8, "{budget:?}: {sin}");
+                for (i, (x, y)) in [(2, prev_kept), (4, next_kept)] {
+                    let off = det::hypot(p[i].x - x, p[i].y - y);
+                    assert!(off <= 1e-12, "{budget:?} {i}: {:?}", p[i]);
+                }
+                // the full one-sided derivatives at K: 3 (K - P2) arriving and 3 (P4 - K)
+                // leaving. `from_left` is upstream's NL_LEFT, the span starting at the knot,
+                // so `true` is the limit from the right (as p3's `ahead` and `leaving`).
+                let d = |from_left: bool| curves[0].evaluate(1.0, 1, from_left, false).unwrap()[1];
+                let (arriving, leaving) = (d(false), d(true));
+                // the traced direction through K, in the curve's order
+                let along = (next.0 - prev.0, next.1 - prev.1);
+                for (got, (x, y)) in [
+                    (
+                        arriving,
+                        (3.0 * (k.0 - prev_kept.0), 3.0 * (k.1 - prev_kept.1)),
+                    ),
+                    (
+                        leaving,
+                        (3.0 * (next_kept.0 - k.0), 3.0 * (next_kept.1 - k.1)),
+                    ),
+                ] {
+                    // each expected derivative is non-zero and forward along the traced
+                    // direction, so neither a reversed nor a collapsed one is within the bound
+                    let (len, chord) = (det::hypot(x, y), det::hypot(along.0, along.1));
+                    assert!(
+                        x * along.0 + y * along.1 > 0.0
+                            && (x * along.1 - y * along.0).abs() <= 1e-8 * len * chord,
+                        "{budget:?}: ({x}, {y}) against {along:?}"
+                    );
+                    let err = det::hypot(got.x - x, got.y - y);
+                    assert!(err <= 1e-8 * len, "{budget:?}: {got:?} against ({x}, {y})");
+                }
+                if let Some(m) = &bound {
+                    assert!(!m.refused());
+                    let spent = m.spent();
+                    assert!((2.65e-4..2.66e-4).contains(&spent), "{spent}");
+                }
+            }
+            let short = plane(1e-4);
+            let (r, curves, changed, left) = flush_about(prev, k, next, knots, Some(&short));
+            assert_eq!(
+                r.unwrap_err().intersect_failure(),
+                Some(&IntersectFailure::MoveNotProved { budget: 1e-4 })
+            );
+            assert!(curves.is_empty() && !changed && short.refused());
+            assert_eq!(left, knots);
+        }
+    }
+
     #[test]
     fn next_point_early_returns() {
         let k = Kernel::default();
