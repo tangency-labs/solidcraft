@@ -805,6 +805,32 @@ fn a_countersink_as_wide_as_its_hole_builds_the_plain_hole() {
     }
 }
 
+/// A countersink as wide as its hole has no depth that could meet the seat at the other end: the
+/// other seat alone is cut (#32267).
+#[test]
+fn a_countersink_that_cuts_nothing_does_not_meet_the_other_seat() {
+    let pi = std::f64::consts::PI;
+    let same = json!({"type": "countersink", "cs_diameter": 10});
+    for (height, hole, removed) in [
+        (
+            25.0,
+            json!({"type": "countersink", "cs_diameter": 10, "head_clearance": 24, "far": {"type": "counterbore", "cb_diameter": 16, "cb_depth": 2}}),
+            (25.0 * 25.0 + (64.0 - 25.0) * 2.0) * pi,
+        ),
+        (25.0, json!({"type": "counterbore", "cb_diameter": 16, "cb_depth": 24.9995, "far": same}), (64.0 * 24.9995 + 25.0 * 0.0005) * pi),
+        (0.001, json!({"far": same}), 25.0 * 0.001 * pi),
+    ] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": height, "corner": [0, 0, 0]}));
+        let mut p = json!({"position": [30, 20, height], "direction": [0, 0, -1], "diameter": 10});
+        p.as_object_mut().unwrap().extend(hole.as_object().unwrap().clone());
+        s.execute("solid.hole", &p).unwrap_or_else(|e| panic!("{p}: {e}"));
+        let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        let want = 2400.0 * height - removed;
+        assert!((volume - want).abs() <= 1e-9 * want, "{p}: {volume}, not {want}");
+    }
+}
+
 /// #9088: saved 0.55 documents holding out-of-range tip angles or full-depth through-all recesses
 /// still evaluate cleanly without error via `Model::evaluate`.
 #[test]

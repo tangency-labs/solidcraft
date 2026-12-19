@@ -20741,7 +20741,9 @@ fn hole_tools_reaching(
             HoleKind::Counterbore { cb_depth, .. } => val(vals, cb_depth, Kind::Length)?,
             HoleKind::Countersink { cs_diameter, cs_angle, head_clearance, .. } => {
                 let hc = head_clearance.as_ref().map(|e| val(vals, e, Kind::Length)).transpose()?.unwrap_or(0.0);
-                hc + cone(val(vals, cs_diameter, Kind::Length)? / 2.0, val(vals, cs_angle, Kind::Angle)? / 2.0)
+                let rc = val(vals, cs_diameter, Kind::Length)? / 2.0;
+                // One as wide as the bore cuts nothing, its head clearance included.
+                if countersink_cuts(rc, r, rb) == Some(true) { hc + cone(rc, val(vals, cs_angle, Kind::Angle)? / 2.0) } else { 0.0 }
             }
             HoleKind::Simple | HoleKind::Drilled { .. } => 0.0,
         };
@@ -20752,8 +20754,8 @@ fn hole_tools_reaching(
             }
         };
         // Seats that only touch (within a micrometre, the exit being found on the faces) leave no
-        // bore either.
-        if !(near + far_depth < fr.exit - 1e-3) {
+        // bore either. A far seat that cuts nothing meets none.
+        if !far_tools.is_empty() && !(near + far_depth < fr.exit - 1e-3) {
             return Err(DocError::Invalid(format!(
                 "the hole's two seats meet: {} mm deep at its entry and {} mm at its far side, in a hole {} mm long; together they must be shorter than the hole",
                 show_mm(near),
