@@ -2032,17 +2032,16 @@ fn a_corner_of_rounds_does_not_swallow_a_cut_its_ball_would_reach() {
         edge_at(&b, [l - c, 0.0, 0.5 * l]),
         edge_at(&b, [l, c, 0.5 * l]),
     ];
-    match blend(&b, Blend::Round, &edges, &[r; 5], &[], Corners::Filled) {
-        Err(_) => assert!((b.volume(1e-12).unwrap() - before).abs() < 1e-9 * before),
-        Ok(_) => {
-            assert!(b.check(CheckLevel::All).unwrap().is_valid());
-            let middle = [l - 0.5 * c, 0.5 * c, 0.5 * l];
-            assert_eq!(b.classify_point(middle).unwrap(), PointClass::OnBoundary);
-            let pi = std::f64::consts::PI;
-            let swallowed =
-                l * l * l - 3.0 * (1.0 - pi / 4.0) * r * r * (l - r) - r * r * r * (1.0 - pi / 6.0);
-            let got = b.volume(1e-12).unwrap();
-            assert!((got - swallowed).abs() > 1e-6 * got, "{got}");
-        }
+    if blend(&b, Blend::Round, &edges, &[r; 5], &[], Corners::Filled).is_ok() {
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let middle = [l - 0.5 * c, 0.5 * c, 0.5 * l];
+        assert_eq!(b.classify_point(middle).unwrap(), PointClass::OnBoundary);
+        let pi = std::f64::consts::PI;
+        let swallowed =
+            l * l * l - 3.0 * (1.0 - pi / 4.0) * r * r * (l - r) - r * r * r * (1.0 - pi / 6.0);
+        let got = b.volume(1e-12).unwrap();
+        assert!((got - swallowed).abs() > 1e-6 * got, "{got}");
+    } else {
+        assert!((b.volume(1e-12).unwrap() - before).abs() < 1e-9 * before);
     }
 }
