@@ -2662,58 +2662,19 @@ fn springs_on_faces(
         .zip(&mut springs)
         .enumerate()
     {
-        let mut seen = Vec::new();
-        let mut trims = Vec::new();
         let use_chord = uses_cylindrical_chord(planes, f);
-        for e in face4::edges(target, face, None, false, None)? {
-            k.check_cancelled(OP_FILL)?;
-            if seen.contains(&e) {
-                continue;
-            }
-            seen.push(e);
-            if !use_chord
-                && (edge::start_vertex(target, e)? == Some(vtx)
-                    || edge::end_vertex(target, e)? == Some(vtx))
-            {
-                continue;
-            }
-            let Some(curve) = edge::curve(target, e)? else {
-                return Ok(Springs::Leave);
-            };
-            let Some(spans) = on_face::bezier_spans(k, curve)? else {
-                return Ok(Springs::Leave);
-            };
-            let gap = tol + edge::tolerance(target, e)?;
-            let (pieces, off) = if use_chord {
-                let ivl = edge::interval(target, e)?;
-                let ends = [
-                    curve.evaluate_point(k, ivl.min())?,
-                    curve.evaluate_point(k, ivl.max())?,
-                ];
-                edge_pieces(&spans, ivl.min(), ivl.max(), &ends, gap)
-            } else {
-                (spans.into_iter().map(|(_, p)| p).collect(), 0.0)
-            };
-            trims.push((pieces, gap + off));
-        }
-        let clear = |spring: &SpringCurve, extra: f64| -> Result<bool> {
-            for (pieces, gap) in &trims {
-                for half in [&spring.from_p.curve, &spring.from_q.curve] {
-                    if on_face::clear_of(k, half, pieces, *gap + extra)? != Clearance::Clear {
-                        return Ok(false);
-                    }
-                }
-            }
-            Ok(true)
+        let Some(trims) = spring_trims(k, target, face, vtx, tol, use_chord)? else {
+            return Ok(Springs::Leave);
         };
         if use_chord {
             let bounds = || crate::query::face::p1::proved_bounding_box(k, target, face, &mut None);
             let mut holds = false;
             let clear_piece = |trial: &SpringCurve, extra: f64| -> Result<bool> {
-                if !clear(trial, extra)? {
+                let halves = spring_halves(trial);
+                if !spring_clear(k, halves, &trims, extra)? {
                     return Ok(false);
                 }
-                let fitted = std::iter::once((f, trial));
+                let fitted = std::iter::once((f, halves));
                 let fits =
                     pieces_hold(k, target, pseudo, corner, planes, fitted, tol)? == Decision::Clear;
                 holds |= !fits;
@@ -2731,7 +2692,7 @@ fn springs_on_faces(
             *spring = fitted;
             lifts.push(lift);
         } else {
-            if !clear(spring, 0.0)? {
+            if !spring_clear(k, spring_halves(spring), &trims, 0.0)? {
                 return Ok(Springs::Leave);
             }
             lifts.push(0.0);
@@ -2741,7 +2702,8 @@ fn springs_on_faces(
     let remaining = springs
         .iter()
         .enumerate()
-        .filter(|&(f, _)| !uses_cylindrical_chord(planes, f));
+        .filter(|&(f, _)| !uses_cylindrical_chord(planes, f))
+        .map(|(f, spring)| (f, spring_halves(spring)));
     Ok(
         match pieces_hold(k, target, pseudo, corner, planes, remaining, tol)? {
             Decision::Clear => Springs::Clear(FittedSprings {
@@ -2751,6 +2713,73 @@ fn springs_on_faces(
             Decision::Blocked | Decision::Undecided => Springs::Holds,
         },
     )
+}
+
+type TrimPieces = Vec<(Vec<Vec<on_face::Hom>>, f64)>;
+
+fn spring_trims(
+    k: &Kernel,
+    target: &Brep,
+    face: FaceId,
+    vertex: VertexId,
+    tol: f64,
+    include_incident: bool,
+) -> Result<Option<TrimPieces>> {
+    let mut trims = Vec::new();
+    let mut seen = Vec::new();
+    k.check_cancelled(OP_FILL)?;
+    for e in face4::edges(target, face, None, false, None)? {
+        k.check_cancelled(OP_FILL)?;
+        if seen.contains(&e) {
+            continue;
+        }
+        seen.push(e);
+        if !include_incident
+            && (edge::start_vertex(target, e)? == Some(vertex)
+                || edge::end_vertex(target, e)? == Some(vertex))
+        {
+            continue;
+        }
+        let Some(curve) = edge::curve(target, e)? else {
+            return Ok(None);
+        };
+        let Some(spans) = on_face::bezier_spans(k, curve)? else {
+            return Ok(None);
+        };
+        let gap = tol + edge::tolerance(target, e)?;
+        let (pieces, off) = if include_incident {
+            let ivl = edge::interval(target, e)?;
+            let ends = [
+                curve.evaluate_point(k, ivl.min())?,
+                curve.evaluate_point(k, ivl.max())?,
+            ];
+            edge_pieces(&spans, ivl.min(), ivl.max(), &ends, gap)
+        } else {
+            (spans.into_iter().map(|(_, p)| p).collect(), 0.0)
+        };
+        trims.push((pieces, gap + off));
+    }
+    Ok(Some(trims))
+}
+
+fn spring_halves(spring: &SpringCurve) -> [&[on_face::Hom]; 2] {
+    [&spring.from_p.curve, &spring.from_q.curve]
+}
+
+fn spring_clear(
+    k: &Kernel,
+    halves: [&[on_face::Hom]; 2],
+    trims: &TrimPieces,
+    extra: f64,
+) -> Result<bool> {
+    for (pieces, gap) in trims {
+        for half in halves {
+            if on_face::clear_of(k, half, pieces, *gap + extra)? != Clearance::Clear {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 fn uses_cylindrical_chord(planes: &CornerPlanes, face: usize) -> bool {
@@ -2854,7 +2883,7 @@ fn pieces_hold<'a>(
     pseudo: &FilletBrep,
     corner: &FilletCorner,
     planes: &CornerPlanes,
-    springs: impl IntoIterator<Item = (usize, &'a SpringCurve)>,
+    springs: impl IntoIterator<Item = (usize, [&'a [on_face::Hom]; 2])>,
     tol: f64,
 ) -> Result<Decision> {
     let nul = || missing_defect(OP_FILL, WHY_PER_EDGE);
@@ -2870,7 +2899,7 @@ fn pieces_hold<'a>(
                 .ok_or_else(|| missing_defect(OP_FILL, WHY_VERTICES_CHECKED))?,
         )
     };
-    for (f, spring) in springs {
+    for (f, [from_p, from_q]) in springs {
         let (Some(&face_id), Some(face)) = (planes.faces.get(f), planes.planes.get(f)) else {
             return Ok(Decision::Undecided);
         };
@@ -2902,8 +2931,8 @@ fn pieces_hold<'a>(
             made &= piece.push(part, off, false);
         }
         made &= piece.push(section_after.0, section_after.1, false);
-        made &= piece.push(spring.from_p.curve.clone(), 0.0, true);
-        let mut from_q = spring.from_q.curve.clone();
+        made &= piece.push(from_p.to_vec(), 0.0, true);
+        let mut from_q = from_q.to_vec();
         from_q.reverse();
         made &= piece.push(from_q, 0.0, true);
         let (mut back, off) = section_before;
@@ -3633,7 +3662,14 @@ pub fn build_setback_fill<S: SetbackSolvers>(
 
     // the spring curves' halves: of the setback patches' sides on the faces (v = 0, 1, u
     // from the blend's end to the base point), the one from that rail end to that base point
+    let spring_uncertified = || {
+        SetbackRefusal::not_built(
+        "Fillet Error: the built cylindrical spring cannot be certified inside its trimmed face",
+    )
+    };
     for f in 0..n {
+        let certify_trim = uses_cylindrical_chord(&planes, f);
+        let mut actual = [Vec::new(), Vec::new()];
         for kk in 0..2 {
             let e = *corner.edges.get(3 * f + kk).ok_or_else(three)?;
             let rail_end = *corner
@@ -3699,7 +3735,38 @@ pub fn build_setback_fill<S: SetbackSolvers>(
             // face curves on planar faces: one polynomial span, which a caller's polynomial
             // patch holds exactly; the fork's ef57570)
             one_weight_polynomial(&mut best)?;
-            set_edge_curve(pseudo.brep_mut(), e, Some(Curve::from(best)))?;
+            let best = Curve::from(best);
+            if certify_trim {
+                let Some(spans) = on_face::bezier_pieces(k, &best)? else {
+                    return Ok(Err(spring_uncertified()));
+                };
+                let Ok([mut half]) = <[_; 1]>::try_from(spans) else {
+                    return Ok(Err(spring_uncertified()));
+                };
+                let [from_p, from_q] = &mut actual;
+                if kk == 0 {
+                    *from_q = half;
+                } else {
+                    half.reverse(); // the proof reads each half from its rail end
+                    *from_p = half;
+                }
+            }
+            set_edge_curve(pseudo.brep_mut(), e, Some(best))?;
+        }
+        if certify_trim {
+            // The analytic rail tangents guide the coefficient search. Certify the
+            // actual iso-curves too, using the nets extracted from the built patches.
+            let face = *planes.faces.get(f).ok_or_else(shape)?;
+            let Some(trims) = spring_trims(k, target, face, vtx, tol, true)? else {
+                return Ok(Err(spring_uncertified()));
+            };
+            let halves = actual.each_ref().map(Vec::as_slice);
+            if !spring_clear(k, halves, &trims, 0.0)?
+                || pieces_hold(k, target, pseudo, corner, &planes, [(f, halves)], tol)?
+                    != Decision::Clear
+            {
+                return Ok(Err(spring_uncertified()));
+            }
         }
     }
     let FittedSprings {
