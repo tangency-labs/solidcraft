@@ -9,8 +9,10 @@
 //! `crate::<module>::…` resolves as it did.
 #![forbid(unsafe_code)]
 
+pub mod cone_plug;
 pub mod gap_wedge;
 pub mod line_split;
+pub mod open_direction;
 pub mod vertex_chamfer;
 
 pub(crate) use solidcore_kernel::{eval, math};
