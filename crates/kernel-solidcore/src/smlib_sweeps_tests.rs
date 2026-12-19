@@ -199,6 +199,122 @@ fn a_sweep_twists_scales_and_follows_rails_through_stations() {
     }
 }
 
+/// The most control points along either way of any spline face of `b`: for a twisted sweep's
+/// walls, the stations the skin was made through.
+fn widest_net(b: &Body) -> usize {
+    use solidcore_record::brep::Surface;
+    b.record()
+        .faces
+        .iter()
+        .filter_map(|f| match f.nurbs.as_ref().unwrap_or(&f.surface) {
+            Surface::Spline { points, .. } => Some(points.len().max(points.first().map_or(0, Vec::len))),
+            Surface::RationalSpline { homogeneous, .. } => Some(homogeneous.len().max(homogeneous.first().map_or(0, Vec::len))),
+            _ => None,
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// A twisted sweep of a section with an exact bore keeps its volume within the millionth the
+/// stations are chosen for, measured against the section's net area: the bore takes most of the
+/// area and none of the boundary the skin could stray from, so the stations are counted for the
+/// net, not for the section with the bore left out.
+#[test]
+fn a_twisted_sweep_of_a_thin_bored_section_keeps_its_volume() {
+    let n = 16;
+    let corners: Vec<Vec2> = (0..n)
+        .map(|i| {
+            let a = TAU * f64::from(i) / f64::from(n);
+            Vec2::new(5.0 * a.det_cos(), 5.0 * a.det_sin())
+        })
+        .collect();
+    let r = Region2 { outer: Loop2::polygon(&corners), holes: vec![Loop2::circle(Vec2::ZERO, 4.88)] };
+    let up = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 40.0) }];
+    let ctl = crate::SweepOptions { twist: 4.0 * PI, ..Default::default() };
+    let b = smlib_sweeps::sweep_controlled(&Plane::XY, &numbered(&r), &up, &ctl).unwrap();
+    let area = 0.5 * f64::from(n) * 25.0 * (TAU / f64::from(n)).det_sin() - PI * 4.88 * 4.88;
+    close(volume(&b), area * 40.0, 1e-6, "twisted bored 16-gon, two turns");
+}
+
+/// A twisted, growing sweep of a square with a square hole in it: each loop is skinned at its
+/// own parameters, and the stations chosen for the pair keep the volume within the millionth
+/// they are chosen for. The volume is `A L` times the mean of the square of the scale, which
+/// grows from 1 to 1.01 along the length.
+#[test]
+fn a_twisted_sweep_of_nested_squares_keeps_its_volume() {
+    let square = |h: f64| Loop2::polygon(&[Vec2::new(-h, -h), Vec2::new(h, -h), Vec2::new(h, h), Vec2::new(-h, h)]);
+    let r = Region2 { outer: square(5.0), holes: vec![square(1.0)] };
+    let up = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 40.0) }];
+    let ctl = crate::SweepOptions { twist: TAU, scale: 1.01, ..Default::default() };
+    let b = smlib_sweeps::sweep_controlled(&Plane::XY, &numbered(&r), &up, &ctl).unwrap();
+    close(volume(&b), 96.0 * 40.0 * (1.0 + 0.01 + 0.0001 / 3.0), 1e-6, "twisted growing nested squares");
+}
+
+/// A twisted sweep goes through as many stations as its skin needs to stay within a millionth
+/// of its volume, not one per degree: a square twisted two turns over 40 is 720 stations at a
+/// degree each, and a skin through a fraction of them is as near (the volume is A L whatever
+/// the number).
+#[test]
+fn a_twisted_sweep_makes_the_stations_its_fit_needs() {
+    let square = region(Loop2::polygon(&[Vec2::new(-5.0, -5.0), Vec2::new(5.0, -5.0), Vec2::new(5.0, 5.0), Vec2::new(-5.0, 5.0)]));
+    let up = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 40.0) }];
+    let ctl = crate::SweepOptions { twist: 4.0 * PI, ..Default::default() };
+    let b = smlib_sweeps::sweep_controlled(&Plane::XY, &numbered(&square), &up, &ctl).unwrap();
+    close(volume(&b), 4000.0, 1e-6, "twisted square, two turns");
+    let stations = widest_net(&b);
+    assert!(
+        stations > 0 && stations <= 240,
+        "{stations} control points along a wall of a two-turn twist (a third of the 720 a degree each gives, at most)"
+    );
+}
+
+/// A twist too fast for the most stations a sweep takes is refused, naming the twist, rather
+/// than built short of its volume: a billion radians (half turns between stations), and 400
+/// radians (which the stations follow, but not to a millionth). Six turns, also at the most
+/// stations, still build.
+#[test]
+fn a_twist_past_what_the_stations_follow_is_refused() {
+    let quarter = |r: f64| [crate::PathSeg::Arc { center: Vec3::ZERO, axis: Vec3::Z, a: Vec3::new(r, 0.0, 0.0), angle: FRAC_PI_2 }];
+    // The plane square to the path's start, at it.
+    let plane = |r: f64| Plane { origin: Vec3::new(r, 0.0, 0.0), x: Vec3::X, y: Vec3::Z };
+    let square = |h: f64| region(Loop2::polygon(&[Vec2::new(-h, -h), Vec2::new(h, -h), Vec2::new(h, h), Vec2::new(-h, h)]));
+    for twist in [1e9, 400.0] {
+        let ctl = crate::SweepOptions { twist, ..Default::default() };
+        let err = smlib_sweeps::sweep_controlled(&plane(30.0), &numbered(&square(2.0)), &quarter(30.0), &ctl).map(|_| ()).unwrap_err();
+        let degrees = format!("a twist of {:.0}°", f64::to_degrees(twist));
+        assert!(err.to_string().contains(&degrees), "{twist}: {err}");
+    }
+    let ctl = crate::SweepOptions { twist: 12.0 * PI, ..Default::default() };
+    let b = smlib_sweeps::sweep_controlled(&plane(25.0), &numbered(&square(4.0)), &quarter(25.0), &ctl).unwrap();
+    close(volume(&b), 64.0 * 25.0 * FRAC_PI_2, 1e-6, "twisted six turns at the most stations");
+    // 2048 whole turns in 40: a few stations would each see the square as drawn.
+    let up = [crate::PathSeg::Line { a: Vec3::ZERO, b: Vec3::new(0.0, 0.0, 40.0) }];
+    let ctl = crate::SweepOptions { twist: 2048.0 * TAU, ..Default::default() };
+    assert!(smlib_sweeps::sweep_controlled(&Plane::XY, &numbered(&square(2.0)), &up, &ctl).is_err());
+}
+
+/// A path that turns more than the most stations give a degree each is no twist: a square held
+/// parallel along 32 arcs of 75 degrees, to and fro, does not turn at all.
+#[test]
+fn a_parallel_sweep_along_a_long_winding_path_still_builds() {
+    let (r, turn) = (10.0, 75f64.to_radians());
+    let (mut at, mut heading) = (Vec3::ZERO, 0.0f64);
+    let mut path = Vec::new();
+    for i in 0..32 {
+        // Heading off -Z towards +X, then back.
+        let sense = if i % 2 == 0 { 1.0 } else { -1.0 };
+        let toward = Vec3::new(heading.det_cos(), 0.0, heading.det_sin()) * sense;
+        let center = at + toward * r;
+        path.push(crate::PathSeg::Arc { a: at, center, axis: -Vec3::Y * sense, angle: turn });
+        heading += sense * turn;
+        at = center + Vec3::new(-heading.det_cos(), 0.0, -heading.det_sin()) * (sense * r);
+    }
+    let square = region(Loop2::polygon(&[Vec2::new(-2.0, -2.0), Vec2::new(2.0, -2.0), Vec2::new(2.0, 2.0), Vec2::new(-2.0, 2.0)]));
+    let ctl = crate::SweepOptions { orientation: crate::SweepOrientation::Parallel, scale: 1.01, ..Default::default() };
+    let b = smlib_sweeps::sweep_controlled(&Plane::XY, &numbered(&square), &path, &ctl).unwrap();
+    close(volume(&b), 4995.160523479151, 1e-6, "parallel, along the winding path");
+}
+
 /// A half turn carries the square's smooth knot across the side of the stock.
 #[test]
 fn a_twisted_sweep_cut_passes_the_decoded_body_check() {

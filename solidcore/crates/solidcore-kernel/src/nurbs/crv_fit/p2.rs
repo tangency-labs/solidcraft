@@ -205,16 +205,35 @@ pub fn func_interp_given_params(f: &[f64], p: usize, u: &[f64]) -> Result<CurveF
 pub fn interp(a: &[Vec3], p: usize, par: ParamMethod) -> Result<Curve> {
     const OP: &str = "nurbs::crv_fit::p2::interp";
     let n = hi(a, OP, "no data points")?;
-    let p = sg(p, OP)?;
 
     // Check for curve memory.
-    if p > n {
+    if sg(p, OP)? > n {
         return Err(SolidError::nurbs(OP, NurbsFailure::Input));
     }
 
     // Get parameters and compute knot vector.
     let u = param_values(a, par)?;
-    let uk = interp_knot_vector(&u, idx(p, OP)?)?;
+    interp_at(a, p, &u)
+}
+
+/// As [`interp`], the points `a[0..=n]` taken at the given parameters `u` (increasing, one
+/// for each point) instead of at their own: the fit of one column of a skin, whose sections
+/// share the parameters of all its columns.
+///
+/// # Errors
+///
+/// As [`interp`]; `InvalidInput` when `u` is not one parameter for each point.
+pub fn interp_at(a: &[Vec3], p: usize, u: &[f64]) -> Result<Curve> {
+    const OP: &str = "nurbs::crv_fit::p2::interp_at";
+    let n = hi(a, OP, "no data points")?;
+    let p = sg(p, OP)?;
+    if p > n {
+        return Err(SolidError::nurbs(OP, NurbsFailure::Input));
+    }
+    if u.len() != a.len() {
+        return Err(SolidError::nurbs(OP, NurbsFailure::Input));
+    }
+    let uk = interp_knot_vector(u, idx(p, OP)?)?;
 
     // Control points are the data points in case of linear curves.
     if p == 1 {
@@ -224,7 +243,7 @@ pub fn interp(a: &[Vec3], p: usize, par: ParamMethod) -> Result<Curve> {
 
     // Compute coefficient matrix, LU decompose it and solve.
     let knt = KnotVector::from_slice(&uk)?;
-    let cm = interp_matrix(&knt, p, &u, n, OP)?;
+    let cm = interp_matrix(&knt, p, u, n, OP)?;
     let pw = cm.for_back_points(a)?;
     curve(pw, p, uk, OP)
 }

@@ -732,3 +732,22 @@ fn an_open_rounded_sweep_with_the_inner_edge_near_a_corner_centre_still_builds()
     }
     assert!(failed.is_empty(), "{failed}");
 }
+
+/// The measure of a twisted sweep's stations refuses what it cannot measure rather than
+/// measuring other geometry: loop counts that overflow when added, and a loop of curves of
+/// two degrees (joining raises the line, adding controls that move the shared parameters).
+#[test]
+fn the_station_miss_refuses_overflowing_loops_and_mixed_degrees() {
+    let id = Affine { m: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]], t: [0.0; 3] };
+    let up = Affine { t: [0.0, 0.0, 1.0], ..id };
+    let line = Curve::Line { start: [5.0, -1.0, 0.0], end: [5.0, 1.0, 0.0] };
+    let quad = Curve::Nurbs {
+        degree: 2,
+        points: vec![[5.0, 1.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0], [5.0, -1.0, 0.0, 1.0]],
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    };
+    let overflow = Brep::sweep_stations_miss(&[], &[usize::MAX, 1], &[id, up], &[]);
+    assert!(matches!(overflow, Err(Error::Argument)), "{overflow:?}");
+    let mixed = Brep::sweep_stations_miss(&[line, quad], &[2], &[id, up], &[(0, 0.5, id)]);
+    assert!(matches!(mixed, Err(Error::Argument)), "{mixed:?}");
+}
