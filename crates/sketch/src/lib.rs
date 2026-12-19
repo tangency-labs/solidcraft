@@ -146,6 +146,7 @@ pub use group::MAX_GROUP_CURVES;
 pub use group::MAX_GROUP_NAME;
 pub use group::Released;
 pub use group::SketchGroup;
+pub use link::EndEdge;
 pub use link::FACE_OFFSET_TOLERANCE;
 pub use link::HelixDirection;
 pub use link::HelixEnd;

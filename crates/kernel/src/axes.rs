@@ -53,6 +53,21 @@ pub fn revolved_face_section(body: &Body, face: usize, plane: &Plane) -> Result<
     }
 }
 
+/// [`revolved_face_section`] with, for each piece, the edges of `body` each of its two ends lies
+/// on: one where a single edge is crossed there, each of the edges that meet at a corner, and
+/// none where no crossing made the end (a circle's, a cone's base) or an edge in the plane meets it.
+///
+/// # Errors
+/// As [`axial_face_section`].
+pub fn revolved_face_section_edges(body: &Body, face: usize, plane: &Plane) -> Result<Option<Vec<(AxialPiece, [Vec<usize>; 2])>>> {
+    match which(OpKind::Query) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.revolved_face_section_edges(body, face, plane),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => Err(crate::KernelError::Failed(format!("revolved_face_section_edges: {NO_KERNEL}"))),
+    }
+}
+
 /// Gives the ends of `pieces`, the [`revolved_face_section`]s of `body`'s faces by one plane,
 /// that lie within a few model tolerances of each other one shared point, in place, so two faces
 /// that find their shared vertex each from its own edge give one point. A mesh body, and the build

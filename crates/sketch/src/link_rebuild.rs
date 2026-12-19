@@ -533,6 +533,129 @@ fn face_points(map: &mut [Option<usize>], cur: &[LCurve], lay: &Layout, identiti
     }
 }
 
+/// The edge each point is an end on, from the pieces' ends: `ends[k]` names the edge the start and
+/// the end of piece `k` lie on, and `pieces[k]` is the two points those are (`None` for a piece
+/// with no two ends). A point two pieces give different edges, or an empty name, has none.
+fn named_ends(pieces: &[Option<(usize, usize)>], ends: &[[String; 2]]) -> BTreeMap<usize, String> {
+    let mut named: BTreeMap<usize, String> = BTreeMap::new();
+    let mut clash: BTreeSet<usize> = BTreeSet::new();
+    for (ends_of, piece) in ends.iter().zip(pieces) {
+        let Some((a, b)) = *piece else { continue };
+        for (point, name) in [(a, &ends_of[0]), (b, &ends_of[1])] {
+            if name.is_empty() || named.get(&point).is_some_and(|n| n != name) {
+                clash.insert(point);
+            } else {
+                named.insert(point, name.clone());
+            }
+        }
+    }
+    named.retain(|p, _| !clash.contains(p));
+    named
+}
+
+/// The key of each named end: its edge's name, its rank among the ends on edges of that name by
+/// place (`x`, then `y`), and how many such ends there are ([`crate::EndEdge`]).
+fn end_keys(named: &BTreeMap<usize, String>, at: &dyn Fn(usize) -> Option<Vec2>) -> BTreeMap<usize, (String, u32, u32)> {
+    let mut groups: BTreeMap<&str, Vec<(usize, Vec2)>> = BTreeMap::new();
+    for (point, name) in named {
+        if let Some(p) = at(*point) {
+            groups.entry(name.as_str()).or_default().push((*point, p));
+        }
+    }
+    let mut keys = BTreeMap::new();
+    for (name, mut group) in groups {
+        group.sort_by(|a, b| a.1.x.total_cmp(&b.1.x).then(a.1.y.total_cmp(&b.1.y)));
+        let of = u32::try_from(group.len()).unwrap_or(u32::MAX);
+        for (rank, (point, _)) in group.into_iter().enumerate() {
+            keys.insert(point, (name.to_string(), u32::try_from(rank).unwrap_or(u32::MAX), of));
+        }
+    }
+    keys
+}
+
+impl Sketch {
+    /// Save, for link `id` just picked, the edge each end of its curves lies on (`ends[k]`: the
+    /// start and end of the link's `k`-th curve, [`Sketch::link_curves`]): [`Link::end_edges`].
+    /// Saved only when `ends` stand one for one for the link's curves; a point two curves give
+    /// different edges has none. Replaces what the link saved before: a pick or a repick is the
+    /// only time it changes.
+    pub fn save_link_ends(&mut self, id: &str, ends: &[[String; 2]]) {
+        let curves = self.link_curves(id);
+        let saved: Vec<crate::EndEdge> = if ends.len() == curves.len() {
+            let pieces: Vec<Option<(usize, usize)>> = curves
+                .iter()
+                .map(|ci| match self.curves.get(*ci).map(|c| &c.kind) {
+                    Some(crate::model::CurveKind::Line { a, b }) | Some(crate::model::CurveKind::Arc { a, b, .. }) => Some((*a, *b)),
+                    _ => None,
+                })
+                .collect();
+            let named = named_ends(&pieces, ends);
+            let keys = end_keys(&named, &|p| self.point(p));
+            keys.into_iter()
+                .filter_map(|(p, (edge, rank, of))| Some(crate::EndEdge { point: self.points.get(p)?.id.clone(), edge, rank, of }))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some(link) = self.links.iter_mut().find(|l| l.id == id) {
+            link.end_edges = saved;
+        }
+    }
+
+    /// What the edges the ends of link `id` lie on prove about its points, for the reading now
+    /// made as `lay`: the old points (positions in `points`) whose saved end finds an end of the
+    /// same edge, rank and count in the new reading, with that new point; and the old points
+    /// whose saved end finds none, which are matched to nothing (their lines stay, and the tie to
+    /// them is reported). Both are empty for a link that saved no ends, and every saved end is
+    /// unproved when the reading says nothing of its ends ([`Link::fresh_ends`]).
+    fn proved_ends(&self, id: &str, points: &[usize], lay: &Layout) -> (BTreeMap<usize, usize>, BTreeSet<usize>) {
+        let Some(link) = self.links.iter().find(|l| l.id == id).filter(|l| !l.end_edges.is_empty()) else {
+            return (BTreeMap::new(), BTreeSet::new());
+        };
+        let pieces: Vec<Option<(usize, usize)>> = lay
+            .curves
+            .iter()
+            .map(|c| match *c {
+                LCurve::Line(a, b) | LCurve::Arc(_, a, b) => Some((a, b)),
+                _ => None,
+            })
+            .collect();
+        let named = if link.fresh_ends.len() == pieces.len() { named_ends(&pieces, &link.fresh_ends) } else { BTreeMap::new() };
+        let fresh: BTreeMap<(String, u32, u32), usize> = end_keys(&named, &|p| lay.pts.get(p).copied()).into_iter().map(|(p, k)| (k, p)).collect();
+        let mut proved = BTreeMap::new();
+        let mut unproved = BTreeSet::new();
+        for end in &link.end_edges {
+            let Some(k) = points.iter().position(|p| self.points.get(*p).is_some_and(|q| q.id == end.point)) else { continue };
+            match fresh.get(&(end.edge.clone(), end.rank, end.of)) {
+                Some(j) => {
+                    proved.insert(k, *j);
+                }
+                None => {
+                    unproved.insert(k);
+                }
+            }
+        }
+        (proved, unproved)
+    }
+
+    /// Whether moving the points of link `id` in place, each to the layout point `dest` gives it,
+    /// agrees with the edges its saved ends lie on: no saved end is unproved, and each proved one
+    /// goes where its edge says. True for a link that saved no ends. When false the link is
+    /// rebuilt, which matches by those edges.
+    pub(super) fn ends_hold(&self, id: &str, points: &[usize], lay: &Layout, dest: &[usize]) -> bool {
+        let (proved, unproved) = self.proved_ends(id, points, lay);
+        unproved.is_empty() && proved.iter().all(|(k, j)| dest.get(*k) == Some(j))
+    }
+
+    /// Say which edge each end of the pieces of the reading the next update of link `id` is made
+    /// from lies on ([`Link::fresh_ends`]), one pair per piece in the order they are given.
+    pub fn set_link_fresh_ends(&mut self, id: &str, ends: Vec<[String; 2]>) {
+        if let Some(link) = self.links.iter_mut().find(|l| l.id == id) {
+            link.fresh_ends = ends;
+        }
+    }
+}
+
 impl Sketch {
     /// Rebuild link `id`, whose entities are `points` and `curves` (laid out as `cur`, when they
     /// still are a layout), for its new shape `lay`. A curve of the sketch's own on an old point
@@ -611,10 +734,32 @@ impl Sketch {
             Some(cur) => {
                 let old_kind = point_kinds(cur, points.len(), depths.map(|d| d.0.as_slice()));
                 let mut new_kind = point_kinds(&lay.curves, lay.pts.len(), depths.map(|d| d.1.as_slice()));
-                let held: Vec<usize> = needed.iter().copied().collect();
+                // Ends whose edge says where they are, and ends whose edge says they are nowhere.
+                let (proved, unproved) = self.proved_ends(id, points, lay);
+                for j in proved.values() {
+                    if let Some(kind) = new_kind.get_mut(*j) {
+                        *kind = u8::MAX;
+                    }
+                }
+                let held: Vec<usize> = needed.iter().copied().filter(|k| !proved.contains_key(k) && !unproved.contains(k)).collect();
                 let mut map = match_points(&old_pos, &old_kind, &lay.pts, &new_kind, &held);
                 if by_face {
                     face_points(&mut map, cur, lay, &identities);
+                }
+                for slot in &mut map {
+                    if slot.is_some_and(|j| proved.values().any(|p| *p == j)) {
+                        *slot = None;
+                    }
+                }
+                for k in &unproved {
+                    if let Some(slot) = map.get_mut(*k) {
+                        *slot = None;
+                    }
+                }
+                for (k, j) in &proved {
+                    if let Some(slot) = map.get_mut(*k) {
+                        *slot = Some(*j);
+                    }
                 }
                 let needed_geom: BTreeSet<usize> = needed_curves.iter().copied().filter(|k| !named_old.contains(k)).collect();
                 // Past the work bound no point was matched, and no circle is either.

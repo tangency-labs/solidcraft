@@ -461,6 +461,32 @@ pub struct Link {
     /// name no edge has any more makes the link lost.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omit_edges: Vec<String>,
+    /// For an `Intersect` link of one face's section: the model edge each end of the section's
+    /// pieces lay on when the face was picked, saved against the stable id of the link's point
+    /// there. A tie made to such a point follows its edge when the section is read again, however
+    /// many pieces the section has then ([`EndEdge`]). Empty for a link saved before, a pick whose
+    /// ends no one edge owns, or a section of other faces: those are matched by their geometry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub end_edges: Vec<EndEdge>,
+    /// The edge each end of the pieces of the reading about to be matched lies on, one pair per
+    /// piece in the order given, as the document read them (empty: none known). Set just before
+    /// an update and cleared by it; never saved.
+    #[serde(skip)]
+    pub fresh_ends: Vec<[String; 2]>,
+}
+
+/// Where one point of an `Intersect` link lay when its face was picked: on the model edge named
+/// `edge`, the `rank`-th (by place in the sketch, `x` then `y`) of the `of` ends of the section
+/// that lie on edges of that name. An end is found again only as the end with this same name,
+/// rank and count: two ends that lie on edges of one name (the two sides of a tube) are told
+/// apart by their place, and a count that changed leaves every one of them unproved.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndEdge {
+    pub point: String,
+    pub edge: String,
+    pub rank: u32,
+    pub of: u32,
 }
 
 /// Most members one link may leave out.
@@ -527,6 +553,8 @@ impl Link {
             frozen: false,
             hidden: false,
             omit_edges: Vec::new(),
+            end_edges: Vec::new(),
+            fresh_ends: Vec::new(),
         }
     }
 }
@@ -2207,6 +2235,12 @@ impl Sketch {
             Some(order) => order.iter().filter_map(|j| Some((geom.get(*j)?.clone(), names.get(*j)?.clone()))).unzip(),
             None => (geom.to_vec(), names.to_vec()),
         };
+        // The edges the pieces' ends lie on go with the pieces when they are reordered.
+        if let (Some(order), Some(link)) = (&by_name, self.links.iter_mut().find(|l| l.id == id))
+            && link.fresh_ends.len() == order.len()
+        {
+            link.fresh_ends = order.iter().filter_map(|j| link.fresh_ends.get(*j).cloned()).collect();
+        }
         // A missing or split neighbour does not erase another edge's identity.
         // Only a name occurring once in each reading covers one whole edge.
         let indices = |names: &[String]| {
@@ -2236,7 +2270,12 @@ impl Sketch {
         if let Some(pairs) = by_face {
             identities = pairs;
         }
-        let (update, read) = self.update_link_read(id, &geom, by_name.is_some(), &identities, moved_by_face, precomputed_lay, picked)?;
+        let done = self.update_link_read(id, &geom, by_name.is_some(), &identities, moved_by_face, precomputed_lay, picked);
+        // The edges of the ends were for this reading only.
+        if let Some(link) = self.links.iter_mut().find(|l| l.id == id) {
+            link.fresh_ends.clear();
+        }
+        let (update, read) = done?;
         let edges: Vec<String> = match read {
             Some(read) if names.len() == geom.len() => read.iter().filter_map(|j| names.get(*j).cloned()).collect(),
             _ => Vec::new(),
@@ -2666,6 +2705,8 @@ impl Sketch {
                 && lay.lone.is_empty()
                 && lone_old.len() == points.len()
                 && (points.len() == lay.pts.len() && geometric.is_some() || only_stations_gone(&old, &fresh))
+                // Ends saved against model edges are moved only where those edges say.
+                && (self.link(id).is_none_or(|l| l.end_edges.is_empty()) || same && self.ends_hold(id, &points, &lay, &order))
             {
                 // Read with the same curves in the same order, each point where it was: the
                 // fresh reading is the same entities where the model puts them now, which a
@@ -2770,6 +2811,7 @@ impl Sketch {
             } else if in_name_order
                 && one_for_one
                 && let Some(mapping) = named_point_map(cur, &old, &lay.curves, &lay.pts)
+                && self.ends_hold(id, &points, &lay, &mapping)
                 && loop_roles.as_ref().is_none_or(|roles| {
                     (0..points.len())
                         .all(|k| mapping.get(k).is_some_and(|fresh| roles.old.get(k).is_some_and(|old| roles.fresh.get(*fresh) == Some(old))))
@@ -2894,6 +2936,7 @@ impl Sketch {
                 }
                 if curve_map.len() == cur.len()
                     && mapping.len() == points.len()
+                    && self.ends_hold(id, &points, &lay, &mapping)
                     && (!(in_name_order && one_for_one) || curve_map.iter().enumerate().all(|(i, &j)| i == j))
                     // Pieces paired by their faces keep their faces: a nearest place that puts a curve on
                     // another face's piece (two faces that swapped by a small move) does not stand.
@@ -2974,7 +3017,7 @@ impl Sketch {
                 "projected face boundary identity is ambiguous; last geometry retained: pick the face again to update the projection".into(),
             ));
         }
-        if same && !unmatched {
+        if same && !unmatched && self.ends_hold(id, &points, &lay, &order) {
             for (k, pi) in points.iter().enumerate() {
                 let p = order.get(k).and_then(|li| lay.pts.get(*li)).copied();
                 if let (Some(p), Some(sp)) = (p, self.points.get_mut(*pi)) {

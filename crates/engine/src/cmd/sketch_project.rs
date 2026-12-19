@@ -1231,6 +1231,9 @@ fn add_link_unless_present(
     // The wires' exact curves, as a refresh of the link gives them (an included edge's record
     // curve): a link made now is the one its sketch would resolve.
     sk.set_link_wire_curves(&link, &r.exact)?;
+    // Which edge each end of a face's section lies on, saved at the pick: a tie to an end follows
+    // its edge when the section is read again.
+    sk.save_link_ends(&link, &r.end_edges);
     if let Some(l) = sk.links.iter_mut().find(|l| l.id == link) {
         l.face_name = name;
         l.edge_name = edge_name;
