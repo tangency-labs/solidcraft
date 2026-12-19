@@ -59,7 +59,8 @@
 //! (solidcraft#32230) So do the loops of a merged offset's face, whose walls the merge cuts
 //! where they pass through each other: a shell's hole whose wall runs 2e-5 into the side wall
 //! leaves the floor's offset with the two loops crossing at 0.13°, which was refused as walls
-//! that touch. Only the local operation polishes its contacts onto the edge curves.
+//! that touch. There the same two edges must meet again; only the local operation takes a
+//! lens across a vertex, and polishes its contacts onto the edge curves.
 //!
 //! Not in the fork (solidcraft#16983): a face of one loop is resolved as well. Where the
 //! offsets of the faces either side of a face cross over each other (a wall thicker than
@@ -292,6 +293,7 @@ fn loop_turns_back_at(dirs_a: &[Vec3], dirs_b: &[Vec3], normal: Vec3) -> Result<
 /// What [`cut_at_crossings_refusing_touch`] reads of `ResolveCrossingLoopsOfFace`'s
 /// locals: the face's edge uses per loop, every edge use in loop order with its loop and
 /// UV trim curve, where each loop's edge uses start, and the 3D and UV tolerances.
+#[allow(clippy::struct_excessive_bools)] // Independent inputs, not exclusive states.
 struct CrossingInputs<'a> {
     /// (not upstream, solidcraft#16983) a face of one loop: the contacts sought are that
     /// loop's with itself, of edge uses away from the vertices they share.
@@ -313,6 +315,11 @@ struct CrossingInputs<'a> {
     /// the two edges ([`polished_contact`]), as its walls cut where they pass through each other
     /// meet the face in one point.
     polish_contacts: bool,
+    /// (not upstream, solidcraft#32230) a merged offset's face: a shallow contact is a
+    /// crossing only where the same two edge uses meet again apart ([`crossed_again_apart`]);
+    /// the local operation takes any second meeting of the two loops, a lens across a vertex
+    /// of one of them included.
+    lens_on_same_edges: bool,
     /// (not upstream, #25013) a face of one loop no edge's trim marked inverted: only clear
     /// crossings of its loop with itself are taken; where it touches itself, runs along
     /// itself or crosses at a vertex of the loop, the face is left as it is (no crossing),
@@ -329,6 +336,11 @@ struct CrossingInputs<'a> {
 /// that the moved outer rim of a cone's top passes at a shallow angle, the lens between
 /// them no wider than the body's tolerance, is such a pair; a single tangent contact, or
 /// two within the tolerance of each other, is still a touch.
+///
+/// (solidcraft#32230) Of a merged offset's face ([`CrossingInputs::lens_on_same_edges`]),
+/// only the same two edge uses meeting again count: a tangent contact of two loops that
+/// cross elsewhere, at other edges, bounds no lens (a hole's wall whose offset is tangent
+/// to the front wall's and crosses a notch's beside it, tangency-labs/solidcore#1442).
 fn crossed_again_apart(
     kernel: &Kernel,
     b: &Brep,
@@ -339,7 +351,12 @@ fn crossed_again_apart(
 ) -> Result<bool> {
     let loops = (*at(inp.loop_of, c.a)?, *at(inp.loop_of, c.b)?);
     for other in contacts {
-        if (*at(inp.loop_of, other.a)?, *at(inp.loop_of, other.b)?) != loops {
+        let same = if inp.lens_on_same_edges {
+            (other.a, other.b) == (c.a, c.b)
+        } else {
+            (*at(inp.loop_of, other.a)?, *at(inp.loop_of, other.b)?) == loops
+        };
+        if !same {
             continue;
         }
         let e = edge_of(b, *at(inp.edgeuses, other.a)?)?;
@@ -1404,8 +1421,7 @@ impl OffsetExecutive {
         // (not upstream, solidcraft#18301, #32230) where loops cross, the walls their edges bound
         // are cut where they pass through each other: by the merge, or, unmerged, by the local
         // operation (`cut_passing_walls`); other unmerged offsets are refused below
-        let walls_cut =
-            self.merge_results() || self.operation() == OffsetOperation::LocalOperation;
+        let walls_cut = self.merge_results() || self.operation() == OffsetOperation::LocalOperation;
 
         // The crossings of edge uses of different loops, in UV space (as SmFace test
         // #38 finds them).
@@ -1427,6 +1443,7 @@ impl OffsetExecutive {
                 tol_3d,
                 shallow_crossings: !one_loop && walls_cut,
                 polish_contacts: !one_loop && self.operation() == OffsetOperation::LocalOperation,
+                lens_on_same_edges: self.operation() != OffsetOperation::LocalOperation,
                 only_clear_crossings: one_loop && !inverted_edge,
                 uv_tol,
             },
@@ -1455,6 +1472,7 @@ impl OffsetExecutive {
                             tol_3d,
                             shallow_crossings: false,
                             polish_contacts: false,
+                            lens_on_same_edges: false,
                             only_clear_crossings: false,
                             uv_tol: orig_uv_tol,
                         },
