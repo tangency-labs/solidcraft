@@ -7719,17 +7719,70 @@ fn hole(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// A hole: `solid.hole`'s, or the mounting hole of press-in hardware (`sheet.hardware`, #17752),
 /// which names its `hardware` and has no thread of its own.
+/// Parse `point_features` sketch references (id or name), preferring sketches in the active
+/// component and rejecting ambiguous sketch names with their ids.
+fn point_feature_refs(s: &Session, p: &Value, key: &str, cmd: &str) -> Result<Vec<solidcraft_doc::FeatureId>> {
+    let items: Vec<&Value> = match p.get(key) {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(a)) if a.len() <= 10_000 => a.iter().collect(),
+        Some(Value::Array(_)) => return Err(bad(cmd, format!("too many `{key}`"))),
+        Some(one @ (Value::Number(_) | Value::String(_))) => vec![one],
+        Some(_) => return Err(bad(cmd, format!("`{key}` must be a list of sketch feature ids or names"))),
+    };
+    let mut ids = Vec::with_capacity(items.len());
+    for v in items {
+        let id = match v {
+            Value::Number(n) => {
+                let id = n.as_u64().ok_or_else(|| bad(cmd, format!("`{key}` entries must be sketch feature ids or names")))?;
+                let f = s.doc.feature(id).ok_or_else(|| bad(cmd, format!("no feature {id}")))?;
+                if !f.kind.can_supply_points() {
+                    return Err(bad(cmd, format!("`{}` is not a sketch", f.name)));
+                }
+                solidcraft_doc::FeatureId(id)
+            }
+            Value::String(name) => {
+                let f = match find_sketch(s, name, cmd)? {
+                    Some(f) => f,
+                    None => match s.doc.resolve_feature_name_in(name, s.active_component) {
+                        Ok(other) => return Err(bad(cmd, format!("`{}` is not a sketch", other.name))),
+                        Err(_) => return Err(bad(cmd, format!("no sketch `{name}`"))),
+                    },
+                };
+                solidcraft_doc::FeatureId(f.id)
+            }
+            _ => return Err(bad(cmd, format!("`{key}` entries must be sketch feature ids or names"))),
+        };
+        if !ids.contains(&id) {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
+/// Implicit participant bodies from the faces that a hole's active source sketches lie on.
+fn hole_sketch_face_bodies(s: &Session, sp: &solidcraft_doc::SketchPoints) -> Option<Vec<String>> {
+    let mut bodies = Vec::new();
+    let mut add = |id: u64| {
+        if id != 0
+            && let Some(body) = sketch_face_body(s, id)
+            && !bodies.contains(&body)
+        {
+            bodies.push(body);
+        }
+    };
+    if sp.sketch.0 != 0 && (sp.point_features.is_empty() || !sp.ids.is_empty()) {
+        add(sp.sketch.0);
+    }
+    for id in &sp.point_features {
+        add(id.0);
+    }
+    (!bodies.is_empty()).then_some(bodies)
+}
+
 pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware: Option<solidcraft_doc::Hardware>) -> Result<Value> {
     // At sketch points and/or dynamic upstream sketch features (`point_features`): the holes go
     // perpendicular to the sketch and follow its live points.
-    let mut point_features = feature_body_refs(s, p, "point_features", cmd)?;
-    for id in &point_features {
-        if let Some(f) = s.doc.feature(id.0)
-            && !f.kind.can_supply_points()
-        {
-            return Err(bad(cmd, format!("`{}` is not a sketch", f.name)));
-        }
-    }
+    let mut point_features = point_feature_refs(s, p, "point_features", cmd)?;
     let has_position = p.get("position").is_some_and(|v| !v.is_null());
     if !point_features.is_empty() && has_position {
         return Err(bad(cmd, "give either `position` or `point_features`, not both"));
@@ -8212,11 +8265,11 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             p["participants"] = json!(targets);
         } else if position_in_component && let Some(body) = str_(&p, "body") {
             p["participants"] = json!([body]);
-        } else if let Some(body) = points.as_ref().filter(|(sp, _, _)| !sp.single).and_then(|(sp, _, _)| sketch_face_body(s, sp.sketch.0)) {
+        } else if let Some(bodies) = points.as_ref().filter(|(sp, _, _)| !sp.single).and_then(|(sp, _, _)| hole_sketch_face_bodies(s, sp)) {
             // Holes at the points of a sketch on a body's face drill that body (#2882): a body
             // further along, past the face, doesn't take them. Stored, so recomputes and
             // reopening keep the same scope.
-            p["participants"] = json!([body]);
+            p["participants"] = json!(bodies);
         } else if points.is_none()
             && !off_face
             && !position_in_component

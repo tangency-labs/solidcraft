@@ -6246,3 +6246,155 @@ fn feature_point_selection_hole_tracks_sketch_and_multi_sketch_changes() {
     assert!(s.model.result(mixed_id).unwrap().error.is_none());
     assert!((plate_vol(&s) - (base_vol - 5.0 * one_hole_vol)).abs() < 1e-2, "mixed static+dynamic must deduplicate, got vol {}", plate_vol(&s));
 }
+
+/// Regressions from PR #35052 review for dynamic `Hole::point_features`:
+/// 1. Construction-only circle/ellipse centres are excluded while centres shared with regular circles stay.
+/// 2. Nonparallel sketch normals are refused while parallel sketches remain valid.
+/// 3. Dynamic-only holes on offset planes keep interior starts just like static `sketch` holes.
+/// 4. String sketch names in `point_features` prefer the active component.
+/// 5. Dynamic sketches on a body face preserve implicit face-body participant scoping.
+/// 6. Cross-component source sketches are transformed into one common tool frame.
+/// 7. Dynamic hole face roles remain stable when adding another live sketch source.
+#[test]
+fn feature_point_selection_hole_review_regressions() {
+    let one_hole_vol = |r: f64, h: f64| std::f64::consts::PI * r * r * h;
+
+    // 1. Construction-only circle & ellipse centres are excluded; shared regular circle centre is kept.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
+        let sk = s.execute("sketch.create", &json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.circle.center", &json!({"center": [20, 20], "radius": 8, "construction": true})).unwrap();
+        s.execute("sketch.ellipse", &json!({"center": [50, 20], "major": [58, 20], "minor_radius": 5, "construction": true})).unwrap();
+        s.execute("sketch.circle.center", &json!({"center": [80, 20], "radius": 6, "construction": true})).unwrap();
+        s.execute("sketch.circle.center", &json!({"center": [80, 20], "radius": 3, "construction": false})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let ids = solidcraft_doc::sketch_hole_point_ids(&s.model.state().sketch(sk).unwrap().sketch);
+        assert_eq!(ids.len(), 1, "only shared regular circle centre should qualify, got {ids:?}");
+        s.execute("solid.hole", &json!({"point_features": [sk], "diameter": 4, "depth": 10})).unwrap();
+        let v = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+        assert!((v - (100.0 * 60.0 * 10.0 - one_hole_vol(2.0, 10.0))).abs() < 1e-2, "got vol {v}");
+    }
+
+    // 2. Nonparallel sketch normals are refused.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 60, "width": 60, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        let sk_xy = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.point", &json!({"point": [20, 20]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let sk_yz = s.execute("sketch.create", &json!({"plane": "YZ"})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.point", &json!({"point": [20, 10]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let err = s.execute("solid.hole", &json!({"point_features": [sk_xy, sk_yz], "diameter": 6, "depth": 10})).unwrap_err();
+        assert!(err.to_string().contains("parallel planes"), "unexpected error: {err}");
+    }
+
+    // 3. Dynamic-only hole on an offset plane keeps its interior start, matching static sketch hole.
+    {
+        let run_offset = |dynamic: bool| -> f64 {
+            let mut s = crate::session();
+            s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+            let plane =
+                s.execute("construct.plane.offset", &json!({"base": "XY", "offset": 12, "name": "Mid"})).unwrap()["feature"].as_u64().unwrap();
+            let sk = s.execute("sketch.create", &json!({"plane": plane, "name": "OffSk"})).unwrap()["sketch"].as_u64().unwrap();
+            s.execute("sketch.point", &json!({"point": [20, 20], "id": "p"})).unwrap();
+            s.execute("sketch.finish", &json!({})).unwrap();
+            let params = if dynamic {
+                json!({"point_features": [sk], "diameter": 6, "depth": 10})
+            } else {
+                json!({"sketch": sk, "points": ["p"], "diameter": 6, "depth": 10})
+            };
+            s.execute("solid.hole", &params).unwrap();
+            solidcraft_kernel::measure(&s.model.state().body("Block").unwrap().body).unwrap().volume
+        };
+        let v_static = run_offset(false);
+        let v_dyn = run_offset(true);
+        assert!((v_dyn - v_static).abs() < 1e-2, "dynamic offset-plane hole vol {v_dyn} != static {v_static}");
+    }
+
+    // 4 & 6. Active-component name resolution + cross-component common tool frame.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 140, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Bar"})).unwrap();
+        s.execute("component.create", &json!({"name": "CompA"})).unwrap();
+        let sk_a = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Sites"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.point", &json!({"point": [10, 20]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("component.create", &json!({"name": "CompB"})).unwrap();
+        let sk_b = s
+            .execute("sketch.create", &json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Sites"}))
+            .unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.point", &json!({"point": [10, 20]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence": "CompB:1", "translate": [100, 0, 0]})).unwrap();
+
+        // String name `"Sites"` in active CompB resolves to sk_b, not CompA's sk_a.
+        let h_name = s.execute("solid.hole", &json!({"point_features": ["Sites"], "diameter": 6, "depth": 10})).unwrap()["feature"].as_u64().unwrap();
+        assert_eq!(s.doc.feature(h_name).unwrap().kind.feature_point_ids(), &[solidcraft_doc::FeatureId(sk_b)]);
+        s.execute("timeline.delete", &json!({"feature": h_name})).unwrap();
+
+        // Combined cross-component [sk_a, sk_b] places holes at X=10 and X=110 on Bar (2 distinct holes).
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("solid.hole", &json!({"point_features": [sk_a, sk_b], "targets": ["Bar"], "diameter": 6, "depth": 10})).unwrap();
+        let bar_vol = solidcraft_kernel::measure(&s.model.state().body("Bar").unwrap().body).unwrap().volume;
+        assert!(
+            (bar_vol - (140.0 * 40.0 * 10.0 - 2.0 * one_hole_vol(3.0, 10.0))).abs() < 1e-2,
+            "expected 2 distinct holes at X=10 and X=110, got vol {bar_vol}"
+        );
+    }
+
+    // 5. Dynamic sketch on a body's top face keeps implicit face-body participant scope (leaves body below uncut).
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "Lower"})).unwrap();
+        s.execute("solid.box", &json!({"length": 40, "width": 40, "height": 10, "corner": [0, 0, 10], "operation": "new", "body_name": "Upper"}))
+            .unwrap();
+        let sk = s.execute("sketch.create", &json!({"plane": {"face": [20, 20, 20]}, "project_edges": false})).unwrap()["sketch"].as_u64().unwrap();
+        s.execute("sketch.point", &json!({"point": [20, 20]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let hole_id = s.execute("solid.hole", &json!({"point_features": [sk], "diameter": 6})).unwrap()["feature"].as_u64().unwrap();
+        assert_eq!(s.doc.feature(hole_id).unwrap().participants, vec!["Upper".to_string()]);
+        let lower_vol = solidcraft_kernel::measure(&s.model.state().body("Lower").unwrap().body).unwrap().volume;
+        assert!((lower_vol - 40.0 * 40.0 * 10.0).abs() < 1e-2, "Lower body must remain uncut: {lower_vol}");
+    }
+
+    // 7. Dynamic hole face roles stay qualified (`point:s{sk}_{pid}`) when adding a second live sketch.
+    {
+        let mut s = crate::session();
+        s.execute("solid.box", &json!({"length": 100, "width": 60, "height": 10, "corner": [0, 0, 0], "body_name": "Plate"})).unwrap();
+        let sk1 = s.execute("sketch.create", &json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.point", &json!({"point": [20, 30], "id": "a"})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let sk2 = s.execute("sketch.create", &json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}})).unwrap()["sketch"]
+            .as_u64()
+            .unwrap();
+        s.execute("sketch.point", &json!({"point": [70, 30], "id": "b"})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        let hole_id = s.execute("solid.hole", &json!({"point_features": [sk1], "diameter": 6, "depth": 10})).unwrap()["feature"].as_u64().unwrap();
+        let role_prefix = format!("point:s{sk1}_a");
+        let has_role = |s: &solidcraft_engine::Session| {
+            let st = s.model.state();
+            solidcraft_doc::naming::face_names(st.body("Plate").unwrap()).iter().any(|n| n.contains(&role_prefix))
+        };
+        assert!(has_role(&s), "single dynamic sketch should already use qualified role {role_prefix}");
+        s.execute(
+            "timeline.redefine",
+            &json!({"feature": hole_id, "command": "solid.hole", "params": {"point_features": [sk1, sk2], "diameter": 6, "depth": 10}}),
+        )
+        .unwrap();
+        assert!(has_role(&s), "adding sk2 must preserve sk1's qualified face role {role_prefix}");
+    }
+}

@@ -8961,15 +8961,44 @@ fn feature_point_selection_hole_dialog_guards_and_restore() {
     let hole_id = app.run(&cmds[0].0, cmds[0].1.clone()).unwrap()["feature"].as_u64().unwrap();
     app.dialog = None;
 
-    // 2D timeline dependency graph links both Sk1 and Sk2 as prerequisites of the Hole.
+    // 2D timeline dependency graph links both Sk1 and Sk2 for display/ordering, but excludes
+    // optional point_features edges from suppression status and cascades.
     let deps = crate::timeline_2d::deps::DependencyGraph::from_doc(&app.session.doc);
     assert!(deps.direct_prereqs[&hole_id].contains(&sk1), "2D timeline should link Sk1 -> Hole");
     assert!(deps.direct_prereqs[&hole_id].contains(&sk2), "2D timeline should link Sk2 -> Hole");
+    assert!(!deps.collect_suppression_cascade(sk1).contains(&hole_id), "suppressing Sk1 must not cascade to Hole");
+    app.run("timeline.suppress", json!({"feature": sk1, "suppressed": true})).unwrap();
+    let suppressed = crate::timeline_2d::deps::DependencyGraph::suppressed_ids(&app.session.doc);
+    assert!(!deps.is_suppressed(&app.session.doc, hole_id), "Hole must stay unsuppressed when only Sk1 is suppressed");
+    assert!(!deps.is_suppressed_in(&suppressed, hole_id), "is_suppressed_in must match is_suppressed");
+    assert!(!deps.collect_unsuppression_cascade(&app.session.doc, sk1).contains(&hole_id));
+    app.run("timeline.suppress", json!({"feature": sk1, "suppressed": false})).unwrap();
+
+    // Mixed preselection (point + Sketch feature, no face) switches Hole to Multiple and keeps both;
+    // adding a Face preserves Single precedence.
+    app.session.selection = vec![Sel::SketchPoint { id: format!("{sk1}:{p1}") }, Sel::Feature { id: sk2 }];
+    app.start("solid.hole");
+    {
+        let d = app.dialog.as_ref().unwrap();
+        assert_eq!(d.inputs[0].accept, crate::selection::POINT_OR_FEATURE);
+        assert_eq!(d.inputs[0].items, vec![Sel::SketchPoint { id: format!("{sk1}:{p1}") }, Sel::Feature { id: sk2 }]);
+    }
+    app.dialog = None;
+    let top_face = crate::dialogs::face_sel(&app.session, Vec3::new(50.0, 30.0, 10.0)).expect("top face");
+    app.session.selection = vec![top_face, Sel::Feature { id: sk2 }];
+    app.start("solid.hole");
+    assert!(
+        matches!(app.dialog.as_ref().unwrap().kind, crate::dialogs::Kind::Hole { ref opts, .. } if !opts.multiple),
+        "Face preselection must keep Single placement precedence"
+    );
+    app.dialog = None;
+    app.session.selection.clear();
 
     // Reopening for edit restores POINT_OR_FEATURE and both Sel::Feature items, and refuses downstream sketch.
     app.run("sketch.create", json!({"plane": "XY", "name": "LateSk"})).unwrap();
     app.run("sketch.finish", json!({})).unwrap();
     let late_sk = app.session.doc.find_feature("LateSk").unwrap().id;
+    let p2 = app.session.model.state().sketch(sk2).unwrap().sketch.points.iter().find(|p| p.id != "origin").unwrap().id.clone();
 
     let mut reopened = crate::dialogs::for_feature(&app, hole_id, None).unwrap();
     reopened.editing = Some((hole_id, None));
@@ -8979,6 +9008,15 @@ fn feature_point_selection_hole_dialog_guards_and_restore() {
     reopened.pick(&app.session, Sel::Feature { id: late_sk });
     assert!(reopened.error.as_deref().is_some_and(|e| e.contains("must come before")), "downstream error: {:?}", reopened.error);
     assert_eq!(reopened.inputs[0].items, vec![Sel::Feature { id: sk1 }, Sel::Feature { id: sk2 }]);
+
+    // Mixed edit with explicit points from TWO sketches refuses instead of silently dropping the second.
+    reopened.error = None;
+    reopened.inputs[0].items =
+        vec![Sel::SketchPoint { id: format!("{sk1}:{p1}") }, Sel::SketchPoint { id: format!("{sk2}:{p2}") }, Sel::Feature { id: sk2 }];
+    assert!(
+        apply_commands(&app, &reopened).is_err_and(|e| e.contains("one feature")),
+        "multi-command Hole edit must be refused rather than dropping points"
+    );
 
     // Mixed static SketchPoint + dynamic Sel::Feature emits both and restores both.
     reopened.error = None;

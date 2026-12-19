@@ -5466,6 +5466,7 @@ fn hole_preselected_points(s: &Session, d: &Dialog, selection: &[Sel]) -> Vec<Se
         .filter_map(|x| match x {
             Sel::SketchPoint { id } if id.contains(':') => Some(x.clone()),
             Sel::ExternalSketchPoint { sketch, id } => Some(Sel::SketchPoint { id: format!("{sketch}:{id}") }),
+            Sel::Feature { id } if s.doc.feature(*id).is_some_and(|f| f.kind.can_supply_points()) => Some(x.clone()),
             _ => None,
         })
         .collect()
@@ -10456,7 +10457,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
     if let Some((id, _)) = d.editing {
         // An edit rebuilds one feature: a selection that makes several commands (places on a face
         // added to a hole at sketch points) is refused, not applied by its first command alone.
-        if cmds.len() > 1 && matches!(d.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Hardware { .. })) {
+        if cmds.len() > 1 && matches!(d.kind, Kind::Sheet(crate::dialogs_sheet::Sm::Hardware { .. }) | Kind::Hole { .. }) {
             return Err("an edit changes one feature: pick the points of one sketch, or one place on a face".into());
         }
         let (cmd, mut params) = cmds.into_iter().next().ok_or("nothing to apply")?;

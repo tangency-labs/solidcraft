@@ -5079,22 +5079,32 @@ pub fn sketch_hole_point_ids(sketch: &solidcraft_sketch::Sketch) -> Vec<String> 
     let closed_centres: Vec<usize> = sketch
         .curves
         .iter()
-        .filter_map(|c| match &c.kind {
+        .filter(|curve| !curve.construction)
+        .filter_map(|curve| match &curve.kind {
             solidcraft_sketch::CurveKind::Circle { c, .. } | solidcraft_sketch::CurveKind::Ellipse { c, .. } => Some(*c),
             _ => None,
         })
         .collect();
     for c in &sketch.curves {
         match &c.kind {
-            solidcraft_sketch::CurveKind::Circle { .. } => {}
-            solidcraft_sketch::CurveKind::Arc { c, a, b } => {
+            solidcraft_sketch::CurveKind::Circle { c: centre, .. } => {
+                if c.construction && !closed_centres.contains(centre) {
+                    ends.push(*centre);
+                }
+            }
+            solidcraft_sketch::CurveKind::Arc { c: centre, a, b } => {
                 ends.extend([*a, *b]);
-                if !closed_centres.contains(c) {
-                    ends.push(*c);
+                if !closed_centres.contains(centre) {
+                    ends.push(*centre);
                 }
             }
             solidcraft_sketch::CurveKind::Line { a, b } => ends.extend([*a, *b]),
-            solidcraft_sketch::CurveKind::Ellipse { m, .. } => ends.push(*m),
+            solidcraft_sketch::CurveKind::Ellipse { c: centre, m, .. } => {
+                ends.push(*m);
+                if c.construction && !closed_centres.contains(centre) {
+                    ends.push(*centre);
+                }
+            }
             solidcraft_sketch::CurveKind::Spline { pts, .. } => ends.extend(pts.iter().copied()),
             solidcraft_sketch::CurveKind::Conic { a, b, apex, .. } => ends.extend([*a, *b, *apex]),
         }

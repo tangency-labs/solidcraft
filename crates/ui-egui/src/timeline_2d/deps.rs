@@ -69,6 +69,12 @@ pub struct DependencyGraph {
     pub all_prereqs: HashMap<u64, BTreeSet<u64>>,
     /// Feature ID -> transitive closure of all downstream dependent feature IDs (descendants).
     pub all_dependents: HashMap<u64, BTreeSet<u64>>,
+    /// Feature ID -> transitive closure of hard (non-optional) prerequisites used for suppression.
+    hard_all_prereqs: HashMap<u64, BTreeSet<u64>>,
+    /// Feature ID -> transitive closure of hard (non-optional) dependents used for suppression.
+    hard_all_dependents: HashMap<u64, BTreeSet<u64>>,
+    /// True when built via [`Self::from_doc`] and optional edges were excluded from `hard_all_*`.
+    has_hard_graph: bool,
 }
 
 impl DependencyGraph {
@@ -86,6 +92,7 @@ impl DependencyGraph {
         }
 
         let mut direct_prereqs: HashMap<u64, BTreeSet<u64>> = HashMap::with_capacity(n);
+        let mut hard_direct_prereqs: HashMap<u64, BTreeSet<u64>> = HashMap::with_capacity(n);
         let mut direct_dependents: HashMap<u64, BTreeSet<u64>> = HashMap::with_capacity(n);
         let mut body_producers: HashMap<String, u64> = HashMap::new();
         let mut creator_to_body: HashMap<u64, String> = HashMap::new();
@@ -95,8 +102,9 @@ impl DependencyGraph {
 
         for f in &doc.features {
             let mut prereqs = BTreeSet::new();
+            let mut optional_prereqs = BTreeSet::new();
 
-            // 1. Direct input sketches (profiles, paths, guides, holes, etc.) and dynamic point sketches
+            // 1. Direct input sketches (profiles, paths, guides, holes, etc.) and optional dynamic point sketches
             for sketch_id in f.kind.input_sketches() {
                 if sketch_id != f.id && id_to_index.contains_key(&sketch_id) {
                     prereqs.insert(sketch_id);
@@ -104,7 +112,7 @@ impl DependencyGraph {
             }
             for pf in f.kind.feature_point_ids() {
                 if pf.0 != f.id && id_to_index.contains_key(&pf.0) {
-                    prereqs.insert(pf.0);
+                    optional_prereqs.insert(pf.0);
                 }
             }
 
@@ -323,48 +331,66 @@ impl DependencyGraph {
             // prerequisite, and only features of this design count.
             prereqs.remove(&f.id);
             prereqs.retain(|p| id_to_index.contains_key(p));
+            optional_prereqs.remove(&f.id);
+            optional_prereqs.retain(|p| id_to_index.contains_key(p));
 
-            // Record direct prereqs and inverted dependents
-            for &p in &prereqs {
+            let mut all_direct = prereqs.clone();
+            all_direct.extend(optional_prereqs);
+
+            // Record direct prereqs (including optional point sources for display/ordering) and
+            // keep hard prereqs separate so suppressing one optional source does not suppress Hole.
+            for &p in &all_direct {
                 direct_dependents.entry(p).or_default().insert(f.id);
             }
-            direct_prereqs.insert(f.id, prereqs);
+            direct_prereqs.insert(f.id, all_direct);
+            hard_direct_prereqs.insert(f.id, prereqs);
         }
 
         // 5. Compute transitive closures (all_prereqs & all_dependents)
-        let mut all_prereqs: HashMap<u64, BTreeSet<u64>> = HashMap::with_capacity(n);
-        let mut all_dependents: HashMap<u64, BTreeSet<u64>> = HashMap::with_capacity(n);
-
-        for &id in &features {
-            let mut ancestors = BTreeSet::new();
-            let mut queue = VecDeque::new();
-            let mut visited = HashSet::new();
-
-            if let Some(direct) = direct_prereqs.get(&id) {
-                for &p in direct {
-                    queue.push_back(p);
-                    visited.insert(p);
+        let closure = |direct_map: &HashMap<u64, BTreeSet<u64>>| {
+            let mut ancestors_map: HashMap<u64, BTreeSet<u64>> = HashMap::with_capacity(n);
+            let mut dependents_map: HashMap<u64, BTreeSet<u64>> = HashMap::with_capacity(n);
+            for &id in &features {
+                let mut ancestors = BTreeSet::new();
+                let mut queue = VecDeque::new();
+                let mut visited = HashSet::new();
+                if let Some(direct) = direct_map.get(&id) {
+                    for &p in direct {
+                        queue.push_back(p);
+                        visited.insert(p);
+                    }
                 }
-            }
-
-            while let Some(curr) = queue.pop_front() {
-                ancestors.insert(curr);
-                if let Some(next_direct) = direct_prereqs.get(&curr) {
-                    for &next_p in next_direct {
-                        if visited.insert(next_p) {
-                            queue.push_back(next_p);
+                while let Some(curr) = queue.pop_front() {
+                    ancestors.insert(curr);
+                    if let Some(next_direct) = direct_map.get(&curr) {
+                        for &next_p in next_direct {
+                            if visited.insert(next_p) {
+                                queue.push_back(next_p);
+                            }
                         }
                     }
                 }
+                for &a in &ancestors {
+                    dependents_map.entry(a).or_default().insert(id);
+                }
+                ancestors_map.insert(id, ancestors);
             }
+            (ancestors_map, dependents_map)
+        };
+        let (all_prereqs, all_dependents) = closure(&direct_prereqs);
+        let (hard_all_prereqs, hard_all_dependents) = closure(&hard_direct_prereqs);
 
-            for &a in &ancestors {
-                all_dependents.entry(a).or_default().insert(id);
-            }
-            all_prereqs.insert(id, ancestors);
+        Self {
+            features,
+            id_to_index,
+            direct_prereqs,
+            direct_dependents,
+            all_prereqs,
+            all_dependents,
+            hard_all_prereqs,
+            hard_all_dependents,
+            has_hard_graph: true,
         }
-
-        Self { features, id_to_index, direct_prereqs, direct_dependents, all_prereqs, all_dependents }
     }
 
     /// Computes the valid movable corridor `[min_slot, max_slot]` for a single feature.
@@ -441,12 +467,20 @@ impl DependencyGraph {
         self.all_dependents.get(&id)
     }
 
-    /// Returns true if this feature is directly suppressed OR transitively suppressed by any of its prerequisite ancestors.
+    fn suppression_prereqs(&self, id: u64) -> Option<&BTreeSet<u64>> {
+        if self.has_hard_graph { self.hard_all_prereqs.get(&id) } else { self.all_prereqs.get(&id) }
+    }
+
+    fn suppression_dependents(&self, id: u64) -> Option<&BTreeSet<u64>> {
+        if self.has_hard_graph { self.hard_all_dependents.get(&id) } else { self.all_dependents.get(&id) }
+    }
+
+    /// Returns true if this feature is directly suppressed OR transitively suppressed by any of its hard prerequisite ancestors.
     pub fn is_suppressed(&self, doc: &Document, id: u64) -> bool {
         if doc.feature(id).is_some_and(|f| f.suppressed) {
             return true;
         }
-        if let Some(prereqs) = self.all_prereqs.get(&id) {
+        if let Some(prereqs) = self.suppression_prereqs(id) {
             for &p in prereqs {
                 if doc.feature(p).is_some_and(|f| f.suppressed) {
                     return true;
@@ -475,7 +509,7 @@ impl DependencyGraph {
 
     /// Same answer as [`Self::is_suppressed`] from a set built once by [`Self::suppressed_ids`].
     pub fn is_suppressed_in(&self, suppressed: &HashSet<u64>, id: u64) -> bool {
-        suppressed.contains(&id) || self.all_prereqs.get(&id).is_some_and(|prereqs| prereqs.iter().any(|p| suppressed.contains(p)))
+        suppressed.contains(&id) || self.suppression_prereqs(id).is_some_and(|prereqs| prereqs.iter().any(|p| suppressed.contains(p)))
     }
 
     /// Collects `id` and all of its downstream dependent features that must be suppressed along with it.
@@ -488,7 +522,7 @@ impl DependencyGraph {
         let mut set = BTreeSet::new();
         for &id in ids {
             set.insert(id);
-            if let Some(deps) = self.all_dependents.get(&id) {
+            if let Some(deps) = self.suppression_dependents(id) {
                 for &d in deps {
                     set.insert(d);
                 }
@@ -508,14 +542,14 @@ impl DependencyGraph {
         let mut set = BTreeSet::new();
         for &id in ids {
             set.insert(id);
-            if let Some(prereqs) = self.all_prereqs.get(&id) {
+            if let Some(prereqs) = self.suppression_prereqs(id) {
                 for &p in prereqs {
                     if doc.feature(p).is_some_and(|f| f.suppressed) {
                         set.insert(p);
                     }
                 }
             }
-            if let Some(dependents) = self.all_dependents.get(&id) {
+            if let Some(dependents) = self.suppression_dependents(id) {
                 for &d in dependents {
                     set.insert(d);
                 }
@@ -539,7 +573,7 @@ impl DependencyGraph {
                 let mut unsuppressed_set = BTreeSet::new();
                 for &id in ids {
                     unsuppressed_set.insert(id);
-                    if let Some(prereqs) = self.all_prereqs.get(&id) {
+                    if let Some(prereqs) = self.suppression_prereqs(id) {
                         for &p in prereqs {
                             if doc.feature(p).is_some_and(|f| f.suppressed) {
                                 unsuppressed_set.insert(p);
@@ -551,7 +585,7 @@ impl DependencyGraph {
                 // Gather all candidate downstream features from the newly unsuppressed features
                 let mut candidate_deps = BTreeSet::new();
                 for &u in &unsuppressed_set {
-                    if let Some(deps) = self.all_dependents.get(&u) {
+                    if let Some(deps) = self.suppression_dependents(u) {
                         for &d in deps {
                             if doc.feature(d).is_some_and(|f| f.suppressed) && !unsuppressed_set.contains(&d) {
                                 candidate_deps.insert(d);
@@ -570,7 +604,7 @@ impl DependencyGraph {
                         continue;
                     }
                     // Check if all prerequisites of dep are (or will be) unsuppressed
-                    let all_prereqs_ok = if let Some(prereqs) = self.all_prereqs.get(&dep) {
+                    let all_prereqs_ok = if let Some(prereqs) = self.suppression_prereqs(dep) {
                         prereqs.iter().all(|&p| !doc.feature(p).is_some_and(|f| f.suppressed) || unsuppressed_set.contains(&p))
                     } else {
                         true
