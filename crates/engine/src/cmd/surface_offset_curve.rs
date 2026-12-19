@@ -76,6 +76,13 @@ fn offset_curve(s: &mut Session, p: &Value) -> Result<Value> {
         Some(link) => relink(s, cmd, &link, src, |old| matches!(old, LinkSource::FaceOffset { .. }), report)?,
     };
     let stopped_at = report.stopped_at.iter().map(|p| [p.x, p.y, p.z]).collect();
-    serde_json::to_value(OffsetCurveResult { made, deviation: report.deviation, clipped: report.clipped, stopped_at, created: None, param_warnings: Vec::new() })
-        .map_err(|e| bad(cmd, e.to_string()))
+    serde_json::to_value(OffsetCurveResult {
+        made,
+        deviation: report.deviation,
+        clipped: report.clipped,
+        stopped_at,
+        created: None,
+        param_warnings: Vec::new(),
+    })
+    .map_err(|e| bad(cmd, e.to_string()))
 }

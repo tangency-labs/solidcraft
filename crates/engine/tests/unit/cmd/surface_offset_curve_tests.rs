@@ -536,15 +536,21 @@ fn arc() -> Value {
 fn offset_curve_runs_on_across_a_smooth_edge() {
     let mut s = crate::session();
     tangent_sheet(&mut s, &[arc()]);
-    let r = run(&mut s, "surface.offset_curve", json!({"face": [10, 0, 2], "body": "W", "from": {"edge": [10, 0, 0]}, "distance": 5, "tolerance": 1e-4}));
+    let r =
+        run(&mut s, "surface.offset_curve", json!({"face": [10, 0, 2], "body": "W", "from": {"edge": [10, 0, 0]}, "distance": 5, "tolerance": 1e-4}));
     assert_eq!(r["clipped"], false, "{r}");
     let total: f64 = wire_points(&s, &r, 400).iter().map(|p| length(p)).sum();
     assert!((total - (20.0 + 5.0 * std::f64::consts::PI)).abs() < 2e-3, "{total} {r}");
     for p in wire_points(&s, &r, 16).iter().flatten() {
         assert!((p.z - 5.0).abs() < 1e-4, "{p:?}");
     }
+    // one wire over both faces
+    assert_eq!(r["wires"].as_array().map(Vec::len), Some(1), "{r}");
     let stops = r["stopped_at"].as_array().unwrap();
     assert_eq!(stops.len(), 2, "{r}");
+    for want in [[0.0, 0.0, 0.0], [30.0, 10.0, 0.0]] {
+        assert!(stops.iter().any(|p| (0..3).all(|i| (p[i].as_f64().unwrap() - want[i]).abs() < 1e-6)), "{want:?} {r}");
+    }
 }
 
 /// A crease: the second line (20, 0)-(20, 20) turns a right angle, so the bottom edge's offset
@@ -568,7 +574,8 @@ fn offset_curve_stops_at_a_crease_and_says_where() {
 fn offset_curve_runs_over_a_chain_of_three_faces() {
     let mut s = crate::session();
     tangent_sheet(&mut s, &[arc(), json!({"command": "sketch.line", "params": {"points": [[30, 10], [30, 30]]}})]);
-    let r = run(&mut s, "surface.offset_curve", json!({"face": [10, 0, 2], "body": "W", "from": {"edge": [10, 0, 0]}, "distance": 5, "tolerance": 1e-4}));
+    let r =
+        run(&mut s, "surface.offset_curve", json!({"face": [10, 0, 2], "body": "W", "from": {"edge": [10, 0, 0]}, "distance": 5, "tolerance": 1e-4}));
     let total: f64 = wire_points(&s, &r, 400).iter().map(|p| length(p)).sum();
     assert!((total - (40.0 + 5.0 * std::f64::consts::PI)).abs() < 3e-3, "{total} {r}");
 }

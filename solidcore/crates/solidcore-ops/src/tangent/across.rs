@@ -182,9 +182,15 @@ pub fn boundary_chain(
                     let mut faces = edge::faces(b, f, None)?;
                     faces.sort_unstable();
                     faces.dedup();
-                    let ours: Vec<FaceId> = faces.iter().copied().filter(|g| inside.contains(g)).collect();
+                    let ours: Vec<FaceId> = faces
+                        .iter()
+                        .copied()
+                        .filter(|g| inside.contains(g))
+                        .collect();
                     // onto another face: along one face the source is the edge picked
-                    let Some(&g) = ours.iter().find(|&&g| g != on) else { continue };
+                    let Some(&g) = ours.iter().find(|&&g| g != on) else {
+                        continue;
+                    };
                     if ours.len() == 2
                         && matches!(smooth.of(k, b, f, angle)?, Some(Tangency::Tangent))
                     {
@@ -226,7 +232,8 @@ pub fn boundary_chain(
         before.extend(pieces);
         let mut out = Vec::with_capacity(before.len());
         for (e, f) in before {
-            let (Some(edge), Some(face)) = (index_of(&mapped.edges, e), index_of(&mapped.faces, f)) else {
+            let (Some(edge), Some(face)) = (index_of(&mapped.edges, e), index_of(&mapped.faces, f))
+            else {
                 return Ok(Err(Error::Exception));
             };
             out.push(ChainPiece { edge, face });
@@ -252,8 +259,11 @@ impl Across<'_> {
     /// The surface's own unit normal (`S_u x S_v`) at its point nearest `p` and that point's
     /// distance from `p`, on face `i`.
     fn normal(&self, i: usize, p: Point3) -> solidcore::Result<Option<(Vec3, f64)>> {
-        let Some((_, surface, domain)) = self.faces.get(i) else { return Ok(None) };
-        let foot = surface.drop_point::<NoObject>(self.k, p, domain, &DropPointOptions::default())?;
+        let Some((_, surface, domain)) = self.faces.get(i) else {
+            return Ok(None);
+        };
+        let foot =
+            surface.drop_point::<NoObject>(self.k, p, domain, &DropPointOptions::default())?;
         if !foot.success {
             return Ok(None);
         }
@@ -265,8 +275,20 @@ impl Across<'_> {
     /// The end of the geodesic leaving the curve at `t` and the curve's direction carried to it.
     fn end_at(&self, t: f64, crossed: &mut bool) -> solidcore::Result<(Point3, Vec3)> {
         let k = self.k;
-        let &(_, surface, domain) = self.faces.first().ok_or_else(|| invalid("an offset on no face"))?;
-        match geodesic_end(k, surface, &domain, self.curve, t, self.distance, self.side, self.tolerance) {
+        let &(_, surface, domain) = self
+            .faces
+            .first()
+            .ok_or_else(|| invalid("an offset on no face"))?;
+        match geodesic_end(
+            k,
+            surface,
+            &domain,
+            self.curve,
+            t,
+            self.distance,
+            self.side,
+            self.tolerance,
+        ) {
             Ok(end) => return Ok(end),
             Err(e) if is_leaving(&e) => {}
             Err(e) => return Err(e),
@@ -276,7 +298,9 @@ impl Across<'_> {
         let (Some(&p), Some(&tangent)) = (c.first(), c.get(1)) else {
             return Err(invalid("a curve's derivatives"));
         };
-        let (n, _) = self.normal(0, p)?.ok_or_else(|| invalid("a station of the curve with no foot on the surface"))?;
+        let (n, _) = self
+            .normal(0, p)?
+            .ok_or_else(|| invalid("a station of the curve with no foot on the surface"))?;
         let carried = (tangent - n * tangent.dot(n))
             .unitize()
             .map_err(|_| invalid("a curve with no tangent along the surface at a station"))?;
@@ -290,44 +314,70 @@ impl Across<'_> {
 
     /// The geodesic from `p` along `w` on the curve's own face for the offset's length, on across
     /// the region's smooth edges; `carried` the curve's direction at `p`.
-    fn legs(&self, p: Point3, w: Vec3, carried: Vec3, crossed: &mut bool) -> solidcore::Result<(Point3, Vec3)> {
+    fn legs(
+        &self,
+        p: Point3,
+        w: Vec3,
+        carried: Vec3,
+        crossed: &mut bool,
+    ) -> solidcore::Result<(Point3, Vec3)> {
         let k = self.k;
-        let (mut at, mut face, mut p, mut w, mut carried) = (0usize, 0usize, p, w, carried);
+        let (mut face, mut p, mut w, mut carried) = (0usize, p, w, carried);
         let mut left = self.distance;
         let settle = 0.1 * self.tolerance;
         for _ in 0..MAX_LEGS {
             let (_, surface, domain) = self.faces.get(face).ok_or_else(leaves)?;
             let (n0, _) = self.normal(face, p)?.ok_or_else(leaves)?;
             // the carried direction keeps its angle to the geodesic's: its sign against `w x n`
-            let sign = if carried.dot(w.cross(n0)) < 0.0 { -1.0 } else { 1.0 };
-            // a geodesic that starts on the box's side moving out has run nothing on this face
-            let (ran, q, along) = match geodesic_from(k, surface, domain, p, w, left, self.tolerance) {
-                Ok(leg) => {
-                    let ran = leg.curve.natural_interval().max();
-                    let d = leg.curve.evaluate(k, ran, 1, false, true)?;
-                    let (Some(&q), Some(&dq)) = (d.first(), d.get(1)) else {
-                        return Err(invalid("a geodesic's derivatives"));
-                    };
-                    (ran, q, dq.unitize().map_err(|_| invalid("a geodesic with no direction"))?)
-                }
-                Err(e) if e.to_string().contains("at its start") => (0.0, p, w),
-                Err(e) if is_leaving(&e) || at > 0 => return Err(leaves()),
-                Err(e) => return Err(e),
+            let sign = if carried.dot(w.cross(n0)) < 0.0 {
+                -1.0
+            } else {
+                1.0
             };
+            // a geodesic that starts on the box's side moving out has run nothing on this face
+            let (ran, q, along) =
+                match geodesic_from(k, surface, domain, p, w, left, self.tolerance) {
+                    Ok(leg) => {
+                        let ran = leg.curve.natural_interval().max();
+                        let d = leg.curve.evaluate(k, ran, 1, false, true)?;
+                        let (Some(&q), Some(&dq)) = (d.first(), d.get(1)) else {
+                            return Err(invalid("a geodesic's derivatives"));
+                        };
+                        (
+                            ran,
+                            q,
+                            dq.unitize()
+                                .map_err(|_| invalid("a geodesic with no direction"))?,
+                        )
+                    }
+                    Err(e) if e.to_string().contains("at its start") => (0.0, p, w),
+                    Err(e) if is_leaving(&e) => return Err(leaves()),
+                    Err(e) => return Err(e),
+                };
             let (n1, _) = self.normal(face, q)?.ok_or_else(leaves)?;
             let out = along.cross(n1) * sign;
             if ran >= left - settle {
-                return Ok((q, out.unitize().map_err(|_| invalid("a surface singular on the offset's way"))?));
+                return Ok((
+                    q,
+                    out.unitize()
+                        .map_err(|_| invalid("a surface singular on the offset's way"))?,
+                ));
             }
             // at the box's side: the joined face whose surface holds the point goes on
-            let next = self.joined.get(face).into_iter().flatten().copied().find(|&g| {
-                self.normal(g, q).ok().flatten().is_some_and(|(_, gap)| gap <= self.tolerance)
-            });
+            let mut next = None;
+            for &g in self.joined.get(face).into_iter().flatten() {
+                if self
+                    .normal(g, q)?
+                    .is_some_and(|(_, gap)| gap <= self.tolerance)
+                {
+                    next = Some(g);
+                    break;
+                }
+            }
             let Some(g) = next else { return Err(leaves()) };
             *crossed = true;
             left -= ran;
             (face, p, w, carried) = (g, q, along, out);
-            at += 1;
         }
         Err(leaves())
     }
@@ -387,7 +437,9 @@ pub fn offset_across_faces(
         for (i, &f) in ids.iter().enumerate() {
             for e in solidcore::topology::face::p4::edges(b, f, None, false, None)? {
                 let across = solidcore::query::edge::edge_faces(b, e)?;
-                if across.len() != 2 || !matches!(smooth.of(k, b, e, angle)?, Some(Tangency::Tangent)) {
+                if across.len() != 2
+                    || !matches!(smooth.of(k, b, e, angle)?, Some(Tangency::Tangent))
+                {
                     continue;
                 }
                 for g in across {
@@ -425,7 +477,9 @@ pub fn offset_across_faces(
             tolerance,
         };
         let mut crossed = false;
-        let fit = match fitted(k, &made.interval, tolerance, |t| across.end_at(t, &mut crossed)) {
+        let fit = match fitted(k, &made.interval, tolerance, |t| {
+            across.end_at(t, &mut crossed)
+        }) {
             Ok(fit) => fit,
             Err(e) => return Ok(Err(crate::error::status(e))),
         };
@@ -474,13 +528,16 @@ fn fitted(
             ends.push(p);
             carried.push(c);
         }
-        let back = ends.windows(2).zip(carried.windows(2)).any(|(e, c)| match (e, c) {
-            ([p, q], [a, b]) => {
-                let chord = *q - *p;
-                chord.dot(*a) < 0.0 || chord.dot(*b) < 0.0
-            }
-            _ => false,
-        });
+        let back = ends
+            .windows(2)
+            .zip(carried.windows(2))
+            .any(|(e, c)| match (e, c) {
+                ([p, q], [a, b]) => {
+                    let chord = *q - *p;
+                    chord.dot(*a) < 0.0 || chord.dot(*b) < 0.0
+                }
+                _ => false,
+            });
         if back {
             return Err(invalid(
                 "the offset folds over itself: the distance is past the curve's radius of curvature on the surface",

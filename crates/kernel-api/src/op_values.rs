@@ -61,8 +61,10 @@ pub struct FaceOffset {
     /// The offset was cut where it left the face's boundary (with the faces joined to it across
     /// smooth edges, their outline).
     pub clipped: bool,
-    /// Where the offset stopped short: the ends of the source's tangent chain where it met a
-    /// crease or a corner, and the points where the faces' outline cut the offset (#34046).
+    /// Where the offset stopped short (#34046), in the face's body's coordinates as `curves`:
+    /// from an edge, the ends of its tangent chain onto the joined faces (an edge with none to
+    /// run on to: its own ends) where a crease, a corner or a branch stopped it; and the ends of
+    /// the offset where its geodesics left the faces or their outline cut it.
     pub stopped_at: Vec<Vec3>,
     /// From an edge: the edge's point nearest the point asked, where the link finds the edge
     /// again next time (so it follows the edge as the model changes).

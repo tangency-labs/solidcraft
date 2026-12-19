@@ -123,8 +123,10 @@ pub struct OffsetCurveResult {
     /// True when the face's boundary (with the faces joined to it smoothly, their outline) cut
     /// the offset short, false when the offset runs the source's whole length.
     pub clipped: bool,
-    /// Where the offset stopped short, [x, y, z] in mm: the ends of an edge's tangent chain where
-    /// it met a crease or a corner, and the points where the faces' outline cut the offset.
+    /// Where the offset stopped short, [x, y, z] in mm in the sketch's model space: from an edge,
+    /// the ends of its tangent chain onto the faces joined smoothly (an edge with none to run on
+    /// to: its own ends) where a crease, a corner or a branch stopped it; and the ends of the
+    /// offset where its geodesics left the faces or their outline cut it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stopped_at: Vec<[f64; 3]>,
     /// What the command added to the sketch, as every sketch command reports it (the engine adds

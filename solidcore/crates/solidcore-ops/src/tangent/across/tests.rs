@@ -2,6 +2,7 @@
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
+use solidcore::math::det;
 use solidcore_record::brep::Brep;
 use solidcore_record::Vec3;
 
@@ -36,7 +37,15 @@ fn quarter() -> Curve {
 
 /// The profile extruded 10 along +z as a sheet, with its record.
 fn sheet(profile: &[Curve]) -> (Body, Brep, Order) {
-    let body = extrude(profile, [0.0, 0.0, 1.0], 10.0, 0.0, DraftCorner::default(), false).unwrap();
+    let body = extrude(
+        profile,
+        [0.0, 0.0, 1.0],
+        10.0,
+        0.0,
+        DraftCorner::default(),
+        false,
+    )
+    .unwrap();
     let (record, order) = body.to_record().unwrap();
     (body, record, order)
 }
@@ -57,9 +66,28 @@ fn pick(record: &Brep, p: [f64; 3], e: [f64; 3]) -> (usize, usize) {
 }
 
 /// Edge `edge` offset `d` into face `face`: the side whose geodesics stay on the sheet.
-fn offset(body: &Body, record: &Brep, order: &Order, face: usize, edge: usize, d: f64) -> crate::Result<AcrossOffset> {
+fn offset(
+    body: &Body,
+    record: &Brep,
+    order: &Order,
+    face: usize,
+    edge: usize,
+    d: f64,
+) -> crate::Result<AcrossOffset> {
     let e = &record.edges[edge];
-    let try_side = |side| offset_across_faces(body, order, face, e.parameters(), e.interval, d, side, TOL, ANGLE);
+    let try_side = |side| {
+        offset_across_faces(
+            body,
+            order,
+            face,
+            e.parameters(),
+            e.interval,
+            d,
+            side,
+            TOL,
+            ANGLE,
+        )
+    };
     try_side(OffsetSide::Left).or_else(|_| try_side(OffsetSide::Right))
 }
 
@@ -110,9 +138,36 @@ fn a_geodesic_runs_on_across_the_smooth_edge() {
     let (face, edge) = pick(&record, [10.0, 0.0, 2.0], [0.0, 0.0, 5.0]);
     let o = offset(&body, &record, &order, face, edge, 25.0).unwrap();
     assert!(o.crossed, "{o:?}");
-    let (x, y) = (20.0 + 10.0 * 0.5_f64.sin(), 10.0 - 10.0 * 0.5_f64.cos());
+    let (x, y) = (20.0 + 10.0 * det::sin(0.5), 10.0 - 10.0 * det::cos(0.5));
     for end in ends(&o) {
-        assert!((end[0] - x).abs() < 1e-3 && (end[1] - y).abs() < 1e-3, "{end:?} against ({x}, {y})");
+        assert!(
+            (end[0] - x).abs() < 1e-3 && (end[1] - y).abs() < 1e-3,
+            "{end:?} against ({x}, {y})"
+        );
+    }
+    assert!((length(&o) - 10.0).abs() < 1e-3, "{}", length(&o));
+}
+
+/// From the cylinder's far edge (the vertical line through (30, 10)), offset 5 pi + 5 into the
+/// cylinder: each geodesic runs the quarter circle's 10 pi / 2 = 5 pi round to the smooth edge at
+/// (20, 0) and 5 on along the plane in -x: the vertical line through (15, 0), 10 long. The
+/// crossing is from a curved leg, where the leg's end direction is the fit's.
+#[test]
+fn a_geodesic_runs_on_from_the_cylinder_onto_the_plane() {
+    let (body, record, order) = sheet(&[line([0.0, 0.0], [20.0, 0.0]), quarter()]);
+    let p = [
+        20.0 + 10.0 * det::cos(-0.5),
+        10.0 + 10.0 * det::sin(-0.5),
+        2.0,
+    ];
+    let (face, edge) = pick(&record, p, [30.0, 10.0, 5.0]);
+    let o = offset(&body, &record, &order, face, edge, 5.0 * PI + 5.0).unwrap();
+    assert!(o.crossed, "{o:?}");
+    for end in ends(&o) {
+        assert!(
+            (end[0] - 15.0).abs() < 1e-3 && end[1].abs() < 1e-3,
+            "{end:?}"
+        );
     }
     assert!((length(&o) - 10.0).abs() < 1e-3, "{}", length(&o));
 }
@@ -123,19 +178,40 @@ fn a_geodesic_runs_on_across_the_smooth_edge() {
 /// refused as leaving the surface, as a single face refuses it, so a caller keeps nothing past it.
 #[test]
 fn a_crease_stops_the_chain_and_the_offset() {
-    let (body, record, order) = sheet(&[line([0.0, 0.0], [20.0, 0.0]), line([20.0, 0.0], [20.0, 20.0])]);
+    let (body, record, order) = sheet(&[
+        line([0.0, 0.0], [20.0, 0.0]),
+        line([20.0, 0.0], [20.0, 20.0]),
+    ]);
     let (face, edge) = pick(&record, [10.0, 0.0, 2.0], [10.0, 0.0, 0.0]);
     let chain = boundary_chain(&body, &order, face, edge, ANGLE).unwrap();
     assert_eq!(chain.pieces.len(), 1, "{chain:?}");
     let mut stops = chain.stops.clone();
     stops.sort_by(|a, b| a[0].total_cmp(&b[0]));
     assert_eq!(stops.len(), 2, "{chain:?}");
-    assert!((stops[1][0] - 20.0).abs() < 1e-6 && stops[1][1].abs() < 1e-6, "{chain:?}");
+    assert!(
+        (stops[1][0] - 20.0).abs() < 1e-6 && stops[1][1].abs() < 1e-6,
+        "{chain:?}"
+    );
     let (face, edge) = pick(&record, [10.0, 0.0, 2.0], [0.0, 0.0, 5.0]);
     let e = &record.edges[edge];
     for side in [OffsetSide::Left, OffsetSide::Right] {
-        let r = offset_across_faces(&body, &order, face, e.parameters(), e.interval, 25.0, side, TOL, ANGLE);
-        assert!(r.as_ref().err().is_some_and(|e| e.to_string().contains("leaves the surface")), "{r:?}");
+        let r = offset_across_faces(
+            &body,
+            &order,
+            face,
+            e.parameters(),
+            e.interval,
+            25.0,
+            side,
+            TOL,
+            ANGLE,
+        );
+        assert!(
+            r.as_ref()
+                .err()
+                .is_some_and(|e| e.to_string().contains("leaves the surface")),
+            "{r:?}"
+        );
     }
 }
 
@@ -143,13 +219,25 @@ fn a_crease_stops_the_chain_and_the_offset() {
 /// plane's bottom edge runs over all three, and the offset 5 up is 20 + 5 pi + 20 = 55.708 mm.
 #[test]
 fn a_chain_of_three_faces() {
-    let (body, record, order) = sheet(&[line([0.0, 0.0], [20.0, 0.0]), quarter(), line([30.0, 10.0], [30.0, 30.0])]);
+    let (body, record, order) = sheet(&[
+        line([0.0, 0.0], [20.0, 0.0]),
+        quarter(),
+        line([30.0, 10.0], [30.0, 30.0]),
+    ]);
     let (face, edge) = pick(&record, [10.0, 0.0, 2.0], [10.0, 0.0, 0.0]);
     let chain = boundary_chain(&body, &order, face, edge, ANGLE).unwrap();
     assert_eq!(chain.pieces.len(), 3, "{chain:?}");
-    assert_eq!(chain.stops.len(), 2, "{chain:?}");
-    let total: f64 =
-        chain.pieces.iter().map(|p| length(&offset(&body, &record, &order, p.face, p.edge, 5.0).unwrap())).sum();
+    let mut stops = chain.stops.clone();
+    stops.sort_by(|a, b| a[0].total_cmp(&b[0]).then(a[1].total_cmp(&b[1])));
+    assert_eq!(stops.len(), 2, "{chain:?}");
+    for (s, want) in stops.iter().zip([[0.0, 0.0, 0.0], [30.0, 30.0, 0.0]]) {
+        assert!((0..3).all(|i| (s[i] - want[i]).abs() < 1e-6), "{chain:?}");
+    }
+    let total: f64 = chain
+        .pieces
+        .iter()
+        .map(|p| length(&offset(&body, &record, &order, p.face, p.edge, 5.0).unwrap()))
+        .sum();
     assert!((total - (40.0 + 5.0 * PI)).abs() < 3e-3, "{total}");
 }
 
@@ -161,11 +249,33 @@ fn bad_input_is_refused() {
     let (face, edge) = pick(&record, [10.0, 0.0, 2.0], [10.0, 0.0, 0.0]);
     let e = &record.edges[edge];
     let go = |face: usize, d: f64, tol: f64, angle: f64| {
-        offset_across_faces(&body, &order, face, e.parameters(), e.interval, d, OffsetSide::Left, tol, angle)
+        offset_across_faces(
+            &body,
+            &order,
+            face,
+            e.parameters(),
+            e.interval,
+            d,
+            OffsetSide::Left,
+            tol,
+            angle,
+        )
     };
-    for r in [go(face, -1.0, TOL, ANGLE), go(face, f64::NAN, TOL, ANGLE), go(face, 5.0, 0.0, ANGLE), go(face, 5.0, TOL, 2.0), go(99, 5.0, TOL, ANGLE)] {
+    for r in [
+        go(face, -1.0, TOL, ANGLE),
+        go(face, f64::NAN, TOL, ANGLE),
+        go(face, 5.0, 0.0, ANGLE),
+        go(face, 5.0, TOL, 2.0),
+        go(99, 5.0, TOL, ANGLE),
+    ] {
         assert!(matches!(r, Err(Error::Argument)), "{r:?}");
     }
-    assert!(matches!(boundary_chain(&body, &order, face, 999, ANGLE), Err(Error::Argument)));
-    assert!(matches!(boundary_chain(&body, &order, face, edge, 0.0), Err(Error::Argument)));
+    assert!(matches!(
+        boundary_chain(&body, &order, face, 999, ANGLE),
+        Err(Error::Argument)
+    ));
+    assert!(matches!(
+        boundary_chain(&body, &order, face, edge, 0.0),
+        Err(Error::Argument)
+    ));
 }
