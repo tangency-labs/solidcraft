@@ -43,6 +43,9 @@ struct Snapshot {
     parameters: Parameters,
     symmetry: Option<solidcraft_feature_forms::symmetry::Symmetry>,
     hierarchy: Option<solidcraft_feature_forms::hierarchy::Hierarchy>,
+    /// The staged Finish operation Undo or Redo brings back with this state. Only the two
+    /// sides of Make Independent Form hold one: no other step changes the operation.
+    finish_operation: Option<Option<String>>,
     frozen: BTreeSet<usize>,
 }
 
@@ -71,6 +74,8 @@ pub(crate) struct RepairContext {
 
 #[derive(Clone)]
 pub struct Form {
+    /// Transient viewport choice. Never part of the design or of sculpt history.
+    pub isolated: bool,
     /// Retained authoring data whose external support needs explicit reattachment.
     pub repair: Option<String>,
     pub(crate) repair_context: Option<RepairContext>,
@@ -390,6 +395,7 @@ impl Form {
         let local_vertices = Arc::from(surface.vertices.as_slice());
         let surface = placement::placed_surface(surface, &placement);
         Ok(Self {
+            isolated: false,
             repair: None,
             repair_context: None,
             imported,
@@ -1009,6 +1015,7 @@ impl Form {
             parameters: self.parameters.clone(),
             symmetry: self.symmetry.clone(),
             hierarchy: self.hierarchy.clone(),
+            finish_operation: None,
             frozen: self.frozen.clone(),
         })
     }
@@ -1176,6 +1183,29 @@ impl Form {
             .collect::<Result<Vec<_>>>()?;
         self.set_local(indices, &points, checkpoint)
     }
+    /// The evaluated points of the last surface edit, and how much of each one's own move their
+    /// controls take (a row a control); `None` where the points cannot move one by one.
+    pub(crate) fn surface_inverse(&self) -> Option<(&[usize], Vec<Vec<f64>>)> {
+        let response = self.response.as_deref().filter(|r| r.space == ResponseSpace::BaseSurface && r.levels == self.levels)?;
+        let n = response.vertices.len();
+        let mut inverse = vec![Vec::with_capacity(n + 2); n];
+        // Three points at a time, one along each axis.
+        for first in (0..n).step_by(3) {
+            let one = |i: usize, axis: usize| f64::from(u8::from(i == first + axis));
+            let alone = (0..n).map(|i| Vec3::new(one(i, 0), one(i, 1), one(i, 2))).collect();
+            for (row, taken) in inverse.iter_mut().zip(solve_response(&response.matrix, alone).ok()?) {
+                row.extend([taken.x, taken.y, taken.z]);
+            }
+        }
+        Some((&response.vertices, inverse))
+    }
+    /// Takes over the response of another state of the same Form, so that placing the same points
+    /// again need not make it again. An edit of other points makes its own.
+    pub(crate) fn share_surface_response(&mut self, other: &Self) {
+        if self.levels == other.levels && self.cage.faces == other.cage.faces {
+            self.response.clone_from(&other.response);
+        }
+    }
     fn set_hierarchical(&mut self, indices: &[usize], positions: &[[f64; 3]], checkpoint: bool, surface: bool) -> Result<()> {
         if indices.len() != positions.len() || indices.is_empty() || indices.len() > 256 {
             return Err(error("select at most256 matching hierarchical targets"));
@@ -1264,7 +1294,11 @@ impl Form {
             .cloned()
             .ok_or_else(|| EngineError::Other("no Forms history in that direction".into()))?;
         let (surface, logical) = Self::preview(&snap.cage, snap.hierarchy.as_ref(), snap.matching.as_deref(), snap.profile.as_deref(), snap.levels)?;
-        let current = self.snapshot();
+        let mut current = self.snapshot();
+        if snap.finish_operation.is_some() {
+            // The other direction brings back the operation this state has now.
+            Arc::make_mut(&mut current).finish_operation = Some(self.finish_options.operation.clone());
+        }
         if redo {
             self.redo.pop();
             self.undo.push(current);
@@ -1295,6 +1329,12 @@ impl Form {
         self.levels = snap.levels;
         self.install_surface(surface);
         self.revision = self.revision.wrapping_add(1);
+        if let Some(operation) = snap.finish_operation
+            && operation != self.finish_options.operation
+        {
+            self.finish_options.operation = operation;
+            self.finish_revision = self.finish_revision.wrapping_add(1);
+        }
         Ok(())
     }
     /// Constant-time source-stack availability as (Undo, Redo).
@@ -1304,7 +1344,7 @@ impl Form {
     }
     pub fn inspect(&self) -> Value {
         json!({"active":true,"repair":self.repair,"placement":self.placement,"tool_preview":self.tool_original.is_some(),"points":self.control_positions().iter().map(|p| [p.x,p.y,p.z]).collect::<Vec<_>>(),"faces":self.logical.faces,"parameters":self.parameters,"editing_feature":self.editing_feature,
-            "finish_options":self.finish_options,
+            "finish_options":self.finish_options,"isolated":self.isolated,
             "parts":self.parts.iter().map(|(id,p)|json!({"id":id,"name":p.name,"point_count":p.definition.cage.points.len(),"face_count":p.definition.cage.faces.len(),"placement":p.definition.placement})).collect::<Vec<_>>(),
             "consumed_features":self.consumed.keys().copied().collect::<Vec<_>>(),
             "imported":self.imported,"hierarchy":self.hierarchy,"pipe":self.pipe,"pipe_segments":self.pipe_segments,"profile":self.profile,"matching":self.matching,"match_report":self.match_report,
@@ -1377,6 +1417,13 @@ impl Form {
         }
     }
 }
+
+/// The CAD fit tolerance a Form is finished and checked at when neither the call, the staged Finish
+/// options nor the saved feature names one: the default of the app's Forms CAD tolerance
+/// preference (`forms_cad_tolerance`), so a script, an agent and the Finish button fit alike.
+pub const DEFAULT_FINISH_TOLERANCE_MM: f64 = 0.05;
+/// [`DEFAULT_FINISH_TOLERANCE_MM`] as the expression a saved Form keeps.
+pub(crate) const DEFAULT_FINISH_TOLERANCE: &str = "0.05 mm";
 
 fn validate_tolerance_text(text: &str) -> Result<&str> {
     if text.len() > 1024 || text.contains('\0') || text.trim().is_empty() {
