@@ -96,6 +96,7 @@ pub const DOCUMENTED: &[&str] = &[
     "file.send_to_slicer",
     "form.blend.export",
     "form.blend.import",
+    "form.extrude",
     "form.pipe",
     "form.prototype.close",
     "form.prototype.commit",
