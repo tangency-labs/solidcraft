@@ -6,9 +6,11 @@
 //! `SmFilletRemoval`, `SmCurveFilletExecutive`, `SmFeatureExecutive` in `source/SMLib`, and
 //! `SM_API/SmApiFillets`.
 
+pub mod apex_cone;
 pub mod band_room;
 pub mod blend_corner;
 pub mod blend_refusal;
+pub mod bore_cone;
 pub use solidcore_kernel::blend::blend_setback;
 pub mod carried_face;
 pub mod chain_seams;

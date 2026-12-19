@@ -1701,3 +1701,141 @@ fn issue_32352_equal_radius_corner_rounds_far_from_origin() {
         failures.join("\n")
     );
 }
+
+/// The volume a mitred chain of rounds (or with `chamfer`, chamfers) of size `r` takes off the
+/// top of an `l` cube (z 0..l) whose front-right upright edge is cut by a vertical face `c` back
+/// along both sides, the chain the top's front, cut and right edges. Each blended edge has a
+/// vertical face square to the top, so the part at height `l - r + u` is the top's outline
+/// moved in by `d(u)` square to each picked side (`r - sqrt(r^2 - u^2)` for the round, `u` for
+/// the chamfer): `l - d` by `l - d` less the corner the cut takes, a right isosceles triangle
+/// with legs `c - k d` (`k = 2 - sqrt 2`) while that is positive. The cut's side swallows when
+/// `d` reaches `c / k`, past which the front and right sides meet. What is taken is the
+/// integral over `u` of the top's area less that area: `(2 l - c k) d + (k^2 / 2 - 1) d^2`
+/// below the swallow and `2 l d - d^2 - c^2 / 2` past it, each term integrated in closed form.
+/// A definite integral over `[a, b]`, as [`mitred_chain_taken`]'s pieces.
+type Integral<'a> = Box<dyn Fn(f64, f64) -> f64 + 'a>;
+
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn mitred_chain_taken(l: f64, c: f64, r: f64, chamfer: bool) -> f64 {
+    let k = 2.0 - 2.0_f64.sqrt();
+    let swallow = c / k;
+    // the antiderivative of sqrt(r^2 - u^2)
+    let s = |u: f64| 0.5 * (u * (r * r - u * u).max(0.0).sqrt() + r * r * (u / r).min(1.0).asin());
+    let (u_star, i1, i2): (f64, Integral<'_>, Integral<'_>) = if chamfer {
+        (
+            swallow.min(r),
+            Box::new(|a: f64, b: f64| 0.5 * (b * b - a * a)),
+            Box::new(|a: f64, b: f64| (b * b * b - a * a * a) / 3.0),
+        )
+    } else {
+        (
+            if swallow >= r {
+                r
+            } else {
+                (r * r - (r - swallow) * (r - swallow)).sqrt()
+            },
+            Box::new(move |a: f64, b: f64| r * (b - a) - (s(b) - s(a))),
+            Box::new(move |a: f64, b: f64| {
+                2.0 * r * r * (b - a) - 2.0 * r * (s(b) - s(a)) - (b * b * b - a * a * a) / 3.0
+            }),
+        )
+    };
+    (2.0 * l - c * k) * i1(0.0, u_star)
+        + (k * k / 2.0 - 1.0) * i2(0.0, u_star)
+        + 2.0 * l * i1(u_star, r)
+        - i2(u_star, r)
+        - 0.5 * c * c * (r - u_star)
+}
+
+/// A 20 cube's top front, cut and right edges blended `r`, its front-right upright edge cut `c`
+/// back along both sides by a vertical face. The vertical faces under every picked edge make the
+/// mitred result the top's outline moved in ([`mitred_chain_taken`]). Where the blend is wider
+/// than the cut allows (`c < (2 - sqrt 2) r`: on the top, the cut's band crossed whole by the
+/// front's and right's), the cut's band is swallowed: the front and right blends meet each other
+/// in a crease above the cut's, which ends in a three-sided face under the point where all three
+/// meet. Each was refused before (`BandsOverlap` for the round, `NoRoom` for the chamfer); a cut
+/// wide enough to keep its band (`c = 2`) is the executives' mitre, the same closed form.
+///
+/// Both have 10 faces (the 7 of the cut cube and a face per blend), 22 edges and 14 vertices: of
+/// the 15 edges the 3 picked go, and each end round adds its two rails and its end on the side
+/// face (6), the cut's round its rail on the cut (1), and the creases 3 (swallowed: front with
+/// right from the top to the meeting point, each with the cut's down to the cut's uprights) or
+/// the cut's top rail and 2 creases (kept); of the 10 vertices the 4 on the chain go, and the
+/// rails' ends at the side faces (4), the cut's uprights' new tops (2) and 2 more (the top's
+/// meeting point and the three blends' when swallowed, the cut's top rail's ends when kept) come.
+#[test]
+fn a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands() {
+    all_fixes();
+    let l = 20.0;
+    for (c, r, chamfer) in [
+        (0.2, 1.0, false),
+        (0.2, 1.0, true),
+        (0.5, 2.0, false),
+        (0.5, 2.0, true),
+        (2.0, 1.0, false),
+        (2.0, 1.0, true),
+    ] {
+        let b = prism(&[(0.0, 0.0), (l - c, 0.0), (l, c), (l, l), (0.0, l)], l);
+        let edges = [
+            edge_at(&b, [0.5 * l, 0.0, l]),
+            edge_at(&b, [l - 0.5 * c, 0.5 * c, l]),
+            edge_at(&b, [l, 0.5 * l, l]),
+        ];
+        let kind = if chamfer {
+            Blend::Chamfer
+        } else {
+            Blend::Round
+        };
+        let label = format!("{kind:?} {r} on a cut of {c}");
+        blend(&b, kind, &edges, &[r; 3], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        assert_eq!(b.counts().unwrap(), [10, 22, 14], "{label}");
+        let want = l * l * l - 0.5 * c * c * l - mitred_chain_taken(l, c, r, chamfer);
+        let got = b.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-9 * want,
+            "{label}: volume {got} vs {want}"
+        );
+    }
+}
+
+/// The swallowed chain of [`a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands`]
+/// asked with swept turns is not the mitre: the prisms cut together are what a mitre takes off,
+/// so rounds asked to sweep through their turns are the executives' to build or refuse, as on
+/// main. Whatever they give, it is not the mitre's volume.
+#[test]
+fn a_swallowed_chain_asked_with_swept_turns_is_not_built_as_the_mitre() {
+    all_fixes();
+    let l = 20.0;
+    let (c, r) = (0.2, 1.0);
+    let b = prism(&[(0.0, 0.0), (l - c, 0.0), (l, c), (l, l), (0.0, l)], l);
+    let edges = [
+        edge_at(&b, [0.5 * l, 0.0, l]),
+        edge_at(&b, [l - 0.5 * c, 0.5 * c, l]),
+        edge_at(&b, [l, 0.5 * l, l]),
+    ];
+    let options = BlendOptions {
+        turn: Turn::Swept,
+        ..BlendOptions::default()
+    };
+    let mitre = l * l * l - 0.5 * c * c * l - mitred_chain_taken(l, c, r, false);
+    if blend_with(
+        &b,
+        Blend::Round,
+        &edges,
+        &[r; 3],
+        &[],
+        Corners::Filled,
+        options,
+    )
+    .is_ok()
+    {
+        let got = b.volume(1e-12).unwrap();
+        assert!(
+            (got - mitre).abs() > 1e-6 * mitre,
+            "swept turns built the mitre: {got}"
+        );
+    }
+}
