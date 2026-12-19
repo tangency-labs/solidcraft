@@ -551,6 +551,12 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   edge that starts on the tangent edge counting as a side of the strip by its other end.
   A dome cut off or split below the crossing is bridged. The case is decided before any
   edge is built.
+- **The cancellation** (`offset_executive/cancel.rs`, `coincident_opposites`) comes just before
+  the merge: where two insets lie on one plane and face opposite ways, they enclose no cavity,
+  and their common part is taken off both. The copy of an open face takes no part. It keeps its
+  own side, out of the cavity, so it reads as opposite to an inset that closes the cavity on
+  the same plane from the same side (the top of a boss as high as the wall is thick); the merge
+  keeps one sheet where the two overlap.
 - **The merge** joins the offset faces into one body. Two offsets mated along an edge are not
   intersected again, with one exception: an open face and a face beside it on another kind of
   surface whose offset has vertices on both sides of the open face's plane. That offset ends

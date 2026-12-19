@@ -1515,6 +1515,51 @@ fn a_block_with_a_tall_pointed_cone_on_it_shells_to_its_closed_form() {
     }
 }
 
+/// solidcraft#32439: a 40 x 40 x 20 plate with a small cone boss on it, 3 high, shelled 3 with
+/// the plate's top open. The boss is as high as the wall is thick, so its top's inset lies on
+/// the open top's plane and the boss stays solid: the cavity is the plate's alone,
+/// 34 x 34 x 17. The inset and the open face's copy both close the cavity there, but they read
+/// as opposite sheets and their common ring was cancelled, so only the tip of the cone's inset
+/// above the plane was removed. Whether the two normals are exactly opposite is rounding, so
+/// the plate was hollowed or not by where the boss's seam lies: with the profile in the xz
+/// plane it was, in the yz plane it was not for five of these seven sizes.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_plate_with_a_cone_boss_as_high_as_the_wall_is_hollowed() {
+    use crate::sweep::{revolve, Curve};
+    all_fixes();
+    let (wall, h) = (3.0_f64, 3.0_f64);
+    for (x, y) in [(1.0, 0.0), (0.0, 1.0)] {
+        for foot in [3.2_f64, 3.3, 3.4, 3.5, 3.6, 3.7, 3.8] {
+            let top = foot - 1.0;
+            let at = |r: f64, z: f64| [r * x, r * y, z];
+            let corners = [
+                at(0.0, 20.0),
+                at(foot, 20.0),
+                at(top, 20.0 + h),
+                at(0.0, 20.0 + h),
+            ];
+            let profile: Vec<Curve> = corners
+                .iter()
+                .zip(corners.iter().cycle().skip(1))
+                .map(|(&start, &end)| Curve::Line { start, end })
+                .collect();
+            let boss = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+            let plate = make_box([-20.0, -20.0, 0.0], [40.0, 40.0, 20.0]).unwrap();
+            let b = crate::boolean::boolean(plate, boss, crate::BooleanOp::Union)
+                .unwrap()
+                .unwrap();
+            let open = face(&b, &order(&b), |x| {
+                (x.min.z - 20.0).abs() < 1e-6 && (x.max.z - 20.0).abs() < 1e-6
+            });
+            let cone = PI * h / 3.0 * (foot * foot + foot * top + top * top);
+            let want = 40.0 * 40.0 * 20.0 + cone - 34.0 * 34.0 * 17.0;
+            let what = format!("boss {foot} at the foot, its seam along ({x}, {y})");
+            shells_to(&b, &[open], wall, want, &what);
+        }
+    }
+}
+
 /// solidcraft#31827: the pointed cone grown by t, its rim kept sharp, ends at its apex on the
 /// sphere of radius t about it. From 100 high the body was built without that rounding and
 /// too small by its volume (6.95 on the 50 x 110 cone). Closed form: the sharp cone with its
