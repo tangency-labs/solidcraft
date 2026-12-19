@@ -970,6 +970,14 @@ fn the_mil_hdbk_5j_cards_keep_the_handbooks_rules() {
             let c = &p.conditions;
             let state = c.state.as_deref().unwrap_or_default();
             assert!(state.starts_with("Table ") && state.contains(", page "), "{id}: {label} cites no table and page: {state}");
+            // The state is the citation and the printed number only: the form, thickness and
+            // basis it holds for are in their own fields, never repeated as text.
+            let (cite, printed) = state.split_once("; ").unwrap_or_else(|| panic!("{id}: {label}: {state}"));
+            assert!(printed.starts_with("printed ") && !printed.contains(';'), "{id}: {label}: {state}");
+            assert!(
+                cite.contains(" row") && !cite.contains(" in.") && !cite.contains("sheet"),
+                "{id}: {label} repeats its form or thickness: {state}"
+            );
             assert_eq!(c.product_form, Some(ProductForm::Sheet), "{id}: {label}");
             assert!(c.thickness_max_m.is_some(), "{id}: {label} has no thickness range");
             // Every strength the handbook prints is a whole number of ksi.

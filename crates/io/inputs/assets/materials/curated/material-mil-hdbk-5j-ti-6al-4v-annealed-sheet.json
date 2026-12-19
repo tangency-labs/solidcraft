@@ -31,7 +31,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Ftu (L), A-basis; printed 134 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Ftu (L) row, A-basis column; printed 134 ksi",
           "direction": "longitudinal",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
@@ -48,7 +48,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Ftu (L), B-basis; printed 139 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Ftu (L) row, B-basis column; printed 139 ksi",
           "direction": "longitudinal",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
@@ -65,7 +65,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Ftu (LT), A-basis; printed 134 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Ftu (LT) row, A-basis column; printed 134 ksi",
           "direction": "long_transverse",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
@@ -82,7 +82,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Ftu (LT), B-basis; printed 139 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Ftu (LT) row, B-basis column; printed 139 ksi",
           "direction": "long_transverse",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
@@ -99,7 +99,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Fty (L), A-basis; printed 126 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Fty (L) row, A-basis column; printed 126 ksi",
           "direction": "longitudinal",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
@@ -116,7 +116,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Fty (L), B-basis; printed 131 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Fty (L) row, B-basis column; printed 131 ksi",
           "direction": "longitudinal",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
@@ -133,7 +133,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Fty (LT), A-basis; printed 126 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Fty (LT) row, A-basis column; printed 126 ksi",
           "direction": "long_transverse",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
@@ -150,7 +150,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Fty (LT), B-basis; printed 131 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Fty (LT) row, B-basis column; printed 131 ksi",
           "direction": "long_transverse",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
@@ -167,7 +167,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Fcy (L), A-basis; printed 133 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Fcy (L) row, A-basis column; printed 133 ksi",
           "direction": "longitudinal",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
@@ -184,7 +184,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Fcy (L), B-basis; printed 138 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Fcy (L) row, B-basis column; printed 138 ksi",
           "direction": "longitudinal",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
@@ -201,7 +201,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Fcy (LT), A-basis; printed 135 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Fcy (LT) row, A-basis column; printed 135 ksi",
           "direction": "long_transverse",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
@@ -218,7 +218,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Fcy (LT), B-basis; printed 141 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Fcy (LT) row, B-basis column; printed 141 ksi",
           "direction": "long_transverse",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
@@ -235,7 +235,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Fsu, A-basis; printed 87 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Fsu row, A-basis column; printed 87 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
         },
@@ -251,7 +251,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Fsu, B-basis; printed 90 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Fsu row, B-basis column; printed 90 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
         },
@@ -268,7 +268,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Fbru at e/D = 1.5, A-basis; printed 213 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Fbru row at e/D = 1.5, A-basis column; printed 213 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
         },
@@ -285,7 +285,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Fbru at e/D = 1.5, B-basis; printed 221 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Fbru row at e/D = 1.5, B-basis column; printed 221 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
         },
@@ -302,7 +302,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Fbru at e/D = 2.0, A-basis; printed 272 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Fbru row at e/D = 2.0, A-basis column; printed 272 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
         },
@@ -319,7 +319,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Fbru at e/D = 2.0, B-basis; printed 283 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Fbru row at e/D = 2.0, B-basis column; printed 283 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
         },
@@ -336,7 +336,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Fbry at e/D = 1.5, A-basis; printed 171 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Fbry row at e/D = 1.5, A-basis column; printed 171 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
         },
@@ -353,7 +353,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Fbry at e/D = 1.5, B-basis; printed 178 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Fbry row at e/D = 1.5, B-basis column; printed 178 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
         },
@@ -370,7 +370,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Fbry at e/D = 2.0, A-basis; printed 208 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Fbry row at e/D = 2.0, A-basis column; printed 208 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
         },
@@ -387,7 +387,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Fbry at e/D = 2.0, B-basis; printed 217 ksi, converted exactly; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Fbry row at e/D = 2.0, B-basis column; printed 217 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
         },
@@ -403,7 +403,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; elongation e (L), S-basis; printed 8 percent for 0.025 to 0.062 in.; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, e (L) row, S-basis column, footnote e; printed 8 percent for 0.025 to 0.062 in.",
           "direction": "longitudinal",
           "product_form": "sheet",
           "thickness_min_m": 0.000635,
@@ -421,7 +421,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; elongation e (LT), S-basis; printed 8 percent for 0.025 to 0.062 in.; no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, e (LT) row, S-basis column, footnote e; printed 8 percent for 0.025 to 0.062 in.",
           "direction": "long_transverse",
           "product_form": "sheet",
           "thickness_min_m": 0.000635,
@@ -443,7 +443,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; E and Poisson's ratio; printed 16 x 10^3 ksi and 0.31, converted exactly; typical by section 9.1.6 (7); no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, E and µ rows; printed 16 x 10^3 ksi and 0.31",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
         },
@@ -459,7 +459,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; Ec; printed 16.4 x 10^3 ksi, converted exactly; typical by section 9.1.6 (7); no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, Ec row; printed 16.4 x 10^3 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
         },
@@ -475,7 +475,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 5.4.1.0(b), page 5-53, Ti-6Al-4V annealed sheet, up to 0.1875 in.; density; printed 0.16 lb/in.^3, converted exactly; typical by section 9.1.6 (7); no temperature printed",
+          "state": "Table 5.4.1.0(b), page 5-53, density row; printed 0.16 lb/in.^3",
           "product_form": "sheet",
           "thickness_max_m": 0.0047625
         },

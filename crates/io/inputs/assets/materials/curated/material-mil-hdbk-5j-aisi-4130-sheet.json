@@ -34,7 +34,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 2.3.1.0(c1), page 2-17, AISI 4130 sheet, strip, plate and tubing, up to 0.188 in.; Ftu, S-basis; printed 95 ksi, converted exactly; no temperature printed",
+          "state": "Table 2.3.1.0(c1), page 2-17, Ftu row, S-basis column; printed 95 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047752
         },
@@ -50,7 +50,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 2.3.1.0(c1), page 2-17, AISI 4130 sheet, strip, plate and tubing, up to 0.188 in.; Fty, S-basis; printed 75 ksi, converted exactly; no temperature printed",
+          "state": "Table 2.3.1.0(c1), page 2-17, Fty row, S-basis column; printed 75 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047752
         },
@@ -66,7 +66,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 2.3.1.0(c1), page 2-17, AISI 4130 sheet, strip, plate and tubing, up to 0.188 in.; Fcy, S-basis; printed 75 ksi, converted exactly; no temperature printed",
+          "state": "Table 2.3.1.0(c1), page 2-17, Fcy row, S-basis column; printed 75 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047752
         },
@@ -82,7 +82,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 2.3.1.0(c1), page 2-17, AISI 4130 sheet, strip, plate and tubing, up to 0.188 in.; Fsu, S-basis; printed 57 ksi, converted exactly; no temperature printed",
+          "state": "Table 2.3.1.0(c1), page 2-17, Fsu row, S-basis column; printed 57 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047752
         },
@@ -99,7 +99,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 2.3.1.0(c1), page 2-17, AISI 4130 sheet, strip, plate and tubing, up to 0.188 in.; Fbru at e/D = 2.0, S-basis; printed 200 ksi, converted exactly; no temperature printed",
+          "state": "Table 2.3.1.0(c1), page 2-17, Fbru row at e/D = 2.0, S-basis column; printed 200 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047752
         },
@@ -116,7 +116,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 2.3.1.0(c1), page 2-17, AISI 4130 sheet, strip, plate and tubing, up to 0.188 in.; Fbry at e/D = 2.0, S-basis; printed 129 ksi, converted exactly; no temperature printed",
+          "state": "Table 2.3.1.0(c1), page 2-17, Fbry row at e/D = 2.0, S-basis column; printed 129 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047752
         },
@@ -136,7 +136,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 2.3.1.0(c1), page 2-17, AISI 4130 sheet, strip, plate and tubing, up to 0.188 in.; E and Poisson's ratio; printed 29 x 10^3 ksi and 0.32, converted exactly; typical by section 9.1.6 (7); no temperature printed",
+          "state": "Table 2.3.1.0(c1), page 2-17, E and µ rows; printed 29 x 10^3 ksi and 0.32",
           "product_form": "sheet",
           "thickness_max_m": 0.0047752
         },
@@ -152,7 +152,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 2.3.1.0(c1), page 2-17, AISI 4130 sheet, strip, plate and tubing, up to 0.188 in.; Ec; printed 29 x 10^3 ksi, converted exactly; typical by section 9.1.6 (7); no temperature printed",
+          "state": "Table 2.3.1.0(c1), page 2-17, Ec row; printed 29 x 10^3 ksi",
           "product_form": "sheet",
           "thickness_max_m": 0.0047752
         },
@@ -168,7 +168,7 @@
           "temperature_k": null,
           "moisture_dry_basis_kg_kg": null,
           "strain_rate_per_s": null,
-          "state": "Table 2.3.1.0(c1), page 2-17, AISI 4130 sheet, strip, plate and tubing, up to 0.188 in.; density; printed 0.283 lb/in.^3, converted exactly; typical by section 9.1.6 (7); no temperature printed",
+          "state": "Table 2.3.1.0(c1), page 2-17, density row; printed 0.283 lb/in.^3",
           "product_form": "sheet",
           "thickness_max_m": 0.0047752
         },

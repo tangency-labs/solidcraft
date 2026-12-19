@@ -264,9 +264,10 @@ stiffness. The four kinds take a direction and repeat like the other strengths.
 Schema 3 needs the `material-card-v3` pending format change, and the last release
 treats it as it treats schema 2.
 
-The built-in library's MIL-HDBK-5J cards use schema 3. Each value's `state` names
-the handbook table and page, and the printed number before its exact conversion to
-SI. A, B and S basis map to `a_basis`, `b_basis` and `minimum`; the handbook's
+The built-in library's MIL-HDBK-5J cards use schema 3. Each value's `state` holds
+only its citation and the printed number: the handbook table, page, row and column,
+then the number before its exact conversion to SI. The product form, thickness range
+and basis it holds for are in their own fields, never repeated in `state`. A, B and S basis map to `a_basis`, `b_basis` and `minimum`; the handbook's
 elastic constants and densities are typical values. The handbook's thermal curves
 and its shear modulus G are left off. MIL-HDBK-5J is no longer current: MMPDS
 replaced it in 2004, so a design checks these values against the current
