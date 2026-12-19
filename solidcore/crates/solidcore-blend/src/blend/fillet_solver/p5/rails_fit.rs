@@ -108,6 +108,11 @@ pub struct RailsFit {
     ///
     /// [`continued_cliff`]: RailClassificationContext::continued_cliff
     pub across_cliff_join: bool,
+    /// Not the fork's (#16948): a concave round's run off its face between the edge's ends
+    /// that leaves it and comes back onto it across the same sharp convex edge rides that edge
+    /// ([`edge_ride`]), taken where [`Self::concave_overflow_trim`] is: off for the ops
+    /// blend's retry of a blend that took it and then failed, which gets main's refusal.
+    pub rides_edge: bool,
 }
 
 /// `SmFilletSolver::IsKnifeEdge` (the fork's, tangency-labs/smlib `e418750`, WR-665):
@@ -989,6 +994,7 @@ impl FilletSolver {
         let mut across_cliff_join = false;
         let mut wraps_past_both_ends = false;
         let mut concave_overflow_trim = false;
+        let mut rides_edge = false;
         let trims_concave_overflow = context.trims_concave_overflow();
         // the filleted edge (a rail that leaves its face across it is not leaving past a cliff)
         let filleted = match solver.solver().edgeuse(0)? {
@@ -1012,6 +1018,7 @@ impl FilletSolver {
                         wraps_past_both_ends: false,
                         concave_overflow_trim: false,
                         across_cliff_join: false,
+                        rides_edge: false,
                     },
                     passed_crossings,
                 ));
@@ -1475,11 +1482,12 @@ impl FilletSolver {
                         }
                     }
                     // Not the fork's (#16948): a concave round's run off its face between the
-                    // edge's ends that leaves it and comes back onto it across sharp convex
-                    // edges whose faces beyond carry on as no plane, cylinder or cone rides
-                    // those edges ([`edge_ride`]): no wall carried on trims it, and the
-                    // rollover recovery puts the run's ball on their pipes. Not an overflow.
-                    if !closed_rail && j > 0 && j_last + 1 < n {
+                    // edge's ends that leaves it and comes back onto it across the same sharp
+                    // edge, convex where the rail crosses it, whose face beyond carries on as no
+                    // plane, cylinder or cone rides that edge ([`edge_ride`]): no wall carried
+                    // on trims it, and the rollover recovery puts the run's ball on its pipe.
+                    // Not an overflow; taken with the trim (off for the ops blend's retry)
+                    if trims_concave_overflow && !closed_rail && j > 0 && j_last + 1 < n {
                         let back = match (last.end.point_class(), last.end.object()) {
                             (PointClassType::Edge, Some(o)) => match o.target_entity()? {
                                 EntityRef::Edge(e) => Some(e),
@@ -1487,11 +1495,12 @@ impl FilletSolver {
                             },
                             _ => None,
                         };
-                        if let (Some(out), Some(back)) = (side, back) {
-                            if edge_ride(&*solver, k, target, face, out, ii)?.is_some()
-                                && (back == out
-                                    || edge_ride(&*solver, k, target, face, back, ii)?.is_some())
+                        if let Some(out) = side.filter(|&out| back == Some(out)) {
+                            if !is_concave_edge_at(k, target, out, leave.t_param())?
+                                && !is_concave_edge_at(k, target, out, last.end.t_param())?
+                                && edge_ride(&*solver, k, target, face, out, ii)?.is_some()
                             {
+                                rides_edge = true;
                                 continue;
                             }
                         }
@@ -1601,6 +1610,7 @@ impl FilletSolver {
                 wraps_past_both_ends,
                 concave_overflow_trim,
                 across_cliff_join,
+                rides_edge,
             },
             passed_crossings,
         ))

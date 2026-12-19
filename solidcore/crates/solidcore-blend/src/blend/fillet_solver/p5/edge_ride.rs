@@ -7,9 +7,13 @@
 //! The ride is the construction where no wall carried on trims the round: the edge's other
 //! face is not a plane, nor an analytic cylinder or cone that continues as itself
 //! ([`ContinuedWall::of`]), whose crease with the round the keep-surface overflow trims at
-//! (`rails_fit.rs`, `concave_blend_walls_past`). The rails' judgement takes such a run off the
-//! face as ridden, not as an overflow; the rollover recovery after it puts the ball of the
-//! run's piece on the edge's pipe.
+//! (`rails_fit.rs`, `concave_blend_walls_past`). The rails' judgement takes a run off the face
+//! between the edge's ends that leaves and comes back across the same such edge as ridden, not
+//! as an overflow, and only where that trim is on; the rollover recovery after it puts the ball
+//! of the run's piece on the edge's pipe (`recovery.rs`, `rides_run`, `ride_end`) and holds each
+//! ball to the faces' fan after the trace (`ride_carried`). A ride that fails is refused as the
+//! run was, and the ops blend builds the blend again with the trim off, which gives main's
+//! refusal and the size that fits.
 //!
 //! | Rust | Upstream |
 //! |------|----------|

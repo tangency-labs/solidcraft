@@ -4005,11 +4005,13 @@ impl<'target> FilletSession<'target> {
     }
 
     /// Whether this session's blends took the trim of [`Self::set_concave_overflow_trim`]
-    /// (a rail's run off its face handed to the walls beyond it), whatever the session's
-    /// outcome.
+    /// (a rail's run off its face handed to the walls beyond it), or rode a sharp edge partway
+    /// where it is on (#16948, `fillet_solver/p5/edge_ride.rs`), whatever the session's
+    /// outcome: a blend that took either and failed is built again with the trim off, and gets
+    /// main's refusal.
     #[must_use]
     pub fn took_concave_overflow_trim(&self) -> bool {
-        self.executive.took_concave_overflow_trim
+        self.executive.took_concave_overflow_trim || self.executive.took_edge_ride
     }
 
     /// How chamfers meeting at a vertex where every edge is chamfered close the corner

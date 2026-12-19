@@ -30,6 +30,7 @@ use super::{
     FilletCornerId, FilletCornerType, FilletGeomId, FilletGeomType, Kernel, PointClassType, Result,
     RolloverOwnership, SolidError, SurfOfRevolution, OP,
 };
+use crate::blend::edge_support::{in_fan, outward_normal_near};
 use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_custom_solver::{OffsetSurface, SurfaceId};
 use crate::blend::fillet_geom::p1::{
@@ -41,11 +42,14 @@ use crate::blend::fillet_geom::p5::FilletEdgeContext;
 use crate::blend::fillet_solver::p1::{FilletSolverOffsetsData, OffsetSurfaceSlot, RolledEdge};
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::Curve;
+use crate::error::blend::NoRoomReason;
 use crate::error::blend::{BlendFailure, CrossingInput, FilletSetUp, SolverFailure as Solver};
 use crate::error::{Failure, SM_ERR_NULL_POINTER};
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+use crate::geom::tol::ANG_TOL_RAD;
+use crate::intersect::point_class::PointClassification;
 use crate::intersect::surface_intersector::p1::TsectPnt;
-use crate::math::{Point2, Point3, Vec3, EFF_ZERO_SQRT};
+use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::knots::Side;
 use crate::surface::surface::Surface;
 use crate::topology::{FaceId, Vertex, VertexId};
@@ -477,6 +481,65 @@ const CLASSIFIED: &str = "a rail of the roll-over lost its curve classification:
 /// A split's vertex slot is empty.
 const SPLIT_VERTEX: &str = "a split of the roll-over left no vertex for a rail that hit a side \
                             edge: each split fills the vertex of every rail that hit one";
+/// The points inside a riding piece's other rail its balls are checked at, less one.
+const RIDE_CHECKS: u32 = 10;
+/// A riding piece's other rail has no curve.
+const RIDE_RAIL_CURVE: &str = "the other rail of a piece that rides an edge has no curve: the \
+                               trace that made the piece gave each rail one";
+
+/// Not upstream (#16948): the refusal of a ride the recovery cannot build or hold (a segment
+/// where both rails leave their faces, or a ball out of the edge's fan): the rail leaves the
+/// face it rolls on, as a run off its face is refused without the ride.
+fn ride_refused() -> SolidError {
+    Failure::new(OP, BlendFailure::NoRoom(NoRoomReason::RailLeavesFace)).into_error()
+}
+
+/// Not upstream (#16948): whether the hit at `side` of a rail whose classification `cc` (of
+/// `count` intervals) is at `index` belongs to a run off the face that rides an edge, as the
+/// rails' judgement takes one (`rails_fit.rs`, [`edge_ride`]): the run is the interval at
+/// `index` (off the face), or the one after it (the rail leaves at its end) or before it (the
+/// rail comes back at its start); it is neither the first interval nor the last, and it leaves
+/// and comes back across `side`.
+///
+/// # Errors
+/// Those of the classification's intervals.
+fn rides_run(
+    cc: &CurveClassification<FilletClassObject>,
+    index: usize,
+    count: usize,
+    side: EdgeId,
+) -> Result<bool> {
+    let off = |i: usize| -> Result<bool> {
+        Ok(i < count && cc.at(i)?.mid.point_class() == PointClassType::Unknown)
+    };
+    let run = if off(index)? {
+        index
+    } else if off(index + 1)? {
+        index + 1
+    } else if index > 0 && off(index - 1)? {
+        index - 1
+    } else {
+        return Ok(false);
+    };
+    if run == 0 || run + 1 >= count {
+        return Ok(false);
+    }
+    let edge_of = |pc: &PointClassification<FilletClassObject>| -> Result<Option<EdgeId>> {
+        if pc.point_class() != PointClassType::Edge {
+            return Ok(None);
+        }
+        Ok(match pc.object() {
+            Some(o) => match o.target_entity()? {
+                EntityRef::Edge(e) => Some(e),
+                _ => None,
+            },
+            None => None,
+        })
+    };
+    let interval = cc.at(run)?;
+    Ok(edge_of(&interval.start)? == Some(side) && edge_of(&interval.end)? == Some(side))
+}
+
 /// An end of a riding piece's rail has no vertex use in its geometry.
 const RIDE_END_USE: &str = "an end of the rail of a piece that rides an edge has no vertex use \
                             in its geometry: the split that made the piece gave each rail end one";
@@ -905,11 +968,11 @@ impl Recovery<'_> {
             .fillet_edge_mut(rail)?
             .set_original_face(Some(rolled_off));
         let crossed = ops.rail_x_edge(self, vertex, geom, which, rail, side, guess);
-        self.solver.solver_mut().set_offsets_data(&riding)?;
-        self.solver.solver_mut().rolled_edges = riding_edges;
         self.fillets
             .fillet_edge_mut(rail)?
             .set_original_face(rolled_onto);
+        self.solver.solver_mut().rolled_edges = riding_edges;
+        self.solver.solver_mut().set_offsets_data(&riding)?;
         crossed?;
         let vu = required(
             self.fillets
@@ -938,7 +1001,7 @@ impl Recovery<'_> {
                 .and_then(|pv| pv.first())
                 .copied()
                 .ok_or_else(|| SolidError::blend_null_defect(OP, RIDE_END_USE))?;
-            let uv = Point2::new(uv.x, uv.y);
+            let uv = crate::math::Point2::new(uv.x, uv.y);
             *centre = offset.evaluate_point(self.k, uv)?;
             *normal = offset.evaluate_normal(self.k, uv, Side::Left, Side::Left)?;
         }
@@ -980,6 +1043,73 @@ impl Recovery<'_> {
             }
         }
         Ok(())
+    }
+
+    /// Not upstream (#16948): whether the balls of geometry `geom`, whose rail `which` rides
+    /// `side` from the face `rolled_off` to the face `beyond`, are held by that edge as traced:
+    /// at nine points inside the other rail, the ball's centre `r` from the other rail's face
+    /// along its outward normal lies `r` from `side` (within the solver's fit and twice the
+    /// edge's tolerance, the bound a rail rolled onto an edge is accepted on), and the
+    /// direction from the edge to it lies in the fan between the two faces' outward normals at
+    /// that point of the edge ([`in_fan`]): the ball touches the edge and neither face beside it.
+    /// The pipe's fan is taken at the edge's middle; this holds it where the ball is.
+    ///
+    /// # Errors
+    /// `SM_ERR_NULL_POINTER` for a missing rail, curve or offset surface; those of the drops,
+    /// the normals and the closest points; a cancellation.
+    fn ride_carried(
+        &self,
+        geom: FilletGeomId,
+        which: usize,
+        side: EdgeId,
+        rolled_off: FaceId,
+        beyond: FaceId,
+    ) -> Result<bool> {
+        let other = 1 - which;
+        let rail = caller(
+            self.fillets.geom(geom)?.rail(other),
+            Solver::FilletGeomWithoutRail {
+                fillet_geom: geom,
+                side: other,
+            },
+        )?;
+        let face = caller(
+            self.fillets.fillet_edge(rail)?.original_face(),
+            Solver::RailWithoutFace { rail },
+        )?;
+        let curve = required(edge::curve(self.fillets.brep(), rail)?, RIDE_RAIL_CURVE)?;
+        let span = edge::interval(self.fillets.brep(), rail)?;
+        let radius = offset_required(self.solver.solver().surface(other)?)?
+            .surface
+            .offset_distance()
+            .abs();
+        let zone = edge::tolerance(&*self.target, side)?.max(self.target.tolerance());
+        let bound = self.solver.solver().approx_tol_3d + 2.0 * zone;
+        for i in 1..RIDE_CHECKS {
+            self.k.check_cancelled(OP)?;
+            let at = span.evaluate(f64::from(i) / f64::from(RIDE_CHECKS));
+            let foot = curve.evaluate_point(self.k, at)?;
+            let Some(up) = outward_normal_near(self.k, &*self.target, face, foot)? else {
+                return Ok(false);
+            };
+            let centre = foot + up * radius;
+            let on =
+                crate::query::api_queries::edge_closest_point(self.k, &*self.target, side, centre)?
+                    .closest;
+            if (on.distance - radius).abs() > bound {
+                return Ok(false);
+            }
+            let (Some(n0), Some(n1)) = (
+                outward_normal_near(self.k, &*self.target, rolled_off, on.point)?,
+                outward_normal_near(self.k, &*self.target, beyond, on.point)?,
+            ) else {
+                return Ok(false);
+            };
+            if !in_fan(centre - on.point, n0, n1, ANG_TOL_RAD)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub(super) fn process(
@@ -1109,8 +1239,10 @@ impl Recovery<'_> {
             let mut geom_type = FilletGeomType::Default;
             let mut hits = [SideHit::default(); 2];
             let mut adjacent = [None; 2];
-            // the face a rail that rides an edge in this segment rolled off (#16948)
+            // the face a rail that rides an edge in this segment rolled off, and the edge and
+            // the face beyond it (#16948)
             let mut rode_off: [Option<FaceId>; 2] = [None, None];
+            let mut rode_over: Option<(usize, EdgeId, FaceId, FaceId)> = None;
             for (which, rail) in rails.iter_mut().enumerate() {
                 // Upstream resets side-edge slots each segment: pPrevSideEdge is
                 // therefore NULL, including on a final unclassified segment.
@@ -1142,7 +1274,11 @@ impl Recovery<'_> {
                 // sharp convex edge, which no wall carried on trims, rides it: it rolls over
                 // that edge as over a tangent one, onto the edge's pipe ([`edge_ride`])
                 let ride = match hit.edge {
-                    Some(side) if !hit.tangent && !hit.trim => {
+                    Some(side)
+                        if !hit.tangent
+                            && !hit.trim
+                            && rides_run(&cc, rail.index, rail.count, side)? =>
+                    {
                         let original_face = caller(
                             self.fillets.fillet_edge(rail.edge)?.original_face(),
                             Solver::RailWithoutFace { rail: rail.edge },
@@ -1190,6 +1326,7 @@ impl Recovery<'_> {
                     *get_mut(&mut adjacent, which)? = Some(face);
                     if let Some(ride) = ride {
                         *get_mut(&mut rode_off, which)? = Some(original_face);
+                        rode_over = Some((which, side, original_face, ride.beyond));
                         // the ball on the edge's pipe, of the same offset, its sign (and the
                         // solver's orientation on this side) turned where the pipe's normal
                         // faces the other way, as a roll onto an edge before the trace
@@ -1268,6 +1405,15 @@ impl Recovery<'_> {
                         .geom_mut(current_geom)?
                         .set_fillet_geom_type(geom_type);
                 }
+            }
+            // Not upstream (#16948): a piece rides an edge on one rail only, the other on its
+            // face: a segment where the other rail leaves its face too is not built, and the
+            // blend is built again without the ride (the ops blend's retry)
+            if rode_over.is_some()
+                && (geom_type != FilletGeomType::TangentRollover
+                    || adjacent.iter().filter(|a| a.is_some()).count() > 1)
+            {
+                return Err(ride_refused());
             }
             let mut params = [0.0; 2];
             for (param, rail) in params.iter_mut().zip(&rails) {
@@ -1735,6 +1881,12 @@ impl Recovery<'_> {
                 if geom_type == FilletGeomType::TangentRollover {
                     self.solver.solver_mut().set_offsets_data(&saved)?;
                     self.solver.solver_mut().rolled_edges = saved_rolled_edges;
+                }
+                // Not upstream (#16948): a piece that rides an edge is held by it as traced
+                if let Some((which, side, rolled_off, beyond)) = rode_over {
+                    if !self.ride_carried(current_geom, which, side, rolled_off, beyond)? {
+                        return Err(ride_refused());
+                    }
                 }
             }
             if last {

@@ -469,7 +469,8 @@ pub(crate) fn outward_normal_near(
 ///
 /// # Errors
 /// Those of the topology queries, the drops and the normals' evaluation, and
-/// [`SolidError::Unported`] and a cancellation from the tube's proof.
+/// those the tube's proof passes on ([`SolidError::is_unported_or_cancelled`]: an unported step,
+/// a cancellation, and the other failures no fallback may hide).
 pub(crate) fn edge_pipe_between(
     k: &Kernel,
     target: &Brep,
@@ -521,11 +522,24 @@ pub(crate) fn edge_pipe_between(
 
 /// The share of the body's tolerance the sweep is asked to keep a pipe about a sharp edge's
 /// curve within the exact pipe ([`edge_support`]): a hundredth, so the rail traced on it is
-/// left nearly all of the bound the roll-over's `rail_on_edge` checks it on the edge by (the solver's fit and
-/// twice the edge's zone, each at least the body's tolerance). It is the sweep's asked fit, not
-/// a proved one: the rail is checked on the edge after the trace, and each section's ball in
-/// the faces' own fan (the roll-over's `carried_rolled`).
+/// left nearly all of the bound the roll-over's `rail_on_edge` checks it on the edge by (the
+/// solver's fit and twice the edge's zone, each at least the body's tolerance). It is the
+/// sweep's asked fit, not a proved one: the rail is checked on the edge after the trace, and
+/// each section's ball in the faces' own fan (the roll-over's `carried_rolled`, and for a
+/// piece that rides an edge partway the recovery's `ride_carried`).
 pub(crate) const PIPE_FIT: f64 = 0.01;
+
+/// Whether the direction `to` lies in the fan between the unit normals `n0` and `n1`, each
+/// at least `tol` radians from it.
+///
+/// # Errors
+/// Those of the unit direction of `to` (a zero vector).
+pub(crate) fn in_fan(to: Vec3, n0: Vec3, n1: Vec3, tol: f64) -> Result<bool> {
+    let d = to.unitize()?;
+    let angle = |a: Vec3, b: Vec3| det::acos(a.dot(b).clamp(-1.0, 1.0));
+    let (a0, a1, a01) = (angle(d, n0), angle(d, n1), angle(n0, n1));
+    Ok(a0 >= tol && a1 >= tol && (a0 + a1 - a01).abs() <= tol)
+}
 
 #[cfg(test)]
 mod tests {

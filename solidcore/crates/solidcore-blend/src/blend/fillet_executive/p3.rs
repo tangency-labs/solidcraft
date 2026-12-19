@@ -715,6 +715,11 @@ pub struct FilletExecutive<O> {
     /// when a blend's rails took the trim of [`Self::concave_overflow_trim`]
     /// (`FilletSession::took_concave_overflow_trim`).
     pub took_concave_overflow_trim: bool,
+    /// Not upstream (#16948; `false` from the constructor): set by `choose_cliff_overflow`
+    /// when a blend's rail rides a sharp edge partway (`RailsFit::rides_edge`), taken with
+    /// [`Self::concave_overflow_trim`] and undone by the same retry
+    /// (`FilletSession::took_concave_overflow_trim`).
+    pub took_edge_ride: bool,
     /// `m_vOverflowEdges` (the fork's, WR-634; cleared by `SetFilletParameters`): the
     /// edges of the blends that overflow, in solver order, when stopped so.
     pub overflow_edges: Vec<O>,
@@ -3506,6 +3511,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             let continued = !judged.continued_cliffs.is_empty();
             if judged.concave_overflow_trim {
                 self.took_concave_overflow_trim = true;
+            }
+            if judged.rides_edge {
+                self.took_edge_ride = true;
             }
             if continued {
                 self.continued_cliffs
