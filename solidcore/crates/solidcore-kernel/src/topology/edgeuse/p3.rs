@@ -4450,7 +4450,7 @@ fn boundary_row_trim_bound(b: &Brep, eu: EdgeuseId, trim: &Curve) -> Result<Opti
             across * v_count + i
         }
     };
-    if c.control_points.len() != along_count || !(c.weights.is_empty() == s.weights.is_empty()) {
+    if c.control_points.len() != along_count || c.weights.is_empty() != s.weights.is_empty() {
         return Ok(None);
     }
     let mut gap = 0.0_f64;
