@@ -255,6 +255,14 @@ pub fn loopuse_edgeuses(brep: &Brep, lu: LoopuseId) -> Result<Vec<EdgeuseId>> {
     crate::topology::loopuse::edgeuses(brep, lu, None, None)
 }
 
+/// First edge use of an edge loop use (`None` for a vertex or unbuilt loop use).
+pub(crate) fn loopuse_start_edgeuse(brep: &Brep, lu: LoopuseId) -> Result<Option<EdgeuseId>> {
+    Ok(match brep.loopuse(lu)?.start {
+        crate::topology::LoopuseStart::Edgeuse(eu) => eu,
+        _ => None,
+    })
+}
+
 /// `SmLoopuse::GetShell` (unit `topology.loopuse`): the shell of the owning face use.
 ///
 /// # Errors
@@ -700,19 +708,6 @@ pub enum UvTrimCurveArg {
     New(Box<Curve>),
 }
 
-/// The edge use whose drop-curve record `GetDropCurveFail` reads: the edge use itself
-/// when it holds a UV trim curve or has no mate, else its mate.
-fn drop_curve_fail_slot(
-    brep: &Brep,
-    eu: EdgeuseId,
-    mate_eu: Option<EdgeuseId>,
-) -> Result<EdgeuseId> {
-    if brep.edgeuse(eu)?.uv_trim_curve.is_some() {
-        return Ok(eu);
-    }
-    Ok(mate_eu.unwrap_or(eu))
-}
-
 /// The handle a drop-curve record keeps for the edge use's B-rep (`GetBrep()`).
 pub(crate) fn brep_handle(b: &Brep, eu: EdgeuseId) -> Result<Option<ObjectHandle>> {
     Ok(brep(b, eu)?.map(|x| ObjectHandle {
@@ -760,13 +755,44 @@ pub fn set_uv_trim_curve(
     delete_old: bool,
     drop_curve_fail: Option<&mut DropCurveFail<ObjectHandle>>,
 ) -> Result<Option<Curve>> {
-    // locals
     let mate_eu = mate(b, eu)?;
-    let (old_present, old_slot) = {
-        let (c, owner) = uv_trim_curve(b, eu)?;
-        (c.is_some(), owner)
+    set_uv_trim_curve_with_mate(
+        b,
+        eu,
+        mate_eu,
+        curve,
+        max_dist_to_surface,
+        delete_old,
+        drop_curve_fail,
+    )
+}
+
+/// [`set_uv_trim_curve`] with an already-resolved `mate_eu = mate(b, eu)?`, avoiding a
+/// redundant mate lookup.
+pub(crate) fn set_uv_trim_curve_with_mate(
+    b: &mut Brep,
+    eu: EdgeuseId,
+    mate_eu: Option<EdgeuseId>,
+    curve: UvTrimCurveArg,
+    max_dist_to_surface: f64,
+    delete_old: bool,
+    drop_curve_fail: Option<&mut DropCurveFail<ObjectHandle>>,
+) -> Result<Option<Curve>> {
+    // locals: reuse `mate_eu` instead of calling `uv_trim_curve(b, eu)` (which resolves
+    // `mate(b, eu)` a second time when `eu` holds no trim).
+    let eu_has_trim = b.edgeuse(eu)?.uv_trim_curve.is_some();
+    let (old_present, old_slot) = if eu_has_trim {
+        (true, Some(eu))
+    } else if let Some(m) = mate_eu {
+        (b.edgeuse(m)?.uv_trim_curve.is_some(), Some(m))
+    } else {
+        (false, None)
     };
-    let fail_slot = drop_curve_fail_slot(b, eu, mate_eu)?;
+    let fail_slot = if eu_has_trim {
+        eu
+    } else {
+        mate_eu.unwrap_or(eu)
+    };
 
     // no work - pUVTrimCurve already saved
     let same = match &curve {
@@ -1697,10 +1723,28 @@ pub fn faceuse_edgeuses(
     target_loops_only: bool,
     target_loops: Option<&[LoopId]>,
 ) -> Result<Vec<EdgeuseId>> {
+    const LINEAR_DEDUP_LIMIT: usize = 32;
     let mut out: Vec<EdgeuseId> = Vec::new();
+    let mut seen: Option<std::collections::HashSet<EdgeuseId>> = None;
     for lu in faceuse_loopuses(b, fu, target_loops_only, target_loops)? {
         for eu in loopuse_edgeuses(b, lu)? {
-            if !out.contains(&eu) {
+            let is_new = match seen.as_mut() {
+                Some(set) => set.insert(eu),
+                None => {
+                    if out.contains(&eu) {
+                        false
+                    } else {
+                        if out.len() >= LINEAR_DEDUP_LIMIT {
+                            let mut set: std::collections::HashSet<EdgeuseId> =
+                                out.iter().copied().collect();
+                            set.insert(eu);
+                            seen = Some(set);
+                        }
+                        true
+                    }
+                }
+            };
+            if is_new {
                 out.push(eu);
             }
         }

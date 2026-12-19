@@ -41,16 +41,23 @@
 //! `ClosureTraversal` (WR-584). Its `std::unordered_map` side table becomes a vector indexed by face-use
 //! arena slot (lookups only, as the fork; no iteration).
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
+use cad_geom::interval::Ivl;
+
+use crate::curve::curve::CurveKind;
 use crate::error::topology::TopologyFailure;
 use crate::error::{Failure, Result, SolidError, SM_ERR_NULL_POINTER};
+use crate::geom::axis2_placement::axes_are_orthonormal;
 use crate::geom::context::{MarkLock, MarkType};
 use crate::kernel::Kernel;
-use crate::math::Vec3;
+use crate::math::{Vec3, EFF_ZERO};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+use crate::nurbs::crv_deviation::norm_up;
+use crate::nurbs::math::{NOW, NOZ};
 use crate::query::edge::edge_faces;
 use crate::surface::surface::p8::HeldSolveCache;
+use crate::surface::surface::SurfaceKind;
 use crate::topology::edgeuse::p1 as eu;
 use crate::topology::face::p2 as face;
 use crate::topology::topology::Topology;
@@ -104,51 +111,74 @@ impl Default for MarkTable {
 }
 
 impl MarkTable {
+    #[inline]
     fn get(&self, i: usize) -> Option<&Topology> {
         match self {
+            Self::Dense(table) => table.get(i)?.as_ref(),
             Self::Sparse { keys, records } => {
                 let pos = keys.iter().position(|&k| k == i)?;
                 records.get(pos)
             }
-            Self::Dense(table) => table.get(i)?.as_ref(),
         }
     }
 
+    #[inline]
     fn get_or_insert_mut(&mut self, i: usize) -> Option<&mut Topology> {
-        let needs_promote = matches!(
-            self,
-            Self::Sparse { keys, .. } if keys.len() >= MARKS_SPARSE_LIMIT && !keys.contains(&i)
-        );
-        if needs_promote {
-            let mut dense = Vec::new();
-            if let Self::Sparse { keys, records } = self {
-                let max_idx = keys.iter().copied().fold(i, usize::max);
-                dense.resize(max_idx.checked_add(1)?, None);
-                for (idx, rec) in std::mem::take(keys)
-                    .into_iter()
-                    .zip(std::mem::take(records))
-                {
-                    if let Some(slot) = dense.get_mut(idx) {
-                        *slot = Some(rec);
-                    }
-                }
-            }
-            *self = Self::Dense(dense);
-        }
-        match self {
-            Self::Sparse { keys, records } => {
-                if let Some(pos) = keys.iter().position(|&k| k == i) {
-                    return records.get_mut(pos);
-                }
-                keys.push(i);
-                records.push(Topology::default());
-                records.last_mut()
-            }
+        let sparse_pos = match self {
             Self::Dense(table) => {
                 if table.len() <= i {
-                    table.resize(i.checked_add(1)?, None);
+                    let min_len = i.checked_add(1)?;
+                    let new_len = min_len.max(table.len().saturating_mul(2));
+                    table.resize(new_len, None);
                 }
-                Some(table.get_mut(i)?.get_or_insert_with(Topology::default))
+                return Some(table.get_mut(i)?.get_or_insert_with(Topology::default));
+            }
+            Self::Sparse { keys, .. } => {
+                let pos = keys.iter().position(|&k| k == i);
+                if pos.is_none() && keys.len() >= MARKS_SPARSE_LIMIT {
+                    None
+                } else {
+                    Some(pos)
+                }
+            }
+        };
+        match sparse_pos {
+            Some(Some(pos)) => {
+                if let Self::Sparse { records, .. } = self {
+                    records.get_mut(pos)
+                } else {
+                    None
+                }
+            }
+            Some(None) => {
+                if let Self::Sparse { keys, records } = self {
+                    keys.push(i);
+                    records.push(Topology::default());
+                    records.last_mut()
+                } else {
+                    None
+                }
+            }
+            None => {
+                let mut dense = Vec::new();
+                if let Self::Sparse { keys, records } = self {
+                    let max_idx = keys.iter().copied().fold(i, usize::max);
+                    dense.resize(max_idx.checked_add(1)?, None);
+                    for (idx, rec) in std::mem::take(keys)
+                        .into_iter()
+                        .zip(std::mem::take(records))
+                    {
+                        if let Some(slot) = dense.get_mut(idx) {
+                            *slot = Some(rec);
+                        }
+                    }
+                }
+                *self = Self::Dense(dense);
+                if let Self::Dense(table) = self {
+                    Some(table.get_mut(i)?.get_or_insert_with(Topology::default))
+                } else {
+                    None
+                }
             }
         }
     }
@@ -181,6 +211,7 @@ impl FaceTraversalMarks for Marks {
 
 impl Marks {
     /// The kind table and arena index of `entity`.
+    #[inline]
     fn slot(entity: Entity) -> (usize, usize) {
         match entity {
             Entity::Face(x) => (0, x.index() as usize),
@@ -193,6 +224,7 @@ impl Marks {
     }
 
     /// The record of `entity`, made default first if it has none.
+    #[inline]
     fn record_mut(&mut self, entity: Entity) -> Option<&mut Topology> {
         let (kind, i) = Self::slot(entity);
         self.0.get_mut(kind)?.get_or_insert_mut(i)
@@ -206,6 +238,7 @@ impl Marks {
     }
 
     /// The updated topology record, including marks written before an error.
+    #[inline]
     #[must_use]
     pub fn record(&self, entity: Entity) -> Option<&Topology> {
         let (kind, i) = Self::slot(entity);
@@ -213,15 +246,17 @@ impl Marks {
     }
 
     /// Whether `entity` carries the kernel's current `mark` value.
+    #[inline]
     #[must_use]
     pub fn is_marked(&self, k: &Kernel, entity: Entity, mark: MarkType) -> bool {
-        self.record(entity)
-            .copied()
-            .unwrap_or_default()
-            .is_marked(&k.context, mark)
+        match self.record(entity) {
+            Some(r) => r.is_marked(&k.context, mark),
+            None => k.context.current_mark(mark) == 0,
+        }
     }
 
     /// Set `entity` to the kernel's current `mark` value.
+    #[inline]
     pub fn mark(&mut self, k: &Kernel, entity: Entity, mark: MarkType) {
         if let Some(r) = self.record_mut(entity) {
             r.mark(Some(&k.context), mark);
@@ -1145,10 +1180,491 @@ fn line_parameters(
         .collect())
 }
 
+/// Edge-pairing state inside [`certified_planar_is_inner_shell`].
+enum PlanarEdgePairing {
+    One {
+        fu_idx: usize,
+        start: VertexId,
+        end: VertexId,
+        orient: OrientType,
+    },
+    Two,
+}
+
+#[inline]
+fn ivl_vec_exact(v: Vec3) -> [Ivl; 3] {
+    [Ivl::from(v.x), Ivl::from(v.y), Ivl::from(v.z)]
+}
+
+#[inline]
+fn ivl_vec_sub(a: [Ivl; 3], b: [Ivl; 3]) -> [Ivl; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn ivl_vec_widen(v: [Ivl; 3], radius: f64) -> [Ivl; 3] {
+    let band = Ivl::new(-radius, radius);
+    [v[0] + band, v[1] + band, v[2] + band]
+}
+
+#[inline]
+fn ivl_vec_dot(a: [Ivl; 3], b: [Ivl; 3]) -> Ivl {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn ivl_vec_cross(a: [Ivl; 3], b: [Ivl; 3]) -> [Ivl; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn vec3_finite(v: Vec3) -> bool {
+    v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
+}
+
+fn dsu_find(parent: &mut [usize], mut x: usize) -> Option<usize> {
+    let mut root = x;
+    for _ in 0..parent.len() {
+        let p = *parent.get(root)?;
+        if p == root {
+            break;
+        }
+        root = p;
+    }
+    for _ in 0..parent.len() {
+        let slot = parent.get_mut(x)?;
+        if *slot == root {
+            break;
+        }
+        let next = *slot;
+        *slot = root;
+        x = next;
+    }
+    Some(root)
+}
+
+/// Certified polyhedral signed-volume shortcut for [`is_inner_shell`].
+///
+/// Admits only a single connected, closed 2-manifold shell of distinct planar faces bounded
+/// solely by straight-line or clamped non-rational degree-1 B-spline edges whose vertices and
+/// control points lie within `face.tol + edge.tol + vertex.tol` of each face plane and whose
+/// oriented loops enclose strictly positive area about each face-use normal.
+///
+/// Computes `6 * V_outward = sum_f ((v0_f - c) . n_f) * (2 * Area_f)` in outward-rounded
+/// interval arithmetic ([`Ivl`]), widening vertex coordinates and plane offsets by
+/// `face.tol + edge.tol + vertex.tol`. Returns `Some(true)` (inward normals) when `vol.hi < 0`,
+/// `Some(false)` (outward normals) when `vol.lo > 0`, and `None` otherwise so [`is_inner_shell`]
+/// falls back to ray casting.
+#[allow(clippy::too_many_lines)]
+fn certified_planar_is_inner_shell(b: &Brep, faceuses: &[FaceuseId]) -> Option<bool> {
+    let n_fus = faceuses.len();
+    if n_fus < 4 {
+        return None;
+    }
+
+    let mut seen_fus: HashSet<FaceuseId> = HashSet::new();
+    let mut seen_faces: HashSet<FaceId> = HashSet::new();
+    let mut edge_uses: HashMap<EdgeId, PlanarEdgePairing> = HashMap::new();
+    let mut parent: Vec<usize> = (0..n_fus).collect();
+    let mut merges: usize = 0;
+
+    let max_eu_steps = b.edgeuses().len();
+    let mut shift_origin: Option<Vec3> = None;
+    let mut vol_6x = Ivl::from(0.0);
+
+    for (fu_idx, &fu_id) in faceuses.iter().enumerate() {
+        if !seen_fus.insert(fu_id) {
+            return None;
+        }
+        let fu = b.faceuse(fu_id).ok()?;
+        let fu_sign = match fu.orientation {
+            OrientType::Same => 1.0,
+            OrientType::Opposite => -1.0,
+            OrientType::Unknown => return None,
+        };
+        let face_id = fu.face?;
+        if !seen_faces.insert(face_id) {
+            return None;
+        }
+        let face = b.face(face_id).ok()?;
+        let face_tol = face.tolerance;
+        if !face_tol.is_finite() || face_tol < 0.0 {
+            return None;
+        }
+        let u_len = face.uv_domain.u_interval().length();
+        let v_len = face.uv_domain.v_interval().length();
+        if !(u_len.is_finite() && v_len.is_finite() && u_len > EFF_ZERO && v_len > EFF_ZERO) {
+            return None;
+        }
+        let surf = face.surface.as_ref()?;
+        surf.owner()?;
+        let SurfaceKind::Plane(plane) = surf.kind() else {
+            return None;
+        };
+        let scale = plane.uv_scale();
+        if !(scale.x.is_finite()
+            && scale.y.is_finite()
+            && scale.x.abs() > EFF_ZERO
+            && scale.y.abs() > EFF_ZERO)
+        {
+            return None;
+        }
+        let pos = plane.position();
+        let plane_origin = pos.origin();
+        let x_axis = pos.x_axis();
+        let y_axis = pos.y_axis();
+        if !vec3_finite(plane_origin) || !axes_are_orthonormal(x_axis, y_axis) {
+            return None;
+        }
+        let z_raw = ivl_vec_cross(ivl_vec_exact(x_axis), ivl_vec_exact(y_axis));
+        let z_len = ivl_vec_dot(z_raw, z_raw).sqrt();
+        if !z_len.is_finite() || z_len.lo <= 0.5 {
+            return None;
+        }
+        let n_ivl = [
+            (z_raw[0] / z_len).mul_f64(fu_sign),
+            (z_raw[1] / z_len).mul_f64(fu_sign),
+            (z_raw[2] / z_len).mul_f64(fu_sign),
+        ];
+        if !(n_ivl[0].is_finite() && n_ivl[1].is_finite() && n_ivl[2].is_finite()) {
+            return None;
+        }
+        let plane_origin_ivl = ivl_vec_exact(plane_origin);
+
+        if fu.loopuses.is_empty() {
+            return None;
+        }
+
+        let mut face_origin: Option<Vec3> = None;
+        let mut face_origin_dev = Ivl::from(0.0);
+        let mut max_face_tol = face_tol;
+        let mut area_2x = Ivl::from(0.0);
+
+        for &lu_id in &fu.loopuses {
+            let lu = b.loopuse(lu_id).ok()?;
+            let LoopuseStart::Edgeuse(Some(start_eu)) = lu.start else {
+                return None;
+            };
+            let mut cur_eu = start_eu;
+            let mut steps = 0usize;
+            loop {
+                steps += 1;
+                if steps > max_eu_steps {
+                    return None;
+                }
+                let eu_rec = b.edgeuse(cur_eu).ok()?;
+                let next_eu = eu_rec.ccw?;
+                let edge_id = eu_rec.edge?;
+                let eu_orient = eu_rec.orientation;
+                if eu_orient == OrientType::Unknown {
+                    return None;
+                }
+                let start_vu = eu_rec.vertexuse?;
+                let start_v_id = b.vertexuse(start_vu).ok()?.vertex?;
+                let end_vu = b.edgeuse(next_eu).ok()?.vertexuse?;
+                let end_v_id = b.vertexuse(end_vu).ok()?.vertex?;
+
+                let v_start = b.vertex(start_v_id).ok()?;
+                let v_end = b.vertex(end_v_id).ok()?;
+                let (p_start, t_start) = (v_start.point, v_start.tolerance);
+                let (p_end, t_end) = (v_end.point, v_end.tolerance);
+                if !vec3_finite(p_start)
+                    || !vec3_finite(p_end)
+                    || !t_start.is_finite()
+                    || t_start < 0.0
+                    || !t_end.is_finite()
+                    || t_end < 0.0
+                {
+                    return None;
+                }
+
+                let edge_rec = b.edge(edge_id).ok()?;
+                let edge_tol = edge_rec.tolerance;
+                if !edge_tol.is_finite() || edge_tol < 0.0 {
+                    return None;
+                }
+                let ivl_min = edge_rec.interval.min();
+                let ivl_max = edge_rec.interval.max();
+                if !ivl_min.is_finite() || !ivl_max.is_finite() || ivl_min > ivl_max {
+                    return None;
+                }
+
+                let r_start = face_tol + edge_tol + t_start;
+                let r_end = face_tol + edge_tol + t_end;
+                let r_edge = face_tol + edge_tol;
+                if !r_start.is_finite() || !r_end.is_finite() {
+                    return None;
+                }
+                max_face_tol = max_face_tol.max(r_start).max(r_end);
+
+                // Verify both endpoints lie within `face.tol + edge.tol + vertex.tol` of the plane.
+                let dev_start =
+                    ivl_vec_dot(ivl_vec_sub(ivl_vec_exact(p_start), plane_origin_ivl), n_ivl);
+                let dev_end =
+                    ivl_vec_dot(ivl_vec_sub(ivl_vec_exact(p_end), plane_origin_ivl), n_ivl);
+                if !dev_start.is_finite()
+                    || !dev_end.is_finite()
+                    || dev_start.mag() > r_start
+                    || dev_end.mag() > r_end
+                {
+                    return None;
+                }
+
+                if shift_origin.is_none() {
+                    shift_origin = Some(p_start);
+                }
+                let v0 = if let Some(v0) = face_origin {
+                    v0
+                } else {
+                    face_origin = Some(p_start);
+                    face_origin_dev = dev_start;
+                    p_start
+                };
+                let v0_ivl = ivl_vec_exact(v0);
+
+                // Record 2-manifold edge pairing and face-use connectivity.
+                match edge_uses.get_mut(&edge_id) {
+                    None => {
+                        edge_uses.insert(
+                            edge_id,
+                            PlanarEdgePairing::One {
+                                fu_idx,
+                                start: start_v_id,
+                                end: end_v_id,
+                                orient: eu_orient,
+                            },
+                        );
+                    }
+                    Some(slot) => {
+                        let PlanarEdgePairing::One {
+                            fu_idx: prev_fu,
+                            start: prev_start,
+                            end: prev_end,
+                            orient: prev_orient,
+                        } = *slot
+                        else {
+                            return None;
+                        };
+                        if prev_fu == fu_idx
+                            || prev_start != end_v_id
+                            || prev_end != start_v_id
+                            || prev_orient == eu_orient
+                        {
+                            return None;
+                        }
+                        *slot = PlanarEdgePairing::Two;
+                        let ra = dsu_find(&mut parent, prev_fu)?;
+                        let rb = dsu_find(&mut parent, fu_idx)?;
+                        if ra != rb {
+                            *parent.get_mut(rb)? = ra;
+                            merges += 1;
+                        }
+                    }
+                }
+
+                // Helper closure for one straight segment `a -> b` widened by `(r_a, r_b)`.
+                let mut add_segment = |a: Vec3, r_a: f64, b_pt: Vec3, r_b: f64| -> Option<()> {
+                    let da = ivl_vec_widen(ivl_vec_sub(ivl_vec_exact(a), v0_ivl), r_a);
+                    let db = ivl_vec_widen(ivl_vec_sub(ivl_vec_exact(b_pt), v0_ivl), r_b);
+                    let contrib = ivl_vec_dot(ivl_vec_cross(da, db), n_ivl);
+                    if !contrib.is_finite() {
+                        return None;
+                    }
+                    area_2x = area_2x + contrib;
+                    Some(())
+                };
+
+                let curve = edge_rec.curve.as_ref()?;
+                match curve.kind() {
+                    CurveKind::Line(line) => {
+                        let p_min = line.evaluate_point(ivl_min);
+                        let p_max = line.evaluate_point(ivl_max);
+                        if !vec3_finite(p_min) || !vec3_finite(p_max) {
+                            return None;
+                        }
+                        let (c_start, c_end) = match eu_orient {
+                            OrientType::Same => (p_min, p_max),
+                            OrientType::Opposite => (p_max, p_min),
+                            OrientType::Unknown => return None,
+                        };
+                        if norm_up(
+                            c_start.x - p_start.x,
+                            c_start.y - p_start.y,
+                            c_start.z - p_start.z,
+                        )? > t_start + edge_tol
+                            || norm_up(c_end.x - p_end.x, c_end.y - p_end.y, c_end.z - p_end.z)?
+                                > t_end + edge_tol
+                        {
+                            return None;
+                        }
+                        add_segment(p_start, r_start, p_end, r_end)?;
+                    }
+                    CurveKind::BSpline(bs) => {
+                        let nurb = bs.gw_nurb()?;
+                        if nurb.degree() != 1 || bs.dim() != 3 || bs.is_rational().ok()? {
+                            return None;
+                        }
+                        let cpts = nurb.cpts();
+                        let knots = nurb.knots();
+                        if cpts.len() < 2 || knots.len() != cpts.len() + 2 {
+                            return None;
+                        }
+                        let (u0, um) = nurb.param_bounds();
+                        if !u0.is_finite()
+                            || !um.is_finite()
+                            || knots.first() != knots.get(1)
+                            || knots.last() != knots.get(knots.len() - 2)
+                            || !knots.iter().all(|k| k.is_finite())
+                            || !knots.windows(2).all(|w| w.first() <= w.get(1))
+                        {
+                            return None;
+                        }
+                        if cpts.len() == 2 {
+                            if ivl_min < u0 || ivl_max > um {
+                                return None;
+                            }
+                            let p_min = bs.evaluate_point(ivl_min).ok()?;
+                            let p_max = bs.evaluate_point(ivl_max).ok()?;
+                            if !vec3_finite(p_min) || !vec3_finite(p_max) {
+                                return None;
+                            }
+                            let (c_start, c_end) = match eu_orient {
+                                OrientType::Same => (p_min, p_max),
+                                OrientType::Opposite => (p_max, p_min),
+                                OrientType::Unknown => return None,
+                            };
+                            if norm_up(
+                                c_start.x - p_start.x,
+                                c_start.y - p_start.y,
+                                c_start.z - p_start.z,
+                            )? > t_start + edge_tol
+                                || norm_up(c_end.x - p_end.x, c_end.y - p_end.y, c_end.z - p_end.z)?
+                                    > t_end + edge_tol
+                            {
+                                return None;
+                            }
+                            add_segment(p_start, r_start, p_end, r_end)?;
+                        } else {
+                            // Multi-segment degree-1 polyline: require full unclamped span and
+                            // sum every control-polygon segment (never collapse to endpoints).
+                            if ivl_min != u0 || ivl_max != um {
+                                return None;
+                            }
+                            let cp_pt = |idx: usize| -> Option<Vec3> {
+                                let cp = cpts.get(idx)?;
+                                if (cp.w != NOW && cp.w != 1.0) || cp.z == NOZ {
+                                    return None;
+                                }
+                                let p = Vec3::new(cp.x, cp.y, cp.z);
+                                vec3_finite(p).then_some(p)
+                            };
+                            let n_cpts = cpts.len();
+                            let idx_at = |step: usize| -> usize {
+                                if eu_orient == OrientType::Same {
+                                    step
+                                } else {
+                                    n_cpts - 1 - step
+                                }
+                            };
+                            let first_cp = cp_pt(idx_at(0))?;
+                            let last_cp = cp_pt(idx_at(n_cpts - 1))?;
+                            if norm_up(
+                                first_cp.x - p_start.x,
+                                first_cp.y - p_start.y,
+                                first_cp.z - p_start.z,
+                            )? > t_start + edge_tol
+                                || norm_up(
+                                    last_cp.x - p_end.x,
+                                    last_cp.y - p_end.y,
+                                    last_cp.z - p_end.z,
+                                )? > t_end + edge_tol
+                            {
+                                return None;
+                            }
+                            let mut prev_pt = p_start;
+                            let mut prev_r = r_start;
+                            for step in 1..n_cpts {
+                                let (next_pt, next_r) = if step + 1 == n_cpts {
+                                    (p_end, r_end)
+                                } else {
+                                    let p = cp_pt(idx_at(step))?;
+                                    let dev = ivl_vec_dot(
+                                        ivl_vec_sub(ivl_vec_exact(p), plane_origin_ivl),
+                                        n_ivl,
+                                    );
+                                    if !dev.is_finite() || dev.mag() > r_edge {
+                                        return None;
+                                    }
+                                    (p, r_edge)
+                                };
+                                add_segment(prev_pt, prev_r, next_pt, next_r)?;
+                                prev_pt = next_pt;
+                                prev_r = next_r;
+                            }
+                        }
+                    }
+                    _ => return None,
+                }
+
+                if next_eu == start_eu {
+                    break;
+                }
+                cur_eu = next_eu;
+            }
+        }
+
+        // Every planar face use in a properly oriented shell must enclose strictly positive area
+        // about its face-use normal; an inverted or degenerate loop falls back to ray casting.
+        if !area_2x.is_finite() || area_2x.lo <= 0.0 {
+            return None;
+        }
+        let v0 = face_origin?;
+        let c = shift_origin?;
+        let h_raw =
+            ivl_vec_dot(ivl_vec_sub(ivl_vec_exact(v0), ivl_vec_exact(c)), n_ivl) - face_origin_dev;
+        let h_ivl = h_raw + Ivl::new(-max_face_tol, max_face_tol);
+        if !h_ivl.is_finite() {
+            return None;
+        }
+        vol_6x = vol_6x + h_ivl * area_2x;
+        if !vol_6x.is_finite() {
+            return None;
+        }
+    }
+
+    // Require every edge to be shared by exactly two face uses with opposite directions and
+    // require all face uses to form one single connected component.
+    if edge_uses.is_empty()
+        || !edge_uses
+            .values()
+            .all(|pairing| matches!(pairing, PlanarEdgePairing::Two))
+        || merges + 1 != n_fus
+    {
+        return None;
+    }
+
+    if vol_6x.hi < 0.0 {
+        Some(true)
+    } else if vol_6x.lo > 0.0 {
+        Some(false)
+    } else {
+        None
+    }
+}
+
 /// Classify a closed shell by parity of forward and backward ray intersections.
 /// Errors propagate from face sampling and the ray/face intersections (whose other
 /// failures skip the face, as upstream).
 /// An empty or inconclusive set returns the upstream `SM_ERR`.
+///
+/// (Not upstream) For a single connected, closed 2-manifold shell of planar faces with straight
+/// (or degree-1 B-spline) edges, the signed volume is certified first via Gauss's divergence
+/// theorem in outward-rounded interval arithmetic ([`certified_planar_is_inner_shell`]); any
+/// curved, open, non-manifold, disconnected or near-zero-volume shell falls back to ray casting.
 ///
 /// (Not upstream) A ray with a counted hit that is a limit root
 /// ([`crate::geom::solution_array::Solution::limit_root`]: a crossing of a leaf whose
@@ -1166,6 +1682,13 @@ pub fn is_inner_shell(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> R
     if faceuses.is_empty() {
         return Err(SolidError::topology(OP, TopologyFailure::NoFaceUses));
     }
+    if let Some(inner) = certified_planar_is_inner_shell(b, faceuses) {
+        return Ok(inner);
+    }
+    is_inner_shell_rays(k, b, faceuses)
+}
+
+fn is_inner_shell_rays(k: &mut Kernel, b: &mut Brep, faceuses: &[FaceuseId]) -> Result<bool> {
     let mut samples = 3;
     if faceuses.len() < 6 {
         samples *= 2;
@@ -1849,5 +2372,183 @@ mod tests {
         for &v in &hole5_verts {
             assert!(marks3.is_marked(&k, Entity::Vertex(v), lock.mark_type()));
         }
+    }
+
+    #[test]
+    fn certified_planar_is_inner_shell_matches_rays_on_box_holed_box_and_far_origin() {
+        use crate::boolean::api_brep::boolean_difference;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        // 1. Standard box: outer (infinite region) shell -> false, solid shell -> true.
+        let mut box_b = create_box(&mut k, Vec3::ZERO, 10.0, 20.0, 30.0).unwrap();
+        let shells = crate::topology::brep::p1::shells(&mut k, &box_b, None).unwrap();
+        assert_eq!(shells.len(), 2);
+        let mut results = Vec::new();
+        for s in shells {
+            let fus = box_b.shell(s).unwrap().get_faceuses().unwrap();
+            let fast = certified_planar_is_inner_shell(&box_b, &fus);
+            let rays = is_inner_shell_rays(&mut k, &mut box_b, &fus).unwrap();
+            assert_eq!(fast, Some(rays));
+            results.push(rays);
+        }
+        results.sort_unstable();
+        assert_eq!(results, vec![false, true]);
+
+        // 2. Box with through-hole (multi-loop planar top/bottom faces): both shells certified.
+        let outer = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let cutter = create_box(&mut k, Vec3::new(3.0, 3.0, -2.0), 4.0, 4.0, 14.0).unwrap();
+        let mut holed = boolean_difference(&mut k, outer, cutter).unwrap();
+        let holed_shells = crate::topology::brep::p1::shells(&mut k, &holed, None).unwrap();
+        assert_eq!(holed_shells.len(), 2);
+        let mut holed_res = Vec::new();
+        for s in holed_shells {
+            let fus = holed.shell(s).unwrap().get_faceuses().unwrap();
+            let fast = certified_planar_is_inner_shell(&holed, &fus);
+            let rays = is_inner_shell_rays(&mut k, &mut holed, &fus).unwrap();
+            assert_eq!(fast, Some(rays));
+            holed_res.push(rays);
+        }
+        holed_res.sort_unstable();
+        assert_eq!(holed_res, vec![false, true]);
+
+        // 3. Hollow box with interior void cavity (4 shells: 2 outer, 2 inner cavity).
+        let outer2 = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let cavity = create_box(&mut k, Vec3::new(2.0, 2.0, 2.0), 6.0, 6.0, 6.0).unwrap();
+        let mut hollow = boolean_difference(&mut k, outer2, cavity).unwrap();
+        let hollow_shells = crate::topology::brep::p1::shells(&mut k, &hollow, None).unwrap();
+        assert_eq!(hollow_shells.len(), 4);
+        let mut hollow_res = Vec::new();
+        for s in hollow_shells {
+            let fus = hollow.shell(s).unwrap().get_faceuses().unwrap();
+            let fast = certified_planar_is_inner_shell(&hollow, &fus);
+            let rays = is_inner_shell_rays(&mut k, &mut hollow, &fus).unwrap();
+            assert_eq!(fast, Some(rays));
+            hollow_res.push(rays);
+        }
+        hollow_res.sort_unstable();
+        assert_eq!(hollow_res, vec![false, false, true, true]);
+
+        // 4. Box shifted far from the origin: still cleanly certified without cancellation.
+        let mut far = create_box(&mut k, Vec3::new(1.0e8, -2.0e8, 3.0e8), 2.0, 3.0, 4.0).unwrap();
+        for s in crate::topology::brep::p1::shells(&mut k, &far, None).unwrap() {
+            let fus = far.shell(s).unwrap().get_faceuses().unwrap();
+            let fast = certified_planar_is_inner_shell(&far, &fus);
+            let rays = is_inner_shell_rays(&mut k, &mut far, &fus).unwrap();
+            assert_eq!(fast, Some(rays));
+        }
+    }
+
+    #[test]
+    fn certified_planar_is_inner_shell_falls_back_on_non_planar_open_thin_and_disconnected() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NlCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::primitive::api_primitives::{create_box, create_cylinder};
+
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let shells = crate::topology::brep::p1::shells(&mut k, &b, None).unwrap();
+        let s0_fus = b.shell(shells[0]).unwrap().get_faceuses().unwrap();
+        let s1_fus = b.shell(shells[1]).unwrap().get_faceuses().unwrap();
+
+        // Open shell (missing one faceuse) must fall back.
+        assert_eq!(certified_planar_is_inner_shell(&b, &s0_fus[..5]), None);
+
+        // Duplicate faceuse must fall back.
+        let mut dup = s0_fus.clone();
+        dup.push(s0_fus[0]);
+        assert_eq!(certified_planar_is_inner_shell(&b, &dup), None);
+
+        // Disconnected two-shell union (outward + inward) must fall back so volumes can't cancel.
+        let mut both = s0_fus.clone();
+        both.extend_from_slice(&s1_fus);
+        assert_eq!(certified_planar_is_inner_shell(&b, &both), None);
+
+        // Curved shell (cylinder) must fall back.
+        let cyl = create_cylinder(&mut k, Vec3::ZERO, 5.0, 10.0).unwrap();
+        for s in crate::topology::brep::p1::shells(&mut k, &cyl, None).unwrap() {
+            let fus = cyl.shell(s).unwrap().get_faceuses().unwrap();
+            assert_eq!(certified_planar_is_inner_shell(&cyl, &fus), None);
+        }
+
+        // Paper-thin box smaller than vertex/face/edge tolerances must fall back.
+        let thin = create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 1.0e-7).unwrap();
+        for s in crate::topology::brep::p1::shells(&mut k, &thin, None).unwrap() {
+            let fus = thin.shell(s).unwrap().get_faceuses().unwrap();
+            assert_eq!(certified_planar_is_inner_shell(&thin, &fus), None);
+        }
+
+        // Inverted faceuse orientation (negative 2D loop area) must fall back.
+        let orig_orient = b.faceuse(s0_fus[0]).unwrap().orientation;
+        b.faceuse_mut(s0_fus[0]).unwrap().orientation = match orig_orient {
+            OrientType::Same => OrientType::Opposite,
+            _ => OrientType::Same,
+        };
+        assert_eq!(certified_planar_is_inner_shell(&b, &s0_fus), None);
+        b.faceuse_mut(s0_fus[0]).unwrap().orientation = orig_orient;
+
+        // Multi-segment degree-1 non-rational B-spline edge: off-plane bend must fall back,
+        // while a collinear/in-plane multi-segment polyline is summed segment-by-segment.
+        let e0 = b.edge_list()[0];
+        let v_a = b.edge(e0).unwrap().vertices[0];
+        let v_b = b.edge(e0).unwrap().vertices[1];
+        let pa = b.vertex(v_a).unwrap().point;
+        let pb = b.vertex(v_b).unwrap().point;
+        let mid = (pa + pb) * 0.5;
+        let off_plane = mid + Vec3::new(0.5, 0.5, 0.5);
+        let mk_poly = |m: Vec3| {
+            let cpts = vec![
+                CPoint::new(pa.x, pa.y, pa.z, NOW),
+                CPoint::new(m.x, m.y, m.z, NOW),
+                CPoint::new(pb.x, pb.y, pb.z, NOW),
+            ];
+            let nl = NlCurve::new(cpts, 1, vec![0.0, 0.0, 0.5, 1.0, 1.0]).unwrap();
+            Curve::from(BSplineCurve::from_nurb(nl, 3, false))
+        };
+        b.edge_mut(e0).unwrap().curve = Some(mk_poly(off_plane));
+        b.edge_mut(e0).unwrap().interval = crate::geom::extent1d::Extent1d::from_min_max(0.0, 1.0);
+        assert_eq!(certified_planar_is_inner_shell(&b, &s0_fus), None);
+
+        b.edge_mut(e0).unwrap().curve = Some(mk_poly(mid));
+        assert!(certified_planar_is_inner_shell(&b, &s0_fus).is_some());
+    }
+
+    #[test]
+    fn mark_table_sparse_to_dense_promotion_preserves_marks() {
+        let mut k = Kernel::default();
+        let lock = MarkLock::new(
+            std::slice::from_mut(&mut k.context),
+            0,
+            MarkType::Mark.code(),
+        )
+        .unwrap();
+        let mt = lock.mark_type();
+        let mut marks = Marks::default();
+        let ids: Vec<FaceId> = (0..(MARKS_SPARSE_LIMIT + 25) as u32)
+            .map(|i| FaceId::from_index(i * 3))
+            .collect();
+
+        // Populate up to sparse limit (including duplicate re-marks) without promoting.
+        for &f in &ids[..MARKS_SPARSE_LIMIT] {
+            assert!(!marks.is_marked(&k, Entity::Face(f), mt));
+            marks.mark(&k, Entity::Face(f), mt);
+            marks.mark(&k, Entity::Face(f), mt);
+            assert!(marks.is_marked(&k, Entity::Face(f), mt));
+        }
+        assert!(matches!(marks.0[0], MarkTable::Sparse { .. }));
+
+        // Next distinct insert triggers promotion to Dense and preserves all earlier marks.
+        for &f in &ids[MARKS_SPARSE_LIMIT..] {
+            assert!(!marks.is_marked(&k, Entity::Face(f), mt));
+            marks.mark(&k, Entity::Face(f), mt);
+            assert!(marks.is_marked(&k, Entity::Face(f), mt));
+        }
+        assert!(matches!(marks.0[0], MarkTable::Dense(_)));
+        for &f in &ids {
+            assert!(marks.is_marked(&k, Entity::Face(f), mt));
+        }
+        assert!(!marks.is_marked(&k, Entity::Face(FaceId::from_index(1)), mt));
     }
 }
