@@ -229,6 +229,7 @@ pub use joints::drive_preview;
 pub use joints::posed_joints;
 pub use joints::reach_from;
 pub use joints::reach_preview;
+pub use knurl_query::{KnurlFace, knurl_face};
 #[cfg(any(test, feature = "test-support"))]
 #[doc(hidden)]
 pub use motion::drives_solved;
@@ -301,6 +302,7 @@ mod intended_contacts;
 pub(crate) mod interference;
 pub(crate) mod joints;
 pub(crate) mod knurl;
+mod knurl_query;
 mod libraries;
 mod limit_warnings;
 mod machinability;

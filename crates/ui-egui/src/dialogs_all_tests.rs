@@ -6794,3 +6794,345 @@ fn rectangular_pattern_total_length_fields_have_distinct_ids() {
     let second = scenario::rect_of("dialog:extent2").unwrap();
     assert_ne!(first, second);
 }
+
+mod knurl {
+    use super::*;
+    use solidcraft_engine::doc::knurl::KnurlPattern;
+
+    const COMMAND: &str = "solid.knurl";
+
+    fn stock() -> Harness {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width": 1600, "height": 1400}));
+        h.app.run("solid.cylinder", json!({"diameter":"30 mm","height":"28 mm","body_name":"Stock"})).unwrap();
+        h
+    }
+
+    fn face(h: &Harness, body: &str, point: Vec3) -> Sel {
+        let state = h.app.session.model.state();
+        let index = state.body(body).unwrap().body.face_at_point(point).unwrap().unwrap();
+        Sel::Face { body: body.into(), index, point }
+    }
+
+    fn cylinder(h: &Harness) -> Sel {
+        face(h, "Stock", Vec3::new(0.0, 15.0, 13.0))
+    }
+
+    fn dialog(h: &Harness) -> &Dialog {
+        h.app.dialog.as_ref().expect("Knurl dialog")
+    }
+
+    fn draft(h: &mut Harness) -> &mut crate::dialogs_knurl::Knurl {
+        let Kind::Knurl(draft) = &mut h.app.dialog.as_mut().expect("Knurl dialog").kind else { panic!("expected Knurl") };
+        draft
+    }
+
+    fn commands(h: &Harness) -> Result<Vec<(String, Value)>, String> {
+        apply_commands(&h.app, dialog(h))
+    }
+
+    fn enabled(h: &mut Harness, expected: bool) {
+        h.frames(3);
+        assert_eq!(scenario::count_of("dialog:ok:enabled"), Some(f64::from(u8::from(expected))));
+    }
+
+    fn click(h: &mut Harness, handle: &str) {
+        h.step(&json!({"click":{"handle":handle}})).unwrap();
+    }
+
+    fn open_with_preselection(h: &mut Harness) {
+        h.app.session.selection = vec![cylinder(h)];
+        h.step(&json!({"start":COMMAND})).unwrap();
+    }
+
+    fn add_pick(h: &mut Harness, sel: Sel) {
+        h.app.dialog.as_mut().unwrap().pick(&h.app.session, sel);
+    }
+
+    fn expect_value(h: &Harness, label: &str, value: &str) {
+        assert!(h.widget_near(value, label).is_some(), "{label}: expected {value}");
+    }
+
+    fn expect_length(h: &Harness, label: &str, mm: f64) {
+        let unit = crate::length_input::unit(&h.app.session.doc);
+        let value = solidcraft_engine::doc::display_units::format_length(mm, unit, h.app.preferences.length_decimals);
+        expect_value(h, label, &value);
+    }
+
+    #[test]
+    fn selection_defaults_and_live_readouts() {
+        let mut h = stock();
+        let upstream = h.app.session.doc.clone();
+        let wall = cylinder(&h);
+        let cap = face(&h, "Stock", Vec3::new(0.0, 0.0, 28.0));
+        h.app.session.selection = vec![wall.clone(), cap.clone()];
+        h.step(&json!({"start":COMMAND})).unwrap();
+        assert_eq!(dialog(&h).inputs.len(), 1);
+        enabled(&mut h, false);
+        click(&mut h, "dialog:cancel");
+
+        h.app.session.selection.clear();
+        h.step(&json!({"start":COMMAND})).unwrap();
+        assert!(sels(dialog(&h), 0).is_empty());
+        enabled(&mut h, false);
+        add_pick(&mut h, cap);
+        enabled(&mut h, false);
+        assert!(commands(&h).is_err());
+
+        add_pick(&mut h, wall);
+        enabled(&mut h, true);
+        assert_eq!(sels(dialog(&h), 0).len(), 1);
+        let k = draft(&mut h);
+        assert_eq!(
+            (k.pattern, k.pitch.as_str(), k.depth.as_str(), k.angle.as_str(), k.full_length),
+            (KnurlPattern::Straight, "1.0 mm", "0.3 mm", "90 deg", true)
+        );
+        expect_length(&h, "Diameter", 30.0);
+        expect_value(&h, "Groove count", "94");
+        expect_length(&h, "Effective pitch", 1.002635953273);
+        expect_length(&h, "Root diameter", 29.4);
+        let full = &commands(&h).unwrap()[0].1;
+        assert_eq!(full["full_length"], true);
+        assert!(full.get("length").is_none());
+
+        click(&mut h, "dialog:knurl.ui.full_length");
+        assert!(!draft(&mut h).full_length);
+        enabled(&mut h, true);
+        let partial = &commands(&h).unwrap()[0].1;
+        let doc = &h.app.session.doc;
+        let to_mm = |key: &str| doc.eval(partial[key].as_str().unwrap(), ValueKind::Length).unwrap();
+        assert_eq!((to_mm("offset"), to_mm("length")), (0.0, 28.0));
+        draft(&mut h).offset = "1 mm + 2 mm".into();
+        draft(&mut h).length = "2 cm".into();
+        click(&mut h, "dialog:knurl.ui.full_length");
+        assert!(commands(&h).unwrap()[0].1.get("length").is_none());
+        click(&mut h, "dialog:knurl.ui.full_length");
+        let k = draft(&mut h);
+        assert_eq!((k.offset.as_str(), k.length.as_str()), ("1 mm + 2 mm", "2 cm"));
+
+        let valid = dialog(&h).clone();
+        for (key, text) in [
+            ("pitch", "0"),
+            ("pitch", "0.01 mm"),
+            ("pitch", "missing_pitch"),
+            ("depth", "-0.3 mm"),
+            ("depth", "0.7 mm"),
+            ("angle", "180 deg"),
+            ("offset", "20 mm"),
+            ("length", "-1 mm"),
+        ] {
+            h.app.dialog = Some(valid.clone());
+            let k = draft(&mut h);
+            *match key {
+                "pitch" => &mut k.pitch,
+                "depth" => &mut k.depth,
+                "angle" => &mut k.angle,
+                "offset" => &mut k.offset,
+                "length" => &mut k.length,
+                _ => unreachable!(),
+            } = text.into();
+            enabled(&mut h, false);
+            assert!(commands(&h).is_err(), "{key} = {text}");
+            assert!(h.widget_near("94", "Groove count").is_none(), "{key} = {text}: stale count");
+        }
+
+        h.app.dialog = Some(valid);
+        draft(&mut h).pitch = "1 mm + 0.5 mm".into();
+        enabled(&mut h, true);
+        expect_value(&h, "Groove count", "63");
+        h.step(&json!({"key":"Escape"})).unwrap();
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.doc.to_json(), upstream.to_json());
+    }
+
+    #[test]
+    fn only_the_selected_exact_external_cylinder_is_eligible() {
+        let mut h = stock();
+        h.app.run("solid.cylinder", json!({"radius":14.6,"height":28,"operation":"cut","targets":["Stock"]})).unwrap();
+        h.app.run("solid.cone", json!({"base":[50,0,0],"radius":10,"top_radius":4,"height":12,"body_name":"Cone"})).unwrap();
+        let bore = face(&h, "Stock", Vec3::new(0.0, 14.6, 13.0));
+        let taper = face(&h, "Cone", Vec3::new(50.0, 7.0, 6.0));
+        open_with_preselection(&mut h);
+        enabled(&mut h, true);
+        let wall = cylinder(&h);
+        for invalid in [bore, taper, Sel::Face { body: "Stock".into(), index: usize::MAX, point: Vec3::ZERO }] {
+            add_pick(&mut h, invalid);
+            enabled(&mut h, false);
+            assert!(commands(&h).is_err());
+            add_pick(&mut h, wall.clone());
+            enabled(&mut h, true);
+        }
+        // This depth is too large for the tube's 0.4 mm wall even when the wide pitch
+        // leaves plenty of room for each groove.
+        draft(&mut h).pitch = "2 mm".into();
+        draft(&mut h).depth = "0.45 mm".into();
+        enabled(&mut h, false);
+        assert!(commands(&h).is_err());
+        draft(&mut h).depth = "0.2 mm".into();
+        enabled(&mut h, true);
+        draft(&mut h).pitch = "0.8 mm".into();
+        enabled(&mut h, false);
+        assert!(commands(&h).is_err(), "a 118-groove tube exceeds the compound cut limit");
+    }
+
+    #[test]
+    fn future_patterns_are_visible_in_order_and_inert() {
+        let mut h = stock();
+        open_with_preselection(&mut h);
+        let items = ["straight", "diagonal_left", "diagonal_right", "diamond_raised", "diamond_recessed", "cross_raised", "cross_recessed"];
+        click(&mut h, "dialog:knurl_pattern");
+        let mut previous_y = f32::NEG_INFINITY;
+        for id in items {
+            let at = scenario::handle_at(&format!("dialog:list:{id}")).unwrap();
+            assert!(at.y > previous_y, "{id}");
+            previous_y = at.y;
+        }
+        let nodes = &h.output.accesskit_update.as_ref().unwrap().nodes;
+        for pattern in KnurlPattern::ALL.into_iter().filter(|pattern| !pattern.is_available()) {
+            let label = solidcraft_ui_text::tr_by_id(pattern.label_key());
+            let reason = solidcraft_ui_text::tr_by_id(pattern.unavailable_label_key().unwrap());
+            assert!(nodes.iter().any(|(_, n)| n.is_disabled() && n.label() == Some(format!("{label} ({reason})").as_str())), "{label}");
+        }
+        for id in &items[1..] {
+            let handle = format!("dialog:list:{id}");
+            if scenario::handle_at(&handle).is_none() {
+                click(&mut h, "dialog:knurl_pattern");
+            }
+            click(&mut h, &handle);
+            assert_eq!(draft(&mut h).pattern, KnurlPattern::Straight);
+        }
+        // The command path also refuses a disabled pattern even if a draft holds it.
+        draft(&mut h).pattern = KnurlPattern::DiagonalLeft;
+        enabled(&mut h, false);
+        assert!(commands(&h).is_err());
+    }
+
+    #[test]
+    fn pitch_presets_and_custom_expressions_keep_their_physical_length() {
+        let mut h = stock();
+        h.app.run("parameters.add", json!({"name":"shaft_pitch","expression":"2 mm"})).unwrap();
+        h.app.run("document.units", json!({"units":"in"})).unwrap();
+        open_with_preselection(&mut h);
+        draft(&mut h).depth = "0.1 mm".into();
+        draft(&mut h).pitch = "0.3 mm".into();
+        enabled(&mut h, true);
+        expect_value(&h, "Groove count", "314");
+        let feature_count = h.app.session.doc.features.len();
+        let select = |h: &mut Harness, preset: &str| {
+            click(h, "dialog:knurl.ui.pitch_preset");
+            click(h, &format!("dialog:knurl.ui.pitch_preset:{preset}"));
+        };
+        let sent = |h: &Harness| commands(h).unwrap()[0].1["pitch"].as_str().unwrap().to_owned();
+        let physical = |h: &Harness| h.app.session.doc.eval(&sent(h), ValueKind::Length).unwrap();
+        for (preset, mm) in [("0.5 mm", 0.5), ("0.6 mm", 0.6), ("0.8 mm", 0.8), ("1.0 mm", 1.0), ("1.2 mm", 1.2), ("1.6 mm", 1.6)] {
+            select(&mut h, preset);
+            assert!((physical(&h) - mm).abs() < 1e-10, "{preset}");
+            select(&mut h, "Custom");
+            assert!((physical(&h) - mm).abs() < 1e-10, "Custom from {preset}");
+        }
+        draft(&mut h).pitch = "shaft_pitch / 2".into();
+        h.frames(3);
+        select(&mut h, "Custom");
+        assert_eq!(sent(&h), "shaft_pitch / 2");
+        expect_value(&h, "Groove count", "94");
+        expect_length(&h, "Diameter", 30.0);
+        h.app.run("parameters.change", json!({"name":"shaft_pitch","expression":"3 mm"})).unwrap();
+        h.frames(3);
+        expect_value(&h, "Groove count", "63");
+        assert_eq!(sent(&h), "shaft_pitch / 2");
+
+        // Both explicit imperial dimensions and bare numbers use the normal dimension field.
+        for expression in ["0.06 in", "0.06"] {
+            click(&mut h, "dialog:knurl_pitch");
+            h.step(&json!({"key":"A","cmd":true})).unwrap();
+            h.step(&json!({"text":expression})).unwrap();
+            enabled(&mut h, true);
+            assert!((physical(&h) - 1.524).abs() < 1e-10, "{expression}");
+        }
+        assert_eq!(h.app.session.doc.features.len(), feature_count, "measuring drafts never commits geometry");
+    }
+
+    #[test]
+    fn apply_edit_history_and_cached_reopen_preserve_the_knurl() {
+        let mut h = stock();
+        h.app.run("parameters.add", json!({"name":"shaft_pitch","expression":"2 mm"})).unwrap();
+        open_with_preselection(&mut h);
+        assert!(matches!(sels(dialog(&h), 0), [Sel::Face { body, .. }] if body == "Stock"));
+        let k = draft(&mut h);
+        k.pitch = "shaft_pitch / 2".into();
+        k.full_length = false;
+        k.offset = "1 mm + 2 mm".into();
+        k.length = "2 cm".into();
+        enabled(&mut h, true);
+        let before = h.app.session.doc.features.len();
+        let undo_before = h.app.session.undo.len();
+        h.app.apply_off_thread = Some(std::time::Duration::ZERO);
+        click(&mut h, "dialog:ok");
+        crate::apply_off_thread_tests::until_applied(&mut h);
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.as_ref()));
+        assert_eq!(h.app.session.doc.features.len(), before + 1);
+        assert_eq!(h.app.session.undo.len(), undo_before + 1);
+        let created = h.app.session.doc.features.last().unwrap().clone();
+        let id = created.id;
+        assert!(matches!(created.kind, FeatureKind::Knurl { .. }));
+        assert_eq!(created.face_names.len(), 1);
+        assert_eq!(h.app.session.model.state().knurl_reports[&id].groove_count, 94);
+
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.feature(id).is_none());
+        h.app.run("edit.redo", json!({})).unwrap();
+        h.settle();
+        assert!(h.app.session.doc.feature(id).is_some());
+        h.step(&json!({"click":{"handle":format!("timeline:{}", created.name)},"double":true})).unwrap();
+        h.settle();
+        assert!(matches!(dialog(&h).editing, Some((feature, _)) if feature == id));
+        assert_eq!(sels(dialog(&h), 0).len(), 1);
+        let k = draft(&mut h);
+        assert_eq!((k.pitch.as_str(), k.offset.as_str(), k.length.as_str(), k.full_length), ("shaft_pitch / 2", "1 mm + 2 mm", "2 cm", false));
+        expect_value(&h, "Groove count", "94");
+        draft(&mut h).pitch = "1.5 mm".into();
+        enabled(&mut h, true);
+        expect_value(&h, "Groove count", "63");
+        click(&mut h, "dialog:cancel");
+        assert!(h.app.dialog.is_none());
+        assert_eq!(h.app.session.model.state().knurl_reports[&id].groove_count, 94);
+
+        h.app.edit_feature(id);
+        h.settle();
+        draft(&mut h).pitch = "1.5 mm".into();
+        enabled(&mut h, true);
+        click(&mut h, "dialog:ok");
+        crate::apply_off_thread_tests::until_applied(&mut h);
+        h.settle();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().and_then(|d| d.error.as_ref()));
+        assert_eq!(h.app.session.doc.features.len(), before + 1);
+        assert_eq!(h.app.session.doc.feature_index(id), Some(before));
+        let edited = h.app.session.doc.feature(id).unwrap();
+        assert_eq!(edited.name, created.name);
+        assert_eq!(edited.face_names, created.face_names);
+        assert_eq!(h.app.session.model.state().knurl_reports[&id].groove_count, 63);
+
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(h.app.session.model.state().knurl_reports[&id].groove_count, 94);
+        h.app.run("edit.redo", json!({})).unwrap();
+        assert_eq!(h.app.session.model.state().knurl_reports[&id].groove_count, 63);
+
+        let path = h.dir.join("knurl.sc");
+        h.app.run("file.save_as", json!({"path":path,"format":"container","cache":true})).unwrap();
+        let mut reopened = Harness::new();
+        reopened.call("ui.resize", json!({"width": 1600, "height": 1400}));
+        reopened.app.open_path_with(path.to_str().unwrap(), &Default::default()).unwrap();
+        reopened.settle();
+        assert_eq!(reopened.app.session.model.last_recomputed, 0, "native cache was adopted");
+        assert!(reopened.app.session.model.state().knurl_reports.is_empty(), "cached state has no transient reports");
+        reopened.app.edit_feature(id);
+        reopened.settle();
+        assert_eq!(draft(&mut reopened).pitch, "1.5 mm");
+        assert_eq!(sels(dialog(&reopened), 0).len(), 1);
+        expect_value(&reopened, "Groove count", "63");
+        expect_length(&reopened, "Diameter", 30.0);
+        expect_length(&reopened, "Root diameter", 29.4);
+        enabled(&mut reopened, true);
+    }
+}

@@ -484,6 +484,7 @@ pub(crate) fn icon_of(k: &FeatureKind) -> &'static str {
         FeatureKind::MeshReduce { .. } => "mesh_reduce",
         FeatureKind::BodyTransfer { .. } => "move",
         FeatureKind::Thread { .. } => "thread",
+        FeatureKind::Knurl { .. } => "knurl",
         FeatureKind::SplitFace { .. } => "split_face",
         FeatureKind::Scale { .. } => "scale",
         FeatureKind::OffsetFace { .. } => "offset_face",

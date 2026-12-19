@@ -96,6 +96,7 @@ mod dialogs_hole;
 pub mod dialogs_insert_airfoil;
 pub mod dialogs_insert_design;
 pub mod dialogs_insert_drawing;
+pub mod dialogs_knurl;
 pub mod dialogs_library;
 pub mod dialogs_living_hinge;
 pub mod dialogs_midsurface;
@@ -4685,7 +4686,7 @@ impl SolveApp {
         match dialogs::for_feature(self, id, marker) {
             Some(mut d) => {
                 d.anchor_hint = hint;
-                if !d.previews() {
+                if !d.keeps_edit_source() {
                     self.editing_state = None;
                 }
                 self.dialog = Some(d);

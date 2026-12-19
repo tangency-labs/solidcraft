@@ -177,6 +177,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::ViewDxf { .. }
         | Kind::InsertDrawing { .. }
         | Kind::InsertAirfoil { .. }
+        | Kind::Knurl(_)
         | Kind::ShaftSpline { .. }
         | Kind::InsertDesign { .. }
         | Kind::Plastic { .. }
