@@ -40,7 +40,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("delete")
         .contract(&REMOVE_CONTRACT)
         .output(output_schema_for::<IntendedContactRemoved>)
-        .params("a, b: the pair as saved, in either order: a body by the name saved, an occurrence by its id or its name (a side the design no longer has is named by what was saved, so a broken contact can be removed) → removed {a, b, reason}, count. One undo step"),
+        .params("a, b: the pair as saved, in either order: a body by the name saved, an occurrence by its id or its name (each side is read first as add reads it, a body's name before an occurrence's; a side the design no longer has is named by what was saved, so a broken contact can be removed) → removed {a, b, reason}, count. One undo step"),
     CommandSpec::new("assembly.intended_contact.list", "List Intended Contacts", crate::checked!("assembly.intended_contact.list", list))
         .icon("list")
         .noundo()
@@ -69,6 +69,8 @@ fn sides(s: &Session, p: &Value, cmd: &str) -> Result<(ContactSide, ContactSide)
 fn side_info(s: &Session, st: &solidcraft_doc::ModelState, side: &ContactSide) -> ContactSideInfo {
     match side {
         ContactSide::Body(name) => ContactSideInfo { body: Some(name.clone()), occurrence: None, name: name.clone(), found: st.body(name).is_some() },
+        // Its body is gone, and the name now belongs to another body: matches nothing.
+        ContactSide::GoneBody(name) => ContactSideInfo { body: Some(name.clone()), occurrence: None, name: name.clone(), found: false },
         ContactSide::Occurrence(id) => {
             let occurrence = s.doc.occurrences.iter().find(|o| o.id == *id);
             ContactSideInfo {
@@ -123,7 +125,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 /// longer has is still named by what was saved, so a broken contact can be removed.
 fn names_side(s: &Session, v: &Value, side: &ContactSide) -> bool {
     match side {
-        ContactSide::Body(name) => v.as_str() == Some(name.as_str()),
+        ContactSide::Body(name) | ContactSide::GoneBody(name) => v.as_str() == Some(name.as_str()),
         // The id saved, or anything that names that occurrence now (as `add` takes it).
         ContactSide::Occurrence(id) => {
             v.as_u64() == Some(*id)
@@ -141,14 +143,24 @@ fn remove(s: &mut Session, p: &Value) -> Result<Value> {
             .ok_or_else(|| bad(cmd, format!("`{k}` is required: a side as saved (a body's name, or an occurrence's id or name)")))
     };
     let (a, b) = (side("a")?, side("b")?);
-    let at = s
-        .doc
-        .assembly
-        .intended_contacts
-        .iter()
-        .position(|c| (names_side(s, a, &c.a) && names_side(s, b, &c.b)) || (names_side(s, a, &c.b) && names_side(s, b, &c.a)))
-        .ok_or_else(|| bad(cmd, "that pair is not saved as an intended contact (assembly.intended_contact.list lists them)"))?;
     let st = s.world_state()?;
+    let saved = &s.doc.assembly.intended_contacts;
+    // First each side as `add` takes it (a live body's name before an occurrence's), so removing
+    // what was added takes that contact and not another the same text could name; a side the
+    // design no longer has is matched by what was saved. Then, if that finds nothing, every
+    // side by what was saved.
+    let (live_a, live_b) = (side_of(s, &st, a, "a", cmd).ok(), side_of(s, &st, b, "b", cmd).ok());
+    let names = |v: &Value, live: &Option<ContactSide>, side: &ContactSide| match live {
+        Some(x) => x == side,
+        None => names_side(s, v, side),
+    };
+    let at = saved
+        .iter()
+        .position(|c| (names(a, &live_a, &c.a) && names(b, &live_b, &c.b)) || (names(a, &live_a, &c.b) && names(b, &live_b, &c.a)))
+        .or_else(|| {
+            saved.iter().position(|c| (names_side(s, a, &c.a) && names_side(s, b, &c.b)) || (names_side(s, a, &c.b) && names_side(s, b, &c.a)))
+        })
+        .ok_or_else(|| bad(cmd, "that pair is not saved as an intended contact (assembly.intended_contact.list lists them)"))?;
     let list = &mut s.doc_mut().assembly.intended_contacts;
     let removed = list.remove(at);
     let count = list.len();
