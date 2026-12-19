@@ -1661,6 +1661,228 @@ mod tests {
         );
         assert!(last_len > 0);
     }
+
+    /// Regression for #34786: splitting a cylindrical face with a two-line radial sketch creates
+    /// three sibling pieces (the 270-degree main body and two 45-degree stripe halves separated by
+    /// the seam). Assigning a face appearance to the two stripe pieces must colour only those two
+    /// pieces and leave the unassigned 270-degree sibling with the body appearance.
+    #[test]
+    fn split_cylinder_face_appearance_stays_on_assigned_pieces_only() {
+        let mut doc = Document::new("split_cylinder_appearance");
+        let sk1: crate::FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "sketch",
+            "plane": {"type": "origin", "name": "YZ"},
+            "sketch": {
+                "points": [
+                    {"fixed": true, "id": "origin", "pos": [0.0, 0.0]}
+                ],
+                "curves": [
+                    {"type": "circle", "id": "c1", "c": 0, "r": 4.0, "construction": false}
+                ],
+                "constraints": [],
+                "counters": {"c": 1, "p": 0}
+            }
+        }))
+        .unwrap();
+        let sk1_id = doc.add_feature(sk1, Some("Profile")).unwrap();
+        let ext: crate::FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "extrude",
+            "sketch": sk1_id,
+            "profiles": {"type": "all"},
+            "extent": {"convention": "total_distance", "direction": "positive", "distance": "11.5 mm"},
+            "operation": "new_body",
+        }))
+        .unwrap();
+        doc.add_feature(ext, Some("Cylinder")).unwrap();
+        let sk2: crate::FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "sketch",
+            "plane": {"type": "offset", "base": {"type": "origin", "name": "YZ"}, "distance": "11.5"},
+            "sketch": {
+                "points": [
+                    {"fixed": true, "id": "origin", "pos": [0.0, 0.0]},
+                    {"fixed": false, "id": "p1", "pos": [6.0, 6.0]},
+                    {"fixed": false, "id": "p2", "pos": [6.0, -6.0]}
+                ],
+                "curves": [
+                    {"type": "line", "id": "l1", "a": 0, "b": 1, "construction": false},
+                    {"type": "line", "id": "l2", "a": 0, "b": 2, "construction": false}
+                ],
+                "constraints": [],
+                "counters": {"l": 2, "p": 2}
+            }
+        }))
+        .unwrap();
+        let sk2_id = doc.add_feature(sk2, Some("SplitLines")).unwrap();
+        let split: crate::FeatureKind = serde_json::from_value(serde_json::json!({
+            "type": "split_face",
+            "faces": [[5.75, 4.0, 0.0]],
+            "plane": {"type": "origin", "name": "YZ"},
+            "sketch": sk2_id,
+            "loops": true,
+        }))
+        .unwrap();
+        doc.add_feature(split, Some("SplitCylinder")).unwrap();
+
+        let mut model = crate::Model::new();
+        model.evaluate(&doc);
+        let errs: Vec<_> = model.results.iter().filter_map(|r| r.error.as_deref().map(|e| (r.name.as_str(), e))).collect();
+        assert!(errs.is_empty(), "{errs:?}");
+        let body = &model.state().bodies[0];
+        let names = crate::naming::names(body);
+        let side_faces: Vec<(usize, String, Option<String>)> = names
+            .faces
+            .iter()
+            .enumerate()
+            .filter(|(_, n)| n.contains(":side:c1"))
+            .map(|(i, n)| (i, n.clone(), names.info.get(i).and_then(|info| info.former.clone())))
+            .collect();
+        assert_eq!(side_faces.len(), 3, "cylinder side should be split into 3 pieces, got {side_faces:?}");
+
+        let body_look = Look::custom([0x2c, 0x2e, 0x32], 1.0);
+        let stripe_look = Look::custom([0xc8, 0xcc, 0xd0], 1.0);
+        let black_look = Look::custom([0x10, 0x10, 0x10], 1.0);
+        doc.appearances.bodies.insert(body.name.clone(), body_look);
+        let centres = crate::naming::face_centres(body).unwrap();
+        // Identify the two narrow 45-degree stripe pieces (near +Y, y > 2) vs the 270-degree piece.
+        let mut stripe_faces = Vec::new();
+        let mut back_face = None;
+        for (idx, name, former) in &side_faces {
+            let c = centres[*idx];
+            if c.y > 2.0 {
+                stripe_faces.push((*idx, name.clone(), former.clone(), c));
+            } else {
+                back_face = Some((*idx, name.clone(), former.clone(), c));
+            }
+        }
+        assert_eq!(stripe_faces.len(), 2, "expected 2 stripe faces near +Y, side_faces={side_faces:?}");
+        let (back_idx, back_name, back_former, back_pt) = back_face.expect("expected 1 unassigned 270-degree back face");
+
+        // Subcase 1: live split-role names (`F2:side:c1#[F4:split:right]#1`, `#2`) keep each
+        // tied piece distinct and keep the unassigned 270-degree sibling (`#[F4:split:left]`)
+        // on the body appearance.
+        doc.appearances.faces.push(FaceLook {
+            body: body.name.clone(),
+            point: stripe_faces[0].3,
+            look: stripe_look.clone(),
+            name: Some(stripe_faces[0].1.clone()),
+            strict_name: false,
+            certificate: None,
+        });
+        let single_colors = doc.face_colors(body);
+        assert_eq!(
+            single_colors,
+            vec![(stripe_faces[0].0, stripe_look.clone())],
+            "assigning only `{}` must not bleed onto tied sibling `{}` or `{back_name}`",
+            stripe_faces[0].1,
+            stripe_faces[1].1,
+        );
+        doc.appearances.faces.push(FaceLook {
+            body: body.name.clone(),
+            point: stripe_faces[1].3,
+            look: stripe_look.clone(),
+            name: Some(stripe_faces[1].1.clone()),
+            strict_name: false,
+            certificate: None,
+        });
+        let colors = doc.face_colors(body);
+        assert_eq!(colors.len(), 2, "live split-role names must colour only the 2 stripe faces, got {colors:?}");
+        assert!(colors.iter().all(|(i, _)| *i != back_idx), "unassigned `{back_name}` must not receive stripe override");
+
+        // Subcase 2: numbered piece names matching the split faces' `former` names (`F2:side:c1#2`,
+        // `F2:side:c1#3`) must also stay on those pieces alone instead of flooding via `joined()`
+        // onto the unassigned 270-degree sibling.
+        let mut former_doc = doc.clone();
+        former_doc.appearances.faces.clear();
+        for (_, _, former, pt) in &stripe_faces {
+            let former = former.clone().expect("split piece keeps its numbered former name");
+            former_doc.appearances.faces.push(FaceLook {
+                body: body.name.clone(),
+                point: *pt,
+                look: stripe_look.clone(),
+                name: Some(former),
+                strict_name: false,
+                certificate: None,
+            });
+        }
+        let former_colors = former_doc.face_colors(body);
+        assert_eq!(
+            former_colors.len(),
+            2,
+            "numbered former split names must colour only the 2 stripe faces (back `{back_former:?}` idx={back_idx} must stay unassigned), got {former_colors:?}"
+        );
+        assert!(former_colors.iter().all(|(i, _)| *i != back_idx));
+
+        // Subcase 3 (#34786 verbatim): when the three split pieces carry live numbered names
+        // `F2:side:c1#1` (270 deg), `F2:side:c1#2` and `F2:side:c1#3` (45 deg each), assigning
+        // `#C8CCD0` to `#2` and `#3` must leave `#1` unassigned, and assigning black to `#1`
+        // afterwards must leave `#2` and `#3` with `#C8CCD0`.
+        let mut numbered_names = names.faces.as_ref().clone();
+        let mut numbered_info = names.info.clone();
+        numbered_names[back_idx] = "F2:side:c1#1".into();
+        numbered_info[back_idx].former = None;
+        numbered_names[stripe_faces[0].0] = "F2:side:c1#2".into();
+        numbered_info[stripe_faces[0].0].former = None;
+        numbered_names[stripe_faces[1].0] = "F2:side:c1#3".into();
+        numbered_info[stripe_faces[1].0].former = None;
+        let mut numbered_body = body.clone();
+        numbered_body.names =
+            crate::naming::NameCell::saved(std::sync::Arc::new(crate::history_names::Names::new(numbered_names, numbered_info)), Some(4));
+        let mut numbered_doc = doc.clone();
+        numbered_doc.appearances.faces = vec![
+            FaceLook {
+                body: body.name.clone(),
+                point: stripe_faces[0].3,
+                look: stripe_look.clone(),
+                name: Some("F2:side:c1#2".into()),
+                strict_name: false,
+                certificate: None,
+            },
+            FaceLook {
+                body: body.name.clone(),
+                point: stripe_faces[1].3,
+                look: stripe_look.clone(),
+                name: Some("F2:side:c1#3".into()),
+                strict_name: false,
+                certificate: None,
+            },
+        ];
+        let numbered_colors = numbered_doc.face_colors(&numbered_body);
+        assert_eq!(
+            numbered_colors.len(),
+            2,
+            "numbered split pieces #2 and #3 must not bleed onto unassigned #1 (idx={back_idx}), got {numbered_colors:?}"
+        );
+        assert!(numbered_colors.iter().all(|(i, _)| *i != back_idx));
+        // Now assign black to #1: #2 and #3 must keep their stripe appearance.
+        numbered_doc.appearances.faces.push(FaceLook {
+            body: body.name.clone(),
+            point: back_pt,
+            look: black_look.clone(),
+            name: Some("F2:side:c1#1".into()),
+            strict_name: false,
+            certificate: None,
+        });
+        let after_black = numbered_doc.face_colors(&numbered_body);
+        assert_eq!(after_black.len(), 3, "all 3 split faces should now have distinct overrides, got {after_black:?}");
+        assert!(after_black.iter().any(|(i, l)| *i == back_idx && l == &black_look), "face #1 must be black");
+        for &(idx, _, _, _) in &stripe_faces {
+            assert!(after_black.iter().any(|(i, l)| *i == idx && l == &stripe_look), "stripe face {idx} must keep #C8CCD0");
+        }
+
+        // Control: an appearance assigned to the original unsplit face (`F2:side:c1`, no `#k`
+        // or split role) still reaches all three split pieces.
+        let mut whole_doc = doc.clone();
+        whole_doc.appearances.faces = vec![FaceLook {
+            body: body.name.clone(),
+            point: back_pt,
+            look: stripe_look.clone(),
+            name: Some("F2:side:c1".into()),
+            strict_name: false,
+            certificate: None,
+        }];
+        let whole_colors = whole_doc.face_colors(&numbered_body);
+        assert_eq!(whole_colors.len(), 3, "whole-face override must still cover all 3 split pieces, got {whole_colors:?}");
+    }
     mod starter_pack {
         use crate::appearance::Look;
         use crate::appearance_pack::*;

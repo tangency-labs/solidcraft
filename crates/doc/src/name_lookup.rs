@@ -2966,10 +2966,13 @@ pub(crate) fn body_has_face_named(b: &ModelBody, name: &str) -> bool {
 }
 
 /// Whether a stored face name `name` targets only the specific split/fold piece(s) in `named`
-/// (not every piece sharing the face stem): either `name` itself carries a piece role
-/// (`names_split_piece`), or `name` is a legacy linked-piece synonym on a face whose current name
-/// carries a piece role (for assemblies saved before linked split/fold piece roles kept their
-/// prefix).
+/// (not every piece sharing the face stem):
+/// - `name` itself carries a split/fold piece role (`names_split_piece`),
+/// - `name` carries a numbered piece suffix (`#k`, e.g. `F2:side:c1#2`) that matched specific
+///   piece(s) in `named` (so painting one piece of a split face does not flood across shared edges
+///   onto unassigned sibling pieces, #34786), or
+/// - `name` is a legacy synonym or `former` name of a face whose current name carries a split/fold
+///   piece role.
 pub fn is_split_piece_match(b: &ModelBody, name: &str, named: &[usize]) -> bool {
     if crate::history_names::names_split_piece(name) {
         return true;
@@ -2980,6 +2983,9 @@ pub fn is_split_piece_match(b: &ModelBody, name: &str, named: &[usize]) -> bool 
     let (core, _) = crate::history_names::instance_suffix(name);
     if crate::piece_names::piece_parts(core).is_none() {
         return false;
+    }
+    if crate::piece_names::has_tie_number(core) {
+        return true;
     }
     let names = naming::names(b);
     is_split_piece_match_in(&names, name, named)
@@ -2996,9 +3002,12 @@ fn is_split_piece_match_in(names: &Names, name: &str, named: &[usize]) -> bool {
     if crate::piece_names::piece_parts(core).is_none() {
         return false;
     }
+    if crate::piece_names::has_tie_number(core) {
+        return true;
+    }
     named.iter().all(|&i| {
         names.faces.get(i).is_some_and(|live| crate::history_names::names_split_piece(live))
-            && names.info.get(i).is_some_and(|info| info.synonyms.iter().any(|s| s == name))
+            && names.info.get(i).is_some_and(|info| info.synonyms.iter().any(|s| s == name) || info.former.as_deref() == Some(name))
     })
 }
 
