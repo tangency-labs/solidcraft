@@ -51,9 +51,10 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
     // arcball_sensitivity (the Rounded Arcball orbit and its speed) are two more portable
     // Navigation preferences; 121 -> 122 because sketch_state_marks ((-) and (+) before sketch
     // names) is one more portable Sketch preference.
+    // 122 -> 123 because radial_tools adds one portable Navigation preference.
     assert_eq!(
         keys.len(),
-        122,
+        123,
         "include the repeated-shortcut preference, the browser scroll wheel preferences and the centred command search among the current portable settings"
     );
     for key in [
@@ -61,6 +62,7 @@ fn a_profile_holds_input_and_interface_settings_but_not_the_machine() {
         "maya_horizontal_zoom",
         "mouse_gestures",
         "radial_context_menu",
+        "radial_tools",
         "zoom_reverse",
         "theme",
         "theme_day",
@@ -881,6 +883,7 @@ fn profile_keys_cover_the_current_portable_preferences() {
         "project_options_dialog",
         "quick_measure",
         "radial_context_menu",
+        "radial_tools",
         "ribbon_click_ends_tool",
         "ribbon_help",
         "ribbon_icon_grid",
@@ -959,7 +962,8 @@ fn profile_keys_cover_the_current_portable_preferences() {
     // Touchscreen twist and its snap step add two portable Pen & Touch preferences.
     // Test change: two more portable keys, arcball_orbit and arcball_sensitivity (Rounded Arcball orbit).
     // Test change: one more portable key, sketch_state_marks ((-) and (+) before sketch names).
-    assert_eq!(expected.len(), 122);
+    // Test change: one more portable key, radial_tools (the radial menu tool lists).
+    assert_eq!(expected.len(), 123);
     assert_eq!(actual, expected);
 }
 
