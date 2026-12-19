@@ -69,6 +69,7 @@ impl Model {
             assert_eq!(**known, afresh, "refingerprint_shared: the parameters changed since the evaluation");
         }
         self.refingerprint_with(doc, keep, known);
+        self.keep_tail_pinned(doc, keep);
         self.mark_fingerprinted(doc);
         if proven && self.placement_local && invertible_placements(doc) {
             self.placement_inputs = Some(Inputs { document: doc.clone(), state: Arc::downgrade(&self.state()) });

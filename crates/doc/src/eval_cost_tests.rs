@@ -114,6 +114,8 @@ pub(crate) struct Counts {
     /// Bodies whose edges a blend's pick was measured against ([`super::edge_within_reach`],
     /// [`super::edge_through`]).
     pub edge_searches: usize,
+    /// Features a repin of the kept tail compared with the pinned design ([`super::Tail::repin`]).
+    pub tail_repins: usize,
 }
 
 thread_local! {
@@ -171,6 +173,7 @@ thread_local! {
             literal_reads: 0,
             refingerprint_values: 0,
             edge_searches: 0,
+            tail_repins: 0,
         })
     };
 }
@@ -395,6 +398,7 @@ pub(crate) fn add(delta: Counts) {
         literal_reads,
         refingerprint_values,
         edge_searches,
+        tail_repins,
     } = delta;
     count(|c| {
         c.moved += moved;
@@ -449,6 +453,7 @@ pub(crate) fn add(delta: Counts) {
         c.literal_reads += literal_reads;
         c.refingerprint_values += refingerprint_values;
         c.edge_searches += edge_searches;
+        c.tail_repins += tail_repins;
     });
 }
 
@@ -19557,6 +19562,294 @@ fn a_default_modelled_thread_builds_as_its_half_turn_flanks_do() {
             assert!((joined - pieces).abs() <= 1e-9 * pieces.abs(), "{designation} internal {internal}: continuous {joined}, half turns {pieces}");
         }
     }
+}
+
+/// #27041: a feature added to a design of n features walks that one feature alone. The walk of
+/// the n before it found each one unchanged, and cost more with every feature, so a session of
+/// n commands grew as n squared. Every step ends as a fresh evaluation of the design does, and
+/// what can change an earlier feature walks the whole design again: an edit of the first box, and
+/// a construction plane (a fingerprint reads constructions by name across the design). On the old
+/// evaluation `last_walked` is the design's length each time.
+#[test]
+fn a_feature_added_after_an_unchanged_design_walks_that_feature_alone() {
+    let mut doc = boxes("walk", 6, 5.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 6, "the first evaluation walks the design");
+    for k in 6..10 {
+        let x = 20.0 * k as f64;
+        let b = serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+        model.evaluate(&doc);
+        assert_eq!(model.last_walked, 1, "box {k}: only the new feature is walked");
+        assert_as_fresh(&model, &doc, &format!("box {k} added"));
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 0, "nothing changed: nothing is walked");
+    edit_first_box(&mut doc, 0);
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 10, "an edit of the first box walks the design");
+    assert_as_fresh(&model, &doc, "first box edited");
+    let plane =
+        serde_json::json!({"type": "construction_plane", "plane": {"type": "offset", "base": {"type": "origin", "name": "XY"}, "distance": "4"}});
+    doc.add_feature(serde_json::from_value(plane).unwrap(), None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 11, "a construction added walks the design");
+    assert_as_fresh(&model, &doc, "construction plane added");
+}
+
+/// #27041: features added one by one after an unchanged design keep a whole model in the cache
+/// only once per `RESUMED_CHECKPOINT` features, not one per command: 40 boxes added after 6 store
+/// one whole model (the one at feature 32), where the old evaluation stored 40, each a copy of
+/// every body. Going back to an earlier design (as an undo does) still gives the result of a
+/// fresh evaluation, built again from the nearest kept model.
+#[test]
+fn features_added_one_by_one_keep_a_whole_model_once_per_checkpoint() {
+    let mut doc = boxes("checkpoint", 6, 5.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert_eq!(model.cache.lock().unwrap().len(), 6, "the first evaluation keeps each feature's model");
+    let mut earlier = Vec::new();
+    for k in 6..46 {
+        let x = 20.0 * k as f64;
+        let b = serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+        model.evaluate(&doc);
+        assert_eq!(model.last_walked, 1, "box {k}: only the new feature is walked");
+        if k == 20 || k == 35 {
+            earlier.push(doc.clone());
+        }
+    }
+    assert_eq!(model.cache.lock().unwrap().len(), 7, "40 added boxes keep one whole model, at the checkpoint");
+    assert_as_fresh(&model, &doc, "46 boxes");
+    for back in &earlier {
+        model.evaluate(back);
+        assert_as_fresh(&model, back, &format!("back to {} features", back.features.len()));
+    }
+}
+
+/// #27041: what can change an earlier result is never skipped by resuming after it. A Through
+/// All cut whose distance names `later` before it exists keeps the positive side; once `later`
+/// is defined as -5 mm the cut takes the negative side, as a fresh evaluation does, so the
+/// resume compares every name the features read, the undefined ones included, not only the
+/// values they had. A box joined to the bodies before it builds on them, so it walks the design
+/// too. On the old check (each saved value unchanged) the first case resumed with the cut on the
+/// wrong side, and the joined box walked one feature.
+#[test]
+fn a_new_value_an_earlier_feature_reads_or_a_feature_built_on_it_walks_the_design() {
+    let mut doc = Document::new("reach-back");
+    let block = doc
+        .add_feature(
+            FeatureKind::Box {
+                corner: point_expr(Vec3::new(0.0, -5.0, 0.0)),
+                length: "30".into(),
+                width: "20".into(),
+                height: "20".into(),
+                operation: Operation::NewBody,
+                centred: false,
+                turn: None,
+            },
+            Some("Block"),
+        )
+        .unwrap();
+    doc.feature_mut(block).unwrap().body_names = vec!["Block".into()];
+    let mut sk = solidcraft_sketch::Sketch::new();
+    // Plane::XZ: y in [-15, -5] is z in [5, 15]; the block spans y from -5 to 15.
+    let p0 = sk.add_point(Vec2::new(5.0, -15.0), None).unwrap();
+    let p1 = sk.add_point(Vec2::new(11.0, -15.0), None).unwrap();
+    let p2 = sk.add_point(Vec2::new(11.0, -5.0), None).unwrap();
+    let p3 = sk.add_point(Vec2::new(5.0, -5.0), None).unwrap();
+    for (a, b) in [(p0, p1), (p1, p2), (p2, p3), (p3, p0)] {
+        sk.add_curve(solidcraft_sketch::CurveKind::Line { a, b }, None).unwrap();
+    }
+    let sketch = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XZ".into() }, sketch: sk }, Some("Sk")).unwrap();
+    let extent: Extent = serde_json::from_value(serde_json::json!({"distance": "later", "direction": "positive", "through_all": true})).unwrap();
+    doc.add_feature(
+        FeatureKind::Extrude {
+            sketch: SketchId(sketch),
+            profiles: ProfileSel::All,
+            extent,
+            operation: Operation::Cut,
+            targets: vec![],
+            target_features: vec![],
+            thin: None,
+        },
+        Some("Cut"),
+    )
+    .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert!(model.results.iter().all(|r| r.error.is_none()), "the cut with `later` undefined builds");
+    doc.set_param("later", "-5 mm", None, None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 3, "`later` now has a value the cut reads: the design is walked");
+    assert_as_fresh(&model, &doc, "`later` defined");
+    let joined = serde_json::json!({"type": "box", "corner": [25.0, 0.0, 0.0], "length": "10", "width": "10", "height": "10", "operation": "join"});
+    doc.add_feature(serde_json::from_value(joined).unwrap(), None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 4, "a box joined to the block builds on it: the design is walked");
+    assert_as_fresh(&model, &doc, "joined box added");
+}
+
+/// #27041: an unnamed box, whose body name the command pins once it is made, keeps the resume
+/// for the next box. The pin writes into the feature the name the evaluation gave its body, so it
+/// builds nothing differently; `refingerprint_shared` gives the results their new fingerprints,
+/// and the tail takes both. Before, the tail still held the feature as it was before the pin, so
+/// every box after an unnamed one walked the whole design.
+#[test]
+fn a_box_added_after_one_whose_name_was_pinned_walks_that_box_alone() {
+    let mut doc = boxes("pinned", 5, 5.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    for k in 5..8 {
+        let x = 20.0 * k as f64;
+        let b = serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+        let id = doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+        model.evaluate(&doc);
+        assert_eq!(model.last_walked, 1, "box {k}: only the new box is walked");
+        let made = model.state().bodies.iter().find(|b| b.feature == id).unwrap().name.clone();
+        doc.feature_mut(id).unwrap().body_names = vec![made];
+        model.refingerprint_shared(&Arc::new(doc.clone()), 0);
+        assert_as_fresh(&model, &doc, &format!("box {k} pinned"));
+    }
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 0, "the pinned design is the one evaluated: nothing is walked");
+}
+
+/// #27041: pinning the newest box's name, as every command does, repins the kept tail from the
+/// first renamed feature on: the boxes before it are proven unchanged ([`Model::pinned_prefix`]),
+/// so they are not compared again. Before, each pin compared every feature of the design, which
+/// over a script of appended boxes is quadratic. A preview copy of the model, which shares the
+/// tail, still resumes after it and walks the new box alone.
+#[test]
+fn pinning_the_newest_box_repins_the_tail_from_that_box_on() {
+    let mut doc = boxes("repin", 5, 5.0);
+    let mut model = Model::new();
+    model.evaluate_shared(&Arc::new(doc.clone()));
+    for k in 5..9 {
+        let x = 20.0 * k as f64;
+        let b = serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+        let id = doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+        let before = Arc::new(doc.clone());
+        model.evaluate_shared(&before);
+        assert_eq!(model.last_walked, 1, "box {k}: only the new box is walked");
+        let made = model.state().bodies.iter().find(|b| b.feature == id).unwrap().name.clone();
+        doc.feature_mut(id).unwrap().body_names = vec![made];
+        let keep = model.pinned_prefix(&before, &[id]);
+        assert_eq!(keep, k, "box {k}: the boxes before the new one are proven unchanged");
+        let repinned = counted(|| model.refingerprint_shared(&Arc::new(doc.clone()), keep));
+        assert_eq!(repinned.tail_repins, 1, "box {k}: only the new box is compared");
+        assert_as_fresh(&model, &doc, &format!("box {k} pinned"));
+    }
+    // A copy shares the tail: it resumes after it, and so does the model after it.
+    let b = serde_json::json!({"type": "box", "corner": [200.0, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+    doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+    let mut copy = model.clone();
+    copy.evaluate(&doc);
+    assert_eq!(copy.last_walked, 1, "the copy walks the new box alone");
+    assert_as_fresh(&copy, &doc, "copy");
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 1, "the model, after its copy, walks the new box alone");
+    assert_as_fresh(&model, &doc, "model after copy");
+}
+
+/// #27041: a design with text parameters resumes a repeated evaluation, and walks the design
+/// when a text changes or a feature is added. A text built from parameters can read a value no
+/// feature names, so with text parameters every value must be as it was, compared by value: each
+/// evaluation works the values out into a new map, so comparing the maps' addresses (as the
+/// first version did) never resumed at all.
+#[test]
+fn a_design_with_text_parameters_resumes_only_while_every_value_and_text_stands() {
+    let mut doc = boxes("texts", 4, 5.0);
+    doc.set_text_param("Label", "A", None).unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 0, "the same design again: nothing is walked");
+    doc.set_text_param("Label", "B", None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 4, "a text changed: the design is walked");
+    assert_as_fresh(&model, &doc, "text changed");
+    let b = serde_json::json!({"type": "box", "corner": [100.0, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+    doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 5, "a feature added beside text parameters: the design is walked");
+    assert_as_fresh(&model, &doc, "box added beside texts");
+}
+
+/// #27041: a box added with the id a suppressed Pattern names walks the design. The Pattern's
+/// fingerprint reads its sources whether or not it is suppressed, so the box changes it: a resume
+/// would keep the Pattern's old fingerprint (the debug check below stops on it). A box with any
+/// other id still resumes, walking only itself.
+#[test]
+fn a_box_added_with_an_id_an_earlier_feature_names_walks_the_design() {
+    let mut doc = boxes("named", 3, 5.0);
+    let first = doc.features[0].id;
+    let pattern = doc.add_feature(pattern_along_x(first), None).unwrap();
+    let ahead = doc.next_model_id() + 1;
+    let f = doc.feature_mut(pattern).unwrap();
+    f.kind = pattern_along_x(ahead);
+    f.suppressed = true;
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let b = serde_json::json!({"type": "box", "corner": [100.0, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+    let other = doc.add_feature(serde_json::from_value(b.clone()).unwrap(), None).unwrap();
+    assert_ne!(other, ahead, "the first box takes another id");
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 1, "a box no feature names: only it is walked");
+    assert_as_fresh(&model, &doc, "unnamed box");
+    let named = doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+    assert_eq!(named, ahead, "the second box takes the id the Pattern names");
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, doc.features.len(), "a box the Pattern names: the design is walked");
+    assert_as_fresh(&model, &doc, "named box");
+}
+
+/// #27041: an evaluation cancelled while it opens keeps no tail. Its skipped rows carry no error
+/// and no stale mark, so without the check a box added next would resume after rows that were
+/// never built and leave them empty. Here the whole pass is cancelled before it starts: the next
+/// evaluation must walk every feature and match a fresh one.
+#[test]
+fn an_evaluation_cancelled_while_opening_keeps_no_tail() {
+    let mut doc = boxes("cancelled", 3, 5.0);
+    let mut model = Model::new();
+    let progress = std::sync::Arc::new(crate::progress::Progress::default());
+    progress.cancel();
+    crate::progress::watch(progress, || model.evaluate(&doc));
+    assert!(model.tail.is_none(), "a cancelled pass keeps no tail");
+    let b = serde_json::json!({"type": "box", "corner": [100.0, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+    doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, doc.features.len(), "the design is walked again");
+    assert_as_fresh(&model, &doc, "after a cancelled pass");
+}
+
+/// #27041: a name a pin reserves is not given to the next new body of a resumed evaluation.
+/// The design's reservations are where a walk starts its names from; when a pin adds one (the
+/// counted `BodyN` it made), the tail takes it too. Here the name the next box would get is
+/// reserved with the pin: the box must take another name, as a fresh evaluation gives it.
+#[test]
+fn a_name_reserved_with_a_pin_is_not_given_by_a_resumed_evaluation() {
+    let mut doc = boxes("reserved", 4, 5.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let b = serde_json::json!({"type": "box", "corner": [100.0, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+    let id = doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+    let mut ahead = Model::new();
+    ahead.evaluate(&doc);
+    let would_take = ahead.state().bodies.iter().find(|b| b.feature == id).unwrap().name.clone();
+    let added = doc.features.pop().unwrap();
+    let last = doc.features.last().unwrap().id;
+    let made = model.state().bodies.iter().find(|b| b.feature == last).unwrap().name.clone();
+    doc.feature_mut(last).unwrap().body_names = vec![made];
+    doc.reserved_body_names.insert(would_take.clone());
+    model.refingerprint_shared(&Arc::new(doc.clone()), 0);
+    doc.features.push(added);
+    model.evaluate(&doc);
+    assert_eq!(model.last_walked, 1, "the box is added after the pinned design");
+    let took = model.state().bodies.iter().find(|b| b.feature == id).unwrap().name.clone();
+    assert_ne!(took, would_take, "the reserved name is not given again");
+    assert_as_fresh(&model, &doc, "box added after a reserved name");
 }
 
 /// #33792: a joint drive built every modelled thread of a design again though none of them read

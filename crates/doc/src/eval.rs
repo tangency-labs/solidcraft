@@ -3794,6 +3794,9 @@ fn pinned_ancestor_bytes(state: &ModelState) -> usize {
     bytes
 }
 
+/// In a pass resumed after a tail, a whole state is cached once per this many features (#27041).
+const RESUMED_CHECKPOINT: usize = 32;
+
 impl CacheEntry {
     /// Stores the entry in `cache`, and its whole result in `kept`.
     fn put(self, cache: &std::sync::Mutex<EvalCache>, kept: &KeptSlot) {
@@ -4348,6 +4351,12 @@ pub struct Model {
     empty: Arc<ModelState>,
     /// Features recomputed by the last `evaluate`.
     pub last_recomputed: usize,
+    /// Features the last `evaluate` walked: every feature of the design, or those after the
+    /// unchanged start it resumed after ([`Tail`], #27041).
+    pub last_walked: usize,
+    /// Where the last evaluation ended, for the next one to resume after while the design's start
+    /// is as it was ([`Tail`]).
+    tail: Option<Arc<Tail>>,
     /// Features recomputed by every `evaluate` of this model (and of the model it was copied
     /// from) so far.
     pub recomputed: usize,
@@ -5857,14 +5866,286 @@ impl DrivenStep {
 /// Whether two driven tables are the same to the bit: `-0.0` is not `0.0` here, as the
 /// contexts hash the values' bits.
 fn same_driven_tables(a: &DrivenTables, b: &DrivenTables) -> bool {
-    let same_value = |x: &Value, y: &Value| x.v.to_bits() == y.v.to_bits() && (x.len, x.ang, x.mass) == (y.len, y.ang, y.mass);
-    a.1 == b.1 && a.0.len() == b.0.len() && a.0.iter().zip(&b.0).all(|((n, x), (m, y))| n == m && same_value(x, y))
+    a.1 == b.1 && a.0.len() == b.0.len() && a.0.iter().zip(&b.0).all(|((n, x), (m, y))| n == m && same_value_bits(x, y))
+}
+
+/// Whether two maps of values hold the same names with the same values to the bit: a text built
+/// from parameters can read a name no feature reads, so a design with text parameters resumes only
+/// when every value is as it was.
+fn same_values(a: &BTreeMap<String, Value>, b: &BTreeMap<String, Value>) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|((n, x), (m, y))| n == m && same_value_bits(x, y))
+}
+
+/// Whether two values are the same to the bit, with the same unit powers: `-0.0` is not `0.0`,
+/// as a fingerprint hashes a value's bits.
+fn same_value_bits(x: &Value, y: &Value) -> bool {
+    x.v.to_bits() == y.v.to_bits() && (x.len, x.ang, x.mass) == (y.len, y.ang, y.mass)
 }
 
 /// Indices of construction features in `doc.features`, computed once per pass so
 /// [`construct_digest`] never rescans the full timeline for every feature.
 fn construction_indices(doc: &Document) -> Vec<usize> {
     doc.features.iter().enumerate().filter_map(|(i, f)| f.kind.is_construction().then_some(i)).collect()
+}
+
+/// Where an evaluation ended, for the next one to go on from (#27041). Adding a feature to a
+/// design of n features otherwise walks all n again: each one's fingerprint is written out and
+/// hashed, its placement read and its result compared, only to find every one of them as it was,
+/// so each command cost grew with the design and a session of n commands grew as n squared.
+///
+/// The next evaluation resumes after the first `features.len()` features, with the loop's state
+/// as this one left it, only while that walk could find nothing else: the same features and
+/// design context (parameters, units, sheet and plastic rules, components, occurrences, reserved
+/// names, imported files), the results still the ones this evaluation made and all of them
+/// current, no feature behind the history marker, no driven dimension or captured position, and
+/// no construction among the features after them (a feature's fingerprint reads constructions
+/// by name across the whole design, so a new one can change an earlier fingerprint). Anything
+/// else walks the whole design as before.
+///
+/// A copy of the model shares the tail; whichever evaluates or repins it first takes a copy of it
+/// (its features and keys; the states are shared), so neither walks the whole design for it.
+#[derive(Clone)]
+struct Tail {
+    features: Vec<Feature>,
+    rest: DesignRest,
+    context: u64,
+    /// The parameter values the features were evaluated with: the context leaves them out, as
+    /// each feature's fingerprint reads the ones it uses ([`param_names`]).
+    vals: Arc<BTreeMap<String, Value>>,
+    /// Every name the features read ([`param_names`]): each must have the same value now, to the
+    /// bit, or be as undefined as it was, since a fingerprint hashes the bits of each value (or
+    /// its absence). A
+    /// name none of them reads, such as the dimensions of a feature added after them, may come.
+    names_read: std::collections::BTreeSet<String>,
+    /// The feature ids and feature names the features refer to ([`FeatureKind::referenced_features`],
+    /// [`FeatureKind::referenced_feature_names`]), a suppressed one's included: a feature added
+    /// with one of them is read by an earlier feature's fingerprint, so the design is walked.
+    ids_named: std::collections::BTreeSet<u64>,
+    features_named: std::collections::BTreeSet<String>,
+    certify: u64,
+    imports: Option<u64>,
+    /// Each result's feature, fingerprint and state, as this evaluation left them.
+    results: Vec<(u64, u64, Arc<ModelState>)>,
+    state: Arc<ModelState>,
+    reserved: std::collections::BTreeSet<String>,
+    prev_fp: u64,
+    poses: std::collections::HashMap<u64, u64>,
+    component_keys: std::collections::HashMap<u64, u64>,
+    before_states: SourceStates,
+}
+
+impl std::fmt::Debug for Tail {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Tail").field("features", &self.features.len()).finish_non_exhaustive()
+    }
+}
+
+impl Tail {
+    /// Takes `doc`'s features in place of this tail's where they differ only by pinned body
+    /// names, and `results`' fingerprints ([`Model::keep_tail_pinned`]). False when anything else
+    /// differs.
+    fn repin(&mut self, doc: &Document, results: &[FeatureResult], keep: usize) -> bool {
+        if doc.features.len() != self.features.len() || results.len() != self.results.len() {
+            return false;
+        }
+        // The first `keep` features are unchanged and their results keep their fingerprints
+        // ([`Model::pinned_prefix`]): only the rest are compared and given theirs.
+        #[cfg(test)]
+        cost_tests::count(|c| c.tail_repins += self.features.len().saturating_sub(keep));
+        for (kept, f) in self.features.iter_mut().zip(&doc.features).skip(keep) {
+            if kept != f {
+                let mut pinned = kept.clone();
+                pinned.body_names.clone_from(&f.body_names);
+                if pinned != *f {
+                    return false;
+                }
+                *kept = pinned;
+            }
+        }
+        for ((id, fp, _), r) in self.results.iter_mut().zip(results).skip(keep) {
+            if *id != r.id {
+                return false;
+            }
+            *fp = r.fingerprint;
+        }
+        if let Some(last) = results.last() {
+            self.prev_fp = last.fingerprint;
+        }
+        // A pin can reserve the counted name it made (`BodyN`): a walk starts from the design's
+        // reservations, so the tail takes them too, and no new body is given that name.
+        self.reserved.extend(doc.reserved_body_names.iter().cloned());
+        self.rest = DesignRest::of(doc);
+        true
+    }
+
+    /// Whether an evaluation of `doc` in `context` (`certify`, `imports`) may resume after this
+    /// tail, with `results` the model's results now.
+    fn fits(
+        &self,
+        doc: &Document,
+        (context, vals, certify, imports): (u64, &Arc<BTreeMap<String, Value>>, u64, Option<u64>),
+        results: &[FeatureResult],
+        fast_only: bool,
+    ) -> bool {
+        let n = self.features.len();
+        imports.is_some()
+            && (Arc::ptr_eq(&self.vals, vals)
+                || self.names_read.iter().all(|name| match (self.vals.get(name), vals.get(name)) {
+                    (Some(was), Some(is)) => same_value_bits(was, is),
+                    (was, is) => was.is_none() && is.is_none(),
+                }))
+            && self.imports == imports
+            && self.context == context
+            && self.certify == certify
+            && results.len() == n
+            && doc.marker.is_none_or(|m| m >= doc.features.len())
+            && doc.features.get(..n).is_some_and(|start| start == self.features.as_slice())
+            && appended_alone(doc, n)
+            && doc.features.iter().skip(n).all(|f| !self.ids_named.contains(&f.id) && !self.features_named.contains(&f.name))
+            && (doc.text_params.is_empty() || (doc.features.len() == n && same_values(&self.vals, vals)))
+            && self.rest.is_of(doc)
+            && results.iter().zip(&self.results).all(|(r, (id, fp, state))| {
+                r.id == *id
+                    && r.fingerprint == *fp
+                    && Arc::ptr_eq(&r.state, state)
+                    && r.error.is_none()
+                    && !r.stale
+                    && !r.unkept
+                    && !(r.unretried && !fast_only)
+            })
+    }
+}
+
+/// Whether the features of `doc` from `n` on are ones no feature before them reads (#27041), so
+/// the results before them stand: a new body made alone (a box, sphere, torus or cylinder with no
+/// reference to the model) or an in-place Move by translation or about a fixed axis: the features
+/// [`placement_reuse`]'s `local_geometry` also takes as reading no body, so a placed Mirror's copy
+/// stays shown only (a cone is not among them, so it walks the design). Any
+/// other feature can reach back: a construction is read by name across the design, a Rotate
+/// Member turns its frame member, a Transform Face can rename the pieces of an earlier legacy
+/// split, a Cut on a placed Mirror's copy makes the Mirror build it, and a Mirror or Pattern
+/// changes the Moves before it. A Move also builds on its bodies, so it is taken only when no
+/// Mirror, Pattern, split or frame member comes before it.
+fn appended_alone(doc: &Document, n: usize) -> bool {
+    let mut moves = false;
+    for f in doc.features.iter().skip(n) {
+        // Names kept for its faces or edges tie a feature to the model, as `local_geometry` takes it.
+        let attached = !f.face_names.is_empty() || !f.edge_names.is_empty() || !f.edge_refs.is_empty();
+        let alone = !attached
+            && match &f.kind {
+                FeatureKind::Box { operation, .. } | FeatureKind::Sphere { operation, .. } | FeatureKind::Torus { operation, .. } => {
+                    *operation == crate::Operation::NewBody
+                }
+                FeatureKind::Cylinder { operation, references, .. } => *operation == crate::Operation::NewBody && references.is_empty(),
+                FeatureKind::Move { copy: false, rotate_about: None, carry, leave, .. } if carry.is_empty() && leave.is_empty() => {
+                    moves = true;
+                    true
+                }
+                _ => false,
+            };
+        if !alone {
+            return false;
+        }
+    }
+    !moves
+        || !doc.features.iter().take(n).any(|f| {
+            matches!(
+                f.kind,
+                FeatureKind::Mirror { .. }
+                    | FeatureKind::Pattern { .. }
+                    | FeatureKind::Split { .. }
+                    | FeatureKind::SplitFace { .. }
+                    | FeatureKind::FrameMember { .. }
+                    | FeatureKind::FrameMemberTurn { .. }
+            )
+        })
+}
+
+/// The parts of a design other than its features and parameters that the evaluation reads
+/// (#27041): a [`Tail`] is resumed after only while each is as it was. The debug builds' check
+/// of every fingerprint it skips ([`Model::evaluate`]) finds one left out here.
+#[derive(Clone, Debug, PartialEq)]
+struct DesignRest {
+    units: String,
+    certify_geometry: bool,
+    reserved_body_names: std::collections::BTreeSet<String>,
+    first_box_picks: std::collections::BTreeSet<u64>,
+    components: Vec<crate::Component>,
+    occurrences: Vec<crate::Occurrence>,
+    assembly: crate::joints::Assembly,
+    cable_routes: Vec<crate::routes::CableRoute>,
+    sheet: crate::sheet::SheetSettings,
+    plastic: crate::plastic::PlasticSettings,
+    links: BTreeMap<u64, crate::DesignLink>,
+    canvases: Vec<crate::canvas::Canvas>,
+    body_components: BTreeMap<String, u64>,
+    body_offsets: BTreeMap<String, crate::Mat>,
+    text_params: Vec<crate::text_params::TextParam>,
+}
+
+impl DesignRest {
+    fn of(doc: &Document) -> Self {
+        DesignRest {
+            units: doc.units.clone(),
+            certify_geometry: doc.certify_geometry,
+            reserved_body_names: doc.reserved_body_names.clone(),
+            first_box_picks: doc.first_box_picks.clone(),
+            components: doc.components.clone(),
+            occurrences: doc.occurrences.clone(),
+            assembly: doc.assembly.clone(),
+            cable_routes: doc.cable_routes.clone(),
+            sheet: doc.sheet.clone(),
+            plastic: doc.plastic.clone(),
+            links: doc.links.clone(),
+            canvases: doc.canvases.clone(),
+            body_components: doc.body_components.clone(),
+            body_offsets: doc.body_offsets.clone(),
+            text_params: doc.text_params.clone(),
+        }
+    }
+
+    fn is_of(&self, doc: &Document) -> bool {
+        self.units == doc.units
+            && self.certify_geometry == doc.certify_geometry
+            && self.reserved_body_names == doc.reserved_body_names
+            && self.first_box_picks == doc.first_box_picks
+            && self.components == doc.components
+            && self.occurrences == doc.occurrences
+            && self.assembly == doc.assembly
+            && self.cable_routes == doc.cable_routes
+            && self.sheet == doc.sheet
+            && self.plastic == doc.plastic
+            && self.links == doc.links
+            && self.canvases == doc.canvases
+            && self.body_components == doc.body_components
+            && self.body_offsets == doc.body_offsets
+            && self.text_params == doc.text_params
+    }
+}
+
+impl ImportDigests {
+    /// One digest of every imported file's content and heal as fingerprints read them, or none
+    /// when a mesh import is among them (its digests are not summed here).
+    fn resume_key(&self) -> Option<u64> {
+        if !self.meshes.is_empty() {
+            return None;
+        }
+        let mut steps: Vec<_> = self.steps.iter().map(|(&id, (_, digest, occurrence))| (id, *digest, *occurrence)).collect();
+        steps.sort_unstable();
+        let mut records: Vec<_> = self.records.iter().map(|(&id, (_, digest))| (id, *digest)).collect();
+        records.sort_unstable();
+        let mut heals: Vec<_> = self.heals.iter().map(|(&id, (digest, _))| (id, *digest)).collect();
+        heals.sort_unstable();
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        (steps, records, heals, self.heal_off).hash(&mut h);
+        Some(h.finish())
+    }
+}
+
+/// Whether an evaluation of `doc` can leave a [`Tail`] to resume after: with the cache on, no
+/// driven dimension, no captured position (`no_stepper`) and no feature behind the marker.
+fn reuse_ok(no_cache: bool, has_driven: bool, no_stepper: bool, doc: &Document) -> bool {
+    !no_cache && !has_driven && no_stepper && doc.marker.is_none_or(|m| m >= doc.features.len())
 }
 
 /// A feature's fingerprint in the chain after `prev`: its own inputs, where it is placed, and
@@ -11656,6 +11937,46 @@ impl Model {
         let mut let_go: Vec<(usize, kernel::KernelForms)> = Vec::new();
         // The last step's values with driven dimensions, taken again while its tables hold.
         let mut driven_step: Option<DrivenStep> = None;
+        // The start of the design the last evaluation ended with, unchanged: the walk goes on
+        // after it, from the loop's state there ([`Tail`]).
+        let imports_key = self.import_digests.resume_key();
+        let tail = self.tail.take().filter(|t| {
+            reuse
+                && !has_driven
+                && stepper.is_none()
+                && carried.is_none()
+                && watched.hold_limit() >= t.features.len()
+                && t.fits(doc, (base_ctx, &base_vals, certify, imports_key), &self.results, self.preview == PreviewRigor::FastOnly)
+        });
+        let mut tail_features = Vec::new();
+        let mut names_read = None;
+        let mut named = None;
+        // A tail shared with a copy of this model is copied: both resume after it.
+        if let Some(t) = tail.map(|t| Arc::try_unwrap(t).unwrap_or_else(|t| (*t).clone())) {
+            start = t.features.len();
+            state = t.state;
+            reserved = t.reserved;
+            prev_fp = t.prev_fp;
+            poses = t.poses;
+            component_keys = t.component_keys;
+            before_states = t.before_states;
+            out.extend(self.results.iter().cloned());
+            tail_features = t.features;
+            names_read = Some(t.names_read);
+            named = Some((t.ids_named, t.features_named));
+            // Debug builds walk the start again for its fingerprints: each must be the one its
+            // result holds, or the resume skipped a change.
+            if cfg!(debug_assertions) {
+                let mut prev = 0;
+                for (f, r) in doc.features.iter().zip(&out) {
+                    let before = before_states.get(&f.id).cloned();
+                    prev = chain_fingerprint(doc, &base_vals, f, prev, false, &self.import_digests, before.as_deref(), &constructions, &components);
+                    debug_assert_eq!(prev, r.fingerprint, "#27041: feature {} would not be reused", f.name);
+                }
+            }
+        }
+        let resumed_at = start;
+        let mut walked = 0;
         'pass: loop {
             if let Some(refused) = back.take() {
                 let s = refused.saved;
@@ -11685,6 +12006,7 @@ impl Model {
                 }
             }
             for (i, f) in doc.features.iter().enumerate().skip(start) {
+                walked += 1;
                 if let Some(outcome) = checks.settle(false, &self.cache, &self.kept) {
                     match outcome {
                         overlap::Settlement::Refused(refused) => {
@@ -11811,7 +12133,10 @@ impl Model {
                         lost_projections: None,
                         ms: 0.0,
                         skipped: true,
-                        stale: false,
+                        // A row a Cancel skipped was never built: stale, so neither the next
+                        // evaluation's reuse nor a resumed tail takes it as current. Suppressed and
+                        // rolled-back rows stay reusable.
+                        stale: cancelled,
                         fingerprint: fp,
                         results: Some(kernel::result_versions::Used::default()),
                         unkept: false,
@@ -12620,8 +12945,13 @@ impl Model {
                         reads.zip(change).map(|((k, _), change)| (relative.unwrap_or(*k), CachedEval { unchecked: None, ..whole.with(change) }));
                     // Replay costs no whole-model store. An ahead run still keeps its result and
                     // charges the bodies it adds against that run's separate memory budget.
-                    let entry =
-                        CacheEntry { key: key.whole, feature: f.id, bytes: state.added_bytes(&before), cache_whole: !replayed, whole, change };
+                    // A pass resumed after a tail (#27041) keeps a whole state only every
+                    // `RESUMED_CHECKPOINT` features: the tail holds the last one, and a later
+                    // walk from an earlier state builds at most that many features again, instead
+                    // of every command copying and measuring every body for the cache.
+                    let cache_whole = !replayed && (resumed_at == 0 || i % RESUMED_CHECKPOINT == RESUMED_CHECKPOINT - 1);
+                    let bytes = if cache_whole || self.kept.0.is_some() { state.added_bytes(&before) } else { 0 };
+                    let entry = CacheEntry { key: key.whole, feature: f.id, bytes, cache_whole, whole, change };
                     // Held while a check before it, or its own, runs.
                     checks.store(i, entry, &self.cache, &self.kept);
                 }
@@ -12726,6 +13056,44 @@ impl Model {
         if !eligible {
             self.placement_diffs = placement_reuse::Diffs::default();
         }
+        let resumable = reuse_ok(self.no_cache, has_driven, stepper.is_none(), doc)
+            && imports_key.is_some()
+            && moved.is_empty()
+            && failed.is_empty()
+            && cancelled_from.is_none()
+            && out.iter().all(|r| r.error.is_none() && !r.stale && !r.unkept);
+        self.tail = resumable.then(|| {
+            // The features of the start resumed after are kept; only the ones after are copied.
+            let mut features = tail_features;
+            features.truncate(resumed_at);
+            let mut names_read = names_read.unwrap_or_default();
+            let (mut ids_named, mut features_named) = named.unwrap_or_default();
+            for f in doc.features.iter().skip(features.len()) {
+                names_read.extend(param_names(f));
+                ids_named.extend(f.kind.referenced_features());
+                features_named.extend(f.kind.referenced_feature_names());
+            }
+            features.extend(doc.features.iter().skip(features.len()).cloned());
+            Arc::new(Tail {
+                features,
+                names_read,
+                ids_named,
+                features_named,
+                rest: DesignRest::of(doc),
+                context: base_ctx,
+                vals: base_vals.clone(),
+                certify,
+                imports: imports_key,
+                results: out.iter().map(|r| (r.id, r.fingerprint, r.state.clone())).collect(),
+                state: state.clone(),
+                reserved: reserved.clone(),
+                prev_fp,
+                poses: poses.clone(),
+                component_keys: component_keys.clone(),
+                before_states: std::mem::take(&mut before_states),
+            })
+        });
+        self.last_walked = walked;
         self.poses = poses;
         self.component_keys = component_keys;
         self.results = out;
@@ -13684,6 +14052,16 @@ impl Model {
             {
                 s.advance(&mut resolved_joints, vals, f, &prev_state, &before);
             }
+        }
+    }
+
+    /// Keeps the tail ([`Tail`]) for `doc` after the command pinned the body names this
+    /// evaluation made (#27041): the pins build nothing differently, so the tail takes the pinned
+    /// features and the results' new fingerprints. Anything else changed drops it.
+    fn keep_tail_pinned(&mut self, doc: &Document, keep: usize) {
+        let kept = self.tail.as_mut().map(Arc::make_mut).is_some_and(|t| t.repin(doc, &self.results, keep));
+        if !kept {
+            self.tail = None;
         }
     }
 
