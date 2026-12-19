@@ -697,6 +697,7 @@ fn link_source_needs_params(src: &LinkSource) -> bool {
             | LinkSource::Vertex { .. }
             | LinkSource::OnSurface { .. }
             | LinkSource::Iso { .. }
+            | LinkSource::Helix { .. }
             | LinkSource::Spun { .. }
             | LinkSource::Origin
     )
@@ -867,6 +868,7 @@ fn rename_link_body(source: &mut LinkSource, renames: &std::collections::HashMap
         | LinkSource::Vertex { body, .. }
         | LinkSource::OnSurface { body, .. }
         | LinkSource::Iso { body, .. }
+        | LinkSource::Helix { body, .. }
         | LinkSource::Spun { body, .. } => {
             if let Some(new) = renames.get(body.as_str()) {
                 body.clone_from(new);

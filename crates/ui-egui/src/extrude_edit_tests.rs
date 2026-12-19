@@ -930,6 +930,7 @@ fn a_touch_press_on_the_extrude_arrow_stem_drags_it() {
 
 /// A finger, or a pen that can't hover, drags the arrow from its stem too (#14565): its press is
 /// the first the view hears of it, with no hover before it to put the stem's grab under it.
+/// The distance keeps that offset, then snaps to the lines on screen (the drawn grid step).
 #[test]
 fn the_extrude_arrow_drags_from_its_stem_without_a_hover() {
     let mut h = make(json!({"distance":10.3}));
@@ -954,7 +955,17 @@ fn the_extrude_arrow_drags_from_its_stem_without_a_hover() {
     h.app.synthetic.extend([button(to, false), egui::Event::PointerGone]);
     h.frames(2);
     assert_eq!(h.app.cam, camera, "the press drags the arrow rather than the camera");
-    assert!((dialog_distance(&h) - 15.0).abs() < 1e-6, "{}", dialog_distance(&h));
+    let ctx = solidcraft_engine::view::GridDrawContext::default();
+    let hh = h.app.cam.half_height();
+    let (drawn, lattice) = solidcraft_engine::view::sketch_grid_step_with(hh, ctx);
+    let step = crate::canvas::snap_step(hh, ctx);
+    assert!((step - drawn).abs() < 1e-9 && (lattice - drawn).abs() < 1e-9, "half height {hh}: snap {step}, drawn {drawn}, lattice {lattice}");
+    // The press is 4 mm along an arrow of 10.3 mm and the release is at 9 mm, so the stem's
+    // offset keeps 15.3 mm, and that snaps to the drawn step.
+    let kept = 10.3 + (9.0 - 4.0);
+    let end = dialog_distance(&h);
+    let on_lines = (kept / step).round() * step;
+    assert!((end - on_lines).abs() < 1e-6, "half height {hh}: distance {end}, {kept} snapped to the {step} mm lines is {on_lines}");
 }
 
 #[test]
@@ -1645,7 +1656,7 @@ fn without_face_stops_the_extrude_arrow_moves_in_round_steps() {
     assert_eq!(hold_arrow_at(&mut h, json!({"world":[5,5,-12.2]})), None);
     let d = dialog_distance(&h);
     assert!((d - 12.345678).abs() > 1e-3, "{d}");
-    let step = crate::canvas::snap_step(h.app.cam.half_height());
+    let step = crate::canvas::snap_step(h.app.cam.half_height(), solidcraft_engine::view::GridDrawContext::default());
     assert!(((d / step).round() * step - d).abs() < 1e-9, "{d} is not a multiple of the {step} mm step");
     let_go(&mut h);
 }
