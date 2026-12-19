@@ -8770,10 +8770,26 @@ fn step_ends_on_original(
     kind: Blend,
     options: BlendOptions,
 ) -> Result<Option<Blended>> {
-    let Some(places) = native_places(body, asked.order, asked.edges)? else {
+    // one snapshot, and how often `body` had been opened to change when it was taken: the
+    // plan, every End and the result's contract read only it, the picks through `order`
+    // mapped onto its own edges, so all of them see one revision of the body
+    let (snapshot, mapped, seen) = if let Some(o) = asked.order {
+        let (copy, mapped, seen) = body.copy_counted_with_order(o)?;
+        (copy, Some(mapped), seen)
+    } else {
+        let (copy, seen) = body.copy_counted()?;
+        (copy, None, seen)
+    };
+    let Some(places) = native_places(&snapshot, mapped.as_ref(), asked.edges)? else {
         return Ok(None);
     };
-    let plan = measure_body("blend_step_ends", body, |k, b| {
+    // what the result must be, as the input says: the blend's own contract and judge
+    let expect = with_body("blend_step_ends", &snapshot, |k, b| {
+        Ok(Ok::<_, Error>(
+            blend_expect(k, b, options.contract)?.judged_by(options.judge),
+        ))
+    })??;
+    let plan = measure_body("blend_step_ends", &snapshot, |k, b| {
         let picked: Option<Vec<EdgeId>> = places
             .iter()
             .map(|&i| b.edge_list().get(i).copied())
@@ -8799,7 +8815,7 @@ fn step_ends_on_original(
     let mut out = None;
     let mut dropped = vec![false; asked.edges.len()];
     for group in plan.groups {
-        let part = body.copy()?;
+        let part = snapshot.copy()?;
         let mut edges = Vec::new();
         let mut sizes = Vec::new();
         let mut turns = Vec::new();
@@ -8844,8 +8860,15 @@ fn step_ends_on_original(
         });
     }
     let out = out.ok_or(Error::Empty)?;
+    // the combined solid meets the blend's contract as a single End's does, before its faces
+    // are read and before anything is installed
+    with_body("blend_step_ends", &out, |k, b| {
+        Ok(done(k, b, expect, options.contract)?)
+    })??;
     let made = take_step_end_faces(&out)?;
-    body.take_from(&out);
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
     Ok(Some(Blended {
         dropped,
         holes: Vec::new(),

@@ -21715,6 +21715,94 @@ fn adjacent_rounds_at_four_edge_step_corner_build_independent_ends() {
     }
 }
 
+/// The step's combined solid is held to the blend's validity contract as each End is: the
+/// caller's judge ([`BlendOptions::judge`]) is asked of it, after the Ends', and the body
+/// kept is that solid.
+#[test]
+fn a_step_corner_blend_judges_the_combined_solid() {
+    use solidcore_ops::body::FinishJudge;
+    use std::sync::Mutex;
+
+    /// The faces of each copy the judge got.
+    static SEEN: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn passes(copy: Body) -> Option<bool> {
+        SEEN.lock().unwrap().push(copy.counts().unwrap()[0]);
+        Some(true)
+    }
+    all_fixes();
+    let part = make_sloped_step_part(false);
+    let edges = [
+        edge_at(&part, [8.0, 0.0, 0.0]),
+        edge_at(&part, [18.0, 0.0, 0.0]),
+    ];
+    let options = BlendOptions {
+        judge: Some(FinishJudge(passes)),
+        ..BlendOptions::default()
+    };
+    blend_with(
+        &part,
+        Blend::Round,
+        &edges,
+        &[3.0],
+        &[],
+        Corners::Filled,
+        options,
+    )
+    .unwrap();
+    let seen = std::mem::take(&mut *SEEN.lock().unwrap());
+    // one judging per End, one of the combined solid, which is the body kept
+    assert!(seen.len() >= 3, "{seen:?}");
+    assert_eq!(seen.last().copied(), Some(part.counts().unwrap()[0]));
+}
+
+/// A step corner blend built from one revision of the body installs nothing where the body
+/// changed while the Ends were built: the newer edit stays, the answer is
+/// [`Error::ChangedMeanwhile`].
+#[test]
+fn a_step_corner_blend_leaves_a_body_changed_while_it_was_built() {
+    use solidcore_ops::body::FinishJudge;
+    use std::sync::{Arc, Mutex};
+
+    static SHARED: Mutex<Option<Arc<Body>>> = Mutex::new(None);
+    #[allow(clippy::needless_pass_by_value, clippy::unnecessary_wraps)]
+    fn edits_the_body(_copy: Body) -> Option<bool> {
+        if let Some(body) = SHARED.lock().unwrap().take() {
+            let map = rotation([0.0; 3], [0.0, 0.0, 1.0], 0.1).unwrap();
+            body.transform(&map).unwrap();
+        }
+        Some(true)
+    }
+    all_fixes();
+    let part = Arc::new(make_sloped_step_part(false));
+    let edges = [
+        edge_at(&part, [8.0, 0.0, 0.0]),
+        edge_at(&part, [18.0, 0.0, 0.0]),
+    ];
+    let reference = make_sloped_step_part(false);
+    let rotated = rotation([0.0; 3], [0.0, 0.0, 1.0], 0.1).unwrap();
+    reference.transform(&rotated).unwrap();
+    let faces = part.counts().unwrap()[0];
+    *SHARED.lock().unwrap() = Some(Arc::clone(&part));
+    let options = BlendOptions {
+        judge: Some(FinishJudge(edits_the_body)),
+        ..BlendOptions::default()
+    };
+    let made = blend_with(
+        &part,
+        Blend::Round,
+        &edges,
+        &[3.0],
+        &[],
+        Corners::Filled,
+        options,
+    );
+    assert!(matches!(made, Err(Error::ChangedMeanwhile)), "{made:?}");
+    // the other edit stands, and the blend added no face to it
+    assert_eq!(part.counts().unwrap()[0], faces);
+    assert!((volume(&part) - volume(&reference)).abs() < 1e-9);
+}
+
 /// The material/air dual of the sloped step: the same part is a closed cavity in a
 /// larger box. A concave round adds exactly what the convex round removes. The outer
 /// box stays clear of every selected edge, so it contributes no term to this volume.
