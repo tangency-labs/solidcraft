@@ -1205,6 +1205,13 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// `body`'s faces as a surface body (a closed solid a closed surface, no shell bounding a
+    /// region), held by this kernel, with its history over `[body]` (each face and edge the
+    /// body's). `None`: the router runs solidcore's.
+    fn as_surface(&self, _body: &dyn HeldBody) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
     /// The faces of `body` at the points `at` copied out as a surface body, held by this kernel,
     /// with its history over `[body]` (each face and edge the body's). `None`: the router runs
     /// solidcore's.

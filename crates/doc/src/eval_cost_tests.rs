@@ -6369,6 +6369,7 @@ fn form_face_names_use_the_author_frame_and_only_the_named_support_body() {
                 symmetry: None,
                 hierarchy: None,
                 frozen: Default::default(),
+                result: None,
             }),
             tolerance: "0.01 mm".into(),
             operation: Operation::NewBody,
