@@ -903,11 +903,13 @@ fn shrank_to_point(before: f64, after: f64) -> bool {
 /// The first line or circle that solving `before` into `after` shrank to a point: longer (or
 /// wider) than 1e-3 before and shorter than 1e-5 after. A length a dimension asks for is never
 /// that short. 1e-6 let a side squeezed to 1.2e-6 by one solve through, and the next solve
-/// took it the rest of the way.
+/// took it the rest of the way. An arc counts by the shorter of its radius and its length: an arc
+/// whose sweep closes up has both ends on one point, whatever its radius.
 fn shrunk(before: &Sketch, after: &Sketch) -> Option<String> {
     let size = |sk: &Sketch, i: usize| match sk.curves.get(i).map(|c| &c.kind) {
         Some(CurveKind::Line { .. }) => line_pts(sk, i).map(|(a, b)| a.dist(b)),
-        Some(CurveKind::Arc { .. } | CurveKind::Circle { .. }) => sk.radius(i),
+        Some(CurveKind::Arc { .. }) => sk.radius(i).zip(arc_len(sk, i)).map(|(r, l)| r.min(l)),
+        Some(CurveKind::Circle { .. }) => sk.radius(i),
         _ => None,
     };
     (0..before.curves.len().min(after.curves.len()))
