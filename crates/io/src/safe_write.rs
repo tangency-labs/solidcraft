@@ -275,7 +275,37 @@ fn set_path_permissions(p: &Path, perms: &fs::Permissions) -> std::io::Result<()
 // Retrying only the already-synced atomic rename avoids rewriting a large image
 // or deleting/truncating its existing target. ACL/read-only/other permanent
 // refusals still fail. No file lock is broken and no security setting is changed.
+#[cfg(windows)]
+fn replace_file_w(source: &Path, destination: &Path) -> std::io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    fn wide(path: &Path) -> Vec<u16> {
+        path.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn ReplaceFileW(
+            replaced_file_name: *const u16,
+            replacement_file_name: *const u16,
+            backup_file_name: *const u16,
+            replace_flags: u32,
+            exclude: *mut std::ffi::c_void,
+            reserved: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+    let replaced = wide(destination);
+    let replacement = wide(source);
+    let ok = unsafe { ReplaceFileW(replaced.as_ptr(), replacement.as_ptr(), std::ptr::null(), 0, std::ptr::null_mut(), std::ptr::null_mut()) };
+    if ok != 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+}
+
 fn replace_synced(source: &Path, destination: &Path) -> std::io::Result<()> {
+    // On Windows, ReplaceFileW replaces the file while keeping its identity (file ID,
+    // creation time, ACLs), so synced folders such as OneDrive/SharePoint keep
+    // their version history. Fall back to a rename when it cannot be used.
+    #[cfg(windows)]
+    if destination.exists() && replace_file_w(source, destination).is_ok() {
+        return Ok(());
+    }
     // A read-only target is refused for good: fail at once rather than wait for it.
     let read_only = fs::metadata(destination).is_ok_and(|m| m.permissions().readonly());
     let windows = cfg!(windows);
