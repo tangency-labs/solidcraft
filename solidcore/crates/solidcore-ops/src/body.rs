@@ -1870,6 +1870,39 @@ pub fn make_torus(center: [f64; 3], major_radius: f64, minor_radius: f64) -> Res
     })
 }
 
+/// A standalone point body holding one vertex shell at `at` (#30918).
+///
+/// # Errors
+/// [`Error::Argument`] for a coordinate that is not finite.
+pub fn make_point(at: [f64; 3]) -> Result<Body> {
+    let p = point(at)?;
+    run("create_point", |k| primitives::create_point(k, p)).map(Body::new)
+}
+
+/// A standalone wire body built from one connected chain of `curves`, open or closed (#30918).
+///
+/// Consecutive curves must meet end-to-start within the B-rep tolerance; if the last curve's
+/// end meets the first curve's start within that tolerance (including a single closed curve),
+/// the wire closes on its starting vertex.
+///
+/// # Errors
+/// [`Error::Argument`] for an empty or invalid curve list; [`Error::Refused`] when the curves
+/// do not form a connected chain.
+pub fn make_wire(curves: &[crate::sweep::Curve]) -> Result<Body> {
+    if curves.is_empty() {
+        return Err(Error::Argument);
+    }
+    run("create_wire", |k| {
+        let parsed = match crate::sweep::kernel_curves(k, curves) {
+            Ok(c) => c,
+            Err(e) => return Ok(Err(e)),
+        };
+        Ok(primitives::create_wire(k, &parsed)
+            .map(Body::new)
+            .map_err(status))
+    })?
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -2703,5 +2736,156 @@ mod tests {
                 "expected 2x scaled tol: {a:e} -> {b:e}"
             );
         }
+    }
+
+    #[test]
+    fn make_point_round_trips_transforms_bounds_and_measures() {
+        use solidcore_record::brep::Shell;
+
+        let p = make_point([3.0, -4.0, 5.0]).unwrap();
+        let (rec, order) = p.to_record().unwrap();
+        assert!(rec.faces.is_empty());
+        assert!(rec.edges.is_empty());
+        assert_eq!(rec.vertices.len(), 1);
+        assert_eq!(rec.vertices[0].point, [3.0, -4.0, 5.0]);
+        assert!(matches!(
+            rec.shells.as_slice(),
+            [Shell::Vertex { vertex: 0 }]
+        ));
+
+        let (lo, hi) = p.bounds().unwrap();
+        assert_eq!(lo, [3.0, -4.0, 5.0]);
+        assert_eq!(hi, [3.0, -4.0, 5.0]);
+
+        let dist = p.vertex_distance(&order, 0, [6.0, 0.0, 5.0]).unwrap();
+        assert!((dist.value - 5.0).abs() < 1e-12, "dist {dist:?}");
+
+        // Round-trip through the record and transform.
+        let (rt, _) = Body::from_record(&rec, true).unwrap();
+        let shift = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [10.0, 2.0, -5.0, 1.0],
+        ];
+        rt.transform(&shift).unwrap();
+        let (rec2, _) = rt.to_record().unwrap();
+        assert_eq!(rec2.vertices[0].point, [13.0, -2.0, 0.0]);
+        let (lo2, hi2) = rt.bounds().unwrap();
+        assert_eq!(lo2, [13.0, -2.0, 0.0]);
+        assert_eq!(hi2, [13.0, -2.0, 0.0]);
+
+        assert_eq!(
+            make_point([f64::NAN, 0.0, 0.0]).err(),
+            Some(Error::Argument)
+        );
+        assert_eq!(
+            make_point([0.0, f64::INFINITY, 0.0]).err(),
+            Some(Error::Argument)
+        );
+    }
+
+    #[test]
+    fn make_wire_builds_open_closed_and_circle_chains_and_refuses_disconnected() {
+        use crate::sweep::Curve as SweepCurve;
+        use solidcore_record::brep::Shell;
+
+        // Open 2-segment wire.
+        let open = make_wire(&[
+            SweepCurve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [10.0, 0.0, 0.0],
+            },
+            SweepCurve::Line {
+                start: [10.0, 0.0, 0.0],
+                end: [10.0, 5.0, 0.0],
+            },
+        ])
+        .unwrap();
+        let (rec, order) = open.to_record().unwrap();
+        assert!(rec.faces.is_empty());
+        assert_eq!(rec.edges.len(), 2);
+        assert_eq!(rec.vertices.len(), 3);
+        assert!(matches!(
+            rec.shells.as_slice(),
+            [Shell::Wire { edges }] if edges.len() == 2
+        ));
+        let (lo, hi) = open.bounds().unwrap();
+        assert_eq!(lo, [0.0, 0.0, 0.0]);
+        assert_eq!(hi, [10.0, 5.0, 0.0]);
+        let closest = open
+            .edge_closest_point(&order, 0, [4.0, 3.0, 0.0])
+            .unwrap()
+            .unwrap();
+        assert!((closest.distance - 3.0).abs() < 1e-9, "{closest:?}");
+
+        let (rt, _) = Body::from_record(&rec, true).unwrap();
+        let shift = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [1.0, 2.0, 3.0, 1.0],
+        ];
+        rt.transform(&shift).unwrap();
+        let (lo2, hi2) = rt.bounds().unwrap();
+        assert_eq!(lo2, [1.0, 2.0, 3.0]);
+        assert_eq!(hi2, [11.0, 7.0, 3.0]);
+
+        // Closed 3-segment triangle wire: 3 edges, 3 vertices (closed on start vertex).
+        let tri = make_wire(&[
+            SweepCurve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [6.0, 0.0, 0.0],
+            },
+            SweepCurve::Line {
+                start: [6.0, 0.0, 0.0],
+                end: [3.0, 4.0, 0.0],
+            },
+            SweepCurve::Line {
+                start: [3.0, 4.0, 0.0],
+                end: [0.0, 0.0, 0.0],
+            },
+        ])
+        .unwrap();
+        let (tri_rec, _) = tri.to_record().unwrap();
+        assert!(tri_rec.faces.is_empty());
+        assert_eq!(tri_rec.edges.len(), 3);
+        assert_eq!(tri_rec.vertices.len(), 3);
+        let (tri_rt, _) = Body::from_record(&tri_rec, true).unwrap();
+        assert_eq!(tri_rt.to_record().unwrap().0.edges.len(), 3);
+
+        // Single closed circle wire: 1 edge, 1 vertex.
+        let circle = make_wire(&[SweepCurve::Arc {
+            center: [0.0, 0.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: 5.0,
+            start: 0.0,
+            end: std::f64::consts::TAU,
+        }])
+        .unwrap();
+        let (circ_rec, _) = circle.to_record().unwrap();
+        assert!(circ_rec.faces.is_empty());
+        assert_eq!(circ_rec.edges.len(), 1);
+        assert_eq!(circ_rec.vertices.len(), 1);
+        let (clo, chi) = circle.bounds().unwrap();
+        assert!((clo[0] + 5.0).abs() < 1e-6 && (chi[0] - 5.0).abs() < 1e-6);
+
+        // Empty and disconnected wires are refused with typed errors.
+        assert_eq!(make_wire(&[]).err(), Some(Error::Argument));
+        let gap = make_wire(&[
+            SweepCurve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [5.0, 0.0, 0.0],
+            },
+            SweepCurve::Line {
+                start: [6.0, 0.0, 0.0],
+                end: [10.0, 0.0, 0.0],
+            },
+        ]);
+        assert!(
+            matches!(gap, Err(Error::Refused { .. })),
+            "expected Refused for disconnected wire, got {gap:?}"
+        );
     }
 }
