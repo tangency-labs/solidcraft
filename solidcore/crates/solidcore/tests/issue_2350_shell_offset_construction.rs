@@ -7026,3 +7026,250 @@ fn s5_ring_torus_outward_offset_refuses_fold_past_major_radius() {
         check_body(&mut k, &mut rev_brep);
     }
 }
+
+/// What two arrangements must share to be the same complex, the second's pieces moved back by
+/// `-t`: the cell count, each cell's winding pair, each piece's multiplicities and its face's
+/// box, and the labelled components.
+type ArrangementSummary = (
+    usize,
+    Vec<(i32, i32)>,
+    Vec<(i32, i32, [f64; 6])>,
+    (usize, usize, usize),
+);
+
+fn arrangement_summary(
+    k: &Kernel,
+    arr: &solidcore::offset::construction::arrangement::Arrangement,
+    raw: &solidcore::offset::construction::mitres::RawOffsetSurface,
+    spec: &solidcore::offset::construction::mitres::OffsetSpec,
+    t: solidcore::math::Vec3,
+) -> ArrangementSummary {
+    use solidcore::offset::construction::labels::label_arrangement;
+    use solidcore::query::api_queries::face_bounding_box;
+    let mut winding = arr.verify_winding_consistency().unwrap();
+    winding.sort_unstable();
+    let mut pieces: Vec<(i32, i32, [f64; 6])> = arr
+        .pieces
+        .iter()
+        .map(|p| {
+            let b = face_bounding_box(k, &arr.complex, p.face, true).unwrap();
+            let lo = |i: usize| b.min_at(i) - [t.x, t.y, t.z][i];
+            let hi = |i: usize| b.max_at(i) - [t.x, t.y, t.z][i];
+            (
+                p.mult_b,
+                p.mult_sigma,
+                [lo(0), lo(1), lo(2), hi(0), hi(1), hi(2)],
+            )
+        })
+        .collect();
+    // (sorted on a 1e-4 grid, so that two pieces whose boxes differ only in the last bits
+    // sort alike in both)
+    let key = |p: &(i32, i32, [f64; 6])| {
+        let mut g = [0i64; 6];
+        for (gi, v) in g.iter_mut().zip(p.2) {
+            *gi = (v * 1.0e4).round() as i64;
+        }
+        (p.0, p.1, g)
+    };
+    pieces.sort_by_key(key);
+    let lbl = label_arrangement(k, arr, Some(raw), spec).unwrap();
+    (
+        arr.cells.len(),
+        winding,
+        pieces,
+        (
+            lbl.material_components.len(),
+            lbl.cavity_components.len(),
+            lbl.boundary_shells.len(),
+        ),
+    )
+}
+
+fn assert_same_arrangement(near: &ArrangementSummary, far: &ArrangementSummary, what: &str) {
+    assert_eq!(near.0, far.0, "{what}: cells");
+    assert_eq!(near.1, far.1, "{what}: winding pairs");
+    assert_eq!(near.3, far.3, "{what}: labelled components");
+    assert_eq!(near.2.len(), far.2.len(), "{what}: pieces");
+    for (a, b) in near.2.iter().zip(&far.2) {
+        assert_eq!((a.0, a.1), (b.0, b.1), "{what}: piece multiplicities");
+        for (x, y) in a.2.iter().zip(&b.2) {
+            // (the far complex's coordinates are near 6000, where a double's step is
+            // 9.1e-13; the tight boxes are computed to far below 1e-6)
+            assert!(
+                (x - y).abs() <= 1e-6,
+                "{what}: piece box {:?} vs {:?}",
+                a.2,
+                b.2
+            );
+        }
+    }
+}
+
+/// #33598: S3 merges a far complex in one frame, moved once there and once back, instead of
+/// moving the whole accumulated complex to the origin and back in every merge. The frame is the
+/// boolean's own rule: a box whose center is more than 1000 from the origin moves its center
+/// there. A 40 x 30 x 20 box shelled -2 (closed) at the origin and the same box moved by
+/// t = (5000, -3000, 2000) give the same arrangement (cells, winding pairs, piece
+/// multiplicities and boxes moved by t, labelled components) and the same solid:
+/// V = 24000 - 36*26*16 = 9024, as at the origin
+/// (`s5_shell_box_closed_open_top_outward_and_solid_offset`), with 12 faces. A parabolic sheet
+/// thickened (-1, 1) at the origin and moved by t gives the same arrangement too (no source
+/// body: the frame is Σ's box alone).
+#[test]
+fn s3_arrangement_far_from_the_origin_is_the_one_at_the_origin_moved() {
+    use solidcore::math::{Point3, Vec3};
+    use solidcore::offset::construction::arrangement::{
+        arrangement_frame, build_arrangement, raw_offset_surface_to_brep, ArrangementOptions,
+    };
+    use solidcore::offset::construction::extract::{construct_offset_solid, ConstructionOptions};
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use solidcore::primitive::api_primitives::create_box;
+    use solidcore::topology::brep::p1 as bp1;
+    use std::collections::BTreeSet;
+
+    let mut k = Kernel::default();
+    let t = Vec3::new(5000.0, -3000.0, 2000.0);
+    let spec = OffsetSpec::Shell {
+        thickness: -2.0,
+        open_faces: BTreeSet::new(),
+    };
+
+    let mut summaries = Vec::new();
+    for at in [Vec3::ZERO, t] {
+        let mut b = create_box(&mut k, Point3::new(at.x, at.y, at.z), 40.0, 30.0, 20.0).unwrap();
+        b.refresh_cached_topology();
+        let raw = build_raw_offset_surface(&k, &mut b, &spec, &MitreOptions::default()).unwrap();
+        // the frame: none at the origin; at t the box's center (t + (20, 15, 10)) moves to
+        // the origin (Σ lies inside the box, so the union box is the box's)
+        let (sigma, _) = raw_offset_surface_to_brep(&mut k, &raw).unwrap();
+        let frame = arrangement_frame(&k, Some(&b), [&sigma]).unwrap();
+        if at == Vec3::ZERO {
+            assert_eq!(frame, None);
+        } else {
+            let want = -(t + Vec3::new(20.0, 15.0, 10.0));
+            let got = frame.expect("a frame far from the origin");
+            assert!(got.distance(want) <= 1e-6, "{got:?} vs {want:?}");
+        }
+        let arr =
+            build_arrangement(&mut k, Some(&b), &raw, &ArrangementOptions::default()).unwrap();
+        summaries.push(arrangement_summary(&k, &arr, &raw, &spec, at));
+
+        let mut out =
+            construct_offset_solid(&mut k, &mut b, &spec, &ConstructionOptions::default()).unwrap();
+        assert!(brep_is_manifold_solid(&out).unwrap());
+        assert_eq!(bp1::faces(&out, None).unwrap().len(), 12, "at {at:?}");
+        let v = volume(&k, &mut out).unwrap();
+        // (1e-6 at the origin, as in the s5 test. At t the divergence sums carry terms up to
+        // |x| * area = 6177 * 5200 = 3.2e7 for the outer faces, each rounded at 2.2e-16
+        // relative over a few hundred operations: 1e-5 bounds that with room)
+        let bound = if at == Vec3::ZERO { 1e-6 } else { 1e-5 };
+        assert!((v - 9024.0).abs() <= bound, "at {at:?}: volume {v} vs 9024");
+    }
+    assert_same_arrangement(&summaries[0], &summaries[1], "shell box");
+
+    let spec = OffsetSpec::Thicken { d1: -1.0, d2: 1.0 };
+    let mut summaries = Vec::new();
+    for at in [Vec3::ZERO, t] {
+        let mut sheet = parabola_sheet(&mut k, false);
+        if at != Vec3::ZERO {
+            let mut xfm = solidcore::geom::axis2_placement::Axis2Placement::IDENTITY;
+            xfm.translate(at);
+            solidcore::topology::brep::p5::transform(&mut k, &mut sheet, &xfm, None, false)
+                .unwrap();
+        }
+        let raw =
+            build_raw_offset_surface(&k, &mut sheet, &spec, &MitreOptions::default()).unwrap();
+        let (sigma, _) = raw_offset_surface_to_brep(&mut k, &raw).unwrap();
+        let frame = arrangement_frame(&k, None, [&sigma]).unwrap();
+        assert_eq!(frame.is_some(), at != Vec3::ZERO, "thicken frame at {at:?}");
+        let arr = build_arrangement(&mut k, None, &raw, &ArrangementOptions::default()).unwrap();
+        summaries.push(arrangement_summary(&k, &arr, &raw, &spec, at));
+    }
+    assert_eq!(
+        summaries[0].1,
+        vec![(0, 0), (0, 1)],
+        "thicken winding pairs"
+    );
+    assert_same_arrangement(&summaries[0], &summaries[1], "thickened parabola");
+}
+
+/// A regular prism of `n` sides 10 long, 20 high, its base polygon centred at `at` with a vertex
+/// on the +x axis: a closed solid of `n + 2` planar faces.
+fn regular_prism(k: &mut Kernel, n: usize, at: solidcore::math::Vec3) -> Brep {
+    use solidcore::curve::curve::Curve;
+    use solidcore::math::Vec3;
+    use solidcore::primitive::api_curves::create_line_segment;
+    use solidcore::sweep::api_brep::create_linear_sweep;
+    let step = 2.0 * std::f64::consts::PI / n as f64;
+    // (circumradius of a regular n-gon of side 10)
+    let r = 5.0 / det::sin(step / 2.0);
+    let pts: Vec<_> = (0..=n)
+        .map(|i| {
+            let a = step * (i % n) as f64;
+            at + Vec3::new(r * det::cos(a), r * det::sin(a), 0.0)
+        })
+        .collect();
+    let curves: Vec<Curve> = pts
+        .windows(2)
+        .map(|w| Curve::from(create_line_segment(w[0], w[1]).unwrap()))
+        .collect();
+    let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
+    let mut prism = create_linear_sweep(k, &refs, Vec3::new(0.0, 0.0, 1.0), 20.0, true).unwrap();
+    prism.refresh_cached_topology();
+    prism
+}
+
+/// #33598, many merges in the frame: a regular 24-sided prism (sides 10, apothem
+/// 5 / tan(7.5°) = 37.98, 20 high) shelled -2 closed, at the origin and moved by
+/// t = (5000, 0, 0). Its 26 faces and their 26 inward offsets are two nested closed surfaces that
+/// do not meet (the wall 2 is under the apothem and half the height), so the arrangement has
+/// 3 cells (outside, the wall, the cavity) and 2 · 26 = 52 pieces, each face whole. On main each
+/// of the far body's 26 group merges shifted the whole accumulated complex to the origin and
+/// back; here they run in one frame, -(5000, 0, 10) (the box's center: the polygon has vertices
+/// at 0°, 90°, 180° and 270°, so its box is centred on its center), and must give the same
+/// arrangement as at the origin, piece boxes moved back by t.
+///
+/// This checks the result, not the work. The work is not counted here: cancellation polls do
+/// not separate the shifting merges (on main, n = 48 polls 88 276 far and 87 317 at the
+/// origin, 1% apart, though the far arrangement takes twice as long), since the boolean polls
+/// in its own set-up and the temporary shift polls once per merge. The timings are in the PR.
+#[test]
+fn s3_arrangement_of_many_merges_far_from_the_origin_is_the_one_at_the_origin_moved() {
+    use solidcore::math::Vec3;
+    use solidcore::offset::construction::arrangement::{
+        arrangement_frame, build_arrangement, raw_offset_surface_to_brep, ArrangementOptions,
+    };
+    use solidcore::offset::construction::mitres::{
+        build_raw_offset_surface, MitreOptions, OffsetSpec,
+    };
+    use std::collections::BTreeSet;
+
+    let spec = OffsetSpec::Shell {
+        thickness: -2.0,
+        open_faces: BTreeSet::new(),
+    };
+    let t = Vec3::new(5000.0, 0.0, 0.0);
+    let mut summaries = Vec::new();
+    for at in [Vec3::ZERO, t] {
+        let mut k = Kernel::default();
+        let mut prism = regular_prism(&mut k, 24, at);
+        let raw =
+            build_raw_offset_surface(&k, &mut prism, &spec, &MitreOptions::default()).unwrap();
+        let (sigma, _) = raw_offset_surface_to_brep(&mut k, &raw).unwrap();
+        let frame = arrangement_frame(&k, Some(&prism), [&sigma]).unwrap();
+        if at == Vec3::ZERO {
+            assert_eq!(frame, None);
+        } else {
+            let want = -(t + Vec3::new(0.0, 0.0, 10.0));
+            let got = frame.expect("a frame far from the origin");
+            assert!(got.distance(want) <= 1e-6, "{got:?} vs {want:?}");
+        }
+        let arr =
+            build_arrangement(&mut k, Some(&prism), &raw, &ArrangementOptions::default()).unwrap();
+        assert_eq!((arr.cells.len(), arr.pieces.len()), (3, 52), "at {at:?}");
+        summaries.push(arrangement_summary(&k, &arr, &raw, &spec, at));
+    }
+    assert_same_arrangement(&summaries[0], &summaries[1], "24-sided prism shell");
+}
