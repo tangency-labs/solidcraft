@@ -6191,7 +6191,7 @@ fn pattern_end(s: &Session, p: &Value, cmd: &str, k: &str) -> Result<Option<Box<
 /// The line a circular pattern or a plane at an angle turns about, as [`axis_line`] reads it,
 /// except that the origin of `{origin, dir}` may be length expressions, kept so the feature
 /// follows them (#10852).
-fn axis_line_exprs(
+pub(super) fn axis_line_exprs(
     s: &Session,
     p: &Value,
     cmd: &str,

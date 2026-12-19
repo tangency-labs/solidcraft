@@ -1,0 +1,23 @@
+[
+  {"note": "Make circular on a four-sided tube with one bottom corner pulled from radius 20 to 24: the panel's defaults repeat it four times about the Form's Z axis and average the sectors, so every bottom corner lands on radius 21, and circular symmetry stays on. Apply is one Undo step."},
+  {"call": "ui.resize", "params": {"width": 1280, "height": 1400}},
+  {"call": "ui.prefs", "params": {"forms_compact_editor": true}},
+  {"call": "engine.execute", "params": {"command": "form.prototype.create", "params": {"primitive": "tube", "dimensions": [40, 40, 30], "radii": [20, 12], "segments": [1, 1, 1], "levels": 1}}},
+  {"call": "engine.execute", "params": {"command": "form.prototype.set_vertices", "params": {"vertices": [0], "positions": [[24, 0, -15]]}}},
+  {"until": {"shown_handles": ["forms.prototype.symmetry_pivot"]}},
+  {"until": {"not_shown": "No current CAD fit report."}},
+  {"until": {"not_shown": "The CAD fit report is updating…"}},
+  {"click": {"handle": "forms.prototype.symmetry_pivot"}},
+  {"until": {"shown_handles": ["forms_make_circular"]}},
+  {"frames": 20},
+  {"click": {"handle": "forms_make_circular"}},
+  {"expect": {"shown_handles": ["forms_circular_axis", "forms_circular_keep", "forms_tool_apply"]}},
+  {"until": {"not_shown": "Updating preview…", "query": {"command": "form.prototype.inspect", "path": ["symmetry_axis", "sectors"], "value": 4}}},
+  {"click": {"handle": "forms_tool_apply"}},
+  {"until": {"hidden_handles": ["forms_tool_apply"]}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["symmetry_axis", "sectors"], "value": 4}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["points", 0, 0], "value": 21}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["points", 1, 1], "value": 21}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["points", 4, 0], "value": 20}}},
+  {"expect": {"query": {"command": "form.prototype.inspect", "path": ["undo"], "value": 2}}}
+]

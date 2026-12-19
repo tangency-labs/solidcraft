@@ -286,8 +286,32 @@ Both sides must have the same layout, and the plane must lie between them: when
 it cuts into the kept side, move the plane or keep the other side. The symmetry
 row shows a plane other than the Form's own three as **Other plane**.
 
-Make symmetric works on an unrefined Form without Match or Form Surface, and
-Apply is one Undo step.
+**Make circular…** repeats the cage around an axis, for spinners, cowls and
+hubs: edit one sector and the others follow. Choose one of the Form's own axes
+or a construction axis, the number of **Sectors** (2 to 64), and what is kept:
+the **Average of all sectors**, or the **Sector of the selected point**, the
+one centred on the point selected when the tool opened. Points on the axis then
+move only along it. A layout that does not repeat that many times is refused
+with the counts that do fit: a cylinder's square end caps repeat two or four
+times around, a tube with eight points around its ring two, four or eight times.
+A cage of many hundred points is refused without those counts. A result that
+would fold is refused too, as with an axis far off the middle: a face that
+would face the other way than all of its copies did, with three or more sectors
+an edge that would run across the axis, or a face the axis passes through that
+is not its own copy. So is one in which points that belong around the axis
+would meet their copies on it, with no neighbouring point to show where they
+belong. Faces are not tested against each other, so copies that overlap
+anywhere else are made as they are; the preview shows them before Apply. The
+symmetry row shows **Circular** with the sector count; choose **Off** to turn
+it off.
+
+Both tools work on an unrefined Form without Match or Form Surface, and Apply is
+one Undo step.
+
+A saved circular symmetry has to be the cage's own: every point's partner one
+sector further around, with the faces and creases to match. A design in which
+it is not, which no command writes, opens with that Form's symmetry turned off
+and a warning that names the Form.
 
 ### Freeze
 
@@ -302,21 +326,23 @@ free neighbours, and an edit that adds faces at a frozen point keeps the point
 but changes the surface there.
 
 A tool that would move or remove a frozen point, such as Delete of its face, a
-Weld that merges it, Make symmetric where it has to move it or a dimension
-change, is refused and names the point. Tools that leave it in place keep it
-frozen, also when they renumber the points: Delete of another face, Extrude,
-Insert Edge and Bridge. Thicken cannot move a frozen point, because it leaves
-the points of the sheet where they are and builds the second skin from new ones.
-Make symmetric also freezes the mirror partners of the frozen points. Unweld
-keeps each frozen point in the part it lands in, and a point on the cut stays
-frozen on both sides. Weld refuses another Form that has frozen points; unfreeze
-them there first. Refine adds a finer level; the frozen points keep their place
-on the coarser level, and the surface does not change.
+Weld that merges it, Make symmetric or Make circular where it has to move it or
+a dimension change, is refused and names the point. Tools that leave it in place
+keep it frozen, also when they renumber the points: Delete of another face,
+Extrude, Insert Edge and Bridge. Thicken cannot move a frozen point, because it
+leaves the points of the sheet where they are and builds the second skin from
+new ones. Make symmetric also freezes the mirror partners of the frozen points,
+and Make circular all their turned copies. Unweld keeps each frozen point in the
+part it lands in, and a point on the cut stays frozen on both sides. Weld
+refuses another Form that has frozen points; unfreeze them there first. Refine
+adds a finer level; the frozen points keep their place on the coarser level, and
+the surface does not change.
 
 Moving or scaling the whole Form, by Place or by moving all its points, takes
 frozen points along, and so does a support that Match or a Form Surface follows
 when it changes. With symmetry on, a point and its mirror partner freeze and
-unfreeze together. **Unfreeze** and **Unfreeze all** free them again. Each
+unfreeze together; with circular symmetry, a point and all its turned copies
+around the axis. **Unfreeze** and **Unfreeze all** free them again. Each
 change is one Undo step, and the frozen points are saved with the Form. Freezing
 a point of a Form Pipe stops it from following its path, like any other
 sculpting.
@@ -422,6 +448,7 @@ file pickers; their host UI supplies file paths. Useful entry points are:
 | `form.prototype.insert_edge`, `form.prototype.insert_points`, `form.prototype.insert_loop` | Insert topology |
 | `form.prototype.match` | Associate an opening with CAD support |
 | `form.prototype.symmetry`, `form.prototype.make_symmetric` | Mirror about the Form's planes, or make a cage symmetric about any plane |
+| `form.prototype.make_circular` | Repeat a cage around an axis and keep circular symmetry |
 | `form.prototype.freeze` | Freeze or unfreeze points so that edits leave them where they are |
 | `form.surface`, `form.pipe` | Start source-driven Forms |
 | `form.prototype.commit`, `form.prototype.close` | Finish or discard editing |
@@ -442,7 +469,10 @@ an active Form for export does not finish or mutate the live editor.
 
 - With symmetry on, Insert Point, Bridge, Weld, Unweld, refined Erase and Fill,
   Collapse, New cap, derived caps, trim walls and Form Surface stay unavailable.
-  Make symmetric does not add or remove points.
+  Circular symmetry also refuses Match and refined Insert Loop, and does not
+  keep a mirror inside each sector. With as many sectors as faces around the
+  axis, a side face touches its own copies, so it extrudes along the axis only.
+  Make symmetric and Make circular do not add or remove points.
 - Some topology operations require a base cage. Shift extrusion also supports
   trimmed boundary edges, mirrored free boundary edges and matched faces.
   Extrusion retains the matched opening; a candidate that fails the requested

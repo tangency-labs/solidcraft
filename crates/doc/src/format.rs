@@ -1093,6 +1093,12 @@ fn finish_decode(
                 d.load_warnings.push(format!("{}: {note}", feature.name));
             }
         }
+        // A circular symmetry that is not the cage's own is turned off: the Form opens without it.
+        if let crate::FeatureKind::Form { definition, .. } = &mut feature.kind
+            && let Some(note) = definition.turn_off_mismatched_symmetry()
+        {
+            d.load_warnings.push(format!("{}: {note}", feature.name));
+        }
     }
     for feature in &d.features {
         if let crate::FeatureKind::Sketch { sketch, .. } = &feature.kind {

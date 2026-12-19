@@ -93,6 +93,20 @@ pub struct ConversionReport {
     pub trimmed_roots: bool,
     pub solid: bool,
 }
+impl Definition {
+    /// Turns off a saved circular symmetry that is not the cage's own: partners that are not each
+    /// other's turned copies, or faces or creases that do not follow them. Says what was turned
+    /// off, for the design's load warnings. A record no command writes. A mirror record is left
+    /// as it is, and so is a damaged one (no axis, or not a partner for every control): the Form
+    /// reports that when it is built.
+    pub(crate) fn turn_off_mismatched_symmetry(&mut self) -> Option<String> {
+        let symmetry = self.symmetry.as_ref().filter(|symmetry| symmetry.circular.is_some())?;
+        symmetry.validate(&self.cage).ok()?;
+        let why = symmetry.validate_reflection(&self.cage).err()?;
+        self.symmetry = None;
+        Some(format!("its saved circular symmetry does not match its cage ({}); symmetry was turned off", why.0))
+    }
+}
 fn validate_definition(definition: &Definition) -> Result<()> {
     if let Some(imported) = &definition.imported {
         imported.validate()?;
@@ -114,7 +128,10 @@ fn validate_definition(definition: &Definition) -> Result<()> {
         matching.validate(&definition.cage, definition.hierarchy.as_ref())?;
     }
     if let Some(symmetry) = &definition.symmetry {
-        symmetry.validate(&definition.cage).map_err(|e| DocError::Invalid(e.to_string()))?;
+        symmetry.validate_record(&definition.cage).map_err(|e| DocError::Invalid(e.to_string()))?;
+        if symmetry.circular.is_some() && definition.matching.is_some() {
+            return Err(DocError::Invalid("Match keeps a mirror symmetry only, not circular symmetry".into()));
+        }
     }
     if let Some(hierarchy) = &definition.hierarchy {
         if hierarchy.has_boundary_collapse() && (definition.matching.is_some() || definition.symmetry.is_some() || definition.pipe.is_some()) {
@@ -135,15 +152,19 @@ fn validate_definition(definition: &Definition) -> Result<()> {
     }
     validate_frozen(definition)
 }
-/// `frozen` with the mirror partner of each point, so that a symmetric edit cannot pull a frozen
-/// point through its partner.
+/// `frozen` with every copy of each point: its mirror partner, or each of its turned copies around
+/// a circular axis, so that a symmetric edit cannot pull a frozen point through a copy.
 pub fn frozen_closure(
     mut frozen: std::collections::BTreeSet<usize>,
     symmetry: Option<&solidcraft_feature_forms::symmetry::Symmetry>,
 ) -> std::collections::BTreeSet<usize> {
     if let Some(symmetry) = symmetry {
-        let partners: Vec<_> = frozen.iter().filter_map(|&id| symmetry.partners.get(id).copied()).collect();
-        frozen.extend(partners);
+        // One step fewer than the order reaches every copy. The record may not be checked yet, so
+        // its sector count is capped where a valid one ends, which bounds the walk.
+        let steps = symmetry.order().min(solidcraft_feature_forms::MAX_SECTORS).saturating_sub(1);
+        let copies: Vec<_> =
+            frozen.iter().flat_map(|&id| std::iter::successors(Some(id), |&v| symmetry.partners.get(v).copied()).skip(1).take(steps)).collect();
+        frozen.extend(copies);
     }
     frozen
 }
@@ -152,8 +173,8 @@ pub fn frozen_closure(
 pub fn editable_control(hierarchy: Option<&solidcraft_feature_forms::hierarchy::Hierarchy>, id: usize) -> bool {
     hierarchy.is_none_or(|h| h.controls.contains_key(&id) && !h.is_retired_collapse_control(id))
 }
-/// Frozen points name points of the cage, and with symmetry on their mirror partners are frozen
-/// too. A pipe that follows its path regenerates its cage, so it has none.
+/// Frozen points name points of the cage, and with symmetry on their mirror partners or turned
+/// copies are frozen too. A pipe that follows its path regenerates its cage, so it has none.
 pub fn validate_frozen(definition: &Definition) -> Result<()> {
     let frozen = &definition.frozen;
     if frozen.is_empty() {
@@ -165,8 +186,10 @@ pub fn validate_frozen(definition: &Definition) -> Result<()> {
     if let Some(id) = frozen.iter().find(|&&id| id >= definition.cage.points.len()) {
         return Err(DocError::Invalid(format!("frozen Form point {id} is not a point of the Form")));
     }
-    if let Some(partner) = frozen_closure(frozen.clone(), definition.symmetry.as_ref()).difference(frozen).next() {
-        return Err(DocError::Invalid(format!("Form point {partner} is the mirror partner of a frozen point but is not frozen")));
+    let symmetry = definition.symmetry.as_ref();
+    if let Some(copy) = frozen_closure(frozen.clone(), symmetry).difference(frozen).next() {
+        let what = if symmetry.is_some_and(|symmetry| symmetry.circular.is_some()) { "a turned copy" } else { "the mirror partner" };
+        return Err(DocError::Invalid(format!("Form point {copy} is {what} of a frozen point but is not frozen")));
     }
     Ok(())
 }
@@ -2581,6 +2604,65 @@ mod tests {
         assert!(Placement::from_matrix(&invalid).is_err());
         invalid[0][0] = 2.0;
         assert!(Placement::from_matrix(&invalid).is_err());
+    }
+    /// A cube of 20 mm is mirrored about its YZ plane and repeats twice about its Z axis: saved
+    /// with either symmetry it opens with it, and without a warning. The same records with every
+    /// control as its own partner still lead from partner to partner as they should, but they are
+    /// not the cube's symmetry: its corner at (10, 10, 10) lies 10 mm from the plane and 14 mm
+    /// from the axis. With the circular record the Form opens as it was saved, without symmetry,
+    /// and the design says so. The mirror record is read as before, by its partners alone.
+    #[test]
+    fn a_saved_circular_symmetry_that_is_not_the_cages_own_is_turned_off_when_the_design_opens() {
+        use crate::{Document, FeatureKind, Operation};
+        use cad_geom::symmetry::{CircularAxis, SymmetryMap};
+        use solidcraft_feature_forms::symmetry::Symmetry;
+        use solidcraft_kernel::api::Vec3;
+        let parameters = Parameters { dimensions: [20.0; 3], segments: [1; 3], ..Default::default() };
+        let cage = parameters.build().unwrap();
+        assert_eq!(cage.points.len(), 8);
+        let mirror = Symmetry::new(&cage, 0).unwrap();
+        let turn = SymmetryMap::Circular(CircularAxis::new(Vec3::ZERO, Vec3::Z, 2).unwrap());
+        let circular = Symmetry::of(turn, Vec::new()).rederive(&cage).unwrap();
+        let saved = |symmetry: &Symmetry| Definition { symmetry: Some(symmetry.clone()), ..plain_form(parameters.clone(), cage.clone()) };
+        let opened = |definition: &Definition| {
+            let mut document = Document::new("Symmetry");
+            let kind = FeatureKind::Form {
+                definition: Box::new(definition.clone()),
+                tolerance: "0.05 mm".into(),
+                operation: Operation::NewBody,
+                targets: Vec::new(),
+            };
+            let id = document.add_feature(kind, None).unwrap();
+            let reopened = Document::from_json(&document.to_json()).unwrap();
+            let FeatureKind::Form { definition, .. } = &reopened.feature(id).unwrap().kind else { panic!("expected saved Form") };
+            (definition.as_ref().clone(), reopened.load_warnings.clone(), reopened)
+        };
+        for symmetry in [&mirror, &circular] {
+            let (definition, warnings, _) = opened(&saved(symmetry));
+            assert_eq!((definition.symmetry.as_ref(), warnings), (Some(symmetry), Vec::new()));
+            convert(&definition, 0.05).unwrap();
+        }
+        let own = |symmetry: &Symmetry| Symmetry { partners: (0..8).collect(), ..symmetry.clone() };
+        own(&circular).validate(&cage).unwrap();
+        assert!(convert(&saved(&own(&circular)), 0.05).is_err());
+        let (definition, warnings, reopened) = opened(&saved(&own(&circular)));
+        assert_eq!(definition, Definition { symmetry: None, ..saved(&circular) });
+        assert_eq!(
+            warnings,
+            ["Form1: its saved circular symmetry does not match its cage (control positions must repeat around the axis); symmetry was turned off"]
+        );
+        convert(&definition, 0.05).unwrap();
+        // Saved again, it is a Form without symmetry: nothing is left to say.
+        assert!(Document::from_json(&reopened.to_json()).unwrap().load_warnings.is_empty());
+        let (definition, warnings, _) = opened(&saved(&own(&mirror)));
+        assert_eq!((definition.symmetry, warnings), (Some(own(&mirror)), Vec::new()));
+        convert(&saved(&own(&mirror)), 0.05).unwrap();
+        // A damaged record, with a partner short, is not turned off: the Form reports it when it
+        // is built, as it did.
+        let short = Symmetry { partners: (0..7).collect(), ..circular.clone() };
+        let (definition, warnings, _) = opened(&saved(&short));
+        assert_eq!((definition.symmetry.as_ref(), warnings), (Some(&short), Vec::new()));
+        assert!(convert(&definition, 0.05).unwrap_err().to_string().contains("invalid saved symmetry"));
     }
     #[test]
     fn sharp_thickened_sheet_is_a_valid_cad_solid_of_the_requested_height() {
