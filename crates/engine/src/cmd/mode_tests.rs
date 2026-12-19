@@ -233,3 +233,33 @@ fn assemble_cancel_puts_back_moves_not_captured() {
     assert_eq!(origin(&s, free), [0.0, 0.0, 0.0], "Cancel takes the move back");
     assert!(s.pending_moves.is_empty());
 }
+
+/// Cancel puts back the Section Analysis as it was when the mode began, as it puts back the
+/// placements: a cut turned on or moved in Assemble or Annotate mode does not outlast the mode
+/// that was cancelled. The step Cancel leaves brings it back with the rest when it is undone.
+#[test]
+fn cancel_puts_back_the_section_the_mode_changed() {
+    for (begin, cancel) in [("assemble.begin", "assemble.cancel"), ("annotation.begin", "annotation.cancel")] {
+        let (mut s, _free) = two_parts();
+        let none = s.section_state();
+        run(&mut s, begin, json!({}));
+        run(&mut s, "inspect.section", json!({"plane": "XY", "at": 5}));
+        let cut = s.section_state();
+        assert_ne!(cut, none, "{begin}: the cut is shown");
+        run(&mut s, cancel, json!({}));
+        assert_eq!(s.section_state(), none, "{cancel} turns the cut off again");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(s.section_state(), cut, "{cancel}: Undo brings the cut back");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(s.section_state(), none, "{cancel}: Redo cancels it again");
+
+        // A cut that was on before the mode and moved in it goes back to where it was.
+        run(&mut s, "inspect.section", json!({"plane": "XY", "at": 3}));
+        let before = s.section_state();
+        run(&mut s, begin, json!({}));
+        run(&mut s, "inspect.section", json!({"plane": "XY", "at": 8}));
+        assert_ne!(s.section_state(), before);
+        run(&mut s, cancel, json!({}));
+        assert_eq!(s.section_state(), before, "{cancel} puts the cut back where it was");
+    }
+}
