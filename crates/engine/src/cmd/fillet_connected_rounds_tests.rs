@@ -215,21 +215,50 @@ fn outline_with_pocket() -> Session {
     s
 }
 
-/// The two halves of that vertical edge, below and above the floor, rounded together (picked, or
-/// the lower one with its tangent chain) meet the floor's two edges side by side at
-/// (300, 150, 25), where they would end in a step: refused at that point, saying so, with the
-/// part left as it was.
+/// The lower shallow corner and upper pocket-wall corner have different sections.
+/// Their upright rails are parallel; each round ends on the floor at z = 25,
+/// where the exact intersection trims their two end ribs into a closed step.
 #[test]
-fn two_rounds_side_by_side_at_a_pocket_floor_corner_are_refused_saying_why() {
+fn two_rounds_side_by_side_at_a_pocket_floor_corner_build_a_closed_step() {
+    // Shoelace area of the outline: 500*150 - 100*15 - 200*15/2 = 72000.
+    // The pocket removes 60*28*15 (its last 2 mm extend outside the outline).
+    // For exterior turn t, a circular round removes a tangent triangle less
+    // its circular sector: A(t) = r² (tan(t/2) - t/2).
+    // Below the floor t = atan(15/200), above it t = pi/2 + atan(15/200).
+    // Both sections are constant along Z, for 25 and 15 mm respectively.
+    // The separating plane has zero volume: no extra corner term is needed.
+    let phi = (15.0_f64 / 200.0).det_atan();
+    let area = |turn: f64| 1.5_f64.powi(2) * ((turn / 2.0).det_tan() - turn / 2.0);
+    let expected = 72000.0 * 40.0 - 60.0 * 28.0 * 15.0
+        - 25.0 * area(phi) - 15.0 * area(std::f64::consts::FRAC_PI_2 + phi);
     for tangent_chain in [true, false] {
         let mut s = outline_with_pocket();
-        let before = s.doc.to_json();
         let edges = if tangent_chain { json!([[300, 150, 10]]) } else { json!([[300, 150, 10], [300, 150, 32]]) };
-        let e = s.execute("solid.fillet", &json!({"edges": edges, "radius": 1.5, "tangent_chain": tangent_chain})).unwrap_err().to_string();
-        assert!(e.contains("not supported yet") && e.contains("at (300.000, 150.000, 25.000)"), "{e}");
-        assert!(e.contains("two rounds side by side round a vertex of four edges would meet in a step there"), "{e}");
-        assert!(!e.contains("status 1001") && !e.contains("Fillet Corner Error"), "{e}");
-        assert_eq!(s.doc.to_json(), before);
+        run(&mut s, "solid.fillet", json!({"edges": edges, "radius": 1.5, "tangent_chain": tangent_chain}));
+        let actual = valid_volume(&mut s, "Plate");
+        assert!((actual - expected).abs() < 1e-6, "{actual} vs {expected}");
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(measured["body_count"], 1);
+        assert_eq!(measured["bodies"][0]["closed"], true);
+        assert_eq!(measured["bodies"][0]["kernel"]["shells"], 1);
+        assert_eq!(measured["bodies"][0]["notes"], json!([]));
+        let listed = run(&mut s, "model.faces", json!({"body": "Plate"}));
+        let faces = listed["faces"].as_array().unwrap();
+        assert_eq!(faces.iter().filter(|f| f["surface_type"] == "cylinder").count(), 2);
+        for face in faces {
+            match face["surface_type"].as_str().unwrap() {
+                "plane" => {}
+                "cylinder" => {
+                    let cylinder = &face["cylinder"];
+                    assert!((cylinder["radius"].as_f64().unwrap() - 1.5).abs() < 1e-9);
+                    let axis = cylinder["axis"].as_array().unwrap();
+                    assert!(axis[0].as_f64().unwrap().abs() < 1e-9);
+                    assert!(axis[1].as_f64().unwrap().abs() < 1e-9);
+                    assert!((axis[2].as_f64().unwrap().abs() - 1.0).abs() < 1e-9);
+                }
+                other => panic!("unexpected step face: {other}"),
+            }
+        }
     }
 }
 
