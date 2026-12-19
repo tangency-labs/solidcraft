@@ -2775,3 +2775,34 @@ pub struct BodyCollisionResult {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
+
+/// Count bodies in the mass, or leave them out of it (a body there only to be seen).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BodyMassParams {
+    /// The body, by name. Give this, `bodies` or `component`.
+    #[serde(default)]
+    pub body: Option<String>,
+    /// Several bodies, by name. Give this, `body` or `component`.
+    #[serde(default)]
+    pub bodies: Option<Vec<String>>,
+    /// The component whose own bodies to set, by id or name. Give this, `body` or `bodies`.
+    #[serde(default)]
+    pub component: Option<IdOrName>,
+    /// `false` leaves the bodies out of the mass: they add no mass, centre of mass or inertia to
+    /// physical properties, the bill of materials' weight or a physics export, and are still
+    /// drawn and exported as geometry. `true` counts them again.
+    pub include: bool,
+}
+
+/// What `body.mass` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct BodyMassResult {
+    /// The bodies set.
+    pub bodies: Vec<String>,
+    /// Whether they now add their mass.
+    pub include: bool,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}

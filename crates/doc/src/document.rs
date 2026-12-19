@@ -7524,6 +7524,12 @@ pub struct Document {
     /// inspected. Every other mesh body draws only its outlines.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub triangle_edge_bodies: std::collections::BTreeSet<String>,
+    /// Bodies left out of the mass (by body name), set with `body.mass`: a body there only to be
+    /// seen, such as a cable or tendon drawn along its route, keeps its material and its look
+    /// but adds no mass, centre of mass or inertia to physical properties, the bill of materials'
+    /// weight or a physics export. Every other body weighs what its material says.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub massless_bodies: std::collections::BTreeSet<String>,
     /// Physical materials defined in this design (`material.create`), next to the built-in ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub user_materials: Vec<UserMaterial>,
@@ -8131,6 +8137,7 @@ impl Document {
             collision_shapes: Default::default(),
             edgeless_bodies: Default::default(),
             triangle_edge_bodies: Default::default(),
+            massless_bodies: Default::default(),
             print_faces: Default::default(),
             plugin_screens: Default::default(),
             user_materials: Vec::new(),
@@ -8214,6 +8221,9 @@ impl Document {
             }
             if self.triangle_edge_bodies.remove(old) {
                 self.triangle_edge_bodies.insert(new.to_string());
+            }
+            if self.massless_bodies.remove(old) {
+                self.massless_bodies.insert(new.to_string());
             }
             if let Some(mut face) = self.print_faces.remove(old) {
                 face.body = new.to_string();
@@ -8514,6 +8524,7 @@ impl Document {
             collision_shapes,
             edgeless_bodies,
             triangle_edge_bodies,
+            massless_bodies,
             user_materials,
             appearances,
             body_components,
@@ -8594,6 +8605,7 @@ impl Document {
             && *collision_shapes == other.collision_shapes
             && *edgeless_bodies == other.edgeless_bodies
             && *triangle_edge_bodies == other.triangle_edge_bodies
+            && *massless_bodies == other.massless_bodies
             && *user_materials == other.user_materials
             && *body_components == other.body_components
             && *body_offsets == other.body_offsets
@@ -9071,6 +9083,12 @@ impl Document {
             .and_then(|m| self.material_name(m))
             .filter(|m| self.material_density(m).is_some())
             .unwrap_or_else(|| DEFAULT_MATERIAL.into())
+    }
+
+    /// Whether a body adds its mass, centre of mass and inertia wherever mass is worked out:
+    /// false for one left out with `body.mass` ([`Self::massless_bodies`]).
+    pub fn adds_mass(&self, body: &str) -> bool {
+        !self.massless_bodies.contains(body)
     }
 
     pub fn collision_shape(&self, body: &str) -> CollisionShape {
