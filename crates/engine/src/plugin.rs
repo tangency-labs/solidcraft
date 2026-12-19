@@ -451,26 +451,38 @@ pub fn link_read_scope(file: &str) -> Option<solidcraft_io::vfs::PathScope> {
     LINK_SCOPES.lock().ok()?.iter().find(|(f, _)| f == file).map(|(_, s)| s.clone())
 }
 
+/// Reviewed imports that only populate the scratch design, never write or replace a tab.
+fn preview_input_command(id: &str) -> bool {
+    matches!(
+        id,
+        "component.insert_design"
+            | "file.insert_step"
+            | "file.insert_mesh"
+            | "file.insert_gerber"
+            | "sketch.insert_dxf"
+            | "sketch.insert_svg"
+            | "parts.insert"
+            | "canvas.insert"
+            | "pointcloud.insert"
+    )
+}
+
+/// Other reviewed readers may access read grants during ordinary runs, but not previews.
 /// Only reviewed input readers can access a folder granted for read without write.
 /// A new command defaults to needing both permissions until its file effects are audited.
 /// Even a reader that can also write (a STEP insert's `split_to_files`) never writes there:
 /// its scope holds those folders read-only ([`solidcraft_io::vfs::PathScope::with_read_only`]).
 fn input_only_command(id: &str) -> bool {
-    matches!(
-        id,
-        "component.insert_design"
-            | "component.links"
-            | "component.relink"
-            | "component.replace_with_link"
-            | "component.update_links"
-            | "inspect.where_used"
-            | "file.insert_step"
-            | "file.insert_mesh"
-            | "file.insert_gerber"
-            | "file.gerber_files"
-            | "sketch.insert_dxf"
-            | "sketch.insert_svg"
-    )
+    preview_input_command(id)
+        || matches!(
+            id,
+            "component.links"
+                | "component.relink"
+                | "component.replace_with_link"
+                | "component.update_links"
+                | "inspect.where_used"
+                | "file.gerber_files"
+        )
 }
 
 /// Whether a plugin changed the design, sketch being edited, pending moves, visibility, the
@@ -1000,7 +1012,7 @@ fn run_package(
         // What this call may reach: the groups both the manifest asks for and the user granted,
         // and for `file` commands the granted folders the manifest may both read and write.
         let mut grants = session.plugin_state.grants.get(&package.manifest.id).cloned().unwrap_or_default();
-        if read_only {
+        if read_only || session.plugin_state.preview {
             // After the last grant-store refresh, so nothing can restore write access.
             for folder in &mut grants.folders {
                 folder.write = false;
@@ -1294,6 +1306,10 @@ impl PluginHost for SolidCraftHost {
             return Err(HostError::PermissionDenied { permission: format!("command {name} is not granted") });
         }
         let group = command_group(name);
+        // Only reviewed imports may reach files from the disposable preview design.
+        if self.session.plugin_state.preview && group.is_some() && !preview_input_command(name) {
+            return Err(HostError::PermissionDenied { permission: format!("command {name} from a preview") });
+        }
         if let Some(group) = group
             && !self.groups.contains(group)
         {
@@ -1317,7 +1333,9 @@ impl PluginHost for SolidCraftHost {
                 // An input reader reaches folders granted for reading only, but never writes in
                 // them, whatever its parameters ask (a STEP insert's `split_to_files`): every file
                 // write, new folder and removal there is refused by the scope itself.
-                let read_only: Vec<PathBuf> = folders.iter().filter(|f| !self.file_folders.contains(f)).cloned().collect();
+                // Preview never retains write authority, including authority held by the caller.
+                let read_only: Vec<PathBuf> =
+                    folders.iter().filter(|f| self.session.plugin_state.preview || !self.file_folders.contains(f)).cloned().collect();
                 let own = solidcraft_io::vfs::PathScope::new(folders.iter().cloned()).without_hidden().with_read_only(read_only);
                 let scope = match solidcraft_io::vfs::current_scope() {
                     Some(caller) => own.intersect(&caller),
@@ -1327,8 +1345,10 @@ impl PluginHost for SolidCraftHost {
             }
             _ => (Default::default(), None),
         };
-        // A file or design command may bring in links, and the folders of each are remembered.
-        let brings_links = matches!(group, Some("file" | "doc"));
+        // Only retained designs need scopes for later app reads. Preview links live in the
+        // disposable scratch design; remembering them would consume the permanent table
+        // and could replace the scope of a link already present in a live design.
+        let brings_links = !self.session.plugin_state.preview && matches!(group, Some("file" | "doc"));
         if brings_links && link_scopes_full() {
             return Err(HostError::PermissionDenied { permission: format!("command {name}: plugins brought in too many linked designs") });
         }

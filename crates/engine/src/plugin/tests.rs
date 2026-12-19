@@ -9000,3 +9000,105 @@ fn a_plugin_screen_face_follows_edits_reports_when_gone_and_clears() {
     assert!(s.execute("plugin.screen_run", &json!({"plugin":"arcade","action":"rewind"})).is_err());
     assert!(s.execute("plugin.screen_run", &json!({"plugin":"Arcade!","action":"stop"})).is_err());
 }
+
+/// Preview STEP splitting uses the input-reader scope and cannot write, even when the host
+/// has ambient write authority. The only directory entry must remain the exported STEP.
+#[test]
+fn preview_refuses_step_split_to_files_in_read_only_folder() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-preview-split-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("source.step");
+    let mut source = Session::default();
+    source.execute("solid.box", &json!({"length":10,"width":20,"height":5})).unwrap();
+    source.execute("file.export_step", &json!({"path":path})).unwrap();
+    let bytes = std::fs::read(&path).unwrap();
+    let shown = root.canonicalize().unwrap().display().to_string();
+    for ambient_write in [false, true] {
+        let mut host = panel_host();
+        host.session = source.scratch();
+        host.session.plugin_state.preview = true;
+        host.groups.insert("file".into());
+        host.file_read_folders.push(root.clone());
+        if ambient_write {
+            host.file_folders.push(root.clone());
+        }
+        host.session.plugin_state.file_grants = vec![FileGrant { name: "input".into(), folder: root.clone(), read: true, write: false }];
+        host.begin_transaction().unwrap();
+        for options in [
+            json!({"path":"grant:input/source.step","split_to_files":true}),
+            json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:input"}),
+            json!({"path":"grant:input/source.step","split_to_files":true,"split_folder":"grant:input/parts","overwrite":true}),
+        ] {
+            let refused = host.run_command("file.insert_step", &options);
+            assert!(
+                matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains(&format!("needs write access to {shown}"))),
+                "{options}: {refused:?}"
+            );
+            let left: Vec<_> = std::fs::read_dir(&root).unwrap().map(|e| e.unwrap().file_name()).collect();
+            assert_eq!(left, vec![std::ffi::OsString::from("source.step")], "preview writes no files or folders");
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        host.rollback_transaction().unwrap();
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+/// Preview imports edit only the scratch design and retain the approved read boundary.
+#[test]
+fn preview_imports_catalogue_parts_without_file_write_authority() {
+    let root = solidcraft_io::vfs::temp_dir().join(format!("sc-plugin-preview-parts-{}", std::process::id()));
+    let library = root.join("library");
+    std::fs::create_dir_all(&library).unwrap();
+    let part = library.join("bracket.sc");
+    let outside = root.join("outside.sc");
+    let mut source = Session::default();
+    source.execute("solid.box", &json!({"length":10,"width":20,"height":5})).unwrap();
+    source.execute("file.save_as", &json!({"path":part})).unwrap();
+    std::fs::copy(&part, &outside).unwrap();
+    let live = Session::default();
+    let before = live.doc.clone();
+    let mut host = panel_host();
+    host.session = live.scratch();
+    host.session.plugin_state.preview = true;
+    host.groups.insert("file".into());
+    host.file_read_folders.push(library.clone());
+    host.file_folders.push(library.clone()); // Even ambient write authority cannot enable preview writers.
+    let bytes = std::fs::read(&part).unwrap();
+    host.begin_transaction().unwrap();
+    let inserted = host.run_command("component.insert_design", &json!({"path":part})).unwrap();
+    let component = inserted["component"].as_u64().unwrap();
+    let link = host.transaction.as_ref().unwrap().doc.links[&component].path.clone();
+    assert!(link_read_scope(&link).is_none(), "a disposable preview does not consume a permanent link scope");
+    assert!(host.run_command("component.insert_design", &json!({"path":outside})).is_err());
+    for command in ["file.save", "doc.open", "file.export_step", "file.new"] {
+        let error = host.run_command(command, &json!({"path":library.join("written.sc")})).unwrap_err();
+        assert!(error.to_string().contains("from a preview"), "{command}: {error}");
+    }
+    host.commit_transaction().unwrap();
+    assert!(!host.session.doc.links.is_empty(), "the scratch design contains the fitting");
+    assert!(std::sync::Arc::ptr_eq(&live.doc, &before));
+    assert!(live.doc.links.is_empty());
+    assert!(live.undo.is_empty());
+    assert!(!library.join("written.sc").exists());
+    assert_eq!(std::fs::read(&part).unwrap(), bytes);
+
+    // Acceptance records the scope; a later preview of the same path must not replace it
+    // with its read-only scope. The accepted grant here allows both reading and writing.
+    host.session.plugin_state.preview = false;
+    host.begin_transaction().unwrap();
+    host.run_command("component.insert_design", &json!({"path":part})).unwrap();
+    host.commit_transaction().unwrap();
+    assert!(link_read_scope(&link).unwrap().check_write(&link).is_ok());
+    host.session.plugin_state.preview = true;
+    host.begin_transaction().unwrap();
+    host.run_command("component.insert_design", &json!({"path":part})).unwrap();
+    host.rollback_transaction().unwrap();
+    assert!(link_read_scope(&link).unwrap().check_write(&link).is_ok(), "preview preserves the retained scope");
+
+    // Approval remains mandatory even for an input reader in preview.
+    host.groups.clear();
+    host.begin_transaction().unwrap();
+    let error = host.run_command("component.insert_design", &json!({"path":part})).unwrap_err();
+    assert!(error.to_string().contains("`file` permission"), "{error}");
+    std::fs::remove_dir_all(root).unwrap();
+}
