@@ -369,14 +369,23 @@ impl ModelBody {
     /// `None` when nothing is left. A body of the model before the feature, cut by tools that all
     /// have a recipe, remembers what that gave: a later
     /// evaluation cutting it the same way takes that instead of cutting again.
-    fn cut(&self, tools: &[Traced], bop: BoolOp) -> Result<Option<Traced>> {
-        let key = recipe_of(tools).filter(|_| matches!(self.made, crate::lineage::Made::Before)).map(|recipe| {
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (recipe, bop == BoolOp::Cut, &self.name).hash(&mut h);
-            h.finish()
-        });
+    fn cut(&self, tools: &[Traced], bop: BoolOp, validation: kernel::Validation) -> Result<Option<Traced>> {
+        // A certified retry must rebuild a fast cut. A preview with checks off
+        // may be recording operands for a later check, so do not replay it here.
+        let key =
+            recipe_of(tools).filter(|_| validation != kernel::Validation::Off && matches!(self.made, crate::lineage::Made::Before)).map(|recipe| {
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                (recipe, bop == BoolOp::Cut, &self.name, validation.id(), certify_digest(kernel::rigor::rigor())).hash(&mut h);
+                h.finish()
+            });
         let known = key.and_then(|k| self.cuts.lock().ok().and_then(|cuts| cuts.iter().find(|c| c.key == k).cloned()));
-        if let Some(c) = known {
+        // EachStep checked before insertion. EachFeature stored the cut before
+        // its check ran: reuse only a pass, never a refusal or a missing check.
+        // failing_check shares the record's report and runs outside the cuts lock.
+        if let Some(c) = known
+            && (validation == kernel::Validation::EachStep
+                || c.left.as_ref().is_some_and(|b| kernel::failing_check(&b.body).is_ok_and(|check| check.passed())))
+        {
             return Ok(c.left);
         }
         let mut left = Some(self.traced());
@@ -12253,6 +12262,14 @@ impl Model {
                 let mut apart: Option<(Vec<(String, kernel::KeptCheck)>, Vec<(ModelBody, bool)>)> = None;
                 let refused = checks.refused(i);
                 let was_refused = refused.is_some();
+                // A detached refusal rewinds to the original inputs. Give it the same
+                // single certified retry as an inline refusal. Check the retry here
+                // so even a second refusal cannot rewind this feature again.
+                let retry_refused = was_refused
+                    && self.preview == PreviewRigor::Off
+                    && feature_rigor(doc, f) == kernel::rigor::Rigor::Fast
+                    && !kernel::watch::cancelled()
+                    && !crate::progress::cancelled();
                 // Capture the code only if the returned error matches the failed call.
                 // A recovered failure earlier in this feature is not the feature's error.
                 let mut kernel_error_code = None;
@@ -12268,7 +12285,7 @@ impl Model {
                 let mut r = match frame_error.or(bad_param) {
                     _ if cached.is_some() => Ok(()),
                     Some(e) => Err(kernel::KernelError::Failed(e)),
-                    None if refused.is_some() => {
+                    None if was_refused && !retry_refused => {
                         let refused = refused.clone().map(|x| (x.error, x.warning, x.import_report, x.repair));
                         match refused {
                             Some((e, w, ir, rp)) => {
@@ -12282,7 +12299,7 @@ impl Model {
                         // With "Certify geometry" off, a feature that fails is run once more
                         // certified, from the state it started from: what the sampled bounds let
                         // through, the proofs may refine (kernel::rigor).
-                        let first = feature_rigor(doc, f);
+                        let first = if retry_refused { kernel::rigor::Rigor::Certified } else { feature_rigor(doc, f) };
                         // The notes it starts with: the state it starts from is made again only
                         // for a retry, not copied ahead of every feature.
                         // A fast preview shows the fast run's refusal ([`Model::set_preview`]);
@@ -12352,7 +12369,10 @@ impl Model {
                                     // The checks the feature's steps left to its end: the bodies it keeps.
                                     if !deferred {
                                         Ok(())
-                                    } else if let Some(detached) = checks.detach(&state, &next) {
+                                    } else if !retry_refused
+                                        && at == first
+                                        && let Some(detached) = checks.detach(&state, &next)
+                                    {
                                         apart = Some((detached, replaced(&state, &next)));
                                         Ok(())
                                     } else {
@@ -12360,6 +12380,45 @@ impl Model {
                                     }
                                 })
                             });
+                            // With no worker free, start runs the check synchronously.
+                            // Its error must go through the same retry decision below.
+                            let mut r = r;
+                            if r.is_ok()
+                                && let Some(after) = apart.take()
+                            {
+                                // Where a refusal of this feature's check, running beside the features after
+                                // it, takes the evaluation back to: the loop's state before this feature.
+                                let saved = overlap::Saved {
+                                    state: state.clone(),
+                                    reserved: reserved.clone(),
+                                    out_len: out.len(),
+                                    reuse: reuse_in,
+                                    prev_fp: prev_fp_in,
+                                    recomputed: recomputed - 1,
+                                    restored,
+                                    poses: poses.clone(),
+                                    component_keys: component_keys.clone(),
+                                    moved: moved.clone(),
+                                    failed: failed.clone(),
+                                    rolled_results: rolled_results.clone(),
+                                    occurrence_transforms: stepper.as_ref().map(CaptureStepper::occurrence_transforms),
+                                    joint_states: stepper.as_ref().map(CaptureStepper::joint_states),
+                                    joints_dirty: stepper.as_ref().is_some_and(CaptureStepper::joints_dirty),
+                                    all_joints_resolved: stepper.as_ref().is_some_and(CaptureStepper::all_joints_resolved),
+                                    resolved_joints: resolved_joints.clone(),
+                                };
+                                let failure = overlap::Failure {
+                                    error: kernel::KernelError::Failed(String::new()),
+                                    warning: split_input_warning.clone().unwrap_or_else(|| warning.clone()),
+                                    import_report: import_report.clone(),
+                                    repair: repair.clone(),
+                                    ms: t0.elapsed().as_secs_f64() * 1000.0,
+                                };
+                                let name = f.name.clone();
+                                let pool = checks.threads();
+                                let (after, inputs) = after;
+                                r = checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs, &pool)));
+                            }
                             // A refusal the fast run worded by its rigor (a shell's thinner-wall
                             // hint) is not the certified run's, whatever its kind.
                             let settled = settled && !retried.worded_by_rigor();
@@ -12394,42 +12453,6 @@ impl Model {
                 // bodies that check runs on: the bodies as its steps left them.
                 let check_warning = split_input_warning.clone().unwrap_or_else(|| warning.clone());
                 let checked_bodies: Option<Vec<Body>> = records.then(|| next.bodies.iter().map(|b| b.body.clone()).collect());
-                if r.is_ok()
-                    && let Some(after) = apart.take()
-                {
-                    // Where a refusal of this feature's check, running beside the features after
-                    // it, takes the evaluation back to: the loop's state before this feature.
-                    let saved = overlap::Saved {
-                        state: state.clone(),
-                        reserved: reserved.clone(),
-                        out_len: out.len(),
-                        reuse: reuse_in,
-                        prev_fp: prev_fp_in,
-                        recomputed: recomputed - 1,
-                        restored,
-                        poses: poses.clone(),
-                        component_keys: component_keys.clone(),
-                        moved: moved.clone(),
-                        failed: failed.clone(),
-                        rolled_results: rolled_results.clone(),
-                        occurrence_transforms: stepper.as_ref().map(CaptureStepper::occurrence_transforms),
-                        joint_states: stepper.as_ref().map(CaptureStepper::joint_states),
-                        joints_dirty: stepper.as_ref().is_some_and(CaptureStepper::joints_dirty),
-                        all_joints_resolved: stepper.as_ref().is_some_and(CaptureStepper::all_joints_resolved),
-                        resolved_joints: resolved_joints.clone(),
-                    };
-                    let failure = overlap::Failure {
-                        error: kernel::KernelError::Failed(String::new()),
-                        warning: check_warning.clone(),
-                        import_report: import_report.clone(),
-                        repair: repair.clone(),
-                        ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    };
-                    let name = f.name.clone();
-                    let pool = checks.threads();
-                    let (after, inputs) = after;
-                    r = checks.start(i, f.id, key.whole, saved, failure, move || kernel::guard(&name, || run_kept(after, inputs, &pool)));
-                }
                 if r.is_ok() && cached.is_none() {
                     // Profiles picked by curves that no longer bound a profile exactly were found
                     // by their best match: say which.
@@ -12459,6 +12482,7 @@ impl Model {
                 }
                 let ms = match (&cached, refused) {
                     (Some(c), _) => c.ms,
+                    (None, Some(x)) if retry_refused => x.ms + t0.elapsed().as_secs_f64() * 1000.0,
                     (None, Some(x)) => x.ms,
                     (None, None) => t0.elapsed().as_secs_f64() * 1000.0,
                 };
@@ -15729,6 +15753,8 @@ fn apply_traced_with(
                 Replace(Box<Traced>, Option<Traced>),
                 Remove(Option<Traced>),
             }
+            // Capture before dispatch: the document's validation guard is thread-local.
+            let cut_validation = EVAL_VALIDATION.get();
             let run_one = |&(ti, into): &(usize, Option<Mat>)| -> Result<CutOutcome> {
                 let Some(target) = state.bodies.get(ti) else { return Err(DocError::Invalid("body".into())) };
                 let placed;
@@ -15749,11 +15775,11 @@ fn apply_traced_with(
                             }
                             None => keep,
                         };
-                        target.cut(local_keep, BoolOp::Intersect)?.filter(|b| b.body.face_count() > 0)
+                        target.cut(local_keep, BoolOp::Intersect, cut_validation)?.filter(|b| b.body.face_count() > 0)
                     }
                     None => None,
                 };
-                let acc = target.cut(local_tools, bop)?;
+                let acc = target.cut(local_tools, bop, cut_validation)?;
                 if op == Operation::Intersect && acc.as_ref().is_none_or(|b| b.body.face_count() == 0) {
                     // A tool that meets the body yet leaves nothing is a failed boolean, not an empty result.
                     let mut met = false;

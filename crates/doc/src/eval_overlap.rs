@@ -892,6 +892,49 @@ mod tests {
         out
     }
 
+    /// A fast refusal must rebuild the cut exactly once at certified rigor. The
+    /// rejected boolean must not satisfy that retry from the target's recipe cache.
+    #[test]
+    fn a_refused_cut_retries_once_and_still_refuses_the_bad_block() {
+        use super::super::Model;
+        kernel::rigor::following_designs(|| {
+            let mut doc = refused_join();
+            doc.certify_geometry = false;
+            let cut = doc
+                .add_feature(
+                    crate::FeatureKind::Box {
+                        corner: crate::point_expr(cad_values::Vec3::new(15.0, 25.0, 5.0)),
+                        length: "10".into(),
+                        width: "10".into(),
+                        height: "10".into(),
+                        operation: crate::Operation::Cut,
+                        centred: false,
+                        turn: None,
+                    },
+                    Some("Cut"),
+                )
+                .unwrap();
+            let mut reference = None;
+            for (certified, background) in [(true, false), (false, false), (false, true)] {
+                doc.certify_geometry = certified;
+                let mut m = Model::new();
+                m.set_validation(kernel::Validation::EachFeature);
+                m.set_background_checks(background);
+                m.evaluate(&doc);
+                if m.settle_feature_checks(true) {
+                    m.evaluate(&doc);
+                }
+                assert!(!m.checking_features());
+                let message = m.result(cut).unwrap().error.as_deref().expect("bad cut accepted");
+                assert!(message.contains("check refuses the result"), "{message}");
+                let built = m.cache.lock().unwrap().built;
+                assert_eq!(built, if certified { 2 } else { 3 }, "one import, one cut, and only fast retries");
+                let outcome = outcome_of(&m);
+                assert_eq!(&outcome, reference.get_or_insert_with(|| outcome.clone()));
+            }
+        });
+    }
+
     /// The window's evaluation shows its results before the checks of its last features end
     /// (`Model::set_background_checks`). Settled, and evaluated again where a check refused,
     /// it ends with the results, errors and warnings of the evaluation that waited for them,
