@@ -344,7 +344,7 @@ fn named_for(
             failure.requested_limits = requested_limits.clone();
             crate::EngineError::PluginFailed(failure)
         }
-        e @ (crate::EngineError::Other(_) | crate::EngineError::Feature(_)) => {
+        e @ (crate::EngineError::Other(_) | crate::EngineError::Feature(_) | crate::EngineError::RefusedFaces(_)) => {
             let text = e.to_string();
             let text = text.strip_prefix("plugin: ").unwrap_or(&text);
             match file {

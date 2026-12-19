@@ -112,6 +112,7 @@ mod point_expr;
 mod points;
 mod profile_refs;
 pub mod progress;
+mod refused_faces;
 pub mod routes;
 pub mod worker_scope;
 pub use thread_forms::ScrewThread;
@@ -415,6 +416,133 @@ pub enum DocError {
     /// 0; `what` is the curve or edge, as the user sees it.
     #[error("loft connector {} has no point on section {}: {what} is not on the section any more; move the connector or remove it", .connector + 1, .section + 1)]
     LoftConnectorLost { connector: usize, section: usize, what: String },
+    /// A feature refused some faces of its body: `message` says why in words, as the feature's
+    /// error always reads; `faces` lists them, grouped by why, for a dialog to list and light;
+    /// `code`, the failure code of the kernel call that refused them, where one did.
+    #[error("{message}")]
+    RefusedFaces { message: String, faces: Box<RefusedFaces>, code: Option<solidcraft_kernel::ErrorCode> },
+}
+
+/// Faces a feature refused ([`DocError::RefusedFaces`]), as faces of the body before the feature.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedFaces {
+    /// The body the faces are on.
+    pub body: String,
+    /// What the feature was asked to do, for the short line a dialog shows above the list
+    /// ("Can't draft one face at 20°."); the error's own words stay its message.
+    pub head: RefusedHead,
+    pub groups: Vec<RefusedGroup>,
+}
+
+/// What a feature that refused faces was asked to do ([`RefusedFaces`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
+pub enum RefusedHead {
+    /// Draft faces by `degrees`.
+    Draft { degrees: f64 },
+    /// Draft the walls by `degrees` with Enlarge (Parting Draft).
+    Enlarge { degrees: f64 },
+    /// Keep the faces undrafted (Parting Draft: every face listed was picked in Keep undrafted
+    /// and can't stay as drawn).
+    Keep,
+}
+
+/// The faces refused for one reason ([`RefusedFaces`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedGroup {
+    /// Why: a dialog says it, and what to do, in its own words.
+    pub why: RefusedWhy,
+    pub faces: Vec<RefusedFace>,
+    /// The features the refusing feature could be moved before in the History, so that these
+    /// faces come after it (Parting Draft: the later features that made them); empty where
+    /// moving it isn't the advice.
+    pub move_before: Vec<String>,
+    /// The features whose corners these faces round and that can draw them square instead, to
+    /// round them after the refusing feature (Parting Draft: the body's own feature or a join,
+    /// for corner rounds that aren't full rounds); empty where that isn't the advice.
+    pub draw_square: Vec<String>,
+    /// Where some of these faces can't be helped yet (Parting Draft: full rounds of the body's
+    /// own feature or a join, which must get smaller to follow the drafted walls): the features
+    /// that made them, empty when none is known; `None` where every face has advice.
+    pub cannot_follow: Option<Vec<String>>,
+}
+
+/// Why faces were refused ([`RefusedGroup`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RefusedWhy {
+    /// The face closes to nothing between the faces beside it as they move.
+    Closes,
+    /// An edge of the face closes to nothing as the faces move.
+    EdgeVanishes,
+    /// The moved faces' outlines cross.
+    LoopsCross,
+    /// A gap in the moved faces' outlines can't be bridged.
+    LoopGap,
+    /// The body built fails the kernel's check.
+    FailsCheck,
+    /// The body built isn't one solid.
+    NotManifold,
+    /// The kernel refused the face for a reason it doesn't name.
+    Other,
+    /// Part of the face leans back toward the parting plane (an undercut).
+    Undercut,
+    /// Kept undrafted, but tangent to a drafted wall: it can't stay as drawn.
+    KeptTangent,
+    /// A hole or inside round whose axis runs across the pull.
+    HoleAcross,
+    /// Already leans away from the parting plane, but by less than the angle.
+    DraftedLess,
+    /// A wall almost square to the pull, but not exactly.
+    NearlySquare,
+    /// A round with less than the angle somewhere that can't follow the drafted walls.
+    TooLittle,
+    /// Its draft can't be checked (a surface the kernel can't bound).
+    Unproved,
+    /// Enlarged walls would run into each other: the face whose moved outline crossed, one
+    /// involved (the kernel doesn't name the other).
+    GrowsInto,
+    /// As [`RefusedWhy::GrowsInto`], where that face is a floor (a top or a bottom) the
+    /// features that would grow into each other stand on.
+    GrowsIntoOnFloor,
+    /// As [`RefusedWhy::GrowsInto`], where the kernel names no face of the body: the group lists
+    /// none.
+    GrowsIntoUnlisted,
+}
+
+/// What kind of face a refused face is ([`RefusedFace`]), in the words a dialog lists it by:
+/// from its surface and how it lies against the pull, as the kernel reports them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum RefusedKind {
+    /// A plane along the pull.
+    Wall,
+    /// A plane at a slant to the pull (one already tilted).
+    TaperedWall,
+    /// A plane across the pull, or a surface with no analytic form.
+    Face,
+    /// A cylinder across the pull with the material outside it: a hole or an inside round.
+    HoleWall,
+    /// A cylinder or cone along the pull: a hole's wall or a boss's (the kernel doesn't say
+    /// which side its material is on yet).
+    RoundWall,
+    /// A fillet or edge round, a torus, or any other cylinder.
+    Round,
+    /// A sphere: where three rounds meet.
+    CornerRound,
+}
+
+/// One refused face ([`RefusedGroup`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedFace {
+    /// The face, in the body's face order.
+    pub face: usize,
+    /// Its name in the design (`F15:side`), for hover text and copied details.
+    pub name: String,
+    /// The feature that made it, when the design has it.
+    pub feature: Option<String>,
+    /// What kind of face it is.
+    pub kind: RefusedKind,
 }
 
 /// A projection of a sketch whose named face or edge is gone ([`DocError::LostProjections`]).

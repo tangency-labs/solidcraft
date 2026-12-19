@@ -6735,6 +6735,124 @@ fn editing_a_surface_offset_keeps_its_tolerance() {
     assert_eq!(app.session.doc.feature(id).unwrap().kind, before);
 }
 
+/// A refusal's head line is the short sentence of the agreed design, not the kernel's words:
+/// "Can't draft one face at 20°.", the count for more than one, the angle without trailing zeros.
+#[test]
+fn a_refused_draft_s_head_line_says_how_many_faces_at_what_angle() {
+    use solidcraft_engine::doc::RefusedHead;
+    crate::i18n::install();
+    assert_eq!(crate::dialogs::refused_head(&RefusedHead::Draft { degrees: 20.0 }, 1), "Can't draft one face at 20°.");
+    assert_eq!(crate::dialogs::refused_head(&RefusedHead::Draft { degrees: 2.5 }, 3), "Can't draft 3 faces at 2.5°.");
+    assert_eq!(crate::dialogs::refused_head(&RefusedHead::Enlarge { degrees: 3.0 }, 1), "Can't draft the walls at 3° with Enlarge.");
+}
+
+/// Faces picked in Keep undrafted that can't stay as drawn are headed as faces that can't be kept
+/// undrafted, not as faces to draft: "Can't keep one face undrafted.", and the count for more.
+#[test]
+fn kept_faces_that_cannot_stay_as_drawn_head_the_list_as_kept_undrafted() {
+    use solidcraft_engine::doc::RefusedHead;
+    crate::i18n::install();
+    assert_eq!(crate::dialogs::refused_head(&RefusedHead::Keep, 1), "Can't keep one face undrafted.");
+    assert_eq!(crate::dialogs::refused_head(&RefusedHead::Keep, 2), "Can't keep 2 faces undrafted.");
+}
+
+/// Parting Draft's advice names the features to move it before, as the agreed design shows it
+/// ("move Parting Draft before Fillet1 and Fillet2 in the History"), or to draw square, says a
+/// full round can't follow yet, gives the hole group's and the undercuts' plain advice, and tells
+/// a face tilted too little the angle it needs.
+#[test]
+fn parting_draft_s_advice_names_the_features_to_move_it_before() {
+    use solidcraft_engine::doc::{RefusedGroup, RefusedHead, RefusedWhy};
+    crate::i18n::install();
+    let head = RefusedHead::Draft { degrees: 3.0 };
+    let names = |n: &[&str]| n.iter().map(|f| f.to_string()).collect::<Vec<_>>();
+    let rounds = |before: &[&str], square: &[&str], full: Option<&[&str]>| RefusedGroup {
+        why: RefusedWhy::TooLittle,
+        faces: Vec::new(),
+        move_before: names(before),
+        draw_square: names(square),
+        cannot_follow: full.map(names),
+    };
+    let plain = |why| RefusedGroup { why, faces: Vec::new(), move_before: Vec::new(), draw_square: Vec::new(), cannot_follow: None };
+    let advice = |g: RefusedGroup| crate::dialogs::refused_advice(&g, &head);
+    assert_eq!(advice(plain(RefusedWhy::HoleAcross)), "Keep them undrafted.");
+    assert_eq!(advice(plain(RefusedWhy::Undercut)), "Keep them undrafted, or check the parting plane.");
+    assert_eq!(advice(plain(RefusedWhy::DraftedLess)), "Give them at least 3° where they're made: their sketch or an earlier draft.");
+    assert_eq!(advice(rounds(&["Fillet1"], &[], None)), "Move Parting Draft before Fillet1 in the History, so the rounds come after it.");
+    assert_eq!(
+        advice(rounds(&["Fillet1", "Fillet2", "Fillet3"], &[], None)),
+        "Move Parting Draft before Fillet1, Fillet2 and Fillet3 in the History, so the rounds come after it."
+    );
+    assert_eq!(advice(rounds(&[], &["Base"], None)), "Draw these corners square in Base, then round them after the draft.");
+    assert_eq!(advice(rounds(&[], &[], Some(&["Housing"]))), "These can't follow the drafted walls yet.");
+    assert_eq!(
+        advice(rounds(&["Fillet1"], &[], Some(&["Housing"]))),
+        "Move Parting Draft before Fillet1 in the History, so the rounds come after it. Those from Housing can't follow the drafted walls yet."
+    );
+    assert_eq!(
+        advice(rounds(&[], &["Base"], Some(&[]))),
+        "Draw these corners square in Base, then round them after the draft. The others can't follow the drafted walls yet."
+    );
+    assert_eq!(
+        advice(rounds(&["Fillet1"], &["Base"], Some(&["Housing"]))),
+        "Move Parting Draft before Fillet1 in the History, so the rounds come after it. Draw these corners square in Base, then round them after \
+         the draft. Those from Housing can't follow the drafted walls yet."
+    );
+    let mut unproved = plain(RefusedWhy::Unproved);
+    assert_eq!(advice(unproved.clone()), "Draft these faces by hand.");
+    unproved.move_before = names(&["Fillet1"]);
+    assert_eq!(advice(unproved), "Move Parting Draft before Fillet1 in the History, so the rounds come after it.");
+}
+
+/// Enlarge's walls running into each other read the same reason with or without a face listed,
+/// and advice that points at the listed face only where there is one: the floor's, another
+/// face's, or, with none listed, what to try.
+#[test]
+fn walls_that_run_into_each_other_read_their_reason_and_advice() {
+    use solidcraft_engine::doc::{RefusedGroup, RefusedHead, RefusedWhy};
+    crate::i18n::install();
+    let head = RefusedHead::Enlarge { degrees: 3.0 };
+    let group = |why| RefusedGroup { why, faces: Vec::new(), move_before: Vec::new(), draw_square: Vec::new(), cannot_follow: None };
+    let advice = |why| crate::dialogs::refused_advice(&group(why), &head);
+    for why in [RefusedWhy::GrowsInto, RefusedWhy::GrowsIntoOnFloor, RefusedWhy::GrowsIntoUnlisted] {
+        assert_eq!(solidcraft_ui_text::tr_by_id(crate::dialogs::refused_why_ids(why).0), "Enlarged walls would run into each other");
+    }
+    assert_eq!(
+        advice(RefusedWhy::GrowsInto),
+        "At least one feature would grow into another where the listed face is. Add clearance between the features that meet, lower the \
+         angle, or use Shrink."
+    );
+    assert_eq!(
+        advice(RefusedWhy::GrowsIntoOnFloor),
+        "Features standing on the listed face would grow into each other. Add clearance between those features, lower the angle, or use \
+         Shrink."
+    );
+    assert_eq!(advice(RefusedWhy::GrowsIntoUnlisted), "Add clearance between the features, lower the angle, or use Shrink.");
+    assert_eq!(crate::dialogs::refused_head(&head, 0), "Can't draft the walls at 3° with Enlarge.");
+}
+
+/// A refused face is ringed where the model has it now: found again by its name after a later
+/// feature renumbered the body's faces (a pocket cut into the post), and not at all once no
+/// face has the name.
+#[test]
+fn a_refused_face_is_found_again_by_its_name() {
+    use solidcraft_engine::doc::naming;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"})).unwrap();
+    let index_of = |h: &Harness, name: &str| {
+        let st = h.app.session.model.state();
+        naming::face_names(st.body("Post").unwrap()).iter().position(|n| n == name)
+    };
+    let before = index_of(&h, "F1:-x").unwrap();
+    assert_eq!(crate::dialogs::refused_face_now(&h.app, "Post", before, "F1:-x"), Some(before));
+    h.app.run("solid.box", json!({"length": 4, "width": 4, "height": 10, "corner": [3, 3, 40], "operation": "cut", "targets": ["Post"]})).unwrap();
+    let now = index_of(&h, "F1:-x");
+    assert!(now.is_some());
+    assert_eq!(crate::dialogs::refused_face_now(&h.app, "Post", before, "F1:-x"), now);
+    assert_eq!(crate::dialogs::refused_face_now(&h.app, "Post", before, "F9:none"), None);
+    assert_eq!(crate::dialogs::refused_face_now(&h.app, "Nothing", before, "F1:-x"), None);
+}
+
 #[test]
 fn loft_cylinder_top_and_offset_circle_keep_sections_not_hidden_origin() {
     let mut h = Harness::new();

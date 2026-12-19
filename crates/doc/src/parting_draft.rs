@@ -399,7 +399,10 @@ fn advice(doc: &Document, mb: &ModelBody, why: Why, faces: &[(String, bool)], an
     let rounds = names.iter().all(|n| crate::naming::blend_sides(n).is_some());
     match why {
         Why::Undercut => "keep them undrafted, or check the parting plane".into(),
-        Why::KeptTangent => "take them out of Keep undrafted, or keep the walls they touch too".into(),
+        Why::KeptTangent => {
+            let listed = if faces.len() == 1 { "the listed face" } else { "the listed faces" };
+            format!("remove {listed} from Keep undrafted, or add the walls next to {listed} to Keep undrafted")
+        }
         Why::HoleAcross => "keep them undrafted".into(),
         Why::DraftedLess => format!("give them at least {} where they're made: their sketch or an earlier draft", degrees(angle)),
         Why::NearlySquare => "make them exactly along the pull where they're made".into(),
@@ -415,6 +418,158 @@ fn advice(doc: &Document, mb: &ModelBody, why: Why, faces: &[(String, bool)], an
     }
 }
 
+/// The reasons a face is refused, in the order a refusal lists them.
+const WHYS: [Why; 7] = [Why::Undercut, Why::KeptTangent, Why::HoleAcross, Why::DraftedLess, Why::NearlySquare, Why::TooLittle, Why::Unproved];
+
+/// The refusal of faces `refused` of `mb` (faces of the body before the feature): its words are
+/// [`refusal_message`]'s, and it carries the faces, grouped by why, for the dialog to list and
+/// light. In each group the rows follow the History (the feature that made each face), then the
+/// body's face order. Rounds that can't follow carry what [`rounds_advice`] says of them, and
+/// faces of a later Fillet's rounds that can't be checked name the Fillet to move before, as the
+/// words do ([`advice`]); no other group names a feature.
+fn refusal_error(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], angle: f64, mb_facts: &[FaceFacts]) -> DocError {
+    let names = crate::naming::face_names(mb);
+    let mut groups = Vec::new();
+    for why in WHYS {
+        let mut rows: Vec<(usize, usize, crate::RefusedFace)> = Vec::new();
+        let mut group_names = Vec::new();
+        let mut flagged = Vec::new();
+        for &(k, _) in refused.iter().filter(|(_, w)| *w == why) {
+            let name = names.get(k).cloned().unwrap_or_else(|| format!("face {k}"));
+            let made = made_by(doc, mb, &name);
+            let mut kind = crate::refused_faces::kind_of(mb_facts.get(k), &name);
+            // An inside round drawn as an arc in a profile is a round, not a hole: a hole is a
+            // whole circle there, or a cut's, a hole's or a tube's bore.
+            if kind == crate::RefusedKind::HoleWall
+                && made.as_ref().and_then(|(at, ..)| doc.features.get(*at)).is_some_and(|f| side_of_an_arc(doc, f, &name))
+            {
+                kind = crate::RefusedKind::Round;
+            }
+            let at = made.as_ref().map_or(0, |(at, ..)| *at);
+            group_names.push(name.clone());
+            flagged.push((name.clone(), mb_facts.get(k).is_some_and(|f| f.full_round)));
+            rows.push((at, k, crate::RefusedFace { face: k, feature: made.map(|(_, f, _)| f), kind, name }));
+        }
+        if rows.is_empty() {
+            continue;
+        }
+        rows.sort_by_key(|(at, k, _)| (*at, *k));
+        let mut group =
+            crate::RefusedGroup { why: refused_why(why), faces: Vec::new(), move_before: Vec::new(), draw_square: Vec::new(), cannot_follow: None };
+        match why {
+            Why::TooLittle => {
+                let r = rounds_advice(doc, mb, &flagged);
+                group.move_before = r.later;
+                group.draw_square = r.square;
+                group.cannot_follow = (!r.full.is_empty() || r.unnamed).then_some(r.full);
+            }
+            Why::Unproved => {
+                let (later, others) = some_later(doc, mb, &group_names);
+                let rounds = group_names.iter().all(|n| crate::naming::blend_sides(n).is_some());
+                if rounds && !others {
+                    group.move_before = later;
+                }
+            }
+            _ => {}
+        }
+        group.faces = rows.into_iter().map(|(.., f)| f).collect();
+        groups.push(group);
+    }
+    let message = refusal_message(doc, mb, refused, angle, mb_facts);
+    let faces = crate::RefusedFaces { body: mb.name.clone(), head: refused_head(&groups, angle), groups };
+    DocError::RefusedFaces { message, faces: Box::new(faces), code: None }
+}
+
+/// Enlarge's walls running into each other ([`refusal`]'s `message`), listed under the error,
+/// reason and advice every refusal of faces has. Where the kernel names a face of `mb` (`face`: the
+/// face whose moved outline crossed), it is listed; the kernel doesn't say which feature grows
+/// into which, so the face is one involved, not the cause: the list says at least one feature
+/// grows into another there. Where it names none, or the face isn't one of `mb`'s, the group lists
+/// no face and its advice doesn't point at one.
+fn grows_into(doc: &Document, mb: &ModelBody, face: Option<usize>, angle: f64, message: String, mb_facts: &[FaceFacts]) -> DocError {
+    let listed = face.map(|face| {
+        let names = crate::naming::face_names(mb);
+        let name = names.get(face).cloned().unwrap_or_else(|| format!("face {face}"));
+        let feature = made_by(doc, mb, &name).map(|(_, f, _)| f);
+        let kind = crate::refused_faces::kind_of(mb_facts.get(face), &name);
+        crate::RefusedFace { face, feature, kind, name }
+    });
+    let group = crate::RefusedGroup {
+        why: grows_into_why(face.map(|face| mb_facts.get(face))),
+        faces: listed.into_iter().collect(),
+        move_before: Vec::new(),
+        draw_square: Vec::new(),
+        cannot_follow: None,
+    };
+    let faces = crate::RefusedFaces { body: mb.name.clone(), head: crate::RefusedHead::Enlarge { degrees: angle.to_degrees() }, groups: vec![group] };
+    DocError::RefusedFaces { message, faces: Box::new(faces), code: None }
+}
+
+/// What the dialog's head says the refused faces were asked to do: kept undrafted when every
+/// group is of faces picked in Keep undrafted that can't stay as drawn ("Can't keep 2 faces
+/// undrafted."), else drafted at `angle`, which a list that also has faces to draft is about.
+fn refused_head(groups: &[crate::RefusedGroup], angle: f64) -> crate::RefusedHead {
+    if !groups.is_empty() && groups.iter().all(|g| g.why == crate::RefusedWhy::KeptTangent) {
+        crate::RefusedHead::Keep
+    } else {
+        crate::RefusedHead::Draft { degrees: angle.to_degrees() }
+    }
+}
+
+/// Why Enlarge's walls running into each other are listed: at a floor the face `listed` (its
+/// facts) is, at another face, or with no face listed (`None`).
+fn grows_into_why(listed: Option<Option<&FaceFacts>>) -> crate::RefusedWhy {
+    match listed {
+        None => crate::RefusedWhy::GrowsIntoUnlisted,
+        Some(facts) if a_floor(facts) => crate::RefusedWhy::GrowsIntoOnFloor,
+        Some(_) => crate::RefusedWhy::GrowsInto,
+    }
+}
+
+/// Whether a face (its `facts`) is a floor features stand on: a plane square to the pull, a top
+/// or a bottom, which the walls growing into each other rise from.
+fn a_floor(facts: Option<&FaceFacts>) -> bool {
+    facts.is_some_and(|f| f.lie == Lie::Across && f.shape == Shape::Plane)
+}
+
+/// Whether the face named `name` is a side of feature `f`'s profile drawn by an arc of its sketch
+/// (`F<n>:side:<arc>`, an extrude's or a revolve's): an inside round drawn in the profile, where a
+/// hole would be a whole circle or another feature's cut. Its name is compared whole with each
+/// arc's side name (pieces and a copy's suffix set aside), so any curve id reads right.
+fn side_of_an_arc(doc: &Document, f: &Feature, name: &str) -> bool {
+    let sketch = match &f.kind {
+        crate::FeatureKind::Extrude { sketch, .. } | crate::FeatureKind::Revolve { sketch, .. } => *sketch,
+        _ => return false,
+    };
+    let stem = crate::naming::strip_piece(name);
+    let stem = stem.split_once("@F").map_or(stem, |(s, _)| s);
+    doc.sketch(sketch.0).is_ok_and(|s| {
+        s.curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::Arc { .. }) && stem == format!("F{}:side:{}", f.id, c.id))
+    })
+}
+
+/// Whether Parting Draft's refusal of `faces` is one a certified run gives again: every face is
+/// kept but tangent to a drafted wall ([`Why::KeptTangent`]: how the surfaces lie and touch) or a
+/// plane nearly square to the pull ([`Why::NearlySquare`]: a plane's normal, exact), facts no
+/// proof reads. The other reasons read a curved face's proved normals ([`FaceFacts::normals`]),
+/// which the proofs may tighten, lose or fail on (C30), so their refusals are run again certified.
+pub(crate) fn proofs_cannot_change_refusal(faces: &crate::RefusedFaces) -> bool {
+    !faces.groups.is_empty() && faces.groups.iter().all(|g| matches!(g.why, crate::RefusedWhy::KeptTangent | crate::RefusedWhy::NearlySquare))
+}
+
+/// Why a face is refused, as the refusal's list says it.
+fn refused_why(why: Why) -> crate::RefusedWhy {
+    match why {
+        Why::Undercut => crate::RefusedWhy::Undercut,
+        Why::KeptTangent => crate::RefusedWhy::KeptTangent,
+        Why::HoleAcross => crate::RefusedWhy::HoleAcross,
+        Why::DraftedLess => crate::RefusedWhy::DraftedLess,
+        Why::NearlySquare => crate::RefusedWhy::NearlySquare,
+        Why::TooLittle => crate::RefusedWhy::TooLittle,
+        Why::Unproved => crate::RefusedWhy::Unproved,
+    }
+}
+
 /// The refusal for faces `refused` of `mb` (faces of the body before the feature), grouped by
 /// why and by the feature that made them, with a few short names and what to do: the same
 /// advice as the refusal's list ([`advice`]).
@@ -422,7 +577,7 @@ fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], ang
     let names = crate::naming::face_names(mb);
     let deg = degrees(angle);
     let mut parts = Vec::new();
-    for why in [Why::Undercut, Why::KeptTangent, Why::HoleAcross, Why::DraftedLess, Why::NearlySquare, Why::TooLittle, Why::Unproved] {
+    for why in WHYS {
         let faces: Vec<String> =
             refused.iter().filter(|(_, w)| *w == why).map(|&(k, _)| names.get(k).cloned().unwrap_or_else(|| format!("face {k}"))).collect();
         if faces.is_empty() {
@@ -472,16 +627,16 @@ fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], ang
             }
             Why::KeptTangent => {
                 if one {
-                    "is kept undrafted but is tangent to a drafted wall, so it can't stay as drawn"
+                    "is tangent to a drafted wall and cannot be kept undrafted"
                 } else {
-                    "are kept undrafted but are tangent to a drafted wall, so they can't stay as drawn"
+                    "are tangent to a drafted wall and cannot be kept undrafted"
                 }
             }
             Why::NearlySquare => {
                 if one {
-                    "is within 0.01° of square to the pull, but not exactly"
+                    "is almost, but not exactly, along the pull (within 0.01°)"
                 } else {
-                    "are within 0.01° of square to the pull, but not exactly"
+                    "are almost, but not exactly, along the pull (within 0.01°)"
                 }
             }
             Why::Unproved => "can't be checked for draft",
@@ -750,7 +905,7 @@ fn half(input: &Traced, plane: &Plane, positive: bool) -> Result<Option<Traced>>
 /// The kernel's refusal to draft `which`, in the user's words where we know the cause: with
 /// Shrink, a wall that closes to nothing is an angle too steep for the body; a result that fails
 /// its check is that or the kernel's draft about the parting plane failing, so both are named.
-fn refusal(e: kernel::KernelError, method: PartingMethod, which: &str, kept: &str) -> DocError {
+fn refusal(e: kernel::KernelError, method: PartingMethod, which: &str, kept: &str, angle: f64) -> DocError {
     use kernel::OffsetCause as Cause;
     // The kernel's cause, where it names one; any other refusal is passed on as it is.
     let Some(cause) = (match &e {
@@ -783,11 +938,14 @@ fn refusal(e: kernel::KernelError, method: PartingMethod, which: &str, kept: &st
         PartingMethod::Enlarge if closes || matches!(cause, Cause::LoopGap | Cause::NotManifold) => DocError::Invalid(format!(
             "can't draft {which} with Enlarge: the kernel can't close the drafted walls around the faces kept beside them. Try Shrink"
         )),
-        // Enlarge grows every wall to the outline at the taller side's far end, so a short
-        // feature's walls grow by the whole body's height × tan(angle): beside a taller wall, the
-        // two can run into each other (a gearbox cover: a 5 mm boss 0.7 mm from the housing).
+        // The kernel says only that a moved face's loops cross. With Enlarge that is most often
+        // a short feature's walls, grown by the whole body's height × tan(angle), meeting a taller
+        // wall beside it (a gearbox cover: a 5 mm boss 0.7 mm from the housing); it is also a
+        // round meeting a gusset at a steeper angle. "Would run into each other" fits both, and a
+        // smaller angle is offered as it builds the gusset.
         PartingMethod::Enlarge if cause == Cause::LoopsCross => DocError::Invalid(format!(
-            "can't draft {which} with Enlarge: grown walls run into each other. Enlarge grows every wall by the taller side's height × tan(angle), so a short feature close to a taller wall (a boss beside a housing) can meet it. Use Shrink, or leave more room between them"
+            "can't draft {which} at {} with Enlarge: enlarged walls would run into each other. Use Shrink, lower the angle, or add clearance between the features",
+            degrees(angle)
         )),
         _ => DocError::Kernel(e),
     }
@@ -883,12 +1041,30 @@ pub(crate) fn evaluate(
     };
     // The walls of `cut` that `done` (its faces' treatment) drafts: not kept as drawn (Keep
     // undrafted), and not a cone that already leans away by the angle (it keeps its taper).
-    let draft_side = |cut: Traced, side: f64, which: &str, kept: &str, done: &[Done]| -> Result<Side> {
+    // `whole`: `cut` is the body itself, not cut (a flat back), so its faces are already the body's.
+    let draft_side = |cut: Traced, whole: bool, side: f64, which: &str, kept: &str, done: &[Done]| -> Result<Side> {
         let walls: Vec<usize> = done.iter().enumerate().filter(|(_, d)| **d == Done::Drafted).map(|(k, _)| k).collect();
         if walls.is_empty() {
             return Ok(Side { drafted: cut.clone(), cut, did_draft: false });
         }
-        let drafted = kernel::draft_faces(&cut.body, &walls, &neutral(side), n * side, a).map_err(|e| refusal(e, method, which, kept))?;
+        let drafted = kernel::draft_faces(&cut.body, &walls, &neutral(side), n * side, a).map_err(|e| {
+            // Enlarge's walls running into each other: listed, with the face whose moved
+            // outline crossed where the kernel names one (of `cut`: the body's own face for a
+            // whole body, traced back to it for a cut piece), and with none where it doesn't.
+            let crossed = match &e {
+                kernel::KernelError::Wrapper { error, .. } if error.offset == Some(kernel::OffsetCause::LoopsCross) => Some(error.face),
+                _ => None,
+            };
+            let crossed = crossed.filter(|_| method == PartingMethod::Enlarge);
+            match (crossed, refusal(e, method, which, kept, a)) {
+                (Some(face), DocError::Invalid(message)) => {
+                    let face =
+                        if whole { face.filter(|&k| k < mb.body.face_count()) } else { face.and_then(|k| from_face(cut.body.history(), k, 0)) };
+                    grows_into(doc, &mb, face, a, message, &mb_facts)
+                }
+                (_, refused) => refused,
+            }
+        })?;
         Ok(Side { drafted: Traced::step(drafted, &[&cut]), cut, did_draft: true })
     };
     let input = mb.traced();
@@ -898,13 +1074,13 @@ pub(crate) fn evaluate(
         let side = if hi > on_plane { 1.0 } else { -1.0 };
         let sorted = side_of(&input.body, side, &kept_input)?;
         if !sorted.refused.is_empty() {
-            return Err(DocError::Invalid(refusal_message(doc, &mb, &sorted.refused, a, &mb_facts)));
+            return Err(refusal_error(doc, &mb, &sorted.refused, a, &mb_facts));
         }
         let done: BTreeMap<usize, Done> = sorted.done.iter().copied().enumerate().collect();
         let faces = report(&mb, &done);
         // Nothing is cut, so every wall keeps its name.
         let kept = kept_names(doc, &mb, &done);
-        let made = draft_side(input, side, "the walls", &kept, &sorted.done)?;
+        let made = draft_side(input, true, side, "the walls", &kept, &sorted.done)?;
         st.parting_drafts.insert(f.id, faces);
         if let Some(slot) = st.bodies.get_mut(i) {
             *slot = mb.remade(made.drafted);
@@ -937,7 +1113,7 @@ pub(crate) fn evaluate(
     }
     if !refused.is_empty() {
         let refused: Vec<(usize, Why)> = refused.into_iter().collect();
-        return Err(DocError::Invalid(refusal_message(doc, &mb, &refused, a, &mb_facts)));
+        return Err(refusal_error(doc, &mb, &refused, a, &mb_facts));
     }
     // What is done with each face, as faces of the body before the feature (the faces the cut
     // made, in the parting plane, are left out: they are no face of that body).
@@ -954,9 +1130,10 @@ pub(crate) fn evaluate(
     let kept = kept_names(doc, &mb, &done);
     // The two sides are independent: drafted at the same time (one after the other in the
     // browser build), as the kernel's draft is most of the feature's time.
-    let jobs = [(pos_cut, 1.0, "the walls on the pos side", pos_sorted.done), (neg_cut, -1.0, "the walls on the neg side", neg_sorted.done)];
+    let jobs = [(pos_cut, 1.0, "the walls on the normal side", pos_sorted.done), (neg_cut, -1.0, "the walls on the other side", neg_sorted.done)];
     let mut sides =
-        kernel::map_on_threads(&jobs, 2, |(cut, side, which, done)| carried(|| draft_side(cut.clone(), *side, which, &kept, done))).into_iter();
+        kernel::map_on_threads(&jobs, 2, |(cut, side, which, done)| carried(|| draft_side(cut.clone(), false, *side, which, &kept, done)))
+            .into_iter();
     let mut next_side = || {
         sides
             .next()
@@ -1046,12 +1223,13 @@ pub(crate) fn evaluate(
         } else {
             format!(", where {} (left alone: axis in the parting plane) meets a wall drafted on the other side", still.join(", "))
         };
+        // With Shrink there's nothing to try: the message names the cause and stops there.
         let try_this = match method {
-            PartingMethod::Enlarge => "Try Shrink, which keeps the walls' size at the parting line, or move the parting plane",
-            PartingMethod::Shrink => "Move the parting plane",
+            PartingMethod::Enlarge => ". Try Shrink, which keeps the walls' size at the parting line, or check the parting plane",
+            PartingMethod::Shrink => "",
         };
         return Err(DocError::Invalid(format!(
-            "the two sides don't meet on the same outline at the parting line: the draft would leave a step{at}. {try_this}"
+            "the two sides don't meet on the same outline at the parting line: the draft would leave a step{at}{try_this}"
         )));
     }
     if let Some(slot) = st.bodies.get_mut(i) {
@@ -1067,6 +1245,47 @@ mod tests {
 
     fn facts(lie: Lie, shape: Shape, normals: [f64; 2], tangent: Vec<Tangent>, plane: Option<usize>) -> FaceFacts {
         FaceFacts { lie, shape, normals: Some(normals), catch: Catch::Free, tangent, plane, full_round: false }
+    }
+
+    /// A list of only kept faces that can't stay as drawn is headed as faces kept undrafted; a
+    /// list that also has faces to draft, or none, is headed as a draft at the angle.
+    #[test]
+    fn only_a_list_of_kept_faces_is_headed_as_kept_undrafted() {
+        let group = |why| crate::RefusedGroup { why, faces: Vec::new(), move_before: Vec::new(), draw_square: Vec::new(), cannot_follow: None };
+        let angle = 3.0_f64.to_radians();
+        let draft = crate::RefusedHead::Draft { degrees: angle.to_degrees() };
+        let kept = [group(crate::RefusedWhy::KeptTangent), group(crate::RefusedWhy::KeptTangent)];
+        assert_eq!(super::refused_head(&kept, angle), crate::RefusedHead::Keep);
+        let mixed = [group(crate::RefusedWhy::KeptTangent), group(crate::RefusedWhy::Undercut)];
+        assert_eq!(super::refused_head(&mixed, angle), draft);
+        assert_eq!(super::refused_head(&[group(crate::RefusedWhy::HoleAcross)], angle), draft);
+        assert_eq!(super::refused_head(&[], angle), draft);
+    }
+
+    /// Only a plane square to the pull (a top or a bottom) is a floor features stand on; a wall,
+    /// a round or a slanted face named by the kernel isn't.
+    #[test]
+    fn only_a_plane_across_the_pull_is_a_floor() {
+        let q = std::f64::consts::FRAC_PI_2;
+        assert!(a_floor(Some(&facts(Lie::Across, Shape::Plane, [0.0, 0.0], Vec::new(), Some(0)))));
+        assert!(!a_floor(Some(&facts(Lie::Along, Shape::Plane, [q, q], Vec::new(), Some(0)))));
+        assert!(!a_floor(Some(&facts(Lie::Along, Shape::Cylinder, [q, q], Vec::new(), None))));
+        assert!(!a_floor(Some(&facts(Lie::Other, Shape::Plane, [0.3, 0.3], Vec::new(), Some(0)))));
+        assert!(!a_floor(None));
+    }
+
+    /// Walls running into each other are listed under the floor's advice at a floor the kernel
+    /// names, the general advice at another face, and the advice that points at no face where it
+    /// names none, so the refusal always has its error, reason and advice.
+    #[test]
+    fn walls_that_run_into_each_other_are_listed_with_or_without_a_face() {
+        let q = std::f64::consts::FRAC_PI_2;
+        let floor = facts(Lie::Across, Shape::Plane, [0.0, 0.0], Vec::new(), Some(0));
+        let wall = facts(Lie::Along, Shape::Plane, [q, q], Vec::new(), Some(0));
+        assert_eq!(grows_into_why(Some(Some(&floor))), crate::RefusedWhy::GrowsIntoOnFloor);
+        assert_eq!(grows_into_why(Some(Some(&wall))), crate::RefusedWhy::GrowsInto);
+        assert_eq!(grows_into_why(Some(None)), crate::RefusedWhy::GrowsInto);
+        assert_eq!(grows_into_why(None), crate::RefusedWhy::GrowsIntoUnlisted);
     }
 
     /// A round across the pull rides two drafted planes only where it meets them along edges:
@@ -1156,5 +1375,47 @@ mod tests {
             Err(DocError::Kernel(e)) => assert_eq!(kernel::failure::code_for(&e), Some(code)),
             other => panic!("{other:?}"),
         }
+    }
+
+    /// Each kernel cause a draft of one side is refused with reads as its advice, by method: the
+    /// typed cause (`OffsetCause`, as the kernel-api maps it), never the words. A refusal with no
+    /// cause, or a cause a method has no advice for, is passed on as the kernel's.
+    #[test]
+    fn each_kernel_cause_reads_as_its_method_s_advice() {
+        use kernel::OffsetCause as Cause;
+        let refused = |cause: Option<Cause>| kernel::KernelError::Wrapper {
+            call: "SMLib draft: operation".into(),
+            error: kernel::api::CallError { words: "refused".into(), status: None, offset: cause, face: None },
+            note: String::new(),
+        };
+        let says = |cause, method, kept: &str| match refusal(refused(Some(cause)), method, "Part", kept, 3f64.to_radians()) {
+            DocError::Invalid(words) => words,
+            other => panic!("{cause:?} {method:?}: {other:?}"),
+        };
+        for closes in [Cause::FaceCloses, Cause::EdgeVanishes] {
+            assert!(says(closes, PartingMethod::Shrink, "").contains("with Shrink: a wall narrows to nothing"));
+            assert!(says(closes, PartingMethod::Enlarge, "F4:side").contains("past a face kept with its taper beside it (F4:side)"));
+            assert!(says(closes, PartingMethod::Enlarge, "").contains("can't close the drafted walls"));
+        }
+        assert!(says(Cause::FailsCheck, PartingMethod::Shrink, "").contains("either a wall narrows to nothing"));
+        for gap in [Cause::LoopGap, Cause::NotManifold] {
+            assert!(says(gap, PartingMethod::Enlarge, "").contains("can't close the drafted walls"));
+        }
+        assert!(says(Cause::LoopsCross, PartingMethod::Enlarge, "").contains("Part at 3° with Enlarge: enlarged walls would run into each other"));
+        // no advice for these: the kernel's own error, unchanged
+        for (cause, method) in [
+            (Some(Cause::FailsCheck), PartingMethod::Enlarge),
+            (Some(Cause::LoopGap), PartingMethod::Shrink),
+            (Some(Cause::NotManifold), PartingMethod::Shrink),
+            (Some(Cause::LoopsCross), PartingMethod::Shrink),
+            (None, PartingMethod::Enlarge),
+        ] {
+            assert!(
+                matches!(refusal(refused(cause), method, "Part", "", 3f64.to_radians()), DocError::Kernel(e) if e == refused(cause)),
+                "{cause:?} {method:?}"
+            );
+        }
+        let plain = kernel::KernelError::Failed("draft: refused".into());
+        assert!(matches!(refusal(plain.clone(), PartingMethod::Shrink, "Part", "", 3f64.to_radians()), DocError::Kernel(e) if e == plain));
     }
 }

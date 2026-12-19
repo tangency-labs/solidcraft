@@ -518,6 +518,89 @@ fn a_hole_across_the_pull_is_refused_as_a_hole() {
     );
 }
 
+/// The same hole's refusal carries its faces for the dialog's list, with its words unchanged: one
+/// group, holes and inside rounds not square to the parting plane, each face a hole wall from the
+/// cut that made it, and no feature named to move before (a hole is kept undrafted: Parting Draft
+/// moved before it would tilt a hole placed on a drafted wall). The face indices are the body's own.
+#[test]
+fn a_hole_across_the_pull_is_listed_as_hole_walls_to_keep_undrafted() {
+    use solidcraft_doc::{RefusedHead, RefusedKind, RefusedWhy};
+    let mut s = block(-10.0, 10.0);
+    run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 50, "base": [-25, 0, 5], "axis": "X", "operation": "cut", "targets": ["Part"]}));
+    let cut = s.doc.features.last().map(|f| f.name.clone()).expect("the cut");
+    let features = s.doc.features.len();
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+    assert!(
+        e.to_string().contains("is a hole or inside round not square to the parting plane (") && e.to_string().contains("): keep them undrafted"),
+        "{e}"
+    );
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    assert_eq!(refused.body, "Part");
+    let RefusedHead::Draft { degrees } = refused.head else { panic!("{:?}", refused.head) };
+    assert!((degrees - 1.0).abs() < 1e-9, "{degrees}");
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!(group.why, RefusedWhy::HoleAcross);
+    assert!(group.move_before.is_empty(), "{:?}", group.move_before);
+    assert!(!group.faces.is_empty(), "{refused:?}");
+    let state = s.model.state();
+    let names = solidcraft_doc::naming::face_names(state.body("Part").expect("the block"));
+    for f in &group.faces {
+        assert_eq!((f.feature.as_deref(), f.kind), (Some(cut.as_str()), RefusedKind::HoleWall), "{f:?}");
+        assert_eq!(names.get(f.face), Some(&f.name), "the face index is the body's");
+    }
+    assert_eq!(s.doc.features.len(), features, "nothing is added");
+}
+
+/// A hole the body's own feature made (a block and a bore along X extruded from one YZ sketch)
+/// can't be drafted around by moving Parting Draft before it in the History, so its group names
+/// no feature to move before, and its faces are listed as that feature's hole walls.
+#[test]
+fn a_hole_made_with_the_body_names_no_feature_to_move_before() {
+    use solidcraft_doc::{RefusedKind, RefusedWhy};
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [15, 10]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 5], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"profiles": [{"point": [10, -5]}], "distance": 40, "operation": "new_body", "body_name": "Part"}));
+    let made = s.doc.features.last().map(|f| f.name.clone()).expect("the extrude");
+    let features = s.doc.features.len();
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!(group.why, RefusedWhy::HoleAcross);
+    assert!(group.move_before.is_empty(), "{:?}", group.move_before);
+    assert!(!group.faces.is_empty(), "{refused:?}");
+    for f in &group.faces {
+        assert_eq!((f.feature.as_deref(), f.kind), (Some(made.as_str()), RefusedKind::HoleWall), "{f:?}");
+    }
+    assert_eq!(s.doc.features.len(), features, "nothing is added");
+}
+
+/// A group that holds a hole the body's own feature made and one a later cut made names no feature
+/// to move before: moving Parting Draft before the cut would still leave the first hole refused.
+#[test]
+fn a_group_mixing_the_body_s_own_hole_and_a_later_one_names_no_feature_to_move_before() {
+    use solidcraft_doc::RefusedWhy;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.rectangle.center", json!({"center": [0, 0], "corner": [15, 10]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 5], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"profiles": [{"point": [10, -5]}], "distance": 40, "operation": "new_body", "body_name": "Part"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 2, "height": 50, "base": [20, -25, -5], "axis": "Y", "operation": "cut", "targets": ["Part"]}));
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!(group.why, RefusedWhy::HoleAcross);
+    let makers: std::collections::BTreeSet<_> = group.faces.iter().filter_map(|f| f.feature.clone()).collect();
+    assert_eq!(makers.len(), 2, "both holes are listed: {refused:?}");
+    assert!(group.move_before.is_empty(), "{:?}", group.move_before);
+    // the error's words give the list's advice: keep them undrafted, no feature to move before
+    let words = e.to_string();
+    assert!(!words.contains("before") && words.contains("): keep them undrafted"), "{words}");
+}
+
 /// A boss standing on a plate away from the parting plane, its axis across the pull: the half of
 /// its side facing the parting plane has sand between it and the plane, an undercut, not a round
 /// that can't follow (pillow-block test, PB-2).
@@ -672,6 +755,69 @@ fn enlarge_walls_that_grow_into_each_other_are_refused_with_what_to_do() {
     run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1.5, "method": "shrink"}));
 }
 
+/// The same cover's refusal lists the one face the kernel names, the face whose grown outline
+/// crossed, under walls that would run into each other, with its words unchanged: the kernel
+/// doesn't say which feature grows into which, so the face is one involved, as the body has it.
+#[test]
+fn enlarge_walls_that_grow_into_each_other_list_the_face_the_kernel_names() {
+    use solidcraft_doc::{RefusedHead, RefusedWhy};
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 6, "corner": [-60, -40, 0], "body_name": "Cover", "name": "Flange"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 100, "width": 60, "height": 30, "corner": [-50, -30, 6], "operation": "join", "targets": ["Cover"], "name": "Housing"}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 5, "height": 5, "base": [54, 34, 6], "axis": "Z", "operation": "join", "targets": ["Cover"], "name": "BoltBoss"}),
+    );
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5})).expect_err("refused");
+    assert!(e.to_string().contains("at 1.5° with Enlarge: enlarged walls would run into each other"), "{e}");
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no face listed: {e}"));
+    assert_eq!(refused.body, "Cover");
+    let RefusedHead::Enlarge { degrees } = refused.head else { panic!("{:?}", refused.head) };
+    assert!((degrees - 1.5).abs() < 1e-9, "{degrees}");
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    // the kernel names the flange's top, the floor the boss and the housing stand on
+    assert_eq!(group.why, RefusedWhy::GrowsIntoOnFloor);
+    let [face] = group.faces.as_slice() else { panic!("{refused:?}") };
+    let state = s.model.state();
+    let names = solidcraft_doc::naming::face_names(state.body("Cover").expect("the cover"));
+    // found on its own, so the index isn't the one the name was read from
+    let flange_top = names.iter().position(|n| n == "F1:+z");
+    assert_eq!(Some(face.face), flange_top, "the face index is the body's: {face:?}");
+    assert_eq!((face.name.as_str(), face.feature.as_deref()), ("F1:+z", Some("Flange")), "{face:?}");
+}
+
+/// The same cover parted through its flange: the face the kernel names is a face of the cut
+/// half, traced back to the body's own face, and listed as the body has it.
+#[test]
+fn enlarge_walls_parted_through_the_flange_list_the_body_s_face() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 120, "width": 80, "height": 6, "corner": [-60, -40, -3], "body_name": "Cover", "name": "Flange"}));
+    run(
+        &mut s,
+        "solid.box",
+        json!({"length": 100, "width": 60, "height": 30, "corner": [-50, -30, 3], "operation": "join", "targets": ["Cover"], "name": "Housing"}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 5, "height": 5, "base": [54, 34, 3], "axis": "Z", "operation": "join", "targets": ["Cover"], "name": "BoltBoss"}),
+    );
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5})).expect_err("refused");
+    assert!(e.to_string().contains("with Enlarge: enlarged walls would run into each other"), "{e}");
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no list: {e}"));
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    let [face] = group.faces.as_slice() else { panic!("{refused:?}") };
+    let state = s.model.state();
+    let names = solidcraft_doc::naming::face_names(state.body("Cover").expect("the cover"));
+    assert_eq!(Some(face.face), names.iter().position(|n| *n == face.name), "the face index is the body's: {face:?}");
+    assert_eq!(face.feature.as_deref(), Some("Flange"), "{face:?}");
+}
+
 /// Split on a plane that only touches the body makes one body, and the reply says why.
 #[test]
 fn split_on_a_flat_back_plane_says_it_made_one_body() {
@@ -704,6 +850,69 @@ fn a_sketch_taper_gets_no_suppress_a_draft_advice() {
     run(&mut s, "solid.extrude", json!({"distance": 30, "direction": "symmetric", "name": "Wedge", "operation": "new"}));
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
     assert!(e.contains("already lean") && !e.contains("suppress that draft"), "{e}");
+}
+
+/// How many times the session's model has built a feature (a certified run after a fast one
+/// counts again).
+fn builds(s: &Session) -> usize {
+    s.model.cache.lock().map(|c| c.built).unwrap_or(0)
+}
+
+/// C30, with "Certify geometry" off: a refusal of sides within 0.01° of square to the pull is
+/// decided from the planes' exact normals, so it isn't run again certified (one build fewer than
+/// a refused round, whose proved normals a certified run reads again), and it lists the sides.
+#[test]
+fn a_nearly_square_refusal_is_not_run_again_certified() {
+    use solidcraft_doc::RefusedWhy;
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        assert!(!s.doc.certify_geometry);
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Trapezoid"}));
+        // sides lean in 0.005° going up (the sketch's second axis is −Z)
+        let w = 20.0 - 10.0 * 0.005_f64.to_radians().det_tan();
+        run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0], [w, -10], [-w, -10], [-20, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 30, "direction": "symmetric", "name": "Block", "operation": "new"}));
+        let before = builds(&s);
+        let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+        let square = builds(&s) - before;
+        let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+        let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+        assert_eq!((group.why, group.faces.len()), (RefusedWhy::NearlySquare, 2), "{refused:?}");
+
+        let mut s = block(0.0, 10.0);
+        run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 2, "name": "TopRound"}));
+        let before = builds(&s);
+        let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+        let round = builds(&s) - before;
+        assert!(e.refused_faces().is_some_and(|r| r.groups.iter().all(|g| g.why == RefusedWhy::TooLittle)), "{e}");
+        assert_eq!(square + 1, round, "the round's refusal is run again certified, the square sides' isn't");
+    });
+}
+
+/// C30, with "Certify geometry" off: a variable round's fast refusal lists it as a face that
+/// can't be checked; the certified run, whose facts query fails on it ("status 1001"), doesn't
+/// replace that list with its raw error.
+#[test]
+fn a_variable_round_keeps_its_refusal_list_when_the_certified_run_fails() {
+    use solidcraft_doc::RefusedWhy;
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        assert!(!s.doc.certify_geometry);
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "center": [0, 0, 0], "body_name": "B"}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[0, 15, 10]], "radius": "2 mm", "type": "variable", "radius2": "5 mm", "start": [-20, 15, 10], "name": "Round"}),
+        );
+        let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": "1.5 deg", "method": "shrink", "body": "B"})).expect_err("refused");
+        assert!(!e.to_string().contains("status 1001"), "{e}");
+        let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+        assert!(
+            refused.groups.iter().any(|g| g.why == RefusedWhy::Unproved && g.faces.iter().any(|f| f.feature.as_deref() == Some("Round"))),
+            "{refused:?}"
+        );
+    });
 }
 
 /// Split names that clash with a body already there are changed to stay unique, and the reply
@@ -774,8 +983,11 @@ fn a_side_within_the_threshold_of_square_is_refused_with_what_to_do() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 30, "direction": "symmetric", "name": "Block", "operation": "new"}));
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5})).expect_err("refused").to_string();
+    // #31696 reworded this refusal; it read "is within 0.01° of square to the pull, but not exactly"
     assert!(
-        e.contains("within 0.01° of square") && e.contains("make them exactly along the pull where they're made") && !e.contains("undercut"),
+        e.contains("almost, but not exactly, along the pull (within 0.01°)")
+            && e.contains("make them exactly along the pull where they're made")
+            && !e.contains("undercut"),
         "{e}"
     );
 }
@@ -820,6 +1032,24 @@ fn enlarge_past_a_flush_tapered_wall_suggests_shrink() {
         let e = e.to_string();
         assert!(e.contains("Try Shrink") && e.contains("from Wall") && !e.contains("offset_executive"), "{e}");
     }
+    run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1.5, "method": "shrink"}));
+}
+
+/// The same wall, held to its outcome: Enlarge is refused, never built, and the refusal names
+/// Shrink and the tapered wall; Shrink builds.
+#[test]
+fn enlarge_past_a_flush_tapered_wall_is_refused_and_shrink_builds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 4, "center": [0, 0, 2], "body_name": "Plate"}));
+    run(&mut s, "sketch.create", json!({"plane": "YZ", "name": "WallSk"}));
+    let top = 20.0 - 25.0 * 3.0_f64.to_radians().det_tan();
+    run(&mut s, "sketch.line", json!({"points": [[17, 4], [20, 4], [top, 29], [17, 29], [17, 4]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 60, "direction": "symmetric", "operation": "join", "targets": ["Plate"], "name": "Wall"}));
+    let features = s.doc.features.len();
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5})).expect_err("Enlarge is refused").to_string();
+    assert!(e.contains("Try Shrink") && e.contains("from Wall") && !e.contains("offset_executive"), "{e}");
+    assert_eq!(s.doc.features.len(), features, "nothing is added");
     run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1.5, "method": "shrink"}));
 }
 
@@ -871,7 +1101,30 @@ fn a_kept_round_tangent_to_a_drafted_wall_is_refused() {
     run(&mut s, "solid.fillet", json!({"edges": [[20, 15, 10]], "radius": 5, "name": "Corner"}));
     let at = [20.0 - 5.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 15.0 - 5.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 10.0];
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5, "exclude": [at]})).expect_err("refused").to_string();
-    assert!(e.contains("kept undrafted but is tangent") && e.contains("Keep undrafted"), "{e}");
+    // #31696 reworded this refusal; it read "is kept undrafted but is tangent to a drafted wall, so it can't stay as drawn",
+    // with the advice "take them out of Keep undrafted, or keep the walls they touch too"
+    assert!(
+        e.contains("is tangent to a drafted wall and cannot be kept undrafted")
+            && e.contains("remove the listed face from Keep undrafted, or add the walls next to the listed face to Keep undrafted"),
+        "{e}"
+    );
+}
+
+/// The same kept round's refusal lists it for the dialog under a head that says it can't be kept
+/// undrafted, not that faces can't be drafted at the angle: one group, the round from "Corner".
+#[test]
+fn a_kept_round_tangent_to_a_drafted_wall_is_listed_as_a_face_that_cannot_be_kept() {
+    use solidcraft_doc::{RefusedHead, RefusedWhy};
+    let mut s = block(0.0, 20.0);
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 15, 10]], "radius": 5, "name": "Corner"}));
+    let at = [20.0 - 5.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 15.0 - 5.0 + 5.0 * std::f64::consts::FRAC_1_SQRT_2, 10.0];
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5, "exclude": [at]})).expect_err("refused");
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    assert_eq!(refused.head, RefusedHead::Keep);
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!(group.why, RefusedWhy::KeptTangent);
+    let [face] = group.faces.as_slice() else { panic!("{refused:?}") };
+    assert_eq!(face.feature.as_deref(), Some("Corner"), "{refused:?}");
 }
 
 /// A Keep undrafted pick on no face of the body is refused.
@@ -978,6 +1231,16 @@ fn a_tiny_angle_never_reads_upright_walls_as_already_drafted() {
     }
 }
 
+/// The same tiny angle, held to its outcome: the draft builds, and the block's four upright
+/// sides are listed as drafted, none as already having the draft.
+#[test]
+fn a_tiny_angle_drafts_upright_walls() {
+    let mut s = block(0.0, 10.0);
+    let r = run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": "0.00000001 deg"}));
+    assert!(r["faces"]["kept_taper"].as_array().is_some_and(Vec::is_empty), "{r}");
+    assert_eq!(listed(&r, "drafted").len(), 4, "{r}");
+}
+
 /// Split body's two sides are pieces of the body: they take its material, as Split Body's do.
 #[test]
 fn split_sides_take_the_body_s_material() {
@@ -1057,6 +1320,100 @@ fn redefining_a_placed_split_of_a_named_body_finds_the_body_before_it() {
     // the two sides are the whole block, drafted at 5 degrees
     let (volume, _, _, count) = measure(&mut s);
     assert!(count == 2 && (volume - 4000.0).abs() < 400.0, "{count} bodies, {volume} mm³");
+}
+
+/// Each listed face of `e`'s refusal of `body` is the face of that index in the body before the
+/// feature, by name: the list's face numbers are the body's own.
+fn listed_faces_are_the_body_s(s: &Session, e: &crate::EngineError, body: &str) {
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    assert_eq!(refused.body, body);
+    let state = s.model.state();
+    let names = solidcraft_doc::naming::face_names(state.body(body).expect("the body"));
+    for f in refused.groups.iter().flat_map(|g| &g.faces) {
+        assert_eq!(names.get(f.face), Some(&f.name), "the face index is the body's: {f:?}");
+    }
+}
+
+/// A hole cut before Split Body, then Parting Draft on the piece the split made: the cut comes
+/// before the feature that made the piece, so Parting Draft can't move before it. Neither the
+/// list nor the error's words name it to draft before; both say to keep the hole undrafted.
+#[test]
+fn a_hole_cut_before_a_split_is_never_named_to_draft_before() {
+    use solidcraft_doc::RefusedWhy;
+    let mut s = block(-10.0, 10.0);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 3, "height": 50, "base": [-25, 0, 5], "axis": "X", "operation": "cut", "targets": ["Part"], "name": "CrossHole"}),
+    );
+    run(&mut s, "solid.split_body", json!({"body": "Part", "plane": {"origin": [0, 0, 0], "normal": [1, 0, 0]}}));
+    // the split's new piece (the first keeps the body's name and its feature)
+    let piece = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Part").expect("the split's piece");
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1, "body": piece})).expect_err("refused");
+    listed_faces_are_the_body_s(&s, &e, &piece);
+    let refused = e.refused_faces().expect("listed");
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!(group.why, RefusedWhy::HoleAcross);
+    assert!(group.move_before.is_empty(), "{:?}", group.move_before);
+    let words = e.to_string();
+    assert!(words.contains("): keep them undrafted") && !words.contains("before"), "{words}");
+}
+
+/// A flat back (the plane on the block's bottom) refuses a hole across the pull through its own
+/// path: the list names the hole's walls by the body's face numbers, as hole walls of the cut,
+/// with no feature to move before.
+#[test]
+fn a_flat_back_refusal_lists_the_body_s_own_faces() {
+    use solidcraft_doc::{RefusedKind, RefusedWhy};
+    let mut s = block(0.0, 10.0);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 3, "height": 50, "base": [-25, 0, 5], "axis": "X", "operation": "cut", "targets": ["Part"], "name": "CrossHole"}),
+    );
+    assert!(s.parting_draft_flat_back(&json!("XY"), Some("Part"), None), "the plane lies on the bottom face");
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+    listed_faces_are_the_body_s(&s, &e, "Part");
+    let refused = e.refused_faces().expect("listed");
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!((group.why, group.move_before.clone()), (RefusedWhy::HoleAcross, Vec::<String>::new()));
+    assert!(
+        !group.faces.is_empty() && group.faces.iter().all(|f| f.feature.as_deref() == Some("CrossHole") && f.kind == RefusedKind::HoleWall),
+        "{group:?}"
+    );
+}
+
+/// A round added by Fillet along a top edge, through the list: rounds that can't follow, each
+/// a round made by the fillet, with the fillet to move before, as the words say.
+#[test]
+fn a_later_fillet_is_listed_as_rounds_to_move_the_draft_before() {
+    use solidcraft_doc::{RefusedKind, RefusedWhy};
+    let mut s = block(0.0, 10.0);
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 2, "name": "TopRound"}));
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+    listed_faces_are_the_body_s(&s, &e, "Part");
+    let refused = e.refused_faces().expect("listed");
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!((group.why, group.move_before.clone()), (RefusedWhy::TooLittle, vec!["TopRound".to_string()]));
+    assert!(
+        !group.faces.is_empty() && group.faces.iter().all(|f| f.feature.as_deref() == Some("TopRound") && f.kind == RefusedKind::Round),
+        "{group:?}"
+    );
+    assert!(e.to_string().contains("move Parting Draft before TopRound in the History"), "{e}");
+}
+
+/// The boss off the parting plane, through the list: undercuts, with no feature to move before
+/// (moving the draft doesn't free an undercut), its faces the body's own.
+#[test]
+fn a_boss_off_the_parting_plane_is_listed_as_undercuts() {
+    use solidcraft_doc::RefusedWhy;
+    let mut s = block(0.0, 6.0);
+    run(&mut s, "solid.cylinder", json!({"radius": 4, "height": 4, "base": [12, 0, 6], "axis": "Z", "operation": "join", "targets": ["Part"]}));
+    let e = s.execute("solid.parting_draft", &json!({"plane": "YZ", "angle": 1})).expect_err("refused");
+    listed_faces_are_the_body_s(&s, &e, "Part");
+    let refused = e.refused_faces().expect("listed");
+    let undercuts = refused.groups.iter().find(|g| g.why == RefusedWhy::Undercut).unwrap_or_else(|| panic!("{refused:?}"));
+    assert!(!undercuts.faces.is_empty() && undercuts.move_before.is_empty(), "{undercuts:?}");
 }
 
 /// A full round of the body's main shape, made by a join (a barrel between a block's sides, like
@@ -1178,4 +1535,122 @@ fn an_unknown_body_split_never_named_keeps_its_plain_error() {
     };
     let error = s.model.result(last_feature(&s)).and_then(|r| r.error.clone()).unwrap_or_default();
     assert!(error.contains("unknown body `Other`") && !error.contains("pick"), "{error} / {said}");
+}
+
+/// The list of `e`'s refusal for reason `why`.
+fn group_of(e: &crate::EngineError, why: solidcraft_doc::RefusedWhy) -> solidcraft_doc::RefusedGroup {
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    refused.groups.iter().find(|g| g.why == why).cloned().unwrap_or_else(|| panic!("no {why:?} group: {refused:?}"))
+}
+
+/// An inside round drawn as an arc in the profile that made the body is listed as a round, a hole
+/// drawn there as a whole circle as a hole wall; both in the group of holes and inside rounds not
+/// square to the parting plane (12-15 review, the hole group's kind words).
+#[test]
+fn a_profile_arc_is_listed_as_a_round_and_a_drawn_circle_as_a_hole_wall() {
+    use solidcraft_doc::{RefusedKind, RefusedWhy};
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Ell"}));
+    run(&mut s, "sketch.line", json!({"points": [[-5, 5], [20, 5], [20, 0], [-20, 0], [-20, 20], [-10, 20], [-10, 10]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [-5, 10], "start": [-10, 10], "end": [-5, 5]}));
+    run(&mut s, "sketch.circle.center", json!({"center": [-15, 14], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.extrude",
+        json!({"profiles": [{"point": [10, 2]}], "distance": 30, "direction": "symmetric", "name": "Plate", "operation": "new"}),
+    );
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+    let group = group_of(&e, RefusedWhy::HoleAcross);
+    let kinds: Vec<RefusedKind> = group.faces.iter().filter(|f| f.feature.as_deref() == Some("Plate")).map(|f| f.kind).collect();
+    assert!(kinds.contains(&RefusedKind::Round) && kinds.contains(&RefusedKind::HoleWall), "{group:?}");
+    assert!(group.move_before.is_empty(), "{group:?}");
+}
+
+/// An angled hole is listed as hole walls in the hole group, not as rounds among the undercuts
+/// (F13).
+#[test]
+fn an_angled_hole_is_listed_as_hole_walls() {
+    use solidcraft_doc::{RefusedKind, RefusedWhy};
+    let mut s = block(-10.0, 10.0);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 2, "height": 45, "base": [-20, 0, -15], "axis": [1, 0, 1], "operation": "cut", "targets": ["Part"], "name": "AngledHole"}),
+    );
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+    let group = group_of(&e, RefusedWhy::HoleAcross);
+    assert!(group.faces.iter().all(|f| f.feature.as_deref() == Some("AngledHole") && f.kind == RefusedKind::HoleWall), "{group:?}");
+    let refused = e.refused_faces().expect("listed");
+    assert!(refused.groups.iter().all(|g| g.why != RefusedWhy::Undercut), "{refused:?}");
+}
+
+/// Rows in a group follow the History: a hole cut first is listed before one cut after it,
+/// whatever the body's face order (F11).
+#[test]
+fn rows_in_a_group_follow_the_history() {
+    use solidcraft_doc::RefusedWhy;
+    let mut s = block(-10.0, 10.0);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 2, "height": 50, "base": [-25, 5, 5], "axis": "X", "operation": "cut", "targets": ["Part"], "name": "HoleA"}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 2, "height": 50, "base": [-25, -5, 5], "axis": "X", "operation": "cut", "targets": ["Part"], "name": "HoleB"}),
+    );
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 2, "height": 40, "base": [0, -20, -5], "axis": "Y", "operation": "cut", "targets": ["Part"], "name": "Cross"}),
+    );
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused");
+    let group = group_of(&e, RefusedWhy::HoleAcross);
+    let order: Vec<&str> = group.faces.iter().filter_map(|f| f.feature.as_deref()).collect();
+    let at = |n: &str| ["HoleA", "HoleB", "Cross"].iter().position(|x| *x == n).unwrap_or(usize::MAX);
+    assert!(order.len() >= 3 && order.windows(2).all(|w| at(w[0]) <= at(w[1])), "{order:?}");
+}
+
+/// A Fillet's faces that can't be checked name the Fillet to move before in the list too (F5).
+#[test]
+fn a_fillet_s_unchecked_faces_are_listed_with_the_fillet_to_move_before() {
+    use solidcraft_doc::RefusedWhy;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20, "center": [0, 0, 0], "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[0, 15, 10]], "radius": 2, "type": "variable", "radius2": 5, "start": [-20, 15, 10], "name": "Round"}),
+    );
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1.5, "body": "B"})).expect_err("refused");
+    assert_eq!(group_of(&e, RefusedWhy::Unproved).move_before, vec!["Round".to_string()]);
+}
+
+/// Rounds that can't follow carry each part of their advice for the list: a later Fillet to move
+/// before, a joined full round that can't follow yet, and a corner round of the body's sketch to
+/// draw square there (F2).
+#[test]
+fn rounds_that_can_t_follow_are_listed_with_each_part_of_their_advice() {
+    use solidcraft_doc::RefusedWhy;
+    let mut s = block(0.0, 10.0);
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 20, "height": 30, "base": [0, -15, 10], "axis": "Y", "operation": "join", "targets": ["Part"], "name": "Barrel"}),
+    );
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 0]], "radius": 2, "name": "BottomRound"}));
+    let e = s.execute("solid.parting_draft", &json!({"plane": plane_at(5.0), "angle": 1})).expect_err("refused");
+    let group = group_of(&e, RefusedWhy::TooLittle);
+    assert_eq!(
+        (group.move_before.clone(), group.draw_square.clone(), group.cannot_follow.clone()),
+        (vec!["BottomRound".to_string()], Vec::new(), Some(vec!["Barrel".to_string()]))
+    );
+
+    let mut s =
+        plate_with_arc(json!([[-20, 15], [-20, -15], [20, -15], [20, 13]]), [[20.0, 13.0], [18.0, 15.0], [18.0, 13.0]], json!([[18, 15], [-20, 15]]));
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XZ", "angle": 1})).expect_err("refused");
+    let group = group_of(&e, RefusedWhy::TooLittle);
+    assert_eq!((group.move_before.clone(), group.draw_square.clone(), group.cannot_follow.clone()), (Vec::new(), vec!["Plate".to_string()], None));
 }
