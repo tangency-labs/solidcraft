@@ -166,6 +166,7 @@ impl StraightPreview {
             sketches: Vec::new(),
             applied: None,
             stopped: None,
+            stopped_joints: Vec::new(),
             mirror_meets: None,
             points: Vec::new(),
             directions: Vec::new(),

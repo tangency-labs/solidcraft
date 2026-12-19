@@ -180,6 +180,8 @@ pub struct Built {
     /// The reply of a previewed drive that stopped short of the asked values (the dialog says
     /// where and why, in the UI's language).
     pub stopped: Option<serde_json::Value>,
+    /// Per-joint replies of previewed drives that stopped short or were held at a limit (#27124).
+    pub stopped_joints: Vec<(u64, serde_json::Value)>,
     /// For a Mirror of bodies: whether a copy meets the body it was made from, with the key of
     /// the bodies and plane it was worked out for ([`mirror_key`]).
     pub mirror_meets: Option<(u64, bool)>,
@@ -445,6 +447,8 @@ pub struct PreviewState {
     pub applied: Option<(f64, f64)>,
     /// The reply of a previewed drive that stopped short (see [`Built::stopped`]).
     pub stopped: Option<serde_json::Value>,
+    /// Per-joint replies of previewed drives that stopped short or were held at a limit.
+    pub stopped_joints: Vec<(u64, serde_json::Value)>,
     /// The reply of a previewed assembly constraint (see [`Built::placed`]).
     pub placed: Option<serde_json::Value>,
     /// The reply of a previewed feature that reports on itself (see [`Built::report`]); the last
@@ -712,6 +716,7 @@ impl PreviewState {
         self.warning = None;
         self.applied = None;
         self.stopped = None;
+        self.stopped_joints.clear();
         self.placed = None;
         self.report = None;
         self.tapered.clear();
@@ -840,6 +845,7 @@ impl PreviewState {
                 self.warning = b.warning;
                 self.applied = b.applied;
                 self.stopped = b.stopped;
+                self.stopped_joints = b.stopped_joints;
                 self.placed = b.placed;
                 self.report = b.report;
                 self.tapered = b.tapered;
@@ -894,6 +900,7 @@ impl PreviewState {
                 self.warning = None;
                 self.applied = None;
                 self.stopped = None;
+                self.stopped_joints.clear();
                 self.placed = None;
                 self.report = None;
                 self.tapered.clear();
@@ -2068,6 +2075,7 @@ fn build_copies(before: &ModelState, after: &ModelState, sources: &[String], c: 
         tapered: Vec::new(),
         grown: None,
         stopped: None,
+        stopped_joints: Vec::new(),
         mirror_meets: None,
         points: Vec::new(),
         directions: Vec::new(),
@@ -2170,6 +2178,7 @@ fn build_tool(before: &ModelState, after: &ModelState, c: Colors, op: &str) -> B
         tapered: Vec::new(),
         grown: None,
         stopped: None,
+        stopped_joints: Vec::new(),
         mirror_meets: None,
         points: Vec::new(),
         directions: Vec::new(),
@@ -2689,6 +2698,7 @@ fn build_scene(
         tapered: Vec::new(),
         grown: None,
         stopped: None,
+        stopped_joints: Vec::new(),
         mirror_meets: None,
         points,
         directions,
@@ -3400,6 +3410,7 @@ mod tests {
             tapered: Vec::new(),
             grown: None,
             stopped: None,
+            stopped_joints: Vec::new(),
             mirror_meets: None,
             points: Vec::new(),
             directions: Vec::new(),
