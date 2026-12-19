@@ -67,6 +67,198 @@ fn cli() -> Command {
     Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
 }
 
+/// Paths for a complete and a partial import, and the exact warning for the missing box.
+fn step_inputs(dir: &Scratch) -> (PathBuf, PathBuf, String) {
+    let script = dir.0.join("boxes.json");
+    let valid = dir.0.join("boxes.step");
+    let partial = dir.0.join("partial.step");
+    std::fs::write(
+        &script,
+        json!({"commands": [
+            {"command": "solid.box", "params": {"length": 2, "width": 3, "height": 4, "body_name": "Rejected"}},
+            {"command": "solid.box", "params": {"length": 2, "width": 3, "height": 4, "corner": [10, 0, 0], "body_name": "Kept"}}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let exported = cli().arg("run").arg(&script).arg("--out").arg(&valid).arg("--quiet").output().unwrap();
+    assert!(exported.status.success(), "{}", String::from_utf8_lossy(&exported.stderr));
+
+    // Keep the exporter-created assembly and the second box intact. An empty shell is always
+    // invalid, independently of tolerances or which geometry the kernel supports this release.
+    let text = std::fs::read_to_string(&valid).unwrap();
+    let solid = text.lines().find(|line| line.contains("MANIFOLD_SOLID_BREP('Rejected',")).expect("the named solid");
+    let shell_id = solid.split("MANIFOLD_SOLID_BREP('Rejected',#").nth(1).unwrap().split(')').next().unwrap();
+    let shell_prefix = format!("#{shell_id}=CLOSED_SHELL(");
+    let shell = text.lines().find(|line| line.starts_with(&shell_prefix)).expect("the rejected solid's shell");
+    std::fs::write(&partial, text.replacen(shell, &format!("#{shell_id}=CLOSED_SHELL('',());"), 1)).unwrap();
+
+    // The real command already reports the refusal: this test is about the CLI retaining it,
+    // not teaching the importer to reject a particular shape or mocking its reply.
+    let mut session = solidcraft_engine::Session::default();
+    let opened = session.execute("doc.open", &json!({"path": partial})).unwrap();
+    let refusal = format!("solid 'Rejected': not imported: shell #{shell_id} has no faces");
+    assert!(opened["warnings"].as_array().unwrap().iter().any(|warning| warning.as_str().is_some_and(|text| text.contains(&refusal))), "{opened}");
+    assert_eq!(opened["bodies"].as_array().unwrap().len(), 1, "{opened}");
+    (valid, partial, refusal)
+}
+
+/// A partial STEP import succeeds, but the CLI must not hide the solid it left out (#29636).
+#[test]
+fn run_and_eval_report_import_refusals_even_when_quiet() {
+    let dir = Scratch::new();
+    let (valid, partial, refusal) = step_inputs(&dir);
+    for mode in ["run", "eval"] {
+        let control = cli().arg(mode).arg(&valid).output().unwrap();
+        let stderr = String::from_utf8_lossy(&control.stderr);
+        assert!(control.status.success(), "{mode}: {stderr}");
+        assert!(!stderr.contains("warning:"), "{mode}: clean import: {stderr}");
+        let report: Value = serde_json::from_slice(&control.stdout).unwrap();
+        assert_eq!(report["bodies"].as_array().unwrap().len(), 2, "{mode}: {report}");
+
+        for use_in in [false, true] {
+            for quiet in [false, true] {
+                let mut command = cli();
+                command.arg(mode);
+                if use_in {
+                    command.arg("--in");
+                }
+                command.arg(&partial);
+                if quiet {
+                    command.arg("--quiet");
+                }
+                let output = command.output().unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let case = format!("{mode}, --in={use_in}, --quiet={quiet}");
+                // By default a partial import still succeeds.
+                assert!(output.status.success(), "{case}: {stderr}");
+                assert_eq!(stderr.matches(&refusal).count(), 1, "{case}: {stderr}");
+                assert!(stderr.contains("partial.step: warning:"), "{case}: {stderr}");
+                if quiet {
+                    assert!(output.stdout.is_empty(), "{case}: {:?}", output.stdout);
+                } else {
+                    let report: Value = serde_json::from_slice(&output.stdout).unwrap();
+                    let bodies = report["bodies"].as_array().unwrap();
+                    assert_eq!(bodies.len(), 1, "{case}: {report}");
+                    assert_eq!(bodies[0]["name"], "Kept", "{case}: {report}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn fail_on_import_warnings_stops_before_scripts_exports_and_reports() {
+    let dir = Scratch::new();
+    let (valid, partial, refusal) = step_inputs(&dir);
+    let save = dir.0.join("saved.sc");
+    let export = dir.0.join("export.step");
+    let report = dir.0.join("report.json");
+    let marker = dir.0.join("from-script.step");
+    let script = dir.0.join("export.json");
+    std::fs::write(&script, json!([{"command":"file.export","params":{"path":marker}}]).to_string()).unwrap();
+
+    for mode in ["run", "eval", "inspect"] {
+        let control = cli().args([mode, "--fail-on-import-warnings"]).arg(&valid).output().unwrap();
+        assert!(control.status.success(), "{mode}: {}", String::from_utf8_lossy(&control.stderr));
+        let measured: Value = serde_json::from_slice(&control.stdout).unwrap();
+        assert_eq!(measured["bodies"].as_array().unwrap().len(), 2);
+
+        for with_script in [false, true] {
+            let mut command = cli();
+            command.args([mode, "--fail-on-import-warnings"]);
+            if with_script {
+                command.arg(&script).args(["--allow-errors", "--quiet", "--in"]);
+            }
+            command.arg(&partial).arg("--json-out").arg(&report);
+            if mode == "run" {
+                command.arg("--save").arg(&save).arg("--out").arg(&export);
+                if with_script {
+                    command.arg("--results");
+                }
+            }
+            let output = command.output().unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let case = format!("{mode}, with_script={with_script}: {stderr}");
+            assert_eq!(output.status.code(), Some(1), "{case}");
+            assert_eq!(stderr.matches(&refusal).count(), 1, "{case}");
+            assert!(stderr.contains("--fail-on-import-warnings"), "{case}");
+            assert!(output.stdout.is_empty(), "{case}");
+            for path in [&save, &export, &report, &marker] {
+                assert!(!path.exists(), "{case} wrote {path:?}");
+            }
+        }
+    }
+
+    let control = cli().args(["run", "--fail-on-import-warnings", "--in"]).arg(valid).arg(script).arg("--results").output().unwrap();
+    assert!(control.status.success() && marker.exists(), "{}", String::from_utf8_lossy(&control.stderr));
+}
+
+/// SMLib's check of the imported parts ends after the read, so the reader's reply has no warning
+/// for a part that check fails. The strict gate waits for it and stops all the same, on a first
+/// read and on a reused import alike. The reader takes this block as it is, and the check fails
+/// the corner written 0.0005 mm off its edges (tests/step-regressions/README.md).
+#[test]
+fn fail_on_import_warnings_stops_on_a_part_the_import_check_fails() {
+    let dir = Scratch::new();
+    let part = dir.0.join("block.step");
+    std::fs::copy(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/step-regressions/block_vertex_off_its_edges.step"), &part).unwrap();
+    let save = dir.0.join("saved.sc");
+    let export = dir.0.join("export.step");
+    let report = dir.0.join("report.json");
+    let marker = dir.0.join("from-script.step");
+    let script = dir.0.join("export.json");
+    std::fs::write(&script, json!([{"command":"file.export","params":{"path":marker}}]).to_string()).unwrap();
+    let needs_repair = "block.step: warning: solid 'GapVertex_b01': needs repair before it can be modelled: SMLib's check fails it: ";
+    let kept_imports = |cache: &PathBuf| match std::fs::read_dir(cache) {
+        Ok(entries) => entries.flatten().filter(|e| e.path().extension().is_some_and(|x| x == "step-import")).count(),
+        Err(_) => 0,
+    };
+
+    // The reader has no warning for the block: its reply alone lets the import through.
+    let mut session = solidcraft_engine::Session::default();
+    let opened = session.execute("doc.open", &json!({"path": part, "reuse_import": false})).unwrap();
+    assert_eq!(opened["warnings"], json!([]), "{opened}");
+    assert_eq!(opened["bodies"], json!(["GapVertex_b01"]), "{opened}");
+
+    // By default the command goes on with the part, and keeps the import for the next run.
+    let kept = dir.0.join("kept-imports");
+    let control = cli().arg("eval").arg(&part).env("SOLIDCRAFT_IMPORT_CACHE_DIR", &kept).output().unwrap();
+    assert!(control.status.success(), "{}", String::from_utf8_lossy(&control.stderr));
+    assert_eq!(kept_imports(&kept), 1, "the import is kept for the reused case");
+
+    for mode in ["run", "eval", "inspect"] {
+        for with_script in [false, true] {
+            for reused in [false, true] {
+                let cache = if reused { kept.clone() } else { dir.0.join(format!("fresh-imports-{mode}-{with_script}")) };
+                assert_eq!(kept_imports(&cache), usize::from(reused), "{mode}, with_script={with_script}: the imports there are to reuse");
+                let mut command = cli();
+                command.args([mode, "--fail-on-import-warnings"]).env("SOLIDCRAFT_IMPORT_CACHE_DIR", &cache);
+                if with_script {
+                    command.arg(&script).args(["--allow-errors", "--quiet", "--in"]);
+                }
+                command.arg(&part).arg("--json-out").arg(&report);
+                if mode == "run" {
+                    command.arg("--save").arg(&save).arg("--out").arg(&export);
+                    if with_script {
+                        command.arg("--results");
+                    }
+                }
+                let output = command.output().unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                let case = format!("{mode}, with_script={with_script}, reused={reused}: {stderr}");
+                assert_eq!(output.status.code(), Some(1), "{case}");
+                assert_eq!(stderr.matches(needs_repair).count(), 1, "{case}");
+                assert!(stderr.contains("block.step: stopping on import warnings (--fail-on-import-warnings)"), "{case}");
+                assert!(output.stdout.is_empty(), "{case}");
+                for path in [&save, &export, &report, &marker] {
+                    assert!(!path.exists(), "{case} wrote {path:?}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_failing_feature_fails_the_run_and_writes_nothing() {
     let dir = Scratch::new();

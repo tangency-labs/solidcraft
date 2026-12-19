@@ -1,1 +1,0 @@
-blend: a concave chamfer as wide as its floor or wider, or leaving a sliver of floor under the tolerance, is built flush with the continued outer wall instead of refused (#24779)

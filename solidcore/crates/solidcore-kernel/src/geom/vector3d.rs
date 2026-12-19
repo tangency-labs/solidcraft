@@ -330,16 +330,7 @@ impl Vec3 {
     /// or an invalid minimum (negative or not finite).
     #[must_use]
     pub fn direction_cosine(self, other: Self, min_length: f64) -> Option<f64> {
-        if !min_length.is_finite() || min_length < 0.0 {
-            return None;
-        }
-        let (la, a) = self.length_and_unit()?;
-        let (lb, b) = other.length_and_unit()?;
-        if !la.is_finite() || !lb.is_finite() || la <= min_length || lb <= min_length {
-            return None;
-        }
-        let cosine = a.dot(b);
-        cosine.is_finite().then_some(cosine)
+        cad_geom::vector::direction_cosine(self.to_array(), other.to_array(), min_length)
     }
 
     /// Triple product `self · (b × c)` (`TripleProduct`).

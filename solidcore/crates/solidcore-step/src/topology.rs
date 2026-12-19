@@ -942,7 +942,8 @@ impl<'b, 'a> Builder<'b, 'a> {
                 return Err(format!("edge #{id}: an edge with no curve on face #{f}, which has no surface to find it from"));
             }
             let s = self.reader.surface(rid(e.params().get(2), "face geometry")?).map_err(|m| format!("edge #{id}: face #{f}: {m}"))?;
-            let (surface, _) = swept::map_surface(&s, &extent, self.asm.tol).map_err(|m| format!("edge #{id}: face #{f}: {m}"))?;
+            let (surface, _) =
+                swept::map_surface(&s, &extent, self.asm.tol, self.asm.cone_simplification).map_err(|m| format!("edge #{id}: face #{f}: {m}"))?;
             surfaces.push(surface);
         }
         let [sa, sb] = surfaces.as_slice() else {
@@ -1182,8 +1183,18 @@ impl<'b, 'a> Builder<'b, 'a> {
         }
         let p = e.params();
         let (a, z) = (rid(p.get(1), "edge start").ok()?, rid(p.get(2), "edge end").ok()?);
-        let curve = entity(self.ex, rid(p.get(3), "edge curve").ok()?).ok()?;
-        (a != z && curve.name() == "LINE" && self.at_one_point(a, z)).then_some((a, z))
+        let mut curve = entity(self.ex, rid(p.get(3), "edge curve").ok()?).ok()?;
+        // Wrapped as `edge_geometry` unwraps it: a surface curve by its 3D curve, a trimmed one by
+        // its basis.
+        for _ in 0..=MAX_NESTING {
+            if curve.is_complex()
+                || !matches!(curve.name(), "SURFACE_CURVE" | "SEAM_CURVE" | "INTERSECTION_CURVE" | "BOUNDED_SURFACE_CURVE" | "TRIMMED_CURVE")
+            {
+                break;
+            }
+            curve = entity(self.ex, rid(curve.params().get(1), "wrapped curve").ok()?).ok()?;
+        }
+        (a != z && !curve.is_complex() && curve.name() == "LINE" && self.at_one_point(a, z)).then_some((a, z))
     }
 
     /// Whether VERTEX_POINTs `a` and `z` of the file are written at one point (their
@@ -1531,7 +1542,8 @@ impl<'b, 'a> Builder<'b, 'a> {
             loops = self.whole_surface(&step_surface, &loops).map_err(|m| format!("face #{id}: {m}"))?;
         }
         let extent = self.asm.extent(&loops)?;
-        let (surface, reversed) = swept::map_surface(&step_surface, &extent, self.asm.tol).map_err(|m| format!("face #{id}: {m}"))?;
+        let (surface, reversed) =
+            swept::map_surface(&step_surface, &extent, self.asm.tol, self.asm.cone_simplification).map_err(|m| format!("face #{id}: {m}"))?;
         // Loops relative to the record's natural normal: the face's normal is STEP's surface
         // normal when same_sense, and the record's is STEP's unless `reversed`.
         let sense = same_sense != reversed;

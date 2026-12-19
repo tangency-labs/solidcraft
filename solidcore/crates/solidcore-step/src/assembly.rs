@@ -208,10 +208,11 @@ pub struct Solid {
     /// The record faces turned over because their outer loop runs clockwise about the side the
     /// reader gave them, in increasing order.
     pub turned: Vec<u32>,
-    /// A solid with voids whose outer shell was certified to face out and every void into its
-    /// cavity: its region lists the enclosing shell first, as the file declares it. A kernel
-    /// importing it may keep that order rather than prove it again; whether each void lies inside
-    /// the outer shell is still the modelling check's to say.
+    /// A solid with voids whose outer shell faces out and every void into its cavity, each side
+    /// certified or met by the volume estimate on the side its place gives it: its region lists
+    /// the enclosing shell first, as the file declares it. A kernel importing it may keep that
+    /// order rather than prove it again; whether each void lies inside the outer shell is still
+    /// the modelling check's to say.
     pub enclosing_shell_first: bool,
 }
 
@@ -434,6 +435,10 @@ pub struct Assembly<'t> {
     /// are added. Off for a caller that gives pcurves on the edges' own parameters
     /// ([`Assembly::add_face_with_pcurves`]), which a line held anew would no longer match.
     anchor_lines: bool,
+    /// Whether a cone face within the file's tolerance of its cylinder is simplified to that
+    /// cylinder (#33823): a file read from STEP is, a record read back keeps its stored surface
+    /// ([`Assembly::cones_as_stored`]).
+    pub(crate) cone_simplification: bool,
 }
 
 impl<'t> Assembly<'t> {
@@ -466,6 +471,7 @@ impl<'t> Assembly<'t> {
             raised_edges: HashSet::new(),
             anchored_edges: HashSet::new(),
             anchor_lines: false,
+            cone_simplification: true,
         }
     }
 
@@ -474,6 +480,15 @@ impl<'t> Assembly<'t> {
     /// after its edges are added, on the parameters the edges have then.
     pub fn anchoring_lines(mut self) -> Self {
         self.anchor_lines = true;
+        self
+    }
+
+    /// This assembly, keeping a cone face that is within the tolerance of its cylinder as the
+    /// cone it is stored as, instead of simplifying it to that cylinder: for a reader of
+    /// records, whose stored surfaces read back as stored (#33823). A cone that is nearly a
+    /// plane is still read as that plane.
+    pub fn cones_as_stored(mut self) -> Self {
+        self.cone_simplification = false;
         self
     }
 
@@ -711,7 +726,10 @@ impl<'t> Assembly<'t> {
             self.points_unfolded += moved;
             surface = unfolded;
         }
+        // A face that has the sphere's own seam, beside a hole's rim or a point it touches something
+        // at, keeps the axis that seam is a meridian of (#31933).
         if bounds.len() == 2
+            && !bounds.iter().any(|b| matches!(b, Bound::Edges(es) if seam_only(es)))
             && let BSurface::Sphere { frame, .. } = &mut surface
         {
             let edges: Vec<&EdgeB> = bounds
@@ -778,8 +796,10 @@ impl<'t> Assembly<'t> {
         Ok(f)
     }
     /// Points along a face's bounds (each edge at nine points, and its vertex bounds), along the
-    /// edges its bounds use twice (its seams), and each edge bound walked as it runs: where the
-    /// face lies on a surface whose record form depends on it ([`Assembly::swept_surface`]).
+    /// edges its bounds use twice (its seams), each edge bound walked as it runs, and each
+    /// boundary edge's curve with its parameter range: where the face lies on a surface whose
+    /// record form depends on it ([`Assembly::swept_surface`]), whose heights a sample cannot
+    /// bound between samples.
     pub(crate) fn extent(&self, loops: &[Bound]) -> R<Extent> {
         let mut ext = Extent::default();
         let mut count: HashMap<u32, usize> = HashMap::new();
@@ -811,6 +831,7 @@ impl<'t> Assembly<'t> {
             let edge = self.edges.get(e as usize).ok_or("edge reference")?;
             let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
             let [lo, hi] = edge.interval;
+            ext.curves.push((edge.curve.clone(), edge.interval));
             for k in 0..=8 {
                 let p = c.point(lo + (hi - lo) * f64::from(k) / 8.0).ok_or("edge point")?;
                 ext.points.push(p);
@@ -831,7 +852,7 @@ impl<'t> Assembly<'t> {
     /// that stays within the tolerance of the plane across its axis over the boundary is that
     /// plane. The STEP reader reads its swept surfaces and cones by the same code.
     pub fn swept_surface(&self, surface: &SweptSurface, bounds: &[Bound]) -> R<(BSurface, bool)> {
-        crate::topology::swept::map_neutral(surface, &self.extent(bounds)?, self.tol)
+        crate::topology::swept::map_neutral(surface, &self.extent(bounds)?, self.tol, self.cone_simplification)
     }
 
     pub(crate) fn point(&self, v: u32) -> R<P3> {
@@ -1311,7 +1332,27 @@ impl<'t> Assembly<'t> {
         let mut turned = vec![false; self.faces.len()];
         let (mut failed, mut first_failure, mut failed_faces) = (0usize, None, Vec::new());
         for fi in 0..self.faces.len() {
-            match self.face_pcurves(fi) {
+            let mut read = self.face_pcurves(fi);
+            // A spline face refused while its edges run past its patch is read on the patch
+            // continued to them; where that is refused too, it stays as it was.
+            if read.is_err()
+                && let Some(longer) = self.patch_to_edges(fi)
+                && let Some(face) = self.faces.get_mut(fi)
+            {
+                let given = std::mem::replace(&mut face.surface, longer);
+                match self.face_pcurves(fi) {
+                    Ok(made) => {
+                        self.patches_extended += 1;
+                        read = Ok(made);
+                    }
+                    Err(_) => {
+                        if let Some(face) = self.faces.get_mut(fi) {
+                            face.surface = given;
+                        }
+                    }
+                }
+            }
+            match read {
                 Ok((pc, domain, flipped, form)) => {
                     face_forms.push(form);
                     if flipped && let Some(t) = turned.get_mut(fi) {
@@ -1635,13 +1676,14 @@ impl<'t> Assembly<'t> {
         }
         let mut brep = Brep { version: brep::VERSION, tolerance: self.tol, regions, shells: out_shells, faces, edges, vertices };
         let mut flipped_shells = false;
-        let mut signs_certified = false;
+        let mut sides_known = false;
         if reoriented {
-            // Parity fixes relative sides only. Certify every shell's absolute side,
-            // including cavities: the traversal's starting face may itself be reversed.
+            // Parity fixes relative sides only. Every shell's absolute side is then certified,
+            // including a cavity's: the traversal's starting face may itself be reversed, and a
+            // repaired shell is not settled by the volume estimate (import-assembly.md, stage 13).
             for shell in 0..brep.shells.len() {
-                let positive = crate::kernel::shell_volume_positive(&brep, shell)?;
                 let cavity = kind == Kind::Voids && shell > 0;
+                let positive = crate::kernel::shell_volume_positive(&brep, shell)?;
                 if positive == cavity {
                     let Some(Shell::Faces { faces, .. }) = brep.shells.get_mut(shell) else { return Err("shell reference".into()) };
                     for side in faces {
@@ -1650,7 +1692,7 @@ impl<'t> Assembly<'t> {
                     flipped_shells = true;
                 }
             }
-            signs_certified = true;
+            sides_known = true;
         } else if matches!(kind, Kind::Solid | Kind::Voids) {
             // The outer shell faces out (encloses positive volume) even where the file writes it
             // consistently: an inside-out solid (#21738) is turned outward. A void's faces face
@@ -1658,11 +1700,12 @@ impl<'t> Assembly<'t> {
             // the outer shell's. The ORIENTED_CLOSED_SHELL flag alone doesn't say so: some
             // exporters write .F. over a shell already facing into the cavity (#3730), SolidCraft
             // .T.; read by the flag, such a void added its cavity's volume to the solid's.
-            // Certify each shell's volume sign via the kernel's translation-invariant interval
-            // enclosure instead of world-origin `face_flux` quadrature (#23913). A shell whose
+            // Each shell's side is settled by the kernel's translation-invariant volume estimate
+            // where it supports the side the shell's place gives it, and by its interval enclosure
+            // otherwise, instead of world-origin `face_flux` quadrature (#23913). A shell whose
             // sign cannot be certified is left as read, and with it the body where the outer
             // shell's is not.
-            signs_certified = true;
+            sides_known = true;
             for shell in 0..brep.shells.len() {
                 let cavity = shell > 0;
                 // A solid without voids already has consistent sides. Checking whether it
@@ -1672,10 +1715,10 @@ impl<'t> Assembly<'t> {
                 let sign = if kind == Kind::Solid {
                     crate::kernel::solid_faces_out(&brep, shell)
                 } else {
-                    crate::kernel::shell_volume_positive(&brep, shell)
+                    crate::kernel::shell_volume_positive_at_its_place(&brep, shell, cavity)
                 };
                 let Ok(positive) = sign else {
-                    signs_certified = false;
+                    sides_known = false;
                     if cavity {
                         continue;
                     }
@@ -1767,7 +1810,7 @@ impl<'t> Assembly<'t> {
             }
             disagreement(&e, &face_origin)
         })?;
-        let enclosing_shell_first = kind == Kind::Voids && signs_certified && brep.shells.len() > 1;
+        let enclosing_shell_first = kind == Kind::Voids && sides_known && brep.shells.len() > 1;
         Ok(Solid { item, name, product: None, brep, face_origin, edge_origin, sheet, notes, turned: turned_faces, enclosing_shell_first })
     }
 
@@ -2701,6 +2744,50 @@ impl<'t> Assembly<'t> {
         }
         let domain = face_domain(&surface, &pcs)?;
         Ok((pcs, domain, flip, if wound { None } else { form }))
+    }
+
+    /// Face `fi`'s spline patch continued ([`extend`]) just far enough to hold the edges that
+    /// run off it. A producer may write a face bigger than its patch, its edges on the patch's
+    /// polynomial continuation. `None` for another surface, where every edge is on the patch, or
+    /// where one lies off the continued patch too.
+    fn patch_to_edges(&self, fi: usize) -> Option<BSurface> {
+        let face = self.faces.get(fi)?;
+        let wide = extend::widest(&face.surface, self.tol)?;
+        let (on, longer) = (SurfaceEval::new(&face.surface).ok()?, SurfaceEval::new(&wide).ok()?);
+        let (starts, longer_starts) = (crate::kernel::Starts::default(), crate::kernel::Starts::default());
+        let mut need = natural_box(&face.surface)?;
+        let mut off = false;
+        for l in &face.loops {
+            let Bound::Edges(es) = l else { continue };
+            for &(e, _) in es {
+                let edge = self.edges.get(e as usize)?;
+                let (curve, interval) = match &edge.form {
+                    Some((c, i)) => (c, *i),
+                    None => (&edge.curve, edge.interval),
+                };
+                let eval = CurveEval::new(curve).ok()?;
+                let reach = edge.tolerance.max(self.tol).max(crate::topology::DEFAULT_TOLERANCE);
+                for t in gap_samples(curve, interval, false) {
+                    let p = eval.point(t)?;
+                    let near = on.project_with(&starts, p, None, f64::INFINITY).and_then(|q| on.point(q));
+                    if near.is_some_and(|s| s.dist(p) <= reach) {
+                        continue;
+                    }
+                    let q = longer.project_with(&longer_starts, p, None, f64::INFINITY)?;
+                    if !(longer.point(q)?.dist(p) <= reach) {
+                        return None;
+                    }
+                    off = true;
+                    for (range, x) in need.iter_mut().zip(q) {
+                        *range = [range[0].min(x), range[1].max(x)];
+                    }
+                }
+            }
+        }
+        if !off {
+            return None;
+        }
+        extend::extended(&face.surface, need, self.tol)
     }
 
     /// Split each spline edge of a face that winds round its axis (a thread's helix, round it
