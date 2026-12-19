@@ -22,6 +22,7 @@ use std::sync::Arc;
 
 use super::interval::Ivl;
 use super::series::{inv_sqrt_scalar, GnScalar, InvSqrtSeries, Ser, Trunc, VSer, MAX_K, MAX_S, V3};
+use super::shared_profile::StationRule;
 use crate::error::blend::{BlendFailure, SectionDegeneracy, SectionLimit, SectionProof};
 use crate::error::{Failure, Result, SolidError};
 use crate::kernel::Kernel;
@@ -793,9 +794,8 @@ pub struct GnSystem<'a, T: GnScalar> {
     /// `pR`: a ball whose radius varies, `r(s)` as a series in sigma (`r` unused), or
     /// none (014f66f).
     pub law: Option<&'a Ser<T>>,
-    /// Equal setbacks measured at the current oriented normals, instead of fixed offsets
-    /// or a radius prescribed along the leader.
-    pub equal_setback: Option<f64>,
+    /// How the ball closes on the two faces, where not by offsets of fixed lengths.
+    pub rule: Option<StationRule>,
 }
 
 /// The Taylor coefficients `W[a][b]` (`a + b <= deg`) of a face's offset point
@@ -1046,13 +1046,19 @@ fn offset_at<T: GnScalar>(w: &[V3<T>], deg: usize, a: usize, b: usize) -> V3<T> 
 /// q is the dot product of the unit normals towards the centre. Both factors must be
 /// positive over the station or enclosure. Treating q as a series retains its dependence
 /// on the two feet in the Jacobian as well as in the higher coefficients.
+///
+/// Two setbacks `[d0, d1]` that differ (along faces 0 and 1, T-7073) give each face its own
+/// offset: `(d1 + q d0) / sqrt(1 - q^2)` on face 0 and `(d0 + q d1) / sqrt(1 - q^2)` on face 1
+/// (the chamfer's offsets at the wedge whose cosine is `-q`), each positive. Equal ones keep
+/// the one radius above, both faces' offset.
 fn equal_setback_radius<T: GnScalar>(
     normals: &[VSer<T>; 2],
     side: [f64; 2],
-    distance: f64,
+    setbacks: [f64; 2],
     tr: Trunc,
-) -> Result<Ser<T>> {
-    if !(distance.is_finite() && distance > 0.0) {
+) -> Result<[Ser<T>; 2]> {
+    let [d0, d1] = setbacks;
+    if !(d0.is_finite() && d0 > 0.0 && d1.is_finite() && d1 > 0.0) {
         return Err(SolidError::invalid_input(
             OP,
             "the chamfer's setback is finite and positive",
@@ -1073,7 +1079,21 @@ fn equal_setback_radius<T: GnScalar>(
         ));
     }
     let inv_sqrt = one_plus.mul(&one_minus, tr).inv_sqrt(tr)?;
-    Ok(one_plus.mul(&inv_sqrt, tr).scale(T::of(distance), tr))
+    if d0 == d1 {
+        let radius = one_plus.mul(&inv_sqrt, tr).scale(T::of(d0), tr);
+        return Ok([radius.clone(), radius]);
+    }
+    let along = |own: f64, other: f64| -> Result<Ser<T>> {
+        let num = Ser::constant(T::of(other)).add(&q.scale(T::of(own), tr), tr);
+        if !num.at(0, 0).is_positive() {
+            return Err(SolidError::blend(
+                OP,
+                BlendFailure::SectionNotProved(SectionProof::RadiusPositive),
+            ));
+        }
+        Ok(num.mul(&inv_sqrt, tr))
+    };
+    Ok([along(d0, d1)?, along(d1, d0)?])
 }
 
 /// G's four series and the two feet's (`sm_GnEvaluate`'s `rG`, `rF`).
@@ -1131,6 +1151,7 @@ pub fn gn_evaluate_vn<T: GnScalar>(
         y: zero_s,
         z: zero_s,
     };
+    let equal_setback = sys.rule.and_then(StationRule::equal_setback);
     let lm = tr.s() + tr.e();
     let top = lm.min(tr.degree());
     let mut v_out = [VSer::constant(zero), VSer::constant(zero)];
@@ -1172,7 +1193,7 @@ pub fn gn_evaluate_vn<T: GnScalar>(
         // the offset point's own expansion (enclosures near a focal distance, #16652,
         // #19306): its constant offset d0
         let d0 = offset_d0(sys, rf, sidef);
-        let wt = if sys.equal_setback.is_none() && offset_near_focal(pf, d0) {
+        let wt = if equal_setback.is_none() && offset_near_focal(pf, d0) {
             Some(offset_taylor(pf, d0, top)?)
         } else {
             None
@@ -1262,7 +1283,7 @@ pub fn gn_evaluate_vn<T: GnScalar>(
             ));
         };
         nrm.times_into(&inv_len, tr, no);
-        if sys.equal_setback.is_some() {
+        if equal_setback.is_some() {
             continue;
         }
         // the offset towards the ball: tau r_i s_i, tau = 1 + eps (r_i a series in sigma
@@ -1305,23 +1326,30 @@ pub fn gn_evaluate_vn<T: GnScalar>(
             s.add_times_into(&nrm, &w, tr, vo);
         }
     }
-    if let Some(distance) = sys.equal_setback {
-        let radius = equal_setback_radius(&n_out, sys.side, distance, tr)?;
+    if let Some(setbacks) = equal_setback {
+        let radii = equal_setback_radius(&n_out, sys.side, setbacks, tr)?;
         let mut tau = Ser::constant(T::of(1.0));
         if !sys.hold && tr.e() >= 1 {
             tau.set(0, 1, T::of(1.0));
         }
-        let offset = radius.mul(&tau, tr);
-        for (((centre, foot), normal), side) in
-            v_out.iter_mut().zip(&f_out).zip(&n_out).zip(sys.side)
+        for ((((centre, foot), normal), side), radius) in v_out
+            .iter_mut()
+            .zip(&f_out)
+            .zip(&n_out)
+            .zip(sys.side)
+            .zip(&radii)
         {
+            let offset = radius.mul(&tau, tr);
             offset.scale_into(T::of(side), tr, &mut w);
             foot.add_times_into(normal, &w, tr, centre);
         }
     }
     let [v0, v1] = v_out;
     let diff = v0.sub(&v1, tr);
-    let [g0, g1, g2] = diff.a;
+    let [g0, g1, g2] = match sys.rule.and_then(StationRule::shared_profile) {
+        Some(p) => p.close_series(&diff.a, x, tr),
+        None => diff.a,
+    };
     v0.sub_into(&sys.leader, tr, &mut su);
     let g3 = su.dot(&sys.tangent, tr);
     Ok(([g0, g1, g2, g3], f_out, v0, n_out))
@@ -1461,9 +1489,10 @@ impl<'s, 'a, T: GnScalar + PartialEq> GnIncremental<'s, 'a, T> {
     ///
     /// As [`gn_evaluate_vn`].
     pub fn evaluate(&mut self, x: &[Ser<T>; 4], tr: Trunc) -> Result<GnValuesVN<T>> {
-        // With equal setbacks the two faces' offsets depend on both normals. The
-        // per-face cache below assumes each offset is independent of the other foot.
-        if self.sys.equal_setback.is_some() {
+        // With equal setbacks the two faces' offsets depend on both normals, and on a shared
+        // profile G takes the feet's parameters. The per-face cache below assumes each offset
+        // is independent of the other foot and G their difference.
+        if self.sys.rule.is_some() {
             self.computed = self
                 .computed
                 .saturating_add(u64::from(tr.computed_mask().count_ones()));
@@ -1495,7 +1524,7 @@ impl<'s, 'a, T: GnScalar + PartialEq> GnIncremental<'s, 'a, T> {
     ///
     /// As [`gn_evaluate_vn`].
     pub fn evaluate_g(&mut self, x: &[Ser<T>; 4], tr: Trunc) -> Result<&[Ser<T>; 4]> {
-        if self.sys.equal_setback.is_some() {
+        if self.sys.rule.is_some() {
             self.computed = self
                 .computed
                 .saturating_add(u64::from(tr.computed_mask().count_ones()));
@@ -1526,7 +1555,7 @@ impl<'s, 'a, T: GnScalar + PartialEq> GnIncremental<'s, 'a, T> {
         tr: Trunc,
         need_normal_sigma: bool,
     ) -> Result<()> {
-        if self.sys.equal_setback.is_some() {
+        if self.sys.rule.is_some() {
             self.computed = self
                 .computed
                 .saturating_add(u64::from(tr.computed_mask().count_ones()));
@@ -1586,7 +1615,7 @@ impl<'s, 'a, T: GnScalar + PartialEq> GnIncremental<'s, 'a, T> {
         x: &[Ser<T>; 4],
         tr: Trunc,
     ) -> Result<([VSer<T>; 2], VSer<T>, [VSer<T>; 2])> {
-        if self.sys.equal_setback.is_some() {
+        if self.sys.rule.is_some() {
             self.computed = self
                 .computed
                 .saturating_add(u64::from(tr.computed_mask().count_ones()));
@@ -2013,13 +2042,15 @@ fn offset_taylor_deg0<T: GnScalar>(pf: &Partials<T>, d0: T) -> Result<V3<T>> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gn_evaluate_point_ref<T: GnScalar>(
     p: [&Partials<T>; 2],
+    x: &[T; 4],
     leader: &VSer<T>,
     tangent: &VSer<T>,
     r: [f64; 2],
     side: [f64; 2],
     law: Option<&Ser<T>>,
-    equal_setback: Option<f64>,
+    rule: Option<StationRule>,
 ) -> Result<[T; 4]> {
+    let equal_setback = rule.and_then(StationRule::equal_setback);
     let zero = T::of(0.0);
     let one = T::of(1.0);
     let vz = V3 {
@@ -2094,8 +2125,8 @@ pub(crate) fn gn_evaluate_point_ref<T: GnScalar>(
             *vo = vf;
         }
     }
-    if let Some(distance) = equal_setback {
-        if !(distance.is_finite() && distance > 0.0) {
+    if let Some([d0, d1]) = equal_setback {
+        if !(d0.is_finite() && d0 > 0.0 && d1.is_finite() && d1 > 0.0) {
             return Err(SolidError::invalid_input(
                 OP,
                 "the chamfer's setback is finite and positive",
@@ -2114,9 +2145,32 @@ pub(crate) fn gn_evaluate_point_ref<T: GnScalar>(
             ));
         }
         let inv_sq = inv_sqrt_scalar(zero + one_plus * one_minus)?;
-        let radius = (zero + one_plus * inv_sq) * T::of(distance);
-        let offset = zero + radius * one;
-        for (((centre, foot), normal), sidef) in v_out.iter_mut().zip(f_out).zip(n_out).zip(side) {
+        // equal setbacks: one radius (as before); two that differ: each face's own offset,
+        // as `equal_setback_radius`
+        let offsets = if d0 == d1 {
+            let radius = (zero + one_plus * inv_sq) * T::of(d0);
+            let offset = zero + radius * one;
+            [offset, offset]
+        } else {
+            let along = |own: f64, other: f64| -> Result<T> {
+                let num = T::of(other) + q * T::of(own);
+                if !num.is_positive() {
+                    return Err(SolidError::blend(
+                        OP,
+                        BlendFailure::SectionNotProved(SectionProof::RadiusPositive),
+                    ));
+                }
+                Ok(zero + (zero + num * inv_sq) * one)
+            };
+            [along(d0, d1)?, along(d1, d0)?]
+        };
+        for ((((centre, foot), normal), sidef), offset) in v_out
+            .iter_mut()
+            .zip(f_out)
+            .zip(n_out)
+            .zip(side)
+            .zip(offsets)
+        {
             let os = offset * T::of(sidef);
             *centre = V3 {
                 x: foot.x + (zero + normal.x * os),
@@ -2135,7 +2189,12 @@ pub(crate) fn gn_evaluate_point_ref<T: GnScalar>(
     };
     let g3 =
         ((zero + tl.x * t0.at(0, 0)) + (zero + tl.y * t1.at(0, 0))) + (zero + tl.z * t2.at(0, 0));
-    Ok([v0.x - v1.x, v0.y - v1.y, v0.z - v1.z, g3])
+    let diff = [v0.x - v1.x, v0.y - v1.y, v0.z - v1.z];
+    let [g0, g1, g2] = match rule.and_then(StationRule::shared_profile) {
+        Some(p) => p.close(diff, x),
+        None => diff,
+    };
+    Ok([g0, g1, g2, g3])
 }
 
 /// Evaluates one face's foot, unit normal, and (when `equal_setback` is false) offset point
@@ -2209,9 +2268,10 @@ fn eval_face_dual<T: GnScalar>(
 fn equal_setback_radius_dual<T: GnScalar>(
     normals: [V3Dual<T>; 2],
     side: [f64; 2],
-    distance: f64,
-) -> Result<Dual<T>> {
-    if !(distance.is_finite() && distance > 0.0) {
+    setbacks: [f64; 2],
+) -> Result<[Dual<T>; 2]> {
+    let [d0, d1] = setbacks;
+    if !(d0.is_finite() && d0 > 0.0 && d1.is_finite() && d1 > 0.0) {
         return Err(SolidError::invalid_input(
             OP,
             "the chamfer's setback is finite and positive",
@@ -2230,7 +2290,21 @@ fn equal_setback_radius_dual<T: GnScalar>(
         ));
     }
     let inv_sqrt = one_plus.mul(one_minus).inv_sqrt()?;
-    Ok(one_plus.mul(inv_sqrt).scale(T::of(distance)))
+    if d0 == d1 {
+        let radius = one_plus.mul(inv_sqrt).scale(T::of(d0));
+        return Ok([radius, radius]);
+    }
+    let along = |own: f64, other: f64| -> Result<Dual<T>> {
+        let num = Dual::new(T::of(other), T::of(0.0)).add(q.scale(T::of(own)));
+        if !num.c0.is_positive() {
+            return Err(SolidError::blend(
+                OP,
+                BlendFailure::SectionNotProved(SectionProof::RadiusPositive),
+            ));
+        }
+        Ok(num.mul(inv_sqrt))
+    };
+    Ok([along(d0, d1)?, along(d1, d0)?])
 }
 
 /// Evaluates both the residual `G(x)` at `tau = 1` and the Jacobian `dG/dx` on the stack
@@ -2239,13 +2313,16 @@ fn equal_setback_radius_dual<T: GnScalar>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gn_linearize_ref<T: GnScalar>(
     p: [&Partials<T>; 2],
+    x: &[T; 4],
     leader: &VSer<T>,
     tangent: &VSer<T>,
     r: [f64; 2],
     side: [f64; 2],
     law: Option<&Ser<T>>,
-    equal_setback: Option<f64>,
+    rule: Option<StationRule>,
 ) -> Result<([T; 4], [[T; 4]; 4])> {
+    let equal_setback = rule.and_then(StationRule::equal_setback);
+    let shared = rule.and_then(StationRule::shared_profile);
     let zero = T::of(0.0);
     let one = T::of(1.0);
     let [p0, p1] = p;
@@ -2295,15 +2372,21 @@ pub(crate) fn gn_linearize_ref<T: GnScalar>(
     let mut jac = [[zero; 4]; 4];
     let tau_one = Dual::new(one, zero);
     for (j, ((s0, n0, mut v0), (s1, n1, mut v1))) in pairs.into_iter().enumerate() {
-        if let Some(distance) = equal_setback {
-            let radius = equal_setback_radius_dual([n0, n1], side, distance)?;
-            let offset = radius.mul(tau_one);
-            v0 = s0.add(n0.times(offset.scale(T::of(side[0]))));
-            v1 = s1.add(n1.times(offset.scale(T::of(side[1]))));
+        if let Some(setbacks) = equal_setback {
+            let [r0, r1] = equal_setback_radius_dual([n0, n1], side, setbacks)?;
+            v0 = s0.add(n0.times(r0.mul(tau_one).scale(T::of(side[0]))));
+            v1 = s1.add(n1.times(r1.mul(tau_one).scale(T::of(side[1]))));
         }
         let diff = v0.sub(v1);
         let g3 = v0.sub(leader_d).dot(tangent_d);
-        let [d0, d1, d2] = diff.0;
+        let [d0, d1, d2] = match &shared {
+            Some(p) => {
+                let [a, b, c] = p.close(diff.0.map(|d| d.c0), x);
+                let [a1, b1, c1] = p.close_along(diff.0.map(|d| d.c1), j);
+                [Dual::new(a, a1), Dual::new(b, b1), Dual::new(c, c1)]
+            }
+            None => diff.0,
+        };
         let g = [d0, d1, d2, g3];
         if j == 0 {
             residual = g.map(|gi| gi.c0);
@@ -2321,14 +2404,15 @@ pub(crate) fn gn_linearize_ref<T: GnScalar>(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn gn_jacobian_ref<T: GnScalar>(
     p: [&Partials<T>; 2],
+    x: &[T; 4],
     leader: &VSer<T>,
     tangent: &VSer<T>,
     r: [f64; 2],
     side: [f64; 2],
     law: Option<&Ser<T>>,
-    equal_setback: Option<f64>,
+    rule: Option<StationRule>,
 ) -> Result<[[T; 4]; 4]> {
-    Ok(gn_linearize_ref(p, leader, tangent, r, side, law, equal_setback)?.1)
+    Ok(gn_linearize_ref(p, x, leader, tangent, r, side, law, rule)?.1)
 }
 
 /// `sm_GnJacobian`: the Jacobian `dG/dx` at x's constant terms and tau = 1: G along
@@ -2344,16 +2428,17 @@ pub fn gn_jacobian<T: GnScalar>(sys: &GnSystem<'_, T>, x: &[Ser<T>; 4]) -> Resul
 /// Each seeded column has the same constant term, G(x) at tau = 1.
 fn gn_linearize<T: GnScalar>(
     sys: &GnSystem<'_, T>,
-    _x: &[Ser<T>; 4],
+    x: &[Ser<T>; 4],
 ) -> Result<([T; 4], [[T; 4]; 4])> {
     gn_linearize_ref(
         sys.p,
+        &x.each_ref().map(|c| c.at(0, 0)),
         &sys.leader,
         &sys.tangent,
         sys.r,
         sys.side,
         sys.law,
-        sys.equal_setback,
+        sys.rule,
     )
 }
 
@@ -2493,8 +2578,8 @@ impl GnStation {
 pub struct StationOptions<'a> {
     /// `pR`.
     pub law: Option<&'a Ser<f64>>,
-    /// Equal setbacks measured at the current station, instead of a leader law.
-    pub equal_setback: Option<f64>,
+    /// How the ball closes on the two faces, where not by offsets of fixed lengths.
+    pub rule: Option<StationRule>,
     /// `lTop`.
     pub top: usize,
     /// `pSides`.
@@ -2677,7 +2762,15 @@ fn solve_station_body(
     steps: &mut u32,
 ) -> Result<(GnStation, StationCurves)> {
     let law = opts.law;
-    let equal_setback = opts.equal_setback;
+    let rule = opts.rule;
+    // (the shared profile's equation stands for the heights only where one ball of one
+    // radius closes on both tubes)
+    if rule.and_then(StationRule::shared_profile).is_some() && (r[0] != r[1] || law.is_some()) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a station on a shared profile has a ball of one radius",
+        ));
+    }
     let sides = opts.sides.unwrap_or([0, 0, 0, 0]);
     let pin = opts.pin.unwrap_or(seed);
     if tr.s() > MAX_S {
@@ -2724,7 +2817,7 @@ fn solve_station_body(
         *steps += 1;
         let pp = partials_at(&x, 2)?;
         let [p0, p1] = &pp;
-        let (g, jac) = gn_linearize_ref([p0, p1], &l, &t, r, side, law, equal_setback)?;
+        let (g, jac) = gn_linearize_ref([p0, p1], &x, &l, &t, r, side, law, rule)?;
         let mut b = [0.0_f64; 4];
         let mut res = 0.0_f64;
         for (bi, gi) in b.iter_mut().zip(&g) {
@@ -2774,18 +2867,10 @@ fn solve_station_body(
         side,
         hold: false,
         law,
-        equal_setback,
+        rule,
     };
     let mut sx = x.map(Ser::constant);
-    let jac = gn_jacobian_ref(
-        [p0, p1],
-        &sys.leader,
-        &sys.tangent,
-        r,
-        side,
-        law,
-        equal_setback,
-    )?;
+    let jac = gn_jacobian_ref([p0, p1], &x, &sys.leader, &sys.tangent, r, side, law, rule)?;
     // (the coefficients of one total degree do not enter each other's: one evaluation
     // solves them all; G is computed only at that degree and below, and at the powers of
     // eps solved for, bit for bit the whole truncation's there (`Trunc::computing`), and
@@ -3144,6 +3229,7 @@ mod tests {
     use super::super::series::{MAX_E, STORE_E};
     use super::*;
     use crate::blend::fillet_section::interval::Ivl;
+    use crate::blend::fillet_section::shared_profile::SharedProfile;
     use crate::geom::extent2d::Extent2d;
     use crate::math::det;
     use crate::math::Vec2;
@@ -3312,7 +3398,7 @@ mod tests {
         cosine.set(1, 0, 1.0);
         sine.set(1, 0, -1.0 / root3);
         let d = 0.2;
-        let radius = equal_setback_radius(&[first, second], [1.0, -1.0], d, tr).unwrap();
+        let [radius, _] = equal_setback_radius(&[first, second], [1.0, -1.0], [d; 2], tr).unwrap();
         // The signed cosine is -1/2. The radius is d/sqrt(3), and
         // differentiating its squared constraint gives dr/dq = r/(1-q^2).
         let expected = d / root3;
@@ -3333,14 +3419,14 @@ mod tests {
         let first = normal(Ivl::from(1.0), Ivl::from(0.0));
         let second = normal(Ivl::new(0.4, 0.6), Ivl::new(0.8, 0.92));
         let d = 0.2;
-        let radius = equal_setback_radius(&[first.clone(), second], [1.0, 1.0], d, tr)
-            .unwrap()
+        let radius = equal_setback_radius(&[first.clone(), second], [1.0, 1.0], [d; 2], tr)
+            .unwrap()[0]
             .at(0, 0);
         assert!(radius.lo <= d * (7.0_f64 / 3.0).sqrt());
         assert!(radius.hi >= 2.0 * d);
         // A box reaching the degenerate wedge cannot prove a radius there.
         let second = normal(Ivl::new(0.9, 1.0), Ivl::new(0.0, 0.44));
-        assert!(equal_setback_radius(&[first, second], [1.0, 1.0], d, tr).is_err());
+        assert!(equal_setback_radius(&[first, second], [1.0, 1.0], [d; 2], tr).is_err());
     }
 
     #[test]
@@ -3759,7 +3845,7 @@ mod tests {
             side: [1.0, -1.0],
             hold,
             law: law.then_some(&law_ser),
-            equal_setback: None,
+            rule: None,
         };
         let near = [
             offset_near_focal(p0, offset_d0(&sys, r[0], 1.0)),
@@ -3818,7 +3904,11 @@ mod tests {
         .unwrap();
         let sx = [u, v, 0.4, 0.7].map(Ser::constant);
         let law = Ser::constant(0.85);
-        for (law, equal_setback) in [(None, None), (Some(&law), None), (None, Some(0.75))] {
+        for (law, rule) in [
+            (None, None),
+            (Some(&law), None),
+            (None, Some(StationRule::EqualSetback([0.75; 2]))),
+        ] {
             let sys = GnSystem {
                 p: [&curved, &flat],
                 leader: VSer::constant(V3 {
@@ -3835,7 +3925,7 @@ mod tests {
                 side: [-1.0, 1.0],
                 hold: false,
                 law,
-                equal_setback,
+                rule,
             };
             let (point, _) = gn_evaluate(&sys, &sx, Trunc::new(0, 0).unwrap()).unwrap();
             let (residual, _) = gn_linearize(&sys, &sx).unwrap();
@@ -4159,7 +4249,7 @@ mod tests {
             side: [side, 1.0],
             hold: true,
             law: None,
-            equal_setback: None,
+            rule: None,
         };
         let half = 1e-6;
         let mut xu = Ser::constant(Ivl::from(u));
@@ -4208,7 +4298,7 @@ mod tests {
             mk: impl Fn(f64) -> T,
             r: [f64; 2],
             law: bool,
-            equal_setback: Option<f64>,
+            rule: Option<StationRule>,
         ) {
             let mut seed = 0x517c_c1b7_2722_0a95_u64;
             let mut next = move || {
@@ -4248,19 +4338,20 @@ mod tests {
                 side: [1.0, -1.0],
                 hold: false,
                 law: law.then_some(&law_ser),
-                equal_setback,
+                rule,
             };
             let sx = [0.1, 0.2, 0.3, 0.4].map(|c| Ser::constant(mk(c)));
             // Point evaluation (Trunc(0, 0)): exact match with gn_evaluate.
             let (g_ref, _) = gn_evaluate(&sys, &sx, Trunc::new(0, 0).unwrap()).unwrap();
             let g_pt = gn_evaluate_point_ref(
                 sys.p,
+                &sx.each_ref().map(|c| c.at(0, 0)),
                 &sys.leader,
                 &sys.tangent,
                 sys.r,
                 sys.side,
                 sys.law,
-                sys.equal_setback,
+                sys.rule,
             )
             .unwrap();
             assert_eq!(g_pt, g_ref.each_ref().map(|gi| gi.at(0, 0)));
@@ -4284,12 +4375,13 @@ mod tests {
             }
             let (got_res, got_jac) = gn_linearize_ref(
                 sys.p,
+                &sx.each_ref().map(|c| c.at(0, 0)),
                 &sys.leader,
                 &sys.tangent,
                 sys.r,
                 sys.side,
                 sys.law,
-                sys.equal_setback,
+                sys.rule,
             )
             .unwrap();
             assert_eq!(got_res, want_res);
@@ -4299,16 +4391,22 @@ mod tests {
             crate::blend::fillet_section::feet_tm::Ft::from_points(&[v, 0.01 * v, -0.004 * v])
         };
         let iv = |v: f64| Ivl::new(v - 1e-4, v + 1e-4);
-        for (r, law, eq) in [
+        let setback = Some(StationRule::EqualSetback([0.4; 2]));
+        let two = Some(StationRule::EqualSetback([0.4, 0.25]));
+        let shared = Some(StationRule::SharedProfile(SharedProfile::sample()));
+        for (r, law, rule) in [
             ([0.5, 0.75], false, None),
             ([8.0, 12.0], false, None),
             ([0.5, 0.75], true, None),
             ([8.0, 12.0], true, None),
-            ([0.5, 0.75], false, Some(0.4)),
+            ([0.5, 0.75], false, setback),
+            ([0.5, 0.75], false, two),
+            ([0.5, 0.75], false, shared),
+            ([8.0, 12.0], false, shared),
         ] {
-            check_scalar(|v| v, r, law, eq);
-            check_scalar(iv, r, law, eq);
-            check_scalar(tm, r, law, eq);
+            check_scalar(|v| v, r, law, rule);
+            check_scalar(iv, r, law, rule);
+            check_scalar(tm, r, law, rule);
         }
     }
 
@@ -4367,7 +4465,7 @@ mod tests {
                 side: [1.0, -1.0],
                 hold: false,
                 law: None,
-                equal_setback: None,
+                rule: None,
             };
             let tr = Trunc::new(s, e).unwrap();
             let mut sx = [0.3, -0.2, 0.1, 0.4].map(|c| Ser::constant(mk(c)));
