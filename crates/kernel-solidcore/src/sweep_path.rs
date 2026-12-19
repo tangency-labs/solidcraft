@@ -278,21 +278,49 @@ fn railed_stations(pts: &[Vec3], tangents: &[Vec3], mitre: &[Option<(Vec3, f64)>
     let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
     let tol = 1e-3f64.max(1e-6 * len);
     let mut cursors = vec![(0usize, 0.0f64); rails.len()];
+    // How far along the path each station lies, for a rail's tail (see [`level_tail`]).
+    let run: Vec<f64> = pts
+        .iter()
+        .scan((0.0, None::<Vec3>), |(acc, prev), p| {
+            *acc += prev.map_or(0.0, |q: Vec3| q.dist(*p));
+            *prev = Some(*p);
+            Some(*acc)
+        })
+        .collect();
+    // Per rail, once it has run out: its tail and how far along the path the tail starts.
+    let mut tails: Vec<Option<(f64, Vec<Vec3>)>> = vec![None; rails.len()];
+    let mut last_hits: Vec<Vec3> = Vec::new();
     // At each station: the anchor the profile moves with, and the vector across that turns and
     // sizes it (to the rail, or from the first rail to the second).
     let mut across = Vec::with_capacity(pts.len());
     for (i, (p, t)) in pts.iter().zip(tangents).enumerate() {
         let mut hits = Vec::with_capacity(rails.len());
-        for (rail, cursor) in rails.iter().zip(cursors.iter_mut()) {
-            let Some((q, at)) = rail_crossing(rail, *p, *t, *cursor, tol) else {
-                let done = 100.0 * i as f64 / pts.len().saturating_sub(1).max(1) as f64;
-                return Err(KernelError::Invalid(format!(
-                    "a guide rail does not reach the path's plane {done:.0}% of the way along it: the rail has to run the whole length of the path"
-                )));
-            };
-            *cursor = at;
-            hits.push(q);
+        for (r, (rail, cursor)) in rails.iter().zip(cursors.iter_mut()).enumerate() {
+            let here = run.get(i).copied().unwrap_or(len);
+            if tails.get(r).and_then(Option::as_ref).is_none() {
+                if let Some((q, at)) = rail_crossing(rail, *p, *t, *cursor, tol) {
+                    *cursor = at;
+                    hits.push(q);
+                    continue;
+                }
+                let tail = i.checked_sub(1).and_then(|h| level_tail(rail, *cursor, *last_hits.get(r)?, pts, tangents, h));
+                let Some(tail) = tail else {
+                    let done = 100.0 * i as f64 / pts.len().saturating_sub(1).max(1) as f64;
+                    return Err(KernelError::Invalid(format!(
+                        "a guide rail does not reach the path's plane {done:.0}% of the way along it: the rail has to run the whole length of the path"
+                    )));
+                };
+                let from = i.checked_sub(1).and_then(|h| run.get(h)).copied().unwrap_or(0.0);
+                if let Some(slot) = tails.get_mut(r) {
+                    *slot = Some((from, tail));
+                }
+            }
+            let Some(Some((from, tail))) = tails.get(r) else { return Err(KernelError::Invalid("guide rail".into())) };
+            let w = if len > *from { (here - from) / (len - from) } else { 1.0 };
+            let q = cad_geom::polyline::polyline_point_at(tail, w).or_else(|| tail.last().copied());
+            hits.push(q.ok_or_else(|| KernelError::Invalid("guide rail".into()))?);
         }
+        last_hits.clone_from(&hits);
         let (anchor, v) = match hits[..] {
             [r] => (*p, r - *p),
             [a, b] => (a, b - a),
@@ -327,6 +355,29 @@ fn railed_stations(pts: &[Vec3], tangents: &[Vec3], mitre: &[Option<(Vec3, f64)>
         out.push(Station { at: *anchor - st.apply(a0 - s0), m });
     }
     Ok(out)
+}
+
+/// The rest of a rail that runs out between the planes of stations `h` and `h + 1` when it ends
+/// level with the path's end (#34925): from where it met station `h`'s plane (`hit`, at `cursor`)
+/// to its last point, which the later stations share out by their length along the path, so the
+/// path's end takes the rail's end. A rail drawn beside the path to end where the path ends meets
+/// the plane square to the path's end only when the path ends square to the line between them
+/// (a copy of the path moved sideways does not), so its end counts as level with the path's when
+/// it lies past station `h`'s plane and short of the end's by less than tan 30 deg of its
+/// distance beside the path's end. A rail stopping farther short, or turning back, has no tail.
+fn level_tail(rail: &[Vec3], cursor: (usize, f64), hit: Vec3, pts: &[Vec3], tangents: &[Vec3], h: usize) -> Option<Vec<Vec3>> {
+    let (end, t_end) = (*pts.last()?, tangents.last()?.normalized()?);
+    let (p, t) = (*pts.get(h)?, *tangents.get(h)?);
+    let last = *rail.last()?;
+    let short = (end - last).dot(t_end);
+    let off = last - end;
+    let beside = off.dot(off) - short * short;
+    if (last - p).dot(t) < 0.0 || !(short >= 0.0) || 3.0 * short * short > beside {
+        return None;
+    }
+    let mut tail = vec![hit];
+    tail.extend(rail.iter().skip(cursor.0 + 1).copied());
+    Some(tail)
 }
 
 /// How guide rails turn and size a section (by columns): the way `along` (unit) turns onto

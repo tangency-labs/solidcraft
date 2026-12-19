@@ -144,6 +144,35 @@ fn hostile_rails_are_refused() {
     }
 }
 
+/// A rail drawn as the path moved sideways ends level with the path's end, but off the plane
+/// square to the path there, which bends away from it (#34925): the circle `C` swept up an arc of
+/// radius 100 bending 20 deg toward +x, with a rail the same arc moved 10 toward −x (from the
+/// circle's edge). Its end lies 10 sin 20° short of the end plane and 10 cos 20° beside the path,
+/// so the sweep builds and the end circle takes the rail's end, seen square to the path: its
+/// radius is 10 cos 20° and its top lies at z = 100 sin 20° + 10 cos 20° sin 20°. A rail moved
+/// the same way but ending halfway (10 deg) still stops short and is refused.
+#[test]
+fn a_rail_ending_level_with_a_bending_path_is_followed_to_its_end() {
+    let mut s = setup();
+    let (sin10, cos10) = 10f64.to_radians().det_sin_cos();
+    let (sin20, cos20) = 20f64.to_radians().det_sin_cos();
+    let at = |sin: f64, cos: f64, dx: f64| json!([100.0 - 100.0 * cos + dx, -100.0 * sin]);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Bend"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [0, 0], "through": at(sin10, cos10, 0.0), "end": at(sin20, cos20, 0.0), "id": "bend"}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [-10, 0], "through": at(sin10, cos10, -10.0), "end": at(sin20, cos20, -10.0), "id": "beside"}));
+    let (sin5, cos5) = 5f64.to_radians().det_sin_cos();
+    run(&mut s, "sketch.arc.three_point", json!({"start": [-10, 0], "through": at(sin5, cos5, -10.0), "end": at(sin10, cos10, -10.0), "id": "half"}));
+    run(&mut s, "sketch.finish", json!({}));
+    let bend = |rail: &str| json!({"path_sketch": "Bend", "path": ["bend"], "rails": [{"sketch": "Bend", "curves": [rail]}]});
+    sweep(&mut s, "Bent", bend("beside")).unwrap();
+    let m = measure(&s, "Bent");
+    let top = 100.0 * sin20 + 10.0 * cos20 * sin20;
+    assert!((m.bbox.max.z - top).abs() < 2e-3, "top {} vs {top}", m.bbox.max.z);
+    assert!((m.bbox.min.x + 10.0).abs() < 2e-3, "{:?}", m.bbox);
+    let e = sweep(&mut s, "Short", bend("half")).unwrap_err();
+    assert!(e.contains("guide rail"), "{e}");
+}
+
 /// A sweep's rail takes its pieces from two sketches too (#15267), as a loft's does: the rail
 /// `in` drawn as a lower half in `InLow` (to x = 7.5 halfway up) and an upper half in `InHigh`
 /// sweeps the same frustum, π · 40 / 3 · (10² + 10 · 5 + 5²).
