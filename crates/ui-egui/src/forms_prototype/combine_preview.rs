@@ -633,9 +633,7 @@ mod tests {
         assert!(preview.replaced.contains("Can"), "{:?}", preview.replaced);
         let cans: Vec<_> = context::render_entries(&h.app).filter(|e| e.name.as_deref() == Some("Can")).collect();
         assert_eq!(cans.len(), 1, "the preview is drawn in place of the cylinder");
-        let radius_at = |z: f64| {
-            cans[0].mesh.positions.iter().filter(|p| (p.z - z).abs() < 1e-6).map(|p| p.x.hypot(p.y)).fold(0.0, f64::max)
-        };
+        let radius_at = |z: f64| cans[0].mesh.positions.iter().filter(|p| (p.z - z).abs() < 1e-6).map(|p| p.x.hypot(p.y)).fold(0.0, f64::max);
         assert!((radius_at(20.0) - 15.0).abs() < 1e-6, "top radius {}", radius_at(20.0));
         assert!((radius_at(0.0) - 10.0).abs() < 1e-6, "bottom radius {}", radius_at(0.0));
         // The card shows no preview refusal, and Finish adds the same frustum.
