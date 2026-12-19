@@ -1849,6 +1849,46 @@ mod tests {
         assert_eq!(err, KernelError::Invalid("not supported yet: low is closed: Tangent or Curvature continuity on a closed curve; set it to Position".into()));
     }
 
+    /// A tube joined to a pipe. The pipe: a sketch circle of radius 10 extruded over z in
+    /// [−10, 0], one face with its two rims (closed edges, each one vertex at the arc's start
+    /// (10, 0, z)) and its seam: three edges. The tube: from the pipe's top rim (a closed chain of
+    /// one edge, G0) to a sketch circle at z = 20, with one line across at 90°, (0, 10, 0) to
+    /// (0, 10, 20), so its seam is that line, a quarter turn from the rim's vertex. Its bottom ring
+    /// is split at the rim's vertex (a join shares the body's edges one for one): two edges there,
+    /// one top ring, one seam, four edges on three vertices. Sewn, the pipe's rim is split at the
+    /// tube's seam vertex in turn (3 + 1 edges), and the two halves are shared: 4 + 4 − 2 = 6
+    /// edges, two faces, open only at the pipe's bottom rim and the tube's top ring. The whole is
+    /// the cylinder r = 10 over z in [−10, 20], area 2π · 10 · 30 = 1884.956 mm², read on facets
+    /// as above: low by at most δ / (3r) of it, 0.063 mm².
+    #[test]
+    fn a_tube_on_a_pipe_rim_joins_the_pipe() {
+        use std::f64::consts::PI;
+        let circle = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 2.0 * PI };
+        let pipe = crate::extrude_sheet(&Plane::XY, &[vec![circle]], -10.0, 0.0).unwrap();
+        assert_eq!(pipe.edge_count(), 3, "two rims and a seam");
+        let rim = BoundaryCurve {
+            label: "rim".into(),
+            source: CurveSource::Edges { body: &pipe, at: vec![Vec3::new(-10.0, 0.0, 0.0)] },
+            continuity: Continuity::G0,
+            strength: 1.0,
+        };
+        let tube = boundary_surface(
+            &[rim, sketch("top", Plane::XY.offset(20.0), vec![circle])],
+            &[line3("across", Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.0, 10.0, 20.0))],
+        )
+        .unwrap();
+        assert_eq!((tube.edge_count(), tube.record().vertices.len()), (4, 3), "a bottom ring in two, a top ring, a seam");
+        let joined = boundary_join(&pipe, &tube).unwrap();
+        let check = joined.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{check}");
+        assert_eq!(joined.face_count(), 2);
+        assert_eq!(joined.edge_count(), 6, "the rim's two halves shared");
+        assert_eq!(joined.open_edge_count().unwrap(), 2, "open at the pipe's bottom and the tube's top");
+        let want = 2.0 * PI * 10.0 * 30.0;
+        let area: f64 = joined.faces(0.001).unwrap().iter().map(|f| f.area).sum();
+        assert!(area <= want + 1e-3 && want - area <= 0.063 + 1e-3, "area {area}");
+    }
+
     /// The refusals of closed curves name them.
     #[test]
     fn closed_curve_refusals_are_described() {
