@@ -421,13 +421,15 @@ fn station(picks: [&BentPick<'_>; 2], t: &Toe, f: f64, across: [f64; 3], through
         through_wall(right, &right_pieces, root, across, &|q: Vec2| affine::parallelogram_point(p, across, y, q.x, q.y), tol)?
             .ok_or(no(JointPart::Right))?
     } else {
-        // the second part's toe: where its groove meets its outer faces, the first across the joint
+        // the second part's toe: where its groove meets its outer faces, the nearest the first's
+        // (the cut's origin; a cut across one wall of a channel's end meets its other wall too,
+        // just as far across the joint, B15 SM34)
         let outer: Vec<Vec2> = pieces(right, right.outer, &plane, &at)?.iter().flat_map(|(_, s)| <[Vec2; 2]>::from(ends(s))).collect();
         let right_toe = right_pieces
             .iter()
             .flat_map(|(_, s)| <[Vec2; 2]>::from(ends(s)))
             .filter(|p| outer.iter().any(|q| near(*p, *q, tol)))
-            .min_by(|p, q| p.x.total_cmp(&q.x))
+            .min_by(|p, q| (p.x * p.x + p.y * p.y).total_cmp(&(q.x * q.x + q.y * q.y)))
             .ok_or(no(JointPart::Right))?;
         walk(&right_pieces, right_toe, tol).ok_or(no(JointPart::Right))?
     };

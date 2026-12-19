@@ -1016,6 +1016,8 @@ fn panel_params(p: &WeldPanelState) -> Result<Value, String> {
             WeldType::Butt => match key {
                 "s" => p.partial_penetration,
                 "t" => p.floating && !p.partial_penetration,
+                // w: a touching mitre's toes (B18)
+                "w" => p.mitre_joint,
                 _ => true,
             },
             WeldType::Tack => key == "l" || (key == "e" && p.tack_mode == 0) || (key == "n" && p.tack_mode == 1),
@@ -1936,8 +1938,28 @@ pub(crate) fn rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl crate::di
                 _ => false,
             }
         });
+    // a butt weld's two faces touching on a mitre (B18): toe width asked for, no concave face
+    let mitre_joint = matches!(&d.kind, Kind::Weld(state) if state.panel.weld_type == WeldType::Butt)
+        && d.inputs.first().is_some_and(|input| {
+            let faces: Vec<(&String, usize)> = input
+                .items
+                .iter()
+                .filter_map(|sel| match sel {
+                    Sel::Face { body, index, .. } => Some((body, *index)),
+                    _ => None,
+                })
+                .collect();
+            match faces[..] {
+                [(a, fa), (b, fb)] if a != b => world
+                    .body(a)
+                    .zip(world.body(b))
+                    .is_some_and(|(pa, pb)| solidcraft_feature_weld::weld_mitre::touching_mitre(&pa.body, fa, &pb.body, fb)),
+                _ => false,
+            }
+        });
     if let Kind::Weld(state) = &mut d.kind {
         state.panel.stud_picked = stud_picked;
+        state.panel.mitre_joint = mitre_joint;
     }
     if follow_picks(app, d) {
         // look again for the type or the preview's beads worked out off the window thread

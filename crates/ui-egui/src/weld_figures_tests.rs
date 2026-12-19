@@ -233,6 +233,22 @@ fn a_stake_weld_has_its_own_sketch_and_its_depth() {
     assert_ne!(check(&seam), check(&stake), "a stake is drawn across the skin and the web");
 }
 
+/// B18: a butt weld on a touching mitre asks for its toes' width and draws the corner, not two
+/// plates; Standard and Flat have no size to give.
+#[test]
+fn a_touching_mitre_has_its_own_sketch_and_its_toe_width() {
+    let groove = WeldPanelState { face: Face::Convex, ..panel(WeldType::Butt) };
+    let convex = WeldPanelState { mitre_joint: true, ..groove.clone() };
+    assert_eq!(convex.size_letters(), ["h", "w"]);
+    let blended = WeldPanelState { blend_toes: true, ..convex.clone() };
+    assert_eq!(blended.size_letters(), ["h", "w", "o"]);
+    let mark = WeldPanelState { face: Face::Flat, ..convex.clone() };
+    assert!(mark.size_letters().is_empty(), "a flush mark has no size");
+    assert_ne!(check(&groove), check(&convex), "the corner, not two plates");
+    check(&blended);
+    check(&mark);
+}
+
 #[test]
 fn plug_and_stud_sketches_follow_what_has_a_box() {
     assert!(from_panel(&panel(WeldType::Plug)).shown.is_empty(), "a plug's size comes from its hole");

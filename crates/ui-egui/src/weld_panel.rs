@@ -381,6 +381,9 @@ pub struct WeldPanelState {
     pub tack_mode: usize,
     /// A stud weld's stud is picked by its own part (its foot edge or side), which gives its size.
     pub stud_picked: bool,
+    /// A butt weld's picks are two cut faces touching on a mitre (B18): its toes' width `w` is
+    /// asked for and Concave is not offered.
+    pub mitre_joint: bool,
     /// The Symbol section's rows are shown.
     pub symbol_open: bool,
     /// Set by a click on the pinned symbol, which only reads the panel: the next pass opens the
@@ -521,6 +524,7 @@ impl Default for WeldPanelState {
             type_picker_open: false,
             tack_mode: 0,
             stud_picked: false,
+            mitre_joint: false,
             symbol_open: false,
             symbol_requested: std::sync::Arc::default(),
             quality: String::new(),
@@ -880,6 +884,10 @@ impl WeldPanelState {
             WeldType::Butt => {
                 if curved || self.blend_toes {
                     letters.push("h");
+                }
+                // a touching mitre's toes stand w apart (B18)
+                if self.mitre_joint && (curved || self.blend_toes) {
+                    letters.push("w");
                 }
                 if self.blend_toes {
                     letters.push("o");

@@ -23,6 +23,7 @@ pub mod weld_groove;
 pub mod weld_groove_bent;
 pub mod weld_groove_revolved;
 pub mod weld_joints;
+pub mod weld_mitre;
 pub mod weld_passes;
 pub mod weld_plug;
 pub mod weld_process;

@@ -516,12 +516,13 @@ pub(super) fn finished(weld_type: WeldType) -> bool {
 /// the chosen finish's name. Blended toes is a groove weld's own choice: a convex cap whose
 /// toes run out smoothly over the plates.
 pub(super) fn finish_choice(sink: &mut FieldsSink<'_>, state: &mut WeldPanelState, id: &'static str, label: &str) -> &'static str {
-    let weld_type = state.weld_type;
+    let (weld_type, mitre) = (state.weld_type, state.mitre_joint);
     // (blended toes are a groove weld's own finish)
     let choices: Vec<&(Face, bool, &str, &str)> = FINISHES
         .iter()
-        .filter(|(_, blended, ..)| match weld_type {
-            WeldType::Butt => true,
+        .filter(|(face, blended, ..)| match weld_type {
+            // no concave face on a touching mitre (B18, Alexander 18 Dec)
+            WeldType::Butt => !(mitre && *face == Face::Concave),
             _ => !*blended,
         })
         .collect();

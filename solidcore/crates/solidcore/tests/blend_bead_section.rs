@@ -3670,9 +3670,10 @@ fn trough(k: &mut Kernel) -> (Brep, [f64; 3]) {
 /// the arc tangent to the face at the toe can come back into it between the toe and the
 /// edge, as in the trough (a free-form face, flat at the root and tighter towards the toe of
 /// a leg of 8). There a concave bead is refused as not built yet, naming the edge and the
-/// same face whichever face the first leg runs along and however shallow the arc; in a blind
-/// hole (the inside of a cylinder, against the hole's flat bottom) likewise. Neither part
-/// changes.
+/// same face whichever face the first leg runs along and however shallow the arc; the trough
+/// does not change. In a blind hole (the inside of a cylinder, against its flat bottom square
+/// to the axis) the bound is proved (SM14: each station cuts the bore in two rulings, the
+/// arc clear of the near one as of a plane and short of the far one) and the bead builds.
 #[test]
 fn a_concave_bead_is_refused_where_its_bound_is_not_proved() {
     use solidcore::boolean::api_brep::boolean_difference;
@@ -3703,22 +3704,19 @@ fn a_concave_bead_is_refused_where_its_bound_is_not_proved() {
     let hole = create_cylinder(&mut k, Point3::new(0.0, 0.0, 10.0), 15.0, 40.0).unwrap();
     let mut cup = boolean_difference(&mut k, cup, hole).unwrap();
     let joint = pick(&k, &cup, [0.0, 15.0, 10.0]);
-    let before = smb(&k, &cup);
     let size = ChamferSize::Distances([3.0; 2]);
-    let err = weld_bead_body(&mut k, &mut cup, &[joint], &[size], -0.5, &[], &[], SQUARE)
-        .err()
-        .unwrap();
-    assert_not_built(&err, WeldGap::ConcaveNotProved);
-    assert_eq!(named_edge(&err), Some(joint), "{err:?}");
-    assert!(smb(&k, &cup) == before, "the cup changed");
+    if let Err(err) = weld_bead_body(&mut k, &mut cup, &[joint], &[size], -0.5, &[], &[], SQUARE) {
+        panic!("a concave bead in the blind hole's corner builds: {err:?}");
+    }
 }
 
-/// A face of two halves with a concave half is refused where the concave bound is not proved,
-/// whichever half is the concave one and though the other is convex: in a blind hole (the
-/// inside of a cylinder, against the hole's flat bottom), as a concave arc is. The cup does
-/// not change.
+/// A face of two halves with a concave half builds where the concave bound is proved, whichever
+/// half is the concave one: in a blind hole (the inside of a cylinder, against its flat bottom
+/// square to the axis, SM14), as a concave arc does. It was refused there as not proved. A half
+/// deeper than its toe allows is refused as too large with that half's fit (SM15: -0.5 on legs
+/// of 3 cuts the bore, the fit 0.439), never as not proved, and builds at the fit.
 #[test]
-fn a_concave_half_where_its_bound_is_not_proved_is_refused() {
+fn a_concave_half_in_a_blind_hole_s_corner_builds() {
     use solidcore::blend::foot_blend::WELD_FIT_TOLERANCE;
     use solidcore::boolean::api_brep::boolean_difference;
     let mut k = kernel();
@@ -3726,17 +3724,32 @@ fn a_concave_half_where_its_bound_is_not_proved_is_refused() {
     let hole = create_cylinder(&mut k, Point3::new(0.0, 0.0, 10.0), 15.0, 40.0).unwrap();
     let cup = boolean_difference(&mut k, cup, hole).unwrap();
     let joint = pick(&k, &cup, [0.0, 15.0, 10.0]);
-    let before = smb(&k, &cup);
     let blend = FootBlend::of_edge(&k, &cup, joint, None).unwrap();
-    for face in [BeadFace::Halves([0.5, -0.5]), BeadFace::Halves([-0.5, 0.5])] {
-        let err = blend
-            .body(&mut k, [3.0; 2], face, WELD_FIT_TOLERANCE)
-            .err()
-            .unwrap();
-        assert_not_built(&err, WeldGap::ConcaveNotProved);
-        assert_eq!(named_edge(&err), Some(joint), "{err:?}");
+    let tol = WELD_FIT_TOLERANCE;
+    for halves in [[0.5, -0.5], [-0.5, 0.5]] {
+        // each half refused at most once, then at its fit
+        let mut at = halves;
+        for _ in 0..3 {
+            let Err(err) = blend.body(&mut k, [3.0; 2], BeadFace::Halves(at), tol) else {
+                break;
+            };
+            assert_eq!(err.kind(), ErrorKind::FilletTooLarge, "{at:?}: {err:?}");
+            let fit = err.fit().unwrap();
+            let i = match fit.measure {
+                FitMeasure::SagittaFirstHalf => 0,
+                FitMeasure::SagittaSecondHalf => 1,
+                _ => panic!("{at:?}: a fit of one half: {err:?}"),
+            };
+            assert!(fit.size > 0.0 && fit.size < at[i].abs(), "{at:?}: {err:?}");
+            at[i] = fit.size.copysign(at[i]);
+        }
+        assert!(
+            blend
+                .body(&mut k, [3.0; 2], BeadFace::Halves(at), tol)
+                .is_ok(),
+            "{at:?} from {halves:?} builds"
+        );
     }
-    assert!(smb(&k, &cup) == before, "the cup changed");
 }
 
 /// A convex arc, on a joint that is not straight between two planes, is built only where the
@@ -3745,8 +3758,10 @@ fn a_concave_half_where_its_bound_is_not_proved_is_refused() {
 /// section can rise on the bead's side beyond the toe and come back across the toe's normal
 /// into the arc: in the trough, whose end stands 0.099 inside the arc of the sagitta that
 /// used to fit legs of 8 (3.857), a convex bead is refused as not built yet, naming the edge
-/// and the same face whichever face the first leg runs along and however low the arc; in a
-/// blind hole (the inside of a cylinder) likewise. Neither part changes.
+/// and the same face whichever face the first leg runs along and however low the arc; the
+/// trough does not change. In a blind hole (the inside of a cylinder, against its flat bottom
+/// square to the axis) the bound is proved (SM14, B3 SM33's bulkhead in a bent channel) and
+/// the bead builds.
 #[test]
 fn a_convex_bead_is_refused_where_its_bound_is_not_proved() {
     use solidcore::boolean::api_brep::boolean_difference;
@@ -3779,14 +3794,10 @@ fn a_convex_bead_is_refused_where_its_bound_is_not_proved() {
     let hole = create_cylinder(&mut k, Point3::new(0.0, 0.0, 10.0), 15.0, 40.0).unwrap();
     let mut cup = boolean_difference(&mut k, cup, hole).unwrap();
     let joint = pick(&k, &cup, [0.0, 15.0, 10.0]);
-    let before = smb(&k, &cup);
     let size = ChamferSize::Distances([3.0; 2]);
-    let err = weld_bead_body(&mut k, &mut cup, &[joint], &[size], 0.5, &[], &[], SQUARE)
-        .err()
-        .unwrap();
-    assert_not_built(&err, WeldGap::ConvexNotProved);
-    assert_eq!(named_edge(&err), Some(joint), "{err:?}");
-    assert!(smb(&k, &cup) == before, "the cup changed");
+    if let Err(err) = weld_bead_body(&mut k, &mut cup, &[joint], &[size], 0.5, &[], &[], SQUARE) {
+        panic!("a convex bead in the blind hole's corner builds: {err:?}");
+    }
 }
 
 /// A convex bead is not built where another face of the part stands over it beyond a toe.

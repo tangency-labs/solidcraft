@@ -652,6 +652,8 @@ pub(crate) fn placed_sections(laid: &[Laid], [a, b]: [Vec3; 2], length: f64, tur
 /// (#24180 W10): each group of end shapes with every joint's stretches
 /// ([`bead::chain_stretches`]), the start chosen afresh, the path's ends from the end the row is
 /// laid from, and its lengths in space. `joint`: the number the row's notices name.
+/// Joints that make several paths apart (SM37: two stiffeners in one weld) get a row each, its
+/// lengths numbered on from the last path's, the saved start the first path's.
 #[allow(clippy::type_complexity)]
 fn row_over(
     weld: &FilletWeld,
@@ -661,6 +663,82 @@ fn row_over(
     joint: usize,
     notices: &mut Vec<FilletNotice>,
 ) -> Result<(Vec<([End; 2], Vec<Option<Vec<[f64; 2]>>>)>, Option<RowStart>, [Vec3; 2], Vec<PlacedSection>)> {
+    let reach = profiles::zone_tolerance()?;
+    let tips: Vec<[[f64; 3]; 2]> = each.iter().map(|(e, ..)| ends_of(*e)).collect();
+    let meet = |i: usize, j: usize| tips[i].iter().any(|&p| tips[j].iter().any(|&q| closes([p, q], reach)));
+    // each joint's path: the lowest joint it reaches end to end, through others
+    let mut path: Vec<usize> = (0..each.len()).collect();
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 0..each.len() {
+            for j in 0..each.len() {
+                if path[j] < path[i] && meet(i, j) {
+                    path[i] = path[j];
+                    changed = true;
+                }
+            }
+        }
+    }
+    let mut firsts: Vec<usize> = path.clone();
+    firsts.sort_unstable();
+    firsts.dedup();
+    let mut out: (Vec<([End; 2], Vec<Option<Vec<[f64; 2]>>>)>, Option<RowStart>, [Vec3; 2], Vec<PlacedSection>) =
+        (Vec::new(), None, [Vec3::ZERO; 2], Vec::new());
+    let (mut numbered, mut along) = (0, 0.0);
+    let mut used = vec![false; row.sections.len()];
+    for (k, &first) in firsts.iter().enumerate() {
+        let mine: Vec<usize> = (0..each.len()).filter(|&i| path[i] == first).collect();
+        let own: Vec<([Vec3; 2], f64, Vec<[f64; 3]>)> = mine.iter().filter_map(|&i| each.get(i).cloned()).collect();
+        // the panel numbers the lengths on across the paths: this path's own settings, numbered
+        // from 1 (shortcut: a length the last path left out past its end shares its number with
+        // this path's first; upgrade if a setting on such a length is seen to land on both)
+        let mut path_row = row.clone();
+        path_row.sections = row
+            .sections
+            .iter()
+            .zip(used.iter_mut())
+            .filter_map(|(s, used)| {
+                let number = s.number.checked_sub(numbered).filter(|n| (1..=row.count).contains(n))?;
+                *used = true;
+                Some(RowSection { number, ..*s })
+            })
+            .collect();
+        let (groups, start, from, sections) = row_one(weld, parts, &path_row, &own, joint, k == 0, notices)?;
+        for (shapes, stretches) in groups {
+            let mut all = vec![Some(Vec::new()); each.len()];
+            for (&i, s) in mine.iter().zip(stretches) {
+                all[i] = s;
+            }
+            out.0.push((shapes, all));
+        }
+        if k == 0 {
+            (out.1, out.2) = (start, from);
+        }
+        let length: f64 = own.iter().map(|(_, l, _)| *l).sum();
+        let count = sections.iter().map(|s| s.number).max().unwrap_or(0);
+        out.3.extend(sections.into_iter().map(|s| PlacedSection { number: s.number + numbered, along: s.along.map(|a| a + along), ..s }));
+        (numbered, along) = (numbered + count, along + length);
+    }
+    for (s, _) in row.sections.iter().zip(used).filter(|(_, used)| !used) {
+        notices.push(FilletNotice::SectionNotInRow { number: s.number });
+    }
+    Ok(out)
+}
+
+/// [`row_over`] on joints `each` that make one path; `first`: the weld's first path, the one its
+/// saved start is laid from.
+#[allow(clippy::type_complexity)]
+fn row_one(
+    weld: &FilletWeld,
+    parts: &[&Body],
+    row: &Row,
+    each: &[([Vec3; 2], f64, Vec<[f64; 3]>)],
+    joint: usize,
+    first: bool,
+    notices: &mut Vec<FilletNotice>,
+) -> Result<(Vec<([End; 2], Vec<Option<Vec<[f64; 2]>>>)>, Option<RowStart>, [Vec3; 2], Vec<PlacedSection>)> {
+    let saved = if first { weld.start } else { None };
     let ends: Vec<[[f64; 3]; 2]> = each.iter().map(|(e, ..)| ends_of(*e)).collect();
     let lengths: Vec<f64> = each.iter().map(|(_, l, _)| *l).collect();
     let paths: Vec<Vec<[f64; 3]>> = each.iter().map(|(.., p)| p.clone()).collect();
@@ -672,14 +750,14 @@ fn row_over(
     // at the path's start, saved (Weld Bead Geometry p60); one length may then run over the
     // path's start (shortcut: built there as two pieces that touch, upgrade if the seam shows)
     let (laid, start, from, turned, phase) = if closes(chain.ends, reach) {
-        let (phase, start) = match weld.start.and(weld.start_at) {
+        let (phase, start) = match saved.and(weld.start_at) {
             Some(p) => (bead::chain_place(&chain, &paths, &lengths, p), None),
             None => (0.0, ring_start(parts, first)?),
         };
         let at = Vec3::from(bead::chain_point(&chain, &paths, &lengths, phase));
         (laid, start, [at, at], false, phase)
     } else {
-        let (laid, start, from, turned) = from_start(weld.start, parts, laid, [first, last])?;
+        let (laid, start, from, turned) = from_start(saved, parts, laid, [first, last])?;
         (laid, start, from, turned, 0.0)
     };
     // fractions of the row to fractions of the path from its start

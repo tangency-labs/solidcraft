@@ -30,6 +30,18 @@ fn read(c: f64) -> (TabInSlot, [Body; 2]) {
     (slot, [plate, tab])
 }
 
+/// SM18: a lid 2 mm thick let in a box (rim 2 mm wide, walls 40 high), 0.2 short each way: read as
+/// a tab in a slot, the gap runs 2 mm deep (the lid's), not the wall's 40 mm height.
+#[test]
+fn a_lid_let_in_a_box_reads_the_gap_as_deep_as_the_lid() {
+    let boxed = boolean(&cuboid([0.0, 0.0, 0.0], [120.0, 90.0, 40.0]), &cuboid([2.0, 2.0, 2.0], [118.0, 88.0, 41.0]), BoolOp::Cut).unwrap().unwrap();
+    let lid = cuboid([2.2, 2.2, 38.0], [117.8, 87.8, 40.0]);
+    let top = |b: &Body, p: [f64; 3]| b.face_hits_by_ray(p, [0.0, 0.0, -1.0]).unwrap()[0].face;
+    let (rim, lid_top) = (top(&boxed, [1.0, 45.0, 45.0]), top(&lid, [60.0, 45.0, 45.0]));
+    let slot = tab_in_slot(&boxed, rim, [1.0, 45.0, 40.0], &lid, lid_top).unwrap().expect("a tab in a slot");
+    close(slot.depth, 2.0, "the gap's depth");
+}
+
 fn close(got: f64, want: f64, what: &str) {
     assert!((got - want).abs() < 1e-6, "{what}: {got} against {want}");
 }

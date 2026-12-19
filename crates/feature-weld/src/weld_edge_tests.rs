@@ -822,3 +822,33 @@ fn the_other_side_of_a_found_joint_is_the_plates_far_ends() {
     let got = on(&a, &b_round, EdgeSide::Other);
     assert!(matches!(got, Err(EdgeRefusal::NoOtherSide { plate: 1 })), "{:?}", got.map(|w| w.len()));
 }
+
+/// SM18 (B12): a lid let in a box, 0.2 short of its walls each way, its corners a rounding off the
+/// found runs' ends (x 2.200000000000003): each flush joint round the lid builds along it, no
+/// longer refused as plate 0 (the lid) not beside the box, read through its corner.
+#[test]
+fn an_edge_weld_on_a_lid_let_in_a_box_reads_the_lid_inside_its_corner() {
+    let cut = |a: Body, b: Body| solidcraft_kernel::boolean(&a, &b, solidcraft_kernel::BoolOp::Cut).unwrap().unwrap();
+    let boxed = cut(
+        box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(120.0, 90.0, 40.0)).unwrap(),
+        box_solid(Vec3::new(2.0, 2.0, 2.0), Vec3::new(118.0, 88.0, 41.0)).unwrap(),
+    );
+    let lid = box_solid(Vec3::new(2.2, 2.2, 38.0), Vec3::new(117.8, 87.8, 40.0)).unwrap();
+    let flush: Vec<FoundJoint> = find_joints([&lid, &boxed], DEFAULT_REACH_MM).unwrap().into_iter().filter(|j| j.kind == JointKind::Flush).collect();
+    assert_eq!(flush.len(), 4, "a run along each side of the lid");
+    // (each plate melted at most 2 mm in from the joint, the weld tool's default)
+    let asked = EdgeAsked { melt: true, ..EdgeAsked::default() };
+    for j in &flush {
+        let welds =
+            edge_weld_found_as([&lid, &boxed], j, &asked, &WeldSettings::default(), Level::C).unwrap_or_else(|e| panic!("{e:?} for {:?}", j.path));
+        let b = welds[0].body.exact_bounds().unwrap();
+        let (lo, hi) = (b.min.x.min(b.min.y), b.max.x.max(b.max.y));
+        // across: the wall's 2 mm, the 0.2 gap and 2 mm of the lid (4.2), on top of the rim
+        let across = (b.max.x - b.min.x).min(b.max.y - b.min.y);
+        assert!(
+            lo >= -1e-6 && hi <= 120.0 + 1e-6 && (across - 4.2).abs() < 1e-3 && b.min.z >= 40.0 - 1e-6 && b.max.z < 42.0,
+            "on the rim, within the box: {b:?} for {:?}",
+            j.path
+        );
+    }
+}

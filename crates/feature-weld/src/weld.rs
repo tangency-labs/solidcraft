@@ -98,8 +98,9 @@ const MAX_NUMBER: u32 = 1_000_000;
 pub fn size_keys(weld_type: &str) -> &'static [&'static str] {
     match weld_type {
         "fillet" => &["a", "z", "z1", "z2", "h", "h2", "s"],
-        // t: a floating groove's plate thickness, its depth (it has no plates to read it from)
-        "butt" => &["h", "s", "t"],
+        // t: a floating groove's plate thickness, its depth (it has no plates to read it from);
+        // w: the toes' width across a touching mitre (B18)
+        "butt" => &["h", "s", "t", "w"],
         "edge" => &["w", "h", "c"],
         // (s: a stake weld's depth into the web)
         "seam" => &["w", "l", "s"],

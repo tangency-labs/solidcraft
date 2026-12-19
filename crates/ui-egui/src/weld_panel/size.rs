@@ -71,6 +71,8 @@ fn words(weld_type: WeldType, face: Face, letter: &str) -> &'static str {
         // the height of a layer of beads
         (WeldType::Surfacing, "w") => "Bead width",
         (WeldType::Surfacing, "n") => "Layers (multiple passes)",
+        // a touching mitre's toes, w apart across the mitre (B18)
+        (WeldType::Butt, "w") => "Toe width",
         (_, "w") => "Width",
         (WeldType::Surfacing, "o") => "Bead overlap",
         (_, "o") => "Toe overlap",
@@ -92,6 +94,7 @@ fn placeholder<'a>(weld_type: WeldType, letter: &str, leg: &'a str) -> &'a str {
         (WeldType::Fillet | WeldType::Butt, "h") => "1",
         (WeldType::Butt, "s") => "3",
         (WeldType::Butt, "o") => "2",
+        (WeldType::Butt, "w") => "4",
         (WeldType::Surfacing, "w") => "6",
         (WeldType::Surfacing, "n") => "1",
         (WeldType::Edge, "w") => "both edges",

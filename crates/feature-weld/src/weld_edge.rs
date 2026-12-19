@@ -92,10 +92,10 @@ pub enum EdgeRefusal {
     #[error("plate {plate} does not stand beside the others where the edge weld starts")]
     NotAlongside { plate: usize },
     /// The plates' ends lie `step` apart: more than the cap's height can fill.
-    #[error("the plates' ends lie {step} apart, more than the cap fills: weld it as a fillet, or trim the plates level")]
+    #[error("the plates' ends lie {step:.2} mm apart, more than the cap fills: weld it as a fillet, or trim the plates level")]
     EndsApart { step: f64 },
     /// Two plates stand `gap` apart: more than the cap bridges.
-    #[error("two plates stand {gap} apart, more than the cap bridges: close the gap to at most {fits}")]
+    #[error("two plates stand {gap:.2} mm apart, more than the cap bridges: close the gap to at most {fits:.2} mm")]
     GapTooWide { gap: f64, fits: f64 },
     /// The other side was asked for, and plate `plate` has no flat far end facing away from its
     /// end at the joint.
@@ -1278,9 +1278,16 @@ fn stack_at(plates: &[EdgePlate], at: [f64; 3], s: [f64; 3], n: [f64; 3], far: f
         let mut spans = Vec::new();
         let mut missing = None;
         for (i, p) in plates.iter().enumerate() {
-            let offsets: Vec<f64> = p.body.face_hits_by_ray(from, s)?.iter().map(|h| h.distance - far).collect();
-            let lo = offsets.iter().copied().fold(f64::INFINITY, f64::min);
-            let hi = offsets.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let mut offsets: Vec<f64> = p.body.face_hits_by_ray(from, s)?.iter().map(|h| h.distance - far).collect();
+            offsets.sort_by(f64::total_cmp);
+            // the plate's stretch of material nearest the joint, the ray going in and out in
+            // turn from beyond it (SM18: a box's far wall 118 mm across is not beside a let-in lid)
+            let off = |&(a, b): &(f64, f64)| if a <= 0.0 && 0.0 <= b { 0.0 } else { a.abs().min(b.abs()) };
+            let pairs = offsets.chunks(2).map(|c| (c[0], c[1]));
+            let nearest = if offsets.len().is_multiple_of(2) { pairs.min_by(|x, y| off(x).total_cmp(&off(y))) } else { None };
+            let (lo, hi) = nearest.unwrap_or_else(|| {
+                (offsets.iter().copied().fold(f64::INFINITY, f64::min), offsets.iter().copied().fold(f64::NEG_INFINITY, f64::max))
+            });
             if hi - lo > tol {
                 spans.push((lo, hi));
             } else if missing.is_none() {
