@@ -34,6 +34,7 @@
 //! (T264), runs all round the slot ([`crate::weld_tab_slot`]): the butt weld fills the clearance
 //! through the plate (with none, a flat mark round the tab), the edge weld caps it on top.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::PlaneGeom;
 use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::bead::End;
@@ -645,7 +646,7 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
     }
     // the same corner from outside: an edge or butt weld fills the notch between the walls' ends
     if matches!(s.weld_type.as_str(), "edge" | "butt")
-        && let Some(built) = notch_fill(s, parts)
+        && let Some(built) = notch_fill(s, parts, task, curved)
     {
         return Ok((built?, None));
     }
@@ -677,7 +678,135 @@ fn build_with(settings: &WeldSettings, parts: &[(&str, &Body)], task: Option<&We
             return Ok((built, start));
         }
     }
+    // the same seam where its ends' outer faces are curved (a round rolled tube: SM40)
+    if s.weld_type == "butt"
+        && let Some(built) = slit_fill(s, parts)
+    {
+        return Ok((built?, None));
+    }
     whole
+}
+
+/// A butt weld on a straight seam of one part, its two ends' flat faces facing each other across
+/// a slit (a round rolled tube's seam, SM40), whose outer faces are curved, so the groove reader
+/// (plane outer faces only) refuses it: the slit filled as asked (its face and depth, the butt
+/// gap band as [`notch_pair`]'s) and carried along the seam where both ends stand. Each pick is an
+/// end's flat face or an edge of it; a picked edge along the seam names the arrow side, else the
+/// arrow side is the one farther from the part's middle. `None` where the picks are not two of
+/// one part bounding such a slit.
+/// shortcut: whole and straight (no root bead, backing, passes, lengths, From/To or end shapes);
+/// upgrade when a rolled seam is asked for with them.
+fn slit_fill(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Result<BuiltWeld>> {
+    let groove = picked(s, "groove", parts).ok()?;
+    let [a, b] = groove[..] else { return None };
+    let (pa, pb) = (a.at?, b.at?);
+    if a.part != b.part {
+        return None;
+    }
+    let body = parts[a.part].1;
+    let edges = body.edge_faces_and_points();
+    let normal = |f: usize| body.face_plane_normal(f).ok().flatten().map(|n| n.value);
+    // each end's flat face: the one picked, or of the picked edge's flat faces the one facing the other pick
+    let end_face = |p: &Picked, towards: [f64; 3]| -> Option<usize> {
+        if !p.edge {
+            return normal(p.index).map(|_| p.index);
+        }
+        let facing = |f: &usize| normal(*f).map_or(f64::NEG_INFINITY, |n| dot(n, towards));
+        edges.get(p.index)?.0.iter().map(|&f| f as usize).filter(|&f| normal(f).is_some()).max_by(|x, y| facing(x).total_cmp(&facing(y)))
+    };
+    let ab = vunit(vsub(pb, pa))?;
+    let (fa, fb) = (end_face(&a, ab)?, end_face(&b, vscale(ab, -1.0))?);
+    let (na, nb) = (normal(fa)?, normal(fb)?);
+    // (ends facing each other within 20°, as notch_pair's butt seam; cos 20°)
+    if dot(na, nb) > -0.939_692_620_785_908_4 {
+        return None;
+    }
+    // each end face's straight edges, as (edge, first point, last point)
+    let lines = |f: usize| -> Vec<(usize, [f64; 3], [f64; 3])> {
+        edges
+            .iter()
+            .enumerate()
+            .filter(|(_, (fs, ps))| fs.contains(&(f as u32)) && ps.len() > 1)
+            .filter_map(|(e, (_, ps))| {
+                let (p, q) = (ps.first()?, ps.last()?);
+                let (p, q) = ([p.x, p.y, p.z], [q.x, q.y, q.z]);
+                let u = vunit(vsub(q, p))?;
+                let straight = ps.iter().all(|v| {
+                    let w = vsub([v.x, v.y, v.z], p);
+                    let off = vsub(w, vscale(u, dot(w, u)));
+                    dot(off, off) < 1e-10
+                });
+                straight.then_some((e, p, q))
+            })
+            .collect()
+    };
+    let (la, lb) = (lines(fa), lines(fb));
+    let long = |l: &(usize, [f64; 3], [f64; 3])| dot(vsub(l.2, l.1), vsub(l.2, l.1));
+    let d = la.iter().max_by(|x, y| long(x).total_cmp(&long(y))).and_then(|l| vunit(vsub(l.2, l.1)))?;
+    let flat = |p: [f64; 3]| vsub(p, vscale(d, dot(p, d)));
+    let middle = body.exact_bounds().ok().map(|r| flat([(r.min.x + r.max.x) / 2.0, (r.min.y + r.max.y) / 2.0, (r.min.z + r.max.z) / 2.0]))?;
+    // each end's toe and root: its two lines along the seam, the toe the picked edge, else the
+    // line farther from the part's middle; and the stretch along the seam both lines span
+    let ends = |l: &[(usize, [f64; 3], [f64; 3])], p: &Picked| -> Option<([f64; 3], [f64; 3], [f64; 2])> {
+        let along: Vec<_> = l.iter().filter(|(_, u0, u1)| vunit(vsub(*u1, *u0)).is_some_and(|u| dot(u, d).abs() > 1.0 - 1e-6)).collect();
+        let [x, y] = along[..] else { return None };
+        let far = |t: &(usize, [f64; 3], [f64; 3])| dot(vsub(flat(t.1), middle), vsub(flat(t.1), middle));
+        let picked_toe = |t: &(usize, [f64; 3], [f64; 3])| p.edge && t.0 == p.index;
+        let (toe, root) = if picked_toe(y) || (!picked_toe(x) && far(y) > far(x)) { (y, x) } else { (x, y) };
+        let span = |t: &(usize, [f64; 3], [f64; 3])| [dot(t.1, d).min(dot(t.2, d)), dot(t.1, d).max(dot(t.2, d))];
+        let (st, sr) = (span(toe), span(root));
+        Some((flat(toe.1), flat(root.1), [st[0].max(sr[0]), st[1].min(sr[1])]))
+    };
+    let ((ta, ra, sa), (tb, rb, sb)) = (ends(&la, &a)?, ends(&lb, &b)?);
+    let (t0, t1) = (sa[0].max(sb[0]), sa[1].min(sb[1]));
+    if t1 - t0 < 1e-6 {
+        return None;
+    }
+    let len = |v: [f64; 3]| dot(v, v).sqrt();
+    let sheet = len(vsub(ta, ra)).min(len(vsub(tb, rb)));
+    let gap = len(vsub(tb, ta)).max(len(vsub(rb, ra)));
+    if let Some(band) = s.tolerance(Joint::Butt, Deviation::Gap, Sizes { t: sheet, reach: Some(sheet), ..Sizes::default() }, level(s))
+        && let Some(past) = band.refused_past
+        && gap > past + GAP_SLACK
+    {
+        return Some(Err(WeldBuildRefusal::TooFarApart { gap, max: past, what: "a butt weld", standard: band.source }));
+    }
+    // the section square to the seam: x across from a's end to b's, y out of the part
+    let mid = vscale(vadd(ta, tb), 0.5);
+    let x = vunit(vsub(tb, ta))?;
+    let mut y = vunit(cross(d, x))?;
+    if dot(y, vsub(ta, ra)) < 0.0 {
+        y = vscale(y, -1.0);
+    }
+    let v = |p: [f64; 3]| Vec2::new(dot(vsub(p, mid), x), dot(vsub(p, mid), y));
+    let face = if s.blend_toes {
+        Contour::ConvexBlended { height: s.size.get("h").copied().unwrap_or(FACE_HEIGHT), overlap: s.overlap.unwrap_or(BLEND_OVERLAP) }
+    } else {
+        contour(s)
+    };
+    let depth = if s.penetration == "partial" {
+        match size(s, "s") {
+            Ok(depth) => Some(depth),
+            Err(e) => return Some(Err(e)),
+        }
+    } else {
+        None
+    };
+    let options = FillOptions { face, second_face: None, depth };
+    let fill = match fill_channel(&[Seg2::Line { a: v(ta), b: v(ra) }], &[Seg2::Line { a: v(tb), b: v(rb) }], Some(Vec2::new(0.0, 1.0)), &options) {
+        Ok(Ok(fill)) => fill,
+        Ok(Err(r)) => return Some(Err(GrooveRefusal::Fill { why: r.why, fit: r.fit }.into())),
+        Err(e) => return Some(Err(e.into())),
+    };
+    let frame = Plane { origin: Vec3::from(vadd(mid, vscale(d, t0))), x: Vec3::from(x), y: Vec3::from(y) };
+    // the frame's normal (x × y) runs along d or against it
+    let (start, end) = if dot(cross(x, y), d) > 0.0 { (0.0, t1 - t0) } else { (t0 - t1, 0.0) };
+    let body = match extrude_planar_regions(&frame, &[fill.region], start, end) {
+        Ok(body) => body,
+        Err(e) => return Some(Err(e.into())),
+    };
+    let notices = if wants_passes(s) { vec![WeldNotice::PassesNotShown] } else { Vec::new() };
+    Some(Ok(BuiltWeld { bodies: vec![body], notices }))
 }
 
 /// A fillet in the inside corner of the planes of the two flat faces picked in `line`, where
@@ -852,26 +981,64 @@ fn corner_fillet(
 /// refused from the sheet's own thickness; butt: refused past twice the sheet) is told or refused.
 /// shortcut: flush, whole (no convex face, lengths, From/To or end shapes); upgrade when a
 /// notched corner is welded with a face or in lengths.
-fn notch_fill(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<Result<BuiltWeld>> {
-    let mut picks: Vec<Picked> = ["line", "area", "groove"].iter().filter_map(|k| picked(s, k, parts).ok()).flatten().collect();
-    if picks.len() < 2 || picks.len() % 2 == 1 || picks.iter().any(|p| p.part != picks[0].part) {
+fn notch_fill(s: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask>, curved: bool) -> Option<Result<BuiltWeld>> {
+    const GROUPS: [&str; 3] = ["line", "area", "groove"];
+    // each pick read, with its group and its saved record (a pair that is no notch is built from them)
+    let mut picks: Vec<(&str, &WeldPick, Picked)> = Vec::new();
+    for k in GROUPS {
+        let Ok(read) = picked(s, k, parts) else { continue };
+        let saved = s.picks.get(k).map_or(&[][..], Vec::as_slice).iter().filter(|p| p.point.is_none());
+        picks.extend(saved.zip(read).map(|(w, p)| (k, w, p)));
+    }
+    if picks.len() < 2 || picks.len() % 2 == 1 || picks.iter().any(|p| p.2.part != picks[0].2.part) {
         return None;
     }
     // several notched corners of one part in one weld (a seam up a wall and a mitre at the rim:
-    // SM13): the picks paired, each with the nearest one left, and each pair's notch filled
+    // SM13): the picks paired, each with the nearest one left, and each pair's notch filled; a
+    // pair that bounds no notch (SM13's mitre, which the edge builder fills) built as a weld of its own
     let mut built = BuiltWeld { bodies: Vec::new(), notices: Vec::new() };
     let mut length = 0.0;
+    let mut others = Vec::new();
     while !picks.is_empty() {
         let a = picks.remove(0);
-        let gap = |p: &Picked| p.at.zip(a.at).map_or(f64::INFINITY, |(p, q)| dot(vsub(p, q), vsub(p, q)));
+        let gap = |p: &(&str, &WeldPick, Picked)| p.2.at.zip(a.2.at).map_or(f64::INFINITY, |(p, q)| dot(vsub(p, q), vsub(p, q)));
         let k = (0..picks.len()).min_by(|&i, &j| gap(&picks[i]).total_cmp(&gap(&picks[j])))?;
         let b = picks.remove(k);
-        let one = match notch_pair(s, parts, a, b)? {
-            Ok(one) => one,
-            Err(e) => return Some(Err(e)),
+        let one = match notch_pair(s, parts, a.2, b.2) {
+            Some(Ok(one)) => one,
+            Some(Err(e)) => return Some(Err(e)),
+            None => {
+                others.push([a, b]);
+                continue;
+            }
         };
         built.bodies.extend(one.bodies);
         for n in one.notices {
+            match n {
+                WeldNotice::PathLength { length: l } => length += l,
+                n if !built.notices.contains(&n) => built.notices.push(n),
+                _ => {}
+            }
+        }
+    }
+    // (no pair a notch: not this builder's weld)
+    if built.bodies.is_empty() {
+        return None;
+    }
+    for pair in others {
+        let mut one = s.clone();
+        for k in GROUPS {
+            one.picks.remove(k);
+        }
+        for (k, w, _) in pair {
+            one.picks.entry(k.to_owned()).or_default().push(w.clone());
+        }
+        let (got, _) = match build_with(&one, parts, task, curved) {
+            Ok(got) => got,
+            Err(e) => return Some(Err(e)),
+        };
+        built.bodies.extend(got.bodies);
+        for n in got.notices {
             match n {
                 WeldNotice::PathLength { length: l } => length += l,
                 n if !built.notices.contains(&n) => built.notices.push(n),
@@ -1111,28 +1278,85 @@ fn notch_pair(s: &WeldSettings, parts: &[(&str, &Body)], a: Picked, b: Picked) -
         .flat_map(|(fs, _)| fs.iter().copied().filter(|f| !end_faces.contains(f)).collect::<Vec<_>>())
         .collect();
     let out = past + (thi - tlo) + 10.0;
-    for rim in rims {
-        let Some(m) = normal(rim as usize) else { continue };
-        let ps = points(rim as usize);
-        let (lo, hi) = range(&ps, d);
+    // a face beside a wall's end at the seam's upper end (along d) or its lower end, facing on
+    // along it: a rim
+    let rim_at = |f: u32, upper: bool| -> bool {
+        let Some(m) = normal(f as usize) else { return false };
+        let (lo, hi) = range(&points(f as usize), d);
         let k = dot(m, d);
-        let Some(&origin) = ps.first() else { continue };
-        if !((k > 0.3 && hi > thi - 1e-6) || (k < -0.3 && lo < tlo + 1e-6)) {
-            continue;
-        }
+        if upper { k > 0.3 && hi > thi - 1e-6 } else { k < -0.3 && lo < tlo + 1e-6 }
+    };
+    let far_rim = |f: u32| rim_at(f, true) || rim_at(f, false);
+    // what of the fill stands beyond the plane through `origin` square to `m`, cut off; `None`
+    // where the kernel refuses the cut
+    let cut_beyond = |fill: Body, origin: [f64; 3], m: [f64; 3]| -> Option<Body> {
         // (a fill whose bounds keep behind the plane needs no cut: a box's level rim)
-        let Ok(b) = fill.exact_bounds() else { continue };
+        let Ok(b) = fill.exact_bounds() else { return Some(fill) };
         let corners = [b.min.x, b.max.x].map(|x| [b.min.y, b.max.y].map(|y| [b.min.z, b.max.z].map(|z| dot([x, y, z], m))));
         if corners.iter().flatten().flatten().all(|&c| c <= dot(origin, m) + 1e-6) {
-            continue;
+            return Some(fill);
         }
         let other = if m[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
-        let Some(x) = vunit(cross(m, other)) else { continue };
-        // x × y = x × (m × x) = m: the slab lies beyond the rim's plane
-        let plane = Plane { origin: Vec3::from(origin), x: Vec3::from(x), y: Vec3::from(cross(m, x)) };
-        let square = [Vec2::new(-out, -out), Vec2::new(out, -out), Vec2::new(out, out), Vec2::new(-out, out)];
-        let Ok(beyond) = extrude_planar_regions(&plane, &[Region2 { outer: Loop2::polygon(&square), holes: Vec::new() }], 0.0, out) else { continue };
-        fill = solidcraft_kernel::boolean(&fill, &beyond, BoolOp::Cut).ok().flatten()?;
+        let Some(x) = vunit(cross(m, other)) else { return Some(fill) };
+        // the slab square round the fill's middle, on the plane, wider than the fill: about the
+        // plane's own point it missed a fill 60 mm along the rim (SM11's tip, the edge's point at
+        // the wall's far end)
+        let (lo, hi) = ([b.min.x, b.min.y, b.min.z], [b.max.x, b.max.y, b.max.z]);
+        let middle = vscale(vadd(lo, hi), 0.5);
+        let on_plane = vsub(middle, vscale(m, dot(vsub(middle, origin), m)));
+        let out = out.max(dot(vsub(hi, lo), vsub(hi, lo)).sqrt() + 1.0);
+        // x × y = x × (m × x) = m: the slab lies beyond the plane
+        let plane = Plane { origin: Vec3::from(on_plane), x: Vec3::from(x), y: Vec3::from(cross(m, x)) };
+        let square = Loop2::polygon(&[Vec2::new(-out, -out), Vec2::new(out, -out), Vec2::new(out, out), Vec2::new(-out, out)]);
+        let Ok(beyond) = extrude_planar_regions(&plane, &[Region2 { outer: square, holes: Vec::new() }], 0.0, out) else { return Some(fill) };
+        solidcraft_kernel::boolean(&fill, &beyond, BoolOp::Cut).ok().flatten()
+    };
+    for rim in rims {
+        let (Some(m), Some(&origin)) = (normal(rim as usize), points(rim as usize).first()) else { continue };
+        if far_rim(rim) {
+            fill = cut_beyond(fill, origin, m)?;
+        }
+    }
+    // the tip of the fill past both walls' inner faces (the inner corner of the gap between the
+    // walls' ends) has no rim over it: carried on along both rims' planes it rose over the walls
+    // (SM11, walls leaning out 30°: the ends stand 0.141 past the other wall's inner face, the tip
+    // 0.08 over the box's highest point). It is kept under the plane through both rims' inner
+    // edges, where neither rim stands over that plane (walls level or leaning out)
+    // each wall's rim at the seam's `upper` or lower end and its edge on the wall's inner face (the
+    // sheet face beside its end that looks away from the other wall's end, `other`): that edge's
+    // point, direction and the rim. Each end on its own: a flange's foot past its bend faces down
+    // the seam too, and taken for the rim it left the tip at the top uncut (SM11 in the guide's box)
+    let inner_edge = |ends: &[(usize, Vec<[f64; 3]>)], other: [f64; 3], upper: bool| -> Option<([f64; 3], [f64; 3], u32)> {
+        let own: std::collections::BTreeSet<u32> = ends.iter().map(|(f, _)| *f as u32).collect();
+        let beside: std::collections::BTreeSet<u32> = edges
+            .iter()
+            .filter(|(fs, _)| fs.iter().any(|f| own.contains(f)))
+            .flat_map(|(fs, _)| fs.iter().copied().filter(|f| !end_faces.contains(f)).collect::<Vec<_>>())
+            .collect();
+        let rim = beside.iter().copied().find(|&f| rim_at(f, upper))?;
+        let inner = beside
+            .iter()
+            .copied()
+            .filter_map(|f| normal(f as usize).map(|m| (f, dot(m, other))))
+            .filter(|&(_, k)| k < -0.5)
+            .min_by(|x, y| x.1.total_cmp(&y.1))?
+            .0;
+        let (_, ps) = edges.iter().find(|(fs, ps)| fs.contains(&rim) && fs.contains(&inner) && ps.len() > 1)?;
+        let (a, b) = (ps.first()?, ps.last()?);
+        Some(([a.x, a.y, a.z], vunit([b.x - a.x, b.y - a.y, b.z - a.z])?, rim))
+    };
+    for upper in [true, false] {
+        if let (Some((pa, ea, rim_a)), Some((pb, eb, rim_b))) = (inner_edge(&ends_a, nb, upper), inner_edge(&ends_b, na, upper))
+            && let (Some(c), Some(m)) = (vunit(cross(ea, eb)), normal(rim_a as usize))
+        {
+            // out past the rims
+            let c = if dot(c, m) < 0.0 { vscale(c, -1.0) } else { c };
+            let origin = if dot(pa, c) <= dot(pb, c) { pa } else { pb };
+            let level = dot(origin, c);
+            if points(rim_a as usize).iter().chain(&points(rim_b as usize)).all(|p| dot(*p, c) <= level + 1e-6) {
+                fill = cut_beyond(fill, origin, c)?;
+            }
+        }
     }
     let length = stretches.iter().map(|[t0, t1]| t1 - t0).sum();
     notices.push(WeldNotice::PathLength { length });
@@ -2199,6 +2423,10 @@ fn flare(s: &WeldSettings, parts: &[(&str, &Body)]) -> Result<BuiltWeld> {
 /// on the far side of the standing part), or one bead on each.
 /// Also the `start` pick its intermittent lengths chose afresh (T345), from the side picked.
 fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(BuiltWeld, Option<WeldPick>)> {
+    // a sheet's flat face picked over a plate it does not touch, a bend between: in the bends
+    if let Some(bent) = bends_for_face(s, parts) {
+        return fillet(&bent, parts, level);
+    }
     // a run closed round its joint (a ring round a stud, a rod or a tube)
     let closed = fillet_runs_closed(s, parts);
     // all around a part standing on a flat foot: one bead round every edge of the foot, its
@@ -2377,6 +2605,72 @@ fn fillet(s: &WeldSettings, parts: &[(&str, &Body)], level: Level) -> Result<(Bu
         });
     }
     Ok((built, start))
+}
+
+/// A fillet picked on a flat face of one part and a face of another that it does not touch, where
+/// the flat face runs into bends lying along the other face (a sheet's leg standing over a plate,
+/// its bend between them, cut through by cutouts: SM26; Alexander 19 Dec, B): the settings with
+/// the flat face's pick swapped for a pick on each such bend, as if the bends had been picked, so
+/// the fillet lies in each bend's curve. `None` for any other weld (the flat face meets the other
+/// face, or no bend of it lies on that face).
+fn bends_for_face(s: &WeldSettings, parts: &[(&str, &Body)]) -> Option<WeldSettings> {
+    let saved: Vec<&WeldPick> = s.picks.get("line")?.iter().filter(|p| p.point.is_none()).collect();
+    let line = picked(s, "line", parts).ok()?;
+    let [a, b] = line[..] else { return None };
+    if a.edge || b.edge || a.part == b.part {
+        return None;
+    }
+    let ends = |e: &[Vec3]| -> Option<[f64; 3]> {
+        let (p, q) = (e.first()?, e.last()?);
+        Some([(p.x + q.x) / 2.0, (p.y + q.y) / 2.0, (p.z + q.z) / 2.0])
+    };
+    for (flat, (f, g)) in [(0, (a, b)), (1, (b, a))] {
+        let body = parts[f.part].1;
+        let Some(n) = body.face_plane_normal(f.index).ok().flatten().map(|n| n.value) else { continue };
+        let other = parts[g.part].1;
+        let edges = body.edge_faces_and_points();
+        let on_other = |ps: &[Vec3]| !ps.is_empty() && ps.iter().all(|v| other.point_lies_on_face(g.index, *v, TOUCH).ok().flatten().is_some());
+        let face = f.index as u32;
+        // the flat face meets the other face itself: the joint is theirs
+        if edges.iter().any(|(fs, ps)| fs.contains(&face) && on_other(ps)) {
+            return None;
+        }
+        // each bend beside the flat face, its axis along it, lying on the other face along an edge,
+        // and a point on it halfway round between those two edges
+        let mut bends: Vec<(u32, [f64; 3])> = Vec::new();
+        for (fs, ps) in edges.iter().filter(|(fs, ps)| fs.contains(&face) && ps.len() > 1) {
+            for &bend in fs.iter().filter(|&&x| x != face) {
+                let Some(FaceSurface::Cylinder { origin, axis, radius }) = face_surface(body, bend as usize) else { continue };
+                let (o, ax) = ([origin.x, origin.y, origin.z], [axis.vec().x, axis.vec().y, axis.vec().z]);
+                if dot(ax, n).abs() > 1e-6 || bends.iter().any(|(i, _)| *i == bend) {
+                    continue;
+                }
+                let Some((_, lying)) = edges.iter().find(|(gs, qs)| gs.contains(&bend) && qs.len() > 1 && on_other(qs)) else { continue };
+                let (Some(p), Some(q)) = (ends(ps), ends(lying)) else { continue };
+                let m = vscale(vadd(p, q), 0.5);
+                let foot = vadd(o, vscale(ax, dot(vsub(m, o), ax)));
+                let Some(out) = vunit(vsub(m, foot)) else { continue };
+                bends.push((bend, vadd(foot, vscale(out, radius))));
+            }
+        }
+        if bends.is_empty() {
+            continue;
+        }
+        let (fw, gw) = (saved.get(flat)?, saved.get(1 - flat)?);
+        let mut picks: Vec<WeldPick> = bends
+            .into_iter()
+            .map(|(bend, at)| {
+                let mut w = (*fw).clone();
+                (w.index, w.face, w.edge, w.name) = (Some(bend as usize), Some(at), None, None);
+                w
+            })
+            .collect();
+        picks.push((*gw).clone());
+        let mut bent = s.clone();
+        bent.picks.insert("line".to_owned(), picks);
+        return Some(bent);
+    }
+    None
 }
 
 /// Why a fillet all around has no other side: its standing part has no inside.
@@ -3670,6 +3964,12 @@ fn fillet_side(
                 if share < 1.0 {
                     notices.push(WeldNotice::SizeReduced { share });
                 }
+                // runs along bends ending in reliefs: on round the corners (SM16)
+                // shortcut: not with a size cut to a sheet or deep penetration's roots (which pair
+                // each pick with its bead), until a bend in such a weld asks for it
+                if share >= 1.0 && !s.size.contains_key("s") {
+                    quick_bodies = relief_corners(&done_picks, parts, size, face, quick_bodies);
+                }
                 if let Some(&deep) = s.size.get("s") {
                     match fused_roots(&done_picks, parts, &quick_bodies, scaled(share), deep, false) {
                         Ok(roots) => quick_bodies.extend(roots),
@@ -3912,11 +4212,11 @@ fn fillet_side(
                 .map(|q| distance(pair[1], q))
                 .fold(0.0, f64::max);
             let joints = find_joints(pair, DEFAULT_REACH_MM.max(depth + 1.0))?;
-            // with faces picked, only a corner of one of them (SM26: a leg's face 4 mm over the
-            // plate took a cutout's side 10 mm along, picked by neither face)
+            // with faces picked, only a corner of every one of them (SM26: a leg's face standing
+            // over the plate took a cutout's side 10 mm along, which only the plate's picked face is in)
             let on_picked = |j: &&FoundJoint| {
                 let faces: Vec<&Picked> = line.iter().filter(|p| !p.edge).collect();
-                faces.is_empty() || faces.iter().any(|p| j.faces.iter().any(|f| (f.part == 0) == (p.part == order[0]) && f.face == p.index))
+                faces.iter().all(|p| j.faces.iter().any(|f| (f.part == 0) == (p.part == order[0]) && f.face == p.index))
             };
             let corner = nearest(&joints, Some(JointKind::InsideCorner), &line, order[0]).filter(on_picked);
             // picked where the parts are level with each other (a tube frame's flush sides): no
@@ -4747,10 +5047,240 @@ fn lying_fillet(
     on: [(usize, usize, [f64; 3]); 2],
     parts: &[(&str, &Body)],
     flat: usize,
-    (o, axis, radius): ([f64; 3], [f64; 3], f64),
+    cylinder: ([f64; 3], [f64; 3], f64),
     size: FilletSize,
     face: FilletFace,
 ) -> Option<Body> {
+    lying_run(pair, on, parts, flat, cylinder, size, face)?.prism()
+}
+
+/// A [`lying_fillet`] before it is extruded: its section in its frame (x across the flat face, y
+/// off it, the origin on the face under the cylinder's axis, along the axis `x × y`), from `from`
+/// to `to` along the axis.
+struct LyingRun {
+    frame: Plane,
+    region: Region2,
+    from: f64,
+    to: f64,
+    /// Where the leg on the flat face ends, across from the axis (its sign: the bead's side).
+    toe: f64,
+    /// Halfway between the axis and the toe, across, where the section lies on the flat face.
+    middle: f64,
+    /// The part the flat face is on.
+    flat_part: usize,
+}
+
+impl LyingRun {
+    fn prism(&self) -> Option<Body> {
+        extrude_planar_regions(&self.frame, std::slice::from_ref(&self.region), self.from, self.to).ok()
+    }
+
+    /// The point on the flat face under the axis at end `e` (0 `from`, 1 `to`), and the way out
+    /// of the run there.
+    fn end(&self, e: usize) -> ([f64; 3], [f64; 3]) {
+        let along = cross(arr(self.frame.x), arr(self.frame.y));
+        let (t, way) = if e == 1 { (self.to, 1.0) } else { (self.from, -1.0) };
+        (vadd(arr(self.frame.origin), vscale(along, t)), vscale(along, way))
+    }
+
+    /// Where end `e` of this run and end `f` of `other`, on the same flat face, meet when carried
+    /// on along their axes: how far each is carried and the point, on the face. `None` for runs
+    /// in line or on other faces, or ends farther from the point than a few of the bead's widths
+    /// (or already that far past it).
+    fn meets(&self, e: usize, other: &LyingRun, f: usize) -> Option<(f64, f64, [f64; 3])> {
+        let n = arr(self.frame.y);
+        if self.flat_part != other.flat_part || dot(n, arr(other.frame.y)) < 1.0 - 1e-9 {
+            return None;
+        }
+        let ((p, d), (q, g)) = (self.end(e), other.end(f));
+        if dot(vsub(q, p), n).abs() > TOUCH {
+            return None;
+        }
+        // p + d·s = q + g·u on the face
+        let det = dot(cross(d, g), n);
+        if det.abs() < RUNS_TURN_LEAST.det_sin() {
+            return None;
+        }
+        let w = vsub(q, p);
+        let (s, u) = (dot(cross(w, g), n) / det, dot(cross(w, d), n) / det);
+        // shortcut: a reach of a few bead widths (the reliefs and notches met so far, r3 on a1),
+        // a measured gap in the parts once reliefs wider than that need joining
+        let wide = self.toe.abs().max(other.toe.abs());
+        let reach = -wide..=CORNER_REACH * wide;
+        (reach.contains(&s) && reach.contains(&u)).then(|| (s, u, vadd(p, vscale(d, s))))
+    }
+
+    /// Carries end `e` on by `s` (never back).
+    fn carry(&mut self, e: usize, s: f64) {
+        if s > 0.0 {
+            if e == 1 {
+                self.to += s;
+            } else {
+                self.from -= s;
+            }
+        }
+    }
+}
+
+/// The least turn between two lying runs joined at a corner (radians): runs nearer in line are
+/// left apart.
+const RUNS_TURN_LEAST: f64 = 10.0 * std::f64::consts::PI / 180.0;
+/// How many of the bead's widths an end of a lying run may lie from the corner it is carried to.
+const CORNER_REACH: f64 = 4.0;
+
+fn arr(v: Vec3) -> [f64; 3] {
+    [v.x, v.y, v.z]
+}
+
+/// The lying run ([`LyingRun`]) of a fillet pick, where its joint is a flat face and a cylinder
+/// lying along it ([`quick_fillet`]'s case for [`lying_fillet`]).
+fn lying_of(pick: &FilletPick, parts: &[(&str, &Body)], size: FilletSize, face: FilletFace) -> Option<LyingRun> {
+    let (pair, on) = joint_faces(pick, parts)?;
+    let surface = |i: usize| face_surface(parts[on[i].0].1, on[i].1);
+    let (flat, (origin, axis, radius)) = match (surface(0)?, surface(1)?) {
+        (FaceSurface::Plane { .. }, FaceSurface::Cylinder { origin, axis, radius }) => (0, (origin, axis, radius)),
+        (FaceSurface::Cylinder { origin, axis, radius }, FaceSurface::Plane { .. }) => (1, (origin, axis, radius)),
+        _ => return None,
+    };
+    let (o, a) = (arr(origin), arr(axis.vec()));
+    if dot(a, on[flat].2).abs() >= 1e-6 {
+        return None;
+    }
+    lying_run(pair, on, parts, flat, (o, a, radius), size, face)
+}
+
+/// Beads of one fillet along bends that end in reliefs, the runs meeting round a corner (SM16,
+/// Alexander 19 Dec: one ring, past the reliefs): two lying runs ([`LyingRun`]) on the same flat
+/// face whose ends lie near where their axes cross are each carried on to that point and, at an
+/// outside corner, the section is turned round it from the one run's to the other's, the pieces
+/// joined into one bead. In the corner the bead lies on the flat face in the relief. `beads[k]`
+/// is `picks[k]`'s bead; the beads of other joints are kept as they are.
+fn relief_corners(picks: &[FilletPick], parts: &[(&str, &Body)], size: FilletSize, face: FilletFace, beads: Vec<Body>) -> Vec<Body> {
+    let _span = solidcraft_profile::span("weld", "relief_corners");
+    if beads.len() < 2 || beads.len() != picks.len() {
+        return beads;
+    }
+    let mut runs: Vec<Option<LyingRun>> = picks.iter().map(|pick| lying_of(pick, parts, size, face)).collect();
+    if runs.iter().flatten().count() < 2 {
+        return beads;
+    }
+    // each end joined to the nearest end it meets
+    let mut used = vec![[false; 2]; runs.len()];
+    let mut corners: Vec<(usize, usize, usize, usize, [f64; 3])> = Vec::new();
+    for i in 0..runs.len() {
+        for e in 0..2 {
+            let mut best: Option<(f64, usize, usize, f64, f64, [f64; 3])> = None;
+            for j in (0..runs.len()).filter(|&j| j != i) {
+                for f in 0..2 {
+                    let (Some(a), Some(b)) = (&runs[i], &runs[j]) else { continue };
+                    if used[i][e] || used[j][f] {
+                        continue;
+                    }
+                    if let Some((s, u, p)) = a.meets(e, b, f) {
+                        let far = s.abs().max(u.abs());
+                        if best.is_none_or(|nearest| far < nearest.0) {
+                            best = Some((far, j, f, s, u, p));
+                        }
+                    }
+                }
+            }
+            if let Some((_, j, f, s, u, p)) = best {
+                used[i][e] = true;
+                used[j][f] = true;
+                corners.push((i, e, j, f, p));
+                if let Some(run) = runs[i].as_mut() {
+                    run.carry(e, s);
+                }
+                if let Some(run) = runs[j].as_mut() {
+                    run.carry(f, u);
+                }
+            }
+        }
+    }
+    if corners.is_empty() {
+        return beads;
+    }
+    // the runs carried on, each its own group to begin with
+    let mut groups: Vec<Option<Body>> = beads.into_iter().map(Some).collect();
+    for (i, run) in runs.iter().enumerate() {
+        if used[i].contains(&true)
+            && let Some(prism) = run.as_ref().and_then(LyingRun::prism)
+        {
+            groups[i] = Some(prism);
+        }
+    }
+    let mut owner: Vec<usize> = (0..groups.len()).collect();
+    let find = |owner: &[usize], mut k: usize| {
+        while owner[k] != k {
+            k = owner[k];
+        }
+        k
+    };
+    let union = |a: &Body, b: &Body| solidcraft_kernel::boolean(a, b, BoolOp::Union).ok().flatten();
+    let mut apart: Vec<Body> = Vec::new();
+    for (i, e, j, f, p) in corners {
+        let (Some(a), Some(b)) = (runs[i].as_ref(), runs[j].as_ref()) else { continue };
+        let wedge = corner_turn(a, e, b, f, p);
+        let (gi, gj) = (find(&owner, i), find(&owner, j));
+        let Some(mut joined) = groups[gi].take() else { continue };
+        if let Some(w) = &wedge {
+            match union(&joined, w) {
+                Some(one) => joined = one,
+                None => apart.push(w.clone()),
+            }
+        }
+        if gj != gi
+            && let Some(other) = groups[gj].take()
+        {
+            match union(&joined, &other) {
+                Some(one) => {
+                    joined = one;
+                    owner[gj] = gi;
+                }
+                None => groups[gj] = Some(other),
+            }
+        }
+        groups[gi] = Some(joined);
+    }
+    groups.into_iter().flatten().chain(apart).collect()
+}
+
+/// The piece that turns run `a`'s section round the corner `p` where its end `e` meets end `f` of
+/// run `b`: `a`'s section revolved about the face's normal through `p` until it faces along `b`.
+/// `None` at an inside corner (the bead on the inside of the turn: the two runs carried to `p`
+/// already overlap there) and where the turn is near a full reversal.
+fn corner_turn(a: &LyingRun, e: usize, b: &LyingRun, f: usize, p: [f64; 3]) -> Option<Body> {
+    let n = arr(a.frame.y);
+    let (d, leave) = (a.end(e).1, vscale(b.end(f).1, -1.0));
+    let (out_a, out_b) = (vscale(arr(a.frame.x), a.toe.signum()), vscale(arr(b.frame.x), b.toe.signum()));
+    if dot(leave, out_a) >= 0.0 {
+        return None;
+    }
+    let turn = dot(d, leave).clamp(-1.0, 1.0).det_acos();
+    if turn > std::f64::consts::PI - RUNS_TURN_LEAST {
+        return None;
+    }
+    let frame = Plane { origin: Vec3::from(p), x: a.frame.x, y: a.frame.y };
+    // a point in the turned piece: halfway round, halfway out along the face, just above it
+    let inside = vadd(vadd(p, vscale(vunit(vadd(out_a, out_b))?, a.middle.abs())), vscale(n, 0.1));
+    // (which way a revolve turns depends on the side of the axis its section lies on: both tried)
+    [1.0, -1.0].into_iter().find_map(|sign| {
+        let mut made = revolve(&frame, std::slice::from_ref(&a.region), Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), sign * turn).ok()?;
+        let piece = made.pop().filter(|_| made.is_empty())?;
+        piece.contains(Vec3::from(inside)).then_some(piece)
+    })
+}
+
+/// [`lying_fillet`]'s run, before it is extruded.
+fn lying_run(
+    pair: [[f64; 3]; 2],
+    on: [(usize, usize, [f64; 3]); 2],
+    parts: &[(&str, &Body)],
+    flat: usize,
+    (o, axis, radius): ([f64; 3], [f64; 3], f64),
+    size: FilletSize,
+    face: FilletFace,
+) -> Option<LyingRun> {
     let round = 1 - flat;
     let body = |i: usize| parts[on[i].0].1;
     let touches = |i: usize, p: [f64; 3]| body(i).face_within(p.into(), TOUCH).ok().flatten().is_some();
@@ -4771,134 +5301,141 @@ fn lying_fillet(
     let out = if dot(on[round].2, vsub(v, vscale(along, dot(v, along)))) >= 0.0 { 1.0 } else { -1.0 };
     // the side of the axis the joint was picked on: by the flat face's point, else the round one's
     let side_of = |p: [f64; 3]| dot(vsub(p, origin), across);
-    let side = if side_of(pair[flat]).abs() > 1e-6 { side_of(pair[flat]).signum() } else { side_of(pair[round]).signum() };
-    // the root, where the face meets the cylinder on that side, and its angle round the axis
-    let root_x = side * half_width;
-    let root_angle = (-height).atan2(root_x);
-    // the cosine of half the angle the two legs leave the root at
-    let half = ((1.0 + out * height / radius) / 2.0).max(0.0).sqrt();
-    let dip = match face {
-        FilletFace::Concave { depth } => depth,
-        _ => 0.0,
-    };
-    // a cylinder that only touches the face (a round bar lying on a plate) meets it at no angle:
-    // the wedge between them closes to nothing at the line of contact (here under 18°), so legs
-    // measured from there leave a sliver (a3 on a 20 mm rod: 1.2 mm high). Round a bar the legs
-    // are then read as a leg gauge reads them, from the corner the face makes with the bar's side
-    // where it is widest, out along the face and up the side, a throat's legs those of that right
-    // angle (a·√2); the groove under that corner, a flare-bevel groove (AWS D1.1:2025 clause 3),
-    // is filled flush (4.5.1.4). A bar sunk deeper meets the face at a real angle: legs from its root.
-    let touching = out * height / radius > 0.95;
-    let gauge = touching && out > 0.0;
-    let legs = match size {
-        FilletSize::Legs(legs) => legs,
-        FilletSize::Throat(a) if gauge => [(a + dip) * std::f64::consts::SQRT_2; 2],
-        FilletSize::Throat(_) if half < 1e-6 => return None,
-        FilletSize::Throat(a) => [(a + dip) / half; 2],
-    };
-    let (on_flat, on_round) = (legs[flat], legs[round]);
-    let on_circle = |angle: f64| Vec2::new(radius * angle.cos(), height + radius * angle.sin());
-    let (toe_flat, toe_angle) = if gauge {
-        // the toe up the side: the bar's point that high above the face, below its top
-        let up = on_round - height;
-        if up >= radius {
+    let picked = if side_of(pair[flat]).abs() > 1e-6 { side_of(pair[flat]).signum() } else { side_of(pair[round]).signum() };
+    // where the bead does not fit on that side, the round face's own pick names the side (SM16:
+    // one plate pick for the four bends round a box lies outside only two of them)
+    let other = side_of(pair[round]);
+    let other = (other.abs() > 1e-6 && other.signum() != picked).then_some(-picked);
+    let run = |side: f64| -> Option<LyingRun> {
+        // the root, where the face meets the cylinder on that side, and its angle round the axis
+        let root_x = side * half_width;
+        let root_angle = (-height).det_atan2(root_x);
+        // the cosine of half the angle the two legs leave the root at
+        let half = ((1.0 + out * height / radius) / 2.0).max(0.0).sqrt();
+        let dip = match face {
+            FilletFace::Concave { depth } => depth,
+            _ => 0.0,
+        };
+        // a cylinder that only touches the face (a round bar lying on a plate) meets it at no angle:
+        // the wedge between them closes to nothing at the line of contact (here under 18°), so legs
+        // measured from there leave a sliver (a3 on a 20 mm rod: 1.2 mm high). Round a bar the legs
+        // are then read as a leg gauge reads them, from the corner the face makes with the bar's side
+        // where it is widest, out along the face and up the side, a throat's legs those of that right
+        // angle (a·√2); the groove under that corner, a flare-bevel groove (AWS D1.1:2025 clause 3),
+        // is filled flush (4.5.1.4). A bar sunk deeper meets the face at a real angle: legs from its root.
+        let touching = out * height / radius > 0.95;
+        let gauge = touching && out > 0.0;
+        let legs = match size {
+            FilletSize::Legs(legs) => legs,
+            FilletSize::Throat(a) if gauge => [(a + dip) * std::f64::consts::SQRT_2; 2],
+            FilletSize::Throat(_) if half < 1e-6 => return None,
+            FilletSize::Throat(a) => [(a + dip) / half; 2],
+        };
+        let (on_flat, on_round) = (legs[flat], legs[round]);
+        let on_circle = |angle: f64| Vec2::new(radius * angle.det_cos(), height + radius * angle.det_sin());
+        let (toe_flat, toe_angle) = if gauge {
+            // the toe up the side: the bar's point that high above the face, below its top
+            let up = on_round - height;
+            if up >= radius {
+                return None;
+            }
+            (Vec2::new(side * (radius + on_flat), 0.0), up.det_atan2(side * (radius * radius - up * up).sqrt()))
+        } else {
+            // the leg on the cylinder runs along its arc, less than a quarter turn; inside a tube the
+            // flat leg stays inside it
+            let turn = on_round / radius;
+            if turn >= std::f64::consts::FRAC_PI_2 || (out < 0.0 && on_flat >= 2.0 * half_width) {
+                return None;
+            }
+            (Vec2::new(root_x + out * side * on_flat, 0.0), root_angle + side * turn)
+        };
+        let toe_round = on_circle(toe_angle);
+        // round a bar the face from toe to toe clears the bar
+        if out > 0.0 && (toe_flat.x - toe_round.x) * toe_round.x + (toe_flat.y - toe_round.y) * (toe_round.y - height) < 0.0 {
             return None;
         }
-        (Vec2::new(side * (radius + on_flat), 0.0), up.atan2(side * (radius * radius - up * up).sqrt()))
-    } else {
-        // the leg on the cylinder runs along its arc, less than a quarter turn; inside a tube the
-        // flat leg stays inside it
-        let turn = on_round / radius;
-        if turn >= std::f64::consts::FRAC_PI_2 || (out < 0.0 && on_flat >= 2.0 * half_width) {
+        // where the legs start: at the root, or (a cylinder that only touches the face meets it at
+        // no angle) where the two are ROOT_GAP apart
+        let (start_flat, start_angle) = if touching {
+            if out < 0.0 {
+                return None;
+            }
+            let low = ROOT_GAP - height;
+            let gap_x = (radius * radius - low * low).max(0.0).sqrt();
+            (Vec2::new(side * gap_x, 0.0), low.det_atan2(side * gap_x))
+        } else {
+            (Vec2::new(root_x, 0.0), root_angle)
+        };
+        // the bar's wall from the toe down to where the section starts, the short way round
+        let mut sweep = start_angle - toe_angle;
+        if sweep > std::f64::consts::PI {
+            sweep -= std::f64::consts::TAU;
+        } else if sweep <= -std::f64::consts::PI {
+            sweep += std::f64::consts::TAU;
+        }
+        // each leg reaches past where the section starts
+        if (toe_flat.x - start_flat.x) * out * side <= 0.05 || -sweep * side * radius <= 0.05 {
             return None;
         }
-        (Vec2::new(root_x + out * side * on_flat, 0.0), root_angle + side * turn)
-    };
-    let toe_round = on_circle(toe_angle);
-    // round a bar the face from toe to toe clears the bar
-    if out > 0.0 && (toe_flat.x - toe_round.x) * toe_round.x + (toe_flat.y - toe_round.y) * (toe_round.y - height) < 0.0 {
-        return None;
-    }
-    // where the legs start: at the root, or (a cylinder that only touches the face meets it at
-    // no angle) where the two are ROOT_GAP apart
-    let (start_flat, start_angle) = if touching {
-        if out < 0.0 {
+        // how far along the corner both faces reach
+        let reach = |i: usize| -> Option<(f64, f64)> {
+            let face = on[i].1 as u32;
+            let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+            for (faces, points) in body(i).edge_faces_and_points() {
+                if !faces.contains(&face) {
+                    continue;
+                }
+                for p in points {
+                    let t = dot(vsub([p.x, p.y, p.z], origin), along);
+                    lo = lo.min(t);
+                    hi = hi.max(t);
+                }
+            }
+            (hi > lo).then_some((lo, hi))
+        };
+        let (first, second) = (reach(0)?, reach(1)?);
+        let (from, to) = (first.0.max(second.0), first.1.min(second.1));
+        if to - from <= 0.1 {
             return None;
         }
-        let low = ROOT_GAP - height;
-        let gap_x = (radius * radius - low * low).max(0.0).sqrt();
-        (Vec2::new(side * gap_x, 0.0), low.atan2(side * gap_x))
-    } else {
-        (Vec2::new(root_x, 0.0), root_angle)
-    };
-    // the bar's wall from the toe down to where the section starts, the short way round
-    let mut sweep = start_angle - toe_angle;
-    if sweep > std::f64::consts::PI {
-        sweep -= std::f64::consts::TAU;
-    } else if sweep <= -std::f64::consts::PI {
-        sweep += std::f64::consts::TAU;
-    }
-    // each leg reaches past where the section starts
-    if (toe_flat.x - start_flat.x) * out * side <= 0.05 || -sweep * side * radius <= 0.05 {
-        return None;
-    }
-    // how far along the corner both faces reach
-    let reach = |i: usize| -> Option<(f64, f64)> {
-        let face = on[i].1 as u32;
-        let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
-        for (faces, points) in body(i).edge_faces_and_points() {
-            if !faces.contains(&face) {
-                continue;
-            }
-            for p in points {
-                let t = dot(vsub([p.x, p.y, p.z], origin), along);
-                lo = lo.min(t);
-                hi = hi.max(t);
-            }
+        // the faces meet, and each leg lies on its part, in the middle and at both ends
+        let place = |p: Vec2, t: f64| vadd(vadd(origin, vscale(along, t)), vadd(vscale(across, p.x), vscale(n, p.y)));
+        let holds = |t: f64| {
+            touches(flat, place(Vec2::new(root_x + out * side * 0.02, 0.0), t))
+                && touches(round, place(on_circle(root_angle + side * 0.02 / radius), t))
+                && touches(flat, place(Vec2::new(toe_flat.x - out * side * on_flat * 0.02, 0.0), t))
+                && touches(round, place(on_circle(toe_angle + 0.02 * sweep), t))
+        };
+        let middle = (from + to) / 2.0;
+        if !holds(middle) {
+            return None;
         }
-        (hi > lo).then_some((lo, hi))
-    };
-    let (first, second) = (reach(0)?, reach(1)?);
-    let (from, to) = (first.0.max(second.0), first.1.min(second.1));
-    if to - from <= 0.1 {
-        return None;
-    }
-    // the faces meet, and each leg lies on its part, in the middle and at both ends
-    let place = |p: Vec2, t: f64| vadd(vadd(origin, vscale(along, t)), vadd(vscale(across, p.x), vscale(n, p.y)));
-    let holds = |t: f64| {
-        touches(flat, place(Vec2::new(root_x + out * side * 0.02, 0.0), t))
-            && touches(round, place(on_circle(root_angle + side * 0.02 / radius), t))
-            && touches(flat, place(Vec2::new(toe_flat.x - out * side * on_flat * 0.02, 0.0), t))
-            && touches(round, place(on_circle(toe_angle + 0.02 * sweep), t))
-    };
-    let middle = (from + to) / 2.0;
-    if !holds(middle) {
-        return None;
-    }
-    // an end where a face is cut back under the legs (a bend ending in round reliefs, SM16 B13:
-    // the toe up the bend leaves it): the bead stops where both legs lie on their faces, found
-    // stepping in and then halving to END_FIT
-    let end = |at: f64, way: f64| -> Option<f64> {
-        let i = PULL_IN.iter().take_while(|d| (at + way * **d - middle) * way < 0.0).position(|d| holds(at + way * d))?;
-        let mut good = PULL_IN[i];
-        let mut bad = if i == 0 { good } else { PULL_IN[i - 1] };
-        while good - bad > END_FIT {
-            let mid = (bad + good) / 2.0;
-            if holds(at + way * mid) {
-                good = mid;
-            } else {
-                bad = mid;
+        // an end where a face is cut back under the legs (a bend ending in round reliefs, SM16 B13:
+        // the toe up the bend leaves it): the bead stops where both legs lie on their faces, found
+        // stepping in and then halving to END_FIT
+        let end = |at: f64, way: f64| -> Option<f64> {
+            let i = PULL_IN.iter().take_while(|d| (at + way * **d - middle) * way < 0.0).position(|d| holds(at + way * d))?;
+            let mut good = PULL_IN[i];
+            let mut bad = if i == 0 { good } else { PULL_IN[i - 1] };
+            while good - bad > END_FIT {
+                let mid = (bad + good) / 2.0;
+                if holds(at + way * mid) {
+                    good = mid;
+                } else {
+                    bad = mid;
+                }
             }
-        }
-        // (checked PULL_IN[0] in from the bead's end, as before)
-        Some(at + way * (good - PULL_IN[0]))
+            // (checked PULL_IN[0] in from the bead's end, as before)
+            Some(at + way * (good - PULL_IN[0]))
+        };
+        let (from, to) = (end(from, 1.0)?, end(to, -1.0)?);
+        let wall_flat = vec![Seg2::Line { a: toe_flat, b: start_flat }];
+        let wall_round = vec![Seg2::Arc { center: Vec2::new(0.0, height), radius, start: toe_angle, sweep }];
+        let region = faced_section(start_flat, [toe_flat, toe_round], [wall_flat, wall_round], face)?;
+        let frame = Plane { origin: Vec3::from(origin), x: Vec3::from(across), y: Vec3::from(n) };
+        Some(LyingRun { frame, region, from, to, toe: toe_flat.x, middle: (start_flat.x + toe_flat.x) / 2.0, flat_part: on[flat].0 })
     };
-    let (from, to) = (end(from, 1.0)?, end(to, -1.0)?);
-    let wall_flat = vec![Seg2::Line { a: toe_flat, b: start_flat }];
-    let wall_round = vec![Seg2::Arc { center: Vec2::new(0.0, height), radius, start: toe_angle, sweep }];
-    let region = faced_section(start_flat, [toe_flat, toe_round], [wall_flat, wall_round], face)?;
-    let frame = Plane { origin: Vec3::from(origin), x: Vec3::from(across), y: Vec3::from(n) };
-    extrude_planar_regions(&frame, &[region], from, to).ok()
+    run(picked).or_else(|| other.and_then(run))
 }
 
 /// How thick the thinner of the two parts of a fillet's first joint is there (mm, to 0.01): each
