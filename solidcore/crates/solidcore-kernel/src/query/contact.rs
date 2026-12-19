@@ -1003,7 +1003,10 @@ pub fn boundary_distance(k: &Kernel, a: &mut Brep, b: &mut Brep, width: f64) -> 
     let origin = common_origin(k, a, b)?;
     let pa = Prepared::new(k, a, origin)?;
     let pb = Prepared::new(k, b, origin)?;
-    let stop = |lower: f64, upper: f64| upper - lower <= width * upper.max(1.0);
+    // no witness yet is no upper end: an infinite one would pass any width (inf <= inf), and
+    // the first pair whose centres miss their faces would end the bracket at [0, inf]
+    let stop =
+        |lower: f64, upper: f64| upper.is_finite() && upper - lower <= width * upper.max(1.0);
     let (lower, upper, witness, done) =
         bracket(k, a, &pa, b, &pb, f64::INFINITY, MAX_PAIRS, &stop)?;
     Ok(Contact {
