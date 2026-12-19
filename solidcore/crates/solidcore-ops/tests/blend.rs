@@ -30877,3 +30877,73 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
     assert_eq!(token.polls(), Some(m + 1), "polled after the cancel");
     assert_eq!(volume(&b), before, "cancelled, yet changed");
 }
+
+/// #35160: a block whose top is two cylinders of radius 18 crossed at right angles (along x and
+/// along z, y up), its four upright edges rounded at 5: the two diagonal creases where the
+/// cylinders meet cross at (0, 18, 0), where both cylinders' tops are tangent, so each crease
+/// fades to nothing there. All four crease pieces round in one blend: each round keeps its
+/// radius and shrinks to the crossing, which stays a vertex of the body (a pinch of four
+/// blends). This was refused as "no corner where its rounds meet could be built at this
+/// size" at 0.1, and failed at 5.
+#[test]
+fn four_crease_rounds_shrink_to_the_crossing_of_two_crossed_cylinders() {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+
+    all_fixes();
+    let side = 28.0 / 3.0;
+    for radius in [0.1, 5.0] {
+        let block = make_box([-side, 15.0, -side], [2.0 * side, 11.5, 2.0 * side]).unwrap();
+        let along_z = make_cylinder([0.0, 0.0, -20.0], 18.0, 40.0).unwrap();
+        let along_x = make_cylinder([0.0, 0.0, -20.0], 18.0, 40.0).unwrap();
+        along_x
+            .transform(&[
+                [0.0, 0.0, 1.0, 0.0],
+                [0.0, 1.0, 0.0, 0.0],
+                [-1.0, 0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            ])
+            .unwrap();
+        let body = boolean(block, along_z, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let body = boolean(body, along_x, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let uprights = [
+            [side, 24.0, side],
+            [-side, 24.0, side],
+            [side, 24.0, -side],
+            [-side, 24.0, -side],
+        ]
+        .map(|p| edge_at(&body, p));
+        blend(&body, Blend::Round, &uprights, &[5.0], &[], Corners::Filled).unwrap();
+        assert!(vertex_lies_at(&body, [0.0, 18.0, 0.0]));
+        let before = volume(&body);
+        // a crease point 4 from the crossing along each diagonal: x = +-z, y^2 + 4^2 = 18^2
+        let y = det::sqrt(18.0 * 18.0 - 16.0);
+        let creases = [
+            [4.0, y, -4.0],
+            [-4.0, y, 4.0],
+            [4.0, y, 4.0],
+            [-4.0, y, -4.0],
+        ]
+        .map(|p| edge_at(&body, p));
+        let made = blend(
+            &body,
+            Blend::Round,
+            &creases,
+            &[radius],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|error| panic!("{radius}: {error:?}"));
+        assert_eq!(made.dropped, vec![false; 4], "{radius}");
+        body.check_solid().unwrap();
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{radius}: {check:?}");
+        assert_eq!(body.solid_count().unwrap(), 1, "{radius}");
+        // the creases are ridges: rounding them takes material away
+        assert!(volume(&body) < before, "{radius}");
+        assert!(vertex_lies_at(&body, [0.0, 18.0, 0.0]), "{radius}");
+    }
+}
