@@ -31,7 +31,7 @@ use super::measure;
 use super::profile::{Loop2, Region2, Seg2};
 use crate::eval::Frame;
 use crate::geom::a_object::BooleanOperation;
-use crate::geom::attribute::{ids, Attribute, Behavior};
+use crate::geom::attribute::{ids, Attribute, AttributeValue, Behavior};
 use crate::geom::tol::zone_tol3d;
 use crate::geom::vector3d::Vec3;
 use crate::math::{Point2, Vec2};
@@ -239,7 +239,8 @@ pub(crate) fn route(
 
 /// Copies caller provenance (`ids::USER_1` and above) and ops' operand tags (`ids::OPS_HISTORY`),
 /// skipping non-propagating [`Behavior::Temp`] attributes, from `source` in `from` onto `target`
-/// in `to`.
+/// in `to`. Copy behaviors delegate to [`Attribute::make_copy`]; reference behaviors preserve
+/// their [`Behavior`] across `Long`, `Vector3d`, and `Color` attributes.
 fn copy_carried_attributes(
     from: &Brep,
     source: EntityRef,
@@ -253,12 +254,29 @@ fn copy_carried_attributes(
             a.behavior() != Behavior::Temp
                 && (a.attribute_id() >= ids::USER_1 || a.attribute_id() == ids::OPS_HISTORY)
         })
-        .map(|(_, a)| a.make_copy())
+        .map(|(_, a)| clone_propagated(a))
         .collect();
     for a in carried {
         to.add_attribute(target, a)?;
     }
     Ok(())
+}
+
+/// Clones a propagating attribute for placement in a destination B-rep without downgrading
+/// reference behaviors to [`Behavior::Copy`] on `Long`, `Vector3d`, and `Color` attributes.
+fn clone_propagated(a: &Attribute) -> Attribute {
+    if a.behavior().is_reference() {
+        let id = a.attribute_id();
+        let behavior = a.behavior();
+        match a.value() {
+            AttributeValue::Long(v) => Attribute::long(id, *v, behavior),
+            AttributeValue::Vector3d(v) => Attribute::vector3d(id, *v, behavior),
+            AttributeValue::Color(v) => Attribute::color(id, *v, behavior),
+            _ => a.make_copy(),
+        }
+    } else {
+        a.make_copy()
+    }
 }
 
 /// Propagates [`ids::USER_1`]+ and [`ids::OPS_HISTORY`] attributes from `b`'s edges and vertices

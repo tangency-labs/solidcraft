@@ -378,6 +378,7 @@ fn prism_shell_propagates_edge_and_vertex_attributes_matching_general_shell() {
     all_fixes();
     let tag_id = ids::USER_1 + 9001;
     let temp_id = ids::USER_1 + 9002;
+    let ref_id = ids::USER_1 + 9003;
 
     let q3 = |x: f64, y: f64, z: f64| -> [i64; 3] {
         [
@@ -387,44 +388,49 @@ fn prism_shell_propagates_edge_and_vertex_attributes_matching_general_shell() {
         ]
     };
 
-    let tag_values = |b: &Brep, er: EntityRef, id: u64| -> Vec<i64> {
-        let mut vals: Vec<i64> = b
+    let tag_entries = |b: &Brep, er: EntityRef, id: u64| -> Vec<(i64, Behavior)> {
+        let mut vals: Vec<(i64, Behavior)> = b
             .entity_attributes(er)
             .into_iter()
-            .filter_map(|(_, a)| (a.attribute_id() == id).then(|| a.long_value()).flatten())
+            .filter_map(|(_, a)| {
+                (a.attribute_id() == id)
+                    .then(|| a.long_value().map(|v| (v, a.behavior())))
+                    .flatten()
+            })
             .collect();
         vals.sort_unstable();
         vals
     };
 
-    let edge_tags_by_geom = |k: &Kernel, b: &Brep, id: u64| -> BTreeMap<EdgeKey, Vec<i64>> {
-        let mut out = BTreeMap::new();
-        for &e in b.edge_list() {
-            let v0 = edge::start_vertex(b, e).unwrap().unwrap();
-            let v1 = edge::other_vertex(b, e, Some(v0)).unwrap().unwrap();
-            let p0 = vertex::point(b, v0).unwrap();
-            let p1 = vertex::point(b, v1).unwrap();
-            let ed = b.edge(e).unwrap();
-            let t_mid = 0.5 * (ed.interval.min() + ed.interval.max());
-            let pm = ed.curve.as_ref().unwrap().evaluate_point(k, t_mid).unwrap();
-            let a = q3(p0.x, p0.y, p0.z);
-            let bpt = q3(p1.x, p1.y, p1.z);
-            let m = q3(pm.x, pm.y, pm.z);
-            let key = if a <= bpt { (a, m, bpt) } else { (bpt, m, a) };
-            assert!(
-                out.insert(key, tag_values(b, EntityRef::Edge(e), id))
-                    .is_none(),
-                "duplicate geometric edge key {key:?}"
-            );
-        }
-        out
-    };
+    let edge_tags_by_geom =
+        |k: &Kernel, b: &Brep, id: u64| -> BTreeMap<EdgeKey, Vec<(i64, Behavior)>> {
+            let mut out = BTreeMap::new();
+            for &e in b.edge_list() {
+                let v0 = edge::start_vertex(b, e).unwrap().unwrap();
+                let v1 = edge::other_vertex(b, e, Some(v0)).unwrap().unwrap();
+                let p0 = vertex::point(b, v0).unwrap();
+                let p1 = vertex::point(b, v1).unwrap();
+                let ed = b.edge(e).unwrap();
+                let t_mid = 0.5 * (ed.interval.min() + ed.interval.max());
+                let pm = ed.curve.as_ref().unwrap().evaluate_point(k, t_mid).unwrap();
+                let a = q3(p0.x, p0.y, p0.z);
+                let bpt = q3(p1.x, p1.y, p1.z);
+                let m = q3(pm.x, pm.y, pm.z);
+                let key = if a <= bpt { (a, m, bpt) } else { (bpt, m, a) };
+                assert!(
+                    out.insert(key, tag_entries(b, EntityRef::Edge(e), id))
+                        .is_none(),
+                    "duplicate geometric edge key {key:?}"
+                );
+            }
+            out
+        };
 
-    let vert_tags_by_geom = |b: &Brep, id: u64| -> BTreeMap<[i64; 3], Vec<i64>> {
+    let vert_tags_by_geom = |b: &Brep, id: u64| -> BTreeMap<[i64; 3], Vec<(i64, Behavior)>> {
         let mut out = BTreeMap::new();
         for (v, _) in b.vertices().iter() {
             let p = vertex::point(b, v).unwrap();
-            out.insert(q3(p.x, p.y, p.z), tag_values(b, EntityRef::Vertex(v), id));
+            out.insert(q3(p.x, p.y, p.z), tag_entries(b, EntityRef::Vertex(v), id));
         }
         out
     };
@@ -452,6 +458,11 @@ fn prism_shell_propagates_edge_and_vertex_attributes_matching_general_shell() {
                     Attribute::long(temp_id, i as i64, Behavior::Temp),
                 )
                 .unwrap();
+                g.add_attribute(
+                    EntityRef::Face(f),
+                    Attribute::long(ref_id, i as i64, Behavior::Reference),
+                )
+                .unwrap();
             }
             for (i, &e) in order.edges.iter().enumerate() {
                 g.add_attribute(
@@ -464,6 +475,11 @@ fn prism_shell_propagates_edge_and_vertex_attributes_matching_general_shell() {
                     Attribute::long(temp_id, 100 + i as i64, Behavior::Temp),
                 )
                 .unwrap();
+                g.add_attribute(
+                    EntityRef::Edge(e),
+                    Attribute::long(ref_id, 100 + i as i64, Behavior::Reference),
+                )
+                .unwrap();
             }
             for (i, &v) in order.vertices.iter().enumerate() {
                 g.add_attribute(
@@ -474,6 +490,11 @@ fn prism_shell_propagates_edge_and_vertex_attributes_matching_general_shell() {
                 g.add_attribute(
                     EntityRef::Vertex(v),
                     Attribute::long(temp_id, 200 + i as i64, Behavior::Temp),
+                )
+                .unwrap();
+                g.add_attribute(
+                    EntityRef::Vertex(v),
+                    Attribute::long(ref_id, 200 + i as i64, Behavior::Reference),
                 )
                 .unwrap();
             }
@@ -514,15 +535,27 @@ fn prism_shell_propagates_edge_and_vertex_attributes_matching_general_shell() {
         assert_eq!(
             g.face_list()
                 .iter()
-                .filter(|&&f| !tag_values(&g, EntityRef::Face(f), tag_id).is_empty())
+                .filter(|&&f| !tag_entries(&g, EntityRef::Face(f), tag_id).is_empty())
                 .count(),
             want_f,
             "{label}: all faces tagged"
         );
         assert_eq!(
+            g.face_list()
+                .iter()
+                .filter(|&&f| {
+                    tag_entries(&g, EntityRef::Face(f), ref_id)
+                        .iter()
+                        .any(|&(_, beh)| beh == Behavior::Reference)
+                })
+                .count(),
+            want_f,
+            "{label}: all faces keep Behavior::Reference"
+        );
+        assert_eq!(
             g.edge_list()
                 .iter()
-                .filter(|&&e| !tag_values(&g, EntityRef::Edge(e), tag_id).is_empty())
+                .filter(|&&e| !tag_entries(&g, EntityRef::Edge(e), tag_id).is_empty())
                 .count(),
             want_e,
             "{label}: all edges tagged"
@@ -530,7 +563,7 @@ fn prism_shell_propagates_edge_and_vertex_attributes_matching_general_shell() {
         assert_eq!(
             g.vertices()
                 .iter()
-                .filter(|&(v, _)| !tag_values(&g, EntityRef::Vertex(v), tag_id).is_empty())
+                .filter(|&(v, _)| !tag_entries(&g, EntityRef::Vertex(v), tag_id).is_empty())
                 .count(),
             want_v,
             "{label}: all vertices tagged"
@@ -544,6 +577,16 @@ fn prism_shell_propagates_edge_and_vertex_attributes_matching_general_shell() {
             vert_tags_by_geom(&g, tag_id),
             vert_tags_by_geom(&general, tag_id),
             "{label}: vertex USER_1+ tags must match general shell"
+        );
+        assert_eq!(
+            edge_tags_by_geom(&k, &g, ref_id),
+            edge_tags_by_geom(&k, &general, ref_id),
+            "{label}: edge Behavior::Reference tags must match general shell"
+        );
+        assert_eq!(
+            vert_tags_by_geom(&g, ref_id),
+            vert_tags_by_geom(&general, ref_id),
+            "{label}: vertex Behavior::Reference tags must match general shell"
         );
 
         // Behavior::Temp attributes must never propagate onto inner entities (matches general).
