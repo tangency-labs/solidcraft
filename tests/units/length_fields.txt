@@ -729,6 +729,8 @@ sheet.flange .edges<FlangeEdges>[] Point3
 sheet.flange .edges<FlangeEdges>[].height LengthExpr
 sheet.flange .edges<FlangeEdges>[].point Point3
 sheet.flange .edges<FlangeEdges>[].segments[].height LengthExpr
+sheet.flange .edges<FlangeEdges>[].segments[].relief.depth LengthExpr
+sheet.flange .edges<FlangeEdges>[].segments[].relief.width LengthExpr
 sheet.flange .end_extension LengthExpr
 sheet.flange .end_setback LengthExpr
 sheet.flange .height LengthExpr

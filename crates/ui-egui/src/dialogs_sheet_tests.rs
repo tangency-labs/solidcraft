@@ -3986,6 +3986,108 @@ fn flange_dialog_passes_picked_body_when_multiple_sheets_share_an_edge() {
     );
 }
 
+/// A stretch's relief describes the junction at its own far end, so splitting the stretch in two
+/// leaves the relief on the last part: the new junction in the middle takes none.
+#[test]
+fn a_split_stretch_keeps_its_relief_at_its_outer_end() {
+    let mut list = vec![
+        SegmentRow { from: "0".into(), to: "0.5".into(), equal: false, ..Default::default() },
+        SegmentRow { from: "0.5".into(), to: "1".into(), equal: false, relief: Some((2, "3 mm".into(), "1 mm".into())), ..Default::default() },
+    ];
+    add_segment(&mut list);
+    assert_eq!(list.len(), 3);
+    assert_eq!(list[2].relief, Some((2, "3 mm".into(), "1 mm".into())), "the relief stays at the outer end");
+    assert_eq!(list[1].relief, None, "the junction the split made takes none");
+}
+
+/// Deleting a stretch in the Flange dialog moves its relief to the row that takes its end, and the
+/// first stretch's relief (no row ends where it did) goes with it.
+#[test]
+fn deleting_a_stretch_moves_its_relief_to_the_row_that_takes_its_end() {
+    let rows = || {
+        vec![
+            SegmentRow { from: "0".into(), to: "0.3".into(), equal: false, ..Default::default() },
+            SegmentRow { from: "0.3".into(), to: "0.8".into(), equal: false, relief: Some((3, String::new(), String::new())), ..Default::default() },
+            SegmentRow { from: "0.8".into(), to: "1".into(), equal: false, ..Default::default() },
+        ]
+    };
+    let mut list = rows();
+    remove_segment(&mut list, 1);
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].relief, Some((3, String::new(), String::new())), "the row that takes the removed end takes its relief");
+    let mut first = rows();
+    first[0].relief = Some((4, String::new(), String::new()));
+    remove_segment(&mut first, 0);
+    assert!(
+        !first.iter().any(|r| r.relief.as_ref().is_some_and(|(shape, _, _)| *shape == 4)),
+        "no row ends where the first stretch did: its relief goes"
+    );
+}
+
+/// Edit Feature keeps a segment's whole relief (`shape`, `width`, `depth`) and sends it back byte
+/// for byte: a field the dialog does not hold would be dropped on every edit.
+#[test]
+fn editing_a_flange_keeps_every_segments_relief() {
+    let mut app = plate(crate::ui_kit::LayoutMode::Floating);
+    app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+    let params = json!({
+        "type": "edge",
+        "edges": [{"point": [50.0, 0.0, 2.5], "segments": [
+            {"from": 0.0, "to": 0.4, "angle": "90 deg", "height": "20 mm",
+             "relief": {"shape": "straight", "width": "3 mm", "depth": "1 mm"}},
+            {"from": 0.4, "to": 0.7, "angle": "90 deg", "height": "15 mm",
+             "relief": {"shape": "obround"}},
+            {"from": 0.7, "to": 1.0, "angle": "45 deg", "height": "15 mm", "flip": false}
+        ]}],
+        "height": "20 mm",
+        "angle": "90 deg",
+        "position": "inside",
+        "flip": false
+    });
+    app.run("sheet.flange", params.clone()).unwrap();
+    assert!(app.session.model.results.iter().all(|r| r.error.is_none()), "{:?}", app.session.model.results);
+    let f = app.session.doc.features.last().unwrap().clone();
+    let e = edit_dialog(&app, f.id, None).unwrap();
+    let c = apply_commands(&app, &e).unwrap();
+    assert_eq!(c[0].0, "timeline.redefine");
+    assert_eq!(
+        serde_json::to_string(&c[0].1["params"]).unwrap(),
+        serde_json::to_string(&params).unwrap(),
+        "the edit sends the reliefs back as they were: {}",
+        c[0].1["params"]
+    );
+}
+/// Deleting a stretch that asks for no relief clears the relief of the row that takes its end, and
+/// no relief is left on the last stretch, which ends at the edge's end where no junction is.
+/// Carrying only a `Some` relief left the predecessor's stale one behind, at the edge's end as
+/// likely as anywhere (FR-13).
+#[test]
+fn deleting_a_stretch_without_relief_clears_the_one_before_it() {
+    let rows = || {
+        vec![
+            SegmentRow { from: "0".into(), to: "0.3".into(), equal: false, relief: Some((2, String::new(), String::new())), ..Default::default() },
+            SegmentRow { from: "0.3".into(), to: "0.8".into(), equal: false, ..Default::default() },
+            SegmentRow { from: "0.8".into(), to: "1".into(), equal: false, ..Default::default() },
+        ]
+    };
+    // The removed stretch asks for no relief: the row that takes its end takes that, so the stale
+    // relief it carried is cleared.
+    let mut list = rows();
+    remove_segment(&mut list, 1);
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].relief, None, "the row that takes the removed end keeps a relief the removed row did not ask for");
+    assert_eq!(list[1].relief, None, "the last stretch carries no relief");
+    assert_eq!((list[0].from.as_str(), list[0].to.as_str()), ("0", "0.8"), "the gap is bridged as before");
+    // Deleting the last stretch takes the relief of the stretch before it with it: that stretch now
+    // ends at the edge's end, where there is no junction to relieve.
+    let mut last = rows();
+    last[1].relief = Some((3, "2 mm".into(), "1 mm".into()));
+    remove_segment(&mut last, 2);
+    assert_eq!(last.len(), 2);
+    assert_eq!(last[1].relief, None, "a relief is left at the edge's end, where no junction is");
+    assert_eq!(last[0].relief, Some((2, String::new(), String::new())), "the junction at 0.3 keeps its relief");
+}
+
 /// The window shows no box for an unfold's fixed point, so OK keeps the stored one: a hat's top
 /// stays at z 56 to 58.5, where it was unfolded about.
 #[test]
@@ -4009,4 +4111,62 @@ fn editing_an_unfold_keeps_its_fixed_point() {
     // A script's `fixed: null` still takes it away.
     app.run("timeline.redefine", json!({"feature": id, "command": "sheet.unfold", "params": {"fixed": null}})).unwrap();
     assert_ne!(app.session.doc.feature(id).unwrap().kind, before);
+}
+
+#[test]
+fn inch_segment_relief_dimensions_reach_the_command_in_inches() {
+    let mut app = plate(crate::ui_kit::LayoutMode::Floating);
+    app.run("sheet.flange", json!({"sketch": "Base"})).unwrap();
+    app.run("document.units", json!({"units": "in"})).unwrap();
+    app.session.selection = vec![edge_sel(&app.session, Vec3::new(50.0, 0.0, 2.5)).unwrap()];
+    app.start("sheet.flange");
+    let mut d = app.dialog.clone().unwrap();
+    let point = edge_point_list(&d.inputs)[0];
+    if let Kind::Sheet(Sm::Flange { segments, .. }) = &mut d.kind {
+        let slot = segments_slot(segments, point);
+        let rows = &mut segments[slot].1;
+        add_segment(rows);
+        add_segment(rows);
+        rows[0].relief = Some((3, "0.1".into(), "0.2".into()));
+    } else {
+        panic!("expected flange dialog");
+    }
+    let commands = apply_commands(&app, &d).unwrap();
+    let relief = &commands[0].1["edges"][0]["segments"][0]["relief"];
+    assert_eq!(relief["width"], "0.1 in");
+    assert_eq!(relief["depth"], "0.2 in");
+    // An inch is exactly 25.4 mm: these entries request 2.54 and 5.08 mm.
+    assert!((app.session.doc.eval(relief["width"].as_str().unwrap(), ValueKind::Length).unwrap() - 2.54).abs() < 1e-12);
+    assert!((app.session.doc.eval(relief["depth"].as_str().unwrap(), ValueKind::Length).unwrap() - 5.08).abs() < 1e-12);
+}
+
+#[test]
+fn segment_relief_choices_offer_only_cuts_and_none() {
+    assert_eq!(SEGMENT_RELIEF_LABELS, ["None", "Straight", "Rectangular", "Obround", "Tear"]);
+    for shape in 2..SEGMENT_RELIEFS.len() {
+        let row = SegmentRow { relief: Some((shape, "2 mm".into(), "1 mm".into())), ..Default::default() };
+        let fields = StretchFields::new(0, &row, false);
+        assert_eq!(fields.relief.0 + 1, shape);
+    }
+    let row = SegmentRow { relief: Some((1, String::new(), String::new())), ..Default::default() };
+    assert_eq!(StretchFields::new(0, &row, false).relief.0, 0);
+}
+
+#[test]
+fn the_last_stretch_cannot_save_a_junction_relief() {
+    let picks = [Sel::Edge { body: "Sheet".into(), index: 0, point: Vec3::ZERO }];
+    let keys = ["edge".to_string()];
+    let mut own = Vec::new();
+    let mut segments = Vec::new();
+    let mut rows = edge_rows(&picks, &keys, &mut own, &mut segments, false);
+    let edge = &mut rows[0];
+    add_segment(&mut edge.list);
+    add_segment(&mut edge.list);
+    for row in &mut edge.list {
+        row.relief = Some((2, "2 mm".into(), "1 mm".into()));
+    }
+    edge.stretches = edge.list.iter().enumerate().map(|(i, row)| StretchFields::new(i, row, false)).collect();
+    edge.finish(false);
+    assert!(edge.list[0].relief.is_some());
+    assert!(edge.list.last().unwrap().relief.is_none());
 }
