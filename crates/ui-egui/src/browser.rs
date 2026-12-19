@@ -499,6 +499,51 @@ struct BodyRevealSource {
     creator: u64,
 }
 
+/// What is picked in the browser (parts, canvases, joints, motion links, timeline folders) and the
+/// timeline's Shift-click range start, parked with their design in its tab slot while another
+/// design is shown (#6990). They name things by numbers every design reuses, so another design
+/// must never see them; and a design shown only to draw its view window gives them back as they
+/// were.
+#[derive(Default)]
+pub(crate) struct BrowserPicks {
+    session: Option<u64>,
+    components: Vec<u64>,
+    canvases: Vec<ObjectId>,
+    joints: Vec<u64>,
+    links: Vec<usize>,
+    timeline_groups: Vec<ObjectId>,
+    timeline_anchor: Option<String>,
+}
+
+/// The picks of the design shown until now, leaving none.
+pub(crate) fn take_picks(app: &mut SolveApp) -> BrowserPicks {
+    let t = &mut app.tree;
+    BrowserPicks {
+        session: Some(app.session.uid),
+        components: std::mem::take(&mut t.picked_components),
+        canvases: std::mem::take(&mut t.picked_canvases),
+        joints: std::mem::take(&mut t.picked_joints),
+        links: std::mem::take(&mut t.picked_links),
+        timeline_groups: std::mem::take(&mut t.picked_timeline_groups),
+        timeline_anchor: t.timeline_anchor.take(),
+    }
+}
+
+/// Puts back the picks parked with the design now shown; picks parked with another session (the
+/// slot's design was replaced meanwhile) are dropped.
+pub(crate) fn restore_picks(app: &mut SolveApp, picks: BrowserPicks) {
+    if picks.session != Some(app.session.uid) {
+        return;
+    }
+    let t = &mut app.tree;
+    t.picked_components = picks.components;
+    t.picked_canvases = picks.canvases;
+    t.picked_joints = picks.joints;
+    t.picked_links = picks.links;
+    t.picked_timeline_groups = picks.timeline_groups;
+    t.timeline_anchor = picks.timeline_anchor;
+}
+
 /// Pending presentation requests parked alongside their session in a bounded document slot.
 /// Pointer input (`view_pick`) deliberately never travels with the slot.
 #[derive(Default)]
