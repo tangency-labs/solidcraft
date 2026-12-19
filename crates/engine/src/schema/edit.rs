@@ -815,6 +815,53 @@ pub struct TimelineEditResult {
     pub param_warnings: Vec<String>,
 }
 
+/// Target blend type for `solid.convert_blend`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BlendTarget {
+    Fillet,
+    Chamfer,
+}
+
+/// Convert a Fillet feature to a Chamfer, or a Chamfer feature to a Fillet, in place on the
+/// timeline (#31985). Keeps the feature's position, id, name, edges, body, `tangent_chain`, and
+/// size expression(s). Features that do not map one-to-one are refused with the reason.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct ConvertBlendParams {
+    /// The Fillet or Chamfer feature, by id or name.
+    pub feature: FeatureRef,
+    /// Target blend type (`fillet` or `chamfer`). When omitted, converts to the opposite type.
+    #[serde(default)]
+    pub target: Option<BlendTarget>,
+}
+
+/// What `solid.convert_blend` returns.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct ConvertBlendResult {
+    /// The converted feature, by id.
+    pub feature: u64,
+    /// The feature's name (unchanged).
+    pub name: String,
+    /// The blend type before conversion.
+    pub from: BlendTarget,
+    /// The blend type after conversion.
+    pub to: BlendTarget,
+    /// How many features were rebuilt.
+    pub recomputed: usize,
+    /// How many features took an earlier result for the same inputs instead of being rebuilt.
+    pub restored: usize,
+    /// Features that worked before the conversion and now fail. Absent when there are none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failing: Vec<FailingFeature>,
+    /// Non-fatal conversion notices (for example, fillet-only settings dropped on conversion to chamfer).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+    /// In the warn parameter-check mode: what the call's parameters got wrong.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub param_warnings: Vec<String>,
+}
+
 /// Describe a timeline folder (`group`), or a feature (`feature`): its definition, the fields
 /// `timeline.edit` changes with their values, and its named inputs. Nothing is changed.
 #[derive(Debug, Deserialize, JsonSchema)]

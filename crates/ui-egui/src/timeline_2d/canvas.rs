@@ -703,11 +703,21 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             };
                             let is_adjacent = state.is_selection_adjacent(&dep_graph.features);
                             let sel_count = state.selected_features.len();
-                            let items = chip_menu_items(is_suppressed, is_adjacent, sel_count, &targets);
+                            let mut items = chip_menu_items(is_suppressed, is_adjacent, sel_count, &targets);
+                            if targets.as_slice() == [fid]
+                                && let Some(feature) = app.session.doc.feature(fid)
+                            {
+                                let extra = crate::timeline::convert_blend_items(&feature.kind, fid);
+                                if !extra.is_empty()
+                                    && let Some(pos) = items.iter().position(|item| item.id == "ui.findBrowser")
+                                {
+                                    items.splice(pos + 1..pos + 1, extra);
+                                }
+                            }
                             if let Some(picked) = Menu::context_items(&resp, &items) {
                                 match picked.id.as_str() {
-                                    // The History menu's command: what the features made, found in the Browser.
-                                    "ui.findBrowser" => {
+                                    // The History menu's commands: Find in Browser and in-place Fillet <-> Chamfer conversion.
+                                    "ui.findBrowser" | "solid.convert_blend" => {
                                         crate::context_menu::run_item(app, &picked, chip_rect.left_top());
                                     }
                                     "edit" => {
