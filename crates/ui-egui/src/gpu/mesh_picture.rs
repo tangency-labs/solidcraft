@@ -20,7 +20,6 @@ const MAX_PIXELS: u64 = 1 << 24;
 /// The maker, one per window device.
 pub(crate) struct MeshPictures {
     device: wgpu::Device,
-    queue: wgpu::Queue,
     window: Arc<RwLock<egui_wgpu::Renderer>>,
     options: egui_wgpu::RendererOptions,
     /// The device's largest buffer: egui-wgpu takes all of a picture's vertices, and all its indices,
@@ -39,6 +38,7 @@ pub(crate) struct MeshPictures {
 /// its drawing has got.
 pub(crate) struct MeshPicture {
     pub(crate) id: egui::TextureId,
+    #[cfg_attr(not(test), allow(dead_code, reason = "held for the picture's life; the tests read it back"))]
     texture: wgpu::Texture,
     view: wgpu::TextureView,
     size: [u32; 2],
@@ -70,12 +70,11 @@ impl MeshPictures {
     /// The maker for the window `rs` draws, with the window's renderer options. None where the window's
     /// target is sRGB, where egui blends in another space than this picture's.
     pub(crate) fn new(rs: &egui_wgpu::RenderState, options: egui_wgpu::RendererOptions) -> Option<Self> {
-        Self::from_parts(&rs.device, &rs.queue, &rs.renderer, rs.target_format, options)
+        Self::from_parts(&rs.device, &rs.renderer, rs.target_format, options)
     }
 
     pub(crate) fn from_parts(
         device: &wgpu::Device,
-        queue: &wgpu::Queue,
         window: &Arc<RwLock<egui_wgpu::Renderer>>,
         target: wgpu::TextureFormat,
         options: egui_wgpu::RendererOptions,
@@ -87,7 +86,6 @@ impl MeshPictures {
         let options = egui_wgpu::RendererOptions { msaa_samples: 1, depth_stencil_format: None, ..options };
         Some(Self {
             device: device.clone(),
-            queue: queue.clone(),
             window: Arc::clone(window),
             options,
             max_buffer: device.limits().max_buffer_size,
@@ -271,7 +269,8 @@ impl egui_wgpu::CallbackTrait for Draw {
 
 /// A window renderer and its device for tests: it draws into a non-sRGB target, as egui prefers,
 /// with texel (0, 0) of its font texture white, as egui's atlas has it.
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) mod test_window {
     use super::super::offscreen_device;
     use super::super::test_support::read_egui_pixels;
@@ -323,7 +322,7 @@ pub(crate) mod test_window {
 
         /// A maker for this window.
         pub(crate) fn pictures(&self) -> Option<MeshPictures> {
-            MeshPictures::from_parts(&self.device, &self.queue, &self.renderer, FORMAT, OPTIONS)
+            MeshPictures::from_parts(&self.device, &self.renderer, FORMAT, OPTIONS)
         }
 
         /// `jobs` painted by the window into a fresh target of `size`, cleared to opaque black, its
@@ -373,7 +372,8 @@ pub(crate) mod test_window {
     }
 }
 
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(test)]
+#[cfg(not(target_arch = "wasm32"))]
 mod tests {
     use super::super::test_support::read_egui_pixels;
     use super::test_window::{OPTIONS, Window};
@@ -472,7 +472,7 @@ mod tests {
         let picture = slot.as_ref().unwrap();
         assert!(picture.landed());
         let pixels = read_egui_pixels(&window.device, &window.queue, &picture.texture);
-        assert!(pixels.chunks_exact(4).any(|p| p[3] > 0), "something was drawn on the picture");
+        assert!(pixels.as_chunks::<4>().0.iter().any(|p| p[3] > 0), "something was drawn on the picture");
     }
 
     /// A picture wider or taller than the device's side, over the pixel cap, or of meshes past the
@@ -501,7 +501,7 @@ mod tests {
     #[test]
     fn an_srgb_window_gets_no_mesh_pictures() {
         let Some(window) = Window::new() else { return };
-        let maker = MeshPictures::from_parts(&window.device, &window.queue, &window.renderer, wgpu::TextureFormat::Rgba8UnormSrgb, OPTIONS);
+        let maker = MeshPictures::from_parts(&window.device, &window.renderer, wgpu::TextureFormat::Rgba8UnormSrgb, OPTIONS);
         assert!(maker.is_none());
     }
 
@@ -513,11 +513,11 @@ mod tests {
         let pictures = window.pictures().unwrap();
         let mut slot = None;
         for _ in 0..3 {
-            pictures.draw(&mut slot, &ink(1.0), [0, 0], [64, 48], 1.0).unwrap();
+            let _ = pictures.draw(&mut slot, &ink(1.0), [0, 0], [64, 48], 1.0).unwrap();
         }
         let id = slot.as_ref().unwrap().id;
         assert_eq!(pictures.textures_made(), 1);
-        pictures.draw(&mut slot, &ink(1.0), [0, 0], [80, 48], 1.0).unwrap();
+        let _ = pictures.draw(&mut slot, &ink(1.0), [0, 0], [80, 48], 1.0).unwrap();
         assert_eq!((pictures.textures_made(), slot.as_ref().unwrap().id), (2, id));
         assert!(window.renderer.read().texture(&id).is_some(), "the id still names a texture");
         drop(slot.take());

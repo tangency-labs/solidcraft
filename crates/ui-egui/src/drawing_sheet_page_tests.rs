@@ -5340,7 +5340,7 @@ mod still_sheet_on_the_gpu {
             let (shapes, gpu) =
                 frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, &at, visible(), [Color32::WHITE; 5], 1.0, &pictures, Some(&maker)));
             assert!(one_gpu_picture(&shapes), "at {} points a millimetre the ink is one picture: {:?}", at.scale, mesh_textures(&shapes));
-            assert!(meshes.chunks_exact(4).any(|p| p[..3] != [0, 0, 0]), "the ink shows");
+            assert!(meshes.as_chunks::<4>().0.iter().any(|p| p[..3] != [0, 0, 0]), "the ink shows");
             let difference = largest_difference(&meshes, &gpu);
             assert!(difference <= 1, "at {} points a millimetre: {difference}", at.scale);
         }
@@ -5371,7 +5371,7 @@ mod still_sheet_on_the_gpu {
         let Some(window) = Window::new() else { return };
         let maker = window.pictures().unwrap();
         let (marks, ctx, pictures) = (wide_sheet(), egui::Context::default(), PictureTextures::default());
-        let mut paint = |at: &OnScreen| {
+        let paint = |at: &OnScreen| {
             frame(&ctx, &window, SCREEN, |painter| marks.paint_with(painter, at, visible(), [Color32::BLACK; 5], 1.0, &pictures, Some(&maker))).0
         };
         paint(&at());
@@ -5481,7 +5481,7 @@ mod still_sheet_on_the_gpu {
             let (_, cpu) = paint(None);
             let (shapes, gpu) = paint(Some(&maker));
             assert!(one_gpu_picture(&shapes), "moved {step}: the drag is one GPU picture: {:?}", mesh_textures(&shapes));
-            assert!(cpu.chunks_exact(4).any(|p| p[..3] != [0, 0, 0]), "the drag shows");
+            assert!(cpu.as_chunks::<4>().0.iter().any(|p| p[..3] != [0, 0, 0]), "the drag shows");
             let difference = largest_difference(&cpu, &gpu);
             assert!(difference <= 1, "moved {step}: {difference}");
         }
