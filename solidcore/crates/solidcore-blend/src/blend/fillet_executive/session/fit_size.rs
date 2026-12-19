@@ -1201,6 +1201,21 @@ struct Sizing {
     ratio: [f64; 2],
     max: f64,
     edgeuses: [EdgeuseId; 2],
+    /// Not upstream (T-7073): a chamfer whose equal setback is held at every station, that
+    /// setback. Its ball through a boundary point is sized by the setback it holds there
+    /// ([`held_setback`]) over this one: a [`FitKind::Scale`] factor.
+    station: Option<f64>,
+}
+
+/// Not upstream (T-7073): the setback a chamfer held at every station takes where its ball
+/// of radius `rho` touches both faces with its feet `chord` apart. The feet's normals turn
+/// by the wedge's supplement, so `chord = 2 rho cos(w / 2)` and the setback in both tangent
+/// planes is `rho / tan(w / 2)` (`ChamferDefinition::station_offsets` inverted). `None` where
+/// the chord is not shorter than the ball's diameter (no wedge).
+fn held_setback(rho: f64, chord: f64) -> Option<f64> {
+    let c = chord / (2.0 * rho);
+    let s2 = 1.0 - c * c;
+    (rho > 0.0 && c > 0.0 && s2 > 0.0).then(|| rho * c / s2.sqrt())
 }
 
 /// The [`Sizing`] of `solver`'s blend (the head of `SmFilletSolver::LargestSizeOnItsFaces`):
@@ -1227,14 +1242,27 @@ fn sizing_of(solver: &SolverObject) -> Result<Option<Sizing>> {
     let mut ratio = [1.0, 1.0];
     // the bound is looked for up to twice the blend's own size (5e8c9c1)
     let mut max = 2.0 * off[0];
+    let mut station = None;
     let solver_type = solver.solver_type()?;
     let (rolls, on_edge) = rolls_a_ball(solver);
     if rolls {
         if on_edge {
             return Ok(None); // a radius law: no single size
         }
-    } else if solver_type == FilletSolverType::ConstDist && base.station_setback().is_none() {
+    } else if solver_type == FilletSolverType::ConstDist && base.station_setbacks().is_none() {
         kind = FitKind::Chord; // a ball of any radius, sized by its chord
+        max = 20.0 * smos_max(off[0], off[1]);
+    } else if let (FilletSolverType::ConstDist, Some([a, b])) =
+        (solver_type, base.station_setbacks())
+    {
+        // (T-7073) an equal setback held at every station: sized by the setback its ball
+        // holds where it touches the boundary, as a factor of its own. Two setbacks that
+        // differ are not sized here yet (their ratio of offsets follows the wedge).
+        if a != b || !(a > 0.0) {
+            return Ok(None);
+        }
+        kind = FitKind::Scale;
+        station = Some(a);
         max = 20.0 * smos_max(off[0], off[1]);
     } else if solver_type == FilletSolverType::ConstRadius && off[0] > 0.0 && off[1] > 0.0 {
         kind = FitKind::Scale; // both offsets scaled together
@@ -1255,6 +1283,7 @@ fn sizing_of(solver: &SolverObject) -> Result<Option<Sizing>> {
         ratio,
         max,
         edgeuses: [eu0, eu1],
+        station,
     }))
 }
 
@@ -1281,6 +1310,7 @@ pub fn size_reaching(
         ratio,
         max,
         edgeuses,
+        station,
     }) = sizing_of(solver)?
     else {
         return Ok(None);
@@ -1298,14 +1328,67 @@ pub fn size_reaching(
         return Ok(None);
     };
     Ok(
-        ball_touching(k, solver, lk, q, max, Some(ratio))?.map(|(rho, chord, _)| {
-            if kind == FitKind::Chord {
-                (chord, kind)
+        ball_touching(k, solver, lk, q, max, Some(ratio))?.and_then(|(rho, chord, _)| {
+            if let Some(own) = station {
+                held_setback(rho, chord).map(|d| (d / own, kind))
+            } else if kind == FitKind::Chord {
+                Some((chord, kind))
             } else {
-                (rho, kind)
+                Some((rho, kind))
             }
         }),
     )
+}
+
+/// Whether edge `e` of face `face` lies between `face` and the face `other` or another face on
+/// `other`'s surface (the same sphere, plane, cylinder or cone, within `tolerance`): a place
+/// where `face` meets that surface again.
+///
+/// # Errors
+/// Those of the topology lookups.
+fn meets_surface_of(
+    target: &Brep,
+    e: EdgeId,
+    face: FaceId,
+    other: FaceId,
+    tolerance: f64,
+) -> Result<bool> {
+    use crate::surface::implicit::{AnalyticSupport, Implicit};
+    let implicit = |f: FaceId| -> Result<Option<Implicit>> {
+        Ok(crate::topology::face::p2::surface(target, f)?
+            .and_then(AnalyticSupport::of)
+            .map(|a| a.implicit()))
+    };
+    let theirs = implicit(other)?;
+    for g in edge::faces(target, e, None)? {
+        if g == face {
+            continue;
+        }
+        if g == other {
+            return Ok(true);
+        }
+        let same = match (implicit(g)?, theirs) {
+            (
+                Some(Implicit::Sphere { centre, radius }),
+                Some(Implicit::Sphere {
+                    centre: c,
+                    radius: r,
+                }),
+            ) => (centre - c).length() <= tolerance && (radius - r).abs() <= tolerance,
+            (
+                Some(Implicit::Plane { origin, normal }),
+                Some(Implicit::Plane {
+                    origin: o,
+                    normal: n,
+                }),
+            ) => normal.cross(n).length() <= tolerance && (origin - o).dot(n).abs() <= tolerance,
+            _ => false,
+        };
+        if same {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `SmFilletSolver::LargestSizeOnItsFaces(pOnly, ...)`: the largest size at which this
@@ -1341,6 +1424,7 @@ pub fn largest_size_on_its_faces(
         ratio,
         max,
         edgeuses: [eu0, eu1],
+        station,
     }) = sizing_of(solver)?
     else {
         return Ok(None);
@@ -1358,6 +1442,12 @@ pub fn largest_size_on_its_faces(
         return Ok(None);
     }
     let search = BallSearch::prepare_with_edge(k, &*target, solver)?;
+    // the blend's own two faces: an edge where a face meets the other face's surface again (a
+    // bored ball's far rim, where its ball and its bore meet again, or a ball-capped rod's far
+    // rim on the other cap of the same ball) holds a ball of size 0 through each of its points,
+    // touching both surfaces at that point at once, which bounds nothing the rails reach
+    let pair = [eu::face(target, eu0)?, eu::face(target, eu1)?];
+    let tolerance = target.tolerance();
     for (rail, edgeuse) in [eu0, eu1].into_iter().enumerate() {
         // A rail rolled onto a sharp edge stays on that edge rather than sweeping a face.
         if rolled_edges.get(rail).copied().flatten().is_some() {
@@ -1391,6 +1481,12 @@ pub fn largest_size_on_its_faces(
             if e == blended || over.contains(&e) {
                 continue;
             }
+            let other = pair.get(1 - rail).copied().flatten();
+            if let Some(other) = other {
+                if meets_surface_of(target, e, face, other, tolerance)? {
+                    continue;
+                }
+            }
             let Some(curve) = edge::evaluation_curve(target, e)? else {
                 continue;
             };
@@ -1418,13 +1514,12 @@ pub fn largest_size_on_its_faces(
                 }
                 Ok(
                     match search.ball_through(k, &*target, solver, rail, q, max, Some(ratio))? {
-                        Some((rho, chord)) => {
-                            if kind == FitKind::Chord {
-                                chord
-                            } else {
-                                rho
-                            }
-                        }
+                        Some((rho, chord)) => match station {
+                            // (T-7073) the factor of its own setback it holds there
+                            Some(own) => held_setback(rho, chord).map_or(BIG_DOUBLE, |d| d / own),
+                            None if kind == FitKind::Chord => chord,
+                            None => rho,
+                        },
                         None => BIG_DOUBLE,
                     },
                 )
