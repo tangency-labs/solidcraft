@@ -1,0 +1,85 @@
+{
+  "en": {
+    "cmd.form.prototype.smooth": "Smooth Form",
+    "forms.smooth.controls": "Move control points",
+    "forms.smooth.even_out": "Even out",
+    "forms.smooth.help": "Smooth moves each point toward the average of its neighbors along the cage edges. Even out moves it only along the cage, which evens the spacing and changes the shape far less. A point on an open rim or a crease moves only along it. Corners, sharp points and crease ends stay.",
+    "forms.smooth.iterations_range": "Iterations must be a whole number from 1 to 100.",
+    "forms.smooth.mode": "Mode",
+    "forms.smooth.smooth": "Smooth",
+    "forms.smooth.strength_range": "Strength must be above 0 and at most 1."
+  },
+  "en-GB": {
+    "forms.smooth.help": "Smooth moves each point toward the average of its neighbours along the cage edges. Even out moves it only along the cage, which evens the spacing and changes the shape far less. A point on an open rim or a crease moves only along it. Corners, sharp points and crease ends stay."
+  },
+  "de": {
+    "cmd.form.prototype.smooth": "Form glätten",
+    "forms.smooth.controls": "Kontrollpunkte bewegen",
+    "forms.smooth.even_out": "Gleichmäßig verteilen",
+    "forms.smooth.help": "Glätten bewegt jeden Punkt auf den Mittelwert seiner Nachbarn entlang der Käfigkanten zu. Gleichmäßig verteilen bewegt ihn nur entlang des Käfigs: Die Abstände gleichen sich an, und die Form ändert sich weit weniger. Ein Punkt auf einem offenen Rand oder einem Knick bewegt sich nur an diesem entlang. Ecken, scharfe Punkte und Knickenden bleiben stehen.",
+    "forms.smooth.iterations_range": "Die Iterationen müssen eine ganze Zahl von 1 bis 100 sein.",
+    "forms.smooth.mode": "Modus",
+    "forms.smooth.smooth": "Glätten",
+    "forms.smooth.strength_range": "Die Stärke muss über 0 liegen und darf höchstens 1 betragen."
+  },
+  "ar": {
+    "cmd.form.prototype.smooth": "تنعيم شكل حر",
+    "forms.smooth.controls": "تحريك نقاط التحكم",
+    "forms.smooth.even_out": "توزيع متساوٍ",
+    "forms.smooth.help": "يحرّك التنعيم كل نقطة نحو متوسط النقاط المجاورة لها على امتداد حواف قفص التحكم. أما التوزيع المتساوي فيحرّكها على امتداد القفص فقط، فتتساوى المسافات بين النقاط ويتغيّر الشكل بقدر أقل بكثير. النقطة الواقعة على حافة مفتوحة أو على ثنية تتحرك على امتدادها فقط. تبقى الزوايا والنقاط الحادة ونهايات الثنيات في مكانها.",
+    "forms.smooth.iterations_range": "يجب أن يكون عدد التكرارات عددًا صحيحًا من 1 إلى 100.",
+    "forms.smooth.mode": "الوضع",
+    "forms.smooth.smooth": "تنعيم",
+    "forms.smooth.strength_range": "يجب أن تكون الشدة أكبر من 0 وألا تتجاوز 1."
+  },
+  "he": {
+    "cmd.form.prototype.smooth": "החלקת צורה חופשית",
+    "forms.smooth.controls": "הזזת נקודות בקרה",
+    "forms.smooth.even_out": "פיזור אחיד",
+    "forms.smooth.help": "החלקה מזיזה כל נקודה לעבר ממוצע הנקודות השכנות לה לאורך קצוות כלוב הבקרה. פיזור אחיד מזיז אותה רק לאורך הכלוב: המרווחים משתווים, והצורה משתנה הרבה פחות. נקודה על שפה פתוחה או על קפל נעה רק לאורכם. פינות, נקודות חדות וקצות קפלים נשארים במקומם.",
+    "forms.smooth.iterations_range": "מספר האיטרציות חייב להיות מספר שלם מ-1 עד 100.",
+    "forms.smooth.mode": "מצב",
+    "forms.smooth.smooth": "החלקה",
+    "forms.smooth.strength_range": "העוצמה חייבת להיות גדולה מ-0 ולכל היותר 1."
+  },
+  "ja": {
+    "cmd.form.prototype.smooth": "フォームをスムーズ化",
+    "forms.smooth.controls": "制御点を移動",
+    "forms.smooth.even_out": "均等化",
+    "forms.smooth.help": "スムーズは、各点をケージのエッジでつながる隣の点の平均位置に近づけます。均等化は点をケージに沿う方向にだけ動かすため、点の間隔がそろい、形状の変化ははるかに小さくなります。開いた縁や折り目の上の点は、その縁や折り目に沿ってのみ動きます。角、鋭い点、折り目の端は動きません。",
+    "forms.smooth.iterations_range": "反復回数は 1 から 100 までの整数にしてください。",
+    "forms.smooth.mode": "モード",
+    "forms.smooth.smooth": "スムーズ",
+    "forms.smooth.strength_range": "強度は 0 より大きく 1 以下にしてください。"
+  },
+  "vi": {
+    "cmd.form.prototype.smooth": "Làm mượt hình",
+    "forms.smooth.controls": "Di chuyển điểm điều khiển",
+    "forms.smooth.even_out": "Dàn đều",
+    "forms.smooth.help": "Làm mượt đưa mỗi điểm về phía trung bình của các điểm kề theo các cạnh của lưới điều khiển. Dàn đều chỉ di chuyển điểm dọc theo lưới: khoảng cách giữa các điểm đều hơn và hình thay đổi ít hơn nhiều. Điểm nằm trên vành hở hoặc trên nếp gấp chỉ di chuyển dọc theo vành hoặc nếp gấp đó. Các góc, điểm sắc và đầu mút nếp gấp được giữ nguyên.",
+    "forms.smooth.iterations_range": "Số lần lặp phải là số nguyên từ 1 đến 100.",
+    "forms.smooth.mode": "Chế độ",
+    "forms.smooth.smooth": "Làm mượt",
+    "forms.smooth.strength_range": "Cường độ phải lớn hơn 0 và không quá 1."
+  },
+  "zh": {
+    "cmd.form.prototype.smooth": "平滑造型",
+    "forms.smooth.controls": "移动控制点",
+    "forms.smooth.even_out": "均匀分布",
+    "forms.smooth.help": "“平滑”将每个点移向沿控制笼的边与其相邻各点的平均位置。“均匀分布”只让点沿控制笼移动：点的间距趋于均匀，形状的变化小得多。位于开放边缘或折痕上的点只沿该边缘或折痕移动。角点、尖锐点和折痕端点保持不动。",
+    "forms.smooth.iterations_range": "迭代次数必须是 1 到 100 之间的整数。",
+    "forms.smooth.mode": "模式",
+    "forms.smooth.smooth": "平滑",
+    "forms.smooth.strength_range": "强度必须大于 0 且不超过 1。"
+  },
+  "ko": {
+    "cmd.form.prototype.smooth": "자유형 형상 부드럽게 하기",
+    "forms.smooth.controls": "제어점 이동",
+    "forms.smooth.even_out": "고르게 배치",
+    "forms.smooth.help": "부드럽게는 각 점을 케이지 모서리로 이어진 이웃 점들의 평균 위치 쪽으로 옮깁니다. 고르게 배치는 점을 케이지를 따라서만 옮기므로 점 간격이 고르게 되고 형태는 훨씬 적게 바뀝니다. 열린 테두리나 크리스 위의 점은 그 테두리나 크리스를 따라서만 움직입니다. 모퉁이 점, 날카로운 점, 크리스 끝은 그대로 있습니다.",
+    "forms.smooth.iterations_range": "반복 횟수는 1에서 100까지의 정수여야 합니다.",
+    "forms.smooth.mode": "모드",
+    "forms.smooth.smooth": "부드럽게",
+    "forms.smooth.strength_range": "강도는 0보다 크고 1 이하여야 합니다."
+  }
+}

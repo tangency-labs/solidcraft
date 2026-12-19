@@ -13,6 +13,7 @@ pub mod apps;
 pub mod batch_failing;
 pub mod batch_params;
 pub mod batch_preflight;
+pub mod browser_ahead;
 pub mod browser_find;
 pub mod capture;
 pub mod cmd;
@@ -347,6 +348,10 @@ pub enum Sel {
     Body {
         name: String,
     },
+    /// A named origin made by joint.origin, distinct from a joint with the same name.
+    JointOrigin {
+        name: String,
+    },
     /// An edge, identified by a point on it.
     Edge {
         body: String,
@@ -436,7 +441,7 @@ pub enum Sel {
     },
     /// A sampled point of an imported point cloud (#8933).
     PointCloudPoint {
-        cloud: u64,
+        cloud: solidcraft_doc::ids::ObjectId,
         index: usize,
         point: Vec3,
     },
@@ -1162,6 +1167,19 @@ impl Ahead {
     /// [`Ahead::evaluate`], setting `step` to the number of the command running (from 1), so a
     /// front end can say how far a batch has got.
     pub fn evaluate_counting(self, commands: &[(String, Value)], step: &std::sync::atomic::AtomicUsize) -> Result<Evaluated> {
+        self.evaluate_with_document(commands, step, true).map(|(_, evaluated)| evaluated)
+    }
+
+    /// [`Ahead::evaluate_counting`], also giving the document the commands end with: what the
+    /// evaluation is of, for writing it down ([`browser_ahead`]). `display`: also work out the
+    /// bodies' display meshes, as a window shows them next; the web app's worker sends the B-rep
+    /// only, so it leaves them to the page.
+    pub(crate) fn evaluate_with_document(
+        self,
+        commands: &[(String, Value)],
+        step: &std::sync::atomic::AtomicUsize,
+        display: bool,
+    ) -> Result<(Arc<Document>, Evaluated)> {
         let Ahead(mut copy, rollback) = self;
         let stop = copy.stop.clone();
         stop.within(|| {
@@ -1176,10 +1194,10 @@ impl Ahead {
                 return Err(e);
             }
             // Stopped by its watcher: nothing it ends with will be shown.
-            if !solidcraft_doc::progress::cancelled() {
+            if display && !solidcraft_doc::progress::cancelled() {
                 copy.world_state()?.warm_display();
             }
-            Ok(Evaluated(copy.model))
+            Ok((copy.doc.clone(), Evaluated(copy.model)))
         })
     }
 
@@ -3958,6 +3976,14 @@ impl Session {
         }
     }
 
+    /// Stops the rebuild running beside the window ([`Session::settle_recheck`]) without taking
+    /// it: after the kernel the router asks first changed, its model would be the old kernel's,
+    /// and the design is built from nothing on the new one (`timeline.compute_all`), off the
+    /// window thread, where a recheck would only build it all again.
+    pub fn drop_recheck(&mut self) {
+        drop(self.recheck.take());
+    }
+
     /// The design built again from nothing (`timeline.compute_all`): a fresh model under the same
     /// validation, and nothing taken from the configuration rows built before (`config.activate`)
     /// or the clearance and interference checks. The fresh model keeps its results in `kept`, if
@@ -4259,6 +4285,16 @@ impl Session {
         self.last_capture_state = Some((resolved_occs, resolved_joints));
     }
 
+    /// A removed occurrence can take its named origins with it. Their names may be reused.
+    fn prune_joint_origin_state(&mut self) {
+        if self.visibility.hidden_joint_origins.is_empty() && !self.selection.iter().any(|item| matches!(item, Sel::JointOrigin { .. })) {
+            return;
+        }
+        let names: std::collections::HashSet<&str> = self.doc.assembly.origins.iter().map(|origin| origin.name.as_str()).collect();
+        self.visibility.hidden_joint_origins.retain(|name| names.contains(name.as_str()));
+        self.selection.retain(|item| !matches!(item, Sel::JointOrigin { name } if !names.contains(name.as_str())));
+    }
+
     /// Refresh normally, retaining the last joint solve for commands that report its outcome.
     fn refresh_with_joint_report(&mut self, want_joint_report: bool) -> Option<solidcraft_doc::joints::Solution> {
         let mut solved = None;
@@ -4287,6 +4323,7 @@ impl Session {
         }
         self.revision += 1;
         self.prune_occurrence_state();
+        self.prune_joint_origin_state();
         // A Thickness analysis's limits given as expressions follow the parameters they name.
         self.follow_thickness_limits();
         // Looked at only when what the groups can name has changed, not on every refresh.
@@ -4821,6 +4858,7 @@ impl Session {
         }
         let mut pins: Vec<(u64, Vec<String>)> = Vec::new();
         let mut kept_pins: Vec<(u64, Vec<String>)> = Vec::new();
+        let mut piece_pins: Vec<(u64, Vec<(u64, String)>)> = Vec::new();
         let mut reserve: Vec<String> = Vec::new();
         // The names of the bodies each feature made, kept with the state they were read from:
         // every command pins, and reading them again searched every result's bodies (features ×
@@ -4857,6 +4895,13 @@ impl Session {
             if let Some(names) = f.kept_names_pinned(&kept) {
                 kept_pins.push((f.id, names));
             }
+            // What a cut decided the first time it split bodies, the piece that kept the name or
+            // the face order: it holds from now on (#29302).
+            if f.name_kept_by.as_ref().is_some_and(Vec::is_empty)
+                && let Some(kept_by) = r.state.name_kept_by(f.id)
+            {
+                piece_pins.push((f.id, kept_by.to_vec()));
+            }
             // A pattern of several bodies stores its names source by source, so after its count
             // changes they are stored again as the copies have them now (#12114). Filled in
             // slot by slot, a name of the old count would stay in a later source's place. One
@@ -4876,10 +4921,11 @@ impl Session {
             // Pin each built body's actual evaluated name in its slot (respecting skipped Import
             // indices), so disambiguated names like `VIS (3)` stay stable when an earlier
             // same-named body or component is deleted or suppressed.
-            // An Endplate Connector keeps its names by end, past the ends it skipped, and a Mirror of
+            // An Endplate Connector keeps its names by end, past the ends it skipped, a Joint Plate by
+            // joint, plate and packer, and a Mirror of
             // bodies by body, past the bodies it left out.
             let has_skip = matches!(&f.kind, solidcraft_doc::FeatureKind::Import { skip, .. } if !skip.is_empty())
-                || matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. })
+                || matches!(f.kind, solidcraft_doc::FeatureKind::FrameEndPlate { .. } | solidcraft_doc::FeatureKind::FrameJointPlate { .. })
                 || (matches!(f.kind, solidcraft_doc::FeatureKind::Mirror { .. }) && !left_out.is_empty());
             if !has_skip {
                 if made.len() <= f.body_names.len() && f.body_names.iter().zip(&made).all(|(slot, &name)| slot == name) {
@@ -4924,11 +4970,11 @@ impl Session {
             }
         }
         self.made_bodies = made_bodies;
-        if pins.is_empty() && kept_pins.is_empty() && reserve.is_empty() {
+        if pins.is_empty() && kept_pins.is_empty() && piece_pins.is_empty() && reserve.is_empty() {
             return;
         }
         // The fingerprints that stand: taken before the pins change the design.
-        let renamed: Vec<u64> = pins.iter().chain(&kept_pins).map(|(id, _)| *id).collect();
+        let renamed: Vec<u64> = pins.iter().chain(&kept_pins).map(|(id, _)| *id).chain(piece_pins.iter().map(|(id, _)| *id)).collect();
         let keep = self.model.pinned_prefix(&self.doc, &renamed);
         let doc = self.doc_mut();
         for (id, names) in pins {
@@ -4941,6 +4987,12 @@ impl Session {
         for (id, names) in kept_pins {
             if let Some(f) = doc.feature_mut(id) {
                 f.kept_names = names;
+            }
+        }
+        for (id, kept_by) in piece_pins {
+            if let Some(f) = doc.feature_mut(id) {
+                // Nothing kept: the face order, as older cuts have it.
+                f.name_kept_by = (!kept_by.is_empty()).then_some(kept_by);
             }
         }
         doc.reserved_body_names.extend(reserve);
@@ -5207,13 +5259,16 @@ impl Session {
         }
         let limit = self.doc.marker.unwrap_or(self.doc.features.len()).min(self.doc.features.len());
         for (index, f) in self.doc.features.iter().enumerate() {
-            let Some(sources) = cmd::copy_sources_of(&f.kind) else {
+            let sources = cmd::copy_sources_of(self, Some(f.id), &f.kind);
+            let is_feature_move_copy =
+                matches!(&f.kind, solidcraft_doc::FeatureKind::Move { copy: true, body_features, .. } if !body_features.is_empty());
+            if sources.is_none() && !is_feature_move_copy {
                 continue;
-            };
-            let active_pairs =
-                (index < limit && !f.suppressed && self.model.result(f.id).is_some_and(|r| r.error.is_none() && !r.skipped && !r.stale))
-                    .then(|| cmd::copy_pairs_for(self, f.id, &sources).map(|pairs| pairs.into_iter().collect()))
-                    .flatten();
+            }
+            let active_pairs = sources
+                .as_deref()
+                .filter(|_| index < limit && !f.suppressed && self.model.result(f.id).is_some_and(|r| r.error.is_none() && !r.skipped && !r.stale))
+                .and_then(|sources| cmd::copy_pairs_for(self, f.id, sources).map(|pairs| pairs.into_iter().collect()));
             out.insert(f.id, (active_pairs, f.body_names.clone()));
         }
         out
@@ -5237,7 +5292,7 @@ impl Session {
             .iter()
             .take(limit)
             .filter(|f| !f.suppressed && previous_copies.contains_key(&f.id))
-            .filter_map(|f| Some((f.id, cmd::copy_sources_of(&f.kind)?)))
+            .filter_map(|f| Some((f.id, cmd::copy_sources_of(self, Some(f.id), &f.kind)?)))
             .collect();
         if candidates.is_empty() {
             return false;
@@ -7100,6 +7155,20 @@ impl Session {
             })
             .cloned()
             .collect();
+        // Show Only This Form is a view choice outside the compared source: one made while the
+        // worker ran stays, in the Form and in its replies, unless the commands set it themselves.
+        if let (Some(live), Some(source), Some(computed)) =
+            (&self.forms_prototype, &prepared.source.forms_prototype, &mut prepared.computed.forms_prototype)
+            && computed.isolated == source.isolated
+            && computed.isolated != live.isolated
+        {
+            computed.isolated = live.isolated;
+            for step in prepared.steps.iter_mut().filter(|step| step.id.get(..5).is_some_and(|area| area.eq_ignore_ascii_case("form."))) {
+                if let Some(reply) = step.reply.get_mut("isolated").filter(|reply| reply.is_boolean()) {
+                    *reply = live.isolated.into();
+                }
+            }
+        }
         let replies = prepared.steps.into_iter().map(|step| (step.id, step.reply)).collect();
         self.accept_computed(prepared.computed)?;
         for change in observations {
@@ -7524,6 +7593,7 @@ impl Session {
             rebase_hidden(&mut before.visibility.hidden_occurrences, &live.hidden_occurrences, &start.hidden_occurrences);
             rebase_hidden(&mut before.visibility.disabled_occurrences, &live.disabled_occurrences, &start.disabled_occurrences);
             rebase_hidden(&mut before.visibility.hidden_folders, &live.hidden_folders, &start.hidden_folders);
+            rebase_hidden(&mut before.visibility.hidden_joint_origins, &live.hidden_joint_origins, &start.hidden_joint_origins);
         }
         // The rest of what is shown, in the copy's names, before the remap below takes this
         // session's hidden bodies into it.
@@ -7552,6 +7622,7 @@ impl Session {
         merge_hidden(&mut self.visibility.hidden_occurrences, &start.hidden_occurrences, &computed.visibility.hidden_occurrences);
         merge_hidden(&mut self.visibility.disabled_occurrences, &start.disabled_occurrences, &computed.visibility.disabled_occurrences);
         merge_hidden(&mut self.visibility.hidden_folders, &start.hidden_folders, &computed.visibility.hidden_folders);
+        merge_hidden(&mut self.visibility.hidden_joint_origins, &start.hidden_joint_origins, &computed.visibility.hidden_joint_origins);
         self.body_renames = computed.body_renames;
         self.body_name_change = computed.body_name_change;
         // Only committed source reads cross back from the worker. A no-op read must not
@@ -7693,6 +7764,8 @@ impl Session {
             self.selection = computed.selection;
             self.selection_all_bodies = computed.selection_all_bodies;
         }
+        // An origin deleted on the worker may have been hidden in the live view meanwhile.
+        self.prune_joint_origin_state();
         // These counters describe the same computed history. Adopt them as a pair
         // before accounting for the view jump past the live tab's last revision.
         self.revision = computed.revision;

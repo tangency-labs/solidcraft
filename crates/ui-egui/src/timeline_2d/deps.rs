@@ -158,7 +158,7 @@ impl DependencyGraph {
                 FeatureKind::ConstructionPlane { plane } => {
                     collect_plane_prereqs(plane, &mut prereqs, &name_to_id, &body_producers);
                 }
-                FeatureKind::ConstructionAxis { def } => {
+                FeatureKind::ConstructionAxis { def, .. } => {
                     collect_axis_prereqs(def, &mut prereqs, &name_to_id, &body_producers);
                 }
                 FeatureKind::ConstructionPoint { def } => {
@@ -764,6 +764,7 @@ fn collect_link_source_prereqs(
         | LinkSource::Body { body }
         | LinkSource::Vertex { body, .. }
         | LinkSource::Iso { body, .. }
+        | LinkSource::Helix { body, .. }
         | LinkSource::Spun { body, .. } => {
             if let Some(&id) = body_producers.get(body.as_str()) {
                 prereqs.insert(id);
