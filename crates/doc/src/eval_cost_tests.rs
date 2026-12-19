@@ -500,6 +500,7 @@ fn joint_face_measurements_are_shared_across_motion_samples_and_snap_kinds() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     });
     // One body supplies both old nearest-face snaps and persistent named-face snaps.
@@ -2252,6 +2253,7 @@ fn a_cams_profile_is_meshed_once() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     };
     let profile = CamProfile::Edges { occurrence, picks: vec![Vec3::new(5.0, 0.0, 10.0)], names: Vec::new() };
     let work = counted(|| {
@@ -10152,6 +10154,7 @@ fn saved_model_states_share_origin_frames() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
     model.evaluate(&doc);
     let saved = model.saved(&doc).expect("saved model");
@@ -10355,6 +10358,7 @@ fn capture_position_lazy_step_joints_match_cold_and_reduce_solves() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     doc.add_feature(
@@ -10582,6 +10586,7 @@ fn capture_position_preserves_last_valid_joint_pose_when_body_removed() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     // Remove the only box in jointed component B without any intervening placement-reading feature.
@@ -10656,6 +10661,7 @@ fn capture_position_keeps_the_centered_pose_after_a_wall_is_removed() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: Some(Constraint::Center),
+        center_faces: false,
     });
 
     // No intervening feature reads the pose. The solve must still see both walls once.
@@ -10754,6 +10760,7 @@ fn capture_position_revolute_joint_on_built_faces_matches_eager_solve() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     doc.add_feature(
@@ -10868,6 +10875,7 @@ fn capture_position_resolves_sketch_point_joint_when_sketch_appears() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     let mut model = Model::new();
@@ -11008,6 +11016,7 @@ fn capture_position_flushes_joints_for_foreign_revolve_axis_in_adopt() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     });
 
     let mut model = Model::new();
@@ -11647,6 +11656,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     });
 
@@ -13771,6 +13781,7 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
             dynamics: Vec::new(),
         });
 
@@ -14008,6 +14019,7 @@ fn grounded_and_turned_parts(name: &str) -> (Document, u64, u64) {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     });
     (doc, fixed, turned)
@@ -19315,6 +19327,7 @@ fn stacked_capture_design(parts: usize) -> (Document, u64) {
             base_exprs: Vec::new(),
             starts_at: None,
             constraint: None,
+            center_faces: false,
         });
     }
     let loose_occ = occ(&doc, loose);
@@ -19463,6 +19476,7 @@ fn cam_profile_uses_retained_curves() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
     };
     let profile = CamProfile::Edges { occurrence, picks: vec![Vec3::new(5.0, 0.0, 10.0)], names: Vec::new() };
     let (points, placed, _) = crate::joints::cam::profile_points(&doc, &st, &profile, &joint, (&crate::IDENTITY, &crate::IDENTITY)).unwrap();
