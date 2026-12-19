@@ -2185,7 +2185,7 @@ fn view_save(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Saved for `view.apply` to go to, as Home is: a view it would refuse is not kept.
     if !usable_camera(&camera_of(&v)) {
-        return Err(bad(cmd, "the camera's field of view must be 0 or more"));
+        return Err(bad(cmd, "the camera's field of view must be at least 0 and below π radians"));
     }
     let n = s.doc.named_views.len();
     v.name = match str_(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
@@ -2214,7 +2214,7 @@ fn view_set_home(s: &mut Session, p: &Value) -> Result<Value> {
     // Home must be a camera `view.apply` can go to: a field of view below 0 is refused here,
     // and the Home kept so far stays.
     if !usable_camera(&camera_of(&v)) {
-        return Err(bad(cmd, "the camera's field of view must be 0 or more"));
+        return Err(bad(cmd, "the camera's field of view must be at least 0 and below π radians"));
     }
     s.doc_mut().home_view = Some(solidcraft_doc::NamedView { name: String::new(), ..v });
     reply(cmd, ViewHome { home: s.doc.home_view.clone(), param_warnings: Vec::new() })
@@ -6049,6 +6049,11 @@ mod tests {
         let unusable = json!({"name": "Bad", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": -1}});
         let why = s.execute("view.save", &unusable).unwrap_err().to_string();
         assert!(why.contains("field of view"), "{why}");
+        assert!(s.doc.named_views.is_empty(), "nothing was saved");
+        // The upper limit is named too: 3.5 is not below 0, yet the camera cannot go there.
+        let too_wide = json!({"name": "Wide", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": 3.5}});
+        let why = s.execute("view.save", &too_wide).unwrap_err().to_string();
+        assert!(why.contains("below π"), "{why}");
         assert!(s.doc.named_views.is_empty(), "nothing was saved");
         let ok = json!({"name": "Good", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": 0.5}});
         run(&mut s, "view.save", ok);
