@@ -5,6 +5,7 @@
 use egui::{Event, PointerButton, Pos2, RawInput, Rect, ViewportCommand, ViewportId, pos2, vec2};
 use serde_json::json;
 use solidcraft_engine::Session;
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::geom::prelude::*;
 
 use crate::SolveApp;
@@ -364,7 +365,7 @@ fn reloading_a_point_cloud_runs_off_the_window_thread() {
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
     h.app.preferences.file_operations_wait = true;
-    let id = h.app.run("pointcloud.insert", json!({"path": path})).unwrap()["cloud"].as_u64().unwrap();
+    let id = ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path})).unwrap()["cloud"]).unwrap();
     h.app.tree.cloud_panel = Some(crate::browser::CloudPanel::new(&h.app, id));
     h.frames(4);
     std::fs::write(&path, "0 0 0\n1 0 0\n2 0 0\n").unwrap();
@@ -445,7 +446,7 @@ fn a_file_load_is_checked_at_the_requests_own_level() {
     std::fs::write(&path, "0 0 0\n1 0 0\n").unwrap();
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
-    let id = h.app.run("pointcloud.insert", json!({"path": path})).unwrap()["cloud"].as_u64().unwrap();
+    let id = ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path})).unwrap()["cloud"]).unwrap();
     std::fs::write(&path, "0 0 0\n1 0 0\n2 0 0\n").unwrap();
     let points = |app: &SolveApp| app.session.doc.point_clouds[0].len();
     let misspelt = |level: &str| json!({"command": "pointcloud.reload", "params": {"cloud": id, "clowd": 1}, "param_check": level});
@@ -631,7 +632,7 @@ fn reloading_a_point_cloud_on_a_network_location_asks_first() {
     std::fs::write(&path, "0 0 0\n1 0 0\n").unwrap();
     let mut h = crate::scenario::Harness::new();
     h.app.home.open = false;
-    let id = h.app.run("pointcloud.insert", json!({"path": path})).unwrap()["cloud"].as_u64().unwrap();
+    let id = ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path})).unwrap()["cloud"]).unwrap();
     let local = h.app.session.doc.point_clouds[0].source.clone();
     let until_idle = |h: &mut crate::scenario::Harness| {
         let began = std::time::Instant::now();
@@ -3278,6 +3279,36 @@ fn a_window_frame_runs_from_its_logic_to_the_end_of_its_ui() {
         assert!(names.ends_with(&["the rest of the frame", "after the UI"]), "{names:?}");
         assert!(names.contains(&"control jobs"), "{names:?}");
     }
+}
+
+/// What ran after the viewport's scene is named in the frame's steps, so a slow frame says whether
+/// it was the view's overlays, the panels or the rest: with a design open (not the start page),
+/// the panels end before the rest of the frame, and the view's overlays before the panels. What
+/// ran before the model is named too (the UI pass before the workspace, the view's pick followed,
+/// the panels' layout, the view's world, its hover pick and its joint glyphs).
+#[test]
+fn a_frame_names_the_view_overlays_and_the_panels() {
+    let mut w = Win::new();
+    w.app.home.open = false;
+    w.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20})).unwrap();
+    for _ in 0..3 {
+        w.frame(vec![]);
+    }
+    let names: Vec<&str> = w.app.frame_watch.steps().iter().map(|(n, _)| *n).collect();
+    let at = |name: &str| names.iter().position(|n| *n == name);
+    let (Some(panels), Some(rest)) = (at("panels"), at("the rest of the frame")) else { panic!("{names:?}") };
+    assert!(panels < rest, "{names:?}");
+    if let Some(overlays) = at("viewport overlays") {
+        assert!(overlays < panels, "{names:?}");
+    }
+    // Before the viewport's model: the UI pass before the workspace, the timeline following the
+    // view's pick, the panels' layout, then in the view the world it shows, the pick under the
+    // pointer and the joint glyphs, in that order, so a frame held before the model says which
+    // of them held it.
+    let before = ["before the workspace", "view pick", "panel layout", "world placed", "hover pick", "joint glyphs", "viewport before the model"];
+    let order: Vec<Option<usize>> = before.iter().map(|n| at(n)).collect();
+    assert!(order.iter().all(Option::is_some), "{names:?}");
+    assert!(order.windows(2).all(|pair| pair[0] < pair[1]), "{names:?}");
 }
 
 /// Measurement (#29140), run with `--include-ignored`: a frame held past the time is written down

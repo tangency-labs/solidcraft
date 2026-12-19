@@ -202,6 +202,12 @@ pub struct Clearance {
     pub overlaps: Vec<Overlap>,
     /// Pairs closer than `clearance`, nearest first; a pair in contact is at 0.
     pub near: Vec<NearPair>,
+    /// The pairs that overlap or are closer than `clearance` but were declared intended, for the
+    /// session (`inspect.interference`'s `exclude_pairs` with a reason) or saved in the design
+    /// (`assembly.intended_contact.add`): left out of `overlaps` and `near`. Absent when there are
+    /// none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub intended: Vec<IntendedPair>,
     /// The pairs of `overlaps` and `near` that are a threaded part in a tapped hole of its own
     /// thread. Absent when there are none; left out of those two lists with
     /// `ignore_thread_engagement`.
@@ -242,6 +248,66 @@ pub struct Clearance {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A pair that overlaps or is too close, declared intended.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct IntendedPair {
+    pub a: String,
+    pub b: String,
+    /// Why the two are meant to meet, as declared.
+    pub reason: String,
+    /// The volume they share, when they overlap (mm³).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_mm3: Option<f64>,
+    /// How far apart they are, when they do not overlap (mm; 0 in contact).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance_mm: Option<f64>,
+    /// The saved intended contact that covers the pair, its two sides as saved. To remove it,
+    /// pass each side's value to `assembly.intended_contact.remove` as `a` and `b` (a body's
+    /// name from `body` or `gone_body`, an occurrence's id from `occurrence`), not the object
+    /// that holds it. Absent when the pair was declared for this session only
+    /// (`inspect.interference`'s `exclude_pairs` with a reason), which is not saved; present
+    /// beside `session` when the pair is both saved and declared for the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub saved: Option<SavedContactSides>,
+    /// True when the pair is declared for this session (`inspect.interference`'s
+    /// `exclude_pairs` with a reason): that reason is the one shown, and removing the saved
+    /// contact leaves the pair intended until the session ends. Absent otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub session: bool,
+}
+
+/// A saved intended contact's two sides as saved.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SavedContactSides {
+    pub a: SavedContactSide,
+    pub b: SavedContactSide,
+}
+
+/// One side of a saved intended contact: a body by name, an occurrence by id, or a body that is
+/// gone by the name it had. `assembly.intended_contact.remove` takes the value, not this object.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SavedContactSide {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence: Option<u64>,
+    /// A body side whose body is gone (another body was later renamed to its name): it matches
+    /// no body.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gone_body: Option<String>,
+}
+
+impl SavedContactSides {
+    pub fn of(c: &solidcraft_doc::motion::IntendedContact) -> Self {
+        let side = |s: &solidcraft_doc::motion::ContactSide| match s {
+            solidcraft_doc::motion::ContactSide::Body(n) => SavedContactSide { body: Some(n.clone()), occurrence: None, gone_body: None },
+            solidcraft_doc::motion::ContactSide::Occurrence(id) => SavedContactSide { body: None, occurrence: Some(*id), gone_body: None },
+            solidcraft_doc::motion::ContactSide::GoneBody(n) => SavedContactSide { body: None, occurrence: None, gone_body: Some(n.clone()) },
+        };
+        SavedContactSides { a: side(&c.a), b: side(&c.b) }
+    }
 }
 
 /// A threaded part in a tapped hole of its own thread: the same designation, on the same axis.

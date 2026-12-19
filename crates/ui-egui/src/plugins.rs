@@ -1035,7 +1035,8 @@ pub(crate) fn page_in_dir(app: &mut SolveApp, ui: &mut egui::Ui, dir: Option<&Pa
         let associations = crate::ui_kit::checkbox(ui, tr!("ui.plugin_associations_enabled"), &mut app.preferences.plugin_file_associations);
         crate::scenario::publish_target("prefs:plugins:file_associations", associations.rect);
         let was_expanded = app.preferences.plugin_limits_expanded;
-        let advanced = crate::ui_kit::checkbox(ui, tr!("prefs.plugins_advanced_limits"), &mut app.preferences.plugin_limits_expanded);
+        let advanced = crate::ui_kit::checkbox(ui, tr!("prefs.plugins_advanced_limits"), &mut app.preferences.plugin_limits_expanded)
+            .backing_on_hover_text(tr!("prefs.plugins_advanced_limits_tip"));
         crate::scenario::publish_target("prefs:plugins:advanced_limits", advanced.rect);
         if was_expanded && !app.preferences.plugin_limits_expanded {
             // Do not leave a hidden, unfinished fuel or memory change pending for Apply.
@@ -1280,7 +1281,8 @@ pub(crate) fn effects_on(app: &mut SolveApp, ui: &mut egui::Ui) {
         );
         let mut still_on = true;
         crate::ui_kit::row(ui, &label, |ui| {
-            let switch = crate::ui_kit::theme_option_switch(ui, &label, &mut still_on);
+            let switch = crate::ui_kit::theme_option_switch(ui, &label, &mut still_on)
+                .backing_on_hover_text(solidcraft_ui_text::tr_by_id("prefs.plugin_effect_tip"));
             crate::scenario::publish_target(&format!("prefs:plugin_effect:{kind}"), switch.rect);
         });
         if !still_on {
