@@ -1456,6 +1456,54 @@ fn a_cones_side_broken_through_by_a_hole_past_its_seam_shells_to_its_closed_form
     );
 }
 
+/// solidcraft#32230: a block a 60 x 40 x 25 (times `s`) with a hole r 5 down through it, its
+/// axis g short of 11 s from the face x = 0, shelled 3 s inward with its top open. The wall round
+/// the hole reaches r 8 s, g past the side's offset x = 3 s: the floor's offset has two loops,
+/// the sides' and the tube's, which cross at two points 2 sqrt(16 u - u²) s apart (u = g / s) at
+/// the angle θ = atan(sqrt(16 u - u²) / (8 - u)), 0.13° at s = 1, g = 2e-5 and 0.09° at
+/// s = 1000, g = 0.01 (the issue's two recipes). Both were refused as walls that touch.
+///
+/// The cavity is the box [3, 57] x [3, 37] x [3, 25] less the tube's disc, of which the segment
+/// past x = 3 is in the cavity's side wall anyway: the disc's part in the cavity is
+/// 64 π - (64 θ - (8 - u) sqrt(16 u - u²)), all times s². The solid has the block's bottom and
+/// four sides, its top ring (round the cavity's rim and the hole's circle), the hole, the
+/// cavity's floor, its sides x = 57, y = 3 and y = 37, its side x = 3 in two pieces either side
+/// of the tube and the tube; the hole and the tube have three faces in all with their seam at
+/// +X: 15 faces, 36 edges, 24 vertices (V - E + F - (L - F) = 0 with the two faces of more
+/// than one loop, genus 1), as at an overlap of 0.0004, crossed at 0.57°, which builds.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle and face picks, not ops geometry
+fn a_holes_wall_crossing_the_side_wall_at_a_shallow_angle_shells_to_its_closed_form() {
+    all_fixes();
+    for (s, g) in [(1.0, 2e-5), (1000.0, 0.01)] {
+        let block = make_box([0.0; 3], [60.0 * s, 40.0 * s, 25.0 * s]).unwrap();
+        let hole = make_cylinder([11.0 * s - g, 20.0 * s, 0.0], 5.0 * s, 25.0 * s).unwrap();
+        let body = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&body);
+        let top = face(&body, &o, |bx| {
+            (bx.min().z - 25.0 * s).abs() < 1e-9 * s && (bx.max().z - 25.0 * s).abs() < 1e-9 * s
+        });
+        shell(&body, &o, &[top], -3.0 * s).unwrap();
+        assert_eq!(body.counts().unwrap(), [15, 36, 24], "scale {s}");
+        assert!(body.is_manifold_solid().unwrap(), "scale {s}");
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "scale {s}: {}", report.text);
+        let u = g / s;
+        let h = det::sqrt(16.0 * u - u * u);
+        let theta = det::atan2(h, 8.0 - u);
+        let disc = 64.0 * PI - (64.0 * theta - (8.0 - u) * h);
+        let solid = 60.0 * 40.0 * 25.0 - 25.0 * PI * 25.0 - 22.0 * (54.0 * 34.0 - disc);
+        let expected = solid * s * s * s;
+        let v = volume(&body);
+        assert!(
+            rel(v, expected) < 1e-9,
+            "scale {s}: {v:.17} vs {expected:.17}"
+        );
+    }
+}
+
 /// solidcraft#31827: a pointed cone 100 high or higher could not be shelled (99.9 built). The
 /// cavity of a cone of radius R and height h shelled by t is the cone's own shape, its side
 /// t √(R² + h²) / R lower along the axis and its bottom, where that is closed, t higher: its
