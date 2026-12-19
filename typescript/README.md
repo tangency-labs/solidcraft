@@ -1,5 +1,13 @@
 # solidcraft (TypeScript)
 
+## Edit an existing design
+
+Open a part or assembly in SolidCraft and choose **File → Enable Code**.
+The [editable History guide](HISTORY.md) covers the desktop editor, trusted
+asset bindings, static builds, the headless API and a geometry comparison.
+The [language server](language-server/README.md) provides feedback for
+external editors.
+
 ## TSX profile example
 
 [parity-grip.tsx](examples/parity-grip.tsx) builds a grip through two periodic
@@ -109,8 +117,9 @@ cargo run --locked -p solidcraft --example solid-code-check -- --starter <new-di
 
 ### Optional external file reader
 
-Building a separate TSX file from disk requires two trusted native tools. From
-the repository root, build both from the same revision as the desktop.
+A static History source builds inside the desktop. Building a separate compact
+model file from disk requires two trusted native tools. From the repository
+root, build both from the same revision as the desktop.
 
 ```sh
 cargo build --locked -p solidcraft-cli --bin solidcraft-cli
@@ -130,11 +139,11 @@ and reopen it to check that the source and placement stay together.
 For the headless joint check, set `SOLIDCRAFT_TSX_PANEL=1` and `SOLIDCRAFT_TSX_SHOW=1`. Pass the absolute path to a fresh copy of that example
 to `cargo run --locked -p solidcraft --example solid-code-check -- <path>`.
 
-Desktop edits cover selected numeric defaults, a plate hole diameter and one
-revolute joint on a pair of box components with declared frames. Other designs
-may only support preview. The panel rejects stale or ambiguous edits. Embedded
-source and its verification data must fit in 3,800 bytes of generator metadata.
-Keep the original TSX. The desktop reader has no grant for linked files.
+Compact-mode write-back covers selected numeric defaults, a plate hole diameter
+and one revolute joint on a pair of box components with declared frames. Other
+compact models may only support preview. For general feature editing on an
+attached compact design, export a copy first and use **Replace Source with
+Editable History**. The desktop reader has no grant for external linked files.
 
 ## Optional typed joint references
 
