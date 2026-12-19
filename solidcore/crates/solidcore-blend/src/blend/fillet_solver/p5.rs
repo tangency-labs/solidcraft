@@ -367,12 +367,9 @@ impl FilletSolver {
                 fillets.with_rail_classification(rail, |pseudo, cc| {
                     context.classify(k, target, pseudo, face, cc)
                 })?;
-                if let Some(grid) = solver.solver().grid_end {
-                    resolve_grid_crossing(fillets, rail, grid)?;
-                }
-                join_intervals_on_face(fillets, rail)?;
-                if let Some(grid) = solver.solver().grid_end {
-                    resolve_vertex_crossing(k, target, fillets, rail, face, grid)?;
+                match solver.solver().grid_end {
+                    Some(grid) => resolve_grid_crossings(k, target, fillets, rail, face, grid)?,
+                    None => join_intervals_on_face(fillets, rail)?,
                 }
                 finish_classification(
                     solver,
@@ -637,8 +634,10 @@ fn resolve_vertex_crossing(
 }
 
 fn resolve_grid_crossing(
+    target: &Brep,
     fillets: &mut FilletBrep,
     rail: EdgeId,
+    face: crate::topology::FaceId,
     grid: crate::topology::VertexId,
 ) -> Result<()> {
     // At a shallow crossing the classifier reports a vertex touch,
@@ -646,7 +645,12 @@ fn resolve_grid_crossing(
     // pending Join starts on the continuation. Keep the crossing,
     // not the earlier closest approach to the vertex. Only the three
     // intervals at the Join's end are read: the rail can leave its
-    // face again toward its other end.
+    // face again toward its other end. The classifier names any edge
+    // of the face, and the rollover walk reads tangency and convexity
+    // off the edge the crossing names: the stretch and the crossing
+    // must both be on the Join's boundary with its continuation
+    // ([`grid_boundary`]). A crossing of another edge at the grid is
+    // left as classified.
     for (index, v) in [
         edge::start_vertex(fillets.brep(), rail)?,
         edge::end_vertex(fillets.brep(), rail)?,
@@ -655,9 +659,10 @@ fn resolve_grid_crossing(
     .enumerate()
     {
         let Some(v) = v else { continue };
-        if !fillets.fillet_vertex(v)?.awaits_grid_rollover {
+        let Some(boundary) = grid_boundary(target, face, grid, fillets.fillet_vertex(v)?)? else {
             continue;
-        }
+        };
+        let boundary = Some(EntityRef::Edge(boundary));
         let cc = fillets
             .fillet_edge_mut(rail)?
             .curve_class
@@ -687,7 +692,18 @@ fn resolve_grid_crossing(
                 .transpose()?
                 == Some(EntityRef::Vertex(grid))
             && mid.mid.point_class() == PointClassType::Edge
+            && mid
+                .mid
+                .object()
+                .map(FilletClassObject::target_entity)
+                .transpose()?
+                == boundary
             && cross.point_class() == PointClassType::Edge
+            && cross
+                .object()
+                .map(FilletClassObject::target_entity)
+                .transpose()?
+                == boundary
             && cc.at(inner)?.mid.point_class() == PointClassType::Face
         {
             cc.connect_intervals(middle, side, false)?;
@@ -695,6 +711,26 @@ fn resolve_grid_crossing(
         }
     }
     Ok(())
+}
+
+/// At a grid end, the classification the rollover acts on: a shallow crossing's touch of
+/// the grid vertex replaced by its crossing of the edge to the Join's continuation
+/// ([`resolve_grid_crossing`]; one of any other edge is left as classified), the rail's
+/// intervals on its face joined ([`join_intervals_on_face`]), and a touch that stands for a
+/// crossing outside the vertex's zone solved for ([`resolve_vertex_crossing`]).
+/// `TestRollOver` and the fit check both classify a grid round's rail through it, so the
+/// fit judges the crossing the rollover recovers, not the touch.
+fn resolve_grid_crossings(
+    k: &Kernel,
+    target: &Brep,
+    fillets: &mut FilletBrep,
+    rail: EdgeId,
+    face: crate::topology::FaceId,
+    grid: crate::topology::VertexId,
+) -> Result<()> {
+    resolve_grid_crossing(target, fillets, rail, face, grid)?;
+    join_intervals_on_face(fillets, rail)?;
+    resolve_vertex_crossing(k, target, fillets, rail, face, grid)
 }
 
 /// WR-301 (#485): the rail leaves its face only where it runs outside it. Neighbouring
@@ -844,35 +880,20 @@ fn squeeze_rail(
         .size();
     let mut small = Vec::new();
     if count > 1 {
+        // Never remove the only interval on the support when the crossing and end still
+        // resolve separately. Decided on both intervals as classified, before either end
+        // is squeezed: the short one off the support, squeezed first, would leave this
+        // one alone and unprotected, and the classification empty after it.
+        let kept = if on_grid && count == 2 {
+            sole_support_interval(k, fillets, rail, tolerance)?
+        } else {
+            None
+        };
         for index in (0..count).rev() {
-            let interval = fillets
-                .fillet_edge(rail)?
-                .curve_class()
-                .ok_or_else(|| SolidError::blend_null_defect(OP, SQUEEZE_CLASSIFIED))?
-                .sub_interval(index)?;
-            let curve = edge::curve(fillets.brep(), rail)?.ok_or_else(|| {
-                SolidError::blend_null_defect(
-                    OP,
-                    "the squeeze found no curve on the rail: `test_roll_over` read the rail's \
-                     curve before it classified the rail, and nothing since removes it",
-                )
-            })?;
-            let start = curve.evaluate_point(k, interval.min())?;
-            let end = curve.evaluate_point(k, interval.max())?;
-            // Never remove the only remaining interval on the support
-            // when the crossing and end still resolve separately.
-            if on_grid && count == 2 && start.distance(end) > tolerance {
-                let cc = fillets
-                    .fillet_edge(rail)?
-                    .curve_class()
-                    .ok_or_else(|| SolidError::blend_null_defect(OP, SQUEEZE_CLASSIFIED))?;
-                if cc.size() == 2
-                    && cc.at(index)?.mid.point_class() != PointClassType::Unknown
-                    && cc.at(1 - index)?.mid.point_class() == PointClassType::Unknown
-                {
-                    continue;
-                }
+            if kept == Some(index) {
+                continue;
             }
+            let (start, end) = interval_ends(k, fillets, rail, index)?;
             if start.distance(end) > 50.0 * tolerance {
                 continue;
             }
@@ -901,6 +922,58 @@ fn squeeze_rail(
         }
     }
     Ok(small)
+}
+
+/// The rail's points at the ends of its classification's interval `index`.
+fn interval_ends(
+    k: &Kernel,
+    fillets: &FilletBrep,
+    rail: EdgeId,
+    index: usize,
+) -> Result<(crate::math::Point3, crate::math::Point3)> {
+    let interval = fillets
+        .fillet_edge(rail)?
+        .curve_class()
+        .ok_or_else(|| SolidError::blend_null_defect(OP, SQUEEZE_CLASSIFIED))?
+        .sub_interval(index)?;
+    let curve = edge::curve(fillets.brep(), rail)?.ok_or_else(|| {
+        SolidError::blend_null_defect(
+            OP,
+            "the squeeze found no curve on the rail: `test_roll_over` read the rail's \
+             curve before it classified the rail, and nothing since removes it",
+        )
+    })?;
+    Ok((
+        curve.evaluate_point(k, interval.min())?,
+        curve.evaluate_point(k, interval.max())?,
+    ))
+}
+
+/// Of a rail classified as two intervals, the one on its support where the other is off
+/// it (`Unknown`) and its ends lie more than `tolerance` apart: the crossing and the end
+/// resolve separately. `None` for any other classification.
+fn sole_support_interval(
+    k: &Kernel,
+    fillets: &FilletBrep,
+    rail: EdgeId,
+    tolerance: f64,
+) -> Result<Option<usize>> {
+    let cc = fillets
+        .fillet_edge(rail)?
+        .curve_class()
+        .ok_or_else(|| SolidError::blend_null_defect(OP, SQUEEZE_CLASSIFIED))?;
+    if cc.size() != 2 {
+        return Ok(None);
+    }
+    let off =
+        |i: usize| -> Result<bool> { Ok(cc.at(i)?.mid.point_class() == PointClassType::Unknown) };
+    let index = match (off(0)?, off(1)?) {
+        (false, true) => 0,
+        (true, false) => 1,
+        _ => return Ok(None),
+    };
+    let (start, end) = interval_ends(k, fillets, rail, index)?;
+    Ok((start.distance(end) > tolerance).then_some(index))
 }
 
 #[cfg(test)]
@@ -1173,6 +1246,59 @@ mod tests {
         }
     }
 
+    /// A terminal residue is an interval off the face. With both intervals on the face, the
+    /// short one between the grid vertex and the split classified as that vertex is none,
+    /// though its neighbour is on the face and it lies within the zone. The rail runs along
+    /// x from 0 to 1, split a quarter of the part tolerance from the grid at its start or, in
+    /// the other order, at its end. Control: the same short interval off the face is exempt.
+    #[test]
+    fn an_interval_on_the_face_is_never_a_terminal_residue() {
+        use crate::blend::fillet_classification::FilletBody;
+        let k = Kernel::default();
+        let mut target = Brep::new();
+        let tol = target.tolerance();
+        let grids = [
+            target.add_vertex(Vec3::ZERO).unwrap(),
+            target.add_vertex(Vec3::X).unwrap(),
+        ];
+        let rail: crate::curve::curve::Curve =
+            crate::curve::line::Line::from_points(Vec3::ZERO, Vec3::X, 3).into();
+        let face = FilletClassObject::Topology(
+            FilletBody::Target,
+            EntityRef::Face(crate::topology::FaceId::from_index(0)),
+        );
+        for at_end in [false, true] {
+            let j = usize::from(at_end);
+            let grid = grids[j];
+            let vertex = FilletClassObject::Topology(FilletBody::Target, EntityRef::Vertex(grid));
+            let cut = if at_end { 1.0 - 0.25 * tol } else { 0.25 * tol };
+            // interval `j`, at the grid, on the face (`on`) or off it; the other on it
+            let exempt = |on: bool| {
+                let mut cc = CurveClassification::<FilletClassObject>::new(&k);
+                cc.set_size(&k, 2).unwrap();
+                for (i, (a, b)) in [(0.0, cut), (cut, 1.0)].into_iter().enumerate() {
+                    let ivl = cc.at_mut(i).unwrap();
+                    ivl.interval.set_min_max(a, b).unwrap();
+                    if on || i != j {
+                        ivl.mid.set_class_object(PointClassType::Face, Some(face));
+                    }
+                }
+                let ivl = cc.at_mut(0).unwrap();
+                ivl.end
+                    .set_class_object(PointClassType::Vertex, Some(vertex));
+                let ivl = cc.at_mut(1).unwrap();
+                ivl.start
+                    .set_class_object(PointClassType::Vertex, Some(vertex));
+                let intervals = cc.intervals().to_vec();
+                rails_fit::grid_end_residue(&k, &target, &rail, &intervals, j, grid).unwrap()
+            };
+            // control: off the face, exempt
+            assert!(exempt(false), "at_end {at_end}");
+            // on the face, beside another on it: no residue
+            assert!(!exempt(true), "at_end {at_end}");
+        }
+    }
+
     /// A terminal residue is exempt only where its whole interval is proved within the part
     /// tolerance of the grid vertex. In units of the tolerance, the grid at the origin, a
     /// residue from (0, 0.85) through (0.1, 1.2) to (0.2, 0.85) has both ends inside and is
@@ -1249,6 +1375,154 @@ mod tests {
             assert!(!exempt(1.2), "at_end {at_end}");
             // control: wholly inside the zone, exempt
             assert!(exempt(0.9), "at_end {at_end}");
+        }
+    }
+
+    /// A curved terminal residue wholly inside the grid's zone is exempt only where its arc
+    /// length, not its chord, is within the part tolerance. In units of the tolerance, the
+    /// rail is a B-spline arc of radius 0.7 about the grid vertex through 176 degrees in four
+    /// equal spans, its control points within 0.8 of the grid. A residue of one span (0.54
+    /// long) is exempt; one of two spans (1.08 long, its chord 0.97) is not. The residue is
+    /// at the arc's start or its end.
+    #[test]
+    fn a_curved_terminal_residue_is_exempt_only_when_its_arc_is_short() {
+        use crate::blend::fillet_classification::FilletBody;
+        use crate::curve::curve::Curve;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::p1::NurbCircleParam;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        let k = Kernel::default();
+        let mut target = Brep::new();
+        let tol = target.tolerance();
+        let grid = target.add_vertex(Vec3::ZERO).unwrap();
+        let at_grid = FilletClassObject::Topology(FilletBody::Target, EntityRef::Vertex(grid));
+        // a class set with no object reads as Unknown: the face interval names its face
+        let face = FilletClassObject::Topology(
+            FilletBody::Target,
+            EntityRef::Face(crate::topology::FaceId::from_index(0)),
+        );
+        let arc = BSplineCurve::create_circle_segment_min_arcs(
+            3,
+            &Axis2Placement::IDENTITY,
+            0.7 * tol,
+            0.0,
+            176.0,
+            NurbCircleParam::Quadratic,
+            4,
+        )
+        .unwrap();
+        let (knots, _) = arc.knots(None).unwrap();
+        assert_eq!(knots.len(), 5);
+        let rail = Curve::from(arc);
+        for at_end in [false, true] {
+            let j = usize::from(at_end);
+            for (spans, exempt) in [(1, true), (2, false)] {
+                let cut = knots[if at_end { 4 - spans } else { spans }];
+                let mut cc = CurveClassification::<FilletClassObject>::new(&k);
+                cc.set_size(&k, 2).unwrap();
+                for (i, (a, b)) in [(knots[0], cut), (cut, knots[4])].into_iter().enumerate() {
+                    let ivl = cc.at_mut(i).unwrap();
+                    ivl.interval.set_min_max(a, b).unwrap();
+                    if i != j {
+                        ivl.mid.set_class_object(PointClassType::Face, Some(face));
+                    }
+                }
+                let ivl = cc.at_mut(0).unwrap();
+                ivl.end
+                    .set_class_object(PointClassType::Vertex, Some(at_grid));
+                let ivl = cc.at_mut(1).unwrap();
+                ivl.start
+                    .set_class_object(PointClassType::Vertex, Some(at_grid));
+                let intervals = cc.intervals().to_vec();
+                let residue = intervals[j].interval;
+                // wholly inside the zone, and its chord within the tolerance
+                for (q, _) in rail.piece_hull_points(&residue).unwrap() {
+                    assert!(q.length() < 0.8 * tol);
+                }
+                let ends = [residue.min(), residue.max()];
+                let [from, to] = ends.map(|t| rail.evaluate_point(&k, t).unwrap());
+                assert!(from.distance(to) < tol);
+                let length = rail.length(&k, &residue, crate::math::EFF_ZERO).unwrap();
+                assert_eq!(
+                    length <= tol,
+                    exempt,
+                    "at_end {at_end}, {spans} spans: {length}"
+                );
+                assert_eq!(
+                    rails_fit::grid_end_residue(&k, &target, &rail, &intervals, j, grid).unwrap(),
+                    exempt,
+                    "at_end {at_end}, {spans} spans"
+                );
+            }
+        }
+    }
+
+    /// A grid residue at an end of a closed rail of an open edge whose first and last
+    /// intervals are both off its face is not skipped: the two are one run across the rail's
+    /// seam, judged at its last interval, which the skip would leave unjudged. Controls: the
+    /// same residue on an open rail, or on a closed rail on its face at its other end, is
+    /// terminal and skipped; a solver with no grid skips nothing. The rail runs along x from 0
+    /// to 1, off its face to the middle, with a residue a quarter of the tolerance long at
+    /// its end (the grid at x = 1) or, mirrored, at its start (the grid at the origin).
+    #[test]
+    fn a_grid_residue_in_a_closed_rails_run_across_its_seam_is_not_skipped() {
+        use crate::blend::fillet_classification::FilletBody;
+        use crate::intersect::curve_class::p1::CurveInterval;
+        let k = Kernel::default();
+        let mut target = Brep::new();
+        let tol = target.tolerance();
+        let grid_x = target.add_vertex(Vec3::X).unwrap();
+        let grid_o = target.add_vertex(Vec3::ZERO).unwrap();
+        let rail: crate::curve::curve::Curve =
+            crate::curve::line::Line::from_points(Vec3::ZERO, Vec3::X, 3).into();
+        // a class set with no object reads as Unknown: the face interval names its face
+        let face = FilletClassObject::Topology(
+            FilletBody::Target,
+            EntityRef::Face(crate::topology::FaceId::from_index(0)),
+        );
+        // intervals `(from, to, on the face)`; boundary `touch` is at the grid vertex
+        let classified = |pieces: [(f64, f64, bool); 3], touch: usize, grid| {
+            let at_grid = FilletClassObject::Topology(FilletBody::Target, EntityRef::Vertex(grid));
+            let mut cc = CurveClassification::<FilletClassObject>::new(&k);
+            cc.set_size(&k, 3).unwrap();
+            for (i, (a, b, on_face)) in pieces.into_iter().enumerate() {
+                let ivl = cc.at_mut(i).unwrap();
+                ivl.interval.set_min_max(a, b).unwrap();
+                if on_face {
+                    ivl.mid.set_class_object(PointClassType::Face, Some(face));
+                }
+                if i + 1 == touch {
+                    ivl.end
+                        .set_class_object(PointClassType::Vertex, Some(at_grid));
+                }
+                if i == touch {
+                    ivl.start
+                        .set_class_object(PointClassType::Vertex, Some(at_grid));
+                }
+            }
+            cc.intervals().to_vec()
+        };
+        let (h, r) = (0.5, 0.25 * tol);
+        let e = 1.0 - r;
+        let ends = classified([(0.0, h, false), (h, e, true), (e, 1.0, false)], 2, grid_x);
+        let starts = classified([(0.0, r, false), (r, h, true), (h, 1.0, false)], 1, grid_o);
+        for (intervals, j, grid) in [(ends, 2, grid_x), (starts, 0, grid_o)] {
+            let skips = |intervals: &[CurveInterval<FilletClassObject>], grid, closed_rail| {
+                rails_fit::skips_grid_residue(&k, &target, &rail, intervals, j, grid, closed_rail)
+                    .unwrap()
+            };
+            // control: on an open rail the residue is terminal
+            assert!(skips(&intervals, Some(grid), false), "residue {j}");
+            // a closed rail's run across its seam is judged whole
+            assert!(!skips(&intervals, Some(grid), true), "residue {j}");
+            // no grid, no residue
+            assert!(!skips(&intervals, None, false), "residue {j}");
+            // control: a closed rail on its face at its other end
+            let mut on_face = intervals.clone();
+            on_face[2 - j]
+                .mid
+                .set_class_object(PointClassType::Face, Some(face));
+            assert!(skips(&on_face, Some(grid), true), "residue {j}");
         }
     }
 }

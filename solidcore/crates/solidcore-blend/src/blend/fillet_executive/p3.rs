@@ -3569,7 +3569,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 end_fit = access.geometry_end_sections_fit(k, solver, self)?.0;
             }
             let bounded_cliff = continued && judged.fit && end_fit;
-            unbounded_overflow |= !(bounded_cliff && judged.across_cliff_join);
+            unbounded_overflow |= !(bounded_cliff
+                && (judged.across_cliff_join
+                    || (judged.concave_overflow_trim && !self.roll_over_pass)));
             let crashes = !bounded_cliff
                 && adds_material
                 && judged.into_material
@@ -3615,7 +3617,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             concave = true;
         }
         // whether the other blends add material (concave), when one overflows other than
-        // across a cliff join's rim
+        // across a cliff join's rim or a bounded concave-rim trim
         let mut index = 0;
         while overflow
             && unbounded_overflow
@@ -4258,10 +4260,11 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     /// failed, so no blend that builds is refused; a failure already refused with its own
     /// reason, a cancelled call, a blend with no such rail or with no size named keeps
     /// `failed`, and so does a failure noted elsewhere than on the edge of a blend whose
-    /// rail passes that far end only to within the tolerance ([`EndRun::clear`]).
+    /// rail passes that far end only to within the tolerance ([`EndRun::clear`]). A refusal
+    /// keeps `failed` as its cause.
     ///
     /// # Errors
-    /// The refusal, or `failed`; those of the sizing.
+    /// The refusal, caused by `failed`, or `failed`; those of the sizing.
     fn refuse_end_run_not_built(
         &mut self,
         k: &mut Kernel,
@@ -4336,7 +4339,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                 self.error.location = Some(at);
                 self.error.no_room_without_site = false;
             }
-            return refused;
+            // the failure it replaces (a grid Join's refusal among them) is kept as its cause
+            return refused.map_err(|refusal| keeping_cause(refusal, failed));
         }
         Err(failed)
     }
@@ -4579,7 +4583,10 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         Ok(())
     }
 
-    /// Trim every solver's rails after all corner boundary geometry is complete.
+    /// Trim every solver's rails after the initial corner-edge pass
+    /// ([`Self::calculate_corner_edges`]). A grid Join that pass left waiting for its rollover
+    /// has its vertex processed, so its rails are trimmed to it here; its edges come from the
+    /// repair after [`Self::classify_solver_rails`], or the Join is refused there.
     ///
     /// # Errors
     /// Native trim failure metadata or genuine missing dependencies.
@@ -4672,13 +4679,15 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
     }
 
     /// Classify all retained solver rails, then repair adjusted corners in order.
-    /// Disabled classification performs no solver or corner operations.
+    /// Disabled classification (or a cliff overflow) skips the solvers' rollover and the
+    /// adjusted corners' repair, but not the check of every corner for a grid Join still
+    /// waiting for its rollover.
     ///
     /// # Errors
-    /// Genuine missing capabilities propagate; ordinary operation failures retain
-    /// the native solver/corner failure metadata and every completed mutation. A grid
-    /// Join whose rollover never came, whether or not the rollover ran, is the corner's
-    /// failure, caused by [`BlendFailure::JoinBlendsRollOffSection`].
+    /// Genuine missing capabilities and a cancellation propagate; ordinary operation
+    /// failures retain the native solver/corner failure metadata and every completed
+    /// mutation. A grid Join whose rollover never came, whether or not the rollover ran,
+    /// is the corner's failure, caused by [`BlendFailure::JoinBlendsRollOffSection`].
     pub fn classify_solver_rails(
         &mut self,
         k: &mut Kernel,
@@ -4725,6 +4734,9 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         // corners' pass and the faces, never built as if its rollover had come.
         let mut index = 0;
         while let Some(corner) = self.corners.get(index).copied() {
+            // with no rollover run, no solver's poll precedes this: a cancellation is not
+            // noted as the Join's refusal
+            k.check_cancelled(OP)?;
             index += 1;
             if access.rails_corner_awaits_rollover(corner)? {
                 self.corner_vertex_failure(

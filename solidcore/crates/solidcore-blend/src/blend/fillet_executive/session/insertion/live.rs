@@ -1335,4 +1335,145 @@ mod tests {
             Ok(())
         });
     }
+
+    /// A merge can delete the grid vertex a round recorded: the squeeze of
+    /// `MergeCurveClasses` combines it, through the live intersector, into a coincident
+    /// vertex. The round's insertion then merges its rails and builds the same target as
+    /// with its grid live, where it stopped at the deleted vertex with `NotFound`.
+    #[test]
+    fn a_rounds_insertion_runs_on_after_a_merge_deleted_its_grid_vertex() {
+        use crate::boolean::topology_intersector::p2::IntersectorBrepP2;
+        let insert = |delete: bool| {
+            with_first_rail(|live, pseudo, target, (_, face, _)| {
+                let g = FilletGeomId(0);
+                let id = pseudo.geom(g)?.fillet_solver().unwrap();
+                let mut solver = live.solvers[id.0 as usize].as_ref().unwrap().base().clone();
+                // a vertex of the rail's face off the filleted edge, as a grid is
+                let ends = [solver.vertex(target, 0)?, solver.vertex(target, 1)?];
+                let grid = crate::topology::face::p4::vertices(target, face, None, false, None)?
+                    .into_iter()
+                    .find(|&v| !ends.contains(&Some(v)))
+                    .unwrap();
+                solver.grid_end = Some(grid);
+                if delete {
+                    let at = target.vertex(grid)?.point;
+                    let on_target =
+                        |v| FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(v));
+                    live.with_geometry(pseudo, target, |k, _, geometry| {
+                        let survivor = geometry
+                            .with_edit(InsertionBody::Target, |body, _| body.add_vertex(at))?;
+                        geometry.brep_combine_coincident_vertices(
+                            k,
+                            FilletObject::Body(FilletBody::Target),
+                            on_target(survivor),
+                            on_target(grid),
+                        )
+                    })?;
+                    assert!(target.vertices().get(grid).is_none());
+                }
+                let before = counts(target);
+                pseudo.insert_intersection_topology_with_context(g, &solver, target, live)?;
+                Ok((before, counts(target)))
+            })
+        };
+        // control: the grid live
+        let (live_before, live_after) = insert(false);
+        assert_ne!(live_after, live_before);
+        // failure: the grid deleted before the round's first rail
+        let (deleted_before, deleted_after) = insert(true);
+        assert_eq!(deleted_before, live_before);
+        assert_eq!(deleted_after, live_after);
+    }
+
+    /// Through the imprint, a rail held to the grid's contact zone leaves the grid vertex
+    /// it passes as it was. A chord crosses one edge of a corner of the rail's face, 5° off
+    /// square and leaning away from the corner's other edge, passes the corner past the
+    /// query's reach of it and within the curve's, and runs on across the face. Merged
+    /// under the query naming the corner, the crossing is a vertex of its own, the hit at
+    /// the other edge's end (the corner) is dropped and leaves that edge whole, and the
+    /// corner keeps its point and tolerance. Merged with no query, the corner takes the
+    /// chord's contact and is moved or grown.
+    #[test]
+    fn a_grid_query_keeps_the_grid_vertex_through_the_imprint_of_a_passing_rail() {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        for query in [true, false] {
+            with_first_rail(|live, pseudo, target, (rail, face, managed)| {
+                let own = live.managed_edge_tolerance(managed)?;
+                let held = FilletSolver::grid_contact_tol(own);
+                let grid = face_vertex(target, face);
+                let sides = crate::topology::vertex::edges(target, grid, Some(face))?;
+                assert_eq!(sides.len(), 2, "fixture: a corner of two edges");
+                let before = (target.vertex(grid)?.point, target.vertex(grid)?.tolerance);
+                let corner = before.0;
+                let mut edges_zone = 0.0_f64;
+                // each side's far vertex, the unit direction it leaves the corner along and
+                // its length
+                let mut far = Vec::new();
+                for &side in &sides {
+                    edges_zone = edges_zone.max(target.edge(side)?.tolerance);
+                    let (start, end) = crate::topology::edge::start_end_vertices(target, side)?;
+                    let v = if start == Some(grid) { end } else { start }.unwrap();
+                    let along = target.vertex(v)?.point - corner;
+                    far.push((v, along * (1.0 / along.length()), along.length()));
+                }
+                let (passed_end, away, length) = (far[1].0, [far[0].1, far[1].1], far[1].2);
+                assert!(
+                    away[0].dot(away[1]).abs() < 1e-9,
+                    "fixture: a square corner"
+                );
+                let query_reach = held + before.1.max(edges_zone);
+                let curve_reach = own + before.1.min(edges_zone);
+                assert!(
+                    held < own && query_reach < curve_reach,
+                    "fixture: the query's reach of the corner is short of the curve's: \
+                     {own} {edges_zone}"
+                );
+                let nearest = 0.5 * (query_reach + curve_reach);
+                let (sin, cos) = crate::math::det::sin_cos(85.0_f64.to_radians());
+                let cross = corner + away[0] * (nearest / sin);
+                let lean = away[0] * cos + away[1] * sin;
+                // from outside the face past the corner, across the face and out past the
+                // edge opposite the crossed one
+                let chord = Curve::from(BSplineCurve::create_line_segment(
+                    3,
+                    cross - lean,
+                    cross + lean * (length / sin + 1.0),
+                )?);
+                let span = chord.natural_interval();
+                crate::blend::fillet_geom::p4::set_edge_curve(
+                    pseudo.brep_mut(),
+                    rail,
+                    Some(chord),
+                )?;
+                crate::topology::edge::set_interval(pseudo.brep_mut(), rail, &span)?;
+                let named = query.then_some((grid, held));
+                let mut deleted = Vec::new();
+                live.merge_curve(pseudo, target, face, named, rail, managed, &mut deleted)?;
+                let after = (target.vertex(grid)?.point, target.vertex(grid)?.tolerance);
+                if !query {
+                    // control: the corner takes the chord's contact
+                    assert_ne!(after, before);
+                    return Ok(());
+                }
+                // the probe: the corner as it was, the passed edge whole from it, and the
+                // crossing a vertex of its own
+                assert_eq!(after, before);
+                let (start, end) = crate::topology::edge::start_end_vertices(target, sides[1])?;
+                let ends = [start, end];
+                assert!(
+                    ends.contains(&Some(grid)) && ends.contains(&Some(passed_end)),
+                    "the passed edge was split: {ends:?}"
+                );
+                let mut at_crossing = 0;
+                for v in crate::topology::brep::p1::vertices(target, None)? {
+                    if v != grid && target.vertex(v)?.point.distance(cross) < own {
+                        at_crossing += 1;
+                    }
+                }
+                assert_eq!(at_crossing, 1, "the crossing is a vertex of its own");
+                Ok(())
+            });
+        }
+    }
 }

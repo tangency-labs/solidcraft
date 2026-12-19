@@ -296,7 +296,13 @@ fn grid_merge_tolerance(
     else {
         return Ok(None);
     };
-    let zone = vertex::tolerance(target, grid)?;
+    // An earlier merge can delete the grid vertex: `MergeCurveClasses` squeezes a
+    // target vertex it mated before into the one a later contact names. A contact
+    // query holds only the live vertex it names (`vertex_contact_zone` matches it by
+    // identity), so a deleted grid leaves no contact to refine.
+    let Some(zone) = target.vertices().get(grid).map(|v| v.tolerance) else {
+        return Ok(None);
+    };
     if zone > target.tolerance() || !vertex::faces(target, grid)?.contains(&face) {
         return Ok(None);
     }
@@ -3854,5 +3860,127 @@ mod tests {
         assert_eq!(zone(&solver, apart, &passing), managed);
         solver.trace_across_grid = true;
         assert_eq!(zone(&solver, face, &passing), managed);
+    }
+
+    /// A merge can delete the grid vertex: the squeeze of `MergeCurveClasses` combines a
+    /// target vertex it mated before into a coincident one (`combine_coincident_vertices`).
+    /// A rail refined while the grid was live then has no grid contact to refine, where the
+    /// lookup of the deleted vertex failed with `NotFound`.
+    #[test]
+    fn a_grid_vertex_a_merge_deleted_refines_no_later_rail() {
+        let mut k = kernel();
+        let mut target =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+                .unwrap();
+        let face = target.face_list()[0];
+        let grid = target
+            .vertices()
+            .ids()
+            .find(|&v| vertex::faces(&target, v).unwrap().contains(&face))
+            .unwrap();
+        let at = vertex::point(&target, grid).unwrap();
+        let managed = 1e-3;
+        let reach = vertex::tolerance(&target, grid).unwrap() + managed;
+        let end = |x: f64| Point3::new(at.x + x, at.y + 0.5 * reach, at.z);
+        let passing = Curve::from(
+            BSplineCurve::create_line_segment(3, end(-2.0 * reach), end(2.0 * reach)).unwrap(),
+        );
+        let mut solver = FilletSolver::new(1e-6, 1e-3, 1e-3);
+        solver.grid_end = Some(grid);
+        // control: the live grid refines the rail's contact with it
+        assert_eq!(
+            grid_merge_tolerance(&k, &target, &solver, face, &passing, managed).unwrap(),
+            Some((grid, FilletSolver::grid_contact_tol(managed)))
+        );
+        // the squeeze: a coincident vertex takes the grid's uses, the grid is deleted
+        let survivor = target.add_vertex(at).unwrap();
+        target.set_editing_enabled(true);
+        let mut deleted_edge = None;
+        crate::topology::brep::p5::combine_coincident_vertices(
+            &mut k,
+            &mut target,
+            survivor,
+            grid,
+            &mut deleted_edge,
+        )
+        .unwrap();
+        assert!(target.vertices().get(grid).is_none());
+        assert_eq!(deleted_edge, None);
+        assert!(vertex::faces(&target, survivor).unwrap().contains(&face));
+        // failure: the same rail, on the same face, after the grid is deleted
+        assert_eq!(
+            grid_merge_tolerance(&k, &target, &solver, face, &passing, managed).unwrap(),
+            None
+        );
+    }
+
+    /// The grid query is what the merge is given (`merge_curve`'s `grid`), and the merge
+    /// holds the named vertex's contacts to it only where it is `Some`: an excluded rail is
+    /// given no query at all, not one at the managed tolerance. A rail passing the grid
+    /// vertex on its face with both ends apart is given that vertex and a quarter of the
+    /// managed tolerance. Excluded: no grid end; the rail's start, or its end, in the
+    /// vertex's zone; a face apart from the vertex; a Join continued across the grid; a
+    /// trace across it; a vertex zone past the body's tolerance.
+    #[test]
+    fn grid_merge_query_names_the_grid_only_for_a_rail_passing_it_on_its_face() {
+        use crate::blend::fillet_solver::p1::GridJoin;
+        let mut k = kernel();
+        let mut target =
+            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
+                .unwrap();
+        let face = target.face_list()[0];
+        let grid = target
+            .vertices()
+            .ids()
+            .find(|&v| vertex::faces(&target, v).unwrap().contains(&face))
+            .unwrap();
+        let apart = target
+            .face_list()
+            .iter()
+            .copied()
+            .find(|f| !vertex::faces(&target, grid).unwrap().contains(f))
+            .unwrap();
+        let at = vertex::point(&target, grid).unwrap();
+        let managed = 1e-3;
+        let reach = vertex::tolerance(&target, grid).unwrap() + managed;
+        // along x, half the combined zones beside the vertex
+        let rail = |from: f64, to: f64| {
+            let end = |x: f64| Point3::new(at.x + x, at.y + 0.5 * reach, at.z);
+            Curve::from(BSplineCurve::create_line_segment(3, end(from), end(to)).unwrap())
+        };
+        let passing = rail(-2.0 * reach, 2.0 * reach);
+        let starting = rail(0.0, 2.0 * reach);
+        let ending = rail(-2.0 * reach, 0.0);
+        let query = |target: &Brep, solver: &FilletSolver, face: FaceId, rail: &Curve| {
+            grid_merge_tolerance(&k, target, solver, face, rail, managed).unwrap()
+        };
+        let named = Some((grid, FilletSolver::grid_contact_tol(managed)));
+        assert_eq!(FilletSolver::grid_contact_tol(managed), 0.25 * managed);
+        let mut solver = FilletSolver::new(1e-6, 1e-3, 1e-3);
+        assert_eq!(query(&target, &solver, face, &passing), None);
+        solver.grid_end = Some(grid);
+        // the probe: the passing rail is given the grid vertex and the contact zone whole
+        assert_eq!(query(&target, &solver, face, &passing), named);
+        // controls: either end of the rail at the vertex, and a face apart from it
+        for (excluded, on) in [(&starting, face), (&ending, face), (&passing, apart)] {
+            assert_eq!(query(&target, &solver, on, excluded), None);
+        }
+        solver.grid_join = Some(GridJoin {
+            grid,
+            shared: false,
+            from: EdgeuseId::from_index(0),
+            to: EdgeuseId::from_index(1),
+        });
+        assert_eq!(query(&target, &solver, face, &passing), None);
+        solver.grid_join = None;
+        solver.trace_across_grid = true;
+        assert_eq!(query(&target, &solver, face, &passing), None);
+        solver.trace_across_grid = false;
+        // the solver's state is back: the passing rail is given the grid again
+        assert_eq!(query(&target, &solver, face, &passing), named);
+        let past = target.tolerance() + managed;
+        vertex::set_tolerance(&mut target, grid, past, false, true).unwrap();
+        assert!(vertex::tolerance(&target, grid).unwrap() > target.tolerance());
+        assert_eq!(query(&target, &solver, face, &passing), None);
     }
 }

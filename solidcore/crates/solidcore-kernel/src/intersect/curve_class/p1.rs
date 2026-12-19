@@ -643,7 +643,8 @@ pub struct CurveClassification<O> {
     /// ([`super::p5::insert_solutions_mut`]) or by the fix-up's move of an edge end onto
     /// it ([`super::p3::change_edge_point_class_to_near_vertex`]), takes this source zone
     /// in place of the classification's, and the zone. Every other contact, and finding the
-    /// edge hit, keeps the classification's source zone. A fillet rail's merge holds its
+    /// edge hit, keeps the classification's source zone; so does the point an accepted
+    /// contact stores, which the vertex merge covers. A fillet rail's merge holds its
     /// contact with the grid vertex to the grid's contact budget this way, for one face
     /// query and the merge's fix-up of its classification.
     pub(super) vertex_zone: Option<(O, f64)>,
@@ -1246,8 +1247,21 @@ impl<O: ClassObject> CurveClassification<O> {
 
     /// Not upstream: gives the drop of one vertex its own source zone, or none with
     /// `None` (see the field).
-    pub fn set_vertex_zone(&mut self, zone: Option<(O, f64)>) {
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::InvalidInput`] for a zone that is not finite or is negative (an
+    /// infinite zone would make every contact with the vertex its own); the
+    /// classification keeps the vertex zone it had.
+    pub fn set_vertex_zone(&mut self, zone: Option<(O, f64)>) -> Result<()> {
+        if zone.is_some_and(|(_, z)| !(z.is_finite() && z >= 0.0)) {
+            return Err(SolidError::invalid_input(
+                OP_CC,
+                "a vertex zone must be finite and nonnegative",
+            ));
+        }
         self.vertex_zone = zone;
+        Ok(())
     }
 
     /// Not upstream: whether the classification's face is known to have no seam edge, so
