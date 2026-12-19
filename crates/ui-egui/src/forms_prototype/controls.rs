@@ -204,7 +204,7 @@ pub(super) fn transform_frame(app: &mut SolveApp, ui: &mut egui::Ui) {
         _ => Axis::View,
     };
 }
-/// The choice in the symmetry row that only shows another plane.
+/// The choice in the symmetry row that only shows another plane or a circular symmetry.
 const OTHER_SYMMETRY: usize = 4;
 /// The symmetry row's choice: 0 off, 1 to 3 the Form's own YZ, XZ and XY planes.
 fn symmetry_choice(symmetry: Option<&solidcraft_feature_forms::symmetry::Symmetry>) -> usize {
@@ -212,13 +212,17 @@ fn symmetry_choice(symmetry: Option<&solidcraft_feature_forms::symmetry::Symmetr
 }
 pub(super) fn symmetry(app: &mut SolveApp, ui: &mut egui::Ui) {
     let symmetry = app.session.forms_prototype.as_ref().and_then(|f| f.symmetry.as_ref());
+    let sectors = symmetry.and_then(|s| s.circular).map(|c| c.sectors);
     let current = symmetry_choice(symmetry);
     let mut selected = current;
     let mut labels: Vec<String> = [msg!("forms.prototype.off"), msg!("forms.prototype.yz"), msg!("forms.prototype.xz"), msg!("forms.prototype.xy")]
         .map(|s| app.tr(s).to_owned())
         .into();
     if current == OTHER_SYMMETRY {
-        labels.push(tr!(app, "forms.symmetry.other_plane").to_owned());
+        labels.push(match sectors {
+            Some(sectors) => tr!(app, "forms.circular.current", sectors = &sectors.to_string()),
+            None => tr!(app, "forms.symmetry.other_plane").to_owned(),
+        });
     }
     let label = tr!(app, "forms.prototype.symmetry").to_owned();
     crate::ui_kit::choice_row(ui, &label, "forms_symmetry", &mut selected, &labels.iter().map(String::as_str).collect::<Vec<_>>());
@@ -229,6 +233,11 @@ pub(super) fn symmetry(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::scenario::publish_handle("forms_make_symmetric", r.rect.center());
     if r.clicked() {
         tool_panel::start(app, tool_panel::Mode::MakeSymmetric);
+    }
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.circular.make_circular_button"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_make_circular", r.rect.center());
+    if r.clicked() {
+        tool_panel::start(app, tool_panel::Mode::MakeCircular);
     }
     ui.horizontal(|ui| {
         if crate::ui_kit::button(ui, tr!(app, "forms.prototype.pivot"), crate::ui_kit::Button::Normal).clicked() {
@@ -656,6 +665,8 @@ mod tests {
         // A plane at x = 5 has the YZ normal but is not the Form's YZ plane.
         app.run("form.prototype.make_symmetric", json!({"plane":{"origin":[5,0,0],"normal":[1,0,0]}})).unwrap();
         assert_eq!(app.session.forms_prototype.as_ref().unwrap().symmetry.as_ref().map(|s| (s.axis, s.origin)), Some((0, 5.0)));
+        assert_eq!(choice(&app), OTHER_SYMMETRY);
+        app.run("form.prototype.make_circular", json!({"axis":0,"sectors":2})).unwrap();
         assert_eq!(choice(&app), OTHER_SYMMETRY);
     }
 
