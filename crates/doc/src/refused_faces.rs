@@ -49,8 +49,8 @@ pub(crate) fn of_kernel(doc: &Document, mb: &ModelBody, e: KernelError, head: Re
 
 /// The kernel's facts about a body's faces (`facts`, its answer), or none where it couldn't give
 /// them: the face is then listed and lit by its name alone. A cancelled job's answer
-/// (`cancelled`) is no answer, nor is work the kernel stopped before it answered (out of fuel, a
-/// call made inside another), and a panic the kernel caught is its bug, not a fact it couldn't
+/// (`cancelled`) is no answer, nor is work the kernel stopped before it answered (`Stopped`:
+/// cancelled, or out of fuel), and a panic the kernel caught is its bug, not a fact it couldn't
 /// prove: each goes back as the kernel's error, in place of the refusal.
 fn facts_or_none(facts: Result<Vec<FaceFacts>, KernelError>, cancelled: bool) -> Result<Option<Vec<FaceFacts>>, KernelError> {
     match facts {
@@ -159,13 +159,15 @@ mod tests {
         assert!(matches!(facts_or_none(Ok(one), false), Ok(Some(f)) if f.len() == 1));
     }
 
-    /// Work the kernel stopped before it answered (out of fuel, a call inside another) is no
-    /// answer either: it goes back as the kernel's error, not as a face without facts. A contact
-    /// it couldn't decide is a fact it couldn't prove: the face is named alone.
+    /// Work the kernel stopped before it answered (cancelled, or out of fuel) is no answer either:
+    /// it goes back as the kernel's error, not as a face without facts. A contact it couldn't
+    /// decide is a fact it couldn't prove, and a strip with no area a kind the query doesn't
+    /// make: the face is named alone.
     #[test]
     fn a_stopped_facts_query_is_passed_on_not_read_as_no_facts() {
         let stopped = KernelError::Stopped("pull side: out of fuel".into());
         assert_eq!(facts_or_none(Err(stopped.clone()), false), Err(stopped));
         assert!(matches!(facts_or_none(Err(KernelError::ContactUndecided("pull side: bounds".into())), false), Ok(None)));
+        assert!(matches!(facts_or_none(Err(KernelError::DegenerateStrip { section: 0, curve: 1, column: false }), false), Ok(None)));
     }
 }
