@@ -1067,7 +1067,13 @@ fn past_outlines(sk: &Sketch, drawn: &[(&Profile, bool)], in_profile: &HashSet<&
             continue;
         }
         // The pieces the outlines are cut from: exact, as a spline's or a conic's loop pieces are.
-        for seg in sk.exact_pieces(i) {
+        let pieces = sk.exact_pieces(i);
+        // A curve that ends where it starts (a spline whose last control point is its first) bounds a
+        // region itself, as a periodic one does: it is the outline, with no end running past.
+        if pieces.first().zip(pieces.last()).is_some_and(|(first, last)| first.start().dist(last.end()) <= TOL) {
+            continue;
+        }
+        for seg in pieces {
             let bounds = seg.bounds();
             let mut covered: Vec<(f64, f64)> = outlines
                 .iter()
@@ -3470,6 +3476,28 @@ EOF
                 assert!(near < 0.05, "{cmd} {params}: the end {end:?} is {near} from the file");
             }
         }
+    }
+
+    /// A spline that ends where it starts, though not periodic, is its own outline: the export does
+    /// not draw it a second time as an end running past one.
+    #[test]
+    fn export_draws_a_closed_spline_once() {
+        use super::{drawn_profiles, past_outlines};
+        use std::collections::HashSet;
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.spline.control_point", &json!({"points": [[0, 0], [30, 30], [-30, 30], [0, 0]]})).unwrap();
+        let state = s.model.state();
+        let ss = &state.sketches[0];
+        assert!(!ss.profiles.is_empty(), "the closed spline bounds a region");
+        let drawn = drawn_profiles(&ss.profiles);
+        let mut in_profile = HashSet::new();
+        for prof in &ss.profiles {
+            in_profile.extend(prof.outer_curves.iter().chain(prof.hole_curves.iter().flatten()).map(String::as_str));
+        }
+        assert!(past_outlines(&ss.sketch, &drawn, &in_profile).is_empty());
+        let svg = s.execute("sketch.export_svg", &json!({})).unwrap();
+        assert_eq!(svg["elements"].as_u64(), Some(drawn.len() as u64), "{svg}");
     }
 
     /// Outlines nested two deep and more, and crossing circles in a hole, all reach the file.
