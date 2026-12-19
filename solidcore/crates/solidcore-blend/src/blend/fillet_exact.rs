@@ -2298,11 +2298,17 @@ fn exact_fillet_geom_of_class(
     };
     let conic = generator_type(ops) == Some(FilletSurfaceGeneratorType::Conic);
     if conic {
-        // Setbacks along the faces and along their section rays coincide when
-        // both supports are straight in the section plane: two planes on a line, and on a circle
-        // a plane with a cylinder or a cone around the circle's axis (#15243).
+        // Setbacks along the faces and along their section rays coincide when both supports
+        // are straight in the section plane: two planes on a line, and on a circle a plane
+        // with a cylinder or a cone around the circle's axis (#15243). On a circle a sphere
+        // about a point of the axis bends in the section (its meridian), but its section is
+        // still exact all along the edge: where the preparation's offsets are those whose feet
+        // are the sizes asked along its curve (`chamfer_section`, `chamfer_on_curves`), the
+        // conic from rail to rail, tangent to each face at its foot, is the one asked there
+        // too. Offsets read on the straight section (a chain that keeps its straight sections)
+        // would make another conic: those keep the gate as it was.
         let supports = blend.faces.map(|face| face.kind);
-        let supported = matches!(
+        let straight = matches!(
             (blend.spine, supports),
             (BlendSpine::Line, [QuadricKind::Plane, QuadricKind::Plane])
                 | (
@@ -2316,6 +2322,20 @@ fn exact_fillet_geom_of_class(
                     ]
                 )
         );
+        let on_a_turn = |kind: QuadricKind| {
+            matches!(
+                kind,
+                QuadricKind::Plane
+                    | QuadricKind::Cylinder
+                    | QuadricKind::Cone
+                    | QuadricKind::Sphere
+            )
+        };
+        let on_curves = blend.spine == BlendSpine::Circle
+            && supports.contains(&QuadricKind::Sphere)
+            && supports.iter().all(|&kind| on_a_turn(kind))
+            && ops.solver().chamfer_on_curves;
+        let supported = straight || on_curves;
         if !supported {
             return Ok(false);
         }
