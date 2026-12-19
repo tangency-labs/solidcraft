@@ -1,0 +1,1 @@
+blend: a B-rep shrink ends a face bound that lies within rounding of a surface knot on that knot, so some rounds trim a few ulp differently, with no sliver span past the knot (tangency-labs/solidcore#3743)
