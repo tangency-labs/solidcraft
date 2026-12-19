@@ -1,0 +1,25 @@
+[package]
+name = "solidcraft-kernel-abi-export"
+description = "A kernel's HeldKernel behind the C ABI of solidcraft-kernel-abi: what a kernel built as a dynamic library links to export itself (spike)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+# The FFI island (see crates/kernel-abi/Cargo.toml): unsafe only where a raw pointer is read.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+print_stderr = "deny"
+
+[dependencies]
+solidcraft-kernel-abi = { path = "../kernel-abi" }
+solidcraft-kernel-api = { workspace = true }
+log = { workspace = true }
+# The questions' arguments and answers (the ABI's `query` documents).
+serde = { workspace = true }
+ciborium = { workspace = true }
+serde_bytes = { workspace = true }
+# The library's own profiler, compiled in so a host's profile can show the time inside it.
+solidcraft-profile = { workspace = true, features = ["enabled"] }

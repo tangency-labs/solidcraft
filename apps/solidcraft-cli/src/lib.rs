@@ -308,8 +308,81 @@ fn kernels_to_install() -> Vec<Kernel> {
 /// Registers the kernel `SOLIDCRAFT_KERNEL` names, of [`compiled_kernels`]: the one place a
 /// binary picks its kernel. Called once at start by the window and the CLI.
 pub fn install_kernel() -> Option<&'static str> {
+    load_kernel_libraries(&[]);
     solidcraft_engine::kernel::held_kernel::install(kernels_to_install())
 }
+
+/// The kernels built as dynamic libraries this binary loads (spike, `kernel-dylib`): each in the
+/// `kernels` folder beside the executable, then each of `extra` (`--kernel-lib PATH`), registered
+/// as a compiled-in kernel is ([`register_kernel`]). A library that does not load, or whose kernel
+/// name is taken, is logged and left out.
+#[cfg(feature = "kernel-dylib")]
+fn load_kernel_libraries(extra: &[String]) {
+    // A library's operations stop with the router's stop over the work that asked them.
+    solidcraft_kernel_dylib::set_stop_source(|| {
+        solidcraft_engine::kernel::stop_token().map(|t| Box::new(move || t.is_cancelled()) as Box<dyn Fn() -> bool + Send + Sync>)
+    });
+    // Its steps run in the evaluation's validation scope, and leave their checks to the
+    // feature's end as solidcore's do.
+    solidcraft_kernel_dylib::set_validation_source(solidcraft_kernel_dylib::ValidationSource {
+        now: solidcraft_engine::kernel::validating_now,
+        left_for_later: solidcraft_engine::kernel::left_for_later,
+        diverged: solidcraft_engine::kernel::not_recordable,
+    });
+    let dir = std::env::current_exe().ok().and_then(|exe| exe.parent().map(|d| d.join("kernels")));
+    let mut loaded = dir.map(|d| solidcraft_kernel_dylib::load_dir(&d)).unwrap_or_default();
+    for path in extra {
+        match solidcraft_kernel_dylib::load(std::path::Path::new(path)) {
+            Ok(k) => loaded.push(k),
+            Err(e) => log::error!("--kernel-lib: {e}"),
+        }
+    }
+    for k in loaded {
+        let at = k.path().display().to_string();
+        // A profile asked for before the library loaded records inside it too.
+        if solidcraft_engine::profile::enabled() {
+            k.set_profiling(true);
+        }
+        LOADED_LIBRARIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(k.clone());
+        if let Err(e) = register_kernel(std::sync::Arc::new(k)) {
+            log::error!("kernel library {at}: {e}");
+        }
+    }
+}
+
+/// The kernel libraries this program loaded, for their profiles ([`kernel_library_profiles`]).
+#[cfg(feature = "kernel-dylib")]
+static LOADED_LIBRARIES: std::sync::Mutex<Vec<solidcraft_kernel_dylib::DylibKernel>> = std::sync::Mutex::new(Vec::new());
+
+/// Starts or stops the profilers of the kernel libraries loaded, with the program's own.
+pub(crate) fn kernel_library_profiling(on: bool) {
+    #[cfg(feature = "kernel-dylib")]
+    for k in LOADED_LIBRARIES.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
+        k.set_profiling(on);
+    }
+    #[cfg(not(feature = "kernel-dylib"))]
+    let _ = on;
+}
+
+/// Each loaded kernel library's own profile, with its name: the time inside the library, which
+/// the program's profiler does not see.
+pub(crate) fn kernel_library_profiles() -> Vec<(String, String)> {
+    #[cfg(feature = "kernel-dylib")]
+    {
+        LOADED_LIBRARIES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|k| (k.path().display().to_string(), k.profile_table()))
+            .collect()
+    }
+    #[cfg(not(feature = "kernel-dylib"))]
+    Vec::new()
+}
+
+/// The build without `kernel-dylib` loads no kernel library.
+#[cfg(not(feature = "kernel-dylib"))]
+fn load_kernel_libraries(_extra: &[String]) {}
 
 /// The CLI's leading `--kernel NAME`, `--kernel-route SPEC` and `--kernel-fallback
 /// solidcore|refuse` (before the command), taken out of `args`: the kernel asked first, the
@@ -319,11 +392,15 @@ pub fn install_kernel() -> Option<&'static str> {
 /// command and is left alone.
 fn kernel_flags(args: &mut Vec<String>) -> Result<KernelFlags, String> {
     let mut flags = KernelFlags::default();
-    while let Some(flag) = args.first().filter(|a| matches!(a.as_str(), "--kernel" | "--kernel-route" | "--kernel-fallback")).cloned() {
+    while let Some(flag) =
+        args.first().filter(|a| matches!(a.as_str(), "--kernel" | "--kernel-route" | "--kernel-fallback" | "--kernel-lib")).cloned()
+    {
         let Some(value) = args.get(1).cloned() else { return Err(format!("{flag} needs a value")) };
         args.drain(..2);
         match flag.as_str() {
             "--kernel" => flags.kernel = Some(value),
+            "--kernel-lib" if cfg!(feature = "kernel-dylib") => flags.libs.push(value),
+            "--kernel-lib" => return Err("--kernel-lib: this build loads no kernel libraries (build with the `kernel-dylib` feature)".to_owned()),
             "--kernel-route" => flags.route = Some(value),
             _ => {
                 solidcraft_engine::kernel::held_kernel::fallback_of(&value).map_err(|e| format!("--kernel-fallback: {e}"))?;
@@ -340,6 +417,8 @@ struct KernelFlags {
     kernel: Option<String>,
     route: Option<String>,
     fallback: Option<String>,
+    /// Kernel libraries to load (`--kernel-lib PATH`, repeatable).
+    libs: Vec<String>,
 }
 
 /// After a run with another kernel registered: every fallback to solidcore it made, and the
@@ -363,8 +442,24 @@ fn report_kernel(kernel: &str) {
             std::time::Duration::from_nanos(c.import_nanos).as_secs_f64()
         );
     }
+    #[cfg(feature = "kernel-dylib")]
+    {
+        let crossed = solidcraft_kernel_dylib::crossings();
+        if !crossed.is_empty() {
+            let total: u64 = crossed.iter().map(|c| c.2).sum();
+            solidcraft_engine::note!("kernel libraries: {total} question(s) and operation(s) by number");
+            for (what, n, times) in crossed.iter().take(25) {
+                solidcraft_engine::note!("  {times:>8}  {what} {n}");
+            }
+        }
+    }
     let reads = solidcraft_engine::kernel::record_reads();
     solidcraft_engine::note!("kernel {kernel}: records of held bodies: {} made, {} reads", reads.conversions, reads.reads);
+    let mut sites = reads.sites;
+    sites.sort_by(|a, b| b.conversions.cmp(&a.conversions).then(b.reads.cmp(&a.reads)));
+    for site in sites.iter().take(25) {
+        solidcraft_engine::note!("  {:>6} read(s) {:>3} made  {}:{}", site.reads, site.conversions, site.file, site.line);
+    }
 }
 
 /// The commit this program was built from, `"unknown"` without Git (build_stamp.rs).
@@ -420,6 +515,7 @@ pub fn run() -> ExitCode {
     if args.first().map(String::as_str) != Some("kernel-cases") {
         solidcraft_engine::kernel::rigor::follow_designs();
     }
+    load_kernel_libraries(&kernel_flags.libs);
     let kernel = solidcraft_engine::kernel::held_kernel::install_with(
         kernels_to_install(),
         kernel_flags.kernel.as_deref(),
@@ -2862,7 +2958,12 @@ mod tests {
             ["--kernel-route", "fillet=probe", "--kernel", "alt", "--kernel-fallback", "refuse", "kernel-cases", "--kernel", "x"]
                 .map(String::from)
                 .to_vec();
-        let want = super::KernelFlags { kernel: Some("alt".to_owned()), route: Some("fillet=probe".to_owned()), fallback: Some("refuse".to_owned()) };
+        let want = super::KernelFlags {
+            kernel: Some("alt".to_owned()),
+            route: Some("fillet=probe".to_owned()),
+            fallback: Some("refuse".to_owned()),
+            libs: Vec::new(),
+        };
         assert_eq!(super::kernel_flags(&mut args), Ok(want));
         assert_eq!(args, ["kernel-cases", "--kernel", "x"]);
         let mut none: Vec<String> = vec!["run".to_owned()];

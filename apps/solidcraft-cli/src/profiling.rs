@@ -62,6 +62,7 @@ pub fn start(args: &[String]) -> Result<Option<Profiling>, String> {
     }
     profile::reset();
     profile::set_enabled(true);
+    crate::kernel_library_profiling(true);
     ASKED.store(true, std::sync::atomic::Ordering::Relaxed);
     Ok(Some(Profiling { trace }))
 }
@@ -73,6 +74,10 @@ impl Profiling {
         ASKED.store(false, std::sync::atomic::Ordering::Relaxed);
         // Every line of the table ends in a line break, and `note!` adds the last one back.
         solidcraft_engine::note!("{}", profile::report().table(TOP).trim_end_matches('\n'));
+        crate::kernel_library_profiling(false);
+        for (library, table) in crate::kernel_library_profiles() {
+            solidcraft_engine::note!("kernel library {library}, inside it:\n{}", table.trim_end_matches('\n'));
+        }
         if let Some(path) = self.trace {
             let mut bytes = Vec::new();
             profile::write_chrome_trace(&mut bytes).map_err(|e| format!("{path}: {e}"))?;

@@ -213,6 +213,15 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::backend::Solidcore.primitive(p))
     }
 
+    /// A body the loopback stored ([`HeldBody::store`]), held again: what a host that reaches the
+    /// loopback only through the kernel interface (a kernel library) reads its cache with.
+    fn restore(&self, stored: &solidcraft_kernel_api::StoredBody) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        if stored.version != VERSION {
+            return Some(Err(BackendError::Invalid(format!("native B-rep: a body of {}, not {VERSION}", stored.version))));
+        }
+        Self::held(crate::native::decode_record_body(&stored.bytes, Body::from_record_unheld))
+    }
+
     fn boolean(&self, a: &dyn HeldBody, b: &dyn HeldBody, op: crate::BoolOp) -> Option<Result<Option<Arc<dyn HeldBody>>, BackendError>> {
         use solidcraft_kernel_api::Modelling as _;
         let made = crate::backend::Solidcore.boolean(Self::own(a)?, Self::own(b)?, op);

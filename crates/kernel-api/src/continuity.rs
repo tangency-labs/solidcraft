@@ -116,7 +116,7 @@ impl Continuity {
 }
 
 /// What builds geometry to a continuity order.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub enum Construction {
     /// A patch filling a loop of edges (`surface.patch`).
     Patch,
@@ -219,7 +219,7 @@ impl Continuity {
 }
 
 /// The orders a kernel builds exactly for a construction: every order from `lowest` to `highest`.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ContinuityLevels {
     pub lowest: Continuity,
     pub highest: Continuity,
