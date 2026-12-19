@@ -68,6 +68,8 @@ fn offset_error(call: &'static str, e: solidcore_ops::Error, detail: Option<Stri
         Ops::BlendsNotFollowed { exact, why } => Error::BlendsNotFollowed { exact, why },
         Ops::DraftCutsThrough { at, depth } => Error::DraftCutsThrough { at, depth },
         Ops::Status(code) => Error::Solidcore(detail.unwrap_or_else(|| format!("{call}: status {code}"))),
+        // named by ops, still the generic failure it was as a bare status
+        Ops::NoSectorForNewEdgeuse => Error::Solidcore(detail.unwrap_or_else(|| format!("{call}: status {}", solidcore_ops::error::FAILED))),
         e => refused(e, detail.unwrap_or_default()),
     }
 }
