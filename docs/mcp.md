@@ -232,9 +232,10 @@ The desktop app opens its control channel on `127.0.0.1:27878` (or the next free
 one is taken) when Preferences > Assistant > Agents through MCP > "Let AI agents connect" is on. It is
 off for a new install; the setting and its port take effect at once. It is reachable from this
 computer only, and every connection must show the token made fresh for that launch, readable only
-by your user account ([control-protocol.md](control-protocol.md#token)). The app writes the port to
-`control/current.port` in the same folder as its token file; `solidcraft-cli mcp` with no
-arguments reads it. `--control PORT` and `SOLIDCRAFT_CONTROL_PORT` still choose the port and apply
+by your user account ([control-protocol.md](control-protocol.md#token)). `solidcraft-cli mcp` with
+no arguments finds the app from each app's own token and process files: the running app started
+last ([control-protocol.md](control-protocol.md#finding-the-port)). The app still writes its port
+to `control/current.port` in the same folder, for programs that read it. `--control PORT` and `SOLIDCRAFT_CONTROL_PORT` still choose the port and apply
 even when the setting is off. With the setting off and no flag, the app listens on nothing.
 
 Bridged, the server finds the app's control token in the token file the app wrote for that port
