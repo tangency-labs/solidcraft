@@ -573,6 +573,11 @@ pub struct EdgeCurve {
 impl Answer for EdgeCurve {}
 impl Answer for MembersClosest {}
 
+/// [`Body::closest_to_points`]' answer inside its kernel call: no refusal, whatever each point
+/// found.
+struct Measured(Vec<Option<MembersClosest>>);
+impl Answer for Measured {}
+
 /// The closest points of selected exact geometry ([`Body::closest_to_curve`],
 /// [`Body::closest_to_point`], [`Body::closest_faces`]).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1667,6 +1672,52 @@ impl Body {
         self.closest_to(order, faces, edges, probe, "closest_to_point")
     }
 
+    /// [`Body::closest_to_point`] of each of `points`, in order, in one kernel call: the faces'
+    /// shape and the solve's search objects are made once for all the points, where a call a
+    /// point makes them again each time (`query::api_queries::closest_to_points`). `None` for a
+    /// point whose solve finds no closest points or fails on its own; the others are measured.
+    /// A stop is never a point's `None`: it is the call's error.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces or a coordinate that is not finite; the
+    /// kernel's error making the shape or the search objects; [`Error::Cancelled`] when the
+    /// token over the call stops it, before or while a point is measured.
+    pub fn closest_to_points(
+        &self,
+        order: &Order,
+        faces: &[usize],
+        points: &[[f64; 3]],
+    ) -> Result<Vec<Option<MembersClosest>>> {
+        let faces = faces
+            .iter()
+            .map(|f| order::face(order, *f))
+            .collect::<Result<Vec<_>>>()?;
+        let points = points
+            .iter()
+            .map(|p| point(*p))
+            .collect::<Result<Vec<_>>>()?;
+        with_body("closest_to_points", self, |k, b| {
+            let found = q::closest_to_points(k, b, BrepId::from_index(0), &faces, &points)?;
+            let mut measured = Vec::with_capacity(found.len());
+            for c in found {
+                measured.push(match c {
+                    Ok(c) => Some(MembersClosest {
+                        distance: c.distance,
+                        from: array(c.on_probe),
+                        to: array(c.on_members),
+                    }),
+                    // (the kernel ends its call on a stop, so no point brings one here today.
+                    // Kept on purpose: a point's error can be a stop by its type, and a stop is
+                    // never mapped to a point that could not be measured)
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(_) => None,
+                });
+            }
+            Ok(Measured(measured))
+        })
+        .map(|Measured(found)| found)
+    }
+
     /// The closest points of the segment from `start` to `end` and the selected faces or edges.
     /// When the ends coincide the segment is a point.
     ///
@@ -2751,6 +2802,43 @@ impl Body {
             face_p1::point_within_face_outline(k, b, f, p, tolerance)
                 .map(|n| Ok(n.map(|n| [n.x, n.y, n.z])))
         })?
+    }
+
+    /// A point of record face `face` near `near` that keeps clear of the face's edges, so a pick
+    /// there finds the face alone (the nearest such point past an edge or a square corner): at
+    /// least `reach` from every edge but its seams, capped at half the room its roomiest interior
+    /// sample has
+    /// (`query::api_queries::face_point_clear_of_edges`), on the exact surface, trims and edges.
+    /// `None` when no point of the face is clear of its edges or the kernel finds no closest
+    /// point. The face's line classifications run on the body in place, so lazy UV trim curves
+    /// stay on it.
+    ///
+    /// # Errors
+    /// [`Error::Argument`] for an index past the faces, a coordinate that is not finite or a
+    /// `reach` that is not finite and positive; the kernel's error.
+    pub fn face_point_clear_of_edges(
+        &self,
+        order: &Order,
+        face: usize,
+        near: [f64; 3],
+        reach: f64,
+    ) -> Result<Option<[f64; 3]>> {
+        let f = order::face(order, face)?;
+        let near = point(near)?;
+        if !(reach.is_finite() && reach > 0.0) {
+            return Err(Error::Argument);
+        }
+        let found = with_body("face_point_clear_of_edges", self, |k, b| {
+            answer(q::face_point_clear_of_edges(
+                k,
+                b,
+                BrepId::from_index(0),
+                f,
+                near,
+                reach,
+            ))
+        })?;
+        Ok(found.flatten().map(array))
     }
 
     /// The area of record face `face` and the centroid of that area

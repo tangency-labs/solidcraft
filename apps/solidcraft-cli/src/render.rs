@@ -149,6 +149,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     } else {
         None
     };
+    // This command only waits for the job and exports its final image: a GPU job publishes no
+    // provisional passes. Set after the hosts (installing one starts the job registry afresh).
+    session.set_render_final_images_only(needs_gpu);
     let rendered = render(&mut session, params, setup.is_none(), &out, overwrite, timeout);
     // The process exits next: a worker still dropping a GPU job, cancelled at the timeout or
     // done, races the driver's exit handlers (a crash on Linux with NVIDIA, #26384).
