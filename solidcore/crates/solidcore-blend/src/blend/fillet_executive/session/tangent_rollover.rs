@@ -1438,9 +1438,14 @@ fn edge_pipe_support(
     if support.swept {
         let mut copy = target.clone_standing_for_self()?;
         for eu in edge::edgeuses(&copy, rollover.edge, None, None)? {
-            let regular =
-                crate::query::tangent_edge::tube_regularity(k, &mut copy, eu, offset.abs(), true)?;
-            if regular != crate::query::tangent_edge::TubeRegularity::Regular {
+            let regular = probe(crate::query::tangent_edge::tube_regularity(
+                k,
+                &mut copy,
+                eu,
+                offset.abs(),
+                true,
+            ))?;
+            if regular != Some(crate::query::tangent_edge::TubeRegularity::Regular) {
                 return Ok(None);
             }
         }

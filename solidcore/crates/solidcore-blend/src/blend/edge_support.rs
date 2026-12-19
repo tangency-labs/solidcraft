@@ -156,8 +156,8 @@ fn clip_at_fold(major: f64, radius: f64, lo: f64, hi: f64) -> Option<(f64, f64)>
 /// first normal to the second, moved in by its radius toward the centre. About a line or a
 /// circle the pipe is exact; about any other curve it is swept within `fit` ([`swept_support`]).
 /// `None` where the normals are parallel or span 180 degrees or more, the radius is not positive
-/// and finite, or a curve other than a line or a circle has no B-spline form or `fit` is not
-/// positive and finite.
+/// and finite, or a curve other than a line or a circle has no B-spline form, cannot be cut to
+/// `ivl` or swept, or `fit` is not positive and finite.
 pub fn edge_support(
     k: &Kernel,
     curve: &Curve,
@@ -277,7 +277,17 @@ fn swept_support(
     };
     let mut path: BSplineCurve = path.into_owned();
     let mut span = ivl;
-    path.trim(k, &mut span, TrimMode::Silent)?;
+    // a curve that cannot be cut to the edge or swept has no support, as before
+    let none_unless_stopped = |e: SolidError| {
+        if e.is_unported_or_cancelled() {
+            Err(e)
+        } else {
+            Ok(None)
+        }
+    };
+    if let Err(e) = path.trim(k, &mut span, TrimMode::Silent) {
+        return none_unless_stopped(e);
+    }
     let span = path.natural_interval();
     let tangent = |t: f64| -> Result<Vec3> {
         let d = path.evaluate(t, 1, true, true)?;
@@ -320,7 +330,7 @@ fn swept_support(
         sweep.abs(),
         NurbCircleParam::Quadratic,
     )?;
-    let (net, _) = BSplineSurface::create_sweep_surface_traced(
+    let net = match BSplineSurface::create_sweep_surface_traced(
         &section,
         &path,
         None,
@@ -328,7 +338,10 @@ fn swept_support(
         fit,
         None,
         Some(normals[0]),
-    )?;
+    ) {
+        Ok((net, _)) => net,
+        Err(e) => return none_unless_stopped(e),
+    };
     let pipe: Surface = net.into();
     let spine = Curve::from(path);
     finish(
