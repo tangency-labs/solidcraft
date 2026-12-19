@@ -465,19 +465,21 @@ impl KeyEventBuilder {
             physical_key: PhysicalKey::Unidentified(NativeKeyCode::Windows(VK_MENU)),
             location: KeyLocation::Standard,
             logical_key: PartialLogicalKey::TextOr(Key::Unidentified(NativeKey::Windows(VK_MENU))),
-            key_without_modifiers: char_key,
+            key_without_modifiers: char_key.clone(),
             utf16parts: utf16parts.clone(),
             text: PartialText::System(utf16parts),
         };
-        // The release carries no text and no character, like a real key release.
+        // The release carries no text, like a real key release, but it must name the same
+        // character key as the press: egui tracks `keys_down` per logical key, and a release
+        // naming a different key (e.g. Alt) would never clear an ASCII composition's key.
         let released = PartialKeyEventInfo {
             vkey: VK_MENU,
             key_state: ElementState::Released,
             is_repeat: false,
             physical_key: PhysicalKey::Unidentified(NativeKeyCode::Windows(VK_MENU)),
             location: KeyLocation::Standard,
-            logical_key: PartialLogicalKey::This(Key::Named(NamedKey::Alt)),
-            key_without_modifiers: Key::Named(NamedKey::Alt),
+            logical_key: PartialLogicalKey::This(char_key.clone()),
+            key_without_modifiers: char_key.clone(),
             utf16parts: Vec::new(),
             text: PartialText::Text(None),
         };
@@ -1332,6 +1334,20 @@ mod alt_numpad_tests {
         let released = &events[1].event;
         assert_eq!(released.state, ElementState::Released);
         assert_eq!(released.text, None);
+        // The release must name the same key as the press, or egui never clears `keys_down`.
+        assert_eq!(released.logical_key, pressed.logical_key);
+    }
+
+    #[test]
+    fn an_ascii_composition_clears_its_egui_key_with_the_release() {
+        // Alt+0065 gives `A`: the press carries its text, the release names the same key with
+        // no text, so egui-winit pushes a pressed and then a released `Event::Key`.
+        let events = KeyEventBuilder::alt_numpad_char_events('A' as usize).unwrap();
+        assert_eq!(events[0].event.text.as_deref(), Some("A"));
+        assert_eq!(events[0].event.logical_key, Key::Character("A".into()));
+        assert_eq!(events[1].event.state, ElementState::Released);
+        assert_eq!(events[1].event.text, None);
+        assert_eq!(events[1].event.logical_key, Key::Character("A".into()));
     }
 
     #[test]
