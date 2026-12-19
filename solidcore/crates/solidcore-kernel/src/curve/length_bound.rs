@@ -1400,21 +1400,59 @@ fn enclose_centroid_rel<'p>(
     r.is_finite().then_some((rel, r))
 }
 
-/// Certified 3D interval box enclosing the exact arc-length centroid
-/// `int C(t) |C'(t)| dt / int |C'(t)| dt` of B-spline `c` over its natural domain, narrowed in
-/// the curve's own frame until the Euclidean half-width is at most `target_radius` (or the piece
-/// budget [`MAX_PIECES`] or rounding floor stops it).
+/// Certified arc-length centroid enclosure kept relative to the curve's own origin
+/// (`origin ± origin_err`) so callers can subtract origins before adding local offsets without
+/// losing precision under large world translations.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct CentroidEnclosure {
+    /// First span's Euclidean control point.
+    pub(crate) origin: Vec3,
+    /// Per-component rounding of `origin` (`gamma_1 |origin_k|` when rational with `w != 1`).
+    pub(crate) origin_err: Vec3,
+    /// Certified 3D interval box of `centroid - origin`.
+    pub(crate) rel: [Ivl; 3],
+}
+
+impl CentroidEnclosure {
+    /// World-space interval box `origin + rel` (used by tests checking absolute coordinates).
+    #[cfg(test)]
+    pub(crate) fn world_box(&self) -> Result<[Ivl; 3]> {
+        let around = |v: f64, e: f64| {
+            if e == 0.0 {
+                Ivl::from(v)
+            } else {
+                Ivl::checked(v - e, v + e)
+            }
+        };
+        let [cx, cy, cz] = self.rel;
+        let world = [
+            around(self.origin.x, self.origin_err.x) + cx,
+            around(self.origin.y, self.origin_err.y) + cy,
+            around(self.origin.z, self.origin_err.z) + cz,
+        ];
+        if !world.iter().all(|v| v.is_finite()) {
+            return Err(SolidError::query(OP, QueryFailure::BoundOverflows));
+        }
+        Ok(world)
+    }
+}
+
+/// Certified 3D interval enclosure of the exact arc-length centroid
+/// `int C(t) |C'(t)| dt / int |C'(t)| dt` of B-spline `c` over its natural domain, kept
+/// relative to the curve's first control point (`origin`) and narrowed until the Euclidean
+/// half-width is at most `target_radius` (or [`MAX_PIECES`] or the rounding floor stops it).
 ///
 /// # Errors
 ///
 /// `InvalidInput` for degree 0, non-finite `target_radius`, malformed curve, or zero-length
-/// curve; [`QueryFailure::BoundOverflows`] when finite inputs overflow the enclosure;
-/// cancellation via `k.check_cancelled`.
+/// curve; [`CurveFailure::LengthPastPieceCap`] when the curve already has more than
+/// [`MAX_PIECES`] nonempty spans; [`QueryFailure::BoundOverflows`] when finite inputs overflow
+/// the enclosure; cancellation via `k.check_cancelled`.
 pub(crate) fn bspline_centroid_enclosure(
     k: &Kernel,
     c: &BSplineCurve,
     target_radius: f64,
-) -> Result<[Ivl; 3]> {
+) -> Result<CentroidEnclosure> {
     if !(target_radius.is_finite() && target_radius >= 0.0) {
         return Err(SolidError::invalid_input(
             OP,
@@ -1530,25 +1568,14 @@ pub(crate) fn bspline_centroid_enclosure(
         halvings += 1;
     }
     done.extend(queue.into_iter().map(|q| q.1));
-    let Some(([cx, cy, cz], _)) = enclose_centroid_rel(done.iter()) else {
+    let Some((rel, _)) = enclose_centroid_rel(done.iter()) else {
         return Err(SolidError::query(OP, QueryFailure::BoundOverflows));
     };
-    let around = |v: f64, e: f64| {
-        if e == 0.0 {
-            Ivl::from(v)
-        } else {
-            Ivl::checked(v - e, v + e)
-        }
-    };
-    let world = [
-        around(base.x, base_err.x) + cx,
-        around(base.y, base_err.y) + cy,
-        around(base.z, base_err.z) + cz,
-    ];
-    if !world.iter().all(|v| v.is_finite()) {
-        return Err(SolidError::query(OP, QueryFailure::BoundOverflows));
-    }
-    Ok(world)
+    Ok(CentroidEnclosure {
+        origin: base,
+        origin_err: base_err,
+        rel,
+    })
 }
 
 #[cfg(test)]
@@ -1573,7 +1600,10 @@ mod tests {
         )
         .unwrap();
         let curve = BSplineCurve::from_nurb(nurb, 3, false);
-        let [bx, by, bz] = bspline_centroid_enclosure(&k, &curve, 1e-7).unwrap();
+        let [bx, by, bz] = bspline_centroid_enclosure(&k, &curve, 1e-7)
+            .unwrap()
+            .world_box()
+            .unwrap();
 
         // Exact closed form via u = 10t - 8, |C'(t)| = 3t sqrt(10t^2 - 16t + 8), a = 4:
         // antiderivatives of u^k sqrt(u^2 + a^2) over [-8, 2].

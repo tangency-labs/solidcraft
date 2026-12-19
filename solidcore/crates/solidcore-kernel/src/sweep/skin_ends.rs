@@ -89,7 +89,7 @@ use crate::nurbs::srf_adv::p5::{matrix_ends, skin_column, skin_knots};
 use crate::nurbs::srf_basic::{Direction, Surface};
 use crate::nurbs::srf_fit::interp_params;
 use crate::nurbs::srf_tool::p4::remove_knots_constrained;
-use cad_geom::interval::Ivl;
+use cad_geom::interval::{round_up, Ivl};
 
 const OP: &str = "sweep::skin_ends::skin_with_end_tangents";
 
@@ -398,7 +398,8 @@ fn curve_section_plane_box(
         return Ok(None);
     };
     let centre_box =
-        crate::curve::length_bound::bspline_centroid_enclosure(k, curve, target_radius)?;
+        crate::curve::length_bound::bspline_centroid_enclosure(k, curve, target_radius)?
+            .world_box()?;
     Ok(Some((centre_box, plane.normal)))
 }
 
@@ -424,7 +425,13 @@ pub(crate) fn open_end_tangents(
 ) -> Result<[Option<EndTangent>; 2]> {
     const OP_END: &str = "sweep::skin_ends::end_tangents_of";
     const COARSE_SHARE: f64 = 1e-4;
-    type CachedPlane = (usize, crate::curve::plane_of::PlaneOf, f64, [Ivl; 3], bool);
+    type CachedPlane = (
+        usize,
+        crate::curve::plane_of::PlaneOf,
+        f64,
+        crate::curve::length_bound::CentroidEnclosure,
+        bool,
+    );
     let bad = |reason: &'static str| SolidError::invalid_input(OP_END, reason);
     let needs_plane = |e: SkinEnd| matches!(e, SkinEnd::Square { .. } | SkinEnd::Drafted { .. });
     let [start_end, end_end] = ends;
@@ -454,14 +461,31 @@ pub(crate) fn open_end_tangents(
         cache.push((idx, plane, size, box3, coarse <= 0.05 * tol));
         Ok(pos)
     };
-    let signed_height = |at_box: [Ivl; 3], other_box: [Ivl; 3], normal: Vec3, arriving: bool| {
-        let [ax, ay, az] = at_box;
-        let [bx, by, bz] = other_box;
-        let (dx, dy, dz) = if arriving {
-            (ax - bx, ay - by, az - bz)
-        } else {
-            (bx - ax, by - ay, bz - az)
+    let signed_height = |at_c: crate::curve::length_bound::CentroidEnclosure,
+                         other_c: crate::curve::length_bound::CentroidEnclosure,
+                         normal: Vec3,
+                         arriving: bool| {
+        let axis_diff = |bo: f64, be: f64, ao: f64, ae: f64, bl: Ivl, al: Ivl| {
+            let mut d = Ivl::from(bo) - Ivl::from(ao);
+            let err = round_up(be + ae);
+            if !err.is_finite() {
+                return Ivl::whole();
+            }
+            if err > 0.0 {
+                d = d + Ivl::checked(-err, err);
+            }
+            d + (bl - al)
         };
+        let (a, b) = if arriving {
+            (other_c, at_c)
+        } else {
+            (at_c, other_c)
+        };
+        let [ax, ay, az] = a.rel;
+        let [bx, by, bz] = b.rel;
+        let dx = axis_diff(b.origin.x, b.origin_err.x, a.origin.x, a.origin_err.x, bx, ax);
+        let dy = axis_diff(b.origin.y, b.origin_err.y, a.origin.y, a.origin_err.y, by, ay);
+        let dz = axis_diff(b.origin.z, b.origin_err.z, a.origin.z, a.origin_err.z, bz, az);
         dx.mul_f64(normal.x) + dy.mul_f64(normal.y) + dz.mul_f64(normal.z)
     };
     let mut one = |end: SkinEnd, at: Option<usize>, beside: Option<usize>, arriving: bool| {
@@ -2607,6 +2631,39 @@ mod tests {
             err.to_string().contains("no side to leave to"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn open_end_tangents_preserves_side_under_large_world_translation() {
+        let k = Kernel::default();
+        let l_profile = |z: f64| {
+            BSplineCurve::from_nurb(
+                Curve::new(
+                    vec![
+                        CPoint::from_point(Vec3::new(0.0, 0.0, z)),
+                        CPoint::from_point(Vec3::new(10.0, 0.0, z)),
+                        CPoint::from_point(Vec3::new(10.0, 10.0, z)),
+                    ],
+                    1,
+                    vec![0.0, 0.0, 0.5, 1.0, 1.0],
+                )
+                .unwrap(),
+                3,
+                false,
+            )
+        };
+        let z0 = 700_000_000.0;
+        let dz = 1.013_278_961_181_640_6e-5;
+        let sq = [
+            SkinEnd::Square {
+                weight: 1.0,
+                order: 1,
+            },
+            SkinEnd::Free,
+        ];
+        let [a, b] = open_end_tangents(&k, &[l_profile(z0), l_profile(z0 + dz)], sq, 1e-5).unwrap();
+        assert_eq!(a.map(|t| t.direction), Some(UP));
+        assert_eq!(b, None);
     }
 
     #[test]
