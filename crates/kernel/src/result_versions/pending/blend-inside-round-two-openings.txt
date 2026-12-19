@@ -1,0 +1,1 @@
+blend: a constant-radius inside fillet can cross separate interruptions in the two supporting walls
