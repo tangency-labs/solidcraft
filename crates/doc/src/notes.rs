@@ -24,6 +24,15 @@ pub struct Note {
     /// Hidden notes are kept but not drawn (`browser.visibility` shows and hides them).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub hidden: bool,
+    /// Done notes are kept as a record that the comment was worked off (an agent, or the
+    /// user, ticked it in the Notes panel).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub done: bool,
+    /// What was selected when the note was made: the body and the face, edge or vertex it
+    /// refers to, so a reader (an agent) knows which element the comment means. Informative
+    /// only: face and edge indices can change when the design rebuilds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<NoteTarget>,
     /// The component it belongs to (0 = the design's root).
     #[serde(default, skip_serializing_if = "is_root")]
     pub component: u64,
@@ -34,6 +43,21 @@ pub struct Note {
 
 fn is_root(component: &u64) -> bool {
     *component == 0
+}
+
+/// Longest body name a note target keeps (characters).
+pub const MAX_TARGET_CHARS: usize = 256;
+
+/// The element a note refers to: a body, or one face, edge or vertex of it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteTarget {
+    /// `body`, `face`, `edge` or `vertex`.
+    pub kind: String,
+    /// The body's name.
+    pub body: String,
+    /// The face or edge index within the body (none for a whole body or a vertex).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index: Option<usize>,
 }
 
 impl Note {
@@ -48,7 +72,16 @@ mod tests {
     use super::*;
 
     fn note(id: u64) -> Note {
-        Note { id, anchor: Vec3::new(1.0, 2.0, 3.0), text: format!("Check clearance here.\nLine {id}"), hidden: false, component: 0, plane: None }
+        Note {
+            id,
+            anchor: Vec3::new(1.0, 2.0, 3.0),
+            text: format!("Check clearance here.\nLine {id}"),
+            hidden: false,
+            done: false,
+            target: None,
+            component: 0,
+            plane: None,
+        }
     }
 
     #[test]
@@ -60,6 +93,8 @@ mod tests {
             anchor: Vec3::new(-4.0, 0.0, 6.5),
             text: "Adjust after the test print".into(),
             hidden: true,
+            done: true,
+            target: Some(NoteTarget { kind: "face".into(), body: "Plate".into(), index: Some(15) }),
             component: 3,
             plane: Some(7),
         });
@@ -68,6 +103,8 @@ mod tests {
         assert_eq!(back, doc);
         assert_eq!(back.notes.len(), 2);
         assert!(back.notes[1].hidden);
+        assert!(back.notes[1].done);
+        assert_eq!(back.notes[1].target.as_ref().map(|t| t.body.as_str()), Some("Plate"));
         assert_eq!((back.notes[1].component, back.notes[1].plane), (3, Some(7)));
     }
 
@@ -85,9 +122,26 @@ mod tests {
         doc.notes.push(note(1));
         let json = serde_json::to_string(&doc).unwrap();
         assert!(!json.contains("hidden"));
+        // Only the note itself: other parts of a document may have their own `done` or `target`.
+        let note_json = serde_json::to_string(&doc.notes[0]).unwrap();
+        assert!(!note_json.contains("done"));
+        assert!(!note_json.contains("target"));
         let saved = serde_json::to_value(&doc.notes[0]).unwrap();
         assert!(saved.get("component").is_none() && saved.get("plane").is_none(), "a root note on no plane saves as before");
         assert!(serde_json::from_str::<crate::Document>(&json).unwrap().notes[0].text.starts_with("Check"));
+    }
+
+    #[test]
+    fn a_note_target_follows_its_body_when_the_body_is_renamed() {
+        let mut doc = crate::Document::new("Noted");
+        let target = |body: &str| Some(NoteTarget { kind: "face".into(), body: body.into(), index: Some(3) });
+        doc.notes.push(Note { target: target("Plate"), ..note(1) });
+        doc.notes.push(Note { target: target("Bracket"), ..note(2) });
+        doc.notes.push(note(3));
+        doc.rename_body_keys("Plate", "Base plate");
+        assert_eq!(doc.notes[0].target, target("Base plate"));
+        assert_eq!(doc.notes[1].target, target("Bracket"), "a note on another body keeps its target");
+        assert_eq!(doc.notes[2].target, None);
     }
 
     #[test]

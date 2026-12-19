@@ -93,7 +93,7 @@ pub mod model_ref;
 pub use metadata::Metadata;
 pub mod motion;
 pub mod notes;
-pub use notes::Note;
+pub use notes::{Note, NoteTarget};
 mod name_lookup;
 mod names;
 pub mod naming;
