@@ -30,7 +30,7 @@ pub(crate) fn run(app: &mut SolveApp, ctx: &egui::Context, action: WindowAction)
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::window_chrome::{BUTTON_WIDTH, CAPTIONS, caption, caption_id};
+    use crate::window_chrome::{BUTTON_WIDTH, CAPTIONS, caption, caption_id, set_bar_double_click_setting};
     use egui::{Event, PointerButton, Pos2, RawInput, Rect, ResizeDirection, ViewportCommand, ViewportId, pos2, vec2};
     use solidcraft_engine::Session;
     use solidcraft_theme::Tokens;
@@ -372,6 +372,44 @@ mod tests {
         w.frame(vec![Event::WindowFocused(true)]);
         assert!(!w.click(BARE).contains(&maximize), "the first click after focus returns");
         assert!(w.click(BARE).contains(&maximize), "the second click after focus returns");
+    }
+
+    /// #35152: empty bar space follows the system's setting; a tab always maximizes.
+    #[test]
+    fn title_bar_double_click_follows_the_system_setting() {
+        for integrated in [false, true] {
+            let mut w = Win::new(1600.0);
+            w.app.custom_titlebar = !integrated;
+            w.app.integrated_titlebar = integrated;
+            w.app.home.open = false;
+            w.app.preferences.tab_double_click_renames = false;
+            w.frame(vec![]);
+            w.frame(vec![]);
+            let tab = crate::scenario::handle_at("tab:design:0").expect("a tab");
+            let double_click = |w: &mut Win, at: Pos2| {
+                w.time += 1.0;
+                let mut cmds = w.click(at);
+                cmds.extend(w.click(at));
+                cmds
+            };
+            for at in [BARE, tab] {
+                let cmds = double_click(&mut w, at);
+                assert!(cmds.contains(&ViewportCommand::Maximized(true)), "{integrated} {at:?}: {cmds:?}");
+            }
+            set_bar_double_click_setting(&w.ctx, || Some(WindowAction::Minimize));
+            let cmds = double_click(&mut w, BARE);
+            assert!(cmds.contains(&ViewportCommand::Minimized(true)), "{integrated}: {cmds:?}");
+            assert!(!cmds.iter().any(|c| matches!(c, ViewportCommand::Maximized(_))), "{integrated}: {cmds:?}");
+            let cmds = double_click(&mut w, tab);
+            assert!(cmds.contains(&ViewportCommand::Maximized(true)), "{integrated} tab: {cmds:?}");
+            assert!(!cmds.iter().any(|c| matches!(c, ViewportCommand::Minimized(_))), "{integrated} tab: {cmds:?}");
+            set_bar_double_click_setting(&w.ctx, || None);
+            let cmds = double_click(&mut w, BARE);
+            let acts = |c: &ViewportCommand| matches!(c, ViewportCommand::Minimized(_) | ViewportCommand::Maximized(_));
+            assert!(!cmds.iter().any(acts), "{integrated}: {cmds:?}");
+            let cmds = double_click(&mut w, tab);
+            assert!(cmds.iter().any(|c| matches!(c, ViewportCommand::Maximized(_))), "{integrated} tab: {cmds:?}");
+        }
     }
 
     /// A drag that starts on a tab or an application bar button belongs to that control, in the
