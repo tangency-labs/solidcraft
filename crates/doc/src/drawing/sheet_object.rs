@@ -2,7 +2,7 @@
 //! that takes any object on the sheet asks [`Drawing::kind_of`] and matches on [`SheetKind`], so a
 //! new kind makes the compiler list each place that must answer for it (#34584).
 
-use super::Drawing;
+use super::{Drawing, OnSheet};
 
 /// A kind of object placed on a sheet. Sheet sketches and fills are not here: they are selected as
 /// sketches, not as objects.
@@ -67,3 +67,35 @@ impl Drawing {
         }
     }
 }
+
+impl OnSheet {
+    /// Adds `more` to the ids of `kind`, which stay sorted with no id twice.
+    pub fn add(&mut self, kind: SheetKind, more: impl IntoIterator<Item = u64>) {
+        let ids = self.ids_mut(kind);
+        ids.extend(more);
+        ids.sort_unstable();
+        ids.dedup();
+    }
+
+    fn ids_mut(&mut self, kind: SheetKind) -> &mut Vec<u64> {
+        match kind {
+            SheetKind::View => &mut self.views,
+            SheetKind::Dimension => &mut self.dimensions,
+            SheetKind::Balloon => &mut self.balloons,
+            SheetKind::Note => &mut self.notes,
+            SheetKind::CentreMark => &mut self.centre_marks,
+            SheetKind::CentreLine => &mut self.centre_lines,
+            SheetKind::CentreCircle => &mut self.centre_circles,
+            SheetKind::RevisionTag => &mut self.tags,
+            SheetKind::PlacedSymbol => &mut self.placed_symbols,
+            SheetKind::SheetImage => &mut self.images,
+            SheetKind::FeatureFrame => &mut self.feature_frames,
+            SheetKind::DatumFeature => &mut self.datum_features,
+            SheetKind::Table => &mut self.tables,
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "sheet_object_tests.rs"]
+mod tests;
