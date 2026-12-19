@@ -874,6 +874,11 @@ impl SurfOfRevolution {
     /// non-degenerate sweep circle of the surface. The offset surface has the STEP
     /// domain of this one with the offset generator's STEP interval.
     ///
+    /// Right only for a generator in the frame's x-z plane ([`Self::planar_generator`]): the
+    /// surface's normal lies in the plane through the axis and the point.
+    /// [`Surface::create_offset_surface`](crate::surface::surface::Surface::create_offset_surface)
+    /// offsets any other by the surface's own normals and does not call this.
+    ///
     /// # Errors
     ///
     /// `SM_ERR_NULL_POINTER` without generator; those of the directrices, the generator
@@ -924,11 +929,27 @@ impl SurfOfRevolution {
             1.0
         };
 
+        // Not upstream: the direction from the axis the generator lies in. The surface's normal
+        // turns with it, so for a generator behind the axis (its ends and middle at no positive
+        // x) the side of the offset and the half plane kept below are those of -x. A generator
+        // on both sides keeps the x axis.
+        let gen = self.gen()?;
+        let ivl = gen.natural_interval();
+        let (mut ahead, mut behind) = (false, false);
+        for fraction in [0.0, 0.5, 1.0] {
+            let p = gen.evaluate_point(k, ivl.evaluate(fraction))?;
+            let x = (p - self.position.origin()).dot(self.position.x_axis());
+            let zero = EFF_ZERO * (1.0 + p.max_dimension());
+            ahead |= x > zero;
+            behind |= x < -zero;
+        }
+        let facing = if behind && !ahead { -1.0 } else { 1.0 };
+        let x_axis = self.position.x_axis() * facing;
+
         // Gen curve is in our (local) x-z plane, so the plane normal is our y axis.
-        let plane_norm = (-self.position.y_axis()) * sign;
+        let plane_norm = (-self.position.y_axis()) * (sign * facing);
 
         // CreateSimpleOffset() preserves SmLines and SmCircles.
-        let gen = self.gen()?;
         let tol = approx_tol_3d / 10.0;
         let mut off_curve = match gen.kind() {
             CurveKind::Line(l) => {
@@ -1008,7 +1029,6 @@ impl SurfOfRevolution {
                     // radius along the frame's x axis); upstream keeps the longer part
                     let low_mid = off_curve.evaluate_point(k, 0.5 * (domain.min() + param))?;
                     let high_mid = off_curve.evaluate_point(k, 0.5 * (param + domain.max()))?;
-                    let x_axis = self.position.x_axis();
                     let keep_high =
                         (high_mid - origin).dot(x_axis) > (low_mid - origin).dot(x_axis);
                     if keep_high {
@@ -1025,7 +1045,7 @@ impl SurfOfRevolution {
                 &domain,
                 sols.as_slice(),
                 origin,
-                self.position.x_axis(),
+                x_axis,
                 approx_tol_3d,
             )? {
                 // (not upstream, solidcraft#28696) a generator from the axis back to the
