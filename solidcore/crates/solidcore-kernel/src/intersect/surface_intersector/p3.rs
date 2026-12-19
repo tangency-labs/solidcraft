@@ -1427,10 +1427,12 @@ impl SurfaceIntersector<'_> {
     /// for: two surface evaluations and a distance, each a few roundings, with room to spare.
     const GAP_ROUNDINGS: f64 = 16.0;
 
-    /// (#34749) A bound on the distance between surface `this`'s point and surface `other`'s
-    /// point at their UVs in `uvs`: the distance computed, plus the rounding of the two
-    /// evaluations and of the distance at the points' size (`EFF_ZERO` of it, the kernel's
-    /// unit of rounding, as the curve classifier's seam bound counts it).
+    /// (#34749) The distance between surface `this`'s point and surface `other`'s point at
+    /// their UVs in `uvs`, with an allowance for the rounding of the two evaluations and of the
+    /// distance at the points' size (`EFF_ZERO` of it, the kernel's unit of rounding, as the
+    /// curve classifier's seam bound counts it). An estimate, not a proved bound: the surface
+    /// evaluators give no error bound. The allowance grows with the coordinates (1.6e-5 mm at
+    /// 1 km from the origin), far below any tolerance at a model's size.
     ///
     /// # Errors
     ///

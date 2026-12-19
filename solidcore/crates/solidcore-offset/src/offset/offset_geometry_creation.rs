@@ -3099,14 +3099,15 @@ fn repeats(k: &Kernel, ssi: &SurfaceIntersection, a: usize, b: usize, tol: f64) 
 ///
 /// # Errors
 ///
-/// Those of the drops, the piece extraction and the reversal.
-fn same_curve_within(
+/// A cancellation; those of the drops, the piece extraction and the reversal.
+pub(crate) fn same_curve_within(
     k: &Kernel,
     ca: &Curve,
     cb: &Curve,
     reversed: bool,
     within: f64,
 ) -> Result<bool> {
+    const OP: &str = "offset_geometry_creation::same_curve_within";
     let (CurveKind::BSpline(a), CurveKind::BSpline(b)) = (ca.kind(), cb.kind()) else {
         return Ok(false);
     };
@@ -3144,6 +3145,8 @@ fn same_curve_within(
     let last = cuts.len().saturating_sub(1);
     let mut from = None;
     for (i, &t) in cuts.iter().enumerate() {
+        // each drop and each piece below solves or refines: a long curve stays cancellable
+        k.check_cancelled(OP)?;
         let s = if i == 0 {
             b_start
         } else if i == last {
@@ -3170,8 +3173,9 @@ fn same_curve_within(
     }
     let mut worst = 0.0_f64;
     let mut size = 0.0_f64;
-    let mut degree = 0;
+    let mut ops = 0;
     for (t, s) in cuts.windows(2).zip(matched.windows(2)) {
+        k.check_cancelled(OP)?;
         let (&[t0, t1], &[s0, s1]) = (t, s) else {
             continue;
         };
@@ -3185,6 +3189,7 @@ fn same_curve_within(
         } else {
             b.extract_seg(s0, s1)?
         };
+        let before = piece_a.cpts().len() + piece_b.cpts().len();
         let mut pair = [piece_a, piece_b];
         if crate::nurbs::crv_tool::p2::make_compatible_exact(&mut pair).is_err() {
             return Ok(false);
@@ -3193,7 +3198,10 @@ fn same_curve_within(
         if pa.cpts().len() != pb.cpts().len() {
             return Ok(false);
         }
-        degree = degree.max(pa.degree());
+        // each control point the refinement adds is a convex combination of two others, a few
+        // roundings more on the points it moves (#34749 review)
+        let inserted = (2 * pa.cpts().len()).saturating_sub(before);
+        ops = ops.max(8 * pa.degree() + 16 + 4 * inserted);
         for (p, q) in pa.cpts().iter().zip(pb.cpts()) {
             let (dx, dy, dz) = (p.x - q.x, p.y - q.y, p.z - q.z);
             worst = worst.max((dx * dx + dy * dy + dz * dz).sqrt());
@@ -3202,9 +3210,9 @@ fn same_curve_within(
                 .fold(size, |m, x| m.max(x.abs()));
         }
     }
-    // the extraction's, the refinement's and the subtraction's rounding: `γ_(8 p + 16)` of the
-    // coordinates' size
-    let slack = gamma(8 * degree + 16) * size;
+    // the extraction's, the refinement's and the subtraction's rounding: `γ` of `8 p + 16`
+    // operations plus four per inserted control point, of the coordinates' size
+    let slack = gamma(ops) * size;
     Ok(worst.is_finite() && worst + slack <= within)
 }
 
@@ -9939,10 +9947,11 @@ impl OffsetGeometryCreation {
         // as "no curve" would go on to extend and trim the half-replaced edges: a failure of
         // either replacement is a defect, which every caller passes on ([`mating_result`]); a
         // stop is passed on as it is. No cause is chained: the deepest classed error decides an
-        // error's class, so a refusal cause would make the defect read as a refusal.
+        // error's class, so a refusal cause would make the defect read as a refusal. An
+        // unported call is passed on as it is too: it names the missing port, not the mate.
         let whole = |e: SolidError| match e {
             SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. } => e,
-            e if e.is_defect() => e,
+            e if e.is_defect() || e.is_unported_or_cancelled() => e,
             _ => defect(OP_MATE, HALF_MATED, SM_ERR),
         };
         Self::replace_edge_curves_in(
@@ -10001,7 +10010,8 @@ impl OffsetGeometryCreation {
 
     /// Whether the edges of offset edge uses `a` and `b`, one tangent edge offset by each of its
     /// faces, part by more than half the B-rep's tolerance somewhere ([`curve_lies_on`] at a
-    /// quarter, half and three quarters, both ways round) (not upstream, #34749). The stitch
+    /// quarter, half and three quarters, and each curve's two ends, both ways round) (not
+    /// upstream, #34749; the ends, #34749 review). The stitch
     /// joins two such copies by widening the kept edge's tolerance to twice their gap, so
     /// beyond half the B-rep's tolerance the joined edge would no longer fit it; nearer
     /// copies are left to extend and trim as before.
@@ -10022,6 +10032,16 @@ impl OffsetGeometryCreation {
         let half = brep.brep_tolerance(ea)? / 2.0;
         let (ia, ib) = (brep.edge_interval(ea)?, brep.edge_interval(eb)?);
         let (ca, cb) = (curve_of(brep, ca)?, curve_of(brep, cb)?);
+        // the ends too: copies that agree between their ends may part at one
+        for (c, i, o, oi) in [(ca, &ia, cb, &ib), (cb, &ib, ca, &ia)] {
+            for t in [i.min(), i.max()] {
+                let p = c.evaluate_point(k, t)?;
+                let d = o.drop_point(k, oi, p, None, half, None, SolverOperation::Minimize)?;
+                if !(d.success && d.distance <= half) {
+                    return Ok(true);
+                }
+            }
+        }
         Ok(!(curve_lies_on(k, ca, &ia, cb, &ib, half)?
             && curve_lies_on(k, cb, &ib, ca, &ia, half)?))
     }

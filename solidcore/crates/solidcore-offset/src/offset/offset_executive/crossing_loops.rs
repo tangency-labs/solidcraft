@@ -79,7 +79,7 @@ use super::p1::{OffsetExecutive, OffsetOperation};
 use super::p2::OffsetNotifications;
 use crate::curve::curve::p3::local_curve_intersect;
 use crate::curve::curve::p8::CurveIntersectOptions;
-use crate::curve::curve::Curve;
+use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{EntityRef, Result, SolidError, SM_ERR_ASSERT_FAILURE, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
@@ -1061,9 +1061,14 @@ pub(super) fn curves_cross(
             // edge, anywhere but within one of its joints, is not clear of it: an overlap from
             // one joint to the other runs along the whole bridge (#34749 review)
             if failed {
-                let from = curve_a.evaluate_point(kernel, solution.start.param(0)?)?;
-                let to = curve_a.evaluate_point(kernel, solution.end.param(0)?)?;
-                let within_one = joint_of(from).is_some_and(|j| joint_of(to) == Some(j));
+                // the whole overlapping piece near one joint, proved on its control points, not
+                // only its two ends (#34749 review)
+                let (s0, s1) = (solution.start.param(0)?, solution.end.param(0)?);
+                let from = curve_a.evaluate_point(kernel, s0)?;
+                let within_one = match joint_of(from).and_then(|j| exempt.get(j)) {
+                    Some(&joint) => piece_within(curve_a, s0, s1, joint, near),
+                    None => false,
+                };
                 if !within_one {
                     return Ok(true);
                 }
@@ -1092,6 +1097,30 @@ pub(super) fn curves_cross(
         }
     }
     Ok(false)
+}
+
+/// (not upstream, #34749 review) Whether `curve`'s piece between parameters `s` and `t` lies
+/// within `near` of `joint`, proved on its control points: a non-rational B-spline piece lies in
+/// their convex hull, and a ball is convex. `false` (not proved) for any other curve, or a piece
+/// that cannot be cut out.
+pub(super) fn piece_within(curve: &Curve, s: f64, t: f64, joint: Point3, near: f64) -> bool {
+    let CurveKind::BSpline(x) = curve.kind() else {
+        return false;
+    };
+    let Ok(n) = x.nurb_ref() else {
+        return false;
+    };
+    if n.is_rational() || !n.is_3d() {
+        return false;
+    }
+    let (lo, hi) = if s <= t { (s, t) } else { (t, s) };
+    let Ok(piece) = n.extract_seg(lo, hi) else {
+        return false;
+    };
+    piece.cpts().iter().all(|p| {
+        let (dx, dy, dz) = (p.x - joint.x, p.y - joint.y, p.z - joint.z);
+        (dx * dx + dy * dy + dz * dz).sqrt() <= near
+    })
 }
 
 fn edge_of(b: &Brep, edgeuse: EdgeuseId) -> Result<EdgeId> {
