@@ -2623,7 +2623,7 @@ mod measure;
 mod sides;
 mod uniform;
 pub use sides::round_the_axis;
-pub use sides::{ExtendedSides, SideExtension};
+pub use sides::{AxisRun, ExtendedSides, SideExtension};
 
 #[cfg(any(test, feature = "test-support"))]
 #[allow(
