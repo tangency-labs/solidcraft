@@ -1748,16 +1748,25 @@ fn new_sketch(s: &mut Session, p: &Value) -> Result<CreateResult> {
         Some(_) => return Err(bad(cmd, "`activate_part` must be true or false")),
     };
     let frame = plane_frame(p, cmd)?;
-    let plane = plane_ref(s, p, cmd)?;
     // On a face of another component's body, `activate_part` activates that component at the
     // picked placement first, as `component.activate` would, and the sketch is made there. It
     // stays active, as after an explicit activate, so what is built from the sketch lands in the
     // same part. On an error the active component goes back to what it was.
     let owner = match p.get("plane") {
-        Some(value) if activate && face::is_face(p) => face::pick_owner(s, value, &plane, cmd)?,
+        Some(value) if activate && face::is_face(p) => {
+            // Only the face's owner is read here: the component active now is not the one the
+            // sketch is made in, so it is not checked as the author (an exploded view may move
+            // it, #31065). The root stands in for it while the face is found.
+            let active = (s.active_component, s.active_occurrence_path.take());
+            s.active_component = 0;
+            let found = plane_ref(s, p, cmd).and_then(|plane| face::pick_owner(s, value, &plane, cmd));
+            (s.active_component, s.active_occurrence_path) = active;
+            found?
+        }
         _ => None,
     };
     let Some((component, path)) = owner.filter(|(component, _)| *component != s.active_component) else {
+        let plane = plane_ref(s, p, cmd)?;
         return create_sketch_on(s, p, plane, frame, cmd);
     };
     let before = (s.active_component, s.active_occurrence_path.clone());
