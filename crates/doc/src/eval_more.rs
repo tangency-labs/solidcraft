@@ -1861,10 +1861,22 @@ fn rebuild_surface_sheet(st: &mut ModelState, i: usize) -> Result<()> {
     // What the body's faces were made for, as the sheet last built it.
     let prev = std::mem::take(&mut sk.parts);
     let solid = sk.build()?;
+    install_surface_sheet(st, i, sk, solid, &prev)
+}
+
+/// Install the exact solid already checked against the new flat. Reuse the
+/// previous face lineage without running the sheet builder a second time.
+fn install_surface_sheet(
+    st: &mut ModelState,
+    i: usize,
+    mut sk: crate::SurfaceSheet,
+    solid: Body,
+    prev: &[Option<crate::sheet_surface_convert::SheetFace>],
+) -> Result<()> {
     // Built from the sheet, the body is at the sheet's size again.
     sk.scaled = None;
     let b = st.bodies.iter_mut().find(|b| b.name == sk.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", sk.body)))?;
-    let lineage = crate::lineage::SheetBefore::of(b, &prev).and_then(|before| crate::lineage::sheet_lineage(Some(before), &sk, &solid));
+    let lineage = crate::lineage::SheetBefore::of(b, prev).and_then(|before| crate::lineage::sheet_lineage(Some(before), &sk, &solid));
     replace_traced_sheet_body(b, solid, lineage, &sk.frames);
     st.surface_sheets.set(i, sk);
     Ok(())
@@ -3349,7 +3361,8 @@ pub(super) fn surface_hole_cut(f: &Feature, st: &mut ModelState, tools: &[super:
     Ok(handled)
 }
 
-/// An untapered extrude join one sheet thick in the plane of a flat panel of a sheet made from
+/// Press Pull on a straight free wall grows the panel across its full thickness (#4713), as does
+/// an untapered extrude join one sheet thick in the plane of a flat panel of a sheet made from
 /// surfaces (#6748), folded or flat, of the bodies the join takes part in (see [`takes_part`]),
 /// that touches that panel's material and no other piece of the sheet: its footprint becomes part
 /// of the panel's outline, so the flat, its DXF and a refold keep it, and it follows its sketch as
@@ -3374,11 +3387,49 @@ pub(super) fn surface_sheet_join(
     let plane = ss.plane;
     let n = plane.normal();
     let (lo, hi) = (c.interval.0.min(c.interval.1), c.interval.0.max(c.interval.1));
+    // Press Pull and Extrude from a face both store the projected face as
+    // a linked sketch. Preserve ordinary multi-body and thin joins.
+    let selected = if targets.is_empty() { f.participants.as_slice() } else { targets };
+    let single = match selected {
+        [body] if body != "*" => Some(body.as_str()),
+        _ => None,
+    };
+    let rim_candidate = single.is_some()
+        && matches!(f.kind, FeatureKind::Extrude { thin: None, .. })
+        && matches!(profiles, ProfileSel::LinkedFaces { links } if !links.is_empty()
+            && links.iter().all(|id| ss.sketch.links.iter().any(|link| &link.id == id && link.auto_face && !link.lost)));
     for (i, sk) in st.surface_sheets.iter().enumerate() {
-        if !st.body(&sk.body).is_some_and(|mb| takes_part(f, targets, mb)) {
+        // A body lookup scans the model. Discard unrelated sheets first.
+        if single.is_some_and(|body| sk.body != body) {
+            continue;
+        }
+        let Some(mb) = st.body(&sk.body).filter(|mb| takes_part(f, targets, mb)) else { continue };
+        // An in-place Move or Align remakes the solid without carrying the
+        // sheet's panel frames. Its outline can still match while a hole has
+        // moved. A scaled sheet or one marked by an earlier unsupported
+        // edit would also lose that change if rebuilt from its outline.
+        if rim_candidate && (mb.sketch_frames.is_none() || sk.altered_by.is_some() || sk.scaled.is_some()) {
             continue;
         }
         let Some((panels, _)) = sk.pieces_in_space() else { continue };
+        if rim_candidate {
+            let local = match tool_frame(&sk.body) {
+                Some(m) => placed_plane(&m, &plane)?,
+                None => plane,
+            };
+            if let Some((mut grown, added)) = sk.join_rims(&panels, &local, (lo, hi), &regions)? {
+                let prev = std::mem::take(&mut grown.parts);
+                let solid = grown.build()?;
+                if !cad_geom::profile::area_change_matches(&sk.regions, &grown.regions, added, 1e-6) {
+                    return Err(DocError::Invalid(
+                        "Press Pull cannot add the full strip to the blank. Check for overlap with a bend, cut or another panel.".into(),
+                    ));
+                }
+                let name = grown.body.clone();
+                install_surface_sheet(st, i, grown, solid, &prev)?;
+                return Ok(vec![name]);
+            }
+        }
         let Ok(dev) = sk.develop() else { continue };
         let Ok(pieces) = crate::sheet_surface::pieces(&dev, &[], &[], &mut sheet::FlatWork::new()) else { continue };
         let pieces = pieces.geometry;

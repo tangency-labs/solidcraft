@@ -6241,6 +6241,55 @@ mod tests {
         crate::SurfaceSheet::base("Plate", "Rule", &rule, cad_values::Plane::XY, region, &[], 1).unwrap().0
     }
 
+    /// A wall spanning only part of the thickness, one recessed between the
+    /// skins, or one reaching beyond its support must not be filled to a box.
+    /// Two possible supports are ambiguous, regardless of panel order.
+    #[test]
+    fn press_pull_requires_a_complete_wall_on_one_free_rim() {
+        let sheet = review_source_plate();
+        let plane = cad_values::Plane::new(Vec3::new(20.0, 0.0, 0.0), Vec3::Y, Vec3::Z).unwrap();
+        let (panels, _) = sheet.pieces_in_space().unwrap();
+        let wall = |width: f64, height: f64| Region2 {
+            outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(width, 0.0), Vec2::new(width, height), Vec2::new(0.0, 2.0)]),
+            holes: Vec::new(),
+        };
+        let full = wall(10.0, 2.0);
+        let (_, area) = sheet.join_rims(&panels, &plane, (0.0, 3.0), std::slice::from_ref(&full)).unwrap().unwrap();
+        assert!((area - 30.0).abs() < 1e-8);
+        let partial =
+            Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(10.0, 1.0), Vec2::new(0.0, 1.0)]), holes: Vec::new() };
+        for invalid in [partial, wall(10.0, 1.0), wall(11.0, 2.0)] {
+            assert!(sheet.join_rims(&panels, &plane, (0.0, 3.0), &[invalid]).unwrap().is_none());
+        }
+        assert!(sheet.join_rims(&panels, &plane, (-1.0, 3.0), std::slice::from_ref(&full)).unwrap().is_none());
+        let mut duplicate = panels[0].clone();
+        duplicate.0 += 1;
+        for candidates in [[panels[0].clone(), duplicate.clone()], [duplicate, panels[0].clone()]] {
+            let error = sheet.join_rims(&candidates, &plane, (0.0, 3.0), std::slice::from_ref(&full)).unwrap_err();
+            assert!(error.to_string().contains("more than one matching sheet edge"), "{error}");
+        }
+    }
+
+    #[test]
+    fn press_pull_checks_the_new_edge_in_panel_coordinates() {
+        let sheet = review_source_plate();
+        let plane = cad_values::Plane::new(Vec3::new(20.0, 0.0, 0.0), Vec3::Y, Vec3::Z).unwrap();
+        let (panels, _) = sheet.pieces_in_space().unwrap();
+        let wall =
+            Region2 { outer: Loop2::polygon(&[Vec2::ZERO, Vec2::new(10.0, 0.0), Vec2::new(10.0, 2.0), Vec2::new(0.0, 2.0)]), holes: Vec::new() };
+        let refusal = |plane: &cad_values::Plane, distance| {
+            sheet.join_rims(&panels, plane, (0.0, distance), std::slice::from_ref(&wall)).unwrap_err().to_string()
+        };
+        // The edge reaches the limit at x = 20 + distance.
+        assert!(refusal(&plane, 9_999_980.0).contains("coordinate limit"));
+        for invalid in [f64::INFINITY, f64::NAN] {
+            assert!(refusal(&plane, invalid).contains("finite"));
+            let mut invalid_plane = plane;
+            invalid_plane.origin.x = invalid;
+            assert!(refusal(&invalid_plane, 3.0).contains("finite"));
+        }
+    }
+
     #[test]
     fn a_large_sketch_skips_mapping_sheet_walls_with_no_name_sources() {
         let mut sheet = review_source_plate();

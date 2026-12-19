@@ -25,6 +25,23 @@ pub fn region_extent_along(region: &Region2, direction: Vec2, eps: f64) -> Optio
     solidcraft_kernel::affine::region_extent_along(region, direction, eps)
 }
 
+/// Only an unperforated wall pulled from the selected face can extend a
+/// single free edge through the stock thickness (#4713).
+#[must_use]
+pub fn rim_strip(
+    face: &Region2,
+    plane: &cad_values::Plane,
+    span: (f64, f64),
+    panel: &Rigid3,
+    thickness: f64,
+    material: &Region2,
+) -> Option<(Region2, f64)> {
+    if !face.holes.is_empty() {
+        return None;
+    }
+    cad_geom::profile::exterior_strip(&material.outer, panel, thickness, &face.outer, plane, span, 1e-7)
+}
+
 impl Fold {
     /// What bead `b` does to the folded solid of a sheet `t` thick: the footprint its panel's
     /// faces leave open, in the flat, and its faces in space.
