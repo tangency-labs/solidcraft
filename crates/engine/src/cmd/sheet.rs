@@ -1293,6 +1293,7 @@ fn fold(s: &mut Session, p: &Value) -> Result<Value> {
         flip: bool_(p, "flip").unwrap_or(false),
         fixed: fixed.map(Position),
         stays,
+        side_as_before: false,
         body: body.map(BodyName),
     };
     settle_side(s, &mut kind, cmd)?;
