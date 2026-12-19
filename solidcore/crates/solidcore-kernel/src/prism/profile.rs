@@ -847,7 +847,15 @@ impl Seg2 {
                 let tri_err = gamma(6) * (u.x * v.y).abs().max((u.y * v.x).abs());
                 Some((value, gamma(8) * size + tri.abs() * fb + tri_err * f))
             }
-            Seg2::Rational { .. } => rational_area::green(&self.spans()?.pop()?),
+            Seg2::Rational { n, ref p, ref w } => {
+                let controls: Vec<[f64; 3]> = p
+                    .iter()
+                    .zip(w)
+                    .take(usize::from(n) + 1)
+                    .map(|(q, k)| [q.x, q.y, *k])
+                    .collect();
+                rational_area::green(&controls)
+            }
             Seg2::Cubic { .. } | Seg2::Bezier { .. } => {
                 let span = self.spans()?.pop()?;
                 let x: Vec<f64> = span.iter().map(|p| p[0]).collect();

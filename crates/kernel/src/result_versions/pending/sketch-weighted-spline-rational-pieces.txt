@@ -1,0 +1,1 @@
+sketch: a weighted control spline above degree 2 gives its knot spans as exact rational pieces in its profile instead of 24 chords a span (#34064)

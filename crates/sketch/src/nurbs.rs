@@ -81,15 +81,18 @@ fn lowered_exactly(span: &[HPoint]) -> Option<Vec<HPoint>> {
 }
 
 /// The homogeneous span `span` (degree 3 to [`cad_values::MAX_BEZIER_DEGREE`]) as the rational
-/// piece of its degree: its control points and their weights over the largest of them (a common
-/// factor of the weights leaves the curve and its parameter as they are; the largest weight 1
-/// keeps every weight within the range the kernel takes for any ratio up to 10⁹).
+/// piece of its degree: its control points and their weights as the spline gives them, or over
+/// the largest of them where one lies outside 10⁻⁹…10⁹, the range the kernel takes (a common
+/// factor of the weights leaves the curve and its parameter as they are; the largest 1 brings
+/// any ratio up to 10⁹ into range).
 fn rational_piece(span: &[HPoint]) -> Option<Seg2> {
     let n = u8::try_from(span.len().checked_sub(1)?).ok()?;
     if !(3..=cad_values::MAX_BEZIER_DEGREE).contains(&usize::from(n)) {
         return None;
     }
     let top = span.iter().map(|q| q.w).fold(0.0, f64::max);
+    let low = span.iter().map(|q| q.w).fold(f64::INFINITY, f64::min);
+    let top = if low > 1e-9 && top < 1e9 { 1.0 } else { top };
     let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
     let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
     for ((slot, weight), q) in p.iter_mut().zip(w.iter_mut()).zip(span) {

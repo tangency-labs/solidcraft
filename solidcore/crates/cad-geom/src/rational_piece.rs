@@ -136,22 +136,65 @@ pub fn derivatives(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL
     x.iter().all(|q| q.is_finite()).then_some(x)
 }
 
-/// How many chords (fractional) keep a polyline of the piece within `tol` of it: the polynomial
-/// bound on the homogeneous control points' second differences, divided by the smallest weight
-/// (the curve is the homogeneous curve divided by a weight sum at least the smallest weight), and
-/// raised by the ratio of the largest weight to the smallest for the quotient's own bend.
+/// How many chords (fractional) keep a polyline of the piece within `tol` of it: a chord over
+/// `1/k` of the parameter strays at most an eighth of the second derivative's bound over `k²`,
+/// that bound from [`derivative_bounds`].
 pub fn chords(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL], tol: f64) -> f64 {
     let k = degree(n);
-    let used = w.get(..=k).unwrap_or(w);
-    let (lo, hi) = used.iter().fold((f64::INFINITY, 0.0f64), |(lo, hi), x| (lo.min(*x), hi.max(*x)));
-    let pts = p.get(..=k).unwrap_or(p);
-    let second = pts
-        .windows(3)
-        .map(|x| if let [a, b, c] = x { (*a - *b * 2.0 + *c).len() } else { 0.0 })
-        .fold(0.0, f64::max);
-    let reach = pts.iter().map(|q| (*q - pts.first().copied().unwrap_or(Vec2::ZERO)).len()).fold(0.0, f64::max);
-    let d2 = (second + reach) * (k * k) as f64 * (hi / lo).powi(2);
-    (d2 / (8.0 * tol)).sqrt()
+    let (pts, weights) = (p.get(..=k).unwrap_or(p), w.get(..=k).unwrap_or(w));
+    match derivative_bounds(pts, weights) {
+        Some([_, d2, ..]) => (d2 / (8.0 * tol)).sqrt(),
+        None => f64::INFINITY,
+    }
+}
+
+/// Bounds on the size of the derivatives 1 to 4 of the polynomial Bézier over `p` on `[0, 1]`:
+/// the `j`-th derivative is `n!/(n − j)!` times the Bézier of the `j`-th differences, which lies
+/// in their hull.
+pub fn polynomial_bounds(p: &[Vec2]) -> [f64; 4] {
+    let mut out = [0.0; 4];
+    let mut diffs: Vec<Vec2> = p.to_vec();
+    let mut factor = 1.0;
+    for slot in &mut out {
+        let degree = diffs.len().saturating_sub(1);
+        if degree == 0 {
+            break;
+        }
+        factor *= degree as f64;
+        diffs = diffs.windows(2).map(|x| if let [a, b] = x { *b - *a } else { Vec2::ZERO }).collect();
+        *slot = factor * diffs.iter().map(|d| d.len()).fold(0.0, f64::max);
+    }
+    out
+}
+
+/// Bounds on the size of the derivatives 1 to 4 on `[0, 1]` of the rational Bézier over `p`
+/// with weights `w`: about `a = p_0`, `(C − a) d = N` with `N = Σ w_i (p_i − a) B_i` and `d =
+/// Σ w_i B_i`, so Leibniz's rule gives `C^(k) d = N^(k) − Σ_(j=1..k) C(k, j) d^(j) C^(k−j)`;
+/// `|C − a|` is at most the farthest control from `a` (positive weights keep the curve in their
+/// hull), the polynomials' derivatives are bounded by [`polynomial_bounds`], and `d` is at least
+/// the least weight (a convex combination of them). `None` for a weight that is not positive or
+/// lengths that differ.
+pub fn derivative_bounds(p: &[Vec2], w: &[f64]) -> Option<[f64; 4]> {
+    let a = *p.first()?;
+    let dmin = w.iter().copied().fold(f64::INFINITY, f64::min);
+    if !(dmin > 0.0 && dmin.is_finite()) || p.len() != w.len() {
+        return None;
+    }
+    let num: Vec<Vec2> = p.iter().zip(w).map(|(q, k)| (*q - a) * *k).collect();
+    let den: Vec<Vec2> = w.iter().map(|k| Vec2::new(*k, 0.0)).collect();
+    let (nb, db) = (polynomial_bounds(&num), polynomial_bounds(&den));
+    let mut c = [p.iter().map(|q| (*q - a).len()).fold(0.0, f64::max), 0.0, 0.0, 0.0, 0.0];
+    for k in 1..=4usize {
+        let mut s = nb.get(k - 1).copied().unwrap_or(0.0);
+        for j in 1..=k {
+            s += binom(k, j) * db.get(j - 1).copied().unwrap_or(0.0) * c.get(k - j).copied().unwrap_or(0.0);
+        }
+        if let Some(slot) = c.get_mut(k) {
+            *slot = s / dmin;
+        }
+    }
+    let [_, b1, b2, b3, b4] = c;
+    [b1, b2, b3, b4].iter().all(|x| x.is_finite()).then_some([b1, b2, b3, b4])
 }
 
 /// The weights `w` (degree `n = w.len() - 1`, all positive) reparametrised so that both end
@@ -321,5 +364,32 @@ mod tests {
             assert!((s.point_at(f64::from(i) / 16.0).len() - 10.0).abs() < 1e-12);
         }
         assert!(end_weights_one(&[1.0]).is_none() && end_weights_one(&[1.0, 0.0]).is_none());
+    }
+
+    /// The pre-review's counterexample to the old chord count: controls (3.196, 3.831),
+    /// (5.803, 9.188), (3.999, 8.800), (7.586, 1.523) with weights 1, 1, 20, 1, whose second
+    /// derivative reaches past the old estimate. The Leibniz bound holds it at every sample (the
+    /// second derivative by central differences, step 1e-4, within 1e-3 of its size), and the
+    /// polyline of `chords` pieces stays within `tol` of the curve at each chord's middle.
+    #[test]
+    fn the_chord_count_holds_a_sharp_weight() {
+        let pts = [Vec2::new(3.196, 3.831), Vec2::new(5.803, 9.188), Vec2::new(3.999, 8.800), Vec2::new(7.586, 1.523)];
+        let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        p[..4].copy_from_slice(&pts);
+        w[..4].copy_from_slice(&[1.0, 1.0, 20.0, 1.0]);
+        let [_, d2, ..] = derivative_bounds(&pts, &w[..4]).unwrap();
+        let h = 1e-4;
+        for i in 1..1000 {
+            let t = f64::from(i) / 1000.0;
+            let second = (point_at(3, &p, &w, t + h) - point_at(3, &p, &w, t) * 2.0 + point_at(3, &p, &w, t - h)) / (h * h);
+            assert!(second.len() <= d2 * (1.0 + 1e-3), "{t}: {} over {d2}", second.len());
+        }
+        let tol = 1e-3;
+        let k = chords(3, &p, &w, tol).ceil() as usize;
+        for i in 0..k {
+            let (t0, t1) = (i as f64 / k as f64, (i + 1) as f64 / k as f64);
+            let (a, b, m) = (point_at(3, &p, &w, t0), point_at(3, &p, &w, t1), point_at(3, &p, &w, 0.5 * (t0 + t1)));
+            assert!((m - (a + b) * 0.5).len() <= tol, "chord {i} of {k}");
+        }
     }
 }

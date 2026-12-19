@@ -254,8 +254,8 @@ fn a_control_point_of_a_spline_with_its_own_knots_cannot_be_removed() {
 /// weights 1, 2, 2, 1 on one clamped span. Its profile is one rational piece whose middle is
 /// `Σ C(3, i) w_i p_i / Σ C(3, i) w_i = ((0, 0) + 6 (10, 10) + 6 (20, 10) + (30, 0)) / 14 =
 /// (15, 60/7)`; extruded 10 along z it is a rational spline face of degree 3 along the curve and
-/// 1 across, its weights along the curve proportional to 1, 2, 2, 1 and its control points the
-/// curve's at z = 0 and z = 10.
+/// 1 across, its weights along the curve 1, 2, 2, 1 as given and its control points the curve's
+/// at z = 0 and z = 10.
 #[test]
 fn a_weighted_cubic_extrudes_to_a_rational_face_with_its_weights() {
     let mut s = crate::session();
@@ -283,7 +283,7 @@ fn a_weighted_cubic_extrudes_to_a_rational_face_with_its_weights() {
         assert_eq!(pts.len(), 4);
         let w: Vec<f64> = wts.iter().map(|v| v.as_f64().unwrap()).collect();
         for (got, want) in w.iter().zip([1.0, 2.0, 2.0, 1.0]) {
-            assert!((got / w[0] - want).abs() < 1e-12, "weights {w:?}");
+            assert!((got - want).abs() < 1e-12, "weights {w:?}");
         }
         let xyz: Vec<[f64; 3]> = pts.iter().map(|p| [p[0].as_f64().unwrap(), p[1].as_f64().unwrap(), p[2].as_f64().unwrap()]).collect();
         let forward = xyz[0][0] < xyz[3][0];
@@ -293,4 +293,27 @@ fn a_weighted_cubic_extrudes_to_a_rational_face_with_its_weights() {
             assert!((q[2] - xyz[0][2]).abs() < 1e-9 && (q[2].abs() < 1e-9 || (q[2] - 10.0).abs() < 1e-9), "{xyz:?}");
         }
     }
+}
+
+/// The issue's rational cubic closed by its chord along y = 0 and extruded 10 is a solid of
+/// volume `10 · 900 I`. Homogeneously `X = 60t − 30t³`, `Y = 60t − 60t²`, `k = 1 + 3t − 3t²`, so
+/// `x y' − y x' = −1800 t² (t² − 2t + 2) / k²` and the chord adds nothing (y = 0 on it): the area
+/// is `900 I`, `I = ∫_0^1 t² (t² − 2t + 2) / (3t² − 3t − 1)² dt = 8/21 + (2/7) J`, `J = (2/√21)
+/// ln((5 − √21)/2)` (by partial fractions, as in solidcore's `rational_area` tests).
+#[test]
+fn a_closed_weighted_cubic_extrudes_to_its_closed_form_volume() {
+    let mut s = crate::session();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, KNOTS_CMD, json!({"points": [[0, 0], [10, 10], [20, 10], [30, 0]], "degree": 3, "knots": [0, 0, 0, 0, 1, 1, 1, 1], "weights": [1, 2, 2, 1]}));
+    run(&mut s, "sketch.line", json!({"points": [[30, 0], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Rational"}));
+    let result = s.model.result(s.doc.features.last().unwrap().id).unwrap();
+    assert!(result.error.is_none(), "{:?}", result.error);
+    let st = s.model.state();
+    assert_eq!(st.bodies.len(), 1);
+    let volume = solidcraft_kernel::measure(&st.bodies[0].body).unwrap().volume;
+    let r = 21f64.sqrt();
+    let want = 9000.0 * (8.0 / 21.0 + 2.0 / 7.0 * (2.0 / r * ((5.0 - r) / 2.0).det_ln()));
+    assert!((volume - want).abs() < 1e-6 * want, "volume {volume}, closed form {want}");
 }

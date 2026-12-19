@@ -45,8 +45,9 @@ pub enum Seg2 {
         n: u8,
         p: [Vec2; MAX_BEZIER_CTRL],
     },
-    /// Rational Bézier of degree `n` (1…[`MAX_BEZIER_DEGREE`]) over `p[0..=n]` with positive
-    /// weights `w[0..=n]` (the rest unused).
+    /// Rational Bézier of degree `n` (3…[`MAX_BEZIER_DEGREE`]) over `p[0..=n]` with positive
+    /// weights `w[0..=n]` (the rest unused): a knot span of a weighted spline that is not a
+    /// conic (a degree-2 span is a [`Seg2::Conic`]).
     Rational {
         n: u8,
         p: [Vec2; MAX_BEZIER_CTRL],

@@ -19,21 +19,22 @@
 //! even) q_l 2 r^(l+1) / (l + 1)`, and `|∫ g / K| <= Σ_l |g_l| ∫ |s|^l ds / k_low² = Σ_l |g_l| 2
 //! r^(l+1) / (l + 1) / k_low²`. The Taylor coefficients of a Bernstein polynomial `b` of degree
 //! `n` about `c` are `C(n, j) (Δ^j b)(c)`, `Δ^j b` the `j`-th differences read as a Bernstein
-//! polynomial of degree `n - j` (de Casteljau at `c`). Every number past the controls is an
-//! outward-rounded interval ([`Ivl`]), so each piece's enclosure holds its integral exactly,
-//! and the sum over the pieces holds the term.
+//! polynomial of degree `n - j` (de Casteljau at `c`). Every number past the stored controls
+//! and weights is an outward-rounded interval ([`Ivl`]), the homogeneous products `w x`, `w y`
+//! too, so each piece's enclosure holds its integral exactly, and the sum over the pieces holds
+//! the term.
 //!
 //! **The choice of `q`.** `q` is the quotient `N / K` as a power series about `c`, to degree
 //! [`QUOTIENT_DEGREE`], read at its intervals' middles (its coefficients are plain doubles; how
 //! they rounded does not matter, the identity holds for every `q`). It makes `g`'s coefficients
 //! through that degree vanish but for rounding, so the bound falls as `(r / ρ)^(D + 1)`, `ρ` the
 //! distance from the piece to the nearest complex zero of `k`. The pieces are quartered (from
-//! 4, [`PIECES`]) until the bound is within [`TARGET`] of the term's size; past the last count
-//! the bound returned is still proved, only wider.
+//! 4, [`PIECES`]) until the bound is within [`target`] of the term's size (or of its controls'
+//! reach squared, for a term of nearly no area), or until a finer level no longer halves it
+//! (rounding, not the series, then rules it); the least bound met is returned, proved at every
+//! level, only wider at a coarse one.
 
 use cad_geom::interval::{gamma, round_up, Ivl};
-
-use super::H2;
 
 /// The degree of the power-series quotient `q` on each piece.
 const QUOTIENT_DEGREE: usize = 16;
@@ -48,26 +49,44 @@ fn target() -> f64 {
     gamma(1024)
 }
 
-/// Green's term of the homogeneous span (degree 1 ..= 16) and a proved bound on its error
-/// (module docs). `None` for a weight that is not positive, a control that is not finite, or an
-/// enclosure that is not finite.
-pub(super) fn green(span: &[H2]) -> Option<(f64, f64)> {
-    let finite = span.iter().flatten().all(|v| v.is_finite());
-    let low = span.iter().map(|q| q[2]).fold(f64::INFINITY, f64::min);
-    if !(finite && low > 0.0 && (2..=17).contains(&span.len())) {
+/// Green's term of the piece with control points and weights `controls` (each `[x, y, w]`,
+/// degree 1 ..= 16) and a proved bound on its error (module docs). The homogeneous controls
+/// `(w x, w y, w)` are formed as enclosures, so the bound holds for the piece as stored. `None`
+/// for a weight that is not positive, a control that is not finite, or an enclosure that is not
+/// finite.
+pub(super) fn green(controls: &[[f64; 3]]) -> Option<(f64, f64)> {
+    let finite = controls.iter().flatten().all(|v| v.is_finite());
+    let low = controls.iter().map(|q| q[2]).fold(f64::INFINITY, f64::min);
+    if !(finite && low > 0.0 && (2..=17).contains(&controls.len())) {
         return None;
     }
-    let mut last = None;
+    let span: Vec<[Ivl; 3]> = controls
+        .iter()
+        .map(|q| {
+            let w = Ivl::from(q[2]);
+            [Ivl::from(q[0]) * w, Ivl::from(q[1]) * w, w]
+        })
+        .collect();
+    // the scale below which the term is rounding: its controls' reach squared (the size every
+    // other segment kind's term is bounded against, a term of nearly no area included)
+    let reach = controls.iter().map(|q| q[0].abs().max(q[1].abs())).fold(0.0, f64::max);
+    let mut last: Option<(f64, f64)> = None;
     for pieces in PIECES {
-        let (total, size) = pieces_sum(span, pieces, low)?;
+        let (total, size) = pieces_sum(&span, pieces, low)?;
         let value = total.mid();
         let bound = round_up(total.hi - value).max(round_up(value - total.lo));
         if !(value.is_finite() && bound.is_finite()) {
             return None;
         }
-        // halving is exact: the term is half the integral, and so is its bound
-        last = Some((value * 0.5, bound * 0.5));
-        if bound <= target() * size {
+        // halving is exact (but for subnormals, rounded up then): the term is half the
+        // integral, and so is its bound
+        let next = (value * 0.5, round_up(bound * 0.5));
+        // a finer level that no longer halves the bound has met its rounding: keep the better
+        let stalled = last.is_some_and(|(_, b)| next.1 > 0.5 * b);
+        if last.is_none_or(|(_, b)| next.1 < b) {
+            last = Some(next);
+        }
+        if bound <= target() * size.max(reach * reach) || stalled {
             break;
         }
     }
@@ -82,10 +101,10 @@ fn binomial(n: usize, k: usize) -> f64 {
     (0..k.min(n - k)).fold(1.0, |v, i| v * (n - i) as f64 / (i + 1) as f64)
 }
 
-/// The Taylor coefficients about `c` of the Bernstein polynomial with coefficients `b`:
-/// `C(n, j) (Δ^j b)(c)` for `j` in `0..=n`, enclosed.
-fn taylor(b: impl Iterator<Item = f64>, c: Ivl) -> Vec<Ivl> {
-    let mut diff: Vec<Ivl> = b.map(Ivl::from).collect();
+/// The Taylor coefficients about `c` of the Bernstein polynomial with (enclosed) coefficients
+/// `b`: `C(n, j) (Δ^j b)(c)` for `j` in `0..=n`, enclosed.
+fn taylor(b: impl Iterator<Item = Ivl>, c: Ivl) -> Vec<Ivl> {
+    let mut diff: Vec<Ivl> = b.collect();
     let n = diff.len().saturating_sub(1);
     let u = Ivl::from(1.0) - c;
     let mut out = Vec::new();
@@ -144,7 +163,7 @@ fn deriv(a: &[Ivl]) -> Vec<Ivl> {
 
 /// The enclosure of `∫_0^1 N / K dt` summed over `pieces` equal pieces, and the sum of the
 /// pieces' magnitudes (module docs); `low` the least weight.
-fn pieces_sum(span: &[H2], pieces: u32, low: f64) -> Option<(Ivl, f64)> {
+fn pieces_sum(span: &[[Ivl; 3]], pieces: u32, low: f64) -> Option<(Ivl, f64)> {
     let r = 0.5 / f64::from(pieces);
     let mut total = p_zero();
     let mut size = 0.0;
@@ -230,8 +249,8 @@ mod tests {
         let (p1, p2) = (mid(a, apex), mid(b, apex));
         let span = [
             [a[0], a[1], 1.0],
-            [p1[0] * m, p1[1] * m, m],
-            [p2[0] * m, p2[1] * m, m],
+            [p1[0], p1[1], m],
+            [p2[0], p2[1], m],
             [b[0], b[1], 1.0],
         ];
         let (value, bound) = green(&span).unwrap();
@@ -252,8 +271,8 @@ mod tests {
     fn the_issues_rational_cubic_has_its_closed_form_term() {
         let span = [
             [0.0, 0.0, 1.0],
-            [20.0, 20.0, 2.0],
-            [40.0, 20.0, 2.0],
+            [10.0, 10.0, 2.0],
+            [20.0, 10.0, 2.0],
             [30.0, 0.0, 1.0],
         ];
         let (value, bound) = green(&span).unwrap();
@@ -271,13 +290,22 @@ mod tests {
     fn equal_weights_give_the_polynomial_term() {
         let span = [
             [0.0, 0.0, 3.0],
-            [30.0, 30.0, 3.0],
-            [60.0, 30.0, 3.0],
-            [90.0, 0.0, 3.0],
+            [10.0, 10.0, 3.0],
+            [20.0, 10.0, 3.0],
+            [30.0, 0.0, 3.0],
         ];
         let (value, bound) = green(&span).unwrap();
         assert!((value + 150.0).abs() <= bound, "{value} ± {bound}");
         assert!(bound <= 1e-11, "bound {bound}");
+    }
+
+    /// A piece along the x axis (y = 0 throughout) has no area: its term is 0, bounded by the
+    /// rounding of its controls' reach squared at the first level, not refined to the last.
+    #[test]
+    fn a_term_of_no_area_is_zero_at_once() {
+        let span = [[0.0, 0.0, 1.0], [10.0, 0.0, 2.0], [20.0, 0.0, 5.0], [30.0, 0.0, 1.0]];
+        let (value, bound) = green(&span).unwrap();
+        assert!(value.abs() <= bound && bound <= 1e-10, "{value} ± {bound}");
     }
 
     /// A weight that is not positive has no term.

@@ -2702,7 +2702,7 @@ fn derivative_bounds(seg: &Seg2) -> Option<[f64; 4]> {
             let b4 = (4.0 * d1 * b3 + 6.0 * d2 * b2) / dmin;
             [b1, b2, b3, b4]
         }
-        Seg2::Rational { n, ref p, ref w } => rational_bounds(p.get(..=usize::from(n))?, w.get(..=usize::from(n))?)?,
+        Seg2::Rational { n, ref p, ref w } => cad_geom::rational_piece::derivative_bounds(p.get(..=usize::from(n))?, w.get(..=usize::from(n))?)?,
     };
     b.iter().all(|x| x.is_finite()).then_some(b)
 }
@@ -2716,33 +2716,6 @@ fn across_bounds(seg: &Seg2) -> Option<[f64; 4]> {
         Seg2::Arc { .. } => derivative_bounds(seg),
         _ => derivative_bounds(&seg.map_controls(|p| Vec2::new(p.x, 0.0))),
     }
-}
-
-/// [`derivative_bounds`] of the rational Bézier with control points `p` and weights `w`, as a
-/// conic's: about `a = p_0`, `(C - a) d = N` with `N = Σ w_i (p_i - a) B_i` and `d = Σ w_i B_i`,
-/// so Leibniz's rule gives `C^(k) d = N^(k) - Σ_(j=1..k) C(k, j) d^(j) C^(k-j)`; `|C - a|` is at
-/// most the farthest control from `a` (positive weights keep the curve in their hull), the
-/// polynomials' derivatives are bounded by [`polynomial_bounds`], and `d` is at least the least
-/// weight (a convex combination of them). `None` for a weight that is not positive.
-fn rational_bounds(p: &[Vec2], w: &[f64]) -> Option<[f64; 4]> {
-    let a = *p.first()?;
-    let dmin = w.iter().copied().fold(f64::INFINITY, f64::min);
-    if !(dmin > 0.0 && dmin.is_finite()) || p.len() != w.len() {
-        return None;
-    }
-    let num: Vec<Vec2> = p.iter().zip(w).map(|(q, k)| (*q - a) * *k).collect();
-    let den: Vec<Vec2> = w.iter().map(|k| Vec2::new(*k, 0.0)).collect();
-    let (nb, db) = (polynomial_bounds(&num), polynomial_bounds(&den));
-    let mut c = [p.iter().map(|q| (*q - a).len()).fold(0.0, f64::max), 0.0, 0.0, 0.0, 0.0];
-    const BINOMIAL: [[f64; 5]; 5] = [[1.0, 0.0, 0.0, 0.0, 0.0], [1.0, 1.0, 0.0, 0.0, 0.0], [1.0, 2.0, 1.0, 0.0, 0.0], [1.0, 3.0, 3.0, 1.0, 0.0], [1.0, 4.0, 6.0, 4.0, 1.0]];
-    for k in 1..=4 {
-        let mut s = nb[k - 1];
-        for j in 1..=k {
-            s += BINOMIAL[k][j] * db[j - 1] * c[k - j];
-        }
-        c[k] = s / dmin;
-    }
-    Some([c[1], c[2], c[3], c[4]])
 }
 
 /// [`derivative_bounds`] of the polynomial Bézier with control points `p`.
