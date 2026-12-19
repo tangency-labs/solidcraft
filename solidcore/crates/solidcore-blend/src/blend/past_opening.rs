@@ -27,7 +27,10 @@
 //!    from), less the part: the two faces run on across the opening and the edge between them
 //!    with them, within the part's own outline. The part's curves the fill cuts at the
 //!    column's sides are joined again ([`join_run_on`]);
-//! 3. rounds the edges on that body (the picked ones and their run-on inside the column);
+//! 3. rounds the edges on that body (each picked edge as rejoined across the opening — so where
+//!    the opening split one edge, the far span rejoins it and is rounded too, picked or not —
+//!    plus any separate run-on inside the column; spans parted by another feature such
+//!    as a rib stay unpicked);
 //! 4. cuts the opening again: the column less the part as it was. What the round adds outside
 //!    the column is then the round on the part before the opening, and nothing of the fill is
 //!    left.

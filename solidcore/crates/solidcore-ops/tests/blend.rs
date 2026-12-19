@@ -27184,6 +27184,173 @@ fn a_round_run_on_across_a_pocket_under_a_stepped_rim_is_the_round_before_the_cu
     assert!((v - e).abs() < 1e-6, "{v} vs {e}");
 }
 
+/// A 50 m plate (`size` about 70 711 mm, so `past_opening`'s tolerance `size * 1e-6` is about
+/// 0.0707 mm) carrying a half-cylinder boss (r 0.2, h 0.4, x >= 0) with a r 0.04 pocket at
+/// (0.18, 0) splitting its curved foot arc, and a separate 20 x 20 x 10 boss at
+/// [-100, -80] x [-20, 0] x [10, 20] whose vertical corner (-80, 0) is chamfered 0.08 mm (leaving
+/// a 0.08 * sqrt(2) = 0.1131 mm concave foot edge whose middle is 0.0566 mm < 0.0707 mm from its
+/// four neighbouring 10-20 mm edges).
+fn plate_with_pocket_and_short_chamfer_foot(with_pocket: bool) -> Body {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let plate = make_box([-25_000.0, -25_000.0, 0.0], [50_000.0, 50_000.0, 10.0]).unwrap();
+    let cyl = make_cylinder([0.0, 0.0, 10.0], 0.2, 0.4).unwrap();
+    let half = make_box([0.0, -1.0, 10.0], [1.0, 2.0, 0.4]).unwrap();
+    let half_cyl = boolean(cyl, half, BooleanOp::Intersect).unwrap().unwrap();
+    let mut b = boolean(plate, half_cyl, BooleanOp::Union).unwrap().unwrap();
+    if with_pocket {
+        let pocket = make_cylinder([0.18, 0.0, 9.8], 0.04, 1.0).unwrap();
+        b = boolean(b, pocket, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    let boss = make_box([-100.0, -20.0, 10.0], [20.0, 20.0, 10.0]).unwrap();
+    let corner = nearest_edge(&boss, [-80.0, 0.0, 15.0]);
+    blend(
+        &boss,
+        Blend::Chamfer,
+        &[corner],
+        &[0.08],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    boolean(b, boss, BooleanOp::Union).unwrap().unwrap()
+}
+
+/// tangency-labs/solidcraft#31193: remapping each picked midpoint onto the pocket-filled body must
+/// match a unique edge; when a short picked edge (0.113 mm on a 50 m plate, midpoint 0.0566 mm
+/// from both ends < `size * 1e-6` = 0.0707 mm) puts its four unpicked 10-20 mm neighbours inside
+/// the tolerance ball as well, `round_past_opening` falls back to main rather than rounding the
+/// neighbours, while a uniquely matched edge beside the pocket still runs on across it.
+#[test]
+fn a_short_picked_edge_with_a_pocket_round_never_rounds_its_neighbours() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    let s45 = 0.2 * std::f64::consts::FRAC_1_SQRT_2;
+    let near_at = [s45, s45, 10.0];
+    let short_at = [-80.04, -0.04, 10.0];
+    let unpicked = [
+        [-90.0, 0.0, 10.0],
+        [-80.0, -10.0, 10.0],
+        [-80.08, 0.0, 15.0],
+        [-80.0, -0.08, 15.0],
+    ];
+    let distance_to_edge = |b: &Body, p: [f64; 3]| {
+        let (k, brep) = kernel_copy(b);
+        let e = brep.edge_list()[nearest_edge(b, p)];
+        edge_closest_point(&k, &brep, e, Vec3::new(p[0], p[1], p[2]))
+            .unwrap()
+            .closest
+            .distance
+    };
+
+    // Control: the 0.113 mm edge picked alone builds and leaves its four neighbours sharp.
+    let solo = plate_with_pocket_and_short_chamfer_foot(true);
+    let base_vol = volume(&solo);
+    for p in unpicked {
+        assert!(distance_to_edge(&solo, p) < 1e-6, "sharp before at {p:?}");
+    }
+    let e_short = nearest_edge(&solo, short_at);
+    blend(
+        &solo,
+        Blend::Round,
+        &[e_short],
+        &[0.04],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    assert!(solo.check(CheckLevel::All).unwrap().is_valid());
+    for p in unpicked {
+        let d = distance_to_edge(&solo, p);
+        assert!(
+            d < 1e-6,
+            "solo short round touched unpicked neighbour {p:?}: {d}"
+        );
+    }
+
+    // Ambiguous remap ([e_near, e_short] together): falls back to main's refusal rather than
+    // rounding the four unpicked 10-20 mm neighbours; all four stay sharp and volume is unchanged.
+    let both = plate_with_pocket_and_short_chamfer_foot(true);
+    let picks = [nearest_edge(&both, near_at), nearest_edge(&both, short_at)];
+    assert_ne!(picks[0], picks[1]);
+    let res = blend(&both, Blend::Round, &picks, &[0.04], &[], Corners::Filled);
+    for p in unpicked {
+        let d = distance_to_edge(&both, p);
+        assert!(
+            d < 1e-6,
+            "unpicked neighbour {p:?} was rounded (distance {d})"
+        );
+    }
+    assert!(
+        res.is_err(),
+        "ambiguous multi-edge remap must fall back to main's refusal, got Ok with delta_vol={}",
+        volume(&both) - base_vol
+    );
+    assert!(
+        (volume(&both) - base_vol).abs() < 1e-4,
+        "refused body volume moved: {} vs {base_vol}",
+        volume(&both)
+    );
+
+    // Unambiguous single pick ([e_near] alone on the same 50 m plate): runs on across the pocket,
+    // keeps all four chamfer-boss edges sharp, and matches the round-then-cut volume.
+    let one = plate_with_pocket_and_short_chamfer_foot(true);
+    let e_near = nearest_edge(&one, near_at);
+    blend(&one, Blend::Round, &[e_near], &[0.04], &[], Corners::Filled).unwrap();
+    one.check_solid().unwrap();
+    assert!(one.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(one.solid_count().unwrap(), 1);
+    for p in unpicked {
+        let d = distance_to_edge(&one, p);
+        assert!(d < 1e-6, "pocket run-on touched distant edge {p:?}: {d}");
+    }
+    let hand = plate_with_pocket_and_short_chamfer_foot(false);
+    let hand_near = nearest_edge(&hand, near_at);
+    blend(
+        &hand,
+        Blend::Round,
+        &[hand_near],
+        &[0.04],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let pocket = make_cylinder([0.18, 0.0, 9.8], 0.04, 1.0).unwrap();
+    let expected = boolean(hand, pocket, BooleanOp::Subtract).unwrap().unwrap();
+    let (v, e) = (volume(&one), volume(&expected));
+    // One far span contains the 30°..75° sector, away from the pocket and the x=0 end.
+    // A radius-0.04 quarter-round fills area r²(1 - π/4); its radial coordinate is at
+    // least 0.2 - r. Thus even this sector alone adds at least
+    // (π/4)(0.2 - r)r²(1 - π/4) = 4.31e-5 mm³. Half that bound permits about five
+    // 3.81e-6 mm³ ULPs at the 50,000² * 10 mm³ plate volume, yet rejects a sharp far span.
+    let r = 0.04;
+    let far_span_min = (PI / 4.0) * (0.2 - r) * r * r * (1.0 - PI / 4.0);
+    let allowance = far_span_min / 2.0;
+    assert!((v - e).abs() < allowance, "{v} vs {e}");
+
+    // Reversing the picked edge's parameterisation must not change which spans run on.
+    let reversed = plate_with_pocket_and_short_chamfer_foot(true);
+    let pick = nearest_edge(&reversed, near_at);
+    solidcore_ops::session::with_body("reverse picked pocket edge", &reversed, |k, b| {
+        let edge_id = b.edge_list()[pick];
+        edge::reverse_orientation(k, b, edge_id)
+    })
+    .unwrap();
+    let reversed_pick = nearest_edge(&reversed, near_at);
+    blend(
+        &reversed,
+        Blend::Round,
+        &[reversed_pick],
+        &[r],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    reversed.check_solid().unwrap();
+    assert!((volume(&reversed) - e).abs() < allowance);
+}
+
 /// A plate 60 x 40 x 20 (x -30..30, y -20..20, z 0..20) with a channel 10 wide (y -5..5) cut
 /// in from above, from x -20 to its end wall x 20: its floor z 3 turns up into the end wall
 /// through a quarter-circle cove of radius `cove` (centre x 20 - `cove`, z 3 + `cove`), so on
