@@ -1077,18 +1077,25 @@ pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
     by_id.get(id).copied().or_else(|| all_command_specs().iter().find(|c| c.id.eq_ignore_ascii_case(id)).copied())
 }
 
-/// Whether two ids use common alternative verbs in the same namespace. This only ranks
-/// suggestions; it never makes either id an execution alias for the other.
+/// Whether two ids use common alternative verbs in the same namespace (`note.create`,
+/// `note.add`), or the same verb in namespaces that both name the design file (`doc.save`,
+/// `file.save`; `file.open`, `doc.open`). This only ranks suggestions; it never makes either id
+/// an execution alias for the other.
 pub fn command_verb_alternative(id: &str, candidate: &str) -> bool {
     let Some((namespace, verb)) = id.rsplit_once('.') else { return false };
     let Some((other_namespace, other_verb)) = candidate.rsplit_once('.') else { return false };
-    if namespace.is_empty() || !namespace.eq_ignore_ascii_case(other_namespace) {
+    if namespace.is_empty() || verb.is_empty() {
+        return false;
+    }
+    let same = |words: &[&str], a: &str, b: &str| words.iter().any(|w| a.eq_ignore_ascii_case(w)) && words.iter().any(|w| b.eq_ignore_ascii_case(w));
+    if verb.eq_ignore_ascii_case(other_verb) {
+        return !namespace.eq_ignore_ascii_case(other_namespace) && same(&["doc", "document", "file"], namespace, other_namespace);
+    }
+    if !namespace.eq_ignore_ascii_case(other_namespace) {
         return false;
     }
     let groups: &[&[&str]] = &[&["add", "create", "new"], &["delete", "remove"]];
-    groups
-        .iter()
-        .any(|words| words.iter().any(|word| verb.eq_ignore_ascii_case(word)) && words.iter().any(|word| other_verb.eq_ignore_ascii_case(word)))
+    groups.iter().any(|words| same(words, verb, other_verb))
 }
 
 /// A command id as [`find_command`] reads it: without surrounding whitespace, and `None` when it

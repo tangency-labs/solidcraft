@@ -7,6 +7,7 @@
 //! `SM_API/SmApiFillets`.
 
 pub mod apart_volumes;
+pub mod apex_cone;
 pub mod band_room;
 pub mod blend_corner;
 pub mod blend_refusal;
