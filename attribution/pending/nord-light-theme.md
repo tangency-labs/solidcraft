@@ -1,0 +1,1 @@
+| crates/look/themes/nord-light.json | SolidCraft contributors | original SolidCraft light theme file adapting the colours of a published palette (Nord by Sven Greb and the Nord contributors, https://github.com/nordtheme/nord, MIT) | MIT OR Apache-2.0 |
