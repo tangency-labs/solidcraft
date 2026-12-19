@@ -188,16 +188,22 @@ fn balls_on(
 }
 
 /// The line two planes share, each given by a point and its unit normal: the point of it
-/// nearest the origin, `((d_a n_b - d_b n_a) x (n_a x n_b)) / |n_a x n_b|^2` with `d = n . p`,
-/// and its unit direction. `None` for planes parallel within [`DIR_TOL`].
-fn line_of(pa: Point3, na: Vec3, pb: Point3, nb: Vec3) -> Option<Locus> {
+/// nearest `near`, and its unit direction. With `c = n_a x n_b` and `p` the foot of `near` on
+/// the first plane, that point is `p - (n_a x c) (n_b . (p_b - p)) / |c|^2`: `p` moved in the
+/// first plane, square to the line, onto the second. It is worked out from `near` and not as
+/// the line's point nearest the world's origin, which for a part far from that origin is as
+/// far from the part: a root on the line from there loses the digits the distance takes, and
+/// the root with a cylinder, the difference of two squares of it, loses them twice over (1e7
+/// from the origin the centre came out 7e-4 off the cylinder it is a root of, which is not
+/// taken for a ball on that face). `None` for planes parallel within [`DIR_TOL`].
+fn line_of(pa: Point3, na: Vec3, pb: Point3, nb: Vec3, near: Point3) -> Option<Locus> {
     let cross = na.cross(nb);
     let square = cross.dot(cross);
     if square.sqrt() <= DIR_TOL {
         return None;
     }
-    let (da, db) = (na.dot(pa), nb.dot(pb));
-    let origin = (nb * da - na * db).cross(cross) * (1.0 / square);
+    let p = near - na * na.dot(near - pa);
+    let origin = p - na.cross(cross) * (nb.dot(pb - p) / square);
     let dir = cross.unitize().ok()?;
     Some(Locus::Line { origin, dir })
 }
@@ -358,8 +364,10 @@ fn corner_at(
     if qa.kind != QuadricKind::Plane || qb.kind != QuadricKind::Plane {
         return Ok(None);
     }
-    // the line the two planes' offsets share: the centres at the radius from both
-    let Some(line) = line_of(qa.point, qa.dir, qb.point, qb.dir) else {
+    // the line the two planes' offsets share: the centres at the radius from both, held by
+    // its point nearest the vertex
+    let at = vertex::point(b, v)?;
+    let Some(line) = line_of(qa.point, qa.dir, qb.point, qb.dir, at) else {
         return Ok(None);
     };
     // the side at the vertex: where the ball rests on it, the corner is the vertex's own
@@ -422,7 +430,7 @@ fn corner_at(
             [(face, centre, foot)] => {
                 return Ok(Some(JointCorner {
                     vertex: v,
-                    at: vertex::point(b, v)?,
+                    at,
                     edges: [ea, eb],
                     radius,
                     centre,
@@ -569,7 +577,8 @@ mod tests {
             ),
         );
         let (pa, pb) = (Vec3::new(14.0, 3.0, 2.0), Vec3::new(20.0, -1.0, 25.0));
-        let Some(Locus::Line { origin, dir }) = line_of(pa, na, pb, nb) else {
+        let near = Vec3::new(-4.0, 9.0, 40.0);
+        let Some(Locus::Line { origin, dir }) = line_of(pa, na, pb, nb, near) else {
             panic!("two planes that cross have a line");
         };
         for t in [-3.0, 0.0, 7.5] {
@@ -577,6 +586,62 @@ mod tests {
             assert!(na.dot(x - pa).abs() < 1.0e-12);
             assert!(nb.dot(x - pb).abs() < 1.0e-12);
         }
-        assert!(line_of(pa, na, pb, na).is_none());
+        // its point nearest `near`: on the line x = 14, x + z = 45, at y = 9
+        assert!(dir.dot(near - origin).abs() < 1.0e-12);
+        let foot = Vec3::new(14.0, 9.0, 31.0);
+        assert!(origin.distance(foot) < 1.0e-12, "{origin:?}");
+        assert!(line_of(pa, na, pb, na, near).is_none());
+    }
+
+    /// The centre line of a corner 1e8 from the world's origin along the line, and its root on
+    /// the offset of a cylinder there. The planes are x = 15 and x + z = 46 moved in by 1, the
+    /// cylinder's offset has its axis along x through (y, z) = (14, 32.5) and radius 5.5: the
+    /// line is x = 14, z = 32 - 2^(1/2), and the ball rests at y = 14 + (5.5^2 - (z - 32.5)^2)^(1/2),
+    /// all of it moved 1e8 along y. Held by its point nearest the origin the line starts 1e8
+    /// from its root, the constant of the quadratic is the difference of 1e16 and 30, and the
+    /// root comes out 6e-2 from the ball (7e-4 at 1e7, 3e-6 at 1e6).
+    #[test]
+    fn the_line_of_two_planes_far_from_the_origin_is_held_at_the_part() {
+        const FAR: f64 = 1.0e8;
+        let k = Kernel::default();
+        let root2 = std::f64::consts::SQRT_2;
+        let (na, nb) = (
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(1.0 / root2, 0.0, 1.0 / root2),
+        );
+        let pa = Vec3::new(14.0, FAR - 7.0, 3.0);
+        let pb = Vec3::new(0.0, FAR + 3.0, 46.0 - root2);
+        let vertex = Vec3::new(15.0, FAR + 20.324_555_320_336_76, 31.0);
+        let Some(line) = line_of(pa, na, pb, nb, vertex) else {
+            panic!("two planes that cross have a line");
+        };
+        let Locus::Line { origin, dir } = line else {
+            panic!("a line");
+        };
+        let z = 32.0 - root2;
+        assert!(
+            origin.distance(Vec3::new(14.0, vertex.y, z)) < 1.0e-7,
+            "{origin:?}"
+        );
+        assert!(dir.cross(Vec3::new(0.0, 1.0, 0.0)).length() < 1.0e-15);
+        let offset = BlendQuadric {
+            kind: QuadricKind::Cylinder,
+            point: Vec3::new(-3.0, FAR + 14.0, 32.5),
+            dir: Vec3::new(1.0, 0.0, 0.0),
+            radius: 5.5,
+            ..BlendQuadric::default()
+        };
+        let roots = locus_roots(&k, &line, &offset, 1.0e-6).unwrap().unwrap();
+        let ball = Vec3::new(
+            14.0,
+            FAR + 14.0 + (5.5 * 5.5 - (z - 32.5) * (z - 32.5)).sqrt(),
+            z,
+        );
+        assert_eq!(roots.len(), 2, "{roots:?}");
+        let nearest = roots
+            .iter()
+            .map(|c| c.distance(ball))
+            .fold(f64::INFINITY, f64::min);
+        assert!(nearest < 1.0e-7, "{roots:?} for {ball:?}");
     }
 }
