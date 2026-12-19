@@ -136,9 +136,11 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
         .map(|(c, r, n)| (Vec3::new(c[0], c[1], c[2]), r, Vec3::new(n[0], n[1], n[2])))
         .filter(aligned)
         .or_else(|| fit.filter(aligned))?;
-    // Square to the axis: a small arc far out reads its start an ulp off the circle's plane, a
-    // tilt that a long cylinder carries past its radius (#30027).
-    let [x, y, z] = solidcore_ops::curve_fit::circle_axes(arr(center), arr(arc.point(arc_range[0])?), arr(z))?.map(v3);
+    // Square to the axis (`frame_axes`: `b` along the start's part square to `z`, `a = b × z`):
+    // a small arc far out reads its start an ulp off the circle's plane, a lean that a long
+    // cylinder carries past its radius (#30027).
+    let [a, b] = cad_geom::affine::frame_axes(arr(z), arr(arc.point(arc_range[0])? - center))?;
+    let (x, y) = (v3(b), v3([-a[0], -a[1], -a[2]]));
     let on_circle = |q: Vec3| solidcore_ops::curve_fit::point_on_circle(arr(q), [arr(x), arr(y), arr(z)], radius, tol);
     if !quadratic && !on_circle(arc.point(arc_range[0])? - center) {
         return None;
@@ -768,9 +770,9 @@ mod tests {
     /// face, as the shell leaves it (the arc with the ends of its extension clipped to the face),
     /// is that cylinder, its frame square to the axis, and the cylinder agrees with the face
     /// within the body's tolerance over the face's whole range. A frame whose first axis is the
-    /// start's direction from the centre as read leans 9e-9 off square (the start an ulp of 8000
-    /// off the centre along the axis), and 12000 along the axis that puts the cylinder 9.1e-5
-    /// off the face, past the tolerance.
+    /// start's direction from the centre as read leans 9.1e-9 off square (the start an ulp of 8000
+    /// off the centre along the axis); 12000 along the axis that moves the cylinder 1.1e-4, and
+    /// the sample at the face's edge there lands 9.1e-5 off the face, past the tolerance.
     #[test]
     fn a_small_extruded_arc_far_from_the_origin_is_a_cylinder_square_to_its_axis() {
         let e = -1.000_000_051_448_789_4e-5;

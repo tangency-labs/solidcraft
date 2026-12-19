@@ -504,32 +504,6 @@ pub fn point_on_circle(q: [f64; 3], axes: [[f64; 3]; 3], radius: f64, tol: f64) 
     (dot(axes[0]).det_hypot(dot(axes[1])) - radius).abs() <= tol && dot(axes[2]).abs() <= tol
 }
 
-/// The orthonormal frame of a circle about `normal` through `centre`, normal last, its first
-/// axis toward `toward` (a point of the circle): `toward - centre` with its part along `normal`
-/// taken out, so the frame is square to `normal` however far `toward` lies off the circle's
-/// plane. The unprojected direction is not: a 1e-4 arc 57000 from the origin reads its points
-/// an ulp of the part off that plane, 1e-8 of its radius, and a frame turned that much off its
-/// axis carries a cylinder 24000 long more than its radius off its own wall (#30027). `None`
-/// where `normal` is too short to have a direction ([`VecExt::normalized`]), or where `toward`
-/// is no point of such a circle: the projected direction not at least half of `toward -
-/// centre` (a point on the axis or near it, whose projection is mostly rounding and would turn
-/// the frame onto the normal).
-///
-/// [`VecExt::normalized`]: super::vec::VecExt::normalized
-#[must_use]
-pub fn circle_axes(centre: [f64; 3], toward: [f64; 3], normal: [f64; 3]) -> Option<[[f64; 3]; 3]> {
-    use super::vec::{v3, VecExt};
-
-    let z = v3(normal).normalized()?;
-    let out = v3(toward) - v3(centre);
-    let across = out - z * out.dot(z);
-    if !(across.len() >= 0.5 * out.len()) {
-        return None;
-    }
-    let x = across.normalized()?;
-    Some([x.to_array(), z.cross(x).to_array(), z.to_array()])
-}
-
 /// A circle's centre, radius and unit plane normal.
 type Circle = ([f64; 3], f64, [f64; 3]);
 
@@ -680,30 +654,6 @@ mod tests {
         assert!(!point_on_circle([0.0, 3.0, 4.01], axes, 5.0, 1e-9));
         assert!(!point_on_circle([0.01, 3.0, 4.0], axes, 5.0, 1e-9));
         assert!(!point_on_circle([f64::NAN, 3.0, 4.0], axes, 5.0, 1e-9));
-    }
-
-    /// #30027: the crown's inside round at scale 1000, radius 1e-4 about an axis along y, its
-    /// centre two ulps of 8000 from its start along that axis. The frame is square to the axis
-    /// (the start's direction from the centre, as it reads, is 1.8e-8 off it), its first axis
-    /// toward the start; a start on the axis has none.
-    #[test]
-    fn a_circle_frame_is_square_to_its_normal() {
-        let centre = [56_999.999_9, 8_000.000_000_000_002, 21_999.999_9];
-        let [x, y, z] =
-            circle_axes(centre, [56_999.999_9, 8_000.0, 22_000.0], [0.0, 2.0, 0.0]).unwrap();
-        let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
-        assert_eq!(z, [0.0, 1.0, 0.0]);
-        for (a, b) in [(x, y), (x, z), (y, z)] {
-            assert!(dot(a, b).abs() <= 1e-15, "{x:?} {y:?} {z:?}");
-        }
-        for a in [x, y] {
-            assert!((dot(a, a) - 1.0).abs() <= 1e-15, "{a:?}");
-        }
-        assert!((x[2] - 1.0).abs() <= 1e-12 && x[0].abs() <= 1e-7, "{x:?}");
-        let on_axis = [56_999.999_9, 9_000.0, 21_999.999_9];
-        assert!(circle_axes(centre, on_axis, [0.0, 1.0, 0.0]).is_none());
-        // on a slanted axis its projection is rounding, 4.2e-8 long (Codex's review)
-        assert!(circle_axes([0.0; 3], [1e8, 1e8, 0.0], [1.0, 1.0, 0.0]).is_none());
     }
 
     /// A quarter of the unit circle about `o` in the plane z = o.z, rational quadratic.
