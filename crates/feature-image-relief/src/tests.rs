@@ -227,18 +227,46 @@ fn a_relief_taller_than_a_bore_is_refused_with_the_height_that_fits() {
     assert!(closed(&fits));
 }
 
-/// More triangles than allowed is refused with the count; many times more than allowed, before
-/// they are thinned and counted.
+/// An image `n` pixels square whose levels jump from pixel to pixel.
+fn jumps(n: usize) -> Grey {
+    Grey::new(n, n, (0..n * n).map(|i| ((i % n * 7 + i / n * 11) % 5) as f32 / 4.0).collect()).unwrap()
+}
+
+/// One triangle more than allowed is refused with the count, as many as allowed is not; many times
+/// more than allowed, before they are thinned and counted. The image's levels jump from pixel to
+/// pixel, so thinning takes out few of its triangles.
 #[test]
 fn too_many_triangles_are_refused() {
     let body = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
-    let image = flat(30, 30, 1.0);
-    let r = Relief { face: face_at(&body, v(10.0, 10.0, 10.0)), max_triangles: 1000, ..top_relief() };
-    let Err(ReliefError::TooManyTriangles { count, cap: 1000 }) = relief(&body, &image, &r) else {
-        panic!("refused");
-    };
-    assert!(count > 1000);
-    assert_eq!(relief(&body, &image, &Relief { max_triangles: 100, ..r }), Err(ReliefError::TooFine));
+    let image = jumps(60);
+    let r = Relief { face: face_at(&body, v(10.0, 10.0, 10.0)), ..top_relief() };
+    let made = relief(&body, &image, &r).unwrap();
+    let count = made.triangles.len();
+    assert_eq!(relief(&body, &image, &Relief { max_triangles: count, ..r }), Ok(made));
+    assert_eq!(relief(&body, &image, &Relief { max_triangles: count - 1, ..r }), Err(ReliefError::TooManyTriangles { count, cap: count - 1 }));
+    assert_eq!(relief(&body, &image, &Relief { max_triangles: count / 10, ..r }), Err(ReliefError::TooFine));
+}
+
+/// A resolution finer than the image's pixels, 1 mm here, is as asked while its triangles fit. Where
+/// they do not, the relief is the one a resolution of a pixel gives, on a solid and on a mesh body.
+/// One of a pixel that does not fit is refused.
+#[test]
+fn a_resolution_too_fine_for_the_image_falls_back_to_its_pixels() {
+    let solid = box_solid(v(0.0, 0.0, 0.0), v(20.0, 20.0, 10.0)).unwrap();
+    let image = jumps(30);
+    for body in [solid.clone(), as_mesh(&solid)] {
+        let face = if body.is_mesh() { 0 } else { face_at(&body, v(10.0, 10.0, 10.0)) };
+        let facing = body.is_mesh().then_some(v(0.0, 0.0, 1.0));
+        let at_pixels = Relief { face, facing, resolution: 1.0, ..top_relief() };
+        let pixels = relief(&body, &image, &at_pixels).unwrap();
+        let most = pixels.triangles.len();
+        let finer = Relief { resolution: 0.25, ..at_pixels };
+        assert!(relief(&body, &image, &finer).unwrap().triangles.len() > 2 * most, "as asked while it fits");
+        let capped = Relief { resolution: 0.1, max_triangles: most, ..at_pixels };
+        assert_eq!(relief(&body, &image, &capped), Ok(pixels));
+        let refused = relief(&body, &image, &Relief { max_triangles: most / 20, ..capped });
+        assert_eq!(refused, Err(ReliefError::TooFine));
+    }
 }
 
 /// Numbers out of range and a centre off the face are refused, never meshed.

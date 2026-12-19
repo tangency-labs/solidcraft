@@ -212,7 +212,8 @@ pub struct MeshImageReliefParams {
     /// How far white stands from black. Default: 1 mm.
     #[serde(default)]
     pub height: Option<LengthExpr>,
-    /// The longest triangle side where the image has a slope: smaller is finer and slower.
+    /// The longest triangle side where the image has a slope: smaller is finer and slower. Where
+    /// one smaller than the image's pixels would take too many triangles, the pixel size is used.
     /// Default: 0.4 mm.
     #[serde(default)]
     pub resolution: Option<LengthExpr>,

@@ -47,15 +47,17 @@ use border::Border;
 use map::FaceMap;
 use picture::{Level, Picture};
 
-/// The most triangles a relief may have unless the caller asks for another limit.
-pub const DEFAULT_MAX_TRIANGLES: usize = 400_000;
+/// The most triangles a relief may have unless the caller asks for another limit: about as many
+/// as are left, thinned, of the most the kernel's mesher gives one face. A depth map that slopes
+/// nearly everywhere, 95 mm wide, has 590,000 at a resolution of 0.1 mm.
+pub const DEFAULT_MAX_TRIANGLES: usize = 1_000_000;
 
 /// The most times finer than the resolution a steep wall's triangles are.
 const FINER: f64 = 2.0;
 
 /// How many times more triangles than the result may have the relief may be raised with, before
 /// the points its shape does not need are taken out (`thin`).
-const BEFORE_THINNING: usize = 8;
+const BEFORE_THINNING: usize = 4;
 
 /// The chord tolerance of the body's other faces, as a share of its size: a standard export's
 /// (`MeshQuality::Standard` in the io crate).
@@ -144,7 +146,8 @@ pub struct Relief {
     /// face that closes round (a whole cylinder) with the image square to the turn, the tiles
     /// are scaled a little so a whole number of them goes round.
     pub tile: bool,
-    /// The longest triangle side asked where the image has a slope (mm).
+    /// The longest triangle side asked where the image has a slope (mm). One finer than the image's
+    /// pixels that would take too many triangles is taken as the pixels' size.
     pub resolution: f64,
     /// The most triangles the result may have; on a mesh body, besides as many as the body has.
     pub max_triangles: usize,
@@ -201,6 +204,8 @@ pub struct Laid {
     part: Vec<u32>,
     /// For each point, where the image lies on it; `None` for a point that stays.
     under: Vec<Option<Under>>,
+    /// The resolution it was meshed at (mm).
+    resolution: f64,
     /// How many of the first points are a mesh body's own (none of a solid's mesh).
     bodys_own: usize,
     /// How many triangles a mesh body has of its own, which do not count as the relief's (0 for a
@@ -237,7 +242,14 @@ pub fn lay(body: &Body, image: &Grey, r: &Relief) -> Result<Laid, ReliefError> {
 pub(crate) fn lay_with(body: &Body, image: &Grey, r: &Relief, finer: f64) -> Result<Laid, ReliefError> {
     check(r)?;
     let r = &r.laid_for();
-    if body.is_mesh() { on_mesh::lay_on_mesh(body, image, r, finer) } else { lay_on_face(body, image, r, finer) }
+    let lay_at = |r: &Relief| if body.is_mesh() { on_mesh::lay_on_mesh(body, image, r, finer) } else { lay_on_face(body, image, r, finer) };
+    // Finer than the image's pixels there is nothing more in the image to show: where that would
+    // take too many triangles, the pixels' own size gives all it has.
+    let pixel = r.width / image.width() as f64;
+    match lay_at(r) {
+        Err(ReliefError::TooFine) if pixel > r.resolution => lay_at(&Relief { resolution: pixel, ..*r }),
+        laid => laid,
+    }
 }
 
 fn check(r: &Relief) -> Result<(), ReliefError> {
@@ -354,7 +366,7 @@ fn lay_on_face(body: &Body, image: &Grey, r: &Relief, finer: f64) -> Result<Laid
         }
     }
     let part = tri_face.iter().map(|&f| u32::from(f as usize != r.face)).collect();
-    Ok(Laid { positions, triangles, part, under, bodys_own: 0, bodys_triangles: 0, along: None, shaded: None })
+    Ok(Laid { positions, triangles, part, under, resolution: r.resolution, bodys_own: 0, bodys_triangles: 0, along: None, shaded: None })
 }
 
 /// How far a tip moves at most, in heights of the relief ([`fold::tip_direction`]): a needle's would
@@ -373,7 +385,7 @@ pub fn raise(laid: &Laid, r: &Relief) -> Result<ReliefMesh, ReliefError> {
 /// the points its shape does not need taken out ([`thin::thin`]) or not.
 pub(crate) fn raise_with(laid: &Laid, r: &Relief, align: bool, thin: bool) -> Result<ReliefMesh, ReliefError> {
     check(r)?;
-    let Laid { positions: from, triangles: laid_triangles, part, under, bodys_own, bodys_triangles, along, shaded } = laid;
+    let Laid { positions: from, triangles: laid_triangles, part, under, resolution, bodys_own, bodys_triangles, along, shaded } = laid;
     let sign = if r.engrave { -1.0 } else { 1.0 };
     let mut positions = from.clone();
     let mut moved = 0usize;
@@ -425,11 +437,11 @@ pub(crate) fn raise_with(laid: &Laid, r: &Relief, align: bool, thin: bool) -> Re
             Some(n) => fold::faces_along(flat, *n) && fold::faces_along(up, *n),
             None => fold::folds_at(flat, up) > 1.0,
         };
-        triangles = thin::thin(from, &positions, &triangles, &flags, r.resolution, may_go, unfolded, watch::cancelled);
+        triangles = thin::thin(from, &positions, &triangles, &flags, *resolution, may_go, unfolded, watch::cancelled);
         go_on()?;
     }
     within(triangles.len(), *bodys_triangles, r, false)?;
-    let fits = passes(from, &positions, &triangles, r.resolution)?;
+    let fits = passes(from, &positions, &triangles, *resolution)?;
     go_on()?;
     if fits < 1.0 {
         return Err(ReliefError::Crosses { max_height: r.height * fits, base: r.base * fits });

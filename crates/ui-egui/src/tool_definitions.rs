@@ -68,7 +68,9 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                             .with_quantity(Quantity::Length)
                             .with_help(tr!("ui.image_relief.base_help"))
                             .enabled(!tiled),
-                        Field::positive("resolution", "ui.image_relief.resolution", resolution, "").with_quantity(Quantity::Length),
+                        Field::positive("resolution", "ui.image_relief.resolution", resolution, "")
+                            .with_quantity(Quantity::Length)
+                            .with_help(tr!("ui.image_relief.resolution_help")),
                     ],
                 ),
                 Field::section("image_adjust", "ui.image_relief.adjust", true, adjust),

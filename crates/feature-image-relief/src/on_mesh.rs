@@ -86,5 +86,5 @@ pub(crate) fn lay_on_mesh(body: &Body, image: &crate::Grey, r: &Relief, finer: f
     go_on()?;
     let shaded = body.triangle_corner_normals().filter(|n| !n.is_empty()).zip(body.triangle_mesh()).map(|(n, (_, t))| (t.to_vec(), n.to_vec()));
     let along = (r.mapping == Mapping::Project).then_some(frame.normal);
-    Ok(Laid { positions, triangles, part, under, bodys_own, bodys_triangles, along, shaded })
+    Ok(Laid { positions, triangles, part, under, resolution: r.resolution, bodys_own, bodys_triangles, along, shaded })
 }
