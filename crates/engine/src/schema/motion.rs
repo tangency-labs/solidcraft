@@ -160,7 +160,8 @@ pub struct FoundLimits {
 pub struct Overlap {
     pub a: String,
     pub b: String,
-    /// How deep (mm).
+    /// How deep (mm): the certified lower bound, 0 for a part with no depth bound (such as an
+    /// offset face) that shares volume with the other.
     pub depth_mm: f64,
 }
 
@@ -444,12 +445,9 @@ pub struct ContactCheck {
     /// The pairs of occurrences in one contact set whose bodies pass through each other now;
     /// none while contact is off.
     pub collisions: Vec<ContactCollision>,
-    /// Bodies of an active contact set that were not checked, or only partly, and why: a mesh
-    /// body, or one whose tessellation or placement failed (pairs with them are not in
-    /// `collisions` whether or not they pass through each other), one with more sample points
-    /// than the check tests against another body, where none of those tested found a collision
-    /// (the pair is not known to be clear), or under Enable All Contact a body in no component. Absent
-    /// when every body was checked whole.
+    /// Bodies of an active contact set without a complete measurement. These include mesh bodies,
+    /// bodies whose placement failed, and bodies in pairs the kernel could not measure to the
+    /// contact tolerance. Enable All Contact also lists bodies in no component.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unchecked: Vec<ContactUnchecked>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -465,8 +463,7 @@ pub struct ContactUnchecked {
     /// The body's name.
     pub body: String,
     /// Why, as a stable code: `mesh` (a mesh body), `placement` (its placement could not be
-    /// applied), `tessellation` (it could not be tessellated), `partly` (only part of it was
-    /// checked: more sample points than the check tests against another body) or
+    /// applied), `overlap` (the kernel could not measure the pair to the contact tolerance), or
     /// `not_in_component` (Enable All Contact checks the bodies of components; this one is in none).
     pub code: String,
     /// Why it was not checked, in English.
@@ -479,7 +476,10 @@ pub struct ContactCollision {
     /// The occurrences' names.
     pub a: String,
     pub b: String,
-    /// How deep (mm).
+    /// The witnessed depth in millimetres. If the maximum could not be bounded to the contact
+    /// tolerance, the bodies also appear in `unchecked` and this depth is a lower bound: 0 for a
+    /// pair decided by the volume the bodies share (a body with no depth bound, such as an offset
+    /// face, or a depth search that ran out of work).
     pub depth_mm: f64,
 }
 
