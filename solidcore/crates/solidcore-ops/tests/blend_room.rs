@@ -661,6 +661,107 @@ fn a_boss_foot_round_past_the_blocks_rim_is_trimmed_by_its_sides() {
     }
 }
 
+/// What lies past a plane `d` from a boss's axis of the foot round's ring (the boss's radius 6,
+/// the round's `r`): the integral over rho from `d` to 6 + r of the section's height at rho,
+/// r - sqrt(r^2 - (rho - 6 - r)^2), times rho and the angle of the circle of radius rho past the
+/// plane, 2 acos(d / rho), by quadrature (2e5 midpoints). Past a round wall (a cylinder about
+/// the axis) the angle is the whole turn.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn foot_past(r: f64, d: f64, whole_turn: bool) -> f64 {
+    let (lo, hi) = (d, 6.0 + r);
+    if hi <= lo {
+        return 0.0;
+    }
+    let n = 200_000;
+    let step = (hi - lo) / f64::from(n);
+    let mut sum = 0.0;
+    for i in 0..n {
+        let rho = lo + (f64::from(i) + 0.5) * step;
+        let height = r - (r * r - (rho - 6.0 - r).powi(2)).max(0.0).sqrt();
+        let angle = if whole_turn {
+            2.0 * std::f64::consts::PI
+        } else {
+            2.0 * (d / rho).acos()
+        };
+        sum += height * rho * angle * step;
+    }
+    sum
+}
+
+/// The foot round's whole ring (Pappus, as above, about a boss of radius 6): the section
+/// (1 - pi/4) r^2 turned at its centroid 6 + c r from the axis.
+fn foot_ring(r: f64) -> f64 {
+    let pi = std::f64::consts::PI;
+    2.0 * pi * (1.0 - pi / 4.0) * r * r * (6.0 + (10.0 - 3.0 * pi) / (3.0 * (4.0 - pi)) * r)
+}
+
+/// SolidCraft #32030: a boss of radius 6 and height 10 stands 13 from the -y axis of a
+/// 60 x 40 x 14 plate (the plate's +y side at 20, 1 from the foot at 19); the foot round of
+/// radius 1 + e runs past that side by e. For e from 0.01 to 0.05 the trace of the round on the
+/// side's plane stands off the top over the plate's rim, by 1 + e - sqrt(1 + 2 e) at its most
+/// (5e-5 mm at e = 0.01, 1.2e-3 mm at e = 0.05), and it meets the
+/// top only at its two ends, at |x| = sqrt(e (14 + e)) (the circle of radius 6 + r about the
+/// boss meets the line 7 from its axis at the foot's height 0 there). The round builds at
+/// every one of these sizes, as it does on either side of them, the side continued up to trim
+/// it: the ring less what lies past the side (the quadrature of `foot_past`).
+#[test]
+fn a_boss_foot_round_just_past_the_plates_rim_is_trimmed_by_its_side() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    for r in [
+        1.0, 1.005, 1.01, 1.011, 1.015, 1.02, 1.025, 1.028, 1.029, 1.03, 1.04, 1.05, 1.06,
+    ] {
+        let b = built(|k| {
+            use solidcore::boolean::api_brep::boolean_union;
+            use solidcore::primitive::api_primitives::{create_box, create_cylinder};
+            let plate = create_box(k, Vec3::new(-30.0, -20.0, 0.0), 60.0, 40.0, 14.0)?;
+            let boss = create_cylinder(k, Vec3::new(0.0, 13.0, 14.0), 6.0, 10.0)?;
+            boolean_union(k, plate, boss)
+        });
+        let base = volume(&b);
+        assert!(rel(base, 33_600.0 + pi * 36.0 * 10.0) < 1e-9, "{base}");
+        let foot = edge_at(&b, [0.0, 19.0, 14.0]);
+        let want = base + foot_ring(r) - foot_past(r, 7.0, false);
+        blend(&b, Blend::Round, &[foot], &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: refused: {e:?}"));
+        let v = volume(&b);
+        assert!((v - want).abs() < 1e-6, "r {r}: {v} vs {want}");
+        assert!(
+            b.check(CheckLevel::All).unwrap().is_valid(),
+            "r {r}: the rounded body is valid"
+        );
+    }
+}
+
+/// The same boss about a round plate of radius 7 (14 high), the foot round of radius 1 on the
+/// foot where the boss meets it: at radius 1 the round stops at the plate's top, as everywhere
+/// below it. (Past 1 the round's trace on the plate's cylinder lies on the top over the whole of
+/// its circle, so the round is refused there, as before: SolidCraft #32030 is about the
+/// straight side.)
+#[test]
+fn a_boss_foot_round_on_a_round_plate_stops_at_the_plates_top() {
+    all_fixes();
+    let pi = std::f64::consts::PI;
+    let b = built(|k| {
+        use solidcore::boolean::api_brep::boolean_union;
+        use solidcore::primitive::api_primitives::create_cylinder;
+        let plate = create_cylinder(k, Vec3::new(0.0, 0.0, 0.0), 7.0, 14.0)?;
+        let boss = create_cylinder(k, Vec3::new(0.0, 0.0, 14.0), 6.0, 10.0)?;
+        boolean_union(k, plate, boss)
+    });
+    let base = volume(&b);
+    assert!(
+        rel(base, pi * 49.0 * 14.0 + pi * 36.0 * 10.0) < 1e-9,
+        "{base}"
+    );
+    let foot = edge_at(&b, [6.0, 0.0, 14.0]);
+    blend(&b, Blend::Round, &[foot], &[1.0], &[], Corners::Filled).unwrap();
+    let v = volume(&b);
+    let want = base + foot_ring(1.0);
+    assert!((v - want).abs() < 1e-6, "{v} vs {want}");
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+}
+
 /// The area two circles of radii `a` and `b`, their centres `d` apart, have in common, the
 /// first not round the second.
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry

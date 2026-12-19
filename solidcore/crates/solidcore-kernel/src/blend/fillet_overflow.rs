@@ -770,6 +770,10 @@ pub struct Extension {
     /// The lines from a chain's end to its foot, along a side edge's line (the walls beside
     /// meet the extension there): they lie on those walls, inside them.
     pub foot_runs: Vec<Curve>,
+    /// The indices (in `extend`'s `rails`) of the rails whose accepted run off the face is the
+    /// whole rail: a tip within `tol` of the rim edge at each end absorbed into it, and
+    /// nothing of the rail left on the face. The extension is the face over that run.
+    pub covered_rails: Vec<usize>,
 }
 
 impl Extension {
@@ -782,6 +786,7 @@ impl Extension {
             along: Vec::new(),
             along_pieces: Vec::new(),
             foot_runs: Vec::new(),
+            covered_rails: Vec::new(),
         }
     }
 
@@ -794,6 +799,7 @@ impl Extension {
             along: Vec::new(),
             along_pieces: Vec::new(),
             foot_runs: Vec::new(),
+            covered_rails: Vec::new(),
         }
     }
 }
@@ -1282,7 +1288,8 @@ pub fn extend(
     let fills_void = continued_rim.is_some();
     // the runs of the rails off the face, in the material
     let mut runs: Vec<OffRun> = Vec::new();
-    for rail in rails {
+    let mut covered_rails: Vec<usize> = Vec::new();
+    for (rail_index, rail) in rails.iter().enumerate() {
         let curve = &rail.curve;
         let all = curve.natural_interval();
         let classes = classify_free_curve_on_face(k, target, f, curve, all, tol, true)?;
@@ -1294,6 +1301,7 @@ pub fn extend(
             let mut run = class.interval;
             let mut start_class = class.start;
             let mut end_class = class.end;
+            let mut absorbed = [false; 2];
             // A crease on a continued cliff that meets the rim tangentially (such as a torus
             // round tangent to the top face) stays within `tol` of the rim edge for a short
             // tip before the exact rail endpoint, so `classify_free_curve_on_face` marks that
@@ -1324,6 +1332,7 @@ pub fn extend(
                         if k0 == 0 {
                             if let Some(first) = classes.first() {
                                 run = Extent1d::from_min_max(first.interval.min(), run.max());
+                                absorbed[0] = true;
                                 start_class = match first.start {
                                     (PointClassType::Edge, Some(e0)) if rim.contains(&e0) => {
                                         (PointClassType::Edge, Some(e0))
@@ -1353,6 +1362,7 @@ pub fn extend(
                         if k1 == n_classes {
                             if let Some(last) = classes.last() {
                                 run = Extent1d::from_min_max(run.min(), last.interval.max());
+                                absorbed[1] = true;
                                 end_class = match last.end {
                                     (PointClassType::Edge, Some(e1)) if rim.contains(&e1) => {
                                         (PointClassType::Edge, Some(e1))
@@ -1430,6 +1440,9 @@ pub fn extend(
                 }
             }
             runs.push(piece);
+            if absorbed == [true; 2] {
+                covered_rails.push(rail_index);
+            }
         }
     }
     if runs.is_empty() {
@@ -1925,6 +1938,9 @@ pub fn extend(
             ));
         }
         extensions.extend(candidates);
+    }
+    for ext in &mut extensions {
+        ext.covered_rails.clone_from(&covered_rails);
     }
     Ok(ExtendOutcome::Extended(extensions))
 }
