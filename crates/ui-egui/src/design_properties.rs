@@ -18,11 +18,12 @@ use std::sync::Arc;
 use cad_values::Vec3;
 use egui::{Align2, FontId, Stroke};
 use serde_json::{Map, Value, json};
-use solidcraft_engine::doc::metadata::{CACHE_LEVEL, DESCRIPTION, FINISH, Owner, keys};
+use solidcraft_engine::doc::metadata::{ALSO_EXPORT, ALSO_EXPORT_FORMATS, CACHE_LEVEL, DESCRIPTION, FINISH, Owner, keys};
 use solidcraft_engine::doc::progress::Progress;
 
 use crate::SolveApp;
 use crate::ui_kit;
+use crate::ui_kit::BackingTooltipExt as _;
 use crate::viewport::Proj;
 
 /// Longest preview of another tool's value in the list.
@@ -42,10 +43,16 @@ pub struct DesignProperties {
     pub opened_level: Option<u8>,
     /// The level as picked.
     pub level: Option<u8>,
+    /// Which of [`ALSO_EXPORT_FORMATS`] every save of the design also writes beside it, when the
+    /// window opened (Also save as STL, 3MF and STEP, the design's own `also_export`).
+    pub opened_also: [bool; 3],
+    /// Those as ticked.
+    pub also: [bool; 3],
     /// The last refusal from `document.metadata.set`.
     pub error: Option<String>,
-    /// What the fields and the level were when OK was refused: `error` stays only while they still are.
-    refused: Option<(Vec<String>, Option<u8>)>,
+    /// What the fields, the level and the formats were when OK was refused: `error` stays only
+    /// while they still are.
+    refused: Option<(Vec<String>, Option<u8>, [bool; 3])>,
 }
 
 impl DesignProperties {
@@ -53,12 +60,23 @@ impl DesignProperties {
         let m = &app.session.doc.metadata;
         let opened: Vec<String> = keys(Owner::Design).map(|k| m.text(k.name).unwrap_or_default().to_string()).collect();
         let opened_level = m.cache_level();
-        DesignProperties { fields: opened.clone(), opened, opened_level, level: opened_level, error: None, refused: None }
+        let saved = m.also_export();
+        let opened_also = ALSO_EXPORT_FORMATS.map(|f| saved.contains(&f));
+        DesignProperties {
+            fields: opened.clone(),
+            opened,
+            opened_level,
+            level: opened_level,
+            opened_also,
+            also: opened_also,
+            error: None,
+            refused: None,
+        }
     }
 
     /// Show why OK was refused, for as long as the fields stay as they are.
     fn refuse(&mut self, error: String) {
-        self.refused = Some((self.fields.clone(), self.level));
+        self.refused = Some((self.fields.clone(), self.level, self.also));
         self.error = Some(error);
     }
 
@@ -72,6 +90,11 @@ impl DesignProperties {
             .collect();
         if self.level != self.opened_level {
             values.insert(CACHE_LEVEL.to_string(), self.level.map_or(Value::Null, Value::from));
+        }
+        if self.also != self.opened_also {
+            // An empty list removes the key: saves write only the design again.
+            let formats = ALSO_EXPORT_FORMATS.iter().zip(self.also).filter(|(_, on)| *on).map(|(f, _)| Value::from(*f)).collect();
+            values.insert(ALSO_EXPORT.to_string(), Value::Array(formats));
         }
         values
     }
@@ -137,11 +160,27 @@ fn compression_row(app: &SolveApp, ui: &mut egui::Ui, d: &mut DesignProperties) 
     }
 }
 
+/// Also save as STL, 3MF and STEP: one checkbox each, for this design only, off until ticked.
+/// OK saves them in the design (`also_export`) with the other properties; every later save of
+/// the design to its file also writes those formats beside it (`crate::also_export`).
+fn also_save_rows(app: &SolveApp, ui: &mut egui::Ui, d: &mut DesignProperties) {
+    let tip = tr!(app, "ui.design_properties.also_save_tip").to_string();
+    let labels = [
+        ("design_properties:also_save_stl", tr!(app, "ui.design_properties.also_save_stl")),
+        ("design_properties:also_save_3mf", tr!(app, "ui.design_properties.also_save_3mf")),
+        ("design_properties:also_save_step", tr!(app, "ui.design_properties.also_save_step")),
+    ];
+    for ((handle, label), on) in labels.into_iter().zip(d.also.iter_mut()) {
+        let response = ui_kit::checkbox(ui, label, on).backing_on_hover_text(&tip);
+        crate::scenario::publish_target(handle, response.rect);
+    }
+}
+
 /// Draw the window when it is open. Called once per frame.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(mut d) = app.design_properties.take() else { return };
     // A refused OK's message is about the fields it ran with (#641): once they change, it goes.
-    if d.refused.as_ref().is_some_and(|(fields, level)| *fields != d.fields || *level != d.level) {
+    if d.refused.as_ref().is_some_and(|(fields, level, also)| *fields != d.fields || *level != d.level || *also != d.also) {
         d.error = None;
         d.refused = None;
     }
@@ -168,6 +207,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         ui_kit::text(ui, tr!("ui.design_properties.exports"), ui_kit::Text::Note("exports"));
         compression_row(app, ui, &mut d);
+        also_save_rows(app, ui, &mut d);
         let others: Vec<(&String, &Value)> = metadata.others().collect();
         if !others.is_empty() {
             let heading = format!("{} ({})", tr!("ui.design_properties.others"), others.len());
@@ -258,17 +298,38 @@ fn follow_design(app: &mut SolveApp) {
     }
     let Some(asked) = app.menu.props_of.as_ref().filter(|asked| asked.design != design(app)) else { return };
     let (command, params, fallback) = (asked.command.clone(), asked.params.clone(), asked.fallback.clone());
+    // A deleted component's window closes: the number it was asked by could else be read as
+    // the name of another component.
+    let gone = |id: u64| id != 0 && !app.session.doc.components.iter().any(|c| c.id == id);
+    if command == "component.properties" && params["component"].as_u64().is_some_and(gone) {
+        close_object(app);
+        return;
+    }
     open_object(app, &command, &params, fallback);
 }
 
-/// What Properties measures for `selection`: the one placement selected, or the bodies when
-/// only bodies are selected. Nothing for an empty selection or one of faces, edges or sketches.
+/// What Properties measures for `selection`: the one placement selected, several placements
+/// together (each in a row of its own, #32005), or the bodies when only bodies are selected.
+/// Nothing for an empty selection or one of faces, edges or sketches, nor for placements of
+/// which one is inside another (its bodies would count twice).
 fn selected_object(selection: &[solidcraft_engine::Sel]) -> Option<(&'static str, Value, String)> {
     use solidcraft_engine::Sel;
     if let [Sel::Occurrence { path }] = selection
         && !path.is_empty()
     {
         return Some(("occurrence.properties", json!({"occurrence": path.last(), "path": path}), String::new()));
+    }
+    let placements: Option<Vec<&Vec<u64>>> =
+        selection.iter().map(|s| if let Sel::Occurrence { path } = s { Some(path).filter(|p| !p.is_empty()) } else { None }).collect();
+    if let Some([first, rest @ ..]) = placements.as_deref()
+        && !rest.is_empty()
+    {
+        let nested = placements.iter().flatten().any(|a| placements.iter().flatten().any(|b| a.len() > b.len() && a.starts_with(b)));
+        if nested {
+            return None;
+        }
+        let fallback = tr!("properties.placements_count", count = &selection.len().to_string());
+        return Some(("occurrence.properties", json!({"occurrence": first.last(), "path": first, "with": rest}), fallback));
     }
     let bodies: Vec<&str> = selection.iter().map(|s| if let Sel::Body { name } = s { Some(name.as_str()) } else { None }).collect::<Option<_>>()?;
     let fallback = match bodies.as_slice() {
@@ -322,7 +383,9 @@ impl Drop for Measuring {
 fn opened(app: &mut SolveApp, reply: Result<Value, String>, fallback: String) {
     match reply {
         Ok(v) => {
-            let title = v["name"].as_str().map(str::to_string).unwrap_or(fallback);
+            // Several placements measured together are titled by their count, not the first's name.
+            let several = v["placements"].as_array().is_some_and(|rows| rows.len() > 1) && !fallback.is_empty();
+            let title = v["name"].as_str().filter(|_| !several).map(str::to_string).unwrap_or(fallback);
             app.menu.props = Some((title, v));
         }
         Err(e) => {
@@ -406,14 +469,37 @@ fn show_measuring(app: &mut SolveApp, ctx: &egui::Context) {
     }
 }
 
-/// Inspect → Measure → Properties (#8095): the window of the one selected placement, else of the
-/// active component (at the root, the whole design).
+/// The window on the several placements selected, measured together (#32005); `clicked` (a
+/// path of occurrence ids, the Browser row whose menu asked) must be one of them. Whether it
+/// opened: not for one placement, a selection of other things, or one placement inside another.
+pub(crate) fn open_selected_placements(app: &mut SolveApp, clicked: Option<&Value>) -> bool {
+    use solidcraft_engine::Sel;
+    let selection = &app.session.selection;
+    if !matches!(selection.as_slice(), [Sel::Occurrence { .. }, Sel::Occurrence { .. }, ..]) {
+        return false;
+    }
+    let holds = |path: &Value| selection.iter().any(|s| matches!(s, Sel::Occurrence { path: p } if json!(p) == *path));
+    if clicked.is_some_and(|path| !holds(path)) {
+        return false;
+    }
+    let Some((command, params, fallback)) = selected_object(selection) else { return false };
+    open_object(app, command, &params, fallback);
+    true
+}
+
+/// Inspect → Measure → Properties (#8095): the window of the one selected placement, or of the
+/// several selected together (#32005), else of the active component (at the root, the whole
+/// design).
 pub fn open_selected(app: &mut SolveApp) {
+    if open_selected_placements(app, None) {
+        return;
+    }
     let (command, params) = match app.session.selection.as_slice() {
         [solidcraft_engine::Sel::Occurrence { path }] if !path.is_empty() => {
             ("occurrence.properties", json!({"occurrence": path.last(), "path": path}))
         }
-        _ => ("component.properties", json!({})),
+        // Named, so the card stays this component's when another one is activated.
+        _ => ("component.properties", json!({"component": app.session.active_component})),
     };
     open_object(app, command, &params, String::new());
 }
@@ -652,7 +738,19 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
         }
     }
     rows.push(("Faces / edges / vertices", format!("{} / {} / {}", total["faces"], total["edges"], total["vertices"])));
-    let placement = v.get("placement").cloned();
+    // Several placements measured together (#32005): a row for each, its mass and volume, and
+    // no Position and Rotation, which are one placement's.
+    let together: Vec<(String, String)> = v["placements"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|row| {
+            let name = row["name"].as_str().map(str::to_string).unwrap_or_else(|| row["occurrence"].to_string());
+            (name, format!("{} · {}", crate::prefs::show_mass(app, number(row, "mass_g")), crate::prefs::show_mm(app, number(row, "volume_mm3"), 3)))
+        })
+        .collect();
+    let together_title = tr!(app, "properties.placements").to_string();
+    let placement = v.get("placement").filter(|_| together.is_empty()).cloned();
     let (k, unit) = crate::prefs::unit_scale(&app.session.doc.units);
     let first = point(&total["first_moment_g_mm"]).filter(|_| number(total, "mass_g") > 0.0).map(|m| {
         let m: Vec<String> = [m.x, m.y, m.z].iter().map(|x| number_text(app, x * k)).collect();
@@ -710,6 +808,14 @@ pub fn show_object(app: &mut SolveApp, ctx: &egui::Context) {
             if let Some(first) = &first {
                 let name = format!("{first_label}: {first}");
                 ui_kit::row(ui, &first_label, |ui| copied |= ui_kit::copy_cell(ui, first, &name, false, &copy_hint));
+            }
+            if !together.is_empty() {
+                ui_kit::section(ui, "sc_props_placements", &together_title, true, |ui| {
+                    for (name, value) in &together {
+                        let cell = format!("{name}: {value}");
+                        ui_kit::row(ui, name, |ui| copied |= ui_kit::copy_cell(ui, value, &cell, false, &copy_hint));
+                    }
+                });
             }
             if !inertia.is_empty() || unavailable {
                 ui_kit::section(ui, "sc_props_inertia", &section, true, |ui| {
@@ -1087,6 +1193,36 @@ mod tests {
         assert!(volume(&h).is_some_and(|v| (v - 2000.0).abs() < 1e-6), "the body as it is now: {:?}", volume(&h));
     }
 
+    /// With nothing selected the window is of the active component. It stays that component's
+    /// when another one is activated, as the design changing measures it again.
+    #[test]
+    fn the_open_window_keeps_its_component_when_another_is_activated() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "X", "activate": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"})).unwrap();
+        h.app.run("component.create", json!({"name": "Y", "parent": 0, "activate": false})).unwrap();
+        super::open_selected(&mut h.app);
+        h.frames(2);
+        h.app.run("component.activate", json!({"component": "Y"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.menu.props.as_ref().map(|(title, _)| title.as_str()), Some("X"));
+    }
+
+    /// The window of a component since deleted closes, and does not show a component whose name
+    /// is that number.
+    #[test]
+    fn the_open_window_closes_with_its_component() {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "X", "activate": true})).unwrap();
+        let x = h.app.session.active_component;
+        h.app.run("component.create", json!({"name": x.to_string(), "parent": 0, "activate": false})).unwrap();
+        super::open_selected(&mut h.app);
+        h.frames(2);
+        h.app.run("component.delete", json!({"component": "X"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.menu.props.as_ref().map(|(title, _)| title.as_str()), None);
+    }
+
     /// #5203: Properties on a large assembly took seconds on the window thread, which froze it.
     /// Measured on a copy beside the window (here never waited for), the card says it is
     /// measuring and shows the reply once it is in; Close drops a measurement still running.
@@ -1221,6 +1357,62 @@ mod tests {
         h.app.session.selection = vec![Sel::Occurrence { path: vec![made[0]] }];
         h.frames(2);
         assert!(h.app.menu.props.is_none());
+    }
+
+    /// #32005: several placements selected in the Browser are measured together. The window is
+    /// titled by their count, has a row for each placement with its mass and volume, shows their
+    /// total, and leaves out Position and Rotation, which are one placement's. A placement
+    /// selected with one inside it has nothing to measure: the window stays as it was.
+    #[test]
+    fn several_selected_placements_show_a_row_each_and_their_total() {
+        use solidcraft_engine::Sel;
+        let mut h = Harness::new();
+        let mut made = Vec::new();
+        for (name, side, parent) in [("left", 10.0, None), ("right", 20.0, None), ("inner", 5.0, Some("right"))] {
+            let mut p = json!({"name": name, "grounded": false});
+            if let Some(parent) = parent {
+                p["parent"] = json!(parent);
+            }
+            let occurrence = h.app.run("component.create", p).unwrap()["occurrence"].as_u64().unwrap();
+            h.app.run("solid.box", json!({"length": side, "width": side, "height": side, "body_name": name})).unwrap();
+            h.app.run("component.activate", json!({"component": 0})).unwrap();
+            made.push(occurrence);
+        }
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![made[0]] }, Sel::Occurrence { path: vec![made[1]] }];
+        super::open_selected(&mut h.app);
+        h.frames(2);
+        let (title, v) = h.app.menu.props.clone().expect("the window opens on two placements");
+        assert_eq!(title, "2 placements");
+        // 10³ + 20³ + 5³ (the placement inside `right` counts with it).
+        assert!((v["total"]["volume_mm3"].as_f64().unwrap() - 9125.0).abs() < 1e-6, "{v}");
+        assert!(h.widget("Properties: 2 placements").is_some() && h.widget("Placements").is_some());
+        let row = |volume: f64, mass: &serde_json::Value| {
+            format!("{} · {}", crate::prefs::show_mass(&h.app, mass.as_f64().unwrap()), crate::prefs::show_mm(&h.app, volume, 3))
+        };
+        for (volume, mass) in [(1000.0, &v["placements"][0]["mass_g"]), (8125.0, &v["placements"][1]["mass_g"])] {
+            let text = row(volume, mass);
+            assert!(h.widget(&text).is_some(), "{text}");
+        }
+        for label in ["Position", "Rotation"] {
+            assert!(h.widget(label).is_none(), "{label}");
+        }
+        // The Browser's Properties on a row: all the selected placements when the row is one
+        // of them, else that row alone (not opened here).
+        super::close_object(&mut h.app);
+        assert!(!super::open_selected_placements(&mut h.app, Some(&json!([made[1], made[2]]))));
+        assert!(h.app.menu.props.is_none());
+        assert!(super::open_selected_placements(&mut h.app, Some(&json!([made[1]]))));
+        h.frames(2);
+        assert!(h.app.menu.props.as_ref().is_some_and(|(title, _)| title == "2 placements"));
+        // One placement again: its own card, with its position.
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![made[0]] }];
+        h.frames(2);
+        let (title, v) = h.app.menu.props.clone().unwrap();
+        assert!(title.starts_with("left") && v.get("placements").is_none() && v.get("placement").is_some(), "{title}: {v}");
+        // A placement with one inside it: nothing to measure, the window keeps what it shows.
+        h.app.session.selection = vec![Sel::Occurrence { path: vec![made[1]] }, Sel::Occurrence { path: vec![made[1], made[2]] }];
+        h.frames(2);
+        assert!(h.app.menu.props.as_ref().is_some_and(|(title, _)| title.starts_with("left")));
     }
 
     /// The card closed while it still measures stays closed: the next selection does not open

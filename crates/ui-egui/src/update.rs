@@ -154,7 +154,11 @@ pub enum InstallKind {
     Snap {
         store: bool,
     },
-    Deb,
+    /// A `.deb`: installed from SolidCraft's apt repository (`repo`: its source is in
+    /// /etc/apt/sources.list.d, so `apt upgrade` updates it), or from a downloaded file.
+    Deb {
+        repo: bool,
+    },
     Rpm,
     /// The plain `.tar.gz`, unpacked somewhere.
     LinuxTarball,
@@ -214,7 +218,10 @@ pub fn detect(p: &Probe) -> InstallKind {
             if exe.starts_with("/usr") {
                 // nfpm installs both packages under /usr; dpkg keeps a file list per package.
                 if (p.exists)(Path::new("/var/lib/dpkg/info/solidcraft.list")) {
-                    return InstallKind::Deb;
+                    // The source file the install instructions add (one-line or deb822 format).
+                    let repo = (p.exists)(Path::new("/etc/apt/sources.list.d/solidcraft.list"))
+                        || (p.exists)(Path::new("/etc/apt/sources.list.d/solidcraft.sources"));
+                    return InstallKind::Deb { repo };
                 }
                 if (p.exists)(Path::new("/var/lib/rpm")) || (p.exists)(Path::new("/usr/lib/sysimage/rpm")) {
                     return InstallKind::Rpm;
@@ -415,7 +422,7 @@ fn this_managed_by(_kind: &InstallKind) -> Option<String> {
 impl InstallKind {
     /// The package manager updates it: Download isn't the way (the window shows the command).
     pub fn system_managed(&self) -> bool {
-        matches!(self, InstallKind::Flatpak(_) | InstallKind::Snap { store: true })
+        matches!(self, InstallKind::Flatpak(_) | InstallKind::Snap { store: true } | InstallKind::Deb { repo: true })
     }
 
     /// A short name for Preferences and docs.
@@ -427,7 +434,7 @@ impl InstallKind {
             InstallKind::Flatpak(_) => "Flatpak",
             InstallKind::Snap { store: true } => "Snap",
             InstallKind::Snap { store: false } => "Snap (installed from a file)",
-            InstallKind::Deb => ".deb package",
+            InstallKind::Deb { .. } => ".deb package",
             InstallKind::Rpm => ".rpm package",
             InstallKind::LinuxTarball => ".tar.gz",
             InstallKind::WindowsMsi => "Windows installer (.msi)",
@@ -453,7 +460,8 @@ impl InstallKind {
             InstallKind::Snap { store: false } => {
                 Some(format!("sudo snap install --dangerous ./{}", asset.unwrap_or("solidcraft-linux-x86_64.snap")))
             }
-            InstallKind::Deb => Some(format!("sudo apt install ./{}", asset.unwrap_or("solidcraft-linux-x86_64.deb"))),
+            InstallKind::Deb { repo: true } => Some("sudo apt update && sudo apt upgrade".into()),
+            InstallKind::Deb { repo: false } => Some(format!("sudo apt install ./{}", asset.unwrap_or("solidcraft-linux-x86_64.deb"))),
             InstallKind::Rpm => Some(format!("sudo dnf install ./{}", asset.unwrap_or("solidcraft-linux-x86_64.rpm"))),
             _ => None,
         }
@@ -479,7 +487,7 @@ pub fn asset_name(kind: &InstallKind, arch: &str, version: &str) -> Option<Strin
         InstallKind::AppImage(_) => format!("solidcraft-linux-{}.AppImage", unix?),
         InstallKind::Flatpak(_) => format!("solidcraft-linux-{}.flatpak", unix?),
         InstallKind::Snap { .. } => format!("solidcraft-linux-{}.snap", unix?),
-        InstallKind::Deb => format!("solidcraft-linux-{}.deb", unix?),
+        InstallKind::Deb { .. } => format!("solidcraft-linux-{}.deb", unix?),
         InstallKind::Rpm => format!("solidcraft-linux-{}.rpm", unix?),
         InstallKind::LinuxTarball => format!("solidcraft-{version}-linux-{}.tar.gz", unix?),
         InstallKind::WindowsMsi | InstallKind::WindowsMsiPerUser => format!("solidcraft-windows-{}.msi", windows?),
@@ -725,6 +733,12 @@ pub struct Updater {
     launch: Option<(PathBuf, Vec<String>)>,
     /// The host should drop process-local graphics fallback overrides for this restart.
     graphics_restart: bool,
+    /// The program to start once the other SolidCraft programs are closed ([`hand_off`]).
+    pending: Option<(PathBuf, Vec<String>)>,
+    /// Closing them, in the background: what still runs afterwards.
+    closing: Option<Receiver<Vec<others::Other>>>,
+    /// Still running after closing: the update waits for them, and the Update window says so.
+    pub blocked: Vec<others::Other>,
 }
 
 impl Updater {
@@ -765,6 +779,10 @@ pub fn tick(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     poll_install(app);
+    poll_closing(app);
+    if app.updater.closing.is_some() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
     // Quitting to restart or install was cancelled (a "save changes?" answered Cancel).
     if app.updater.launch.is_some() && app.docs.quitting.is_none() && !app.quit_requested {
         app.updater.launch = None;
@@ -1001,13 +1019,12 @@ fn poll_install(app: &mut SolveApp) {
         Ok(install::Outcome::Installer(program, args)) => {
             // The installer replaces this program: start it once SolidCraft has closed. On
             // Windows the installer is followed by the new version (see install::relaunch_after).
-            app.updater.launch = Some(match std::env::current_exe() {
+            let launch = match std::env::current_exe() {
                 #[cfg(windows)]
                 Ok(exe) => install::relaunch_after(program, args, &exe),
                 _ => (program.clone(), args.clone()),
-            });
-            app.updater.graphics_restart = false;
-            crate::documents::request_quit(app);
+            };
+            hand_off(app, launch);
         }
         // A verified macOS disk image waits for an explicit Quit and update action.
         // Starting Finder while the old app is running makes dragging the new bundle fail.
@@ -1029,10 +1046,78 @@ pub fn quit_and_open_dmg(app: &mut SolveApp) {
             app.updater.installed = None;
             return;
         }
-        app.updater.launch = Some(install::open_dmg_after_exit(dmg, std::process::id()));
+        let launch = install::open_dmg_after_exit(dmg, std::process::id());
+        hand_off(app, launch);
+    }
+}
+
+/// Hand over to the installer or the disk image (`launch`, started as SolidCraft exits), once no
+/// other SolidCraft program runs from the installation it replaces (#33082, #30745, #22835): MCP
+/// servers that AI apps keep running are closed first, in the background; another SolidCraft
+/// window stops the update until the user closes it or chooses Close them and update.
+fn hand_off(app: &mut SolveApp, launch: (PathBuf, Vec<String>)) {
+    app.updater.pending = Some(launch);
+    close_others(app, false);
+}
+
+/// Close the other programs (the windows too when `windows`), then go on with the hand-off.
+fn close_others(app: &mut SolveApp, windows: bool) {
+    if app.updater.closing.is_some() || app.updater.pending.is_none() {
+        return;
+    }
+    app.updater.blocked.clear();
+    let exe = std::env::current_exe().ok();
+    let root = exe.as_deref().and_then(|exe| others::installation(&install::method(app.updater.kind(), Some(exe))?, exe));
+    let Some(root) = root else {
+        // Nothing here holds the installation's files (an AppImage, a portable folder, a test).
+        finish_hand_off(app);
+        return;
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new().name("update-close-others".into()).spawn(move || {
+        let found = others::find(&solidcraft_engine::io::processes::list(), std::process::id(), &root);
+        let still = if found.is_empty() { found } else { others::close(&found, windows, &others::system()) };
+        let _ = tx.send(still);
+    });
+    match spawned {
+        Ok(_) => app.updater.closing = Some(rx),
+        Err(e) => {
+            // Without the check, the update goes on as before: the installer closes what it can.
+            log::warn!("update: cannot look for other SolidCraft programs: {e}");
+            finish_hand_off(app);
+        }
+    }
+}
+
+fn poll_closing(app: &mut SolveApp) {
+    let Some(rx) = &app.updater.closing else { return };
+    let still = match rx.try_recv() {
+        Ok(still) => still,
+        Err(TryRecvError::Empty) => return,
+        Err(TryRecvError::Disconnected) => Vec::new(),
+    };
+    app.updater.closing = None;
+    if still.is_empty() {
+        finish_hand_off(app);
+    } else {
+        log::info!("update: waiting for other SolidCraft programs: {}", others::describe(&still));
+        app.updater.blocked = still;
+        app.updater.open = true;
+    }
+}
+
+/// Quit (asking about unsaved designs) and start the pending installer or disk image.
+fn finish_hand_off(app: &mut SolveApp) {
+    if let Some(launch) = app.updater.pending.take() {
+        app.updater.launch = Some(launch);
         app.updater.graphics_restart = false;
         crate::documents::request_quit(app);
     }
+}
+
+/// Close them and update: ask the other SolidCraft windows to close too, then go on.
+pub fn close_others_and_update(app: &mut SolveApp) {
+    close_others(app, true);
 }
 
 /// Restart now: close (asking about unsaved designs), then start the new version.
@@ -1081,6 +1166,10 @@ pub fn button(app: &mut SolveApp, ui: &mut egui::Ui, span: egui::Rect, labeled: 
     Some(rect)
 }
 
+/// How often the Update card shows how far the download is. Each time draws the whole window: on
+/// the software renderer ten times a second took every core for as long as it lasted (#30323).
+const PROGRESS_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+
 /// The Update card.
 pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     if !app.updater.open {
@@ -1122,7 +1211,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         _ => tr!("update.download"),
     };
     let download = if kind.system_managed() { tr!("update.release_page") } else { tr!("update.download") };
+    // Other SolidCraft programs from this installation being closed, or still open (#33082).
+    let closing = app.updater.closing.is_some();
+    let blocked = (!app.updater.blocked.is_empty()).then(|| others::describe(&app.updater.blocked));
+    // Where windows are not asked to close (macOS, Linux), the user closes them: the card says
+    // so, and its button waits for them.
+    let user_closes = !others::ASKS_WINDOWS && app.updater.blocked.iter().any(|o| o.role == others::Role::Window);
+    let handing_off = matches!(state, State::Started | State::ReadyDmg);
     let (ok, cancel, apply) = match state {
+        _ if handing_off && closing => ("", tr!("ui.close"), None),
+        _ if handing_off && blocked.is_some() && user_closes => (tr!("update.update_when_closed"), tr!("ui.close"), None),
+        _ if handing_off && blocked.is_some() => (tr!("update.close_others_and_update"), tr!("ui.close"), None),
         State::Downloading => ("", tr!("ui.cancel"), None),
         State::Restart => (tr!("update.restart"), tr!("update.restart_later"), None),
         State::ReadyDmg => (tr!("update.quit_and_update"), tr!("ui.close"), None),
@@ -1152,7 +1251,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 ui_kit::text(ui, &tr!("update.managed", manager = manager), ui_kit::Text::Report("managed", false));
             } else if let Some(cmd) = kind.update_command(asset.as_deref()) {
                 let how = match kind {
-                    InstallKind::Deb | InstallKind::Rpm | InstallKind::Snap { store: false } => "update.package_hint",
+                    InstallKind::Deb { repo: false } | InstallKind::Rpm | InstallKind::Snap { store: false } => "update.package_hint",
                     _ => "update.system_hint",
                 };
                 ui_kit::text(ui, &solidcraft_ui_text::format(how, &[("kind", kind.label())]), ui_kit::Text::Report("how", false));
@@ -1172,7 +1271,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     let mb = |b: u64| format!("{:.1}", b as f64 / 1_048_576.0);
                     ui_kit::text(ui, &tr!("update.downloading", done = &mb(done), total = &mb(total)), ui_kit::Text::Report("downloading", false));
                     ui_kit::progress(ui, "download", done as f32 / total as f32);
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                    ui.ctx().request_repaint_after(PROGRESS_EVERY);
                 }
                 (State::Restart, ..) => {
                     ui_kit::text(ui, &tr!("update.installed", version = release.version()), ui_kit::Text::Report("installed", false));
@@ -1197,6 +1296,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                 }
                 _ => {}
             }
+            if handing_off && closing {
+                ui_kit::text(ui, tr!("update.closing_others"), ui_kit::Text::Note("closing_others"));
+            } else if let Some(what) = blocked.as_deref().filter(|_| handing_off) {
+                let said =
+                    if user_closes { tr!("update.others_running_close_yourself", what = what) } else { tr!("update.others_running", what = what) };
+                ui_kit::text(ui, &said, ui_kit::Text::Report("others_running", true));
+            }
             // With a one-click install the footer's main action installs; the download stays one click away.
             if state == State::Offer && one_click {
                 also_download = ui_kit::button(ui, download, ui_kit::Button::Normal).clicked();
@@ -1211,6 +1317,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         (State::Offer, ui_kit::Action::Apply) => Some("skip"),
         (State::Offer, ui_kit::Action::Cancel) => Some("later"),
         (State::Offer, _) if also_download => Some("download"),
+        (State::Started | State::ReadyDmg, ui_kit::Action::Ok) if blocked.is_some() => Some("close_others"),
         (State::Restart, ui_kit::Action::Ok) => Some("restart"),
         (State::ReadyDmg, ui_kit::Action::Ok) => Some("quit_dmg"),
         (State::Restart | State::ReadyDmg | State::Started, ui_kit::Action::Cancel) => Some("close"),
@@ -1235,6 +1342,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         Some("install") => start_install(app, ctx),
         Some("restart") => restart(app),
         Some("quit_dmg") => quit_and_open_dmg(app),
+        Some("close_others") => close_others_and_update(app),
         Some("close") => app.updater.open = false,
         Some("cancel_download") => {
             // Drop the job from the UI at once so Cancel leaves "Downloading" immediately; the
@@ -1347,7 +1455,10 @@ pub fn prefs_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
         Some(mut set) => {
             ui.horizontal_wrapped(|ui| {
                 ui.add_enabled_ui(false, |ui| {
-                    let check = ui_kit::checkbox(ui, tr!("update.check_automatically"), &mut set);
+                    // Switched off by the organization nothing is looked for, asked or not: the tip
+                    // says that, not what the setting would do.
+                    let tip = if set { tr!("update.check_automatically_tip") } else { solidcraft_ui_text::tr_by_id("policy.updates_off") };
+                    let check = ui_kit::checkbox(ui, tr!("update.check_automatically"), &mut set).backing_on_disabled_hover_text(tip);
                     crate::scenario::publish_target("prefs:check_updates", check.rect);
                 });
                 ui_kit::settings_inline_note(ui, tr!("policy.set_by_organization"));
@@ -1355,7 +1466,10 @@ pub fn prefs_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         None => {
             ui.add_enabled_ui(can, |ui| {
-                let check = ui_kit::checkbox(ui, tr!("update.check_automatically"), &mut app.preferences.check_updates);
+                // Disabled where this build cannot look for updates: the help shows then too.
+                let check = ui_kit::checkbox(ui, tr!("update.check_automatically"), &mut app.preferences.check_updates)
+                    .backing_on_hover_text(tr!("update.check_automatically_tip"))
+                    .backing_on_disabled_hover_text(tr!("update.check_automatically_tip"));
                 crate::scenario::publish_target("prefs:check_updates", check.rect);
             });
         }
@@ -1660,6 +1774,7 @@ fn show_markdown_blocks(ui: &mut egui::Ui, blocks: &[Block], t: &Tokens, inline_
 }
 
 pub mod install;
+pub mod others;
 
 #[cfg(test)]
 mod install_tests;

@@ -190,10 +190,12 @@ impl Libraries {
                     return Err(format!("{dir} holds the most folders a place reads ({})", LIMITS.libraries_per_folder));
                 }
                 let names: Vec<String> = taken.iter().map(|d| super::file_label(d)).collect();
-                // Taken whatever the case, but a folder of this very name that a stopped create left
+                // Taken whatever the case or Unicode form, but a folder of this very name that a stopped create left
                 // ([`unused`]) is used again, not passed over.
                 let left = |folder: &String| unused(&join(dir, folder)).unwrap_or(false);
-                let taken = |candidate: &str| names.iter().any(|n| n.to_lowercase() == candidate.to_lowercase() && !(n == candidate && left(n)));
+                let taken = |candidate: &str| {
+                    names.iter().any(|n| crate::vfs::name_key(n) == crate::vfs::name_key(candidate) && !(n == candidate && left(n)))
+                };
                 let stem = unique(&stem(name), taken).ok_or_else(|| format!("{dir}: every folder name for {name} is taken"))?;
                 join(dir, &stem)
             }
@@ -302,7 +304,7 @@ impl Libraries {
         if files.len() >= LIMITS.entries_per_kind {
             return Err(format!("{dir} holds the most entries a library reads ({})", LIMITS.entries_per_kind));
         }
-        let taken: Vec<String> = files.iter().map(|f| super::file_label(f).to_lowercase()).collect();
+        let taken: Vec<String> = files.iter().map(|f| crate::vfs::name_key(&super::file_label(f))).collect();
         let name = file_name(entry.definition.name(), |n| taken.iter().any(|t| t == n)).ok_or_else(|| format!("{dir}: every file name is taken"))?;
         let bytes = encode(entry)?;
         within_library_cap(library, 0, bytes.len() as u64)?;
@@ -409,9 +411,9 @@ fn new_library_id(ids: &[&str], name: &str) -> String {
 }
 
 /// A new entry id in `library` from the entry's kind and name: `material-<slug>`, then `-2`, `-3`,
-/// against every id the library lists, refused entries' included, as the built-in ids are made.
+/// against every id its files name, refused entries' included, as the built-in ids are made.
 fn new_entry_id(library: &Library, definition: &Definition) -> String {
-    let taken = |local: &str| library.entries.iter().any(|l| l.entry().is_ok_and(|e| e.id.split_once('/').is_some_and(|(_, id)| id == local)));
+    let taken = |local: &str| library.entries.iter().any(|l| l.named.as_deref().and_then(|id| id.split_once('/')).is_some_and(|(_, id)| id == local));
     unique_id(&format!("{}-", definition.kind()), &super::slug(definition.name()), "entry", taken)
 }
 
@@ -464,8 +466,9 @@ fn unique(stem: &str, taken: impl Fn(&str) -> bool) -> Option<String> {
     std::iter::once(stem.to_string()).chain((2..=LIMITS.entries_per_kind + 2).map(|n| format!("{stem} ({n})"))).find(|candidate| !taken(candidate))
 }
 
-/// The file name a new entry called `name` gets. `taken` says whether a lowercase file name is
-/// already used, as names differ only by case on some drives. `None` when every candidate is taken.
+/// The file name a new entry called `name` gets. `taken` says whether a file name, as
+/// [`crate::vfs::name_key`] gives it, is already used: some drives take names that differ only in
+/// case or Unicode form for one. `None` when every candidate is taken.
 pub fn file_name(name: &str, taken: impl Fn(&str) -> bool) -> Option<String> {
-    unique(&stem(name), |candidate| taken(&format!("{candidate}.json").to_lowercase())).map(|stem| format!("{stem}.json"))
+    unique(&stem(name), |candidate| taken(&crate::vfs::name_key(&format!("{candidate}.json")))).map(|stem| format!("{stem}.json"))
 }

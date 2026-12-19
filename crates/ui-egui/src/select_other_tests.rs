@@ -387,7 +387,8 @@ fn long_names_stay_inside_the_popup_and_remain_available_on_hover() {
     let mut h = Harness::new();
     h.app.set_origin_shown(false);
     h.call("ui.resize", json!({"width":1000,"height":700}));
-    let name = "Long assembly component ".repeat(5);
+    // A body keeps its name without the space at the end.
+    let name = "Long assembly component ".repeat(5).trim_end().to_string();
     h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"body_name":name})).unwrap();
     h.call("ui.view", json!({"view":"top"}));
     h.call("ui.view", json!({"view":"fit"}));
@@ -2142,7 +2143,7 @@ fn a_synthetic_pen_right_click_does_not_take_an_owned_hold() {
 
 #[test]
 fn lost_frame_chip_events_cannot_reserve_or_apply_a_filter() {
-    for hook in 0..3 {
+    for hook in 0..2 {
         for end in [false, true] {
             let (mut h, _) = two_lines();
             let at = egui::pos2(100.0, 100.0);
@@ -2158,7 +2159,6 @@ fn lost_frame_chip_events_cannot_reserve_or_apply_a_filter() {
             }
             match hook {
                 0 => h.app.raw_input_hook_with_input(&h.ctx, &mut raw, crate::input_sources::PointerFrame { lost: true, ..Default::default() }),
-                1 => h.app.raw_input_hook_with_pointers(&h.ctx, &mut raw, crate::input_sources::PointerFrame { lost: true, ..Default::default() }),
                 _ => h.app.raw_input_hook_with_taps(&h.ctx, &mut raw, crate::pencil::PlatformTaps { lost: true, ..Default::default() }),
             }
             assert!(h.app.viewport.select_other.chip_touch.is_none(), "lost-frame Start must not keep the chip reserved");

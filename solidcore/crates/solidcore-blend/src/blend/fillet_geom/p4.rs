@@ -21,10 +21,10 @@
 //! | `degenerate_side_at` (private)                    | none (solidcore #2403)                       |
 //!
 //! Deviations:
-//! - **Degenerate sides (solidcore #2403, not in the fork).** `sm_CreateUVCurve` takes an end that drops to one solution on a degenerate side of
-//!   the surface (a patch's pole, `degenerate_side_at`) onto the iso-curve through the
-//!   other end, as its rule for an end with more than two solutions does: the global
-//!   solve reports such an end once, anywhere along the side.
+//! - **Degenerate sides (solidcore #2403, #3637).** An end on a surface's collapsed
+//!   side (`degenerate_side_at`) takes the other end's free parameter. The global
+//!   solve can report one or two arbitrary names on that side. The trim follows
+//!   the iso-curve through the other end in either case, as for more than two hits.
 //! - **Object model.** As in `blend.fillet_geom_p1`, a fillet vertex, edge or geometry
 //!   is an id of the [`FilletBrep`] (`self`). `GetFilletSolver()` is an opaque
 //!   [`FilletSolverId`] resolved in the caller's `solvers` table (index `id.0`); an id
@@ -650,6 +650,12 @@ pub trait IntersectionTopologyContext {
     /// # Errors
     /// Missing attribute or unresolvable users.
     fn attribute_edges(&self) -> Result<Vec<EdgeId>>;
+    /// Whether `edge` is a live user of the executive's edge attribute.
+    /// # Errors
+    /// Missing attribute or unresolvable users.
+    fn has_attribute_edge(&self, edge: EdgeId) -> Result<bool> {
+        Ok(self.attribute_edges()?.contains(&edge))
+    }
     /// Attach the marker, run the body, and clean up on every return. Rail scopes
     /// also restore the previous editing flag after the body.
     /// # Errors
@@ -1093,21 +1099,6 @@ pub fn create_uv_curve_on_face(
     let mut start_uv1 = Point2::UNDEF;
     let mut end_uv1 = Point2::UNDEF;
 
-    // Not in the fork (#2403): an end on a degenerate side of the surface (a patch's pole,
-    // one point for every value of the side's free parameter) drops to one solution
-    // anywhere along that side, where the multi-solution rule below needs more than two
-    // to know it. The curve is the iso-curve through the other end, as that rule makes
-    // it: the end takes the other end's free parameter.
-    if num_solutions1 == 1 && num_solutions2 == 1 {
-        let on_side1 = degenerate_side_at(k, surface, &uv_domain, start_uv, start_pnt, approx_tol)?;
-        let on_side2 = degenerate_side_at(k, surface, &uv_domain, end_uv, end_pnt, approx_tol)?;
-        match (on_side1, on_side2) {
-            (Some(side), None) => start_uv = side.through(end_uv),
-            (None, Some(side)) => end_uv = side.through(start_uv),
-            _ => {}
-        }
-    }
-
     // when start point still dropped to surface multiple times
     if num_solutions1 > 1 {
         start_uv1 = solution_uv(&solutions1, 1, OP_UV)?;
@@ -1134,6 +1125,21 @@ pub fn create_uv_curve_on_face(
                 end_uv = end_uv1;
             }
             num_solutions2 = 1;
+        }
+    }
+
+    // At a pole (#2403), every value of the collapsed side's free parameter
+    // names one point. A drop can return one or two of those names. Resolve
+    // the two-solution case first so either count gives the iso-curve through
+    // the other end. Joining two arbitrary names can wind away from the
+    // shared section even though both endpoints are correct.
+    if num_solutions1 == 1 && num_solutions2 == 1 {
+        let on_side1 = degenerate_side_at(k, surface, &uv_domain, start_uv, start_pnt, approx_tol)?;
+        let on_side2 = degenerate_side_at(k, surface, &uv_domain, end_uv, end_pnt, approx_tol)?;
+        match (on_side1, on_side2) {
+            (Some(side), None) => start_uv = side.through(end_uv),
+            (None, Some(side)) => end_uv = side.through(start_uv),
+            _ => {}
         }
     }
 
@@ -2870,7 +2876,6 @@ impl FilletBrep {
             for rail in rails {
                 let face = self.fillet_edge(rail)?.original_face();
                 let managed_edge = self.fillet_edge(rail)?.fillet_brep_edge();
-                let users = context.attribute_edges()?;
                 let curve = self
                     .brep()
                     .edge(rail)?
@@ -2884,7 +2889,7 @@ impl FilletBrep {
                 let (Some(face), Some(managed_edge)) = (face, managed_edge) else {
                     continue;
                 };
-                if !users.contains(&managed_edge) {
+                if !context.has_attribute_edge(managed_edge)? {
                     continue;
                 }
                 context.with_rail_base(target, solver_id, ii, |context, target| {
@@ -2938,13 +2943,15 @@ impl FilletBrep {
             })?;
             let face = self.fillet_edge(edge)?.original_face();
             let managed_edge = self.fillet_edge(edge)?.fillet_brep_edge();
-            let users = context.attribute_edges()?;
             let Some(face) = face else {
                 continue;
             };
-            let Some(managed_edge) = managed_edge.filter(|edge| users.contains(edge)) else {
+            let Some(managed_edge) = managed_edge else {
                 continue;
             };
+            if !context.has_attribute_edge(managed_edge)? {
+                continue;
+            }
             context.with_face_scope(
                 target,
                 face,

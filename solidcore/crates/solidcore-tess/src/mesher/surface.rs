@@ -1,6 +1,6 @@
 //! Native face parameters mapped into the common kernel evaluator.
 use crate::{Result, TessError};
-use solidcore::eval::plan::{EvalSurface, MAX_EVAL_KNOTS, MAX_EVAL_POINTS, MAX_SPLINE_DEGREE};
+use solidcore::eval::plan::EvalSurface;
 use solidcore_record::brep;
 
 pub(crate) use solidcore::eval::surface_plan::Params;
@@ -15,70 +15,10 @@ pub(crate) fn eval_surface(
         .map_err(|error| TessError::Failed(format!("tessellation: {}", crate::eval_message(error))))
 }
 
-/// A normal offset of a long screw can need a denser net than a general
-/// evaluator accepts. Tessellation still uses the stored net and its UV trims.
+/// A face's surface, in its own (u, v): its parameters (a definition's net, for a blend or sweep
+/// face) as the evaluator takes them, whatever the size of their net.
 pub(super) fn eval_face(face: &brep::Face) -> Result<(EvalSurface, Params)> {
-    let parameters = face.parameters();
-    if let brep::Surface::Sweep { definition } = &face.surface
-        && definition.normal_offset.is_some()
-        && let brep::Surface::RationalSpline {
-            u_knots,
-            v_knots,
-            homogeneous,
-        } = parameters
-        && homogeneous
-            .len()
-            .saturating_mul(homogeneous.first().map_or(0, Vec::len))
-            > MAX_EVAL_POINTS
-    {
-        return dense_screw_net(u_knots, v_knots, homogeneous)
-            .map(|surface| (surface, Params::Same));
-    }
-    eval_surface(parameters, face.domain)
-}
-
-fn dense_screw_net(u: &[f64], v: &[f64], rows: &[Vec<[f64; 4]>]) -> Result<EvalSurface> {
-    // At most twice the ordinary evaluator's control storage for one face.
-    const MAX_DENSE_SCREW_POINTS: usize = 2 * MAX_EVAL_POINTS;
-    let [nu, nv] = [rows.len(), rows.first().map_or(0, Vec::len)];
-    let count = nu.saturating_mul(nv);
-    if count > MAX_DENSE_SCREW_POINTS || u.len().max(v.len()) > MAX_EVAL_KNOTS {
-        return Err(TessError::Failed(format!(
-            "tessellation: an offset screw net of {nu} × {nv} points"
-        )));
-    }
-    let degree = |knots: &[f64], dim: usize| {
-        knots
-            .len()
-            .checked_sub(dim + 1)
-            .filter(|p| (1..=MAX_SPLINE_DEGREE).contains(p) && *p < dim)
-            .ok_or_else(|| TessError::Invalid("tessellation: offset screw net degree".into()))
-    };
-    let degree = [degree(u, nu)?, degree(v, nv)?];
-    if rows.iter().any(|row| row.len() != nv) {
-        return Err(TessError::Invalid(
-            "tessellation: ragged offset screw net".into(),
-        ));
-    }
-    let mut controls = Vec::new();
-    controls.try_reserve_exact(count).map_err(|error| {
-        TessError::Failed(format!(
-            "tessellation: offset screw net allocation: {error}"
-        ))
-    })?;
-    for column in 0..nv {
-        for row in rows {
-            controls.push(*row.get(column).ok_or_else(|| {
-                TessError::Invalid("tessellation: ragged offset screw net".into())
-            })?);
-        }
-    }
-    Ok(EvalSurface::nurbs(
-        degree,
-        [u.to_vec(), v.to_vec()],
-        [nu, nv],
-        controls,
-    ))
+    eval_surface(face.parameters(), face.domain)
 }
 
 #[cfg(test)]
@@ -121,7 +61,8 @@ mod tests {
                     ];
                     let q = map.to_eval(uv);
                     let (p, n) = eval.eval(q[0], q[1]);
-                    let Some((want, su, sv)) = reference.derivs(uv[0], uv[1]) else {
+                    let (p, n) = (solidcore::Vec3::from(p), solidcore::Vec3::from(n));
+                    let Some((want, su, sv)) = reference.derivs(uv[0], uv[1]).map(crate::vec::k3) else {
                         panic!("reference at {uv:?}")
                     };
                     assert!(
@@ -146,21 +87,27 @@ mod tests {
         kinds
     }
 
+    /// A rational net evaluates in its own (u, v) (`Params::Same`), through the one evaluator
+    /// every face uses, and a ragged one is refused. The net is bilinear in (u, v) per span:
+    /// `(2u, 3v, u + v)` at (0.7, 0.2) is (1.4, 0.6, 0.9).
     #[test]
     fn screw_net_keeps_the_original_uv_chart() {
-        let u_knots = [0.0, 0.0, 0.5, 1.0, 1.0];
-        let v_knots = [0.0, 0.0, 1.0, 1.0];
+        let u_knots = vec![0.0, 0.0, 0.5, 1.0, 1.0];
+        let v_knots = vec![0.0, 0.0, 1.0, 1.0];
         let row = |u: f64| vec![[2.0 * u, 0.0, u, 1.0], [2.0 * u, 3.0, u + 1.0, 1.0]];
-        let mut rows = [row(0.0), row(0.5), row(1.0)];
-        let surface = dense_screw_net(&u_knots, &v_knots, &rows).unwrap();
+        let mut homogeneous = vec![row(0.0), row(0.5), row(1.0)];
+        let net = |homogeneous: Vec<Vec<[f64; 4]>>| brep::Surface::RationalSpline {
+            u_knots: u_knots.clone(),
+            v_knots: v_knots.clone(),
+            homogeneous,
+        };
+        let (surface, params) = eval_surface(&net(homogeneous.clone()), [[0.0, 1.0], [0.0, 1.0]]).unwrap();
+        assert_eq!(params, Params::Same);
         let (point, _) = surface.eval(0.7, 0.2);
         let expected = solidcore::eval::vec::v3([1.4, 0.6, 0.9]);
-        assert!(point.dist(expected) < 1e-12, "{point:?}");
-        rows[1].push([0.0; 4]);
-        assert!(matches!(
-            dense_screw_net(&u_knots, &v_knots, &rows),
-            Err(TessError::Invalid(_))
-        ));
+        assert!(solidcore::Vec3::from(point).dist(expected) < 1e-12, "{point:?}");
+        homogeneous[1].pop();
+        assert!(eval_surface(&net(homogeneous), [[0.0, 1.0], [0.0, 1.0]]).is_err());
     }
 
     #[test]

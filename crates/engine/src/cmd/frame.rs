@@ -22,7 +22,7 @@ use solidcraft_doc::frame::{
 use solidcraft_doc::{Feature, FeatureKind, ModelState, SketchId};
 use solidcraft_sketch::Sketch;
 
-use super::features::{add_feature, check_expr, sketch_id};
+use super::features::{add_feature, built_length, check_expr, sketch_id};
 use super::sketch::edit;
 use super::{CommandSpec, in_sketch, not_in_sketch};
 use crate::params::{bad, bool_, expr, num, str_, string_list, vec2};
@@ -945,7 +945,7 @@ fn no_piece(lines: &[String], ids: &[String], later: &frame::LaterPieces) -> std
 /// design, as a new feature's input is), then checked within 0…[`frame::MAX_GAP`] mm, `what` naming it.
 fn design_gap(s: &Session, e: &str, cmd: &str, what: &str) -> Result<String> {
     let e = s.doc.with_design_unit(e, solidcraft_doc::expr::Kind::Length);
-    let g = s.doc.eval(&e, solidcraft_doc::expr::Kind::Length).map_err(|err| bad(cmd, format!("{what}: {err}")))?;
+    let g = built_length(s, &e).map_err(|err| bad(cmd, format!("{what}: {err}")))?;
     frame::checked_gap(g, what).map_err(|e| bad(cmd, e.to_string()))?;
     Ok(e)
 }
@@ -1165,27 +1165,34 @@ fn multi_trim(s: &mut Session, p: &Value) -> Result<Value> {
     super::features::feature_reply(s, id, &before, true)
 }
 
+/// The Frame Member feature (its id) and line that made member body `body`.
+pub(super) fn member_body(s: &Session, body: &str, cmd: &str) -> Result<(u64, String)> {
+    let body = body.trim();
+    let st = s.model.state();
+    if let Some(rec) = st.frame_member(body) {
+        return Ok((rec.feature, rec.line.clone()));
+    }
+    // Auto/corner members have no rebuildable-stock record. Resolve their actual
+    // member so evaluation can explain the unsupported combination explicitly.
+    let source = st
+        .body(body)
+        .and_then(|b| s.doc.feature(b.feature))
+        .filter(|f| matches!(f.kind, FeatureKind::FrameMember { .. }))
+        .ok_or_else(|| bad(cmd, format!("`{body}` is not a frame member's body")))?;
+    let line = frame::member_of_body(&s.doc, &st, source, body)
+        .map_err(|e| bad(cmd, e.to_string()))?
+        .ok_or_else(|| bad(cmd, format!("`{body}` is not a frame member's body")))?;
+    Ok((source.id, line))
+}
+
 /// A member from a parameter: its body name, or `{feature, line}`. It is kept by its feature's
 /// id (#28953) and its line, so a trim follows the member when its body is rebuilt or renamed.
 fn member_ref(s: &Session, v: &Value, cmd: &str) -> Result<TrimMemberRef> {
     match v {
         Value::String(body) => {
-            let st = s.model.state();
-            if let Some(rec) = st.frame_member(body.trim()) {
-                let feature = s.doc.feature(rec.feature).ok_or_else(|| bad(cmd, format!("the feature of `{}` is gone", body.trim())))?;
-                return Ok(TrimMemberRef { feature: feature.id.into(), line: rec.line.clone() });
-            }
-            // A path member has no trim record. Resolve its actual member so evaluation can
-            // explain the unsupported combination explicitly.
-            let source = st
-                .body(body.trim())
-                .and_then(|b| s.doc.feature(b.feature))
-                .filter(|f| matches!(f.kind, FeatureKind::FrameMember { .. }))
-                .ok_or_else(|| bad(cmd, format!("`{}` is not a frame member's body", body.trim())))?;
-            let line = frame::member_of_body(&s.doc, &st, source, body.trim())
-                .map_err(|e| bad(cmd, e.to_string()))?
-                .ok_or_else(|| bad(cmd, format!("`{}` is not a frame member's body", body.trim())))?;
-            Ok(TrimMemberRef { feature: source.id.into(), line })
+            let (id, line) = member_body(s, body, cmd)?;
+            let feature = s.doc.feature(id).ok_or_else(|| bad(cmd, format!("the feature of `{}` is gone", body.trim())))?;
+            Ok(TrimMemberRef { feature: feature.id.into(), line })
         }
         Value::Object(o) => {
             let member = |f: &solidcraft_doc::Feature| matches!(f.kind, FeatureKind::FrameMember { .. });
@@ -1323,7 +1330,7 @@ fn trim(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(_) => {
             let e = expr(p, "gap").ok_or_else(|| bad(cmd, "`gap` must be a length expression"))?;
-            let g = s.doc.eval(&s.doc.with_design_unit(&e, Kind::Length), Kind::Length).map_err(|err| bad(cmd, format!("gap: {err}")))?;
+            let g = built_length(s, &s.doc.with_design_unit(&e, Kind::Length)).map_err(|err| bad(cmd, format!("gap: {err}")))?;
             if !(0.0..=frame::MAX_TRIM_GAP).contains(&g) {
                 return Err(bad(cmd, format!("`gap` must be 0…{} mm", frame::MAX_TRIM_GAP)));
             }
