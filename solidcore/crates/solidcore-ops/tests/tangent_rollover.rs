@@ -7011,6 +7011,24 @@ mod strip_step {
         r: f64,
         made: &Body,
     ) -> Vec<Support> {
+        let mut supports: Vec<Support> = round_faces(what, part, side, chain, r, made)
+            .into_iter()
+            .map(|(_, support)| support)
+            .collect();
+        supports.sort();
+        supports
+    }
+
+    /// [`no_gouge`]'s test, returning each face of the round by its index in `made`'s face
+    /// list (the order the blend's made faces are given in) with its support.
+    pub fn round_faces(
+        what: &str,
+        part: &Part,
+        side: Side,
+        chain: u8,
+        r: f64,
+        made: &Body,
+    ) -> Vec<(usize, Support)> {
         use solidcore::nurbs::knots::Side as KnotSide;
         use solidcore::query::api_queries::surface_closest_point;
         use solidcore::query::face::p1::point_on_face;
@@ -7032,7 +7050,7 @@ mod strip_step {
         let mut supports = vec![];
         let faces: Vec<_> = b.face_list().to_vec();
         let edges: Vec<_> = b.edge_list().to_vec();
-        for f in faces {
+        for (index, f) in faces.into_iter().enumerate() {
             let surface = face::surface(&b, f).unwrap().unwrap().clone();
             let mut rim = vec![];
             for &e in &edges {
@@ -7139,9 +7157,8 @@ mod strip_step {
                     support = Some(touched[0]);
                 }
             }
-            supports.extend(support);
+            supports.extend(support.map(|support| (index, support)));
         }
-        supports.sort();
         supports
     }
 
@@ -8057,13 +8074,19 @@ mod strip_step {
         )
         .unwrap_or_else(|e| panic!("{what}: {e:?}"));
         assert_definition(&what, &made, side, case.volume, 1e-6, case.vertices);
-        let supports = no_gouge(&what, part, side, ALL, case.r, &made);
+        let rounds = round_faces(&what, part, side, ALL, case.r, &made);
         let faces = case.faces - usize::from(part.unsplit);
-        assert_eq!(supports.len(), faces, "{what}: {supports:?}");
-        // the made faces: the rounds' at least (a chain's blend alone lists the riser its
+        assert_eq!(rounds.len(), faces, "{what}: {rounds:?}");
+        // the made faces: every face of the rounds (a chain's blend alone lists the riser its
         // round ends on with them), each a face of the result, none twice
         let count = made.counts().unwrap()[0];
-        assert!(blended.made.len() >= faces, "{what}: {:?}", blended.made);
+        for (face, support) in &rounds {
+            assert!(
+                blended.made.contains(face),
+                "{what}: face {face} of the rounds, on {support:?}, is not among the made faces {:?}",
+                blended.made
+            );
+        }
         assert!(blended.made.windows(2).all(|w| w[0] < w[1]), "{what}");
         assert!(blended.made.iter().all(|&i| i < count), "{what}");
         assert_eq!(blended.dropped, [false; 4], "{what}");

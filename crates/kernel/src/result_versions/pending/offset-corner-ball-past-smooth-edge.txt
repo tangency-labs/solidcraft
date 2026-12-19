@@ -1,1 +1,1 @@
-offset: a Move or Offset Faces put-back that reblends two rounds of one radius whose corner ball rests on a face past a smooth edge of their side builds them as a fillet does, where it failed (#24318)
+offset: no result of its own: a Move or Offset Faces put-back reblends two rounds whose corner ball rests on a face past a smooth edge of their side in one fillet session, which the fillet's construction of that corner (each chain's round alone, intersected) is not part of, so its result there is what it was; the number stays raised with the blend family's (#24318)
