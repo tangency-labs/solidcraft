@@ -13,12 +13,14 @@ mod extrude;
 #[cfg(test)]
 mod freeze_tests;
 mod pipe;
+mod pull;
 mod refined_weld;
 mod weld_references;
 
 const CREATE: TypedContract<params::Create> = TypedContract::new();
 const PARAMETERS: TypedContract<params::Parameters> = TypedContract::new();
 const PROJECT: TypedContract<params::Project> = TypedContract::new();
+const PULL: TypedContract<params::Pull> = TypedContract::new();
 const SMOOTH: TypedContract<params::Smooth> = TypedContract::new();
 const SET: TypedContract<params::SetVertices> = TypedContract::new();
 const QUALITY: TypedContract<params::Quality> = TypedContract::new();
@@ -99,7 +101,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("Start an isolated tool preview. Apply keeps one action; Cancel restores source, undo and redo exactly."),
     CommandSpec::new("form.prototype.tool.preview","Update Form Tool Preview",crate::checked!("form.prototype.tool.preview",tool_preview)).icon("edit")
         .noundo().doc_only().contract(&TOOL_PREVIEW).output(output_schema_for::<params::Reply>)
-        .params("Exactly one of topology, project or smooth: typed parameters of that Form command. Every update starts from the original tool source."),
+        .params("Exactly one of topology, project, pull or smooth: typed parameters of that Form command. Every update starts from the original tool source."),
     CommandSpec::new("form.prototype.tool.apply","Apply Form Tool",crate::checked!("form.prototype.tool.apply",tool_apply)).icon("finish")
         .noundo().doc_only().contract(&EMPTY).output(output_schema_for::<params::Reply>)
         .params(concat!(
@@ -132,6 +134,9 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec::new("form.prototype.project", "Straighten or Flatten Form", crate::checked!("form.prototype.project", project)).icon("edit")
         .noundo().doc_only().contract(&PROJECT).output(output_schema_for::<params::Reply>)
         .params("tool: straighten|flatten; vertices: distinct indices; points?: surface|control; direction?: line direction or plane normal; origin?: mm. Omitted direction uses least-squares fitting; omitted origin uses the centroid. One undoable edit, no reference association."),
+    CommandSpec::new("form.prototype.pull", "Pull Form onto Body", crate::checked!("form.prototype.pull", pull::pull)).icon("edit")
+        .noundo().doc_only().contract(&PULL).output(output_schema_for::<params::Reply>)
+        .params("body: target body; faces?: its face indices (all); vertices?: Form point ids (all); points?: surface|control; offset?: mm off the target's material (0), negative puts the Form that deep into it; direction?: \"normal\" or [x,y,z], move along that line either way to the nearest crossing (default: the nearest target point); max_distance?: mm, points that would land farther from where they are stay; clearance?: bool (true), raise the points where the evaluated Form between them does not keep the offset. Of symmetry partners the one nearest the target is pulled, the others follow. With a direction a picked face behind another face of the body is not reached; without one each point goes to the nearest point of the picked faces, whatever lies between. The reply's pull gives the skipped points with reasons and clearance: reached is true only when the offset is proved for the whole part the pull moves, rest judges the other part. One undoable edit, no reference association."),
     CommandSpec::new("form.prototype.smooth", "Smooth Form", crate::checked!("form.prototype.smooth", smooth)).icon("edit")
         .noundo().doc_only().contract(&SMOOTH).output(output_schema_for::<params::Reply>)
         .params("vertices?: distinct indices, all points when empty; weights?: one 0..1 per vertex, scales strength; mode?: smooth|even_out (even_out takes only the part of each step along the cage); strength?: above 0, at most 1 (0.5); iterations?: 1..100 (1); points?: control|surface. Rim and crease points slide along the rim or crease as it is; their corners and sharp points stay. One undoable edit; refused when nothing moves."),
@@ -151,10 +156,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo().doc_only().contract(&TOPOLOGY).output(output_schema_for::<params::Reply>)
         .params("tool: extrude_faces|extrude_edges|delete_faces|delete_edges|dissolve|erase_and_fill|fill_hole|bridge|weld|unweld|thicken|subdivide|crease|uncrease; faces?, edges?, vertices?, displacement?, distance?. Crease uses distance as sharpness 0..10. Delete Edges takes edges and vertices on a base cage without local refinement or dissolved seams: the faces beside each deleted edge merge, the edges between selected vertices go too, and a point left with two edges is removed; every changed face must end with four sides. Refined Fill accepts fill_mode: automatic|single|new_cap. Delete a derived cap by its sole face ID. Refined Fill, Erase and Fill and cap deletion accept tolerance? in mm. Atomic validated topology edit."),
     CommandSpec::new("form.prototype.commit","Finish Form",crate::checked!("form.prototype.commit",commit)).icon("finish").contract(&COMMIT).output(output_schema_for::<Value>)
-        .params("tolerance?: mm; operation?: new|join|cut|intersect|new_component; new_component?: true makes the Form in its own component, false takes an edited one out of it; component_name?; targets?: body names; name?. Uses staged Finish options when omitted. Fit and sew CAD patches and save the editable Form feature."),
+        .params("tolerance?: mm (default: the staged Finish tolerance, else the saved one, else 0.05 mm as the app uses); operation?: new|join|cut|intersect|new_component; new_component?: true makes the Form in its own component, false takes an edited one out of it; component_name?; targets?: body names; name?. Uses staged Finish options when omitted. Fit and sew CAD patches and save the editable Form feature."),
     CommandSpec::new("form.prototype.validate", "Check Form CAD", crate::checked!("form.prototype.validate", validate)).icon("inspect")
         .noundo().contract(&VALIDATE).output(output_schema_for::<params::ValidationReply>)
-        .params("tolerance?: active/saved Finish tolerance, 0.01 mm by default. Read-only checks of the active fitted Form before Finish booleans; staged Forms are counted but not checked. Reports sampled-fit metrics, conversion stage, shape kind, and separate record/SMLib passed, failed, not-supported or not-run coverage. Does not change Finish acceptance policy."),
+        .params("tolerance?: active/saved Finish tolerance, 0.05 mm by default (the app's Forms CAD tolerance). Read-only checks of the active fitted Form before Finish booleans; staged Forms are counted but not checked. Reports sampled-fit metrics, conversion stage, shape kind, and separate record/SMLib passed, failed, not-supported or not-run coverage. Does not change Finish acceptance policy."),
     CommandSpec::new("form.prototype.finish_options","Form Finish Options",crate::checked!("form.prototype.finish_options",finish_options)).icon("edit")
         .noundo().doc_only().contract(&FINISH_OPTIONS).output(output_schema_for::<params::FinishOptions>)
         .params("tolerance?: CAD fitting expression in mm; operation?: new|join|cut|intersect|new_component. Stages output settings in the active Form without committing it."),
@@ -262,13 +267,14 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut scratch = s.scratch();
     scratch.forms_prototype = Some(Box::new(source.as_ref().clone()));
     type Preview = (&'static str, bool, fn(&mut Session, &Value) -> Result<Value>);
-    let operations: [Preview; 10] = [
+    let operations: [Preview; 11] = [
         ("extrude", args.extrude.is_some(), extrude::create),
         ("pipe", args.pipe.is_some(), pipe::create),
         ("surface", args.surface.is_some(), if repairing_surface { surface_repair } else { surface }),
         ("matching", args.matching.is_some(), if repairing_match { matching_repair } else { matching }),
         ("topology", args.topology.is_some(), topology),
         ("project", args.project.is_some(), project),
+        ("pull", args.pull.is_some(), pull::pull),
         ("smooth", args.smooth.is_some(), smooth),
         ("make_symmetric", args.make_symmetric.is_some(), make_symmetric),
         ("unweld", args.unweld.is_some(), unweld),
@@ -281,7 +287,7 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     if chosen.next().is_some() {
         return Err(EngineError::Other("preview exactly one Form operation".into()));
     }
-    handler(&mut scratch, p.get(key).ok_or_else(|| EngineError::Other("missing Form tool parameters".into()))?)?;
+    let told = handler(&mut scratch, p.get(key).ok_or_else(|| EngineError::Other("missing Form tool parameters".into()))?)?;
     if source.repair.is_some() {
         qualify_repair(&mut scratch)?;
         let context = crate::forms_prototype::RepairContext { document: scratch.doc.clone(), moves: scratch.pending_moves.clone() };
@@ -290,7 +296,11 @@ fn tool_preview(s: &mut Session, p: &Value) -> Result<Value> {
     let mut next = scratch.forms_prototype.take().ok_or_else(|| EngineError::Other("tool preview did not produce a Form".into()))?;
     next.tool_original = Some(source);
     next.revision = revision.wrapping_add(1);
-    let reply = next.inspect();
+    let mut reply = next.inspect();
+    // What Pull found (points that stay, the offset kept or not) is part of its preview too.
+    if let Some(pull) = told.get("pull") {
+        reply["pull"] = pull.clone();
+    }
     s.forms_prototype = Some(next);
     Ok(reply)
 }
@@ -514,6 +524,14 @@ fn matching_with_mode(s: &mut Session, p: &Value, retained: bool) -> Result<Valu
     Ok(form.inspect())
 }
 fn active_tolerance(s: &Session, requested: Option<f64>) -> Result<f64> {
+    tolerance_or(s, requested, 0.01)
+}
+/// The tolerance Finish fits at: the requested one, else the staged or saved one, else the app's
+/// Forms CAD tolerance default, as the Finish button passes it. Edits keep their 0.01 mm fallback.
+fn finish_fit_tolerance(s: &Session, requested: Option<f64>) -> Result<f64> {
+    tolerance_or(s, requested, crate::forms_prototype::DEFAULT_FINISH_TOLERANCE_MM)
+}
+fn tolerance_or(s: &Session, requested: Option<f64>, fallback: f64) -> Result<f64> {
     let current = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
     let saved_tolerance = current.editing_feature.and_then(|id| s.doc.feature(id)).and_then(|feature| match &feature.kind {
         crate::doc::FeatureKind::Form { tolerance, .. } => Some(tolerance.as_str()),
@@ -527,7 +545,7 @@ fn active_tolerance(s: &Session, requested: Option<f64>) -> Result<f64> {
                 .as_deref()
                 .or(saved_tolerance)
                 .map(|text| crate::forms_prototype::finish_tolerance(s, text))
-                .unwrap_or(Ok(0.01))
+                .unwrap_or(Ok(fallback))
         },
         |value| {
             if value.is_finite() && (1e-6..=1.0).contains(&value) {
@@ -876,7 +894,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
     if form.repair.is_some() {
         return Err(EngineError::Other("reattach the retained Form support and Apply before Finish".into()));
     }
-    let tolerance = active_tolerance(s, args.tolerance)?;
+    let tolerance = finish_fit_tolerance(s, args.tolerance)?;
     let mut definition = form.definition();
     pipe::recompute(s, &mut definition, form.authoring_component, form.editing_feature)?;
     if let Some(matching) = &definition.matching {
@@ -944,7 +962,7 @@ fn commit_in_author(s: &mut Session, p: &Value, ownership: &super::extrude_compo
         .tolerance
         .map(|v| format!("{v} mm").into())
         .or_else(|| form.finish_options.tolerance.as_ref().map(|text| text.clone().into()))
-        .unwrap_or_else(|| previous.as_ref().map_or_else(|| "0.01 mm".into(), |p| p.0.clone()));
+        .unwrap_or_else(|| previous.as_ref().map_or_else(|| crate::forms_prototype::DEFAULT_FINISH_TOLERANCE.into(), |p| p.0.clone()));
     let kind = crate::doc::FeatureKind::Form {
         definition: Box::new(definition),
         tolerance: fit_tolerance.clone(),
@@ -1567,6 +1585,41 @@ mod tests {
         assert!(crate::schema::tests::conforms(schema, schema, &reply), "{reply}");
     }
 
+    /// Pull's reply and its preview's carry `pull`: the points moved and left, and how the Form
+    /// stands against the target. The output schema names it and describes all of it, so a
+    /// reply matches the schema and one with a verdict of no kind does not (`pull` was in
+    /// neither schema).
+    #[test]
+    fn a_pull_reply_and_its_preview_match_their_output_schema() {
+        let schema = output_schema_for::<params::Reply>();
+        let schema = schema.as_value();
+        assert!(schema["properties"].get("pull").is_some(), "{schema}");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":20,"width":20,"height":20,"corner":[-10,-10,-10],"operation":"new","body_name":"Target"})).unwrap();
+        s.execute("form.prototype.create", &json!({"primitive":"quadball","size":40,"levels":2})).unwrap();
+        s.execute("form.prototype.tool.begin", &json!({})).unwrap();
+        // Points alone 1 mm off the box, those that go at most 3 mm: the ones over the corners
+        // (2.6 mm from them) go, the ones over the middles of the faces (10 mm) stay and are told.
+        let preview =
+            s.execute("form.prototype.tool.preview", &json!({"pull":{"body":"Target","offset":1.0,"max_distance":3.0,"clearance":false}})).unwrap();
+        assert!(preview["pull"]["pulled"].as_u64().unwrap() > 0 && preview["pull"]["skipped"].as_u64().unwrap() > 0, "{}", preview["pull"]);
+        assert_eq!(preview["pull"]["skipped_points"][0]["reason"], "out_of_reach", "{}", preview["pull"]);
+        s.execute("form.prototype.tool.cancel", &json!({})).unwrap();
+        // Raised to keep the offset, with the search's counts; and a Form with a mirror, which
+        // has more keys of its own.
+        let raised = s.execute("form.prototype.pull", &json!({"body":"Target","offset":1.0})).unwrap();
+        assert_eq!(raised["pull"]["clearance"]["verdict"], "kept", "{raised}");
+        for reply in [&preview, &raised] {
+            let described: Vec<&String> = schema["properties"].as_object().map(|p| p.keys().collect()).unwrap_or_default();
+            let undescribed: Vec<&String> = reply.as_object().into_iter().flat_map(|o| o.keys()).filter(|k| !described.contains(k)).collect();
+            assert!(undescribed.is_empty(), "{undescribed:?} of {reply} are not in the schema's {described:?}");
+            assert!(crate::schema::tests::conforms(schema, schema, reply), "{reply}");
+            let mut other = reply.clone();
+            other["pull"]["clearance"]["verdict"] = json!("maybe");
+            assert!(!crate::schema::tests::conforms(schema, schema, &other), "{}", other["pull"]);
+        }
+    }
+
     #[test]
     fn history_availability_tracks_real_edit_undo_redo_and_cancelled_tool_preview() {
         let mut s = Session::default();
@@ -1849,6 +1902,27 @@ mod tests {
         let queried = input.check(&params::Validate { tolerance: None }).unwrap();
         assert_eq!(queried.tolerance_mm, 0.01);
         assert_eq!(crate::recovery::capture_bytes(&edited).unwrap(), before);
+    }
+
+    /// Finish and Check Form CAD without a tolerance fit at the app's Forms CAD tolerance (0.05 mm),
+    /// as the Finish button does. At the 0.01 mm they used before, a box of 2 x 2 x 2 faces with one
+    /// face extruded was refused after about 20 s: its best sampled fit is 0.0158 mm.
+    #[test]
+    fn finish_without_a_tolerance_fits_as_the_finish_button_does() {
+        let mut s = Session::default();
+        s.execute("form.prototype.create", &json!({"primitive":"box","dimensions":[80,40,30],"segments":[2,2,2]})).unwrap();
+        s.execute("form.prototype.topology", &json!({"tool":"extrude_faces","faces":[0],"displacement":[0,0,10]})).unwrap();
+        let checked: params::ValidationReply = serde_json::from_value(s.execute("form.prototype.validate", &json!({})).unwrap()).unwrap();
+        assert_eq!(checked.tolerance_mm, crate::forms_prototype::DEFAULT_FINISH_TOLERANCE_MM);
+        assert_eq!(checked.tolerance_mm, 0.05);
+        let fit = checked.fit.as_ref().expect("the extruded box fits at the default tolerance").sampled_deviation_mm;
+        assert!(fit > 0.01 && fit <= 0.05, "{fit}");
+        let id = s.execute("form.prototype.commit", &json!({})).unwrap()["feature"].as_u64().unwrap();
+        match &s.doc.feature(id).unwrap().kind {
+            crate::doc::FeatureKind::Form { tolerance, .. } => assert_eq!(tolerance.as_str(), "0.05 mm"),
+            other => panic!("{other:?}"),
+        }
+        assert!(s.model.state().bodies.iter().any(|b| b.feature == id));
     }
 
     #[test]
