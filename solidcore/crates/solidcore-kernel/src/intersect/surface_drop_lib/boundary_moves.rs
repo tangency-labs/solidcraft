@@ -830,19 +830,31 @@ pub(super) enum Axis {
     V,
 }
 
-fn coord(p: Point3, axis: Axis) -> f64 {
+pub(super) fn coord(p: Point3, axis: Axis) -> f64 {
     match axis {
         Axis::U => p.x,
         Axis::V => p.y,
     }
 }
 
-fn with_coord(mut p: Point3, axis: Axis, c: f64) -> Point3 {
+pub(super) fn with_coord(mut p: Point3, axis: Axis, c: f64) -> Point3 {
     match axis {
         Axis::U => p.x = c,
         Axis::V => p.y = c,
     }
     p
+}
+
+/// Both legs must travel at least as far along the boundary as across it.
+pub(super) fn runs_along([a, knot, b]: [Point3; 3], axis: Axis) -> bool {
+    let along = match axis {
+        Axis::U => Axis::V,
+        Axis::V => Axis::U,
+    };
+    [a, b].into_iter().all(|p| {
+        (coord(p, axis) - coord(knot, axis)).abs()
+            <= super::p1::RUNS_ALONG * (coord(p, along) - coord(knot, along)).abs()
+    })
 }
 
 /// [`super::p1::fix_boundary_curves`] with every move bounded as the module docs say;
@@ -1194,6 +1206,9 @@ fn fix_interior(
     // 2. upstream's move: both neighbours onto the knot's coordinate, except where doing so
     // would bend a strictly monotone in-domain crossing into a cusp-scale curve
     let cusp = flattening_would_cusp([a_pt, k_pt, b_pt], axis, dom, uv_tol);
+    if kc != l && kc != h && !runs_along([a_pt, k_pt, b_pt], axis) {
+        return Ok(());
+    }
     if !cusp {
         let flat_a = fits(old_prev, with(prev_span, 2, kc))?;
         let flat_b = fits(old_next, with(next_span, 1, kc))?;
@@ -1812,6 +1827,33 @@ mod tests {
                 budget: small.budget
             }),
         );
+    }
+
+    #[test]
+    fn snapping_one_axis_contains_the_crossing_on_the_other() {
+        let mut p = poly(0, (0.002, -0.001), (0., 1e-7), (0.003, 0.0010002));
+        assert!(fix_boundary_curves(&mut p, &DOM, 1e-6, 1e-6).unwrap());
+        assert_eq!((p[2].x, p[4].x), (0., 0.));
+        assert_eq!((p[2].y, p[4].y), (0., 0.0010002));
+    }
+
+    #[test]
+    fn an_unrelated_outside_handle_preserves_the_boundary_crossing() {
+        let mut p = poly(0, (0.502, 0.001), (0.5, 0.005), (0.502, 0.009));
+        p[1].x = -1e-5;
+        let b = plane(1., 1., 0.01);
+        fix_boundary_curves_bounded(
+            &Kernel::default(),
+            &mut p,
+            &[0., 1., 2.],
+            &DOM,
+            0.01,
+            0.01,
+            &b,
+        )
+        .unwrap();
+        assert_eq!(p[1].x, 0.);
+        assert_eq!((p[2].y, p[4].y), (0.001, 0.009));
     }
 
     #[test]

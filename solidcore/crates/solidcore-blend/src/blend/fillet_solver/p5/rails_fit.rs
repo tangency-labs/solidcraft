@@ -805,6 +805,68 @@ fn at_end_vertex(
     Ok(None)
 }
 
+/// Whether the off-face interval `j` of a grid round's `rail` (classified as `intervals`)
+/// is only the residue between the rail's closest approach to the grid vertex `grid` and
+/// its solved end. It must be the first or last interval, next to one on the face, and
+/// its boundary there must be `grid` itself. Another vertex whose zone reaches the grid is
+/// a separate contact. The whole interval is proved within the part tolerance of the grid:
+/// the rail over it lies in the convex hull of its piece's control points
+/// ([`Curve::piece_hull_points`], each exact point within `sqrt(3) e < 2 e` of the given
+/// one), and the distance from the grid is convex, so it is largest at one of them. Every
+/// such point's certified distance, its error and rounding counted, must be within the
+/// tolerance. Ends inside and a short length do not prove it (a rail bowing out between
+/// them leaves the zone), and a rail without such a hull proves nothing: either is left
+/// to the ordinary judgement.
+///
+/// # Errors
+/// Those of the vertex lookup and the rail's length.
+pub(super) fn grid_end_residue(
+    k: &Kernel,
+    target: &Brep,
+    rail: &Curve,
+    intervals: &[crate::intersect::curve_class::p1::CurveInterval<FilletClassObject>],
+    j: usize,
+    grid: crate::topology::VertexId,
+) -> Result<bool> {
+    use crate::geom::certified::{distance, next_up, Bounded};
+    let n = intervals.len();
+    let Some(ivl) = intervals.get(j) else {
+        return Ok(false);
+    };
+    let off_face = |i: usize| {
+        intervals
+            .get(i)
+            .is_some_and(|i| i.mid.point_class() == PointClassType::Unknown)
+    };
+    let at_grid = |point: &PointClassification<FilletClassObject>| {
+        point.point_class() == PointClassType::Vertex
+            && point.object().and_then(|o| o.target_entity().ok()) == Some(EntityRef::Vertex(grid))
+    };
+    let starts = j == 0 && at_grid(&ivl.end) && !off_face(1);
+    let ends = j + 1 == n && j > 0 && at_grid(&ivl.start) && !off_face(j - 1);
+    if n < 2 || !(starts || ends) {
+        return Ok(false);
+    }
+    let p = crate::topology::vertex::point(target, grid)?;
+    let tol = target.tolerance();
+    let Some(hull) = rail.piece_hull_points(&ivl.interval) else {
+        return Ok(false);
+    };
+    // a NaN or negative error bounds nothing; an infinite one leaves the verdict undecided
+    let contained = !hull.is_empty()
+        && hull.iter().all(|&(q, e)| {
+            let d = distance(q, p);
+            e >= 0.0
+                && Bounded {
+                    value: d.value,
+                    bound: next_up(d.bound + 2.0 * e),
+                }
+                .at_most(tol)
+                .is_yes()
+        });
+    Ok(contained && rail.length(k, &ivl.interval, crate::math::EFF_ZERO)? <= tol)
+}
+
 /// A stretch of an off-face run of a closed rail on an open edge that lies in span, where
 /// the edge point nearest the rail is not an end ([`beyond_end_section`] finds none). Each
 /// bound is the run's own crossing of its face's boundary (`None`) or the cross section of
@@ -1103,22 +1165,8 @@ impl FilletSolver {
                     // interval between the closest approach and the solved
                     // endpoint. Only coalesce it inside the same grid zone.
                     if let Some(grid) = solver.solver().grid_end {
-                        let starts = j == 0
-                            && ivl.end.point_class() == PointClassType::Vertex
-                            && !off_face(1);
-                        let ends = j + 1 == n
-                            && j > 0
-                            && ivl.start.point_class() == PointClassType::Vertex
-                            && !off_face(j - 1);
-                        if n >= 2 && (starts || ends) {
-                            let p = crate::topology::vertex::point(target, grid)?;
-                            let tol = target.tolerance();
-                            if curve.evaluate_point(k, ivl.interval.min())?.distance(p) <= tol
-                                && curve.evaluate_point(k, ivl.interval.max())?.distance(p) <= tol
-                                && curve.length(k, &ivl.interval, crate::math::EFF_ZERO)? <= tol
-                            {
-                                continue;
-                            }
+                        if grid_end_residue(k, target, &curve, &intervals, j, grid)? {
+                            continue;
                         }
                     }
                     if j > 0 && off_face(j - 1) {
@@ -1339,6 +1387,34 @@ impl FilletSolver {
                                 && !came.is_empty()
                                 && [0, 1].iter().all(|i| left.contains(i) || came.contains(i));
                             let run = [Extent1d::from_min_max(d_leave, d_back)];
+                            // Not upstream (T-7073): a chamfer held at every station whose rail
+                            // leaves and comes back across one side edge at an end (a sloped
+                            // boss's top cut by a slot: its rail on the plane, run on past the
+                            // ends at the setback held, reaches that edge between the ends'
+                            // planes, where a rail of one offset, whose setback falls towards
+                            // the ends, leaves past them) lies off the face only beyond that
+                            // edge: the end's corner trims it there.
+                            let left_edge = match (leave.point_class(), leave.object()) {
+                                (PointClassType::Edge, Some(o)) => match o.target_entity()? {
+                                    EntityRef::Edge(e) => Some(e),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            let came_edge = match (last.end.point_class(), last.end.object()) {
+                                (PointClassType::Edge, Some(o)) => match o.target_entity()? {
+                                    EntityRef::Edge(e) => Some(e),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            let one_side_edge = solver.solver().station_setbacks().is_some()
+                                && !left.is_empty()
+                                && left_edge.is_some()
+                                && left_edge == came_edge;
+                            if one_side_edge {
+                                continue;
+                            }
                             if across_the_gap
                                 && in_span_stretches(solver.solver(), k, target, &curve, &run)?
                                     .is_empty()
