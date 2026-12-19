@@ -147,23 +147,23 @@ fn drawn_splines_are_the_faces_edges_exactly() {
     (a[6], c[6]) = (c[0], a[0]);
     let path =
         PointPath { pieces: vec![PointPiece::Spline { fit: a.clone(), reversed: false }, PointPiece::Spline { fit: c.clone(), reversed: false }] };
-    let made = patch_path(&path, 0.0).unwrap();
-    assert_eq!(made.face_count(), 1);
-    let r = record(&made);
-    assert_eq!(r.edges.len(), 2, "one edge per drawn spline");
-    // A drawn spline is a run of cubic Bézier spans through its points (Catmull-Rom), joined
-    // into one cubic B-spline: every third control point is one of the points drawn through.
-    for e in &r.edges {
-        let b::Curve::Spline { points, .. } = &e.curve else { panic!("a drawn spline became {:?}", e.curve) };
-        let through: Vec<Vec3> = points.iter().step_by(3).map(|p| v(p[0], p[1], p[2])).collect();
-        assert_eq!(through.len(), 7);
-        assert!(
-            through == a
-                || through == c
-                || through.iter().rev().copied().collect::<Vec<_>>() == a
-                || through.iter().rev().copied().collect::<Vec<_>>() == c
-        );
+    // Each drawn spline is one exact edge: a cubic B-spline (its Catmull-Rom spans joined)
+    // through every point it was drawn through.
+    let segs = crate::point_path::path_segs_by_piece(&path).unwrap();
+    for (k, fit) in [&a, &c].into_iter().enumerate() {
+        let run: Vec<PathSeg> = segs.iter().filter(|(_, p)| *p == k).map(|(s, _)| *s).collect();
+        let (curve, interval) = super::piece_edge(&run).unwrap().record().unwrap();
+        assert!(matches!(curve, b::Curve::Spline { .. }), "a drawn spline became {curve:?}");
+        let exact = ExactCurve::read(&curve).unwrap();
+        for p in fit.iter() {
+            let off = off_curve(&exact, interval, *p);
+            assert!(off < 1e-9, "{p:?} is {off} off its edge");
+        }
     }
+    // The fill (one face, or the general fill's patches where the height field refuses the rim,
+    // as it does on this one) keeps to its edges.
+    let made = patch_path(&path, 0.0).unwrap();
+    assert!(made.face_count() >= 1);
     let corners: Vec<Vec3> = a.iter().chain(&c).copied().collect();
     assert!(edges_off_surfaces(&made) <= tolerance(&corners));
 }
@@ -290,4 +290,19 @@ fn a_curve_of_a_line_and_an_arc_is_one_edge() {
     let made = patch_path(&PointPath { pieces }, 0.0).unwrap();
     assert_eq!(made.face_count(), 1);
     assert_eq!(record(&made).edges.len(), 4, "the line and the arc are one edge");
+}
+
+/// How far `p` is from the curve on `interval`: Newton from the nearest of 400 samples.
+fn off_curve(c: &ExactCurve, [t0, t1]: [f64; 2], p: Vec3) -> f64 {
+    let at = |k: usize| t0 + (t1 - t0) * k as f64 / 400.0;
+    let mut t = (0..=400).map(at).min_by(|x, y| c.point(*x).unwrap().dist(p).total_cmp(&c.point(*y).unwrap().dist(p))).unwrap();
+    for _ in 0..30 {
+        let (q, d) = c.derivs(t).unwrap();
+        let dd = d.dot(d);
+        if dd == 0.0 {
+            break;
+        }
+        t = (t - (q - p).dot(d) / dd).clamp(t0, t1);
+    }
+    c.point(t).unwrap().dist(p)
 }

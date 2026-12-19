@@ -130,7 +130,7 @@ fn the_issue_saddle_loop_lists_after_the_planar_loops_and_patches_with_one_face(
     assert_eq!(out["bodies"].as_array().unwrap().len(), 1, "{out}");
     let m = run(&mut s, "inspect.measure", json!({}));
     let body = &m["bodies"][0];
-    assert_eq!((body["faces"].as_u64(), body["edges"].as_u64()), (Some(1), Some(4)), "{m}");
+    assert_eq!((body["faces"].as_u64(), body["kernel"]["edges"].as_u64()), (Some(1), Some(4)), "{m}");
     // Between the lowest and highest corners, to the fill's tolerance (10⁻⁶ of the corners'
     // ball, 28.6 mm across: 2.9·10⁻⁵ mm).
     let z = |end: &str| body["bbox"][end][2].as_f64().unwrap();
@@ -143,7 +143,7 @@ fn the_issue_five_curve_loop_patches_with_one_face() {
     let out = run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0] }));
     assert_eq!(out["bodies"].as_array().unwrap().len(), 1, "{out}");
     let m = run(&mut s, "inspect.measure", json!({}));
-    assert_eq!((m["bodies"][0]["faces"].as_u64(), m["bodies"][0]["edges"].as_u64()), (Some(1), Some(5)), "{m}");
+    assert_eq!((m["bodies"][0]["faces"].as_u64(), m["bodies"][0]["kernel"]["edges"].as_u64()), (Some(1), Some(5)), "{m}");
     // Between its lowest and highest corners (z 0 and 4), to the fill's tolerance.
     let z = |end: &str| m["bodies"][0]["bbox"][end][2].as_f64().unwrap();
     assert!(z("min") >= -4e-5 && z("max") <= 4.0 + 4e-5, "{m}");
@@ -166,7 +166,7 @@ fn a_planar_loop_keeps_its_index_and_a_loop_in_no_plane_follows_it() {
     let area = run(&mut s, "inspect.measure", json!({}))["total"]["area_mm2"].as_f64().unwrap();
     assert!((area - 12.0 * 160.0f64.sqrt()).abs() < 1e-4, "the tilted square, as before: {area}");
     let out = run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [1] }));
-    assert_eq!(out["bodies"].as_array().unwrap().len(), 1, "{out}");
+    assert_eq!(out["created_bodies"].as_array().unwrap().len(), 1, "{out}");
     let err = s.execute("surface.patch", &json!({ "sketch": "A", "profiles_3d": [2] })).unwrap_err();
     assert!(err.to_string().contains("has no 3D profile 2"), "{err}");
 }
@@ -183,5 +183,5 @@ fn a_3d_line_hanging_off_the_saddle_leaves_the_loop_as_it_is() {
     assert_eq!(si["profiles_3d"][0]["curves"].as_array().map(Vec::len), Some(4), "{si}");
     run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0] }));
     let m = run(&mut s, "inspect.measure", json!({}));
-    assert_eq!((m["bodies"][0]["faces"].as_u64(), m["bodies"][0]["edges"].as_u64()), (Some(1), Some(4)), "{m}");
+    assert_eq!((m["bodies"][0]["faces"].as_u64(), m["bodies"][0]["kernel"]["edges"].as_u64()), (Some(1), Some(4)), "{m}");
 }

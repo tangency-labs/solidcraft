@@ -30,20 +30,6 @@ enum Edge {
 }
 
 impl Edge {
-    fn start(&self) -> Option<Vec3> {
-        match self {
-            Edge::Line(a, _) => Some(*a),
-            Edge::Nurbs(c) => c.ctrl.first().and_then(|h| point(*h)),
-        }
-    }
-
-    fn end(&self) -> Option<Vec3> {
-        match self {
-            Edge::Line(_, z) => Some(*z),
-            Edge::Nurbs(c) => c.ctrl.last().and_then(|h| point(*h)),
-        }
-    }
-
     /// The edge with its start moved to `p` (a clamped curve starts at its first control point).
     fn set_start(&mut self, p: Vec3) {
         match self {
@@ -84,11 +70,6 @@ impl Edge {
             }
         }
     }
-}
-
-/// The point of a homogeneous control point.
-fn point(h: [f64; 4]) -> Option<Vec3> {
-    (h[3] > 0.0).then(|| Vec3::new(h[0] / h[3], h[1] / h[3], h[2] / h[3]))
 }
 
 /// `p` as a homogeneous control point of weight `w`.
