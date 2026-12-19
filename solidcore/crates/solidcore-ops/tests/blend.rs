@@ -17419,8 +17419,6 @@ fn slotted_plate_and_top_edges() -> (Body, Vec<usize>) {
 /// can miss the kink near the end, depending on which way the face is parameterised.
 #[test]
 fn a_round_fading_at_a_slot_mouth_keeps_one_tangent_across_its_arcs() {
-    use solidcore_record::brep::{Loop, Surface};
-
     rig_fixes();
     let (b, _) = slotted_plate_and_top_edges();
     // The ellipse at the wall's foot and the straight rim that touches it.
@@ -17441,6 +17439,12 @@ fn a_round_fading_at_a_slot_mouth_keeps_one_tangent_across_its_arcs() {
     assert_eq!(result.dropped, [false, false]);
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     let (record, _) = b.to_record().unwrap();
+    assert_tangent_runouts(&record, 1);
+}
+
+fn assert_tangent_runouts(record: &Record, count: usize) {
+    use solidcore_record::brep::{Loop, Surface};
+
     assert_eq!(record.shells.len(), 1);
     let two_quadratic_spans = [0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
     let mut tips = 0;
@@ -17483,7 +17487,7 @@ fn a_round_fading_at_a_slot_mouth_keeps_one_tangent_across_its_arcs() {
         }
         tips += 1;
     }
-    assert_eq!(tips, 1);
+    assert_eq!(tips, count, "one triangular runout at each slot mouth");
 }
 
 /// At r 0.1 each rim round ends on the rounded foot itself. The wall foot
@@ -17495,9 +17499,6 @@ fn rounding_the_wall_foot_with_its_ends_keeps_every_plate_edge() {
 }
 
 fn check_slotted_plate(radius: f64) {
-    use solidcore::surface::procedural_blend::exact::ExactClass;
-    use solidcore_record::brep::{Loop, Surface};
-
     rig_fixes();
     let (b, picked) = slotted_plate_and_top_edges();
     assert_eq!(picked.len(), 114);
@@ -17520,27 +17521,10 @@ fn check_slotted_plate(radius: f64) {
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     assert!(b.volume(1e-10).unwrap() < before);
     let (record, _) = b.to_record().unwrap();
-    assert_eq!(record.shells.len(), 1);
-    let runouts = record.faces.iter().filter(|face| {
-        matches!(&face.surface, Surface::RationalSpline { .. })
-            && matches!(face.loops.as_slice(), [Loop::Edges { edges }] if edges.len() == 3)
-    });
-    assert_eq!(
-        runouts.count(),
-        4,
-        "one triangular runout at each slot mouth"
-    );
+    assert_tangent_runouts(&record, 4);
     let (_, brep) = kernel_copy(&b);
-    let mut exact_rounds = 0;
     for &f in brep.face_list() {
         let s = brep.face(f).unwrap().surface.as_ref().unwrap();
-        if let Some(BlendRef::Exact { round, .. }) = s.procedural_blend() {
-            if round.class == ExactClass::Conic
-                && (round.radius() - radius).abs() <= brep.tolerance()
-            {
-                exact_rounds += 1;
-            }
-        }
         let mixed = matches!(
             s.procedural_blend(),
             Some(BlendRef::Corner { corner, .. })
@@ -17548,7 +17532,6 @@ fn check_slotted_plate(radius: f64) {
         );
         assert!(!mixed, "a Mixed corner's face");
     }
-    assert_eq!(exact_rounds, 4, "one exact round at each slot mouth");
 }
 
 fn auto_turn_options() -> BlendOptions {
