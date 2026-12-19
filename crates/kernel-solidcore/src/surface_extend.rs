@@ -5,7 +5,9 @@
 //!
 //! - natural: the surface itself continued (a B-spline's end spans as their own polynomials,
 //!   which keeps a plane, a cylinder or any conic section on itself);
-//! - tangent: continued tangent to the surface across the edge (G1);
+//! - tangent: the boundary piece mirrored across the edge (solidcore's `Surface::extended_by_distance`):
+//!   tangent-continuous there (G1), not a straight run along the tangent; on a rational surface
+//!   (a cylinder's arc) it can bend back toward the arc's centre, and law at angle 0 is the straight strip;
 //! - curvature: continued keeping the surface's curvature across the edge too (G2).
 //!
 //! The face is extended where it is its surface's whole parameter box and the edge is a whole
