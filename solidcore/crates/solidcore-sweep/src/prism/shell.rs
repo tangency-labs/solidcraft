@@ -15,12 +15,15 @@
 //! face's, as the general shell makes them. The cut is the kernel's boolean.
 //!
 //! **History.** As the offset executive does, no face of the body keeps an offset role an earlier
-//! offset left on it, and each face of the cut prism is marked the offset copy of the face it is
+//! offset left on it, each face of the cut prism is marked the offset copy of the face it is
 //! the offset of (`ids::OFFSET_ROLE_COPY`) and carries that face's tags (ops' operand tag and an
-//! application's provenance, ids at or above `ids::USER_1`): the result's inner walls and floor
-//! read as `OffsetOf` those faces, as the general shell's do.
+//! application's provenance, ids at or above `ids::USER_1`), and each inner and rim edge and
+//! vertex carries the propagating tags of the source edge or vertex it is the offset of: the
+//! result's inner walls, floor, edges and vertices match the general shell's provenance.
 //!
 //! Deviations: none (no upstream counterpart). Recursion: none.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::extrude::extrude_region;
 use super::inset::inset_convex_loop;
@@ -28,7 +31,7 @@ use super::measure;
 use super::profile::{Loop2, Region2, Seg2};
 use crate::eval::Frame;
 use crate::geom::a_object::BooleanOperation;
-use crate::geom::attribute::{ids, Attribute, Behavior};
+use crate::geom::attribute::{ids, Attribute, AttributeValue, Behavior};
 use crate::geom::tol::zone_tol3d;
 use crate::geom::vector3d::Vec3;
 use crate::math::{Point2, Vec2};
@@ -36,6 +39,7 @@ use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
 use crate::surface::surface::SurfaceKind;
 use crate::topology::brep::p2::is_manifold_solid;
 use crate::topology::brep::p3::brep_copy;
+use crate::topology::{edge, vertex, EdgeId, VertexId};
 use crate::{Brep, FaceId, Kernel, SolidError};
 use solidcore_kernel::boolean::api_brep as sm;
 use solidcore_kernel::boolean::operand_tolerances::{matched_tolerances, sized_tolerances};
@@ -199,34 +203,291 @@ pub(crate) fn route(
     // result keeps the role an earlier offset left on it, and each face of the cut prism is the
     // offset copy of its source face, carrying that face's tags (the callers' provenance and
     // ops' own operand tag) so its history reads `OffsetOf` that face.
-    clear_offset_roles(b)?;
     for (&f, &g) in sources.iter().zip(&targets) {
-        let carried: Vec<_> = b
-            .entity_attributes(EntityRef::Face(f))
-            .into_iter()
-            .filter(|(_, a)| {
-                a.attribute_id() >= ids::USER_1 || a.attribute_id() == ids::OPS_HISTORY
-            })
-            .map(|(_, a)| a.make_copy())
-            .collect();
-        for a in carried {
-            tool.add_attribute(EntityRef::Face(g), a)?;
-        }
+        copy_carried_attributes(b, EntityRef::Face(f), &mut tool, EntityRef::Face(g))?;
         tool.add_attribute(
             EntityRef::Face(g),
             Attribute::long(ids::OFFSET_ROLE, ids::OFFSET_ROLE_COPY, Behavior::Copy),
         )?;
     }
     let mut body = brep_copy(k, b)?;
+    clear_offset_roles(&mut body)?;
     sized_tolerances(k, &mut body, &mut tool)?;
     matched_tolerances(k, &mut body, &mut tool)?;
-    let made = sm::boolean(k, body, tool, BooleanOperation::Difference)?.result;
+    let mut made = sm::boolean(k, body, tool, BooleanOperation::Difference)?.result;
     // The shell has the body's faces but the opened one, an inner wall for each side and the
     // floor: anything else is not the shell this route stands for.
     if made.face_list().len() != 2 * sources.len() + 1 || !is_manifold_solid(&made)? {
         return Ok(Err("the cut is not the expected shell"));
     }
+    if let Err(why) = propagate_inner_edge_and_vertex_attributes(
+        k,
+        b,
+        &mut made,
+        open,
+        &sources,
+        &s.region.outer,
+        &inner,
+        &place,
+        inner_floor,
+        tol,
+    )? {
+        return Ok(Err(why));
+    }
     Ok(Ok(made))
+}
+
+/// Copies caller provenance (`ids::USER_1` and above) and ops' operand tags (`ids::OPS_HISTORY`),
+/// skipping non-propagating [`Behavior::Temp`] attributes, from `source` in `from` onto `target`
+/// in `to`. Copy behaviors delegate to [`Attribute::make_copy`]; reference behaviors preserve
+/// their [`Behavior`] across `Long`, `Vector3d`, and `Color` attributes.
+fn copy_carried_attributes(
+    from: &Brep,
+    source: EntityRef,
+    to: &mut Brep,
+    target: EntityRef,
+) -> crate::Result<()> {
+    let carried: Vec<_> = from
+        .entity_attributes(source)
+        .into_iter()
+        .filter(|(_, a)| {
+            a.behavior() != Behavior::Temp
+                && (a.attribute_id() >= ids::USER_1 || a.attribute_id() == ids::OPS_HISTORY)
+        })
+        .map(|(_, a)| clone_propagated(a))
+        .collect();
+    for a in carried {
+        to.add_attribute(target, a)?;
+    }
+    Ok(())
+}
+
+/// Clones a propagating attribute for placement in a destination B-rep without downgrading
+/// reference behaviors to [`Behavior::Copy`] on `Long`, `Vector3d`, and `Color` attributes.
+fn clone_propagated(a: &Attribute) -> Attribute {
+    if a.behavior().is_reference() {
+        let id = a.attribute_id();
+        let behavior = a.behavior();
+        match a.value() {
+            AttributeValue::Long(v) => Attribute::long(id, *v, behavior),
+            AttributeValue::Vector3d(v) => Attribute::vector3d(id, *v, behavior),
+            AttributeValue::Color(v) => Attribute::color(id, *v, behavior),
+            _ => a.make_copy(),
+        }
+    } else {
+        a.make_copy()
+    }
+}
+
+/// Propagates [`ids::USER_1`]+ and [`ids::OPS_HISTORY`] attributes from `b`'s edges and vertices
+/// onto the corresponding inner and rim edges and vertices of `made`, matching the general shell.
+#[allow(clippy::too_many_arguments)]
+fn propagate_inner_edge_and_vertex_attributes(
+    k: &Kernel,
+    b: &Brep,
+    made: &mut Brep,
+    open: FaceId,
+    sources: &[FaceId],
+    outer_loop: &Loop2,
+    inner_loop: &Loop2,
+    place: &Place<'_>,
+    inner_floor: f64,
+    tol: f64,
+) -> crate::Result<Result<(), &'static str>> {
+    let match_tol = tol.max(made.tolerance());
+    let inner_mid = inner_floor * 0.5;
+    let Some((&bottom, side_sources)) = sources.split_last() else {
+        return Ok(Err("prism sources missing floor face"));
+    };
+    if side_sources.len() != inner_loop.segs.len() {
+        return Ok(Err("inner loop segment count does not match source walls"));
+    }
+
+    let mut inner_to_source: BTreeMap<FaceId, FaceId> = BTreeMap::new();
+    for (seg, &src_face) in inner_loop.segs.iter().zip(side_sources) {
+        let Some(mf) = only_face(k, made, place.at(seg.point_at(0.5), inner_mid), match_tol)?
+        else {
+            return Ok(Err("an inner wall on no one face of the shelled prism"));
+        };
+        inner_to_source.insert(mf, src_face);
+    }
+    let Some(mfloor) = only_face(
+        k,
+        made,
+        place.at(centre(inner_loop), inner_floor),
+        match_tol,
+    )?
+    else {
+        return Ok(Err("the inner floor on no one face of the shelled prism"));
+    };
+    inner_to_source.insert(mfloor, bottom);
+    if inner_to_source.len() != sources.len() {
+        return Ok(Err("inner faces are not one for one with source faces"));
+    }
+
+    // The opened rim face is the unique face outside the cavity that shares an edge with an inner
+    // wall.
+    let mut made_open_candidates: BTreeSet<FaceId> = BTreeSet::new();
+    for &me in made.edge_list() {
+        let mfs = edge::faces(made, me, None)?;
+        if mfs.iter().any(|f| inner_to_source.contains_key(f)) {
+            for f in mfs {
+                if !inner_to_source.contains_key(&f) {
+                    made_open_candidates.insert(f);
+                }
+            }
+        }
+    }
+    let mut open_iter = made_open_candidates.into_iter();
+    let (Some(made_open), None) = (open_iter.next(), open_iter.next()) else {
+        return Ok(Err("the shelled prism has no unique opened rim face"));
+    };
+
+    let mut made_to_source = inner_to_source.clone();
+    made_to_source.insert(made_open, open);
+
+    // Index source edges and vertices by the set of faces incident to them.
+    let mut src_edges: BTreeMap<BTreeSet<FaceId>, Vec<EdgeId>> = BTreeMap::new();
+    for &se in b.edge_list() {
+        let sfs: BTreeSet<FaceId> = edge::faces(b, se, None)?.into_iter().collect();
+        src_edges.entry(sfs).or_default().push(se);
+    }
+    let mut src_verts: BTreeMap<BTreeSet<FaceId>, Vec<VertexId>> = BTreeMap::new();
+    for (sv, _) in b.vertices().iter() {
+        let sfs: BTreeSet<FaceId> = vertex::faces(b, sv)?.into_iter().collect();
+        src_verts.entry(sfs).or_default().push(sv);
+    }
+
+    let mut edge_pairs: Vec<(EdgeId, EdgeId)> = Vec::new();
+    for &me in made.edge_list() {
+        let mfs = edge::faces(made, me, None)?;
+        if !mfs.iter().any(|f| inner_to_source.contains_key(f)) {
+            continue;
+        }
+        let mut sfs = BTreeSet::new();
+        for f in mfs {
+            let Some(&sf) = made_to_source.get(&f) else {
+                return Ok(Err("an inner edge touches an unexpected face"));
+            };
+            sfs.insert(sf);
+        }
+        let Some(candidates) = src_edges.get(&sfs) else {
+            return Ok(Err("an inner edge has no matching source edge"));
+        };
+        let se = match candidates.as_slice() {
+            [only] => *only,
+            many => {
+                let Some(mid) = edge_mid_point(made, me)? else {
+                    return Ok(Err("an inner edge has no endpoints"));
+                };
+                let Some(idx) = match_corner_index(&inner_loop.segs, place.project(mid), match_tol)
+                else {
+                    return Ok(Err("an inner vertical edge matches no unique corner"));
+                };
+                let Some(outer_seg) = outer_loop.segs.get(idx) else {
+                    return Ok(Err("outer loop missing matched corner"));
+                };
+                let target_xy = outer_seg.start();
+                let mut found = None;
+                for &cand in many {
+                    let Some(c_mid) = edge_mid_point(b, cand)? else {
+                        continue;
+                    };
+                    if (place.project(c_mid) - target_xy).length() <= match_tol {
+                        if found.is_some() {
+                            return Ok(Err("ambiguous source edge at matched corner"));
+                        }
+                        found = Some(cand);
+                    }
+                }
+                let Some(matched) = found else {
+                    return Ok(Err("no source edge at matched corner"));
+                };
+                matched
+            }
+        };
+        edge_pairs.push((se, me));
+    }
+
+    let mut vert_pairs: Vec<(VertexId, VertexId)> = Vec::new();
+    for (mv, _) in made.vertices().iter() {
+        let mfs = vertex::faces(made, mv)?;
+        if !mfs.iter().any(|f| inner_to_source.contains_key(f)) {
+            continue;
+        }
+        let mut sfs = BTreeSet::new();
+        for f in mfs {
+            let Some(&sf) = made_to_source.get(&f) else {
+                return Ok(Err("an inner vertex touches an unexpected face"));
+            };
+            sfs.insert(sf);
+        }
+        let Some(candidates) = src_verts.get(&sfs) else {
+            return Ok(Err("an inner vertex has no matching source vertex"));
+        };
+        let sv = match candidates.as_slice() {
+            [only] => *only,
+            many => {
+                let mp = vertex::point(made, mv)?;
+                let Some(idx) = match_corner_index(&inner_loop.segs, place.project(mp), match_tol)
+                else {
+                    return Ok(Err("an inner vertex matches no unique corner"));
+                };
+                let Some(outer_seg) = outer_loop.segs.get(idx) else {
+                    return Ok(Err("outer loop missing matched corner"));
+                };
+                let target_xy = outer_seg.start();
+                let mut found = None;
+                for &cand in many {
+                    let cp = vertex::point(b, cand)?;
+                    if (place.project(cp) - target_xy).length() <= match_tol {
+                        if found.is_some() {
+                            return Ok(Err("ambiguous source vertex at matched corner"));
+                        }
+                        found = Some(cand);
+                    }
+                }
+                let Some(matched) = found else {
+                    return Ok(Err("no source vertex at matched corner"));
+                };
+                matched
+            }
+        };
+        vert_pairs.push((sv, mv));
+    }
+
+    for (se, me) in edge_pairs {
+        copy_carried_attributes(b, EntityRef::Edge(se), made, EntityRef::Edge(me))?;
+    }
+    for (sv, mv) in vert_pairs {
+        copy_carried_attributes(b, EntityRef::Vertex(sv), made, EntityRef::Vertex(mv))?;
+    }
+    Ok(Ok(()))
+}
+
+/// The midpoint of `e`'s two end vertices in `b`, when both exist.
+fn edge_mid_point(b: &Brep, e: EdgeId) -> crate::Result<Option<Vec3>> {
+    let Some(v0) = edge::start_vertex(b, e)? else {
+        return Ok(None);
+    };
+    let Some(v1) = edge::other_vertex(b, e, Some(v0))? else {
+        return Ok(None);
+    };
+    Ok(Some((vertex::point(b, v0)? + vertex::point(b, v1)?) * 0.5))
+}
+
+/// The unique segment index in `segs` whose start point lies within `tol` of `p`.
+fn match_corner_index(segs: &[Seg2], p: Point2, tol: f64) -> Option<usize> {
+    let mut found = None;
+    for (i, seg) in segs.iter().enumerate() {
+        if (seg.start() - p).length() <= tol {
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i);
+        }
+    }
+    found
 }
 
 /// Every [`ids::OFFSET_ROLE`] on `b`'s faces removed (the executive's `clear_offset_roles`).
@@ -293,6 +554,13 @@ impl Place<'_> {
             v(self.frame.y_axis),
         );
         o + x * p.x + y * p.y + x.cross(y) * level
+    }
+
+    /// The 2D coordinates of `p` projected onto the frame's plane.
+    fn project(&self, p: Vec3) -> Point2 {
+        let v = |a: [f64; 3]| Vec3::new(a[0], a[1], a[2]);
+        let d = p - v(self.frame.origin);
+        Point2::new(d.dot(v(self.frame.x_axis)), d.dot(v(self.frame.y_axis)))
     }
 }
 
