@@ -13118,6 +13118,74 @@ fn a_mirror_of_a_combine_with_a_torus_tool_is_salted() {
     assert_eq!(now, mirror_fingerprint_before_salt(&doc, id, &model) ^ super::mirror_torus_salt());
 }
 
+/// Feature `id`'s chain fingerprint without the salts that read the model, after the result of
+/// the feature before it in `model`.
+fn fingerprint_before_salts(doc: &Document, id: u64, model: &Model) -> u64 {
+    let vals = super::evaluation_values(doc).0;
+    let i = doc.features.iter().position(|f| f.id == id).unwrap();
+    let before = &model.results[i - 1];
+    super::chain_fingerprint_unsalted(
+        doc,
+        &vals,
+        &doc.features[i],
+        before.fingerprint,
+        false,
+        &ImportDigests::default(),
+        Some(&before.state),
+        &super::construction_indices(doc),
+        &super::FeatureComponents::new(doc),
+    )
+}
+
+/// An edge flange `height` high, inside, on the free edge of a sheet at `p`.
+fn edge_flange(p: Vec3, height: &str) -> FeatureKind {
+    let mut kind = sheet_flange(p);
+    if let FeatureKind::SheetFlange { height: h, .. } = &mut kind {
+        *h = height.into();
+    }
+    kind
+}
+
+/// #25042: an edge flange on an edge that a flat cut across a bend left takes that edge, where a
+/// pick 1 from its end took the sheet's end before. A 200 x 100 sheet gets a 30 high wall on its
+/// edge at y = 100 (not salted: no cut crosses a joint yet), is unfolded, cut in the flat from
+/// (150, 80) across the wall's bend and past x = 200, and folded again; then a 10 high flange is
+/// picked at (199, 80). Its fingerprint is salted, so a model saved before, under the old one,
+/// evaluates it again.
+#[test]
+fn an_edge_flange_on_a_sheet_with_a_cut_across_a_bend_is_salted_and_one_before_the_cut_is_not() {
+    let mut doc = Document::new("flange on a cut across a bend");
+    flat_sheet(&mut doc, Vec2::new(0.0, 0.0), 200.0, 100.0);
+    let wall = doc.add_feature(edge_flange(Vec3::new(100.0, 100.0, 2.5), "30 mm"), None).unwrap();
+    doc.add_feature(FeatureKind::SheetUnfold { body: None, refold: false, fixed: None }, None).unwrap();
+    let cutter = FeatureKind::Box {
+        corner: point_expr(Vec3::new(150.0, 80.0, -1.0)),
+        length: "51".into(),
+        width: "80".into(),
+        height: "4".into(),
+        operation: Operation::Cut,
+        centred: false,
+        turn: None,
+    };
+    doc.add_feature(cutter, None).unwrap();
+    doc.add_feature(FeatureKind::SheetUnfold { body: None, refold: true, fixed: None }, None).unwrap();
+    let lip = doc.add_feature(edge_flange(Vec3::new(199.0, 80.0, 2.5), "10 mm"), None).unwrap();
+    let model = built(&doc);
+    let before_lip = &model.results[model.results.len() - 2].state;
+    assert!(before_lip.surface_sheets.iter().any(|s| !s.sheet.cuts.is_empty()), "the cut crosses the wall's bend");
+
+    assert_eq!(model.result(wall).unwrap().fingerprint, fingerprint_before_salts(&doc, wall, &model), "no cut yet: not salted");
+    let old = fingerprint_before_salts(&doc, lip, &model);
+    let now = model.result(lip).unwrap().fingerprint;
+    assert_eq!(now, old ^ super::edge_flange_cut_salt());
+    assert_ne!(now, old);
+
+    let mut saved = model.saved(&doc).unwrap();
+    assert!(Model::adopt(&doc, &saved).is_ok(), "a result saved with the salt is kept");
+    saved.records["features"].as_array_mut().unwrap().last_mut().unwrap()["fingerprint"] = serde_json::json!(format!("{old:016x}"));
+    assert!(Model::adopt(&doc, &saved).is_err(), "an edge flange saved under the old fingerprint is evaluated again");
+}
+
 // Reproduce the previous hash without the tapped hole's thread marker.
 fn fingerprint_before_hole_thread_note(
     doc: &Document,
