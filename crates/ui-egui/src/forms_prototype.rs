@@ -502,13 +502,11 @@ pub(crate) fn source_curves_busy(app: &SolveApp) -> bool {
 /// answer for the next poll.
 fn wait_for_answer<T>(done: &mut std::sync::mpsc::Receiver<T>) {
     let (keep, answered) = std::sync::mpsc::channel();
-    match done.recv_timeout(std::time::Duration::from_secs(120)) {
-        Ok(answer) => {
-            let _ = keep.send(answer);
-        }
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("a Form worker did not answer in two minutes"),
-        // A stopped worker stays stopped: `keep` is dropped, so the next poll reads it as before.
-        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {}
+    let answer = done.recv_timeout(std::time::Duration::from_secs(120));
+    assert!(!matches!(answer, Err(std::sync::mpsc::RecvTimeoutError::Timeout)), "a Form worker did not answer in two minutes");
+    // A stopped worker stays stopped: `keep` is dropped, so the next poll reads it as before.
+    if let Ok(answer) = answer {
+        let _ = keep.send(answer);
     }
     *done = answered;
 }
@@ -550,10 +548,10 @@ pub(crate) fn settle(h: &mut crate::scenario::Harness) {
         h.frame();
         quiet = if workers_in_flight(&h.app) { 0 } else { quiet + 1 };
         if quiet == 3 {
-            return;
+            break;
         }
     }
-    panic!("the Form workers kept starting for 600 frames");
+    assert_eq!(quiet, 3, "the Form workers kept starting for 600 frames");
 }
 pub(crate) fn background_tick(app: &mut SolveApp, ctx: &egui::Context) {
     app.forms_prototype.history = app.shell.history;
