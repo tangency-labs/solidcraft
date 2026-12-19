@@ -15833,3 +15833,48 @@ fn a_wedge_a_hair_steep_is_cut_or_empty_never_refused() {
         }
     }
 }
+
+/// Forms QA's join: a thickened Form surfaced on a box's top face (box 60 x 40 x 20 about
+/// z = 10, the Form's cage raised 10-18 mm inside, thickened 3 mm) united with the box, both as
+/// SolidCraft hands them over (records). The Form's rim is the limit curve of its cage's edge:
+/// on z = 20 along the long sides, rounded in at the corners, where each corner patch is a
+/// triangle collapsed to a point at `u = 0` whose side `v = 1` is the rim, and lifting off the
+/// plane past the box's ends. So the two bodies only touch, along curves in z = 20, and the
+/// union is both of them: V = 60 x 40 x 20 + V(Form), the Form's own volume as the kernel
+/// measures it.
+///
+/// The merge projects the rim edge onto a corner patch, and the drop started at the patch's
+/// pole with the pole's own `v` (0.553), the next control point on the pole a hair away, then
+/// turned to the rim's `v = 1`: a trim whose first two control points coincide with a cusp
+/// (`SmBSplineCurve` tests 3 and 13), refused by the check of the body read back from its
+/// record, and a union that took 8.6 s. The trim's ends on the pole now run straight into it
+/// (`topology::edgeuse::p3::straighten_pole_ends`).
+#[test]
+fn a_form_resting_on_a_box_joins_with_trims_that_run_straight_into_its_corner_poles() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let gz: &[u8] = include_bytes!("data/forms_join_rim_on_face.bodies.json.gz");
+    let mut text = String::new();
+    flate2::read::GzDecoder::new(gz)
+        .read_to_string(&mut text)
+        .unwrap();
+    let mut records: Value = serde_json::from_str(&text).unwrap();
+    let mut body = |name: &str| {
+        let record: solidcore_record::brep::Brep =
+            serde_json::from_value(records[name].take()).unwrap();
+        Body::from_record(&record, true).unwrap().0
+    };
+    let (block, form) = (body("b2"), body("b86"));
+    let (v_box, v_form) = (block.volume(1e-10).unwrap(), form.volume(1e-10).unwrap());
+    assert!((v_box - 48_000.0).abs() <= 1e-9 * 48_000.0, "{v_box}");
+    let joined = boolean(block, form, BooleanOp::Union).unwrap().unwrap();
+    let v = joined.volume(1e-10).unwrap();
+    assert!(
+        (v - (v_box + v_form)).abs() <= 1e-9 * v,
+        "{v} against {v_box} + {v_form}"
+    );
+    // the body as SolidCraft keeps it: its record, read back and checked whole
+    let (record, _) = joined.to_record().unwrap();
+    let (back, _) = Body::from_record(&record, true).unwrap();
+    let report = back.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}
