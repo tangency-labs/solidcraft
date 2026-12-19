@@ -18,7 +18,9 @@ use cad_values::{Plane, Vec2, Vec3};
 use serde_json::Value;
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::coverage::{is_cap, made_by};
-use solidcraft_doc::drawing::dimension::{CornerPick, Dimension, DimensionKind, EdgePick, ModelDimension, ModelEdge, ModelFace, Silhouette, Status};
+use solidcraft_doc::drawing::dimension::{
+    AngleArm, CornerPick, Dimension, DimensionKind, EdgePick, ModelDimension, ModelEdge, ModelFace, Silhouette, Status,
+};
 use solidcraft_doc::drawing::measure::{LinearDirection, Reading, SilhouetteSide};
 use solidcraft_doc::{Feature, FeatureKind, ModelState, SolvedSketch, ids, naming};
 use solidcraft_geom::prelude::*;
@@ -413,7 +415,7 @@ fn sketch_measure(s: &Session, ss: &SolvedSketch, c: &Constraint, basis: &Plane)
             // other_side π minus it.
             let between = value.abs().rem_euclid(PI);
             let other_side = between > FRAC_PI_2;
-            let (a, b) = (edge(middle(line(*a)?))?, edge(middle(line(*b)?))?);
+            let (a, b) = (AngleArm::Edge(edge(middle(line(*a)?))?), AngleArm::Edge(edge(middle(line(*b)?))?));
             Ok(Measure { angle: true, ..Measure::new(DimensionKind::Angle { a, b, reading: Reading::Projected, other_side }, between) })
         }
         _ => Err(not_supported()),

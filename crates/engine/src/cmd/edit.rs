@@ -278,7 +278,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .contract(&SELECT_SET_CONTRACT)
         .output(output_schema_for::<SelectSetResult>)
-        .params("items: [{type: body|edge|face|feature|sketch_curve|sketch_point|profile, …} or {type: drawing, drawing, object: ids of the drawing open and of a selectable object (including a placed image or a revision tag) of it}], add?: bool; face/edge: body plus point [x,y,z] in world mm or index (both also accepted); a point uses Measure's pick tolerance, an index supplies a point on the item; invalid partial picks leave the selection unchanged"),
+        .params("items: [{type: body|edge|face|feature|sketch_curve|sketch_point|profile, …} or {type: joint_origin, name} or {type: drawing, drawing, object: ids of the drawing open and of a selectable object (including a placed image or a revision tag) of it}], add?: bool; face/edge: body plus point [x,y,z] in world mm or index (both also accepted); a point uses Measure's pick tolerance, an index supplies a point on the item; invalid partial picks leave the selection unchanged"),
     CommandSpec::new("select.filter", "Selection filter", crate::checked!("select.filter", select_filter)).icon("select").noundo().doc_only()
         .contract(&SELECT_FILTER_CONTRACT).output(output_schema_for::<SelectFilterResult>)
         .params("mode: body|face|component → validated UI pick granularity; headless echo only, no document edits or undo"),
@@ -2837,11 +2837,18 @@ pub(super) fn select_set(s: &mut Session, p: &Value) -> Result<Value> {
     // searched, per item (searching cost items × bodies). Nothing changes the session in the loop.
     let world: std::cell::OnceCell<Arc<solidcraft_doc::ModelState>> = std::cell::OnceCell::new();
     let names: std::cell::OnceCell<std::collections::HashSet<&str>> = std::cell::OnceCell::new();
+    let origins: std::cell::OnceCell<std::collections::HashSet<&str>> = std::cell::OnceCell::new();
     for it in items {
         let one = selection_item(s, it)?;
         match &one {
             Sel::Occurrence { path } => {
                 s.occurrence_bodies(path, true).map_err(|e| bad("select.set", e.to_string()))?;
+            }
+            Sel::JointOrigin { name } => {
+                let origins = origins.get_or_init(|| s.doc.assembly.origins.iter().map(|origin| origin.name.as_str()).collect());
+                if !origins.contains(name.as_str()) {
+                    return Err(bad("select.set", format!("no joint origin `{name}`")));
+                }
             }
             // A selection may not name a body that isn't there: left selected it would delete
             // nothing, or the next body to take that name (#9737).
@@ -2921,6 +2928,7 @@ fn sel_hash(x: &Sel) -> u64 {
     std::mem::discriminant(x).hash(&mut h);
     match x {
         Sel::Occurrence { path } => path.hash(&mut h),
+        Sel::JointOrigin { name } => name.hash(&mut h),
         Sel::Plane { name, feature } | Sel::ConstructionPoint { name, feature } | Sel::Axis { name, feature } => (name, feature).hash(&mut h),
         Sel::Body { name } | Sel::SketchPoint { id: name } | Sel::SketchMidpoint { id: name } | Sel::SketchConstraint { id: name } => {
             name.hash(&mut h)
@@ -4463,6 +4471,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .chain(super::features_more::COMMANDS)
         .chain(super::dogbone::COMMANDS)
+        .chain(super::parting_draft::COMMANDS)
         .chain(super::cell_grid::COMMANDS)
         .chain(super::living_hinge::COMMANDS)
         .chain(super::tab_slot::COMMANDS)
@@ -4826,13 +4835,15 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("grow").or_insert_with(|| json!(grow));
     }
-    if let FeatureKind::Thread { continuous_flanks, cone_tip, .. } = &old.kind
+    if let FeatureKind::Thread { continuous_flanks, cone_tip, start_on_face, .. } = &old.kind
         && cid == "solid.thread"
         && let Some(parameters) = params.as_object_mut()
     {
         parameters.entry("continuous_flanks").or_insert_with(|| json!(continuous_flanks));
         // An older thread keeps its ends' ring cut, and so the names saved on its faces.
         parameters.entry("cone_tip").or_insert_with(|| json!(cone_tip));
+        // An older thread keeps its groove started on the world axes (#16875).
+        parameters.entry("start_on_face").or_insert_with(|| json!(start_on_face));
     }
     // A thread saved before holes were sized by their nominal diameter keeps the size it had
     // when it is edited without naming one. Its face kept as drawn (`face_as_drawn`, a Thread's
@@ -5474,7 +5485,16 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if matches!(new.kind, FeatureKind::FrameMember { .. }) {
             slot.body_names.clear();
         }
-        slot.kind = new.kind;
+        let mut kind = new.kind;
+        // A Parting Draft names its two sides by the plane's normal when it was made: an edit
+        // that keeps the plane keeps that normal, so a plane reversed upstream since doesn't swap
+        // the sides when only the angle or method changes.
+        if let (FeatureKind::PartingDraft { plane: was, normal: kept, .. }, FeatureKind::PartingDraft { plane, normal, .. }) = (&old.kind, &mut kind)
+            && was == &*plane
+        {
+            *normal = *kept;
+        }
+        slot.kind = kind;
         if let FeatureKind::Pattern { bodies: old_bodies, .. } = &old.kind {
             if params.get("body_names").is_some() {
                 slot.pattern_names_in_order = slot.pins_every_body_name();

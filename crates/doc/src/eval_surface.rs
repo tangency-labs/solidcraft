@@ -472,7 +472,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, up_to, neighbours, stays_surface, extend_target } => {
+        FeatureKind::SurfaceExtend { body, edges, distance, mode, angle, up_to, neighbours, stays_surface, extend_target, picks_on_bodies } => {
             let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
             let mode = match mode {
@@ -490,48 +490,92 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if *extend_target && !matches!(up_to, Some(crate::ExtendTo::Body(_))) {
                 return Err(DocError::Invalid("only an extension up to a whole body grows the body it extends up to".into()));
             }
-            // A body or face to stop at is used where it is shown, as Trim's cutting body is: the
-            // model as seen from this feature's component (a body is kept in its own frame). The
-            // sheet is read in that frame too, and the extended sheet put back in its own.
-            let placed_target = matches!(up_to, Some(crate::ExtendTo::Body(_) | crate::ExtendTo::Face(_)));
-            let tst = if placed_target { crate::eval::state_in_frame(doc, st, f.component)? } else { std::borrow::Cow::Borrowed(&*st) };
-            // The matrix that takes a body from where it is shown (in this feature's component
-            // frame) back to its own frame; none where the two are the same.
-            let back_into_own = |b: &ModelBody| -> Result<Option<_>> {
+            // The sheet is extended in its own frame, where its edges are picked (#32918), so the
+            // picks follow it when its part moves and the source keeps its net bit for bit. A body
+            // or face it extends up to is read where it is shown from the sheet: moved into the
+            // sheet's frame, as a mutual trim's other surface is (`shown_from`), its face picked on
+            // it there. A plane given by its place is already in the sheet's frame, as Trim's
+            // cutting plane is; one the design names is found in the feature's component and taken
+            // into the sheet's frame.
+            let sheet = &mb.body;
+            // What is kept in the frame of the feature's component is taken from there into the
+            // frame of body `b`, so the design reads it where it was given. The matrix that does
+            // it; none where the two frames are one.
+            let from_feature = |b: &ModelBody| -> Result<Option<crate::Mat>> {
                 let frame = doc.component_transform(f.component);
                 let inverse =
                     crate::mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("component {}'s frame cannot be inverted", f.component)))?;
-                let moved = crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], b);
-                Ok(crate::mat_inverse(&moved).filter(|_| !crate::is_identity(&moved)))
+                let placed = crate::eval::body_frame_in(doc, f.component, &frame, &inverse, &[], b);
+                if crate::is_identity(&placed) {
+                    return Ok(None);
+                }
+                crate::mat_inverse(&placed).map(Some).ok_or_else(|| DocError::Invalid(format!("body `{}`'s placement cannot be inverted", b.name)))
             };
-            let (sheet, back) = match tst.body(body).filter(|_| placed_target) {
-                Some(shown) => (shown.body.clone(), back_into_own(&mb)?),
-                None => (mb.body.clone(), None),
+            // Saved before #32918, every point is kept in the frame of the feature's component.
+            let saved_in = |b: &ModelBody| -> Result<Option<crate::Mat>> { if *picks_on_bodies { Ok(None) } else { from_feature(b) } };
+            let into_sheet = saved_in(&mb)?;
+            let edges: Vec<Vec3> = match into_sheet {
+                Some(m) => edges.iter().map(|p| crate::apply_point(&m, p.0)).collect(),
+                None => crate::plain(edges),
+            };
+            let target = |name: &str| -> Result<(ModelBody, ModelBody, Option<crate::Mat>)> {
+                let own = st.body(name).cloned().ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+                let placed = shown_from(doc, &mb, &own, false)?;
+                let shown = match &placed {
+                    Some(m) => st.body_in_frame(&own, m)?,
+                    None => own.clone(),
+                };
+                Ok((own, shown, placed))
             };
             let out = match up_to {
-                None => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::Distance(val(vals, distance, Kind::Length)?)))?,
-                Some(crate::ExtendTo::Bounds) => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::Bounds))?,
-                Some(crate::ExtendTo::EachOther) => kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::EachOther))?,
-                Some(crate::ExtendTo::Plane(plane)) => {
-                    let tool = kernel::SplitTool::Plane(doc.resolve_plane_in(vals, plane, 0, f.component, Some(st))?);
-                    kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::UpTo(&tool)))?
+                None => {
+                    let d = val(vals, distance, Kind::Length)?;
+                    let (out, notes) = kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::Distance(d)))?;
+                    // Never silent: an edge whose distance is met at its side's middle only.
+                    for said in notes.iter().filter_map(|n| middle_only(n, d)) {
+                        super::append_warning(warning, said);
+                    }
+                    out
                 }
-                Some(crate::ExtendTo::Body(target)) => {
-                    if target == body {
+                Some(crate::ExtendTo::Bounds) => kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::Bounds))?,
+                Some(crate::ExtendTo::EachOther) => kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::EachOther))?,
+                Some(crate::ExtendTo::Plane(plane)) => {
+                    // A plane given by its place is kept in the sheet's frame; one the design
+                    // names (a construction plane, an origin plane, a datum: [`crate::PlaneRef::found_in_component`])
+                    // is found again in the feature's component, so it follows its edits, and
+                    // taken from there into the sheet's frame.
+                    let into_sheet = if plane.found_in_component() { from_feature(&mb)? } else { into_sheet };
+                    // A construction plane of another component is resolved where its own
+                    // component places it, then read in the feature's (the saved name kept).
+                    let named = crate::eval::construction_planes_in_frame(doc, st, f.component, plane)?;
+                    let plane = doc.resolve_plane_in(vals, &named, 0, f.component, Some(st))?;
+                    let plane = match into_sheet {
+                        Some(m) => crate::map_plane(&m, &plane)
+                            .ok_or_else(|| DocError::Invalid("the plane cannot be taken into the sheet's frame".into()))?,
+                        None => plane,
+                    };
+                    let tool = kernel::SplitTool::Plane(plane);
+                    kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
+                }
+                Some(crate::ExtendTo::Body(name)) => {
+                    if name == body {
                         return Err(DocError::Invalid("a surface can't extend up to itself".into()));
                     }
-                    let tb = tst.body(target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
+                    let (own, shown, placed) = target(name)?;
                     if *extend_target {
                         // The target's faces the extension stops on grow to meet it (#31077): the
-                        // target is changed in place, under its name. It is read where it is shown
-                        // and the grown body goes back into its own frame.
-                        let j = st.bodies.iter().position(|b| &b.name == target).ok_or_else(|| DocError::Unknown(format!("body `{target}`")))?;
-                        let Some(own) = st.bodies.get(j).cloned() else { return Err(DocError::Invalid("body".into())) };
-                        let limit = at(kernel::ExtendLimit::UpToBody(&tb.body));
-                        let (out, grown) = kernel::extend_surface_growing_target(&sheet, &crate::plain(edges), &limit)?;
+                        // target is changed in place, under its name, and the grown body goes back
+                        // into its own frame.
+                        let j = st.bodies.iter().position(|b| &b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
+                        let limit = at(kernel::ExtendLimit::UpToBody(&shown.body));
+                        let (out, grown) = kernel::extend_surface_growing_target(sheet, &edges, &limit)?;
                         if let Some(grown) = grown {
-                            let grown = match back_into_own(&own)? {
-                                Some(back) => kernel::transform_matrix(&grown, back)?,
+                            let grown = match placed {
+                                Some(m) => {
+                                    let back = crate::mat_inverse(&m)
+                                        .ok_or_else(|| DocError::Invalid(format!("body `{name}`'s placement cannot be inverted")))?;
+                                    kernel::transform_matrix(&grown, back)?
+                                }
                                 None => grown,
                             };
                             if let Some(slot) = st.bodies.get_mut(j) {
@@ -540,20 +584,28 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         }
                         out
                     } else {
-                        kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::UpToBody(&tb.body)))?
+                        kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpToBody(&shown.body)))?
                     }
                 }
                 Some(crate::ExtendTo::Face(t)) => {
-                    let tb = tst.body(&t.body).ok_or_else(|| DocError::Unknown(format!("body `{}`", t.body)))?;
-                    let face = crate::appearance::face_index_at(tb, t.point.0)
+                    let (own, shown, placed) = target(&t.body)?;
+                    // The face is picked on the target as it is cut with, moved into the sheet's
+                    // frame, at its point taken there from the target's own frame: a move that
+                    // builds the body again (a blend's or sweep's surface turned) may number its
+                    // faces differently.
+                    let point = match saved_in(&own)? {
+                        Some(m) => crate::apply_point(&m, t.point.0),
+                        None => t.point.0,
+                    };
+                    let point = match placed {
+                        Some(m) => crate::apply_point(&m, point),
+                        None => point,
+                    };
+                    let face = crate::appearance::face_index_at(&shown, point)
                         .ok_or_else(|| DocError::Invalid(format!("no face of `{}` at the target point", t.body)))?;
-                    let tool = kernel::SplitTool::Face { body: &tb.body, face };
-                    kernel::extend_surface(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::UpTo(&tool)))?
+                    let tool = kernel::SplitTool::Face { body: &shown.body, face };
+                    kernel::extend_surface(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
                 }
-            };
-            let out = match back {
-                Some(back) => kernel::transform_matrix(&out, back)?,
-                None => out,
             };
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = ModelBody { sheet: mb.sheet || *stays_surface, ..ModelBody::new(mb.name, out, mb.feature) };
@@ -1102,10 +1154,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
             }
             // Sections drawn in a 3D sketch, both ends g0: the loft runs through their own curves,
-            // exactly, with guide rails or without (#32055). A loft saved before that, with no
-            // rails, keeps its sampled blend (`sampled_sections`), so what refers to its faces and
-            // edges still finds them.
-            let space_exact = in_space && sketch_only && *continuity == [G0, G0] && (!rails.is_empty() || !*sampled_sections);
+            // exactly, with guide rails or without (#32055), open or closed (#32025). A loft saved
+            // before that, with no rails, keeps its sampled blend (`sampled_sections`), so what
+            // refers to its faces and edges still finds them; closed sections the blend never
+            // built, so they are lofted exactly however the loft was saved.
+            let space = if in_space && sketch_only && *continuity == [G0, G0] { Some(space_loft_sections(doc, st, f, sections)?) } else { None };
+            let closed = space.as_ref().is_some_and(|(secs, _)| secs.iter().any(kernel::space_loft_section_closed));
+            let space_exact = space.is_some() && (!rails.is_empty() || !*sampled_sections || closed);
             let tangent_end = match *continuity {
                 [G1, G0] if planar && sections.len() == 2 => Some((0, crown[0])),
                 [G0, G1] if planar && sections.len() == 2 => Some((1, crown[1])),
@@ -1114,7 +1169,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if !plain && !space_exact && !rails.is_empty() {
                 return Err(DocError::Invalid("not supported yet: guide rails on a loft with edge sections or end continuity".into()));
             }
-            if space_exact {
+            if let Some((secs, joins)) = space.filter(|_| space_exact) {
+                let start = secs
+                    .first()
+                    .and_then(|s| match s {
+                        kernel::SpaceLoftSection::Planar { plane, segs } => segs.first().map(|seg| plane.to_world(seg.start())),
+                        kernel::SpaceLoftSection::Space(path) => kernel::point_path_points(path).first().copied(),
+                    })
+                    .unwrap_or_default();
                 let unrailed = rails.is_empty();
                 // The exact loft has no crown (both ends g0), but the sampled blend this used to
                 // be refused a stored crown out of its range: a file that says one still is.
@@ -1123,32 +1185,6 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
                 // The loft through the sections' own curves.
                 let made = (|| -> Result<_> {
-                    let mut secs = Vec::with_capacity(sections.len());
-                    let mut joins = Vec::with_capacity(sections.len());
-                    for sec in sections {
-                        let raw = loft_section_sketch(doc, st, sec)?;
-                        if section_in_space(st, sec) {
-                            if sec.profiles.is_some() {
-                                return Err(loft_section_chain_error());
-                            }
-                            let mapped = path_in_frame(doc, raw, f.component)?;
-                            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
-                                .ok_or_else(loft_section_chain_error)?;
-                            secs.push(kernel::SpaceLoftSection::Space(path));
-                            joins.push(Vec::new());
-                        } else {
-                            let (ss, chain) = planar_loft_section(doc, raw, f, sec)?;
-                            joins.push(section_joins(&ss, &chain));
-                            secs.push(kernel::SpaceLoftSection::Planar { plane: ss.plane, segs: chain });
-                        }
-                    }
-                    let start = secs
-                        .first()
-                        .and_then(|s| match s {
-                            kernel::SpaceLoftSection::Planar { plane, segs } => segs.first().map(|seg| plane.to_world(seg.start())),
-                            kernel::SpaceLoftSection::Space(path) => kernel::point_path_points(path).first().copied(),
-                        })
-                        .unwrap_or_default();
                     let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
                     let fit = crate::eval::kernel_rail_fit(*rail_fit);
                     // The pieces of one drawn curve are one curve for the loft (#17014).
@@ -1160,9 +1196,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 })();
                 let body = match made {
                     Ok(body) => body,
-                    // With rails main refused what the exact loft refuses, and still does.
-                    Err(e) if !unrailed => return Err(e),
-                    // Without rails main blended these sections: wherever the exact loft has no
+                    // With rails main refused what the exact loft refuses, and still does. The
+                    // blend refuses closed sections: theirs is the exact loft's answer.
+                    Err(e) if !unrailed || closed => return Err(e),
+                    // Without rails main blended open sections: wherever the exact loft has no
                     // answer, the blend still builds them, saying why. A stop is passed on.
                     Err(e) => {
                         let note = space_loft_blend_note(e)?;
@@ -2487,8 +2524,9 @@ fn loft_blend(
     // A body's edge chain and a 3D sketch chain run the way their edges or curves are listed
     // and joined, not the way a planar section is drawn, so each open section is turned to run
     // the way the section before it does, as the plain loft turns its open sections. A closed
-    // one would need its winding and seam matched, as the plain loft does: refused in a loft
-    // through 3D sketch curves, and left as it is otherwise.
+    // one would need its winding and seam matched, as the plain loft does: refused here in a
+    // loft through 3D sketch curves (the exact loft takes them, both ends g0, #32025), and left
+    // as it is otherwise.
     let end = |f: Option<&kernel::Frame>| f.map_or([f64::NAN; 3], |f| f.p.into());
     let ends: Vec<[[f64; 3]; 2]> = frames.iter().map(|s| [end(s.first()), end(s.last())]).collect();
     let turns = match solidcraft_kernel::sections::open_section_turns(&ends) {
@@ -2510,6 +2548,37 @@ fn loft_blend(
     Ok(())
 }
 
+/// A loft's sections as the loft through 3D sketch curves takes them: a 3D sketch chain as its
+/// path, a planar one as its chain in its sketch's plane, with which of its pieces come from the
+/// drawn curve of the piece before (a 3D chain's are its path's own).
+fn space_loft_sections(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    sections: &[SheetSection],
+) -> Result<(Vec<kernel::SpaceLoftSection>, Vec<Vec<bool>>)> {
+    let mut secs = Vec::with_capacity(sections.len());
+    let mut joins = Vec::with_capacity(sections.len());
+    for sec in sections {
+        let raw = loft_section_sketch(doc, st, sec)?;
+        if section_in_space(st, sec) {
+            if sec.profiles.is_some() {
+                return Err(loft_section_chain_error());
+            }
+            let mapped = path_in_frame(doc, raw, f.component)?;
+            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
+                .ok_or_else(loft_section_chain_error)?;
+            secs.push(kernel::SpaceLoftSection::Space(path));
+            joins.push(Vec::new());
+        } else {
+            let (ss, chain) = planar_loft_section(doc, raw, f, sec)?;
+            joins.push(section_joins(&ss, &chain));
+            secs.push(kernel::SpaceLoftSection::Planar { plane: ss.plane, segs: chain });
+        }
+    }
+    Ok((secs, joins))
+}
+
 /// The frames of a chain given by its points in space, at `stations` stations of even arc
 /// length (solidcore's `point_frames`): a sketch has no face behind it, so the surface leaves
 /// along the run with no curvature to repeat there.
@@ -2522,9 +2591,55 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
         .collect())
 }
 
+/// What Surface Extend says about an edge whose distance `d` is met at the middle of its side
+/// only ([`kernel::ExtendNote::MiddleOnly`]), naming the edge by the point picked on it to a
+/// thousandth of a mm; nothing for a note it does not know.
+fn middle_only(n: &kernel::ExtendNote, d: f64) -> Option<String> {
+    // Shown to a thousandth of a mm, without a minus sign on a value that rounds to zero.
+    let mm = |v: f64| super::show_mm((v * 1000.0).round() / 1000.0 + 0.0);
+    match n {
+        kernel::ExtendNote::MiddleOnly { at, uniform_up_to, why } => {
+            let said = format!("the edge at [{}, {}, {}] is extended {} mm at its middle only ({why})", mm(at.x), mm(at.y), mm(at.z), mm(d));
+            Some(match uniform_up_to {
+                Some(up_to) => format!("{said}: the surface can be extended the same distance all along that edge up to {} mm", mm(*up_to)),
+                None => format!("{said}: the surface can't be extended {} mm all along that edge", mm(d)),
+            })
+        }
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #32916: an edge whose distance is met at its side's middle only is said, with how far
+    /// the same distance all along it builds where the kernel names that.
+    #[test]
+    fn an_extension_met_at_the_middle_only_says_so() {
+        let at = Vec3::new(30.0, 120.0, -0.0001);
+        let why = "the edge's offset across the surface folds over itself".to_string();
+        let named = kernel::ExtendNote::MiddleOnly { at, uniform_up_to: Some(12.3456), why: why.clone() };
+        assert_eq!(
+            middle_only(&named, 20.1 + 0.2).as_deref(),
+            Some(
+                "the edge at [30, 120, 0] is extended 20.3 mm at its middle only (the edge's offset across the surface folds over itself): the surface can be extended the same distance all along that edge up to 12.346 mm"
+            )
+        );
+        let unnamed = kernel::ExtendNote::MiddleOnly { at, uniform_up_to: None, why };
+        assert_eq!(
+            middle_only(&unnamed, 20.0).as_deref(),
+            Some(
+                "the edge at [30, 120, 0] is extended 20 mm at its middle only (the edge's offset across the surface folds over itself): the surface can't be extended 20 mm all along that edge"
+            )
+        );
+        // after a warning already said, not over it
+        let mut warning = Some("earlier".to_string());
+        if let Some(said) = middle_only(&unnamed, 20.0) {
+            super::super::append_warning(&mut warning, said);
+        }
+        assert!(warning.as_deref().is_some_and(|w| w.starts_with("earlier; the edge at")), "{warning:?}");
+    }
 
     fn too_large(why: &str) -> DocError {
         DocError::Kernel(kernel::KernelError::TooLarge(why.into()))
@@ -2608,7 +2723,7 @@ mod tests {
         // A failed call of the kernel's wrapper (the blend failed in SMLib) is a blend that does
         // not build too, and naming its seam keeps the wrapper's words.
         let wrapper = || {
-            let error = kernel::api::CallError { words: "the blend failed (status 1001)".into(), status: Some(1001) };
+            let error = kernel::api::CallError { words: "the blend failed (status 1001)".into(), status: Some(1001), offset: None };
             DocError::Kernel(kernel::KernelError::Wrapper { call: "SMLib fillet: operation".into(), error, note: String::new() })
         };
         assert!(does_not_fit(&wrapper()));
@@ -2639,7 +2754,7 @@ mod tests {
         // Refused as too large, or failed in the kernel's wrapper (reworded as a failure).
         let refused = || coded(kernel::KernelError::TooLarge("the radius is too large; the largest radius that fits is 1.2 mm".into()), all.clone());
         let wrapper = || {
-            let error = kernel::api::CallError { words: "the blend failed (status 1001)".into(), status: Some(1001) };
+            let error = kernel::api::CallError { words: "the blend failed (status 1001)".into(), status: Some(1001), offset: None };
             coded(kernel::KernelError::Wrapper { call: "SMLib fillet: operation".into(), error, note: String::new() }, all.clone())
         };
         let body = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
