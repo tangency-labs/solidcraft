@@ -567,7 +567,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             }
             geom3.retain(|g| keep.contains(&g.layer));
         }
-        let Some((lo, hi)) = solidcraft_io::xy_bounds_3d(&geom3) else {
+        let Some((lo, hi)) = solidcraft_io::bounds_3d(&geom3) else {
             return Err(drawing_error(p, false, "the DXF has no lines, polylines or points to read in 3D".into()));
         };
         // A size in millimetres wins over a factor, as in 2D; the aspect ratio is kept.
@@ -584,25 +584,66 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
         };
         let angle = p.get("angle").and_then(Value::as_f64).filter(|a| a.is_finite()).unwrap_or(0.0).to_radians();
         let off = opt_vec2(cmd, p, "at")?.unwrap_or(Vec2::ZERO);
+        // `at_z` moves the placed drawing up or down, as `at` moves it across.
+        let at_z = num(p, "at_z").filter(|z| z.is_finite()).unwrap_or(0.0);
+        // The pivot's height stays 0, so `center` brings the middle of the box to the origin in X and
+        // Y only and both keep the file's own heights (scaled); `at_z` is what moves them.
         let pivot = match str_(p, "align") {
-            None | Some("origin") => [0.0, 0.0],
-            Some("center") => [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5],
+            None | Some("origin") => [0.0, 0.0, 0.0],
+            Some("center") => [(lo[0] + hi[0]) * 0.5, (lo[1] + hi[1]) * 0.5, 0.0],
             Some(_) => return Err(bad(cmd, "`align` must be \"origin\" or \"center\"")),
         };
         // Placed in millimetres first, so `flatten` is the distance in the sketch, not in the file.
-        solidcraft_io::place_entities(&mut geom3, pivot, k, angle, [off.x, off.y]);
+        solidcraft_io::place_entities(&mut geom3, pivot, k, angle, [off.x, off.y, at_z]);
         let flatten = num(p, "flatten").filter(|t| t.is_finite() && *t > 0.0).unwrap_or(0.0);
         let (flattened, left) = solidcraft_io::flatten_closed_loops(&mut geom3, flatten);
         let by_layer = bool_(p, "by_layer").unwrap_or(true);
+        let fresh = s.active_sketch.is_none();
         let mut reply = super::sketch_3d::insert_drawing_3d(s, p, cmd, &geom3, by_layer)?;
         let mut notes: Vec<String> = Vec::new();
+        // The text goes flat into a sketch of its own, placed like the points around it.
+        let want_text = bool_(p, "text_sketch").unwrap_or(false);
+        let mut skipped = skipped;
+        if want_text && !fresh {
+            notes.push("`text_sketch` needs a new sketch: the sketch being edited is 3D and holds no text".into());
+        } else if want_text {
+            let flat = solidcraft_io::read_dxf(&text).map_err(|e| drawing_error(p, false, e.to_string()))?;
+            let f = placement(Vec2::new(pivot[0], pivot[1]), Vec2::new(k, k), angle, off);
+            let texts: Vec<Geom2> = flat
+                .iter()
+                .filter_map(|g| match g {
+                    Geom2::Text { text, at, height, angle: own } => {
+                        Some(Geom2::Text { text: text.clone(), at: f(*at), height: height * k, angle: *own })
+                    }
+                    _ => None,
+                })
+                .collect();
+            // The sketch is flat, so it lies at the height of the file's points (the labels belong to
+            // them; the file's other lines may run far above or below), else at the middle of the
+            // placed heights, and moves with them (Place by, Z box) instead of staying at Z 0.
+            let heights: Vec<f64> =
+                geom3.iter().filter_map(|g| if let solidcraft_io::Geom3::Point(p) = &g.geom { Some(p.z) } else { None }).collect();
+            let z = if heights.is_empty() {
+                solidcraft_io::bounds_3d(&geom3).map_or(0.0, |(lo, hi)| (lo[2] + hi[2]) * 0.5)
+            } else {
+                heights.iter().sum::<f64>() / heights.len() as f64
+            };
+            let plane = json!({"origin": [0.0, 0.0, z], "x_dir": [1.0, 0.0, 0.0], "y_dir": [0.0, 1.0, 0.0]});
+            if let Some((sketch, n)) = texts_into_own_sketch(s, cmd, plane, texts, angle)? {
+                skipped.retain(|(name, _)| !name.eq_ignore_ascii_case("TEXT"));
+                if let Some(map) = reply.as_object_mut() {
+                    map.insert("text_sketch".into(), json!(sketch));
+                    map.insert("texts".into(), json!(n));
+                }
+            }
+        }
         if !skipped.is_empty() {
             let parts: Vec<String> = skipped.iter().map(|(name, n)| format!("{n} {name}")).collect();
             let list = match parts.split_last() {
                 Some((last, rest)) if !rest.is_empty() => format!("{} and {last}", rest.join(", ")),
                 _ => parts.join(""),
             };
-            notes.push(format!("{list} entities are not read in 3D (only lines, polylines and points are)"));
+            notes.push(format!("{list} entities are not read in 3D (lines, polylines, points, arcs and circles are)"));
         }
         if flattened + left > 0 {
             notes.push(format!(
@@ -763,7 +804,25 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
     let info = report.map(|rep| SketchSolve { solved: rep.keeps_orientation(), dof: rep.shown_dof() });
     // Text becomes sketch text.
     let id = sketch_store::active(s).ok_or_else(|| bad(cmd, "no sketch"))?;
-    let n_text = add_texts(s, id, texts, angle)?;
+    let want_own = !svg && bool_(p, "text_sketch").unwrap_or(false);
+    let mut text_sketch = None;
+    let n_text = if want_own && created.is_some() {
+        // The drawing's own sketch is finished first: only one sketch is edited at a time.
+        (super::find_command("sketch.finish").ok_or_else(|| bad(cmd, "sketch.finish"))?.run)(s, &json!({}))?;
+        let plane = p.get("plane").cloned().unwrap_or(json!("XY"));
+        match texts_into_own_sketch(s, cmd, plane, texts, angle)? {
+            Some((sketch, n)) => {
+                text_sketch = Some(sketch);
+                n
+            }
+            None => 0,
+        }
+    } else {
+        if want_own {
+            warnings.push("`text_sketch` needs a new sketch: the drawing went into the sketch being edited, text included".into());
+        }
+        add_texts(s, id, texts, angle)?
+    };
     if made.is_some() && n_text > 0 {
         warnings.push(format!("the drawing's text ({n_text}) is not part of the group: groups of text are not supported yet"));
     }
@@ -774,6 +833,7 @@ fn insert(s: &mut Session, p: &Value, cmd: &str, svg: bool) -> Result<Value> {
             created_sketch: created,
             curves: curves.len(),
             texts: n_text,
+            text_sketch,
             fixed: fixed.then_some(n_fixed),
             group: made.map(|m| InsertedGroup { id: m.group, axis: m.axis, origin: m.origin }),
             info,
@@ -847,6 +907,21 @@ fn add_texts(s: &mut Session, id: u64, texts: Vec<Geom2>, angle: f64) -> Result<
         s.set_doc(doc);
     }
     Ok(n)
+}
+
+/// Put the drawing's `texts` in a new sketch named "Text" on `plane` and finish it; returns the
+/// sketch and how many texts it holds. No texts: no sketch.
+fn texts_into_own_sketch(s: &mut Session, cmd: &str, plane: Value, texts: Vec<Geom2>, angle: f64) -> Result<Option<(u64, usize)>> {
+    if !texts.iter().any(|t| matches!(t, Geom2::Text { .. })) {
+        return Ok(None);
+    }
+    let create = super::find_command("sketch.create").ok_or_else(|| bad(cmd, "sketch.create"))?;
+    let made = (create.run)(s, &json!({"plane": plane, "project_edges": false, "name": "Text"}))?;
+    let id = made.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "the Text sketch was not made"))?;
+    let n = add_texts(s, id, texts, angle)?;
+    let finish = super::find_command("sketch.finish").ok_or_else(|| bad(cmd, "sketch.finish"))?;
+    (finish.run)(s, &json!({}))?;
+    Ok(Some((id, n)))
 }
 
 /// The airfoil file's text, from `text` or the file at `path`.
@@ -1526,6 +1601,105 @@ mod tests {
         assert_eq!(arcs.len(), 2);
         let arcs = arcs_of("0\nARC\n10\n0\n20\n0\n30\n0\n40\n3\n50\n40\n51\n40\n");
         assert_eq!(arcs.len(), 2);
+    }
+
+    /// Place by Middle centres the drawing in X and Y only, as before; both Place by choices keep
+    /// the file's own heights (scaled about 0), and `at_z` moves them.
+    #[test]
+    fn place_by_middle_keeps_the_heights_and_at_z_moves_them() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nA\n10\n100\n20\n0\n30\n1980\n11\n110\n21\n10\n31\n2000\n0\nENDSEC\n0\nEOF\n";
+        let ends = |extra: serde_json::Value| {
+            let mut params = json!({"text": dxf, "three_d": true, "by_layer": false});
+            if let (Some(map), Some(more)) = (params.as_object_mut(), extra.as_object()) {
+                map.extend(more.clone());
+            }
+            let mut s = Session::default();
+            let r = s.execute("sketch.insert_dxf", &params).unwrap();
+            let sk = super::sketch_store::read(&s.doc, r["sketch"].as_u64().unwrap()).unwrap();
+            let w = sk.wires.iter().find(|w| w.fit.len() == 2).expect("the line is a 3D wire");
+            (w.fit[0], w.fit[1])
+        };
+        let near = |a: f64, b: f64| assert!((a - b).abs() < 1e-6, "{a} vs {b}");
+        let (a, b) = ends(json!({"align": "origin"}));
+        near(a.z, 1980.0);
+        near(b.z, 2000.0);
+        let (a, b) = ends(json!({}));
+        near(a.z, 1980.0);
+        near(b.z, 2000.0);
+        let (a, b) = ends(json!({"align": "center"}));
+        near(a.x, -5.0);
+        near(a.y, -5.0);
+        near(a.z, 1980.0);
+        near(b.z, 2000.0);
+        // At twice the size the heights scale about 0, as they always did.
+        let (a, b) = ends(json!({"align": "center", "scale": 2}));
+        near(a.z, 3960.0);
+        near(b.z, 4000.0);
+        // `at_z` moves the placed heights, whichever Place by is chosen.
+        let (a, b) = ends(json!({"align": "center", "at_z": -1980}));
+        near(a.z, 0.0);
+        near(b.z, 20.0);
+        let (a, b) = ends(json!({"align": "origin", "at_z": 5}));
+        near(a.z, 1985.0);
+        near(b.z, 2005.0);
+    }
+
+    /// `text_sketch` puts the drawing's text in a sketch named Text of its own, flat and placed like
+    /// the rest, in a flat import and with `three_d` alike; without it the text stays where it was.
+    #[test]
+    fn text_sketch_puts_the_text_in_a_sketch_of_its_own() {
+        let dxf = "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\nA\n10\n100\n20\n0\n30\n1980\n11\n110\n21\n10\n31\n2000\n0\nTEXT\n8\nA\n10\n105\n20\n5\n30\n1990\n40\n2\n1\nhi\n0\nENDSEC\n0\nEOF\n";
+        for three_d in [true, false] {
+            let mut s = Session::default();
+            let r = s.execute("sketch.insert_dxf", &json!({"text": dxf, "three_d": three_d, "text_sketch": true, "align": "center"})).unwrap();
+            let own = r["text_sketch"].as_u64().unwrap_or_else(|| panic!("a Text sketch (three_d {three_d}): {r}"));
+            assert_ne!(Some(own), r["sketch"].as_u64(), "not the drawing's sketch (three_d {three_d})");
+            assert_eq!(r["texts"], json!(1), "one text (three_d {three_d}): {r}");
+            assert!(s.active_sketch.is_none(), "both sketches are finished (three_d {three_d})");
+            let sk = super::sketch_store::read(&s.doc, own).unwrap();
+            assert!(sk.points.len() > 3, "the text has outlines (three_d {three_d})");
+            assert!(!r.to_string().contains("TEXT entities are not read"), "text is read: {r}");
+        }
+        // With Keep Z the Text sketch lies at the height of the file's points (else the middle of
+        // the placed heights) and follows `at_z`: a file whose lines run far above its points
+        // keeps the labels with the points.
+        let tall = "0\nSECTION\n2\nENTITIES\n0\nPOINT\n8\nA\n10\n0\n20\n0\n30\n1985\n0\nLINE\n8\nB\n10\n0\n20\n0\n30\n1000\n11\n10\n21\n10\n31\n3000\n0\nTEXT\n8\nA\n10\n1\n20\n1\n30\n1985\n40\n2\n1\nhi\n0\nENDSEC\n0\nEOF\n";
+        for (extra, z) in
+            [(json!({"align": "origin"}), 1985.0), (json!({"align": "origin", "at_z": -1985}), 0.0), (json!({"align": "center"}), 1985.0)]
+        {
+            let mut params = json!({"text": tall, "three_d": true, "text_sketch": true});
+            if let (Some(map), Some(more)) = (params.as_object_mut(), extra.as_object()) {
+                map.extend(more.clone());
+            }
+            let mut s = Session::default();
+            let r = s.execute("sketch.insert_dxf", &params).unwrap();
+            let own = r["text_sketch"].as_u64().unwrap();
+            let height = s.world_state().unwrap().sketch(own).unwrap().plane.origin.z;
+            assert!((height - z).abs() < 1e-6, "{extra}: the Text sketch lies at {height}, not {z}");
+        }
+        for (extra, z) in [
+            (json!({"align": "origin"}), 1990.0),
+            (json!({"align": "origin", "at_z": -2000}), -10.0),
+            (json!({"align": "center", "at_z": 7}), 1997.0),
+        ] {
+            let mut params = json!({"text": dxf, "three_d": true, "text_sketch": true});
+            if let (Some(map), Some(more)) = (params.as_object_mut(), extra.as_object()) {
+                map.extend(more.clone());
+            }
+            let mut s = Session::default();
+            let r = s.execute("sketch.insert_dxf", &params).unwrap();
+            let own = r["text_sketch"].as_u64().unwrap();
+            let height = s.world_state().unwrap().sketch(own).unwrap().plane.origin.z;
+            assert!((height - z).abs() < 1e-6, "{extra}: the Text sketch lies at {height}, not {z}");
+        }
+        // Left out: the text stays in the drawing's sketch (flat), or is not read (3D).
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf})).unwrap();
+        assert!(r.get("text_sketch").is_none(), "{r}");
+        assert_eq!(r["texts"], json!(1));
+        let mut s = Session::default();
+        let r = s.execute("sketch.insert_dxf", &json!({"text": dxf, "three_d": true})).unwrap();
+        assert_eq!(r["texts"], json!(0));
     }
 
     /// A file that imported as chords before still imports: a bulge so small the arc's radius is

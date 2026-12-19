@@ -1784,6 +1784,7 @@ pub(super) fn insert_drawing_3d(s: &mut Session, p: &Value, cmd: &str, geom: &[s
             created_sketch: created,
             curves: total_curves,
             texts: 0,
+            text_sketch: None,
             fixed: None,
             group: None,
             info,
