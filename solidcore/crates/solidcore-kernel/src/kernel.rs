@@ -354,6 +354,7 @@ pub struct WorkCounters {
     boundary_solve_cache_copies: Cell<u64>,
     derived_cache_tree_builds: Cell<u64>,
     face_trim_domains: Cell<u64>,
+    flat_wall_snapshots: Cell<u64>,
 }
 
 impl WorkCounters {
@@ -1047,6 +1048,14 @@ impl WorkCounters {
         self.face_trim_domains.get()
     }
 
+    /// Snapshots of a skin's B-rep that its pass making flat walls planes took
+    /// (`flat_walls_as_planes`, #32999): one for the pass when every flat wall is replaced, so
+    /// this grows with the skins made, not with their walls. Not the fork's.
+    #[must_use]
+    pub fn flat_wall_snapshots(&self) -> u64 {
+        self.flat_wall_snapshots.get()
+    }
+
     /// Zeroes every count (`SmWorkCounters::Reset`).
     pub fn reset(&self) {
         self.face_pairs.set(0);
@@ -1132,6 +1141,7 @@ impl WorkCounters {
         self.boundary_solve_cache_copies.set(0);
         self.derived_cache_tree_builds.set(0);
         self.face_trim_domains.set(0);
+        self.flat_wall_snapshots.set(0);
     }
 
     /// Counts one solve of an edge curve's tight box.
@@ -1452,6 +1462,12 @@ impl WorkCounters {
             .set(self.face_trim_domains.get().saturating_add(1));
     }
 
+    /// Counts one snapshot a pass making a skin's flat walls planes took.
+    pub fn add_flat_wall_snapshot(&self) {
+        self.flat_wall_snapshots
+            .set(self.flat_wall_snapshots.get().saturating_add(1));
+    }
+
     /// Counts one evaluation of a mass-property iso-curve integrand.
     pub(crate) fn add_mass_iso_evaluation(&self) {
         self.mass_iso_evaluations
@@ -1551,6 +1567,7 @@ impl WorkCounters {
             boundary_solve_cache_copies,
             derived_cache_tree_builds,
             face_trim_domains,
+            flat_wall_snapshots,
         } = self;
         [
             face_pairs,
@@ -1636,6 +1653,7 @@ impl WorkCounters {
             boundary_solve_cache_copies,
             derived_cache_tree_builds,
             face_trim_domains,
+            flat_wall_snapshots,
         ]
     }
 
