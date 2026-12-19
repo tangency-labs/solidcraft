@@ -2855,11 +2855,14 @@ pub fn resolve_face_indices(
     let mut wires = Vec::new();
     let mut exact = Vec::new();
     if kind == LinkKind::Intersect {
-        for index in indices {
-            let index = u32::try_from(*index).map_err(|_| DocError::Invalid("anchored face index exceeds format bounds".into()))?;
-            match exact_face_section(body, plane, index)? {
+        let faces = indices
+            .iter()
+            .map(|index| u32::try_from(*index).map_err(|_| DocError::Invalid("anchored face index exceeds format bounds".into())))
+            .collect::<Result<Vec<_>>>()?;
+        for (index, exact) in faces.iter().zip(exact_face_sections(body, plane, &faces)?) {
+            match exact {
                 Some(exact) => geometry.extend(exact),
-                None => geometry.extend(section(plane, &mesh, Some(index), shaded_flat(body))),
+                None => geometry.extend(section(plane, &mesh, Some(*index), shaded_flat(body))),
             }
         }
     } else {
@@ -5478,18 +5481,42 @@ fn revolved_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result
 }
 
 /// The section of face `face` of `body` by the sketch plane, from the face's exact surface and
-/// trims: [`axial_section`]'s lines and arcs when the plane holds the face's axis, else the
-/// kernel's section curves, with the arcs of one circle joined. `None` for a mesh body, which
-/// [`section`] cuts.
+/// trims ([`exact_face_sections`]). `None` when it has none: a mesh body, or a face whose exact
+/// section the kernel cannot make or the sketch cannot hold, which [`section`] then cuts from the
+/// display mesh as before.
 fn exact_face_section(body: &crate::ModelBody, plane: &Plane, face: u32) -> Result<Option<Vec<LinkGeom>>> {
+    Ok(exact_face_sections(body, plane, &[face])?.pop().flatten())
+}
+
+/// [`exact_face_section`] for each of `faces`, in order: [`axial_section`]'s lines and arcs when
+/// the plane holds a face's axis, else the kernel's section curves with the arcs of one circle
+/// joined. The body is sectioned once for all the faces that need the kernel's curves. A face
+/// whose exact section fails is `None`, never an error, so a link main drew is not refused.
+fn exact_face_sections(body: &crate::ModelBody, plane: &Plane, faces: &[u32]) -> Result<Vec<Option<Vec<LinkGeom>>>> {
     if body.body.is_mesh() {
-        return Ok(None);
+        return Ok(vec![None; faces.len()]);
     }
-    if let Some(axial) = axial_section(body, plane, face)? {
-        return Ok(Some(axial));
+    let mut out = Vec::with_capacity(faces.len());
+    for face in faces {
+        out.push(axial_section(body, plane, *face)?);
     }
-    let curves = body.body.face_plane_section(face as usize, plane)?;
-    Ok(Some(section_curve_links(body, plane, curves)?))
+    if out.iter().all(Option::is_some) {
+        return Ok(out);
+    }
+    let Ok(sections) = body.body.plane_sections(plane) else {
+        return Ok(out);
+    };
+    let mut by_face = BTreeMap::<usize, Vec<_>>::new();
+    for (face, curve, interval) in sections {
+        by_face.entry(face).or_default().push((curve, interval));
+    }
+    for (slot, face) in out.iter_mut().zip(faces) {
+        if slot.is_none() {
+            let curves = by_face.get(&(*face as usize)).cloned().unwrap_or_default();
+            *slot = section_curve_links(body, plane, curves).ok();
+        }
+    }
+    Ok(out)
 }
 
 fn section_curve_links(
@@ -5540,14 +5567,32 @@ fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> s
         }
     }
     if !remaining.is_empty() {
-        let mut by_face = BTreeMap::<_, Vec<_>>::new();
-        for (face, curve, interval) in body.body.plane_sections(plane)? {
-            if remaining.contains(&face) {
-                by_face.entry(face).or_default().push((curve, interval));
+        // A face whose exact section fails is cut from the display mesh, as before, rather than
+        // refusing the whole section.
+        let mut from_mesh = std::collections::BTreeSet::new();
+        match body.body.plane_sections(plane) {
+            Ok(sections) => {
+                let mut by_face = BTreeMap::<_, Vec<_>>::new();
+                for (face, curve, interval) in sections {
+                    by_face.entry(face).or_default().push((curve, interval));
+                }
+                for index in remaining {
+                    match section_curve_links(body, plane, by_face.remove(&index).unwrap_or_default()) {
+                        Ok(links) => others.extend(links),
+                        Err(_) => {
+                            from_mesh.insert(u32::try_from(index).map_err(|_| DocError::Invalid("face index exceeds format bounds".into()))?);
+                        }
+                    }
+                }
+            }
+            Err(_) => {
+                for index in remaining {
+                    from_mesh.insert(u32::try_from(index).map_err(|_| DocError::Invalid("face index exceeds format bounds".into()))?);
+                }
             }
         }
-        for curves in by_face.into_values() {
-            others.extend(section_curve_links(body, plane, curves)?);
+        if !from_mesh.is_empty() {
+            others.extend(section_with_faces(plane, &mesh(), SectionFaces::Within(&from_mesh), shaded_flat(body)));
         }
     }
     // The ends two faces' pieces share, found from each face's own edge, as one point.
@@ -5558,16 +5603,18 @@ fn body_section(body: &crate::ModelBody, plane: &Plane, mesh: impl FnOnce() -> s
 
 /// Which B-rep faces of a display mesh [`section_with_faces`] emits section segments for.
 #[derive(Clone, Copy)]
-enum SectionFaces {
+enum SectionFaces<'a> {
     All,
     Only(u32),
+    Within(&'a std::collections::BTreeSet<u32>),
 }
 
-impl SectionFaces {
+impl SectionFaces<'_> {
     fn includes(self, face: u32) -> bool {
         match self {
             Self::All => true,
             Self::Only(wanted) => face == wanted,
+            Self::Within(faces) => faces.contains(&face),
         }
     }
 }
@@ -5598,7 +5645,7 @@ pub(crate) fn section(plane: &Plane, m: &Mesh, face: Option<u32>, shaded_flat: b
     section_with_faces(plane, m, faces, shaded_flat)
 }
 
-fn section_with_faces(plane: &Plane, m: &Mesh, faces: SectionFaces, shaded_flat: bool) -> Vec<LinkGeom> {
+fn section_with_faces(plane: &Plane, m: &Mesh, faces: SectionFaces<'_>, shaded_flat: bool) -> Vec<LinkGeom> {
     let size = m.bounds().diagonal().max(1e-9);
     let (segs, exact, sag) = section_segments(plane, m, faces, shaded_flat);
     let segs: Vec<(Vec2, Vec2)> = segs.into_iter().map(|(a, b, _)| (a, b)).collect();
@@ -5814,7 +5861,7 @@ fn plain_distance(g: &LinkGeom, p: Vec2) -> Option<f64> {
 /// its B-rep face), the crossings that lie exactly on the surface (on a ruling), and the
 /// facets' sag there: the furthest the surface strays from a crossed edge, at its middle.
 /// `shaded_flat`: the mesh is a mesh body's shaded flat ([`shaded_flat`]).
-fn section_segments(plane: &Plane, m: &Mesh, faces: SectionFaces, shaded_flat: bool) -> (Vec<(Vec2, Vec2, u32)>, Vec<Vec2>, f64) {
+fn section_segments(plane: &Plane, m: &Mesh, faces: SectionFaces<'_>, shaded_flat: bool) -> (Vec<(Vec2, Vec2, u32)>, Vec<Vec2>, f64) {
     let size = m.bounds().diagonal().max(1e-9);
     let q = size * 1e-7;
     let key = |p: Vec3| ((p.x / q).round() as i64, (p.y / q).round() as i64, (p.z / q).round() as i64);
