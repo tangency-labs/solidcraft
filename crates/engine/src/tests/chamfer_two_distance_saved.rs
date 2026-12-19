@@ -35,3 +35,38 @@ fn a_two_distance_rim_chamfer_saved_by_0_67_0_says_it_came_out_differently() {
     run(&mut opened, "edit.undo", json!({}));
     assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt as built here: {} vs {now}", volume(&mut opened));
 }
+
+/// The design of `chamfered-hole-cones-0.67.1.sc`: a 40 x 40 x 10 plate with an upright hole of
+/// radius 5, its top rim chamfered 1 (a cone), then the edge between that cone and the hole's
+/// wall chamfered 0.3 (a second cone).
+fn upright_hole_chamfered_twice(s: &mut Session) {
+    let c = std::f64::consts::FRAC_1_SQRT_2 * 5.0;
+    run(s, "solid.box", json!({"corner": [-20, -20, -10], "length": 40, "width": 40, "height": 10}));
+    run(s, "solid.cylinder", json!({"base": [0, 0, -15], "axis": [0, 0, 1], "radius": 5, "height": 30, "operation": "cut"}));
+    run(s, "solid.chamfer", json!({"edges": [[c, c, 0]], "distance": 1}));
+    run(s, "solid.chamfer", json!({"edges": [[c, c, -1]], "distance": 0.3}));
+}
+
+/// SolidCraft 0.67.1 saved `chamfered-hole-cones-0.67.1.sc` from the design above, when reading a
+/// body back walked its chamfers' cones by a few units in the last place on every read (the
+/// reader kept the cone it found in a face's NURBS form with a NURB made again from its numbers,
+/// so each write wrote another form). This build keeps such a cone on its written form, so its
+/// record reads back the same; the cones' surfaces are the ones the reader found before, and the
+/// chamfers the same to rounding. Opened, the design is shown as saved, its recheck keeps it
+/// without saying it came out differently, and built fresh it has the same volume.
+#[test]
+fn chamfered_hole_cones_saved_by_0_67_1_open_and_recheck_as_saved() {
+    let saved_volume = 15196.832889955378;
+    let mut fresh = Session::default();
+    upright_hole_chamfered_twice(&mut fresh);
+    let now = volume(&mut fresh);
+    assert!((now - saved_volume).abs() < 1e-6 * saved_volume, "built here: {now} vs {saved_volume}");
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfered-hole-cones-0.67.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "shown as 0.67.1 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6 * saved_volume, "kept: {}", volume(&mut opened));
+}
