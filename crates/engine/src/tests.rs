@@ -6968,6 +6968,30 @@ fn variable_fillet_square_to_edge_reopens_and_rebuilds() {
     assert!(s.execute("solid.fillet", &bad).is_err());
 }
 
+/// A variable fillet saved by the 0.67.1 release (`variable-fillet-0.67.1.sc`, the release CLI:
+/// a 10 mm cube's edge from 1 to 2 mm, before rounds could be square to their edge) opens as the
+/// rolling ball it was: its volume is the rolling ball's closed form `1000 - A_R(0.1) * 70 / 3` = 995.0090583079 mm³ (not the square-to-edge
+/// 994.9926238126), and saved again it still writes no `section`.
+#[test]
+fn a_variable_fillet_saved_by_0_67_1_reopens_as_the_rolling_ball() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("variable-fillet.sc");
+    std::fs::write(&path, include_bytes!("tests/fixtures/variable-fillet-0.67.1.sc")).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let round = s.doc.find_feature("Round").unwrap();
+    assert!(matches!(
+        &round.kind,
+        solidcraft_doc::FeatureKind::Fillet {
+            style: solidcraft_doc::FilletStyle::Variable { section: solidcraft_kernel::RoundSection::RollingBall, .. },
+            ..
+        }
+    ));
+    let v = volume(&mut s);
+    assert!((v - 995.009_058_307_9).abs() < 1e-6, "{v}");
+    assert!(!s.doc.to_json().contains("\"section\""));
+}
+
 #[cfg(feature = "solidcore")]
 /// Components export as a STEP assembly: products, occurrences, placements.
 #[test]

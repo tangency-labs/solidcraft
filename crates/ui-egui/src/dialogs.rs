@@ -14408,8 +14408,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     d.extra.insert("fit".into(), json!(mode));
                 }
             }
-            // Non-constant fillets restore their section and sizing controls.
+            // Non-constant fillets restore their section and sizing controls. What a variable
+            // radius measures is the feature's own: a remembered choice from another fillet
+            // never carries into it (rolling ball, the default, is no entry).
             if let FeatureKind::Fillet { style, .. } = &f.kind {
+                d.extra.remove("section");
                 match style {
                     FilletStyle::Constant => {}
                     FilletStyle::Curvature => {
