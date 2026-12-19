@@ -387,6 +387,13 @@ pub enum WeldBuildRefusal {
     /// A floating weld's path or section refused (T79).
     #[error(transparent)]
     Float(#[from] crate::weld_float::FloatRefusal),
+    /// The joint picked cannot take this weld, in words that say what would (BT01).
+    #[error("{0}")]
+    WrongJoint(&'static str),
+    /// A fillet's size does not fit its joint (a leg running off its face): `fits` is the largest
+    /// of its size `key` (z or a) that does, rounded down to 0.1 (FG11).
+    #[error("size {key} {asked} does not fit this joint: the largest that fits is {fits}")]
+    TooLarge { key: &'static str, asked: f64, fits: f64 },
     /// The parts are farther apart than the weld may bridge ([`crate::weld_joints::max_gap`]):
     /// no bead across open space.
     // (not `source`: thiserror takes a field so named for the error's cause)
