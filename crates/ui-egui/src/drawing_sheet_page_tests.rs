@@ -7291,7 +7291,8 @@ fn outline_of(h: &mut Harness, table: &str) -> Vec<f64> {
 
 /// Snapping adds no sheet rebuild: while a dragged table is held on the drawing border's line, the
 /// pointer moving on inside the snap band moves nothing, so no command runs and the sheet's marks
-/// keep their generation. Let go there, it stays on the line, one undo step.
+/// keep their generation. The table moves there once, when the pointer first rests (a preview drag).
+/// Let go there, it stays on the line, one undo step.
 #[test]
 fn a_table_held_on_a_border_line_rebuilds_nothing_while_the_pointer_moves() {
     let (mut h, table, border) = table_in_the_middle("parts_list");
@@ -7320,7 +7321,16 @@ fn a_table_held_on_a_border_line_rebuilds_nothing_while_the_pointer_moves() {
     for i in 1..=8 {
         h.frame_with(vec![egui::Event::PointerMoved(screen(grab.x + by * f64::from(i) / 8.0))]);
     }
-    h.frames(2);
+    // Moving on inside the band before it rests, the snap holds the way still, but the pointer moves:
+    // a preview, so nothing moves yet.
+    for nudge in [1.0, -1.0, 2.0] {
+        h.frame_with(vec![egui::Event::PointerMoved(screen(grab.x + by + nudge * per_point))]);
+    }
+    assert_eq!(outline_of(&mut h, &table), before, "nothing moves while the pointer moves");
+    assert_eq!(h.app.session.undo.len(), undo, "no command while the pointer moves");
+    h.frame_with(vec![egui::Event::PointerMoved(screen(grab.x + by))]);
+    // The pointer rests: the drag moves the table there, and the sheet is made again with it there.
+    settle(&mut h);
     let held = outline_of(&mut h, &table);
     assert!((held[side] - line).abs() < 1e-9, "on the line: {held:?} against {line}");
     let generation = |h: &Harness| h.app.drawing_workspace.page.marks.as_ref().map(|marks| marks.generation);
