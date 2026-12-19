@@ -47,6 +47,9 @@ pub const TABLE: &[(&str, Class)] = &[
     ("kernel-services", Class::Layer(0)),
     // the kernel interface: the trait a kernel's adapter implements (docs/design/kernel-layer.md); solidcore-record only
     ("kernel-api", Class::Layer(0)),
+    // Reported pen samples and gesture motion, independent of app tools and rendering. Its vector
+    // maths comes from cad-geom (xtask/app-geometry.txt), so it sits on layer 0, not standalone.
+    ("pen-input", Class::Layer(0)),
     // a tiny kernel of its own built against kernel-api alone, proving an adapter outside the tree can hold bodies (PROBE_CRATES); tests only
     ("kernel-probe", Class::Testkit),
     // the derive macros (proc-macro, no workspace dependencies)

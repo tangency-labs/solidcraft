@@ -80,6 +80,11 @@ macro_rules! unpaged_preferences {
             /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
             /// defaults (or the session's, with `remember_dialog_values`).
             hole_remember: bool = false;
+            /// In the Line tool, a quick back-and-forth pen shake while the tip is down switches the
+            /// segment to a tangent arc, and another shake back to a line. A mode of the Line tool, set in
+            /// the Sketch Palette's Feature Options while it runs with a pen and kept; no Preferences page
+            /// shows or resets it. Off: the stroke places a line, as before the shake.
+            line_pen_shake_tangent_arc: bool = true;
             /// The user's library places, in the order their libraries are used, after the built-in library
             /// and My Library (`library_places`). Changed through `library.places.*`; no page reset
             /// discards them.
