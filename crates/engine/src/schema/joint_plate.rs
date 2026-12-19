@@ -1,8 +1,11 @@
 //! Command contracts for joint plates (#21885).
 use super::gusset::FacePick;
 use super::types::{FeatureCommon, IdOrName, LengthExpr, feature_common};
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use solidcraft_doc::joint_plate::Fixing;
+use solidcraft_doc::joint_rules::{self, BoltGrade, Company, Confidence, EdgeGrade, Exc, HoleMaking, Mode, Preset, Set, SteelGrade};
 
 /// A member meeting at a joint.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -92,34 +95,180 @@ pub struct JointPlateParams {
     pub gauge: Option<LengthExpr>,
     #[serde(default)]
     pub end_clearance: Option<LengthExpr>,
+    /// What goes through the holes. Default bolt.
+    #[serde(default)]
+    #[schemars(schema_with = "fixing_schema")]
+    pub fixing: Fixing,
+    /// A setscrew's thread without a rule set: an ISO metric coarse size, M3…M36.
+    #[serde(default)]
+    pub thread: Option<String>,
+    /// The rule set the plate follows; none (or `set: none`) checks geometry only.
+    #[serde(default)]
+    pub rules: Option<JointPlateRules>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
 
+/// A joint plate's rule set and the choices its checks read (#21885).
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JointPlateRules {
+    #[schemars(schema_with = "set_schema")]
+    pub set: Set,
+    /// Default enforce.
+    #[serde(default)]
+    #[schemars(schema_with = "mode_schema")]
+    pub mode: Option<Mode>,
+    /// Default typical.
+    #[serde(default)]
+    #[schemars(schema_with = "preset_schema")]
+    pub preset: Option<Preset>,
+    /// M12…M36; required with a rule set.
+    #[serde(default)]
+    pub bolt: Option<String>,
+    /// Default 8.8.
+    #[serde(default)]
+    #[schemars(schema_with = "bolt_grade_schema")]
+    pub bolt_grade: Option<BoltGrade>,
+    /// Default exc2.
+    #[serde(default)]
+    #[schemars(schema_with = "exc_schema")]
+    pub exc: Option<Exc>,
+    /// Default p1.
+    #[serde(default)]
+    #[schemars(schema_with = "edge_grade_schema")]
+    pub edge_grade: Option<EdgeGrade>,
+    /// Default drilled.
+    #[serde(default)]
+    #[schemars(schema_with = "holes_schema")]
+    pub holes: Option<HoleMaking>,
+    /// Default true.
+    #[serde(default)]
+    pub exposed: Option<bool>,
+    /// The members' steel. Default s355.
+    #[serde(default)]
+    #[schemars(schema_with = "steel_schema")]
+    pub steel: Option<SteelGrade>,
+    /// A company set made from `set`, only stricter, in full: the engine never reads preferences.
+    #[serde(default)]
+    #[schemars(schema_with = "company_schema")]
+    pub company: Option<Company>,
+}
+
+fn set_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["none", "eurocode"]})
+}
+fn mode_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["enforce", "warn", null]})
+}
+fn preset_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["minimum", "typical", "custom", null]})
+}
+fn bolt_grade_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["4.6", "5.6", "8.8", "10.9", null]})
+}
+fn exc_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["exc1", "exc2", "exc3", "exc4", null]})
+}
+fn edge_grade_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["p1", "p2", "p3", null]})
+}
+fn holes_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["drilled", "punched", null]})
+}
+fn fixing_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["bolt", "rivet", "setscrew", "plug_weld"]})
+}
+fn steel_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["s235", "s275", "s355", "s420", "s460", null]})
+}
+fn confidence_schema(_: &mut SchemaGenerator) -> Schema {
+    json_schema!({"enum": ["checked", "unconfirmed", null]})
+}
+fn company_schema(_: &mut SchemaGenerator) -> Schema {
+    let factor = json!({"type": "number", "minimum": 1, "maximum": 5});
+    let bolts: Vec<&str> = joint_rules::BOLTS.iter().map(|(n, _)| *n).collect();
+    json_schema!({"anyOf": [{
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "base", "edge_factor", "pitch_factor", "bolts", "thicknesses", "punching"],
+        "properties": {
+            "name": {"type": "string", "minLength": 1, "maxLength": joint_rules::MAX_NAME_CHARS},
+            "base": {"enum": ["eurocode"]},
+            "edge_factor": factor,
+            "pitch_factor": factor,
+            "bolts": {"type": "array", "uniqueItems": true, "items": {"enum": bolts}},
+            "thicknesses": {"type": "array", "uniqueItems": true, "maxItems": joint_rules::MAX_THICKNESSES,
+                "items": {"type": "number", "exclusiveMinimum": 0, "maximum": 1000}},
+            "punching": {"type": "boolean"}
+        }
+    }, {"type": "null"}]})
+}
+fn plate_params_schema(generator: &mut SchemaGenerator) -> Schema {
+    let params = generator.subschema_for::<JointPlateParams>();
+    json_schema!({"anyOf": [params, {"type": "null"}]})
+}
+
+/// Exactly one of `feature` and `params`.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct JointPlateCheckParams {
     /// The Joint Plate feature.
-    pub feature: IdOrName,
+    #[serde(default)]
+    pub feature: Option<IdOrName>,
+    /// `frame.joint_plate`'s parameters: the plate they would make, checked without making it.
+    #[serde(default)]
+    #[schemars(schema_with = "plate_params_schema")]
+    pub params: Option<Value>,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CheckLevel {
+    /// A rule's limit met.
+    Ok,
     Info,
     Warn,
     Error,
 }
 
-/// What a joint plate's layout says about it.
+/// What a joint plate's layout or its rule set says about it: with a rule, its clause, edition
+/// and confidence.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct JointPlateCheck {
     pub level: CheckLevel,
     pub text: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub clause: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub edition: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "confidence_schema")]
+    pub confidence: Option<Confidence>,
 }
 
 /// What `frame.joint_plate.check` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct JointPlateChecks {
     pub checks: Vec<JointPlateCheck>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct JointPlateJointsParams {
+    /// A planar face of a frame member, on the side a plate would go.
+    pub face: FacePick,
+}
+
+/// A joint found in the picked face's plane.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct FoundJoint {
+    /// The member bodies meeting there, as `frame.joint_plate`'s `members[].body` takes them.
+    pub members: Vec<String>,
+}
+
+/// What `frame.joint_plate.joints` returns: the joints nearest the picked point first.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct JointPlateJoints {
+    pub joints: Vec<FoundJoint>,
 }

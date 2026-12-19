@@ -1682,7 +1682,7 @@ fn profiles_cut_short_note() -> String {
 }
 
 /// Add `note` to a feature's warning.
-fn append_warning(warning: &mut Option<String>, note: String) {
+pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
     *warning = Some(match warning.take() {
         Some(w) => format!("{w}; {note}"),
         None => note,
@@ -31657,6 +31657,18 @@ enum Tapped {
 #[path = "eval_thread.rs"]
 mod thread;
 use thread::thread_on;
+
+/// Lists cosmetic tapped thread `designation` on the bore through point `at` (on its cylindrical
+/// face), on the body that has that bore; `id` names it. A joint plate's setscrew taps its
+/// members' walls this way (#21885), at a point the kernel gives.
+pub(crate) fn tapped_thread_at(st: &mut ModelState, id: u64, component: u64, at: Vec3, designation: &str) -> Result<()> {
+    let ask = thread::ThreadAsk { designation: Some(designation), tapped: true, ..Default::default() };
+    // `component`'s own bodies first: another part built alike has a bore at the same point.
+    let on = thread::thread_on_in(st, id, Some(component), at, &ask)?;
+    st.threads.push(on.info);
+    Ok(())
+}
+
 pub use thread::{
     THREAD_CLEARANCE_COSMETIC, THREAD_CLEARANCE_NEGATIVE, THREAD_CLEARANCE_TAPER, THREAD_OFFSET_NEGATIVE, THREAD_OFFSET_WITH_TIP, ThreadInfo,
     suggested_thread, suggested_thread_in,
@@ -36000,7 +36012,7 @@ fn eval_feature_kind(
         }
         FeatureKind::FrameMemberTurn { .. } => frame_member::check_turn(doc, vals, f, st),
         FeatureKind::FrameGusset { .. } => crate::gusset::evaluate(doc, vals, f, st),
-        FeatureKind::FrameJointPlate { .. } => crate::joint_plate::evaluate(doc, vals, f, st),
+        FeatureKind::FrameJointPlate { .. } => crate::joint_plate::evaluate(doc, vals, f, st, warning),
         FeatureKind::FrameMember { .. } => frame_member::evaluate(doc, vals, f, st),
         FeatureKind::FrameTrim { .. } => frame_member::trim(doc, vals, f, st, warning),
         FeatureKind::FrameCope { .. } => frame_member::cope(doc, f, st),

@@ -501,11 +501,16 @@ on rule values and lengths, not coordinates.
    run the recipe in `solidcraft_feature_frames::ops::frame_joint_plate` (the plate's choices in
    `solidcraft_feature_frames::joint_plate`, its geometry in `cad_geom::plate_layout`, the packers'
    hole subtraction through `solidcraft_kernel::planar_regions_boolean`). The values cross as
-   `solidcraft_feature_frames::joint_plate_data`.
+   `solidcraft_feature_frames::joint_plate_data`. The joints on a picked face come from
+   `joint_plate_find_joints`, and the checks take a staggered pair's spacing from
+   `joint_plate_stagger_pair`.
 3. Builds the plate bodies by extruding the region with holes, adding the bevels and chamfers on
    the edges.
 4. Builds the packer bodies.
-5. Cuts the member holes, limited to the members through participants.
+5. Cuts the member holes, limited to the members through participants: each hole's axis and
+   depths come with the layout (`HoleCut`), and a setscrew's thread point from
+   `solidcraft_feature_frames::frames_route::joint_plate_bore_point` (its geometry
+   `cad_geom::plate_layout::bore_point`).
 6. Stores the weld runs for display.
 
 All kernel calls go through `guard`.

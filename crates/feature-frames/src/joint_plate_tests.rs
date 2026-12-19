@@ -1347,3 +1347,217 @@ fn levels_stack_the_plates_and_gaps() {
     bad[1].top = f64::INFINITY;
     assert!(levels(&bad, 10.0).is_err());
 }
+
+/// The plane z = 0 with normal +z: the members lie below it.
+fn top_face() -> Frame {
+    Frame { origin: [0.0, 0.0, 0.0], ..face() }
+}
+
+/// A line from `(ax, ay)` to `(bx, by)` at z = −50.
+fn low(ax: f64, ay: f64, bx: f64, by: f64) -> (Point3, Point3) {
+    (p3(ax, ay, -50.0), p3(bx, by, -50.0))
+}
+
+/// The chord, the braces from the origin at 45° and 135°, and a top line joining their far ends.
+fn k_truss() -> Vec<(Point3, Point3)> {
+    vec![low(-500.0, 0.0, 500.0, 0.0), low(0.0, 0.0, 300.0, 300.0), low(0.0, 0.0, -300.0, 300.0), low(-300.0, 300.0, 300.0, 300.0)]
+}
+
+#[test]
+fn find_joints_finds_a_k_joint_and_the_corners() {
+    let at_origin = find_joints(&top_face(), &k_truss(), 100.0, p3(0.0, 0.0, 0.0)).unwrap();
+    assert_eq!(at_origin, [vec![0, 1, 2], vec![1, 3], vec![2, 3]]);
+    let near_corner = find_joints(&top_face(), &k_truss(), 100.0, p3(290.0, 290.0, 0.0)).unwrap();
+    assert_eq!(near_corner, [vec![1, 3], vec![0, 1, 2], vec![2, 3]]);
+}
+
+/// A set found at two points sorts by the nearer: the branch pair at J (found first at the end
+/// 0.3 off it) before the crossing that is nearer that end than the pick is to J.
+#[test]
+fn find_joints_sorts_a_joint_by_its_nearest_point() {
+    let lines = [low(-0.3, 0.0, -200.0, 0.0), low(0.0, 0.0, 100.0, 100.0), low(0.0, 100.0, 100.0, 0.0)];
+    let got = find_joints(&top_face(), &lines, 100.0, p3(24.95, 24.95, 0.0)).unwrap();
+    assert_eq!(got, [vec![0, 1], vec![1, 2]]);
+}
+
+/// Branches starting 0.4 mm short of where their lines meet, pointing away: a joint, as the
+/// layout takes it.
+#[test]
+fn find_joints_finds_branches_starting_just_short_of_their_meet() {
+    let lines = [low(0.4, 0.0, 300.0, 0.0), low(0.0, 0.4, 0.0, 300.0)];
+    let got = find_joints(&top_face(), &lines, 100.0, p3(0.0, 0.0, 0.0)).unwrap();
+    assert_eq!(got, [vec![0, 1]]);
+}
+
+/// Near-collinear lines sharing an end meet far off, past the end of one: the layout refuses
+/// them, so they are no joint. A true T at a shared end still is.
+#[test]
+fn find_joints_skips_sets_the_layout_refuses() {
+    let lines = [low(-500.0, 0.0, 0.0, 0.0), low(0.0, 0.2, 500.0, 0.3)];
+    assert!(find_joints(&top_face(), &lines, 100.0, p3(0.0, 0.0, 0.0)).unwrap().is_empty());
+    let t = [low(-500.0, 0.0, 0.0, 0.0), low(0.0, 0.0, 0.0, 300.0)];
+    assert_eq!(find_joints(&top_face(), &t, 100.0, p3(0.0, 0.0, 0.0)).unwrap(), [vec![0, 1]]);
+}
+
+#[test]
+fn find_joints_finds_a_cross_of_two_through_lines() {
+    let lines = [low(-100.0, 0.0, 100.0, 0.0), low(0.0, -100.0, 0.0, 100.0)];
+    let got = find_joints(&top_face(), &lines, 100.0, p3(0.0, 0.0, 0.0)).unwrap();
+    assert_eq!(got, [vec![0, 1]]);
+}
+
+#[test]
+fn find_joints_skips_lines_off_the_plane_or_too_deep() {
+    let mut lines = k_truss();
+    // Through J, but rising out of the plane.
+    lines.push((p3(0.0, 0.0, -50.0), p3(300.0, -300.0, 0.0)));
+    // Through J in plan, but 200 deep with a 100 band.
+    lines.push((p3(0.0, 0.0, -200.0), p3(0.0, -300.0, -200.0)));
+    let got = find_joints(&top_face(), &lines, 100.0, p3(0.0, 0.0, 0.0)).unwrap();
+    assert_eq!(got, [vec![0, 1, 2], vec![1, 3], vec![2, 3]]);
+}
+
+#[test]
+fn find_joints_caps_only_the_lines_in_the_plane() {
+    // 600 lines, of which only the K truss's 4 lie in the plane: the rest are 500 deep.
+    let mut lines: Vec<_> = (0..596)
+        .map(|i| {
+            let x = f64::from(i);
+            (p3(x, 0.0, -500.0), p3(x, 100.0, -500.0))
+        })
+        .collect();
+    lines.extend(k_truss());
+    let got = find_joints(&top_face(), &lines, 100.0, p3(0.0, 0.0, 0.0)).unwrap();
+    assert_eq!(got, [vec![596, 597, 598], vec![597, 599], vec![598, 599]]);
+}
+
+#[test]
+fn find_joints_skips_a_point_where_seven_meet() {
+    let lines: Vec<_> = (0..7)
+        .map(|i| {
+            let a = f64::from(i) * TAU / 7.0;
+            low(0.0, 0.0, 300.0 * det::cos(a), 300.0 * det::sin(a))
+        })
+        .collect();
+    let got = find_joints(&top_face(), &lines, 100.0, p3(0.0, 0.0, 0.0)).unwrap();
+    assert!(got.is_empty(), "{got:?}");
+}
+
+#[test]
+fn find_joints_refuses_bad_input() {
+    let o = p3(0.0, 0.0, 0.0);
+    let reason = |r: Result<Vec<Vec<usize>>>| match r {
+        Err(Refused { reason, .. }) => reason,
+        other => panic!("{other:?}"),
+    };
+    let k = k_truss();
+    for band in [f64::NAN, 0.0, 2e6] {
+        assert_eq!(reason(find_joints(&top_face(), &k, band, o)), "a band not finite or not in (0, 1e6] mm", "{band}");
+    }
+    assert_eq!(reason(find_joints(&top_face(), &k, 100.0, p3(f64::NAN, 0.0, 0.0))), "a near point not finite or past 1e6 mm");
+    let in_plane = vec![low(-100.0, 0.0, 100.0, 0.0); MAX_FIND_LINES + 1];
+    assert_eq!(reason(find_joints(&top_face(), &in_plane, 100.0, o)), "more than 512 lines in the face's plane to search for joints");
+    let many = vec![(p3(0.0, 0.0, -500.0), p3(1.0, 0.0, -500.0)); MAX_FIND_INPUT + 1];
+    assert_eq!(reason(find_joints(&top_face(), &many, 100.0, o)), "more than 8192 lines to search for joints");
+    let skew = Frame { y_axis: [1.0, 0.0, 0.0], ..top_face() };
+    assert_eq!(reason(find_joints(&skew, &k, 100.0, o)), "a face frame that is not orthonormal");
+}
+
+/// The K joint's members with each one's (top, bottom) in the joint frame, a 5 mm wall each, and
+/// its one-line holes.
+fn k_laid(tb: [(f64, f64); 3]) -> (Vec<Laid>, [f64; 3], Vec<Hole>) {
+    let ms = k();
+    let o = outline(&ms, &STRAIGHT).unwrap();
+    let hs = holes(&ms, &o.boundary, &HOLES).unwrap();
+    let ls = ms.into_iter().zip(tb).map(|(member, (top, bottom))| Laid { member, along: (0.0, 0.0), top, bottom }).collect();
+    (ls, [5.0; 3], hs)
+}
+
+const FLUSH_K: [(f64, f64); 3] = [(0.0, -100.0); 3];
+
+#[test]
+fn hole_cuts_follow_the_hole_centres() {
+    let (ls, walls, hs) = k_laid(FLUSH_K);
+    assert_eq!(hs.len(), 12);
+    let cuts = hole_cuts(&face(), &ls, &walls, &hs, 10.0, false).unwrap();
+    assert_eq!(cuts.len(), hs.len());
+    for (c, h) in cuts.iter().zip(&hs) {
+        assert_eq!(c.member, h.member);
+        // On the plate's outer face: the face's plane z = 50 plus the 10 mm plate.
+        assert!(c.origin.distance(p3(h.at.x, h.at.y, 60.0)) < 1e-12, "{c:?}");
+        assert!(c.dir.distance(Vec3::new(0.0, 0.0, -1.0)) < 1e-12, "{c:?}");
+    }
+}
+
+#[test]
+fn bore_points_lie_on_the_bore_within_the_wall() {
+    let (ls, walls, hs) = k_laid(FLUSH_K);
+    for c in hole_cuts(&face(), &ls, &walls, &hs, 10.0, false).unwrap() {
+        let p = bore_point(c.origin, c.dir, 5.1, c.near_wall).unwrap();
+        // 12.5 down the axis (the near wall's middle), 5.1 off it.
+        let along = (p - c.origin).dot(c.dir);
+        let off = (p - c.origin - c.dir * along).length();
+        assert!((along - 12.5).abs() < 1e-12 && (off - 5.1).abs() < 1e-12, "{p:?}");
+    }
+    let reason = |r: Result<Point3>| match r {
+        Err(Refused { reason, .. }) => reason,
+        other => panic!("{other:?}"),
+    };
+    let (o, z) = (p3(0.0, 0.0, 60.0), Vec3::new(0.0, 0.0, -1.0));
+    for r in [0.0, -1.0, f64::NAN, 2e6] {
+        assert_eq!(reason(bore_point(o, z, r, (10.0, 15.0))), "a bore radius not positive and within 1e6 mm");
+    }
+    for (o, d) in [(p3(f64::NAN, 0.0, 0.0), (10.0, 15.0)), (o, (10.0, f64::INFINITY)), (o, (2e6, 15.0))] {
+        assert_eq!(reason(bore_point(o, z, 5.0, d)), "a bore origin or depth not finite or past 1e6 mm");
+    }
+    for d in [Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, -2.0), Vec3::new(f64::NAN, 0.0, 1.0)] {
+        assert_eq!(reason(bore_point(o, d, 5.0, (10.0, 15.0))), "a bore direction not of unit length");
+    }
+}
+
+#[test]
+fn wall_depths_come_from_the_member() {
+    let (ls, walls, hs) = k_laid(FLUSH_K);
+    for c in hole_cuts(&face(), &ls, &walls, &hs, 10.0, false).unwrap() {
+        assert_eq!(c.plate, (0.0, 10.0));
+        assert_eq!(c.far_plate, None);
+        assert_eq!((c.near_wall, c.far_wall), ((10.0, 15.0), (105.0, 110.0)));
+    }
+    // 80 deep braces centred on the chord: 10 mm packers between them and the plate.
+    let (ls, walls, hs) = k_laid([(0.0, -100.0), (-10.0, -90.0), (-10.0, -90.0)]);
+    for c in hole_cuts(&face(), &ls, &walls, &hs, 10.0, false).unwrap() {
+        let want = if c.member == 0 { ((10.0, 15.0), (105.0, 110.0)) } else { ((20.0, 25.0), (95.0, 100.0)) };
+        assert_eq!((c.near_wall, c.far_wall), want, "{c:?}");
+    }
+    // Hostile walls, holes and frames.
+    let reason = |r: Result<Vec<HoleCut>>| match r {
+        Err(Refused { reason, .. }) => reason,
+        other => panic!("{other:?}"),
+    };
+    let wall = "a wall not positive, finite and within half its member's depth";
+    for w in [0.0, -5.0, f64::NAN, 50.5] {
+        let walls = [5.0, w, 5.0];
+        assert_eq!(reason(hole_cuts(&face(), &ls, &walls, &hs, 10.0, false)), wall, "{w}");
+    }
+    assert_eq!(reason(hole_cuts(&face(), &ls, &walls[..2], &hs, 10.0, false)), "one wall per member");
+    let mut bad = hs.clone();
+    bad[0].member = 3;
+    assert_eq!(reason(hole_cuts(&face(), &ls, &walls, &bad, 10.0, false)), "a hole on no member");
+    for x in [f64::NAN, 2e6] {
+        let mut bad = hs.clone();
+        bad[0].at.x = x;
+        assert_eq!(reason(hole_cuts(&face(), &ls, &walls, &bad, 10.0, false)), "a hole centre not finite or past 1e6 mm");
+    }
+    let skew = Frame { y_axis: [1.0, 0.0, 0.0], ..face() };
+    assert!(hole_cuts(&skew, &ls, &walls, &hs, 10.0, false).is_err());
+    assert!(hole_cuts(&face(), &ls, &walls, &hs, f64::NAN, false).is_err());
+}
+
+#[test]
+fn both_sides_give_the_far_plate() {
+    let (ls, walls, hs) = k_laid(FLUSH_K);
+    for c in hole_cuts(&face(), &ls, &walls, &hs, 10.0, true).unwrap() {
+        assert_eq!(c.far_plate, Some((110.0, 120.0)));
+        assert_eq!((c.near_wall, c.far_wall), ((10.0, 15.0), (105.0, 110.0)));
+    }
+}
