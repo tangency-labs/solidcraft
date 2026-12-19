@@ -80,6 +80,7 @@ solidcraft-engine-cam = { path = "crates/engine-cam", default-features = false }
 # they bring (usage statistics); each app turns them on in its own defaults.
 solidcraft-ui-egui = { path = "crates/ui-egui", default-features = false }
 solidcraft-ui-intent = { path = "crates/ui-intent" }
+solidcraft-manipulation = { path = "crates/manipulation", default-features = false }
 solidcraft-ui-kit = { path = "crates/ui-kit" }
 # The app-neutral panel placement core: panels by id, dock, floating and window placement, saved layout values
 solidcraft-panel-layout = { path = "crates/panel-layout" }
