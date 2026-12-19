@@ -1510,6 +1510,27 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
         faceuse: FaceuseId,
         original_region: Option<RegionId>,
     ) -> Result<MadeFaceuse> {
+        self.make_faceuse_precomputed(
+            kernels,
+            primary,
+            other,
+            attributes,
+            faceuse,
+            original_region,
+            None,
+        )
+    }
+
+    fn make_faceuse_precomputed(
+        &mut self,
+        kernels: &mut BooleanKernels<'_>,
+        primary: &mut Brep,
+        other: &mut Brep,
+        attributes: &mut AttributeStore,
+        faceuse: FaceuseId,
+        original_region: Option<RegionId>,
+        precomputed: Option<&mut p2::MakeFaceusePrecomputed>,
+    ) -> Result<MadeFaceuse> {
         let keys = self.keys;
         let vertex_source = |id| keys.object(true, EntityRef::Vertex(id));
         let destination = |entity| keys.object(false, entity);
@@ -1537,7 +1558,7 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
             None => MergeContext::Shared(kernels.primary),
         };
         let mut faces = Vec::new();
-        let made = p2::make_faceuse_with(
+        let made = p2::make_faceuse_with_precomputed(
             ctx,
             primary,
             other,
@@ -1546,6 +1567,7 @@ impl ManifoldIntersector for ManifoldKernelAdapter<'_> {
             &mut self.merge.intersector,
             &mut copy,
             Some(&mut faces),
+            precomputed,
         )?;
         Ok(MadeFaceuse {
             old_region: made.old_region,
