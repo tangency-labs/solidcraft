@@ -2090,6 +2090,33 @@ fn design_notifications_retry_a_failed_worker_spawn_after_the_interval() {
     assert!(app.plugins.events.take_due(1.0).is_none(), "the failed spawn retains one invalidation");
 }
 
+/// The web has no worker threads: the notification runs on the window's frame and is delivered,
+/// rather than failing to spawn and retrying every tenth of a second, which kept the window
+/// repainting at rest.
+#[test]
+fn design_notifications_without_threads_are_delivered_and_come_to_rest() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+    let ctx = egui::Context::default();
+    crate::plugin_events::observe(&mut app);
+    let token = app.session.design_token();
+    app.now = 0.11;
+    crate::plugin_events::tick_on(&mut app, &ctx, false);
+    assert!(app.plugins.events.take_due(0.11).is_none(), "the notification left the queue");
+    app.now = 0.12;
+    crate::plugin_events::tick_on(&mut app, &ctx, false);
+    assert!(app.plugins.events.take_due(10.0).is_none(), "the answer was taken, nothing to retry");
+    for step in 1..=20 {
+        app.now = 0.12 + f64::from(step) * 0.05;
+        crate::plugin_events::tick_on(&mut app, &ctx, false);
+        assert!(app.plugins.events.take_due(10.0).is_none(), "nothing comes due again at rest ({step})");
+    }
+    assert_eq!(app.session.design_token(), token);
+    app.run("document.metadata.set", json!({"key":"description","value":"An edit"})).unwrap();
+    app.now = 2.0;
+    crate::plugin_events::observe(&mut app);
+    assert_eq!(app.plugins.events.take_due(2.11), Some(Some(app.session.design_token())), "a later edit still notifies");
+}
+
 #[test]
 fn design_notifications_retry_a_disconnected_worker_after_the_interval() {
     let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), Default::default());
