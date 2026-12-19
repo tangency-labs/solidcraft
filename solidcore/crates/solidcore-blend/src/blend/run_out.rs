@@ -17,8 +17,9 @@
 //! their sections' reaches of each other get no plan: their prisms would cut into each other's
 //! band, which the blend executives settle and the prisms do not. Two edges on one line between
 //! faces in the same two planes, at one size, carry one prism and are planned
-//! (tangency-labs/solidcraft#12316); where their pieces of it meet, the application finds the
-//! second's band already cut and refuses.
+//! (tangency-labs/solidcraft#12316). One connected piece can cover several picked spans.
+//! A bore or a rib can also connect the piece to an unpicked span. Keep the extension
+//! on a side only if that span remains sharp ([`RunOut::stopped_extent`]).
 //!
 //! [`plan_past_swallowed_edges`] plans a convex chain whose mitred bands swallow a short edge of
 //! it, the prisms cut together from the part as it was ([`RunOut::cut_together`]): the mitre of
@@ -32,7 +33,7 @@
 //! tangency-labs/solidcraft#22821).
 
 use crate::blend::carried_face::{face_normal_at, plane_normal};
-use crate::blend::straight_wedge::{straight_wedge, StraightWedge};
+use crate::blend::straight_wedge::{straight_along, straight_wedge, StraightWedge};
 use crate::error::SolidError;
 use crate::eval::Frame;
 use crate::geom::tol::{brep_approx_tol_3d, brep_zone_tol_3d, SmallTopoType};
@@ -89,7 +90,10 @@ pub enum RunOutSection {
     },
 }
 
-/// One edge's run-out.
+/// One edge's run-out. Obtain it from [`plan`] or [`plan_past_narrow_ends`]:
+/// the end limits depend on both the body's edges and the full selection.
+/// The private limits prevent construction by struct literal or struct update.
+/// Call the planner again when the selection or the body changes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RunOut {
     /// The section's plane's origin: the edge's start.
@@ -101,12 +105,14 @@ pub struct RunOut {
     pub y: Vec3,
     /// The section.
     pub section: RunOutSection,
-    /// Where the prism starts along x × y from the origin: before the edge's start by more
-    /// than the part's size.
+    /// Start of the full prism along x × y from the origin, before the part.
     pub from: f64,
-    /// Where the prism ends along x × y from the origin: past the edge's end by more than the
-    /// part's size.
+    /// End of the full prism along x × y from the origin, past the part.
     pub to: f64,
+    /// Each end of the picked group and the first span to keep sharp beyond it.
+    stops: [Option<Stop>; 2],
+    /// Whether a preceding pick can carry the same section through to this edge.
+    pub shared: bool,
     /// A point within the section at the edge's middle, halfway from the edge to the blend's
     /// face: the pieces holding it are the blend's.
     pub inside: Point3,
@@ -384,7 +390,18 @@ pub fn plan_past_swallowed_edges(
             }
         }
     }
-    for p in &mut plans {
+    for ((p, w), &section) in plans.iter_mut().zip(&wedges).zip(each) {
+        // The chain exemption above allows different sections even on
+        // one line. Each must leave the other's span for its own cut.
+        let group: Vec<_> = wedges
+            .iter()
+            .zip(each)
+            .filter_map(|(other, &d)| {
+                let apart = line_distance(w.start, w.along, other.start, other.along);
+                one_prism([w, other], [section, d], apart, tolerance).then_some(*other)
+            })
+            .collect();
+        bound_run(k, b, &group, w, p)?;
         p.cut_together = true;
     }
     Ok(Some(plans))
@@ -521,7 +538,178 @@ fn plan_ending(
             }
         }
     }
+    for (p, w) in plans.iter_mut().zip(&wedges) {
+        bound_run(k, b, &wedges, w, p)?;
+    }
     Ok(Some(plans))
+}
+
+/// Where to end the prism if its connected piece removes the next straight edge.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Stop {
+    end: f64,
+    keep: [f64; 2],
+}
+
+#[derive(Clone, Copy)]
+enum Span {
+    /// An uncertain straight edge must still limit a cut.
+    Obstacle,
+    /// Sharing a cut or proving an edge survived needs the whole curve.
+    Certified,
+}
+
+/// An edge on the line in increasing order of distance along it. A rib may
+/// rule the edge out as a [`straight_wedge`] without taking it off the line.
+fn line_span(
+    need: Span,
+    k: &Kernel,
+    b: &Brep,
+    e: EdgeId,
+    origin: Point3,
+    along: Vec3,
+    tol: f64,
+) -> Result<Option<[f64; 2]>> {
+    let (Some(a), Some(z)) = (edge::start_vertex(b, e)?, edge::end_vertex(b, e)?) else {
+        return Ok(None);
+    };
+    let (u, v) = (vertex::point(b, a)? - origin, vertex::point(b, z)? - origin);
+    if u == v || !(u.cross(along).length() <= tol && v.cross(along).length() <= tol) {
+        return Ok(None);
+    }
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(None);
+    };
+    k.check_cancelled("run_out")?;
+    let on_line = straight_along(curve, origin, along, tol)?
+        || (matches!(need, Span::Obstacle) && curve.is_linear(k, tol, false)?.linear);
+    if !on_line {
+        return Ok(None);
+    }
+    let (a, z) = (u.dot(along), v.dot(along));
+    Ok(Some([a.min(z), a.max(z)]))
+}
+
+/// A bore or rib can split one straight edge into several. Find the first
+/// unpicked span on either side, then all picks between them. Those picks
+/// carry one section ([`one_prism`]), in either direction and any pick order.
+fn bound_run(
+    k: &Kernel,
+    b: &Brep,
+    wedges: &[StraightWedge],
+    w: &StraightWedge,
+    p: &mut RunOut,
+) -> Result<()> {
+    let length = (w.end - w.start).length();
+    let mut before = p.from;
+    let mut after = p.to;
+    for e in b.edge_list().to_vec() {
+        if wedges.iter().any(|q| q.edge == e) {
+            continue;
+        }
+        let Some([a, z]) = line_span(Span::Obstacle, k, b, e, w.start, w.along, p.tolerance)?
+        else {
+            continue;
+        };
+        if z <= p.tolerance && z > before {
+            before = z;
+            p.stops[0] = Some(Stop {
+                end: 0.0,
+                keep: [a, z],
+            });
+        } else if a >= length - p.tolerance && a < after {
+            after = a;
+            p.stops[1] = Some(Stop {
+                end: length,
+                keep: [a, z],
+            });
+        }
+    }
+    let mut earlier = true;
+    for q in wedges {
+        if q.edge == w.edge {
+            earlier = false;
+            continue;
+        }
+        let Some([a, z]) = line_span(Span::Certified, k, b, q.edge, w.start, w.along, p.tolerance)?
+        else {
+            continue;
+        };
+        let mid = 0.5 * (a + z);
+        if before < mid && mid < after {
+            p.shared |= earlier;
+            if let Some(stop) = &mut p.stops[0] {
+                stop.end = stop.end.min(a);
+            }
+            if let Some(stop) = &mut p.stops[1] {
+                stop.end = stop.end.max(z);
+            }
+        }
+    }
+    Ok(())
+}
+
+impl RunOut {
+    /// Whether a straight edge could be lost to this run.
+    #[must_use]
+    pub fn has_stops(&self) -> bool {
+        self.stops.iter().any(Option::is_some)
+    }
+
+    /// The section's interior point carried to the plane at `end` along the
+    /// edge. On a stopped run this identifies the flat face the prism made.
+    #[must_use]
+    pub fn end_point(&self, end: f64) -> Point3 {
+        let along = self.x.cross(self.y);
+        let mid = (self.inside - self.origin).dot(along);
+        self.inside + along * (end - mid)
+    }
+
+    /// The shorter prism extent if the run has taken part of a protected span.
+    /// Check the full straight edges: the candidate may cover only one end.
+    /// A disconnected piece in a groove leaves the far edge intact, so the
+    /// blend can run past the pick and end naturally on the wall.
+    ///
+    /// # Errors
+    /// The kernel's errors reading the edges of the result.
+    pub fn stopped_extent(&self, k: &Kernel, b: &Brep) -> Result<Option<[f64; 2]>> {
+        let along = self.x.cross(self.y);
+        let mut spans = Vec::new();
+        for e in b.edge_list().to_vec() {
+            if let Some(span) =
+                line_span(Span::Certified, k, b, e, self.origin, along, self.tolerance)?
+            {
+                spans.push(span);
+            }
+        }
+        // A cut may insert vertices without removing any of the edge. Walk
+        // the pieces in line order. Only the original ends get the tolerance:
+        // consecutive pieces share a vertex, so no interior gap is bridged.
+        spans.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+        let lost = |stop: &Stop| {
+            let [u, v] = stop.keep;
+            let mut through = u + self.tolerance;
+            for &[a, z] in &spans {
+                if a > through {
+                    break;
+                }
+                if z >= v - self.tolerance {
+                    return false;
+                }
+                through = through.max(z);
+            }
+            true
+        };
+        let [lo, hi] = self.stops.map(|stop| stop.filter(lost));
+        Ok(if lo.is_none() && hi.is_none() {
+            None
+        } else {
+            Some([
+                lo.map_or(self.from, |s| s.end),
+                hi.map_or(self.to, |s| s.end),
+            ])
+        })
+    }
 }
 
 /// Whether two wedges blended `d` carry one prism: their edges lie on one line (`apart` the
@@ -625,6 +813,8 @@ fn one(w: &StraightWedge, kind: RunOutKind, d: f64, size: f64, tolerance: f64) -
         section,
         from: -past,
         to: length + past,
+        stops: [None, None],
+        shared: false,
         inside: mid + bisector * (face_at / 2.0),
         face_point: mid + bisector * face_at,
         concave: w.concave,
@@ -1023,6 +1213,38 @@ mod tests {
             .ok_or_else(|| SolidError::invalid_input("test", "no wedge"))?;
         let i = usize::from(w.normals[0].z < 0.5);
         Ok((w, w.faces[i], w.into[i]))
+    }
+
+    /// A short excursion between the samples of `is_linear` does not cover the line.
+    #[test]
+    fn straight_span_requires_the_whole_curve() -> Result<()> {
+        use crate::curve::curve::Curve;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_basic::Curve as NurbCurve;
+        use crate::nurbs::math::{CPoint, NOW};
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 18.0, 10.0, 10.0)?;
+        let (w, _, _) = top_front(&k, &mut b)?;
+        let span = |b: &Brep| line_span(Span::Certified, &k, b, w.edge, w.start, w.along, 1e-9);
+        assert!(span(&b)?.is_some());
+        for height in [0.0, 0.01] {
+            let controls = [0.0, 0.4, 0.415, 0.43, 1.0]
+                .into_iter()
+                .enumerate()
+                .map(|(i, t)| {
+                    let p = w.start + (w.end - w.start) * t;
+                    CPoint::new(p.x, if i == 2 { height } else { 0.0 }, p.z, NOW)
+                })
+                .collect();
+            let knots = vec![0.0, 0.0, 0.4, 0.415, 0.43, 1.0, 1.0];
+            let spline = NurbCurve::new(controls, 1, knots).unwrap();
+            let curve = Curve::from(BSplineCurve::from_nurb(spline, 3, false));
+            b.edge_mut(w.edge)?.interval = curve.natural_interval();
+            b.edge_mut(w.edge)?.curve = Some(curve);
+            assert_eq!(span(&b)?.is_some(), height == 0.0, "bend {height}");
+            assert!(line_span(Span::Obstacle, &k, &b, w.edge, w.start, w.along, 1e-9)?.is_some());
+        }
+        Ok(())
     }
 
     /// The contact line 1 mm in from an 18 mm box's top front edge, from x = 1 to x = 17, is

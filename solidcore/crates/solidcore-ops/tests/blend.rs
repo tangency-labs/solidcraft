@@ -7029,6 +7029,233 @@ fn collinear_edges_share_a_run_out_only_as_one_prism() {
     assert_eq!(planned(&tilted, &[l, r], &[0.5, 0.5]), None);
 }
 
+/// A shelf at z = 12 meets a wall at x = 25. An optional rib crosses its foot
+/// from y = 7 to 11. Each 30° bore of radius 3 cuts the shelf in an ellipse
+/// reaching 1.35 past the foot, between the two round sizes tested below.
+fn bored_step(rib: bool, ports: &[f64]) -> Body {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp::{Subtract, Union};
+    let b = make_box([0.0; 3], [60.0, 40.0, 30.0]).unwrap();
+    let step = make_box([25.0, -1.0, 12.0], [36.0, 42.0, 19.0]).unwrap();
+    let mut b = boolean(b, step, Subtract).unwrap().unwrap();
+    if rib {
+        let across = make_box([24.0, 7.0, 11.0], [23.0, 4.0, 10.0]).unwrap();
+        b = boolean(b, across, Union).unwrap().unwrap();
+    }
+    for &y in ports {
+        let bore = make_cylinder([0.0; 3], 3.0, 75.0).unwrap();
+        let (s, c) = (0.5, 0.75_f64.sqrt());
+        let x = 25.0 + 1.35 - 3.0 / c;
+        bore.transform(&[
+            [-c, 0.0, -s, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [s, 0.0, -c, 0.0],
+            [x - 24.0 * s / c, y, 36.0, 1.0],
+        ])
+        .unwrap();
+        b = boolean(b, bore, Subtract).unwrap().unwrap();
+    }
+    b
+}
+
+/// Half the chord at x = 25. The ellipse's x radius is 3 / cos(30°).
+fn bore_half_crossing() -> f64 {
+    3.0 * (1.0 - (1.0 - 0.45 * 0.75_f64.sqrt()).powi(2)).sqrt()
+}
+
+/// The prism used above the bore's reach used to bridge the bore and the rib.
+/// A point 0.2 off each face lies in either round and outside a sharp corner.
+#[test]
+fn a_round_run_out_leaves_the_unpicked_spans_of_its_line_sharp() {
+    use solidcore_ops::PointClass::{Inside, Outside};
+    all_fixes();
+    let cases = [
+        (true, 34.0, [Outside, Outside, Inside]),
+        (false, 6.0, [Inside, Inside, Outside]),
+    ];
+    for (rib, pick, expect) in cases {
+        for (r, past) in [(1.3499, Inside), (1.5, Outside)] {
+            let b = bored_step(rib, &[20.0]);
+            let e = edge_at(&b, [25.0, pick, 12.0]);
+            blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled).unwrap();
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "rib={rib} r={r}"
+            );
+            let at = |y: f64| b.classify_point([25.2, y, 12.2]).unwrap();
+            assert_eq!(
+                [at(3.0), at(15.0), at(34.0)],
+                expect,
+                "rib={rib} pick={pick} r={r}"
+            );
+            if !rib {
+                // At x = 25.2 and z = 12.2 the bore starts at y ≈ 17.86.
+                // The smaller round runs past the foot's end (17.62) to
+                // the wall. The wider one would bridge the gap.
+                assert_eq!(at(17.75), past, "r={r}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_run_out_accepts_a_split_protected_span_but_not_a_gap() {
+    use solidcore::blend::run_out::{plan, RunOutKind};
+    use solidcore_ops::trim::split_edges_at;
+    all_fixes();
+    let b = bored_step(false, &[20.]);
+    let pick = edge_at(&b, [25., 6., 12.]);
+    let keep = edge_at(&b, [25., 33., 12.]);
+    let (k, mut solid) = kernel_copy(&b);
+    let edge = solid.edge_list()[pick];
+    let plans = plan(&k, &mut solid, &[edge], RunOutKind::Round, &[1.3499])
+        .unwrap()
+        .unwrap();
+    let p = &plans[0];
+    assert!(p.has_stops());
+    let lost = |body: &Body| {
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        let (k, solid) = kernel_copy(body);
+        p.stopped_extent(&k, &solid).unwrap().is_some()
+    };
+    // A second bore removes part of the unpicked edge. Splitting it adds only a vertex.
+    assert!(!lost(&b));
+    assert!(lost(&bored_step(false, &[20., 33.])));
+    let (cut, _) = split_edges_at(&b, &b.own_order(), &[(keep, [25., 33., 12.])])
+        .unwrap()
+        .unwrap();
+    assert!(
+        !lost(&cut),
+        "a vertex alone did not remove the protected span"
+    );
+}
+
+/// With a bore at each end, check the two stops on the built solid one
+/// micron to either side. Picking both outside spans leaves the middle sharp.
+#[test]
+fn a_round_between_two_bores_stops_at_both_picked_ends() {
+    use solidcore_ops::PointClass::{Inside, Outside};
+    all_fixes();
+    let b = bored_step(false, &[12.0, 28.0]);
+    let e = edge_at(&b, [25.0, 20.0, 12.0]);
+    let made = blend(&b, Blend::Round, &[e], &[1.5], &[], Corners::Filled)
+        .unwrap()
+        .made;
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let at = |y| b.classify_point([25.2, y, 12.2]).unwrap();
+    let a = 12.0 + bore_half_crossing();
+    let z = 28.0 - bore_half_crossing();
+    assert_eq!([at(5.0), at(20.0), at(35.0)], [Outside, Inside, Outside]);
+    assert_eq!([at(a - 0.001), at(a + 0.001)], [Outside, Inside]);
+    assert_eq!([at(z - 0.001), at(z + 0.001)], [Inside, Outside]);
+
+    // The arc and both planar ends are new faces, in native face order.
+    let (k, mut solid) = kernel_copy(&b);
+    let faces = solid.face_list().to_vec();
+    let d = 1.5 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    for pt in [
+        Vec3::new(25.2, a, 12.2),
+        Vec3::new(25.2, z, 12.2),
+        Vec3::new(25.0 + d, 20.0, 12.0 + d),
+    ] {
+        assert!(
+            made.iter()
+                .any(|&i| solidcore::query::face::p1::point_on_face(
+                    &k, &mut solid, faces[i], pt, 1e-9,
+                )
+                .unwrap()
+                .is_some()),
+            "no face in {made:?} holds {pt:?}"
+        );
+    }
+    assert_eq!(made.len(), 3);
+
+    let b = bored_step(false, &[12.0, 28.0]);
+    let ends = [5.0, 35.0].map(|y| edge_at(&b, [25.0, y, 12.0]));
+    blend(&b, Blend::Round, &ends, &[1.5], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b.classify_point([25.2, 20.0, 12.2]).unwrap(), Outside);
+}
+
+/// The bore at x = 25.3 cuts the middle out of the flat end of the round.
+/// At x = 24.7 it leaves the whole end. A second bore can split that end
+/// in two. The round must report the band and every surviving end face.
+#[test]
+fn a_stopped_round_reports_each_piece_of_its_end() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp::Subtract;
+    use solidcore_ops::PointClass::{Inside, Outside};
+    all_fixes();
+    // Where a unit bore, 0.3 off the wall, cuts the edge at x = 25.
+    let stop = 20.0 - (1.0_f64 - 0.3 * 0.3).sqrt();
+    let d = 1.5 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    for (x, split) in [(24.7, false), (25.3, false), (24.7, true)] {
+        let bore = make_cylinder([x, 20.0, -1.0], 1.0, 32.0).unwrap();
+        let mut b = boolean(bored_step(false, &[]), bore, Subtract)
+            .unwrap()
+            .unwrap();
+        if split {
+            let port = make_cylinder([25.75, stop, -1.0], 0.15, 32.0).unwrap();
+            b = boolean(b, port, Subtract).unwrap().unwrap();
+        }
+        let e = edge_at(&b, [25.0, 6.0, 12.0]);
+        let made = blend(&b, Blend::Round, &[e], &[1.5], &[], Corners::Filled)
+            .unwrap()
+            .made;
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let (k, mut solid) = kernel_copy(&b);
+        let faces = solid.face_list().to_vec();
+        let mut holder = |pt| {
+            let mut hits = (0..faces.len()).filter(|&i| {
+                solidcore::query::face::p1::point_on_face(&k, &mut solid, faces[i], pt, 1e-9)
+                    .unwrap()
+                    .is_some()
+            });
+            let face = hits.next().expect("point on a face");
+            assert!(hits.next().is_none());
+            face
+        };
+        let mut expected = vec![holder(Vec3::new(25.0 + d, 6.0, 12.0 + d))];
+        let ends: &[(f64, f64)] = if split {
+            &[(25.32, 12.25), (26.1, 12.025)]
+        } else {
+            &[(25.8, 12.06)]
+        };
+        for &(u, z) in ends {
+            let at = |y| b.classify_point([u, y, z]).unwrap();
+            assert_eq!([at(stop - 0.001), at(stop + 0.001)], [Inside, Outside]);
+            expected.push(holder(Vec3::new(u, stop, z)));
+        }
+        expected.sort_unstable();
+        assert_eq!(made, expected, "x={x} split={split}");
+    }
+}
+
+/// An intentional through selection carries the round through in either order.
+#[test]
+fn a_round_picked_either_side_of_a_bore_builds_alike_in_either_order() {
+    all_fixes();
+    let picks = [[25.0, 6.0, 12.0], [25.0, 34.0, 12.0]];
+    for r in [1.3499, 1.5] {
+        let mut volumes = Vec::new();
+        for order in [[0, 1], [1, 0]] {
+            let b = bored_step(false, &[20.0]);
+            let edges: Vec<usize> = order.iter().map(|&i| edge_at(&b, picks[i])).collect();
+            blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{order:?}");
+            for y in [3.0, 15.0, 34.0] {
+                assert_eq!(
+                    b.classify_point([25.2, y, 12.2]).unwrap(),
+                    solidcore_ops::PointClass::Inside,
+                    "{order:?} y={y}"
+                );
+            }
+            volumes.push(volume(&b));
+        }
+        assert!(rel(volumes[0], volumes[1]) < 1e-9, "r={r} {volumes:?}");
+    }
+}
+
 /// The kernel rig's fix set (SolidCraft's preset, `solidcraft_fixes.rs`), as the rig runs its
 /// entries.
 fn rig_fixes() {
