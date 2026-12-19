@@ -1,1 +1,0 @@
-offset: the exact-round check rounds an offset quadric's terms at the size of the numbers they come from, so Move Face and Offset Face can put back a round on a long slanted cylinder that was refused (#31194)
