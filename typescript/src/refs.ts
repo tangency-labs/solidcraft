@@ -107,8 +107,8 @@ type AssemblyStep = { command: "component.create" | "solid.box" | "component.act
 
 /** Resolve the whole graph before dispatch. Ports and aliases never become native names. */
 export function assemblySteps(root: Node, angle: (v: unknown, field: string) => number | string): AssemblyStep[] {
-  if (root.tag !== "assembly" || Object.keys(root.props).some(k => k !== "id") || root.children.length > 64)
-    throw new TypeError("expected an assembly id and up to 64 component or revolute elements");
+  if (root.tag !== "assembly" || Object.keys(root.props).some(k => k !== "id"))
+    throw new TypeError("expected an assembly with only an id");
   const definitions = new Map<string, { source: Descriptor; grounded: boolean }>();
   const bindings = new Map<object, string>();
   const steps: AssemblyStep[] = [];
@@ -162,6 +162,5 @@ export function assemblySteps(root: Node, angle: (v: unknown, field: string) => 
     const value = node.props.angle === undefined ? 0 : angle(node.props.angle, location(node,"angle"));
     steps.push({ command:"joint.create", params:{ name:node.props.id, type:"revolute", a:side("parent"), b:side("child"), flip:true, value }, node });
   }
-  if (steps.length > 64) throw new TypeError("assembly exceeds 64 native steps");
   return steps;
 }

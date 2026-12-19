@@ -60,7 +60,7 @@ test("component references reject dangling, mismatched and multiply bound tokens
   await expect(invalid("arm.hip",false,true)).rejects.toThrow("ref and source differ");
   await expect(invalid("arm.body")).rejects.toThrow("expected a joint frame");
   await expect(invalid("removed.hip")).rejects.toThrow("unresolved");
-  expect(Object.hasOwn(nativeFields,"joint.create")).toBe(false);
+  expect(Object.hasOwn(nativeFields,"joint.create")).toBe(true);
 });
 
 test("profile IDs resolve to names and section heights stay symbolic", async () => {
@@ -78,13 +78,45 @@ test("native commands use pinned fields and preserve symbolic values inside vect
   expect(sent[1]!.params.position).toEqual([0,0,"thickness"]);
   expect(sent[3]!.params.count).toBe("qty");
   expect(sent).toEqual(await commands(flange, { thickness:10, qty:5 }));
-  expect(Object.keys(nativeFields)).toHaveLength(242);
+  for (const id of ["frame.member","sheet.manage_rules","joint.motion_link","motion.study","solid.fillet","sketch.constraint.fix"])
+    expect(Object.hasOwn(nativeFields,id)).toBe(true);
   expect(Object.hasOwn(nativeFields,"component.insert_design")).toBe(false);
   expect(Object.hasOwn(nativeFields,"component.activate")).toBe(true);
   const params = defineParams({});
   // @ts-expect-error The profile cannot write files.
   const write = native({ id:"oops", command:"file.save", params:{path:"bad.sc"} });
   await expect(commands({params, default:model(params, () => part({id:"p"}, write))})).rejects.toThrow("allowlist");
+});
+
+test("native command fields agree with the generated CLI contracts", async () => {
+  // The allowlist stays explicit. A new CLI command should never become available by accident.
+  const ts = await import("typescript");
+  const source = await Bun.file(new URL("../src/generated/commands.ts", import.meta.url)).text();
+  const file = ts.createSourceFile("commands.ts", source, ts.ScriptTarget.Latest);
+  const commands = file.statements.filter(ts.isInterfaceDeclaration).find(i => i.name.text === "CommandParams")!;
+  const keys = new Map(commands.members.filter(ts.isPropertySignature)
+    .filter(p => ts.isStringLiteral(p.name)).map(p => [(p.name as import("typescript").StringLiteral).text, p.type!]));
+  for (const [id, fields] of Object.entries(nativeFields)) {
+    const type = keys.get(id)!;
+    // The generated type for an empty schema is Record<string, unknown>.
+    const names = ts.isTypeLiteralNode(type) ? type.members.filter(ts.isPropertySignature)
+      .map(p => (p.questionToken ? "" : "!") + p.name.getText(file)) : [];
+    expect({ id, fields: fields.split(" ").filter(Boolean).sort() }).toEqual({ id, fields: names.sort() });
+  }
+});
+
+test("a large native program validates every command before dispatch", async () => {
+  const params = defineParams({});
+  const steps = Array.from({length: 4096}, (_, i) =>
+    native({id:"p"+i,command:"solid.box",params:{length:10,width:10,height:1,body_name:"b"+i}}));
+  const mod = {params, default:model(params, () => part({id:"p"}, ...steps))};
+  const sent = await commands(mod);
+  expect(sent).toHaveLength(steps.length);
+  expect(sent.at(-1)!.params.body_name).toBe("b4095");
+  // @ts-expect-error Source cannot choose a design to open.
+  steps.push(native({id:"late", command:"doc.open",params:{path:"bad.sc"}}));
+  const session = {run: async () => { throw new Error("unexpected dispatch"); }} as unknown as Session;
+  await expect(new Compiler(session,params).document(link(mod).nodes)).rejects.toThrow("allowlist");
 });
 
 test("functional profile operations require finished sketches and literal points", async () => {

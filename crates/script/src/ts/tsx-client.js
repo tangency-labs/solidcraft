@@ -116,8 +116,7 @@ async function compilePlate(params, bindings, draw, sourceIds, overrides, assets
     commands.push({ command:"parameters.add", params:{name,...paramExpression(spec,linked.values[name]), ...(comment ? {comment} : {})} });
   }
   const compiler = new Compiler({ run(command,params) {
-    if (!Object.hasOwn(nativeFields, command) && !(command === "component.insert_design" && Object.values(assets).includes(params.path)) &&
-        !(command === "joint.create" && params.type === "revolute" && linked.nodes[0].children.some(n => n.tag === "revolute")))
+    if (!Object.hasOwn(nativeFields, command) && !(command === "component.insert_design" && Object.values(assets).includes(params.path)))
       throw new TypeError("unsupported command " + command);
     commands.push({command,params});
   } },params);

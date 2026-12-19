@@ -21,7 +21,7 @@ fn main() -> std::process::ExitCode {
 
 #[cfg(not(any(all(target_os = "windows", target_arch = "x86"), target_os = "freebsd")))]
 fn run() -> Result<(), Box<dyn std::error::Error>> {
-    use craft_script::{Run, ts::tsx};
+    use craft_script::ts::history;
     use serde_json::{Value, json};
     use std::{
         env, fs,
@@ -31,8 +31,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         thread,
     };
     let mut args = env::args().skip(1);
-    let file = args.next().ok_or("usage: solidcraft-tsx plate.tsx|- [--param name=number] [--asset name=trusted.sc] [--out design.sc]")?;
+    let file =
+        args.next().ok_or("usage: solidcraft-tsx plate.tsx|- [--history] [--param name=number] [--asset name=trusted.sc] [--out design.sc]")?;
     let mut out = None;
+    let mut static_history = false;
     let mut assets = std::collections::BTreeMap::new();
     let mut values = json!({});
     // The existing desktop driver supplies no optional arguments. A host can
@@ -46,12 +48,18 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = args.chain(grant.into_iter().flat_map(|binding| ["--asset".to_string(), binding]));
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--history" => static_history = true,
             "--asset" => {
                 let binding = args.next().ok_or("expected name=trusted.sc")?;
                 let (key, value) = binding.split_once('=').ok_or("expected name=trusted.sc")?;
                 let path = std::path::absolute(value)?;
-                if !path.is_file() || path.extension().is_none_or(|ext| ext != "sc") {
-                    return Err("assets must be existing .sc files".into());
+                if !path.is_file()
+                    || !path
+                        .extension()
+                        .and_then(|ext| ext.to_str())
+                        .is_some_and(|ext| ["sc", "scprt", "scasm"].iter().any(|s| ext.eq_ignore_ascii_case(s)))
+                {
+                    return Err("assets must be existing native .sc, .scprt or .scasm designs".into());
                 }
                 if assets.insert(key.to_owned(), path.to_str().ok_or("invalid asset path")?.to_owned()).is_some() {
                     return Err(format!("duplicate asset {key}").into());
@@ -81,10 +89,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     let reader: Box<dyn Read> = if file == "-" { Box::new(std::io::stdin()) } else { Box::new(fs::File::open(&file)?) };
-    reader.take(tsx::MAX_BYTES as u64 + 1).read_to_string(&mut src)?;
+    reader.take(history::MAX_BYTES as u64 + 1).read_to_string(&mut src)?;
     let mut recipe = thread::Builder::new()
         .stack_size(16 << 20)
-        .spawn(move || tsx::compile_with_assets(&src, &values, &assets, &Run::new()))?
+        .spawn(move || recipe(src, static_history, &values, &assets))?
         .join()
         .map_err(|_| "TSX worker failed")?
         .map_err(|e| format!("{file}: {e}"))?;
@@ -96,8 +104,12 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         // Keep the final basename (the native document name) but never ask
         // SolidCraft to save over a previous design or reuse its cache.
         let dir = path.with_file_name(format!(".solidcraft-tsx-{}", std::process::id()));
-        let assembly = recipe["nodes"][0]["tag"] == "assembly";
-        let linked = recipe["commands"].as_array().is_some_and(|steps| steps.iter().any(|step| step["command"] == "component.insert_design"));
+        let linked = recipe["commands"].as_array().is_some_and(|steps| {
+            steps.iter().any(|step| {
+                step["command"] == "component.insert_design"
+                    || (step["command"] == "code.apply" && step["params"]["assets"].as_object().is_some_and(|m| !m.is_empty()))
+            })
+        });
         // Linked designs use paths relative to the folder of the saved design.
         let temp = if linked {
             // Save as e.g. bench.sc.sc, so its root display name is bench.sc.
@@ -141,9 +153,7 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         }
         let measured: Value = serde_json::from_slice(&result.stdout)?;
         if !measured["timeline"].as_array().is_some_and(|rows| rows.iter().all(|r| r["error"].is_null()))
-            || !measured["bodies"]
-                .as_array()
-                .is_some_and(|b| !b.is_empty() && (assembly || b.len() == 1) && b.iter().all(|v| v["volume_mm3"].as_f64().is_some_and(|n| n > 0.0)))
+            || !measured["bodies"].as_array().is_some_and(|b| !b.is_empty() && b.iter().all(|v| v["volume_mm3"].as_f64().is_some_and(|n| n > 0.0)))
         {
             return Err("saved design failed to rebuild to measurable bodies".into());
         }
@@ -154,6 +164,51 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     serde_json::to_writer_pretty(std::io::stdout().lock(), &recipe)?;
     Ok(())
+}
+
+// A History document is a single data command. Only host-provided CLI bindings
+// may carry paths. The engine checks the named parts, their digests and the
+// resulting feature graph on a fresh session before saving anything.
+#[cfg(not(any(all(target_os = "windows", target_arch = "x86"), target_os = "freebsd")))]
+fn recipe(
+    source: String,
+    history: bool,
+    overrides: &serde_json::Value,
+    assets: &std::collections::BTreeMap<String, String>,
+) -> Result<serde_json::Value, String> {
+    use craft_script::{
+        Run,
+        ts::{history, tsx},
+    };
+    let mut lines = source.lines();
+    let canonical = lines.next() == Some("/** @jsxImportSource solidcraft */")
+        && lines.next() == Some("export default (")
+        && lines.next().is_some_and(|line| line.starts_with("  <history "));
+    if !history && !canonical {
+        return tsx::compile_with_assets(&source, overrides, assets, &Run::new());
+    }
+    if !overrides.as_object().is_some_and(|m| m.is_empty()) {
+        return Err("Edit the History parameter expression in source instead of passing --param".into());
+    }
+    for (key, value) in assets {
+        let file = std::path::Path::new(value);
+        if !file.is_absolute()
+            || file.file_name().and_then(|x| x.to_str()) != Some(key.as_str())
+            || !file.extension().and_then(|x| x.to_str()).is_some_and(|x| x.eq_ignore_ascii_case("sc") || x.eq_ignore_ascii_case("scprt"))
+        {
+            return Err(format!("Bind {key} to a native .sc or .scprt part of the same name"));
+        }
+    }
+    let doc = history::parse(&source)?;
+    if let Some(links) = doc.document["links"].as_object() {
+        for link in links.values() {
+            let key = link["path"].as_str().ok_or("History link lacks a file name")?;
+            if !assets.contains_key(key) {
+                return Err(format!("Missing --asset binding for {key}"));
+            }
+        }
+    }
+    Ok(serde_json::json!({"commands":[{"command":"code.apply","params":{"source":source,"assets":assets}}]}))
 }
 
 /// A successful eval alone also accepts plain JSON or a design with a stale cache.
@@ -185,6 +240,35 @@ fn check_cache(reader: impl std::io::Read + std::io::Seek) -> Result<(), Box<dyn
 }
 #[cfg(test)]
 mod tests {
+    #[cfg(not(any(all(target_os = "windows", target_arch = "x86"), target_os = "freebsd")))]
+    #[test]
+    fn history_is_static_and_only_binds_explicit_native_parts() {
+        use super::recipe;
+        use std::collections::BTreeMap;
+        let doc = json!({"format":"solidcraft/96","units":"mm","params":[],"features":[],"links":{"1":{"path":"Part.scprt"}}});
+        let text = craft_script::ts::history::emit(&doc).unwrap();
+        let empty = BTreeMap::new();
+        let path = std::path::absolute("Part.scprt").unwrap().to_string_lossy().into_owned();
+        let grant = BTreeMap::from([("Part.scprt".into(), path.clone())]);
+        let build = |s, assets: &BTreeMap<String, String>| recipe(s, false, &json!({}), assets);
+        let got = build(text.clone(), &grant).unwrap();
+        assert_eq!(got["commands"], json!([{"command":"code.apply","params":{"source":text,"assets":{"Part.scprt":path}}}]));
+        assert!(build(text.clone(), &empty).unwrap_err().contains("Missing --asset"));
+        assert!(build(text.replace("Part.scprt", "../Part.scprt"), &grant).is_err());
+        assert!(build(text.replace("<history ", "<history extra={alert(1)} "), &grant).is_err());
+        assert!(recipe(text.clone(), true, &json!({"v":1}), &grant).is_err());
+        assert!(recipe(text.clone(), true, &json!({}), &BTreeMap::from([("Part.scprt".into(), "Part.scprt".into())])).is_err());
+        assert!(
+            recipe(
+                text.replace("Part.scprt", "Part.scasm"),
+                true,
+                &json!({}),
+                &BTreeMap::from([("Part.scasm".into(), path.replace("scprt", "scasm"))])
+            )
+            .is_err()
+        );
+    }
+
     use super::check_cache;
     use serde_json::json;
     use sha2::{Digest, Sha256};

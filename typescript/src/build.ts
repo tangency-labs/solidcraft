@@ -13,7 +13,7 @@ export interface BuildOptions {
   out: string;
   /** Parameter values instead of the defaults. */
   params?: Record<string, unknown>;
-  /** Named local .sc designs selected by the host for linkedDesign elements. */
+  /** Named local .sc, .scprt or .scasm designs selected by the host for linkedDesign elements. */
   assets?: Record<string, string>;
   cli?: string;
   /** Reopen the saved file and check it rebuilds to the same bodies (default true). */
@@ -44,7 +44,7 @@ export async function build(mod: Module, opts: BuildOptions): Promise<BuildResul
   mkdirSync(dirname(out), { recursive: true });
   const assets = new Map(Object.entries(opts.assets ?? {}).map(([key, file]) => {
     const path = realpathSync(file);
-    if (!/^[A-Za-z][A-Za-z0-9_-]{0,127}$/.test(key) || !path.endsWith(".sc") || !statSync(path).isFile() ||
+    if (!/^[A-Za-z][A-Za-z0-9_-]{0,127}$/.test(key) || !/\.(sc|scprt|scasm)$/i.test(path) || !statSync(path).isFile() ||
         path.toLowerCase() === out.toLowerCase()) throw new Error(`invalid design asset ${key}`);
     return [key, path] as const;
   }));

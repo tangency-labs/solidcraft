@@ -18,12 +18,24 @@ For trusted standalone scripts the typed `Session.run` API remains available.
 
 For direct native modeling parameters see [parity-flange.tsx](examples/parity-flange.tsx).
 Use a part with only an ID, then a list of `<native id command params />` elements
-or `native({ id, command, params })` calls. `nativeFields` lists the 242 admitted
+or `native({ id, command, params })` calls. `nativeFields` lists the admitted
 commands and their fields for CLI 0.67.1. A leading ! denotes a required field.
 These commands use engine names for references and body naming. The client checks
 command IDs, required and unknown fields, and data shape. The engine validates
-the command parameters and geometry. A valid sequence must still form a closed
-body for the embedded executable to save it.
+the command parameters and geometry. A valid sequence must still form one or
+more closed bodies for the embedded executable to save it.
+
+For example, use `sheet.manage_rules` before a `sheet.flange` that names a
+custom rule. A 3D frame path can use `sketch.create3d`, `sketch.line3d`,
+`sketch.constraint.fix`, `sketch.finish` and `frame.member`. Assemblies can
+include `joint.create`, `joint.motion_link` and `motion.study`. Source cannot
+open files, dispatch arbitrary commands or run plugins through `native`.
+Linked designs require an explicit host asset binding.
+
+The command count is unrestricted. The embedded compiler checks syntax depth,
+source and lowered script size (4 MiB each), recipe size (16 MiB), memory,
+operations and elapsed time. Hosts can cancel compilation through `Run`.
+Individual modeling commands still enforce their own input and geometry limits.
 
 Parametric parts written as TSX that build real [SolidCraft](https://solidcraft.io) designs: a `.sc`
 file with the whole history (sketches, extrudes, fillets, holes, patterns) and the parameters, so
@@ -149,9 +161,17 @@ belong to the source and do not replace the engine's component names or IDs.
 [parity-linked.tsx](examples/parity-linked.tsx) uses the first design as a structured
 subassembly twice. Supply the local file explicitly with
 `--asset mounts=mount.sc` or `build(module, { out, assets: { mounts: file } })`.
-The host chooses the path. Only bind trusted native designs. A linkedDesign always
+The host chooses the path. Only bind trusted native `.sc`, `.scprt` or `.scasm` files. A linkedDesign always
 requests structure and reuse. Only literal numeric translations are accepted.
 The functional equivalents are `assembly`, `native` and `linkedDesign`.
+
+The standalone `solidcraft-tsx` reader recognizes the canonical `<history>` header.
+For a manually formatted History document, use `solidcraft-tsx part.tsx --history --out part.sc`.
+This validates literal TSX and sends one `code.apply` command to a fresh CLI session.
+Edit parameters in that source directly. History links need an explicit `--asset`
+for each local part with a matching file name, for example `--asset beam.scprt=parts/beam.scprt`.
+History accepts `.sc` and `.scprt` parts without nested imports. The engine checks
+that the part data still matches the link.
 
 ## Export a plate as editable TSX (experimental)
 

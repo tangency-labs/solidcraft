@@ -208,6 +208,9 @@ impl TsRuntime {
             match written {
                 Ok(Some(s)) => {
                     let text = s.to_string().map_err(|e| internal(e.to_string()))?;
+                    if await_model && text.len() > self.limits.output_bytes {
+                        return Err(ScriptError::Limit { limit: Limit::Output, value: self.limits.output_bytes as u64, call: None });
+                    }
                     serde_json::from_str(&text).map_err(|e| {
                         if e.to_string().contains("recursion limit") {
                             ScriptError::Limit { limit: Limit::ValueDepth, value: JSON_DEPTH, call: None }

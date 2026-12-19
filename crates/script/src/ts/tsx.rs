@@ -13,7 +13,7 @@ use super::{TsLimits, TsProfile, TsRuntime, strip};
 use crate::Run;
 
 /// Keep parser work bounded even before QuickJS can enforce its own budget.
-pub const MAX_BYTES: usize = 16 * 1024;
+pub const MAX_BYTES: usize = super::TS_CEILING.source_bytes;
 
 /// Return { parameters, nodes, sourceIds, commands }. No commands run here.
 /// Run on a worker with a 16 MiB stack, as for Code Mode.
@@ -23,24 +23,27 @@ pub fn compile(source: &str, overrides: &Value, run: &Run) -> Result<Value, Stri
 
 /// Bind named native designs selected by the host. Source cannot supply paths.
 pub fn compile_with_assets(source: &str, overrides: &Value, assets: &BTreeMap<String, String>, run: &Run) -> Result<Value, String> {
-    if assets.len() > 32
-        || assets.iter().any(|(k, v)| {
-            k.len() > 128
-                || !k.starts_with(|c: char| c.is_ascii_alphabetic())
-                || !k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-                || !v.ends_with(".sc")
-                || v.len() > 4096
-        })
-    {
-        return Err("expected at most 32 named .sc design assets".into());
+    if source.len() > MAX_BYTES {
+        return Err(format!("TSX exceeds the {MAX_BYTES} byte source budget"));
     }
-    if source.len() > MAX_BYTES || source.matches('<').count() > 128 || source.matches(['!', '~', '-', '+', '?', '=']).count() > 512 {
-        return Err("TSX exceeds the 16 KiB, 128 tag delimiter or 512 operator limit".into());
+    if assets.iter().any(|(k, v)| {
+        k.len() > 128
+            || !k.starts_with(|c: char| c.is_ascii_alphabetic())
+            || !k.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+            || v.len() > 4096
+            || !v.rsplit_once('.').is_some_and(|(_, ext)| ["sc", "scprt", "scasm"].iter().any(|s| ext.eq_ignore_ascii_case(s)))
+    }) {
+        return Err("expected named native .sc, .scprt or .scasm design assets".into());
     }
-    if !overrides.as_object().is_some_and(|m| m.len() <= 128 && m.iter().all(|(k, v)| k.len() <= 128 && v.is_number())) {
+    if !overrides.as_object().is_some_and(|m| m.iter().all(|(k, v)| k.len() <= 128 && v.is_number())) {
         return Err("expected numeric parameter overrides".into());
     }
-    strip::nesting(source).map_err(|e| format!("{}:{}: {}", e.line, e.column, e.message))?;
+    let asset_bytes = assets.iter().map(|(k, v)| k.len() + v.len()).sum::<usize>();
+    let override_bytes = overrides.as_object().into_iter().flat_map(|m| m.keys()).map(|k| k.len() + 1).sum::<usize>();
+    if asset_bytes.saturating_add(override_bytes) > MAX_BYTES {
+        return Err("TSX asset bindings and overrides exceed the input budget".into());
+    }
+    preflight(source, run)?;
     let alloc = Allocator::default();
     let parsed = Parser::new(&alloc, source, SourceType::tsx()).parse();
     if let Some(e) = parsed.diagnostics.errors().next() {
@@ -48,7 +51,13 @@ pub fn compile_with_assets(source: &str, overrides: &Value, assets: &BTreeMap<St
         return Err(format!("{l}:{c}: {}", e.message));
     }
     let script = Document::default().lower(&parsed.program, overrides, &json!(assets))?;
-    let limits = TsLimits { operations: 5_000_000, memory_bytes: 48 << 20, wall_ms: 3000, ..TsLimits::agent() };
+    let limits = TsLimits { source_bytes: MAX_BYTES, output_bytes: super::TS_CEILING.output_bytes, wall_ms: 30_000, ..TsLimits::agent() };
+    if script.len() > limits.source_bytes {
+        return Err(format!("Lowered TSX needs {} bytes, exceeding the {} byte script budget", script.len(), limits.source_bytes));
+    }
+    if run.stop.as_ref().is_some_and(|stop| stop()) {
+        return Err("TSX compilation cancelled".into());
+    }
     let profile = TsProfile::new(limits).prelude("solidcraft.ts", &client());
     let rt = TsRuntime::new(profile).map_err(|e| e.to_string())?;
     rt.evaluate(&script, run, true).map(|out| out.value).map_err(|e| e.to_string())
@@ -73,8 +82,114 @@ fn client() -> String {
     .join("\n")
 }
 
+/// The parser recurses on nested expressions, tags and unary operators. Charge depth,
+/// not siblings. In particular, flat native sequences and arrays of points can be
+/// long. Oxc still parses the grammar, and only Document emits the trusted script.
+fn preflight(source: &str, run: &Run) -> Result<(), String> {
+    let mut chars = source.char_indices().peekable();
+    let mut delimiters: Vec<(char, usize, bool)> = Vec::new();
+    let mut cost = 0usize;
+    let mut inherited = 0usize;
+    let mut in_word = false;
+    let mut element_body = false;
+    let mut check_at = 0;
+    while let Some((offset, ch)) = chars.next() {
+        if offset >= check_at {
+            if run.stop.as_ref().is_some_and(|stop| stop()) {
+                return Err("TSX compilation cancelled".into());
+            }
+            check_at = offset + 4096;
+        }
+        let problem = |reason: &str| {
+            let (l, c) = strip::line_col(source, offset);
+            format!("{l}:{c}: {reason}")
+        };
+        if element_body && !ch.is_whitespace() && !matches!(ch, '<' | '{') {
+            return Err(problem("expected a child element or JSX comment"));
+        }
+        if ch.is_alphanumeric() || matches!(ch, '_' | '$') {
+            if !in_word {
+                if delimiters.is_empty() && source.get(offset..).is_some_and(|s| s.starts_with("const ")) {
+                    cost = 0;
+                }
+                cost += 1;
+            }
+            in_word = true;
+        } else {
+            in_word = false;
+            match ch {
+                '"' | '\'' => loop {
+                    match chars.next() {
+                        Some((_, q)) if q == ch => break,
+                        Some((_, '\\')) => {
+                            if matches!(delimiters.last(), Some(('<', ..))) {
+                                return Err(problem("use braces around escaped strings in JSX attributes"));
+                            }
+                            chars.next();
+                        }
+                        Some(_) => (),
+                        None => return Err(problem("unterminated string")),
+                    }
+                },
+                '/' if chars.next_if(|&(_, c)| c == '/').is_some() => {
+                    chars.find(|&(_, c)| matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}'));
+                }
+                '/' if chars.next_if(|&(_, c)| c == '*').is_some() => {
+                    while let Some((_, c)) = chars.next() {
+                        if c == '*' && chars.next_if(|&(_, t)| t == '/').is_some() {
+                            break;
+                        }
+                    }
+                }
+                '<' if chars.next_if(|&(_, c)| c == '/').is_some() => {
+                    let Some(('<', previous, _)) = delimiters.pop() else { return Err(problem("unexpected closing tag")) };
+                    inherited -= previous;
+                    element_body = false;
+                    cost = 0;
+                }
+                '/' if chars.next_if(|&(_, c)| c == '>').is_some() => {
+                    let Some(('<', previous, body)) = delimiters.pop() else { return Err(problem("unexpected end of tag")) };
+                    inherited -= previous;
+                    element_body = body;
+                    cost = previous;
+                }
+                '>' if matches!(delimiters.last(), Some(('<', ..))) => {
+                    element_body = true;
+                    cost = 0;
+                }
+                '(' | '[' | '{' | '<' => {
+                    inherited += cost;
+                    delimiters.push((ch, cost, element_body));
+                    element_body = false;
+                    cost = 0;
+                }
+                ')' | ']' | '}' => {
+                    let Some((open, previous, body)) = delimiters.pop() else { return Err(problem("unexpected closing delimiter")) };
+                    inherited -= previous;
+                    element_body = body;
+                    if !matches!((open, ch), ('(', ')') | ('[', ']') | ('{', '}')) {
+                        return Err(problem("mismatched delimiters"));
+                    }
+                    cost = previous;
+                }
+                ',' | ';' => cost = 0,
+                '/' | '`' | '!' | '~' | '?' | '|' | '&' | '^' | '%' | '\\' => return Err(problem("unsupported TSX operator")),
+                c if c.is_whitespace() => (),
+                _ => cost += 1,
+            }
+        }
+        if delimiters.len() > 64 || inherited + cost > 128 {
+            return Err(problem("TSX expression or tag nesting too deep"));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Default)]
 struct Document {
+    // Byte offsets of line starts. Rescanning the prefix for every attribute
+    // made source locations quadratic in the number of operations.
+    lines: Vec<usize>,
     imports: BTreeMap<String, String>,
     bindings: BTreeSet<String>,
     descriptors: BTreeMap<String, String>,
@@ -85,18 +200,20 @@ struct Document {
 
 type Code = Result<String, String>;
 
-fn line(p: &Program<'_>, node: &impl GetSpan) -> usize {
-    strip::line_col(p.source_text, node.span().start as usize).0
-}
-
-fn span(p: &Program<'_>, node: &impl GetSpan) -> String {
-    let s = node.span();
-    let (l, c) = strip::line_col(p.source_text, s.start as usize);
-    let (end_l, end_c) = strip::line_col(p.source_text, s.end as usize);
-    format!("{l}:{c}-{end_l}:{end_c}")
-}
-
 impl Document {
+    fn line_col(&self, at: usize) -> (usize, usize) {
+        let line = self.lines.partition_point(|start| *start <= at);
+        let start = self.lines.get(line.saturating_sub(1)).copied().unwrap_or_default();
+        (line, at - start + 1)
+    }
+
+    fn span(&self, node: &impl GetSpan) -> String {
+        let s = node.span();
+        let (l, c) = self.line_col(s.start as usize);
+        let (end_l, end_c) = self.line_col(s.end as usize);
+        format!("{l}:{c}-{end_l}:{end_c}")
+    }
+
     fn declaration(&mut self, v: &VariableDeclaration<'_>, label: &str) -> Result<(), String> {
         let [d] = v.declarations.as_slice() else { return Err("one component or ref declaration per const".into()) };
         let (BindingPattern::BindingIdentifier(id), Some(Expression::CallExpression(call))) = (&d.id, &d.init) else {
@@ -105,13 +222,12 @@ impl Document {
         let key = id.name.as_str();
         if v.kind != VariableDeclarationKind::Const
             || v.declare
-            || self.declarations.len() >= 64
             || self.imports.contains_key(key)
             || self.tokens.contains_key(key)
             || self.descriptors.contains_key(key)
             || matches!(key, "params" | "sourceIds" | "__proto__" | "constructor" | "prototype")
         {
-            return Err(format!("duplicate, invalid or excessive declaration {key}"));
+            return Err(format!("duplicate or invalid declaration {key}"));
         }
         let slot = format!("scDecl{}", self.declarations.len());
         let initializer = if self.check_helper(call, "defineComponent", 1).is_ok() {
@@ -137,6 +253,12 @@ impl Document {
     }
 
     fn lower(&mut self, p: &Program<'_>, overrides: &Value, assets: &Value) -> Code {
+        self.lines.push(0);
+        for (at, c) in p.source_text.char_indices() {
+            if matches!(c, '\n' | '\u{2028}' | '\u{2029}') || (c == '\r' && p.source_text.as_bytes().get(at + 1) != Some(&b'\n')) {
+                self.lines.push(at + c.len_utf8());
+            }
+        }
         let mut schema = None;
         let mut ids = None;
         let mut model = None;
@@ -144,7 +266,7 @@ impl Document {
             return Err("directives and shebangs are not supported".into());
         }
         for s in &p.body {
-            let at = line(p, s);
+            let at = self.line_col(s.span().start as usize).0;
             match s {
                 Statement::ImportDeclaration(d)
                     if d.source.value == "solidcraft" && !d.import_kind.is_type() && d.with_clause.is_none() && d.phase.is_none() =>
@@ -164,7 +286,7 @@ impl Document {
                             || self.imports.contains_key(&alias)
                             || self.imports.values().any(|v| v == &name)
                         {
-                            return Err(format!("{}: unsupported or duplicate import {name} as {alias}", span(p, item.as_ref())));
+                            return Err(format!("{}: unsupported or duplicate import {name} as {alias}", self.span(item.as_ref())));
                         }
                         if matches!(name.as_str(), "Pelvis" | "Leg") {
                             self.descriptors.insert(alias.clone(), name.clone());
@@ -173,7 +295,7 @@ impl Document {
                     }
                 }
                 Statement::VariableDeclaration(v) if model.is_none() => {
-                    let label = span(p, v.as_ref());
+                    let label = self.span(v.as_ref());
                     self.declaration(v, &label).map_err(|why| format!("{label}: {why}"))?;
                 }
                 Statement::ExportDeclaration(d) => {
@@ -217,7 +339,7 @@ impl Document {
                     for b in &obj.properties {
                         let BindingPattern::BindingIdentifier(id) = &b.value else { return Err("expected a named parameter".into()) };
                         if self.tokens.contains_key(id.name.as_str()) || self.descriptors.contains_key(id.name.as_str()) {
-                            return Err(format!("{}: parameter shadows component binding {}", span(p, b), id.name));
+                            return Err(format!("{}: parameter shadows component binding {}", self.span(b), id.name));
                         }
                         if !b.shorthand || !self.bindings.insert(id.name.to_string()) {
                             return Err(format!("line {at}: expected distinct shorthand bindings"));
@@ -226,7 +348,7 @@ impl Document {
                     let Some(Expression::JSXElement(root)) = draw.body.as_expression().map(Expression::without_parentheses) else {
                         return Err(format!("line {at}: model must directly return JSX"));
                     };
-                    model = Some(self.element(p, root, 0)?);
+                    model = Some(self.element(root, 0)?);
                 }
                 _ => return Err(format!("line {at}: expected named imports from solidcraft, params, optional sourceIds and a default model")),
             }
@@ -373,8 +495,8 @@ impl Document {
         }
     }
 
-    fn element(&mut self, p: &Program<'_>, e: &JSXElement<'_>, depth: usize) -> Code {
-        let at = line(p, e);
+    fn element(&mut self, e: &JSXElement<'_>, depth: usize) -> Code {
+        let at = self.line_col(e.span().start as usize).0;
         let open = &e.opening_element;
         let JSXElementName::Identifier(name) = &open.name else { return Err(format!("line {at}: expected an intrinsic SolidCraft element")) };
         let tag = name.name.as_str();
@@ -388,7 +510,7 @@ impl Document {
             let JSXAttributeItem::Attribute(attr) = a else { return Err(format!("line {at}: spreads are not supported")) };
             let JSXAttributeName::Identifier(k) = &attr.name else { return Err(format!("line {at}: invalid attribute name")) };
             let key = k.name.as_str();
-            let site = span(p, attr.as_ref());
+            let site = self.span(attr.as_ref());
             if matches!(tag, "component" | "revolute") {
                 spans.insert(key, site.clone());
             }
@@ -410,7 +532,7 @@ impl Document {
             match c {
                 JSXChild::Text(t) if t.value.trim().is_empty() => (),
                 JSXChild::ExpressionContainer(c) if matches!(c.expression, JSXExpression::EmptyExpression(_)) => (),
-                JSXChild::Element(child) => children.push(self.element(p, child, depth + 1)?),
+                JSXChild::Element(child) => children.push(self.element(child, depth + 1)?),
                 _ => return Err(format!("line {at}: expected nested elements")),
             }
         }

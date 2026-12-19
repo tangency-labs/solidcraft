@@ -236,7 +236,8 @@ export class Compiler {
       return this.ex(value, paramKind(this.schema[name]!)!, field);
     }
     if (typeof value === "string" || typeof value === "boolean" || Number.isFinite(value)) return value;
-    if (Array.isArray(value) && value.length <= 500)
+    // Individual commands have different array bounds (e.g. pattern skips and motion keys).
+    if (Array.isArray(value))
       return value.map((v, i) => this.nativeValue(v, `${field}[${i}]`, depth + 1));
     if (value && typeof value === "object" && Object.getPrototypeOf(value) === Object.prototype) {
       return Object.fromEntries(Object.entries(value).map(([key, v]) => {
@@ -244,12 +245,12 @@ export class Compiler {
         return [key, this.nativeValue(v, `${field}.${key}`, depth + 1)];
       }));
     }
-    throw new CompileError(`${field}: expected finite data, at most 500 array entries`);
+    throw new CompileError(`${field}: expected finite command data`);
   }
 
   private async nativePart(part: Node): Promise<void> {
-    if (Object.keys(part.props).some(k => k !== "id") || part.children.length > 64)
-      throw new CompileError("a native sequence takes only a root id and up to 64 commands");
+    if (Object.keys(part.props).some(k => k !== "id"))
+      throw new CompileError("a native sequence accepts only id on the root");
     const steps = part.children.map(node => {
       const { id, command, params } = node.props;
       if (node.tag === "linkedDesign") {

@@ -98,6 +98,16 @@ mod models {
         let a = build(ASSEMBLY.into()).unwrap();
         assert_eq!(a["commands"][9]["params"]["spacing1"], "pitch");
         assert_eq!(a["commands"][11]["command"], "occurrence.copy");
+        for ext in ["scprt", "scasm", "step", "exe"] {
+            let assets = std::collections::BTreeMap::from([("mounts".into(), format!("approved.{ext}"))]);
+            let result = std::thread::Builder::new()
+                .stack_size(16 << 20)
+                .spawn(move || tsx::compile_with_assets(LINKED, &json!({}), &assets, &Run::new()))
+                .unwrap()
+                .join()
+                .unwrap();
+            assert_eq!(result.is_ok(), matches!(ext, "scprt" | "scasm"));
+        }
         let linked = build(LINKED.into()).unwrap();
         assert_eq!(linked["commands"][1]["params"], json!({"path":"approved.sc","name":"Rails","structure":true,"reuse":true,"translate":[100,0,0]}));
         for source in [
@@ -141,6 +151,89 @@ mod models {
             assert!(build(FLANGE.replace("radius: 30", bad)).is_err(), "accepted {bad}");
         }
         assert!(build(FLANGE.replace("height: thickness,", "")).unwrap_err().contains("missing height"));
+    }
+
+    #[test]
+    fn native_sequences_scale_by_resource_usage_and_support_cancellation() {
+        let start = r#"import { defineParams, model } from "solidcraft";
+export const params = defineParams({});
+export default model(params, ({}) => (
+  <part id="all">"#;
+        let mut source = String::from(start);
+        for i in 0..4096 {
+            source.push_str(&format!(
+                r#"
+    <native id="p{i}" command="solid.box" params={{{{length:10,width:10,height:1,body_name:"b{i}"}}}} />"#
+            ));
+        }
+        source.push_str("\n  </part>));");
+        let stop = Run::new().stop_when(|| true);
+        assert!(tsx::compile(&source, &json!({}), &stop).unwrap_err().contains("cancelled"));
+        let result = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(move || tsx::compile(&source, &json!({}), &Run::new()))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["commands"].as_array().unwrap().len(), 4096);
+        assert_eq!(result["commands"][4095]["params"]["body_name"], "b4095");
+        assert_eq!(result["nodes"][0]["children"][4095]["source"]["lineNumber"], 4100);
+        for input in ["<part>".repeat(5000), "typeof ".repeat(5000), "- ".repeat(5000), "(".repeat(5000)] {
+            assert!(tsx::compile(&input, &json!({}), &Run::new()).unwrap_err().contains("too deep"));
+        }
+    }
+
+    #[test]
+    fn flat_assemblies_can_bind_many_occurrences() {
+        let mut source = String::from(
+            r#"import { defineParams, model, ref, Leg } from "solidcraft";
+export const params = defineParams({});
+"#,
+        );
+        for i in 0..150 {
+            source.push_str(&format!("const r{i}=ref(Leg)\n"));
+        }
+        source.push_str(r#"export default model(params, ({}) => (<assembly id="legs">"#);
+        for i in 0..150 {
+            source.push_str(&format!(r#"<component id="leg{i}" ref={{r{i}}} source={{Leg}} />"#));
+        }
+        source.push_str("</assembly>));");
+        let result = std::thread::Builder::new()
+            .stack_size(16 << 20)
+            .spawn(move || tsx::compile(&source, &json!({}), &Run::new()))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
+        assert_eq!(result["commands"].as_array().unwrap().len(), 301);
+        assert_eq!(result["references"]["occurrences"][149]["ref"]["name"], "r149");
+    }
+
+    #[test]
+    fn frame_sheet_and_mechanism_commands_use_the_native_schema() {
+        let source = r#"import { defineParams, model } from "solidcraft";
+export const params = defineParams({});
+export default model(params, ({}) => (
+  <assembly id="mechanism">
+    <native id="rule" command="sheet.manage_rules" params={{name:"Test", thickness:1.8}} />
+    <native id="member" command="frame.member" params={{sketch:1, profile:{kind:"rect_tube",height:90,width:60,wall:3}}} />
+    <native id="hinge" command="joint.create" params={{type:"revolute",a:"a",b:"b"}} />
+    <native id="link" command="joint.motion_link" params={{a:1,b:2,ratio:-1}} />
+    <native id="study" command="motion.study" params={{steps:72,keys:[{joint:1,points:[[0,0],[72,1]]}]}} />
+  </assembly>));"#;
+        let build = |source: String| {
+            std::thread::Builder::new().stack_size(16 << 20).spawn(move || tsx::compile(&source, &json!({}), &Run::new())).unwrap().join().unwrap()
+        };
+        let r = build(source.into()).unwrap();
+        assert_eq!(r["commands"][1]["params"]["profile"]["wall"], 3);
+        assert_eq!(r["commands"][3]["params"]["ratio"], -1);
+        assert_eq!(r["commands"][4]["params"]["keys"][0]["points"][1], json!([72, 1]));
+        for command in
+            ["frame.export_cope_dxf", "motion.export", "motion.load_case", "weld.import_points", "sheet.export_dxf", "component.insert_design"]
+        {
+            assert!(build(source.replace("motion.study", command)).unwrap_err().contains("allowlist"));
+        }
     }
 
     #[test]
