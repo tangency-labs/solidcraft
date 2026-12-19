@@ -689,10 +689,6 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             } else {
                 ui.label(tr!(app, "forms.prototype.external_preview"));
             }
-            if !app.preferences.forms_compact_editor {
-                diagnostics::show_status(app, ui);
-                diagnostics::show_legacy_details(app, ui);
-            }
         });
     crate::scenario::publish_rect("forms_tool_body", body.inner_rect);
     let ready = state.as_ref().is_none_or(|tool| can_apply(tool) && context::complete(app)) && live_cad::mesh(app).is_some();
