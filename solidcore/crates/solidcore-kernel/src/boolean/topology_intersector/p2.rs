@@ -427,18 +427,6 @@ pub struct EdgeFaceCoincidence<O> {
 }
 
 /// The tolerance of a vertex, edge or face handle (`GetTolerance`).
-/// What [`TopologyIntersector::mate_stands_beside`] finds of an edge pair (#16937, #33918).
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum Beside<O> {
-    /// Neither edge's mate stands beside the other edge: the pair is related.
-    No,
-    /// A mate stands beside the edge left unrelated within its own tolerance.
-    AtOwnTolerance,
-    /// A mate stands beside the edge (first) left unrelated only at the larger tolerance
-    /// it shares with its partner (second), which it takes as `Relate` would have given it.
-    AtShared(O, f64),
-}
-
 fn tol_of<O: Copy>(brep: &impl IntersectorBrep<O>, topo: O) -> Result<f64> {
     brep.topology_tolerance(topo)
         .ok_or(invalid(OP, "topology handle is unknown"))
@@ -2320,17 +2308,8 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
             // the first definition relates it, and the second makes no relation of its own,
             // as upstream, which drops `Relate`'s status here. Any other refusal is passed
             // on.
-            //
-            // Not upstream (#33918): the edge left unrelated takes its partner's tolerance
-            // when it is beside the mate only within that tolerance, as `Relate` would have
-            // given it (see `mate_stands_beside`).
-            match self.mate_stands_beside(k, &*brep, e1, e2)? {
-                Beside::No => {}
-                Beside::AtOwnTolerance => continue,
-                Beside::AtShared(edge, tolerance) => {
-                    ignore_soft(brep.set_topology_tolerance(k, edge, tolerance, true, true))?;
-                    continue;
-                }
+            if self.mate_stands_beside(k, &*brep, e1, e2)? {
+                continue;
             }
             // Leave the pair unrelated only when the ends are not
             // vertex mates, lie farther apart than the intersection tolerance, and neither
@@ -2413,135 +2392,41 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
     /// the same place ([`TopologyIntersector::edges_coincide`]): `e2`'s mate beside `e1`, or
     /// `e1`'s mate beside `e2`. Vertices and other kinds never are.
     ///
-    /// Not upstream (#33918): the edge left unrelated (`e1` beside `e2`'s mate, or `e2`
-    /// beside `e1`'s mate) is weighed at the larger of its own tolerance and its partner's.
-    /// The pair `e1`, `e2` comes from one edge definition: the two stand for one exact edge,
-    /// as the mate does for its partner, and `Relate` would give each the larger of their
-    /// two tolerances, the bound for both (validity §8 at `max_tolerances`). Weighed at its
-    /// own tolerance alone, the second of two edges of a slab between the same two vertices,
-    /// both along an edge of an imported part with tolerance 2.58e-4, was refused beside the
-    /// first (which had already taken 2.58e-4 from the part's edge) though the bound put
-    /// them 4.79e-4 apart, within 2.58e-4 twice; `Relate` then refused the pair. When it is
-    /// beside only at that larger tolerance, the edge is returned with it, and the caller
-    /// gives it that tolerance as `Relate` would have, so later stages that weigh two edges
-    /// of one operand at one place by their own tolerances (`edges_beside` in the merge)
-    /// see the same pair. No tolerance is taken that `Relate` would not have given.
-    ///
     /// # Errors
     ///
-    /// Those of [`TopologyIntersector::edges_coincide`] and of the tolerance reads.
+    /// Those of [`TopologyIntersector::edges_coincide`].
     fn mate_stands_beside(
         &self,
         k: &Kernel,
         brep: &impl IntersectorBrep<O>,
         e1: O,
         e2: O,
-    ) -> Result<Beside<O>> {
+    ) -> Result<bool> {
         if e1.class_kind() != ClassObjectKind::Edge || e2.class_kind() != ClassObjectKind::Edge {
-            return Ok(Beside::No);
+            return Ok(false);
         }
-        let beside = |mate: O, edge: O, partner: O| -> Result<Beside<O>> {
-            let own = tol_of(brep, edge)?;
-            if Self::edges_coincide(k, brep, mate, edge, own)? {
-                return Ok(Beside::AtOwnTolerance);
-            }
-            let shared = own.max(tol_of(brep, partner)?);
-            // written so that a NaN tolerance refuses
-            if shared > own
-                && (Self::edges_coincide(k, brep, mate, edge, shared)?
-                    || Self::along_partner_between_mate_ends(brep, mate, edge, partner, shared)?)
-            {
-                return Ok(Beside::AtShared(edge, shared));
-            }
-            Ok(Beside::No)
-        };
         if let Some(mate) = self.brep_mate(Some(e2)).filter(|&m| m != e1) {
-            return beside(mate, e1, e2);
+            return Self::edges_coincide(k, brep, mate, e1);
         }
         if let Some(mate) = self.other_mate(Some(e1)).filter(|&m| m != e2) {
-            return beside(mate, e2, e1);
+            return Self::edges_coincide(k, brep, mate, e2);
         }
-        Ok(Beside::No)
-    }
-
-    /// Not upstream (#33918): whether `edge`, of the same operand as `mate`, runs between
-    /// `mate`'s two vertices (in either order) and lies along `partner`, the edge of the other
-    /// operand that `mate` is related to and that `edge` was defined against, within the sum
-    /// of `partner`'s tolerance and `tol`: [`coincidence_bound`] over both whole edges (no
-    /// bound for the pair: not along it). Then `edge` and `mate` are two images of one edge,
-    /// `partner`, joining one pair of vertices, each within `partner`'s tolerance band; `edge`
-    /// needs no relation of its own, as for [`TopologyIntersector::edges_coincide`].
-    ///
-    /// [`coincidence_bound`]: crate::boolean::api_brep::coincidence_bound
-    ///
-    /// # Errors
-    ///
-    /// Those of the topology walks; [`SolidError::InvalidInput`] for an unknown handle.
-    fn along_partner_between_mate_ends(
-        brep: &impl IntersectorBrep<O>,
-        mate: O,
-        edge: O,
-        partner: O,
-        tol: f64,
-    ) -> Result<bool> {
-        if mate == edge || mate.class_kind() != ClassObjectKind::Edge {
-            return Ok(false);
-        }
-        let ends = |e: O| -> Result<Option<(O, O)>> {
-            let Some(start) = brep.edge_start_vertex(e)? else {
-                return Ok(None);
-            };
-            let Some(end) = brep.edge_other_vertex(e, Some(start))? else {
-                return Ok(None);
-            };
-            Ok((start != end).then_some((start, end)))
-        };
-        let (Some((a, b)), Some((c, d))) = (ends(mate)?, ends(edge)?) else {
-            return Ok(false);
-        };
-        if !((a == c && b == d) || (a == d && b == c)) {
-            return Ok(false);
-        }
-        let curve_of_edge = |e: O| -> Result<(&Curve, crate::geom::extent1d::Extent1d)> {
-            let curve = brep
-                .edge_curve(e)
-                .ok_or(invalid(OP_SET_RELS, "edge handle is unknown"))?;
-            let interval = brep
-                .edge_interval(e)
-                .ok_or(invalid(OP_SET_RELS, "edge handle is unknown"))?;
-            Ok((curve_of(brep, curve)?, interval))
-        };
-        let (curve_p, interval_p) = curve_of_edge(partner)?;
-        let (curve_e, interval_e) = curve_of_edge(edge)?;
-        let tol_p = tol_of(brep, partner)?;
-        // written so that a NaN bound or tolerance refuses
-        Ok(
-            crate::boolean::api_brep::coincidence_bound(curve_p, &interval_p, curve_e, &interval_e)
-                .is_some_and(|d| d <= tol_p + tol),
-        )
+        Ok(false)
     }
 
     /// Not upstream (#16937): whether two distinct edges `a` and `b` of one operand stand
     /// at one place: `b` is open, runs between `a`'s two vertices, and lies along `a`
-    /// within the sum of `a`'s tolerance and `tol_b`, found as an edge a face already has
+    /// within the sum of the two edges' tolerances, found as an edge a face already has
     /// along a curve (`SmTools::FindCoincidentEdge` over the edges of each of
-    /// `a`'s faces, with `b`'s curve over its interval at `tol_b`), and only where
-    /// `coincidence_bound` proves the two edges within that sum over
-    /// their whole lengths (no bound for the pair: not at one place). `tol_b` is `b`'s own
-    /// tolerance, or the larger one it takes from its partner
-    /// ([`TopologyIntersector::mate_stands_beside`], #33918).
+    /// `a`'s faces, with `b`'s curve over its interval at `b`'s tolerance), and only where
+    /// `coincidence_bound` proves the two edges within the sum of their tolerances over
+    /// their whole lengths (no bound for the pair: not at one place).
     ///
     /// # Errors
     ///
     /// Those of the topology walks and of the search; [`SolidError::InvalidInput`] for an
     /// unknown handle.
-    fn edges_coincide(
-        k: &Kernel,
-        brep: &impl IntersectorBrep<O>,
-        a: O,
-        b: O,
-        tol_b: f64,
-    ) -> Result<bool> {
+    fn edges_coincide(k: &Kernel, brep: &impl IntersectorBrep<O>, a: O, b: O) -> Result<bool> {
         if a == b || a.class_kind() != ClassObjectKind::Edge {
             return Ok(false);
         }
@@ -2568,7 +2453,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         let interval_a = brep
             .edge_interval(a)
             .ok_or(invalid(OP_SET_RELS, "edge handle is unknown"))?;
-        let tol_a = tol_of(brep, a)?;
+        let (tol_a, tol_b) = (tol_of(brep, a)?, tol_of(brep, b)?);
         // The search finds a candidate; the proof is the derived bound over the whole of both
         // edges (not the search's samples), and a pair with no bound is not accepted.
         // written so that a NaN bound or tolerance refuses
