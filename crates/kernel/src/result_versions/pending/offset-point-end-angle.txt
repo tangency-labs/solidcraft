@@ -1,0 +1,1 @@
+offset: refinement at a closing cap targets the end tangent angle and can retain the current arc when the midpoint would collapse to a point (#35014)

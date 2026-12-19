@@ -437,6 +437,66 @@ pub fn knots_fixup_would_move(knots: &[f64], tol2d: f64) -> Option<[f64; 2]> {
     })
 }
 
+/// Check several proposed stations against one unchanged rail. A fixed
+/// knot vector needs only the two neighbours of each proposed station.
+/// Borrowing the slice keeps this result valid until the rail is edited.
+/// Poll before each whole-vector repair pass, so a caller can cancel
+/// or bound the total work across proposals. Fixed rails need no passes.
+pub fn knot_insertion_check(
+    knots: &[f64],
+    tol2d: f64,
+) -> impl Fn(f64, &mut dyn FnMut() -> Result<()>) -> Result<Option<[f64; 2]>> + '_ {
+    let tol2d = tol2d.abs();
+    let zero = knots
+        .first()
+        .zip(knots.last())
+        .map(|(a, b)| scaled_zero2(a, b));
+    let fixed = zero.is_some_and(|z| knots_already_fixed(knots, tol2d, z));
+    move |t, poll| {
+        let at = knots.partition_point(|&u| u <= t);
+        let (Some(zero), Some(&a), Some(&b)) = (
+            zero,
+            at.checked_sub(1).and_then(|i| knots.get(i)),
+            knots.get(at),
+        ) else {
+            return Ok(None);
+        };
+        if a.to_bits() == t.to_bits() {
+            return Ok(None);
+        }
+        let moves = |pair: &[f64; 2]| !knots_already_fixed(pair, tol2d, zero);
+        if let Some(pair) = [[a, t], [t, b]].into_iter().find(moves) {
+            return Ok(Some(pair));
+        }
+        if fixed {
+            return Ok(None);
+        }
+        // A short pair can push its lower neighbour down too late to affect the
+        // station until a later copy. Follow the actual fix-up to a fixed point.
+        // Bound the work on a rail that cannot settle. Exhausting the budget is
+        // not proof of stability: report the pair that still needs repair.
+        let mut with = knots.to_vec();
+        with.insert(at, t);
+        for _ in 0..with.len() {
+            poll()?;
+            // Observe the pair at the instant of repair. A prior spread can
+            // change either neighbour during this very pass.
+            let mut cause = None;
+            if repair_knots(&mut with, tol2d, true, |a, b| {
+                if cause.is_none() && (a.to_bits() == t.to_bits() || b.to_bits() == t.to_bits()) {
+                    cause = Some([a, b]);
+                }
+            }) {
+                return Ok(None);
+            }
+            if with.get(at).is_none_or(|u| u.to_bits() != t.to_bits()) {
+                return Ok(cause);
+            }
+        }
+        Ok(knots_fixup_would_move(&with, tol2d))
+    }
+}
+
 /// [`fixup_knot_vector`] on the knots of `c` (and, with `collect_source`, whether its
 /// writes preserved them, as [`fixup_knot_vector_observed`]). Not upstream: knots the
 /// fix-up would leave bit for bit as they are are read in place, so a copy that shares its
@@ -466,6 +526,15 @@ fn fixup_knot_vector_impl(knots: &mut [f64], tol2d: f64, collect_source: bool) -
 /// The fix-up itself, run on every knot vector ([`fixup_knot_vector_impl`] skips it
 /// where it would write nothing new).
 fn fixup_knot_vector_full(knots: &mut [f64], tol2d: f64, collect_source: bool) -> bool {
+    repair_knots(knots, tol2d, collect_source, |_, _| {})
+}
+
+fn repair_knots(
+    knots: &mut [f64],
+    tol2d: f64,
+    collect_source: bool,
+    mut observe: impl FnMut(f64, f64),
+) -> bool {
     let mut unchanged = true;
     let tol2d = tol2d.abs();
     let n_kts = knots.len();
@@ -488,6 +557,9 @@ fn fixup_knot_vector_full(knots: &mut [f64], tol2d: f64, collect_source: bool) -
         let delta = b - a; // no fabs(): non-decreasing
         if delta < scaled_zero {
             // Same (multiple) knot.
+            if a.to_bits() != b.to_bits() {
+                observe(a, b);
+            }
             mult += 1;
             if let Some(slot) = knots.get_mut(i + 1) {
                 if collect_source {
@@ -512,6 +584,7 @@ fn fixup_knot_vector_full(knots: &mut [f64], tol2d: f64, collect_source: bool) -
         };
         let delta = b - a;
         if delta < tol2d {
+            observe(a, b);
             // Not meant to be the same, but too close: spread away from the midpoint,
             // keeping the start and end knots.
             if i < 1 {
@@ -2867,6 +2940,29 @@ pub fn is_clamped(knots: &[f64], p: usize) -> bool {
 mod tests {
     use super::*;
 
+    fn knot_insertion_fixup_would_move(knots: &[f64], t: f64, tol: f64) -> Option<[f64; 2]> {
+        knot_insertion_check(knots, tol)(t, &mut || Ok(())).unwrap()
+    }
+
+    #[test]
+    fn clustered_knot_repair_can_stop_inside_a_single_station() {
+        let tol = crate::math::EFF_ZERO_PARAM;
+        let mut knots: Vec<_> = (0..512).map(|i| f64::from(i) * 0.99 * tol).collect();
+        knots.push(1.);
+        let check = knot_insertion_check(&knots, tol);
+        let mut passes = 0;
+        let error = check(0.5, &mut || {
+            passes += 1;
+            if passes == 2 {
+                return Err(SolidError::invalid_input("probe", "stop"));
+            }
+            Ok(())
+        })
+        .unwrap_err();
+        assert_eq!(error, SolidError::invalid_input("probe", "stop"));
+        assert_eq!(passes, 2);
+    }
+
     /// Knots the constructors' fix-up would move are named, the first pair first: knots closer
     /// than the scaled zero that differ in their bits (merged), distinct knots closer than the
     /// parameter tolerance (spread); knots it keeps, a repeated knot and knots exactly the
@@ -2908,6 +3004,107 @@ mod tests {
         let mut moved = close.clone();
         fixup_knot_vector(&mut moved, tol);
         assert_ne!(moved, close, "the fix-up spreads knots 1e-9 apart");
+    }
+
+    /// An inserted knot is read by the pairs it makes in the pair it splits, whatever
+    /// the fix-up does elsewhere. Knots holding 0 and 1e-8, a pair the fix-up spreads: the
+    /// knot 2^-27 from 1 - 2^-26 is named (as on knots without that pair), 1 - 2^-26
+    /// itself, 2^-26 from both neighbours, is not, nor one inside the spread pair (the
+    /// caller's). On knots the fix-up keeps, the pair is the one named on the knots with
+    /// the knot inserted.
+    #[test]
+    fn knot_insertion_reads_only_the_pair_it_splits() {
+        let tol = crate::math::EFF_ZERO_PARAM;
+        let [near, mid, station] = [25, 26, 27].map(|e| 1.0 - 1.0 / f64::from(1u32 << e));
+        let held = [0.0, 0.0, 1e-8, near, mid, 1.0, 1.0];
+        assert_eq!(knots_fixup_would_move(&held, tol), Some([0.0, 1e-8]));
+        let named = Some([mid, station]);
+        assert_eq!(knot_insertion_fixup_would_move(&held, station, tol), named);
+        let clean = [0.0, 0.0, 0.5, near, mid, 1.0, 1.0];
+        assert_eq!(knot_insertion_fixup_would_move(&clean, station, tol), named);
+        let before = [0.0, 0.0, 1e-8, near, 1.0, 1.0];
+        assert_eq!(knot_insertion_fixup_would_move(&before, mid, tol), None);
+        assert_eq!(
+            knot_insertion_fixup_would_move(&held, 5e-9, tol),
+            Some([0., 5e-9])
+        );
+        let kept = [0.0, 0.0, 0.5, 1.0, 1.0];
+        for t in [0.25, 0.5, 0.5 + 1e-9, 0.5 - 1e-14, 1.0 - 1e-9] {
+            let mut with = kept.to_vec();
+            with.push(t);
+            with.sort_by(f64::total_cmp);
+            let whole = knots_fixup_would_move(&with, tol);
+            assert_eq!(knot_insertion_fixup_would_move(&kept, t, tol), whole, "{t}");
+        }
+        assert_eq!(knot_insertion_fixup_would_move(&kept, -0.5, tol), None);
+        assert_eq!(knot_insertion_fixup_would_move(&[], 0.5, tol), None);
+    }
+
+    /// A short pair ending at the lower neighbour of 1 - 2^-26, inserted into
+    /// [1 - 2^-25, 1]: both of its pairs are 2^-26 long, past `EFF_ZERO_PARAM`. Pair 1e-9
+    /// long: the fix-up spreads it, pushing 1 - 2^-25 to within 0.94e-8 of the knot, which
+    /// it then spreads too: named. Control: pair 1e-8 long, also spread, pushes it by 1e-9
+    /// only and leaves the knot where it is.
+    #[test]
+    fn knot_insertion_reads_a_neighbour_the_fix_up_pushes() {
+        let tol = crate::math::EFF_ZERO_PARAM;
+        let [near, station] = [25, 26].map(|e| 1.0 - 1.0 / f64::from(1u32 << e));
+        assert!(station - near >= tol && 1.0 - station >= tol);
+        for (short, moved) in [(1e-9, true), (1e-8, false)] {
+            let held = [0.0, 0.0, near - short, near, 1.0, 1.0];
+            assert_eq!(
+                knots_fixup_would_move(&held, tol),
+                Some([near - short, near])
+            );
+            let mut with = vec![0.0, 0.0, near - short, near, station, 1.0, 1.0];
+            fixup_knot_vector(&mut with, tol);
+            assert_eq!(with[4].to_bits() != station.to_bits(), moved, "{short}");
+            let pushed = f64::midpoint(near - short, near) + tol * 1.01 / 2.;
+            let named = moved.then_some([pushed, station]);
+            if moved {
+                assert!(station - pushed < tol);
+            }
+            assert_eq!(knot_insertion_fixup_would_move(&held, station, tol), named);
+        }
+    }
+
+    /// The upper pair spreads down on construction. Only the copy then
+    /// moves the proposed knot. A wider pair leaves the same station alone.
+    #[test]
+    fn knot_insertion_reads_the_upper_pair_through_a_copy() {
+        let tol = crate::math::EFF_ZERO_PARAM;
+        let (lo, hi) = (0.5, 0.500_000_03);
+        let mid = f64::midpoint(lo, hi);
+        for (next, moved) in [(0.500_000_031, true), (0.500_000_05, false)] {
+            let knots = [0., 0., lo, hi, next, 1., 1.];
+            let mut with = [0., 0., lo, mid, hi, next, 1., 1.];
+            fixup_knot_vector(&mut with, tol);
+            assert_eq!(with[3].to_bits(), mid.to_bits());
+            fixup_knot_vector(&mut with, tol);
+            assert_eq!(with[3] < mid, moved);
+            assert_eq!(
+                knot_insertion_fixup_would_move(&knots, mid, tol),
+                moved.then_some([mid, f64::midpoint(hi, next) - tol * 1.01 / 2.])
+            );
+        }
+    }
+
+    /// Knots holding 0.5 - 1e-9 and 0.5, a pair the fix-up spreads, moving 0.5. Either
+    /// knot inserted again makes no new pair: neither is named (0.5 was, as [0.5, 0.5]).
+    /// Control: 0.5 + 1.3e-8 clears 0.5, but not where the spread leaves it: named.
+    #[test]
+    fn knot_insertion_of_a_held_knot_makes_no_pair() {
+        let tol = crate::math::EFF_ZERO_PARAM;
+        let held = [0.0, 0.0, 0.5 - 1e-9, 0.5, 1.0, 1.0];
+        assert_eq!(knots_fixup_would_move(&held, tol), Some([0.5 - 1e-9, 0.5]));
+        for t in [0.5 - 1e-9, 0.5] {
+            assert_eq!(knot_insertion_fixup_would_move(&held, t, tol), None, "{t}");
+        }
+        let pushed = 0.5 + 1.3e-8;
+        assert_eq!(
+            knot_insertion_fixup_would_move(&held, pushed, tol),
+            Some([f64::midpoint(0.5 - 1e-9, 0.5) + tol * 1.01 / 2., pushed])
+        );
     }
 
     fn line(p: usize) -> Curve {

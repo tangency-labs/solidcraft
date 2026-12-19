@@ -194,12 +194,12 @@ const SRFS: [SrfIndex; 2] = [SrfIndex::First, SrfIndex::Second];
 /// whose worst distance is infinite (some span's section not placed on the skin) ends the
 /// refinement before that (#27335): the stations added did not place it, and the next
 /// rounds only add more of them.
-const SKIN_ROUNDS: usize = 6;
+pub(super) const SKIN_ROUNDS: usize = 6;
 
 /// The most stations a curve's skin may take, as a multiple of the stations it starts
 /// with (#15256): each round at most doubles them, and the span equalisation after it
 /// at most triples them again.
-const SKIN_STATION_FACTOR: usize = 64;
+pub(super) const SKIN_STATION_FACTOR: usize = 64;
 
 /// A span the skin check splits (#15256): its index, the parameter of its new station and
 /// the solver's section there.
@@ -239,7 +239,7 @@ struct SkinCheck {
 
 /// The shares of the skin's section where `FlushCurve` measures it against the balls
 /// (#15256): both rails and seven points between.
-const SKIN_SHARES: [f64; 9] = [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0];
+pub(super) const SKIN_SHARES: [f64; 9] = [0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875, 1.0];
 
 /// What steps 5b to 10 of `FlushCurve` build from its stations: the fillet geometry
 /// they go to, the centre line, the rails and their UV curves, the fillet surface and

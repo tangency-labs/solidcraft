@@ -1,0 +1,1 @@
+blend: resolve the circular sections of a constant-radius round closing to a point

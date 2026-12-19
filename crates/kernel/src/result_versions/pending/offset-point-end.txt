@@ -1,0 +1,1 @@
+offset: refinement at a closing cap targets the positional tolerance and can stop at the last constructible arc (#35014)
