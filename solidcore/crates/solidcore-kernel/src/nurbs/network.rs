@@ -5567,7 +5567,7 @@ mod tests {
     fn ring<'a>(r: f64, z: f64, a0: f64, turn: f64) -> NetworkCurve<'a> {
         curve(move |t| {
             let a = a0 + turn * std::f64::consts::TAU * t;
-            v(r * a.cos(), r * a.sin(), z)
+            v(r * det::cos(a), r * det::sin(a), z)
         })
     }
 
@@ -5578,8 +5578,8 @@ mod tests {
             .map(|d| {
                 let a = d.to_radians();
                 line(
-                    v(r0 * a.cos(), r0 * a.sin(), 0.0),
-                    v(r1 * a.cos(), r1 * a.sin(), h),
+                    v(r0 * det::cos(a), r0 * det::sin(a), 0.0),
+                    v(r1 * det::cos(a), r1 * det::sin(a), h),
                 )
             })
             .collect()
@@ -5594,7 +5594,7 @@ mod tests {
         let mut worst = 0.0f64;
         for p in grid(s, 64) {
             let want = r0 + (r1 - r0) * p.z / h;
-            worst = worst.max((p.x.hypot(p.y) - want).abs());
+            worst = worst.max((det::hypot(p.x, p.y) - want).abs());
             worst = worst.max((-p.z).max(p.z - h).max(0.0));
         }
         worst
@@ -5665,7 +5665,7 @@ mod tests {
     impl NetCurve for QuarterRing {
         fn point(&mut self, t: f64) -> Option<Vec3> {
             let a = std::f64::consts::TAU * t;
-            Some(v(self.0 * a.cos(), self.0 * a.sin(), self.1))
+            Some(v(self.0 * det::cos(a), self.0 * det::sin(a), self.1))
         }
         fn joints(&self) -> Vec<f64> {
             vec![0.25, 0.5, 0.75]
@@ -5801,7 +5801,7 @@ mod tests {
         // it crosses both rings, of radius 10 and 12, in that plane
         let meridian = curve(|t| {
             let a = std::f64::consts::TAU * t;
-            v(11.0 + a.cos(), 0.0, a.sin())
+            v(11.0 + det::cos(a), 0.0, det::sin(a))
         });
         assert_eq!(
             refused(
@@ -5829,7 +5829,7 @@ mod tests {
         let g1_ring = NetworkCurve {
             curve: Box::new(F(|t: f64| {
                 let a = std::f64::consts::TAU * t;
-                v(10.0 * a.cos(), 10.0 * a.sin(), 0.0)
+                v(10.0 * det::cos(a), 10.0 * det::sin(a), 0.0)
             })),
             condition: Some(Condition::new(Continuity::G1, Box::new(Plane))),
         };

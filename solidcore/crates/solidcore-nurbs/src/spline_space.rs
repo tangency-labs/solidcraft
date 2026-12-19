@@ -398,12 +398,18 @@ impl Interpolant {
             let (first, values) = space.basis(t, 0)?;
             put(r, first, &values, 1.0);
         }
+        // The seam row of order d scaled by (b - a)^d: a derivative of the basis grows as the
+        // domain's length to the power -d, and the rows of a short domain would set the
+        // factorisation's pivot floor far above its value rows' pivots. Scaled, the system is
+        // the one on the unit domain (the rows take 0 as data, so the solution is unchanged).
+        let mut scale = 1.0;
         for der in 0..p {
             let r = nodes.len() + der;
             let (first, values) = space.basis(b, der)?;
-            put(r, first, &values, 1.0);
+            put(r, first, &values, scale);
             let (first, values) = space.basis(a, der)?;
-            put(r, first, &values, -1.0);
+            put(r, first, &values, -scale);
+            scale *= b - a;
         }
         let lu = Lu::new(n, a_mat)?;
         let conds = nodes.into_iter().map(|t| Cond { t, der: 0 }).collect();
@@ -1079,6 +1085,21 @@ mod tests {
             Interpolant::periodic(sp2, nodes[1..].to_vec()).unwrap_err(),
             Refusal::CurveDefinition
         );
+    }
+
+    /// Periodic interpolation on a short domain is the unit domain's scaled: one cubic span over
+    /// `[0, 1e-6]` with its value at 0 given closes on itself only as a constant (its value,
+    /// slope and curvature equal at both ends leave `c₁ + c₂ + c₃ = 0`, `2c₂ + 3c₃ = 0` and
+    /// `6c₃ = 0` of its power form), so every control value is the given 2.5. Its seam rows,
+    /// unscaled, grow as `1e6^d` and the factorisation called the system singular.
+    #[test]
+    fn periodic_interpolation_on_a_short_domain_is_the_unit_domains() {
+        for h in [1e-6, 1.0, 1e6] {
+            let operator =
+                Interpolant::periodic(Space::polynomial(3, 0.0, h).unwrap(), vec![0.0]).unwrap();
+            let c = operator.fit(&[2.5]).unwrap();
+            assert!(c.iter().all(|x| (x - 2.5).abs() < 1e-12), "{h}: {c:?}");
+        }
     }
 
     #[test]

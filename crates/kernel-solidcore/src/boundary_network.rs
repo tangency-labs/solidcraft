@@ -380,20 +380,23 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
         // surface as their tolerance: the B-rep states the construction's real error, and a
         // body built on the same curve is sewn to it within that tolerance.
         let (made, tolerance) = face_of(&surface, &corners, &[])?;
-        // The sides: the first and last curves each way; on a tube, its two end rings and its
-        // seam (the first curve across), the other curves across lying inside it.
+        // The sides: the first and last curves each way; on a tube, its rings and its seam (the
+        // first curve across), the other curves across lying inside it.
         let mut tube = None;
         if closed_round(&surface) {
             let mut rings_u = false;
             for c in u {
-                rings_u |= is_ring(c)?;
+                rings_u |= closes(c)?;
             }
             tube = Some(rings_u);
         }
-        let sides = match tube {
-            Some(true) => [u.first(), u.last(), v.first(), None],
-            Some(false) => [v.first(), v.last(), u.first(), None],
-            None => [u.first(), u.last(), v.first(), v.last()],
+        // On a tube every ring is a candidate end ring: the kernel orders the rings along the
+        // curves across, so the end ones need not be the first and last given, and a ring side
+        // takes the largest proved gap of the rings (each is on the face within the fit).
+        let sides: Vec<Option<&BoundaryCurve>> = match tube {
+            Some(true) => u.iter().map(Some).chain([v.first()]).collect(),
+            Some(false) => v.iter().map(Some).chain([u.first()]).collect(),
+            None => vec![u.first(), u.last(), v.first(), v.last()],
         };
         let mut boundary: Vec<&BoundaryCurve> = Vec::new();
         for c in sides.into_iter().flatten() {
@@ -436,14 +439,6 @@ fn closed_round(s: &NurbsSurface) -> bool {
 }
 
 type HPointPair = (solidcraft_geom::bspline::HPoint, solidcraft_geom::bspline::HPoint);
-
-/// Whether the boundary curve `c` is closed (its pieces leave no free end): a ring round a tube.
-fn is_ring(c: &BoundaryCurve) -> Result<bool> {
-    match input_curves(c)? {
-        Some(curves) => Ok(free_ends(&c.label, &curves)?.is_empty()),
-        None => Ok(false),
-    }
-}
 
 /// The curves of the sketch segments `segs` of the curve `label` on `plane`, each on
 /// [`crate::freeform::INTERVAL`]: the pieces both the network and the proof of the face's sides
@@ -553,6 +548,26 @@ fn input_curves(c: &BoundaryCurve) -> Result<Option<Vec<(solidcore_record::brep:
     Ok(Some(out))
 }
 
+/// Whether the boundary curve `c` closes on itself, as the network reads it (a curve whose start
+/// and end meet within [`CROSS_TOLERANCE`]): a chain of edges by its topology ([`edge_chain`]),
+/// any other by the start of its first piece and the end of its last (their pieces run in order,
+/// each from where the one before ends). Free ends ([`free_ends`]) don't say it: pieces shorter
+/// than the tolerance leave none free whether or not the chain closes.
+fn closes(c: &BoundaryCurve) -> Result<bool> {
+    if let CurveSource::Edges { body, at } = &c.source {
+        return Ok(edge_chain(body, at)?.1);
+    }
+    let Some(curves) = input_curves(c)? else { return Ok(false) };
+    let (Some((first, [t0, _])), Some((last, [_, t1]))) = (curves.first(), curves.last()) else {
+        return Ok(false);
+    };
+    let read = |curve: &solidcore_record::brep::Curve, t: f64| -> Result<Vec3> {
+        let eval = ExactCurve::read(curve).map_err(|e| KernelError::Failed(format!("boundary surface: {e}")))?;
+        eval.point(t).ok_or_else(|| unproved(&c.label, "an end is not evaluated"))
+    };
+    Ok(read(first, *t0)?.dist(read(last, *t1)?) <= CROSS_TOLERANCE)
+}
+
 /// The ends of the boundary curve `c` (the ends of its pieces that no other piece shares) and the
 /// proved distance of all of it from the face of `made`; `None` for a point, an error (naming the
 /// side) when the distance is not enclosed; the ends are `None` for a closed curve (a ring round
@@ -565,12 +580,13 @@ fn input_gap(c: &BoundaryCurve, made: &Body, zone: f64) -> Result<Option<(Option
     };
     let smlib = made.smlib()?;
     let ends = free_ends(&c.label, &curves)?;
+    let closed = closes(c)?;
     // A closed curve (a ring round a tube) is proved in pieces between the face's vertices on
     // it: its seam vertex lies on it, and across the seam its nearest points on the face would
     // jump from one end of the face's parameters to the other, which no bound over a piece
     // encloses.
     let vertices: Vec<Vec3> =
-        if ends.is_empty() { made.record().vertices.iter().map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).collect() } else { Vec::new() };
+        if closed { made.record().vertices.iter().map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).collect() } else { Vec::new() };
     let mut gap = 0.0_f64;
     for (curve, interval) in &curves {
         let mut cuts = vec![interval[0]];
@@ -586,10 +602,12 @@ fn input_gap(c: &BoundaryCurve, made: &Body, zone: f64) -> Result<Option<(Option
             }
         }
     }
+    if closed {
+        // a ring round a tube: a side whose two ends are one vertex
+        return Ok(Some((None, gap)));
+    }
     match ends.as_slice() {
         [a, z] => Ok(Some((Some([*a, *z]), gap))),
-        // a closed curve: a ring round a tube, a side whose two ends are one vertex
-        [] => Ok(Some((None, gap))),
         _ => Err(unproved(&c.label, "its ends")),
     }
 }
@@ -1911,6 +1929,57 @@ mod tests {
         let want = 2.0 * PI * 10.0 * 30.0;
         let area: f64 = joined.faces(0.001).unwrap().iter().map(|f| f.area).sum();
         assert!(area <= want + 1e-3 && want - area <= 0.063 + 1e-3, "area {area}");
+    }
+
+    /// Rings given out of order: circles of radius 10 at z = 0, 20 and 10, with the issue's four
+    /// lines from z = 0 to 20. The kernel orders the rings along the lines, so the tube's end
+    /// rings are the first and second given, and each is proved as a side: the face is the
+    /// cylinder between z = 0 and 20 (every point 10 from the axis within the fit, its height
+    /// in [0, 20]), three edges on two vertices, area 2π · 10 · 20 read on facets as above, and
+    /// the kernel's check passes it.
+    #[test]
+    fn rings_given_out_of_order_are_the_cylinder() {
+        use std::f64::consts::PI;
+        let circle = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 2.0 * PI };
+        let at = |deg: f64, z: f64| Vec3::new(10.0 * deg.to_radians().det_cos(), 10.0 * deg.to_radians().det_sin(), z);
+        let lines: Vec<BoundaryCurve> =
+            [0.0, 90.0, 180.0, 270.0].iter().enumerate().map(|(k, d)| line3(&format!("w{}", k + 1), at(*d, 0.0), at(*d, 20.0))).collect();
+        let rings = [0.0, 20.0, 10.0].map(|z| sketch(&format!("R{z}"), Plane::XY.offset(z), vec![circle]));
+        let body = boundary_surface(&rings, &lines).unwrap();
+        let check = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{check}");
+        let (points, edges, vertices) = tube_points(&body, 48);
+        assert_eq!((edges, vertices), (3, 2), "two rings and a seam");
+        for p in points {
+            assert!((p.x.det_hypot(p.y) - 10.0).abs() < FIT_TOLERANCE && p.z > -FIT_TOLERANCE && p.z < 20.0 + FIT_TOLERANCE, "{p:?}");
+        }
+        let want = 2.0 * PI * 10.0 * 20.0;
+        let area: f64 = body.faces(0.001).unwrap().iter().map(|f| f.area).sum();
+        assert!(area <= want + 1e-3 && want - area <= 0.042 + 1e-3, "area {area}");
+    }
+
+    /// Whether a curve closes is read from its ends, not from free ends: three lines each
+    /// shorter than the crossing tolerance, (0, 0, 0) → (0.005, 0.005, 0) → (0.010, 0, 0) →
+    /// (0.015, 0.005, 0), leave no end free (each end is within 0.01 of another piece's), yet the
+    /// chain runs from (0, 0, 0) to (0.015, 0.005, 0), 0.0158 apart: open. A sketch circle and a
+    /// pipe's rim (one closed edge) close.
+    #[test]
+    fn a_chain_closes_only_where_its_ends_meet() {
+        use std::f64::consts::PI;
+        let pts = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.005, 0.005, 0.0), Vec3::new(0.010, 0.0, 0.0), Vec3::new(0.015, 0.005, 0.0)];
+        let short = BoundaryCurve { label: "U1".into(), source: CurveSource::Points(pts), continuity: Continuity::G0, strength: 1.0 };
+        assert!(free_ends("U1", &input_curves(&short).unwrap().unwrap()).unwrap().is_empty());
+        assert!(!closes(&short).unwrap());
+        let circle = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: 2.0 * PI };
+        assert!(closes(&sketch("R0", Plane::XY, vec![circle])).unwrap());
+        let pipe = crate::extrude_sheet(&Plane::XY, &[vec![circle]], -10.0, 0.0).unwrap();
+        let rim = BoundaryCurve {
+            label: "rim".into(),
+            source: CurveSource::Edges { body: &pipe, at: vec![Vec3::new(0.0, 10.0, 0.0)] },
+            continuity: Continuity::G0,
+            strength: 1.0,
+        };
+        assert!(closes(&rim).unwrap());
     }
 
     /// The refusals of closed curves name them.
