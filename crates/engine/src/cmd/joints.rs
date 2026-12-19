@@ -1243,8 +1243,8 @@ fn plane_origin(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
 fn datum_placement(s: &Session, v: &Value, occurrence: u64, key: Option<Vec<u64>>, cmd: &str) -> Result<(Option<Vec<u64>>, solidcraft_doc::Mat)> {
     let first = occurrence_path(s, occurrence);
     let given = given_path(s, v, cmd)?;
-    if given.as_ref().is_some_and(|path| path.last() != Some(&occurrence)) {
-        return Err(bad(cmd, "path and occurrence disagree"));
+    if let Some(path) = given.as_ref().filter(|path| path.last() != Some(&occurrence)) {
+        return Err(super::component::path_disagrees(cmd, path));
     }
     let path = given.or(key.filter(|path| path.last() == Some(&occurrence))).filter(|path| *path != first);
     let world = match &path {
@@ -1480,7 +1480,7 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_c
     // A between-faces origin is placed by its first face's point.
     let world = world.or_else(|| faces.map(|[at, _]| at));
     let Some(PickedPlacement { path, source_body }) = picked_placement(s, v, world, cmd)? else {
-        return origin_on_part(s, v, cmd, allow_opposite_circle_axis);
+        return origin_on_part(s, v, cmd, allow_opposite_circle_axis).map_err(|e| nested_pick_hint(s, v, world, e, cmd, allow_opposite_circle_axis));
     };
     let (occurrence, inside) = joints::origin_anchor(&s.doc, &path);
     // Validate and resolve any `snap` on a between-faces origin whose placement is a repeated
@@ -1536,6 +1536,40 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_c
         joints::resolve_origin(&s.doc, &s.model.state(), &o).map_err(|e| bad(cmd, e.to_string()))?;
     }
     Ok(if inside.is_empty() { o } else { JointOrigin { occurrence, inside, snap: o.snap } })
+}
+
+/// An origin refused on the `occurrence` it names, picked on a part placed inside that
+/// occurrence (a sub-assembly's part): the refusal names that part and the `occurrence` and
+/// `path` it is found by, once that origin is checked to be read there. Nothing else changes: the
+/// origin is still refused, not put on the part inside.
+fn nested_pick_hint(s: &Session, v: &Value, world: Option<Vec3>, e: EngineError, cmd: &str, allow_opposite_circle_axis: bool) -> EngineError {
+    let EngineError::BadParams { msg, .. } = &e else { return e };
+    let (Some(world), Some(given)) = (world, v.get("occurrence")) else { return e };
+    let Ok(given) = occurrence_id(s, Some(given), cmd) else { return e };
+    let Some(path) = placement_at(s, world) else { return e };
+    let (Some(at), Some(&inner)) = (path.iter().position(|id| *id == given), path.last()) else { return e };
+    if at + 1 >= path.len() {
+        return e;
+    }
+    let mut on_inner = v.clone();
+    if let Some(m) = on_inner.as_object_mut() {
+        m.insert("occurrence".into(), json!(inner));
+        m.insert("path".into(), json!(path));
+    }
+    if origin_param_with_options(s, Some(&on_inner), cmd, allow_opposite_circle_axis).is_err() {
+        return e;
+    }
+    let ids = path.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+    bad(
+        cmd,
+        format!(
+            "{msg}; the pick [{}, {}, {}] is on occurrence {inner} ({}), placed inside occurrence {given}: pass `occurrence: {inner}, path: [{ids}]`",
+            world.x,
+            world.y,
+            world.z,
+            occurrence_name(s, inner),
+        ),
+    )
 }
 
 /// Resolve the optional inner `snap` of a between-faces origin on `occurrence`, forbidding
