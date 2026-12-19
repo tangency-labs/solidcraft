@@ -1736,8 +1736,25 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             ]);
             if let Some(other) = items(inputs, 3).body_names().into_iter().next() {
                 need_trim(4, msg!("ui.trim_select_other_keep"))?;
-                p.insert("with".into(), json!(other));
-                p.insert("keep_with".into(), points(4).ok_or_else(|| tr!(app, "ui.trim_select_other_keep").to_string())?);
+                let keep_with = points(4).ok_or_else(|| tr!(app, "ui.trim_select_other_keep").to_string())?;
+                // The further surfaces of a trim of three or more, as the feature had them (a
+                // surface now picked as the first other, or as the trimmed one, is not named twice).
+                let more: Vec<(&Value, &Value)> =
+                    match (extra.get("with_more").and_then(Value::as_array), extra.get("keep_with_more").and_then(Value::as_array)) {
+                        (Some(names), Some(keeps)) => {
+                            names.iter().zip(keeps).filter(|(n, _)| n.as_str().is_some_and(|n| n != other && n != body)).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                if more.is_empty() {
+                    p.insert("with".into(), json!(other));
+                    p.insert("keep_with".into(), keep_with);
+                } else {
+                    let names: Vec<Value> = std::iter::once(json!(other)).chain(more.iter().map(|(n, _)| (*n).clone())).collect();
+                    let keeps: Vec<Value> = std::iter::once(keep_with).chain(more.iter().map(|(_, k)| (*k).clone())).collect();
+                    p.insert("with".into(), json!(names));
+                    p.insert("keep_with".into(), json!(keeps));
+                }
                 if *extend {
                     p.insert("extend".into(), json!(true));
                 }
@@ -2351,8 +2368,35 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceTrim { body, plane, tool, tool_body, keep, keep_more, curves, with, keep_with, stitch, extend } => {
+        FeatureKind::SurfaceTrim {
+            body,
+            plane,
+            tool,
+            tool_body,
+            keep,
+            keep_more,
+            curves,
+            with,
+            keep_with,
+            with_more,
+            keep_with_more,
+            stitch,
+            extend,
+        } => {
             let faces = |pts: &mut dyn Iterator<Item = &Position>| -> Vec<Sel> { pts.filter_map(|p| crate::dialogs::face_sel(s, p.0)).collect() };
+            // A trim of three or more surfaces (#34049): the dialog shows the first other surface;
+            // the rest, with what to keep of each, are kept as they were and sent back with it.
+            if with.is_some() && !with_more.is_empty() {
+                kept.insert("with_more".into(), json!(with_more.iter().map(ToString::to_string).collect::<Vec<_>>()));
+                let keeps: Vec<Value> = keep_with_more
+                    .iter()
+                    .map(|k| match k.as_slice() {
+                        [one] => json!([one.0.x, one.0.y, one.0.z]),
+                        many => json!(many.iter().map(|p| json!([p.0.x, p.0.y, p.0.z])).collect::<Vec<_>>()),
+                    })
+                    .collect();
+                kept.insert("keep_with_more".into(), json!(keeps));
+            }
             let tools: Vec<Sel> = match (with, curves) {
                 (Some(_), _) => Vec::new(),
                 (None, Some(c)) if c.curves.is_empty() => {

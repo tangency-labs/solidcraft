@@ -2228,9 +2228,11 @@ fn keep_of(picks: &[Vec3]) -> kernel::TrimKeep<'_> {
 /// `others` (keeping its points) trimmed by every other, as [`mutual_trim`] trims two. Each is
 /// cut in turn by each other surface as it was before the feature, never by one already cut, so
 /// no order between them is chosen: three sheets meeting at a corner each keep their quarter.
-/// With `stitch`, the kept pieces are sewn into the first, and the others are then gone; refused
-/// where they don't join into one body. Each other surface is cut where it is shown from the
-/// first's body, and its kept piece goes back where it was.
+/// One point keeps its side of every cut. Several keep the regions they are in after all the
+/// cuts ([`kept_cells`]), not after each one alone. With `stitch`, the kept pieces are sewn
+/// into the first, and the others are then gone; refused unless every surface joins the rest
+/// along an edge ([`all_joined`]). Each other surface is cut where it is shown from the first's
+/// body, and its kept piece goes back where it was.
 fn several_trim(doc: &Document, st: &mut ModelState, i: usize, keep: &[Vec3], others: &[(&str, &[Vec3])], stitch: bool, extend: bool) -> Result<()> {
     let Some(a) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     // Every surface: its slot, the body, where it is shown from the first (none: in place), the
@@ -2254,25 +2256,15 @@ fn several_trim(doc: &Document, st: &mut ModelState, i: usize, keep: &[Vec3], ot
     }
     let mut trimmed = Vec::with_capacity(members.len());
     for (k, (_, _, _, shown, picks)) in members.iter().enumerate() {
-        let mut cut = shown.clone();
-        for (_, (_, _, _, tool, tool_picks)) in members.iter().enumerate().filter(|(l, _)| *l != k) {
-            let (kept, _) = kernel::mutual_trim(&cut.body, &tool.body, keep_of(picks), keep_of(tool_picks), extend)?;
-            cut = Traced::step(kept, &[&cut]);
-        }
-        trimmed.push(cut);
+        let tools: Vec<(&Traced, &[Vec3])> = members.iter().enumerate().filter(|(l, _)| *l != k).map(|(_, m)| (&m.3, m.4)).collect();
+        trimmed.push(kept_cells(shown, picks, &tools, extend)?);
     }
     if stitch {
-        let bodies: Vec<&kernel::Body> = trimmed.iter().map(|t| &t.body).collect();
-        let sewn = kernel::stitch(&bodies, 0.0)?;
-        // One body needs a seam joining each surface to the rest: at least one fewer seams than
-        // surfaces (an edge count where the stitch's history can't say, as for two).
-        let joined = match kernel::sewn_seams(&sewn) {
-            Ok(seams) => seams.len() + 1 >= trimmed.len(),
-            Err(_) => sewn.edge_count() < trimmed.iter().map(|t| t.body.edge_count()).sum::<usize>(),
-        };
-        if !joined {
+        if !all_joined(&trimmed)? {
             return Err(DocError::Invalid("the trimmed surfaces don't all meet along edges: they can't be stitched into one".into()));
         }
+        let bodies: Vec<&kernel::Body> = trimmed.iter().map(|t| &t.body).collect();
+        let sewn = kernel::stitch(&bodies, 0.0)?;
         let parts: Vec<&Traced> = trimmed.iter().collect();
         let sewn = Traced::step(sewn, &parts);
         if let Some(slot) = st.bodies.get_mut(i) {
@@ -2295,6 +2287,80 @@ fn several_trim(doc: &Document, st: &mut ModelState, i: usize, keep: &[Vec3], ot
         }
     }
     Ok(())
+}
+
+/// `shown` cut by each of `tools` (each with the points it keeps), keeping `picks` of it. One
+/// point keeps its side of each cut. Several keep the regions they lie in once every cut is
+/// made: a region is parted only where one cut runs (the kernel's mutual trim), so cutting all
+/// of `shown` in turn with every point would join again, at the next cut, the pieces an earlier
+/// cut parted. Instead each point is carried through all the cuts alone, keeping only its own
+/// region each time, and the pieces the points end on are sewn into one body. A point on a
+/// piece another point already ended on adds nothing.
+fn kept_cells(shown: &Traced, picks: &[Vec3], tools: &[(&Traced, &[Vec3])], extend: bool) -> Result<Traced> {
+    let cut_through = |mut cut: Traced, keep: kernel::TrimKeep<'_>| -> Result<Traced> {
+        for (tool, tool_picks) in tools {
+            let (kept, _) = kernel::mutual_trim(&cut.body, &tool.body, keep, keep_of(tool_picks), extend)?;
+            cut = Traced::step(kept, &[&cut]);
+        }
+        Ok(cut)
+    };
+    if picks.len() <= 1 {
+        return cut_through(shown.clone(), keep_of(picks));
+    }
+    // Within a few millionths of the surface's size, a point lies on a piece already kept.
+    let tolerance = 4e-6 * shown.body.size().max(1e-9);
+    let mut cells: Vec<Traced> = Vec::new();
+    for p in picks {
+        let on_a_cell = cells.iter().any(|c| (0..c.body.face_count()).any(|f| matches!(c.body.point_lies_on_face(f, *p, tolerance), Ok(Some(_)))));
+        if !on_a_cell {
+            cells.push(cut_through(shown.clone(), kernel::TrimKeep::Regions(std::slice::from_ref(p)))?);
+        }
+    }
+    match cells.len() {
+        0 => Err(DocError::Invalid("pick the side of the surface to keep".into())),
+        1 => cells.pop().ok_or_else(|| DocError::Invalid("pick the side of the surface to keep".into())),
+        _ => {
+            let bodies: Vec<&kernel::Body> = cells.iter().map(|c| &c.body).collect();
+            let sewn = kernel::stitch(&bodies, 0.0)?;
+            let parts: Vec<&Traced> = cells.iter().collect();
+            Ok(Traced::step(sewn, &parts))
+        }
+    }
+}
+
+/// Whether the trimmed surfaces `trimmed` all join into one by their edges: two join when the
+/// stitch of those two alone has a seam between them ([`kernel::sewn_seams`]; a drop in the edge
+/// count where its history can't say, as [`mutual_trim`] decides for two). Every surface must be
+/// reached from the first through such joins. A seam count over all of them at once can't say
+/// this: seams that meet at a corner (three sheets closing it) are one seam there, and several
+/// seams between the same two leave the rest unjoined.
+fn all_joined(trimmed: &[Traced]) -> Result<bool> {
+    let n = trimmed.len();
+    let mut reached = vec![false; n];
+    let mut queue = vec![0];
+    if let Some(r) = reached.first_mut() {
+        *r = true;
+    }
+    while let Some(k) = queue.pop() {
+        for l in 0..n {
+            if reached.get(l).copied().unwrap_or(true) {
+                continue;
+            }
+            let (Some(a), Some(b)) = (trimmed.get(k), trimmed.get(l)) else { continue };
+            let sewn = kernel::stitch(&[&a.body, &b.body], 0.0)?;
+            let met = match kernel::sewn_seams(&sewn) {
+                Ok(seams) => !seams.is_empty(),
+                Err(_) => sewn.edge_count() < a.body.edge_count() + b.body.edge_count(),
+            };
+            if met {
+                if let Some(r) = reached.get_mut(l) {
+                    *r = true;
+                }
+                queue.push(l);
+            }
+        }
+    }
+    Ok(reached.iter().all(|r| *r))
 }
 
 /// Builds a new sheet from the model its picks were made in: with `shown_pick`, the bodies where

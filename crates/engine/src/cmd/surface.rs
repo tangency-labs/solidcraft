@@ -7382,7 +7382,8 @@ mod tests {
     /// one another in one feature, each keeping its quarter in the +x, +y, +z corner: three
     /// 20 × 20 faces, 1200 in area. Stitched, they are one sheet (each face's 4 edges, the three
     /// seams shared: 9 edges), and the two other bodies are gone; reopening rebuilds it.
-    /// Unstitched, each keeps its own 400 under its own name, whichever sheet is `body`.
+    /// Unstitched, each keeps its own 400 under its own name, whichever sheet is `body`; two
+    /// points on one sheet keep the two quarters they are in.
     #[test]
     fn mutual_trim_of_three_sheets_closes_a_corner() {
         let corner = |s: &mut Session| {
@@ -7427,6 +7428,20 @@ mod tests {
                 let bb = solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().bbox;
                 assert!(bb.min.x > -1e-9 && bb.min.y > -1e-9 && bb.min.z > -1e-9, "{body}: {name} in the corner: {bb:?}");
             }
+        }
+
+        // Several points keep the regions they are in after every cut: (5, 5) and (-5, -5) on Z0
+        // keep two opposite quarters, 800, not the halves each cut alone would leave them.
+        let mut s = Session::default();
+        corner(&mut s);
+        run(
+            &mut s,
+            "surface.trim",
+            json!({"body": "Z0", "keep": [[5, 5, 0], [-5, -5, 0]], "with": ["X0", "Y0"], "keep_with": [[0, 5, 5], [5, 0, 5]]}),
+        );
+        assert!((area(&s, "Z0") - 800.0).abs() < 1e-9, "two quarters: {}", area(&s, "Z0"));
+        for name in ["X0", "Y0"] {
+            assert!((area(&s, name) - 400.0).abs() < 1e-9, "{name} {}", area(&s, name));
         }
 
         // `keep_with` needs one entry per surface in `with`.
