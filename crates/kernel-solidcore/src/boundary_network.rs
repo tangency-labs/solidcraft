@@ -564,12 +564,29 @@ fn input_gap(c: &BoundaryCurve, made: &Body, zone: f64) -> Result<Option<(Option
         return Ok(None);
     };
     let smlib = made.smlib()?;
+    let ends = free_ends(&c.label, &curves)?;
+    // A closed curve (a ring round a tube) is proved in pieces between the face's vertices on
+    // it: its seam vertex lies on it, and across the seam its nearest points on the face would
+    // jump from one end of the face's parameters to the other, which no bound over a piece
+    // encloses.
+    let vertices: Vec<Vec3> =
+        if ends.is_empty() { made.record().vertices.iter().map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).collect() } else { Vec::new() };
     let mut gap = 0.0_f64;
     for (curve, interval) in &curves {
-        let bound = smlib.curve_face_gap_bound(curve, *interval, 0, 1e-2 * zone).map_err(|e| crate::smlib_error("SMLib curve/face gap", e))?;
-        gap = gap.max(proved_or_refused(&c.label, bound)?);
+        let mut cuts = vec![interval[0]];
+        if !vertices.is_empty() {
+            let eval = ExactCurve::read(curve).map_err(|e| KernelError::Failed(format!("boundary surface: {e}")))?;
+            cuts.extend(cuts_on(&eval, *interval, &vertices).into_iter().map(|(t, _)| t));
+        }
+        cuts.push(interval[1]);
+        for w in cuts.windows(2) {
+            if let [a, z] = w {
+                let bound = smlib.curve_face_gap_bound(curve, [*a, *z], 0, 1e-2 * zone).map_err(|e| crate::smlib_error("SMLib curve/face gap", e))?;
+                gap = gap.max(proved_or_refused(&c.label, bound)?);
+            }
+        }
     }
-    match free_ends(&c.label, &curves)?.as_slice() {
+    match ends.as_slice() {
         [a, z] => Ok(Some((Some([*a, *z]), gap))),
         // a closed curve: a ring round a tube, a side whose two ends are one vertex
         [] => Ok(Some((None, gap))),
@@ -847,7 +864,11 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64
         if let Some(edges) = seam {
             let mut pieces = Vec::with_capacity(edges.len());
             for (edge, interval) in edges {
-                pieces.push(solidcore_record::brep::OrientedEdge { edge: index(edge)?, forward, pcurve: uv_line(uv(interval[0]), uv(interval[1]), interval) });
+                pieces.push(solidcore_record::brep::OrientedEdge {
+                    edge: index(edge)?,
+                    forward,
+                    pcurve: uv_line(uv(interval[0]), uv(interval[1]), interval),
+                });
             }
             if !forward {
                 pieces.reverse();
@@ -1807,7 +1828,7 @@ mod tests {
         let (points, edges, vertices) = tube_points(&body, 48);
         assert_eq!((edges, vertices), (3, 2), "two rings and a seam");
         for p in points {
-            assert!((p.x.hypot(p.y) - 10.0).abs() < FIT_TOLERANCE && p.z > -FIT_TOLERANCE && p.z < 20.0 + FIT_TOLERANCE, "{p:?}");
+            assert!((p.x.det_hypot(p.y) - 10.0).abs() < FIT_TOLERANCE && p.z > -FIT_TOLERANCE && p.z < 20.0 + FIT_TOLERANCE, "{p:?}");
         }
         let want = 2.0 * PI * 10.0 * 20.0;
         let area: f64 = body.faces(0.001).unwrap().iter().map(|f| f.area).sum();
@@ -1840,13 +1861,16 @@ mod tests {
         assert!(check.is_valid(), "{check}");
         let (points, ..) = tube_points(&body, 48);
         for p in points {
-            assert!((p.x.hypot(p.y) - 10.0).abs() < FIT_TOLERANCE, "{p:?}");
+            assert!((p.x.det_hypot(p.y) - 10.0).abs() < FIT_TOLERANCE, "{p:?}");
         }
         let want = 2.0 * PI * 10.0 * 20.0;
         let area: f64 = body.faces(0.001).unwrap().iter().map(|f| f.area).sum();
         assert!(area <= want + 1e-3 && want - area <= 0.042 + 1e-3, "area {area}");
         let err = boundary_surface(&[rim("low", low, 0.0, Continuity::G1), rim("high", high, 20.0, Continuity::G0)], &[]).unwrap_err();
-        assert_eq!(err, KernelError::Invalid("not supported yet: low is closed: Tangent or Curvature continuity on a closed curve; set it to Position".into()));
+        assert_eq!(
+            err,
+            KernelError::Invalid("not supported yet: low is closed: Tangent or Curvature continuity on a closed curve; set it to Position".into())
+        );
     }
 
     /// A tube joined to a pipe. The pipe: a sketch circle of radius 10 extruded over z in

@@ -1134,7 +1134,7 @@ impl<'a> Track<'a> {
 
     /// The normalised arc length `s` in the curve's current direction and from its seam, of the
     /// one `raw` along the curve as given: the inverse of the map [`Track::point`] reads by.
-    fn from_raw(&self, raw: f64) -> f64 {
+    fn s_of_raw(&self, raw: f64) -> f64 {
         let r = if self.closed {
             (raw - self.offset).rem_euclid(1.0)
         } else {
@@ -1187,13 +1187,13 @@ impl<'a> Track<'a> {
 
     /// Normalised arc length at the curve's joints, in its current direction.
     fn joint_params(&self) -> Vec<f64> {
-        let mut out: Vec<f64> = self.joints.iter().map(|s| self.from_raw(*s)).collect();
+        let mut out: Vec<f64> = self.joints.iter().map(|s| self.s_of_raw(*s)).collect();
         // A closed curve runs on from its end into its start, where it may turn (pieces that
         // join there, a drawn loop's corner), and its seam need not be there: its start is a
         // joint too, unless it is the seam (within the gap breaks are told apart by), where the
         // domain's ends already break it.
         if self.closed {
-            let start = self.from_raw(0.0);
+            let start = self.s_of_raw(0.0);
             if start > BREAK_GAP && start < 1.0 - BREAK_GAP {
                 out.push(start);
             }
@@ -1353,9 +1353,10 @@ fn closest(a: &mut Track, b: &mut Track, tol: f64) -> Step<Crossing> {
                     d
                 }
             };
-            if !found.iter().any(|f| {
-                apart(f.s, c.s, a.closed) < 1e-6 && apart(f.r, c.r, b.closed) < 1e-6
-            }) {
+            if !found
+                .iter()
+                .any(|f| apart(f.s, c.s, a.closed) < 1e-6 && apart(f.r, c.r, b.closed) < 1e-6)
+            {
                 found.push(c);
             }
         } else if miss.is_none_or(|(g, _)| gap < g) {
@@ -3155,7 +3156,7 @@ fn construct<'a>(
     if let Some(au) = &plain_u {
         base_u.extend(au.knots());
     }
-    let u_joints = joint_breaks(us, &up);
+    let u_joints = joint_breaks(us, &up, tol.cross);
     base_u.extend(u_joints.iter().flatten());
     let base_u = sorted_breaks(base_u);
     let (u_space, u_ctrl) = {
@@ -3292,7 +3293,7 @@ fn construct<'a>(
     if let Some(av) = &plain_v {
         base_v.extend(av.knots());
     }
-    let v_joints = joint_breaks(vs, &vp);
+    let v_joints = joint_breaks(vs, &vp, tol.cross);
     base_v.extend(v_joints.iter().flatten());
     let base_v = sorted_breaks(base_v);
     let (v_space, v_ctrl) = {
@@ -5116,14 +5117,13 @@ fn nearest_on_ring(t: &mut Track, p: Vec3) -> Step<f64> {
             d(*a).total_cmp(&d(*b))
         })
         .unwrap_or(0);
-    let cell = t
-        .s
-        .windows(2)
-        .filter_map(|w| match w {
-            [a, b] => Some(b - a),
-            _ => None,
-        })
-        .fold(0.0, f64::max);
+    let cell =
+        t.s.windows(2)
+            .filter_map(|w| match w {
+                [a, b] => Some(b - a),
+                _ => None,
+            })
+            .fold(0.0, f64::max);
     let mid = t.sample_s(k);
     let (mut lo, mut hi) = (mid - cell, mid + cell);
     let g = 0.5 * (5f64.sqrt() - 1.0);
@@ -5201,14 +5201,38 @@ fn transpose(m: &[Vec<Vec3>]) -> Vec<Vec<Vec3>> {
 /// natural cubic's third derivative does at each of its fit points), and a cubic spline follows
 /// such a jump only where it has a knot: without one there it converges slowly, and a curve that
 /// bends tightly at a joint can't be fitted within the tolerance at all.
-fn joint_breaks(tracks: &[Track], places: &[Placement]) -> Vec<Vec<f64>> {
+///
+/// On a ring, a joint within `cross` (along the ring) of its seam or of a crossing is taken at
+/// it, as two points that close are one crossing. A ring's seam and its crossings are located
+/// points: a seam found as the point nearest another ring's lies on a flat minimum of the
+/// distance, read only to about `√(2ε)` of that distance over the ring's length (5e-9 of a
+/// R10 ring for rings 20 apart), so a joint at the seam or at a crossing (a sketch circle's
+/// quarter points, where lines cross it at 0°, 90°, ...) came out a few 1e-9 beside it, a
+/// second break that close: a fitting space no interpolation solves (#34061). Moving a break
+/// changes no checked value, since the fit is held to its tolerance wherever its breaks are.
+fn joint_breaks(tracks: &[Track], places: &[Placement], cross: f64) -> Vec<Vec<f64>> {
     tracks
         .iter()
         .zip(places)
         .map(|(t, p)| {
+            let located: Vec<(f64, f64)> = if t.closed && t.length > 0.0 {
+                [0.0, 1.0]
+                    .into_iter()
+                    .chain(p.at.iter().copied())
+                    .map(|x| (x, p.map.eval(x)[0]))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             t.joint_params()
                 .into_iter()
-                .map(|s| p.param_of(s))
+                .map(|s| {
+                    located
+                        .iter()
+                        .filter(|(_, at)| (s - at).abs() * t.length <= cross)
+                        .min_by(|a, b| (s - a.1).abs().total_cmp(&(s - b.1).abs()))
+                        .map_or_else(|| p.param_of(s), |(x, _)| *x)
+                })
                 .collect()
         })
         .collect()
@@ -5553,7 +5577,10 @@ mod tests {
         deg.iter()
             .map(|d| {
                 let a = d.to_radians();
-                line(v(r0 * a.cos(), r0 * a.sin(), 0.0), v(r1 * a.cos(), r1 * a.sin(), h))
+                line(
+                    v(r0 * a.cos(), r0 * a.sin(), 0.0),
+                    v(r1 * a.cos(), r1 * a.sin(), h),
+                )
             })
             .collect()
     }
@@ -5582,9 +5609,8 @@ mod tests {
         let (du, dv) = domain(s);
         for k in 0..=10 {
             let w = dv[0] + (dv[1] - dv[0]) * f64::from(k) / 10.0;
-            let at = |u: f64, upper: bool| {
-                s.derivs(u, w, Side::Left, Side::Left, upper, 2, 0).unwrap()
-            };
+            let at =
+                |u: f64, upper: bool| s.derivs(u, w, Side::Left, Side::Left, upper, 2, 0).unwrap();
             let (a, b) = (at(du[0], false), at(du[1], true));
             for order in 0..=2 {
                 let (x, y) = (a[order][0], b[order][0]);
@@ -5616,7 +5642,11 @@ mod tests {
         );
         assert!(off_frustum(&s, 10.0, 10.0, 20.0) < 2e-5);
         let want = std::f64::consts::TAU * 10.0 * 20.0;
-        assert!((area(&s, 128) - want).abs() < 1e-4 * want, "{}", area(&s, 128));
+        assert!(
+            (area(&s, 128) - want).abs() < 1e-4 * want,
+            "{}",
+            area(&s, 128)
+        );
         closes_round_in_u(&s);
         // the seam on the first line, at 90°, wherever the rings start (here at 45° and -100°,
         // the second running clockwise): the same cylinder
@@ -5627,6 +5657,70 @@ mod tests {
         assert!(off_frustum(&s, 10.0, 10.0, 20.0) < 2e-5);
         assert!((eval(&s, domain(&s).0[0], 0.5) - v(0.0, 10.0, 10.0)).length() < 2e-5);
         closes_round_in_u(&s);
+    }
+
+    /// A ring of radius `r` at height `z` read with joints at its quarter points, as a sketch
+    /// circle is (its spans end there, `sources::CurveChain`), from angle 0 counter-clockwise.
+    struct QuarterRing(f64, f64);
+    impl NetCurve for QuarterRing {
+        fn point(&mut self, t: f64) -> Option<Vec3> {
+            let a = std::f64::consts::TAU * t;
+            Some(v(self.0 * a.cos(), self.0 * a.sin(), self.1))
+        }
+        fn joints(&self) -> Vec<f64> {
+            vec![0.25, 0.5, 0.75]
+        }
+    }
+    fn quarter_ring<'a>(r: f64, z: f64) -> NetworkCurve<'a> {
+        NetworkCurve {
+            curve: Box::new(QuarterRing(r, z)),
+            condition: None,
+        }
+    }
+
+    /// #34061, at the app's tolerances (crossings 0.01, fit 1e-4): rings whose joints are at
+    /// their quarter points, with lines crossing them there (0°, 90°, 180°, 270°: the issue's
+    /// tube, its rings sketch circles), and a loft of two plain rings, whose second seam is found
+    /// as the point nearest the first's. Each seam or crossing is located to a few 1e-9 of the
+    /// ring, so a joint at it, or the second ring's start, came out a second break that close
+    /// beside it and no interpolation solved the fitting space ("solidcore failed (status
+    /// 1001)"). Both are the cylinder r = 10, h = 20, to the fit, of area 2π · 10 · 20 (the
+    /// midpoint rule exact as in `rings_and_lines_on_a_cylinder_build_the_cylinder_closed_round`).
+    #[test]
+    fn rings_with_joints_at_crossings_and_a_plain_loft_build_at_the_app_tolerances() {
+        let app = Tolerances {
+            cross: 0.01,
+            fit: 1e-4,
+        };
+        let want = std::f64::consts::TAU * 10.0 * 20.0;
+        let build = |u: Vec<NetworkCurve>, vs: Vec<NetworkCurve>| {
+            let s = network_surface(&Kernel::default(), u, vs, app)
+                .unwrap()
+                .unwrap();
+            s.nurb.as_ref().unwrap().clone()
+        };
+        for s in [
+            build(
+                vec![quarter_ring(10.0, 0.0), quarter_ring(10.0, 20.0)],
+                generators(10.0, 10.0, 20.0, &[0.0, 90.0, 180.0, 270.0]),
+            ),
+            build(
+                vec![quarter_ring(10.0, 0.0), quarter_ring(10.0, 20.0)],
+                Vec::new(),
+            ),
+            build(
+                vec![ring(10.0, 0.0, 0.0, 1.0), ring(10.0, 20.0, 0.0, 1.0)],
+                Vec::new(),
+            ),
+        ] {
+            assert!(off_frustum(&s, 10.0, 10.0, 20.0) < 2e-4);
+            assert!(
+                (area(&s, 128) - want).abs() < 1e-4 * want,
+                "{}",
+                area(&s, 128)
+            );
+            closes_round_in_u(&s);
+        }
     }
 
     /// A frustum: rings of radius 10 at z = 0 and 5 at z = 20, and lines between them at 0°,
@@ -5644,7 +5738,11 @@ mod tests {
         );
         assert!(off_frustum(&s, 10.0, 5.0, 20.0) < 2e-5);
         let want = std::f64::consts::PI * 15.0 * 425f64.sqrt();
-        assert!((area(&s, 128) - want).abs() < 1e-4 * want, "{}", area(&s, 128));
+        assert!(
+            (area(&s, 128) - want).abs() < 1e-4 * want,
+            "{}",
+            area(&s, 128)
+        );
         closes_round_in_u(&s);
     }
 
@@ -5655,10 +5753,17 @@ mod tests {
     /// take the line as their seam, the second ring turned to run the first's way.
     #[test]
     fn a_loft_of_rings_is_the_cylinder_closed_round() {
-        let s = built(vec![ring(10.0, 0.0, 0.0, 1.0), ring(10.0, 20.0, 1.0, -1.0)], vec![]);
+        let s = built(
+            vec![ring(10.0, 0.0, 0.0, 1.0), ring(10.0, 20.0, 1.0, -1.0)],
+            vec![],
+        );
         assert!(off_frustum(&s, 10.0, 10.0, 20.0) < 2e-5);
         let want = std::f64::consts::TAU * 10.0 * 20.0;
-        assert!((area(&s, 128) - want).abs() < 1e-4 * want, "{}", area(&s, 128));
+        assert!(
+            (area(&s, 128) - want).abs() < 1e-4 * want,
+            "{}",
+            area(&s, 128)
+        );
         closes_round_in_u(&s);
         let s = built(
             vec![ring(10.0, 0.0, 0.0, 1.0), ring(10.0, 20.0, 0.0, -1.0)],
@@ -5679,7 +5784,11 @@ mod tests {
         );
         assert!(off_frustum(&s, 10.0, 0.0, 10.0) < 2e-5);
         let want = std::f64::consts::PI * 10.0 * 200f64.sqrt();
-        assert!((area(&s, 128) - want).abs() < 1e-4 * want, "{}", area(&s, 128));
+        assert!(
+            (area(&s, 128) - want).abs() < 1e-4 * want,
+            "{}",
+            area(&s, 128)
+        );
         closes_round_in_u(&s);
     }
 
@@ -5695,15 +5804,27 @@ mod tests {
             v(11.0 + a.cos(), 0.0, a.sin())
         });
         assert_eq!(
-            refused(vec![ring(10.0, 0.0, 0.0, 1.0), ring(12.0, 0.0, 0.0, 1.0)], vec![meridian]),
-            NetworkSurfaceRefusal::ClosedBothWays { u: u_id(0), v: v_id(0) }
+            refused(
+                vec![ring(10.0, 0.0, 0.0, 1.0), ring(12.0, 0.0, 0.0, 1.0)],
+                vec![meridian]
+            ),
+            NetworkSurfaceRefusal::ClosedBothWays {
+                u: u_id(0),
+                v: v_id(0)
+            }
         );
         assert_eq!(
             refused(
-                vec![ring(10.0, 0.0, 0.0, 1.0), line(v(10.0, 0.0, 20.0), v(0.0, 10.0, 20.0))],
+                vec![
+                    ring(10.0, 0.0, 0.0, 1.0),
+                    line(v(10.0, 0.0, 20.0), v(0.0, 10.0, 20.0))
+                ],
                 vec![]
             ),
-            NetworkSurfaceRefusal::ClosedAndOpen { closed: u_id(0), open: u_id(1) }
+            NetworkSurfaceRefusal::ClosedAndOpen {
+                closed: u_id(0),
+                open: u_id(1)
+            }
         );
         let g1_ring = NetworkCurve {
             curve: Box::new(F(|t: f64| {
@@ -5719,7 +5840,10 @@ mod tests {
         let mut across = generators(10.0, 10.0, 20.0, &[0.0, 180.0]);
         across[1].condition = Some(Condition::new(Continuity::G1, Box::new(Plane)));
         assert_eq!(
-            refused(vec![ring(10.0, 0.0, 0.0, 1.0), ring(10.0, 20.0, 0.0, 1.0)], across),
+            refused(
+                vec![ring(10.0, 0.0, 0.0, 1.0), ring(10.0, 20.0, 0.0, 1.0)],
+                across
+            ),
             NetworkSurfaceRefusal::ConditionInside { curve: v_id(1) }
         );
     }
