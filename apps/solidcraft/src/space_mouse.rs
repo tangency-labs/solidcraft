@@ -412,7 +412,7 @@ impl Reading {
     }
 
     /// A new value of all six axes, arrived at `now` ([`Reading::record`]).
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     fn record_all(&mut self, axes: Axes, now: Instant) {
         let values: [i16; 6] = axes.into();
         for (axis, value) in values.into_iter().enumerate() {
@@ -1557,7 +1557,11 @@ fn start_driver_client(ctx: &Context, shared: &Arc<Mutex<Reading>>) {
             }
             Event::Axes { translation, rotation } => {
                 if let Ok(mut reading) = shared.lock() {
-                    reading.record_all(Axes { translation, rotation }, Instant::now());
+                    let now = Instant::now();
+                    let values: [i16; 6] = Axes { translation, rotation }.into();
+                    for (axis, value) in values.into_iter().enumerate() {
+                        reading.record(axis, value, now);
+                    }
                     reading.arrived = true;
                     ctx.request_repaint_after(REPAINT_EVERY);
                 }
