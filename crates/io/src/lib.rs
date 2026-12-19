@@ -140,6 +140,18 @@ pub use native_cad::native_cad_to_step;
 pub use native_cad::read_usd;
 pub use native_cad::usd_from_design;
 pub use native_cad::usd_records;
+#[cfg(feature = "solidcore")]
+pub mod osd;
+#[cfg(not(feature = "solidcore"))]
+pub mod osd {
+    pub const MAX_BYTES: usize = 64 << 20;
+
+    pub fn read(_bytes: &[u8], _file: &str, _solid: bool) -> Result<(solidcraft_doc::Document, serde_json::Value), String> {
+        Err("OSD import requires the solidcore kernel".into())
+    }
+}
+#[cfg(feature = "solidcore")]
+mod osd_out;
 pub mod paper;
 mod pat;
 mod pcd;
@@ -171,6 +183,11 @@ pub mod test_support {
 mod threemf;
 pub mod urdf;
 pub mod vfs;
+
+/// Whether this path selects the built-in SprutCAM OSD importer.
+pub fn is_osd_path(path: &str) -> bool {
+    formats::import_for_path(path).is_some_and(|format| format.id == "osd")
+}
 
 pub use airfoil::Airfoil;
 pub use airfoil::AirfoilFormat;
@@ -1118,6 +1135,7 @@ pub enum Format {
     StlBinary,
     StlAscii,
     Obj,
+    Osd,
     Step,
     Iges,
     ThreeMf,
@@ -1158,6 +1176,7 @@ impl Format {
             "stl" => Format::StlBinary,
             "stla" | "stl-ascii" => Format::StlAscii,
             "obj" => Format::Obj,
+            "osd" => Format::Osd,
             "step" | "stp" => Format::Step,
             "igs" | "iges" => Format::Iges,
             "3mf" => Format::ThreeMf,
@@ -1282,16 +1301,19 @@ pub fn export_mesh_at(b: &solidcraft_kernel::Body, quality: impl Into<MeshOption
 /// export, naming the face. With it, a note for each face left short of the smallest angle or
 /// the chord tolerance (and each edge whose sampling stopped off it), for the export's warnings.
 pub fn export_mesh_noted(b: &solidcraft_kernel::Body, quality: impl Into<MeshOptions>) -> Result<(Mesh, Vec<String>)> {
-    export_mesh_sized(b, b.size(), quality.into())
+    let options = quality.into();
+    export_mesh_spec(b, &options.quality.spec(b.size()), options.faces())
 }
 
-/// [`export_mesh_noted`] with the chord taken from `size` rather than the body's own: placements
-/// of one part ([`shared_placements`]) all take their first placement's, so they ask for the one
-/// mesh (a rotated copy's box, and so its own size, is not the part's).
-fn export_mesh_sized(b: &solidcraft_kernel::Body, size: f64, options: MeshOptions) -> Result<(Mesh, Vec<String>)> {
-    let spec = options.quality.spec(size);
-    let (mesh, stats) = b.export_mesh_with(&spec, options.faces())?;
-    Ok((mesh, mesh_notes(&stats, &spec)))
+/// Export to an explicit mesh specification. All placements of one part use the same
+/// chord tolerance, even when their rotated bounding boxes have different sizes.
+fn export_mesh_spec(
+    b: &solidcraft_kernel::Body,
+    spec: &solidcraft_kernel::MeshSpec,
+    faces: solidcraft_kernel::FaceModes,
+) -> Result<(Mesh, Vec<String>)> {
+    let (mesh, stats) = b.export_mesh_with(spec, faces)?;
+    Ok((mesh, mesh_notes(&stats, spec)))
 }
 
 /// A line for each face the mesh path left short of its shape or its tolerance, and each edge
@@ -2142,10 +2164,19 @@ fn obj_export(sel: &[&solidcraft_doc::ModelBody], mtl_name: &str, quality: MeshO
 }
 
 /// A body's export mesh as [`shared_placements`] gives it: its part's mesh placed
-/// ([`PartMesh::placed`]) for a placement of a part, else its own ([`export_mesh_sized`]), its
+/// ([`PartMesh::placed`]) for a placement of a part, else its own ([`export_mesh_spec`]), its
 /// chord from `size`, with its notes, each led by the body's name. A mesh it cannot make is an
 /// error led by the body's name too, so an export of several bodies says whose face it is.
-fn body_mesh(b: &solidcraft_doc::ModelBody, (body, size, part): &Placed, quality: MeshOptions) -> Result<(Mesh, Vec<String>)> {
+fn body_mesh(b: &solidcraft_doc::ModelBody, placed: &Placed, options: MeshOptions) -> Result<(Mesh, Vec<String>)> {
+    body_mesh_spec(b, placed, &options.quality.spec(placed.1), options.faces())
+}
+
+fn body_mesh_spec(
+    b: &solidcraft_doc::ModelBody,
+    (body, _, part): &Placed,
+    spec: &solidcraft_kernel::MeshSpec,
+    faces: solidcraft_kernel::FaceModes,
+) -> Result<(Mesh, Vec<String>)> {
     #[cfg(test)]
     if test_unmeshable::is(&b.name) {
         return Err(IoError::Invalid(format!("{}: tessellation: face 7 (cylinder): boundary crosses itself", b.name)));
@@ -2155,12 +2186,12 @@ fn body_mesh(b: &solidcraft_doc::ModelBody, (body, size, part): &Placed, quality
         other => other,
     };
     let placed = match part {
-        Some((part, rel)) => part.placed(&quality.quality.spec(*size), quality.faces(), rel).map_err(named)?,
+        Some((part, rel)) => part.placed(spec, faces, rel).map_err(named)?,
         None => None,
     };
     let (mesh, notes) = match placed {
         Some(placed) => placed,
-        None => export_mesh_sized(body, *size, quality).map_err(named)?,
+        None => export_mesh_spec(body, spec, faces).map_err(named)?,
     };
     Ok((mesh, notes.into_iter().map(|n| format!("{}: {n}", b.name)).collect()))
 }
@@ -2294,7 +2325,7 @@ fn placed_vertices_match(original: &solidcraft_kernel::Body, copy: &solidcraft_k
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MeshFailures {
     KeepSuccessfulBodies,
-    RequireAllSelected,
+    RequireAllSelected(&'static str),
 }
 
 /// `f` for each body of an export and the body it is meshed as ([`shared_placements`]), on
@@ -2345,8 +2376,8 @@ fn per_placed_body<'a, R: Send>(
                 notes.extend(item_notes);
             }
             Some(Err(e)) => {
-                if failures == MeshFailures::RequireAllSelected {
-                    return Err(IoError::Invalid(format!("3MF export could not mesh selected body `{}`: {e}", b.name)));
+                if let MeshFailures::RequireAllSelected(format) = failures {
+                    return Err(IoError::Invalid(format!("{format} export could not mesh selected body `{}`: {e}", b.name)));
                 }
                 notes.push(format!("{}: skipped: meshing failed ({e})", b.name));
                 if first_err.is_none() {
@@ -2355,7 +2386,7 @@ fn per_placed_body<'a, R: Send>(
             }
             None => {
                 let e = IoError::Invalid(format!("body {}: meshing it failed", b.name));
-                if failures == MeshFailures::RequireAllSelected {
+                if matches!(failures, MeshFailures::RequireAllSelected(_)) {
                     return Err(e);
                 }
                 notes.push(format!("{}: skipped: meshing failed ({e})", b.name));
@@ -2536,6 +2567,27 @@ pub fn export_with_parts_as_noted(
             };
             (bytes, notes)
         }
+        #[cfg(not(feature = "solidcore"))]
+        Format::Osd => return Err(IoError::Invalid("OSD export requires the solidcore kernel".into())),
+        #[cfg(feature = "solidcore")]
+        Format::Osd => {
+            let (items, mut notes) = per_placed_body(&sel, MeshFailures::RequireAllSelected("OSD"), |b, placed| {
+                if !b.body.is_mesh()
+                    && let Some(mesh) = solidcraft_osd::export::polygon_mesh(b.body.record())
+                {
+                    return Ok((mesh, Vec::new()));
+                }
+                // A display stream needs the chosen chord accuracy, including on holes. Slender
+                // triangles on flat regions do not need refinement solely to improve their angles.
+                let spec = solidcraft_kernel::MeshSpec { min_angle: 1.0, ..quality.quality.spec(placed.1) };
+                body_mesh_spec(b, placed, &spec, quality.faces()).or_else(|error| {
+                    let mesh = osd_out::verified_planar_mesh(&b.body, spec.chord).ok_or(error)?;
+                    Ok((mesh, vec![format!("{}: verified the polygon triangulation against every planar face area", b.name)]))
+                })
+            })?;
+            let bytes = solidcraft_kernel::guard("OSD export", || Ok(osd_out::write(&items, &mut notes)))??;
+            (bytes, notes)
+        }
         Format::Obj => {
             // One file, so no material library: a mesh file that names a library nobody wrote
             // would come out in the reader's default grey.
@@ -2559,7 +2611,7 @@ pub fn export_with_parts_as_noted(
         Format::ThreeMf | Format::ThreeMfTagged => {
             // The Save As Mesh dialog passes every body the user selected, including
             // Select All. Reject an incomplete selection before a caller writes the file.
-            let failures = if bodies.is_empty() { MeshFailures::KeepSuccessfulBodies } else { MeshFailures::RequireAllSelected };
+            let failures = if bodies.is_empty() { MeshFailures::KeepSuccessfulBodies } else { MeshFailures::RequireAllSelected("3MF") };
             let (items, notes) = per_placed_body(&sel, failures, |b, body| mesh_object(b, body, format == Format::ThreeMfTagged, quality))?;
             let (kept_bodies, objs): (Vec<_>, Vec<_>) = items.into_iter().unzip();
             let index = |n: &String| kept_bodies.iter().position(|b| &b.name == n);
@@ -3569,7 +3621,7 @@ mod tests {
                 body_mesh(b, body, MeshQuality::default().into())
             }
         };
-        let error = per_placed_body(&sel, MeshFailures::RequireAllSelected, mesh).unwrap_err().to_string();
+        let error = per_placed_body(&sel, MeshFailures::RequireAllSelected("3MF"), mesh).unwrap_err().to_string();
         assert!(error.contains("BrokenSliver") && error.contains("face 0"), "{error}");
         let (items, notes) = per_placed_body(&sel, MeshFailures::KeepSuccessfulBodies, mesh)?;
         assert_eq!(items.len(), 1, "only the valid body is kept");

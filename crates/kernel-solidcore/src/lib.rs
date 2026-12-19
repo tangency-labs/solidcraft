@@ -617,6 +617,8 @@ pub use sew::sew_touching_traced;
 pub use solidcore_ops::ChamfersAsBeforeScope;
 pub use solidcore_ops::edge_contacts::{EdgeOnFace, FlushEdges, SideEdges, flush_edges};
 pub use solidcore_ops::error::{DomeRefusal, DomeShape};
+/// Format-independent geometry recovery from faceted models.
+pub use solidcore_ops::facet_recovery;
 pub use solidcore_ops::measure::angle_between_deg;
 pub use solidcore_ops::measure::coaxial_overlap;
 pub use solidcore_ops::measure::cone_radius;

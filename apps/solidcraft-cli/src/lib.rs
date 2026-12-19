@@ -954,9 +954,12 @@ fn warn_if_open_elsewhere(path: &str) {
     }
 }
 
-/// A STEP, mesh or point cloud file: the inputs `--fail-on-import-warnings` is about.
+/// A STEP, mesh, point cloud or OSD file: the inputs `--fail-on-import-warnings` is about.
 fn is_import_file(path: &str) -> bool {
-    solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_mesh_path(path) || solidcraft_engine::io::is_point_cloud_path(path)
+    solidcraft_engine::io::is_step_path(path)
+        || solidcraft_engine::io::is_mesh_path(path)
+        || solidcraft_engine::io::is_point_cloud_path(path)
+        || solidcraft_engine::io::is_osd_path(path)
 }
 
 /// The error `--fail-on-import-warnings` stops the load of `path` with, after its warnings.

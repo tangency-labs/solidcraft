@@ -97,6 +97,7 @@ pub const TABLE: &[(&str, Class)] = &[
     // multibody dynamics (rigid bodies, joints, forces, time integration; geom only)
     ("dynamics", Class::Layer(1)),
     ("doc", Class::Layer(2)),
+    ("osd", Class::Layer(2)),
     ("io", Class::Layer(3)),
     // the stable snapshot analysis tools read designs through (reads designs with io)
     ("exchange", Class::Layer(3)),

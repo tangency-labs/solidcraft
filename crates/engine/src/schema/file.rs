@@ -549,7 +549,7 @@ pub struct ExportParams {
     /// The file to write. A multi-file plugin writes a zip for a .zip ending, otherwise a folder.
     #[serde(default)]
     pub path: Option<String>,
-    /// The format: stl, stla, obj, step, 3mf, 3mf-tagged, glb, usd, 3dm, urdf, mjcf, sdf or json,
+    /// The format: stl, stla, obj, osd, step, 3mf, 3mf-tagged, glb, usd, 3dm, urdf, mjcf, sdf or json,
     /// or a file name whose extension names it (a `.xml` path alone is not MJCF), or an installed
     /// exporter plugin as `plugin_id.entry` (`plugin.list`'s `exporters`). Default: from the path's
     /// extension; an extension SolidCraft does not write goes to the exporter plugin that claims it.
@@ -1360,6 +1360,14 @@ impl JsonSchema for MaxPoints {
     }
 }
 
+/// Representation requested for a SprutCAM OSD model.
+#[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum OsdGeometryParam {
+    Solid,
+    Mesh,
+}
+
 /// `history` of `doc.open`: rebuild a FreeCAD file's sketches and features, or bring in only
 /// its solids.
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
@@ -1470,7 +1478,7 @@ fn kicad_representation_schema(_: &mut SchemaGenerator) -> Schema {
 /// Open a file as the design: a SolidCraft design (`.sc`, or a `.solidcraft` design from an
 /// earlier release), a `.dxf` or `.svg` drawing (a new, unsaved design with an XY sketch, with
 /// the units and defaults of `sketch.insert_dxf` and `sketch.insert_svg`), a STEP, IGES,
-/// FreeCAD, Rhino, 3MF, STL, OBJ or glTF file (a new design holding the file as a component
+/// FreeCAD, Rhino, 3MF, STL, OBJ, glTF or SprutCAM OSD file (a new design holding the file as a component
 /// named after it, as `file.insert_step` and `file.insert_mesh` make), or a `.ply`, `.pcd`,
 /// `.e57`, `.xyz`, `.pts` or `.asc` point cloud (a new design holding it, as `pointcloud.insert`
 /// makes). The open design is replaced, unless it is not empty: the window opens the file in a
@@ -1526,6 +1534,9 @@ pub struct OpenParams {
     /// feature, its other meshes as mesh bodies). Default: meshes.
     #[serde(default)]
     pub geometry: Option<super::insert_mesh::GeometryParam>,
+    /// For OSD files only. Reconstruct editable geometry (default), or keep the source mesh.
+    #[serde(default)]
+    pub osd_geometry: Option<OsdGeometryParam>,
     /// For a 3MF, STL, OBJ or glTF file only (refused for any other): true moves the mesh so its
     /// box is centred on X and Y with its base on Z = 0. Default: false.
     #[serde(default)]
@@ -1869,9 +1880,12 @@ pub struct OpenedPointCloud {
     pub param_warnings: Vec<String>,
 }
 
-/// What `doc.open` returns for a STEP, IGES, FreeCAD, Rhino, 3MF, STL, OBJ or glTF file.
+/// What `doc.open` returns for a STEP, IGES, FreeCAD, Rhino, 3MF, STL, OBJ, glTF or SprutCAM OSD file.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct OpenedFile {
+    /// OSD reconstruction details, including open surfaces retained from the source.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub loss_report: Option<crate::plugin::LossReport>,
     /// The file opened.
     pub path: String,
     /// How many features the design has.

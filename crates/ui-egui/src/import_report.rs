@@ -24,12 +24,15 @@ pub(crate) struct Shown {
     pub(crate) open: bool,
 }
 
-/// Show `result`'s loss report, when it is the reply of an import by a plugin.
+/// Show a native reader's or a plugin's import report.
 pub(crate) fn offer(app: &mut SolveApp, result: &Value) {
     let Some(report) = result.get("loss_report").and_then(|r| serde_json::from_value::<LossReport>(r.clone()).ok()) else { return };
-    let text = |key: &str| result.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
-    let plugin = text("plugin");
-    let name = text("name");
+    let text = |key: &str| result.get(key).and_then(Value::as_str);
+    let plugin = text("plugin")
+        .or_else(|| text("path").and_then(solidcraft_engine::io::formats::import_for_path).map(|format| format.label))
+        .unwrap_or_default()
+        .to_owned();
+    let name = text("name").or_else(|| text("component_name")).unwrap_or_default().to_owned();
     // The design name stays literal. An English engine diagnostic in the summary is translated
     // once; importer text that is already in the user's language does not match those patterns.
     app.set_localized_status(

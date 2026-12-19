@@ -36,6 +36,8 @@
 #![deny(clippy::disallowed_methods)]
 #![cfg_attr(not(test), deny(clippy::float_arithmetic))]
 
+/// Recover shapes from faceted models.
+pub use solidcore_facet_recovery as facet_recovery;
 pub mod affine;
 pub mod axial_section;
 pub mod bead;

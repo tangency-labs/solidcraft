@@ -1913,6 +1913,9 @@ pub struct Session {
     /// The design as `doc.open` made it from a STEP, IGES or mesh file, never saved yet: while it
     /// is still that, closing it loses nothing the file doesn't hold ([`Session::unchanged_import`]).
     opened_import: Option<Arc<Document>>,
+    // The full unmodified stream includes non-drawing data that cannot be
+    // regenerated from a B-rep. Keep a snapshot, never re-read an external path.
+    imported_osd: Option<Arc<[u8]>>,
     /// States to go back to (`edit.checkpoint`, `edit.restore_checkpoint`): how batches of
     /// commands are undone however long the undo history is.
     pub(crate) checkpoints: Vec<Checkpoint>,
@@ -1970,6 +1973,9 @@ pub(crate) struct Checkpoint {
     pub id: u64,
     pub document_id: String,
     pub doc: Arc<Document>,
+    // The original import (possibly older than this checkpoint) and the bytes it represents.
+    opened_import: Option<Arc<Document>>,
+    imported_osd: Option<Arc<[u8]>>,
     // Absent until a Form command needs to preserve this checkpoint's editor.
     form: Option<Arc<Option<Box<forms_prototype::Form>>>>,
     pub active_sketch: Option<u64>,
@@ -2843,6 +2849,7 @@ impl Session {
             scratch_visibility: None,
             scratch_doc: None,
             opened_import: None,
+            imported_osd: None,
             visibility,
             camera: None,
             render_camera: None,
@@ -6332,6 +6339,8 @@ impl Session {
             id,
             document_id: self.document_id.clone(),
             doc: self.doc.clone(),
+            opened_import: self.opened_import.clone(),
+            imported_osd: self.imported_osd.clone(),
             form: None,
             active_sketch: self.active_sketch,
             sketching_view: self.sketching_view,
@@ -6393,6 +6402,8 @@ impl Session {
         });
         self.doc_generation = self.doc_generation.wrapping_add(1);
         self.doc = c.doc;
+        self.opened_import = c.opened_import;
+        self.imported_osd = c.imported_osd;
         self.document_id = c.document_id;
         self.design_revision = solidcraft_doc::ids::new_design_revision();
         // A row put on the design after the checkpoint is gone with it.
@@ -6634,6 +6645,7 @@ impl Session {
             scratch_doc: Some(self.doc.clone()),
             dimension_values: self.dimension_values.clone(),
             opened_import: self.opened_import.clone(),
+            imported_osd: self.imported_osd.clone(),
             evaluations: 0,
             #[cfg(test)]
             body_name_passes: 0,
@@ -6879,6 +6891,7 @@ impl Session {
             scratch_doc: None,
             dimension_values: Default::default(),
             opened_import: None,
+            imported_osd: None,
             evaluations: 0,
             #[cfg(test)]
             body_name_passes: 0,

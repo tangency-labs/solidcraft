@@ -24,6 +24,8 @@
 //! reads boards); a board chosen with Insert PCB goes into the design being worked in instead,
 //! beside the window, which is the same board component linked to the same file.
 //!
+//! OSD opens as a new design. The window always offers editable geometry or the original mesh.
+//!
 //! Only interactive entry points ask ([`crate::file_load::begin`]): a script, the control channel
 //! or MCP calls the commands with their own options and never meets this dialog.
 
@@ -275,7 +277,7 @@ fn next_prompt(app: &mut SolveApp) {
 
 /// Ask for the import options of `path` before it is opened or inserted. Returns whether the file
 /// was held for the answer (the caller then stops: the dialog starts the import itself). A file
-/// whose format shows no options here goes on at once, and so does every file but a KiCad board
+/// whose format shows no options here goes on at once, and so does every file except KiCad and OSD
 /// while the preference is off (see the module docs). A file asked while another waits (several
 /// dropped at once) waits its turn, and is asked once that one is answered.
 pub fn ask(app: &mut SolveApp, path: &str, insert: bool) -> bool {
@@ -294,8 +296,7 @@ pub fn ask_board_insert(app: &mut SolveApp, path: &str) -> bool {
 /// inserted into the design being worked in rather than opened as a design of its own.
 fn ask_about(app: &mut SolveApp, path: &str, insert: bool, board_inserts: bool) -> bool {
     let Some(target) = formats::import_for_path(path).and_then(|f| f.import.as_ref()).map(|i| i.target) else { return false };
-    let board = target == ImportTarget::Kicad;
-    if !app.preferences.ask_import_options && !board {
+    if !app.preferences.ask_import_options && !matches!(target, ImportTarget::Kicad | ImportTarget::Osd) {
         return false;
     }
     let preferred = file_load::preferred_options(app, path);
@@ -303,9 +304,12 @@ fn ask_about(app: &mut SolveApp, path: &str, insert: bool, board_inserts: bool) 
     if values.fields.is_empty() {
         return false;
     }
-    // A board opened, or dropped into a design, opens as a design of its own (see the module
-    // docs): only Insert PCB puts it into the design being worked in.
-    let insert = insert && (board_inserts || !board);
+    // OSD always opens in its own design. Only Insert PCB adds a board to the current design.
+    let insert = match target {
+        ImportTarget::Osd => false,
+        ImportTarget::Kicad => board_inserts,
+        _ => insert,
+    };
     let tab = insert.then(|| app.docs.active_tab());
     enqueue(app, Prompt::Options(Ask { path: path.into(), insert, values, tab }));
     true
@@ -470,6 +474,18 @@ mod tests {
         app.preferences.ask_import_options = false;
         file_load::begin(&mut app, "part.step", true);
         assert!(app.import_options.is_none(), "the preference turns the dialog off");
+    }
+
+    #[test]
+    fn osd_opens_in_its_own_design_and_offers_the_source_mesh() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        app.preferences.ask_import_options = false;
+        app.insert_path_async("part.OSD");
+        let mut held = app.import_options.take().expect("OSD geometry choice");
+        assert_eq!((held.values.format, held.insert, held.tab), ("osd", false, None));
+        assert!(request(&app, &held).options.is_empty(), "editable geometry is the default");
+        held.values.fields[0].value = Choice::Choice(1);
+        assert_eq!(Value::Object(request(&app, &held).options), json!({"osd_geometry": "mesh"}));
     }
 
     /// The FreeCAD history shown is the one imported, even when the preference changes while the

@@ -858,6 +858,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
             tr!(app, "file_menu.scene"),
             "export",
             vec![
+                row("export_osd", tr!(app, "file_menu.osd"), "", "export", shown),
                 row("export_glb", tr!(app, "file_menu.glb"), "", "export", shown),
                 row("export_usd", tr!(app, "file_menu.openusd"), "", "export", shown),
             ],
@@ -1023,6 +1024,7 @@ pub(crate) fn run_file_row(app: &mut SolveApp, id: &str) {
             }
         }
         "export_iges" => FileAction::Export("igs").run(app),
+        "export_osd" => FileAction::Export("osd").run(app),
         "export_glb" => FileAction::Export("glb").run(app),
         "export_usd" => FileAction::Export("usd").run(app),
         "export_json" => FileAction::Export("json").run(app),
@@ -4911,6 +4913,7 @@ mod header_report_tests {
             "file.export_3mf",
             "file.export_stl",
             "file.export_obj",
+            "export_osd",
             "export_glb",
             "export_usd",
             "file.export_urdf",
@@ -4931,6 +4934,7 @@ mod header_report_tests {
             "file.export_step",
             "export_iges",
             "file.export_view_dxf",
+            "export_osd",
             "export_glb",
             "export_usd",
             "file.export_urdf",
@@ -4948,7 +4952,7 @@ mod header_report_tests {
                 || item.id.starts_with("file.insert_")
                 || matches!(
                     item.id.as_str(),
-                    "export_json" | "export_iges" | "export_glb" | "export_usd" | "pointcloud.insert" | "component.insert_design"
+                    "export_json" | "export_iges" | "export_osd" | "export_glb" | "export_usd" | "pointcloud.insert" | "component.insert_design"
                 )
         }) {
             assert!(!item.enabled, "design action stays visible and off on Home: {}", item.id);
