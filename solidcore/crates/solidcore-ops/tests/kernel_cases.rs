@@ -103,6 +103,7 @@ const PORTED: &[&str] = &[
     "tagged",
     "transform",
     "make_sphere",
+    "make_cylinder",
     "shell",
     "offset_faces",
     "transform_face",
@@ -591,6 +592,12 @@ fn call_with_copy(
             let out = copy_for_edit(&s)?;
             let r = out.body.transform(&matrix);
             in_place(out, r)
+        }
+        "make_cylinder" => {
+            let base = f64s::<3>(&p["base"]).ok_or_else(|| bad("base"))?;
+            let radius = p["radius"].as_f64().ok_or_else(|| bad("radius"))?;
+            let height = p["height"].as_f64().ok_or_else(|| bad("height"))?;
+            made(solidcore_ops::make_cylinder(base, radius, height))
         }
         "make_sphere" => {
             let center = f64s::<3>(&p["center"]).ok_or_else(|| bad("center"))?;
@@ -5872,4 +5879,14 @@ fn a_round_ended_plate_record_shells_with_an_edge_tube() {
     let entry = corpus().join("shell/24852-shell-round-ended-plate-open-past-its-arc.json");
     let e: Value = serde_json::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
     run_case(&entry, &e).unwrap();
+}
+
+/// #18571: the circular lens formula in the corpus supplies the expected volume.
+#[test]
+fn offset_face_beside_a_boss_overhanging_the_rim() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    let entry = corpus().join("shell/18571-offset-cylinder-top-beside-overhanging-boss.json");
+    let e: Value = serde_json::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
+    let ran = run_case(&entry, &e).unwrap();
+    assert!(ran.is_some(), "the corpus must grade its analytic volume");
 }

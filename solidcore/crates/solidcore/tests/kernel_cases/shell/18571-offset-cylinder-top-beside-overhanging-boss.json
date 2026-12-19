@@ -1,0 +1,92 @@
+{
+  "area": "shell",
+  "case": "18571-offset-cylinder-top-beside-overhanging-boss",
+  "sources": [
+    "tangency-labs/solidcraft#18571"
+  ],
+  "what": "Raise the exposed cylinder top from 60 to 62.4 mm beside an r2.4 boss at x=17.60001. The boss ends at 64.8; its outside sliver starts at 60. V = pi*400*62.4 + pi*2.4^2*2.4 + (pi*2.4^2 - L)*2.4, where L is the intersection area of disks of radii R=20 and r=2.4 at separation d=17.60001: L=R^2 acos((d^2+R^2-r^2)/(2dR))+r^2 acos((d^2+r^2-R^2)/(2dr))-sqrt((-d+R+r)(d+R-r)(d-R+r)(d+R+r))/2.",
+  "bodies": {},
+  "calls": [
+    {
+      "op": "make_cylinder",
+      "inputs": [],
+      "params": {
+        "base": [
+          0,
+          0,
+          0
+        ],
+        "radius": 20,
+        "height": 60
+      },
+      "outputs": [
+        "b0"
+      ]
+    },
+    {
+      "op": "make_cylinder",
+      "inputs": [],
+      "params": {
+        "base": [
+          17.60001,
+          0,
+          60
+        ],
+        "radius": 2.4,
+        "height": 4.8
+      },
+      "outputs": [
+        "b1"
+      ]
+    },
+    {
+      "op": "boolean",
+      "inputs": [
+        "b0",
+        "b1"
+      ],
+      "params": {
+        "op": "union"
+      },
+      "outputs": [
+        "b2"
+      ]
+    },
+    {
+      "op": "offset_faces",
+      "inputs": [
+        "b2"
+      ],
+      "params": {
+        "distance": 2.4,
+        "faces": {
+          "kind": "face",
+          "picked": [
+            {
+              "index": 2,
+              "at": []
+            }
+          ]
+        }
+      },
+      "outputs": [
+        "b3"
+      ]
+    }
+  ],
+  "result": [
+    {
+      "made": "b3"
+    }
+  ],
+  "expected": {
+    "body_count": 1,
+    "source": "analytic",
+    "volume_mm3": 78457.58201068097,
+    "tolerance": {
+      "rel": 1e-08
+    }
+  },
+  "operation_expressible": true,
+  "expressible": true
+}
