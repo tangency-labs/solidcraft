@@ -55,8 +55,20 @@ pub(crate) struct DragLayer {
 /// A whole model scene was built from the world shown now: a drag starting next draws from it.
 pub(super) fn whole_scene_built(app: &mut SolveApp) {
     let world = crate::open_meshing::shown_world(app);
-    let base = super::base_scene_key(app, &world);
+    let base = layer_base(app, &world);
     app.viewport.scene_world = Some(SceneWorld { world, doc: app.session.doc.clone(), base });
+}
+
+/// The view a layer is drawn in: [`super::base_scene_key`] and the colouring of the Components
+/// and Surface Types views, which the whole scene's key holds beside it and which Assemble mode
+/// lets a command switch while a part is dragged (#35185 review). Without it a layer built
+/// before the switch went on drawing the old colours until the part was let go.
+fn layer_base(app: &SolveApp, world: &Arc<ModelState>) -> u64 {
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    super::base_scene_key(app, world).hash(&mut h);
+    app.session.colored_components.hash(&mut h);
+    app.session.surface_types.hash(&mut h);
+    h.finish()
 }
 
 /// Follow a component's drag: whether this frame draws it as a layer.
@@ -116,7 +128,7 @@ pub(super) fn free_for_preview(app: &SolveApp) -> bool {
 /// a box from a mesh.
 fn next_layer(app: &SolveApp, layer: Option<DragLayer>) -> Option<DragLayer> {
     let now = crate::open_meshing::shown_world(app);
-    let base = super::base_scene_key(app, &now);
+    let base = layer_base(app, &now);
     // (an Assemble-mode drag places the component in the design at each step: the design is the
     // drag's own step, and `moved_bodies` still checks the bodies are the layer's, moved rigidly)
     let dragged = crate::occurrence_drag::owns_design(app);
