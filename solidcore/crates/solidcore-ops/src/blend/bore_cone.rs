@@ -118,7 +118,7 @@ fn cut_by_cone(
     // on the bore, the ball or the cone
     let only_the_chamfer = cone.takes_only_the_chamfer(within.volume(1e-9)?)
         && with_body("chamfer_through_bore", &within, |_, b| {
-            for &f in b.face_list().to_vec().iter() {
+            for &f in &b.face_list().to_vec() {
                 if !cone.bounds_the_chamfer(b, f)? {
                     return Ok(Ok::<_, Error>(false));
                 }
