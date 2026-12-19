@@ -2,7 +2,9 @@
 ;; view.fit (the last view command wins). `home` inserts a box and calls view.home. `edit` inserts a box
 ;; farther away and calls no view command. `place` makes a component with a box in it and moves
 ;; the component 100 mm along X. `move` only moves an existing component.
-;; `both` moves the existing component and makes a box. Any other entry calls view.home and then traps.
+;; `both` moves the existing component and makes a box. `glass` makes a box named Stock around
+;; the origin corner and gives it an amber look at 35% opacity. Any other entry calls view.home
+;; and then traps.
 (component
   (type $ty-PLUGIN_PACKAGE/types@PLUGIN_VERSION (;0;)
     (instance
@@ -130,8 +132,32 @@
       i32.const 0
       call $run
     )
+    (func $stock (type 2)
+      i32.const 512
+      i32.const 9
+      i32.const 2400
+      i32.const 99
+      i32.const 0
+      call $run
+      i32.const 2360
+      i32.const 17
+      i32.const 2520
+      i32.const 53
+      i32.const 0
+      call $run
+    )
     (func $execute (;6;) (type 1) (param i32 i32 i32 i32) (result i32)
       (local i32)
+      ;; Glass: see-through stock around the design's part.
+      local.get 0
+      i32.load8_u
+      i32.const 103
+      i32.eq
+      if
+        call $stock
+        i32.const 0
+        return
+      end
       ;; A consumed sketch's construction line must not widen Fit's extruded rectangle.
       local.get 0
       i32.load8_u
@@ -290,6 +316,9 @@
     (data (i32.const 2200) "{\22p0\22:[0,0],\22p1\22:[10,10]}")
     (data (i32.const 2250) "{\22points\22:[[100,20],[120,30]],\22construction\22:true}")
     (data (i32.const 2300) "{\22distance\22:10}")
+    (data (i32.const 2360) "appearance.assign")
+    (data (i32.const 2400) "{\22body_name\22:\22Stock\22,\22corner\22:[-3,-3,-3],\22length\22:36,\22width\22:26,\22height\22:16,\22operation\22:\22new_body\22}")
+    (data (i32.const 2520) "{\22bodies\22:[\22Stock\22],\22color\22:\22#f59e0b\22,\22opacity\22:0.35}")
     (@producers
       (processed-by "wit-component" "0.254.0")
     )

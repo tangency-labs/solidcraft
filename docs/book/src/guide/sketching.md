@@ -342,7 +342,7 @@ constrain and dimension the sketch's own geometry to it. The constraint tools an
 take a model edge or vertex directly, and another sketch's curve too: the click projects it
 into the sketch first (the status line says so) and uses the projection. Projected points
 carry their projection or lost colours, Break Link sits with the projection's actions, and
-projections are listed under their sketch in the browser and history.
+projections are listed under their sketch in the browser; the history lists them too with "Show sketch contents" in its ⋯ menu.
 A consistent constraint only between projections is kept and reported as redundant, as on
 other fixed geometry. Commands can request `if_redundant: "refuse"` to refuse it instead.
 A conflicting constraint is always refused. A dimension on projected geometry alone can
@@ -539,6 +539,35 @@ runs from each point it lines up with, and the snap hint shows **H**, **V** or *
 keeps the alignment: the new point gets a Horizontal or Vertical constraint with each sketch
 point it lined up with, in the shape's undo step, unless the sketch already sets it. With the
 preference off, drawing lines up only with the previous point, one axis at a time.
+
+### Move and copy about world axes
+
+Open **Move/Copy Sketch Entities** (M) and select the curves or points to move. Enable
+the **3D manipulator** to use world X, Y and Z. Drag an arrow to move along its axis or
+a ring to rotate about it. The dialog accepts distances and angles for each axis.
+Enable **Create Copy** to move a copy and retain the source geometry.
+
+Enable **Move anchor** to change where the arrows and rings sit without moving the
+selected geometry or changing its preview. Place the anchor on a line with a click,
+drag it along an axis, or enter its coordinates. With sketch **Snap** on, it can snap
+to line ends, midpoints and grid spacing along a line. Turn **Move anchor** off to move
+or rotate the geometry about the new anchor.
+
+Moving supported planar geometry out of its sketch plane turns it into 3D curves.
+Complete circles and arc segments keep their exact geometry. Planar constraints and
+filled profiles no longer apply to geometry that leaves the plane. A spatial copy
+keeps those constraints and profiles on the original. **Cancel** discards the preview.
+
+Scripts call `sketch.move` with `spatial.translate` and `spatial.center` in world
+millimetres and `spatial.rotation` in degrees about X, then Y, then Z. Use the
+`spatial` form on its own, without the sketch-relative `translate`, `z`, `angle`
+or `center` fields.
+
+```json
+{"command":"sketch.move","params":{"entities":["l1"],"copy":true,"spatial":{"translate":[0,0,10],"rotation":[0,45,0],"center":[0,0,0]}}}
+```
+
+### Drawing in 3D
 
 Enable **3D Sketch** in the Sketch Palette to draw lines, arcs, splines and points off the plane.
 An [equation curve](equation-curves.md) takes a third rule, **z(t)**, there too.

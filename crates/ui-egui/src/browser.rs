@@ -1249,13 +1249,32 @@ const DRAG_ITEMS: u32 = 0;
 const DRAG_PLACEMENTS: u32 = 1;
 pub(crate) const DRAG_SHEETS: u32 = 2;
 
+/// The kinds of Browser items a Shift range spans: one kind at a time, so a range from a body
+/// never takes joints. The model's items (placements, bodies, features) are one kind; the rows
+/// picked into their own lists are each theirs.
+pub(crate) mod class {
+    pub(crate) const MODEL: u32 = 0;
+    pub(crate) const COMPONENT: u32 = 1;
+    pub(crate) const JOINT: u32 = 2;
+    pub(crate) const LINK: u32 = 3;
+    pub(crate) const CANVAS: u32 = 4;
+    pub(crate) const HISTORY_FOLDER: u32 = 5;
+    pub(crate) const NOTE: u32 = 6;
+    pub(crate) const SKETCH_GROUP: u32 = 7;
+    pub(crate) const SKETCH_LINK: u32 = 8;
+    pub(crate) const SKETCH_PATTERN: u32 = 9;
+    pub(crate) const VIEW: u32 = 10;
+    pub(crate) const RENDER: u32 = 11;
+}
+
 /// What a Browser row is beyond its look: its tree key, whether it is an item of the selection
-/// (in the order a Shift range spans), the kind it drags as, the drops it takes and its rule for
-/// them.
+/// (in the order a Shift range spans) and of which [`class`], the kind it drags as, the drops it
+/// takes and its rule for them. An item is what the arrow keys select (#27402).
 #[derive(Default)]
 pub(crate) struct Spec<'a> {
     pub(crate) key: &'a str,
     pub(crate) item: bool,
+    pub(crate) class: u32,
     pub(crate) drag: Option<u32>,
     pub(crate) drops: panel::Drops,
     pub(crate) accept: Option<&'a dyn Fn(&Dragged, Zone) -> bool>,
@@ -1279,6 +1298,9 @@ pub(crate) struct Hit {
     /// the slower second click that renames.
     pub(crate) clicked: bool,
     pub(crate) how: Option<How>,
+    /// The click is an arrow key's, which moves onto the row: a host whose plain click on a picked
+    /// row unpicks it picks it instead.
+    pub(crate) keyed: bool,
     pub(crate) double: bool,
     pub(crate) slow_rename: bool,
     pub(crate) secondary: Option<Pos2>,
@@ -1323,13 +1345,13 @@ impl Hit {
 /// Draw a Browser row through the panel and read its events. A renamable row asks to be renamed
 /// (the host's editor, `context_menu`), unless a dialog is open: then a second click picks again.
 pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, row: Row<'_>) -> Hit {
-    let Spec { key, item, drag, drops, accept } = spec;
+    let Spec { key, item, class, drag, drops, accept } = spec;
     let rename = if row.rename && !crate::row_rename::dialog_open(rows.ui()) { panel::Rename::Host } else { panel::Rename::Never };
     let out = rows.row(panel::Node {
         id: node_id(key),
         key,
         row,
-        select: if item { Selectable::Yes(0) } else { Selectable::No },
+        select: if item { Selectable::Yes(class) } else { Selectable::No },
         rename,
         drag,
         drops,
@@ -1349,6 +1371,7 @@ pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, row: Row<'_>) -> Hit
         eye_at: out.eye_at,
         eye_rect: out.eye_rect,
         radio_at: out.radio_at,
+        keyed: out.keyed,
         ..Default::default()
     };
     for event in out.events {
@@ -1475,6 +1498,9 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
 }
 
 fn sel_of_key(k: &str) -> Option<Sel> {
+    if let Some(name) = k.strip_prefix("joint-origin:") {
+        return Some(Sel::JointOrigin { name: name.to_string() });
+    }
     if let Some((_, id)) = k.rsplit_once("/s:").or_else(|| k.rsplit_once("/f:")) {
         return id.parse().ok().map(|id| Sel::Feature { id });
     }
@@ -1775,7 +1801,7 @@ impl Lit {
                     }
                     continue;
                 }
-                Sel::Occurrence { .. } | Sel::Drawing { .. } | Sel::PointCloudPoint { .. } => continue,
+                Sel::Occurrence { .. } | Sel::Drawing { .. } | Sel::PointCloudPoint { .. } | Sel::JointOrigin { .. } => continue,
             };
             selected.insert(thing);
         }
@@ -2413,7 +2439,15 @@ fn component_rows_inner(
             && (item_drag(d).is_some_and(|d| d.comp != id && d.folder != "construction" && d.groups.is_empty())
                 || placement_drag(d).is_some_and(|d| occurrence_can_land(app, d, id)))
     };
-    let r = node_row(rows, Spec { key, drops: panel::Drops { before: false, into: true }, accept: Some(&accept), ..Default::default() }, row);
+    let spec = Spec {
+        key,
+        item: true,
+        class: class::COMPONENT,
+        drops: panel::Drops { before: false, into: true },
+        accept: Some(&accept),
+        ..Default::default()
+    };
+    let r = node_row(rows, spec, row);
     if let (Some(resp), Some(link)) = (&r.resp, &link) {
         resp.clone().backing_on_hover_ui(|ui| {
             ui.label(link.tooltip());
@@ -2438,12 +2472,14 @@ fn component_rows_inner(
         // The dialog's pick is offered only when it can take bodies: building the component's body
         // list is every body of the design for the design row, which stalled the click on a large
         // assembly (56,100 names, and a world lookup each, for nothing).
-        let took = dialog_takes_bodies(app) && {
+        // An arrow key moves the Browser's selection: it never hands bodies to the dialog.
+        let took = !r.keyed && dialog_takes_bodies(app) && {
             let names = bodies_of_component(app, id);
             offer_bodies(app, &names, Take::Toggle)
         };
         if !took {
-            let ctrl = rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl);
+            // A key picks the row alone, Cmd/Ctrl held or not, as the Browser's selection moves.
+            let ctrl = !r.keyed && rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl);
             if !ctrl {
                 app.tree.picked_components.clear();
                 let _ = app.run("select.clear", json!({}));
@@ -2489,6 +2525,7 @@ fn component_rows_inner(
             doc_settings(app, rows, d);
             named_view_rows(app, rows, d, acts);
             named_selection_rows(app, rows, d, acts);
+            exploded_view_rows(app, rows, d, acts);
             origin_rows(app, rows, d, acts);
         }
         canvas_rows(app, rows, d, acts);
@@ -2642,12 +2679,18 @@ fn occurrence_rows_inner(
             || crate::dialogs_move::picked(app, &Sel::Occurrence { path: path.to_vec() }));
     let faded = crate::viewport::outside_work(app, crate::viewport::WorkItem::Placement(path));
     let link = app.tree.links.get(placement.component).cloned();
-    // A placement a linked design made is locked where that design has it.
-    let badges: &[&str] = match (placement.grounded, placement.kept) {
-        (true, true) => &["pin", "lock"],
-        (true, false) => &["pin"],
-        (false, true) => &["lock"],
-        (false, false) => &[],
+    // A placement a linked design made is locked where that design has it. A top-level placement
+    // that can still move shows the free badge where a grounded one shows its pin (#33827).
+    let free =
+        if path.len() == 1 && on_screen { crate::joint_symbols::free_placements(&app.session).get(&placement.occurrence).copied() } else { None };
+    // A kept placement doesn't move on its own either, so it shows only its lock.
+    let free = free.filter(|_| !placement.kept);
+    let badges: &[&str] = match (placement.grounded, placement.kept, free.is_some()) {
+        (true, true, _) => &["pin", "lock"],
+        (true, false, _) => &["pin"],
+        (false, true, _) => &["lock"],
+        (false, false, true) => &["free"],
+        (false, false, false) => &[],
     };
     let emphasis = app.tree.search.hits().filter(|_| matches).and_then(|h| h.span(&placement.label));
     app.tree.remember(key);
@@ -2708,7 +2751,14 @@ fn occurrence_rows_inner(
     };
     let r = node_row(
         rows,
-        Spec { key, item: true, drag: Some(DRAG_PLACEMENTS), drops: panel::Drops { before: true, into: true }, accept: Some(&accept) },
+        Spec {
+            key,
+            item: true,
+            class: class::MODEL,
+            drag: Some(DRAG_PLACEMENTS),
+            drops: panel::Drops { before: true, into: true },
+            accept: Some(&accept),
+        },
         row,
     );
     if occurrence_reveal(app).is_some_and(|target| target == path)
@@ -2734,6 +2784,9 @@ fn occurrence_rows_inner(
             ui.label(&placement.tooltip);
             if let Some(link) = &link {
                 ui.label(link.tooltip());
+            }
+            if let Some(left) = free {
+                ui.label(tr!("browser.placement_free", count = &left.to_string()));
             }
             if !inherited.is_empty() {
                 ui.label(inherited.trim_start());
@@ -3095,11 +3148,54 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
         if r.clicked {
             if app.dialog.is_some() {
                 if let Some(x) = sel {
-                    pick_from_browser(app, x);
+                    pick_from_browser(app, x, r.how.as_ref());
                 }
             } else {
                 click_select(app, r.how.as_ref(), sel);
             }
+        }
+    }
+}
+
+/// A named joint origin is selected by name, independently of any body or joint of the same name.
+pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, names: Vec<String>, hidden: Option<&str>) {
+    for name in names {
+        let key = format!("joint-origin:{name}");
+        app.tree.remember(&key);
+        let visible = app.session.joint_origin_visible(&name);
+        let sel = Sel::JointOrigin { name: name.clone() };
+        let selected = app.session.selection.contains(&sel);
+        let r = node_row(
+            rows,
+            Spec { key: &key, item: true, ..Default::default() },
+            Row {
+                depth,
+                eye: Some(visible),
+                icon: "joint_origin",
+                label: &name,
+                name: true,
+                selected,
+                dim: !visible || hidden.is_some(),
+                eye_note: hidden.filter(|_| visible),
+                emphasis: app.tree.search.hits().and_then(|h| h.span(&name)),
+                ..Default::default()
+            },
+        );
+        if r.eye {
+            let _ = app.run("browser.visibility", json!({"joints":[{"origin":name}], "visible":!visible}));
+        } else if r.clicked || (r.secondary.is_some() && !selected) {
+            if !matches!(r.how, Some(How::Toggle | How::RangeAdd(_))) {
+                app.tree.picked_canvases.clear();
+                app.tree.picked_joints.clear();
+                app.tree.picked_links.clear();
+                app.tree.picked_components.clear();
+                app.tree.picked_timeline_groups.clear();
+                app.tree.timeline_anchor = None;
+            }
+            click_select(app, r.how.as_ref(), Some(sel));
+        }
+        if let Some(at) = r.secondary {
+            crate::context_menu::open_for(app, at, Target::JointOrigin { name });
         }
     }
 }
@@ -3141,7 +3237,7 @@ fn named_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
         let view_key = format!("view:{name}");
         let r = node_row(
             rows,
-            Spec { key: &view_key, ..Default::default() },
+            Spec { key: &view_key, item: true, class: class::VIEW, ..Default::default() },
             Row { depth: depth + 1, icon: "perspective", label: &name, name: true, rename: true, ..Default::default() },
         );
         if r.slow_rename {
@@ -3205,6 +3301,133 @@ fn named_selection_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, a
             acts.menu = Some((p, Target::NamedSelection { name }));
         }
     }
+}
+
+/// Whether the Browser has the Exploded Views folder: the design has a view, or placements of a
+/// deleted one are still shown. The Exploded View dialog's own preview doesn't count.
+pub fn has_exploded_views_folder(app: &SolveApp) -> bool {
+    !app.session.doc.assembly.exploded.is_empty() || (!app.session.exploded.is_empty() && !motion_preview_open(app))
+}
+
+/// The Exploded Views folder (#26898): an Assembled row and a row per exploded view of the
+/// design, the one shown marked. A click on a row's mark, or a double-click on the row, shows that
+/// view (Assembled shows the design's own placements). A shown view stays until another row is
+/// picked. Drawn only while the design has an exploded view, or a deleted view's placements are
+/// still shown (so Assembled can put the parts back), so designs without any look as they did.
+fn exploded_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
+    if !has_exploded_views_folder(app) {
+        return;
+    }
+    let key = "explodedviews";
+    let open = is_open(app, key, true);
+    let r = node_row(
+        rows,
+        Spec { key, ..Default::default() },
+        Row { depth, fold: Some(open), icon: "folder", label: tr!("ui.exploded_views"), ..Default::default() },
+    );
+    if r.fold || r.clicked {
+        toggle(app, key, true);
+    }
+    if let Some(p) = r.secondary {
+        acts.menu = Some((p, Target::ExplodedViews));
+    }
+    if !open {
+        return;
+    }
+    // A dialog's preview is no view of the design's, even with the same placements.
+    let shown = solidcraft_engine::shown_exploded_view(&app.session).filter(|_| !motion_preview_open(app));
+    // A view's placements stay shown after the view is deleted (#30315): Assembled is marked only
+    // once the parts are back where the design places them.
+    let apart = !app.session.exploded.is_empty();
+    let hint = tr!("ui.exploded_views_show");
+    let r = node_row(
+        rows,
+        Spec { key: "explodedview:assembled", ..Default::default() },
+        Row {
+            depth: depth + 1,
+            icon: "component",
+            label: tr!("ui.exploded_views_assembled"),
+            radio: Some(!apart),
+            radio_hint: hint,
+            ..Default::default()
+        },
+    );
+    publish_radio(&r, "explodedview:assembled");
+    if (r.radio || r.double) && apart {
+        show_exploded_view(app, None);
+    }
+    if let Some(p) = r.secondary {
+        acts.menu = Some((p, Target::ExplodedViews));
+    }
+    let views: Vec<(u64, String)> = app.session.doc.assembly.exploded.iter().map(|v| (v.id, v.name.clone())).collect();
+    for (id, name) in views {
+        let row_key = format!("explodedview:{id}");
+        let r = node_row(
+            rows,
+            Spec { key: &row_key, ..Default::default() },
+            Row {
+                depth: depth + 1,
+                icon: "explode",
+                label: &name,
+                name: true,
+                radio: Some(shown == Some(id)),
+                radio_hint: hint,
+                ..Default::default()
+            },
+        );
+        publish_radio(&r, &row_key);
+        if (r.radio || r.double) && shown != Some(id) {
+            show_exploded_view(app, Some(id));
+        }
+        if let Some(p) = r.secondary {
+            acts.menu = Some((p, Target::ExplodedView { id }));
+        }
+    }
+}
+
+/// The scenario handle of a row's radio, `activate:<key>`, as placements publish theirs.
+fn publish_radio(r: &Hit, key: &str) {
+    if let Some(at) = r.radio_at {
+        crate::scenario::publish_handle(&format!("activate:{key}"), at);
+    }
+}
+
+/// Whether a motion dialog (Exploded View or Motion Study) is open: it shows its own preview in
+/// place of the occurrences' placements and puts back what was shown when it is cancelled, so
+/// the Exploded Views folder shows no view meanwhile (#26898).
+fn motion_preview_open(app: &SolveApp) -> bool {
+    use crate::dialogs_motion::Mo;
+    matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Motion(Mo::Explode { .. } | Mo::MotionStudy { .. })))
+}
+
+/// Show exploded view `id`, or the design's own placements (None), as Show Exploded View does.
+pub fn show_exploded_view(app: &mut SolveApp, id: Option<u64>) {
+    if motion_preview_open(app) {
+        return;
+    }
+    if let Err(e) = app.run("explode.show", json!({ "view": id })) {
+        app.set_status(e, true);
+    }
+}
+
+/// The menu of the Exploded Views folder (and its Assembled row): a new view, and back to the
+/// design's own placements while a view is shown.
+pub fn exploded_views_items(app: &SolveApp) -> Vec<Item> {
+    let apart = !app.session.exploded.is_empty();
+    vec![
+        crate::context_menu::cmd(app, "explode.create", "Exploded View"),
+        Item::action("explode.show", "Collapse", "component").with(json!({ "view": null })).on_if(apart && !motion_preview_open(app)),
+    ]
+}
+
+/// The menu of one exploded view in the Exploded Views folder.
+pub fn exploded_view_items(app: &SolveApp, id: u64) -> Vec<Item> {
+    let shown = solidcraft_engine::shown_exploded_view(&app.session) == Some(id);
+    vec![
+        Item::action("explode.show", "Show", "explode").with(json!({ "view": id })).on_if(!shown && !motion_preview_open(app)),
+        Item::sep(),
+        Item::action("explode.delete", "Delete", "delete").with(json!({ "view": id })),
+    ]
 }
 
 /// Select a named selection's items again (#18716).
@@ -3525,7 +3748,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
         let lost = lost.map(|why| crate::ui_kit::StatusTip { warning: Some(why), ..Default::default() });
         let r = node_row(
             rows,
-            Spec { key: &canvas_key, ..Default::default() },
+            Spec { key: &canvas_key, item: true, class: class::CANVAS, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),
@@ -3549,15 +3772,16 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
             if r.slow_rename {
                 app.tree.picked_canvases = vec![id];
             } else {
-                if !rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl) {
+                if r.keyed || !rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl) {
                     app.tree.picked_canvases.clear();
                     app.tree.picked_components.clear();
                     app.tree.picked_joints.clear();
                     let _ = app.run("select.clear", json!({}));
                 }
-                if selected {
+                // A plain click on the picked canvas unpicks it; an arrow key moving onto it picks it.
+                if selected && !r.keyed {
                     app.tree.picked_canvases.retain(|c| *c != id);
-                } else {
+                } else if !app.tree.picked_canvases.contains(&id) {
                     app.tree.picked_canvases.push(id);
                 }
             }
@@ -3580,7 +3804,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
 }
 
 /// The menu of a point cloud.
-pub fn point_cloud_items(app: &SolveApp, id: u64) -> Vec<Item> {
+pub fn point_cloud_items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
     point_clouds::items(app, id)
 }
 
@@ -3626,6 +3850,29 @@ pub fn canvas_items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
 /// the image and their true distance) or straightening it (two points along an edge of the
 /// image and the direction that edge should have, #11989). Live edits of one opening are one
 /// undo step. Tracing a region (#20798) takes one click on the image and a colour tolerance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CanvasGripKind {
+    Move,
+    Scale,
+    Rotate,
+    Opacity,
+    FlipH,
+    FlipV,
+    StretchX,
+    StretchY,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CanvasEditDrag {
+    pub(crate) kind: CanvasGripKind,
+    pub(crate) depth: usize,
+    pub(crate) pointer: [f64; 2],
+    pub(crate) center: [f64; 2],
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) angle: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct CanvasPanel {
     pub canvas: ObjectId,
@@ -3652,6 +3899,10 @@ pub struct CanvasPanel {
     pub angle: f64,
     /// Next viewport click sets Point A (`0`) or Point B (`1`) (#9108).
     pub next: u8,
+    /// Calibration marker currently dragged with the primary pointer.
+    pub(crate) dragging: Option<u8>,
+    /// Direct manipulation active while Edit Canvas is open.
+    pub(crate) edit_drag: Option<CanvasEditDrag>,
     /// A click on the image has set Point B: Straighten's hint then asks for the direction and
     /// the Straighten button rather than for Point A again (#11989).
     pub picked_both: bool,
@@ -3683,6 +3934,8 @@ impl CanvasPanel {
             direction: 0,
             angle: 0.0,
             next: 0,
+            dragging: None,
+            edit_drag: None,
             picked_both: false,
         }
     }
@@ -3741,7 +3994,7 @@ pub(crate) fn pick_sketch_into_dialog(app: &mut SolveApp, id: u64) -> bool {
 
 /// Browser picks go only into compatible active dialog inputs. Outside a dialog, planes and
 /// axes become the selection; body rows use the ordinary Ctrl/Shift-aware selection path.
-fn pick_from_browser(app: &mut SolveApp, x: Sel) {
+fn pick_from_browser(app: &mut SolveApp, x: Sel, how: Option<&How>) {
     // The chat's picker takes a body into Bodies whichever list is active (#11318).
     if let (Sel::Body { .. }, Some(d)) = (&x, app.dialog.as_mut()) {
         d.activate_input_taking(crate::selection::BODIES);
@@ -3776,6 +4029,9 @@ fn pick_from_browser(app: &mut SolveApp, x: Sel) {
     };
     if let Some(mut d) = app.dialog.take() {
         if let Some(sel) = d.candidate(&app.session, &hit) {
+            if matches!(how, Some(How::Toggle | How::Range(_) | How::RangeAdd(_))) {
+                d.prepare_add_pick(&app.session, &sel);
+            }
             d.pick(&app.session, sel);
         }
         app.dialog = Some(d);
@@ -3925,6 +4181,7 @@ impl Entry {
             app.session.selection.contains(s)
                 || matches!(s, Sel::Feature { id } if app.session.active_sketch == Some(*id))
                 || crate::dialogs_move::picked(app, s)
+                || (matches!(s, Sel::Feature { .. }) && app.dialog.as_ref().is_some_and(|d| d.items().contains(s)))
         })
     }
 }
@@ -4443,7 +4700,7 @@ fn entry_row(
     .then(|| format!("{}/features", e.row_key));
     let built_open = built_key.as_deref().is_some_and(|key| is_open(app, key, false));
     if !rows.next_visible() && !patterns_open && !revealed && !built_open {
-        rows.skip(node_id(&e.row_key), Selectable::Yes(0));
+        rows.skip(node_id(&e.row_key), depth, Selectable::Yes(0));
         return;
     }
     let built: Vec<u64> = match &built_key {
@@ -4456,7 +4713,10 @@ fn entry_row(
     let built_key = built_key.filter(|_| !built.is_empty());
     let (selected, mark) = acts.lit.row(app, e);
     let visible = e.is_visible(app);
-    let eye_note = (visible && parent_hidden && (comp == 0 || path.is_some()))
+    // The open sketch is drawn even in a hidden folder.
+    let drawn_open =
+        folder == "sketches" && e.key.parse().is_ok_and(|id| solidcraft_engine::view::open_sketch_drawn_at(&app.session, id, path.unwrap_or(&[])));
+    let eye_note = (visible && parent_hidden && !drawn_open && (comp == 0 || path.is_some()))
         .then(|| app.session.item_hiding_folder(&solidcraft_engine::Session::folder_scope(path.unwrap_or(&[])), comp, folder, &e.key))
         .flatten()
         .map(|key| hidden_by_folder(app, &key));
@@ -4502,6 +4762,7 @@ fn entry_row(
         Spec {
             key: &e.row_key,
             item: true,
+            class: class::MODEL,
             drag: unsearched.then_some(DRAG_ITEMS),
             drops: panel::Drops { before: true, into: false },
             accept: Some(&accept),
@@ -4596,7 +4857,7 @@ fn entry_row(
         // asking for the rows between this one and the anchor.
         if folder == "construction" || (folder == "bodies" && !shift && app.dialog.is_some()) {
             if let Some(s) = e.sel.clone() {
-                pick_from_browser(app, s);
+                pick_from_browser(app, s, r.how.as_ref());
             }
         } else if folder == "sketches"
             && !rows.ui().input(|i| i.modifiers.any())
@@ -4673,7 +4934,7 @@ fn entry_row(
     if patterns_open && let Some(Sel::Feature { id }) = &e.sel {
         let dim = !visible || parent_hidden;
         crate::sketch_pattern_tree::browser_rows(app, rows, *id, depth + 1, path.map(|path| (comp, path)), dim);
-        crate::sketch_link_tree::browser_rows(app, rows, *id, depth + 1, dim);
+        crate::sketch_link_tree::browser_rows(app, rows, *id, depth + 1, path.map(|path| (comp, path)), dim);
         crate::sketch_group_tree::browser_rows(app, rows, *id, depth + 1, path.map(|path| (comp, path)), dim);
     }
     if built_open && built_key.is_some() {
@@ -4851,24 +5112,30 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     crate::dim_view::set_model_drawn(Vec::new());
     let shown = &app.session.visibility.shown_dimensions;
     // Edit Dimensions' sketch is usually one a feature used up, so hidden: its dimensions show anyway.
-    let edit = app.viewport.edit_dimensions.filter(|id| !shown.contains(id));
+    let edit = app.viewport.edit_dimensions;
     let annotations = !app.session.doc.annotations.planes.is_empty();
     if shown.is_empty() && edit.is_none() && !annotations {
         return;
     }
+    // Show Dimension draws the dimensions of a sketch an Extrude used up, and so hid: that is when
+    // they are asked for. A sketch the user hid with its eye, a hidden part or a hidden Sketches
+    // folder takes them away.
+    let placed = |id: &u64| {
+        !app.session.visibility.hidden_sketches.contains(id)
+            && app.session.feature_placement_visible(*id)
+            && !app.session.feature_folder_hidden(*id, "sketches")
+    };
+    let mut ids: Vec<u64> = shown.iter().copied().filter(placed).collect();
+    // A sketch both shown and under Edit Dimensions is drawn once.
+    ids.extend(edit.filter(|id| !ids.contains(id)));
     let mut drawn = Vec::new();
     let st = crate::open_meshing::still_world(app);
-    for id in shown
-        .iter()
-        .copied()
-        .filter(|id| solidcraft_engine::view::sketch_shown(&app.session, *id))
-        .chain(edit)
-        .filter(|id| app.session.active_sketch != Some(*id))
-    {
+    for id in ids.into_iter().filter(|id| app.session.active_sketch != Some(*id)) {
         let Some(ss) = st.sketch(id) else { continue };
-        // A sketch picked itself (not a feature or its face, whose values show instead), used up
-        // and so hidden: its lines under its dimensions, faint.
-        if Some(id) == edit && app.viewport.edit_feature.is_none() && !sketch_visible(app, id) {
+        // A hidden sketch: its lines under its dimensions, faint. Not under a feature's own values
+        // (Edit Dimensions on a feature or its face), unless the sketch's dimensions are shown too.
+        let feature_values = Some(id) == edit && app.viewport.edit_feature.is_some() && !shown.contains(&id);
+        if !feature_values && !sketch_visible(app, id) {
             sketch_shadow(app, painter, proj, &ss.sketch, &ss.plane);
         }
         sketch_dims(app, painter, proj, id, &ss.sketch, &ss.plane, &ss.report.failing, false, &mut drawn);

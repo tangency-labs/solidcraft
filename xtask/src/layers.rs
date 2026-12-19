@@ -339,10 +339,11 @@ pub const ADAPTER_PACKAGES: &[&str] = &["solidcraft-kernel-solidcore"];
 /// adapter needs that the interface does not export fails their build.
 pub const PROBE_CRATES: &[&str] = &["solidcraft-kernel-probe"];
 
-/// The one crate that may use Rhai (docs/design/scripting.md, section 1).
+/// The one crate that may embed a script engine (docs/design/scripting.md, section 1): Rhai, and
+/// TypeScript on QuickJS-NG (RFC #32260).
 pub const SCRIPT_CRATE: &str = "craft-script";
 /// Embedded script engines: only [`SCRIPT_CRATE`] may depend on one.
-pub const SCRIPT_ENGINES: &[&str] = &["rhai"];
+pub const SCRIPT_ENGINES: &[&str] = &["rhai", "rquickjs"];
 
 impl std::fmt::Display for Violation {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {

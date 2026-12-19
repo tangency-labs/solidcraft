@@ -4721,6 +4721,48 @@ fn curve_piece_runs_along_edge<O: ClassObject>(
     interval: &Extent1d,
     tol: f64,
 ) -> Result<bool> {
+    let target = |short| {
+        let closed = closed_edge(geometry, edge)?;
+        if short && !closed {
+            return Ok(None);
+        }
+        Ok(Some((edge_interval(geometry, edge)?, closed)))
+    };
+    let runs = curve_matches_edge(k, (curve, interval), edge_crv, target, tol)?;
+    if runs {
+        k.work_counters.add_curved_edge_run();
+    }
+    Ok(runs)
+}
+
+/// Prove that a trimmed curve stays within `tol` of a trimmed edge. The drops of
+/// its ends choose the stretch, and [`curve_runs_along`] proves the whole pair on enclosures.
+/// If the ends of a short piece drop onto the same point of an open edge, that point is
+/// used in the proof.
+/// `closed` says the edge has one vertex at both ends, so a stretch may pass through its seam.
+///
+/// # Errors
+///
+/// Errors from evaluating the curves, dropping points, or bounding the curve pieces.
+pub fn curve_within_edge(
+    k: &Kernel,
+    curve: (&Curve, &Extent1d),
+    (edge_crv, edge_ivl): (&Curve, &Extent1d),
+    closed: bool,
+    tol: f64,
+) -> Result<bool> {
+    curve_matches_edge(k, curve, edge_crv, |_| Ok(Some((*edge_ivl, closed))), tol)
+}
+
+/// Resolve the target only after measuring the distance between the curve ends. The
+/// classifier can decline a short open run before it needs the edge interval.
+fn curve_matches_edge(
+    k: &Kernel,
+    (curve, interval): (&Curve, &Extent1d),
+    edge_crv: &Curve,
+    target: impl FnOnce(bool) -> Result<Option<(Extent1d, bool)>>,
+    tol: f64,
+) -> Result<bool> {
     let ends = [
         curve.evaluate_point(k, interval.min())?,
         curve.evaluate_point(k, interval.max())?,
@@ -4730,31 +4772,27 @@ fn curve_piece_runs_along_edge<O: ClassObject>(
     if apart.is_nan() {
         return Ok(false);
     }
-    let closed = closed_edge(geometry, edge)?;
-    if apart <= tol {
-        // one point: the piece runs along the edge only all the way round a closed one
-        let runs = closed
-            && curve_runs_along(
-                k,
-                curve,
-                interval,
-                edge_crv,
-                &edge_interval(geometry, edge)?,
-                tol,
-            )?;
-        if runs {
-            k.work_counters.add_curved_edge_run();
-        }
-        return Ok(runs);
+    let short = apart <= tol;
+    let Some((edge_ivl, closed)) = target(short)? else {
+        return Ok(false);
+    };
+    if short && closed {
+        // Close ends on a closed edge can bound a loop.
+        return curve_runs_along(k, curve, interval, edge_crv, &edge_ivl, tol);
     }
     let mut params = [0.0; 2];
     for (p, s) in ends.into_iter().zip(params.iter_mut()) {
-        let Some((_, param)) = drop_onto_edge(k, geometry, (edge, edge_crv), p, tol)? else {
+        let drop =
+            edge_crv.drop_point(k, &edge_ivl, p, None, tol, None, SolverOperation::Minimize)?;
+        if !drop.success {
             return Ok(false);
-        };
-        *s = param;
+        }
+        *s = drop.parameter;
     }
     let [s0, s1] = params;
+    if short && !closed && s0.is_finite() && s0 == s1 {
+        return piece_within_band(k, curve, interval, edge_crv, params, tol);
+    }
     // written so that a NaN parameter refuses
     if !(s0 < s1 || s1 < s0) {
         return Ok(false);
@@ -4768,10 +4806,7 @@ fn curve_piece_runs_along_edge<O: ClassObject>(
         tol,
     )?;
     if !runs && closed {
-        runs = runs_through_seam(k, geometry, (edge, edge_crv), curve, interval, params, tol)?;
-    }
-    if runs {
-        k.work_counters.add_curved_edge_run();
+        runs = runs_through_seam(k, (edge_crv, &edge_ivl), curve, interval, params, tol)?;
     }
     Ok(runs)
 }
@@ -4868,8 +4903,8 @@ fn tail_gap_within_vertex_ball<O: ClassObject>(
     Ok(gap.filter(|&g| g <= ball))
 }
 
-/// Not upstream (WR-305): whether `curve` over `interval` runs along the closed edge handle
-/// `edge` (its two ends one vertex, [`closed_edge`]), whose curve is `edge_crv`, through the
+/// Not upstream (WR-305): whether `curve` over `interval` runs along the closed edge with curve
+/// `edge_crv` and interval `edge_ivl`, through the
 /// edge's parameter seam, its ends dropping onto the edge at `[s0, s1]` (see
 /// [`curve_piece_runs_along_edge`], "A closed edge"): with a drop at one end of the edge's
 /// interval taken at its other end, or cut at the seam. `false` for a failed drop of the
@@ -4877,17 +4912,15 @@ fn tail_gap_within_vertex_ball<O: ClassObject>(
 ///
 /// # Errors
 ///
-/// An unresolved handle; those of the evaluations and of the drops.
-fn runs_through_seam<O: ClassObject>(
+/// Those of the evaluations and of the drops.
+fn runs_through_seam(
     k: &Kernel,
-    geometry: &impl ClassGeometry<O>,
-    (edge, edge_crv): (O, &Curve),
+    (edge_crv, edge_ivl): (&Curve, &Extent1d),
     curve: &Curve,
     interval: &Extent1d,
     [s0, s1]: [f64; 2],
     tol: f64,
 ) -> Result<bool> {
-    let edge_ivl = edge_interval(geometry, edge)?;
     let (e0, e1) = (edge_ivl.min(), edge_ivl.max());
     let (t0, t1) = (interval.min(), interval.max());
     // an end that drops onto the seam is at either end of the edge's interval
@@ -5055,6 +5088,33 @@ mod tests {
             ivl.interval = Extent1d::from_min_max(w[0], w[1]);
         }
         (geo, cc)
+    }
+
+    #[test]
+    fn nan_curve_ends_skip_the_edge_lookup() {
+        let k = Kernel::default();
+        let (geometry, _) = setup(&k, &[0.0, 1.0]);
+        let missing_edge = H(1, ClassObjectKind::Edge);
+        let edge_curve = &geometry.0[0];
+        let curve = Curve::from(Line::from_points(
+            Point3::new(-f64::MAX, 0.0, 0.0),
+            Point3::new(f64::MAX, 0.0, 0.0),
+            3,
+        ));
+        let interval = Extent1d::from_min_max(0.0, 1.0);
+        let a = curve.evaluate_point(&k, interval.min()).unwrap();
+        let b = curve.evaluate_point(&k, interval.max()).unwrap();
+        assert!(a.distance(b).is_nan());
+        let runs = curve_piece_runs_along_edge(
+            &k,
+            &geometry,
+            (missing_edge, edge_curve),
+            &curve,
+            &interval,
+            1e-5,
+        )
+        .unwrap();
+        assert!(!runs);
     }
 
     #[test]
