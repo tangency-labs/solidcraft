@@ -99,9 +99,29 @@ pub fn previous_name(n: usize) -> String {
 const LOCK: &str = "rotate.lock";
 /// Where an earlier log waits while the others are renumbered (`solidcraft.rotating.<k>.log`).
 const ROTATING: &str = "solidcraft.rotating.";
-/// How many `solidcraft.previous.<n>.log` files are looked for: more than [`KEEP`], since a log
-/// a window still has open is never deleted, so a few more may stay while several run.
-const SCAN: usize = 32;
+
+/// The files `<prefix><n>.log` in `dir`, by their number. Read from the folder, so however many logs
+/// the windows still running hold, all are found.
+fn numbered(dir: &Path, prefix: &str) -> Vec<(usize, PathBuf)> {
+    let mut found: Vec<(usize, PathBuf)> = fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let n = e.file_name().to_str()?.strip_prefix(prefix)?.strip_suffix(".log")?.parse().ok()?;
+            e.path().is_file().then(|| (n, e.path()))
+        })
+        .collect();
+    found.sort_unstable();
+    found
+}
+
+/// The earlier runs' logs in `dir`, newest first: [`PREVIOUS`], then `solidcraft.previous.<n>.log`.
+fn previous_logs(dir: &Path) -> Vec<(usize, PathBuf)> {
+    let first = dir.join(PREVIOUS);
+    let newest = first.is_file().then_some((1, first));
+    newest.into_iter().chain(numbered(dir, "solidcraft.previous.").into_iter().filter(|(n, _)| *n >= 2)).collect()
+}
 
 /// An earlier run's log, as [`files_to_drop`] reads it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -153,7 +173,10 @@ impl RotateLock {
     }
 
     pub(crate) fn take_within(dir: &Path, wait: std::time::Duration) -> Self {
-        let Ok(file) = OpenOptions::new().create(true).append(true).open(dir.join(LOCK)) else { return Self(None) };
+        // Read and write, not append: Windows locks no file opened for appending only.
+        let Ok(file) = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(LOCK)) else {
+            return Self(None);
+        };
         let pause = std::time::Duration::from_millis(20);
         let mut waited = std::time::Duration::ZERO;
         loop {
@@ -174,17 +197,13 @@ impl RotateLock {
     }
 }
 
-/// Logs a start was moving when it stopped (`solidcraft.rotating.<k>.log`) go back to the first
-/// free place among the earlier logs.
+/// Logs a start was moving when it stopped (`solidcraft.rotating.<k>.log`) go back after the earlier
+/// logs still in place, in their own order: [`rotate`] takes the oldest away first and puts the
+/// newest back first, so those left are older than all the logs in place.
 fn rescue_interrupted(dir: &Path) {
-    for k in 0..SCAN {
-        let stray = dir.join(format!("{ROTATING}{k}.log"));
-        if !stray.is_file() {
-            continue;
-        }
-        if let Some(slot) = (1..=SCAN).map(|n| dir.join(previous_name(n))).find(|p| !p.exists()) {
-            let _ = fs::rename(&stray, slot);
-        }
+    let after = previous_logs(dir).last().map_or(0, |(n, _)| *n);
+    for (i, (_, stray)) in numbered(dir, ROTATING).into_iter().enumerate() {
+        let _ = fs::rename(stray, dir.join(previous_name(after + 1 + i)));
     }
 }
 
@@ -199,7 +218,7 @@ pub fn rotate(dir: &Path) {
     if !path.is_file() {
         return;
     }
-    let found: Vec<(usize, PathBuf)> = (1..=SCAN).map(|n| (n, dir.join(previous_name(n)))).filter(|(_, p)| p.is_file()).collect();
+    let found = previous_logs(dir);
     // The log being moved is the newest: it counts as one of the logs kept, and never goes.
     let moving = Kept { size: fs::metadata(&path).map_or(0, |m| m.len()), held: false };
     let kept: Vec<Kept> = std::iter::once(moving)
@@ -214,9 +233,11 @@ pub fn rotate(dir: &Path) {
             survivors.push(p);
         }
     }
-    // Each survivor to the place after its own (two steps: no log is written over another).
+    // Each survivor to the place after its own (two steps: no log is written over another). The
+    // oldest goes away first and the newest comes back first, for `rescue_interrupted`.
     let temps: Vec<PathBuf> = (0..survivors.len()).map(|k| dir.join(format!("{ROTATING}{k}.log"))).collect();
-    let moved: Vec<bool> = survivors.iter().zip(&temps).map(|(from, to)| fs::rename(from, to).is_ok()).collect();
+    let mut moved: Vec<bool> = survivors.iter().zip(&temps).rev().map(|(from, to)| fs::rename(from, to).is_ok()).collect();
+    moved.reverse();
     for (k, ((from, temp), moved)) in survivors.iter().zip(&temps).zip(&moved).enumerate() {
         let to = dir.join(previous_name(k + 2));
         if *moved && (to.exists() || fs::rename(temp, &to).is_err()) {
@@ -340,9 +361,9 @@ pub fn tail_in(dir: &Path, max_lines: usize, max_bytes: u64) -> Vec<String> {
 pub fn run_tail_in(dir: &Path, pid: u32, start: &str, max_lines: usize, max_bytes: u64) -> Option<Vec<String>> {
     let want = parse_utc(start)?;
     let head = format!("{RUN_HEADER}{pid}, started ");
-    let files = std::iter::once(FILE.to_string()).chain((1..=SCAN).map(previous_name));
-    for name in files {
-        let Ok(f) = File::open(dir.join(&name)) else { continue };
+    let files = std::iter::once(dir.join(FILE)).chain(previous_logs(dir).into_iter().map(|(_, path)| path));
+    for path in files {
+        let Ok(f) = File::open(path) else { continue };
         let mut text = String::new();
         if f.take(MAX_BYTES + (64 << 10)).read_to_string(&mut text).is_err() {
             continue;

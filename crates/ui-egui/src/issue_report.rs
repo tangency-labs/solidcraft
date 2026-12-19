@@ -4460,15 +4460,44 @@ mod tests {
         std::fs::write(dir.join(FILE), "last\n").unwrap();
         rotate(&dir);
         assert_eq!((1..=10).filter(|n| exists(*n)).count(), KEEP);
-        // A log left under a temporary name by a start that stopped is taken back.
-        for n in [4, 5] {
+        // Logs left under temporary names by a start that stopped are older than those still in
+        // place: they go back after them, in their own order.
+        for n in 3..=KEEP {
             std::fs::remove_file(dir.join(previous_name(n))).unwrap();
         }
-        std::fs::write(dir.join("solidcraft.rotating.0.log"), "stray\n").unwrap();
+        std::fs::write(dir.join(previous_name(2)), "in place\n").unwrap();
+        std::fs::write(dir.join("solidcraft.rotating.1.log"), "stray 1\n").unwrap();
+        std::fs::write(dir.join("solidcraft.rotating.2.log"), "stray 2\n").unwrap();
         std::fs::write(dir.join(FILE), "next\n").unwrap();
         rotate(&dir);
-        assert!(!dir.join("solidcraft.rotating.0.log").exists());
-        assert!((1..=10).any(|n| read(previous_name(n)) == "stray\n"));
+        assert_eq!([1, 2, 3, 4, 5].map(|n| read(previous_name(n))), ["next\n", "last\n", "in place\n", "stray 1\n", "stray 2\n"]);
+        assert!(![1, 2].iter().any(|k| dir.join(format!("solidcraft.rotating.{k}.log")).exists()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// However many windows hold their logs, the next start still finds each of them, and so does
+    /// the report of a crashed run.
+    #[test]
+    fn ticket_report_log_of_the_fortieth_window_is_found() {
+        use crate::log_file::{FILE, open_for_run, previous_name, rotate, run_header, run_tail_in};
+        let dir = temp_dir("log-forty");
+        std::fs::create_dir_all(&dir).unwrap();
+        let start = "2026-11-27T10:00:00Z";
+        let mut windows = Vec::new();
+        for pid in 1..=40u32 {
+            rotate(&dir);
+            let mut log = open_for_run(&dir.join(FILE)).unwrap();
+            std::io::Write::write_all(&mut log, format!("{}\nwindow {pid}\n", run_header(pid, start)).as_bytes()).unwrap();
+            windows.push(log);
+        }
+        assert!(dir.join(previous_name(39)).exists(), "the first window's log");
+        for pid in [1, 20, 40] {
+            assert_eq!(run_tail_in(&dir, pid, start, 10, 1000), Some(vec![format!("window {pid}")]));
+        }
+        // Once they are closed, the next start deletes them down to the usual number.
+        drop(windows);
+        rotate(&dir);
+        assert_eq!((1..=60).filter(|n| dir.join(previous_name(*n)).exists()).count(), crate::log_file::KEEP);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
