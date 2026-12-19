@@ -19033,3 +19033,71 @@ fn local_events_names_a_frustum_top_that_closes_to_a_point() {
     }
     assert!(found.unclassified.is_empty(), "{found:?}");
 }
+
+/// The capsule of [`capsule`] with its rim in three pieces: the side's seam turned `seam` degrees
+/// about z, and the ball turned so that its poles lie on the rim at y = -5 and y = 5 with its seam
+/// below, inside the side. Each pole and the side's seam split the rim, so for a seam near 90
+/// degrees one piece is short and its far end lies within the strip beside the long piece.
+#[allow(clippy::disallowed_methods)] // the test's own input, not ops geometry
+fn capsule_with_its_rim_in_three(seam: f64) -> Body {
+    let (s, c) = det::sin_cos(seam.to_radians());
+    let side = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    side.transform(&[
+        [c, s, 0.0, 0.0],
+        [-s, c, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ])
+    .unwrap();
+    let ball = make_sphere([0.0; 3], 5.0).unwrap();
+    ball.transform(&[
+        [0.0, 0.0, -1.0, 0.0],
+        [-1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 10.0, 1.0],
+    ])
+    .unwrap();
+    let b = crate::boolean::boolean(side, ball, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        b.counts().unwrap(),
+        [3, 5, 4],
+        "seam {seam}: the rim in three pieces"
+    );
+    b
+}
+
+/// A plain capsule whose rim seams split in three, shelled inward and open at its dome
+/// (#34220): the pieces are one tangent edge, so the dome holds the strip up to the inner wall as
+/// in [`a_capsule_shelled_open_at_its_dome_keeps_the_dome_up_to_the_inner_wall`], whose closed
+/// form this is. At t = 4.5 the crossing is 4.97 from the rim, past the short piece's far end;
+/// before, that piece counted as an edge in the way and the rim was bridged, cut flat where the
+/// dome begins (250 pi - 0.25 pi 5.5 = 248.625 pi).
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_capsule_whose_rim_seams_split_in_three_keeps_the_dome_up_to_the_inner_wall() {
+    all_fixes();
+    for seam in [80.0, 88.0, 89.5] {
+        for (t, h) in [(1.0, 3.0), (2.0, 4.0), (4.5, 24.75_f64.sqrt())] {
+            let (r, cap): (f64, f64) = (5.0 - t, 5.0 - h);
+            let want = 1000.0 * PI / 3.0
+                - PI * r * r * (10.0 - t + h)
+                - PI * cap * cap * (15.0 - cap) / 3.0;
+            let b = capsule_with_its_rim_in_three(seam);
+            let o = order(&b);
+            let dome = on_the_dome(&b, &o);
+            assert_eq!(dome.len(), 1);
+            if let Err(e) = shell(&b, &o, &dome, -t) {
+                panic!("seam {seam}, wall {t}: {e:?}");
+            }
+            assert!(b.is_manifold_solid().unwrap(), "seam {seam}, wall {t}");
+            assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+            assert!(
+                rel(volume(&b), want) < 1e-9,
+                "seam {seam}, wall {t}: {} {want}",
+                volume(&b)
+            );
+        }
+    }
+}
