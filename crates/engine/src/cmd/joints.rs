@@ -3334,13 +3334,20 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         Err(_) => joints::Reached::default(),
     };
     // (Not while an axis is turned as well: each joint would trade the point against the turn.)
+    let mut placed = None;
     if let Some(stop) = stopped_by_contact.as_ref().filter(|_| axis.is_none()) {
-        let (went, ran) = reach_on_past_a_contact(s, &asked, stop, &reached, bool_(p, "continuous") == Some(true), &frame);
+        let (went, ran, solved) = reach_on_past_a_contact(s, &asked, stop, &reached, bool_(p, "continuous") == Some(true), &frame);
         seeded.extend(went);
         stopped_by_budget = ran.or(stopped_by_budget);
+        placed = solved;
     }
-    // Loops closed again from there, and where it ended up.
-    let sol = resolve_uncaptured(s, response_analysis(p));
+    // Loops closed again from there, and where it ended up. Where the step past a contact solved
+    // the design for its placements and left it as it was, this solve is that one again: the same
+    // solve of the same design.
+    let sol = match placed.filter(|_| response_analysis(p) == joints::Analysis::Placement) {
+        Some(sol) => sol,
+        None => resolve_uncaptured(s, response_analysis(p)),
+    };
     // That solve placed every occurrence for this model: the refresh after the command keeps it.
     s.joints_placed();
     let mut pending = std::mem::take(&mut s.pending_joint_bases);
@@ -3425,7 +3432,8 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
 /// as the first reach was, and a move that leaves the point further away, or that cannot be checked
 /// for contact, is not taken; past a contact check's budget they go as far as it allows. `frame`: a
 /// frame of a drag, solved at a frame's effort; `checks`: what is left of the reach's `frame_checks`.
-/// Returns the joints that went on, and the budget that stopped them short, if one did.
+/// Returns the joints that went on, the budget that stopped them short, if one did, and the
+/// placement solve it starts with where that solve and all after it left the design as it was.
 fn reach_on_past_a_contact(
     s: &mut Session,
     asked: &joints::Reach,
@@ -3433,7 +3441,7 @@ fn reach_on_past_a_contact(
     reached: &joints::Reached,
     frame: bool,
     checks: &FrameChecks,
-) -> (Vec<u64>, Option<BudgetStop>) {
+) -> (Vec<u64>, Option<BudgetStop>, Option<joints::Solution>) {
     let miss = |s: &Session| {
         let placed = if asked.path.is_empty() { None } else { s.doc.path_placement(&asked.path).map(|(_, m)| m) };
         solidcraft_doc::apply_point(&placed.unwrap_or_else(|| joints::occurrence_world(&s.doc, asked.occurrence)), asked.point).dist(asked.to)
@@ -3461,7 +3469,11 @@ fn reach_on_past_a_contact(
         };
         found.map(|found| found.values).unwrap_or_default()
     };
-    resolve_uncaptured(s, joints::Analysis::Placement);
+    let (revision, design) = (s.doc_revision(), std::sync::Arc::as_ptr(&s.doc));
+    let placed = resolve_uncaptured(s, joints::Analysis::Placement);
+    // Where nothing has written to the design since, neither that solve nor what follows, the
+    // design is the one it solved: solved again, it gives that solve and writes nothing.
+    let unchanged = move |s: &Session| (s.doc_revision() == revision && std::ptr::eq(std::sync::Arc::as_ptr(&s.doc), design)).then_some(placed);
     let before = stands(s);
     let (mut free, mut tried) = (BTreeSet::new(), BTreeSet::new());
     for joint in reached.values.keys().copied() {
@@ -3482,11 +3494,11 @@ fn reach_on_past_a_contact(
         }
     }
     if free.is_empty() {
-        return (Vec::new(), None);
+        return (Vec::new(), None, unchanged(s));
     }
     let want: Vec<(u64, Vec<f64>)> = reach(s, free, frame).into_iter().collect();
     if want.is_empty() {
-        return (Vec::new(), None);
+        return (Vec::new(), None, unchanged(s));
     }
     let (from, was) = (miss(s), s.doc.clone());
     let driven = super::motion::drive_with_contact_to_budget(s, &want, &BTreeSet::new(), checks);
@@ -3496,9 +3508,9 @@ fn reach_on_past_a_contact(
         // Back to the whole design as it was, which the drive before found clear.
         s.doc = was;
         s.doc_mut();
-        return (Vec::new(), None);
+        return (Vec::new(), None, None);
     }
-    (want.into_iter().map(|(joint, _)| joint).collect(), ran)
+    (want.into_iter().map(|(joint, _)| joint).collect(), ran, None)
 }
 
 /// Stores `values` in the joints they are of, unsolved.

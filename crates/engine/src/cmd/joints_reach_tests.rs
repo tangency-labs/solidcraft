@@ -960,6 +960,56 @@ fn a_reach_a_contact_stops_goes_on_with_the_joints_that_move_neither_part() {
     assert!((place(&s, "C", centre).y - 25.0).abs() < 1e-6, "and C rides along with B, no further along the cross slide");
 }
 
+/// A quiet frame of a drag that a contact stops, with no joint free to go on (the rail moves B):
+/// the step past the contact solves the design the drive left and changes nothing, so the reach
+/// ends on that solve rather than solving the same design again. Its reply is a solve's of the
+/// design it ends on.
+#[test]
+fn a_quiet_frame_a_contact_stops_with_no_joint_free_solves_where_it_ends_once() {
+    let (centre, near_face) = (Vec3::new(25.0, 5.0, 5.0), Vec3::new(20.0, 5.0, 5.0));
+    let mut s = blocks_on_a_rail(true);
+    for frame in 1..=2 {
+        let from = place(&s, "B", centre);
+        let p = json!({"occurrence": "B", "at": pt(from), "point": pt(from - Vec3::new(25.0, 0.0, 0.0)), "continuous": true, "quiet": true});
+        super::solve_counts::take();
+        super::solve_counts::take_laid();
+        let r = run(&mut s, "joint.reach", p);
+        let (solves, (_, on_layout)) = (super::solve_counts::take().0, super::solve_counts::take_laid());
+        assert!(r["stopped_by_contact"].is_object(), "frame {frame}: {r}");
+        let x = place(&s, "B", near_face).x;
+        assert!((10.0 - 1e-6..10.0 + 1e-3).contains(&x), "frame {frame}: B stops touching A: its face at x = {x}");
+        // Off the drive's layout: the design as the drive left it, and where the rail alone would
+        // take B. Not the same design a third time.
+        assert_eq!(solves - on_layout, 2, "frame {frame}: {r}");
+        let expected = super::sol_json(&solidcraft_doc::joints::solve(&s.doc, &s.model.state()), &json!({"quiet": true}));
+        for key in ["fixed", "errors", "conflicts"] {
+            assert_eq!(r.get(key), expected.get(key), "frame {frame}, {key}: {r}");
+        }
+    }
+}
+
+/// The same quiet frames with a joint free to go on (the cross slide moves neither A nor B): the
+/// second drive still runs and C still ends level with the point, 10 mm along the rail. On the
+/// next frame the cross slide is already there: only the reach's own drive runs.
+#[test]
+fn a_quiet_frame_a_contact_stops_still_drives_the_joint_free_to_go_on() {
+    let centre = Vec3::new(25.0, 25.0, 5.0);
+    let mut s = blocks_on_a_rail_with_a_cross_slide();
+    let to = place(&s, "C", centre) + Vec3::new(-25.0, 30.0, 0.0);
+    for frame in 1..=2 {
+        let drives = crate::cmd::motion::drives_solved();
+        let r = reach(&mut s, "C", centre, json!({"point": pt(to), "continuous": true, "quiet": true}));
+        assert!(r["stopped_by_contact"].is_object(), "frame {frame}: {r}");
+        assert_eq!(crate::cmd::motion::drives_solved() - drives, 3 - frame, "frame {frame}: the reach's drive, then the cross slide's: {r}");
+        let c = place(&s, "C", centre);
+        assert!((c.y - to.y).abs() < 1e-3 && (c.x - 15.0).abs() < 1e-3, "frame {frame}: {c:?} {r}");
+        let expected = super::sol_json(&solidcraft_doc::joints::solve(&s.doc, &s.model.state()), &json!({"quiet": true}));
+        for key in ["fixed", "errors", "conflicts"] {
+            assert_eq!(r.get(key), expected.get(key), "frame {frame}, {key}: {r}");
+        }
+    }
+}
+
 /// The joints that go on are checked for contact as well: C meets a block D in its way, in a set of
 /// its own, after 18 mm of the 30. A stops B when C has gone 15 mm, so only the cross slide going on
 /// brings C to D. The whole reach is one undo step.
