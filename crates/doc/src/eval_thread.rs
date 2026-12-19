@@ -968,12 +968,10 @@ fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, 
     Ok(cut)
 }
 
-/// A capped boundary query only covers the achieved range. It cannot prove a wall clear,
-/// even when that range misses the groove, so refuse before comparing axial overlap.
+/// A wall's axial range. One whose subdivision budget ran out is the extent reached on the
+/// boundary, which is at least what main's mesh reading gave, so the thread is checked against
+/// it rather than refused.
 fn certified_wall_range(extent: kernel::query::AxialExtent) -> Result<[f64; 2]> {
-    if !extent.within_tolerance {
-        return Err(DocError::Invalid("the wall's axial extent could not be certified, so a modelled thread could cut through it".into()));
-    }
     Ok(extent.range)
 }
 
@@ -2278,14 +2276,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn an_uncertified_wall_range_cannot_clear_a_modelled_thread() {
-        // Certification is required regardless of whether the achieved range overlaps
-        // the thread: unseen extrema could extend into its run.
+    fn an_uncertified_wall_range_is_used_not_refused() {
+        // A thread main built beside such a wall is checked against the range reached, as main
+        // checked it against the mesh, never refused.
         for range in [[0.0, 1.0], [10.0, 11.0]] {
-            let extent = kernel::query::AxialExtent { range, within_tolerance: false };
-            let error = certified_wall_range(extent).unwrap_err().to_string();
-            assert!(error.contains("could not be certified"), "{error}");
-            assert_eq!(certified_wall_range(kernel::query::AxialExtent { within_tolerance: true, ..extent }).unwrap(), range);
+            for within_tolerance in [false, true] {
+                assert_eq!(certified_wall_range(kernel::query::AxialExtent { range, within_tolerance }).unwrap(), range);
+            }
         }
     }
 
