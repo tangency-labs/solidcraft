@@ -352,10 +352,11 @@ fn value_field_arrows_step_the_number_on_a_click() {
         h.step(&json!({"click": {"handle": "dialog:Bend Radius down"}, "shift": true})).unwrap();
         h.frames_after_preview(2);
         assert_eq!(flange(&h).2, "3 mm", "down ten with Shift");
-        // Two clicks in quick succession each step, as a spinner is clicked: the second, 0.25 s
-        // after the first (inside egui's 0.3 s double-click time), is not taken for a double
-        // click of the field under the arrows. The pause lets the dialog's place settle: on a
-        // new value it drops by its preview's rows and slides back over about 0.12 s (Findings).
+        // Two clicks in quick succession each step, as a spinner is clicked. The pause lets the
+        // dialog's place settle (on a new value it drops by its preview's rows and slides back
+        // over about 0.12 s, Findings); with the harness's settle frames the second press comes
+        // about 0.37 s after the first, outside egui's 0.3 s double-click time, so this checks
+        // two separate clicks, not a double click.
         settle(&mut h);
         h.step(&json!({"click": up})).unwrap();
         h.frames_at_rest(0.25, 0.016);
