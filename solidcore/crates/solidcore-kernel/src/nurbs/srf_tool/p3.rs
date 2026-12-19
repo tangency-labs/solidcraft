@@ -1137,6 +1137,23 @@ mod tests {
         }
     }
 
+    /// `BSplineSurface::join_surface` (the fillet's piece joins and the seam heal's
+    /// re-seam) makes its two pieces compatible across before it calls `join`. After that
+    /// their knots across are equal bit for bit, also where two knots lay within the
+    /// knot-merge tolerance of each other, so `join` takes its old path for them and
+    /// their results do not move.
+    #[test]
+    fn pieces_made_compatible_across_have_equal_knots_there() {
+        let s = sample();
+        let (a, b) = super::super::p1::split(&s, 0.3, Direction::V).unwrap();
+        let a = insert_knots(&a, &[0.5, 0.7], Direction::U).unwrap();
+        let b = insert_knots(&b, &[0.2, 0.7 + 1e-12], Direction::U).unwrap();
+        let mut pair = [a, b];
+        make_compatible(&mut pair, Direction::U).unwrap();
+        assert_eq!(pair[0].u_knots(), pair[1].u_knots());
+        assert_eq!(pair[0].p(), pair[1].p());
+    }
+
     fn max_dist(a: &Surface, b: &Surface) -> f64 {
         let mut d: f64 = 0.0;
         for k in 0..=10 {
