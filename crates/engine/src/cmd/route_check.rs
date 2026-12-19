@@ -8,6 +8,8 @@
 //! corners marked `round` are judged instead of passed through: whether their tangent arcs
 //! fit on the spans at each pose, and the centreline length with them rounded (part of #3719).
 
+use std::collections::HashMap;
+
 use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use solidcraft_doc::routes::{CableRoute, RouteAnchor, RouteSection};
@@ -39,7 +41,7 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
      when `od` is left out (the parts the anchors sit \
      on usually stay out: the cable passes through their glands); against: [parts] the tube around the anchor polyline is checked \
      against (a sampled surface gap, not a collision certificate); solved_against: [parts] the body the route's lengths solve at \
-     each reached pose is checked for overlap against (needs the lengths; poses not reached, shapes not solved and bodies not built \
+     each reached pose is checked for overlap against (every body under them, up to 256; needs the lengths; poses not reached, shapes not solved and bodies not built \
      are reported as not checked, never as clear; not with `against` — call twice to compare); wall?: {occurrence: id|name or occurrence path, \
      point: [x,y,z] on the plane, normal: [x,y,z] naming the cable's own side} — a planar wall the \
      cable leans on, read where the part places it and turning with it: the solve at each reached \
@@ -78,12 +80,15 @@ pub(crate) const DOC: &str = "route: a saved route, by id or name — or anchors
 
 /// The sides of the tube's cross-section polygon; its chord comes off every clearance gap.
 const TUBE_SIDES: usize = 16;
-/// The most bodies `solved_against` lists, expanded to everything under its parts.
-const MAX_SOLVED_TARGETS: usize = 32;
-/// The most pose-and-part overlap queries the solved-cable check starts: one a body a pose
-/// checks. Past it the pairs left are reported as unchecked, and any overlap already found
-/// stands.
-const MAX_SOLVED_QUERIES: usize = 512;
+/// The pose-and-part overlap queries the solved-cable check starts, at least: one a body a
+/// pose checks that its exact box does not already clear. Past its budget the pairs left are
+/// reported as unchecked, and any overlap already found stands.
+const MIN_SOLVED_QUERIES: usize = 512;
+/// The queries the budget grows by for each body `solved_against` expands to, so a part that
+/// gains small bodies (fasteners, inserts) does not spread a fixed budget thinner: 512 for the
+/// 32 bodies the check once stopped at. The body count itself is bounded where the bodies are
+/// gathered, as the clearance check's is.
+const SOLVED_QUERIES_PER_BODY: usize = 16;
 /// Vertices the clearance check places over the whole motion, the tube's and the checked
 /// parts', before it stops with what it found: a work budget, as a contact sweep's.
 const MAX_PLACED: usize = 500_000_000;
@@ -367,9 +372,6 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             if bodies.is_empty() {
                 return Err(bad(cmd, "`solved_against` lists no parts with bodies"));
             }
-            if bodies.len() > MAX_SOLVED_TARGETS {
-                return Err(bad(cmd, format!("`solved_against` lists {} bodies; at most {MAX_SOLVED_TARGETS}", bodies.len())));
-            }
             let deadline =
                 budget_s.and_then(|v| std::time::Duration::try_from_secs_f64(v).ok()).and_then(|d| web_time::Instant::now().checked_add(d));
             Some((bodies, od, deadline))
@@ -439,7 +441,22 @@ pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
             solved_requested.push(want.iter().map(|(joint, values)| (*joint, values.clone())).collect());
             let placed = crate::cmd::joints::active_joint_values(&t.doc);
             solved_reached.push(want.iter().map(|(joint, _)| (*joint, placed.get(joint).cloned().unwrap_or_default())).collect());
-            solved_frames.push(targets.iter().map(|b| super::contact_sweep::path_frame(&t.doc, &b.path, &b.offset)).collect::<Result<Vec<_>>>()?);
+            // One walk down each occurrence path a pose: the bodies of a part share it, and only
+            // their offsets differ.
+            let mut walked: HashMap<&[u64], solidcraft_doc::Mat> = HashMap::new();
+            let mut frames = Vec::with_capacity(targets.len());
+            for b in targets {
+                let placed = match walked.get(b.path.as_slice()) {
+                    Some(m) => *m,
+                    None => {
+                        let m = super::contact_sweep::path_frame(&t.doc, &b.path, &solidcraft_doc::IDENTITY)?;
+                        walked.insert(b.path.as_slice(), m);
+                        m
+                    }
+                };
+                frames.push(solidcraft_doc::mat_mul(&placed, &b.offset));
+            }
+            solved_frames.push(frames);
         }
         let at = match saved {
             Some(route) if model_keys => saved_points(&t, route)?,
@@ -786,6 +803,7 @@ fn solved_interference(
     let mut decided = 0usize;
     let mut undecided = 0usize;
     let mut queries = 0usize;
+    let max_queries = MIN_SOLVED_QUERIES.max(targets.len().saturating_mul(SOLVED_QUERIES_PER_BODY));
     for (sample, solved) in solved_at.iter().enumerate() {
         let as_values = |list: &[Vec<(u64, Vec<f64>)>]| {
             list.get(sample)
@@ -796,7 +814,7 @@ fn solved_interference(
         let reached = as_values(reached);
         // The budget is looked at before the body is built: past it, no pose pays for a sweep
         // whose pairs cannot be queried anyway.
-        let budget_out = queries >= MAX_SOLVED_QUERIES || deadline.is_some_and(|d| web_time::Instant::now() >= d);
+        let budget_out = queries >= max_queries || deadline.is_some_and(|d| web_time::Instant::now() >= d);
         // One swept body a pose: every part's verdict reads the same cable `shape` reports.
         let mut unbuilt = None;
         let body = if budget_out {
@@ -873,7 +891,7 @@ fn solved_interference(
                 decided += 1;
                 continue;
             }
-            if queries >= MAX_SOLVED_QUERIES || deadline.is_some_and(|d| web_time::Instant::now() >= d) {
+            if queries >= max_queries || deadline.is_some_and(|d| web_time::Instant::now() >= d) {
                 parts.push(RouteSolvedVerdict {
                     part: target.name.clone(),
                     body: target.body_name.clone(),
