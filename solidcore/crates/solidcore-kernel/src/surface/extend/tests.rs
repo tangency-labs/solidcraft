@@ -2801,9 +2801,9 @@ fn other_revolutions_leave_their_sides_round_the_axis() {
 /// by the wall (3000) past every side. The cup's bottom round (about z, 16999.9999 out, at
 /// height 3000.0001) and the crown's corner round (4999.9999 out, at 21999.9999): its sides
 /// round the axis turn on as a torus's, and along the generator each side runs on straight,
-/// 3000 across at its middle, its far end on the arc's end tangent within the extension's
-/// bound: up the wall from the arc's top `(c + r, h)`, out along the floor from its foot
-/// `(c, h - r)`.
+/// 3000 across at its middle, its far ends at the box's middle and both its edges on the arc's
+/// end tangent within the 1e-6 of the distance an exact extension is allowed: up the wall from
+/// the arc's top `(c + r, h)`, out along the floor from its foot `(c, h - r)`.
 #[test]
 fn a_small_arc_far_from_the_origin_extends_ruled_along_its_generator() {
     use crate::curve::curve::Curve;
@@ -2833,20 +2833,18 @@ fn a_small_arc_far_from_the_origin_extends_ruled_along_its_generator() {
             );
         }
         let grown = e.surface.natural_uv_domain_with_nurb(&kk).unwrap();
-        let at = |v: f64| e.surface.evaluate_point(&kk, Point2::new(0.5, v)).unwrap();
         let out = |x: Vec3| det::hypot(x.x, x.y);
-        let near = e.extension + 1e-9;
-        let (top, foot) = (at(grown.max().y), at(grown.min().y));
-        assert!((out(top) - (c + r)).abs() <= near, "({c}, {h}): {top:?}");
-        assert!(
-            (top.z - (h + d)).abs() <= 1e-6 * d + near,
-            "({c}, {h}): {top:?}"
-        );
-        assert!(
-            (out(foot) - (c - d)).abs() <= 1e-6 * d + near,
-            "({c}, {h}): {foot:?}"
-        );
-        assert!((foot.z - (h - r)).abs() <= near, "({c}, {h}): {foot:?}");
+        // what an exact extension of 3000 is allowed (1e-6 of it), not the code's own bound
+        let near = 1e-6 * d;
+        for u in [0.0, 0.5, 1.0] {
+            let at = |v: f64| e.surface.evaluate_point(&kk, Point2::new(u, v)).unwrap();
+            let (top, foot) = (at(grown.max().y), at(grown.min().y));
+            let at_uv = format!("({c}, {h}) at u = {u}");
+            assert!((out(top) - (c + r)).abs() <= near, "{at_uv}: {top:?}");
+            assert!((top.z - (h + d)).abs() <= near, "{at_uv}: {top:?}");
+            assert!((out(foot) - (c - d)).abs() <= near, "{at_uv}: {foot:?}");
+            assert!((foot.z - (h - r)).abs() <= near, "{at_uv}: {foot:?}");
+        }
     }
 }
 

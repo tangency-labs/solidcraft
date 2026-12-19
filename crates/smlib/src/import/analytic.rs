@@ -809,6 +809,8 @@ mod tests {
         range[0] = [0.0, range[0][1] - range[0][0]];
         let b::Surface::Cylinder { frame, radius } = &surface else { panic!("{surface:?}") };
         assert!((radius - 1e-4).abs() < 1e-9, "{radius}");
+        // the face's quarter turn and its whole length along the axis
+        assert!((range[0][1] - FRAC_PI_2).abs() < 1e-6 && range[1][0].abs() < 1e-6 && (range[1][1] - 24_000.0).abs() < 1e-6, "{range:?}");
         let axis = v3(frame.x_axis).cross(v3(frame.y_axis));
         assert!(axis.x.abs() <= 1e-12 && axis.z.abs() <= 1e-12, "{frame:?}");
         let record = b::Surface::RationalSpline { u_knots, v_knots, homogeneous: net };
