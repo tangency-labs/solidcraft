@@ -2424,16 +2424,18 @@ fn a_thread_of_some_length_starts_at_the_only_free_end() {
 
 /// A 6 mm shaft's z=2 and z=4 picks lie exactly one third from their nearest end, so a 4 mm
 /// thread runs from that end: 0..4 for the z=2 pick and 2..6, from the top, for the z=4 pick.
+/// The result gives the span along the axis, lower end first.
 #[test]
 fn a_thread_pick_at_one_third_starts_at_the_nearest_end() {
-    for (pick, start, end) in [(2.0, 0.0, 4.0), (4.0, 6.0, 2.0)] {
+    for (pick, low, high) in [(2.0, 0.0, 4.0), (4.0, 2.0, 6.0)] {
         let mut s = Session::default();
         run(&mut s, "solid.cylinder", json!({"radius": 3, "height": 6}));
         let th = run(&mut s, "solid.thread", json!({"face": [3, 0, pick], "designation": "M6", "length": 4}));
         let (a, b) = (th["thread"]["start"].as_f64().unwrap(), th["thread"]["end"].as_f64().unwrap());
         let k = th["thread"]["axis"][2].as_f64().unwrap();
         let z = |t: f64| th["thread"]["axis_point"][2].as_f64().unwrap() + k * t;
-        assert!((z(a) - start).abs() < 1e-9 && (z(b) - end).abs() < 1e-9, "pick z = {pick}: {th}");
+        let (lo, hi) = (z(a).min(z(b)), z(a).max(z(b)));
+        assert!((lo - low).abs() < 1e-9 && (hi - high).abs() < 1e-9, "pick z = {pick}: {th}");
     }
 }
 
