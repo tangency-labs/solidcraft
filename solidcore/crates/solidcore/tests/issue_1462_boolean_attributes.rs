@@ -311,3 +311,46 @@ fn clone_copies_attributes_and_dead_entities_have_none() {
     assert!(d.find_attribute(EntityRef::Face(f), BASE_ID).is_none());
     assert!(a.find_attribute(EntityRef::Face(f), BASE_ID).is_some());
 }
+
+#[test]
+fn boolean_with_compact_primary_vertices_does_not_copy_vertex_tags_to_other_faces() {
+    // Regression for #30903: a compact copy of A assigns VertexId(0..8), so primary
+    // VertexId(1) takes namespace-0 key `1 + (4 << 32)` — the same raw key as B's
+    // `notify_ref(FaceId(0))` surface owner. B's faces copied into the result must
+    // carry only B's face tags (never A's vertex tags).
+    let mut k = Kernel::default();
+    let raw_a = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), 10.0, 10.0, 10.0).expect("a");
+    let mut a = solidcore::topology::brep::p3::brep_copy(&mut k, &raw_a).expect("copy a");
+    let mut b = create_box(&mut k, Point3::new(5.0, 5.0, 5.0), 10.0, 10.0, 10.0).expect("b");
+    assert!(a
+        .vertex_list()
+        .contains(&solidcore::topology::VertexId::from_index(1)));
+    tag(&mut a, 0, Behavior::Copy);
+    tag(&mut b, 1, Behavior::Copy);
+    // Tag every vertex of A with kind = 2 (distinct from faces = 0, edges = 1).
+    for (i, v) in a.vertex_list().to_vec().into_iter().enumerate() {
+        let id = BASE_ID + 3000 + i as u64;
+        a.add_attribute(
+            EntityRef::Vertex(v),
+            Attribute::long(id, id as i64, Behavior::Copy),
+        )
+        .expect("tag vertex");
+    }
+
+    let r = boolean_difference(&mut k, a, b).expect("difference");
+    assert_eq!(r.face_list().len(), 9);
+    for &f in r.face_list() {
+        let ids: Vec<u64> = r
+            .entity_attributes(EntityRef::Face(f))
+            .into_iter()
+            .map(|(_, attr)| attr.attribute_id())
+            .filter(|&id| id >= BASE_ID)
+            .collect();
+        assert_eq!(ids.len(), 1, "face {f:?} carried unexpected ids {ids:?}");
+        assert!(
+            ids[0] < BASE_ID + 3000,
+            "face {f:?} carried a vertex tag {}",
+            ids[0]
+        );
+    }
+}
