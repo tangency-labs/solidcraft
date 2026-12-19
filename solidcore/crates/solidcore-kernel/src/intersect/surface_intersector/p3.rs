@@ -1052,6 +1052,13 @@ impl SurfaceIntersector<'_> {
                         {
                             continue;
                         }
+                        // the start point's own gap between the two surfaces, measured at the
+                        // UVs it keeps: `use_boundary_point` stores the larger of it and the
+                        // solution's value as its deviation, so the deviation bounds the gap
+                        // whichever parameter was taken (#34749 review)
+                        if let Some(gap) = ignored(self.gap_at(k, [this, other], uvs))? {
+                            tsp.deviation = gap;
+                        }
 
                         self.use_boundary_point(
                             k,
@@ -1399,6 +1406,18 @@ impl SurfaceIntersector<'_> {
             < (surface.evaluate_point(k, was)? - there).length())
     }
 
+    /// (#34749) The distance between surface `this`'s point and surface `other`'s point at their
+    /// UVs in `uvs`.
+    ///
+    /// # Errors
+    ///
+    /// Those of the two evaluations.
+    fn gap_at(&self, k: &Kernel, [this, other]: [SrfIndex; 2], uvs: [Point2; 2]) -> Result<f64> {
+        let p = self.surface(this).evaluate_point(k, *at(&uvs, this))?;
+        let q = self.surface(other).evaluate_point(k, *at(&uvs, other))?;
+        Ok((p - q).length())
+    }
+
     fn boundary_parameter(
         &self,
         k: &Kernel,
@@ -1510,7 +1529,8 @@ impl SurfaceIntersector<'_> {
 
         // when the point is not on an output curve already
         if !self.is_point_on_curve(k, tsp.crv_pos(), &out.curves_3d, None)? {
-            tsp.deviation = sol.start.solution_value;
+            // (#34749) at least the start point's measured gap, where its caller measured one
+            tsp.deviation = sol.start.solution_value.max(tsp.deviation);
             if other_domain
                 .is_point_on_boundary(*at(&uvs, other), EFF_ZERO * 100.0)
                 .0
