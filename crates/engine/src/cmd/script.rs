@@ -232,6 +232,7 @@ fn has_edge_picks(kind: &FeatureKind) -> bool {
         | FeatureKind::Dogbone { edges, .. }
         | FeatureKind::SheetHem { edges, .. } => !edges.is_empty(),
         FeatureKind::SheetFlange { edges, .. } => !edges.is_empty(),
+        kind if kind.edge_path().is_some() => true,
         FeatureKind::Hole { references, .. } | FeatureKind::Cylinder { references, .. } | FeatureKind::Cone { references, .. } => {
             !references.is_empty()
         }
@@ -271,6 +272,12 @@ fn capture_pick_names(s: &mut Session, step_raw: &Map<String, Value>, f: &mut Fe
                     if names.iter().any(|n| !n.is_empty()) {
                         f.edge_names = names;
                     }
+                }
+            }
+            kind if need_edge_names && kind.edge_path().is_some() => {
+                let names = solidcraft_doc::edge_path_names(&s.doc, &st, f.component, kind);
+                if !names.is_empty() {
+                    f.edge_names = names;
                 }
             }
             FeatureKind::SheetFlange { edges, body, .. } if need_edge_names => {

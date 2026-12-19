@@ -2483,6 +2483,21 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         nf.edge_refs = solidcraft_doc::edge_refs(&before, body, &solidcraft_doc::plain(a));
         nf.edge_names = solidcraft_doc::edge_names_for(&before, body, &solidcraft_doc::plain(a));
     }
+    // New edges for a path along a body's edges (or edges re-sent at the same coordinates): the names
+    // of the edges there now, so the path follows them when an earlier feature moves them (#35212).
+    if let Some(path) = nf.kind.edge_path() {
+        if f.kind.edge_path() != Some(path) || sets_path(set, "path_edges") {
+            // Past the history marker the edges cannot be named: the points alone are read, as before.
+            if unbuilt_before {
+                nf.edge_names.clear();
+            } else {
+                s.flush_deferred_edits();
+                nf.edge_names = solidcraft_doc::edge_path_names(&s.doc, &s.model.state_before(id), nf.component, &nf.kind);
+            }
+        }
+    } else if f.kind.edge_path().is_some() {
+        nf.edge_names.clear();
+    }
     // New or reordered flange edges (or edges re-sent at the same coordinates): their names now, so
     // each edge's own angle and height stay with the edge they were given for.
     if let (FeatureKind::SheetFlange { edges: a, body, .. }, FeatureKind::SheetFlange { edges: b, .. }) = (&nf.kind, &f.kind) {
