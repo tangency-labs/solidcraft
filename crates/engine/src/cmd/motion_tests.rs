@@ -837,6 +837,35 @@ fn contact_check_keeps_shallow_overlap_after_a_common_translation() {
     }
 }
 
+/// A design file may give a placement's last row within 1e-9 of `0, 0, 0, 1` (`is_placement`
+/// accepts it). The kernel's depth query takes only an exact affine frame, so such a placement
+/// left its body unchecked against every other body, the distant one too.
+#[test]
+fn contact_check_measures_a_saved_placement_with_a_last_row_near_its_exact_value() {
+    let mut s = Session::default();
+    for (name, x) in [("Left", 0.0), ("Right", 9.99), ("Far", 40.0)] {
+        run(&mut s, "component.create", json!({"name": name, "parent": "root", "grounded": false}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0]}));
+    }
+    run(&mut s, "contact.create", json!({"occurrences": ["Left:1", "Right:1", "Far:1"]}));
+    for occurrence in &mut s.doc_mut().occurrences {
+        match occurrence.name.as_str() {
+            "Right:1" => occurrence.transform[3][3] = 1.0 + 1e-12,
+            "Far:1" => occurrence.transform[0][3] = 1e-12,
+            _ => {}
+        }
+        assert!(solidcraft_doc::is_placement(&occurrence.transform), "{}", occurrence.name);
+    }
+    let reply = run(&mut s, "contact.check", json!({}));
+    assert!(reply.get("unchecked").is_none(), "{reply}");
+    let pairs = reply["collisions"].as_array().unwrap();
+    let [pair] = pairs.as_slice() else { panic!("{reply}") };
+    assert_eq!((&pair["a"], &pair["b"]), (&json!("Left:1"), &json!("Right:1")), "{reply}");
+    let depth = pair["depth_mm"].as_f64().unwrap();
+    let tolerance = 1e-3 * cad_geom::det::sqrt(3.0);
+    assert!((depth - 0.01).abs() <= tolerance, "{reply}");
+}
+
 /// A closed outline extruded 10 mm from z = 0 and shelled 1 mm has offset faces with a procedural
 /// definition, for which the kernel gives no depth bound. Check Contact decides such a pair by the
 /// exact volume both bodies share, as motion.interference does. The shell rests on a plate. A peg
