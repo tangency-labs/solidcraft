@@ -68,6 +68,8 @@ pub mod cam;
 pub mod canvas;
 pub mod cell_grid;
 pub mod clearance;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod code;
 pub mod compare;
 pub mod component;
 pub mod component_link;

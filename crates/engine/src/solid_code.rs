@@ -1,13 +1,47 @@
-//! Code on seeded plates, two-profile spline lofts and circular flanges.
+//! Code on native histories, seeded plates, two-profile spline lofts and circular flanges.
 //! Keep source in the document's existing generator metadata. Native snapshots then
 //! own both sides. Never execute or import code found in a design's metadata.
 use crate::doc::Document;
+pub use craft_script::ts::history::{History, parse as parse_history};
 pub use craft_script::ts::solid_code::Form;
 use craft_script::ts::solid_code::Shape;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+mod assets;
 pub mod hinge;
+pub(crate) mod history;
+
+/// Only a dispatch hint. Every operation on a history checks the static syntax.
+pub fn is_history(text: &str) -> bool {
+    fn trivia(mut rest: &str) -> &str {
+        loop {
+            rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+            if let Some(line) = rest.strip_prefix("//") {
+                rest = line.split_once(['\r', '\n', '\u{2028}', '\u{2029}']).map_or("", |(_, tail)| tail);
+            } else if let Some(block) = rest.strip_prefix("/*") {
+                rest = block.split_once("*/").map_or("", |(_, tail)| tail);
+            } else {
+                return rest;
+            }
+        }
+    }
+    let Some(body) = trivia(text).strip_prefix("export").and_then(|v| trivia(v).strip_prefix("default")) else {
+        return false;
+    };
+    let mut body = trivia(body);
+    while let Some(rest) = body.strip_prefix('(') {
+        body = trivia(rest);
+    }
+    body.starts_with("<history")
+}
+
+#[test]
+fn history_dispatch_skips_comments_and_legacy_strings() {
+    assert!(is_history("/** @jsxImportSource solidcraft */\nexport /*here*/ default (\n// nested\n (<history format=\"solidcraft/96\">"));
+    assert!(!is_history("/* <history> */ export default model(params, () => <part />)"));
+    assert!(!is_history("export default model(params, () => <part name={'<history>'} />)"));
+}
 
 const TAG: &str = "solidcraft-solid-code/2";
 const UNSUPPORTED: &str = "Code can reflect numeric parameter defaults and the literal diameter of the seeded plate hole. Undo or build a separate design for other changes.";
@@ -19,9 +53,20 @@ pub fn source(doc: &Document) -> Option<&str> {
 }
 
 fn model(doc: &Document) -> Result<Value, String> {
+    let projected;
+    let doc = if !doc.links.is_empty() || doc.features.iter().any(|f| matches!(f.kind, crate::doc::FeatureKind::Import { .. })) {
+        projected = assets::project(doc)?;
+        &projected
+    } else {
+        doc
+    };
     let mut v = serde_json::to_value(doc).map_err(|e| e.to_string())?;
     // Save As can change the file-derived design title. It is not a modeling input.
-    v.as_object_mut().ok_or(UNSUPPORTED)?.remove("name");
+    let fields = v.as_object_mut().ok_or(UNSUPPORTED)?;
+    fields.remove("name");
+    // On open, visibility moves to the session. The history reader preserves it
+    // separately while keeping the model fingerprint stable across that move.
+    fields.remove("visibility");
     Ok(v)
 }
 
@@ -44,11 +89,10 @@ pub fn verified(doc: &Document) -> Result<&str, String> {
 }
 
 fn metadata(value: &Value, text: &str) -> Result<Value, String> {
-    let result = json!({"format":TAG,"source":text,"sha256":signature(value,text)?});
-    if serde_json::to_vec(&result).map_err(|e| e.to_string())?.len() > 3800 {
-        return Err("Source exceeds the code-based container header budget".into());
+    if text.len() > craft_script::ts::history::MAX_BYTES {
+        return Err("Source exceeds the 64 MiB archive safety budget".into());
     }
-    Ok(result)
+    Ok(json!({"format":TAG,"source":text,"sha256":signature(value,text)?}))
 }
 
 fn scalar(expr: &str, unit: &str) -> Result<f64, String> {
@@ -120,7 +164,9 @@ pub fn initial(doc: &Document, text: &str) -> Result<Value, String> {
         return Err("Preserve the existing generator metadata".into());
     }
     let native = model(doc)?;
-    if let Some(index) = hinge::Index::parse(text) {
+    if is_history(text) {
+        history::matches(text, &native)?;
+    } else if let Some(index) = hinge::Index::parse(text) {
         hinge::validate(&native, &index)?
     } else {
         match_form(&native, text)?;
@@ -130,8 +176,15 @@ pub fn initial(doc: &Document, text: &str) -> Result<Value, String> {
 
 /// Called at the engine's pre-commit validation point. A refusal takes the ordinary
 /// rollback route. Undo and redo already carry the appropriate metadata in the snapshot.
-pub(crate) fn reflect(before: &Document, after: &Document, cmd: &str) -> Result<Value, String> {
+pub(crate) fn reflect(before: &Document, after: &Document, cmd: &str, visibility: &crate::Visibility) -> Result<Value, String> {
     let (text, mut expected) = checked(before)?;
+    if matches!(cmd, "code.apply" | "code.enable") {
+        verified(after)?;
+        return after.container_generator.clone().ok_or_else(|| UNSUPPORTED.into());
+    }
+    if is_history(text) {
+        return history::reflect(text, &expected, after, visibility);
+    }
     if let Some(index) = hinge::Index::parse(text) {
         hinge::validate(&expected, &index)?;
         if cmd == hinge::PROMOTE {
@@ -169,10 +222,14 @@ pub(crate) fn reflect(before: &Document, after: &Document, cmd: &str) -> Result<
     metadata(&next, &draft)
 }
 
-/// Translate a draft into one real native undo step. A non-literal edit, including
-/// a changed comment, is retained in the editor and must go through a separate build.
+/// Translate a draft into one native undo step. Compact sources still require a
+/// separate build for unsupported edits, including comment-only changes.
 pub fn command(doc: &Document, draft: &str) -> Result<(&'static str, Value), String> {
     let (text, native) = checked(doc)?;
+    if is_history(text) {
+        let revision = signature(&native, text)?;
+        return Ok(("code.apply", json!({"source":draft,"revision":revision})));
+    }
     if let Some(index) = hinge::Index::parse(text) {
         return hinge::command(text, &index, &native, draft);
     }

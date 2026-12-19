@@ -5840,7 +5840,7 @@ impl Session {
         let raised = if outermost
             && live.is_none()
             && spec.undoable
-            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
+            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "code.apply" | "code.enable")
             && self.doc.next_id < self.issued_ids
         {
             self.doc_mut().next_id = self.issued_ids;
@@ -5935,19 +5935,53 @@ impl Session {
             Err(EngineError::BadParams { cmd, msg }) if cmd.is_empty() => Err(EngineError::BadParams { cmd: spec.id.to_string(), msg }),
             Err(e) => Err(e),
         };
+        // A generated body name, assembly placement or item number belongs to the
+        // same source revision as its feature. Settle these before validating the
+        // rewrite so that failures can still take the normal rollback path.
+        #[cfg(target_arch = "wasm32")]
+        let prepared_history = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let prepared_history = outermost
+            && (spec.undoable || frames::inner_undoable())
+            && self.replacements == replacements
+            && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint" | "file.save" | "file.save_as")
+            && matches!(&r, Ok((_, None)))
+            && !leaves_evaluation
+            && !self.deferred_dirty
+            && (!Arc::ptr_eq(&self.doc, &before.doc) || self.visibility != before.visibility)
+            && solid_code::source(&before.doc).is_some_and(solid_code::is_history);
+        if prepared_history {
+            if Arc::ptr_eq(&self.doc, &before.doc) {
+                self.refresh_display();
+            } else if self.render_only_change(&before) {
+                self.refresh_render(&before.doc);
+            } else {
+                self.refresh_from(&before.doc, false);
+                if before_state.as_ref().is_some_and(|prev| !Arc::ptr_eq(prev, &self.model.state())) {
+                    self.inherit_new_copy_appearances(&previous_copies);
+                }
+                self.pin_body_names();
+                self.pin_dropped_link_names();
+            }
+            let numbered = self.doc.clone();
+            if spec.undoable && cmd::record_item_numbers(self) {
+                self.refresh_render(&numbered);
+            }
+        }
         // The UI switch controls visibility only. An embedded source revision
         // belongs to the native document, including in headless sessions.
         #[cfg(not(target_arch = "wasm32"))]
         let r = match r {
             Ok(done)
                 if outermost
-                    && spec.undoable
+                    && (spec.undoable || frames::inner_undoable())
                     && self.replacements == replacements
-                    && !Arc::ptr_eq(&self.doc, &before.doc)
                     && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
-                    && solid_code::source(&before.doc).is_some() =>
+                    && solid_code::source(&before.doc).is_some_and(|text| {
+                        !Arc::ptr_eq(&self.doc, &before.doc) || self.visibility != before.visibility && solid_code::is_history(text)
+                    }) =>
             {
-                match solid_code::reflect(&before.doc, &self.doc, spec.id) {
+                match solid_code::reflect(&before.doc, &self.doc, spec.id, &self.visibility) {
                     Ok(metadata) => {
                         self.doc_mut().container_generator = Some(metadata);
                         Ok(done)
@@ -6064,7 +6098,7 @@ impl Session {
                         self.trim_step_evaluations();
                     }
                     let is_save = matches!(spec.id, "file.save" | "file.save_as");
-                    let pin = outermost && live_edit.is_none() && !render_only && !self.deferred_dirty && !is_save;
+                    let pin = !prepared_history && outermost && live_edit.is_none() && !render_only && !self.deferred_dirty && !is_save;
                     // A live frame opens a drag or keeps it open; any other change to the design ends it.
                     self.live_drag = live_edit.is_some() || (self.live_drag && !changed);
                     match live_edit {
@@ -6073,6 +6107,7 @@ impl Session {
                             self.refresh_live(edit);
                             self.live_links = Some((sketch, self.doc.clone(), self.revision));
                         }
+                        None if prepared_history => {}
                         None if render_only => self.refresh_render(&previous_doc),
                         None if display_only => self.refresh_display(),
                         // A save evaluates nothing once its file is written: what it changed (the
@@ -6096,7 +6131,7 @@ impl Session {
                     }
                     // A row the change added takes its item number in the same undo step; numbers
                     // draw nothing, so the model and the placed world stay.
-                    if spec.undoable && outermost && live.is_none() {
+                    if !prepared_history && spec.undoable && outermost && live.is_none() {
                         let numbered = self.doc.clone();
                         if cmd::record_item_numbers(self) {
                             self.refresh_render(&numbered);

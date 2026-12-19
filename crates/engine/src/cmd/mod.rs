@@ -984,6 +984,8 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(annotation_mode::COMMANDS.iter());
     v.extend(assemble_mode::COMMANDS.iter());
     v.extend(drag_scope::COMMANDS.iter());
+    #[cfg(not(target_arch = "wasm32"))]
+    v.extend(crate::solid_code::history::COMMANDS.iter());
     v.extend(markups::COMMANDS.iter());
     v.extend(delete::COMMANDS.iter());
     v.extend(edit::COMMANDS.iter());
