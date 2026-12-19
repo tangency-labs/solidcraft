@@ -15435,27 +15435,42 @@ fn issue_35092_thin_trimmed_extrusions_join_and_intersect() {
                         x_dir: [f64; 3],
                         y_dir: [f64; 3],
                         dist: f64,
-                        cuts: [(f64, [f64; 3]); 2]|
+                        cuts: [(f64, [f64; 3]); 2],
+                        use_prism: bool|
      -> Body {
-        let to_world = |p: [f64; 2]| -> [f64; 3] {
-            [
-                origin[0] + p[0] * x_dir[0] + p[1] * y_dir[0],
-                origin[1] + p[0] * x_dir[1] + p[1] * y_dir[1],
-                origin[2] + p[0] * x_dir[2] + p[1] * y_dir[2],
-            ]
+        let mut body = if use_prism {
+            let plane = Plane {
+                origin: origin.into(),
+                x: x_dir.into(),
+                y: y_dir.into(),
+            };
+            let corners: Vec<Vec2> = profile.iter().map(|&[x, y]| Vec2 { x, y }).collect();
+            let region = Region2 {
+                outer: Loop2::polygon(&corners),
+                holes: vec![],
+            };
+            extrude_planar_regions(&plane, &[region], 0.0, dist).unwrap()
+        } else {
+            let to_world = |p: [f64; 2]| -> [f64; 3] {
+                [
+                    origin[0] + p[0] * x_dir[0] + p[1] * y_dir[0],
+                    origin[1] + p[0] * x_dir[1] + p[1] * y_dir[1],
+                    origin[2] + p[0] * x_dir[2] + p[1] * y_dir[2],
+                ]
+            };
+            let curves: Vec<Curve> = (0..profile.len())
+                .map(|i| Curve::Line {
+                    start: to_world(profile[i]),
+                    end: to_world(profile[(i + 1) % profile.len()]),
+                })
+                .collect();
+            let normal = [
+                x_dir[1] * y_dir[2] - x_dir[2] * y_dir[1],
+                x_dir[2] * y_dir[0] - x_dir[0] * y_dir[2],
+                x_dir[0] * y_dir[1] - x_dir[1] * y_dir[0],
+            ];
+            extrude(&curves, normal, dist, 0.0, DraftCorner::default(), true).unwrap()
         };
-        let curves: Vec<Curve> = (0..profile.len())
-            .map(|i| Curve::Line {
-                start: to_world(profile[i]),
-                end: to_world(profile[(i + 1) % profile.len()]),
-            })
-            .collect();
-        let normal = [
-            x_dir[1] * y_dir[2] - x_dir[2] * y_dir[1],
-            x_dir[2] * y_dir[0] - x_dir[0] * y_dir[2],
-            x_dir[0] * y_dir[1] - x_dir[1] * y_dir[0],
-        ];
-        let mut body = extrude(&curves, normal, dist, 0.0, DraftCorner::default(), true).unwrap();
         for (angle, translate) in cuts {
             let half = 0.5 * cube_side;
             let cutter = make_box([-half, -half, -half], [cube_side; 3]).unwrap();
@@ -15479,7 +15494,7 @@ fn issue_35092_thin_trimmed_extrusions_join_and_intersect() {
         body
     };
 
-    let build_pair = || {
+    let build_pair = |use_prism: bool| {
         let a = make_trimmed(
             [11.342_410_245_686_645, -0.131_359_661_209_200_87, 0.0],
             [0.149_457_783_188_911, -0.988_768_107_821_169_8, 0.0],
@@ -15495,6 +15510,7 @@ fn issue_35092_thin_trimmed_extrusions_join_and_intersect() {
                     [21.160_278_843_757_503, 1.264_251_243_156_476_3, 0.0],
                 ),
             ],
+            use_prism,
         );
         let b = make_trimmed(
             [12.268_885_740_641_496, -0.032_880_868_009_918_64, 0.0],
@@ -15511,40 +15527,80 @@ fn issue_35092_thin_trimmed_extrusions_join_and_intersect() {
                     [22.160_743_215_383_512, 0.666_711_373_771_533_1, 0.0],
                 ),
             ],
+            use_prism,
         );
         (a, b)
     };
 
-    let (a, b) = build_pair();
-    let va = a.volume(1e-8).unwrap();
-    let vb = b.volume(1e-8).unwrap();
-    assert!((va - 24.413_442).abs() < 1e-3, "body A volume {va}");
-    assert!((vb - 24.413_442).abs() < 1e-3, "body B volume {vb}");
+    for use_prism in [false, true] {
+        let tag = if use_prism { "prism" } else { "extrude" };
+        let (a, b) = build_pair(use_prism);
+        let va = a.volume(1e-8).unwrap();
+        let vb = b.volume(1e-8).unwrap();
+        assert!((va - 24.413_442).abs() < 1e-3, "{tag}: body A volume {va}");
+        assert!((vb - 24.413_442).abs() < 1e-3, "{tag}: body B volume {vb}");
 
-    let joined = boolean(a, b, BooleanOp::Union)
-        .expect("union of overlapping thin extrusions must succeed")
-        .expect("union non-empty");
-    let chk = joined.check(CheckLevel::All).unwrap();
-    assert_eq!(chk.failures, 0, "union check failed:\n{}", chk.text);
-    let vj = joined.volume(1e-8).unwrap();
-    assert!(
-        (vj - 43.641_314).abs() < 1e-3,
-        "union volume {vj:.6} != 43.641314"
-    );
+        let joined = boolean(a, b, BooleanOp::Union)
+            .expect("union of overlapping thin extrusions must succeed")
+            .expect("union non-empty");
+        let chk = joined.check(CheckLevel::All).unwrap();
+        assert_eq!(chk.failures, 0, "{tag}: union check failed:\n{}", chk.text);
+        let vj = joined.volume(1e-8).unwrap();
+        assert!(
+            (vj - 43.641_314).abs() < 1e-3,
+            "{tag}: union volume {vj:.6} != 43.641314"
+        );
 
-    let (a2, b2) = build_pair();
-    let inter = boolean(a2, b2, BooleanOp::Intersect)
-        .expect("intersect of overlapping thin extrusions must succeed")
-        .expect("intersect non-empty");
-    let chk_i = inter.check(CheckLevel::All).unwrap();
-    assert_eq!(chk_i.failures, 0, "intersect check failed:\n{}", chk_i.text);
-    let vi = inter.volume(1e-8).unwrap();
-    assert!(
-        (vi - 5.185_570).abs() < 1e-3,
-        "intersect volume {vi:.6} != 5.185570"
-    );
-    assert!(
-        ((va + vb - vi) - vj).abs() < 1e-4,
-        "inclusion-exclusion mismatch: va={va} vb={vb} vi={vi} vj={vj}"
-    );
+        let (a_rev, b_rev) = build_pair(use_prism);
+        let joined_rev = boolean(b_rev, a_rev, BooleanOp::Union)
+            .expect("reversed union must succeed")
+            .expect("reversed union non-empty");
+        let chk_rev = joined_rev.check(CheckLevel::All).unwrap();
+        assert_eq!(
+            chk_rev.failures, 0,
+            "{tag}: reversed union check failed:\n{}",
+            chk_rev.text
+        );
+        let vj_rev = joined_rev.volume(1e-8).unwrap();
+        assert!(
+            (vj_rev - vj).abs() < 1e-5,
+            "{tag}: reversed union volume {vj_rev:.6} != {vj:.6}"
+        );
+
+        let (a2, b2) = build_pair(use_prism);
+        let inter = boolean(a2, b2, BooleanOp::Intersect)
+            .expect("intersect of overlapping thin extrusions must succeed")
+            .expect("intersect non-empty");
+        let chk_i = inter.check(CheckLevel::All).unwrap();
+        assert_eq!(
+            chk_i.failures, 0,
+            "{tag}: intersect check failed:\n{}",
+            chk_i.text
+        );
+        let vi = inter.volume(1e-8).unwrap();
+        assert!(
+            (vi - 5.185_570).abs() < 1e-3,
+            "{tag}: intersect volume {vi:.6} != 5.185570"
+        );
+        assert!(
+            ((va + vb - vi) - vj).abs() < 1e-4,
+            "{tag}: inclusion-exclusion mismatch: va={va} vb={vb} vi={vi} vj={vj}"
+        );
+
+        let (a3, b3) = build_pair(use_prism);
+        let diff = boolean(a3, b3, BooleanOp::Subtract)
+            .expect("subtract of overlapping thin extrusions must succeed")
+            .expect("subtract non-empty");
+        let chk_d = diff.check(CheckLevel::All).unwrap();
+        assert_eq!(
+            chk_d.failures, 0,
+            "{tag}: subtract check failed:\n{}",
+            chk_d.text
+        );
+        let vd = diff.volume(1e-8).unwrap();
+        assert!(
+            ((va - vi) - vd).abs() < 1e-4,
+            "{tag}: subtract mismatch: va={va} vi={vi} vd={vd}"
+        );
+    }
 }
