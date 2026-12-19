@@ -2641,9 +2641,17 @@ mod tests {
     }
 
     #[test]
-    fn a_round_taller_than_its_wall_is_refused() {
-        // SolidCraft #190: an r 13 disc 2 high cannot take a round of 2.001 on its top
-        // circle; the pinned kernel refuses it, and the refused case passes on that.
+    fn a_round_taller_than_its_wall_keeps_the_bottom_rim() {
+        // SolidCraft #190, generic-blend §3.4: in a radial section the arc touches
+        // the top at radius a and passes through (13, 0). Revolve the cut above
+        // the arc: 2π ∫₀ˣ (a + u)(r - sqrt(r² - u²)) du.
+        use std::f64::consts::PI;
+        let (r, h) = (2.001_f64, 2.0);
+        let x = (2.0 * r * h - h * h).sqrt();
+        let a = 13.0 - x;
+        let q = (x * (r - h) + r * r * (x / r).asin()) / 2.0;
+        let removed =
+            2.0 * PI * (a * (r * x - q) + r * x * x / 2.0 + ((r - h).powi(3) - r.powi(3)) / 3.0);
         let case: Case = serde_json::from_value(json!({
             "name": "disc-round-too-tall",
             "steps": [
@@ -2652,12 +2660,19 @@ mod tests {
                 {"op": "fillet", "id": "result", "body": "disc", "edges": [[0.0, 13.0, 2.0]],
                  "radius": 2.001}
             ],
-            "expect": {"refused": {"step": "result", "error": "status 1001"}}
+            "expect": {"lumps": 1, "manifold": true, "cylinder_faces_max": 0,
+                       "volume": {"value": PI * 13.0 * 13.0 * h - removed,
+                                  "tol": removed * 0.001,
+                                  "formula": "disc minus the cut above the arc through the bottom rim"}}
         }))
         .unwrap();
         validate(&case).unwrap();
         let run = run_rust(&case);
         assert_eq!(verdict(&case.expect, &run).0, "PASS", "{run:?}");
+        let Run::Done(m) = run else {
+            panic!("no rounded disc");
+        };
+        assert_eq!(m.topology, [3, 3, 2]);
     }
 
     #[test]
