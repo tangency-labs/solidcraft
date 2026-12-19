@@ -1,0 +1,26 @@
+{
+  "en": {
+    "managed.update_failed": "Managed configuration could not be updated: {reason}"
+  },
+  "ar": {
+    "managed.update_failed": "Managed configuration could not be updated: {reason}"
+  },
+  "he": {
+    "managed.update_failed": "Managed configuration could not be updated: {reason}"
+  },
+  "ja": {
+    "managed.update_failed": "Managed configuration could not be updated: {reason}"
+  },
+  "vi": {
+    "managed.update_failed": "Managed configuration could not be updated: {reason}"
+  },
+  "zh": {
+    "managed.update_failed": "Managed configuration could not be updated: {reason}"
+  },
+  "de": {
+    "managed.update_failed": "Managed configuration could not be updated: {reason}"
+  },
+  "ko": {
+    "managed.update_failed": "Managed configuration could not be updated: {reason}"
+  }
+}
