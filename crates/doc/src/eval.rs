@@ -1682,7 +1682,7 @@ fn profiles_cut_short_note() -> String {
 }
 
 /// Add `note` to a feature's warning.
-fn append_warning(warning: &mut Option<String>, note: String) {
+pub(crate) fn append_warning(warning: &mut Option<String>, note: String) {
     *warning = Some(match warning.take() {
         Some(w) => format!("{w}; {note}"),
         None => note,
@@ -1843,6 +1843,11 @@ impl ModelState {
         self.mating.get(&feature).map(|r| &**r)
     }
 
+    /// The checks computed while evaluating Joint Plate `feature`.
+    pub fn joint_plate_checks(&self, feature: u64) -> Option<&[crate::joint_plate::Check]> {
+        self.joint_plate_checks.get(&feature).map(Vec::as_slice)
+    }
+
     /// The sources (indices into its `bodies`) body Pattern `feature` could not copy and left out;
     /// for an Endplate Connector, the body-name slots it left empty
     /// ([`crate::Feature::body_name_slots_left_out`]).
@@ -1985,6 +1990,9 @@ pub struct ModelState {
     /// Modelled threads (a Thread cut into the body), by feature. They are the body's groove, not
     /// a cosmetic marking, and `model.threads` lists them beside the cosmetic ones (#26387).
     pub modelled_threads: BTreeMap<u64, Vec<ThreadInfo>>,
+    /// Joint plates' weld runs, for display: worked out at each evaluation, never stored in the
+    /// feature (a saved model keeps them with its states, as it keeps threads).
+    pub joint_welds: Vec<crate::joint_plate::JointWeld>,
     pub bodies: Vec<ModelBody>,
     /// Shared between states: a feature that does not change a sketch keeps it as it was.
     pub sketches: Vec<Arc<SolvedSketch>>,
@@ -2048,6 +2056,8 @@ pub struct ModelState {
     tab_slots: BTreeMap<u64, tab_slot::TabSlotReport>,
     /// What each Endplate Connector with a Mating Surface found (by feature id), for its result.
     pub(crate) mating: BTreeMap<u64, Arc<crate::end_plate_mating::MatingReport>>,
+    /// The checks each Joint Plate produced while evaluating (by feature id), reused by live preview.
+    pub(crate) joint_plate_checks: BTreeMap<u64, Vec<crate::joint_plate::Check>>,
     /// The output body names and piece selectors made by a plane trim preview, by feature id.
     pub plane_trim_pieces: BTreeMap<u64, Vec<(String, PlaneTrimPiece)>>,
     /// The sources (indices into its `bodies`) each body Pattern could not copy and left out (by
@@ -2242,6 +2252,7 @@ impl ModelState {
             origin_failures: _,
             threads,
             modelled_threads,
+            joint_welds,
             bodies: _,
             sketches,
             sketch_copies,
@@ -2276,6 +2287,7 @@ impl ModelState {
             tab_slots,
             living_hinges,
             mating,
+            joint_plate_checks,
             plane_trim_pieces,
             grown,
         } = self;
@@ -2287,6 +2299,7 @@ impl ModelState {
             origin_failures: OriginFailures::default(),
             threads: threads.clone(),
             modelled_threads: modelled_threads.clone(),
+            joint_welds: joint_welds.clone(),
             bodies,
             sketches: sketches.clone(),
             sketch_copies: sketch_copies.clone(),
@@ -2321,6 +2334,7 @@ impl ModelState {
             tab_slots: tab_slots.clone(),
             living_hinges: living_hinges.clone(),
             mating: mating.clone(),
+            joint_plate_checks: joint_plate_checks.clone(),
             plane_trim_pieces: plane_trim_pieces.clone(),
             grown: grown.clone(),
         }
@@ -2434,6 +2448,10 @@ impl ModelState {
             serde_json::to_string(&self.modelled_threads).unwrap_or_default().hash(&mut h);
         }
         serde_json::to_string(&self.surface_sheets).unwrap_or_default().hash(&mut h);
+        // A state with none hashes as before.
+        if !self.joint_welds.is_empty() {
+            serde_json::to_string(&self.joint_welds).unwrap_or_default().hash(&mut h);
+        }
         // Construction axes, planes and points so far: features find them here by name, and a
         // result taken from the cache brings back the ones it was made with, so one moved past
         // a feature must change the key (#9544). A state without any hashes as before.
@@ -4039,6 +4057,7 @@ impl ModelState {
             + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
             + self.construct.len() * 192
             + self.net_edits_bytes()
+            + self.joint_welds.iter().map(|w| 128 + w.points.len() * 24).sum::<usize>()
     }
 
     /// The heap the Rebuild Surface reports hold ([`ModelState::net_edits`]): each report's faces
@@ -4082,6 +4101,7 @@ impl ModelState {
             + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
             + self.construct.len() * 192
             + self.net_edits_bytes()
+            + self.joint_welds.iter().map(|w| 128 + w.points.len() * 24).sum::<usize>()
     }
 
     pub fn body(&self, name: &str) -> Option<&ModelBody> {
@@ -7188,6 +7208,10 @@ impl EvalKey {
             for t in &st.threads {
                 hash_thread_info(t, &mut h);
             }
+            // And a joint plate's weld runs (a design with none keeps its keys).
+            if !st.joint_welds.is_empty() {
+                serde_json::to_string(&st.joint_welds).unwrap_or_default().hash(&mut h);
+            }
             (h.finish(), read)
         });
         // An import's key of what it reads holds whatever bodies come before it already
@@ -7234,6 +7258,9 @@ impl EvalKey {
                 thread_count += 1;
             }
             thread_count.hash(&mut h);
+            for w in st.joint_welds.iter().filter(|w| names.contains(&w.plate.as_str())) {
+                serde_json::to_string(w).unwrap_or_default().hash(&mut h);
+            }
             h.finish()
         });
         EvalKey { whole, reached, reads, relative, parts }
@@ -7947,6 +7974,8 @@ struct ModelChange {
     tab_slot: Option<tab_slot::TabSlotReport>,
     /// An Endplate Connector's mating faces.
     mating: Option<Arc<crate::end_plate_mating::MatingReport>>,
+    /// A Joint Plate's checks.
+    joint_plate_checks: Option<Vec<crate::joint_plate::Check>>,
     plane_trim_pieces: Option<Vec<(String, PlaneTrimPiece)>>,
     /// A body Pattern's sources it left out.
     pattern_left_out: Option<Vec<usize>>,
@@ -8436,6 +8465,7 @@ impl ModelState {
             && others_same(&self.tab_slots, &before.tab_slots, feature)
             && others_same(&self.living_hinges, &before.living_hinges, feature)
             && others_same(&self.mating, &before.mating, feature)
+            && others_same(&self.joint_plate_checks, &before.joint_plate_checks, feature)
             && others_same(&self.plane_trim_pieces, &before.plane_trim_pieces, feature)
             && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
             && others_same(&self.moved, &before.moved, feature)
@@ -8443,7 +8473,8 @@ impl ModelState {
             && others_same(&self.member_ends, &before.member_ends, feature)
             && others_same(&self.named_faces, &before.named_faces, feature)
             && others_same(&self.feature_bodies, &before.feature_bodies, feature)
-            && others_same(&self.modelled_threads, &before.modelled_threads, feature);
+            && others_same(&self.modelled_threads, &before.modelled_threads, feature)
+            && self.joint_welds == before.joint_welds;
         if !same_rest {
             return None;
         }
@@ -8512,6 +8543,7 @@ impl ModelState {
             tab_slot: self.tab_slots.get(&feature).cloned(),
             living_hinge: self.living_hinges.get(&feature).cloned(),
             mating: self.mating.get(&feature).cloned(),
+            joint_plate_checks: self.joint_plate_checks.get(&feature).cloned(),
             plane_trim_pieces: self.plane_trim_pieces.get(&feature).cloned(),
             pattern_left_out: self.pattern_left_out.get(&feature).cloned(),
             moved: self.moved.get(&feature).cloned(),
@@ -8675,6 +8707,10 @@ impl ModelState {
         next.mating.remove(&feature);
         if let Some(r) = &change.mating {
             next.mating.insert(feature, r.clone());
+        }
+        next.joint_plate_checks.remove(&feature);
+        if let Some(cs) = &change.joint_plate_checks {
+            next.joint_plate_checks.insert(feature, cs.clone());
         }
         next.plane_trim_pieces.remove(&feature);
         if let Some(pieces) = &change.plane_trim_pieces {
@@ -10034,7 +10070,14 @@ fn placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>, compon
         }
         // Each joint's face is read as a mounting plate's: in the frame it was picked in, its body
         // through the placement it was picked at, so moving that occurrence builds the plates again.
+        // Its members' materials too: they say which are timber, and so what the plate may be.
         FeatureKind::FrameJointPlate { joints, .. } => {
+            for m in joints.iter().flat_map(|j| &j.members) {
+                if let Some(b) = st.and_then(|st| crate::joint_plate::line_body(st, m.member.feature.0, &m.member.line)) {
+                    doc.body_material(&b.name).hash(&mut h);
+                    doc.is_wood(&b.name).hash(&mut h);
+                }
+            }
             for anchor in joints.iter().filter_map(|j| crate::face_anchor::plane_face_anchor(&j.plane)) {
                 match anchor.author_frame(doc, f.component) {
                     Ok(m) => {
@@ -13334,8 +13377,10 @@ impl Model {
                 .skip(at)
                 .all(|r| r.state.bodies.iter().all(|b| if b.name == old { b.feature == feature } else { !b.name.starts_with(&derived) || stored(b) }))
         };
-        // No other body, nor a thread left by one, has either name.
-        let threaded = |st: &ModelState, name: &str| st.threads.iter().chain(st.modelled_threads.values().flatten()).any(|t| t.body == name);
+        // No other body, nor a thread or joint weld left by one, has either name.
+        let threaded = |st: &ModelState, name: &str| {
+            st.threads.iter().chain(st.modelled_threads.values().flatten()).any(|t| t.body == name) || st.joint_welds.iter().any(|w| w.plate == name)
+        };
         let named_elsewhere = self.results.iter().any(|r| r.state.body(new).is_some() || threaded(&r.state, new))
             || self.results.iter().take(at).any(|r| threaded(&r.state, old));
         let faces_named = doc.features.iter().skip(at + 1).any(|f| f.face_names.iter().any(|n| n.contains(old)));
@@ -13362,6 +13407,9 @@ impl Model {
                     // A Move's record names the bodies it moved (#32379).
                     for b in st.moved.values_mut().flat_map(|r| r.bodies.iter_mut()).filter(|b| b.as_str() == old) {
                         *b = new.to_string();
+                    }
+                    for w in st.joint_welds.iter_mut().filter(|w| w.plate == old) {
+                        w.plate = new.to_string();
                     }
                     // The names the design must not use again travel with the state (#4957).
                     st.reserved_body_names = doc.reserved_body_names.clone();
@@ -14897,7 +14945,7 @@ fn recipe_of(tools: &[Traced]) -> Option<u64> {
 /// sketch) as one tool of many pieces, so the target is cut once instead of rebuilding an ever
 /// more complex body for every tool (#261, #368). Tools that may meet are left as they are.
 /// More than [`MAX_JOINED_TOOLS`] tools are joined in even groups, one tool for each (#8765).
-fn clear_tools_as_one(tools: Vec<Traced>) -> Result<Vec<Traced>> {
+pub(crate) fn clear_tools_as_one(tools: Vec<Traced>) -> Result<Vec<Traced>> {
     let limit = joined_tools_limit().max(1);
     if tools.len() <= limit {
         return clear_group_as_one(tools);
@@ -15817,6 +15865,7 @@ fn apply_traced_with(
             });
             let live: std::collections::BTreeSet<&str> = state.bodies.iter().map(|b| b.name.as_str()).collect();
             state.threads.retain(|t| live.contains(t.body.as_str()));
+            state.joint_welds.retain(|w| live.contains(w.plate.as_str()));
             // A sheet whose material the boolean took away goes with its body.
             state.surface_sheets.retain(|s| live.contains(s.body.as_str()));
             // A cut can leave a body in pieces: each piece becomes its own body ("Bar", "Bar (1)"),
@@ -16148,6 +16197,9 @@ fn join(state: &mut ModelState, tools: Vec<Traced>, target_idx: &[usize]) -> Res
         state.bodies.retain(|b| !absorbed.contains(&b.name));
         for t in state.threads.iter_mut().filter(|t| absorbed.contains(&t.body)) {
             t.body = keep.clone();
+        }
+        for w in state.joint_welds.iter_mut().filter(|w| absorbed.contains(&w.plate)) {
+            w.plate = keep.clone();
         }
         live.retain(|n| !absorbed.contains(n));
     }
@@ -31657,6 +31709,18 @@ enum Tapped {
 #[path = "eval_thread.rs"]
 mod thread;
 use thread::thread_on;
+
+/// Lists cosmetic tapped thread `designation` on the bore through point `at` (on its cylindrical
+/// face), on the body that has that bore; `id` names it. A joint plate's setscrew taps its
+/// members' walls this way (#21885), at a point the kernel gives.
+pub(crate) fn tapped_thread_at(st: &mut ModelState, id: u64, component: u64, at: Vec3, designation: &str) -> Result<()> {
+    let ask = thread::ThreadAsk { designation: Some(designation), tapped: true, ..Default::default() };
+    // `component`'s own bodies first: another part built alike has a bore at the same point.
+    let on = thread::thread_on_in(st, id, Some(component), at, &ask)?;
+    st.threads.push(on.info);
+    Ok(())
+}
+
 pub use thread::{
     THREAD_CLEARANCE_COSMETIC, THREAD_CLEARANCE_NEGATIVE, THREAD_CLEARANCE_TAPER, THREAD_OFFSET_NEGATIVE, THREAD_OFFSET_WITH_TIP, ThreadInfo,
     suggested_thread, suggested_thread_in,
@@ -33652,6 +33716,12 @@ fn eval_feature(
     }
     for note in JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut())) {
         append_warning(warning, note);
+    }
+    // A joint plate's weld runs go with its body, whichever feature removed it (a midsurface
+    // replacing it, a combine using it as a tool, …).
+    if !st.joint_welds.is_empty() {
+        let live: std::collections::BTreeSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
+        st.joint_welds.retain(|w| live.contains(w.plate.as_str()));
     }
     let Err(error @ DocError::WorldRevolveAxisOutsideSketchPlane { axis: world @ ("X" | "Y") }) = &result else {
         return result;
@@ -36000,7 +36070,7 @@ fn eval_feature_kind(
         }
         FeatureKind::FrameMemberTurn { .. } => frame_member::check_turn(doc, vals, f, st),
         FeatureKind::FrameGusset { .. } => crate::gusset::evaluate(doc, vals, f, st),
-        FeatureKind::FrameJointPlate { .. } => crate::joint_plate::evaluate(doc, vals, f, st),
+        FeatureKind::FrameJointPlate { .. } => crate::joint_plate::evaluate(doc, vals, f, st, warning),
         FeatureKind::FrameMember { .. } => frame_member::evaluate(doc, vals, f, st),
         FeatureKind::FrameTrim { .. } => frame_member::trim(doc, vals, f, st, warning),
         FeatureKind::FrameCope { .. } => frame_member::cope(doc, f, st),
@@ -37923,6 +37993,15 @@ fn world_state_placed(
         };
         modelled_by_comp.entry(owner).or_default().push((t, offset));
     }
+    // Each weld run's component and its plate's offset, as the taps'.
+    let mut runs_by_comp: std::collections::HashMap<u64, Vec<_>> = std::collections::HashMap::new();
+    for w in &st.joint_welds {
+        let (owner, offset) = match first_body.get(w.plate.as_str()) {
+            Some((body, owner)) => (*owner, doc.model_body_offset(body)),
+            None => (comp_of_feature(w.feature), None),
+        };
+        runs_by_comp.entry(owner).or_default().push((w, offset));
+    }
     for (comp, path, m) in &placements {
         for b in bodies_of(*comp) {
             let bm = body_matrix(b, m);
@@ -38019,6 +38098,17 @@ fn world_state_placed(
                 let geom = if ident { c.geom.clone() } else { c.geom.placed(&m) };
                 out.construct.push(crate::construct::Construct { geom, ..c.clone() });
             }
+        }
+        // Joint plates' weld runs, on every occurrence of their plates.
+        for (w, offset) in runs_by_comp.get(&comp).into_iter().flatten().copied() {
+            let points = match offset {
+                None if ident => w.points.clone(),
+                _ => {
+                    let frame = offset.map(|offset| crate::mat_mul(&m, offset)).unwrap_or(m);
+                    w.points.iter().map(|p| crate::apply_point(&frame, *p)).collect()
+                }
+            };
+            out.joint_welds.push(crate::joint_plate::JointWeld { plate: names.name(&w.plate, comp, &path), points, ..w.clone() });
         }
         // Unlike editable sketch guides, cosmetic surfaces belong to every occurrence.
         for (t, offset) in threads_by_comp.get(&comp).into_iter().flatten().copied() {

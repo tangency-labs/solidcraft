@@ -165,6 +165,8 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
             }
             st.bodies.retain(|b| !resolved_bodies.iter().any(|t| *t == b.name));
+            // A removed joint plate's weld runs go with it.
+            st.joint_welds.retain(|w| !resolved_bodies.iter().any(|t| *t == w.plate));
             Ok(())
         }
         _ => Err(DocError::Invalid(format!("{} is not evaluated here", f.name))),
