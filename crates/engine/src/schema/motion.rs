@@ -160,7 +160,8 @@ pub struct FoundLimits {
 pub struct Overlap {
     pub a: String,
     pub b: String,
-    /// How deep (mm).
+    /// How deep (mm): the certified lower bound, 0 for a part with no depth bound (such as an
+    /// offset face) that shares volume with the other.
     pub depth_mm: f64,
 }
 
