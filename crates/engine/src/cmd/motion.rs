@@ -379,8 +379,15 @@ fn placed_named<'a>(s: &Session, st: &'a ModelState) -> Vec<(Vec<u64>, String, s
             // Moving a body into another component preserves its world placement using an
             // offset from its authoring frame. Contact and explode centres must use that
             // same offset as display and physical properties.
-            let frame = s.doc.model_body_offset(b).map(|offset| solidcraft_doc::mat_mul(&m, offset)).unwrap_or(m);
-            let placement = if frame.iter().flatten().all(|value| value.is_finite()) { Ok((&b.body, frame)) } else { Err(NotChecked::Placement) };
+            let mut frame = s.doc.model_body_offset(b).map(|offset| solidcraft_doc::mat_mul(&m, offset)).unwrap_or(m);
+            let finite = frame.iter().flatten().all(|value| value.is_finite());
+            // A placement's last row is `0, 0, 0, 1` within 1e-9 (`is_placement`); the kernel's
+            // depth query takes only the exact row.
+            for column in &mut frame[..3] {
+                column[3] = 0.0;
+            }
+            frame[3][3] = 1.0;
+            let placement = if finite { Ok((&b.body, frame)) } else { Err(NotChecked::Placement) };
             out.push((path.clone(), b.name.clone(), placement));
         }
     }
