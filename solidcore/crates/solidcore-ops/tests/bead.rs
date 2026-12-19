@@ -2120,16 +2120,8 @@ fn a_weld_round_a_branch_tube_on_a_main_tube_stops_where_the_faces_open_past_135
     })];
     let limit = 3.0 * std::f64::consts::FRAC_PI_4;
     let ends = [End::Square; 2];
-    let (bead, stops, _) = weld_among_within(
-        &parts,
-        &joints,
-        0.0,
-        &[],
-        ends,
-        &[Some(limit)],
-        OutsideCorner::default(),
-    )
-    .unwrap_or_else(|e| panic!("{e:?}"));
+    let (bead, stops) = weld_among_within(&parts, &joints, 0.0, &[], ends, &[Some(limit)])
+        .unwrap_or_else(|e| panic!("{e:?}"));
     bead.check_solid().unwrap();
     assert_eq!(stops.len(), 4, "{stops:?}");
     for s in &stops {
@@ -2142,17 +2134,9 @@ fn a_weld_round_a_branch_tube_on_a_main_tube_stops_where_the_faces_open_past_135
         );
     }
     let plain = weld_among(&parts, &joints, 0.0, &[], ends);
-    let unasked = weld_among_within(
-        &parts,
-        &joints,
-        0.0,
-        &[],
-        ends,
-        &[],
-        OutsideCorner::default(),
-    );
+    let unasked = weld_among_within(&parts, &joints, 0.0, &[], ends, &[]);
     match (plain, unasked) {
-        (Ok(a), Ok((b, told, _))) => {
+        (Ok(a), Ok((b, told))) => {
             assert!(told.is_empty(), "{told:?}");
             assert_eq!(a.volume(1e-9).unwrap(), b.volume(1e-9).unwrap());
         }

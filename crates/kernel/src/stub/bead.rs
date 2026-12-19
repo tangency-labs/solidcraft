@@ -4,7 +4,10 @@
 //! adapter's `angle_between` has no caller and no stub twin: the name is solidcore's vector maths
 //! (`cargo xtask maths-copies`).
 
-pub use solidcraft_kernel_api::bead_values::{AngleRange, BeadFace, Between, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, Placed, Run, Size};
+pub use solidcraft_kernel_api::bead_values::{
+    AngleRange, BeadFace, BeadStop, BeadStretch, Between, CutShort, End, HoleUnder, JointRead, Meet, MeetRead, Placed, PlacedStop, Run, Size,
+    StopCause,
+};
 
 use super::body::{Body, refused};
 use crate::Result;
@@ -123,7 +126,7 @@ pub fn chain_place(_chain: &Chain, _paths: &[Vec<[f64; 3]>], _lengths: &[f64], _
     0.0
 }
 
-/// The angle range between the faces of a bead's corner along edge `edge`.
+/// The least and the greatest angle between the faces of a bead's corner along edge `edge`.
 ///
 /// # Errors
 /// Always, in the stub build.
@@ -131,7 +134,8 @@ pub fn angle_range(_body: &Body, _edge: usize, _faces: Option<[usize; 2]>) -> Re
     refused(WHAT)
 }
 
-/// The stretches of `run`'s edge a bead builds along.
+/// The stretches of `run`'s edge a bead builds along when it stops past `max_angle` or where a
+/// toe runs off its face.
 ///
 /// # Errors
 /// Always, in the stub build.
@@ -187,7 +191,8 @@ pub fn weld(
     refused(WHAT)
 }
 
-/// One weld's beads along `joints` among separate parts, as one body.
+/// One weld's beads along `joints` among separate parts, as one body, and where the joints with
+/// a limit in `stops` stop.
 ///
 /// # Errors
 /// Always, in the stub build.

@@ -297,7 +297,7 @@ fn where_section(host: &mut impl ToolBody, state: &mut WeldPanelState, can_pick:
                 clearable: count > 0,
                 expanded: None,
                 chain: sketch_chain.filter(|_| role == 0),
-                listed: (count > 0).then_some(solidcraft_ui_intent::form::PickList { count, label: &item_label, missing: 0, lit: None, turn: None }),
+                listed: (count > 0).then_some(solidcraft_ui_intent::form::PickList { count, label: &item_label, detail: None, tone: None, missing: 0, lit: None, turn: None }),
                 colour: Some(crate::weld_panel::pick_colour(role).to_array()),
             };
             let mut outcome = solidcraft_ui_intent::form::PickOutcome::default();

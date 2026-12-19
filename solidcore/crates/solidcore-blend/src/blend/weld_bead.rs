@@ -2874,34 +2874,9 @@ const ANGLE_STATIONS: u32 = 64;
 /// `2^-26` of a station's step, under `1e-9` of the interval.
 const ANGLE_HALVINGS: u32 = 26;
 
-/// Why a fillet weld's bead stops short of its edge's end (#24180 W20).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StopCause {
-    /// The faces open past the weld's limit (135 degrees round a tube on a tube).
-    Angle,
-    /// A toe at the weld's legs runs off its face, the faces still within the limit.
-    LegOffFace,
-}
-
-/// Where a bead's stretch stops short of its edge's end, and why (#24180 W20).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BeadStop {
-    /// The angle (radians) between the faces at the stop, read on the stretch's side of it
-    /// as [`pair_angle`] reads it.
-    pub angle: f64,
-    /// Why the bead stops there.
-    pub cause: StopCause,
-}
-
-/// A stretch of an edge a bead may run on ([`bead_stretches`]), and its stops (#24180 W20).
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct BeadStretch {
-    /// `[from, to]` fractions of the edge's length from the start of its interval, as a
-    /// [`BeadSpan`]'s.
-    pub span: [f64; 2],
-    /// The stop at each end; none at an end of the edge itself.
-    pub stops: [Option<BeadStop>; 2],
-}
+/// Why a bead stops short, where, and a stretch it runs on (#24180 W20): `solidcore-weld-values`'
+/// plain values, so an application's kernel interface names them without naming solidcore.
+pub use solidcore_weld_values::{BeadStop, BeadStretch, StopCause};
 
 /// The stretches of `edge_id` of `target` a fillet weld's bead may run on, in order: where the
 /// angle between the two faces a bead on it lies between (`pair` when given, else the edge's
@@ -3017,6 +2992,79 @@ pub fn joint_stretches(
             None => Ok(true),
         },
     )
+}
+
+/// The angle (radians) between the faces of `joints` among `parts` at the middle of the
+/// longest of their stretches within `max_angle`, the angle alone deciding them
+/// ([`joint_stretches`]): where a bead whose legs are read at one angle is built round a tube on
+/// a tube, so a throat's legs are read where the bead is and not where none is (#24180 W20).
+/// `None` where no joint has a stretch within the angle. The parts are only read.
+///
+/// # Errors
+///
+/// Those of [`joint_stretches`], of the joints' foot blends and their lengths, and of the angle
+/// at the middle ([`crate::blend::foot_blend::FootBlend::angle_at`]).
+pub fn built_middle_angle(
+    k: &Kernel,
+    parts: &[&mut Brep],
+    joints: &[BeadJoint],
+    max_angle: f64,
+) -> Result<Option<f64>> {
+    // the longest stretch: its length, its joint's blend and its middle's share of the joint
+    let mut best: Option<(f64, crate::blend::foot_blend::FootBlend, f64)> = None;
+    for joint in joints {
+        let blend = joint.blend(k, parts)?;
+        let length =
+            Curve::from(blend.leader().clone()).length(k, blend.interval(), LENGTH_ACCURACY)?;
+        for s in joint_stretches(k, parts, joint, max_angle, None)? {
+            let long = (s.span[1] - s.span[0]) * length;
+            if best.as_ref().is_none_or(|(b, ..)| long > *b) {
+                best = Some((long, blend.clone(), 0.5 * (s.span[0] + s.span[1])));
+            }
+        }
+    }
+    match best {
+        Some((_, blend, share)) => angle_at_share(k, &blend, share).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The middle, as a share of the joint, of the longest of `stretches` (shares of its length, as
+/// a [`BeadStretch`]'s span is): where a throat's legs are read round a tube on a tube.
+#[must_use]
+pub fn longest_middle(stretches: &[[f64; 2]]) -> Option<f64> {
+    stretches
+        .iter()
+        .max_by(|a, b| (a[1] - a[0]).total_cmp(&(b[1] - b[0])))
+        .map(|&[from, to]| 0.5 * (from + to))
+}
+
+/// The angle (radians) between the faces of `blend`'s joint at `share` of its length along its
+/// leader over its interval (as a span's fractions are), as
+/// [`crate::blend::foot_blend::FootBlend::angle_at`] reads it.
+///
+/// # Errors
+///
+/// Those of the length and of the angle; a failure where the arc-length search does not
+/// converge.
+pub fn angle_at_share(
+    k: &Kernel,
+    blend: &crate::blend::foot_blend::FootBlend,
+    share: f64,
+) -> Result<f64> {
+    let curve = Curve::from(blend.leader().clone());
+    let (lo, hi) = (blend.interval().min(), blend.interval().max());
+    let length = curve.length(k, blend.interval(), LENGTH_ACCURACY)?;
+    let found = curve.find_parameter_at_arc_length(k, lo, share.clamp(0.0, 1.0) * length)?;
+    if !found.converged || found.past_end {
+        return Err(SolidError::blend(
+            OP,
+            BlendFailure::Defect {
+                why: "the arc-length search to a share of a joint's length did not converge or ran past its end",
+            },
+        ));
+    }
+    blend.angle_at(k, found.end_param.max(lo).min(hi))
 }
 
 /// The stretches of a joint (`curve` over `interval`) a bead may run on, in order: where
