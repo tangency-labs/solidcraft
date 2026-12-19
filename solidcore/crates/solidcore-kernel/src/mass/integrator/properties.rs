@@ -5095,17 +5095,28 @@ mod tests {
                 &attrs,
                 &bbox,
             );
-            (p, k.work_counters.mass_turned_passes(), cancel.polls().unwrap())
+            (
+                p,
+                k.work_counters.mass_turned_passes(),
+                cancel.polls().unwrap(),
+            )
         };
         let (whole, turned, polls) = measure(crate::kernel::CancelToken::after_polls(u64::MAX));
         let exact = std::f64::consts::PI * (1000.0 * 1000.0 - 999.99 * 999.99) * 10.0;
         let whole = whole.unwrap();
         assert_eq!(turned, 1);
-        assert!((whole.volume - exact).abs() <= 1e-6 * exact, "volume {} where it is {exact}", whole.volume);
+        assert!(
+            (whole.volume - exact).abs() <= 1e-6 * exact,
+            "volume {} where it is {exact}",
+            whole.volume
+        );
         // the last poll is the turned pass's
         let (spent, turned, _) = measure(crate::kernel::CancelToken::with_fuel(polls - 1));
         assert_eq!(turned, 1);
-        assert!(spent.as_ref().is_err_and(SolidError::is_out_of_fuel), "{spent:?}");
+        assert!(
+            spent.as_ref().is_err_and(SolidError::is_out_of_fuel),
+            "{spent:?}"
+        );
     }
 
     /// #27205: a cylinder of radius 0.0075 and height 0.015 based at (1e5, -2e5, 5e4), 1.5e7
