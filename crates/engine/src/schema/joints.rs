@@ -167,8 +167,8 @@ pub struct EditJointParams {
     /// Shift b relative to a by this vector `[dx, dy, dz]`, in mm in WORLD coordinates (#24112),
     /// including off the joint's offset axis: the joint's `offset` and `offset_x` / `offset_y`
     /// change by the vector's parts along a's frame. A plain rigid joint only; not with `a`, `b`,
-    /// `type`, `offset`, `offset_x` or `offset_y`. An offset that followed an expression becomes
-    /// the number.
+    /// `type`, `offset`, `offset_x` or `offset_y`. An offset that follows an expression keeps it,
+    /// with the shift added to it (`(expression) + 5 mm`).
     #[serde(default, deserialize_with = "present")]
     pub translate_world: Option<Point3>,
     /// Keep both occurrences at their current world placements when changing `a`, `b`,
