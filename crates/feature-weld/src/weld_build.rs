@@ -144,8 +144,8 @@ fn zone_words(zone: Option<TubeZone>) -> &'static str {
 }
 
 /// What a weld's builder had to say about it, in its words: sizes in mm to two decimals, angles in
-/// degrees. The one source of these words: `weld.status` reports them, and the Weld panel's notices
-/// section shows them (#24180 W83).
+/// degrees. The one source of these words: `weld.status` reports them (#24180 W83). The Weld panel
+/// still words its notices itself; its half of W83, showing these words, is to come.
 impl std::fmt::Display for WeldNotice {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
