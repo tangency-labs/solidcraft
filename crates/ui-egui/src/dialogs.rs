@@ -14104,7 +14104,7 @@ fn stand_on_face(
         if let Some(inp) = d.inputs.first_mut() {
             inp.items = vec![face];
         }
-        crate::hole_refs::restore(s, d, references, &f.edge_names, app.preferences.length_decimals);
+        crate::hole_refs::restore(s, d, f.component, references, &f.edge_names, app.preferences.length_decimals);
     }
 }
 
@@ -14943,7 +14943,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         let exprs: Vec<&str> = exprs.iter().map(|e| e.as_str()).collect();
                         d.extra.insert("position_exprs".into(), json!({"at": exprs, "point": pt3(original)}));
                     }
-                    crate::hole_refs::restore(s, &mut d, references, &f.edge_names, app.preferences.length_decimals);
+                    crate::hole_refs::restore(s, &mut d, f.component, references, &f.edge_names, app.preferences.length_decimals);
                 }
             }
             if let Some(to) = to {

@@ -587,7 +587,9 @@ pub(crate) fn input_rows(d: &mut Dialog, host: &mut impl crate::dialogs::tool_bo
 /// references kept for a feature that names the origin or an axis, while none is picked.
 pub(crate) fn params(d: &Dialog) -> Vec<Value> {
     let Some(refs) = refs(d).filter(|_| takes(d)) else { return Vec::new() };
-    if !refs.kept.is_empty() && edges(d).iter().all(Option::is_none) {
+    // saved references belong to the feature being edited: a new one (after Apply, or a
+    // dialog recalled with the last values) starts without them (#34880 review)
+    if d.editing.is_some() && !refs.kept.is_empty() && edges(d).iter().all(Option::is_none) {
         return refs.kept.iter().map(reference_param).collect();
     }
     if circled(d)
@@ -695,7 +697,7 @@ fn datum_place(
 fn keep_up(s: &Session, d: &mut Dialog) {
     let Some(p) = place(d) else { return };
     let Some(refs) = refs(d) else { return };
-    if refs.kept.is_empty() || refs.kept_at.is_some_and(|q| (q - p).length() <= 1e-9) {
+    if d.editing.is_none() || refs.kept.is_empty() || refs.kept_at.is_some_and(|q| (q - p).length() <= 1e-9) {
         return;
     }
     let Some(dir) = direction(s, d, p) else { return };
@@ -749,14 +751,16 @@ pub(crate) fn reference_param(r: &HoleReference) -> Value {
 
 /// Editing a hole (or a cylinder) with reference edges: the edges picked again where they are
 /// now, their distances, and the place where those distances put it now.
-pub(crate) fn restore(s: &Session, d: &mut Dialog, references: &[HoleReference], names: &[String], decimals: u8) {
+///
+/// `component` is the edited feature's: the dialog's `editing` is set only after the restore.
+pub(crate) fn restore(s: &Session, d: &mut Dialog, component: u64, references: &[HoleReference], names: &[String], decimals: u8) {
     if references.is_empty() {
         return;
     }
     if references.iter().any(|r| r.datum.is_some()) {
         let at = place(d);
         let dir = at.and_then(|at| direction(s, d, at));
-        let frame = datum_world(s, component_of(s, d), references);
+        let frame = datum_world(s, component, references);
         let kept = match (at, dir) {
             (Some(at), dir) => references_now(s, at, dir, references, names, frame.as_ref()),
             (None, _) => references.to_vec(),
