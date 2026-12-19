@@ -782,12 +782,18 @@ fn a_full_round_split_at_its_seam_follows_its_drafted_walls() {
 /// joined on top, "Cylinder1". Its top half is a full round between the box's sides x = ±20, kept
 /// as two faces split at its seam, as a cylinder joined on is.
 fn mailbox() -> Session {
+    mailbox_at([0.0, 0.0, 0.0])
+}
+
+/// [`mailbox`] moved by `at`.
+fn mailbox_at(at: [f64; 3]) -> Session {
+    let [x, y, z] = at;
     let mut s = Session::default();
-    run(&mut s, "solid.box", json!({"length": 40, "width": 60, "height": 30, "corner": [-20, -30, 0], "body_name": "Mailbox"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 60, "height": 30, "corner": [x - 20.0, y - 30.0, z], "body_name": "Mailbox"}));
     run(
         &mut s,
         "solid.cylinder",
-        json!({"radius": 20, "height": 60, "base": [0, -30, 30], "axis": "Y", "operation": "join", "targets": ["Mailbox"], "name": "Cylinder1"}),
+        json!({"radius": 20, "height": 60, "base": [x, y - 30.0, z + 30.0], "axis": "Y", "operation": "join", "targets": ["Mailbox"], "name": "Cylinder1"}),
     );
     s
 }
@@ -821,6 +827,33 @@ fn a_cylinder_joined_on_a_box_follows_the_drafted_sides() {
     let section = 2.0 * (20.0 * zt - 0.5 * k * zt * zt) + r * r * (std::f64::consts::FRAC_PI_2 - th - sin * cos);
     let (volume, ..) = measure(&mut s);
     assert!((volume - 60.0 * section).abs() < 1e-6 * volume, "{volume} against {}", 60.0 * section);
+}
+
+/// The mailbox far from the origin (moved by (100, −50, 25)), parted on its bottom at 3° with
+/// Shrink: its round follows to the same closed-form radius as at the origin.
+#[test]
+fn a_cylinder_joined_on_a_box_far_from_the_origin_follows_the_same() {
+    let th = 3f64.to_radians();
+    let (k, sec) = (t(3.0), 1.0 / th.det_cos());
+    let mut s = mailbox_at([100.0, -50.0, 25.0]);
+    let r = run(&mut s, "solid.parting_draft", json!({"plane": plane_at(25.0), "angle": "3 deg", "method": "shrink"}));
+    let want = (20.0 - 50.0 * k) / (sec - k);
+    let radii = cylinder_radii(&mut s, "Mailbox");
+    assert!(radii.len() == 2 && radii.iter().all(|r| (r - want).abs() < 1e-9 * want), "{radii:?} against {want}");
+    assert_eq!(listed(&r, "followed").len(), 2, "{r}");
+}
+
+/// A parting plane through the mailbox's round, between its tangent lines (z = 30) and its top
+/// (z = 50): the round's pieces below the plane meet both drafted walls, but the kernel's draft
+/// would keep the round's top, which is above the plane, so the two sides would no longer meet.
+/// The round doesn't follow: it's refused by name, and nothing changes.
+#[test]
+fn a_full_round_the_parting_plane_cuts_doesn_t_follow() {
+    let mut s = mailbox();
+    let before = measure(&mut s).0;
+    let e = s.execute("solid.parting_draft", &json!({"plane": plane_at(40.0), "angle": "3 deg"})).expect_err("refused").to_string();
+    assert!(e.contains("from Cylinder1"), "{e}");
+    assert!((measure(&mut s).0 - before).abs() < 1e-9 * before);
 }
 
 /// A rib on a plate with a hole down through its round top: the plate 60 × 40 × 10 (z −10 to
