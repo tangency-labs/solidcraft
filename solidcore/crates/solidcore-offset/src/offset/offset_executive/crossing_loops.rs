@@ -407,7 +407,10 @@ fn passes_through_at(
     }
     let l = *at(inp.loops, loop_a)?;
     let mut sides = [PointContainment::Unknown; 2];
-    for (side, t) in sides.iter_mut().zip([0.5 * (lo + c.t_b), 0.5 * (c.t_b + hi)]) {
+    for (side, t) in sides
+        .iter_mut()
+        .zip([0.5 * (lo + c.t_b), 0.5 * (c.t_b + hi)])
+    {
         let uv = uv_b.evaluate_point(kernel, t)?;
         *side = contains_uv_point(kernel, b, l, None, Point2::new(uv.x, uv.y), inp.zone_tol)?
             .containment;
