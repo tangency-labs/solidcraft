@@ -16,12 +16,16 @@
 //! face tangent to it there, as one developable strip ([`chain`], #5358): the plane's part is
 //! laid flat, exactly.
 mod chain;
+mod direction;
 mod flat;
 mod scan;
 #[cfg(test)]
 mod scan_tests;
 mod strip;
-mod wall;
+pub(crate) mod wall;
+
+pub use direction::{EmbossDirection, emboss_on_face, emboss_on_faces};
+pub use solidcraft_kernel::api::EmbossRefusal;
 
 use cad_geom::det::DetMath;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};

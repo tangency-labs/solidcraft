@@ -61,6 +61,14 @@ pub fn ellipse_axes(
     Some((x, cross(n, x), radius))
 }
 
+/// The unit normal `x × y` of a frame, scaled by its largest coordinate before it is made unit
+/// so that neither squaring overflows nor underflows; `None` where `x` and `y` are parallel or
+/// the product is not finite.
+#[must_use]
+pub fn unit_cross(x: [f64; 3], y: [f64; 3]) -> Option<[f64; 3]> {
+    length_and_unit(cross(x, y)).map(|(_, unit)| unit)
+}
+
 /// Why [`transport`] gives no direction. Its words are the kernel's Form pipe words.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TransportRefused {
@@ -127,6 +135,24 @@ mod tests {
         assert_eq!((x, y, radius), ([0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], 7.0));
         assert!(ellipse_axes([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], [0.0, 0.0, 1.0]).is_none());
         assert!(ellipse_axes([1.0, 2.0, 3.0], [1.0, 9.0, 3.0], [0.0; 3]).is_none());
+    }
+
+    #[test]
+    fn a_unit_cross_is_unit_at_any_scale_and_none_when_parallel() {
+        assert_eq!(
+            unit_cross([2.0, 0.0, 0.0], [0.0, 3.0, 0.0]),
+            Some([0.0, 0.0, 1.0])
+        );
+        assert_eq!(
+            unit_cross([1e150, 0.0, 0.0], [0.0, 1e150, 0.0]),
+            Some([0.0, 0.0, 1.0])
+        );
+        assert_eq!(
+            unit_cross([1e-150, 0.0, 0.0], [0.0, 1e-150, 0.0]),
+            Some([0.0, 0.0, 1.0])
+        );
+        assert!(unit_cross([1.0, 0.0, 0.0], [2.0, 0.0, 0.0]).is_none());
+        assert!(unit_cross([f64::NAN, 0.0, 0.0], [0.0, 1.0, 0.0]).is_none());
     }
 
     #[test]

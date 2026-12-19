@@ -4,7 +4,10 @@
 #![forbid(unsafe_code)]
 
 pub mod emboss;
+pub mod emboss_direction;
+pub mod lay_frame;
 pub mod lip;
+pub mod ops;
 
 #[cfg(test)]
 mod history_tests;

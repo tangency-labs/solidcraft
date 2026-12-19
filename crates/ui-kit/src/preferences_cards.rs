@@ -6,6 +6,7 @@ use super::{metrics::dimension, preferences::centred_text};
 use crate::BackingTooltipExt as _;
 use egui::{Color32, FontId, Painter, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use solidcraft_theme::Tokens;
+use solidcraft_ui_intent::form::{FigureMark, PictureOption};
 
 /// How a card or tile looks in a state. Kept separate from painting so the state rules can be tested.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -300,6 +301,98 @@ pub fn settings_picture_choices_sized(
             .inner
         })
     })
+}
+
+/// Paints a figure of [`FigureMark`]s into `rect`: its square from -1 to 1 (y up) centred and
+/// fitted to the rect, in the figure colours of the theme, its strokes weighted for the size.
+pub fn paint_figure_marks(p: &Painter, rect: Rect, marks: &[FigureMark]) {
+    let t = Tokens::get();
+    if !rect.is_positive() || !rect.is_finite() {
+        return;
+    }
+    let side = rect.width().min(rect.height());
+    // The marks span about -0.85 to 0.85: they fill the rect.
+    let half = side * 0.58;
+    let place = |q: &[f32; 2]| rect.center() + vec2(q[0], -q[1]) * half;
+    // About 1.5 points on an icon a text row tall, heavier on a larger one.
+    let weight = (side * 0.055).clamp(1.5, 2.5);
+    let line = Stroke::new(weight, t.figure_line);
+    for mark in marks {
+        match mark {
+            FigureMark::Line(points) => {
+                p.add(egui::Shape::line(points.iter().map(place).collect(), line));
+            }
+            FigureMark::Guide(points) => {
+                let points: Vec<_> = points.iter().map(place).collect();
+                let dash = (side * 0.08).max(2.0);
+                p.extend(egui::Shape::dashed_line(&points, Stroke::new(weight * 0.8, t.figure_reference), dash, dash * 0.7));
+            }
+            FigureMark::Fill(points) => {
+                p.add(egui::Shape::convex_polygon(points.iter().map(place).collect(), t.figure_accent, Stroke::new(1.0, t.figure_accent)));
+            }
+            FigureMark::Circle { centre, radius } => {
+                p.circle_stroke(place(centre), radius * half, line);
+            }
+        }
+    }
+}
+
+/// Picture choices in a form row: a small icon tile per option side by side, a text row tall or a
+/// little more, its figure ([`FigureMark`]s) and no caption. The option's label and help are its
+/// tooltip and its accessible name. The selected tile has the selection fill and an accent border.
+/// `selected` past the options selects none. True when a tile is clicked.
+pub fn form_picture_choices(ui: &mut Ui, label: &str, options: &[PictureOption], selected: &mut usize) -> bool {
+    let t = Tokens::get();
+    let height = t.control_height + t.space_8;
+    let size = vec2((height * 1.3).round(), height);
+    let mut clicked = false;
+    super::layout::sized_row(ui, label, height, |ui| {
+        ui.horizontal_centered(|ui| {
+            ui.spacing_mut().item_spacing = vec2(t.space_6, t.space_6);
+            for (index, option) in options.iter().enumerate() {
+                let enabled = ui.is_enabled();
+                let on = *selected == index;
+                let (rect, response) = ui.allocate_exact_size(size, if enabled { Sense::click() } else { Sense::hover() });
+                let look = card_look(on, enabled, response.hovered(), response.has_focus());
+                let dim = |c: Color32| c.gamma_multiply(look.alpha);
+                let fill = match look.fill {
+                    CardFill::Selected => t.selected_bg,
+                    CardFill::Hover => t.hover,
+                    CardFill::Face => t.control_fill,
+                };
+                let border = Stroke::new(look.border, dim(if on { t.form_primary } else { t.dialog_border }));
+                let radius = f32::from(t.radius_sm) + 2.0;
+                let p = ui.painter();
+                p.rect(rect, radius, dim(fill), border, StrokeKind::Inside);
+                if look.focus_ring {
+                    // Inside the tile: the row clips anything past it.
+                    p.rect_stroke(
+                        rect.shrink(look.border + 1.0),
+                        (radius - look.border - 1.0).max(0.0),
+                        Stroke::new(t.space_2, t.form_primary),
+                        StrokeKind::Inside,
+                    );
+                }
+                let figure = rect.shrink(t.space_2);
+                paint_figure_marks(&p.with_clip_rect(figure.intersect(p.clip_rect())), figure, &option.figure);
+                if !enabled {
+                    p.rect_filled(rect, radius, t.control_fill.gamma_multiply(0.5));
+                }
+                let name = format!("{}: {}", solidcraft_ui_text::tr_label(label), option.label);
+                response.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, enabled, on, &name));
+                let tip = if option.help.is_empty() { option.label.clone() } else { format!("{}\n{}", option.label, option.help) };
+                let response = response.backing_on_hover_text(tip.as_str()).backing_on_disabled_hover_text(tip.as_str());
+                let response = if enabled { response.on_hover_cursor(egui::CursorIcon::PointingHand) } else { response };
+                solidcraft_ui_registry::publish_target(&format!("dialog:{label}:{}", option.label), response.rect);
+                solidcraft_ui_registry::publish_target(&format!("dialog:choice:{}", option.key), response.rect);
+                if response.clicked() && enabled {
+                    *selected = index;
+                    clicked = true;
+                }
+            }
+        });
+    });
+    clicked
 }
 
 /// A toggle tile: the same picture with a checkbox in the corner. Click it to flip `card.selected`.
