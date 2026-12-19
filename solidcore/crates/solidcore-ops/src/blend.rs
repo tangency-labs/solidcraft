@@ -106,6 +106,7 @@ use crate::session::{answer, measure_body, read_body, with_body, with_body_conte
 use crate::tangent::Chain;
 use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
+mod apex_cone;
 mod attempt_features;
 mod bore_cone;
 mod carry_on;
@@ -3505,6 +3506,29 @@ fn blend_impl_in(
                 holes: Vec::new(),
                 made,
             });
+        }
+        // (not upstream) an equal chamfer of a ball's flat face's whole rim by that face's
+        // radius, which takes the face to a point: the executives refuse it at its corner (the
+        // offsets meet in that one point), so there the chamfer is the cut by its cone with its
+        // apex at the face's centre ([`apex_cone::chamfer_to_apex`]); on any other edges the
+        // plan does not apply and the blend goes on as before
+        if let [d, rest @ ..] = each.as_slice() {
+            if rest.iter().all(|x| x == d) {
+                if let Some(made) = apex_cone::chamfer_to_apex(
+                    body,
+                    &selected,
+                    order,
+                    edges,
+                    apex_cone::Sizes::Equal(*d),
+                    options.contract,
+                )? {
+                    return Ok(Blended {
+                        dropped: vec![false; edges.len()],
+                        holes: Vec::new(),
+                        made,
+                    });
+                }
+            }
         }
     }
     // (#26813) rounds whose chain passes a vertex where two faces only touch: the round
@@ -8377,6 +8401,25 @@ fn chamfer_sides_once(
                 (distance, second, contract),
             )
         })?
+    {
+        return Ok(());
+    }
+    // (not upstream) a chamfer of a ball's flat face's whole rim by that face's radius along
+    // it, which takes the face to a point: the cut by its cone with its apex at the face's
+    // centre, which the executives refuse ([`apex_cone::chamfer_to_apex`])
+    if apex_cone::chamfer_to_apex(
+        body,
+        &selected,
+        order,
+        edges,
+        apex_cone::Sizes::Sides {
+            along,
+            distance,
+            second,
+        },
+        contract,
+    )?
+    .is_some()
     {
         return Ok(());
     }

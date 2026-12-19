@@ -914,6 +914,17 @@ fn an_ordered_copy_checks_the_selection_before_mapping_the_faces() {
     *plate.lock() = Brep::new();
     for picks in [Some(&order), None] {
         assert!(matches!(
+            apex_cone::chamfer_to_apex(
+                &plate,
+                &selected,
+                picks,
+                &[0],
+                apex_cone::Sizes::Equal(1.),
+                Contract::Closed
+            ),
+            Err(Error::ChangedMeanwhile)
+        ));
+        assert!(matches!(
             copy_for_picks(&plate, &selected, picks),
             Err(Error::ChangedMeanwhile)
         ));
