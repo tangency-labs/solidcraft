@@ -4129,6 +4129,12 @@ fn a_closed_shell_keeps_a_thin_cavity_across_scales_and_away_from_origin() {
             [60.0, 40.0, 25.0],
             "far block",
         ),
+        // solidcraft#32125, from the #32672 review: the small block placed away from the origin
+        (
+            [100.0, -70.0, 30.0],
+            [0.6, 0.4, 0.25],
+            "small block away from the origin",
+        ),
     ] {
         let body = make_box(corner, [a, b, c]).unwrap();
         let position_bound = 0.25 * body.tolerance().unwrap();
