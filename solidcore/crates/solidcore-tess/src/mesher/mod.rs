@@ -355,7 +355,7 @@ fn plan_with_stations(
             .iter()
             .find(|(f, _)| *f == fi)
             .map(|(_, why)| why.as_str());
-        let result = plan_or_fill(
+        let result = plan_or_fill_split(
             fi,
             kind(face.parameters()),
             eval,
@@ -365,6 +365,7 @@ fn plan_with_stations(
             fb.reach,
             refused,
             purpose,
+            may_split && matches!(purpose, Purpose::Display),
         );
         // A point whose poles the kernel could not tell refuses the face: nothing is taken for
         // its answer. Read before the plan's own error, which may be a later symptom of it.
@@ -865,19 +866,26 @@ fn plan_with_stations(
 /// (u, v). Each side between two of its boundary nodes is asked to be halved ([`plan_at`] keeps
 /// only those on an edge); a triangle with fewer than two boundary nodes asks for none.
 fn turned_sides(s: &poles::Face, fp: &FacePlan) -> Vec<SplitSide> {
-    let nb = fp.fixed.len();
+    let fixed: Vec<Vec3> = fp.fixed.iter().map(|&p| Vec3::from(p)).collect();
+    turned_sides_of(s, &fixed, &fp.uv, &fp.triangles)
+}
+
+/// [`turned_sides`] of a triangulation still being planned: boundary nodes `fixed` (they come
+/// first among the nodes), every node's (u, v) in `uv`, and `triangles`, read in place.
+fn turned_sides_of(s: &poles::Face, fixed: &[Vec3], uv: &[[f64; 2]], triangles: &[[u32; 3]]) -> Vec<SplitSide> {
+    let nb = fixed.len();
     let at = |i: u32| {
-        fp.fixed.get(i as usize).map(|&p| Vec3::from(p)).or_else(|| {
-            let q = fp.uv.get(i as usize)?;
+        fixed.get(i as usize).copied().or_else(|| {
+            let q = uv.get(i as usize)?;
             s.derivs(q[0], q[1]).map(crate::vec::k3).map(|d| d.0)
         })
     };
     let mut sides: Vec<SplitSide> = Vec::new();
-    for t in &fp.triangles {
+    for t in triangles {
         if t.iter().filter(|&&i| (i as usize) < nb).count() < 2 {
             continue;
         }
-        let (Some(a), Some(b), Some(c)) = (fp.uv.get(t[0] as usize), fp.uv.get(t[1] as usize), fp.uv.get(t[2] as usize)) else {
+        let (Some(a), Some(b), Some(c)) = (uv.get(t[0] as usize), uv.get(t[1] as usize), uv.get(t[2] as usize)) else {
             continue;
         };
         let area = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
@@ -892,8 +900,7 @@ fn turned_sides(s: &poles::Face, fp: &FacePlan) -> Vec<SplitSide> {
             continue;
         }
         for (i, j) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
-            if let (Some(&from), Some(&to)) = (fp.fixed.get(i as usize), fp.fixed.get(j as usize)) {
-                let (from, to) = (Vec3::from(from), Vec3::from(to));
+            if let (Some(&from), Some(&to)) = (fixed.get(i as usize), fixed.get(j as usize)) {
                 let seen = sides.iter().any(|x| (x.from == from && x.to == to) || (x.from == to && x.to == from));
                 if from != to && !seen {
                     sides.push(SplitSide { from, to, at: vec![0.5] });
@@ -3057,14 +3064,8 @@ fn holes_beside_outer(dom: &uv::Domain, loops: &mut [seam::Loop]) {
     }
 }
 
-/// One face, planned by [`plan_face`]; a face it refuses because its loops cross in (u, v) is
-/// planned once more leniently (see [`Lenient`]) and named in the stats with the first refusal,
-/// so the defect upstream is still reported. When the lenient fill refuses too, the first
-/// refusal is the error (and [`plan`] leaves the face out, named). `refused`: a face whose
-/// boundary still crosses itself after [`untangle`] (two edges meeting tangentially at a cusp,
-/// whose chords cross however often they are halved), filled leniently straight away with that
-/// reason. On the mesh path ([`Purpose::Mesh`]) nothing is filled leniently: the first refusal
-/// is the error.
+/// [`plan_or_fill_split`] for a face that does not ask to split its sides (the tests' entry).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn plan_or_fill(
     fi: usize,
@@ -3077,10 +3078,34 @@ fn plan_or_fill(
     refused: Option<&str>,
     purpose: Purpose<'_>,
 ) -> Result<(Planned, PlanStats)> {
+    plan_or_fill_split(fi, kind, s, loops, rules, size, reach, refused, purpose, false)
+}
+
+/// One face, planned by [`plan_face`]; a face it refuses because its loops cross in (u, v) is
+/// planned once more leniently (see [`Lenient`]) and named in the stats with the first refusal,
+/// so the defect upstream is still reported. When the lenient fill refuses too, the first
+/// refusal is the error (and [`plan`] leaves the face out, named). `refused`: a face whose
+/// boundary still crosses itself after [`untangle`] (two edges meeting tangentially at a cusp,
+/// whose chords cross however often they are halved), filled leniently straight away with that
+/// reason. On the mesh path ([`Purpose::Mesh`]) nothing is filled leniently: the first refusal
+/// is the error. `may_split`: as [`plan_face_split`] takes it.
+#[allow(clippy::too_many_arguments)]
+fn plan_or_fill_split(
+    fi: usize,
+    kind: &str,
+    s: &poles::Face,
+    loops: &[seam::Loop],
+    rules: &size::Rules,
+    size: (f64, [f64; 2]),
+    reach: f64,
+    refused: Option<&str>,
+    purpose: Purpose<'_>,
+    may_split: bool,
+) -> Result<(Planned, PlanStats)> {
     let mut stats = PlanStats::default();
     let strict = match refused {
         Some(why) => Err(unsupported(why.to_string())),
-        None => plan_face(
+        None => plan_face_split(
             fi,
             kind,
             s,
@@ -3091,6 +3116,7 @@ fn plan_or_fill(
             &mut stats,
             Lenient::No,
             purpose,
+            may_split,
         ),
     };
     if let Purpose::Mesh(_) = purpose {
@@ -3100,7 +3126,7 @@ fn plan_or_fill(
         Ok(fp) => Ok((fp, stats)),
         Err(first) => {
             let mut stats = PlanStats::default();
-            match plan_face(
+            match plan_face_split(
                 fi,
                 kind,
                 s,
@@ -3111,6 +3137,7 @@ fn plan_or_fill(
                 &mut stats,
                 Lenient::Yes,
                 purpose,
+                may_split,
             ) {
                 Ok(fp) => {
                     stats.lenient.push(RefusedFace {
@@ -3937,11 +3964,8 @@ fn mesh_seeds(
     (seeds, whole)
 }
 
-/// One face: boundary loops in 3D (shared edge nodes) to parameters and triangles.
-/// `size`: the face's target side length (mm) and the surface's mean speed along u and v.
-/// `reach`: how near a pole a point is taken as one ([`Boundary::reach`]). `lenient`: the last resort
-/// for a face no method could plan (see [`Lenient`]). `purpose`: on the mesh path every face goes
-/// to constrained Delaunay ([`cdt::mesh`]), however it suits a cheaper layout.
+/// [`plan_face_split`] for a face that does not ask to split its sides (the tests' entry).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn plan_face(
     fi: usize,
@@ -3954,6 +3978,29 @@ fn plan_face(
     stats: &mut PlanStats,
     lenient: Lenient,
     purpose: Purpose<'_>,
+) -> Result<Planned> {
+    plan_face_split(fi, kind, s, loops, rules, size, reach, stats, lenient, purpose, false)
+}
+
+/// One face: boundary loops in 3D (shared edge nodes) to parameters and triangles.
+/// `size`: the face's target side length (mm) and the surface's mean speed along u and v.
+/// `reach`: how near a pole a point is taken as one ([`Boundary::reach`]). `lenient`: the last resort
+/// for a face no method could plan (see [`Lenient`]). `purpose`: on the mesh path every face goes
+/// to constrained Delaunay ([`cdt::mesh`]), however it suits a cheaper layout. `may_split`: a
+/// display face that may halve its turned boundary sides asks for that before its sag refinement.
+#[allow(clippy::too_many_arguments)]
+fn plan_face_split(
+    fi: usize,
+    kind: &str,
+    s: &poles::Face,
+    loops: &[seam::Loop],
+    rules: &size::Rules,
+    size: (f64, [f64; 2]),
+    reach: f64,
+    stats: &mut PlanStats,
+    lenient: Lenient,
+    purpose: Purpose<'_>,
+    may_split: bool,
 ) -> Result<Planned> {
     let tol = rules.tol;
     let (h, speed) = size;
@@ -4474,6 +4521,17 @@ fn plan_face(
                 Purpose::Mesh(_) => uv::domain(s).period,
             },
         };
+        // A display face that may split its turned sides asks for the split before its sag
+        // refinement: the refinement keeps the boundary and so cannot mend a turned side, and
+        // the plan is thrown away when the face asks (it is planned again with the side's new
+        // node). On the reporter's ball screw (#33085) this skipped a refinement of about
+        // 160 ms on face 340, and the sides asked for, and so the plan, are the same.
+        if may_split {
+            let sides = turned_sides_of(s, &fixed, &all, &triangles);
+            if !sides.is_empty() {
+                return Ok(Planned::Split(sides));
+            }
+        }
         let refinement = sag::refine(s, tol, &poles, &fixed, &mut all, &mut triangles, limits);
         if refinement.capped {
             caps.push(crate::Cap::Refine);
