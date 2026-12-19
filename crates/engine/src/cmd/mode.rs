@@ -147,6 +147,9 @@ pub(crate) struct Entry {
     pub(crate) plane: Option<u64>,
     /// The placements not captured yet then (moved but not written to the design), for Cancel.
     pub(crate) pending: Pending,
+    /// What was hidden, locked or drawn see-through then (`browser.visibility`, `browser.opacity`),
+    /// for Cancel.
+    pub(crate) visibility: solidcraft_doc::Visibility,
 }
 
 /// The placements not captured yet, kept beside the design (`Session::pending_moves` and its
@@ -191,6 +194,7 @@ impl Session {
             undo_len: self.undo.len(),
             plane,
             pending: Pending::of(self),
+            visibility: self.visibility.clone(),
         });
         self.revision += 1;
     }
@@ -274,7 +278,8 @@ pub(crate) fn cancel(s: &mut Session, label: &str) -> Option<usize> {
     let start = steps_start(s, &entry)?;
     let steps = s.undo.len().saturating_sub(start);
     s.mode = None;
-    let moved = Pending::of(s) != entry.pending;
+    let shown = s.visibility != entry.visibility;
+    let moved = Pending::of(s) != entry.pending || shown;
     if steps > 0 || moved {
         // One step that Undo brings back: the design as the mode left it.
         let left = Snapshot::of(s, label);
@@ -287,6 +292,10 @@ pub(crate) fn cancel(s: &mut Session, label: &str) -> Option<usize> {
         s.exploded = entry.pending.exploded;
         s.pending_move_records = entry.pending.records;
         s.pending_joint_bases = entry.pending.joint_bases;
+        s.visibility = entry.visibility;
+        if shown {
+            s.refresh_display();
+        }
         s.selection.clear();
     }
     s.revision += 1;
