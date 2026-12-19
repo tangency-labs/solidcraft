@@ -18,9 +18,13 @@
 //! A cut whose walls cross a joint is read the same way in the sheet as a whole ([`Folded`]):
 //! each point in whichever piece of the flat holds its fiber (a panel, a tab, or a bend's zone,
 //! unwrapped round its axis), its outline drawn in the flat, one curve across tangent lines and
-//! seams. Refused: walls that don't run through the thickness from face to face (a rounded or
-//! chamfered face edge, a drill point, a recess, a cut that stops inside a bend), walls that reach
-//! the sheet's outline, and walls whose shapes in the flat overlap.
+//! seams. A wall reaching the sheet's outline is open there: between its pieces' free ends the
+//! shadow follows the stretch of the pre-cut material's outline the cut took away, joined by
+//! [`opening_pieces`] where the walls meet the outline square to it. Refused: walls that don't
+//! run through the thickness from face to face (a rounded or chamfered face edge, a drill point,
+//! a recess, a cut that stops inside a bend), walls that reach the sheet's outline leaning from
+//! it (not supported yet at a slant, on a roll or across a bend), and walls whose shapes in the
+//! flat overlap.
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
@@ -77,6 +81,9 @@ pub(crate) struct Depth {
 /// the material, the way deeper, and where its fiber starts in the chart the shadow is drawn in.
 pub(crate) trait Fibers {
     fn depth(&self, p: Vec3) -> Option<Depth>;
+    /// Where the fiber starting at `at` in the chart, `w` deep into the material, lies in space.
+    /// The inverse of [`Fibers::depth`] for the chart's own coordinates.
+    fn place(&self, at: Vec2, w: f64) -> Option<Vec3>;
     /// Whether the chart's second coordinate is an angle round a roll.
     fn angular(&self) -> bool;
     fn thickness(&self) -> f64;
@@ -93,6 +100,28 @@ fn turned(v: f64, inward: bool) -> f64 {
 impl<'a> Slab<'a> {
     pub(crate) fn new(surface: &'a Surface, place: Rigid3, t: f64) -> Slab<'a> {
         Slab { surface, place, from: place.inverse(), t }
+    }
+
+    /// Where the point at the surface's parameters `at`, `w` deep into the material, lies.
+    pub(crate) fn place(&self, at: Vec2, w: f64) -> Option<Vec3> {
+        let local = match *self.surface {
+            Surface::Plane => Vec3::new(at.x, at.y, w),
+            Surface::Cylinder { radius, material_inward } => {
+                let s = if material_inward { -1.0 } else { 1.0 };
+                let rho = radius + w * s;
+                let phi = turned(at.y, material_inward);
+                Vec3::new(rho * phi.det_cos(), rho * phi.det_sin(), at.x)
+            }
+            Surface::Cone { half_angle, material_inward } => {
+                let s = if material_inward { -1.0 } else { 1.0 };
+                let (sin, cos) = half_angle.det_sin_cos();
+                let rho = cos * (w * s) + sin * at.x;
+                let z = -sin * (w * s) + cos * at.x;
+                let phi = turned(at.y, material_inward);
+                Vec3::new(rho * phi.det_cos(), rho * phi.det_sin(), z)
+            }
+        };
+        (local.x.is_finite() && local.y.is_finite() && local.z.is_finite()).then(|| self.place.point(local))
     }
 }
 
@@ -124,6 +153,10 @@ impl Fibers for Slab<'_> {
             deeper: self.place.vector(deeper),
             at,
         })
+    }
+
+    fn place(&self, at: Vec2, w: f64) -> Option<Vec3> {
+        Slab::place(self, at, w)
     }
 
     fn angular(&self) -> bool {
@@ -190,6 +223,25 @@ impl<'a> Folded<'a> {
 impl Fibers for Folded<'_> {
     fn depth(&self, p: Vec3) -> Option<Depth> {
         self.read(p).map(|(_, d)| d)
+    }
+
+    fn place(&self, at: Vec2, w: f64) -> Option<Vec3> {
+        let mut best: Option<(f64, Vec3)> = None;
+        for (carrier, region) in &self.pieces {
+            let off = if region_holds(region, at) { 0.0 } else { outline_distance(region, at) };
+            if best.as_ref().is_some_and(|b| off >= b.0) {
+                continue;
+            }
+            let mapped = match carrier {
+                Carrier::Panel(i, slab) => self.fold.and_then(|fold| fold.param(*i, at)).and_then(|q| slab.place(q, w)),
+                Carrier::Bend(bent) => Some(bent.point(at, w)),
+                Carrier::Flat(slab) => slab.place(at, w),
+            };
+            if let Some(p) = mapped.filter(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                best = Some((off, p));
+            }
+        }
+        best.map(|b| b.1)
     }
 
     fn angular(&self) -> bool {
@@ -419,12 +471,15 @@ enum Kind {
     Rim { far: bool, wall: usize },
     /// Between two walls.
     Between(usize, usize),
+    /// Across the thickness on the sheet's outline (or another face the cut opens through):
+    /// where a wall of the cut leaves the material, bounding the shadow along the sheet's edge.
+    Opening { wall: usize },
 }
 
 impl Kind {
     fn walls(&self) -> Vec<usize> {
         match *self {
-            Kind::Rim { wall, .. } => vec![wall],
+            Kind::Rim { wall, .. } | Kind::Opening { wall } => vec![wall],
             Kind::Between(a, b) => vec![a, b],
         }
     }
@@ -435,6 +490,7 @@ impl Kind {
         match (*self, wide) {
             (Kind::Rim { far, .. }, [w]) => *w == far,
             (Kind::Between(..), [a, b]) => a != b,
+            (Kind::Opening { .. }, _) => true,
             _ => false,
         }
     }
@@ -749,14 +805,225 @@ impl Reader<'_> {
 /// where known (else none).
 struct Piece(Vec<Vec3>, Vec<Seg2>);
 
+/// The loop's boundary from split `a` to split `b` (each a segment's index and its parameter on
+/// that segment), following the loop's own direction.
+fn boundary_arc(segs: &[Seg2], a: (usize, f64), b: (usize, f64)) -> Vec<Seg2> {
+    let n = segs.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut push = |si: usize, t0: f64, t1: f64| {
+        let Some(s) = segs.get(si) else { return };
+        let (t0, t1) = (t0.clamp(0.0, 1.0), t1.clamp(0.0, 1.0));
+        if t1 - t0 <= 1e-12 {
+            return;
+        }
+        let part = if t0 <= 0.0 && t1 >= 1.0 { *s } else { s.part(t0, t1) };
+        if part.length() > 0.0 {
+            out.push(part);
+        }
+    };
+    let (ia, ta) = a;
+    let (ib, tb) = b;
+    if ia == ib {
+        if tb > ta {
+            push(ia, ta, tb);
+        } else if tb < ta {
+            push(ia, ta, 1.0);
+            for k in 1..n {
+                push((ia + k) % n, 0.0, 1.0);
+            }
+            push(ia, 0.0, tb);
+        }
+    } else {
+        push(ia, ta, 1.0);
+        let mut si = (ia + 1) % n;
+        while si != ib {
+            push(si, 0.0, 1.0);
+            si = (si + 1) % n;
+        }
+        push(ib, 0.0, tb);
+    }
+    out
+}
+
+/// Points along an arc of a loop read as a polyline within `sag` (for a chart turning round a
+/// roll, whose exact segments can't be carried into the unwrapped chart as they are).
+fn arc_points(segs: &[Seg2], sag: f64) -> Vec<Vec2> {
+    let mut out: Vec<Vec2> = Vec::new();
+    for s in segs {
+        for p in s.polyline(sag.max(1e-9)) {
+            if out.last().is_none_or(|q: &Vec2| q.dist(p) > 1e-12) {
+                out.push(p);
+            }
+        }
+    }
+    out
+}
+
+/// The stretches of the pre-cut `material`'s outline that a cut took away, in the chart of
+/// `slab`: the boundary arcs that close the cut's shadow along the sheet's edge between the open
+/// ends `free` of its walls' pieces. `join`: how near a free end must be to the outline; `tol`:
+/// points this near are one; `around`: the roll's turn, where there is one; `sag`: chord tolerance
+/// for curves in a roll's chart.
+#[allow(clippy::too_many_arguments)]
+fn opening_pieces(
+    now: &Body,
+    slab: &dyn Fibers,
+    material: &[Region2],
+    free: &[Vec3],
+    name: &str,
+    join: f64,
+    tol: f64,
+    around: f64,
+    sag: f64,
+) -> Result<Vec<Piece>, String> {
+    let lost = || format!("reaches the edge of {name}: not supported yet at a slant, on a roll or across a bend");
+    // Each free end in the chart, near the roll's middle turn.
+    let ends: Vec<Vec2> = free
+        .iter()
+        .map(|p| {
+            let d = slab.depth(*p).ok_or_else(lost)?;
+            let mut at = d.at;
+            if slab.angular() {
+                at.y += ((around - at.y) / TAU).round() * TAU;
+            }
+            (at.x.is_finite() && at.y.is_finite()).then_some(at).ok_or_else(lost)
+        })
+        .collect::<Result<_, _>>()?;
+    // The chart's loops with material on their left: outer counter-clockwise, holes clockwise.
+    let mut loops: Vec<Loop2> = Vec::new();
+    for r in material {
+        if !r.outer.segs.is_empty() {
+            loops.push(r.outer.ccw());
+            for h in &r.holes {
+                if !h.segs.is_empty() {
+                    loops.push(h.ccw().reversed());
+                }
+            }
+        }
+    }
+    struct Split {
+        seg: usize,
+        t: f64,
+        at: Vec2,
+    }
+    let mut splits: Vec<Vec<Split>> = (0..loops.len()).map(|_| Vec::new()).collect();
+    let near = (join * 0.5).max(tol);
+    for e in &ends {
+        let mut best: Option<(f64, usize, usize, f64, Vec2)> = None;
+        for (li, lp) in loops.iter().enumerate() {
+            for (si, s) in lp.segs.iter().enumerate() {
+                let t = s.closest_param(*e).clamp(0.0, 1.0);
+                let c = s.point_at(t);
+                let d = c.dist(*e);
+                if best.as_ref().is_none_or(|b| d < b.0) {
+                    best = Some((d, li, si, t, c));
+                }
+            }
+        }
+        let (d, li, si, t, c) = best.ok_or_else(lost)?;
+        if d > near {
+            return Err(lost());
+        }
+        splits[li].push(Split { seg: si, t, at: c });
+    }
+    let eps = (tol * 100.0).max(1e-7).min((slab.thickness() * 0.05).max(1e-7));
+    let same = (tol * 1e-3).max(1e-12);
+    let mut out = Vec::new();
+    for (lp, mut sp) in loops.iter().zip(splits) {
+        if sp.is_empty() {
+            continue;
+        }
+        sp.sort_by(|a, b| a.seg.cmp(&b.seg).then(a.t.total_cmp(&b.t)));
+        let mut kept: Vec<Split> = Vec::new();
+        for s in sp {
+            if kept.last().is_some_and(|last| last.at.dist(s.at) <= same) {
+                continue;
+            }
+            kept.push(s);
+        }
+        if kept.len() > 1 && kept.first().zip(kept.last()).is_some_and(|(a, b)| a.at.dist(b.at) <= same) {
+            kept.pop();
+        }
+        if kept.len() < 2 {
+            return Err(lost());
+        }
+        let n = kept.len();
+        for i in 0..n {
+            let a = &kept[i];
+            let b = &kept[(i + 1) % n];
+            let segs = boundary_arc(&lp.segs, (a.seg, a.t), (b.seg, b.t));
+            if segs.is_empty() {
+                continue;
+            }
+            // The stretch is on the shadow's outline where the material just inside it was
+            // taken (and just outside it is no material of the sheet's at all: not a seam).
+            let mut removed = true;
+            let mut any = false;
+            for s in &segs {
+                let mid = s.point_at(0.5);
+                let Some(way) = s.derivative(0.5).normalized() else {
+                    removed = false;
+                    break;
+                };
+                let normal = Vec2::new(-way.y, way.x);
+                let inward = mid + normal * eps;
+                let outward = mid - normal * eps;
+                if material.iter().any(|g| region_holds(g, outward)) || !material.iter().any(|g| region_holds(g, inward)) {
+                    removed = false;
+                    break;
+                }
+                let Some(p) = slab.place(inward, slab.thickness() * 0.5) else {
+                    removed = false;
+                    break;
+                };
+                match now.classify_point(p) {
+                    Ok(solidcraft_kernel::PointClass::Outside) => any = true,
+                    _ => {
+                        removed = false;
+                        break;
+                    }
+                }
+            }
+            if !removed || !any {
+                continue;
+            }
+            let exact = if slab.angular() { Vec::new() } else { segs.clone() };
+            let pts: Vec<Vec3> = if !exact.is_empty() {
+                let (Some(a), Some(b)) = (exact.first(), exact.last()) else { continue };
+                vec![slab.place(a.start(), 0.0).ok_or_else(lost)?, slab.place(b.end(), 0.0).ok_or_else(lost)?]
+            } else {
+                let mut pts = Vec::new();
+                for q in arc_points(&segs, sag) {
+                    let p = slab.place(q, 0.0).ok_or_else(lost)?;
+                    if pts.last().is_none_or(|prev: &Vec3| prev.dist(p) > same) {
+                        pts.push(p);
+                    }
+                }
+                pts
+            };
+            if pts.is_empty() {
+                continue;
+            }
+            out.push(Piece(pts, exact));
+        }
+    }
+    Ok(out)
+}
+
 /// The shadow on the panel `name` in `slab` of what a cut took through it, from the body `now`
-/// it left and the faces it made there (`walls`, faces of `now`), as regions of the panel's
-/// parameters within a half turn of `around` round a roll. `tol`: points this near are one;
-/// `sag`: edges are read within this of their chords.
+/// it left, the faces it made there (`walls`, faces of `now`), and the panel's material before
+/// the cut (`material`, in the same chart), as regions of the panel's parameters within a half
+/// turn of `around` round a roll. `tol`: points this near are one; `sag`: edges are read within
+/// this of their chords.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn shadow(
     now: &Body,
     q: &Query,
     slab: &dyn Fibers,
+    material: &[Region2],
     walls: &[usize],
     name: &str,
     around: f64,
@@ -789,7 +1056,7 @@ pub(crate) fn shadow(
     let mut edges: Vec<Edge> = Vec::new();
     let mut seen = BTreeSet::new();
     for &f in walls {
-        let (mut near, mut far, mut edge, mut depths) = (false, false, false, Vec::new());
+        let (mut near, mut far, mut depths) = (false, false, Vec::new());
         for l in &nth(&rec.faces, f, "face")?.loops {
             let Bounds::Edges { edges: used } = l else { continue };
             for oe in used {
@@ -807,8 +1074,7 @@ pub(crate) fn shadow(
                     far = true;
                     Kind::Rim { far: true, wall: f }
                 } else {
-                    edge = true;
-                    continue;
+                    Kind::Opening { wall: f }
                 };
                 if seen.insert(e) {
                     let edge = nth(&rec.edges, e, "edge")?;
@@ -828,8 +1094,19 @@ pub(crate) fn shadow(
                 )
             });
         }
-        if edge {
-            return Err(format!("reaches the edge of {name}: not supported yet at a slant, on a roll or across a bend"));
+    }
+    // A wall that opens through the sheet's outline is kept only where it is square to the
+    // panel at its edge: a leaning wall's opening would need more than the outline's stretch
+    // between the ends of its shadow.
+    if edges.iter().any(|e| matches!(e.kind, Kind::Opening { .. })) {
+        for &f in walls {
+            for edge in edges.iter().filter(|e| matches!(e.kind, Kind::Opening { wall } if wall == f)) {
+                for (_, p) in q.edge_points(edge.e, sag).ok_or_else(unread)? {
+                    if r.lean(f, p).ok_or_else(unread)?.abs() > PLAIN {
+                        return Err(format!("reaches the edge of {name}: not supported yet at a slant, on a roll or across a bend"));
+                    }
+                }
+            }
         }
     }
     for edge in &mut edges {
@@ -888,6 +1165,9 @@ pub(crate) fn shadow(
     // asks.
     let mut pieces = folds;
     for edge in &edges {
+        if matches!(edge.kind, Kind::Opening { .. }) {
+            continue;
+        }
         let samples = q.edge_points(edge.e, sag).ok_or_else(unread)?;
         let mut cuts: Vec<f64> = std::iter::once(edge.span[0]).chain(edge.corners.iter().map(|c| c.0)).chain(std::iter::once(edge.span[1])).collect();
         cuts.dedup_by(|a, b| (*a - *b).abs() <= 1e-12 * (edge.span[1] - edge.span[0]).abs());
@@ -910,6 +1190,37 @@ pub(crate) fn shadow(
                 _ => Vec::new(),
             };
             pieces.push(Piece(pts, segs));
+        }
+    }
+    // Where a cut opens through the sheet's outline, its walls' shadow ends there, and the
+    // outline's own stretches that it took away close the shadow.
+    if edges.iter().any(|e| matches!(e.kind, Kind::Opening { .. })) {
+        let join = r.tol.max(r.q.tolerance()) * 10.0;
+        let mut nodes: Vec<Vec3> = Vec::new();
+        let mut degree: Vec<usize> = Vec::new();
+        for Piece(p, _) in &pieces {
+            let Some(&first) = p.first() else { continue };
+            if !p.iter().any(|x| x.dist(first) > join) {
+                continue;
+            }
+            let last = p.last().copied().unwrap_or(first);
+            for x in [first, last] {
+                let k = match nodes.iter().position(|n| n.dist(x) <= join) {
+                    Some(k) => k,
+                    None => {
+                        nodes.push(x);
+                        degree.push(0);
+                        nodes.len() - 1
+                    }
+                };
+                if let Some(d) = degree.get_mut(k) {
+                    *d += 1;
+                }
+            }
+        }
+        let free: Vec<Vec3> = nodes.iter().zip(&degree).filter(|(_, d)| **d == 1).map(|(p, _)| *p).collect();
+        if !free.is_empty() {
+            pieces.extend(opening_pieces(now, slab, material, &free, name, join, tol, around, sag)?);
         }
     }
     let loops = assemble(&r, pieces, around)?;
@@ -1260,7 +1571,7 @@ mod tests {
             holes: Vec::new(),
         };
         assert_eq!(within(&q, &slab, &region, &[stale], 1e-4, 1e-3), Err(missing.clone()));
-        let read = shadow(&body, &q, &slab, &[stale], "the panel", 0.0, 1e-6, 1e-3);
+        let read = shadow(&body, &q, &slab, &[], &[stale], "the panel", 0.0, 1e-6, 1e-3);
         assert_eq!(read.err(), Some(missing.to_string()));
     }
 

@@ -4062,7 +4062,7 @@ fn most_material(among: impl Iterator<Item = (usize, Rigid3)>, area: impl Fn(usi
 
 /// How far (as a share of the sheet's reach) a panel's place may lie off the flat's plane and
 /// still lie in it: a rounding of the places, which the maker computed alike.
-const IN_FLAT: f64 = 1e-9;
+pub(crate) const IN_FLAT: f64 = 1e-9;
 
 /// What the development of `sheet` lays its flat out from (see `solidcraft_feature_sheet_metal::develop`):
 /// the panel the flat was taken from (see [`made_flat`]), a roll's too, at the flat's origin; and
@@ -4181,6 +4181,37 @@ pub struct ConvertedBoundary {
 pub struct ConvertedRip {
     pub joint: Joint,
     pub source: ConvertedEdge,
+}
+
+/// How the faces of a sheet a combined mirror doubled (`SurfaceSheet::doubled`) came from the
+/// two halves and where they lie on the joined body the model keeps after the mirror. A later
+/// rebuild of the sheet names its faces from this, as they were before the mirror doubled it.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MirrorJoin {
+    /// The mirror feature that joined the copy.
+    pub feature: u64,
+    /// Its copy instance (`1`).
+    pub instance: usize,
+    /// Each face of the doubled sheet's last build, by its face index: the source face of the
+    /// original sheet's build it was made for (`source`), whether the copy half made it (`copy`),
+    /// and its face on the joined body the model keeps (none where the join has no face for it).
+    pub faces: Vec<Option<MirrorJoinFace>>,
+    /// The names the two halves' faces had before the mirror doubled the sheet, by the same face
+    /// indices as `faces`: what a later rebuild names them from, also after the design is
+    /// reopened from its saved state (where the naming history of the source is not at hand).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub names: Vec<Option<crate::lineage::FaceName>>,
+}
+
+/// One face of a doubled sheet's build (see [`MirrorJoin`]).
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct MirrorJoinFace {
+    /// The face's index in the original sheet's `parts` (before the mirror doubled it).
+    pub source: usize,
+    /// Whether the mirrored copy half made the face.
+    pub copy: bool,
+    /// The face's index on the joined body the model keeps after the mirror.
+    pub joined: Option<usize>,
 }
 
 /// A sheet metal body made from surfaces (#6748), as the model keeps it: its sheet of panels and
@@ -4316,6 +4347,10 @@ pub struct SurfaceSheet {
     /// reports to the model, which names its faces from it (#7990). Never a name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub parts: Vec<Option<SheetFace>>,
+    /// For a sheet a combined mirror doubled, how its faces relate to the two halves and the
+    /// joined body the model keeps (see [`MirrorJoin`]). Cleared once the sheet builds again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mirror_join: Option<MirrorJoin>,
     /// What made each panel, by the panel's key (see [`PanelMade`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recipes: Vec<(String, PanelMade)>,
@@ -4801,6 +4836,7 @@ impl SurfaceSheet {
             converted_boundaries: BTreeMap::new(),
             converted_rips: BTreeMap::new(),
             parts: Vec::new(),
+            mirror_join: None,
             recipes,
             holes: Vec::new(),
             beads: Vec::new(),
@@ -5038,6 +5074,7 @@ impl SurfaceSheet {
             converted_boundaries: BTreeMap::new(),
             converted_rips: BTreeMap::new(),
             parts: Vec::new(),
+            mirror_join: None,
             recipes,
             holes: Vec::new(),
             beads: Vec::new(),
@@ -5188,6 +5225,7 @@ impl SurfaceSheet {
         let f = |p: Vec2| Vec2::new(p.x, -p.y);
         let r = |g: &Region2| rigid_region(g, f);
         let mut out = self.clone();
+        out.mirror_join = None;
         out.regions = self.regions.iter().map(r).collect();
         out.slits = self.slits.iter().map(|[a, b]| [f(*a), f(*b)]).collect();
         for b in &mut out.bends {
@@ -5342,6 +5380,7 @@ impl SurfaceSheet {
     /// body's own engravings against.
     pub fn as_modelled(&self, own: f64, modelled: &[(usize, f64)]) -> SurfaceSheet {
         let mut out = self.clone();
+        out.mirror_join = None;
         out.sheet.thickness = own;
         for (j, r) in modelled {
             if let Some(Joint { kind: JointKind::Bend(b), .. }) = out.sheet.joints.get_mut(*j) {
