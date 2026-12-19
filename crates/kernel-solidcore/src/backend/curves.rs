@@ -9,7 +9,7 @@ use solidcore_record::curve_query::{
 };
 use solidcore_record::projection::PlanarSpline;
 use solidcore_record::{Plane, Seg2, Vec2};
-use solidcraft_kernel_api::curves::{BezierChain, EllipseArc, RationalCurveRef, RimError, RimPiece};
+use solidcraft_kernel_api::curves::{BezierChain, EllipseArc, RationalCurveRef, RebuiltSpline, RimError, RimPiece, SplineSource};
 use solidcraft_kernel_api::{CurveAt, CurveOrder, CurveRefused, CurveSample, Curves};
 
 use super::Solidcore;
@@ -37,6 +37,23 @@ fn rim_error(error: rational_rim::SplineError) -> RimError {
         rational_rim::SplineError::Invalid(message) => RimError::Invalid(message),
         rational_rim::SplineError::TooLarge(message) => RimError::TooLarge(message),
     }
+}
+
+/// Polynomial Bézier pieces of one degree, end to end (each its control points), joined
+/// exactly into one clamped spline, each next piece on the knot width that keeps the speed
+/// through its joint (`sweep::join_profile_pieces`); one piece is its own spline.
+fn joined(pieces: &[Vec<[f64; 3]>]) -> Result<Curve, CurveRefused> {
+    let degree = pieces.first().map_or(0, |p| p.len().saturating_sub(1));
+    let knots: Vec<f64> = std::iter::repeat_n(0.0, degree + 1).chain(std::iter::repeat_n(1.0, degree + 1)).collect();
+    let run: Vec<sweep::Curve> = pieces
+        .iter()
+        .map(|p| sweep::Curve::Nurbs { degree, points: p.iter().map(|q| [q[0], q[1], q[2], 1.0]).collect(), knots: knots.clone() })
+        .collect();
+    let one = if let [one] = &run[..] { one.clone() } else { sweep::join_profile_pieces(&run).map_err(refused)? };
+    let sweep::Curve::Nurbs { knots, points, .. } = one else {
+        return Err(CurveRefused("the pieces did not join into one spline".into()));
+    };
+    Ok(Curve::Spline { knots, points: points.iter().map(|p| [p[0], p[1], p[2]]).collect() })
 }
 
 impl Curves for Solidcore {
@@ -153,17 +170,8 @@ impl Curves for Solidcore {
     }
 
     fn join_bezier_pieces(&self, pieces: &[Vec<[f64; 2]>], tolerance: f64) -> Result<Curve, CurveRefused> {
-        let degree = pieces.first().map_or(0, |p| p.len().saturating_sub(1));
-        let knots: Vec<f64> = std::iter::repeat_n(0.0, degree + 1).chain(std::iter::repeat_n(1.0, degree + 1)).collect();
-        let run: Vec<sweep::Curve> = pieces
-            .iter()
-            .map(|p| sweep::Curve::Nurbs { degree, points: p.iter().map(|q| [q[0], q[1], 0.0, 1.0]).collect(), knots: knots.clone() })
-            .collect();
-        let joined = if let [one] = &run[..] { one.clone() } else { sweep::join_profile_pieces(&run).map_err(refused)? };
-        let sweep::Curve::Nurbs { knots, points, .. } = joined else {
-            return Err(CurveRefused("the pieces did not join into one spline".into()));
-        };
-        let curve = Curve::Spline { knots, points: points.iter().map(|p| [p[0], p[1], p[2]]).collect() };
+        let flat: Vec<Vec<[f64; 3]>> = pieces.iter().map(|p| p.iter().map(|q| [q[0], q[1], 0.0]).collect()).collect();
+        let curve = joined(&flat)?;
         // The joints it does not need taken out as `without_smooth_joints` takes them: each
         // removal certified on the stretch it can move, each span's moves summed
         // (`curve_knots::without_smooth_joints`).
@@ -217,6 +225,22 @@ impl Curves for Solidcore {
         end: Option<[f64; 3]>,
     ) -> Result<(Curve, f64), CurveRefused> {
         curve_fit::rebuild_within(curve, degree, tolerance, start, end).map_err(refused)
+    }
+
+    fn rebuild_spline(&self, source: SplineSource<'_>, degree: usize, tolerance: Option<f64>, most: usize) -> Result<RebuiltSpline, CurveRefused> {
+        let own;
+        let curve = match source {
+            SplineSource::Curve(c) => c,
+            SplineSource::Pieces(pieces) => {
+                own = joined(pieces)?;
+                &own
+            }
+        };
+        match curve_fit::rebuild_spline(curve, degree, tolerance, most) {
+            Ok((curve, bound)) => Ok(RebuiltSpline::Built { curve, bound }),
+            Err(solidcore_ops::Error::PastTolerance { bound }) => Ok(RebuiltSpline::PastTolerance { bound }),
+            Err(e) => Err(refused(e)),
+        }
     }
 
     fn fit_splines(&self, p: &[Vec2], periodic: bool, limit: usize) -> Result<Vec<PlanarSpline>, CurveRefused> {
