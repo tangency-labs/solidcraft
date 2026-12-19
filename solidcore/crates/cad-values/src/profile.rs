@@ -45,6 +45,13 @@ pub enum Seg2 {
         n: u8,
         p: [Vec2; MAX_BEZIER_CTRL],
     },
+    /// Rational Bézier of degree `n` (1…[`MAX_BEZIER_DEGREE`]) over `p[0..=n]` with positive
+    /// weights `w[0..=n]` (the rest unused).
+    Rational {
+        n: u8,
+        p: [Vec2; MAX_BEZIER_CTRL],
+        w: [f64; MAX_BEZIER_CTRL],
+    },
 }
 
 /// Highest degree of [`Seg2::Bezier`]: a degree-9 piece is the single Bézier a G4 blend curve
