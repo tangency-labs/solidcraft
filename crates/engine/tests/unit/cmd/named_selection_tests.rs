@@ -302,3 +302,21 @@ fn a_removed_pattern_copy_is_not_replaced_by_a_copy_given_its_name() {
     assert_eq!((applied["selected"].as_u64(), applied["skipped"].as_u64()), (Some(1), Some(0)), "{applied}");
     assert_eq!(s.selection, [Sel::Body { name: "Base (3)".into() }]);
 }
+
+/// A selection can be saved only from items `named_selection.apply` can select again.
+#[test]
+fn a_selection_is_saved_only_from_items_that_can_be_selected() {
+    let mut s = crate::session();
+    parts(&mut s);
+    for item in [json!({"type": "nonsense"}), json!({"type": "body", "name": "NoSuchBody"}), json!({"type": "occurrence", "path": [999_999]})] {
+        let saved = s.execute("named_selection.save", &json!({"name": "Bad", "items": [item]}));
+        assert!(saved.is_err(), "saved {item}: {saved:?}");
+    }
+    assert!(s.doc.named_selections.is_empty());
+    // Update keeps the same rule, and a refused update leaves the stored items alone.
+    run(&mut s, "named_selection.save", json!({"name": "Good", "items": [{"type": "body", "name": "Board"}]}));
+    let kept = s.doc.named_selections[0].items.clone();
+    let updated = s.execute("named_selection.update", &json!({"selection": "Good", "items": [{"type": "body", "name": "NoSuchBody"}]}));
+    assert!(updated.is_err(), "updated to {updated:?}");
+    assert_eq!(s.doc.named_selections[0].items, kept);
+}
