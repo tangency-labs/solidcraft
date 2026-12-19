@@ -5401,7 +5401,7 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
         (OffsetRefusal::PastSide { largest: 2.5 }, "below 2.5 mm"),
         (OffsetRefusal::FaceCloses { largest: 1.25 }, "below 1.25 mm"),
         (OffsetRefusal::FacesApart, "a smaller distance may work"),
-        (OffsetRefusal::EdgeVanishes, "a smaller distance may work"),
+        (OffsetRefusal::EdgeVanishes { closes: None }, "a smaller distance may work"),
     ];
     for (why, expected) in cases {
         let error = crate::offset_backend::refused("offset faces", None, refusal(why));
@@ -5413,7 +5413,7 @@ fn offset_face_refusal_names_known_limits_and_smaller_distance_advice() {
         (OffsetRefusal::PastSide { largest: 2.5 }, "below 2.5 mm"),
         (OffsetRefusal::FaceCloses { largest: 1.25 }, "below 1.25 mm"),
         (OffsetRefusal::FacesApart, "a smaller distance may work"),
-        (OffsetRefusal::EdgeVanishes, "a smaller distance may work"),
+        (OffsetRefusal::EdgeVanishes { closes: None }, "a smaller distance may work"),
     ] {
         let error = crate::offset_backend::refused("offset faces", None, diagnostic(why.clone()));
         assert!(error.to_string().contains(expected), "{error}");
@@ -5713,19 +5713,19 @@ fn a_refusal_to_move_faces_keeps_its_cause() {
     let refused = |why| solidcraft_smlib::Error::Refused(solidcore_ops::Error::OffsetRefused { face: Some(4), why });
     let cause = |why| call_error(&refused(why)).offset;
     assert_eq!(cause(Why::FaceCloses { largest: 1.0 }), Some(Cause::FaceCloses));
-    assert_eq!(cause(Why::EdgeVanishes), Some(Cause::EdgeVanishes));
+    assert_eq!(cause(Why::EdgeVanishes { closes: None }), Some(Cause::EdgeVanishes));
     assert_eq!(cause(Why::LoopGapUncertified), Some(Cause::LoopGap));
     assert_eq!(cause(Why::Unsound { what: Unsoundness::Check { failures: 2, first: None } }), Some(Cause::FailsCheck));
     assert_eq!(cause(Why::Unsound { what: Unsoundness::NotManifoldSolid }), Some(Cause::NotManifold));
     assert_eq!(cause(Why::SeamOpened), None);
     let with_diagnostic = solidcraft_smlib::Error::RefusedWithDiagnostic {
-        refusal: solidcore_ops::Error::OffsetRefused { face: None, why: Why::EdgeVanishes },
+        refusal: solidcore_ops::Error::OffsetRefused { face: None, why: Why::EdgeVanishes { closes: None } },
         diagnostic: "a diagnostic".into(),
     };
     assert_eq!(call_error(&with_diagnostic).offset, Some(Cause::EdgeVanishes));
     assert_eq!(call_error(&solidcraft_smlib::Error::Refused(solidcore_ops::Error::Argument)).offset, None);
     // The words are the library's own, as before.
-    assert_eq!(call_error(&refused(Why::EdgeVanishes)).words, refused(Why::EdgeVanishes).to_string());
+    assert_eq!(call_error(&refused(Why::EdgeVanishes { closes: None })).words, refused(Why::EdgeVanishes { closes: None }).to_string());
 }
 
 /// #28696: a body revolved from one Bézier that leaves the axis square to it (a smooth nose)

@@ -919,7 +919,7 @@ impl Error {
                 | OffsetRefusal::SheetNonManifold { .. }
                 | OffsetRefusal::SheetClosedBesideOpen
                 | OffsetRefusal::SheetNotJoined { .. }
-                | OffsetRefusal::EdgeVanishes => Some(Remedy::Unsupported),
+                | OffsetRefusal::EdgeVanishes { .. } => Some(Remedy::Unsupported),
                 OffsetRefusal::DistanceUnresolved { resolution, .. } => {
                     resize(*resolution, Wall, Bound::AtLeast, true, None)
                 }
@@ -1204,8 +1204,13 @@ pub enum OffsetRefusal {
         rims: usize,
     },
     /// The offset moves a vertex onto or past its edge's other end, so the edge closes to
-    /// nothing: as where a wall is as thick as the part is there.
-    EdgeVanishes,
+    /// nothing: as where a wall is as thick as the part is there. `closes` says which edge of
+    /// the input closes and how much of the move it takes, where the call could find it (a
+    /// planar face move, DM-1.1 of tangency-labs/solidcraft#16449); `None` otherwise.
+    EdgeVanishes {
+        /// The edge that closes first, where known.
+        closes: Option<EdgeCloses>,
+    },
     /// A sheet's faces offset as one sheet (tangency-labs/solidcraft#32027): the face's offset
     /// by `distance` is trimmed away by its neighbours' offsets across their sharp edges, or
     /// turned inside out between them, so nothing of it would be left (the face is the error's).
@@ -1282,6 +1287,58 @@ pub enum OffsetRefusal {
         /// The kernel's statement of it.
         phrase: String,
     },
+}
+
+/// Which edge of a moved face's body closes to nothing first, and how much of the move it
+/// takes ([`OffsetRefusal::EdgeVanishes`]), as `local_events` finds it on the input.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EdgeCloses {
+    /// The edge's index in the input body's record.
+    pub edge: usize,
+    /// The two faces the edge lies between, record indices.
+    pub faces: [usize; 2],
+    /// A point on the edge (its middle), mm.
+    pub middle: [f64; 3],
+    /// The fraction of the move at which it closes, as an enclosure `[lo, hi]` in `(0, 1]`.
+    pub at: [f64; 2],
+    /// The length of the move's translation, mm.
+    pub distance: f64,
+    /// The move's turn, radians.
+    pub angle: f64,
+}
+
+impl std::fmt::Display for EdgeCloses {
+    /// "the edge through (x, y, z), between faces a and b, closes at 75 % of the move (15 mm of
+    /// the 20 mm move)": the turn's part in degrees, for a move that turns.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let [x, y, z] = self.middle;
+        let [a, b] = self.faces;
+        let t = 0.5 * (self.at[0] + self.at[1]);
+        write!(
+            f,
+            "the edge through ({}, {}, {}), between faces {a} and {b}, closes at {} % of the move",
+            Length(x),
+            Length(y),
+            Length(z),
+            Length(100.0 * t)
+        )?;
+        let mut parts = Vec::new();
+        if self.distance > 0.0 {
+            parts.push(format!(
+                "{} mm of the {} mm move",
+                Length(t * self.distance),
+                Length(self.distance)
+            ));
+        }
+        if self.angle != 0.0 {
+            let deg = self.angle.abs().to_degrees();
+            parts.push(format!("{}° of the {}° turn", Length(t * deg), Length(deg)));
+        }
+        if !parts.is_empty() {
+            write!(f, " ({})", parts.join(", "))?;
+        }
+        Ok(())
+    }
 }
 
 impl std::fmt::Display for OffsetRefusal {
@@ -1438,9 +1495,13 @@ impl std::fmt::Display for OffsetRefusal {
                     plural(*rims, "rim", "rims")
                 )
             }
-            OffsetRefusal::EdgeVanishes => write!(
+            OffsetRefusal::EdgeVanishes { closes: None } => write!(
                 f,
                 "an edge of its offset closes to nothing: a vertex moves onto or past the edge's other end"
+            ),
+            OffsetRefusal::EdgeVanishes { closes: Some(c) } => write!(
+                f,
+                "an edge closes to nothing: {c}; the edge stays only while the move is less than that"
             ),
             OffsetRefusal::SheetFaceVanishes { distance } => write!(
                 f,
@@ -3594,7 +3655,7 @@ mod remedy_tests {
                 }),
                 UNSUPPORTED,
             ),
-            (offset(OffsetRefusal::EdgeVanishes), UNSUPPORTED),
+            (offset(OffsetRefusal::EdgeVanishes { closes: None }), UNSUPPORTED),
             // a joined sheet offset's own (#32027): a smaller distance keeps the face, an edge
             // three faces share no size helps
             (
