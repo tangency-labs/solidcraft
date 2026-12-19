@@ -939,6 +939,11 @@ fn measured_navigator_targets_home_and_drag_work_beside_the_palette_at_hidpi() {
                 assert!(h.app.cam.back().dist(-Vec3::Z) < 1e-5);
                 h.call("ui.view", json!({"view":"front"}));
                 h.app.viewport.nav = Some(crate::viewport::NavMode::Pan);
+                // The circle is edge-on from the front. After the fit the target sits a little off its
+                // plane, and in the 2x window at 475 high the circle's line falls under the view's
+                // centre, so the turn would take that target as lost and move it to the circle's near
+                // edge (`found_target`). Put it on the plane, where it is not lost, to test the drag alone.
+                h.app.cam.target = Vec3::ZERO;
                 let before = h.app.cam;
                 let c = h.app.viewport.layout.as_ref().unwrap().axis_view.center();
                 h.call("ui.drag", json!({"x0":c.x,"y0":c.y,"x1":c.x+24.0,"y1":c.y+8.0,"steps":8}));
