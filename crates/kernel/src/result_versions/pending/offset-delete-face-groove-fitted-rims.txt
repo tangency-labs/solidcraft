@@ -1,0 +1,1 @@
+offset: Delete Face of a turned groove whose rims are a boolean's fitted intersection edges closes it with its supports run on across it (the rims measured on their circles to the edges' tolerance), where it was refused as not enclosed
