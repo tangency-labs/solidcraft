@@ -49,7 +49,7 @@ use super::{NetSurface, CLOSE_ABSOLUTE, CLOSE_RELATIVE, MAX_DEPTH, MAX_PIECES, O
 use crate::blend::fillet_section::certificate::NurbsCurve;
 use crate::blend::fillet_section::interval::Ivl;
 use crate::blend::fillet_section::series::V3;
-use crate::blend::fillet_section::station::{ders_basis, knot, span, Nurbs};
+use crate::blend::fillet_section::station::{ders_basis_into, knot, span, Nurbs, MAX_STACK_DEG};
 use crate::kernel::Kernel;
 use crate::math::Point2;
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -60,8 +60,138 @@ use crate::Result;
 /// is bisected instead.
 const MAX_CELLS: usize = 4;
 
-/// A polynomial in `δ`, its coefficients enclosed (`c[j]` of `δ^j`).
-pub(super) type Poly = Vec<Ivl>;
+/// Maximum polynomial length kept inline on the stack in [`Poly`] (degree <= 15).
+const POLY_INLINE: usize = 16;
+
+/// A polynomial in `δ`, its coefficients enclosed (`c[j]` of `δ^j`), stored inline on the
+/// stack up to [`POLY_INLINE`] terms and spilling to a `Vec<Ivl>` only above that.
+#[derive(Clone, Debug)]
+#[allow(clippy::large_enum_variant)]
+pub(super) enum Poly {
+    Inline { len: u8, data: [Ivl; POLY_INLINE] },
+    Heap(Vec<Ivl>),
+}
+
+impl Poly {
+    /// An empty (zero) polynomial.
+    pub(super) fn new() -> Self {
+        Self::Inline {
+            len: 0,
+            data: [zero(); POLY_INLINE],
+        }
+    }
+
+    /// A polynomial of `n` zero coefficients.
+    pub(super) fn zeros(n: usize) -> Self {
+        if n <= POLY_INLINE {
+            Self::Inline {
+                len: n as u8,
+                data: [zero(); POLY_INLINE],
+            }
+        } else {
+            Self::Heap(vec![zero(); n])
+        }
+    }
+
+    /// Copies `slice` into a [`Poly`].
+    pub(super) fn from_slice(slice: &[Ivl]) -> Self {
+        if slice.len() <= POLY_INLINE {
+            let mut data = [zero(); POLY_INLINE];
+            for (dst, &src) in data.iter_mut().zip(slice) {
+                *dst = src;
+            }
+            Self::Inline {
+                len: slice.len() as u8,
+                data,
+            }
+        } else {
+            Self::Heap(slice.to_vec())
+        }
+    }
+
+    /// Resizes the polynomial to `new_len`, filling new high-degree terms with `val`.
+    pub(super) fn resize(&mut self, new_len: usize, val: Ivl) {
+        match self {
+            Self::Inline { len, data } if new_len <= POLY_INLINE => {
+                let old = usize::from(*len);
+                if new_len > old {
+                    if let Some(fill) = data.get_mut(old..new_len) {
+                        fill.fill(val);
+                    }
+                }
+                *len = new_len as u8;
+            }
+            Self::Inline { len, data } => {
+                let old = usize::from(*len);
+                let mut v = data.get(..old).unwrap_or(&[]).to_vec();
+                v.resize(new_len, val);
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.resize(new_len, val),
+        }
+    }
+
+    /// Resets the polynomial length to 0 while keeping any heap allocation.
+    pub(super) fn clear(&mut self) {
+        match self {
+            Self::Inline { len, .. } => *len = 0,
+            Self::Heap(v) => v.clear(),
+        }
+    }
+}
+
+impl Default for Poly {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl core::ops::Deref for Poly {
+    type Target = [Ivl];
+
+    fn deref(&self) -> &[Ivl] {
+        match self {
+            Self::Inline { len, data } => data.get(..usize::from(*len)).unwrap_or(&[]),
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+}
+
+impl core::ops::DerefMut for Poly {
+    fn deref_mut(&mut self) -> &mut [Ivl] {
+        match self {
+            Self::Inline { len, data } => data.get_mut(..usize::from(*len)).unwrap_or(&mut []),
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
+/// Evaluates `ders_basis_into` into a stack buffer for `p <= MAX_STACK_DEG && d <= MAX_STACK_DEG`
+/// (zero heap allocations) and passes `(flat_slice, stride = p + 1)` to `visit`.
+pub(super) fn with_ders_basis<T: crate::blend::fillet_section::series::GnScalar, R>(
+    u: &[f64],
+    k: usize,
+    p: usize,
+    x: T,
+    d: usize,
+    visit: impl FnOnce(&[T], usize) -> R,
+) -> R {
+    let stride = p + 1;
+    if p <= 3 && d <= 3 {
+        let mut buf = [T::of(0.0); 16];
+        ders_basis_into(u, k, p, x, d, &mut buf);
+        return visit(&buf, stride);
+    }
+    if p <= MAX_STACK_DEG && d <= MAX_STACK_DEG {
+        const DIM: usize = MAX_STACK_DEG + 1;
+        let mut buf = [T::of(0.0); DIM * DIM];
+        ders_basis_into(u, k, p, x, d, &mut buf);
+        return visit(&buf, stride);
+    }
+    let mut buf = vec![T::of(0.0); (d + 1) * stride];
+    ders_basis_into(u, k, p, x, d, &mut buf);
+    visit(&buf, stride)
+}
 
 pub(super) fn zero() -> Ivl {
     Ivl::from(0.0)
@@ -69,7 +199,7 @@ pub(super) fn zero() -> Ivl {
 
 /// `a b`.
 pub(super) fn mul(a: &[Ivl], b: &[Ivl]) -> Poly {
-    let mut out = vec![zero(); (a.len() + b.len()).saturating_sub(1)];
+    let mut out = Poly::zeros((a.len() + b.len()).saturating_sub(1));
     for (i, &x) in a.iter().enumerate() {
         for (j, &y) in b.iter().enumerate() {
             if let Some(o) = out.get_mut(i + j) {
@@ -92,7 +222,7 @@ pub(super) fn add_scaled(acc: &mut Poly, a: &[Ivl], s: Ivl) {
 
 /// `a − b`.
 fn sub(a: &[Ivl], b: &[Ivl]) -> Poly {
-    let mut out = a.to_vec();
+    let mut out = Poly::from_slice(a);
     add_scaled(&mut out, b, Ivl::from(-1.0));
     out
 }
@@ -162,7 +292,7 @@ fn at(c: &[Ivl], x: Ivl) -> Ivl {
 /// `c(x + s)`'s coefficients, enclosed (repeated synthetic division).
 fn shifted(c: &[Ivl], s: f64) -> Poly {
     let s = Ivl::from(s);
-    let mut c = c.to_vec();
+    let mut c = Poly::from_slice(c);
     let n = c.len();
     for k in 0..n.saturating_sub(1) {
         for j in (k..n - 1).rev() {
@@ -229,29 +359,27 @@ pub(super) fn inverse_factorial(j: usize) -> Ivl {
 /// knot span `k` of `cn` (exact: the span's polynomial has degree `cn.p`).
 pub(super) fn curve_taylor(cn: &NurbsCurve, k: usize, m: f64) -> [Poly; 4] {
     let p = cn.p;
-    let ders = ders_basis(&cn.u, k, p, Ivl::from(m), p);
-    let mut out: [Poly; 4] = std::array::from_fn(|_| vec![zero(); p + 1]);
-    for j in 0..=p {
-        let f = inverse_factorial(j);
-        for i in 0..=p {
-            let n = ders
-                .get(j)
-                .and_then(|r| r.get(i))
-                .copied()
-                .unwrap_or_else(zero);
-            let base = (k + i).checked_sub(p).map(|c| 4 * c);
-            for (comp, o) in out.iter_mut().enumerate() {
-                let w = base
-                    .and_then(|b| cn.pw.get(b + comp))
-                    .copied()
-                    .unwrap_or(f64::NAN);
-                if let Some(c) = o.get_mut(j) {
-                    *c = *c + n * Ivl::from(w) * f;
+    with_ders_basis(&cn.u, k, p, Ivl::from(m), p, |ders, stride| {
+        let mut out: [Poly; 4] = std::array::from_fn(|_| Poly::zeros(p + 1));
+        for j in 0..=p {
+            let f = inverse_factorial(j);
+            let row = j * stride;
+            for i in 0..=p {
+                let n = ders.get(row + i).copied().unwrap_or_else(zero);
+                let base = (k + i).checked_sub(p).map(|c| 4 * c);
+                for (comp, o) in out.iter_mut().enumerate() {
+                    let w = base
+                        .and_then(|b| cn.pw.get(b + comp))
+                        .copied()
+                        .unwrap_or(f64::NAN);
+                    if let Some(c) = o.get_mut(j) {
+                        *c = *c + n * Ivl::from(w) * f;
+                    }
                 }
             }
         }
-    }
-    out
+        out
+    })
 }
 
 /// The non-empty knot spans of `knots` (degree `p`, `n` control points) whose closed span
@@ -352,68 +480,67 @@ fn cell_quotient(
     w: &[Poly; 4],
 ) -> CellQuotient {
     let (p, q) = (net.p, net.q);
-    let nu = ders_basis(&net.u, ku, p, Ivl::from(u0), p);
-    let nv = ders_basis(&net.v, kv, q, Ivl::from(v0), q);
-    let [wu, wv, _, ww] = w;
-    let uu = sub(wu, &mul(&[Ivl::from(u0)], ww));
-    let vv = sub(wv, &mul(&[Ivl::from(v0)], ww));
-    let powers = |base: &[Ivl], top: usize| {
-        let mut out: Vec<Poly> = vec![vec![Ivl::from(1.0)]];
-        for i in 1..=top {
-            let next = out.get(i - 1).map_or_else(Vec::new, |prev| mul(prev, base));
-            out.push(next);
-        }
-        out
-    };
-    let (up, vp, wp) = (powers(&uu, p), powers(&vv, q), powers(ww, p + q));
-    let mut h: [Poly; 4] = std::array::from_fn(|_| Vec::new());
-    for a in 0..=p {
-        for b in 0..=q {
-            let f = inverse_factorial(a) * inverse_factorial(b);
-            let mut s = [zero(); 4];
-            for i in 0..=p {
-                for j in 0..=q {
-                    let na = nu
-                        .get(a)
-                        .and_then(|r| r.get(i))
-                        .copied()
-                        .unwrap_or_else(zero);
-                    let nb = nv
-                        .get(b)
-                        .and_then(|r| r.get(j))
-                        .copied()
-                        .unwrap_or_else(zero);
-                    let li = (ku + i)
-                        .checked_sub(p)
-                        .zip((kv + j).checked_sub(q))
-                        .map(|(ci, cj)| 4 * (ci * net.nv + cj));
-                    for (comp, sc) in s.iter_mut().enumerate() {
-                        let x = li
-                            .and_then(|l| net.pw.get(l + comp))
-                            .copied()
-                            .unwrap_or(f64::NAN);
-                        *sc = *sc + na * nb * Ivl::from(x);
+    with_ders_basis(&net.u, ku, p, Ivl::from(u0), p, |nu, nu_stride| {
+        with_ders_basis(&net.v, kv, q, Ivl::from(v0), q, |nv, nv_stride| {
+            let [wu, wv, _, ww] = w;
+            let uu = sub(wu, &mul(&[Ivl::from(u0)], ww));
+            let vv = sub(wv, &mul(&[Ivl::from(v0)], ww));
+            let powers = |base: &[Ivl], top: usize| {
+                let mut out: Vec<Poly> = vec![Poly::from_slice(&[Ivl::from(1.0)])];
+                for i in 1..=top {
+                    let next = out
+                        .get(i - 1)
+                        .map_or_else(Poly::new, |prev| mul(prev, base));
+                    out.push(next);
+                }
+                out
+            };
+            let (up, vp, wp) = (powers(&uu, p), powers(&vv, q), powers(ww, p + q));
+            let mut h: [Poly; 4] = std::array::from_fn(|_| Poly::new());
+            for a in 0..=p {
+                let nu_row = a * nu_stride;
+                for b in 0..=q {
+                    let nv_row = b * nv_stride;
+                    let f = inverse_factorial(a) * inverse_factorial(b);
+                    let mut s = [zero(); 4];
+                    for i in 0..=p {
+                        let na = nu.get(nu_row + i).copied().unwrap_or_else(zero);
+                        for j in 0..=q {
+                            let nb = nv.get(nv_row + j).copied().unwrap_or_else(zero);
+                            let li = (ku + i)
+                                .checked_sub(p)
+                                .zip((kv + j).checked_sub(q))
+                                .map(|(ci, cj)| 4 * (ci * net.nv + cj));
+                            for (comp, sc) in s.iter_mut().enumerate() {
+                                let x = li
+                                    .and_then(|l| net.pw.get(l + comp))
+                                    .copied()
+                                    .unwrap_or(f64::NAN);
+                                *sc = *sc + na * nb * Ivl::from(x);
+                            }
+                        }
+                    }
+                    let (Some(ua), Some(vb), Some(wc)) =
+                        (up.get(a), vp.get(b), wp.get(p + q - a - b))
+                    else {
+                        continue;
+                    };
+                    let term = mul(&mul(ua, vb), wc);
+                    for (hc, sc) in h.iter_mut().zip(s) {
+                        add_scaled(hc, &term, sc * f);
                     }
                 }
             }
-            let (Some(ua), Some(vb), Some(wc)) = (up.get(a), vp.get(b), wp.get(p + q - a - b))
-            else {
-                continue;
-            };
-            let term = mul(&mul(ua, vb), wc);
-            for (hc, sc) in h.iter_mut().zip(s) {
-                add_scaled(hc, &term, sc * f);
-            }
-        }
-    }
-    let [cx, cy, cz, cw] = c;
-    let [hx, hy, hz, hw] = &h;
-    let n = [
-        sub(&mul(cx, hw), &mul(hx, cw)),
-        sub(&mul(cy, hw), &mul(hy, cw)),
-        sub(&mul(cz, hw), &mul(hz, cw)),
-    ];
-    CellQuotient { n, d: mul(cw, hw) }
+            let [cx, cy, cz, cw] = c;
+            let [hx, hy, hz, hw] = &h;
+            let n = [
+                sub(&mul(cx, hw), &mul(hx, cw)),
+                sub(&mul(cy, hw), &mul(hy, cw)),
+                sub(&mul(cz, hw), &mul(hz, cw)),
+            ];
+            CellQuotient { n, d: mul(cw, hw) }
+        })
+    })
 }
 
 /// The bound of one piece `[a, b]` from its cells' quotients: `(end values, bound)`, or
@@ -606,17 +733,20 @@ struct Reparam {
 /// where a weight vanishes.
 fn point_and_tangent(cn: &NurbsCurve, t: f64) -> Option<([f64; 3], [f64; 3])> {
     let k = span(&cn.u, cn.p, cn.n, t);
-    let ders = ders_basis(&cn.u, k, cn.p, t, 1);
-    let mut a = [[0.0_f64; 4]; 2];
-    for (d, row) in a.iter_mut().enumerate() {
-        for i in 0..=cn.p {
-            let n = ders.get(d).and_then(|r| r.get(i)).copied()?;
-            let base = 4 * (k + i).checked_sub(cn.p)?;
-            for (comp, x) in row.iter_mut().enumerate() {
-                *x += n * cn.pw.get(base + comp).copied()?;
+    let a = with_ders_basis(&cn.u, k, cn.p, t, 1, |ders, stride| {
+        let mut a = [[0.0_f64; 4]; 2];
+        for (d, row) in a.iter_mut().enumerate() {
+            let d_row = d * stride;
+            for i in 0..=cn.p {
+                let n = ders.get(d_row + i).copied()?;
+                let base = 4 * (k + i).checked_sub(cn.p)?;
+                for (comp, x) in row.iter_mut().enumerate() {
+                    *x += n * cn.pw.get(base + comp).copied()?;
+                }
             }
         }
-    }
+        Some(a)
+    })?;
     let [a0, a1] = a;
     if !(a0[3] != 0.0 && a0[3].is_finite()) {
         return None;
@@ -1359,5 +1489,61 @@ mod tests {
                 "{range:?} {stopped:?}"
             );
         }
+    }
+
+    #[test]
+    fn poly_inline_and_heap_spill_match_reference_arithmetic() {
+        // Inline (len <= 16): (1 + 2x)^2 = 1 + 4x + 4x^2 (bit-identical to reference Ivl ops).
+        let p = Poly::from_slice(&[Ivl::from(1.0), Ivl::from(2.0)]);
+        assert!(matches!(p, Poly::Inline { len: 2, .. }));
+        let sq = mul(&p, &p);
+        assert!(matches!(sq, Poly::Inline { len: 3, .. }));
+        assert_eq!(sq.len(), 3);
+        let want0 = zero() + Ivl::from(1.0) * Ivl::from(1.0);
+        let want1 = zero() + Ivl::from(1.0) * Ivl::from(2.0) + Ivl::from(2.0) * Ivl::from(1.0);
+        let want2 = zero() + Ivl::from(2.0) * Ivl::from(2.0);
+        for (got, want, exact) in [
+            (sq[0], want0, 1.0),
+            (sq[1], want1, 4.0),
+            (sq[2], want2, 4.0),
+        ] {
+            assert_eq!(got.lo.to_bits(), want.lo.to_bits());
+            assert_eq!(got.hi.to_bits(), want.hi.to_bits());
+            assert!(got.lo <= exact && exact <= got.hi);
+        }
+
+        // Spill (> 16): multiply two 10-term polynomials -> 19-term Heap Poly.
+        let a_vec: Vec<Ivl> = (1..=10).map(|i| Ivl::from(f64::from(i))).collect();
+        let b_vec: Vec<Ivl> = (1..=10).map(|i| Ivl::from(f64::from(11 - i))).collect();
+        let prod = mul(&a_vec, &b_vec);
+        assert!(matches!(prod, Poly::Heap(_)));
+        assert_eq!(prod.len(), 19);
+        for k in 0..19 {
+            let mut want = zero();
+            for i in 0..10 {
+                if k >= i && k - i < 10 {
+                    want = want + a_vec[i] * b_vec[k - i];
+                }
+            }
+            assert_eq!(prod[k].lo.to_bits(), want.lo.to_bits());
+            assert_eq!(prod[k].hi.to_bits(), want.hi.to_bits());
+        }
+
+        // Inline -> Heap resize via add_scaled.
+        let mut acc = Poly::from_slice(&[Ivl::from(5.0)]);
+        assert!(matches!(acc, Poly::Inline { .. }));
+        add_scaled(&mut acc, &prod, Ivl::from(2.0));
+        assert!(matches!(acc, Poly::Heap(_)));
+        assert_eq!(acc.len(), 19);
+        assert_eq!(acc[0], Ivl::from(5.0) + prod[0] * Ivl::from(2.0));
+        assert_eq!(acc[18], zero() + prod[18] * Ivl::from(2.0));
+
+        // Clear & reuse preserves zero-len semantics.
+        acc.clear();
+        assert_eq!(acc.len(), 0);
+        add_scaled(&mut acc, &[Ivl::from(3.0)], Ivl::from(-1.0));
+        assert_eq!(acc.len(), 1);
+        assert_eq!(acc[0], zero() + Ivl::from(3.0) * Ivl::from(-1.0));
+        assert!(acc[0].lo <= -3.0 && -3.0 <= acc[0].hi);
     }
 }

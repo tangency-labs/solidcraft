@@ -612,6 +612,7 @@ impl Surface {
 /// sweeps (the seam-strip proof only, module docs), any other kind is read in closed form
 /// at each ball.
 enum ConeSource<'s> {
+    Constant(NormalCone),
     Closed(&'s Surface),
     Sweep(Box<Sweep>),
     Nothing,
@@ -632,6 +633,9 @@ impl<'s> ConeSource<'s> {
             }
         }
         match s.kind() {
+            SurfaceKind::Plane(p) => {
+                cone_about(p.position().z_axis(), gamma(8)).map_or(Self::Nothing, Self::Constant)
+            }
             SurfaceKind::SurfOfExtrusion(_) | SurfaceKind::BSpline(_) if !sweeps => Self::Nothing,
             SurfaceKind::SurfOfExtrusion(x) => {
                 Sweep::of_extrusion(x).map_or(Self::Nothing, |s| Self::Sweep(Box::new(s)))
@@ -647,6 +651,10 @@ impl<'s> ConeSource<'s> {
     /// [`Surface::normal_cone_in_ball`] of the source.
     fn cone(&self, centre: Vec3, radius: f64) -> Option<NormalCone> {
         match self {
+            Self::Constant(cone) => {
+                (radius.is_finite() && radius >= 0.0 && centre.length().is_finite())
+                    .then_some(*cone)
+            }
             Self::Closed(s) => s.normal_cone_in_ball(centre, radius),
             Self::Sweep(sweep) => {
                 if !(radius.is_finite() && radius >= 0.0 && centre.length().is_finite()) {
@@ -765,16 +773,23 @@ pub fn crossing_line_in_ball(
 /// it is within [`FINE`] of a quarter turn; `None` for any other pair of surfaces, or a
 /// plane leaning further from square to the cylinder's axis.
 fn square_plane_and_cylinder([s1, s2]: [&ConeSource<'_>; 2]) -> Option<f64> {
-    let (ConeSource::Closed(s1), ConeSource::Closed(s2)) = (s1, s2) else {
-        return None;
-    };
-    let (n, a) = match (s1.kind(), s2.kind()) {
-        (SurfaceKind::Plane(p), SurfaceKind::Cone(c))
-        | (SurfaceKind::Cone(c), SurfaceKind::Plane(p))
-            if c.tan_semi_angle() == 0.0 =>
-        {
-            (p.position().z_axis(), c.rev.position.z_axis())
-        }
+    let (n, a) = match (s1, s2) {
+        (ConeSource::Constant(cone), ConeSource::Closed(s))
+        | (ConeSource::Closed(s), ConeSource::Constant(cone)) => match s.kind() {
+            SurfaceKind::Cone(c) if c.tan_semi_angle() == 0.0 => {
+                (cone.axis, c.rev.position.z_axis())
+            }
+            _ => return None,
+        },
+        (ConeSource::Closed(s1), ConeSource::Closed(s2)) => match (s1.kind(), s2.kind()) {
+            (SurfaceKind::Plane(p), SurfaceKind::Cone(c))
+            | (SurfaceKind::Cone(c), SurfaceKind::Plane(p))
+                if c.tan_semi_angle() == 0.0 =>
+            {
+                (p.position().z_axis(), c.rev.position.z_axis())
+            }
+            _ => return None,
+        },
         _ => return None,
     };
     let lean = line_angle(n, a);
@@ -790,18 +805,18 @@ fn square_plane_and_cylinder([s1, s2]: [&ConeSource<'_>; 2]) -> Option<f64> {
 /// larger than `rho` proves no angle, or the pieces run out.
 fn least_crossing_sine(
     k: &Kernel,
-    curve: &Curve,
-    interval: &Extent1d,
+    prep: &mut crate::curve::proximity::PieceBallPrep<'_>,
     surfaces: [&ConeSource<'_>; 2],
     rho: f64,
 ) -> Result<Option<f64>> {
     if let Some(theta) = square_plane_and_cylinder(surfaces) {
         return Ok(Some(det::sin(theta) * (1.0 - gamma(4))));
     }
-    pieces_least_crossing_sine(k, curve, interval, surfaces, rho)
+    pieces_least_crossing_sine_prep(k, prep, surfaces, rho)
 }
 
 /// [`least_crossing_sine`] read from the curve's pieces alone.
+#[cfg(test)]
 fn pieces_least_crossing_sine(
     k: &Kernel,
     curve: &Curve,
@@ -809,29 +824,35 @@ fn pieces_least_crossing_sine(
     surfaces: [&ConeSource<'_>; 2],
     rho: f64,
 ) -> Result<Option<f64>> {
-    let Some(cuts) = curve.hull_breaks(interval.min(), interval.max())? else {
+    let Some(mut prep) =
+        crate::curve::proximity::PieceBallPrep::of(curve, interval.min(), interval.max())?
+    else {
         return Ok(None);
     };
-    let mut stack: Vec<(f64, f64)> = cuts
-        .windows(2)
-        .filter_map(|w| match *w {
-            [x, y] if x < y => Some((x, y)),
-            _ => None,
-        })
-        .collect();
+    pieces_least_crossing_sine_prep(k, &mut prep, surfaces, rho)
+}
+
+/// [`least_crossing_sine`] read from precomputed [`crate::curve::proximity::PieceBallPrep`].
+fn pieces_least_crossing_sine_prep(
+    k: &Kernel,
+    prep: &mut crate::curve::proximity::PieceBallPrep<'_>,
+    surfaces: [&ConeSource<'_>; 2],
+    rho: f64,
+) -> Result<Option<f64>> {
+    let mut stack = prep.initial_pieces();
     if stack.is_empty() {
         return Ok(None);
     }
     let [s1, s2] = surfaces;
     let mut least = f64::INFINITY;
     let mut tried = 0_usize;
-    while let Some((x, y)) = stack.pop() {
+    while let Some((x, y, span_idx)) = stack.pop() {
         k.check_cancelled(OP)?;
         tried += 1;
         if tried > MAX_PIECES {
             return Ok(None);
         }
-        let Some((centre, piece)) = curve.piece_ball(x, y)? else {
+        let Some((centre, piece)) = prep.piece_ball(span_idx, x, y)? else {
             return Ok(None);
         };
         let ball = (piece + rho) * (1.0 + gamma(2));
@@ -843,8 +864,8 @@ fn pieces_least_crossing_sine(
                 least = least.min(det::sin(theta) * (1.0 - gamma(4)));
             }
             _ if halves => {
-                stack.push((mid, y));
-                stack.push((x, mid));
+                stack.push((mid, y, span_idx));
+                stack.push((x, mid, span_idx));
             }
             _ => return Ok(None),
         }
@@ -949,9 +970,11 @@ fn reach_of(
     if sources.iter().any(|s| matches!(s, ConeSource::Nothing)) {
         return Ok(None);
     }
+    let Some(mut prep) = crate::curve::proximity::PieceBallPrep::of(curve, a, b)? else {
+        return Ok(None);
+    };
     for _ in 0..REACH_WINDOWS {
-        let Some(sine) = least_crossing_sine(k, curve, interval, [&sources[0], &sources[1]], rho)?
-        else {
+        let Some(sine) = least_crossing_sine(k, &mut prep, [&sources[0], &sources[1]], rho)? else {
             return Ok(None);
         };
         let reach = tolerance / sine * (1.0 + gamma(4));

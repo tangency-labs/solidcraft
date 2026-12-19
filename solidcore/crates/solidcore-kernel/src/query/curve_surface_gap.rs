@@ -8411,10 +8411,10 @@ fn plane_affine_gap_from_endpoints(
     {
         return None;
     }
-    let wu_err = Ivl::new(-w.eval_err[0], w.eval_err[0]);
-    let wv_err = Ivl::new(-w.eval_err[1], w.eval_err[1]);
-    let u_comp = [w.exact[0].x + wu_err, w.exact[1].x + wu_err];
-    let v_comp = [w.exact[0].y + wv_err, w.exact[1].y + wv_err];
+    let mut wu_err = Ivl::new(-w.eval_err[0], w.eval_err[0]);
+    let mut wv_err = Ivl::new(-w.eval_err[1], w.eval_err[1]);
+    let mut u_comp = [w.exact[0].x + wu_err, w.exact[1].x + wu_err];
+    let mut v_comp = [w.exact[0].y + wv_err, w.exact[1].y + wv_err];
     if !(u_comp[0].is_finite()
         && u_comp[1].is_finite()
         && v_comp[0].is_finite()
@@ -8423,10 +8423,57 @@ fn plane_affine_gap_from_endpoints(
         return None;
     }
     if !plane.is_out_of_bounds_enabled() {
-        for (u, v) in u_comp.iter().zip(&v_comp) {
-            if !(dom_min.x <= u.lo && u.hi <= dom_max.x && dom_min.y <= v.lo && v.hi <= dom_max.y) {
+        // Reject trims that genuinely leave the clamping domain while enclosing tiny boundary
+        // rounding overshoot (e.g. a side-wall edge lying right on `dom_min`/`dom_max` whose
+        // `±w.eval_err` pokes ~1e-15 past `dom`): by convexity of `W_comp(t)`, clamping into
+        // `[dom_min, dom_max]` shifts `(u, v)` by at most `(clamp_u, clamp_v)` everywhere on
+        // `[lo, hi]`, so widening `wu_err`/`wv_err` by `±clamp_u`/`±clamp_v` rigorously
+        // encloses `S_exact(clamp(W_comp(t), dom))`.
+        let u_slack = 1.0e-9 * (1.0 + dom_min.x.abs().max(dom_max.x.abs()));
+        let v_slack = 1.0e-9 * (1.0 + dom_min.y.abs().max(dom_max.y.abs()));
+        for end in &w.exact {
+            if end.x.hi < dom_min.x - u_slack
+                || end.x.lo > dom_max.x + u_slack
+                || end.y.hi < dom_min.y - v_slack
+                || end.y.lo > dom_max.y + v_slack
+            {
                 return None;
             }
+        }
+        let overshoot = |ivl: Ivl, lo: f64, hi: f64| -> Option<f64> {
+            let below = if ivl.lo < lo {
+                (Ivl::from(lo) - Ivl::from(ivl.lo)).hi
+            } else {
+                0.0
+            };
+            let above = if ivl.hi > hi {
+                (Ivl::from(ivl.hi) - Ivl::from(hi)).hi
+            } else {
+                0.0
+            };
+            let over = below.max(above);
+            (over.is_finite() && over >= 0.0).then_some(over)
+        };
+        let clamp_u = overshoot(u_comp[0], dom_min.x, dom_max.x)?
+            .max(overshoot(u_comp[1], dom_min.x, dom_max.x)?);
+        let clamp_v = overshoot(v_comp[0], dom_min.y, dom_max.y)?
+            .max(overshoot(v_comp[1], dom_min.y, dom_max.y)?);
+        if clamp_u > 0.0 {
+            wu_err = wu_err + Ivl::new(-clamp_u, clamp_u);
+            u_comp = [w.exact[0].x + wu_err, w.exact[1].x + wu_err];
+        }
+        if clamp_v > 0.0 {
+            wv_err = wv_err + Ivl::new(-clamp_v, clamp_v);
+            v_comp = [w.exact[0].y + wv_err, w.exact[1].y + wv_err];
+        }
+        if !(wu_err.is_finite()
+            && wv_err.is_finite()
+            && u_comp[0].is_finite()
+            && u_comp[1].is_finite()
+            && v_comp[0].is_finite()
+            && v_comp[1].is_finite())
+        {
+            return None;
         }
     }
     let ivl3 = |v: crate::math::Vec3| V3 {
@@ -16615,6 +16662,74 @@ mod tests {
         assert!(
             far_bound < 1e-8,
             "far-from-origin exact expansion bound should stay tight, got {far_bound:e}"
+        );
+
+        // 4b. Boundary edges lying right on `dom_min`/`dom_max` of a clamping plane:
+        // `±w.eval_err` pokes ~1e-15 past the domain boundary, which clamping-overshoot
+        // enclosure handles soundly without falling back (crucial for extruded side walls!).
+        assert!(!plane.is_out_of_bounds_enabled());
+        let b_uv0 = Point2::new(-10.0, -10.0);
+        let b_uv1 = Point2::new(-10.0, 10.0);
+        let bp0 = plane.evaluate_point(b_uv0);
+        let bp1 = plane.evaluate_point(b_uv1);
+        let b_dp = bp1 - bp0;
+        let b_duv = Vec3::new(0.0, 20.0, 0.0);
+        let c_boundary = Line::bounded(
+            bp0,
+            b_dp,
+            &unit_dom,
+            &BoundedLineOptions {
+                scale: b_dp.length(),
+                dim: 3,
+                nurb: None,
+                inside_out: false,
+            },
+        );
+        let uv_boundary = Line::bounded(
+            Point3::new(b_uv0.x, b_uv0.y, 0.0),
+            b_duv,
+            &unit_dom,
+            &BoundedLineOptions {
+                scale: b_duv.length(),
+                dim: 2,
+                nurb: None,
+                inside_out: false,
+            },
+        );
+        let b_edge = plane_affine_line_trim_gap_bound(
+            &surf,
+            &Curve::from(c_boundary.clone()),
+            &uv_boundary,
+            [0.0, 1.0],
+            1e-6,
+        )
+        .unwrap();
+        assert!(
+            b_edge < 1e-11,
+            "clamping plane boundary-edge bound should certify tightly, got {b_edge:e}"
+        );
+        // Tiny 1e-13 overshoot of a BSpline trim outside `dom_min` must enclose at least the
+        // true clamped surface gap (`1e-13 * sx`).
+        let tiny_out = 1.0e-11;
+        let uv_tiny_out = Curve::from(
+            BSplineCurve::create_line_segment(
+                2,
+                Point3::new(-10.0 - tiny_out, -10.0, 0.0),
+                Point3::new(-10.0 - tiny_out, 10.0, 0.0),
+            )
+            .unwrap(),
+        );
+        let b_tiny = plane_affine_trim_gap_bound(
+            &surf,
+            &Curve::from(c_boundary),
+            &uv_tiny_out,
+            [0.0, 1.0],
+            1e-6,
+        )
+        .unwrap();
+        assert!(
+            b_tiny >= tiny_out * 2.0 * (1.0 - 1e-6) && b_tiny < 1e-9,
+            "tiny boundary overshoot bound = {b_tiny:e}"
         );
 
         // 5. Out-of-domain UV trim on a clamping plane MUST return None (fallback).
