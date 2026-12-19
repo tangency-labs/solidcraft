@@ -734,6 +734,22 @@ fn move_features_refuses_a_move_that_would_break_a_feature() {
     }
 }
 
+/// A hole placed from the design's origin moved into a component placed 100 mm along X would
+/// move with that placement (#34880 review): the move is refused, naming the hole, and changes
+/// nothing; the same hole moves when the component is placed where the design is.
+#[test]
+fn move_features_refuses_a_hole_placed_from_the_origin_into_a_placed_component() {
+    let (mut s, part) = block_and_part();
+    run(&mut s, "solid.hole", json!({"position": [5, 5, 5], "diameter": 2, "name": "H", "references": [{"origin": true, "offset": [5, 5]}]}));
+    let (before, steps) = (s.doc.to_json(), s.undo.len());
+    let e = s.execute("component.move_features", &json!({"features": ["S", "Extrude1", "Top", "H"], "component": part})).unwrap_err().to_string();
+    assert!(e.contains("H is placed from the design's origin"), "{e}");
+    assert_eq!((s.doc.to_json(), s.undo.len()), (before, steps));
+    let unplaced = run(&mut s, "component.create", json!({"name": "Here", "activate": false}))["component"].as_u64().unwrap();
+    let r = run(&mut s, "component.move_features", json!({"features": ["S", "Extrude1", "Top", "H"], "component": unplaced}));
+    assert_eq!(r["moved"], json!(["S", "Extrude1", "Top", "H"]), "{r}");
+}
+
 #[test]
 fn move_features_refusals_change_nothing() {
     let (mut s, part) = block_and_part();
