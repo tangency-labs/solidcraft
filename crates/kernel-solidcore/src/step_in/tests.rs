@@ -4568,8 +4568,24 @@ fn a_face_winding_two_turns_round_its_cylinder_imports_whole() {
     let ruled_area = |r: f64| 0.5 * (r * (r * r + c * c).sqrt() + c * c * (r + (r * r + c * c).sqrt()).det_ln());
     let volume = height * (outer * outer - inner * inner) / 2.0 * angle;
     let area = (outer + inner) * height * angle + 2.0 * (outer - inner) * height + 2.0 * angle * (ruled_area(outer) - ruled_area(inner));
+    // Each Bezier arc of a helix runs inside its circle, by r(1 − cos h − θ·sin h/4) at its middle
+    // (θ = 15°, h = θ/2): 3.666e-5 mm on the outer wall, 2.444e-5 on the inner, where the file
+    // states 1e-6. The four helix edges are raised to twice the gap the reader proves, the most
+    // on the outer wall. Samples at sixteenths of an edge land on every third knot, where the
+    // helix is on its circle, and found no gap (#17740).
+    let (theta, h) = (TAU / 24.0, TAU / 48.0);
+    let sag = outer * (1.0 - h.det_cos() - theta * h.det_sin() / 4.0);
+    let imp = step_import(&t).unwrap();
+    let note = imp.warnings.first().cloned().unwrap_or_default();
+    let most: f64 = note
+        .strip_prefix("solid 'Wire': 4 edges lie off their faces' surfaces by more than 0.000001 mm: their tolerances are the gaps they have (up to ")
+        .and_then(|rest| rest.strip_suffix(" mm)"))
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(f64::NAN);
+    // The note prints three digits: its value is twice the sag, less its rounding, to 1 % over.
+    assert!((2.0 * sag * 0.999..2.0 * sag * 1.01).contains(&most), "{note:?}: twice the sag is {:e}", 2.0 * sag);
     // SMLib's check fails the part as the reader makes it (#17706): the import says so.
-    assert_closed_measures(&t, volume, area, &[], true);
+    assert_closed_measures(&t, volume, area, &[&note], true);
 }
 
 /// No warning that a face was left out or that the solid came in as surfaces.
