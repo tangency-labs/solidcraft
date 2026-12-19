@@ -1758,6 +1758,8 @@ fn ray_crossings(s: &Seg2, end: Vec2, p: Vec2) -> usize {
             stops.push(1.0);
             count_stops(&mut stops)
         }
+        // Read in its Bernstein form: weights far apart in size cancel in the power basis (#34064).
+        Seg2::Rational { n, p: ref controls, ref w } => cad_geom::rational_piece::ray_crossings(n, controls, w, end, p),
         _ => {
             let Some(curve) = rational(s) else { return 0 };
             let [x, y, w] = &curve;
@@ -2876,6 +2878,21 @@ mod tests {
         let want = num * (1.0 / den);
         let got = curve_at(&s, &rational(&s).unwrap(), t);
         assert!(got.dist(want) < 1e-9 && got.dist(Vec2::new(8.909991, 3.737196)) < 1e-6, "{got:?} {want:?}");
+    }
+
+    /// #34064: a ray from (8.9, 3.7) toward +x misses the review's degree-9 piece (controls
+    /// (i, i² mod 7), weights 10⁶ then 10⁻⁶), as dense sampling of its Bernstein sum finds
+    /// (`cad_geom::rational_piece`'s `ray_crossings_match_dense_sampling`, on the same piece);
+    /// its power basis counted one crossing.
+    #[test]
+    fn a_rational_piece_counts_its_ray_crossings_in_its_bernstein_form() {
+        let (mut p, mut w) = ([Vec2::ZERO; cad_values::MAX_BEZIER_CTRL], [1e-6; cad_values::MAX_BEZIER_CTRL]);
+        for (i, q) in p.iter_mut().enumerate() {
+            *q = Vec2::new(i as f64, ((i * i) % 7) as f64);
+        }
+        w[0] = 1e6;
+        let s = Seg2::Rational { n: 9, p, w };
+        assert_eq!(ray_crossings(&s, p[9], Vec2::new(8.9, 3.7)), 0);
     }
 
     /// How near points are one, as a body reads them.

@@ -371,6 +371,217 @@ pub fn slope_along(
     quotient_slope(&a, w.get(..k).unwrap_or(w))
 }
 
+/// The piece of degree `n` reparametrised so that its end weights are equal and its largest
+/// weight is 1: the same curve, its parameter moved by the Möbius map that scales weight `i` by
+/// `rⁱ` (`Σ wᵢ rⁱ Bᵢ(u)` is `((1 − u) + r u)ⁿ` times `Σ wᵢ Bᵢ(t)` at `t = r u / ((1 − u) + r u)`,
+/// and the numerator the same, so the point is), `r = (w₀ / wₙ)^(1/n)`. Weights far apart crowd a
+/// piece's curve into slivers of its parameter at one end; balanced, the crowding sits inside the
+/// piece, where halving reaches it (#34064). The piece as it is (weights scaled by their largest)
+/// where a balanced weight would not be positive, normal and finite.
+pub fn balanced(n: u8, p: &[Vec2; MAX_BEZIER_CTRL], w: &[f64; MAX_BEZIER_CTRL]) -> Seg2 {
+    let k = degree(n);
+    let scaled = |w: &[f64; MAX_BEZIER_CTRL]| {
+        let top = w.iter().take(k + 1).copied().fold(0.0, f64::max);
+        let mut out = *w;
+        if top > 0.0 && top.is_finite() {
+            for x in out.iter_mut().take(k + 1) {
+                *x /= top;
+            }
+        }
+        out
+    };
+    let (first, last) = (
+        w.first().copied().unwrap_or(1.0),
+        w.get(k).copied().unwrap_or(1.0),
+    );
+    let mut b = *w;
+    for (i, x) in b.iter_mut().enumerate().take(k + 1) {
+        *x *= crate::det::powf(first / last, i as f64 / k as f64);
+    }
+    let b = scaled(&b);
+    if b.iter().take(k + 1).all(|x| x.is_normal() && *x > 0.0) {
+        Seg2::Rational { n, p: *p, w: b }
+    } else {
+        Seg2::Rational {
+            n,
+            p: *p,
+            w: scaled(w),
+        }
+    }
+}
+
+/// The two halves of rational piece `s` (split at the middle of its parameter), each
+/// [`balanced`]. `None` for a piece that is not rational or a half whose weights are not
+/// positive and finite.
+pub fn halves(s: &Seg2) -> Option<(Seg2, Seg2)> {
+    let Seg2::Rational { n, ref p, ref w } = *s else {
+        return None;
+    };
+    let balance = |s: Seg2| match s {
+        Seg2::Rational { n, p, w } => Some(balanced(n, &p, &w)),
+        _ => None,
+    };
+    let (a, b) = split_at(n, p, w, 0.5)?;
+    Some((balance(a)?, balance(b)?))
+}
+
+/// The polynomial with Bernstein coefficients `c` (of degree `c.len() − 1`) at `t`, by de
+/// Casteljau's steps (each a convex mix, so the rounding stays that of the coefficients' size).
+pub fn bernstein_at(c: &[f64], t: f64) -> f64 {
+    let mut row = c.to_vec();
+    while row.len() > 1 {
+        row = row
+            .windows(2)
+            .map(|x| if let [a, b] = x { a + (b - a) * t } else { 0.0 })
+            .collect();
+    }
+    row.first().copied().unwrap_or(0.0)
+}
+
+/// The Bernstein coefficients of the polynomial `c` over `[0, ½]` and `[½, 1]` (de Casteljau's
+/// split at the middle).
+fn bernstein_halves(c: &[f64]) -> (Vec<f64>, Vec<f64>) {
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    let mut row = c.to_vec();
+    while let Some(first) = row.first().copied() {
+        left.push(first);
+        right.extend(row.last().copied());
+        if row.len() == 1 {
+            break;
+        }
+        row = row
+            .windows(2)
+            .map(|x| if let [a, b] = x { 0.5 * (a + b) } else { 0.0 })
+            .collect();
+    }
+    right.reverse();
+    (left, right)
+}
+
+/// How many times the signs of `c` change, zeros skipped: at least the number of roots of the
+/// polynomial in the open interval, and of the same parity (Descartes' rule for the Bernstein
+/// form), so 0 means none and 1 exactly one.
+fn sign_changes(c: &[f64]) -> usize {
+    let mut last = 0.0f64;
+    let mut count = 0;
+    for x in c.iter().copied().filter(|x| *x != 0.0) {
+        if last != 0.0 && (x < 0.0) != (last < 0.0) {
+            count += 1;
+        }
+        last = x;
+    }
+    count
+}
+
+/// The parameters in (0, 1) where the polynomial with Bernstein coefficients `c` changes sign,
+/// ascending: each interval is halved (its coefficients split by de Casteljau) until its
+/// coefficients change sign once, which holds one root, then halved in its parameter on the sign
+/// of [`bernstein_at`] to the last bit. A cluster still showing more changes 52 halvings down, or
+/// a polynomial that is 0 throughout, gives the cluster's middle or nothing.
+fn bernstein_roots(c: &[f64]) -> Vec<f64> {
+    let mut out = Vec::new();
+    let mut stack = vec![(0.0, 1.0, c.to_vec(), 0u8)];
+    while let Some((lo, hi, coefficients, depth)) = stack.pop() {
+        match sign_changes(&coefficients) {
+            0 => {}
+            1 => {
+                let below = coefficients
+                    .iter()
+                    .copied()
+                    .find(|x| *x != 0.0)
+                    .is_some_and(|x| x < 0.0);
+                let (mut a, mut b) = (lo, hi);
+                loop {
+                    let mid = 0.5 * (a + b);
+                    if mid <= a || mid >= b {
+                        break;
+                    }
+                    let f = bernstein_at(c, mid);
+                    if f == 0.0 {
+                        (a, b) = (mid, mid);
+                        break;
+                    }
+                    if (f < 0.0) == below {
+                        a = mid;
+                    } else {
+                        b = mid;
+                    }
+                }
+                out.push(0.5 * (a + b));
+            }
+            _ if depth >= 52 => out.push(0.5 * (lo + hi)),
+            _ => {
+                let mid = 0.5 * (lo + hi);
+                let (left, right) = bernstein_halves(&coefficients);
+                stack.push((mid, hi, right, depth + 1));
+                stack.push((lo, mid, left, depth + 1));
+            }
+        }
+    }
+    out.sort_by(f64::total_cmp);
+    out
+}
+
+/// How many times a ray from `q` toward +x crosses the rational piece of degree `n` over `p` with
+/// weights `w`, whose end is taken as `end` (the start of the next segment of its loop). As for
+/// any segment of a loop, the piece is taken in parts along which y only rises or only falls, each
+/// holding its lower end and not its upper one, so a ray through a corner counts once. Everything
+/// is read in the Bernstein form, where weights far apart in size do not cancel (#34064): the
+/// parts end where [`slope_along`] `+y` changes sign ([`bernstein_roots`]); a part crossing the
+/// ray's level holds one root of `Σ wᵢ (yᵢ − q.y) Bᵢ`, which has the sign of `y − q.y` (the weight
+/// sum is positive), found by halving on [`bernstein_at`]; and x there is [`point_at`].
+pub fn ray_crossings(
+    n: u8,
+    p: &[Vec2; MAX_BEZIER_CTRL],
+    w: &[f64; MAX_BEZIER_CTRL],
+    end: Vec2,
+    q: Vec2,
+) -> usize {
+    let k = degree(n) + 1;
+    let counts = |y0: f64, y1: f64| (y0 > q.y) != (y1 > q.y);
+    let at = |t: f64| match t {
+        t if t <= 0.0 => p.first().copied().unwrap_or(end),
+        t if t >= 1.0 => end,
+        t => point_at(n, p, w, t),
+    };
+    let level: Vec<f64> = p
+        .iter()
+        .zip(w)
+        .take(k)
+        .map(|(c, wi)| wi * (c.y - q.y))
+        .collect();
+    let mut stops = vec![0.0];
+    stops.extend(bernstein_roots(&slope_along(n, p, w, Vec2::Y).0));
+    stops.push(1.0);
+    stops
+        .windows(2)
+        .filter(|win| {
+            let &[t0, t1] = *win else { return false };
+            let (a, b) = (at(t0), at(t1));
+            if !counts(a.y, b.y) {
+                return false;
+            }
+            if a.y == q.y {
+                return a.x > q.x;
+            }
+            let above = a.y > q.y;
+            let (mut lo, mut hi) = (t0, t1);
+            loop {
+                let mid = 0.5 * (lo + hi);
+                if mid <= lo || mid >= hi {
+                    break;
+                }
+                if (bernstein_at(&level, mid) > 0.0) == above {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            at(0.5 * (lo + hi)).x > q.x
+        })
+        .count()
+}
+
 /// The signed curvature (left turns positive) of the rational piece `s` at its start, from its
 /// exact first and second derivatives there: `d1 × d2 / |d1|³`. 0 for a piece whose derivatives
 /// are not finite or that is not rational.
@@ -607,6 +818,124 @@ mod tests {
                 point_at(3, &p, &w, 0.5 * (t0 + t1)),
             );
             assert!((m - (a + b) * 0.5).len() <= tol, "chord {i} of {k}");
+        }
+    }
+    /// A balanced piece is the same curve: with `r = (w₀ / wₙ)^(1/n)` its point at `u` is the
+    /// original's at `t = r u / ((1 − u) + r u)` (degree 4, weights 1e6, 1, 1e-3, 1, 1e-6, so
+    /// `r` = 1e3), its end weights are equal and its largest is 1. Its halves meet at the
+    /// original's middle and each keeps the curve too.
+    #[test]
+    fn a_balanced_piece_and_its_halves_keep_the_curve() {
+        let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        p[..5].copy_from_slice(&[
+            Vec2::new(0.0, 0.0),
+            Vec2::new(4.0, 9.0),
+            Vec2::new(10.0, -3.0),
+            Vec2::new(15.0, 6.0),
+            Vec2::new(20.0, 1.0),
+        ]);
+        w[..5].copy_from_slice(&[1e6, 1.0, 1e-3, 1.0, 1e-6]);
+        let Seg2::Rational { w: b, .. } = balanced(4, &p, &w) else {
+            panic!("not rational");
+        };
+        assert!((b[0] - b[4]).abs() <= 1e-15 * b[0], "{b:?}");
+        assert!(b[..5].iter().copied().fold(0.0, f64::max) == 1.0, "{b:?}");
+        let r = 1e3;
+        for i in 1..100 {
+            let u = f64::from(i) / 100.0;
+            let t = r * u / ((1.0 - u) + r * u);
+            let (got, want) = (point_at(4, &p, &b, u), point_at(4, &p, &w, t));
+            assert!(got.dist(want) < 1e-9, "{u}: {got:?} {want:?}");
+        }
+        let s = Seg2::Rational { n: 4, p, w };
+        let (left, right) = halves(&s).unwrap();
+        assert!(left.end().dist(right.start()) < 1e-12);
+        assert!(left.end().dist(point_at(4, &p, &w, 0.5)) < 1e-12);
+        for half in [left, right] {
+            for i in 0..=20 {
+                let q = half.point_at(f64::from(i) / 20.0);
+                let t = s.closest_param(q);
+                assert!(s.point_at(t).dist(q) < 1e-7, "{q:?}");
+            }
+        }
+    }
+
+    /// The crossings of a ray from `q` toward +x with the piece, by dense sampling: 200 000
+    /// steps of the parameter (and 20 000 more in each of its first and last hundredths, where
+    /// weights far apart crowd the curve), each step whose ends lie either side of the ray's
+    /// level (lower end held, upper not) halved to the last bit on [`point_at`] and counted when
+    /// x there is past `q.x`.
+    fn sampled_crossings(
+        n: u8,
+        p: &[Vec2; MAX_BEZIER_CTRL],
+        w: &[f64; MAX_BEZIER_CTRL],
+        samples: &[(f64, Vec2)],
+        q: Vec2,
+    ) -> usize {
+        samples
+            .windows(2)
+            .filter(|x| {
+                let ((mut lo, a), (mut hi, b)) = (x[0], x[1]);
+                if (a.y > q.y) == (b.y > q.y) {
+                    return false;
+                }
+                let above = a.y > q.y;
+                for _ in 0..60 {
+                    let mid = 0.5 * (lo + hi);
+                    if (point_at(n, p, w, mid).y > q.y) == above {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                point_at(n, p, w, 0.5 * (lo + hi)).x > q.x
+            })
+            .count()
+    }
+
+    /// Ray crossings read in the Bernstein form match dense sampling: the review's degree-9 piece
+    /// (controls (i, i² mod 7), weights 1e6 then 1e-6), whose power basis put a crossing on the
+    /// ray from (8.9, 3.7) where there is none, and a degree-5 piece with weights 1 to 1e9 that
+    /// winds up and down; each read from a grid of ray origins at levels no control sits on.
+    #[test]
+    fn ray_crossings_match_dense_sampling() {
+        let mut nine = ([Vec2::ZERO; MAX_BEZIER_CTRL], [1e-6; MAX_BEZIER_CTRL]);
+        for (i, q) in nine.0.iter_mut().enumerate() {
+            *q = Vec2::new(i as f64, ((i * i) % 7) as f64);
+        }
+        nine.1[0] = 1e6;
+        assert_eq!(
+            ray_crossings(9, &nine.0, &nine.1, nine.0[9], Vec2::new(8.9, 3.7)),
+            0
+        );
+        let mut five = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        five.0[..6].copy_from_slice(&[
+            Vec2::new(0.0, 0.0),
+            Vec2::new(3.0, 8.0),
+            Vec2::new(6.0, -6.0),
+            Vec2::new(9.0, 9.0),
+            Vec2::new(12.0, -4.0),
+            Vec2::new(15.0, 3.0),
+        ]);
+        five.1[..6].copy_from_slice(&[1.0, 1e3, 1.0, 1e9, 1e-3, 1.0]);
+        for (n, (p, w)) in [(9u8, nine), (5, five)] {
+            let end = p[usize::from(n)];
+            let mut ts: Vec<f64> = (0..=200_000).map(|i| f64::from(i) / 200_000.0).collect();
+            ts.extend((1..20_000).map(|i| f64::from(i) / 2e6));
+            ts.extend((1..20_000).map(|i| 1.0 - f64::from(i) / 2e6));
+            ts.sort_by(f64::total_cmp);
+            let samples: Vec<(f64, Vec2)> =
+                ts.iter().map(|t| (*t, point_at(n, &p, &w, *t))).collect();
+            for py in [-2.3, 0.7, 1.9, 2.45, 3.7, 3.85, 5.3] {
+                for px in [-1.0, 2.1, 5.5, 8.0, 8.5, 8.9, 9.05, 11.3, 14.7] {
+                    let q = Vec2::new(px, py);
+                    assert_eq!(
+                        ray_crossings(n, &p, &w, end, q),
+                        sampled_crossings(n, &p, &w, &samples, q),
+                        "degree {n} from {q:?}"
+                    );
+                }
+            }
         }
     }
 }

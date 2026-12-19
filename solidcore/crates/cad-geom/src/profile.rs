@@ -773,7 +773,15 @@ impl Seg2Geom for Seg2 {
                 integrate(self, |s, t| s.derivative(t).len())
             }
             Seg2::Rational { .. } => {
-                integrate_adaptive(self, 1e-13 * reach(self), |s, t| s.derivative(t).len())
+                integrate_pieces(self, reach(self), INTEGRAL_BUDGET, |s, t| {
+                    s.derivative(t).len()
+                })
+                .unwrap_or_else(|| {
+                    self.polyline(1e-9 * reach(self))
+                        .windows(2)
+                        .map(|x| if let [a, b] = x { a.dist(*b) } else { 0.0 })
+                        .sum()
+                })
             }
         }
     }
@@ -1019,8 +1027,20 @@ impl Seg2Geom for Seg2 {
             }
             Seg2::Rational { .. } => {
                 let r = reach(self);
-                integrate_adaptive(self, 1e-13 * r * r, |s, t| {
+                integrate_pieces(self, r * r, INTEGRAL_BUDGET, |s, t| {
                     0.5 * s.point_at(t).cross(s.derivative(t))
+                })
+                .unwrap_or_else(|| {
+                    self.polyline(1e-9 * r)
+                        .windows(2)
+                        .map(|x| {
+                            if let [a, b] = x {
+                                0.5 * a.cross(*b)
+                            } else {
+                                0.0
+                            }
+                        })
+                        .sum()
                 })
             }
         }
@@ -1369,35 +1389,50 @@ fn reach(seg: &Seg2) -> f64 {
     }
 }
 
-/// ∫₀¹ f(t) dt by Gauss–Legendre that halves each of 16 pieces until its 5-point rule and its
-/// halves' agree within `tol` times the piece's share of [0, 1] (at most 40 halvings deep and
-/// 2¹⁶ pieces in all, past which a piece keeps its halves' sum): a rational piece's weights can
-/// crowd its curve into a sliver of its parameter, which a fixed grid steps over (#34064).
-fn integrate_adaptive(seg: &Seg2, tol: f64, f: impl Fn(&Seg2, f64) -> f64) -> f64 {
-    let rule = |t0: f64, h: f64| {
-        GL5.iter()
-            .map(|(x, w)| w * h * f(seg, t0 + x * h))
-            .sum::<f64>()
+/// How many 5-point rules [`integrate_pieces`] may spend on one piece: past it the integral is
+/// not trusted. Weights anywhere in the range a profile allows (1e-12 to 1e12, degree 3 to 9)
+/// have needed under a thousand (the test `the_piece_integral_converges_across_the_weight_range`).
+const INTEGRAL_BUDGET: usize = 1 << 16;
+
+/// ∫ f over rational piece `seg`, `f(piece, t)` an integrand that does not change when a piece's
+/// parameter is moved (a length's `|C′|`, an area term's `½ C × C′`), so it can be summed over
+/// parts of the curve, each in its own parameter. The parts are [`rational_piece::halves`]:
+/// halved and each half balanced, which carries weights that crowd the curve into a sliver of its
+/// parameter into the middle of a part, where the next halving reaches it (#34064), where halving
+/// the parameter alone needs ever finer steps at the ends. A part is kept when its 5-point
+/// Gauss–Legendre rule and its halves' agree within `1e-13 · scale` plus `1e-12` of their size
+/// (`scale` that of the integral: the reach for a length, its square for an area term). `None`
+/// when a part is still unsettled 100 halvings down or `budget` rules are spent: the sum is not
+/// trusted then, and the caller says what to do.
+///
+/// [`rational_piece::halves`]: crate::rational_piece::halves
+fn integrate_pieces(
+    seg: &Seg2,
+    scale: f64,
+    budget: usize,
+    f: impl Fn(&Seg2, f64) -> f64,
+) -> Option<f64> {
+    let rule = |s: &Seg2| GL5.iter().map(|(x, w)| w * f(s, *x)).sum::<f64>();
+    let start = match *seg {
+        Seg2::Rational { n, ref p, ref w } => crate::rational_piece::balanced(n, p, w),
+        _ => *seg,
     };
-    let mut stack: Vec<(f64, f64, f64, u8)> = (0..16)
-        .map(|k| (f64::from(k) / 16.0, 1.0 / 16.0, 0.0, 0))
-        .collect();
-    for item in &mut stack {
-        item.2 = rule(item.0, item.1);
-    }
-    let (mut sum, mut budget) = (0.0, 1usize << 16);
-    while let Some((t0, h, whole, depth)) = stack.pop() {
-        let half = 0.5 * h;
-        let (left, right) = (rule(t0, half), rule(t0 + half, half));
-        budget = budget.saturating_sub(2);
-        if (left + right - whole).abs() <= tol * h || depth >= 40 || budget == 0 {
+    let mut stack = vec![(start, rule(&start), 0u8)];
+    let (mut sum, mut spent) = (0.0, 1usize);
+    while let Some((piece, whole, depth)) = stack.pop() {
+        let (a, b) = crate::rational_piece::halves(&piece)?;
+        let (left, right) = (rule(&a), rule(&b));
+        spent += 2;
+        if (left + right - whole).abs() <= 1e-13 * scale + 1e-12 * (left.abs() + right.abs()) {
             sum += left + right;
+        } else if depth >= 100 || spent >= budget {
+            return None;
         } else {
-            stack.push((t0, half, left, depth + 1));
-            stack.push((t0 + half, half, right, depth + 1));
+            stack.push((a, left, depth + 1));
+            stack.push((b, right, depth + 1));
         }
     }
-    sum
+    sum.is_finite().then_some(sum)
 }
 
 // The distance-to-segment neighborhood is convex. De Casteljau control hulls
@@ -1582,6 +1617,98 @@ pub(crate) mod tests {
             (s.length() - simpson).abs() < 1e-8,
             "{} {simpson}",
             s.length()
+        );
+    }
+
+    /// The review's second piece: controls (0, 10), (10, 0), (20, 0), (30, 30) with weights 1e-6,
+    /// 1e6, 1e-6, 1e-6. The middle weight holds the curve at (10, 0) for all but slivers of its
+    /// parameter at each end, so it runs from (0, 10) to about (10, 0) and on to (30, 30): its
+    /// length is past √200 + √1300 = 50.1976… less a hair, where halving the parameter ran out of
+    /// budget at 36.06. Checked against the length and the shoelace sum of its polyline at 1e-7
+    /// (chords within 1e-7 of the curve: a chord is shorter than its arc, by a tiny fraction of
+    /// 1e-7 each, and the area between them is at most ⅔ · 1e-7 times the chord's length).
+    fn spiked() -> Seg2 {
+        let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        p[..4].copy_from_slice(&[
+            Vec2::new(0.0, 10.0),
+            Vec2::new(10.0, 0.0),
+            Vec2::new(20.0, 0.0),
+            Vec2::new(30.0, 30.0),
+        ]);
+        w[..4].copy_from_slice(&[1e-6, 1e6, 1e-6, 1e-6]);
+        Seg2::Rational { n: 3, p, w }
+    }
+
+    #[test]
+    fn a_spiked_rational_piece_has_its_length_and_area_term() {
+        let s = spiked();
+        let r = reach(&s);
+        let length = integrate_pieces(&s, r, INTEGRAL_BUDGET, |s, t| s.derivative(t).len());
+        let length = length.expect("the integral settles");
+        assert!(
+            length > 50.19 && length < 200f64.sqrt() + 1300f64.sqrt() + 1e-6,
+            "{length}"
+        );
+        let pts = s.polyline(1e-7);
+        assert!(pts.len() < 1 << 16, "{}", pts.len());
+        let chordal: f64 = pts.windows(2).map(|x| x[0].dist(x[1])).sum();
+        let shoelace: f64 = pts.windows(2).map(|x| 0.5 * x[0].cross(x[1])).sum();
+        assert!(
+            (s.length() - chordal).abs() < 1e-6,
+            "{} {chordal}",
+            s.length()
+        );
+        assert!(
+            (s.area_term() - shoelace).abs() < 1e-5,
+            "{} {shoelace}",
+            s.area_term()
+        );
+    }
+
+    /// Pieces of degree 3 to 9 with controls in ±100 and weights anywhere in 1e-12…1e12 (200 of
+    /// them, drawn by a fixed linear congruential sequence) each settle their length and area
+    /// term within a sixteenth of the budget, and the length matches the polyline's at 1e-6 of
+    /// the reach to 1e-6 of the reach. With a budget of 8 rules a piece that needs more is not
+    /// trusted: `None`, not a sum.
+    #[test]
+    fn the_piece_integral_converges_across_the_weight_range() {
+        let mut state = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = || {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 11) as f64 / (1u64 << 53) as f64
+        };
+        for case in 0..200 {
+            let n = 3 + (next() * 7.0) as u8;
+            let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+            for i in 0..=usize::from(n) {
+                p[i] = Vec2::new(200.0 * next() - 100.0, 200.0 * next() - 100.0);
+                w[i] = crate::det::powf(10.0, 24.0 * next() - 12.0);
+            }
+            let s = Seg2::Rational { n, p, w };
+            let r = reach(&s);
+            let length =
+                integrate_pieces(&s, r, INTEGRAL_BUDGET / 16, |s, t| s.derivative(t).len());
+            let area = integrate_pieces(&s, r * r, INTEGRAL_BUDGET / 16, |s, t| {
+                0.5 * s.point_at(t).cross(s.derivative(t))
+            });
+            let (Some(length), Some(_)) = (length, area) else {
+                panic!("case {case}: {s:?}");
+            };
+            let chordal: f64 = s
+                .polyline(1e-6 * r)
+                .windows(2)
+                .map(|x| x[0].dist(x[1]))
+                .sum();
+            assert!(
+                (length - chordal).abs() < 1e-6 * r,
+                "case {case}: {length} {chordal} {s:?}"
+            );
+        }
+        assert_eq!(
+            integrate_pieces(&spiked(), 1.0, 8, |s, t| s.derivative(t).len()),
+            None
         );
     }
 

@@ -342,9 +342,9 @@ pub fn seg_polyline(s: &Seg2, tol: f64) -> Vec<Vec2> {
         tol
     }
     .max(1e-9);
-    if let Seg2::Rational { .. } = *s {
+    if let Seg2::Rational { n, ref p, ref w } = *s {
         let mut out = vec![rational_end(s, false)];
-        rational_polyline(s, tol, 24, &mut out);
+        rational_polyline(&crate::rational_piece::balanced(n, p, w), tol, 48, &mut out);
         return out;
     }
     let n = (seg_chords(s, tol).ceil() as usize).clamp(2, 4096);
@@ -354,14 +354,20 @@ pub fn seg_polyline(s: &Seg2, tol: f64) -> Vec<Vec2> {
 }
 
 /// The points after the start of a rational piece's polyline, every chord within `tol`: a piece
-/// that needs more than 4096 even chords (weights crowding it into a sliver of its parameter,
-/// #34064) is halved, each half's own bound counting its chords, `depth` times at most and only
-/// while the polyline has under 2¹⁶ points (so at most `depth` more pieces of 4096 follow); past
-/// that a piece keeps 4096.
+/// whose bound asks for more than 64 even chords is halved and each half balanced
+/// ([`crate::rational_piece::halves`]), each half's own bound counting its chords. Weights far
+/// apart crowd a piece's curve into slivers of its parameter, where its bound (which grows with
+/// the spread of its weights) asks for many times the chords the curve needs; balanced halves
+/// carry the crowding into their middles and their bounds fall towards the curve's own (#34064).
+/// Halving stops `depth` times down or once the polyline has 2¹⁶ points (so at most `depth`
+/// more pieces follow); like a curve of any other kind, a piece then keeps at most 4096 chords.
 fn rational_polyline(s: &Seg2, tol: f64, depth: u8, out: &mut Vec<Vec2>) {
     let chords = seg_chords(s, tol);
-    if chords > 4096.0 && depth > 0 && out.len() < 1 << 16 {
-        let (a, b) = crate::profile::Seg2Geom::split_at(s, 0.5);
+    if chords > 64.0
+        && depth > 0
+        && out.len() < 1 << 16
+        && let Some((a, b)) = crate::rational_piece::halves(s)
+    {
         rational_polyline(&a, tol, depth - 1, out);
         rational_polyline(&b, tol, depth - 1, out);
         return;
@@ -1015,31 +1021,40 @@ mod tests {
     use crate::vec_geom::Vec2Geom;
 
     /// The review's crowded rational cubic (`profile::tests::crowded`, the curve (30u, 30u³) with
-    /// u = r t / (1 − t + r t), r = 0.002) needs more than 4096 even chords at 0.01: its polyline
-    /// halves it instead, and each chord holds the curve within 0.01 (eight points of the curve
-    /// between each pair of polyline points, read in u = x / 30 from the closed form).
+    /// u = r t / (1 − t + r t), r = 0.002) needs more than 4096 even chords at 0.01 by its own
+    /// bound. Balanced (weights 1, 0.002·500, 4e-6·500², 8e-9·500³, all 1) it is the polynomial
+    /// cubic of its controls, which needs a few dozen: at 0.01 and at 1e-6 each chord holds the
+    /// curve within the tolerance (eight points of the curve between each pair of polyline
+    /// points, read in u = x / 30 from the closed form), with at most 5000 points at 1e-6, where
+    /// halving without balancing took over 33 000.
     #[test]
     fn a_crowded_rational_piece_keeps_its_chords_within_the_tolerance() {
         let s = crate::profile::tests::crowded();
         assert!(seg_chords(&s, 0.01) > 4096.0);
-        let pts = seg_polyline(&s, 0.01);
-        let (first, last) = (pts.first().copied().unwrap(), pts.last().copied().unwrap());
-        assert!(
-            first == Vec2::new(0.0, 0.0) && last.dist(Vec2::new(30.0, 30.0)) < 1e-12,
-            "{first:?} {last:?}"
-        );
-        for pair in pts.windows(2) {
-            let (a, b) = (pair[0], pair[1]);
-            let chord = b - a;
-            for k in 1..8 {
-                let u = (a.x + (b.x - a.x) * f64::from(k) / 8.0) / 30.0;
-                let q = Vec2::new(30.0 * u, 30.0 * u * u * u) - a;
-                let off = if chord.len() > 0.0 {
-                    chord.cross(q).abs() / chord.len()
-                } else {
-                    q.len()
-                };
-                assert!(off <= 0.01 + 1e-9, "{a:?} {b:?} {off}");
+        for tol in [0.01, 1e-6] {
+            let pts = seg_polyline(&s, tol);
+            assert!(tol > 1e-3 || pts.len() <= 5000, "{}", pts.len());
+            let (first, last) = (pts.first().copied().unwrap(), pts.last().copied().unwrap());
+            assert!(
+                first == Vec2::new(0.0, 0.0) && last.dist(Vec2::new(30.0, 30.0)) < 1e-12,
+                "{first:?} {last:?}"
+            );
+            for pair in pts.windows(2) {
+                let (a, b) = (pair[0], pair[1]);
+                let chord = b - a;
+                for k in 1..8 {
+                    let u = (a.x + (b.x - a.x) * f64::from(k) / 8.0) / 30.0;
+                    let q = Vec2::new(30.0 * u, 30.0 * u * u * u) - a;
+                    let off = if chord.len() > 0.0 {
+                        chord.cross(q).abs() / chord.len()
+                    } else {
+                        q.len()
+                    };
+                    assert!(
+                        off <= tol * (1.0 + 1e-6) + 1e-12,
+                        "{tol}: {a:?} {b:?} {off}"
+                    );
+                }
             }
         }
     }
