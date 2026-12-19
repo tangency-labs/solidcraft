@@ -129,7 +129,8 @@ fn a_stored_section_planes_negative_zero_is_not_in_the_replies() {
     let stored = Vec3::new(-0.0, 0.0, 1.0);
     s.section.push(SectionPlane { id: 1, origin: Vec3::new(0.0, 0.0, 5.0), normal: stored });
     s.section_hidden.push(SectionPlane { id: 2, origin: Vec3::new(0.0, 0.0, 9.0), normal: Vec3::new(0.0, -0.0, 1.0) });
-    let r = run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 3}));
+    let r = run(&mut s, "inspect.section", json!({"plane": "XZ", "at": 3, "add": true}));
+    assert_eq!(r["planes"].as_array().map(Vec::len), Some(3), "the stored planes stay and the new one joins them: {r}");
     let mut signed = Vec::new();
     for (k, plane) in r["planes"].as_array().unwrap().iter().enumerate() {
         for c in plane["normal"].as_array().unwrap() {
