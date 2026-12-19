@@ -4459,8 +4459,9 @@ mod tests {
     /// #34433: the note OK leaves under the Mirror's Operation row is read whole in the smallest
     /// window the app allows (960 × 600) and in a smaller one, with floating and with compact
     /// panels. There the form is taller than the room the card has, so it scrolls, and the note
-    /// came in under the fold with its last line cut off by the footer's OK and Cancel. It now
-    /// scrolls into view as it appears, as a refusal does (#8454).
+    /// came in at the bottom of the view, its last line under the fade that says more rows follow
+    /// (or under the footer's OK and Cancel in a smaller window). It now scrolls into view, clear of
+    /// the fade, as it appears, as a refusal does (#8454).
     #[test]
     fn a_mirror_ok_note_is_in_view_in_the_smallest_window() {
         use crate::scenario::{Harness, count_of, rect_of};
@@ -4499,6 +4500,16 @@ mod tests {
                 let content = count_of("dialog:body:content_height").unwrap_or(0.0);
                 if content > f64::from(view.height()) + 0.5 {
                     scrolled += 1;
+                }
+                // While rows follow below, the bottom of the view fades out: the note ends above
+                // the fade, or its last line can't be read.
+                let below = content - count_of("dialog:body:scroll_y").unwrap_or(0.0) - f64::from(view.height());
+                if below > 0.5 {
+                    let fade = crate::ui_kit::Panel::body_fade().min(view.height() / 2.0);
+                    assert!(
+                        shown.bottom() <= view.bottom() - fade + 0.5,
+                        "{case}: the note {shown:?} ends above the fade at the bottom of the view {view:?}"
+                    );
                 }
             }
         }
