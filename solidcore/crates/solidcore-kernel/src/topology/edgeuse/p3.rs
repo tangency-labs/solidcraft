@@ -1062,6 +1062,8 @@ pub(crate) fn prewarm_missing_uv_trim_curve(k: &Kernel, b: &Brep, eu: EdgeuseId)
     }
     curve.set_owner_zone_tol_3d(Some(fit_tol));
     let edge_domain = edge_rec.interval;
+    // the tolerance the serial pass proves a straightened pole trim against, and keys with
+    let accept = pole_trim_accept(b, e, &surface)?;
     let Some(key) = uv_drop_key(
         k,
         &surface,
@@ -1069,6 +1071,7 @@ pub(crate) fn prewarm_missing_uv_trim_curve(k: &Kernel, b: &Brep, eu: EdgeuseId)
         &curve,
         &edge_domain,
         fit_tol,
+        accept,
         false,
     ) else {
         return Ok(());
@@ -1108,6 +1111,7 @@ pub(crate) fn prewarm_missing_uv_trim_curve(k: &Kernel, b: &Brep, eu: EdgeuseId)
             .uv_curves
             .pop()
             .ok_or_else(|| null("prewarm: no UV curve"))?;
+        let new_curve = straighten_pole_ends(k, &surface, &curve, &edge_domain, new_curve, accept)?;
         let max_dist_to_surf = crate::geom::vector3d::sqrt(
             out.max_dist_to_surf * out.max_dist_to_surf + out.max_approx_dev * out.max_approx_dev,
         );
