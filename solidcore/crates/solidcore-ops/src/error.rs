@@ -2409,6 +2409,31 @@ fn typed(e: SolidError) -> Error {
                 _ => Error::AxisNormalToProfile,
             }
         }
+        e if matches!(
+            e.primitive_failure(),
+            Some(
+                PrimitiveFailure::PointNotFinite
+                    | PrimitiveFailure::WireCurveEndpointNotFinite
+                    | PrimitiveFailure::WireCurveTooShort
+                    | PrimitiveFailure::WireHasNoCurves
+                    | PrimitiveFailure::WireNotConnected
+            )
+        ) =>
+        {
+            let reason = match e.primitive_failure() {
+                Some(PrimitiveFailure::PointNotFinite) => "point coordinate is not finite",
+                Some(PrimitiveFailure::WireCurveEndpointNotFinite) => {
+                    "wire curve endpoint is not finite"
+                }
+                Some(PrimitiveFailure::WireCurveTooShort) => "wire curve is shorter than tolerance",
+                Some(PrimitiveFailure::WireHasNoCurves) => "a wire requires at least one curve",
+                _ => "wire curves do not form a connected chain",
+            };
+            Error::Refused {
+                operation: e.operation(),
+                reason,
+            }
+        }
         // the kernel's statuses (Upstream, Failed, the refusals the families map further), and any
         // kind the kernel adds by the status it stands for
         e => match e.blend_failure() {

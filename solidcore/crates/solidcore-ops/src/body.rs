@@ -2871,8 +2871,30 @@ mod tests {
         let (clo, chi) = circle.bounds().unwrap();
         assert!((clo[0] + 5.0).abs() < 1e-6 && (chi[0] - 5.0).abs() < 1e-6);
 
-        // Empty and disconnected wires are refused with typed errors.
+        // Empty, too-short, and disconnected wires are refused with typed errors.
         assert_eq!(make_wire(&[]).err(), Some(Error::Argument));
+        let short_single = make_wire(&[SweepCurve::Line {
+            start: [0.0, 0.0, 0.0],
+            end: [1e-8, 0.0, 0.0],
+        }]);
+        assert!(
+            matches!(short_single, Err(Error::Refused { .. })),
+            "expected Refused for too-short single wire edge, got {short_single:?}"
+        );
+        let short_in_chain = make_wire(&[
+            SweepCurve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [5.0, 0.0, 0.0],
+            },
+            SweepCurve::Line {
+                start: [5.0, 0.0, 0.0],
+                end: [5.0 + 1e-8, 0.0, 0.0],
+            },
+        ]);
+        assert!(
+            matches!(short_in_chain, Err(Error::Refused { .. })),
+            "expected Refused for too-short segment in wire chain, got {short_in_chain:?}"
+        );
         let gap = make_wire(&[
             SweepCurve::Line {
                 start: [0.0, 0.0, 0.0],
@@ -2887,5 +2909,30 @@ mod tests {
             matches!(gap, Err(Error::Refused { .. })),
             "expected Refused for disconnected wire, got {gap:?}"
         );
+
+        // Closure boundary on single-curve wires matches multi-curve wires: exact endpoint gap
+        // <= tol closes (1 vertex), gap > tol stays open (2 vertices).
+        let tol = 1e-5_f64;
+        for (label, gap_len, want_vertices) in [
+            ("below tol", 0.5 * tol, 1_usize),
+            ("equal tol", tol, 1_usize),
+            ("above tol", 2.0 * tol, 2_usize),
+        ] {
+            // Clamped cubic NURBS with exact endpoints [0, 0, 0] and [gap_len, 0, 0].
+            let loop_curve = SweepCurve::Nurbs {
+                degree: 3,
+                points: vec![
+                    [0.0, 0.0, 0.0, 1.0],
+                    [5.0, 5.0, 0.0, 1.0],
+                    [10.0, 0.0, 0.0, 1.0],
+                    [gap_len, 0.0, 0.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            };
+            let w = make_wire(&[loop_curve]).unwrap();
+            let (w_rec, _) = w.to_record().unwrap();
+            assert_eq!(w_rec.edges.len(), 1, "{label}: edge count");
+            assert_eq!(w_rec.vertices.len(), want_vertices, "{label}: vertex count");
+        }
     }
 }
