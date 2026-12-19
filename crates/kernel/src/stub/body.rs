@@ -1310,6 +1310,14 @@ impl Body {
         unanswered("Body::raycast_face", None)
     }
 
+    /// A point inside face `face`.
+    ///
+    /// # Errors
+    /// Always: the stub build numbers no faces.
+    pub fn point_inside_face(&self, _face: usize) -> Result<Vec3> {
+        refused("Body::point_inside_face")
+    }
+
     /// The polylines of face `face`'s edges: none in the stub build.
     #[must_use]
     pub fn face_edge_polylines(&self, _face: usize) -> Vec<Vec<Vec3>> {

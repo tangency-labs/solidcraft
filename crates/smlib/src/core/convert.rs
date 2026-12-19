@@ -814,14 +814,26 @@ fn max_zone_tol(b: &Brep) -> Result<f64> {
 /// coarser fit (the record caps it at the body's), so a fit outside it would be a record whose
 /// face is not where it says.
 ///
-/// A certified net with a full-multiplicity interior knot ([`has_interior_c0_knot`], which says
-/// why) is not written either: it is fitted instead.
-fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64) -> Result<Surface> {
+/// A certified net with a full-multiplicity interior knot ([`has_interior_c0_knot`]) is not
+/// written either: it is fitted instead. There the base is only `C0` in its parameter (a
+/// revolution's circle at its quarter knots) though tangent continuous, and the net keeps the
+/// knot `C0`. Its certificate bounds the net's distance from the offset, not its normal, so the
+/// net can turn its normal at that knot. An offset of the written face (a thicken of an offset
+/// sheet: an emboss's slab) then meets a knot it cannot prove tangent continuous and refuses the
+/// face as creased, though the face is smooth. `zone` is the face's tolerance in the record,
+/// which that gate proves the net's joints within ([`net_is_tangent_continuous`]).
+fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64, zone: f64) -> Result<Surface> {
     // an offset of a base only C0 at a knot has a certified net that keeps the knot, which is not
     // written: the fit is chosen from the base, before any certificate is tried (#32919)
     if !offset_of_c0_base(k, surface)? {
         match solidcore_ops::offset::certified_offset_net(k, surface, tol) {
-            Ok(Some((net, bound))) if bound <= tol && !has_interior_c0_knot(k, &net)? => return Ok(net),
+            Ok(Some((net, bound)))
+                if bound <= tol
+                    && (!has_interior_c0_knot(k, &net)?
+                        || (base_is_tangent_continuous(k, surface)? && net_is_tangent_continuous(k, surface, &net, zone)?)) =>
+            {
+                return Ok(net);
+            }
             Err(e) if e.is_unported_or_cancelled() => return Err(sc("certified_offset_net")(e)),
             Ok(_) | Err(_) => {}
         }
@@ -840,6 +852,43 @@ fn offset_of_c0_base(k: &Kernel, surface: &Surface) -> Result<bool> {
         SurfaceKind::OffsetSurface(o) => has_interior_c0_knot(k, o.extended_base_surface().unwrap_or_else(|| o.base_surface())),
         _ => Ok(false),
     }
+}
+
+/// Whether `surface` is an implicit offset whose base has no knot of multiplicity its degree
+/// (not upstream): every joint is at least `C1` in its parameters (an imported degree-12 loft's
+/// knot of multiplicity 11), so its offset is one tangent continuous surface and a certified
+/// net's `C0` knot there is the offset's own. A base with a knot of full multiplicity (a
+/// revolution's circle at its quarter knots, or a net written so before and offset again) is
+/// refitted, as before: even where its two sides are proved to meet tangentially, a written
+/// net across such a joint left a later Thicken of the sheet (an emboss on a revolved dome)
+/// unable to prove its offset regular, where the refitted face builds.
+fn base_is_tangent_continuous(k: &Kernel, surface: &Surface) -> Result<bool> {
+    let SurfaceKind::OffsetSurface(offset) = surface.kind() else {
+        return Ok(false);
+    };
+    let base = offset.extended_base_surface().unwrap_or_else(|| offset.base_surface());
+    if bspline_surface_part(k, base)?.and_then(|part| part.gw_nurb()).is_none() {
+        return Ok(false);
+    }
+    Ok(!has_interior_c0_knot(k, base)?)
+}
+
+/// Whether the certified `net` written for the implicit offset `surface` is itself proved
+/// tangent continuous at its `C0` knots (not upstream; `offset_joints_meet` at the offset's own
+/// distance and `tol`): the gate that a later offset of the written face (a Thicken of the
+/// sheet, #22180, or an Offset of it again) meets the same joints as one surface, not a crease.
+/// `tol` is the face's tolerance as the record states it, the zone a later operation reads the
+/// face within, not the finer one its net is fitted to: a bicubic net is a patchwork joined
+/// `C0` at every knot, its normal turning there by about its fit over a patch's width, so at
+/// its own fit tolerance no net finer than a few patches would ever pass.
+fn net_is_tangent_continuous(k: &Kernel, surface: &Surface, net: &Surface, tol: f64) -> Result<bool> {
+    let SurfaceKind::OffsetSurface(offset) = surface.kind() else {
+        return Ok(false);
+    };
+    let Some(nurb) = bspline_surface_part(k, net)?.and_then(|part| part.gw_nurb()) else {
+        return Ok(false);
+    };
+    Ok(solidcore_ops::offset::offset_joints_meet(nurb, offset.offset_distance(), tol).unwrap_or(false))
 }
 
 /// Whether `net` has an interior `C0` knot, where a certified offset net is not written
@@ -1122,7 +1171,8 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
             let part = match bspline_surface_part(k, surface)? {
                 Some(part) => part,
                 None => {
-                    approximated = approximate_face_surface(k, surface, approximation_tolerance(face_tolerance(b, f)?, xsect))?;
+                    let zone = face_tolerance(b, f)?;
+                    approximated = approximate_face_surface(k, surface, approximation_tolerance(zone, xsect), zone)?;
                     bspline_surface_part(k, &approximated)?.ok_or_else(|| bad("an approximated face surface that is not a B-spline"))?
                 }
             };
