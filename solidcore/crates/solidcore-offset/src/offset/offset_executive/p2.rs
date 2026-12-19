@@ -2910,13 +2910,17 @@ impl OffsetExecutive {
             let to_be_solid = self.create_offset_solid() || brep_is_manifold_solid(original)?;
             stitch_merged_offset(kernel, &mut result, to_be_solid)?;
             // (not upstream, #34749) seams welded past the body's limit: one curve between
-            // their two faces ([`super::wide_seams`])
-            super::wide_seams::mate_wide_seams(
-                kernel,
-                &mut result,
-                self.create_offset_solid(),
-                notifications,
-            )?;
+            // their two faces ([`super::wide_seams`]). Not for a local operation: its kept
+            // edges and their vertices must not move, so it keeps `main`'s result (#34749
+            // review)
+            if self.operation() != OffsetOperation::LocalOperation {
+                super::wide_seams::mate_wide_seams(
+                    kernel,
+                    &mut result,
+                    self.create_offset_solid(),
+                    notifications,
+                )?;
+            }
             // WR-667 (tangency-labs/smlib@37af643): an inset keeps the regions that are
             // cavity, not every finite region (upstream's TODO here: "we will need to
             // select regions to keep"). Where the body is no thicker than the wall, the

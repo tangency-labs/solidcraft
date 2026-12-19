@@ -330,6 +330,9 @@ const OP_MATE: &str = "offset::offset_geometry_creation::mate_edges";
 /// Why a mate whose second offset edge could not be replaced after the first was is refused.
 const HALF_MATED: &str =
     "the second offset edge of a mated pair could not be replaced after the first was";
+/// (not upstream, #34749 review) the first replacement's failure: the pair may be unchanged
+/// or the first edge half replaced, so it is a defect too, said apart from the second's.
+const FIRST_UNMATED: &str = "the first offset edge of a mated pair could not be replaced";
 const OP_TRIM: &str = "offset::offset_geometry_creation::trim_extended_edge";
 const OP_EDGEUSE: &str = "offset::offset_geometry_creation::edgeuse_offset";
 const OP_EXACT_PIECE: &str = "offset::offset_geometry_creation::exact_piece";
@@ -10038,10 +10041,12 @@ impl OffsetGeometryCreation {
         // stop is passed on as it is. No cause is chained: the deepest classed error decides an
         // error's class, so a refusal cause would make the defect read as a refusal. An
         // unported call is passed on as it is too: it names the missing port, not the mate.
-        let whole = |e: SolidError| match e {
-            SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. } => e,
-            e if e.is_defect() || e.is_unported_or_cancelled() => e,
-            _ => defect(OP_MATE, HALF_MATED, SM_ERR),
+        let whole = |why: &'static str| {
+            move |e: SolidError| match e {
+                SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. } => e,
+                e if e.is_defect() || e.is_unported_or_cancelled() => e,
+                _ => defect(OP_MATE, why, SM_ERR),
+            }
         };
         Self::replace_edge_curves_in(
             k,
@@ -10054,7 +10059,7 @@ impl OffsetGeometryCreation {
             inverted,
             None,
         )
-        .map_err(whole)?;
+        .map_err(whole(FIRST_UNMATED))?;
 
         // when appropriate - change the pOtherOffsetEdgeuse geometry
         // GWC:BUG?? These two Edgeuses point to the same edge - these two calls should
@@ -10071,7 +10076,7 @@ impl OffsetGeometryCreation {
             inverted,
             None,
         )
-        .map_err(whole)?;
+        .map_err(whole(HALF_MATED))?;
         if inverted {
             for off in [offset_edgeuse, other_offset_edgeuse] {
                 if let Some(face) = brep.edgeuse_face(off)? {

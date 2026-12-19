@@ -3972,17 +3972,47 @@ mod tests {
             )
             .unwrap()
         };
+        // the kinds of contact the solver finds, so a failed search (which a bridge check
+        // takes as a crossing) cannot pass for one (#34749 review)
+        let kinds = |other: &Curve| -> Vec<SolutionType> {
+            let oi = other.natural_interval();
+            bridge
+                .global_curve_intersect(
+                    &kernel,
+                    &bi,
+                    other,
+                    &oi,
+                    tol,
+                    &CurveIntersectOptions::<NoObject>::default(),
+                )
+                .unwrap()
+                .as_slice()
+                .iter()
+                .map(|s| s.solution_type)
+                .collect()
+        };
         let ends_there = line(p0, Point3::new(0.0, 5.0, 0.0));
         assert!(
             !crosses(&ends_there, &[p0, p1]),
             "an edge that ends at the joint is clear"
         );
         let runs_through = line(Point3::new(0.0, -5.0, 0.0), Point3::new(0.0, 5.0, 0.0));
+        assert_eq!(
+            kinds(&runs_through),
+            [SolutionType::SingleValue],
+            "one point contact"
+        );
         assert!(
             crosses(&runs_through, &[p0, p1]),
             "an edge running on through the joint crosses"
         );
         let along = line(p0, p1);
+        assert!(
+            kinds(&along)
+                .iter()
+                .any(|k| *k != SolutionType::SingleValue),
+            "an overlap is found"
+        );
         assert!(
             crosses(&along, &[p0, p1]),
             "an edge along the whole bridge overlaps it"
@@ -4008,6 +4038,23 @@ mod tests {
             Point3::new(0.0005, 5.0, 0.0),
         );
         let oi = near_end.natural_interval();
+        let found = bridge
+            .global_curve_intersect(
+                &kernel,
+                &bi,
+                &near_end,
+                &oi,
+                tol,
+                &CurveIntersectOptions::<NoObject>::default(),
+            )
+            .unwrap();
+        assert!(
+            found
+                .as_slice()
+                .iter()
+                .any(|s| s.solution_type == SolutionType::SingleValue),
+            "the solver finds the crossing point (#34749 review)"
+        );
         let crosses = curves_cross(
             &kernel,
             (&bridge, &bi, tol),

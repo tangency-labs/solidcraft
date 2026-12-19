@@ -320,16 +320,19 @@ fn recentre_vertex(
     };
     let centre = midpoint(lo, hi);
     let key_of = notifications.result_key_of;
-    vertex::set_point(
-        b,
-        v,
-        centre,
-        &mut *notifications.records,
-        &mut *notifications.attributes,
-        None,
-        key_of(EntityRef::Vertex(v)),
-        &|vu| key_of(EntityRef::Vertexuse(vu)),
-    )?;
+    let mut place = |b: &mut Brep, p: Point3| {
+        vertex::set_point(
+            b,
+            v,
+            p,
+            &mut *notifications.records,
+            &mut *notifications.attributes,
+            None,
+            key_of(EntityRef::Vertex(v)),
+            &|vu| key_of(EntityRef::Vertexuse(vu)),
+        )
+    };
+    place(b, centre)?;
     for vu in vertex::vertexuses(b, v)? {
         let u = b.vertexuse_mut(vu)?;
         u.vertex_edge_gap.reset();
@@ -340,6 +343,9 @@ fn recentre_vertex(
     let gap = vertex::max_gap_3d(k, b, v, Some(&mut held), None)?.map_or(0.0, |g| g.gap.length());
     let tolerance = (gap * HEADROOM).max(edge_tol);
     if !(gap.is_finite() && tolerance < limit) {
+        // (#34749 review) the caller's rollback restores the B-rep only: the notification
+        // stores are given the vertex's own point back here, so they hold what the body keeps
+        place(b, at)?;
         return Ok(false);
     }
     vertex::set_tolerance(b, v, tolerance, false, false)?;
