@@ -512,6 +512,21 @@ impl Seg2Geom for Seg2 {
                 coordinates(p.iter().flat_map(|q| [q.x, q.y]), max_abs)?;
                 controls(p.get(..=usize::from(n)).ok_or("Bezier degree")?, max_abs)?;
             }
+            Seg2::Rational { n, ref p, ref w } => {
+                require(
+                    (3..=MAX_BEZIER_DEGREE).contains(&usize::from(n)),
+                    "rational Bezier degree",
+                )?;
+                coordinates(p.iter().flat_map(|q| [q.x, q.y]), max_abs)?;
+                controls(p.get(..=usize::from(n)).ok_or("rational Bezier degree")?, max_abs)?;
+                require(
+                    w.iter()
+                        .take(usize::from(n) + 1)
+                        .all(|k| k.is_finite() && (MIN_POSITIVE..=MAX_WEIGHT).contains(k))
+                        && w.iter().skip(usize::from(n) + 1).all(|k| k.is_finite()),
+                    "rational Bezier weight",
+                )?;
+            }
         }
         require(
             self.start().is_finite() && self.end().is_finite(),
@@ -551,6 +566,11 @@ impl Seg2Geom for Seg2 {
                     .map(|(a, b)| (*b - *a) * (c.len() - 1) as f64)
                     .collect();
                 casteljau(&diffs, t).0
+            }
+            Seg2::Rational { n, ref p, ref w } => {
+                crate::rational_piece::derivatives(n, p, w, t, 1)
+                    .and_then(|d| d.first().copied())
+                    .unwrap_or(Vec2::ZERO)
             }
         }
     }
@@ -595,6 +615,9 @@ impl Seg2Geom for Seg2 {
                 bezier_derivatives(&[p0, p1, p2, p3], t, MAX_DERIVATIVE_ORDER)?
             }
             Seg2::Bezier { n, ref p } => bezier_derivatives(bez(n, p), t, MAX_DERIVATIVE_ORDER)?,
+            Seg2::Rational { n, ref p, ref w } => {
+                crate::rational_piece::derivatives(n, p, w, t, MAX_DERIVATIVE_ORDER)?
+            }
             Seg2::Conic { a, apex, b, w } => {
                 if !a.is_finite() || !apex.is_finite() || !b.is_finite() || !w.is_finite() {
                     return None;
@@ -680,6 +703,14 @@ impl Seg2Geom for Seg2 {
                     .for_each(|q| *q = f(*q));
                 Seg2::Bezier { n, p }
             }
+            // An affine map of the plane maps a rational piece's control points and keeps its
+            // weights, as it does a conic's.
+            Seg2::Rational { n, mut p, w } => {
+                p.iter_mut()
+                    .take(usize::from(n) + 1)
+                    .for_each(|q| *q = f(*q));
+                Seg2::Rational { n, p, w }
+            }
             arc @ Seg2::Arc { .. } => arc,
         }
     }
@@ -737,7 +768,7 @@ impl Seg2Geom for Seg2 {
         match *self {
             Seg2::Line { a, b } => a.dist(b),
             Seg2::Arc { radius, sweep, .. } => (radius * sweep).abs(),
-            Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
+            Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => {
                 integrate(self, |s, t| s.derivative(t).len())
             }
         }
@@ -818,6 +849,9 @@ impl Seg2Geom for Seg2 {
                 let (_, l, r) = casteljau(bez(n, p), t);
                 let mk = |c: &[Vec2]| bezier(c).unwrap_or(*self);
                 (mk(&l), mk(&r))
+            }
+            Seg2::Rational { n, ref p, ref w } => {
+                crate::rational_piece::split_at(n, p, w, t).unwrap_or((*self, *self))
             }
         }
     }
@@ -965,7 +999,7 @@ impl Seg2Geom for Seg2 {
                     },
                 )
             }
-            Seg2::Bezier { .. } => self.split_at(0.5),
+            Seg2::Bezier { .. } | Seg2::Rational { .. } => self.split_at(0.5),
         }
     }
     fn area_term(&self) -> f64 {
@@ -976,7 +1010,7 @@ impl Seg2Geom for Seg2 {
                 // Chord term plus the circular segment between chord and arc.
                 0.5 * a.cross(b) + 0.5 * radius * radius * (sweep - det::sin(sweep))
             }
-            Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
+            Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => {
                 integrate(self, |s, t| 0.5 * s.point_at(t).cross(s.derivative(t)))
             }
         }

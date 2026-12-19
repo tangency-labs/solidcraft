@@ -208,6 +208,15 @@ impl PathSpan {
                 b,
                 w: weight,
             } => SpaceBezier::new(&[w(a, 1.0), w(apex, weight), w(b, 1.0)]),
+            Seg2::Rational { n, p, w: weights } => {
+                let ctrl: Vec<HPoint> = p
+                    .get(..=usize::from(n))?
+                    .iter()
+                    .zip(weights.get(..=usize::from(n))?)
+                    .map(|(q, k)| w(*q, *k))
+                    .collect();
+                SpaceBezier::new(&ctrl)
+            }
             Seg2::Line { .. } | Seg2::Arc { .. } => None,
         }
     }
@@ -330,7 +339,10 @@ impl PathSpan {
                 axis: plane_normal(plane) * sweep.signum(),
                 angle: sweep.abs(),
             },
-            Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => PathSpan::Curve {
+            Seg2::Cubic { .. }
+            | Seg2::Conic { .. }
+            | Seg2::Bezier { .. }
+            | Seg2::Rational { .. } => PathSpan::Curve {
                 plane: *plane,
                 seg: *s,
             },

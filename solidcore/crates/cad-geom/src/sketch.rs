@@ -157,7 +157,7 @@ pub fn seg_start(s: &Seg2) -> Vec2 {
     match *s {
         Seg2::Line { a, .. } | Seg2::Conic { a, .. } => a,
         Seg2::Cubic { p0, .. } => p0,
-        Seg2::Bezier { p, .. } => p[0],
+        Seg2::Bezier { p, .. } | Seg2::Rational { p, .. } => p[0],
         Seg2::Arc {
             center,
             radius,
@@ -172,7 +172,9 @@ pub fn seg_end(s: &Seg2) -> Vec2 {
     match *s {
         Seg2::Line { b, .. } | Seg2::Conic { b, .. } => b,
         Seg2::Cubic { p3, .. } => p3,
-        Seg2::Bezier { n, ref p } => bezier_controls(n, p).last().copied().unwrap_or(p[0]),
+        Seg2::Bezier { n, ref p } | Seg2::Rational { n, ref p, .. } => {
+            bezier_controls(n, p).last().copied().unwrap_or(p[0])
+        }
         Seg2::Arc {
             center,
             radius,
@@ -202,6 +204,7 @@ pub fn seg_point_at(s: &Seg2, t: f64) -> Vec2 {
             (a * (u * u) + apex * (2.0 * w * u * t) + b * (t * t)) / d.max(1e-300)
         }
         Seg2::Bezier { n, ref p } => casteljau(bezier_controls(n, p), t).0,
+        Seg2::Rational { n, ref p, ref w } => crate::rational_piece::point_at(n, p, w, t),
     }
 }
 
@@ -216,7 +219,7 @@ pub fn seg_start_tangent(s: &Seg2) -> Vec2 {
         Seg2::Conic { a, apex, b, .. } => {
             unit2(apex - a).or_else(|| unit2(b - a)).unwrap_or(Vec2::X)
         }
-        Seg2::Bezier { n, ref p } => {
+        Seg2::Bezier { n, ref p } | Seg2::Rational { n, ref p, .. } => {
             let c = bezier_controls(n, p);
             let first = c.first().copied().unwrap_or(p[0]);
             c.iter()
@@ -238,7 +241,7 @@ pub fn seg_end_tangent(s: &Seg2) -> Vec2 {
         Seg2::Conic { a, apex, b, .. } => {
             unit2(b - apex).or_else(|| unit2(b - a)).unwrap_or(Vec2::X)
         }
-        Seg2::Bezier { n, ref p } => {
+        Seg2::Bezier { n, ref p } | Seg2::Rational { n, ref p, .. } => {
             let c = bezier_controls(n, p);
             let last = c.last().copied().unwrap_or(p[0]);
             c.iter()
@@ -285,6 +288,7 @@ pub fn seg_reversed(s: &Seg2) -> Seg2 {
             }
             Seg2::Bezier { n, p: q }
         }
+        Seg2::Rational { n, ref p, ref w } => crate::rational_piece::reversed(n, p, w),
     }
 }
 
@@ -323,6 +327,7 @@ pub fn seg_chords(s: &Seg2, tol: f64) -> f64 {
                     * (f64::from(n) - 1.0),
             )
         }
+        Seg2::Rational { n, ref p, ref w } => crate::rational_piece::chords(n, p, w, tol),
     }
 }
 
@@ -372,6 +377,11 @@ pub fn seg_hull(s: &Seg2) -> Option<(Vec2, Vec2)> {
         }
         Seg2::Conic { .. } => return None,
         Seg2::Bezier { p, .. } => p.into_iter().try_for_each(&mut add)?,
+        // Positive weights: each point is a mix of the controls with weights >= 0 summing to 1.
+        Seg2::Rational { p, w, .. } if w.iter().all(|k| *k >= 0.0 && k.is_finite()) => {
+            p.into_iter().try_for_each(&mut add)?
+        }
+        Seg2::Rational { .. } => return None,
     }
     Some((low, high))
 }
@@ -724,6 +734,13 @@ pub fn seg_with_end_at(s: &Seg2, q: Vec2, start: bool) -> Seg2 {
                 *x = q;
             }
             Seg2::Bezier { n, p }
+        }
+        Seg2::Rational { n, mut p, w } => {
+            let k = if start { 0 } else { usize::from(n) };
+            if let Some(x) = p.get_mut(k) {
+                *x = q;
+            }
+            Seg2::Rational { n, p, w }
         }
     }
 }

@@ -55,6 +55,7 @@ pub mod plate_samples;
 pub mod polyline;
 pub mod profile;
 pub mod random_shapes;
+pub mod rational_piece;
 pub mod ray_frame;
 pub mod retained_triangle;
 pub mod ribbon;
