@@ -318,12 +318,16 @@ fn stand_up_memory_controls_apply_and_forget_with_visible_evidence() {
 #[test]
 fn forms_tool_actions_stay_visible_while_settings_scroll() {
     fn open_tool(h: &mut Harness, handle: &str) {
-        // In the expanded editor, the primitive and refinement controls precede Topology.
+        // Topology is under the card's More, after the primitive and refinement controls.
         h.call("ui.resize", json!({"width":1280,"height":2200}));
         for _ in 0..3 {
             h.frames(10);
             if scenario::handle_at(handle).is_some() {
                 break;
+            }
+            if scenario::handle_at("forms.prototype.topology_section").is_none() {
+                h.step(&json!({"click":{"handle":"forms_card:more"}})).unwrap();
+                h.frames(10);
             }
             h.step(&json!({"click":{"handle":"forms.prototype.topology_section"}})).unwrap();
         }
