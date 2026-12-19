@@ -218,6 +218,12 @@ pub fn mark_family(family: Family) {
     USED.with(|u| u.set(u.get() | family.bit()));
 }
 
+/// Marks `used` on this thread: the families work on a helper thread used, taken there with
+/// [`take_used`], so the evaluation that handed it the work names them too.
+pub fn mark_used(used: Used) {
+    USED.with(|u| u.set(u.get() | used.0));
+}
+
 /// The families used on this thread since the last call, and starts over.
 #[must_use]
 pub fn take_used() -> Used {

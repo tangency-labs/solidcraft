@@ -3,6 +3,7 @@
 //! chosen by points, as [`crate::ops`] chooses them.
 
 use serde_json::json;
+pub use solidcore_ops::extend::{ExtendNote, Measure};
 
 use crate::sweeps::Curve;
 use crate::trace;
@@ -84,16 +85,39 @@ impl Brep {
     /// face's offset folding or leaving its surface) is [`crate::Error::ExtendTooFar`], with the
     /// kernel's reason and the longest distance that works when it names one.
     pub fn extend_sheet(&self, point: [f64; 3], tolerance: f64, distance: f64, how: Continuation) -> Result<Brep> {
-        let r = core::trim::extend_sheet(self.core(), point, tolerance, distance, how).map(Brep::made_core);
+        self.extend_sheet_measured(point, tolerance, distance, how, Measure::AllAlong).map(|(b, _)| b)
+    }
+
+    /// [`Brep::extend_sheet`] with the distance met where `measure` says: all along the edge
+    /// (what [`Brep::extend_sheet`] asks), or at the middle of the side it runs along, for a
+    /// caller that grows a sheet's faces one by one and sews them. With solidcore-ops' note on
+    /// the extension, where it has one ([`ExtendNote::MiddleOnly`]: asked all along, the
+    /// distance is met at the side's middle only).
+    pub fn extend_sheet_measured(
+        &self,
+        point: [f64; 3],
+        tolerance: f64,
+        distance: f64,
+        how: Continuation,
+        measure: Measure,
+    ) -> Result<(Brep, Option<ExtendNote>)> {
+        let (r, note) = match core::trim::extend_sheet_measured(self.core(), point, tolerance, distance, how, measure) {
+            Ok((b, note)) => (Ok(Brep::made_core(b)), note),
+            Err(e) => (Err(e), None),
+        };
         trace::made("extend_sheet", &[self], &r, || {
             let how = match how {
                 Continuation::Natural => "natural",
                 Continuation::Tangent => "tangent",
                 Continuation::Curvature => "curvature",
             };
-            json!({"edge": trace::picks(self, trace::PickKind::NearestEdge, &[point], tolerance), "distance": distance, "how": how})
+            let edge = trace::picks(self, trace::PickKind::NearestEdge, &[point], tolerance);
+            match measure {
+                Measure::AllAlong => json!({"edge": edge, "distance": distance, "how": how}),
+                Measure::AtMiddle => json!({"edge": edge, "distance": distance, "how": how, "measure": "middle"}),
+            }
         });
-        r
+        r.map(|b| (b, note))
     }
 
     /// How far each edge of `self` nearest one of `points` (within `tolerance`) moves across its

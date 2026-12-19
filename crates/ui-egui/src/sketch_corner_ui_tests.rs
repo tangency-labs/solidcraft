@@ -1536,6 +1536,26 @@ fn a_two_point_rectangle_corner_clicked_on_a_projected_edge_stays_on_it() {
     assert_eq!(ss.report.dof, 3, "along the edge, width and height");
 }
 
+#[test]
+fn in_place_vertex_snap_uses_the_position_without_linking_to_a_later_solid() {
+    let mut h = crate::scenario::Harness::new();
+    let id = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.box", json!({"length":60,"width":40,"height":10})).unwrap();
+    h.app.open_sketch(id, None, None, crate::SketchOpen::InPlace);
+    h.step(&json!({"call":"ui.view","params":{"view":"fit"}})).unwrap();
+    h.settle();
+    h.step(&json!({"start":"sketch.rectangle.two_point"})).unwrap();
+    for at in [[60, 0, 10], [40, 20, 10]] {
+        h.step(&json!({"move":{"world":at}})).unwrap();
+        h.step(&json!({"click":{"world":at}})).unwrap();
+    }
+    let sk = h.app.session.doc.sketch(id).unwrap();
+    assert_eq!(sk.curves.len(), 4);
+    assert!(sk.links.is_empty());
+    assert!(sk.points.iter().any(|p| p.pos.dist(Vec2::new(60., 0.)) < 1e-6));
+}
+
 /// A 2-Point Rectangle corner clicked on a body's vertex is joined to that vertex, projected.
 #[test]
 fn a_two_point_rectangle_corner_clicked_on_a_body_vertex_is_joined_to_it() {
