@@ -39,7 +39,8 @@ fn set_flip(h: &mut Harness, on: bool) {
 /// Applies the dialog's command and gives `body`'s bounds after it.
 fn apply_and_bound(h: &mut Harness, body: &str) -> (serde_json::Value, [Vec3; 2]) {
     let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
-    assert_eq!(cmd, "solid.align");
+    // A From pick alone on a body in a component moves the component.
+    assert_eq!(cmd, if p.get("paths").is_some() { "occurrence.align" } else { "solid.align" });
     h.app.run(&cmd, p.clone()).unwrap();
     let st = crate::open_meshing::session_world(&h.app.session);
     let b = st.body(body).unwrap().mesh().bounds();
@@ -380,7 +381,7 @@ fn a_hole_edge_onto_a_bore_edge_on_another_component_lands_concentric_and_coaxia
         pick_edge(&mut h, 1, rim(hole, 10.0));
         pick_edge(&mut h, 2, rim(bore, 10.0));
         let (p, _) = apply_and_bound(&mut h, "Cover");
-        assert_eq!(p["bodies"], json!(["Cover"]), "{p}");
+        assert!(p["paths"].is_array(), "the Cover's component moves: {p}");
         assert_eq!(p["to"]["snap"], json!("circle_center"), "{p}");
         let why = format!("tilt {tilt} flip {flip}: {p}");
         let (centre, axis) = bore;

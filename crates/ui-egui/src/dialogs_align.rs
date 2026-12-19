@@ -20,9 +20,17 @@ pub(crate) fn command(app: &SolveApp, d: &Dialog) -> Result<(&'static str, Value
         _ => None,
     };
     let picked = sels(d, 0);
+    // Nothing picked to move: the From pick decides, between the body it is on and its innermost
+    // component (`dialogs::align_auto`). Picking in Bodies or Components, or setting Object Type,
+    // overrides it.
+    let auto = crate::dialogs::align_auto(s, d);
+    let components = &auto.as_ref().map_or(*components, Option::is_some);
     let mut moved = Vec::new();
     let mut p = if *components {
-        let paths = crate::dialogs::align_components(app, d)?;
+        let paths = match auto.flatten() {
+            Some(path) => vec![path],
+            None => crate::dialogs::align_components(app, d)?,
+        };
         json!({"paths": paths, "flip": flip})
     } else {
         let mut p = json!({"flip": flip});

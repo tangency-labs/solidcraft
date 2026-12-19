@@ -8,6 +8,11 @@
 macro_rules! tools_preferences {
     ($next:ident $(, $rest:ident)* ; $($fields:tt)*) => {
         $next! { $($rest),* ; $($fields)*
+            /// Align takes the innermost component that owns the body picked, and with nothing picked
+            /// to move, a From pick on a body inside a component moves that component. Off: the From
+            /// pick moves the body, and a Components pick takes the component under the active one,
+            /// as before.
+            align_from_moves_component: bool = true, PAGE_TOOLS => check_id("prefs.align_from_moves_component");
             /// Explicit assembly Move uses joint handles; off keeps the previous Move panel.
             assembly_move_handles: bool = true, PAGE_TOOLS => check_id("joint_move.use_handles");
             /// Feature windows choose Join, New Body or Cut from what their material touches (`op_auto`,

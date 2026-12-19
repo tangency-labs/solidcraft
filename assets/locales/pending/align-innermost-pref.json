@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.align_from_moves_component": "Align: the From pick moves its component",
+    "prefs.align_from_moves_component.help": "On: with nothing picked to move, a From pick on a body inside a component moves the innermost component that holds it. Off: it moves that body."
+  },
+  "ar": {
+    "prefs.align_from_moves_component": "المحاذاة: اختيار «من» يحرك مكوّنه",
+    "prefs.align_from_moves_component.help": "عند التفعيل: إذا لم يُختر شيء للتحريك، فإن اختيار «من» على جسم داخل مكوّن يحرك أعمق مكوّن يحتويه. عند التعطيل: يحرك ذلك الجسم."
+  },
+  "de": {
+    "prefs.align_from_moves_component": "Ausrichten: Die Von-Auswahl bewegt ihre Komponente",
+    "prefs.align_from_moves_component.help": "Ein: Ist nichts zum Bewegen ausgewählt, bewegt eine Von-Auswahl auf einem Körper in einer Komponente die innerste Komponente, die ihn enthält. Aus: Sie bewegt diesen Körper."
+  },
+  "he": {
+    "prefs.align_from_moves_component": "יישור: בחירת \"מ\" מזיזה את הרכיב שלה",
+    "prefs.align_from_moves_component.help": "מופעל: כשלא נבחר מה להזיז, בחירת \"מ\" על גוף שבתוך רכיב מזיזה את הרכיב הפנימי ביותר שמכיל אותו. כבוי: היא מזיזה את הגוף."
+  },
+  "ja": {
+    "prefs.align_from_moves_component": "位置合わせ: 「開始」の選択でそのコンポーネントを移動",
+    "prefs.align_from_moves_component.help": "オン: 動かすものを選んでいないとき、コンポーネント内のボディを「開始」で選ぶと、それを含む最も内側のコンポーネントが動きます。オフ: そのボディが動きます。"
+  },
+  "ko": {
+    "prefs.align_from_moves_component": "정렬: 시작 선택이 해당 구성요소를 이동",
+    "prefs.align_from_moves_component.help": "켬: 움직일 대상을 선택하지 않았을 때 구성요소 안의 바디를 시작으로 선택하면 그 바디를 담은 가장 안쪽 구성요소가 움직입니다. 끔: 해당 바디가 움직입니다."
+  },
+  "vi": {
+    "prefs.align_from_moves_component": "Căn chỉnh: lựa chọn Điểm bắt đầu di chuyển thành phần của nó",
+    "prefs.align_from_moves_component.help": "Bật: khi chưa chọn thứ cần di chuyển, chọn Điểm bắt đầu trên một thân trong thành phần sẽ di chuyển thành phần trong cùng chứa nó. Tắt: di chuyển thân đó."
+  },
+  "zh": {
+    "prefs.align_from_moves_component": "对齐：“起点”选择移动其所在组件",
+    "prefs.align_from_moves_component.help": "开启：未选择要移动的对象时，在组件内的实体上选择“起点”会移动包含它的最内层组件。关闭：移动该实体。"
+  }
+}
