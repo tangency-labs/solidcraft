@@ -1,0 +1,1 @@
+offset: a local operation beside two B-spline walls that meet tangent along a shared ruling, or cross (the drafted walls of an extruded spline or conic outline), now has a certified reach and builds where it was refused (#7794)
