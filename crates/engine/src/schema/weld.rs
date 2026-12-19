@@ -909,6 +909,10 @@ pub struct WeldStatusEntry {
     /// runs off its face, the faces meeting at `degrees`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<WeldStatusNote>,
+    /// For every status but built: true when its bead on show is its last good shape (drawn in the theme's error colour),
+    /// kept from when it last built in this session; left out when it shows none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub last_good_shape: bool,
 }
 /// A note on a built weld: its code, the numbers its words take, and its words, by name.
 #[derive(Debug, Serialize, JsonSchema)]
