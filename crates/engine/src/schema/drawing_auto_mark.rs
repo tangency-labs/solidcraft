@@ -26,7 +26,13 @@ pub struct ViewParams {
 #[schemars(deny_unknown_fields)]
 pub struct ExcludeParams {
     pub view: ViewIdParam,
-    pub edge: EdgeParam,
+    /// A rim picked on the model. Give this or `reference`, not both.
+    #[serde(default)]
+    pub edge: Option<EdgeParam>,
+    /// A rim as the sheet names it (`drawing.scene`'s automatic marks) or as inspect returns an
+    /// exclusion. Give this or `edge`, not both.
+    #[serde(default)]
+    pub reference: Option<Value>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -34,7 +40,12 @@ pub struct ExcludeParams {
 #[schemars(deny_unknown_fields)]
 pub struct IncludeParams {
     pub view: ViewIdParam,
-    pub reference: Value,
+    /// One saved exclusion, as inspect returns it. Give this or `all`.
+    #[serde(default)]
+    pub reference: Option<Value>,
+    /// `true` takes every saved exclusion of the view away in one undo step.
+    #[serde(default)]
+    pub all: bool,
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

@@ -352,6 +352,8 @@ pub struct MenuState {
     /// The model line under the cursor when the sheet's menu opened: its view and the body that
     /// drew it, which Hide in This View leaves out of that view (#22107).
     pub drawing_line: Option<(u64, solidcraft_engine::drawing_view::Shown)>,
+    /// The automatic centre mark or line a right-click on the sheet landed on (#34859).
+    pub auto_mark: Option<solidcraft_engine::drawing_scene::AutoMarkState>,
     /// The title block text cell under the cursor when the sheet's menu opened: its sheet, its name
     /// and whether it shows a logo, for Logo... and Remove Logo (#19031).
     pub(crate) title_cell: Option<(u64, String, bool)>,
@@ -1264,6 +1266,13 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
     let mut v = Vec::new();
     let drawing = app.session.drawing("drawing.inspect").ok();
     let chosen = crate::drawing_workspace::selected_objects(app);
+    // An automatic centre mark or line under the right-click is hidden from its view (#34859).
+    if let Some(mark) = &app.menu.auto_mark {
+        let label = if mark.line { tr!(app, "ui.drawing_auto_mark.hide_line") } else { tr!(app, "ui.drawing_auto_mark.hide_mark") };
+        let at = json!({"view": encode(mark.view), "reference": crate::drawing_sheet_page::auto_marks::reference(mark)});
+        v.push(act(HIDE_AUTO_MARK, &label, "eye").with(at).key("Del"));
+        v.push(Item::sep());
+    }
     if let ([one], Some(drawing)) = (&chosen[..], drawing) {
         let object = json!({"object": encode(*one)});
         if drawing.view(*one).is_some() {
@@ -1282,6 +1291,10 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
                     act("ui.drawingHideBody", "Hide in This View", "eye")
                         .with(json!({"view": encode(*view), "path": shown.path, "body": shown.body})),
                 );
+            }
+            // The automatic centre marks and lines hidden from the view come back together.
+            if drawing.view(*one).and_then(|view| view.centre_marks.as_ref()).is_some_and(|rule| !rule.exclude.is_empty()) {
+                v.push(act(SHOW_HIDDEN_AUTO_MARKS, &tr!(app, "ui.drawing_auto_mark.show_hidden"), "eye").with(json!({"view": encode(*one)})));
             }
             for (copy, id, label) in [(false, MOVE_TO_SHEET, "Move View to Sheet"), (true, COPY_TO_SHEET, "Copy View to Sheet")] {
                 let mut flyout = cmd(app, id, label);
@@ -1333,6 +1346,10 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
 }
 
 pub(crate) const MOVE_TO_SHEET: &str = "drawing.view.move_to_sheet";
+/// The sheet menu's Hide Center Mark (or Line) for an automatic one (#34859).
+pub(crate) const HIDE_AUTO_MARK: &str = "ui.drawingHideAutoMark";
+/// A view's menu's Show Hidden Center Marks.
+pub(crate) const SHOW_HIDDEN_AUTO_MARKS: &str = "ui.drawingShowHiddenAutoMarks";
 pub(crate) const TITLE_LOGO: &str = "ui.drawingTitleLogo";
 pub(crate) const TITLE_LOGO_REMOVE: &str = "ui.drawingTitleLogoRemove";
 
@@ -3604,10 +3621,16 @@ pub fn open(app: &mut SolveApp, at: Pos2, held: crate::tool_modifiers::Held) {
             Some(Sel::Drawing { object, .. }) => app.session.drawing("drawing.inspect").is_ok_and(|drawing| drawing.view(*object).is_some()),
             _ => false,
         };
-        let line = if over_view { crate::drawing_sheet_page::line_under(app, at) } else { None };
+        // An automatic centre mark or line under the pointer is picked on its own: the menu is its.
+        let mark = if over_view { crate::drawing_sheet_page::auto_mark_under(app, at) } else { None };
+        let line = if over_view && mark.is_none() { crate::drawing_sheet_page::line_under(app, at) } else { None };
         let cell = title_cell_under(app, at);
-        open_on_sheet(app, at, held, under);
+        if let Some(mark) = &mark {
+            crate::drawing_sheet_page::auto_marks::pick(app, mark.clone());
+        }
+        open_on_sheet(app, at, held, if mark.is_some() { None } else { under });
         app.menu.drawing_line = line;
+        app.menu.auto_mark = mark;
         app.menu.title_cell = cell;
         return;
     }
@@ -3728,6 +3751,7 @@ pub(crate) fn open_on_sheet(app: &mut SolveApp, at: Pos2, held: crate::tool_modi
     app.menu.profile_sketch = None;
     app.menu.plane = None;
     app.menu.drawing_line = None;
+    app.menu.auto_mark = None;
     app.menu.title_cell = None;
     crate::select_other::close(app);
     if let Some(sel) = under {

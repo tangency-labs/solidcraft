@@ -7355,6 +7355,81 @@ fn right_click_on_a_line_hides_its_body_in_that_view() {
     h.call("ui.menu", json!({"close": true}));
 }
 
+/// The automatic centre marks and lines sheet `Sheet 1` draws now, as `drawing.scene` lists them.
+fn auto_marks_drawn(h: &mut Harness) -> Vec<Value> {
+    let scene = h.app.run("drawing.scene", json!({"sheet": "Sheet 1"})).unwrap();
+    scene["auto_marks"].as_array().cloned().unwrap_or_default()
+}
+
+/// An automatic centre line can be picked on the sheet and hidden (#34859): a click picks it
+/// alone, not its view; Delete hides it in one undo step, and so does the right-click menu's Hide
+/// Center Line; the view's menu brings it back with Show Hidden Center Marks, in one more.
+#[test]
+fn an_automatic_centre_line_is_picked_hidden_and_shown_again() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 80, "base": [0, 0, 0], "axis": "X", "body_name": "Shaft"})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let made = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:1", "position_mm": [200, 150]})).unwrap();
+    let view = made["view"].as_str().unwrap().to_owned();
+    h.app.run("drawing.auto_center_mark.set", json!({"view": view, "enabled": true})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    let drawn = auto_marks_drawn(&mut h);
+    assert_eq!(drawn.len(), 1, "the shaft's one centre line: {drawn:?}");
+    assert_eq!(drawn[0]["line"], true);
+    let (min, max) = (&drawn[0]["bounds_mm"]["min"], &drawn[0]["bounds_mm"]["max"]);
+    let middle = |i: usize| (min[i].as_f64().unwrap() + max[i].as_f64().unwrap()) / 2.0;
+    let on_line = on_screen(middle(0), middle(1));
+
+    // A click on the line picks it, and the view is not selected.
+    h.step(&json!({"click": on_line})).unwrap();
+    h.frames(2);
+    assert!(auto_marks::picked(&h.app).is_some_and(|mark| mark.line), "the line is picked");
+    assert!(h.app.session.selection.is_empty(), "{:?}", h.app.session.selection);
+    let undo = h.app.session.undo.len();
+    h.step(&json!({"key": "Delete"})).unwrap();
+    settle(&mut h);
+    assert!(auto_marks_drawn(&mut h).is_empty(), "Delete hides the line");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "in one undo step");
+    assert!(auto_marks::picked(&h.app).is_none());
+
+    // The view's menu brings it back.
+    h.step(&json!({"click": on_screen(middle(0), middle(1) + 6.0), "button": "right"})).unwrap();
+    h.frames(3);
+    let rows = menu_labels(&h);
+    assert!(rows.iter().any(|row| row == "Show Hidden Center Marks"), "{rows:?}");
+    crate::context_menu::pick(&mut h.app, "Show Hidden Center Marks").unwrap();
+    settle(&mut h);
+    assert_eq!(auto_marks_drawn(&mut h).len(), 1, "the line is back");
+    assert_eq!(h.app.session.undo.len(), undo + 2);
+
+    // A right-click on the line is its own menu, whose Hide Center Line hides it; Undo shows it again.
+    h.step(&json!({"click": on_line, "button": "right"})).unwrap();
+    h.frames(3);
+    let rows = menu_labels(&h);
+    assert_eq!(rows.first().map(String::as_str), Some("Hide Center Line"), "{rows:?}");
+    assert!(!rows.iter().any(|row| row == "Edit View"), "the view is not picked: {rows:?}");
+    crate::context_menu::pick(&mut h.app, "Hide Center Line").unwrap();
+    settle(&mut h);
+    assert!(auto_marks_drawn(&mut h).is_empty());
+    crate::context_menu::pick(&mut h.app, "Undo").unwrap();
+    settle(&mut h);
+    assert_eq!(auto_marks_drawn(&mut h).len(), 1, "Undo draws the line again");
+
+    // Escape lets go of a picked line; a click on the view picks the view, not the line.
+    h.step(&json!({"click": on_line})).unwrap();
+    h.frames(2);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(2);
+    assert!(auto_marks::picked(&h.app).is_none(), "Escape lets go");
+    h.step(&json!({"click": on_screen(middle(0), middle(1) + 6.0)})).unwrap();
+    h.frames(2);
+    assert!(auto_marks::picked(&h.app).is_none());
+    assert_eq!(h.app.session.selection.len(), 1, "the view: {:?}", h.app.session.selection);
+}
+
 /// Edit View keeps a body that a view leaves out on its own when it is the only body of its
 /// component: unticking another body and Apply leaves both out, each on its own, and `hide` stays
 /// as it was.
