@@ -105,6 +105,8 @@ const PORTED: &[&str] = &[
     "make_sphere",
     "shell",
     "offset_faces",
+    "offset_sheet",
+    "offset_sheet_joined",
     "transform_face",
     "split_faces",
     "extend_sheet",
@@ -711,6 +713,20 @@ fn call_with_copy(
             let (picked, order) = faces(&mut s, &p["faces"])?;
             let d = p["distance"].as_f64().ok_or_else(|| bad("distance"))?;
             let r = offset::offset_faces(&s.body, &order, &picked, d);
+            in_place(Slot { order: None, ..s }, r)
+        }
+        // A sheet's faces moved together, under the contract SolidCraft's adapter gives them
+        // (`crates/smlib/src/core/offset.rs`): each face on its own, or (#32027) joined across
+        // the sharp edges they share.
+        "offset_sheet" | "offset_sheet_joined" => {
+            let s = copy_for_edit(&first()?)?;
+            let d = p["distance"].as_f64().ok_or_else(|| bad("distance"))?;
+            let closed = solidcore_ops::Contract::Closed;
+            let r = if op == "offset_sheet" {
+                offset::offset_sheet_with(&s.body, d, closed)
+            } else {
+                offset::offset_sheet_joined(&s.body, d, closed)
+            };
             in_place(Slot { order: None, ..s }, r)
         }
         "transform_face" => {
