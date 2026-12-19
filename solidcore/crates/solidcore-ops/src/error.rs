@@ -150,7 +150,8 @@ pub enum Error {
     WallFolds {
         /// The largest wall that works.
         largest: Option<f64>,
-        /// A point of the face where the fold is proved, when the kernel names one.
+        /// The point of the face where it curves with the radius `largest` (the offset folds
+        /// there), when the kernel names one.
         at: Option<[f64; 3]>,
     },
     /// The kernel cannot build this exactly yet (a variable radius that is zero inside its

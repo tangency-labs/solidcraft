@@ -85,6 +85,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
             crate::dialogs_surface::Surf::Revolve { .. } => "surface.revolve",
             crate::dialogs_surface::Surf::Sweep(_) => "surface.sweep",
             crate::dialogs_surface::Surf::OffsetCurve(_) => "surface.offset_curve",
+            crate::dialogs_surface::Surf::Helix(_) => "sketch.helix",
             crate::dialogs_surface::Surf::Midsurface(_) => "surface.midsurface",
             crate::dialogs_surface::Surf::Loft { .. } => "surface.loft",
             crate::dialogs_surface::Surf::Blend { .. } => "surface.blend",
@@ -2156,9 +2157,10 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
             }
             // The whole surface body cuts with more surface bodies, picked several at once (#13303),
             // as does a surface body picked whole as the tool.
-            let body_tool = d.inputs.get(1).and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Body { .. }));
+            let body_tool =
+                d.inputs.get(1).and_then(|inp| inp.items.first()).is_some_and(|sel| matches!(sel, Sel::Body { .. } | Sel::Feature { .. }));
             let bodies = (face_tool && *sheet == 2) || body_tool;
-            d.mode_drafts.pick(&mut d.inputs, &mut d.active, SPLIT_TOOL_BODIES, BODIES, bodies);
+            d.mode_drafts.pick(&mut d.inputs, &mut d.active, SPLIT_TOOL_BODIES, selection::BODY_OR_FEATURE, bodies);
             if let Some(inp) = d.inputs.iter_mut().find(|inp| inp.label == SPLIT_TOOL_BODIES) {
                 inp.multi = true;
             }

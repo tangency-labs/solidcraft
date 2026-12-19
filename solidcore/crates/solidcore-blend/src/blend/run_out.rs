@@ -649,20 +649,31 @@ impl RunOut {
     /// The kernel's errors reading the edges of the result.
     pub fn stopped_extent(&self, k: &Kernel, b: &Brep) -> Result<Option<[f64; 2]>> {
         let along = self.x.cross(self.y);
-        let mut stops = self.stops;
+        let mut spans = Vec::new();
         for e in b.edge_list().to_vec() {
-            let Some([a, z]) = line_span(k, b, e, self.origin, along, self.tolerance)? else {
-                continue;
-            };
-            for stop in &mut stops {
-                if let Some(Stop { keep: [u, v], .. }) = *stop {
-                    if a <= u + self.tolerance && z >= v - self.tolerance {
-                        *stop = None;
-                    }
-                }
+            if let Some(span) = line_span(k, b, e, self.origin, along, self.tolerance)? {
+                spans.push(span);
             }
         }
-        let [lo, hi] = stops;
+        // A cut may insert vertices without removing any of the edge. Walk
+        // the pieces in line order. Only the original ends get the tolerance:
+        // consecutive pieces share a vertex, so no interior gap is bridged.
+        spans.sort_unstable_by(|a, b| a[0].total_cmp(&b[0]));
+        let lost = |stop: &Stop| {
+            let [u, v] = stop.keep;
+            let mut through = u + self.tolerance;
+            for &[a, z] in &spans {
+                if a > through {
+                    break;
+                }
+                if z >= v - self.tolerance {
+                    return false;
+                }
+                through = through.max(z);
+            }
+            true
+        };
+        let [lo, hi] = self.stops.map(|stop| stop.filter(lost));
         Ok(if lo.is_none() && hi.is_none() {
             None
         } else {
