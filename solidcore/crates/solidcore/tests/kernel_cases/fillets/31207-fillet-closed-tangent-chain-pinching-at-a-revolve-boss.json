@@ -1,0 +1,105 @@
+{
+  "area": "fillets",
+  "bodies": {
+    "b37": {
+      "keeping_splines": false,
+      "trusted": true
+    }
+  },
+  "calls": [
+    {
+      "inputs": [
+        "b37"
+      ],
+      "op": "copy",
+      "outputs": [
+        "b41"
+      ],
+      "params": {}
+    },
+    {
+      "inputs": [
+        "b41"
+      ],
+      "op": "tagged",
+      "outputs": [
+        "b42"
+      ],
+      "params": {
+        "operand": 0
+      }
+    },
+    {
+      "inputs": [
+        "b42"
+      ],
+      "op": "blend_dropping",
+      "params": {
+        "edges": {
+          "kind": "edge",
+          "picked": [
+            {
+              "at": [],
+              "index": 8
+            },
+            {
+              "at": [],
+              "index": 7
+            },
+            {
+              "at": [],
+              "index": 6
+            },
+            {
+              "at": [],
+              "index": 11
+            },
+            {
+              "at": [],
+              "index": 10
+            }
+          ]
+        },
+        "kind": "round",
+        "sizes": [
+          0.5,
+          0.5,
+          0.5,
+          0.5,
+          0.5
+        ],
+        "turn": "mitre_first"
+      },
+      "outputs": [
+        "b43"
+      ]
+    }
+  ],
+  "case": "31207-fillet-closed-tangent-chain-pinching-at-a-revolve-boss",
+  "expected": {
+    "body_count": 1,
+    "method": "The seam is concave (the boss's torus reaches x = 6.5, outside the x = 5 face whose outward normal is +x), so the round adds material, and at the pinch the faces are tangent, so its section r^2 (cot(alpha/2) - (pi - alpha)/2) goes to 0 there and the round closes to a point. 20 of the operand's 60 faces are rational splines, so neither the operand's volume nor the round's has a closed form, and the case asks no volume. blend_dropping rounds every picked edge or refuses, so one closed valid solid, written and read back valid, is the five edges rounded through the pinch, where the corner was refused. body_count 1",
+    "outcome": "solid",
+    "source": "invariants",
+    "sources": [
+      "tangency-labs/solidcraft#31207"
+    ],
+    "valid_after_reimport": true,
+    "what": "#31207: an R0.5 round with tangent chain on along the seam where a revolved boss (its side a torus, tube radius 2) is joined onto a body whose side is the plane x = 5 running tangentially into a half cylinder R5 about the y axis at z = 25. The chain is closed: torus | cylinder, torus | plane, the long torus | plane edge, torus | plane, torus | cylinder. At the top of the boss, (2.9396, 0, 29.0446), the two torus | cylinder edges meet at a vertex of five edges, the torus's seam and two smooth cylinder | cylinder edges being the other three. The faces are tangent there, so the round closes to a point (a pinch). It was refused as a corner of a kind no blend builds."
+  },
+  "expressible": true,
+  "operation_expressible": true,
+  "records": "31207-fillet-closed-tangent-chain-pinching-at-a-revolve-boss.bodies.json.gz",
+  "result": [
+    {
+      "body": "part",
+      "made": "b43"
+    }
+  ],
+  "sources": [
+    "tangency-labs/solidcraft#31207"
+  ],
+  "ungraded": [],
+  "what": "#31207: an R0.5 round with tangent chain on along the seam where a revolved boss (its side a torus, tube radius 2) is joined onto a body whose side is the plane x = 5 running tangentially into a half cylinder R5 about the y axis at z = 25. The chain is closed: torus | cylinder, torus | plane, the long torus | plane edge, torus | plane, torus | cylinder. At the top of the boss, (2.9396, 0, 29.0446), the two torus | cylinder edges meet at a vertex of five edges, the torus's seam and two smooth cylinder | cylinder edges being the other three. The faces are tangent there, so the round closes to a point (a pinch). It was refused as a corner of a kind no blend builds.",
+  "why_not": []
+}

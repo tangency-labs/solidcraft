@@ -307,6 +307,7 @@ pub struct Panel<'a> {
     pub id: egui::Id,
     pub anchor: egui::Pos2,
     pub viewport: egui::Rect,
+    pub height_bottom: Option<f32>,
     pub side: crate::frame::Side,
     pub frame: egui::Frame,
     pub width: f32,
@@ -745,6 +746,7 @@ impl<'a> Panel<'a> {
             id,
             anchor,
             viewport,
+            height_bottom: None,
             side,
             frame,
             width: Tokens::get().form_card_width,
@@ -765,6 +767,17 @@ impl<'a> Panel<'a> {
         self
     }
 
+    /// The card's height ends here, if that leaves room for its header and footer.
+    pub fn height_bottom(mut self, bottom: Option<f32>) -> Self {
+        self.height_bottom = bottom.filter(|b| b.is_finite());
+        self
+    }
+
+    fn height_limit(&self, ctx: &egui::Context) -> f32 {
+        let bottom = self.viewport.bottom();
+        self.height_bottom.filter(|b| b - self.bounded_anchor(ctx).y >= self.chrome(ctx)).map_or(bottom, |b| b.min(bottom))
+    }
+
     /// A newly opened manager starts at its first section. Later frames retain user scrolling.
     pub fn reset_scroll(mut self, reset: bool) -> Self {
         self.reset_scroll = reset;
@@ -781,6 +794,20 @@ impl<'a> Panel<'a> {
     pub fn grow_label(mut self, key: egui::Id) -> Self {
         self.grow_key = Some(key);
         self
+    }
+
+    /// Where a card with [`Self::grow_label`] publishes the card width its row of footer actions
+    /// needs in the current language (0 when it has no such row), for the host to widen it to.
+    pub fn actions_width_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("actions_width")
+    }
+
+    /// Where a card with [`Self::grow_label`] publishes how much wider it must be for its
+    /// dropdowns to show their longest choice in full (negative: how much it could lose), each
+    /// frame they are drawn. The host that wants the card to widen for them takes the value
+    /// (removes it) before it opens the card, and adds it to the growth it gave last (#30979).
+    pub fn choice_shortfall_key(grow_key: egui::Id) -> egui::Id {
+        grow_key.with("choice_shortfall")
     }
 
     /// The footer's primary and closing actions when they are not OK and Cancel. An empty `ok`
@@ -811,6 +838,13 @@ impl<'a> Panel<'a> {
         self
     }
 
+    /// How much taller the card with this `id` wanted to be on the last frame than it was: the
+    /// part of its body that scrolled out of sight. A card placed by its bottom edge is placed for
+    /// its whole height.
+    pub fn wanted_height(ctx: &egui::Context, id: egui::Id) -> f32 {
+        ctx.data(|d| d.get_temp::<f32>(id.with("body_wants"))).filter(|h| h.is_finite()).unwrap_or(0.0)
+    }
+
     /// The scrolling body's height on the last frame, for a card the user resizes.
     pub fn last_body_height(&self, ctx: &egui::Context) -> Option<f32> {
         ctx.data(|d| d.get_temp(self.id.with("body_height")))
@@ -835,9 +869,14 @@ impl<'a> Panel<'a> {
             ),
             crate::frame::Side::Left => within(self.anchor.x, viewport.left(), viewport.right() - width),
         };
-        let t = Tokens::get();
-        let chrome = t.form_header_height + t.form_footer_height + t.form_gap_y * 2.0 + self.frame.total_margin().sum().y + gap;
+        let chrome = self.chrome(ctx);
         egui::pos2(x, self.anchor.y.clamp(viewport.top(), (viewport.bottom() - chrome).max(viewport.top())))
+    }
+
+    fn chrome(&self, ctx: &egui::Context) -> f32 {
+        let t = Tokens::get();
+        let gap = super::Container::new(ctx, super::Surface::Feature).gap();
+        t.form_header_height + t.form_footer_height + t.form_gap_y * 2.0 + self.frame.total_margin().sum().y + gap
     }
 
     /// One positioned frame supplies both the outer surface and its footer corners.
@@ -871,7 +910,7 @@ impl<'a> Panel<'a> {
         let margin = frame.total_margin();
         let width = self.width.min(viewport.width().max(0.0));
         let inner_width = (width - margin.sum().x).max(0.0);
-        let height = (viewport.bottom() - anchor.y - gap).max(0.0);
+        let height = (self.height_limit(ctx) - anchor.y - gap).max(0.0);
         // Place the card by its left edge, worked out from the outer width the window is held to.
         // Pivoting on the right edge subtracts the size egui measured last frame, and at a
         // fractional display scale rounding the left edge to a physical pixel changes the next
@@ -1003,10 +1042,29 @@ impl<'a> Panel<'a> {
                 }
                 None
             };
-            let bottom = self.viewport.bottom()
+            let bottom = self.height_limit(ui.ctx())
                 - super::Container::new(ui.ctx(), super::Surface::Feature).gap()
                 - self.frame.inner_margin.bottomf()
                 - self.frame.stroke.width;
+            if let Some(key) = self.grow_key {
+                // Translated Cancel, Apply and Done wider than the card (#29323): the card width
+                // their one row needs is published beside the label growth, and the host widens
+                // the card to it. A card with its own left control or a pinned Apply keeps its width.
+                let needed = if top.is_none() && !pinned && left.is_none() {
+                    let chrome = (self.width - ui.available_width()).max(0.0);
+                    super::actions::footer_row_width(ui, self.ok, self.cancel, heading.apply_label) + chrome
+                } else {
+                    0.0
+                };
+                let key = Self::actions_width_key(key);
+                let previous = ui.ctx().data(|d| d.get_temp::<f32>(key)).unwrap_or(0.0);
+                // Only a change the host acts on draws the frame again: a row that fits the card
+                // as it is asks for no second pass.
+                if (needed.max(self.width) - previous.max(self.width)).abs() > 0.5 {
+                    ui.ctx().request_discard("dialog actions width");
+                }
+                ui.ctx().data_mut(|d| d.insert_temp(key, needed));
+            }
             let footer_height = if top.is_some() { 0.0 } else { t.form_footer_height };
             let diagram_height = diagram.as_ref().map_or(0.0, |(height, _)| *height);
             let gaps = if pinned { 2.0 } else { 1.0 };
@@ -1018,6 +1076,7 @@ impl<'a> Panel<'a> {
             let fields_rect = egui::Rect::from_min_size(ui.cursor().min, vec2(ui.available_width(), fields_height));
             let state = if collapsed.as_deref().copied().unwrap_or(false) {
                 solidcraft_ui_registry::publish_count("dialog:body:content_height", 0.0);
+                ui.ctx().data_mut(|d| d.insert_temp(self.id.with("body_wants"), 0.0_f32));
                 ComputeStatus { text: None, busy: disabled, applying: disabled }
             } else {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(fields_rect), |ui| {
@@ -1050,6 +1109,13 @@ impl<'a> Panel<'a> {
                         if self.body_height.is_none() { scroll.inner_rect.height().min(scroll.content_size.y) } else { scroll.inner_rect.height() };
                     ui.ctx().data_mut(|d| {
                         d.insert_temp(self.id.with("body_height"), shown);
+                        // Only what the room cut off: a body held to a set height or row count
+                        // hides the rest by design.
+                        let cap = match self.body_height {
+                            Some(height) => height,
+                            None => self.body_rows.map_or(f32::INFINITY, |rows| rows * t.control_height + t.space_12 * 2.0),
+                        };
+                        d.insert_temp(self.id.with("body_wants"), (scroll.content_size.y.min(cap) - shown).max(0.0));
                         let scrolls = scroll.content_size.y > scroll.inner_rect.height() + 0.5;
                         d.insert_temp(self.id.with("body_scrollbar"), scrolls.then_some(scroll.inner_rect));
                     });
@@ -1574,16 +1640,16 @@ impl<'a> Window<'a> {
         });
         if let Some(shown) = &shown {
             solidcraft_ui_registry::publish_rect("dialog:window", shown.response.rect);
-            if let Some(before) = before.filter(|state| state.pivot_pos.is_some() && state.size.is_some()) {
-                // `Area::end` re-derived the response around the old centre with the new size;
-                // the card itself drew from the top-left it had, and that is the corner to keep.
-                let rect = shown.response.rect;
-                let top_left = if before.size == Some(rect.size()) { rect.min } else { before.left_top_pos() };
-                if let Some(mut state) = egui::containers::AreaState::load(ctx, self.id) {
-                    state.set_left_top_pos(top_left);
-                    let layer = shown.response.layer_id;
-                    ctx.memory_mut(|mem| mem.areas_mut().set_state(layer, state));
-                }
+            if let Some(before) = before.filter(|state| state.pivot_pos.is_some() && state.size.is_some())
+                && let Some(mut state) = egui::containers::AreaState::load(ctx, self.id)
+            {
+                // Area::begin constrained the window and snapped its corner to a pixel.
+                // Area::end kept that pivot but replaced the size. Recover the painted
+                // corner with the previous size so a resize keeps the snap (#33158).
+                let drawn = egui::containers::AreaState { size: before.size, ..state };
+                state.set_left_top_pos(drawn.left_top_pos());
+                let layer = shown.response.layer_id;
+                ctx.memory_mut(|mem| mem.areas_mut().set_state(layer, state));
             }
         }
         shown.and_then(|r| r.inner).unwrap_or((false, super::Action::None))

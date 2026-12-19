@@ -712,7 +712,7 @@ impl<'de> Visitor<'de> for AppearanceFacesSeed<'_> {
             }
             if raw.get().contains("certificate") || raw.get().contains("\\u") {
                 let val = from_str_bounded(raw.get(), MAX_SMALL_VALUE_BYTES)
-                    .map_err(|_| fail::<A::Error>(self.error, DocError::Invalid("invalid certified face appearance".into())))?;
+                    .map_err(|e| fail::<A::Error>(self.error, DocError::Invalid(format!("unreadable face appearance: {e}"))))?;
                 if let Err(err) = crate::config::validate_face_appearance_value(&val) {
                     return Err(fail(self.error, err));
                 }
@@ -971,6 +971,7 @@ fn validate_profile_slice(s: &str) -> Result<()> {
         && !s.contains("sided_curves")
         && !s.contains("sides")
         && !s.contains("mixed")
+        && !s.contains("drawn_material")
         && !s.contains("\\u")
     {
         return Ok(());
@@ -1620,7 +1621,7 @@ impl<'de> Visitor<'de> for CurveItemSeed<'_, 'de> {
                         }
                     }
                 }
-                "spline_handle_of" | "spline_control_polygon_of" => {
+                "spline_handle_of" | "spline_control_polygon_of" | "cut_from" => {
                     let raw = map.next_value::<&'de RawValue>()?;
                     if let Err(err) = check_numbers_str(raw.get(), "design", 6) {
                         return Err(fail(self.error, err));
@@ -2927,6 +2928,13 @@ fn validate_selection(s: &str, in_mixed: bool) -> Result<()> {
                         }
                     }
                 }
+                // What a feature left without `profiles` takes (#33362): the type alone, and never a
+                // pick of a mixed list, which names one profile.
+                Some("drawn_material") => {
+                    if self.1 || other_key || profiles.is_some() || associations.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
+                        return Err(fail(self.0, invalid_offset_ref()));
+                    }
+                }
                 Some("offset_boundaries") => {
                     if other_key || profiles.is_some() || links.is_some() || loops.is_some() || sides.is_some() {
                         return Err(fail(self.0, invalid_offset_ref()));
@@ -3196,7 +3204,7 @@ fn validate_whole_profiles_str(s: &str) -> Result<()> {
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> std::result::Result<Vec<Vec<String>>, A::Error> {
             let mut holes = Vec::new();
             while let Some(raw) = seq.next_element::<&'de RawValue>()? {
-                if holes.len() >= 128 {
+                if holes.len() >= crate::profile_refs::MAX_MODEL_WHOLE_HOLES {
                     return Err(de::Error::custom("too many holes"));
                 }
                 let hole = parse_whole_loop(raw.get(), self.total).map_err(|_| de::Error::custom("invalid hole"))?;
@@ -3894,7 +3902,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
-        inserted: bool,
+        made_component: Option<u64>,
         #[serde(default)]
         link_faces: Vec<Vec<String>>,
         #[serde(default)]
@@ -3925,13 +3933,18 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                name_kept_by: None,
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
                 pattern_names_in_order: w.pattern_names_in_order,
-                inserted: w.inserted,
+                made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
                 touching: w.touching,
+                keep_removed: false,
+                kept_names: Vec::new(),
+                requested_kept_names: Vec::new(),
+                split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 kind: crate::FeatureKind::Sketch { plane: w.plane, sketch: w.sketch },
             }
@@ -3975,7 +3988,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
-        inserted: bool,
+        made_component: Option<u64>,
         #[serde(default)]
         link_faces: Vec<Vec<String>>,
         #[serde(default)]
@@ -4014,13 +4027,18 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                name_kept_by: None,
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
                 pattern_names_in_order: w.pattern_names_in_order,
-                inserted: w.inserted,
+                made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
                 touching: w.touching,
+                keep_removed: false,
+                kept_names: Vec::new(),
+                requested_kept_names: Vec::new(),
+                split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 kind: crate::FeatureKind::Import {
                     file: w.file,
@@ -4071,7 +4089,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         #[serde(default)]
         pattern_names_in_order: bool,
         #[serde(default)]
-        inserted: bool,
+        made_component: Option<u64>,
         #[serde(default)]
         link_faces: Vec<Vec<String>>,
         #[serde(default)]
@@ -4102,13 +4120,18 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
                 shell_piece_order: w.shell_piece_order,
                 kernel_piece_order: w.kernel_piece_order,
                 least_face_piece_order: w.least_face_piece_order,
+                name_kept_by: None,
                 section_face_order: w.section_face_order,
                 plate_face_history: false,
                 pattern_names_in_order: w.pattern_names_in_order,
-                inserted: w.inserted,
+                made_component: w.made_component,
                 link_faces: w.link_faces,
                 link_threads: w.link_threads,
                 touching: w.touching,
+                keep_removed: false,
+                kept_names: Vec::new(),
+                requested_kept_names: Vec::new(),
+                split_names: Vec::new(),
                 profile_frame: w.profile_frame,
                 kind: crate::FeatureKind::MeshImport { file: w.file, meshes: w.meshes },
             }

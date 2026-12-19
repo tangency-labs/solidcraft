@@ -99,6 +99,10 @@ pub struct RibParams {
     /// short). False: both sides follow samples of the curves, as ribs saved before it keep.
     #[serde(default)]
     pub whole_curves: Option<bool>,
+    /// True: the wall grows to both sides of the curves (with `direction: normal`, to both sides
+    /// of the sketch plane), each to the next face or `depth`. Default: false, one side.
+    #[serde(default)]
+    pub symmetric: Option<bool>,
     /// What the join makes of pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
@@ -177,7 +181,7 @@ fn remove_bodies_schema(_: &mut SchemaGenerator) -> Schema {
 }
 
 fn bodies_required(schema: &mut Schema) {
-    require(schema, "bodies");
+    schema.insert("anyOf".into(), json!([{"required": ["bodies"]}, {"required": ["body_features"]}]));
 }
 
 /// Remove bodies from the design, from this point in the timeline on. One undo step.
@@ -188,6 +192,9 @@ pub struct RemoveParams {
     #[serde(default, deserialize_with = "remove_bodies")]
     #[schemars(schema_with = "remove_bodies_schema")]
     pub bodies: Option<NameList>,
+    /// Upstream features whose live created bodies are removed.
+    #[serde(default)]
+    pub body_features: Option<super::types::FeatureRefList<true>>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -254,8 +261,8 @@ impl JsonSchema for FillCells {
 }
 
 fn tools_and_cells_required(schema: &mut Schema) {
-    require(schema, "tools");
     require(schema, "cells");
+    schema.insert("anyOf".into(), json!([{"required": ["tools"]}, {"required": ["tool_features"]}]));
 }
 
 /// Add a solid made of the cells that tool bodies enclose, each picked by a point inside it, and
@@ -269,6 +276,9 @@ pub struct BoundaryFillParams {
     #[serde(default, deserialize_with = "fill_tools")]
     #[schemars(schema_with = "fill_tools_schema")]
     pub tools: Option<NameList>,
+    /// Upstream features whose live created bodies are used as tool bodies.
+    #[serde(default)]
+    pub tool_features: Option<super::types::FeatureRefList<true>>,
     #[serde(default, deserialize_with = "fill_planes")]
     #[schemars(schema_with = "fill_planes_schema")]
     pub planes: Option<NameList>,
@@ -372,6 +382,10 @@ pub struct CoilParams {
     /// How the coil combines with existing bodies. Default: new.
     #[serde(default)]
     pub operation: Option<OperationParam>,
+    /// A cut only: each body the cut takes material from also gives a new body of that
+    /// material, the first named `body_name` where the command takes one. Default: false.
+    #[serde(default)]
+    pub keep_removed: Option<bool>,
     /// True: as `operation: new_component`. False, in `timeline.redefine`: take the feature out
     /// of the component it started.
     #[serde(default)]
@@ -383,6 +397,9 @@ pub struct CoilParams {
     /// Ignored when `participants` lists bodies.
     #[serde(default)]
     pub targets: Option<StringList>,
+    /// Upstream features whose live created bodies take part in a join, cut or intersect.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
     /// the model rebuilds, hidden or not, without a default of its own: the window's All.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
@@ -411,6 +428,9 @@ pub struct EmbossParams {
     /// The bodies to emboss, by name. With `face`, only these are searched for it.
     #[serde(default)]
     pub targets: Option<NameList>,
+    /// Upstream features whose live created bodies are embossed or debossed.
+    #[serde(default)]
+    pub target_features: Option<super::types::FeatureRefList>,
     /// A world point on the face to emboss: planar, a cylinder wall (either side) or another curved face. A point on
     /// a ring of faces tangent to each other (a side of flats and rounds) stands for the ring: when the profiles lie
     /// on another face of it, that face is taken. Default: inferred when exactly one supported tangent cylinder

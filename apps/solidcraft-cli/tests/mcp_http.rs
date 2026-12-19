@@ -242,6 +242,54 @@ fn cli_mcp_http_rejects_missing_or_wrong_token_and_shares_warm_session_across_cl
 }
 
 #[test]
+fn http_session_designs_preserve_each_clients_model_and_save_path() {
+    let dir = TempDir::new("separate-designs");
+    let info_path = dir.path().join("mcp-info.json");
+    let child = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli"))
+        .args(["mcp", "--headless", "--http-session-designs", "--allow-path"])
+        .arg(dir.path())
+        .args(["--http", "127.0.0.1:0", "--http-info-file"])
+        .arg(&info_path)
+        .env_remove("SOLIDCRAFT_MCP_TOKEN")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut guard = ChildGuard::new(child);
+    let (addr, token, _) = wait_for_info(&info_path, &mut guard);
+    let open = || {
+        let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}});
+        post_mcp(addr, Some(&token), None, &init).header("mcp-session-id").unwrap().to_string()
+    };
+    let run = |session: &str, name: &str, arguments: Value| {
+        let req = json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": name, "arguments": arguments}});
+        let reply = post_mcp(addr, Some(&token), Some(session), &req).json();
+        assert_ne!(reply["result"]["isError"], true, "{reply}");
+        serde_json::from_str::<Value>(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+    };
+    let make_box = |session: &str, length: u32| {
+        run(session, "execute", json!({"command":"solid.box","params":{"length":length,"width":20,"height":30}}));
+    };
+    let first = open();
+    make_box(&first, 10);
+    let a = dir.path().join("a.sc");
+    run(&first, "execute", json!({"command":"file.save_as","params":{"path":a}}));
+    let second = open();
+    assert_eq!(run(&second, "measure", json!({}))["body_count"], 0);
+    make_box(&second, 20);
+    let b = dir.path().join("b.sc");
+    run(&second, "execute", json!({"command":"file.save_as","params":{"path":b}}));
+    for (client, path, volume) in [(&first, a, 6000.0), (&second, b, 12000.0)] {
+        let measured = run(client, "measure", json!({}));
+        assert_eq!(measured["body_count"], 1);
+        assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - volume).abs() < 1e-4);
+        let saved = run(client, "execute", json!({"command":"file.save","params":{}}));
+        assert_eq!(saved["path"], path.to_string_lossy().as_ref(), "{saved}");
+        assert!(path.is_file());
+    }
+}
+
+#[test]
 fn cli_mcp_http_accepts_token_file_and_env_var() {
     let dir = TempDir::new("token");
 

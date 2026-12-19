@@ -13,6 +13,7 @@
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::selection::SelectionExt as _;
 use crate::tool_form::Field;
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
@@ -51,7 +52,7 @@ pub fn kind(mode: usize, doc: &solidcraft_engine::doc::Document) -> Kind {
 
 /// The selection inputs of a move type (what moves first: bodies or components, see [`object`]).
 pub fn inputs(mode: usize) -> Vec<SelInput> {
-    let mut v = vec![SelInput::new("Selection", BODIES, true)];
+    let mut v = vec![SelInput::new("Selection", crate::selection::BODY_OR_FEATURE, true)];
     match mode {
         FREE => v.push(SelInput::new("Pivot", POINTS, false)),
         ROTATE => v.push(SelInput::new("Axis", AXIS_PICKS, false)),
@@ -160,7 +161,7 @@ fn one_kind(app: &SolveApp, d: &mut Dialog) {
     let unset = !d.extra.contains_key("object");
     let picks = items(d, 0);
     let components = picks.iter().any(|s| matches!(s, Sel::Occurrence { .. }));
-    let bodies = picks.iter().any(|s| matches!(s, Sel::Body { .. }));
+    let bodies = picks.iter().any(|s| matches!(s, Sel::Body { .. } | Sel::Feature { .. }));
     match (components, bodies) {
         (true, false) => set_object(d, OBJECT_COMPONENTS),
         (false, true) => set_object(d, OBJECT_BODIES),
@@ -216,6 +217,7 @@ pub(crate) fn admit(s: &solidcraft_engine::Session, d: &mut Dialog, sel: Sel) ->
             Some(Sel::Occurrence { path })
         }
         Sel::Body { name } if components => crate::dialogs::occurrence_path_of_body(s, &name).map(|path| Sel::Occurrence { path }),
+        Sel::Feature { .. } if components => None,
         other => Some(other),
     }
 }
@@ -262,6 +264,13 @@ fn to_bodies(app: &SolveApp, d: &mut Dialog) {
     let Some(input) = d.inputs.first_mut() else { return };
     let mut out: Vec<Sel> = Vec::new();
     for s in &input.items {
+        if let Sel::Feature { id } = s {
+            let feat = Sel::Feature { id: *id };
+            if !out.contains(&feat) {
+                out.push(feat);
+            }
+            continue;
+        }
         let names = match s {
             Sel::Body { name } => vec![name.clone()],
             Sel::Occurrence { path } => app.session.occurrence_bodies(path, true).unwrap_or_default(),
@@ -359,9 +368,16 @@ fn on_moved(moved: &[String], s: &Sel) -> bool {
 /// (the bodies its placement shows, as a Browser row lists them).
 fn bodies_of(app: &SolveApp, d: &Dialog) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let st = match d.editing {
+        Some((eid, _)) => app.session.model.state_before(eid),
+        None => crate::open_meshing::session_world(&app.session),
+    };
     for sel in items(d, 0) {
         let names = match sel {
             Sel::Body { name } => vec![name.clone()],
+            Sel::Feature { id } if app.session.doc.feature(*id).is_some_and(|f| !f.suppressed) => {
+                st.feature_body_names(*id).into_iter().map(str::to_string).collect()
+            }
             Sel::Occurrence { path } => app.session.occurrence_bodies(path, true).unwrap_or_default(),
             _ => Vec::new(),
         };
@@ -918,10 +934,12 @@ fn is_grounded(app: &SolveApp, id: u64) -> bool {
 }
 
 /// Expand floating joint chains so moving or previewing any member carries its free connected group.
+/// A grounded component carries the parts joined to it the same way (`carried_group`), so the
+/// preview and a move left for Capture Position take them along, not only the captured result.
 fn expanded_placements(app: &SolveApp, places: &[Vec<u64>]) -> Vec<Vec<u64>> {
     let mut expanded: Vec<Vec<u64>> = Vec::new();
     for path in places {
-        let group = app.session.drag_group(path).unwrap_or_else(|_| vec![path.clone()]);
+        let group = app.session.carried_group(path).unwrap_or_else(|_| vec![path.clone()]);
         for member in group {
             if let Some(&occ) = member.last()
                 && !expanded.iter().any(|p| p.last() == Some(&occ))
@@ -1057,7 +1075,19 @@ fn targets(app: &SolveApp, d: &Dialog) -> (Vec<String>, Vec<Vec<u64>>) {
         if d.editing.is_none() {
             return (items(d, 0).body_names(), Vec::new());
         }
-        return (bodies_of(app, d), Vec::new());
+        // Keep explicit `Sel::Body` picks and expand `Sel::Occurrence` (if any), without expanding
+        // `Sel::Feature` into static body names — dynamic features stay in `body_features`.
+        let mut out = items(d, 0).body_names();
+        for sel in items(d, 0) {
+            if let Sel::Occurrence { path } = sel {
+                for name in app.session.occurrence_bodies(path, true).unwrap_or_default() {
+                    if !out.contains(&name) {
+                        out.push(name);
+                    }
+                }
+            }
+        }
+        return (out, Vec::new());
     }
     let components = items(d, 0)
         .iter()
@@ -1069,11 +1099,15 @@ fn targets(app: &SolveApp, d: &Dialog) -> (Vec<String>, Vec<Vec<u64>>) {
     (items(d, 0).body_names(), components)
 }
 
-/// The solid.move parameters that name what the move moves (`bodies`, and `occurrences` when
-/// there are components to copy).
+/// The solid.move parameters that name what the move moves (`bodies`, `body_features`, and
+/// `occurrences` when there are components to copy).
 fn targets_json(app: &SolveApp, d: &Dialog) -> Value {
     let (bodies, components) = targets(app, d);
+    let body_features = crate::dialogs::sel_feature_ids(items(d, 0));
     let mut p = json!({ "bodies": bodies });
+    if !body_features.is_empty() {
+        p["body_features"] = json!(body_features);
+    }
     if !components.is_empty() {
         p["occurrences"] = json!(components);
     }
@@ -1159,9 +1193,15 @@ fn sel_point(app: &SolveApp, d: &Dialog, s: Option<&Sel>) -> Option<Vec3> {
             let state = crate::open_meshing::session_world(&app.session);
             solidcraft_engine::doc::construct::sketch_point_position(&state, sketch, point)
         }
-        Sel::ConstructionPoint { name } => solidcraft_engine::view::construction_points(&app.session)
+        // A component's origin is no construction feature: its key names the placement (#32392).
+        // The origin of a component being moved goes with the move made so far.
+        Sel::ConstructionPoint { name, feature: None } if app.session.origin_point(name).is_some() => {
+            let moved = solidcraft_engine::origins::datum(name).is_some_and(|o| placements(d).iter().any(|m| o.path.starts_with(m)));
+            app.session.origin_point(name).map(|p| carried(d, moved, p))
+        }
+        Sel::ConstructionPoint { name, feature } => solidcraft_engine::view::construction_points(&app.session)
             .into_iter()
-            .find_map(|(_, candidate, point)| (candidate == *name).then_some(point)),
+            .find_map(|(f, candidate, point)| feature.map_or(candidate == *name, |id| f == id).then_some(point)),
         _ => None,
     }
 }
@@ -1322,12 +1362,14 @@ pub fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
     } else {
         let keep = keeps_axes(app, d);
         let bodies = names(&p);
-        // An edited Move keeps the lists it was saved with while its bodies and the option are
-        // unchanged, so confirming it as it is replays the same constructions.
+        let body_features = feature_ids(&p);
         // An edited Move keeps the lists it was saved with while its bodies are unchanged: the
         // constructions it leaves behind whatever the option says, and those it carries while
         // the option stays as it was, so confirming it as it is replays the same constructions.
-        let saved = d.extra.get("saved_axes").filter(|s| s.get("bodies").is_some_and(|b| *b == json!(bodies)));
+        let saved = d.extra.get("saved_axes").filter(|s| {
+            s.get("bodies").is_some_and(|b| *b == json!(bodies))
+                && s.get("body_features").map_or(body_features.is_empty(), |bf| *bf == json!(body_features))
+        });
         let list = |key: &str| saved.and_then(|s| s.get(key)).filter(|l| l.as_array().is_some_and(|a| !a.is_empty())).cloned();
         if let Some(leave) = list("leave") {
             p["leave"] = leave;
@@ -1338,7 +1380,8 @@ pub fn params(app: &SolveApp, d: &Dialog) -> Result<Value, String> {
                 p["carry"] = carry;
             }
         } else if keep {
-            let through = axes_through(app, d.editing.map(|(id, _)| id), &bodies);
+            let all_bodies = bodies_of(app, d);
+            let through = axes_through(app, d.editing.map(|(id, _)| id), &all_bodies);
             if !through.is_empty() {
                 p["carry"] = json!(through);
             }
@@ -1352,10 +1395,15 @@ fn names(p: &Value) -> Vec<String> {
     p.get("bodies").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()
 }
 
-/// Whether Keep Axes With Body is ticked. It starts ticked in Creative Mode and unticked
-/// otherwise, so an ordinary Move moves what it always did.
-pub(crate) fn keeps_axes(app: &SolveApp, d: &Dialog) -> bool {
-    d.extra.get("keep_axes").and_then(Value::as_bool).unwrap_or_else(|| crate::creative_mode::on(app))
+/// The feature ids a solid.move parameter set lists.
+fn feature_ids(p: &Value) -> Vec<u64> {
+    p.get("body_features").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect()
+}
+
+/// Whether Keep Axes With Body is ticked. It starts unticked, so an ordinary Move moves what it
+/// always did.
+pub(crate) fn keeps_axes(_app: &SolveApp, d: &Dialog) -> bool {
+    d.extra.get("keep_axes").and_then(Value::as_bool).unwrap_or(false)
 }
 
 /// The construction axes held only by fixed points (a Center Pole) whose line runs through one
@@ -1384,19 +1432,14 @@ pub(crate) fn axes_through(app: &SolveApp, editing: Option<u64>, bodies: &[Strin
     through
 }
 
-/// Whether the construction axis `feature` is a Center Pole: drawn through two fixed points (or
-/// the origin), or square to a body's face through a fixed point on it, as Creative Mode's face
-/// pole is. A Move takes neither along unless it is carried; an axis from a point of a body out to
-/// a fixed point (a tether) is neither, and stays.
+/// Whether the construction axis `feature` is drawn through two fixed points (or the origin), so
+/// nothing a Move does takes it along unless it is carried.
 fn fixed_points_axis(app: &SolveApp, feature: u64) -> bool {
-    use solidcraft_engine::doc::FeatureKind::ConstructionAxis;
     use solidcraft_engine::doc::construct::{AxisDef, GeoRef};
     let fixed = |g: &GeoRef| matches!(g, GeoRef::Point { .. } | GeoRef::Origin);
-    app.session.doc.feature(feature).is_some_and(|f| match &f.kind {
-        ConstructionAxis { def: AxisDef::TwoPoints { a, b } } => fixed(a) && fixed(b),
-        ConstructionAxis { def: AxisDef::NormalToFace { face: GeoRef::Face { .. }, point } } => fixed(point),
-        _ => false,
-    })
+    app.session.doc.feature(feature).is_some_and(
+        |f| matches!(&f.kind, solidcraft_engine::doc::FeatureKind::ConstructionAxis { def: AxisDef::TwoPoints { a, b }, .. } if fixed(a) && fixed(b)),
+    )
 }
 
 /// The current type's move, or what it still needs picked.
@@ -1451,7 +1494,7 @@ fn with_transform(mut p: Value, m: &Mat) -> Value {
 fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
     let Kind::Move { mode, x, y, z, rx, ry, rz, angle } = &d.kind else { return Err("not a move".into()) };
     let (bodies, components) = targets(app, d);
-    if bodies.is_empty() && components.is_empty() && placements(d).is_empty() {
+    if bodies.is_empty() && components.is_empty() && placements(d).is_empty() && crate::dialogs::sel_feature_ids(items(d, 0)).is_empty() {
         return Err("select bodies first".into());
     }
     let need_point = |i: usize, what: &str| sel_point(app, d, items(d, i).first()).ok_or(format!("select {what} first"));
@@ -1551,7 +1594,7 @@ fn step(app: &SolveApp, d: &Dialog) -> Result<Step, String> {
 }
 
 /// An axis line: origin axes and sketch lines, a straight or circular body edge, or a cylinder,
-/// cone or torus face (`dialogs::axis_of`), or a straight edge of a body where it was modelled;
+/// cone or torus face (`dialogs::picked_axis`), or a straight edge of a body where it was modelled;
 /// on a moved body, where the earlier types' move puts it.
 fn axis_line(app: &SolveApp, d: &Dialog, s: &Sel) -> Option<(Vec3, Vec3)> {
     let (o, a) = modelled_axis(app, s)?;
@@ -1571,7 +1614,7 @@ fn turn_about(s: &Sel) -> Option<Value> {
 }
 
 fn modelled_axis(app: &SolveApp, s: &Sel) -> Option<(Vec3, Vec3)> {
-    if let Some(a) = crate::dialogs::axis_of(app, s) {
+    if let Some(a) = crate::dialogs::picked_axis(app, s) {
         return Some(a);
     }
     let Sel::Edge { body, index, .. } = s else { return None };
@@ -1688,6 +1731,7 @@ fn fields(d: &Dialog) -> &'static [usize] {
     match &d.kind {
         Kind::Move { mode: FREE, .. } => &[0, 1, 2, 3, 4, 5],
         Kind::Move { mode: TRANSLATE | POINT_TO_POSITION, .. } => &[0, 1, 2],
+        Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }) if crate::sketch_move_ui::enabled(&d.extra) => &[0, 1, 2, 3, 4, 5],
         Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { three_d: true, .. }) => &[0, 1, 2, 5],
         Kind::SketchModify(crate::sketch_modify_ui::Mod::Move { .. }) => &[0, 1, 5],
         _ => &[0],
@@ -1704,18 +1748,25 @@ pub fn step_value_field(d: &mut Dialog, step: i64) {
 
 /// Show the value `handle` drives in the box: the distance along an arrow, the angle of a ring
 /// (#4776). A plane square or the ball moves along two or three axes and leaves it as it is.
-pub fn show_handle_value(d: &mut Dialog, handle: crate::gizmo::Handle) {
+/// Whether the box now shows the handle's value.
+pub fn show_handle_value(d: &mut Dialog, handle: crate::gizmo::Handle) -> bool {
+    let Some(field) = handle_value_field(d, handle) else { return false };
+    d.extra.insert("value_field".into(), json!(field));
+    true
+}
+
+/// The value `handle` drives on its own, as [`value_field`] numbers them, if the type has it: the
+/// distance along an arrow, the angle of a ring. A plane square or the ball drives none.
+pub fn handle_value_field(d: &Dialog, handle: crate::gizmo::Handle) -> Option<usize> {
     let field = match handle {
         crate::gizmo::Handle::Axis(i) => i.min(2),
         crate::gizmo::Handle::Ring(i) => 3 + i.min(2),
-        _ => return,
+        _ => return None,
     };
-    if fields(d).contains(&field) {
-        d.extra.insert("value_field".into(), json!(field));
-    }
+    fields(d).contains(&field).then_some(field)
 }
 
-pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
+pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag, grid_ctx: solidcraft_engine::view::GridDrawContext) {
     let move_constraint = constraint(app, d);
     if !move_constraint.allows_values() {
         return;
@@ -1725,6 +1776,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
         let Kind::Move { x, y, z, rx, ry, rz, .. } = &d.kind else { return };
         let v = [len(app, x), len(app, y), len(app, z), ang(app, rx), ang(app, ry), ang(app, rz)].map(|r| r.unwrap_or(0.0));
         d.extra.insert("drag0".into(), json!(v));
+        d.extra.insert("drag0_fields".into(), json!([x, y, z]));
     };
     if g.started || !d.extra.contains_key("drag0") {
         snapshot(d);
@@ -1745,21 +1797,37 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
     // Once the ring has turned, a drag back to where it started is a real zero.
     let turning = d.extra.contains_key("ring_set");
     let v0: [f64; 6] = d.extra.get("drag0").and_then(|v| serde_json::from_value(v.clone()).ok()).unwrap_or_default();
+    let f0: Option<[String; 3]> = d.extra.get("drag0_fields").and_then(|v| serde_json::from_value(v.clone()).ok());
+    let fmt_drag = |mm: f64| {
+        if crate::tool_modifiers::manipulator_free() {
+            crate::length_input::model(&app.session.doc, mm)
+        } else {
+            crate::canvas::format_len_triad_drag(
+                &app.session.doc,
+                mm,
+                crate::canvas::snap_step(app.cam.half_height(), grid_ctx),
+                app.preferences.length_decimals,
+            )
+        }
+    };
     let Kind::Move { x, y, z, rx, ry, rz, .. } = &mut d.kind else { return };
     match (g.change, &move_constraint) {
         (Change::Translate(t), MoveConstraint::SingleJoint(j)) => {
             let proj = |axis: Vec3| t.x * axis.x + t.y * axis.y + t.z * axis.z;
-            if let Some(idx) = j.free_translate[0] {
-                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, v0[0] + proj(j.frame[0]));
-                *x = crate::length_input::model(&app.session.doc, d_val);
-            }
-            if let Some(idx) = j.free_translate[1] {
-                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, v0[1] + proj(j.frame[1]));
-                *y = crate::length_input::model(&app.session.doc, d_val);
-            }
-            if let Some(idx) = j.free_translate[2] {
-                let d_val = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, v0[2] + proj(j.frame[2]));
-                *z = crate::length_input::model(&app.session.doc, d_val);
+            for (i, (slot, free)) in [x, y, z].into_iter().zip(j.free_translate).enumerate() {
+                let Some(idx) = free else { continue };
+                let delta = proj(j.frame[i]);
+                if !crate::canvas::handle_moves_axis(g.handle, i) || delta == 0.0 {
+                    if let Some(orig) = f0.as_ref().map(|f| &f[i])
+                        && slot != orig
+                    {
+                        slot.clone_from(orig);
+                    }
+                    continue;
+                }
+                let requested = v0[i] + delta;
+                let clamped = clamp_single_joint_delta(&j.base_values, &j.limits, j.as_b, idx, requested);
+                *slot = if clamped != requested { crate::length_input::model(&app.session.doc, clamped) } else { fmt_drag(clamped) };
             }
         }
         (Change::Rotate { axis, angle }, MoveConstraint::SingleJoint(j)) => {
@@ -1773,9 +1841,17 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
             }
         }
         (Change::Translate(t), _) => {
-            *x = crate::length_input::model(&app.session.doc, v0[0] + t.x);
-            *y = crate::length_input::model(&app.session.doc, v0[1] + t.y);
-            *z = crate::length_input::model(&app.session.doc, v0[2] + t.z);
+            for (i, (slot, delta)) in [x, y, z].into_iter().zip([t.x, t.y, t.z]).enumerate() {
+                if !crate::canvas::handle_moves_axis(g.handle, i) || delta == 0.0 {
+                    if let Some(orig) = f0.as_ref().map(|f| &f[i])
+                        && slot != orig
+                    {
+                        slot.clone_from(orig);
+                    }
+                } else {
+                    *slot = fmt_drag(v0[i] + delta);
+                }
+            }
         }
         (Change::Rotate { axis, angle }, _) => {
             let i = axis.min(2);
@@ -1787,7 +1863,7 @@ pub fn drag(app: &SolveApp, d: &mut Dialog, g: Drag) {
         }
     }
     if g.done {
-        for key in ["drag0", "ring_set"] {
+        for key in ["drag0", "drag0_fields", "ring_set"] {
             d.extra.remove(key);
         }
     }
@@ -1811,12 +1887,12 @@ pub(crate) fn euler_from_axis_angle(axis: Vec3, angle: f64) -> (f64, f64, f64) {
     let axis = axis.normalized().unwrap_or(Vec3::Z);
     let m = gizmo::rotation(axis, angle);
     // R = Rz(rz) * Ry(ry) * Rx(rx): row 2 is (-sin ry, cos ry sin rx, cos ry cos rx).
-    let ry = (-m[2][0]).clamp(-1.0, 1.0).asin();
+    let ry = (-m[2][0]).clamp(-1.0, 1.0).det_asin();
     if m[2][1].abs() + m[2][2].abs() < 1e-9 {
         // Half a turn about X or Y: only rx + rz shows; keep rz at zero.
-        ((-m[1][2]).atan2(m[1][1]), ry, 0.0)
+        ((-m[1][2]).det_atan2(m[1][1]), ry, 0.0)
     } else {
-        (m[2][1].atan2(m[2][2]), ry, m[1][0].atan2(m[0][0]))
+        (m[2][1].det_atan2(m[2][2]), ry, m[1][0].det_atan2(m[0][0]))
     }
 }
 
@@ -1829,7 +1905,19 @@ pub fn for_feature(
     feature: &solidcraft_engine::doc::FeatureKind,
     frame: &solidcraft_engine::doc::Mat,
 ) {
-    let solidcraft_engine::doc::FeatureKind::Move { bodies, translate, rotate_axis, rotate_about, origin, angle, copy, carry, leave, .. } = feature
+    let solidcraft_engine::doc::FeatureKind::Move {
+        bodies,
+        body_features,
+        translate,
+        rotate_axis,
+        rotate_about,
+        origin,
+        angle,
+        copy,
+        carry,
+        leave,
+        ..
+    } = feature
     else {
         return;
     };
@@ -1850,8 +1938,9 @@ pub fn for_feature(
         .iter()
         .all(|e| solidcraft_engine::doc::expr::references(e).is_empty() && doc.eval(e, ValueKind::Length).is_ok_and(|v| v.abs() < 1e-12));
     // The edge or face a turn was picked about (#17974), kept as saved. In a placed component the
-    // dialog works in world space while the reference stays as saved, so it is not carried there.
-    let about = rotate_about.as_ref().filter(|_| solidcraft_engine::doc::is_identity(frame)).and_then(|g| serde_json::to_value(g).ok());
+    // dialog shows the pivot and axis in world space while the reference stays as saved: the
+    // command finds it in the component's own frame, as it saved it.
+    let about = rotate_about.as_ref().and_then(|g| serde_json::to_value(g).ok());
     // A move that only translates reopens in Translate, whichever type made it: the move keeps no
     // type, and Free Move would show the same values beside angles it doesn't have.
     let mode = if angle.is_some() && (world.is_none() || about.is_some()) && still {
@@ -1908,7 +1997,7 @@ pub fn for_feature(
     d.kind = k;
     d.inputs = inputs(mode);
     if let Some(inp) = d.inputs.first_mut() {
-        inp.items = bodies.iter().map(|n| Sel::Body { name: n.to_string() }).collect();
+        inp.items = crate::dialogs::body_and_feature_sels(bodies, body_features);
     }
     if *copy {
         d.extra.insert("copy".into(), json!(true));
@@ -1917,7 +2006,13 @@ pub fn for_feature(
     d.extra.insert("keep_axes".into(), json!(!carry.is_empty()));
     d.extra.insert(
         "saved_axes".into(),
-        json!({"keep": !carry.is_empty(), "bodies": bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>(), "carry": carry, "leave": leave}),
+        json!({
+            "keep": !carry.is_empty(),
+            "bodies": bodies.iter().map(|b| b.to_string()).collect::<Vec<_>>(),
+            "body_features": body_features.iter().map(|id| id.0).collect::<Vec<_>>(),
+            "carry": carry,
+            "leave": leave,
+        }),
     );
 }
 

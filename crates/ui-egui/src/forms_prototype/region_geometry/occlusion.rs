@@ -658,8 +658,7 @@ impl Snapshot {
         charge(budget, 1)?;
         let (o, d) = self.proj.ray(p);
         let (near, _) = self.proj.ray(p + egui::vec2(2.0, 0.0));
-        let Some(visibility) = solidcraft_kernel::services::forms_view_queries::visibility(point, o, d, near, self.fit, self.proj.cam.fov > 0.0)
-        else {
+        let Some(visibility) = solidcraft_kernel::form_maths::visibility(point, o, d, near, self.fit, self.proj.cam.fov > 0.0) else {
             return Ok(false);
         };
         if !visibility.own_surface_visible(self.own_hit(p, budget)?) {
@@ -669,7 +668,7 @@ impl Snapshot {
         for source in self.sources.iter().skip(1) {
             charge(budget, 1)?;
             if let Some((hit, _)) = source.index.raycast_bounded(&source.mesh, origin, direction, budget).map_err(str::to_owned)?
-                && solidcraft_kernel::services::forms_view_queries::occludes(origin, depth, hit)
+                && solidcraft_kernel::form_maths::occludes(origin, depth, hit)
             {
                 return Ok(false);
             }
@@ -1872,6 +1871,7 @@ fn covered(bounds: Bounds, polygons: &[Polygon], budget: &mut usize) -> Result<b
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cad_geom::det::DetMath;
     use solidcraft_engine::geom::MeshGeom as _;
     fn projection(perspective: bool) -> Proj {
         let cam = solidcraft_viewport::Camera {
@@ -2586,7 +2586,7 @@ mod tests {
             .into_iter()
             .map(|step| {
                 let angle = std::f64::consts::TAU * f64::from(step) / 5.0;
-                let (y, x) = angle.sin_cos();
+                let (y, x) = angle.det_sin_cos();
                 Vertex { id: vertex_key(0, Vec3::new(x, -2.0, y)), point: [I::at(x), I::at(y)], world: Vec3::new(x, -2.0, y) }
             })
             .collect();

@@ -303,6 +303,14 @@ impl Product {
                         pressed: (*control == crate::ui_kit::HistoryTransport::Play).then_some(app.timeline_playback.is_some()),
                     }
                 })
+                // No header button: a row of the History list's ⋯ menu (T-7454).
+                .chain((self == Self::History && crate::timeline::history_is_list(app)).then(|| RuntimeAction {
+                    id: ControlId(SKETCH_CONTENTS.into()),
+                    label: tr!("prefs.history_sketch_contents").into(),
+                    enabled: true,
+                    disabled_reason: None,
+                    pressed: Some(app.preferences.history_sketch_contents),
+                }))
                 .chain(
                     self.header_actions()
                         .into_iter()
@@ -545,7 +553,7 @@ impl ProductionState {
             panels: Product::all_map(|product| PanelSnapshot {
                 product,
                 available: product.available(app),
-                fills: product == Product::Browser && crate::browser::holds_compact_history(app),
+                fills: panel_fills(app, product),
                 presentation: product.presentation(app),
                 extent: None,
             }),
@@ -695,10 +703,17 @@ pub(crate) fn refresh_production(app: &crate::SolveApp) -> PanelResult<()> {
     }
     for panel in &mut snapshot.panels {
         panel.available = panel.product.available(app);
-        panel.fills = panel.product == Product::Browser && crate::browser::holds_compact_history(app);
+        panel.fills = panel_fills(app, panel.product);
         panel.presentation = panel.product.presentation(app);
     }
     Ok(())
+}
+
+pub(super) fn document_stale(app: &crate::SolveApp) -> bool {
+    app.panel_runtime
+        .as_ref()
+        .and_then(|integration| integration.production.as_ref())
+        .is_some_and(|state| state.0.try_borrow().is_ok_and(|snapshot| snapshot.document.0 != app.session.document_id))
 }
 
 pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult<()> {
@@ -724,7 +739,10 @@ pub(crate) fn drain_production_actions(app: &mut crate::SolveApp) -> PanelResult
         }
         match action.product {
             Product::History | Product::Timeline2d => {
-                if [TIMELINE_EXPAND, TIMELINE_COLLAPSE].contains(&action.action.0.as_str()) {
+                if action.action.0 == SKETCH_CONTENTS {
+                    let on = !app.preferences.history_sketch_contents;
+                    crate::prefs::set(app, &json!({ "history_sketch_contents": on })).map_err(|reason| error(Rule::Availability, reason))?;
+                } else if [TIMELINE_EXPAND, TIMELINE_COLLAPSE].contains(&action.action.0.as_str()) {
                     set_timeline_tall(app, action.action.0 == TIMELINE_EXPAND)?;
                 } else if let Some(control) = crate::ui_kit::HistoryTransport::WITH_PLAY.into_iter().find(|control| control.id() == action.action.0) {
                     crate::timeline::run_transport(app, control);
@@ -1287,6 +1305,8 @@ pub(crate) const TIMELINE_EXPAND: &str = "timeline-expand";
 pub(crate) const TIMELINE_COLLAPSE: &str = "timeline-collapse";
 /// The 2D Timeline's header button that opens its options.
 pub(crate) const TIMELINE_SETTINGS: &str = "settings";
+/// The side History's ⋯ menu row that lists sketches' projections under them (T-7454).
+pub(crate) const SKETCH_CONTENTS: &str = "sketch-contents";
 
 /// The bottom History as a one-row strip: a 28-point chip and six-point inset on each side, plus the
 /// shared content slot's own symmetric two-point inset.
@@ -1668,6 +1688,24 @@ impl PanelController for ProductionController {
         snapshot.actions.push_back(QueuedAction { document, product: self.product, action: action.clone() });
         Ok(())
     }
+}
+
+/// Whether a product's panel fills its side column: the Browser while it holds compact history, the
+/// Parts library while it is docked at the left or right. Floating or in a window, the library keeps
+/// sizing to its content.
+fn panel_fills(app: &crate::SolveApp, product: Product) -> bool {
+    match product {
+        Product::Browser => crate::browser::holds_compact_history(app),
+        Product::PartsLibrary => parts_library_at_side(app),
+        _ => false,
+    }
+}
+
+/// Read from the runtime's committed layout, not the host frame being built, so a frame never depends on
+/// itself. A move into a side column fills it from the next frame: one frame of content height.
+fn parts_library_at_side(app: &crate::SolveApp) -> bool {
+    let Ok(instance) = solidcraft_engine::panels::InstanceId::new("parts-library") else { return false };
+    app.panel_runtime().is_some_and(|runtime| runtime.layout().layout().containing(&instance).is_ok_and(|section| section.location.zone().side()))
 }
 
 #[derive(Debug)]

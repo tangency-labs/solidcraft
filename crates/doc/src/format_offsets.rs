@@ -128,10 +128,19 @@ mod tests {
         assert!(whole_profile_selection_from_value(&json!({"type":"whole_boundaries","profiles":[{"outer":script,"holes":[]}]})).is_ok());
         let oversized = (0..=MAX_WHOLE_LOOP_CURVES).map(|index| format!("c{index}")).collect::<Vec<_>>();
         assert!(whole_profile_selection_from_value(&json!({"type":"whole_boundaries","profiles":[{"outer":oversized,"holes":[]}]})).is_err());
-        let too_many_holes = (0..129).map(|index| vec![format!("hole{index:03}")]).collect::<Vec<_>>();
-        assert!(
-            whole_profile_selection_from_value(&json!({"type":"whole_boundaries","profiles":[{"outer":["outer"],"holes":too_many_holes}]})).is_err()
-        );
+        // A profile is read with as many holes as a pick of it may name (#18759), in a pick given
+        // by itself and in a design. One hole more is refused.
+        use crate::profile_refs::MAX_MODEL_WHOLE_HOLES;
+        let holey = |count: usize| {
+            let holes = (0..count).map(|index| vec![format!("hole{index:04}")]).collect::<Vec<_>>();
+            json!({"type":"whole_boundaries","profiles":[{"outer":["outer"],"holes":holes}]})
+        };
+        for count in [129, MAX_MODEL_WHOLE_HOLES] {
+            assert!(whole_profile_selection_from_value(&holey(count)).is_ok(), "{count} holes");
+            assert!(validate_raw(&json!({"features":[{"type":"extrude","profiles":holey(count)}]})).is_ok(), "{count} holes in a design");
+        }
+        assert!(whole_profile_selection_from_value(&holey(MAX_MODEL_WHOLE_HOLES + 1)).is_err());
+        assert!(validate_raw(&json!({"features":[{"type":"extrude","profiles":holey(MAX_MODEL_WHOLE_HOLES + 1)}]})).is_err());
         let full = |profile: usize| {
             let outer = (0..MAX_WHOLE_LOOP_CURVES).map(|curve| format!("p{profile}c{curve}")).collect::<Vec<_>>();
             json!({"outer":outer,"holes":[]})
@@ -344,6 +353,7 @@ mod tests {
                 .add_feature(
                     FeatureKind::Extrude {
                         thin: None,
+                        target_features: Vec::new(),
                         sketch: crate::SketchId(if missing_sketch { 999_999 } else { id }),
                         profiles: ProfileSel::OffsetBoundaries { associations: vec!["deleted-o1".into()] },
                         extent: crate::Extent {
@@ -374,8 +384,10 @@ mod tests {
                             one_sided_direction: None,
                             to_ref: None,
                             from_ref: None,
+                            to2_ref: None,
                             extend_to_face: false,
                             to_snapped_face: false,
+                            to_next: false,
                         },
                         operation: crate::Operation::NewBody,
                         targets: vec![],
@@ -390,5 +402,24 @@ mod tests {
             assert!(model.results.last().unwrap().error.is_some());
             assert!(model.state().bodies.is_empty(), "lost boundary must not select the remaining ordinary circle");
         }
+    }
+
+    /// The default pick (`drawn_material`, #33362) is read as its type alone: with other fields,
+    /// or as a pick of a mixed list, which names one profile, the design is refused as damaged.
+    #[test]
+    fn drawn_material_is_read_as_its_type_alone() {
+        let design = |profiles: Value| json!({"features":[{"type":"extrude","profiles":profiles}]});
+        assert!(validate_raw(&design(json!({"type":"drawn_material"}))).is_ok());
+        for bad in [
+            json!({"type":"drawn_material","loops":[["l1"]]}),
+            json!({"type":"drawn_material","links":["t1"]}),
+            json!({"type":"drawn_material","extra":true}),
+            json!({"type":"mixed","picks":[{"type":"drawn_material"}]}),
+        ] {
+            assert!(validate_raw(&design(bad.clone())).is_err(), "accepted {bad}");
+        }
+        let read: ProfileSel = serde_json::from_value(json!({"type":"drawn_material"})).unwrap();
+        assert_eq!(read, ProfileSel::DrawnMaterial);
+        assert_eq!(serde_json::to_value(&read).unwrap(), json!({"type":"drawn_material"}));
     }
 }

@@ -2,6 +2,7 @@
 //! (#15705), its cross-section a profile laid square to the line (`section_axes`) and run
 //! from one end to the other.
 
+use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1826,7 +1827,8 @@ type AutoBuilt = (Vec<Option<Traced>>, Vec<bool>, Vec<[Option<CutEnd>; 2]>);
 /// end it finishes and the id of the member it fits, `corner_start:<member>:face:<k>` (`corner_end:…`). A piece cut
 /// where tubes cross (`crossed`) keeps what lies past them ([`frame_multi_trim::fit_piece_end`]); with nothing left it has
 /// no body, and `dropped` says so. `coped`: each tool is its member's real shape ([`member_tool`]). Each fit stands off
-/// by its weld gap ([`Fit::gap`], else the frame's `gap`), its tools grown by it.
+/// by its weld gap ([`Fit::gap`], else the frame's `gap`), its tools grown by it. Each member's ends are fitted in
+/// turn, the members side by side; the first fit to fail in `fits`' order is the error.
 fn fit_members(
     segments: &[(String, Vec3, Vec3)],
     regions: &[Region2],
@@ -1849,37 +1851,75 @@ fn fit_members(
     }
     // A point in the section's material (a tube's wall, not its bore).
     let inside = regions.first().map(|r| r.interior_point()).ok_or_else(|| DocError::Invalid("the member profile has no area".into()))?;
+    // Each fit's member's middle, placed here: the fits run on other threads.
+    let middles: Vec<Option<Vec3>> =
+        fits.iter().map(|f| segments.get(f.member).map(|(_, a, b)| placed(f.member, (*a + *b) * 0.5).to_world(inside))).collect();
+    // A fit changes only its own member's body, and its tools come from the cut ends, not from the members: each
+    // member's ends are fitted in turn, the members side by side.
+    let mut members: Vec<usize> = Vec::new();
     for f in fits {
-        if dropped.get(f.member) == Some(&true) {
-            continue;
+        if !members.contains(&f.member) {
+            members.push(f.member);
         }
-        let (id, a, b) = segments.get(f.member).ok_or_else(|| no_member(f.member))?;
-        let (end, toward) = if f.at_start { (*a, *a - *b) } else { (*b, *b - *a) };
-        let middle = placed(f.member, (*a + *b) * 0.5).to_world(inside);
-        let end_role = if f.at_start { "corner_start" } else { "corner_end" };
-        let named: Vec<Traced> = f
-            .against
-            .iter()
-            .filter_map(|&t| {
-                let (body, line) = (tools.get(&(t, gap_of(f).to_bits()))?, &segments.get(t)?.0);
-                let roles = (0..body.face_count()).map(|k| vec![format!("{end_role}:{line}:face:{k}")]).collect();
-                Some(Traced::made(body.clone(), Some(roles)))
-            })
-            .collect();
-        let against: Vec<&Traced> = named.iter().collect();
-        let slot = out.get_mut(f.member).ok_or_else(|| no_member(f.member))?;
-        let member = slot.take().ok_or_else(|| no_member(f.member))?;
-        let crossing = crossed.get(f.member) == Some(&true);
-        let fit = || {
-            if crossing {
-                frame_multi_trim::fit_piece_end(&member, end, toward, middle, &against, gap_of(f), id)
-            } else {
-                frame_multi_trim::fit_end(&member, end, toward, middle, &against, gap_of(f), id).map(Some)
+    }
+    let (made, gone): (&[Option<Traced>], &[bool]) = (&*out, &*dropped);
+    // Member m's body and whether it was dropped once its fits are made, or its first fit that failed (its place in
+    // `fits`) and why.
+    let fit_ends_of = |&m: &usize| -> std::result::Result<(Option<Traced>, Option<bool>), (usize, DocError)> {
+        let mut body = made.get(m).cloned().flatten();
+        let mut is_dropped = gone.get(m).copied();
+        for (i, f) in fits.iter().enumerate().filter(|(_, f)| f.member == m) {
+            if is_dropped == Some(true) {
+                continue;
             }
-        };
-        *slot = fit().or_else(|_| frame_multi_trim::with_exact_reach(fit))?;
-        if let (true, None, Some(d)) = (crossing, slot.as_ref(), dropped.get_mut(f.member)) {
-            *d = true;
+            let (Some((id, a, b)), Some(middle)) = (segments.get(m), middles.get(i).copied().flatten()) else { return Err((i, no_member(m))) };
+            let (end, toward) = if f.at_start { (*a, *a - *b) } else { (*b, *b - *a) };
+            let end_role = if f.at_start { "corner_start" } else { "corner_end" };
+            let named: Vec<Traced> = f
+                .against
+                .iter()
+                .filter_map(|&t| {
+                    let (body, line) = (tools.get(&(t, gap_of(f).to_bits()))?, &segments.get(t)?.0);
+                    let roles = (0..body.face_count()).map(|k| vec![format!("{end_role}:{line}:face:{k}")]).collect();
+                    Some(Traced::made(body.clone(), Some(roles)))
+                })
+                .collect();
+            let against: Vec<&Traced> = named.iter().collect();
+            let member = body.take().ok_or_else(|| (i, no_member(m)))?;
+            let crossing = crossed.get(m) == Some(&true);
+            let fit = || {
+                if crossing {
+                    frame_multi_trim::fit_piece_end(&member, end, toward, middle, &against, gap_of(f), id)
+                } else {
+                    frame_multi_trim::fit_end(&member, end, toward, middle, &against, gap_of(f), id).map(Some)
+                }
+            };
+            body = fit().or_else(|_| frame_multi_trim::with_exact_reach(fit)).map_err(|e| (i, e))?;
+            if let (true, None, Some(d)) = (crossing, body.as_ref(), is_dropped.as_mut()) {
+                *d = true;
+            }
+        }
+        Ok((body, is_dropped))
+    };
+    let fitted = kernel::map_on_threads(&members, FIT_THREADS, fit_ends_of);
+    let mut done = Vec::new();
+    let mut failed: Option<(usize, DocError)> = None;
+    for (&m, result) in members.iter().zip(fitted) {
+        match result.unwrap_or_else(|| Err((usize::MAX, DocError::Invalid(format!("fitting member {m} failed"))))) {
+            Ok(fitted) => done.push((m, fitted)),
+            Err((i, e)) if failed.as_ref().is_none_or(|(first, _)| i < *first) => failed = Some((i, e)),
+            Err(_) => {}
+        }
+    }
+    if let Some((_, e)) = failed {
+        return Err(e);
+    }
+    for (m, (body, gone)) in done {
+        if let Some(slot) = out.get_mut(m) {
+            *slot = body;
+        }
+        if let (Some(d), Some(gone)) = (dropped.get_mut(m), gone) {
+            *d = gone;
         }
     }
     Ok(())
@@ -2356,7 +2396,7 @@ fn placed_profile(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, s
 /// The profile point on the line of a member a Rotate step turns `t` (radians) further (#15070): the profile turns
 /// about `centre`, which stays where it was, so the point on the line moves from `at`.
 pub(super) fn turned_at(at: Vec2, centre: Vec2, t: f64) -> Vec2 {
-    let (c, s) = (t.cos(), t.sin());
+    let (c, s) = (t.det_cos(), t.det_sin());
     let d = centre - at;
     centre - Vec2::new(c * d.x + s * d.y, c * d.y - s * d.x)
 }
