@@ -41,7 +41,7 @@ fn vertical_glyph(p: &egui::Painter, r: egui::Rect, align: usize, ink: egui::Col
 use super::Control;
 use crate::ui_kit::{self, BackingTooltipExt as _};
 
-pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>) -> bool {
+pub(super) fn show(ui: &mut egui::Ui, id: &str, control: Control<'_>, scoped: Option<&str>) -> bool {
     match control {
         Control::Actions { buttons } => {
             ui.horizontal_wrapped(|ui| {
@@ -67,7 +67,7 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             let r = ui_kit::row(ui, label, |ui| {
                 ui_kit::slider(ui, value, 0.0..=f64::from(last), ui_kit::Slider { show_value: false, integer: true, ..Default::default() })
             });
-            *changed = r.changed();
+            *changed = super::adapter::changed(ui.ctx(), id) || r.changed();
             *dragged = r.dragged();
         }
         Control::Keyframes { label, keys, last, now } => {
@@ -158,13 +158,13 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
             ui_kit::row(ui, label, |ui| {
                 let response = ui_kit::slider(ui, value, range, ui_kit::Slider { format, logarithmic, ..Default::default() });
                 crate::panel_runtime::register_content_focus(ui.ctx(), &response);
-                *changed = response.changed();
+                *changed = super::adapter::changed(ui.ctx(), id) || response.changed();
             });
         }
         Control::Scrub { value, range, target, changed } => {
             let response = ui_kit::slider(ui, value, range, ui_kit::Slider { show_value: false, ..Default::default() });
             crate::scenario::publish_handle(target, response.rect.center());
-            *changed = response.changed();
+            *changed = super::adapter::changed(ui.ctx(), id) || response.changed();
         }
 
         Control::MixedIcons { label, options, states, caption, chosen } => {

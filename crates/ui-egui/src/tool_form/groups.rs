@@ -30,10 +30,12 @@ pub(crate) fn block(ui: &mut Ui, key: &str, title_label: &str, first: bool, add:
     let mut body = region(ui, Rect::from_min_max(pos2(left, top + separator + t.space_10), pos2(right, ui.max_rect().bottom())), key);
     let (heading, _) = body.allocate_exact_size(vec2(body.available_width(), t.space_24 - t.space_2), Sense::hover());
     let mut title = region(&mut body, heading.translate(vec2(0.0, t.space_3)), "heading");
-    render(&mut title, [Field::accessory("heading", super::Accessory::GroupHeading(title_label))]);
-    // Headings end 6 points before the body (the parent default gap is 8).
-    body.add_space(-t.space_2);
-    add(&mut body);
+    super::adapter::block(ui.ctx(), key, title_label, || {
+        render(&mut title, [Field::accessory("heading", super::Accessory::GroupHeading(title_label))]);
+        // Headings end 6 points before the body (the parent default gap is 8).
+        body.add_space(-t.space_2);
+        add(&mut body);
+    });
     let bottom = body.min_rect().bottom() + t.space_12;
     let rect = Rect::from_min_max(pos2(ui.max_rect().left(), top), pos2(ui.max_rect().right(), bottom));
     ui.allocate_rect(rect, Sense::hover());
