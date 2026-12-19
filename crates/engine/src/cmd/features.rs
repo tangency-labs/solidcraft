@@ -4266,6 +4266,16 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "give `distance2` or `angle`, not both"));
     }
     let flip = bool_(p, "flip").unwrap_or(false);
+    // How the chamfers close a corner where every edge is chamfered (#14244): a new chamfer is
+    // mitred unless asked, as every chamfer was before the option.
+    let corner = match str_(p, "corner").map(str::to_ascii_lowercase).as_deref() {
+        None | Some("mitre" | "miter") => solidcraft_doc::ChamferCorner::Mitre,
+        Some("chamfer") => solidcraft_doc::ChamferCorner::Chamfer,
+        Some(o) => return Err(bad(cmd, format!("unknown corner `{o}` (mitre or chamfer)"))),
+    };
+    if corner == solidcraft_doc::ChamferCorner::Chamfer && (distance2.is_some() || angle.is_some()) {
+        return Err(bad(cmd, solidcraft_doc::CHAMFER_CORNER_EQUAL_ONLY));
+    }
     add_feature(
         s,
         p,
@@ -4278,6 +4288,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             body: picks.body.map(BodyName::from),
             tangent_chain: bool_(p, "tangent_chain").unwrap_or(true),
             measure: solidcraft_doc::ChamferMeasure::NEW,
+            corner,
         },
     )
 }
