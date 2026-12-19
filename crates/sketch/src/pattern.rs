@@ -501,6 +501,34 @@ impl Sketch {
             self.prune_patterns();
         }
     }
+    /// Point `old` of a pattern (an original's point, a copy's point or a circular centre) is
+    /// now named `new`, as a fillet or chamfer renames the corner it keeps as a virtual sharp
+    /// corner. The point and its pattern relations are unchanged, so the pattern keeps it under
+    /// the new name instead of naming a point that no longer exists (#34813).
+    pub fn rename_pattern_point(&mut self, old: &str, new: &str) {
+        for pattern in &mut self.patterns {
+            for id in &mut pattern.entities {
+                if id == old {
+                    *id = new.to_string();
+                }
+            }
+            if let SketchPatternKind::Circular { center, .. } = &mut pattern.kind
+                && center == old
+            {
+                *center = new.to_string();
+            }
+            for instance in &mut pattern.instances {
+                for (seed, copy) in &mut instance.points {
+                    for id in [seed, copy] {
+                        if id == old {
+                            *id = new.to_string();
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     /// Deleting a seed, instance or relation breaks that pattern's association. Remaining
     /// geometry stays in the sketch, without stale metadata that could resurrect a deletion.
     pub fn prune_patterns(&mut self) {
