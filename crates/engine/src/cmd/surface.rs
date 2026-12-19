@@ -232,7 +232,7 @@ fn patch(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(v)
 }
 
-/// Indices of the sketch's planar 3D loops (#741): `profiles_3d: [0, 2]`, as listed by
+/// Indices of the sketch's closed 3D loops (#741, #34059): `profiles_3d: [0, 2]`, as listed by
 /// `sketch.inspect`.
 fn profiles_3d_param(p: &Value, cmd: &str) -> Result<Vec<usize>> {
     let Some(v) = p.get("profiles_3d") else { return Ok(Vec::new()) };

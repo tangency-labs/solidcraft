@@ -3,12 +3,10 @@
 //!
 //! Each piece of the path (one sketch curve) becomes one edge: its exact spans
 //! ([`crate::point_path::path_segs_by_piece`]) as one clamped B-spline (rational where a span
-//! is, an arc's), the spans joined end to end with knots of full multiplicity between them so
-//! each span keeps its exact shape, or a line where the piece is one. Where a piece's spans are
-//! of different degrees each span is an edge of its own. Neighbouring pieces' ends are snapped to
-//! the corner they share (their midpoint), which moves the curves by half the gap at most; a gap
-//! larger than the fill's own face tolerance is refused, since the face is held to its edges only
-//! that closely. The edges are the wire edges of a record with no faces, and the fill runs on
+//! is, an arc's) joined as a loft section's piece across several spans is, or a line where the
+//! piece is one. Neighbouring pieces' ends are snapped to the corner they share (their midpoint),
+//! which moves the curves by half the gap; a gap over twice the fill's face tolerance is refused,
+//! since the face is held to its edges only that closely. The edges are the wire edges of a record with no faces, and the fill runs on
 //! that record exactly as it runs on a loop of a body's edges (`fill_chain`): the loop's plane
 //! when it lies in one, else the height field over its best-fit plane, else the general fill.
 //! The face and its edges are all new: the result carries no history.
@@ -22,7 +20,7 @@ use crate::body::Body;
 use crate::point_path::PointPath;
 use crate::{KernelError, PathSeg, Result};
 
-/// Most edges a loop of curves may make: as many as a loop of a body's edges may have picks.
+/// Most curves a loop may have: as many as a loop of a body's edges may have picks.
 const MAX_LOOP_EDGES: usize = 10_000;
 
 /// One edge of the loop: a line, or a clamped homogeneous NURBS (`[x·w, y·w, z·w, w]`).
@@ -99,35 +97,41 @@ fn weighted(p: Vec3, w: f64) -> [f64; 4] {
 }
 
 /// One face (or the general fill's patches) filling the closed `path` of 3D sketch curves, its
-/// edges the curves themselves (module docs).
+/// edges the curves themselves, one per piece (module docs).
 ///
 /// # Errors
 /// The path is empty or does not close within the fill's tolerance, a curve cannot be made
-/// exact, or the fill's own refusal (a loop it does not fill yet).
-pub fn patch_path(path: &PointPath) -> Result<Body> {
-    let segs = crate::point_path::path_segs_by_piece(path)?;
-    let mut edges: Vec<Edge> = Vec::new();
-    let mut rest: &[(PathSeg, usize)] = &segs;
-    while let Some(&(_, piece)) = rest.first() {
-        let n = rest.iter().take_while(|(_, p)| *p == piece).count();
-        let (run, after) = rest.split_at(n);
-        edges.extend(piece_edges(run)?);
-        rest = after;
-        if edges.len() > MAX_LOOP_EDGES {
-            return Err(KernelError::Invalid(format!("a patch on curves takes at most {MAX_LOOP_EDGES} pieces of curve")));
+/// exact, the crown is out of range, or the fill's own refusal (a loop it does not fill yet; a
+/// crown on a loop that bounds no height field). `crown` fills the middle of a fitted face as
+/// [`crate::patch_edges_crowned`]'s does; a loop lying in a plane is its plane whatever the crown.
+pub fn patch_path(path: &PointPath, crown: f64) -> Result<Body> {
+    if !(solidcraft_geom::fill::MIN_CROWN..=solidcraft_geom::fill::MAX_CROWN).contains(&crown) {
+        return Err(KernelError::Invalid("a patch's crown must be between -0.9 and 3".into()));
+    }
+    if path.pieces.is_empty() || path.pieces.len() > MAX_LOOP_EDGES {
+        return Err(KernelError::Invalid(format!("a patch on curves needs a closed loop of 1 to {MAX_LOOP_EDGES} curves")));
+    }
+    // The corner before each piece: the middle of the ends meeting there, and how far apart they
+    // are, read off the pieces as drawn (the segments snap a polyline onto the piece before it).
+    let ends = |p: &crate::point_path::PointPiece| {
+        let pts = crate::point_path::piece_points(p);
+        pts.first().copied().zip(pts.last().copied())
+    };
+    let mut corners: Vec<(Vec3, f64)> = Vec::new();
+    let mut before = path.pieces.last().and_then(ends).map(|(_, z)| z);
+    for piece in &path.pieces {
+        let (Some(end), Some((start, last))) = (before, ends(piece)) else { return Err(KernelError::Invalid("a loop curve has no points".into())) };
+        corners.push(((end + start) * 0.5, end.dist(start)));
+        before = Some(last);
+    }
+    let mut runs: Vec<Vec<PathSeg>> = vec![Vec::new(); path.pieces.len()];
+    for (seg, k) in crate::point_path::path_segs_by_piece(path)? {
+        if let Some(run) = runs.get_mut(k) {
+            run.push(seg);
         }
     }
-    if edges.is_empty() {
-        return Err(KernelError::Invalid("a patch needs a closed loop of curves".into()));
-    }
-    // The corner before each edge: the middle of the ends meeting there, and how far apart they are.
-    let mut corners: Vec<(Vec3, f64)> = Vec::new();
-    let mut before = edges.last().and_then(Edge::end);
-    for e in &edges {
-        let (Some(end), Some(start)) = (before, e.start()) else { return Err(KernelError::Invalid("a loop curve has a bad end".into())) };
-        corners.push(((end + start) * 0.5, end.dist(start)));
-        before = e.end();
-    }
+    let edges: Vec<Edge> = runs.iter().map(|run| piece_edge(run)).collect::<Result<_>>()?;
+    let mut edges = edges;
     for (k, e) in edges.iter_mut().enumerate() {
         if let Some(&(c, _)) = corners.get(k) {
             e.set_start(c);
@@ -148,72 +152,42 @@ pub fn patch_path(path: &PointPath) -> Result<Body> {
         record.edges.push(b::Edge { curve, nurbs: None, interval, vertices: [k, next], tolerance: solidcraft_geom::LINEAR_TOL, uses: Vec::new() });
     }
     let carrier = Body::bare(record.clone(), None);
+    // Snapping moves a curve's end by half the gap: up to the face tolerance, the distance the
+    // face is held to its edges anyway, so a gap up to twice it.
     let tol = super::face_tolerance(&carrier);
     let gap = corners.iter().map(|(_, g)| *g).fold(0.0, f64::max);
-    if gap > tol {
+    if gap > 2.0 * tol {
         return Err(KernelError::Invalid(format!(
-            "the loop's curves do not meet end to end: a gap of {gap:.6} mm at a corner (at most {tol:.6} mm)"
+            "the loop's curves do not meet end to end: a gap of {gap:.6} mm at a corner (at most {:.6} mm)",
+            2.0 * tol
         )));
     }
     let chain: Vec<(usize, bool)> = (0..edges.len()).map(|e| (e, true)).collect();
-    Ok(super::fill_chain(&carrier, &record, &chain, 0.0)?.without_history())
+    Ok(super::fill_chain(&carrier, &record, &chain, crown)?.without_history())
 }
 
-/// The edges of one piece's spans: one line, one B-spline of its joined spans, or (spans of
-/// different degrees) an edge per span.
-fn piece_edges(run: &[(PathSeg, usize)]) -> Result<Vec<Edge>> {
-    if let [(PathSeg::Line { a, b }, _)] = run {
-        return Ok(vec![Edge::Line(*a, *b)]);
+/// The edge of one piece's segments: a line, one segment's exact NURBS, or the segments' rational
+/// Bézier pieces joined into the one B-spline they are (raised to one degree,
+/// `solidcore_ops::sweep::join_loft_piece_parts`), as a loft section's piece across several spans
+/// is. Parts of one circle or line are first that curve.
+fn piece_edge(run: &[PathSeg]) -> Result<Edge> {
+    let parts = cad_geom::space_section::one_curve_runs(run);
+    match parts.as_slice() {
+        [] => Err(KernelError::Invalid("a loop curve has no length".into())),
+        [PathSeg::Line { a, b }] => Ok(Edge::Line(*a, *b)),
+        [one] => Ok(Edge::Nurbs(crate::loft_rails::path_seg_nurbs(one)?)),
+        _ => {
+            let bad = || KernelError::Invalid("a loop curve's pieces do not join into one curve".into());
+            let mut pieces: Vec<Vec<[f64; 4]>> = Vec::new();
+            for part in &parts {
+                let beziers = cad_geom::space_section::span_beziers(part).ok_or_else(bad)?;
+                pieces.extend(beziers.iter().map(|b| b.ctrl().iter().map(|h| [h.x, h.y, h.z, h.w]).collect()));
+            }
+            let joined = solidcore_ops::sweep::join_loft_piece_parts(&pieces).map_err(|_| bad())?;
+            let solidcore_ops::sweep::Curve::Nurbs { degree, points, knots } = joined else { return Err(bad()) };
+            Ok(Edge::Nurbs(CurveN { degree, knots, ctrl: points.iter().map(|q| weighted(Vec3::new(q[0], q[1], q[2]), q[3])).collect() }))
+        }
     }
-    let spans: Vec<CurveN<4>> = run.iter().map(|(s, _)| crate::loft_rails::path_seg_nurbs(s)).collect::<Result<_>>()?;
-    let degree = spans.first().map(|c| c.degree);
-    if spans.iter().any(|c| Some(c.degree) != degree) {
-        return Ok(spans.into_iter().map(Edge::Nurbs).collect());
-    }
-    let mut joined: Option<CurveN<4>> = None;
-    for (k, span) in spans.into_iter().enumerate() {
-        let span = on_unit_span(span, k as f64)?;
-        joined = Some(match joined {
-            None => span,
-            Some(c) => join(c, span)?,
-        });
-    }
-    Ok(joined.map(Edge::Nurbs).into_iter().collect())
-}
-
-/// `c` with its knots mapped affinely onto `[at, at + 1]`.
-fn on_unit_span(mut c: CurveN<4>, at: f64) -> Result<CurveN<4>> {
-    let lo = c.knots.get(c.degree).copied();
-    let hi = c.knots.len().checked_sub(c.degree + 1).and_then(|i| c.knots.get(i).copied());
-    let (Some(lo), Some(hi)) = (lo, hi) else { return Err(KernelError::Failed("patch: a loop span's knots".into())) };
-    if !(hi > lo) {
-        return Err(KernelError::Invalid("a loop curve has a span of no length".into()));
-    }
-    for t in &mut c.knots {
-        *t = at + (*t - lo) / (hi - lo);
-    }
-    Ok(c)
-}
-
-/// The clamped curve `a` followed by the clamped curve `b` of the same degree, `b` starting
-/// where `a` ends in parameter: `a`'s knots but its last, `b`'s after its first `degree + 1`, so
-/// the joint keeps `degree` knots (each span exactly as it was, meeting in a point). `b`'s
-/// weights are scaled so its first equals `a`'s last (scaling all of a rational curve's weights
-/// leaves the curve), and that shared control point is `a`'s last.
-fn join(mut a: CurveN<4>, b: CurveN<4>) -> Result<CurveN<4>> {
-    let bad = || KernelError::Failed("patch: joining a loop curve's spans".into());
-    let (Some(last), Some(first)) = (a.ctrl.last().copied(), b.ctrl.first().copied()) else { return Err(bad()) };
-    if !(first[3] > 0.0) {
-        return Err(bad());
-    }
-    let s = last[3] / first[3];
-    a.knots.pop();
-    a.knots.extend(b.knots.iter().skip(b.degree + 1));
-    a.ctrl.extend(b.ctrl.iter().skip(1).map(|h| [h[0] * s, h[1] * s, h[2] * s, h[3] * s]));
-    if a.knots.len() != a.ctrl.len() + a.degree + 1 {
-        return Err(bad());
-    }
-    Ok(a)
 }
 
 #[cfg(test)]

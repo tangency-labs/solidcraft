@@ -1370,7 +1370,7 @@ fn patch_edges_schema(generator: &mut SchemaGenerator) -> Schema {
     })
 }
 
-/// A patch's `profiles_3d`: 1 to 128 indices of the sketch's planar 3D loops, as listed by
+/// A patch's `profiles_3d`: 1 to 128 indices of the sketch's closed 3D loops, as listed by
 /// `sketch.inspect`, read as `profiles_3d_param` reads it, with its messages.
 fn patch_profiles_3d<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
     let v = Value::deserialize(d)?;

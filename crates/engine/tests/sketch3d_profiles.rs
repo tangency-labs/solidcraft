@@ -144,6 +144,9 @@ fn the_issue_five_curve_loop_patches_with_one_face() {
     assert_eq!(out["bodies"].as_array().unwrap().len(), 1, "{out}");
     let m = run(&mut s, "inspect.measure", json!({}));
     assert_eq!((m["bodies"][0]["faces"].as_u64(), m["bodies"][0]["edges"].as_u64()), (Some(1), Some(5)), "{m}");
+    // Between its lowest and highest corners (z 0 and 4), to the fill's tolerance.
+    let z = |end: &str| m["bodies"][0]["bbox"][end][2].as_f64().unwrap();
+    assert!(z("min") >= -4e-5 && z("max") <= 4.0 + 4e-5, "{m}");
 }
 
 #[test]
@@ -166,4 +169,19 @@ fn a_planar_loop_keeps_its_index_and_a_loop_in_no_plane_follows_it() {
     assert_eq!(out["bodies"].as_array().unwrap().len(), 1, "{out}");
     let err = s.execute("surface.patch", &json!({ "sketch": "A", "profiles_3d": [2] })).unwrap_err();
     assert!(err.to_string().contains("has no 3D profile 2"), "{err}");
+}
+
+#[test]
+fn a_3d_line_hanging_off_the_saddle_leaves_the_loop_as_it_is() {
+    // The saddle and a 3D line from one of its corners away: the loop is still the four lines.
+    let mut s = crate::session();
+    run(&mut s, "sketch.create3d", json!({ "name": "A" }));
+    run(&mut s, "sketch.line3d", json!({ "points": [[0.0, 0.0, 0.0], [20.0, 0.0, 4.0], [20.0, 20.0, 0.0], [0.0, 20.0, 4.0], [0.0, 0.0, 0.0]] }));
+    run(&mut s, "sketch.line3d", json!({ "points": [[20.0, 20.0, 0.0], [30.0, 30.0, 9.0]] }));
+    run(&mut s, "sketch.finish", json!({}));
+    let si = run(&mut s, "sketch.inspect", json!({ "sketch": "A" }));
+    assert_eq!(si["profiles_3d"][0]["curves"].as_array().map(Vec::len), Some(4), "{si}");
+    run(&mut s, "surface.patch", json!({ "sketch": "A", "profiles_3d": [0] }));
+    let m = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!((m["bodies"][0]["faces"].as_u64(), m["bodies"][0]["edges"].as_u64()), (Some(1), Some(4)), "{m}");
 }

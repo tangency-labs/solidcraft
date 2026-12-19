@@ -1,6 +1,7 @@
 //! Tests for the patch on a closed loop of 3D sketch curves (#34059): the issue's saddle and
 //! five-curve loop, drawn splines and an arc kept exact as the face's edges, and the refusals.
 
+use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
@@ -95,7 +96,7 @@ fn edge_ends(body: &Body) -> Vec<[Vec3; 2]> {
 #[test]
 fn the_issue_saddle_fills_with_one_face_on_its_four_lines() {
     let corners = saddle();
-    let made = patch_path(&lines(&corners)).unwrap();
+    let made = patch_path(&lines(&corners), 0.0).unwrap();
     assert_eq!(made.face_count(), 1);
     let r = record(&made);
     assert_eq!(r.edges.len(), 4, "one edge per line");
@@ -121,14 +122,17 @@ fn the_issue_saddle_fills_with_one_face_on_its_four_lines() {
 #[test]
 fn the_issue_five_curve_loop_with_a_side_of_two_curves_fills() {
     let corners = [v(0.0, 0.0, 0.0), v(20.0, 0.0, 4.0), v(25.0, 12.0, 0.0), v(10.0, 22.0, 4.0), v(-4.0, 12.0, 0.0)];
-    let made = patch_path(&lines(&corners)).unwrap();
+    let made = patch_path(&lines(&corners), 0.0).unwrap();
     assert_eq!(made.face_count(), 1);
     assert_eq!(record(&made).edges.len(), 5);
     let ends = edge_ends(&made);
     for c in &corners {
         assert_eq!(ends.iter().filter(|[a, z]| a == c || z == c).count(), 2, "{c:?} joins two edges");
     }
-    assert!(edges_off_surfaces(&made) <= tolerance(&corners));
+    let tol = tolerance(&corners);
+    assert!(edges_off_surfaces(&made) <= tol);
+    let bbox = measure(&made).unwrap().bbox;
+    assert!(bbox.min.z >= -tol && bbox.max.z <= 4.0 + tol, "z {}..{}", bbox.min.z, bbox.max.z);
 }
 
 #[test]
@@ -143,7 +147,7 @@ fn drawn_splines_are_the_faces_edges_exactly() {
     (a[6], c[6]) = (c[0], a[0]);
     let path =
         PointPath { pieces: vec![PointPiece::Spline { fit: a.clone(), reversed: false }, PointPiece::Spline { fit: c.clone(), reversed: false }] };
-    let made = patch_path(&path).unwrap();
+    let made = patch_path(&path, 0.0).unwrap();
     assert_eq!(made.face_count(), 1);
     let r = record(&made);
     assert_eq!(r.edges.len(), 2, "one edge per drawn spline");
@@ -173,7 +177,7 @@ fn an_arc_side_is_kept_as_its_exact_arc() {
     let corners = [v(20.0, 0.0, 0.0), v(20.0, 20.0, 4.0), v(0.0, 20.0, 4.0), v(0.0, 0.0, 0.0)];
     let mut pieces = vec![PointPiece::Spans(vec![arc])];
     pieces.extend(corners.windows(2).map(|w| PointPiece::Polyline(w.to_vec())));
-    let made = patch_path(&PointPath { pieces }).unwrap();
+    let made = patch_path(&PointPath { pieces }, 0.0).unwrap();
     assert_eq!(made.face_count(), 1);
     let r = record(&made);
     let arcs: Vec<&b::Edge> = r.edges.iter().filter(|e| matches!(e.curve, b::Curve::RationalSpline { .. })).collect();
@@ -198,7 +202,92 @@ fn curves_that_do_not_meet_or_no_curves_are_refused() {
     if let Some(PointPiece::Polyline(pts)) = path.pieces.last_mut() {
         pts[1] = v(0.0, 0.001, 0.0);
     }
-    let e = patch_path(&path).unwrap_err().to_string();
+    let e = patch_path(&path, 0.0).unwrap_err().to_string();
     assert!(e.contains("do not meet end to end"), "{e}");
-    assert!(patch_path(&PointPath { pieces: Vec::new() }).is_err());
+    // So does a line that starts 0.001 mm away from where the one before it ends (the segments
+    // would start it where that one ends).
+    let mut path = lines(&saddle());
+    if let Some(PointPiece::Polyline(pts)) = path.pieces.get_mut(2) {
+        pts[0] = v(20.0, 20.0, 0.001);
+    }
+    let e = patch_path(&path, 0.0).unwrap_err().to_string();
+    assert!(e.contains("do not meet end to end"), "{e}");
+    // Ends 2·10⁻⁵ mm apart, as two ends the sketch merges into one corner can be: within twice
+    // the 2.9·10⁻⁵ mm tolerance, so they meet at their middle.
+    let mut path = lines(&saddle());
+    if let Some(PointPiece::Polyline(pts)) = path.pieces.last_mut() {
+        pts[1] = v(0.0, 2e-5, 0.0);
+    }
+    assert_eq!(patch_path(&path, 0.0).unwrap().face_count(), 1);
+    assert!(patch_path(&PointPath { pieces: Vec::new() }, 0.0).is_err());
+}
+
+#[test]
+fn a_crown_fills_the_middle_of_the_fitted_face_and_keeps_its_edges() {
+    let corners = saddle();
+    let plain = patch_path(&lines(&corners), 0.0).unwrap();
+    let full = patch_path(&lines(&corners), 0.25).unwrap();
+    assert_eq!(full.face_count(), 1);
+    let tol = tolerance(&corners);
+    assert!(edges_off_surfaces(&full) <= tol);
+    // The height field gains crown · size · 16·s(1−s)·t(1−t) over its box (`fill_loop`): at the
+    // box's middle the face moves by 0.25 × the box's diagonal. The box is the surface's whole
+    // domain, whose parameters are plane coordinates, the same for both fills.
+    let (ra, rb) = (record(&plain), record(&full));
+    let (sa, sb) = (ExactSurface::new(ra.faces[0].parameters()).unwrap(), ExactSurface::new(rb.faces[0].parameters()).unwrap());
+    let (b::Surface::Spline { u_knots, v_knots, .. } | b::Surface::RationalSpline { u_knots, v_knots, .. }) = ra.faces[0].parameters() else {
+        panic!("a height field is a spline")
+    };
+    let ends = |k: &[f64]| [k[0], k[k.len() - 1]];
+    let ([u0, u1], [v0, v1]) = (ends(u_knots), ends(v_knots));
+    let middle = [(u0 + u1) / 2.0, (v0 + v1) / 2.0];
+    let size = (u1 - u0).det_hypot(v1 - v0);
+    let bump = sa.point(middle).unwrap().dist(sb.point(middle).unwrap());
+    assert!((bump - 0.25 * size).abs() < 1e-6 * size, "the middle moved {bump}, wanted {}", 0.25 * size);
+    for crown in [f64::NAN, 3.01, -0.91] {
+        assert!(patch_path(&lines(&corners), crown).is_err());
+    }
+}
+
+#[test]
+fn a_ring_of_one_closed_curve_fills() {
+    // One closed 3D polyline over the saddle's corners: one edge, closed at its one vertex.
+    let corners = saddle();
+    let mut ring = corners.clone();
+    ring.push(corners[0]);
+    let made = patch_path(&PointPath { pieces: vec![PointPiece::Polyline(ring)] }, 0.0).unwrap();
+    let r = record(&made);
+    assert!(made.face_count() >= 1);
+    // Its edges lie on the ring's four lines: each point of them is on one of the lines.
+    let on_a_line = |p: Vec3| {
+        corners.iter().zip(corners.iter().cycle().skip(1)).any(|(a, b)| {
+            let d = *b - *a;
+            let t = ((p - *a).dot(d) / d.dot(d)).clamp(0.0, 1.0);
+            (*a + d * t).dist(p) < 1e-9
+        })
+    };
+    for e in r.edges.iter().filter(|e| e.uses.len() == 1) {
+        let c = ExactCurve::read(e.parameters()).unwrap();
+        let [t0, t1] = e.interval;
+        for k in 0..=8 {
+            assert!(on_a_line(c.point(t0 + (t1 - t0) * k as f64 / 8.0).unwrap()));
+        }
+    }
+}
+
+#[test]
+fn a_curve_of_a_line_and_an_arc_is_one_edge() {
+    // One linked curve of two spans: a line from (0, 0, 0) to (10, 0, 0) and on it a quarter
+    // circle of radius 10 about (10, 10, 0) to (20, 10, 0); then lines up to (20, 30, 6), across
+    // to (0, 30, 6) and back. Four curves, four edges.
+    let first = vec![
+        PathSeg::Line { a: v(0.0, 0.0, 0.0), b: v(10.0, 0.0, 0.0) },
+        PathSeg::Arc { a: v(10.0, 0.0, 0.0), center: v(10.0, 10.0, 0.0), axis: v(0.0, 0.0, 1.0), angle: std::f64::consts::FRAC_PI_2 },
+    ];
+    let rest = [v(20.0, 10.0, 0.0), v(20.0, 30.0, 6.0), v(0.0, 30.0, 6.0), v(0.0, 0.0, 0.0)];
+    let mut pieces = vec![PointPiece::Spans(first)];
+    pieces.extend(rest.windows(2).map(|w| PointPiece::Polyline(w.to_vec())));
+    let made = patch_path(&PointPath { pieces }, 0.0).unwrap();
+    assert_eq!(made.face_count(), 1);
+    assert_eq!(record(&made).edges.len(), 4, "the line and the arc are one edge");
 }

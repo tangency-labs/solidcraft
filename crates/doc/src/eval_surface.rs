@@ -134,7 +134,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     made.push(match ss.profiles_3d.get(i) {
                         Some(p) => kernel::patch_region(&p.plane, &p.region)?,
                         // Past the planar loops, the loops that lie in no plane (#34059).
-                        None => spatial_loop_patch(ss, i - ss.profiles_3d.len())
+                        None => spatial_loop_patch(ss, i - ss.profiles_3d.len(), *crown)
                             .ok_or_else(|| DocError::Invalid(format!("sketch {sk} has no 3D profile {i}")))??,
                     });
                 }
@@ -1722,11 +1722,12 @@ fn loop_patch(ss: &SolvedSketch, curves: &[String]) -> Result<kernel::Body> {
 
 /// The patch of the sketch's spatial 3D loop `k` (listed after its planar ones,
 /// [`solidcraft_sketch::find_spatial_3d_loops`]): one fitted face whose edges are the loop's
-/// curves, each exact as a path through 3D sketch curves reads it. `None` when there is no such loop.
-fn spatial_loop_patch(ss: &SolvedSketch, k: usize) -> Option<Result<kernel::Body>> {
+/// curves, each exact as a path through 3D sketch curves reads it, its middle filled by `crown`
+/// as a fitted patch on edges is. `None` when there is no such loop.
+fn spatial_loop_patch(ss: &SolvedSketch, k: usize, crown: f64) -> Option<Result<kernel::Body>> {
     let lp = solidcraft_sketch::find_spatial_3d_loops(&ss.sketch, ss.plane, &ss.profiles_3d).into_iter().nth(k)?;
     Some(match path_points(&curves_in(ss, &lp.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN)) {
-        Ok(Some(path)) => kernel::patch_path(&path).map_err(Into::into),
+        Ok(Some(path)) => kernel::patch_path(&path, crown).map_err(Into::into),
         Ok(None) => Err(DocError::Invalid("a 3D loop needs a 3D sketch curve".into())),
         Err(e) => Err(e),
     })

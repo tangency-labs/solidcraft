@@ -3792,8 +3792,9 @@ pub enum FeatureKind {
         #[serde(default = "all_profiles")]
         #[walk(profiles_of = sketch)]
         profiles: ProfileSel,
-        /// Indices into the sketch's planar 3D loops (`sketch.inspect`'s `profiles_3d`): each is
-        /// patched in the plane it lies in (#741).
+        /// Indices into the sketch's closed 3D loops (`sketch.inspect`'s `profiles_3d`): a planar
+        /// one is patched in the plane it lies in (#741); past the planar ones, a loop that lies in
+        /// no plane is filled with one fitted face on its curves (#34059).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         profiles_3d: Vec<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]

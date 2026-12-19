@@ -1390,7 +1390,7 @@ pub fn loft_sheet_square_ends(
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn patch_path(_path: &PointPath) -> Result<Body> {
+pub fn patch_path(_path: &PointPath, _crown: f64) -> Result<Body> {
     refused("patch path")
 }
 
