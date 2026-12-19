@@ -1,10 +1,10 @@
 # solidcraft (TypeScript)
 
-## Solid Code profile example
+## TSX profile example
 
 [parity-grip.tsx](examples/parity-grip.tsx) builds a grip through two periodic
 fit-point splines. Run `bun src/bin.ts build examples/parity-grip.tsx -o grip.sc`.
-The same source works in the opt-in embedded Solid Code runtime. The functional
+The same source works in the embedded TSX reader. The functional
 equivalent of an `<op>` is `op({ id: "foot", command: "sketch.create", z: 0 })`.
 
 Inside a named part, use a flat sequence of operations with unique IDs. Create
@@ -69,9 +69,35 @@ one 2 × 2 pattern. Change `size` in the app and the plate, the fillet and the h
 Set `"jsx": "react-jsx"` and `"jsxImportSource": "solidcraft"` in `tsconfig.json`. Bun runs the
 files as they are.
 
-## Try the Solid Code desktop prototype
+## Try the desktop code editor
 
-From the repository root, build the trusted native tools for your platform.
+Open **Home → Experiments → New code-based design**. The starter needs no launch
+flags or external reader. Use **{}** on the ribbon to reopen **Code** for this
+document. Ordinary designs keep their usual New Design workflow.
+
+1. In Parameters, change `pitch` from 24 mm to 18 mm. Check both row spacings and
+   the new default in the TSX. Select the hole in History to highlight its tag in
+   the editor. Right-click the code for **Select source** to jump there again.
+2. Change `d={5.5}` to `d={9}`. Press Ctrl+Enter (Cmd+Enter on macOS), or
+   right-click and choose **Apply to design**. **Undo design** and **Redo design**
+   in that menu restore the source and geometry together. Ctrl+F opens Find,
+   Ctrl+H opens Replace and Escape dismisses either. Drag the divider to resize.
+3. Save the design as `.sc` and reopen it. The editor and native features belong
+   to that design. Saving writes only the last applied revision. For unapplied
+   edits, right-click and choose **Export TSX copy** before discarding the draft.
+   Closing the pane with **{}** keeps the working copy in memory.
+
+For a headless test from the repository root, supply a directory that does not
+exist yet. The test creates the directory and saves the starter there.
+
+```sh
+cargo run --locked -p solidcraft --example solid-code-check -- --starter <new-directory>
+```
+
+### Optional external file reader
+
+Building a separate TSX file from disk requires two trusted native tools. From
+the repository root, build both from the same revision as the desktop.
 
 ```sh
 cargo build --locked -p solidcraft-cli --bin solidcraft-cli
@@ -80,15 +106,15 @@ cargo build --locked -p craft-script --features tsx --example solidcraft-tsx
 
 Set `SOLIDCRAFT_CLI` and `SOLIDCRAFT_TSX_RUNTIME` to the absolute paths of
 `target/debug/solidcraft-cli` and `target/debug/examples/solidcraft-tsx`,
-including the `.exe` suffix on Windows. Set `SOLIDCRAFT_TSX_PANEL=1` and
-`SOLIDCRAFT_TSX_SHOW=1` for this process. Start the desktop with
+including the `.exe` suffix on Windows. Start the desktop with
 `cargo run --locked -p solidcraft --bin solidcraft -- --new-instance`.
+Right-click the code in the starter and choose **Open TSX**.
 Use a scratch copy of [the two-component example](examples/refs-contract.tsx)
-in a writable folder. Open the TSX in the panel and build it. Change the
-parent joint frame to `rightMount`, apply the edit, undo it, and redo it.
+in a writable folder. Open the TSX in the panel and build it. Right-click the
+code, choose the parent joint frame `rightMount`, apply the edit, undo it and redo it.
 The moving component should shift 28 mm along X. Save as a native `.sc`
 and reopen it to check that the source and placement stay together.
-For the headless check, pass the absolute path to a fresh copy of that example
+For the headless joint check, set `SOLIDCRAFT_TSX_PANEL=1` and `SOLIDCRAFT_TSX_SHOW=1`. Pass the absolute path to a fresh copy of that example
 to `cargo run --locked -p solidcraft --example solid-code-check -- <path>`.
 
 Desktop edits cover selected numeric defaults, a plate hole diameter and one

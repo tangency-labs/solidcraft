@@ -1,4 +1,4 @@
-//! Solid Code on seeded plates, two-profile spline lofts and circular flanges.
+//! Code on seeded plates, two-profile spline lofts and circular flanges.
 //! Keep source in the document's existing generator metadata. Native snapshots then
 //! own both sides. Never execute or import code found in a design's metadata.
 use crate::doc::Document;
@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 pub mod hinge;
 
 const TAG: &str = "solidcraft-solid-code/2";
-const UNSUPPORTED: &str = "Solid Code can reflect numeric parameter defaults and the literal diameter of the seeded plate hole. Undo or build a separate design for other changes.";
+const UNSUPPORTED: &str = "Code can reflect numeric parameter defaults and the literal diameter of the seeded plate hole. Undo or build a separate design for other changes.";
 
 pub fn source(doc: &Document) -> Option<&str> {
     let g = doc.container_generator.as_ref()?;
@@ -34,7 +34,7 @@ fn checked(doc: &Document) -> Result<(&str, Value), String> {
     let text = source(doc).ok_or(UNSUPPORTED)?;
     let value = model(doc)?;
     if doc.container_generator.as_ref().and_then(|g| g.get("sha256")).and_then(Value::as_str) != Some(signature(&value, text)?.as_str()) {
-        return Err("Solid Code source and native document differ. Reopen a verified pair or build a separate design.".into());
+        return Err("Code and native document differ. Reopen a verified pair or build a separate design.".into());
     }
     Ok((text, value))
 }
@@ -46,7 +46,7 @@ pub fn verified(doc: &Document) -> Result<&str, String> {
 fn metadata(value: &Value, text: &str) -> Result<Value, String> {
     let result = json!({"format":TAG,"source":text,"sha256":signature(value,text)?});
     if serde_json::to_vec(&result).map_err(|e| e.to_string())?.len() > 3800 {
-        return Err("Source exceeds the Solid Code container header budget".into());
+        return Err("Source exceeds the code-based container header budget".into());
     }
     Ok(result)
 }

@@ -223,7 +223,7 @@ impl Recovery {
             return Ok(());
         };
         if !dir.is_absolute() || !dir.is_dir() {
-            return Err(io::Error::other("Missing Solid Code recovery directory"));
+            return Err(io::Error::other("Missing Code recovery directory"));
         }
         let digest: [u8; 32] = Sha256::digest(draft.as_bytes()).into();
         if self.last == Some(digest) {

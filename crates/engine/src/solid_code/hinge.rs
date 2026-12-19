@@ -6,7 +6,7 @@ pub use craft_script::ts::joint_refs::{Frame, Index};
 use serde_json::{Value, json};
 pub const PROMOTE: &str = "solid_code.promote";
 const REFUSED: &str = "Select one unambiguous joint frame on its bound component, promote one endpoint, or edit the angle default. Build a separate design for other changes.";
-const BAD_PAIR: &str = "Solid Code could not match the two joint frames, angle binding and component geometry. Rebuild the source in a separate tab.";
+const BAD_PAIR: &str = "Code could not match the two joint frames, angle binding and component geometry. Rebuild the source in a separate tab.";
 
 fn vector(v: &Value, p: [f64; 3]) -> bool {
     v.as_array().is_some_and(|a| a.len() == 3 && a.iter().zip(p).all(|(n, want)| n.as_f64().is_some_and(|x| (x - want).abs() < 1e-7)))

@@ -1,92 +1,41 @@
-//! Source files and native per-document Solid Code editors.
+//! Source files and native per-document TSX editors.
 use crate::tsx_source::{Change, History, Revision, run_reader};
 use crate::{SolveApp, file_load, ui_kit};
 use solidcraft_engine::io::safe_write::create_atomic;
-use solidcraft_engine::solid_code::Form;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
-use std::sync::{Arc, Weak};
 
 #[derive(Default)]
 pub struct Panel {
     pub visible: bool,
-    native: bool,
-    files: bool,
+    pub files: bool,
+    search: crate::solid_code::Search,
     documents: std::collections::HashMap<u64, crate::solid_code::Editor>,
-    json: Option<JsonView>,
     path: String,
     draft: String,
     editor: u64,
     history: History,
     recovery: crate::tsx_source::Recovery,
-    form: Option<Form>,
     worker: Option<(Change, Receiver<Reply>)>,
     error: Option<String>,
 }
 
-type Reply = io::Result<(Revision, Option<Form>)>;
-
-struct JsonView {
-    document: Weak<solidcraft_engine::doc::Document>,
-    work: Receiver<Result<String, String>>,
-    result: Option<Result<String, String>>,
-}
-
-impl JsonView {
-    fn read(app: &SolveApp, ctx: &egui::Context) -> Self {
-        let doc = app.session.doc.clone();
-        let document = Arc::downgrade(&doc);
-        let ctx = ctx.clone();
-        let (send, work) = channel();
-        let task = std::thread::Builder::new().name("solid-code-json".into()).spawn(move || {
-            let data = solidcraft_engine::io::write_design(&doc).map_err(|e| e.to_string()).and_then(|bytes| {
-                if bytes.len() > 512 * 1024 {
-                    return Err("JSON preview exceeds 512 KiB".to_owned());
-                }
-                String::from_utf8(bytes).map_err(|e| e.to_string())
-            });
-            let _ = send.send(data);
-            ctx.request_repaint();
-        });
-        Self { document, work, result: task.err().map(|e| Err(e.to_string())) }
-    }
-
-    fn show(&mut self, app: &SolveApp, ui: &mut egui::Ui) {
-        if self.result.is_none() {
-            self.result = match self.work.try_recv() {
-                Ok(data) => Some(data),
-                Err(TryRecvError::Empty) => None,
-                Err(TryRecvError::Disconnected) => Some(Err(tr!("tsx.stopped").to_owned())),
-            };
-        }
-        if !self.document.ptr_eq(&Arc::downgrade(&app.session.doc)) {
-            ui_kit::text(ui, tr!("tsx.stale_json"), ui_kit::Text::Cell);
-        } else {
-            match &self.result {
-                Some(Ok(text)) => {
-                    ui_kit::read_only_text(ui, text);
-                }
-                Some(Err(error)) => {
-                    ui_kit::text(ui, error, ui_kit::Text::Error("error"));
-                }
-                None => {
-                    ui_kit::text(ui, tr!("tsx.busy"), ui_kit::Text::Cell);
-                }
-            }
-        }
-        if ui_kit::text_button(ui, tr!("tsx.refresh"), self.result.is_some()).clicked() {
-            *self = Self::read(app, ui.ctx());
-        }
-    }
-}
+type Reply = io::Result<Revision>;
 
 pub fn configured() -> Option<Panel> {
-    (std::env::var_os("SOLIDCRAFT_TSX_PANEL").as_deref() == Some(std::ffi::OsStr::new("1")))
-        .then(|| Panel { visible: std::env::var_os("SOLIDCRAFT_TSX_SHOW").is_some(), ..Default::default() })
+    Some(Panel { visible: std::env::var_os("SOLIDCRAFT_TSX_SHOW").is_some(), ..Default::default() })
 }
 
 impl Panel {
+    pub(crate) fn pending(&self, uid: u64) -> bool {
+        self.documents.get(&uid).is_some_and(|editor| editor.dirty())
+    }
+
+    pub(crate) fn pending_file(&self) -> bool {
+        self.history.current.as_ref().is_some_and(|file| self.draft != file.text)
+    }
+
     fn start(&mut self, change: Change, ctx: &egui::Context) {
         let source = match change {
             Change::Back => self.history.past.last(),
@@ -119,10 +68,7 @@ impl Panel {
             }
         };
         match std::thread::Builder::new().name("tsx-source".into()).stack_size(16 << 20).spawn(move || {
-            let _ = send.send(job().map(|revision| {
-                let form = Form::parse(&revision.text);
-                (revision, form)
-            }));
+            let _ = send.send(job());
             ctx.request_repaint();
         }) {
             Ok(_) => self.worker = Some((change, receive)),
@@ -132,7 +78,7 @@ impl Panel {
 
     fn poll(&mut self, app: &mut SolveApp) {
         let Some((change, receive)) = self.worker.take() else { return };
-        let (revision, form) = match receive.try_recv() {
+        let revision = match receive.try_recv() {
             Err(TryRecvError::Empty) => {
                 self.worker = Some((change, receive));
                 return;
@@ -164,39 +110,19 @@ impl Panel {
         }
         self.path = revision.path.to_string_lossy().into_owned();
         self.draft.clone_from(&revision.text);
-        self.form = form;
         self.editor = self.editor.wrapping_add(1);
         self.history.accept(change, revision);
     }
 
     fn body(&mut self, app: &mut SolveApp, ui: &mut egui::Ui) {
-        let (native, code) = ui_kit::button_pair(
-            ui,
-            "solid_code_mode",
-            [self.native, !self.native],
-            [
-                ui_kit::PairButton { key: "native_json", label: tr!("tsx.native"), icon: None },
-                ui_kit::PairButton { key: "solid_code", label: tr!("tsx.mode"), icon: None },
-            ],
-        );
-        if native || code {
-            self.native = native;
-        }
-        if self.native {
-            ui_kit::text(ui, tr!("tsx.native_hint"), ui_kit::Text::Cell);
-            if self.history.current.as_ref().is_some_and(|file| file.text != self.draft) {
-                ui_kit::text(ui, tr!("tsx.draft"), ui_kit::Text::Cell);
-            }
-            self.json.get_or_insert_with(|| JsonView::read(app, ui.ctx())).show(app, ui);
-            return;
-        }
         if solidcraft_engine::solid_code::source(&app.session.doc).is_some() {
-            if ui_kit::text_button(ui, if self.files { tr!("tsx.current") } else { tr!("tsx.files") }, true).clicked() {
-                self.files = !self.files
-            }
             if !self.files {
-                self.documents.entry(app.session.uid).or_default().body(app, ui);
+                let editor = self.documents.entry(app.session.uid).or_default();
+                self.files = editor.body(app, ui);
                 return;
+            }
+            if ui_kit::text_button(ui, tr!("tsx.current"), true).clicked() {
+                self.files = false;
             }
         }
         let current = self.history.current.as_ref();
@@ -207,22 +133,6 @@ impl Panel {
             ui_kit::field(ui, &mut self.path);
             if let Some(file) = current {
                 ui_kit::text(ui, &file.path.to_string_lossy(), ui_kit::Text::Cell);
-                if let Some(form) = self.form.as_mut().filter(|form| form.source == self.draft) {
-                    let mut edit = None;
-                    for field in &form.fields {
-                        let mut value = field.value;
-                        let response = ui_kit::row(ui, &field.name, |ui| ui_kit::scalar_field(ui, &mut value, 0.0..=1e9));
-                        if response.changed() && value != field.value {
-                            edit = Some((field.id.clone(), value));
-                        }
-                    }
-                    if let Some((id, value)) = edit {
-                        self.error = (!form.set(&mut self.draft, &id, value)).then(|| tr!("tsx.number").to_owned());
-                    }
-                } else {
-                    ui_kit::text(ui, tr!("tsx.text_only"), ui_kit::Text::Cell);
-                }
-                ui_kit::source_field(ui, egui::Id::unique(("tsx_buffer", self.editor)), &mut self.draft);
             }
             let dirty = current.is_some_and(|file| self.draft != file.text);
             if dirty && let Err(e) = self.recovery.record(&self.draft) {
@@ -274,28 +184,39 @@ impl Panel {
             {
                 self.draft.clone_from(&file.text);
             }
+            if let Some(error) = &self.error {
+                ui_kit::text(ui, error, ui_kit::Text::Error("error"));
+            }
+            if current.is_some() {
+                self.search.draw(ui, egui::Id::unique(("tsx_buffer", self.editor)), &mut self.draft, vec![]);
+            }
         });
-        if let Some(error) = &self.error {
-            ui_kit::text(ui, error, ui_kit::Text::Error("error"));
-        }
         if let Some(change) = action {
             self.start(change, ui.ctx());
         }
     }
 }
 
-pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
+pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     let Some(mut panel) = app.tsx.take() else { return };
     panel.poll(app);
-    if panel.visible {
-        let (closed, action) = ui_kit::Window::new(egui::Id::unique("tsx_source"), "inspect", tr!("tsx.title"))
-            .cards(2.0)
-            .fields()
-            .actions("", tr!("ui.close"), None)
-            .show(ctx, true, |ui| panel.body(app, ui));
-        if closed || action != ui_kit::Action::None {
-            panel.visible = false;
-        }
+    if panel.visible && !app.home.open && (panel.files || solidcraft_engine::solid_code::source(&app.session.doc).is_some()) {
+        let t = solidcraft_theme::Tokens::get();
+        let width = ui.available_width();
+        let max = (width * 0.60).max(1.);
+        let dock = ui_kit::Container::new(ui.ctx(), ui_kit::Surface::Panel);
+        dock.edge("tsx_source", ui_kit::Edge::Right)
+            .default_size((width * 0.42).min(t.form_card_width * 2.2))
+            .size_range(t.form_card_width.min(width * 0.35)..=max)
+            .resizable(true)
+            .frame(dock.edge_frame(t.panel))
+            .show(ui, |ui| {
+                let rect = ui.available_rect_before_wrap();
+                ui.take_available_space();
+                let mut content = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                content.set_clip_rect(ui.clip_rect().intersect(rect));
+                ui_kit::scope(&mut content, |ui| panel.body(app, ui));
+            });
     }
     app.tsx = Some(panel);
 }

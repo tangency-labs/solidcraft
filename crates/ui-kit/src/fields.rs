@@ -2522,17 +2522,76 @@ pub struct Slider {
 }
 
 /// A TSX buffer. A fresh ID for each file keeps keyboard undo local to it.
-pub fn source_field(ui: &mut Ui, id: egui::Id, value: &mut String) -> Response {
-    let font = egui::TextStyle::Monospace.resolve(ui.style());
+pub fn source_field(ui: &mut Ui, id: egui::Id, value: &mut String, actions: &[super::Item]) -> (Response, Option<String>) {
+    let t = Tokens::get();
+    let font = egui::FontId::monospace(t.font_body + t.space_2);
+    let height = (font.size * 1.5).round();
     let mut layout = |ui: &Ui, text: &dyn egui::TextBuffer, wrap: f32| {
-        let job = tsx::highlight(text.as_str(), &font, wrap, &Tokens::get());
+        let mut job = tsx::highlight(text.as_str(), &font, wrap, &t);
+        for section in &mut job.sections {
+            section.format.line_height = Some(height);
+        }
         ui.fonts_mut(|fonts| fonts.layout_job(job))
     };
-    let edit = egui::TextEdit::multiline(value).id(id).code_editor().desired_width(ui.available_width()).desired_rows(16).layouter(&mut layout);
-    let mut response = scroll_text_edit(ui, row_height() * 16.0, true, edit);
-    super::text_menu::menu(ui, &mut response, value, super::text_menu::Field::LINES);
+    let mut response = egui::ScrollArea::vertical()
+        .id_salt(id)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            let all = ui.available_rect_before_wrap();
+            let digits = (value.lines().count() + 1).to_string().len().max(2);
+            let gutter = t.space_16 * 2. + font.size * 0.65 * digits as f32;
+            let available = (all.width() - gutter - t.space_12).max(1.);
+            let mut content = all;
+            content.min += vec2(gutter, t.space_12);
+            content.set_width(available);
+            let mut code = ui.new_child(egui::UiBuilder::new().max_rect(content));
+            let fill = ui.painter().add(egui::Shape::Noop);
+            let output = egui::TextEdit::multiline(value)
+                .id(id)
+                .code_editor()
+                .font(font.clone())
+                .frame(egui::Frame::NONE)
+                .margin(egui::Margin::ZERO)
+                .desired_width(available)
+                .desired_rows(1)
+                .min_size(vec2(available, (ui.clip_rect().height() - t.space_12 * 2.).max(height)))
+                .layouter(&mut layout)
+                .show(&mut code);
+            let rect = output.response.rect.expand2(vec2(0., t.space_12));
+            ui.advance_cursor_after_rect(rect);
+            // Count logical lines, but position each number by its real shaped row.
+            // Wrapped rows and blank lines share the text's scroll transform.
+            let cursor = output.cursor_range.map(|r| r.primary.index.0);
+            let mut line = 1;
+            let mut first = true;
+            let mut start = 0;
+            for row in &output.galley.rows {
+                let end = start + row.char_count_including_newline().0;
+                let active = output.response.has_focus() && cursor.is_some_and(|n| n >= start && (n < end || n == end && !row.ends_with_newline));
+                let bounds = row.rect().translate(output.galley_pos.to_vec2());
+                let band = egui::Rect::from_x_y_ranges(all.x_range(), bounds.y_range());
+                if ui.is_rect_visible(band) {
+                    if active {
+                        ui.painter().set(fill, egui::Shape::rect_filled(band, 0., t.text.gamma_multiply(0.045)));
+                    }
+                    if first {
+                        let pos = egui::pos2(content.left() - t.space_16, bounds.center().y);
+                        let ink = if active { t.text } else { t.text_dim.gamma_multiply(0.80) };
+                        ui.painter().text(pos, egui::Align2::RIGHT_CENTER, line.to_string(), font.clone(), ink);
+                    }
+                }
+                first = row.ends_with_newline;
+                if first {
+                    line += 1;
+                }
+                start = end;
+            }
+            output.response.response
+        })
+        .inner;
+    let picked = super::text_menu::menu_with_actions(ui, &mut response, value, super::text_menu::Field::LINES, actions);
     publish(ui, &response, egui::Role::TextInput);
-    response
+    (response, picked)
 }
 
 /// Bounded read-only code box for diagnostic payloads. Native selection and copying

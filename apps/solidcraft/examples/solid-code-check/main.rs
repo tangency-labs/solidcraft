@@ -2,6 +2,7 @@
 //! Supply a fixture in a writable scratch folder. Set SOLIDCRAFT_TEST_V2 to run
 //! the numeric and read-only assembly regressions against the same desktop binary.
 //! Unset SOLIDCRAFT_TSX_PANEL with refs-contract.tsx to test native saves without the panel.
+//! Use --starter with a new scratch directory to exercise Home without the external reader.
 
 mod numeric;
 use serde_json::{Value, json};
@@ -61,7 +62,10 @@ impl Host {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1700., 1200.))),
             ..Default::default()
         };
-        let mut output = self.ctx.run_ui(raw, |ui| self.app.ui(ui));
+        let mut output = self.ctx.run_ui(raw, |ui| {
+            self.app.logic(ui.ctx());
+            self.app.ui(ui)
+        });
         output.textures_delta.clear();
         self.labels.clear();
         for clipped in output.shapes {
@@ -75,7 +79,7 @@ impl Host {
         let pos = self.labels.iter().find_map(|(s, p)| (s == label).then_some(*p)).ok_or_else(|| {
             format!(
                 "Missing {label}, controls {:?}",
-                self.labels.iter().filter(|(s, _)| s.contains('·') || s.contains("Solid Code") || s.contains("frame")).collect::<Vec<_>>()
+                self.labels.iter().filter(|(s, _)| s.contains('·') || s.contains("Code") || s.contains("frame")).collect::<Vec<_>>()
             )
         })?;
         for pressed in [true, false] {
@@ -88,13 +92,37 @@ impl Host {
         println!("Activated {label}");
         Ok(())
     }
+    fn command(&mut self, key: egui::Key) {
+        for pressed in [true, false] {
+            self.frame(vec![egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::COMMAND }]);
+        }
+        self.frame(vec![]);
+    }
+    fn menu(&mut self, label: &str) -> Check {
+        for _ in 0..4 {
+            self.frame(vec![]);
+        }
+        let p = self.labels.iter().find(|(s, _)| s.contains("default model")).ok_or("no source")?.1;
+        let pos = egui::pos2(p.x, p.y.min(370.).max(100.));
+        self.frame(vec![egui::Event::PointerMoved(pos)]);
+        for pressed in [true, false] {
+            self.frame(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Default::default() },
+            ]);
+        }
+        for _ in 0..4 {
+            self.frame(vec![]);
+        }
+        self.click(label)
+    }
     fn change(&mut self, label: &str, expected: &str) -> Check {
         let before = text(&self.app)?;
         let steps = self.app.session.undo.len();
-        self.click(label)?;
+        self.menu(label)?;
         assert_eq!(text(&self.app)?, before);
-        assert!(self.labels.iter().any(|(s, _)| s.contains("Draft differs")));
-        self.click("Apply to design")?;
+        assert!(self.labels.iter().any(|(s, _)| s == expected));
+        self.menu("Apply to design")?;
         if text(&self.app)? != expected {
             return Err(format!(
                 "Unexpected state after Apply: {:?}",
@@ -102,9 +130,9 @@ impl Host {
             ));
         }
         assert_eq!(self.app.session.undo.len(), steps + 1);
-        self.click("Undo design")?;
+        self.menu("Undo design")?;
         assert_eq!(text(&self.app)?, before);
-        self.click("Redo design")?;
+        self.menu("Redo design")?;
         assert_eq!(text(&self.app)?, expected);
         Ok(())
     }
@@ -126,12 +154,12 @@ fn panel_off(mut session: Session, folder: &Path, initial: &str, index: &hinge::
     let loose = folder.join("native.json");
     let json_save = json!({"path":loose, "format":"json"});
     let error = reopened.execute("file.save_as", &json_save).unwrap_err().to_string();
-    assert!(error.contains("Solid Code") && !loose.exists(), "{error}");
+    assert!(error.contains("code-based") && !loose.exists(), "{error}");
     // Simulate a stale native document from an earlier build. The last good
     // container must survive even an explicit overwrite.
     reopened.doc_mut().container_generator = original;
     let error = reopened.execute("file.save_as", &json!({"path":saved,"overwrite":true})).unwrap_err().to_string();
-    assert!(error.contains("Solid Code"), "{error}");
+    assert!(error.contains("Code"), "{error}");
     assert_eq!(fs::read(&saved).unwrap(), bytes);
     let mut plain = Session::default();
     plain.execute("file.save_as", &json_save).map_err(|e| e.to_string())?;
@@ -140,7 +168,83 @@ fn panel_off(mut session: Session, folder: &Path, initial: &str, index: &hinge::
     Ok(())
 }
 
+fn starter(folder: &Path) -> Check {
+    fs::create_dir(folder).map_err(|e| e.to_string())?;
+    let ctx = egui::Context::default();
+    solidcraft_look::install(&ctx);
+    let mut host = Host { ctx, app: SolveApp::new(Session::default(), Default::default()), labels: Vec::new() };
+    host.frame(vec![]);
+    assert!(!host.labels.iter().any(|(s, _)| s == "{}"));
+    host.app.home.open = true;
+    host.click("Experiments")?;
+    host.click("New code-based design")?;
+    let initial = text(&host.app)?;
+    assert_eq!(host.app.session.doc.features.len(), 3);
+    assert_eq!(host.app.session.doc.params.len(), 3);
+    assert!(host.app.session.undo.is_empty());
+    assert!(host.app.session.is_dirty());
+    host.frame(vec![]);
+    assert!(host.labels.iter().any(|(s, _)| s == "{}"));
+    assert!(host.labels.iter().any(|(s, _)| s == &initial));
+    assert!(!host.labels.iter().any(|(s, _)| s.contains("JSON") || s == "pitch mm"));
+    assert!(!host.labels.iter().any(|(s, _)| matches!(s.as_str(), "Apply to design" | "Find" | "Replace" | "Close" | "TSX 1:1")));
+    host.click("{}")?;
+    assert!(!host.labels.iter().any(|(s, _)| s == &initial));
+    host.click("{}")?;
+    assert!(host.labels.iter().any(|(s, _)| s == &initial));
+    host.app.run("parameters.change", json!({"name":"pitch","expression":"18 mm"}))?;
+    let pitch = initial.replace("default: 24", "default: 18");
+    assert_eq!(text(&host.app)?, pitch);
+    host.app.run("timeline.edit", json!({"feature":2,"set":{"diameter":"9"}}))?;
+    let changed = pitch.replace("d={5.5}", "d={9}");
+    assert_eq!(text(&host.app)?, changed);
+    let draft = changed.replace("default: 8", "default: 12");
+    host.frame(vec![]);
+    let id = egui::Id::unique(("solid-code-buffer", host.app.session.uid, 2u64));
+    for key in [egui::Key::F, egui::Key::H] {
+        host.ctx.memory_mut(|m| m.request_focus(id));
+        host.command(key);
+        assert!(host.labels.iter().any(|(s, _)| s == "Close"), "transient search menu");
+        for pressed in [true, false] {
+            host.frame(vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }]);
+        }
+        assert!(!host.labels.iter().any(|(s, _)| s == "Close"));
+    }
+    let mut state = egui::TextEdit::load_state(&host.ctx, id).ok_or("missing starter editor")?;
+    let offset = changed.find("default: 8").unwrap() + "default: ".len();
+    let start = changed[..offset].chars().count();
+    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(start), egui::text::CCursor::new(start + 1))));
+    egui::TextEdit::store_state(&host.ctx, id, state);
+    host.ctx.memory_mut(|m| m.request_focus(id));
+    host.frame(vec![egui::Event::Paste("12".into())]);
+    assert_eq!(text(&host.app)?, changed);
+    host.click("{}")?;
+    assert!(!host.labels.iter().any(|(s, _)| s == &draft));
+    solidcraft_ui_egui::documents::request_quit(&mut host.app);
+    host.frame(vec![]);
+    assert!(!host.app.ready_to_quit());
+    assert!(host.labels.iter().any(|(s, _)| s == &draft));
+    host.ctx.memory_mut(|m| m.request_focus(id));
+    host.command(egui::Key::Enter);
+    assert_eq!(text(&host.app)?, draft);
+    host.app.run("edit.undo", json!({}))?;
+    assert_eq!(text(&host.app)?, changed);
+    host.app.run("edit.redo", json!({}))?;
+    assert_eq!(text(&host.app)?, draft);
+    save(&mut host.app, folder, "plate", &draft)?;
+    println!("Home, native parameters, timeline, code edit, undo, redo and reopen passed.");
+    Ok(())
+}
+
 fn run() -> Check {
+    let plugins = std::env::temp_dir().join(format!("tsx-check-plugins-{}", std::process::id()));
+    solidcraft_engine::plugin::configure_process_plugins(Some(plugins), false).map_err(|e| e.to_string())?;
     solidcraft_engine_app::install();
     solidcraft_engine::io::set_source_commit(solidcraft_cli::COMMIT);
     solidcraft_engine::kernel::start();
@@ -148,6 +252,9 @@ fn run() -> Check {
     solidcraft_cli::install_kernel();
     solidcraft_look::install_tables();
     let source = std::env::args_os().nth(1).map(PathBuf::from).ok_or("supply a fixture")?;
+    if source == Path::new("--starter") {
+        return starter(&PathBuf::from(std::env::args_os().nth(2).ok_or("supply a fresh scratch path")?));
+    }
     let reader = std::env::var_os("SOLIDCRAFT_TSX_RUNTIME").map(PathBuf::from).ok_or("missing reader")?;
     let initial = fs::read_to_string(&source).map_err(|e| e.to_string())?;
     let index = hinge::Index::parse(&initial).ok_or("fixture was not indexed")?;
@@ -165,8 +272,8 @@ fn run() -> Check {
     for _ in 0..3 {
         host.frame(vec![])
     }
-    assert!(host.labels.iter().any(|(s, _)| s == "{}"), "Solid Code toolbar button");
-    assert!(host.labels.iter().any(|(s, _)| s.contains("Parent · ")));
+    assert!(host.labels.iter().any(|(s, _)| s == "{}"), "Code toolbar button");
+    assert!(host.labels.iter().any(|(s, _)| s == &initial));
     println!(
         "Indexed {} with {}.{} and {}.{}",
         index.joint, index.ends[0].occurrence, index.ends[0].port, index.ends[1].occurrence, index.ends[1].port
@@ -177,7 +284,7 @@ fn run() -> Check {
         let target = index.ends[0].descriptor.frames.keys().find(|k| **k != index.ends[0].port).unwrap();
         let changed = index.edit(&initial, 0, target, false).ok_or("edit failed")?;
         assert_eq!(changed, initial.replacen(&format!(".{}", index.ends[0].port), &format!(".{target}"), 1));
-        host.change(&format!("Joint frame · {target}"), &changed)?;
+        host.change(&format!("Joint frame · Parent · {target}"), &changed)?;
         let moved = model(&host.app.session);
         assert_ne!(original["occurrences"][1]["transform"], moved["occurrences"][1]["transform"]);
         assert_eq!(original["assembly"]["joints"][0]["b"], moved["assembly"]["joints"][0]["b"]);
@@ -195,7 +302,7 @@ fn run() -> Check {
         let idx = hinge::Index::parse(&current).unwrap();
         let target = idx.ends[1].descriptor.frames.keys().find(|k| **k != idx.ends[1].port).unwrap();
         let next = idx.edit(&current, 1, target, false).unwrap();
-        host.change(&format!("Joint frame · {target}"), &next)?;
+        host.change(&format!("Joint frame · Child · {target}"), &next)?;
         current = next;
         label = "child";
     } else if !index.ends[0].typed {

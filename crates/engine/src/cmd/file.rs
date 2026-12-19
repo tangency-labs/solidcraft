@@ -3334,7 +3334,7 @@ fn write(
     #[cfg(not(target_arch = "wasm32"))]
     if crate::solid_code::source(&s.doc).is_some() {
         if format == "json" {
-            return Err(bad(cmd, "Save this Solid Code document as an .sc container to keep its source"));
+            return Err(bad(cmd, "Save this code-based document as an .sc container to keep its source"));
         }
         crate::solid_code::verified(&s.doc).map_err(|msg| bad(cmd, &msg))?;
     }

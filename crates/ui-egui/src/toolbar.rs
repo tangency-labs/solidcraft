@@ -1497,7 +1497,7 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
     #[cfg(not(target_arch = "wasm32"))]
     let jobs = {
         let mut jobs = jobs;
-        if app.tsx.is_some() {
+        if app.tsx.is_some() && solidcraft_engine::solid_code::source(&app.session.doc).is_some() {
             jobs.push(("tsx.source", "{}", Ok(())));
         }
         jobs

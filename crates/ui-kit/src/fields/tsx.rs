@@ -270,7 +270,7 @@ export default <Plate name='π' d={{ value: 4.2e-3 }}><hole id="ø"/></Plate>"#;
         let draw = |t: Tokens, events: Vec<egui::Event>, text: &mut String| {
             let _scope = solidcraft_theme::scoped_panel_tokens(t);
             let output = raw_frame(&ctx, egui::RawInput { events, focused: true, ..Default::default() }, |ui| {
-                super::super::source_field(ui, id, text);
+                super::super::source_field(ui, id, text, &[]);
             });
             let painted = text_shapes(&output).find(|shape| shape.galley.text() == text).expect("editable source");
             painted.galley.job.sections[0].format.color

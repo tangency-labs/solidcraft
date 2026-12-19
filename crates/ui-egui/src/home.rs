@@ -774,6 +774,8 @@ fn ask_present(h: &mut HomeState, ctx: &egui::Context, recent: &[String]) {
 
 #[derive(Clone, Copy, Default, PartialEq)]
 enum Section {
+    #[cfg(not(target_arch = "wasm32"))]
+    Experiments,
     #[default]
     Start,
     Recovery,
@@ -781,6 +783,8 @@ enum Section {
 }
 
 enum FileAction {
+    #[cfg(not(target_arch = "wasm32"))]
+    NewCode,
     Back,
     Section(Section),
     New(&'static str),
@@ -905,12 +909,16 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         }),
         rail: rail(app),
         title: match app.home.section {
+            #[cfg(not(target_arch = "wasm32"))]
+            Section::Experiments => tr!(app, "tsx.experiments").into(),
             Section::Start => app.tr_label("Start").into(),
             Section::Recovery => app.tr_label("Recover").into(),
             Section::Export => tr!(app, "home.export").into(),
         },
         hint: app
             .tr_by_id(match app.home.section {
+                #[cfg(not(target_arch = "wasm32"))]
+                Section::Experiments => "tsx.experiment_hint",
                 Section::Start => "home.start_hint",
                 Section::Recovery => "home.recovery_hint",
                 Section::Export => "home.export_hint",
@@ -918,6 +926,18 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
             .into(),
         error: app.status.as_ref().filter(|(_, _, error)| *error).map(|(message, _, _)| message.as_str().into()),
         body: match app.home.section {
+            #[cfg(not(target_arch = "wasm32"))]
+            Section::Experiments => start_page::Body::Tiles(start_page::Tiles {
+                grid: "home_experiments",
+                tiles: vec![start_page::Tile {
+                    id: "home:new_code".into(),
+                    icon: start_page::Icon::Kit("new"),
+                    title: tr!(app, "tsx.new").into(),
+                    hint: tr!(app, "tsx.new_hint").into(),
+                    primary: false,
+                    chosen: FileAction::NewCode,
+                }],
+            }),
             Section::Start => start_page::Body::Start(Box::new(start_body(app))),
             Section::Recovery => start_page::Body::Reviews(recovery_body(app)),
             Section::Export => start_page::Body::Tiles(export_tiles(app)),
@@ -962,6 +982,17 @@ fn rail(app: &SolveApp) -> Vec<start_page::RailItem<'_, FileAction>> {
     ];
     let mut rail = Vec::with_capacity(nav.len() + 2 + crate::links::LINKS.len() + 1);
     for (index, (id, label, shortcut, section, enabled, chosen)) in nav.into_iter().enumerate() {
+        #[cfg(not(target_arch = "wasm32"))]
+        if index == 4 {
+            rail.push(start_page::RailItem::Entry(start_page::RailEntry {
+                id: "home:experiments".into(),
+                label: tr!(app, "tsx.experiments").into(),
+                shortcut: String::new().into(),
+                selected: app.home.section == Section::Experiments,
+                enabled: !busy,
+                chosen: FileAction::Section(Section::Experiments),
+            }));
+        }
         if index == 4 || index == 8 {
             rail.push(start_page::RailItem::Separator);
         }
@@ -1273,6 +1304,12 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, action: FileAction) {
                 if let Some(dir) = dir {
                     app.recoverable = solidcraft_engine::recovery::orphans(&dir);
                 }
+            }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        FileAction::NewCode => {
+            if let Err(e) = crate::solid_code::new_design(app) {
+                app.set_status(e, true);
             }
         }
         FileAction::New(units) => {
