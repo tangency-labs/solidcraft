@@ -5050,9 +5050,11 @@ mod tests {
         }
     }
 
-    /// A disc 2000 across and 0.01 thick, turned about x by the 3-4-5 rotation, is measured
-    /// again turned thin along z. A work budget spent in that second pass stops the measure
-    /// as out of fuel: only failures other than a stop keep the first pass's measure.
+    /// A tube 2000 across, 10 long and 0.01 thick in its wall, turned about x by the 3-4-5
+    /// rotation: its two side faces' summands cancel about 6e4-fold, and its area spreads least
+    /// along its axis, so it is measured again turned with its axis along z. A work budget spent
+    /// in that second pass stops the measure as out of fuel: only failures other than a stop
+    /// keep the first pass's measure.
     #[test]
     fn a_work_budget_spent_in_the_turned_pass_stops_the_measure() {
         let about_x = [
@@ -5063,13 +5065,18 @@ mod tests {
         ];
         let measure = |cancel: crate::kernel::CancelToken| {
             let mut k = Kernel::default();
-            let mut b = crate::primitive::api_primitives::create_cylinder(
+            let base = Point3::new(5.0, -3.0, 2.0);
+            let outer =
+                crate::primitive::api_primitives::create_cylinder(&mut k, base, 1000.0, 10.0)
+                    .unwrap();
+            let inner = crate::primitive::api_primitives::create_cylinder(
                 &mut k,
-                Point3::new(5.0, -3.0, 2.0),
-                1000.0,
-                0.01,
+                base + Vec3::new(0.0, 0.0, -1.0),
+                999.99,
+                12.0,
             )
             .unwrap();
+            let mut b = crate::boolean::api_brep::boolean_difference(&mut k, outer, inner).unwrap();
             transform_matrix(&mut k, &mut b, &about_x, false).unwrap();
             let bbox = crate::query::api_queries::brep_bounding_box(&k, &b, true).unwrap();
             let store = no_attributes();
@@ -5091,10 +5098,10 @@ mod tests {
             (p, k.work_counters.mass_turned_passes(), cancel.polls().unwrap())
         };
         let (whole, turned, polls) = measure(crate::kernel::CancelToken::after_polls(u64::MAX));
-        let exact = std::f64::consts::PI * 1000.0 * 1000.0 * 0.01;
+        let exact = std::f64::consts::PI * (1000.0 * 1000.0 - 999.99 * 999.99) * 10.0;
         let whole = whole.unwrap();
         assert_eq!(turned, 1);
-        assert!((whole.volume - exact).abs() <= 1e-6 * exact, "volume {}", whole.volume);
+        assert!((whole.volume - exact).abs() <= 1e-6 * exact, "volume {} where it is {exact}", whole.volume);
         // the last poll is the turned pass's
         let (spent, turned, _) = measure(crate::kernel::CancelToken::with_fuel(polls - 1));
         assert_eq!(turned, 1);
