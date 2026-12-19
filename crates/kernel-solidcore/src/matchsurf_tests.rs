@@ -239,23 +239,11 @@ fn target_edge_crossing_plate_moves_aligned_side_and_refuses_ambiguous_midpoint(
         bridge::bridge(&a, &b, [Continuity::G1, Continuity::G1], [0.0, 0.0]).unwrap()
     };
 
-    let plate = planar_sheet(
-        Vec3::new(0.0, 0.0, 0.0),
-        Vec3::new(20.0, 0.0, 0.0),
-        Vec3::new(0.0, 20.0, 0.0),
-        Vec3::new(20.0, 20.0, 0.0),
-    );
-    let target_at = |x: f64| {
-        planar_sheet(
-            Vec3::new(x, -5.0, 3.0),
-            Vec3::new(x, -5.0, 13.0),
-            Vec3::new(x, 25.0, 3.0),
-            Vec3::new(x, 25.0, 13.0),
-        )
-    };
+    let plate = planar_sheet(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 0.0), Vec3::new(0.0, 20.0, 0.0), Vec3::new(20.0, 20.0, 0.0));
+    let target_at = |x: f64| planar_sheet(Vec3::new(x, -5.0, 3.0), Vec3::new(x, -5.0, 13.0), Vec3::new(x, 25.0, 3.0), Vec3::new(x, 25.0, 13.0));
 
-    // x = 14, 12 -> side x = 20 moves, side x = 0 stays fixed; x = 6 -> side x = 0 moves, side x = 20 stays fixed.
-    for (x, kept_x) in [(14.0, 0.0), (12.0, 0.0), (6.0, 20.0)] {
+    // x = 14, 12 -> side x = 20 moves, side x = 0 stays fixed; x = 8, 6 -> side x = 0 moves, side x = 20 stays fixed.
+    for (x, kept_x) in [(14.0, 0.0), (12.0, 0.0), (8.0, 20.0), (6.0, 20.0)] {
         let tgt = target_at(x);
         let made = match_surface(&plate, &[Vec3::new(10.0, 10.0, 0.0)], &tgt, &[Vec3::new(x, 10.0, 3.0)], Continuity::G1)
             .unwrap_or_else(|e| panic!("x={x}: expected match to succeed, got {e}"));
@@ -282,4 +270,10 @@ fn target_edge_crossing_plate_moves_aligned_side_and_refuses_ambiguous_midpoint(
     let err = match_surface(&plate, &[Vec3::new(10.0, 10.0, 0.0)], &tgt_mid, &[Vec3::new(10.0, 10.0, 3.0)], Continuity::G1)
         .expect_err("target midway between opposite sides must be refused");
     assert!(matches!(err, KernelError::Invalid(_)), "expected Invalid refusal, got {err:?}");
+
+    // A 45-degree diagonal crossing through the plate's centre is equally close to all four sides: refuse.
+    let diag = planar_sheet(Vec3::new(-5.0, -5.0, 3.0), Vec3::new(-5.0, -5.0, 13.0), Vec3::new(25.0, 25.0, 3.0), Vec3::new(25.0, 25.0, 13.0));
+    let diag_err = match_surface(&plate, &[Vec3::new(10.0, 10.0, 0.0)], &diag, &[Vec3::new(10.0, 10.0, 3.0)], Continuity::G1)
+        .expect_err("centred 45-degree diagonal target must be refused as ambiguous");
+    assert!(matches!(diag_err, KernelError::Invalid(_)), "expected Invalid refusal, got {diag_err:?}");
 }
