@@ -456,7 +456,7 @@ pub fn bezier_hull_area_sign(curves: &[(&NurbsCurve, bool)]) -> Option<bool> {
                 .collect();
             hull = hull.min((spread(&s) * spread(&t) / dd).hi);
         }
-        let turns = p.div_ceil(2) as f64;
+        let turns = (*p as f64 / 2.0).ceil();
         slack = slack + Ivl::from(turns) * Ivl::from(hull);
     }
     let area = polygon + Ivl::new(-slack.hi, slack.hi);
