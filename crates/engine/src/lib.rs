@@ -178,8 +178,9 @@ pub enum EngineError {
     /// A plugin failed while it ran or was refused before it ran: named, with its file.
     #[error("{}", .0.text())]
     PluginFailed(Box<plugin::PluginFailure>),
-    /// The host's pre-command check ([`Session::set_command_check`]) refused the command; the
-    /// message is the reason it gave.
+    /// The host's pre-command check ([`Session::set_command_check`]) refused the command, or a
+    /// plugin run by name was refused a permission ([`plugin::missing_grant`]); the message is
+    /// the reason it gave.
     #[error("{reason}")]
     Refused { cmd: String, reason: String },
     /// A command panicked; the document was kept as it was (a bug: please report it).
