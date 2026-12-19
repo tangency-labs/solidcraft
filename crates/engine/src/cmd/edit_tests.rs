@@ -1341,6 +1341,77 @@ fn feature_names(s: &Session) -> Vec<String> {
     s.doc.features.iter().map(|feature| feature.name.clone()).collect()
 }
 
+/// `four_boxes`, after which a box `X` is made and moved to the top: what a caller that read
+/// First…Fourth finds when the timeline changed before its move (#34381).
+fn four_boxes_and_x_on_top() -> Session {
+    let mut s = four_boxes();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [100, 0, 0], "operation": "new_body", "name": "X"}));
+    run(&mut s, "timeline.reorder", json!({"feature": "X", "position": 0}));
+    assert_eq!(feature_names(&s), ["X", "First", "Second", "Third", "Fourth"]);
+    s
+}
+
+/// #34381: `after` and `before` name the place by a feature, found in the timeline as it is when
+/// the command runs, so a move lands next to that feature after the timeline changed. Slot 1,
+/// right after First when the caller read the timeline, is now before First.
+#[test]
+fn the_move_commands_land_next_to_the_feature_after_or_before_names() {
+    let mut s = four_boxes_and_x_on_top();
+    let r = run(&mut s, "timeline.reorder", json!({"feature": "Fourth", "after": "First"}));
+    assert_eq!(feature_names(&s), ["X", "First", "Fourth", "Second", "Third"]);
+    assert_eq!((r["position"].as_u64(), r["from"].as_u64(), r["moved"].as_bool()), (Some(2), Some(4), Some(true)), "{r}");
+    // A feature ahead of its anchor: the slot is counted with the feature still in place.
+    let fourth = s.doc.find_feature("Fourth").unwrap().id;
+    run(&mut s, "timeline.reorder", json!({"feature": "First", "before": "Third"}));
+    assert_eq!(feature_names(&s), ["X", "Fourth", "Second", "First", "Third"]);
+    run(&mut s, "timeline.reorder", json!({"feature": "First", "after": fourth}));
+    assert_eq!(feature_names(&s), ["X", "Fourth", "First", "Second", "Third"]);
+    let r = run(&mut s, "timeline.reorder", json!({"feature": "First", "after": "Fourth"}));
+    assert_eq!(r["moved"], false, "already right after Fourth: {r}");
+
+    let mut s = four_boxes_and_x_on_top();
+    let r = run(&mut s, "timeline.reorder_many", json!({"features": ["Third", "Fourth"], "after": "First"}));
+    assert_eq!(feature_names(&s), ["X", "First", "Third", "Fourth", "Second"]);
+    assert_eq!(r["position"], 2, "the reply gives the slot the anchor named: {r}");
+    run(&mut s, "timeline.reorder_many", json!({"features": ["X", "First"], "before": "Second"}));
+    assert_eq!(feature_names(&s), ["Third", "Fourth", "X", "First", "Second"]);
+
+    let mut s = four_boxes_and_x_on_top();
+    let r = run(&mut s, "timeline.move_many", json!({"features": ["Third", "Fourth"], "after": "First"}));
+    assert_eq!(feature_names(&s), ["X", "First", "Third", "Fourth", "Second"]);
+    assert_eq!(r["position"], 2, "{r}");
+    run(&mut s, "timeline.move_many", json!({"features": ["Second"], "before": "X"}));
+    assert_eq!(feature_names(&s), ["Second", "X", "First", "Third", "Fourth"]);
+}
+
+/// #34381: a call gives exactly one of `position`, `after` and `before`; an anchor the call moves,
+/// or one not found, is refused, and the timeline stays as it was.
+#[test]
+fn the_move_commands_refuse_a_place_that_is_missing_doubled_moved_or_unknown() {
+    let mut s = four_boxes_and_x_on_top();
+    let folder = new_folder(&mut s, json!({"name": "Pair", "features": ["Second", "Third"]}));
+    let before = s.doc.clone();
+    for (id, params, message) in [
+        ("timeline.reorder", json!({"feature": "Fourth"}), "give one of `position`, `after` or `before`"),
+        ("timeline.reorder", json!({"feature": "Fourth", "position": 1, "after": "First"}), "give one of"),
+        ("timeline.reorder_many", json!({"features": ["Fourth"], "after": "First", "before": "First"}), "give one of"),
+        ("timeline.move_many", json!({"features": ["Fourth"], "position": 0, "before": "X"}), "give one of"),
+        ("timeline.reorder", json!({"feature": "Fourth", "after": "Fourth"}), "`after` names Fourth, which this call moves"),
+        ("timeline.reorder_many", json!({"features": ["X", "Fourth"], "before": "Fourth"}), "`before` names Fourth, which this call moves"),
+        ("timeline.move_many", json!({"groups": [folder], "after": "Third"}), "`after` names Third, which this call moves"),
+        ("timeline.reorder", json!({"feature": "Fourth", "after": "Nope"}), "Nope"),
+        ("timeline.reorder_many", json!({"features": ["Fourth"], "before": 999}), "no feature `999`"),
+        ("timeline.move_many", json!({"features": ["Fourth"], "after": null}), "`after` must be an id or name"),
+        ("timeline.reorder", json!({"feature": "Fourth", "before": true}), "`before` must be an id or name"),
+        // An anchor inside a folder is no new rule: a move that splits the folder is refused.
+        ("timeline.reorder", json!({"feature": "First", "after": "Second"}), "contiguous"),
+    ] {
+        let e = s.execute(id, &params).unwrap_err().to_string();
+        assert!(e.contains(message), "{id} {params}: {e}");
+        assert_eq!(s.doc, before, "{id} {params}");
+    }
+}
+
 #[test]
 fn timeline_keys_distinguish_numeric_names_from_ids() {
     let mut s = four_boxes();
