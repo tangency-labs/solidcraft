@@ -5500,6 +5500,10 @@ mod tests {
         let k = Kernel::default();
         let pad = 1e-6 * (1.0 + 1.0) + 1e-9 * 2.0;
         let uv_box = Some([1.0 - pad, 2.0 + pad, 0.0, 1.0]);
+        let small_box = Some([1.9 - 0.5e-5, 1.9 + 0.5e-5, 0.25, 0.75]);
+        let origin_small_least = least_wall(&k, &extruded_ellipse_at(0.0, 0.0), -0.04, small_box)
+            .unwrap()
+            .unwrap();
         for (ox, oy) in [(0.0, 0.0), (3000.0, -3000.0), (1e4, -1e4)] {
             let s = extruded_ellipse_at(ox, oy);
             for d in [-0.02, -0.04, -0.06, -0.0719] {
@@ -5517,6 +5521,21 @@ mod tests {
                     panic!("an inset past the least radius folds ({d} at {ox})");
                 };
                 assert!((largest - 0.072).abs() < 1e-9, "{largest} {d} at {ox}");
+            }
+            // a box 1e-5 of the span wide, well inside it, reads the same least radius here as
+            // at the origin, and the same verdicts; built from a net restricted to the box first
+            // it read 0.0776 here for 0.0761
+            let small_least = least_wall(&k, &s, -0.04, small_box).unwrap().unwrap();
+            assert!(
+                (small_least - origin_small_least).abs() < 1e-9,
+                "{small_least} at {ox}"
+            );
+            for d in [-0.02, -0.04, -0.06, -0.0719] {
+                assert_eq!(
+                    certify_regular(&k, &s, d, small_box).unwrap(),
+                    Regularity::Regular,
+                    "{d} in the small box at {ox}"
+                );
             }
             // the box's own part of a neighbouring span counts, not the whole span: with the
             // first quarter's radius at u = 0 down to 0.048, the box still holds 0.072 at its
