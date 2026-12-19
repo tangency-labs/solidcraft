@@ -3341,10 +3341,14 @@ mod imp {
         let tagged = brep.tagged(0).map_err(sm("stitch"))?;
         let (sewn, _closed) = if cover { tagged.stitch(tol) } else { tagged.stitch_uncovered(tol) }.map_err(sm("stitch"))?;
         // The record-level history the carried-fault verdict judges per curve is proven before the
-        // result is accepted, so the check of the result sees the same history the body keeps.
+        // result is accepted, so the check of the result sees the same history the body keeps. The
+        // export that proves it rewrites what it exports (a sheet kinked a hair, #32959: its
+        // edge's ends then fall outside the face's domain by more than the check allows), so the
+        // check takes the stitch's result as the stitch made it, a copy taken before the export.
+        let made = sewn.try_clone().map_err(sm("stitch"))?;
         let (record, kept) = sewn.to_native_ordered().map_err(|e| failed(format!("SMLib stitch: {e}")))?;
         let h = order.and_then(|order| sewn.history().ok().and_then(|raw| raw.history(&[order], &kept).ok()));
-        accept(&brep, &sewn, h.as_ref())?;
+        accept(&brep, &made, h.as_ref())?;
         Ok((Body::from_smlib_record(record)?, h))
     }
 
