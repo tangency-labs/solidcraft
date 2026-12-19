@@ -4571,6 +4571,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // component where it is modelled rather than where it is shown, rebuild once.
         "stitch-shown-frame".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SheetConvert { .. } | FeatureKind::SheetSurfaceConvert { .. } | FeatureKind::SheetRecognize { .. }) {
+        // Saved converted sheets predating panels keyed by the names of the faces they were, not
+        // the faces' places in the body (#7990), rebuild once with the features after them.
+        "sheet-converted-keys-by-name".hash(&mut h);
+    }
     if matches!(
         f.kind,
         FeatureKind::SheetConvert { .. }
@@ -4637,6 +4642,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved flanges predating a return turned outward keeping the rule's gap off the wall
         // beside (#31196) rebuild once, so a design that comes out differently says so.
         "sheet-return-gap-31196".hash(&mut h);
+    }
+    if matches!(f.kind, FeatureKind::SheetBead { .. }) {
+        // Saved beads, predating the beads kept on the panels they are pressed into (#34191),
+        // rebuild once, and so does every feature after them: their cached sheets keep the beads
+        // in a list beside the panels, which this build does not read.
+        "sheet-beads-on-panels-34191".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
         // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands

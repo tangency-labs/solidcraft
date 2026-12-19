@@ -17,14 +17,14 @@ use crate::SurfaceSheet;
 /// What the builder of a folded sheet made from surfaces sews a face for (see
 /// `sheet_surface_fold::solid`): one of a piece's two caps, on the sheet's surface or the other
 /// face, `at` the middle of the piece, a wall along the run of its outline from `a` through
-/// `mid` to `b` (flat coordinates), a face of the sheet's `bead`th bead (see
+/// `mid` to `b` (flat coordinates), a face of the `bead`th bead on `panel` (see
 /// [`crate::sheet_surface_bead::Form`]), or the `wall`th wall of the `hole`th hole of the
 /// perforation `feature` cut into the solid (#732).
 #[derive(Clone, Debug)]
 pub(crate) enum FaceRole {
     Cap { surface: bool, at: Vec2 },
     Wall { a: Vec2, b: Vec2, mid: Vec2, source: Option<Vec<crate::sheet_surface::ConvertedEdge>> },
-    Bead { bead: usize, face: solidcraft_feature_sheet_metal::BeadFace },
+    Bead { panel: usize, bead: usize, face: solidcraft_feature_sheet_metal::BeadFace },
     Perforation { feature: u64, hole: usize, wall: usize },
 }
 
@@ -39,8 +39,6 @@ pub(crate) struct FaceNamer<'a> {
     dev: &'a Development,
     /// What made each panel, by its key (see [`PanelMade`]).
     recipes: &'a [(String, PanelMade)],
-    /// The sheet's beads, which name their own faces.
-    beads: &'a [crate::SurfaceBead],
     /// Each panel's rims in the flat, and what made each (see [`rim_edges`]).
     rims: Vec<Vec<(Vec2, Vec2, Option<RimEdge>)>>,
     /// Each corner relief cut from the flat (see [`Development::cuts`]), with the panels the two
@@ -56,7 +54,6 @@ impl<'a> FaceNamer<'a> {
         pieces: &[(Piece, Region2)],
         curves: &[(String, String, Vec2, Vec2)],
         recipes: &'a [(String, PanelMade)],
-        beads: &'a [crate::SurfaceBead],
     ) -> FaceNamer<'a> {
         let rims = (0..sheet.panels.len())
             .map(|i| {
@@ -92,7 +89,7 @@ impl<'a> FaceNamer<'a> {
                 _ => None,
             })
             .collect();
-        FaceNamer { sheet, dev, recipes, beads, rims, reliefs }
+        FaceNamer { sheet, dev, recipes, rims, reliefs }
     }
 
     /// What the face made for `role` of `piece` was made for, as the sheet reports it to the model
@@ -136,8 +133,8 @@ impl<'a> FaceNamer<'a> {
             (_, FaceRole::Perforation { feature, hole, wall }) => {
                 Some((SheetPart::Perforation { feature }, Some(hole as f64 * PERFORATION_WALLS + wall as f64)))
             }
-            (_, FaceRole::Bead { bead, face }) => {
-                let b = self.beads.get(bead)?;
+            (_, FaceRole::Bead { panel, bead, face }) => {
+                let b = self.sheet.panels.get(panel)?.beads.get(bead)?;
                 Some((SheetPart::Bead { feature: b.feature, curve: b.curve.clone(), face: crate::sheet_surface_bead::face_role(face) }, None))
             }
             // A cap's pieces (a fold parts the panel) in the order of their panels' keys, which

@@ -341,7 +341,7 @@ fn a_rip_cuts_back_each_stretch_of_its_edge_a_cut_left() {
 
 /// A roll `length` long along its axis, turning through `angle` (radians) round it.
 fn roll(radius: f64, material_inward: bool, length: f64, angle: f64) -> Panel {
-    Panel { name: "roll".into(), surface: Surface::Cylinder { radius, material_inward }, region: rect(0.0, 0.0, length, angle) }
+    Panel { name: "roll".into(), surface: Surface::Cylinder { radius, material_inward }, region: rect(0.0, 0.0, length, angle), beads: Vec::new() }
 }
 
 /// Panels 100 long whose seams run along x: `a`'s at `ya` with its material below, `b`'s at
@@ -399,6 +399,7 @@ fn a_cone_flattens_to_a_sector_at_its_neutral_radii() {
             name: "hopper".into(),
             surface: Surface::Cone { half_angle, material_inward: false },
             region: rect(40.0, 0.0, 90.0, turn),
+            beads: Vec::new(),
         }],
         joints: Vec::new(),
         corners: Vec::new(),
@@ -577,7 +578,7 @@ fn a_cones_flat_maps_back_to_its_parameters() {
         let sheet = Sheet {
             thickness: T,
             k_factor: K,
-            panels: vec![Panel { name: "hopper".into(), surface: surface.clone(), region: rect(40.0, 0.5, 90.0, 5.5) }],
+            panels: vec![Panel { name: "hopper".into(), surface: surface.clone(), region: rect(40.0, 0.5, 90.0, 5.5), beads: Vec::new() }],
             joints: Vec::new(),
             corners: Vec::new(),
             cuts: Vec::new(),

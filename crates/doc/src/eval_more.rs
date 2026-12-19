@@ -1240,6 +1240,26 @@ fn convert_rule(rv: &crate::sheet::RuleValues) -> crate::ConvertRule {
     }
 }
 
+/// The model's names for the faces of the body Convert reads, by their places in it: `mb`, or
+/// `plain`, `mb` with its threaded holes made plain, and the lineage of its faces from `mb`'s. A
+/// face of `plain` is named as the face of `mb` it was; one the plain holes made, by `plain`'s
+/// own name for it.
+fn converted_face_names(mb: &ModelBody, plain: Option<&(ModelBody, crate::lineage::Lineage)>) -> Vec<String> {
+    use solidcraft_kernel::history::FaceOrigin;
+    let names = crate::naming::face_names(mb);
+    let Some((plain, lineage)) = plain else { return names.to_vec() };
+    let own = crate::naming::face_names(plain);
+    (0..plain.body.face_count())
+        .map(|i| {
+            let was = lineage.history.faces.get(i).and_then(|prov| match prov.origins.as_slice() {
+                [FaceOrigin::Face { face, .. }] => names.get(*face).cloned(),
+                _ => None,
+            });
+            was.or_else(|| own.get(i).cloned()).unwrap_or_default()
+        })
+        .collect()
+}
+
 /// Converts the body `body` to sheet metal from its surfaces (#6748), its `faces` as Convert or
 /// Recognize chooses them, the faces at `engrave` engravings of Convert's panels, and the model
 /// keeps the sheet. The sheet is the rule's: its thickness and bends are, whatever the body's.
@@ -1282,7 +1302,8 @@ fn convert_to_sheet(
         },
         None => mb.name.clone(),
     };
-    let (sheet, solid) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &conversion, f.id)?;
+    let names = converted_face_names(&mb, plain.as_ref());
+    let (sheet, solid) = crate::SurfaceSheet::converted(&sheet_name, &r.name, &conversion, f.id, &names)?;
     // Recognizing, a shell's or a plate's recesses are the sheet's, from either face: read where
     // the body has its own thickness, and kept, each as deep from its face, at the rule's.
     // Converting, the body has none of its own: only the engravings the user picked are kept,
@@ -2730,17 +2751,16 @@ pub(super) fn sheet_eval(
             };
             let (rb, rc) = (or(base_radius, rv.bend_radius)?, or(crown_radius, rv.bend_radius)?);
             let (el, m) = (or(end_length, 3.0 * d)?, or(margin, 3.0 * t)?);
-            if sk.beads.len().saturating_add(lines.len()) > crate::sheet_surface_bead::MAX_BEADS {
+            if sk.beads().count().saturating_add(lines.len()) > crate::sheet_surface_bead::MAX_BEADS {
                 return Err(DocError::Invalid(format!("a sheet takes at most {} beads", crate::sheet_surface_bead::MAX_BEADS)));
             }
             let mut sk = sk.clone();
             let mut notes = Vec::new();
             for (curve, pa, pb) in lines {
                 let (panel, qa, qb, far) = on(&sk, pa, pb)?;
-                let bead = crate::SurfaceBead {
+                let bead = solidcraft_feature_sheet_metal::PanelBead {
                     feature: f.id,
                     curve: curve.clone(),
-                    panel,
                     a: qa,
                     b: qb,
                     // Out of the face it is sketched on; with `flip`, out of the other one.
@@ -2752,8 +2772,10 @@ pub(super) fn sheet_eval(
                     crown_radius: rc,
                     end_length: el,
                 };
-                sk.check_new_bead(&bead, m, &mut notes)?;
-                sk.beads.push(bead);
+                sk.check_new_bead(panel, &bead, m, &mut notes)?;
+                if let Some(p) = sk.sheet.panels.get_mut(panel) {
+                    p.beads.push(bead);
+                }
             }
             notes.dedup();
             if !notes.is_empty() {
