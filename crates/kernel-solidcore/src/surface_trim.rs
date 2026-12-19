@@ -410,11 +410,27 @@ pub fn trim_dropped_keep(body: &Body, plane: &Plane, curves: &[Vec<Seg2>], keep:
     }
     let dropped: Vec<Vec<_>> =
         curves.iter().map(|chain| chain.iter().map(|s| crate::smlib_sweeps::curve(plane, s)).collect::<Result<_>>()).collect::<Result<_>>()?;
-    let points: Vec<[f64; 3]> = keep.points().iter().map(|p| [p.x, p.y, p.z]).collect();
-    crate::guard(NAME, || {
-        let (target, order) = crate::splitface::tagged(NAME, body)?;
-        let result = target.trim_by_dropped_curves(&dropped, &points, crate::smlib_sweeps::curve_tolerance(body)).map_err(dropped_refusal)?;
-        let (mut out, history) = crate::splitface::brought_back(NAME, body, &order, &result)?;
+    trim_dropped_curves(NAME, body, &dropped, keep.points(), dropped_refusal)
+}
+
+/// `body` cut along `chains` of 3D curves (each a list of curves meeting end to end) dropped
+/// square onto its faces, keeping the regions of the faces nearest `points` (solidcore's
+/// `trim::trim_by_dropped_curves`, within [`crate::smlib_sweeps::curve_tolerance`]): the core
+/// of [`trim_dropped_keep`], and how Match carries a face's holes onto the surface it rebuilds.
+/// A refusal of the cut is worded by `refusal`. The cut lines are an authored boundary, which
+/// later rebuilds keep. Each kept face is the face it is a piece of (history over `[body]`).
+pub(crate) fn trim_dropped_curves(
+    name: &str,
+    body: &Body,
+    chains: &[Vec<solidcraft_smlib::sweeps::Curve>],
+    points: &[Vec3],
+    refusal: fn(solidcraft_smlib::Error) -> KernelError,
+) -> Result<Body> {
+    let points: Vec<[f64; 3]> = points.iter().map(|p| [p.x, p.y, p.z]).collect();
+    crate::guard(name, || {
+        let (target, order) = crate::splitface::tagged(name, body)?;
+        let result = target.trim_by_dropped_curves(chains, &points, crate::smlib_sweeps::curve_tolerance(body)).map_err(refusal)?;
+        let (mut out, history) = crate::splitface::brought_back(name, body, &order, &result)?;
         // An authored boundary: later rebuilds keep it.
         out.regularization_protected = true;
         Ok(out.with_checked_history(Some(history), &crate::record::counts(&[body])))
