@@ -25,9 +25,10 @@
 //! - **Notifications.** The Euler operators notify through the caller's [`NotifyEnv`];
 //!   the new face's surface owner is named by the caller's `this_face`, as in
 //!   [`p7::make_face_with_curves`].
-//! - **Exact natural trims (WR-722, opt-in `keep_exact_pcurves`).** Faces made on a
-//!   surface's parameter rectangle keep its given iso-line pcurves. Reprojecting a
-//!   closed section at a collapsed horn rail can choose a different singular parameter.
+//! - **Exact natural trims (WR-722).** Faces made on a surface's parameter rectangle
+//!   keep its given iso-line pcurves as their trims; upstream drops them and projects
+//!   each edge's curve again, a fit. Reprojecting a closed section at a collapsed horn
+//!   rail can choose a different singular parameter.
 //! - **Pole partitions.** After continuity splitting, a B-spline patch is also split
 //!   at interior knot iso curves whose positive-weight control points coincide within
 //!   the B-rep tolerance. A horn sweep's collapsed rail then lies on face boundaries,
@@ -304,7 +305,10 @@ fn create_face_in_region_from_surface_impl(
             orientations: natural.orients,
             loop_points: Vec::new(),
         };
-        let keep = k.fixes.keep_exact_pcurves.then_some(true);
+        // Not upstream (WR-722): the natural iso-line pcurves are the edge uses' trims
+        // (`pbOptCrvOnSurf` set), where upstream drops them and projects each edge's
+        // curve again later, a fit that can choose another singular parameter.
+        let keep = Some(true);
         let made = if strict_vertex_tol {
             p7::make_face_with_curves_strict(
                 k,
@@ -1934,7 +1938,6 @@ mod tests {
         use crate::surface::procedural_sweep::ProceduralSweep;
 
         with_brep(|k, b, fenv| {
-            k.fixes.keep_exact_pcurves = true;
             let circle = |frame: Axis2Placement, start, end| {
                 BSplineCurve::create_circle_segment(
                     3,
@@ -1973,6 +1976,51 @@ mod tests {
             eprintln!("horn quarter area {area}, expected {expected}");
             assert!((area - expected).abs() < 1e-3, "{area}");
         });
+    }
+
+    /// A face made on a surface's parameter rectangle keeps the rectangle's natural
+    /// iso-line pcurves as its edge uses' trims (WR-722): every side carries one, and it
+    /// runs from one corner of the rectangle to the next along that side. Upstream drops
+    /// them and leaves each trim to a later projection of the edge's curve, a fit.
+    #[test]
+    fn a_face_on_a_parameter_rectangle_keeps_its_iso_line_trims() {
+        let (made, b) = with_brep(|k, b, fenv| {
+            create_face_in_region_from_surface(k, b, None, Some(plane()), &unit_box(), fenv)
+        });
+        let face = made.unwrap().face;
+        let k = Kernel::default();
+        let edges = crate::topology::topology_traverser::face_edges(&b, face).unwrap();
+        assert_eq!(edges.len(), 4);
+        let corner = |p: Point3| {
+            let on = |x: f64| x.abs() <= 1e-12 || (x - 1.0).abs() <= 1e-12;
+            on(p.x) && on(p.y)
+        };
+        let mut sides = Vec::new();
+        for e in edges {
+            let mut trims = 0;
+            for eu in crate::topology::edge::edgeuses(&b, e, None, None).unwrap() {
+                let Some(trim) =
+                    crate::topology::edgeuse::p1::uv_trim_curve_pointer(&b, eu).unwrap()
+                else {
+                    continue;
+                };
+                let t = trim.natural_interval();
+                let s = trim.evaluate_point(&k, t.min()).unwrap();
+                let f = trim.evaluate_point(&k, t.max()).unwrap();
+                assert!(corner(s) && corner(f), "trim {s:?} -> {f:?}");
+                // one side of the rectangle: the ends differ in exactly one parameter
+                let du = (f.x - s.x).abs();
+                let dv = (f.y - s.y).abs();
+                assert!((du - 1.0).abs() + dv <= 1e-12 || du + (dv - 1.0).abs() <= 1e-12);
+                sides.push(((s.x + f.x) / 2.0, (s.y + f.y) / 2.0));
+                trims += 1;
+            }
+            assert!(trims >= 1, "edge {e:?} has no UV trim");
+        }
+        // the four sides, each once
+        sides.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        sides.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-12 && (a.1 - b.1).abs() <= 1e-12);
+        assert_eq!(sides.len(), 4, "{sides:?}");
     }
 
     #[test]
