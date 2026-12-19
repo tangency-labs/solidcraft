@@ -359,3 +359,27 @@ fn a_generator_that_reads_any_text_does_not_take_another_ones_code() {
         assert!(g.reading.as_ref().unwrap().2.is_ok(), "{code}");
     }
 }
+
+/// An open dialog walks the installed folders for changes at most once a second, not every
+/// frame: within the second it keeps what it read, and after it the walk runs again.
+#[test]
+fn the_installed_folders_are_walked_at_most_once_a_second() {
+    solidcraft_ui_registry::isolated(|| {
+        let (_dir, app, mut d) = opened();
+        let Kind::Generator(g) = &mut d.kind else { panic!("wrong dialog") };
+        let ctx = egui::Context::default();
+        let frame = |g: &mut Gen| {
+            let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                rows(&app, ui, g);
+            });
+        };
+        let unwalked = vec![(PathBuf::from("not walked"), None)];
+        g.fingerprint = Some(unwalked.clone());
+        g.checked = Some(web_time::Instant::now());
+        frame(g);
+        assert_eq!(g.fingerprint.as_ref(), Some(&unwalked), "walked again within the second");
+        g.checked = web_time::Instant::now().checked_sub(FINGERPRINT_EVERY);
+        frame(g);
+        assert_ne!(g.fingerprint.as_ref(), Some(&unwalked), "not walked after the second");
+    });
+}
