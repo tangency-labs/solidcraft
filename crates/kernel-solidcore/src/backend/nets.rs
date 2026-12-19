@@ -7,7 +7,8 @@ use solidcore_ops::continuity::ContinuityTolerances as OpsTolerances;
 use solidcore_ops::surface_cvs::{
     CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceNet as OpsNet, FaceRebuild, FieldLock as OpsLock,
     FieldLocks as OpsLocks, GapTrend as OpsTrend, KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape,
-    RemovedKnot as OpsRemoved, edit_faces, face_edit_net, face_net_check, face_surface_net, field_face as ops_field_face, field_of_moves, offset_field,
+    RemovedKnot as OpsRemoved, edit_faces, face_edit_net, face_net_check, face_surface_net, field_face as ops_field_face, field_of_moves,
+    offset_field,
 };
 use solidcraft_kernel_api::nets::{
     Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, FieldLock, FieldLocks, GapLaw, GapOutlier, GapTrend,

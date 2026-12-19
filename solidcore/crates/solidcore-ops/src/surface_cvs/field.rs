@@ -17,9 +17,7 @@ use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::offset_field::{moved_sides, Locks, OffsetField};
 use solidcore_record::brep::Brep;
 
-use super::{
-    control_net, face_sheet, first_side, follow_and_splice, kernel_surface, untrimmed,
-};
+use super::{control_net, face_sheet, first_side, follow_and_splice, kernel_surface, untrimmed};
 use crate::error::status;
 use crate::session::run;
 use crate::surface::{record, sheet_starting};

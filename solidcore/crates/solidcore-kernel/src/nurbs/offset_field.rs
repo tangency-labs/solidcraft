@@ -370,13 +370,21 @@ impl OffsetField {
     #[must_use]
     pub fn on_net(&self, base: &Surface) -> bool {
         let same = |a: &[f64], b: Option<Vec<f64>>| {
-            b.is_some_and(|b| a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= KNOT_TOL))
+            b.is_some_and(|b| {
+                a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| (x - y).abs() <= KNOT_TOL)
+            })
         };
         self.degrees == base.degrees()
             && self.vectors.len() == base.n() + 1
             && self.vectors.iter().all(|row| row.len() == base.m() + 1)
-            && same(&self.u_knots, base.u_knots().get(..=base.r()).and_then(normalised))
-            && same(&self.v_knots, base.v_knots().get(..=base.s()).and_then(normalised))
+            && same(
+                &self.u_knots,
+                base.u_knots().get(..=base.r()).and_then(normalised),
+            )
+            && same(
+                &self.v_knots,
+                base.v_knots().get(..=base.s()).and_then(normalised),
+            )
     }
 
     /// `base`'s control points each moved by the field's vector at its index, the weights kept:
@@ -393,7 +401,11 @@ impl OffsetField {
             for (j, d) in row.iter().enumerate() {
                 let c = out.cpt_mut(i, j)?;
                 let w = c.w;
-                let at = if w == NOW { Vec3::new(c.x, c.y, c.z) } else { Vec3::new(c.x / w, c.y / w, c.z / w) };
+                let at = if w == NOW {
+                    Vec3::new(c.x, c.y, c.z)
+                } else {
+                    Vec3::new(c.x / w, c.y / w, c.z / w)
+                };
                 *c = CPoint::weighted(at + *d, w);
             }
         }

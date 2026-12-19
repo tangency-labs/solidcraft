@@ -2264,7 +2264,10 @@ fn an_edit_face_widens_a_cylinder_s_top_and_the_cap_follows() {
         .filter(|&n| (net.points[n][2] - h).abs() < 1e-9)
         .map(|n| {
             let p = net.points[n];
-            ((n / net.cols, n % net.cols), [(k - 1.0) * p[0], (k - 1.0) * p[1], 0.0])
+            (
+                (n / net.cols, n % net.cols),
+                [(k - 1.0) * p[0], (k - 1.0) * p[1], 0.0],
+            )
         })
         .collect();
     assert!(moves.len() >= 3, "the top row: {}", moves.len());
@@ -2331,18 +2334,37 @@ fn an_edit_face_flattens_a_round_into_its_chamfer_and_the_ends_follow() {
             })
         })
         .expect("the top front edge");
-    blend_ordered(&b, &order, Blend::Round, &[front], &[r], &[], Corners::Filled, BlendOptions::default()).unwrap();
+    blend_ordered(
+        &b,
+        &order,
+        Blend::Round,
+        &[front],
+        &[r],
+        &[],
+        Corners::Filled,
+        BlendOptions::default(),
+    )
+    .unwrap();
     let before = record(&b);
     let round = side(&before);
-    let rounded = Body::from_record(&before, false).unwrap().0.volume(1e-9).unwrap();
+    let rounded = Body::from_record(&before, false)
+        .unwrap()
+        .0
+        .volume(1e-9)
+        .unwrap();
     let full = length * 3.0 * 4.0;
     let quarter = r * r * (1.0 - std::f64::consts::PI / 4.0) * length;
     assert!((rounded - (full - quarter)).abs() < 1e-6, "{rounded}");
     let net = face_net(&before, round).unwrap();
     let at = |i: usize, j: usize| net.points[i * net.cols + j];
     // The cross-sections run along the index whose lines keep one x.
-    let across_v = (0..net.rows).all(|i| (0..net.cols).all(|j| (at(i, j)[0] - at(i, 0)[0]).abs() < 1e-9));
-    let (sections, points) = if across_v { (net.rows, net.cols) } else { (net.cols, net.rows) };
+    let across_v =
+        (0..net.rows).all(|i| (0..net.cols).all(|j| (at(i, j)[0] - at(i, 0)[0]).abs() < 1e-9));
+    let (sections, points) = if across_v {
+        (net.rows, net.cols)
+    } else {
+        (net.cols, net.rows)
+    };
     assert!(points >= 3, "an arc across the round");
     let point = |s: usize, p: usize| if across_v { (s, p) } else { (p, s) };
     let mut moves = Vec::new();
@@ -2358,9 +2380,17 @@ fn an_edit_face_flattens_a_round_into_its_chamfer_and_the_ends_follow() {
         }
     }
     let held = if across_v {
-        Locks { v_min: Lock::G0, v_max: Lock::G0, ..Locks::default() }
+        Locks {
+            v_min: Lock::G0,
+            v_max: Lock::G0,
+            ..Locks::default()
+        }
     } else {
-        Locks { u_min: Lock::G0, u_max: Lock::G0, ..Locks::default() }
+        Locks {
+            u_min: Lock::G0,
+            u_max: Lock::G0,
+            ..Locks::default()
+        }
     };
     let field = field_of_moves(&before, round, &moves, held).unwrap();
     let after = field_face(&before, round, &field).unwrap();
@@ -2369,7 +2399,14 @@ fn an_edit_face_flattens_a_round_into_its_chamfer_and_the_ends_follow() {
     let v = body.volume(1e-9).unwrap();
     assert!((v - chamfered).abs() <= 1e-6 * chamfered, "{v} {chamfered}");
     // the round's sides stay on the top and the front wall
-    for (a, b) in before.faces.iter().zip(&after.faces).enumerate().filter(|(n, _)| *n != round).map(|(_, p)| p) {
+    for (a, b) in before
+        .faces
+        .iter()
+        .zip(&after.faces)
+        .enumerate()
+        .filter(|(n, _)| *n != round)
+        .map(|(_, p)| p)
+    {
         assert_eq!(a.surface, b.surface);
     }
 }

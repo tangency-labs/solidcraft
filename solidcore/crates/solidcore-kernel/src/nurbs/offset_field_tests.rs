@@ -236,9 +236,12 @@ fn moves_of_held_points_rational_surfaces_and_bad_input_are_refused() {
     let mut rational = s.clone();
     rational.non_rat_to_rat();
     let refined = insert_knots(&rational, &[0.6], Direction::U).unwrap();
-    let field =
-        OffsetField::from_moves(&rational, &[((3, 2), Vec3::new(0.0, 0.0, 1.0))], Locks::default())
-            .unwrap();
+    let field = OffsetField::from_moves(
+        &rational,
+        &[((3, 2), Vec3::new(0.0, 0.0, 1.0))],
+        Locks::default(),
+    )
+    .unwrap();
     assert!(field.apply(&refined).is_err(), "another net");
     let field =
         OffsetField::from_moves(&s, &[((3, 2), Vec3::new(0.0, 0.0, 1.0))], Locks::default())
@@ -265,13 +268,35 @@ fn a_rational_net_takes_its_points_moved_with_their_weights() {
     let round = [(r, 0.0, 1.0), (r, r, w), (0.0, r, 1.0)];
     let net: Vec<Vec<CPoint>> = round
         .iter()
-        .map(|&(x, y, wt)| (0..2).map(|j| CPoint::weighted(Vec3::new(x, y, h * f64::from(j)), wt)).collect())
+        .map(|&(x, y, wt)| {
+            (0..2)
+                .map(|j| CPoint::weighted(Vec3::new(x, y, h * f64::from(j)), wt))
+                .collect()
+        })
         .collect();
-    let s = Surface::new(net, 2, 1, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+    let s = Surface::new(
+        net,
+        2,
+        1,
+        vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+        vec![0.0, 0.0, 1.0, 1.0],
+    )
+    .unwrap();
     assert!(s.is_rational());
-    let moves: Vec<((usize, usize), Vec3)> =
-        round.iter().enumerate().map(|(i, &(x, y, _))| ((i, 1), Vec3::new((k - 1.0) * x, (k - 1.0) * y, 0.0))).collect();
-    let field = OffsetField::from_moves(&s, &moves, Locks { v_min: Lock::G0, ..Locks::default() }).unwrap();
+    let moves: Vec<((usize, usize), Vec3)> = round
+        .iter()
+        .enumerate()
+        .map(|(i, &(x, y, _))| ((i, 1), Vec3::new((k - 1.0) * x, (k - 1.0) * y, 0.0)))
+        .collect();
+    let field = OffsetField::from_moves(
+        &s,
+        &moves,
+        Locks {
+            v_min: Lock::G0,
+            ..Locks::default()
+        },
+    )
+    .unwrap();
     assert!(field.on_net(&s));
     let edited = field.apply(&s).unwrap();
     assert!(edited.is_rational());
@@ -279,10 +304,19 @@ fn a_rational_net_takes_its_points_moved_with_their_weights() {
         let u = f64::from(i) / 20.0;
         let (bottom, top) = (at(&edited, u, 0.0), at(&edited, u, 1.0));
         let radius = |p: Vec3| (p.x * p.x + p.y * p.y).sqrt();
-        assert!((radius(bottom) - r).abs() < 1e-12 && bottom.z.abs() < 1e-12, "{bottom:?}");
-        assert!((radius(top) - k * r).abs() < 1e-12 && (top.z - h).abs() < 1e-12, "{top:?}");
+        assert!(
+            (radius(bottom) - r).abs() < 1e-12 && bottom.z.abs() < 1e-12,
+            "{bottom:?}"
+        );
+        assert!(
+            (radius(top) - k * r).abs() < 1e-12 && (top.z - h).abs() < 1e-12,
+            "{top:?}"
+        );
         let was = at(&s, u, 1.0);
-        assert!((top.x - k * was.x).abs() < 1e-12 && (top.y - k * was.y).abs() < 1e-12, "the rim scaled about the axis");
+        assert!(
+            (top.x - k * was.x).abs() < 1e-12 && (top.y - k * was.y).abs() < 1e-12,
+            "the rim scaled about the axis"
+        );
     }
     // The two straight sides lean out with the rim; the bottom stays.
     assert_eq!(moved_sides(&s, &edited).unwrap(), [true, true, false, true]);
