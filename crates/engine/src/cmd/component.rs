@@ -228,7 +228,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              placements, and the components' images and decals; a part that a component outside it still places stays. Timeline \
              folders it empties go too, and the design becomes active when the active component went. Refused for the design \
              itself, for a component a linked design keeps, and for one that supplies a body transfer recorded outside it → \
-             deleted: component ids, features: feature ids",
+             deleted: component ids, features: feature ids, failing: each feature that worked before and fails \
+             now (a pattern or mirror of its bodies) with its error, as timeline.delete gives it",
         ),
     CommandSpec::new("component.unlock", "Unlock Contents", crate::checked!("component.unlock", unlock))
         .icon("rigid_group")
@@ -914,7 +915,13 @@ fn rename(s: &mut Session, p: &Value) -> Result<Value> {
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.delete";
     let id = component(s, p, "component", cmd)?;
-    reply(delete_components(s, &[id], cmd)?)
+    let worked = super::working_features(s);
+    let mut out = delete_components(s, &[id], cmd)?;
+    // A pattern or mirror that named only the bodies that went now fails: say which, as
+    // `timeline.delete` does, so the caller need not read the timeline again to find them.
+    s.refresh();
+    out.failing = super::newly_failing_features(s, &worked);
+    reply(out)
 }
 
 /// Removes the components `ids` in turn, each with its subcomponents, occurrences and features,
@@ -1047,7 +1054,7 @@ pub(super) fn delete_components(s: &mut Session, ids: &[u64], cmd: &str) -> Resu
     if gone.contains(&s.active_component) {
         s.active_component = 0;
     }
-    Ok(DeleteResult { deleted: gone, features: removed.features, param_warnings: Vec::new() })
+    Ok(DeleteResult { deleted: gone, features: removed.features, failing: Vec::new(), param_warnings: Vec::new() })
 }
 
 /// Removes the timeline folders a deletion emptied (#24529): each of `held` (the folders that held

@@ -2823,3 +2823,29 @@ fn namespace_component_copy_avoids_existing_text_names() {
     let reopened = solidcraft_doc::Document::from_json(&target.doc.to_json()).unwrap();
     assert!(reopened.load_warnings.is_empty(), "{:?}", reopened.load_warnings);
 }
+
+/// A mirror at the top that named only the bodies of a deleted component fails afterwards: the
+/// reply of `component.delete` names it in `failing`, and says nothing of a feature that failed before.
+#[test]
+fn component_delete_names_the_features_it_leaves_failing() {
+    let mut s = Session::default();
+    let part = component(&mut s, "Part");
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"body_name":"Seed"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let mirror = run(&mut s, "solid.mirror", json!({"bodies":["Seed"],"plane":"YZ"}))["feature"].as_u64().unwrap();
+    assert!(s.model.result(mirror).is_some_and(|r| r.error.is_none()));
+
+    let deleted = run(&mut s, "component.delete", json!({"component":part}));
+    let failing = deleted["failing"].as_array().expect("the reply lists what now fails");
+    assert_eq!(failing.len(), 1, "{deleted}");
+    let name = s.doc.feature(mirror).unwrap().name.clone();
+    assert_eq!(failing[0]["feature"], name.as_str(), "{deleted}");
+    assert!(failing[0]["error"].as_str().unwrap().contains("Seed"), "{deleted}");
+
+    // Deleting a component that leaves nothing failing has no `warnings`.
+    let other = component(&mut s, "Other");
+    run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5,"body_name":"Lone"}));
+    run(&mut s, "component.activate", json!({"component":0}));
+    let quiet = run(&mut s, "component.delete", json!({"component":other}));
+    assert!(quiet.get("failing").is_none(), "{quiet}");
+}
