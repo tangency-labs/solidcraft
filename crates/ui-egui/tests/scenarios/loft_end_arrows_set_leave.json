@@ -20,6 +20,8 @@
   {"frames": 5},
   {"drag": [{"handle": "loft.angle.0"}, {"world": [0, -13.2, 3.9]}], "steps": 8},
   {"frames": 5},
+  {"note": "Until the preview accepts that drop, a second drag that is refused would go back to where the first began."},
+  {"until": {"dialog": "dropped: None"}},
   {"expect": {"dialog": "(\"0.1\", Some(0.1))"}},
   {"expect": {"dialog": "(\"-35 deg\", Some(-35.0))"}},
   {"note": "Dropped where the loft is refused (turned past -85 degrees, into the square's plane), the angle arrow goes back to -35 once the preview says so, and the dialog says why."},
