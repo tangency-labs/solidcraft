@@ -4308,11 +4308,13 @@ fn remove_history_folds_a_remove_whose_body_only_the_removed_features_made() {
     run(&mut s, "solid.fillet", json!({"edges": [[60, 10, 10]], "radius": 2}));
     run(&mut s, "solid.box", json!({"corner": [28, -5, -5], "length": 4, "width": 30, "height": 20, "operation": "cut", "name": "Split"}));
     let piece = s.model.state().bodies.iter().map(|b| b.name.clone()).find(|n| n != "Block").expect("the cut splits off a piece");
-    run(&mut s, "solid.fillet", json!({"edges": [[14, 0, 10]], "radius": 1, "body": piece}));
+    // The block keeps its name on the larger piece (#29302): x 0 to 28, 5,600 mm³; the rounded
+    // end, x 32 to 60, is the piece the cut made.
+    run(&mut s, "solid.fillet", json!({"edges": [[45, 0, 10]], "radius": 1, "body": piece}));
     let out = run(&mut s, "body.remove_history", json!({"body": piece}));
     assert_eq!(out["kept"], json!(["Split"]), "{out}");
     let remove = out["remove"].as_str().expect("a Remove feature for the piece the cut made").to_string();
-    run(&mut s, "solid.fillet", json!({"edges": [[45, 0, 10]], "radius": 1, "body": "Block"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[14, 0, 10]], "radius": 1, "body": "Block"}));
     let (block, kept_piece) = (body_shape(&s, "Block"), body_shape(&s, &piece));
 
     let out = run(&mut s, "body.remove_history", json!({"body": "Block"}));

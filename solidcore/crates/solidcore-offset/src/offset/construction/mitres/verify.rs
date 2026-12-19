@@ -180,7 +180,9 @@ pub(crate) fn surface_for_incidence_proof(
                 Ok(with_nurb(k, surface)?.map(|cow| Surface::from(cow.into_owned())))
             }
         }
-        SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) => {
+        // An extrusion (a thicken's unmoved copy of an extruded face, #32027) is proved on its
+        // exact NURB, as spheres and tori are: `curve_on_surfaces` does not take the kind.
+        SurfaceKind::Sphere(_) | SurfaceKind::Torus(_) | SurfaceKind::SurfOfExtrusion(_) => {
             Ok(with_nurb(k, surface)?.map(|cow| Surface::from(cow.into_owned())))
         }
         _ => Ok(None),
