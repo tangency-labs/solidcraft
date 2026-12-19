@@ -2917,43 +2917,54 @@ mod tests {
         assert!(matches!(crate::face_surface(&round, 0), Some(crate::FaceSurface::Cylinder { radius, .. }) if (radius - 10.0).abs() < 1e-6));
     }
 
-    /// #34464: the same strip (0° to 90°, radius 10, 20 tall) continued in Tangent mode past its
-    /// straight edge at (0, 10). The weighted surface's tangent continuation curls (#34307): 15
-    /// mm on, its far edge is at (−1.30, 1.60), 2.06 from the axis, past 90° and inside the
-    /// cylinder, so it has not reached the face; 26 mm on it is at (9.24, 4.65), 10.35 from the
-    /// axis at 26.7°, so on the way from inside the cylinder to outside it, between 0° and 90°,
-    /// it has passed through the face as it was. On main both came back as one clean face: the
-    /// crossing checks test a face against other faces, and there is only one.
+    /// #34464's strip (0° to 90°, radius 10, 20 tall) continued in Tangent mode past its straight
+    /// edge at (0, 10). The continuation used to curl back round the axis and, from 26 mm on,
+    /// through the face (#34307). Since #31971 it runs off flat: the plane y = 10, tangent to the
+    /// cylinder there, out to x = −d. A tangent line never re-enters its circle, so nothing
+    /// crosses the face at any distance. Each extension builds as one face, of area
+    /// 5π · 20 + d · 20, reaching x = −d at y = 10, with nothing said.
     #[test]
-    fn a_tangent_extension_curling_back_through_its_own_face_is_refused() {
+    fn a_tangent_extension_of_the_issues_strip_runs_off_flat_at_every_distance() {
         let c = cylinder_strip(FRAC_PI_2);
         let side = Vec3::new(0.0, 10.0, 10.0);
-        let tangent = |d: f64| with(ExtendMode::Tangent, ExtendLimit::Distance(d), true);
-        let short = extend_surface(&c, &[side], &tangent(15.0)).unwrap();
-        assert_eq!(short.face_count(), 1);
-        // 30 and 40 mm on, the same curl further (its far edge at 25.1° and 23.9°): the crossing
-        // at 26.9° is read along the edge the cut makes there, which a point dropped onto the
-        // extension's surface missed.
-        for d in [26.0, 30.0, 40.0] {
-            let e = extend_surface(&c, &[side], &tangent(d)).unwrap_err().to_string();
-            assert!(e.contains("run back through the face it extends"), "{d}: {e}");
+        for d in [15.0, 26.0, 30.0, 40.0] {
+            let (out, notes) = extend_surface_noted(&c, &[side], &with(ExtendMode::Tangent, ExtendLimit::Distance(d), true)).unwrap();
+            assert_eq!(out.face_count(), 1, "{d}");
+            assert!(notes.is_empty(), "{d}: {notes:?}");
+            let want = 5.0 * PI * 20.0 + d * 20.0;
+            let m = measure(&out).unwrap();
+            let got = m.area;
+            assert!((got - want).abs() < want * 1e-6, "{d}: {got} vs {want}");
+            let bb = m.bbox;
+            assert!((bb.min.x + d).abs() < 1e-6 && (bb.max.y - 10.0).abs() < 1e-6, "{d}: {bb:?}");
         }
     }
 
-    /// The strip of [`a_tangent_extension_curling_back_through_its_own_face_is_refused`] made
-    /// 10 000 tall, extended 26 mm the same way: the extension's cross-section is the same, so it
-    /// crosses the face as it was along the generator at 26.7° (from (10, 0) to (8.93, 4.49), a
-    /// chord of 2 · 10 · sin 13.35° = 4.62 from the nearest edge, the generator at 0°). A
-    /// clearance from the edges taken from the whole body's size (about 10 000 · 1e-3 = 10) would
-    /// skip every point of that line; taken from the face's least extent (its box is 10 across)
-    /// it is a tenth of a millimetre at most (a hundred times the tolerance), so it is refused too.
+    /// A sheet that really does run back through itself: one cubic span, a hook, from (0, 0)
+    /// (control points (15, 0) and (4, 12)) to (4, 6), extruded 0…20. Its end tangent is
+    /// P3 − P2 = (0, −6), straight down, so the flat Tangent run-off past the edge at (4, 6) is
+    /// the plane x = 4 going down. The span is at x = 4 again near its start: x(t) =
+    /// 45t(1 − t)² + 12t²(1 − t) + 4t³ = 4 at t ≈ 0.101, where y(t) = 36t²(1 − t) + 6t³ ≈ 0.34.
+    /// So the run-off meets the face across the line (4, 0.34, z), about 5.66 below the edge.
+    /// 3 mm on, it stops at y = 3, short of that line: checked, it builds as one face and says
+    /// nothing. 10 mm on, it reaches y = −4, through the face. The kernel cannot split the plane
+    /// piece along the spline face it crosses there (SMLib's split refuses its trims), so the
+    /// check cannot be made. The extension is built as asked and says that it was not checked:
+    /// never a silent pass. A crossing the check does read is refused ([`crossing_verdict`]).
     #[test]
-    fn a_tall_strip_curling_back_through_its_own_face_is_refused_too() {
-        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 }];
-        let tall = crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 10_000.0).unwrap();
-        let tangent = with(ExtendMode::Tangent, ExtendLimit::Distance(26.0), true);
-        let e = extend_surface(&tall, &[Vec3::new(0.0, 10.0, 5_000.0)], &tangent).unwrap_err().to_string();
-        assert!(e.contains("run back through the face it extends"), "{e}");
+    fn a_hooked_sheet_run_back_through_itself_is_never_passed_in_silence() {
+        let v = Vec2::new;
+        let hook = vec![Seg2::Cubic { p0: v(0.0, 0.0), p1: v(15.0, 0.0), p2: v(4.0, 12.0), p3: v(4.0, 6.0) }];
+        let sheet = crate::extrude_sheet(&Plane::XY, &[hook], 0.0, 20.0).unwrap();
+        let end = Vec3::new(4.0, 6.0, 10.0);
+        let tangent = |d: f64| with(ExtendMode::Tangent, ExtendLimit::Distance(d), true);
+        let (short, notes) = extend_surface_noted(&sheet, &[end], &tangent(3.0)).unwrap();
+        assert_eq!(short.face_count(), 1);
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!((measure(&short).unwrap().bbox.min.y - 0.0).abs() < 1e-6, "{:?}", measure(&short).unwrap().bbox);
+        let (long, notes) = extend_surface_noted(&sheet, &[end], &tangent(10.0)).unwrap();
+        assert!((measure(&long).unwrap().bbox.min.y + 4.0).abs() < 1e-6, "{:?}", measure(&long).unwrap().bbox);
+        assert!(matches!(notes.as_slice(), [ExtendNote::SelfCrossingUnchecked { .. }]), "{notes:?}");
     }
 
     /// The verdict on #34464's self-crossing read: a crossing is the typed refusal, none passes
