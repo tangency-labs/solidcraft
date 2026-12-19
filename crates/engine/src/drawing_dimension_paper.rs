@@ -338,6 +338,15 @@ pub fn paper_group(
     let line_mm = LineKind::Thin.width_mm(group);
     let turn = Turn::of(rotation);
     let on = anchor_points(resolved, frame, turn, breaks)?;
+    // A break that turns one of an angle's lines, crossing it at a slant, leaves no place to show
+    // the angle it reads (#34337); adding either is refused, but the model can move under them.
+    if let (DimensionKind::Angle { .. }, Some(map)) = (&dimension.kind, breaks) {
+        for &[a, b] in resolved.points.as_chunks::<2>().0 {
+            if !solidcraft_feature_drawing::view_break::keeps_direction(frame, map, frame.to_paper(a), frame.to_paper(b)).ok()? {
+                return None;
+            }
+        }
+    }
     let reach = match &dimension.kind {
         DimensionKind::FlatDistance { a, b, direction, .. } => flat_reach(&on, [a, b], *direction, shape, turn),
         _ => reach_segments(resolved, frame, turn, breaks),
