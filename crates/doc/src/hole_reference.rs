@@ -95,8 +95,13 @@ impl ReferenceFrame {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum LineRef<'a> {
     Edge(Vec3, Option<&'a str>),
-    /// An axis through the origin, along this direction.
-    Axis(Vec3),
+    /// One of the design's axes: through the origin (`through`), along `along`, both where the
+    /// placement resolving it puts them (moved with the body when a seed is taken back, #34880
+    /// review).
+    Axis {
+        through: Vec3,
+        along: Vec3,
+    },
 }
 
 /// The reference frame of a hole placed at `at` (on the surface), drilled along `dir` (into the
@@ -120,7 +125,7 @@ pub fn reference_frame_with(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRe
     let dir = dir.normalized().ok_or_else(|| DocError::Invalid("hole direction".into()))?;
     let finite = |r: &LineRef| match r {
         LineRef::Edge(p, _) => p.is_finite(),
-        LineRef::Axis(a) => a.is_finite(),
+        LineRef::Axis { through, along } => through.is_finite() && along.is_finite(),
     };
     if !at.is_finite() || !refs.iter().all(finite) {
         return Err(DocError::Invalid("reference edges need finite points".into()));
@@ -134,7 +139,7 @@ pub fn reference_frame_with(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRe
     for (k, r) in refs.iter().enumerate() {
         found.push(match r {
             LineRef::Edge(p, name) => Some(find_edge(b, k, *p, *name, exact)?),
-            LineRef::Axis(_) => None,
+            LineRef::Axis { .. } => None,
         });
     }
     let edges: Vec<(Vec3, Vec3, usize)> = found.iter().flatten().copied().collect();
@@ -158,13 +163,13 @@ pub fn reference_frame_with(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRe
                 let side = face_side(b, face, mid, across, normal, size).unwrap_or_else(|| hole_side(mid, across));
                 ReferenceLine { point: mid, along, toward: across * side }
             }
-            (LineRef::Axis(axis), None) => {
+            (LineRef::Axis { through, along: axis }, None) => {
                 // The axis taken onto the face's plane: its part along the face, through the
                 // origin's foot on the plane.
                 let square = || DocError::Invalid(format!("reference {} is an axis square to the face: pick an axis along it", k + 1));
                 let along = (*axis - normal * axis.dot(normal)).normalized().filter(|v| v.dot(*axis).abs() > 1e-6).ok_or_else(square)?;
                 let across = normal.cross(along).normalized().ok_or_else(square)?;
-                let point = flat(Vec3::ZERO);
+                let point = flat(*through);
                 ReferenceLine { point, along, toward: across * hole_side(point, across) }
             }
             (LineRef::Edge(..), None) => return Err(DocError::Invalid(format!("reference edge {} no longer exists", k + 1))),
@@ -181,18 +186,27 @@ pub fn reference_frame_with(st: &ModelState, at: Vec3, dir: Vec3, refs: &[LineRe
 
 /// The frame of the design's origin as a hole's reference (#33236), for a hole at `at` (on its
 /// face) drilled along `dir`: as a reference circle's ([`circle_frame`]) whose centre is the
-/// origin, moved along the drill onto the face's plane through `at`. Its offsets are measured
-/// along the same directions as a circle's. It names the body the hole is drilled into and no
+/// origin (`origin`, where the placement resolving it puts it), moved along the drill onto the
+/// face's plane through `at`. Its offsets are measured along the same directions as a circle's,
+/// square to the drill, so the drill must be square to a flat face at `at`: on a tilted drill
+/// they would leave the face (#34880 review). It names the body the hole is drilled into and no
 /// edge.
-pub fn origin_frame(st: &ModelState, at: Vec3, dir: Vec3) -> Result<CircleFrame> {
+pub fn origin_frame(st: &ModelState, at: Vec3, dir: Vec3, origin: Vec3) -> Result<CircleFrame> {
     let down: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
     if !at.is_finite() {
         return Err(DocError::Invalid("the origin reference needs a finite hole point".into()));
     }
     let b = body_for(st, at, &[])?.ok_or_else(|| DocError::Invalid("no body at the hole for its origin reference".into()))?;
+    // (a hole replayed in its own opening finds no flat face at `at`, and was placed square to
+    // its face when it was made)
+    if let Some((_, _, normal)) = flat_face(b, at, down, &[])?
+        && normal.dot(down).abs() < 1.0 - 1e-9
+    {
+        return Err(DocError::Invalid("the origin reference needs the drill square to the face: tilt the hole or pick edges instead".into()));
+    }
     let [x, y] = offset_axes(down)?;
-    let lift = solidcraft_kernel::affine::distance_along([0.0; 3], down.into(), at.into());
-    let centre: Vec3 = solidcraft_kernel::affine::parallelogram_point([0.0; 3], down.into(), x.into(), lift, 0.0).into();
+    let lift = solidcraft_kernel::affine::distance_along(origin.into(), down.into(), at.into());
+    let centre: Vec3 = solidcraft_kernel::affine::parallelogram_point(origin.into(), down.into(), x.into(), lift, 0.0).into();
     Ok(CircleFrame { body: b.name.clone(), edge: None, centre, x, y, radius: 0.0 })
 }
 
@@ -330,16 +344,24 @@ pub fn reference_names(st: &ModelState, at: Vec3, references: &[crate::HoleRefer
 }
 
 /// A hole's straight references as [`reference_frame_with`] takes them: an edge with its stored
-/// name (`names`, one per reference), or the axis a datum names (#33236).
-pub fn line_refs<'a>(references: &[crate::HoleReference], names: &'a [String]) -> Vec<LineRef<'a>> {
+/// name (`names`, one per reference), or the axis a datum names (#33236), moved by `carry` when
+/// given (a seed resolved as the body was carried, [`datum_origin`]).
+pub fn line_refs<'a>(references: &[crate::HoleReference], names: &'a [String], carry: Option<&crate::Mat>) -> Vec<LineRef<'a>> {
     references
         .iter()
         .enumerate()
         .map(|(i, r)| match r.datum.and_then(crate::HoleDatum::axis) {
-            Some(axis) => LineRef::Axis(axis),
+            Some(axis) => LineRef::Axis { through: datum_origin(carry), along: carry.map_or(axis, |m| crate::apply_vector(m, axis)) },
             None => LineRef::Edge(r.edge.0, names.get(i).map(String::as_str)),
         })
         .collect()
+}
+
+/// The design's origin as a hole's references see it: where `carry` takes it, when a seed is
+/// resolved as the body was carried by the Moves after the hole, so the origin and axes follow the
+/// body as its edges do; else the origin itself.
+pub fn datum_origin(carry: Option<&crate::Mat>) -> Vec3 {
+    carry.map_or(Vec3::ZERO, |m| crate::apply_point(m, Vec3::ZERO))
 }
 
 /// The (non-mesh) body whose surface is nearest `p`; of the bodies equally near (parts that touch

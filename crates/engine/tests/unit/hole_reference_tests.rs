@@ -291,6 +291,13 @@ fn a_datum_reference_that_cannot_place_a_hole_is_refused() {
     refused(&mut s, json!([{"axis": "w", "distance": 3}]), "must be \"x\", \"y\" or \"z\"");
     refused(&mut s, json!([{"origin": true, "axis": "x"}]), "give one");
     assert!(s.doc.features.iter().all(|f| !matches!(f.kind, FeatureKind::Hole { .. })), "nothing was added");
+    // The origin's offsets are measured square to the drill: on a drill tilted to the top face
+    // they would leave it, and the cylinder would start inside the plate (#34880 review).
+    let tilted = json!({"base": [25, 20, 10], "axis": [-1, 0, 1], "radius": 2, "height": 5, "operation": "join", "references": [{"origin": true}]});
+    match s.execute("solid.cylinder", &tilted) {
+        Err(e) => assert!(e.to_string().contains("square to the face"), "{e}"),
+        Ok(_) => panic!("a tilted cylinder on the origin is refused"),
+    }
 }
 
 #[test]

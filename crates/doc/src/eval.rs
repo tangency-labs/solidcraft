@@ -19175,7 +19175,7 @@ pub(crate) fn hole_spots<'a>(
             // Why a free start stays off the faces, said by every path that evaluates the hole.
             let problem = (*position_in_component && points.is_none()).then(|| hole_free_start(st, f, p, dir).problem()).flatten().map(str::to_owned);
             let (at, ahead) = hole_surface_start(st, f, p, dir);
-            let at = with_references(vals, st, f, at, dir, true)?;
+            let at = with_references(vals, st, f, at, dir, true, None)?;
             let dir = if *position_in_component { dir } else { hole_dir_into_face(st, at, dir, hole_drill_scope(f), hole_mirrors_outward(f))? };
             let (start, advanced) = hole_surface_start(st, f, at, dir);
             let moved = if points.is_none() && references.is_empty() {
@@ -19388,7 +19388,7 @@ pub(crate) fn hole_measure_shifts(
     if !matches!(&f.kind, FeatureKind::Hole { measure_from: crate::HoleMeasure::Position, .. }) {
         return Ok(Vec::new());
     }
-    let (given, _) = hole_spots_raw(doc, vals, st, f, None)?;
+    let (given, _) = hole_spots_raw(doc, vals, st, f, None, None)?;
     Ok(spots.iter().zip(&given).map(|(spot, from)| hole_axis_shift(from.at, spot.at, dir)).collect())
 }
 
@@ -19420,13 +19420,15 @@ pub(crate) fn hole_kind_shifted(vals: &BTreeMap<String, Value>, hole: &HoleKind,
 }
 
 /// A hole's spots as given (not yet moved onto the surface) and its direction. A Single hole's
-/// reference edges are found in `placed_in`, the model the hole was placed in, when given.
+/// reference edges are found in `placed_in`, the model the hole was placed in, when given; its
+/// origin and axis references are taken where `carry` moves them, when given (#34880 review).
 fn hole_spots_raw<'a>(
     doc: &Document,
     vals: &BTreeMap<String, Value>,
     st: &ModelState,
     f: &'a Feature,
     placed_in: Option<&ModelState>,
+    carry: Option<&crate::Mat>,
 ) -> Result<(Vec<HoleSpot<'a>>, Vec3)> {
     let FeatureKind::Hole { position, at, direction, points, from_position, .. } = &f.kind else {
         return Err(DocError::Invalid("not a hole".into()));
@@ -19454,8 +19456,8 @@ fn hole_spots_raw<'a>(
             // `p` and the reference edges directly.
             let p = match placed_in {
                 _ if hole_references(f).is_empty() => p,
-                Some(before) => with_references(vals, before, f, hole_start(before, f, p, dir), dir, false)?,
-                None => with_references(vals, st, f, p, dir, false)?,
+                Some(before) => with_references(vals, before, f, hole_start(before, f, p, dir), dir, false, carry)?,
+                None => with_references(vals, st, f, p, dir, false, carry)?,
             };
             Ok((
                 vec![HoleSpot { at: p, point: None }],
@@ -19496,10 +19498,12 @@ fn hole_spots_before_moves<'a>(
     own: u64,
     copier: Option<usize>,
 ) -> Result<(Vec<HoleSpot<'a>>, Vec3)> {
-    let (mut spots, mut dir) = hole_spots_raw(doc, vals, st, f, None)?;
-    if !hole_references(f).is_empty()
-        && let Some(back) = moves_since(doc, st, f, own, copier).and_then(|c| crate::mat_inverse(&c))
-    {
+    // The origin and axes a reference names stay where they are while its edges move with the
+    // body, so they are resolved as carried with it: the spot then moves with the body as a
+    // whole, and taking it back gives the spot as drawn (#34880 review).
+    let carry = if hole_references(f).is_empty() { None } else { moves_since(doc, st, f, own, copier) };
+    let (mut spots, mut dir) = hole_spots_raw(doc, vals, st, f, None, carry.as_ref())?;
+    if let Some(back) = carry.as_ref().and_then(crate::mat_inverse) {
         for spot in &mut spots {
             spot.at = crate::apply_point(&back, spot.at);
         }
@@ -19586,15 +19590,24 @@ fn turned_box(b: kernel::Body, pivot: Vec3, turn: Option<&crate::Mat>) -> Result
 /// distances in the plane of the flat face at its base, square to its axis.
 fn cylinder_base(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, base: &crate::PointExpr, axis: Vec3) -> Result<Vec3> {
     let at = point(vals, base)?;
-    with_references(vals, st, f, at, -axis, true)
+    with_references(vals, st, f, at, -axis, true, None)
 }
 
 /// Where a Single hole (or a cylinder) with reference edges (#37) is placed: at its distances
 /// from the edges' lines, in the plane of the face at `at` (on the surface), the edges found by
 /// their names, else their points. A feature without reference edges stays at `at`. With
 /// `on_face` the centre must lie on that face; a pattern or mirror replaying a hole that is
-/// already drilled finds its centre in the opening and doesn't ask (#8055).
-fn with_references(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, at: Vec3, dir: Vec3, on_face: bool) -> Result<Vec3> {
+/// already drilled finds its centre in the opening and doesn't ask (#8055). The origin and axes
+/// are taken where `carry` moves them, when given ([`hole_spots_raw`]).
+fn with_references(
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    at: Vec3,
+    dir: Vec3,
+    on_face: bool,
+    carry: Option<&crate::Mat>,
+) -> Result<Vec3> {
     let references = hole_references(f);
     if references.is_empty() {
         return Ok(at);
@@ -19606,7 +19619,7 @@ fn with_references(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature,
         let offset = [val(vals, &o.x, Kind::Length)?, val(vals, &o.y, Kind::Length)?];
         // The design's origin (#33236) is placed from as a circle's centre is.
         if r.datum == Some(crate::HoleDatum::Origin) {
-            return crate::hole_reference::origin_frame(st, at, dir)?.place(offset);
+            return crate::hole_reference::origin_frame(st, at, dir, crate::hole_reference::datum_origin(carry))?.place(offset);
         }
         let name = f.edge_names.first().map(String::as_str);
         return crate::hole_reference::circle_frame(st, at, dir, (r.edge.0, name), false)?.place(offset);
@@ -19618,7 +19631,7 @@ fn with_references(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature,
     for r in references {
         distances.push(val(vals, &r.distance, Kind::Length)?);
     }
-    let lines = crate::hole_reference::line_refs(references, &f.edge_names);
+    let lines = crate::hole_reference::line_refs(references, &f.edge_names, carry);
     let frame = crate::hole_reference::reference_frame_with(st, at, dir, &lines, false)?;
     let centre = frame.place(at, &distances)?;
     if on_face && !crate::hole_reference::on_reference_face(st, &frame, centre) {
@@ -29633,7 +29646,7 @@ fn replay_planned(
                 }
                 None => None,
             };
-            let (spots, dir) = hole_spots_raw(doc, vals, &from, src, placed_in.as_deref())?;
+            let (spots, dir) = hole_spots_raw(doc, vals, &from, src, placed_in.as_deref(), None)?;
             // A body transfer between the hole and this pattern has baked its frame change into
             // the body: the copies are seeded from the hole as carried, not from its authored
             // spot, where the body no longer is.

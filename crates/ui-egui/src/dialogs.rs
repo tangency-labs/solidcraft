@@ -13852,6 +13852,10 @@ fn cylinder_references_now(s: &Session, id: u64) -> Option<Vec<Value>> {
     if references.is_empty() {
         return None;
     }
+    // The design's origin and axes (#33236) are where they are: sent as saved (#34880 review).
+    if references.iter().any(|r| r.datum.is_some()) {
+        return Some(references.iter().map(crate::hole_refs::reference_param).collect());
+    }
     let st = crate::open_meshing::session_world(s);
     let [x, y, z] = base.clone().map(|c| c.parse::<f64>().ok());
     // On a reference circle (#18047): the circle where it is now, with its saved offset.

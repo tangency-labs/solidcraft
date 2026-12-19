@@ -61,6 +61,10 @@ pub struct Refs {
     offset_shown: [Option<String>; 2],
     circled: Option<Circled>,
     seen_circle: Option<SeenCircle>,
+    /// The saved references of a feature that names the design's origin or an axis (#33236),
+    /// which the reference inputs cannot show yet: OK sends them as they were while no reference
+    /// is picked, so an edit leaves the placement as it was (#34880 review).
+    kept: Vec<HoleReference>,
 }
 
 /// The circle frame found for Reference 1 (none when it is not a circle), and what it was found
@@ -566,9 +570,13 @@ pub(crate) fn input_rows(d: &mut Dialog, host: &mut impl crate::dialogs::tool_bo
     enter
 }
 
-/// The `references` OK sends: each picked edge (a point on it) with its distance.
+/// The `references` OK sends: each picked edge (a point on it) with its distance; the saved
+/// references kept for a feature that names the origin or an axis, while none is picked.
 pub(crate) fn params(d: &Dialog) -> Vec<Value> {
     let Some(refs) = refs(d).filter(|_| takes(d)) else { return Vec::new() };
+    if !refs.kept.is_empty() && edges(d).iter().all(Option::is_none) {
+        return refs.kept.iter().map(reference_param).collect();
+    }
     if circled(d)
         && let Some(p) = edges(d)[0]
     {
@@ -587,10 +595,38 @@ pub(crate) fn params(d: &Dialog) -> Vec<Value> {
         .collect()
 }
 
+/// A saved reference as `solid.hole` (or `solid.cylinder`) takes it: the origin with its offset,
+/// an axis with its distance, a circle with its offset, else an edge (a point on it) with its
+/// distance.
+pub(crate) fn reference_param(r: &HoleReference) -> Value {
+    let offset = |o: &solidcraft_engine::doc::CircleOffset| json!([o.x.to_string(), o.y.to_string()]);
+    let p = r.edge.0;
+    match (r.datum, &r.circle) {
+        (Some(solidcraft_engine::doc::HoleDatum::Origin), Some(o)) => json!({"origin": true, "offset": offset(o)}),
+        (Some(solidcraft_engine::doc::HoleDatum::Origin), None) => json!({"origin": true}),
+        (Some(datum), _) => {
+            let axis = match datum {
+                solidcraft_engine::doc::HoleDatum::X => "x",
+                solidcraft_engine::doc::HoleDatum::Y => "y",
+                _ => "z",
+            };
+            json!({"axis": axis, "distance": r.distance.to_string()})
+        }
+        (None, Some(o)) => json!({"circle": [p.x, p.y, p.z], "offset": offset(o)}),
+        (None, None) => json!({"edge": [p.x, p.y, p.z], "distance": r.distance.to_string()}),
+    }
+}
+
 /// Editing a hole (or a cylinder) with reference edges: the edges picked again where they are
 /// now, their distances, and the place where those distances put it now.
 pub(crate) fn restore(s: &Session, d: &mut Dialog, references: &[HoleReference], names: &[String], decimals: u8) {
     if references.is_empty() {
+        return;
+    }
+    if references.iter().any(|r| r.datum.is_some()) {
+        if let Some(refs) = refs_mut(d) {
+            refs.kept = references.to_vec();
+        }
         return;
     }
     let Some(at) = place(d) else { return };
