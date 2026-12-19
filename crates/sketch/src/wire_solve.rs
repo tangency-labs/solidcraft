@@ -1753,8 +1753,18 @@ impl Sketch {
     /// Solve the 3D constraints, moving drawn fit points. With `hold`, that point is kept at
     /// its position when the constraints allow (a drag); otherwise it moves like any other.
     /// With `count`, the freedoms left are counted (a rank pass the frames of a drag skip).
-    /// Planar geometry is never touched. A failed solve leaves every point where it was.
+    /// Planar geometry is never touched. A failed solve leaves every point where it was. The
+    /// blends that follow their curves are then made again from them
+    /// ([`Sketch::follow_blends`]), and their inner control points are not counted free.
     pub fn solve_wires_with(&mut self, hold: Option<&WirePoint>, count: bool) -> WireReport {
+        let mut rep = self.solve_wire_constraints(hold, count);
+        let set = self.follow_blends();
+        rep.dof = rep.dof.saturating_sub(set.saturating_mul(3));
+        rep
+    }
+
+    /// [`Sketch::solve_wires_with`] before the blends follow.
+    fn solve_wire_constraints(&mut self, hold: Option<&WirePoint>, count: bool) -> WireReport {
         let mut rep = WireReport::new();
         // Every fit point of every drawn curve, by curve.
         let mut first: HashMap<String, (usize, usize)> = HashMap::new();

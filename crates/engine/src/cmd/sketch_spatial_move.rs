@@ -242,6 +242,8 @@ impl Picks {
         for (mut wire, became_3d) in new_curves.chain(drawn_copies) {
             if copy {
                 wire.id = sk.fresh(if wire.fit.len() == 1 && wire.exact.is_empty() { "q" } else { "w" })?;
+                // A copy of a blend is a curve of its own: it follows no curves.
+                wire.blend = None;
             }
             if became_3d {
                 promoted.push(wire.id.clone());
@@ -357,7 +359,7 @@ fn promote_curve(sk: &Sketch, ci: usize, id: &str, plane: Plane, copy: bool) -> 
 }
 
 fn promoted_wire(id: String, pts: Vec<Vec3>, fit: Vec<Vec3>, exact: Vec<WireCurve>) -> Wire {
-    Wire { id, pts, fit, exact, space: WireSpace::Component, link: None, arc: None, control: None, ink_diameter: None, ink_color: None }
+    Wire { id, pts, fit, exact, space: WireSpace::Component, link: None, arc: None, control: None, ink_diameter: None, ink_color: None, blend: None }
 }
 
 fn carry_wire(wire: &mut Wire, matrix: &Matrix) {

@@ -36,6 +36,7 @@ pub mod extrude;
 pub mod forms;
 pub mod frame;
 pub mod hash;
+pub mod hermite;
 pub mod interval;
 pub mod lean_geom;
 pub mod loop_corner;

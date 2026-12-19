@@ -89,7 +89,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&BLEND_CURVE3D_CONTRACT)
         .output(output_schema_for::<Curves3dResult>)
         .params(concat!(
-            "a, b: an end of each of two 3D curves of the sketch, as the curve's id and `.start` or `.end` (`w1.end`, `w2.start`): curves drawn in it (3D Line, 3D Arc, 3D Spline, 3D Control Point Spline) or model edges included with sketch.include_3d. Joins the two ends with one curve tangent (G1) to both where it meets them: it runs on from `a` and into `b`, each inner control point a third of the distance between the ends along that end's tangent. Kept as a 3D control point spline of four control points, joined to the ends with a Coincident each; it does not follow a later change of the curves' directions (needs 3D Sketch on)",
+            "a, b: an end of each of two 3D curves of the sketch, as the curve's id and `.start` or `.end` (`w1.end`, `w2.start`): curves drawn in it (3D Line, 3D Arc, 3D Spline, 3D Control Point Spline) or model edges included with sketch.include_3d. Joins the two ends with one curve that runs on from `a` and into `b`. continuity: g1 (default), g2, g3 or g4: at g1 tangent to both, each inner control point a third of the distance between the ends along that end's tangent (a cubic); above it one Bézier of degree 5, 7 or 9 whose curvature (g2), curvature rate and torsion (g3) and next derivative (g4) along its length match each curve's at its end, an arc's 1/R towards its centre included. Kept as a 3D control point spline joined to the ends with a Coincident each, made again from the curves whenever they move or turn while its ends stay on theirs and no other constraint holds it; its inner control points follow the curves and cannot be moved (needs 3D Sketch on)",
             created_doc!()
         )),
     CommandSpec::new("sketch.point3d", "3D Point", crate::checked!("sketch.point3d", point3d))
@@ -461,7 +461,9 @@ fn arc3d(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `sketch.blend_curve3d` (#7831): one curve from end `a` of a 3D curve to end `b` of another,
-/// tangent to both ([`solidcraft_sketch::Sketch::blend_wire_ends`] has the construction). Its
+/// tangent to both, or with `continuity` up to G4 (#34066)
+/// ([`solidcraft_sketch::Sketch::blend_wire_ends_to`] has the construction), which follows the
+/// curves as they move ([`solidcraft_sketch::Sketch::follow_blends`]). Its
 /// ends are joined to the ends it was made on: to drawn curves as any drawn curve is, and to a
 /// model edge included in the sketch with a Coincident to that edge's end, so the blend stays on
 /// both when the sketch is solved.
@@ -470,6 +472,7 @@ fn blend_curve3d(s: &mut Session, p: &Value) -> Result<Value> {
     let target = sketch_store::target(s, p, cmd)?;
     let end = |key: &str| p.get(key).and_then(CurveEnd::read).ok_or_else(|| bad(cmd, format!("`{key}` {CURVE_END_MUST}")));
     let (a, b) = (end("a")?, end("b")?);
+    let order = super::sketch_create::blend_order(p, cmd)?;
     let ((id, joints), info) = edit(s, p, cmd, false, |sk, doc| {
         needs_3d(sk, cmd)?;
         for end in [&a, &b] {
@@ -478,7 +481,7 @@ fn blend_curve3d(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         let which = |end: &CurveEnd| if end.at_end { WireEnd::End } else { WireEnd::Start };
-        let id = sk.blend_wire_ends((a.curve.as_str(), which(&a)), (b.curve.as_str(), which(&b)))?;
+        let id = sk.blend_wire_ends_to((a.curve.as_str(), which(&a)), (b.curve.as_str(), which(&b)), order)?;
         let mut joints = join_in(sk, doc, target, std::slice::from_ref(&id))?;
         for (end, own) in [(&a, "start"), (&b, "end")] {
             if !sk.wires.iter().any(|w| w.id == end.curve && w.link.is_some()) {
@@ -544,6 +547,9 @@ fn move3d(s: &mut Session, p: &Value) -> Result<Value> {
             .filter(|w| !w.fit.is_empty() && w.link.is_none())
             .ok_or_else(|| bad(cmd, format!("`{wire}` is not an editable drawn 3D curve")))?;
         let from = drawn.fit.get(index).copied().ok_or_else(|| bad(cmd, format!("`{wire}` has no drawn point {index}")))?;
+        if index > 0 && index + 1 < drawn.fit.len() && sk.is_following_blend(&wire) {
+            return Err(bad(cmd, format!("`{wire}` is a blend that follows its curves: its inner control points move with them")));
+        }
         let to = match (to, by) {
             (Some(t), _) => {
                 if drawn.space == WireSpace::Component {

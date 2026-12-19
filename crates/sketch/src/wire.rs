@@ -9,6 +9,7 @@ use solidcraft_geom::prelude::*;
 
 use crate::link::{Link, LinkGeom, LinkKind, LinkSource};
 use crate::model::{Result, Sketch, SketchError, in_range3, radius_in_range};
+use crate::wire_blend::WireBlend;
 use crate::wire_solve::{WireConstraintKind, WirePoint};
 
 /// Most points one wire may have.
@@ -95,6 +96,11 @@ pub struct Wire {
     /// curves). Set when the link is resolved, with `pts`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exact: Vec<WireCurve>,
+    /// A 3D blend curve's two curve ends and continuity (#34066): the blend is made again from
+    /// them as they move ([`Sketch::follow_blends`]). Absent on every other curve, and on blends
+    /// saved before it, which keep the shape they were made with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend: Option<WireBlend>,
 }
 
 /// One exact piece of a 3D sketch curve ([`Wire::exact`]): a record curve on its interval.
@@ -519,6 +525,7 @@ impl Sketch {
                 arc: None,
                 control: None,
                 exact: Vec::new(),
+                blend: None,
             });
         }
         Ok(())
@@ -560,6 +567,7 @@ impl Sketch {
             arc: None,
             control: None,
             exact: Vec::new(),
+            blend: None,
         });
         Ok(id)
     }
@@ -591,6 +599,7 @@ impl Sketch {
             arc: Some(arc),
             control: None,
             exact: Vec::new(),
+            blend: None,
         });
         Ok(id)
     }
@@ -612,6 +621,7 @@ impl Sketch {
             arc: None,
             control: Some(WireControl { degree }),
             exact: Vec::new(),
+            blend: None,
         });
         Ok(id)
     }
@@ -680,12 +690,20 @@ impl Sketch {
                 w.pts = pts;
             }
         }
+        // A blend on a curve that moved follows it, solved or not.
+        self.follow_blends();
         Ok(n)
     }
 
     /// Remove wires by id.
     pub fn remove_wires(&mut self, ids: &[String]) {
         self.wires.retain(|w| !ids.contains(&w.id));
+        // A blend whose curve is gone stays where it is.
+        for w in &mut self.wires {
+            if w.blend.as_ref().is_some_and(|b| ids.contains(&b.a) || ids.contains(&b.b)) {
+                w.blend = None;
+            }
+        }
         self.prune_wire_constraints();
         self.prune_equations(&ids.iter().cloned().collect());
         self.prune_links();
@@ -884,6 +902,8 @@ impl Sketch {
             piece.fit = fit;
             piece.arc = arc;
             piece.pts = pts;
+            // A piece is not the blend it was cut from.
+            piece.blend = None;
             new_wires.push(piece);
         }
         // The budget of the result: the old curve gone, every piece (the first too) in.

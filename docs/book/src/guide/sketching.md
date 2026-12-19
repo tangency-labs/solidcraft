@@ -598,11 +598,15 @@ as `a` and `b`.
 smooth curve that is tangent to both. Click near an end of the first curve, then near an end of
 the second; the curve the second click would make shows before you click. The ends can belong
 to a 3D line, arc or spline, or to a model edge that **Include 3D Geometry** brought into the
-sketch. The result is a 3D control point spline of four control points, joined to both ends, so
-it follows an end that moves. It keeps the shape it was made with: after you change the direction
-of one of the curves or move an end the blend is joined to, delete the blend and make it again.
-Scripts call `sketch.blend_curve3d` with the two ends as `a` and `b`, each a curve's id and
-`.start` or `.end`, such as `w1.end`.
+sketch. The result is a 3D control point spline of four control points, joined to both ends. It
+follows its curves: when one of them moves or turns, the blend is made again from them, as long
+as its ends stay on theirs and no other constraint holds it; its inner control points are the
+curves' to set. Scripts call `sketch.blend_curve3d` with the two ends as `a` and `b`, each a
+curve's id and `.start` or `.end`, such as `w1.end`. With `continuity` set to `g2`, `g3` or `g4`
+the blend is one curve of degree 5, 7 or 9 that also matches each curve's curvature where it meets
+it (an arc's 1/R towards its centre), then the curvature's rate and the twist out of its plane
+(torsion), then one more derivative: for rails and boundary curves of smooth surfaces. Designs
+saved before this keep their blends as they were made.
 
 Enable **Select 3D sketch curve points** in **Preferences > Sketch** to show and select drawn
 3D curve points as construction references after finishing the sketch. This option is off by default.

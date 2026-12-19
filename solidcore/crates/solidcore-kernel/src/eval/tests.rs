@@ -1210,6 +1210,52 @@ fn curve_jets_are_exact_on_every_kind() {
     }
 }
 
+/// A curve's derivatives up to the fourth, exactly: a circle of radius R about `o` in its frame
+/// `(x, y)` is `o + R(x cos t + y sin t)`, whose k-th derivative turns `(cos, sin)` a quarter
+/// turn k times; a line's are zero past the first; the quarter circle of radius 2 about the
+/// origin as a rational quadratic B-spline has its point and tangent as its jet and its
+/// curvature vector `−p/4` as the part of `r''` across it over `|r'|²`.
+#[test]
+fn curve_derivatives_are_exact_to_the_fourth() {
+    let frame = tilted();
+    let (o, x, y) = (Vec3::from(frame.origin), Vec3::from(frame.x_axis), Vec3::from(frame.y_axis));
+    let circle = CurveEval::new(&Curve::Circle { frame, radius: 3. }).unwrap();
+    for t in [0.0, 0.9, 4.0] {
+        let d = circle.derivatives(t, 4).unwrap();
+        let (s, c) = det::sin_cos(t);
+        let want = [
+            o + (x * c + y * s) * 3.,
+            (y * c - x * s) * 3.,
+            (x * c + y * s) * -3.,
+            (x * s - y * c) * 3.,
+            (x * c + y * s) * 3.,
+        ];
+        for (k, (got, want)) in d.iter().zip(want).enumerate() {
+            assert!(close(*got, want, 1e-14), "order {k} at {t}: {got:?} against {want:?}");
+        }
+        let (p, d1) = circle.derivs(t).unwrap();
+        assert!(close(d[0], p, 1e-15) && close(d[1], d1, 1e-15), "the first-order evaluation's");
+    }
+    let line = CurveEval::new(&Curve::Line { start: [1., 0., 0.], end: [4., 4., 0.] }).unwrap();
+    assert_eq!(line.derivatives(0.5, 3).unwrap(), vec![Vec3::new(2.5, 2., 0.), Vec3::new(3., 4., 0.), Vec3::ZERO, Vec3::ZERO]);
+    assert_eq!(line.derivatives(0.5, 0).unwrap(), vec![Vec3::new(2.5, 2., 0.)]);
+    assert!(line.derivatives(0.5, 5).is_none(), "above the fourth");
+    assert!(line.derivatives(f64::NAN, 1).is_none());
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let quarter = CurveEval::new(&Curve::RationalSpline {
+        knots: vec![0., 0., 0., 1., 1., 1.],
+        homogeneous: vec![[2., 0., 0., 1.], [2. * w, 2. * w, 0., w], [0., 2., 0., 1.]],
+    })
+    .unwrap();
+    for t in [0.0, 0.4, 1.0] {
+        let d = quarter.derivatives(t, 2).unwrap();
+        let j = quarter.jet(t).unwrap();
+        assert!(close(d[0], j.point, 1e-14) && close(d[1].normalized().unwrap(), j.tangent, 1e-12));
+        let across = (d[2] - j.tangent * d[2].dot(j.tangent)) * (1.0 / d[1].len2());
+        assert!(close(across, d[0] * -0.25, 1e-12), "{t}: {across:?}");
+    }
+}
+
 /// A nest of curves taken apart one level at a time: dropped whole, it would recurse as deep as
 /// it is nested.
 fn take_apart(c: Curve) {
