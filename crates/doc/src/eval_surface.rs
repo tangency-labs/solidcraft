@@ -512,8 +512,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 None => {
                     let d = val(vals, distance, Kind::Length)?;
                     let (out, notes) = kernel::extend_surface_noted(&sheet, &crate::plain(edges), &at(kernel::ExtendLimit::Distance(d)))?;
-                    // Never silent: an edge whose distance is met at its side's middle only.
-                    for said in notes.iter().filter_map(|n| middle_only(n, d)) {
+                    // Never silent: an edge whose distance is met at its side's middle only, an
+                    // extension that could not be checked for running back through its face.
+                    for said in notes.iter().filter_map(|n| middle_only(n, d).or_else(|| self_crossing_unchecked(n))) {
                         super::append_warning(warning, said);
                     }
                     out
@@ -2565,9 +2566,42 @@ fn middle_only(n: &kernel::ExtendNote, d: f64) -> Option<String> {
     }
 }
 
+/// What Surface Extend says about an extension that could not be checked for running back
+/// through the face it extends ([`kernel::ExtendNote::SelfCrossingUnchecked`], #34464): it is
+/// built as asked, and the user is told it was not checked. Nothing for another note.
+fn self_crossing_unchecked(n: &kernel::ExtendNote) -> Option<String> {
+    match n {
+        kernel::ExtendNote::SelfCrossingUnchecked { why } => Some(format!(
+            "the extension could not be checked for running back through the face it extends ({why}), so it is built unchecked: look it over"
+        )),
+        _ => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #34464: an extension the self-crossing check could not be made on is built and said,
+    /// with the kernel's reason, after a warning already said; the other note is not taken for it.
+    #[test]
+    fn an_extension_not_checked_against_its_own_face_says_so() {
+        let n = kernel::ExtendNote::SelfCrossingUnchecked { why: "a classification found 0 nearest points".into() };
+        assert_eq!(
+            self_crossing_unchecked(&n).as_deref(),
+            Some(
+                "the extension could not be checked for running back through the face it extends (a classification found 0 nearest points), so it is built unchecked: look it over"
+            )
+        );
+        assert_eq!(middle_only(&n, 20.0), None);
+        let other = kernel::ExtendNote::MiddleOnly { at: Vec3::new(0.0, 0.0, 0.0), uniform_up_to: None, why: String::new() };
+        assert_eq!(self_crossing_unchecked(&other), None);
+        let mut warning = Some("earlier".to_string());
+        for said in [n].iter().filter_map(|n| middle_only(n, 20.0).or_else(|| self_crossing_unchecked(n))) {
+            super::super::append_warning(&mut warning, said);
+        }
+        assert!(warning.as_deref().is_some_and(|w| w.starts_with("earlier; the extension could not be checked")), "{warning:?}");
+    }
 
     /// #32916: an edge whose distance is met at its side's middle only is said, with how far
     /// the same distance all along it builds where the kernel names that.
