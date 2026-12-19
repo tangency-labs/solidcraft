@@ -413,13 +413,17 @@ fn a_linear_radius_round_is_enclosed_on_its_definition() {
 /// every station from the wedge, so that the section takes off the area the ball's circle
 /// does, `r^2 (cot(alpha/2) - (pi - alpha)/2)` (`GnSectionFsg::equal_area_thumbweight`), at a
 /// right angle `(1 - pi/4) r^2`. The ends are square to the edge, so the defined body's
-/// volume is the box's less `(1 - pi/4) r^2` times the length.
+/// volume is the box's less `(1 - pi/4) r^2` times the length, as
+/// `issue_2972_volume_sign_enclosure.rs` takes it. (The definition's area integral is
+/// Simpson's rule on 2 048 intervals of a smooth integrand, an error of the order of
+/// `h^4`, about 6e-14 of the area, far below the enclosure's width.)
 /// The round's net then has its middle control point moved half a unit along z, past its
 /// certified bound but inside the face. Read on the nets, the two enclosures are apart.
 /// Read on the definition, both hold the closed-form volume.
 #[test]
 fn an_equal_area_g2_rounds_enclosure_holds_the_closed_form_volume_whatever_its_net() {
     use crate::blend::fillet_executive::api::fillet_edges;
+    use crate::blend::fillet_section::definition_box::section_enclosable;
     use crate::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA;
     use crate::math::Vec3;
     use crate::nurbs::b_spline_curve::ControlPointForm;
@@ -466,6 +470,12 @@ fn an_equal_area_g2_rounds_enclosure_holds_the_closed_form_volume_whatever_its_n
             })
         })
         .expect("the round, a G² section at the equal-area thumbweight");
+    assert!(
+        face::p2::surface(&b, round)
+            .unwrap()
+            .is_some_and(section_enclosable),
+        "the round is read on its definition"
+    );
     let original = enclose_volume(&k, &mut b, WIDTH).unwrap();
     let original_net = enclose_volume_on_nets(&k, &mut b, WIDTH).unwrap();
 
