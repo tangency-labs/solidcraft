@@ -202,20 +202,25 @@ fn paint_highlight<R>(ui: &mut egui::Ui, label: &str, show: impl FnOnce(&mut egu
     result
 }
 
-/// Where the pass a form last drew its note ([`ToolBody::note`]) is kept.
+/// Where the frames a form first and last drew its note ([`ToolBody::note`]) are kept.
 pub(crate) const NOTE_SHOWN: &str = "sc_dialog_note_shown";
 
-/// A note at `rect` that was not drawn on the pass before is new: the form scrolls it into view
-/// once, as it does a refusal or a pick field's note (#10428). Drawn on every pass after, it stays
-/// where the user scrolls it.
+/// A note at `rect` that was not drawn on the frame before is new: the form scrolls it into view
+/// as it does a refusal or a pick field's note (#10428), on every pass of the frame it appears and
+/// of the next. A card beside the navigation bar that grows with the note draws that frame again
+/// ([`crate::dialogs::settle_bar_docked`]), and a pass thrown away drops its scroll; the next frame
+/// places the card for its new height. After that the note stays where the user scrolls it.
 fn reveal_new_note(ui: &mut egui::Ui, rect: egui::Rect) {
     let id = egui::Id::unique(NOTE_SHOWN);
-    let pass = ui.ctx().cumulative_pass_nr();
-    let shown_before = ui.data(|m| m.get_temp::<u64>(id)).is_some_and(|last| last.saturating_add(1) >= pass);
-    if !shown_before {
+    let frame = ui.ctx().cumulative_frame_nr();
+    let first = match ui.data(|m| m.get_temp::<(u64, u64)>(id)) {
+        Some((first, last)) if last.saturating_add(1) >= frame => first,
+        _ => frame,
+    };
+    if frame <= first.saturating_add(1) {
         ui.scroll_to_rect(rect, None);
     }
-    ui.data_mut(|m| m.insert_temp(id, pass));
+    ui.data_mut(|m| m.insert_temp(id, (first, frame)));
 }
 
 pub(crate) fn desktop_fields<R>(ui: &mut egui::Ui, show: impl FnOnce(&mut DesktopToolBody<'_>) -> R) -> R {
