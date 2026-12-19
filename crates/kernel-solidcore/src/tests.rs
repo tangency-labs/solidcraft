@@ -157,6 +157,38 @@ fn round_past_a_thin_tilted_disc_side_builds() {
     }
 }
 
+/// #31988: a hole whose side runs along a pocket wall leaning 2e-6 into it over 4 mm, where the
+/// wall runs into an exact R1 round (a cylinder, as an extruded sketch arc is), cuts to a valid
+/// solid, as it does with the wall exactly parallel. The hole only shaves the 2e-6 lean off the
+/// pocket's side, so the volume is the block's less the pocket's and the hole's within it.
+#[test]
+fn a_hole_along_a_pocket_wall_leaning_a_hair_into_it_at_an_exact_round_cuts() {
+    let (r, block, height, inside) = (7.55, 30.0, 100.0, 21.5);
+    for lean in [0.0, 2e-6] {
+        let top = -r + lean;
+        let pocket = Loop2 {
+            segs: vec![
+                Seg2::Line { a: Vec2::new(-r, -2.0), b: Vec2::new(top, 2.0) },
+                Seg2::Arc { center: Vec2::new(top - 1.0, 2.0), radius: 1.0, start: 0.0, sweep: PI / 2.0 },
+                Seg2::Line { a: Vec2::new(top - 1.0, 3.0), b: Vec2::new(-11.0, 3.0) },
+                Seg2::Line { a: Vec2::new(-11.0, 3.0), b: Vec2::new(-11.0, -2.0) },
+                Seg2::Line { a: Vec2::new(-11.0, -2.0), b: Vec2::new(-r, -2.0) },
+            ],
+        };
+        let h = block / 2.0;
+        let square = Loop2::polygon(&[Vec2::new(-h, -h), Vec2::new(h, -h), Vec2::new(h, h), Vec2::new(-h, h)]);
+        let section = Region2 { outer: square, holes: vec![pocket.reversed()] };
+        let body = extrude_planar_regions(&Plane::XY, &[section], -height / 2.0, height / 2.0).unwrap();
+        let hole = cylinder(Vec3::new(0.0, 16.0, 25.0), -Vec3::Y, r, 22.5).unwrap();
+        let cut = boolean(&body, &hole, BoolOp::Cut).unwrap_or_else(|e| panic!("lean {lean}: {e}")).unwrap();
+        assert!(cut.validity().is_empty(), "lean {lean}: {:?}", cut.validity());
+        let pocket_area = (11.0 - r) * 5.0 - (1.0 - PI / 4.0);
+        let want = block * block * height - pocket_area * height - PI * r * r * inside;
+        let m = measure(&cut).unwrap();
+        assert!(rel(m.volume, want) < 1e-6, "lean {lean}: {} vs {want}", m.volume);
+    }
+}
+
 #[test]
 fn box_fillet_cut_volume() {
     let b = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, 20.0)).unwrap();
@@ -857,6 +889,72 @@ fn tapered_extrude_closes_a_narrow_slot_and_refuses_a_closing_hole() {
     let ring = Region2 { outer: Loop2::circle(Vec2::ZERO, 5.0), holes: vec![Loop2::circle(Vec2::ZERO, 0.3).reversed()] };
     let e = extrude_tapered(&Plane::XY, &ring, 2.0, 1.0, 10f64.to_radians(), crate::DraftCorner::default()).unwrap_err();
     assert!(e.to_string().contains("the taper closes the profile"), "{e}");
+}
+
+/// A regular tetrahedron (corners (3, 3, 3), (3, -3, -3), (-3, 3, -3), (-3, -3, 3), edge
+/// e = 6 sqrt 2) grown by d = 1, rounded: every point within 1 of it. Steiner's formula gives
+/// V = V0 + S d + (6 e th / 2) d^2 + 4 pi d^3 / 3 and A = S + 6 e th d + 4 pi d^2, with
+/// V0 = e^3 / (6 sqrt 2) = 72, S = sqrt 3 e^2 = 72 sqrt 3 and th = pi - acos(1/3), the turn
+/// across each edge. Each corner's ball is a spherical triangle whose sides span acos(-1/3),
+/// 109.47 degrees, past a quarter turn: the middle of a side lies 125.26 degrees from the
+/// opposite corner. The sphere revolved from a corner reached only 109.47 degrees, so each
+/// ball missed the middle of the side opposite its pole. That side's trim was 0.27 off the
+/// sphere, and the edge's tolerance grew to 1.1 mm to cover it (a body of tolerance 1e-7
+/// that STEP read-back refuses for an edge tolerance over 1 mm).
+#[test]
+fn a_regular_tetrahedron_grown_keeps_tight_edges_at_its_corner_balls() {
+    let corners = [[3.0, 3.0, 3.0], [3.0, -3.0, -3.0], [-3.0, 3.0, -3.0], [-3.0, -3.0, 3.0]];
+    let s = 27f64.sqrt();
+    let faces: Vec<HalfSpace> = corners.iter().map(|c| HalfSpace { n: Vec3::new(-c[0] / s, -c[1] / s, -c[2] / s), d: 3f64.sqrt() }).collect();
+    let tet = convex_polyhedron(&faces).unwrap();
+    let grown = offset_solid(&tet, 1.0, true).unwrap_or_else(|e| panic!("{e}"));
+    let e = 6.0 * 2f64.sqrt();
+    let th = PI - (1.0f64 / 3.0).det_acos();
+    let (v0, s0) = (e * e * e / (6.0 * 2f64.sqrt()), 3f64.sqrt() * e * e);
+    let want_v = v0 + s0 + 3.0 * e * th + 4.0 * PI / 3.0;
+    let want_a = s0 + 6.0 * e * th + 4.0 * PI;
+    let m = measure(&grown).unwrap();
+    assert!(rel(m.volume, want_v) < 1e-9, "V {} vs {want_v}", m.volume);
+    assert!(rel(m.area, want_a) < 1e-9, "A {} vs {want_a}", m.area);
+    let record = grown.record();
+    assert_eq!(record.faces.len(), 14);
+    let worst = record.edges.iter().map(|edge| edge.tolerance).fold(0.0, f64::max);
+    assert!(worst < 1e-6, "an edge's tolerance grew to {worst}");
+    let worst = record.vertices.iter().map(|v| v.tolerance).fold(0.0, f64::max);
+    assert!(worst < 1e-6, "a vertex's tolerance grew to {worst}");
+}
+
+/// The regular tetrahedron of the test above filleted r = 1 on all six edges, the fillet's
+/// rolling-ball corners at its four corners (the corner balls the change above builds, here
+/// through the blend). Its inradius is sqrt 3, so every point of it more than 1 inside lies in
+/// the tetrahedron of inradius sqrt 3 - 1 (edge e' = e (1 - 1 / sqrt 3)), and the filleted body
+/// is that one grown by 1: Steiner's V = e'^3 / (6 sqrt 2) + sqrt 3 e'^2 + 3 e' th + 4 pi / 3 and
+/// A = sqrt 3 e'^2 + 6 e' th + 4 pi, th = pi - acos(1/3), with every edge and vertex tight.
+#[test]
+fn a_regular_tetrahedron_filleted_on_every_edge_is_the_inner_one_grown() {
+    let corners = [[3.0, 3.0, 3.0], [3.0, -3.0, -3.0], [-3.0, 3.0, -3.0], [-3.0, -3.0, 3.0]];
+    let s = 27f64.sqrt();
+    let faces: Vec<HalfSpace> = corners.iter().map(|c| HalfSpace { n: Vec3::new(-c[0] / s, -c[1] / s, -c[2] / s), d: 3f64.sqrt() }).collect();
+    let tet = convex_polyhedron(&faces).unwrap();
+    let mut mids = Vec::new();
+    for (i, a) in corners.iter().enumerate() {
+        for b in &corners[i + 1..] {
+            mids.push(Vec3::new((a[0] + b[0]) / 2.0, (a[1] + b[1]) / 2.0, (a[2] + b[2]) / 2.0));
+        }
+    }
+    let round = fillet(&tet, &mids, 1.0).unwrap_or_else(|e| panic!("{e}"));
+    let e = 6.0 * 2f64.sqrt() * (1.0 - 1.0 / 3f64.sqrt());
+    let th = PI - (1.0f64 / 3.0).det_acos();
+    let want_v = e * e * e / (6.0 * 2f64.sqrt()) + 3f64.sqrt() * e * e + 3.0 * e * th + 4.0 * PI / 3.0;
+    let want_a = 3f64.sqrt() * e * e + 6.0 * e * th + 4.0 * PI;
+    let m = measure(&round).unwrap();
+    assert!(rel(m.volume, want_v) < 1e-9, "V {} vs {want_v}", m.volume);
+    assert!(rel(m.area, want_a) < 1e-9, "A {} vs {want_a}", m.area);
+    let record = round.record();
+    let worst = record.edges.iter().map(|edge| edge.tolerance).fold(0.0, f64::max);
+    assert!(worst < 1e-6, "an edge's tolerance grew to {worst}");
+    let worst = record.vertices.iter().map(|v| v.tolerance).fold(0.0, f64::max);
+    assert!(worst < 1e-6, "a vertex's tolerance grew to {worst}");
 }
 
 #[test]
@@ -4201,6 +4299,29 @@ fn a_stopped_job_does_not_decide_which_face_a_refusal_names() {
     assert_eq!(stopped.face, plain.face);
 }
 
+/// Points measured against a body's faces in one call stop with the job over them: stopped at
+/// the kernel's first checks the call is an error, never an answer with points left out, and
+/// with no stop it measures (5 above the top of a 10 mm box, and 3-4-5 off its far edge).
+#[test]
+fn points_measured_in_one_call_stop_with_the_job() {
+    let body = crate::build::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let faces: Vec<usize> = (0..body.face_count()).collect();
+    let points = [[5.0, 5.0, 15.0], [13.0, 14.0, 5.0]];
+    let whole = body.closest_to_points(&faces, &points).unwrap();
+    let distances: Vec<f64> = whole.iter().map(|c| c.as_ref().unwrap().distance).collect();
+    assert!((distances[0] - 5.0).abs() < 1e-9 && (distances[1] - 5.0).abs() < 1e-9, "{distances:?}");
+    for checks in 1..=4 {
+        let (found, spent) = crate::within_polls(checks, || body.closest_to_points(&faces, &points));
+        let stopped = found.expect_err("a stopped call has no answer");
+        assert!(spent && stopped.to_string().contains("ancel"), "check {checks}: {stopped}");
+    }
+    let stop = crate::Stop::new();
+    stop.stop();
+    assert!(stop.within(|| body.closest_to_points(&faces, &points)).is_err());
+    let (found, spent) = crate::within_polls(u64::MAX, || body.closest_to_points(&faces, &points));
+    assert!(!spent && found.unwrap().iter().all(Option::is_some));
+}
+
 /// A boss R 5 standing 10 out of a 40 x 40 x 10 block (sunk 5 into it), its axis turned 0 to 3
 /// degrees off square to the block's top, its root rounded 1. Turned, the supports are a plane
 /// and a cylinder not square to it: a canal round, its spine an ellipse, whose net the
@@ -4760,7 +4881,7 @@ fn a_foot_round_wider_than_a_narrow_concave_round_on_its_chain_is_refused_naming
     let chain = tangent_chain(&body, &[Vec3::new(-0.85, -15.48, 19.32)]).unwrap();
     assert_eq!(chain.len(), 14, "the foot: six sides, six corner rounds and the bar's seam twice");
     // solidcore's estimate is the narrow round's own 2 mm, which is itself refused there: the
-    // refusal says where and why and names no size, rather than one that does not build.
+    // refusal keeps that geometric upper bound but names no usable fit.
     for r in [8.0, 5.0] {
         let start = std::time::Instant::now();
         let estimated = solidcore_ops::with_estimated_sizes(|| fillet(&body, &chain, r));
@@ -4772,6 +4893,7 @@ fn a_foot_round_wider_than_a_narrow_concave_round_on_its_chain_is_refused_naming
         let Err(KernelError::TooLarge(why)) = refused else { panic!("{r}: refused as too large") };
         assert!(why.contains("the rolling ball does not fit a face it rolls on"), "{r}: {why}");
         assert_eq!(named_fit(&why), None, "{r}: {why}");
+        assert!(why.contains("the geometry limits the radius to 2 mm"), "{r}: {why}");
     }
     assert!(matches!(fillet(&body, &chain, 2.0), Err(KernelError::TooLarge(_))), "2 mm itself is refused");
 }
@@ -5581,6 +5703,31 @@ fn cylinder_cut_into_nearly_axial_extruded_wall_passes_decoded_check() {
     assert!((vol - expected_vol).abs() < 1e-3, "volume {vol} vs expected {expected_vol}");
 }
 
+/// solidcore's refusal to move faces keeps its cause, whatever its words, for a caller that
+/// advises by it (Parting Draft); another failure has none. (Crossing loops: the Parting Draft
+/// engine tests, from a real draft.)
+#[test]
+fn a_refusal_to_move_faces_keeps_its_cause() {
+    use solidcore_ops::error::{OffsetRefusal as Why, Unsoundness};
+    use solidcraft_kernel_api::OffsetCause as Cause;
+    let refused = |why| solidcraft_smlib::Error::Refused(solidcore_ops::Error::OffsetRefused { face: Some(4), why });
+    let cause = |why| call_error(&refused(why)).offset;
+    assert_eq!(cause(Why::FaceCloses { largest: 1.0 }), Some(Cause::FaceCloses));
+    assert_eq!(cause(Why::EdgeVanishes), Some(Cause::EdgeVanishes));
+    assert_eq!(cause(Why::LoopGapUncertified), Some(Cause::LoopGap));
+    assert_eq!(cause(Why::Unsound { what: Unsoundness::Check { failures: 2, first: None } }), Some(Cause::FailsCheck));
+    assert_eq!(cause(Why::Unsound { what: Unsoundness::NotManifoldSolid }), Some(Cause::NotManifold));
+    assert_eq!(cause(Why::SeamOpened), None);
+    let with_diagnostic = solidcraft_smlib::Error::RefusedWithDiagnostic {
+        refusal: solidcore_ops::Error::OffsetRefused { face: None, why: Why::EdgeVanishes },
+        diagnostic: "a diagnostic".into(),
+    };
+    assert_eq!(call_error(&with_diagnostic).offset, Some(Cause::EdgeVanishes));
+    assert_eq!(call_error(&solidcraft_smlib::Error::Refused(solidcore_ops::Error::Argument)).offset, None);
+    // The words are the library's own, as before.
+    assert_eq!(call_error(&refused(Why::EdgeVanishes)).words, refused(Why::EdgeVanishes).to_string());
+}
+
 /// #28696: a body revolved from one Bézier that leaves the axis square to it (a smooth nose)
 /// and comes back to it at a sharp tip, so its one face has a pole at each end, shelled closed.
 /// The inward offset of the profile meets the axis short of the tip (at y = 173.494068 for
@@ -5770,4 +5917,17 @@ fn bench_nurbs_heavy_ops() {
             std::fs::write(dir.join(format!("{name}.json")), serde_json::to_string(&brep_record(&body).unwrap()).unwrap()).unwrap();
         }
     }
+}
+
+/// Two radius-5 balls with centre displacement (6, 8, 0) are tangent:
+/// 6² + 8² = 100 = (5 + 5)². The exact contact answer is true.
+/// Inscribed coarse reference meshes with no vertex along (3/5, 4/5, 0)
+/// leave a gap at the tangent point; refining or rotating that tessellation
+/// changes the triangle contact result, but must not change this answer.
+#[test]
+fn exact_tangent_balls_meet_without_reference_meshes() {
+    let a = crate::sphere(Vec3::ZERO, 5.0).unwrap();
+    let b = crate::sphere(Vec3::new(6.0, 8.0, 0.0), 5.0).unwrap();
+    assert!(a.meets(&b).unwrap());
+    assert_eq!(a.meets_each(&[b]).unwrap(), vec![true]);
 }
