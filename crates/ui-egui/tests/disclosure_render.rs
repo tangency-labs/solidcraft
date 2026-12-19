@@ -401,7 +401,7 @@ fn forms_tool_actions_stay_visible_while_settings_scroll() {
         let form = h.app.session.forms_prototype.as_ref().unwrap();
         assert_ne!(form.definition(), original);
         assert_eq!(form.inspect()["undo"].as_u64().unwrap(), undo + 1);
-        capture(&mut h, &format!("forms-thicken-applied.png"));
+        capture(&mut h, "forms-thicken-applied.png");
         h.app.run("form.prototype.undo", json!({})).unwrap();
         assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().definition(), original);
     }
