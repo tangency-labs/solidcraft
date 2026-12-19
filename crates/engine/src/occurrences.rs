@@ -65,6 +65,9 @@ pub(crate) struct VisibilityIndex {
     joints_at: ListId,
     /// The hidden joint ids.
     joint_ids: std::collections::HashSet<u64>,
+    /// The hidden joint origins, in their own namespace.
+    joint_origins_at: ListId,
+    joint_origin_names: std::collections::HashSet<String>,
     /// Where the hidden folders were when the sets were built.
     folders_at: ListId,
     /// The hidden folder keys.
@@ -77,6 +80,7 @@ pub(crate) struct VisibilityIndex {
     /// compared with these to tell a change of the view from a change of the design alone
     /// (the design changes far more often than the view does).
     joints: Vec<u64>,
+    joint_origins: Vec<String>,
     folders: Vec<String>,
     bodies: Vec<String>,
 }
@@ -101,18 +105,22 @@ impl VisibilityIndex {
     /// The sets of the hidden joints and folders of a view.
     fn new(revision: u64, v: &Visibility) -> VisibilityIndex {
         let joint_ids: std::collections::HashSet<u64> = v.hidden_joints.iter().copied().collect();
+        let joint_origin_names: std::collections::HashSet<String> = v.hidden_joint_origins.iter().cloned().collect();
         let folder_keys: std::collections::HashSet<String> = v.hidden_folders.iter().cloned().collect();
         let body_names: std::collections::HashSet<String> = v.hidden_bodies.iter().cloned().collect();
-        visibility_work::built(joint_ids.len() as u64 + folder_keys.len() as u64 + body_names.len() as u64);
+        visibility_work::built(joint_ids.len() as u64 + joint_origin_names.len() as u64 + folder_keys.len() as u64 + body_names.len() as u64);
         VisibilityIndex {
             revision,
             joints_at: ListId::of(&v.hidden_joints),
             joint_ids,
+            joint_origins_at: ListId::of(&v.hidden_joint_origins),
+            joint_origin_names,
             folders_at: ListId::of(&v.hidden_folders),
             folder_keys,
             bodies_at: ListId::of(&v.hidden_bodies),
             body_names,
             joints: v.hidden_joints.clone(),
+            joint_origins: v.hidden_joint_origins.clone(),
             folders: v.hidden_folders.clone(),
             bodies: v.hidden_bodies.clone(),
         }
@@ -127,6 +135,9 @@ impl VisibilityIndex {
     fn matches(&self, revision: u64, v: &Visibility) -> bool {
         self.revision == revision
             && self.joints_at == ListId::of(&v.hidden_joints)
+            && self.joint_origins_at == ListId::of(&v.hidden_joint_origins)
+            && self.joint_origins.first() == v.hidden_joint_origins.first()
+            && self.joint_origins.last() == v.hidden_joint_origins.last()
             && self.folders_at == ListId::of(&v.hidden_folders)
             && self.joints.first() == v.hidden_joints.first()
             && self.joints.last() == v.hidden_joints.last()
@@ -140,13 +151,17 @@ impl VisibilityIndex {
     /// Are the hidden joints and folders the ones the sets were built from? A design that
     /// changed without touching the view leaves the sets alone.
     fn same_lists(&self, v: &Visibility) -> bool {
-        self.joints == v.hidden_joints && self.folders == v.hidden_folders && self.bodies == v.hidden_bodies
+        self.joints == v.hidden_joints
+            && self.joint_origins == v.hidden_joint_origins
+            && self.folders == v.hidden_folders
+            && self.bodies == v.hidden_bodies
     }
 
     /// The lists are the ones the sets were built from, at another revision.
     fn restamp(&mut self, revision: u64, v: &Visibility) {
         self.revision = revision;
         self.joints_at = ListId::of(&v.hidden_joints);
+        self.joint_origins_at = ListId::of(&v.hidden_joint_origins);
         self.folders_at = ListId::of(&v.hidden_folders);
         self.bodies_at = ListId::of(&v.hidden_bodies);
     }
@@ -1252,9 +1267,36 @@ impl Session {
         !self.visibility.hidden_joints.contains(&id)
     }
 
+    /// The eye on a named joint origin. Its placement and folders may still hide the triad.
+    pub fn joint_origin_visible(&self, name: &str) -> bool {
+        if let Some(cache) = self.visibility_index() {
+            return cache.as_ref().is_none_or(|c| !c.joint_origin_names.contains(name));
+        }
+        visibility_work::add(self.visibility.hidden_joint_origins.len() as u64);
+        !self.visibility.hidden_joint_origins.iter().any(|hidden| hidden == name)
+    }
+
     /// Is the joint's glyph drawn: shown itself, in a shown Joints folder?
     pub fn joint_drawn(&self, id: u64) -> bool {
         self.joint_visible(id) && !self.folder_hidden("c0/joints")
+    }
+
+    /// Is a named joint origin's triad drawn: shown itself, its occurrence shown (with its
+    /// parents), and the Joints folder shown in the design and on that placement? Hidden hardware
+    /// keeps no triad.
+    pub fn joint_origin_drawn(&self, name: &str) -> bool {
+        let Some(o) = self.doc.assembly.origins.iter().find(|o| o.name == name) else { return false };
+        if !self.joint_origin_visible(name) || self.folder_hidden("c0/joints") {
+            return false;
+        }
+        if o.origin.occurrence == 0 {
+            return true;
+        }
+        let Some(occ) = self.doc.occurrences.iter().find(|x| x.id == o.origin.occurrence) else { return false };
+        // The origin's own placement, not its component's first one (copies hide separately).
+        let mut path = self.doc.first_path(occ.parent);
+        path.push(occ.id);
+        self.occurrence_visible(&path) && !self.folder_hidden(&format!("{}/joints", Session::folder_scope(&path)))
     }
 
     /// The scope of a placement's browser folders and groups: `c0` for the design (an empty

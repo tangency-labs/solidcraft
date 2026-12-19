@@ -3131,18 +3131,20 @@ fn blend_impl_tried(
         input_checked: false,
         ..options
     };
-    let made = blend_impl_in(
-        body,
-        order,
-        kind,
-        edges,
-        sizes,
-        edge_turns,
-        setbacks,
-        corners,
-        options,
-        InTurn::No,
-    );
+    let made = held_or_one_offset(body, || {
+        blend_impl_in(
+            body,
+            order,
+            kind,
+            edges,
+            sizes,
+            edge_turns,
+            setbacks,
+            corners,
+            options,
+            InTurn::No,
+        )
+    });
     let made = match made {
         // a round of one radius whose corner could not be built: refused as too large, naming
         // no size, so a caller that fits the size (a fillet's `fit: reduce`) looks for one that
@@ -7923,6 +7925,68 @@ enum Along<'a> {
 /// [`sides_turned_over_in_turns`].
 #[allow(clippy::too_many_arguments)]
 fn chamfer_sides_impl(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    along: Along<'_>,
+    distance: f64,
+    second: ChamferSecond,
+    contract: Contract,
+    in_turn: InTurn,
+) -> Result<()> {
+    let once = || {
+        chamfer_sides_once(
+            body, order, edges, along, distance, second, contract, in_turn,
+        )
+    };
+    match in_turn {
+        InTurn::No => held_or_one_offset(body, once),
+        InTurn::Yes => once(),
+    }
+}
+
+/// COMPROMISE (T-7073): `attempt`, and where it failed after chamfering an open chain or a
+/// single edge station by station (its setback held at every station where its wedge varies),
+/// `attempt` again with those chamfered with one offset for the chain, as before T-7073, whose
+/// answer (its result or its refusal, word for word) is then the blend's. The station solve
+/// does not yet trace every chain main builds: a chain whose end is trimmed by a side face over
+/// a cove (`fillets/23831-chamfer-chain-folds-onto-a-step-over-a-cove`), or whose trace loops
+/// past its limit as the radius varies (`fillets/chamfer-slot-back-wall-across-a-rounded-groove-0-4`).
+/// There the chamfer keeps main's offset, its setback varying with the wedge, rather than being
+/// refused. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
+fn held_or_one_offset<T>(body: &Body, attempt: impl Fn() -> Result<T>) -> Result<T> {
+    use solidcore::blend::fillet_executive::session::{
+        open_chains_held_stationwise, with_open_chains_one_offset,
+    };
+    let before = open_chains_held_stationwise();
+    // the body as the attempt finds it: a failed attempt leaves it so, and the retry keeps a
+    // result only on the body still so (another call may change it between the two, and the
+    // picks are indices into its lists)
+    let edits = body.edits_now();
+    let again =
+        || crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt));
+    let made = attempt();
+    match made {
+        Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => made,
+        Err(_) if open_chains_held_stationwise() == before => made,
+        // a refusal as too large for its faces (the room checks of a chamfer held at every
+        // station: its band's room, its ends' side edges) stands only where main's one offset
+        // is refused too: a size main builds is never refused here. Then the held chamfer's
+        // refusal, naming its own fit, is the answer
+        Err(Error::TooLarge { .. }) => match again() {
+            Ok(built) => Ok(built),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                Err(e)
+            }
+            Err(_) => made,
+        },
+        Err(_) => again(),
+    }
+}
+
+/// [`chamfer_sides_impl`]'s one attempt.
+#[allow(clippy::too_many_arguments)]
+fn chamfer_sides_once(
     body: &Body,
     order: Option<&crate::Order>,
     edges: &[usize],

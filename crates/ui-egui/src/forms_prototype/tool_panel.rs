@@ -649,29 +649,72 @@ fn params(app: &SolveApp, state: &State) -> Result<serde_json::Value, String> {
     Ok(json!({"topology":topology}))
 }
 pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
-    let Some(mut state) = app.forms_prototype.tool_panel.take() else {
-        ui.label(tr!(app, "forms.prototype.external_preview"));
-        if crate::ui_kit::button(ui, tr!(app, "forms.prototype.apply"), crate::ui_kit::Button::Enabled(live_cad::mesh(app).is_some())).clicked() {
-            run(app, "form.prototype.tool.apply", json!({}));
-        }
-        if crate::ui_kit::button(ui, tr!(app, "forms.prototype.cancel"), crate::ui_kit::Button::Normal).clicked() {
-            run(app, "form.prototype.tool.cancel", json!({}));
-        }
-        return;
-    };
-    ui.heading(app.tr_by_id(state.mode.title()));
+    let mut state = app.forms_prototype.tool_panel.take();
+    if let Some(tool) = &state {
+        ui.heading(app.tr_by_id(tool.mode.title()));
+    }
+    // Process this frame's edits before deciding whether Apply is ready.
+    let height = (ui.available_height() - Tokens::get().form_footer_height - ui.spacing().item_spacing.y).max(0.0);
+    let body = egui::ScrollArea::vertical()
+        .id_salt("forms_active_tool_scroll")
+        .min_scrolled_height(0.0)
+        .max_height(height)
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            if let Some(tool) = &mut state {
+                show_body(app, ui, tool);
+            } else {
+                ui.label(tr!(app, "forms.prototype.external_preview"));
+            }
+            if !app.preferences.forms_compact_editor {
+                diagnostics::show_status(app, ui);
+                diagnostics::show_legacy_details(app, ui);
+            }
+        });
+    crate::scenario::publish_rect("forms_tool_body", body.inner_rect);
+    let ready = state.as_ref().is_none_or(|tool| can_apply(tool) && context::complete(app)) && live_cad::mesh(app).is_some();
+    let mut done = false;
+    crate::ui_kit::Panel::editor_footer(ui, "forms_tool_footer", |ui| {
+        ui.horizontal(|ui| {
+            let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.apply"), crate::ui_kit::Button::Enabled(ready));
+            crate::scenario::publish_target("forms_tool_apply", r.rect);
+            if r.clicked() {
+                done = run(app, "form.prototype.tool.apply", json!({}));
+            }
+            let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.cancel"), crate::ui_kit::Button::Normal);
+            crate::scenario::publish_target("forms_tool_cancel", r.rect);
+            if r.clicked() && run(app, "form.prototype.tool.cancel", json!({})) {
+                if let Some(tool) = &state {
+                    app.forms_prototype.elements = tool.elements.clone();
+                    app.forms_prototype.pivot = tool.pivot;
+                    selection::sync(app);
+                }
+                done = true;
+            }
+        });
+    });
+    if !done {
+        app.forms_prototype.tool_panel = state;
+    } else {
+        app.forms_prototype.other_preview = None;
+        app.forms_prototype.matching_preview = false;
+        app.forms_prototype.mirror_face_pick = false;
+    }
+}
+
+fn show_body(app: &mut SolveApp, ui: &mut egui::Ui, state: &mut State) {
     if state.mode == Mode::Collapse && app.session.forms_prototype.as_ref().is_some_and(|form| form.hierarchy.is_some()) {
         ui.add(egui::Label::new(tr!(app, "forms.collapse.help")).wrap());
     }
     if state.mode == Mode::Pipe {
-        pipe_panel::show(app, ui, &mut state);
+        pipe_panel::show(app, ui, state);
     }
     if state.mode == Mode::MakeSymmetric {
-        mirror_panel::show(app, ui, &mut state);
+        mirror_panel::show(app, ui, state);
         app.forms_prototype.mirror_face_pick = state.picking_support;
     }
     if state.mode == Mode::Smooth {
-        smooth_panel::show(app, ui, &mut state);
+        smooth_panel::show(app, ui, state);
     }
     if matches!(state.mode, Mode::Match | Mode::Surface) {
         let bodies: Vec<_> = state.supports.iter().map(|(name, _)| name.as_str()).collect();
@@ -920,15 +963,15 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
         ui.add(egui::Label::new(tr!(app, "forms.prototype.bridge_bakes_local")).wrap());
     }
     let now = ui.input(|i| i.time);
-    let request = params(app, &state);
-    update_request(&mut state, request, now);
+    let request = params(app, state);
+    update_request(state, request, now);
     if state.pending.is_none()
         && state.desired != state.applied
         && !state.failed.as_ref().is_some_and(|(given, _)| state.desired.as_ref() == Some(given))
         && let Some(given) = state.desired.clone()
     {
         if now >= state.deadline {
-            compute(app, ui.ctx(), &mut state, given);
+            compute(app, ui.ctx(), state, given);
         } else {
             ui.ctx().request_repaint_after(std::time::Duration::from_millis(125));
         }
@@ -941,30 +984,6 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
     if let Some(error) = state.error.as_ref().or(app.forms_prototype.live.error.as_ref()).or(app.forms_prototype.context.error.as_ref()) {
         ui.add(egui::Label::new(egui::RichText::new(error).color(Tokens::get().error)).wrap());
-    }
-    let ready = can_apply(&state) && context::complete(app) && live_cad::mesh(app).is_some();
-    let mut done = false;
-    ui.horizontal(|ui| {
-        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.apply"), crate::ui_kit::Button::Enabled(ready));
-        crate::scenario::publish_handle("forms_tool_apply", r.rect.center());
-        if r.clicked() && run(app, "form.prototype.tool.apply", json!({})) {
-            done = true;
-        }
-        let r = crate::ui_kit::button(ui, tr!(app, "forms.prototype.cancel"), crate::ui_kit::Button::Normal);
-        crate::scenario::publish_handle("forms_tool_cancel", r.rect.center());
-        if r.clicked() && run(app, "form.prototype.tool.cancel", json!({})) {
-            app.forms_prototype.elements = state.elements.clone();
-            app.forms_prototype.pivot = state.pivot;
-            selection::sync(app);
-            done = true;
-        }
-    });
-    if !done {
-        app.forms_prototype.tool_panel = Some(state);
-    } else {
-        app.forms_prototype.other_preview = None;
-        app.forms_prototype.matching_preview = false;
-        app.forms_prototype.mirror_face_pick = false;
     }
 }
 fn opening_choices(openings: &[Vec<usize>]) -> Vec<String> {
@@ -1239,6 +1258,22 @@ pub(super) fn cancel(app: &mut SolveApp) {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Tests: wait for the open tool's preview (see [`super::wait_for_workers`]).
+pub(super) fn wait_for_worker(app: &mut SolveApp) {
+    if let Some(pending) = app.forms_prototype.tool_panel.as_mut().and_then(|state| state.pending.as_mut()) {
+        super::wait_for_answer(&mut pending.done);
+    }
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// A preview is in flight from the moment its request changes: while it waits out the typing pause or
+/// for the command worker (`desired` ahead of `applied`, not refused) as well as once it runs.
+pub(super) fn in_flight(app: &SolveApp) -> bool {
+    app.forms_prototype.tool_panel.as_ref().is_some_and(|state| {
+        let refused = state.failed.as_ref().is_some_and(|(given, _)| state.desired.as_ref() == Some(given));
+        state.pending.is_some() || (state.desired.is_some() && state.desired != state.applied && !refused)
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1900,35 +1935,26 @@ mod tests {
         h.app.home.open = false;
         h.app.run("solid.box", json!({"corner":[30,0,0],"length":10,"width":10,"height":10,"body_name":"Support","operation":"new"})).unwrap();
         h.app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
-        h.frames(5);
+        crate::forms_prototype::settle(&mut h);
         let pick = |h: &mut Harness| {
             // Since the Form is edited in the main view (#33352), a context rebuild or preview can
-            // still be landing and move the panel's rows: click only once the button holds still.
-            for _ in 0..400 {
-                let before = crate::scenario::handle_at("forms_mirror_pick_face");
-                h.frames(1);
-                let idle = h.app.forms_prototype.tool_panel.as_ref().is_some_and(|t| t.pending.is_none())
-                    && !live_cad::busy(&h.app)
-                    && !context::busy(&h.app);
-                if idle && before.is_some() && crate::scenario::handle_at("forms_mirror_pick_face") == before {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            // still be landing and move the panel's rows: click only once the Form's workers have
+            // answered and the panel holds still.
+            crate::forms_prototype::settle(h);
             let p = crate::scenario::handle_at("forms_mirror_pick_face").unwrap();
             h.call("ui.click", json!({"x":p.x,"y":p.y}));
-            h.frames(3);
+            crate::forms_prototype::settle(h);
         };
         let plane = |h: &mut Harness, plane: usize| {
             h.app.forms_prototype.tool_panel.as_mut().unwrap().mirror.as_mut().unwrap().plane = plane;
-            h.frames(3);
+            crate::forms_prototype::settle(h);
         };
         let picking = |h: &Harness| h.app.forms_prototype.tool_panel.as_ref().unwrap().picking_support;
         h.app.run("form.prototype.isolate", json!({"isolated":true})).unwrap();
-        h.frames(3);
+        crate::forms_prototype::settle(&mut h);
         assert!(context::isolated(&h.app));
         start(&mut h.app, Mode::MakeSymmetric);
-        h.frames(3);
+        crate::forms_prototype::settle(&mut h);
         // The Form's own planes, a named plane and a face not being picked read no hidden body.
         for choice in [0, 3, 4] {
             plane(&mut h, choice);
@@ -1946,11 +1972,11 @@ mod tests {
         pick(&mut h);
         assert!(!context::isolated(&h.app));
         cancel(&mut h.app);
-        h.frames(3);
+        crate::forms_prototype::settle(&mut h);
         assert!(context::isolated(&h.app));
         // With the design shown, neither the tool nor its pick rebuilds what is drawn around the Form.
         h.app.run("form.prototype.isolate", json!({"isolated":false})).unwrap();
-        h.frames(3);
+        crate::forms_prototype::settle(&mut h);
         let shown = context::key(&h.app);
         start(&mut h.app, Mode::MakeSymmetric);
         plane(&mut h, 4);
