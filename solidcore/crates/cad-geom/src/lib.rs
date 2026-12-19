@@ -40,6 +40,7 @@ pub mod interval;
 pub mod lean_geom;
 pub mod loop_corner;
 pub mod loop_flatten;
+pub mod loop_lines;
 pub mod mass;
 pub mod mesh_qualification;
 pub mod numbered;
@@ -59,8 +60,10 @@ pub mod rigid;
 pub mod ring;
 pub mod rolling_circle;
 pub mod run;
+pub mod simple_region;
 pub mod simplify;
 pub mod sketch;
+pub mod space_section;
 pub mod surf;
 pub mod symmetry;
 pub mod torus_view;
@@ -71,6 +74,8 @@ pub mod view_orientation;
 
 #[cfg(test)]
 mod plate_layout_tests;
+#[cfg(test)]
+mod space_section_tests;
 #[cfg(test)]
 mod unit_vec3_tests;
 
