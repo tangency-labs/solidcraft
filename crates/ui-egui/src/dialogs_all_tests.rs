@@ -6929,7 +6929,7 @@ mod knurl {
                 "angle" => &mut k.angle,
                 "offset" => &mut k.offset,
                 "length" => &mut k.length,
-                _ => unreachable!(),
+                other => panic!("unknown Knurl test parameter `{other}`"),
             } = text.into();
             enabled(&mut h, false);
             assert!(commands(&h).is_err(), "{key} = {text}");
