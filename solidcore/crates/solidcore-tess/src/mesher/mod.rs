@@ -379,16 +379,6 @@ fn plan_with_stations(
             (Planned::Face(fp), stats) => (fp, stats),
             split => return Ok(split),
         };
-        // A display triangle turned over on a boundary side: the side's chord passes beyond a node
-        // inside the face (a strip narrower than the chord's sag, #33085), which no flip mends,
-        // since a boundary side has one triangle. The side is halved on its edge, so both faces
-        // take the node, as Ruppert refinement splits a side a point encroaches on.
-        if may_split && matches!(purpose, Purpose::Display) {
-            let sides = turned_sides(eval, &fp);
-            if !sides.is_empty() {
-                return Ok((Planned::Split(sides), stats));
-            }
-        }
         let fwd = forward.get(fi).copied().unwrap_or(true);
         let mut fp = FacePlan {
             flip: !fwd,
@@ -865,6 +855,7 @@ fn plan_with_stations(
 /// surface: its facet faces away from the surface's normal at its middle, by its winding in
 /// (u, v). Each side between two of its boundary nodes is asked to be halved ([`plan_at`] keeps
 /// only those on an edge); a triangle with fewer than two boundary nodes asks for none.
+#[cfg(test)]
 fn turned_sides(s: &poles::Face, fp: &FacePlan) -> Vec<SplitSide> {
     let fixed: Vec<Vec3> = fp.fixed.iter().map(|&p| Vec3::from(p)).collect();
     turned_sides_of(s, &fixed, &fp.uv, &fp.triangles)
@@ -4580,6 +4571,18 @@ fn plan_face_split(
                 smallest_angle: smallest,
                 limits,
             });
+        }
+    }
+    // A display triangle turned over on a boundary side: the side's chord passes beyond a node
+    // inside the face (a strip narrower than the chord's sag, #33085), which no flip mends,
+    // since a boundary side has one triangle. The side is halved on its edge, so both faces
+    // take the node, as Ruppert refinement splits a side a point encroaches on. Read in the
+    // chart the triangles were built in, before the wrap below: a triangle across a closed
+    // surface's seam would read turned in wrapped parameters (#34285 review).
+    if may_split {
+        let sides = turned_sides_of(s, &fixed, &all, &triangles);
+        if !sides.is_empty() {
+            return Ok(Planned::Split(sides));
         }
     }
     // Both evaluators take a closed spline's parameters inside its active interval.
