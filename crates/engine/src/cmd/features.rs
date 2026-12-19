@@ -8545,7 +8545,25 @@ fn hole_reference_params(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidc
         check_expr(s, &distance, Kind::Length, cmd, "references")?;
         out.push(solidcraft_doc::HoleReference { edge: Position(edge), distance, circle: None, datum, datum_frame: None });
     }
+    carry_datum_frames(s, &mut out);
     Ok(out)
+}
+
+/// While a feature is redefined, its origin and axis references take the frame a Move into a
+/// placed component gave the same datum (`datum_frame`), before the constructor places the
+/// feature from them: the command that sends them back cannot carry it, and from the design's
+/// own origin the feature would miss its moved face and the edit be refused (#34880 review).
+fn carry_datum_frames(s: &Session, refs: &mut [solidcraft_doc::HoleReference]) {
+    let Some(kind) = s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind) else { return };
+    let (FeatureKind::Hole { references: before, .. }
+    | FeatureKind::Cylinder { references: before, .. }
+    | FeatureKind::Cone { references: before, .. }) = kind
+    else {
+        return;
+    };
+    for r in refs.iter_mut().filter(|r| r.datum.is_some() && r.datum_frame.is_none()) {
+        r.datum_frame = before.iter().find(|b| b.datum == r.datum).and_then(|b| b.datum_frame);
+    }
 }
 
 /// The body whose face is nearest `p` (within its pick tolerance), when it belongs to another
