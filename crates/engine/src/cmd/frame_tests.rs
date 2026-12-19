@@ -8375,8 +8375,11 @@ fn a_member_coped_to_a_surface_body_names_the_offset_family() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "surface.extrude", json!({"sketch": "L", "curves": curves, "distance": 100, "direction": "symmetric", "body_name": "Sheet"}));
     run(&mut s, "frame.trim", json!({"members": m, "to": {"body": "Sheet"}, "gap": 2}));
-    let (volume, _, hi) = bar_volume_and_box(&mut s, &m[0]);
-    assert!((hi[0] - 198.0).abs() < 1e-6, "{hi:?}");
+    // The sheet has no volume, so the bar is read on its own (`bodies` reads every body's).
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let bar = measured["bodies"].as_array().expect("bodies").iter().find(|b| b["name"] == m[0].as_str()).expect("the bar");
+    let (volume, hi) = (f(&bar["volume_mm3"]), f(&bar["bbox"]["max"][0]));
+    assert!((hi - 198.0).abs() < 1e-6, "{hi}");
     assert!(rel(volume, 2025.0 * 198.0) < MEASURED, "{volume}");
 
     let saved = s.model.saved(&s.doc).expect("the model saves");
