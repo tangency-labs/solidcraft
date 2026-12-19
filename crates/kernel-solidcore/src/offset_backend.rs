@@ -329,17 +329,25 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     // such edge offsets the same way twice, only where the first wall was refused.
     let attempt = |t: f64| match run(t) {
         Err(e) if edges_too_wide(&e) || own.borrow().as_ref().is_some_and(|f| shell_refusal_cause(f) == NOT_SOLID) => {
-            // a second refusal leaves the first one's word, and its SMLib error, as they were
+            // a second refusal leaves the first one's word, its SMLib error and its failure code
+            // as they were; a stop of the second try is the answer (#34749 review)
             let first = seen.borrow().clone();
-            solidcore_ops::session::mating_parted_tangent_edges(true, || run(t)).map_err(|_| {
-                *seen.borrow_mut() = first;
-                e
-            })
+            let code = crate::failure::code_for(&e);
+            match solidcore_ops::session::mating_parted_tangent_edges(true, || run(t)) {
+                Err(stop @ crate::KernelError::Stopped(_)) => Err(stop),
+                Err(_) => {
+                    *seen.borrow_mut() = first;
+                    Err(crate::failure::remember(e, code))
+                }
+                made => made,
+            }
         }
         made => made,
     };
     let (r, h) = match attempt(thickness) {
         Ok(done) => done,
+        // a stopped run tries no thinner wall: the stop is the answer
+        Err(stop @ crate::KernelError::Stopped(_)) => return Err(stop),
         Err(first) => {
             let code = crate::failure::code_for(&first);
             let failure = seen.borrow().clone();

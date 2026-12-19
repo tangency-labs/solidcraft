@@ -1227,7 +1227,10 @@ impl OffsetExecutive {
                         self.create_offset_solid(),
                     )?
                     .is_some_and(|g| g <= max2(tol, value));
-                    if ends_there && on_face {
+                    // the tolerance it is given stays one the B-rep's check accepts (test #59),
+                    // or the edit would leave a body refused for that edge (#34749 review)
+                    let allowed = value < crate::geom::tol::LARGE_SMALL_SIZE_RATIO * b.tolerance();
+                    if ends_there && on_face && allowed {
                         set_edge_curve(kernel, b, e, curve, notifications)?;
                         edge::set_interval(b, e, &joined)?;
                         edge::set_tolerance(b, e, value, true, false)?;
