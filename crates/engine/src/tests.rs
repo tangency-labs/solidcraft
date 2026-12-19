@@ -5064,6 +5064,13 @@ fn resize_without_what_on_a_patterned_fillet_resizes_the_fillet() {
     let out = run(&mut s, "solid.resize", json!({"face": [32.0 + off, 15.0, 20.0 - off], "value": "1"}));
     assert_eq!((out["edited"].as_str(), out["field"].as_str()), (Some("Rim"), Some("radius")), "{out}");
     assert_eq!(count1(&s), "3");
+    let Some(solidcraft_doc::FeatureKind::Fillet { radius, .. }) = s.doc.find_feature("Rim").map(|f| &f.kind) else { panic!("a fillet") };
+    assert_eq!(radius.to_string(), "1");
+    // The same face with `what: "count"` sets the pattern's count instead.
+    let off = 1.0 - std::f64::consts::FRAC_1_SQRT_2;
+    let out = run(&mut s, "solid.resize", json!({"face": [32.0 + off, 15.0, 20.0 - off], "what": "count", "value": "2"}));
+    assert_eq!((out["edited"].as_str(), out["field"].as_str()), (Some("Row"), Some("count1")), "{out}");
+    assert_eq!(count1(&s), "2");
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results.iter().filter_map(|r| r.error.clone()).collect::<Vec<_>>());
 }
 
@@ -5134,7 +5141,7 @@ fn resize_refuses_a_face_of_a_base_feature() {
     run(&mut s, "solid.box", json!({"body_name": "Block", "length": 40, "width": 30, "height": 10}));
     run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 10]], "radius": 1, "tangent_chain": false}));
     run(&mut s, "body.remove_history", json!({"body": "Block"}));
-    resize_refused(&mut s, json!({"face": on_front_round(1.0), "value": "3"}), &["base feature", "Press Pull"]);
+    resize_refused(&mut s, json!({"face": on_front_round(1.0), "value": "3"}), &["base feature", "Press Pull", "Transform Face"]);
 }
 
 /// A `what` the face does not have is refused: a round has a radius, not a diameter or a count.
@@ -5154,6 +5161,108 @@ fn resize_refuses_a_tapped_holes_diameter() {
     run(&mut s, "solid.hole", json!({"position": [10, 10, 10], "direction": [0, 0, -1], "thread": "M6", "name": "Tap"}));
     // The M6 tap drill is 5 mm: a point on its wall, 2.5 mm from the axis.
     resize_refused(&mut s, json!({"face": [12.5, 10, 5], "value": "8"}), &["Tap", "M6", "thread"]);
+}
+
+/// A counterbored or countersunk hole: Resize sets the drill's diameter from the drill's wall
+/// only. The counterbore's wall and the countersink's cone are refused, naming the seat, and
+/// the design does not change. A 6.6 mm drill through a 20 mm block with an 11 mm counterbore
+/// 4 deep: the drill wall at radius 3.3, the counterbore wall at radius 5.5.
+#[test]
+fn resize_sets_a_seated_holes_drill_from_its_wall_and_refuses_its_seat() {
+    let block = |seat: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+        let mut p = json!({"position": [20, 15, 20], "diameter": 6.6, "name": "Seat"});
+        p.as_object_mut().unwrap().extend(seat.as_object().unwrap().clone());
+        run(&mut s, "solid.hole", p);
+        s
+    };
+    let mut s = block(json!({"type": "counterbore", "cb_diameter": 11, "cb_depth": 4}));
+    resize_refused(&mut s, json!({"face": [25.5, 15, 18], "value": "12"}), &["Seat", "counterbore"]);
+    // The countersink: 12 mm across at the top, a 90 degree cone, so radius 4.65 lies 1.35 down.
+    let mut t = block(json!({"type": "countersink", "cs_diameter": 12, "cs_angle": "90 deg"}));
+    resize_refused(&mut t, json!({"face": [24.65, 15, 18.65], "value": "8"}), &["Seat", "countersink"]);
+    let out = run(&mut s, "solid.resize", json!({"face": [23.3, 15, 10], "value": "7"}));
+    assert_eq!((out["edited"].as_str(), out["field"].as_str(), out["new"].as_str()), (Some("Seat"), Some("diameter"), Some("7")), "{out}");
+}
+
+/// Press-in hardware's mounting hole takes its size from the hardware: refused, naming it.
+#[test]
+fn resize_refuses_a_hardware_holes_diameter() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 2, "body_name": "Plate"}));
+    run(&mut s, "sheet.convert", json!({"body": "Plate", "face": [50, 30, 2]}));
+    run(&mut s, "sheet.hardware", json!({"kind": "nut", "thread": "M3", "position": [50, 30, 2]}));
+    let hole = s.doc.features.iter().find(|f| matches!(&f.kind, solidcraft_doc::FeatureKind::Hole { hardware: Some(_), .. })).cloned().unwrap();
+    let solidcraft_doc::FeatureKind::Hole { diameter, .. } = &hole.kind else { unreachable!() };
+    let d = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), diameter, solidcraft_doc::expr::Kind::Length).unwrap();
+    resize_refused(&mut s, json!({"face": [50.0 + d / 2.0, 30, 1], "value": "6"}), &[&hole.name, "hardware"]);
+}
+
+/// A fillet or chamfer whose size is more than one value is refused, naming what to change: one
+/// value would set one side or one end only. Each is built with equal values, so its round or
+/// flat lies where the plain one's does.
+#[test]
+fn resize_refuses_a_blend_whose_size_has_more_than_one_value() {
+    for (fillet, says) in [
+        (json!({"type": "two_distance", "distance": 1, "distance2": 1}), "two distances"),
+        (json!({"type": "variable", "radius2": "1", "start": [0, 0, 10]}), "variable"),
+        (json!({"type": "chord", "radius": std::f64::consts::SQRT_2}), "chord"),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+        let mut p = json!({"edges": [[20, 0, 10]], "radius": 1, "tangent_chain": false, "name": "Round"});
+        p.as_object_mut().unwrap().extend(fillet.as_object().unwrap().clone());
+        run(&mut s, "solid.fillet", p);
+        resize_refused(&mut s, json!({"face": on_front_round(1.0), "value": "2"}), &["Round", says]);
+    }
+    for extra in [json!({"distance2": 1}), json!({"angle": "45 deg"})] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+        let mut p = json!({"edges": [[20, 0, 10]], "distance": 1, "name": "Bevel"});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        run(&mut s, "solid.chamfer", p);
+        resize_refused(&mut s, json!({"face": [20, 0.5, 9.5], "value": "2"}), &["Bevel", "distance"]);
+    }
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+    run(&mut s, "solid.vertex_chamfer", json!({"vertices": [[0, 0, 0]], "distance": 1, "distance2": 1, "distance3": 1, "name": "Corner"}));
+    let third = 1.0 / 3.0;
+    resize_refused(&mut s, json!({"face": [third, third, third], "value": "2"}), &["Corner", "distance"]);
+}
+
+/// A pattern that copies a hole with two rounds of its own: a copied round cannot tell which
+/// round it copies, but its pattern's count is still the pattern's. A count refuses nothing.
+#[test]
+fn resize_sets_the_count_from_a_round_of_a_pattern_with_two_rounds() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 20}));
+    run(&mut s, "solid.hole", json!({"position": [10, 15, 20], "diameter": 4, "name": "H"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[12, 15, 20]], "radius": 0.5, "name": "Rim"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[12, 15, 0]], "distance": 0.5, "name": "Under"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H", "Rim", "Under"], "dir1": [1, 0, 0], "count1": 3, "spacing1": 10, "name": "Row"}));
+    let off = 0.5 * (1.0 - std::f64::consts::FRAC_1_SQRT_2);
+    let copied_rim = cad_values::Vec3::new(32.0 + off, 15.0, 20.0 - off);
+    assert_eq!(crate::resize_sizes(&s, copied_rim, None), [("count1".to_string(), "3".to_string())]);
+    resize_refused(&mut s, json!({"face": [copied_rim.x, copied_rim.y, copied_rim.z], "value": "1"}), &["Row", "round it copies"]);
+    let out = run(&mut s, "solid.resize", json!({"face": [copied_rim.x, copied_rim.y, copied_rim.z], "what": "count", "value": "2"}));
+    assert_eq!((out["edited"].as_str(), out["field"].as_str()), (Some("Row"), Some("count1")), "{out}");
+    assert_eq!(count1(&s), "2");
+}
+
+/// A face no feature made, as on a mesh body, is refused with the reason, not a bare "no face".
+#[test]
+fn resize_refuses_a_mesh_bodys_face_with_the_reason() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-resize-mesh-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let stl = dir.join("block.stl");
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10}));
+    run(&mut s, "file.save_mesh", json!({"path": stl.to_string_lossy()}));
+    let mut t = Session::default();
+    run(&mut t, "file.insert_mesh", json!({"path": stl.to_string_lossy()}));
+    resize_refused(&mut t, json!({"face": [20, 0, 5], "value": "2"}), &["no feature", "mesh"]);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// Press Pull on a vertex chamfer's face changes its distances. It was refused: "that face is not a

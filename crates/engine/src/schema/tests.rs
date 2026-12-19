@@ -1494,7 +1494,7 @@ fn precompile_schema_keys() {
 // on purpose, field by field, with a reviewed reason for each changed line.
 
 /// The schema types that carry a length or a point.
-const LENGTH_TYPES: [&str; 7] = ["LengthExpr", "PointExpr2", "PointExpr3", "Point2", "Point3", "Move2", "Move3"];
+const LENGTH_TYPES: [&str; 8] = ["LengthExpr", "SizeExpr", "PointExpr2", "PointExpr3", "Point2", "Point3", "Move2", "Move3"];
 
 /// Every property under `node`, with its path from the command's top level: `.key`, `<Def>` for a
 /// shared definition entered through `$ref`, `[]` for an item. `inside` holds the definitions

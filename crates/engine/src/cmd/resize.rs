@@ -8,7 +8,7 @@ use cad_values::Vec3;
 use serde_json::{Value, json};
 use solidcraft_doc::expr::Kind;
 use solidcraft_doc::persistent_name::FaceName;
-use solidcraft_doc::{Expr, Feature, FeatureKind, PatternKind};
+use solidcraft_doc::{Expr, Feature, FeatureKind, FilletStyle, HoleKind, PatternKind};
 
 use super::CommandSpec;
 use super::features::{length_operands, typed_length_unit};
@@ -54,7 +54,11 @@ pub(crate) fn face_feature(s: &Session, point: Vec3, body: Option<&str>) -> Resu
         }
     };
     let Some(name) = name else { return Ok(None) };
-    let Ok(parsed) = FaceName::parse(&name) else { return Ok(None) };
+    // A name the parser refuses (an older form, or one too deep or long) still says which
+    // feature made it, as Press Pull read it before this lookup.
+    let Ok(parsed) = FaceName::parse(&name) else {
+        return Ok(solidcraft_doc::persistent_name::made_by(&name).map(|feature| FaceFeature { feature, name, copied_by: None }));
+    };
     let Some(feature) = parsed.made_by().map(|f| f.0) else { return Ok(None) };
     let copied_by = parsed
         .is_copy()
@@ -75,12 +79,23 @@ pub(crate) fn picked_round(s: &Session, point: Vec3, body: Option<&str>, name: &
         .find_map(|b| solidcraft_doc::naming::blend_face_pick(b, point, edge_names))
 }
 
-/// The face at `point`, and the feature whose size Resize sets from it with the pattern that
-/// copied the face there. A pattern rounds its copies of a fillet or chamfer itself (#27889):
-/// their rounds are named by the pattern, so the round they copy is the pattern's one fillet or
-/// chamfer. The error says why there is none.
-fn resized_feature(s: &Session, point: Vec3, body: Option<&str>) -> std::result::Result<(FaceFeature, Feature, Option<u64>), String> {
-    let behind = face_feature(s, point, body).ok().flatten().ok_or("no face there, or no feature made it")?;
+/// What Resize finds behind a face: the face, the feature whose size it sets (or why there is
+/// none), and the pattern that copied the face there.
+struct Resized {
+    behind: FaceFeature,
+    own: std::result::Result<Feature, String>,
+    pattern: Option<Feature>,
+}
+
+/// The face at `point`, and the features Resize can set from it. A pattern rounds its copies of
+/// a fillet or chamfer itself (#27889): their rounds are named by the pattern, so the round they
+/// copy is the pattern's one fillet or chamfer; with several, which one cannot be told, but the
+/// pattern's count still can. The error says why there is no face.
+fn resized_feature(s: &Session, point: Vec3, body: Option<&str>) -> std::result::Result<Resized, String> {
+    let behind = face_feature(s, point, body)
+        .ok()
+        .flatten()
+        .ok_or("no feature made a face there: a mesh or imported body has none, and a point off the model meets no face")?;
     let made = s.doc.feature(behind.feature).cloned().ok_or("the feature that made the face is gone")?;
     match &made.kind {
         FeatureKind::Pattern { features, .. } if solidcraft_doc::persistent_name::is_blend(&behind.name) => {
@@ -89,16 +104,93 @@ fn resized_feature(s: &Session, point: Vec3, body: Option<&str>) -> std::result:
                 .filter_map(|id| s.doc.feature(id.0))
                 .filter(|f| matches!(f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. } | FeatureKind::VertexChamfer { .. }))
                 .collect();
-            let [one] = blends.as_slice() else {
-                return Err(format!("this round is a copy {} made of one of its rounds: resize the round it copies", made.name));
+            let own = match blends.as_slice() {
+                [one] => Ok((*one).clone()),
+                _ => Err(format!("this round is a copy {} made of one of its rounds: resize the round it copies", made.name)),
             };
-            let one = (*one).clone();
-            Ok((behind, one, Some(made.id)))
+            Ok(Resized { behind, own, pattern: Some(made) })
         }
         _ => {
-            let copied_by = behind.copied_by;
-            Ok((behind, made, copied_by))
+            let pattern = copying_pattern(s, &made, behind.copied_by);
+            Ok(Resized { behind, own: Ok(made), pattern })
         }
+    }
+}
+
+/// The surface of the face at `point` that bears `name` (on `body`, when given).
+fn face_surface_named(s: &Session, point: Vec3, body: Option<&str>, name: &str) -> Option<solidcraft_kernel::FaceSurface> {
+    let st = s.model.state();
+    st.bodies.iter().filter(|b| body.is_none_or(|t| b.name == t)).find_map(|b| {
+        let tolerance = (b.body.size() * 1e-3).max(1e-3);
+        let index = b.body.face_at(point, tolerance)?;
+        (solidcraft_doc::naming::face_names(b).get(index).map(String::as_str) == Some(name)).then(|| solidcraft_kernel::face_surface(&b.body, index))?
+    })
+}
+
+/// The size of `f` Resize sets from the face: its field, its expression now, and for a fillet
+/// with a radius per edge which edge's. The error says why the face has none.
+struct Own {
+    field: &'static str,
+    old: Expr,
+    edge: Option<usize>,
+}
+
+fn own_size(s: &Session, r: &Resized, point: Vec3, body: Option<&str>) -> std::result::Result<Own, String> {
+    let f = r.own.as_ref().map_err(Clone::clone)?;
+    let n = &f.name;
+    let own = |field, old: &Expr| Ok(Own { field, old: old.clone(), edge: None });
+    match &f.kind {
+        FeatureKind::Fillet { style, radius, edge_radii, .. } => {
+            let other = match style {
+                FilletStyle::Constant => None,
+                FilletStyle::TwoDistance { .. } => Some("a fillet of two distances"),
+                FilletStyle::Variable { .. } => Some("a variable fillet"),
+                FilletStyle::Spline { .. } => Some("a fillet whose radius varies along a spline"),
+                FilletStyle::Chord { .. } => Some("a chord fillet, sized by its chord and not its radius"),
+                FilletStyle::Curvature => Some("a curvature fillet"),
+            };
+            if let Some(other) = other {
+                return Err(format!("{n} is {other}: change its size in the fillet"));
+            }
+            if edge_radii.is_empty() {
+                return own("radius", radius);
+            }
+            let i = picked_round(s, point, body, &r.behind.name, &f.edge_names)
+                .filter(|i| *i < edge_radii.len())
+                .ok_or("which edge's round this is cannot be told: change the fillet's radii in the fillet itself")?;
+            Ok(Own { field: "radius", old: edge_radii[i].clone(), edge: Some(i) })
+        }
+        FeatureKind::Chamfer { distance2: Some(_), .. } => Err(format!("{n} sets two distances: change them in the chamfer")),
+        FeatureKind::Chamfer { angle: Some(_), .. } => Err(format!("{n} sets a distance and an angle: change them in the chamfer")),
+        FeatureKind::VertexChamfer { distance2, distance3, .. } if distance2.is_some() || distance3.is_some() => {
+            Err(format!("{n} sets a distance along each edge: change them in the vertex chamfer"))
+        }
+        FeatureKind::Chamfer { distance, .. } | FeatureKind::VertexChamfer { distance, .. } => own("distance", distance),
+        FeatureKind::Hole { thread: Some(thread), .. } => {
+            Err(format!("{n} is tapped {thread}: its drill follows the thread, so change the thread's size in the hole"))
+        }
+        FeatureKind::Hole { hardware: Some(_), .. } => {
+            Err(format!("{n} is the mounting hole of press-in hardware: its size follows the hardware, so change the hardware"))
+        }
+        FeatureKind::Hole { diameter, hole, .. } => {
+            // Only the drill's wall carries the drill's diameter: a seat or a tip has sizes of its own.
+            let drill = solidcraft_doc::Document::eval_as_features(&s.doc.evaluation_values(), diameter, Kind::Length).ok();
+            let wall = face_surface_named(s, point, body, &r.behind.name);
+            let on_drill = matches!((wall, drill), (Some(solidcraft_kernel::FaceSurface::Cylinder { radius, .. }), Some(d)) if (2.0 * radius - d).abs() <= 1e-6 * d.max(1.0));
+            if on_drill {
+                return own("diameter", diameter);
+            }
+            let part = match hole {
+                HoleKind::Counterbore { .. } => "its counterbore",
+                HoleKind::Countersink { .. } => "its countersink",
+                _ => "its floor, tip or seat",
+            };
+            Err(format!("that face of {n} is {part}: Resize sets the drill's diameter from the drill's wall, so change the rest in the hole"))
+        }
+        FeatureKind::Import { .. } | FeatureKind::MeshImport { .. } => Err(format!(
+            "that face is a face of the base feature {n}, which has no sizes: Press Pull, Offset Face or Transform Face changes it"
+        )),
+        _ => Err(format!("that face is a face of {n}, which has no size Resize sets: Press Pull or Offset Face moves the face")),
     }
 }
 
@@ -116,21 +208,12 @@ fn copying_pattern(s: &Session, f: &Feature, copied_by: Option<u64>) -> Option<F
 /// its expression as it is now: the face's own feature's size first, then its pattern's counts.
 /// Empty for a face with none.
 pub fn resize_sizes(s: &Session, point: Vec3, body: Option<&str>) -> Vec<(String, String)> {
-    let Ok((behind, f, copied_by)) = resized_feature(s, point, body) else { return Vec::new() };
+    let Ok(r) = resized_feature(s, point, body) else { return Vec::new() };
     let mut out = Vec::new();
-    let mut own = |what: &str, e: &Expr| out.push((what.to_string(), e.to_string()));
-    match &f.kind {
-        FeatureKind::Fillet { edge_radii, .. } if !edge_radii.is_empty() => {
-            if let Some(r) = picked_round(s, point, body, &behind.name, &f.edge_names).and_then(|i| edge_radii.get(i)) {
-                own("radius", r);
-            }
-        }
-        FeatureKind::Fillet { radius, .. } => own("radius", radius),
-        FeatureKind::Chamfer { distance, .. } | FeatureKind::VertexChamfer { distance, .. } => own("distance", distance),
-        FeatureKind::Hole { thread: None, diameter, .. } => own("diameter", diameter),
-        _ => {}
+    if let Ok(own) = own_size(s, &r, point, body) {
+        out.push((own.field.to_string(), own.old.to_string()));
     }
-    if let Some(Feature { kind: FeatureKind::Pattern { pattern, .. }, .. }) = copying_pattern(s, &f, copied_by) {
+    if let Some(Feature { kind: FeatureKind::Pattern { pattern, .. }, .. }) = &r.pattern {
         match pattern {
             PatternKind::Rectangular { count1, count2, .. } => {
                 out.push(("count1".into(), count1.to_string()));
@@ -160,32 +243,14 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     let face = p.get("face").and_then(vec3).ok_or_else(|| bad(cmd, "needs `face`: a point on the face to resize"))?;
     let body = p.get("body").and_then(Value::as_str);
     let value = req_expr(cmd, p, "value")?;
-    let (behind, f, copied_by) = resized_feature(s, face, body).map_err(|e| bad(cmd, e))?;
+    let r = resized_feature(s, face, body).map_err(|e| bad(cmd, e))?;
     if let Some(what @ ("count" | "count1" | "count2")) = p.get("what").and_then(Value::as_str) {
-        let pattern =
-            copying_pattern(s, &f, copied_by).ok_or_else(|| bad(cmd, format!("no pattern copies that face of {}, so it has no count", f.name)))?;
-        return set_count(s, cmd, &pattern, what, &value);
+        let pattern = r.pattern.as_ref().ok_or_else(|| bad(cmd, "no pattern copies that face, so it has no count"))?;
+        return set_count(s, cmd, pattern, what, &value);
     }
-    let field = match &f.kind {
-        FeatureKind::Fillet { .. } => "radius",
-        FeatureKind::Chamfer { .. } | FeatureKind::VertexChamfer { .. } => "distance",
-        FeatureKind::Hole { thread: Some(thread), .. } => {
-            return Err(bad(cmd, format!("{} is tapped {thread}: its drill follows the thread, so change the thread's size in the hole", f.name)));
-        }
-        FeatureKind::Hole { .. } => "diameter",
-        FeatureKind::Import { .. } | FeatureKind::MeshImport { .. } => {
-            return Err(bad(
-                cmd,
-                format!("that face is a face of the base feature {}, which has no sizes: Press Pull, Offset Face or Move Face changes it", f.name),
-            ));
-        }
-        _ => {
-            return Err(bad(
-                cmd,
-                format!("that face is a face of {}, which has no size Resize sets: Press Pull or Offset Face moves the face", f.name),
-            ));
-        }
-    };
+    let own = own_size(s, &r, face, body).map_err(|e| bad(cmd, e))?;
+    let f = r.own.as_ref().map_err(|e| bad(cmd, e.clone()))?;
+    let field = own.field;
     match p.get("what").and_then(Value::as_str) {
         None => {}
         Some(what) if what == field => {}
@@ -201,37 +266,27 @@ fn resize(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let new = stored_length(s, &value);
     let mut set = json!({});
-    let old = match &f.kind {
-        FeatureKind::Fillet { edge_radii, .. } if !edge_radii.is_empty() => {
+    match (&f.kind, own.edge) {
+        (FeatureKind::Fillet { edge_radii, .. }, Some(i)) => {
             let mut radii = edge_radii.clone();
-            let i = picked_round(s, face, body, &behind.name, &f.edge_names)
-                .filter(|i| *i < radii.len())
-                .ok_or_else(|| bad(cmd, "which edge's round this is cannot be told: change the fillet's radii in the fillet itself"))?;
-            let old = std::mem::replace(&mut radii[i], Expr::new(new.clone()));
+            if let Some(r) = radii.get_mut(i) {
+                *r = Expr::new(new.clone());
+            }
             set["edge_radii"] = json!(radii);
             // `radius` stays the first edge's.
             if i == 0 {
                 set["radius"] = json!(new);
             }
-            old
         }
-        FeatureKind::Fillet { radius: old, .. } | FeatureKind::Hole { diameter: old, .. } => {
-            set[field] = json!(new);
-            old.clone()
-        }
-        FeatureKind::Chamfer { distance: old, .. } | FeatureKind::VertexChamfer { distance: old, .. } => {
-            set[field] = json!(new);
-            old.clone()
-        }
-        _ => return Err(bad(cmd, format!("that face is a face of {}, which has no size Resize sets", f.name))),
-    };
+        _ => set[field] = json!(new),
+    }
     let edit = super::find_command("timeline.edit").ok_or_else(|| bad(cmd, "timeline.edit"))?;
     let out = (edit.run)(s, &json!({"feature": f.id, "set": set}))?;
     Ok(json!({
         "feature": f.id,
         "edited": f.name,
         "field": field,
-        "old": old.to_string(),
+        "old": own.old.to_string(),
         "new": new,
         "recomputed": out.get("recomputed"),
         "restored": out.get("restored"),
