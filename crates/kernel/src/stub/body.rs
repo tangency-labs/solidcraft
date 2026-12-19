@@ -24,7 +24,7 @@ pub use solidcraft_kernel_api::body_values::{BodyRayHit, CombTooth, EdgeLine, MA
 /// Why the kernel refuses a body, and whether a face lies in a plane for a sketch: kernel-api's
 /// values, as the solidcore build names them.
 pub use solidcraft_kernel_api::body_values::{Refusal, SketchPlane};
-pub use solidcraft_kernel_api::face_debug::{BlendKind, CurveKind, FaceDebug, FaceKind, SplineNet};
+pub use solidcraft_kernel_api::face_debug::{BlendKind, CurveKind, FaceDebug, FaceKind, OffsetOf, SplineNet};
 pub use solidcraft_kernel_api::face_surface::FaceSurface;
 /// The kind of surface a face lies on: kernel-api's value.
 pub use solidcraft_kernel_api::face_surface::FaceSurfaceKind;
@@ -1152,6 +1152,12 @@ impl Body {
     /// The faces the kernel built fast and has not proved: the stub built none.
     #[must_use]
     pub fn unchecked_faces(&self) -> Vec<usize> {
+        Vec::new()
+    }
+
+    /// The faces held as a net fitted to a surface the kernel could not keep: the stub fits none.
+    #[must_use]
+    pub fn fitted_faces(&self) -> Vec<(usize, f64)> {
         Vec::new()
     }
 
@@ -2377,6 +2383,12 @@ impl Body {
     /// The same body: the stub checks no faces, so it keeps no list of faces to skip.
     #[must_use]
     pub fn with_unchecked_faces(self, _faces: Vec<usize>) -> Body {
+        self
+    }
+
+    /// The same body: the stub fits no faces, so it keeps no list of them.
+    #[must_use]
+    pub fn with_fitted_faces(self, _faces: Vec<(usize, f64)>) -> Body {
         self
     }
 

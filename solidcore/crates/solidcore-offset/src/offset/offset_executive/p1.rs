@@ -1476,6 +1476,32 @@ impl OffsetExecutive {
         approximation_tol_3d: f64,
         notifications: &mut NotificationStores<'_>,
     ) -> Result<()> {
+        Self::replace_implicit_offsets_where(
+            kernel,
+            brep,
+            approximation_tol_3d,
+            Uncertifiable::Refuse,
+            notifications,
+        )
+    }
+
+    /// [`OffsetExecutive::replace_implicit_offsets`], a face whose offset has no certified
+    /// sheet handled as `uncertifiable` says (not upstream, solidcraft#32919): refused, as the
+    /// shell's and the thicken's are, or left the implicit offset it is
+    /// ([`Uncertifiable::KeepImplicit`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`OffsetExecutive::replace_implicit_offsets`]; under
+    /// [`Uncertifiable::KeepImplicit`] a face's own certificate failure only where
+    /// [`SolidError::is_unported_or_cancelled`] says so.
+    pub fn replace_implicit_offsets_where(
+        kernel: &mut Kernel,
+        brep: &mut Brep,
+        approximation_tol_3d: f64,
+        uncertifiable: Uncertifiable,
+        notifications: &mut NotificationStores<'_>,
+    ) -> Result<()> {
         // remove curve and surface portions not used by edges and faces (status
         // ignored upstream)
         shrink_geometry(kernel, brep)?;
@@ -1485,15 +1511,85 @@ impl OffsetExecutive {
         for f in bp1::faces(brep, None)? {
             kernel.check_cancelled(OP)?;
             // skip non SmOffsetSurfaces
-            let Some(SurfaceKind::OffsetSurface(offset)) =
+            let Some(SurfaceKind::OffsetSurface(implicit)) =
                 brep.face(f)?.surface.as_ref().map(Surface::kind)
             else {
                 continue;
             };
+            // the offset of a sheet that keeps its own offset definition is the offset of that
+            // definition's base by the total distance, never of the sheet's net
+            // ([`first_base_offset`]; docs/offset-and-shell.md §8, invariant 1)
+            let keep_implicit = uncertifiable == Uncertifiable::KeepImplicit;
+            let composed = match first_base_offset(kernel, implicit) {
+                Ok(FirstBase::Composed(composed)) => Some(composed),
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                // a definition the face can't be put on (or a composition that can't be made):
+                // left for the writer to fit, with no definition stated of a net; the shell's and
+                // the thicken's take the sheet's own offset, as they always have (the composition
+                // never refuses a body that built)
+                Ok(FirstBase::Intermediate) | Err(_) if keep_implicit => continue,
+                Ok(FirstBase::Own | FirstBase::Intermediate) | Err(_) => None,
+            };
+            let offset = composed.as_ref().unwrap_or(implicit);
+            // a base only C0 at a knot gives a net that keeps that knot (its parametrisation is the
+            // base's): left for the writer to fit as it always has, without certifying a net only
+            // to put it aside ([`has_interior_c0_knot`]; a crease inside the face is such a knot)
+            if keep_implicit {
+                let base = offset
+                    .extended_base_surface()
+                    .unwrap_or_else(|| offset.base_surface());
+                if has_interior_c0_knot(kernel, base)? {
+                    continue;
+                }
+            }
             // (with "Certify geometry" off the net is sampled, not proved: the shell's and the
             // thicken's sheets are its main cost)
-            let (approximation, bound) =
-                offset_sheet_surface(kernel, offset, approximation_tol_3d, kernel.uncertified())?;
+            let made =
+                offset_sheet_surface(kernel, offset, approximation_tol_3d, kernel.uncertified());
+            // a composed sheet is certified against the first base's offset, but the face's edges
+            // were made on the kept sheet's own offset: its kept trims are raised by its proved
+            // distance from that ([`composed_sheet_reach`]), never by less than its own bound
+            let made = match made {
+                Ok((net, bound)) if composed.is_some() => {
+                    composed_sheet_reach(kernel, implicit, &net)
+                        .map(|reach| (net, bound.max(reach)))
+                }
+                made => made,
+            };
+            // the shell's and the thicken's: a composed offset that doesn't certify falls back to
+            // the sheet's own offset, as it was built before, never to a refusal
+            let made = match made {
+                Err(e) if composed.is_some() && !keep_implicit && !e.is_unported_or_cancelled() => {
+                    offset_sheet_surface(
+                        kernel,
+                        implicit,
+                        approximation_tol_3d,
+                        kernel.uncertified(),
+                    )
+                }
+                made => made,
+            };
+            let (approximation, bound) = match made {
+                // a net with a full-multiplicity interior knot is left for the writer to fit, as
+                // it always has been ([`has_interior_c0_knot`])
+                Ok((net, _))
+                    if uncertifiable == Uncertifiable::KeepImplicit
+                        && has_interior_c0_knot(kernel, &net)? =>
+                {
+                    continue
+                }
+                Ok(made) => made,
+                // the face stays the exact offset it is, for its writer to stand a net in for
+                // it as it always has; a cancel, an empty tank and an unported step end the
+                // work, as they end the writer's
+                Err(e)
+                    if uncertifiable == Uncertifiable::KeepImplicit
+                        && !e.is_unported_or_cancelled() =>
+                {
+                    continue
+                }
+                Err(e) => return Err(e),
+            };
             // remember face/surface pair, with the net's bound off the exact offset
             fix.push((f, approximation, bound));
         }
@@ -1526,7 +1622,11 @@ impl OffsetExecutive {
                 // blend keeps its trims when its definition is adopted. Dropping the edges' curves
                 // onto the net again (upstream) turned exact trims (an iso line of two points) into
                 // dense fits with spans of 1e-7 whose turns the body check refuses as cusps
-                // (solidcore#3551, T-5010 and T-5017's thinner walls).
+                // (solidcore#3551, T-5010 and T-5017's thinner walls). That holds for any trim, not
+                // only an iso line: the net and the offset share their parameters, so a trim's
+                // `(u, v)` names the same place on both, within the net's bound. Every use's trim
+                // is carried, a use that runs against its edge as one that runs with it: the
+                // former's trim is held by its mate ([`held_uv_trims`]; solidcraft#32919).
                 let kept = held_uv_trims(brep, f)?;
                 // swap the approx surface for the exact offset surface
                 crate::topology::brep::p2::replace_surface(
@@ -4447,6 +4547,207 @@ fn defect(why: &'static str, status: i32) -> SolidError {
         .into_error()
 }
 
+/// What an implicit offset is the offset of ([`first_base_offset`]).
+#[derive(Debug)]
+enum FirstBase {
+    /// Its own base: a surface with no offset definition.
+    Own,
+    /// The offset of the first base its base's definition keeps, by the total distance.
+    Composed(OffsetSurface),
+    /// A base that keeps a definition the face can't be put on: one through a parameter map
+    /// (the sheet reversed, reparametrised or swapped since it was certified), an extended base,
+    /// a base of the definition that isn't a bare B-spline, or a total distance of zero.
+    Intermediate,
+}
+
+/// What the implicit offset `offset` is the offset of. Its base a sheet that keeps an offset
+/// definition `S + d1 n` at the sheet's own parameters, the offset by `d2` is `S + (d1 + d2) n`:
+/// a regular offset's normal is its base's at the same parameters, so the offsets add. Built from
+/// `S` it is certified against `S`, not against the sheet's net, whose own bound would otherwise
+/// go unstated in the new sheet's (as the mitre's sheets do, `resolve_general_base`). The face's
+/// edges were made on the net's offset, which differs from `S`'s by the net's bound plus `d2`
+/// times its normal error, so the edges and vertices of its kept trims are raised by the new
+/// sheet's proved distance from the net's offset ([`composed_sheet_reach`]), not by its own bound.
+/// Its UV trims name the same places on both (the net's parameters are `S`'s), so they are
+/// carried across as they are ([`held_uv_trims`], every use's, a reversed one's on its mate). Not
+/// upstream (solidcraft#32919).
+///
+/// # Errors
+///
+/// Those of [`OffsetSurface::new`].
+fn first_base_offset(kernel: &Kernel, offset: &OffsetSurface) -> Result<FirstBase> {
+    let Some(definition) = offset.base_surface().offset_definition() else {
+        return Ok(FirstBase::Own);
+    };
+    let base = definition.base();
+    let total = definition.distance() + offset.offset_distance();
+    if offset.extended_base_surface().is_some()
+        || !definition.has_identity_map()
+        || !matches!(base.kind(), SurfaceKind::BSpline(_))
+        || base.procedural_definition().is_some()
+        || total == 0.0
+        || !total.is_finite()
+    {
+        return Ok(FirstBase::Intermediate);
+    }
+    let composed = OffsetSurface::new(
+        kernel,
+        total,
+        base.clone(),
+        true,
+        crate::surface::offset_surface::SS_UNKNOWN,
+    )?;
+    Ok(FirstBase::Composed(composed))
+}
+
+/// How far `net`, the certified sheet of a composed offset ([`FirstBase::Composed`]), lies from
+/// `implicit`, the offset it replaces, proved: what the face's kept trims' edges and vertices are
+/// raised by. The face's edges were made on `implicit`, the offset by `d` of the kept sheet's own
+/// net `N`, while `net` is certified against the first base's offset `S + (d1 + d) n`. The two
+/// offsets differ by `N`'s error and by `d` times its normal's error, which `net`'s own bound
+/// does not hold. So the distance is proved directly, between `net` and `N + d n` at the
+/// parameters they share (both are `S`'s), by the certificate a sheet's record is read with
+/// ([`crate::surface::offset_definition::sheet_bound`]). `net` is first put on `N`'s patches
+/// ([`on_patches_of`]): cut to `N`'s domain, which a kept sheet shrunk to its face holds
+/// within `S`'s while `net` spans all of `S`'s, and refined at `N`'s breakpoints (the same
+/// surface), so each of its patches lies in one of `N`'s, as that certificate asks. The face's
+/// edges lie in that domain, so the distance there is the reach they need. It is proved under
+/// either rigor, as a record's bound is: one certificate,
+/// kept by the kernel's certificates, that only an offset of a kept offset needs. Not upstream
+/// (solidcraft#32919).
+///
+/// # Errors
+///
+/// [`OffsetFailure::OffsetBaseKindUnsupported`] for a sheet with no B-spline form; those of the
+/// knot insertion and of the certificate.
+fn composed_sheet_reach(kernel: &Kernel, implicit: &OffsetSurface, net: &Surface) -> Result<f64> {
+    let sheet = implicit.base_surface();
+    let nurb_of = |surface: &Surface| -> Result<crate::nurbs::srf_basic::Surface> {
+        let Some(b) = crate::topology::brep::p3::with_nurb(kernel, surface)? else {
+            return Err(failed(OffsetFailure::OffsetBaseKindUnsupported {
+                surface_type: surface.type_code(),
+            }));
+        };
+        Ok(present(
+            b.gw_nurb(),
+            "a B-spline form has no NURB, though `with_nurb` makes it from the surface's own \
+             exact definition where it is missing",
+        )?
+        .clone())
+    };
+    let refined = on_patches_of(&nurb_of(net)?, &nurb_of(sheet)?)?;
+    crate::surface::offset_definition::sheet_bound(
+        kernel,
+        sheet,
+        &crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(refined, false),
+        implicit.offset_distance(),
+    )
+}
+
+/// `net` on `base`'s patches, the two on one parameter domain: cut to `base`'s domain where
+/// that lies inside `net`'s ([`crate::nurbs::srf_tool::p1::extract_patch`], knot insertion,
+/// the same parameters), then with the interior knots of `base` it lacks inserted
+/// ([`crate::offset::draft::missing_knots`], as a drafted wall's two offsets are put on one
+/// knot vector), in each direction: the same surface there, each of its patches within one of
+/// `base`'s.
+///
+/// # Errors
+///
+/// Those of the extraction and the knot insertion.
+fn on_patches_of(
+    net: &crate::nurbs::srf_basic::Surface,
+    base: &crate::nurbs::srf_basic::Surface,
+) -> Result<crate::nurbs::srf_basic::Surface> {
+    use crate::nurbs::geom::Rectangle;
+    use crate::nurbs::srf_basic::Direction;
+    use crate::nurbs::srf_tool::p1::{extract_patch, insert_knots};
+    use crate::offset::draft::missing_knots;
+    let ends = |knots: &[f64]| (knots.first().copied(), knots.last().copied());
+    let cut = match (
+        ends(net.u_knots()),
+        ends(net.v_knots()),
+        ends(base.u_knots()),
+        ends(base.v_knots()),
+    ) {
+        (
+            (Some(nu0), Some(nu1)),
+            (Some(nv0), Some(nv1)),
+            (Some(ul), Some(ur)),
+            (Some(vb), Some(vt)),
+        ) if [ul, vb] != [nu0, nv0] || [ur, vt] != [nu1, nv1] => {
+            extract_patch(net, Rectangle { ul, ur, vb, vt })?
+        }
+        _ => net.clone(),
+    };
+    let u = missing_knots(cut.u_knots(), base.u_knots());
+    let refined = if u.is_empty() {
+        cut
+    } else {
+        insert_knots(&cut, &u, Direction::U)?
+    };
+    let v = missing_knots(refined.v_knots(), base.v_knots());
+    if v.is_empty() {
+        Ok(refined)
+    } else {
+        insert_knots(&refined, &v, Direction::V)
+    }
+}
+
+/// What [`OffsetExecutive::replace_implicit_offsets_where`] does with a face whose offset has
+/// no certified sheet it can keep: a base only `C0` at a knot (a crease inside it, or a smooth
+/// face whose knot is only `C0` in its parameter, such as a revolved spline's at its quarter
+/// knots; [`has_interior_c0_knot`]), a net certified with such a knot, a base with no B-spline
+/// form, a net the budget does not certify, an offset of a sheet whose definition it can't be put on
+/// ([`first_base_offset`]). Not upstream (solidcraft#32919).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Uncertifiable {
+    /// The replacement fails with the certificate's error: the shell's and the thicken's.
+    Refuse,
+    /// The face keeps its implicit offset, exact, and the body's writer stands a net in for
+    /// it as it does for any implicit offset: a sheet or solid offset, whose faces were left
+    /// so before every offset face kept its definition, builds as it did.
+    KeepImplicit,
+}
+
+/// Whether `net`, a B-spline, has an interior knot of multiplicity its degree or more in either
+/// direction, where it is only `C0` in its parameter. A surface with no NURB has none.
+///
+/// A certified offset net with such a knot is not written as the face (the body's writer fits
+/// the offset instead; [`Uncertifiable::KeepImplicit`] leaves the face for it): there the base
+/// is only `C0` in its parameter (a revolution's circle at its quarter knots) though tangent
+/// continuous, and the net keeps the knot `C0`. Its certificate bounds the net's distance from
+/// the offset, not its normal, so the net can turn its normal at that knot, and an offset of the
+/// written face (a thicken of an offset sheet: an emboss's slab) would meet a knot it cannot
+/// prove tangent continuous and refuse the face as creased, though the face is smooth.
+///
+/// # Errors
+///
+/// Those of making the surface's NURB ([`crate::topology::brep::p3::with_nurb`]).
+pub fn has_interior_c0_knot(kernel: &Kernel, net: &Surface) -> Result<bool> {
+    let Some(part) = crate::topology::brep::p3::with_nurb(kernel, net)? else {
+        return Ok(false);
+    };
+    let Some(nurb) = part.gw_nurb() else {
+        return Ok(false);
+    };
+    let (p, q) = nurb.degrees();
+    let c0 = |knots: &[f64], deg: usize| {
+        let (Some(&lo), Some(&hi)) = (
+            knots.get(deg),
+            knots.len().checked_sub(deg + 1).and_then(|i| knots.get(i)),
+        ) else {
+            return false;
+        };
+        let interior: Vec<f64> = knots
+            .iter()
+            .copied()
+            .filter(|&x| x > lo && x < hi)
+            .collect();
+        deg > 0 && interior.chunk_by(|a, b| a == b).any(|run| run.len() >= deg)
+    };
+    Ok(c0(nurb.u_knots(), p) || c0(nurb.v_knots(), q))
+}
+
 /// The certified B-spline of the implicit offset surface `offset`: a bicubic B-spline within
 /// `tolerance` of the exact offset of its extended (else its own) base at every parameter, in
 /// the base's parametrisation, with the certified bound of that distance
@@ -5671,12 +5972,20 @@ fn is_exact_iso_trim(b: &crate::nurbs::b_spline_curve::BSplineCurve) -> bool {
         && (cpts.iter().all(|p| same(p.x, first.x)) || cpts.iter().all(|p| same(p.y, first.y)))
 }
 
-/// The UV trims the uses of face `f`'s loops hold, each with its use.
+/// The UV trims of the uses of face `f`'s loops, each with the use whose slot holds it. A mated
+/// pair keeps its trim on its [`OrientType::Same`] member (`SetUVTrimCurve`), so a use that runs
+/// against its edge has its trim on its mate, on the face's other face use ([`eu::uv_trim_curve`]
+/// reads either). Reading only the use's own slot (as before solidcraft#32919) left those uses
+/// with nothing to carry, and the swap dropped the edges' curves onto the net again for them: a
+/// dense fit off the iso line by 1.5e-7 on a certified net, after which an offset of the offset
+/// put a corner 15 mm off its loop.
 fn held_uv_trims(brep: &Brep, f: FaceId) -> Result<Vec<(EdgeuseId, Curve)>> {
-    let mut held = Vec::new();
-    for eu in crate::topology::face::p4::upward_edgeuses(brep, f, false, None)? {
-        if let Some(c) = brep.edgeuse(eu)?.uv_trim_curve.as_ref() {
-            held.push((eu, c.clone()));
+    let mut held: Vec<(EdgeuseId, Curve)> = Vec::new();
+    for u in crate::topology::face::p4::upward_edgeuses(brep, f, false, None)? {
+        if let (Some(c), Some(slot)) = eu::uv_trim_curve(brep, u)? {
+            if held.iter().all(|&(s, _)| s != slot) {
+                held.push((slot, c.clone()));
+            }
         }
     }
     Ok(held)
@@ -6940,6 +7249,225 @@ mod tests {
         forget_seconds(&mut x.edgeuse_to_edgeuses, &gone, Some(&live)).unwrap();
         assert_eq!(x.edgeuse_to_edgeuses.all_seconds(), vec![elsewhere]);
         assert_eq!(x.edgeuse_to_edgeuses.seconds(originals[1]), vec![elsewhere]);
+    }
+
+    /// #32919: under `KeepImplicit` a face with no certified sheet (here an offset of an offset,
+    /// whose base has no B-spline form) is left the implicit offset it is, for the writer to fit,
+    /// while the plane beside it keeps its surface; under `Refuse` the same body is refused.
+    #[test]
+    fn keep_implicit_leaves_a_face_with_no_certified_sheet_as_it_is() {
+        use crate::surface::offset_surface::OffsetSurface;
+        let mut kernel = Kernel::default();
+        let body = |kernel: &Kernel| {
+            let inner = OffsetSurface::new(kernel, 0.25, plane(0.0), true, 0).unwrap();
+            let offset = OffsetSurface::new(kernel, 0.25, Surface::from(inner), true, 0).unwrap();
+            let mut brep = Brep::new();
+            let (plain, _) = add_face(&mut brep, plane(1.0));
+            let (kept, _) = add_face(&mut brep, Surface::from(offset));
+            (brep, plain, kept)
+        };
+        let (mut records, mut attributes) =
+            (topology::NotifyRecords::new(), AttributeStore::default());
+        let mut stores = NotificationStores {
+            records: &mut records,
+            attributes: &mut attributes,
+            key_of: &loopuse::notify_ref,
+        };
+        let (mut refused, _, _) = body(&kernel);
+        let (mut brep, plain, kept) = body(&kernel);
+        assert!(OffsetExecutive::replace_implicit_offsets_where(
+            &mut kernel,
+            &mut refused,
+            1.0e-6,
+            Uncertifiable::Refuse,
+            &mut stores,
+        )
+        .is_err());
+        OffsetExecutive::replace_implicit_offsets_where(
+            &mut kernel,
+            &mut brep,
+            1.0e-6,
+            Uncertifiable::KeepImplicit,
+            &mut stores,
+        )
+        .unwrap();
+        let kind = |f| brep.face(f).unwrap().surface.as_ref().unwrap().kind();
+        assert!(matches!(kind(plain), SurfaceKind::Plane(_)));
+        assert!(matches!(kind(kept), SurfaceKind::OffsetSurface(_)));
+    }
+
+    /// A bilinear patch has no interior knot; a plane's B-spline form none either.
+    #[test]
+    fn a_patch_without_interior_knots_has_no_c0_knot() {
+        let kernel = Kernel::default();
+        let patch = BSplineSurface::create_bilinear_surface(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            Vec3::new(1.0, 1.0, 0.0),
+        )
+        .unwrap();
+        assert!(!has_interior_c0_knot(&kernel, &Surface::from(patch)).unwrap());
+        assert!(!has_interior_c0_knot(&kernel, &plane(0.0)).unwrap());
+    }
+
+    /// #32919: the trims the swap carries are every use's, a use that runs against its edge as
+    /// one that runs with it. A mated pair holds its trim on its `Same` member, which for the
+    /// former is its mate, on the face's other face use: the use's own slot shows nothing.
+    #[test]
+    fn held_uv_trims_has_every_uses_trim_a_reversed_ones_on_its_mate() {
+        let mut kernel = Kernel::default();
+        let mut brep = crate::primitive::api_primitives::create_box(
+            &mut kernel,
+            crate::math::Point3::new(0.0, 0.0, 0.0),
+            1.0,
+            2.0,
+            3.0,
+        )
+        .unwrap();
+        let mut on_mates = 0;
+        for f in bp1::faces(&brep, None).unwrap() {
+            crate::topology::face::p3::create_uv_trim_curves(&kernel, &mut brep, f, true, None)
+                .unwrap();
+            let uses = crate::topology::face::p4::upward_edgeuses(&brep, f, false, None).unwrap();
+            let held = held_uv_trims(&brep, f).unwrap();
+            assert_eq!(held.len(), uses.len(), "{f:?}: one trim per use");
+            for u in uses {
+                let (trim, slot) = eu::uv_trim_curve(&brep, u).unwrap();
+                let slot = slot.unwrap();
+                assert!(trim.is_some(), "{f:?}: {u:?} has a trim");
+                assert!(
+                    held.iter().any(|(s, _)| *s == slot),
+                    "{f:?}: {u:?}'s trim is held"
+                );
+                if slot != u {
+                    on_mates += 1;
+                }
+            }
+        }
+        // each edge's two faces run it opposite ways, so some uses run against their edges
+        assert!(on_mates > 0, "no use's trim is on its mate");
+    }
+
+    /// #32919: the sheet of an offset of a kept offset is certified against the first base's
+    /// offset by the total, but the face's edges were made on the offset of the kept sheet's own
+    /// net. Its kept trims are raised by its proved distance from that offset, which holds the
+    /// net's own error: here the kept net is lifted 0.01 at its middle control point, so the
+    /// sheet's distance from the offset it replaces, sampled at 21 by 21 parameters, is far past
+    /// the sheet's own bound (the raise before the fix), and within the reach.
+    #[test]
+    fn a_composed_sheet_is_raised_by_its_distance_from_the_offset_it_replaces() {
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as Nurb;
+        use crate::surface::offset_surface::OffsetSurface;
+        let kernel = Kernel::default();
+        // a bicubic dome over [0, 30]², its four inner control points 6 up
+        let rows: Vec<Vec<CPoint>> = (0..4)
+            .map(|i| {
+                (0..4)
+                    .map(|j| {
+                        let inner = (1..3).contains(&i) && (1..3).contains(&j);
+                        let z = if inner { 6.0 } else { 0.0 };
+                        CPoint::new(10.0 * f64::from(i), 10.0 * f64::from(j), z, NOW)
+                    })
+                    .collect()
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        let dome = Surface::from(BSplineSurface::from_nurb(
+            Nurb::new(rows, 3, 3, knots.clone(), knots).unwrap(),
+            false,
+        ));
+        // the dome moved 2 and kept as a sheet with its definition, its net's middle control
+        // point then lifted 0.01 (its bound grows by at most that)
+        let once = OffsetSurface::new(&kernel, 2.0, dome.clone(), true, 0).unwrap();
+        let (sheet, bound) = certified_offset_surface(&kernel, &once, 1.0e-4).unwrap();
+        let SurfaceKind::BSpline(b) = sheet.kind() else {
+            panic!("a certified sheet is a B-spline")
+        };
+        let net = b.gw_nurb().unwrap();
+        let mut cpts = net.cpts();
+        let (i, j) = (cpts.len() / 2, cpts[0].len() / 2);
+        cpts[i][j].z += 0.01;
+        let lifted = Nurb::new(
+            cpts,
+            net.p(),
+            net.q(),
+            net.u_knots().to_vec(),
+            net.v_knots().to_vec(),
+        )
+        .unwrap();
+        let sheet = crate::surface::offset_definition::certified_sheet_surface(
+            lifted.clone(),
+            dome.clone(),
+            2.0,
+            bound + 0.01,
+        )
+        .unwrap();
+        // moved 3 more: the dome's offset by 5
+        let implicit = OffsetSurface::new(&kernel, 3.0, sheet.clone(), true, 0).unwrap();
+        let FirstBase::Composed(composed) = first_base_offset(&kernel, &implicit).unwrap() else {
+            panic!("an offset of a kept offset is composed")
+        };
+        let (replacement, own) = certified_offset_surface(&kernel, &composed, 1.0e-4).unwrap();
+        let reach = composed_sheet_reach(&kernel, &implicit, &replacement).unwrap();
+        let replaced = Surface::from(OffsetSurface::new(&kernel, 3.0, sheet, true, 0).unwrap());
+        let mut seen: f64 = 0.0;
+        for a in 0..=20 {
+            for c in 0..=20 {
+                let uv = Vec2::new(f64::from(a) / 20.0, f64::from(c) / 20.0);
+                let on = replacement.evaluate_point(&kernel, uv).unwrap();
+                let off = replaced.evaluate_point(&kernel, uv).unwrap();
+                seen = seen.max(on.distance(off));
+            }
+        }
+        assert!(
+            seen > own,
+            "the sampled {seen} is past the sheet's own bound {own}"
+        );
+        assert!(seen <= reach, "the reach {reach} holds the sampled {seen}");
+
+        // the kept sheet shrunk to its face, [0.125, 0.875]² of the dome's [0, 1]² (as a solid's
+        // far face is): the new sheet spans the dome's whole domain, so it is cut to the kept
+        // sheet's before its patches are put on the kept sheet's, and the reach is proved there
+        let cut = crate::nurbs::srf_tool::p1::extract_patch(
+            &lifted,
+            crate::nurbs::geom::Rectangle {
+                ul: 0.125,
+                ur: 0.875,
+                vb: 0.125,
+                vt: 0.875,
+            },
+        )
+        .unwrap();
+        let shrunk = crate::surface::offset_definition::certified_sheet_surface(
+            cut,
+            dome,
+            2.0,
+            bound + 0.01,
+        )
+        .unwrap();
+        let implicit = OffsetSurface::new(&kernel, 3.0, shrunk.clone(), true, 0).unwrap();
+        let FirstBase::Composed(composed) = first_base_offset(&kernel, &implicit).unwrap() else {
+            panic!("an offset of a shrunk kept offset is composed")
+        };
+        let (replacement, _) = certified_offset_surface(&kernel, &composed, 1.0e-4).unwrap();
+        let reach = composed_sheet_reach(&kernel, &implicit, &replacement).unwrap();
+        let replaced = Surface::from(OffsetSurface::new(&kernel, 3.0, shrunk, true, 0).unwrap());
+        let mut seen: f64 = 0.0;
+        for a in 0..=20 {
+            for c in 0..=20 {
+                let at = |i: i32| 0.125 + 0.75 * f64::from(i) / 20.0;
+                let uv = Vec2::new(at(a), at(c));
+                let on = replacement.evaluate_point(&kernel, uv).unwrap();
+                let off = replaced.evaluate_point(&kernel, uv).unwrap();
+                seen = seen.max(on.distance(off));
+            }
+        }
+        assert!(
+            seen <= reach,
+            "the shrunk sheet's reach {reach} holds the sampled {seen}"
+        );
     }
 
     #[test]
