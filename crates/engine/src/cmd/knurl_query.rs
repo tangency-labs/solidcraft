@@ -39,7 +39,11 @@ fn diameter(radius: f64) -> f64 {
 /// Inspect the canonical B-rep face addressed by the viewport pick.
 pub fn knurl_face(body: &ModelBody, face: usize) -> Result<KnurlFace> {
     let stock = &body.body;
-    if stock.held_body().is_some() || stock.is_mesh() || stock.is_surface() || stock.shell_count() != 1 || stock.material_region_count() != 1 {
+    #[cfg(feature = "solidcore")]
+    let supported = solidcraft_kernel::knurl::supports_stock(stock);
+    #[cfg(not(feature = "solidcore"))]
+    let supported = stock.held_body().is_none();
+    if !supported || stock.is_mesh() || stock.is_surface() || stock.shell_count() != 1 || stock.material_region_count() != 1 {
         return Err(validation_error("knurl.validation.pick_solid"));
     }
     if face >= stock.face_count() {
@@ -88,8 +92,16 @@ fn has_whole_cap_rims(stock: &Body, wall: usize) -> bool {
         let [edge] = cap_edges.as_slice() else { return false };
         wall_edges.contains(edge)
             && matches!(stock.edge_curve_kind(*edge), EdgeCurveKind::Circle { radius, span, .. }
-                if full_turn_error(span.abs(), radius) <= 2.0 * stock.tolerance())
+                if full_turn_error(span.abs(), radius) <= band_tolerance(stock))
     })
+}
+
+fn band_tolerance(stock: &Body) -> f64 {
+    #[cfg(feature = "solidcore")]
+    let tolerance = solidcraft_kernel::knurl::band_tolerance(stock);
+    #[cfg(not(feature = "solidcore"))]
+    let tolerance = 2.0 * stock.tolerance();
+    tolerance
 }
 
 impl KnurlFace {
@@ -117,7 +129,7 @@ impl KnurlFace {
         if full_length == band_length.is_some() || (full_length && offset != 0.0) {
             return Err(validation_error("knurl.validation.axial_extent"));
         }
-        let tolerance = 2.0 * self.stock.tolerance();
+        let tolerance = band_tolerance(&self.stock);
         let [lo, hi] = axial_band(self.length, offset, band_length.unwrap_or(self.length), false, tolerance)
             .map_err(|_| validation_error("knurl.validation.axial_extent"))?;
         let full = lo == 0.0 && hi == self.length;

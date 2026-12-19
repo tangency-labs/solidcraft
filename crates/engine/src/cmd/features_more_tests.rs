@@ -58,6 +58,60 @@ fn knurl_keeps_a_named_face_and_rebuilds_its_dimensional_pitch() {
     assert!((before - body_volume(&s, "Stock") - 168.088525 / 2.0).abs() < 1e-5);
 }
 
+#[cfg(feature = "solidcore")]
+#[test]
+fn knurl_dialog_and_kernel_accept_the_same_band_at_a_tolerant_rim() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter":"30 mm","height":"28 mm","body_name":"Stock"}));
+    let state = s.model.state();
+    let mut stock = state.body("Stock").unwrap().clone();
+    let mut record = stock.body.record().clone();
+    let body_tolerance = record.tolerance;
+    record.edges[0].tolerance = record.edges[0].tolerance.max(2.0 * body_tolerance);
+    stock.body = Body::from_record(record).unwrap();
+    let face =
+        (0..stock.body.face_count()).find(|&face| solidcraft_kernel::exact_cylinder_face(&stock.body, face).is_some_and(|c| !c.internal)).unwrap();
+    let overshoot = 3.0 * body_tolerance;
+    assert!(2.0 * stock.body.tolerance() < overshoot);
+    assert!(overshoot < solidcraft_kernel::knurl::band_tolerance(&stock.body));
+    let length = 24.0 + overshoot;
+    let pick = crate::cmd::knurl_face(&stock, face).unwrap();
+    let shown = pick.measure(&s, &json!({"pitch":"4 mm","depth":"0.2 mm","offset":"4 mm","length":format!("{length} mm")})).unwrap();
+    let made = solidcraft_kernel::straight_knurl(
+        &stock.body,
+        face,
+        solidcraft_kernel::KnurlRequest { pitch: 4.0, depth: 0.2, angle_deg: 90.0, offset: 4.0, length: Some(length), reverse: false },
+    )
+    .unwrap();
+    assert_eq!(shown.groove_count, made.groove_count);
+    assert_eq!(shown.effective_pitch, made.effective_pitch);
+    assert_eq!(shown.root_diameter, made.root_diameter);
+}
+
+#[test]
+fn a_move_copy_of_knurl_keeps_the_stock_material_after_reopening() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter":"30 mm","height":"28 mm","body_name":"Stock"}));
+    run(&mut s, "material.assign", json!({"bodies":["Stock"],"material":"Aluminum"}));
+    let knurl = run(
+        &mut s,
+        "solid.knurl",
+        json!({
+            "body":"Stock","face":[0,15,13],"pitch":"4 mm","depth":"0.2 mm","offset":"4 mm","length":"16 mm"
+        }),
+    )["feature"]
+        .as_u64()
+        .unwrap();
+    run(&mut s, "solid.move", json!({"body_features":[knurl],"translate":[40,0,0],"copy":true,"body_name":"Grip Copy"}));
+    assert_eq!(s.doc.resolved_body_material("Grip Copy"), Some("Aluminum"));
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("knurl-copy.sc");
+    run(&mut s, "file.save_as", json!({"path":path,"cache":false}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path":path}));
+    assert_eq!(reopened.doc.resolved_body_material("Grip Copy"), Some("Aluminum"));
+}
+
 #[test]
 fn knurl_refusals_leave_the_document_and_body_intact() {
     let mut s = Session::default();

@@ -36,18 +36,21 @@ pub fn axial_band(
         return Err(AxialRefusal::Range);
     }
     let snap = |z: f64| {
-        if z.abs() <= tolerance {
+        if z <= tolerance {
             0.0
-        } else if (z - height).abs() <= tolerance {
+        } else if z >= height - tolerance {
             height
         } else {
             z
         }
     };
+    // Snap in the request's direction before reflecting the stations. In
+    // particular, an accepted rounded height + tolerance cannot escape the stock.
+    let [lo, hi] = [snap(offset), snap(end)];
     let [lo, hi] = if reverse {
-        [snap(height - end), snap(height - offset)]
+        [height - hi, height - lo]
     } else {
-        [snap(offset), snap(end)]
+        [lo, hi]
     };
     if hi - lo <= tolerance {
         return Err(AxialRefusal::Collapsed);
@@ -287,6 +290,22 @@ pub fn polar(radius: f64, angle: f64) -> Vec2 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn axial_band_keeps_tolerance_limit_inside_the_stock() {
+        let tolerance = 1e-5;
+        let end = 1.0 + tolerance;
+        for reverse in [false, true] {
+            assert_eq!(
+                axial_band(1.0, 0.0, end, reverse, tolerance),
+                Ok([0.0, 1.0])
+            );
+            assert_eq!(
+                axial_band(1.0, 0.0, end.next_up(), reverse, tolerance),
+                Err(AxialRefusal::Range)
+            );
+        }
+    }
 
     #[test]
     fn axial_band_reverses_and_snaps_without_changing_a_valid_interior_band() {

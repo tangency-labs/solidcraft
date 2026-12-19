@@ -480,6 +480,32 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn straight_knurl_preserves_exact_history_on_loopback_stock() -> Result<()> {
+        use solidcraft_kernel_api::record::Vec3;
+        use solidcraft_kernel_solidcore::history::BodyHistory;
+
+        let stock = cylinder(Vec3::ZERO, Vec3::Z, 15.0, 28.0)?;
+        let held = solidcraft_kernel_solidcore::loopback::hold(stock.clone());
+        assert!(held.held_body().is_some());
+        let face = (0..held.face_count())
+            .find(|&face| exact_cylinder_face(&held, face).is_some_and(|cylinder| !cylinder.internal))
+            .ok_or_else(|| KernelError::Failed("missing held stock cylinder face".into()))?;
+        let request = KnurlRequest { pitch: 4.0, depth: 0.2, angle_deg: 90.0, offset: 3.0, length: Some(20.0), reverse: false };
+        let refusal = straight_knurl(&held, held.face_count(), request).err().expect("out-of-range face must be refused");
+        assert!(refusal.to_string().contains("no exact loopback mapping"), "{refusal}");
+        let own = straight_knurl(&stock, face, request)?;
+        let loopback = straight_knurl(&held, face, request)?;
+        assert_eq!(own.groove_count, loopback.groove_count);
+        assert_eq!(own.body.record(), loopback.body.record());
+        assert!(loopback.body.held_body().is_some());
+        let history = loopback.body.history().ok_or_else(|| KernelError::Failed("missing loopback knurl history".into()))?;
+        assert_eq!(own.body.history(), Some(history));
+        history.check(&loopback.body, &[&held])?;
+        Ok(())
+    }
+
     #[test]
     fn straight_knurl_returns_production_geometry_and_history() -> Result<()> {
         use solidcraft_kernel_api::record::Vec3;

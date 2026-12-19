@@ -4,13 +4,16 @@
 use std::sync::Arc;
 
 use cad_geom::cylinder::{
-    axial_heights, axis_radial_deviation, full_turn_error, projected_radial_bound, radial_distance, ring_axis_agrees, ring_height_amplitude,
-    ring_plane_offset,
+    axial_heights, axis_radial_deviation, disk_radial_bound, full_turn_error, projected_radial_bound, radial_distance, ring_axis_agrees,
+    ring_height_amplitude, ring_plane_offset,
 };
 use cad_geom::plane_geom::PlaneGeom;
 use cad_geom::v_grooves::{AxialRefusal, Profile, Refusal, axial_band};
 use cad_geom::vec_geom::Vec2Geom;
-use solidcore_record::{Plane, Region2, Vec2, Vec3, brep::Loop};
+use solidcore_record::{
+    Plane, Region2, Vec2, Vec3,
+    brep::{Loop, Surface},
+};
 use solidcraft_kernel_api::{KnurlRequest, KnurlResult};
 
 use crate::history::{BodyHistory, Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History, Side};
@@ -284,6 +287,20 @@ fn simple_stock(body: &Body, outer: &Band, tolerance: f64) -> Option<SimpleStock
     Some(SimpleStock { caps, bore })
 }
 
+/// Prove a tighter bound for an analytic planar disk enclosed by one complete
+/// circular edge, such as a blind coaxial bore floor.
+fn disk_clearance(body: &Body, face: usize, frame: &Plane, tolerance: f64) -> Option<f64> {
+    let face = body.record().faces.get(face)?;
+    if !matches!(face.surface, Surface::Plane { .. } | Surface::PlaneThrough { .. }) {
+        return None;
+    }
+    let [Loop::Edges { edges }] = face.loops.as_slice() else { return None };
+    let [edge] = edges.as_slice() else { return None };
+    let index = edge.edge as usize;
+    let circle = exact_circle(body, index)?;
+    closed_rim(body, &[index], circle.angle.abs(), circle.radius, tolerance).then(|| disk_radial_bound(frame, circle.center, circle.radius))
+}
+
 fn clear_band(body: &Body, band: &Band, profile: Profile, range: [f64; 2], tolerance: f64, free_caps: &[usize]) -> Result<()> {
     for face in 0..body.face_count() {
         if face == band.face || free_caps.contains(&face) {
@@ -301,7 +318,10 @@ fn clear_band(body: &Body, band: &Band, profile: Profile, range: [f64; 2], toler
             continue;
         }
         let projection = |axis| crate::levels_along_direction(&sheet, band.frame.origin, axis);
-        if projected_radial_bound(projection(band.frame.x)?, projection(band.frame.y)?) < profile.root() - tolerance {
+        let clearance = profile.root() - tolerance;
+        if projected_radial_bound(projection(band.frame.x)?, projection(band.frame.y)?) < clearance
+            || disk_clearance(body, face, &band.frame, tolerance).is_some_and(|bound| bound < clearance)
+        {
             continue;
         }
         return Err(invalid(format!(
@@ -325,14 +345,52 @@ pub fn straight(body: &Body, face: usize, ask: Request) -> Result<Knurled> {
     crate::guard("straight knurl", || straight_checked(body, face, ask))
 }
 
+/// A canonical face index is safe on SolidCore's own records, including its
+/// loopback form. A foreign held body would need a backend-defined mapping.
+pub fn supports_stock(body: &Body) -> bool {
+    body.held_body().is_none() || body.own().is_some()
+}
+
+/// Axial-band and groove construction tolerance, shared with the Desktop form.
+pub fn band_tolerance(body: &Body) -> f64 {
+    2.0 * body.ray_tolerance()
+}
+
 pub(crate) fn routed(body: &Body, face: usize, ask: KnurlRequest) -> Result<KnurlResult<Body>> {
     crate::guard("straight knurl", || {
+        if !supports_stock(body) {
+            return Err(invalid("use a solid owned by the SolidCore kernel"));
+        }
+        #[cfg(feature = "backend-loopback")]
+        let stock;
+        #[cfg(feature = "backend-loopback")]
+        let loopback = body.own().is_some();
+        #[cfg(feature = "backend-loopback")]
+        let body = if loopback {
+            // The loopback numbers its own record in canonical order. Require
+            // that mapping so both the pick and its lineage use those indices.
+            let ids = body.held_face_ids(crate::loopback::NAME, &[face]);
+            if !ids.is_some_and(|ids| ids.as_slice() == [face as u64]) {
+                return Err(invalid("the selected face has no exact loopback mapping"));
+            }
+            stock = crate::loopback::unhold(body.clone());
+            &stock
+        } else {
+            body
+        };
         let Knurled { body, groove_count, effective_pitch, root_diameter, .. } = straight_checked(body, face, ask)?;
+        #[cfg(feature = "backend-loopback")]
+        let body = if loopback { crate::loopback::hold(crate::loopback::unhold(body)) } else { body };
         Ok(KnurlResult { body, groove_count, effective_pitch, root_diameter })
     })
 }
 
+fn check_cancelled() -> Result<()> {
+    if crate::watch::cancelled() { Err(crate::watch::cancelled_error("knurl")) } else { Ok(()) }
+}
+
 fn straight_checked(body: &Body, face: usize, ask: KnurlRequest) -> Result<Knurled> {
+    check_cancelled()?;
     if body.is_mesh() || body.is_surface() || body.shell_count() != 1 || body.material_region_count() != 1 {
         return Err(invalid("select a cylindrical face on one closed solid"));
     }
@@ -343,7 +401,7 @@ fn straight_checked(body: &Body, face: usize, ask: KnurlRequest) -> Result<Knurl
     if cylinder.internal {
         return Err(invalid("select an external cylinder"));
     }
-    let tolerance = 2.0 * body.record().edges.iter().map(|e| e.tolerance).fold(body.tolerance(), f64::max);
+    let tolerance = band_tolerance(body);
     let band = cylinder_band(body, face, tolerance, &cylinder)
         .ok_or_else(|| invalid("the selected cylinder must have two complete coaxial circular rims"))?;
     if ask.length.is_none() && ask.offset != 0.0 {
@@ -378,6 +436,7 @@ fn straight_checked(body: &Body, face: usize, ask: KnurlRequest) -> Result<Knurl
     if !input_validity.ok() || !matches!(input_validity.smlib, Some(crate::SmlibCheck::Valid)) {
         return Err(invalid(format!("the input body failed full geometry validation ({input_validity:?})")));
     }
+    check_cancelled()?;
     let (result, roles, history) = if let Some(simple) = direct {
         if interior { single_skin::build(body, &band, profile, [lo, hi], tolerance)? } else { direct::build(&band, simple, profile, tolerance)? }
     } else {
@@ -455,7 +514,13 @@ fn compound_cut(body: &Body, band: &Band, profile: Profile, range: [f64; 2]) -> 
     // The tool's outer arc must be outside the stock's tolerance zone. The
     // profile proves the extended prisms are disjoint even at the wrap seam.
     let (radius, mouth) = profile.cutter_envelope().map_err(refused)?;
-    let tools = (0..profile.count()).map(|i| extrude(&band.frame, profile.cutter(i, radius, mouth), range)).collect::<Result<Vec<_>>>()?;
+    let tools = (0..profile.count())
+        .map(|i| {
+            check_cancelled()?;
+            extrude(&band.frame, profile.cutter(i, radius, mouth), range)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    check_cancelled()?;
     let compound = crate::join_apart(&tools)?.ok_or_else(|| invalid("could not assemble the disjoint cutting tools"))?;
     let owners = compound.history().ok_or_else(|| invalid("the compound did not provide exact tool ancestry"))?;
     let tool_roles: Vec<_> = owners

@@ -25,6 +25,12 @@ pub fn radial_distance(frame: &Plane, point: Vec3) -> f64 {
     p.x.det_hypot(p.y)
 }
 
+/// Upper bound on radial distance of a disk. Orthogonal projection onto the
+/// transverse plane cannot lengthen a displacement from the disk's center.
+pub fn disk_radial_bound(frame: &Plane, center: Vec3, radius: f64) -> f64 {
+    radial_distance(frame, center) + radius
+}
+
 /// Upper bound on radial distance given independent projected coordinate bounds.
 pub fn projected_radial_bound([x0, x1]: [f64; 2], [y0, y1]: [f64; 2]) -> f64 {
     x0.abs().max(x1.abs()).det_hypot(y0.abs().max(y1.abs()))

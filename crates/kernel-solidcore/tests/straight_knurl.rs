@@ -90,6 +90,26 @@ fn preserved_face(before: &Body, after: &Body, original: usize) -> TestResult {
 }
 
 #[test]
+fn a_cancelled_knurl_leaves_the_stock_unchanged() -> TestResult {
+    struct Cancelled;
+    impl kernel::watch::Watch for Cancelled {
+        fn cancelled(&self) -> bool {
+            true
+        }
+        fn progress(&self, _: &'static str, _: usize, _: usize) {}
+    }
+
+    let stock = stock()?;
+    let face = wall(&stock, 15.0)?;
+    let original = serde_json::to_vec(stock.record())?;
+    let error =
+        kernel::watch::watching(std::sync::Arc::new(Cancelled), || straight(&stock, face, ask(15.0, 20))).err().ok_or("expected cancellation")?;
+    assert!(error.to_string().contains("knurl cancelled"), "{error}");
+    assert_eq!(serde_json::to_vec(stock.record())?, original);
+    Ok(())
+}
+
+#[test]
 fn complete_cylinders_are_built_directly_and_tubes_keep_their_bore() -> TestResult {
     let stock = stock()?;
     actual(&stock, 15.0, ask(15.0, 20), Algorithm::Direct, 20)?;
@@ -153,6 +173,25 @@ fn remote_holes_are_preserved_and_intersecting_holes_are_refused() -> TestResult
     let bored = change(&stock, &drill, BoolOp::Cut)?;
     let result = actual(&bored, 15.0, ask(15.0, 20), Algorithm::CompoundCut, 20)?;
     preserved(&bored, &result.body, 3.0)?;
+    // The floor at z=9 intersects the band axially. Its exact disk lies
+    // within radius 12, even though the projection box reaches past 14.8.
+    let drill = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 12.0, 10.0)?;
+    let bored = change(&stock, &drill, BoolOp::Cut)?;
+    let floor = (0..bored.face_count())
+        .find(|&face| bored.planar_face(face).is_some_and(|plane| (plane.origin.z - 9.0).abs() < 1e-7))
+        .ok_or("fixture has no blind bore floor")?;
+    let result = actual(&bored, 15.0, ask(15.0, 20), Algorithm::CompoundCut, 20)?;
+    preserved(&bored, &result.body, 12.0)?;
+    preserved_face(&bored, &result.body, floor)?;
+
+    // A blind bore that reaches into the cutter's radial range remains unsafe.
+    let drill = cylinder(Vec3::new(0.0, 0.0, -1.0), Vec3::Z, 14.9, 10.0)?;
+    let thin = change(&stock, &drill, BoolOp::Cut)?;
+    let original = serde_json::to_vec(thin.record())?;
+    let refusal = straight(&thin, wall(&thin, 15.0)?, ask(15.0, 20)).err().ok_or("expected a wall-clearance refusal")?;
+    assert!(refusal.to_string().contains("wall clearance"), "{refusal}");
+    assert_eq!(serde_json::to_vec(thin.record())?, original);
+
     let radial = |z| cylinder(Vec3::new(12.0, 0.0, z), Vec3::X, 1.0, 8.0);
     let remote = change(&stock, &radial(2.0)?, BoolOp::Cut)?;
     let result = actual(&remote, 15.0, ask(15.0, 20), Algorithm::CompoundCut, 20)?;

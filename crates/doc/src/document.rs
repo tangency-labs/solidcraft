@@ -10917,6 +10917,7 @@ impl<'a> BodyCreators<'a> {
                 FeatureKind::Fillet { body: Some(b), .. }
                 | FeatureKind::Chamfer { body: Some(b), .. }
                 | FeatureKind::Shell { body: Some(b), .. }
+                | FeatureKind::Knurl { body: b, .. }
                 | FeatureKind::Draft { body: Some(b), .. }
                 | FeatureKind::OffsetFace { body: Some(b), .. }
                 | FeatureKind::SheetPerforate { body: Some(b), .. }

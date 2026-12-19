@@ -22,11 +22,13 @@ pub(super) fn build(body: &Body, band: &Band, profile: Profile, range: [f64; 2],
     let windows = interior_windows(profile, &band.frame, band.height, range).ok_or_else(|| invalid("cannot plan the periodic groove windows"))?;
     let mut roles = vec![None; exact.body.faces.len()];
     for (index, window) in windows.enumerate() {
+        super::check_cancelled()?;
         let role = |side| GrooveFace { count: profile.count(), index: index as u32, side };
         let group = [role(SideOfGroove::FirstFlank), role(SideOfGroove::SecondFlank), role(SideOfGroove::Start), role(SideOfGroove::End)];
         add_window(&mut exact.body, &mut history, wall, band, window, group)?;
         roles.extend(group.map(Some));
     }
+    super::check_cancelled()?;
     let (record, map) = crate::exact::assemble(&exact.body)?;
     let mut seen = vec![false; roles.len()];
     if map.faces.len() != roles.len() || !map.faces.iter().all(|&i| seen.get_mut(i).is_some_and(|found| !std::mem::replace(found, true))) {
