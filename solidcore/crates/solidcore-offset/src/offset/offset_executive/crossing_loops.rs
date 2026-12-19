@@ -1021,13 +1021,47 @@ pub(super) fn curves_cross(
         Err(_) => return Ok(failed),
     };
     let near = 10.0 * tol.max(tol_a).max(tol_b);
-    for solution in solutions.as_slice() {
+    let at_joint = |p: Point3| exempt.iter().any(|end| p.distance(*end) <= near);
+    // A bridge check (`failed`) exempts at each joint only the contact nearest it, the edge
+    // meeting the bridge there: another hit near the joint is tested like any (#34749 review).
+    let mut own: Vec<Option<usize>> = vec![None; exempt.len()];
+    if failed {
+        let mut best = vec![f64::INFINITY; exempt.len()];
+        for (k, solution) in solutions.as_slice().iter().enumerate() {
+            if solution.solution_type != SolutionType::SingleValue {
+                continue;
+            }
+            let p = curve_a.evaluate_point(kernel, solution.start.param(0)?)?;
+            for ((end, slot), d_best) in exempt.iter().zip(own.iter_mut()).zip(best.iter_mut()) {
+                let d = p.distance(*end);
+                if d <= near && d < *d_best {
+                    *d_best = d;
+                    *slot = Some(k);
+                }
+            }
+        }
+    }
+    for (k, solution) in solutions.as_slice().iter().enumerate() {
         if solution.solution_type != SolutionType::SingleValue {
+            // the loop scan leaves an overlap to its own pass; a bridge that runs along another
+            // edge, anywhere but at its joints, is not clear of it
+            if failed {
+                let from = curve_a.evaluate_point(kernel, solution.start.param(0)?)?;
+                let to = curve_a.evaluate_point(kernel, solution.end.param(0)?)?;
+                if !(at_joint(from) && at_joint(to)) {
+                    return Ok(true);
+                }
+            }
             continue;
         }
         let (t_a, t_b) = (solution.start.param(0)?, solution.start.param(1)?);
         let p = curve_a.evaluate_point(kernel, t_a)?;
-        if exempt.iter().any(|end| p.distance(*end) <= near) {
+        let exempted = if failed {
+            own.contains(&Some(k))
+        } else {
+            at_joint(p)
+        };
+        if exempted {
             continue;
         }
         let tangent = |c: &Curve, t: f64| -> Result<Option<Vec3>> {

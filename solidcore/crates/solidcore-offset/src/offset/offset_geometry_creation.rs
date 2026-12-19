@@ -3016,10 +3016,13 @@ fn remove_exact_joint_knot_together(joined: &mut [(BSplineCurve, f64); 3]) -> Re
 ///
 /// Those of the evaluations and of the drops.
 fn drop_repeated_pieces(k: &Kernel, ssi: &mut SurfaceIntersection, tol: f64) -> Result<()> {
+    const OP: &str = "offset_geometry_creation::drop_repeated_pieces";
     let mut later = 1;
     while later < ssi.curves_3d.len() {
         let mut repeated = None;
         for earlier in 0..later {
+            // each comparison may solve along a piece: a long list stays cancellable
+            k.check_cancelled(OP)?;
             if repeats(k, ssi, later, earlier, tol)? {
                 repeated = Some(earlier);
                 break;
