@@ -4873,7 +4873,7 @@ fn same_surface(data: &str, us: (f64, f64), vs: (f64, f64)) -> BSurface {
         walks: Vec::new(),
         curves: Vec::new(),
     };
-    let (record, reversed) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+    let (record, reversed) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
     let _ = solidcore_ops::label::surface_natural(&record);
     let eval = SurfaceEval::new(&record).unwrap();
     for &(u, v) in &grid {
@@ -4967,7 +4967,7 @@ fn swept_and_offset_surfaces_are_the_files_own() {
             "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
         ));
         let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
-        let e = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap_err();
+        let e = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap_err();
         assert!(e.contains(why), "{data}: {e}");
     }
 }
@@ -4996,7 +4996,7 @@ fn a_cone_rounding_error_from_a_cylinder_reads_as_the_cylinder_it_is() {
             "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
         ));
         let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
-        let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+        let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
         let is_cylinder = matches!(record, BSurface::Cylinder { radius: 5.0, .. });
         assert_eq!(is_cylinder, want_cylinder, "{data}: {record:?}");
     }
@@ -5026,7 +5026,7 @@ fn an_offset_cone_is_its_cylinder_only_once_composed() {
             "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);{data}\n"
         ));
         let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
-        let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+        let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
         let composed = 1.0 + 100.0 / det::cos(angle);
         if want_cylinder {
             assert!(matches!(record, BSurface::Cylinder { radius, .. } if (radius - composed).abs() < 1e-12), "{data}: {record:?}");
@@ -5059,12 +5059,12 @@ fn a_cone_is_kept_when_its_boundary_curve_rises_past_its_samples() {
     let half = det::sqrt(0.5);
     let oblique = BCurve::Circle { frame: Frame { origin: [0.0, 0.0, 0.0], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, half, half] }, radius: 0.3 };
     let ext = swept::Extent { points: points.clone(), seam: Vec::new(), walks: Vec::new(), curves: vec![(oblique, [0.0, 1.0])] };
-    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
     assert!(matches!(record, BSurface::Cone { .. }), "{data}: {record:?}");
     // The line through the same two samples: exact at its ends, and the cone reads as the cylinder.
     let line = BCurve::Line { start: [5.0, 0.0, 0.01], end: [5.0, 0.0, -0.01] };
     let ext = swept::Extent { points, seam: Vec::new(), walks: Vec::new(), curves: vec![(line, [0.0, 1.0])] };
-    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
     assert!(matches!(record, BSurface::Cylinder { radius, .. } if radius == 5.0), "{data}: {record:?}");
 }
 
@@ -5102,8 +5102,12 @@ fn a_one_loop_cone_face_reads_as_a_cylinder_only_when_its_bound_clears_the_apex(
     }
     half_wall.push(at(0.0, 0.0));
     let ext = swept::Extent { points: half_wall.clone(), seam: Vec::new(), walks: vec![half_wall], curves: Vec::new() };
-    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
     assert!(matches!(record, BSurface::Cylinder { radius: 5.0, .. }), "{data}: {record:?}");
+    // The same face read as a record: the cylinder reading is a file reader's, and a record
+    // keeps the cone it is stored as (#33823's CADIR round trip).
+    let (kept, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, false).unwrap();
+    assert!(matches!(kept, BSurface::Cone { .. }), "{data}: {kept:?}");
     // The cap's bare circle: every sample at height 0, the deviation nil — yet the loop winds
     // once round the axis, so the face is the cap running to the apex and stays the cone.
     let mut bare = Vec::new();
@@ -5112,7 +5116,7 @@ fn a_one_loop_cone_face_reads_as_a_cylinder_only_when_its_bound_clears_the_apex(
     }
     bare.push(at(0.0, 0.0));
     let ext = swept::Extent { points: bare.clone(), seam: Vec::new(), walks: vec![bare], curves: Vec::new() };
-    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
     assert!(matches!(record, BSurface::Cone { .. }), "{data}: {record:?}");
     // The same circle with its seam out to the apex and back (as #5193's turned pin writes it):
     // the seam reaches the apex, where the deviation is the radius, and the loop winds once.
@@ -5131,7 +5135,7 @@ fn a_one_loop_cone_face_reads_as_a_cylinder_only_when_its_bound_clears_the_apex(
     }
     seamed.push(at(0.0, 0.0));
     let ext = swept::Extent { points: seamed.clone(), seam: Vec::new(), walks: vec![seamed], curves: Vec::new() };
-    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+    let (record, _) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
     assert!(matches!(record, BSurface::Cone { .. }), "{data}: {record:?}");
 }
 
@@ -5181,7 +5185,7 @@ fn offset_of_a_spline_is_its_certified_offset() {
                 walks: Vec::new(),
                 curves: Vec::new(),
             };
-            let (record, reversed) = swept::map_surface(&s, &ext, TOL).unwrap_or_else(|e| panic!("offset {d}: {e}"));
+            let (record, reversed) = swept::map_surface(&s, &ext, TOL, true).unwrap_or_else(|e| panic!("offset {d}: {e}"));
             assert!(matches!(record, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "offset {d}: {record:?}");
             let eval = SurfaceEval::new(&record).unwrap();
             for &(u, v) in &grid {
@@ -9102,9 +9106,9 @@ fn rational_bspline_revolution_halves_recognise_cylinder_torus_and_barrel() {
     let s0 = r.surface(off0).unwrap();
     let s1 = r.surface(off1).unwrap();
     let ext = swept::Extent { points: Vec::new(), seam: Vec::new(), walks: Vec::new(), curves: Vec::new() };
-    let (m0, _) = swept::map_surface(&s0, &ext, 1e-3).unwrap();
+    let (m0, _) = swept::map_surface(&s0, &ext, 1e-3, true).unwrap();
     assert!(matches!(m0, BSurface::PlacedRevolution { .. }), "{m0:?}");
-    let (m1, _) = swept::map_surface(&s1, &ext, 1e-3).unwrap();
+    let (m1, _) = swept::map_surface(&s1, &ext, 1e-3, true).unwrap();
     assert!(matches!(m1, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "{m1:?}");
 }
 
@@ -9992,7 +9996,7 @@ fn issue_33643_rectangular_trimmed_surface_honours_senses() {
         let expected_z = if flipped { -1.0 } else { 1.0 };
         assert!((n.z - expected_z).abs() < 1e-9, "plane ({us},{vs}): normal {n:?}");
         let ext = swept::Extent { points: vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 10.0, 0.0)], ..Default::default() };
-        let (_, rev) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE).unwrap();
+        let (_, rev) = swept::map_surface(&s, &ext, DEFAULT_TOLERANCE, true).unwrap();
         assert_eq!(rev, flipped, "plane ({us},{vs}): reversed");
 
         // Trimmed cylinder (basis normal outward +r) and an OFFSET_SURFACE(+1) over it.

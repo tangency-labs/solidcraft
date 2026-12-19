@@ -435,6 +435,10 @@ pub struct Assembly<'t> {
     /// are added. Off for a caller that gives pcurves on the edges' own parameters
     /// ([`Assembly::add_face_with_pcurves`]), which a line held anew would no longer match.
     anchor_lines: bool,
+    /// Whether a cone face within the file's tolerance of its cylinder is simplified to that
+    /// cylinder (#33823): a file read from STEP is, a record read back keeps its stored surface
+    /// ([`Assembly::cones_as_stored`]).
+    pub(crate) cone_simplification: bool,
 }
 
 impl<'t> Assembly<'t> {
@@ -467,6 +471,7 @@ impl<'t> Assembly<'t> {
             raised_edges: HashSet::new(),
             anchored_edges: HashSet::new(),
             anchor_lines: false,
+            cone_simplification: true,
         }
     }
 
@@ -475,6 +480,15 @@ impl<'t> Assembly<'t> {
     /// after its edges are added, on the parameters the edges have then.
     pub fn anchoring_lines(mut self) -> Self {
         self.anchor_lines = true;
+        self
+    }
+
+    /// This assembly, keeping a cone face that is within the tolerance of its cylinder as the
+    /// cone it is stored as, instead of simplifying it to that cylinder: for a reader of
+    /// records, whose stored surfaces read back as stored (#33823). A cone that is nearly a
+    /// plane is still read as that plane.
+    pub fn cones_as_stored(mut self) -> Self {
+        self.cone_simplification = false;
         self
     }
 
@@ -838,7 +852,7 @@ impl<'t> Assembly<'t> {
     /// that stays within the tolerance of the plane across its axis over the boundary is that
     /// plane. The STEP reader reads its swept surfaces and cones by the same code.
     pub fn swept_surface(&self, surface: &SweptSurface, bounds: &[Bound]) -> R<(BSurface, bool)> {
-        crate::topology::swept::map_neutral(surface, &self.extent(bounds)?, self.tol)
+        crate::topology::swept::map_neutral(surface, &self.extent(bounds)?, self.tol, self.cone_simplification)
     }
 
     pub(crate) fn point(&self, v: u32) -> R<P3> {
