@@ -255,7 +255,7 @@ fn faces_at(original: &Brep, v: VertexId) -> Result<Vec<FaceId>> {
 
 /// The plane face `f` of `b` lies on, by a point and its unit normal facing out of the body;
 /// `None` for a face on any other surface.
-fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
+pub(super) fn outward_plane(b: &Brep, f: FaceId) -> Result<Option<(Point3, Vec3)>> {
     let Some(surface) = face2::surface(b, f)? else {
         return Ok(None);
     };
@@ -784,6 +784,7 @@ impl OffsetExecutive {
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
         self.replace_offset_face_on(kernel, old, None, loops, notifications)
+            .map(|_| ())
     }
 
     /// [`Self::replace_offset_face`] on `on`, a surface and its parameters' domain, where
@@ -796,45 +797,101 @@ impl OffsetExecutive {
         on: Option<(Surface, Extent2d)>,
         loops: Vec<Vec<Slot>>,
         notifications: &mut OffsetNotifications<'_>,
-    ) -> Result<()> {
+    ) -> Result<FaceId> {
+        let faces = self.split_offset_face_on(kernel, old, on, vec![loops], notifications)?;
+        faces
+            .into_iter()
+            .next()
+            .ok_or_else(|| missing("no face made"))
+    }
+
+    /// [`Self::replace_offset_face_on`] by one face for each of `pieces` (its loops), all on
+    /// the same surface (solidcraft#33621: a face that went round its seam, cut across, is
+    /// the two pieces the seam parts, which share it as an edge). Each new face takes the old
+    /// face's places in the maps.
+    pub(super) fn split_offset_face_on(
+        &mut self,
+        kernel: &mut Kernel,
+        old: FaceId,
+        mut on: Option<(Surface, Extent2d)>,
+        pieces: Vec<Vec<Vec<Slot>>>,
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<Vec<FaceId>> {
         let mut b = self
             .take_offset_brep()
             .ok_or_else(|| missing("no offset B-rep"))?;
-        let r = rebuild_face_in(kernel, &mut b, old, on, loops, notifications);
+        let mut made = Vec::new();
+        let mut failed = None;
+        let count = pieces.len();
+        for (i, loops) in pieces.into_iter().enumerate() {
+            // (the last piece takes the surface, each other one a copy)
+            let piece_on = if i + 1 == count {
+                on.take()
+            } else {
+                match &on {
+                    Some((surface, domain)) => match surface.copy(kernel) {
+                        Ok(copy) => Some((copy, *domain)),
+                        Err(e) => {
+                            failed = Some(e);
+                            break;
+                        }
+                    },
+                    None => None,
+                }
+            };
+            match rebuild_face_in(kernel, &mut b, old, piece_on, loops, notifications) {
+                Ok(m) => made.push(m),
+                Err(e) => {
+                    failed = Some(e);
+                    break;
+                }
+            }
+        }
         self.set_offset_brep(b);
-        let (new_face, owned) = r?;
+        if let Some(e) = failed {
+            return Err(e);
+        }
+        let new_faces: Vec<FaceId> = made.iter().map(|(f, _)| *f).collect();
 
-        // the new face takes the old one's attributes (a draft's mark of a moved face, the
+        // the new faces take the old one's attributes (a draft's mark of a moved face, the
         // names the caller gave it) and its places
-        let key_of = notifications.result_key_of;
-        let mut stores = NotificationStores {
-            records: &mut *notifications.records,
-            attributes: &mut *notifications.attributes,
-            key_of,
-        };
-        NotifyState::from_kernel_stores(&mut stores).with_kernel_env(kernel, |_, env| {
-            topology::notify(
-                env.records,
-                env.attributes,
-                env.context.as_deref_mut(),
-                NotifyOperation::Copy,
-                key_of(EntityRef::Face(old)),
-                Some(key_of(EntityRef::Face(new_face))),
-                None,
-                None,
-            )
-        })?;
+        for &new_face in &new_faces {
+            let key_of = notifications.result_key_of;
+            let mut stores = NotificationStores {
+                records: &mut *notifications.records,
+                attributes: &mut *notifications.attributes,
+                key_of,
+            };
+            NotifyState::from_kernel_stores(&mut stores).with_kernel_env(kernel, |_, env| {
+                topology::notify(
+                    env.records,
+                    env.attributes,
+                    env.context.as_deref_mut(),
+                    NotifyOperation::Copy,
+                    key_of(EntityRef::Face(old)),
+                    Some(key_of(EntityRef::Face(new_face))),
+                    None,
+                    None,
+                )
+            })?;
+        }
         for source in self.faceuse_to_faces.firsts(old) {
             self.faceuse_to_faces.remove_pair(source, old)?;
-            self.faceuse_to_faces.relate_pair(source, new_face)?;
+            for &new_face in &new_faces {
+                self.faceuse_to_faces.relate_pair(source, new_face)?;
+            }
         }
         for source in self.edge_to_faces.firsts(old) {
             self.edge_to_faces.remove_pair(source, old)?;
-            self.edge_to_faces.relate_pair(source, new_face)?;
+            for &new_face in &new_faces {
+                self.edge_to_faces.relate_pair(source, new_face)?;
+            }
         }
         for source in self.vertex_to_faces.firsts(old) {
             self.vertex_to_faces.remove_pair(source, old)?;
-            self.vertex_to_faces.relate_pair(source, new_face)?;
+            for &new_face in &new_faces {
+                self.vertex_to_faces.relate_pair(source, new_face)?;
+            }
         }
         let b = self
             .offset_brep_mut()
@@ -852,12 +909,14 @@ impl OffsetExecutive {
                 gone_sides.push((u, side_of(b, u)? == old_first));
             }
         }
-        let new_first = b.face(new_face)?.faceuse;
         let mut new_sides = Vec::new();
-        for (edge_id, sources) in owned {
-            for nu in edge::edgeuses(b, edge_id, None, None)? {
-                if eu::face(b, nu)? == Some(new_face) {
-                    new_sides.push((nu, sources.clone(), side_of(b, nu)? == new_first));
+        for (new_face, owned) in made {
+            let new_first = b.face(new_face)?.faceuse;
+            for (edge_id, sources) in owned {
+                for nu in edge::edgeuses(b, edge_id, None, None)? {
+                    if eu::face(b, nu)? == Some(new_face) {
+                        new_sides.push((nu, sources.clone(), side_of(b, nu)? == new_first));
+                    }
                 }
             }
         }
@@ -914,7 +973,7 @@ impl OffsetExecutive {
             });
         self.set_offset_brep(b);
         r?;
-        Ok(())
+        Ok(new_faces)
     }
 }
 

@@ -112,6 +112,7 @@ fn the_schema_takes_every_selection_item() {
     let point = cad_values::Vec3::new(1.0, 2.0, 3.0);
     let all = [
         Sel::Occurrence { path: vec![1, 2] },
+        Sel::JointOrigin { name: "Seat".into() },
         Sel::Body { name: "B".into() },
         Sel::Edge { body: "B".into(), index: 0, point },
         Sel::Face { body: "B".into(), index: 1, point },
@@ -143,6 +144,7 @@ fn the_schema_takes_every_selection_item() {
     );
     takes(json!({"items": [{"type": "nothing"}]}), false);
     takes(json!({"items": [{"type": "body"}]}), false);
+    takes(json!({"items": [{"type": "joint_origin"}]}), false);
     takes(json!({"items": "all"}), false);
     takes(json!({"joints": [true]}), false);
     takes(json!({"dry_run": "yes"}), false);
