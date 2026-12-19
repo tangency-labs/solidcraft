@@ -70,7 +70,8 @@ pub(crate) struct Held {
     /// it drops the proof ([`BodyGuard`]).
     rays: Option<RayCache>,
     /// How many times the B-rep has been open to change: every mutable access counts, whether
-    /// or not it changed anything ([`BodyGuard`], [`Body::take_held`]). An operation that
+    /// or not it changed anything ([`BodyGuard`], [`Body::take_held`]), but a ray fire's, which
+    /// counts only where it wrote to the B-rep ([`BodyGuard::for_rays`]). An operation that
     /// builds its result on a copy reads it with the copy and installs the result only while it
     /// is the same ([`Body::copy_counted`], [`Body::take_from_unchanged`]).
     edits: u64,
@@ -459,15 +460,35 @@ impl BodyGuard<'_> {
         }
     }
 
-    /// The B-rep for a ray fire, with the slot of its kept search structure ([`RayCache`]): the
-    /// proof and the template dropped, as any mutable access drops them, the kept structure
-    /// kept (#24499).
-    pub(crate) fn for_rays(&mut self) -> (&mut Brep, &mut Option<RayCache>) {
+    /// The B-rep for a ray fire, lent to `fire` with the slot of its kept search structure
+    /// ([`RayCache`]): the proof and the template dropped, as any mutable access drops them, the
+    /// kept structure kept (#24499). The access counts as a change (`Held::edits`) only where
+    /// `fire` left the B-rep written to ([`Brep::write_stamps`] moved: a field mutably accessed,
+    /// as the solve's lazy edits through `BrepEdit::edit` are (a UV trim made, a gap cache
+    /// filled, a tolerance raised), or a snapshot put back in its place). A ray whose solve
+    /// wrote nothing (onto a face over the kept structure and face caches, or past the body)
+    /// leaves the B-rep the very value it was: a result built on a copy counted before it is
+    /// still installed ([`Body::take_from_unchanged`]), and a retry expecting the body
+    /// unchanged still finds it so ([`expecting_unchanged`]). The access is counted before
+    /// `fire` runs and given back only once `fire` has returned with the stamps unmoved, so a
+    /// panic out of `fire` stays counted. [`crate::session::with_body_rays`] catches the
+    /// solve's panic inside `fire`, after the rollback: there a panic returns, and counts only
+    /// where the solve had written (the snapshot put back moves the stamps).
+    pub(crate) fn for_rays<T>(
+        &mut self,
+        fire: impl FnOnce(&mut Brep, &mut Option<RayCache>) -> T,
+    ) -> T {
         let held = &mut *self.0;
         held.outward = None;
         held.primitive = None;
-        held.edits = held.edits.wrapping_add(1);
-        (&mut held.brep, &mut held.rays)
+        let edits = held.edits;
+        held.edits = edits.wrapping_add(1);
+        let before = held.brep.write_stamps();
+        let fired = fire(&mut held.brep, &mut held.rays);
+        if held.brep.write_stamps() == before {
+            held.edits = edits;
+        }
+        fired
     }
 
     /// The B-rep for an edit that takes the body's proof and template with it
@@ -2114,6 +2135,142 @@ mod tests {
         }
         assert!(!body.keeps_rays(), "a mutable access drops the kept cache");
         assert_eq!(body.fire_rays(&order, &rays).unwrap(), kept);
+    }
+
+    /// The ray [`warmed_union`] fires: down onto the union's top, away from its edges.
+    const ONTO_TOP: ([f64; 3], [f64; 3]) = ([3.0, 4.0, 20.0], [0.0, 0.0, -1.0]);
+
+    /// The union ([`united`]) with [`ONTO_TOP`] fired at it twice: the first ray makes the trims
+    /// and caches its solve needs, the second walks the search structure and face caches the
+    /// body kept for it. The body, its order and the ray's hit.
+    fn warmed_union(k: &mut Kernel) -> (Body, Order, Option<crate::RayHit>) {
+        let (o, d) = ONTO_TOP;
+        let body = Body::new(united(k));
+        let order = body.own_order();
+        let hit = body.fire_ray(&order, o, d).unwrap();
+        assert!(hit.is_some(), "the ray missed the union");
+        assert_eq!(body.fire_ray(&order, o, d).unwrap(), hit);
+        assert!(body.kept_rays_fit(), "the kept structure is stale");
+        (body, order, hit)
+    }
+
+    /// `write` made to `body` between a copy counted ([`Body::copy_counted`]) and the install of
+    /// `other`, a result built on that copy: `write` wrote to the B-rep and counted as a change,
+    /// and the install is refused, both bodies as they were.
+    fn refused_after(name: &str, body: &Body, write: impl FnOnce(&Body), other: &Body) {
+        let (stamp, edits) = (body.stamp(), body.edits_now());
+        let (_, seen) = body.copy_counted().unwrap();
+        write(body);
+        assert_ne!(body.stamp(), stamp, "{name}: nothing was written");
+        assert_ne!(body.edits_now(), edits, "{name}: not counted");
+        let (ours, theirs) = (body.counts().unwrap(), other.counts().unwrap());
+        assert!(
+            !body.take_from_unchanged(other, seen),
+            "{name}: installed over the write"
+        );
+        assert_eq!(body.counts().unwrap(), ours, "{name}");
+        assert_eq!(other.counts().unwrap(), theirs, "{name}");
+    }
+
+    /// A warm ray (over the search structure and face caches the body keeps, onto a face away
+    /// from its edges; `fire_ray` and `face_hit_by_ray`, which share them) writes nothing, and
+    /// fired again and again leaves the body's count of changes as it was: a result built on a
+    /// copy counted before the rays is installed, and a retry expecting the body as its attempt
+    /// left it keeps its edit. Each such ray counted as an edit before, so a blend built on a
+    /// copy, or retried, answered `ChangedMeanwhile` to a pick's read.
+    #[test]
+    fn a_warm_ray_that_writes_nothing_is_no_change_of_the_body() {
+        let mut k = Kernel::default();
+        let (o, d) = ONTO_TOP;
+        let (body, order, hit) = warmed_union(&mut k);
+        let face_hit = body.face_hit_by_ray(&order, o, d).unwrap();
+        assert!(face_hit.is_some(), "the face pick missed the union");
+        for _ in 0..2 {
+            assert_eq!(body.fire_ray(&order, o, d).unwrap(), hit);
+            assert_eq!(body.face_hit_by_ray(&order, o, d).unwrap(), face_hit);
+        }
+        assert!(body.kept_rays_fit(), "the kept structure is stale");
+        let (stamp, edits) = (body.stamp(), body.edits_now());
+        let (_, seen) = body.copy_counted().unwrap();
+        for _ in 0..3 {
+            assert_eq!(body.fire_ray(&order, o, d).unwrap(), hit);
+            assert_eq!(body.face_hit_by_ray(&order, o, d).unwrap(), face_hit);
+        }
+        assert_eq!(body.stamp(), stamp, "a warm ray wrote to the body");
+        assert_eq!(body.edits_now(), edits, "a warm ray counted");
+        assert!(body.kept_rays_fit(), "the kept structure went stale");
+        let built =
+            Body::from_kernel(primitives::create_box(&mut k, Vec3::ZERO, 1.0, 1.0, 1.0).unwrap());
+        assert!(
+            body.take_from_unchanged(&built, seen),
+            "warm rays refused the result"
+        );
+        assert_eq!(body.counts().unwrap(), [6, 12, 8]);
+        assert!(!body.keeps_rays(), "the result kept the old rays");
+
+        // a retry expecting the body as its attempt left it, warm rays fired in between
+        let (body, order, hit) = warmed_union(&mut k);
+        let expected = body.edits_now();
+        for _ in 0..3 {
+            assert_eq!(body.fire_ray(&order, o, d).unwrap(), hit);
+        }
+        let r: Result<()> = expecting_unchanged(&body, expected, || {
+            with_body("the retry", &body, |_, _| Ok(()))
+        });
+        assert_eq!(r, Ok(()), "warm rays made the retry stale");
+        assert_ne!(body.edits_now(), expected, "the retry was not kept");
+    }
+
+    /// A ray whose solve writes still counts as a change of the body, as any edit does: a result
+    /// built on a copy counted before it is refused, both bodies as they were. The first ray at
+    /// a box stripped of its UV trims makes the trims of the faces it reads. Through the ray
+    /// guard (`with_body_rays`, which `fire_ray` fires through), the union's missing trims
+    /// made by the lazy edit a ray's solve makes (`BrepEdit::edit`, then
+    /// `create_missing_uv_trim_curves`) count once. The control: a move.
+    #[test]
+    fn a_ray_that_writes_still_counts_as_a_change_of_the_body() {
+        let mut k = Kernel::default();
+        let (o, d) = ONTO_TOP;
+        let fire = |b: &Body| {
+            let hit = b.fire_ray(&b.own_order(), o, d);
+            assert!(matches!(hit, Ok(Some(_))), "{hit:?}");
+        };
+        let other = Body::new(united(&mut k));
+        let mut bare = primitives::create_box(&mut k, Vec3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let uses: Vec<_> = bare.edgeuses().ids().collect();
+        for eu in uses {
+            bare.edgeuse_mut(eu).unwrap().uv_trim_curve = None;
+        }
+        refused_after("stripped box", &Body::new(bare), fire, &other);
+        let trims_made = |b: &Body| {
+            let edits = b.edits_now();
+            let trims = RayState::of(&b.lock()).trims;
+            let made = crate::session::with_body_rays("trims_made", b, |k, mut br, _| {
+                give_missing_trims(k, br.edit()?)
+            });
+            assert_eq!(made, Ok(()), "the trims made");
+            assert_eq!(b.edits_now(), edits + 1, "the trims: not counted once");
+            assert!(RayState::of(&b.lock()).trims > trims, "no trim was made");
+        };
+        let body = Body::new(united(&mut k));
+        assert!(
+            lacking(&body.lock()) > 0,
+            "the union already has every trim"
+        );
+        refused_after(
+            "union, its trims made through the ray guard",
+            &body,
+            trims_made,
+            &other,
+        );
+        let shift = [
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [5.0, 0.0, 0.0, 1.0],
+        ];
+        let move_it = |b: &Body| b.transform(&shift).unwrap();
+        refused_after("move", &body, move_it, &other);
     }
 
     /// #24499: the state a kept ray cache is checked against moves when a UV trim is made

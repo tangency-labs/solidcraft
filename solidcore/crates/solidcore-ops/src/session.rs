@@ -1316,9 +1316,14 @@ pub(crate) fn with_body_proof<T: Answer>(
 /// in place where [`with_body`]'s mutable access drops it. The B-rep is lent copy on write
 /// ([`Brep::with_rollback_on_write`]): the snapshot is taken at the solve's first lazy edit,
 /// not before every ray, and put back on a refusal, a failure, a cancellation or a panic, so
-/// the body is then exactly the one that came in, as [`with_body`] leaves it; a ray that
-/// edits nothing copies nothing. Everything else is [`with_body`]'s: the proof and the
-/// template dropped, a failure reported as any call's is.
+/// the body is then exactly the one that came in, as [`with_body`] leaves it. The call counts
+/// as a change of the body only where the solve wrote, also where that write was put back
+/// (the snapshot put back moves the stamps, [`crate::body::BodyGuard::for_rays`]): a ray that
+/// edits nothing copies nothing and is no change, so an operation installing a result built on
+/// a copy taken before it still installs it. The panic is caught inside the guard's closure,
+/// after the rollback, and goes on once the body is released: a ray that panicked before its
+/// first edit is no change either, and the body is not left poisoned. Everything else is
+/// [`with_body`]'s: the proof and the template dropped, a failure reported as any call's is.
 ///
 /// # Errors
 /// As [`with_body`].
@@ -1336,18 +1341,19 @@ pub(crate) fn with_body_rays<T: Answer>(
     }
     run_on(call, &[("brep", body)], |k| {
         let mut b = body.lock();
-        let (brep, rays) = b.for_rays();
         let log_before = k.blend_face_log.clone();
         let mut committed = false;
-        let r = catch_unwind(AssertUnwindSafe(|| {
-            brep.with_rollback_on_write(
-                |br| f(k, br, rays),
-                |result| {
-                    committed = kept(result);
-                    committed
-                },
-            )
-        }));
+        let r = b.for_rays(|brep, rays| {
+            catch_unwind(AssertUnwindSafe(|| {
+                brep.with_rollback_on_write(
+                    |br| f(k, br, rays),
+                    |result| {
+                        committed = kept(result);
+                        committed
+                    },
+                )
+            }))
+        });
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
         }

@@ -553,3 +553,144 @@ fn a_full_round_keeps_a_move_made_after_its_edges_were_read() {
     let v = plate.volume(1e-8).unwrap();
     assert!((v - want).abs() < 1e-9 * want, "{v} vs {want}");
 }
+
+/// A pick's ray past the plate of [`full_round_with`]: it meets none of the plate's faces'
+/// boxes, so its solve builds no face cache.
+const PAST_THE_PLATE: ([f64; 3], [f64; 3]) = ([100.0, 15.0, 3.0], [1.0, 0.0, 0.0]);
+
+/// A pick's ray up through the plate's floor, away from its edges.
+const UP_THROUGH_THE_FLOOR: ([f64; 3], [f64; 3]) = ([20.0, 15.0, -10.0], [0.0, 0.0, 1.0]);
+
+/// What a ray fired at a body did: its answer, whether it wrote to the B-rep ([`Body::stamp`]
+/// moved) and whether it counted as a change of the body (what the install of a result built
+/// on a copy checks, [`Body::take_from_unchanged`]).
+type Fired = (Result<Option<crate::RayHit>>, bool, bool);
+
+/// `ray` fired at `b`, as [`Fired`] notes it.
+fn fired(b: &Body, (origin, direction): ([f64; 3], [f64; 3])) -> Fired {
+    let (stamp, edits) = (b.stamp(), b.edits_now());
+    let hit = b.fire_ray(&b.own_order(), origin, direction);
+    (hit, b.stamp() != stamp, b.edits_now() != edits)
+}
+
+thread_local! {
+    /// The rays the reads below fired at [`TURNS_EDIT`], as [`fired`] notes them.
+    static FIRED: std::cell::RefCell<Vec<Fired>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Another call's reads ([`TURNS_EDIT`]): [`PAST_THE_PLATE`] fired twice, the first making
+/// again the search structure the blend's own reads of the plate dropped, the second over the
+/// one the first kept.
+fn rays_past(b: &Body) {
+    for _ in 0..2 {
+        let one = fired(b, PAST_THE_PLATE);
+        FIRED.with(|f| f.borrow_mut().push(one));
+    }
+}
+
+/// [`rays_past`], then another call's edit: the plate moved ([`moved`]).
+fn rays_past_then_moved(b: &Body) {
+    rays_past(b);
+    moved(b);
+}
+
+thread_local! {
+    /// What [`a_trim_made_through_the_ray_guard`] did at [`TURNS_EDIT`]: its answer (whether
+    /// the use it left without a trim has one again), whether it moved the plate's stamp
+    /// ([`Body::stamp`]) and how many changes of the plate it counted.
+    static MADE: std::cell::Cell<Option<(Result<bool>, bool, u64)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Another call's ray fire that writes ([`TURNS_EDIT`]), made deterministic: through the
+/// plate's ray guard (`with_body_rays`, which `fire_ray` fires through), the plate's first edge
+/// use left without its UV trim and the trim made again (`BrepEdit::edit`, then
+/// `create_missing_uv_trim_curves`), the lazy edit a ray's solve makes for a face that lacks a
+/// trim. A use's trim is the one its mated pair keeps, on the pair's `Same` member, which the
+/// first use need not be: it is dropped and read as the kernel does (`delete_uv_trim_curve`,
+/// `uv_trim_curve`), never off the use's own slot, which stays empty on the other member. A ray
+/// up through the floor at this point writes nothing, so it cannot serve.
+fn a_trim_made_through_the_ray_guard(b: &Body) {
+    use solidcore::topology::edgeuse::p1::{delete_uv_trim_curve, uv_trim_curve};
+    let (stamp, edits) = (b.stamp(), b.edits_now());
+    let made = crate::session::with_body_rays("a trim made", b, |k, mut br, _| {
+        let eu = br.edgeuses().ids().next().unwrap();
+        let brep = br.edit()?;
+        delete_uv_trim_curve(brep, eu)?;
+        let lacked = uv_trim_curve(brep, eu)?.0.is_none();
+        solidcore::topology::brep::p2::create_missing_uv_trim_curves(k, brep)?;
+        Ok(lacked && uv_trim_curve(brep, eu)?.0.is_some())
+    });
+    let one = (made, b.stamp() != stamp, b.edits_now().wrapping_sub(edits));
+    MADE.with(|m| m.set(Some(one)));
+}
+
+/// #23551's full round of a fresh 40 x 30 x 6 plate (`full_round_in_turns`), `edit` made once
+/// the turns are built on their copy, before their install: the plate, the blend's answer and
+/// the rays `edit` fired.
+fn full_round_with(edit: fn(&Body)) -> (Body, Result<()>, Vec<Fired>) {
+    let plate = crate::make_box([0.0; 3], [40.0, 30.0, 6.0]).unwrap();
+    let all: Vec<usize> = (0..12).collect();
+    FIRED.with(|f| f.borrow_mut().clear());
+    TURNS_EDIT.with(|e| e.set(Some((TurnsEditAt::AfterTurns, edit))));
+    let got = blend(&plate, Blend::Round, &all, &[3.0], &[], Corners::Filled);
+    let unmade = TURNS_EDIT.with(std::cell::Cell::take);
+    assert!(unmade.is_none(), "no turns reached the edit: {got:?}");
+    let meanwhile = FIRED.with(std::cell::RefCell::take);
+    (plate, got.map(|_| ()), meanwhile)
+}
+
+/// A pick's rays at the plate while its full round is built on a copy: past the plate (so
+/// they build no face cache), the first since the blend's own reads dropped the plate's search
+/// structure, the second over the one the first kept. They write nothing and are no change of
+/// the plate, so the round is installed, where each counted as an edit and the blend answered
+/// [`Error::ChangedMeanwhile`]; the rounded plate answers a ray after them. Control: the same
+/// rays and then a move keep the round out, the plate as the move left it.
+#[test]
+fn a_full_round_is_installed_past_rays_that_write_nothing_while_it_is_built() {
+    crate::session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let quiet: [Fired; 2] = [(Ok(None), false, false), (Ok(None), false, false)];
+    let (plate, got, meanwhile) = full_round_with(rays_past);
+    assert_eq!(meanwhile, quiet, "the rays past the plate");
+    assert_eq!(got, Ok(()));
+    assert_eq!(plate.counts().unwrap(), [18, 32, 16]);
+    let want = 4896.0 + 558.0 * std::f64::consts::PI;
+    let v = plate.volume(1e-8).unwrap();
+    assert!((v - want).abs() < 1e-9 * want, "{v} vs {want}");
+    let (floor, ..) = fired(&plate, UP_THROUGH_THE_FLOOR);
+    let at = floor.unwrap().map(|h| h.distance);
+    assert!(at.is_some_and(|d| (d - 10.0).abs() < 1e-6), "{at:?}");
+
+    // control: the same rays, then a move
+    let (plate, got, meanwhile) = full_round_with(rays_past_then_moved);
+    assert_eq!(meanwhile, quiet, "then the move");
+    assert_eq!(got, Err(Error::ChangedMeanwhile));
+    assert_eq!(plate.counts().unwrap(), [6, 12, 8]);
+    let class = |p| plate.classify_point(p).unwrap();
+    assert_eq!(class([120.0, 15.0, 3.0]), crate::PointClass::Inside);
+    assert_eq!(class([20.0, 15.0, 3.0]), crate::PointClass::Outside);
+}
+
+/// A ray fire that writes to the plate while its full round is built on a copy
+/// ([`a_trim_made_through_the_ray_guard`]): the trim made again, the plate's stamp moved and
+/// one change counted. It keeps the round out ([`Error::ChangedMeanwhile`]), the plate as the
+/// write left it; the round asked again, with nothing in between, is installed.
+#[test]
+fn a_full_round_keeps_out_a_ray_that_wrote_while_it_was_built() {
+    crate::session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    MADE.with(|m| m.set(None));
+    let (plate, got, _) = full_round_with(a_trim_made_through_the_ray_guard);
+    let made = MADE.with(std::cell::Cell::take);
+    assert_eq!(made, Some((Ok(true), true, 1)), "the guarded write");
+    assert_eq!(got, Err(Error::ChangedMeanwhile));
+    assert_eq!(plate.counts().unwrap(), [6, 12, 8]);
+    let all: Vec<usize> = (0..12).collect();
+    blend(&plate, Blend::Round, &all, &[3.0], &[], Corners::Filled).unwrap();
+    assert_eq!(plate.counts().unwrap(), [18, 32, 16]);
+    let want = 4896.0 + 558.0 * std::f64::consts::PI;
+    let v = plate.volume(1e-8).unwrap();
+    assert!((v - want).abs() < 1e-9 * want, "{v} vs {want}");
+}
