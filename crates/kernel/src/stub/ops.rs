@@ -61,8 +61,9 @@ pub fn fillet_two_distances(_body: &Body, _edges: &[Vec3], _distances: [f64; 2],
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn chamfer(_body: &Body, _edges: &[Vec3], _distance: f64) -> Result<Body> {
-    refused("chamfer")
+pub fn chamfer(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
+    let Some(held) = body.held_body() else { return super::body::refused("chamfer") };
+    super::route::one("chamfer", |k| k.chamfer(held, edges, distance))
 }
 
 /// `chamfer`, and where a single concave chamfer runs off the flat face it rolls on, that face
@@ -150,16 +151,18 @@ pub fn extrude_whole_sides(
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn fillet(_body: &Body, _edges: &[Vec3], _radius: f64) -> Result<Body> {
-    refused("fillet")
+pub fn fillet(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
+    let Some(held) = body.held_body() else { return super::body::refused("fillet") };
+    super::route::one("fillet", |k| k.fillet(held, edges, radius, FilletTurn::Mitre))
 }
 
 /// The fillet of each edge at its own radius (`radii` in `edges`' order), in one blend.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn fillet_each(_body: &Body, _edges: &[Vec3], _radii: &[f64], _turn: FilletTurn) -> Result<Body> {
-    refused("fillet each")
+pub fn fillet_each(body: &Body, edges: &[Vec3], radii: &[f64], turn: FilletTurn) -> Result<Body> {
+    let Some(held) = body.held_body() else { return super::body::refused("fillet") };
+    super::route::one("fillet", |k| k.fillet_each(held, edges, radii, turn))
 }
 
 /// `fillet`, its rounds turning at side edges as `turn` says, with the picks whose edges are
@@ -169,8 +172,10 @@ pub fn fillet_each(_body: &Body, _edges: &[Vec3], _radii: &[f64], _turn: FilletT
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn fillet_removing(_body: &Body, _edges: &[Vec3], _radius: f64, _turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
-    refused("fillet removing")
+pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
+    let Some(held) = body.held_body() else { return super::body::refused("fillet") };
+    super::route::ask("fillet", |k| k.fillet_removing(held, edges, radius, turn))
+        .map_or_else(|| super::body::refused("fillet"), |r| r.map(|(made, gone)| (Body::held(made), gone)))
 }
 
 /// Constant-radius rounds set back from the corners at the vertices nearest each point by its
@@ -187,8 +192,8 @@ pub fn fillet_setback(_body: &Body, _edges: &[Vec3], _radius: f64, _setbacks: &[
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_regions(_sections: &[(Plane, Region2)]) -> Result<Body> {
-    refused("loft regions")
+pub fn loft_regions(sections: &[(Plane, Region2)]) -> Result<Body> {
+    super::route::one("loft", |k| k.loft_regions(sections))
 }
 
 /// A solid from a planar loop of straight segments to an apex point off its plane (a pyramid).
@@ -233,8 +238,9 @@ pub fn mirror_symmetric(_parts: &[&Body], _origin: Vec3, _normal: Vec3) -> Resul
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn revolve(_plane: &Plane, _regions: &[Region2], _axis_origin: Vec2, _axis_dir: Vec2, _angle: f64) -> Result<Vec<Body>> {
-    refused("revolve")
+pub fn revolve(plane: &Plane, regions: &[Region2], axis_origin: Vec2, axis_dir: Vec2, angle: f64) -> Result<Vec<Body>> {
+    let axis = solidcraft_kernel_api::Axis2 { origin: axis_origin, dir: axis_dir };
+    super::route::many("revolve", |k| k.revolve(plane, regions, axis, angle, false, solidcraft_kernel_api::RevolveSides::AsDrawn))
 }
 
 /// `revolve` with contiguous pieces of the same circle joined before turning each profile.
@@ -266,8 +272,9 @@ pub fn revolve_joining_arcs_and_curves(
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn revolve_whole(_plane: &Plane, _regions: &[Region2], _axis_origin: Vec2, _axis_dir: Vec2, _angle: f64) -> Result<Vec<Body>> {
-    refused("revolve whole")
+pub fn revolve_whole(plane: &Plane, regions: &[Region2], axis_origin: Vec2, axis_dir: Vec2, angle: f64) -> Result<Vec<Body>> {
+    let axis = solidcraft_kernel_api::Axis2 { origin: axis_origin, dir: axis_dir };
+    super::route::many("revolve", |k| k.revolve(plane, regions, axis, angle, true, solidcraft_kernel_api::RevolveSides::AsDrawn))
 }
 
 /// `revolve` with each run of free-form segments that `one_curve` says are pieces of one curve
@@ -290,8 +297,8 @@ pub fn revolve_whole_sides(
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn sphere(_center: Vec3, _radius: f64) -> Result<Body> {
-    refused("sphere")
+pub fn sphere(center: Vec3, radius: f64) -> Result<Body> {
+    super::route::one("sphere", |k| k.primitive(&solidcraft_kernel_api::Primitive::Sphere { center, radius }))
 }
 
 /// Split a body into the closed parts on either side of a tool, those on its back first; a body
@@ -401,8 +408,8 @@ pub fn sweep_helix_radial(
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn torus(_center: Vec3, _major: f64, _minor: f64) -> Result<Body> {
-    refused("torus")
+pub fn torus(center: Vec3, major: f64, minor: f64) -> Result<Body> {
+    super::route::one("torus", |k| k.primitive(&solidcraft_kernel_api::Primitive::Torus { center, major, minor }))
 }
 
 /// Rotate one face's support about `axis` through `origin` by `angle` radians, then translate
@@ -1408,8 +1415,9 @@ pub fn offset_faces(_b: &Body, _at: &[Vec3], _distance: f64) -> Result<Body> {
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn shell(_b: &Body, _open: &[Vec3], _thickness: f64) -> Result<Body> {
-    refused("shell")
+pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
+    let Some(held) = b.held_body() else { return super::body::refused("shell") };
+    super::route::one("shell", |k| k.shell(held, open, thickness))
 }
 
 /// The isoparametric curves of face `face` of `body` for Isocurve Analysis, `count` each way.

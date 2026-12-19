@@ -34,6 +34,9 @@ pub mod path;
 pub mod process;
 /// The stub build's exact record queries, each refused or answered with nothing.
 pub mod query;
+/// The stub build's modelling operations sent to a registered kernel (a kernel library), the one
+/// kernel a build without solidcore can model with.
+pub(crate) mod route;
 /// The stub build's checks of a feature's results: none left for later, a body's own refused.
 pub mod validation;
 
