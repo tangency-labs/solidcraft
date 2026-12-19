@@ -4588,10 +4588,103 @@ impl Pushed {
     }
 }
 
+/// A contour flange's profile with its arcs made bends where they can be (see [`arcs_to_bends`]):
+/// the pieces and the sketch curve each was drawn on, the inside radius of the bend at the corner
+/// after each piece (none where the rule's radius holds), and what to tell of the arcs that stay
+/// rolls.
+struct Bent {
+    segs: Vec<Seg2>,
+    curves: Vec<(String, String)>,
+    radii: Vec<Option<f64>>,
+    notes: Vec<String>,
+}
+
+impl Bent {
+    /// The profile as drawn: every arc a roll, no corner with a radius of its own.
+    fn unchanged(segs: &[Seg2], curves: &[(String, String)]) -> Bent {
+        Bent { segs: segs.to_vec(), curves: curves.to_vec(), radii: vec![None; segs.len().saturating_sub(1)], notes: Vec::new() }
+    }
+}
+
+/// The profile `segs` (the sheet's surfaces, as `offset_contour` leaves them) with each arc that
+/// has a line on both sides it runs on into, and turns less than half a turn, made a bend of its
+/// own radius: the two lines run on to where they meet, the virtual sharp, and the corner there
+/// is a bend of the arc's inside radius (the arc's radius less the thickness where the material
+/// lies inward of it, as the surfaces are the outside). An arc that ends the chain, lies beside
+/// another arc or turns half a turn or more stays a roll, and a note says why. An arc that does
+/// not run on into the line beside it is left for the caller to refuse.
+fn arcs_to_bends(segs: &[Seg2], curves: &[(String, String)], thickness: f64, flip: bool) -> Result<Bent> {
+    use cad_geom::sheet_arc_bend::{ArcBend, RollWhy, arc_bend};
+    let n = segs.len();
+    let mut notes = Vec::new();
+    // Per arc: where its two neighbours' lines meet, and the bend's inside radius.
+    let mut sharps: Vec<Option<(Vec2, f64)>> = vec![None; n];
+    for (i, seg) in segs.iter().enumerate() {
+        let Seg2::Arc { radius, sweep, .. } = *seg else { continue };
+        let id = curves.get(i).map_or("", |(c, _)| c.as_str());
+        let stays = |why: &str| {
+            format!("the arc `{id}` is a roll, not a bend: {why} (a bend needs a line on each side and more than a hair's and less than half a turn)")
+        };
+        if i == 0 || i + 1 == n {
+            notes.push(stays("it ends the chain"));
+            continue;
+        }
+        match arc_bend(&segs[i - 1], seg, &segs[i + 1], SMOOTH) {
+            ArcBend::Bend { sharp } => {
+                // The material lies inward of the arc (the surface is its outside) as `pushed` reads it.
+                let inward = (sweep < 0.0) != flip;
+                let inside = if inward { radius - thickness } else { radius };
+                if !(inside > 0.0) {
+                    return err("a contour arc's radius is no larger than the sheet is thick");
+                }
+                sharps[i] = Some((sharp, inside));
+            }
+            // Not tangent to a line beside it: the caller refuses it, naming the arc.
+            ArcBend::Roll(RollWhy::NotTangent) => {}
+            ArcBend::Roll(RollWhy::NotBetweenLines) => notes.push(stays("it is beside another arc")),
+            ArcBend::Roll(RollWhy::NearStraight) => notes.push(stays("it turns almost nothing")),
+            ArcBend::Roll(RollWhy::HalfTurn) => notes.push(stays("it turns half a turn or more")),
+            ArcBend::Roll(RollWhy::NoSharp) => notes.push(stays("the lines beside it do not meet ahead of it")),
+        }
+    }
+    // A line between two bends runs from one sharp to the next: not backwards.
+    for (i, seg) in segs.iter().enumerate() {
+        let Seg2::Line { a, b } = *seg else { continue };
+        let na = if i > 0 { sharps[i - 1].map_or(a, |(sharp, _)| sharp) } else { a };
+        let nb = if i + 1 < n { sharps[i + 1].map_or(b, |(sharp, _)| sharp) } else { b };
+        if !cad_geom::sheet_arc_bend::line_keeps_its_way(a, b, na, nb) {
+            return err("a contour line is too short for the bends at both its ends: no straight is left of it");
+        }
+    }
+    let mut out = Bent { segs: Vec::with_capacity(n), curves: Vec::with_capacity(n), radii: Vec::new(), notes };
+    let mut pending = None;
+    for (i, seg) in segs.iter().enumerate() {
+        if let Some((_, inside)) = sharps[i] {
+            pending = Some(inside);
+            continue;
+        }
+        let piece = match *seg {
+            Seg2::Line { a, b } => {
+                let a = if i > 0 { sharps[i - 1].map_or(a, |(sharp, _)| sharp) } else { a };
+                let b = if i + 1 < n { sharps[i + 1].map_or(b, |(sharp, _)| sharp) } else { b };
+                Seg2::Line { a, b }
+            }
+            other => other,
+        };
+        if !out.segs.is_empty() {
+            out.radii.push(pending.take());
+        }
+        out.segs.push(piece);
+        out.curves.extend(curves.get(i).cloned());
+    }
+    Ok(out)
+}
+
 /// Piece `seg` of a contour flange's profile in `plane` pushed out `width` along the plane's
 /// normal, the piece as drawn the sheet's surface and its material on the right of the travel (on
 /// the left when `flip`); the joints at its ends run from the height `z0` above the plane to `z1`.
-/// A line's panel is a plane, and a circular arc's a roll keeping the arc's own radius. A piece on
+/// A line's panel is a plane, and a circular arc's a roll keeping the arc's own radius (an arc a
+/// bend replaces is not pushed: see [`arcs_to_bends`]). A piece on
 /// any other curve, the sketch curve `id`, is refused: its panel would be free-form, and a
 /// free-form panel's flat has no closed form (#15743).
 fn pushed(plane: &Plane, seg: &Seg2, id: &str, width: f64, flip: bool, (z0, z1): (f64, f64)) -> Result<Pushed> {
@@ -4864,8 +4957,10 @@ impl SurfaceSheet {
     /// in `plane`, end to end, the face of the sheet, its material on the right of the travel (or
     /// the left when `flip`), `width` along the plane's normal. Each piece of the profile is a
     /// panel on its own surface (see `pushed`): a line's a plane, a circular arc's a roll that
-    /// keeps the arc's own radius; a piece on any other curve is refused, as a free-form panel's
-    /// flat has no closed form (#15743). Where two pieces meet, the sheet runs on across a seam
+    /// keeps the arc's own radius, except an arc between two lines it runs on into, which is a
+    /// bend of its own radius (see `arcs_to_bends`) unless `arcs_as_rolls`, as designs saved
+    /// before #34077 have it; a piece on any other curve is refused, as a free-form panel's
+    /// flat has no closed form (#15743). The note is what to tell of the arcs that stay rolls. Where two pieces meet, the sheet runs on across a seam
     /// where their ways there are one, within `SMOOTH` as Convert reads a body's faces; anywhere
     /// else it bends at the rule's radius, the corner its virtual sharp. Its other edges, the
     /// profile's two long edges and its two ends, are free. And its folded body, built as every
@@ -4881,6 +4976,11 @@ impl SurfaceSheet {
     /// less or more by it, and the virtual sharp of two lines is where their shifted lines meet,
     /// while the bends' setbacks follow from the surfaces. `symmetric` takes `width` each way
     /// across the plane, twice the width in all.
+    ///
+    /// An arc made a bend whose development the kernel cannot cut (a flat between two bends, or
+    /// beside one, too thin for its planar booleans) is built as a roll instead, as before bends
+    /// were made of arcs, and the note says so; when the roll cannot be built either, the bend's
+    /// own refusal is the answer.
     #[allow(clippy::too_many_arguments)]
     pub fn contour(
         body: &str,
@@ -4894,7 +4994,41 @@ impl SurfaceSheet {
         flip: bool,
         feature: u64,
         curves: &[(String, String)],
-    ) -> Result<(SurfaceSheet, Body)> {
+        arcs_as_rolls: bool,
+    ) -> Result<(SurfaceSheet, Body, Option<String>)> {
+        let mut cut_failed = false;
+        let first =
+            Self::contour_made(body, rule_name, rule, plane, segs, width, depth, symmetric, flip, feature, curves, arcs_as_rolls, &mut cut_failed);
+        // Only a flat the kernel failed to cut, after every check of the bends held, is made a roll:
+        // a refusal of the profile itself stays one.
+        if arcs_as_rolls || first.is_ok() || !cut_failed {
+            return first;
+        }
+        let mut unused = false;
+        match Self::contour_made(body, rule_name, rule, plane, segs, width, depth, symmetric, flip, feature, curves, true, &mut unused) {
+            Ok((sheet, solid, _)) => {
+                Ok((sheet, solid, Some("the arcs are rolls, not bends: the kernel cannot cut the flats beside the bends they would make".into())))
+            }
+            Err(_) => first,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn contour_made(
+        body: &str,
+        rule_name: &str,
+        rule: &ConvertRule,
+        plane: &Plane,
+        segs: &[Seg2],
+        width: f64,
+        depth: f64,
+        symmetric: bool,
+        flip: bool,
+        feature: u64,
+        curves: &[(String, String)],
+        arcs_as_rolls: bool,
+        cut_failed: &mut bool,
+    ) -> Result<(SurfaceSheet, Body, Option<String>)> {
         if segs.is_empty() {
             return err("a contour flange needs an open profile");
         }
@@ -4923,6 +5057,12 @@ impl SurfaceSheet {
             return err("the contour flange's profile lies outside the sheet's thickness");
         }
         let segs = &*offset_profile(segs, depth, rule.thickness, flip)?;
+        // An arc between two lines it runs on into is a bend of its own radius (#34077): the lines
+        // run on to their virtual sharp and a bend sits there. A design saved before that built
+        // every arc as a roll and keeps doing so (`arcs_as_rolls`).
+        let bent = if arcs_as_rolls { Bent::unchanged(segs, curves) } else { arcs_to_bends(segs, curves, rule.thickness, flip)? };
+        let bent_arcs = bent.segs.len() < segs.len();
+        let (segs, curves, radii) = (&*bent.segs, &*bent.curves, &bent.radii);
         // A symmetric flange runs `width` each way across the plane: from a plane a width back.
         let back = Plane { origin: plane.origin - plane.normal() * width, x: plane.x, y: plane.y };
         let (plane, width) = if symmetric { (&back, width * 2.0) } else { (plane, width) };
@@ -4961,7 +5101,7 @@ impl SurfaceSheet {
                 let toward = da.cross(normal) * side;
                 JointKind::Bend(Bend {
                     angle,
-                    radius: rule.bend_radius,
+                    radius: radii.get(i).copied().flatten().unwrap_or(rule.bend_radius),
                     toward_material: db.dot(toward) > 0.0,
                     datum: Datum::Sharp,
                     length: width,
@@ -4982,7 +5122,12 @@ impl SurfaceSheet {
             panels.push(Panel { name, surface: piece.surface, region: piece.region });
             places.push(Some(piece.place));
         }
-        Self::made(body, rule_name, rule, panels, places, joints, Vec::new(), recipes)
+        let made = Self::made(body, rule_name, rule, panels, places, joints, Vec::new(), recipes);
+        // An arc made a bend whose panel the kernel could not trim: the one failure a roll mends.
+        *cut_failed = bent_arcs && made.as_ref().is_err_and(|e| e.to_string().starts_with(crate::sheet_surface::TRIM_STAGE));
+        let (sheet, solid) = made?;
+        let note = (!bent.notes.is_empty()).then(|| bent.notes.join("; "));
+        Ok((sheet, solid, note))
     }
 
     /// A sheet of `panels`, each where `places` puts it, joined by `joints`, under the rule, and

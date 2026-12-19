@@ -3921,6 +3921,29 @@ impl SolvedSketch {
         Ok(order.iter().filter_map(|k| ends.get(*k).map(|e| e.0.clone())).collect())
     }
 
+    /// The curves `ids` in order along the open chain they make, whatever order they were given
+    /// in, each with whether it is run from its end: found by how their ends pair up
+    /// ([`cad_geom::chain::pair_chain_walk`]), so no order the curves were picked in changes the
+    /// chain, the way it runs, or the side a sheet's material is on (#34077). Refused unless they
+    /// join end to end into one open chain.
+    pub fn chain_order_by_pairing(&self, ids: &[String]) -> Result<Vec<(String, bool)>> {
+        let mut ends: Vec<([f64; 2], [f64; 2])> = Vec::with_capacity(ids.len());
+        let mut rank: Vec<usize> = Vec::with_capacity(ids.len());
+        for id in ids {
+            let ci = self.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
+            let segs = self.sketch.segs(ci);
+            let (Some(first), Some(last)) = (segs.first(), segs.last()) else { return Err(DocError::Invalid(format!("curve `{id}` has no length"))) };
+            let (s, e) = (first.start(), last.end());
+            ends.push(([s.x, s.y], [e.x, e.y]));
+            rank.push(ci);
+        }
+        let walk = cad_geom::chain::pair_chain_walk(&ends, &rank, 1e-5).map_err(|why| match why {
+            cad_geom::chain::PairRefusal::Loop => DocError::Invalid("the curves close into a loop: an open chain is needed".into()),
+            cad_geom::chain::PairRefusal::NotJoined => DocError::Invalid("the curves are not joined end to end into one chain".into()),
+        })?;
+        Ok(walk.into_iter().filter_map(|(k, back)| ids.get(k).map(|id| (id.clone(), back))).collect())
+    }
+
     /// Rough heap footprint (see [`ModelState::retained_bytes`]).
     pub fn retained_bytes(&self) -> usize {
         let entities = self.sketch.points.len() + self.sketch.curves.len() + self.sketch.constraints.len() + self.sketch.links.len();

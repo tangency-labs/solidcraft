@@ -301,7 +301,7 @@ pub(crate) fn pieces(dev: &Development, seeds: &[RegionOrigins], rips: &[Option<
             // planar booleans take apart only one tool at a time, so join them first.
             let trims = stage(&format!("joining panel {i}'s trims"), planar_union(Regions::unknown(trims), work))?;
             let left =
-                stage(&format!("trimming panel {i}"), boolean_past_holes(&[placed], &trims.geometry, BoolOp::Cut, &[source], &trims.origins, work))?;
+                stage(&format!("{TRIM_STAGE}{i}"), boolean_past_holes(&[placed], &trims.geometry, BoolOp::Cut, &[source], &trims.origins, work))?;
             pieces.extend(left.geometry.into_iter().map(|r| (Piece::Panel(i), r)));
             origins.extend(left.origins);
         }
@@ -1169,6 +1169,9 @@ fn on_grid(r: &Region2) -> Region2 {
     let lp = |l: &Loop2| Loop2 { segs: l.segs.iter().map(seg).collect() };
     Region2 { outer: lp(&r.outer), holes: r.holes.iter().map(lp).collect() }
 }
+
+/// What the step that cuts a panel's trims from it is called, as its errors begin.
+pub(crate) const TRIM_STAGE: &str = "trimming panel ";
 
 /// Names the step of making the flat an error came from.
 fn stage<T>(what: &str, r: Result<T>) -> Result<T> {
