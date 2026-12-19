@@ -3280,17 +3280,34 @@ fn refine_point_span(
     let position = 2.0 * (tol * (2.0 * radius - tol)).sqrt();
     let tangent = 2.0 * radius * crate::math::det::sin(crate::geom::tol::ANG_TOL_RAD);
     let chord = position.min(tangent);
-    // Bound the entire search, including probes that add no station.
-    // Halving close to zero can otherwise traverse the exponent range.
+    // A row of point sections can precede the first chord. Start the
+    // search at the last point so a midpoint never crosses a held knot.
+    let mut limit = tip;
+    let mut offset = 1;
     let mut inner = tip;
     let mut skipped = None;
+    // Bound the entire search, including probes that add no station.
+    // Halving close to zero can otherwise traverse the exponent range.
     let mut halvings = 0;
     loop {
         k.check_cancelled(OP_CIRC)?;
         let n = knots.len();
-        let near = if at_start { 1 } else { sub(n, 2, OP_CIRC)? };
+        let near = if at_start {
+            offset
+        } else {
+            sub(n, offset + 1, OP_CIRC)?
+        };
         let t = knot(knots, near, OP_CIRC)?;
         let width = rail1.evaluate_point(t)?.distance(rail2.evaluate_point(t)?);
+        if width < tol {
+            if offset == n - 1 {
+                return Ok(());
+            }
+            limit = t;
+            inner = t;
+            offset += 1;
+            continue;
+        }
         if width <= chord {
             return Ok(());
         }
@@ -3369,7 +3386,7 @@ fn refine_point_span(
         [*rail1, *rail2] = next;
         *knots = rail1.knots(None)?.0;
         skipped = None;
-        inner = tip;
+        inner = limit;
     }
 }
 
@@ -4421,6 +4438,53 @@ mod tests {
             &Curve::from(centre),
             tol,
         )
+    }
+
+    #[test]
+    fn point_span_measures_the_first_arc_after_collapsed_stations() {
+        // With separation 0.4 t^8, the first two knots are points.
+        // Width at 5/8 exceeds the chord limit. Bisecting from 1/4
+        // gives 7/16, whereas restarting from the tip would give 5/16.
+        for start in [true, false] {
+            let at = |t: f64| if start { t } else { 1. - t };
+            let rail = |height| {
+                let last = if start { 8 } else { 0 };
+                let poles = (0..=8)
+                    .map(|i| {
+                        CPoint::new(
+                            f64::from(i) / 8.,
+                            if i == last { height } else { 0. },
+                            0.,
+                            NOW,
+                        )
+                    })
+                    .collect();
+                let u = [vec![0.; 9], vec![1.; 9]].concat();
+                let mut r = BSplineCurve::from_nurb(NurbCurve::new(poles, 8, u).unwrap(), 3, false);
+                for t in [0.125, 0.25] {
+                    r.insert_one_knot(at(t), 1).unwrap();
+                }
+                r
+            };
+            let (mut a, mut b) = (rail(0.), rail(0.4));
+            let mut knots = a.knots(None).unwrap().0;
+            refine_test_span(
+                &Kernel::default(),
+                &mut a,
+                &mut b,
+                &mut knots,
+                start,
+                1.,
+                1e-5,
+            )
+            .unwrap();
+            let mut expected = [0., 0.125, 0.25, 0.4375, 0.625, 1.].map(at);
+            if !start {
+                expected.reverse();
+            }
+            assert_eq!(knots, expected);
+            assert_eq!(knots, b.knots(None).unwrap().0);
+        }
     }
 
     /// The next arc is too small at either scale. A chord of 160 exceeds

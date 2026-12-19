@@ -3103,15 +3103,12 @@ fn rail_normal_turn(
     let (p, q) = (a.evaluate_point(t)?, b.evaluate_point(t)?);
     let c = centre.evaluate_point(t)?;
     let (r, s) = (p - c, q - c);
-    // Keep measuring equal radii to the fit tolerance. Outside it
-    // the same directions still apply to arcs adjusted at their ends,
-    // but not to a skipped station or a separate interpolating curve.
+    // The generator drops a relative radius mismatch even when
+    // the absolute gap is inside the fit tolerance.
     let (first, second) = (r.length(), s.length());
-    let gap = (first - second).abs();
     if p.distance(q) < tolerance
-        || (gap > tolerance
-            && (super::p1::section_radii_disagree(first, second)
-                || !super::p1::retains_arc(gap, tolerance)))
+        || super::p1::section_radii_disagree(first, second)
+        || !super::p1::retains_arc((first - second).abs(), tolerance)
     {
         return Ok(None);
     }
@@ -5121,6 +5118,20 @@ mod tests {
     }
 
     #[test]
+    fn normal_scan_omits_unequal_small_radii() {
+        use crate::nurbs::b_spline_surface::SurfParamType;
+        let rail = |y| line(p(0., y, 0.), p(1., y, 0.));
+        let (centre, a, b) = (rail(0.), rail(2e-5), rail(-1.5e-5));
+        let skin = BSplineSurface::create_ruled_surface(&a, &b, SurfParamType::V).unwrap();
+        // The chord exceeds the point tolerance, but the radius difference
+        // is smaller than that tolerance and larger than a tenth of either radius.
+        assert_eq!(
+            rail_normal_turn(&skin, &centre, [&a, &b], 0.5, 1e-5).unwrap(),
+            None
+        );
+    }
+
+    #[test]
     fn opposed_radii_have_no_reference_plane_for_the_normal_scan() {
         use crate::nurbs::b_spline_surface::SurfParamType;
         let centre = line(p(0., 0., 0.), p(1., 0., 0.));
@@ -5515,7 +5526,9 @@ mod tests {
     /// The rails of `a_point_midpoint_still_checks_the_wider_shares`, the
     /// first rising to `top` below a level centre 0.5 up: at a `top` of 1 it
     /// meets the centre at 1/2. That wide midpoint has no radius on its side,
-    /// so it is no station, while the miss at 7/8 is still reported.
+    /// so it is no station. The original second rail has unequal radii
+    /// at all wider samples. A level rail gives a chord of 0.55 at the
+    /// midpoint and radii of 0.375 and 0.4 at 7/8, within the relative limit.
     /// The generator skips unequal radii at 0.8. At 2.25 both radii are 0.625.
     #[test]
     fn a_midpoint_on_the_centre_proposes_no_station() {
@@ -5524,18 +5537,20 @@ mod tests {
         let centre = line(p(0., 0., 0.5), p(1., 0., 0.5));
         let b = line(p(0., 0., 0.), p(1., 0.75, 0.));
         let rail = |top: f64| line(p(0., 0., 0.), p(1., 0., top));
-        let turn = |a: &BSplineCurve| {
-            let skin = BSplineSurface::create_ruled_surface(a, &b, SurfParamType::V).unwrap();
-            span_turn(&skin, &centre, [a, &b], [0., 1.], 0.5).unwrap()
+        let turn = |a: &BSplineCurve, b: &BSplineCurve| {
+            let skin = BSplineSurface::create_ruled_surface(a, b, SurfParamType::V).unwrap();
+            span_turn(&skin, &centre, [a, b], [0., 1.], 0.5).unwrap()
         };
         let a = rail(1.);
         let gap = a.evaluate_point(0.5).unwrap() - centre.evaluate_point(0.5).unwrap();
         assert!(gap.length_squared() < EFF_ZERO_SQ, "{gap:?}");
-        let (split, worst) = turn(&a);
+        assert_eq!(turn(&a, &b), (None, 0.));
+        let level = line(p(0., 0.75, 0.5), p(1., 0.35, 0.5));
+        let (split, worst) = turn(&a, &level);
         assert_eq!(split, None);
         assert!(worst > ANG_TOL_RAD, "{worst}");
-        assert_eq!(turn(&rail(0.8)).0, None);
-        assert_eq!(turn(&rail(2.25)).0, Some(0.5));
+        assert_eq!(turn(&rail(0.8), &b).0, None);
+        assert_eq!(turn(&rail(2.25), &b).0, Some(0.5));
     }
 
     /// A round closing to a point at 0 whose first rail crosses its centre
