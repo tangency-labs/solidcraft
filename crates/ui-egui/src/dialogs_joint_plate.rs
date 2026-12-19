@@ -131,6 +131,9 @@ pub struct JointPlate {
     /// Transient UI hover: `(joint_index, member_body_name)` of the Member Reach row currently
     /// under the pointer.
     pub(crate) hover_reach: Option<(usize, String)>,
+    /// Shows the Rules section. Off while standards are disabled: nothing in the app turns it on
+    /// yet, and the dialog tests turn it on to keep the section's rows tested until it returns.
+    pub(crate) rules_shown: bool,
 }
 
 /// The rule set and its choices, each an index into its list (`set` into [`BUILT_IN`], `mode` into
@@ -301,6 +304,7 @@ impl Default for JointPlate {
             step: None,
             hover_joint: None,
             hover_reach: None,
+            rules_shown: false,
         }
     }
 }
@@ -480,6 +484,11 @@ pub fn rows(app: &SolveApp, host: &mut impl ToolBody, d: &mut Dialog) -> bool {
     }
     let mut enter = joint_rows(app, host, k, &mut d.inputs, timber.then_some(&laid));
     // The Rules section is hidden while standards are disabled; Rule Set defaults to None.
+    if k.rules_shown {
+        let was = k.rules.clone();
+        rule_rows(app, host, k);
+        rules_changed(app, k, &was);
+    }
     let fixing = k.fixing;
     enter |= outline_rows(app, host, k);
     let (typed, pattern) = (spacings(k), k.pattern);
@@ -792,7 +801,6 @@ pub(crate) fn check_lines(app: &SolveApp) -> Vec<(String, ResultSeverity)> {
 /// weld has no bolt, bolt grade or preset (the command takes them as Custom). Execution Class shows
 /// under Eurocode only (ruling 12), Edge Cutting under AS only. Timber checks no bolt grade or
 /// steel, so their rows hide under it, and Plate Material shows under it only.
-#[allow(dead_code)] // Hidden while standards are disabled.
 fn rule_rows(app: &SolveApp, host: &mut impl ToolBody, k: &mut JointPlate) {
     let editing = k.step.is_some();
     let fixing = k.fixing;

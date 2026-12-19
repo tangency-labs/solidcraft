@@ -4703,7 +4703,6 @@ fn edit_keeps_the_fixing() {
 /// as the bolt's. Without a set the Thread row is there; a rivet's hole is typed under a set, with
 /// no Bolt, Bolt Grade or Preset row, and a plug weld has no Bolt Grade either.
 #[test]
-#[ignore = "the Joint Plate dialog hides its Rules section while standards are disabled (#21885)"]
 fn setscrew_under_a_rule_set_has_no_thread_row() {
     use crate::scenario::rect_of;
     let (app, m) = joint_plate_k();
@@ -4717,13 +4716,13 @@ fn setscrew_under_a_rule_set_has_no_thread_row() {
             .map(|label| rect_of(&format!("dialog:row:{label}")).is_some())
     };
     let none = fixing_dialog(&mut h.app, &m, 2, false);
-    assert_eq!(rows(&mut h, none), [true, true, false, false, false, false, true, false]);
+    assert_eq!(rows(&mut h, with_rules(none)), [true, true, false, false, false, false, true, false]);
     let set = fixing_dialog(&mut h.app, &m, 2, true);
-    assert_eq!(rows(&mut h, set), [false, true, false, true, true, true, true, true]);
+    assert_eq!(rows(&mut h, with_rules(set)), [false, true, false, true, true, true, true, true]);
     let rivet = fixing_dialog(&mut h.app, &m, 1, true);
-    assert_eq!(rows(&mut h, rivet), [false, false, true, false, false, true, true, false]);
+    assert_eq!(rows(&mut h, with_rules(rivet)), [false, false, true, false, false, true, true, false]);
     let plug = fixing_dialog(&mut h.app, &m, 3, true);
-    assert!(!rows(&mut h, plug)[7], "no Bolt Grade for a plug weld");
+    assert!(!rows(&mut h, with_rules(plug))[7], "no Bolt Grade for a plug weld");
 }
 
 /// The K joint in a harness whose window shows the whole Joint Plate dialog.
@@ -4733,6 +4732,23 @@ fn weld_harness() -> (crate::scenario::Harness, Vec<String>) {
     *h.app = app;
     h.call("ui.resize", json!({"width": 1600, "height": 1200}));
     (h, m)
+}
+
+/// Dialog `d` with its Rules section shown, which the app hides while standards are disabled.
+fn with_rules(mut d: Dialog) -> Dialog {
+    joint_plate(&mut d).rules_shown = true;
+    d
+}
+
+/// The Rules section stays out of the Joint Plate dialog while standards are disabled.
+#[test]
+fn the_rules_section_is_hidden_while_standards_are_disabled() {
+    let (mut h, m) = weld_harness();
+    let rows = ["Rule Set", "Steel Grade"];
+    let d = eurocode_dialog(&mut h.app, &m);
+    assert_eq!(shown_rows(&mut h, d, rows), [false, false]);
+    let d = eurocode_dialog(&mut h.app, &m);
+    assert_eq!(shown_rows(&mut h, with_rules(d), rows), [true, true]);
 }
 
 /// Which of `labels` dialog `d` shows as rows once drawn.
@@ -5050,13 +5066,12 @@ fn switching_sets_keeps_or_resets_the_bolt() {
 /// Edge Cutting shows under AS only and Execution Class under Eurocode only (ruling 12). Machine
 /// cutting refills AS's Typical edge and end (1.5 × 20 = 30 → 40) and is sent.
 #[test]
-#[ignore = "the Joint Plate dialog hides its Rules section while standards are disabled (#21885)"]
 fn edge_cutting_row_only_under_as() {
     let (mut h, m) = weld_harness();
     for (set, shown) in [(1, [false, true]), (AISC, [false, false]), (AS, [true, false])] {
         let mut d = eurocode_dialog(&mut h.app, &m);
         choose_set(&h.app, joint_plate(&mut d), set);
-        assert_eq!(shown_rows(&mut h, d, ["Edge Cutting", "Execution Class", "Steel Grade"]), [shown[0], shown[1], true], "set {set}");
+        assert_eq!(shown_rows(&mut h, with_rules(d), ["Edge Cutting", "Execution Class", "Steel Grade"]), [shown[0], shown[1], true], "set {set}");
     }
     let mut d = eurocode_dialog(&mut h.app, &m);
     let k = joint_plate(&mut d);
@@ -5871,7 +5886,6 @@ const TIMBER: usize = 4;
 /// which runs through it), and Edges and Weld only its top edge chamfer; Hole Lines None becomes
 /// One, noted. On the steel K joint none of them shows and the weld rows are back.
 #[test]
-#[ignore = "the Joint Plate dialog hides its Rules section while standards are disabled (#21885)"]
 fn timber_joint_shows_its_rows() {
     let labels = ["Pilot Depth", "Pilot Diameter", "Plate Material", "Top Edge Chamfer", "Weld Preparation", "Finish"];
     let (mut h, m) = weld_harness();
@@ -5882,7 +5896,7 @@ fn timber_joint_shows_its_rows() {
     let k = joint_plate(&mut d);
     assert_eq!(k.joints.iter().filter(|j| j.on).map(|j| j.members.len()).collect::<Vec<_>>(), [3], "{:?}", k.joints);
     (k.lines, k.fixing) = (0, WOOD_SCREW);
-    assert_eq!(shown_rows(&mut h, d, labels), [true, true, false, true, false, false]);
+    assert_eq!(shown_rows(&mut h, with_rules(d), labels), [true, true, false, true, false, false]);
     let k = joint_plate(h.app.dialog.as_mut().unwrap());
     assert_eq!(k.lines, 1, "timber takes no welds, so it needs hole lines");
     assert!(k.moved.iter().any(|n| n == "Hole Lines set to One: timber takes no welds"), "{:?}", k.moved);
@@ -5892,11 +5906,11 @@ fn timber_joint_shows_its_rows() {
     let k = joint_plate(&mut d);
     k.fixing = WOOD_SCREW;
     choose_set(&h.app, k, TIMBER);
-    assert_eq!(shown_rows(&mut h, d, labels), [true, false, true, true, false, false], "under Timber");
+    assert_eq!(shown_rows(&mut h, with_rules(d), labels), [true, false, true, true, false, false], "under Timber");
     h.app = steel;
     let mut d = eurocode_dialog(&mut h.app, &m);
     joint_plate(&mut d).lines = 0;
-    assert_eq!(shown_rows(&mut h, d, labels), [false, false, false, true, true, true], "on steel");
+    assert_eq!(shown_rows(&mut h, with_rules(d), labels), [false, false, false, true, true, true], "on steel");
     assert!(crate::scenario::rect_of(&format!("dialog:row:{}", m[0])).is_none(), "no Loaded End on steel");
     assert_eq!(joint_plate(h.app.dialog.as_mut().unwrap()).lines, 0, "steel keeps None");
 }
