@@ -634,7 +634,7 @@ pub(super) fn paint(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Paint
     let design = app.viewport.compass_view.unwrap_or_else(|| app.docs.views.active().id);
     if !super::TOOL_WINDOW.get() || design != crate::view_windows::focused_view(app) {
         if !app.viewport.card
-            && let Some(mark) = sibling_taper(app, ui.id(), *proj)
+            && let Some(mark) = sibling_taper(app, ui.scope_id(), *proj)
         {
             mark.paint(&painter.with_clip_rect(proj.rect), false, None);
         }

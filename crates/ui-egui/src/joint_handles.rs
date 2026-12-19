@@ -591,10 +591,9 @@ pub(crate) fn to(app: &mut SolveApp, _proj: &Proj, p: Pos2) {
                     scratch.drag_preview = None;
                     let value = if joint.kind.is_angle(d.axis.index) { wanted.to_degrees() } else { wanted };
                     let params = json!({"joint":d.axis.joint,"index":d.axis.index,"value":value,"quiet":true,"continuous":true});
-                    scratch.execute("joint.drive", &params).ok().map(|reply| {
+                    scratch.execute("joint.drive", &params).ok().inspect(|_| {
                         sh.pose = (*scratch.doc).clone();
                         sh.last_value = Some(wanted);
-                        reply
                     })
                 } else {
                     let (reached, stopped_by_loop) =
