@@ -1,0 +1,1 @@
+exchange: retain spline profile knot domains when constructing revolution forms for STEP trims

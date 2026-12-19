@@ -453,8 +453,22 @@ fn surface_on(
             return None;
         }
         let (p_knots, h) = profile_nurbs(profile, Some(along))?;
+        // Spline profiles are retained whole by profile_nurbs. Their parameter box must
+        // therefore stay on their knots, even when the boundary unwraps a closed profile
+        // into an adjacent period. Only conics are rebuilt over the requested interval.
         let fp = match profile.as_ref() {
             Curve::Circle { .. } | Curve::Ellipse { .. } => curve(profile, along)?.1,
+            Curve::Spline { knots, points } => match super::label::knot_domain(knots, points.len())
+            {
+                super::label::Natural::Range(a, b) => [a, b],
+                _ => return None,
+            },
+            Curve::RationalSpline { knots, homogeneous } => {
+                match super::label::knot_domain(knots, homogeneous.len()) {
+                    super::label::Natural::Range(a, b) => [a, b],
+                    _ => return None,
+                }
+            }
             _ => along,
         };
         let (o, x, y, k) = revolution_frame(&h, *origin, *axis)?;
