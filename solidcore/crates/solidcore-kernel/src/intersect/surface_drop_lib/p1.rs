@@ -1046,14 +1046,59 @@ pub(super) const RUNS_ALONG: f64 = 1.0;
 /// direction; the inner neighbour of an end
 /// point on a boundary is clamped into the domain. Returns whether a boundary
 /// adjustment was made (`rbFixBCChange` is only ever set); fewer than four points
-/// change nothing.
+/// change nothing. Where a guard keeps an interior knot point's handles off the projection
+/// upstream makes (it would reverse the tangent or bend a crossing into a cusp), the spans
+/// about it are not upstream's, and handles inside prove nothing of their other control
+/// points: both spans must be proved inside the domain.
 ///
 /// # Errors
 ///
 /// [`SolidError::InvalidInput`] for `3k` points (`k >= 2`), which upstream reads past
-/// (see the module notes).
+/// (see the module notes); [`IntersectFailure::UvPolygonNotInDomain`] where such a span is
+/// not proved inside (the polygon is then left as given).
 pub fn fix_boundary_curves(
     ctrl_poly: &mut [Point3],
+    uv_domain: &Extent2d,
+    uv_tol_x: f64,
+    uv_tol_y: f64,
+) -> Result<bool> {
+    use super::boundary_moves::{coord, span_inside, Axis};
+
+    let traced = ctrl_poly.to_vec();
+    let changed = propose_boundary_curves(ctrl_poly, &traced, uv_domain, uv_tol_x, uv_tol_y)?;
+    // Inspect the final handles: a later adjustment can undo a projection.
+    for pair in ctrl_poly.windows(7).step_by(3) {
+        let &[a, b, c, k, d, e, f] = pair else {
+            return Err(SolidError::invalid_input(
+                OP_FIX_CURVES,
+                "control point index",
+            ));
+        };
+        let kept = [
+            (Axis::U, uv_domain.u_interval(), uv_tol_x),
+            (Axis::V, uv_domain.v_interval(), uv_tol_y),
+        ]
+        .into_iter()
+        .any(|(axis, interval, tol)| {
+            let v = coord(k, axis);
+            (v < interval.min() + tol || v > interval.max() - tol)
+                && (coord(c, axis) != v || coord(d, axis) != v)
+        });
+        if kept && !(span_inside([a, b, c, k], uv_domain) && span_inside([k, d, e, f], uv_domain)) {
+            ctrl_poly.copy_from_slice(&traced);
+            return Err(SolidError::intersect_uv_polygon_not_in_domain(
+                OP_FIX_CURVES,
+            ));
+        }
+    }
+    Ok(changed)
+}
+
+/// Shared proposal before proof. The bounded caller checks the whole polygon
+/// and can retry with a different repair.
+pub(super) fn propose_boundary_curves(
+    ctrl_poly: &mut [Point3],
+    traced: &[Point3],
     uv_domain: &Extent2d,
     uv_tol_x: f64,
     uv_tol_y: f64,
@@ -1086,9 +1131,7 @@ pub fn fix_boundary_curves(
     let v_ivl = uv_domain.v_interval();
 
     let bad = || SolidError::invalid_input(OP_FIX_CURVES, "control point index");
-    let traced = ctrl_poly.to_vec();
     let mut changed = false;
-
     // for every curve knot
     for ii in 0..=num_spans {
         let this_pt = 3 * ii;
@@ -1126,20 +1169,21 @@ pub fn fix_boundary_curves(
                     knot,
                     *ctrl_poly.get(next).ok_or_else(bad)?,
                 ];
-                let flatten =
-                    (c == interval.min() || c == interval.max() || runs_along(handles, axis))
-                        && !flattening_would_cusp(
-                            [
-                                *ctrl_poly.get(prev - 1).ok_or_else(bad)?,
-                                handles[0],
-                                knot,
-                                handles[2],
-                                *ctrl_poly.get(next + 1).ok_or_else(bad)?,
-                            ],
-                            axis,
-                            uv_domain,
-                            (uv_tol_x, uv_tol_y),
-                        );
+                let projects =
+                    c == interval.min() || c == interval.max() || runs_along(handles, axis);
+                let flatten = projects
+                    && !flattening_would_cusp(
+                        [
+                            *ctrl_poly.get(prev - 1).ok_or_else(bad)?,
+                            handles[0],
+                            knot,
+                            handles[2],
+                            *ctrl_poly.get(next + 1).ok_or_else(bad)?,
+                        ],
+                        axis,
+                        uv_domain,
+                        (uv_tol_x, uv_tol_y),
+                    );
                 for i in [prev, next] {
                     let p = ctrl_poly.get_mut(i).ok_or_else(bad)?;
                     // A crossing keeps its tangent's direction: a handle outside is
@@ -1182,7 +1226,7 @@ pub fn fix_boundary_curves(
         }
     }
 
-    super::boundary_moves::check_flattenings(ctrl_poly, &traced, uv_domain, (uv_tol_x, uv_tol_y));
+    super::boundary_moves::check_flattenings(ctrl_poly, traced, uv_domain, (uv_tol_x, uv_tol_y));
     Ok(changed)
 }
 
@@ -2031,6 +2075,75 @@ mod tests {
         assert!(fix_boundary_curves(&mut along, &domain, 0.01, 0.01).unwrap());
         assert_eq!(along[2].y, 0.004);
         assert_eq!(along[4].y, 0.004);
+    }
+
+    /// The knot on v = 0 has both handles before it in u: projecting them onto v = 0 would
+    /// reverse the tangent, so the guard keeps them. Handles inside prove nothing of the
+    /// first span, whose other inner control point (v = 1.75) takes it to v = 4345/4096 at
+    /// t = 3/8: the flush refuses the curve, its polygon and breakpoints kept as given.
+    /// Control: with that point inside (v = 0.75) the same handles are kept and the curve
+    /// is stored.
+    #[test]
+    fn a_kept_projection_proves_its_spans_inside_or_refuses() {
+        use super::super::p2::flush_curve;
+        let domain = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let polygon = |far_v: f64| -> Vec<Point3> {
+            [
+                (0.1, 0.25),
+                (0.2, far_v),
+                (0.4, 0.875),
+                (0.5, 0.0),
+                (0.45, 0.25),
+                (0.8, 0.25),
+                (0.9, 0.25),
+            ]
+            .iter()
+            .map(|&(u, v)| Point3::new(u, v, 0.0))
+            .collect()
+        };
+        let flush = |traced: &[Point3]| {
+            let (mut p, mut knots) = (traced.to_vec(), vec![0.0, 1.0, 2.0]);
+            let (mut curves, mut changed) = (Vec::new(), false);
+            let r = flush_curve(
+                &domain,
+                &mut p,
+                &mut knots,
+                1e-6,
+                1e-6,
+                &mut curves,
+                &mut changed,
+            );
+            (r, p, knots, curves)
+        };
+
+        for knot_v in [0.0, 5e-7] {
+            let mut outside = polygon(1.75);
+            outside[3].y = knot_v;
+            let (r, p, knots, curves) = flush(&outside);
+            assert_eq!(
+                r.unwrap_err().intersect_failure(),
+                Some(&IntersectFailure::UvPolygonNotInDomain)
+            );
+            assert!(curves.is_empty());
+            assert_eq!(p, outside);
+            assert_eq!(knots, [0.0, 1.0, 2.0]);
+        }
+
+        // Its first half has a handle at 1.01, but the maximum is below 0.95.
+        let mut valid = polygon(1.12);
+        valid[0].y = 0.9;
+        valid[2].y = 0.5;
+        let (r, _, _, curves) = flush(&valid);
+        r.expect("a loose half-span hull does not imply an excursion");
+        assert_eq!(curves.len(), 1);
+
+        let inside = polygon(0.75);
+        let mut kept = inside.clone();
+        assert!(!fix_boundary_curves(&mut kept, &domain, 1e-6, 1e-6).unwrap());
+        assert_eq!(kept, inside);
+        let (r, _, knots, curves) = flush(&inside);
+        r.unwrap();
+        assert!(knots.is_empty() && curves.len() == 1);
     }
 
     /// #22816: the spans of a variable round's drop, both ends clamped onto v = 0 (the

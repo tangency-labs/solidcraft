@@ -226,6 +226,23 @@ const MAX_SHORT_SPANS: usize = 8000;
 const OP_REFUSED: &str = "intersect::surface_drop_lib::fix_boundary_curves_bounded";
 const OP: &str = "intersect::surface_drop_lib::Surface::drop_curve_base";
 
+/// A discontinuity may flush the pending curve mid-trace. The domain
+/// proof must fail the drop just as it does on the final flush. Preserve
+/// the upstream treatment of other statuses.
+fn trace_status(result: Result<()>) -> Result<()> {
+    match result {
+        Err(e)
+            if matches!(
+                e.intersect_failure(),
+                Some(IntersectFailure::UvPolygonNotInDomain)
+            ) =>
+        {
+            Err(e)
+        }
+        other => ignore_status(other),
+    }
+}
+
 /// The caller's face-aware solving service for a drop: the context that builds the
 /// surface's cache (and classifies against its face) and the surface's handle in it.
 pub struct DropSolveContext<'a, O: SolutionObject> {
@@ -2995,7 +3012,7 @@ impl Surface {
                                 move_bound.as_ref().map_or(BoundaryPolicy::Unbounded, |b| {
                                     BoundaryPolicy::Bounded(k, b)
                                 });
-                            ignore_status(add_to_curve_with_policy(
+                            trace_status(add_to_curve_with_policy(
                                 k,
                                 this,
                                 &s_uv_domain,
@@ -3522,7 +3539,7 @@ impl Surface {
                                     tail_policy,
                                 );
                                 let refusal = added.as_ref().err().cloned();
-                                ignore_status(added)?;
+                                trace_status(added)?;
                                 if let Some(b) = move_bound.as_ref() {
                                     if b.refused() {
                                         let stop = Failure::new(
@@ -3610,7 +3627,7 @@ impl Surface {
                                     } else {
                                         // the fix-up's refusal, kept as the cause of the drop's stop (rule 6)
                                         let refusal = added.as_ref().err().cloned();
-                                        ignore_status(added)?;
+                                        trace_status(added)?;
                                         refusal
                                     };
                                     if let Some(b) = move_bound.as_ref() {
@@ -3703,7 +3720,7 @@ impl Surface {
                                         .map_or(BoundaryPolicy::Unbounded, |b| {
                                             BoundaryPolicy::Bounded(k, b)
                                         });
-                                    ignore_status(add_to_curve_with_policy(
+                                    trace_status(add_to_curve_with_policy(
                                         k,
                                         this,
                                         &s_uv_domain,
@@ -3777,7 +3794,7 @@ impl Surface {
                                         None
                                     } else {
                                         let refusal = flushed.as_ref().err().cloned();
-                                        ignore_status(flushed)?;
+                                        trace_status(flushed)?;
                                         refusal
                                     };
                                     if let Some(b) = move_bound.as_ref() {
@@ -3933,7 +3950,7 @@ impl Surface {
                                 move_bound.as_ref().map_or(BoundaryPolicy::Unbounded, |b| {
                                     BoundaryPolicy::Bounded(k, b)
                                 });
-                            ignore_status(add_to_curve_with_policy(
+                            trace_status(add_to_curve_with_policy(
                                 k,
                                 this,
                                 &s_uv_domain,
@@ -3994,7 +4011,7 @@ impl Surface {
                 let lead_policy = move_bound
                     .as_ref()
                     .map_or(BoundaryPolicy::Unbounded, |b| BoundaryPolicy::Bounded(k, b));
-                ignore_status(add_to_curve_with_policy(
+                trace_status(add_to_curve_with_policy(
                     k,
                     this,
                     &s_uv_domain,
@@ -4129,6 +4146,71 @@ mod tests {
             Vec2::new(1.0, 1.0),
             &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
         ))
+    }
+
+    /// A discontinuity flushes the pending polygon. A previously finished
+    /// piece cannot turn a failed domain proof into a successful drop.
+    #[test]
+    fn a_discontinuity_propagates_a_refused_uv_span() {
+        let domain = Extent2d::from_bounds(0., 0., 1., 1.);
+        let mut curves = Vec::new();
+        let mut changed = false;
+        let mut points = vec![
+            Point3::new(0.1, 0.25, 0.),
+            Point3::new(0.2, 0.25, 0.),
+            Point3::new(0.3, 0.25, 0.),
+            Point3::new(0.4, 0.25, 0.),
+        ];
+        let mut knots = vec![0., 1.];
+        flush_curve_with_policy(
+            &domain,
+            &mut points,
+            &mut knots,
+            1e-6,
+            1e-6,
+            &mut curves,
+            &mut changed,
+            BoundaryPolicy::Unbounded,
+        )
+        .unwrap();
+        let pending = [
+            (0.1, 0.25),
+            (0.2, 1.75),
+            (0.4, 0.875),
+            (0.5, 0.),
+            (0.45, 0.25),
+            (0.8, 0.25),
+            (0.9, 0.25),
+        ]
+        .map(|(x, y)| Point3::new(x, y, 0.));
+        points.extend(pending);
+        knots.extend([1., 2., 3.]);
+        let mut a = DropPt::new(4., Some(false));
+        a.on_pole = Some(false);
+        let mut b = a;
+        b.t = 5.;
+        let result = trace_status(add_to_curve_with_policy(
+            &Kernel::default(),
+            &plane(),
+            &domain,
+            &a,
+            &b,
+            &mut points,
+            &mut knots,
+            1e-6,
+            1e-6,
+            1e-6,
+            &mut curves,
+            &mut changed,
+            BoundaryPolicy::Unbounded,
+        ));
+        assert_eq!(
+            result.unwrap_err().intersect_failure(),
+            Some(&IntersectFailure::UvPolygonNotInDomain)
+        );
+        assert_eq!(curves.len(), 1);
+        assert_eq!(points, pending);
+        assert_eq!(knots, [1., 2., 3.]);
     }
 
     /// A degree 1 B-spline collapsed to the point `p`.
