@@ -10348,5 +10348,5 @@ fn strict_mcp_suggestions_guide_common_agent_mistakes_without_fuzzing() {
 
     // Degree-valued FOV on screenshot is rejected with a radians hint.
     let e = err_text(&mut s, "screenshot", json!({"camera": {"target": [0, 0, 0], "yaw": 0.5, "pitch": 0.5, "distance": 50, "fov": 32}}));
-    assert!(e.contains("radians") && e.contains("0.56"), "{e}");
+    assert!(e.contains("`fov` is 32,") && e.contains("radians") && e.contains("0.56"), "{e}");
 }

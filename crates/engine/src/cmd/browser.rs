@@ -2201,13 +2201,14 @@ pub(crate) fn applied_camera_form(c: &Value) -> std::result::Result<solidcraft_v
     Ok(cam)
 }
 
-/// Why a camera that is not [`usable_camera`] is refused: its field of view when the camera would be
-/// usable at 0 (orthographic), else the numbers or the distance.
-pub(crate) fn camera_problem(cam: &solidcraft_viewport::Camera) -> &'static str {
+/// Why a camera that is not [`usable_camera`] is refused: its field of view, named with its value
+/// and the limit, when the camera would be usable at 0 (orthographic), else the numbers or the
+/// distance. Every command that takes a camera, and the screenshot tool, give this one rule.
+pub(crate) fn camera_problem(cam: &solidcraft_viewport::Camera) -> String {
     if (solidcraft_viewport::Camera { fov: 0.0, ..*cam }).is_valid() {
-        "camera `fov` must be a number from 0 up to, but not including, π radians (0 is orthographic)"
+        format!("camera `fov` is {}, but must be a number from 0 up to, but not including, π radians (0 is orthographic)", cam.fov)
     } else {
-        "the camera must be finite with a positive distance"
+        "the camera must be finite with a positive distance".into()
     }
 }
 
@@ -2241,9 +2242,10 @@ fn view_save(s: &mut Session, p: &Value) -> Result<Value> {
     if !has_frame(c) {
         v.frame = s.doc.view_frame;
     }
-    // Saved for `view.apply` to go to, as Home is: a view it would refuse is not kept.
+    // Saved for `view.apply` to go to, as Home is: a view it would refuse (a field of view outside
+    // 0 up to π, say) is not kept.
     if !usable_camera(&camera_of(&v)) {
-        return Err(bad(cmd, "the camera's field of view must be 0 or more"));
+        return Err(bad(cmd, camera_problem(&camera_of(&v))));
     }
     let n = s.doc.named_views.len();
     v.name = match str_(p, "name").map(str::trim).filter(|n| !n.is_empty()) {
@@ -2269,10 +2271,10 @@ fn view_set_home(s: &mut Session, p: &Value) -> Result<Value> {
     if !has_frame(c) {
         v.frame = s.doc.view_frame;
     }
-    // Home must be a camera `view.apply` can go to: a field of view below 0 is refused here,
-    // and the Home kept so far stays.
+    // Home must be a camera `view.apply` can go to: a field of view outside 0 up to π is refused
+    // here, and the Home kept so far stays.
     if !usable_camera(&camera_of(&v)) {
-        return Err(bad(cmd, "the camera's field of view must be 0 or more"));
+        return Err(bad(cmd, camera_problem(&camera_of(&v))));
     }
     s.doc_mut().home_view = Some(solidcraft_doc::NamedView { name: String::new(), ..v });
     reply(cmd, ViewHome { home: s.doc.home_view.clone(), param_warnings: Vec::new() })
@@ -6219,12 +6221,33 @@ mod tests {
     /// taken by `view.apply` home, undone in one step and reset to the iso view framing the model.
     #[test]
     fn a_named_view_the_camera_could_not_go_to_is_not_saved() {
+        let fov_limit = "must be a number from 0 up to, but not including, π radians";
+        // The same rule, naming the value and the limit, wherever a camera is saved, set as Home or applied.
+        {
+            let mut s = Session::default();
+            for fov in [json!(-1), json!(std::f64::consts::PI), json!(4), json!(1e9)] {
+                let camera = json!({"target": [0, 0, 0], "yaw": 0.5, "pitch": 0.2, "distance": 100, "fov": fov});
+                for (id, p) in [("view.save", json!({"name": "A", "camera": camera})), ("view.set_home", json!({"camera": camera})), ("view.apply", json!({"camera": camera}))] {
+                    let e = s.execute(id, &p).unwrap_err().to_string();
+                    assert!(e.contains(&format!("`fov` is {fov},")) && e.contains(fov_limit), "{id} {fov}: {e}");
+                }
+            }
+            assert!(s.doc.named_views.is_empty() && s.doc.home_view.is_none());
+            // A view an older file kept with such a field of view is refused naming it too.
+            let old = json!({"name": "Old", "target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": 4.0});
+            s.doc_mut().named_views.push(serde_json::from_value(old).unwrap());
+            let e = s.execute("view.apply", &json!({"view": "Old"})).unwrap_err().to_string();
+            assert!(e.contains("`fov` is 4,") && e.contains(fov_limit), "{e}");
+            // A distance that is not positive is still a distance problem.
+            let flat = json!({"name": "Flat", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 0, "fov": 4}});
+            assert!(s.execute("view.save", &flat).unwrap_err().to_string().contains("positive distance"));
+        }
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30}));
         // A field of view below 0 is a camera `view.apply` refuses, so it is refused here, not listed.
         let unusable = json!({"name": "Bad", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": -1}});
         let why = s.execute("view.save", &unusable).unwrap_err().to_string();
-        assert!(why.contains("field of view"), "{why}");
+        assert!(why.contains("`fov` is -1,"), "{why}");
         assert!(s.doc.named_views.is_empty(), "nothing was saved");
         let ok = json!({"name": "Good", "camera": {"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 100, "fov": 0.5}});
         run(&mut s, "view.save", ok);
