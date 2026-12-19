@@ -2818,10 +2818,19 @@ fn an_occurrence_given_a_bodys_name_says_it_is_a_body() {
     assert!(error.ends_with("no occurrence `Nothing`"), "{error}");
 }
 
-/// Common verbs recover the command in the same namespace, without executing an alias.
+/// Common verbs recover the command in the same namespace, and the design file's namespaces
+/// (`doc`, `document`, `file`) the same verb in a sibling one, without executing an alias.
 #[test]
 fn unknown_commands_suggest_equivalent_verbs_in_the_same_namespace() {
-    for (id, candidate) in [("note.create", "notes.add"), ("render.lights.create", "render.cameras.add"), ("create", "add"), (".create", ".add")] {
+    for (id, candidate) in [
+        ("note.create", "notes.add"),
+        ("render.lights.create", "render.cameras.add"),
+        ("create", "add"),
+        (".create", ".add"),
+        ("doc.", "file."),
+        ("doc.save", "file.open"),
+        ("doc.save", "view.save"),
+    ] {
         assert!(!crate::cmd::command_verb_alternative(id, candidate), "{id}: {candidate}");
     }
     let mut s = Session::default();
@@ -2833,6 +2842,12 @@ fn unknown_commands_suggest_equivalent_verbs_in_the_same_namespace() {
         ("parameters.create", "parameters.add"),
         ("render.lights.create", "render.lights.add"),
         ("render.lights.delete", "render.lights.remove"),
+        // The design file's namespaces: the same verb in a sibling namespace comes first.
+        ("doc.save", "file.save"),
+        ("document.save", "file.save"),
+        ("doc.export", "file.export"),
+        ("file.open", "doc.open"),
+        ("file.close", "document.close"),
     ] {
         let error = s.execute(id, &json!({})).unwrap_err();
         assert!(matches!(error, crate::EngineError::UnknownCommand(_)), "{id}: {error}");
@@ -2946,6 +2961,16 @@ fn silhouette_is_an_agent_command_not_a_toolbar_button() {
     let spec = specs.iter().find(|c| c.id == "inspect.silhouette").unwrap();
     assert!(spec.tab.is_empty(), "{} › {}", spec.tab, spec.panel);
     assert!(!spec.undoable);
+}
+
+#[test]
+fn silhouette_stops_when_cancelled() {
+    let mut s = Session::default();
+    silhouette_box(&mut s, "Box", 0.0, 20.0, 30.0);
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let err = stop.within(|| s.execute("inspect.silhouette", &json!({"rows": 60}))).unwrap_err();
+    assert!(matches!(err, crate::EngineError::Cancelled(_)), "{err:?}");
 }
 
 #[test]
@@ -6517,6 +6542,50 @@ fn split_body_pieces_stay_in_the_component_of_the_split_body() {
     // The design's owner sets agree.
     let st = s.model.state();
     assert_eq!(s.doc.body_owners(&st), std::collections::HashSet::from([component]));
+}
+
+/// A design placing more than the placement walk reaches (#34440): the world, and so
+/// `inspect.measure`, has only the bodies of the placements walked, and the reply says the rest
+/// are left out of its count and totals rather than give short totals as the whole design's. Made
+/// with depth, the walk's other limit, which `placements_complete` checks the same way as the
+/// 100,000 placements of the report: a chain of components one inside the next down to the
+/// deepest level the walk places, with the part's occurrence moved into the last of them, whose
+/// children the walk does not expand. Bodies named one by one are measured without the warning.
+#[test]
+fn measuring_an_assembly_past_the_walks_limit_says_bodies_are_left_out() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "body_name": "Base"}));
+    let (component, occurrence) = block_in_component(&mut s);
+    let whole = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(whole["body_count"], 2, "{whole}");
+    assert!((whole["total"]["volume_mm3"].as_f64().unwrap() - 9000.0).abs() < 1e-6, "{whole}");
+    assert!(whole.get("warnings").is_none(), "{whole}");
+    // Levels 0..=64: the occurrence of level k has a path k + 1 long, so the last one's path is
+    // MAX_PLACEMENT_DEPTH + 1 long and the walk places it but nothing inside it.
+    let depth = solidcraft_doc::MAX_PLACEMENT_DEPTH as u64;
+    let doc = s.doc_mut();
+    for level in 0..=depth {
+        let (id, parent) = (1000 + level, if level == 0 { 0 } else { 1000 + level - 1 });
+        doc.components.push(solidcraft_doc::Component { id, name: format!("L{level}"), parent, ..Default::default() });
+        // From JSON, so a field another change adds to occurrences takes its default here.
+        let placed = json!({"id": 5000 + level, "component": id, "parent": parent, "name": format!("L{level}")});
+        doc.occurrences.push(serde_json::from_value(placed).unwrap());
+    }
+    doc.components.iter_mut().filter(|c| c.id == component).for_each(|c| c.parent = 1000 + depth);
+    doc.occurrences.iter_mut().filter(|o| o.id == occurrence).for_each(|o| o.parent = 1000 + depth);
+    assert!(!s.doc.placements_complete());
+    let short = run(&mut s, "inspect.measure", json!({}));
+    assert_eq!(short["body_count"], 1, "{short}");
+    assert!((short["total"]["volume_mm3"].as_f64().unwrap() - 8000.0).abs() < 1e-6, "{short}");
+    let said =
+        |reply: &Value| reply["warnings"].as_array().is_some_and(|w| w.iter().any(|w| w.as_str().unwrap_or_default().contains("100000 placements")));
+    assert!(said(&short), "{short}");
+    for asked in [json!({"count_only": true}), json!({"names_only": true}), json!({"within": {"min": [-100, -100, -100], "max": [100, 100, 100]}})] {
+        let reply = run(&mut s, "inspect.measure", asked.clone());
+        assert!(said(&reply), "{asked}: {reply}");
+    }
+    let named = run(&mut s, "inspect.measure", json!({"bodies": ["Base"]}));
+    assert!(named.get("warnings").is_none(), "{named}");
 }
 
 /// The same for a body moved into a component after it was made.
@@ -15431,6 +15500,50 @@ fn setting_a_value_it_already_has_adds_no_undo_step_and_keeps_redo() {
         assert_eq!((s.undo.len(), s.redo.len()), (undo, redo), "{command}");
         assert!(std::sync::Arc::ptr_eq(&s.doc, &doc), "{command}");
     }
+    run(&mut s, "edit.redo", json!({}));
+    assert!(s.doc.params.iter().any(|p| p.name == "later"));
+}
+
+/// The settings and table commands too: given what is already set, they add no undo step.
+#[test]
+fn repeating_a_setting_command_with_the_same_values_adds_no_undo_step() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "w", "expression": "10 mm"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "Tab"}));
+    let tab = s.doc.features.last().unwrap().name.clone();
+    run(&mut s, "component.create", json!({"name": "Part"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "config.configure", json!({"params": ["w"]}));
+    let rule = json!({"id": "span", "name": "Width range", "condition": {"type": "always"},
+        "effect": {"type": "parameter_range", "parameter": "w", "minimum": "5 mm", "maximum": "100 mm"}});
+    let settings = [
+        ("timeline.suppress", json!({"feature": tab, "suppressed": true})),
+        ("timeline.roll_to", json!({"position": "end"})),
+        ("config.row", json!({"name": "Wide", "values": {"param:w": "20 mm"}})),
+        ("config.rule", json!({"rules": [rule]})),
+        ("config.activate", json!({"row": "Wide"})),
+        ("sheet.manage_rules", json!({"name": "Test", "thickness": "2 mm", "bend_radius": "2 mm", "k_factor": "0.44", "active": true})),
+        ("parameters.import", json!({"text": "name,unit,expression,value,comment,favorite\nlen,mm,3,3,,false\n"})),
+        ("body.print_face", json!({"body": "Block", "point": [5, 5, 10]})),
+        ("contact.enable_sets", json!({"enabled": false})),
+        ("component.rename", json!({"component": "Part", "name": "Part"})),
+    ];
+    // Once to give each its value; the second time changes nothing.
+    for (command, params) in &settings {
+        run(&mut s, command, params.clone());
+    }
+    run(&mut s, "parameters.add", json!({"name": "later", "expression": "1 mm"}));
+    run(&mut s, "edit.undo", json!({}));
+    let (undo, redo, doc) = (s.undo.len(), s.redo.len(), s.doc.clone());
+    let mut steps = Vec::new();
+    for (command, params) in settings {
+        run(&mut s, command, params);
+        if (s.undo.len(), s.redo.len()) != (undo, redo) || !std::sync::Arc::ptr_eq(&s.doc, &doc) {
+            steps.push(command);
+        }
+    }
+    assert!(steps.is_empty(), "these made an undo step with nothing to change: {steps:?}");
     run(&mut s, "edit.redo", json!({}));
     assert!(s.doc.params.iter().any(|p| p.name == "later"));
 }

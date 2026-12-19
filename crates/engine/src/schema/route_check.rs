@@ -165,7 +165,9 @@ pub struct RouteCheckParams {
     /// the route's `lengths` and an `od`, and cannot be given with `against` (call twice to
     /// compare the sketch clearance with the solved cable's overlap). Poses the motion never
     /// reached, shapes that did not solve and bodies that did not build are reported as not
-    /// checked, never as clear. Leave `solved_against` out to skip the check.
+    /// checked, never as clear. Every body under the parts listed is checked, up to 256 bodies
+    /// in all; a body whose exact box stays apart from the cable's at a pose is cleared without
+    /// a kernel query. Leave `solved_against` out to skip the check.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<PartRef>")]
     pub solved_against: Option<Vec<PartRef>>,
