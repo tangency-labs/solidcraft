@@ -68,6 +68,12 @@
 //!   island in its middle: the chamfers round the groove's ends have boxes spanning the
 //!   island's ends, 0.9 clear of them. The refusal names the curved face
 //!   ([`KeepStop::BossOnCurvedFace`]), not walls that are not upright.
+//! - **The side a boss rises to (#3741).** The fork takes it from a point inside the boss's
+//!   first wall; here from the support face's outward normal at the rim (`rising`), the side
+//!   a concave rim's walls leave it on. The interior point sampler crosses a face's stored UV
+//!   domain, and a small wall on a plane whose domain is far larger than its trims (a foot
+//!   chamfer's end cap where it meets a round on an upright edge) gave it none: a round on that support face
+//!   was refused (`NoInteriorPoint`, status 1001), the boss however far from its band.
 //! - **The trace.** The fork's `SM_ERR_MESSAGE` naming a reached feature isn't kept: the
 //!   port's kernel has no message channel for a step that goes on.
 //! - **Merging on a face.** The fork's `MergeCurvesOnSurface` takes the face's surface; the
@@ -79,6 +85,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::cliff_overflow::SOLVER_EDGE;
 use super::{invalid, FilletObject, FilletSession};
+use crate::blend::chamfer_side;
 use crate::blend::fillet_cliff_overflow::{distance_to_surface, edge_curve, plane_of, Refusal};
 use crate::blend::fillet_geom::p1::{FilletErrorType, FilletGeomType, FilletSurfaceStorage};
 use crate::blend::fillet_solver::p5::is_concave_edge;
@@ -307,6 +314,38 @@ fn pieces_in_face(
         out.push(piece);
     }
     Ok(out)
+}
+
+/// The side of planar support face `support` (unit normal `normal`) a boss rises to: the side
+/// its outward normal at the middle of the first edge of footprint `rim` points to. A boss's
+/// rim edges are concave, so each wall leaves the support on its outward side.
+///
+/// # Errors
+/// A [`BlendFailure::Defect`] (`SM_ERR_NULL_POINTER`) for an empty rim, or when no use of its
+/// first edge bounds `support`; those of [`chamfer_side::outward`] on that use (the walls' uses
+/// are not evaluated).
+fn rising(k: &Kernel, b: &mut Brep, rim: &[EdgeId], support: FaceId, normal: Vec3) -> Result<Vec3> {
+    let &first = rim
+        .first()
+        .ok_or_else(|| null_defect("a boss's rim is not empty: empty rims are skipped"))?;
+    let t = b.edge(first)?.interval.evaluate(0.5);
+    for u in b.edge(first)?.edgeuses.clone() {
+        let face = match eu1::faceuse(b, u)? {
+            Some(fu) => b.faceuse(fu)?.face,
+            None => None,
+        };
+        if face == Some(support) {
+            let (_, outward) = chamfer_side::outward(k, b, u, t)?;
+            return Ok(if outward.dot(normal) >= 0.0 {
+                normal
+            } else {
+                -normal
+            });
+        }
+    }
+    Err(null_defect(
+        "a boss's rim edge is in an inner loop of the support face, so one of its uses bounds it",
+    ))
 }
 
 /// `kf_Upright`: whether every normal of the face at a 5 x 5 grid over its domain is square to
@@ -906,19 +945,6 @@ impl FilletSession<'_> {
                         is_upright = upright(k, self.objects.target, wall, normal, ang_tol)?;
                     }
                 }
-                let first_wall = *walls.first().ok_or_else(|| {
-                    null_defect(
-                        "a feature has no wall: its rim is not empty, and each rim edge \
-                             between two faces gives the wall across it from the support face",
-                    )
-                })?;
-                let in_wall =
-                    face::p2::calculate_an_internal_point(k, self.objects.target, first_wall)?;
-                let up = if (in_wall - at).dot(normal) >= 0.0 {
-                    normal
-                } else {
-                    -normal
-                };
                 if frame.is_none() {
                     // no plane to continue the walls along: judged below, only if the band
                     // reaches it (its own walls kept to find whether the round crosses them)
@@ -933,6 +959,7 @@ impl FilletSession<'_> {
                     });
                     continue;
                 }
+                let up = rising(k, self.objects.target, &rim, support, normal)?;
                 // leaning walls: the footprint is swept all the same, to find whether the band
                 // takes the ground under it; the walls themselves are judged after
                 let leaning = if is_upright { Vec::new() } else { walls };

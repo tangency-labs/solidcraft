@@ -1,1 +1,0 @@
-blend: a fitted UV trim is bounded on its pair moved onto the grid, as a same-parameter trim is (#29348), so a translated copy reads back the earlier proof; a trim's proved bound, and the tolerance raised to it, can move within the trim's tolerance

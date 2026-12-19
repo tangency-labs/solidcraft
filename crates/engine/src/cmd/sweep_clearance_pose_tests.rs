@@ -61,15 +61,19 @@ fn hinge() -> Session {
 
 type Outcome = std::result::Result<Value, String>;
 
-/// What a call came to, its time left out: the reply, or the error's message.
-fn outcome(r: Result<Value>) -> Outcome {
-    r.map(|mut v| {
-        if let Some(o) = v.as_object_mut() {
-            o.remove("elapsed_ms");
+/// What a call came to, its time and measurement count left out: the reply, or the error's message.
+fn outcome(r: Result<Value>) -> (Outcome, u64) {
+    match r {
+        Ok(mut v) => {
+            let m = v.get("measurements").and_then(Value::as_u64).unwrap_or(0);
+            if let Some(o) = v.as_object_mut() {
+                o.remove("elapsed_ms");
+                o.remove("measurements");
+            }
+            (Ok(v), m)
         }
-        v
-    })
-    .map_err(|e| e.to_string())
+        Err(e) => (Err(e.to_string()), 0),
+    }
 }
 
 /// An outcome as written: every number to the bit (`-0.0` apart from `0.0`).
@@ -80,18 +84,18 @@ fn written(o: &Outcome) -> String {
     }
 }
 
-/// `f` on `s` and `p`, with the positions it posed.
-fn counted(s: &mut Session, p: &Value, f: fn(&mut Session, &Value) -> Result<Value>) -> (Outcome, usize) {
+/// `f` on `s` and `p`, with the positions it posed and the pair measurements it made.
+fn counted(s: &mut Session, p: &Value, f: fn(&mut Session, &Value) -> Result<Value>) -> (Outcome, usize, u64) {
     pose_counts::take();
-    let o = outcome(f(s, p));
-    (o, pose_counts::take())
+    let (o, m) = outcome(f(s, p));
+    (o, pose_counts::take(), m)
 }
 
-/// The reference and the command on `p`: the same outcome, to the bit. Returns it with the
-/// positions each posed (reference first). `new_first` runs the command first: the copies of
-/// both share the session's placed bodies.
-fn parity(s: &mut Session, p: &Value, new_first: bool) -> (Outcome, usize, usize) {
-    let ((old, before), (new, after)) = if new_first {
+/// The reference and the command on `p`: the same outcome, to the bit (excluding `elapsed_ms`
+/// and `measurements`), with no more measurements than the reference. Returns the outcome with
+/// the positions each posed and the measurements each made (reference first).
+fn parity_measurements(s: &mut Session, p: &Value, new_first: bool) -> (Outcome, usize, usize, u64, u64) {
+    let ((old, before, before_m), (new, after, after_m)) = if new_first {
         let new = counted(s, p, super::sweep_clearance);
         (counted(s, p, old_sweep_clearance), new)
     } else {
@@ -99,6 +103,15 @@ fn parity(s: &mut Session, p: &Value, new_first: bool) -> (Outcome, usize, usize
         (old, counted(s, p, super::sweep_clearance))
     };
     assert_eq!(written(&new), written(&old), "{p}");
+    assert!(after_m <= before_m, "measurements grew ({after_m} > {before_m}) for {p}: {new:?}");
+    (new, before, after, before_m, after_m)
+}
+
+/// The reference and the command on `p`: the same outcome, to the bit. Returns it with the
+/// positions each posed (reference first). `new_first` runs the command first: the copies of
+/// both share the session's placed bodies.
+fn parity(s: &mut Session, p: &Value, new_first: bool) -> (Outcome, usize, usize) {
+    let (new, before, after, _, _) = parity_measurements(s, p, new_first);
     (new, before, after)
 }
 
@@ -378,6 +391,229 @@ fn random_joint_sweeps_match_the_reference() {
             assert_eq!(after, before, "{p}: {o:?}");
         }
     }
+}
+
+/// A component with a 10 mm cube at `[x, y, 0]`.
+fn block_at(s: &mut Session, component: &str, body: &str, x: f64, y: f64) {
+    run(s, "component.activate", json!({"component": 0}));
+    run(s, "component.create", json!({"name": component}));
+    run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, y, 0], "body_name": body}));
+}
+
+/// An arm (`BB` at radius 40..50) turning about `[0, 5, 0]`, with grounded `BA` at the hub and
+/// stationary `BF` in the corner of the united arc box (`[42..52, 46..56]`), which passes the
+/// united-box test but stays ~8.7 mm clear at its single closest step (`45°`).
+fn arm_with_far_corner_target() -> Session {
+    let mut s = Session::default();
+    block_at(&mut s, "A", "BA", -5.0, 0.0);
+    block_at(&mut s, "B", "BB", 40.0, 0.0);
+    block_at(&mut s, "F", "BF", 42.0, 46.0);
+    let a = occurrence(&s, "A");
+    let b = occurrence(&s, "B");
+    run(&mut s, "occurrence.ground", json!({"occurrence": a, "grounded": true}));
+    let at = |o: u64| json!({"occurrence": o, "point": [0, 5, 0], "z": [0, 0, 1]});
+    run(&mut s, "joint.create", json!({"type": "revolute", "a": at(a), "b": at(b), "name": "Hinge"}));
+    s
+}
+
+/// A far body inside the united arc box of a 24-position hinge sweep is pruned once its
+/// closest approach is seen (at most half the positions when starting at 0 deg, and exactly
+/// once when starting at its closest angle, instead of all 24), with zero extra poses and a
+/// bit-for-bit identical reply.
+#[test]
+fn a_hinge_far_body_in_united_arc_box_is_measured_once() {
+    let mut s = arm_with_far_corner_target();
+    let b = occurrence(&s, "B");
+    let mut closest_at = None;
+    for (i, p) in [
+        json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 345, "step": 15, "against": ["BF"]}),
+        json!({"occurrence": b, "joint": "Hinge", "from": 0, "to": 345, "step": 15, "against": ["BF"], "clearance": 5}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (o, _before_poses, after_poses, before_m, after_m) = parity_measurements(&mut s, p, i == 1);
+        assert_eq!(steps(&o), 24, "{o:?}");
+        assert_eq!(pairs_tested(&o), 1, "BF lies inside the united arc box: {o:?}");
+        assert_eq!(before_m, 24, "reference measured every position: {o:?}");
+        assert!(after_m <= 12, "far body must be pruned over at least half the sweep ({after_m} <= 12): {o:?}");
+        assert_eq!(after_poses, 24, "no extra poses: {o:?}");
+        if closest_at.is_none() {
+            closest_at = o.as_ref().ok().and_then(|v| v["pairs"][0]["at"].as_f64());
+        }
+    }
+    let start = closest_at.expect("closest angle of BF");
+    let from_closest = json!({"occurrence": b, "joint": "Hinge", "from": start, "to": start + 345.0, "step": 15, "against": ["BF"]});
+    let (o, _before_poses, after_poses, before_m, after_m) = parity_measurements(&mut s, &from_closest, false);
+    assert_eq!(steps(&o), 24, "{o:?}");
+    assert_eq!(pairs_tested(&o), 1, "BF lies inside the united arc box: {o:?}");
+    assert_eq!(before_m, 24, "reference measured every position: {o:?}");
+    assert_eq!(after_m, 1, "starting at closest approach ({start} deg) measures the far body only once: {o:?}");
+    assert_eq!(after_poses, 24, "no extra poses: {o:?}");
+}
+
+/// Slider (`Motion::Slide`) sweeps prune far positions, preserve earliest-step `at` ties, and
+/// match the reference to the bit.
+#[test]
+fn a_slide_sweep_prunes_far_positions_and_matches_the_reference() {
+    let mut s = three_blocks();
+    let b = occurrence(&s, "B");
+    for (i, p) in [
+        json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 80, "step": 10}),
+        json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 80, "step": 10, "clearance": 5, "contact_tolerance": 0.5}),
+        json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 80, "step": 10, "ignore_after_contact": ["BA"]}),
+        // Symmetric tie: passing beside BA at y = -30..30 hits the same minimum gap at -10..10,
+        // while the outer trailing steps (20..30) are pruned.
+        json!({"occurrence": b, "direction": [0, 1, 0], "from": -30, "to": 30, "step": 5, "clearance": 12}),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (o, before_poses, after_poses, before_m, after_m) = parity_measurements(&mut s, p, !i.is_multiple_of(2));
+        assert!(pairs_tested(&o) > 0, "{p}: {o:?}");
+        assert!(after_m < before_m, "expected fewer measurements ({before_m} -> {after_m}) for {p}: {o:?}");
+        assert_eq!(after_poses, before_poses, "slide poses every step ({before_poses} vs {after_poses}) for {p}: {o:?}");
+    }
+    // Single-pair slide moving past BA must skip measuring the trailing clear steps.
+    let single = json!({"occurrence": b, "direction": [-1, 0, 0], "from": 0, "to": 60, "step": 5, "against": ["BA"]});
+    let (_, before_poses, after_poses, before_m, after_m) = parity_measurements(&mut s, &single, false);
+    assert_eq!(after_poses, before_poses, "slide poses every step: {before_poses} vs {after_poses}");
+    assert!(after_m < before_m, "pruned trailing slide steps must not be measured: {before_m} -> {after_m}");
+}
+
+/// A `Motion::Slide` sweep on an occurrence held by a joint is still refused with the same error
+/// even when every live pair at the non-zero position is pruned by its per-position box gap.
+#[test]
+fn a_held_occurrence_slide_is_still_refused_when_all_positions_are_pruned() {
+    let mut s = hinge();
+    let b = occurrence(&s, "B");
+    // At x = 0 (`pose` does not translate), BB is 10 mm from BA (within clearance 12, tested).
+    // At x = 100, BB's shifted box is 110 mm away (> max(12, 10)), so every pair is pruned;
+    // the slide must still pose x = 100 and refuse because the revolute joint holds B.
+    let p = json!({"occurrence": b, "direction": [1, 0, 0], "from": 0, "to": 100, "step": 100, "clearance": 12, "against": ["BA"]});
+    let (o, before_poses, after_poses) = parity(&mut s, &p, false);
+    let err = o.expect_err("held occurrence slide must be refused");
+    assert!(err.contains("joints hold the occurrence"), "unexpected error: {err}");
+    assert_eq!(after_poses, before_poses);
+}
+
+/// Seeded random sweeps across both `Motion::Slide` and `Motion::Joint` (revolute) with multiple
+/// moving and target bodies, overlaps, contacts, clear gaps, ties, `clearance`,
+/// `contact_tolerance`, and `ignore_after_contact`: every reply matches the reference to the bit.
+#[test]
+fn seeded_random_sweeps_match_the_reference_to_the_bit() {
+    let mut slide_s = Session::default();
+    block_at(&mut slide_s, "A", "BA", 0.0, 0.0);
+    block_at(&mut slide_s, "B", "BB", 20.0, 0.0);
+    run(&mut slide_s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 22, 0], "body_name": "BB2"}));
+    block_at(&mut slide_s, "C", "BC", -25.0, 5.0);
+    block_at(&mut slide_s, "D", "BD", 5.0, 28.0);
+    let slide_b = occurrence(&slide_s, "B");
+
+    let mut hinge_s = arm_with_far_corner_target();
+    run(&mut hinge_s, "component.activate", json!({"component": "B"}));
+    run(&mut hinge_s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [25, 0, 0], "body_name": "BB2"}));
+    block_at(&mut hinge_s, "H", "BH", -48.0, 2.0);
+    block_at(&mut hinge_s, "C", "BC", 0.0, -35.0);
+    let hinge_b = occurrence(&hinge_s, "B");
+
+    let mut rng = Rng(0x5EED_3274_7000_0001);
+    let mut total_before = 0u64;
+    let mut total_after = 0u64;
+
+    for i in 0..8_usize {
+        let dir = if rng.one_in(2) { [-1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] };
+        let mut p = json!({
+            "occurrence": slide_b,
+            "direction": dir,
+            "from": rng.grid(-30.0, 30.0),
+            "to": rng.grid(-30.0, 30.0),
+            "step": rng.grid(4.0, 14.0),
+        });
+        if rng.one_in(2) {
+            p["clearance"] = json!(rng.grid(0.0, 12.0));
+        }
+        if rng.one_in(3) {
+            p["contact_tolerance"] = json!(rng.grid(0.5, 2.0));
+        }
+        if rng.one_in(3) {
+            p["ignore_after_contact"] = json!(if rng.one_in(2) { ["BA"] } else { ["BC"] });
+        }
+        let (_, _, _, bm, am) = parity_measurements(&mut slide_s, &p, !i.is_multiple_of(2));
+        total_before += bm;
+        total_after += am;
+    }
+
+    for i in 0..8_usize {
+        let mut p = json!({
+            "occurrence": hinge_b,
+            "joint": "Hinge",
+            "from": rng.grid(-90.0, 270.0),
+            "to": rng.grid(-90.0, 360.0),
+            "step": rng.grid(20.0, 60.0),
+            "against": ["BF", "BH", "BC"],
+        });
+        if rng.one_in(2) {
+            p["clearance"] = json!(rng.grid(0.0, 10.0));
+        }
+        if rng.one_in(3) {
+            p["contact_tolerance"] = json!(rng.grid(1.0, 4.0));
+        }
+        if rng.one_in(3) {
+            p["ignore_after_contact"] = json!(["BH"]);
+        }
+        let (_, _, _, bm, am) = parity_measurements(&mut hinge_s, &p, !i.is_multiple_of(2));
+        total_before += bm;
+        total_after += am;
+    }
+
+    assert!(total_after < total_before, "expected random sweeps to prune measurements ({total_before} -> {total_after})");
+}
+
+/// Sliding a grounded occurrence (`BA`) can carry another occurrence (`BB`) along via joints (`Rail`):
+/// `BB`'s moved world box must be read from each posed state so the pair is never wrongly pruned.
+#[test]
+fn a_slide_that_carries_a_joined_part_matches_the_reference() {
+    let mut s = slider();
+    let a = occurrence(&s, "A");
+
+    let two_step = json!({"occurrence": a, "direction": [1, 0, 0], "from": 0, "to": 100, "step": 100, "clearance": 12, "against": ["BB"]});
+    let (o, before_poses, after_poses, before_m, after_m) = parity_measurements(&mut s, &two_step, false);
+    assert_eq!(after_poses, before_poses);
+    assert_eq!(after_m, before_m);
+    let reply = o.expect("parity sweep ok");
+    let intervals = reply["pairs"][0]["overlap_intervals"].as_array().unwrap();
+    assert_eq!(intervals.len(), 1, "{reply}");
+    assert_eq!(intervals[0][0], 0.0, "{reply}");
+    assert_eq!(intervals[0][1], 100.0, "{reply}");
+
+    let multi_step = json!({"occurrence": a, "direction": [1, 0, 0], "from": 0, "to": 100, "step": 25, "clearance": 12, "against": ["BB"]});
+    let (o, bp, ap, bm, am) = parity_measurements(&mut s, &multi_step, true);
+    assert_eq!((ap, am), (bp, bm));
+    let reply = o.unwrap();
+    assert_eq!(reply["pairs"][0]["overlap_intervals"], json!([[0.0, 100.0]]), "{reply}");
+
+    let refined = json!({"occurrence": a, "direction": [1, 0, 0], "from": 0, "to": 100, "step": 25, "clearance": 12, "contact_tolerance": 0.5, "against": ["BB"]});
+    let (o, bp, ap, bm, am) = parity_measurements(&mut s, &refined, false);
+    assert_eq!((ap, am), (bp, bm));
+    assert!(o.is_ok());
+}
+
+/// A joint sweep whose `positions * bodies` exceeds the kept-box cap stops storing rows beyond
+/// the cap and measures remaining positions without pruning, preserving bit-for-bit parity.
+#[test]
+fn joint_sweep_past_kept_box_limit_keeps_exact_parity_without_pruning() {
+    let mut s = slider();
+    let b = occurrence(&s, "B");
+    // Two bodies take part (`BB` moves, against `BA`): with a limit of 4 boxes, 2 rows fit (steps 0 and 1).
+    let _guard = pose_counts::BoxLimitGuard::set(4);
+    let p = json!({"occurrence": b, "joint": "Rail", "from": -10, "to": 50, "step": 10, "against": ["BA"], "clearance": 12});
+    let (o, _, _, before_m, after_m) = parity_measurements(&mut s, &p, false);
+    assert!(o.is_ok());
+    assert_eq!(pose_counts::take_kept_rows(), 2, "must cap kept rows at 4 / 2 = 2");
+    // Step 0 (-10, min=0), step 1 (0, min=0), step 2 (10, min=0, row absent), step 3 (20, absent)... -> all 7 steps measured.
+    assert_eq!(after_m, 7, "positions past kept box cap must be measured without pruning");
+    assert_eq!(before_m, 7);
 }
 
 /// Positions posed, before and after: `cargo test -p solidcraft-engine --lib
@@ -706,6 +942,7 @@ fn old_sweep_clearance(s: &mut Session, p: &Value) -> Result<Value> {
         (None, None) => (&x.a, &x.b).cmp(&(&y.a, &y.b)),
     });
     let reply = SweepClearance {
+        intended: Vec::new(),
         pairs_tested: pairs.len(),
         pairs,
         steps: positions.len(),
