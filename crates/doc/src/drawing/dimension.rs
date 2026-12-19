@@ -101,6 +101,7 @@ use crate::tolerance::{
 use solidcraft_feature_drawing::arc_span::{CircleArc, arcs_span_across};
 use solidcraft_feature_drawing::line_intersection::{self, Line3};
 use solidcraft_kernel::{EdgeCircle, FaceSurface, PointClass, edge_circle, face_surface};
+use solidcraft_sketch::drawing_symbols::{DEGREES, DIAMETER, RADIUS, SPHERICAL_DIAMETER, SPHERICAL_RADIUS};
 
 use crate::appearance::{face_index_at, pick_tolerance};
 pub use crate::model_ref::{
@@ -202,12 +203,12 @@ fn profiled_label(kind: LabelKind, value: f64, units: &str, decimals: u8, format
         LabelKind::Length => length(),
         LabelKind::Angle => {
             let number = NumberFormat { trailing_zeros: true, ..number };
-            format!("{}°", rounded_as_asked(value, expr::Kind::Angle, "deg", decimals, value.to_degrees(), number))
+            format!("{}{DEGREES}", rounded_as_asked(value, expr::Kind::Angle, "deg", decimals, value.to_degrees(), number))
         }
-        LabelKind::Radius => format!("R{}", length()),
-        LabelKind::Diameter => format!("{DIAMETER_SIGN}{}", length()),
-        LabelKind::SphericalRadius => format!("SR{}", length()),
-        LabelKind::SphericalDiameter => format!("S{DIAMETER_SIGN}{}", length()),
+        LabelKind::Radius => format!("{RADIUS}{}", length()),
+        LabelKind::Diameter => format!("{DIAMETER}{}", length()),
+        LabelKind::SphericalRadius => format!("{SPHERICAL_RADIUS}{}", length()),
+        LabelKind::SphericalDiameter => format!("{SPHERICAL_DIAMETER}{}", length()),
     }
 }
 
@@ -299,9 +300,6 @@ pub const MAX_CHAIN_POINTS: usize = 64;
 pub const MAX_MODEL_NAME_BYTES: usize = 256;
 /// The most targets a set of dimensions from one origin measures.
 pub const MAX_SET_TARGETS: usize = 64;
-/// What a diameter's number follows: Ø (U+00D8), as tolerance texts write it. The diameter sign
-/// U+2300 isn't in the bundled fonts, so it would print as a missing glyph.
-pub(crate) const DIAMETER_SIGN: &str = "Ø";
 
 /// A tolerance or ISO 286 fit code on a single dimension (#26390): the one type sketch dimensions,
 /// model annotations and drawing dimensions share (RFC 0025, §4.3), saved as drawings always saved it.
@@ -3181,10 +3179,10 @@ fn label_of(kind: &DimensionKind) -> Option<LabelKind> {
 fn label_prefix(kind: LabelKind) -> &'static str {
     match kind {
         LabelKind::Length | LabelKind::Angle => "",
-        LabelKind::Radius => "R",
-        LabelKind::Diameter => DIAMETER_SIGN,
-        LabelKind::SphericalRadius => "SR",
-        LabelKind::SphericalDiameter => "SØ",
+        LabelKind::Radius => RADIUS,
+        LabelKind::Diameter => DIAMETER,
+        LabelKind::SphericalRadius => SPHERICAL_RADIUS,
+        LabelKind::SphericalDiameter => SPHERICAL_DIAMETER,
     }
 }
 
@@ -3251,7 +3249,7 @@ fn resolve_display(
     let expr_kind = if is_angle { expr::Kind::Angle } else { expr::Kind::Length };
     let display_scale = if is_angle { 180.0 / PI } else { unit_scale(units).0 };
     let prefix = label_prefix(kind);
-    let suffix = if is_angle { "°" } else { "" };
+    let suffix = if is_angle { DEGREES } else { "" };
     let wrap_override = |core: &str| match d.override_text.as_deref() {
         Some(tpl) => text_shown(tpl, Some(core)),
         None => core.to_string(),
