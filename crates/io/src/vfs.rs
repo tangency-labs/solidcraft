@@ -1564,6 +1564,28 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// A font in an installed-font folder outside the agent's folders is read without counting as
+    /// a refused path, so a plugin's run is not ended over a read that was allowed; a font
+    /// outside both counts once (#25682).
+    #[test]
+    fn an_installed_font_outside_the_scope_is_not_a_refused_path() {
+        let root = std::env::temp_dir().join(format!("solidcraft-vfs-font-count-{}", std::process::id()));
+        let (scope, fonts, other) = (root.join("scope"), root.join("fonts"), root.join("other"));
+        for dir in [&scope, &fonts, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("a.ttf"), b"font").unwrap();
+        }
+        let font = |dir: &std::path::Path| dir.join("a.ttf").to_string_lossy().into_owned();
+        super::scoped(Some(super::PathScope::new([scope.clone()])), || {
+            let before = super::refused_paths();
+            assert!(super::check_font_path(&font(&fonts), vec![fonts.clone()]).is_ok());
+            assert_eq!(super::refused_paths(), before, "an installed font is no refusal");
+            assert!(super::check_font_path(&font(&other), vec![fonts.clone()]).is_err());
+            assert_eq!(super::refused_paths(), before + 1, "a refused font counts once");
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// A design's link to a network location not allowed is never resolved to see whether it is
     /// an open design (Edit in Place asks that before the "network location" question), nor the
     /// file a file command moves or trashes (#27594).
