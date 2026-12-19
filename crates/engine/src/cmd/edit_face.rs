@@ -50,7 +50,7 @@ pub static COMMANDS: &[CommandSpec] = &[
          net or held by a lock. → the feature's result, plus body, face, face_name, degree {u,v}, count {u,v} \
          and largest_move_mm",
         ),
-    CommandSpec::new("form.edit_face", "Edit Face in Form Mode", crate::checked!("form.edit_face", open_in_form))
+    CommandSpec::new("form.edit_face", "Convert to Freeform", crate::checked!("form.edit_face", open_in_form))
         .begins_edit()
         .noundo()
         .doc_only()
