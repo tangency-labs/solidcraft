@@ -100,25 +100,49 @@ impl Outline {
             let s = self.start;
             self.line(s);
         }
-        if self.replacements.is_empty() {
-            return;
-        }
-        let mut original = self.loops.clone();
-        for &(loop_index, index, [p0, p1, p2, p3]) in &self.replacements {
-            if let Some(seg) = original.get_mut(loop_index).and_then(|l| l.get_mut(index)) {
-                *seg = Seg2::Cubic { p0, p1, p2, p3 };
+        if !self.replacements.is_empty() {
+            let mut original = self.loops.clone();
+            for &(loop_index, index, [p0, p1, p2, p3]) in &self.replacements {
+                if let Some(seg) = original.get_mut(loop_index).and_then(|l| l.get_mut(index)) {
+                    *seg = Seg2::Cubic { p0, p1, p2, p3 };
+                }
             }
-        }
-        for &(loop_index, index, points) in &self.replacements {
-            let others: Vec<_> = original.iter().enumerate().filter(|(i, _)| *i != loop_index).map(|(_, l)| l.clone()).collect();
-            if !solidcraft_geom::cubic_cleanup_chord(points, self.noise, &others)
-                && let Some(seg) = self.loops.get_mut(loop_index).and_then(|l| l.get_mut(index))
-            {
-                let [p0, p1, p2, p3] = points;
-                *seg = Seg2::Cubic { p0, p1, p2, p3 };
+            for &(loop_index, index, points) in &self.replacements {
+                let others: Vec<_> = original.iter().enumerate().filter(|(i, _)| *i != loop_index).map(|(_, l)| l.clone()).collect();
+                if !solidcraft_geom::cubic_cleanup_chord(points, self.noise, &others)
+                    && let Some(seg) = self.loops.get_mut(loop_index).and_then(|l| l.get_mut(index))
+                {
+                    let [p0, p1, p2, p3] = points;
+                    *seg = Seg2::Cubic { p0, p1, p2, p3 };
+                }
             }
+            self.replacements.clear();
         }
-        self.replacements.clear();
+        let original = self.loops.clone();
+        for (index, contour) in self.loops.iter_mut().enumerate() {
+            let mut others: Vec<_> = original.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, l)| l.clone()).collect();
+            let count = contour.len();
+            let mut cleaned = Vec::new();
+            for (at, segment) in contour.iter().enumerate() {
+                // A corner may not reach the rest of its own contour either; the two segments
+                // beside the cubic meet it at its ends.
+                let replacement = if let Seg2::Cubic { p0, p1, p2, p3 } = *segment {
+                    let beside = [at, (at + 1) % count, (at + count - 1) % count];
+                    others.push(contour.iter().enumerate().filter(|(i, _)| !beside.contains(i)).map(|(_, s)| *s).collect());
+                    let corners = solidcraft_geom::cubic_cleanup_corners([p0, p1, p2, p3], self.noise, &others);
+                    others.pop();
+                    corners
+                } else {
+                    None
+                };
+                if let Some(replacement) = replacement {
+                    cleaned.extend(replacement);
+                } else {
+                    cleaned.push(*segment);
+                }
+            }
+            *contour = cleaned;
+        }
     }
     fn cubic(&mut self, c1: Vec2, c2: Vec2, to: Vec2) {
         let (a, b) = (self.cur, to);
@@ -1590,6 +1614,74 @@ mod tests {
             map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
         };
         ob.cubic(points[1], points[2], points[3]);
+        assert_eq!(ob.loops[0][0], Seg2::Cubic { p0: points[0], p1: points[1], p2: points[2], p3: points[3] });
+    }
+
+    #[test]
+    fn ordinary_text_keeps_byte_identical_outlines_after_curvature_cleanup() {
+        let data = crate::fonts::font_data(None).unwrap();
+        let metrics = TextMetrics::new(&data, &TextStyle::default()).unwrap();
+        for letter in "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789".chars() {
+            let build = |noise| {
+                let mut ob = Outline {
+                    replacements: Vec::new(),
+                    loops: Vec::new(),
+                    start: Vec2::ZERO,
+                    cur: Vec2::ZERO,
+                    noise,
+                    map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+                };
+                metrics.face.outline_glyph(metrics.face.glyph_index(letter).unwrap(), &mut ob);
+                ob.finish();
+                serde_json::to_vec(&ob.loops).unwrap()
+            };
+            assert_eq!(build(0.0), build(metrics.cap / 500.0), "{letter}");
+        }
+    }
+
+    #[test]
+    fn a_synthetic_text_arch_gets_a_sharp_corner_and_extrudes() {
+        // Independent synthetic outline: no font data is used here.
+        for scale in [1.0, 4.0, 16.0] {
+            let mut ob = Outline {
+                replacements: Vec::new(),
+                loops: vec![vec![]],
+                start: Vec2::ZERO,
+                cur: Vec2::ZERO,
+                noise: 12.0 * scale / 500.0,
+                map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+            };
+            ob.cubic(Vec2::new(12.0, 12.0) * scale, Vec2::new(0.02, 12.0) * scale, Vec2::new(12.0, 0.0) * scale);
+            ob.line(Vec2::ZERO);
+            ob.finish();
+            assert_eq!(ob.loops[0].iter().filter(|s| matches!(s, Seg2::Line { .. })).count(), 3);
+            let region =
+                solidcraft_kernel::api::record::Region2 { outer: solidcraft_kernel::api::record::Loop2 { segs: ob.loops[0].clone() }, holes: vec![] };
+            let body = solidcraft_kernel::extrude_planar_regions(&solidcraft_kernel::api::record::Plane::XY, &[region], 0.0, 19.05).unwrap();
+            assert!(solidcraft_kernel::failing_check(&body).unwrap().passed());
+        }
+    }
+
+    /// The arch is y = 36 t (1 - t), highest at t = 1/2: (6.0075, 9). A spike of the same contour
+    /// rises inside it to 8.995. The tight stretch has to be 0.0015 wide (the box diagonal, 15, over
+    /// 10000), which the arch is only below 8.984, so the corner's box holds the spike's tip.
+    #[test]
+    fn a_tight_arch_beside_its_own_contour_keeps_its_curve() {
+        let mut ob = Outline {
+            replacements: Vec::new(),
+            loops: vec![vec![]],
+            start: Vec2::ZERO,
+            cur: Vec2::ZERO,
+            noise: 12.0 / 500.0,
+            map: Box::new(|x, y| Vec2::new(f64::from(x), f64::from(y))),
+        };
+        let points = [Vec2::ZERO, Vec2::new(12.0, 12.0), Vec2::new(0.02, 12.0), Vec2::new(12.0, 0.0)];
+        ob.cubic(points[1], points[2], points[3]);
+        for to in [Vec2::new(6.25, 0.0), Vec2::new(6.0075, 8.995), Vec2::new(5.75, 0.0), Vec2::ZERO] {
+            ob.line(to);
+        }
+        ob.finish();
+        assert_eq!(ob.loops[0].len(), 5, "nothing is replaced");
         assert_eq!(ob.loops[0][0], Seg2::Cubic { p0: points[0], p1: points[1], p2: points[2], p3: points[3] });
     }
 

@@ -1,0 +1,1 @@
+sketch: Text letters with curves tighter than the kernel's smallest radius get a sharp corner there, so a saved sketch of such text is made again.
