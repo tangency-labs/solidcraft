@@ -359,6 +359,11 @@ pub(crate) fn items(app: &SolveApp, slot: Slot) -> Vec<Item> {
         .collect()
 }
 
+/// The plugins found by the latest background discovery scan, if one has completed.
+pub(crate) fn discovered_plugins(app: &SolveApp) -> &[plugins::Plugin] {
+    app.plugin_slots.inventory.as_ref().map_or(&[], |inventory| inventory.plugins.as_slice())
+}
+
 /// The File menu's Export rows for the installed, enabled plugins' export slots (RFC 0015 §4):
 /// each slot's `plugin_id.entry` and its row label, "Export <label> (.ext)…", where the label is
 /// the slot's own or the plugin's name. From the discovered inventory: no file is read here.
@@ -527,6 +532,20 @@ pub(crate) fn wait_for_discovery(app: &mut SolveApp) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A test's harness reads plugins from a folder of its own, empty until the test fills it:
+    /// a plugin the developer has installed must not join a test's menu, ribbon or panels.
+    #[test]
+    fn a_new_harness_lists_plugins_from_its_own_empty_folder_not_the_users() {
+        let mut h = crate::scenario::Harness::new();
+        let dir = h.app.session.plugin_state.plugins_dir().unwrap();
+        assert!(dir.starts_with(&h.dir), "{} is outside the harness's folder {}", dir.display(), h.dir.display());
+        refresh(&mut h.app);
+        wait_for_discovery(&mut h.app);
+        crate::plugin_menu::ensure_listed(&mut h.app);
+        assert!(h.app.plugin_menu.listed.is_empty(), "{:?}", h.app.plugin_menu.listed.iter().map(|p| &p.id).collect::<Vec<_>>());
+        assert!(h.app.plugin_slots.items.is_empty());
+    }
 
     #[test]
     fn export_menu_names_folder_and_zip_targets_for_a_files_slot() {

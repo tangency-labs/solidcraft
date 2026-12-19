@@ -215,23 +215,28 @@ fn display_region_with_budget(region: &Region2, plane: &Plane, proj: &Proj, ppp:
     }
 }
 
-/// The display region of `region`, at the finest of [`FILL_PIXEL_ERRORS`] that fits. Every
-/// attempt's traversal is charged to `shared`; only the vertices of the one kept are.
+/// The display region of `region`, at the finest of [`FILL_PIXEL_ERRORS`] that fits. All
+/// attempts together may visit the nodes of one: each one's traversal is charged to that
+/// allowance and to `shared`, so a profile that fits at no bound costs what a single attempt
+/// may. Only the vertices of the attempt kept are charged.
 fn fill_region(region: &Region2, plane: &Plane, view: &PixelCurveView, shared: &mut SamplingBudget) -> Result<Region2, FillFailure> {
     let pieces = std::iter::once(&region.outer).chain(&region.holes).fold(0usize, |n, loop_| n.saturating_add(loop_.segs.len()));
     let cap = FILL_VERTICES.max(pieces.saturating_mul(FILL_VERTICES_PER_PIECE)).min(FILL_VERTICES_MAX);
+    let mut nodes = shared.remaining_nodes.min(cap.saturating_mul(FILL_NODES_PER_VERTEX));
     for pixel_error in FILL_PIXEL_ERRORS {
-        let mut budget = SamplingBudget::new(shared.remaining_vertices.min(cap), shared.remaining_nodes.min(cap * FILL_NODES_PER_VERTEX));
+        let mut budget = SamplingBudget::new(shared.remaining_vertices.min(cap), nodes);
         let initial = budget.clone();
         let attempt = sample_region(region, plane, view, pixel_error, &mut budget);
-        shared.remaining_nodes = shared.remaining_nodes.saturating_sub(initial.remaining_nodes.saturating_sub(budget.remaining_nodes));
+        let visited = initial.remaining_nodes.saturating_sub(budget.remaining_nodes);
+        nodes = nodes.saturating_sub(visited);
+        shared.remaining_nodes = shared.remaining_nodes.saturating_sub(visited);
         match attempt {
             Ok(display) => {
                 shared.remaining_vertices =
                     shared.remaining_vertices.saturating_sub(initial.remaining_vertices.saturating_sub(budget.remaining_vertices));
                 return Ok(display);
             }
-            Err(FillFailure::Budget) if shared.remaining_nodes > 0 => {}
+            Err(FillFailure::Budget) if nodes > 0 => {}
             Err(failure) => return Err(failure),
         }
     }
@@ -250,6 +255,11 @@ fn sample_region(
     let mut boundary = |loop_: &Loop2| -> Result<Loop2, FillFailure> {
         let mut points: Vec<Vec2> = Vec::new();
         for segment in &loop_.segs {
+            // A piece that continues the loop starts at the vertex the piece before kept, but its
+            // first chord is charged both ends: it is lent that vertex, so it fits wherever the
+            // vertices it adds do.
+            let lent = usize::from(!points.is_empty());
+            budget.remaining_vertices = budget.remaining_vertices.saturating_add(lent);
             let sampled = sample_segment_unclipped_within(segment, plane, view, budget, pixel_error);
             match sampled.quality {
                 SamplingQuality::Complete => {}
@@ -269,9 +279,13 @@ fn sample_region(
                     points.push(point);
                 }
             }
-            // Each piece is charged its first vertex, the end of the piece before it: only the
-            // vertices kept count, so a profile of many short splines is not charged twice.
-            budget.remaining_vertices += sampled.vertex_count.saturating_sub(points.len() - before);
+            // Only the vertices kept count, so a profile of many short splines is not charged
+            // twice for each joint; the loan is paid back from the joint the sampler charged.
+            let refund = sampled.vertex_count.saturating_sub(points.len() - before);
+            let Some(left) = budget.remaining_vertices.saturating_add(refund).checked_sub(lent) else {
+                return Err(FillFailure::Budget);
+            };
+            budget.remaining_vertices = left;
         }
         let closed = points.first().zip(points.last()).is_some_and(|(first, last)| first.dist(*last) <= 1e-8);
         if points.len() < 3 || !closed {
@@ -328,13 +342,17 @@ pub fn boundary_parts(loop_: &Loop2, plane: &Plane, proj: &Proj, ppp: f32) -> Ve
 /// back empty, neither drawn nor pickable, while their points still showed.
 struct SketchBudget {
     sampling: SamplingBudget,
+    /// What its profile fills may take of `sampling`. The fills are sampled before the curves
+    /// when the scene is cached, and when one is picked: without a share of their own, fills too
+    /// large to draw could use it all, and the curves came back empty, not drawn nor pickable.
+    fills: SamplingBudget,
     curves: usize,
     profiles: usize,
 }
 
 impl Default for SketchBudget {
     fn default() -> Self {
-        Self { sampling: SamplingBudget::new(131_072, 1_048_576), curves: 0, profiles: 0 }
+        Self { sampling: SamplingBudget::new(131_072, 1_048_576), fills: SamplingBudget::new(65_536, 524_288), curves: 0, profiles: 0 }
     }
 }
 
@@ -348,7 +366,24 @@ impl SketchBudget {
     }
 
     fn room_for_profile(&self) -> bool {
-        self.profiles < SKETCH_PROFILES && self.sampling_left()
+        self.profiles < SKETCH_PROFILES && self.sampling_left() && self.fills.remaining_vertices > 0 && self.fills.remaining_nodes > 0
+    }
+
+    /// `region`'s display region, charged to both `sampling` and `fills`.
+    fn fill(&mut self, region: &Region2, plane: &Plane, proj: &Proj, ppp: f32) -> Option<Region2> {
+        let mut share = SamplingBudget::new(
+            self.sampling.remaining_vertices.min(self.fills.remaining_vertices),
+            self.sampling.remaining_nodes.min(self.fills.remaining_nodes),
+        );
+        let initial = share.clone();
+        let display = display_region_with_budget(region, plane, proj, ppp, &mut share);
+        let vertices = initial.remaining_vertices.saturating_sub(share.remaining_vertices);
+        let nodes = initial.remaining_nodes.saturating_sub(share.remaining_nodes);
+        for pool in [&mut self.sampling, &mut self.fills] {
+            pool.remaining_vertices = pool.remaining_vertices.saturating_sub(vertices);
+            pool.remaining_nodes = pool.remaining_nodes.saturating_sub(nodes);
+        }
+        display
     }
 }
 
@@ -388,7 +423,7 @@ impl Uncached {
             return None;
         }
         self.0.profiles += 1;
-        display_region_with_budget(region, plane, proj, ppp, &mut self.0.sampling)
+        self.0.fill(region, plane, proj, ppp)
     }
 }
 
@@ -506,12 +541,8 @@ impl DisplayCache {
         if !budget.room_for_profile() || self.profiles.len() >= CACHED_PROFILES {
             return Arc::new(None);
         }
-        let region = Arc::new(
-            state
-                .sketch(sketch)
-                .and_then(|ss| ss.profiles.get(index))
-                .and_then(|profile| display_region_with_budget(&profile.region, plane, proj, ppp, &mut budget.sampling)),
-        );
+        let region =
+            Arc::new(state.sketch(sketch).and_then(|ss| ss.profiles.get(index)).and_then(|profile| budget.fill(&profile.region, plane, proj, ppp)));
         budget.profiles += 1;
         self.profiles.insert(key, region.clone());
         region

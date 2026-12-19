@@ -41,6 +41,7 @@ version = "0.1.0"
 dependencies = [
  "cad-mesh",
  "cad-values",
+ "libm",
  "serde",
  "solidcore-numerics",
 ]
@@ -443,6 +444,7 @@ dependencies = [
  "solidcore-blend",
  "solidcore-deform",
  "solidcore-develop",
+ "solidcore-faceted",
  "solidcore-forms",
  "solidcore-hlr",
  "solidcore-kernel",
@@ -461,6 +463,7 @@ dependencies = [
  "serde_json",
  "solidcore-kernel",
  "solidcore-sweep",
+ "solidcore-weld-values",
 ]
 
 [[package]]
@@ -501,6 +504,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "solidcore-faceted"
+version = "1.0.1"
+dependencies = [
+ "cad-geom",
+ "solidcore-kernel",
+ "thiserror",
+]
+
+[[package]]
 name = "solidcore-failure"
 version = "0.1.0"
 
@@ -528,11 +540,14 @@ version = "1.0.1"
 dependencies = [
  "cad-geom",
  "cad-refusals",
+ "cad-values",
  "rayon",
  "serde",
  "serde_json",
  "solidcore-failure",
  "solidcore-nurbs",
+ "solidcore-par",
+ "solidcore-weld-values",
  "spade",
  "thiserror",
 ]
@@ -548,6 +563,7 @@ dependencies = [
 name = "solidcore-meshfit"
 version = "1.0.1"
 dependencies = [
+ "solidcore-faceted",
  "solidcore-kernel",
  "spade",
 ]
@@ -560,7 +576,11 @@ version = "0.1.0"
 name = "solidcore-nurbs"
 version = "0.1.0"
 dependencies = [
+ "cad-geom",
+ "cad-values",
  "solidcore-numerics",
+ "solidcore-par",
+ "thiserror",
 ]
 
 [[package]]
@@ -587,7 +607,12 @@ dependencies = [
  "solidcore-failure",
  "solidcore-nurbs",
  "solidcore-record",
+ "solidcore-weld-values",
 ]
+
+[[package]]
+name = "solidcore-par"
+version = "0.1.0"
 
 [[package]]
 name = "solidcore-record"
@@ -604,6 +629,7 @@ dependencies = [
 name = "solidcore-ssi"
 version = "0.1.0"
 dependencies = [
+ "cad-geom",
  "solidcore",
 ]
 
@@ -629,6 +655,7 @@ dependencies = [
 name = "solidcore-sweep"
 version = "1.0.1"
 dependencies = [
+ "cad-geom",
  "solidcore-kernel",
 ]
 
@@ -645,6 +672,7 @@ dependencies = [
  "solidcore",
  "solidcore-convert",
  "solidcore-ops",
+ "solidcore-par",
  "solidcore-record",
  "spade",
  "thiserror",
@@ -656,6 +684,10 @@ version = "1.0.1"
 dependencies = [
  "solidcore-kernel",
 ]
+
+[[package]]
+name = "solidcore-weld-values"
+version = "0.1.0"
 
 [[package]]
 name = "spade"
