@@ -3316,6 +3316,27 @@ fn check_design_name(cmd: &str, path: &str) -> Result<()> {
     Err(bad(cmd, format!("{path}: a .{ext} file opens as {kind}, not as a design; save the design as .{}{export}", solidcraft_io::DESIGN_EXT)))
 }
 
+/// The folder a save of `path` would write into when it is gone, else `None`. A design path that
+/// is a link is followed to where the write lands, so a link into a deleted folder is named
+/// too; only a folder the system reports as not found counts, never one it refuses to show
+/// (a permission error is left to the write's own error). A scoped save is refused first by
+/// `vfs::check`, which names the folder (#33816).
+#[cfg(not(target_arch = "wasm32"))]
+fn missing_save_folder(path: &str) -> Option<String> {
+    let given = std::path::Path::new(path);
+    let mut target = given.to_path_buf();
+    if std::fs::symlink_metadata(given).is_ok_and(|m| m.file_type().is_symlink())
+        && let Ok(link) = std::fs::read_link(given)
+    {
+        target = if link.is_absolute() { link } else { given.parent().map_or(link.clone(), |parent| parent.join(&link)) };
+    }
+    let folder = target.parent().filter(|p| !p.as_os_str().is_empty())?;
+    match std::fs::metadata(folder) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => folder.to_str().map(str::to_string),
+        _ => None,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn write(
     s: &mut Session,
@@ -3340,9 +3361,7 @@ fn write(
     // A folder that is gone (a scratch folder the system cleared, a drive taken away) is named,
     // rather than answered with the bare operating-system error of the write (#33816).
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(folder) = std::path::Path::new(path).parent().and_then(|p| p.to_str()).filter(|p| !p.is_empty())
-        && !solidcraft_io::vfs::exists(folder)
-    {
+    if let Some(folder) = missing_save_folder(path) {
         return Err(bad(cmd, &format!("the folder {folder} no longer exists: give another `path` (file.save_as), or create the folder")));
     }
     check_plugin_data_destination(s, path, true)?;
@@ -7026,6 +7045,22 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let error = s.execute("file.save", &json!({})).unwrap_err().to_string();
         assert!(error.contains("no longer exists"), "{error}");
+    }
+
+    /// A design path that is a link into a deleted folder names that folder too, and a folder
+    /// that exists is no reason to refuse (#33816).
+    #[cfg(unix)]
+    #[test]
+    fn a_save_through_a_link_into_a_deleted_folder_names_the_target_folder() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-save-link-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("kept")).unwrap();
+        let link = dir.join("kept/part.sc");
+        std::os::unix::fs::symlink(dir.join("gone/part.sc"), &link).unwrap();
+        let folder = missing_save_folder(&link.to_string_lossy());
+        assert_eq!(folder.as_deref(), dir.join("gone").to_str());
+        assert_eq!(missing_save_folder(&dir.join("kept/other.sc").to_string_lossy()), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// An agent that opened a board can read the models of KiCad's 3D library, which lie outside
