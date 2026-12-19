@@ -285,15 +285,22 @@ fn add_pieces(sk: &mut Sketch, segs: &[Seg2], start: Option<usize>, end: Option<
     Ok(made)
 }
 
-/// Trim (`remove`) or break a free-form curve at the crossings around `at`.
-pub(super) fn trim_or_break(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, cmd: &str) -> Result<Value> {
-    modify(sk, ci, at, remove, None, cmd)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PieceAction {
+    Break,
+    Delete,
+    Construction,
+}
+
+/// Trim or break a free-form curve at the crossings around `at`.
+pub(super) fn trim_or_break(sk: &mut Sketch, ci: usize, at: Vec2, action: PieceAction, cmd: &str) -> Result<Value> {
+    modify(sk, ci, at, action, None, cmd)
 }
 
 /// Break at explicit positions, projected onto the exact curve. Closed curves can be opened
 /// at one point; open curves require interior positions.
 pub(super) fn break_at_points(sk: &mut Sketch, ci: usize, points: &[Vec2], cmd: &str) -> Result<Value> {
-    modify(sk, ci, Vec2::ZERO, false, Some(points), cmd)
+    modify(sk, ci, Vec2::ZERO, PieceAction::Break, Some(points), cmd)
 }
 
 fn trim_cuts(sk: &Sketch, ci: usize, geo: &Geometry, closed: bool, cmd: &str) -> Result<Vec<Boundary>> {
@@ -436,14 +443,14 @@ impl FreeformTrim {
     }
 }
 
-fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[Vec2]>, cmd: &str) -> Result<Value> {
+fn modify(sk: &mut Sketch, ci: usize, at: Vec2, action: PieceAction, points: Option<&[Vec2]>, cmd: &str) -> Result<Value> {
     let geo = Geometry::new(sk, ci, cmd)?;
     if geo.limit() == 0.0 {
         return Err(bad(cmd, "the curve has no shape"));
     }
     let n = geo.limit();
     let closed = geo.closed(sk, ci);
-    let mut removed_interval = None;
+    let mut picked_interval = None;
     let cs: Vec<Boundary> = if let Some(points) = points {
         // A cut on a point held on the curve (a Divide Curve point) ends both pieces on that
         // point, as the same cut given `at` does (#30180). A held point the curve cannot place,
@@ -480,17 +487,27 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
     } else {
         let cuts = trim_cuts(sk, ci, &geo, closed, cmd)?;
         let (pair, interval) = picked(&cuts, geo.project(at, cmd)?.0, closed, n);
-        removed_interval = remove.then_some(interval);
+        picked_interval = (action != PieceAction::Break).then_some(interval);
         let mut pair: Vec<_> = pair.into_iter().flatten().collect();
         pair.sort_by(|a, b| a.parameter.total_cmp(&b.parameter));
         pair
     };
     if cs.is_empty() {
-        if remove {
-            sk.remove_curves(&[ci]);
-            return Ok(json!({"deleted": true}));
+        match action {
+            PieceAction::Break => return Err(bad(cmd, "nothing to break at there")),
+            PieceAction::Delete => {
+                sk.remove_curves(&[ci]);
+                return Ok(json!({"deleted": true}));
+            }
+            PieceAction::Construction => {
+                let curve = sk.curves.get_mut(ci).ok_or_else(|| bad(cmd, "curve"))?;
+                curve.construction = true;
+                return Ok(json!({"curves": [&curve.id]}));
+            }
         }
-        return Err(bad(cmd, "nothing to break at there"));
+    }
+    if action != PieceAction::Break {
+        super::sketch_modify::loosen_along(sk, ci);
     }
     let curve = sk.curves.get(ci).ok_or_else(|| bad(cmd, "curve"))?;
     let ends = curve.kind.ends();
@@ -526,9 +543,11 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
     let mut made = Vec::new();
     for pair in bounds.windows(2) {
         let [(a, start), (b, end)] = pair else { continue };
-        if removed_interval.is_some_and(|(from, _)| from == *a) {
+        let picked = picked_interval.is_some_and(|(from, _)| from == *a);
+        if picked && action == PieceAction::Delete {
             continue;
         }
+        let construction = construction || (picked && action == PieceAction::Construction);
         match &geo {
             Geometry::Rational(curve) => made.push(sketch_rational::add_interval(sk, curve, [*a, *b], *start, *end, construction, cmd)?),
             Geometry::Spans(segs) => {
@@ -575,8 +594,8 @@ fn modify(sk: &mut Sketch, ci: usize, at: Vec2, remove: bool, points: Option<&[V
         held.retain(|p, _| !belongs.contains(p));
     }
     let ids: Vec<String> = made.iter().filter_map(|c| sk.curves.get(*c).map(|c| c.id.clone())).collect();
-    // The removed piece, for previews (`sketch.trim.path`).
-    let removed = removed_interval.map(|(a, b)| geo.path(a, b, cmd)).transpose()?.unwrap_or_default();
+    // The picked piece, for previews (`sketch.trim.path`).
+    let removed = picked_interval.map(|(a, b)| geo.path(a, b, cmd)).transpose()?.unwrap_or_default();
     let removed: Vec<[f64; 2]> = removed.into_iter().map(|q| [q.x, q.y]).collect();
     sk.remove_curves(&[ci]);
     Ok(json!({"curves": ids, "removed": removed}))

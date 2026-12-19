@@ -385,7 +385,7 @@ fn image_tool_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 
-/// The creation family of the tool that is running, and the exact variant it is running, when
+/// The family of the tool that is running, and the exact variant it is running, when
 /// that family has more than one mode to switch between.
 ///
 /// Family membership comes from the declared table in `sketch_families`, never from the shape of
@@ -726,7 +726,11 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
                     .map(|spec| crate::ui_kit::ToolChoice {
                         key: spec.id,
                         icon: spec.icon,
-                        label: app.tr_command(spec.id, spec.label),
+                        label: match spec.id {
+                            "sketch.trim" => tr!("sketch.trim.delete_tip"),
+                            "sketch.trim.construction" => tr!("sketch.trim.construction_tip"),
+                            _ => app.tr_command(spec.id, spec.label),
+                        },
                         enabled: spec.info(&app.session).enabled,
                     })
                     .collect();

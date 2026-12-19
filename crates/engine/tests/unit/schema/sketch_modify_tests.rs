@@ -47,8 +47,8 @@ fn assert_strict_keeps_todays_errors(cases: &[(&str, Value)]) {
 
 #[test]
 fn schemas_and_the_key_check_agree() {
-    assert_keys(input_schema_for::<TrimParams>(), &["at", "curve", "sketch"]);
-    assert_keys(input_schema_for::<TrimPathParams>(), &["dry_run", "points", "sketch"]);
+    assert_keys(input_schema_for::<TrimParams>(), &["at", "construction", "curve", "sketch"]);
+    assert_keys(input_schema_for::<TrimPathParams>(), &["construction", "dry_run", "points", "sketch"]);
     assert_keys(input_schema_for::<BreakParams>(), &["at", "curve", "points", "sketch"]);
     assert_keys(input_schema_for::<ExtendParams>(), &["at", "curve", "curves", "sketch"]);
     assert_keys(input_schema_for::<FilletParams>(), &["a", "at", "b", "end", "point", "points", "radius", "sketch"]);

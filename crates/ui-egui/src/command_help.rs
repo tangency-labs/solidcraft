@@ -341,6 +341,7 @@ pub const DOCUMENTED: &[&str] = &[
     "sketch.text",
     "sketch.transform",
     "sketch.trim",
+    "sketch.trim.construction",
     "solid.align",
     "solid.boundary_fill",
     "solid.bounding_solid",

@@ -7145,6 +7145,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // Sketch curves: the active sketch's own before projected and other sketches' ones, then
     // nearest (the active sketch wins ties).
     let mut bestc = Near::new(all).keeping(scope);
+    let trim_to_construction = active_tool.is_some_and(|t| t.cmd == "sketch.trim.construction");
     // When the active dialog input wants straight sketch lines rather than arbitrary curves
     // (Direction, Direction 2, Mirror line, Bend Line, ...), keep the nearest straight curve too
     // so an adjacent arc or spline cannot hide a straight line under the pointer (#25647).
@@ -7159,7 +7160,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let tier = |own: bool| u8::from(!(active && own));
         // Trim / Extend / Break edit free curves; projected edges under the same click should
         // yield so a drawn rectangle on a face is not refused as projected geometry (#8979).
-        let trim_prefers_free = active_tool.is_some_and(|t| matches!(t.cmd, "sketch.trim" | "sketch.extend" | "sketch.break"));
+        let trim_prefers_free =
+            active_tool.is_some_and(|t| crate::sketch_families::is_trim(t.cmd) || matches!(t.cmd, "sketch.extend" | "sketch.break"));
         // Line-only constraint tools prefer straight lines (including spline tangent handles) over
         // curved geometry under the same click, while lone circles still wake their centre (#25717).
         let line_only = active_tool.is_some_and(|t| {
@@ -7177,6 +7179,9 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             if active { shown_spline_handles(active_tool, &ss.sketch, &s.selection) } else { selected_spline_handles(&ss.sketch, &s.selection) };
         let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
         for (i, c) in ss.sketch.curves.iter().enumerate() {
+            if trim_to_construction && (c.construction || c.infinite) {
+                continue;
+            }
             let selected_handle = c.spline_handle_of.as_ref().is_some_and(|parent| selected_splines.contains(parent));
             if !shown.get(i).copied().unwrap_or(false) && !selected_handle {
                 continue;
@@ -7218,7 +7223,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             }
         }
         // 3D sketch curves (paths for sweeps and pipes).
-        for w in ss.sketch.wires.iter().filter(|wire| wire.ink_diameter.is_none()) {
+        for w in ss.sketch.wires.iter().filter(|wire| !trim_to_construction && wire.ink_diameter.is_none()) {
             let straight = w.fit.len() == 2;
             let tier = (tier(w.link.is_none()), u8::from(line_only && !straight));
             let pts: Vec<(Pos2, Vec3)> = w.pts.iter().filter_map(|q| proj.to_screen(*q).map(|sp| (sp, *q))).collect();
@@ -7381,7 +7386,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let wireframe = app.ui.visual_style == 2;
     let hidden_edges = app.preferences.select_hidden_edges;
     let visible = |p: Vec3, slack: f64| kept(p) && (through || wireframe || hidden_from.is_none_or(|t| (p - o).dot(d) <= t + slack));
-    if !crate::render_workspace::active(app) && !app.ui.pick_off.iter().any(|x| x == "sketch" || x == "sketch_curves") {
+    if !trim_to_construction && !crate::render_workspace::active(app) && !app.ui.pick_off.iter().any(|x| x == "sketch" || x == "sketch_curves") {
         let visible = |point| visible(point, slack);
         if all {
             let ink = crate::brush_3d::nearby_inks(app, &st, proj, pos, 4.0, visible);
@@ -12777,8 +12782,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         }
         // Trim also trims by press and drag across the pieces to remove (its own release handling,
         // so not a click that moved on the way below).
-        if app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.trim")
+        if app.tool.as_ref().is_some_and(|t| crate::sketch_families::is_trim(t.cmd))
             && !held
+            && !app.viewport.touch.owned()
             && primary_nav.is_none()
             && mode.is_none()
             && resp.drag_started_by(egui::PointerButton::Primary)

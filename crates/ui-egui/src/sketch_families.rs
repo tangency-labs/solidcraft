@@ -1,4 +1,4 @@
-//! Sketch creation families and the active part's last interactive variant.
+//! Sketch tool families and their last interactive variants.
 
 use std::collections::BTreeMap;
 
@@ -9,6 +9,7 @@ pub struct Family {
     pub commands: &'static [&'static str],
 }
 
+/// Families grouped under Sketch › Create.
 pub const FAMILIES: &[Family] = &[
     Family {
         label: "Construction Line",
@@ -61,8 +62,15 @@ pub const FAMILIES: &[Family] = &[
     Family { label: "Spline", commands: &["sketch.spline.fit_point", "sketch.spline.control_point", "sketch.spline.control_point_5"] },
 ];
 
+/// Trim belongs to Sketch › Modify and shares the creation tools' variant selection.
+pub const TRIM: Family = Family { label: "Trim", commands: &["sketch.trim", "sketch.trim.construction"] };
+
+pub fn is_trim(id: &str) -> bool {
+    TRIM.commands.contains(&id)
+}
+
 pub fn family(id: &str) -> Option<&'static Family> {
-    FAMILIES.iter().find(|f| f.commands.contains(&id))
+    FAMILIES.iter().chain([&TRIM]).find(|f| f.commands.contains(&id))
 }
 
 /// The variant last started in each family. A user preference, so it survives new and opened
