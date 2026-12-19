@@ -4290,6 +4290,87 @@ fn a_through_hole_made_larger_is_cut_by_one_ring() {
     assert_eq!(rings, 1, "the ring's difference");
 }
 
+/// Two through holes of radius 3, 10 apart in a 40 x 30 x 8 plate, both walls moved 3 into the
+/// plate at once: radius 6, so the holes overlap and merge into one opening. The general move
+/// left the two walls crossing uncut and refused ("the results are not merged"); the two rings
+/// cut together give the plate less the union of the two discs. With `a = acos(5/6)` the discs
+/// overlap in `72 a - 10 sqrt 11`, so the union is `U = 72 (pi - a) + 10 sqrt 11` and the
+/// opening's outline `24 (pi - a)` long: `V = 8 (1200 - U)`, `A = 2 (1200 - U) + 1120 +
+/// 8 * 24 (pi - a)`. Moved 1 instead (radius 4, rings 2 apart), the rings stay apart and the
+/// walls move the general way, as before: two holes of radius 4. Moved back in (radius 2) the
+/// rings never meet either.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form's angle and root, not ops geometry
+fn two_holes_grown_until_they_merge_are_cut_by_their_rings_together() {
+    use solidcore::kernel::WorkCounters;
+    all_fixes();
+    let plate = || {
+        let mut b = make_box([0.0; 3], [40.0, 30.0, 8.0]).unwrap();
+        for x in [15.0, 25.0] {
+            let hole = make_cylinder([x, 15.0, -1.0], 3.0, 10.0).unwrap();
+            b = crate::boolean::boolean(b, hole, crate::BooleanOp::Subtract)
+                .unwrap()
+                .unwrap();
+        }
+        b
+    };
+    let walls = |b: &Body, o: &Order| {
+        [
+            through(b, o, [15.0, 18.0, 4.0]),
+            through(b, o, [25.0, 18.0, 4.0]),
+        ]
+    };
+
+    // the general move alone is refused here (its walls cross uncut), so what follows is the
+    // rings' retry, made from the body as it was before that move
+    let b = plate();
+    let o = order(&b);
+    let picked: Vec<_> = walls(&b, &o).iter().map(|&i| o.faces[i]).collect();
+    let general = session::with_body("probe", &b, |k, kb| {
+        let mut exec = solidcore::offset::offset_faces::OffsetFacesExecutive::new();
+        Ok(exec.offset_faces(k, kb, &picked, -3.0).is_err())
+    })
+    .unwrap();
+    assert!(general, "the general move of the two walls is refused");
+    let b = plate();
+    let o = order(&b);
+    let (moved, rings) = session::counted(WorkCounters::cylinder_rings, || {
+        offset_faces(&b, &o, &walls(&b, &o), -3.0)
+    });
+    moved.unwrap_or_else(|e| panic!("{e:?}"));
+    assert_eq!(rings, 2, "both rings cut");
+    let a = det::acos(5.0 / 6.0);
+    let union = 72.0 * (PI - a) + 10.0 * 11f64.sqrt();
+    let want_v = 8.0 * (1200.0 - union);
+    let want_a = 2.0 * (1200.0 - union) + 1120.0 + 8.0 * 24.0 * (PI - a);
+    assert!(
+        rel(volume(&b), want_v) < 1e-9,
+        "V {} vs {want_v}",
+        volume(&b)
+    );
+    let area = b.area(1e-10).unwrap();
+    assert!(rel(area, want_a) < 1e-9, "A {area} vs {want_a}");
+    assert_eq!(b.solid_count().unwrap(), 1);
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+
+    for (d, r) in [(-1.0, 4.0), (1.0, 2.0)] {
+        let b = plate();
+        let o = order(&b);
+        let (moved, rings) = session::counted(WorkCounters::cylinder_rings, || {
+            offset_faces(&b, &o, &walls(&b, &o), d)
+        });
+        moved.unwrap_or_else(|e| panic!("{d}: {e:?}"));
+        assert_eq!(rings, 0, "{d}: rings apart, the general move");
+        let want = 8.0 * (1200.0 - 2.0 * PI * r * r);
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "{d}: V {} vs {want}",
+            volume(&b)
+        );
+    }
+}
+
 /// A blind hole, its floor a plane square to its axis: the ring runs from the floor to the top,
 /// and the floor shrinks with the wall. A boss, its outward normal away from its axis, turned
 /// from a block 20 high (so its top is the block's own plane): moved out it grows by a ring
@@ -18321,6 +18402,150 @@ fn an_extruded_rounded_square_with_a_chamfered_rim_keeps_mains_shell() {
         (volume - 134_854.397_528_940_08).abs() <= 1e-9 * volume,
         "volume {volume}"
     );
+}
+
+/// #34110: offsetting the outer revolved quadratic Bezier face `(2,0)-(4,2)-(2,4)` (revolved a
+/// full turn about `y`, closed by lines through `(1,4)` and `(1,0)`) inward by `-0.25` must
+/// extend the offset surface past the original Bezier's `t = 0` and `t = 1` ends to meet the
+/// `y = 0` and `y = 4` planar caps instead of failing with "the operation did nothing".
+///
+/// Closed-form volume oracle:
+/// - Base curve: `x(t) = 2 + 4 t (1 - t)`, `y(t) = 4 t` (`t in [0, 1]`),
+///   `V_0 = pi * integral_0^4 ((2 + y - y^2 / 4)^2 - 1) dy = 24.8 * pi`.
+/// - Parallel offset at signed outward distance `d`:
+///   `X(t) = x(t) + d / sqrt(1 + (2 t - 1)^2)`,
+///   `Y(t) = 4 t + d * (2 t - 1) / sqrt(1 + (2 t - 1)^2)`.
+///   - For `d > 0`, `Y(0) < 0` and `Y(1) > 4`, so the offset trims inside `[0, 1]` at
+///     `Y(t_lo) = 0` and `Y(t_hi) = 4`, giving `V(d) = pi * integral_{t_lo}^{t_hi} (X^2 - 1) dY/dt dt`.
+///   - For `d < 0`, `Y(0) > 0` and `Y(1) < 4`, so the offset executive extends the offset
+///     surface past `t = 0` and `t = 1` with `Continuity::Ruled` (tangent-continuous ruled
+///     extension, `solidcore/docs/definitions-and-certificates.md` §6.1), forming two C1-tangent
+///     conical frustums down to `y = 0` and up to `y = 4` (`59.780173...`, within `0.0102 mm^3`
+///     of natural parabolic continuation `59.769971...`).
+#[test]
+#[allow(clippy::disallowed_methods)] // independent closed-form volume oracle, not ops computing geometry
+fn issue_34110_inward_offset_of_revolved_bezier_profile_extends_to_caps() {
+    use crate::pick;
+    use crate::sweep::{revolve, Curve};
+    use std::f64::consts::{PI, TAU};
+
+    all_fixes();
+
+    let exact_volume = |d: f64| -> f64 {
+        let eval = |t: f64| -> (f64, f64, f64, f64) {
+            let u = 2.0 * t - 1.0;
+            let s = (1.0 + u * u).sqrt();
+            let s3 = s * s * s;
+            let x = 2.0 + 4.0 * t * (1.0 - t) + d / s;
+            let y = 4.0 * t + d * u / s;
+            let dx_dt = (4.0 - 8.0 * t) - 2.0 * d * u / s3;
+            let dy_dt = 4.0 + 2.0 * d / s3;
+            (x, y, dx_dt, dy_dt)
+        };
+        let simpson = |a: f64, b: f64, n: usize| -> f64 {
+            let h = (b - a) / n as f64;
+            let mut sum = 0.0;
+            for i in 0..=n {
+                let t = a + i as f64 * h;
+                let (x, _, _, dy_dt) = eval(t);
+                let w = if i == 0 || i == n {
+                    1.0
+                } else if i % 2 == 1 {
+                    4.0
+                } else {
+                    2.0
+                };
+                sum += w * (x * x - 1.0) * dy_dt;
+            }
+            PI * sum * h / 3.0
+        };
+        if d > 0.0 {
+            let solve_y = |y_target: f64, mut t: f64| -> f64 {
+                for _ in 0..40 {
+                    let (_, y, _, dy_dt) = eval(t);
+                    t -= (y - y_target) / dy_dt;
+                }
+                t
+            };
+            let t0 = solve_y(0.0, 0.0);
+            let t1 = solve_y(4.0, 1.0);
+            let s1 = simpson(t0, t1, 500);
+            let s2 = simpson(t0, t1, 1000);
+            assert!(
+                (s1 - s2).abs() < 1e-8,
+                "oracle did not converge: {s1} vs {s2}"
+            );
+            s2
+        } else {
+            let s1 = simpson(0.0, 1.0, 500);
+            let s2 = simpson(0.0, 1.0, 1000);
+            assert!(
+                (s1 - s2).abs() < 1e-8,
+                "oracle did not converge: {s1} vs {s2}"
+            );
+            let (x0, y0, dx0, dy0) = eval(0.0);
+            let x_cap = x0 - (dx0 / dy0) * y0;
+            let v_cap = PI * y0 * ((x_cap * x_cap + x_cap * x0 + x0 * x0) / 3.0 - 1.0);
+            s2 + 2.0 * v_cap
+        }
+    };
+
+    let make_body = || {
+        let profile = vec![
+            Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [2.0, 0.0, 0.0, 1.0],
+                    [4.0, 2.0, 0.0, 1.0],
+                    [2.0, 4.0, 0.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            },
+            Curve::Line {
+                start: [2.0, 4.0, 0.0],
+                end: [1.0, 4.0, 0.0],
+            },
+            Curve::Line {
+                start: [1.0, 4.0, 0.0],
+                end: [1.0, 0.0, 0.0],
+            },
+            Curve::Line {
+                start: [1.0, 0.0, 0.0],
+                end: [2.0, 0.0, 0.0],
+            },
+        ];
+        revolve(&profile, [0.0, 0.0, 0.0], [0.0, 1.0, 0.0], TAU, true).unwrap()
+    };
+
+    let base = make_body();
+    let v0 = base.volume(1e-9).unwrap();
+    let exact_v0 = 24.8 * PI;
+    assert!(
+        (v0 - exact_v0).abs() < 1e-6,
+        "base volume {v0:.9} vs exact {exact_v0:.9}"
+    );
+
+    for d in [-0.25_f64, 0.25_f64] {
+        let body = make_body();
+        let o = order(&body);
+        let picked = pick::faces(&body, &[[3.0, 2.0, 0.0]], 1e-4)
+            .unwrap()
+            .unwrap();
+        assert_eq!(picked.len(), 1, "d={d}: expected one face at (3,2,0)");
+        let face_idx = picked[0];
+        offset_faces(&body, &o, &[face_idx], d)
+            .unwrap_or_else(|e| panic!("offset_faces d={d} failed: {e:?}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "d={d}: invalid body: {report:?}");
+        assert_eq!(body.solid_count().unwrap(), 1, "d={d}: expected 1 solid");
+        let got = body.volume(1e-7).unwrap();
+        let want = exact_volume(d);
+        assert!(
+            (got - want).abs() < 1e-4,
+            "d={d}: volume {got:.9} vs exact {want:.9} (diff {:.3e})",
+            (got - want).abs()
+        );
+    }
 }
 
 /// tangency-labs/solidcraft#34111: a closed shell of a 30x20x10 block whose front top edge has a
