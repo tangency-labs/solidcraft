@@ -1732,7 +1732,7 @@ fn region_is_void(b: &Brep, region: RegionId) -> Result<i32> {
 
 /// `SmRegion::SetList(shell)` (`SmOwningTopology::SetList`, a header inline): makes
 /// `shell` the head of the region's circular shell list (a rotation of the typed list).
-fn region_set_list(b: &mut Brep, region: RegionId, shell: ShellId) -> Result<()> {
+pub(crate) fn region_set_list(b: &mut Brep, region: RegionId, shell: ShellId) -> Result<()> {
     let shells = &mut b.region_mut(region)?.shells;
     let at = shells
         .iter()
