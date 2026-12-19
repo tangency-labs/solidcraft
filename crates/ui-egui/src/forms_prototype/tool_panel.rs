@@ -1258,6 +1258,22 @@ pub(super) fn cancel(app: &mut SolveApp) {
     }
 }
 
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Tests: wait for the open tool's preview (see [`super::wait_for_workers`]).
+pub(super) fn wait_for_worker(app: &mut SolveApp) {
+    if let Some(pending) = app.forms_prototype.tool_panel.as_mut().and_then(|state| state.pending.as_mut()) {
+        super::wait_for_answer(&mut pending.done);
+    }
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// A preview is in flight from the moment its request changes: while it waits out the typing pause or
+/// for the command worker (`desired` ahead of `applied`, not refused) as well as once it runs.
+pub(super) fn in_flight(app: &SolveApp) -> bool {
+    app.forms_prototype.tool_panel.as_ref().is_some_and(|state| {
+        let refused = state.failed.as_ref().is_some_and(|(given, _)| state.desired.as_ref() == Some(given));
+        state.pending.is_some() || (state.desired.is_some() && state.desired != state.applied && !refused)
+    })
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1919,35 +1935,26 @@ mod tests {
         h.app.home.open = false;
         h.app.run("solid.box", json!({"corner":[30,0,0],"length":10,"width":10,"height":10,"body_name":"Support","operation":"new"})).unwrap();
         h.app.run("form.prototype.create", json!({"primitive":"box","segments":[2,1,1],"levels":0})).unwrap();
-        h.frames(5);
+        crate::forms_prototype::settle(&mut h);
         let pick = |h: &mut Harness| {
             // Since the Form is edited in the main view (#33352), a context rebuild or preview can
-            // still be landing and move the panel's rows: click only once the button holds still.
-            for _ in 0..400 {
-                let before = crate::scenario::handle_at("forms_mirror_pick_face");
-                h.frames(1);
-                let idle = h.app.forms_prototype.tool_panel.as_ref().is_some_and(|t| t.pending.is_none())
-                    && !live_cad::busy(&h.app)
-                    && !context::busy(&h.app);
-                if idle && before.is_some() && crate::scenario::handle_at("forms_mirror_pick_face") == before {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
+            // still be landing and move the panel's rows: click only once the Form's workers have
+            // answered and the panel holds still.
+            crate::forms_prototype::settle(h);
             let p = crate::scenario::handle_at("forms_mirror_pick_face").unwrap();
             h.call("ui.click", json!({"x":p.x,"y":p.y}));
-            h.frames(3);
+            crate::forms_prototype::settle(h);
         };
         let plane = |h: &mut Harness, plane: usize| {
             h.app.forms_prototype.tool_panel.as_mut().unwrap().mirror.as_mut().unwrap().plane = plane;
-            h.frames(3);
+            crate::forms_prototype::settle(h);
         };
         let picking = |h: &Harness| h.app.forms_prototype.tool_panel.as_ref().unwrap().picking_support;
         h.app.run("form.prototype.isolate", json!({"isolated":true})).unwrap();
-        h.frames(3);
+        crate::forms_prototype::settle(&mut h);
         assert!(context::isolated(&h.app));
         start(&mut h.app, Mode::MakeSymmetric);
-        h.frames(3);
+        crate::forms_prototype::settle(&mut h);
         // The Form's own planes, a named plane and a face not being picked read no hidden body.
         for choice in [0, 3, 4] {
             plane(&mut h, choice);
@@ -1965,11 +1972,11 @@ mod tests {
         pick(&mut h);
         assert!(!context::isolated(&h.app));
         cancel(&mut h.app);
-        h.frames(3);
+        crate::forms_prototype::settle(&mut h);
         assert!(context::isolated(&h.app));
         // With the design shown, neither the tool nor its pick rebuilds what is drawn around the Form.
         h.app.run("form.prototype.isolate", json!({"isolated":false})).unwrap();
-        h.frames(3);
+        crate::forms_prototype::settle(&mut h);
         let shown = context::key(&h.app);
         start(&mut h.app, Mode::MakeSymmetric);
         plane(&mut h, 4);
