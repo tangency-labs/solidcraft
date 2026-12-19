@@ -68,6 +68,9 @@ pub struct Refs {
     /// Where `kept` put the hole when they were last read: a move of the placement away from
     /// it sets their values to the new place (#34880 review).
     kept_at: Option<Vec3>,
+    /// The design's revision when `kept_at` was found: under a later one (a parameter of an
+    /// offset changed) an unmoved placement goes where `kept` put the hole now (#34880 review).
+    kept_revision: u64,
 }
 
 /// The circle frame found for Reference 1 (none when it is not a circle), and what it was found
@@ -693,14 +696,32 @@ fn datum_place(
 
 /// The kept references measured again from the placement, when it moved away from where they put
 /// the hole: the origin's offset, or each axis's and edge's distance, as numbers. Unmoved, they
-/// keep their expressions.
+/// keep their expressions, and once the design changed (a parameter they name) the placement
+/// goes where they put the hole now, which is where OK puts it (#34880 review).
 fn keep_up(s: &Session, d: &mut Dialog) {
     let Some(p) = place(d) else { return };
     let Some(refs) = refs(d) else { return };
-    if d.editing.is_none() || refs.kept.is_empty() || refs.kept_at.is_some_and(|q| (q - p).length() <= 1e-9) {
+    if d.editing.is_none() || refs.kept.is_empty() {
+        return;
+    }
+    let unmoved = refs.kept_at.is_some_and(|q| (q - p).length() <= 1e-9);
+    if unmoved && refs.kept_revision == s.revision {
         return;
     }
     let Some(dir) = direction(s, d, p) else { return };
+    if unmoved {
+        let kept = refs.kept.clone();
+        let names = vec![String::new(); kept.len()];
+        let now = datum_place(s, p, dir, &kept, &names, datum_world(s, component_of(s, d), &kept).as_ref());
+        if let Some(q) = now {
+            set_place(d, q);
+        }
+        if let Some(refs) = refs_mut(d) {
+            refs.kept_at = now.or(Some(p));
+            refs.kept_revision = s.revision;
+        }
+        return;
+    }
     let st = crate::open_meshing::session_world(s);
     let mut kept = refs.kept.clone();
     let names = vec![String::new(); kept.len()];
@@ -724,6 +745,7 @@ fn keep_up(s: &Session, d: &mut Dialog) {
     if let Some(refs) = refs_mut(d) {
         refs.kept = kept;
         refs.kept_at = Some(p);
+        refs.kept_revision = s.revision;
     }
 }
 
@@ -781,6 +803,7 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, component: u64, references: &
         if let Some(refs) = refs_mut(d) {
             refs.kept = kept;
             refs.kept_at = now.or(at);
+            refs.kept_revision = s.revision;
         }
         return;
     }

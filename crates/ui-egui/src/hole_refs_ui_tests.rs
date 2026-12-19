@@ -592,6 +592,30 @@ fn a_round_edge_puts_the_hole_on_its_centre() {
     }
 }
 
+/// #34880 review: a parameter changed while a hole on the origin is being edited moves the
+/// placement with it. A hole placed `P`, 5 from the origin with `P` = 5 mm is opened for editing,
+/// and `P` is set to 15 mm meanwhile: the placement goes to (15, 5), where the hole's references
+/// put it now. Before the fix the marker stayed at (5, 5) while the references said `P`. (OK
+/// itself is refused after a change of the design during the edit, as on `main`.)
+#[test]
+fn a_parameter_changed_during_an_edit_moves_the_holes_placement() {
+    let mut h = plate();
+    h.app.run("parameters.add", json!({"name": "P", "expression": "5", "unit": "mm"})).unwrap();
+    h.app
+        .run("solid.hole", json!({"position": [5, 5, 10], "diameter": 2, "depth": 4, "references": [{"origin": true, "offset": ["P", 5]}]}))
+        .unwrap();
+    h.settle();
+    let f = h.app.session.doc.features.last().unwrap().clone();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": f.id}})).unwrap();
+    h.frames(4);
+    let p = place(&h);
+    assert!((p.x - 5.0).abs() < 1e-6 && (p.y - 5.0).abs() < 1e-6, "opened at (5, 5): {p:?}");
+    h.app.run("parameters.change", json!({"name": "P", "expression": "15"})).unwrap();
+    h.frames(4);
+    let p = place(&h);
+    assert!((p.x - 15.0).abs() < 1e-6 && (p.y - 5.0).abs() < 1e-6, "the placement follows P: {p:?}");
+}
+
 /// #34880 review: an edge selected before Edit Feature does not replace a hole's saved origin
 /// reference. Edit Feature fills the Reference inputs from the selection, and OK sends a picked
 /// edge in place of the saved references. A hole 5, 5 from the origin, opened with the plate's

@@ -396,6 +396,36 @@ fn a_mirrored_cylinder_whose_reference_edge_is_filleted_away_still_copies() {
     assert!((min_x(&s, &copy) - 27.0).abs() < 1e-6, "{copy} at {}", min_x(&s, &copy));
 }
 
+/// #34880 review: a hole saved before the direction was kept (`mirror_outward`), drawn leaving
+/// the plate's top and so mirrored down into it, placed from two edges, then patterned after a
+/// Move that turns the plate 120 degrees about X. The copy drills as much as the hole does: the
+/// mirror into the face is decided with the drawn direction carried by the Move, in the frame of
+/// the turned face it is tested against. Tested uncarried against the turned face, the drawn
+/// direction entered it, was kept, and the copy drilled out of the plate, taking nothing away.
+#[test]
+fn a_legacy_hole_patterned_after_a_turn_drills_into_the_plate() {
+    let mut s = Session::default();
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+    run(&mut s, "solid.box", json!({"corner": [-50, -50, 0], "length": 100, "width": 100, "height": 10, "body_name": "Plate"}));
+    let full = volume(&mut s);
+    run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [20, 0, 10], "direction": [0, 0, 1], "mirror_outward": true, "diameter": 5, "depth": 4,
+               "references": [{"edge": [50, 0, 10], "distance": 30}, {"edge": [0, -50, 10], "distance": 50}]}),
+    );
+    let hole = s.doc.features.last().map(|f| f.name.clone()).unwrap();
+    let one = full - volume(&mut s);
+    assert!(one > 50.0, "the hole drills the plate: {one}");
+    run(&mut s, "solid.move", json!({"bodies": ["Plate"], "axis": [1, 0, 0], "angle": "120 deg"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": [hole], "dir1": [-1, 0, 0], "count1": 2, "spacing1": 40}));
+    for f in &s.doc.features {
+        assert!(s.model.result(f.id).is_some_and(|r| r.error.is_none()), "{}: {:?}", f.name, s.model.result(f.id).map(|r| &r.error));
+    }
+    let two = full - volume(&mut s);
+    assert!((two - 2.0 * one).abs() < 1e-3 * one, "the copy drills as much as the hole: {two} taken away, {one} each");
+}
+
 /// The hole centres `inspect.holes` reports, sorted by x then y, rounded to 1e-6.
 fn hole_centres(s: &mut Session) -> Vec<[f64; 2]> {
     let report = run(s, "inspect.holes", json!({}));

@@ -504,6 +504,34 @@ fn a_recorded_feature_that_does_not_fit_is_refused_and_changes_nothing() {
 }
 
 /// #10748: `timeline.inspect` reports a feature's design variant name in `type` and display name
+/// #34880 review: a hole on the design's origin added by `timeline.add` without names (as a
+/// hand-written script has it) names no edge for its origin reference, as `solid.hole` does. The
+/// lookup by points alone took the origin's point for an edge's and named the plate's edge
+/// through it, which a later restore would read as that edge.
+#[test]
+fn a_hole_on_the_origin_added_from_a_script_names_no_edge_for_it() {
+    let plate = |s: &mut Session| {
+        run(s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0]}));
+    };
+    let mut s = Session::default();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [5, 5, 10], "diameter": 2, "depth": 4, "references": [{"origin": true, "offset": [5, 5]}]}));
+    let f = s.doc.features.last().unwrap();
+    assert!(f.edge_names.iter().all(String::is_empty), "solid.hole names none: {:?}", f.edge_names);
+    let mut def = serde_json::to_value(f).unwrap();
+    def.as_object_mut().unwrap().remove("edge_names");
+    let mut t = Session::default();
+    plate(&mut t);
+    run(&mut t, "timeline.add", json!({"feature": def}));
+    let g = t.doc.features.last().unwrap();
+    assert!(
+        matches!(&g.kind, solidcraft_doc::FeatureKind::Hole { references, .. } if references.len() == 1 && references[0].datum.is_some()),
+        "{:?}",
+        g.kind
+    );
+    assert!(g.edge_names.iter().all(String::is_empty), "the origin is no edge: {:?}", g.edge_names);
+}
+
 /// in `type_name`; `timeline.add` accepts `timeline.inspect` results and inspect type names.
 #[test]
 fn timeline_add_accepts_inspect_result_and_type_names() {

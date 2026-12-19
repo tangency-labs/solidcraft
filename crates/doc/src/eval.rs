@@ -19576,9 +19576,16 @@ fn hole_spots_raw<'a>(
                 Some(before) => with_references(vals, before, f, hole_start(before, f, p, dir), dir, false, carry)?,
                 None => with_references(vals, st, f, p, dir, false, carry)?,
             };
+            // the drawn direction as the Moves since the hole carried it (`carry`), in the frame of
+            // the face it starts on now: a Move that turns the body turns that face with it
+            // (#34880 review). A spot found in the model the hole was placed in is tested against
+            // that model's face too, where the spot lies: the caller carries spot and direction
+            // on together (#34880 review)
+            let now = carry.map_or(dir, |m| crate::apply_vector(m, dir));
+            let on = placed_in.filter(|_| carry.is_none() && !hole_references(f).is_empty()).unwrap_or(st);
             Ok((
                 vec![HoleSpot { at: p, point: None }],
-                hole_dir_into_face(st, hole_start(st, f, p, dir), dir, hole_drill_scope(f), hole_mirrors_outward(f))?,
+                hole_dir_into_face(on, hole_start(on, f, p, now), now, hole_drill_scope(f), hole_mirrors_outward(f))?,
             ))
         }
     }
@@ -19624,15 +19631,21 @@ fn hole_spots_before_moves<'a>(
         for spot in &mut spots {
             spot.at = crate::apply_point(&back, spot.at);
         }
-        // the drill direction is found on the model now only where it was mirrored into the
-        // face there; else it is the drawn direction, which no Move turned (#32379 review), also
-        // for a hole saved before the direction was kept whose drawn direction meets the face
-        // (#34880 review)
-        if hole_mirrors_outward(f) && hole_dir_was_mirrored(vals, f, dir)? {
+        // a placed hole's direction comes back carried by the Moves, mirrored or not, so it is
+        // taken back with its spot (#34880 review); on sketch points or at a free position it
+        // is found on the model now only where it was mirrored into the face there, else it is
+        // the drawn direction, which no Move turned (#32379 review)
+        if hole_dir_carried(f) || (hole_mirrors_outward(f) && hole_dir_was_mirrored(vals, f, dir)?) {
             dir = crate::apply_vector(&back, dir);
         }
     }
     Ok((spots, dir))
+}
+
+/// Whether [`hole_spots_raw`] gives a hole's drill direction carried by the Moves it is given: a
+/// hole placed by position on the model (not at a free position, not on several sketch points).
+fn hole_dir_carried(f: &Feature) -> bool {
+    matches!(&f.kind, FeatureKind::Hole { points, from_position, .. } if !*from_position && !points.as_ref().is_some_and(|sp| !sp.single))
 }
 
 /// Whether `dir`, a hole's drill direction as [`hole_spots_raw`] found it, is not the direction the
