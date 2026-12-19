@@ -681,7 +681,13 @@ mod tests {
         assert_eq!(drafted_planes(&k, &top, &bottom, REACH).unwrap(), None);
         let (top, bottom) = wedge(0.4);
         assert!(drafted_planes(&k, &top, &bottom, REACH).unwrap().is_some());
+        // Test change: the thickness was refused for the 0.4 degree wedge, parallel under the old
+        // window. It answers for any pair whose planes meet in a line (the bisector is exact),
+        // and is refused for planes exactly parallel, which meet in none.
+        assert!(drafted_thickness(&k, &top, &bottom, &[Vec3::new(0.0, 0.0, 1.0)]).is_ok());
+        let (top, bottom) = wedge(0.0);
         assert!(drafted_thickness(&k, &top, &bottom, &[Vec3::new(0.0, 0.0, 1.0)]).is_err());
+        let (top, bottom) = wedge(0.4);
         let (top, bottom) = wedge(0.6);
         assert!(drafted_planes(&k, &top, &bottom, REACH).unwrap().is_some());
         // Normals the same way, or at right angles: no wall between them.
