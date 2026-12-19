@@ -717,9 +717,7 @@ fn rail_hermite(us: &[f64], ys: &[f64], i: usize, t: f64) -> Option<f64> {
     }
     let u = 1.0 - t;
     Some(
-        (1.0 + 2.0 * t) * u * u * y0
-            + t * u * u * h * m0
-            + t * t * (3.0 - 2.0 * t) * y1
+        (1.0 + 2.0 * t) * u * u * y0 + t * u * u * h * m0 + t * t * (3.0 - 2.0 * t) * y1
             - t * t * u * h * m1,
     )
 }
