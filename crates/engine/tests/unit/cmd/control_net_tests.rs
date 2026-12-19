@@ -340,23 +340,21 @@ fn a_point_on_a_curved_face_reads_the_net_of_its_own_body_not_of_a_nearer_mesh()
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"sketch": "Lens sketch", "distance": 20, "body_name": "Lens"}));
     // A point on the wall between the fit points (60, 0) and (70, 8), where the mesh cuts the
-    // curve's chord, and the wall's outward normal there.
+    // curve's chord, and the wall's outward normal there (the kernel's own).
     let (on, out, sag) = {
         let world = s.model.state();
         let b = world.body("Lens").unwrap();
         let wall = solidcraft_doc::appearance::one_face_at(b, cad_values::Vec3::new(70.0, 8.0, 10.0)).unwrap();
-        let q = [63.0, 6.0, 10.0];
-        let c = b.body.closest_to_point(&[wall], &[], q).unwrap().unwrap();
-        let n = [q[0] - c.to[0], q[1] - c.to[1], q[2] - c.to[2]];
-        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        let c = b.body.closest_to_point(&[wall], &[], [63.0, 6.0, 10.0]).unwrap().unwrap();
         let on = cad_values::Vec3::new(c.to[0], c.to[1], c.to[2]);
+        let out = b.body.face_normal_at(wall, on).unwrap().unwrap();
         let (sag, _) = solidcraft_doc::appearance::nearest_face(b, on).unwrap();
-        (on, [n[0] / len, n[1] / len, n[2] / len], sag)
+        (on, out, sag)
     };
     assert!(sag > 1e-5, "the point lies off the wall's display triangles: {sag}");
     run(&mut s, "solid.extrude", json!({"sketch": "Lens sketch", "distance": 20, "operation": "new", "body_name": "Shadow"}));
     let shift = sag / 2.0;
-    run(&mut s, "solid.move", json!({"bodies": ["Shadow"], "translate": [out[0] * shift, out[1] * shift, out[2] * shift]}));
+    run(&mut s, "solid.move", json!({"bodies": ["Shadow"], "translate": [out.x * shift, out.y * shift, out.z * shift]}));
     {
         let world = s.model.state();
         let mesh = |name: &str| solidcraft_doc::appearance::nearest_face(world.body(name).unwrap(), on).unwrap().0;
