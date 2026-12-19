@@ -1214,9 +1214,9 @@ pub fn with_body<T: Answer>(
 
 /// Keep the call's refusal visible to the session alongside the content
 /// it left. The body can become unfinished while we wait for its lock.
-struct Guarded<T>(Result<(T, crate::body::Content)>);
+struct Guarded<T, C = crate::body::Content>(Result<(T, C)>);
 
-impl<T: Answer> Answer for Guarded<T> {
+impl<T: Answer, C> Answer for Guarded<T, C> {
     fn refusal(&self) -> Option<Error> {
         match &self.0 {
             Ok((answer, _)) => answer.refusal(),
@@ -1240,6 +1240,30 @@ impl<T> Guarded<T> {
             _ => None,
         }
     }
+}
+
+/// Ordinary calls have no selection to check. A previous editor can
+/// still unwind while this call waits, so refuse under the same lock
+/// that lends the B-rep. Preserve the early exit for a known failure.
+fn run_locked<T: Answer>(
+    call: &'static str,
+    body: &Body,
+    f: impl FnOnce(&mut Kernel, crate::body::BodyGuard<'_>) -> solidcore::Result<T>,
+) -> Result<T> {
+    if body.is_poisoned() {
+        return Err(unfinished(call));
+    }
+    run_on(call, &[("brep", body)], |k| {
+        #[cfg(test)]
+        tests::poison_if_requested(body);
+        let b = body.lock();
+        if body.is_poisoned() {
+            return Ok(Guarded(Err(unfinished(call))));
+        }
+        f(k, b).map(|value| Guarded(Ok((value, ()))))
+    })?
+    .0
+    .map(|(value, ())| value)
 }
 
 /// On a stale selection, return the caller's refusal under the lock before
@@ -1322,12 +1346,8 @@ pub(crate) fn with_body_proof<T: Answer>(
         &mut crate::body::Proof,
     ) -> solidcore::Result<T>,
 ) -> Result<T> {
-    if body.is_poisoned() {
-        return Err(unfinished(call));
-    }
     let mut stale = false;
-    let r = run_on(call, &[("brep", body)], |k| {
-        let mut b = body.lock();
+    let r = run_locked(call, body, |k, mut b| {
         // (not upstream) as [`with_body`]: a retry keeps nothing on a body changed since its attempt
         let edits = b.edits();
         let found = b.content();
@@ -1395,11 +1415,7 @@ pub(crate) fn with_body_rays<T: Answer>(
         &mut Option<crate::body::RayCache>,
     ) -> solidcore::Result<T>,
 ) -> Result<T> {
-    if body.is_poisoned() {
-        return Err(unfinished(call));
-    }
-    run_on(call, &[("brep", body)], |k| {
-        let mut b = body.lock();
+    run_locked(call, body, |k, mut b| {
         let found = b.content();
         let log_before = k.blend_face_log.clone();
         let mut committed = false;
@@ -1452,11 +1468,7 @@ pub(crate) fn read_else_edit<T: Answer>(
     read: impl FnOnce(&mut Kernel, &Brep) -> solidcore::Result<Option<T>>,
     edit: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
 ) -> Result<T> {
-    if body.is_poisoned() {
-        return Err(unfinished(call));
-    }
-    run_on(call, &[("brep", body)], |k| {
-        let mut b = body.lock();
+    run_locked(call, body, |k, mut b| {
         let found = b.content();
         let mut refused = false;
         let r = catch_unwind(AssertUnwindSafe(|| match read(k, &b)? {
@@ -1540,11 +1552,7 @@ pub fn measure_body<T: Answer>(
     body: &Body,
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
 ) -> Result<T> {
-    if body.is_poisoned() {
-        return Err(unfinished(call));
-    }
-    run_on(call, &[("brep", body)], |k| {
-        let b = body.lock();
+    run_locked(call, body, |k, b| {
         let copy = catch_unwind(AssertUnwindSafe(|| brep_copy(k, &b)));
         drop(b);
         let mut copy = copy.unwrap_or_else(|p| resume_unwind(p))?;
@@ -1565,11 +1573,7 @@ pub(crate) fn measure_body_taken<T: Answer>(
     body: Body,
     f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
 ) -> Result<T> {
-    if body.is_poisoned() {
-        return Err(unfinished(call));
-    }
-    let r = run_on(call, &[("brep", &body)], |k| {
-        let mut b = body.lock();
+    let r = run_locked(call, &body, |k, mut b| {
         let r = catch_unwind(AssertUnwindSafe(|| f(k, &mut b)));
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
@@ -1589,11 +1593,7 @@ pub(crate) fn measure_body_mapped<T: Answer>(
     body: &Body,
     f: impl FnOnce(&mut Kernel, &mut Brep, &CopyBrepMap<EntityRef>) -> solidcore::Result<T>,
 ) -> Result<T> {
-    if body.is_poisoned() {
-        return Err(unfinished(call));
-    }
-    run_on(call, &[("brep", body)], |k| {
-        let b = body.lock();
+    run_locked(call, body, |k, b| {
         let copy = catch_unwind(AssertUnwindSafe(|| brep_copy_mapped(k, &b)));
         drop(b);
         let (mut copy, map) = copy.unwrap_or_else(|p| resume_unwind(p))?;

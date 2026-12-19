@@ -1090,3 +1090,41 @@ fn a_call_not_kept_takes_back_the_rings_it_counted() {
     assert_eq!(r, Ok(()));
     assert_eq!(rings, 1, "the kept call's ring");
 }
+
+// A previous guard unwinds after the call checks the body, before it
+// acquires the mutex. Reproduce the interleaving without timing a thread.
+thread_local! {
+    static PANIC_BEFORE_LOCK: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(super) fn poison_if_requested(body: &Body) {
+    if PANIC_BEFORE_LOCK.replace(false) {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let _guard = body.lock();
+            panic!("previous editor unwound");
+        }));
+    }
+}
+
+#[test]
+fn a_call_never_observes_an_unfinished_body_after_waiting() {
+    for path in ["proof", "rays", "read", "measure", "mapped", "taken"] {
+        let body = make_box([0.; 3], [1.; 3]).unwrap();
+        let visited = Cell::new(false);
+        let visit = || {
+            visited.set(true);
+            Ok(())
+        };
+        PANIC_BEFORE_LOCK.set(true);
+        let result = match path {
+            "proof" => with_body_proof(path, &body, |_, _, _, _| visit()),
+            "rays" => with_body_rays(path, &body, |_, _, _| visit()),
+            "read" => read_else_edit(path, &body, |_, _| visit().map(Some), |_, _| visit()),
+            "measure" => measure_body(path, &body, |_, _| visit()),
+            "mapped" => measure_body_mapped(path, &body, |_, _, _| visit()),
+            _ => measure_body_taken(path, body, |_, _| visit()),
+        };
+        assert!(!visited.get(), "{path}");
+        assert_eq!(result, Err(unfinished(path)));
+    }
+}
