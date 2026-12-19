@@ -392,7 +392,7 @@ fn a_net_shown_on_a_curved_wall_near_a_cap_is_still_shown_when_read_again() {
         let world = s.model.state();
         let b = world.body("Lens").unwrap();
         let by_mesh = solidcraft_doc::appearance::face_index_at(b, near);
-        let wall = solidcraft_doc::appearance::one_face_at(b, cad_values::Vec3::new(70.0, 8.0, 10.0));
+        let wall = solidcraft_doc::appearance::one_face_at(b, cad_values::Vec3::new(70.0, 8.0, 10.0)).ok();
         assert_ne!(by_mesh, wall, "by mesh distance the cap is the nearer face to {near:?}");
     }
     let r = run(&mut s, "inspect.control_net", json!({"faces": [[near.x, near.y, near.z]]}));
