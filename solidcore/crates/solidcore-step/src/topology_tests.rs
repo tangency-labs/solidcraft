@@ -5166,8 +5166,13 @@ fn offset_of_a_spline_is_its_certified_offset() {
         rows.join(",")
     );
     let ellipse = "#7=ELLIPSE('',#4,9.,4.);#8=VECTOR('',#2,1.);#11=SURFACE_OF_LINEAR_EXTRUSION('',#7,#8);";
-    for (basis, us, vs, same_parameters) in [(sheet.as_str(), (0.01, 0.99), (0.01, 0.99), true), (ellipse, (-1.0, 2.0), (0.0, 4.0), false)] {
-        for d in [2.5, -2.5] {
+    // The ellipse's minimum radius of curvature at u = 0 is b²/a = 4²/9 = 16/9 ≈ 1.778 (#33611):
+    // outward (+2.5) and inward within curvature (-1.0) are regular, while -2.5 folds and is
+    // refused (tested in issue_33611_offset_of_spline_past_curvature_is_refused).
+    for (basis, us, vs, same_parameters, ds) in
+        [(sheet.as_str(), (0.01, 0.99), (0.01, 0.99), true, [2.5, -2.5]), (ellipse, (-1.0, 2.0), (0.0, 4.0), false, [2.5, -1.0])]
+    {
+        for d in ds {
             let data = format!(
                 "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\
 {basis}#10=OFFSET_SURFACE('',#11,{},.F.);\n",
@@ -9970,6 +9975,121 @@ fn a_trimmed_torus_sector_across_its_seam_imports_closed() {
     let expected = 2.0 * angle * major * minor * (PI + 2.0) + PI * minor * minor;
     let area = body.area(1e-7).unwrap();
     assert!((area - expected).abs() < 1e-6 * expected, "{area} versus {expected}");
+}
+
+/// A STEP `OFFSET_SURFACE` of a spline or swept-spline surface must refuse offsets that fold
+/// or collapse past the base surface's radius of curvature (#33611), while continuing to accept
+/// regular offsets within curvature.
+#[test]
+fn issue_33611_offset_of_spline_past_curvature_is_refused() {
+    const TOL: f64 = 1e-6;
+    let header = "#1=CARTESIAN_POINT('',(0.,0.,0.));#2=DIRECTION('',(0.,0.,1.));#3=DIRECTION('',(1.,0.,0.));#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);";
+
+    let map_offset = |basis: &str, us: (f64, f64), vs: (f64, f64), d: f64| -> R<BSurface> {
+        let data = format!("{header}{basis}#10=OFFSET_SURFACE('',#11,{},.F.);\n", real(d));
+        let exch = parse(&data);
+        let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+        let n = 8;
+        let grid: Vec<(f64, f64)> = (0..=n)
+            .flat_map(|i| (0..=n).map(move |j| (us.0 + (us.1 - us.0) * i as f64 / n as f64, vs.0 + (vs.1 - vs.0) * j as f64 / n as f64)))
+            .collect();
+        let ext = swept::Extent { points: grid.iter().map(|&(u, v)| v3(s.point(u, v).unwrap())).collect(), seam: Vec::new(), walks: Vec::new() };
+        swept::map_surface(&s, &ext, TOL).map(|(b, _)| b)
+    };
+
+    // 1. Extruded ELLIPSE(a=9, b=4) along +z: outward normal at u=0, radius of curvature
+    // R(0) = b^2 / a = 16/9 ≈ 1.7778.
+    let ellipse = "#7=ELLIPSE('',#4,9.,4.);#8=VECTOR('',#2,1.);#11=SURFACE_OF_LINEAR_EXTRUSION('',#7,#8);";
+    // Over u in [-1, 2] (contains the apex u = 0):
+    let err_fold = map_offset(ellipse, (-1.0, 2.0), (0.0, 4.0), -2.5).unwrap_err();
+    assert!(err_fold.contains("fold") || err_fold.contains("curvature"), "d=-2.5: {err_fold}");
+    let err_collapse = map_offset(ellipse, (-1.0, 2.0), (0.0, 4.0), -16.0 / 9.0).unwrap_err();
+    assert!(err_collapse.contains("fold") || err_collapse.contains("curvature") || err_collapse.contains("regular"), "d=-16/9: {err_collapse}");
+    // Within curvature (-1.0) and outward (+2.5) must succeed.
+    assert!(matches!(map_offset(ellipse, (-1.0, 2.0), (0.0, 4.0), -1.0), Ok(BSurface::Spline { .. } | BSurface::RationalSpline { .. })));
+    assert!(matches!(map_offset(ellipse, (-1.0, 2.0), (0.0, 4.0), 2.5), Ok(BSurface::Spline { .. } | BSurface::RationalSpline { .. })));
+
+    // 2. Polynomial B-spline parabolic arch z(x) = -x^2 / 4 over x in [-1, 1], y in [0, 4]:
+    // normal is +z at x=0, minimum radius of curvature R(0) = 1 / |z''(0)| = 2.0 towards -z.
+    let arch = "#20=CARTESIAN_POINT('',(-1.,0.,-0.25));#21=CARTESIAN_POINT('',(-1.,4.,-0.25));\
+#22=CARTESIAN_POINT('',(0.,0.,0.25));#23=CARTESIAN_POINT('',(0.,4.,0.25));\
+#24=CARTESIAN_POINT('',(1.,0.,-0.25));#25=CARTESIAN_POINT('',(1.,4.,-0.25));\
+#11=B_SPLINE_SURFACE_WITH_KNOTS('',2,1,((#20,#21),(#22,#23),(#24,#25)),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);";
+    let err_arch = map_offset(arch, (0.05, 0.95), (0.05, 0.95), -2.5).unwrap_err();
+    assert!(err_arch.contains("fold") || err_arch.contains("curvature"), "arch d=-2.5: {err_arch}");
+    let err_arch_at = map_offset(arch, (0.05, 0.95), (0.05, 0.95), -2.0).unwrap_err();
+    assert!(err_arch_at.contains("fold") || err_arch_at.contains("curvature") || err_arch_at.contains("regular"), "arch d=-2.0: {err_arch_at}");
+    assert!(matches!(map_offset(arch, (0.05, 0.95), (0.05, 0.95), -1.5), Ok(BSurface::Spline { .. } | BSurface::RationalSpline { .. })));
+    assert!(matches!(map_offset(arch, (0.05, 0.95), (0.05, 0.95), 3.0), Ok(BSurface::Spline { .. } | BSurface::RationalSpline { .. })));
+
+    // Same parabola restricted away from the apex to x in [1, 2]:
+    // minimum radius of curvature is R(1) = 2 * (1 + 1/4)^(3/2) = 5*sqrt(5)/4 ≈ 2.795.
+    let flank = "#20=CARTESIAN_POINT('',(1.,0.,-0.25));#21=CARTESIAN_POINT('',(1.,4.,-0.25));\
+#22=CARTESIAN_POINT('',(1.5,0.,-0.5));#23=CARTESIAN_POINT('',(1.5,4.,-0.5));\
+#24=CARTESIAN_POINT('',(2.,0.,-1.));#25=CARTESIAN_POINT('',(2.,4.,-1.));\
+#11=B_SPLINE_SURFACE_WITH_KNOTS('',2,1,((#20,#21),(#22,#23),(#24,#25)),.UNSPECIFIED.,.F.,.F.,.F.,(3,3),(2,2),(0.,1.),(0.,1.),.UNSPECIFIED.);";
+    assert!(matches!(map_offset(flank, (0.05, 0.95), (0.05, 0.95), -2.5), Ok(BSurface::Spline { .. } | BSurface::RationalSpline { .. })));
+    let err_flank = map_offset(flank, (0.05, 0.95), (0.05, 0.95), -3.0).unwrap_err();
+    assert!(err_flank.contains("fold") || err_flank.contains("curvature"), "flank d=-3.0: {err_flank}");
+
+    // 3. Regular offset whose regularity proof is inconclusive (`NotCertified` with no collapse)
+    // must still import via main's certified-fit offset path, not be refused.
+    // Non-degenerate rational Bezier equatorial ellipsoid patch (a = 2.0, c = 2.001, theta in
+    // [0, pi/2], phi in [-pi/4, pi/4]): differs from a sphere by 1e-3 (1000x TOL) so canonical()
+    // keeps it as a rational spline and routes it through spline_offset(). Everywhere on the patch,
+    // both principal radii of curvature exceed 1.9995. At d = -1.999 (well clear of 1.9995 - TOL),
+    // the offset is strictly regular (`least_wall > |d| + TOL`), yet Q stays ~1e-7 across the
+    // whole 2D patch and spends `certify_regular`'s patch budget (`NotCertified`). STEP import
+    // must still build the certified offset spline just as on main.
+    {
+        use solidcore::nurbs::math::CPoint;
+        use solidcore::nurbs::srf_basic::Surface as Nurb;
+        use solidcore::offset::construction::sheets::{Regularity, certify_regular, least_wall};
+
+        let d_tight = -1.999;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let (a, c) = (2.0, 2.001);
+        let u_arc = [(1.0, 0.0, 1.0), (1.0, 1.0, w), (0.0, 1.0, 1.0)];
+        let v_arc = [(w, -w, 1.0), (std::f64::consts::SQRT_2, 0.0, w), (w, w, 1.0)];
+        let net: Vec<Vec<CPoint>> = u_arc
+            .iter()
+            .map(|&(ux, uy, uw)| {
+                v_arc
+                    .iter()
+                    .map(|&(vr, vz, vw)| {
+                        let wt = uw * vw;
+                        CPoint::new(a * vr * ux * wt, a * vr * uy * wt, c * vz * wt, wt)
+                    })
+                    .collect()
+            })
+            .collect();
+        let ku = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let kv = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let patch = Nurb::new(net, 2, 2, ku, kv).unwrap();
+        let k = solidcore::kernel::Kernel::default();
+        assert_eq!(certify_regular(&k, &patch, d_tight, None).unwrap(), Regularity::NotCertified);
+        let wall = least_wall(&patch, d_tight, None).unwrap();
+        assert!(wall.is_some_and(|m| m > d_tight.abs() + TOL), "wall={wall:?}");
+
+        let mut pts = String::new();
+        let mut idx = 20;
+        for &(ux, uy, _) in &u_arc {
+            for &(vr, vz, _) in &v_arc {
+                pts.push_str(&format!("#{idx}=CARTESIAN_POINT('',({},{},{}));", real(a * vr * ux), real(a * vr * uy), real(c * vz)));
+                idx += 1;
+            }
+        }
+        let ellipsoid_patch = format!(
+            "{pts}#11=(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,((#20,#21,#22),(#23,#24,#25),(#26,#27,#28)),.UNSPECIFIED.,.F.,.F.,.F.)\
+             B_SPLINE_SURFACE_WITH_KNOTS((3,3),(3,3),(0.,1.),(0.,1.),.UNSPECIFIED.)\
+             GEOMETRIC_REPRESENTATION_ITEM()\
+             RATIONAL_B_SPLINE_SURFACE(((1.,{w},1.),({w},0.5,{w}),(1.,{w},1.)))\
+             REPRESENTATION_ITEM('')SURFACE());",
+            w = real(w),
+        );
+        let mapped = map_offset(&ellipsoid_patch, (0.05, 0.95), (0.05, 0.95), d_tight).unwrap();
+        assert!(matches!(mapped, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "ellipsoid patch offset: {mapped:?}");
+    }
 }
 
 /// STEP `RECTANGULAR_TRIMMED_SURFACE` flips its basis normal iff `usense != vsense`
