@@ -1120,6 +1120,12 @@ fn sub_topology(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>) -> Result<bool> {
         let ok = edge::edge(k, b, cx, e, pre_edges.remove(&e))?;
         if !ok || cx.rep.array.as_ref().map_or(0, |a| a.len()) > before_reports {
             crate::geom::check_memo::mark_edge_dirty(k, e);
+            // (not upstream) nor are the faces its uses lie on proved clean: the edge's uses test
+            // their trims, and a face kept clean is given no trims by the next check that finds it
+            // lacking them (`give_face_trims`), so those tests would not run there again
+            for f in crate::topology::edge::faces(b, e, None)? {
+                crate::geom::check_memo::mark_face_geometry_dirty(k, f);
+            }
         }
         rtn &= ok;
     }
