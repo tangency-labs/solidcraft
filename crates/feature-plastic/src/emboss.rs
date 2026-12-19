@@ -24,6 +24,7 @@ mod strip;
 mod wall;
 
 use cad_geom::det::DetMath;
+use cad_geom::rational_piece::polynomial_bounds;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel::Body;
 use solidcraft_kernel::api::forms as form;
@@ -2718,22 +2719,6 @@ fn across_bounds(seg: &Seg2) -> Option<[f64; 4]> {
     }
 }
 
-/// [`derivative_bounds`] of the polynomial Bézier with control points `p`.
-fn polynomial_bounds(p: &[Vec2]) -> [f64; 4] {
-    let mut out = [0.0; 4];
-    let mut diffs: Vec<Vec2> = p.to_vec();
-    let mut factor = 1.0;
-    for slot in &mut out {
-        let degree = diffs.len().saturating_sub(1);
-        if degree == 0 {
-            break;
-        }
-        factor *= degree as f64;
-        diffs = diffs.windows(2).map(|w| w[1] - w[0]).collect();
-        *slot = factor * diffs.iter().map(|d| d.len()).fold(0.0, f64::max);
-    }
-    out
-}
 
 /// How many even spans a cubic Hermite fit of the wrap of a segment needs to stay within `room`
 /// of it, from the segment's [`derivative_bounds`] `b`, those of its first coordinate alone
