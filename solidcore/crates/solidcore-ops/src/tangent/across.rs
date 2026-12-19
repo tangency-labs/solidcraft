@@ -345,5 +345,7 @@ fn offset_across_faces_legs(
 }
 
 #[cfg(test)]
+// The tests' closed forms (sin, cos, the hole's distance); ops itself computes none.
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)] // test helpers
+#[allow(clippy::disallowed_methods)]
 mod tests;
