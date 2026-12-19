@@ -60,6 +60,16 @@ pub fn read(doc: &Document, id: u64) -> Result<&Sketch> {
     Ok(doc.sketch(id)?)
 }
 
+/// The stored sketch on either receiver, without solving. Use for comparing authored settings.
+pub(super) fn read_stored<'a>(s: &'a Session, p: &Value, cmd: &str) -> Result<&'a Sketch> {
+    if s.sheet_sketching() {
+        let entry = sheet_target(s, p, cmd)?;
+        let record = s.drawing(cmd)?.sheet_sketch(entry.sketch).ok_or_else(|| bad(cmd, "the edited sheet sketch no longer exists"))?;
+        return Ok(&record.sketch);
+    }
+    read(&s.doc, target(s, p, cmd)?)
+}
+
 /// Read the selected sketch for a command that needs an owned preflight before editing.
 /// Sheet identities are resolved against the open Drawing, never the model feature ids;
 /// resolving paper expressions and solving here does not publish either document.
@@ -68,7 +78,7 @@ pub(super) fn read_for_command(s: &Session, p: &Value, cmd: &str) -> Result<Sket
         let entry = sheet_target(s, p, cmd)?;
         return Ok(s.drawing(cmd)?.solve_sheet_sketch(&s.doc, entry.sketch)?.sketch);
     }
-    Ok(read(&s.doc, target(s, p, cmd)?)?.clone())
+    Ok(read_stored(s, p, cmd)?.clone())
 }
 
 /// Keep `sk` as sketch `id`.
@@ -149,6 +159,7 @@ pub(super) fn edit_sheet<T>(
     let mut source = (*design).clone();
     let guard = super::sketch_group::GroupGuard::new(&candidate);
     let out = change(&mut candidate, &mut source)?;
+    candidate.prune_polygons();
     if let Some(guard) = &guard {
         guard.check(&candidate, cmd)?;
     }

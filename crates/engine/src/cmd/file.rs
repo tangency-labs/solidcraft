@@ -3059,6 +3059,7 @@ fn opened_design(
             s.doc
                 .load_warnings
                 .iter()
+                .chain(&s.doc.read_notes)
                 .cloned()
                 .chain(s.doc.plugin_data.warnings())
                 .chain(linked)

@@ -693,3 +693,78 @@ fn control_channel_ui_key_enter_confirms_sketch_line() {
         "must have length 20 constraint"
     );
 }
+
+/// The sides of the polygon the placing tool drew.
+fn drawn_sides(h: &Harness) -> usize {
+    let state = h.app.session.world_state().unwrap();
+    let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+    sketch.curves.iter().filter(|c| !c.construction).count()
+}
+
+#[test]
+fn a_palette_side_count_edited_after_a_typed_one_is_the_count_drawn() {
+    for (typed, enter_in_palette, expected) in [("8", false, 8), ("6", true, 6)] {
+        let mut h = start("sketch.polygon.inscribed");
+        h.step(&json!({"key":"Tab"})).unwrap();
+        type_value(&mut h, "5");
+        h.step(&json!({"widget":"Sides","near":"Sides"})).unwrap();
+        type_value(&mut h, typed);
+        if enter_in_palette {
+            enter(&mut h);
+        }
+        h.step(&json!({"click":{"world":[20,0,0]}})).unwrap();
+        assert_eq!(drawn_sides(&h), expected, "palette {typed}");
+    }
+}
+
+#[test]
+fn a_side_count_typed_after_a_palette_one_is_the_count_drawn() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.step(&json!({"start":"sketch.polygon.inscribed"})).unwrap();
+    h.step(&json!({"widget":"Sides","near":"Sides"})).unwrap();
+    type_value(&mut h, "8");
+    h.step(&json!({"click":{"world":[0,0,0]}})).unwrap();
+    h.step(&json!({"move":{"world":[20,0,0]}})).unwrap();
+    h.step(&json!({"key":"Tab"})).unwrap();
+    type_value(&mut h, "5");
+    enter(&mut h);
+    assert_eq!(drawn_sides(&h), 5);
+}
+
+#[test]
+fn the_polygon_editor_keeps_the_turn_a_corner_drag_gave() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.step(&json!({"call":"ui.view","params":{"view":"top"}})).unwrap();
+    let out = h.app.run("sketch.polygon.inscribed", json!({"center":[0,0],"radius":10,"sides":6,"angle":0,"connect":false})).unwrap();
+    let side = out["curves"][0].as_str().unwrap().to_owned();
+    let angle = 20.0_f64.to_radians();
+    let to = [10.0 * angle.det_cos(), 10.0 * angle.det_sin()];
+    h.app.run("sketch.drag", json!({"entity":format!("{side}.start"),"from":[10,0],"to":to})).unwrap();
+    h.app.run("sketch.drag_end", json!({})).unwrap();
+    let shape = |h: &Harness| {
+        let state = h.app.session.world_state().unwrap();
+        let sketch = &state.sketch(h.app.session.active_sketch.unwrap()).unwrap().sketch;
+        let polygon = sketch.polygons.first().unwrap();
+        let curve = |id: &str| sketch.curves[sketch.curve_index(id).unwrap()].kind.clone();
+        let CurveKind::Line { a, .. } = curve(&polygon.curves[0]) else { panic!("side") };
+        let CurveKind::Circle { c, r } = curve(&polygon.support_circle) else { panic!("support circle") };
+        (sketch.points[a].pos - sketch.points[c].pos, sketch.points[c].pos, r, polygon.sides)
+    };
+    let (first, centre, radius, _) = shape(&h);
+    assert!(first.angle() > 0.3, "the drag turned the polygon: {first:?}");
+    h.step(&json!({"frames":2})).unwrap();
+    h.step(&json!({"click":{"handle":"sketch:polygon-badge:polygon1"},"double":true})).unwrap();
+    let dialog = format!("{:?}", h.app.dialog.as_ref().unwrap());
+    let shown: f64 = dialog.split("rotation: \"").nth(1).unwrap().split(" deg").next().unwrap().parse().unwrap();
+    assert!((shown.to_radians() - first.angle()).abs() < 1e-9, "the editor shows the current turn: {shown}");
+    h.step(&json!({"click":{"handle":"dialog:sketch.polygon.sides"}})).unwrap();
+    type_value(&mut h, "8");
+    enter(&mut h);
+    assert!(h.app.dialog.is_none());
+    let (after, after_centre, after_radius, sides) = shape(&h);
+    assert_eq!(sides, 8);
+    assert!((after.angle() - first.angle()).abs() < 1e-9, "{after:?} {first:?}");
+    assert!(after_centre.dist(centre) < 1e-9 && (after_radius - radius).abs() < 1e-9);
+}
