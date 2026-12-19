@@ -1978,8 +1978,8 @@ mod tests {
         for end in [450.0, 449.0] {
             let cone = Cone::new_cylinder_bounded(
                 Vec3::ZERO,
-                Vec3::Z,
                 Vec3::X,
+                Vec3::Y,
                 4.0,
                 90.0,
                 end,
@@ -1989,8 +1989,11 @@ mod tests {
                 false,
             );
             for gap in [5e-6, 1e-7, 1e-8] {
-                // x = gap on a radius-four circle gives an angle just below
-                // 90 degrees. Only the full turn contains that generator.
+                // The radial frame is (X, Y), with axis Z. On a radius-four
+                // circle, x = gap gives theta = 90 - asin(gap / 4) degrees.
+                // At gap = 5e-6 this is about 89.99992838 degrees: outside
+                // [90, 449], even modulo 360, but inside the full turn.
+                // The smaller gaps are also outside by more than 3.6e-8 degrees.
                 let direction = Vec3::new(gap, sqrt(16.0 - gap * gap), 0.0);
                 assert_eq!(
                     angle_in_sweep(&cone, Vec3::Z, direction, 3.6e-8).unwrap(),
