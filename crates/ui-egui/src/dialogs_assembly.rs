@@ -202,6 +202,9 @@ pub enum Asm {
         /// The listed pair chosen to mark intended or unmark (#32248), and why, as typed.
         pick: usize,
         reason: String,
+        /// The design the result is for: a result for a design since changed (undo, a script)
+        /// is dropped, so its Mark intended and Unmark never act on pairs it no longer lists.
+        design: std::sync::Weak<solidcraft_engine::doc::Document>,
     },
     /// Socket Reach (#21884): a socket's space about a picked circular edge, and the parts in it.
     SocketReach {
@@ -564,6 +567,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
                 check: None,
                 pick: 0,
                 reason: String::new(),
+                design: std::sync::Weak::new(),
             },
             vec![SelInput::new("Bodies (all if none)", BODIES, true)],
         ),
@@ -2452,7 +2456,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
         Asm::Coupling(f) => enter |= crate::dialogs_coupling::rows(app, host, f, inputs),
         Asm::Cam(f) => enter |= crate::dialogs_coupling::cam::rows(app, host, f, inputs),
         Asm::Constrain(f) => enter |= crate::dialogs_constrain::rows(app, host, f, inputs, active),
-        Asm::Interference { result, overlaps, of, clearance, check, pick, reason } => {
+        Asm::Interference { result, overlaps, of, clearance, check, pick, reason, design } => {
             let picked: Vec<Sel> = inputs.first().map(|i| i.items.clone()).unwrap_or_default();
             if let Some(c) = check.take() {
                 match c.reply.lock().map(|mut r| r.take()).map_err(|_| ()) {
@@ -2464,12 +2468,17 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                     // channel, undo). A poisoned lock (its thread panicked) leaves nothing.
                     Ok(Some((r, o))) => {
                         if c.design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
-                            (*result, *overlaps, *of) = (Some(r), o, c.of);
+                            (*result, *overlaps, *of, *design) = (Some(r), o, c.of, c.design);
                         }
                         host.request_frame_after(std::time::Duration::ZERO);
                     }
                     Err(()) => {}
                 }
+            }
+            // A result for a design since changed (undo, a script, an agent) is dropped with its
+            // shapes, as Socket Reach's: Compute runs it again.
+            if result.is_some() && !design.upgrade().is_some_and(|d| std::sync::Arc::ptr_eq(&d, &app.session.doc)) {
+                (*result, *overlaps) = (None, Vec::new());
             }
             enter |= host.show([Field::expr("clearance", "Clearance", clearance, "")]);
             let mut action = false;
@@ -2952,36 +2961,41 @@ const MAX_PAIR_CHOICES: usize = 200;
 enum Listed {
     /// A clash or a near miss: it can be marked intended.
     Clash,
-    /// Intended, with why, and the saved contact's sides to unmark it by (`None`: declared for
-    /// this session only, which is not saved and has nothing to unmark).
-    Intended { reason: String, saved: Option<(Value, Value)> },
+    /// Intended, with why, the saved contact's sides to unmark it by (`None`: declared for this
+    /// session only, which is not saved and has nothing to unmark), and whether the session
+    /// declares it too (it then stays intended after Unmark until the session ends).
+    Intended { reason: String, saved: Option<(Value, Value)>, session: bool },
 }
 
 /// The pairs an `inspect.clearance` reply lists that can be marked intended (`overlaps` and
-/// `near`) or unmarked (`intended`), each once, in the reply's order, at most
-/// [`MAX_PAIR_CHOICES`] of them.
+/// `near`) or unmarked (`intended`), each once, in the reply's order: at most
+/// [`MAX_PAIR_CHOICES`] clashes and as many intended pairs, so a check with a great many
+/// clashes still offers every intended pair it can to unmark.
 fn listed_pairs(r: &Value) -> Vec<(String, String, Listed)> {
     let text = |v: &Value, k: &str| v[k].as_str().unwrap_or_default().to_string();
     // A saved side as `assembly.intended_contact.remove` takes it: the body's name or the occurrence's id.
-    let side = |v: &Value| v.get("body").cloned().or_else(|| v.get("occurrence").cloned());
+    let side = |v: &Value| v.get("body").or_else(|| v.get("occurrence")).or_else(|| v.get("gone_body")).cloned();
     let mut seen: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
     let mut pairs = Vec::new();
-    for key in ["overlaps", "near", "intended"] {
-        for hit in r[key].as_array().into_iter().flatten() {
-            if pairs.len() >= MAX_PAIR_CHOICES {
-                return pairs;
+    for keys in [&["overlaps", "near"][..], &["intended"][..]] {
+        let mut taken = 0;
+        for hit in keys.iter().flat_map(|key| r[*key].as_array().into_iter().flatten().map(move |hit| (*key, hit))) {
+            if taken >= MAX_PAIR_CHOICES {
+                break;
             }
+            let (key, hit) = hit;
             let (a, b) = (text(hit, "a"), text(hit, "b"));
             if !seen.insert((a.clone(), b.clone())) {
                 continue;
             }
             let listed = if key == "intended" {
                 let saved = hit.get("saved").and_then(|s| Some((side(&s["a"])?, side(&s["b"])?)));
-                Listed::Intended { reason: text(hit, "reason"), saved }
+                Listed::Intended { reason: text(hit, "reason"), saved, session: hit["session"].as_bool().unwrap_or(false) }
             } else {
                 Listed::Clash
             };
             pairs.push((a, b, listed));
+            taken += 1;
         }
     }
     pairs
@@ -3000,13 +3014,27 @@ fn intended_controls(app: &mut SolveApp, host: &mut impl ToolBody, r: &Value, pi
     let Some((a, b, listed)) = pairs.get(*pick) else { return false };
     let mut clicked = false;
     let (command, params) = match listed {
-        Listed::Intended { reason: why, saved } => {
+        Listed::Intended { reason: why, saved, session } => {
             host.show([Field::value("intended_saved_reason", tr!("dialog.intended_reason"), why)]);
             let Some((sa, sb)) = saved else {
                 // Declared for this session by `inspect.interference`: nothing saved to unmark.
                 host.show([Field::hint("intended_session", tr!("dialog.intended_session"))]);
                 return false;
             };
+            if *session {
+                // Saved, and declared for this session too: Unmark removes the saved contact only.
+                host.show([Field::hint("intended_session_too", tr!("dialog.intended_session_too"))]);
+            }
+            // A saved side that is an occurrence means every body under it: Unmark removes the
+            // whole contact, so say which, before it is pressed.
+            if sa.is_u64() || sb.is_u64() {
+                let name = |v: &Value| match v.as_u64() {
+                    Some(id) => app.session.doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| id.to_string(), |o| o.name.clone()),
+                    None => v.as_str().unwrap_or_default().to_string(),
+                };
+                let contact = format!("{} · {}", name(sa), name(sb));
+                host.show([Field::hint("intended_unmark_scope", &tr!("dialog.intended_unmark_scope", contact = &contact))]);
+            }
             host.show([Field::action("intended_unmark", tr!("dialog.intended_unmark"), true, &mut clicked)]);
             ("assembly.intended_contact.remove", json!({ "a": sa, "b": sb }))
         }

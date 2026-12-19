@@ -63,6 +63,7 @@ pub mod run;
 pub mod simple_region;
 pub mod simplify;
 pub mod sketch;
+pub mod space_section;
 pub mod surf;
 pub mod symmetry;
 pub mod torus_view;
@@ -73,6 +74,8 @@ pub mod view_orientation;
 
 #[cfg(test)]
 mod plate_layout_tests;
+#[cfg(test)]
+mod space_section_tests;
 #[cfg(test)]
 mod unit_vec3_tests;
 
