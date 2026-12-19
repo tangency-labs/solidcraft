@@ -3014,6 +3014,7 @@ pub fn paint_sketches(app: &SolveApp, painter: &egui::Painter, proj: &crate::vie
                 | crate::dialogs::Kind::InsertDrawing(_)
                 | crate::dialogs::Kind::InsertAirfoil(_)
                 | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(_))
+                | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::Helix(_))
         ) && d.previews()
     }) {
         return;
