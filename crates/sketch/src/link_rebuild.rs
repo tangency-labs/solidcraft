@@ -121,6 +121,34 @@ fn match_points(old: &[Vec2], old_kind: &[u8], new: &[Vec2], new_kind: &[u8], ne
     map
 }
 
+/// Sends each `held` point at the old end of a cut line to the end it is now, whatever else was
+/// matched to it, or to none ([`Sketch::update_link_cut_lines`]).
+fn cut_points(map: &mut [Option<usize>], old: &[Vec2], new: &[Vec2], held: &[usize], ends: &[(Vec2, Option<Vec2>)]) {
+    let near = |p: Vec2, q: Vec2| p.dist(q) <= TOL * (1.0 + p.len());
+    let moved: Vec<(usize, Option<usize>)> = held
+        .iter()
+        .filter_map(|&k| {
+            let p = *old.get(k)?;
+            // Where several lines of the link meet, the point stays matched as it was.
+            let (_, now) = only(ends.iter().filter(|(was, _)| near(p, *was)))?;
+            Some((k, now.and_then(|now| new.iter().position(|q| near(now, *q)))))
+        })
+        .collect();
+    for &(k, target) in &moved {
+        for (slot, at) in map.iter_mut().enumerate() {
+            if slot == k || (target.is_some() && *at == target) {
+                *at = None;
+            }
+        }
+    }
+    for &(k, target) in &moved {
+        let alone = moved.iter().filter(|(_, other)| *other == target).count() == 1;
+        if let (true, Some(slot)) = (alone, map.get_mut(k)) {
+            *slot = target;
+        }
+    }
+}
+
 /// How long the part of segment `u`–`w` along segment `p`–`q` is, when `u`–`w` lies on the line
 /// through `p` and `q`; else 0.
 fn overlap(p: Vec2, q: Vec2, u: Vec2, w: Vec2) -> f64 {
@@ -552,9 +580,10 @@ impl Sketch {
         named_edges: &[(usize, usize)],
         by_face: bool,
         depths: Option<&Depths>,
+        ends: &[(Vec2, Option<Vec2>)],
     ) -> Result<()> {
         let saved = self.clone();
-        let rebuilt = self.rebuild_link_in_place(id, lay, points, curves, cur, named_edges, by_face, depths);
+        let rebuilt = self.rebuild_link_in_place(id, lay, points, curves, cur, named_edges, by_face, depths, ends);
         if rebuilt.is_err() {
             *self = saved;
         }
@@ -571,6 +600,7 @@ impl Sketch {
         named_edges: &[(usize, usize)],
         by_face: bool,
         depths: Option<&Depths>,
+        ends: &[(Vec2, Option<Vec2>)],
     ) -> Result<()> {
         let same_loop = |k: usize, j: usize| depths.is_none_or(|(old, new)| old.get(k) == new.get(j));
         let keep = self.links.clone();
@@ -616,6 +646,7 @@ impl Sketch {
                 if by_face {
                     face_points(&mut map, cur, lay, &identities);
                 }
+                cut_points(&mut map, &old_pos, &lay.pts, &held, ends);
                 let needed_geom: BTreeSet<usize> = needed_curves.iter().copied().filter(|k| !named_old.contains(k)).collect();
                 // Past the work bound no point was matched, and no circle is either.
                 let within_held = held.len().saturating_mul(lay.pts.len()) <= MAX_MATCH_WORK;

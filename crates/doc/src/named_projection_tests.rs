@@ -1768,3 +1768,392 @@ fn a_planar_pick_checks_face_trims_before_testing_plane_ambiguity() {
     assert!(solidcraft_kernel::query::Query::new(state.bodies[0].body.try_record().unwrap()).face_contains(index, pick, 1e-6));
     assert!(crate::project::pick_planar_face(&state, Some("L"), Vec3::new(20.0, 15.0, 10.0)).unwrap_err().contains("different planes meet"));
 }
+
+/// [`crate::section_lines::match_lines`]: each saved line takes its own line of today, in whatever
+/// order today's come, and a second line that could be it refuses them all.
+#[test]
+fn a_saved_section_line_takes_one_line_of_today_or_none_at_all() {
+    use cad_values::Vec2;
+    use solidcraft_sketch::SectionLine;
+
+    let (right, left) = (Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0));
+    let saved = |side| SectionLine {
+        curve: String::new(),
+        inner: "F1:side:a".into(),
+        outer: "F2:side:b".into(),
+        side,
+        beside: Vec::new(),
+        alone: true,
+        toward: Vec2::new(0.0, 1.0),
+    };
+    let (one, two) = (saved(right), saved(left));
+    let line = |inner: &str, outer: &str, side| ([Some(inner.to_string()), Some(outer.to_string())], side);
+    let (a, b, c) = ("F1:side:a", "F2:side:b", "F3:side:c");
+    let found = |saved: &[&SectionLine], today: &[_]| crate::section_lines::match_lines(saved, today);
+
+    assert_eq!(found(&[&one, &two], &[line(a, b, right), line(a, b, left)]), Some(vec![0, 1]));
+    assert_eq!(found(&[&one, &two], &[line(b, c, left), line(a, b, left), line(a, b, right)]), Some(vec![2, 1]));
+    // Another neighbour, the two ends the other way round, the other side.
+    assert_eq!(found(&[&one], &[line(a, c, right)]), None);
+    assert_eq!(found(&[&one], &[line(b, a, right)]), None);
+    assert_eq!(found(&[&one], &[line(a, b, left)]), None);
+    // Two candidates, and an end that could be any face beside a proven match.
+    assert_eq!(found(&[&one], &[line(a, b, right), line(a, b, right)]), None);
+    assert_eq!(found(&[&one], &[line(a, b, right), ([None, Some(b.to_string())], right)]), None);
+    assert_eq!(found(&[&one], &[([Some(a.to_string()), None], right)]), None);
+    // A face crossing the same two neighbours twice gives two saved lines one key: with one band
+    // left, both would take it.
+    assert_eq!(found(&[&one, &one], &[line(a, b, right)]), None);
+}
+
+/// [`crate::section_lines::join_lines`]: a line may run from one piece to another and back, and
+/// is still one line; where two lines could go on from an end, nothing is joined.
+#[test]
+fn a_section_line_is_joined_back_onto_a_piece_it_left() {
+    use crate::section_lines::{Line, join_lines};
+    use cad_values::Vec2;
+
+    let part = |face: u32, from: f64, to: f64, edges: [usize; 2]| Line {
+        ends: [Vec2::new(from, 0.0), Vec2::new(to, 0.0)],
+        side: Vec2::new(1.0, 0.0),
+        edges: [vec![edges[0]], vec![edges[1]]],
+        on: vec![face],
+        on_cylinder: false,
+    };
+    // Edges 11 and 12 lie between pieces 1 and 2; 10 and 13 lead to other faces.
+    let pair = |edge| match edge {
+        11 => Some([1, 2]),
+        12 => Some([2, 1]),
+        10 => Some([1, 5]),
+        _ => Some([1, 6]),
+    };
+    let lines = vec![part(1, 1.0, 2.0, [10, 11]), part(2, 2.0, 3.0, [11, 12]), part(1, 3.0, 4.0, [12, 13])];
+    let joined = join_lines(lines.clone(), &[1, 2], pair).unwrap();
+    assert_eq!(joined.len(), 1);
+    assert_eq!(joined[0].ends, [Vec2::new(1.0, 0.0), Vec2::new(4.0, 0.0)]);
+    assert_eq!(joined[0].edges, [vec![10], vec![13]]);
+
+    let mut forked = lines;
+    forked.push(part(2, 2.0, 2.5, [11, 13]));
+    assert!(join_lines(forked, &[1, 2], pair).is_none());
+
+    // A fork that starts a hair past the end is as much a candidate: both qualify, none is joined,
+    // whatever the order.
+    let near = part(2, 2.0 + 1e-7, 2.5, [11, 13]);
+    let base = [part(1, 1.0, 2.0, [10, 11]), part(2, 2.0, 3.0, [11, 12]), part(1, 3.0, 4.0, [12, 13])];
+    for order in [[0, 1, 2, 3], [3, 1, 0, 2], [1, 3, 2, 0]] {
+        let all: Vec<Line> = base.iter().cloned().chain([near.clone()]).collect();
+        let lines = order.into_iter().map(|i| all[i].clone()).collect();
+        assert!(join_lines(lines, &[1, 2], pair).is_none(), "{order:?}");
+    }
+}
+
+/// A seam held as two edges: a line ending on the vertex they share lies on both, and is joined to
+/// the line that starts there. An end on edges to different pieces is no junction: both lines stay.
+#[test]
+fn a_section_line_ending_on_two_edges_of_one_seam_is_joined() {
+    use crate::section_lines::{Line, join_lines};
+    use cad_values::Vec2;
+
+    let part = |face: u32, from: f64, to: f64, edges: [&[usize]; 2]| Line {
+        ends: [Vec2::new(from, 0.0), Vec2::new(to, 0.0)],
+        side: Vec2::new(1.0, 0.0),
+        edges: [edges[0].to_vec(), edges[1].to_vec()],
+        on: vec![face],
+        on_cylinder: false,
+    };
+    // Edges 9 and 10 are one seam between pieces 1 and 2; 8 leads to face 5 and 11 to face 6.
+    let pair = |edge| match edge {
+        9 => Some([1, 2]),
+        10 => Some([2, 1]),
+        8 => Some([1, 5]),
+        11 => Some([1, 6]),
+        _ => Some([2, 7]),
+    };
+    let lines = vec![part(1, 1.0, 2.0, [&[8], &[9, 10]]), part(2, 2.0, 3.0, [&[9, 10], &[12]])];
+    let joined = join_lines(lines.clone(), &[1, 2], pair).unwrap();
+    assert_eq!(joined.len(), 1);
+    assert_eq!(joined[0].ends, [Vec2::new(1.0, 0.0), Vec2::new(3.0, 0.0)]);
+    assert_eq!(joined[0].edges, [vec![8], vec![12]]);
+    // The other order of the pieces and of the lines.
+    let joined = join_lines(vec![lines[1].clone(), lines[0].clone()], &[1, 2], pair).unwrap();
+    assert_eq!(joined.len(), 1);
+
+    // An end on a seam edge and on an edge to another face is a corner: nothing is joined.
+    let corner = vec![part(1, 1.0, 2.0, [&[8], &[9, 11]]), part(2, 2.0, 3.0, [&[9, 11], &[12]])];
+    assert_eq!(join_lines(corner, &[1, 2], pair).map(|joined| joined.len()), Some(2));
+}
+
+/// Edges between the same two pieces are not one seam: a line goes on only from the edge it ends on.
+#[test]
+fn a_section_line_goes_on_only_from_an_edge_it_ends_on_even_when_others_are_between_the_same_pieces() {
+    use crate::section_lines::{Line, join_lines};
+    use cad_values::Vec2;
+
+    let part = |face: u32, from: f64, to: f64, edges: [usize; 2]| Line {
+        ends: [Vec2::new(from, 0.0), Vec2::new(to, 0.0)],
+        side: Vec2::new(1.0, 0.0),
+        edges: [vec![edges[0]], vec![edges[1]]],
+        on: vec![face],
+        on_cylinder: false,
+    };
+    // Pieces 1 and 2 alternate along one line; edges 9, 10 and 11 are all between them.
+    let pair = |edge| match edge {
+        8 | 12 => Some([1, 7]),
+        _ => Some([1, 2]),
+    };
+    let t = 10_000.0;
+    let lines =
+        vec![part(1, 0.0, t, [8, 9]), part(2, t, t + 0.002, [9, 10]), part(1, t + 0.002, t + 0.004, [10, 11]), part(2, t + 0.004, 2.0 * t, [11, 12])];
+    let joined = join_lines(lines, &[1, 2], pair).unwrap();
+    assert_eq!(joined.len(), 1);
+    assert_eq!(joined[0].ends, [Vec2::new(0.0, 0.0), Vec2::new(2.0 * t, 0.0)]);
+    assert_eq!(joined[0].edges, [vec![8], vec![12]]);
+}
+
+#[test]
+fn a_line_of_a_face_that_is_whole_again_is_only_the_one_that_was_alone_and_still_leaves_its_neighbour_the_same_way() {
+    use crate::section_lines::{Merged, merged_line};
+    use solidcraft_sketch::SectionLine;
+    let (right, up, down) = (Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(0.0, -1.0));
+    let (a, b, c, d) = ("F1:side:a", "F2:side:b", "F3:side:c", "F4:side:d");
+    let saved = SectionLine {
+        curve: String::new(),
+        inner: a.into(),
+        outer: b.into(),
+        side: right,
+        beside: vec![a.into(), b.into(), c.into()],
+        alone: true,
+        toward: up,
+    };
+    let line = |inner: &str, outer: &str, toward| -> Merged { ([Some(inner.to_string()), Some(outer.to_string())], right, toward) };
+    assert_eq!(merged_line(&saved, &[line(a, b, up)]), Some(0));
+    // One end moved onto a face that was beside the piece.
+    assert_eq!(merged_line(&saved, &[line(c, b, up)]), Some(0));
+    // Onto one that was not.
+    assert_eq!(merged_line(&saved, &[line(d, b, up)]), None);
+    // Both ends moved.
+    assert_eq!(merged_line(&saved, &[line(c, c, up)]), None);
+    // The line now leaves the face it kept the other way: it swapped sides of it.
+    assert_eq!(merged_line(&saved, &[line(a, c, down)]), None);
+    // Read the other way round, it still leaves each face the same way.
+    assert_eq!(merged_line(&saved, &[line(b, a, down)]), Some(0));
+    assert_eq!(merged_line(&saved, &[line(b, a, up)]), None);
+    // Two lines on its side now, or two lines of the face when it was linked.
+    assert_eq!(merged_line(&saved, &[line(a, b, up), line(c, d, up)]), None);
+    assert_eq!(merged_line(&SectionLine { alone: false, ..saved.clone() }, &[line(a, b, up)]), None);
+    // A line on the other side of the axis is not it.
+    assert_eq!(merged_line(&saved, &[([Some(a.to_string()), Some(b.to_string())], Vec2::new(-1.0, 0.0), up)]), None);
+    // Two numbered faces of one kind are two faces, at the end that stayed and at the one that
+    // moved; a number gone, the face being whole again, is still that face.
+    let (a1, a2, c1, c2) = ("F1:side:a#1", "F1:side:a#2", "F3:side:c#1", "F3:side:c#2");
+    let numbered = SectionLine { inner: a1.into(), beside: vec![a1.into(), b.into(), c1.into()], ..saved.clone() };
+    assert_eq!(merged_line(&numbered, &[line(a1, b, up)]), Some(0));
+    assert_eq!(merged_line(&numbered, &[line(a, b, up)]), Some(0));
+    assert_eq!(merged_line(&numbered, &[line(a2, b, up)]), None);
+    assert_eq!(merged_line(&numbered, &[line(c1, b, up)]), Some(0));
+    assert_eq!(merged_line(&numbered, &[line(c, b, up)]), Some(0));
+    assert_eq!(merged_line(&numbered, &[line(c2, b, up)]), None);
+}
+
+#[test]
+fn one_piece_is_followed_only_when_every_saved_line_is_proven_on_it() {
+    use crate::section_lines::{Kept, kept_lines};
+    use cad_values::Vec2;
+    use solidcraft_sketch::SectionLine;
+
+    let saved = |curve: &str, x: f64| SectionLine {
+        curve: curve.into(),
+        inner: "low".into(),
+        outer: "high".into(),
+        side: Vec2::new(x, 0.0),
+        beside: vec!["high".into(), "low".into()],
+        alone: true,
+        toward: Vec2::new(0.0, 1.0),
+    };
+    let (first, second) = (saved("l1", -1.0), saved("l2", 1.0));
+    let lines = [&first, &second];
+    let line = |outer: &str, x: f64| ([Some("low".to_string()), Some(outer.to_string())], Vec2::new(x, 0.0));
+    let whole = [line("high", 1.0), line("high", -1.0)];
+    assert_eq!(kept_lines(&lines, &["l1", "l2"], &whole), Kept::Proven(vec![1, 0]));
+    // A curve more that no line was saved for, with both saved lines proven: read as before.
+    assert_eq!(kept_lines(&lines, &["l1", "l2", "l3"], &whole), Kept::AsBefore);
+    // The same where one of the saved lines is not proven: refused.
+    assert_eq!(kept_lines(&lines, &["l1", "l2", "l3"], &[line("high", 1.0), line("groove", 1.0)]), Kept::Short);
+    // Both sides remain and only one outer neighbour changed: the sides are the proof, as before.
+    assert_eq!(kept_lines(&lines, &["l1", "l2", "l3"], &[line("high", 1.0), line("groove", -1.0)]), Kept::AsBefore);
+    // Stopped at another face, the sides say which, a groove or not.
+    let stopped = [line("groove", -1.0), line("groove", 1.0)];
+    assert_eq!(kept_lines(&lines, &["l1", "l2"], &stopped), Kept::Proven(vec![0, 1]));
+    // A side with no line, and a saved curve the link no longer holds.
+    assert_eq!(kept_lines(&lines, &["l1", "l2"], &[line("high", 1.0), line("groove", 1.0)]), Kept::Short);
+    // A saved line the link no longer holds is not a reason by itself: the sides are the proof.
+    assert_eq!(kept_lines(&lines, &["l1"], &whole), Kept::AsBefore);
+    assert_eq!(kept_lines(&lines, &["l1"], &[line("high", 1.0)]), Kept::Short);
+    // Two saved lines with one id are no proof by curve: the sides are, as before.
+    let (twin, same) = (saved("l1", -1.0), saved("l1", 1.0));
+    assert_eq!(kept_lines(&[&twin, &same], &["l1", "l2"], &whole), Kept::AsBefore);
+    // Two lines on one side are not told apart by it.
+    let cut = [line("groove", -1.0), line("groove", 1.0), line("groove", 1.0)];
+    assert_eq!(kept_lines(&lines, &["l1", "l2"], &cut), Kept::AsBefore);
+}
+
+#[test]
+fn each_saved_line_moves_the_curve_it_was_saved_for() {
+    use crate::section_lines::{Line, onto_held};
+    use cad_values::Vec2;
+    use solidcraft_sketch::{LinkGeom, SectionLine};
+
+    let saved = |curve: &str, x: f64| SectionLine {
+        curve: curve.into(),
+        inner: "low".into(),
+        outer: "high".into(),
+        side: Vec2::new(x, 0.0),
+        beside: vec!["high".into(), "low".into()],
+        alone: true,
+        toward: Vec2::new(0.0, 1.0),
+    };
+    let today = |x: f64| Line {
+        ends: [Vec2::new(x, 0.0), Vec2::new(x * 2.0, 10.0)],
+        side: Vec2::new(x.signum(), 0.0),
+        edges: [vec![0], vec![1]],
+        on: vec![0],
+        on_cylinder: false,
+    };
+    let (first, second) = (saved("l1", -1.0), saved("l2", 1.0));
+    // Saved, held and today's lines each in another order; the curve l2 is drawn the other way.
+    let held = [("l2".to_string(), Vec2::new(9.0, 5.0), Vec2::new(8.0, 0.0)), ("l1".to_string(), Vec2::new(-8.0, 0.0), Vec2::new(-9.0, 5.0))];
+    let lines = [today(3.0), today(-4.0)];
+    let geom = onto_held(&[&first, &second], &[1, 0], &held, &lines).unwrap();
+    let ends: Vec<[Vec2; 2]> = geom
+        .iter()
+        .map(|g| match g {
+            LinkGeom::Line(a, b) => [*a, *b],
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert_eq!(ends, [[Vec2::new(6.0, 10.0), Vec2::new(3.0, 0.0)], [Vec2::new(-4.0, 0.0), Vec2::new(-8.0, 10.0)]]);
+}
+
+#[test]
+fn two_long_pieces_that_meet_are_joined_past_a_short_one_crossing_elsewhere() {
+    use crate::section_lines::{Line, join_lines};
+    use cad_values::Vec2;
+
+    let part = |face: u32, y: f64, from: f64, to: f64, edges: [usize; 2]| Line {
+        ends: [Vec2::new(from, y), Vec2::new(to, y)],
+        side: Vec2::new(1.0, 0.0),
+        edges: [vec![edges[0]], vec![edges[1]]],
+        on: vec![face],
+        on_cylinder: false,
+    };
+    let pair = |edge| (edge == 11).then_some([1, 2]).or(Some([1, 5]));
+    // The short line starts within reach of a long one, but not of itself: it goes nowhere.
+    let short = part(2, 0.0, 129.0 + 1e-6, 129.0 + 1e-6 + 1.0 / 16_384.0, [11, 13]);
+    let lines = [part(1, 0.0, 1.0, 129.0, [10, 11]), part(2, 0.0, 129.0 + 1e-9, 257.0, [11, 13]), short];
+    for order in [[0, 1, 2], [2, 1, 0]] {
+        let joined = join_lines(order.into_iter().map(|i| lines[i].clone()).collect(), &[1, 2], pair).unwrap();
+        let mut ends: Vec<[f64; 2]> = joined.iter().map(|line| [line.ends[0].x, line.ends[1].x]).collect();
+        ends.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert_eq!(ends, [[1.0, 257.0], [129.0 + 1e-6, 129.0 + 1e-6 + 1.0 / 16_384.0]], "{order:?}");
+    }
+}
+
+#[test]
+fn junctions_a_hair_apart_are_joined_in_either_order() {
+    use crate::section_lines::{Line, join_lines};
+    use cad_values::Vec2;
+
+    let d = 1.0 / 16_384.0;
+    // Just inside the reach of the short line, at both its ends.
+    let e = 1e-6 * d * (1.0 - 1e-6 / 2.0);
+    let part = |face: u32, from: f64, to: f64, edges: [usize; 2]| Line {
+        ends: [Vec2::new(from, 0.0), Vec2::new(to, 0.0)],
+        side: Vec2::new(1.0, 0.0),
+        edges: [vec![edges[0]], vec![edges[1]]],
+        on: vec![face],
+        on_cylinder: false,
+    };
+    let pair = |edge| match edge {
+        11 => Some([1, 2]),
+        10 => Some([1, 5]),
+        13 => Some([1, 6]),
+        _ => None,
+    };
+    let lines = [part(1, -128.0, 0.0, [10, 11]), part(2, -e, d - e, [11, 11]), part(1, d - 2.0 * e, 128.0 + d - 2.0 * e, [11, 13])];
+    for order in [[0, 1, 2], [1, 0, 2], [2, 1, 0]] {
+        let joined = join_lines(order.into_iter().map(|i| lines[i].clone()).collect(), &[1, 2], pair)
+            .unwrap_or_else(|| panic!("unique chain refused in order {order:?}"));
+        assert_eq!(joined.len(), 1, "{order:?}");
+        assert_eq!(joined[0].ends, [Vec2::new(-128.0, 0.0), Vec2::new(128.0 + d - 2.0 * e, 0.0)]);
+        assert_eq!(joined[0].edges, [vec![10], vec![13]]);
+    }
+}
+
+#[test]
+fn a_very_short_piece_between_two_long_ones_is_joined_in_either_order() {
+    use crate::section_lines::{Line, join_lines};
+    use cad_values::Vec2;
+
+    let d = 1.0 / 16_384.0;
+    let part = |face: u32, from: f64, to: f64, edges: [usize; 2]| Line {
+        ends: [Vec2::new(from, 0.0), Vec2::new(to, 0.0)],
+        side: Vec2::new(1.0, 0.0),
+        edges: [vec![edges[0]], vec![edges[1]]],
+        on: vec![face],
+        on_cylinder: false,
+    };
+    let pair = |edge| match edge {
+        11 => Some([1, 2]),
+        10 => Some([1, 5]),
+        13 => Some([1, 6]),
+        _ => None,
+    };
+    let lines = [part(1, 1.0, 129.0, [10, 11]), part(2, 129.0, 129.0 + d, [11, 11]), part(1, 129.0 + d, 257.0 + d, [11, 13])];
+    for order in [[0, 1, 2], [1, 0, 2]] {
+        let joined = join_lines(order.into_iter().map(|i| lines[i].clone()).collect(), &[1, 2], pair)
+            .unwrap_or_else(|| panic!("unique endpoint-connected chain refused in order {order:?}"));
+        assert_eq!(joined.len(), 1, "{order:?}");
+        assert_eq!(joined[0].ends, [Vec2::new(1.0, 0.0), Vec2::new(257.0 + d, 0.0)]);
+    }
+}
+
+/// One closed shared edge can cross the same generator twice, bounding an
+/// island B in A. Endpoints distinguish the two crossings of the same edge.
+#[test]
+fn joining_a_section_through_one_closed_edge_is_independent_of_piece_order() {
+    use crate::section_lines::{Line, join_lines};
+    use cad_values::Vec2;
+
+    let part = |face: u32, from: f64, to: f64, edges: [usize; 2]| Line {
+        ends: [Vec2::new(from, 0.0), Vec2::new(to, 0.0)],
+        side: Vec2::new(1.0, 0.0),
+        edges: [vec![edges[0]], vec![edges[1]]],
+        on: vec![face],
+        on_cylinder: false,
+    };
+    let pair = |edge| match edge {
+        11 => Some([1, 2]),
+        10 => Some([1, 5]),
+        13 => Some([1, 6]),
+        _ => None,
+    };
+    let drawn = [part(1, 1.0, 2.0, [10, 11]), part(2, 2.0, 3.0, [11, 11]), part(1, 3.0, 4.0, [11, 13])];
+    // Face A first is a realistic face-grouped order; B first reaches the same
+    // exact chain but currently avoids the spurious two-candidate check.
+    // Far from the origin too: the tolerance goes by the lines' size, not by where they lie.
+    for far in [0.0, 1_000_000.0] {
+        let shift = Vec2::new(far, 0.0);
+        let lines = drawn.clone().map(|mut line| {
+            line.ends = line.ends.map(|p| p + shift);
+            line
+        });
+        for order in [[1, 0, 2], [0, 1, 2]] {
+            let joined = join_lines(order.into_iter().map(|i| lines[i].clone()).collect(), &[1, 2], pair)
+                .unwrap_or_else(|| panic!("unique endpoint-connected chain refused in order {order:?} at {far}"));
+            assert_eq!(joined.len(), 1);
+            assert_eq!(joined[0].ends, [Vec2::new(1.0, 0.0) + shift, Vec2::new(4.0, 0.0) + shift]);
+            assert_eq!(joined[0].edges, [vec![10], vec![13]]);
+        }
+    }
+}

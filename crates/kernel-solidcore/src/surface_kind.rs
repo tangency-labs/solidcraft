@@ -389,6 +389,19 @@ pub fn axial_face_section(b: &Body, face: usize, plane: &solidcore_record::Plane
 ///
 /// As [`axial_face_section`].
 pub fn revolved_face_section(b: &Body, face: usize, plane: &solidcore_record::Plane) -> Result<Option<Vec<AxialPiece>>> {
+    Ok(section_with_cuts(b, face, plane)?.map(|section| section.pieces))
+}
+
+/// A face's section by a plane, with where its edges cross that plane.
+struct CutSection {
+    on: solidcore_ops::axial_section::Revolved,
+    pieces: Vec<AxialPiece>,
+    /// Each crossing, and the record's edge that made the one at the same index.
+    cuts: Vec<[f64; 3]>,
+    edges: Vec<usize>,
+}
+
+fn section_with_cuts(b: &Body, face: usize, plane: &solidcore_record::Plane) -> Result<Option<CutSection>> {
     if b.is_mesh() {
         return Ok(None);
     }
@@ -402,18 +415,66 @@ pub fn revolved_face_section(b: &Body, face: usize, plane: &solidcore_record::Pl
     if !solidcore_ops::axial_section::holds_axis(&on, origin, normal, &corners, tol) {
         return Ok(None);
     }
-    let edges: Vec<&solidcore_record::brep::Edge> = face_edge_indices(b, face).into_iter().filter_map(|e| record.edges.get(e)).collect();
-    if edges.iter().any(|edge| matches!(edge.curve, Curve::SurfaceIntersection { .. })) {
+    let of_face: Vec<(usize, &solidcore_record::brep::Edge)> =
+        face_edge_indices(b, face).into_iter().filter_map(|e| Some((e, record.edges.get(e)?))).collect();
+    if of_face.iter().any(|(_, edge)| matches!(edge.curve, Curve::SurfaceIntersection { .. })) {
         return Ok(None);
     }
-    let mut cuts = Vec::new();
-    for edge in edges {
+    let (mut cuts, mut edges) = (Vec::new(), Vec::new());
+    for (index, edge) in of_face {
         let hits = solidcore_ops::curve::plane_crossings(edge.parameters(), edge.interval, plane)
             .map_err(|err| KernelError::Failed(format!("where an edge of face {face} crosses the sketch plane: {err}")))?;
-        cuts.extend(hits.into_iter().map(|p| arr(plane.to_world(p))));
+        for p in hits {
+            cuts.push(arr(plane.to_world(p)));
+            edges.push(index);
+        }
     }
     let on_face = |[x, y, z]: [f64; 3]| b.point_lies_on_face(face, Vec3::new(x, y, z), tol).map(|found| found.is_some());
-    solidcore_ops::axial_section::axial_section(&on, origin, normal, &corners, tol, &cuts, on_face)
+    let pieces = solidcore_ops::axial_section::axial_section(&on, origin, normal, &corners, tol, &cuts, on_face)?;
+    Ok(pieces.map(|pieces| CutSection { on, pieces, cuts, edges }))
+}
+
+/// The lines of a cone or cylinder face's section, each with the edges of the face that end it.
+///
+/// `None` as [`revolved_face_section`], for a face that is neither and for a section that holds
+/// anything but lines.
+///
+/// # Errors
+///
+/// As [`axial_face_section`].
+pub fn axial_section_lines(b: &Body, face: usize, plane: &solidcore_record::Plane) -> Result<Option<Vec<AxialSectionLine>>> {
+    let Some(section) = section_with_cuts(b, face, plane)? else {
+        return Ok(None);
+    };
+    let gap = SECTION_WELD * b.record().tolerance;
+    let Some(lines) = solidcore_ops::axial_section::axial_lines(&section.on, arr(plane.normal()), &section.pieces, &section.cuts, gap) else {
+        return Ok(None);
+    };
+    Ok(Some(
+        lines
+            .into_iter()
+            .map(|line| {
+                let edges = line.cuts.map(|cuts| {
+                    let mut edges: Vec<usize> = cuts.into_iter().filter_map(|i| section.edges.get(i).copied()).collect();
+                    edges.sort_unstable();
+                    edges.dedup();
+                    edges
+                });
+                AxialSectionLine { ends: line.ends, outward: line.outward, edges, on_cylinder: line.on_cylinder }
+            })
+            .collect(),
+    ))
+}
+
+/// A line of [`axial_section_lines`]: its ends ordered as
+/// [`solidcore_ops::axial_section::AxialLine`] orders them, the direction from the axis out to it,
+/// and the face's edges at each end.
+#[derive(Clone, Debug, PartialEq)]
+pub struct AxialSectionLine {
+    pub ends: [[f64; 3]; 2],
+    pub outward: [f64; 3],
+    pub edges: [Vec<usize>; 2],
+    pub on_cylinder: bool,
 }
 
 /// How many model tolerances apart two ends of section pieces of one body may be and still be
