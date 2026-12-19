@@ -776,10 +776,17 @@ fn max_zone_tol(b: &Brep) -> Result<f64> {
 /// knot `C0`. Its certificate bounds the net's distance from the offset, not its normal, so the
 /// net can turn its normal at that knot. An offset of the written face (a thicken of an offset
 /// sheet: an emboss's slab) then meets a knot it cannot prove tangent continuous and refuses the
-/// face as creased, though the face is smooth.
-fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64) -> Result<Surface> {
+/// face as creased, though the face is smooth. `zone` is the face's tolerance in the record,
+/// which that gate proves the net's joints within ([`net_is_tangent_continuous`]).
+fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64, zone: f64) -> Result<Surface> {
     match solidcore_ops::offset::certified_offset_net(k, surface, tol) {
-        Ok(Some((net, bound))) if bound <= tol && !has_interior_c0_knot(k, &net)? => return Ok(net),
+        Ok(Some((net, bound)))
+            if bound <= tol
+                && (!has_interior_c0_knot(k, &net)?
+                    || (base_is_tangent_continuous(k, surface)? && net_is_tangent_continuous(k, surface, &net, zone)?)) =>
+        {
+            return Ok(net);
+        }
         Err(e) if e.is_unported_or_cancelled() => return Err(sc("certified_offset_net")(e)),
         Ok(_) | Err(_) => {}
     }
@@ -788,6 +795,43 @@ fn approximate_face_surface(k: &Kernel, surface: &Surface, tol: f64) -> Result<S
         .map_err(sc("SmSurface::ApproximateSurface"))?
         .surface
         .ok_or_else(|| bad("a face surface SMLib could not convert to a B-spline"))
+}
+
+/// Whether `surface` is an implicit offset whose base has no knot of multiplicity its degree
+/// (not upstream): every joint is at least `C1` in its parameters (an imported degree-12 loft's
+/// knot of multiplicity 11), so its offset is one tangent continuous surface and a certified
+/// net's `C0` knot there is the offset's own. A base with a knot of full multiplicity (a
+/// revolution's circle at its quarter knots, or a net written so before and offset again) is
+/// refitted, as before: even where its two sides are proved to meet tangentially, a written
+/// net across such a joint left a later Thicken of the sheet (an emboss on a revolved dome)
+/// unable to prove its offset regular, where the refitted face builds.
+fn base_is_tangent_continuous(k: &Kernel, surface: &Surface) -> Result<bool> {
+    let SurfaceKind::OffsetSurface(offset) = surface.kind() else {
+        return Ok(false);
+    };
+    let base = offset.extended_base_surface().unwrap_or_else(|| offset.base_surface());
+    if bspline_surface_part(k, base)?.and_then(|part| part.gw_nurb()).is_none() {
+        return Ok(false);
+    }
+    Ok(!has_interior_c0_knot(k, base)?)
+}
+
+/// Whether the certified `net` written for the implicit offset `surface` is itself proved
+/// tangent continuous at its `C0` knots (not upstream; `offset_joints_meet` at the offset's own
+/// distance and `tol`): the gate that a later offset of the written face (a Thicken of the
+/// sheet, #22180, or an Offset of it again) meets the same joints as one surface, not a crease.
+/// `tol` is the face's tolerance as the record states it, the zone a later operation reads the
+/// face within, not the finer one its net is fitted to: a bicubic net is a patchwork joined
+/// `C0` at every knot, its normal turning there by about its fit over a patch's width, so at
+/// its own fit tolerance no net finer than a few patches would ever pass.
+fn net_is_tangent_continuous(k: &Kernel, surface: &Surface, net: &Surface, tol: f64) -> Result<bool> {
+    let SurfaceKind::OffsetSurface(offset) = surface.kind() else {
+        return Ok(false);
+    };
+    let Some(nurb) = bspline_surface_part(k, net)?.and_then(|part| part.gw_nurb()) else {
+        return Ok(false);
+    };
+    Ok(solidcore_ops::offset::offset_joints_meet(nurb, offset.offset_distance(), tol).unwrap_or(false))
 }
 
 /// Whether `net`, a B-spline, has an interior knot of multiplicity its degree or more in either
@@ -1080,7 +1124,8 @@ fn flat_from_brep(k: &mut Kernel, b: &mut Brep) -> Result<Arrays> {
             let part = match bspline_surface_part(k, surface)? {
                 Some(part) => part,
                 None => {
-                    approximated = approximate_face_surface(k, surface, approximation_tolerance(face_tolerance(b, f)?, xsect))?;
+                    let zone = face_tolerance(b, f)?;
+                    approximated = approximate_face_surface(k, surface, approximation_tolerance(zone, xsect), zone)?;
                     bspline_surface_part(k, &approximated)?.ok_or_else(|| bad("an approximated face surface that is not a B-spline"))?
                 }
             };
@@ -2105,12 +2150,42 @@ fn analytic_of_nurbs(k: &Kernel, nurbs: &BSplineSurface, ty: i64, tol: f64) -> R
 /// ("the fillet is larger than the faces beside its edges allow", #20931's ring at four ribs).
 ///
 /// With the cone, whether the form proves it: not where the build refuses it ([`surface_of_arrays`]).
+///
+/// Where the cone built on the form is the found one in everything but the generator's heights
+/// (read again off the form's ends, so only to rounding), the found cone keeps its own numbers
+/// and heights and takes the written form as its NURB, where it evaluates as that form
+/// (`solidcore_ops::face_surface::found_cone_on_form`). Kept with a NURB made again from its
+/// numbers instead, it wrote another form and came back a few units in the last place away on
+/// every read (a chamfer's cone: its semi-angle 44.99999999999995, ...87, ...82 degrees on
+/// three round trips), so a body read back after every feature met its cones as new ones and
+/// its check tested them again.
 fn cone_on_its_form(k: &Kernel, nurbs: &BSplineSurface, found: Surface) -> Result<(Surface, bool)> {
     match solidcore_ops::face_surface::analytic_on_written_form(k, nurbs.copy(), &found) {
         Ok(Some(on_form)) if same_cone(&found, &on_form) => Ok((on_form, true)),
         Err(e) if e.is_unported_or_cancelled() => Err(sc("AnalyticSupport::build")(e)),
+        Ok(Some(on_form)) if same_cone_but_heights(&found, &on_form) => match solidcore_ops::face_surface::found_cone_on_form(k, &found, nurbs) {
+            Ok(Some(kept)) => Ok((kept, true)),
+            Err(e) if e.is_unported_or_cancelled() => Err(sc("found_cone_on_form")(e)),
+            Ok(None) | Err(_) => Ok((found, true)),
+        },
         Ok(Some(_)) => Ok((found, true)),
         Ok(None) | Err(_) => Ok((found, false)),
+    }
+}
+
+/// Whether two cones are one analytic cone to the last bit in all but the generator's height
+/// range ([`same_cone`] without it, [`cone_on_its_form`]).
+fn same_cone_but_heights(a: &Surface, b: &Surface) -> bool {
+    match (a.kind(), b.kind()) {
+        (SurfaceKind::Cone(a), SurfaceKind::Cone(b)) => {
+            let (ra, rb) = (a.rev(), b.rev());
+            a.canonical() == b.canonical()
+                && ra.position() == rb.position()
+                && ra.start_angle_deg().to_bits() == rb.start_angle_deg().to_bits()
+                && ra.end_angle_deg().to_bits() == rb.end_angle_deg().to_bits()
+                && ra.swap_uv() == rb.swap_uv()
+        }
+        _ => false,
     }
 }
 

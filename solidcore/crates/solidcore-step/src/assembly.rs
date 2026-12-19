@@ -466,6 +466,10 @@ pub struct Assembly<'t> {
     /// are added. Off for a caller that gives pcurves on the edges' own parameters
     /// ([`Assembly::add_face_with_pcurves`]), which a line held anew would no longer match.
     anchor_lines: bool,
+    /// Whether a cone face within the file's tolerance of its cylinder is simplified to that
+    /// cylinder (#33823): a file read from STEP is, a record read back keeps its stored surface
+    /// ([`Assembly::cones_as_stored`]).
+    pub(crate) cone_simplification: bool,
 }
 
 impl<'t> Assembly<'t> {
@@ -498,6 +502,7 @@ impl<'t> Assembly<'t> {
             raised_edges: HashSet::new(),
             anchored_edges: HashSet::new(),
             anchor_lines: false,
+            cone_simplification: true,
         }
     }
 
@@ -506,6 +511,15 @@ impl<'t> Assembly<'t> {
     /// after its edges are added, on the parameters the edges have then.
     pub fn anchoring_lines(mut self) -> Self {
         self.anchor_lines = true;
+        self
+    }
+
+    /// This assembly, keeping a cone face that is within the tolerance of its cylinder as the
+    /// cone it is stored as, instead of simplifying it to that cylinder: for a reader of
+    /// records, whose stored surfaces read back as stored (#33823). A cone that is nearly a
+    /// plane is still read as that plane.
+    pub fn cones_as_stored(mut self) -> Self {
+        self.cone_simplification = false;
         self
     }
 
@@ -813,8 +827,10 @@ impl<'t> Assembly<'t> {
         Ok(f)
     }
     /// Points along a face's bounds (each edge at nine points, and its vertex bounds), along the
-    /// edges its bounds use twice (its seams), and each edge bound walked as it runs: where the
-    /// face lies on a surface whose record form depends on it ([`Assembly::swept_surface`]).
+    /// edges its bounds use twice (its seams), each edge bound walked as it runs, and each
+    /// boundary edge's curve with its parameter range: where the face lies on a surface whose
+    /// record form depends on it ([`Assembly::swept_surface`]), whose heights a sample cannot
+    /// bound between samples.
     pub(crate) fn extent(&self, loops: &[Bound]) -> R<Extent> {
         let mut ext = Extent::default();
         let mut count: HashMap<u32, usize> = HashMap::new();
@@ -846,6 +862,7 @@ impl<'t> Assembly<'t> {
             let edge = self.edges.get(e as usize).ok_or("edge reference")?;
             let c = CurveEval::new(&edge.curve).map_err(|m| m.to_string())?;
             let [lo, hi] = edge.interval;
+            ext.curves.push((edge.curve.clone(), edge.interval));
             for k in 0..=8 {
                 let p = c.point(lo + (hi - lo) * f64::from(k) / 8.0).ok_or("edge point")?;
                 ext.points.push(p);
@@ -866,7 +883,7 @@ impl<'t> Assembly<'t> {
     /// that stays within the tolerance of the plane across its axis over the boundary is that
     /// plane. The STEP reader reads its swept surfaces and cones by the same code.
     pub fn swept_surface(&self, surface: &SweptSurface, bounds: &[Bound]) -> R<(BSurface, bool)> {
-        crate::topology::swept::map_neutral(surface, &self.extent(bounds)?, self.tol)
+        crate::topology::swept::map_neutral(surface, &self.extent(bounds)?, self.tol, self.cone_simplification)
     }
 
     pub(crate) fn point(&self, v: u32) -> R<P3> {
