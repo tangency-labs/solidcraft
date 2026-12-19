@@ -1314,12 +1314,32 @@ mod tests {
         assert!((radii[1] - 8.0).abs() < 1e-9);
         crate::topology::integrity::check(&body).unwrap();
         assert!(is_manifold_solid(&body).unwrap());
-        // Command-level volume recorded on main before this change.
-        let before = 13559.622805255469;
+        // The volume in closed form: the profile's area (its polygon, by the shoelace
+        // formula, plus the radius 8 arc's 60 degree segment, which bulges outwards)
+        // times the height 12, less the round. The round takes the corner
+        // 0 < y < 1, 11 < z < 12 outside the unit circle about (y, z) = (1, 11), whose
+        // area is 1 - pi/4, from x = 0 to the radius 8 wall continued as the same
+        // cylinder, x = 38 - sqrt(64 - y^2): 30 (1 - pi/4) up to x = 30, plus the sliver
+        // between x = 30 and that wall, integrated below over y (midpoint rule).
+        let h = 48.0_f64.sqrt();
+        // Vertices (0, 0), (30, 0), (34, -h), (50, -h), (50, 20), (0, 20): the shoelace
+        // sum is -30 h + 16 h + 50 (20 + h) + 1000 = 2000 + 36 h.
+        let polygon = 1000.0 + 18.0 * h;
+        let segment = 32.0 * (std::f64::consts::FRAC_PI_3 - (std::f64::consts::FRAC_PI_3).sin());
+        let n = 20_000;
+        let sliver: f64 = (0..n)
+            .map(|i| {
+                let y = (i as f64 + 0.5) / n as f64;
+                let depth = 1.0 - (1.0 - (y - 1.0) * (y - 1.0)).sqrt();
+                depth * (8.0 - (64.0 - y * y).sqrt()) / n as f64
+            })
+            .sum();
+        let expected =
+            (polygon + segment) * 12.0 - 30.0 * (1.0 - std::f64::consts::FRAC_PI_4) - sliver;
         let after = volume(&k, &mut body);
         assert!(
-            (after - before).abs() <= 1e-6 * before,
-            "{after} vs {before}"
+            (after - expected).abs() <= 1e-6 * expected,
+            "{after} vs {expected}"
         );
     }
 
