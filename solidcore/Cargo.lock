@@ -639,6 +639,7 @@ version = "0.1.0"
 dependencies = [
  "solidcore",
  "solidcore-convert",
+ "solidcore-nurbs",
  "solidcore-ops",
  "solidcore-record",
 ]
