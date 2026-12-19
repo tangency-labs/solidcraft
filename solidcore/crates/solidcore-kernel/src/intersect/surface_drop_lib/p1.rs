@@ -38,7 +38,10 @@
 //! - **Boundary tangents.** Within the tolerance band, a point whose tangent runs
 //!   mostly across the boundary keeps it (`FixBoundaryTangents`,
 //!   `sm_FixBoundaryCurves`); flattening it would fold the trace into a cusp.
-//!   Exact boundary contacts flatten as upstream.
+//!   Shallow in-domain crossings also keep their tangent when flattening
+//!   would introduce a cusp. Exact boundary contacts flatten as upstream. A kept
+//!   tangent whose handle lies outside the domain is shortened towards its knot point
+//!   onto the boundary, keeping its direction (clamping one coordinate made a corner).
 //!   Not upstream: on a surface whose traced UV jets are kept (#17016) upstream's
 //!   fix-up is not made; [`DropPt::keep_boundary_tangents_inside`] instead zeroes only
 //!   the across component of a tangent at an end on the boundary (within the rounding of
@@ -1030,14 +1033,17 @@ pub fn stack_look(stack: &[f64]) -> Result<(f64, [Point2; 2])> {
 
 /// How small the across-boundary offset of a tangent or control point must be,
 /// against its offset along the boundary, for the curve to count as running along
-/// it. At 1 only a curve that passes mostly across the boundary (the cusp case) is
-/// kept; an oblique approach to the boundary is flattened as upstream does.
-const RUNS_ALONG: f64 = 1.0;
+/// it. At 1 a curve that passes mostly across the boundary is
+/// kept. Even a shallow crossing can form a cusp on a short span, so also
+/// check the induced radius before moving the handles.
+pub(super) const RUNS_ALONG: f64 = 1.0;
 
 /// Keeps the piecewise cubic Bezier UV curve of `ctrl_poly` (knot points at every
 /// third point) inside `uv_domain` (`sm_FixBoundaryCurves`): knot points outside are
 /// snapped to the boundary; the neighbours of an interior knot point exactly on a
-/// boundary move onto it; the inner neighbour of an end
+/// boundary move onto it; a neighbour outside the domain of one near a boundary that the
+/// curve crosses is shortened towards it onto the boundary, keeping the tangent's
+/// direction; the inner neighbour of an end
 /// point on a boundary is clamped into the domain. Returns whether a boundary
 /// adjustment was made (`rbFixBCChange` is only ever set); fewer than four points
 /// change nothing.
@@ -1052,6 +1058,10 @@ pub fn fix_boundary_curves(
     uv_tol_x: f64,
     uv_tol_y: f64,
 ) -> Result<bool> {
+    use super::boundary_moves::{
+        coord, flattening_would_cusp, handle_into, runs_along, with_coord, Axis,
+    };
+
     let num_pts = ctrl_poly.len();
 
     // curve is expected to have at least one piecewise cubic segment
@@ -1076,6 +1086,7 @@ pub fn fix_boundary_curves(
     let v_ivl = uv_domain.v_interval();
 
     let bad = || SolidError::invalid_input(OP_FIX_CURVES, "control point index");
+    let traced = ctrl_poly.to_vec();
     let mut changed = false;
 
     // for every curve knot
@@ -1104,29 +1115,43 @@ pub fn fix_boundary_curves(
         // it would turn the curve back on itself in a cusp.
         if ii > 0 && ii < num_spans {
             let (prev, next) = (this_pt - 1, this_pt + 1);
-            let (p, n) = (
-                *ctrl_poly.get(prev).ok_or_else(bad)?,
-                *ctrl_poly.get(next).ok_or_else(bad)?,
-            );
-            // How far a neighbour lies across the boundary compared with along it.
-            let slope = |across: f64, along: f64| across.abs() <= RUNS_ALONG * along.abs();
-            let along_u = slope(p.x - knot.x, p.y - knot.y) && slope(n.x - knot.x, n.y - knot.y);
-            let along_v = slope(p.y - knot.y, p.x - knot.x) && slope(n.y - knot.y, n.x - knot.x);
-            // Only a knot inside the tolerance band is considered, as upstream: with a
-            // zero or negative tolerance nothing is moved.
-            if (knot.x < u0 + uv_tol_x || knot.x > u1 - uv_tol_x)
-                && ((knot.x == u0 || knot.x == u1) || along_u)
-            {
-                ctrl_poly.get_mut(prev).ok_or_else(bad)?.x = knot.x;
-                ctrl_poly.get_mut(next).ok_or_else(bad)?.x = knot.x;
-                changed = true;
-            }
-            if (knot.y < v0 + uv_tol_y || knot.y > v1 - uv_tol_y)
-                && ((knot.y == v0 || knot.y == v1) || along_v)
-            {
-                ctrl_poly.get_mut(prev).ok_or_else(bad)?.y = knot.y;
-                ctrl_poly.get_mut(next).ok_or_else(bad)?.y = knot.y;
-                changed = true;
+            for (axis, interval, tol) in [(Axis::U, u_ivl, uv_tol_x), (Axis::V, v_ivl, uv_tol_y)] {
+                let c = coord(knot, axis);
+                if !(c < interval.min() + tol || c > interval.max() - tol) {
+                    continue;
+                }
+                // The first snap can change the slope on the other axis.
+                let handles = [
+                    *ctrl_poly.get(prev).ok_or_else(bad)?,
+                    knot,
+                    *ctrl_poly.get(next).ok_or_else(bad)?,
+                ];
+                let flatten =
+                    (c == interval.min() || c == interval.max() || runs_along(handles, axis))
+                        && !flattening_would_cusp(
+                            [
+                                *ctrl_poly.get(prev - 1).ok_or_else(bad)?,
+                                handles[0],
+                                knot,
+                                handles[2],
+                                *ctrl_poly.get(next + 1).ok_or_else(bad)?,
+                            ],
+                            axis,
+                            uv_domain,
+                            (uv_tol_x, uv_tol_y),
+                        );
+                for i in [prev, next] {
+                    let p = ctrl_poly.get_mut(i).ok_or_else(bad)?;
+                    // A crossing keeps its tangent's direction: a handle outside is
+                    // shortened towards the knot onto the boundary.
+                    let new = if flatten {
+                        with_coord(*p, axis, c)
+                    } else {
+                        handle_into(*p, knot, axis, (interval.min(), interval.max()))
+                    };
+                    changed |= flatten || new != *p;
+                    *p = new;
+                }
             }
         }
 
@@ -1157,6 +1182,7 @@ pub fn fix_boundary_curves(
         }
     }
 
+    super::boundary_moves::check_flattenings(ctrl_poly, &traced, uv_domain, (uv_tol_x, uv_tol_y));
     Ok(changed)
 }
 
