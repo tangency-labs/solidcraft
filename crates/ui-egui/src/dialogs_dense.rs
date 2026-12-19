@@ -24,6 +24,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::SaveMesh(k) => Some(crate::dialogs_save_mesh::command_id(k)),
         Kind::UrdfExport(_) => Some("file.export"),
         Kind::SdfExport(_) => Some("file.export"),
+        Kind::StepExport { .. } => Some("file.export_step"),
         Kind::Package(_) => Some("file.package"),
         Kind::ViewDxf { .. } => Some("file.export_view_dxf"),
         Kind::ViewNavigator(_) => Some("view.navigator"),
@@ -961,6 +962,16 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
         Kind::SaveMesh(k) => enter |= crate::dialogs_save_mesh::rows(app, host, k, &mut d.inputs),
         Kind::UrdfExport(f) => enter |= crate::dialogs_urdf::rows(host, f),
         Kind::SdfExport(f) => crate::dialogs_sdf::rows(host, f),
+        Kind::StepExport { named_selections } => {
+            enter |= render(
+                host,
+                [
+                    Field::toggle("named_selections", tr!(app, "step_export.named_selections"), named_selections)
+                        .target("dialog:step:named_selections"),
+                    Field::content("step_names_help", crate::tool_form::Content::Note(tr!(app, "step_export.named_selections_help"))),
+                ],
+            )
+        }
         Kind::Package(f) => crate::dialogs_package::rows(host, f),
         Kind::ViewDxf { dashed, tolerance, zero_origin } => crate::dialogs_view_dxf::rows(app, host, dashed, tolerance, zero_origin),
         Kind::ViewNavigator(form) => crate::view_gizmo::rows(app, host, form, &d.inputs),

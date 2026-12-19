@@ -435,6 +435,7 @@ pub use distance::edges_closest;
 pub use distance::faces_closest;
 pub use distance::interiors_disjoint;
 pub use distance::overlap_witness;
+pub use distance::penetration_at;
 pub use distance::point_closest;
 pub use distance::segment_closest;
 pub use dome::dome;

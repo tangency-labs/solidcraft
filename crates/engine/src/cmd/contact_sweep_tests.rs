@@ -1,5 +1,5 @@
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use cad_geom::det::DetMath;
 use serde_json::Value;
@@ -9,7 +9,7 @@ use solidcraft_geom::{Aabb3, Bvh, Mesh, MeshGeom};
 use solidcraft_kernel::api::record::Vec3;
 
 use super::{
-    CachedBody, ContactGeometry, Gap, MEASURED, Member, MemberKey, OUT_OF_COLLISION_WORK, Outlines, PLACED, Placed, limit, member_pair, reach_box,
+    CachedBody, ContactDepth, ContactGeometry, ContactHits, Gap, MEASURED, Member, MemberKey, Outlines, PLACED, Placed, member_pair, reach_box,
 };
 use crate::{Result, Session};
 
@@ -33,6 +33,282 @@ fn slider() -> Session {
     run(&mut s, "contact.create", json!({"occurrences": ["A", "B"]}));
     s
 }
+#[test]
+fn contact_depth_reads_the_solids_instead_of_their_meshes() {
+    let s = slider();
+    let mut geometry = ContactGeometry::new(&s).unwrap();
+    let moving = occurrence(&s, "B");
+    assert_eq!(geometry.bodies.len(), 2);
+    // The depth search refines to one eighth of the contact tolerance.
+    let precision = geometry.bodies.iter().map(|body| body.size).fold(1.0, f64::max) * 1e-4 / 8.0;
+    for cached in &mut geometry.bodies {
+        assert_eq!(cached.body.face_count(), 6);
+        assert_eq!(cached.body.edge_count(), 12);
+        assert_eq!(cached.body.vertex_count(), 8);
+        assert_eq!(cached.body.shell_count(), 1);
+        cached.mesh = std::sync::Arc::new(Mesh::default());
+    }
+
+    // Two 10 mm cubes. The 2 mm offsets across the slide leave room for a point on the
+    // advancing face to lie 2 mm inside the other cube when the planes are 2 mm apart.
+    // The rotation takes the same pair out of alignment with the world axes.
+    for (origin, (sin, cos)) in [(0.0, (0.0, 1.0)), (0.0, 0.6_f64.det_sin_cos()), (1e12, (0.0, 1.0))] {
+        let a = [[cos, sin, 0.0, 0.0], [-sin, cos, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [origin, origin, origin, 1.0]];
+        for (x, expected) in [(11.0, None), (10.0, None), (8.0, Some(2.0))] {
+            let mut b = a;
+            let shift = apply_point(&a, Vec3::new(x - 20.0, 2.0, 2.0));
+            b[3] = [shift.x, shift.y, shift.z, 1.0];
+            let frames = geometry.bodies.iter().map(|body| if body.path == [moving] { b } else { a }).collect();
+            let placed = Placed::new(&geometry.bodies, frames);
+            let depth = geometry.depth(0, &placed, &mut 0, usize::MAX, None).unwrap_or_else(|error| panic!("{origin}, {sin}, {x}: {error}"));
+            if let Some(expected) = expected {
+                assert!(depth.lower >= expected - precision && depth.lower <= expected + 1e-8, "{origin}, {sin}, {x}: {depth:?}");
+                assert!(expected <= depth.upper && depth.upper <= expected + precision, "{origin}, {sin}, {x}: {depth:?}");
+            } else {
+                assert!(depth.upper <= depth.tolerance, "{x}: {depth:?}");
+                if origin == 0.0 && sin == 0.0 && x > 10.0 {
+                    assert_eq!(depth.upper, 0.0, "the cube boxes are separated: {depth:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The closed outline through these points, extruded 10 mm from z = 0 and shelled 1 mm: its
+/// offset faces carry a procedural definition, which has no depth enclosure.
+fn spline_shell(s: &mut Session) {
+    part(
+        s,
+        "Shell",
+        &[
+            ("sketch.create", json!({"plane": "XY", "name": "Outline"})),
+            (
+                "sketch.spline.fit_point",
+                json!({"periodic": true, "points": [[125, 20], [112.9, 27.57], [75, 29], [37.1, 27.57], [25, 20], [42.1, 13.43], [75, 9], [107.9, 13.43]]}),
+            ),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"sketch": "Outline", "distance": 10, "operation": "new", "body_name": "Wall"})),
+            ("solid.shell", json!({"faces": [], "thickness": 1, "body": "Wall"})),
+        ],
+    );
+}
+
+fn post_and_spline_shell_on_a_plate() -> Session {
+    let mut s = Session::default();
+    part(&mut s, "Base", &[block([0.0, 0.0, 0.0], [100.0, 40.0, 10.0], "new")]);
+    part(&mut s, "Post", &[block([10.0, 10.0, 5.0], [20.0, 20.0, 25.0], "new")]);
+    spline_shell(&mut s);
+    s
+}
+
+/// The 150 x 40 plate (its top at z = 0) `extra` bodies of the part `Plate`, [`spline_shell`]
+/// resting on it, and a slider named `Rail` moving the shell along `axis`.
+fn spline_shell_on_a_plate(axis: [f64; 3], extra: &[(&'static str, Value)]) -> Session {
+    let mut s = Session::default();
+    let plate = [block([0.0, 0.0, -10.0], [150.0, 40.0, 0.0], "new")];
+    part(&mut s, "Plate", &plate.iter().chain(extra).cloned().collect::<Vec<_>>());
+    spline_shell(&mut s);
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": axis});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Shell", "at": at, "name": "Rail"}));
+    s
+}
+
+/// [`spline_shell_on_a_plate`] along x, with a 4 x 2.5 x 6 peg in the shell's box beyond each tip:
+/// the left one a body of the plate the shell rests on, so that pair touches at the start with
+/// their boxes overlapping, the right one a part `Right`. The outline runs through its tips
+/// (25, 20) and (125, 20) and along its lower side through (42.1, 13.43), (75, 9) and
+/// (107.9, 13.43), so the pegs (y 9.5 to 12, x 26 to 30 and 120 to 124, z 2 to 8) stand below it
+/// and 2 mm above the plate. Between (42.1, 13.43) and (75, 9) the outline passes y = 11, inside
+/// the pegs' height, so driven 45 mm down the left peg (its face at x = 30) has been met; likewise
+/// the right one (at x = 120) driven 45 mm up.
+fn spline_shell_between_pegs() -> Session {
+    let mut s = spline_shell_on_a_plate([1.0, 0.0, 0.0], &[block([26.0, 9.5, 2.0], [30.0, 12.0, 8.0], "new")]);
+    part(&mut s, "Right", &[block([120.0, 9.5, 2.0], [124.0, 12.0, 8.0], "new")]);
+    s
+}
+
+/// Whether a stop is between the parts named `a` and `b` (`Name:1`).
+fn stopped_by(by: &Value, a: &str, b: &str) -> bool {
+    let names = [by["a"].as_str(), by["b"].as_str()];
+    let named = |n: &str| names.iter().any(|x| x.is_some_and(|x| x.split(':').next() == Some(n)));
+    named(a) && named(b)
+}
+
+/// Clear of the pegs in its box, the shell makes pairs the depth bracket cannot decide (its offset
+/// faces); their exact shared volume says clear.
+#[test]
+fn a_spline_shell_clear_of_parts_in_its_box_checks_clear() {
+    let mut s = spline_shell_between_pegs();
+    run(&mut s, "motion.study", json!({"name": "Nudge", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 0], [2, 1]]}]}));
+    let r = run(&mut s, "motion.interference", json!({"study": "Nudge", "occurrences": ["Shell"], "against": ["Plate", "Right"]}));
+    assert_eq!(r["collisions"], json!([]), "{r}");
+    assert_eq!((&r["clear"], &r["truncated"]), (&json!(true), &json!(false)), "{r}");
+}
+
+/// The shell slides on the plate it rests on, whose peg in the shell's box leaves their depth
+/// undecided at every sample: 1 mm up (as far as the interference study above) stays clear, and
+/// on up it stops at the right peg, never at the plate.
+#[test]
+fn a_spline_shell_resting_on_a_plate_sweeps_to_a_peg() {
+    let mut s = spline_shell_between_pegs();
+    let clear = run(&mut s, "joint.sweep", json!({"joint": "Rail", "from": 0, "to": 1, "step": 0.5}));
+    assert_eq!(clear["touching_at_start"].as_array().map(Vec::len), Some(1), "{clear}");
+    assert!(clear["stopped_by"].is_null(), "{clear}");
+    let met = run(&mut s, "joint.sweep", json!({"joint": "Rail", "from": 0, "to": 50, "step": 1}));
+    assert!(stopped_by(&met["stopped_by"], "Shell", "Right"), "{met}");
+    let at = met["stopped_at"].as_f64().unwrap_or(f64::NAN);
+    assert!(at > 0.0 && at < 45.0, "{met}");
+}
+
+/// Pushed down into the plate it rests on, the shell stops where it stands: it shares volume with
+/// the plate as soon as it goes down.
+#[test]
+fn a_spline_shell_pushed_into_the_plate_it_rests_on_stops_at_once() {
+    let mut s = spline_shell_on_a_plate([0.0, 0.0, 1.0], &[]);
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Rail", "from": 0, "to": -1, "step": 0.25, "refine": 0.001}));
+    assert!(stopped_by(&r["stopped_by"], "Shell", "Plate"), "{r}");
+    let at = r["stopped_at"].as_f64().unwrap_or(f64::NAN);
+    assert!((-0.0011..=0.0).contains(&at), "{r}");
+}
+
+/// Both ways along the plate it rests on, the shell's limits are the pegs: the plate's own on the
+/// left, the part `Right` on the right.
+#[test]
+fn find_limits_of_a_spline_shell_resting_on_a_plate_are_its_pegs() {
+    let mut s = spline_shell_between_pegs();
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Rail", "step": 1}));
+    let v = &r["values"][0];
+    let (min, max) = (v["min"].as_f64().unwrap_or(f64::NAN), v["max"].as_f64().unwrap_or(f64::NAN));
+    assert!(stopped_by(&v["min_by"], "Shell", "Plate") && min > -45.0 && min < 0.0, "{r}");
+    assert!(stopped_by(&v["max_by"], "Shell", "Right") && max > 0.0 && max < 45.0, "{r}");
+}
+
+#[test]
+fn an_unenclosed_spline_shell_is_decided_by_its_shared_volume() {
+    use solidcraft_kernel::api::record::brep::{Surface, blend::BlendDefinition};
+
+    let s = post_and_spline_shell_on_a_plate();
+    let base = occurrence(&s, "Base");
+    let post = occurrence(&s, "Post");
+    let shell = occurrence(&s, "Shell");
+    let mut geometry = ContactGeometry::of_sets(&s, &[vec![base, post], vec![base, shell]]).unwrap();
+    geometry.pairs.sort_by_key(|(_, _, a, b)| a.0 == MemberKey::Occurrence(shell) || b.0 == MemberKey::Occurrence(shell));
+    assert_eq!(geometry.pairs.len(), 2);
+    let shell_body = &geometry.bodies.iter().find(|body| body.path == [shell]).unwrap().body;
+    assert_eq!(shell_body.shell_count(), 2);
+    assert!(
+        solidcraft_kernel::query::Query::of(shell_body)
+            .record()
+            .faces
+            .iter()
+            .any(|face| { matches!(&face.surface, Surface::Blend { definition } if matches!(definition.as_ref(), BlendDefinition::Offset(_))) })
+    );
+
+    let (hits, complete) = geometry.hits(&s, &mut 0, usize::MAX, true).unwrap();
+    assert!(complete, "{hits:?}");
+    let depth = |other: u64| {
+        let pair = member_pair(&MemberKey::Occurrence(base), &MemberKey::Occurrence(other));
+        hits.iter().find(|(a, b, _)| member_pair(&a.0, &b.0) == pair).map(|h| h.2)
+    };
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    // The bottom of the post lies halfway through the 10 mm plate. A point at
+    // its centre attains 5 mm of clearance, the most any point in the plate can reach.
+    assert!(depth(post).is_some_and(|d| (4.998..=5.0).contains(&d)), "{hits:?}");
+    // The shell's wall stands in the plate (z 0 to 10, x 25 to 100 of the outline): no depth is
+    // certified for its offset faces, and its shared volume finds it.
+    assert_eq!(depth(shell), Some(0.0), "{hits:?}");
+}
+
+#[test]
+fn a_truncated_study_counts_the_sample_its_shared_volume_decided() {
+    use super::super::analysis::{checked_pairs, interference_within};
+
+    let mut s = post_and_spline_shell_on_a_plate();
+    let at = json!({"occurrence": 0, "point": [0, 0, 0], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": 0, "b": "Shell", "at": at, "name": "Rail"}));
+    run(&mut s, "motion.study", json!({"name": "Push", "steps": 2, "keys": [{"joint": "Rail", "points": [[0, 0], [2, 1]]}]}));
+    let p = json!({"study": "Push", "occurrences": ["Post", "Shell"], "against": ["Base"]});
+    let geometry = checked_pairs(&s, &p, "motion.interference").unwrap();
+    let mut work = geometry.placement_work();
+    let (hits, complete) = geometry.hits(&s, &mut work, usize::MAX, true).unwrap();
+    assert_eq!(hits.len(), 2);
+    assert!(complete);
+
+    // Exactly enough work for the first sample, so the next one is never checked.
+    let result = interference_within(&mut s, &p, work, None).unwrap();
+    assert_eq!(result["truncated"], true, "{result}");
+    assert_eq!(result["samples"], 1, "{result}");
+    assert_eq!(result["collisions"].as_array().unwrap().len(), 2, "{result}");
+    assert_eq!(result["checked_to"], json!(0.0), "{result}");
+}
+
+#[test]
+fn contact_depth_of_contained_spheres_uses_their_radii() {
+    let s = slider();
+    let mut geometry = ContactGeometry::new(&s).unwrap();
+    for (cached, radius) in geometry.bodies.iter_mut().zip([10.0, 9.0]) {
+        cached.body = solidcraft_kernel::sphere(Vec3::ZERO, radius).unwrap();
+        cached.exact_box = cached.body.exact_bounds().unwrap();
+        cached.size = cached.body.size();
+        cached.mesh = std::sync::Arc::new(Mesh::default());
+        assert_eq!(cached.body.face_count(), 1);
+        assert_eq!(cached.body.edge_count(), 1);
+        assert_eq!(cached.body.vertex_count(), 2);
+        assert_eq!(cached.body.shell_count(), 1);
+    }
+    // Along the line of centres the inner sphere is 8.5 mm from the outer
+    // centre at its nearest point, hence 1.5 mm inside. Concentric spheres
+    // reach 1 mm everywhere on the inner sphere.
+    for (offset, expected) in [(0.0, Some(1.0)), (0.5, Some(1.5)), (19.0, None)] {
+        let a = solidcraft_doc::IDENTITY;
+        let mut b = a;
+        b[3][0] = offset;
+        let placed = Placed::new(&geometry.bodies, vec![a, b]);
+        let depth = geometry.depth(0, &placed, &mut 0, usize::MAX, None).unwrap();
+        if let Some(expected) = expected {
+            assert!((depth.lower - expected).abs() < 1e-8 && depth.upper >= expected, "{offset}: {depth:?}");
+            assert!(depth.upper <= depth.lower + depth.tolerance / 8.0, "{offset}: {depth:?}");
+        } else {
+            assert!(depth.upper <= depth.tolerance, "{offset}: {depth:?}");
+        }
+    }
+}
+
+#[test]
+fn contact_depth_refuses_an_overflowing_placement() {
+    let s = slider();
+    let geometry = ContactGeometry::new(&s).unwrap();
+    let a = solidcraft_doc::IDENTITY;
+    let mut b = a;
+    b[0][0] = f64::MAX;
+    let placed = Placed::new(&geometry.bodies, vec![a, b]);
+    let error = geometry.depth(0, &placed, &mut 0, usize::MAX, None).unwrap_err();
+    assert_eq!(error.to_string(), "the operation failed: measure: invalid argument");
+}
+
+#[test]
+fn contact_depth_at_the_threshold_falls_back_to_the_shared_volume() {
+    let s = slider();
+    let mut geometry = ContactGeometry::new(&s).unwrap();
+    let frames = geometry.frames(&s).unwrap();
+    assert_eq!(frames.len(), 2);
+    // The overlap is exactly 0.125 mm. Choose the cached size that gives the
+    // motion check this same threshold so the analytic bracket can straddle it.
+    for ((cached, frame), x) in geometry.bodies.iter_mut().zip(frames).zip([0.0, 1.875]) {
+        let local = solidcraft_doc::mat_inverse(&frame).unwrap();
+        let centre = apply_point(&local, Vec3::new(x, 0.0, 0.0));
+        cached.body = solidcraft_kernel::sphere(centre, 1.0).unwrap();
+        cached.exact_box = cached.body.exact_bounds().unwrap();
+        cached.size = 1250.0;
+    }
+    // The spheres share a lens 0.125 mm deep: the bracket at that tolerance does not decide,
+    // and their exact shared volume finds them passing into each other.
+    let (hits, complete) = geometry.hits(&s, &mut 0, usize::MAX, true).unwrap();
+    assert!(complete, "{hits:?}");
+    let [(_, _, depth)] = hits.as_slice() else { panic!("expected one hit: {hits:?}") };
+    assert!((0.0..=0.125 + 1e-9).contains(depth), "{hits:?}");
+}
+
 fn rail_value(s: &Session) -> f64 {
     s.doc.assembly.joints.iter().find(|j| j.name == "Rail").unwrap().values[0]
 }
@@ -638,15 +914,12 @@ fn a_level_part_carried_round_a_circle_into_its_base_between_two_samples() {
 }
 
 // ---- Pairs of bodies held still between two checks (#28207) ----
-// They are answered as they were last measured: the same answers, errors and work as measuring
-// every pair at every check, the old way, kept below as the reference.
+// A cached answer must match a fresh measurement, including the work budget.
 
 thread_local! {
-    /// Pairs the reference measured with `mesh_overlap`.
+    /// Pairs the reference measured with an empty cache.
     static REF_MEASURED: Cell<usize> = const { Cell::new(0) };
 }
-
-// ---- The old check, as it was before #28207 ----
 
 fn old_placed(g: &ContactGeometry, s: &Session) -> Result<Vec<Mesh>> {
     g.bodies
@@ -659,63 +932,13 @@ fn old_placed(g: &ContactGeometry, s: &Session) -> Result<Vec<Mesh>> {
         .collect()
 }
 
-fn old_hits(g: &ContactGeometry, s: &Session, work: &mut usize, budget: usize, all: bool) -> Result<Vec<(Member, Member, f64)>> {
-    let mut out: Vec<(Member, Member, f64)> = Vec::new();
-    let mut found: BTreeSet<(MemberKey, MemberKey)> = BTreeSet::new();
-    let meshes = old_placed(g, s)?;
-    let boxes: Vec<Aabb3> = meshes.iter().map(Mesh::bounds).collect();
-    for (i, (_, _, oa, ob)) in g.pairs.iter().enumerate() {
-        let key = member_pair(&oa.0, &ob.0);
-        if found.contains(&key) {
-            continue;
-        }
-        if let Some(depth) = old_depth(g, i, &meshes, &boxes, work, budget)? {
-            found.insert(key);
-            out.push((oa.clone(), ob.clone(), depth));
-            if !all {
-                break;
-            }
-        }
-    }
-    Ok(out)
-}
-
-fn old_depths(g: &ContactGeometry, s: &Session, work: &mut usize, budget: usize) -> Result<Vec<f64>> {
-    let meshes = old_placed(g, s)?;
-    let boxes: Vec<Aabb3> = meshes.iter().map(Mesh::bounds).collect();
-    (0..g.pairs.len()).map(|i| Ok(old_depth(g, i, &meshes, &boxes, work, budget)?.unwrap_or(0.0))).collect()
-}
-
-fn old_depth(g: &ContactGeometry, i: usize, meshes: &[Mesh], boxes: &[Aabb3], work: &mut usize, budget: usize) -> Result<Option<f64>> {
-    let Some((a, b, _, _)) = g.pairs.get(i) else { return Err(limit("invalid contact geometry pair")) };
-    let (Some(ma), Some(mb), Some(ba), Some(bb)) = (meshes.get(*a), meshes.get(*b), g.bodies.get(*a), g.bodies.get(*b)) else {
-        return Err(limit("invalid contact geometry pair"));
-    };
-    let (Some(aabb), Some(bbb)) = (boxes.get(*a), boxes.get(*b)) else {
-        return Err(limit("invalid contact geometry pair"));
-    };
-    let tol = 1e-4 * ba.size.max(bb.size).max(1.0);
-    if aabb.max.x < bbb.min.x + tol
-        || bbb.max.x < aabb.min.x + tol
-        || aabb.max.y < bbb.min.y + tol
-        || bbb.max.y < aabb.min.y + tol
-        || aabb.max.z < bbb.min.z + tol
-        || bbb.max.z < aabb.min.z + tol
-    {
-        return Ok(None);
-    }
-    let cost = ma
-        .positions
-        .len()
-        .saturating_add(ma.triangles.len().saturating_mul(7))
-        .saturating_mul(mb.triangles.len())
-        .saturating_add(mb.positions.len().saturating_add(mb.triangles.len().saturating_mul(7)).saturating_mul(ma.triangles.len()));
-    *work = work.saturating_add(cost);
-    if *work > budget {
-        return Err(limit(OUT_OF_COLLISION_WORK));
-    }
-    REF_MEASURED.with(|c| c.set(c.get() + 1));
-    Ok(super::super::mesh_overlap(ma, mb, tol))
+fn uncached<T>(g: &ContactGeometry, check: impl FnOnce(&ContactGeometry) -> T) -> T {
+    let before = measured();
+    let fresh = ContactGeometry { bodies: g.bodies.clone(), pairs: g.pairs.clone(), step: g.step, measured: Default::default() };
+    let answer = check(&fresh);
+    REF_MEASURED.with(|c| c.set(c.get() + measured() - before));
+    MEASURED.with(|c| c.set(before));
+    answer
 }
 
 // ---- Helpers ----
@@ -750,22 +973,6 @@ fn ref_measured() -> usize {
     REF_MEASURED.with(Cell::get)
 }
 
-/// Each body's mesh placed by `frames`, and its box, as the check places them.
-fn place(g: &ContactGeometry, frames: &[Mat]) -> (Vec<Mesh>, Vec<Aabb3>) {
-    let meshes: Vec<Mesh> = g
-        .bodies
-        .iter()
-        .zip(frames)
-        .map(|(b, f)| Mesh {
-            positions: b.mesh.positions.iter().map(|p| apply_point(f, *p)).collect(),
-            triangles: b.mesh.triangles.clone(),
-            ..Mesh::default()
-        })
-        .collect();
-    let boxes = meshes.iter().map(Mesh::bounds).collect();
-    (meshes, boxes)
-}
-
 /// The same answer to the bit, or the same error.
 fn same<T: PartialEq + std::fmt::Debug>(new: &Result<T>, old: &Result<T>, what: &str) {
     match (new, old) {
@@ -778,12 +985,16 @@ fn same<T: PartialEq + std::fmt::Debug>(new: &Result<T>, old: &Result<T>, what: 
 /// A hit with its depth as bits, so that the comparison is to the bit.
 type Hit = (Member, Member, u64);
 
-fn hit_bits(r: Result<Vec<(Member, Member, f64)>>) -> Result<Vec<Hit>> {
-    r.map(|v| v.into_iter().map(|(a, b, d)| (a, b, d.to_bits())).collect())
+fn hit_bits(r: Result<ContactHits>) -> Result<(Vec<Hit>, bool)> {
+    r.map(|(hits, complete)| (hits.into_iter().map(|(a, b, d)| (a, b, d.to_bits())).collect(), complete))
 }
 
-fn depth_bits(r: Result<Vec<f64>>) -> Result<Vec<u64>> {
-    r.map(|v| v.into_iter().map(f64::to_bits).collect())
+fn bracket_bits(d: ContactDepth) -> [u64; 2] {
+    [d.lower.to_bits(), d.upper.to_bits()]
+}
+
+fn depth_bits(r: Result<Vec<ContactDepth>>) -> Result<Vec<[u64; 2]>> {
+    r.map(|v| v.into_iter().map(bracket_bits).collect())
 }
 
 /// A fixed-seed generator.
@@ -800,9 +1011,9 @@ impl Lcg {
 
 /// Random drives (a third of them leaving the slider where it was), random budgets that run out
 /// part way through a check, and both ways of stopping: every check answers, fails and counts its
-/// work as the old one did, while the pairs held still are measured once.
+/// work as a fresh query does, while the pairs held still are measured once.
 #[test]
-fn checks_on_random_drives_answer_as_the_old_check_did() {
+fn checks_on_random_drives_match_fresh_measurements() {
     let (mut s, g) = rig();
     let mut rng = Lcg(28_207);
     let mut value = 0.0;
@@ -832,14 +1043,14 @@ fn checks_on_random_drives_answer_as_the_old_check_did() {
         let all = rng.draw().is_multiple_of(2);
         let (mut new_work, mut old_work) = (start, start);
         let new = hit_bits(g.hits(&s, &mut new_work, budget, all));
-        let old = hit_bits(old_hits(&g, &s, &mut old_work, budget, all));
+        let old = hit_bits(uncached(&g, |fresh| fresh.hits(&s, &mut old_work, budget, all)));
         same(&new, &old, &format!("hits at step {step}, {value}, budget {budget}"));
         assert_eq!(new_work, old_work, "hits work at step {step}");
         errors += usize::from(new.is_err());
-        hits_found += new.as_ref().map_or(0, Vec::len);
+        hits_found += new.as_ref().map_or(0, |(hits, _)| hits.len());
         let (mut new_work, mut old_work) = (start, start);
-        let new = depth_bits(g.depths(&s, &mut new_work, budget));
-        let old = depth_bits(old_depths(&g, &s, &mut old_work, budget));
+        let new = depth_bits(g.depths(&s, &mut new_work, budget, None));
+        let old = depth_bits(uncached(&g, |fresh| fresh.depths(&s, &mut old_work, budget, None)));
         same(&new, &old, &format!("depths at step {step}, {value}, budget {budget}"));
         assert_eq!(new_work, old_work, "depths work at step {step}");
     }
@@ -848,9 +1059,8 @@ fn checks_on_random_drives_answer_as_the_old_check_did() {
     assert!(measured() < ref_measured(), "{} against {}", measured(), ref_measured());
 }
 
-/// Frames the same to the bit are answered from the last measure; any other frame, a NaN where
-/// placing does not read it, a -0 for a 0, a move to 1e300, to ±inf or to NaN, is measured anew,
-/// and every answer and its work is the old one's.
+/// Frames the same to the bit are answered from the last measure. Changed frames give the
+/// same answer or refusal as a fresh query, including on malformed transforms.
 #[test]
 fn only_frames_the_same_to_the_bit_reuse_a_measure() {
     let (s, g) = rig();
@@ -863,8 +1073,8 @@ fn only_frames_the_same_to_the_bit_reuse_a_measure() {
         }
         frames
     };
-    // Placing reads no fourth column: the same meshes from other frames.
-    let unread_nan = clean
+    // A non-finite homogeneous coordinate is refused by the exact transform.
+    let bad_frame = clean
         .iter()
         .map(|m| {
             let mut m = *m;
@@ -876,9 +1086,9 @@ fn only_frames_the_same_to_the_bit_reuse_a_measure() {
     let cases: Vec<(&str, Vec<Mat>, bool)> = vec![
         ("clean", clean.clone(), false),
         ("clean again", clean.clone(), true),
-        ("NaN unread", unread_nan.clone(), false),
-        ("NaN unread again", unread_nan, true),
-        ("clean once more", clean.clone(), false),
+        ("bad frame", bad_frame.clone(), false),
+        ("bad frame again", bad_frame, false),
+        ("clean once more", clean.clone(), true),
         ("-0", with(post, &|m: &mut Mat| m[0][1] = if m[0][1].to_bits() == 0 { -0.0 } else { m[0][1] }), false),
         ("1e300", with(post, &|m: &mut Mat| m[3][0] += 1e300), false),
         ("+inf", with(post, &|m: &mut Mat| m[3][2] = f64::INFINITY), false),
@@ -887,20 +1097,19 @@ fn only_frames_the_same_to_the_bit_reuse_a_measure() {
         ("NaN again", with(post, &|m: &mut Mat| m[3][0] = f64::NAN), false),
     ];
     for (what, frames, reused) in cases {
-        let (meshes, boxes) = place(&g, &frames);
         let placed = Placed::new(&g.bodies, frames);
         let (before, ref_before) = (measured(), ref_measured());
         for i in 0..g.pairs.len() {
             let (mut new_work, mut old_work) = (0, 0);
-            let new = g.depth(i, &placed, &mut new_work, usize::MAX).map(|d| d.map(f64::to_bits));
-            let old = old_depth(&g, i, &meshes, &boxes, &mut old_work, usize::MAX).map(|d| d.map(f64::to_bits));
+            let new = g.depth(i, &placed, &mut new_work, usize::MAX, None).map(bracket_bits);
+            let old = uncached(&g, |fresh| fresh.depth(i, &placed, &mut old_work, usize::MAX, None)).map(bracket_bits);
             same(&new, &old, &format!("{what}: pair {i}"));
             assert_eq!(new_work, old_work, "{what}: pair {i}");
         }
         let (new, old) = (measured() - before, ref_measured() - ref_before);
         if reused {
             assert_eq!(new, 0, "{what}: measured again");
-        } else if what.starts_with("clean") || what.starts_with("NaN unread") {
+        } else if what.starts_with("clean") || what.starts_with("bad frame") {
             assert_eq!(new, old, "{what}");
         } else {
             assert!(new <= old, "{what}: {new} against {old}");
@@ -919,13 +1128,13 @@ fn a_still_pair_counts_its_work_against_the_budget() {
     let (s, g) = rig();
     let (mut work, mut old_work) = (0, 0);
     g.hits(&s, &mut work, usize::MAX, true).unwrap();
-    old_hits(&g, &s, &mut old_work, usize::MAX, true).unwrap();
+    uncached(&g, |fresh| fresh.hits(&s, &mut old_work, usize::MAX, true)).unwrap();
     assert!(work > 0 && work == old_work);
     let before = measured();
     for budget in [work - 1, work, work / 2] {
         let (mut new_work, mut old_work) = (0, 0);
         let new = hit_bits(g.hits(&s, &mut new_work, budget, true));
-        let old = hit_bits(old_hits(&g, &s, &mut old_work, budget, true));
+        let old = hit_bits(uncached(&g, |fresh| fresh.hits(&s, &mut old_work, budget, true)));
         same(&new, &old, &format!("budget {budget}"));
         assert_eq!(new_work, old_work);
         assert_eq!(new.is_err(), budget < work, "budget {budget}");
@@ -946,7 +1155,11 @@ fn another_geometry_measures_anew() {
     other.hits(&s, &mut 0, usize::MAX, true).unwrap();
     assert_eq!(measured(), before + 2);
     let (mut new_work, mut old_work) = (0, 0);
-    same(&depth_bits(taken.depths(&s, &mut new_work, usize::MAX)), &depth_bits(old_depths(&taken, &s, &mut old_work, usize::MAX)), "one pair");
+    same(
+        &depth_bits(taken.depths(&s, &mut new_work, usize::MAX, None)),
+        &depth_bits(uncached(&taken, |fresh| fresh.depths(&s, &mut old_work, usize::MAX, None))),
+        "one pair",
+    );
     assert_eq!(new_work, old_work);
 }
 
@@ -960,10 +1173,10 @@ fn still_pairs_are_measured_once_over_a_drive() {
         drive(&mut s, json!(f64::from(k) * 0.25));
         let (mut new_work, mut old_work) = (0, 0);
         let new = hit_bits(g.hits(&s, &mut new_work, usize::MAX, true));
-        let old = hit_bits(old_hits(&g, &s, &mut old_work, usize::MAX, true));
+        let old = hit_bits(uncached(&g, |fresh| fresh.hits(&s, &mut old_work, usize::MAX, true)));
         same(&new, &old, &format!("step {k}"));
         assert_eq!(new_work, old_work);
-        assert_eq!(new.map(|h| h.len()).ok(), Some(2), "step {k}: the post and the stop in the plate");
+        assert_eq!(new.map(|(hits, _)| hits.len()).ok(), Some(2), "step {k}: the post and the stop in the plate");
     }
     assert_eq!(ref_measured(), 2 * steps as usize);
     assert_eq!(measured(), 2);
@@ -1047,19 +1260,26 @@ fn only_pairs_near_each_other_have_their_meshes_placed() {
     let g = ContactGeometry::new(&s).unwrap();
     let before = meshes_placed();
     assert!(g.gaps(&s, 1e-3, &mut 0, usize::MAX).unwrap().is_empty());
-    assert!(g.hits(&s, &mut 0, usize::MAX, true).unwrap().is_empty());
-    assert_eq!(g.depths(&s, &mut 0, usize::MAX).unwrap(), [0.0]);
+    let (hits, complete) = g.hits(&s, &mut 0, usize::MAX, true).unwrap();
+    assert!(hits.is_empty() && complete);
+    let depths = g.depths(&s, &mut 0, usize::MAX, None).unwrap();
+    assert_eq!(depths.len(), 1);
+    assert!(depths.iter().all(|d| d.upper <= d.tolerance));
     assert_eq!(meshes_placed(), before, "apart: nothing placed");
     assert_eq!(g.gaps(&s, f64::INFINITY, &mut 0, usize::MAX).unwrap().len(), 1);
     assert_eq!(meshes_placed(), before + 2, "asked how far: both placed, once");
 
     let (mut s, g) = rig();
+    let before_hits = meshes_placed();
     g.hits(&s, &mut 0, usize::MAX, true).unwrap();
+    assert_eq!(meshes_placed(), before_hits, "overlap depth reads the solids");
     // The plate, the post and the stop in it; the slider's box is clear of them.
     let first = meshes_placed();
     for k in 0..10_u32 {
         drive(&mut s, json!(f64::from(k)));
-        assert_eq!(g.hits(&s, &mut 0, usize::MAX, true).unwrap().len(), 2);
+        let (hits, complete) = g.hits(&s, &mut 0, usize::MAX, true).unwrap();
+        assert_eq!(hits.len(), 2);
+        assert!(complete);
     }
     assert_eq!(meshes_placed(), first, "still pairs: answered without placing a mesh");
 }
@@ -1133,7 +1353,7 @@ fn bench_still_pairs() {
         for v in values {
             drive(&mut s, json!(v));
             let t = std::time::Instant::now();
-            let old = hit_bits(old_hits(&g, &s, &mut 0, usize::MAX, true));
+            let old = hit_bits(uncached(&g, |fresh| fresh.hits(&s, &mut 0, usize::MAX, true)));
             old_time += t.elapsed();
             let t = std::time::Instant::now();
             let new = hit_bits(g.hits(&s, &mut 0, usize::MAX, true));
