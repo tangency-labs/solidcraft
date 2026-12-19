@@ -45,8 +45,8 @@
 use core::array::from_fn;
 
 use super::super::certificate::{
-    arc_rows, centred_tm_n, crosses_a_knot, gn_enclose_over_using, partials_hull, ArcRows,
-    Enclosure, NurbsCurve, SpanAt,
+    arc_rows, centred_tm_n, crosses_a_knot, gn_enclose_over_using, partials_hull, touch_offset,
+    ArcRows, Enclosure, NurbsCurve, SpanAt,
 };
 use super::super::form::{binom, GnSectionForm};
 use super::super::interval::{cmax, cmin, Ivl};
@@ -183,6 +183,9 @@ impl<const N: usize> Section<N> {
 struct Proved {
     /// The leaf's middle `s_m`.
     mid: f64,
+    /// The order of the remainder. For a varying radius, the centre's tangent uses
+    /// one more order of the feet's series than the rows do.
+    order: usize,
     /// The centre's coefficients at `s_m`.
     centre_at: Centre<AT>,
     /// The centre's coefficients over the leaf.
@@ -238,6 +241,10 @@ impl<'a> RowFace<'a> {
     #[must_use]
     pub fn swapped(&self) -> bool {
         self.def.swapped
+    }
+
+    pub(crate) fn max_partials_order(&self) -> usize {
+        self.def.max_partials_order()
     }
 
     /// The leaves of the net's piece `kk` along s, built on the first read.
@@ -376,7 +383,7 @@ pub fn rows_partials(
     lk: usize,
     smooth: bool,
 ) -> Result<Option<Partials<Ivl>>> {
-    if lk > MAX_S {
+    if lk > f.max_partials_order() {
         return Ok(None);
     }
     let kk = if f.def.swapped { kv } else { ku };
@@ -542,7 +549,8 @@ pub fn leader_cuts(d: &GnDefFace<'_>) -> (bool, Vec<f64>) {
 /// as [`st_of`] maps it, lies on the leader's knots. A map that takes an end of the net past
 /// the leader's ends, even by a rounding (as a reparameterized round's or an offset's map
 /// may), leaves a box there that no leaf holds and that the direct enclosure refuses (a box
-/// past the leader's knots); such a round is read on its net.
+/// past the leader's knots); such a round is read on its net. A linear law can use
+/// its one polynomial span past its ends if the law permits extrapolation.
 #[must_use]
 pub fn on_the_leader(d: &GnDefFace<'_>, net: &Nurbs) -> bool {
     let (knots, p, n) = if d.swapped {
@@ -556,7 +564,7 @@ pub fn on_the_leader(d: &GnDefFace<'_>, net: &Nurbs) -> bool {
     else {
         return false;
     };
-    st_of(d, lo, hi, lo, hi).is_ok_and(|(s, _)| s.lo >= first && s.hi <= last)
+    st_of(d, lo, hi, lo, hi).is_ok_and(|(s, _)| s.lo >= first && s.hi <= last && d.law_covers(s))
 }
 
 /// Whether the round `d`'s feet stay on its supports' domains as its seeds lay them out (the
@@ -672,7 +680,7 @@ impl Proved {
     fn over_s(&self, ds: Ivl) -> Result<Option<(Centre<OVER>, Section<OVER>)>> {
         let mut centre = self.centre_over;
         for (lq, aq) in centre.iter_mut().zip(&self.centre_at) {
-            if taylor_over(lq, aq, ds)?.is_none() {
+            if taylor_over(lq, aq, ds, self.order)?.is_none() {
                 return Ok(None);
             }
         }
@@ -683,12 +691,14 @@ impl Proved {
                     .zip(at)
                     .flat_map(|(lj, aj)| lj.iter_mut().zip(aj)),
                 ds,
+                self.order,
             )?,
             (Section::Form(lo), Section::Form(at)) => all_over(
                 lo.iter_mut()
                     .zip(at)
                     .flat_map(|(lj, aj)| lj.iter_mut().zip(aj)),
                 ds,
+                self.order,
             )?,
             _ => false,
         };
@@ -705,14 +715,19 @@ impl Proved {
 ///
 /// A defect where the two are disjoint: both hold the coefficient, so one of them is not an
 /// enclosure.
-fn taylor_over(over: &mut [Ivl; OVER], at: &[Ivl; AT], ds: Ivl) -> Result<Option<()>> {
-    let Some(top) = over.last().copied() else {
+fn taylor_over(
+    over: &mut [Ivl; OVER],
+    at: &[Ivl; AT],
+    ds: Ivl,
+    order: usize,
+) -> Result<Option<()>> {
+    let Some(top) = over.get(order).copied() else {
         return Ok(None);
     };
-    for (a, x) in over.iter_mut().enumerate().take(AT) {
+    for (a, x) in over.iter_mut().enumerate().take(order) {
         // sum over i of C(i, a) c_i ds^(i - a), the last from the top's range
-        let mut h = top.mul_f64(binom(AT, a));
-        for (i, c) in at.iter().enumerate().skip(a).rev() {
+        let mut h = top.mul_f64(binom(order, a));
+        for (i, c) in at.iter().enumerate().take(order).skip(a).rev() {
             h = h * ds + c.mul_f64(binom(i, a));
         }
         match meet(h, *x) {
@@ -844,9 +859,10 @@ fn quotient(rows: &Rows<OVER>, t: Ivl, lk: usize) -> Option<[[[Ivl; 3]; OVER]; O
 fn all_over<'a>(
     pairs: impl Iterator<Item = (&'a mut [Ivl; OVER], &'a [Ivl; AT])>,
     ds: Ivl,
+    order: usize,
 ) -> Result<bool> {
     for (lq, aq) in pairs {
-        if taylor_over(lq, aq, ds)?.is_none() {
+        if taylor_over(lq, aq, ds, order)?.is_none() {
             return Ok(false);
         }
     }
@@ -1001,23 +1017,52 @@ fn prove(
     };
     let [m0, m1, mc] = series(&at_mid);
     let [w0, w1, wc] = series(&over);
-    let at_k = |v: &VSer<Ivl>, kk: usize| -> [TayN<Ivl, AT>; 3] {
+    let order = d.max_partials_order();
+    let coeff_at = |v: &VSer<Ivl>, q, i, kk, derivative: bool| {
+        if derivative {
+            coeff(v, q, i + 1, kk).mul_f64((i + 1) as f64)
+        } else {
+            coeff(v, q, i, kk)
+        }
+    };
+    let mid_coeffs = |v: &VSer<Ivl>, q, kk, derivative| {
+        from_fn(|i| {
+            if i < order {
+                coeff_at(v, q, i, kk, derivative)
+            } else {
+                Ivl::from(0.0)
+            }
+        })
+    };
+    let at_k = |v: &VSer<Ivl>, kk, derivative| -> [TayN<Ivl, AT>; 3] {
         from_fn(|q| TayN {
-            c: from_fn(|i| coeff(v, q, i, kk)),
+            c: mid_coeffs(v, q, kk, derivative),
         })
     };
     let delta = (s - Ivl::from(mid)).mag();
-    let tm_k = |vm: &VSer<Ivl>, vo: &VSer<Ivl>, kk: usize| -> [TayN<TmN<MODEL>, OVER>; 3] {
+    let tm_k = |vm: &VSer<Ivl>, vo: &VSer<Ivl>, kk, derivative| -> [TayN<TmN<MODEL>, OVER>; 3] {
         from_fn(|q| {
-            let c: [Ivl; AT] = from_fn(|i| coeff(vm, q, i, kk));
-            centred_tm_n(&c, coeff(vo, q, AT, kk), AT, delta)
+            let c = mid_coeffs(vm, q, kk, derivative);
+            centred_tm_n(&c, coeff_at(vo, q, order, kk, derivative), order, delta)
         })
     };
-    let (centre_at, centre_tm) = (at_k(mc, 0), tm_k(mc, wc, 0));
+    let (centre_at, centre_tm) = (at_k(mc, 0, false), tm_k(mc, wc, 0, false));
     let (at, over) = if d.form.is_none() {
+        let tangent_at = d.law.as_ref().map(|_| at_k(mc, 0, true));
+        let tangent_tm = d.law.as_ref().map(|_| tm_k(mc, wc, 0, true));
         let (Some(at), Some(over)) = (
-            rows_about(&at_k(m0, 0), &at_k(m1, 0), &centre_at),
-            rows_about(&tm_k(m0, w0, 0), &tm_k(m1, w1, 0), &centre_tm),
+            rows_about(
+                &at_k(m0, 0, false),
+                &at_k(m1, 0, false),
+                &centre_at,
+                tangent_at.as_ref(),
+            ),
+            rows_about(
+                &tm_k(m0, w0, 0, false),
+                &tm_k(m1, w1, 0, false),
+                &centre_tm,
+                tangent_tm.as_ref(),
+            ),
         ) else {
             return Ok(None);
         };
@@ -1032,7 +1077,7 @@ fn prove(
         let mut over = Vec::new();
         for (vm, vo) in [(m0, w0), (m1, w1)] {
             for kk in 0..=d.n {
-                let (mut a, mut o) = (at_k(vm, kk), tm_k(vm, vo, kk));
+                let (mut a, mut o) = (at_k(vm, kk, false), tm_k(vm, vo, kk, false));
                 if kk == 0 {
                     for ((aq, oq), (ca, co)) in a
                         .iter_mut()
@@ -1083,20 +1128,20 @@ fn prove(
         })
     };
     let moves = crate::geom::vector3d::sqrt(cmax(speed, cmax(rail(h0), rail(h2))));
-    // the top term's part of a first partial along s at the leaf's ends: `AT` times the
-    // top coefficient's size times the half width to the power `AT - 1`
-    let top = |c: &[Ivl; OVER]| c.last().map_or(f64::NAN, |x| x.mag());
+    // The top term's contribution to the first partial along s at the leaf's ends.
+    let top = |c: &[Ivl; OVER]| c.get(order).map_or(f64::NAN, |x| x.mag());
     let largest = centre_over
         .iter()
         .chain(over.points())
         .fold(0.0_f64, |m, c| cmax(m, top(c)));
-    let mut term = AT as f64 * largest;
-    for _ in 1..AT {
+    let mut term = order as f64 * largest;
+    for _ in 1..order {
         term *= delta;
     }
     let resolved = term <= RESOLVED * moves;
     Ok(finite.then_some(Proved {
         mid,
+        order,
         centre_at,
         centre_over,
         at,
@@ -1113,6 +1158,7 @@ fn rows_about<S: TayScalar + GnScalar, const N: usize>(
     rho1: &[TayN<S, N>; 3],
     rho2: &[TayN<S, N>; 3],
     m: &[TayN<S, N>; 3],
+    tangent: Option<&[TayN<S, N>; 3]>,
 ) -> Option<ArcRows<S, N>> {
     let less = |rho: &[TayN<S, N>; 3]| -> [TayN<S, N>; 3] {
         let mut out = *rho;
@@ -1121,7 +1167,12 @@ fn rows_about<S: TayScalar + GnScalar, const N: usize>(
         }
         out
     };
-    arc_rows(&less(rho1), &less(rho2), &[TayN::zero(); 3], [0.0; 3])
+    let r1 = less(rho1);
+    let offset = match tangent {
+        Some(tangent) => touch_offset(&r1, tangent)?,
+        None => [TayN::zero(); 3],
+    };
+    arc_rows(&r1, &less(rho2), &offset, [0.0; 3])
 }
 
 /// An enclosure's rails' and the ball centre's series.
@@ -1188,7 +1239,7 @@ fn feet(
         d.side,
         d.n,
         lk,
-        d.closes.as_ref(),
+        d.enclosure_law(),
         None,
         d.ends,
         lk,
@@ -1207,6 +1258,9 @@ fn feet(
         if !crossed {
             return Ok(Some(e));
         }
+    }
+    if d.law.is_some() {
+        return Ok(None);
     }
     held(k, d, net, kk, piece, at, lk)
 }
