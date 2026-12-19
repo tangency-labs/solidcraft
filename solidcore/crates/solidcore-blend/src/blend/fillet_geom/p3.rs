@@ -1340,6 +1340,7 @@ impl FilletBrep {
             let first = tsects
                 .first()
                 .ok_or_else(|| invalid(OP_RECALC, "no rail-end point"))?;
+            let tried = solidcore_kernel::attempts::begin("blend.recalc_exact");
             let blend = crate::blend::fillet_exact::classify_exact_blend(solver, k, target, first)?;
             fillet_created = crate::blend::fillet_exact::calc_exact_fillet_geom(
                 solver,
@@ -1351,6 +1352,11 @@ impl FilletBrep {
                 Some(g),
                 true,
             )?;
+            if fillet_created {
+                tried.built();
+            } else {
+                tried.none("not an exact class: traced");
+            }
         } else if !exact_classes
             && is_analytic_fillet
             && geom_type != FilletGeomType::TangentRollover

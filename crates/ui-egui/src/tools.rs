@@ -699,10 +699,27 @@ fn click(app: &mut SolveApp, proj: &Proj, pos: Pos2, shift: bool) {
                     })
                     .map(|r| r.to_string())
             };
+            let three_d = takes_plane_pick(tool.cmd)
+                && active.is_some_and(|sid| {
+                    crate::open_meshing::session_world(&app.session)
+                        .sketch(sid)
+                        .is_some_and(|ss| ss.sketch.view.three_d || tool.picks.iter().any(|p| ss.sketch.wire_index(p).is_some()))
+                });
+            let plane_pick = || {
+                if !three_d {
+                    return None;
+                }
+                hits.iter().find_map(|h| match h {
+                    Hit::Face { body, point, .. } => Some(json!({"face": [point.x, point.y, point.z], "body": body}).to_string()),
+                    Hit::Plane { name, .. } => Some(name.clone()),
+                    _ => None,
+                })
+            };
             if let Some(id) = entity
                 .or_else(model)
                 .or_else(|| foreign_point.filter(|_| projects).and_then(|h| foreign_pick(app, &[h])))
                 .or_else(|| if projects { foreign_pick(app, &hits) } else { None })
+                .or_else(plane_pick)
                 && !tool.picks.contains(&id)
             {
                 tool.picks.push(id);
@@ -1164,10 +1181,32 @@ fn is_line_curve(sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -
 }
 
 /// Whether the constraint `cmd` takes a drawn 3D line as an operand: the wire solver relates one
-/// to another line (`relation_3d`) for Parallel and Perpendicular, and holds a 3D point on one
-/// (`coincident_3d`) for Coincident (#30208).
+/// to another line (`relation_3d`) for Parallel, Perpendicular, Collinear and Tangent, and holds a
+/// 3D point on one (`coincident_3d`) for Coincident (#30208).
 pub(crate) fn takes_drawn_3d_line(cmd: &str) -> bool {
-    matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.coincident")
+    matches!(
+        cmd,
+        "sketch.constraint.parallel"
+            | "sketch.constraint.perpendicular"
+            | "sketch.constraint.collinear"
+            | "sketch.constraint.tangent"
+            | "sketch.constraint.coincident"
+    )
+}
+
+/// Whether `cmd` takes a drawn 3D curve `id` of `sketch`: a drawn 3D line for the line-taking
+/// constraints, or a drawn 3D arc / control-point spline for Tangent (#25294).
+pub(crate) fn takes_drawn_3d_curve(cmd: &str, sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -> bool {
+    if sketch.is_some_and(|sk| sk.is_drawn_line(id)) {
+        return takes_drawn_3d_line(cmd);
+    }
+    cmd == "sketch.constraint.tangent"
+        && sketch.is_some_and(|sk| sk.is_drawn_arc(id) || sk.is_drawn_control_spline(id) || (sk.wire_index(id).is_some() && sk.is_curve_operand(id)))
+}
+
+/// Whether `cmd` accepts a plane or planar face as one of its picks in a 3D sketch.
+pub(crate) fn takes_plane_pick(cmd: &str) -> bool {
+    matches!(cmd, "sketch.constraint.parallel" | "sketch.constraint.perpendicular" | "sketch.constraint.tangent")
 }
 
 /// Whether the constraint `cmd` takes a node of a drawn 3D curve as a point operand: the wire
@@ -1178,8 +1217,8 @@ pub(crate) fn takes_drawn_3d_point(cmd: &str) -> bool {
 }
 
 pub(crate) fn curve_compatible_with_constraint(cmd: &str, sketch: Option<&solidcraft_engine::sketch::Sketch>, id: &str) -> bool {
-    if sketch.is_some_and(|sk| sk.is_drawn_line(id)) {
-        return takes_drawn_3d_line(cmd);
+    if sketch.is_some_and(|sk| sk.wire_index(id).is_some()) {
+        return takes_drawn_3d_curve(cmd, sketch, id);
     }
     match cmd {
         "sketch.constraint.horizontal"
@@ -1665,13 +1704,16 @@ pub(crate) fn circles_whole(app: &SolveApp, tool: Option<&Tool>, mut hits: Vec<H
 
 /// Take back a pending spline point before undo or Backspace reaches the sketch.
 pub fn undo_spline_point(app: &mut SolveApp) -> bool {
-    let Some(t) = app.tool.as_mut() else { return false };
-    if !matches!(t.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5") || t.pts.is_empty() {
-        return false;
+    if let Some(t) = app.tool.as_mut()
+        && matches!(t.cmd, "sketch.spline.fit_point" | "sketch.spline.control_point" | "sketch.spline.control_point_5")
+        && !t.pts.is_empty()
+    {
+        t.pts.pop();
+        crate::sketch_dims::reset(t);
+        return true;
     }
-    t.pts.pop();
-    crate::sketch_dims::reset(t);
-    true
+    // A spline placed in a 3D sketch keeps its points in the 3D sketch's own chain.
+    crate::sketch3d::undo_spline_point(app)
 }
 
 /// Whether a right-click now offers the radius/diameter switch: the Dimension tool on a circle or
@@ -2083,6 +2125,104 @@ fn paint_axis_guide(anchor: Vec2, horizontal: bool, plane: &cad_values::Plane, p
     crate::scenario::publish_rect("viewport:axis_guide", egui::Rect::from_two_pos(ends[0], ends[1]).intersect(proj.rect));
 }
 
+/// What a pick held by a constraint or dimension tool is, as the view shows it. Read in one place,
+/// so the highlight and the pick's number (#28169) cannot disagree about a pick.
+enum HeldPick {
+    /// A curve of the sketch.
+    Curve(usize),
+    /// A place on screen: a point of the sketch, a body's vertex or its edge where it was picked,
+    /// or another sketch's point.
+    At(Pos2),
+    /// A whole axis: a world axis (`{"axis":"X"}`) or the sketch's own `x` or `y`.
+    Axis { origin: cad_values::Vec3, dir: cad_values::Vec3 },
+}
+
+fn held_pick(app: &SolveApp, t: &Tool, sk: &solidcraft_engine::sketch::Sketch, plane: &cad_values::Plane, proj: &Proj, id: &str) -> Option<HeldPick> {
+    if let Some(ci) = sk.curve_index(id) {
+        return Some(HeldPick::Curve(ci));
+    }
+    if let Some(p) = sk.resolve_point(id).and_then(|pi| sk.point(pi)) {
+        return proj.to_screen(plane.to_world(p)).map(HeldPick::At);
+    }
+    // The sketch's own axis: `x` or `y` names it only when no curve or point of the sketch does.
+    let own = match id {
+        "x" => Some(Vec2::X),
+        "y" => Some(Vec2::Y),
+        _ => None,
+    };
+    if let Some(along) = own {
+        let origin = plane.to_world(Vec2::ZERO);
+        return Some(HeldPick::Axis { origin, dir: plane.to_world(along) - origin });
+    }
+    let v = serde_json::from_str::<Value>(id).ok()?;
+    let world = |dir| Some(HeldPick::Axis { origin: cad_values::Vec3::ZERO, dir });
+    match v.get("axis").and_then(Value::as_str) {
+        Some("X") => world(cad_values::Vec3::X),
+        Some("Y") => world(cad_values::Vec3::Y),
+        Some("Z") => world(cad_values::Vec3::Z),
+        Some(_) => None,
+        // A body's round edge is marked on the side that was clicked: it is measured to.
+        None => crate::dim_view::picked_at(id)
+            .filter(|_| t.kind == Kind::Dimension)
+            .and_then(|p| proj.to_screen(plane.to_world(p)))
+            .or_else(|| external_pick_screen_pos(app, &v, proj))
+            .map(HeldPick::At),
+    }
+}
+
+/// Where the number of the pick at `at` goes: under the pick, as the Measure tool has it, else
+/// over it, else to its right or left: the first of them that is not `taken` and lies wholly in
+/// `view`. Nowhere when none is. A place is the size of the chip [`pick_number`] paints for one
+/// digit, which is all a constraint tool's picks need.
+///
+/// [`pick_number`]: crate::icons::markers::pick_number
+fn chip_spot(at: Pos2, view: egui::Rect, taken: &dyn Fn(egui::Rect) -> bool) -> Option<egui::Rect> {
+    [(0.0, 16.0), (0.0, -16.0), (20.0, 0.0), (-20.0, 0.0)]
+        .into_iter()
+        .map(|(dx, dy)| egui::Rect::from_center_size(at + egui::vec2(dx, dy), egui::vec2(16.0, 20.0)))
+        .find(|spot| view.contains_rect(*spot) && !taken(*spot))
+}
+
+/// Number the picks a constraint tool is holding, in the order they were made (#28169): the
+/// highlight says what is picked, the number says which pick it is. Each is the chip the Measure
+/// tool numbers its items with. Called after the constraint glyphs are painted, which would
+/// otherwise cover a number, and after the picks a lost curve took with it are dropped. The numbers
+/// go when the picks do, on placing or cancelling. Not numbered yet: the tools that hold their
+/// picks elsewhere (Horizontal and Vertical in `point_picks`; Curvature, Constrainer and Polygon,
+/// which are `Kind::Ext`), and a set holding a pick [`held_pick`] does not place: another sketch's
+/// curve, a line's middle, a drawn 3D line or its node, a feature's axis.
+pub(crate) fn number_picks(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
+    if !matches!(t.kind, Kind::Pick(_)) {
+        return;
+    }
+    let Some(sid) = app.session.active_sketch else { return };
+    let st = crate::open_meshing::session_world(&app.session);
+    let Some(ss) = st.sketch(sid) else { return };
+    let at = |id: &String| match held_pick(app, t, &ss.sketch, &ss.plane, proj, id)? {
+        HeldPick::Curve(ci) => proj.to_screen(ss.plane.to_world(crate::sketch_tools::curve_middle(&ss.sketch, ci)?)),
+        HeldPick::At(sp) => Some(sp),
+        // On the axis, a quarter of the view's height along it from its origin: clear of the
+        // origin point, which is a pick of its own.
+        HeldPick::Axis { origin, dir } => proj.to_screen(origin + dir * (app.cam.half_height() * 0.5)),
+    };
+    // A number keeps off the constraint glyphs (a glyph sits to one side of its curve's middle,
+    // which is "under" for a curve drawn left to right) and off the numbers before it (two
+    // crossing lines have one middle, and two picks may be closer than a number is tall).
+    let mut chips: Vec<egui::Rect> = Vec::new();
+    for id in &t.picks {
+        let taken = |spot: egui::Rect| !crate::sketch_tools::clear_of_glyphs(spot) || chips.iter().any(|chip| chip.intersects(spot));
+        // All of them or none: a pick the view has no place to number would leave a 2 on screen
+        // with no 1, which misreads worse than no numbers at all.
+        let Some(spot) = at(id).and_then(|pick| chip_spot(pick, proj.rect, &taken)) else { return };
+        chips.push(spot);
+    }
+    let tk = solidcraft_theme::Tokens::get();
+    for (n, spot) in (1..).zip(chips) {
+        let rect = crate::icons::markers::pick_number(painter, &tk, spot.center(), &n.to_string());
+        crate::scenario::publish_rect(&format!("viewport:constraint_pick:{n}"), rect);
+    }
+}
+
 pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
     if t.kind == Kind::Brush3d {
         t.brush.paint(painter);
@@ -2132,30 +2272,14 @@ pub fn preview(app: &SolveApp, t: &Tool, painter: &egui::Painter, proj: &Proj) {
         let mut display_budget = solidcraft_engine::render::SamplingBudget::new(32_768, 65_536);
         let curve_stroke = Stroke::new(3.5, tk.sel_edge);
         for id in &t.picks {
-            if let Some(ci) = ss.sketch.curve_index(id) {
-                highlight_curve(&ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget);
-            } else if let Some(sp) = ss.sketch.resolve_point(id).and_then(|pi| ss.sketch.point(pi)).and_then(to) {
-                highlight_point(painter, sp);
-            } else if let Ok(v) = serde_json::from_str::<Value>(id) {
-                if let Some(axis) = v.get("axis").and_then(Value::as_str) {
-                    let dir = match axis {
-                        "X" => Some(cad_values::Vec3::X),
-                        "Y" => Some(cad_values::Vec3::Y),
-                        "Z" => Some(cad_values::Vec3::Z),
-                        _ => None,
-                    };
-                    if let Some(dir) = dir {
-                        let span = app.cam.half_height() * 2.0;
-                        paint_sketch_path(&[-dir * span, dir * span], 0, 0.0, painter, proj, curve_stroke);
-                    }
-                // A body's round edge is marked on the side that was clicked: it is measured to.
-                } else if let Some(sp) = crate::dim_view::picked_at(id)
-                    .filter(|_| t.kind == Kind::Dimension)
-                    .and_then(to)
-                    .or_else(|| external_pick_screen_pos(app, &v, proj))
-                {
-                    highlight_point(painter, sp);
+            match held_pick(app, t, &ss.sketch, &ss.plane, proj, id) {
+                Some(HeldPick::Curve(ci)) => highlight_curve(&ss.sketch, ci, &ss.plane, painter, proj, &mut display_budget),
+                Some(HeldPick::At(sp)) => highlight_point(painter, sp),
+                Some(HeldPick::Axis { origin, dir }) => {
+                    let span = app.cam.half_height() * 2.0;
+                    paint_sketch_path(&[origin - dir * span, origin + dir * span], 0, 0.0, painter, proj, curve_stroke);
                 }
+                None => {}
             }
         }
     }

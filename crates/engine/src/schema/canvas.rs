@@ -14,6 +14,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Value, json};
+use solidcraft_doc::ids::ObjectId;
 
 use super::check::whole;
 use super::frame::SketchSolve;
@@ -162,9 +163,13 @@ pub struct CanvasEditParams {
     /// The image's new centre on its plane, in mm.
     #[serde(default)]
     pub center: Option<Point2>,
-    /// Its new width, in mm (above 0, below 1e7); its height follows the image.
+    /// Its new width, in mm (above 0, below 1e7); its height follows the image unless `height` is set.
     #[serde(default)]
     pub width: Option<CanvasWidth>,
+    /// Its new explicit height, in mm (above 0, below 1e7), for non-uniform stretching; or `null`
+    /// to clear it so the height follows the image's aspect again.
+    #[serde(default)]
+    pub height: Option<CanvasWidth>,
     /// Its new rotation on the plane, in degrees (a number of 1e9 or more is ignored).
     #[serde(default)]
     pub angle: Option<f64>,
@@ -655,7 +660,8 @@ fn calibrate_required(schema: &mut Schema) {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CanvasPlaced {
     /// The new canvas's id.
-    pub canvas: u64,
+    #[schemars(with = "u64")]
+    pub canvas: ObjectId,
     /// Its name.
     pub name: String,
     /// The image's size in pixels as it shows, [width, height]: a photo's EXIF orientation applied.
@@ -686,7 +692,8 @@ pub struct CanvasFrame {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CanvasEdited {
     /// The canvas's id.
-    pub canvas: u64,
+    #[schemars(with = "u64")]
+    pub canvas: ObjectId,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -696,7 +703,8 @@ pub struct CanvasEdited {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CanvasCalibrated {
     /// The canvas's id.
-    pub canvas: u64,
+    #[schemars(with = "u64")]
+    pub canvas: ObjectId,
     /// Its width now, in mm.
     pub width: f64,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
@@ -708,7 +716,8 @@ pub struct CanvasCalibrated {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CanvasStraightened {
     /// The canvas's id.
-    pub canvas: u64,
+    #[schemars(with = "u64")]
+    pub canvas: ObjectId,
     /// Its rotation on the plane now, in degrees: above -180, at most 180.
     pub angle: f64,
     /// How far it turned, in degrees, counter-clockwise; above -90, at most 90.
@@ -722,7 +731,8 @@ pub struct CanvasStraightened {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CanvasDeleted {
     /// The id the canvas had.
-    pub deleted: u64,
+    #[schemars(with = "u64")]
+    pub deleted: ObjectId,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -732,7 +742,8 @@ pub struct CanvasDeleted {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CanvasFramed {
     /// The canvas, by id.
-    pub canvas: u64,
+    #[schemars(with = "u64")]
+    pub canvas: ObjectId,
     /// The sketch holding the rectangle, by feature id: the one being edited, or the new one.
     pub sketch: u64,
     /// Its name.
@@ -755,7 +766,8 @@ pub struct CanvasTraced {
     /// Its name.
     pub name: String,
     /// The canvas that was traced, by id.
-    pub canvas: u64,
+    #[schemars(with = "u64")]
+    pub canvas: ObjectId,
     /// How many curves the sketch was given.
     pub curves: usize,
     /// How many outlines the image held.

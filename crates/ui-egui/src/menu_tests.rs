@@ -259,6 +259,50 @@ fn a_profile_menu_with_two_sketches_selected_follows_the_profile_under_the_point
 }
 
 #[test]
+fn edit_sketch_in_place_follows_edit_sketch_and_requires_one_built_sketch() {
+    let mut app = SolveApp::new(Session::default(), Services::default());
+    let mut sketches = Vec::new();
+    for name in ["Base", "Guide"] {
+        sketches.push(app.run("sketch.create", json!({"plane":"XY","name":name})).unwrap()["sketch"].as_u64().unwrap());
+        app.run("sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[40,30]})).unwrap();
+        app.run("sketch.finish", json!({})).unwrap();
+    }
+    let id = sketches[0];
+    app.run("select.set", json!({"items":[{"type":"profile","sketch":id,"index":0}]})).unwrap();
+    for target in [Target::Sketch { id }, Target::Timeline { feature: id }, Target::Viewport] {
+        let items = context_menu::items(&app, &target);
+        let edit = items.iter().position(|item| item.label == "Edit Sketch").unwrap();
+        assert_eq!(items[edit + 1].label, "Edit Sketch in Place");
+        assert_eq!(items[edit + 1].params, Some(json!({"sketch":id})));
+        assert!(items[edit + 1].enabled);
+    }
+    app.run("select.set", json!({"items":[{"type":"feature","id":id},{"type":"feature","id":sketches[1]}]})).unwrap();
+    for target in [Target::Sketch { id }, Target::Timeline { feature: id }] {
+        assert!(!find(&context_menu::items(&app, &target), "Edit Sketch in Place").enabled);
+    }
+    app.run("select.clear", json!({})).unwrap();
+    app.run("solid.extrude", json!({"sketch":"Guide","distance":10})).unwrap();
+    app.edit_sketch(sketches[1]);
+    assert_eq!(app.session.doc.marker, Some(2));
+    for target in [Target::Sketch { id }, Target::Timeline { feature: id }] {
+        let items = context_menu::items(&app, &target);
+        assert!(!find(&items, "Edit Sketch in Place").enabled);
+        assert!(find(&items, "Edit Sketch").enabled);
+    }
+    // A stale menu action must not finish Guide and restore its marker either.
+    app.open_sketch(id, None, None, crate::SketchOpen::InPlace);
+    assert_eq!(app.session.active_sketch, Some(sketches[1]));
+    assert_eq!(app.session.doc.marker, Some(2));
+    app.finish_sketch();
+    assert_eq!(app.session.doc.marker, None);
+    assert!(find(&context_menu::items(&app, &Target::Sketch { id }), "Edit Sketch in Place").enabled);
+    app.run("timeline.roll_to", json!({"position":0})).unwrap();
+    let items = context_menu::items(&app, &Target::Timeline { feature: id });
+    assert!(!find(&items, "Edit Sketch in Place").enabled);
+    assert!(find(&items, "Edit Sketch").enabled);
+}
+
+#[test]
 fn brush_3d_from_the_context_menu_discards_an_untouched_empty_sketch() {
     let mut h = crate::scenario::Harness::new();
     let sketch = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
@@ -1692,7 +1736,7 @@ fn canvas_menu_hides_renames_calibrates_and_deletes() {
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let id = app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap();
+    let id = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"]).unwrap();
     let t = Target::Canvas { id };
     act(&mut app, &t, "Show/Hide");
     assert!(!app.session.doc.canvases[0].visible);
@@ -1740,8 +1784,8 @@ fn deleting_sketch_entities_ignores_a_canvas_removed_by_undo() {
         png.extend(2u32.to_be_bytes());
         png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
         let data = crate::scenario::image_file(&png);
-        let kept = app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"].as_u64().unwrap();
-        let removed = app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"].as_u64().unwrap();
+        let kept = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"]).unwrap();
+        let removed = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 40})).unwrap()["canvas"]).unwrap();
         // A Browser selection is UI state, so Undo leaves the removed canvas picked.
         app.tree.picked_canvases = vec![removed];
         app.run("edit.undo", json!({})).unwrap();
@@ -1781,8 +1825,8 @@ fn edit_canvas_from_the_toolbar_edits_the_picked_canvas() {
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let first = app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap();
-    let second = app.run("canvas.insert", json!({"path": data, "plane": "XZ", "width": 80})).unwrap()["canvas"].as_u64().unwrap();
+    let first = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"]).unwrap();
+    let second = ObjectId::from_json(&app.run("canvas.insert", json!({"path": data, "plane": "XZ", "width": 80})).unwrap()["canvas"]).unwrap();
     app.tree.picked_canvases = vec![second];
     assert!(!crate::sketch_tools::start_hook(&mut app, "canvas.edit"));
     let panel = app.tree.canvas_panel.clone().unwrap();
@@ -1892,9 +1936,9 @@ fn show_hide_and_lock_take_every_selected_canvas_and_construction_row() {
     let png = crate::scenario::image_file(&[
         0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0, 0, 0, 0,
     ]);
-    let canvases: Vec<u64> = ["XY", "XZ", "YZ"]
+    let canvases: Vec<ObjectId> = ["XY", "XZ", "YZ"]
         .iter()
-        .map(|plane| app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"].as_u64().unwrap())
+        .map(|plane| ObjectId::from_json(&app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"]).unwrap())
         .collect();
     app.tree.picked_canvases = canvases[..2].to_vec();
     let state = |app: &SolveApp| app.session.doc.canvases.iter().map(|c| (c.visible, c.locked)).collect::<Vec<_>>();
@@ -2302,7 +2346,7 @@ fn rename_shows_f2_and_f2_with_a_menu_open_renames_what_the_menu_is_for() {
     png.extend(200u32.to_be_bytes());
     png.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
     let data = crate::scenario::image_file(&png);
-    let canvas = h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"].as_u64().unwrap();
+    let canvas = ObjectId::from_json(&h.app.run("canvas.insert", json!({"path": data, "plane": "XY", "width": 80})).unwrap()["canvas"]).unwrap();
     let rename_key = |app: &SolveApp, target: &Target| {
         context_menu::entries(app, target)
             .into_iter()
@@ -3036,7 +3080,7 @@ fn every_context_target_has_identified_icon_rows_including_submenus() {
         Target::NamedViews,
         Target::ViewGizmo,
         Target::NamedView { name: "Top".into() },
-        Target::Canvas { id: 1 },
+        Target::Canvas { id: ObjectId::numbered(1) },
         Target::Section { plane: 1 },
         Target::Analysis,
         Target::Folder { component: 0, folder: "bodies".into(), scope: "c0".into() },
@@ -3321,9 +3365,9 @@ fn browser_plane_canvas_and_joint_delete_take_every_selected_row() {
     let png = crate::scenario::image_file(&[
         0x89, b'P', b'N', b'G', 13, 10, 26, 10, 0, 0, 0, 13, b'I', b'H', b'D', b'R', 0, 0, 0, 2, 0, 0, 0, 2, 8, 6, 0, 0, 0, 0, 0, 0, 0,
     ]);
-    let canvases: Vec<u64> = ["XY", "XZ", "YZ"]
+    let canvases: Vec<ObjectId> = ["XY", "XZ", "YZ"]
         .iter()
-        .map(|plane| h.app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"].as_u64().unwrap())
+        .map(|plane| ObjectId::from_json(&h.app.run("canvas.insert", json!({"path": png, "plane": plane, "width": 40})).unwrap()["canvas"]).unwrap())
         .collect();
     h.app.tree.picked_canvases = canvases[..2].to_vec();
     delete_from_menu(&mut h, &Target::Canvas { id: canvases[0] });

@@ -311,45 +311,8 @@ pub(crate) fn faces_met_first(long: &Body, original: &Body, inside: &[Vec3], tar
     Ok(met.into_iter().map(|m| (m.face, m.points.into_iter().map(|[x, y, z]| Vec3::new(x, y, z)).collect())).collect())
 }
 
-/// What an extrude To Next found ([`extrude_to_next`]). Bodies are named by their position in
-/// the bodies given.
-#[derive(Clone, Debug)]
-pub enum ToNextEnd {
-    /// Every part of the profile ends at the first face it meets: the kept solid, the bodies its
-    /// ends lie on, and whether it started inside their material (and ends where it leaves it).
-    Stopped {
-        /// The kept solid; its history is over `[prism, bodies…]`.
-        body: Box<Body>,
-        /// The bodies the ends lie on, least first.
-        hit: Vec<usize>,
-        /// The profile started inside the bodies' material.
-        inside: bool,
-    },
-    /// Part of the profile meets no body: `near` lies on the far end of that part.
-    Missed {
-        /// A point on the far end of the part that meets nothing.
-        near: Vec3,
-    },
-    /// Part of the profile runs on past the side of body `body`, beyond its face `face`, which
-    /// faces away from the start somewhere.
-    RunsOnPast {
-        /// The body.
-        body: usize,
-        /// Its face.
-        face: usize,
-    },
-    /// Whether face `face` of body `body` faces the start all over is not proved.
-    Unproved {
-        /// The body.
-        body: usize,
-        /// Its face.
-        face: usize,
-    },
-    /// Part of the profile starts inside a body and part outside.
-    Mixed,
-    /// No solid body lies in the prism's way.
-    NoBody,
-}
+/// What an extrude To Next found ([`extrude_to_next`]), over solidcore's body: kernel-api's value.
+pub type ToNextEnd = solidcraft_kernel_api::op_values::ToNextEnd<Body>;
 
 /// A solid extrude To Next, as solidcore-ops does it ([`solidcore_ops::stop::extrude_to_next`]):
 /// the straight prism `prism`, run along `along` from its start cap past every body, cut where
@@ -493,8 +456,8 @@ fn face_sides(body: &Body, side: &ToolSide) -> Result<Vec<f64>> {
 /// face is: two pieces of a long plane cut from one corner share that corner, and a point inside
 /// the short piece can lie as near the long one's corners.
 fn nearest_faces(body: &Body, at: &[Vec3], _region: &[usize]) -> Result<Vec<usize>> {
-    let exact: Option<Vec<usize>> = at.iter().map(|p| exact_nearest_face(body, *p)).collect();
-    if let Some(faces) = exact {
+    let exact = at.iter().map(|p| exact_nearest_face(body, *p)).collect::<Result<Vec<_>>>()?;
+    if let Some(faces) = exact.into_iter().collect::<Option<Vec<usize>>>() {
         return Ok(faces);
     }
     let m = body.mesh(&crate::MeshTolerance::chord(body.size() * 2e-3))?;
@@ -518,12 +481,29 @@ fn nearest_faces(body: &Body, at: &[Vec3], _region: &[usize]) -> Result<Vec<usiz
 /// is the point's distance to the far corner of the body's box (past which no face lies), with
 /// room to spare. A fixed reach would leave a far point measured to some faces only, the nearest
 /// of those perhaps not the nearest face. `None` for a body without solidcore form, or one the
-/// kernel can't measure.
-fn exact_nearest_face(body: &Body, p: Vec3) -> Option<usize> {
-    let form = body.ops_body()?;
-    let (lo, hi) = form.0.bounds().ok()?;
-    let far = solidcore_ops::measure::box_max_distance_to_point(lo, hi, [p.x, p.y, p.z]).ok()?;
-    body.face_within(p, far + body.size().max(1.0)).ok().flatten()
+/// kernel can't measure: the caller has the display triangles for those. An error only for a call
+/// stopped part way ([`stopped_part_way`]), which says nothing of the body.
+pub(crate) fn exact_nearest_face(body: &Body, p: Vec3) -> Result<Option<usize>> {
+    let form = match body.ops_body_result("nearest face", || KernelError::Invalid("nearest face: a mesh body".into())) {
+        Ok(form) => form,
+        Err(_) if body.ops_settled() => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let bounds = match form.0.bounds() {
+        Ok(bounds) => bounds,
+        Err(e) if stopped_part_way(&e) => return Err(crate::body::ops_failure("nearest face", e)),
+        Err(_) => return Ok(None),
+    };
+    let Ok(far) = solidcore_ops::measure::box_max_distance_to_point(bounds.0, bounds.1, [p.x, p.y, p.z]) else { return Ok(None) };
+    let reach = far + body.size().max(1.0);
+    let measured = body.measured_face_distances(p, reach)?.unwrap_or_default();
+    Ok(measured.into_iter().filter(|&(_, d)| d <= reach).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(face, _)| face))
+}
+
+/// Whether a solidcore call was stopped rather than refused: cancelled, made from inside another
+/// kernel call, or out of the fuel its caller gave it.
+pub(crate) fn stopped_part_way(e: &solidcore_ops::Error) -> bool {
+    matches!(e, solidcore_ops::Error::Reentered | solidcore_ops::Error::Cancelled | solidcore_ops::Error::OutOfFuel { .. })
 }
 
 /// For each point, the face of `body` nearest it, by each face's exact closest point. A point as
@@ -628,13 +608,13 @@ fn mutual_trim_faces(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep, ext
     let on_a = SplitTool::Face { body: b, face: 0 };
     let on_b = SplitTool::Face { body: a, face: 0 };
     let ra = relation(a, &on_a)?;
-    if ra == Relation::Short {
+    if matches!(ra, Relation::Short) {
         let ga = grown(a, &on_a, extend, "first")?;
         let tb = cut_by(b, &SplitTool::Face { body: &ga, face: 0 }, keep_b, extend, "second")?;
         return Ok((ga, tb));
     }
     let rb = relation(b, &on_b)?;
-    if rb == Relation::Short {
+    if matches!(rb, Relation::Short) {
         let gb = grown(b, &on_b, extend, "second")?;
         let ta = cut_by(a, &SplitTool::Face { body: &gb, face: 0 }, keep_a, extend, "first")?;
         return Ok((ta, gb));
@@ -893,10 +873,10 @@ fn unmeasured() -> KernelError {
 }
 
 /// How a surface meets the other's surface ([`relation`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 enum Relation {
-    /// The tool crosses it.
-    Crosses,
+    /// The tool crosses it: `x` split where it does.
+    Crosses(Box<Body>),
     /// It ends on the tool.
     Ends,
     /// It stops short of the tool.
@@ -912,7 +892,7 @@ fn cut_by(x: &Body, tool: &SplitTool, keep: TrimKeep, extend: bool, name: &str) 
 /// What [`cut_by`] does once `x` meets `tool` as `r` says ([`relation`]).
 fn acted(x: &Body, tool: &SplitTool, r: Relation, keep: TrimKeep, extend: bool, name: &str) -> Result<Body> {
     match r {
-        Relation::Crosses => trim_keep(x, tool, keep),
+        Relation::Crosses(split) => keep_pieces(x, &split, tool, keep, nearest_faces),
         Relation::Ends => Ok(whole(x)),
         Relation::Short => grown(x, tool, extend, name),
     }
@@ -929,42 +909,24 @@ fn grown(x: &Body, tool: &SplitTool, extend: bool, name: &str) -> Result<Body> {
     crate::extend_surface(x, &[edge], &natural(ExtendLimit::UpTo(tool)))
 }
 
-/// How `x` meets `tool`, the surface of a face continued where it ends inside `x`: crossed where
-/// its mesh's vertices lie on both sides of the tool or the exact split cuts it; ending on it
-/// where it comes within [`touch_of`]; else short of it. A tool face that ends inside `x` and
-/// can't be continued past that edge is taken as it reaches, as before continuing was asked; a
-/// cut by it that then stops short is refused saying why it wasn't continued.
+/// How `x` meets `tool`, the surface of a face continued where it ends inside `x`, by the B-rep
+/// ([`face_meet`]): crossed where the split leaves pieces on both sides of the tool; ending on
+/// it where it splits `x` only along a tangent contact, or where its boundary lies on it; else
+/// short of it. A tool face that ends inside `x` and can't be continued past that edge is
+/// refused saying why it wasn't continued ([`crate::splitface::split_if_crossed`]).
 fn relation(x: &Body, tool: &SplitTool) -> Result<Relation> {
-    let side = ToolSide::of(tool, x)?;
-    let size = x.size();
-    let touch = touch_of(x);
-    let m = x.mesh(&crate::MeshTolerance::chord(size * 2e-3))?;
-    let (mut lo, mut hi, mut near) = (f64::INFINITY, f64::NEG_INFINITY, f64::INFINITY);
-    for p in &m.positions {
-        let v = side.at(*p);
-        if !v.is_finite() {
-            return Err(KernelError::Failed("the other surface cannot be evaluated over this one".into()));
+    Ok(match face_meet(x, tool, false)? {
+        FaceMeet::Split(split) => {
+            // A tangent tool can split a face along its contact line without
+            // crossing it. Only pieces on both sides require a side selection;
+            // otherwise the original surface ends on the tool and stays whole.
+            let side = ToolSide::of(tool, x)?;
+            let sides = face_sides(&split, &side)?;
+            let touch = touch_of(x);
+            if sides.iter().any(|s| *s > touch) && sides.iter().any(|s| *s < -touch) { Relation::Crosses(split) } else { Relation::Ends }
         }
-        lo = lo.min(v);
-        hi = hi.max(v);
-        near = near.min(v.abs());
-    }
-    // Vertices on both sides say the tool crosses. All on one side says nothing about the
-    // inside (a flat sheet meshes to its corners), so there the exact split is asked: it cuts
-    // the face only where the tool meets it. A split that finds nothing to cut says so as
-    // invalid input; any other error is told.
-    let crosses = (lo < -touch && hi > touch)
-        || match crate::splitface::split_any(x, &[0], tool) {
-            Ok((split, _)) => split.face_count() > x.face_count(),
-            Err(KernelError::Invalid(_)) => false,
-            Err(e) => return Err(e),
-        };
-    Ok(if crosses {
-        Relation::Crosses
-    } else if near <= touch {
-        Relation::Ends
-    } else {
-        Relation::Short
+        FaceMeet::Ends => Relation::Ends,
+        FaceMeet::Short => Relation::Short,
     })
 }
 
@@ -1869,6 +1831,19 @@ mod tests {
         let (ta, strip) = mutual_trim(&arch, &top, TrimKeep::Side(Vec3::new(0.0, 0.0, 4.0)), TrimKeep::Side(Vec3::ZERO), false).unwrap();
         assert!(rel(area(&strip), 10.0 * 2.0 * 24.0_f64.sqrt()) < 1e-6, "{}", area(&strip));
         assert!(ta.face_count() == 2 && measure(&ta).unwrap().bbox.min.z.abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_surface_ending_on_a_tool_uses_its_exact_boundary() {
+        // The arc spans -1/2 to 1/2 radians, so its exact middle is (5, 0).
+        // Sweeping along z leaves a cylindrical sheet tangent to x = 5 at that
+        // boundary middle. An odd number of display facets misses angle zero;
+        // an even number includes it. Contact must keep the same single face.
+        let sheet = extrude_sheet(&Plane::XY, &[vec![Seg2::Arc { center: Vec2::ZERO, radius: 5.0, start: -0.5, sweep: 1.0 }]], 0.0, 10.0).unwrap();
+        let tool = SplitTool::Plane(Plane::new(Vec3::new(5.0, 0.0, 0.0), Vec3::Y, Vec3::Z).unwrap());
+        let kept = cut_by(&sheet, &tool, TrimKeep::Side(Vec3::new(5.0, 0.0, 5.0)), false, "first").unwrap();
+        assert_eq!(kept.face_count(), 1);
+        assert!(kept.same(&sheet));
     }
 
     /// A point to keep on the cut is refused in the same words by the whole-sheet trim and by a

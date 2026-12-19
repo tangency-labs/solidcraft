@@ -2768,3 +2768,57 @@ fn a_screen_frame_is_at_most_the_declared_size_with_four_bytes_a_pixel() {
     assert!(screen::Frame { width: 2, height: 2, rgba: vec![0; 15] }.check(&spec).is_err());
     assert!(screen::Frame { width: 0, height: 2, rgba: Vec::new() }.check(&spec).is_err());
 }
+
+#[test]
+fn panel_toolbar_enabled_flags_validate_and_round_trip() {
+    for enabled in [json!(true), json!(false), json!({"bind": "/picked"}), json!({"bind": "bad"})] {
+        let mut value = panel_manifest();
+        value["runtime"]["ui"]["panels"][0]["layout"]["nodes"][0]["widget"] =
+            json!({"toolbar": [{"label": "Make", "entry": "make", "enabled": enabled}]});
+        let parsed = parse(&value).unwrap();
+        let ui = parsed.runtime.unwrap().ui.unwrap();
+        let encoded = serde_json::to_value(&ui).unwrap();
+        assert_eq!(encoded["panels"][0]["layout"]["nodes"][0]["widget"]["toolbar"][0]["enabled"], enabled);
+        assert_eq!(serde_json::from_value::<ui::Declarations>(encoded).unwrap(), ui);
+    }
+    let old = parse(&panel_manifest()).unwrap().runtime.unwrap().ui.unwrap();
+    let encoded = serde_json::to_value(old).unwrap();
+    assert!(encoded["panels"][0]["layout"]["nodes"][0]["widget"]["button"].get("enabled").is_none());
+}
+
+#[test]
+fn panel_icons_collect_svg_paths_and_allow_up_to_package_path_limit() {
+    let long_svg = format!("icons/{}.svg", "a".repeat(118));
+    assert_eq!(long_svg.len(), 128);
+    let mut value = manifest();
+    value["capabilities"] = json!(["commands@0.2", "ui@0.1"]);
+    value["runtime"]["entries"] = json!(["make"]);
+    value["runtime"]["ui"] = json!({
+        "ui_version": 1,
+        "panels": [{
+            "id": "ops",
+            "title": "Operations",
+            "zones": ["right"],
+            "layout": {
+                "root": 0,
+                "nodes": [
+                    {"widget": {"group": [1, 2]}},
+                    {"widget": {"toolbar": [
+                        {"label": "Up", "icon": "icons/up.svg", "entry": "make"},
+                        {"label": "Stock", "icon": "box", "entry": "make"},
+                        {"label": "Plain", "icon": null, "entry": "make"}
+                    ]}},
+                    {"widget": {"button": {"label": "Long", "icon": long_svg, "entry": "make"}}}
+                ]
+            }
+        }]
+    });
+    let ui = parse(&value).unwrap().runtime.unwrap().ui.unwrap();
+    assert_eq!(
+        ui.panel_icons(),
+        vec![
+            ("runtime.ui.panels.ops.layout.nodes.1.widget.toolbar.0.icon".into(), "icons/up.svg".into()),
+            ("runtime.ui.panels.ops.layout.nodes.2.widget.button.icon".into(), long_svg),
+        ]
+    );
+}
