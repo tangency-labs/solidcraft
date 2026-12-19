@@ -1,0 +1,1 @@
+split: refine operand tolerances when a vertex sits strictly past coincidence reach inside the sum-tolerance band of another operand's planar face (#35092)

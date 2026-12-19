@@ -247,6 +247,118 @@ fn distinct_circular_rims(k: &Kernel, a: &Brep, b: &Brep) -> Result<f64> {
     Ok(smallest)
 }
 
+const OP_DISTINCT_VERTEX_PLANES: &str = "boolean::operand_tolerances::distinct_vertex_planes";
+
+/// A planar face of one operand used to detect vertices of the other operand sitting strictly
+/// past coincidence reach yet inside the intersection search band (`v.tol + f.tol`).
+struct PlanarFaceBox {
+    origin: Point3,
+    normal: Point3,
+    tol: f64,
+    bbox: Extent3d,
+}
+
+/// Vertices of `other` sitting near a planar face of `body` with a plane separation strictly past
+/// coincidence reach (`coincidence_reach_3d`) and within the intersection search band
+/// (`zone_reach_3d(v.tol + f.tol)`). In that sum-tolerance band, the intersector can graze or
+/// imprint the vertex onto the face's boundary while topological sector classification treats it
+/// as strictly outside the plane (#35092). Resolve the smallest such separation before any face
+/// pair is classified; coincidences (`<= coincidence_reach_3d`) are left untouched.
+fn distinct_vertex_planes(k: &Kernel, body: &Brep, other: &Brep) -> Result<f64> {
+    let mut smallest = f64::INFINITY;
+    let mut faces: Vec<PlanarFaceBox> = Vec::new();
+    let mut max_face_tol = 0.0_f64;
+    let mut max_origin_scale = 0.0_f64;
+    for f in body.faces().ids() {
+        k.check_cancelled(OP_DISTINCT_VERTEX_PLANES)?;
+        let face = body.face(f)?;
+        let Some(SurfaceKind::Plane(plane)) = face.surface.as_ref().map(Surface::kind) else {
+            continue;
+        };
+        let pos = plane.position();
+        let raw_n = pos.z_axis();
+        let len = raw_n.length();
+        if !(len.is_finite() && len > 0.0) {
+            continue;
+        }
+        let normal = raw_n * (1.0 / len);
+        let origin = pos.origin();
+        if !(origin.x.is_finite()
+            && origin.y.is_finite()
+            && origin.z.is_finite()
+            && normal.x.is_finite()
+            && normal.y.is_finite()
+            && normal.z.is_finite())
+        {
+            continue;
+        }
+        let bbox = crate::query::api_queries::face_bounding_box(k, body, f, false)?;
+        if !bbox.is_defined() {
+            continue;
+        }
+        let tol = face.tolerance.max(body.tolerance());
+        if !(tol.is_finite() && tol > 0.0) {
+            continue;
+        }
+        max_face_tol = max_face_tol.max(tol);
+        max_origin_scale = max_origin_scale
+            .max(origin.x.abs())
+            .max(origin.y.abs())
+            .max(origin.z.abs());
+        faces.push(PlanarFaceBox {
+            origin,
+            normal,
+            tol,
+            bbox,
+        });
+    }
+    if faces.is_empty() {
+        return Ok(smallest);
+    }
+    let index = SpatialIndex::new(faces.iter().map(|pf| Some(pf.bbox)));
+    for vid in other.vertices().ids() {
+        k.check_cancelled(OP_DISTINCT_VERTEX_PLANES)?;
+        let v = other.vertex(vid)?;
+        let p = v.point;
+        if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+            continue;
+        }
+        let v_tol = v.tolerance.max(other.tolerance());
+        if !(v_tol.is_finite() && v_tol > 0.0) {
+            continue;
+        }
+        let p_scale = p.x.abs().max(p.y.abs()).max(p.z.abs());
+        let search = zone_reach_3d(v_tol + max_face_tol, p_scale.max(max_origin_scale));
+        let p_box = Extent3d::from_point(p);
+        for candidate in index.near_point(p, search) {
+            k.check_cancelled(OP_DISTINCT_VERTEX_PLANES)?;
+            let Some(pf) = faces.get(candidate) else {
+                continue;
+            };
+            let origin_scale = pf
+                .origin
+                .x
+                .abs()
+                .max(pf.origin.y.abs())
+                .max(pf.origin.z.abs());
+            let size = p_scale.max(origin_scale);
+            let reach = zone_reach_3d(v_tol + pf.tol, size);
+            if pf.bbox.min_distance_squared(&p_box) > reach * reach {
+                continue;
+            }
+            let delta = p - pf.origin;
+            let raw = delta.dot(pf.normal).abs();
+            let round = gamma(16) * delta.length() + UNDERFLOW_ROOT;
+            let separation = raw - round;
+            let contact = coincidence_reach_3d(k, v_tol, pf.tol, size);
+            if separation > contact && separation <= reach {
+                smallest = smallest.min(separation);
+            }
+        }
+    }
+    Ok(smallest)
+}
+
 fn resolve_distinct_corner_feet(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     let zone = a.tolerance().min(b.tolerance());
     let first = distinct_corner_feet(k, a, &Balls::of(b)?, zone)?;
@@ -321,6 +433,8 @@ fn shortest_edge(b: &Brep) -> Result<f64> {
 pub fn matched_tolerances(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> {
     tightened_to_finer(k, a, b)?;
     resolve_distinct_corner_feet(k, a, b)?;
+    let vp_clearance = distinct_vertex_planes(k, a, b)?.min(distinct_vertex_planes(k, b, a)?);
+    tighten_for_clearance(k, a, b, vp_clearance)?;
     let rim_clearance = distinct_circular_rims(k, a, b)?;
     tighten_for_clearance(k, a, b, rim_clearance)?;
     squeezed_into_balls(k, b, a)?;
@@ -893,5 +1007,66 @@ mod tests {
         let near: Vec<f64> = balls.near(9.9999).iter().map(|b| b.0.x).collect();
         assert_eq!(near, vec![9.9998, 10.0, 10.0001]);
         assert!(balls.near(5.0).is_empty());
+    }
+
+    #[test]
+    fn distinct_vertex_planes_resolves_sum_band_only_past_coincidence_reach() {
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let base = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 1.0).unwrap();
+
+        // A vertex sitting strictly past coincidence reach (1e-5) and inside the sum-tolerance
+        // band (<= 2e-5) reports that plane separation and tightens both operands.
+        let in_band =
+            create_box(&mut k, Point3::new(2.0, 2.0, 1.0 + 1.1e-5), 4.0, 4.0, 1.0).unwrap();
+        let sep = distinct_vertex_planes(&k, &base, &in_band).unwrap();
+        assert!((sep - 1.1e-5).abs() < 1e-10, "sep={sep}");
+
+        let mut a = brep_copy(&mut k, &base).unwrap();
+        let mut b = brep_copy(&mut k, &in_band).unwrap();
+        let before = a.tolerance();
+        matched_tolerances(&mut k, &mut a, &mut b).unwrap();
+        let expected = zone_tolerance(FEATURE_MARGIN * 1.1e-5);
+        assert!(a.tolerance() <= expected + 1e-12 && a.tolerance() < before);
+        assert!(b.tolerance() <= expected + 1e-12 && b.tolerance() < before);
+
+        // Coincidence (<= 1e-5) is left untouched.
+        let at_contact =
+            create_box(&mut k, Point3::new(2.0, 2.0, 1.0 + 1.0e-5), 4.0, 4.0, 1.0).unwrap();
+        assert!(distinct_vertex_planes(&k, &base, &at_contact)
+            .unwrap()
+            .is_infinite());
+        let mut a_c = brep_copy(&mut k, &base).unwrap();
+        let mut b_c = brep_copy(&mut k, &at_contact).unwrap();
+        matched_tolerances(&mut k, &mut a_c, &mut b_c).unwrap();
+        assert_eq!(a_c.tolerance(), before);
+        assert_eq!(b_c.tolerance(), before);
+
+        // Beyond the sum-tolerance band (> 2e-5) is left untouched.
+        let past_band =
+            create_box(&mut k, Point3::new(2.0, 2.0, 1.0 + 3.0e-5), 4.0, 4.0, 1.0).unwrap();
+        assert!(distinct_vertex_planes(&k, &base, &past_band)
+            .unwrap()
+            .is_infinite());
+    }
+
+    #[test]
+    fn distinct_vertex_planes_polls_cancellation() {
+        use crate::error::SolidError;
+        use crate::kernel::CancelToken;
+        use crate::primitive::api_primitives::create_box;
+
+        let mut k = Kernel::default();
+        let a = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 1.0).unwrap();
+        let b = create_box(&mut k, Point3::new(2.0, 2.0, 1.0 + 1.1e-5), 4.0, 4.0, 1.0).unwrap();
+        k.set_cancel_token(CancelToken::with_fuel(2));
+        assert!(matches!(
+            distinct_vertex_planes(&k, &a, &b),
+            Err(SolidError::OutOfFuel {
+                operation: OP_DISTINCT_VERTEX_PLANES,
+                ..
+            })
+        ));
     }
 }
