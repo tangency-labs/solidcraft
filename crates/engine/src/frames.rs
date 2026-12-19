@@ -228,6 +228,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.emboss" => &[("face", Make)],
         "solid.dome" => &[("face", Pick), ("body", Body)],
         "solid.draft" => &[("faces", Picks), ("neutral", Plane), ("pull", Dir), ("body", Body)],
+        "solid.parting_draft" => &[("plane", Plane), ("exclude", Picks), ("body", Body)],
         "solid.press_pull" => &[("face", Pick), ("edges", Picks), ("body", Body), ("face_body", Body)],
         "solid.replace_face" => &[("faces", Picks), ("target_face", Pick), ("target", Plane), ("body", Body)],
         // A dogbone's edges, its faces and the bit's axis, all in the frame of the body picked.
@@ -2302,6 +2303,15 @@ fn map_local_with_input(
     let mut m =
         Mapper { s, world, f: command_frames, first, changed: id == TRANSFORM_FACE, here: false, design, face_captured_bodies: face_captures };
     let body = obj.get("body").or_else(|| obj.get("face_body")).and_then(Value::as_str).map(str::to_string);
+    // Parting Draft with no `body` drafts the only body there is, so its plane goes into that
+    // body's frame too.
+    let body = body.or_else(|| {
+        let only = |state: &solidcraft_doc::ModelState| match state.bodies.as_slice() {
+            [b] => Some(b.name.clone()),
+            _ => None,
+        };
+        (id == "solid.parting_draft").then(|| input.map_or_else(|| only(&s.model.state()), only)).flatten()
+    });
     let mut out: Map<String, Value> = obj.clone();
     // A literal start in free space belongs to the active component. With a named body, leave
     // the old pick in that body's frame when the position is actually on a placed face.

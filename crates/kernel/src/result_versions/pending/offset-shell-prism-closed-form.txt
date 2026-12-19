@@ -1,0 +1,1 @@
+offset: a shell that opens one end face of a proved uniform prism is the body less the prism of its section moved in by the wall, by the kernel's boolean, not the general offset engine (#34287)

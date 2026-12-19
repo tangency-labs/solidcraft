@@ -46,6 +46,424 @@ use solidcore_ops::{
     Error, FitKind, Order, SetBack, Turn, Unblendable,
 };
 
+/// A knob of radius 20 and height 15 with `count` scallops: cylinders of radius 8 centred
+/// on its side at `phase` plus whole turns of 2 pi / `count` from +Y, cut from z = 2 up,
+/// each scallop's floor edge rounded at 5.
+struct ScallopedKnob {
+    /// The knob before its top face is rounded.
+    body: Body,
+    /// The top face's rim, by place in the edge list.
+    rim: Vec<usize>,
+    /// The edges round the outside of one scallop: its two walls, the floor round's
+    /// feet on the side and the floor's arc between them.
+    walls: [usize; 5],
+    /// The sine and cosine of the angle that turns (0, 20) to that scallop's axis.
+    frame: (f64, f64),
+    /// [`free_faces_above`] the rim's level with only the rim rounded at 3.5.
+    rim_only: usize,
+    /// The volume with only the rim rounded.
+    rim_rounded: f64,
+    tolerance: f64,
+}
+
+fn scalloped_knob(count: u32, phase: f64, which: u32) -> ScallopedKnob {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let options = BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..BlendOptions::default()
+    };
+    let step = 2.0 * PI / f64::from(count);
+    let mut knob = make_cylinder([0.0; 3], 20.0, 15.0).unwrap();
+    for i in 0..count {
+        let (sin, cos) = det::sin_cos(f64::from(i) * step + phase);
+        let cutter = make_cylinder([-20.0 * sin, 20.0 * cos, 2.0], 8.0, 13.0).unwrap();
+        knob = boolean(knob, cutter, BooleanOp::Subtract).unwrap().unwrap();
+        let floor = edge_at(&knob, [-12.0 * sin, 12.0 * cos, 2.0]);
+        blend_with(
+            &knob,
+            Blend::Round,
+            &[floor],
+            &[5.0],
+            &[],
+            Corners::Filled,
+            options,
+        )
+        .expect("scallop floor round");
+    }
+
+    let (k, brep) = kernel_copy(&knob);
+    let top = brep
+        .face_list()
+        .iter()
+        .copied()
+        .find(|&face| {
+            let bounds = face_bounding_box(&k, &brep, face, true).unwrap();
+            (bounds.min().z - 15.0).abs() <= brep.tolerance()
+                && (bounds.max().z - 15.0).abs() <= brep.tolerance()
+        })
+        .unwrap();
+    let rim: Vec<_> = brep
+        .edge_list()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &e)| {
+            edge::faces(&brep, e, None)
+                .unwrap()
+                .contains(&top)
+                .then_some(i)
+        })
+        .collect();
+    // In the scallop's frame the side's circle has its centre at (0, 0) and the
+    // scallop's at (0, 20): they cross at y = (400 + 400 - 64) / 40 = 18.4. The floor
+    // round is the torus of tube 5 about the circle of radius 3 at z = 7; its foot on
+    // the side 5.5 from the scallop's axis lies at y = (800 - 5.5^2) / 40.
+    let frame = det::sin_cos(f64::from(which) * step + phase);
+    let (sin, cos) = frame;
+    let wall_x = det::sqrt(400.0 - 18.4 * 18.4);
+    let foot_y = (800.0 - 5.5 * 5.5) / 40.0;
+    let foot_x = det::sqrt(400.0 - foot_y * foot_y);
+    let foot_z = 7.0 - det::sqrt(25.0 - 2.5 * 2.5);
+    let walls = [
+        [wall_x, 18.4, 9.25],
+        [foot_x, foot_y, foot_z],
+        [0.0, 20.0, 2.0],
+        [-foot_x, foot_y, foot_z],
+        [-wall_x, 18.4, 9.25],
+    ]
+    .map(|[u, v, z]| nearest_edge(&knob, [u * cos - v * sin, u * sin + v * cos, z]));
+    let body = Body::from_smb(knob.to_smb(false).unwrap(), false).unwrap();
+    blend_with(
+        &knob,
+        Blend::Round,
+        &rim,
+        &[3.5],
+        &[],
+        Corners::Filled,
+        options,
+    )
+    .expect("top face round");
+    ScallopedKnob {
+        body,
+        rim,
+        walls,
+        frame,
+        rim_only: free_faces_above(&knob, 11.5),
+        rim_rounded: volume(&knob),
+        tolerance: brep.tolerance(),
+    }
+}
+
+/// Faces reaching above `level` with neither an analytic surface nor a blend definition,
+/// such as a corner's fill. On a scalloped knob the rim's level is above the walls'
+/// straight part at z = 11.5.
+fn free_faces_above(body: &Body, level: f64) -> usize {
+    let (k, brep) = kernel_copy(body);
+    brep.face_list()
+        .iter()
+        .filter(|&&f| {
+            let bounds = face_bounding_box(&k, &brep, f, true).unwrap();
+            let surface = brep.face(f).unwrap().surface.as_ref().unwrap();
+            bounds.max().z > level + brep.tolerance()
+                && surface.procedural_blend().is_none()
+                && !matches!(
+                    surface.kind(),
+                    SurfaceKind::Plane(_)
+                        | SurfaceKind::Cone(_)
+                        | SurfaceKind::Sphere(_)
+                        | SurfaceKind::Torus(_)
+                        | SurfaceKind::SurfOfRevolution(_)
+                        | SurfaceKind::SurfOfExtrusion(_)
+                )
+        })
+        .count()
+}
+
+/// Faces with a blend definition that reach the top at z = 15: a round running up a
+/// rim's mitre to its tip. In one pass a wall's round ends at the setback corner below it.
+fn blend_faces_reaching_the_top(body: &Body) -> usize {
+    let (k, brep) = kernel_copy(body);
+    brep.face_list()
+        .iter()
+        .filter(|&&f| {
+            let bounds = face_bounding_box(&k, &brep, f, true).unwrap();
+            let surface = brep.face(f).unwrap().surface.as_ref().unwrap();
+            surface.procedural_blend().is_some() && bounds.max().z >= 15.0 - brep.tolerance()
+        })
+        .count()
+}
+
+/// Whether a vertex of `body` lies at `p`. Two passes end a wall's round where the rim's
+/// rails cross on the top, so its tip is a vertex there; a setback corner's fill meets the
+/// top short of that point.
+fn vertex_lies_at(body: &Body, p: [f64; 3]) -> bool {
+    let (_, brep) = kernel_copy(body);
+    let p = Vec3::new(p[0], p[1], p[2]);
+    brep.vertex_list().iter().any(|&v| {
+        solidcore::topology::vertex::point(&brep, v)
+            .unwrap()
+            .distance(p)
+            <= brep.tolerance()
+    })
+}
+
+/// The knob's rim at 3.5 and its scallop's walls at `radius`, asked together as the app
+/// rebuilds them: the rim's turns mitred, the walls' mitred first.
+fn round_knob(knob: &ScallopedKnob, radius: f64) -> (Body, Result<solidcore_ops::Blended, Error>) {
+    use solidcore_ops::{blend_with_turns, EdgeTurn};
+
+    let edges: Vec<_> = knob.rim.iter().copied().chain(knob.walls).collect();
+    assert_eq!(
+        edges
+            .iter()
+            .collect::<std::collections::BTreeSet<_>>()
+            .len(),
+        edges.len()
+    );
+    let mut turns = vec![
+        EdgeTurn {
+            turn: Turn::Mitre,
+            group: 0
+        };
+        knob.rim.len()
+    ];
+    turns.extend(
+        [EdgeTurn {
+            turn: Turn::MitreFirst,
+            group: 1,
+        }; 5],
+    );
+    let mut radii = vec![3.5; knob.rim.len()];
+    radii.extend([radius; 5]);
+    let body = Body::from_smb(knob.body.to_smb(false).unwrap(), false).unwrap();
+    let made = blend_with_turns(
+        &body,
+        Blend::Round,
+        &edges,
+        &radii,
+        &turns,
+        &[],
+        Corners::Filled,
+        BlendOptions {
+            turn: Turn::MitreFirst,
+            ..BlendOptions::default()
+        },
+    );
+    (body, made)
+}
+
+#[test]
+fn the_wall_edges_of_a_scalloped_knob_round_without_setbacks() {
+    // The top round makes two mitre seams reached by the wall picks. The app rebuilds
+    // the corner by blending the rim and the five original wall edges together.
+    // Five scallops leave too little side between two of them for a setback corner
+    // where a wall meets the rim: the wall rounds run on along the rim's mitres and
+    // add no corner fill there.
+    let knob = scalloped_knob(5, 0.0, 3);
+    let rim_only = knob.rim_only;
+    for radius in [1.0, 0.5, 0.25] {
+        let (body, made) = round_knob(&knob, radius);
+        let made = made.unwrap_or_else(|error| panic!("wall round R{radius}: {error:?}"));
+        assert_eq!(made.dropped, vec![false; knob.rim.len() + 5]);
+        body.check_solid().unwrap();
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "R{radius}: {check:?}");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        let (record, order) = body.to_record().unwrap();
+        assert_eq!(record.shells.len(), 1);
+        assert!(volume(&body) < knob.rim_rounded, "R{radius}");
+        assert_eq!(free_faces_above(&body, 11.5), rim_only, "R{radius}");
+        // Both rounds along the mitres are kept as definitions that a reader proves again.
+        let read = Body::from_smb(body.to_smb(false).unwrap(), false).unwrap();
+        let check = read.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "R{radius} read back: {check:?}");
+        assert_eq!(
+            free_faces_above(&read, 11.5),
+            rim_only,
+            "R{radius} read back"
+        );
+        let (rk, rb) = kernel_copy(&read);
+        let mut rounds = 0;
+        for &f in rb.face_list() {
+            let bounds = face_bounding_box(&rk, &rb, f, true).unwrap();
+            let surface = rb.face(f).unwrap().surface.as_ref().unwrap();
+            if let (true, SurfaceKind::ProceduralBlend(blend)) =
+                (bounds.max().z > 11.5 + knob.tolerance, surface.kind())
+            {
+                let proved = blend.recertify(&rk).unwrap();
+                assert!(proved <= blend.bound(), "R{radius}: {proved:e}");
+                // each runs up its mitre to the tip where the rails cross the top
+                assert!(
+                    bounds.max().z >= 15.0 - rb.tolerance(),
+                    "R{radius}: {bounds:?}"
+                );
+                rounds += 1;
+            }
+        }
+        assert_eq!(rounds, 2, "R{radius}");
+
+        // Halfway up the straight wall, the ball centre lies on the two offset
+        // circles. In the scallop's frame their centres are (0, 0) and (0, 20).
+        // The bisector of the two contact normals points to the middle of the arc.
+        let faces: Vec<_> = (0..record.faces.len()).collect();
+        let on_body = |p| {
+            let hit = body
+                .closest_to_point(&order, &faces, &[], p)
+                .unwrap()
+                .unwrap();
+            assert!(
+                hit.distance <= knob.tolerance,
+                "R{radius} at {p:?}: {hit:?}"
+            );
+        };
+        // Above z = 11.5 the walls' rounds are the rim's tori, of tube 3.5 about
+        // the circles of radius 16.5 and 11.5 at z = 11.5. The ball's centre lies on
+        // their offsets by R, of tube 3.5 - R, at a height s over those circles; with
+        // s = 0 the offsets are the cylinders, and with s = 3.5 - R the ball touches
+        // the top where the rails cross. Both contact normals have length 3.5 - R.
+        let (sin, cos) = knob.frame;
+        let tube = 3.5 - radius;
+        let mid_arc = |sign: f64, s: f64, z: f64| {
+            let q = det::sqrt(tube * tube - s * s);
+            let (outer, inner) = (16.5 + q, 11.5 - q);
+            let y = (400.0 + outer * outer - inner * inner) / 40.0;
+            let x = sign * det::sqrt(outer * outer - y * y);
+            let n = [
+                q * x / outer - q * x / inner,
+                q * y / outer + q * (20.0 - y) / inner,
+                2.0 * s,
+            ];
+            let scale = radius / det::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+            let (u, v) = (x + n[0] * scale, y + n[1] * scale);
+            [u * cos - v * sin, u * sin + v * cos, z + n[2] * scale]
+        };
+        for sign in [-1.0, 1.0] {
+            on_body(mid_arc(sign, 0.0, 9.25));
+            on_body(mid_arc(sign, 0.0, 11.5));
+            on_body(mid_arc(sign, 0.5 * tube, 11.5 + 0.5 * tube));
+            on_body(mid_arc(sign, tube, 11.5 + tube));
+            // The unpicked scallop on +Y still has the sharp R20/R8 crossing.
+            on_body([sign * det::sqrt(400.0 - 18.4 * 18.4), 18.4, 9.25]);
+        }
+    }
+}
+
+#[test]
+fn a_scalloped_knob_with_four_scallops_rounds_its_walls_too() {
+    // Four scallops leave 20 * (pi / 2 - 2 * acos(0.92)) = 15.3 of the side between two
+    // of them, five only 9.0. Main refuses this knob too, its setback corner at the rim
+    // needing more than one Bezier span across its rails; the rim goes first here as well,
+    // and each wall's round runs up the rim's mitre to where the rails cross on the top.
+    // Turned by half a scallop, no floor pick lies on a cutter's seam.
+    let knob = scalloped_knob(4, PI / 4.0, 1);
+    let (body, made) = round_knob(&knob, 1.0);
+    let made = made.unwrap_or_else(|error| panic!("wall round R1: {error:?}"));
+    assert_eq!(made.dropped, vec![false; knob.rim.len() + 5]);
+    body.check_solid().unwrap();
+    let check = body.check(CheckLevel::All).unwrap();
+    assert!(check.is_valid(), "{check:?}");
+    assert_eq!(body.solid_count().unwrap(), 1);
+    let (record, _) = body.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    assert!(volume(&body) < knob.rim_rounded);
+    // In the scallop's frame the rails on the top are the circles of radius 20 - 3.5
+    // about (0, 0) and 8 + 3.5 about (0, 20): they cross at y = (400 + 16.5^2 - 11.5^2) / 40.
+    let (sin, cos) = knob.frame;
+    let y = (400.0 + 16.5 * 16.5 - 11.5 * 11.5) / 40.0;
+    for x in [-1.0, 1.0].map(|sign| sign * det::sqrt(16.5 * 16.5 - y * y)) {
+        let tip = [x * cos - y * sin, x * sin + y * cos, 15.0];
+        assert!(vertex_lies_at(&body, tip), "{tip:?}");
+    }
+}
+
+/// Two cylinders of radius 10 about (0, -6) and (0, 6), 15 high, crossed: a lens whose top
+/// face has two arcs meeting at (+-8, 0, 15) over two upright edges. Returns it written,
+/// the top face's two arcs and the two upright edges.
+fn lens_boss() -> (Vec<u8>, Vec<usize>, [usize; 2]) {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+
+    all_fixes();
+    let a = make_cylinder([0.0, -6.0, 0.0], 10.0, 15.0).unwrap();
+    let b = make_cylinder([0.0, 6.0, 0.0], 10.0, 15.0).unwrap();
+    let lens = boolean(a, b, BooleanOp::Intersect).unwrap().unwrap();
+    let (k, brep) = kernel_copy(&lens);
+    let top = brep
+        .face_list()
+        .iter()
+        .copied()
+        .find(|&face| {
+            let bounds = face_bounding_box(&k, &brep, face, true).unwrap();
+            (bounds.min().z - 15.0).abs() <= brep.tolerance()
+                && (bounds.max().z - 15.0).abs() <= brep.tolerance()
+        })
+        .unwrap();
+    let rim: Vec<_> = brep
+        .edge_list()
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &e)| {
+            edge::faces(&brep, e, None)
+                .unwrap()
+                .contains(&top)
+                .then_some(i)
+        })
+        .collect();
+    assert_eq!(rim.len(), 2);
+    let walls = [[8.0, 0.0, 7.5], [-8.0, 0.0, 7.5]].map(|p| edge_at(&lens, p));
+    (lens.to_smb(false).unwrap(), rim, walls)
+}
+
+#[test]
+fn a_lens_boss_keeps_its_setback_corners_and_its_refusal() {
+    // The top face's whole rim at the larger radius and the upright edges between the two
+    // cylinders at the smaller: where the setbacks have room the corners stay setback
+    // corners, a free-form fill on the rim's level where each wall's round ends below the
+    // top, and where the corner has no room the refusal says so.
+    let (lens, rim, walls) = lens_boss();
+    let edges: Vec<_> = rim.iter().copied().chain(walls).collect();
+    for (outer, inner) in [(2.0, 1.0), (2.0, 0.5)] {
+        let body = Body::from_smb(lens.clone(), false).unwrap();
+        let before = volume(&body);
+        let made = blend(
+            &body,
+            Blend::Round,
+            &edges,
+            &[outer, outer, inner, inner],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|error| panic!("{outer} / {inner}: {error:?}"));
+        assert_eq!(made.dropped, vec![false; 4]);
+        body.check_solid().unwrap();
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{outer} / {inner}: {check:?}");
+        assert_eq!(body.solid_count().unwrap(), 1);
+        assert!(volume(&body) < before, "{outer} / {inner}");
+        assert!(
+            free_faces_above(&body, 15.0 - outer) > 0,
+            "{outer} / {inner}"
+        );
+        assert_eq!(blend_faces_reaching_the_top(&body), 0, "{outer} / {inner}");
+        // the rails on the top, circles of radius 10 - outer about (0, -6) and (0, 6),
+        // cross on y = 0
+        let x = det::sqrt((10.0 - outer) * (10.0 - outer) - 36.0);
+        for p in [[x, 0.0, 15.0], [-x, 0.0, 15.0]] {
+            assert!(!vertex_lies_at(&body, p), "{outer} / {inner} at {p:?}");
+        }
+    }
+    let body = Body::from_smb(lens, false).unwrap();
+    let refused = blend(
+        &body,
+        Blend::Round,
+        &edges,
+        &[4.0, 4.0, 2.0, 2.0],
+        &[],
+        Corners::Filled,
+    );
+    assert!(matches!(refused, Err(Error::NoRoom)), "{refused:?}");
+}
+
 #[test]
 fn a_slotted_sphere_with_rounded_rims_can_round_its_floor_ring() {
     use solidcore::surface::procedural_blend::exact::ExactClass;
