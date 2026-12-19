@@ -380,6 +380,13 @@ fn flag(a: &Map<String, Value>, key: &str, default: bool) -> Result<bool, String
     }
 }
 
+/// Whether `id` is explicitly declared read-only (`Effect::Read` and non-undoable), so running it
+/// leaves the design and authoring state unchanged. Unknown commands and `.noundo()` edits such as
+/// `edit.undo`, `edit.redo`, `sketch.edit`, or `sketch.finish` return `false` and keep rollback.
+fn is_pure_read(id: &str) -> bool {
+    solidcraft_engine::find_command(id).is_some_and(|spec| !spec.undoable && spec.effect == solidcraft_engine::plugin::Effect::Read)
+}
+
 /// `run_script {source, dry_run?, rollback?, deltas?, report?, allow_invalid?}`.
 pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
     let Some(source) = a.get("source").and_then(Value::as_str) else {
@@ -413,6 +420,8 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
     let mut steps = Steps::default();
     let result = on_worker(b, ctx, &mode, source, &mut steps);
     let commands = steps.ran.len().saturating_sub(steps.reads);
+    let rollback_steps = steps.ran.iter().filter(|id| !is_pure_read(id)).count();
+    let needs_rollback = rollback_steps > 0;
     let mut reply = json!({"ok": result.is_ok(), "steps": steps.rows, "commands": commands, "reads": steps.reads});
     match &result {
         Ok(outcome) => {
@@ -434,8 +443,8 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
         crate::batch_report::attach(b, before.as_ref(), &mut reply);
     }
     let go_back = dry_run || (result.is_err() && rollback);
-    if go_back && commands > 0 {
-        let (went_back, undone) = start.rollback(b, commands);
+    if go_back && needs_rollback {
+        let (went_back, undone) = start.rollback(b, rollback_steps);
         reply["rolled_back"] = json!(went_back);
         reply["undone"] = json!(undone);
     } else {
@@ -447,7 +456,7 @@ pub(crate) fn run_script(b: &mut dyn Backend, a: &Map<String, Value>, opts: Opti
     }
     if dry_run {
         reply["dry_run"] = json!(true);
-    } else if result.is_err() && !rollback && commands > 0 {
+    } else if result.is_err() && !rollback && needs_rollback {
         reply["note"] = json!("rollback: false, so the steps that ran stay in the design");
     }
     text_result(&reply, result.is_err(), opts)
