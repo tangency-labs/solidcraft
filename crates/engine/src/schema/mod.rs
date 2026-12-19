@@ -111,6 +111,7 @@ pub mod end_plate;
 pub mod export_stamp;
 pub mod face_dxf;
 pub mod face_edits;
+pub mod fastener_checks;
 pub mod fastener_rationalize;
 pub mod features;
 pub mod features_more;

@@ -195,6 +195,8 @@ fn every_source() -> Document {
             easings: Vec::new(),
             curves: vec![Some("curve_expr * t + step".into())],
         }],
+        duration_s: None,
+        sample_rate_hz: None,
         configs: Vec::new(),
         params: vec![StudyParamKey { step: 0, name: "study_target".into(), value: "study_value * 2".into() }],
     });
