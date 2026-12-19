@@ -2461,3 +2461,121 @@ fn a_slot_down_a_base_flange_keeps_its_left_half() {
     run(&mut s, "sheet.flange", json!({"edges": [[0, 5, T]], "height": 5}));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
+
+/// #24453: an in-place `solid.move` or `solid.align` on a sheet metal body must move its sheet
+/// frames (`surface_sheets`) with the body so later cuts, chamfers, unfolds and refolds stay at
+/// the moved position rather than snapping back or refusing the cut as reaching a bend or seam.
+#[test]
+fn a_cut_after_moving_or_aligning_a_sheet_keeps_its_body_and_cut_in_place() {
+    let body_of = |s: &Session, name: &str| s.model.state().bodies.iter().find(|b| b.name == name).expect("sheet body").body.clone();
+    let bounds_of = |s: &Session, name: &str| body_of(s, name).exact_bounds().expect("exact bounds");
+    let vol_of = |s: &Session, name: &str| solidcraft_kernel::measure_mass(&body_of(s, name)).expect("mass").volume;
+
+    let make_bracket = || {
+        let mut s = session();
+        run(&mut s, "sheet.manage_rules", json!({"name": "ST2", "thickness": "2 mm", "k_factor": 0.44, "bend_radius": "2 mm", "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "B"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-50, -20], "p1": [50, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "B", "body_name": "Bot", "rule": "ST2"}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[0, 20, 2]], "height": "20 mm", "body": "Bot"}));
+        s
+    };
+
+    let hole_vol = PI * 2.5 * 2.5 * 2.0;
+
+    // 1. Exact #24453 repro: translate X +10, cut Ø5 hole at x = 40 through the flange.
+    {
+        let mut s = make_bracket();
+        let v0 = vol_of(&s, "Bot");
+        run(&mut s, "solid.move", json!({"bodies": ["Bot"], "translate": [10, 0, 0]}));
+        let b_moved = bounds_of(&s, "Bot");
+        assert!((b_moved.min.x - -40.0).abs() < 1e-4 && (b_moved.max.x - 60.0).abs() < 1e-4, "{b_moved:?}");
+        run(&mut s, "solid.cylinder", json!({"diameter": 5, "height": 6, "base": [40, 16, 12], "axis": "Y", "operation": "cut", "targets": ["Bot"]}));
+        let b_cut = bounds_of(&s, "Bot");
+        assert!((b_cut.min.x - -40.0).abs() < 1e-4 && (b_cut.max.x - 60.0).abs() < 1e-4, "cut snapped moved sheet back: {b_cut:?}");
+        let v1 = vol_of(&s, "Bot");
+        assert!((v1 - (v0 - hole_vol)).abs() < 1e-4 * v0, "{v1} vs {}", v0 - hole_vol);
+        let cls = body_of(&s, "Bot").classify_points(&[Vec3::new(40.0, 19.0, 12.0), Vec3::new(30.0, 19.0, 12.0)]).expect("classify");
+        assert!(
+            matches!(cls[0], solidcraft_kernel::PointClass::Outside) && matches!(cls[1], solidcraft_kernel::PointClass::Inside),
+            "hole landed in wrong place: {cls:?}"
+        );
+        // Unfold and refold keep the moved placement.
+        run(&mut s, "sheet.unfold", json!({"body": "Bot"}));
+        run(&mut s, "sheet.refold", json!({"body": "Bot"}));
+        let b_refold = bounds_of(&s, "Bot");
+        assert!((b_refold.min.x - -40.0).abs() < 1e-4 && (b_refold.max.x - 60.0).abs() < 1e-4, "refold snapped moved sheet back: {b_refold:?}");
+    }
+
+    // 2. Translate Z +50, translate Y +10, and 90 deg rotation about Z.
+    for (label, move_params, cut_base, cut_axis, want_min, want_max) in [
+        (
+            "translate Z +50",
+            json!({"bodies": ["Bot"], "translate": [0, 0, 50]}),
+            [30.0, 16.0, 62.0],
+            "Y",
+            Vec3::new(-50.0, -20.0, 50.0),
+            Vec3::new(50.0, 20.0, 70.0),
+        ),
+        (
+            "translate Y +10",
+            json!({"bodies": ["Bot"], "translate": [0, 10, 0]}),
+            [30.0, 26.0, 12.0],
+            "Y",
+            Vec3::new(-50.0, -10.0, 0.0),
+            Vec3::new(50.0, 30.0, 20.0),
+        ),
+        (
+            "rotate Z 90 deg",
+            json!({"bodies": ["Bot"], "axis": [0, 0, 1], "angle": "90 deg"}),
+            [-16.0, 30.0, 12.0],
+            "X",
+            Vec3::new(-20.0, -50.0, 0.0),
+            Vec3::new(20.0, 50.0, 20.0),
+        ),
+    ] {
+        let mut s = make_bracket();
+        let v0 = vol_of(&s, "Bot");
+        run(&mut s, "solid.move", move_params);
+        let cut = json!({"diameter": 5, "height": 6, "base": cut_base, "axis": cut_axis, "operation": "cut", "targets": ["Bot"]});
+        if let Err(e) = s.execute("solid.cylinder", &cut) {
+            panic!("{label}: {e}");
+        }
+        let b = bounds_of(&s, "Bot");
+        assert!((b.min - want_min).len() < 1e-3 && (b.max - want_max).len() < 1e-3, "{label}: bounds {b:?} vs [{want_min:?}, {want_max:?}]");
+        let v1 = vol_of(&s, "Bot");
+        assert!((v1 - (v0 - hole_vol)).abs() < 1e-4 * v0, "{label}: {v1} vs {}", v0 - hole_vol);
+    }
+
+    // 3. Align a sheet body in place, then cut a through-hole on the aligned flange.
+    {
+        let mut s = make_bracket();
+        let v0 = vol_of(&s, "Bot");
+        run(&mut s, "solid.align", json!({"bodies": ["Bot"], "from": [0, 0, 0], "to": [0, 0, 25]}));
+        run(&mut s, "solid.cylinder", json!({"diameter": 5, "height": 6, "base": [30, 16, 37], "axis": "Y", "operation": "cut", "targets": ["Bot"]}));
+        let b = bounds_of(&s, "Bot");
+        assert!((b.min.z - 25.0).abs() < 1e-4 && (b.max.z - 45.0).abs() < 1e-4, "aligned bounds: {b:?}");
+        let v1 = vol_of(&s, "Bot");
+        assert!((v1 - (v0 - hole_vol)).abs() < 1e-4 * v0, "aligned volume: {v1} vs {}", v0 - hole_vol);
+    }
+
+    // 4. Moved flat base flange + corner edge chamfer through thickness.
+    {
+        let mut s = session();
+        run(&mut s, "sheet.manage_rules", json!({"name": "PL30", "thickness": "30 mm", "k_factor": 0.44, "bend_radius": "30 mm", "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [130, 160]}));
+        run(&mut s, "sketch.circle.center", json!({"center": [65, 80], "radius": 40}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"sketch": "Base", "body_name": "Plate", "rule": "PL30"}));
+        let v0 = vol_of(&s, "Plate");
+        run(&mut s, "solid.move", json!({"bodies": ["Plate"], "translate": [0, 0, -15]}));
+        run(&mut s, "solid.chamfer", json!({"edges": [[0, 0, 0]], "distance": 5, "name": "Chamfer1"}));
+        let b = bounds_of(&s, "Plate");
+        assert!((b.min.z - -15.0).abs() < 1e-4 && (b.max.z - 15.0).abs() < 1e-4, "moved chamfer bounds: {b:?}");
+        let want = v0 - 0.5 * 5.0 * 5.0 * 30.0;
+        let v1 = vol_of(&s, "Plate");
+        assert!((v1 - want).abs() < 1e-6 * want, "moved chamfer volume: {v1} vs {want}");
+    }
+}
