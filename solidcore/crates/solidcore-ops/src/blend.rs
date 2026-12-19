@@ -2428,7 +2428,15 @@ fn overflow_first(
             ..BlendOptions::default()
         };
         let mut stopped = Stopped {
-            ask_apart: asks_apart(&fresh, &again, &[], Corners::Filled, turn, options)?,
+            ask_apart: asks_apart(
+                &fresh,
+                &again,
+                &[],
+                Corners::Filled,
+                turn,
+                edge_turns,
+                options,
+            )?,
             ..Stopped::default()
         };
         // the body as it was, for the event's construction (only when the event is asked)
@@ -5523,8 +5531,10 @@ fn vertex_groups(b: &Brep, picked: &[EdgeId]) -> solidcore::Result<Vec<usize>> {
 /// Not upstream (#2784): whether a pass of `picked` asks the session for the bands-meet event
 /// ([`Stopped::ask_apart`]): a plain constant blend (no setback, filled corners, mitred
 /// corners, turns mitred, mitred first (a pass reads it as the mitre) or left to the kernel:
-/// groups that share no vertex have no turn between them) of edges in at least two groups that share no vertex ([`vertex_groups`]). The
-/// topology alone decides it, before anything is built.
+/// groups that share no vertex have no turn between them) of edges in at least two groups that
+/// share no vertex ([`vertex_groups`]). Each group is blended alone with the blend's `turn`, so
+/// not where one of `edge_turns` (empty: `turn` everywhere) turns another way. The topology and
+/// the turns alone decide it, before anything is built.
 ///
 /// # Errors
 /// The kernel's, reading the edges' vertices.
@@ -5534,6 +5544,7 @@ fn asks_apart(
     back: &[(VertexId, f64)],
     corners: Corners,
     turn: Turn,
+    edge_turns: &[EdgeEndTurns],
     options: BlendOptions,
 ) -> solidcore::Result<bool> {
     if picked.len() < 2
@@ -5541,6 +5552,9 @@ fn asks_apart(
         || corners != Corners::Filled
         || !matches!(turn, Turn::Mitre | Turn::MitreFirst | Turn::Auto)
         || options.chamfer_corner != ChamferCorner::Mitre
+        || edge_turns
+            .iter()
+            .any(|t| t.start.turn != turn || t.end.turn != turn)
     {
         return Ok(false);
     }
@@ -5661,7 +5675,7 @@ fn apart_bodies(
             kind,
             &indices,
             &each,
-            // each group alone turns as the whole blend does ([`asks_apart`]: one turn)
+            // no edge has a turn of its own here other than the blend's ([`asks_apart`])
             &[],
             &[],
             Corners::Filled,
@@ -5964,7 +5978,7 @@ fn blend_on_body_inner(
                 trim,
             };
             let mut stopped = Stopped {
-                ask_apart: asks_apart(b, &picked, &back, corners, turn, options)?,
+                ask_apart: asks_apart(b, &picked, &back, corners, turn, &[], options)?,
                 ..Stopped::default()
             };
             // the body as it was, for the event's construction (only when the event is asked)
@@ -6155,7 +6169,7 @@ fn blend_on_body_inner(
     // a limit, under which the refusal stands as it did.
     let mut stopped = Stopped {
         ask_apart: pass_edges.len() == picked.len()
-            && asks_apart(b, &picked, &back, corners, turn, options)?,
+            && asks_apart(b, &picked, &back, corners, turn, edge_turns, options)?,
         ..Stopped::default()
     };
     // the body as it was, for the event's construction (only when the event is asked)
