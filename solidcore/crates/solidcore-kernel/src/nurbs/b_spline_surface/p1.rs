@@ -758,7 +758,8 @@ fn local_point_solve(
 /// SM_SR_ALL, ..)` on `surface` (the surface the B-spline part belongs to): the start
 /// parameters of every solution.
 /// [`global_point_solve`] under the caller's face context (the context and the
-/// surface's handle in it).
+/// surface's handle in it). With `point_test_off` the face's trims are not tested
+/// (`m_bPointTestEnabled` FALSE for the call).
 fn global_point_solve_with_context<O: SolutionObject>(
     k: &Kernel,
     surface: &crate::surface::surface::Surface,
@@ -766,10 +767,17 @@ fn global_point_solve_with_context<O: SolutionObject>(
     point: Point3,
     tol_3d: f64,
     context: (&mut dyn SurfaceSolveContext<O>, Option<O>),
+    point_test_off: bool,
 ) -> Result<Vec<Point2>> {
     let (context, handle) = context;
     let mut solutions = crate::geom::solution_array::SolutionArray::<O>::new();
-    surface.global_point_solve_into_with_context(
+    let solve = if point_test_off {
+        crate::surface::surface::Surface::global_point_solve_into_with_context_point_test_off
+    } else {
+        crate::surface::surface::Surface::global_point_solve_into_with_context
+    };
+    solve(
+        surface,
         k,
         handle,
         None,
@@ -2252,6 +2260,7 @@ impl BSplineSurface {
             tol_3d,
             uv_guess,
             None,
+            false,
         )
     }
 
@@ -2282,6 +2291,37 @@ impl BSplineSurface {
             tol_3d,
             uv_guess,
             Some(context),
+            false,
+        )
+    }
+
+    /// [`BSplineSurface::step_inversion_on_with_context`] whose `GlobalPointSolve` keeps
+    /// every solution, the face's trims not tested (as `SmSurface::DropCurve` sets point
+    /// testing off for its call).
+    ///
+    /// # Errors
+    ///
+    /// As [`BSplineSurface::step_inversion_on_with_context`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn step_inversion_on_with_context_point_test_off<O: SolutionObject>(
+        &self,
+        k: &Kernel,
+        surface: &crate::surface::surface::Surface,
+        anal_domain: &Extent2d,
+        point_on_surf: Point3,
+        tol_3d: f64,
+        uv_guess: Option<Point2>,
+        context: (&mut dyn SurfaceSolveContext<O>, Option<O>),
+    ) -> Result<(Point2, LocationType)> {
+        self.step_inversion_on_in(
+            k,
+            surface,
+            anal_domain,
+            point_on_surf,
+            tol_3d,
+            uv_guess,
+            Some(context),
+            true,
         )
     }
 
@@ -2295,6 +2335,7 @@ impl BSplineSurface {
         tol_3d: f64,
         uv_guess: Option<Point2>,
         context: Option<(&mut dyn SurfaceSolveContext<O>, Option<O>)>,
+        point_test_off: bool,
     ) -> Result<(Point2, LocationType)> {
         // init output
         let mut location = LocationType::Interior;
@@ -2321,6 +2362,7 @@ impl BSplineSurface {
                     point_on_surf,
                     tol_3d,
                     context,
+                    point_test_off,
                 )?,
                 None => global_point_solve(k, surface, anal_domain, point_on_surf, tol_3d)?,
             });

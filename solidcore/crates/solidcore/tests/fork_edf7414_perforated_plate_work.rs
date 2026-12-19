@@ -836,3 +836,45 @@ fn gear_union_loops_classified(z: u32) -> u64 {
 fn a_gear_union_classifies_no_tooth_root_loop() {
     assert_eq!([12, 24, 48].map(gear_union_loops_classified), [0, 0, 0]);
 }
+
+/// Not the fork's: the UV trims built while [`woven_grid`] and [`diagonal_wavy_strip`] unite
+/// ([`solidcore::kernel::WorkCounters::uv_trim_builds`]), after checking the union is the one
+/// [`grid_and_strip_union`] pins.
+fn grid_and_strip_trim_builds(n: u32) -> u64 {
+    let mut k = Kernel::default();
+    let w = 1.0;
+    let grid = woven_grid(&mut k, n, w);
+    let strip = diagonal_wavy_strip(&mut k, n, w);
+    k.work_counters.reset();
+    let u = boolean_union(&mut k, grid, strip).unwrap();
+    let built = k.work_counters.uv_trim_builds();
+    let topology = [
+        p1::faces(&u, None).unwrap().len(),
+        p1::edges(&u, None).unwrap().len(),
+        p1::vertices(&u, None).unwrap().len(),
+    ];
+    println!("{n} x {n} grid and a diagonal strip: {built} UV trims built, faces, edges, vertices {topology:?}");
+    assert_eq!(
+        topology,
+        if n == 4 {
+            [91, 289, 191]
+        } else {
+            [271, 945, 627]
+        }
+    );
+    built
+}
+
+/// Not the fork's: the union's cleanup merges the pieces of each grid wall the strip split
+/// back into one face, one piece at a time, each merge asking whether the face's plane covers
+/// the next piece. Each cover drops points of the piece on the plane; the drop tested each
+/// against the trims of the face, which the merge before had deleted, so every cover built
+/// the whole merged face's UV trims again: 715 and 4099 trims for 4 x 4 and 8 x 8 strips,
+/// growing with the square of the pieces. A plane's drop is its one closed-form projection,
+/// and the cover asks about the plane, not the face, so it no longer tests the trims: 343
+/// and 1197, the trims the intersections and the merges themselves make.
+#[test]
+fn a_strip_across_a_woven_grid_merges_its_walls_back_without_rebuilding_their_trims() {
+    let counts = [4, 8].map(grid_and_strip_trim_builds);
+    assert_eq!(counts, [343, 1197]);
+}

@@ -2582,6 +2582,16 @@ fn analytic_far_from(k: &Kernel, surface: &Surface, point: Point3, tol: f64) -> 
 
 /// `this->STEPInversion(..)` of `CoverCoincidentSurface`, under the caller's face
 /// context when there is one.
+///
+/// Not upstream: a plane's drop keeps its solution whether or not it lies inside the face's
+/// trims (point testing off, as `SmSurface::DropCurve` has it). The cover asks whether the
+/// other surface lies on this one over `anal_domain`, the domain grown past the face, not on
+/// the face; a plane's drop is its one closed-form projection, and the trim test only chose
+/// between that and the general solver's answer for the same foot. It classified each drop
+/// against the face's trims, made again for each cover: the boolean's cleanup, merging the
+/// pieces of one plane face by face into a face that grows with every merge, classified
+/// against the whole of it each time, 3,395 points for 7.4 s in a union of 2,036 faces with
+/// 108, 18 times the time for four times the faces. Every other kind drops as before.
 fn step_inversion_in<O: SolutionObject>(
     surface: &Surface,
     k: &Kernel,
@@ -2591,8 +2601,19 @@ fn step_inversion_in<O: SolutionObject>(
     uv_guess: Option<Point2>,
     context: &mut Option<(&mut dyn SurfaceSolveContext<O>, Option<O>)>,
 ) -> Result<(Point2, LocationType)> {
-    match context {
-        Some((solve, handle)) => surface.step_inversion_with_context(
+    match (context, surface.kind()) {
+        (Some((solve, handle)), SurfaceKind::Plane(plane)) => {
+            plane.base().step_inversion_on_with_context_point_test_off(
+                k,
+                surface,
+                anal_domain,
+                point,
+                tol,
+                uv_guess,
+                (&mut **solve, *handle),
+            )
+        }
+        (Some((solve, handle)), _) => surface.step_inversion_with_context(
             k,
             anal_domain,
             point,
@@ -2600,7 +2621,7 @@ fn step_inversion_in<O: SolutionObject>(
             uv_guess,
             (&mut **solve, *handle),
         ),
-        None => surface.step_inversion(k, anal_domain, point, tol, uv_guess),
+        (None, _) => surface.step_inversion(k, anal_domain, point, tol, uv_guess),
     }
 }
 
