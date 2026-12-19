@@ -7957,11 +7957,10 @@ fn chamfer_sides_impl(
     // (not upstream) a chamfer of the rim where a bore meets a ball that runs down the bore its
     // whole length, which takes the bore whole: the cut by its cone from the bore's far rim to
     // its foot on the ball, which the executives refuse ([`bore_cone::chamfer_through_bore`])
-    if crate::attempts::run_opt("ops.chamfer_sides.through_bore", || {
+    // any failure of it leaves the chamfer to the executives, as on main (the body untouched)
+    if let Ok(Some(_)) = crate::attempts::run_opt("ops.chamfer_sides.through_bore", || {
         bore_cone::chamfer_through_bore(body, order, edges, along, distance, second, contract)
-    })?
-    .is_some()
-    {
+    }) {
         return Ok(());
     }
     let size = match second {

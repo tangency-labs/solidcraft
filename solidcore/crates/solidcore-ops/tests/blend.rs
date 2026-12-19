@@ -30171,7 +30171,7 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
 /// between `-sqrt 21` and `z₁` with a conical hole: volume `π(25H − (z₁³ + 21 sqrt 21)/3) −
 /// πH(4 + 2ρ₁ + ρ₁²)/3`, area `10πH + π(2 + ρ₁) sqrt((ρ₁ − 2)² + H²)`, `H = z₁ + sqrt 21`, the
 /// case's closed forms. With anything else within the cone's reach (a bead over the hole), the
-/// chamfer is refused as running into material and the ball left as it was.
+/// cone's cut is not taken and the chamfer is left to the executives, which refuse it as on main.
 #[test]
 fn a_bored_ball_s_rim_chamfered_down_its_whole_bore_is_a_cone_to_the_far_rim() {
     use solidcore_ops::boolean::boolean;
@@ -30217,12 +30217,15 @@ fn a_bored_ball_s_rim_chamfered_down_its_whole_bore_is_a_cone_to_the_far_rim() {
     let bead = make_sphere([0.0, 0.0, 5.5], 0.3).unwrap();
     let b = boolean(b, bead, BooleanOp::Union).unwrap().unwrap();
     let before = volume(&b);
+    // the cone's cut is not taken; the chamfer goes on to the executives, which refuse it as
+    // main does (larger than its faces allow), the ball left as it was
     match chamfer(&b) {
         Err(Error::TooLarge {
             why: Some(RoomReason::RunsIntoMaterial),
             ..
-        }) => {}
-        other => panic!("the cone holding the bead built: {other:?}"),
+        }) => panic!("the cone's refusal, not main's"),
+        Err(_) => {}
+        Ok(()) => panic!("the cone holding the bead built"),
     }
     assert_eq!(volume(&b), before, "refused, yet changed");
 }
