@@ -543,7 +543,7 @@ mod tests {
         show_in_history(&mut h.app, id);
         assert_eq!(timeline::selected_feature_ids(&h.app), [id]);
         assert_eq!(editor.selection(&h.app).unwrap().1, editor.features[&id]);
-        editor.draft.push_str("\n");
+        editor.draft.push('\n');
         assert!(editor.selection(&h.app).is_none());
         h.app.run("edit.undo", json!({})).unwrap();
         editor.load(&h.app, false);

@@ -174,6 +174,17 @@ pub fn initial(doc: &Document, text: &str) -> Result<Value, String> {
     metadata(&native, text)
 }
 
+/// Mirror just the expected temporary rollback or appended parameters of a
+/// native feature dialog. Its caller still compares every field, including the
+/// derived text and digest, before accepting work on the original model.
+pub(super) fn editor_revision(before: &Document, expected: &mut Document, visibility: &crate::Visibility) -> crate::Result<()> {
+    if source(before).is_some_and(is_history) {
+        let data = reflect(before, expected, "timeline.roll_to", visibility).map_err(crate::EngineError::Other)?;
+        expected.container_generator = Some(data);
+    }
+    Ok(())
+}
+
 /// Called at the engine's pre-commit validation point. A refusal takes the ordinary
 /// rollback route. Undo and redo already carry the appropriate metadata in the snapshot.
 pub(crate) fn reflect(before: &Document, after: &Document, cmd: &str, visibility: &crate::Visibility) -> Result<Value, String> {

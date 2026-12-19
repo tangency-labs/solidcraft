@@ -371,6 +371,103 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_sketch_before_other_features_restores_source_and_groups_undo() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"Profile"}));
+        run(&mut s, "sketch.line", json!({"points":[[0,0],[4,0],[4,3],[0,3],[0,0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.box", json!({"length":4,"width":3,"height":2}));
+        run(&mut s, "code.enable", json!({}));
+        let initial = run(&mut s, "code.source", json!({}));
+        let count = s.undo.len();
+        run(&mut s, "sketch.edit", json!({"sketch":1}));
+        run(&mut s, "code.source", json!({}));
+        run(&mut s, "sketch.finish", json!({}));
+        assert_eq!(s.undo.len(), count);
+        assert_eq!(run(&mut s, "code.source", json!({})), initial);
+        run(&mut s, "sketch.edit", json!({"sketch":1}));
+        run(&mut s, "sketch.point", json!({"point":[8,7]}));
+        run(&mut s, "sketch.point", json!({"point":[6,5]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let edited = run(&mut s, "code.source", json!({}));
+        assert_ne!(initial, edited);
+        assert_eq!(s.doc.marker, None);
+        assert_eq!(s.undo.len(), count + 1);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(run(&mut s, "code.source", json!({})), initial);
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(run(&mut s, "code.source", json!({})), edited);
+        run(&mut s, "sketch.edit", json!({"sketch":1}));
+        run(&mut s, "sketch.point", json!({"point":[20,40]}));
+        run(&mut s, "sketch.cancel", json!({}));
+        assert_eq!(run(&mut s, "code.source", json!({})), edited);
+    }
+
+    #[test]
+    fn native_editor_validates_its_exact_rollback_and_applies_to_full_history() {
+        let mut s = blank();
+        run(&mut s, "solid.sphere", json!({"center":[80,0,0],"radius":2,"name":"Tail","body_name":"Tail"}));
+        run(&mut s, "code.enable", json!({}));
+        let initial = run(&mut s, "code.source", json!({}));
+        let original = s.scratch();
+        let undo = std::mem::take(&mut s.undo);
+        run(&mut s, "timeline.roll_to", json!({"position":1}));
+        s.undo = undo;
+        let pinned = s.scratch();
+        let commands = [("timeline.edit".into(), json!({"feature":2,"set":{"radius":"3 mm"}}))];
+        let result = s.scratch().compute_editor_commands(&commands, &pinned, original.scratch()).unwrap();
+        s.accept_commands(result).unwrap();
+        let pair = run(&mut s, "code.source", json!({}));
+        assert_eq!(pair["source"], initial["source"].as_str().unwrap().replace("radius=\"4\"", "radius=\"3 mm\""));
+        assert_eq!(s.doc.marker, None);
+        assert_eq!(s.doc.features.len(), 3);
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(run(&mut s, "code.source", json!({})), initial);
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(run(&mut s, "code.source", json!({})), pair);
+
+        // Even a valid, comment-only revision is different from a marker change.
+        let mut changed = pinned.scratch();
+        let mut patch = run(&mut changed, "code.source", json!({}));
+        patch["source"] = json!(format!("// revised\n{}", patch["source"].as_str().unwrap()));
+        run(&mut changed, "code.apply", patch);
+        assert!(changed.scratch().compute_editor_commands(&commands, &changed, original).is_err());
+    }
+
+    #[test]
+    fn native_editor_keeps_new_parameters_when_cancelled_or_confirmed() {
+        for cancel in [true, false] {
+            let mut s = blank();
+            run(&mut s, "code.enable", json!({}));
+            let original = s.scratch();
+            let undo = std::mem::take(&mut s.undo);
+            run(&mut s, "timeline.roll_to", json!({"position":1}));
+            s.undo = undo;
+            let pinned = s.scratch();
+            run(&mut s, "parameters.add", json!({"name":"rounding","unit":"mm","expression":"3 mm"}));
+            if cancel {
+                s.restore_editor(&pinned, original).unwrap();
+            } else {
+                let commands = [("timeline.edit".into(), json!({"feature":2,"set":{"radius":"rounding"}}))];
+                let result = s.scratch().compute_editor_commands(&commands, &pinned, original).unwrap();
+                s.accept_commands(result).unwrap();
+            }
+            assert_eq!(s.doc.marker, None);
+            let pair = run(&mut s, "code.source", json!({}));
+            let value = parse(pair["source"].as_str().unwrap()).unwrap().document;
+            assert_eq!(value["params"][0]["name"], "rounding");
+            assert_eq!(value["features"][1]["radius"], if cancel { "4" } else { "rounding" });
+            if !cancel {
+                run(&mut s, "edit.undo", json!({}));
+            }
+            run(&mut s, "edit.undo", json!({}));
+            assert!(s.doc.params.is_empty());
+            assert_eq!(s.doc.marker, None);
+            run(&mut s, "code.source", json!({}));
+        }
+    }
+
+    #[test]
     fn native_automatic_names_are_reflected_before_commit() {
         let mut s = Session::default();
         run(&mut s, "code.enable", json!({}));
