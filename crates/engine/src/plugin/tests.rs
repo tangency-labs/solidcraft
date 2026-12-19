@@ -2061,6 +2061,7 @@ mod native {
         let folder = json!({"folders":[{"name":"project","path":f.0,"read":true,"write":true}]});
         for (inner, approve, refusal) in [(inner, json!({}), "files.write:project"), (read_entry, folder, "write-file")] {
             let mut outer = manifest();
+            outer["runtime"]["commands"] = json!(["solid.box", "plugin.run"]);
             outer["runtime"]["permissions"] = json!({"command_groups":["plugin"]});
             std::fs::write(f.0.join("sample/plugin.json"), outer.to_string()).unwrap();
             f.install(&mut s, json!({}));
