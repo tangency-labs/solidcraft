@@ -1,4 +1,5 @@
-//! The orbit and roll arrows, Home button and view command shared by the custom body navigator.
+//! The orbit and roll arrows, Home and Level buttons and view command shared by the custom body
+//! navigator.
 use super::*;
 use crate::icons::navigation::{arrow, curved_arrow};
 
@@ -60,6 +61,11 @@ fn control(app: &mut SolveApp, ui: &mut egui::Ui, bounds: Rect, action: &str, de
             // that; a `view.navigate` turn only knows the iso view, so the custom navigator's Home
             // button ignored a Home view the person had set (#25913).
             "home" => app.animate_view("home"),
+            // Level runs the Level View command (#29141): the roll goes by the smaller turn, to
+            // upright or to upside down, and the direction stays.
+            "level" => {
+                let _ = app.run("view.level", json!({"nearest": true}));
+            }
             _ => navigate(app, Some(action), None, degrees, custom_pivot(app)),
         }
     }
@@ -174,6 +180,43 @@ pub(super) fn turn_around(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui:
         "turn_around",
         "turn_around",
         tr!(app, "ui.navigator_turn_around"),
+    );
+}
+
+/// Whether Level can turn the view: its horizon is tilted, so there is a level to turn to, and the
+/// roll is not locked in the view angles card (a locked roll stays, so Level would do nothing).
+/// Upright and upside-down views (past the top of a free orbit) are level. Judged where a glide
+/// in flight is going, so a view on its way to level counts as level. The Level button and the
+/// Level View menu entry both ask this.
+pub(crate) fn can_level(app: &SolveApp) -> bool {
+    if crate::view_angles::locked_angle(app, "roll") {
+        return false;
+    }
+    let cam = app.cam_anim.map_or(app.cam, |a| a.end());
+    let half = std::f64::consts::PI;
+    let off = (cam.roll + half).rem_euclid(half) - half / 2.0;
+    // `off` is the roll from the nearest level, shifted by a quarter turn: zero is the worst tilt.
+    half / 2.0 - off.abs() > LEVEL_TOLERANCE
+}
+
+/// A tilt smaller than this (radians, about 0.06°) is level: the Level button stays hidden.
+const LEVEL_TOLERANCE: f64 = 1e-3;
+
+/// The Level button at the bottom left of the custom navigator centred at `c`: it runs Level
+/// View, which turns a rolled view upright and keeps where it looks (#29141).
+pub(super) fn level(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, c: Pos2, scale: f32, active: bool, t: Tokens) {
+    corner_button(
+        app,
+        ui,
+        painter,
+        c + vec2(-65.0, 65.0) * scale,
+        scale,
+        active,
+        t,
+        "axis_view:level",
+        "level",
+        "level_view",
+        tr!(app, "cmd.view_level"),
     );
 }
 

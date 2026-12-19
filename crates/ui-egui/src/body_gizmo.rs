@@ -3,7 +3,8 @@
 //! face and border colours, the hovered face in the hover colour and accent (themed), or the
 //! body's own appearance with the view's edge colour, the hovered face lit as the view lights a
 //! face under the pointer (modeled); orbit and roll arrows and a Home button go around it when
-//! the `navigator_arrows` and `navigator_home` preferences say so. While the Custom View Navigator
+//! the `navigator_arrows` and `navigator_home` preferences say so, and a Level button while the
+//! view is rolled. While the Custom View Navigator
 //! panel is open it shows the panel's choices.
 //! A click on a face looks straight at it; a drag orbits.
 //!
@@ -433,6 +434,11 @@ pub(super) fn show(app: &mut SolveApp, ui: &mut egui::Ui, rect: Rect, shown: cra
     if focused_view && app.preferences.navigator_turn_around {
         navigator_controls::turn_around(app, ui, &painter, c, scale, active, t);
     }
+    // Only while the view is rolled and its roll is free: a level view has nothing to level, and a
+    // locked roll would stay (#29141).
+    if focused_view && navigator_controls::can_level(app) {
+        navigator_controls::level(app, ui, &painter, c, scale, active, t);
+    }
 }
 
 #[cfg(test)]
@@ -813,6 +819,67 @@ mod tests {
         h.frames(2);
         assert!(crate::scenario::rect_of("axis_view:turn_around").is_none());
         assert_eq!(crate::scenario::rect_of("axis_view:home"), Some(home));
+    }
+
+    /// #29141: the custom Navigator shows a Level button only while the horizon is tilted, clear
+    /// of Home, Turn Around and the arrows. A click runs Level View by the smaller turn: to
+    /// upright, or to upside down when that is nearer (a view past the top of a free orbit, seen
+    /// from below), never more than a quarter turn. The view keeps its direction, target and
+    /// zoom, and with the horizon level the button goes away.
+    #[test]
+    fn custom_navigator_level_button_shows_while_rolled_and_levels_the_view() {
+        use std::f64::consts::{FRAC_PI_2, PI};
+        let mut h = boxed();
+        h.app.animate_view("home");
+        h.settle();
+        custom(&mut h);
+        assert!(crate::scenario::rect_of("axis_view:level").is_none(), "a level view has no Level button");
+        h.app.cam.roll = PI;
+        h.frames(2);
+        assert!(crate::scenario::rect_of("axis_view:level").is_none(), "an upside-down view is level too");
+
+        for (pitch, roll, upright_or_not) in [(0.6, 0.4, 0.0), (0.6, -1.2, 0.0), (-0.5, PI - 0.6, PI), (-0.5, -PI + 0.6, PI), (-1.3, 2.0, PI)] {
+            h.app.cam.pitch = pitch;
+            h.app.cam.roll = roll;
+            h.frames(2);
+            let outer = crate::scenario::rect_of("axis_view:outer").unwrap();
+            let level = crate::scenario::rect_of("axis_view:level").expect("a rolled view shows the Level button");
+            for other in ["axis_view:home", "axis_view:turn_around"] {
+                let other = crate::scenario::rect_of(other).unwrap();
+                assert!(!level.intersects(other), "roll {roll}: clear of the other corner buttons");
+            }
+            assert!(outer.contains_rect(level), "roll {roll}: inside the navigator");
+            for arrow in ["left", "down"] {
+                let p = crate::scenario::handle_at(&format!("navigator:control:{arrow}")).unwrap();
+                assert!(!level.contains(p), "roll {roll}: clear of the {arrow} arrow");
+            }
+
+            let before = h.app.cam;
+            h.call("ui.click", json!({"x": level.center().x, "y": level.center().y}));
+            h.settle();
+            let cam = h.app.cam;
+            let turned = (cam.roll - roll + PI).rem_euclid(std::f64::consts::TAU) - PI;
+            assert!(turned.abs() <= FRAC_PI_2 + 1e-9, "roll {roll}: the smaller turn, not {turned}");
+            assert!(
+                ((cam.roll - upright_or_not + PI).rem_euclid(std::f64::consts::TAU) - PI).abs() < 1e-9,
+                "roll {roll}: levelled to {upright_or_not}, now {}",
+                cam.roll
+            );
+            assert!(cam.back().dist(before.back()) < 1e-9, "roll {roll}: looks the same way");
+            assert!(cam.target.dist(before.target) < 1e-9, "roll {roll}: same target");
+            assert!((cam.distance - before.distance).abs() < 1e-9, "roll {roll}: same zoom");
+            assert!(crate::scenario::rect_of("axis_view:level").is_none(), "roll {roll}: the button goes once level");
+        }
+
+        // A roll locked in the view angles card stays, so Level would do nothing: no button
+        // (CodeRabbit on #31613).
+        h.app.cam.roll = 0.4;
+        h.app.ui.view_angles_lock_roll = true;
+        h.frames(2);
+        assert!(crate::scenario::rect_of("axis_view:level").is_none(), "a locked roll has no Level button");
+        h.app.ui.view_angles_lock_roll = false;
+        h.frames(2);
+        assert!(crate::scenario::rect_of("axis_view:level").is_some(), "unlocked, the button is back");
     }
 
     /// #27674: with the view panned so the camera looks past the model, Turn Around on the custom

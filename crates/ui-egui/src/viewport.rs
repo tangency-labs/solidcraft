@@ -70,6 +70,12 @@ mod body_gizmo;
 #[path = "navigator_controls.rs"]
 mod navigator_controls;
 
+/// The horizon is tilted: a Level (the navigator's button, the viewport menu's Level View) would
+/// turn the view (#29141).
+pub(crate) fn view_can_level(app: &SolveApp) -> bool {
+    navigator_controls::can_level(app)
+}
+
 #[path = "viewport_drag_layer.rs"]
 mod drag_layer;
 

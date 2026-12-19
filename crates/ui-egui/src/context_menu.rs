@@ -1700,6 +1700,11 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.nav", "Orbit", "orbit").with(json!({ "mode": "orbit" })));
         v.push(act("ui.fit", "Fit", "fit"));
         v.push(act("ui.home", "Home View", "home"));
+        // Level View turns a rolled view the nearer way, as the navigator's Level button does
+        // (#29141); greyed out while the horizon is level.
+        let mut level = cmd(app, "view.level", "Level View").with(json!({ "nearest": true }));
+        level.icon = "level_view".into();
+        v.push(level.on(crate::viewport::view_can_level(app)));
         v.push(Item::sep());
         let can_unisolate = !app.session.visibility.hidden_bodies.is_empty() || !app.session.visibility.hidden_occurrences.is_empty();
         let anything_hidden =
@@ -4280,6 +4285,51 @@ mod tests {
             run_item(&mut h.app, &item, Pos2::ZERO);
             assert!(h.app.session.visibility.hidden_origin.is_empty());
         }
+    }
+
+    /// #29141: the empty-space menu offers Level View just below Home View. It is greyed out while
+    /// the horizon is level (upright, or upside down after an orbit over the top) and, like the
+    /// navigator's Level button, turns a rolled view the nearer way.
+    #[test]
+    fn the_viewport_menu_levels_a_rolled_view_the_nearer_way() {
+        use std::f64::consts::{PI, TAU};
+        let mut h = crate::scenario::Harness::new();
+        h.settle();
+        let level_item = |app: &SolveApp| {
+            let menu = items(app, &Target::Viewport);
+            let home = menu.iter().position(|i| i.id == "ui.home").expect("the empty-space menu has Home View");
+            let level = menu.get(home + 1).cloned().expect("an entry after Home View");
+            assert_eq!(level.id, "view.level", "Level View comes just below Home View");
+            assert_eq!(level.params, Some(json!({ "nearest": true })));
+            level
+        };
+        for roll in [0.0, PI, -PI] {
+            h.app.cam.roll = roll;
+            assert!(!level_item(&h.app).enabled, "roll {roll}: the horizon is level, so Level View is greyed out");
+        }
+        for (pitch, roll, upright_or_not) in [(0.6, 0.4, 0.0), (0.6, -1.2, 0.0), (-0.5, PI - 0.6, PI), (-1.3, 2.0, PI)] {
+            h.app.cam.pitch = pitch;
+            h.app.cam.roll = roll;
+            let item = level_item(&h.app);
+            assert!(item.enabled, "roll {roll}: a tilted horizon offers Level View");
+            let before = h.app.cam;
+            run_item(&mut h.app, &item, Pos2::ZERO);
+            h.settle();
+            let cam = h.app.cam;
+            let turned = (cam.roll - roll + PI).rem_euclid(TAU) - PI;
+            assert!(turned.abs() <= PI / 2.0 + 1e-9, "roll {roll}: turned {turned}, more than a quarter turn");
+            assert!(((cam.roll - upright_or_not + PI).rem_euclid(TAU) - PI).abs() < 1e-9, "roll {roll}: ends at {}", cam.roll);
+            assert!(cam.back().dist(before.back()) < 1e-9, "roll {roll}: looks the same way");
+            assert!(cam.target.dist(before.target) < 1e-9, "roll {roll}: same target");
+            assert!(!level_item(&h.app).enabled, "roll {roll}: level now, so the entry is greyed out again");
+        }
+        // A roll locked in the view angles card stays, so Level View is greyed out, as the
+        // navigator's Level button is hidden (CodeRabbit on #31613).
+        h.app.cam.roll = 0.4;
+        h.app.ui.view_angles_lock_roll = true;
+        assert!(!level_item(&h.app).enabled, "a locked roll greys out Level View");
+        h.app.ui.view_angles_lock_roll = false;
+        assert!(level_item(&h.app).enabled);
     }
 
     #[test]

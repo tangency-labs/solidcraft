@@ -765,6 +765,9 @@ pub enum NavigateAction {
     Counterclockwise,
     /// Turn half a turn about the screen's vertical axis, retaining screen up.
     TurnAround,
+    /// Turn about the line of sight until the horizon is level (`nearest`: by the smaller turn,
+    /// upright or upside down).
+    Level,
     /// The isometric view, framed on the whole model.
     Home,
     /// Frame the whole model.
@@ -845,6 +848,7 @@ reads!(
 );
 reads!(navigate_motion -> NavigateMotion, "unknown navigation motion");
 reads!(navigate_free_orbit -> bool, "free_orbit must be a boolean");
+reads!(navigate_nearest -> bool, "nearest must be a boolean");
 /// A pan or orbit's `delta` and an orbit's `viewport` are read in two steps, as the handler
 /// does: a point, then its bounds, each with its own message.
 fn bounded_point_key<'de, D: Deserializer<'de>>(d: D, key: &str, in_bounds: fn(Vec2) -> bool, out_of_bounds: &str) -> Result<Option<Vec2>, D::Error> {
@@ -901,6 +905,11 @@ pub struct NavigateParams {
     #[serde(default, deserialize_with = "navigate_action", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "NavigateAction")]
     pub action: Option<NavigateAction>,
+    /// With the level action: level by the smallest turn, upright or upside down, whichever is
+    /// nearer. Default: false, which always stands the view upright.
+    #[serde(default, deserialize_with = "navigate_nearest", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub nearest: Option<bool>,
     /// How far left, right, up or down turn the view, above 0 and at most 180. Default: 90.
     #[serde(default, deserialize_with = "navigate_degrees", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "degrees_schema")]
@@ -964,6 +973,7 @@ fn navigate_form(p: &serde_json::Map<String, Value>) -> Result<NavigateParams, s
         motion: None,
         delta: None,
         free_orbit: None,
+        nearest: None,
         viewport: None,
         pivot: None,
         factor: None,
@@ -997,6 +1007,9 @@ fn navigate_form(p: &serde_json::Map<String, Value>) -> Result<NavigateParams, s
     } else {
         form.degrees = navigate_key(p, "degrees", navigate_degrees)?;
         form.action = navigate_key(p, "action", navigate_action)?;
+        if form.action == Some(NavigateAction::Level) {
+            form.nearest = navigate_key(p, "nearest", navigate_nearest)?;
+        }
         form.pivot = navigate_key(p, "pivot", navigate_pivot)?;
     }
     Ok(form)
@@ -1124,6 +1137,19 @@ fn style_required(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct FitHomeParams {}
+
+/// `view.level` turns a rolled view about its line of sight until the horizon is level, keeping
+/// the direction, target, zoom and projection. Display only, as `view.fit` and `view.home` are.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct LevelParams {
+    /// Level by the smallest turn: upright, or upside down when that is nearer (a view past the
+    /// top of a free orbit). Default: false, which always stands the view upright. A value that
+    /// is not a boolean (`null` too) is refused, as the command refuses it.
+    #[serde(default, deserialize_with = "navigate_nearest", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub nearest: Option<bool>,
+}
 
 /// What the two framing commands answer: nothing, because the window frames its own view and has
 /// nothing to report back. A call with a key either command doesn't read is refused by the command

@@ -786,11 +786,16 @@ fn roll_key(app: &mut SolveApp, key: egui::Key, mods: egui::Modifiers, ctrl: boo
 }
 
 /// Level View (#29141): turn a rolled view about its line of sight until up is up, gliding as
-/// the other view changes do. The direction, target, zoom and projection stay.
-pub(crate) fn level(app: &mut SolveApp) {
+/// the other view changes do. The direction, target, zoom and projection stay. With `nearest`,
+/// by the smaller turn: upright, or upside down when that is nearer.
+pub(crate) fn level(app: &mut SolveApp, nearest: bool) {
     // From where a glide in flight is going, as the arrow steps turn.
     let from = app.cam_anim.map_or(app.cam, |a| a.end());
-    let _ = app.run("view.navigate", json!({"camera": from, "action": "level"}));
+    let mut params = json!({"camera": from, "action": "level"});
+    if nearest {
+        params["nearest"] = json!(true);
+    }
+    let _ = app.run("view.navigate", params);
 }
 
 /// Each frame an arrow turning the view is held past a tap: turn at a steady rate by the frame's
