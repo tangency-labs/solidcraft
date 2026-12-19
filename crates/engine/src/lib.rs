@@ -5734,6 +5734,7 @@ impl Session {
         }
         let open_drawing = self.open_drawing;
         let redo_watch_before = self.redo_watch.clone();
+        let exploded_view_before = self.exploded_view;
         let mut before = Snapshot {
             part: open_drawing.filter(|_| match spec.part {
                 cmd::Part::Drawing => true,
@@ -6131,6 +6132,9 @@ impl Session {
                 self.design_revision = design_before;
                 self.document_id = identity_before;
                 self.redo_watch = redo_watch_before;
+                // Which view is shown goes back with the command, also when two views place alike and
+                // the placements below need no rolling back.
+                self.exploded_view = exploded_view_before;
                 self.open_drawing = open_drawing;
                 self.active_sheet_sketch = before.active_sheet_sketch.clone();
                 self.active_sketch = before.active_sketch;
