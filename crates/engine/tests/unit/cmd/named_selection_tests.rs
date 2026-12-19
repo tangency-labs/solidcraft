@@ -320,3 +320,26 @@ fn a_selection_is_saved_only_from_items_that_can_be_selected() {
     assert!(updated.is_err(), "updated to {updated:?}");
     assert_eq!(s.doc.named_selections[0].items, kept);
 }
+
+/// A drawing item is kept only while `select.set` would take it, as every other item is: one of
+/// a drawing that is not open, or an object it has not got, is refused on save and update. It was
+/// stored, and applying it then skipped it.
+#[test]
+fn a_drawing_item_is_saved_only_when_its_object_is_in_the_open_drawing() {
+    let mut s = crate::session();
+    let item = json!({"type": "drawing", "drawing": solidcraft_doc::ids::encode(1), "object": solidcraft_doc::ids::encode(1)});
+    let saved = s.execute("named_selection.save", &json!({"name": "Sheet", "items": [item]}));
+    assert!(saved.is_err(), "saved {item} with no drawing open: {saved:?}");
+    assert!(s.doc.named_selections.is_empty());
+    // With the drawing open, its own object is kept (and the same item moved to a missing object is not).
+    let (mut s, [front, ..], _, _, drawing) = crate::cmd::delete::sheet_objects();
+    let item = |object: u64| {
+        json!({"type": "drawing", "drawing": solidcraft_doc::ids::encode(drawing), "object": solidcraft_doc::ids::encode(object)})
+    };
+    run(&mut s, "named_selection.save", json!({"name": "Sheet", "items": [item(front)]}));
+    let refused = s.execute("named_selection.save", &json!({"name": "Other", "items": [item(front + 100_000)]}));
+    assert!(refused.is_err(), "saved an object the drawing has not got: {refused:?}");
+    let updated = s.execute("named_selection.update", &json!({"selection": "Sheet", "items": [item(front + 100_000)]}));
+    assert!(updated.is_err(), "updated to an object the drawing has not got: {updated:?}");
+    assert_eq!(s.doc.named_selections.len(), 1);
+}
