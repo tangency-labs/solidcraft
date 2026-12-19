@@ -227,20 +227,93 @@ pub(crate) fn clear_history(app: &mut SolveApp) {
 
 /// The feature that made a face, edge or vertex of `body` (its world name): a face's own creator,
 /// as Edit Feature on a face finds it (the hole, not the plate it was cut into), else the feature
-/// that made the body.
+/// that made the body. Asked at every frame, for the face under the pointer and the face picked,
+/// it works out no face names: on a body whose names are not worked out yet (a large design just
+/// opened, or a body made again by the last command) it lights the feature that made the body at
+/// once instead of walking the history on the window thread. A picked face's names are worked
+/// out on a thread of their own ([`name_picked_body`]), and its creator lights once they are.
 fn geometry_feature(app: &SolveApp, body: &str, face: Option<usize>) -> Option<u64> {
-    // Asked at every frame for a face picked in the view (the timeline follows the pick).
     let world = crate::open_meshing::still_world(app);
-    let model_body = world.body(body)?;
+    body_feature(app, world.body(body)?, face)
+}
+
+/// [`geometry_feature`] for a body already found.
+fn body_feature(app: &SolveApp, model_body: &solidcraft_engine::doc::ModelBody, face: Option<usize>) -> Option<u64> {
     let owner = app.session.doc.feature(model_body.feature);
     // An imported mesh can only highlight its import feature. Looking up a geometric face
     // name here would scan the mesh on the UI thread the first time its face is hovered.
-    if model_body.body.triangle_mesh().is_some()
-        && owner.is_some_and(|feature| matches!(feature.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }))
-    {
+    if imported_mesh(app, model_body) {
         return Some(model_body.feature);
     }
-    face.and_then(|index| crate::context_menu::face_feature(app, model_body, index)).or_else(|| owner.map(|feature| feature.id))
+    let made = face.and_then(|index| {
+        let names = solidcraft_engine::doc::naming::face_names_ready(model_body)?;
+        crate::context_menu::face_feature_named(app, model_body, index, &names)
+    });
+    made.or_else(|| owner.map(|feature| feature.id))
+}
+
+/// Whether `model_body` is an imported mesh, whose faces all light its import feature.
+fn imported_mesh(app: &SolveApp, model_body: &solidcraft_engine::doc::ModelBody) -> bool {
+    model_body.body.triangle_mesh().is_some()
+        && app
+            .session
+            .doc
+            .feature(model_body.feature)
+            .is_some_and(|feature| matches!(feature.kind, FeatureKind::Import { .. } | FeatureKind::MeshImport { .. }))
+}
+
+thread_local! {
+    /// The thread working out a picked body's face names ([`name_in_background`]): one at a time.
+    static NAMING: std::cell::RefCell<Option<std::thread::JoinHandle<()>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether a picked body's face names are still being worked out ([`name_in_background`]): the
+/// window keeps drawing until they are, so the timeline moves to the face's feature without
+/// waiting for the pointer to move.
+pub(crate) fn naming_at_work() -> bool {
+    NAMING.with(|naming| naming.borrow().as_ref().is_some_and(|thread| !thread.is_finished()))
+}
+
+/// A face is picked on a body whose face names are not worked out yet: they are worked out on a
+/// thread of their own, so the window does not wait for the body's history to be walked (seconds
+/// on a large assembly). Meanwhile the timeline lights the feature that made the body, and the
+/// face's own creator at the first frame after.
+fn name_picked_body(app: &SolveApp) {
+    use solidcraft_engine::Sel;
+    let Some(body) = app.session.selection.iter().find_map(|s| match s {
+        Sel::Face { body, .. } => Some(body),
+        _ => None,
+    }) else {
+        return;
+    };
+    let world = crate::open_meshing::still_world(app);
+    let cold = world.body(body).is_some_and(|b| !imported_mesh(app, b) && solidcraft_engine::doc::naming::face_names_ready(b).is_none());
+    if cold {
+        name_in_background(world, body.clone());
+    }
+}
+
+/// Works out the face names of `body` in `world` on a thread of its own; `false` when none was
+/// started (one is still at work, or no thread: the web build).
+fn name_in_background(world: std::sync::Arc<solidcraft_engine::doc::ModelState>, body: String) -> bool {
+    if cfg!(target_arch = "wasm32") {
+        return false;
+    }
+    NAMING.with(|naming| {
+        let mut naming = naming.borrow_mut();
+        if naming.as_ref().is_some_and(|at_work| !at_work.is_finished()) {
+            return false;
+        }
+        *naming = std::thread::Builder::new()
+            .name("pick-names".into())
+            .spawn(move || {
+                if let Some(b) = world.body(&body) {
+                    let _ = solidcraft_engine::doc::naming::face_names(b);
+                }
+            })
+            .ok();
+        naming.is_some()
+    })
 }
 
 /// The sketch feature `id`, when the design has one.
@@ -339,6 +412,7 @@ fn note_open_sketch_pick(app: &mut SolveApp) {
 pub(crate) fn follow_view_pick(app: &mut SolveApp) {
     crate::browser::sync_reveals(app);
     note_open_sketch_pick(app);
+    name_picked_body(app);
     let picked = picked_feature(app);
     if picked == app.tree.view_pick {
         return;
@@ -3577,6 +3651,51 @@ mod tests {
             assert!(shown(&h), "left={left}: the pick scrolled the hole into the timeline");
             assert!(h.app.tree.timeline_reveal.is_none(), "left={left}: once, not on every frame");
         }
+    }
+
+    /// Passing the pointer over a face, or picking it, must not work out the face names of a body
+    /// nobody named yet: on a large design just opened that walks its history on the window
+    /// thread, at every frame the timeline follows the pick. The body's own feature lights
+    /// meanwhile, the names of a picked face are worked out on a thread of their own, and the
+    /// face's creator lights once they are known.
+    #[test]
+    fn hovering_or_picking_a_face_does_not_name_a_body_nobody_named() {
+        use solidcraft_engine::doc::naming::{face_names, face_names_ready};
+        use solidcraft_engine::doc::{ModelBody, ModelState};
+
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "name": "Block", "body_name": "Plate"})).unwrap();
+        let hole = h.app.run("solid.cylinder", json!({"base": [10, 10, -1], "radius": 3, "height": 12, "operation": "cut", "name": "Hole"})).unwrap()
+            ["feature"]
+            .as_u64()
+            .unwrap();
+        let world = crate::open_meshing::session_world(&h.app.session);
+        let named = world.bodies.first().unwrap();
+        let index = face_names(named).iter().position(|name| solidcraft_engine::doc::persistent_name::made_by(name) == Some(hole)).unwrap();
+
+        // The same shape with nothing worked out: a body whose names nobody has asked for.
+        let cold = ModelBody::new(named.name.clone(), named.body.clone(), named.feature);
+        assert!(face_names_ready(&cold).is_none());
+        // How many bodies had their names worked out: the hover and the pick leave this at 0.
+        let worked_out = |body: &ModelBody| usize::from(face_names_ready(body).is_some());
+        assert_eq!(super::body_feature(&h.app, &cold, Some(index)), Some(named.feature), "the body's own feature lights meanwhile");
+        assert_eq!(worked_out(&cold), 0, "the window worked the names out");
+        assert_eq!(super::body_feature(&h.app, &cold, None), Some(named.feature));
+        assert_eq!(worked_out(&cold), 0);
+
+        // A picked face's names are worked out on a thread, one at a time.
+        let mut cold_world = ModelState::default();
+        cold_world.bodies.push(cold);
+        let cold_world = std::sync::Arc::new(cold_world);
+        assert!(super::name_in_background(cold_world.clone(), named.name.clone()), "a thread works the names out");
+        let at_work = super::NAMING.with(|naming| naming.borrow_mut().take()).expect("the thread at work");
+        at_work.join().unwrap();
+        assert_eq!(worked_out(cold_world.body(&named.name).unwrap()), 1, "the thread worked the names out");
+        // Once they are known the hovered or picked face finds its creator.
+        assert!(face_names_ready(named).is_some());
+        assert_eq!(super::body_feature(&h.app, named, Some(index)), Some(hole), "a named body's face finds the hole");
+        h.app.run("select.set", json!({"items": [{"type": "face", "body": named.name.clone(), "index": index, "point": [0, 0, 0]}]})).unwrap();
+        assert_eq!(super::picked_feature(&h.app), Some(hole), "the picked face lights the hole");
     }
 
     #[test]
