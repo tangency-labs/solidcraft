@@ -3054,7 +3054,8 @@ mod tests {
             [1e6, 0.0, 0.0, 1.0],
         ];
         let mut b = a;
-        let w = 1.0 + 2.0_f64.powi(-30);
+        // 2^-30, a weight change far below the tolerance.
+        let w = 1.0 + 1.0 / 1_073_741_824.0;
         b[1] = [0.0, 1e6 * w, 0.0, w];
         assert!(!same_row((&knots, &a), (&knots, &b), false, 1e-6));
         assert!(same_row((&knots, &a), (&knots, &a), false, 1e-6));
@@ -3074,6 +3075,7 @@ mod tests {
     // The plane x=2 is tangent to the cylindrical spline wall; moving it to x=1
     // makes the new wall cross it, so the executive must mate rather than extend.
     fn transverse_net_meeting_marks_the_edge_for_mating() {
+        use super::super::{net_pair_piece, Dv, PieceBound};
         let k = Kernel::default();
         let a = net(&k, &quarter_cylinder());
         let b = net(&k, &plane_net_at_x(1.0));
@@ -3089,7 +3091,6 @@ mod tests {
             .unwrap();
         assert!(hit.2, "a transverse intersection must select mating");
         assert!(hit.0 >= 3.0_f64.sqrt() - 1.5);
-        use super::super::{net_pair_piece, Dv, PieceBound};
         let edge = (
             Dv::constant(Vec3::new(1.0, 1.5, 1.5)),
             Dv::constant(Vec3::Z),
