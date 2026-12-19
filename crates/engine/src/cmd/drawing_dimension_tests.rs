@@ -6726,18 +6726,18 @@ fn a_dimension_shows_the_drawings_second_unit_or_its_own() {
     let added = run(&mut s, ADD, json!({"view": view, "kind": {"length": {"edge": [40, 0, 30]}}, "decimals": 0}))["dimension"].clone();
     let text = |s: &mut Session| run(s, INSPECT, json!({"dimension": added}))["text"].as_str().map(str::to_owned);
     assert_eq!(text(&mut s).as_deref(), Some("80 [3.15 in]"), "the drawing's");
-    run(&mut s, EDIT, json!({"dimension": added, "set": {"alternate_unit": "none"}}));
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": "none"}})).unwrap();
     assert_eq!(text(&mut s).as_deref(), Some("80"), "none of its own");
-    run(&mut s, EDIT, json!({"dimension": added, "set": {"alternate_unit": {"unit": "cm", "decimals": 1, "place": "below"}}}));
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": {"unit": "cm", "decimals": 1, "place": "below"}}})).unwrap();
     assert_eq!(text(&mut s).as_deref(), Some("80\n8.0 cm"), "its own, under the first");
-    run(&mut s, EDIT, json!({"dimension": added, "set": {"alternate_unit": "drawing"}}));
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": "drawing"}})).unwrap();
     assert_eq!(text(&mut s).as_deref(), Some("80 [3.15 in]"), "the drawing's again");
     // With a tolerance, the limits it allows, rounded inward: 79.9 to 80.1 mm is 3.146 to 3.153 in.
     let own = json!({"unit": "in", "decimals": 3, "place": "brackets"});
-    run(&mut s, EDIT, json!({"dimension": added, "set": {"alternate_unit": own, "tolerance": {"plus": 0.1, "minus": 0.1}}}));
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": own, "tolerance": {"plus": 0.1, "minus": 0.1}}})).unwrap();
     let toleranced = text(&mut s).unwrap();
     assert!(toleranced.starts_with("80") && toleranced.ends_with(" [3.153/3.146 in]"), "{toleranced}");
-    run(&mut s, EDIT, json!({"dimension": added, "set": {"alternate_unit": "drawing", "tolerance": null}}));
+    s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": "drawing", "tolerance": null}})).unwrap();
     let steps = s.undo.len();
     for hostile in [json!("inches"), json!({"unit": "deg", "decimals": 1, "place": "below"}), json!({"unit": "in"}), json!(2)] {
         assert!(s.execute(EDIT, &json!({"dimension": added, "set": {"alternate_unit": hostile.clone()}})).is_err(), "{hostile}: accepted");
