@@ -1343,7 +1343,7 @@ fn notices_say_what_they_build_with_in_the_builders_words() {
     );
     assert_eq!(
         said(&WeldNotice::Edge(EdgeNotice::Path(SeamNotice::Corner { joint: 1, angle: 0.5 }, EdgeCorner::Wrap))),
-        "the path turns a corner at joint 1 by 28.6°: the cap is rounded round it on its outer side, leaving the plates' corner bare"
+        "the path turns a corner at joint 1 by 28.6°: the cap rounds the corner on its outer side, leaving the plates' corner bare"
     );
     // a stake's gap: the zone bridges it
     assert_eq!(

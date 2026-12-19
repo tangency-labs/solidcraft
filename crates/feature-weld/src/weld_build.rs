@@ -267,7 +267,7 @@ impl std::fmt::Display for WeldNotice {
                         ),
                         EdgeCorner::Wrap => write!(
                             f,
-                            "the path turns a corner at joint {joint} by {degrees:.1}°: the cap is rounded round it on its outer side, \
+                            "the path turns a corner at joint {joint} by {degrees:.1}°: the cap rounds the corner on its outer side, \
                              leaving the plates' corner bare"
                         ),
                     }
