@@ -12,8 +12,8 @@ use solidcraft_sketch::CurveKind;
 use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list, vec3};
 use crate::schema::inspect::{
-    BodiesDetail, ClassifiedPoint, ClassifyPointsParams, ClassifyPointsResult, DocumentBodies, GeometryDefect, MEASURE_ITEMS_NO_PAGING,
-    TimelineDetail, TimelineFolder, TimelineRow, read_limit, read_offset,
+    BodiesDetail, BodyDistance, ClassifiedPoint, ClassifyPointsParams, ClassifyPointsResult, DistanceToBodyParams, DistanceToBodyResult,
+    DocumentBodies, GeometryDefect, MEASURE_ITEMS_NO_PAGING, TimelineDetail, TimelineFolder, TimelineRow, read_limit, read_offset,
 };
 use crate::schema::inspect::{
     BodyCount, BodyFailure, BodyFeaturesParams, BodyFigures, BodyListParams, BodyMeasurement, BodyName, BodyNames, BodyOutcome, BoundingBox,
@@ -30,6 +30,7 @@ use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const CLASSIFY_POINTS_CONTRACT: TypedContract<ClassifyPointsParams> = TypedContract::new();
+const DISTANCE_TO_BODY_CONTRACT: TypedContract<DistanceToBodyParams> = TypedContract::new();
 const COLORED_COMPONENTS_CONTRACT: TypedContract<ColoredComponentsParams> = TypedContract::new();
 const SURFACE_TYPES_CONTRACT: TypedContract<SurfaceTypesParams> = TypedContract::new();
 const FACE_KERNEL_INFO_CONTRACT: TypedContract<FaceKernelInfoParams> = TypedContract::new();
@@ -65,6 +66,16 @@ pub static COMMANDS: &[CommandSpec] = &[
              {class: inside|outside|on}; on also gives face (persistent name) and normal (outward unit vector). Exact trimmed geometry at the body's \
              modelling tolerance; mesh bodies refused. At shared edges/vertices, face selects the normal, otherwise the first containing face \
              in model.faces order",
+        ),
+    CommandSpec::new("inspect.distance_to_body", "Distance to Body", crate::checked!("inspect.distance_to_body", distance_to_body))
+        .icon("inspect")
+        .noundo().read_only()
+        .contract(&DISTANCE_TO_BODY_CONTRACT)
+        .output(output_schema_for::<DistanceToBodyResult>)
+        .params(
+            "body: name of a closed exact body; points: 1–256 world-space [x,y,z] in mm → results in input order: \
+             {distance_mm (negative inside material, zero on the boundary at modelling tolerance, positive outside), \
+             closest (world-space point on the trimmed surface), face (persistent name from model.faces)}",
         ),
     CommandSpec::new("inspect.face_kernel_info", "Face Kernel Info", crate::checked!("inspect.face_kernel_info", face_kernel_info))
         .icon("inspect")
@@ -1114,6 +1125,49 @@ fn classify_points(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect::<Result<Vec<_>>>()?;
     reply(cmd, ClassifyPointsResult { body: b.name.clone(), results, param_warnings: Vec::new() })
+}
+
+fn distance_to_body(s: &mut Session, p: &Value) -> Result<Value> {
+    use solidcraft_kernel::{Members, PointClass, point_closest};
+
+    let cmd = "inspect.distance_to_body";
+    let args: DistanceToBodyParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    if args.body.is_empty() || args.body.len() > 512 {
+        return Err(bad(cmd, "`body` must be a name of 1 to 512 bytes"));
+    }
+    let st = s.world_state()?;
+    let b = st.body(&args.body).ok_or_else(|| bad(cmd, format!("no body `{}`", args.body)))?;
+    let body = &b.body;
+    if body.is_mesh() || !encloses_volume(body) || body.face_count() == 0 {
+        return Err(bad(cmd, "signed distance requires a closed exact body with faces"));
+    }
+    let points: Vec<Vec3> = args.points.iter().map(|p| p.0).collect();
+    let classes = body.classify_points(&points)?;
+    if classes.len() != points.len() {
+        return Err(EngineError::Other(format!("{cmd}: point classification gave the wrong number of answers")));
+    }
+    // Measure against the boundary even in material, where distance to the solid itself is zero.
+    let faces: Vec<usize> = (0..body.face_count()).collect();
+    let names = solidcraft_doc::naming::face_names(b);
+    let mut results = Vec::with_capacity(points.len());
+    for (point, class) in points.into_iter().zip(classes) {
+        let hit = point_closest(point, body, Members::Faces(&faces))?
+            .filter(|hit| hit.exact && hit.distance.is_finite() && hit.distance >= 0.0 && hit.to.is_finite())
+            .ok_or_else(|| bad(cmd, "could not measure an exact distance to the body"))?;
+        let face = body
+            .face_at_point(hit.to)?
+            .and_then(|index| names.get(index))
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .ok_or_else(|| bad(cmd, "could not identify a named face at the closest point"))?;
+        let distance_mm = match class {
+            PointClass::Inside => -hit.distance,
+            PointClass::Outside => hit.distance,
+            PointClass::OnBoundary => 0.0,
+        };
+        results.push(BodyDistance { distance_mm, closest: hit.to.into(), face });
+    }
+    reply(cmd, DistanceToBodyResult { body: b.name.clone(), results, param_warnings: Vec::new() })
 }
 
 fn model_faces(s: &mut Session, p: &Value) -> Result<Value> {
