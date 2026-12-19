@@ -447,6 +447,23 @@ fn an_update_result_is_dropped_once_another_version_is_installed() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #34881 review: the relaunch script writes PowerShell's `LastWriteTimeUtc.Ticks` and the next
+/// start compares it with [`file_ticks`], so both must read the same number for the same file,
+/// down to the 100 ns tick; checked against PowerShell itself, on a file written just now.
+#[cfg(windows)]
+#[test]
+fn file_ticks_read_what_powershell_writes() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-update-ticks-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let exe = dir.join("solidcraft.exe");
+    std::fs::write(&exe, "program").unwrap();
+    let script = format!("(Get-Item -LiteralPath '{}').LastWriteTimeUtc.Ticks", exe.display());
+    let out = std::process::Command::new("powershell").args(["-NoProfile", "-NonInteractive", "-Command", &script]).output().unwrap();
+    let theirs: u64 = String::from_utf8_lossy(&out.stdout).trim().parse().unwrap();
+    assert_eq!(file_ticks(&exe), Some(theirs));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn an_updated_appimage_takes_the_release_file_name() {
     let new = |p: &str| release_named(Path::new(p), "v0.17.0", "x86_64");
