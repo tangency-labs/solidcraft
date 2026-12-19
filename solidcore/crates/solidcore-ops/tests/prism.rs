@@ -3820,6 +3820,47 @@ fn a_plane_holding_a_face_of_the_body_sections_it_in_that_face() {
         .is_empty());
 }
 
+/// A plane through the one vertex of a cylinder's cap, across the cap: the cap's vertices are all
+/// in the plane, and the cap is not. The section is read from the section curves, the seam line
+/// (where the side face meets itself) taken once: the rectangle through the axis (10 x 20), and
+/// the one on the chord 60 degrees off it (5 x 20), not a refusal for a face not in the plane.
+#[test]
+fn a_plane_through_a_cap_vertex_across_the_cap_sections_the_cylinder() {
+    all_fixes();
+    let body = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let (record, _) = body.to_record().unwrap();
+    let seam = record
+        .vertices
+        .iter()
+        .map(|v| v.point)
+        .find(|p| p[2].abs() < 1e-9)
+        .unwrap();
+    assert!(
+        (det::hypot(seam[0], seam[1]) - 5.0).abs() < 1e-9,
+        "{seam:?}"
+    );
+    // towards the axis from the seam, and that direction turned 60 degrees about the axis
+    let inward = Vec3::new(-seam[0] / 5.0, -seam[1] / 5.0, 0.0);
+    let (sin, cos) = (det::sin(FRAC_PI_3), det::cos(FRAC_PI_3));
+    let turned = Vec3::new(
+        inward.x * cos - inward.y * sin,
+        inward.x * sin + inward.y * cos,
+        0.0,
+    );
+    for (x, expected) in [(inward, 200.0), (turned, 100.0)] {
+        let plane = Plane {
+            origin: Vec3::new(seam[0], seam[1], seam[2]),
+            x,
+            y: Vec3::Z,
+        };
+        let cut = plane_section_regions(&body, &plane, 1e-6).unwrap();
+        assert_eq!(cut.len(), 1, "{expected}");
+        assert!(cut.iter().all(|r| r.holes.is_empty()), "{expected}");
+        let got = cut.iter().map(area).sum::<f64>();
+        assert!((got - expected).abs() < 1e-9, "{got} vs {expected}");
+    }
+}
+
 /// #25109: a section curve given twice is kept once. The 10 mm cube with its vertical edge at
 /// x = 0, y = 0 rounded to radius 2 has the round's axis at (2, 2); the round meets the face
 /// y = 0 along the line x = 2, y = 0 (its tangent seam). On the plane x = 2 the round's circle
