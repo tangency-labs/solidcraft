@@ -123,7 +123,8 @@ fn a_fusion_seam_is_the_spot_drawn_along_its_path() {
 /// solid"). Its cornered stake (SE27) builds too.
 #[test]
 fn a_fusion_seam_far_out_builds_with_halfturn_ends() {
-    for (x, y, shape) in [(2106.0, -7340.0, FusionShape::Tapered), (2106.0, -7350.0, FusionShape::Tapered), (2706.0, -7340.0, FusionShape::Straight)] {
+    for (x, y, shape) in [(2106.0, -7340.0, FusionShape::Tapered), (2106.0, -7350.0, FusionShape::Tapered), (2706.0, -7340.0, FusionShape::Straight)]
+    {
         let at = |w: [f64; 3]| FusionWeld {
             start: w,
             path: vec![SeamPiece::Line { to: [w[0] + 188.0, w[1], w[2]] }],

@@ -1161,7 +1161,8 @@ fn edge_weld_laid(
             face: EdgeFace::Crowned { height: depth, crown: 0.0 },
         };
         let below = edge_weld_shaped(&slab, [EdgeEnd::Square; 2])?;
-        edge.body = solidcraft_kernel::boolean(&edge.body, &below.body, BoolOp::Union)?.ok_or(EdgeRefusal::Invalid("an edge weld whose depth leaves nothing"))?;
+        edge.body = solidcraft_kernel::boolean(&edge.body, &below.body, BoolOp::Union)?
+            .ok_or(EdgeRefusal::Invalid("an edge weld whose depth leaves nothing"))?;
     }
     edge.notices.extend(notices);
     Ok(edge)
@@ -1477,7 +1478,8 @@ fn meeting(a: &EdgeRun, ea: usize, b: &EdgeRun, eb: usize, corner: EdgeCorner) -
         return Ok(Meeting::Apart);
     };
     // both caps end square at the point (an end shaped back from it does not reach the other)
-    let (Some((out_a, end_a)), Some((out_b, end_b))) = (way_out(&a.edge.body, na, at, a.path[1 - ea])?, way_out(&b.edge.body, nb, at, b.path[1 - eb])?)
+    let (Some((out_a, end_a)), Some((out_b, end_b))) =
+        (way_out(&a.edge.body, na, at, a.path[1 - ea])?, way_out(&b.edge.body, nb, at, b.path[1 - eb])?)
     else {
         return Ok(Meeting::Apart);
     };

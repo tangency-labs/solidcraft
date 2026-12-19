@@ -101,7 +101,9 @@ fn read(body: &Body) -> Option<Read> {
         bow = points.windows(3).step_by(2).map(|w| w[1].dist_to_segment(w[0], w[2])).fold(bow, f64::max);
         // An edge of one face alone is a cylinder's seam, along its axis; any other is the open
         // border of a sheet, and no part this can tell about.
-        if on.len() != 2 && !(steps == 2 && on.iter().all(|&f| faces.get(f as usize).is_some_and(|f| matches!(f.surface, FaceSurface::Cylinder { .. })))) {
+        if on.len() != 2
+            && !(steps == 2 && on.iter().all(|&f| faces.get(f as usize).is_some_and(|f| matches!(f.surface, FaceSurface::Cylinder { .. }))))
+        {
             return None;
         }
         let rim = Rim { points, edge: on.len() == 2 };
@@ -192,7 +194,9 @@ pub fn touch_check(parts: &[(&str, &Body)], reach: f64) -> (usize, usize, Vec<St
     let (mut asked, mut told, mut wrong) = (0, 0, Vec::new());
     for (k, (name, body)) in parts.iter().enumerate() {
         let curves: Vec<_> = (0..body.edge_count()).filter_map(|e| body.edge_curve(e)).collect();
-        for p in curves.iter().flat_map(|c| [0.0625, 0.25, 0.5, 0.75, 0.9375].into_iter().filter_map(move |s| c.point(c.interval()[0] + s * (c.interval()[1] - c.interval()[0])))) {
+        for p in curves.iter().flat_map(|c| {
+            [0.0625, 0.25, 0.5, 0.75, 0.9375].into_iter().filter_map(move |s| c.point(c.interval()[0] + s * (c.interval()[1] - c.interval()[0])))
+        }) {
             for q in [p, p + Vec3::new(0.03, 0.0, 0.0), p + Vec3::new(0.0, 0.5, 0.0), p + Vec3::new(0.0, 0.0, 0.5)] {
                 for (j, touch) in touches.iter().enumerate().filter(|(j, _)| *j != k) {
                     let boxed = touch.body.exact_bounds().is_ok_and(|b| {
@@ -213,7 +217,13 @@ pub fn touch_check(parts: &[(&str, &Body)], reach: f64) -> (usize, usize, Vec<St
                         _ => false,
                     };
                     if !same {
-                        wrong.push(format!("a point of {name} at [{:.3}, {:.3}, {:.3}] on {}: {ours:?} by formula, {theirs:?} from the kernel", q.x, q.y, q.z, parts.get(j).map_or("?", |p| p.0)));
+                        wrong.push(format!(
+                            "a point of {name} at [{:.3}, {:.3}, {:.3}] on {}: {ours:?} by formula, {theirs:?} from the kernel",
+                            q.x,
+                            q.y,
+                            q.z,
+                            parts.get(j).map_or("?", |p| p.0)
+                        ));
                     }
                 }
             }

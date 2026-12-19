@@ -409,7 +409,11 @@ fn box_section_all_around_from_one_foot_edge_on_the_playground_file() {
             use solidcraft_engine::geom::MeshGeom;
             let unmeshed = b.unmeshed_faces();
             let mesh = b.mesh(&solidcraft_doc::kernel::MeshTolerance::chord(0.05)).unwrap();
-            println!("W2 PLAYGROUND MESH {corners:?}: {} faces, {unmeshed} unmeshed (coarse), mesh volume {:.1}", b.face_count(), mesh.measure().volume);
+            println!(
+                "W2 PLAYGROUND MESH {corners:?}: {} faces, {unmeshed} unmeshed (coarse), mesh volume {:.1}",
+                b.face_count(),
+                mesh.measure().volume
+            );
             assert_eq!(unmeshed, 0, "{corners:?}: faces the view leaves out");
             assert!((mesh.measure().volume - v).abs() < 0.01 * v, "{corners:?}: the drawn bead has holes");
         }
@@ -1124,8 +1128,18 @@ fn weld_scale_timing() {
         t.sort_by(f64::total_cmp);
         t.get(t.len() / 2).copied().unwrap_or(0.0)
     };
-    println!("TS FLOOR per joint: {per:.1} ms (make {make:.1} + mesh {mesh:.1} ms for {} beads of {built} welds); the build's middle is {:.0}x the floor", beads.len(), middle / per.max(1e-9));
-    println!("TS PER JOINT panel build, {} welds of one joint ({built} built): first {:.0} ms; {} | {}", times.len(), times.first().copied().unwrap_or(0.0), spread(&times), spans(15));
+    println!(
+        "TS FLOOR per joint: {per:.1} ms (make {make:.1} + mesh {mesh:.1} ms for {} beads of {built} welds); the build's middle is {:.0}x the floor",
+        beads.len(),
+        middle / per.max(1e-9)
+    );
+    println!(
+        "TS PER JOINT panel build, {} welds of one joint ({built} built): first {:.0} ms; {} | {}",
+        times.len(),
+        times.first().copied().unwrap_or(0.0),
+        spread(&times),
+        spans(15)
+    );
 
     // the same by weld.create, as part 37 ran it: each a new weld in the design
     let create = |s: &mut Session, w: &WeldSettings| -> (f64, Result<serde_json::Value, String>) {
@@ -1145,7 +1159,14 @@ fn weld_scale_timing() {
             }
         }
     });
-    println!("TS PER JOINT weld.create, {} welds of one joint ({} refused{}): {} | {}", times.len(), refused.len(), refused.first().map_or(String::new(), |w| format!(", first: {w}")), spread(&times), spans(15));
+    println!(
+        "TS PER JOINT weld.create, {} welds of one joint ({} refused{}): {} | {}",
+        times.len(),
+        refused.len(),
+        refused.first().map_or(String::new(), |w| format!(", first: {w}")),
+        spread(&times),
+        spans(15)
+    );
 
     // one weld over 32 joints: the picks of 32 one-joint welds in one
     let mut many = template.clone();
@@ -1174,18 +1195,33 @@ fn weld_scale_timing() {
         let start = Instant::now();
         let reply = r.execute("weld.status", &json!({}));
         let welds = reply.as_ref().ok().and_then(|v| v.as_array().map(Vec::len).or_else(|| v.get("welds").and_then(|w| w.as_array()).map(Vec::len)));
-        status = format!("{:.0} ms, {} welds{}", ms(start), welds.map_or("?".to_owned(), |n| n.to_string()), reply.err().map_or(String::new(), |e| format!(", ERROR {e}")));
+        status = format!(
+            "{:.0} ms, {} welds{}",
+            ms(start),
+            welds.map_or("?".to_owned(), |n| n.to_string()),
+            reply.err().map_or(String::new(), |e| format!(", ERROR {e}"))
+        );
     });
     println!("TS REOPEN weld.status, every bead built: {status} | {}", spans(32));
     // the general fillet builder's tries, by why each was made, whatever their own time
     let rows = solidcraft_profile::report().sorted();
-    let tries: Vec<String> = ["fillet_try_first", "fillet_try_skip", "fillet_try_crest", "fillet_try_smaller", "fillet_among", "fillet_meet_read", "fillet_quick_holes", "fillet_quick_concavity", "fillet_quick_sheet"]
-        .iter()
-        .map(|name| {
-            let (count, took) = rows.iter().filter(|r| r.name == *name).fold((0, 0.0), |(c, t), r| (c + r.count, t + r.total.as_secs_f64() * 1e3));
-            format!("{name} x{count} {took:.0} ms in all")
-        })
-        .collect();
+    let tries: Vec<String> = [
+        "fillet_try_first",
+        "fillet_try_skip",
+        "fillet_try_crest",
+        "fillet_try_smaller",
+        "fillet_among",
+        "fillet_meet_read",
+        "fillet_quick_holes",
+        "fillet_quick_concavity",
+        "fillet_quick_sheet",
+    ]
+    .iter()
+    .map(|name| {
+        let (count, took) = rows.iter().filter(|r| r.name == *name).fold((0, 0.0), |(c, t), r| (c + r.count, t + r.total.as_secs_f64() * 1e3));
+        format!("{name} x{count} {took:.0} ms in all")
+    })
+    .collect();
     println!("TS REOPEN tries: {}", tries.join("; "));
     // the reopen's floor: every bead the status built, made again from its record and meshed
     let parts = r.world_state().unwrap();

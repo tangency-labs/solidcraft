@@ -849,7 +849,12 @@ fn elementary(items: &mut Vec<Item>, kind: Kind, x: f64, y: f64, w: f64, h: f64,
             stroke(
                 items,
                 vec![
-                    Seg2::Arc { center: Vec2::new(x, centre), radius, start: -sign * std::f64::consts::FRAC_PI_2, sweep: sign * std::f64::consts::FRAC_PI_2 },
+                    Seg2::Arc {
+                        center: Vec2::new(x, centre),
+                        radius,
+                        start: -sign * std::f64::consts::FRAC_PI_2,
+                        sweep: sign * std::f64::consts::FRAC_PI_2,
+                    },
                     line(x + w, centre, x + w, y + h),
                 ],
                 false,

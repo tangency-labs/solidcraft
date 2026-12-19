@@ -139,16 +139,26 @@ fn read_joint(s: &WeldSettings, parts: &[(&str, &Body)], picks: &[WeldPick]) -> 
     let parents: Vec<&Body> = parts.iter().map(|p| p.1).collect();
     let roots = roots_of(&parents, &edges);
     if std::env::var_os("PG_FRAME_TRACE").is_some() {
-        eprintln!("WAIT   in that: {} edges found in {found:.3} s, {} roots read from them in {:.3} s", edges.len(), roots.len(), started.elapsed().as_secs_f64() - found);
+        eprintln!(
+            "WAIT   in that: {} edges found in {found:.3} s, {} roots read from them in {:.3} s",
+            edges.len(),
+            roots.len(),
+            started.elapsed().as_secs_f64() - found
+        );
     }
-    Some(Arc::new(JointRead { model: snapshot(parts), picks: picks.to_vec(), around: s.all_around, shaped: shaped(s), covers: parents.into_iter().map(Cover::new).collect(), roots }))
+    Some(Arc::new(JointRead {
+        model: snapshot(parts),
+        picks: picks.to_vec(),
+        around: s.all_around,
+        shaped: shaped(s),
+        covers: parents.into_iter().map(Cover::new).collect(),
+        roots,
+    }))
 }
 
 /// The roots along `edges`, one that two members share once.
 fn roots_of(parents: &[&Body], edges: &[ContactEdge]) -> Vec<Root> {
-    let selected = |JointRun { roots, selected }: JointRun| {
-        roots.into_iter().filter(move |r| selected.iter().any(|e| e.edge == r.edge))
-    };
+    let selected = |JointRun { roots, selected }: JointRun| roots.into_iter().filter(move |r| selected.iter().any(|e| e.edge == r.edge));
     joint_runs(parents, edges).into_iter().flat_map(selected).collect()
 }
 
@@ -189,7 +199,9 @@ fn others<'c>(root: &Root, covers: &'c [Cover]) -> Vec<&'c Cover> {
 pub(super) fn sewn(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<JointRead>, task: Option<&WeldTask>) -> Result<Arc<SewnJoint>> {
     let size = size_of(s)?;
     let end = end_of(s);
-    let sew = || -> Result<Arc<SewnJoint>> { Ok(Arc::new(SewnJoint { joint: joint.clone(), size, end, roots: sew_roots(parts, joint, size, end, task)? })) };
+    let sew = || -> Result<Arc<SewnJoint>> {
+        Ok(Arc::new(SewnJoint { joint: joint.clone(), size, end, roots: sew_roots(parts, joint, size, end, task)? }))
+    };
     let Some(task) = task else { return sew() };
     // Held while the beads are sewn: the build that starts behind a preview waits for them.
     let mut held = task.edit.sewn.lock().unwrap_or_else(PoisonError::into_inner);
@@ -219,7 +231,8 @@ pub(super) fn ends_of(parents: &[&Body], roots: &[Root], end: End) -> Vec<Ends> 
     let tips: Vec<Option<[Vec3; 2]>> = lines.iter().map(|line| Some([*line.first()?, *line.last()?])).collect();
     let met = |p: Vec3, q: Vec3| (q - p).len() <= TOUCH;
     // (a root that closes on itself goes on from its own end)
-    let goes_on = |i: usize, p: Vec3| tips.iter().enumerate().any(|(j, other)| other.iter().flatten().filter(|q| met(p, **q)).count() > usize::from(j == i));
+    let goes_on =
+        |i: usize, p: Vec3| tips.iter().enumerate().any(|(j, other)| other.iter().flatten().filter(|q| met(p, **q)).count() > usize::from(j == i));
     lines
         .iter()
         .zip(&tips)
@@ -230,7 +243,9 @@ pub(super) fn ends_of(parents: &[&Body], roots: &[Root], end: End) -> Vec<Ends> 
             let along = |p: Vec3| !own.iter().any(|q| met(p, *q)) && line.windows(2).any(|w| p.dist_to_segment(w[0], w[1]) <= 2.0 * TOUCH);
             // the parts the next beads at its ends lie on, as `others` gives them to its bead
             let root = roots.get(i);
-            let place = |part: usize| (0..parents.len()).filter(|k| root.is_some_and(|r| cuts(r, *k, parents.get(*k).is_some_and(|b| b.is_mesh())))).position(|k| k == part);
+            let place = |part: usize| {
+                (0..parents.len()).filter(|k| root.is_some_and(|r| cuts(r, *k, parents.get(*k).is_some_and(|b| b.is_mesh())))).position(|k| k == part)
+            };
             let mut seats: Vec<(usize, usize)> = Vec::new();
             for (next, other) in roots.iter().zip(&tips) {
                 let touches = other.iter().flatten().any(|q| own.iter().any(|p| met(*p, *q)));
@@ -241,7 +256,13 @@ pub(super) fn ends_of(parents: &[&Body], roots: &[Root], end: End) -> Vec<Ends> 
                     seats.push((k, next.support_face));
                 }
             }
-            let meets = tips.iter().enumerate().filter(|(j, _)| *j != i).flat_map(|(_, other)| other.iter().flatten().copied()).filter(|p| along(*p)).collect();
+            let meets = tips
+                .iter()
+                .enumerate()
+                .filter(|(j, _)| *j != i)
+                .flat_map(|(_, other)| other.iter().flatten().copied())
+                .filter(|p| along(*p))
+                .collect();
             Ends { shapes: own.map(|p| (!goes_on(i, p)).then_some(end)), meets, seats }
         })
         .collect()
@@ -303,7 +324,11 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
     if std::env::var_os("PG_FRAME_TRACE").is_some() {
         let all = started.elapsed().as_secs_f64();
         let each = || cut.iter().flatten().flatten().map(|bead| bead.stats.trim);
-        eprintln!("WAIT   in that: cut in {all:.3} s; {:.3} s of cuts on all threads together, the slowest {:.3} s", each().sum::<f64>(), each().fold(0.0, f64::max));
+        eprintln!(
+            "WAIT   in that: cut in {all:.3} s; {:.3} s of cuts on all threads together, the slowest {:.3} s",
+            each().sum::<f64>(),
+            each().fold(0.0, f64::max)
+        );
     }
     if stopped(task) {
         return Err(superseded());
@@ -336,9 +361,13 @@ pub(super) fn build(s: &WeldSettings, parts: &[(&str, &Body)], joint: &Arc<Joint
         let why = notices.first().map_or("no root of the joint carries a bead", String::as_str);
         return Err(KernelError::Failed(format!("no curved bead was built: {why}")).into());
     }
-    let (length, covered) = joint.roots.iter().filter_map(|r| r.sewn.as_ref().ok()).fold((0.0, 0.0), |(l, c), s| (l + s.bead.stats.length, c + s.bead.stats.covered));
+    let (length, covered) =
+        joint.roots.iter().filter_map(|r| r.sewn.as_ref().ok()).fold((0.0, 0.0), |(l, c), s| (l + s.bead.stats.length, c + s.bead.stats.covered));
     if length - covered > 1.0 {
-        notices.push(format!("{:.0} mm of the {length:.0} mm of root under these beads carries none (a gap in a bead, or a stretch that was not built).", length - covered));
+        notices.push(format!(
+            "{:.0} mm of the {length:.0} mm of root under these beads carries none (a gap in a bead, or a stretch that was not built).",
+            length - covered
+        ));
     }
     let parents: Vec<&Body> = parts.iter().map(|p| p.1).collect();
     if joint.end != End::Square && ends_of(&parents, &joint.joint.roots, joint.end).iter().all(|ends| ends.shapes == [None; 2]) {
@@ -470,7 +499,11 @@ fn refusals(roots: &[SewnRoot]) -> Vec<String> {
     let mut reasons: Vec<(String, Vec<&str>)> = by_reason.into_iter().collect();
     reasons.sort_by_key(|(_, names)| std::cmp::Reverse(names.len()));
     let rest: usize = reasons.iter().skip(MOST_REASONS).map(|(_, names)| names.len()).sum();
-    let mut out: Vec<String> = reasons.iter().take(MOST_REASONS).map(|(why, names)| format!("No bead on {} of {} roots ({}): {why}.", names.len(), roots.len(), names.join(", "))).collect();
+    let mut out: Vec<String> = reasons
+        .iter()
+        .take(MOST_REASONS)
+        .map(|(why, names)| format!("No bead on {} of {} roots ({}): {why}.", names.len(), roots.len(), names.join(", ")))
+        .collect();
     if rest > 0 {
         out.push(format!("No bead on {rest} more roots, for other reasons."));
     }
@@ -494,11 +527,17 @@ pub(super) enum Chosen {
 /// (all around: part of the joint's whole loop), and this builder's beads cover more of it.
 /// Joints the current builder does whole stay with it. Where neither builds, the current
 /// builder's reason stands; beads that leave part of the joint bare say how much.
-pub(super) fn instead_of(s: &WeldSettings, parts: &[(&str, &Body)], task: Option<&WeldTask>, current: Result<(BuiltWeld, Option<WeldPick>)>) -> Result<Chosen> {
+pub(super) fn instead_of(
+    s: &WeldSettings,
+    parts: &[(&str, &Body)],
+    task: Option<&WeldTask>,
+    current: Result<(BuiltWeld, Option<WeldPick>)>,
+) -> Result<Chosen> {
     if !takes(s) {
         return current.map(|(built, start)| Chosen::Current(built, start));
     }
-    let mut edges: Vec<(usize, usize)> = picked(s, "line", parts).map_or(Vec::new(), |line| line.iter().filter(|p| p.edge).map(|p| (p.part, p.index)).collect());
+    let mut edges: Vec<(usize, usize)> =
+        picked(s, "line", parts).map_or(Vec::new(), |line| line.iter().filter(|p| p.edge).map(|p| (p.part, p.index)).collect());
     edges.sort_unstable();
     edges.dedup();
     let picked_lines = stretches(parts, &edges);
@@ -650,7 +689,12 @@ pub(super) fn held(bodies: &[Body], stretches: &[(Vec3, f64)]) -> f64 {
     let on = |p: Vec3| {
         bodies.iter().zip(&boxes).any(|(body, bounds)| {
             let near = bounds.as_ref().is_none_or(|b| {
-                p.x >= b.min.x - HOLDS && p.x <= b.max.x + HOLDS && p.y >= b.min.y - HOLDS && p.y <= b.max.y + HOLDS && p.z >= b.min.z - HOLDS && p.z <= b.max.z + HOLDS
+                p.x >= b.min.x - HOLDS
+                    && p.x <= b.max.x + HOLDS
+                    && p.y >= b.min.y - HOLDS
+                    && p.y <= b.max.y + HOLDS
+                    && p.z >= b.min.z - HOLDS
+                    && p.z <= b.max.z + HOLDS
             });
             near && (body.face_and_dist_at(p, HOLDS).is_some() || matches!(body.classify_point(p), Ok(PointClass::Inside)))
         })

@@ -259,11 +259,12 @@ pub(super) fn contact_edges(line: &[Picked], parts: &[(&str, &Body)], all_around
                 // The face picked below, and the faces running on from it smoothly: a round tube on a
                 // box section's top also sits on the rounded edges beside it (item 18, the frame's
                 // north arc on its rounded edge).
-                let seats: Vec<Picked> = solidcraft_kernel::tangent_face_chain_of_faces(parts.get(below.part)?.1, &[below.index], solidcraft_geom::TANGENT_CHAIN)
-                    .unwrap_or_else(|_| vec![below.index])
-                    .into_iter()
-                    .map(|index| Picked { index, ..*below })
-                    .collect();
+                let seats: Vec<Picked> =
+                    solidcraft_kernel::tangent_face_chain_of_faces(parts.get(below.part)?.1, &[below.index], solidcraft_geom::TANGENT_CHAIN)
+                        .unwrap_or_else(|_| vec![below.index])
+                        .into_iter()
+                        .map(|index| Picked { index, ..*below })
+                        .collect();
                 // Use the same incidence query as the edge picker. A trimmed
                 // cylinder can have several loops and repeated seam uses.
                 let edges: Vec<_> = (0..top.edge_count())
@@ -376,9 +377,10 @@ pub fn fillet_joint_roots(parts: &[(&str, &Body)], centre: [f64; 3], radius: f64
                 continue;
             }
             for root in run {
-                if !roots.iter().any(|other| {
-                    other.rest == root.below && other.below == root.rest && same_trim(bodies[other.rest], other.edge, body, root.edge)
-                }) {
+                if !roots
+                    .iter()
+                    .any(|other| other.rest == root.below && other.below == root.rest && same_trim(bodies[other.rest], other.edge, body, root.edge))
+                {
                     roots.push(root);
                 }
             }

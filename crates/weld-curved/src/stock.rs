@@ -153,7 +153,13 @@ impl<'a> Part<'a> {
         if let Some(face) = self.faces.borrow().get(&f) {
             return face.clone();
         }
-        let face = Rc::new(Face { surf: surface(self.body, f), rims: rims(self.body, f), starts: RefCell::default(), beyond: RefCell::default(), left: RefCell::default() });
+        let face = Rc::new(Face {
+            surf: surface(self.body, f),
+            rims: rims(self.body, f),
+            starts: RefCell::default(),
+            beyond: RefCell::default(),
+            left: RefCell::default(),
+        });
         self.faces.borrow_mut().insert(f, face.clone());
         face
     }

@@ -813,7 +813,8 @@ fn every_kind_draws_on_either_side_in_every_convention() {
     for kind in EVERY_KIND {
         let side = WeldSide { kind, size: None, length_mm: None, ..fillet(5.0) };
         for (arrow, other) in [(true, false), (false, true), (true, true)] {
-            let n = Weld { arrow_side: arrow.then(|| side.clone()), other_side: other.then(|| side.clone()), all_round: false, field: false, tail: None };
+            let n =
+                Weld { arrow_side: arrow.then(|| side.clone()), other_side: other.then(|| side.clone()), all_round: false, field: false, tail: None };
             for c in [a(IdentificationLine::Above), a(IdentificationLine::Below), Convention::Iso2553_2019B, Convention::AwsA2_4_2020] {
                 let d = draw(&n, c);
                 // the reference line and at least one stroke of the symbol itself

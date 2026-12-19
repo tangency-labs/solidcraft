@@ -203,7 +203,11 @@ pub fn revolved_groove_weld(picks: [&GroovePick<'_>; 2], options: &FillOptions) 
             for e in pick.part.rim_edges(&[face])? {
                 let Some((at, angle)) = arc(pick.part, e) else {
                     let closed = topology.edge_vertices(e).is_some_and(|[start, end]| start == end);
-                    return Err(if closed { GrooveRefusal::GrooveFaceInterrupted { part, face }.into() } else { RevolvedRefusal::NotAllRound { part, face } });
+                    return Err(if closed {
+                        GrooveRefusal::GrooveFaceInterrupted { part, face }.into()
+                    } else {
+                        RevolvedRefusal::NotAllRound { part, face }
+                    });
                 };
                 match turns.iter_mut().find(|(c, _)| near(*c, at, tol)) {
                     Some((_, sum)) => *sum += angle,

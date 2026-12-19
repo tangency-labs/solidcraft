@@ -304,8 +304,22 @@ fn the_slot_s_edge_picked_with_no_clearance_gives_the_flat_mark() {
     let parts = [("plate", &plate), ("tab", &tab)];
     let q = [10.0, 0.0, 0.0];
     let (index, _) = plate.nearest_edge(q.into(), 1e-6).unwrap().expect("the slot's edge");
-    let pick = WeldPick { point: None, edge: Some(q), face: None, body: Some("plate".into()), index: Some(index), name: None, from_edges: None, source: None };
-    let s = WeldSettings { weld_type: "butt".into(), face: "flat".into(), picks: [("groove".to_owned(), vec![pick])].into_iter().collect(), ..WeldSettings::default() };
+    let pick = WeldPick {
+        point: None,
+        edge: Some(q),
+        face: None,
+        body: Some("plate".into()),
+        index: Some(index),
+        name: None,
+        from_edges: None,
+        source: None,
+    };
+    let s = WeldSettings {
+        weld_type: "butt".into(),
+        face: "flat".into(),
+        picks: [("groove".to_owned(), vec![pick])].into_iter().collect(),
+        ..WeldSettings::default()
+    };
     let built = build_weld(&s, &parts).unwrap_or_else(|e| panic!("refused: {e}")).bodies;
     let [mark] = &built[..] else { panic!("one body, {}", built.len()) };
     close(mark.exact_bounds().unwrap().max.z, crate::weld_edge::FLUSH_MARK, "the mark's top");

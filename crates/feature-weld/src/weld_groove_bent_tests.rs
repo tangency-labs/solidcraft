@@ -190,8 +190,22 @@ fn a_v_between_bent_sheets_from_one_bevel_picked_runs_round_the_bend_bentpickone
         // the bevel's middle across, 15 along the first flange
         let p = [-15.0, GAP / 2.0 + bevel() / 2.0, -side * (T - LAND) / 2.0];
         let (_, index) = left.nearest_face(p.into()).unwrap();
-        let pick = WeldPick { point: None, edge: None, face: Some(p), body: Some("left".into()), index: Some(index), name: None, from_edges: None, source: None };
-        let s = WeldSettings { weld_type: "butt".into(), face: "flat".into(), picks: [("groove".into(), vec![pick])].into_iter().collect(), ..WeldSettings::default() };
+        let pick = WeldPick {
+            point: None,
+            edge: None,
+            face: Some(p),
+            body: Some("left".into()),
+            index: Some(index),
+            name: None,
+            from_edges: None,
+            source: None,
+        };
+        let s = WeldSettings {
+            weld_type: "butt".into(),
+            face: "flat".into(),
+            picks: [("groove".into(), vec![pick])].into_iter().collect(),
+            ..WeldSettings::default()
+        };
         let got = crate::weld_build::build_weld(&s, &[("left", &left), ("right", &right)]).unwrap_or_else(|e| panic!("side {side}: {e}"));
         let [bead] = &got.bodies[..] else { panic!("side {side}: {} bodies", got.bodies.len()) };
         let (volume, want) = (bead.volume_at(1e-9).unwrap(), closed_form(&v_weld(side)));
@@ -209,7 +223,16 @@ fn a_square_butt_between_bent_sheets_from_one_end_face_runs_round_the_bend_bentp
     let right = sheet(&[(g, -T), (W, -T), (W, 0.0), (g, 0.0)], L2);
     let p = [-15.0, g, T / 2.0];
     let (_, index) = left.nearest_face(p.into()).unwrap();
-    let pick = WeldPick { point: None, edge: None, face: Some(p), body: Some("left".into()), index: Some(index), name: None, from_edges: None, source: None };
+    let pick = WeldPick {
+        point: None,
+        edge: None,
+        face: Some(p),
+        body: Some("left".into()),
+        index: Some(index),
+        name: None,
+        from_edges: None,
+        source: None,
+    };
     let s = WeldSettings {
         weld_type: "butt".into(),
         groove: "square".into(),
@@ -291,8 +314,22 @@ fn a_bent_sheet_beveled_on_a_plate_from_one_bevel_picked_runs_round_the_bend_ben
         // the bevel's middle, 15 along the first flange
         let p = [-15.0, -BEVEL / 2.0, -side * BEVEL / 2.0];
         let (_, index) = stem.nearest_face(p.into()).unwrap();
-        let pick = WeldPick { point: None, edge: None, face: Some(p), body: Some("stem".into()), index: Some(index), name: None, from_edges: None, source: None };
-        let s = WeldSettings { weld_type: "butt".into(), face: "flat".into(), picks: [("groove".into(), vec![pick])].into_iter().collect(), ..WeldSettings::default() };
+        let pick = WeldPick {
+            point: None,
+            edge: None,
+            face: Some(p),
+            body: Some("stem".into()),
+            index: Some(index),
+            name: None,
+            from_edges: None,
+            source: None,
+        };
+        let s = WeldSettings {
+            weld_type: "butt".into(),
+            face: "flat".into(),
+            picks: [("groove".into(), vec![pick])].into_iter().collect(),
+            ..WeldSettings::default()
+        };
         let got = crate::weld_build::build_weld(&s, &[("stem", &stem), ("plate", &plate)]).unwrap_or_else(|e| panic!("side {side}: {e}"));
         let [bead] = &got.bodies[..] else { panic!("side {side}: {} bodies", got.bodies.len()) };
         let want = closed_form(&[(0.0, 0.0), (BEVEL, side * BEVEL), (BEVEL, 0.0)]);
