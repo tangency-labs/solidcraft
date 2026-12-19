@@ -9616,3 +9616,40 @@ fn a_rib_reads_its_chain_however_its_curves_were_drawn_and_listed() {
         assert!((v - 1760.).abs() < 1e-3, "{curves:?}: {v}");
     }
 }
+
+/// #34691: a triangle whose sides are 40, 70 and 30 lies flat. The extrude is warned, as the
+/// sliver it makes is only what the solver's tolerance leaves; a real triangle (40, 69, 30) and a
+/// plain rectangle give no such warning.
+#[test]
+fn extruding_a_profile_with_no_area_warns() {
+    let extrude_with = |side: f64, profiles: Option<&str>| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "sk0"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [38, 2], [1, 28]], "closed": true, "ids": ["c0", "c1", "c2"]}));
+        for (id, v) in [("c0", 40.0), ("c1", side), ("c2", 30.0)] {
+            run(&mut s, "sketch.dimension", json!({"entities": [id], "type": "length", "value": format!("{v} mm")}));
+        }
+        run(&mut s, "sketch.solve", json!({}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sketch": "sk0", "distance": 10.0, "operation": "new", "body_name": "A"});
+        if let Some(profiles) = profiles {
+            p["profiles"] = json!(profiles);
+        }
+        run(&mut s, "solid.extrude", p)
+    };
+    let extrude = |side: f64| extrude_with(side, None);
+    let flat = extrude(70.0);
+    let warning = flat["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("next to no area"), "{flat}");
+    let real = extrude(69.0);
+    assert!(real["warning"].as_str().is_none_or(|w| !w.contains("next to no area")), "{real}");
+    // Choosing every profile by hand does not hide it; a thin strip is no flat profile.
+    let by_hand = extrude_with(70.0, Some("all"));
+    assert!(by_hand["warning"].as_str().is_some_and(|w| w.contains("next to no area")), "{by_hand}");
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "sk0"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [1000, 0.01]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let strip = run(&mut s, "solid.extrude", json!({"sketch": "sk0", "distance": 10.0, "operation": "new", "profiles": "all"}));
+    assert!(strip["warning"].as_str().is_none_or(|w| !w.contains("next to no area")), "{strip}");
+}
