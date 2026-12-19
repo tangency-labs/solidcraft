@@ -2257,7 +2257,11 @@ EOF
     #[test]
     fn a_curve_starting_very_far_out_is_measured_without_a_panic() {
         for x in [-1e10, 1e10, -1e300] {
-            let spline = Geom2::Spline { pts: vec![Vec2::new(x, 0.0), Vec2::new(0.0, 5.0), Vec2::new(5.0, 5.0), Vec2::new(10.0, 0.0)], control: true, degree: 3 };
+            let spline = Geom2::Spline {
+                pts: vec![Vec2::new(x, 0.0), Vec2::new(0.0, 5.0), Vec2::new(5.0, 5.0), Vec2::new(10.0, 0.0)],
+                control: true,
+                degree: 3,
+            };
             let (lo, hi) = bounds_of(std::slice::from_ref(&spline)).unwrap_or_else(|| panic!("no bounds for x = {x}"));
             assert!(lo.x <= hi.x && lo.y <= hi.y, "{lo:?} {hi:?}");
             assert!(hi.x - lo.x >= 10.0, "{lo:?} {hi:?}");
