@@ -2616,39 +2616,47 @@ fn definitions_certify(k: &Kernel, b: &Brep) -> solidcore::Result<bool> {
 /// by another route cannot move as a whole either. In both cases only the
 /// actual B2 edges are reserved, as for ledges and notches.
 fn cusp_companions(
+    k: &Kernel,
     b: &Brep,
     edges: &[EdgeId],
     section: Section<'_>,
     roll_overs: &[RollOver],
 ) -> solidcore::Result<HashSet<EdgeId>> {
+    const OP: &str = "blend::cusp_companions";
+    k.check_cancelled(OP)?;
     let mut companions = HashSet::new();
     if roll_overs.iter().any(|r| r.kind != RollOverKind::Cusp)
         || !matches!(section, Section::Round(sizes) if one_radius(Blend::Round, sizes))
     {
         return Ok(companions);
     }
+    let cusps: HashSet<_> = roll_overs.iter().map(|r| r.vertex).collect();
+    let convex: HashSet<_> = roll_overs.iter().map(|r| r.convex).collect();
     let mut unseen: HashSet<_> = edges.iter().copied().collect();
     for r in roll_overs {
+        k.check_cancelled(OP)?;
         if !unseen.remove(&r.concave) {
             continue;
         }
         let mut component = Vec::new();
         let mut stack = vec![r.concave];
         while let Some(e) = stack.pop() {
+            k.check_cancelled(OP)?;
             component.push(e);
             let (start, end) = edge::start_end_vertices(b, e)?;
             for v in [start, end].into_iter().flatten() {
-                if roll_overs.iter().any(|c| c.vertex == v) {
+                if cusps.contains(&v) {
                     continue;
                 }
                 for next in vertex::edges(b, v, None)? {
+                    k.check_cancelled(OP)?;
                     if unseen.remove(&next) {
                         stack.push(next);
                     }
                 }
             }
         }
-        if !roll_overs.iter().any(|c| component.contains(&c.convex)) {
+        if !component.iter().any(|e| convex.contains(e)) {
             companions.extend(component);
         }
     }
@@ -2691,7 +2699,7 @@ fn roll_over(
             None => return Ok(Err(Error::Exception)),
         }
     }
-    let companions = cusp_companions(b, edges, section(sizes), roll_overs)?;
+    let companions = cusp_companions(k, b, edges, section(sizes), roll_overs)?;
     let (mut lead, mut lead_sizes, mut lead_turns, mut rest) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     for (i, ((&e, &to), &size)) in edges.iter().zip(&again).zip(sizes).enumerate() {
