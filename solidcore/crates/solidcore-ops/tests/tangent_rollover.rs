@@ -5171,8 +5171,9 @@ fn the_arch_fill_oracle_is_the_level_wall_s_closed_form() {
 /// between the floor and the edge, which stays sharp: one face for one, and the faces, edges and
 /// vertices as many as before (the edge's two ends at the floor move out to the rail's, the wall
 /// face's two upright edges become the round's ends on the end faces). Valid at every level, one
-/// solid, its round a procedural blend, its volume the L's plus [`arch_fill`] within the fit's
-/// bound (the solver's 1e-5 over the round's face of about 20 x 12).
+/// solid, the arch and the round its only faces not on a plane, its volume the L's plus
+/// [`arch_fill`] within the fit's bound (the solver's 1e-5 over the round's face of about
+/// 20 x 12).
 #[test]
 fn a_round_wider_than_an_arched_wall_rolls_on_its_curved_top_edge() {
     fixes();
@@ -5188,15 +5189,20 @@ fn a_round_wider_than_an_arched_wall_rolls_on_its_curved_top_edge() {
     assert_eq!(b.solid_count().unwrap(), 1);
     assert_eq!(b.counts().unwrap(), counts);
     let (k, brep) = common::kernel_copy(&b);
-    let blends = brep
+    // two faces not on a plane: the arch and the round (a round rolled on an edge is kept as
+    // its net, as on a level wall: its support on that side is the edge's pipe, not a face)
+    let curved = brep
         .face_list()
         .iter()
         .filter(|&&f| {
             let surface = brep.face(f).unwrap().surface.as_ref().unwrap();
-            surface.procedural_blend().is_some()
+            !matches!(
+                surface.kind(),
+                solidcore::surface::surface::SurfaceKind::Plane(_)
+            )
         })
         .count();
-    assert_eq!(blends, 1, "the round's face is a procedural blend");
+    assert_eq!(curved, 2, "the arch and the round");
     // no face is left on the wall's inner plane x = 2 below the edge
     let wall_left = brep.face_list().iter().any(|&f| {
         let bounds = solidcore::query::api_queries::face_bounding_box(&k, &brep, f, true).unwrap();
