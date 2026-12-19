@@ -873,6 +873,14 @@ fn contact_check_decides_a_spline_shell_by_its_shared_volume() {
         ],
     );
     part(&mut s, "Peg", &[block([26.0, 9.5, 2.0], [30.0, 12.0, 8.0])]);
+    {
+        use solidcraft_kernel::api::record::brep::{Surface, blend::BlendDefinition};
+        let st = s.model.state();
+        let wall = st.bodies.iter().find(|b| b.name == "Wall").map(|b| &b.body).expect("the shelled body");
+        assert_eq!(wall.shell_count(), 2);
+        let offset = |surface: &Surface| matches!(surface, Surface::Blend { definition } if matches!(definition.as_ref(), BlendDefinition::Offset(_)));
+        assert!(solidcraft_kernel::query::Query::of(wall).record().faces.iter().any(|face| offset(&face.surface)));
+    }
     run(&mut s, "contact.create", json!({"occurrences": ["Plate:1", "Shell:1", "Peg:1"]}));
     let clear = run(&mut s, "contact.check", json!({}));
     assert_eq!(clear["collisions"], json!([]), "{clear}");
@@ -894,7 +902,7 @@ fn contact_check_decides_a_spline_shell_by_its_shared_volume() {
 
     // With no intersection left, the shell's pairs with the peg and the pin are not measured, and
     // nothing is reported. The plate's box meets the shell's only in the plane z = 0, which the
-    // depth query answers without a depth bound; the other pairs have boxes apart.
+    // depth query answers from the boxes alone, with no depth search; the other pairs have boxes apart.
     let st = s.model.state();
     let placed = super::placed_named(&s, &st);
     let tagged: Vec<_> = placed.iter().filter_map(|(path, _, body)| body.as_ref().ok().map(|(body, frame)| (path[0], *body, frame))).collect();
