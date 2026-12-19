@@ -1841,7 +1841,11 @@ impl OffsetExecutive {
                 let ok_ext = chord_on_surface(kernel, ext, &ext_dom, &piece, tol, exact)?;
                 let ok_g = chord_on_surface(kernel, &g_ext, &g_dom, &piece, tol, exact)?;
                 if ok_ext && ok_g {
-                    if found.is_some() {
+                    if let Some(first) = &found {
+                        // one section returned twice is one bridge (#34749)
+                        if same_piece(kernel, first, &piece, tol)? {
+                            continue;
+                        }
                         ambiguous = true;
                         break;
                     }
@@ -2928,6 +2932,34 @@ fn is_no_section(e: &SolidError) -> bool {
     e.intersect_failure() == Some(&IntersectFailure::NoIntersection)
 }
 
+/// Samples per piece in [`same_piece`].
+const SAME_PIECE_SAMPLES: u8 = 8;
+
+/// Whether bridge pieces `a` and `b` (each run between the same two ends) are one section
+/// found twice: every one of [`SAME_PIECE_SAMPLES`] + 1 points spread along each lies within
+/// `tol` of the other. The surface intersector can return a section as two overlapping
+/// curves; on #20595's loft shelled 3.8 and 4 mm thick the two copies of a bridge lay
+/// 5e-7 mm and 9e-5 mm apart against tolerances of 0.016 and 0.0002, and the gap was refused
+/// as ambiguous although only one bridge exists (#34749). Two pieces that part by more than
+/// `tol` anywhere are still two bridges.
+///
+/// # Errors
+///
+/// Those of the evaluations and the closest point solves.
+fn same_piece(kernel: &Kernel, a: &BSplineCurve, b: &BSplineCurve, tol: f64) -> Result<bool> {
+    for (x, y) in [(a, b), (b, a)] {
+        let (xi, yi) = (x.natural_interval(), y.natural_interval());
+        for k in 0..=SAME_PIECE_SAMPLES {
+            let s = f64::from(k) / f64::from(SAME_PIECE_SAMPLES);
+            let p = x.evaluate_point(xi.min() + (xi.max() - xi.min()) * s)?;
+            if !closest_on(kernel, y, &yi, p, tol)?.is_some_and(|(_, d)| d <= tol) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
 /// `plane_section_bridge`'s pick among the sections `curves` of a face's surface by a plane
 /// (#21215): the one piece between `ends` that the plane holds. A candidate is an open
 /// B-spline section with both ends within `tol` of it at distinct parameters; its piece
@@ -2980,7 +3012,11 @@ fn held_section(
         if polygon.iter().any(|&p| off(p) > tol) {
             continue;
         }
-        if found.is_some() {
+        if let Some(first) = &found {
+            // one section returned twice is one bridge (#34749)
+            if same_piece(kernel, first, &piece, tol)? {
+                continue;
+            }
             // two held pieces through both ends: none is the bridge
             return Ok(Held::Two);
         }
