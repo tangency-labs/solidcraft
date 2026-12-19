@@ -447,7 +447,8 @@ round the edge between two spline faces of a loft, or the closed rim of an extru
 periodic spline. A closed rim has no end faces. To check the joins, run
 `inspect.continuity` on the body and look for the two seams along the fillet.
 
-**Equivalent Radius** sets the same contact setback as a circular fillet. Where two
+At **Curvature (G2)**, **Radius** sets the same contact setback as a circular fillet of that radius,
+and it keeps the value typed when you switch Continuity. Where two
 planes meet at a right angle, the setback equals the entered value. On a curved
 face, the setback can differ even at a right angle. Curvature varies across the round.
 Reduce and Taper to Fit are unavailable for this type.
