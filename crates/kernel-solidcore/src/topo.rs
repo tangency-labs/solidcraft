@@ -910,7 +910,8 @@ pub fn cylinder_between_rims(b: &Body, face: usize) -> Option<CylinderFace> {
 pub fn cylinder_face_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
     let size = b.size();
     let tol = (size * 1e-3).max(1e-3);
-    let mesh = b.mesh(&crate::display_tolerance(size)).ok()?;
+    // The kept mesh itself, shared and not copied: it is only read here.
+    let mesh = b.mesh_shared(&crate::display_tolerance(size)).ok()?;
     // Each face's distance from the point (its nearest triangle).
     let mut near: HashMap<u32, f64> = HashMap::new();
     for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {

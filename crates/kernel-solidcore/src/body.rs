@@ -714,8 +714,8 @@ impl SharedDisplay {
         let key = t.key();
         let planned = self.plans.try_lock().ok().and_then(|made| made.iter().find(|(k, _)| *k == key).map(|(_, plan)| plan.clone()));
         match planned {
-            Some(plan) => crate::mesh_cache::mesh(&self.original, t, || self.original.mesh_of_made(&plan)),
-            None => self.original.mesh_untimed(t),
+            Some(plan) => crate::mesh_cache::mesh(&self.original, t, || self.original.mesh_of_made(&plan)).map(std::sync::Arc::unwrap_or_clone),
+            None => self.original.mesh_untimed(t).map(std::sync::Arc::unwrap_or_clone),
         }
     }
 }
@@ -3658,32 +3658,35 @@ impl Body {
     /// cannot mesh is left out (logged with why; [`Body::unmeshed_faces`] counts it) and the rest
     /// meshed; a body none of whose faces mesh is an error that names the first and why.
     pub fn mesh(&self, t: &MeshTolerance) -> Result<Mesh> {
+        crate::profile::timed(crate::profile::Kind::Tessellate, "mesh", || self.mesh_untimed(t).map(std::sync::Arc::unwrap_or_clone))
+    }
+
+    /// The mesh [`Body::mesh`] gives, shared with the memo or the cache of recent meshes that
+    /// keeps it instead of copied out of it: for a caller that only reads the triangles.
+    pub fn mesh_shared(&self, t: &MeshTolerance) -> Result<std::sync::Arc<Mesh>> {
         crate::profile::timed(crate::profile::Kind::Tessellate, "mesh", || self.mesh_untimed(t))
     }
 
-    fn mesh_untimed(&self, t: &MeshTolerance) -> Result<Mesh> {
+    fn mesh_untimed(&self, t: &MeshTolerance) -> Result<std::sync::Arc<Mesh>> {
         if let Some(m) = &self.mesh {
-            return Ok(m.to_mesh());
+            return Ok(std::sync::Arc::new(m.to_mesh()));
         }
         if let Some(made) = self.held_mesh(t) {
-            return made;
+            return made.map(std::sync::Arc::new);
         }
         // A placed copy shows its original's mesh, moved: the part is meshed once for every copy.
         if let Some((shared, m)) = self.display_of.as_deref() {
             let made = remembered(&shared.meshes, t, || shared.original_mesh(t))?;
             if let Some(placed) = placed_mesh(&made, m) {
-                return Ok(placed);
+                return Ok(std::sync::Arc::new(placed));
             }
         }
         match self.memo().filter(|memo| memo.meshes) {
-            Some(memo) => {
-                let kept: std::sync::Arc<Mesh> = remembered(&memo.made, t, || self.mesh_of_made(&*self.made_plan(t)?))?;
-                Ok(Mesh::clone(&kept))
-            }
+            Some(memo) => remembered(&memo.made, t, || self.mesh_of_made(&*self.made_plan(t)?)),
             // The meshes made lately are kept by record (`mesh_cache`): a feature asks for its
             // body's mesh at one tolerance several times, and the next feature for its result's.
             None if self.display_of.is_none() => crate::mesh_cache::mesh(self, t, || self.mesh_of_made(&*self.made_plan(t)?)),
-            None => self.mesh_of_made(&*self.made_plan(t)?),
+            None => self.mesh_of_made(&*self.made_plan(t)?).map(std::sync::Arc::new),
         }
     }
 
@@ -3818,7 +3821,9 @@ impl Body {
         if !self.mesh_flagged_for_itself() {
             return self.mesh(t);
         }
-        crate::profile::timed(crate::profile::Kind::Tessellate, "mesh", || crate::mesh_cache::mesh(self, t, || self.mesh_of(plan)))
+        crate::profile::timed(crate::profile::Kind::Tessellate, "mesh", || {
+            crate::mesh_cache::mesh(self, t, || self.mesh_of(plan)).map(std::sync::Arc::unwrap_or_clone)
+        })
     }
 
     /// [`Body::mesh`]'s triangles at `t`, for a caller that reads only the triangles and the face
@@ -6429,6 +6434,10 @@ mod lump_tests;
 #[cfg(test)]
 #[path = "mesh_memo_tests.rs"]
 mod mesh_memo_tests;
+
+#[cfg(test)]
+#[path = "mesh_shared_tests.rs"]
+mod mesh_shared_tests;
 
 #[cfg(test)]
 #[path = "display_mesh_tests.rs"]

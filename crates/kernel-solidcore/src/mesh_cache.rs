@@ -89,8 +89,9 @@ pub(crate) fn bytes(m: &Mesh) -> usize {
 
 /// `body`'s mesh at `t`: the one kept for its record, size, split lines and `t` if there is one,
 /// else `make`'s, kept. The lock is not held while `make` meshes, so bodies mesh in parallel; two
-/// asks of one mesh at once may both make it (the same mesh), and one is kept.
-pub(crate) fn mesh(body: &Body, t: &MeshTolerance, make: impl FnOnce() -> Result<Mesh>) -> Result<Mesh> {
+/// asks of one mesh at once may both make it (the same mesh), and one is kept. The mesh given is
+/// the kept one itself, shared: a caller that changes it copies it.
+pub(crate) fn mesh(body: &Body, t: &MeshTolerance, make: impl FnOnce() -> Result<Mesh>) -> Result<Arc<Mesh>> {
     kept_or_made(body, t, true, make)
 }
 
@@ -100,19 +101,19 @@ pub(crate) fn mesh(body: &Body, t: &MeshTolerance, make: impl FnOnce() -> Result
 /// display edges' flags, so the triangles are those of [`mesh`] to the bit; a later [`mesh`]
 /// of the body makes the flagged mesh and keeps it in this one's place.
 pub(crate) fn triangles(body: &Body, t: &MeshTolerance, make: impl FnOnce() -> Result<Mesh>) -> Result<Mesh> {
-    kept_or_made(body, t, false, make)
+    kept_or_made(body, t, false, make).map(Arc::unwrap_or_clone)
 }
 
 /// [`mesh`] (`flagged`) or [`triangles`]: an entry found for the key that is flagged when
 /// `flagged` asks for it, else `make`'s, kept with `flagged`.
-fn kept_or_made(body: &Body, t: &MeshTolerance, flagged: bool, make: impl FnOnce() -> Result<Mesh>) -> Result<Mesh> {
+fn kept_or_made(body: &Body, t: &MeshTolerance, flagged: bool, make: impl FnOnce() -> Result<Mesh>) -> Result<Arc<Mesh>> {
     let key = Key { record: body.record.arc(), splits: body.splits.as_ref(), size: body.size().to_bits(), tolerance: t.key() };
     let found =
         RECENT.lock().unwrap_or_else(PoisonError::into_inner).iter().find(|e| key.finds(e) && (e.flagged || !flagged)).map(|e| e.mesh.clone());
     if let Some(m) = found {
-        return Ok(Mesh::clone(&m));
+        return Ok(m);
     }
-    let made = make()?;
+    let made = Arc::new(make()?);
     let size = bytes(&made);
     if size > MOST_BYTES / 4 {
         return Ok(made);
@@ -122,7 +123,7 @@ fn kept_or_made(body: &Body, t: &MeshTolerance, flagged: bool, make: impl FnOnce
         splits: key.splits.map(Arc::downgrade),
         size: key.size,
         tolerance: key.tolerance,
-        mesh: Arc::new(made.clone()),
+        mesh: made.clone(),
         bytes: size,
         flagged,
     };
