@@ -18,9 +18,8 @@ use crate::body::Body;
 use crate::iso::IsoLine;
 use crate::{KernelError, Result};
 
-/// Fewest and most teeth along one curve.
-pub const MIN_COMB_TEETH: usize = 2;
-pub const MAX_COMB_TEETH: usize = 2000;
+/// Fewest and most teeth along one curve, and one tooth: kernel-api's, so every build names them.
+pub use solidcraft_kernel_api::body_values::{CombTooth, MAX_COMB_TEETH, MIN_COMB_TEETH};
 
 /// Samples along each edge for the first, coarse look for the edge nearest a point.
 const PICK_SAMPLES: usize = 32;
@@ -28,16 +27,6 @@ const PICK_SAMPLES: usize = 32;
 const PICK_REFINED: usize = 8;
 /// Golden-section steps of the exact distance: the bracket shrinks to 0.618⁹⁰ ≈ 10⁻¹⁹ of a sample step.
 const PICK_STEPS: usize = 90;
-
-/// One tooth of a comb.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CombTooth {
-    /// Where the tooth stands, on the curve.
-    pub at: Vec3,
-    /// The curvature vector there, 1/mm: towards the centre of curvature, its length the
-    /// curvature (a face's: the normal curvature along the iso line, along the surface normal).
-    pub curvature: Vec3,
-}
 
 fn check_density(density: usize) -> Result<()> {
     if (MIN_COMB_TEETH..=MAX_COMB_TEETH).contains(&density) {

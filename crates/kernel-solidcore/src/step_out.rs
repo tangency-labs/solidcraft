@@ -16,48 +16,10 @@ pub use pmi::{
 };
 
 /// A named, optionally coloured body to export (coordinates in its part's frame, mm).
-pub struct ExportBody<'a> {
-    pub name: String,
-    pub body: &'a Body,
-    pub color: Option<[f32; 3]>,
-}
-
+pub type ExportBody<'a> = solidcraft_kernel_api::step_export::ExportBody<'a, Body>;
 /// A part or assembly: its own bodies and placed child products.
-pub struct ExportProduct<'a> {
-    pub name: String,
-    pub bodies: Vec<ExportBody<'a>>,
-    /// (child product index, rigid placement in this product, column-major 4×4, occurrence name).
-    pub children: Vec<(usize, [[f64; 4]; 4], String)>,
-}
-
-/// Header fields.
-#[derive(Clone, Debug, Default)]
-pub struct StepHeader {
-    /// FILE_NAME name (the file's own name).
-    pub file_name: String,
-    /// FILE_NAME time stamp (ISO 8601), empty when unknown.
-    pub time_stamp: String,
-    pub author: String,
-    pub organization: String,
-    /// FILE_DESCRIPTION text; `SolidCraft model` when empty.
-    pub description: String,
-}
-
-/// STEP text and the exact written identity of each input body's faces.
-#[derive(Clone, Debug)]
-pub struct StepExport {
-    /// The complete STEP payload.
-    pub text: String,
-    /// `ADVANCED_FACE` ids indexed by input body, then source record face.
-    /// A face used by no shell has id 0.
-    pub face_ids: Vec<Vec<u64>>,
-    /// `EDGE_CURVE` ids indexed by input body, then source record edge, 0 for an edge no written
-    /// face uses.
-    pub edge_ids: Vec<Vec<u64>>,
-    /// `VERTEX_POINT` ids indexed by input body, then source record vertex, 0 for a vertex no
-    /// written edge ends at.
-    pub vertex_ids: Vec<Vec<u64>>,
-}
+pub type ExportProduct<'a> = solidcraft_kernel_api::step_export::ExportProduct<'a, Body>;
+pub use solidcraft_kernel_api::step_export::{StepExport, StepHeader};
 
 /// The header solidcore-step writes: SolidCraft as the program and system that wrote the file.
 fn product_header(h: &StepHeader) -> product::Header {

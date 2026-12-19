@@ -1,1 +1,0 @@
-offset: an open shell of a body rounded off by a ball, whose sides' insets already pass through each other at the corner, builds instead of being refused (#31742)

@@ -1,7 +1,7 @@
 //! Booleans with helical tools: faceted (modelled threads), and B-rep cuts by screw sweeps.
 
 use cad_geom::det::DetMath;
-use cad_geom::helix::sweep_helix_mesh;
+use cad_geom::helix_mesh::sweep_helix_mesh;
 use std::f64::consts::PI;
 
 use solidcore_record::{Plane, Vec2, Vec3};
