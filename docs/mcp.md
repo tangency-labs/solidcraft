@@ -937,7 +937,9 @@ selections with both fields.
 To change a feature after it is made, read its definition with `execute` `timeline.inspect`
 (`{feature}`: id or name) and change fields with `timeline.edit` (`{feature, set}`; e.g.
 `{"extent": {"distance": "30"}}`). The fields per feature type are listed in the book's
-*Solid features* chapter.
+*Solid features* chapter. `timeline.inspect` also gives `created_bodies`, `changed_bodies` and
+`removed_bodies`: the bodies the feature made, changed and removed, from the model just before
+and just after it. They are left out when the feature is rolled back, suppressed or fails.
 
 To observe changes without reading the whole design again, `execute`
 `document.revision` answers `{document_id, revision}`. Its numeric observation revision

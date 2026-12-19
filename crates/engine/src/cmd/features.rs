@@ -1737,31 +1737,12 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
         )));
     }
     let st = s.model.state();
-    let bodies: Vec<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
-    // Bodies that were there before and now have other geometry, and bodies that are gone.
-    let old: std::collections::HashMap<&str, &solidcraft_doc::kernel::Body> = before.bodies.iter().map(|b| (b.name.as_str(), &b.body)).collect();
-    // The bodies this feature made, apart from the ones it changed or that were there (#374),
-    // and the pieces a cut left of a body made earlier, which keep that body's feature.
-    let created: Vec<&str> =
-        st.bodies.iter().filter(|b| (b.feature == id && !existing) || !old.contains_key(b.name.as_str())).map(|b| b.name.as_str()).collect();
-    let now: std::collections::HashSet<&str> = st.bodies.iter().map(|b| b.name.as_str()).collect();
-    // An existing feature builds its bodies again: one whose B-rep is as it was has not changed.
-    let differs = |o: &solidcraft_doc::kernel::Body, b: &solidcraft_doc::kernel::Body| {
-        !o.same(b) && !(existing && !o.is_mesh() && !b.is_mesh() && o.same_content(b))
-    };
-    let changed: Vec<&str> = st
-        .bodies
-        .iter()
-        .filter(|b| (b.feature != id || existing) && old.get(b.name.as_str()).is_some_and(|o| differs(o, &b.body)))
-        .map(|b| b.name.as_str())
-        .collect();
-    let removed: Vec<&str> = before.bodies.iter().map(|b| b.name.as_str()).filter(|n| !now.contains(n)).collect();
-    let pieces: Vec<(String, String)> = st
-        .bodies
-        .iter()
-        .filter(|b| !old.contains_key(b.name.as_str()))
-        .filter_map(|b| b.split_from.clone().map(|from| (b.name.clone(), from)))
-        .collect();
+    let bodies: Vec<String> = st.bodies.iter().map(|b| b.name.clone()).collect();
+    // The bodies this feature made (#374), changed and removed since `before`.
+    let changes = Session::body_changes(id, before, &st, existing);
+    let old: std::collections::HashSet<&str> = before.bodies.iter().map(|b| b.name.as_str()).collect();
+    let pieces: Vec<(String, String)> =
+        st.bodies.iter().filter(|b| !old.contains(b.name.as_str())).filter_map(|b| b.split_from.clone().map(|from| (b.name.clone(), from))).collect();
     carry_looks(s, &pieces);
     let split = split_note(&s.model.state(), &pieces);
     let fname = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
@@ -1784,7 +1765,6 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
             params: json!({"feature": id, "set": {"touching": "one_body"}}),
         },
     });
-    let owned = |names: Vec<&str>| names.into_iter().map(str::to_string).collect();
     // A new fillet or chamfer says which edge each pick took and how far off the pick was, and
     // warns of a pick that is not on its edge: a point written for an edge an earlier feature
     // removed lands on a neighbour, and a script sees that here, at the step that did it (#31962).
@@ -1803,10 +1783,10 @@ pub(super) fn feature_reply(s: &mut Session, id: u64, before: &solidcraft_doc::M
     let reply = FeatureResult {
         feature: id,
         name: fname,
-        bodies: owned(bodies),
-        created_bodies: owned(created),
-        changed_bodies: owned(changed),
-        removed_bodies: owned(removed),
+        bodies,
+        created_bodies: changes.created,
+        changed_bodies: changes.changed,
+        removed_bodies: changes.removed,
         warning,
         component: None,
         notice,

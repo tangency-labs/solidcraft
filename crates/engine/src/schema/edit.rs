@@ -935,6 +935,18 @@ pub struct FeatureInfo {
     #[serde(skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "report_schema")]
     pub report: Option<Value>,
+    /// The bodies the feature made, from the model just before it and just after it. Left out
+    /// when the feature is rolled back, suppressed or fails, so it built nothing.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub created_bodies: Option<Vec<String>>,
+    /// The bodies there before the feature whose geometry the feature changed. Left out as
+    /// `created_bodies` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub changed_bodies: Option<Vec<String>>,
+    /// The bodies there before the feature and gone after it (a Combine's tools). Left out as
+    /// `created_bodies` is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub removed_bodies: Option<Vec<String>>,
 }
 
 fn report_schema(_: &mut SchemaGenerator) -> Schema {

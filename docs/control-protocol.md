@@ -999,6 +999,10 @@ lines then also carries `changes`:
   `pick_names` holds the names the feature follows its picked edges and faces by: `edge_names`,
   `edge_refs` and `face_names`, as the design file stores them. A key is left out when the
   feature stores none of that kind, and `pick_names` is left out when the feature stores none.
+- `timeline.inspect` also gives `created_bodies`, `changed_bodies` and `removed_bodies`: the
+  bodies the feature made, changed and removed. They come from the model just before the
+  feature and just after it, so a join with no `targets` names the one body it joined. They are
+  left out when the feature is rolled back, suppressed or fails.
 - Each entry is `{id, component}`. `component` is the id of the component the feature is in, 0
   for the root. A deleted feature carries the component it was in.
 - A feature is changed when its definition changed, or a parameter value it reads. A feature

@@ -1586,6 +1586,52 @@ fn inspect_gives_the_stored_pick_names_beside_the_definition() {
     assert_eq!(inspect(&mut s, "Round")["pick_names"], round);
 }
 
+/// `timeline.inspect` says which bodies each feature made, changed and removed, from the model
+/// just before and just after it, as the creating command's reply does (#33876). A join with no
+/// `targets` and a fillet or chamfer whose picks name no body store no body in their definition.
+/// A rolled-back feature built nothing, so the read leaves the lists out.
+#[test]
+fn inspect_gives_the_bodies_each_feature_made_changed_and_removed() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"body_name": "A", "corner": [0, 0, 0], "length": 20, "width": 20, "height": 20, "name": "BoxA"}));
+    // One body: the fillet by a point alone stores no body.
+    run(&mut s, "solid.fillet", json!({"edges": [[10, 0, 20]], "radius": 1, "name": "Lone"}));
+    run(&mut s, "solid.box", json!({"body_name": "B", "corner": [100, 0, 0], "length": 20, "width": 20, "height": 20, "name": "BoxB"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [5, 5], "p1": [15, 15]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let pad = run(&mut s, "solid.extrude", json!({"distance": 30, "operation": "join", "name": "Pad"}));
+    assert_eq!(pad["changed_bodies"], json!(["A"]), "{pad}");
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 10, 0], [110, 0, 20]], "radius": 1, "name": "Round"}));
+    run(&mut s, "solid.chamfer", json!({"edges": [[20, 10, 0], [110, 20, 20]], "distance": 1, "name": "Bevel"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[100, 10, 0]], "radius": 1, "name": "Edge"}));
+    let bodies = |s: &mut Session, f: &str| {
+        let r = run(s, "timeline.inspect", json!({"feature": f}));
+        [&r["created_bodies"], &r["changed_bodies"], &r["removed_bodies"]].map(Clone::clone)
+    };
+    let none = json!([]);
+    for (feature, created, changed) in [
+        ("BoxA", json!(["A"]), none.clone()),
+        ("Lone", none.clone(), json!(["A"])),
+        ("BoxB", json!(["B"]), none.clone()),
+        ("Pad", none.clone(), json!(["A"])),
+        ("Round", none.clone(), json!(["A", "B"])),
+        ("Bevel", none.clone(), json!(["A", "B"])),
+        ("Edge", none.clone(), json!(["B"])),
+    ] {
+        assert_eq!(bodies(&mut s, feature), [created, changed, none.clone()], "{feature}");
+    }
+
+    // Rolled back: built nothing, so no lists, while the features before the marker keep theirs.
+    run(&mut s, "timeline.roll_to", json!({"feature": "Round"}));
+    let rolled = run(&mut s, "timeline.inspect", json!({"feature": "Bevel"}));
+    assert_eq!(rolled["rolled_back"], json!(true), "{rolled}");
+    for k in ["created_bodies", "changed_bodies", "removed_bodies"] {
+        assert!(rolled.get(k).is_none(), "{k}: {rolled}");
+    }
+    assert_eq!(bodies(&mut s, "Round")[1], json!(["A", "B"]));
+}
+
 /// `timeline.edit` changes a feature's definition. Its name, its suppression and the component
 /// that holds it are changed by `timeline.rename`, `timeline.suppress` and
 /// `component.move_features`, which check what they change; a change to one given in `set` is
