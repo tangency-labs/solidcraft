@@ -1325,13 +1325,13 @@ mod tests {
         // Vertices (0, 0), (30, 0), (34, -h), (50, -h), (50, 20), (0, 20): the shoelace
         // sum is -30 h + 16 h + 50 (20 + h) + 1000 = 2000 + 36 h.
         let polygon = 1000.0 + 18.0 * h;
-        let segment = 32.0 * (std::f64::consts::FRAC_PI_3 - (std::f64::consts::FRAC_PI_3).sin());
-        let n = 20_000;
+        let segment = 32.0 * (std::f64::consts::FRAC_PI_3 - 3.0_f64.sqrt() / 2.0);
+        let n = 20_000_i32;
         let sliver: f64 = (0..n)
             .map(|i| {
-                let y = (i as f64 + 0.5) / n as f64;
+                let y = (f64::from(i) + 0.5) / f64::from(n);
                 let depth = 1.0 - (1.0 - (y - 1.0) * (y - 1.0)).sqrt();
-                depth * (8.0 - (64.0 - y * y).sqrt()) / n as f64
+                depth * (8.0 - (64.0 - y * y).sqrt()) / f64::from(n)
             })
             .sum();
         let expected =
