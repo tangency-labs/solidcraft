@@ -174,7 +174,134 @@ pub(crate) struct ContinuityMemo(
     OnceLock<Arc<Mutex<Option<ContinuityMemoEntry>>>>,
     PolarMemo,
     BaseTreeMemo,
+    ClosedMemo,
 );
+
+/// What [`base_is_closed`](super::p7::base_is_closed) is asked: the kernel inputs
+/// ([`CurveMemoKey::of_kernel`]), the domain's bits, the direction, the tolerance's bits and
+/// whether the continuity is wanted.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct ClosedMemoKey {
+    pub(crate) kernel: CurveMemoKey,
+    pub(crate) domain: [u64; 4],
+    pub(crate) param: SurfParamType,
+    pub(crate) tol: Option<u64>,
+    pub(crate) want_continuity: bool,
+}
+
+/// What [`base_is_closed`](super::p7::base_is_closed) answered.
+pub(crate) type ClosedAnswer = (bool, Option<ContinuityType>);
+
+/// How many answers one surface's [`ClosedMemo`] keeps (the oldest goes first).
+const CLOSED_MEMO_ANSWERS: usize = 8;
+
+/// Not upstream: the answers of [`base_is_closed`](super::p7::base_is_closed) for a
+/// surface's value. A boolean's imprint asks whether a face's surface is closed for every
+/// vertex it sectors and every loop it redistributes (`is_on_seam`), each time evaluating
+/// the surface at its domain's ends: a cylinder drilled through a plate was asked hundreds
+/// of times the same question. The answer is a function of the surface's value, the kernel
+/// inputs and the question, so the memo follows the rules of the surface's continuity
+/// memo: an exact copy shares it, a [`Clone`] starts an empty one and an edit through
+/// `&mut` replaces it with an empty one, and a hit gives what a fresh computation gives.
+/// Only the kinds whose closure reads their own value alone are kept
+/// ([`closed_memo_key`]).
+#[derive(Default)]
+pub(crate) struct ClosedMemo(OnceLock<Arc<Mutex<ClosedAnswers>>>);
+
+/// The answers one [`ClosedMemo`] keeps, oldest first.
+type ClosedAnswers = Vec<(ClosedMemoKey, ClosedAnswer)>;
+
+impl core::fmt::Debug for ClosedMemo {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        // the memo is not part of the surface's observable state
+        f.write_str("ClosedMemo")
+    }
+}
+
+impl ClosedMemo {
+    /// An empty memo of its own.
+    pub(crate) const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    /// A memo shared with this one (for an exact copy of the surface).
+    pub(crate) fn share(&self) -> Self {
+        let slot = Arc::clone(self.0.get_or_init(Arc::default));
+        let shared = OnceLock::new();
+        let _ = shared.set(slot);
+        Self(shared)
+    }
+
+    /// Whether it keeps no answer.
+    #[cfg(test)]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.get().is_none_or(|slot| {
+            slot.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        })
+    }
+
+    /// The answer kept for `key`.
+    pub(crate) fn get(&self, key: &ClosedMemoKey) -> Option<ClosedAnswer> {
+        let slot = self.0.get()?;
+        let kept = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        kept.iter().find(|(k, _)| k == key).map(|(_, a)| *a)
+    }
+
+    /// Keeps `answer`, the answer to `key`.
+    pub(crate) fn put(&self, key: ClosedMemoKey, answer: ClosedAnswer) {
+        let slot = self.0.get_or_init(Arc::default);
+        let mut kept = slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if kept.iter().any(|(k, _)| *k == key) {
+            return;
+        }
+        if kept.len() >= CLOSED_MEMO_ANSWERS {
+            // (the oldest answer goes first; rebuilt from an iterator, which cannot panic,
+            // where `Vec::remove` can)
+            *kept = core::mem::take(&mut *kept).into_iter().skip(1).collect();
+        }
+        kept.push((key, answer));
+    }
+}
+
+/// The key of a memoised closure test of `surface`, or `None` when it must not be
+/// memoised: the memo is off ([`Kernel::memoize_curve_caches`]), or the surface is not a
+/// pure value. Only B-spline, cone and torus surfaces run
+/// [`base_is_closed`](super::p7::base_is_closed) on their own value alone (a plane and a
+/// sphere answer in closed form; the other kinds hold curves, other surfaces or volumes).
+pub(crate) fn closed_memo_key(
+    k: &Kernel,
+    surface: &Surface,
+    uv_domain: &Extent2d,
+    param: SurfParamType,
+    opt_tol: Option<f64>,
+    want_continuity: bool,
+) -> Option<ClosedMemoKey> {
+    if !matches!(
+        surface.kind(),
+        SurfaceKind::BSpline(_) | SurfaceKind::Cone(_) | SurfaceKind::Torus(_)
+    ) {
+        return None;
+    }
+    let (lo, hi) = (uv_domain.min(), uv_domain.max());
+    Some(ClosedMemoKey {
+        kernel: CurveMemoKey::of_kernel(k)?,
+        domain: [
+            lo.x.to_bits(),
+            lo.y.to_bits(),
+            hi.x.to_bits(),
+            hi.y.to_bits(),
+        ],
+        param,
+        tol: opt_tol.map(f64::to_bits),
+        want_continuity,
+    })
+}
 
 /// One memoised computation: its key and its arrays.
 #[derive(Debug)]
@@ -193,7 +320,12 @@ impl core::fmt::Debug for ContinuityMemo {
 impl ContinuityMemo {
     /// An empty memo of its own.
     pub(crate) const fn new() -> Self {
-        Self(OnceLock::new(), PolarMemo::new(), BaseTreeMemo::new())
+        Self(
+            OnceLock::new(),
+            PolarMemo::new(),
+            BaseTreeMemo::new(),
+            ClosedMemo::new(),
+        )
     }
 
     /// A memo shared with this one (for an exact copy of the surface).
@@ -201,7 +333,13 @@ impl ContinuityMemo {
         let slot = Arc::clone(self.0.get_or_init(Arc::default));
         let shared = OnceLock::new();
         let _ = shared.set(slot);
-        Self(shared, self.1.share(), self.2.share())
+        Self(shared, self.1.share(), self.2.share(), self.3.share())
+    }
+
+    /// The surface's closure memo ([`ClosedMemo`]), shared, started afresh and replaced
+    /// with this one.
+    pub(crate) const fn closed(&self) -> &ClosedMemo {
+        &self.3
     }
 
     /// The surface's polar box memo, shared, started afresh and replaced with this one.
@@ -412,6 +550,25 @@ impl Surface {
         surf_param: SurfParamType,
         reached: &mut Option<ContinuityType>,
     ) -> Result<(ContinuityType, Vec<ContinuityType>)> {
+        self.calculate_continuities_within(k, surf_param, CONTINUITY_ANGLE, reached)
+    }
+
+    /// Not upstream: [`Surface::calculate_continuities`] with the iso curves' tangent
+    /// directions taken as one where they differ by no more than `angle_deg` degrees (upstream:
+    /// [`CONTINUITY_ANGLE`], half a degree, which reads a polyline's corner turning by less
+    /// as carried straight on). A knot where an iso curve turns by more than `angle_deg` is a
+    /// corner (at best G1 by the normals' own one degree), whatever the curves' curvature there.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Surface::calculate_continuities`].
+    pub(crate) fn calculate_continuities_within(
+        &self,
+        k: &Kernel,
+        surf_param: SurfParamType,
+        angle_deg: f64,
+        reached: &mut Option<ContinuityType>,
+    ) -> Result<(ContinuityType, Vec<ContinuityType>)> {
         // Get unique knot values for eSurfParam direction
         let (other_knots, _) = self.knots_with_nurb(k, surf_param, None)?;
 
@@ -492,7 +649,7 @@ impl Surface {
             }
 
             // calculate the iso-curve continuities
-            let (_, mut tmp_conts) = iso.calculate_continuities(k, CONTINUITY_ANGLE)?;
+            let (_, mut tmp_conts) = iso.calculate_continuities(k, angle_deg)?;
 
             // Check the herringbone case: an iso-curve can change direction within the
             // surface, without causing a crease in the surface. The true check is the

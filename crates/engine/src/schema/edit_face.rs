@@ -203,6 +203,23 @@ pub struct EditFaceParams {
     pub common: FeatureCommon,
 }
 
+/// `form.edit_face`'s parameters: the face whose control net Form mode opens as its cage, and
+/// what its sides keep when Finish adds the Edit Face.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct EditFaceInFormParams {
+    /// The body the face is on; else the body the pick finds.
+    #[serde(default, deserialize_with = "body")]
+    #[schemars(schema_with = "body_schema")]
+    pub body: Option<String>,
+    pub face: EditFacePick,
+    #[serde(default)]
+    pub locks: Option<EditLocks>,
+    /// Convert to freeform: an analytic face opens on its exact NURBS form.
+    #[serde(default)]
+    pub freeform: Option<bool>,
+}
+
 /// What `surface.edit_face` returns: [`FeatureResult`]'s fields, plus the face edited and the
 /// field kept.
 #[derive(Debug, Serialize, JsonSchema)]

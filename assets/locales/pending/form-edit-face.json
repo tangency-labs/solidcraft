@@ -1,0 +1,30 @@
+{
+  "en": {
+    "cmd.form.edit_face": "Convert to Freeform",
+    "forms.edit_face.pick_face": "Select one face of a body, then Convert to Freeform."
+  },
+  "ar": {
+    "cmd.form.edit_face": "تحويل إلى شكل حر",
+    "forms.edit_face.pick_face": "حدد وجهًا واحدًا من جسم، ثم اختر تحويل إلى شكل حر."
+  },
+  "de": {
+    "cmd.form.edit_face": "In Freiform umwandeln",
+    "forms.edit_face.pick_face": "Eine Fläche eines Körpers wählen, dann In Freiform umwandeln."
+  },
+  "he": {
+    "cmd.form.edit_face": "המרה לצורה חופשית",
+    "forms.edit_face.pick_face": "בחר פאה אחת של גוף, ואז המרה לצורה חופשית."
+  },
+  "ja": {
+    "cmd.form.edit_face": "フリーフォームに変換",
+    "forms.edit_face.pick_face": "ボディの面を1つ選択してから、フリーフォームに変換を選んでください。"
+  },
+  "vi": {
+    "cmd.form.edit_face": "Chuyển sang hình tự do",
+    "forms.edit_face.pick_face": "Chọn một mặt của khối, rồi chọn Chuyển sang hình tự do."
+  },
+  "zh": {
+    "cmd.form.edit_face": "转换为自由造型",
+    "forms.edit_face.pick_face": "选择实体的一个面，然后选择转换为自由造型。"
+  }
+}
