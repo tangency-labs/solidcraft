@@ -2334,18 +2334,21 @@ fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
         .collect()
 }
 
-/// `copy` is `original` moved by `m`: as many faces, edges and vertices, at least one vertex
-/// (so the comparison says something), each of `copy`'s vertices `original`'s moved, in the
-/// same order, within the export's weld distance ([`weld_distance`]), and so their boxes too; and
-/// every face and edge of the same kind as its twin, with the same size numbers a rigid motion
-/// keeps ([`same_surface_kind`], [`same_curve_kind`]): a solid with the same corners and a
-/// bowed side is not the leader moved. A body with no record to compare (the stub build's) is no
-/// match: it is exported on its own.
+/// `copy` is `original` moved by `m`: matching regions, shells (with face orientations), face
+/// loops, edge vertices, parameter domains/intervals, at least one vertex (so the comparison says
+/// something), every vertex of `copy` equal to `original`'s moved by `m` within the export's weld
+/// distance ([`weld_distance`]), and every face surface and edge curve matching its twin after
+/// `m` ([`same_face_surface`], [`same_curve`]): a solid with the same corners and a bowed or
+/// reshaped side is not the leader moved. Unverified procedural kinds (`PlacedRevolution`, or
+/// `Blend`/`Sweep` without a NURBS net) fail closed. A body with no record to compare (the stub
+/// build's) is no match: it is exported on its own.
 fn placed_vertices_match(original: &solidcraft_kernel::Body, copy: &solidcraft_kernel::Body, m: &solidcraft_doc::Mat) -> bool {
+    use solidcraft_kernel::api::record::brep::Loop as L;
     let (Ok(a), Ok(b)) = (original.try_record(), copy.try_record()) else {
         return false;
     };
     let eps = weld_distance(copy.size());
+    let near_range = |x: [f64; 2], y: [f64; 2]| (x[0] - y[0]).abs() <= 1e-9 && (x[1] - y[1]).abs() <= 1e-9;
     let at = |q: &solidcraft_kernel::api::record::brep::Vertex| Vec3::new(q.point[0], q.point[1], q.point[2]);
     let moved: Vec<Vec3> = a.vertices.iter().map(|p| solidcraft_doc::apply_point(m, at(p))).collect();
     let boxed = |ps: &mut dyn Iterator<Item = Vec3>| {
@@ -2356,6 +2359,8 @@ fn placed_vertices_match(original: &solidcraft_kernel::Body, copy: &solidcraft_k
     };
     let (ba, bb) = (boxed(&mut moved.iter().copied()), boxed(&mut b.vertices.iter().map(at)));
     !b.vertices.is_empty()
+        && a.regions == b.regions
+        && a.shells == b.shells
         && a.faces.len() == b.faces.len()
         && a.edges.len() == b.edges.len()
         && a.vertices.len() == b.vertices.len()
@@ -2363,67 +2368,162 @@ fn placed_vertices_match(original: &solidcraft_kernel::Body, copy: &solidcraft_k
         && ba.min.dist(bb.min) <= eps
         && ba.max.dist(bb.max) <= eps
         && a.faces.iter().zip(&b.faces).all(|(f, g)| {
-            same_surface_kind(&f.surface, &g.surface, eps)
-                && match (&f.nurbs, &g.nurbs) {
-                    (Some(x), Some(y)) => same_surface_kind(x, y, eps),
-                    (None, None) => true,
+            near_range(f.domain[0], g.domain[0])
+                && near_range(f.domain[1], g.domain[1])
+                && f.loops.len() == g.loops.len()
+                && f.loops.iter().zip(&g.loops).all(|(la, lb)| match (la, lb) {
+                    (L::Vertex { vertex: va }, L::Vertex { vertex: vb }) => va == vb,
+                    (L::Edges { edges: ea }, L::Edges { edges: eb }) => {
+                        ea.len() == eb.len() && ea.iter().zip(eb).all(|(ua, ub)| ua.edge == ub.edge && ua.forward == ub.forward)
+                    }
                     _ => false,
-                }
+                })
+                && same_face_surface(f, g, m, eps)
         })
         && a.edges.iter().zip(&b.edges).all(|(e, g)| {
-            same_curve_kind(&e.curve, &g.curve, eps)
+            e.vertices == g.vertices
+                && near_range(e.interval, g.interval)
+                && same_curve(&e.curve, &g.curve, m, eps)
                 && match (&e.nurbs, &g.nurbs) {
-                    (Some(x), Some(y)) => same_curve_kind(x, y, eps),
+                    (Some(x), Some(y)) => same_curve(x, y, m, eps),
                     (None, None) => true,
                     _ => false,
                 }
         })
 }
 
-/// `a` and `b` are the same kind of surface with the numbers a rigid motion keeps equal (radii,
-/// angles, knots, the shape of a net), within `eps`: read from the two records, nothing computed.
-/// A kind with no such numbers to read (a blend, a sweep) is told by its kind alone.
-fn same_surface_kind(a: &solidcraft_kernel::api::record::brep::Surface, b: &solidcraft_kernel::api::record::brep::Surface, eps: f64) -> bool {
+fn same_moved_point(p: [f64; 3], q: [f64; 3], m: &solidcraft_doc::Mat, eps: f64) -> bool {
+    solidcraft_doc::apply_point(m, Vec3::new(p[0], p[1], p[2])).dist(Vec3::new(q[0], q[1], q[2])) <= eps
+}
+
+fn same_moved_vector(u: [f64; 3], v: [f64; 3], m: &solidcraft_doc::Mat) -> bool {
+    let target = Vec3::new(v[0], v[1], v[2]);
+    let tol = 1e-6 * target.dist(Vec3::ZERO).max(1.0);
+    solidcraft_doc::apply_vector(m, Vec3::new(u[0], u[1], u[2])).dist(target) <= tol
+}
+
+fn same_moved_frame(
+    a: &solidcraft_kernel::api::record::brep::Frame,
+    b: &solidcraft_kernel::api::record::brep::Frame,
+    m: &solidcraft_doc::Mat,
+    eps: f64,
+) -> bool {
+    same_moved_point(a.origin, b.origin, m, eps) && same_moved_vector(a.x_axis, b.x_axis, m) && same_moved_vector(a.y_axis, b.y_axis, m)
+}
+
+fn same_moved_homogeneous(h: [f64; 4], k: [f64; 4], m: &solidcraft_doc::Mat, eps: f64) -> bool {
+    let (wa, wb) = (h[3], k[3]);
+    wa.is_finite()
+        && wb.is_finite()
+        && wa != 0.0
+        && wb != 0.0
+        && (wa - wb).abs() <= 1e-9
+        && same_moved_point([h[0] / wa, h[1] / wa, h[2] / wa], [k[0] / wb, k[1] / wb, k[2] / wb], m, eps)
+}
+
+fn same_knots(a: &[f64], b: &[f64]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| (x - y).abs() <= 1e-9)
+}
+
+/// `f` and `g` carry the same surface geometry after `m`, within `eps`. Procedural `Blend` and
+/// `Sweep` faces are checked through their required NURBS nets (and fail closed when absent).
+fn same_face_surface(
+    f: &solidcraft_kernel::api::record::brep::Face,
+    g: &solidcraft_kernel::api::record::brep::Face,
+    m: &solidcraft_doc::Mat,
+    eps: f64,
+) -> bool {
     use solidcraft_kernel::api::record::brep::Surface as S;
-    let near = |x: f64, y: f64| (x - y).abs() <= eps;
-    match (a, b) {
-        (S::Cylinder { radius: r, .. }, S::Cylinder { radius: q, .. })
-        | (S::Sphere { radius: r, .. }, S::Sphere { radius: q, .. })
-        | (S::BallPatch { radius: r, .. }, S::BallPatch { radius: q, .. }) => near(*r, *q),
-        (S::Cone { radius_at_origin: r, half_angle: h, .. }, S::Cone { radius_at_origin: q, half_angle: g, .. }) => {
-            near(*r, *q) && (h - g).abs() <= 1e-9
+    match (&f.surface, &g.surface) {
+        (S::Blend { .. }, S::Blend { .. }) | (S::Sweep { .. }, S::Sweep { .. }) => {
+            matches!((&f.nurbs, &g.nurbs), (Some(x), Some(y)) if same_surface(x, y, m, eps))
         }
-        (S::Torus { major_radius: r, minor_radius: m, tube_start: t, .. }, S::Torus { major_radius: q, minor_radius: n, tube_start: u, .. }) => {
-            near(*r, *q) && near(*m, *n) && (t - u).abs() <= 1e-9
+        _ => {
+            same_surface(&f.surface, &g.surface, m, eps)
+                && match (&f.nurbs, &g.nurbs) {
+                    (Some(x), Some(y)) => same_surface(x, y, m, eps),
+                    (None, None) => true,
+                    _ => false,
+                }
         }
-        (S::Spline { u_knots: ua, v_knots: va, points: pa }, S::Spline { u_knots: ub, v_knots: vb, points: pb }) => {
-            ua == ub && va == vb && pa.len() == pb.len() && pa.iter().zip(pb).all(|(x, y)| x.len() == y.len())
-        }
-        (S::RationalSpline { u_knots: ua, v_knots: va, homogeneous: pa }, S::RationalSpline { u_knots: ub, v_knots: vb, homogeneous: pb }) => {
-            ua == ub
-                && va == vb
-                && pa.len() == pb.len()
-                && pa.iter().zip(pb).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(h, k)| (h[3] - k[3]).abs() <= 1e-9))
-        }
-        (S::PlacedRevolution { profile: p, forward: f, .. }, S::PlacedRevolution { profile: q, forward: g, .. }) => {
-            f == g && same_curve_kind(p, q, eps)
-        }
-        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
     }
 }
 
-/// [`same_surface_kind`] for curves.
-fn same_curve_kind(a: &solidcraft_kernel::api::record::brep::Curve, b: &solidcraft_kernel::api::record::brep::Curve, eps: f64) -> bool {
-    use solidcraft_kernel::api::record::brep::Curve as C;
+/// `a` moved by `m` matches `b` within `eps`: every position, frame, radius, angle, knot vector
+/// and control point. Variants whose full geometry is not compared here (`PlacedRevolution`, bare
+/// `Blend`, bare `Sweep`) fail closed.
+fn same_surface(
+    a: &solidcraft_kernel::api::record::brep::Surface,
+    b: &solidcraft_kernel::api::record::brep::Surface,
+    m: &solidcraft_doc::Mat,
+    eps: f64,
+) -> bool {
+    use solidcraft_kernel::api::record::brep::Surface as S;
+    let near = |x: f64, y: f64| (x - y).abs() <= eps;
     match (a, b) {
-        (C::Circle { radius: r, .. }, C::Circle { radius: q, .. }) => (r - q).abs() <= eps,
-        (C::Ellipse { radii: r, .. }, C::Ellipse { radii: q, .. }) => (r[0] - q[0]).abs() <= eps && (r[1] - q[1]).abs() <= eps,
-        (C::Polyline { points: p }, C::Polyline { points: q }) => p.len() == q.len(),
-        (C::Spline { knots: k, points: p }, C::Spline { knots: l, points: q }) => k == l && p.len() == q.len(),
-        (C::RationalSpline { knots: k, homogeneous: p }, C::RationalSpline { knots: l, homogeneous: q }) => {
-            k == l && p.len() == q.len() && p.iter().zip(q).all(|(h, g)| (h[3] - g[3]).abs() <= 1e-9)
+        (S::Plane { origin: oa, u_axis: ua, v_axis: va }, S::Plane { origin: ob, u_axis: ub, v_axis: vb }) => {
+            same_moved_point(*oa, *ob, m, eps) && same_moved_vector(*ua, *ub, m) && same_moved_vector(*va, *vb, m)
         }
-        _ => std::mem::discriminant(a) == std::mem::discriminant(b),
+        (S::PlaneThrough { origin: oa, u_point: ua, v_point: va }, S::PlaneThrough { origin: ob, u_point: ub, v_point: vb }) => {
+            same_moved_point(*oa, *ob, m, eps) && same_moved_point(*ua, *ub, m, eps) && same_moved_point(*va, *vb, m, eps)
+        }
+        (S::Cylinder { frame: fa, radius: ra }, S::Cylinder { frame: fb, radius: rb })
+        | (S::Sphere { frame: fa, radius: ra }, S::Sphere { frame: fb, radius: rb }) => same_moved_frame(fa, fb, m, eps) && near(*ra, *rb),
+        (S::Cone { frame: fa, radius_at_origin: ra, half_angle: ha }, S::Cone { frame: fb, radius_at_origin: rb, half_angle: hb }) => {
+            same_moved_frame(fa, fb, m, eps) && near(*ra, *rb) && (ha - hb).abs() <= 1e-9
+        }
+        (
+            S::Torus { frame: fa, major_radius: ra, minor_radius: ma, tube_start: ta },
+            S::Torus { frame: fb, major_radius: rb, minor_radius: mb, tube_start: tb },
+        ) => same_moved_frame(fa, fb, m, eps) && near(*ra, *rb) && near(*ma, *mb) && (ta - tb).abs() <= 1e-9,
+        (S::BallPatch { center: ca, radius: ra }, S::BallPatch { center: cb, radius: rb }) => same_moved_point(*ca, *cb, m, eps) && near(*ra, *rb),
+        (S::Spline { u_knots: ua, v_knots: va, points: pa }, S::Spline { u_knots: ub, v_knots: vb, points: pb }) => {
+            same_knots(ua, ub)
+                && same_knots(va, vb)
+                && pa.len() == pb.len()
+                && pa.iter().zip(pb).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same_moved_point(*p, *q, m, eps)))
+        }
+        (S::RationalSpline { u_knots: ua, v_knots: va, homogeneous: pa }, S::RationalSpline { u_knots: ub, v_knots: vb, homogeneous: pb }) => {
+            same_knots(ua, ub)
+                && same_knots(va, vb)
+                && pa.len() == pb.len()
+                && pa.iter().zip(pb).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(h, k)| same_moved_homogeneous(*h, *k, m, eps)))
+        }
+        // Unverified procedural kinds (`PlacedRevolution`, bare `Blend`, bare `Sweep`) and
+        // mismatched surface kinds fail closed.
+        _ => false,
+    }
+}
+
+/// [`same_surface`] for 3D curves.
+fn same_curve(
+    a: &solidcraft_kernel::api::record::brep::Curve,
+    b: &solidcraft_kernel::api::record::brep::Curve,
+    m: &solidcraft_doc::Mat,
+    eps: f64,
+) -> bool {
+    use solidcraft_kernel::api::record::brep::Curve as C;
+    let near = |x: f64, y: f64| (x - y).abs() <= eps;
+    match (a, b) {
+        (C::Line { start: sa, end: ea }, C::Line { start: sb, end: eb }) => same_moved_point(*sa, *sb, m, eps) && same_moved_point(*ea, *eb, m, eps),
+        (C::Circle { frame: fa, radius: ra }, C::Circle { frame: fb, radius: rb }) => same_moved_frame(fa, fb, m, eps) && near(*ra, *rb),
+        (C::Ellipse { frame: fa, radii: ra }, C::Ellipse { frame: fb, radii: rb }) => {
+            same_moved_frame(fa, fb, m, eps) && near(ra[0], rb[0]) && near(ra[1], rb[1])
+        }
+        (C::Polyline { points: pa }, C::Polyline { points: pb }) => {
+            pa.len() == pb.len() && pa.iter().zip(pb).all(|(p, q)| same_moved_point(*p, *q, m, eps))
+        }
+        (C::Spline { knots: ka, points: pa }, C::Spline { knots: kb, points: pb }) => {
+            same_knots(ka, kb) && pa.len() == pb.len() && pa.iter().zip(pb).all(|(p, q)| same_moved_point(*p, *q, m, eps))
+        }
+        (C::RationalSpline { knots: ka, homogeneous: pa }, C::RationalSpline { knots: kb, homogeneous: pb }) => {
+            same_knots(ka, kb) && pa.len() == pb.len() && pa.iter().zip(pb).all(|(h, k)| same_moved_homogeneous(*h, *k, m, eps))
+        }
+        (
+            C::SurfaceIntersection { surfaces: sa, leader: la, tolerance: ta },
+            C::SurfaceIntersection { surfaces: sb, leader: lb, tolerance: tb },
+        ) => (ta - tb).abs() <= 1e-9 && same_surface(&sa[0], &sb[0], m, eps) && same_surface(&sa[1], &sb[1], m, eps) && same_curve(la, lb, m, eps),
+        _ => false,
     }
 }
 
@@ -4869,7 +4969,12 @@ mod tests {
             assert!(d <= chord + 1e-6, "copy vertex off B-rep surface by {d} > chord {chord}");
         }
         for t in copy6_mesh.triangles.iter().step_by(16) {
-            let c = (copy6_mesh.positions[t[0] as usize] + copy6_mesh.positions[t[1] as usize] + copy6_mesh.positions[t[2] as usize]) / 3.0;
+            let c = solidcraft_kernel::datum::centroid(&[
+                copy6_mesh.positions[t[0] as usize],
+                copy6_mesh.positions[t[1] as usize],
+                copy6_mesh.positions[t[2] as usize],
+            ])
+            .unwrap();
             let d = solidcraft_kernel::point_closest(c, &copy6.body, solidcraft_kernel::Members::Faces(&faces)).unwrap().unwrap().distance;
             assert!(d <= chord + 1e-5, "copy centroid off B-rep surface by {d} > chord {chord}");
         }
@@ -5027,6 +5132,114 @@ mod tests {
             stl_binary_facet_count(&bowed_stl) > stl_binary_facet_count(&straight_stl),
             "the bowed copy exports its curved side, not the leader's plane"
         );
+    }
+
+    /// #29829 review: a copy with the same spline surface kind, counts, corners and knots but
+    /// moved control points is not the leader moved; the same spline moved still shares one mesh.
+    #[test]
+    fn a_replaced_copy_with_moved_spline_controls_is_not_meshed_as_the_leader() {
+        use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2};
+        let doc = pattern_plate_doc(2, 1, false);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let base_st = (*model.state()).clone();
+        assert_eq!(base_st.bodies.len(), 2);
+
+        let spline_prism = |x0: f64, ctrl_y: f64| {
+            let (a, b) = (Vec2::new(x0, 0.0), Vec2::new(x0 + 30.0, 0.0));
+            let (c, d) = (Vec2::new(x0 + 30.0, 20.0), Vec2::new(x0, 20.0));
+            let far = Seg2::Cubic { p0: c, p1: Vec2::new(x0 + 20.0, ctrl_y), p2: Vec2::new(x0 + 10.0, ctrl_y), p3: d };
+            let outer = Loop2 { segs: vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: c }, far, Seg2::Line { a: d, b: a }] };
+            solidcraft_kernel::extrude(&Plane::XY, &[Region2 { outer, holes: Vec::new() }], 0.0, 10.0).unwrap().pop().unwrap()
+        };
+        let counts = |body: &solidcraft_kernel::Body| {
+            let r = body.try_record().unwrap();
+            (r.faces.len(), r.edges.len(), r.vertices.len())
+        };
+        assert_eq!(
+            counts(&spline_prism(0.0, 14.0)),
+            counts(&spline_prism(50.0, 26.0)),
+            "both spline solids must share counts, or the test proves nothing"
+        );
+
+        let export = |copy_ctrl_y: f64| {
+            let mut st = base_st.clone();
+            st.bodies[0].body = spline_prism(0.0, 14.0);
+            st.bodies[1].body = spline_prism(50.0, copy_ctrl_y);
+            export_mesh_counter::count(|| {
+                export_with_parts_noted(&st, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+            })
+        };
+        let (_, same_meshes) = export(14.0);
+        assert_eq!(same_meshes, 1, "the same spline solid moved shares the leader's mesh");
+        let ((diff_stl, _), diff_meshes) = export(26.0);
+        assert_eq!(diff_meshes, 2, "moved spline control points are not the leader moved: the copy is meshed on its own");
+        let copy_max_y = read_stl(&diff_stl)
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .filter(|p| p[0] > 40.0)
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(copy_max_y > 22.0, "the reshaped spline copy exports its outward side (max_y = {copy_max_y})");
+    }
+
+    /// #29829 review: an outward arc with the leader's corners, counts and radius (only the
+    /// cylinder/circle frame flipped across `y = 20`) is not the leader moved; the same inward
+    /// arc moved still shares one mesh.
+    #[test]
+    fn a_replaced_copy_with_flipped_arc_side_is_not_meshed_as_the_leader() {
+        use solidcraft_kernel::api::{Loop2, Plane, Region2, Seg2, Vec2};
+        let doc = pattern_plate_doc(2, 1, false);
+        let mut model = Model::new();
+        model.evaluate(&doc);
+        assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+        let base_st = (*model.state()).clone();
+        assert_eq!(base_st.bodies.len(), 2);
+
+        let arc_prism = |x0: f64, outward: bool| {
+            let (a, b) = (Vec2::new(x0, 0.0), Vec2::new(x0 + 30.0, 0.0));
+            let (c, d) = (Vec2::new(x0 + 30.0, 20.0), Vec2::new(x0, 20.0));
+            let radius = 15.0 * std::f64::consts::SQRT_2;
+            let far = if outward {
+                Seg2::Arc { center: Vec2::new(x0 + 15.0, 5.0), radius, start: std::f64::consts::FRAC_PI_4, sweep: std::f64::consts::FRAC_PI_2 }
+            } else {
+                Seg2::Arc { center: Vec2::new(x0 + 15.0, 35.0), radius, start: -std::f64::consts::FRAC_PI_4, sweep: -std::f64::consts::FRAC_PI_2 }
+            };
+            let outer = Loop2 { segs: vec![Seg2::Line { a, b }, Seg2::Line { a: b, b: c }, far, Seg2::Line { a: d, b: a }] };
+            solidcraft_kernel::extrude(&Plane::XY, &[Region2 { outer, holes: Vec::new() }], 0.0, 10.0).unwrap().pop().unwrap()
+        };
+        let counts = |body: &solidcraft_kernel::Body| {
+            let r = body.try_record().unwrap();
+            (r.faces.len(), r.edges.len(), r.vertices.len())
+        };
+        assert_eq!(
+            counts(&arc_prism(0.0, false)),
+            counts(&arc_prism(50.0, true)),
+            "inward and outward arc solids must share counts, or the test proves nothing"
+        );
+
+        let export = |outward: bool| {
+            let mut st = base_st.clone();
+            st.bodies[0].body = arc_prism(0.0, false);
+            st.bodies[1].body = arc_prism(50.0, outward);
+            export_mesh_counter::count(|| {
+                export_with_parts_noted(&st, &[], &[], Format::StlBinary, "t", &Metadata::default(), MeshQuality::Standard, None).unwrap()
+            })
+        };
+        let (_, same_meshes) = export(false);
+        assert_eq!(same_meshes, 1, "the same inward arc solid moved shares the leader's mesh");
+        let ((flipped_stl, _), flipped_meshes) = export(true);
+        assert_eq!(flipped_meshes, 2, "an outward arc with the same radius is not the leader moved: the copy is meshed on its own");
+        let copy_max_y = read_stl(&flipped_stl)
+            .unwrap()
+            .into_iter()
+            .flatten()
+            .filter(|p| p[0] > 40.0)
+            .map(|p| p[1])
+            .fold(f32::NEG_INFINITY, f32::max);
+        assert!(copy_max_y > 24.0, "the outward arc copy exports its outward side (max_y = {copy_max_y})");
     }
 
     /// #29829: Edited, moved, joined, mirror, scale, stale-body, mesh, and sheet cases stay
