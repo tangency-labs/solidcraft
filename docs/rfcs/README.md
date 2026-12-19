@@ -18,3 +18,4 @@ A Draft is discussed in the pull request that adds it. Once accepted, the work i
 | [0022](0022-pdm-requirements.md) | PDM requirements: what people need from data management in and around SolidCraft | Draft |
 | [0024](0024-error-model.md) | solidcore's error model: typed causes, stable kinds, a remedy, one public ops error | Draft |
 | [0025](0025-model-based-definition.md) | Model-based definition: GD&T, toleranced dimensions, weld symbols and bend notes on the 3D model | Draft |
+| [0026](0026-module-structure.md) | Module structure: smaller files, visible dependencies, shared code in the right layer | Draft |
