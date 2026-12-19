@@ -1631,6 +1631,19 @@ fn a_copy_that_continues_the_hole_down_its_own_axis_is_refused_for_what_it_is() 
 }
 
 #[test]
+fn a_copy_inside_the_holes_own_bore_still_drills_on_from_the_floor() {
+    // The pattern goes down the hole's own axis with a spacing of 3, less than the 5 depth: the copy's
+    // spot is in the void of the hole's bore, 3 below its mouth. It is drilled on from the floor, as
+    // when the spacing is 10, so the part has one bore 10 deep and the copy does not vanish.
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 30, "height": 40, "corner": [-50, 0, 0], "body_name": "Block"}));
+    run(&mut s, "solid.hole", json!({"position": [-40, 15, 40], "diameter": 6, "depth": 5, "name": "H"}));
+    run(&mut s, "solid.pattern.rectangular", json!({"features": ["H"], "dir1": [0, 0, -1], "count1": 2, "spacing1": 3}));
+    assert!(!solid_at(&s, -40.0, 15.0, 31.0));
+    assert!(solid_at(&s, -40.0, 15.0, 29.0));
+}
+
+#[test]
 fn blind_copies_in_a_torus_read_their_depth_from_the_tube() {
     // A torus of major radius 20 and minor 6 about Z. The hole is at (20, 0): its axis meets the tube
     // at the top, z = 6, and the hole is 4 deep, its floor at z = 2. The copy is 7 along Y, where the
