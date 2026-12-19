@@ -4317,6 +4317,8 @@ mod tests {
     #[test]
     fn new_form_tolerance_is_a_preference_and_saved_forms_keep_theirs() {
         let mut app = SolveApp::new(Default::default(), Default::default());
+        // A Form a script or an agent finishes without a tolerance fits as the Finish button does.
+        assert_eq!(app.preferences.forms_cad_tolerance, solidcraft_engine::forms_prototype::DEFAULT_FINISH_TOLERANCE_MM);
         for invalid in [0.0, -0.01, 1.01] {
             assert!(crate::prefs::control(&mut app, &json!({"forms_cad_tolerance":invalid})).is_err());
             assert_eq!(app.preferences.forms_cad_tolerance, 0.05);
