@@ -1,5 +1,6 @@
 {
   "source": "freecad 1.1.4",
+  "known_failure": "#35256: our STEP export writes the tee's cylinder-cylinder edge's pcurve 2.86e-5 mm off its curve (file tolerance 2e-5); the reader, which now proves the gap, raises it and warns",
   "method": "FreeCAD (OpenCASCADE) build of recipe.json by tools/freecad-oracle/build.py: Part extrude, Part extrude join, Part extrude cut",
   "body_count": 1,
   "volume_mm3": 24097.79380441197,

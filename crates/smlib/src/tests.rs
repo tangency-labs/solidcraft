@@ -223,12 +223,15 @@ const ANSWERING: &[&str] = &[
     "split_sheet",
     "untrim_face",
     "extend_sheet",
+    "extend_sheet_measured",
     "extend_distances_at_corners",
     "face_points",
     "trim_by_dropped_curves",
     "stitch",
     "stitch_uncovered",
     "offset_sheet",
+    "offset_sheet_joined",
+    "turns_sharply",
     "classify_point",
     "classify_points",
     "mass_properties",
@@ -319,7 +322,7 @@ fn every_entry_point_is_in_the_guard() {
 #[test]
 fn every_entry_point_answers() {
     use crate::sweeps::{Affine, Curve, DraftCorner, Ends, SweepFrame};
-    use crate::trim::{Continuation, Holes};
+    use crate::trim::{Continuation, Holes, Measure};
     use crate::{Blend, BooleanOp, ChamferSecond, CheckLevel, Turn};
     fn says<T>(_name: &str, r: Result<T>) -> Option<T> {
         r.ok()
@@ -410,6 +413,7 @@ fn every_entry_point_answers() {
     says("split_sheet", a.split_sheet(&sheet));
     says("untrim_face", sheet.untrim_face(p(5.0, 5.0, 5.0), 0.1, Holes::All, true, false));
     says("extend_sheet", sheet.extend_sheet(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural));
+    says("extend_sheet_measured", sheet.extend_sheet_measured(p(5.0, 5.0, 5.0), 0.1, 1.0, Continuation::Natural, Measure::AtMiddle));
     says("extend_distances_at_corners", sheet.extend_distances_at_corners(&[p(5.0, 0.0, 5.0)], 0.1, 1.0, Continuation::Natural));
     assert!(sheet.extend_distances_at_corners(&[], 0.1, 1.0, Continuation::Natural).is_err());
     assert!(a.extend_distances_at_corners(&[p(5.0, 10.0, 10.0)], 0.1, f64::NAN, Continuation::Natural).is_err());
@@ -418,6 +422,10 @@ fn every_entry_point_answers() {
     says("stitch", sheet.stitch(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));
     says("offset_sheet", sheet.offset_sheet(1.0));
+    says("offset_sheet_joined", sheet.offset_sheet_joined(1.0));
+    assert!(sheet.offset_sheet_joined(f64::NAN).is_err());
+    says("turns_sharply", sheet.turns_sharply(1.0));
+    assert!(sheet.turns_sharply(f64::NAN).is_err());
     says("classify_point", a.classify_point([1.0; 3]));
     says("classify_points", a.classify_points(&[[1.0; 3], [f64::NAN; 3]]));
     says("mass_properties", a.mass_properties(1e-6));
