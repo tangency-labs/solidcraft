@@ -30494,6 +30494,73 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
     }
 }
 
+/// brep-bench `chamfer/bored-ball-rim-chamfered-through-its-bore` (MIT OR Apache-2.0): a ball of
+/// radius 5 bored 2 through along z, its upper rim `(2, sqrt 21)` chamfered 1 on the ball (a
+/// chord of its meridian) and `2 sqrt 21` down the bore, the bore's whole length. The bore is
+/// gone: the chamfer is the cone from the lower rim `(2, -sqrt 21)` to the foot `(ρ₁, z₁)`,
+/// `ρ₁ = 49/25 + 3 sqrt 231 / 50`, `z₁ = 49 sqrt 21 / 50 - 3 sqrt 11 / 25`, and the solid the ball
+/// between `-sqrt 21` and `z₁` with a conical hole: volume `π(25H − (z₁³ + 21 sqrt 21)/3) −
+/// πH(4 + 2ρ₁ + ρ₁²)/3`, area `10πH + π(2 + ρ₁) sqrt((ρ₁ − 2)² + H²)`, `H = z₁ + sqrt 21`, the
+/// case's closed forms. With anything else within the cone's reach (a bead over the hole), the
+/// cone's cut is not taken and the chamfer is left to the executives, which refuse it as on main.
+#[test]
+fn a_bored_ball_s_rim_chamfered_down_its_whole_bore_is_a_cone_to_the_far_rim() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp, RoomReason};
+    all_fixes();
+    let h = 21.0_f64.sqrt();
+    let bored = || {
+        let ball = make_sphere([0.0; 3], 5.0).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();
+        boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let chamfer = |b: &Body| {
+        let rim = edge_at(b, [0.0, 2.0, h]);
+        // the ball faces up at the rim, the bore sideways: the first face is the ball's
+        let faces = edge_faces_along(b, rim, [0.0, 0.0, 1.0]).unwrap();
+        let ball = if faces[0].1 > faces[1].1 {
+            faces[0].0
+        } else {
+            faces[1].0
+        };
+        chamfer_sides(b, &[rim], &[ball], 1.0, ChamferSecond::Distance(2.0 * h))
+    };
+    let b = bored();
+    chamfer(&b).unwrap_or_else(|e| panic!("through the bore: {e:?}"));
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let rho1 = 49.0 / 25.0 + 3.0 * 231.0_f64.sqrt() / 50.0;
+    let z1 = 49.0 * h / 50.0 - 3.0 * 11.0_f64.sqrt() / 25.0;
+    let big_h = z1 + h;
+    let want = PI * (25.0 * big_h - (z1.powi(3) + 21.0 * h) / 3.0)
+        - PI * big_h * (4.0 + 2.0 * rho1 + rho1 * rho1) / 3.0;
+    assert!(
+        rel(want, 345.340_653_211_312_14) < 1e-12,
+        "the case's value"
+    );
+    assert!(rel(volume(&b), want) < 1e-9, "{} vs {want}", volume(&b));
+    let want_area =
+        10.0 * PI * big_h + PI * (2.0 + rho1) * ((rho1 - 2.0).powi(2) + big_h * big_h).sqrt();
+    let area = b.area(1e-10).unwrap();
+    assert!(rel(area, want_area) < 1e-9, "{area} vs {want_area}");
+    assert_eq!(b.counts().unwrap()[0], 2, "the ball and the cone");
+    // a bead floating in the cone's reach over the hole
+    let b = bored();
+    let bead = make_sphere([0.0, 0.0, 5.5], 0.3).unwrap();
+    let b = boolean(b, bead, BooleanOp::Union).unwrap().unwrap();
+    let before = volume(&b);
+    // the cone's cut is not taken; the chamfer goes on to the executives, which refuse it as
+    // main does (larger than its faces allow), the ball left as it was
+    match chamfer(&b) {
+        Err(Error::TooLarge {
+            why: Some(RoomReason::RunsIntoMaterial),
+            ..
+        }) => panic!("the cone's refusal, not main's"),
+        Err(_) => {}
+        Ok(()) => panic!("the cone holding the bead built"),
+    }
+    assert_eq!(volume(&b), before, "refused, yet changed");
+}
+
 /// T-7073: the block of [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`],
 /// its rim chamfered by `chamfer`, and the setbacks measured from 19 stations along the rim
 /// (clear of its ends) to the contact lines: `(low, high)` on the top, then on the cylinder.
@@ -30625,4 +30692,45 @@ fn an_open_edge_whose_wedge_varies_keeps_both_its_chamfer_setbacks_everywhere() 
             "setback on the {what} {low} to {high}, {want} asked"
         );
     }
+}
+
+/// A cancel while the chamfer through a bore is cut stands: the chamfer returns `Cancelled` and
+/// nothing polls the token after the poll that cancelled it (the executives are not run after
+/// the cone's cut was cancelled). The poll to cancel at is half of those the whole chamfer
+/// makes, all of them the cone's (it builds the case).
+#[test]
+fn a_cancel_during_the_chamfer_through_a_bore_stands() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::cancel::{within, CancelToken};
+    use solidcore_ops::{make_sphere, BooleanOp};
+    all_fixes();
+    let h = 21.0_f64.sqrt();
+    let bored = || {
+        let ball = make_sphere([0.0; 3], 5.0).unwrap();
+        let bore = make_cylinder([0.0, 0.0, -6.0], 2.0, 12.0).unwrap();
+        boolean(ball, bore, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let chamfer = |b: &Body| {
+        let rim = edge_at(b, [0.0, 2.0, h]);
+        let faces = edge_faces_along(b, rim, [0.0, 0.0, 1.0]).unwrap();
+        let ball = if faces[0].1 > faces[1].1 {
+            faces[0].0
+        } else {
+            faces[1].0
+        };
+        chamfer_sides(b, &[rim], &[ball], 1.0, ChamferSecond::Distance(2.0 * h))
+    };
+    let b = bored();
+    let counted = CancelToken::after_polls(u64::MAX);
+    within(&counted, || chamfer(&b)).unwrap();
+    let all = counted.polls().unwrap();
+    assert!(all > 4, "{all} polls");
+    let m = all / 2;
+    let b = bored();
+    let before = volume(&b);
+    let token = CancelToken::after_polls(m);
+    let r = within(&token, || chamfer(&b));
+    assert_eq!(r, Err(Error::Cancelled));
+    assert_eq!(token.polls(), Some(m + 1), "polled after the cancel");
+    assert_eq!(volume(&b), before, "cancelled, yet changed");
 }
