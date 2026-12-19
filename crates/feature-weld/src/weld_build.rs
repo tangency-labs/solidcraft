@@ -128,7 +128,7 @@ pub enum WeldNotice {
 }
 
 /// The path's sharp corner at joint `joint` by `angle` radians, in the builder's words (a seam's
-/// notice, and an edge weld's [`EdgeNotice::Path`]).
+/// notice; an edge weld's [`EdgeNotice::Path`] says how its cap was built there instead).
 fn corner_words(joint: usize, angle: f64) -> String {
     format!("the path turns a sharp corner at joint {joint} by {:.1}°: a seam wheel cannot follow it, the band is rounded there", angle.to_degrees())
 }
@@ -258,9 +258,20 @@ impl std::fmt::Display for WeldNotice {
                 ),
             },
             Self::Edge(n) => match n {
-                EdgeNotice::Path(m) => match m {
-                    SeamNotice::Corner { joint, angle } => write!(f, "{}", corner_words(*joint, *angle)),
-                },
+                EdgeNotice::Path(SeamNotice::Corner { joint, angle }, corner) => {
+                    let degrees = angle.to_degrees();
+                    match corner {
+                        EdgeCorner::Material => write!(
+                            f,
+                            "the path turns a corner at joint {joint} by {degrees:.1}°: the cap is mitred there, covering the plates' corner"
+                        ),
+                        EdgeCorner::Wrap => write!(
+                            f,
+                            "the path turns a corner at joint {joint} by {degrees:.1}°: the cap is rounded round it on its outer side, \
+                             leaving the plates' corner bare"
+                        ),
+                    }
+                }
                 EdgeNotice::Step { by, outside } => match outside {
                     Some(source) => {
                         write!(f, "the plates' ends lie {by:.2} mm apart: the cap stands on the lowest and fills the step, past {source}'s limit")

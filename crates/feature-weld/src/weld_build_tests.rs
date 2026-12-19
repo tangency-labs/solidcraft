@@ -1333,6 +1333,18 @@ fn notices_say_what_they_build_with_in_the_builders_words() {
         said(&WeldNotice::Seam(crate::weld_seam::SeamNotice::Corner { joint: 1, angle: 0.5 })),
         "the path turns a sharp corner at joint 1 by 28.6°: a seam wheel cannot follow it, the band is rounded there"
     );
+    // an edge weld's corner says how its cap was built there: mitred by default, rounded when the
+    // weld wraps its corners
+    use crate::weld_edge::{EdgeCorner, EdgeNotice};
+    use crate::weld_seam::SeamNotice;
+    assert_eq!(
+        said(&WeldNotice::Edge(EdgeNotice::Path(SeamNotice::Corner { joint: 1, angle: 0.5 }, EdgeCorner::Material))),
+        "the path turns a corner at joint 1 by 28.6°: the cap is mitred there, covering the plates' corner"
+    );
+    assert_eq!(
+        said(&WeldNotice::Edge(EdgeNotice::Path(SeamNotice::Corner { joint: 1, angle: 0.5 }, EdgeCorner::Wrap))),
+        "the path turns a corner at joint 1 by 28.6°: the cap is rounded round it on its outer side, leaving the plates' corner bare"
+    );
     // a stake's gap: the zone bridges it
     assert_eq!(
         said(&WeldNotice::Stake(crate::weld_stake::StakeNotice::Gap { gap: 0.3 })),
