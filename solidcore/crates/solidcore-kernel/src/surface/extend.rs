@@ -1195,27 +1195,40 @@ fn sub(x: H, y: H) -> H {
     lin(1.0, x, -1.0, y)
 }
 
-/// The smallest product magnitude whose fused remainder ([`exact_leg`]) is a normal number:
-/// below it the remainder may underflow to 0 and read as exact when it is not.
+/// The smallest product magnitude whose fused remainder ([`leg_rounding`]) is a normal
+/// number: below it the remainder may underflow to 0 and read as exact when it is not.
 const EXACT_PRODUCT_FLOOR: f64 = f64::MIN_POSITIVE / (f64::EPSILON * f64::EPSILON);
 
-/// Whether [`lin`]`(a, x, -1, y)`'s coordinate `fl(fl(a x) - y)` is `a x - y` exactly: the
-/// product exact (its fused remainder 0, the product past [`EXACT_PRODUCT_FLOOR`] or `a` or `x`
-/// zero) and the difference exact, by Sterbenz's lemma (`y / 2 <= a x <= 2 y`, of one sign) or
-/// a zero operand. Equal end weights give `a` 1 and a difference of exactly 0.
-fn exact_leg(a: f64, x: f64, y: f64) -> bool {
+/// A bound on how far `l`, [`lin`]`(a, x, -1, y)`'s coordinate `fl(fl(a x) - y)`, is from
+/// `a x - y`: the product's rounding `|a x - fl(a x)|`, which its fused remainder gives
+/// exactly (the product past [`EXACT_PRODUCT_FLOOR`], or `a` or `x` zero), and the
+/// difference's, none where it is exact by Sterbenz's lemma (`y / 2 <= a x <= 2 y`, of one
+/// sign) or a zero operand, else one rounding of `l`. `0` for a leg computed exactly: rows
+/// straight in that coordinate, or equal end weights (`a` 1, a difference of exactly 0).
+/// `None` where the remainder is not exact: a product not finite, or below the floor.
+fn leg_rounding(a: f64, x: f64, y: f64, l: f64) -> Option<f64> {
     let ax = a * x;
-    let product_exact = if ax == 0.0 {
-        a == 0.0 || x == 0.0
+    let product = if ax == 0.0 {
+        if a == 0.0 || x == 0.0 {
+            0.0
+        } else {
+            return None;
+        }
+    } else if ax.is_finite() && ax.abs() >= EXACT_PRODUCT_FLOOR {
+        a.mul_add(x, -ax).abs()
     } else {
-        ax.is_finite() && ax.abs() >= EXACT_PRODUCT_FLOOR && a.mul_add(x, -ax) == 0.0
+        return None;
     };
-    product_exact
-        && (ax == 0.0
-            || y == 0.0
-            || (ax.is_sign_negative() == y.is_sign_negative()
-                && ax.abs() <= 2.0 * y.abs()
-                && y.abs() <= 2.0 * ax.abs()))
+    let exact_difference = ax == 0.0
+        || y == 0.0
+        || (ax.is_sign_negative() == y.is_sign_negative()
+            && ax.abs() <= 2.0 * y.abs()
+            && y.abs() <= 2.0 * ax.abs());
+    Some(if exact_difference {
+        product
+    } else {
+        product + gamma(1) * l.abs()
+    })
 }
 
 fn dot4(x: H, y: H) -> f64 {
@@ -1992,9 +2005,10 @@ impl Local {
     /// written by degree elevation over `[b, b + e]`: the points `H_n + (i e / h) (rho H_n -
     /// H_(n-1))`, all four coordinates. Its bound: the points' rounding, each coordinate's from
     /// that coordinate's terms (the weight's too, alone), and where a leg coordinate `rho
-    /// H_n - H_(n-1)` is computed exactly ([`exact_leg`]: rows straight in it, or equal end
-    /// weights, make it exactly 0), from that leg as computed: only `t`'s and the point's
-    /// roundings are left (#13714).
+    /// H_n - H_(n-1)` is computed exactly (rows straight in it, or equal end weights, make it
+    /// exactly 0), from that leg as computed: only `t`'s and the point's roundings are left
+    /// (#13714); where it is not, from the leg's own rounding ([`leg_rounding`]) carried out
+    /// to `t`, where that is smaller than its terms' (#30027).
     fn ruled(&self, e: f64) -> Result<Self> {
         let b = self.end()?;
         let h = b - self.before_end(0)?;
@@ -2036,13 +2050,20 @@ impl Local {
             // coordinate's terms at the largest coordinate's size instead made the bound of a
             // side extended after another the grown net's size times `p e / h`, growing as
             // the distance squared (#13714)
+            // A leg coordinate whose product rounds carries that rounding, which its fused
+            // remainder gives exactly ([`leg_rounding`]), out to `t` and no more: the bound is
+            // that times `p e / h` and the rest as for an exact leg, or the terms' where they
+            // are smaller. Taking the leg's rounding at its terms' size instead held a side of
+            // a short rational arc far from the origin (a 1e-4 round at 17000, ruled 3000:
+            // `p e / h` about 4e7) to `gamma_6` of the part's size times that, 5e-3 of the
+            // distance's 3e-3 allowance, where the leg is 7e-13 off (#30027)
             let coordinate = |((pj, p1j), lj): ((&f64, &f64), &f64)| {
-                let leg_size = if exact_leg(rho, *pj, *p1j) {
-                    lj.abs()
-                } else {
-                    rho.abs() * pj.abs() + p1j.abs()
-                };
-                gamma(6) * (pj.abs() + c * pf * leg_size)
+                let terms = gamma(6) * (pj.abs() + c * pf * (rho.abs() * pj.abs() + p1j.abs()));
+                leg_rounding(rho, *pj, *p1j, *lj).map_or(terms, |r| {
+                    terms.min(
+                        c * pf * r * (1.0 + gamma(3)) + gamma(6) * (pj.abs() + c * pf * lj.abs()),
+                    )
+                })
             };
             let coordinates = || pn.iter().zip(pn1.iter()).zip(leg.iter());
             err = coordinates().fold(err, |m, x| m.max(coordinate(x)));
