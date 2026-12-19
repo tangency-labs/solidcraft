@@ -1,0 +1,1 @@
+blend: a face made on a spline surface's parameter rectangle stores its natural sides as degree-one spline trims, not analytic UV lines, so stitching bounds them on the net (#18923)
