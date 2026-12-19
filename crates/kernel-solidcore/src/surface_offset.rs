@@ -71,6 +71,27 @@ mod tests {
         assert_eq!((near.face_count(), edges(&near)), (2, 7));
         let out = offset_surface(&near, &[0, 1], 2.0, 0.01).unwrap();
         assert_eq!((out.face_count(), edges(&out)), (2, 7));
+        // As the app evaluates a feature (each feature checked at its end, the steps' checks
+        // deferred) and as the rig does (each step checked), the kept offset passes the feature's
+        // end check too, and so does the two faces' own stitch; with checks off (where no end
+        // check runs) both build.
+        use crate::validation::{Validation, check_kept, validating};
+        let leg = |pts: [(f64, f64); 2]| {
+            let seg = Seg2::Line { a: Vec2::new(pts[0].0, pts[0].1), b: Vec2::new(pts[1].0, pts[1].1) };
+            crate::surfaces::extrude_sheet(&plane, &[vec![seg]], 0.0, 40.0).unwrap()
+        };
+        let (a, b) = (leg([pts[0], pts[1]]), leg([pts[1], pts[2]]));
+        for mode in [Validation::EachFeature, Validation::EachStep, Validation::Off] {
+            let (made, _) = validating(mode, || offset_surface(&near, &[0, 1], 2.0, 0.01));
+            let made = made.unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            let (sewn, _) = validating(mode, || crate::surfaces::stitch(&[&a, &b], 0.0));
+            let sewn = sewn.unwrap_or_else(|e| panic!("{mode:?}, the stitch: {e}"));
+            assert_eq!(sewn.face_count(), 2, "{mode:?}");
+            if mode != Validation::Off {
+                validating(mode, || check_kept(&made)).0.unwrap_or_else(|e| panic!("{mode:?}, the kept offset: {e}"));
+                validating(mode, || check_kept(&sewn)).0.unwrap_or_else(|e| panic!("{mode:?}, the kept stitch: {e}"));
+            }
+        }
     }
 
     /// Planes move exactly: a box's top 5 up is a 10 × 10 square at z = 15. Two faces across a
