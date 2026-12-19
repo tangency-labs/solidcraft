@@ -22,7 +22,7 @@ impl Interval {
     }
     /// The rounded `lo` and `hi` moved one step outward.
     fn out(lo: f64, hi: f64) -> Interval {
-        if lo.is_nan() || hi.is_nan() { Interval::ENTIRE } else { Interval { lo: lo.next_down(), hi: hi.next_up() } }
+        if lo.is_nan() || hi.is_nan() { Interval::ENTIRE } else { Interval { lo: solidcore_numerics::next_down(lo), hi: solidcore_numerics::next_up(hi) } }
     }
     /// The four rounded products or quotients of the bounds, moved outward.
     fn hull(c: [f64; 4]) -> Interval {
