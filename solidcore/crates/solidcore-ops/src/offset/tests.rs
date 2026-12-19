@@ -1496,10 +1496,13 @@ fn a_holes_wall_crossing_the_side_wall_at_a_shallow_angle_shells_to_its_closed_f
         let disc = 64.0 * PI - (64.0 * theta - (8.0 - u) * h);
         let solid = 60.0 * 40.0 * 25.0 - 25.0 * PI * 25.0 - 22.0 * (54.0 * 34.0 - disc);
         let expected = solid * s * s * s;
+        // (the lens is 4.8e-10 of the volume at s = 1 and 1.7e-10 at s = 1000: the bound
+        // sees it)
         let v = volume(&body);
         assert!(
-            rel(v, expected) < 1e-9,
-            "scale {s}: {v:.17} vs {expected:.17}"
+            rel(v, expected) < 1e-11,
+            "scale {s}: {v:.17} vs {expected:.17}, {:e} apart",
+            rel(v, expected)
         );
     }
 }
