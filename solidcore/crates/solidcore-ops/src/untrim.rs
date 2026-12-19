@@ -13,12 +13,13 @@
 //! calls and compares what they return; it computes nothing.
 
 use solidcore::curve::curve::Curve;
+use solidcore::error::native_failure;
 use solidcore::geom::extent1d::Extent1d;
 use solidcore::geom::tol::USE_DEFAULT;
 use solidcore::geom::vector3d::Point3;
 use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_surface_n_lib::p2::OrientType;
-use solidcore::surface::surface::SurfaceKind;
+use solidcore::surface::surface::{Surface, SurfaceKind};
 use solidcore::topology::brep::p2::{copy_source_ref, CopyNotifyState};
 use solidcore::topology::brep::p3::{
     brep_copy_mapped, delete_face, new_brep, with_kernel_callbacks, DeleteFaceOptions,
@@ -75,6 +76,21 @@ impl From<bool> for Outer {
             Self::Kept
         }
     }
+}
+
+/// The refusal of [`Outer::Full`] where the kernel cannot grow the face's surface past its span
+/// ([`closed_whole`] fails other than by a defect or a stop): `outer: true` still restores the
+/// span.
+pub const NOT_GROWN: &str =
+    "growing this face's surface to its full turn (outer: true restores its span)";
+
+/// [`closed_whole`]'s answer `r` for [`Outer::Full`]: the surface grown (or `None`, nothing
+/// grows), or, where the kernel cannot grow it, the refusal [`NOT_GROWN`] naming why; a defect
+/// of the port or a stop (`native_failure`'s) passes as the kernel's error.
+fn grown_or_refused(
+    r: solidcore::error::Result<Option<Surface>>,
+) -> solidcore::error::Result<std::result::Result<Option<Surface>, Error>> {
+    Ok(native_failure(r)?.ok_or(Error::Unsupported(NOT_GROWN)))
 }
 
 /// A rebuilt hole that did not close as one loop round one disc.
@@ -414,7 +430,10 @@ pub fn untrim_face(
         // asked the full boundary, a cylinder, cone, sphere or torus grown where it closes: the face on
         // the whole of the grown surface; else a copy of the surface over the span
         let whole = match outer {
-            Outer::Full => closed_whole(k, &surf, &span, w.tolerance())?,
+            Outer::Full => match grown_or_refused(closed_whole(k, &surf, &span, w.tolerance()))? {
+                Ok(grown) => grown,
+                Err(refused) => return Ok(Err(refused)),
+            },
             Outer::Kept | Outer::Span => None,
         };
         let (copy, bx) = match whole {

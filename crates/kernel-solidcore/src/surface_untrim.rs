@@ -415,6 +415,90 @@ mod tests {
         assert!(rel(measure(&full).unwrap().area, 800.0) < 1e-9);
     }
 
+    /// The edge of `b` along the cylinder's height (length 20) at angle `deg` on radius 10, half
+    /// way up.
+    fn has_seam_at(b: &Body, deg: f64) -> bool {
+        let r = deg.to_radians();
+        let at = Vec3::new(10.0 * r.det_cos(), 10.0 * r.det_sin(), 10.0);
+        b.edges(1e-3).unwrap().iter().any(|e| e.mid.dist(at) < 1e-6 && (e.length - 20.0).abs() < 1e-6)
+    }
+
+    /// A face whose angles run across its cylinder's seam: the side of the cylinder r 10, 20 high
+    /// (its seam on +x, angle 0), with a hole r 2 bored at angle 30° half way up, cut to x > 5:
+    /// angles −60°…60°, so its span crosses 0°. Untrimmed full, the cylinder closes round its axis:
+    /// all of it, 2π · 10 · 20 = 400π, and the full turn starts where the face's span starts, so
+    /// its seam is the cut at −60° (x = 5, y = −10 sin 60°), on the face's own boundary, clear of
+    /// the hole. Kept, the hole is rebuilt in the full face and takes away what it takes from the
+    /// span: the span's area (2π/3) · 10 · 20 = 400π/3 less the span with the hole kept. Each
+    /// result is one valid face on the same cylinder.
+    #[test]
+    fn a_face_across_the_seam_untrims_full_with_its_hole() {
+        let solid = crate::cylinder(Vec3::ZERO, Vec3::Z, 10.0, 20.0).unwrap();
+        let (c, s) = (30f64.to_radians().det_cos(), 30f64.to_radians().det_sin());
+        let bore = crate::cylinder(Vec3::new(0.0, 0.0, 10.0), Vec3::new(c, s, 0.0), 2.0, 15.0).unwrap();
+        let bored = crate::boolean(&solid, &bore, crate::BoolOp::Cut).unwrap().unwrap();
+        let on = Vec3::new(10.0 * c, -10.0 * s, 10.0);
+        let side = crate::copy_faces(&bored, &[on]).unwrap();
+        assert!(has_seam_at(&side, 0.0), "the cylinder's seam is at angle 0");
+        let tool = crate::SplitTool::Plane(Plane::from_normal(Vec3::new(5.0, 0.0, 0.0), Vec3::X).unwrap());
+        let piece = crate::trim(&side, &tool, on).unwrap();
+        assert_eq!((piece.face_count(), inner_loops(&piece)), (1, 1));
+        let span = untrim(&piece, 0, UntrimHoles::All, true, false).unwrap();
+        let span_area = measure(&span).unwrap().area;
+        assert!(rel(span_area, 400.0 * PI / 3.0) < 1e-3, "{span_area}"); // (measured on meshes)
+        let span_holed = measure(&untrim(&piece, 0, UntrimHoles::At(&[]), true, false).unwrap()).unwrap().area;
+        let full = untrim(&piece, 0, UntrimHoles::All, UntrimOuter::Full, false).unwrap();
+        let held = untrim(&piece, 0, UntrimHoles::At(&[]), UntrimOuter::Full, false).unwrap();
+        for (what, b, want, holes) in [("full", &full, 400.0 * PI, 0), ("full, hole kept", &held, 400.0 * PI - (span_area - span_holed), 1)] {
+            assert!(crate::validity(b).ok(), "{what}: {:?}", crate::validity(b));
+            assert_eq!((b.face_count(), inner_loops(b)), (1, holes), "{what}");
+            let m = measure(b).unwrap();
+            assert!(rel(m.area, want) < 1e-3, "{what}: {} vs {want}", m.area); // (measured on meshes)
+            assert!((m.bbox.min.x + 10.0).abs() < 1e-6 && (m.bbox.max.x - 10.0).abs() < 1e-6, "{what}: {:?}", m.bbox);
+            assert!(m.bbox.min.z.abs() < 1e-9 && (m.bbox.max.z - 20.0).abs() < 1e-9, "{what}: {:?}", m.bbox);
+            assert!(has_seam_at(b, -60.0), "{what}: its seam at the span's start");
+            assert!(matches!(
+                crate::face_surface(b, 0),
+                Some(crate::FaceSurface::Cylinder { radius, .. }) if (radius - 10.0).abs() < 1e-9
+            ));
+        }
+    }
+
+    /// A cylinder from another system's STEP, parametrised unlike ours: the step-conformance
+    /// cylinder (r 10, 30 high) with its surface's axis turned to −z and its angles counted from
+    /// +y (clockwise seen from above). Its side cut to y > 5 is the piece at angles −60°…60° of
+    /// that surface (a third: 600π/3 = 200π). Full, it is the whole side, 2π · 10 · 30 = 600π,
+    /// on the same cylinder, z 0…30.
+    #[test]
+    fn an_imported_cylinder_piece_untrims_full() {
+        let text = include_str!("../../../tests/step-conformance/cylinder.step");
+        let axis = "#44=DIRECTION('',(0.0,0.0,1.0));";
+        let from = "#45=DIRECTION('',(1.0,0.0,0.0));";
+        assert!(text.contains(axis) && text.contains(from));
+        let text = text.replace(axis, "#44=DIRECTION('',(0.0,0.0,-1.0));").replace(from, "#45=DIRECTION('',(0.0,1.0,0.0));");
+        let imported = crate::step_import(&text).unwrap();
+        let solid = &imported.bodies.first().unwrap().body;
+        assert!(rel(measure(solid).unwrap().volume, 3000.0 * PI) < 1e-3); // (measured on meshes)
+        let on = Vec3::new(0.0, 10.0, 15.0);
+        let side = crate::copy_faces(solid, &[on]).unwrap();
+        let tool = crate::SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 5.0, 0.0), Vec3::Y).unwrap());
+        let piece = crate::trim(&side, &tool, on).unwrap();
+        assert_eq!(piece.face_count(), 1);
+        let span = measure(&untrim(&piece, 0, UntrimHoles::All, true, false).unwrap()).unwrap().area;
+        assert!(rel(span, 200.0 * PI) < 1e-3, "{span}"); // (measured on meshes)
+        let full = untrim(&piece, 0, UntrimHoles::All, UntrimOuter::Full, false).unwrap();
+        assert!(crate::validity(&full).ok(), "{:?}", crate::validity(&full));
+        assert_eq!(full.face_count(), 1);
+        let m = measure(&full).unwrap();
+        assert!(rel(m.area, 600.0 * PI) < 1e-3, "{} vs {}", m.area, 600.0 * PI); // (measured on meshes)
+        assert!((m.bbox.min.y + 10.0).abs() < 1e-6 && (m.bbox.max.y - 10.0).abs() < 1e-6, "{:?}", m.bbox);
+        assert!(m.bbox.min.z.abs() < 1e-9 && (m.bbox.max.z - 30.0).abs() < 1e-9, "{:?}", m.bbox);
+        assert!(matches!(
+            crate::face_surface(&full, 0),
+            Some(crate::FaceSurface::Cylinder { radius, .. }) if (radius - 10.0).abs() < 1e-9
+        ));
+    }
+
     /// Points that are not finite and too many picks are refused, never panic.
     #[test]
     fn hostile_inputs_are_refused() {
