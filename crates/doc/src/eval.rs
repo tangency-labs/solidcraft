@@ -16730,7 +16730,7 @@ fn hole_on_surface_hit_by(
 
 /// Whether a copy's start `at` lies on a face of a bore hole `src` itself drilled: the floor, a step
 /// or the tip of an earlier copy, or of the hole, under the copy's spot ([`hole_on_surface_in`]
-/// found it by going along the axis through the bore's open mouth).
+/// found it; the caller asks only for a start found by going on along the axis).
 fn starts_on_own_bore(st: &ModelState, src: &Feature, at: Vec3, scope: &[String]) -> bool {
     let prefix = format!("F{}:", src.id);
     st.bodies
@@ -29845,9 +29845,17 @@ fn replay_planned(
                         // Only a start found by going on along the drilling direction from the spot
                         // counts: a copy whose spot lies in material below the bore's floor (a pattern
                         // that continues the hole down its own axis) is found by going back, and
-                        // starts on that floor.
+                        // starts on that floor. A copy whose spot lies inside an earlier bore of the
+                        // hole (a pattern along the axis with a spacing under the depth) is also kept
+                        // on the floor: the re-probed start is taken only when it is not behind the
+                        // spot, that is, when the spot is at or above the hole's entry face.
                         let at = if reprobe_own_bore && (at - moved_spot).dot(d) > own_bore_eps && starts_on_own_bore(st, src, at, hole_scope(src)) {
-                            inputs.before(sources, src).map_or(at, |before| hole_on_surface_in(before, moved_spot, d, hole_scope(src), from_inside))
+                            inputs
+                                .before(sources, src)
+                                .map(|before| hole_on_surface_in(before, moved_spot, d, hole_scope(src), from_inside))
+                                .ok()
+                                .filter(|first| (*first - moved_spot).dot(d) > -own_bore_eps)
+                                .unwrap_or(at)
                         } else {
                             at
                         };
