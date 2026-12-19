@@ -77,6 +77,7 @@ pub const DOCUMENTED: &[&str] = &[
     "document.inspect",
     "document.units",
     "drawing.export",
+    "drawing.parts_list.renumber",
     "drawing.print",
     "drawing.revision",
     "drawing.revision_table",
