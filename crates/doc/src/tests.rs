@@ -10155,7 +10155,7 @@ fn joint_value_param_cannot_be_edited_or_cleared_while_used() {
     doc.set_joint_value_param(77, 0, Some("slide")).unwrap();
     let e = doc.change_param("slide", "9 mm", None, None).unwrap_err().to_string();
     assert!(e.contains("value of joint `Slide 1`") && e.contains("drive the joint"), "{e}");
-    assert!(doc.set_param("slide", "9 mm").is_err());
+    assert!(doc.set_param("slide", "9 mm", None, None).is_err());
     joint_value_box(&mut doc, "slide");
     let e = doc.set_joint_value_param(77, 0, None).unwrap_err().to_string();
     assert!(e.contains("slide") && e.contains("used"), "{e}");
