@@ -3277,6 +3277,25 @@ fn a_coil_given_all_three_of_turns_height_and_pitch_must_agree() {
     assert!(s.doc.features.is_empty());
     run(&mut s, "solid.coil", coil("20"));
     run(&mut s, "solid.coil", coil("20 mm"));
+    // `height_measure` is read in any letter case, as `overall_height` reads it: the centre-line
+    // measure in capitals is still the one the check applies to.
+    let mut shouted = coil("30");
+    shouted["height_measure"] = json!("CENTER_LINE");
+    let e = s.execute("solid.coil", &shouted).unwrap_err().to_string();
+    assert!(e.contains("20 mm") && e.contains("30 mm"), "{e}");
+}
+
+/// In a design of centimetres a bare number is centimetres, as the feature builds it: pitch 5 is
+/// 5 cm, so 4 turns are 200 mm and a height of "200 mm" agrees, where "20 mm" does not.
+#[test]
+fn a_coil_given_all_three_reads_bare_lengths_in_the_design_units() {
+    let mut s = Session::default();
+    run(&mut s, "document.units", json!({"units": "cm"}));
+    let coil = |height: &str| json!({"diameter": 20, "revolutions": 4, "pitch": 5, "height": height, "section_size": 2});
+    run(&mut s, "solid.coil", coil("200 mm"));
+    let e = s.execute("solid.coil", &coil("20 mm")).unwrap_err().to_string();
+    assert!(e.contains("200 mm") && e.contains("20 mm"), "{e}");
+    assert_eq!(s.doc.features.len(), 1, "only the agreeing coil was made");
 }
 
 /// A 3 mm shelled basin (100 x 60 x 30, open top) with a fall lofted from its whole outline
