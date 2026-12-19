@@ -831,6 +831,41 @@ impl JsonSchema for StringList {
     }
 }
 
+/// One upstream feature reference (id or name) or a list of them, at most 10 000.
+/// `MIN_ONE` requires at least one entry when the key is given.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FeatureRefList<const MIN_ONE: bool = false>(pub Vec<Value>);
+
+impl<'de, const MIN_ONE: bool> Deserialize<'de> for FeatureRefList<MIN_ONE> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let is_ref = |v: &Value| v.as_u64().is_some() || v.is_string();
+        let fail = || D::Error::custom("must be a feature id/name or a list of feature ids or names");
+        match Value::deserialize(d)? {
+            v if is_ref(&v) => Ok(FeatureRefList(vec![v])),
+            Value::Array(a) if a.len() > 10_000 => Err(D::Error::custom("must have at most 10000 items")),
+            Value::Array(a) if MIN_ONE && a.is_empty() => Err(D::Error::custom("must list at least one feature")),
+            Value::Array(a) if a.iter().all(is_ref) => Ok(FeatureRefList(a)),
+            _ => Err(fail()),
+        }
+    }
+}
+
+impl<const MIN_ONE: bool> JsonSchema for FeatureRefList<MIN_ONE> {
+    fn schema_name() -> Cow<'static, str> {
+        if MIN_ONE { "FeatureRefListNonEmpty" } else { "FeatureRefList" }.into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        let item = json!({"description": "A feature by id (a whole number) or by name.", "type": ["integer", "string"], "minimum": 0});
+        json_schema!({
+            "description": "Upstream feature(s), by id or name, whose live created bodies are dynamically selected.",
+            "anyOf": [
+                item,
+                {"type": "array", "items": item, "minItems": usize::from(MIN_ONE), "maxItems": 10000}
+            ]
+        })
+    }
+}
+
 /// A sweep's path (#16168): curve ids of the path's sketch, or `{"sketch", "curve"}` entries for
 /// curves of other sketches. Accepted exactly when the handler reads it; kept as the raw values.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -1478,7 +1513,7 @@ impl JsonSchema for ProfilesParam {
             "not": {"items": {"type": "object", "required": ["point"]}}
         });
         json_schema!({
-            "description": "Which sketch profiles to use: \"all\" (the default, any case), an index, or a list of indices, of {\"point\": [x, y]} inside a profile, or of curve selections (a list of curve ids, {\"curves\": [ids]} or {\"loops\": [...]}), or a list mixing those picks, read with the feature's sketch. Picks by index or point are stored by the curves around the profile.",
+            "description": "Which sketch profiles to use: \"all\" (every drawn profile, drawn holes filled, letters keeping their counters; any case), an index, or a list of indices, of {\"point\": [x, y]} inside a profile, or of curve selections (a list of curve ids, {\"curves\": [ids]} or {\"loops\": [...]}), or a list mixing those picks, read with the feature's sketch. Picks by index or point are stored by the curves around the profile. Left out, a solid feature takes every drawn profile, a loop inside another its hole, projected edges neither adding nor cutting; where the sketch has such a loop that is usually saved as {\"type\": \"drawn_material\"}, worked out again on every rebuild (a sketch past the size the nesting is worked out within saves \"all\", and whole faces a projection outlines keep their face pick).",
             "anyOf": [
                 {"type": "string", "pattern": "^[Aa][Ll][Ll]$"},
                 index.clone(),
@@ -1490,6 +1525,7 @@ impl JsonSchema for ProfilesParam {
                     "description": "Internal selections written by the app.",
                     "anyOf": [
                         {"type": "object", "properties": {"type": {"enum": ["whole_boundaries"]}}, "required": ["type"]},
+                        {"type": "object", "properties": {"type": {"enum": ["drawn_material"]}}, "required": ["type"], "additionalProperties": false},
                         {"type": "object", "properties": {"type": {"enum": ["text_regions"]}, "links": associations}, "required": ["type", "links"]},
                         {"type": "object", "properties": {"type": {"enum": ["linked_faces"]}, "links": associations}, "required": ["type", "links"]},
                         {
@@ -1508,7 +1544,7 @@ impl JsonSchema for ProfilesParam {
                         },
                         {
                             "type": "object", "properties": {"offset_boundaries": associations}, "required": ["offset_boundaries"],
-                            "not": {"properties": {"type": {"enum": ["whole_boundaries"]}}, "required": ["type"]}
+                            "not": {"properties": {"type": {"enum": ["whole_boundaries", "drawn_material"]}}, "required": ["type"]}
                         },
                         {
                             "type": "object", "properties": {"type": {"enum": ["offset_boundaries"]}, "associations": associations},

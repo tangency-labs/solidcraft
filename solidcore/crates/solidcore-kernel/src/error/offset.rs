@@ -380,7 +380,8 @@ pub enum OffsetFailure {
         distance: f64,
         /// The largest wall that works.
         largest: f64,
-        /// A point of the face where the offset is proved to fold, where the proof gives one.
+        /// The point of the face where it curves with the radius `largest` (the offset folds
+        /// there), where the search gives one.
         at: Option<[f64; 3]>,
     },
     /// A followed blend handed to a step of the face move has no blend face or no rail though

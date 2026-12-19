@@ -2698,6 +2698,49 @@ fn surface_extend_editor_keeps_a_fixed_plane_in_a_placed_component() {
     assert_eq!(shown(&mut h), before, "OK without a change moved the placed component's extension");
 }
 
+/// Edit Feature, with the root active, of a Surface Extend made from the root on a sheet in a
+/// component moved 50 mm along x (#32918): the sheet (x 0...40 in its part, shown at 50...90) is
+/// extended up to a fixed plane or a root block's face at x = 100. The edge and the plane are kept
+/// in the sheet's frame and the face's point in the block's; the window gives them back where
+/// they are shown, so OK without a change leaves the extension where it was.
+#[test]
+fn surface_extend_editor_from_the_root_keeps_its_picks_on_a_moved_sheet() {
+    for target in ["plane", "face"] {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+        h.app.run("surface.offset", json!({"faces": [[20, 15, 20]], "body": "Block", "distance": 5, "body_name": "Sheet"})).unwrap();
+        let occurrence = h.app.session.doc.occurrences.last().map(|o| o.id).unwrap_or_default();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": occurrence, "translate": [50, 0, 0]})).unwrap();
+        h.app.run("solid.box", json!({"length": 5, "width": 40, "height": 20, "corner": [100, -5, 15], "body_name": "Stop"})).unwrap();
+        let up_to = if target == "plane" {
+            json!({"origin": [100.0, 0.0, 0.0], "normal": [1.0, 0.0, 0.0]})
+        } else {
+            json!({"body": "Stop", "point": [100, 15, 25]})
+        };
+        let id = h.app.run("surface.extend", json!({"body": "Sheet", "edges": [[90, 15, 25]], "up_to": up_to})).unwrap()["feature"].as_u64().unwrap();
+        let shown = |h: &mut Harness| {
+            let measured = h.app.run("inspect.measure", json!({})).unwrap();
+            measured["bodies"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| format!("{} {} {}", b["name"], b["kernel"]["faces"], b["area_mm2"].as_f64().unwrap().round()))
+                .collect::<Vec<_>>()
+        };
+        let before = shown(&mut h);
+        assert!(before.iter().any(|b| b.starts_with("\"Sheet\"") && b.ends_with(" 1500")), "{target}: 50 x 30: {before:?}");
+        h.app.edit_feature(id);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_or_else(|e| panic!("{target}: edit extend: {e}"));
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        for (name, sent) in commands {
+            h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("{target}: {name} {sent}: {e:?}"));
+        }
+        assert_eq!(shown(&mut h), before, "{target}: OK without a change moved the extension");
+    }
+}
+
 /// Edit Feature of a Draft in a turned component sends its pull direction in the same world
 /// frame as its fixed neutral plane, so OK without a change keeps the faces and areas.
 #[test]
@@ -3164,6 +3207,145 @@ fn draft_uses_the_picked_solid_beside_a_hidden_overlapping_mesh() {
     ));
 }
 
+/// Reopening a Parting Draft keeps what it was made with: a plane given by its origin and normal
+/// (inside the body, on no face) stays the plane, and a Keep undrafted wall that an upstream
+/// edit moved is still kept, found by its name rather than its old point. Changing only the
+/// angle then rebuilds.
+#[test]
+fn a_reopened_parting_draft_keeps_its_explicit_plane_and_moved_kept_wall() {
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [-20, -15, -10], "body_name": "Part"})).unwrap();
+    let block = h.app.session.doc.features.last().unwrap().id;
+    let plane = json!({"origin": [0, 0, 0], "normal": [0, 0, 1]});
+    h.app.run("solid.parting_draft", json!({"plane": plane, "angle": 3, "exclude": [[20, 0, 0]]})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    // The +X wall moves from x = 20 to x = 24: its old point is now inside the block.
+    h.app.run("timeline.edit", json!({"feature": block, "set": {"length": "48"}})).unwrap();
+    let mut d = for_feature(&h.app, id, None).unwrap();
+    assert_eq!(d.inputs[2].items.len(), 1, "the moved wall is still kept: {:?}", d.inputs[2].items);
+    if let Kind::PartingDraft { angle, .. } = &mut d.kind {
+        *angle = "5 deg".into();
+    }
+    let commands = apply_commands(&h.app, &d).unwrap();
+    let (command, params) = &commands[0];
+    let sent = &params["params"]["plane"];
+    assert!(sent.get("origin").is_some(), "the explicit plane is sent as it was: {params}");
+    h.app.run(command, params.clone()).unwrap();
+    assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()));
+}
+
+/// With several bodies, a planar face selected before starting Parting Draft is the parting
+/// plane, and its body is the body to draft.
+#[test]
+fn a_selected_face_is_the_parting_plane_when_there_are_several_bodies() {
+    use solidcraft_engine::doc::naming;
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "A"})).unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "body_name": "B"})).unwrap();
+    let state = h.app.session.model.state();
+    let a = state.body("A").unwrap();
+    let point = Vec3::new(10.0, 10.0, 0.0);
+    let name = naming::face_name_at_body(a, point).unwrap();
+    let (index, _) = naming::face_on_body(a, &name, point).unwrap();
+    h.app.session.selection = vec![Sel::Face { body: "A".into(), index, point }];
+    let d = Dialog::for_command(&h.app, "solid.parting_draft").unwrap();
+    assert!(matches!(d.inputs[0].items.as_slice(), [Sel::Face { .. }]), "{:?}", d.inputs[0].items);
+    assert_eq!(d.inputs[1].items, vec![Sel::Body { name: "A".into() }]);
+}
+
+/// A face picked on a body, by a point on it.
+fn face_pick(h: &Harness, body: &str, point: Vec3) -> Sel {
+    use solidcraft_engine::doc::naming;
+    let state = h.app.session.model.state();
+    let b = state.body(body).unwrap();
+    let name = naming::face_name_at_body(b, point).unwrap();
+    let (index, _) = naming::face_on_body(b, &name, point).unwrap();
+    Sel::Face { body: body.into(), index, point }
+}
+
+/// Parting Draft's dialog: a preselected curved face isn't taken as the parting plane; a kept
+/// face of another body is refused; a reopened explicit plane shows as a fixed plane and decides
+/// whether Split has two sides; and the design's XY in a moved component is the one shown.
+#[test]
+fn parting_draft_dialog_planes_and_kept_faces() {
+    // a cylinder's side, preselected, is not a parting plane
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 5, "height": 10, "base": [0, 0, 0], "axis": "Z", "body_name": "Post"})).unwrap();
+    h.app.session.selection = vec![face_pick(&h, "Post", Vec3::new(5.0, 0.0, 5.0))];
+    let d = Dialog::for_command(&h.app, "solid.parting_draft").unwrap();
+    assert!(d.inputs[0].items.is_empty(), "{:?}", d.inputs[0].items);
+
+    // a kept face of the body touching the drafted one is refused, not applied to it
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "A"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [20, 0, 0], "body_name": "B"})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.parting_draft").unwrap();
+    d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    d.inputs[1].items = vec![Sel::Body { name: "A".into() }];
+    d.inputs[2].items = vec![face_pick(&h, "B", Vec3::new(20.0, 10.0, 5.0))];
+    let e = apply_commands(&h.app, &d).unwrap_err();
+    assert!(e.contains("Keep undrafted"), "{e}");
+
+    // reopened with its explicit plane on the bottom face: a fixed plane, and one side only
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 30, "corner": [0, 0, 0], "body_name": "Part"})).unwrap();
+    h.app.run("solid.parting_draft", json!({"plane": {"origin": [10, 10, 0], "normal": [0, 0, 1]}, "angle": 3})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let d = for_feature(&h.app, id, None).unwrap();
+    assert!(d.extra.contains_key("plane") && d.inputs[0].items.is_empty());
+    let text = pick_text(&d, &h.app.session, h.app.preferences.origin_plane_names, 0, &d.inputs[0], None, false);
+    assert!(!text.prompt.to_lowercase().contains("axis"), "{}", text.prompt);
+    assert!(crate::dialogs::parting_draft_flat_back(&h.app, &d.inputs, d.extra.get("plane"), d.editing.map(|(id, _)| id)));
+
+    // the design's XY picked in a component moved 10 up parts at world z = 0 (local z = -10)
+    let mut h = Harness::new();
+    let part = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 30, "corner": [-10, -10, -15], "body_name": "Box"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 0, 10]})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.parting_draft").unwrap();
+    d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    if let Kind::PartingDraft { split, .. } = &mut d.kind {
+        *split = true;
+    }
+    let commands = apply_commands(&h.app, &d).unwrap();
+    let (command, params) = &commands[0];
+    h.app.run(command, params.clone()).unwrap();
+    let state = h.app.session.model.state();
+    let low = state.body("Box (pos)").unwrap().body.exact_bounds().unwrap().min.z;
+    assert!((low + 10.0).abs() < 1e-6, "the pos side starts at {low}, want local -10");
+
+    // Split is offered where the command would split: the design's XY picked with the moved
+    // component active crosses its block (0 to 30 locally, moved 10 down) at local z = 10,
+    // though the component's own XY lies on the block's bottom
+    let mut h = Harness::new();
+    let part = h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 30, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 0, -10]})).unwrap();
+    let mut d = Dialog::for_command(&h.app, "solid.parting_draft").unwrap();
+    d.inputs[0].items = vec![Sel::Plane { name: "XY".into(), feature: None }];
+    assert!(!crate::dialogs::parting_draft_flat_back(&h.app, &d.inputs, d.extra.get("plane"), d.editing.map(|(id, _)| id)));
+    // the row keeps the answer for the picks it was worked out for, and works it out again when
+    // they change: a saved plane at the block's own bottom only touches it
+    let cache = std::cell::RefCell::new(None);
+    assert!(!crate::dialogs::parting_draft_flat_back_kept(&h.app, &cache, &d.inputs, None, None));
+    assert!(!crate::dialogs::parting_draft_flat_back_kept(&h.app, &cache, &d.inputs, None, None));
+    // a saved explicit plane is where the view shows it: the block's bottom is 10 below XY
+    let bottom = json!({"origin": [0, 0, -10], "normal": [0, 0, 1]});
+    assert!(crate::dialogs::parting_draft_flat_back_kept(&h.app, &cache, &d.inputs, Some(&bottom), None));
+    // and the design's XY saved as an explicit plane (local z = 10) crosses it, though read in the
+    // block's own frame it would lie on the block's bottom
+    let middle = json!({"origin": [0, 0, 0], "normal": [0, 0, 1]});
+    assert!(!crate::dialogs::parting_draft_flat_back_kept(&h.app, &cache, &d.inputs, Some(&middle), None));
+    // A placement move without capturing it works the answer out again, with the same picks and
+    // saved plane: once one move is pending, a second (which leaves the count of pending moves
+    // as it was) carries the block's bottom off the plane at z = 0.
+    h.app.run("occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 0, 10], "capture": false})).unwrap();
+    let floor = json!({"origin": [0, 0, 0], "normal": [0, 0, 1]});
+    assert!(crate::dialogs::parting_draft_flat_back_kept(&h.app, &cache, &d.inputs, Some(&floor), None), "the bottom lies on z = 0");
+    h.app.run("occurrence.move", json!({"occurrence": part["occurrence"], "translate": [0, 0, 5], "capture": false})).unwrap();
+    assert!(!crate::dialogs::parting_draft_flat_back_kept(&h.app, &cache, &d.inputs, Some(&floor), None), "moved off it");
+}
+
 /// The Offset Face dialog sends the body clicked where two bodies touch flush, so that body moves.
 #[test]
 fn offset_face_dialog_moves_the_body_clicked_where_two_bodies_touch_flush() {
@@ -3508,7 +3690,7 @@ fn picked_geometry_list_resolves_only_visible_labels() {
                 clearable: true,
                 expanded: Some(expanded),
                 chain: None,
-                listed: expanded.then_some(PickList { count, label: &label, missing: 0, lit: None, turn: None }),
+                listed: expanded.then_some(PickList { count, label: &label, detail: None, tone: None, missing: 0, lit: None, turn: None }),
             };
             crate::tool_form::render(ui, [Field::accessory("test_pick", Accessory::GeometryPick(&pick, &mut outcome))]);
         });
@@ -6321,6 +6503,29 @@ fn reverse_normal_and_thicken_show_the_surface_normal_as_an_arrow() {
     assert_eq!(dirs(&h, &reverse), [-1], "the arrow shows the way the face will point");
     h.app.run("surface.reverse_normal", json!({"body": "Sheet"})).unwrap();
     assert_eq!(dirs(&h, &Dialog::for_command(&h.app, "surface.reverse_normal").unwrap()), [1]);
+}
+
+/// #32410: Reverse Normal and Thicken show normal arrows on curved face picks too, even when the
+/// picked point lies on the display mesh slightly off the exact curved surface.
+#[test]
+fn reverse_normal_shows_the_surface_normal_on_a_curved_face_pick() {
+    let mut h = Harness::new();
+    h.app.run("solid.cylinder", json!({"radius": 10, "height": 20, "name": "Cyl", "body_name": "Cyl"})).unwrap();
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let cyl = st.body("Cyl").unwrap();
+    let side = (0..cyl.body.face_count())
+        .find(|&i| cyl.body.face_normal_at(i, Vec3::new(10.0, 0.0, 10.0)).ok().flatten().is_some_and(|n| n.x > 0.9))
+        .expect("cylindrical side face");
+    // A point slightly off the exact radius (simulating a display-mesh triangle chord hit on a curved face).
+    let mesh_hit = Vec3::new(9.95, 0.0, 10.0);
+    assert!(cyl.body.face_normal_at(side, mesh_hit).unwrap().is_none(), "raw display-mesh hit sits outside kernel tolerance");
+    let mut reverse = Dialog::for_command(&h.app, "surface.reverse_normal").unwrap();
+    reverse.inputs[0].items = vec![Sel::Face { body: "Cyl".into(), index: side, point: mesh_hit }];
+    let arrows = crate::canvas::normal_arrows(&h.app, &reverse);
+    assert_eq!(arrows.len(), 1, "expected one reversed normal arrow on the curved face, got {arrows:?}");
+    let (origin, dir) = arrows[0];
+    assert!((origin.x - 10.0).abs() < 1e-4 && (origin.z - 10.0).abs() < 1e-4, "projected onto exact surface: {origin:?}");
+    assert!(dir.x < -0.99 && dir.y.abs() < 1e-4 && dir.z.abs() < 1e-4, "reversed radial normal: {dir:?}");
 }
 
 /// A Box's Target Bodies: empty, it is All; the bodies picked there are the ones its Cut cuts,
