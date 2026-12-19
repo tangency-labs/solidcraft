@@ -9136,6 +9136,53 @@ fn a_drag_on_the_line_of_an_unselected_section_takes_it_and_moves_the_whole_cut(
     assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
 }
 
+/// The real-use case (#32740): a plate's top view at 1:1 with holes along a level cut, a right view,
+/// and a detail of the section. A drag on the cut line where it crosses the plate, clear of every
+/// hole, takes the section and moves its whole line, as on the plain plate above.
+#[test]
+fn a_drag_on_a_level_cut_across_a_holed_plate_moves_the_whole_cut() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1600, "height": 900}));
+    h.app.run("solid.box", json!({"length": 160, "width": 100, "height": 12, "body_name": "Plate"})).unwrap();
+    h.app
+        .run("solid.cylinder", json!({"diameter": 50, "height": 30, "base": [80, 50, 12], "axis": "Z", "operation": "join", "targets": ["Plate"]}))
+        .unwrap();
+    h.app
+        .run("solid.cylinder", json!({"diameter": 30, "height": 60, "base": [80, 50, -5], "axis": "Z", "operation": "cut", "targets": ["Plate"]}))
+        .unwrap();
+    for [x, y] in [[12, 12], [148, 12], [12, 88], [148, 88], [40, 50], [120, 50]] {
+        let hole = json!({"radius": 3, "height": 20, "base": [x, y, -4], "axis": "Z", "operation": "cut", "targets": ["Plate"]});
+        h.app.run("solid.cylinder", hole).unwrap();
+    }
+    h.app.run("drawing.create", json!({})).unwrap();
+    let top = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "view": "top", "scale": "1:1", "position_mm": [120, 205]})).unwrap();
+    let top = top["view"].as_str().unwrap().to_owned();
+    h.app.run("drawing.view.projected", json!({"parent": top, "side": "right"})).unwrap();
+    let line = json!({"kind": "full", "points": [[-10.0, 50.0], [170.0, 50.0]], "arrows": "left"});
+    let made = h.app.run("drawing.view.section", json!({"parent": top, "line": line})).unwrap();
+    let section_id = made["view"].as_str().unwrap().to_owned();
+    let section = solidcraft_engine::doc::ids::decode(&section_id).unwrap();
+    let detail = json!({"parent": section_id, "boundary": {"circle": {"centre": [55, 12], "radius": 8}}, "scale": "3:1", "place": {"at": [330, 80]}});
+    h.app.run("drawing.view.detail", detail).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    h.app.session.selection.clear();
+    h.frames(2);
+    let (_, letter, place) = section_kept(&h, section);
+    let undo = h.app.session.undo.len();
+    // On the line 20 mm in from the plate's left edge (x 40 on the sheet), dragged 10 mm down.
+    h.step(&json!({"drag": [on_screen(60.0, 205.0), on_screen(60.0, 195.0)], "steps": 30})).unwrap();
+    settle(&mut h);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap().id;
+    assert_eq!(h.app.session.selection, vec![Sel::Drawing { drawing, object: section }], "the section is taken");
+    let now = cut_now(&mut h, section).points_mm();
+    assert!(now.iter().all(|p| (p.y - 195.0).abs() < 0.05), "the whole cut moved down 10 mm: {now:?}");
+    let (_, letter_now, place_now) = section_kept(&h, section);
+    assert_eq!((letter_now, place_now), (letter, place), "letter and place kept");
+    assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step");
+}
+
 /// A selected section's cutting line's end goes where it is dragged (#32740, Q4): one
 /// `drawing.view.edit`, one undo step, the section keeping its letter and its place; Undo puts the
 /// line back.

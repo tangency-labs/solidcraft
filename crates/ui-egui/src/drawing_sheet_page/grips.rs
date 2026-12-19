@@ -87,6 +87,17 @@ pub(super) enum Live {
     Symbol(Drag<symbol_grips::Placed>),
 }
 
+impl Live {
+    /// Counts the drag from the session's `revision`.
+    fn restart_at(&mut self, revision: u64) {
+        match self {
+            Self::Cut(drag) => drag.revision = revision,
+            Self::Region(drag) => drag.revision = revision,
+            Self::Symbol(drag) => drag.revision = revision,
+        }
+    }
+}
+
 /// The grips shown, of the record selected alone.
 #[derive(Clone, Debug, PartialEq)]
 enum Shown {
@@ -171,9 +182,12 @@ pub(super) fn owns(app: &SolveApp, response: &egui::Response, at: OnScreen, shee
 /// selected selects that section first. `placed_under`: something placed on the sheet that drags by
 /// itself is under the press, and takes a press its grip yields ([`GripSet::yields`]).
 pub(super) fn start(app: &mut SolveApp, response: &egui::Response, at: OnScreen, sheet: Sheet, placed_under: bool) -> Option<Live> {
-    let (select, live) = taken(app, response, at, sheet, placed_under)?;
+    let (select, mut live) = taken(app, response, at, sheet, placed_under)?;
     if let Some(object) = select {
         crate::viewport::select(app, Some(Sel::Drawing { drawing: sheet.drawing.id, object }), false, false);
+        // Selecting runs a command, which moves the session on: the drag starts from there, or
+        // [`follow`] would take it for a stale one and end it before it moved.
+        live.restart_at(app.session.revision);
     }
     Some(live)
 }
