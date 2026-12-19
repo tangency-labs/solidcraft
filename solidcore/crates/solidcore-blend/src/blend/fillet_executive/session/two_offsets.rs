@@ -11,17 +11,24 @@
 //!
 //! Deviations: explicit generator descriptors replace cross-section type codes.
 //! List sizes and live edges are checked before changing session state. A knife edge's
-//! chamfer of equal distances has no wedge for its definition: it is the linear section on the
-//! ball of radius the distance (#2793's rig cases). No recursion.
+//! chamfer of distances has no wedge for its definition: it is the linear section on the
+//! offsets whose feet are those distances along the faces' curves from the edge
+//! ([`crate::blend::chamfer_section::knife`]); or, for designs saved before, the linear
+//! section on the ball of radius the distance (#2793,
+//! `FilletSession::set_chamfers_as_before`). No recursion.
 
 use super::{FilletBody, FilletObject, FilletSession, FilletSurfaceGenerator};
 use crate::blend::blend_refusal::{chains_among, setback_below_resolution, BlendRefusal};
 use crate::blend::chamfer_section;
 use crate::blend::chamfer_side::{narrowest_wedge_station, widest_wedge_bound};
 use crate::blend::fillet_executive::p2::FilletParametersAccess;
+use crate::blend::fillet_geom::p1::{FilStatus, FilletErrorType};
 use crate::blend::fillet_solver::p5::is_knife_edge;
+use crate::geom::tol::zone_tol3d;
 use crate::geom::vector3d::{Point3, Vec3};
+use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::math::det;
+use crate::query::face::p1::{point_3d_classify, Point3dClassifyOptions};
 use crate::surface::implicit::{AnalyticSupport, Implicit};
 use crate::surface::procedural_blend::chamfer::{ChamferDefinition, ChamferSize};
 use crate::surface::surface::SurfaceKind;
@@ -173,10 +180,157 @@ fn section_bends(
         // towards the other face: the part of its direction square to this one
         let toward = (other.binormal - along * other.binormal.dot(along)).unitize()?;
         let (c1, c2) = (along.dot(p.d1), along.dot(p.d2));
-        let convex = p.k1 * c1 * c1 + p.k2 * c2 * c2;
+        // a sphere bends alike every way, by its mean curvature: its two principal ones are apart
+        // by the root of a difference that is nothing but rounding, 1e-8 of them, other at each
+        // edge of a rim, which the offsets magnify past what its edges may differ by
+        let convex = match symmetry(b, u)? {
+            Some(Symmetry::Sphere { .. }) => p.mean,
+            _ => p.k1 * c1 * c1 + p.k2 * c2 * c2,
+        };
         *slot = -convex * p.normal.dot(toward);
     }
     Ok(Some(bends))
+}
+
+/// How far each face of the knife edge with edge uses `u0`, `u1` bends towards the other in the
+/// section square to the edge at parameter `t`, as [`section_bends`] for an edge with a wedge.
+/// At a knife edge the faces leave the edge along one direction and share a normal line, so
+/// the other face lies along that line, on the side the faces part to: the side the other face
+/// bends to more. `None` where a face has no curvature there (a pole), or the faces bend alike
+/// there (they do not part to second order). With them, each face's unit direction towards the
+/// other, along that line.
+fn knife_bends(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    u0: EdgeuseId,
+    u1: EdgeuseId,
+    t: f64,
+) -> Result<Option<([f64; 2], [Vec3; 2])>> {
+    let o = BinormalOptions::default();
+    let mut normal = None;
+    // each face's curvature in the section towards the first face's normal
+    let mut towards = [0.0; 2];
+    for (slot, u) in towards.iter_mut().zip([u0, u1]) {
+        let e = evaluate_binormal(k, b, u, t, false, &o)?;
+        let face = eu1::face(b, u)?.ok_or_else(|| {
+            SolidError::invalid_input(
+                "blend::fillet_executive::session::knife_bends",
+                "an edge use bounds no face",
+            )
+        })?;
+        let Some(p) = crate::query::continuity::principal_curvatures(k, b, face, e.point)? else {
+            return Ok(None);
+        };
+        let n = *normal.get_or_insert(p.normal);
+        let along = e.binormal.unitize()?;
+        let (c1, c2) = (along.dot(p.d1), along.dot(p.d2));
+        let convex = match symmetry(b, u)? {
+            Some(Symmetry::Sphere { .. }) => p.mean,
+            _ => p.k1 * c1 * c1 + p.k2 * c2 * c2,
+        };
+        *slot = -convex * p.normal.dot(n);
+    }
+    let [k0, k1] = towards;
+    // the second face rises off the first by (k1 - k0) s^2 / 2 along `n`: the side it lies on
+    let parting = k1 - k0;
+    if !(parting.is_finite() && parting.abs() > chamfer_section::STRAIGHT) {
+        return Ok(None);
+    }
+    let side = parting.signum();
+    let Some(n) = normal else {
+        return Ok(None);
+    };
+    let n = n.unitize()?;
+    Ok(Some(([side * k0, -side * k1], [n * side, n * -side])))
+}
+
+/// The face of edge use `own` where it holds the point the arc length `along` from the edge on
+/// the circle it bends in by `bend` ([`section_bends`]), in the section square to the edge at
+/// parameter `t`: `None` where the face ends before that point. `other` is the edge use of the
+/// other face.
+fn face_reaches(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    [own, other]: [EdgeuseId; 2],
+    t: f64,
+    bend: f64,
+    along: f64,
+) -> Result<Option<crate::topology::FaceId>> {
+    let o = BinormalOptions::default();
+    let into = evaluate_binormal(k, b, own, t, false, &o)?
+        .binormal
+        .unitize()?;
+    let across = evaluate_binormal(k, b, other, t, false, &o)?.binormal;
+    let toward = (across - into * across.dot(into)).unitize()?;
+    face_holds(k, b, own, t, toward, bend, along)
+}
+
+/// [`face_reaches`] with the unit direction `toward` the other face given: at a knife edge the
+/// faces leave the edge along one direction, and it is along their normal ([`knife_bends`]).
+fn face_holds(
+    k: &Kernel,
+    b: &mut crate::Brep,
+    own: EdgeuseId,
+    t: f64,
+    toward: Vec3,
+    bend: f64,
+    along: f64,
+) -> Result<Option<crate::topology::FaceId>> {
+    let Some(face) = eu1::face(b, own)? else {
+        return Ok(None);
+    };
+    let e = evaluate_binormal(k, b, own, t, false, &BinormalOptions::default())?;
+    let into = e.binormal.unitize()?;
+    let [x, y] = chamfer_section::point_along(bend, along);
+    let point = e.point + into * x + toward * y;
+    let zone = zone_tol3d(k, b.face(face)?.tolerance);
+    let mut class = PointClassification::new(zone);
+    point_3d_classify(
+        k,
+        b,
+        face,
+        point,
+        zone,
+        true,
+        &mut class,
+        Point3dClassifyOptions::default(),
+    )?;
+    Ok(matches!(
+        class.point_class(),
+        PointClassType::Face | PointClassType::Edge | PointClassType::Vertex
+    )
+    .then_some(face))
+}
+
+/// Whether the section across edge `id`, between the faces of its edge uses `u0`, `u1`, is
+/// exactly a circle or a line on each face and the same all along it ([`exact_section`], from
+/// the faces' kinds, at the edge's middle over its span).
+fn section_is_exact(
+    k: &Kernel,
+    target: &mut crate::Brep,
+    id: EdgeId,
+    u0: EdgeuseId,
+    u1: EdgeuseId,
+) -> Result<bool> {
+    let (Some(a), Some(b)) = (symmetry(target, u0)?, symmetry(target, u1)?) else {
+        return Ok(false);
+    };
+    let interval = target.edge(id)?.interval;
+    let tol = target.tolerance();
+    let o = BinormalOptions::default();
+    let mut point =
+        |t: f64| -> Result<Point3> { Ok(evaluate_binormal(k, target, u0, t, false, &o)?.point) };
+    let (start, at, end) = (
+        point(interval.evaluate(0.0))?,
+        point(interval.evaluate(0.5))?,
+        point(interval.evaluate(1.0))?,
+    );
+    // the edge's span: a closed edge's ends meet, so its middle too
+    let span = (end - start)
+        .length()
+        .max((at - start).length())
+        .max((end - at).length());
+    Ok(exact_section([a, b], at, span, tol))
 }
 
 /// A face's surface by the motions that carry it onto itself, which decide whether its section
@@ -524,7 +678,7 @@ impl FilletSession<'_> {
         second: &[f64],
         generators: &[FilletSurfaceGenerator],
     ) -> Result<()> {
-        self.prepare_two_offsets(k, edges, first, second, generators, &[])
+        self.prepare_two_offsets(k, edges, first, second, generators, &[], &[])
     }
 
     fn prepare_two_offsets(
@@ -535,6 +689,7 @@ impl FilletSession<'_> {
         second: &[f64],
         generators: &[FilletSurfaceGenerator],
         chamfers: &[Option<ChamferDefinition>],
+        on_curves: &[bool],
     ) -> Result<()> {
         check_lists(
             OP,
@@ -583,7 +738,7 @@ impl FilletSession<'_> {
             let r1 = value(OP, first, index)?;
             let angle = 20.0 * (crate::math::PI / 180.0);
             let solver = if chamfer
-                .and_then(ChamferDefinition::constant_setback)
+                .and_then(ChamferDefinition::station_setbacks)
                 .is_some()
             {
                 // The constant-distance solver seeds a radius of chord / sqrt(2).
@@ -620,6 +775,8 @@ impl FilletSession<'_> {
                     }
                 }
                 retained.base_mut().chamfer = Some(definition);
+                retained.base_mut().chamfer_on_curves =
+                    on_curves.get(index).copied().unwrap_or(false);
                 self.prepare_closed_chamfer_supports(k, id, solver)?;
             }
             self.load_solver(k, solver)?;
@@ -629,11 +786,84 @@ impl FilletSession<'_> {
             };
             self.set_solver_generator(solver, generator)?;
             if value(OP, generators, index)? == FilletSurfaceGenerator::Conic {
-                self.check_conic_room(k, id, solver, r1)?;
+                self.check_conic_room(k, id, solver, r1.abs())?;
             }
         }
         self.executive.initialized = true;
         Ok(())
+    }
+
+    /// The refusal of a chamfer of `edge` that `face` beside it is in the way of.
+    fn larger_than_face(&mut self, edge: EdgeId, face: crate::topology::FaceId) -> SolidError {
+        use crate::blend::fillet_executive::NoRoomReason;
+        use crate::error::blend::BlendFailure;
+
+        let object = |e| FilletObject::Topology(FilletBody::Target, e);
+        let error = &mut self.executive.error;
+        error.note_edge_error(
+            Some(object(EntityRef::Edge(edge))),
+            FilStatus::Failure,
+            FilletErrorType::NoRoom,
+            Some("Fillet Error: the chamfer's line would run through a face beside its edge"),
+        );
+        error.no_room = Some(NoRoomReason::RailLeavesFace);
+        error.side_face = Some(object(EntityRef::Face(face)));
+        SolidError::blend_at(
+            OP_ALONG,
+            BlendFailure::NoRoom(NoRoomReason::RailLeavesFace),
+            EntityRef::Edge(edge),
+        )
+    }
+
+    /// The offsets, in the order of the edge uses `uses`, of knife edge `id`'s chamfer of
+    /// `distances` (the first along `uses[1]`'s face where `on_second`, else `uses[0]`'s):
+    /// [`chamfer_section::knife`] on the faces' curves at the edge's middle. Refused where the
+    /// faces do not part there to second order (no section to measure the size on), and
+    /// where a foot is not on its face (a distance longer than the face's curve is across, or
+    /// one past the face's end) or the feet cross: there is no chamfer of that size, and no
+    /// other size is built in its place.
+    fn knife_offsets(
+        &mut self,
+        k: &Kernel,
+        id: EdgeId,
+        [u0, u1]: [EdgeuseId; 2],
+        distances: [f64; 2],
+        on_second: bool,
+    ) -> Result<[f64; 2]> {
+        let target: &mut crate::Brep = &mut *self.objects.target;
+        let middle = target.edge(id)?.interval.evaluate(0.5);
+        let Some((bends, toward)) = knife_bends(k, target, u0, u1, middle)? else {
+            return Err(size_invalid(id));
+        };
+        let d = if on_second {
+            [distances[1], distances[0]]
+        } else {
+            distances
+        };
+        // where the section is exactly a circle or a line on each face, the feet are points of
+        // the faces themselves, and one past its face's end is no foot of that face; elsewhere
+        // the faces' circles at the edge stand for them, and only their reach is checked
+        let target: &mut crate::Brep = &mut *self.objects.target;
+        let exact = section_is_exact(k, target, id, u0, u1)?;
+        for (own, on) in [(u0, 0), (u1, 1)] {
+            let (bend, along) = (value(OP_ALONG, &bends, on)?, value(OP_ALONG, &d, on)?);
+            let towards = value(OP_ALONG, &toward, on)?;
+            let target: &mut crate::Brep = &mut *self.objects.target;
+            let reaches = match chamfer_section::arc_at(bend, along) {
+                Some(s) if exact => face_holds(k, target, own, middle, towards, bend, s)?.is_some(),
+                Some(_) => true,
+                None => false,
+            };
+            if !reaches {
+                let face =
+                    eu1::face(target, own)?.ok_or_else(|| defect(OP_ALONG, RADIAL_OF_BLENDABLE))?;
+                return Err(self.larger_than_face(id, face));
+            }
+        }
+        match chamfer_section::knife(bends, d)? {
+            chamfer_section::Section::Fits(r) => Ok(r),
+            chamfer_section::Section::NoChamfer(_) => Err(size_invalid(id)),
+        }
     }
 
     /// A conic's rails must stay on their own faces. Use the two-offset fit
@@ -770,9 +1000,11 @@ impl FilletSession<'_> {
     /// `blend::fillet_executive::session::prepare_chamfers_along`;
     /// [`BlendFailure::ChamferSizeInvalid`](crate::error::blend::BlendFailure::ChamferSizeInvalid)
     /// at the edge for faces that do not make a wedge there (tangent, or folded back other
-    /// than a knife edge chamfered at equal distances, which is the chord between the contacts
-    /// of the ball of radius the distance), sizes or setbacks that are not finite and
-    /// positive, or normal offsets that overflow;
+    /// than a knife edge chamfered by distances, whose feet are those distances along the
+    /// faces' curves from the edge), sizes or setbacks that are not finite and positive, or
+    /// normal offsets that overflow;
+    /// [`BlendFailure::NoRoom`](crate::error::blend::BlendFailure::NoRoom) at the edge for a
+    /// knife edge's distance with no foot on its face;
     /// [`BlendRefusal::ChamferAngleTooLarge`] for an angle past the wedge's room;
     /// [`BlendFailure::SizeBelowResolution`](crate::error::blend::BlendFailure::SizeBelowResolution)
     /// at the edge for a setback (a distance, or one computed from an angle or a chord at
@@ -1055,7 +1287,24 @@ impl FilletSession<'_> {
             // beyond tolerance (for example, a rim crossing from a flat face onto rounds,
             // #30528) — solve the offset at each station so every edge keeps its setback
             // and meets its neighbours at their common wedge.
-            let equal_chamfer = uniform && matches!(size, ChamferSize::Distances([a, b]) if a == b);
+            // two distances, equal or not (T-7073): each held at every station where the
+            // wedge varies, wherever every edge of the chain has positive offsets for them (two
+            // setbacks that differ at a wedge sharper than `acos(smaller/larger)` put one
+            // offset at or below 0, where no ball touches both feet, #31223: there the chain
+            // keeps its one offset)
+            let equal_chamfer = uniform
+                && match size {
+                    ChamferSize::Distances([a, b]) if a == b => true,
+                    ChamferSize::Distances(_) => on_chain.iter().all(|&other| {
+                        wedges.get(other).copied().is_some_and(|w| {
+                            matches!(
+                                ChamferDefinition::new(size, w).and_then(|c| c.offsets()),
+                                Ok([r1, r2]) if r1 > 0.0 && r2 > 0.0
+                            )
+                        })
+                    }),
+                    _ => false,
+                };
             let mut varying_chain = conflicting_planes;
             if !conic
                 && equal_chamfer
@@ -1079,7 +1328,7 @@ impl FilletSession<'_> {
         }
         // each edge's chamfers (`None` for a knife)
         let mut built: Vec<Option<Prepared>> = Vec::new();
-        let mut knife_sizes: Vec<Option<f64>> = Vec::new();
+        let mut knife_sizes: Vec<Option<[f64; 2]>> = Vec::new();
         let mut knives = Vec::new();
         for (index, &id) in edges.iter().enumerate() {
             let u0 = self.blendable_edgeuse(k, id)?;
@@ -1110,20 +1359,34 @@ impl FilletSession<'_> {
                 }
             };
             let size = value(OP_ALONG, sizes, index)?;
-            // a knife edge has no wedge: equal distances are the chord between the contacts of
-            // the ball of that radius, kept as the linear section on those offsets; other
-            // sizes have no such chord
+            // a knife edge has no wedge: its distances are straight lines from the edge to
+            // their feet on the faces' curves, as on any other edge, and the chamfer is the
+            // linear section on the offsets that stand off both faces at those feet
+            // (`chamfer_section::knife`); an angle or a chord has no wedge to be read at. By
+            // the ball (`set_chamfers_as_before`), equal distances are the chord between
+            // the contacts of the ball of that radius, the linear section on those offsets.
             if knife.get(index).copied().unwrap_or(false) {
-                let ChamferSize::Distances([d, d2]) = value(OP_ALONG, sizes, index)? else {
+                let ChamferSize::Distances([d1, d2]) = size else {
                     return Err(size_invalid(id));
                 };
-                if conic || !(d == d2 && d.is_finite() && d > 0.0) {
+                // by the ball (designs saved before the distances were measured along the
+                // faces): equal distances only, the offsets the distance
+                let by_ball = self.objects.measure == super::ChamferMeasure::AsBefore;
+                if conic
+                    || !([d1, d2].iter().all(|d| d.is_finite() && *d > 0.0))
+                    || (by_ball && d1 != d2)
+                {
                     return Err(size_invalid(id));
                 }
-                setback_below_resolution(OP_ALONG, id, [d, d2], self.objects.target.tolerance())?;
+                setback_below_resolution(OP_ALONG, id, [d1, d2], self.objects.target.tolerance())?;
+                let r = if by_ball {
+                    knives.push(id);
+                    [d1, d2]
+                } else {
+                    self.knife_offsets(k, id, [u0, u1], [d1, d2], on_second)?
+                };
                 built.push(None);
-                knife_sizes.push(Some(d));
-                knives.push(id);
+                knife_sizes.push(Some(r));
                 continue;
             }
             let (wedge, stationwise) = measured
@@ -1172,19 +1435,8 @@ impl FilletSession<'_> {
             };
             let curved = {
                 let own = wedges.get(index).copied().unwrap_or(f64::NAN);
-                let interval = self.objects.target.edge(id)?.interval;
                 let target: &mut crate::Brep = &mut *self.objects.target;
-                let tol = target.tolerance();
-                let o = BinormalOptions::default();
-                let middle = interval.evaluate(0.5);
-                let mut point = |t: f64| -> Result<Point3> {
-                    Ok(evaluate_binormal(k, target, u0, t, false, &o)?.point)
-                };
-                let (start, at, end) = (
-                    point(interval.evaluate(0.0))?,
-                    point(middle)?,
-                    point(interval.evaluate(1.0))?,
-                );
+                let middle = target.edge(id)?.interval.evaluate(0.5);
                 // A face that bends in the section: the sizes are measured along its curve, not
                 // on the straight section the planar offsets read, where that section is exactly
                 // a circle or a line on each face and the same all along the edge
@@ -1192,18 +1444,7 @@ impl FilletSession<'_> {
                 // wedge. Elsewhere (a face of another kind, a section that is no circle or that
                 // varies along the edge, an edge measured at its chain's wedge) the sizes are
                 // read on the straight section at the measured wedge, as before.
-                let exact = (own - wedge).abs() <= 1e-5
-                    && match (symmetry(target, u0)?, symmetry(target, u1)?) {
-                        (Some(a), Some(b)) => {
-                            // the edge's span: a closed edge's ends meet, so its middle too
-                            let span = (end - start)
-                                .length()
-                                .max((at - start).length())
-                                .max((end - at).length());
-                            exact_section([a, b], at, span, tol)
-                        }
-                        _ => false,
-                    };
+                let exact = (own - wedge).abs() <= 1e-5 && section_is_exact(k, target, id, u0, u1)?;
                 let bends = if exact {
                     section_bends(k, target, u0, u1, middle)?
                 } else {
@@ -1219,9 +1460,11 @@ impl FilletSession<'_> {
                         // No chamfer of these sizes on the exact section (the angle's line
                         // misses the other face, the distances fold on the faces' curves, the
                         // chord does not fit, the offsets' setbacks on the straight section
-                        // fold at this wedge), so the size is measured on the straight section,
-                        // as on main: the exact section never refuses a chamfer the straight
-                        // section builds.
+                        // fold at this wedge), so the size is measured on the straight section:
+                        // the exact section refuses a chamfer the straight section builds only
+                        // where a face is in the way of the one asked
+                        // (`chamfer_section::blocked_by`) and the one built would land on that
+                        // face all the same, at another size than the one asked.
                         match chamfer_section::offsets(wedge, bends, size)? {
                             chamfer_section::Section::Fits(along_first) => {
                                 let r = if on_second {
@@ -1237,7 +1480,38 @@ impl FilletSession<'_> {
                                 })?;
                                 Some((c, along_first))
                             }
-                            chamfer_section::Section::NoChamfer(_) => None,
+                            chamfer_section::Section::NoChamfer(_) if conic => {
+                                // a two-distance round's conic stands on the same section: with
+                                // no chamfer of these sizes there, the straight section's would
+                                // be another round, built without a word (3 on a bored ball and
+                                // 0.1 down its bore came out 3% off, its conic out of the ball).
+                                // Refused.
+                                return Err(size_invalid(id));
+                            }
+                            chamfer_section::Section::NoChamfer(_) => {
+                                let landing = chamfer_section::blocked_by(wedge, bends, size)
+                                    .zip(asked.offsets().ok())
+                                    .and_then(|(on, r)| {
+                                        let foot =
+                                            chamfer_section::foot_of_offsets(wedge, bends, r, on)?;
+                                        Some((on, foot))
+                                    });
+                                if let Some((on, along)) = landing {
+                                    let uses = if (on == 1) == on_second {
+                                        [u0, u1]
+                                    } else {
+                                        [u1, u0]
+                                    };
+                                    let bend = value(OP_ALONG, &bends, on)?;
+                                    let target: &mut crate::Brep = &mut *self.objects.target;
+                                    if let Some(face) =
+                                        face_reaches(k, target, uses, middle, bend, along)?
+                                    {
+                                        return Err(self.larger_than_face(id, face));
+                                    }
+                                }
+                                None
+                            }
                         }
                     }
                     _ => None,
@@ -1270,6 +1544,7 @@ impl FilletSession<'_> {
                 .map(|(_, r)| r)
         };
         let mut chamfers = Vec::new();
+        let mut on_curves = Vec::new();
         let mut first = Vec::new();
         let mut second = Vec::new();
         for (index, &id) in edges.iter().enumerate() {
@@ -1283,14 +1558,15 @@ impl FilletSession<'_> {
                 stationwise,
             }) = entry
             else {
-                let d = knife_sizes
+                let [r1, r2] = knife_sizes
                     .get(index)
                     .copied()
                     .flatten()
-                    .ok_or_else(|| defect(OP_ALONG, "a knife edge's size was kept"))?;
-                first.push(d);
-                second.push(d);
+                    .ok_or_else(|| defect(OP_ALONG, "a knife edge's offsets were kept"))?;
+                first.push(r1);
+                second.push(r2);
                 chamfers.push(None);
+                on_curves.push(false);
                 continue;
             };
             let whole_chain = chain_takes_curved(
@@ -1299,15 +1575,20 @@ impl FilletSession<'_> {
                     .map(curved_offsets),
                 chain_tol,
             );
-            let chamfer = match curved {
-                Some((c, _)) if whole_chain && !stationwise => c,
-                _ => straight,
+            let (chamfer, on_curve) = match curved {
+                Some((c, _)) if whole_chain && !stationwise => (c, true),
+                _ => (straight, false),
             };
+            on_curves.push(on_curve);
             let [r1, r2] = chamfer.offsets().map_err(|_| size_invalid(id))?;
-            if conic && (r1 <= 0.0 || r2 <= 0.0) {
+            // A negative offset (an acute wedge with unequal setbacks, #31223) puts the
+            // offsets' meeting point past one face; the conic takes it (`tangent_conic`
+            // turns that face's normal back inside the wedge). A zero one puts it on a rail,
+            // where it gives the section no normal.
+            if conic && !(r1.abs() > 0.0 && r2.abs() > 0.0) {
                 return Err(SolidError::Unsupported {
                     operation: "two-distance fillet",
-                    reason: "these setbacks put the offset intersection outside the faces' wedge",
+                    reason: "these setbacks put the offset intersection on a face",
                 });
             }
             first.push(r1);
@@ -1319,7 +1600,15 @@ impl FilletSession<'_> {
             }));
         }
         let offsets: Vec<[f64; 2]> = first.iter().zip(&second).map(|(&a, &b)| [a, b]).collect();
-        self.prepare_two_offsets(k, edges, &first, &second, &[generator], &chamfers)?;
+        self.prepare_two_offsets(
+            k,
+            edges,
+            &first,
+            &second,
+            &[generator],
+            &chamfers,
+            &on_curves,
+        )?;
         self.objects.knife_chamfers.extend(knives);
         Ok(offsets)
     }

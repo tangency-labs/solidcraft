@@ -977,9 +977,46 @@ impl Document {
             .collect()
     }
 
+    /// The placement a pattern of components copies `component` from: the one of its `seeds`
+    /// that places it, else the component's first placement.
+    pub fn pattern_seed(&self, component: u64, seeds: &[u64]) -> Option<&Occurrence> {
+        let named = |o: &&Occurrence| o.component == component && seeds.contains(&o.id);
+        let seeded = if seeds.is_empty() { None } else { self.occurrences.iter().find(named) };
+        seeded.or_else(|| self.occurrence_of(component))
+    }
+
+    /// The placement a chained pattern (a pattern of the component patterns `features`) copies
+    /// `component` from, when the first of those patterns that places it names one in its
+    /// `seeds`: the lineage its copies' origin is read through. `None` when that pattern copies
+    /// the component from its first placement, or none places it.
+    fn chained_pattern_seed(&self, features: &[crate::FeatureId], component: u64, by_id: &std::collections::HashMap<u64, u64>) -> Option<u64> {
+        let mut stack: Vec<crate::FeatureId> = features.iter().rev().copied().collect();
+        let mut visited = std::collections::HashSet::new();
+        while let Some(id) = stack.pop() {
+            if !visited.insert(id.0) {
+                continue;
+            }
+            let Some(f) = self.feature(id.0) else { continue };
+            match &f.kind {
+                crate::FeatureKind::Pattern { components, seeds, .. } if !components.is_empty() => {
+                    if components.contains(&component) {
+                        return seeds.iter().copied().find(|seed| by_id.get(seed) == Some(&component));
+                    }
+                }
+                crate::FeatureKind::Pattern { features: inner, bodies, .. } if bodies.is_empty() && !inner.is_empty() => {
+                    stack.extend(inner.iter().rev().copied());
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
     /// Active component-pattern copies mapped to their seed occurrence id.
     /// Each copy's placement is owned by its active `FeatureKind::Pattern` feature relative to
-    /// the first placement of its component (`reconcile_component_patterns`).
+    /// its seed (`reconcile_component_patterns`): the placement its `seeds` name for its
+    /// component; for a chained pattern (no `components`, so no `seeds`), the one the component
+    /// pattern it copies names; else the first placement of its component.
     pub fn pattern_occurrence_seeds(&self) -> std::collections::BTreeMap<u64, u64> {
         if self.occurrences.is_empty() {
             return std::collections::BTreeMap::new();
@@ -996,15 +1033,26 @@ impl Document {
             if index >= marker || feature.suppressed {
                 continue;
             }
-            let crate::FeatureKind::Pattern { occurrences, .. } = &feature.kind else {
+            let crate::FeatureKind::Pattern { occurrences, seeds, components, features, .. } = &feature.kind else {
                 continue;
             };
             if !self.is_component_pattern(feature.id) {
                 continue;
             }
+            // A chained pattern's lineage is walked once per component, not once per copy.
+            let mut chained = std::collections::HashMap::new();
             for &copy_id in occurrences {
                 let Some(&comp) = by_id.get(&copy_id) else { continue };
-                let Some(&seed_id) = first_of.get(&comp) else { continue };
+                let named = seeds.iter().copied().find(|seed| by_id.get(seed) == Some(&comp));
+                // A chained pattern's copies follow the placement its source pattern copies.
+                let named = named.or_else(|| {
+                    if components.is_empty() {
+                        *chained.entry(comp).or_insert_with(|| self.chained_pattern_seed(features, comp, &by_id))
+                    } else {
+                        None
+                    }
+                });
+                let Some(seed_id) = named.or_else(|| first_of.get(&comp).copied()) else { continue };
                 if seed_id != copy_id {
                     out.entry(copy_id).or_insert(seed_id);
                 }
@@ -1017,6 +1065,35 @@ impl Document {
     pub fn active_occurrences(&self) -> impl Iterator<Item = &Occurrence> {
         let inactive = self.inactive_pattern_occurrences();
         self.occurrences.iter().filter(move |o| !inactive.contains(&o.id))
+    }
+
+    /// The active occurrences another one places, each with the one it follows and how: a mirror
+    /// image kept following its source (`component.mirror`), and a component-pattern copy, placed
+    /// from its seed. Neither moves on its own, whatever its own joints leave it.
+    pub fn followed_occurrences(&self) -> std::collections::HashMap<u64, (u64, &'static str)> {
+        let present: std::collections::HashSet<u64> = self.active_occurrences().map(|o| o.id).collect();
+        let mut follows = std::collections::HashMap::new();
+        for m in &self.assembly.mirrors {
+            if m.occurrence != m.source && present.contains(&m.occurrence) && present.contains(&m.source) {
+                follows.entry(m.occurrence).or_insert((m.source, "mirror"));
+            }
+        }
+        for (copy, seed) in self.pattern_occurrence_seeds() {
+            follows.entry(copy).or_insert((seed, "pattern"));
+        }
+        follows
+    }
+
+    /// The active top-level occurrences that are not grounded and that the joints leave free, in
+    /// document order, with how many degrees of freedom `dof` (a joint solve's) gives each. One
+    /// no joint reaches is missing from `dof` and has all 6. Mirror images and pattern copies are
+    /// in it too: [`Self::followed_occurrences`] tells them apart.
+    pub fn loose_occurrences(&self, dof: &std::collections::BTreeMap<u64, usize>) -> Vec<(u64, usize)> {
+        self.active_occurrences()
+            .filter(|o| o.parent == 0 && !o.grounded)
+            .map(|o| (o.id, dof.get(&o.id).copied().unwrap_or(6)))
+            .filter(|(_, left)| *left > 0)
+            .collect()
     }
 
     /// The first occurrence of a component (its placement for authoring).
@@ -1422,8 +1499,7 @@ impl Document {
         if !is_placement(&transform) {
             return Err(DocError::Invalid("an occurrence's placement must be a rigid motion (no scaling or mirroring) within 1e9 mm".into()));
         }
-        let id = self.next_id.max(1);
-        self.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        let id = self.allocate_model_id()?;
         #[cfg(test)]
         VISITED.with(|v| v.set(v.get() + self.occurrences.len()));
         let cname = self.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
@@ -1500,8 +1576,8 @@ impl Document {
                 return Err(DocError::Invalid("too many occurrences".into()));
             }
             // The identity is a rigid motion, so the placement needs no check.
-            let id = (*next_id).max(1);
-            *next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+            // [`Document::allocate_model_id`], on the counter borrowed apart from the occurrences.
+            let id = Document::take_id(next_id, 1)?;
             let count = counts.entry(component).or_default();
             let next = *count + 1;
             *count = next;
@@ -1623,8 +1699,7 @@ impl OccurrenceBatch {
         if !is_placement(&transform) {
             return Err(DocError::Invalid("an occurrence's placement must be a rigid motion (no scaling or mirroring) within 1e9 mm".into()));
         }
-        let id = doc.next_id.max(1);
-        doc.next_id = id.checked_add(1).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        let id = doc.allocate_model_id()?;
         let next = self.counts.get(&component).copied().unwrap_or(0) + 1;
         let from = self.free_from.get(cname).copied().unwrap_or(1);
         let k = occurrence_number(next, from, |k| self.names.contains_key(&format!("{cname}:{k}")));
@@ -1906,8 +1981,8 @@ pub fn eval_captured_joint(
         && let Some(joint) = doc.assembly.joints.iter().find(|j| j.id == cj.joint)
     {
         let dofs = joint.kind.dofs();
-        for (i, e) in cj.exprs.iter().enumerate().take(dofs.len()) {
-            let Some(e) = e.as_deref() else { continue };
+        for (i, expr) in out.exprs.iter_mut().enumerate().take(dofs.len()) {
+            let Some(e) = expr.as_deref() else { continue };
             let kind = if joint.kind.is_angle(i) { crate::expr::Kind::Angle } else { crate::expr::Kind::Length };
             let v = crate::eval::val(vals, e, kind)?;
             if !v.is_finite() || v.abs() >= 1e9 {
@@ -1919,6 +1994,15 @@ pub fn eval_captured_joint(
             if let Some(slot) = out.values.get_mut(i) {
                 *slot = v;
             }
+            // Capture Position keeps the typed text on the feature, including literals like
+            // "1 mm". As for joint.create, only a parameter reference drives the live joint.
+            // A literal sets its pose without removing that degree of freedom (#32849).
+            if crate::expr::references(e).is_empty() {
+                *expr = None;
+            }
+        }
+        while out.exprs.last().is_some_and(Option::is_none) {
+            out.exprs.pop();
         }
     }
     if out.values.iter().any(|v| !v.is_finite() || v.abs() >= 1e9) {
@@ -1963,6 +2047,69 @@ impl<'a> WorldNames<'a> {
     /// The world name of the body `source` of `component` placed through `path`.
     pub fn name(&self, source: &str, component: u64, path: &[u64]) -> String {
         placed_name(self, source, component, path)
+    }
+}
+
+/// [`WorldNames`] that a cache can keep beside the design and model it was made from: the same
+/// indexes, holding positions in the design's occurrences and owned body names instead of
+/// references. A cache asked for one placement at a time then indexes the design once, not once
+/// for each placement it is asked for.
+pub struct WorldNameIndex {
+    /// The position of the first occurrence with each id.
+    by_id: std::collections::HashMap<u64, usize>,
+    /// The positions of the occurrences with each name, in document order.
+    by_name: std::collections::HashMap<String, Vec<usize>>,
+    /// The position of each component's first occurrence ([`Document::occurrence_of`]).
+    first_of: std::collections::HashMap<u64, usize>,
+    bodies: std::collections::HashSet<String>,
+    /// Some occurrence or body name has a slash or the fallback key's marker.
+    reserved: bool,
+}
+
+impl WorldNameIndex {
+    pub fn new(doc: &Document, st: &crate::ModelState) -> WorldNameIndex {
+        let mut by_id = std::collections::HashMap::with_capacity(doc.occurrences.len());
+        let mut by_name: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+        let mut first_of = std::collections::HashMap::new();
+        for (i, o) in doc.occurrences.iter().enumerate() {
+            by_id.entry(o.id).or_insert(i);
+            by_name.entry(o.name.clone()).or_default().push(i);
+            first_of.entry(o.component).or_insert(i);
+        }
+        let reserved =
+            doc.occurrences.iter().any(|o| o.name.contains('/') || o.name.contains("@occ[")) || st.bodies.iter().any(|b| b.name.contains("@occ["));
+        let bodies = st.bodies.iter().map(|b| b.name.clone()).collect();
+        WorldNameIndex { by_id, by_name, first_of, bodies, reserved }
+    }
+
+    /// [`WorldNames::name`]: the world name of the body `source` of `component` placed through
+    /// `path`, `doc` being the design this index was made from.
+    pub fn name(&self, doc: &Document, source: &str, component: u64, path: &[u64]) -> String {
+        placed_name(&IndexedNames { index: self, doc }, source, component, path)
+    }
+}
+
+/// A [`WorldNameIndex`] with the design it indexes.
+struct IndexedNames<'a> {
+    index: &'a WorldNameIndex,
+    doc: &'a Document,
+}
+
+impl NameLookup for IndexedNames<'_> {
+    fn occurrence(&self, id: u64) -> Option<&crate::Occurrence> {
+        self.index.by_id.get(&id).and_then(|i| self.doc.occurrences.get(*i))
+    }
+    fn each_named(&self, name: &str, f: &mut dyn FnMut(&crate::Occurrence)) {
+        self.index.by_name.get(name).into_iter().flatten().filter_map(|i| self.doc.occurrences.get(*i)).for_each(f);
+    }
+    fn first_of(&self, component: u64) -> Option<&crate::Occurrence> {
+        self.index.first_of.get(&component).and_then(|i| self.doc.occurrences.get(*i))
+    }
+    fn reserved(&self) -> bool {
+        self.index.reserved
+    }
+    fn has_body(&self, name: &str) -> bool {
+        self.index.bodies.contains(name)
     }
 }
 

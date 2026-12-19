@@ -153,6 +153,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Align { .. }
         | Kind::ScanAlign { .. }
         | Kind::PathPattern { .. }
+        | Kind::PartingDraft { .. }
         | Kind::Material { .. }
         | Kind::Section { .. }
         | Kind::Measure { .. }
@@ -185,6 +186,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Dogbone { .. }
         | Kind::TabSlot { .. }
         | Kind::CellGrid { .. }
+        | Kind::LivingHinge { .. }
         | Kind::RotateMember { .. }
         | Kind::FrameTrim { .. }
         | Kind::Gusset { .. }

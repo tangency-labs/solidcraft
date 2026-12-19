@@ -1,5 +1,4 @@
 use solidcraft_geom::prelude::*;
-use solidcraft_kernel::services::tess::EvaluateMesh as _;
 use solidcraft_kernel::{Body, BoolOp};
 use solidcraft_kernel_api::Vec3;
 
@@ -298,7 +297,7 @@ fn a_pipeline_the_device_rejects_is_an_error_not_a_crash() {
     let gpu = ok(TessGpu::new(name, device, queue));
     let body = ok(solidcraft_kernel::torus(Vec3::ZERO, 6.0, 1.5));
     let plan = ok(body.mesh_plan(&solidcraft_kernel::MeshTolerance::chord(0.01)));
-    assert_eq!(ok(gpu.evaluate(&gpu_form(&plan))).positions.len(), plan.evaluate_mesh().positions.len());
+    assert_eq!(ok(gpu.evaluate(&gpu_form(&plan))).positions.len(), ok(solidcraft_kernel::evaluate::plan_mesh(&plan)).positions.len());
 }
 
 /// The shader as the D3D12 backend translates it (naga's HLSL for shader model 5.1, the FXC
@@ -518,13 +517,13 @@ fn rational_sphere_pole_normals_follow_rigid_placements_on_cpu_and_gpu() {
     let Some(gpu) = gpu() else { return };
     let body = ok(solidcraft_kernel::sphere(Vec3::new(0.0, 1.0, 2.0), 3.0));
     let plan = ok(body.mesh_plan(&solidcraft_kernel::MeshTolerance { chord: (body.size() * 1e-3).max(1e-3), angle: Some(20f64.to_radians()) }));
-    let local = plan.evaluate_mesh();
+    let local = ok(solidcraft_kernel::evaluate::plan_mesh(&plan));
     for matrix in [
         solidcraft_engine::doc::rigid(Vec3::new(10.0, 20.0, 30.0), Vec3::ZERO, Vec3::Z, 0.7),
         solidcraft_engine::doc::rigid(Vec3::new(-4.0, 5.0, 1.0), Vec3::new(1.0, 1.0, 0.0), Vec3::X, 1.1),
     ] {
         let placed = solidcraft_kernel::transformed_plan(&plan, &matrix);
-        let cpu = placed.evaluate_mesh();
+        let cpu = ok(solidcraft_kernel::evaluate::plan_mesh(&placed));
         let gpu = ok(gpu.evaluate(&gpu_form(&placed)));
         assert_eq!(cpu.normals.len(), local.normals.len());
         assert_eq!(gpu.normals.len(), local.normals.len());
@@ -540,7 +539,7 @@ fn gpu_evaluation_matches_the_cpu() {
     let Some(gpu) = gpu() else { return };
     for (name, body) in bodies() {
         let plan = ok(body.mesh_plan(&solidcraft_kernel::MeshTolerance::chord(0.01)));
-        let cpu = plan.evaluate_mesh();
+        let cpu = ok(solidcraft_kernel::evaluate::plan_mesh(&plan));
         let got = ok(gpu.evaluate(&gpu_form(&plan)));
         assert_eq!(got.triangles, cpu.triangles, "{name}");
         assert_eq!(got.tri_face, cpu.tri_face, "{name}");
@@ -596,7 +595,7 @@ fn a_cones_apex_has_each_triangles_normal_on_the_gpu() {
     let state = session.model.state();
     let body = ok(state.bodies.first().ok_or("no cone"));
     let plan = ok(body.body.mesh_plan(&solidcraft_kernel::MeshTolerance::chord(0.01)));
-    let cpu = plan.evaluate_mesh();
+    let cpu = ok(solidcraft_kernel::evaluate::plan_mesh(&plan));
     let got = ok(gpu.evaluate(&gpu_form(&plan)));
     let (mut corners, mut across) = (0, std::collections::BTreeSet::new());
     for (k, ((p, n), m)) in got.positions.iter().zip(&got.normals).zip(&cpu.normals).enumerate() {
@@ -617,7 +616,7 @@ fn a_resident_mesh_matches_the_cpu() {
     let Some(gpu) = gpu() else { return };
     for (name, body) in bodies() {
         let plan = ok(body.mesh_plan(&solidcraft_kernel::MeshTolerance { chord: 0.01, angle: Some(std::f64::consts::PI / 9.0) }));
-        let cpu = plan.evaluate_mesh();
+        let cpu = ok(solidcraft_kernel::evaluate::plan_mesh(&plan));
         let mesh = ok(gpu.prepare(&gpu_form(&plan)));
         assert_eq!(mesh.vertex_count as usize, cpu.positions.len(), "{name}");
         assert_eq!(mesh.index_count as usize, cpu.triangles.len() * 3, "{name}");
@@ -682,7 +681,7 @@ fn a_scene_in_one_dispatch_matches_each_body_on_the_cpu() {
     ok(d.poll(wgpu::PollType::wait_indefinitely()));
     let out: Vec<f32> = ok(slice.get_mapped_range()).as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
     for ((plan, part), (name, _)) in plans.iter().zip(&mesh.parts).zip(bodies()) {
-        let cpu = plan.evaluate_mesh();
+        let cpu = ok(solidcraft_kernel::evaluate::plan_mesh(plan));
         assert_eq!((part.vertices.end - part.vertices.start) as usize, cpu.positions.len(), "{name}");
         assert_eq!((part.indices.end - part.indices.start) as usize, cpu.triangles.len() * 3, "{name}");
         for (k, p) in cpu.positions.iter().enumerate() {
@@ -734,7 +733,7 @@ fn bench_plate() {
             let plan = ok(plate.mesh_plan(&solidcraft_kernel::MeshTolerance::chord(tol)));
             p.push(ms(t));
             let t = std::time::Instant::now();
-            let m = plan.evaluate_mesh();
+            let m = ok(solidcraft_kernel::evaluate::plan_mesh(&plan));
             c.push(ms(t));
             np = m.triangles.len();
             if let Some(gpu) = &gpu {
@@ -751,12 +750,8 @@ fn bench_plate() {
 /// Plans that use every packed field: a plane face with a pinned node, a flipped rational NURBS
 /// face closed along u, and a revolved face with its parameters swapped under a mirroring transform.
 fn synthetic_plans() -> Vec<KernelPlan> {
-    use solidcraft_kernel::services::tess::{EvalCurve, EvalSurface, FacePlan, to_kernel};
-    let plane = EvalSurface::Plane {
-        origin: to_kernel(Vec3::new(1.0, 2.0, 3.0)),
-        du: to_kernel(Vec3::new(0.5, 0.0, 0.0)),
-        dv: to_kernel(Vec3::new(0.0, 0.25, 0.0)),
-    };
+    use solidcraft_kernel::services::tess::{EvalCurve, EvalSurface, FacePlan};
+    let plane = EvalSurface::Plane { origin: Vec3::new(1.0, 2.0, 3.0), du: Vec3::new(0.5, 0.0, 0.0), dv: Vec3::new(0.0, 0.25, 0.0) };
     let w = std::f64::consts::FRAC_1_SQRT_2;
     let ctrl = vec![[1.0, 0.0, 0.0, 1.0], [w, w, 0.0, w], [0.0, 1.0, 0.0, 1.0], [1.0, 0.0, 2.0, 1.0], [w, w, 2.0 * w, w], [0.0, 1.0, 2.0, 1.0]];
     let nurbs = EvalSurface::Nurbs {
@@ -769,8 +764,8 @@ fn synthetic_plans() -> Vec<KernelPlan> {
     let profile = EvalCurve { degree: 1, knots: vec![0.0, 0.0, 1.0, 1.0], ctrl: vec![[2.0, 0.0, 0.0, 1.0], [3.0, 0.0, 1.5, 1.0]] };
     let revolved = EvalSurface::Revolved {
         profile,
-        origin: to_kernel(Vec3::new(0.0, 0.0, -1.0)),
-        axis: to_kernel(Vec3::Z),
+        origin: Vec3::new(0.0, 0.0, -1.0),
+        axis: Vec3::Z,
         transform: [[-1.0, 0.0, 0.0, 4.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.5]],
         swap: true,
     };

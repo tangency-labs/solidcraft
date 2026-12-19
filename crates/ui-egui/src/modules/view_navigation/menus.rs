@@ -82,6 +82,23 @@ pub(super) fn slot_menu(app: &SolveApp, state: &ViewState, slot: &Slot, id: &Nod
             // The bar shows the selection filter module's rows; these name the current mode.
             rows.value_tip(app, slot.label)?;
         }
+        // What a drag on a part moves: the whole assembly, its subassembly, its own joint, or
+        // nothing (the drag selects).
+        crate::navigation_slots::DRAG_SCOPE => {
+            use solidcraft_engine::schema::drag_scope::DragScope;
+            rows.heading("heading", "navbar.drag_scope.heading")?;
+            for scope in DragScope::ALL {
+                if scope == DragScope::Nothing {
+                    rows.separator()?;
+                }
+                let target = command(crate::drag_scope::COMMAND, json!({ "scope": scope.name() }));
+                rows.row(
+                    scope.name(),
+                    choice(crate::drag_scope::label_id(scope), crate::drag_scope::bar_icon(scope), target, state.drag_scope == scope),
+                )?;
+            }
+            rows.value_tip(app, slot.label)?;
+        }
         "visual_style" => {
             for (index, (style, _)) in crate::navigation_slots::VISUAL_STYLES.iter().enumerate() {
                 rows.row(
@@ -191,6 +208,22 @@ fn display(app: &SolveApp, state: &ViewState, rows: &mut Rows) -> Result<(), IdE
     let mut angles = choice("ui.view_angles", "select", command("view.angle_readout", json!({"enabled":!state.view_angles})), state.view_angles);
     angles.help = Some(message("ui.view_angles_help"));
     rows.row("view_angles", angles)?;
+    if crate::drawing_workspace::active(app) && crate::drawing_sheet_page::active_sheet(app).is_some() {
+        rows.separator()?;
+        let value = crate::drawing_sheet_page::line_width_scale_now(app) * 100.0;
+        rows.push(
+            "line_width_scale",
+            NodeKind::Value(ValueNode {
+                label: Some(message("navbar.line_width.scale")),
+                ty: ValueType::Number { unit: Some("%".into()), min: Some(25.0), max: Some(400.0), step: Some(5.0) },
+                value: ValueData::Number(value),
+                revision: value.to_bits(),
+                availability: Availability::Enabled,
+                commit: CommitPolicy::OnChange,
+                help: Some(message("navbar.line_width.scale_help")),
+            }),
+        )?;
+    }
     rows.separator()?;
     rows.heading("assistant", "navbar.assistant")?;
     rows.toggle("agent_cursor", "navbar.agent_cursor", state.agent_cursor)?;

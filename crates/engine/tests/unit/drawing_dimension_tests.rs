@@ -73,6 +73,7 @@ fn boxed() -> Fixture {
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         }),
         Arc::new(View {
             id: right,
@@ -85,6 +86,7 @@ fn boxed() -> Fixture {
             breaks: None,
             label: None,
             rotation: 0.0,
+            name: String::new(),
         }),
     ]);
     d.validate().unwrap();
@@ -168,6 +170,8 @@ impl Fixture {
             from_model: None,
             text_height: None,
             length_format: None,
+            first_end: None,
+            second_end: None,
         })]);
         self.d.validate().unwrap();
         id
@@ -272,8 +276,12 @@ fn an_angle_between_two_edges() {
     run(&mut f.s, "solid.chamfer", json!({"edges": [[40, 0, 30]], "distance": 10, "body": "Box"}));
     let chamfer = f.edge([80.0, 0.0, 20.0], [80.0, 10.0, 30.0]);
     let top = f.edge([80.0, 10.0, 30.0], [80.0, 40.0, 30.0]);
-    let angle =
-        |a: &ModelEdge, b: &ModelEdge, other_side| DimensionKind::Angle { a: a.clone(), b: b.clone(), reading: Reading::Projected, other_side };
+    let angle = |a: &ModelEdge, b: &ModelEdge, other_side| DimensionKind::Angle {
+        a: a.clone().into(),
+        b: b.clone().into(),
+        reading: Reading::Projected,
+        other_side,
+    };
     let (right, front) = (f.right, f.front);
     let near = f.add(right, angle(&chamfer, &top, false), None);
     let far = f.add(right, angle(&chamfer, &top, true), None);
@@ -569,7 +577,7 @@ fn a_split_edge_is_ambiguous_for_its_length_and_its_ends_still_meet() {
     let top = f.edge([0.0, 0.0, 30.0], [80.0, 0.0, 30.0]);
     let length = f.add(f.front, DimensionKind::Length { edge: top.clone(), direction: LinearDirection::Aligned, reading: Reading::True }, None);
     let left = f.edge([0.0, 0.0, 0.0], [0.0, 0.0, 30.0]);
-    let square = f.add(f.front, DimensionKind::Angle { a: top, b: left, reading: Reading::Projected, other_side: false }, None);
+    let square = f.add(f.front, DimensionKind::Angle { a: top.into(), b: left.into(), reading: Reading::Projected, other_side: false }, None);
     let ends = f.linear(f.front, [0.0, 0.0, 30.0], [80.0, 0.0, 30.0], LinearDirection::Horizontal, Reading::Projected);
     run(&mut f.s, "solid.box", json!({"length": 10, "width": 5, "height": 5, "corner": [35, -1, 26], "operation": "cut", "targets": ["Box"]}));
     let r = f.resolve(length);
@@ -827,6 +835,7 @@ fn a_spheres_size_reads_on_its_contour_where_its_faces_are() {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     let from_above = f.add(top, sphere(&cap), None);
     let r = f.resolve(from_above);
@@ -905,7 +914,7 @@ fn a_pieces_angle_on_the_whole_edge_again_is_not_exact() {
     let piece = f.edge([0.0, 0.0, 30.0], [35.0, 0.0, 30.0]);
     assert!(piece.name.contains('#'), "a piece's name: {}", piece.name);
     let back = f.edge([0.0, 40.0, 0.0], [0.0, 40.0, 30.0]);
-    let square = f.add(f.front, DimensionKind::Angle { a: piece, b: back, reading: Reading::Projected, other_side: false }, None);
+    let square = f.add(f.front, DimensionKind::Angle { a: piece.into(), b: back.into(), reading: Reading::Projected, other_side: false }, None);
     let slot = f.s.doc.features.last().unwrap().name.clone();
     run(&mut f.s, "timeline.suppress", json!({"feature": slot, "suppressed": true}));
     let r = f.resolve(square);
@@ -1017,6 +1026,7 @@ fn base_view(f: &mut Fixture, direction: ViewDirection, at: [f64; 2]) -> u64 {
         breaks: None,
         label: None,
         rotation: 0.0,
+        name: String::new(),
     })]);
     id
 }
