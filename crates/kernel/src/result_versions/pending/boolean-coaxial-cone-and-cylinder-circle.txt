@@ -1,0 +1,1 @@
+boolean: a coaxial cone and cylinder, or two coaxial cones, meet in an exact circle where their generators meet, so a cut there keeps that circle's trims instead of a fitted cubic
