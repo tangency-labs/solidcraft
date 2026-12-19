@@ -1255,6 +1255,51 @@ impl PoleLoopBall {
             }
         }
     }
+    /// The same ball with no vertex loop at its pole: the sphere's face is bounded by rims alone.
+    fn bounded_by_rims(centre: [f64; 3], radius: f64) -> Self {
+        Self { bounds: Vec::new(), ..Self::new(centre, radius) }
+    }
+    /// A flat cut across the unit `d` (`x` a unit direction square to it) at `h` from the centre.
+    fn cut(&mut self, d: [f64; 3], x: [f64; 3], h: f64) {
+        let c = self.centre;
+        let at = [c[0] + h * d[0], c[1] + h * d[1], c[2] + h * d[2]];
+        let (rim, _) = self.circle(at, d, x, (self.radius * self.radius - h * h).sqrt());
+        let hole = self.bound(&[(rim, false)], true);
+        self.bounds.push(hole);
+        let a = self.w.axis(at, d, x);
+        let plane = self.w.add(format!("PLANE('',#{a})"));
+        let disc = self.bound(&[(rim, true)], true);
+        let disc = self.w.add(format!("ADVANCED_FACE('',(#{disc}),#{plane},.T.)"));
+        self.faces.push(disc);
+    }
+    /// A round hole along the unit `d` that narrows from radius `r` at the sphere to `foot` at a
+    /// flat floor, at `floor` along `d` from the centre: its wall one cone face (a cylinder's
+    /// where the two are the same) between its two rims, written without a seam line.
+    fn tapered(&mut self, d: [f64; 3], x: [f64; 3], [r, foot]: [f64; 2], floor: f64) {
+        let h = (self.radius * self.radius - r * r).sqrt();
+        let c = self.centre;
+        let at = |s: f64| [c[0] + s * d[0], c[1] + s * d[1], c[2] + s * d[2]];
+        let (top, _) = self.circle(at(h), d, x, r);
+        let (bottom, _) = self.circle(at(floor), d, x, foot);
+        let hole = self.bound(&[(top, false)], true);
+        self.bounds.push(hole);
+        let a = self.w.axis(at(floor), d, x);
+        // A cone is placed at its smaller end, its axis the way it widens.
+        let wall = if r == foot {
+            self.w.add(format!("CYLINDRICAL_SURFACE('',#{a},{r:?})"))
+        } else if r > foot {
+            self.w.add(format!("CONICAL_SURFACE('',#{a},{foot:?},{:?})", (r - foot).det_atan2(h - floor)))
+        } else {
+            let a = self.w.axis(at(h), d.map(|c| -c), x);
+            self.w.add(format!("CONICAL_SURFACE('',#{a},{r:?},{:?})", (foot - r).det_atan2(h - floor)))
+        };
+        let (upper, lower) = (self.bound(&[(top, true)], true), self.bound(&[(bottom, false)], true));
+        let wall = self.w.add(format!("ADVANCED_FACE('',(#{upper},#{lower}),#{wall},.F.)"));
+        let plane = self.w.add(format!("PLANE('',#{a})"));
+        let disc = self.bound(&[(bottom, true)], true);
+        let disc = self.w.add(format!("ADVANCED_FACE('',(#{disc}),#{plane},.T.)"));
+        self.faces.extend([wall, disc]);
+    }
     /// On a ball about the origin, a square pocket 2 `half` wide about the −y axis, from the sphere in to a flat floor at
     /// y = −`floor`: its rim four arcs of the sphere's circles in the planes x = ±`half` and
     /// z = ±`half`, its walls and floor planes. Each face's loop is put counter-clockwise about
@@ -1446,6 +1491,240 @@ fn a_ball_with_holes_clear_of_its_seam_written_with_a_pole_vertex_loop_imports_w
     let area = (ball.1 - 16.0 * radius / s + 16.0 * (s - 6.0) + 16.0, ball.1 - 16.0 + 16.0 * (radius - 6.0) + 16.0);
     check("a square pocket along -y", file.file(), 6, true, (volume, area));
     assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// #34324: the same ball with neither a seam nor a vertex loop, its sphere's face bounded by the
+/// rims of its holes alone, each run clockwise about the outward normal. Such a face was taken for
+/// what one rim encloses, and the solid came in as the pieces cut out of the ball. One rim bounds
+/// the sphere's two sides alike, so the wall beside it has to say that it runs the right way
+/// round: a cylinder's or a cone's, with a seam line or between its two rims alone. Two rims or
+/// more bound one face only, the sphere less what they enclose.
+///
+/// The ball of radius R loses, for a hole of radius r from the sphere at h = √(R² − r²) to a floor
+/// of radius f at a from the centre, the cap π(R − h)²(2R + h)/3 and the cone's frustum
+/// π(h − a)(r² + rf + f²)/3 (a cylinder for f = r); its surface loses the cap's 2πR(R − h) for
+/// the wall's π(r + f)√((h − a)² + (r − f)²) and the floor's πf². A flat cut is the hole whose
+/// floor is its rim's plane.
+#[test]
+fn a_ball_with_holes_written_without_a_seam_imports_whole() {
+    use std::f64::consts::PI;
+    let (radius, r) = (10.5_f64, 3.0_f64);
+    // What a hole takes from the ball's volume, and what it adds to its area.
+    let hole = |r: f64, foot: f64, floor: f64| {
+        let h = (radius * radius - r * r).sqrt();
+        let cap = radius - h;
+        (
+            PI * cap * cap * (2.0 * radius + h) / 3.0 + PI * (h - floor) * (r * r + r * foot + foot * foot) / 3.0,
+            PI * (r + foot) * (h - floor).det_hypot(r - foot) + PI * foot * foot - 2.0 * PI * radius * cap,
+        )
+    };
+    let flat = |at: f64| hole((radius * radius - at * at).sqrt(), (radius * radius - at * at).sqrt(), at);
+    let unit = |a: [f64; 3]| {
+        let l = (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt();
+        [a[0] / l, a[1] / l, a[2] / l]
+    };
+    let tilted = unit([-0.2, 1.0, 0.3]);
+    let across = unit([tilted[1], -tilted[0], 0.0]);
+    let slanted = unit([-1.0, 0.3, 0.4]);
+    let beside = unit([slanted[1], -slanted[0], 0.0]);
+    let (x, y, z) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    let minus = |a: [f64; 3]| a.map(|c| -c);
+    let ball = |centre: [f64; 3], holes: &dyn Fn(&mut PoleLoopBall)| {
+        let mut file = PoleLoopBall::bounded_by_rims(centre, radius);
+        holes(&mut file);
+        file.file()
+    };
+    let (origin, far) = ([0.0; 3], [3000.0, -2000.0, 1000.0]);
+    type Holes<'a> = &'a dyn Fn(&mut PoleLoopBall);
+    let cases: [(&str, [f64; 3], Holes, usize, Vec<(f64, f64)>); 13] = [
+        ("a blind hole", origin, &|b| b.bore(y, z, r, Some(6.0)), 3, vec![hole(r, r, 6.0)]),
+        ("a blind hole, tilted, far from the origin", far, &|b| b.bore(tilted, across, r, Some(6.0)), 3, vec![hole(r, r, 6.0)]),
+        ("its wall without a seam", origin, &|b| b.tapered(y, z, [r, r], 6.0), 3, vec![hole(r, r, 6.0)]),
+        ("a hole that narrows", origin, &|b| b.tapered(slanted, beside, [r, 1.0], 6.0), 3, vec![hole(r, 1.0, 6.0)]),
+        ("a hole that widens", origin, &|b| b.tapered(slanted, beside, [r, 4.0], 6.0), 3, vec![hole(r, 4.0, 6.0)]),
+        (
+            "two flat cuts",
+            origin,
+            &|b| {
+                b.cut(x, y, 8.0);
+                b.cut(y, z, 8.0);
+            },
+            3,
+            vec![flat(8.0), flat(8.0)],
+        ),
+        (
+            "two blind holes",
+            origin,
+            &|b| {
+                b.bore(y, z, r, Some(6.0));
+                b.bore(slanted, beside, r, Some(5.0));
+            },
+            5,
+            vec![hole(r, r, 6.0), hole(r, r, 5.0)],
+        ),
+        (
+            "a narrowing hole and a cut far larger",
+            origin,
+            &|b| {
+                b.tapered(tilted, across, [r, 1.0], 6.0);
+                b.cut(minus(slanted), beside, 1.0);
+            },
+            4,
+            vec![hole(r, 1.0, 6.0), flat(1.0)],
+        ),
+        ("a cut on each of four sides", origin, &|b| [x, y, minus(x), minus(y)].into_iter().for_each(|d| b.cut(d, z, 8.0)), 5, vec![flat(8.0); 4]),
+        (
+            "a blind hole on each of six sides, off the sphere's axis",
+            origin,
+            &|b| {
+                let third = unit([
+                    tilted[1] * across[2] - tilted[2] * across[1],
+                    tilted[2] * across[0] - tilted[0] * across[2],
+                    tilted[0] * across[1] - tilted[1] * across[0],
+                ]);
+                for (d, e) in [(tilted, across), (across, third), (third, tilted)] {
+                    b.tapered(d, e, [r, r], 8.0);
+                    b.tapered(minus(d), e, [r, r], 8.0);
+                }
+            },
+            13,
+            vec![hole(r, r, 8.0); 6],
+        ),
+        // About the first cut, along +x, the others together reach every angle: four of them 30° from
+        // the plane square to +x on its side, each 25° from centre to rim, and four 30° from it on the
+        // other side, in between. So the seam starts from another cut.
+        (
+            "nine cuts",
+            origin,
+            &|b| {
+                b.cut(x, y, radius * 20.0_f64.to_radians().det_cos());
+                for k in 0..8 {
+                    let (up, (s, c)) = (if k % 2 == 0 { 0.5 } else { -0.5 }, (22.5 + 45.0 * f64::from(k)).to_radians().det_sin_cos());
+                    let level = 0.75_f64.sqrt();
+                    b.cut([up, level * s, level * c], [0.0, c, -s], radius * 25.0_f64.to_radians().det_cos());
+                }
+            },
+            10,
+            std::iter::once(flat(radius * 20.0_f64.to_radians().det_cos())).chain(vec![flat(radius * 25.0_f64.to_radians().det_cos()); 8]).collect(),
+        ),
+        ("a cut flat", origin, &|b| b.cut(y, z, 8.0), 2, vec![flat(8.0)]),
+        ("a square pocket", origin, &|b| b.square_pocket(2.0, 6.0), 6, Vec::new()),
+    ];
+    let mut failed = Vec::new();
+    for (case, centre, holes, faces, taken) in cases {
+        let imp = match step_import(&ball(centre, holes)) {
+            Ok(imp) => imp,
+            Err(e) => {
+                failed.push(format!("{case}: {e}"));
+                continue;
+            }
+        };
+        let body = imp.bodies.first();
+        let closed = imp.bodies.len() == 1 && body.is_some_and(|b| b.closed && b.refused.is_none());
+        let m = body.and_then(|b| measure(&b.body).ok());
+        let volume = 4.0 / 3.0 * PI * radius.det_powi(3) - taken.iter().map(|t| t.0).sum::<f64>();
+        let area = 4.0 * PI * radius * radius + taken.iter().map(|t| t.1).sum::<f64>();
+        // The pocket's walls are cut by the sphere: its volume lies between its prism's to the
+        // rim's corners, at √(R² − 8), and to the sphere's top.
+        let fits = m.as_ref().is_some_and(|m| {
+            m.faces == faces
+                && if taken.is_empty() {
+                    volume - 16.0 * (radius - 6.0) < m.volume && m.volume < volume - 16.0 * ((radius * radius - 8.0).sqrt() - 6.0)
+                } else {
+                    rel(m.volume, volume) < 1e-6 && rel(m.area, area) < 1e-6
+                }
+        });
+        let sound = !imp.warnings.iter().any(|w| w.contains("needs repair") || w.contains("left out") || w.contains("turned"));
+        if !closed || !fits || !sound {
+            failed.push(format!(
+                "{case}: closed {closed}, {:?} against {faces} faces, volume {volume}, area {area}: {:?}",
+                m.map(|m| (m.faces, m.volume, m.area)),
+                imp.warnings
+            ));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
+
+/// A ball of radius 5 squashed to 3/5 along its axis, a revolved ellipse, cut flat by planes
+/// parallel to the axis and written with no seam (#34324). The seam it gets lies on a quarter line
+/// of the revolution, the first that the cuts leave clear: they are put across the first, the
+/// second and the third, and across two at once. Squashing scales every volume by 3/5: the ball
+/// less the cap past a plane at 3 from the centre is 448π/3, and less those past two planes at 4,
+/// 472π/3.
+#[test]
+fn a_revolved_ellipse_cut_flat_and_written_without_a_seam_imports_whole() {
+    use std::f64::consts::PI;
+    let (whole, two) = (0.6 * 448.0 * PI / 3.0, 0.6 * 472.0 * PI / 3.0);
+    for (what, cuts, volume) in [
+        ("across the profile", &[(0.0_f64, 3.0_f64)][..], whole),
+        ("a quarter turn on", &[(90.0, 3.0)], whole),
+        ("half a turn on", &[(180.0, 3.0)], whole),
+        ("across two quarter lines", &[(45.0, 3.0)], whole),
+        ("two cuts", &[(0.0, 4.0), (90.0, 4.0)], two),
+    ] {
+        let mut w = Entities::default();
+        let a = w.axis([0.0; 3], [0.0, -1.0, 0.0], [1.0, 0.0, 0.0]);
+        let profile = w.add(format!("ELLIPSE('',#{a},5.,3.)"));
+        let (o, z) = (w.add("CARTESIAN_POINT('',(0.,0.,0.))"), w.add("DIRECTION('',(0.,0.,1.))"));
+        let axis = w.add(format!("AXIS1_PLACEMENT('',#{o},#{z})"));
+        let surface = w.add(format!("SURFACE_OF_REVOLUTION('',#{profile},#{axis})"));
+        let (mut bounds, mut faces) = (Vec::new(), Vec::new());
+        for &(angle, h) in cuts {
+            let (s, c) = angle.to_radians().det_sin_cos();
+            let (d, along) = ([c, s, 0.0], [-s, c, 0.0]);
+            let r = (25.0 - h * h).sqrt();
+            let at = [h * c, h * s, 0.0];
+            let a = w.axis(at, d, along);
+            let rim = w.add(format!("ELLIPSE('',#{a},{r:?},{:?})", 0.6 * r));
+            let v = w.vertex([at[0] + r * along[0], at[1] + r * along[1], 0.0]);
+            let rim = w.add(format!("EDGE_CURVE('',#{v},#{v},#{rim},.T.)"));
+            let plane = w.add(format!("PLANE('',#{a})"));
+            faces.push(w.face(&[(rim, true)], plane));
+            let e = w.add(format!("ORIENTED_EDGE('',*,*,#{rim},.F.)"));
+            let l = w.add(format!("EDGE_LOOP('',(#{e}))"));
+            bounds.push(format!("#{}", w.add(format!("FACE_BOUND('',#{l},.T.)"))));
+        }
+        faces.push(w.add(format!("ADVANCED_FACE('',({}),#{surface},.T.)", bounds.join(","))));
+        let imp = step_import(&w.solid(&faces)).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+        assert!(!imp.warnings.iter().any(|w| w.contains("turned over") || w.contains("needs repair")), "{what}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(rel(m.volume, volume) < 1e-6, "{what}: volume {} vs {volume}", m.volume);
+    }
+}
+
+/// A rim that a file writes the wrong way round is still repaired beside a round wall (#34324): a
+/// peg of radius 3 and height 4 with a dome of a sphere of radius 5, the sphere's axis across the
+/// peg. Its sphere's rim runs counter-clockwise about the outward normal round the dome, or is
+/// written clockwise, as the rest of the sphere's would be. The wall is the right way round and
+/// runs the rim the same way as the sphere's face there, so the dome stays: the cylinder's 36π and
+/// the cap's π·1²·(3·5 − 1)/3, so 122π/3.
+#[test]
+fn a_domed_peg_whose_domes_rim_is_written_the_wrong_way_keeps_its_dome() {
+    use std::f64::consts::PI;
+    for (what, way) in [("the right way round", true), ("the wrong way round", false)] {
+        let mut b = PoleLoopBall::bounded_by_rims([0.0; 3], 5.0);
+        let (d, x) = ([0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        let (top, _) = b.circle([0.0, 4.0, 0.0], d, x, 3.0);
+        let (bottom, _) = b.circle([0.0; 3], d, x, 3.0);
+        let rim = b.bound(&[(top, way)], true);
+        b.bounds.push(rim);
+        let a = b.w.axis([0.0; 3], d, x);
+        let (cylinder, plane) = (b.w.add(format!("CYLINDRICAL_SURFACE('',#{a},3.)")), b.w.add(format!("PLANE('',#{a})")));
+        let (upper, lower) = (b.bound(&[(top, false)], true), b.bound(&[(bottom, true)], true));
+        let base = b.bound(&[(bottom, false)], true);
+        let wall = b.w.add(format!("ADVANCED_FACE('',(#{upper},#{lower}),#{cylinder},.T.)"));
+        let base = b.w.add(format!("ADVANCED_FACE('',(#{base}),#{plane},.F.)"));
+        b.faces.extend([wall, base]);
+        let imp = step_import(&b.file()).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert_eq!(imp.bodies.len(), 1, "{what}: {:?}", imp.warnings);
+        assert!(imp.bodies[0].closed, "{what}: {:?}", imp.warnings);
+        assert_eq!(imp.warnings.iter().any(|w| w.contains("1 faces turned over")), !way, "{what}: {:?}", imp.warnings);
+        let m = measure(&imp.bodies[0].body).unwrap_or_else(|e| panic!("{what}: {e}"));
+        assert!(rel(m.volume, 122.0 * PI / 3.0) < 1e-6, "{what}: volume {}", m.volume);
+    }
 }
 
 /// A 30 × 30 × 10 block with a Ø14 hole through it, its top edge rounded at 1 mm, as SolidCraft
