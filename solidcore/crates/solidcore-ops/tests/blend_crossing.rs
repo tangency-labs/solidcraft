@@ -994,6 +994,7 @@ fn both_rims_of_a_disc_past_half_its_height_build_what_each_takes_alone() {
 /// asked edge, in the asked order: none, as nothing overflows. The body is that of the same
 /// notch 3 radians round the disc, where the seam is far from it.
 #[test]
+#[allow(clippy::disallowed_methods)] // test code placing points on the rim (docs/layers.md §4)
 fn seam_pieces_of_a_disc_s_rims_past_half_its_height_flag_every_asked_edge() {
     all_fixes();
     let (rad, notch, gap) = (5.0, 1.5, 0.4);
