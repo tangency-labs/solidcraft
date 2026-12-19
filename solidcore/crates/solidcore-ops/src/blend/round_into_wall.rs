@@ -177,9 +177,7 @@ pub(super) fn blend_into_walls(
     let Some((out, made)) = built else {
         return Ok(None);
     };
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
+    body.take_from_unchanged(&out, seen)?;
     Ok(Some(made))
 }
 
@@ -370,6 +368,7 @@ fn build(
     };
     let blended = match blend_impl_in(
         &without,
+        &mut without.content(),
         None,
         kind,
         &at,

@@ -249,9 +249,7 @@ fn cut_by_cone(
             "the cut of a threaded rim's chamfer made no face on its cone",
         ));
     }
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
+    body.take_from_unchanged(&out, seen)?;
     Ok(made)
 }
 

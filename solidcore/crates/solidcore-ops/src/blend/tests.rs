@@ -902,7 +902,7 @@ fn a_rejected_selection_leaves_the_newer_body_available_for_install() {
     let got = read_selection("stale", &plate, &mut at, |_, _| Ok(()));
     assert_eq!(got, Err(Error::ChangedMeanwhile));
     assert_eq!(plate.edits_now(), seen);
-    assert!(plate.take_from_unchanged(&built, seen));
+    assert!(plate.take_from_unchanged(&built, seen).is_ok());
 }
 
 #[test]
@@ -944,7 +944,10 @@ fn a_selection_cannot_return_with_a_swapped_back_brep() {
     swap();
     let wrong = plate.copy().unwrap();
     swap();
-    assert!(!plate.take_from_same(&wrong, &at));
+    assert_eq!(
+        plate.take_from_same(&wrong, &at),
+        Err(Error::ChangedMeanwhile)
+    );
     let got = read_selection("swapped back", &plate, &mut at, |_, _| Ok(()));
     assert_eq!(got, Err(Error::ChangedMeanwhile));
     assert!((plate.volume(1e-8).unwrap() - 7200.0).abs() < 1e-8);
@@ -1013,4 +1016,93 @@ fn the_first_refusal_does_not_authorize_a_round_on_a_new_plate() {
     assert!(TURNS_EDIT.with(std::cell::Cell::take).is_none());
     assert_eq!(got, Err(Error::ChangedMeanwhile));
     assert_eq!(plate.counts().unwrap(), [6, 12, 8]);
+}
+
+#[test]
+fn the_fit_belongs_to_the_plate_that_refused_the_round() {
+    crate::session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let all: Vec<_> = (0..12).collect();
+    let plate = crate::make_box([0.; 3], [40., 30., 6.]).unwrap();
+    let ask = || blend(&plate, Blend::Round, &all, &[3.01], &[], Corners::Filled);
+    assert!(matches!(ask(),Err(Error::TooLarge{size,builds:true,..}) if (size-2.999).abs()<1e-9));
+    TURNS_EDIT.with(|e| e.set(Some((TurnsEditAt::BeforeFit, moved))));
+    let got = ask();
+    assert!(TURNS_EDIT.with(std::cell::Cell::take).is_none());
+    assert!(matches!(got, Err(Error::ChangedMeanwhile)), "{got:?}");
+    assert_eq!(
+        crate::session::failed_so_far(),
+        (Some(Error::ChangedMeanwhile.failure_code("blend")), None)
+    );
+}
+
+#[test]
+fn the_rim_plan_requires_the_selected_plate() {
+    let plate = crate::make_box([0.; 3], [40., 30., 6.]).unwrap();
+    let selected = plate.content();
+    let order = plate.own_order();
+    *plate.lock() = Brep::new();
+    for order in [None, Some(&order)] {
+        let asked = Asked {
+            order,
+            edges: &[0],
+            each: &[1.],
+            edge_turns: &[],
+        };
+        assert_eq!(
+            chain_runs_on(&plate, &selected, order, &[0]),
+            Err(Error::ChangedMeanwhile)
+        );
+        let got = curved_rim_in_passes(&plate, &selected, asked, BlendOptions::default());
+        assert!(matches!(got, Err(Error::ChangedMeanwhile)), "{got:?}");
+    }
+}
+
+#[test]
+fn cancellation_after_turns_keeps_the_original_body() {
+    crate::session::set_thread_fixes(crate::test_corpus::solidcraft_fixes::solidcraft_fix_names())
+        .unwrap();
+    let plate = crate::make_box([0.; 3], [40., 30., 6.]).unwrap();
+    let selected = plate.content();
+    let token = crate::cancel::CancelToken::new();
+    TURNS_EDIT.with(|e| {
+        e.set(Some((TurnsEditAt::AfterTurns, |_| {
+            crate::cancel::current().unwrap().cancel();
+        })));
+    });
+    let got = crate::cancel::within(&token, || {
+        blend(
+            &plate,
+            Blend::Round,
+            &(0..12).collect::<Vec<_>>(),
+            &[3.],
+            &[],
+            Corners::Filled,
+        )
+    });
+    assert!(TURNS_EDIT.with(std::cell::Cell::take).is_none());
+    assert_eq!(plate.content(), selected);
+    assert!(matches!(got, Err(Error::Cancelled)), "{got:?}");
+}
+
+#[test]
+fn a_cancelled_install_keeps_a_concurrent_move() {
+    let plate = crate::make_box([0.; 3], [40., 30., 6.]).unwrap();
+    let selected = plate.content();
+    let (built, seen) = plate.copy_counted().unwrap();
+    moved(&plate);
+    let at = plate.content();
+    let token = crate::cancel::CancelToken::new();
+    token.cancel();
+    crate::cancel::within(&token, || {
+        assert_eq!(
+            plate.take_from_same(&built, &selected),
+            Err(Error::Cancelled)
+        );
+        assert_eq!(
+            plate.take_from_unchanged(&built, seen),
+            Err(Error::Cancelled)
+        );
+    });
+    assert_eq!(plate.content(), at);
 }

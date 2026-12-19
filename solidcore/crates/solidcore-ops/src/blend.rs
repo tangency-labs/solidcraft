@@ -3122,6 +3122,7 @@ fn blend_impl(
     let made = blend_impl_tried(
         body, order, kind, edges, sizes, edge_turns, setbacks, corners, options,
     );
+    report_selection_change("blend", &made);
     op.end(&made);
     made
 }
@@ -3150,9 +3151,12 @@ fn blend_impl_tried(
         input_checked: false,
         ..options
     };
-    let made = held_or_one_offset("blend", body, || {
+    // Keep the selection through retries and the diagnostics of the refusal.
+    let mut selected = body.content();
+    let made = held_or_one_offset(body, || {
         blend_impl_in(
             body,
+            &mut selected,
             order,
             kind,
             edges,
@@ -3190,7 +3194,7 @@ fn blend_impl_tried(
                 class: solidcore::error::ErrorKind::Failed,
                 ..
             },
-        ) => match chain_runs_on(body, order, edges) {
+        ) => match chain_runs_on(body, &selected, order, edges)? {
             Some((edge, continues_into)) => Err(Error::ContinuesInto {
                 edge,
                 continues_into,
@@ -3251,21 +3255,23 @@ fn blend_impl_tried(
     let under_the_bound = below
         .filter(|_| kind == Blend::Round && fit == FitKind::Radius)
         .and_then(|bound| candidate_under(bound, asked, estimate));
+    #[cfg(test)]
+    turns_edit(TurnsEditAt::BeforeFit, body);
     for size in under_the_bound.into_iter().chain([estimate]) {
         // on a copy: a blend that builds changes the body it is given
-        let copied = match order {
-            Some(o) => body.copy_with_order(o).map(|(c, m)| (c, Some(m))),
-            None => body.copy().map(|c| (c, None)),
-        };
-        let Ok((copy, mapped)) = copied else {
-            // a copy the kernel could not make: the refusal as the kernel gave it
-            return Err(too_large(estimate, false));
+        let (copy, mapped, _) = match copy_for_picks(body, &selected, order) {
+            Ok(c) => c,
+            Err(e @ (Error::ChangedMeanwhile | Error::Cancelled | Error::OutOfFuel { .. })) => {
+                return Err(e)
+            }
+            Err(_) => return Err(too_large(estimate, false)),
         };
         let each = vec![size; sizes.len()];
         let mut tried = crate::attempts::begin("ops.blend.estimate_verify");
         tried.note("size", &size);
         let verified = blend_impl_in(
             &copy,
+            &mut copy.content(),
             mapped.as_ref(),
             kind,
             edges,
@@ -3296,11 +3302,15 @@ fn blend_impl_tried(
 /// index and the index of the edge it runs on into. `None` where none does, or where the
 /// question cannot be asked (a copy the kernel cannot make, a query that fails): asked only of a
 /// blend that has failed, it decides nothing but the refusal's reason.
+///
+/// # Errors
+/// A changed selection, cancellation or exhausted fuel during the diagnostic.
 fn chain_runs_on(
     body: &Body,
+    selected: &Content,
     order: Option<&crate::Order>,
     edges: &[usize],
-) -> Option<(usize, usize)> {
+) -> Result<Option<(usize, usize)>> {
     let run = |k: &mut Kernel, b: &mut Brep, list: &[EdgeId]| {
         let mut picked = Vec::new();
         for &i in edges {
@@ -3315,19 +3325,10 @@ fn chain_runs_on(
         let at = |x: EdgeId| list.iter().position(|&y| y == x);
         Ok(at(e).zip(at(f)))
     };
-    match order {
-        Some(order) => {
-            let (copy, mapped) = body.copy_with_order(order).ok()?;
-            with_body("chain_runs_on", &copy, |k, b| run(k, b, &mapped.edges))
-                .ok()
-                .flatten()
-        }
-        None => measure_body("chain_runs_on", body, |k, b| {
-            let list = b.edge_list().to_vec();
-            run(k, b, &list)
-        })
-        .ok()
-        .flatten(),
+    match measure_picks("chain_runs_on", body, selected, order, run) {
+        Err(e @ (Error::ChangedMeanwhile | Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+        Err(_) => Ok(None),
+        r => r,
     }
 }
 
@@ -3434,6 +3435,7 @@ enum InTurn {
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn blend_impl_in(
     body: &Body,
+    selected: &mut Content,
     order: Option<&crate::Order>,
     kind: Blend,
     edges: &[usize],
@@ -3468,8 +3470,6 @@ fn blend_impl_in(
             "a chamfer's corners are bevelled: they take no setback",
         ));
     }
-    // The picks refer to this body through every refusal and fallback.
-    let mut selected = body.content();
     let each: Vec<f64> = (0..edges.len())
         .map(|i| {
             sizes
@@ -3488,7 +3488,7 @@ fn blend_impl_in(
             edge_turns,
         };
         if let Some(made) = crate::attempts::run_opt("ops.blend.turned_over_in_turns", || {
-            turned_over_in_turns(body, &selected, asked, options)
+            turned_over_in_turns(body, selected, asked, options)
         })? {
             return Ok(made);
         }
@@ -3499,7 +3499,7 @@ fn blend_impl_in(
         // else is tried; on any other edge the plan does not apply and the blend goes on as
         // before
         if let Some(made) = crate::attempts::run_opt("ops.blend.chamfer_by_cone", || {
-            rim_cone::chamfer_by_cone(body, &selected, order, edges, &each, options.contract)
+            rim_cone::chamfer_by_cone(body, selected, order, edges, &each, options.contract)
         })? {
             return Ok(Blended {
                 dropped: vec![false; edges.len()],
@@ -3516,7 +3516,7 @@ fn blend_impl_in(
             if rest.iter().all(|x| x == d) {
                 if let Some(made) = apex_cone::chamfer_to_apex(
                     body,
-                    &selected,
+                    selected,
                     order,
                     edges,
                     apex_cone::Sizes::Equal(*d),
@@ -3546,7 +3546,7 @@ fn blend_impl_in(
             edge_turns,
         };
         if let Some(made) = crate::attempts::run_opt("ops.blend.touching_faces_first", || {
-            touching_faces_first(body, &selected, asked, options)
+            touching_faces_first(body, selected, asked, options)
         })? {
             return Ok(made);
         }
@@ -3559,7 +3559,7 @@ fn blend_impl_in(
         // local models, and nothing else is tried; on any other edges the plan does not apply
         // and the blend goes on as before
         if let Some(made) = crate::attempts::run_opt("ops.blend.round_ending_under_a_wall", || {
-            wall_carried_down::round_ending_under_a_wall(body, &selected, asked, options)
+            wall_carried_down::round_ending_under_a_wall(body, selected, asked, options)
         })? {
             return Ok(made);
         }
@@ -3571,7 +3571,7 @@ fn blend_impl_in(
         match crate::attempts::run_opt("ops.blend.running_out_narrow", || {
             blend_running_out(
                 body,
-                &selected,
+                selected,
                 order,
                 kind,
                 edges,
@@ -3607,7 +3607,7 @@ fn blend_impl_in(
         match crate::attempts::run_opt("ops.blend.running_out_swallowed", || {
             blend_running_out(
                 body,
-                &selected,
+                selected,
                 order,
                 kind,
                 edges,
@@ -3640,7 +3640,7 @@ fn blend_impl_in(
     let first = crate::attempts::run("ops.blend.session", || {
         blend_session(
             body,
-            &selected,
+            selected,
             order,
             kind,
             edges,
@@ -3679,7 +3679,7 @@ fn blend_impl_in(
             match crate::attempts::run("ops.blend.mitre_first_to_auto", || {
                 blend_session(
                     body,
-                    &selected,
+                    selected,
                     order,
                     kind,
                     edges,
@@ -3770,7 +3770,7 @@ fn blend_impl_in(
                 tried.note("cutoff", &format_args!("{cutoff:?}"));
                 let session = blend_session(
                     body,
-                    &selected,
+                    selected,
                     order,
                     kind,
                     edges,
@@ -3822,7 +3822,7 @@ fn blend_impl_in(
                 edge_turns,
             };
             match crate::attempts::run_opt("ops.blend.pinched_wall_in_turns", || {
-                pinched_wall_in_turns(body, &selected, asked, options)
+                pinched_wall_in_turns(body, selected, asked, options)
             }) {
                 Ok(Some(made)) => return made,
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -3861,7 +3861,7 @@ fn blend_impl_in(
             let leaning_only = matches!(refused, Error::NoRoom);
             match round_into_wall::blend_into_walls(
                 body,
-                &selected,
+                selected,
                 order,
                 kind,
                 edges,
@@ -3906,7 +3906,7 @@ fn blend_impl_in(
             match crate::attempts::run_opt("ops.blend.running_out", || {
                 blend_running_out(
                     body,
-                    &selected,
+                    selected,
                     order,
                     kind,
                     edges,
@@ -3943,7 +3943,7 @@ fn blend_impl_in(
                     edge_turns,
                 };
                 match crate::attempts::run_opt("ops.blend.crossing_in_turns", || {
-                    crossing_in_turns(body, &mut selected, asked, kind, options, &crossing)
+                    crossing_in_turns(body, selected, asked, kind, options, &crossing)
                 }) {
                     Ok(Some(made)) => return Ok(made),
                     Err(
@@ -3979,7 +3979,7 @@ fn blend_impl_in(
                 // stands, with that note
                 let note = crate::session::note();
                 match crate::attempts::run_opt("ops.blend.round_past_opening", || {
-                    past_opening::round_past_opening(body, &selected, order, edges, &each, options)
+                    past_opening::round_past_opening(body, selected, order, edges, &each, options)
                 }) {
                     Ok(Some(made)) => {
                         return Ok(Blended {
@@ -4015,7 +4015,7 @@ fn blend_impl_in(
                 match crate::attempts::run_opt("ops.blend.full_round_in_turns", || {
                     #[cfg(test)]
                     turns_edit(TurnsEditAt::BeforePlan, body);
-                    full_round_in_turns(body, &mut selected, asked, options)
+                    full_round_in_turns(body, selected, asked, options)
                 }) {
                     Ok(Some(made)) => return Ok(made),
                     Err(
@@ -4049,7 +4049,7 @@ fn blend_impl_in(
                 edge_turns,
             };
             match crate::attempts::run_opt("ops.blend.curved_rim_in_passes", || {
-                curved_rim_in_passes(body, &selected, asked, options)
+                curved_rim_in_passes(body, selected, asked, options)
             }) {
                 Ok(Some(made)) => Ok(made),
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
@@ -4200,9 +4200,7 @@ fn crossing_in_turns(
             whole: kind == Blend::Chamfer,
         };
         if let Some((out, made)) = in_turns(body, turned, &sequence)? {
-            if !body.take_from_same(&out, selected) {
-                return Err(Error::ChangedMeanwhile);
-            }
+            body.take_from_same(&out, selected)?;
             return Ok(Some(Blended {
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
@@ -4269,14 +4267,19 @@ fn touching_faces_first(
         return Ok(None);
     };
     // the copy keeps the order: an edge's place in it is its place in the body
-    let planned = measure_body("blend_touching_faces", body, |k, b| {
-        let native = b.edge_list().to_vec();
-        let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
-        let Some(picked) = picked else {
-            return Ok(Ok::<_, Error>(Vec::new()));
-        };
-        Ok(Ok(touching_plan(k, b, &picked, each, TURN_OVER_ANGLE)?))
-    });
+    let planned = crate::session::measure_body_taken(
+        "blend_touching_faces",
+        body.copy_selected(selected)?,
+        |k, b| {
+            let native = b.edge_list().to_vec();
+            let picked: Option<Vec<EdgeId>> =
+                places.iter().map(|&p| native.get(p).copied()).collect();
+            let Some(picked) = picked else {
+                return Ok(Ok::<_, Error>(Vec::new()));
+            };
+            Ok(Ok(touching_plan(k, b, &picked, each, TURN_OVER_ANGLE)?))
+        },
+    );
     let rounds: Vec<TouchingRound> = planned??;
     // past the plan, the round is cut or the corner is refused where it stands; a cut that
     // failed answers with its own error ([`touching_cut_left`])
@@ -4440,6 +4443,7 @@ fn touching_faces_first(
     };
     let rounded = blend_impl_in(
         &out,
+        &mut out.content(),
         None,
         Blend::Round,
         &at,
@@ -4470,9 +4474,7 @@ fn touching_faces_first(
         made.sort_unstable();
         Ok(Ok::<_, Error>(made))
     })??;
-    if !body.take_from_same(&out, selected) {
-        return Err(Error::ChangedMeanwhile);
-    }
+    body.take_from_same(&out, selected)?;
     // an asked edge is dropped where a larger round took all that the cut left of it
     let dropped = (0..edges.len())
         .map(|i| {
@@ -4554,14 +4556,19 @@ fn pinched_wall_in_turns(
         return Ok(None);
     };
     // the copy keeps the order: an edge's place in it is its place in the body
-    let planned = measure_body("blend_pinched_wall", body, |k, b| {
-        let native = b.edge_list().to_vec();
-        let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
-        let Some(picked) = picked else {
-            return Ok(Ok::<_, Error>(None));
-        };
-        Ok(Ok(pinched_wall_plan(k, b, &picked, TURN_OVER_ANGLE)?))
-    });
+    let planned = crate::session::measure_body_taken(
+        "blend_pinched_wall",
+        body.copy_selected(selected)?,
+        |k, b| {
+            let native = b.edge_list().to_vec();
+            let picked: Option<Vec<EdgeId>> =
+                places.iter().map(|&p| native.get(p).copied()).collect();
+            let Some(picked) = picked else {
+                return Ok(Ok::<_, Error>(None));
+            };
+            Ok(Ok(pinched_wall_plan(k, b, &picked, TURN_OVER_ANGLE)?))
+        },
+    );
     let Some(PinchedWall { pinches, turn_of }) = planned?? else {
         return Ok(None);
     };
@@ -4584,9 +4591,7 @@ fn pinched_wall_in_turns(
             whole: false,
         };
         if let Some((out, made)) = in_turns(body, turned, &sequence)? {
-            if !body.take_from_same(&out, selected) {
-                return Err(Error::ChangedMeanwhile);
-            }
+            body.take_from_same(&out, selected)?;
             return Ok(Some(Ok(Blended {
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
@@ -4612,12 +4617,10 @@ fn pinched_wall_in_turns(
             .iter()
             .filter_map(|&i| edge_turns.get(i).copied())
             .collect();
-        let (copy, mapped) = match order {
-            Some(o) => body.copy_with_order(o).map(|(c, m)| (c, Some(m)))?,
-            None => (body.copy()?, None),
-        };
+        let (copy, mapped, _) = copy_for_picks(body, selected, order)?;
         match blend_impl_in(
             &copy,
+            &mut copy.content(),
             mapped.as_ref(),
             Blend::Round,
             &side(edges),
@@ -4703,6 +4706,24 @@ fn with_picks<T>(
         f,
     )
     .map(|(answer, _)| answer)
+}
+
+/// Measure the selected edges on a private copy in their original order.
+///
+/// # Errors
+/// Those of [`copy_for_picks`] and the measure.
+fn measure_picks<T: crate::session::Answer>(
+    call: &'static str,
+    body: &Body,
+    selected: &Content,
+    order: Option<&crate::Order>,
+    f: impl FnOnce(&mut Kernel, &mut Brep, &[EdgeId]) -> solidcore::Result<T>,
+) -> Result<T> {
+    let (copy, mapped, _) = copy_for_picks(body, selected, order)?;
+    crate::session::measure_body_taken(call, copy, |k, b| {
+        let edges = mapped.map_or_else(|| b.edge_list().to_vec(), |o| o.edges);
+        f(k, b, &edges)
+    })
 }
 
 /// Check the selection under the lock supplying the copy, before mapping
@@ -4794,7 +4815,7 @@ fn turned_over_in_turns(
     } = asked;
     // the body the turns and the places are read off (on copies, and by a read that writes
     // nothing), which the turns' copy must be of
-    let Some(second) = turned_over_second(body, order, edges)? else {
+    let Some(second) = turned_over_second(body, selected, order, edges)? else {
         return Ok(None);
     };
     let places = match native_places(body, selected, order, edges) {
@@ -4831,33 +4852,21 @@ fn turned_over_in_turns(
 /// turn, or the measures that decide it are refused.
 ///
 /// # Errors
-/// The measure's cancellation, and the session running out of fuel.
+/// A changed selection, cancellation or exhausted fuel.
 fn turned_over_second(
     body: &Body,
+    selected: &Content,
     order: Option<&crate::Order>,
     edges: &[usize],
 ) -> Result<Option<Vec<bool>>> {
-    let classified = match order {
-        Some(order) => body.copy_with_order(order).and_then(|(copy, mapped)| {
-            with_body("chamfer_turns", &copy, |k, b| {
-                crate::tangent::turned_over(
-                    k,
-                    b,
-                    &mapped.edges,
-                    edges,
-                    TURN_OVER_ANGLE,
-                    TURN_OVER_FOLDED,
-                )
-            })
-        }),
-        None => measure_body("chamfer_turns", body, |k, b| {
-            let list = b.edge_list().to_vec();
-            crate::tangent::turned_over(k, b, &list, edges, TURN_OVER_ANGLE, TURN_OVER_FOLDED)
-        }),
-    };
+    let classified = measure_picks("chamfer_turns", body, selected, order, |k, b, list| {
+        crate::tangent::turned_over(k, b, list, edges, TURN_OVER_ANGLE, TURN_OVER_FOLDED)
+    });
     let second = match classified {
         Ok(Some(second)) => second,
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+            return Err(e)
+        }
         Ok(None) | Err(_) => return Ok(None),
     };
     Ok((second.contains(&true) && second.contains(&false)).then_some(second))
@@ -4890,7 +4899,7 @@ fn sides_turned_over_in_turns(
     let (distance, second, contract) = sides;
     // the body the turns, the places and the first faces are read off, which the turns' copy
     // must be of
-    let Some(turn) = turned_over_second(body, order, edges)? else {
+    let Some(turn) = turned_over_second(body, selected, order, edges)? else {
         return Ok(false);
     };
     let places = match native_places(body, selected, order, edges) {
@@ -4946,9 +4955,7 @@ fn sides_turned_over_in_turns(
 fn chamfer_turns(body: &Body, turned: Turned<'_>) -> Result<Option<Vec<usize>>> {
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made))) => {
-            if !body.take_from_same(&out, turned.selected) {
-                return Err(Error::ChangedMeanwhile);
-            }
+            body.take_from_same(&out, turned.selected)?;
             Ok(Some(made))
         }
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
@@ -5199,6 +5206,7 @@ fn in_turns(
                 options,
             } => blend_impl_in(
                 &out,
+                &mut out.content(),
                 None,
                 kind,
                 &at,
@@ -5265,6 +5273,7 @@ pub(crate) enum TurnsEditAt {
     /// Once its caller has read the places off the body, before the turns' copy.
     BeforeCopy,
     BeforePlan,
+    BeforeFit,
     AfterDecline,
     /// A chamfer turn refused, before another construction can use its picks.
     Refused,
@@ -5410,9 +5419,7 @@ fn full_round_in_turns(
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made))) => {
-            if !body.take_from_same(&out, selected) {
-                return Err(Error::ChangedMeanwhile);
-            }
+            body.take_from_same(&out, selected)?;
             Ok(Some(Blended {
                 dropped: vec![false; edges.len()],
                 holes: Vec::new(),
@@ -5583,8 +5590,11 @@ fn curved_rim_in_passes(
         edge_turns,
     } = asked;
     let failed = crate::session::failed_so_far();
-    let applies = measure_body("curved_rim_plan", body, |k, b| {
-        let Some(picked) = asked_edges_on(b, order, edges) else {
+    let Some(places) = native_places(body, selected, order, edges)? else {
+        return Ok(None);
+    };
+    let applies = measure_picks("curved_rim_plan", body, selected, None, |k, b, list| {
+        let Ok(picked) = each_once(list, &places) else {
             return Ok(false);
         };
         Ok(matches!(
@@ -7603,9 +7613,7 @@ fn blend_running_out(
         }
         Ok(Ok(made_faces(k, b)?.into_iter().map(|(i, _)| i).collect()))
     })??;
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
+    body.take_from_unchanged(&out, seen)?;
     Ok(Some(made))
 }
 
@@ -8310,7 +8318,11 @@ fn chamfer_sides_impl(
         )
     };
     match in_turn {
-        InTurn::No => held_or_one_offset("chamfer_sides", body, once),
+        InTurn::No => {
+            let result = held_or_one_offset(body, once);
+            report_selection_change("chamfer_sides", &result);
+            result
+        }
         InTurn::Yes => once(),
     }
 }
@@ -8324,11 +8336,7 @@ fn chamfer_sides_impl(
 /// past its limit as the radius varies (`fillets/chamfer-slot-back-wall-across-a-rounded-groove-0-4`).
 /// There the chamfer keeps main's offset, its setback varying with the wedge, rather than being
 /// refused. A cancellation, a fuel limit or a body changed meanwhile ends it at once.
-fn held_or_one_offset<T>(
-    call: &'static str,
-    body: &Body,
-    attempt: impl Fn() -> Result<T>,
-) -> Result<T> {
+fn held_or_one_offset<T>(body: &Body, mut attempt: impl FnMut() -> Result<T>) -> Result<T> {
     use solidcore::blend::fillet_executive::session::{
         open_chains_held_stationwise, with_open_chains_one_offset,
     };
@@ -8337,10 +8345,10 @@ fn held_or_one_offset<T>(
     // result only on the body still so (another call may change it between the two, and the
     // picks are indices into its lists)
     let edits = body.edits_now();
-    let again =
-        || crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(&attempt));
     let made = attempt();
-    let result = match made {
+    let again =
+        || crate::body::expecting_unchanged(body, edits, || with_open_chains_one_offset(attempt));
+    match made {
         Err(Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile) | Ok(_) => made,
         Err(_) if open_chains_held_stationwise() == before => made,
         // a refusal as too large for its faces (the room checks of a chamfer held at every
@@ -8355,12 +8363,15 @@ fn held_or_one_offset<T>(
             Err(_) => made,
         },
         Err(_) => again(),
-    };
-    // The last refusal belongs to this operation, not a discarded construction.
+    }
+}
+
+/// The last refusal belongs to the public operation, including when
+/// a diagnostic after the last attempt detected the change.
+fn report_selection_change<T>(call: &'static str, result: &Result<T>) {
     if matches!(result, Err(Error::ChangedMeanwhile)) {
         crate::session::failure_back((Some(Error::ChangedMeanwhile.failure_code(call)), None));
     }
-    result
 }
 
 /// [`chamfer_sides_impl`]'s one attempt.

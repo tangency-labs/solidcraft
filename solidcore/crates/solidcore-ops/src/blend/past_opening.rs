@@ -339,6 +339,7 @@ pub(super) fn round_past_opening(
     };
     let rounded = match blend_impl_in(
         &filled,
+        &mut filled.content(),
         None,
         Blend::Round,
         &at,
@@ -418,9 +419,7 @@ pub(super) fn round_past_opening(
     let Some(made) = made else {
         return Ok(None);
     };
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
+    body.take_from_unchanged(&out, seen)?;
     Ok(Some(made))
 }
 

@@ -164,6 +164,7 @@ fn end_piece(
     };
     let made = blend_impl_in(
         &model,
+        &mut model.content(),
         None,
         Blend::Round,
         &[place],
@@ -312,9 +313,7 @@ pub(super) fn round_ending_under_a_wall(
         Err(e) if stops(&e) => return Err(e),
         Ok(None) | Err(_) => return Err(refusal(&plan, size)),
     };
-    if !body.take_from_unchanged(&out, seen) {
-        return Err(Error::ChangedMeanwhile);
-    }
+    body.take_from_unchanged(&out, seen)?;
     Ok(Some(Blended {
         dropped: vec![false; edges.len()],
         holes: Vec::new(),
@@ -442,6 +441,7 @@ fn build(
     let sizes = vec![size; at.len()];
     let made = blend_impl_in(
         &rounded,
+        &mut rounded.content(),
         None,
         Blend::Round,
         &at,

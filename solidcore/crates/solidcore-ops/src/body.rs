@@ -715,10 +715,13 @@ impl Body {
     /// `other`'s B-rep, proof and template put in this body's place (its own dropped), for an
     /// operation whose result was built as another body, only while this body is as
     /// [`Body::copy_counted`] found it: nothing has opened its B-rep to change since `seen`.
-    /// Checked and installed under one lock, so no edit can come between. False, both bodies
-    /// untouched, where something did: the newer body stays and the result built on the older
+    /// Checked and installed under one lock, so no edit can come between. Both bodies stay
+    /// untouched where something did: the newer body stays and the result built on the older
     /// one is not installed.
-    pub(crate) fn take_from_unchanged(&self, other: &Body, seen: u64) -> bool {
+    ///
+    /// # Errors
+    /// [`Error::ChangedMeanwhile`] for a stale selection or [`Error::Cancelled`] before install.
+    pub(crate) fn take_from_unchanged(&self, other: &Body, seen: u64) -> Result<()> {
         self.take_from_where(other, |held| held.edits == seen)
     }
 
@@ -726,9 +729,12 @@ impl Body {
     /// it ([`Body::content`]): installed only while this body is still that content, so past an
     /// edit that was rolled back and past a kept edit that wrote nothing, which leave the body
     /// the copy was made of, and never past a write that was kept or a B-rep put in its place.
-    /// Checked and installed under one lock. False, both bodies untouched, where the content
+    /// Checked and installed under one lock. Both bodies stay untouched, where the content
     /// moved, or a panic left the body unfinished since (what it left is not known).
-    pub(crate) fn take_from_same(&self, other: &Body, was: &Content) -> bool {
+    ///
+    /// # Errors
+    /// [`Error::ChangedMeanwhile`] for a stale selection or [`Error::Cancelled`] before install.
+    pub(crate) fn take_from_same(&self, other: &Body, was: &Content) -> Result<()> {
         self.take_from_where(other, |held| held.revision == was.0)
     }
 
@@ -736,12 +742,19 @@ impl Body {
     /// of what this body holds and no retry expects it otherwise ([`expecting_unchanged`]),
     /// all under one lock: the install of [`Body::take_from_unchanged`] and
     /// [`Body::take_from_same`].
-    fn take_from_where(&self, other: &Body, unchanged: impl FnOnce(&Held) -> bool) -> bool {
-        let Ok(mut held) = self.0.lock() else {
-            return false;
-        };
+    ///
+    /// # Errors
+    /// [`Error::ChangedMeanwhile`] for a stale selection or [`Error::Cancelled`] before install.
+    fn take_from_where(&self, other: &Body, unchanged: impl FnOnce(&Held) -> bool) -> Result<()> {
+        let held = self.0.lock();
+        // A build can be cancelled while waiting for the destination.
+        // Decide under the same lock as the version check and the swap.
+        if crate::cancel::is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+        let mut held = held.map_err(|_| Error::ChangedMeanwhile)?;
         if !unchanged(&held) || changed_since_expected(self, held.edits) {
-            return false;
+            return Err(Error::ChangedMeanwhile);
         }
         expected_change_kept(self);
         let (brep, proof) = other.take_held();
@@ -750,7 +763,7 @@ impl Body {
         held.primitive = proof.primitive;
         held.rays = None;
         held.open_edit();
-        true
+        Ok(())
     }
 
     /// Whether the body holds the proof that it is valid and faces out (tests only).
@@ -1987,7 +2000,7 @@ mod tests {
         let inside = body.classify_point([20.0, 15.0, 5.5]).unwrap();
         assert_eq!(inside, crate::PointClass::Inside);
         assert!(
-            body.take_from_unchanged(&built, seen),
+            body.take_from_unchanged(&built, seen).is_ok(),
             "reads refused the result"
         );
         assert!((volume(&body) - 6000.0).abs() < 1e-6, "{}", volume(&body));
@@ -1999,7 +2012,7 @@ mod tests {
         crate::offset_faces(&stale, &stale.own_order(), &[stale_top], -1.0).unwrap();
         crate::offset_faces(&body, &order, &[at], 2.0).unwrap();
         assert!(
-            !body.take_from_unchanged(&stale, seen),
+            body.take_from_unchanged(&stale, seen) == Err(Error::ChangedMeanwhile),
             "installed over the offset"
         );
         assert!((volume(&body) - 8400.0).abs() < 1e-6, "{}", volume(&body));
@@ -2019,7 +2032,7 @@ mod tests {
         let built = Body::from_kernel(united(&mut k));
         let built_faces = faces(&built);
         assert_ne!(built_faces, faces(&copy));
-        assert!(body.take_from_unchanged(&built, seen));
+        assert!(body.take_from_unchanged(&built, seen).is_ok());
         assert_eq!(faces(&body), built_faces);
 
         // another call opens the body to change after the copy: the stale result is refused
@@ -2030,7 +2043,10 @@ mod tests {
         }
         let stale =
             Body::from_kernel(primitives::create_box(&mut k, Vec3::ZERO, 1.0, 1.0, 1.0).unwrap());
-        assert!(!body.take_from_unchanged(&stale, seen));
+        assert_eq!(
+            body.take_from_unchanged(&stale, seen),
+            Err(Error::ChangedMeanwhile)
+        );
         assert_eq!(faces(&body), built_faces);
         assert_eq!(faces(&stale), 6);
     }
@@ -2057,7 +2073,7 @@ mod tests {
         assert_eq!(body.lock().vertices().len(), vertices);
         assert_eq!(body.content(), before);
         assert_eq!(body.edits_now(), seen);
-        assert!(body.take_from_same(&built, &before));
+        assert!(body.take_from_same(&built, &before).is_ok());
     }
 
     #[test]
@@ -2075,8 +2091,14 @@ mod tests {
         }));
         assert!(panic.is_err() && body.is_poisoned());
         assert_eq!(body.edits_now(), seen);
-        assert!(!body.take_from_same(&built, &before));
-        assert!(!body.take_from_unchanged(&built, seen));
+        assert_eq!(
+            body.take_from_same(&built, &before),
+            Err(Error::ChangedMeanwhile)
+        );
+        assert_eq!(
+            body.take_from_unchanged(&built, seen),
+            Err(Error::ChangedMeanwhile)
+        );
         assert_eq!(body.lock().face_list().len(), 6);
         assert_eq!(built.lock().face_list().len(), faces);
     }
@@ -2107,7 +2129,7 @@ mod tests {
         assert_eq!(body.edits_now(), before, "rolled back: the count as it was");
         let built = Body::from_kernel(united(&mut k));
         let built_faces = faces(&built);
-        assert!(body.take_from_unchanged(&built, seen));
+        assert!(body.take_from_unchanged(&built, seen).is_ok());
         assert_eq!(faces(&body), built_faces);
 
         // a kept edit on another thread: the count moves, a result on the older copy is refused
@@ -2122,7 +2144,10 @@ mod tests {
         });
         let stale =
             Body::from_kernel(primitives::create_box(&mut k, Vec3::ZERO, 1.0, 1.0, 1.0).unwrap());
-        assert!(!body.take_from_unchanged(&stale, seen));
+        assert_eq!(
+            body.take_from_unchanged(&stale, seen),
+            Err(Error::ChangedMeanwhile)
+        );
         assert_eq!(faces(&body), built_faces);
     }
 
@@ -2160,7 +2185,10 @@ mod tests {
         let (_, seen) = body.copy_counted().unwrap();
         let other =
             Body::from_kernel(primitives::create_box(&mut k, Vec3::ZERO, 1.0, 1.0, 1.0).unwrap());
-        assert!(!expecting_unchanged(&body, expected, || body.take_from_unchanged(&other, seen)));
+        assert_eq!(
+            expecting_unchanged(&body, expected, || body.take_from_unchanged(&other, seen)),
+            Err(Error::ChangedMeanwhile)
+        );
         assert_eq!(body.lock().face_list().len(), 6);
 
         // on the body as expected: kept, and nothing more is expected after the first kept edit
@@ -2314,7 +2342,7 @@ mod tests {
         assert_ne!(body.edits_now(), edits, "{name}: not counted");
         let (ours, theirs) = (body.counts().unwrap(), other.counts().unwrap());
         assert!(
-            !body.take_from_unchanged(other, seen),
+            body.take_from_unchanged(other, seen) == Err(Error::ChangedMeanwhile),
             "{name}: installed over the write"
         );
         assert_eq!(body.counts().unwrap(), ours, "{name}");
@@ -2351,7 +2379,7 @@ mod tests {
         let built =
             Body::from_kernel(primitives::create_box(&mut k, Vec3::ZERO, 1.0, 1.0, 1.0).unwrap());
         assert!(
-            body.take_from_unchanged(&built, seen),
+            body.take_from_unchanged(&built, seen).is_ok(),
             "warm rays refused the result"
         );
         assert_eq!(body.counts().unwrap(), [6, 12, 8]);
@@ -2459,7 +2487,7 @@ mod tests {
         assert_eq!(body.stamp(), stamp, "an export wrote to the body");
         assert_eq!(body.edits_now(), edits, "an export counted");
         assert!(
-            body.take_from_unchanged(&other, seen),
+            body.take_from_unchanged(&other, seen).is_ok(),
             "an export refused the result"
         );
         assert_eq!(body.counts().unwrap(), [6, 12, 8]);
@@ -2526,7 +2554,7 @@ mod tests {
         assert!(r.is_err(), "{r:?}");
         assert_eq!(points(&body), at, "the move was kept");
         assert_eq!(body.edits_now(), edits, "rolled back: the count as it was");
-        assert!(body.take_from_unchanged(&other, seen));
+        assert!(body.take_from_unchanged(&other, seen).is_ok());
         assert_eq!(body.counts().unwrap(), [6, 12, 8]);
     }
 
@@ -2546,7 +2574,7 @@ mod tests {
         assert_eq!(body.stamp(), stamp, "the exit wrote to the body");
         assert_ne!(body.edits_now(), edits, "the exit was not counted");
         assert!(
-            !body.take_from_unchanged(&other, seen),
+            body.take_from_unchanged(&other, seen) == Err(Error::ChangedMeanwhile),
             "installed past the exit"
         );
         assert_eq!(other.counts().unwrap(), [6, 12, 8]);
@@ -3097,12 +3125,12 @@ mod tests {
         }
         let built = make_box([0.0; 3], [1.0; 3]).unwrap();
         assert!(
-            !body.take_from_unchanged(&built, seen),
+            body.take_from_unchanged(&built, seen) == Err(Error::ChangedMeanwhile),
             "the count's install"
         );
         assert_eq!(built.counts().unwrap(), [6, 12, 8]);
         assert!(
-            body.take_from_same(&built, &content),
+            body.take_from_same(&built, &content).is_ok(),
             "the content's install"
         );
         assert!((body.volume(1e-8).unwrap() - 1.0).abs() < 1e-6);
@@ -3165,7 +3193,7 @@ mod tests {
             }),
             ("replaced", |b| {
                 let (copy, seen) = b.copy_counted().unwrap();
-                assert!(b.take_from_unchanged(&copy, seen));
+                assert!(b.take_from_unchanged(&copy, seen).is_ok());
             }),
             ("left unfinished by a panic", |b| {
                 let exited = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -3187,7 +3215,7 @@ mod tests {
             let other = make_box([0.0; 3], [1.0; 3]).unwrap();
             let (ours, theirs) = (points(&body), points(&other));
             assert!(
-                !body.take_from_same(&other, &content),
+                body.take_from_same(&other, &content) == Err(Error::ChangedMeanwhile),
                 "{name}: installed over it"
             );
             assert_eq!(points(&body), ours, "{name}");
