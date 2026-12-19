@@ -224,6 +224,13 @@ with the motion axis along that edge. A revolute joint turns about the picked ed
 moves along it. Round edges use their circle's centre and normal. Existing saved joint origins
 keep their axes.
 
+The Browser lists named joint origins under **Joints**, even before you create a joint.
+Click the eye beside an origin to hide its marker. The folder eye hides all the markers
+and remembers the individual choices. To remove an origin, select its row and press **Delete**.
+Scripts hide one with `browser.visibility {"joints": [{"origin": "Hinge seat"}], "visible": false}`
+and select it with `select.set {"items": [{"type": "joint_origin", "name": "Hinge seat"}]}`. A
+plain name in `joints` means the joint of that name first, and the origin when no joint has it.
+
 A joint origin picked on a part inside a sub-assembly that is placed more than once stays on the
 copy it was picked on. A joint at it holds or moves that copy as a whole, since every copy shares
 the part inside. Scripts give the copy with `"path"`: the occurrence ids from the root down to the
