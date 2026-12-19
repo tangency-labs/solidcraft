@@ -3549,11 +3549,13 @@ impl RegularityForms {
         }))
     }
 
-    /// Whether `Q > 0` is certified on the whole patch: by the coefficients' ranges, or
-    /// else by the tangent bound ([`Self::tangent_certified`]). Each form's coefficients
-    /// are widened by their rounding bound, and the comparison by `gamma(8)` of the
-    /// magnitudes it compares (the few roundings of the root, the products and the sums).
-    /// A form that is not finite certifies nothing.
+    /// Whether both principal factors `1 - d k1 > 0` and `1 - d k2 > 0` are certified on
+    /// the whole patch: `Q = q0 - X q1 > 0` (by the coefficients' ranges or by the tangent
+    /// bound, [`Self::tangent_certified`]) and `2 X^3 - q1 > 0` (ruling out the doubly
+    /// inverted branch where both factors are negative and their product `Q` is positive
+    /// again, [`Self::not_inverted`]). Each form's coefficients are widened by their
+    /// rounding bound, and the comparisons by `gamma(8)` of the magnitudes compared. A form
+    /// that is not finite certifies nothing.
     ///
     /// # Errors
     ///
@@ -3569,6 +3571,9 @@ impl RegularityForms {
         let x_max = (self.x2.f.max_coefficient() + self.x2.err).sqrt();
         let x_min = x2_min.sqrt();
         let q1_max = self.q1.f.max_coefficient() + self.q1.err;
+        if !self.not_inverted(x2_min, x_min, q1_max) {
+            return Ok(false);
+        }
         // - X q1 >= - X_max q1_max where q1 may be positive, >= - X_min q1_max where not
         let worst = if q1_max > 0.0 {
             x_max * q1_max
@@ -3580,6 +3585,51 @@ impl RegularityForms {
             return Ok(true);
         }
         self.tangent_certified(b)
+    }
+
+    /// Whether `2 X^3 - q1 > 0` (equivalently `(1 - d k1) + (1 - d k2) > 0`) is certified
+    /// over the patch or at its interior midpoint `(0.5, 0.5)`. Together with `Q > 0` and
+    /// `X > 0` on the connected patch (so neither `1 - d k1` nor `1 - d k2` can cross
+    /// zero), proving their sum positive at one interior point rules out the doubly
+    /// inverted branch where both factors are negative.
+    fn not_inverted(&self, x2_min: f64, x_min: f64, q1_max: f64) -> bool {
+        if q1_max <= 0.0 {
+            return true;
+        }
+        let range_lhs = 2.0 * x_min * x2_min;
+        if range_lhs - q1_max > gamma(8) * (range_lhs + q1_max) + f64::MIN_POSITIVE {
+            return true;
+        }
+        // `eval(0.5, 0.5)` runs `du + dv` de Casteljau halvings (the same rounding bound as
+        // `Bounded::quarter`), plus the form's carried `err` and subnormal halving slack.
+        let (x2_du, x2_dv) = self.x2.f.degrees();
+        let (q1_du, q1_dv) = self.q1.f.degrees();
+        let gx = gamma(x2_du + x2_dv + 4);
+        let gq = gamma(q1_du + q1_dv + 4);
+        if !(gx >= 0.0 && gx.is_finite() && gq >= 0.0 && gq.is_finite()) {
+            return false;
+        }
+        #[allow(clippy::cast_precision_loss)]
+        let x2_sub = (x2_du + x2_dv) as f64 * f64::MIN_POSITIVE;
+        #[allow(clippy::cast_precision_loss)]
+        let q1_sub = (q1_du + q1_dv) as f64 * f64::MIN_POSITIVE;
+        let x2_err =
+            (self.x2.err + gx * self.x2.f.max_abs_coefficient() + x2_sub) * (1.0 + gamma(4));
+        let q1_err =
+            (self.q1.err + gq * self.q1.f.max_abs_coefficient() + q1_sub) * (1.0 + gamma(4));
+        if !(x2_err.is_finite() && q1_err.is_finite()) {
+            return false;
+        }
+        let x2_mid = self.x2.f.eval(0.5, 0.5) - x2_err;
+        if !positive(x2_mid) {
+            return false;
+        }
+        let q1_mid = self.q1.f.eval(0.5, 0.5) + q1_err;
+        if q1_mid <= 0.0 {
+            return true;
+        }
+        let lhs = 2.0 * x2_mid * x2_mid.sqrt();
+        lhs - q1_mid > gamma(8) * (lhs + q1_mid) + f64::MIN_POSITIVE
     }
 
     /// `Q > 0` on the whole patch from one polynomial, where `q1 >= 0`. The square root is
@@ -3643,10 +3693,16 @@ impl RegularityForms {
         Ok(least - r.err - slack > gamma(4) * (least.abs() + r.err + slack) + f64::MIN_POSITIVE)
     }
 
-    /// `Q` at the middle of the patch.
+    /// `min(Q, X (2 X^3 - q1))` at the middle of the patch: positive when both
+    /// `1 - d k1 > 0` and `1 - d k2 > 0`, negative when either principal factor is negative
+    /// (both singly and doubly inverted folds).
     fn middle(&self) -> f64 {
-        let x = self.x2.f.eval(0.5, 0.5).max(0.0).sqrt();
-        self.q0.f.eval(0.5, 0.5) - x * self.q1.f.eval(0.5, 0.5)
+        let x2 = self.x2.f.eval(0.5, 0.5).max(0.0);
+        let x = x2.sqrt();
+        let q1 = self.q1.f.eval(0.5, 0.5);
+        let q = self.q0.f.eval(0.5, 0.5) - x * q1;
+        let sum = 2.0 * x2 * x2 - x * q1;
+        q.min(sum)
     }
 
     fn quarters(&self) -> [Self; 4] {
@@ -3759,9 +3815,9 @@ impl RegularityForms {
 /// The outcome of [`certify_regular`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Regularity {
-    /// The offset is regular on the whole region (`(1 - k1 d)(1 - k2 d) > 0`).
+    /// The offset is regular on the whole region (`1 - k1 d > 0` and `1 - k2 d > 0`).
     Regular,
-    /// The offset folds: a point with `(1 - k1 d)(1 - k2 d) < 0` was proved; `largest` is
+    /// The offset folds: a point with `1 - k1 d < 0` or `1 - k2 d < 0` was proved; `largest` is
     /// the largest distance on that side that works (the smallest radius of curvature on
     /// the displaced side), finite, and less than `|d|`: the search for it also starts from
     /// the point where the fold is proved, whose radius on that side is less than `|d|`.
@@ -4307,9 +4363,11 @@ fn ivl_cross(a: V3<Ivl>, b: V3<Ivl>) -> V3<Ivl> {
 }
 
 /// Whether the offset of the face `net` by `d` is proved to fold at `(u, v)`: its point and
-/// partials there enclosed from the net, `|N|^2` proved positive and
-/// `det(I - d W) |N|^4 = |N|^4 - d |N| H + d^2 K` proved negative (module docs). An
-/// enclosure that fails proves nothing.
+/// partials there enclosed from the net, `|N|^2` proved positive, and either
+/// `det(I - d W) |N|^4 = |N|^4 - d |N| H + d^2 K` or
+/// `tr(I - d W) |N|^3 = 2 |N|^3 - d H` proved negative (the second catches the doubly
+/// inverted case where both `1 - d k1 < 0` and `1 - d k2 < 0` make `det(I - d W) > 0`).
+/// An enclosure that fails proves nothing.
 fn proved_fold(net: &Nurbs, d: f64, u: f64, v: f64) -> bool {
     let Ok(p) = nurbs_partials_over_box(net, u, u, v, v, 2, 0) else {
         return false;
@@ -4327,8 +4385,10 @@ fn proved_fold(net: &Nurbs, d: f64, u: f64, v: f64) -> bool {
     let h = e * nn + g * l - Ivl::from(2.0) * f * m;
     let k = l * nn - m * m;
     let di = Ivl::from(d);
-    let q = x2 * x2 - di * x2.sqrt() * h + di * di * k;
-    q.hi < 0.0
+    let x = x2.sqrt();
+    let q = x2 * x2 - di * x * h + di * di * k;
+    let sum = Ivl::from(2.0) * x2 * x - di * h;
+    q.hi < 0.0 || sum.hi < 0.0
 }
 
 /// A proof that the offset of `s` by `d` (along its NURB normal) over the parameter box
@@ -6551,6 +6611,157 @@ mod tests {
         let frustum = Nurb::new(frustum_net, 2, 1, ku, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
         assert!(boundary_lies_on_quadric(&frustum, BoxSide::VMin, 0.0, &cyl(25.0), 1e-5).unwrap());
         assert!(!boundary_lies_on_quadric(&frustum, BoxSide::VMin, 3.0, &cyl(28.0), 1e-5).unwrap());
+    }
+
+    /// #33140: an offset inset past both principal radii has `(1 - d k1) < 0` and
+    /// `(1 - d k2) < 0`, so their product `Q = (1 - d k1)(1 - d k2)` turns positive again
+    /// while the offset sheet is inverted inside out. Both general and pole-factored
+    /// regularity proofs must refuse it as folding (naming the smallest principal radius)
+    /// rather than certifying it regular, while outward and sub-radius offsets stay regular.
+    #[test]
+    fn issue_33140_inset_past_both_principal_radii_is_not_certified_regular() {
+        let k = Kernel::default();
+        let b = Binomials::new();
+        let pt = |x: f64, y: f64, z: f64, w: f64| CPoint::new(x * w, y * w, z * w, w);
+        let c = core::f64::consts::FRAC_1_SQRT_2;
+
+        // Synthetic doubly-inverted form: d k1 = d k2 = 2, X = 1 ->
+        // q0 = 1 + 4 = 5, q1 = 4, Q = 5 - 4 = +1 > 0, but 2 X^3 - q1 = -2 < 0.
+        let inverted = RegularityForms {
+            q0: Bounded::exact(Bernstein2::constant(5.0)),
+            q1: Bounded::exact(Bernstein2::constant(4.0)),
+            x2: Bounded::exact(Bernstein2::constant(1.0)),
+            pole_factored: false,
+        };
+        assert!(
+            !inverted.certified(&b).unwrap(),
+            "doubly-inverted regularity form must not certify as regular"
+        );
+        // Regular form with varying X where coarse range `2 x_min^3 - q1_max` is negative
+        // (0.25 - 0.5 = -0.25) while Q > 0 everywhere and `2 X^3 - q1 > 0` at the midpoint:
+        // must still certify regular on the connected patch without subdividing.
+        let varying_regular = RegularityForms {
+            q0: Bounded::exact(Bernstein2::constant(1.0)),
+            q1: Bounded::exact(Bernstein2::constant(0.5)),
+            x2: Bounded::exact(Bernstein2::new(1, 0, vec![0.25, 2.25]).unwrap()),
+            pole_factored: false,
+        };
+        assert!(
+            varying_regular.certified(&b).unwrap(),
+            "regular form with positive Q and positive midpoint trace must certify"
+        );
+
+        // 1. Exact rational biquadratic octant of a sphere of radius R = 5 (outward normal
+        //    S_u x S_v points away from origin, so inset is d < 0, outward is d > 0).
+        //    Pole at v = 1 exercises RegularityForms::new_pole.
+        let r = 5.0_f64;
+        let horiz = [(1.0, 0.0, 1.0), (1.0, 1.0, c), (0.0, 1.0, 1.0)];
+        let merid = [(1.0, 0.0, 1.0), (1.0, 1.0, c), (0.0, 1.0, 1.0)];
+        let sphere_net: Vec<Vec<CPoint>> = horiz
+            .iter()
+            .map(|&(hx, hy, hw)| {
+                merid
+                    .iter()
+                    .map(|&(mr, mz, mw)| pt(r * hx * mr, r * hy * mr, r * mz, hw * mw))
+                    .collect()
+            })
+            .collect();
+        let quad_knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let polar_octant =
+            Nurb::new(sphere_net, 2, 2, quad_knots.clone(), quad_knots.clone()).unwrap();
+
+        // Check orientation: outward offset (+10) and sub-radius inset (-2) are regular;
+        // inset past both principal radii (-10 = -2R) must fold with largest ~ R = 5.
+        assert_eq!(
+            certify_regular(&k, &polar_octant, 10.0, None).unwrap(),
+            Regularity::Regular
+        );
+        assert_eq!(
+            certify_regular(&k, &polar_octant, -2.0, None).unwrap(),
+            Regularity::Regular
+        );
+        match certify_regular(&k, &polar_octant, -10.0, None).unwrap() {
+            Regularity::Folds { largest, .. } => {
+                assert!((largest - r).abs() < 1e-6, "polar octant largest={largest}");
+            }
+            other => panic!("polar octant inset -10 (2R) expected Folds, got {other:?}"),
+        }
+        // Exact collapse at d = -R (1 - d k1 = 1 - d k2 = 0) must not certify regular or fold.
+        assert_eq!(
+            certify_regular(&k, &polar_octant, -5.0, None).unwrap(),
+            Regularity::NotCertified
+        );
+        // Direct fold witness on the sphere: doubly inverted (-10) folds; collapse (-5),
+        // valid inset (-2), and outward (+10) do not.
+        let sphere_witness = witness_net(&polar_octant).unwrap();
+        assert!(proved_fold(&sphere_witness, -10.0, 0.5, 0.25));
+        assert!(!proved_fold(&sphere_witness, -5.0, 0.5, 0.25));
+        assert!(!proved_fold(&sphere_witness, -2.0, 0.5, 0.25));
+        assert!(!proved_fold(&sphere_witness, 10.0, 0.5, 0.25));
+
+        // 2. Non-polar sub-patch of the same sphere (v in [0, 0.5], no pole): exercises the
+        //    general RegularityForms::new path.
+        let sub_box = Some([0.0, 1.0, 0.0, 0.5]);
+        assert_eq!(
+            certify_regular(&k, &polar_octant, 10.0, sub_box).unwrap(),
+            Regularity::Regular
+        );
+        assert_eq!(
+            certify_regular(&k, &polar_octant, -2.0, sub_box).unwrap(),
+            Regularity::Regular
+        );
+        match certify_regular(&k, &polar_octant, -10.0, sub_box).unwrap() {
+            Regularity::Folds { largest, .. } => {
+                assert!(
+                    (largest - r).abs() < 1e-6,
+                    "non-polar sphere largest={largest}"
+                );
+            }
+            other => panic!("non-polar sphere inset -10 (2R) expected Folds, got {other:?}"),
+        }
+
+        // 3. Polynomial dome z = -(x^2 / 4 + y^2 / 10) over [-0.5, 0.5]^2: principal radii
+        //    at the apex are R1 = 2 and R2 = 5 (outward normal +Z, so inset is d < 0).
+        //    Singly inverted (-3: R1 < |d| < R2) and doubly inverted (-10: |d| > R2) must
+        //    both report Folds with largest ~ R1 = 2; outward (+10) and inset (-1) stay Regular.
+        let xs = [-0.5_f64, 0.0, 0.5];
+        let ys = [-0.5_f64, 0.0, 0.5];
+        // For quadratic f(x) = -a x^2 on [-h, h], Bezier control values are [-a h^2, +a h^2, -a h^2].
+        let bz = |h: f64, a: f64| [-a * h * h, a * h * h, -a * h * h];
+        let zx = bz(0.5, 0.25);
+        let zy = bz(0.5, 0.10);
+        let dome_net: Vec<Vec<CPoint>> = xs
+            .iter()
+            .zip(zx.iter())
+            .map(|(&x, &zxi)| {
+                ys.iter()
+                    .zip(zy.iter())
+                    .map(|(&y, &zyj)| pt(x, y, zxi + zyj, 1.0))
+                    .collect()
+            })
+            .collect();
+        let dome = Nurb::new(dome_net, 2, 2, quad_knots.clone(), quad_knots).unwrap();
+        assert_eq!(
+            certify_regular(&k, &dome, 10.0, None).unwrap(),
+            Regularity::Regular
+        );
+        assert_eq!(
+            certify_regular(&k, &dome, -1.0, None).unwrap(),
+            Regularity::Regular
+        );
+        // Singly inverted (-3: R1 < |d| < R2), mixed fold/collapse (-5: |d| = R2 > R1),
+        // and doubly inverted (-10: |d| > R2) must all report Folds with largest ~ R1 = 2.
+        for d in [-3.0, -5.0, -10.0] {
+            match certify_regular(&k, &dome, d, None).unwrap() {
+                Regularity::Folds { largest, .. } => {
+                    assert!(
+                        (largest - 2.0).abs() < 1e-4,
+                        "dome d={d} expected largest ~ 2.0, got {largest}"
+                    );
+                }
+                other => panic!("dome d={d} expected Folds, got {other:?}"),
+            }
+        }
     }
 
     /// #32854: a rational cone frustum tapering to a tiny tip circle (radius 2e-5) far from
