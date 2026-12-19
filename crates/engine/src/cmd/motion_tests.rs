@@ -1177,7 +1177,18 @@ fn exploded_views_show_without_changing_the_design() {
     assert!(
         (run(&mut s, "inspect.measure", json!({"bodies": [names[1]]}))["bodies"][0]["bbox"]["min"][2].as_f64().unwrap_or(0.0) - 50.0).abs() < 1e-6
     );
-    assert_eq!(run(&mut s, "explode.list", json!({}))["views"].as_array().map(Vec::len), Some(2));
+    let list = run(&mut s, "explode.list", json!({}));
+    assert_eq!(list["views"].as_array().map(Vec::len), Some(2));
+    // The list says which view is shown, so a view switch can mark it (#26898).
+    assert_eq!(list["shown"], list["views"][1]["id"], "{list}");
+    run(&mut s, "explode.show", json!({"view": "Apart"}));
+    let list = run(&mut s, "explode.list", json!({}));
+    assert_eq!(list["shown"], list["views"][0]["id"], "{list}");
+    run(&mut s, "explode.show", json!({"view": null}));
+    assert!(run(&mut s, "explode.list", json!({}))["shown"].is_null());
+    run(&mut s, "explode.show", json!({"view": "Hand"}));
+    run(&mut s, "explode.delete", json!({"view": "Hand"}));
+    assert!(run(&mut s, "explode.list", json!({}))["shown"].is_null(), "a deleted view is not shown");
 }
 
 /// An exploded view of every one of 100,000 placements is shown, and each refresh keeps its moves
@@ -5936,8 +5947,8 @@ fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
     let failed: f64 = unbuilt["steps"].as_array().unwrap().iter().map(|r| r[1].as_f64().unwrap() - r[0].as_f64().unwrap() + 1.0).sum();
     assert!(failed >= 1.0, "{checked}");
     assert_eq!(checked["samples"].as_f64(), Some(5.0 - failed), "{checked}");
-    // A check its work budget stops at the last sample, where the cable fails, counts the
-    // samples it reached with the cable built, not the one it stopped at: the same as in full.
+    // At the last work-limited sample the cable already fails to build. The
+    // reported checked range ends at the last sample with the cable built.
     assert_eq!(unbuilt["steps"].as_array().and_then(|r| r.last()).map(|r| r[1].clone()), Some(json!(4.0)), "{checked}");
     let p = json!({"study": "Close"});
     let mut cut = |budget| super::analysis::interference_within(&mut s, &p, budget, None);
@@ -5949,7 +5960,8 @@ fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
     }
     let stopped = cut(short).unwrap();
     assert_eq!(stopped["truncated"], json!(true), "{stopped}");
-    assert_eq!(stopped["checked_to"], json!(3.0), "{stopped}");
+    let before_unbuilt = unbuilt["first_step"].as_f64().map(|step| step - 1.0);
+    assert_eq!(stopped["checked_to"].as_f64(), before_unbuilt, "{stopped}");
     assert_eq!(stopped["samples"], checked["samples"], "{stopped}");
 }
 
@@ -6106,6 +6118,24 @@ fn an_export_with_model_threads_writes_a_previewed_joints_placement() {
     let (rest, _) = stl(&mut s, "rest.stl", true);
     assert!(rest != threaded, "the preview's turn changes the file");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #26898: of two exploded views that move the same way, `explode.list` reports the one shown,
+/// and deleting it leaves no view reported (its placements stay shown, #30315), not its twin.
+#[test]
+fn the_view_shown_is_the_one_picked_among_twins() {
+    let mut s = rail();
+    let moves = json!([{"occurrence": "B", "translate": [0, 0, 40]}]);
+    let first = run(&mut s, "explode.create", json!({"name": "Twin1", "moves": moves}))["view"].clone();
+    let second = run(&mut s, "explode.create", json!({"name": "Twin2", "moves": moves}))["view"].clone();
+    run(&mut s, "explode.show", json!({"view": "Twin2"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], second);
+    run(&mut s, "explode.show", json!({"view": "Twin1"}));
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], first);
+    run(&mut s, "explode.show", json!({"view": "Twin2"}));
+    run(&mut s, "explode.delete", json!({"view": "Twin2"}));
+    assert!(run(&mut s, "explode.list", json!({}))["shown"].is_null(), "not the twin");
+    assert!(!s.exploded.is_empty(), "the placements stay shown");
 }
 
 /// A part of a sub-assembly placed twice is in the export once for each placement, and each
@@ -6396,4 +6426,30 @@ fn explode_show_keeps_a_move_equal_to_a_saved_views() {
     assert!(save.contains("C:1 moved") && !save.contains("B:1"), "{save}");
     run(&mut s, "explode.show", json!({}));
     assert_eq!(s.pending_moves, moved);
+}
+
+/// #26898: a view is still reported as shown beside a move not captured yet (#32484), and Undo
+/// reports the view whose placements it brings back.
+#[test]
+fn the_view_shown_is_reported_beside_a_move_and_after_undo() {
+    let mut s = rail();
+    run(&mut s, "component.create", json!({"name": "C"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [60, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let c = occ(&s, "C");
+    let mut view = |name: &str, z: i32| {
+        run(&mut s, "explode.create", json!({"name": name, "moves": [{"occurrence": "B", "translate": [0, 0, z]}]}))["view"].clone()
+    };
+    let (low, _high) = (view("Low", 20), view("High", 50));
+    run(&mut s, "occurrence.move", json!({"occurrence": c, "translate": [0, 7, 0], "capture": false}));
+    run(&mut s, "explode.show", json!({"view": "Low"}));
+    assert!(s.moved_uncaptured(), "the user's move stays beside the view");
+    assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], low);
+    run(&mut s, "solid.box", json!({"length": 2, "width": 2, "height": 2, "corner": [90, 0, 0]}));
+    for view in ["High", "none"] {
+        run(&mut s, "explode.show", json!({"view": view}));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(run(&mut s, "explode.list", json!({}))["shown"], low, "after {view} and Undo");
+        run(&mut s, "edit.redo", json!({}));
+    }
 }

@@ -124,6 +124,60 @@ fn a_rebuild_on_another_kernel_starts_the_rebuild_beside_the_window_again() {
     crate::wait_for_kept_designs();
 }
 
+/// #28999: a fillet weld round a 36 mm branch tube on a 40 mm main, which builds that bead round
+/// the whole saddle before #28999, opens from a file another build saved with the bead built by
+/// this build, stopped where the faces open past 135°, and weld.status says so. Beads are laid on
+/// the final state on every evaluation (`Model::lay_weld_beads`), not taken from the saved model,
+/// so the tubes come out as saved (nothing is kept as saved) and the bead's stop is told. The bead
+/// is display only (#29046), so it is read from `Session::weld_beads`, after the bodies.
+#[test]
+fn a_tube_weld_another_build_saved_is_built_here_and_told_where_it_stops() {
+    let with_beads = |s: &Session| {
+        let beads = s.weld_beads().iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect::<Vec<_>>();
+        [volumes(s), beads].concat()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut s = Session::default();
+    s.execute("solid.cylinder", &json!({"radius": 20, "height": 120, "base": [0, 0, -60], "axis": "Z", "body_name": "Tubes"})).unwrap();
+    s.execute("solid.cylinder", &json!({"radius": 18, "height": 60, "base": [0, 0, 0], "axis": "X", "operation": "join"})).unwrap();
+    let state = s.model.state();
+    let [tubes] = state.bodies.as_slice() else { panic!("one part: {:?}", state.bodies.iter().map(|b| &b.name).collect::<Vec<_>>()) };
+    let (name, tubes) = (tubes.name.clone(), &tubes.body);
+    let branch = tubes.face_hits_by_ray([40.0, 50.0, 0.0], [0.0, -1.0, 0.0]).unwrap().into_iter().find(|h| (h.point[1] - 18.0).abs() < 1e-6).unwrap();
+    let main = tubes.face_hits_by_ray([-50.0, 0.0, -30.0], [1.0, 0.0, 0.0]).unwrap().into_iter().find(|h| (h.point[0] + 20.0).abs() < 1e-6).unwrap();
+    let weld = json!({"weld_type": "fillet", "size": {"a": 1.5}, "face": "flat", "picks": {"line": [
+        {"face": branch.point, "body": name, "index": branch.face},
+        {"face": main.point, "body": name, "index": main.face}
+    ]}});
+    let id = s.execute("weld.create", &weld).unwrap()["id"].as_u64().unwrap();
+    let stop = |s: &mut Session| -> Option<f64> {
+        let reply = s.execute("weld.status", &json!({"id": id})).unwrap();
+        assert_eq!(reply["welds"][0]["status"], "built", "{reply}");
+        let notes = reply["welds"][0]["notes"].as_array().cloned().unwrap_or_default();
+        let note = notes.iter().find(|n| n["code"] == "stops_past_fillet_angle")?;
+        assert!(note["words"]["source"].as_str().is_some_and(|w| w.contains("135")), "{reply}");
+        note["values"]["degrees"].as_f64()
+    };
+    assert_eq!(stop(&mut s), Some(135.0), "told where it stops when made");
+    let saved = s.model.saved(&s.doc).unwrap();
+    let path = with_stale_model(dir.path(), "tubes.sc", &s.doc, &saved);
+    let made = with_beads(&s);
+    assert_eq!(made.len(), 2, "the tubes and the bead: {made:?}");
+
+    // a script's open, as a design another build saved opens: the bead is built here and told
+    let mut opened = Session::default();
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    assert_eq!(stop(&mut opened), Some(135.0), "told where it stops on open");
+    let names: Vec<&str> = opened.doc.features.iter().map(|f| f.name.as_str()).collect();
+    assert_eq!(names.len(), 2, "the tubes came out the same: nothing kept as saved, {names:?}");
+    let reopened = with_beads(&opened);
+    assert_eq!(reopened.len(), 2, "{reopened:?}");
+    for ((n, v), (m, w)) in reopened.iter().zip(&made) {
+        assert!(n == m && (v - w).abs() <= 1e-6 * w, "{reopened:?} opened, {made:?} made");
+    }
+    crate::wait_for_kept_designs();
+}
+
 /// A design saved before Hole To Object ended level with a To point 2 mm above a face (it ended
 /// on the face, so the hole was 20 mm) holds that 20 mm hole in its saved model. This build makes
 /// it 18 mm. Opening it keeps the saved body and says what came out differently, and Undo shows
