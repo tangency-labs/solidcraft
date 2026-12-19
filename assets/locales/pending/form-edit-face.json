@@ -1,0 +1,23 @@
+{
+  "en": {
+    "cmd.form.edit_face": "Edit Face in Form Mode"
+  },
+  "ar": {
+    "cmd.form.edit_face": "تحرير الوجه في وضع الشكل الحر"
+  },
+  "de": {
+    "cmd.form.edit_face": "Fläche im Form-Modus bearbeiten"
+  },
+  "he": {
+    "cmd.form.edit_face": "עריכת פאה במצב צורה חופשית"
+  },
+  "ja": {
+    "cmd.form.edit_face": "フォームモードで面を編集"
+  },
+  "vi": {
+    "cmd.form.edit_face": "Sửa mặt trong chế độ hình tự do"
+  },
+  "zh": {
+    "cmd.form.edit_face": "在造型模式中编辑面"
+  }
+}

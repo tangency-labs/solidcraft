@@ -347,6 +347,10 @@ pub(super) fn numeric(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 }
 pub(super) fn output(app: &mut SolveApp, ui: &mut egui::Ui) {
+    // Edit Face in Form mode makes an Edit Face, not a Form: no fit tolerance or boolean.
+    if app.session.forms_prototype.as_ref().is_some_and(|f| f.edit_face.is_some()) {
+        return;
+    }
     let previous = (app.forms_prototype.controls.tolerance.clone(), app.forms_prototype.controls.operation);
     let profile = app.session.forms_prototype.as_ref().is_some_and(|f| f.profile.is_some());
     let tolerance = tr!(app, "forms.prototype.tolerance").to_owned();

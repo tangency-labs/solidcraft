@@ -217,3 +217,55 @@ fn locked_points_and_hostile_moves_are_refused() {
     }
     assert_eq!(net(&mut s).1, before, "nothing changed");
 }
+
+/// Edit Face in Form mode: a box's top opens as a cage of its net; its points dragged up by 2
+/// with Form mode's own drag, Finish adds the Edit Face (the walls follow: 1200 mm^3) and closes
+/// the Form. The cage's topology stays the net's: a topology tool is refused. Cancel changes
+/// nothing.
+#[test]
+fn form_mode_opens_a_face_s_net_and_finish_adds_the_edit() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+    let top = [5.0, 5.0, 10.0];
+    let opened = run(&mut s, "form.edit_face", json!({"face": top, "body": "Box"}));
+    let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+    assert!(points.len() >= 4 && points.iter().all(|p| (p[2] - 10.0).abs() < 1e-9), "{points:?}");
+    let refused_tool = s.execute("form.prototype.topology", &json!({"tool": "subdivide", "faces": [0]}));
+    assert!(refused_tool.is_err_and(|e| e.to_string().contains("control net")));
+    let ids: Vec<usize> = (0..points.len()).collect();
+    let raised: Vec<[f64; 3]> = points.iter().map(|p| [p[0], p[1], p[2] + 2.0]).collect();
+    run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": raised}));
+    run(&mut s, "form.prototype.commit", json!({}));
+    assert!(s.forms_prototype.is_none(), "Finish closes the Form");
+    let v = volume(&s, "Box");
+    assert!((v - 1200.0).abs() <= 1e-6 * 1200.0, "{v}");
+    assert!(s.doc.features.iter().any(|f| matches!(f.kind, solidcraft_doc::FeatureKind::EditFace { .. })));
+
+    let mut c = Session::default();
+    run(&mut c, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Box"}));
+    run(&mut c, "form.edit_face", json!({"face": top, "body": "Box"}));
+    run(&mut c, "form.prototype.close", json!({}));
+    assert_eq!(c.doc.features.len(), 1, "Cancel adds nothing");
+    assert!((volume(&c, "Box") - 1000.0).abs() < 1e-9);
+}
+
+/// A cylinder's side in Form mode: its seam twins are one cage point each, so the cage closes
+/// round; the top row's points dragged out from the axis by half the radius make the frustum
+/// (pi h (r^2 + r R + R^2) / 3), the cap following.
+#[test]
+fn form_mode_widens_a_cylinder_s_top_into_a_frustum() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 0], "axis": "Z", "body_name": "Can"}));
+    let net_points = edit_points(&mut s, "Can", [10.0, 0.0, 10.0]).len();
+    let opened = run(&mut s, "form.edit_face", json!({"face": [10, 0, 10], "body": "Can"}));
+    let points: Vec<[f64; 3]> = serde_json::from_value(opened["points"].clone()).unwrap();
+    assert!(points.len() < net_points, "the seam twins are one point: {} of {net_points}", points.len());
+    let (ids, out): (Vec<usize>, Vec<[f64; 3]>) =
+        points.iter().enumerate().filter(|(_, p)| (p[2] - 20.0).abs() < 1e-9).map(|(i, p)| (i, [1.5 * p[0], 1.5 * p[1], p[2]])).unzip();
+    run(&mut s, "form.prototype.set_vertices", json!({"vertices": ids, "positions": out}));
+    run(&mut s, "form.prototype.commit", json!({}));
+    let frustum = PI * 20.0 * (100.0 + 150.0 + 225.0) / 3.0;
+    let v = volume(&s, "Can");
+    assert!((v - frustum).abs() <= 1e-6 * frustum, "{v} {frustum}");
+}
