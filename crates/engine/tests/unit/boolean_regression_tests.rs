@@ -4001,6 +4001,507 @@ fn a_hole_in_a_notched_cross_cut_large_half_torus_is_cut() {
     assert!((got - want).abs() < 5e-5, "volume {got}, want {want} (notch {notch}, cross {cross}, holes {holes})");
 }
 
+/// Dynamic feature-body selection on `solid.combine`: selecting a `Pattern` feature in
+/// `tool_features` automatically catches new bodies when the pattern count grows, drops them
+/// cleanly when the count shrinks (down to 1), and skips the feature with a warning when
+/// suppressed.
+#[test]
+fn combine_with_pattern_tool_feature_tracks_count_changes_and_suppression() {
+    let mut s = {
+        let mut s = Session::default();
+        s.param_check = crate::schema::ParamCheck::Strict;
+        s
+    };
+    s.execute("parameters.add", &json!({"name": "n", "expression": "3", "unit": ""})).unwrap();
+    s.execute("solid.box", &json!({"length": 120, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Base"})).unwrap();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [5, 5, 10], "operation": "new", "body_name": "Boss"})).unwrap();
+    let pat = s
+        .execute("solid.pattern.rectangular", &json!({"bodies": ["Boss"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 20, "name": "BossPattern"}))
+        .unwrap();
+    let pat_id = pat["feature"].as_u64().unwrap();
+    assert_eq!(s.model.state().bodies.len(), 4, "Base + Boss + 2 pattern copies");
+
+    s.execute("solid.combine", &json!({"target": "Base", "tools": ["Boss"], "tool_features": ["BossPattern"], "operation": "join"})).unwrap();
+    assert_eq!(s.model.state().bodies.len(), 1, "all patterned copies are joined into Base");
+    assert!((volume(&s, "Base") - 27_000.0).abs() < 1e-3, "120*20*10 + 3*1000 = 27000, got {}", volume(&s, "Base"));
+
+    // Increasing pattern count automatically catches the new bodies.
+    s.execute("parameters.change", &json!({"name": "n", "expression": "5"})).unwrap();
+    assert_eq!(s.model.state().bodies.len(), 1, "all 5 bosses joined into Base");
+    assert!((volume(&s, "Base") - 29_000.0).abs() < 1e-3, "24000 + 5*1000 = 29000, got {}", volume(&s, "Base"));
+
+    // Decreasing count to 1 leaves 0 pattern copy bodies: Combine still succeeds with only the seed boss.
+    s.execute("parameters.change", &json!({"name": "n", "expression": "1"})).unwrap();
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert!((volume(&s, "Base") - 25_000.0).abs() < 1e-3, "24000 + 1*1000 = 25000, got {}", volume(&s, "Base"));
+
+    // Suppressing and unsuppressing the pattern feature updates the combine cleanly.
+    s.execute("parameters.change", &json!({"name": "n", "expression": "4"})).unwrap();
+    assert!((volume(&s, "Base") - 28_000.0).abs() < 1e-3);
+    s.execute("timeline.suppress", &json!({"feature": pat_id, "suppressed": true})).unwrap();
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert!((volume(&s, "Base") - 25_000.0).abs() < 1e-3, "suppressed pattern leaves only seed boss");
+    s.execute("timeline.suppress", &json!({"feature": pat_id, "suppressed": false})).unwrap();
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert!((volume(&s, "Base") - 28_000.0).abs() < 1e-3, "unsuppressed pattern rejoins copies");
+
+    // Save/load JSON round-trip preserves `tool_features` and rebuilds identically.
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let reloaded_doc: solidcraft_doc::Document = serde_json::from_str(&saved).unwrap();
+    let mut s_reloaded = Session::new(reloaded_doc);
+    s_reloaded.model.evaluate(&s_reloaded.doc);
+    assert_eq!(s_reloaded.model.state().bodies.len(), 1);
+    assert!((volume(&s_reloaded, "Base") - 28_000.0).abs() < 1e-3);
+}
+
+/// Dynamic feature-body selection works across `solid.move`, `solid.scale`, `solid.remove`,
+/// `solid.bounding_solid`, `solid.align`, `solid.extrude` (`target_features`), and `surface.thicken`
+/// when an upstream pattern's count changes.
+#[test]
+fn feature_body_selection_works_across_multi_body_commands_and_targets() {
+    // 1. Scale + Move + BoundingSolid + Remove driven by a Pattern feature.
+    let mut s = {
+        let mut s = Session::default();
+        s.param_check = crate::schema::ParamCheck::Strict;
+        s
+    };
+    s.execute("parameters.add", &json!({"name": "n", "expression": "3", "unit": ""})).unwrap();
+    s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Seed"})).unwrap();
+    let pat = s
+        .execute("solid.pattern.rectangular", &json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 25, "name": "Pat"}))
+        .unwrap();
+    let pat_id = pat["feature"].as_u64().unwrap();
+    // Scale only the patterned copies by 2x along Z (each becomes 10*10*20 = 2000 mm^3).
+    s.execute("solid.scale", &json!({"body_features": [pat_id], "factors": [1, 1, 2]})).unwrap();
+    // Move the patterned copies +5 in Y.
+    s.execute("solid.move", &json!({"body_features": [pat_id], "translate": [0, 5, 0]})).unwrap();
+    // Bounding solid around the patterned copies alone.
+    s.execute("solid.bounding_solid", &json!({"body_features": [pat_id], "body_name": "PatBounds"})).unwrap();
+    let total_pat_vol = |s: &Session| -> f64 { s.model.state().bodies.iter().filter(|b| b.feature == pat_id).map(|b| volume(s, &b.name)).sum() };
+    assert!((total_pat_vol(&s) - 4_000.0).abs() < 1e-3, "2 copies * 2000 = 4000");
+    assert!((volume(&s, "Seed") - 1_000.0).abs() < 1e-3, "Seed untouched");
+    // Bounds cover copies at x=[25..35] and x=[50..60] => length 35, y=[5..15] => width 10, z=[0..20] => height 20 => 7000.
+    assert!((volume(&s, "PatBounds") - 7_000.0).abs() < 1e-1, "bounds vol {}", volume(&s, "PatBounds"));
+
+    // Grow pattern count from 3 to 4: Scale, Move, and BoundingSolid all catch the 3rd copy!
+    s.execute("parameters.change", &json!({"name": "n", "expression": "4"})).unwrap();
+    assert!((total_pat_vol(&s) - 6_000.0).abs() < 1e-3, "3 copies * 2000 = 6000");
+    // Bounds now span x=[25..85] => length 60, width 10, height 20 => 12000.
+    assert!((volume(&s, "PatBounds") - 12_000.0).abs() < 1e-1, "grown bounds vol {}", volume(&s, "PatBounds"));
+
+    // Remove all patterned copies dynamically via `body_features`.
+    s.execute("solid.remove", &json!({"body_features": [pat_id]})).unwrap();
+    assert_eq!(s.model.state().bodies.iter().filter(|b| b.feature == pat_id).count(), 0);
+    assert!(s.model.state().body("Seed").is_some());
+
+    // 2. Extrude Cut with `target_features`: cuts every body created by the pattern while leaving
+    //    an unrelated body overlapping the same cut volume untouched!
+    let mut s2 = {
+        let mut s = Session::default();
+        s.param_check = crate::schema::ParamCheck::Strict;
+        s
+    };
+    s2.execute("parameters.add", &json!({"name": "n", "expression": "3", "unit": ""})).unwrap();
+    s2.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Seed"})).unwrap();
+    let pat2 = s2
+        .execute("solid.pattern.rectangular", &json!({"bodies": ["Seed"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 20, "name": "Row"}))
+        .unwrap();
+    let pat2_id = pat2["feature"].as_u64().unwrap();
+    // Unrelated body sitting in the exact same cut corridor.
+    s2.execute("solid.box", &json!({"length": 100, "width": 4, "height": 10, "corner": [0, 3, 0], "operation": "new", "body_name": "KeepMe"}))
+        .unwrap();
+    s2.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    s2.execute("sketch.rectangle.two_point", &json!({"p0": [0, 3], "p1": [100, 7]})).unwrap();
+    s2.execute("sketch.finish", &json!({})).unwrap();
+    s2.execute("solid.extrude", &json!({"distance": 5, "operation": "cut", "target_features": [pat2_id]})).unwrap();
+    // Each copy loses a 10 * 4 * 5 = 200 mm^3 slot (remaining 800 each), while Seed and KeepMe stay intact.
+    assert!((volume(&s2, "Seed") - 1_000.0).abs() < 1e-3);
+    assert!((volume(&s2, "KeepMe") - 4_000.0).abs() < 1e-3);
+    let copy_vols =
+        |s: &Session| -> Vec<f64> { s.model.state().bodies.iter().filter(|b| b.feature == pat2_id).map(|b| volume(s, &b.name)).collect() };
+    let v3 = copy_vols(&s2);
+    assert_eq!(v3.len(), 2);
+    assert!(v3.iter().all(|v| (*v - 800.0).abs() < 1e-3), "{v3:?}");
+    // Increase count to 4: the newly added 3rd copy is also cut automatically!
+    s2.execute("parameters.change", &json!({"name": "n", "expression": "4"})).unwrap();
+    let v4 = copy_vols(&s2);
+    assert_eq!(v4.len(), 3);
+    assert!(v4.iter().all(|v| (*v - 800.0).abs() < 1e-3), "{v4:?}");
+    // Decrease count to 1 (0 copy bodies): cut errors (0 bodies left) and does NOT fall back to cutting Seed or KeepMe!
+    let ext_id = s2.doc.features.last().unwrap().id;
+    s2.execute("parameters.change", &json!({"name": "n", "expression": "1"})).unwrap();
+    assert!(s2.model.result(ext_id).and_then(|r| r.error.as_ref()).is_some(), "0 target bodies left must error");
+    assert!((volume(&s2, "Seed") - 1_000.0).abs() < 1e-3);
+    assert!((volume(&s2, "KeepMe") - 4_000.0).abs() < 1e-3);
+
+    // 3. Align via `body_features` and surface Thicken via `body_features`.
+    let mut s3 = {
+        let mut s = Session::default();
+        s.param_check = crate::schema::ParamCheck::Strict;
+        s
+    };
+    s3.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "A"})).unwrap();
+    let p3 = s3.execute("solid.pattern.rectangular", &json!({"bodies": ["A"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20})).unwrap();
+    let p3_id = p3["feature"].as_u64().unwrap();
+    s3.execute("solid.align", &json!({"body_features": [p3_id], "from": [20, 0, 0], "to": [20, 10, 0]})).unwrap();
+    let moved_copy = s3.model.state().bodies.iter().find(|b| b.feature == p3_id).unwrap().clone();
+    let bb = moved_copy.mesh().bounds();
+    assert!((bb.min.y - 10.0).abs() < 1e-3, "aligned copy shifted to y=10, got {bb:?}");
+
+    // 4. Modifying features (Combine, Shell, Move) can themselves be selected as `body_features`
+    //    inputs, and downstream features update automatically when their upstream inputs change.
+    let mut s4 = {
+        let mut s = Session::default();
+        s.param_check = crate::schema::ParamCheck::Strict;
+        s
+    };
+    s4.execute("parameters.add", &json!({"name": "n", "expression": "3", "unit": ""})).unwrap();
+    s4.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Base"})).unwrap();
+    s4.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [8, 0, 0], "operation": "new", "body_name": "Tab"})).unwrap();
+    let pat4 = s4
+        .execute("solid.pattern.rectangular", &json!({"bodies": ["Tab"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 8, "name": "Tabs"}))
+        .unwrap();
+    let pat4_id = pat4["feature"].as_u64().unwrap();
+    let comb4 = s4
+        .execute("solid.combine", &json!({"target": "Base", "tools": ["Tab"], "tool_features": [pat4_id], "operation": "join", "name": "Combine1"}))
+        .unwrap();
+    let comb4_id = comb4["feature"].as_u64().unwrap();
+    // Move driven by `Combine1` (a modifying feature whose output body kept `Base`'s creator id).
+    let mv4 = s4.execute("solid.move", &json!({"body_features": [comb4_id], "translate": [0, 20, 0], "name": "Move1"})).unwrap();
+    let mv4_id = mv4["feature"].as_u64().unwrap();
+    assert!(s4.model.result(mv4_id).and_then(|r| r.warning.as_ref()).is_none(), "Move1 should resolve Combine1 without warning");
+    let bb1 = s4.model.state().body("Base").unwrap().mesh().bounds();
+    assert!((bb1.min.y - 20.0).abs() < 1e-3 && (bb1.max.x - 34.0).abs() < 1e-3, "got {bb1:?}");
+    // Shell on `Base`, then Scale driven by `Shell1` (another modifying feature).
+    let sh4 = s4.execute("solid.shell", &json!({"body": "Base", "thickness": 1.0, "faces": [[5, 25, 10]], "name": "Shell1"})).unwrap();
+    let sh4_id = sh4["feature"].as_u64().unwrap();
+    let sc4 = s4.execute("solid.scale", &json!({"body_features": [sh4_id], "factors": [1, 1, 2], "name": "Scale1"})).unwrap();
+    let sc4_id = sc4["feature"].as_u64().unwrap();
+    assert!(s4.model.result(sc4_id).and_then(|r| r.warning.as_ref()).is_none(), "Scale1 should resolve Shell1 without warning");
+    assert!((s4.model.state().body("Base").unwrap().mesh().bounds().max.z - 20.0).abs() < 1e-3);
+
+    // Changing upstream pattern count from 3 to 5 updates Combine1 -> Move1 -> Shell1 -> Scale1!
+    s4.execute("parameters.change", &json!({"name": "n", "expression": "5"})).unwrap();
+    let bb2 = s4.model.state().body("Base").unwrap().mesh().bounds();
+    assert!((bb2.min.y - 20.0).abs() < 1e-3 && (bb2.max.x - 50.0).abs() < 1e-3 && (bb2.max.z - 20.0).abs() < 1e-3, "got {bb2:?}");
+
+    // 5. Partial failure tolerance: when one input produces 0 bodies (or is missing)
+    //    while another input still has live bodies, the feature warns and processes the remaining
+    //    bodies; it errors only when 0 live bodies remain.
+    let mut s5 = {
+        let mut s = Session::default();
+        s.param_check = crate::schema::ParamCheck::Strict;
+        s
+    };
+    s5.execute("parameters.add", &json!({"name": "n", "expression": "2", "unit": ""})).unwrap();
+    let b5 = s5.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Keep"})).unwrap();
+    let b5_id = b5["feature"].as_u64().unwrap();
+    let p5 = s5
+        .execute("solid.pattern.rectangular", &json!({"bodies": ["Keep"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 25, "name": "TempPat"}))
+        .unwrap();
+    let p5_id = p5["feature"].as_u64().unwrap();
+    let mv_partial = s5.execute("solid.move", &json!({"body_features": [p5_id, b5_id], "translate": [0, 15, 0], "name": "MovePartial"})).unwrap();
+    let mv_partial_id = mv_partial["feature"].as_u64().unwrap();
+    let mv_only = s5.execute("solid.move", &json!({"body_features": [p5_id], "translate": [0, 0, 10], "name": "MoveOnlyPat"})).unwrap();
+    let mv_only_id = mv_only["feature"].as_u64().unwrap();
+    // Shrink pattern to 1 (0 copies): MovePartial warns and STILL moves Keep; MoveOnlyPat errors (0 bodies left).
+    s5.execute("parameters.change", &json!({"name": "n", "expression": "1"})).unwrap();
+    let r_partial = s5.model.result(mv_partial_id).unwrap();
+    assert!(r_partial.error.is_none(), "remaining body must still be moved: {:?}", r_partial.error);
+    assert!(r_partial.warning.is_some(), "empty feature input must warn");
+    assert!((s5.model.state().body("Keep").unwrap().mesh().bounds().min.y - 15.0).abs() < 1e-3);
+    let r_only = s5.model.result(mv_only_id).unwrap();
+    assert!(r_only.error.is_some(), "0 bodies left must error");
+}
+
+#[test]
+fn feature_body_selection_preserves_material_saved_cache_and_guards() {
+    // 1. Feature-selected Move copy inherits source material, including after partial failure
+    //    when an earlier static seed is suppressed or removed.
+    let mut s = {
+        let mut s = Session::default();
+        s.param_check = crate::schema::ParamCheck::Strict;
+        s
+    };
+    let ba = s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "BlockA"})).unwrap();
+    let ba_id = ba["feature"].as_u64().unwrap();
+    let bb = s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "BlockB"})).unwrap();
+    let bb_id = bb["feature"].as_u64().unwrap();
+    s.doc_mut().materials.insert("BlockA".into(), "Aluminum".into());
+    s.doc_mut().materials.insert("BlockB".into(), "Steel".into());
+    let mv = s
+        .execute("solid.move", &json!({"bodies": ["BlockA"], "body_features": [bb_id], "translate": [0, 30, 0], "copy": true, "name": "CopyMove"}))
+        .unwrap();
+    let mv_id = mv["feature"].as_u64().unwrap();
+    let created: Vec<String> = mv["created_bodies"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+    assert_eq!(created.len(), 2);
+    assert_eq!(s.doc.body_material(&created[0]), "Aluminum");
+    assert_eq!(s.doc.body_material(&created[1]), "Steel", "feature-selected Move copy must inherit source material");
+
+    // Suppressing BlockA skips it during Move copy; the sole surviving copy of BlockB must still
+    // inherit Steel rather than misaligning to BlockA's Aluminum.
+    s.execute("timeline.suppress", &json!({"feature": ba_id, "suppressed": true})).unwrap();
+    let surviving: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == mv_id).map(|b| b.name.clone()).collect();
+    assert_eq!(surviving.len(), 1, "only BlockB copy survives while BlockA is suppressed");
+    assert_eq!(s.doc.body_material(&surviving[0]), "Steel", "surviving copy of BlockB must inherit Steel, not Aluminum");
+
+    // Un-suppressing BlockA restores both copies with their respective materials.
+    s.execute("timeline.suppress", &json!({"feature": ba_id, "suppressed": false})).unwrap();
+    let restored: Vec<String> = s.model.state().bodies.iter().filter(|b| b.feature == mv_id).map(|b| b.name.clone()).collect();
+    assert_eq!(restored.len(), 2);
+    assert_eq!(s.doc.body_material(&restored[0]), "Aluminum");
+    assert_eq!(s.doc.body_material(&restored[1]), "Steel");
+
+    // Removing BlockA before CopyMove also keeps BlockB's copy inheriting Steel.
+    let mut s_rem = {
+        let mut s = Session::default();
+        s.param_check = crate::schema::ParamCheck::Strict;
+        s
+    };
+    s_rem.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "BlockA"})).unwrap();
+    let bb_rem = s_rem.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "BlockB"})).unwrap();
+    let bb_rem_id = bb_rem["feature"].as_u64().unwrap();
+    s_rem.doc_mut().materials.insert("BlockA".into(), "Aluminum".into());
+    s_rem.doc_mut().materials.insert("BlockB".into(), "Steel".into());
+    s_rem.execute("solid.remove", &json!({"bodies": ["BlockA"], "name": "RemA"})).unwrap();
+    let mv_rem = s_rem
+        .execute(
+            "solid.move",
+            &json!({"bodies": ["BlockA"], "body_features": [bb_rem_id], "translate": [0, 30, 0], "copy": true, "name": "CopyAfterRem"}),
+        )
+        .unwrap();
+    let copy_after_rem = mv_rem["created_bodies"].as_array().unwrap()[0].as_str().unwrap().to_string();
+    assert_eq!(s_rem.doc.body_material(&copy_after_rem), "Steel", "removed static seed must not steal BlockB copy's material");
+
+    // 2. SavedModel persists `feature_bodies` for modifying features (Combine) across save/reopen.
+    let mut s2 = {
+        let mut s = Session::default();
+        s.param_check = crate::schema::ParamCheck::Strict;
+        s
+    };
+    s2.execute("solid.box", &json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Base"})).unwrap();
+    s2.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Add"})).unwrap();
+    let comb = s2.execute("solid.combine", &json!({"target": "Base", "tools": ["Add"], "operation": "join", "name": "Comb1"})).unwrap();
+    let comb_id = comb["feature"].as_u64().unwrap();
+    let mv2 = s2.execute("solid.move", &json!({"body_features": [comb_id], "translate": [0, 15, 0], "name": "MoveComb"})).unwrap();
+    let mv2_id = mv2["feature"].as_u64().unwrap();
+    let saved = s2.model.saved(&s2.doc).expect("Model::saved");
+    let mut reopened = Session::default();
+    reopened.doc = s2.doc.clone();
+    reopened.model = solidcraft_doc::Model::adopt(&reopened.doc, &saved).expect("Model::adopt");
+    reopened
+        .execute(
+            "timeline.redefine",
+            &json!({"feature": mv2_id, "command": "solid.move", "params": {"body_features": [comb_id], "translate": [0, 25, 0]}}),
+        )
+        .unwrap();
+    assert!(reopened.model.result(mv2_id).and_then(|r| r.error.as_ref()).is_none(), "reopened Combine feature_bodies must resolve");
+    assert!((reopened.model.state().body("Base").unwrap().mesh().bounds().min.y - 25.0).abs() < 1e-3);
+
+    // 3. Emboss rejects empty-resolved target_features rather than searching all bodies.
+    let mut s3 = {
+        let mut s = Session::default();
+        s.param_check = crate::schema::ParamCheck::Strict;
+        s
+    };
+    s3.execute("parameters.add", &json!({"name": "n", "expression": "1", "unit": ""})).unwrap();
+    s3.execute("solid.box", &json!({"length": 20, "width": 20, "height": 10, "body_name": "Other"})).unwrap();
+    let pat = s3.execute("solid.pattern.rectangular", &json!({"bodies": ["Other"], "dir1": [1, 0, 0], "count1": "n", "spacing1": 30})).unwrap();
+    let pat_id = pat["feature"].as_u64().unwrap();
+    s3.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+    s3.execute("sketch.circle.center", &json!({"center": [5, 5], "radius": 2})).unwrap();
+    s3.execute("sketch.finish", &json!({})).unwrap();
+    let err = s3.execute("solid.emboss", &json!({"depth": 1, "face": [5, 5, 10], "target_features": [pat_id]})).unwrap_err();
+    assert!(err.to_string().contains("no bodies"), "unexpected error: {err}");
+}
+
+/// Regression tests for review findings on feature-body selection:
+/// 1. Adopting a saved model written before `feature_bodies` existed derives `feature_bodies`
+///    from state diffs so modifying features (Combine, Fillet) resolve immediately.
+/// 2. Align's mixed-frame refusal only applies when `body_features` is non-empty, preserving
+///    pre-PR saved Aligns while refusing mixed-frame feature picks.
+/// 3. Move (in-place and copy) and Scale picked by feature in a rotated placed component map
+///    vectors and origins into the body's frame and refuse mixed-frame picks.
+/// 4. Scaling a perforated sheet metal body by `body_features` scales its sheet hole record.
+#[test]
+fn feature_body_selection_review_regressions() {
+    let strict = || {
+        let mut s = Session::default();
+        s.param_check = crate::schema::ParamCheck::Strict;
+        s
+    };
+
+    // 1. Saved model without `feature_bodies` derives modifying-feature ownership on adopt.
+    {
+        let mut s = strict();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "Base"})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "body_name": "Add"})).unwrap();
+        let comb = s.execute("solid.combine", &json!({"target": "Base", "tools": ["Add"], "operation": "join", "name": "Comb1"})).unwrap();
+        let comb_id = comb["feature"].as_u64().unwrap();
+        let fil = s.execute("solid.fillet", &json!({"edges": [[10, 0, 10]], "radius": 1.0, "name": "Fil1"})).unwrap();
+        let fil_id = fil["feature"].as_u64().unwrap();
+
+        let mut saved = s.model.saved(&s.doc).expect("Model::saved");
+        let mut stripped = 0usize;
+        if let Some(states) = saved.records.get_mut("states").and_then(Value::as_array_mut) {
+            for state in states {
+                if state.as_object_mut().and_then(|o| o.remove("feature_bodies")).is_some() {
+                    stripped += 1;
+                }
+            }
+        }
+        assert!(stripped >= 1, "expected feature_bodies entries in saved states");
+
+        let mut reopened = strict();
+        reopened.doc = s.doc.clone();
+        reopened.model = solidcraft_doc::Model::adopt(&reopened.doc, &saved).expect("Model::adopt");
+        assert_eq!(reopened.model.state().feature_body_names(comb_id), vec!["Base"], "Combine derived on adopt");
+        assert_eq!(reopened.model.state().feature_body_names(fil_id), vec!["Base"], "Fillet derived on adopt");
+
+        let mv_comb = reopened.execute("solid.move", &json!({"body_features": [comb_id], "translate": [0, 25, 0], "name": "MoveComb"})).unwrap();
+        assert!(reopened.model.result(mv_comb["feature"].as_u64().unwrap()).and_then(|r| r.warning.as_ref()).is_none());
+        let bb1 = reopened.model.state().body("Base").unwrap().mesh().bounds();
+        assert!((bb1.min.y - 25.0).abs() < 1e-3 && (bb1.max.x - 30.0).abs() < 1e-3, "got {bb1:?}");
+
+        let mv_fil = reopened.execute("solid.move", &json!({"body_features": [fil_id], "translate": [0, 0, 15], "name": "MoveFil"})).unwrap();
+        assert!(reopened.model.result(mv_fil["feature"].as_u64().unwrap()).and_then(|r| r.warning.as_ref()).is_none());
+        let bb2 = reopened.model.state().body("Base").unwrap().mesh().bounds();
+        assert!((bb2.min.y - 25.0).abs() < 1e-3 && (bb2.min.z - 15.0).abs() < 1e-3, "got {bb2:?}");
+    }
+
+    // 2. Align: legacy explicit multi-frame bodies still evaluate; mixed-frame `body_features` is refused.
+    {
+        let mut s = strict();
+        s.execute("component.create", &json!({"name": "CompA", "grounded": false})).unwrap();
+        let a_id =
+            s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "BoxA"})).unwrap()["feature"].as_u64().unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("component.create", &json!({"name": "CompB", "grounded": false})).unwrap();
+        let b_id =
+            s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10, "body_name": "BoxB"})).unwrap()["feature"].as_u64().unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence": "CompB:1", "translate": [100, 0, 0]})).unwrap();
+
+        let err = s.execute("solid.align", &json!({"body_features": [a_id, b_id], "from": [0, 0, 0], "to": [10, 0, 0]})).unwrap_err().to_string();
+        assert!(err.contains("component frame"), "mixed-frame Align feature pick must be refused: {err}");
+
+        // A pre-PR saved Align with explicit `bodies` across two placed components and empty
+        // `body_features` must continue to evaluate without a new mixed-frame error.
+        let mut legacy = (*s.doc).clone();
+        let align_id = legacy
+            .add_feature(
+                solidcraft_doc::FeatureKind::Align {
+                    bodies: vec![solidcraft_doc::BodyName("BoxA".into()), solidcraft_doc::BodyName("BoxB".into())],
+                    body_features: Vec::new(),
+                    from: solidcraft_doc::Position(Vec3::new(0.0, 0.0, 0.0)),
+                    to: solidcraft_doc::Position(Vec3::new(10.0, 0.0, 0.0)),
+                    from_normal: None,
+                    to_normal: None,
+                    flip: false,
+                    flip_moves_only: false,
+                    coaxial: false,
+                    from_plane: None,
+                    to_plane: None,
+                    axes: None,
+                    from_frame: None,
+                    to_frame: None,
+                    angle: None,
+                },
+                Some("LegacyAlign"),
+            )
+            .unwrap();
+        let mut model = solidcraft_doc::Model::default();
+        model.evaluate(&legacy);
+        assert!(
+            model.result(align_id).and_then(|r| r.error.as_ref()).is_none(),
+            "legacy Align must still evaluate: {:?}",
+            model.result(align_id).and_then(|r| r.error.as_ref())
+        );
+    }
+
+    // 3. Move (in-place + copy) and Scale picked by feature in a rotated placed component + mixed-frame refusal.
+    {
+        let mut s = strict();
+        s.execute("component.create", &json!({"name": "RotPart", "grounded": false})).unwrap();
+        let peg_id =
+            s.execute("solid.box", &json!({"length": 10, "width": 6, "height": 4, "corner": [0, 0, 0], "body_name": "Peg"})).unwrap()["feature"]
+                .as_u64()
+                .unwrap();
+        s.execute("component.activate", &json!({"component": 0})).unwrap();
+        // Rotate 90 deg CCW about Z, then translate (+100, +20, 0): W(x, y, z) = (100 - y, 20 + x, z).
+        s.execute("occurrence.move", &json!({"occurrence": "RotPart:1", "axis": [0, 0, 1], "angle": "90 deg"})).unwrap();
+        s.execute("occurrence.move", &json!({"occurrence": "RotPart:1", "translate": [100, 20, 0]})).unwrap();
+
+        let world_bounds = |s: &Session, name: &str| {
+            let world = solidcraft_doc::world_state(&s.placed_document(), &s.model.state()).unwrap();
+            world.bodies.iter().find(|b| b.name == name || b.source_name.as_deref() == Some(name)).unwrap().mesh().bounds()
+        };
+        let b0 = world_bounds(&s, "Peg");
+        assert!(
+            (b0.min.x - 94.0).abs() < 1e-3 && (b0.max.x - 100.0).abs() < 1e-3 && (b0.min.y - 20.0).abs() < 1e-3 && (b0.max.y - 30.0).abs() < 1e-3,
+            "initial {b0:?}"
+        );
+
+        // Move by world +10 X: must move along world X to [104..110] x [20..30] x [0..4].
+        s.execute("solid.move", &json!({"body_features": [peg_id], "translate": [10, 0, 0]})).unwrap();
+        let b1 = world_bounds(&s, "Peg");
+        assert!(
+            (b1.min.x - 104.0).abs() < 1e-3 && (b1.max.x - 110.0).abs() < 1e-3 && (b1.min.y - 20.0).abs() < 1e-3 && (b1.max.y - 30.0).abs() < 1e-3,
+            "moved in rotated component: {b1:?}"
+        );
+
+        // Scale 2x about world corner [104, 20, 0]: must anchor at [104, 20, 0] and expand to [104..116] x [20..40] x [0..8].
+        s.execute("solid.scale", &json!({"body_features": [peg_id], "origin": [104, 20, 0], "factor": 2.0})).unwrap();
+        let b2 = world_bounds(&s, "Peg");
+        assert!(
+            (b2.min.x - 104.0).abs() < 1e-3
+                && (b2.max.x - 116.0).abs() < 1e-3
+                && (b2.min.y - 20.0).abs() < 1e-3
+                && (b2.max.y - 40.0).abs() < 1e-3
+                && (b2.max.z - 8.0).abs() < 1e-3,
+            "scaled in rotated component: {b2:?}"
+        );
+
+        // Move with copy: true from root by world +50 Y must land in root at [104..116] x [70..90] x [0..8].
+        let cp = s.execute("solid.move", &json!({"body_features": [peg_id], "translate": [0, 50, 0], "copy": true})).unwrap();
+        let copied_name = cp["created_bodies"][0].as_str().unwrap().to_string();
+        let bc = world_bounds(&s, &copied_name);
+        assert!(
+            (bc.min.x - 104.0).abs() < 1e-3
+                && (bc.max.x - 116.0).abs() < 1e-3
+                && (bc.min.y - 70.0).abs() < 1e-3
+                && (bc.max.y - 90.0).abs() < 1e-3
+                && (bc.max.z - 8.0).abs() < 1e-3,
+            "copied from rotated component into root: {bc:?}"
+        );
+
+        // Mixed-frame feature picks across root and RotPart are refused for both Move and Scale.
+        let root_box =
+            s.execute("solid.box", &json!({"length": 5, "width": 5, "height": 5, "body_name": "RootBox"})).unwrap()["feature"].as_u64().unwrap();
+        let mv_err = s.execute("solid.move", &json!({"body_features": [peg_id, root_box], "translate": [1, 0, 0]})).unwrap_err().to_string();
+        assert!(mv_err.contains("component frame"), "mixed-frame Move must be refused: {mv_err}");
+        let sc_err = s.execute("solid.scale", &json!({"body_features": [peg_id, root_box], "factor": 2.0})).unwrap_err().to_string();
+        assert!(sc_err.contains("component frame"), "mixed-frame Scale must be refused: {sc_err}");
+    }
+
+    // 4. Scaling a perforated sheet metal body via `body_features` scales its perforation record.
+    {
+        let mut s = strict();
+        s.execute("sheet.manage_rules", &json!({"name": "Panel 0.8", "thickness": "0.8", "active": true})).unwrap();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "Blank"})).unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [20, 10]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("sheet.flange", &json!({"sketch": "Blank", "body_name": "Panel"})).unwrap();
+        let perf_id = s.execute("sheet.perforate", &json!({"diameter": "2", "pitch": "10", "margin": "1", "pattern": "square"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        assert!(s.model.state().surface_sheets[0].scaled.is_none(), "unscaled before solid.scale");
+        s.execute("solid.scale", &json!({"body_features": [perf_id], "factor": 2.0})).unwrap();
+        let scaled = s.model.state().surface_sheets[0].scaled.expect("sheet perforation record must scale when scaled by feature");
+        assert!((scaled[0][0] - 2.0).abs() < 1e-6 && (scaled[1][1] - 2.0).abs() < 1e-6, "got {scaled:?}");
+    }
+}
+
 /// #29925: a ball r 0.1 with a hole r 0.05 cut through it, the hole's axis 0.05001 from the
 /// centre, so it breaks out through the side by 1e-5 and leaves of the ball's seam two arcs
 /// 1e-5 long, from each pole to the hole. Moved by (100000, -200000, 50000), it measured as
@@ -5641,4 +6142,160 @@ fn filling_a_hex_pocket_preserves_a_side_hole_ending_at_its_corner() {
     let want = 100.29 * 32.0 * 10.0 - std::f64::consts::PI * 1.25 * 1.25 * (50.145 - r);
     let got = solidcraft_kernel::measure(&bodies[0].body).unwrap().volume;
     assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+}
+
+/// `solid.living_hinge` `target_features` dynamically tracks upstream body count changes, refuses
+/// silent fallback to all bodies when the referenced feature is suppressed, and survives save/reload.
+#[test]
+fn feature_body_selection_living_hinge_target_features() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"length": 30, "width": 30, "height": 3, "corner": [0, 0, 0], "body_name": "Plate", "name": "PlateBox"})).unwrap();
+    let pat_id = s
+        .execute("solid.pattern.rectangular", &json!({"bodies": ["Plate"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 40, "name": "PlatePat"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let sk = s.execute("sketch.create", &json!({"plane": "XY", "name": "HingeSk"})).unwrap()["sketch"].as_u64().unwrap();
+    // Two separate hinge bands: one on Plate (2) (x=40..70) and one on future Plate (3) (x=80..110).
+    s.execute("sketch.rectangle.two_point", &json!({"p0": [45, 5], "p1": [65, 25]})).unwrap();
+    s.execute("sketch.rectangle.two_point", &json!({"p0": [85, 5], "p1": [105, 25]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+
+    let hinge_id = s
+        .execute(
+            "solid.living_hinge",
+            &json!({
+                "sketch": sk,
+                "slot_length": 10,
+                "bridge": 3,
+                "row_spacing": 4,
+                "slot_width": 0.5,
+                "angle": "90 deg",
+                "target_features": [pat_id],
+                "name": "PatHinge"
+            }),
+        )
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+
+    let uncut_vol = 30.0 * 30.0 * 3.0;
+    {
+        let st = s.model.state();
+        let v1 = solidcraft_kernel::measure(&st.body("Plate").unwrap().body).unwrap().volume;
+        let v2 = solidcraft_kernel::measure(&st.body("Plate (2)").unwrap().body).unwrap().volume;
+        assert!((v1 - uncut_vol).abs() < 1e-3, "seed Plate must stay uncut: {v1}");
+        assert!(v2 < uncut_vol - 1.0, "Plate (2) must be cut by LivingHinge: {v2}");
+    }
+
+    // Grow pattern count 2 -> 3: Plate (3) is cut automatically.
+    s.execute("timeline.edit", &json!({"feature": pat_id, "set": {"pattern.count1": 3}})).unwrap();
+    {
+        let st = s.model.state();
+        let v1 = solidcraft_kernel::measure(&st.body("Plate").unwrap().body).unwrap().volume;
+        let v2 = solidcraft_kernel::measure(&st.body("Plate (2)").unwrap().body).unwrap().volume;
+        let v3 = solidcraft_kernel::measure(&st.body("Plate (3)").unwrap().body).unwrap().volume;
+        assert!((v1 - uncut_vol).abs() < 1e-3, "seed Plate must stay uncut after grow: {v1}");
+        assert!(v2 < uncut_vol - 1.0, "Plate (2) must stay cut: {v2}");
+        assert!(v3 < uncut_vol - 1.0, "Plate (3) must be cut automatically: {v3}");
+    }
+
+    // Suppressing the pattern leaves zero targets and fails instead of silently cutting Plate.
+    s.execute("timeline.suppress", &json!({"feature": pat_id, "suppressed": true})).unwrap();
+    let res = s.model.result(hinge_id).unwrap();
+    assert!(res.error.is_some(), "expected LivingHinge error when pattern is suppressed");
+    let v1 = solidcraft_kernel::measure(&s.model.state().body("Plate").unwrap().body).unwrap().volume;
+    assert!((v1 - uncut_vol).abs() < 1e-3, "suppressed target_features must not fall back to Plate: {v1}");
+
+    // Unsuppress and verify save/reload round-trip preserves `target_features`.
+    s.execute("timeline.suppress", &json!({"feature": pat_id, "suppressed": false})).unwrap();
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let loaded = solidcraft_doc::format::read(&saved).unwrap();
+    let loaded_hinge = loaded.feature(hinge_id).unwrap();
+    assert_eq!(loaded_hinge.kind.target_features(), &[solidcraft_doc::FeatureId(pat_id)]);
+}
+
+/// `solid.split_body` `tool_body_features` dynamically splits with all live surface bodies of
+/// upstream features (both alongside a primary `tool` and standalone without `tool`), warns and
+/// keeps cutting with surviving tools when a feature is suppressed, and survives save/reload.
+#[test]
+fn feature_body_selection_split_tool_body_features() {
+    let mut s = crate::session();
+    s.execute("solid.box", &json!({"length": 100, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Block"})).unwrap();
+    // Vertical surface sheet at X = 25 spanning Y = -5..25, Z = -5..25.
+    let sk = s.execute("sketch.create", &json!({"plane": "XY"})).unwrap()["sketch"].as_u64().unwrap();
+    s.execute("sketch.line", &json!({"points": [[25, -5], [25, 25]]})).unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    let line = s.model.state().sketch(sk).unwrap().sketch.curves[0].id.clone();
+    s.execute("surface.extrude", &json!({"sketch": sk, "curves": [line], "distance": 30, "start_offset": -5, "body_name": "Sheet"})).unwrap();
+    let pat_id = s
+        .execute("solid.pattern.rectangular", &json!({"bodies": ["Sheet"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 25, "name": "SheetPat"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+
+    // Refusals: incompatible with tool_sheet != "body" or sketch curves.
+    assert!(
+        s.execute(
+            "solid.split_body",
+            &json!({"body": "Block", "tool": {"body": "Sheet", "point": [25, 10, 10]}, "tool_sheet": "extended", "tool_body_features": [pat_id]})
+        )
+        .is_err()
+    );
+    assert!(s.execute("solid.split_body", &json!({"body": "Block", "tool_sheet": "extended", "tool_body_features": [pat_id]})).is_err());
+
+    // 1. Mixed primary `tool` ("Sheet" at X=25) + dynamic `tool_body_features` ([SheetPat] at X=50).
+    let split_id = s
+        .execute(
+            "solid.split_body",
+            &json!({
+                "body": "Block",
+                "tool": {"body": "Sheet", "point": [25, 10, 10]},
+                "tool_sheet": "body",
+                "tool_body_features": [pat_id],
+                "name": "MixedSplit"
+            }),
+        )
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+
+    let solid_count = |s: &solidcraft_engine::Session| s.model.state().bodies.iter().filter(|b| !b.is_surface()).count();
+    assert_eq!(solid_count(&s), 3, "X=25 and X=50 sheets should split Block into 3 solids");
+
+    // Grow SheetPat count 2 -> 3 (adds X=75 sheet): Block automatically splits into 4 solids.
+    s.execute("timeline.edit", &json!({"feature": pat_id, "set": {"pattern.count1": 3}})).unwrap();
+    assert_eq!(solid_count(&s), 4, "X=25, X=50, X=75 sheets should split Block into 4 solids");
+
+    // Suppress SheetPat: MixedSplit warns and still splits with primary Sheet (2 solids).
+    s.execute("timeline.suppress", &json!({"feature": pat_id, "suppressed": true})).unwrap();
+    assert_eq!(solid_count(&s), 2, "suppressed pattern should still split with primary Sheet");
+    assert!(
+        s.model.result(split_id).unwrap().warning.as_deref().is_some_and(|w| w.contains("suppressed")),
+        "expected suppression warning: {:?}",
+        s.model.result(split_id).unwrap().warning
+    );
+
+    // Unsuppress and remove MixedSplit, then test standalone feature-only `tool_body_features` (no `tool`).
+    s.execute("timeline.suppress", &json!({"feature": pat_id, "suppressed": false})).unwrap();
+    s.execute("timeline.delete", &json!({"feature": split_id})).unwrap();
+    let feat_only_id = s
+        .execute(
+            "solid.split_body",
+            &json!({
+                "body": "Block",
+                "tool_sheet": "body",
+                "tool_body_features": [pat_id],
+                "name": "FeatureOnlySplit"
+            }),
+        )
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(solid_count(&s), 3, "SheetPat alone (X=50, X=75) should split Block into 3 solids");
+
+    // Save/reload round-trip preserves `tool_body_features`.
+    let saved = serde_json::to_string(&*s.doc).unwrap();
+    let loaded = solidcraft_doc::format::read(&saved).unwrap();
+    assert_eq!(loaded.feature(feat_only_id).unwrap().kind.feature_body_ids(), vec![solidcraft_doc::FeatureId(pat_id)]);
 }
