@@ -405,7 +405,7 @@ fn panel_button_package_icons_load_and_missing_or_refused_images_show_label_alon
         options.push(json!({"const": index.to_string(), "x-solidcraft-icon": name}));
     }
     let cap_entry = entry(json!({"type":"object","properties":{"choice":{"type":"string","oneOf":options}}}));
-    let over_button = model::ButtonSpec { label: "Over".into(), icon: Some("z-panel.svg".into()), entry: "seat".into() };
+    let over_button = model::ButtonSpec { label: "Over".into(), icon: Some("z-panel.svg".into()), entry: "seat".into(), enabled: None };
     let cap_ui = model::Declarations {
         ui_version: 1,
         panels: vec![model::PanelSpec {

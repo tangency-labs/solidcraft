@@ -527,3 +527,12 @@ fn a_cancelled_cut_does_not_fall_back_to_sampled() {
     assert!(measures.iter().all(|m| matches!(m, super::RegionMeasure::Unmeasured)), "{measures:?}");
     assert_eq!(notes.iter().filter(|n| n.contains("was cancelled: its regions' volumes are not measured")).count(), 2, "{notes:?}");
 }
+
+#[test]
+fn inspect_compare_stops_when_cancelled() {
+    let mut s = moved_hole();
+    let stop = solidcraft_kernel::Stop::new();
+    stop.stop();
+    let err = stop.within(|| s.execute("inspect.compare", &json!({"a": "Before", "b": "After"}))).unwrap_err();
+    assert!(matches!(err, crate::EngineError::Cancelled(_)), "{err:?}");
+}
