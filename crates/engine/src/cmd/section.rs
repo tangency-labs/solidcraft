@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, expr, str_};
+use crate::params::{bad, bool_, expr, expr_problem, str_};
 use crate::schema::{TypedContract, output_schema_for, section as contract};
 use crate::view::MAX_SECTION_PLANES;
 use crate::{Result, SectionPlane, Session};
@@ -207,7 +207,14 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
     let (origin, normal, axis) = plane(s, p, cmd)?;
     // A bare number is in the design's length unit, as the Section Analysis dialog shows it.
     let length = |key: &str| -> Result<Option<f64>> {
-        let Some(e) = expr(p, key) else { return Ok(None) };
+        // Left out or null is no distance; a value no distance can take is refused, not read as left
+        // out (the plane would be made at the origin).
+        let Some(e) = expr(p, key) else {
+            return match p.get(key) {
+                None | Some(Value::Null) => Ok(None),
+                other => Err(bad(cmd, format!("`{key}` {}", expr_problem(other)))),
+            };
+        };
         let kind = solidcraft_doc::expr::Kind::Length;
         let typed: solidcraft_doc::Expr = s.doc.with_design_unit(&e, kind).into();
         s.doc.eval(&typed, kind).map(Some).map_err(|e| bad(cmd, format!("{key}: {e}")))
