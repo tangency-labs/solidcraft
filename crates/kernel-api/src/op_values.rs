@@ -109,7 +109,9 @@ pub enum ExtendMode {
     /// The surface itself, continued.
     #[default]
     Natural,
-    /// Continued tangent to the surface across the edge (G1).
+    /// The boundary piece of the surface mirrored across the edge: tangent-continuous there (G1),
+    /// not a straight run along the tangent. On a rational surface (a cylinder's arc) it can bend back
+    /// toward the arc's centre; [`ExtendMode::Law`] at angle 0 is the straight strip.
     Tangent,
     /// Continued keeping the surface's curvature across the edge (G2).
     Curvature,
