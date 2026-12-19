@@ -524,6 +524,7 @@ fn ok_runs_what_the_check_chose() {
 #[test]
 fn hidden_bodies_take_no_part() {
     let mut h = cube();
+    h.app.preferences.extrude_visible_targets = true;
     h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Other"})).unwrap();
     h.app.run("browser.visibility", json!({"items": ["Base"], "visible": false})).unwrap();
     // A block on the hidden cube: apart from what is shown.
@@ -552,6 +553,7 @@ fn hidden_bodies_take_no_part() {
 #[test]
 fn extrude_cut_at_all_leaves_a_mesh_as_it_is() {
     let mut h = Harness::new();
+    h.app.preferences.extrude_visible_targets = true;
     let path = h.dir.join("scan.obj");
     std::fs::write(&path, "v 0 0 0\nv 4 0 0\nv 0 4 0\nf 1 2 3\n").unwrap();
     let scan = h.app.run("file.insert_mesh", json!({"path": path})).unwrap();

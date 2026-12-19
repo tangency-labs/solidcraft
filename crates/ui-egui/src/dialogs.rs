@@ -7855,7 +7855,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // Target Bodies as they stand for the operation before it is chosen, so the check below runs
     // the inputs OK sends: a box the window's first pass adds after it would change the check's
     // inputs on its next pass (a first frame run again, #32529), setting that check aside.
-    targets::sync(&app.session, &mut d);
+    targets::sync(app, &mut d);
     crate::op_auto::update(app, &mut d);
     // A check running beside the window, or waiting for its inputs to stand still, is taken in
     // (and started) on a later frame.
@@ -7864,7 +7864,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     // After the operation is chosen: Target Bodies come and go with it in the same frame, so the
     // rows below (OK among them) don't move a frame later, under a click aimed at them.
-    targets::sync(&app.session, &mut d);
+    targets::sync(app, &mut d);
     d.sync_thread(&app.session);
     d.sync_material(&app.session);
     update_measure(app, &mut d);
@@ -10492,7 +10492,7 @@ fn commands_for_apply(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(
         return Ok(vec![("timeline.delete".into(), json!({ "feature": id }))]);
     }
     let mut normalized = d.clone();
-    targets::prepare_extrude(&app.session, &mut normalized)?;
+    targets::prepare_extrude(app, &mut normalized)?;
     // The Name row (#18668): left blank it is the default name when making a feature and the name
     // it has when editing one; an edit that gives another name renames it after the rebuild.
     let rename = feature_dialog_rename(app, &mut normalized)?;

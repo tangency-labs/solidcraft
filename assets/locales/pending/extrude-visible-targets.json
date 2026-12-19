@@ -1,0 +1,38 @@
+{
+  "en": {
+    "dialog.extrude_visible_targets": "Visible Bodies Only",
+    "dialog.extrude_visible_targets_tip": "Start new cuts and joins with visible bodies. SolidCraft remembers this choice. Picking targets or clearing the list to All overrides it."
+  },
+  "ar": {
+    "dialog.extrude_visible_targets": "الأجسام المرئية فقط",
+    "dialog.extrude_visible_targets_tip": "ابدأ عمليات القطع والضم الجديدة بالأجسام المرئية. يتذكر SolidCraft هذا الخيار. يمكنك تجاوزه بتحديد الأجسام المستهدفة أو مسح القائمة لاختيار الكل."
+  },
+  "de": {
+    "dialog.extrude_visible_targets": "Nur sichtbare Körper",
+    "dialog.extrude_visible_targets_tip": "Neue Schnitte und Vereinigungen beginnen mit sichtbaren Körpern. SolidCraft merkt sich diese Wahl. Sie können Zielkörper auswählen oder die Liste für Alle leeren."
+  },
+  "he": {
+    "dialog.extrude_visible_targets": "גופים גלויים בלבד",
+    "dialog.extrude_visible_targets_tip": "התחלת חיתוכים ואיחודים חדשים עם גופים גלויים. SolidCraft זוכרת בחירה זו. בחירת גופי יעד או ניקוי הרשימה לבחירת הכול גוברים עליה."
+  },
+  "ja": {
+    "dialog.extrude_visible_targets": "表示中のボディのみ",
+    "dialog.extrude_visible_targets_tip": "新しい切り取りと結合では表示中のボディを対象にします。SolidCraft はこの設定を記憶します。対象を手動で選択するか、リストをクリアして「すべて」を選ぶと、そちらが優先されます。"
+  },
+  "ko": {
+    "dialog.extrude_visible_targets": "표시된 바디만",
+    "dialog.extrude_visible_targets_tip": "새 절단 및 결합은 표시된 바디로 시작합니다. SolidCraft는 이 선택을 기억합니다. 대상을 직접 선택하거나 목록을 비워 전체를 선택하면 해당 선택이 우선합니다."
+  },
+  "ru": {
+    "dialog.extrude_visible_targets": "Только видимые тела",
+    "dialog.extrude_visible_targets_tip": "Для новых вырезов и объединений выбираются видимые тела. SolidCraft запоминает эту настройку. Можно выбрать тела вручную или очистить список, чтобы выбрать «Все»."
+  },
+  "vi": {
+    "dialog.extrude_visible_targets": "Chỉ các khối đang hiển thị",
+    "dialog.extrude_visible_targets_tip": "Bắt đầu thao tác cắt và hợp nhất mới với các khối đang hiển thị. SolidCraft ghi nhớ lựa chọn này. Bạn có thể chọn khối đích hoặc xóa danh sách để chọn tất cả."
+  },
+  "zh": {
+    "dialog.extrude_visible_targets": "仅可见实体",
+    "dialog.extrude_visible_targets_tip": "新建切除和合并操作时，默认选择可见实体。SolidCraft 会记住此设置。手动选择目标或清空列表以选择全部时，以手动选择为准。"
+  }
+}

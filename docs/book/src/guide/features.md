@@ -127,10 +127,14 @@ still to finish.
 **Target Bodies** shows the bodies a Join, Cut or Intersect will use, in Extrude, Revolve, Sweep,
 Loft, Coil, Pipe, Thicken and the Box, Cylinder, Sphere, Torus and Cone, and OK stores exactly
 those. In Extrude, Revolve, Sweep and Loft a Join starts with the body the profile is sketched
-on (or whose face it uses) as soon as you pick it. Otherwise the box starts at **All**, with
-one exception. When some bodies are hidden, a new Extrude Cut or Join lists only the visible
-bodies it can use. Hiding a component or folder hides its bodies too. If all are hidden, show
-a body to continue. Showing a hidden body after OK leaves the result unchanged.
+on (or whose face it uses) as soon as you pick it. Otherwise the box starts at **All**.
+
+In a new Extrude Cut or Join, turn on **Options → Visible Bodies Only** to leave hidden
+bodies out. SolidCraft remembers the choice for future extrusions. Hiding a component or
+folder hides its bodies too. When some bodies are hidden, Target Bodies lists the eligible
+visible bodies. A cut from faces in different parts uses each face's own part. If a part
+has no visible target, show one to continue. Showing a hidden body after OK leaves the
+result unchanged.
 
 Until you pick or remove a body there, the box follows your other choices. After that it keeps
 yours. Clear the box with **×** to choose **All**. A Join then joins every

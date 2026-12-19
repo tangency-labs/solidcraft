@@ -1192,6 +1192,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             enter |= crate::dialogs_new_component::name_row(d, host);
             let cuts = crate::dialogs::keep_removed_offered(&d.kind);
+            let offer_visible = super::targets::offers_visible_targets(d);
             // Reborrow the draft after the host has presented the pick role. The shared
             // Field renderer keys Options and Advanced independently of conditional picks.
             let Kind::Extrude {
@@ -1236,6 +1237,12 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
             }
             if cuts {
                 options.push(keep_removed_field(&mut keep));
+            }
+            if offer_visible {
+                options.push(
+                    Field::toggle("visible_targets", "dialog.extrude_visible_targets", &mut app.preferences.extrude_visible_targets)
+                        .with_help(tr!("dialog.extrude_visible_targets_tip")),
+                );
             }
             enter |= render(host, [Field::section("extrude_options", "Options", true, options)]);
             put_keep_removed(&mut d.extra, kept, keep);

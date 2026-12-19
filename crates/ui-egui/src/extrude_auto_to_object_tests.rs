@@ -705,6 +705,7 @@ fn a_target_taken_out_by_hand_stays_out() {
 #[test]
 fn clearing_the_visible_targets_explicitly_cuts_hidden_bodies_too() {
     let mut h = join_to_scene();
+    h.app.preferences.extrude_visible_targets = true;
     h.app.dialog = None;
     h.app.run("browser.visibility", json!({"items": ["Target"], "visible": false})).unwrap();
     let sketch = h.app.session.doc.find_feature("Top").unwrap().id;
@@ -744,6 +745,7 @@ fn extrude_leaves_bodies_hidden_by_a_component_or_group_alone() {
     for parts in [false, true] {
         for op in [crate::op_auto::CUT, crate::op_auto::JOIN] {
             let mut h = Harness::new();
+            h.app.preferences.extrude_visible_targets = true;
             let mut eye = json!({});
             for (name, z) in [("A", 0), ("B", 8)] {
                 if parts {
@@ -791,6 +793,7 @@ fn extrude_leaves_bodies_hidden_by_a_component_or_group_alone() {
 #[test]
 fn extrude_with_every_body_hidden_waits_for_a_visible_target() {
     let mut h = join_to_scene();
+    h.app.preferences.extrude_visible_targets = true;
     for op in [crate::op_auto::CUT, crate::op_auto::JOIN] {
         h.app.run("browser.visibility", json!({"items":["Base","Target"],"visible":false})).unwrap();
         set_operation(&mut h, op);
@@ -801,6 +804,76 @@ fn extrude_with_every_body_hidden_waits_for_a_visible_target() {
         assert_eq!(target_bodies(dialog(&h)), ["Base"]);
         assert_eq!(extrude_params(&h)["targets"], json!(["Base"]));
     }
+}
+
+/// Each face makes a separate Cut. Only P has a hidden sibling. Neither the order of
+/// the picks nor showing that sibling after OK may change which plate each cut affects.
+#[test]
+fn extrude_cut_keeps_each_face_in_its_own_part() {
+    for reverse in [false, true] {
+        let mut h = Harness::new();
+        h.app.preferences.extrude_visible_targets = true;
+        for (name, x) in [("P", 0), ("Q", 20)] {
+            h.app.run("component.create", json!({"name":format!("Part{name}")})).unwrap();
+            h.app.run("solid.box", json!({"corner":[x,0,0],"length":10,"width":10,"height":10,"body_name":name})).unwrap();
+            if name == "P" {
+                h.app.run("solid.box", json!({"corner":[2,2,6],"length":6,"width":6,"height":3,"operation":"new","body_name":"Hidden"})).unwrap();
+            }
+            h.app.run("component.activate", json!({"component":0})).unwrap();
+        }
+        h.app.run("browser.visibility", json!({"items":["Hidden"],"visible":false})).unwrap();
+        let mut faces: Vec<_> = [5.0, 25.0].into_iter().map(|x| face_sel(&h.app.session, Vec3::new(x, 5.0, 10.0)).unwrap()).collect();
+        if reverse {
+            faces.reverse();
+        }
+        h.app.start("solid.extrude");
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = faces;
+        let Kind::Extrude { direction, distance, smart, .. } = &mut d.kind else { panic!("extrude") };
+        // As with Reverse Direction, keep the first face pick from pointing the cut outwards.
+        smart.manual_dir = true;
+        *direction = 1;
+        *distance = "4 mm".into();
+        set_operation(&mut h, crate::op_auto::CUT);
+        let cmds = apply_commands(&h.app, dialog(&h)).unwrap();
+        assert_eq!(cmds.len(), 2);
+        let order = if reverse { ["Q", "P"] } else { ["P", "Q"] };
+        assert_eq!(target_bodies(dialog(&h)), order);
+        for ((cmd, params), name) in cmds.iter().zip(order) {
+            assert_eq!(cmd, "solid.extrude");
+            assert_eq!(params["direction"], "negative");
+            assert_eq!(params["face_body"], name);
+            assert_eq!(params["targets"], json!([name]));
+        }
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+        h.app.run("browser.visibility", json!({"items":["Hidden"],"visible":true})).unwrap();
+        h.app.run("timeline.compute_all", json!({})).unwrap();
+        check_volumes(&h, &[("P", 600.0), ("Q", 600.0), ("Hidden", 108.0)]);
+    }
+}
+
+#[test]
+fn extrude_visible_targets_is_remembered_and_can_be_switched_off() {
+    let mut h = join_to_scene();
+    assert!(!h.app.preferences.extrude_visible_targets);
+    h.app.run("browser.visibility", json!({"items":["Target"],"visible":false})).unwrap();
+    set_operation(&mut h, crate::op_auto::CUT);
+    assert_eq!(extrude_params(&h)["all_bodies_touched"], true);
+    h.step(&json!({"widget":"Visible Bodies Only"})).unwrap();
+    h.frames(3);
+    assert_eq!(extrude_params(&h)["targets"], json!(["Base"]));
+    let saved = serde_json::to_value(&h.app.preferences).unwrap();
+    h.app.preferences = serde_json::from_value(saved).unwrap();
+    h.app.dialog = None;
+    let sketch = floor_sketch(&mut h);
+    h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    set_operation(&mut h, crate::op_auto::JOIN);
+    assert_eq!(extrude_params(&h)["targets"], json!(["Base"]));
+    h.step(&json!({"widget":"Visible Bodies Only"})).unwrap();
+    h.frames(3);
+    assert_eq!(extrude_params(&h)["all_bodies_touched"], true);
 }
 
 /// An extrude made with no targets while a body was hidden keeps the shown bodies as its

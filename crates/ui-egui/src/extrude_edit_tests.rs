@@ -2061,6 +2061,7 @@ fn overlapping_boxes_and_a_cut_profile() -> (Harness, u64) {
 fn extrude_cut_only_cuts_the_target_bodies_picked_in_the_dialog() {
     for (through_all, picked, hidden_left) in [(false, false, false), (false, true, false), (true, true, false), (false, false, true)] {
         let (mut h, sketch) = overlapping_boxes_and_a_cut_profile();
+        h.app.preferences.extrude_visible_targets = true;
         if hidden_left {
             h.app.session.visibility.hidden_bodies.push("Left".into());
         }
@@ -2177,6 +2178,7 @@ fn editing_a_cut_scoped_to_a_part_shows_all_and_keeps_the_part() {
     h.app.run("sketch.rectangle.two_point", json!({"p0": at(2.0, 2.0), "p1": at(28.0, 28.0)})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     // A new Cut excludes the hidden A2 without picking up R from the active root.
+    h.app.preferences.extrude_visible_targets = true;
     h.app.run("browser.visibility", json!({"items":["A2"],"visible":false})).unwrap();
     h.app.session.selection = vec![solidcraft_engine::Sel::Profile { sketch, index: 0 }];
     h.app.start("solid.extrude");
