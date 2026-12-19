@@ -12,6 +12,7 @@ use std::{cmp::Reverse, collections::BinaryHeap};
 use crate::{Result, SolidError};
 
 mod collision;
+pub mod nesting;
 mod quadric;
 mod topology;
 pub mod volume;
