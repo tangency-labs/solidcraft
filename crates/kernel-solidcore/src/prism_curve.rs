@@ -511,6 +511,11 @@ fn free_form(spans: &[Vec<H>], a: Vec2, b: Vec2, tol: f64, bend_tol: f64) -> Opt
             *p.get_mut(n as usize)? = b;
             Seg2::Bezier { n, p }
         }
+        Seg2::Rational { n, mut p, w } => {
+            *p.first_mut()? = a;
+            *p.get_mut(n as usize)? = b;
+            Seg2::Rational { n, p, w }
+        }
         other => other,
     };
     Some(vec![seg])

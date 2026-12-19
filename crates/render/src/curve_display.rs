@@ -151,6 +151,13 @@ fn controls(segment: &Seg2, plane: &Plane) -> Option<(Vec<Hull>, H)> {
             }
             vec![hull]
         }
+        Seg2::Rational { n, p, w } if (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(&n) && w[..=n as usize].iter().all(|k| *k > 0.0) => {
+            let mut hull = Hull { len: n as usize + 1, p: [[0.0; 4]; MAX_CONTROLS] };
+            for (out, (p, k)) in hull.p.iter_mut().zip(p[..=n as usize].iter().zip(&w)) {
+                *out = h(*p, *k);
+            }
+            vec![hull]
+        }
         Seg2::Arc { center, radius, start, sweep }
             if radius > 0.0 && start.is_finite() && sweep.is_finite() && sweep.abs() <= std::f64::consts::TAU + 1e-9 =>
         {

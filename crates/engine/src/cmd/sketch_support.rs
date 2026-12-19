@@ -128,6 +128,12 @@ pub(in crate::cmd) fn hits_for(cmd: &str, support: &Shape, seg: &Seg2, budget: &
         Seg2::Bezier { n, p } if (1..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE).contains(&usize::from(n)) => {
             (p[..=usize::from(n)].to_vec(), vec![1.0; usize::from(n) + 1])
         }
+        Seg2::Rational { n, p, w }
+            if (1..=solidcraft_kernel::api::record::MAX_BEZIER_DEGREE).contains(&usize::from(n))
+                && w[..=usize::from(n)].iter().all(|k| k.is_finite() && *k > 0.0) =>
+        {
+            (p[..=usize::from(n)].to_vec(), w[..=usize::from(n)].to_vec())
+        }
         _ => return Err(bad(cmd, "invalid exact curve piece")),
     };
     if points.iter().any(|p| !p.is_finite()) {

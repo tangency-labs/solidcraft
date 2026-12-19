@@ -1880,6 +1880,12 @@ fn seg_boxes(s: &Seg2, cell: f64, out: &mut Vec<solidcraft_geom::Aabb2>) {
         Seg2::Bezier { n, ref p } if (1..=cad_values::MAX_BEZIER_DEGREE).contains(&(n as usize)) => {
             out.push(hull(p.get(..=n as usize).unwrap_or(p)));
         }
+        // positive weights keep a rational piece in its controls' hull too
+        Seg2::Rational { n, ref p, ref w }
+            if (1..=cad_values::MAX_BEZIER_DEGREE).contains(&(n as usize)) && w.iter().take(n as usize + 1).all(|k| k.is_finite() && *k > 0.0) =>
+        {
+            out.push(hull(p.get(..=n as usize).unwrap_or(p)));
+        }
         // Anything else: the very points the search samples.
         _ => out.push(hull(&s.polyline(1e-3))),
     }

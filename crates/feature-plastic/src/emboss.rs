@@ -3013,6 +3013,14 @@ fn profile_interval_overlaps(plane: &Plane, regions: &[Region2], o: Vec3, axis: 
                         add(*p)?;
                     }
                 }
+                // positive weights keep a rational piece in its controls' hull too
+                Seg2::Rational { n, p, w }
+                    if (1..=cad_values::MAX_BEZIER_DEGREE as u8).contains(&n) && w.iter().take(usize::from(n) + 1).all(|k| k.is_finite() && *k > 0.0) =>
+                {
+                    for p in p.iter().take(usize::from(n) + 1) {
+                        add(*p)?;
+                    }
+                }
                 _ => return Err(fail("unsupported profile geometry")),
             }
         }
@@ -3064,6 +3072,15 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
                 && s.start().dist(t.end()) <= tol
                 && s.end().dist(t.start()) <= tol
                 && s.mid().dist(t.mid()) <= tol
+        }
+        // A rational piece run back over itself: its control points and weights the other way
+        // round (the weights up to a common factor, which leaves the curve as it is).
+        (Seg2::Rational { n, p, w }, Seg2::Rational { n: n2, p: q, w: w2 }) => {
+            let k = usize::from(*n) + 1;
+            let (Some(first), Some(last)) = (w.first(), w2.get(k - 1)) else { return false };
+            n == n2
+                && p.iter().take(k).zip(q.iter().take(k).rev()).all(|(a, b)| a.dist(*b) <= tol)
+                && w.iter().take(k).zip(w2.iter().take(k).rev()).all(|(a, b)| (a / first - b / last).abs() <= 1e-9)
         }
         _ => match (curve_controls(s), curve_controls(t)) {
             // A spline run back over itself: its control points the other way round.

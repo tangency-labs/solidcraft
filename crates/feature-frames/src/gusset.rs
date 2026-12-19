@@ -287,7 +287,7 @@ pub fn seg_extent(s: &Seg2, e: Vec2) -> Result<(f64, f64)> {
                 }
             }
         }
-        Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
+        Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => {
             let control = bezier_form(s)?.unwrap_or_default();
             let (l, h) = scalar_extent(control.iter().map(|(p, w)| (p.dot(e) * w, *w)).collect(), 24)?;
             lo = lo.min(l);
