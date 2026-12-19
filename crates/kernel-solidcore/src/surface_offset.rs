@@ -55,6 +55,51 @@ mod tests {
         b.edge_count()
     }
 
+    /// A sheet of two planes 40 high meeting at 5e-4 rad (-50..0 along x, then 50 on at that
+    /// angle) offset face by face sews its two offsets along their shared edge again: 2 faces, 7
+    /// edges, as the sheet. The stitch's check runs on the result as the stitch made it; checked
+    /// after the export that proves its history (#28985), the edge's ends fell outside the face's
+    /// domain (SMLib's Test #70 to #72) and this valid offset was refused (#32959).
+    #[test]
+    fn a_sheet_kinked_a_hair_offsets_face_by_face() {
+        use solidcore_record::{Plane, Seg2, Vec2};
+        let psi: f64 = 5e-4;
+        let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
+        let pts = [(-50.0, 0.0), (0.0, 0.0), (50.0 * psi.det_cos(), 50.0 * psi.det_sin())];
+        let segs: Vec<Seg2> = pts.windows(2).map(|w| Seg2::Line { a: Vec2::new(w[0].0, w[0].1), b: Vec2::new(w[1].0, w[1].1) }).collect();
+        let near = crate::surfaces::extrude_sheet(&plane, &[segs], 0.0, 40.0).unwrap();
+        assert_eq!((near.face_count(), edges(&near)), (2, 7));
+        let out = offset_surface(&near, &[0, 1], 2.0, 0.01).unwrap();
+        assert_eq!((out.face_count(), edges(&out)), (2, 7));
+        // As the app evaluates a feature (each feature checked at its end, the steps' checks
+        // deferred) and as the rig does (each step checked), the kept offset passes the feature's
+        // end check too, and so does the two faces' own stitch; with checks off (where no end
+        // check runs) both build.
+        use crate::validation::{Validation, check_kept, validating};
+        let leg = |pts: [(f64, f64); 2]| {
+            let seg = Seg2::Line { a: Vec2::new(pts[0].0, pts[0].1), b: Vec2::new(pts[1].0, pts[1].1) };
+            crate::surfaces::extrude_sheet(&plane, &[vec![seg]], 0.0, 40.0).unwrap()
+        };
+        let (a, b) = (leg([pts[0], pts[1]]), leg([pts[1], pts[2]]));
+        for mode in [Validation::EachFeature, Validation::EachStep, Validation::Off] {
+            let (made, _) = validating(mode, || offset_surface(&near, &[0, 1], 2.0, 0.01));
+            let made = made.unwrap_or_else(|e| panic!("{mode:?}: {e}"));
+            let (sewn, _) = validating(mode, || crate::surfaces::stitch(&[&a, &b], 0.0));
+            let sewn = sewn.unwrap_or_else(|e| panic!("{mode:?}, the stitch: {e}"));
+            assert_eq!(sewn.face_count(), 2, "{mode:?}");
+            if mode != Validation::Off {
+                validating(mode, || check_kept(&made)).0.unwrap_or_else(|e| panic!("{mode:?}, the kept offset: {e}"));
+                validating(mode, || check_kept(&sewn)).0.unwrap_or_else(|e| panic!("{mode:?}, the kept stitch: {e}"));
+            }
+            // The stitch's pass is not the record's own check: a later Fillet on the offset asks
+            // the record's (`known_now`) to take its input as checked, and must find no pass
+            // there, so it checks its input itself.
+            for body in [&made, &sewn] {
+                assert!(!crate::validation::known_now(body).is_some_and(|c| c.is_valid()), "{mode:?}: the stitch's pass taken as the record's check");
+            }
+        }
+    }
+
     /// Planes move exactly: a box's top 5 up is a 10 × 10 square at z = 15. Two faces across a
     /// sharp edge come apart (8 edges, none shared); a zero distance copies.
     #[test]
@@ -165,5 +210,154 @@ mod tests {
         let out = offset_surface(&wall, &[0], 1.0, 0.01).unwrap();
         assert!(out.is_surface() && out.face_count() == 1, "{} faces", out.face_count());
         assert_eq!(edges(&out), 3, "the offset closes on its seam");
+    }
+
+    /// One open STEP face on a loft through five elliptical sections, as an imported fuselage
+    /// skin is often held: degree 12 round the section, in two spans joined `C1` (an interior
+    /// knot of multiplicity 11), and 4 along the length, on 24 × 5 points (the half ellipse from
+    /// keel to crown, 1.2 m long), the file stating 1e-7 mm, as the exporters' default.
+    fn elliptic_loft_step() -> String {
+        use std::fmt::Write as _;
+        // (station, half width, half height, rise)
+        let stations = [
+            (-100.0, 300.0, 355.0, 0.0),
+            (250.0, 330.0, 370.0, 20.0),
+            (600.0, 360.0, 400.0, 60.0),
+            (950.0, 320.0, 360.0, 10.0),
+            (1100.0, 290.0, 330.0, 0.0),
+        ];
+        let mut lines: Vec<String> = Vec::new();
+        let mut add = |e: String| {
+            lines.push(e);
+            lines.len()
+        };
+        let rows: Vec<Vec<usize>> = (0..24)
+            .map(|i| {
+                let th = -std::f64::consts::FRAC_PI_2 + std::f64::consts::PI * f64::from(i) / 23.0;
+                stations
+                    .iter()
+                    .map(|&(x, a, b, c)| add(format!("CARTESIAN_POINT('',({x:?},{:?},{:?}))", a * th.det_sin(), b * th.det_cos() + c)))
+                    .collect()
+            })
+            .collect();
+        let list = |ids: &[usize]| ids.iter().map(|i| format!("#{i}")).collect::<Vec<_>>().join(",");
+        let net = rows.iter().map(|r| format!("({})", list(r))).collect::<Vec<_>>().join(",");
+        let srf =
+            add(format!("B_SPLINE_SURFACE_WITH_KNOTS('',12,4,({net}),.UNSPECIFIED.,.F.,.F.,.F.,(13,11,13),(5,5),(0.,0.5,1.),(0.,1.),.UNSPECIFIED.)"));
+        let along_u = |j: usize| rows.iter().map(|r| r[j]).collect::<Vec<_>>();
+        let u_curve =
+            |pts: &[usize]| format!("B_SPLINE_CURVE_WITH_KNOTS('',12,({}),.UNSPECIFIED.,.F.,.F.,(13,11,13),(0.,0.5,1.),.UNSPECIFIED.)", list(pts));
+        let v_curve = |pts: &[usize]| format!("B_SPLINE_CURVE_WITH_KNOTS('',4,({}),.UNSPECIFIED.,.F.,.F.,(5,5),(0.,1.),.UNSPECIFIED.)", list(pts));
+        let c1 = add(u_curve(&along_u(0)));
+        let c2 = add(v_curve(&rows[23]));
+        let c3 = add(u_curve(&along_u(4)));
+        let c4 = add(v_curve(&rows[0]));
+        let v: Vec<usize> = [rows[0][0], rows[23][0], rows[23][4], rows[0][4]].iter().map(|&p| add(format!("VERTEX_POINT('',#{p})"))).collect();
+        let e1 = add(format!("EDGE_CURVE('',#{},#{},#{c1},.T.)", v[0], v[1]));
+        let e2 = add(format!("EDGE_CURVE('',#{},#{},#{c2},.T.)", v[1], v[2]));
+        let e3 = add(format!("EDGE_CURVE('',#{},#{},#{c3},.T.)", v[3], v[2]));
+        let e4 = add(format!("EDGE_CURVE('',#{},#{},#{c4},.T.)", v[0], v[3]));
+        let o: Vec<usize> =
+            [(e1, "T"), (e2, "T"), (e3, "F"), (e4, "F")].iter().map(|(e, s)| add(format!("ORIENTED_EDGE('',*,*,#{e},.{s}.)"))).collect();
+        let lp = add(format!("EDGE_LOOP('',({}))", list(&o)));
+        let fb = add(format!("FACE_OUTER_BOUND('',#{lp},.T.)"));
+        let face = add(format!("ADVANCED_FACE('',(#{fb}),#{srf},.T.)"));
+        let sh = add(format!("OPEN_SHELL('',(#{face}))"));
+        let model = add(format!("SHELL_BASED_SURFACE_MODEL('loft',(#{sh}))"));
+        let u1 = add("( LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.) )".into());
+        let u2 = add("( NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.) )".into());
+        let u3 = add("( NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT() )".into());
+        let unc = add(format!("UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-07),#{u1},'distance_accuracy_value','')"));
+        let ctx = add(format!(
+            "( GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#{unc})) GLOBAL_UNIT_ASSIGNED_CONTEXT((#{u1},#{u2},#{u3})) REPRESENTATION_CONTEXT('','3D') )"
+        ));
+        let ac = add("APPLICATION_CONTEXT('automotive design')".into());
+        let pc = add(format!("PRODUCT_CONTEXT('',#{ac},'mechanical')"));
+        let pdc = add(format!("PRODUCT_DEFINITION_CONTEXT('part definition',#{ac},'design')"));
+        let pr = add(format!("PRODUCT('loft','loft','',(#{pc}))"));
+        let pdf = add(format!("PRODUCT_DEFINITION_FORMATION('','',#{pr})"));
+        let pd = add(format!("PRODUCT_DEFINITION('design','',#{pdf},#{pdc})"));
+        let pds = add(format!("PRODUCT_DEFINITION_SHAPE('','',#{pd})"));
+        let origin = add("CARTESIAN_POINT('',(0.,0.,0.))".into());
+        let z = add("DIRECTION('',(0.,0.,1.))".into());
+        let x = add("DIRECTION('',(1.,0.,0.))".into());
+        let ax = add(format!("AXIS2_PLACEMENT_3D('',#{origin},#{z},#{x})"));
+        let rep = add(format!("MANIFOLD_SURFACE_SHAPE_REPRESENTATION('',(#{ax},#{model}),#{ctx})"));
+        add(format!("SHAPE_DEFINITION_REPRESENTATION(#{pds},#{rep})"));
+        let mut text = String::from(
+            "ISO-10303-21;\nHEADER;\nFILE_DESCRIPTION((''),'2;1');\nFILE_NAME('loft.step','',(''),(''),'','','');\nFILE_SCHEMA(('AUTOMOTIVE_DESIGN { 1 0 10303 214 1 1 1 1 }'));\nENDSEC;\nDATA;\n",
+        );
+        for (i, line) in lines.iter().enumerate() {
+            let _ = writeln!(text, "#{}={line};", i + 1);
+        }
+        text.push_str("ENDSEC;\nEND-ISO-10303-21;\n");
+        text
+    }
+
+    /// An imported elliptical loft of degree 12 whose two spans join `C1` (multiplicity 11), its
+    /// file stating 1e-7 mm, offset 1.2 mm inward: its certified net has a `C0` knot at the joint,
+    /// where the offset's normal is only continuous, and it is written as it is (the base is `C1`,
+    /// so the offset is tangent continuous there). Main refused it after minutes: it fitted the
+    /// face again by a sampled approximation to a quarter of 1e-7, which never got there. That
+    /// fit runs away, so the result states 250 times the file's tolerance (2.5e-5 mm) and its
+    /// net is fitted to a quarter of that. Every sampled point of the offset face, 21 × 21 over
+    /// its net, lies 1.2 ± 1e-6 mm from the loft (its nearest point), at the joining tolerance
+    /// 0.023 mm.
+    #[test]
+    fn an_imported_degree_12_loft_joined_c1_offsets_by_its_certified_net() {
+        let base = crate::step_import(&elliptic_loft_step()).unwrap().bodies.remove(0).body;
+        let d = -1.2;
+        for tol in [0.023] {
+            let off = offset_surface(&base, &[0], d, tol).unwrap();
+            assert_eq!(off.face_count(), 1);
+            let face = off.record().faces.first().unwrap().clone();
+            let [[u0, u1], [v0, v1]] = face.domain;
+            let uvs: Vec<[f64; 2]> =
+                (0..=20).flat_map(|i| (0..=20).map(move |j| [u0 + (u1 - u0) * f64::from(i) / 20.0, v0 + (v1 - v0) * f64::from(j) / 20.0])).collect();
+            let points = solidcore_ops::pcurve::surface_points(face.parameters(), &uvs).unwrap();
+            let (mut least, mut largest) = (f64::INFINITY, 0.0_f64);
+            for p in points {
+                let gap = base.closest_to_point(&[0], &[], p).unwrap().unwrap().distance;
+                least = least.min(gap);
+                largest = largest.max(gap);
+            }
+            assert!(
+                (least - d.abs()).abs() <= 1e-6 && (largest - d.abs()).abs() <= 1e-6,
+                "tolerance {tol}: the offset lies {least} to {largest} from the loft, not 1.2 ± 1e-6"
+            );
+        }
+    }
+
+    /// The offset sheet of the imported elliptical loft (degree 12, two spans joined `C1`), its
+    /// certified net's `C0` knot proved tangent continuous, is itself a face later operations
+    /// take (#22180): offset again by -1.0 it builds (that offset's base is the written net,
+    /// whose knots are of full multiplicity, so its face is refitted to the tolerance the sheet
+    /// states), every sampled point 1.0 ± 1e-6 mm from the sheet, and thickened by -1.0 it is a
+    /// valid solid whose inner skin is 1.0 ± 1e-6 mm from the sheet; neither refuses the joint
+    /// as a crease.
+    #[test]
+    fn the_offset_sheet_of_a_c1_joined_loft_offsets_and_thickens_again() {
+        let base = crate::step_import(&elliptic_loft_step()).unwrap().bodies.remove(0).body;
+        let sheet = offset_surface(&base, &[0], -1.2, 0.023).unwrap();
+        let gaps = |made: &Body, face: usize| {
+            let f = made.record().faces[face].clone();
+            let [[u0, u1], [v0, v1]] = f.domain;
+            let uvs: Vec<[f64; 2]> =
+                (0..=10).flat_map(|i| (0..=10).map(move |j| [u0 + (u1 - u0) * f64::from(i) / 10.0, v0 + (v1 - v0) * f64::from(j) / 10.0])).collect();
+            let points = solidcore_ops::pcurve::surface_points(f.parameters(), &uvs).unwrap();
+            points
+                .into_iter()
+                .map(|p| sheet.closest_to_point(&[0], &[], p).unwrap().unwrap().distance)
+                .fold((f64::INFINITY, 0.0_f64), |(lo, hi), g| (lo.min(g), hi.max(g)))
+        };
+        let started = std::time::Instant::now();
+        let again = offset_surface(&sheet, &[0], -1.0, 0.023).unwrap();
+        let (lo, hi) = gaps(&again, 0);
+        assert!((lo - 1.0).abs() <= 1e-6 && (hi - 1.0).abs() <= 1e-6, "offset again: {lo} to {hi}");
+        let solid = crate::thicken(&sheet, -1.0, false).unwrap();
+        let inner = (0..solid.face_count()).max_by(|&a, &b| gaps(&solid, a).0.total_cmp(&gaps(&solid, b).0)).unwrap();
+        let (lo, hi) = gaps(&solid, inner);
+        assert!((lo - 1.0).abs() <= 1e-6 && (hi - 1.0).abs() <= 1e-6, "thickened: {lo} to {hi}");
+        eprintln!("offset again and thickened in {:?}", started.elapsed());
     }
 }
