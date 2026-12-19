@@ -24,6 +24,13 @@
 //! The topology is unchanged: every face, edge and vertex keeps its identity. The result is
 //! checked a valid closed solid; a move that would carry the cap into other faces fails that
 //! check.
+//!
+//! The construction is chosen from the geometry before any is built ([`plan`] first, as
+//! `solidcore/AGENTS.md` §4b asks): Offset Face and Transform Face build the stretch wherever
+//! [`plan`] applies, the stretch in pieces ([`pieces`]) where a ring face changes under `t`
+//! and its plan applies, and their other construction (rounds off and back on) only where
+//! neither does. Where both would build they give the same body: the face and its rounds
+//! only translate.
 
 use super::{face_across, face_edges, retrim_faces_across, tolerances};
 use crate::blend::identify_fillet::{identify_fillet, IdentifyFilletOptions};

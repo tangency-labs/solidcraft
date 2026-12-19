@@ -3797,18 +3797,23 @@ impl OffsetFacesExecutive {
         r
     }
 
-    /// [`Self::offset_faces_editing`], and where it refuses one plane face whose rounds
-    /// cannot come off, the face moved with the rounds and corners hanging on it as one
-    /// rigid piece ([`stretch`]). Not in the fork: a round on the face that ends on a corner
-    /// patch not touching the face (a block's side under a top rim rounded all round) cannot
-    /// come off, but where every face round the piece is the same surface after the
-    /// translation, the piece moves whole and those faces grow or are cut back along it.
-    /// The stretch is tried only after the refusal, from the body as it came in, so every
-    /// move that builds keeps its result; when it fails too, the first refusal stands.
+    /// The move of `faces`, its construction chosen from the geometry before any is built
+    /// (`solidcore/AGENTS.md` §4b). One plane face moved by a translation `t`:
+    ///
+    /// - where every face round the piece hanging on it is the same surface after `t`
+    ///   ([`stretch::plan`]), the face moves with its rounds and corners as one rigid piece
+    ///   ([`stretch`]): the face and those rounds only translate, which is the body the
+    ///   ordinary edit gives where it builds, and the one a block's side under a top rim
+    ///   rounded all round needs, whose rounds cannot come off;
+    /// - where a ring face changes under `t` and the pieces can each slide on their
+    ///   neighbours ([`stretch::pieces::try_plan`]), the stretch in pieces (an end under a
+    ///   turned top);
+    /// - any other move is [`Self::offset_faces_editing`]. Not in the fork.
     ///
     /// # Errors
     ///
-    /// Those of [`Self::offset_faces_editing`] and of the stretch's plan.
+    /// Those of [`Self::offset_faces_editing`] and of the stretch's plans;
+    /// [`OffsetFacesRefusal::Unsupported`] for a classified stretch that left no valid solid.
     fn offset_faces_or_stretch(
         &mut self,
         k: &mut Kernel,
@@ -3827,55 +3832,82 @@ impl OffsetFacesExecutive {
             },
             _ => None,
         };
-        let plan = match along {
-            Some((face, t)) => match stretch::plan(k, b, face, t, tol)? {
-                Some(rigid) => Some(Ok(rigid)),
-                None => stretch::pieces::try_plan(k, b, face, t, tol)?.map(Err),
+        match along {
+            Some((face, t)) => match Self::classify(k, b, face, t, tol)? {
+                Some(plan) => self.stretch(k, b, &plan),
+                None => self.offset_faces_editing(k, b, faces, distance),
             },
-            None => None,
-        };
-        let Some(plan) = plan else {
-            return self.offset_faces_editing(k, b, faces, distance);
-        };
-        let first = b.with_rollback(
-            |b| self.offset_faces_editing(k, b, faces, distance),
-            Result::is_ok,
+            None => self.offset_faces_editing(k, b, faces, distance),
+        }
+    }
+
+    /// The stretch that moves `face` by `t`, chosen from the geometry: rigid where every
+    /// ring face keeps its surface under `t` ([`stretch::plan`]), in pieces where one changes
+    /// and the pieces can slide on their neighbours ([`stretch::pieces::try_plan`]), none
+    /// otherwise.
+    fn classify(
+        k: &mut Kernel,
+        b: &mut Brep,
+        face: FaceId,
+        t: crate::math::Vec3,
+        tol: f64,
+    ) -> Result<Option<Result<stretch::Stretch, stretch::pieces::Pieces>>> {
+        Ok(match stretch::plan(k, b, face, t, tol)? {
+            Some(rigid) => Some(Ok(rigid)),
+            None => stretch::pieces::try_plan(k, b, face, t, tol)?.map(Err),
+        })
+    }
+
+    /// The classified stretch `plan` built (rigid: `Ok`, in pieces: `Err`), under a
+    /// rollback: the body as it came in where it leaves no valid solid. A stretch commits
+    /// no followed blend: its rounds move with the face.
+    fn stretch(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        plan: &Result<stretch::Stretch, stretch::pieces::Pieces>,
+    ) -> Result<()> {
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.followed = 0;
+        let built = b.with_rollback(
+            |b| match plan {
+                Ok(rigid) => stretch::apply(k, b, rigid),
+                Err(pieces) => stretch::pieces::apply(k, b, pieces),
+            },
+            |r| matches!(r, Ok(true)),
         );
-        let refused = match first {
-            Ok(()) => return Ok(()),
-            Err(e) if e.is_unported_or_cancelled() => return Err(e),
-            Err(e) => e,
-        };
-        let stretched = |k: &mut Kernel, b: &mut Brep| match &plan {
-            Ok(rigid) => stretch::apply(k, b, rigid),
-            Err(pieces) => stretch::pieces::apply(k, b, pieces),
-        };
-        match b.with_rollback(|b| stretched(k, b), |r| matches!(r, Ok(true))) {
-            Ok(true) => {
-                // the stretch's diagnostics, not those of the edit it replaces
-                self.refusal = OffsetFacesRefusal::None;
-                self.reason.clear();
-                self.followed = 0;
-                Ok(())
-            }
-            Err(e) if e.is_unported_or_cancelled() => Err(e),
-            _ => Err(refused),
+        match built {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(self.refuse(
+                OffsetFacesRefusal::Unsupported,
+                "the face and the rounds on it, moved as one piece, left no valid solid (the move carries the face through another face of the body)",
+                None,
+            )),
+            Err(e) => Err(e),
         }
     }
 
     /// Not in the fork: Transform Face's move of the one face `face` by `motion` onto `surface`
-    /// (its surface moved so), the rounds and corners on it following, for a move the local
-    /// operation alone refuses (a face rounded to its neighbours, whose rounds it would leave
-    /// behind). A translation that every face round the hanging rounds keeps is a stretch:
-    /// the face and those rounds move as one rigid piece ([`stretch`]). Any other move, or
-    /// one the stretch refuses, is [`Self::move_onto`]: the rounds come off, the face moves
-    /// and the rounds go back on. The stretch runs under a rollback, so the move after it
-    /// starts from the body as it came in. On failure the B-rep is left in an unspecified
-    /// state: work on a copy.
+    /// (its surface moved so), the construction chosen from the geometry before any is built
+    /// (`solidcore/AGENTS.md` §4b):
+    ///
+    /// - a face that is itself a round moves alone by the local operation, as it always has:
+    ///   rounds hang on the faces they round, so a round never carries the round beside it
+    ///   (a convex step round tangent to a concave one);
+    /// - a translation that classifies as a stretch ([`Self::classify`]) moves the face and
+    ///   the rounds and corners on it, rigidly or in pieces ([`stretch`]);
+    /// - a face with no tangent blend to follow moves alone by the local operation, as it
+    ///   always has;
+    /// - any other move is [`Self::move_onto`]: the rounds come off, the face moves and the
+    ///   rounds go back on (a top turned with its rim).
+    ///
+    /// On failure the B-rep is left in an unspecified state: work on a copy.
     ///
     /// # Errors
     ///
-    /// Those of the stretch's plan and of [`Self::move_onto`].
+    /// Those of the stretch's plans, of [`Self::stretch`], of the local operation and of
+    /// [`Self::move_onto`].
     pub fn transform_following(
         &mut self,
         k: &mut Kernel,
@@ -3887,52 +3919,48 @@ impl OffsetFacesExecutive {
         self.refusal = OffsetFacesRefusal::None;
         self.reason.clear();
         self.followed = 0;
+        let tol = b.tolerance();
+        let options = IdentifyFilletOptions {
+            tol_3d: tol,
+            tangency_tol_deg: TANGENCY_TOL_DEG,
+            require_tangent: true,
+            require_manifold: true,
+            want_min_max_radii: false,
+        };
+        // a face that cannot be read as a round is none (the move as below)
+        let round = match identify_fillet(k, b, face, &options) {
+            Ok(id) => id.is_fillet,
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => false,
+        };
+        if round {
+            return local_operation_simple(k, b, &[face], vec![surface]);
+        }
         if let Some(t) = motion.translation() {
-            let tol = b.tolerance();
-            if let Some(plan) = stretch::plan(k, b, face, t, tol)? {
+            if let Some(plan) = Self::classify(k, b, face, t, tol)? {
                 let editing = b.editing_enabled();
                 b.set_editing_enabled(true);
-                let r = b.with_rollback(|b| stretch::apply(k, b, &plan), |r| matches!(r, Ok(true)));
+                let r = self.stretch(k, b, &plan);
                 b.set_editing_enabled(editing);
                 b.refresh_cached_topology();
-                match r {
-                    Ok(true) => return Ok(()),
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    _ => {}
-                }
-            } else if let Some(pieces) = stretch::pieces::try_plan(k, b, face, t, tol)? {
-                // the stretch in pieces only where the move with the rounds taken off refuses
-                let first = b.with_rollback(
-                    |b| self.move_onto(k, b, &[face], vec![surface.clone()]),
-                    Result::is_ok,
-                );
-                let refused = match first {
-                    Ok(()) => return Ok(()),
-                    Err(e) if e.is_unported_or_cancelled() => return Err(e),
-                    Err(e) => e,
-                };
-                let editing = b.editing_enabled();
-                b.set_editing_enabled(true);
-                let r = b.with_rollback(
-                    |b| stretch::pieces::apply(k, b, &pieces),
-                    |r| matches!(r, Ok(true)),
-                );
-                b.set_editing_enabled(editing);
-                b.refresh_cached_topology();
-                return match r {
-                    Ok(true) => {
-                        // the stretch's diagnostics, not those of the move it replaces
-                        self.refusal = OffsetFacesRefusal::None;
-                        self.reason.clear();
-                        self.followed = 0;
-                        Ok(())
-                    }
-                    Err(e) if e.is_unported_or_cancelled() => Err(e),
-                    _ => Err(refused),
-                };
+                return r;
             }
         }
-        self.move_onto(k, b, &[face], vec![surface])
+        // the blends that would follow; where they cannot be told, none (the move alone, as
+        // before the rounds followed)
+        let follows = match self.collect(k, b, &[face], tol) {
+            Ok(blends) => !blends.is_empty(),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => false,
+        };
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.followed = 0;
+        if follows {
+            self.move_onto(k, b, &[face], vec![surface])
+        } else {
+            local_operation_simple(k, b, &[face], vec![surface])
+        }
     }
 
     /// Not in the fork: each face `faces[i]` moved onto `surfaces[i]` by the local operation
@@ -7268,6 +7296,48 @@ mod tests {
     /// its two corner patches (balls for an R12 rim, tori for R11.9 and R5) moving with it.
     /// The rounds on the side end on the corner patches, which do not touch it, so they cannot
     /// come off; the side is stretched instead. Every face stays: V = V0 + d * the section.
+    /// Not in the fork: a move both constructions build is the stretch, chosen from the
+    /// geometry before either is built (the maintainers' ruling on #33987 and #34093): the top of a
+    /// 42 x 44 x 56 block, its vertical edges R12 and its top rim R12 or R6 all round, raised
+    /// 5. Every face round the top's rim is the same surface after the translation, so the
+    /// top and its rim move as one piece: no blend is taken off (none followed), every face
+    /// keeps its identity, and the block grows by 5 times its section, V = V0 + 5 A, A = 42 x
+    /// 44 - (4 - pi) 144. Before, Offset Face took the rim off and put it back.
+    #[test]
+    fn a_top_whose_rim_every_neighbour_keeps_moves_as_one_piece_before_any_edit() {
+        use crate::topology::brep::local_operation::{transformed_face_surface, FaceMotion};
+        let section = 42.0 * 44.0 - (4.0 - std::f64::consts::PI) * 144.0;
+        for rim in [12.0, 6.0] {
+            for transform in [false, true] {
+                let what = if transform { "Transform Face" } else { "Offset Face" };
+                let (mut k, mut b) = block_rounded(12.0, rim);
+                let faces = b.face_list().to_vec();
+                let v0 = volume(&k, &mut b);
+                let top = face_where(&b, |p| (p.z - 56.0).abs() < 1e-6);
+                let mut ex = OffsetFacesExecutive::new();
+                let r = if transform {
+                    let motion =
+                        FaceMotion::new(Vec3::new(0.0, 0.0, 5.0), Vec3::ZERO, Vec3::Z, 0.0).unwrap();
+                    let surface = transformed_face_surface(&k, &b, top, &motion)
+                        .unwrap()
+                        .unwrap();
+                    ex.transform_following(&mut k, &mut b, top, &motion, surface)
+                } else {
+                    ex.offset_faces(&mut k, &mut b, &[top], 5.0)
+                };
+                assert!(r.is_ok(), "{what} rim {rim}: {r:?}");
+                assert_eq!(ex.followed_blends(), 0, "{what} rim {rim}: no blend taken off");
+                assert_eq!(b.face_list(), faces, "{what} rim {rim}: every face kept");
+                let want = v0 + 5.0 * section;
+                let got = volume(&k, &mut b);
+                assert!(
+                    (got - want).abs() <= 1e-9 * want,
+                    "{what} rim {rim}: volume {got}, expected {want}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn a_side_under_a_rim_rounded_all_round_moves_with_its_rounds_and_corners() {
         for rim in [12.0, 11.9, 5.0] {
