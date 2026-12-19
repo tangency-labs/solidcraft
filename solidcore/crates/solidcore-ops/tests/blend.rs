@@ -15661,18 +15661,147 @@ fn open_sloped_boss_end_refusals_name_the_interior_peak_that_fits() {
             blend(&ch, Blend::Chamfer, &e, &[1.0], &[], Corners::Filled).unwrap();
             assert!(ch.check(CheckLevel::All).unwrap().is_valid());
         } else {
-            assert_open_end_refusal_and_fit(
+            // T-7073: a chamfer's setback is held at every station, in the faces' tangent
+            // planes. On the top its rail reaches the top's edge along the slot (x = s0) where
+            // the ball touching the top on that edge and the cylinder holds a setback of `d`
+            // (`boss_slot_edge_setback`, solved here apart from the kernel). Along that edge
+            // the setback rises from 0 at the rim's ends to a peak of 1.06069 near y = 0
+            // (more than the in-plane 3 - s0 = 1.0). So sizes up to the peak build, the
+            // rail landing on the slot's edge where the bound puts it, and a size past it is
+            // refused naming a fit just under the peak (main refused from 0.832).
+            let (peak, _) = boss_slot_edge_peak(s0);
+            assert!(
+                (peak - 1.060_69).abs() < 1e-5,
+                "{label}: bound's peak {peak}"
+            );
+            // sizes main builds with its one offset (its fit 0.8325) still build
+            for d in [0.5, 0.8, 0.8325] {
+                let ch = base.copy().unwrap();
+                let e = solidcore_ops::pick::edges(&ch, &[p], 0.05)
+                    .unwrap()
+                    .expect("pick");
+                blend(&ch, Blend::Chamfer, &e, &[d], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{label} chamfer {d}, built on main: {e:?}"));
+                assert!(ch.check(CheckLevel::All).unwrap().is_valid(), "{label} {d}");
+            }
+            for d in [1.0, 1.03, 1.05] {
+                let ch = base.copy().unwrap();
+                let e = solidcore_ops::pick::edges(&ch, &[p], 0.05)
+                    .unwrap()
+                    .expect("pick");
+                blend(&ch, Blend::Chamfer, &e, &[d], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{label} chamfer {d}: {e:?}"));
+                assert!(ch.check(CheckLevel::All).unwrap().is_valid(), "{label} {d}");
+                // the picked edge is the rim from the slot at y < 0 round to (0, 3), where the
+                // rim's other edge (left sharp) goes on to the slot at y > 0: what is left of the
+                // top's edge along the slot's wall x = s0 runs from the rail's landing, the
+                // bound's lower root, to that sharp end at y = sqrt(9 - s0^2)
+                let order = ch.own_order();
+                let samples = ch.edge_samples(&order, &[0.0, 1.0]).unwrap();
+                let tan = 30_f64.to_radians().tan();
+                let mut inner: Vec<f64> = samples
+                    .iter()
+                    .filter(|e| {
+                        e.iter().all(|q| {
+                            (q[0] - s0).abs() < 1e-6 && (q[2] - 8.0 - q[1] * tan).abs() < 1e-6
+                        })
+                    })
+                    .flat_map(|e| [e[0][1], e[1][1]])
+                    .collect();
+                inner.sort_by(f64::total_cmp);
+                let want = [boss_slot_edge_landings(s0, d)[0], (9.0 - s0 * s0).sqrt()];
+                eprintln!("{label} {d}: slot edge left {inner:?}, bound {want:?}");
+                assert_eq!(inner.len(), 2, "{label} {d}: slot edge left {inner:?}");
+                for (got, want) in inner.iter().zip(want) {
+                    assert!((got - want).abs() < 1e-6, "{label} {d}: y {got} vs {want}");
+                }
+            }
+            let fit = assert_open_end_refusal_and_fit(
                 &label,
                 &base,
                 p,
                 Blend::Chamfer,
-                1.0,
+                1.2,
                 FitKind::Distance,
                 None,
                 true,
             );
+            eprintln!("{label}: fit {fit}, peak {peak}");
+            // the peak less the fit margin (a thousand of the rim's tolerances, 0.01 here),
+            // the peak found from 48 samples along the slot edge
+            assert!(
+                (peak - 0.01 - fit).abs() < 5e-4,
+                "{label}: fit {fit}, peak {peak}"
+            );
         }
     }
+}
+
+/// T-7073, apart from the kernel: on the sloped boss of
+/// [`open_sloped_boss_end_refusals_name_the_interior_peak_that_fits`] (cylinder r = 3 about z,
+/// top plane through (0, 0, 8) tilted 30 degrees about x, slot wall x = `s0`), the ball inside
+/// the boss touching the top at (s0, y) and the cylinder from inside: its radius `rho` by
+/// bisection on `|C_xy| = 3 - rho`, and the setback it holds in the tangent planes,
+/// `rho tan(phi / 2)`, `phi` the angle between its two feet's normals.
+fn boss_slot_edge_setback(s0: f64, y: f64) -> f64 {
+    let a = 30_f64.to_radians();
+    let n = [0.0, -a.sin(), a.cos()];
+    let p = [s0, y, 8.0 + y * a.tan()];
+    let centre = |rho: f64| [p[0] - rho * n[0], p[1] - rho * n[1], p[2] - rho * n[2]];
+    let gap = |rho: f64| {
+        let c = centre(rho);
+        c[0].hypot(c[1]) - (3.0 - rho)
+    };
+    let (mut lo, mut hi) = (1e-12, 3.0);
+    for _ in 0..200 {
+        let mid = 0.5 * (lo + hi);
+        if (gap(mid) > 0.0) == (gap(lo) > 0.0) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    let rho = 0.5 * (lo + hi);
+    let c = centre(rho);
+    let h = c[0].hypot(c[1]);
+    let phi = (n[0] * c[0] / h + n[1] * c[1] / h).acos();
+    rho * (phi / 2.0).tan()
+}
+
+/// The peak of [`boss_slot_edge_setback`] along the slot edge (golden section) and where it is.
+fn boss_slot_edge_peak(s0: f64) -> (f64, f64) {
+    let end = (9.0 - s0 * s0).sqrt() - 1e-9;
+    let (mut lo, mut hi) = (-end, end);
+    let g = (5_f64.sqrt() - 1.0) / 2.0;
+    for _ in 0..200 {
+        let (c, d) = (hi - g * (hi - lo), lo + g * (hi - lo));
+        if boss_slot_edge_setback(s0, c) > boss_slot_edge_setback(s0, d) {
+            hi = d;
+        } else {
+            lo = c;
+        }
+    }
+    let y = 0.5 * (lo + hi);
+    (boss_slot_edge_setback(s0, y), y)
+}
+
+/// Where a chamfer of setback `d` (under the peak) lands on the slot edge: the y on each side
+/// of the peak where [`boss_slot_edge_setback`] is `d`, low first.
+fn boss_slot_edge_landings(s0: f64, d: f64) -> [f64; 2] {
+    let (_, top) = boss_slot_edge_peak(s0);
+    let end = (9.0 - s0 * s0).sqrt() - 1e-12;
+    [(-end, top), (top, end)].map(|(mut lo, mut hi)| {
+        let f = |y: f64| boss_slot_edge_setback(s0, y) - d;
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if (f(mid) > 0.0) == (f(lo) > 0.0) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    })
 }
 
 /// SolidCraft #21938: frustum (r=6 to r=1, height 10) with a 25° sloped top at z = 9 and slot
@@ -30160,5 +30289,138 @@ fn a_cavity_walls_foot_rounded_past_a_pocket_touching_it_runs_on_across_the_pock
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "r {r}");
         let (got, want) = (volume(&b) - before, added(r));
         assert!(rel(got, want) < 1e-9, "r {r}: {got} vs {want}");
+    }
+}
+
+/// T-7073: the block of [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`],
+/// its rim chamfered by `chamfer`, and the setbacks measured from 19 stations along the rim
+/// (clear of its ends) to the contact lines: `(low, high)` on the top, then on the cylinder.
+fn leaning_rim_setbacks(chamfer: impl Fn(&Body, usize)) -> ([f64; 2], [f64; 2]) {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let block = make_box([-20.0, -20.0, -10.0], [40.0, 40.0, 10.0]).unwrap();
+    let cutter = make_cylinder([0.0, 20.0, -30.0], 8.0, 60.0).unwrap();
+    cutter.transform(&turn_about(1, 30.0)).unwrap();
+    let body = boolean(block, cutter, BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let rim = edge_at(&body, [0.0, 12.0, 0.0]);
+    // the rim before the chamfer: stations along it, clear of its ends
+    let (k0, before) = kernel_copy(&body);
+    let rim_id = before.edge_list()[rim];
+    let curve = edge::evaluation_curve(&before, rim_id).unwrap().unwrap();
+    let ivl = before.edge(rim_id).unwrap().interval;
+    let stations: Vec<Vec3> = (1..20)
+        .map(|i| {
+            curve
+                .evaluate_point(&k0, ivl.evaluate(f64::from(i) / 20.0))
+                .unwrap()
+        })
+        .collect();
+    chamfer(&body, rim);
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    let (k, after) = kernel_copy(&body);
+    let order = body.own_order();
+    let samples = body.edge_samples(&order, &[0.0, 0.5, 1.0]).unwrap();
+    // the cylinder's axis: through (0, 20, 0) along (sin 30, 0, cos 30)
+    let axis = Vec3::new(0.5, 0.0, 3f64.sqrt() / 2.0);
+    let off_axis = |p: [f64; 3]| {
+        let v = Vec3::new(p[0], p[1] - 20.0, p[2]);
+        (v - axis * v.dot(axis)).length()
+    };
+    // the contact lines: edges on the top (z = 0) and on the cylinder below it, not on the
+    // block's side face y = 20
+    let on_top: Vec<usize> = (0..samples.len())
+        .filter(|&i| {
+            samples[i].iter().all(|p| p[2].abs() < 1e-7)
+                && samples[i][1][1] < 19.9
+                && samples[i][1][0].abs() < 19.9
+                && samples[i][1][1] > -19.9
+        })
+        .collect();
+    let on_wall: Vec<usize> = (0..samples.len())
+        .filter(|&i| {
+            // on the cylinder to its tolerance (a rail is fitted within it)
+            samples[i].iter().all(|p| (off_axis(*p) - 8.0).abs() < 1e-6)
+                && samples[i][1][2] < -1e-3
+                && samples[i][1][2] > -9.0
+        })
+        .collect();
+    let nearest = |ids: &[usize], p: Vec3| -> f64 {
+        ids.iter()
+            .map(|&i| {
+                edge_closest_point(&k, &after, after.edge_list()[i], p)
+                    .unwrap()
+                    .closest
+                    .distance
+            })
+            .fold(f64::INFINITY, f64::min)
+    };
+    let mut top = [f64::INFINITY, f64::NEG_INFINITY];
+    let mut wall = [f64::INFINITY, f64::NEG_INFINITY];
+    for &p in &stations {
+        let t = nearest(&on_top, p);
+        let w = nearest(&on_wall, p);
+        top = [top[0].min(t), top[1].max(t)];
+        wall = [wall[0].min(w), wall[1].max(w)];
+    }
+    (top, wall)
+}
+
+/// T-7073: an equal chamfer on an open edge whose wedge varies holds its setback at every
+/// station, not one offset measured at the edge's middle. A 40 mm block, its top at z = 0, cut
+/// by a cylinder of radius 8 whose axis passes through (0, 20, 0) on the block's side face and
+/// leans 30 degrees about y: the top's rim is half an ellipse, open, from (-9.24, 20) to (9.24,
+/// 20) on the side face, and the wedge between the top and the cylinder's wall runs from 60 to
+/// 120 degrees along it. Chamfered 1, the contact lines on the top and on the cylinder lie 1 from
+/// the rim all along it, to within the cylinder's second-order bend in the section. With one
+/// offset for the edge, the setback ran with the wedge (0.58 to 1.72 on the top).
+#[test]
+fn an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere() {
+    let (top, wall) = leaning_rim_setbacks(|body, rim| {
+        blend(body, Blend::Chamfer, &[rim], &[1.0], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("the chamfer does not build: {e:?}"));
+    });
+    // The station solve holds the setback in the faces' tangent planes at the feet; where the
+    // cylinder bends in the section that is off the chord by second order, at most `d^2 / 2R` =
+    // 1/16.
+    let bend = 1.0 / (2.0 * 8.0);
+    for (what, [low, high]) in [("top", top), ("wall", wall)] {
+        assert!(
+            (low - 1.0).abs() < bend && (high - 1.0).abs() < bend,
+            "setback on the {what} {low} to {high}"
+        );
+    }
+}
+
+/// T-7073: as [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`], with
+/// the chamfer by two distances, 1 on the top (the face facing up) and 0.75 on the cylinder: each
+/// contact line keeps its own setback all along the rim, to within the cylinder's second-order
+/// bend over the wall's setback (`0.75^2 / (2 * 8)`). The wedge stays above 60
+/// degrees, where both offsets are positive (`0.75 > cos 60`).
+#[test]
+fn an_open_edge_whose_wedge_varies_keeps_both_its_chamfer_setbacks_everywhere() {
+    let (top, wall) = leaning_rim_setbacks(|body, rim| {
+        chamfer_sides_facing(
+            body,
+            &[rim],
+            1.0,
+            ChamferSecond::Distance(0.75),
+            [0.0, 0.0, 1.0],
+        )
+        .unwrap_or_else(|e| panic!("the chamfer does not build: {e:?}"));
+    });
+    // The station solve holds both setbacks in the faces' tangent planes at the feet; the
+    // cylinder's tangent plane at its foot leaves its section by second order over the wall's
+    // setback, at most `0.75^2 / 2R`, and the edge those tangent planes meet in moves by as
+    // much, so both contact lines are within it of their setbacks from the rim.
+    let bend = 0.75 * 0.75 / (2.0 * 8.0);
+    for (what, [low, high], want) in [("top", top, 1.0), ("wall", wall, 0.75)] {
+        assert!(
+            (low - want).abs() < bend && (high - want).abs() < bend,
+            "setback on the {what} {low} to {high}, {want} asked"
+        );
     }
 }

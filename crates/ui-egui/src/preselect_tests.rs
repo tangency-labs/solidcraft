@@ -867,7 +867,12 @@ fn transform_face_ring_drags_restore_expressions_and_compose_about_world_axes() 
     let Kind::TransformFace { angle, .. } = &mut d.kind else { panic!("expected face form") };
     *angle = "tilt".into();
     let ring = |d: &mut Dialog, axis, degrees: f64, started, done| {
-        drag(&app, d, Drag { handle: Handle::Ring(axis), change: Change::Rotate { axis, angle: degrees.to_radians() }, started, done });
+        drag(
+            &app,
+            d,
+            Drag { handle: Handle::Ring(axis), change: Change::Rotate { axis, angle: degrees.to_radians() }, started, done },
+            solidcraft_engine::view::GridDrawContext::default(),
+        );
     };
     let params = |d: &Dialog| apply_commands(&app, d).unwrap().remove(0).1;
     let before = params(&d);
@@ -903,7 +908,7 @@ fn transform_face_ring_snaps_write_whole_degrees() {
     // The ring snaps in 5° steps held in radians; 3 and 6 steps do not convert back exactly.
     let ring = |d: &mut Dialog, axis, steps: f64| {
         let change = Change::Rotate { axis, angle: steps * 5f64.to_radians() };
-        drag(&app, d, Drag { handle: Handle::Ring(axis), change, started: true, done: true });
+        drag(&app, d, Drag { handle: Handle::Ring(axis), change, started: true, done: true }, solidcraft_engine::view::GridDrawContext::default());
     };
     let written = |d: &Dialog| apply_commands(&app, d).unwrap().remove(0).1["angle"].clone();
     for (steps, expected) in [(3.0, "15 deg"), (6.0, "30 deg")] {
