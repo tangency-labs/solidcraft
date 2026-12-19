@@ -57,6 +57,7 @@ pub struct SpringHalf {
 
 /// [`spring_curve`]'s two halves, meeting at its middle (the base point).
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct SpringCurve {
     /// The half from P (`rFromP`, `pTanP`).
     pub from_p: SpringHalf,

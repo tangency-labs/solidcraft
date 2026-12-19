@@ -166,7 +166,7 @@ pub(super) struct GraphInput<'a, 'r> {
 pub(super) fn graph_g1(
     input: &GraphInput<'_, '_>,
     stats: &mut FillStats,
-    probe: Option<&mut Probe<'_>>,
+    probe: Option<&mut Probe>,
 ) -> core::result::Result<Fill, Refusal> {
     let g1 = FillOrders {
         rounds: 1,
@@ -188,7 +188,7 @@ pub(super) fn graph_gk(
     input: &GraphInput<'_, '_>,
     orders: FillOrders,
     stats: &mut FillStats,
-    mut probe: Option<&mut Probe<'_>>,
+    mut probe: Option<&mut Probe>,
 ) -> core::result::Result<Fill, Refusal> {
     let GraphInput {
         faces: world_faces,
@@ -472,7 +472,7 @@ pub(super) fn graph_gk(
     }
     let attempt = |d: usize,
                    stats: &mut FillStats,
-                   mut probe: Option<&mut Probe<'_>>|
+                   mut probe: Option<&mut Probe>|
      -> core::result::Result<Step, Refusal> {
         if super::attempt_stopped() {
             return Err(super::attempt_stop_error().into());

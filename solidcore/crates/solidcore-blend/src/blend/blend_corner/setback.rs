@@ -91,9 +91,9 @@ use crate::blend::blend_corner::{BlendCorner, BlendCornerEvent};
 use crate::blend::blend_refusal::{BlendRefusal, SetbackTooLongWhy, SetbackTooShortWhy};
 use crate::blend::blend_setback::{
     bisect_thousandths, certified_scale, containment_kept, distances, fill_hole_counted,
-    fill_hole_probe, fill_hole_with_spring_lifts, model_end_reversal, model_rounds, past_crossing,
-    same_nurb_form, spring_curve, unequal_radii, Edge, Face, FaceKind, FacePlane, Fill, FillStats,
-    Probe, Round, SpringCurve,
+    fill_hole_probe, fill_hole_probe_with_spring_lifts, fill_hole_with_spring_lifts,
+    model_end_reversal, model_rounds, past_crossing, same_nurb_form, spring_curve, unequal_radii,
+    Edge, Face, FaceKind, FacePlane, Fill, FillStats, Probe, Round, SpringCurve,
 };
 use crate::blend::fillet_corner::p1::{face_by_two_edgeuses, test_g1_continuity};
 use crate::blend::fillet_corner::p3::{CornerPatchEnv, FilletCorner, FilletCornerKind};
@@ -2260,15 +2260,15 @@ fn trial_certifies(
         fill: true,
         rounding_margin: true,
         certify_only: true,
-        spring_lifts: lifts,
         ..Probe::default()
     };
-    match fill_hole_probe(
+    match fill_hole_probe_with_spring_lifts(
         k,
         planes,
         &rounds,
         tol,
         &mut probe,
+        lifts,
         &mut FillStats::default(),
     ) {
         Ok(_) => Ok(true),

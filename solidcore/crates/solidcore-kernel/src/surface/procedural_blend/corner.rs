@@ -730,11 +730,9 @@ impl SetbackFill {
     }
 
     /// Whether the definition holds `faces` and `rounds` number for number as the rule
-    /// ([`fill_hole_with_spring_lifts`]) reads them: the faces as they are, and each round's rails'
-    /// direction, end and side and its NURBS form (`same_surface`: the blend layer's
-    /// `same_nurb_form`, all the rule takes of its surface). The rule is a function of
-    /// those, so where they are the same numbers the refill is the same call and makes the
-    /// same fill.
+    /// ([`fill_hole_with_spring_lifts`]) reads them: the faces, each round's rail direction,
+    /// end, side and NURBS form. The caller supplies the same spring lifts when it creates
+    /// the fill and keeps its definition.
     ///
     /// # Errors
     ///

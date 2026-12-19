@@ -2541,7 +2541,7 @@ pub fn fill_hole_with_spring_lifts(
 /// [`fill_hole`]'s, its degrees tried in the same order.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 #[allow(clippy::struct_excessive_bools)] // the fork's three switches and solidcore's margin
-pub struct Probe<'a> {
+pub struct Probe {
     /// `m_bFill`: the fill itself, its degrees in [`fill_hole`]'s order: between planes 9
     /// first, and where 9 proves the conditions unmet no other (the fork's 3843ddb);
     /// beside a curved face from the least degree up.
@@ -2566,8 +2566,6 @@ pub struct Probe<'a> {
     /// ends the search. The fill, its refusal and its work are the same; for a caller that
     /// runs one fill at a time (not the scale search's workers).
     pub lower_beside: bool,
-    /// The axial spring shifts in input face order, or empty for unshifted springs.
-    pub spring_lifts: &'a [f64],
 }
 
 /// The fork's `Fill::m_lSolves` and `m_bUncertified` (f1d81f4), kept on refusal too, and the
@@ -2639,14 +2637,40 @@ pub fn fill_hole_probe(
     faces: &[Face],
     rounds: &[Round<'_>],
     tol: f64,
-    probe: &mut Probe<'_>,
+    probe: &mut Probe,
+    stats: &mut FillStats,
+) -> core::result::Result<Fill, Refusal> {
+    fill_hole_probe_with_spring_lifts(kernel, faces, rounds, tol, probe, &[], stats)
+}
+
+/// Probe the G1 fill using the selected cylindrical spring lifts in input face order.
+///
+/// # Errors
+/// As [`fill_hole_with_spring_lifts`]'s.
+pub fn fill_hole_probe_with_spring_lifts(
+    kernel: &Kernel,
+    faces: &[Face],
+    rounds: &[Round<'_>],
+    tol: f64,
+    probe: &mut Probe,
+    lifts: &[f64],
     stats: &mut FillStats,
 ) -> core::result::Result<Fill, Refusal> {
     let g1 = FillOrders {
         rounds: 1,
         faces: 1,
     };
-    fill_hole_probe_orders(kernel, faces, rounds, g1, tol, probe, stats)
+    fill_hole_with(
+        kernel,
+        faces,
+        rounds,
+        g1,
+        tol,
+        Some(probe),
+        true,
+        lifts,
+        stats,
+    )
 }
 
 /// [`fill_hole_probe`] to `orders` (a corner's growth tries its own fill's order, not only
@@ -2657,10 +2681,9 @@ pub fn fill_hole_probe_orders(
     rounds: &[Round<'_>],
     orders: FillOrders,
     tol: f64,
-    probe: &mut Probe<'_>,
+    probe: &mut Probe,
     stats: &mut FillStats,
 ) -> core::result::Result<Fill, Refusal> {
-    let spring_lifts = probe.spring_lifts;
     fill_hole_with(
         kernel,
         faces,
@@ -2669,7 +2692,7 @@ pub fn fill_hole_probe_orders(
         tol,
         Some(probe),
         true,
-        spring_lifts,
+        &[],
         stats,
     )
 }
@@ -2690,7 +2713,7 @@ fn fill_hole_with(
     rounds: &[Round<'_>],
     orders: FillOrders,
     tol: f64,
-    probe: Option<&mut Probe<'_>>,
+    probe: Option<&mut Probe>,
     certify_convexity: bool,
     spring_lifts: &[f64],
     stats: &mut FillStats,

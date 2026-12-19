@@ -224,7 +224,7 @@ impl Model<'_> {
     fn run(
         &self,
         k: f64,
-        probe: Option<&mut Probe<'_>>,
+        probe: Option<&mut Probe>,
         work: &mut FillStats,
     ) -> core::result::Result<bool, Refusal> {
         let ks = self.at(k)?;
