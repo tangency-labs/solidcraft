@@ -939,11 +939,16 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
     let a = c.dist(m);
     let typed = if p.get("minor_radius").is_some_and(Value::is_string) { Some(length_expr(s, p, "minor_radius", cmd)?) } else { None };
     let size = typed.as_ref().and_then(|(_, e)| e.clone());
-    // The minor radius so the ellipse passes through the point `q`.
-    let through = |q: Vec2| -> Result<f64> {
+    // The point `q` as its distance from the major axis and `k`, how far inside the major axis
+    // span it is (1 at the centre, 0 at a major end).
+    let locate = |q: Vec2| -> (f64, f64) {
         let d = q - c;
         let (x, y) = (d.dot(u), d.cross(u).abs());
-        let k = 1.0 - (x / a).det_powi(2);
+        (y, 1.0 - (x / a).det_powi(2))
+    };
+    // The minor radius so the ellipse passes through the point `q`.
+    let through = |q: Vec2| -> Result<f64> {
+        let (y, k) = locate(q);
         if k <= 1e-12 {
             return Err(bad(cmd, "the minor point must lie within the major axis span"));
         }
@@ -953,6 +958,22 @@ fn ellipse(s: &mut Session, p: &Value) -> Result<Value> {
     let r = match (typed.map(|(r, _)| r).or_else(|| num(p, "minor_radius")), minor_point) {
         // Both given: the radius is used, so a point the ellipse does not pass through would be
         // dropped without a word. Refused when they differ.
+        (Some(r), Some(q)) if (-1e-12..=1e-12).contains(&locate(q).1) => {
+            // A point at a major end sits on the ellipse whatever its minor radius, so it cannot
+            // imply one (and the span guard would refuse it): it agrees when it is as far from
+            // the axis as an ellipse of the given radius is there (0 at the end itself).
+            let (y, k) = locate(q);
+            let on = r * k.max(0.0).sqrt();
+            if (y - on).abs() > 1e-4 * r.max(1e-9) {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "`minor_radius` {r} mm and the `minor` point disagree: the point is {y} mm from the major axis, at its end, where an ellipse of minor radius {r} mm is {on} mm from it: give `minor` or `minor_radius`, not two that differ"
+                    ),
+                ));
+            }
+            r
+        }
         (Some(r), Some(q)) => {
             let implied = through(q)?;
             // They agree within 1e-4 of the size (the sketch's own point tolerance scaled by it),
