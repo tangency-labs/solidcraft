@@ -17481,6 +17481,18 @@ fn a_round_fading_at_a_slot_mouth_keeps_one_tangent_across_its_arcs() {
 /// and the 25 square holes' rims, convex, far outweigh the wall foot).
 #[test]
 fn a_plate_top_rounded_through_its_slot_mouth_cusps_builds() {
+    check_slotted_plate(0.5);
+}
+
+/// At r 0.1 each rim round ends on the rounded foot itself. The wall foot
+/// continues past the slots to the sides of the plate. Rounding those sides
+/// before the foot folds the balls at the far ends of the wall.
+#[test]
+fn rounding_the_wall_foot_with_its_ends_keeps_every_plate_edge() {
+    check_slotted_plate(0.1);
+}
+
+fn check_slotted_plate(radius: f64) {
     rig_fixes();
     let (b, picked) = slotted_plate_and_top_edges();
     assert_eq!(picked.len(), 114);
@@ -17489,16 +17501,17 @@ fn a_plate_top_rounded_through_its_slot_mouth_cusps_builds() {
         turn: Turn::MitreFirst,
         ..BlendOptions::default()
     };
-    blend_with(
+    let result = blend_with(
         &b,
         Blend::Round,
         &picked,
-        &[0.5],
+        &[radius],
         &[],
         Corners::Filled,
         options,
     )
     .unwrap();
+    assert_eq!(result.dropped, vec![false; picked.len()]);
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     assert!(b.volume(1e-10).unwrap() < before);
     let (_, brep) = kernel_copy(&b);
