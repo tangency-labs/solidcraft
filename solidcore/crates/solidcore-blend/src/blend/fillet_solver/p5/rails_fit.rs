@@ -489,15 +489,14 @@ fn end_wall_past_rim(
 /// it (`ends`) across edges (rims) that are convex there, each rim's other face (its wall)
 /// is planar or an analytic cylinder or cone that continues as itself, and the run's point at
 /// `outside_param` lies past one of the walls' surfaces: each rim with its wall. `None`
-/// otherwise. An open round can also leave across one planar rim beside its
-/// end wall ([`end_wall_past_rim`]); the missing second crossing marks that case.
-fn concave_blend_walls_past<const N: usize>(
+/// otherwise.
+fn concave_blend_walls_past(
     solver: &FilletSolver,
     k: &Kernel,
     target: &mut Brep,
     face: FaceId,
     rail: &Curve,
-    ends: [&PointClassification<FilletClassObject>; N],
+    ends: &[&PointClassification<FilletClassObject>],
     outside_param: f64,
 ) -> Result<Option<Vec<(EdgeId, FaceId)>>> {
     let fil_edge = filleted_edge(solver, target)?;
@@ -527,38 +526,70 @@ fn concave_blend_walls_past<const N: usize>(
         let Some(cliff) = crate::blend::fillet_overflow::ContinuedWall::of(k, target, wall)? else {
             return Ok(None);
         };
-        if N == 1 {
-            if !matches!(
-                cliff,
-                crate::blend::fillet_overflow::ContinuedWall::Plane { .. }
-            ) || !solver.fsg.as_ref().is_some_and(|g| {
-                g.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular
-            }) {
-                return Ok(None);
-            }
-            // The end plane clips the whole sheet. A curved rail could
-            // cross it earlier, cutting off a valid part of the round.
-            let straight = |c: &Curve| -> Result<bool> {
-                Ok(match c.kind() {
-                    CurveKind::Line(_) => true,
-                    CurveKind::BSpline(_) => c.number_control_points()? == 2,
-                    _ => false,
-                })
-            };
-            if !straight(rail)? || !straight(filleted_curve(target, fil_edge)?)? {
-                return Ok(None);
-            }
-            let Some(cap) = end_wall_past_rim(k, target, face, fil_edge, rim)? else {
-                return Ok(None);
-            };
-            walls.push(cap);
-        }
         past |= cliff.signed_outward_distance(point) > solver.approx_tol_3d;
         if !walls.contains(&(rim, wall)) {
             walls.push((rim, wall));
         }
     }
     Ok(past.then_some(walls))
+}
+
+/// An open straight concave round leaving `face` across one planar rim beside its end wall
+/// ([`end_wall_past_rim`]): returns both the end cap wall and the rim wall so the sheet trims
+/// cleanly at the block's rim without deleting the body.
+fn concave_blend_end_walls_past(
+    solver: &FilletSolver,
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    rail: &Curve,
+    leave: &PointClassification<FilletClassObject>,
+    outside_param: f64,
+) -> Result<Option<Vec<(EdgeId, FaceId)>>> {
+    let fil_edge = filleted_edge(solver, target)?;
+    if !solver
+        .fsg
+        .as_ref()
+        .is_some_and(|g| g.fillet_surface_generator_type() == FilletSurfaceGeneratorType::Circular)
+    {
+        return Ok(None);
+    }
+    // The end plane clips the whole sheet. A curved rail could
+    // cross it earlier, cutting off a valid part of the round.
+    let straight = |c: &Curve| -> Result<bool> {
+        Ok(match c.kind() {
+            CurveKind::Line(_) => true,
+            CurveKind::BSpline(_) => c.number_control_points()? == 2,
+            _ => false,
+        })
+    };
+    if !straight(rail)? || !straight(filleted_curve(target, fil_edge)?)? {
+        return Ok(None);
+    }
+    let Some(walls) =
+        concave_blend_walls_past(solver, k, target, face, rail, &[leave], outside_param)?
+    else {
+        return Ok(None);
+    };
+    let Some(&(rim, wall)) = walls.first() else {
+        return Ok(None);
+    };
+    if !matches!(
+        crate::blend::fillet_overflow::ContinuedWall::of(k, target, wall)?,
+        Some(crate::blend::fillet_overflow::ContinuedWall::Plane { .. })
+    ) {
+        return Ok(None);
+    }
+    let Some(cap) = end_wall_past_rim(k, target, face, fil_edge, rim)? else {
+        return Ok(None);
+    };
+    let mut out = vec![cap];
+    for entry in walls {
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+    Ok(Some(out))
 }
 
 /// The walls a concave chamfer's rail that is nowhere on its face is trimmed by (not the
@@ -1332,13 +1363,13 @@ impl FilletSolver {
                             && !(j == 0 && j_last + 1 == n)
                             && !curve.is_closed(k, &natural, 0.0)?
                         {
-                            if let Some(walls) = concave_blend_walls_past(
+                            if let Some(walls) = concave_blend_end_walls_past(
                                 solver.solver(),
                                 k,
                                 target,
                                 face,
                                 &curve,
-                                [leave],
+                                leave,
                                 ivl.interval.evaluate(0.5),
                             )? {
                                 concave_overflow_trim = true;
@@ -1447,6 +1478,34 @@ impl FilletSolver {
                                 && !came.is_empty()
                                 && [0, 1].iter().all(|i| left.contains(i) || came.contains(i));
                             let run = [Extent1d::from_min_max(d_leave, d_back)];
+                            // Not upstream (T-7073): a chamfer held at every station whose rail
+                            // leaves and comes back across one side edge at an end (a sloped
+                            // boss's top cut by a slot: its rail on the plane, run on past the
+                            // ends at the setback held, reaches that edge between the ends'
+                            // planes, where a rail of one offset, whose setback falls towards
+                            // the ends, leaves past them) lies off the face only beyond that
+                            // edge: the end's corner trims it there.
+                            let left_edge = match (leave.point_class(), leave.object()) {
+                                (PointClassType::Edge, Some(o)) => match o.target_entity()? {
+                                    EntityRef::Edge(e) => Some(e),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            let came_edge = match (last.end.point_class(), last.end.object()) {
+                                (PointClassType::Edge, Some(o)) => match o.target_entity()? {
+                                    EntityRef::Edge(e) => Some(e),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            let one_side_edge = solver.solver().station_setbacks().is_some()
+                                && !left.is_empty()
+                                && left_edge.is_some()
+                                && left_edge == came_edge;
+                            if one_side_edge {
+                                continue;
+                            }
                             if across_the_gap
                                 && in_span_stretches(solver.solver(), k, target, &curve, &run)?
                                     .is_empty()
@@ -1523,35 +1582,46 @@ impl FilletSolver {
                     // main's refusal.
                     if side.is_some() && !closed_rail && trims_concave_overflow {
                         let closed_curve = curve.is_closed(k, &natural, 0.0)?;
-                        let ends = if j == 0 && j_last + 1 == n {
-                            None
-                        } else if j == 0 {
-                            let mut k0 = n.saturating_sub(1);
-                            while k0 > j_last + 1 && off_face(k0 - 1) {
-                                k0 -= 1;
-                            }
-                            (closed_curve && n > 1 && off_face(n - 1))
-                                .then(|| intervals.get(k0).map(|i| (&last.end, &i.start)))
-                                .flatten()
-                        } else if j_last + 1 == n {
-                            let mut k1 = 0;
-                            while k1 + 1 < j && off_face(k1 + 1) {
-                                k1 += 1;
-                            }
-                            (closed_curve && n > 1 && off_face(0))
-                                .then(|| intervals.get(k1).map(|i| (&ivl.start, &i.end)))
-                                .flatten()
-                        } else {
-                            Some((&ivl.start, &last.end))
-                        };
-                        if let Some((leaves, returns)) = ends {
+                        let ends: Vec<&PointClassification<FilletClassObject>> =
+                            if j == 0 && j_last + 1 == n {
+                                Vec::new()
+                            } else if j == 0 {
+                                let mut k0 = n.saturating_sub(1);
+                                while k0 > j_last + 1 && off_face(k0 - 1) {
+                                    k0 -= 1;
+                                }
+                                if closed_curve && n > 1 && off_face(n - 1) {
+                                    intervals
+                                        .get(k0)
+                                        .map(|i| vec![&last.end, &i.start])
+                                        .unwrap_or_default()
+                                } else {
+                                    vec![&last.end]
+                                }
+                            } else if j_last + 1 == n {
+                                let mut k1 = 0;
+                                while k1 + 1 < j && off_face(k1 + 1) {
+                                    k1 += 1;
+                                }
+                                if closed_curve && n > 1 && off_face(0) {
+                                    intervals
+                                        .get(k1)
+                                        .map(|i| vec![&ivl.start, &i.end])
+                                        .unwrap_or_default()
+                                } else {
+                                    vec![&ivl.start]
+                                }
+                            } else {
+                                vec![&ivl.start, &last.end]
+                            };
+                        if !ends.is_empty() {
                             if let Some(walls) = concave_blend_walls_past(
                                 solver.solver(),
                                 k,
                                 target,
                                 face,
                                 &curve,
-                                [leaves, returns],
+                                &ends,
                                 ivl.interval.evaluate(0.5),
                             )? {
                                 concave_overflow_trim = true;

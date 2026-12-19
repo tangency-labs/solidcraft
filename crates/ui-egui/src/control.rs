@@ -915,13 +915,17 @@ pub(crate) fn window_guides(app: &SolveApp) -> solidcraft_engine::view::Guides {
     solidcraft_engine::view::Guides {
         grid: (app.session.active_sketch.is_some() || app.ui.show_grid) && !crate::viewport::active_view(app).hide_grid,
         axes: app.origin_visible(),
+        viewport_height_px: 0,
+        ladder: crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units),
     }
 }
 
 /// A picture of the view as the window shows it, RGBA, drawn on the GPU with the viewport's
 /// pipelines (the renderer the app installs).
 pub(crate) fn view_rgba(app: &SolveApp, w: u32, h: u32) -> Result<Vec<u8>, String> {
-    solidcraft_engine::capture::rgba(&view_scene(app, window_guides(app))?, &app.cam, w, h).map(|p| p.rgba)
+    let mut guides = window_guides(app);
+    guides.viewport_height_px = h;
+    solidcraft_engine::capture::rgba(&view_scene(app, guides)?, &app.cam, w, h).map(|p| p.rgba)
 }
 
 /// [`view_rgba`] as PNG.
@@ -961,7 +965,12 @@ pub(crate) fn view_png_for(
     w: u32,
     h: u32,
 ) -> Result<Vec<u8>, String> {
-    let guides = solidcraft_engine::view::Guides { grid: session.active_sketch.is_some() || show_grid, axes: origin_shown_for(session, preferences) };
+    let guides = solidcraft_engine::view::Guides {
+        grid: session.active_sketch.is_some() || show_grid,
+        axes: origin_shown_for(session, preferences),
+        viewport_height_px: h,
+        ladder: crate::prefs::grid_ladder(preferences, &session.doc.units),
+    };
     let scene = view_scene_for(session, cam, preferences, dark, guides)?;
     let rgba = solidcraft_engine::capture::rgba(&scene, cam, w, h).map(|p| p.rgba)?;
     solidcraft_viewport::png(w as usize, h as usize, rgba).ok_or_else(|| "PNG encoding failed".to_string())
@@ -1808,6 +1817,7 @@ fn same_visibility(a: &solidcraft_engine::Visibility, b: &solidcraft_engine::Vis
             && same_items(&a.hidden_sketches, &b.hidden_sketches)
             && same_items(&a.shown_sketches, &b.shown_sketches)
             && same_items(&a.hidden_joints, &b.hidden_joints)
+            && same_items(&a.hidden_joint_origins, &b.hidden_joint_origins)
             && same_items(&a.shown_component_origins, &b.shown_component_origins)
             && same_items(&a.hidden_profiles, &b.hidden_profiles)
             && same_items(&a.shown_dimensions, &b.shown_dimensions)
@@ -1819,12 +1829,13 @@ fn same_visibility(a: &solidcraft_engine::Visibility, b: &solidcraft_engine::Vis
 /// `ui.set {...UiState fields}`: UI state and what is hidden.
 fn ui_set(app: &mut SolveApp, p: &Value) -> Outcome {
     // What is hidden lives in the session (`browser.visibility`); `ui.set` still sets it.
-    const VIS: [(&str, &str); 9] = [
+    const VIS: [(&str, &str); 10] = [
         ("hiddenBodies", "hidden_bodies"),
         ("hiddenOrigin", "hidden_origin"),
         ("hiddenSketches", "hidden_sketches"),
         ("shownSketches", "shown_sketches"),
         ("hiddenJoints", "hidden_joints"),
+        ("hiddenJointOrigins", "hidden_joint_origins"),
         ("hiddenProfiles", "hidden_profiles"),
         ("shownDims", "shown_dimensions"),
         ("lockedBodies", "locked_bodies"),
@@ -2284,16 +2295,25 @@ impl ModelRender {
 fn model_render(app: &SolveApp, q: params::Render) -> ModelRender {
     // As the window shows it (`view_scene`). The grid and the axes as the window shows
     // them, unless the request says: `grid` and `axes` leave them out or put them in.
+    // The same clamp `render_model` uses for the picture, so minor lines fade on that height.
     let shown = window_guides(app);
-    let guides = solidcraft_engine::view::Guides { grid: q.grid.unwrap_or(shown.grid), axes: q.axes.unwrap_or(shown.axes) };
+    let guides = solidcraft_engine::view::Guides {
+        grid: q.grid.unwrap_or(shown.grid),
+        axes: q.axes.unwrap_or(shown.axes),
+        viewport_height_px: q.height.clamp(16.0, 8192.0) as u32,
+        ladder: shown.ladder,
+    };
     ModelRender { look: ViewLook::of(app, guides), cam: app.cam, q }
 }
 
 /// A background design tab's [`ModelRender`].
 fn model_render_for(session: &solidcraft_engine::Session, cam: &Camera, bg: &BackgroundContext<'_>, q: params::Render) -> ModelRender {
+    // The same clamp `render_model` uses for the picture, so minor lines fade on that height.
     let guides = solidcraft_engine::view::Guides {
         grid: q.grid.unwrap_or(session.active_sketch.is_some() || bg.show_grid),
         axes: q.axes.unwrap_or_else(|| origin_shown_for(session, bg.preferences)),
+        viewport_height_px: q.height.clamp(16.0, 8192.0) as u32,
+        ladder: crate::prefs::grid_ladder(bg.preferences, &session.doc.units),
     };
     ModelRender { look: ViewLook::of_tab(session, bg.preferences, bg.viewport_dark, guides), cam: *cam, q }
 }
@@ -3779,6 +3799,20 @@ pub(crate) mod tests {
         assert_eq!(joint_angle(&mut h, arm), 0.0);
         h.app.run("edit.redo", json!({})).unwrap();
         assert_eq!(joint_angle(&mut h, arm), 15.0);
+    }
+
+    #[test]
+    fn ui_set_tracks_hidden_joint_origins_by_name() {
+        let mut h = crate::scenario::Harness::new();
+        let before = h.app.session.visibility.clone();
+        let reply = h.call("ui.set", json!({"hiddenJointOrigins":["Pin", "Socket"]}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let hidden = h.app.session.visibility.clone();
+        assert_eq!(hidden.hidden_joint_origins, ["Pin", "Socket"]);
+        assert!(!super::same_visibility(&before, &hidden));
+        let reply = h.call("ui.set", json!({"hiddenJointOrigins":["Socket", "Pin", "Socket"]}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(super::same_visibility(&hidden, &h.app.session.visibility));
     }
 
     #[test]

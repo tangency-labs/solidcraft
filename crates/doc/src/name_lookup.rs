@@ -693,15 +693,86 @@ fn recover_old_copied_blend_edge(b: &ModelBody, name: &str, near: Vec3) -> Optio
     found
 }
 
-fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
+/// Resolve a construction reference that uses the supporting circle or line, not its extent.
+/// A former half-rim may become a full circle; this must never be used by blends or paths.
+pub(crate) fn locate_supporting_edge(b: &ModelBody, name: &str, near: Vec3) -> Result<EdgeHit, String> {
+    let mut recovered = false;
+    let hit = locate_edge(b, name, near).or_else(|miss| {
+        let whole = numbered_edge_whole_faces(name).ok_or_else(|| miss.clone())?;
+        if !whole.iter().all(|face| faces_with_stem(b, face).len() == 1) {
+            return Err(miss);
+        }
+        let hit = locate_edge(b, &whole.join("|"), near)?;
+        if !hit.verified {
+            return Err(miss);
+        }
+        recovered = true;
+        Ok(hit)
+    })?;
+    // Some kernels store a periodic seam with one use, others with two uses of
+    // the same face. The deduplicated face list identifies both representations.
+    let topology = b.body.topology();
+    let faces = topology.edge_faces(hit.edge);
+    if let [face] = faces.as_slice() {
+        // Only the actual junction selects a rim. A point just below it still
+        // selects the straight seam, even within the display pick tolerance.
+        let reach = (b.body.size() * 1e-6).max(1e-6);
+        let mut rims = (0..topology.edge_count()).filter(|&edge| {
+            let adjacent = topology.edge_faces(edge);
+            adjacent.len() == 2
+                && adjacent.contains(face)
+                && solidcraft_kernel::edge_circle(&b.body, edge).is_some()
+                && solidcraft_kernel::edge_distance(&b.body, edge, near).ok().flatten().is_some_and(|d| d.is_finite() && d <= reach)
+        });
+        if let Some(edge) = rims.next()
+            && rims.next().is_none()
+        {
+            return Ok(EdgeHit { edge, point: near, verified: hit.verified, on_point: true });
+        }
+    }
+    if recovered
+        && (solidcraft_kernel::edge_circle(&b.body, hit.edge).is_none()
+            || !solidcraft_kernel::edge_distance(&b.body, hit.edge, near).ok().flatten().is_some_and(|d| d.is_finite() && d <= pick_reach(b)))
+    {
+        return Err(format!("edge `{name}` no longer exists at the pick"));
+    }
+    Ok(hit)
+}
+
+pub(crate) fn recover_numbered_projected_edge(b: &ModelBody, name: &str, near: Vec3) -> Option<EdgeHit> {
     if b.body.is_mesh() || !near.is_finite() {
         return None;
     }
     let whole = numbered_edge_whole_faces(name)?;
-    let hit = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)?;
-    // Each face it separates is whole: no other piece of it is left to be the one picked. The
-    // edge is verified by that name, so the faces it separates are the `whole` stems.
-    whole.iter().all(|face| faces_with_stem(b, face).len() == 1).then_some(hit)
+    if let Some(hit) = locate_edge(b, &whole.join("|"), near).ok().filter(|hit| hit.verified && hit.on_point)
+        && whole.iter().all(|face| faces_with_stem(b, face).len() == 1)
+    {
+        return Some(hit);
+    }
+    // Each saved face must now be one whole face. Two whole faces can meet along
+    // several edges (a clipped cylinder has two vertical rims), so an edge ordinal
+    // is not evidence. Require exactly one edge through the saved point, to the body's own
+    // tolerance: where two curved faces meet, the edge's curve is only that close to both.
+    let [left, right] = whole.as_slice() else { return None };
+    let [left] = faces_with_stem(b, left)[..] else { return None };
+    let [right] = faces_with_stem(b, right)[..] else { return None };
+    let faces = naming::names(b);
+    if !faces.verified(left)
+        || !faces.verified(right)
+        || faces.faces.get(left).map(String::as_str) != whole.first().copied()
+        || faces.faces.get(right).map(String::as_str) != whole.get(1).copied()
+    {
+        return None;
+    }
+    let reach = b.body.tolerance().max(1e-8);
+    let topology = b.body.topology();
+    let mut candidates = (0..topology.edge_count()).filter(|&edge| {
+        let Some([a, z]) = topology.edge_face_pair(edge) else { return false };
+        ((a as usize == left && z as usize == right) || (a as usize == right && z as usize == left))
+            && solidcraft_kernel::edge_distance(&b.body, edge, near).ok().flatten().is_some_and(|distance| distance.is_finite() && distance <= reach)
+    });
+    let edge = candidates.next().filter(|_| candidates.next().is_none())?;
+    Some(EdgeHit { edge, point: near, verified: false, on_point: true })
 }
 
 /// Pre-format-14 round walls were split into numbered halves, including in the
