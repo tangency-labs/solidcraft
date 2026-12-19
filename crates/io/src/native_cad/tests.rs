@@ -342,6 +342,49 @@ fn freecad_primitives_rebuild_and_rhino_has_no_history() {
     assert!(e.contains("no feature history"), "{e}");
 }
 
+/// #32612: the hole refers to a face, not a sketch. Keep the bracket's saved
+/// shapes, changing only the history of the through hole in Document.xml.
+#[test]
+fn freecad_hole_on_a_face_keeps_the_saved_solid() {
+    use std::io::{Cursor, Read, Write};
+
+    let mut source = zip::ZipArchive::new(Cursor::new(BRACKET_FCSTD)).unwrap();
+    let mut out = zip::ZipWriter::new(Cursor::new(Vec::new()));
+    for i in 0..source.len() {
+        let mut entry = source.by_index(i).unwrap();
+        if entry.name().unwrap() != "Document.xml" {
+            out.raw_copy_file(entry).unwrap();
+            continue;
+        }
+        let mut xml = String::new();
+        entry.read_to_string(&mut xml).unwrap();
+        let xml = xml
+            .replace("PartDesign::Pocket", "PartDesign::Hole")
+            .replace(r#"<LinkSub value="HoleSketch" count="0">"#, r#"<LinkSub value="Pad" count="1"><Sub value="Face3"/>"#);
+        let (before, pocket) = xml.split_once(r#"<Object name="Pocket" "#).unwrap();
+        let pocket = pocket.replacen(
+            r#"<Properties Count="39" TransientCount="3">"#,
+            r#"<Properties Count="42" TransientCount="3">
+               <Property name="Diameter" type="App::PropertyLength"><Float value="6"/></Property>
+               <Property name="DepthType" type="App::PropertyEnumeration"><Integer value="1"/></Property>
+               <Property name="DrillPoint" type="App::PropertyEnumeration"><Integer value="0"/></Property>"#,
+            1,
+        );
+        out.start_file("Document.xml", zip::write::SimpleFileOptions::default()).unwrap();
+        write!(out, r#"{before}<Object name="Pocket" {pocket}"#).unwrap();
+    }
+    let bytes = out.finish().unwrap().into_inner();
+    for reader in READERS {
+        let sf = read(&bytes, "face-hole.FCStd", reader);
+        assert_eq!(sf.import.bodies.len(), 1);
+        assert!(sf.import.bodies[0].refused.is_none());
+        let volume = solidcraft_kernel::measure(&sf.import.bodies[0].body).unwrap().volume;
+        assert!((volume - (7840.0 - 50.0 * std::f64::consts::PI)).abs() < 0.05, "{reader:?}: volume {volume}");
+    }
+    let history = convert::history("face-hole.FCStd", &bytes).unwrap();
+    assert!(history.features.iter().any(|f| f.pointer("/definition/operation/kind").is_some_and(|k| k == "hole")));
+}
+
 /// A PartDesign file's solids are its bodies' own shapes: FreeCAD keeps each pad's, pocket's and
 /// tool's shape hidden in the file, and those are not imported (they were before).
 #[test]

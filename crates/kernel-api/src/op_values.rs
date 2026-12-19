@@ -109,7 +109,8 @@ pub enum ExtendMode {
     /// The surface itself, continued.
     #[default]
     Natural,
-    /// Continued tangent to the surface across the edge (G1).
+    /// Continued flat, tangent to the surface across the edge (G1): straight along the
+    /// surface's tangent there, never bending.
     Tangent,
     /// Continued keeping the surface's curvature across the edge (G2).
     Curvature,
@@ -193,6 +194,35 @@ pub struct ExtendOptions<'a, B> {
     /// exclusive): 0 continues the surface tangent to it; positive turns the strip toward the
     /// side the face's normal points to, negative away. The other modes ignore it.
     pub angle: f64,
+}
+
+/// What is said of [`ExtendNote::TangentFollowsSurface`]: a tangent extension that could not run
+/// off flat and follows the surface instead, bending with it.
+pub const TANGENT_FOLLOWS_THE_SURFACE: &str =
+    "Tangent could not run off flat from these edges (flat strips off them would not meet), so the extension follows the surface and bends with it";
+
+/// What a caller may want to say about a surface extension that built (`extend_surface_noted`).
+/// A copy of solidcore's, which the adapter converts.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum ExtendNote {
+    /// The distance is met at the middle of the side the edge runs along only, not all along the
+    /// edge: the face is its surface's whole box, its rows across that side are not one row
+    /// moved, and the edge's offset across the surface could not be built at that distance (it
+    /// folds over itself, leaves the surface, or the surface cannot be continued under it), so the
+    /// surface grew past the side by one step, as before.
+    MiddleOnly {
+        /// The picked point of the edge.
+        at: Vec3,
+        /// The longest distance the offset is built to, where the kernel names one.
+        uniform_up_to: Option<f64>,
+        /// Why the offset across the surface was not built, in the kernel's words.
+        why: String,
+    },
+    /// A tangent extension of an edge trimmed within a curved surface could not run off flat
+    /// (flat strips off the picked edges would not meet), so the trim grew along the surface
+    /// instead and the extension bends with it.
+    TangentFollowsSurface,
 }
 
 // Copied as references are, whatever `B` is (a derive would ask `B: Copy`).
@@ -1617,6 +1647,9 @@ pub enum ToNextEnd<B> {
 /// The largest length or distance a build takes (mm, exclusive): a revolve-to-plane tool or a
 /// half-space box past it is refused, and the refusal names it in the design's unit.
 pub const BUILD_PARAMETER_LIMIT: f64 = 1e7;
+
+/// Where primitives start their circles (radians from the frame's x axis).
+pub const SEAM_ANGLE: f64 = 0.6131;
 
 /// A revolve to the extremum of signed distance from the target plane
 /// (`revolve_plane::sweep_to_plane`), and which side of the plane the profile starts on.
