@@ -481,14 +481,9 @@ impl FilletSurfaceGenerator {
                 )?;
                 return Ok((Surface::from(s), kept));
             }
-            // A collapsed contact between fitted B-spline supports needs a
-            // certified skin for the extensions used to trim those supports.
-            if solver_type == FilletSolverType::ConstRadius
-                && surfaces.iter().all(|s| {
-                    matches!(s.kind(), SurfaceKind::OffsetSurface(offset)
-                        if matches!(offset.base_surface().kind(), SurfaceKind::BSpline(_)))
-                })
-            {
+            // Rails can meet on analytic supports too, for instance where a
+            // round runs off another round at a cusp. Check the fit there too.
+            if solver_type == FilletSolverType::ConstRadius && !ball.square_to_edge() {
                 if let Some([r, _]) = ball.radii.filter(|[a, b]| a == b && *a > approx_tol_3d) {
                     return g
                         .create_radius_checked_skin(k, approx_tol_3d, r, center, [rail1, rail2])

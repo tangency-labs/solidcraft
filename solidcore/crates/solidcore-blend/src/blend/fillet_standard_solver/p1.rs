@@ -3057,7 +3057,9 @@ impl ArcCounts {
 /// its weights were 1 where theirs are `cos(a/4)`, and the skin's weights swung between
 /// them (a variable round that ends in a point was 3.4e-4 off its balls, 8.1e-5 with
 /// the circle's).
-fn collapse_point_sections(sections: &mut [BSplineCurve], params: &[f64]) -> Result<()> {
+/// Returns whether a point was replaced.
+fn collapse_point_sections(sections: &mut [BSplineCurve], params: &[f64]) -> Result<bool> {
+    let mut collapsed = false;
     let is_circle = |c: &BSplineCurve| ArcCounts::arcs_of(c).map(|n| n.is_some());
     for i in 0..sections.len() {
         let Some(section) = sections.get(i) else {
@@ -3087,6 +3089,33 @@ fn collapse_point_sections(sections: &mut [BSplineCurve], params: &[f64]) -> Res
         }
         if let Some(slot) = sections.get_mut(i) {
             *slot = circle;
+            collapsed = true;
+        }
+    }
+    Ok(collapsed)
+}
+
+/// Two equal quadratic arcs meet with a common tangent, but interpolating
+/// their homogeneous control points along the rails can kink that join as
+/// the section shrinks to a point. Make the join C1 in homogeneous space.
+///
+/// Scale the first arc's homogeneous points by (1, w, w²), the second's
+/// by (w², w, 1). Each geometric progression just reparameterises its arc
+/// (scales t/(1-t)), leaving both rails fixed. The three inner weights
+/// are now all w². The join bisects its neighbours in all four coordinates,
+/// a linear relation preserved by the skin between stations (#3750).
+fn smooth_two_arc_sections(sections: &mut [BSplineCurve]) -> Result<()> {
+    let form = ControlPointForm::EuclideanRational;
+    for section in sections.iter() {
+        if ArcCounts::arcs_of(section)? != Some(2) || section.number_control_points()? != 5 {
+            return Ok(());
+        }
+    }
+    for section in sections {
+        let (_, w) = section.control_point(form, 1)?;
+        for i in 1..4 {
+            let (point, _) = section.control_point(form, i)?;
+            section.set_control_point(form, i, point, w * w)?;
         }
     }
     Ok(())
@@ -3596,8 +3625,14 @@ impl CircularCrossSectionFsg {
         }
 
         // a point section takes the nearest circle's arcs and weights (WR-711)
-        if arcs.on {
-            collapse_point_sections(&mut sections, &params)?;
+        if arcs.on
+            && collapse_point_sections(&mut sections, &params)?
+            && arcs.most == 2
+            && !ball_radius_varies
+            && !self.mirror
+            && !self.complement
+        {
+            smooth_two_arc_sections(&mut sections)?;
         }
 
         // when surface can be constructed as a ruled surface (linear center and rail curves)
