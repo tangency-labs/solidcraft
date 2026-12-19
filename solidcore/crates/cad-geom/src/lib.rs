@@ -32,6 +32,7 @@ pub mod ellipse_distance;
 pub mod emboss_patch;
 pub mod endpoint_incidence;
 pub mod exact;
+pub mod expected_measure;
 pub mod extrude;
 pub mod forms;
 pub mod frame;
