@@ -1185,7 +1185,7 @@ fn patch_3d_loops(app: &SolveApp, picks: &[Sel]) -> Result<Option<(u64, Vec<usiz
         .map(|(i, _)| i)
         .collect();
     // Then the loops that lie in no plane, listed after the planar ones (#34059).
-    let spatial = solidcraft_doc::sketch::find_spatial_3d_loops(&ss.sketch, ss.plane, &ss.profiles_3d);
+    let spatial = solidcraft_engine::sketch::find_spatial_3d_loops(&ss.sketch, ss.plane, &ss.profiles_3d);
     let planar = ss.profiles_3d.len();
     loops.extend(spatial.iter().enumerate().filter(|(_, l)| ids.iter().any(|id| l.curves.contains(id))).map(|(k, _)| planar + k));
     if loops.is_empty() {
@@ -2154,7 +2154,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                         // A patch on 3D loops shows the curves of those loops (#16186): the loops
                         // are what it took, and the sketch's own profiles took no part in it.
                         // Past the planar loops, the loops that lie in no plane (#34059).
-                        let spatial = solidcraft_doc::sketch::find_spatial_3d_loops(&ss.sketch, ss.plane, &ss.profiles_3d);
+                        let spatial = solidcraft_engine::sketch::find_spatial_3d_loops(&ss.sketch, ss.plane, &ss.profiles_3d);
                         for &i in profiles_3d {
                             let curves = match ss.profiles_3d.get(i) {
                                 Some(p) => Some(&p.outer_curves),
