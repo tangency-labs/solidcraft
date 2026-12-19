@@ -361,7 +361,7 @@ pub(crate) fn update_changed(app: &mut SolveApp) {
         if app.docs.quiet_open {
             continue;
         }
-        if app.preferences.linked_file_folders.iter().any(|f| folder_within(&folder, Path::new(f))) {
+        if folder_trusted(app, &folder) {
             allowed.push(c);
             continue;
         }
@@ -519,10 +519,33 @@ fn inside_design_folder(design: Option<&str>, link: &str) -> bool {
     DesignFolder::of(design).is_some_and(|folder| folder.contains(link))
 }
 
+/// Whether `folder` is inside a folder the user already trusted for linked files
+/// (`linked_file_folders`) or authorized for the built-in Assistant (`agent_allowed_paths`).
+fn folder_trusted(app: &SolveApp, folder: &Path) -> bool {
+    app.preferences
+        .linked_file_folders
+        .iter()
+        .chain(&app.preferences.agent_allowed_paths)
+        .map(|p| p.trim())
+        .filter(|p| !p.is_empty())
+        .any(|p| folder_within(folder, Path::new(p)))
+}
+
 /// Whether `folder` is `allowed` or below it. Windows paths compare without case, as Windows does,
-/// and a drive path matches its `\\?\` spelling (`\\?\C:\parts` is `C:\parts`), the form
-/// `canonicalize` and some folder pickers return.
+/// and a drive or UNC path matches its `\\?\` spelling (`\\?\C:\parts` is `C:\parts`,
+/// `\\?\UNC\server\share` is `\\server\share`), the form `canonicalize` and some folder pickers
+/// return.
 fn folder_within(folder: &Path, allowed: &Path) -> bool {
+    if folder_within_lexical(folder, allowed) {
+        return true;
+    }
+    if allowed.as_os_str().is_empty() || !allowed.is_absolute() {
+        return false;
+    }
+    std::fs::canonicalize(allowed).is_ok_and(|real| folder_within_lexical(folder, &real))
+}
+
+fn folder_within_lexical(folder: &Path, allowed: &Path) -> bool {
     // Both sides are normalised after the `\\?\` comes off: inside a verbatim path only `\`
     // separates names, outside it `/` does too, so a `..` written with `/` resolves here.
     let (folder, allowed) = (lexical(&drive_path(folder)), lexical(&drive_path(allowed)));
@@ -542,13 +565,20 @@ fn folder_within(folder: &Path, allowed: &Path) -> bool {
     folder.starts_with(&allowed)
 }
 
-/// `p` without the `\\?\` of a verbatim drive path (`\\?\C:\parts` is `C:\parts`). Other verbatim
-/// paths (`\\?\UNC\…`, `\\?\Volume{…}\…`) have no drive spelling and stay as they are.
+/// `p` without the `\\?\` of a verbatim drive path (`\\?\C:\parts` is `C:\parts`) or `\\?\UNC\`
+/// of a verbatim UNC path (`\\?\UNC\server\share` is `\\server\share`). Other verbatim paths
+/// (`\\?\Volume{…}\…`) stay as they are.
 fn drive_path(p: &Path) -> PathBuf {
     let text = p.to_string_lossy();
-    match text.strip_prefix(r"\\?\") {
-        Some(rest) if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) => PathBuf::from(rest),
-        _ => p.to_path_buf(),
+    let Some(rest) = text.strip_prefix(r"\\?\") else {
+        return p.to_path_buf();
+    };
+    if matches!(rest.as_bytes(), [drive, b':', b'\\', ..] if drive.is_ascii_alphabetic()) {
+        PathBuf::from(rest)
+    } else if let Some(unc) = rest.strip_prefix(r"UNC\").filter(|u| !u.is_empty()) {
+        PathBuf::from(format!(r"\\{unc}"))
+    } else {
+        p.to_path_buf()
     }
 }
 
@@ -1596,6 +1626,8 @@ mod tests {
         assert!(within(r"\\?\C:\work\parts", r"c:\work"));
         assert!(within(r"\\?\Volume{0123}\parts\gears", r"\\?\Volume{0123}\parts"));
         assert!(within(r"\\?\UNC\server\share\parts", r"\\?\UNC\server\share"));
+        assert!(within(r"\\?\UNC\server\share\parts", r"\\server\share"));
+        assert!(within(r"C:/work/parts/gears", r"C:\work\parts"));
         assert!(!within(r"\\?\Volume{0123}\other", r"\\?\Volume{0123}\parts"));
         assert!(!within(r"C:\work\parts-old", r"\\?\C:\work\parts"));
         // Once the prefix is off, `/` separates names too, and a `..` written with it resolves.
@@ -1625,6 +1657,33 @@ mod tests {
         app.preferences.linked_file_folders = vec![format!("{folder}-old"), "parts".into()];
         open(&mut app, &case, false);
         assert!(!app.link_folders_prompt.is_empty(), "a relative or neighbouring folder allows nothing");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A folder configured in the Assistant's authorized workspace folders (`agent_allowed_paths`)
+    /// loads linked files inside it without triggering the linked-folder prompt, while zero-trust
+    /// still holds outside authorized folders.
+    #[test]
+    fn a_link_in_an_agent_allowed_workspace_loads_without_asking() {
+        let (root, case, folder) = outside_link("agent-allowed");
+        let mut allowed_workspaces = vec![format!("  {folder}  "), engine_folder(&root)];
+        if cfg!(windows) {
+            allowed_workspaces.push(format!(r"\\?\{folder}"));
+        }
+        for workspace in allowed_workspaces {
+            let mut app = SolveApp::new(Session::default(), Default::default());
+            app.preferences.agent_allowed_paths = vec![String::new(), "   ".into(), workspace];
+            open(&mut app, &case, false);
+            assert!(app.link_folders_prompt.is_empty(), "no prompt for an authorized Assistant workspace");
+            assert!(app.preferences.linked_file_folders.is_empty(), "agent_allowed_paths stays separate");
+            assert!((volume(&app) - 6250.0).abs() < 1e-6, "{}", volume(&app));
+        }
+        // Outside both `linked_file_folders` and `agent_allowed_paths`: zero-trust still prompts.
+        let mut app = SolveApp::new(Session::default(), Default::default());
+        app.preferences.agent_allowed_paths = vec!["   ".into(), format!("{folder}-old"), "parts".into()];
+        open(&mut app, &case, false);
+        assert!(!app.link_folders_prompt.is_empty(), "outside authorized workspaces still prompts");
+        assert!((volume(&app) - 6000.0).abs() < 1e-6, "not read before answer: {}", volume(&app));
         let _ = std::fs::remove_dir_all(root);
     }
 
