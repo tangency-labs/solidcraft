@@ -5806,7 +5806,8 @@ fn a_torus_cut_a_hair_below_its_top_keeps_the_rest() {
     let w = ((b - d) * (b + d)).sqrt();
     // x − sin x as its series: x is under 1e-2
     let x = 2.0 * (w / b).det_asin();
-    let x_less_sin = x.powi(3) / 6.0 - x.powi(5) / 120.0 + x.powi(7) / 5040.0;
+    let x2 = x * x;
+    let x_less_sin = x * x2 * (1.0 / 6.0 - x2 / 120.0 + x2 * x2 / 5040.0);
     let want = 2.0 * PI * PI * a * b * b - PI * a * b * b * x_less_sin;
     let volume = measure(&cut).unwrap().volume;
     assert!((volume - want).abs() < 1e-10 * want, "{volume} vs {want}");
