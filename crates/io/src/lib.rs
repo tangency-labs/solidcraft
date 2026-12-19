@@ -19,6 +19,7 @@ mod design;
 pub mod design_lock;
 mod design_metadata;
 mod dxf;
+mod dxf3d;
 mod dxf_out;
 mod e57;
 mod excellon;
@@ -32,7 +33,6 @@ pub use design::CacheStanding;
 pub use design::DesignCompression;
 pub use design::DesignContainerReader;
 pub use design::DesignFile;
-pub use design::DesignPreview;
 pub use design::DesignStampFacts;
 pub use design::FileKind;
 pub use design::ImportCache;
@@ -101,6 +101,7 @@ pub use design::write_drawing_container;
 pub use design::write_recovery_container;
 pub use design::write_recovery_container_reusing;
 pub use design::written_design_provenance_chain;
+pub use design::{DesignPreview, PreviewInstance};
 pub use glb::DEFAULT_COLOR as GLB_DEFAULT_COLOR;
 pub use glb::GlbOptions;
 pub use glb::MAX_GLB_BYTES;
@@ -153,6 +154,7 @@ pub use point_cloud::MAX_POINT_CLOUD_BYTES;
 pub use point_cloud::is_ply_path;
 pub use point_cloud::is_point_cloud_path;
 pub use point_cloud::read_point_cloud;
+pub mod processes;
 pub mod safe_write;
 pub mod safe_zip;
 pub mod sdf;
@@ -218,6 +220,7 @@ pub use dxf_out::write_dxf_drawing_units;
 pub use dxf_out::write_dxf_file;
 pub use dxf_out::write_dxf_file_as;
 pub use dxf_out::write_dxf_file_with_text_bounds;
+pub use dxf3d::{Entity3, Geom3, flatten_closed_loops, layers_3d, place_entities, read_dxf_3d, read_dxf_3d_counting, spans_z, xy_bounds_3d};
 pub use excellon::DrillArc;
 pub use excellon::DrillHit;
 pub use excellon::DrillSlot;
@@ -419,6 +422,10 @@ pub enum IoError {
     Empty,
     #[error("{0}")]
     Invalid(String),
+    /// Read as a design, a file that is none at all (not text, or text that is no JSON object):
+    /// what the design reader said of it, which tells a user nothing about the file.
+    #[error("{0}")]
+    NotADesign(String),
     #[error(transparent)]
     Kernel(#[from] solidcraft_kernel::KernelError),
     #[error(transparent)]
@@ -887,7 +894,7 @@ pub fn usd_import_feature(bytes: &[u8], file: &str, names: StepNames) -> Result<
 /// the one cadmpeg detects in the contents, not the file's name.
 fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Result<StepFeature> {
     let RecordsRead { records, warnings: decode_warnings, freecad, preprocessor, description } = read;
-    design::check_step_importable_bytes(records.digest()?.bytes)?;
+    design::check_step_importable_bytes(solidcraft_kernel::records_digest(&records)?.bytes)?;
     let mut imp = solidcraft_kernel::records_import_shared(&records)?;
     // The rest of a STEP header, which the records do not keep, as a STEP import has it: with the
     // program (the records' `system`) it says whether the file has Y up. A copy, so the shared
@@ -941,7 +948,7 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
 pub fn native_records_import_feature(design_name: &str, bodies: &[solidcraft_kernel::NativeRecordBody<'_>], file: &str) -> Result<StepFeature> {
     let _span = solidcraft_profile::span("import", "native_records_import_feature");
     let (records, imp) = solidcraft_kernel::records_from_bodies(design_name, bodies)?;
-    design::check_step_importable_bytes(records.digest()?.bytes)?;
+    design::check_step_importable_bytes(solidcraft_kernel::records_digest(&records)?.bytes)?;
     if imp.bodies.is_empty() {
         return Err(IoError::Invalid(format!("{file}: no bodies could be made of this file")));
     }
@@ -1238,11 +1245,21 @@ impl MeshQuality {
 pub struct MeshOptions {
     pub quality: MeshQuality,
     pub planar: solidcraft_kernel::PlanarFaces,
+    /// How the curved faces are meshed: shaped, or to the chord alone (#25950).
+    pub curved: solidcraft_kernel::CurvedFaces,
+}
+
+impl MeshOptions {
+    /// How the mesh meshes each kind of face.
+    #[must_use]
+    pub fn faces(&self) -> solidcraft_kernel::FaceModes {
+        solidcraft_kernel::FaceModes { planar: self.planar, curved: self.curved }
+    }
 }
 
 impl From<MeshQuality> for MeshOptions {
     fn from(quality: MeshQuality) -> Self {
-        MeshOptions { quality, planar: solidcraft_kernel::PlanarFaces::default() }
+        MeshOptions { quality, planar: solidcraft_kernel::PlanarFaces::default(), curved: solidcraft_kernel::CurvedFaces::default() }
     }
 }
 
@@ -1274,7 +1291,7 @@ pub fn export_mesh_noted(b: &solidcraft_kernel::Body, quality: impl Into<MeshOpt
 /// mesh (a rotated copy's box, and so its own size, is not the part's).
 fn export_mesh_sized(b: &solidcraft_kernel::Body, size: f64, options: MeshOptions) -> Result<(Mesh, Vec<String>)> {
     let spec = options.quality.spec(size);
-    let (mesh, stats) = b.export_mesh_with(&spec, options.planar)?;
+    let (mesh, stats) = b.export_mesh_with(&spec, options.faces())?;
     Ok((mesh, mesh_notes(&stats, &spec)))
 }
 
@@ -1291,12 +1308,13 @@ fn mesh_notes(stats: &solidcraft_kernel::PlanStats, spec: &solidcraft_kernel::Me
             u.limits.iter().map(|l| format!("{l:?}")).collect::<Vec<_>>().join(", ")
         };
         // A bound can stop the shaping (too many points, a side kept whole) after every
-        // triangle already keeps the angle: that face is not short of it.
+        // triangle already keeps the angle: that face is not short of it, and the line says so
+        // first, as information (#31760).
         notes.push(if u.smallest_angle < spec.min_angle {
             format!("face {}: smallest angle {:.2}°, short of the {}° asked (stopped by: {limits})", u.face, u.smallest_angle, spec.min_angle)
         } else {
             format!(
-                "face {}: its shaping stopped at a bound ({limits}) with the {}° asked reached (smallest angle {:.2}°)",
+                "face {}: reaches the {}° asked (smallest angle {:.2}°); its shaping stopped at a bound ({limits}), for information only",
                 u.face, spec.min_angle, u.smallest_angle
             )
         });
@@ -1982,6 +2000,26 @@ fn exact_bodies<'a>(sel: &[&'a solidcraft_doc::ModelBody], format: &str) -> Resu
     Ok((exact, notes))
 }
 
+/// Write each selected body (all when `bodies` is empty) as its own STEP product under one
+/// assembly. Unlike [`step_assembly`], this takes placed bodies, so the occurrences need no
+/// further transform. Mesh bodies are skipped with a note as for a flat STEP export.
+pub fn export_step_products(state: &ModelState, bodies: &[String], name: &str, meta: &Metadata) -> Result<(Vec<u8>, Vec<String>)> {
+    use solidcraft_kernel::{ExportBody, ExportProduct};
+    let (bodies, notes) = exact_bodies(&selected(state, bodies)?, "STEP")?;
+    let mut products = vec![ExportProduct {
+        name: name.to_string(),
+        bodies: Vec::new(),
+        children: bodies.iter().enumerate().map(|(i, b)| (i + 1, solidcraft_doc::IDENTITY, b.name.clone())).collect(),
+    }];
+    products.extend(bodies.into_iter().map(|b| ExportProduct {
+        name: b.name.clone(),
+        bodies: vec![ExportBody { name: b.name.clone(), body: &b.body, color: b.body.color() }],
+        children: Vec::new(),
+    }));
+    let header = step_header(format!("{name}.step"), meta);
+    Ok((solidcraft_kernel::step_export_products(&products, 0, &header)?.into_bytes(), notes))
+}
+
 /// Names for flat STEP export by placed body name and persistent face reference.
 pub type StepFaceNames = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
 
@@ -2118,7 +2156,7 @@ fn body_mesh(b: &solidcraft_doc::ModelBody, (body, size, part): &Placed, quality
         other => other,
     };
     let placed = match part {
-        Some((part, rel)) => part.placed(&quality.quality.spec(*size), quality.planar, rel).map_err(named)?,
+        Some((part, rel)) => part.placed(&quality.quality.spec(*size), quality.faces(), rel).map_err(named)?,
         None => None,
     };
     let (mesh, notes) = match placed {
@@ -2138,7 +2176,7 @@ type Placed = (solidcraft_kernel::Body, f64, Option<(std::sync::Arc<PartMesh>, s
 /// placements asking for the mesh wait for that one mesh rather than make it too.
 struct PartMesh {
     original: solidcraft_kernel::Body,
-    made: std::sync::Mutex<Vec<((u64, Option<u64>, u64, bool), std::sync::Arc<(Mesh, solidcraft_kernel::PlanStats)>)>>,
+    made: std::sync::Mutex<Vec<((u64, Option<u64>, u64, solidcraft_kernel::FaceModes), std::sync::Arc<(Mesh, solidcraft_kernel::PlanStats)>)>>,
 }
 
 /// Meshes a [`PartMesh`] keeps at most (the oldest goes first).
@@ -2149,16 +2187,17 @@ impl PartMesh {
         PartMesh { original, made: std::sync::Mutex::new(Vec::new()) }
     }
 
-    /// The part's mesh to `spec`, its flat faces as `planar` says
+    /// The part's mesh to `spec`, its faces as `faces` says
     /// ([`solidcraft_kernel::Body::export_mesh_with`]), made now or kept.
     fn mesh(
         &self,
         spec: &solidcraft_kernel::MeshSpec,
-        planar: solidcraft_kernel::PlanarFaces,
+        faces: impl Into<solidcraft_kernel::FaceModes>,
     ) -> Result<std::sync::Arc<(Mesh, solidcraft_kernel::PlanStats)>> {
-        let make = || self.original.export_mesh_with(spec, planar).map(std::sync::Arc::new);
+        let faces = faces.into();
+        let make = || self.original.export_mesh_with(spec, faces).map(std::sync::Arc::new);
         let Ok(mut made) = self.made.lock() else { return Ok(make()?) };
-        let key = (spec.chord.to_bits(), spec.size.map(f64::to_bits), spec.min_angle.to_bits(), planar == solidcraft_kernel::PlanarFaces::Compact);
+        let key = (spec.chord.to_bits(), spec.size.map(f64::to_bits), spec.min_angle.to_bits(), faces);
         if let Some((_, m)) = made.iter().find(|(k, _)| *k == key) {
             return Ok(m.clone());
         }
@@ -2175,10 +2214,10 @@ impl PartMesh {
     fn placed(
         &self,
         spec: &solidcraft_kernel::MeshSpec,
-        planar: solidcraft_kernel::PlanarFaces,
+        faces: impl Into<solidcraft_kernel::FaceModes>,
         rel: &solidcraft_doc::Mat,
     ) -> Result<Option<(Mesh, Vec<String>)>> {
-        let made = self.mesh(spec, planar)?;
+        let made = self.mesh(spec, faces)?;
         Ok(solidcraft_kernel::placed_mesh(&made.0, rel).map(|m| (m, mesh_notes(&made.1, spec))))
     }
 }
@@ -2202,7 +2241,7 @@ fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
         .map(|b| {
             let own = (b.body.clone(), b.body.size(), None);
             let (Some(name), key) = (b.source_name.as_ref(), b.source_key()) else { return own };
-            if key == 0 || b.body.is_mesh() || b.body.record().vertices.is_empty() {
+            if key == 0 || b.body.is_mesh() || b.body.try_record().map_or(true, |r| r.vertices.is_empty()) {
                 return own;
             }
             match leaders.get(&(name.clone(), key)) {
@@ -2229,8 +2268,11 @@ fn shared_placements(sel: &[&solidcraft_doc::ModelBody]) -> Vec<Placed> {
 /// `copy` is `original` moved by `m`: as many faces, edges and vertices, at least one vertex
 /// (so the comparison says something), each of `copy`'s vertices `original`'s moved, in the
 /// same order, within the export's weld distance ([`weld_distance`]), and so their boxes too.
+/// A body with no record to compare (the stub build's) is no match: it is exported on its own.
 fn placed_vertices_match(original: &solidcraft_kernel::Body, copy: &solidcraft_kernel::Body, m: &solidcraft_doc::Mat) -> bool {
-    let (a, b) = (original.record(), copy.record());
+    let (Ok(a), Ok(b)) = (original.try_record(), copy.try_record()) else {
+        return false;
+    };
     let eps = weld_distance(copy.size());
     let at = |q: &solidcraft_kernel::api::record::brep::Vertex| Vec3::new(q.point[0], q.point[1], q.point[2]);
     let moved: Vec<Vec3> = a.vertices.iter().map(|p| solidcraft_doc::apply_point(m, at(p))).collect();
@@ -2458,10 +2500,14 @@ pub fn export_with_parts_as_noted(
     thumbnail: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let quality = quality.into();
-    // STEP and IGES write exact geometry, not a mesh: a compact flat-face mesh is refused there,
-    // not dropped without a word (#24520). Every other format either writes it or is refused below.
+    // STEP and IGES write exact geometry, not a mesh: a compact flat-face mesh or a chord-only
+    // curved one is refused there, not dropped without a word (#24520, #25950). Every other
+    // format either writes it or is refused below.
     if quality.planar == solidcraft_kernel::PlanarFaces::Compact && matches!(format, Format::Step | Format::Iges) {
         return Err(IoError::Invalid("`flat_faces: compact` is for STL, 3MF and OBJ: STEP and IGES write exact geometry, not this mesh".into()));
+    }
+    if quality.curved == solidcraft_kernel::CurvedFaces::Chord && matches!(format, Format::Step | Format::Iges) {
+        return Err(IoError::Invalid("`curved_faces: chord` is for STL, 3MF and OBJ: STEP and IGES write exact geometry, not this mesh".into()));
     }
     let sel = selected(state, bodies)?;
     let (bytes, notes) = match format {
@@ -2635,6 +2681,41 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
     Ok((object, notes))
 }
 
+/// Options for writing a STEP assembly ([`step_assembly_with_options`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepAssemblyOptions {
+    /// Keep the `:1`, `:2`, ... occurrence index suffix on exported STEP assembly occurrence names
+    /// (default: `true`). `false` strips the trailing `:<n>` instance suffix to preserve clean base
+    /// names for downstream CAE/EM tools (#31153).
+    pub instance_suffix: bool,
+}
+
+impl Default for StepAssemblyOptions {
+    fn default() -> Self {
+        Self { instance_suffix: true }
+    }
+}
+
+/// Export name for an assembly occurrence: either its full occurrence name or, with
+/// `instance_suffix == false`, the base name with a trailing `:<digits>` index suffix stripped
+/// unless that exact string is the component's own name.
+pub(crate) fn step_occurrence_name(doc: &Document, o: &solidcraft_doc::Occurrence, instance_suffix: bool) -> String {
+    if instance_suffix {
+        return o.name.clone();
+    }
+    if doc.components.iter().any(|c| c.id == o.component && c.name == o.name) {
+        return o.name.clone();
+    }
+    if let Some((base, suffix)) = o.name.rsplit_once(':')
+        && !base.is_empty()
+        && !suffix.is_empty()
+        && suffix.bytes().all(|b| b.is_ascii_digit())
+    {
+        return base.to_string();
+    }
+    o.name.clone()
+}
+
 /// STEP assembly of a design with components: a product per component holding its bodies in
 /// the component's own frame (`local` is the model before placing occurrences), and an
 /// assembly occurrence per component occurrence. A body with an offset (an imported assembly's
@@ -2644,6 +2725,11 @@ fn mesh_object(b: &solidcraft_doc::ModelBody, body: &Placed, tagged: bool, quali
 /// Mesh bodies are left out with a note each, led by the body's name, as
 /// [`export_with_parts_noted`] leaves them out of a STEP of bodies (#24825).
 pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<(Vec<u8>, Vec<String>)> {
+    step_assembly_with_options(doc, local, name, StepAssemblyOptions::default())
+}
+
+/// [`step_assembly`] with explicit export options.
+pub fn step_assembly_with_options(doc: &Document, local: &ModelState, name: &str, options: StepAssemblyOptions) -> Result<(Vec<u8>, Vec<String>)> {
     let _span = solidcraft_profile::span("io", "step_assembly");
     use solidcraft_kernel::{ExportBody, ExportProduct};
     let mut index: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
@@ -2675,12 +2761,12 @@ pub fn step_assembly(doc: &Document, local: &ModelState, name: &str) -> Result<(
     // subassembly, or an occurrence kept for one that is flexible in its linked design) shows
     // the occurrences inside it where the poses say, and a product is one arrangement of its
     // children: such an occurrence gets products of its own.
-    let mut posed = Posed::of(doc, &index);
+    let mut posed = Posed::of(doc, &index, options.instance_suffix);
     for o in doc.active_occurrences() {
         let (Some(&parent), Some(&child)) = (index.get(&o.parent), index.get(&o.component)) else { continue };
         let child = if posed.poses.contains_key(&o.id) { posed.product(&mut products, o.component, &[o.id], 0)? } else { child };
         if let Some(p) = products.get_mut(parent) {
-            p.children.push((child, step_placement(&o.transform), o.name.clone()));
+            p.children.push((child, step_placement(&o.transform), step_occurrence_name(doc, o, options.instance_suffix)));
         }
     }
     Ok((solidcraft_kernel::step_export_products(&products, 0, &step_header(format!("{name}.step"), &doc.metadata))?.into_bytes(), notes))
@@ -2716,6 +2802,8 @@ struct Posed<'d> {
     /// Whether a component holds, at any depth, an occurrence a posed occurrence has a pose
     /// for: found once for each pair.
     holds: std::collections::HashMap<(u64, u64), bool>,
+    /// Whether exported occurrence names keep their `:n` instance suffix.
+    instance_suffix: bool,
     /// The product made for a component below the occurrences of a path that decide how it
     /// is arranged there.
     made: std::collections::HashMap<(u64, Vec<u64>), usize>,
@@ -2725,7 +2813,7 @@ impl<'d> Posed<'d> {
     /// What `doc`'s poses say, looked up once: the occurrences that have poses, with the inner
     /// occurrences they are for, and the occurrences a copy is under. The occurrences by parent are
     /// listed only when there is a pose, so a design without one pays for no more than this.
-    fn of(doc: &'d Document, index: &'d std::collections::HashMap<u64, usize>) -> Self {
+    fn of(doc: &'d Document, index: &'d std::collections::HashMap<u64, usize>, instance_suffix: bool) -> Self {
         let mut poses: std::collections::HashMap<u64, std::collections::HashSet<u64>> = std::collections::HashMap::new();
         let mut under = std::collections::HashSet::new();
         for pose in &doc.assembly.poses {
@@ -2738,7 +2826,7 @@ impl<'d> Posed<'d> {
                 children.entry(o.parent).or_default().push(o);
             }
         }
-        Posed { doc, index, children, poses, under, holds: Default::default(), made: Default::default() }
+        Posed { doc, index, children, poses, under, holds: Default::default(), instance_suffix, made: Default::default() }
     }
 
     /// Whether `component` holds, at any depth, an occurrence that `posed` has a pose for.
@@ -2805,7 +2893,7 @@ impl<'d> Posed<'d> {
             let local = self.doc.posed_local(&below, x);
             let child = self.product(products, x.component, &below, depth + 1)?;
             below.pop();
-            children.push((child, step_placement(&local), x.name.clone()));
+            children.push((child, step_placement(&local), step_occurrence_name(self.doc, x, self.instance_suffix)));
         }
         if let Some(product) = products.get_mut(at) {
             product.children = children;
@@ -2832,12 +2920,19 @@ pub fn read_design(bytes: &[u8]) -> Result<Document> {
             "this is a DWG file, which SolidCraft can't read: export the model as STEP and open that, or the drawing as DXF and use Insert DXF in a sketch".into(),
         ));
     }
-    let s = std::str::from_utf8(bytes).map_err(|_| IoError::Invalid("design file is not UTF-8 JSON".into()))?;
+    let s = std::str::from_utf8(bytes).map_err(|_| IoError::NotADesign("design file is not UTF-8 JSON".into()))?;
     // Only a file that isn't a design pays for asking whether it is a drawing.
     Document::from_json(s).map_err(|e| match file_kind(bytes) {
         Ok(FileKind::Drawing) => IoError::Invalid("this file is a SolidCraft drawing, not a design: open it as a drawing".into()),
+        _ if !starts_as_json_object(s) => IoError::NotADesign(e.to_string()),
         _ => e.into(),
     })
+}
+
+/// Whether text begins as a JSON object does: a brace, then a key, the closing brace or the end.
+/// A design cut short or damaged further on still does; a web page or an RTF document does not.
+fn starts_as_json_object(text: &str) -> bool {
+    text.trim_start().strip_prefix('{').is_some_and(|rest| matches!(rest.trim_start().chars().next(), None | Some('"' | '}')))
 }
 
 /// A design an importer plugin wrote from a file the user chose. It is already in memory, so the
@@ -2854,14 +2949,17 @@ pub const JSON_CANT_CARRY: &str = "a .json design can't carry";
 /// that data is kept only in a container, as its own parts, never as text. Saving such a design as
 /// JSON is refused, naming what it holds, rather than leaving the data out.
 pub fn write_design(doc: &Document) -> Result<Vec<u8>> {
-    let binary = doc.binary_data();
-    if !binary.is_empty() {
-        return Err(IoError::Invalid(format!(
-            "this design holds {} that {JSON_CANT_CARRY}: save it as a .{DESIGN_EXT} design",
-            binary.join(" and ")
-        )));
+    if let Some(why) = json_refusal(doc) {
+        return Err(IoError::Invalid(why));
     }
     design::reopens(doc.to_json_checked()?.into_bytes())
+}
+
+/// Why `doc` can't be saved as plain JSON, if it can't: it holds binary data. It depends only on
+/// the design, so a window can refuse before it starts a save.
+pub fn json_refusal(doc: &Document) -> Option<String> {
+    let binary = doc.binary_data();
+    (!binary.is_empty()).then(|| format!("this design holds {} that {JSON_CANT_CARRY}: save it as a .{DESIGN_EXT} design", binary.join(" and ")))
 }
 
 /// Parse a binary or ASCII STL (used by tests and round-trip checks): triangles.
@@ -2870,12 +2968,15 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
     // with "solid" too); ASCII when the text has facets.
     let count = bytes.get(80..84).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
     let binary_size = count.is_some_and(|n| bytes.len() == 84 + n.saturating_mul(50));
-    let head = String::from_utf8_lossy(bytes.get(..bytes.len().min(512)).unwrap_or_default()).to_string();
-    let ascii = !binary_size && head.trim_start().starts_with("solid") && String::from_utf8_lossy(bytes).contains("facet");
+    // A text file saved as "UTF-8 with BOM" (Windows Notepad) starts with the byte order mark,
+    // which is not whitespace (#33776). The binary test above reads the file as it is.
+    let text = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
+    let head = String::from_utf8_lossy(text.get(..text.len().min(512)).unwrap_or_default()).to_string();
+    let ascii = !binary_size && head.trim_start().starts_with("solid") && String::from_utf8_lossy(text).contains("facet");
     let mut tris = Vec::new();
     let ok = |v: &[f32; 3]| v.iter().all(|x| x.is_finite() && x.abs() < 1e9);
     if ascii {
-        let s = String::from_utf8_lossy(bytes);
+        let s = String::from_utf8_lossy(text);
         let mut cur: Vec<[f32; 3]> = Vec::new();
         for l in s.lines() {
             let mut it = l.split_whitespace();
@@ -3227,6 +3328,12 @@ mod tests {
         ascii.extend(b"facet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\n");
         ascii.extend(b"facet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex nan 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid\n");
         assert_eq!(read_stl(&ascii).unwrap().len(), 1);
+        // The same text saved with a UTF-8 byte order mark (#33776), and with one before the
+        // leading whitespace.
+        for bom in [&b"\xEF\xBB\xBF"[..], b"\xEF\xBB\xBF \n"] {
+            let marked = [bom, &ascii[..]].concat();
+            assert_eq!(read_stl(&marked).unwrap().len(), 1);
+        }
         for b in [&b""[..], b"solid", &[0u8; 83], &[0xff; 200], &cube_stl(&[], b"x", Some(u32::MAX), [0.0; 3])[..]] {
             let r = std::panic::catch_unwind(|| read_stl(b).map(|t| t.len()));
             assert!(r.is_ok());
@@ -3929,7 +4036,8 @@ mod tests {
     }
 
     /// A face left short of the angle is said to be short of it; one whose shaping a bound stopped
-    /// after it reached the angle is said to have reached it. A mesh with nothing to report has no notes.
+    /// after it reached the angle is said to reach it, for information. A mesh with nothing to
+    /// report has no notes.
     #[test]
     fn notes_say_short_only_for_a_face_under_the_angle() {
         let spec = solidcraft_kernel::MeshSpec::chord(0.01);
@@ -3944,7 +4052,8 @@ mod tests {
         assert_eq!(notes.len(), 2);
         assert!(notes[0].starts_with("face 3: smallest angle 18.50°, short of the 25° asked"), "{}", notes[0]);
         assert!(!notes[1].contains("short"), "{}", notes[1]);
-        assert!(notes[1].contains("face 7") && notes[1].contains("reached") && notes[1].contains("27.25°"), "{}", notes[1]);
+        // #31760: it says first that the face reaches the angle, and that the line is information.
+        assert_eq!(notes[1], "face 7: reaches the 25° asked (smallest angle 27.25°); its shaping stopped at a bound (Rounds), for information only");
     }
 
     /// A closed mesh has no unsealed note; one missing a triangle (a hole) or with a fin on a side

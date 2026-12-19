@@ -11,7 +11,7 @@
 //! (#18568).
 
 use super::Body;
-use super::blend::{Miss, points_ok, tolerance_ok};
+use super::blend::{pick_miss, points_ok, tolerance_ok};
 use super::call::ops_as;
 use crate::{Error, Result};
 
@@ -45,14 +45,6 @@ fn distance_ok(x: f64) -> bool {
     x.is_finite() && x != 0.0 && x.abs() <= 1e6
 }
 
-/// A face pick's failure as `pick_error` (ops.rs) reads it.
-pub(super) fn face_miss(m: Miss) -> Error {
-    match m {
-        Miss::None(point) => Error::NoMatch { point },
-        Miss::Ambiguous(point) => Error::Ambiguous { point },
-    }
-}
-
 /// solidcore-ops' refusal of an offset as this crate's error: the moves and walls that have
 /// kinds of their own as those kinds, a kernel status as the kernel's words for it, a result
 /// that is not a solid as [`Error::NotSolid`] (with the kernel's words where the kernel said
@@ -82,14 +74,11 @@ fn offset_error(call: &'static str, e: solidcore_ops::Error, detail: Option<Stri
 
 /// The faces of `body` nearest `points` (each within `tolerance`), each once, in the order its
 /// first point picked it, as indices of the body's own list; a point that picks none, or is as
-/// near two faces, refused ([`face_miss`]).
+/// near two faces, refused ([`pick_miss`]).
 fn picked_faces(call: &'static str, body: &Body, points: &[[f64; 3]], tolerance: f64) -> Result<Vec<usize>> {
     let each = ops_as(call, &[("brep", body)], offset_error, || solidcore_ops::pick::faces(body, points, tolerance))?;
     let each = each.map_err(|m| {
-        let e = face_miss(match m {
-            solidcore_ops::pick::Miss::None(point) => Miss::None(point),
-            solidcore_ops::pick::Miss::Ambiguous(point) => Miss::Ambiguous(point),
-        });
+        let e = pick_miss(m);
         super::dump::failed_ops(call, &e.to_string(), &[("brep", body)]);
         e
     })?;
@@ -241,6 +230,31 @@ pub(crate) fn offset_sheet(body: &Body, distance: f64) -> Result<Body> {
     // Closed, as offset_faces: the feature's body is checked by SolidCraft, not proved here too
     ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::offset_sheet_with(&w, distance, solidcore_ops::Contract::Closed))?;
     Ok(w)
+}
+
+/// The faces of a sheet moved by `distance` along their normals as one sheet
+/// (tangency-labs/solidcraft#32027): across a sharp edge the faces are extended until their
+/// offsets meet, or trimmed where they cross ([`solidcore_ops::offset::offset_sheet_joined`]).
+/// Faces that close (a block's six) give the offset solid. Each face carries its source face's
+/// attributes, so a tagged input's history names each face's source.
+pub(crate) fn offset_sheet_joined(body: &Body, distance: f64) -> Result<Body> {
+    if !distance_ok(distance) {
+        return Err(Error::Argument);
+    }
+    const CALL: &str = "smlib_offset_sheet_joined";
+    let w = working_copy(CALL, body)?;
+    // Closed, as offset_sheet: the feature's body is checked by SolidCraft, not proved here too
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::offset_sheet_joined(&w, distance, solidcore_ops::Contract::Closed))?;
+    Ok(w)
+}
+
+/// Whether two faces of `body` turn sharply across an edge they share, for an offset by
+/// `distance` ([`solidcore_ops::offset::sheet_turns_sharply`]): a sheet [`offset_sheet_joined`]
+/// joins.
+pub(crate) fn sheet_turns_sharply(body: &Body, distance: f64) -> Result<bool> {
+    const CALL: &str = "smlib_sheet_turns_sharply";
+    require_finished(CALL, body)?;
+    ops_as(CALL, &[("brep", body)], offset_error, || solidcore_ops::offset::sheet_turns_sharply(body, distance))
 }
 
 /// The closed solid `body` grown by `distance` along its faces' outward normals (negative: shrunk):
