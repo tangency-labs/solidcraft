@@ -197,20 +197,36 @@ pub fn derivative_bounds(p: &[Vec2], w: &[f64]) -> Option<[f64; 4]> {
     [b1, b2, b3, b4].iter().all(|x| x.is_finite()).then_some([b1, b2, b3, b4])
 }
 
-/// The weights `w` (degree `n = w.len() - 1`, all positive) reparametrised so that both end
-/// weights are 1, the curve unchanged: `w_i' = w_i r^i / w_0` with `r = (w_0 / w_n)^(1/n)` (the
-/// rational Bézier's Möbius reparametrisation scales `w_i` by `r^i`, and a common factor
-/// changes nothing), so `w_0' = 1` and `w_n' = w_n (w_0 / w_n) / w_0 = 1`. `None` for fewer than
-/// two weights or one that is not positive and finite.
-pub fn end_weights_one(w: &[f64]) -> Option<Vec<f64>> {
-    let (&first, &last) = (w.first()?, w.last()?);
-    let n = w.len().checked_sub(1).filter(|n| *n > 0)?;
-    if !w.iter().all(|k| k.is_finite() && *k > 0.0) {
+/// The rational Bézier over `p` with weights `w` raised to `degree` (at least its own), the curve
+/// and its parameter unchanged: on the homogeneous points `H_i = (w_i p_i, w_i)`, each raise by
+/// one takes `H'_i = i/(m+1) H_(i-1) + (1 - i/(m+1)) H_i` (`m` the degree before), the
+/// Bernstein identity `B^m_i = ((m+1-i) B^(m+1)_i + (i+1) B^(m+1)_(i+1)) / (m+1)`; the ends stay
+/// as they were. The new weights are convex combinations of the old ones, so they stay positive
+/// and within the old least and largest. `None` for lengths that differ, no points, a degree
+/// below the piece's, or a weight that is not positive and finite.
+pub fn raised(p: &[Vec2], w: &[f64], degree: usize) -> Option<(Vec<Vec2>, Vec<f64>)> {
+    if p.is_empty() || p.len() != w.len() || degree + 1 < p.len() || !w.iter().all(|k| k.is_finite() && *k > 0.0) {
         return None;
     }
-    let r = (first / last).powf(1.0 / n as f64);
-    let out: Vec<f64> = w.iter().enumerate().map(|(i, k)| if i == 0 || i == n { 1.0 } else { k * r.powi(i as i32) / first }).collect();
-    out.iter().all(|k| k.is_finite() && *k > 0.0).then_some(out)
+    let mut h: Vec<[f64; 3]> = p.iter().zip(w).map(|(q, k)| [q.x * k, q.y * k, *k]).collect();
+    while h.len() < degree + 1 {
+        let m1 = h.len() as f64;
+        let mut next = Vec::with_capacity(h.len() + 1);
+        for i in 0..=h.len() {
+            let a = i as f64 / m1;
+            let lo = if i == 0 { None } else { h.get(i - 1) };
+            let val = match (lo, h.get(i)) {
+                (Some(l), Some(c)) => [a * l[0] + (1.0 - a) * c[0], a * l[1] + (1.0 - a) * c[1], a * l[2] + (1.0 - a) * c[2]],
+                (Some(l), None) => *l,
+                (None, Some(c)) => *c,
+                (None, None) => return None,
+            };
+            next.push(val);
+        }
+        h = next;
+    }
+    let pts = h.iter().map(|c| Vec2::new(c[0] / c[2], c[1] / c[2])).collect();
+    Some((pts, h.iter().map(|c| c[2]).collect()))
 }
 
 /// The numerator `N = A' W - A W'` of the derivative of the scalar quotient `A / W`, `A` and `W`
@@ -221,12 +237,19 @@ pub fn end_weights_one(w: &[f64]) -> Option<Vec<f64>> {
 /// (1 - t))`, `B_i' B_j - B_i B_j' = (i - j) B_i B_j / (t (1 - t))`, and `B_i B_j / (t (1 - t)) =
 /// C(p, i) C(p, j) / C(2p - 2, i + j - 1) B_(i+j-1)` for `1 <= i + j <= 2p - 1`; pairing `(i, j)`
 /// with `(j, i)`, `N_k = Σ_(i > j, i + j = k + 1) (i - j) C(p, i) C(p, j) / C(2p - 2, k) (a_i
-/// w_j - a_j w_i)`. Empty for a degree below 1 or lengths that differ.
+/// w_j - a_j w_i)`. Empty for a degree below 1 or lengths that differ. `A` and `W` are first
+/// divided by the largest weight: a common factor leaves the quotient as it is but scales `N` by
+/// its square, so weights of any common size give coefficients on one scale, the one a root
+/// finder's rounding floor (set by the controls) is made for.
 pub fn quotient_slope(a: &[f64], w: &[f64]) -> (Vec<f64>, f64) {
     let p = a.len().saturating_sub(1);
     if p == 0 || a.len() != w.len() {
         return (Vec::new(), 0.0);
     }
+    let top = w.iter().map(|k| k.abs()).fold(0.0, f64::max);
+    let top = if top > 0.0 && top.is_finite() { top } else { 1.0 };
+    let a: Vec<f64> = a.iter().map(|x| x / top).collect();
+    let w: Vec<f64> = w.iter().map(|k| k / top).collect();
     let m = 2 * p - 2;
     let mut size = 0.0f64;
     let coefficients = (0..=m)
@@ -347,23 +370,45 @@ mod tests {
     /// End weights made 1 keep the curve: the raised quarter circle with its weights scaled by
     /// 3 and by 2^i (a Möbius reparametrisation) comes back on its circle of radius 10, its end
     /// weights 1, and its middle weights equal (the curve is symmetric).
+    /// A common factor of the weights (1e-8 here) leaves the slope numerator as it is: the
+    /// coefficients are those of the weights over their largest.
     #[test]
-    fn end_weights_one_keeps_the_curve() {
-        let Seg2::Rational { n, p, w } = quarter() else { panic!("a rational piece") };
-        let mut skewed = w;
-        for (i, k) in skewed.iter_mut().take(4).enumerate() {
-            *k *= 3.0 * 2f64.powi(i as i32);
+    fn quotient_slope_is_the_same_for_scaled_weights() {
+        let x = [0.0, 10.0, 10.0, 0.0];
+        let w = [1.0, 2.0, 2.0, 1.0];
+        let slope = |s: f64| {
+            let ws: Vec<f64> = w.iter().map(|k| k * s).collect();
+            let a: Vec<f64> = x.iter().zip(&ws).map(|(x, k)| x * k).collect();
+            quotient_slope(&a, &ws)
+        };
+        let (one, size) = slope(1.0);
+        let (tiny, tiny_size) = slope(1e-8);
+        assert!(size > 1.0 && (tiny_size - size).abs() <= 1e-12 * size, "{size} {tiny_size}");
+        for (p, q) in one.iter().zip(&tiny) {
+            assert!((p - q).abs() <= 1e-12 * size, "{one:?} {tiny:?}");
         }
-        let back = end_weights_one(&skewed[..4]).unwrap();
-        assert_eq!((back[0], back[3]), (1.0, 1.0));
-        assert!((back[1] - w[1]).abs() < 1e-14 && (back[2] - w[2]).abs() < 1e-14, "{back:?}");
-        let mut k = [0.0; MAX_BEZIER_CTRL];
-        k[..4].copy_from_slice(&back);
-        let s = Seg2::Rational { n, p, w: k };
+    }
+
+    /// The quarter circle of radius 10 as a conic (apex (10, 10), weight 1/√2) raised to degree
+    /// 5 is still on the circle, at the same parameter as the conic's points, with the same ends
+    /// and positive weights; a degree below the piece's is refused.
+    #[test]
+    fn a_raised_conic_keeps_its_circle_and_parameter() {
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let (p, k) = ([Vec2::new(10.0, 0.0), Vec2::new(10.0, 10.0), Vec2::new(0.0, 10.0)], [1.0, w, 1.0]);
+        let (q, kq) = raised(&p, &k, 5).unwrap();
+        assert_eq!((q.len(), q[0], q[5], kq[0], kq[5]), (6, p[0], p[2], 1.0, 1.0));
+        let (mut pp, mut ww) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        pp[..6].copy_from_slice(&q);
+        ww[..6].copy_from_slice(&kq);
+        let conic = Seg2::Conic { a: p[0], apex: p[1], b: p[2], w };
         for i in 0..=16 {
-            assert!((s.point_at(f64::from(i) / 16.0).len() - 10.0).abs() < 1e-12);
+            let t = f64::from(i) / 16.0;
+            let at = point_at(5, &pp, &ww, t);
+            assert!((at.len() - 10.0).abs() < 1e-12 && at.dist(conic.point_at(t)) < 1e-12, "{t}");
         }
-        assert!(end_weights_one(&[1.0]).is_none() && end_weights_one(&[1.0, 0.0]).is_none());
+        assert!(kq.iter().all(|x| *x >= w && *x <= 1.0));
+        assert!(raised(&p, &k, 1).is_none() && raised(&p, &[1.0, 0.0, 1.0], 4).is_none());
     }
 
     /// The pre-review's counterexample to the old chord count: controls (3.196, 3.831),

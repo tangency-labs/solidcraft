@@ -768,9 +768,10 @@ impl Seg2Geom for Seg2 {
         match *self {
             Seg2::Line { a, b } => a.dist(b),
             Seg2::Arc { radius, sweep, .. } => (radius * sweep).abs(),
-            Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => {
+            Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
                 integrate(self, |s, t| s.derivative(t).len())
             }
+            Seg2::Rational { .. } => integrate_adaptive(self, 1e-13 * reach(self), |s, t| s.derivative(t).len()),
         }
     }
     const MIN_SPLIT: f64 = 1e-9;
@@ -1010,8 +1011,12 @@ impl Seg2Geom for Seg2 {
                 // Chord term plus the circular segment between chord and arc.
                 0.5 * a.cross(b) + 0.5 * radius * radius * (sweep - det::sin(sweep))
             }
-            Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => {
+            Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
                 integrate(self, |s, t| 0.5 * s.point_at(t).cross(s.derivative(t)))
+            }
+            Seg2::Rational { .. } => {
+                let r = reach(self);
+                integrate_adaptive(self, 1e-13 * r * r, |s, t| 0.5 * s.point_at(t).cross(s.derivative(t)))
             }
         }
     }
@@ -1346,6 +1351,40 @@ fn integrate(seg: &Seg2, f: impl Fn(&Seg2, f64) -> f64) -> f64 {
     sum
 }
 
+/// The largest distance of a rational piece's control points from the origin (0 for other kinds):
+/// the scale of its length, and its square that of its area term.
+fn reach(seg: &Seg2) -> f64 {
+    match *seg {
+        Seg2::Rational { n, ref p, .. } => p.iter().take(usize::from(n) + 1).map(|q| q.len()).fold(0.0, f64::max),
+        _ => 0.0,
+    }
+}
+
+/// ∫₀¹ f(t) dt by Gauss–Legendre that halves each of 16 pieces until its 5-point rule and its
+/// halves' agree within `tol` times the piece's share of [0, 1] (at most 40 halvings deep and
+/// 2¹⁶ pieces in all, past which a piece keeps its halves' sum): a rational piece's weights can
+/// crowd its curve into a sliver of its parameter, which a fixed grid steps over (#34064).
+fn integrate_adaptive(seg: &Seg2, tol: f64, f: impl Fn(&Seg2, f64) -> f64) -> f64 {
+    let rule = |t0: f64, h: f64| GL5.iter().map(|(x, w)| w * h * f(seg, t0 + x * h)).sum::<f64>();
+    let mut stack: Vec<(f64, f64, f64, u8)> = (0..16).map(|k| (f64::from(k) / 16.0, 1.0 / 16.0, 0.0, 0)).collect();
+    for item in &mut stack {
+        item.2 = rule(item.0, item.1);
+    }
+    let (mut sum, mut budget) = (0.0, 1usize << 16);
+    while let Some((t0, h, whole, depth)) = stack.pop() {
+        let half = 0.5 * h;
+        let (left, right) = (rule(t0, half), rule(t0 + half, half));
+        budget = budget.saturating_sub(2);
+        if (left + right - whole).abs() <= tol * h || depth >= 40 || budget == 0 {
+            sum += left + right;
+        } else {
+            stack.push((t0, half, left, depth + 1));
+            stack.push((t0 + half, half, right, depth + 1));
+        }
+    }
+    sum
+}
+
 // The distance-to-segment neighborhood is convex. De Casteljau control hulls
 // therefore certify a bound on the whole curve, not just sampled positions.
 // Projection along the chord is continuous from one end to the other, so the
@@ -1490,8 +1529,37 @@ pub fn boundary_area_and_probes(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// The review's rational cubic: controls (0, 0), (10, 0), (20, 0), (30, 30) with weights
+    /// 1, 0.002, 4e-6, 8e-9 (geometric, ratio r = 0.002) are the cubic Bézier of those controls
+    /// reparametrised by u = r t / (1 − t + r t): the curve (30u, 30u³), crowded into the last
+    /// sliver of t. Its area term is ½∫(x y′ − y x′) du = ½∫1800u³ du = 225 and its length
+    /// 30∫√(1 + 9u⁴) du (Simpson's rule on 20 000 steps in u, where the curve is smooth); both
+    /// to 1e-9, where a fixed 16 × 5-point grid gave 36.6 and 26.1.
+    pub(crate) fn crowded() -> Seg2 {
+        let (mut p, mut w) = ([Vec2::ZERO; MAX_BEZIER_CTRL], [0.0; MAX_BEZIER_CTRL]);
+        p[..4].copy_from_slice(&[Vec2::new(0.0, 0.0), Vec2::new(10.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(30.0, 30.0)]);
+        w[..4].copy_from_slice(&[1.0, 0.002, 4e-6, 8e-9]);
+        Seg2::Rational { n: 3, p, w }
+    }
+
+    #[test]
+    fn a_crowded_rational_piece_has_its_area_term_and_length() {
+        let s = crowded();
+        assert!((s.area_term() - 225.0).abs() < 1e-9, "{}", s.area_term());
+        let steps = 20_000;
+        let g = |u: f64| 30.0 * (1.0 + 9.0 * u * u * u * u).sqrt();
+        let h = 1.0 / f64::from(steps);
+        let simpson: f64 = (0..steps)
+            .map(|i| {
+                let a = f64::from(i) * h;
+                h / 6.0 * (g(a) + 4.0 * g(a + 0.5 * h) + g(a + h))
+            })
+            .sum();
+        assert!((s.length() - simpson).abs() < 1e-9, "{} {simpson}", s.length());
+    }
 
     fn square(x: f64, y: f64, size: f64) -> Loop2 {
         Loop2::polygon(&[

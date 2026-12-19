@@ -80,19 +80,26 @@ fn lowered_exactly(span: &[HPoint]) -> Option<Vec<HPoint>> {
     Some(q)
 }
 
+/// The factor taking the spline's homogeneous weights (its weights over the largest, as
+/// [`Nurbs::homogeneous`] gives them) to the weights a piece or record carries: the spline's own
+/// scale (the largest weight) when every weight lies within 10⁻⁹…10⁹, the range the kernel takes;
+/// otherwise the scale whose least and largest weight are reciprocal (`√(top / low)` on the
+/// homogeneous ones), which brings any ratio the spline check allows (up to 10¹²) within
+/// 10⁻⁶…10⁶. A common factor of the weights leaves the curve and its parameter as they are.
+fn weight_scale(weights: &[f64]) -> f64 {
+    let (top, low) = weights.iter().fold((0.0_f64, f64::INFINITY), |(t, l), w| (t.max(*w), l.min(*w)));
+    if low > 1e-9 && top < 1e9 { top } else { (top / low).sqrt() }
+}
+
 /// The homogeneous span `span` (degree 3 to [`cad_values::MAX_BEZIER_DEGREE`]) as the rational
-/// piece of its degree: its control points and their weights on the scale the spline's own
-/// weights have, `scale` the largest of those (the span's homogeneous points come over it), or
-/// over the span's largest weight for `scale` 0, used where the spline's weights reach outside
-/// 10⁻⁹…10⁹, the range the kernel takes (a common factor of the weights leaves the curve and its
-/// parameter as they are; the largest 1 brings any ratio up to 10⁹ into range). A span's weights
-/// are convex combinations of the spline's, so on the spline's scale they stay within its range.
+/// piece of its degree: its control points and their homogeneous weights times `scale` (from
+/// [`weight_scale`]). A span's weights are convex combinations of the spline's, so they keep
+/// within the spline's least and largest weight on that scale.
 fn rational_piece(span: &[HPoint], scale: f64) -> Option<Seg2> {
     let n = u8::try_from(span.len().checked_sub(1)?).ok()?;
     if !(3..=cad_values::MAX_BEZIER_DEGREE).contains(&usize::from(n)) {
         return None;
     }
-    let top = if scale > 0.0 { 1.0 / scale } else { span.iter().map(|q| q.w).fold(0.0, f64::max) };
     let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
     let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
     for ((slot, weight), q) in p.iter_mut().zip(w.iter_mut()).zip(span) {
@@ -101,7 +108,7 @@ fn rational_piece(span: &[HPoint], scale: f64) -> Option<Seg2> {
         }
         let at = q.project()?;
         *slot = Vec2::new(at.x, at.y);
-        *weight = q.w / top;
+        *weight = q.w * scale;
     }
     Some(Seg2::Rational { n, p, w })
 }
@@ -149,8 +156,8 @@ impl Nurbs {
     }
 
     /// A weighted spline with no exact `Seg2` form, as a rational curve over [0, 1].
-    /// Its weights as given, or over the largest where one lies outside 10⁻⁹…10⁹ (as
-    /// [`rational_piece`]'s): a common weight scale preserves the shape and keeps the homogeneous
+    /// Its weights as given, or brought into 10⁻⁹…10⁹ by a common factor (as [`rational_piece`]'s,
+    /// [`weight_scale`]): a common weight scale preserves the shape and keeps the homogeneous
     /// coordinates finite.
     pub fn rational_record(&self, points: &[Vec2], degree: u8) -> Option<solidcraft_kernel::api::record::brep::Curve> {
         if degree == 2 || !self.weights.windows(2).any(|pair| pair[0] != pair[1]) {
@@ -159,14 +166,16 @@ impl Nurbs {
         self.check(points.len(), degree).ok()?;
         let (lo, hi) = self.domain(points.len(), usize::from(degree))?;
         let knots = self.knots.iter().map(|t| (t - lo) / (hi - lo)).collect();
-        let scale = self.weights.iter().copied().fold(0.0, f64::max);
-        let low = self.weights.iter().copied().fold(f64::INFINITY, f64::min);
-        let scale = if low > 1e-9 && scale < 1e9 { 1.0 } else { scale };
+        // the spline's weights on the scale `weight_scale` gives the homogeneous points
+        let scale = weight_scale(&self.weights) / self.weights.iter().copied().fold(0.0, f64::max);
+        if !(scale > 0.0 && scale.is_finite()) {
+            return None;
+        }
         let homogeneous = points
             .iter()
             .zip(&self.weights)
             .map(|(p, w)| {
-                let w = w / scale;
+                let w = w * scale;
                 [p.x * w, p.y * w, 0.0, w]
             })
             .collect();
@@ -252,10 +261,7 @@ impl Nurbs {
     pub fn segs(&self, p: &[Vec2], degree: u8) -> Option<Vec<Seg2>> {
         let spans = self.spans(p, degree)?;
         let rational = self.weights.windows(2).any(|w| w[0] != w[1]);
-        // the homogeneous points come over the largest weight: a piece takes the spline's own
-        // scale back when its weights lie in the kernel's range
-        let (top, low) = self.weights.iter().fold((0.0_f64, f64::INFINITY), |(t, l), w| (t.max(*w), l.min(*w)));
-        let scale = if low > 1e-9 && top < 1e9 { top } else { 0.0 };
+        let scale = weight_scale(&self.weights);
         let flat = |q: &HPoint| q.project().map(|v| Vec2::new(v.x, v.y));
         spans
             .iter()

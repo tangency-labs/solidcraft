@@ -1560,13 +1560,18 @@ fn rational(s: &Seg2) -> Option<[Poly; 3]> {
     Some([weighted(|p| p.x), weighted(|p| p.y), power_basis(&weights)])
 }
 
-/// The point of `curve` (see [`rational`]) at `t`, its ends exactly those of `s`.
+/// The point of `curve` (see [`rational`]) at `t`, its ends exactly those of `s`. A rational
+/// piece's from its own (homogeneous de Casteljau) evaluation: its power basis loses the point
+/// where weights far apart in size cancel (#34064).
 fn curve_at(s: &Seg2, [x, y, w]: &[Poly; 3], t: f64) -> Vec2 {
     if t <= 0.0 {
         return s.start();
     }
     if t >= 1.0 {
         return s.end();
+    }
+    if let Seg2::Rational { .. } = s {
+        return s.point_at(t);
     }
     let k = eval(w, t);
     Vec2::new(eval(x, t) / k, eval(y, t) / k)
@@ -2847,7 +2852,31 @@ mod tests {
     use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
     use solidcraft_geom::prelude::*;
 
-    use super::{Left, holds, left, loop_box_in, pick_largest, ray_crossings, reaches, seg_box};
+    use super::{Left, curve_at, holds, left, loop_box_in, pick_largest, ray_crossings, rational, reaches, seg_box};
+
+    /// #34064: the review's degree-9 piece, controls (i, i² mod 7) and weights 10⁶ then 10⁻⁶ for
+    /// the rest, is read at t = 0.99 where its Bernstein sum Σ B_i w_i p_i / Σ B_i w_i puts it
+    /// (8.909991, 3.737196), not where its power basis did (9.07, 3.81).
+    #[test]
+    fn a_rational_piece_is_read_where_its_bernstein_sum_is() {
+        let (mut p, mut w) = ([Vec2::ZERO; cad_values::MAX_BEZIER_CTRL], [1e-6; cad_values::MAX_BEZIER_CTRL]);
+        for (i, q) in p.iter_mut().enumerate() {
+            *q = Vec2::new(i as f64, ((i * i) % 7) as f64);
+        }
+        w[0] = 1e6;
+        let s = Seg2::Rational { n: 9, p, w };
+        let t = 0.99_f64;
+        let choose = |k: usize| (0..k).fold(1.0, |acc, i| acc * (9 - i) as f64 / (i + 1) as f64);
+        let (mut num, mut den) = (Vec2::ZERO, 0.0);
+        for i in 0..=9 {
+            let b = choose(i) * t.det_powi(i as i32) * (1.0 - t).det_powi(9 - i as i32) * w[i];
+            num = num + p[i] * b;
+            den += b;
+        }
+        let want = num * (1.0 / den);
+        let got = curve_at(&s, &rational(&s).unwrap(), t);
+        assert!(got.dist(want) < 1e-9 && got.dist(Vec2::new(8.909991, 3.737196)) < 1e-6, "{got:?} {want:?}");
+    }
 
     /// How near points are one, as a body reads them.
     const NEAR: f64 = 1e-6;

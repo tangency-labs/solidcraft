@@ -2316,10 +2316,26 @@ mod tests {
     use cad_geom::det::DetMath;
     use std::f64::consts::{FRAC_PI_2, PI, TAU};
 
-    use super::{JointFrame, band_extent, crossings, crossings_of, meetings, prune};
+    use super::{JointFrame, band_extent, crossings, crossings_of, meetings, prune, square_to};
     use crate::flat::{Panel, Rigid2, Sheet};
     use cad_values::Vec2;
     use cad_values::{Loop2, Region2, Seg2};
+
+    /// #34064: a rational bump, controls (93, 0), (97, 2), (97, 4), (93, 6), turns back along x
+    /// half way (t = 1/2 by its symmetry, x = 96.43) with weights 1, 2, 2, 1 at any common
+    /// scale: with them all 10⁻⁸ its slope's numerator was under the rounding floor and only the
+    /// ends were found.
+    #[test]
+    fn a_rational_bump_turns_half_way_at_any_weight_scale() {
+        let mut p = [Vec2::ZERO; cad_values::MAX_BEZIER_CTRL];
+        p[..4].copy_from_slice(&[Vec2::new(93.0, 0.0), Vec2::new(97.0, 2.0), Vec2::new(97.0, 4.0), Vec2::new(93.0, 6.0)]);
+        for scale in [1.0, 1e-8] {
+            let mut w = [0.0; cad_values::MAX_BEZIER_CTRL];
+            w[..4].copy_from_slice(&[scale, 2.0 * scale, 2.0 * scale, scale]);
+            let ts = square_to(&Seg2::Rational { n: 3, p, w }, Vec2::new(1.0, 0.0));
+            assert!(ts.iter().any(|t| (t - 0.5).abs() < 1e-9), "{scale}: {ts:?}");
+        }
+    }
     use solidcraft_math::prelude::*;
 
     /// Where a panel's outline lies inside a band across a bend is read off its own curves. The

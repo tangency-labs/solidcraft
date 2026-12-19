@@ -1058,7 +1058,13 @@ fn curvature(s: &Seg2) -> f64 {
     match *s {
         Seg2::Line { .. } => 0.0,
         Seg2::Arc { radius, sweep, .. } => sweep.signum() / radius.max(1e-12),
-        Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } | Seg2::Rational { .. } => {
+        // a weighted piece's exact first and second derivatives at its start: a difference over
+        // a fixed step misjudges the turn where the weights crowd the parameter (#34064)
+        Seg2::Rational { .. } => match s.derivatives(0.0, 2).as_deref() {
+            Some([d1, d2]) => d1.cross(*d2) / d1.len().det_powi(3).max(1e-300),
+            _ => 0.0,
+        },
+        Seg2::Cubic { .. } | Seg2::Conic { .. } | Seg2::Bezier { .. } => {
             let (d1, h) = (s.derivative(0.0), 1e-5);
             let d2 = (s.derivative(h) - d1) / h;
             d1.cross(d2) / d1.len().det_powi(3).max(1e-300)
@@ -4430,6 +4436,19 @@ mod tests {
     use super::*;
     use cad_geom::det::DetMath;
     use solidcraft_geom::Aabb2;
+
+    /// #34064: the start curvature of a rational cubic is the closed form `(n − 1)/n · w0 w2 /
+    /// w1² · (p1 − p0) × (p2 − p1) / |p1 − p0|³`, here 2/3 for controls (0, 0), (1, 0), (2, 1),
+    /// (3, −1) whatever the last weight (10⁸ here, where a difference over a fixed step gave
+    /// −332.7, the wrong way round).
+    #[test]
+    fn a_rational_piece_starts_with_its_exact_curvature() {
+        let (mut p, mut w) = ([Vec2::ZERO; cad_values::MAX_BEZIER_CTRL], [0.0; cad_values::MAX_BEZIER_CTRL]);
+        p[..4].copy_from_slice(&[Vec2::new(0.0, 0.0), Vec2::new(1.0, 0.0), Vec2::new(2.0, 1.0), Vec2::new(3.0, -1.0)]);
+        w[..4].copy_from_slice(&[1.0, 1.0, 1.0, 1e8]);
+        let k = curvature(&Seg2::Rational { n: 3, p, w });
+        assert!((k - 2.0 / 3.0).abs() < 1e-9, "{k}");
+    }
 
     /// The end joins' hasher is fixed (the same key hashes the same in every process), keys
     /// differing in order differ, and neighbouring cells and indices spread over the low bits a

@@ -3102,6 +3102,29 @@ fn weights_at_any_degree_give_rational_pieces_and_weight_one_changes_nothing() {
     }
 }
 
+/// #34064: a rational piece keeps its spline's weights where they lie within the kernel's
+/// 10⁻⁹…10⁹ (1, 2, 2, 1 as given), and brings weights reaching outside it (1, 10¹⁰, 10¹⁰, 1, a
+/// ratio the spline check takes) within 10⁻⁶…10⁶ by a common factor, which leaves the curve: 1/√10¹⁰
+/// and √10¹⁰ here, the piece's points still the spline's.
+#[test]
+fn rational_pieces_keep_their_weights_within_the_kernels_range() {
+    let ctrl = [v(0.0, 0.0), v(10.0, 10.0), v(20.0, 10.0), v(30.0, 0.0)];
+    let knots = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    for (given, want) in [([1.0, 2.0, 2.0, 1.0], [1.0, 2.0, 2.0, 1.0]), ([1.0, 1e10, 1e10, 1.0], [1e-5, 1e5, 1e5, 1e-5])] {
+        let spline = Nurbs { knots: knots.clone(), weights: given.to_vec() };
+        let pieces = spline.segs(&ctrl, 3).unwrap();
+        let [Seg2::Rational { n: 3, w, .. }] = pieces[..] else { panic!("{pieces:?}") };
+        for (got, want) in w.iter().zip(want) {
+            assert!((got - want).abs() <= 1e-12 * want, "{w:?}");
+        }
+        for i in 0..=8 {
+            let t = f64::from(i) / 8.0;
+            let at = spline.point(&ctrl, 3, t).unwrap();
+            assert!(pieces[0].point_at(t).dist(at) < 1e-9, "{t}");
+        }
+    }
+}
+
 /// #8639: two rounded rectangles drawn as closed control-point splines with the same straight
 /// sides and different corners (as a DXF can carry an outline twice). Where the sides lie on each
 /// other the two curves' sampled pieces end a few millionths apart; every profile must still close

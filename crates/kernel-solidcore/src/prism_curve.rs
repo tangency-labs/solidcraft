@@ -473,7 +473,7 @@ fn off_chord(pts: &[Vec2]) -> f64 {
 /// One Bézier span that is neither a line nor an arc, as the exact free-form segment it is
 /// (a font's quadratic or cubic, a conic), its ends `a` and `b`. `None` for several spans (a
 /// curve that may wind about more than once), degrees past [`solidcore_record::MAX_BEZIER_DEGREE`],
-/// rational spans other than conics, and control polygons within `bend_tol` of their chord (a
+/// rational spans with a weight that is not positive, and control polygons within `bend_tol` of their chord (a
 /// curve doubling back along a line).
 fn free_form(spans: &[Vec<H>], a: Vec2, b: Vec2, tol: f64, bend_tol: f64) -> Option<Vec<Seg2>> {
     let [span] = spans else { return None };
@@ -499,6 +499,20 @@ fn free_form(spans: &[Vec<H>], a: Vec2, b: Vec2, tol: f64, bend_tol: f64) -> Opt
                 return None;
             }
             Seg2::Conic { a: first, apex: pts[1], b: last, w }
+        }
+        // a weighted span of a higher degree: the rational piece of its points and weights (#34064)
+        (k, true) if (4..=solidcore_record::MAX_BEZIER_DEGREE + 1).contains(&k) => {
+            let n = u8::try_from(k - 1).ok()?;
+            let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_DEGREE + 1];
+            let mut w = [0.0; solidcore_record::MAX_BEZIER_DEGREE + 1];
+            for ((slot, weight), (q, h)) in p.iter_mut().zip(w.iter_mut()).zip(pts.iter().zip(span)) {
+                if !(h[2].is_finite() && h[2] > 0.0) {
+                    return None;
+                }
+                *slot = *q;
+                *weight = h[2];
+            }
+            Seg2::Rational { n, p, w }
         }
         _ => return None,
     };
@@ -634,6 +648,17 @@ mod tests {
     /// sample location k/16 is a knot), 1 half way along the first span (t = 1/32).
     fn bump(k: usize) -> Vec<f64> {
         if k == 0 { vec![0., 4., -4.] } else { vec![0.] }
+    }
+    /// #34064: the issue's weighted cubic span (points (0,0), (10,10), (20,10), (30,0), weights
+    /// 1, 2, 2, 1) read back is the rational piece of its points and weights, its ends the edge's.
+    #[test]
+    fn a_weighted_cubic_span_reads_back_as_its_rational_piece() {
+        let span: Vec<H> = vec![[0., 0., 1.], [20., 20., 2.], [40., 20., 2.], [30., 0., 1.]];
+        let (a, b) = (Vec2::new(0., 0.), Vec2::new(30., 0.));
+        let got = free_form(&[span], a, b, 1e-9, 1e-9).unwrap();
+        let [Seg2::Rational { n: 3, p, w }] = got[..] else { panic!("{got:?}") };
+        let want = [Vec2::new(0., 0.), Vec2::new(10., 10.), Vec2::new(20., 10.), Vec2::new(30., 0.)];
+        assert_eq!((&p[..4], &w[..4]), (&want[..], &[1., 2., 2., 1.][..]));
     }
     fn bezier_knots(degree: usize) -> Vec<f64> {
         std::iter::repeat_n(0., degree + 1).chain(std::iter::repeat_n(1., degree + 1)).collect()

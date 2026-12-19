@@ -342,10 +342,32 @@ pub fn seg_polyline(s: &Seg2, tol: f64) -> Vec<Vec2> {
         tol
     }
     .max(1e-9);
+    if let Seg2::Rational { .. } = *s {
+        let mut out = vec![s.start()];
+        rational_polyline(s, tol, 24, &mut out);
+        return out;
+    }
     let n = (seg_chords(s, tol).ceil() as usize).clamp(2, 4096);
     (0..=n)
         .map(|i| seg_point_at(s, i as f64 / n as f64))
         .collect()
+}
+
+/// The points after the start of a rational piece's polyline, every chord within `tol`: a piece
+/// that needs more than 4096 even chords (weights crowding it into a sliver of its parameter,
+/// #34064) is halved, each half's own bound counting its chords, `depth` times at most and only
+/// while the polyline has under 2¹⁶ points (so at most `depth` more pieces of 4096 follow); past
+/// that a piece keeps 4096.
+fn rational_polyline(s: &Seg2, tol: f64, depth: u8, out: &mut Vec<Vec2>) {
+    let chords = seg_chords(s, tol);
+    if chords > 4096.0 && depth > 0 && out.len() < 1 << 16 {
+        let (a, b) = crate::profile::Seg2Geom::split_at(s, 0.5);
+        rational_polyline(&a, tol, depth - 1, out);
+        rational_polyline(&b, tol, depth - 1, out);
+        return;
+    }
+    let n = (chords.ceil() as usize).clamp(2, 4096);
+    out.extend((1..=n).map(|i| seg_point_at(s, i as f64 / n as f64)));
 }
 
 /// A box `(low, high)` round every point [`seg_point_at`] gives on the segment for `t` in 0…1,
@@ -976,6 +998,28 @@ pub fn runs_along(start: Vec2, end: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The review's crowded rational cubic (`profile::tests::crowded`, the curve (30u, 30u³) with
+    /// u = r t / (1 − t + r t), r = 0.002) needs more than 4096 even chords at 0.01: its polyline
+    /// halves it instead, and each chord holds the curve within 0.01 (eight points of the curve
+    /// between each pair of polyline points, read in u = x / 30 from the closed form).
+    #[test]
+    fn a_crowded_rational_piece_keeps_its_chords_within_the_tolerance() {
+        let s = crate::profile::tests::crowded();
+        assert!(seg_chords(&s, 0.01) > 4096.0);
+        let pts = seg_polyline(&s, 0.01);
+        assert_eq!((pts.first().copied(), pts.last().copied()), (Some(Vec2::new(0.0, 0.0)), Some(Vec2::new(30.0, 30.0))));
+        for pair in pts.windows(2) {
+            let (a, b) = (pair[0], pair[1]);
+            let chord = b - a;
+            for k in 1..8 {
+                let u = (a.x + (b.x - a.x) * f64::from(k) / 8.0) / 30.0;
+                let q = Vec2::new(30.0 * u, 30.0 * u * u * u) - a;
+                let off = if chord.len() > 0.0 { chord.cross(q).abs() / chord.len() } else { q.len() };
+                assert!(off <= 0.01 + 1e-9, "{a:?} {b:?} {off}");
+            }
+        }
+    }
 
     /// A circle of radius 1 a million along the x axis meets it where its centre is 0.99999 above
     /// it, about 0.00447 either side, and misses it where the centre is 1.00001 above: the gap of

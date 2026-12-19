@@ -317,3 +317,53 @@ fn a_closed_weighted_cubic_extrudes_to_its_closed_form_volume() {
     let want = 9000.0 * (8.0 / 21.0 + 2.0 / 7.0 * (2.0 / r * ((5.0 - r) / 2.0).det_ln()));
     assert!((volume - want).abs() < 1e-6 * want, "volume {volume}, closed form {want}");
 }
+
+/// #34064: trimming a weighted cubic whose first span is a rational cubic and whose second is a
+/// raised conic (T-4688's half ellipse of semi-axes 5 and 2 about (9, 1), one weight moved by
+/// 1%) keeps the rest as one spline: the kept part of the first span and the whole conic, raised
+/// to the cubic it was, not refused for mixing degrees. The line x = 13 cuts the first span; the
+/// pick at (13.8, 1.56) takes the short end away.
+#[test]
+fn trimming_a_weighted_cubic_keeps_its_rational_and_conic_spans() {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let (c, a, b) = (Vec2::new(9.0, 1.0), Vec2::new(5.0, 0.0), Vec2::new(0.0, 2.0));
+    let blend = |(p, wp): (Vec2, f64), (q, wq): (Vec2, f64), t: f64| {
+        let wt = wp * (1.0 - t) + wq * t;
+        ((p * (wp * (1.0 - t)) + q * (wq * t)) * (1.0 / wt), wt)
+    };
+    let (mut points, mut weights) = (Vec::new(), Vec::new());
+    for (k, [p0, p1, p2]) in [[c + a, c + a + b, c + b], [c + b, c + b - a, c - a]].into_iter().enumerate() {
+        let h = [(p0, 1.0), (p1, w), (p2, 1.0)];
+        for (i, (p, wt)) in [h[0], blend(h[0], h[1], 2.0 / 3.0), blend(h[1], h[2], 1.0 / 3.0), h[2]].into_iter().enumerate() {
+            if k == 0 || i > 0 {
+                points.push([p.x, p.y]);
+                weights.push(wt);
+            }
+        }
+    }
+    weights[1] *= 1.01;
+    let knots = [0.0, 0.0, 0.0, 0.0, 0.5, 0.5, 0.5, 1.0, 1.0, 1.0, 1.0];
+    let mut s = new_sketch();
+    run(&mut s, KNOTS_CMD, json!({"points": points, "degree": 3, "knots": knots, "weights": weights}));
+    let before = sketch(&s);
+    let ci = spline_index(&before);
+    let id = before.curves[ci].id.clone();
+    let source = before.exact_pieces(ci);
+    assert!(matches!(source[..], [solidcraft_kernel::api::record::Seg2::Rational { .. }, solidcraft_kernel::api::record::Seg2::Conic { .. }]), "{source:?}");
+    run(&mut s, "sketch.line", json!({"points": [[13, 0], [13, 5]]}));
+    run(&mut s, "sketch.trim", json!({"curve": id, "at": [13.8, 1.56]}));
+    let after = sketch(&s);
+    let kept = spline_index(&after);
+    let pieces = after.exact_pieces(kept);
+    assert_eq!(pieces.len(), 2, "{pieces:?}");
+    // The kept spline runs from the cut on x = 13 to the ellipse's end (4, 1), on the source.
+    let (start, end) = (pieces[0].start(), pieces[1].end());
+    assert!((start.x - 13.0).abs() < 1e-9 && end.dist(Vec2::new(4.0, 1.0)) < 1e-12, "{start:?} {end:?}");
+    let on_source = |q: Vec2| (0..=20_000).map(|i| source[0].point_at(f64::from(i) / 20_000.0).dist(q)).fold(f64::INFINITY, f64::min);
+    for i in 0..=8 {
+        let q = pieces[0].point_at(f64::from(i) / 8.0);
+        assert!(on_source(q) < 1e-3, "{q:?}");
+        let r = pieces[1].point_at(f64::from(i) / 8.0) - c;
+        assert!(((r.x / 5.0).det_powi(2) + (r.y / 2.0).det_powi(2) - 1.0).abs() < 1e-12, "{r:?}");
+    }
+}

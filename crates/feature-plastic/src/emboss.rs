@@ -3032,14 +3032,10 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
                 && s.mid().dist(t.mid()) <= tol
         }
         // A rational piece run back over itself: its control points and weights the other way
-        // round (the weights up to a common factor, which leaves the curve as it is).
-        (Seg2::Rational { n, p, w }, Seg2::Rational { n: n2, p: q, w: w2 }) => {
-            let k = usize::from(*n) + 1;
-            let (Some(first), Some(last)) = (w.first(), w2.get(k - 1)) else { return false };
-            n == n2
-                && p.iter().take(k).zip(q.iter().take(k).rev()).all(|(a, b)| a.dist(*b) <= tol)
-                && w.iter().take(k).zip(w2.iter().take(k).rev()).all(|(a, b)| (a / first - b / last).abs() <= 1e-9)
-        }
+        // round (the weights up to a common factor, which leaves the curve as it is), each weight
+        // within a relative 1e-9 of the other's, so a small weight that bends the curve counts as
+        // much as a large one.
+        (Seg2::Rational { n, p, w }, Seg2::Rational { n: n2, p: q, w: w2 }) => n == n2 && rational_reversed(usize::from(*n), p, w, q, w2, tol),
         _ => match (curve_controls(s), curve_controls(t)) {
             // A spline run back over itself: its control points the other way round.
             (Some((p, w)), Some((q, w2))) => {
@@ -3099,6 +3095,19 @@ fn join_touching(regions: Vec<NumberedRegion>, tol: f64) -> Result<(Vec<Numbered
         }
     }
     Ok((joined, true))
+}
+
+/// Whether the rational pieces of degree `n` over `p`, `w` and `q`, `w2` are one curve run the
+/// two ways: the controls of one those of the other reversed, within `tol`, and the weights
+/// reversed up to a common factor (taken from the first and last), each within a relative 1e-9.
+fn rational_reversed(n: usize, p: &[Vec2], w: &[f64], q: &[Vec2], w2: &[f64], tol: f64) -> bool {
+    let k = n + 1;
+    let (Some(first), Some(last)) = (w.first(), w2.get(n)) else { return false };
+    p.iter().take(k).zip(q.iter().take(k).rev()).all(|(a, b)| a.dist(*b) <= tol)
+        && w.iter().take(k).zip(w2.iter().take(k).rev()).all(|(a, b)| {
+            let (a, b) = (a / first, b / last);
+            (a - b).abs() <= 1e-9 * a.abs().max(b.abs())
+        })
 }
 
 /// The control points of a spline piece (a cubic, a conic or a higher Bezier) and the conic's
@@ -3207,6 +3216,17 @@ mod tests {
     }
     fn volume(b: &Body) -> f64 {
         solidcraft_kernel::measure(b).unwrap().volume
+    }
+    /// A rational cubic and the same one run back (its weights times 3) are one curve; the
+    /// review's pair, weights 10⁸, 1, 1, 1 and 1, 1.05, 1.05, 10⁸ the other way round, whose
+    /// small weights differ by 5% (the curves 0.0016 apart at x = 5), is not, though its weights
+    /// over the largest differ by only 5e-10.
+    #[test]
+    fn a_rational_piece_run_back_matches_only_with_its_weights() {
+        let p = [Vec2::new(0.0, 0.0), Vec2::new(0.0, -10.0), Vec2::new(10.0, -10.0), Vec2::new(10.0, 0.0)];
+        let back: Vec<Vec2> = p.iter().rev().copied().collect();
+        assert!(rational_reversed(3, &p, &[1.0, 2.0, 2.0, 1.0], &back, &[3.0, 6.0, 6.0, 3.0], 1e-7));
+        assert!(!rational_reversed(3, &p, &[1e8, 1.0, 1.0, 1.0], &back, &[1.0, 1.05, 1.05, 1e8], 1e-7));
     }
     /// A slab with one end round: a half cylinder of radius 10 about z, from y = 10 round by
     /// x = -10 to y = -10, carried on by the planes y = ±10 out to x = `length`, 20 tall.
