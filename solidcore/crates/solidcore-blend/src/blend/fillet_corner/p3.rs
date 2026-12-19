@@ -97,7 +97,7 @@ use crate::blend::fillet_geom::p1::{
     FilletGeomId, FilletSolverId, FilletVertex, FilletVertexType,
 };
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType};
-use crate::blend::fillet_solver::p5::edge_bounds_material_linked;
+use crate::blend::fillet_solver::p5::{edge_bounds_material_linked, is_concave_edge};
 pub use crate::blend::ids::FilletCornerKind;
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, CornerInput, CornerPatchMiss, CornerShape, FilletSetUp};
@@ -263,6 +263,10 @@ pub struct FilletCorner {
     pub status: FilStatus,
     /// `m_bG1Case` of `SmFilletNx2Corner`.
     pub g1_case: bool,
+    /// Two concave constant rounds meeting at a crease on a smooth rim.
+    /// Only at a foot do the rails need the wall extended across the gap.
+    /// On a convex cap that extension would leave the shell open.
+    pub(crate) smooth_round_turn: bool,
     /// `m_bMitre` of `SmFilletNx2Corner` (the fork's, WR-634, tangency-labs/smlib@9ba2b12;
     /// `FALSE` from the constructor): the two blends are mitred at the common face's
     /// concave corner (`MakeCornerTopology`'s bevel at a corner of mixed convexity). Read
@@ -705,6 +709,7 @@ impl FilletCorner {
             status: FilStatus::Unprocessed,
             // SmFilletNx2Corner: m_bG1Case = FALSE until MakeCornerTopology
             g1_case: false,
+            smooth_round_turn: false,
             // SmFilletNx2Corner: m_bMitre = FALSE (the fork's, 9ba2b12)
             mitre: false,
             blend: None,
@@ -1467,6 +1472,21 @@ impl FilletCorner {
                                     }
                                 }
                                 let mut c = make(FilletCornerKind::NByTwo);
+                                c.smooth_round_turn = total_eus == 3
+                                    && is_constant_round_corner
+                                    && blend.event == BlendCornerEvent::Turn
+                                    && test_g1_continuity(
+                                        k,
+                                        b,
+                                        vertex,
+                                        e0,
+                                        e1,
+                                        rad_to_deg(crate::geom::tol::eff_zero_ang_rad()),
+                                    )?
+                                    && edge_bounds_material_linked(b, e0)?
+                                    && edge_bounds_material_linked(b, e1)?
+                                    && is_concave_edge(k, b, e0)?
+                                    && is_concave_edge(k, b, e1)?;
                                 c.blend = Some(blend);
                                 Some(c)
                             }
@@ -2438,16 +2458,18 @@ impl FilletCorner {
         // the fork's SmBlendCorner::AdjustTopology: a Ball, a Setback, a Mixed corner, a Join,
         // an End or a Swept turn adjusts nothing (WR-697; 543d25a, 53c47b8); nor does the
         // chamfer event (WR-716: no patch to stretch)
-        if self.blend.is_some_and(|blend| {
-            blend.is_ball()
-                || blend.is_setback()
-                || blend.is_mixed()
-                || blend.is_join()
-                || blend.is_end()
-                || blend.is_swept()
-                || blend.is_chamfer()
-                || blend.is_support_ball()
-        }) {
+        if self.swept.is_some()
+            || self.blend.is_some_and(|blend| {
+                blend.is_ball()
+                    || blend.is_setback()
+                    || blend.is_mixed()
+                    || blend.is_join()
+                    || blend.is_end()
+                    || blend.is_swept()
+                    || blend.is_chamfer()
+                    || blend.is_support_ball()
+            })
+        {
             return Ok(());
         }
         // Not the fork's (#2349): a closed Turn's one rail crosses each side edge once, so
@@ -2585,26 +2607,23 @@ impl FilletCorner {
             // mitre's curve: the gap is filled by a patch on the side face's extended
             // surface, as at a corner of mixed convexity whose rounds are swept, the
             // mitre's curve taking the place of the swept face (`CreateCornerPatch`).
-            if self.all_eus.as_ref().map_or(0, Vec::len) == 3
-                && p1::check_face_complimentary_corner_concavity(
-                    k,
-                    target,
-                    self.vertex
-                        .ok_or_else(|| invalid(OP_TOPO, "m_cpVertex is NULL"))?,
-                    self.solver_eus
-                        .as_ref()
-                        .and_then(|eus| eus.first().copied())
-                        .ok_or_else(|| invalid(OP_TOPO, "m_pSolverEUs[0] is NULL"))?,
-                    self.solver_eus
-                        .as_ref()
-                        .and_then(|eus| eus.get(1).copied())
-                        .ok_or_else(|| invalid(OP_TOPO, "m_pSolverEUs[1] is NULL"))?,
-                    None,
-                )?
-            {
-                env.adjust_concave_corner_topology(self)?;
-                self.bevel_gap_patch = true;
-                return Ok(());
+            if self.all_eus.as_ref().map_or(0, Vec::len) == 3 {
+                let v = self
+                    .vertex
+                    .ok_or_else(|| invalid(OP_TOPO, "m_cpVertex is NULL"))?;
+                let (first, second) = self.filleted_edgeuses()?;
+                // At a smooth rim the two contacts can still separate on
+                // the sharp seam. The smaller round's rail then continues
+                // past the seam to the mitre, outside the bounded face.
+                if self.smooth_round_turn
+                    || p1::check_face_complimentary_corner_concavity(
+                        k, target, v, first, second, None,
+                    )?
+                {
+                    env.adjust_concave_corner_topology(self)?;
+                    self.bevel_gap_patch = true;
+                    return Ok(());
+                }
             }
 
             self.topology_adjusted = true;
@@ -2959,7 +2978,6 @@ pub fn face_closes_to_a_point(
         return Ok(false);
     };
     let tan_tol_deg = rad_to_deg(tangency_tol_radians);
-    let is_concave_edge = crate::blend::fillet_solver::p5::is_concave_edge;
     let edge_of = |b: &Brep, eu: EdgeuseId| -> Result<EdgeId> {
         eu1::edge(b, eu)?.ok_or_else(|| invalid(OP_CREATE, "edge use without edge"))
     };

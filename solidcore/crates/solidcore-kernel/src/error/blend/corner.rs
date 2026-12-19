@@ -300,6 +300,8 @@ pub enum CornerStep {
     /// A chamfer corner's solved rail crossing is farther than the corner's tolerance from
     /// its exact point. Not within tolerance.
     ChamferCrossingOffExact,
+    /// The chamfer ends leave no gap beyond tolerance in rim order. Degenerate.
+    ChamferEndsOverlap,
     /// The chamfer facet's plane does not hold a side's line within rounding. Not within
     /// tolerance.
     ChamferFacetOffPlane,
@@ -491,6 +493,7 @@ impl CornerStep {
             Self::BallPatchOffVertex => ErrorKind::NotWithinTolerance,
             Self::BallPlaneOffCentre => ErrorKind::NotWithinTolerance,
             Self::ChamferCrossingOffExact => ErrorKind::NotWithinTolerance,
+            Self::ChamferEndsOverlap => ErrorKind::Degenerate,
             Self::ChamferFacetOffPlane => ErrorKind::NotWithinTolerance,
             Self::ChamferSurfaceOffEdgeLine => ErrorKind::Unsupported,
             Self::CommonFaceNotPlanar => ErrorKind::NotWithinTolerance,
@@ -559,6 +562,7 @@ impl CornerStep {
             Self::BallPatchOffVertex => "a corner of the ball's triangular patch is farther than the tolerance from its vertex",
             Self::BallPlaneOffCentre => "a ring plane past the third has its offset farther than the tolerance from the ball's centre",
             Self::ChamferCrossingOffExact => "a solved rail crossing is farther than the chamfer corner's tolerance from its exact point",
+            Self::ChamferEndsOverlap => "the chamfer ends overlap on the common face",
             Self::ChamferFacetOffPlane => "the chamfer facet's plane does not hold a side's line within rounding",
             Self::ChamferSurfaceOffEdgeLine => "a chamfer's surface does not hold a corner edge's exact line within the corner's tolerance",
             Self::CommonFaceNotPlanar => "the Mixed corner's common face is not planar to the corner's tolerance",
