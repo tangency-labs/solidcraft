@@ -926,6 +926,14 @@ pub(crate) fn try_detach_for_cache(b: &ModelBody) -> Option<NameCell> {
     {
         return None;
     }
+    // Only unchanged new-body Cylinders need their constructor state for offset recovery.
+    if let Some(o) = b.names.origin.as_ref()
+        && o.feature.id == b.feature
+        && o.before.body(&b.name).is_none()
+        && matches!(o.feature.kind, FeatureKind::Cylinder { operation: crate::Operation::NewBody, .. })
+    {
+        return None;
+    }
     resolve_names_no_mesh(b, 16)?;
     let cached_construction = b.names.cached_construction.or_else(|| {
         let o = b.names.origin.as_ref()?;

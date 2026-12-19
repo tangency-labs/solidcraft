@@ -1685,6 +1685,47 @@ mod tests {
         solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().area
     }
 
+    #[test]
+    fn offset_recovers_numbered_sides_of_an_unchanged_cylinder() {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "body_name": "Can"}));
+        run(
+            &mut s,
+            "surface.offset",
+            json!({"body": "Can", "faces": [[10, 0, 10], [0, 10, 10]], "distance": -3, "body_name": "Sleeve", "name": "Offset"}),
+        );
+        let id = s.doc.find_feature("Offset").unwrap().id;
+        s.doc_mut().feature_mut(id).unwrap().face_names = vec!["F1:side#1".into(), "F1:side#2".into()];
+        let saved = s.doc.to_json();
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
+        assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{:?}", reopened.model.results);
+        assert_eq!(reopened.world_state().unwrap().body("Sleeve").unwrap().body.face_count(), 1, "the two old halves select the whole wall once");
+        // Same stem alone is insufficient: the saved pick must still lie on the wall.
+        let mut wrong = solidcraft_doc::Document::from_json(&saved).unwrap();
+        let FeatureKind::SurfaceOffset { faces, .. } = &mut wrong.feature_mut(id).unwrap().kind else { panic!("offset") };
+        *faces = vec![FacePick(solidcraft_kernel::api::Vec3::new(0., 0., 10.))];
+        wrong.feature_mut(id).unwrap().face_names.truncate(1);
+        let refused = Session::new(wrong);
+        assert!(refused.model.result(id).unwrap().error.is_some());
+    }
+
+    #[test]
+    fn new_body_cylinder_keeps_own_faces_over_a_box_after_reopen() {
+        let mut s = Session::default();
+        // The box's top coincides with the cylinder's top, and its bottom with
+        // the cylinder's bottom. A separate solid still owns all three faces.
+        run(&mut s, "solid.box", json!({"corner": [-20, -20, 0], "length": 40, "width": 40, "height": 20, "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "body_name": "Pin", "name": "Pin"}));
+        let id = s.doc.find_feature("Pin").unwrap().id;
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for session in [&mut s, &mut reopened] {
+            let faces = run(session, "model.faces", json!({"body": "Pin"}));
+            let mut names: Vec<_> = faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap()).collect();
+            names.sort_unstable();
+            assert_eq!(names, vec![format!("F{id}:bottom"), format!("F{id}:side"), format!("F{id}:top")]);
+        }
+    }
+
     /// Surface Fillet (#769): two crossing sheets are cut at their seam, sewn into the first
     /// body, and the seam rounded with an exact quarter cylinder.
     #[test]
