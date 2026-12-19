@@ -14,23 +14,7 @@ pub struct ConfigCloneMaps {
 
 /// Simultaneous token-reference substitution, including maps whose values are other keys.
 pub(super) fn remap_expression(source: &str, parameters: &BTreeMap<String, String>) -> String {
-    let refs = crate::expr::references(source);
-    let mut result = source.to_string();
-    let mut replacements = Vec::new();
-    for (index, reference) in refs.iter().enumerate() {
-        if let Some(mapped) = parameters.get(reference) {
-            let mut temporary = format!("_config_clone_{index}");
-            while refs.contains(&temporary) || parameters.contains_key(&temporary) || parameters.values().any(|value| value == &temporary) {
-                temporary.push('_');
-            }
-            result = crate::expr::rename_reference(&result, reference, &temporary);
-            replacements.push((temporary, mapped));
-        }
-    }
-    for (temporary, mapped) in replacements {
-        result = crate::expr::rename_reference(&result, &temporary, mapped);
-    }
-    result
+    crate::clipboard::clone_expression(source, parameters)
 }
 
 impl ConfigTable {

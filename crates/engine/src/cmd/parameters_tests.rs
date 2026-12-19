@@ -2677,3 +2677,117 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
     let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
 }
+
+#[test]
+fn structured_export_and_opt_in_dotted_import_round_trip_in_one_undo_step() {
+    let mut s = Session::default();
+    let servo = run(&mut s, "parameters.group.create", json!({"name":"servo","namespace":true}))["group"]["id"].as_u64().unwrap();
+    run(&mut s, "parameters.group.create", json!({"name":"mounting","parent":servo,"namespace":true}));
+    let enc = run(&mut s, "parameters.group.create", json!({"name":"Enclosure","namespace":false}))["group"]["id"].as_u64().unwrap();
+    run(&mut s, "parameters.group.create", json!({"name":"Thermal","namespace":false}));
+    run(&mut s, "parameters.add", json!({"name":"servo.width","expression":"25 mm","favorite":true}));
+    run(&mut s, "parameters.add", json!({"name":"servo.mounting.hole","expression":"3.8 mm"}));
+    run(&mut s, "parameters.add", json!({"name":"servo.mounting.hole_fit","expression":"servo.mounting.hole + 0.2 mm"}));
+    run(&mut s, "parameters.add", json!({"name":"plate_thickness","expression":"4 mm"}));
+    run(&mut s, "parameters.group.assign", json!({"name":"plate_thickness","group":enc}));
+
+    // Structured JSON export preserves namespaces, organizational folders, empty groups, and favorites.
+    let exported = run(&mut s, "parameters.export", json!({"format":"json","structured":true}))["text"].as_str().unwrap().to_owned();
+    let mut fresh = Session::default();
+    let imported = run(&mut fresh, "parameters.import", json!({"text":exported}));
+    assert_eq!(imported["created_groups"].as_array().unwrap().len(), 4);
+    assert_eq!(imported["imported"].as_array().unwrap().len(), 4);
+    assert!(fresh.doc.favorites.contains("servo.width"));
+    assert_eq!(run(&mut fresh, "parameters.export", json!({"format":"json","structured":true}))["text"].as_str().unwrap(), exported);
+
+    // Single undo step reverts both parameters and created groups cleanly.
+    run(&mut fresh, "edit.undo", json!({}));
+    assert!(fresh.doc.params.is_empty());
+    assert!(fresh.doc.user_parameter_groups.is_empty());
+
+    // Flat dotted JSON still refuses without opt-in and succeeds atomically with `create_namespace_groups: true`.
+    let flat = run(&mut s, "parameters.export", json!({"format":"json"}))["text"].as_str().unwrap().to_owned();
+    err(&mut fresh, "parameters.import", json!({"text":flat}));
+    assert!(fresh.doc.params.is_empty());
+    assert!(fresh.doc.user_parameter_groups.is_empty());
+    let opted = run(&mut fresh, "parameters.import", json!({"text":flat,"create_namespace_groups":true}));
+    assert_eq!(opted["created_groups"], json!(["servo", "servo.mounting"]));
+    assert_eq!(expr_of(&mut fresh, "servo.mounting.hole_fit"), "servo.mounting.hole + 0.2 mm");
+    // Idempotent second import creates zero duplicate groups.
+    let second = run(&mut fresh, "parameters.import", json!({"text":flat,"create_namespace_groups":true}));
+    assert!(second.get("created_groups").is_none());
+    run(&mut fresh, "edit.undo", json!({}));
+    run(&mut fresh, "edit.undo", json!({}));
+    assert!(fresh.doc.params.is_empty());
+    assert!(fresh.doc.user_parameter_groups.is_empty());
+}
+
+#[test]
+fn parameter_group_reordering_and_tags_keep_geometry_untouched() {
+    let mut s = Session::default();
+    block(&mut s);
+    let servo = run(&mut s, "parameters.group.create", json!({"name":"servo","namespace":true}))["group"]["id"].as_u64().unwrap();
+    let pcb = run(&mut s, "parameters.group.create", json!({"name":"pcb","namespace":true}))["group"]["id"].as_u64().unwrap();
+    let mount = run(&mut s, "parameters.group.create", json!({"name":"mount","namespace":false}))["group"]["id"].as_u64().unwrap();
+    let sub = run(&mut s, "parameters.group.create", json!({"name":"sub","parent":servo,"namespace":true}))["group"]["id"].as_u64().unwrap();
+    run(&mut s, "parameters.add", json!({"name":"servo.width","expression":"25 mm","tags":["Mechanical","Critical"]}));
+    run(&mut s, "parameters.add", json!({"name":"pcb.width","expression":"25 mm"}));
+    let expected_volume = volume(&mut s);
+
+    // Tagging, renaming tags, deleting tags, and sibling group reordering trigger ZERO geometry rebuilds.
+    s.evaluations = 0;
+    let saved = run(&mut s, "parameters.tags.set", json!({"name":"pcb.width","tags":["critical","Electrical"]}));
+    assert_eq!(saved["tags"], json!(["Critical", "Electrical"]));
+    assert_eq!(s.evaluations, 0);
+
+    // `parameters.list` stays backward compatible unless `include_tags: true`.
+    let plain = run(&mut s, "parameters.list", json!({}));
+    assert!(row(&plain, "servo.width").get("tags").is_none());
+    let tagged = run(&mut s, "parameters.list", json!({"include_tags": true}));
+    assert_eq!(row(&tagged, "servo.width")["tags"], json!(["Critical", "Mechanical"]));
+    assert_eq!(row(&tagged, "pcb.width")["tags"], json!(["Critical", "Electrical"]));
+
+    // Rename & delete tags document-wide with zero rebuilds and undo support.
+    let renamed = run(&mut s, "parameters.tags.rename", json!({"old_tag":"Critical","new_tag":"Key"}));
+    assert_eq!(renamed["to"], "Key");
+    assert_eq!(renamed["updated"], 2);
+    assert_eq!(s.evaluations, 0);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.parameter_tags.get("servo.width"), &["Critical", "Mechanical"]);
+    assert_eq!(s.evaluations, 0);
+
+    let deleted = run(&mut s, "parameters.tags.delete", json!({"tag":"critical"}));
+    assert_eq!(deleted["removed_from"], 2);
+    assert_eq!(s.doc.parameter_tags.get("servo.width"), &["Mechanical"]);
+    assert_eq!(s.evaluations, 0);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.parameter_tags.get("servo.width"), &["Critical", "Mechanical"]);
+    assert_eq!(s.evaluations, 0);
+
+    // Sibling group reordering updates display order with zero rebuilds and refuses cross-parent moves.
+    let next_before = s.doc.next_id;
+    let reordered = run(&mut s, "parameters.group.reorder", json!({"group": mount, "before": servo}));
+    assert_eq!(reordered["order"], json!([mount, servo, pcb]));
+    assert_eq!(s.doc.next_id, next_before, "reordering allocates zero IDs");
+    assert_eq!(s.evaluations, 0);
+    err(&mut s, "parameters.group.reorder", json!({"group": sub, "before": pcb}));
+    run(&mut s, "edit.undo", json!({}));
+    let roots: Vec<u64> = s.doc.user_parameter_groups.groups().iter().filter(|g| g.parent.is_none()).map(|g| g.id).collect();
+    assert_eq!(roots, vec![servo, pcb, mount]);
+    assert_eq!(s.evaluations, 0);
+    assert!(rel(volume(&mut s), expected_volume) < 1e-9);
+
+    // Structured JSON and CSV round-trips preserve Global Tags and sibling group order.
+    run(&mut s, "parameters.group.reorder", json!({"group": pcb, "before": servo}));
+    let exported = run(&mut s, "parameters.export", json!({"format":"json","structured":true}))["text"].as_str().unwrap().to_owned();
+    let mut fresh = Session::default();
+    run(&mut fresh, "parameters.import", json!({"text":exported}));
+    assert_eq!(fresh.doc.parameter_tags, s.doc.parameter_tags);
+    let fresh_roots: Vec<&str> = fresh.doc.user_parameter_groups.groups().iter().filter(|g| g.parent.is_none()).map(|g| g.name.as_str()).collect();
+    assert_eq!(fresh_roots, vec!["pcb", "servo", "mount"]);
+
+    // Save/reopen `.sc` container preserves tags.
+    let bytes = solidcraft_io::write_design_container(&s.doc).unwrap();
+    let reopened = solidcraft_io::read_design(&bytes).unwrap();
+    assert_eq!(reopened.parameter_tags, s.doc.parameter_tags);
+}

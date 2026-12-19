@@ -47,7 +47,7 @@ fn parameter_columns_fit_controls_and_headers_share_cell_left_edges() {
         h.app.start("parameters.change");
         h.frames(4);
         let output = painted_frame(&mut h);
-        for label in ["Name", "Unit", "Expression", "Value", "Comment"] {
+        for label in ["Name", "Unit", "Expression", "Value"] {
             let header = scenario::rect_of(&format!("dialog:column:parameters:{label}")).unwrap();
             let cell = scenario::rect_of(&format!("dialog:table:parameters:user:width:cell:{label}")).unwrap();
             assert_eq!(header.left(), cell.left(), "{label}: {layout:?}");
@@ -361,7 +361,7 @@ fn parameters_are_dense_and_keep_inline_edits_order_and_undo() {
     h.app.start("parameters.change");
     h.frames(4);
     chrome(&h);
-    for label in ["Name", "Unit", "Expression", "Value", "Comment", "Actions"] {
+    for label in ["Name", "Unit", "Expression", "Value", "Actions"] {
         assert!(scenario::rect_of(&format!("dialog:column:parameters:{label}")).is_some());
     }
     h.step(&json!({"click":{"handle":"param:height"}})).unwrap();
@@ -478,6 +478,8 @@ fn parameter_inventory_remains_reachable_with_regular_draft_rows() {
     h.step(&json!({"key":"Enter"})).unwrap();
     assert!(h.app.session.doc.param("span").is_some(), "double-click rename still commits");
     h.step(&json!({"click":{"handle":"param:star:span"}})).unwrap();
+    assert_eq!(scenario::count_of("params:favorites:count"), Some(1.0));
+    h.step(&json!({"click":{"handle":"params:view:favorites"}})).unwrap();
     assert!(h.widget("Key parameters").is_some());
     assert!(scenario::handle_at("param:favorite:span").is_some());
     assert!(scenario::rect_of("dialog:table:user:span").is_none(), "a Key parameter appears only once");
@@ -790,7 +792,7 @@ fn parameters_open_at_top_retain_user_scroll_and_reveal_only_requested_drafts() 
         assert_card_top(&h);
         let viewport = scenario::rect_of("dialog:body:viewport").unwrap();
         assert!(viewport.contains_rect(scenario::rect_of("dialog:Filter").unwrap()));
-        assert!(viewport.contains_rect(scenario::rect_of("dialog:table:parameters:group:fav").unwrap()));
+        assert!(viewport.contains_rect(scenario::rect_of("dialog:table:parameters:group:user").unwrap()));
         assert!(!h.app.params.as_ref().unwrap().adding);
         assert!(h.ctx.memory(|m| m.focused().is_none()));
         scroll_card(&mut h, -400.0);

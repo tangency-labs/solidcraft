@@ -192,10 +192,11 @@ fn next_opened() -> u64 {
 }
 
 #[derive(Clone, Debug)]
-struct VariableOffer {
+pub(super) struct VariableOffer {
     name: String,
     definition: String,
     error: String,
+    confirmed: bool,
 }
 
 /// What on a drawing's sheet the inline editor's text belongs to.
@@ -1604,7 +1605,70 @@ fn variable_offer(app: &SolveApp, e: &Edit, error: &str) -> Option<VariableOffer
     if definition == e.expr {
         return None;
     }
-    Some(VariableOffer { name: name.to_string(), definition, error: error.to_string() })
+    Some(VariableOffer { name: name.to_string(), definition, error: error.to_string(), confirmed: false })
+}
+
+/// Confirm an offered variable: flat names and new drafts use the existing `name = expr`
+/// path, while an existing model/feature dimension cannot enter a namespace and instead
+/// creates a qualified user parameter and binds the dimension to it atomically.
+pub(super) fn accept_variable_offer(app: &SolveApp, e: &mut Edit, mut offer: VariableOffer) {
+    if e.draft.is_none() && offer.name.contains('.') && !app.session.doc.is_groupable_parameter(&e.param) {
+        offer.confirmed = true;
+        e.create_variable = Some(offer);
+    } else {
+        e.expr = offer.definition;
+    }
+    e.owned = true;
+    e.typed = true;
+}
+
+/// Create a qualified user parameter from an existing dimension's current value and point
+/// that dimension at the new user parameter in a single undo step.
+fn create_qualified_variable(app: &mut SolveApp, e: &Edit, offer: &VariableOffer) -> Result<serde_json::Value, String> {
+    let (_, offered_rhs) = solidcraft_engine::doc::expr::definition(&offer.definition).ok_or_else(|| offer.error.clone())?;
+    let depth = app.session.undo.len();
+    let checkpoint = app.run("edit.checkpoint", json!({}))?["checkpoint"].clone();
+    let result = (|| {
+        if let Some(changes) = window::parameter_changes(&app.session.doc, &e.param, &e.expr, &e.params) {
+            app.run("parameters.change", json!({"changes": changes})).map_err(|err| shown_error("parameters.change", &err))?;
+        }
+        let (target_param, rhs) = if let Some(constraint) = &e.driven {
+            app.run("sketch.toggle_driven", json!({"constraint": constraint, "driven": false}))
+                .map_err(|err| shown_error("sketch.toggle_driven", &err))?;
+            let param = app
+                .session
+                .active_sketch
+                .and_then(|sketch| app.session.doc.sketch(sketch).ok()?.constraints.iter().find(|c| c.id == *constraint)?.param.clone())
+                .ok_or_else(|| "The dimension value is unavailable".to_string())?;
+            let rhs = app
+                .session
+                .doc
+                .param(&param)
+                .map(|p| {
+                    let length =
+                        solidcraft_engine::doc::expr::unit_info(&p.unit).is_some_and(|(k, _)| k == solidcraft_engine::doc::expr::Kind::Length);
+                    if length { crate::length_input::stored(&app.session.doc, &p.expr) } else { p.expr.clone() }
+                })
+                .unwrap_or_else(|| offered_rhs.to_string());
+            (param, rhs)
+        } else {
+            (e.param.clone(), offered_rhs.to_string())
+        };
+        let unit = app.session.doc.param(&target_param).map(|p| p.unit.clone());
+        let mut add = json!({"name": offer.name, "expression": rhs});
+        if let Some(unit) = unit {
+            add["unit"] = json!(unit);
+        }
+        app.run("parameters.add", add).map_err(|err| shown_error("parameters.add", &err))?;
+        change_value(app, &target_param, &offer.name)?;
+        Ok(json!({"defined": offer.name}))
+    })();
+    let forget = result.is_ok();
+    let _ = app.run("edit.restore_checkpoint", json!({"checkpoint": checkpoint, "forget": forget}));
+    if forget {
+        app.session.undo.truncate(depth + 1);
+    }
+    result
 }
 
 /// Same explicit action for the inline and floating window editors.
@@ -2905,9 +2969,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         && !escaped
                         && let Some(offer) = e.create_variable.take()
                     {
-                        e.expr = offer.definition;
-                        e.owned = true;
-                        e.typed = true;
+                        accept_variable_offer(app, &mut e, offer);
                         done = Some(true);
                     }
                 });
@@ -2995,7 +3057,9 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
         Some(true) => {
             // Only confirming Create variable after a refusal substitutes a definition.
             let submitted = e.expr.clone();
-            let result = if let Some(target) = e.sheet.clone() {
+            let result = if let Some(offer) = e.create_variable.take().filter(|o| o.confirmed) {
+                create_qualified_variable(app, &e, &offer)
+            } else if let Some(target) = e.sheet.clone() {
                 change_sheet_text(app, target, &e.expr)
             } else if let Some(draft) = &e.draft {
                 if draft.valid(app) {
@@ -3381,6 +3445,45 @@ mod tests {
         assert!(h.app.session.doc.param("d1").is_none());
         assert_eq!(h.app.session.doc.param("plateWidth").unwrap().expr, "30 mm");
         assert_eq!(h.app.session.undo.len(), before + 1);
+    }
+
+    #[test]
+    fn second_enter_confirms_qualified_create_variable_for_an_existing_dimension() {
+        cancel();
+        let mut h = crate::scenario::Harness::new();
+        let ns = h.app.run("parameters.group.create", json!({"name":"servo","namespace":true})).unwrap()["group"]["id"].as_u64().unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[0,0],[30,0]]})).unwrap();
+        h.app.run("sketch.dimension", json!({"entities":["l1"],"value":"30 mm"})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.settle();
+        let before = h.app.session.undo.len();
+        edit_param(&h.app, "d1");
+        h.settle();
+        h.step(&json!({"text":"servo.depth"})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.settle();
+        assert!(editing());
+        assert!(crate::scenario::rect_of("dim:create_variable").is_some());
+        assert!(h.app.session.doc.param("servo.depth").is_none());
+        assert_eq!(h.app.session.undo.len(), before);
+
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.settle();
+        assert!(!editing(), "{:?}", h.app.status);
+        let user = h.app.session.doc.param("servo.depth").expect("qualified user parameter created");
+        assert!(!user.model);
+        assert_eq!(user.expr, "30 mm");
+        assert_eq!(h.app.session.doc.user_parameter_groups.membership("servo.depth"), Some(ns));
+        let dim = h.app.session.doc.param("d1").expect("existing model dimension preserved");
+        assert!(dim.model);
+        assert_eq!(dim.expr, "servo.depth");
+        assert_eq!(h.app.session.doc.user_parameter_groups.membership("d1"), None);
+        assert_eq!(h.app.session.undo.len(), before + 1);
+
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert!(h.app.session.doc.param("servo.depth").is_none());
+        assert_eq!(h.app.session.doc.param("d1").unwrap().expr, "30 mm");
     }
 
     #[test]

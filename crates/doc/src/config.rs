@@ -421,10 +421,30 @@ impl Document {
         }
     }
 
+    /// Normalize a configuration text cell so an unquoted literal that looks like a dotted
+    /// words formula stays literal even if a matching namespace is created or renamed later.
+    pub fn normalize_config_text_cell(&self, value: &str) -> Result<String> {
+        if !self.builds_text(value) && crate::text_params::is_built(value) {
+            let quoted = crate::text_params::exported(&crate::text_params::unquote(value), false);
+            if quoted.len() > 4096 {
+                return Err(DocError::Invalid("configuration value too long".into()));
+            }
+            return Ok(quoted);
+        }
+        Ok(value.to_string())
+    }
+
     /// Add a row to the configuration table, with an id of its own; at most [`MAX_ROWS`] rows.
-    pub fn add_configuration_row(&mut self, name: String, cells: Vec<String>) -> Result<u64> {
+    pub fn add_configuration_row(&mut self, name: String, mut cells: Vec<String>) -> Result<u64> {
         if self.configs.rows.len() >= MAX_ROWS {
             return Err(DocError::Invalid("too many rows".into()));
+        }
+        for (column, cell) in self.configs.columns.iter().zip(&mut cells) {
+            if let Column::Param(param) = column
+                && self.text_param(param).is_some()
+            {
+                *cell = self.normalize_config_text_cell(cell)?;
+            }
         }
         let in_use: BTreeSet<_> = self.configs.row_identities.values().copied().collect();
         let id = self.allocate_id()?;

@@ -79,6 +79,7 @@ fn same(a: &mut Session, b: &mut Session) {
     assert_eq!(a.doc.marker, b.doc.marker, "marker");
     assert_eq!(a.doc.favorites, b.doc.favorites, "favourites");
     assert_eq!(a.doc.param_comments, b.doc.param_comments, "comments");
+    assert_eq!(a.doc.parameter_tags, b.doc.parameter_tags, "tags");
     assert_eq!(a.doc.materials, b.doc.materials, "materials");
     assert_eq!(a.doc.user_materials, b.doc.user_materials, "user materials");
     assert_eq!(errors(a), errors(b), "feature results");
@@ -182,6 +183,39 @@ fn late_namespace_replay_preserves_component_and_standard_part_allocations() {
         same(&mut s, &mut t);
         assert_eq!(s.doc.user_parameter_groups, t.doc.user_parameter_groups);
     }
+}
+
+#[test]
+fn late_namespace_staging_alias_fits_at_the_expression_limit_when_p0_is_taken() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name":"_p0","expression":"1 mm"}));
+    plate(&mut s);
+    run(&mut s, "component.create", json!({"name":"Bracket","activate":false,"grounded":false}));
+    run(&mut s, "parameters.group.create", json!({"name":"q","namespace":true}));
+    run(&mut s, "parameters.rename", json!({"name":"w","new_name":"q.w"}));
+    let padded = format!("q.w{}+ 0 mm", " ".repeat(4096 - "q.w".len() - "+ 0 mm".len()));
+    assert_eq!(padded.len(), 4096);
+    run(&mut s, "parameters.add", json!({"name":"span","expression":padded}));
+    let sc = script(&mut s);
+    let mut t = replay(&sc);
+    same(&mut s, &mut t);
+    assert_eq!(s.doc.user_parameter_groups, t.doc.user_parameter_groups);
+    assert_eq!(t.doc.param("span").unwrap().expr, padded);
+}
+
+#[test]
+fn moved_child_namespace_predating_its_parent_preserves_standard_part_replay() {
+    let mut s = Session::default();
+    let child = run(&mut s, "parameters.group.create", json!({"name":"child","namespace":true}))["group"]["id"].as_u64().unwrap();
+    run(&mut s, "parameters.add", json!({"name":"child.w","expression":"5 mm"}));
+    run(&mut s, "parts.insert", json!({"family":"socket_head_cap_screw","size":"M6","length":20,"point":[60,10,5]}));
+    let parent = run(&mut s, "parameters.group.create", json!({"name":"parent","namespace":true}))["group"]["id"].as_u64().unwrap();
+    run(&mut s, "parameters.group.rename", json!({"group":child,"name":"child","parent":parent}));
+    let sc = script(&mut s);
+    let mut t = replay(&sc);
+    same(&mut s, &mut t);
+    assert_eq!(s.doc.user_parameter_groups, t.doc.user_parameter_groups);
+    assert_eq!(t.doc.param("parent.child.w").unwrap().expr, "5 mm");
 }
 
 #[test]

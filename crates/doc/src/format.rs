@@ -1175,6 +1175,7 @@ fn finish_decode(
     // Fill in what older designs (and hand-edited files) may lack; a no-op otherwise.
     normalise(&mut d, unit_words)?;
     d.recover_unit_word_params(recovered)?;
+    d.validate_parameter_tags();
     for drawing in &drawings {
         d.load_warnings.extend(drawing.load_warnings.iter().cloned());
     }
@@ -2095,6 +2096,27 @@ mod tests {
             file[UNIT_WORD_PARAMS] = damaged;
             let error = read(&file.to_string()).unwrap_err().to_string();
             assert!(error.contains("`unit_word_params` is not a short list"), "{error}");
+        }
+    }
+
+    #[test]
+    fn namespace_migration_preserves_fraction_separators_at_the_byte_limit() {
+        for (sep, inches) in [(" ", 2.125), ("\t", 2.125), ("\n", 0.25), (" \r\n ", 0.25)] {
+            let mut file: Value = serde_json::from_str(&Document::new("Old").to_json()).unwrap();
+            file["format"] = Value::from("solidcraft/69");
+            file.as_object_mut().unwrap().remove("format_pending");
+            let prefix = format!("2{sep}1/8 in +");
+            let expr = format!("{prefix}{}g", " ".repeat(4095 - prefix.len()));
+            file["params"] = serde_json::json!([
+                {"name":"g", "expr":"1 mm", "unit":"mm"},
+                {"name":"total", "expr":expr, "unit":"mm"}
+            ]);
+            let opened = read(&file.to_string()).unwrap();
+            let expected = inches * 25.4 + 1.0;
+            for doc in [&opened, &read(&opened.to_json()).unwrap()] {
+                let total = doc.param_values().0["total"].v;
+                assert!((total - expected).abs() < 1e-9, "{sep:?} gave {total} instead of {expected}");
+            }
         }
     }
 

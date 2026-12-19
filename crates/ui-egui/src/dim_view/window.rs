@@ -493,16 +493,22 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     None
                 };
                 answer = answer.or(field);
-                if create && let Some(offer) = e.create_variable.take() {
-                    e.expr = offer.definition;
-                    e.owned = true;
-                    e.typed = true;
-                    answer = Some(true);
-                }
                 // Esc with the view's menu open over the placement closes only the menu.
                 if !super::MENU_OVER_PLACEMENT.get() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                     answer = Some(false);
                     escaped = true;
+                }
+                let fresh_enter = r.lost_focus()
+                    && enter
+                    && ui.input(|i| {
+                        i.events.iter().any(|ev| matches!(ev, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }))
+                    });
+                if (create || fresh_enter)
+                    && !escaped
+                    && let Some(offer) = e.create_variable.take()
+                {
+                    super::accept_variable_offer(app, e, offer);
+                    answer = Some(true);
                 }
             });
         });

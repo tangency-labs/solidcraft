@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Only the final definition contributes expression dependencies. Duplicate definitions
 /// still apply in input order so that the last write and inherited metadata win.
-pub(super) fn order(rows: &[(&str, &str, bool)], references: impl Fn(&str) -> Vec<String>) -> Option<Vec<usize>> {
+pub(crate) fn order(rows: &[(&str, &str, bool)], references: impl Fn(&str) -> Vec<String>) -> Option<Vec<usize>> {
     let mut last = BTreeMap::new();
     let mut previous = vec![None; rows.len()];
     for (index, (name, _, _)) in rows.iter().enumerate() {

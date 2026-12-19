@@ -487,8 +487,9 @@ impl ConfigRule {
     }
 
     pub(crate) fn rename_parameters<'a>(&mut self, lookup: &dyn Fn(&str) -> Option<&'a str>, rewrite: &dyn Fn(&str) -> String) -> Result<()> {
+        let mut candidate = self.clone();
         let mut err = None;
-        self.visit_parameters(&mut |text, expression| {
+        candidate.visit_parameters(&mut |text, expression| {
             if err.is_some() {
                 return;
             }
@@ -503,7 +504,11 @@ impl ConfigRule {
                 *text = new.to_string();
             }
         });
-        err.map_or(Ok(()), Err)
+        if let Some(err) = err {
+            return Err(err);
+        }
+        *self = candidate;
+        Ok(())
     }
     pub(super) fn clone_for_targets(&self, maps: &super::ConfigCloneMaps) -> Option<Self> {
         let mapped = match &self.effect {
@@ -731,6 +736,22 @@ mod tests {
         doc.change_params_atomic(&[("width".into(), "30 mm".into())]).unwrap();
         assert!(doc.check_edit_limits().is_ok());
     }
+    #[test]
+    fn namespace_rule_rename_rejects_overflow_without_changing_the_target() {
+        let mut r = rule(
+            "limit",
+            RuleCondition::Parameter {
+                parameter: "a.width".into(),
+                operator: RuleOperator::Gt,
+                expression: format!("a.width{}+1", " ".repeat(4087)),
+            },
+            RuleEffect::DriveParameter { parameter: "depth".into(), expression: "a.width".into() },
+        );
+        let original = r.clone();
+        assert!(r.rename_parameter("a.width", "aa.width", crate::expr::rename_reference).is_err());
+        assert_eq!(r, original);
+    }
+
     #[test]
     fn rule_references_follow_rename_and_prevent_delete() {
         let mut doc = design();

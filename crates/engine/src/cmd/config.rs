@@ -536,6 +536,9 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
                 })
                 .ok_or_else(|| bad(cmd, format!("`{k}` is not a column (config.column adds one)")))?;
             match s.doc.configs.columns.get(col) {
+                Some(Column::Param(param)) if s.doc.text_param(param).is_some() => {
+                    text = s.doc.normalize_config_text_cell(&text).map_err(|e| bad(cmd, e.to_string()))?;
+                }
                 Some(Column::Material(_)) => {
                     text = s.doc.material_cell(&text).map_err(|e| bad(cmd, e.to_string()))?.unwrap_or_else(|| DEFAULT_MATERIAL.into());
                 }

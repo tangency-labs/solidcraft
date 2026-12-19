@@ -303,22 +303,6 @@ impl SolveApp {
         });
     }
 
-    pub(crate) fn pick_open_command(&mut self, command: &str, params: Value, extensions: &[&str]) {
-        let command = command.to_string();
-        self.pick_open_for(extensions, move |app, path| {
-            if let Some(path) = path {
-                let mut params = params;
-                params["path"] = json!(path);
-                let result = app.run(&command, params);
-                if command == "parameters.import"
-                    && let Some(dialog) = app.params.as_mut()
-                {
-                    dialog.error = result.err();
-                }
-            }
-        });
-    }
-
     pub(crate) fn pick_save_command(&mut self, name: &str, extensions: &[&str], command: &str, params: Value) {
         let command = command.to_string();
         self.pick_save(name, extensions, move |app, path| {
