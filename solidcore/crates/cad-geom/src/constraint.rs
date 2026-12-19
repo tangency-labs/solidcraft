@@ -753,9 +753,93 @@ pub fn target_progress(
     movement > tolerance * tolerance && new_cost < old_cost
 }
 
+/// Whether every point moves to its target by one shared vector (`moves`: each point with its
+/// target), to `tolerance` (a length).
+#[must_use]
+pub fn one_translation(moves: &[([f64; 3], [f64; 3])], tolerance: f64) -> bool {
+    let shift = |(from, to): &([f64; 3], [f64; 3])| V::<f64>::of(*to) - V::<f64>::of(*from);
+    moves.first().is_none_or(|first| {
+        let d = shift(first);
+        moves.iter().all(|m| (shift(m) - d).len() <= tolerance)
+    })
+}
+
+/// Up to four of `points` that fix a rigid shape through each point's distances to them: the
+/// first, the one farthest from it, the one farthest from their line and the one farthest from
+/// their plane, each only where it lies more than `tolerance` off the ones before (a line's
+/// points give two, a flat shape's three). Indices into `points`.
+#[must_use]
+pub fn rigid_anchors(points: &[[f64; 3]], tolerance: f64) -> Vec<usize> {
+    let Some(&first) = points.first() else {
+        return Vec::new();
+    };
+    let o = V::<f64>::of(first);
+    let farthest = |score: &dyn Fn(V<f64>) -> f64| {
+        points
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (score(V::of(*p) - o), i, *p))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .filter(|(d, _, _)| *d > tolerance)
+    };
+    let mut out = vec![0];
+    let Some((d, a, pa)) = farthest(&|q| q.len()) else {
+        return out;
+    };
+    out.push(a);
+    let u = (V::<f64>::of(pa) - o).scale(1.0 / d);
+    let Some((_, b, pb)) = farthest(&|q| (q - u.scale(q.dot(u))).len()) else {
+        return out;
+    };
+    out.push(b);
+    let n = u.cross(V::<f64>::of(pb) - o);
+    let n = n.scale(1.0 / n.len());
+    if let Some((_, c, _)) = farthest(&|q| q.dot(n).abs()) {
+        out.push(c);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rigid_anchors_take_as_many_points_as_the_shape_spans() {
+        let line = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [4.0, 0.0, 0.0]];
+        assert_eq!(rigid_anchors(&line, 1e-9), vec![0, 2]);
+        let flat = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [2.0, 1.0, 0.0],
+        ];
+        assert_eq!(rigid_anchors(&flat, 1e-9), vec![0, 1, 2]);
+        let solid = [
+            [0.0, 0.0, 0.0],
+            [4.0, 0.0, 0.0],
+            [1.0, 2.0, 0.0],
+            [1.0, 1.0, 3.0],
+        ];
+        assert_eq!(rigid_anchors(&solid, 1e-9), vec![0, 1, 2, 3]);
+        assert_eq!(rigid_anchors(&[[1.0, 1.0, 1.0]; 3], 1e-9), vec![0]);
+        assert!(rigid_anchors(&[], 1e-9).is_empty());
+    }
+
+    #[test]
+    fn one_translation_needs_the_same_shift_for_every_point() {
+        let moved = [
+            ([0.0, 0.0, 0.0], [3.0, 4.0, 2.0]),
+            ([0.0, 10.0, 0.0], [3.0, 14.0, 2.0]),
+        ];
+        assert!(one_translation(&moved, 1e-9));
+        let turned = [
+            ([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
+            ([0.0, 10.0, 0.0], [-10.0, 0.0, 0.0]),
+        ];
+        assert!(!one_translation(&turned, 1e-9));
+        assert!(one_translation(&[], 1e-9));
+    }
 
     #[test]
     fn target_progress_accepts_partial_motion_but_rejects_stationary_or_worse_poses() {

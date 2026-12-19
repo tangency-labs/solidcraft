@@ -1716,18 +1716,19 @@ fn edit_drawn(
 
 /// Apply simultaneous fit/control point moves with the same constraints as sketch Move/Copy.
 /// The caller resolves coordinates, and keeps any carried exact records in sync with their points.
+///
+/// The selection moves as one rigid piece: a translation stays a translation and a turn keeps
+/// every length, and where the 3D constraints allow only part of the motion (a line held
+/// perpendicular to another loses the turn that would tilt it) it moves as far as they allow.
+/// A translation of a selection with a fixed point is refused by name, since no part of a
+/// translation can leave that point where it is.
 pub(super) fn move_drawn_points_checked(sk: &mut solidcraft_sketch::Sketch, cmd: &str, moves: &[(String, usize, Vec3)]) -> Result<usize> {
-    if let Some((wire, index, _)) = moves.iter().find(|(w, i, _)| sk.wire_point_fixed(&WirePoint { wire: w.clone(), index: *i })) {
+    if sk.drawn_move_is_translation(moves)
+        && let Some((wire, index, _)) = moves.iter().find(|(w, i, _)| sk.wire_point_fixed(&WirePoint { wire: w.clone(), index: *i }))
+    {
         return Err(bad(cmd, format!("`{wire}` point {index} is fixed, or joined to a fixed point (unfix it to move it)")));
     }
-    let held_before = sk.wire_constraints_holding();
-    sk.move_drawn_points(moves)?;
-    if !held_before.is_empty() {
-        let held_after = sk.wire_constraints_holding();
-        if held_before.iter().any(|id| !held_after.contains(id)) {
-            return Err(bad(cmd, "the sketch's 3D constraints cannot hold the moved points there"));
-        }
-    }
+    sk.move_drawn_points_towards(moves)?;
     Ok(moves.len())
 }
 

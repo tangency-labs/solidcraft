@@ -2177,20 +2177,13 @@ fn move_drawn_line_along_itself_by_its_length() {
 }
 
 #[test]
-fn move_drawn_curve_with_a_fixed_point_moves_only_its_free_end() {
+fn move_drawn_curve_with_a_fixed_point_is_refused() {
     let (mut s, _, _, _) = second_frame();
-    let sketch = s.active_sketch.unwrap();
     let line = run(&mut s, "sketch.line3d", json!({"points":[[10,30,40],[10,30,50]]}))["curves"][0].as_str().unwrap().to_string();
     run(&mut s, "sketch.constraint.fix", json!({"entity": format!("{line}.start")}));
     let before = s.doc.to_json();
-    run(&mut s, "sketch.move", json!({"entities":[line],"translate":[3,0]}));
-    let world = s.world_state().unwrap();
-    let wire = world.sketch(sketch).unwrap().sketch.wires.iter().find(|w| w.id == line).unwrap();
-    // The active frame maps local +X to world +Y. Only the free end can
-    // reach its target; fixing the start does not constrain the end.
-    near(wire.fit[0], Vec3::new(10.0, 30.0, 40.0));
-    near(wire.fit[1], Vec3::new(10.0, 33.0, 50.0));
-    run(&mut s, "edit.undo", json!({}));
+    let e = s.execute("sketch.move", &json!({"entities":[line],"translate":[3,0]})).unwrap_err().to_string();
+    assert!(e.contains("fixed"), "{e}");
     assert_eq!(s.doc.to_json(), before);
 }
 
@@ -3056,6 +3049,8 @@ fn move_copy_3d_perpendicular_uses_free_directions() {
     assert!(direction.dot(Vec3::new(1.0, 0.0, 0.0)).abs() / direction.len() < 1e-6);
     assert!(after.fit.iter().zip(&before.fit).any(|(a, b)| (a.y - b.y).abs() > 1e-6));
     assert!(after.fit.iter().zip(&before.fit).all(|(a, b)| (a.z - b.z - 2.0).abs() < 1e-6));
+    // The line moves as one piece: it keeps its 10 mm.
+    assert!((direction.len() - 10.0).abs() < 1e-6, "length {}", direction.len());
 }
 
 #[test]
@@ -3071,17 +3066,33 @@ fn move_copy_3d_fully_fixed_line_stays_fixed() {
     assert_eq!(stored_wire(&s, sketch, &line).fit.len(), 2);
 }
 
+/// A translation cannot leave a fixed start where it is, so it is refused by name rather than
+/// stretching the line to its free end's target.
 #[test]
-fn move_copy_3d_line_with_fixed_start_moves_free_end() {
+fn move_copy_3d_translating_a_line_with_a_fixed_start_is_refused() {
+    let (mut s, sketch) = plane_3d_sketch();
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[20,0,5],[20,10,5]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.fix", json!({"entity":format!("{line}.start")}));
+    let before = s.doc.to_json();
+    let error = s.execute("sketch.move", &json!({"entities":[line],"translate":[3,4],"z":2})).unwrap_err();
+    assert!(error.to_string().contains("fixed"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(stored_wire(&s, sketch, &line).fit.len(), 2);
+}
+
+/// A turn is the motion a fixed end allows: the line turns about its fixed start and keeps its
+/// length, its free end moving.
+#[test]
+fn move_copy_3d_turning_a_line_with_a_fixed_start_turns_it_about_that_start() {
     let (mut s, sketch) = plane_3d_sketch();
     let line = run(&mut s, "sketch.line3d", json!({"points":[[20,0,5],[20,10,5]]}))["curves"][0].as_str().unwrap().to_string();
     run(&mut s, "sketch.constraint.fix", json!({"entity":format!("{line}.start")}));
     let before = stored_wire(&s, sketch, &line);
-    run(&mut s, "sketch.move", json!({"entities":[line],"translate":[3,4],"z":2}));
+    run(&mut s, "sketch.move", json!({"entities":[line],"angle":30}));
     let after = stored_wire(&s, sketch, &line);
-    // The start stays pinned; the free end reaches its translated target.
-    assert!((after.fit[0] - before.fit[0]).len() < 1e-6);
-    assert!((after.fit[1] - before.fit[1] - Vec3::new(3.0, 4.0, 2.0)).len() < 1e-6);
+    assert!((after.fit[0] - before.fit[0]).len() < 1e-6, "the fixed start stays: {:?}", after.fit[0]);
+    assert!(((after.fit[1] - after.fit[0]).len() - 10.0).abs() < 1e-6, "the line keeps its length");
+    assert!((after.fit[1] - before.fit[1]).len() > 1e-3, "the free end turns: {:?}", after.fit[1]);
 }
 
 /// #31004: a point of a drawn 3D curve is named with `@` as with `.`, and one out of range gets
