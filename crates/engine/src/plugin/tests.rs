@@ -1341,7 +1341,7 @@ fn read_only_grant_refuses_step_split_to_files() {
     ] {
         let refused = host.run_command("file.insert_step", &split);
         assert!(
-            matches!(&refused, Err(HostError::CommandFailed { reason, .. }) if reason.contains(&format!("needs write access to {input_shown}"))),
+            matches!(&refused, Err(HostError::PermissionDenied { permission }) if permission.contains(&format!("needs write access to {input_shown}"))),
             "{split}: {refused:?}"
         );
     }
@@ -2066,7 +2066,8 @@ mod native {
             std::fs::write(f.0.join("sample/plugin.json"), outer.to_string()).unwrap();
             f.install(&mut s, json!({}));
             let package = f.0.join("inner.zip");
-            let bytes = solidcraft_io::safe_zip::write(&[("plugin.json", &serde_json::to_vec(&inner).unwrap()), ("plugin.wasm", &file_component(true))]);
+            let bytes =
+                solidcraft_io::safe_zip::write(&[("plugin.json", &serde_json::to_vec(&inner).unwrap()), ("plugin.wasm", &file_component(true))]);
             std::fs::write(&package, bytes.unwrap()).unwrap();
             s.execute("plugin.install", &json!({"path":package,"replace":true,"approve":approve})).unwrap();
             let installed = s.plugin_state.packages["inner"].clone();
@@ -2074,14 +2075,18 @@ mod native {
             // The caller ignores what its plugin.run returns and makes its box.
             let args = json!({"path":installed,"approval":approval,"entry":"make","named":true}).to_string();
             let call = format!("i32.const 2048 i32.const 10 i32.const 2560 i32.const {} i32.const 0 call $run", args.len());
-            let segments = format!("(data (i32.const 2048) \"plugin.run\") (data (i32.const 2560) \"{}\")", args.replace('\\', r"\5c").replace('"', r"\22"));
+            let segments =
+                format!("(data (i32.const 2048) \"plugin.run\") (data (i32.const 2560) \"{}\")", args.replace('\\', r"\5c").replace('"', r"\22"));
             let source = component_template()
                 .replace("      call $box\n      call $box\n", &format!("      {call}\n      call $box\n"))
                 .replace("(data (;2;) (i32.const 2048) \"file.export\")", &segments);
             std::fs::write(f.0.join("sample/plugin.wasm"), wat::parse_str(source).unwrap()).unwrap();
             f.install(&mut s, json!({"command_groups":["plugin"]}));
             let error = f.run(&mut s).unwrap_err();
-            assert!(matches!(error.host_error(), Some(HostError::PermissionDenied { permission }) if permission.contains(refusal)), "{refusal}: {error}");
+            assert!(
+                matches!(error.host_error(), Some(HostError::PermissionDenied { permission }) if permission.contains(refusal)),
+                "{refusal}: {error}"
+            );
             assert!(s.doc.features.is_empty(), "{refusal}: the caller's box was not kept");
             assert!(!f.0.join("secret.txt").exists(), "{refusal}");
         }
