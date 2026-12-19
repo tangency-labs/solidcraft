@@ -262,6 +262,7 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     let matches = |side: &Side, name: &str| match side {
         Side::Body(n) => n == name || (use_envelopes && envelopes.standing_in(n) == name),
         Side::Occurrence(o) => path_of(name).contains(o),
+        Side::GoneBody(_) => false,
     };
     let left_out = |i: usize, j: usize| {
         let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else { return false };
@@ -1225,13 +1226,9 @@ fn run_here(jobs: &[Job], masses: &[MassSlot], deadline: web_time::Instant) -> V
 #[path = "interference_tests.rs"]
 mod tests;
 
-/// One side of an `exclude_pairs` pair: a body by its world name, or every body under an
-/// occurrence.
-#[derive(Clone, Debug, PartialEq)]
-enum Side {
-    Body(String),
-    Occurrence(u64),
-}
+/// One side of an `exclude_pairs` pair or a saved intended contact: a body by its world name, or
+/// every body under an occurrence.
+use solidcraft_doc::motion::ContactSide as Side;
 
 /// Most pairs `exclude_pairs` may list.
 const MAX_EXCLUDED: usize = 10_000;
@@ -1274,8 +1271,84 @@ struct Intents<'a> {
     st: &'a solidcraft_doc::ModelState,
     threads: super::thread_engagement::ThreadIndex<'a>,
     combines: Vec<(&'a str, Vec<&'a str>)>,
-    declared: &'a [DeclaredOverlap],
+    declared: Declared<'a>,
+}
+
+/// The pairs declared intended: for this session (`exclude_pairs` with a reason), and saved in
+/// the design (`assembly.intended_contact.add`, #32248). A pair declared for the session counts
+/// over the same pair saved.
+///
+/// Both are indexed by their pair of sides, so a lookup costs a few hash probes (a body's own
+/// side and one per occurrence it is placed through) however many pairs are declared: a check
+/// can ask for a great many pairs (#32248 review).
+pub(super) struct Declared<'a> {
+    /// The session's pairs with a reason, by both orders of their sides: the reason and the
+    /// declaration's place in the list (a later one counts first).
+    session: HashMap<(Side, Side), (usize, &'a str)>,
+    /// The saved pairs, by both orders of their sides: the first saved counts.
+    saved: HashMap<(Side, Side), (usize, &'a solidcraft_doc::motion::IntendedContact)>,
     paths: HashMap<String, Vec<u64>>,
+}
+
+/// Why a pair of bodies is intended.
+pub(super) struct Declaration<'a> {
+    /// The reason that counts: the session's when the pair is declared for the session.
+    pub reason: &'a str,
+    /// The saved contact that covers the pair, whether or not the session declares it too.
+    pub saved: Option<&'a solidcraft_doc::motion::IntendedContact>,
+    /// Declared for this session (`exclude_pairs` with a reason), whose reason counts first.
+    pub session: bool,
+}
+
+impl<'a> Declared<'a> {
+    pub(super) fn new(s: &'a Session) -> Self {
+        let (declared, contacts) = (s.declared_overlaps.as_slice(), s.doc.assembly.intended_contacts.as_slice());
+        let by_occurrence = |a: &Side, b: &Side| matches!((a, b), (Side::Occurrence(_), _) | (_, Side::Occurrence(_)));
+        // Where each body sits, only for a pair declared by occurrence.
+        let paths = if declared.iter().any(|d| by_occurrence(&d.a, &d.b)) || contacts.iter().any(|c| by_occurrence(&c.a, &c.b)) {
+            s.doc.body_frames(&s.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect()
+        } else {
+            HashMap::new()
+        };
+        let mut session = HashMap::new();
+        for (i, d) in declared.iter().enumerate() {
+            if let Some(reason) = d.reason.as_deref() {
+                session.insert((d.a.clone(), d.b.clone()), (i, reason));
+                session.insert((d.b.clone(), d.a.clone()), (i, reason));
+            }
+        }
+        let mut saved = HashMap::new();
+        for (i, c) in contacts.iter().enumerate() {
+            saved.entry((c.a.clone(), c.b.clone())).or_insert((i, c));
+            saved.entry((c.b.clone(), c.a.clone())).or_insert((i, c));
+        }
+        Declared { session, saved, paths }
+    }
+
+    /// The sides that mean the body named `name`: the body itself and each occurrence it is
+    /// placed through.
+    fn sides_of(&self, name: &str) -> Vec<Side> {
+        std::iter::once(Side::Body(name.to_string())).chain(self.paths.get(name).into_iter().flatten().map(|o| Side::Occurrence(*o))).collect()
+    }
+
+    /// The reason the pair of bodies `a` and `b` was declared intended with; `None`: it was not.
+    pub(super) fn reason(&self, a: &str, b: &str) -> Option<&'a str> {
+        self.declaration(a, b).map(|d| d.reason)
+    }
+
+    /// Why the pair of bodies `a` and `b` was declared intended, and the saved contact that
+    /// covers it; `None`: it was not declared.
+    pub(super) fn declaration(&self, a: &str, b: &str) -> Option<Declaration<'a>> {
+        if self.session.is_empty() && self.saved.is_empty() {
+            return None;
+        }
+        let (sa, sb) = (self.sides_of(a), self.sides_of(b));
+        let pairs = || sa.iter().flat_map(|x| sb.iter().map(move |y| (x.clone(), y.clone())));
+        let session = pairs().filter_map(|k| self.session.get(&k)).max_by_key(|(i, _)| *i).map(|&(_, reason)| reason);
+        let saved = pairs().filter_map(|k| self.saved.get(&k)).min_by_key(|(i, _)| *i).map(|&(_, c)| c);
+        let reason = session.or_else(|| saved.map(|c| c.reason.as_str()))?;
+        Some(Declaration { reason, saved, session: session.is_some() })
+    }
 }
 
 impl<'a> Intents<'a> {
@@ -1292,32 +1365,12 @@ impl<'a> Intents<'a> {
                 _ => None,
             })
             .collect();
-        let declared = s.declared_overlaps.as_slice();
-        // Where each body sits, only for a pair declared by occurrence.
-        let paths = if declared.iter().any(|d| matches!((&d.a, &d.b), (Side::Occurrence(_), _) | (_, Side::Occurrence(_)))) {
-            s.doc.body_frames(&s.model.state()).into_iter().map(|(name, _, path, _)| (name, path)).collect()
-        } else {
-            HashMap::new()
-        };
-        Intents { st, threads: super::thread_engagement::ThreadIndex::new(st), combines, declared, paths }
-    }
-
-    /// The reason given when the pair was declared intended.
-    fn declared(&self, a: &str, b: &str) -> Option<&str> {
-        let matches = |side: &Side, name: &str| match side {
-            Side::Body(n) => n == name,
-            Side::Occurrence(o) => self.paths.get(name).is_some_and(|p| p.contains(o)),
-        };
-        self.declared
-            .iter()
-            .rev()
-            .find(|d| (matches(&d.a, a) && matches(&d.b, b)) || (matches(&d.a, b) && matches(&d.b, a)))
-            .and_then(|d| d.reason.as_deref())
+        Intents { st, threads: super::thread_engagement::ThreadIndex::new(st), combines, declared: Declared::new(s) }
     }
 
     /// Why the overlap of `a` and `b` is meant to be there; `None`: it is not.
     fn why(&self, a: &str, b: &str) -> Option<String> {
-        if let Some(reason) = self.declared(a, b) {
+        if let Some(reason) = self.declared.reason(a, b) {
             return Some(format!("declared ({reason})"));
         }
         let na: [&str; 2] = [a, self.st.body(a).map_or(a, |x| x.definition_name())];
@@ -1339,6 +1392,20 @@ fn intent_text(why: Option<&str>) -> String {
     }
 }
 
+/// A side of a declared pair as given in `key`: a body's world name, or an occurrence's id or name.
+pub(super) fn side_of(s: &Session, st: &solidcraft_doc::ModelState, v: &Value, key: &str, cmd: &str) -> Result<Side> {
+    if let Some(n) = v.as_str()
+        && st.body(n).is_some()
+    {
+        return Ok(Side::Body(n.to_string()));
+    }
+    match super::joints::occurrence_id(s, Some(v), cmd) {
+        Ok(0) => Err(bad(cmd, "the root is not an occurrence")),
+        Ok(id) => Ok(Side::Occurrence(id)),
+        Err(_) => Err(bad(cmd, format!("`{key}`: {v} is neither a body nor an occurrence"))),
+    }
+}
+
 /// `exclude_pairs`: `[[a, b]…]`, each a body's world name or an occurrence's id or name (#5963),
 /// and a reason after them when the overlap is intended (`[a, b, reason]`).
 fn excluded_pairs(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, cmd: &str) -> Result<Vec<DeclaredOverlap>> {
@@ -1348,18 +1415,7 @@ fn excluded_pairs(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, cmd: 
         Some(Value::Array(_)) => return Err(bad(cmd, format!("`exclude_pairs` lists more than {MAX_EXCLUDED} pairs"))),
         Some(_) => return Err(bad(cmd, "`exclude_pairs` must list pairs: [[a, b]…] or [[a, b, reason]…]")),
     };
-    let side = |v: &Value| -> Result<Side> {
-        if let Some(n) = v.as_str()
-            && st.body(n).is_some()
-        {
-            return Ok(Side::Body(n.to_string()));
-        }
-        match super::joints::occurrence_id(s, Some(v), cmd) {
-            Ok(0) => Err(bad(cmd, "the root is not an occurrence")),
-            Ok(id) => Ok(Side::Occurrence(id)),
-            Err(_) => Err(bad(cmd, format!("`exclude_pairs`: {v} is neither a body nor an occurrence"))),
-        }
-    };
+    let side = |v: &Value| side_of(s, st, v, "exclude_pairs", cmd);
     list.iter()
         .map(|pair| match pair.as_array().map(Vec::as_slice) {
             Some([a, b]) => Ok(DeclaredOverlap { a: side(a)?, b: side(b)?, reason: None }),

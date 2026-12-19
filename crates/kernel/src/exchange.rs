@@ -11,22 +11,22 @@ use solidcraft_kernel_api::record::brep::{Brep, Surface};
 use solidcraft_kernel_api::{OpKind, StepRefused};
 
 #[cfg(not(feature = "solidcore"))]
-use crate::stub::{NO_KERNEL, unanswered};
+use crate::stub::NO_KERNEL;
 use crate::{Which, which};
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_solidcore::backend::Solidcore;
 
-/// `text` as a STEP string literal, quoted and escaped. The stub build has no kernel to write
-/// STEP and answers the empty literal, `''`.
+/// `text` as a STEP string literal, quoted and escaped; `None` where the build has no kernel to
+/// write STEP (the stub build), so a caller keeps what it had rather than write a blank name.
 #[must_use]
-pub fn step_string(text: &str) -> String {
+pub fn step_string(text: &str) -> Option<String> {
     match which(OpKind::Exchange) {
         #[cfg(feature = "solidcore")]
-        Which::Solidcore => Solidcore.step_string(text),
+        Which::Solidcore => Some(Solidcore.step_string(text)),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => {
             let _ = text;
-            unanswered("step_string", "''".to_owned())
+            None
         }
     }
 }
@@ -75,7 +75,7 @@ mod stub_tests {
 
     #[test]
     fn the_stub_writes_no_step() {
-        assert_eq!(step_string("it's"), "''");
+        assert_eq!(step_string("it's"), None, "the stub writes no STEP string, not a blank one");
         let empty = Brep {
             version: solidcraft_kernel_api::record::brep::VERSION,
             tolerance: 1e-6,
@@ -144,8 +144,8 @@ mod tests {
     #[test]
     fn the_routed_exchange_is_solidcores() {
         for text in ["plain", "it's", "back\\slash", "Grüße"] {
-            assert_eq!(step_string(text), Solidcore.step_string(text));
+            assert_eq!(step_string(text), Some(Solidcore.step_string(text)));
         }
-        assert_eq!(step_string("it's"), "'it''s'");
+        assert_eq!(step_string("it's").as_deref(), Some("'it''s'"));
     }
 }

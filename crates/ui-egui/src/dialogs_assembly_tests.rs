@@ -1750,7 +1750,9 @@ fn joint_and_drive_preview_on_the_placed_model() {
         cut_tint: true,
         replaced_ghost: true,
         glass_new: false,
-        wireframe: false,
+        style: 0,
+        wire_edge: [0, 0, 0, 255],
+        hidden_edge: [0, 0, 0, 255],
     };
     let cmds = preview_commands(&app, &d).unwrap();
     let b = world_preview(&app.session, &cmds, colors).unwrap().unwrap();
@@ -4063,7 +4065,9 @@ fn drive_says_where_a_loop_stopped_it() {
         cut_tint: true,
         replaced_ghost: true,
         glass_new: false,
-        wireframe: false,
+        style: 0,
+        wire_edge: [0, 0, 0, 255],
+        hidden_edge: [0, 0, 0, 255],
     };
     let rocker = app.session.doc.assembly.joints.iter().position(|j| j.name == "Rocker").unwrap();
     let mut d = drive_joint(&app, app.session.doc.assembly.joints[rocker].id).unwrap();
@@ -4131,7 +4135,9 @@ fn drive_says_when_its_joint_is_joined_to_nothing_grounded() {
         cut_tint: true,
         replaced_ghost: true,
         glass_new: false,
-        wireframe: false,
+        style: 0,
+        wire_edge: [0, 0, 0, 255],
+        hidden_edge: [0, 0, 0, 255],
     };
     let b = world_preview(&app.session, &apply_commands(&app, &d).unwrap(), colors).unwrap().unwrap();
     let why = b.stopped.as_ref().and_then(drive_stop).unwrap();
@@ -6110,17 +6116,40 @@ fn joint_kind_changes_keep_limits_for_each_type() {
     let mut form = JointForm::new(false, doc);
     let rotary = TYPES.iter().position(|name| *name == "revolute").unwrap();
     let linear = TYPES.iter().position(|name| *name == "slider").unwrap();
-    form.select_kind(rotary);
+    form.select_kind(rotary, doc);
     form.fit_limits(doc);
     form.limits[0] = (true, "25 deg".into(), "64 deg".into());
-    form.select_kind(linear);
+    form.select_kind(linear, doc);
     form.fit_limits(doc);
-    assert_ne!(form.limits[0].1, "25 deg");
+    assert_ne!(form.limits[0].1, "25 deg", "an angle limit is not a length limit");
     form.limits[0] = (true, "7 mm".into(), "45 mm".into());
-    form.select_kind(rotary);
+    form.select_kind(rotary, doc);
     assert_eq!(form.limits[0], (true, "25 deg".into(), "64 deg".into()));
-    form.select_kind(linear);
+    form.select_kind(linear, doc);
     assert_eq!(form.limits[0], (true, "7 mm".into(), "45 mm".into()));
+}
+
+/// Owner, 2026-12-17: changing a tool's mode keeps the value typed. A Cylindrical joint has a
+/// Revolute's angle and a Slider's distance: the limits typed for those stay when the type
+/// changes to Cylindrical; a value of another kind (an angle and a length) never crosses.
+#[test]
+fn joint_kind_changes_keep_the_limits_of_a_value_both_types_have() {
+    let app = two_boxes();
+    let doc = &app.session.doc;
+    let mut form = JointForm::new(false, doc);
+    let at = |name: &str| TYPES.iter().position(|t| *t == name).unwrap();
+    form.select_kind(at("revolute"), doc);
+    form.fit_limits(doc);
+    form.limits[0] = (true, "25 deg".into(), "64 deg".into());
+    form.select_kind(at("cylindrical"), doc);
+    assert_eq!(form.limits[0], (true, "25 deg".into(), "64 deg".into()), "Cylindrical's angle");
+    assert!(!form.limits[1].0, "its distance was never limited");
+    form.select_kind(at("slider"), doc);
+    form.fit_limits(doc);
+    assert!(!form.limits[0].0 && form.limits[0].1 != "25 deg", "no angle on a slider's distance");
+    form.limits[0] = (true, "7 mm".into(), "45 mm".into());
+    form.select_kind(at("cylindrical"), doc);
+    assert_eq!(form.limits, [(true, "25 deg".into(), "64 deg".into()), (true, "7 mm".into(), "45 mm".into())]);
 }
 
 #[test]
@@ -6929,4 +6958,139 @@ mod motion_trace_preview {
         o.settle();
         assert!(matches!(&o.f.shown, Some((_, Err(_)))), "{:?}", o.f.shown);
     }
+}
+
+/// #32248: an overlap Compute found is marked intended in the window, with why. The design saves
+/// the pair, the check runs again and lists it under Intended instead of as a clash, and Unmark
+/// takes it back.
+#[test]
+fn interference_window_marks_an_overlap_intended_and_unmarks_it() {
+    let mut h = crate::scenario::Harness::new();
+    for name in ["One", "Two"] {
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new","body_name":name})).unwrap();
+    }
+    let shown = |app: &SolveApp| match app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Assembly(Asm::Interference { result: Some(r), check: None, .. })) => r.clone(),
+        _ => Value::Null,
+    };
+    h.app.start("inspect.interference");
+    h.settle();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    assert_eq!(shown(&h.app)["overlaps"].as_array().map(Vec::len), Some(1), "{}", shown(&h.app));
+    h.step(&json!({"click": {"handle": "dialog:Why it is meant"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"text": "pressed together"})).unwrap();
+    h.settle();
+    h.step(&json!({"widget": "Mark intended"})).unwrap();
+    h.settle();
+    let saved = &h.app.session.doc.assembly.intended_contacts;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].reason, "pressed together");
+    let r = shown(&h.app);
+    assert_eq!((r["overlaps"].as_array().map(Vec::len), r["intended"][0]["reason"].as_str()), (Some(0), Some("pressed together")), "{r}");
+
+    h.step(&json!({"widget": "Unmark"})).unwrap();
+    h.settle();
+    assert!(h.app.session.doc.assembly.intended_contacts.is_empty());
+    assert_eq!(shown(&h.app)["overlaps"].as_array().map(Vec::len), Some(1), "a clash again: {}", shown(&h.app));
+}
+
+/// #32248 review: Unmark removes a saved contact by its sides as saved, also an occurrence side
+/// the check expanded into body pairs; a pair declared for the session only has no Unmark.
+#[test]
+fn interference_window_unmarks_a_saved_occurrence_pair_and_not_a_session_one() {
+    let mut h = crate::scenario::Harness::new();
+    for (name, corner) in [("Board", [0, 0, 0]), ("Wire", [5, 0, 0])] {
+        h.app.run("component.create", json!({"name": name, "grounded": false})).unwrap();
+        h.app.run("solid.box", json!({"corner": corner, "length": 10, "width": 10, "height": 10, "body_name": format!("{name}Body")})).unwrap();
+        h.app.run("component.activate", json!({"component": 0})).unwrap();
+    }
+    h.app.run("assembly.intended_contact.add", json!({"a": "Wire:1", "b": "BoardBody", "reason": "soldered"})).unwrap();
+    h.app.start("inspect.interference");
+    h.settle();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    // The window lists the body pair, and says Unmark removes the whole occurrence's contact.
+    let scope = "Unmark removes the saved contact Wire:1 · BoardBody, with every pair of bodies under its occurrence";
+    assert!(h.widget(scope).is_some(), "the contact Unmark removes is named");
+    h.step(&json!({"widget": "Unmark"})).unwrap();
+    h.settle();
+    assert!(h.app.session.doc.assembly.intended_contacts.is_empty(), "the occurrence-side contact is removed");
+
+    h.app.run("inspect.interference", json!({"exclude_pairs": [["WireBody", "BoardBody", "for now"]]})).unwrap();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    assert!(h.widget("Unmark").is_none(), "nothing saved to unmark");
+    assert!(h.widget("Mark intended").is_none(), "it is intended already");
+}
+
+/// #32248 review: a pair both saved and declared for the session keeps its Unmark (the saved
+/// contact is there to remove), and the window says the session declaration keeps it intended
+/// after that. A body pair saved by name has no note about an occurrence.
+#[test]
+fn interference_window_unmarks_a_pair_saved_and_declared_for_the_session() {
+    let mut h = crate::scenario::Harness::new();
+    for (name, corner) in [("One", [0, 0, 0]), ("Two", [5, 0, 0])] {
+        h.app.run("solid.box", json!({"corner": corner, "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": name})).unwrap();
+    }
+    h.app.run("assembly.intended_contact.add", json!({"a": "One", "b": "Two", "reason": "pressed"})).unwrap();
+    h.app.run("inspect.interference", json!({"exclude_pairs": [["One", "Two", "for now"]]})).unwrap();
+    h.app.start("inspect.interference");
+    h.settle();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    let too = "Also declared intended for this session (inspect.interference exclude_pairs): after Unmark it stays intended until the session ends";
+    assert!(h.widget(too).is_some(), "the session declaration is named");
+    assert!(h.widget("Declared intended for this session only (inspect.interference exclude_pairs); not saved in the design").is_none());
+    assert!(h.widget("Unmark").is_some(), "the saved contact can be unmarked");
+    h.step(&json!({"widget": "Unmark"})).unwrap();
+    h.settle();
+    assert!(h.app.session.doc.assembly.intended_contacts.is_empty(), "the saved contact is removed");
+}
+
+/// #32248 review: after Undo takes back a Mark intended, the result the window showed is for a
+/// design that is gone: it is dropped, with its Intended row and Unmark, and Compute runs again.
+#[test]
+fn interference_window_drops_its_result_after_undo() {
+    let mut h = crate::scenario::Harness::new();
+    for name in ["One", "Two"] {
+        h.app.run("solid.box", json!({"length":10,"width":10,"height":10,"operation":"new","body_name":name})).unwrap();
+    }
+    h.app.start("inspect.interference");
+    h.settle();
+    h.step(&json!({"widget": "Compute"})).unwrap();
+    h.settle();
+    h.step(&json!({"click": {"handle": "dialog:Why it is meant"}})).unwrap();
+    h.frames(2);
+    h.step(&json!({"text": "pressed together"})).unwrap();
+    h.settle();
+    h.step(&json!({"widget": "Mark intended"})).unwrap();
+    h.settle();
+    assert!(h.widget("Unmark").is_some(), "marked: the pair can be unmarked");
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.settle();
+    assert!(h.app.session.doc.assembly.intended_contacts.is_empty(), "undo took the mark back");
+    assert!(h.widget("Unmark").is_none(), "no Unmark for a contact the design no longer has");
+    let result = match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Assembly(Asm::Interference { result, .. })) => result.clone(),
+        _ => None,
+    };
+    assert!(result.is_none(), "the stale result is dropped: {result:?}");
+    assert!(h.widget("Compute").is_some(), "Compute runs the check again");
+}
+
+/// #32248 review: a check with more clashes than the Pair choice offers still offers its
+/// intended pairs, so each can be unmarked.
+#[test]
+fn intended_pairs_stay_in_the_pair_choice_beside_many_clashes() {
+    let overlaps: Vec<Value> = (0..super::MAX_PAIR_CHOICES + 50).map(|i| json!({"a": format!("A{i}"), "b": "B"})).collect();
+    let r =
+        json!({"overlaps": overlaps, "intended": [{"a": "W", "b": "B", "reason": "soldered", "saved": {"a": {"body": "W"}, "b": {"body": "B"}}}]});
+    let pairs = super::listed_pairs(&r);
+    assert_eq!(pairs.iter().filter(|(_, _, l)| matches!(l, super::Listed::Clash)).count(), super::MAX_PAIR_CHOICES);
+    assert!(
+        pairs.iter().any(|(a, b, l)| (a, b) == (&"W".to_string(), &"B".to_string()) && matches!(l, super::Listed::Intended { .. })),
+        "the intended pair is offered"
+    );
 }
