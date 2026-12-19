@@ -360,3 +360,16 @@ pub(super) fn has_ready_for_test(app: &SolveApp) -> bool {
 pub(super) fn has_pending_for_test(app: &SolveApp) -> bool {
     app.forms_prototype.tools.loop_preview.pending.is_some()
 }
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+/// Tests: wait for the loop's preview (see [`crate::forms_prototype::wait_for_workers`]).
+pub(in crate::forms_prototype) fn wait_for_worker(app: &mut SolveApp) {
+    if let Some(pending) = app.forms_prototype.tools.loop_preview.pending.as_mut().filter(|pending| !pending.finished) {
+        crate::forms_prototype::wait_for_answer(&mut pending.geometry);
+    }
+}
+#[cfg(all(test, not(target_arch = "wasm32")))]
+pub(in crate::forms_prototype) fn in_flight(app: &SolveApp) -> bool {
+    let state = &app.forms_prototype.tools.loop_preview;
+    state.waiting || state.pending.as_ref().is_some_and(|pending| !pending.finished)
+}
