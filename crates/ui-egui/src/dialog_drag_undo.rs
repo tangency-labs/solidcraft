@@ -34,6 +34,8 @@ struct Values {
     profiles_picked_in: std::collections::BTreeSet<u64>,
     /// Plane, Axis and Point: the tool's picks, which choose the method the window is.
     auto: Option<crate::dialogs::Auto>,
+    /// A Fillet's groups: which group each pick is in, and each group's radius (#30473).
+    fillet_groups: crate::dialogs_fillet_groups::FilletGroups,
 }
 
 impl Values {
@@ -48,6 +50,7 @@ impl Values {
             profile_selection_changed: d.profile_selection_changed,
             profiles_picked_in: d.profiles_picked_in.clone(),
             auto: d.auto.clone(),
+            fillet_groups: d.fillet_groups.clone(),
         }
     }
 
@@ -63,6 +66,7 @@ impl Values {
             profile_selection_changed: std::mem::replace(&mut d.profile_selection_changed, self.profile_selection_changed),
             profiles_picked_in: std::mem::replace(&mut d.profiles_picked_in, self.profiles_picked_in),
             auto: std::mem::replace(&mut d.auto, self.auto),
+            fillet_groups: std::mem::replace(&mut d.fillet_groups, self.fillet_groups),
         }
     }
 }
@@ -121,6 +125,7 @@ fn settle(d: &mut Dialog) {
             // A pick of the profiles a form already had changes only which sketches were picked in.
             if before.inputs != d.inputs
                 || before.auto != d.auto
+                || before.fillet_groups != d.fillet_groups
                 || before.profiles_picked_in != d.profiles_picked_in
                 || !crate::dialogs_assembly::same_whole_picks(&before.kind, &d.kind)
             {

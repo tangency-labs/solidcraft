@@ -974,6 +974,10 @@ pub struct Dialog {
     pub focus: bool,
     /// Last focused value editor, shared by the form and its on-canvas value box.
     value_focus: Option<egui::Id>,
+    /// The group whose own Radius field a pick gives the keyboard to, over the last focused: a
+    /// Fillet's active group (#30473). Found among the form's value fields by the group, so a
+    /// folded card is no one else's field.
+    pub(crate) value_field_hint: Option<usize>,
     /// Whether any widget held keyboard focus at the end of the previous frame.
     pub(crate) had_keyboard_focus: bool,
     /// A viewport press or click returns the keyboard after selection and canvas updates.
@@ -1003,6 +1007,8 @@ pub struct Dialog {
     mode_drafts: ModeDrafts,
     saved_section_draft: dense::SavedSectionDraft,
     pub(crate) boundary_groups: crate::boundary_curves::Groups,
+    /// A Fillet's groups of edges at their own radii (#30473). UI state: sent as `edge_radii`.
+    pub(crate) fillet_groups: crate::dialogs_fillet_groups::FilletGroups,
     pub(crate) personal_presets: Option<Box<crate::tool_form::presets::PersonalState>>,
     pub(crate) standard_sheet_rules: Option<Box<crate::sheet_rule_library::PanelState>>,
     /// A spacing-and-extent option for each independent rectangular pattern direction.
@@ -1450,6 +1456,7 @@ impl Dialog {
             default_material: Default::default(),
             focus: true,
             value_focus: None,
+            value_field_hint: None,
             had_keyboard_focus: false,
             restore_value_focus: false,
             awaiting_pick: false,
@@ -1467,6 +1474,7 @@ impl Dialog {
             mode_drafts: ModeDrafts::default(),
             saved_section_draft: Default::default(),
             boundary_groups: Default::default(),
+            fillet_groups: Default::default(),
             personal_presets: None,
             standard_sheet_rules: None,
             rect_copy_at_end: [None; 2],
@@ -2652,6 +2660,8 @@ impl Dialog {
                 } else {
                     "Radius"
                 };
+                // With groups the canvas value is the active group's radius (#30473).
+                let radius = if *chamfer { radius } else { self.fillet_groups.radius_slot(radius) };
                 (label, ValueKind::Length, radius)
             }
             Kind::Shell { thickness } => ("Thickness", ValueKind::Length, thickness),
@@ -3605,6 +3615,10 @@ impl Dialog {
         // The chat's picks stay what was clicked: a rim is one edge there, not its pieces. So do
         // print faces: a click on one takes it out, not the other pieces of its surface in.
         let sel = if measure { crate::viewport::measurement_selection(s, &sel) } else { sel };
+        // With groups, an edge of another group moves to the active one instead of toggling.
+        if crate::dialogs_fillet_groups::take_pick(self, s, &sel) {
+            return;
+        }
         let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
         let single = if self.picks_whole() { crate::viewport::picked_selection(s, &sel) } else { vec![sel.clone()] };
         // Tangent chain: an edge brings the edges that continue it smoothly.
@@ -3675,6 +3689,7 @@ impl Dialog {
             self.active = 1;
         }
         self.error = None;
+        self.sync_fillet_groups();
         self.sync_thread(s);
         self.sync_material(s);
         if let Kind::Primitive { cmd, at, .. } = &mut self.kind {
@@ -3798,9 +3813,22 @@ impl Dialog {
         let takes_components = self.takes_components();
         let is_fillet = matches!(self.kind, Kind::Fillet { .. }) && self.active == 0;
         let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
+        // With groups a box works as a click does: it replaces the edges of the active group alone
+        // (the other groups keep theirs), and an edge of another group it catches moves to the
+        // active one (#30473).
+        let grouped = is_fillet && self.fillet_groups.on() && matches!(self.kind, Kind::Fillet { chamfer: false, .. });
+        let active_group = self.fillet_groups.active();
+        let mut caught: Vec<Sel> = Vec::new();
         if is_fillet && !add {
-            self.picked_edges.clear();
-            self.missing_edges.clear();
+            if grouped {
+                let groups = &self.fillet_groups;
+                self.picked_edges.retain(|x| groups.group_of(x) != Some(active_group));
+                // A lost saved edge belongs to its group: only the active group's go with the box.
+                self.missing_edges.retain(|p| groups.lost_group(*p) != Some(active_group));
+            } else {
+                self.picked_edges.clear();
+                self.missing_edges.clear();
+            }
         }
         // As a click there: bodies boxed into Target Bodies stop the window choosing its operation.
         targets::stop_choosing(self);
@@ -3809,7 +3837,12 @@ impl Dialog {
         }
         let Some(inp) = self.inputs.get_mut(self.active) else { return };
         if !add {
-            inp.items.clear();
+            if grouped {
+                let groups = &self.fillet_groups;
+                inp.items.retain(|x| groups.group_of(x) != Some(active_group));
+            } else {
+                inp.items.clear();
+            }
             // A replacing marquee starts the chains afresh: each item it takes is a new pick,
             // even one the chains held before.
             inp.chain_seeds.clear();
@@ -3835,7 +3868,7 @@ impl Dialog {
                 continue;
             }
             let x = if measure { crate::viewport::measurement_selection(s, &x) } else { x };
-            if !fits(inp.accept, &x) {
+            if !fits(inp.accept, &x) || (grouped && !matches!(x, Sel::Edge { .. })) {
                 continue;
             }
             retain_profile_list_sketch(&self.kind, inp, &x);
@@ -3851,8 +3884,9 @@ impl Dialog {
                 }
                 for y in fillet_edges(s, &x, chain) {
                     if !inp.items.iter().any(|z| selection::same_item(z, &y)) {
-                        inp.items.push(y);
+                        inp.items.push(y.clone());
                     }
+                    caught.push(y);
                 }
             } else if !inp.items.iter().any(|y| selection::same_item(y, &x)) {
                 inp.items.push(x);
@@ -3867,6 +3901,9 @@ impl Dialog {
         }
         if accepted || !add {
             clear_hole_saved_targets(self, self.active);
+        }
+        for x in &caught {
+            self.fillet_groups.move_to_active(x);
         }
         // A marquee that took something is the pick a waiting pick field waited for (#10428).
         if accepted {
@@ -3887,8 +3924,18 @@ impl Dialog {
                 *at = None;
             }
         }
+        self.sync_fillet_groups();
         self.sync_thread(s);
         self.sync_material(s);
+    }
+
+    /// Keep a Fillet's groups in line with its picks: a new pick joins the active group, a pick
+    /// that is gone leaves its group (#30473).
+    pub(crate) fn sync_fillet_groups(&mut self) {
+        if self.fillet_groups.on() {
+            let items = selection::items(&self.inputs, 0).to_vec();
+            self.fillet_groups.sync(&items);
+        }
     }
 
     /// Rebuild a Fillet or Chamfer dialog's edge input from the edges that were picked when
@@ -4085,6 +4132,7 @@ impl Dialog {
         if matches!(self.kind, Kind::Frame(_)) {
             crate::dialogs_frame::prompt(self);
         }
+        self.sync_fillet_groups();
         self.sync_thread(s);
     }
 }
@@ -6543,6 +6591,8 @@ pub(crate) fn clear_input(d: &mut Dialog, i: usize) {
         d.profile_selection_changed = true;
         d.picked_edges.clear();
         d.missing_edges.clear();
+        // The groups held those picks: with them gone, the window is one group again.
+        crate::dialogs_fillet_groups::reset(d);
     }
     d.active = i;
     d.awaiting_pick = true;
@@ -6816,6 +6866,10 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 Some(FilletRefusal::FitSize { size_mm }) => Some(crate::length_input::shown(&app.session.doc, *size_mm)),
                 _ => None,
             };
+            let fit_mm = match &plain {
+                Some(FilletRefusal::FitSize { size_mm }) => Some(*size_mm),
+                _ => None,
+            };
             let msg = match &plain {
                 Some(FilletRefusal::Plain(words)) => Some(words.clone()),
                 Some(FilletRefusal::FitSize { .. }) => fit.as_ref().map(|size| tr!("ui.fillet_error_too_large_fit", size = size)),
@@ -6828,7 +6882,9 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 fields.push(Field::content("error", Content::Error(message)).with_help(&detail));
             }
             let fit_label = fit.as_ref().map(|size| tr!("ui.fillet_use_fit_size", size = size));
-            if let Some(label) = fit_label.as_ref().filter(|_| single_radius) {
+            // With groups, no button where it cannot be told which group's radius is too large.
+            let group_known = crate::dialogs_fillet_groups::refused_group(d, &app.session, &error, fit_mm).is_some();
+            if let Some(label) = fit_label.as_ref().filter(|_| single_radius && group_known) {
                 fields.push(
                     Field::action("use_fit_size", label, true, &mut apply_fit)
                         .target("dialog:use_fit_size")
@@ -6863,9 +6919,8 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 return;
             }
             if let Some(fit_text) = apply_fit {
-                if let Kind::Fillet { radius, .. } = &mut d.kind {
-                    *radius = fit_text;
-                }
+                // With groups, the group the refusal is about gets it.
+                crate::dialogs_fillet_groups::use_fit_size(d, &app.session, &error, fit_mm, fit_text);
                 d.error = None;
                 d.refused = None;
                 app.preview.error = None;
@@ -8061,6 +8116,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             let mut body = |ui: &mut egui::Ui, d: &mut Dialog| {
                 d.sync_fillet_chain(&app.session);
                 d.sync_input_chains(&app.session);
+                // Whichever way a pick came or went, each is in a group (or out of it) as the form draws.
+                d.sync_fillet_groups();
                 let error = d.error.as_deref().or(app.preview.error.as_deref());
                 // Section Analysis saves numeric planes and slice widths. No expression
                 // survives for the command to turn into a parameter.
@@ -8068,6 +8125,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
                     Kind::Section { .. } => None,
                     _ => crate::tool_form::unknown_variable(&app.session.doc, error),
                 };
+                crate::dialogs_fillet_groups::forget_fields(ctx);
                 let (accepted, fields) = crate::tool_form::value_fields(ctx, unknown, || dense::rows(app, ctx, d, ui));
                 enter |= accepted;
                 value_fields = fields;
@@ -8194,7 +8252,12 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let pointer_busy = ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
     if d.restore_value_focus && !pointer_busy {
         d.restore_value_focus = false;
-        let target = value_fields.iter().find(|(id, _)| Some(*id) == d.value_focus).or_else(|| value_fields.first());
+        // With fillet groups the keyboard goes to the picked group's own Radius, by the group (and
+        // to nothing if its card is folded): another group's field never takes it.
+        let target = match d.value_field_hint {
+            Some(group) => crate::dialogs_fillet_groups::radius_field(ctx, group).and_then(|id| value_fields.iter().find(|(field, _)| *field == id)),
+            None => value_fields.iter().find(|(id, _)| Some(*id) == d.value_focus).or_else(|| value_fields.first()),
+        };
         if let Some(&(id, length)) = target {
             d.focus = false;
             ctx.memory_mut(|memory| memory.request_focus(id));
@@ -8419,6 +8482,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         for input in &mut d.inputs {
             input.items.clear();
         }
+        // So do the groups of a Fillet just applied: the next one starts with one.
+        crate::dialogs_fillet_groups::reset(&mut d);
         // The edges picked for the feature just applied belong to it: a Tangent Chain toggle must
         // not bring them back into the next one.
         d.picked_edges.clear();
@@ -8630,7 +8695,13 @@ pub(crate) fn remember(app: &mut SolveApp, dialog: &Dialog) {
     }
     let extra =
         remembered_extra_keys(kind).iter().filter_map(|key| dialog.extra.get(*key).map(|value| ((*key).to_string(), value.clone()))).collect();
-    keep_applied(app, kind.clone(), extra);
+    // Groups switch Tangent Chain off by themselves: what the next window starts with is the
+    // choice made before them (#30473).
+    let mut kind = kind.clone();
+    if let (Kind::Fillet { chain, .. }, Some(before)) = (&mut kind, dialog.fillet_groups.chain_before()) {
+        *chain = before;
+    }
+    keep_applied(app, kind, extra);
 }
 
 /// Keep `kind` as the last applied dialog of its command, in place of the one kept before.
@@ -11184,6 +11255,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 fillet_face_params(s, &mut p, sels(d, 0), None)?;
                 // A face pick stands for edges the command finds itself: no radius per edge then.
                 if p.get("faces").is_none()
+                    && !d.fillet_groups.on()
                     && let Some(radii) = kept_edge_radii(d, radius, lone_edges, &p["edges"])
                 {
                     p["edge_radii"] = radii;
@@ -11191,6 +11263,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 if lone_edges {
                     p["tangent_chain"] = json!(false);
                 }
+                crate::dialogs_fillet_groups::apply(d, s, &mut p, None)?;
                 if matches!(style, Some("variable" | "spline")) {
                     // The start radius goes at one end of the first edge (Swap Ends: the other).
                     let ends = sels(d, 0).iter().find_map(|x| match x {
@@ -12625,6 +12698,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                     p["body"] = json!(body);
                     if fillet {
                         fillet_face_params(s, &mut p, sels(d, 0), Some(&body))?;
+                        crate::dialogs_fillet_groups::apply(d, s, &mut p, Some(&body))?;
                     }
                     Ok((cmd.to_string(), p))
                 })
@@ -14559,6 +14633,22 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 });
                 d.extra
                     .insert(KEPT_EDGE_RADII.into(), json!({"radius": shown_expr(radius, ValueKind::Length), "edges": Value::Array(kept.collect())}));
+                // Edges at more than one radius are groups, by the radius text as saved (#30473),
+                // numbered by their first appearance in the saved radii, an edge now lost included.
+                let own: Vec<(Vec3, Option<Sel>, String)> = edges
+                    .iter()
+                    .enumerate()
+                    .zip(edge_radii)
+                    .map(|((i, p), r)| {
+                        let pick = if lost.contains(&i) { None } else { edge_pick(i, p.0).filter(|x| matches!(x, Sel::Edge { .. })) };
+                        (p.0, pick, r.to_string())
+                    })
+                    .collect();
+                crate::dialogs_fillet_groups::from_saved(&mut d, &own, radius.as_ref());
+                // Groups hold the radii now: the kept ones would come back, stale, with one group.
+                if d.fillet_groups.on() {
+                    d.extra.remove(KEPT_EDGE_RADII);
+                }
             }
             // Setbacks: one distance at exactly the dialog's smooth-patch corners shows in Setback;
             // any other list (from the command) is kept as saved.
