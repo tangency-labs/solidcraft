@@ -570,7 +570,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         app.params = Some(d);
         return;
     }
-    let side = crate::frame::Side::Right;
+    let side = crate::shell::dialog_side(app);
     let (_, docked) = crate::shell::floating_editor_anchor(app, ctx);
     let moved = crate::frame::dock_offset(ctx, "PARAMETERS");
     let drag_bounds = crate::shell::tool_drag_rect(app, viewport);
@@ -598,7 +598,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let default_width = (t.form_card_width * 3.0).max(d.redesign.header_width + t.space_12 * 2.0 + t.space_16);
     let width = chosen_width.map_or(default_width, |w| w.max(crate::frame::DIALOG_MIN_W));
     let panel = panel.body_height(chosen_height);
-    let panel = panel.width(width.min((docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W)));
+    let panel = panel.width(width.min(crate::shell::dialog_max_width(side, docked.x, drag_bounds)));
     let all = redesign::listed(app, &mut d);
     let mut outcome = (false, ui_kit::Action::None);
     let live = app.preferences.parameters_apply_live;

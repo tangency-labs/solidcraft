@@ -7694,19 +7694,24 @@ pub(crate) fn bar_docked(
     key: &str,
     window: egui::Id,
     bounds: egui::Rect,
+    side: crate::frame::Side,
     guess: egui::Vec2,
 ) -> Option<BarDocked> {
-    let side = app.preferences.dialog_dock.get(key).and_then(|s| crate::canvas::BarDock::from_pref(s))?;
+    let bar_side = app.preferences.dialog_dock.get(key).and_then(|s| crate::canvas::BarDock::from_pref(s))?;
     let bar = crate::canvas::nav_bar_in(ctx, bounds)?;
     let drawn = ctx.memory(|m| m.area_rect(window)).map_or(guess, |r| r.size());
     // Placed for its whole height: a card held short by the room below its top would stay short.
     let wanted = crate::ui_kit::Panel::wanted_height(ctx, window);
-    let r = crate::canvas::dialog_by_bar(bar, bounds, side, drawn + egui::vec2(0.0, wanted))?;
+    let r = crate::canvas::dialog_by_bar(bar, bounds, bar_side, drawn + egui::vec2(0.0, wanted))?;
     // The card keeps its surface's gap from the bottom of its room.
     let gap = crate::ui_kit::Container::new(ctx, crate::ui_kit::Surface::Feature).gap();
     let room =
         if bar.center().y < bounds.center().y { bounds } else { egui::Rect::from_min_max(bounds.min, egui::pos2(bounds.right(), r.bottom() + gap)) };
-    Some(BarDocked { at: egui::pos2(r.right(), r.top().max(bounds.top())), drawn, wanted, window, room })
+    let at_x = match side {
+        crate::frame::Side::Right => r.right(),
+        crate::frame::Side::Left => r.left(),
+    };
+    Some(BarDocked { at: egui::pos2(at_x, r.top().max(bounds.top())), drawn, wanted, window, room })
 }
 
 /// After a dialog docked beside the bar is drawn at `rect`: placed for another size (it grew or
@@ -7851,18 +7856,18 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let t = Tokens::get();
     let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
-    let placement = crate::shell::editor_space(app, vp);
-    let side = crate::frame::Side::Right;
-    let top = if takes_full_height(&d.kind) {
-        crate::shell::content_rect(app, placement).top()
-    } else {
-        crate::shell::panel_top(app, placement, placement.bottom(), side)
-    };
     // Empty/hostile viewport geometry cannot provide a safe window rectangle.
     if !vp.is_finite() || !vp.is_positive() {
         app.dialog = Some(d);
         return;
     }
+    let side = crate::shell::dialog_side(app);
+    let placement = crate::shell::dialog_placement(app, vp, side);
+    let top = if takes_full_height(&d.kind) {
+        crate::shell::content_rect(app, placement).top()
+    } else {
+        crate::shell::dialog_top(app, placement, placement.bottom(), side)
+    };
     let drag_key = side.dialog_offset_key();
     let moved = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
     let edge = egui::pos2(side.anchor_x(placement), top);
@@ -7871,7 +7876,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let drag_bounds = if matches!(d.kind, Kind::EndPlate(_)) { crate::shell::bottom_readout_rect(app, drag_bounds) } else { drag_bounds };
     let window_id = egui::Id::unique(("sc_dialog", title_of(&d)));
     let dock_key = bar_dock_key(&d);
-    let by_bar = bar_docked(app, ctx, dock_key, window_id, drag_bounds, egui::vec2(card_width(&d), 300.0));
+    let by_bar = bar_docked(app, ctx, dock_key, window_id, drag_bounds, side, egui::vec2(card_width(&d), 300.0));
     let docked = by_bar.map_or(edge, |b| b.at);
     // Held level with the bar while it sits there; dragged, it moves as any dialog does.
     let card_room = by_bar.filter(|_| moved == egui::Vec2::ZERO).map_or(drag_bounds, |b| b.room);
@@ -7953,7 +7958,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let grow_key = egui::Id::unique(("sc_dialog_label_grow", raw_title));
     let label_grow = ctx.data(|data| data.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - card_width(&d)).max(0.0));
     let panel = crate::ui_kit::Panel::new(&heading, window_id, anchor, card_room, side, frame);
-    let max_width = (edge.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
+    let max_width = crate::shell::dialog_max_width(side, anchor.x, drag_bounds);
     // The configuration table's card is resized by its edges, like the Parameters card (T-693).
     let sized = matches!(d.kind, Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. })).then_some(CONFIGURATIONS_SIZE);
     let body_height = if weld { Some(vp.height()) } else { sized.as_ref().and_then(|size| size.height(ctx)) };

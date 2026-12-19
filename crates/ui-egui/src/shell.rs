@@ -116,7 +116,12 @@ pub(crate) fn navigator_clears(app: &SolveApp) -> Vec<Rect> {
     if !app.dialog.as_ref().is_some_and(|d| crate::dialogs::takes_full_height(&d.kind)) {
         return Vec::new();
     }
-    app.viewport.dialog_rect.into_iter().chain(crate::end_plate_canvas::window_rect(app)).collect()
+    app.viewport
+        .dialog_rect
+        .filter(|rect| dialog_side(app) != crate::frame::Side::Left || app.viewport.rect.is_none_or(|view| rect.center().x >= view.center().x))
+        .into_iter()
+        .chain(crate::end_plate_canvas::window_rect(app))
+        .collect()
 }
 
 fn occluding_rects(app: &SolveApp, fitting: bool, input: bool, include_confirm: bool) -> Vec<Rect> {
@@ -271,12 +276,60 @@ pub(crate) fn editor_space(app: &SolveApp, mut viewport: Rect) -> Rect {
     viewport
 }
 
+/// The side of the viewport command dialogs dock against, from Preferences.
+pub(crate) fn dialog_side(app: &SolveApp) -> crate::frame::Side {
+    app.preferences.dialog_side.frame_side()
+}
+
+/// Free workspace bounds for a command dialog docked on `side`:
+/// - `Right`: clears any right-side Sketch Palette (`editor_space`).
+/// - `Left`: clears left-side panels (Browser, History, Sketch Options) so the dialog opens immediately to their right.
+pub(crate) fn dialog_placement(app: &SolveApp, viewport: Rect, side: crate::frame::Side) -> Rect {
+    if !viewport.is_finite() || !viewport.is_positive() {
+        return viewport;
+    }
+    let mut placement = editor_space(app, viewport);
+    if side == crate::frame::Side::Left {
+        let gap = Container::for_layout(app.ui.layout, Surface::Feature).gap();
+        let panels = left_panels(app);
+        let left_docked = app
+            .universal_panel_frame()
+            .into_iter()
+            .flat_map(|frame| frame.layout.sections.iter())
+            .filter(|section| section.zone == solidcraft_engine::panels::Zone::Left)
+            .map(|section| crate::panel_runtime::egui_rect(section.outer));
+        let palette = app.viewport.palette_rect.filter(|rect| rect.center().x < viewport.center().x);
+        let fallback = panels.is_empty().then_some(app.shell.browser).flatten().filter(|b| b.center().x < viewport.center().x);
+        for panel in panels.into_iter().chain(left_docked).chain(palette).chain(fallback) {
+            if panel.is_positive() && panel.is_finite() && panel.intersects(viewport) {
+                placement.min.x = within(panel.right() + gap, placement.left(), placement.right());
+            }
+        }
+    }
+    placement
+}
+
+/// Maximum width a command dialog anchored at `edge_x` on `side` can take inside `bounds`.
+pub(crate) fn dialog_max_width(side: crate::frame::Side, edge_x: f32, bounds: Rect) -> f32 {
+    if !bounds.is_finite() || !edge_x.is_finite() {
+        return crate::frame::DIALOG_MIN_W;
+    }
+    match side {
+        crate::frame::Side::Right => (edge_x - bounds.left()).max(crate::frame::DIALOG_MIN_W),
+        crate::frame::Side::Left => (bounds.right() - edge_x).max(crate::frame::DIALOG_MIN_W),
+    }
+}
+
 /// Initial placement for floating editor windows in the shared-panel workspace.
 pub(crate) fn floating_editor_anchor(app: &SolveApp, ctx: &egui::Context) -> (egui::Align2, egui::Pos2) {
-    let viewport = crate::agent_chat::tool_space(app, content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
-    let viewport = editor_space(app, viewport);
-    let side = crate::frame::Side::Right;
-    (egui::Align2::RIGHT_TOP, pos2(side.anchor_x(viewport), panel_top(app, viewport, viewport.bottom(), side)))
+    let vp = crate::agent_chat::tool_space(app, content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
+    let side = dialog_side(app);
+    let viewport = dialog_placement(app, vp, side);
+    let pivot = match side {
+        crate::frame::Side::Right => egui::Align2::RIGHT_TOP,
+        crate::frame::Side::Left => egui::Align2::LEFT_TOP,
+    };
+    (pivot, pos2(side.anchor_x(viewport), dialog_top(app, viewport, viewport.bottom(), side)))
 }
 
 pub(crate) fn panel_top(app: &SolveApp, viewport: Rect, bottom: f32, side: crate::frame::Side) -> f32 {
@@ -292,6 +345,11 @@ pub(crate) fn panel_top(app: &SolveApp, viewport: Rect, bottom: f32, side: crate
     } else {
         (viewport.top() + crate::viewport::AXIS_VIEW_CLEARANCE).min((bottom - 360.0).max(viewport.top()))
     }
+}
+
+/// Top y-coordinate for command and floating dialogs governed by `dialog_side`.
+pub(crate) fn dialog_top(app: &SolveApp, viewport: Rect, bottom: f32, side: crate::frame::Side) -> f32 {
+    if side == crate::frame::Side::Left { tool_drag_rect(app, content_rect(app, viewport)).top() } else { panel_top(app, viewport, bottom, side) }
 }
 
 #[cfg(test)]

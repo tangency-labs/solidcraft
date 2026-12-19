@@ -1,0 +1,34 @@
+{
+  "en": {
+    "prefs.dialog_side": "Dialog default position",
+    "prefs.dialog_side_note": "Open command dialogs and Sketch options on the right edge of the view (the default) or on the left, beside the Browser and History."
+  },
+  "ar": {
+    "prefs.dialog_side": "الموضع الافتراضي لمربعات الحوار",
+    "prefs.dialog_side_note": "فتح مربعات حوار الأوامر وخيارات الرسم على الحافة اليمنى للعرض (الافتراضي) أو على اليسار بجانب المتصفح والسجل."
+  },
+  "de": {
+    "prefs.dialog_side": "Standardposition für Dialoge",
+    "prefs.dialog_side_note": "Befehlsdialoge und Skizzenoptionen am rechten Rand der Ansicht (Standard) oder links neben Browser und Verlauf öffnen."
+  },
+  "he": {
+    "prefs.dialog_side": "מיקום ברירת מחדל של חלונות דו-שיח",
+    "prefs.dialog_side_note": "פתיחת חלונות דו-שיח של פקודות ואפשרויות סקיצה בקצה הימני של התצוגה (ברירת המחדל) או משמאל, לצד הדפדפן וההיסטוריה."
+  },
+  "ja": {
+    "prefs.dialog_side": "ダイアログの既定位置",
+    "prefs.dialog_side_note": "コマンドダイアログとスケッチオプションをビューの右端（既定）または左側のブラウザーと履歴の横に開きます。"
+  },
+  "ko": {
+    "prefs.dialog_side": "대화 상자 기본 위치",
+    "prefs.dialog_side_note": "명령 대화 상자와 스케치 옵션을 뷰의 오른쪽 가장자리(기본값) 또는 왼쪽의 브라우저 및 히스토리 옆에 엽니다."
+  },
+  "vi": {
+    "prefs.dialog_side": "Vị trí mặc định của hộp thoại",
+    "prefs.dialog_side_note": "Mở hộp thoại lệnh và tùy chọn phác thảo ở cạnh phải của khung nhìn (mặc định) hoặc ở bên trái, cạnh Trình duyệt và Lịch sử."
+  },
+  "zh": {
+    "prefs.dialog_side": "对话框默认位置",
+    "prefs.dialog_side_note": "在视图右侧边缘（默认）或左侧浏览器和历史记录旁打开命令对话框和草图选项。"
+  }
+}

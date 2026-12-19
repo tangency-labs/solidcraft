@@ -738,6 +738,28 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         crate::scenario::publish_handle(&format!("dialog:{}:{}", tr!(app, "prefs.dialog_buttons"), app.tr_by_id(label)), at);
                     }
                 }
+                ui_kit::settings_row_help(ui, tr!(app, "prefs.dialog_side"), tr!(app, "prefs.dialog_side_note"), |ui| {
+                    let sides = [crate::prefs::DialogSide::Left, crate::prefs::DialogSide::Right];
+                    let mut selected = sides.iter().position(|s| *s == app.preferences.dialog_side).unwrap_or(1);
+                    if ui_kit::segmented(
+                        ui,
+                        &mut selected,
+                        &[tr!(app, "prefs.left"), tr!(app, "ui.right")],
+                        ui_kit::Segments { intrinsic: true, ..Default::default() },
+                    ) && let Some(side) = sides.get(selected)
+                        && app.preferences.dialog_side != *side
+                    {
+                        let previous = app.preferences.dialog_side;
+                        app.preferences.dialog_side = *side;
+                        crate::panel_runtime::apply_sketch_dialog_side(app, previous);
+                    }
+                });
+                let side_row = tr!(app, "prefs.dialog_side");
+                for (label, key) in [("prefs.left", "left"), ("ui.right", "right")] {
+                    if let Some(at) = crate::scenario::handle_at(&format!("dialog:{side_row}:{}", app.tr_by_id(label))) {
+                        crate::scenario::publish_handle(&format!("prefs:dialog_side:{key}"), at);
+                    }
+                }
             });
             layout_check(
                 ui,

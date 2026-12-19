@@ -889,6 +889,27 @@ pub enum HistorySketches {
     UnderFeature,
 }
 
+/// Which side of the viewport command dialogs open on (Preferences › Layout & Panels › Dialogs).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DialogSide {
+    /// Right edge of the viewport (the default). Also what a value this version doesn't know
+    /// reads as (`lenient`).
+    #[default]
+    Right,
+    /// Left edge of the free workspace, beside the Browser and History panels.
+    Left,
+}
+
+impl DialogSide {
+    pub const fn frame_side(self) -> crate::frame::Side {
+        match self {
+            Self::Right => crate::frame::Side::Right,
+            Self::Left => crate::frame::Side::Left,
+        }
+    }
+}
+
 /// How unsuppressing an upstream feature in the 2D Timeline affects downstream dependents.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -2422,6 +2443,7 @@ fn defaults(app: &mut SolveApp, page: usize) {
     }
     let (msaa, window_system, adapter) = (app.preferences.msaa, app.preferences.window_system.clone(), app.preferences.graphics_adapter.clone());
     let units = app.preferences.default_units.clone();
+    let previous_side = app.preferences.dialog_side;
     reset_preferences(&mut app.preferences, page);
     // A setting the organization's policy sets keeps its value, and the person's own choice stays
     // kept for when the policy goes.
@@ -2448,6 +2470,9 @@ fn defaults(app: &mut SolveApp, page: usize) {
         PAGE_LAYOUT => {
             app.ui.layout = app.preferences.layout;
             app.ui.show_navigation_bar = true;
+            if app.preferences.dialog_side != previous_side {
+                crate::panel_runtime::apply_sketch_dialog_side(app, previous_side);
+            }
         }
         PAGE_ASSISTANT => app.ui.agent_cursor = Default::default(),
         PAGE_TOOLS => app.ui.tool_cursor = false,
@@ -3345,6 +3370,7 @@ impl prefs_window::Host for SolveApp {
         }
         let up = self.preferences.up_axis.clone();
         snapshot.clone().restore_other_preferences(self)?;
+        crate::panel_runtime::remember_sketch_dialog_side(self);
         if self.preferences.up_axis != up {
             up_axis_changed(self);
         }
@@ -5588,6 +5614,7 @@ fn apply_preferences(app: &mut SolveApp, new: Prefs, p: &serde_json::Value) -> R
     }
     let units_changed = new.default_units != app.preferences.default_units;
     let up_changed = new.up_axis != app.preferences.up_axis;
+    let previous_side = app.preferences.dialog_side;
     let graphics_changed = new.msaa != app.preferences.msaa
         || new.window_system != app.preferences.window_system
         || new.graphics_adapter != app.preferences.graphics_adapter;
@@ -5601,6 +5628,9 @@ fn apply_preferences(app: &mut SolveApp, new: Prefs, p: &serde_json::Value) -> R
         app.prefs_window.grants_revision += 1;
     }
     app.preferences = new;
+    if app.preferences.dialog_side != previous_side {
+        crate::panel_runtime::apply_sketch_dialog_side(app, previous_side);
+    }
     crate::plugins::sync_policy(app);
     sync_surface_analysis(app);
     crate::render_workspace::apply_memory_policy(app);
@@ -8678,6 +8708,7 @@ mod tests {
             ("design_reuse_views", json!(false), PAGE_LAYOUT),
             ("design_reopen_views", json!(true), PAGE_LAYOUT),
             ("dialog_buttons", json!("top"), PAGE_LAYOUT),
+            ("dialog_side", json!("left"), PAGE_LAYOUT),
             ("toast_place", json!("centre"), PAGE_LAYOUT),
             ("operations_panel", json!(false), PAGE_LAYOUT),
             ("file_operations_wait", json!(true), PAGE_LAYOUT),
@@ -13663,6 +13694,37 @@ mod tests {
         assert_eq!(h.app.preferences.dialog_buttons, DialogButtons::Bottom);
         h.call("ui.prefs", json!({"button": "cancel"}));
         assert_eq!(h.app.preferences.dialog_buttons, DialogButtons::Top);
+    }
+
+    #[test]
+    fn dialog_side_defaults_right_and_follows_preferences_transactions() {
+        let old: Prefs = serde_json::from_value(json!({"ribbon_labels": false})).unwrap();
+        assert_eq!(old.dialog_side, DialogSide::Right, "settings from before keep dialogs on the right");
+        assert_eq!(lenient(&json!({"dialog_side": "middle"})).dialog_side, DialogSide::Right);
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        super::reveal_preference(&mut h, "prefs:dialog_side:left");
+        let left_at = crate::scenario::handle_at("prefs:dialog_side:left").unwrap();
+        let right_at = crate::scenario::handle_at("prefs:dialog_side:right").unwrap();
+        assert!(left_at.x < right_at.x, "Left option must appear to the left of Right");
+        h.step(&json!({"click": {"handle": "prefs:dialog_side:left"}})).unwrap();
+        assert_eq!(h.app.preferences.dialog_side, DialogSide::Left);
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.dialog_side, DialogSide::Right);
+
+        let reply = h.call("ui.prefs", json!({"dialog_side": "left"}));
+        assert_eq!(reply["result"]["dialog_side"], "left");
+        let mut restored = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        restored.load_prefs(&h.app.prefs());
+        assert_eq!(restored.preferences.dialog_side, DialogSide::Left);
+        let before = h.app.preferences.clone();
+        assert!(control(&mut h.app, &json!({"dialog_side": "middle"})).is_err());
+        assert_eq!(h.app.preferences, before, "an unknown value changes nothing");
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.call("ui.prefs", json!({"button": "defaults"}));
+        assert_eq!(h.app.preferences.dialog_side, DialogSide::Right);
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(h.app.preferences.dialog_side, DialogSide::Left);
     }
 
     /// CATIA's preset (#14589): the middle button alone pans, middle + left or right turns the

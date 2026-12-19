@@ -500,3 +500,267 @@ fn redefine_sketch_docks_beside_the_navigation_bar() {
     let again = open(&mut h);
     assert!(level(again), "opens docked again: {again:?}");
 }
+
+#[test]
+fn dialog_side_left_opens_beside_browser_without_overlapping() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+
+    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+        let mut h = Harness::new();
+        h.call("ui.set", json!({"layout": mode}));
+        h.call("ui.resize", json!({"width": 1600.0, "height": 900.0}));
+        h.call("ui.prefs", json!({"dialog_side": "left"}));
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.step(&json!({"start": "solid.extrude"})).unwrap();
+        h.frames(8);
+        let dialog = h.app.viewport.dialog_rect.unwrap();
+        let viewport = h.app.viewport.rect.unwrap();
+        let left_panels = crate::shell::left_panels(&h.app);
+        assert!(!left_panels.is_empty(), "mode={mode:?}: browser must be on the left");
+        let browser_right = left_panels.iter().map(|r| r.right()).fold(f32::NEG_INFINITY, f32::max);
+        let gap = crate::ui_kit::Container::for_layout(h.app.ui.layout, crate::ui_kit::Surface::Feature).gap();
+        assert!(
+            dialog.left() >= browser_right + gap - 1.0,
+            "mode={mode:?}: dialog {dialog:?} overlapped left panels (browser_right={browser_right}, gap={gap})"
+        );
+        assert!(dialog.left() < viewport.center().x, "mode={mode:?}: dialog {dialog:?} should stay on the left half");
+        assert!(viewport.expand(1.0).contains_rect(dialog), "mode={mode:?}: dialog {dialog:?} outside {viewport:?}");
+    }
+}
+
+#[test]
+fn sketch_options_and_sketch_dialogs_pin_right_of_browser_when_dialog_side_left() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+
+    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+        let mut h = Harness::new();
+        h.call("ui.set", json!({"layout": mode}));
+        h.call("ui.resize", json!({"width": 1600.0, "height": 900.0}));
+        h.call("ui.prefs", json!({"dialog_side": "left"}));
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.frames(8);
+
+        let viewport = h.app.viewport.rect.unwrap();
+        let browser = h.app.shell.browser.unwrap();
+        let palette = h.app.viewport.palette_rect.expect("sketch palette must be open during active sketch");
+        assert!(palette.center().x < viewport.center().x, "mode={mode:?}: sketch palette {palette:?} must be on the left half of {viewport:?}");
+        assert!(
+            palette.left() >= browser.right() - 1.0,
+            "mode={mode:?}: sketch palette {palette:?} must sit right of browser {browser:?} without overlap"
+        );
+        assert!(viewport.expand(1.0).contains_rect(palette), "mode={mode:?}: sketch palette {palette:?} outside {viewport:?}");
+
+        h.step(&json!({"start": "sketch.project"})).unwrap();
+        h.frames(8);
+
+        let palette = h.app.viewport.palette_rect.expect("sketch palette must stay open while a sketch dialog runs");
+        let dialog = h.app.viewport.dialog_rect.expect("sketch dialog must be open");
+        let gap = crate::ui_kit::Container::for_layout(h.app.ui.layout, crate::ui_kit::Surface::Feature).gap();
+        assert!(
+            dialog.left() >= palette.right() + gap - 1.0,
+            "mode={mode:?}: sketch dialog {dialog:?} must sit right of sketch palette {palette:?} (gap={gap})"
+        );
+        assert!(dialog.left() >= browser.right() - 1.0, "mode={mode:?}: sketch dialog {dialog:?} must not overlap browser {browser:?}");
+        assert!(dialog.left() < viewport.center().x, "mode={mode:?}: sketch dialog {dialog:?} should stay on the left side");
+        assert!(viewport.expand(1.0).contains_rect(dialog), "mode={mode:?}: sketch dialog {dialog:?} outside {viewport:?}");
+
+        h.call("ui.prefs", json!({"dialog_side": "right"}));
+        h.frames(8);
+
+        let palette = h.app.viewport.palette_rect.expect("sketch palette must stay open after switching dialog_side");
+        let dialog = h.app.viewport.dialog_rect.expect("sketch dialog must stay open after switching dialog_side");
+        assert!(palette.center().x > viewport.center().x, "mode={mode:?}: sketch palette {palette:?} should return to right side of {viewport:?}");
+        assert!(dialog.center().x > viewport.center().x, "mode={mode:?}: sketch dialog {dialog:?} should return to right side of {viewport:?}");
+        assert!(dialog.right() <= palette.left() + 1.0, "mode={mode:?}: sketch dialog {dialog:?} should clear right sketch palette {palette:?}");
+    }
+}
+
+#[test]
+fn dialog_side_left_fits_inside_640x480_viewport() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+
+    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+        let mut h = Harness::new();
+        h.call("ui.set", json!({"layout": mode}));
+        h.call("ui.resize", json!({"width": 640.0, "height": 480.0}));
+        h.call("ui.prefs", json!({"dialog_side": "left"}));
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.step(&json!({"start": "solid.extrude"})).unwrap();
+        h.frames(8);
+        let viewport = h.app.viewport.rect.unwrap();
+        let dialog = h.app.viewport.dialog_rect.expect("extrude dialog should open at 640x480");
+        assert!(dialog.is_finite() && dialog.is_positive(), "mode={mode:?}: invalid dialog rect {dialog:?}");
+        assert!(viewport.expand(1.0).contains_rect(dialog), "mode={mode:?}: dialog {dialog:?} clipped outside 640x480 {viewport:?}");
+        h.step(&json!({"widget": "Cancel"})).unwrap();
+
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.frames(8);
+        h.step(&json!({"start": "sketch.project"})).unwrap();
+        h.frames(8);
+        let viewport = h.app.viewport.rect.unwrap();
+        let dialog = h.app.viewport.dialog_rect.expect("sketch dialog should open at 640x480");
+        assert!(dialog.is_finite() && dialog.is_positive(), "mode={mode:?}: invalid sketch dialog {dialog:?}");
+        assert!(viewport.expand(1.0).contains_rect(dialog), "mode={mode:?}: sketch dialog {dialog:?} clipped outside 640x480 {viewport:?}");
+        if let Some(palette) = h.app.viewport.palette_rect {
+            assert!(viewport.expand(1.0).contains_rect(palette), "mode={mode:?}: sketch palette {palette:?} clipped outside 640x480 {viewport:?}");
+        }
+    }
+}
+
+#[test]
+fn dialog_side_left_zero_size_viewport_does_not_panic() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+
+    let mut h = Harness::new();
+    h.call("ui.prefs", json!({"dialog_side": "left"}));
+    for empty in [egui::Rect::ZERO, egui::Rect::NOTHING] {
+        let placed = crate::shell::dialog_placement(&h.app, empty, crate::frame::Side::Left);
+        assert_eq!(placed, empty);
+    }
+    assert_eq!(crate::shell::dialog_max_width(crate::frame::Side::Left, f32::NAN, egui::Rect::NOTHING), crate::frame::DIALOG_MIN_W);
+
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    assert!(h.app.dialog.is_some());
+    h.app.viewport.rect = Some(egui::Rect::ZERO);
+    let ctx = egui::Context::default();
+    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| crate::dialogs::show(&mut h.app, ui.ctx()));
+    out.textures_delta.clear();
+    assert!(h.app.dialog.is_some(), "zero-size guard should keep dialog intact without panicking");
+}
+
+#[test]
+fn default_right_preserves_floating_sketch_options() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    use solidcraft_engine::panels::{Destination, InstanceId, LayoutAction, Mutation, Point, SectionLocation, Size, Zone, next_section_id};
+
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1600.0, "height": 900.0}));
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.frames(8);
+
+    let instance = InstanceId::new(crate::sketch_palette::INSTANCE_ID).unwrap();
+    let layout = h.app.panel_runtime().unwrap().layout().layout().clone();
+    let section = next_section_id(&layout).unwrap();
+    let destination = Destination::NewSection {
+        section,
+        index: layout.sections.len().saturating_sub(1),
+        location: SectionLocation::Floating { origin: Point { x: 520.0, y: 200.0 } },
+        size: Size { width: 260.0, height: 320.0 },
+    };
+    h.app
+        .dispatch_panel_layout(LayoutAction::Apply {
+            expected_revision: None,
+            mutations: vec![Mutation::Move { instance: instance.clone(), destination }],
+        })
+        .unwrap();
+    h.frames(6);
+
+    let zone = h.app.panel_runtime().unwrap().layout().layout().containing(&instance).unwrap().location.zone();
+    assert_eq!(zone, Zone::Floating, "default DialogSide::Right must keep manually floated Sketch options floating");
+}
+
+#[test]
+fn default_right_preserves_left_docked_sketch_options_on_sketch_and_image_tool() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    use solidcraft_engine::panels::{
+        Destination, InstanceId, LayoutAction, Mutation, RelativePlacement, Size, Zone, next_column_id, next_section_id,
+    };
+
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1600.0, "height": 900.0}));
+    assert_eq!(h.app.preferences.dialog_side, crate::prefs::DialogSide::Right);
+
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.frames(8);
+
+    // User manually docks Sketch options on the left while Dialog side stays at the default Right.
+    let instance = InstanceId::new(crate::sketch_palette::INSTANCE_ID).unwrap();
+    let browser_id = InstanceId::new("browser").unwrap();
+    let layout = h.app.panel_runtime().unwrap().layout().layout().clone();
+    let browser = layout.containing(&browser_id).unwrap().clone();
+    let destination = Destination::Relative {
+        section: browser.id,
+        placement: RelativePlacement::AfterColumn,
+        new_section: next_section_id(&layout).unwrap(),
+        new_column: Some(next_column_id(&layout).unwrap()),
+        size: Size { width: 260.0, height: 320.0 },
+    };
+    h.app
+        .dispatch_panel_layout(LayoutAction::Apply {
+            expected_revision: None,
+            mutations: vec![Mutation::Move { instance: instance.clone(), destination }],
+        })
+        .unwrap();
+    h.frames(6);
+    assert_eq!(
+        h.app.panel_runtime().unwrap().layout().layout().containing(&instance).unwrap().location.zone(),
+        Zone::Left,
+        "setup: Sketch options should be docked on the left"
+    );
+
+    // Starting a new sketch must keep Sketch options docked on the left.
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.frames(6);
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.frames(8);
+    assert_eq!(
+        h.app.panel_runtime().unwrap().layout().layout().containing(&instance).unwrap().location.zone(),
+        Zone::Left,
+        "default DialogSide::Right must keep left-docked Sketch options on the left on sketch start"
+    );
+
+    // Starting an image tool (Canvas) must also keep Sketch options docked on the left.
+    crate::sketch_tools::start_image_placement(&mut h.app, "canvas.insert", "picture.png".into());
+    h.frames(8);
+    assert_eq!(
+        h.app.panel_runtime().unwrap().layout().layout().containing(&instance).unwrap().location.zone(),
+        Zone::Left,
+        "default DialogSide::Right must keep left-docked Sketch options on the left when starting Canvas"
+    );
+}
+
+#[test]
+fn dialog_side_left_persists_sketch_options_across_new_session() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    use solidcraft_engine::panels::{InstanceId, Zone};
+
+    // Session 1: change Dialog default position to Left without ever starting a sketch.
+    let mut h1 = Harness::new();
+    h1.call("ui.resize", json!({"width": 1600.0, "height": 900.0}));
+    h1.frames(4);
+    assert_eq!(h1.app.preferences.dialog_side, crate::prefs::DialogSide::Right);
+    h1.call("ui.prefs", json!({"dialog_side": "left"}));
+    let saved = h1.app.prefs();
+
+    // Session 2: fresh app state restored from saved preferences & panel layout before any sketch.
+    let mut h2 = Harness::new();
+    h2.app.load_prefs(&saved);
+    h2.call("ui.resize", json!({"width": 1600.0, "height": 900.0}));
+    h2.frames(6);
+    assert_eq!(h2.app.preferences.dialog_side, crate::prefs::DialogSide::Left);
+
+    h2.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h2.frames(8);
+
+    let instance = InstanceId::new(crate::sketch_palette::INSTANCE_ID).unwrap();
+    let zone = h2.app.panel_runtime().unwrap().layout().layout().containing(&instance).unwrap().location.zone();
+    assert_eq!(zone, Zone::Left, "Sketch options must open on the left in a new session after saving Left");
+
+    let browser = h2.app.shell.browser.unwrap();
+    let palette = h2.app.viewport.palette_rect.expect("sketch palette must be open during active sketch");
+    assert!(palette.left() >= browser.right() - 1.0, "sketch palette {palette:?} must sit right of browser {browser:?} in the new session");
+}

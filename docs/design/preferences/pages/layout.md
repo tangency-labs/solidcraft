@@ -42,7 +42,7 @@ Source today: Interface page (`prefs/interface.rs`, `prefs/navbar.rs`).
 
 | Label | Control | Edits | Default | Hover | Figure | Notes |
 |---|---|---|---|---|---|---|
-| Open | Segmented: At the view's edge / In the left column | `Prefs.dialog_place` (`dialog_column::DialogPlace`: Edge, LeftColumn) | Edge | none | none | |
+| Dialog default position | Segmented: Left / Right | `Prefs.dialog_side` (`prefs::DialogSide`: Left, Right) | Right | "Open command dialogs and Sketch options on the right edge of the view (the default) or on the left, beside the Browser and History." | none | Left docks dialogs beside the Browser (and moves Sketch options beside the Browser, with active sketch dialogs to its right), #8168. |
 | OK and Cancel | Segmented: Bottom / Top | `Prefs.dialog_buttons` (`ui_kit::DialogButtons`) | Bottom | none | none | |
 | Also in the view's corner | Checkbox | `Prefs.view_confirm_corner` | `false` | "While a dialog or sketch is open." | none | |
 
