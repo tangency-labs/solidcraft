@@ -17441,12 +17441,20 @@ fn a_round_fading_at_a_slot_mouth_keeps_one_tangent_across_its_arcs() {
     assert_eq!(result.dropped, [false, false]);
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     let (record, _) = b.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    let two_quadratic_spans = [0.0, 0.0, 0.0, 0.5, 0.5, 1.0, 1.0, 1.0];
     let mut tips = 0;
     for face in &record.faces {
         if !matches!(face.loops.as_slice(), [Loop::Edges { edges }] if edges.len() == 3) {
             continue;
         }
-        let Surface::RationalSpline { homogeneous, .. } = &face.surface else {
+        let Surface::RationalSpline {
+            homogeneous,
+            u_knots,
+            v_knots,
+            ..
+        } = &face.surface
+        else {
             continue;
         };
         // On two quadratic spans of equal length the one-sided derivatives agree
@@ -17457,11 +17465,17 @@ fn a_round_fading_at_a_slot_mouth_keeps_one_tangent_across_its_arcs() {
                 assert!((a[i] + b[i] - 2.0 * m[i]).abs() < 1e-10);
             }
         };
-        if let [_, a, m, c, _] = homogeneous.as_slice() {
+        if u_knots == &two_quadratic_spans {
+            let [_, a, m, c, _] = homogeneous.as_slice() else {
+                panic!("two quadratic spans need five rows of control points");
+            };
+            assert_eq!(a.len(), m.len());
+            assert_eq!(m.len(), c.len());
             for ((x, y), z) in a.iter().zip(m).zip(c) {
                 check(x, y, z);
             }
         } else {
+            assert_eq!(v_knots, &two_quadratic_spans);
             for row in homogeneous {
                 assert_eq!(row.len(), 5);
                 check(&row[1], &row[2], &row[3]);
@@ -17481,6 +17495,9 @@ fn rounding_the_wall_foot_with_its_ends_keeps_every_plate_edge() {
 }
 
 fn check_slotted_plate(radius: f64) {
+    use solidcore::surface::procedural_blend::exact::ExactClass;
+    use solidcore_record::brep::{Loop, Surface};
+
     rig_fixes();
     let (b, picked) = slotted_plate_and_top_edges();
     assert_eq!(picked.len(), 114);
@@ -17502,9 +17519,28 @@ fn check_slotted_plate(radius: f64) {
     assert_eq!(result.dropped, vec![false; picked.len()]);
     assert!(b.check(CheckLevel::All).unwrap().is_valid());
     assert!(b.volume(1e-10).unwrap() < before);
+    let (record, _) = b.to_record().unwrap();
+    assert_eq!(record.shells.len(), 1);
+    let runouts = record.faces.iter().filter(|face| {
+        matches!(&face.surface, Surface::RationalSpline { .. })
+            && matches!(face.loops.as_slice(), [Loop::Edges { edges }] if edges.len() == 3)
+    });
+    assert_eq!(
+        runouts.count(),
+        4,
+        "one triangular runout at each slot mouth"
+    );
     let (_, brep) = kernel_copy(&b);
+    let mut exact_rounds = 0;
     for &f in brep.face_list() {
         let s = brep.face(f).unwrap().surface.as_ref().unwrap();
+        if let Some(BlendRef::Exact { round, .. }) = s.procedural_blend() {
+            if round.class == ExactClass::Conic
+                && (round.radius() - radius).abs() <= brep.tolerance()
+            {
+                exact_rounds += 1;
+            }
+        }
         let mixed = matches!(
             s.procedural_blend(),
             Some(BlendRef::Corner { corner, .. })
@@ -17512,6 +17548,7 @@ fn check_slotted_plate(radius: f64) {
         );
         assert!(!mixed, "a Mixed corner's face");
     }
+    assert_eq!(exact_rounds, 4, "one exact round at each slot mouth");
 }
 
 fn auto_turn_options() -> BlendOptions {
