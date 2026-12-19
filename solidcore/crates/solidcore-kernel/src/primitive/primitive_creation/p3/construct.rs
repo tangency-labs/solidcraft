@@ -94,7 +94,7 @@ use crate::surface::surface::{
 };
 use crate::sweep::skin_ends::{
     end_tangents_of, leave_regular, leaves_of, skinned_surface_leaving,
-    skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd,
+    skinned_surface_with_chord_ends, skinned_surface_with_end_tangents, SkinEnd, SkinStarts,
 };
 use crate::sweep::topology_sweep::access::{FaceRef, RegionRef};
 use crate::topology::{Brep, BrepId, EdgeuseId, FaceId};
@@ -970,7 +970,7 @@ impl PrimitiveCreation {
             approx_tol,
             degree,
             [SkinEnd::Free; 2],
-            false,
+            SkinStarts::default(),
             new_faces,
             None,
         )
@@ -986,7 +986,7 @@ impl PrimitiveCreation {
     /// [`SkinEnd::Square`] end leaves square to its section's plane
     /// ([`crate::sweep::skin_ends::end_tangents_of`]), every loop of the section alike.
     ///
-    /// `matched` says the sections come matched, wound and started alike (not upstream:
+    /// `starts.matched` says the sections come matched, wound and started alike (not upstream:
     /// [`crate::sweep::loft_sections::match_loft_section_runs`]): a section whose plane turns
     /// from the one before is then skinned as given, where otherwise it is turned round when it
     /// faces back from the step between the sections' centroids and its start moves to the
@@ -1009,7 +1009,7 @@ impl PrimitiveCreation {
         approx_tol: f64,
         degree: usize,
         ends: [SkinEnd; 2],
-        matched: bool,
+        starts: SkinStarts,
         new_faces: &mut Vec<FaceId>,
         mut trace: Option<&mut SkinTrace>,
     ) -> Result<()> {
@@ -1126,7 +1126,7 @@ impl PrimitiveCreation {
             for (j, (mut composite, mut edges)) in composites.into_iter().enumerate() {
                 let circle = loop_circle_centre(&composite);
                 // Matched sections are wound and started as the match pairs them: kept.
-                if align && !matched {
+                if align && !starts.matched {
                     if let Some(previous) = previous_loops.get(j) {
                         align_section_loop(
                             a.kernel(brep)?,
@@ -1136,16 +1136,21 @@ impl PrimitiveCreation {
                             reverse,
                         )?;
                     }
-                } else if let (false, Some(centre), Some(Some(previous_centre))) =
-                    (matched, circle, previous_circles.get(j))
-                {
+                } else if let (false, true, Some(centre), Some(Some(previous_centre))) = (
+                    starts.matched,
+                    starts.align_circle_seams,
+                    circle,
+                    previous_circles.get(j),
+                ) {
                     // (not upstream) a circle after a circle has no corner to pair: where it
                     // starts is only where it was drawn from. Started at another angle than the
                     // circle before, its wall would twist (a bore between two circles drawn from
                     // +x and +y, found by SCX's truth catalogue), so it is started again at the
                     // angle the circle before starts at (`circle_turned_to`, towards the circle
                     // before's start moved by the step between the centres). A circle started
-                    // there already keeps its curve as it is.
+                    // there already keeps its curve as it is. With `align_circle_seams` false the
+                    // circle keeps its start, as drawn (a ruled skin between circles drawn a
+                    // quarter turn apart: a hyperboloid).
                     if let Some(previous) = previous_loops.get(j) {
                         let from = previous.evaluate_point(previous.natural_interval().min())?;
                         let target = centre + (from - *previous_centre);

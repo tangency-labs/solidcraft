@@ -1221,3 +1221,35 @@ fn default_placed_parts_list_shifts_left_when_right_column_hits_title_block() {
     assert!((b1.min.x - b2.max.x - TABLE_GAP_MM).abs() < 1e-6, "second shifted left by {TABLE_GAP_MM} mm: {b1:?} vs {b2:?}");
     assert!((b1.max.y - b2.max.y).abs() < 1e-6, "second stays aligned with the top margin: {b1:?} vs {b2:?}");
 }
+
+/// The ribbon's Revision Table puts the drawing's revision table on the sheet it names, at its
+/// bottom left, as `drawing.table.add` with kind `revision` does, in one undo step; a sheet the
+/// drawing hasn't got is refused and changes nothing.
+#[test]
+fn revision_table_puts_the_revision_table_on_the_sheet() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let steps = s.undo.len();
+    let added = run(&mut s, REVISION_TABLE, json!({"sheet": sheet}));
+    assert_eq!(added["record"]["kind"], json!("revision"), "{added}");
+    assert_eq!(added["record"]["place"]["anchor"]["corner"], json!("bottom_left"), "{added}");
+    assert_eq!((s.undo.len(), s.drawing("test").unwrap().tables.len()), (steps + 1, 1));
+    let before = s.drawing("test").unwrap().clone();
+    assert!(refused(&mut s, REVISION_TABLE, json!({"sheet": "Nowhere"})).contains("Nowhere"));
+    assert!(s.execute(REVISION_TABLE, &json!({"sheet": sheet, "kind": "revision"})).is_err(), "it takes only the sheet");
+    assert_eq!(*s.drawing("test").unwrap().clone(), *before);
+}
+
+/// The ribbon's Revision Table (`drawing.revision_table`) puts a revision table on the sheet named,
+/// at the bottom left, as one undo step.
+#[test]
+fn the_ribbons_revision_table_goes_on_the_sheet() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let steps = s.undo.len();
+    let placed = run(&mut s, "drawing.revision_table", json!({"sheet": sheet}));
+    assert_eq!(placed["record"]["kind"], json!("revision"), "{placed}");
+    assert_eq!(placed["record"]["place"]["anchor"]["corner"], json!("bottom_left"), "{placed}");
+    assert_eq!(s.undo.len(), steps + 1);
+    assert_eq!(s.drawing("test").unwrap().tables.len(), 1);
+}

@@ -155,6 +155,11 @@ pub struct Quality {
     pub levels: usize,
 }
 #[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Isolate {
+    pub isolated: bool,
+}
+#[derive(Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum ProjectionTool {
     Flatten,
@@ -177,10 +182,63 @@ pub struct Project {
     pub direction: Option<[f64; 3]>,
     pub origin: Option<[f64; 3]>,
 }
+#[derive(Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SmoothMode {
+    /// Toward the average of the neighbours along the cage edges.
+    #[default]
+    Smooth,
+    /// Only the part of that step along the cage.
+    EvenOut,
+}
+fn one() -> usize {
+    1
+}
+fn control_points() -> ProjectionPoints {
+    ProjectionPoints::Control
+}
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Smooth {
+    /// The points to move; every point when empty.
+    #[serde(default)]
+    pub vertices: Vec<usize>,
+    /// One weight from 0 to 1 for each of `vertices`, which scales `strength` for that point.
+    pub weights: Option<Vec<f64>>,
+    #[serde(default)]
+    pub mode: SmoothMode,
+    /// The part of each step a point takes, above 0 and at most 1.
+    #[serde(default = "half")]
+    pub strength: f64,
+    /// 1 to 100.
+    #[serde(default = "one")]
+    pub iterations: usize,
+    /// Control points unless `surface` is given.
+    #[serde(default = "control_points")]
+    pub points: ProjectionPoints,
+}
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Symmetry {
     pub axis: Option<usize>,
+}
+/// Points to freeze or unfreeze: given points, both ends of the given edges and the corners of
+/// the given logical faces, or with `all` every point.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Freeze {
+    #[serde(default)]
+    pub vertices: Vec<usize>,
+    #[serde(default)]
+    pub edges: Vec<[usize; 2]>,
+    #[serde(default)]
+    pub faces: Vec<usize>,
+    /// True freezes the points, false unfreezes them.
+    #[serde(default = "yes")]
+    pub freeze: bool,
+    /// Every point instead of the given ones; with `freeze: false` this unfreezes all.
+    #[serde(default)]
+    pub all: bool,
 }
 /// Which side of the mirror plane keeps its shape.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize, JsonSchema)]
@@ -314,6 +372,7 @@ pub struct ToolPreview {
     pub matching: Option<Match>,
     pub topology: Option<Topology>,
     pub project: Option<Project>,
+    pub smooth: Option<Smooth>,
     pub make_symmetric: Option<MakeSymmetric>,
     pub unweld: Option<Unweld>,
     pub weld: Option<Weld>,
@@ -433,6 +492,9 @@ pub struct ExtrudeDrag {
 }
 #[derive(Serialize, JsonSchema)]
 pub struct Reply {
+    /// Only the active Form is shown while sculpting.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub isolated: Option<bool>,
     /// Retained authoring data whose external support needs explicit reattachment (null when
     /// there is none).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -472,6 +534,9 @@ pub struct Reply {
     /// frame.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub symmetry_plane: Option<serde_json::Value>,
+    /// Frozen points: logical point IDs that edits leave where they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frozen: Option<Vec<usize>>,
     /// What Make Symmetric did: groups (mirrored pairs), fixed (points on the plane), moved,
     /// largest_move, mismatched, deviation.
     #[serde(skip_serializing_if = "Option::is_none")]

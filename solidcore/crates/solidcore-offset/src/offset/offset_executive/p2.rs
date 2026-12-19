@@ -574,7 +574,7 @@ fn prove_offset_neither_collapses_nor_folds(
     let distance = offset.offset_distance();
     let resolution = original.tolerance();
     check_reach(distance, resolution)?;
-    let least = least_wall(base, distance, Some(uv_box))?;
+    let least = least_wall(kernel, base, distance, Some(uv_box))?;
     if let Some(singular) = least.and_then(|radius| singular_at(radius, distance, resolution)) {
         if singular.collapses {
             return Err(Failure::new(
@@ -651,7 +651,7 @@ fn face_fold(
     let domain = crate::topology::face::p2::uv_domain(original, face)?;
     let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
     let distance = offset.offset_distance();
-    let least = least_wall(base, distance, Some(uv_box))?;
+    let least = least_wall(kernel, base, distance, Some(uv_box))?;
     Ok(
         match face_regularity(kernel, original, face, base, distance, uv_box, least)? {
             Regularity::Folds { largest, at } => Some((largest, at)),
@@ -1411,10 +1411,14 @@ fn collapsed_face_radius(
         };
         let domain = crate::topology::face::p2::uv_domain(original, face)?;
         let uv_box = [domain.min.x, domain.max.x, domain.min.y, domain.max.y];
-        Ok(
-            proved_singular(base, displacement, Some(uv_box), original.tolerance())?
-                .map(|singular| singular.radius),
-        )
+        Ok(proved_singular(
+            kernel,
+            base,
+            displacement,
+            Some(uv_box),
+            original.tolerance(),
+        )?
+        .map(|singular| singular.radius))
     };
     proved().ok().flatten().unwrap_or_else(|| distance.abs())
 }
@@ -2708,6 +2712,9 @@ impl OffsetExecutive {
             // (not upstream, #24625) past an edge where an open face's tangent step and
             // another neighbour part, the offsets rebuilt with the step carried on
             self.rebuild_around_open_lenses(kernel, original, notifications)?;
+            // (not upstream, #33621) a step up to an open face that a face's offset runs on
+            // through: the step cut by it, and that face carried up to the opening
+            self.rebuild_cut_open_steps(kernel, original, notifications)?;
             // (not upstream, solidcraft#18252) the recesses the move covers, closed
             self.rebuild_covered_recesses(kernel, original, notifications)?;
 
@@ -2804,6 +2811,7 @@ impl OffsetExecutive {
                         ))?;
                     }
                 }
+                self.side_walls_to_apexes(kernel, original, &mapped, notifications)?;
             }
 
             // cpp:1613–1703: retain owning-list order and the active face mark.
@@ -3056,6 +3064,177 @@ impl OffsetExecutive {
     /// Not upstream (WR-346): whether the face of original edge use `radial` collapsed.
     fn radial_collapsed_face(&self, original: &Brep, radial: EdgeuseId) -> Result<Option<FaceId>> {
         Ok(eu::face(original, radial)?.filter(|&f| self.is_collapsed_face(f)))
+    }
+
+    /// Not upstream (solidcraft#13704): the side walls of the open edges of a sheet's
+    /// collapsed faces ([`OffsetExecutive::open_collapsed_faces`]), each the cone over the
+    /// edge to the one point its offset closes on ([`Self::apex_of_open_collapsed_edge`]),
+    /// built after the other side walls, whose offset edges give that point. An edge with
+    /// no such point leaves the thickened sheet open along it: refused as the collapse it
+    /// is, naming the distance asked for (negative, as this is an inset, where the
+    /// executive holds its size) and the face's radius.
+    ///
+    /// # Errors
+    ///
+    /// [`OffsetFailure::Collapses`] for an edge with no apex or whose wall cannot be built;
+    /// cancellation.
+    fn side_walls_to_apexes(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &mut Brep,
+        mapped: &[EdgeuseId],
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        for face in self.open_collapsed_faces.clone() {
+            let refused = |kernel: &Kernel, original: &Brep, this: &Self| {
+                let displacement = this
+                    .collapsed_displacements
+                    .iter()
+                    .find(|&&(f, _)| f == face)
+                    .map(|&(_, d)| d);
+                collapses(
+                    kernel,
+                    original,
+                    face,
+                    -this.offset_distance(),
+                    displacement,
+                )
+            };
+            for edge in crate::topology::face::p4::edges(original, face, None, false, None)? {
+                kernel.check_cancelled(OP_EXTENDED)?;
+                if !eu::edge_is_lamina(original, edge)? {
+                    continue;
+                }
+                let Some(apex) = self.apex_of_open_collapsed_edge(original, face, edge, mapped)?
+                else {
+                    return Err(refused(kernel, original, self));
+                };
+                let mut stores = NotificationStores {
+                    records: &mut *notifications.records,
+                    attributes: &mut *notifications.attributes,
+                    key_of: notifications.result_key_of,
+                };
+                match self.build_side_wall_to_apex(
+                    kernel,
+                    original,
+                    edge,
+                    apex,
+                    Some(&mut NotifyState::from_kernel_stores(&mut stores)),
+                ) {
+                    Ok(()) => {}
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(_) => return Err(refused(kernel, original, self)),
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Not upstream (solidcraft#13704): the one point the offset of `edge`, an open edge of
+    /// the collapsed face `face`, closes on, if there is one:
+    /// - a sphere's face moved to its centre (not past it: past it, the sphere's turned
+    ///   offset bounds the solid, which no wall to a point closes): the centre;
+    /// - else the corner where the offsets of the open edges beside it end, at both of its
+    ///   ends (the faces beside the collapsed face are mated across it, so their offsets
+    ///   meet in one point at its open edge): that corner, where every such offset edge ends
+    ///   within ten times the approximation tolerance (or the body's, the larger) of it.
+    ///
+    /// `None` otherwise: an open edge with no other open edge at an end, offset edges ending
+    /// apart, or an offset edge that cannot be read.
+    fn apex_of_open_collapsed_edge(
+        &self,
+        original: &Brep,
+        face: FaceId,
+        edge: EdgeId,
+        mapped: &[EdgeuseId],
+    ) -> Result<Option<crate::math::Point3>> {
+        let tol = 10.0 * self.approximation_tol_3d().abs().max(original.tolerance());
+        if let Some(crate::surface::surface::SurfaceKind::Sphere(sphere)) = original
+            .face(face)?
+            .surface
+            .as_ref()
+            .map(crate::surface::surface::Surface::kind)
+        {
+            return Ok((self.offset_distance().abs() <= sphere.radius + tol)
+                .then(|| sphere.base.position().origin()));
+        }
+        let (Some(start), Some(end)) = (
+            crate::topology::edge::start_vertex(original, edge)?,
+            crate::topology::edge::end_vertex(original, edge)?,
+        ) else {
+            return Ok(None);
+        };
+        let Ok(offset) = self.required_offset_brep() else {
+            return Ok(None);
+        };
+        let mut corners: Vec<crate::math::Point3> = Vec::new();
+        // (whether an offset corner was found at the collapsed edge's start, and at its end)
+        let mut seen = (false, false);
+        for &edgeuse in mapped {
+            let Some(other) = eu::edge(original, edgeuse)? else {
+                continue;
+            };
+            if other == edge
+                || !eu::edge_is_lamina(original, other)?
+                || eu::face(original, edgeuse)?.is_some_and(|f| self.is_collapsed_face(f))
+            {
+                continue;
+            }
+            let (Some(os), Some(oe)) = (
+                crate::topology::edge::start_vertex(original, other)?,
+                crate::topology::edge::end_vertex(original, other)?,
+            ) else {
+                continue;
+            };
+            // (whether at the collapsed edge's start, whether at this edge's start)
+            let mut at: Vec<(bool, bool)> = Vec::new();
+            for (first, v) in [(true, start), (false, end)] {
+                if v == os {
+                    at.push((first, true));
+                }
+                if v == oe {
+                    at.push((first, false));
+                }
+            }
+            if at.is_empty() {
+                continue;
+            }
+            let Some(offset_edgeuse) = self.offset_edgeuse(edgeuse) else {
+                return Ok(None);
+            };
+            let Some(offset_edge) = eu::edge(offset, offset_edgeuse)? else {
+                return Ok(None);
+            };
+            let (Some(ns), Some(ne)) = (
+                crate::topology::edge::start_vertex(offset, offset_edge)?,
+                crate::topology::edge::end_vertex(offset, offset_edge)?,
+            ) else {
+                return Ok(None);
+            };
+            // the offset edge runs the way its original does where their chords agree
+            let (p0, p1) = (original.vertex(os)?.point, original.vertex(oe)?.point);
+            let (q0, q1) = (offset.vertex(ns)?.point, offset.vertex(ne)?.point);
+            let along = (p1 - p0).dot(q1 - q0);
+            if along.abs() <= tol * tol {
+                return Ok(None);
+            }
+            for (first, at_start) in at {
+                let corner = if at_start == (along > 0.0) { q0 } else { q1 };
+                if first {
+                    seen.0 = true;
+                } else {
+                    seen.1 = true;
+                }
+                corners.push(corner);
+            }
+        }
+        let Some(&first) = corners.first() else {
+            return Ok(None);
+        };
+        if !(seen.0 && seen.1) || corners.iter().any(|c| c.distance(first) > tol) {
+            return Ok(None);
+        }
+        Ok(Some(first))
     }
 
     /// Not upstream (WR-346): squeezes out the offset edge of original edge use
@@ -3922,19 +4101,11 @@ impl OffsetExecutive {
             let displacement = sense * self.offset_distance();
             // Not upstream (solidcraft#13704): a sheet's collapsed face with an open edge (a
             // bend thickened to its axis or past it, a half sphere to its centre) has no
-            // offset edge to rule that edge's side wall to, and no neighbour to mate across
-            // it there: the thickened sheet would be left open along it. Refused for its
-            // cause, as an unbridged collapsed face is in `do_extended_offset`. The distance
-            // it names is the one asked for: negative, as this is an inset, where the
-            // executive holds its size.
+            // offset edge to rule that edge's side wall to: the wall closes on the point the
+            // edge's offset shrinks to instead (`side_walls_to_apexes`), or the thicken is
+            // refused there for its cause
             if self.create_offset_solid() && face_has_lamina_edge(original, id)? {
-                return Err(collapses(
-                    kernel,
-                    original,
-                    id,
-                    -self.offset_distance(),
-                    Some(displacement),
-                ));
+                self.open_collapsed_faces.push(id);
             }
             self.collapsed_displacements.push((id, displacement));
             return Ok(());
@@ -5335,9 +5506,12 @@ fn run_shell_offset(
         let clipped = super::consumed::regularize(kernel, &attributed, faces, t)?;
         let was_clipped = clipped.is_some();
         let (mut source, open) = clipped.unwrap_or_else(|| (attributed, faces.to_vec()));
+        let sharpened = super::cancel::privately(kernel, |kernel| {
+            crate::offset::offset_faces::sharpen_inside_rounds(kernel, &mut source, &open, t)
+        })?;
         let seams = super::spline_seams::clear_crossed_seams(kernel, &mut source, &open, t)?;
         let triangles = !open.is_empty() && chart_planar_triangles(kernel, &mut source, &open)?;
-        (was_clipped || seams || triangles).then_some((source, open, triangles))
+        (was_clipped || sharpened || seams || triangles).then_some((source, open, triangles))
     } else {
         None
     };
