@@ -209,6 +209,8 @@ pub struct Override {
     pub flip: bool,
     /// Its own weld gap; empty: the frame's.
     pub gap: String,
+    /// Whether its butt is coped, once chosen on its row; none: the frame's Coped.
+    pub coped: Option<bool>,
     /// An edit's: the members in their saved order, and the Flip the row showed for it. While the row's Flip is
     /// unchanged they go back in that order, so OK leaves an order today's rules wouldn't give as it was.
     pub saved: Option<(Vec<String>, bool)>,
@@ -217,7 +219,7 @@ pub struct Override {
 impl Override {
     /// A new pick: the frame's type `corner`, unflipped, the frame's gap.
     fn new(pick: Sel, corner: usize) -> Override {
-        Override { pick, corner, flip: false, gap: String::new(), saved: None }
+        Override { pick, corner, flip: false, gap: String::new(), coped: None, saved: None }
     }
 }
 
@@ -1213,6 +1215,61 @@ fn read_override(o: &Value) -> Option<frame::CornerOverride> {
     serde_json::from_value(o.clone()).ok()
 }
 
+/// The rows that set every corner of `picks` at once, above their own rows: a type (a dash while they differ), a Gap
+/// (empty while they differ; the frame's gap as the hint) and Coped. Each sets that value on every one of them
+/// ([`set_corners`]). `frame`, `skip` and `labels` as [`corner_rows`] shows a row's type. True when Enter was pressed
+/// in the Gap.
+fn corners_together(
+    host: &mut impl ToolBody,
+    m: &mut Member,
+    picks: &[Sel],
+    (frame, skip, labels): (usize, usize, &[&str]),
+    (frame_coped, frame_gap): (bool, &str),
+) -> bool {
+    let rows: Vec<&Override> = m.overrides.iter().filter(|o| picks.contains(&o.pick)).collect();
+    let same = |values: Vec<String>| -> Option<String> {
+        let first = values.first().cloned()?;
+        values.iter().all(|v| *v == first).then_some(first)
+    };
+    let title = solidcraft_ui_text::format("ui.frame_corners_together", &[("count", &rows.len().to_string())]);
+    let mut options: Vec<&str> = labels.to_vec();
+    options.push("—");
+    let shown = same(rows.iter().map(|o| override_type(o.corner, frame).saturating_sub(skip).to_string()).collect());
+    let mut chosen = shown.and_then(|s| s.parse::<usize>().ok()).unwrap_or(labels.len());
+    let before = chosen;
+    let mut gap = same(rows.iter().map(|o| o.gap.trim().to_string()).collect()).unwrap_or_default();
+    let typed = gap.clone();
+    let was = same(rows.iter().map(|o| o.coped.unwrap_or(frame_coped).to_string()).collect()).as_deref() == Some("true");
+    let mut on = was;
+    let can = frame != NONE && rows.iter().any(|o| override_flips(override_type(o.corner, frame)));
+    let fields = vec![
+        Field::choice("type", "Corner Type", &mut chosen, &options),
+        Field::expr("gap", "Gap", &mut gap, frame_gap),
+        Field::toggle("coped", "Coped", &mut on).enabled(can),
+    ];
+    let enter = render(host, [Field::reference_card("frame_corners_together", &title, "frame_member", true, fields)]);
+    let corner = (chosen != before && chosen < labels.len()).then_some(chosen + skip);
+    set_corners(m, picks, corner, (gap != typed).then_some(gap.as_str()), (on != was).then_some(on));
+    enter
+}
+
+/// Give each of the corners `picks` type `corner`, gap `gap` (empty: the frame's) and Coped `coped`, each when given.
+/// A Coped equal to the frame's is the frame's: those corners follow it.
+fn set_corners(m: &mut Member, picks: &[Sel], corner: Option<usize>, gap: Option<&str>, coped: Option<bool>) {
+    let frame = m.coped;
+    for o in m.overrides.iter_mut().filter(|o| picks.contains(&o.pick)) {
+        if let Some(c) = corner {
+            o.corner = c;
+        }
+        if let Some(g) = gap {
+            o.gap = g.to_string();
+        }
+        if let Some(c) = coped {
+            o.coped = (c != frame).then_some(c);
+        }
+    }
+}
+
 fn corner_label(n: usize) -> String {
     tr!("ui.frame_corner_number", n = &n.to_string())
 }
@@ -1236,14 +1293,20 @@ fn corner_rows(host: &mut impl ToolBody, d: &mut Dialog, lit: Option<usize>, cro
         return false;
     }
     let frame = m.corner;
+    let frame_coped = m.coped;
     let frame_gap = if m.gap.trim().is_empty() { "0 mm".to_string() } else { m.gap.clone() };
     let mut enter = false;
     let choices = override_choices(frame);
     let skip = CORNER_TYPES.len() - choices.len();
     let labels: Vec<&str> = choices.iter().map(|c| c.1).collect();
+    // Two or more picked corners (not crossings, which have only Flip): one type, gap and Coped for them all.
+    let together: Vec<Sel> = picks.iter().enumerate().filter(|(n, _)| !crossings.get(*n).copied().unwrap_or(false)).map(|(_, p)| p.clone()).collect();
+    if together.len() >= 2 {
+        enter |= corners_together(host, m, &together, (frame, skip, &labels), (frame_coped, &frame_gap));
+    }
     let mut drop = None;
     for (n, pick) in picks.iter().enumerate() {
-        let Some(Override { corner, flip, gap, .. }) = m.overrides.iter_mut().find(|o| o.pick == *pick) else { continue };
+        let Some(Override { corner, flip, gap, coped, .. }) = m.overrides.iter_mut().find(|o| o.pick == *pick) else { continue };
         let label = corner_label(n + 1);
         let crossed = crossings.get(n).copied().unwrap_or(false);
         let Sel::ExternalSketchPoint { sketch, id } = pick else { continue };
@@ -1252,10 +1315,14 @@ fn corner_rows(host: &mut impl ToolBody, d: &mut Dialog, lit: Option<usize>, cro
         let mut shown = before;
         let enabled = crossed || override_flips(override_type(*corner, frame));
         let mut shown_flip = *flip && enabled;
+        // A butt (or Auto's) here coped on its own; unchosen, it follows the frame's Coped.
+        let can_cope = !crossed && override_flips(override_type(*corner, frame)) && frame != NONE;
+        let coped_before = coped.unwrap_or(frame_coped);
+        let mut shown_coped = coped_before;
         let mut remove = false;
         let remove_tip = solidcraft_ui_text::tr_label("Remove this corner");
         let remove_target = format!("dialog:button:{label}:×");
-        let fields = vec![
+        let mut fields = vec![
             if crossed {
                 Field::value("type", "Corner Type", solidcraft_ui_text::tr_label("Crossing"))
             } else {
@@ -1264,6 +1331,9 @@ fn corner_rows(host: &mut impl ToolBody, d: &mut Dialog, lit: Option<usize>, cro
             Field::toggle("flip", "Flip", &mut shown_flip).enabled(enabled),
             Field::expr("gap", "Gap", gap, &frame_gap),
         ];
+        if !crossed {
+            fields.push(Field::toggle("coped", "Coped", &mut shown_coped).enabled(can_cope));
+        }
         enter |= host.highlighted(
             &label,
             lit == Some(n),
@@ -1281,6 +1351,10 @@ fn corner_rows(host: &mut impl ToolBody, d: &mut Dialog, lit: Option<usize>, cro
         }
         if enabled {
             *flip = shown_flip;
+        }
+        // Ticked back to the frame's own Coped, the row follows the frame again.
+        if can_cope && shown_coped != coped_before {
+            *coped = (shown_coped != frame_coped).then_some(shown_coped);
         }
     }
     if let Some(pick) = drop
@@ -1337,11 +1411,19 @@ pub(crate) fn refused_corner(s: &Session, m: &Member, inputs: &[SelInput], pick:
 }
 
 /// The path's lines of sketch `sketch`, among which a corner is looked for: none (every line) under All Lines.
+/// With groups, every group's lines, as OK reads the corners over all of them.
 fn path_lines(m: &Member, inputs: &[SelInput], sketch: u64) -> Vec<String> {
     if m.all {
         return Vec::new();
     }
-    crate::selection::items(inputs, 0)
+    let every: Vec<Sel>;
+    let picked: &[Sel] = if m.groups.len() > 1 {
+        every = m.all_groups(inputs).into_iter().flat_map(|g| g.lines).collect();
+        &every
+    } else {
+        crate::selection::items(inputs, 0)
+    };
+    picked
         .iter()
         .filter_map(|x| match x {
             Sel::ExternalSketchCurve { sketch: k, id } | Sel::SketchCurve { id, sketch: Some(k) } => (*k == sketch).then(|| id.clone()),
@@ -1889,6 +1971,11 @@ fn flat_commands(app: &SolveApp, m: &Member, inputs: &[SelInput], extra: &Map<St
             if let Some(gap) = o.map(|o| o.gap.trim()).filter(|g| !g.is_empty()) {
                 entry["gap"] = json!(gap);
             }
+            // Its own Coped, where it has one: an override's Coped that equals the frame's stays its own, so a
+            // later change to the frame's Coped leaves this corner as it is.
+            if let Some(c) = o.and_then(|o| o.coped) {
+                entry["coped"] = json!(c);
+            }
             corners.push(entry);
         }
     }
@@ -2079,7 +2166,7 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
                 }
                 let flip = flipped(&lines);
                 let gap = o.gap.as_deref().map(|g| shown_expr(g, ValueKind::Length)).unwrap_or_default();
-                m.overrides.push(Override { flip, gap, saved: Some((lines, flip)), ..Override::new(pick, corner_index(&o.kind)) });
+                m.overrides.push(Override { flip, gap, coped: o.coped, saved: Some((lines, flip)), ..Override::new(pick, corner_index(&o.kind)) });
             }
             None => missing.push(o),
         }
@@ -2094,9 +2181,6 @@ pub fn for_feature(app: &SolveApp, feature: &solidcraft_engine::doc::Feature) ->
         if !pairs.is_empty() {
             extra.insert("pairs".into(), json!(pairs));
             extra.insert("next_pair".into(), json!(next_pair));
-        }
-        if *fit_ends {
-            extra.insert("fit_ends".into(), json!(true));
         }
         m.groups = groups
             .iter()
