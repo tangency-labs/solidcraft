@@ -1229,7 +1229,9 @@ fn corners_together(
 }
 
 /// Give each of the corners `picks` type `corner`, gap `gap` (empty: the frame's) and Coped `coped`, each when given.
+/// A Coped equal to the frame's is the frame's: those corners follow it.
 fn set_corners(m: &mut Member, picks: &[Sel], corner: Option<usize>, gap: Option<&str>, coped: Option<bool>) {
+    let frame = m.coped;
     for o in m.overrides.iter_mut().filter(|o| picks.contains(&o.pick)) {
         if let Some(c) = corner {
             o.corner = c;
@@ -1238,7 +1240,7 @@ fn set_corners(m: &mut Member, picks: &[Sel], corner: Option<usize>, gap: Option
             o.gap = g.to_string();
         }
         if let Some(c) = coped {
-            o.coped = Some(c);
+            o.coped = (c != frame).then_some(c);
         }
     }
 }
