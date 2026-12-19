@@ -9311,7 +9311,7 @@ mod tests {
         assert_eq!(block_link.map(|l| l["changed"].clone()), Some(json!(true)), "{links}");
         // None it can read: an error, and nothing to undo.
         let err = a.execute("component.update_links", &json!({"components": [third]})).unwrap_err().to_string();
-        assert!(err.contains("block"), "{err}");
+        assert!(err.contains("block") && err.contains("not a SolidCraft design") && !err.contains("HDR"), "{err}");
         // Malformed lists are refused.
         for bad in
             [json!({"components": []}), json!({"components": 3}), json!({"components": [first], "component": first}), json!({"components": ["nope"]})]
