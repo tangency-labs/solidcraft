@@ -6829,6 +6829,7 @@ impl Session {
             param_check: self.param_check,
             declared_overlaps: self.declared_overlaps.clone(),
             easyprint_upload: None,
+            workshop: None,
             keep_print_faces: self.keep_print_faces,
             keep_step_evaluations: self.keep_step_evaluations,
             appearance_library: None,
