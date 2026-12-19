@@ -2,14 +2,19 @@
 //! dimension's (or note's) entry as it was, all it drew and what that was drawn from, with its world
 //! state let go, so a closed drawing keeps no model; for the drawing closed last, each view's
 //! pictures' last pixels too, shown stale until drawn again. The drawing opened again starts from
-//! them. Only in memory, never saved.
+//! them. The pictures are only in memory, never saved; the views' lines are also kept in the
+//! design's file ([`solidcraft_io::SheetView`]): a drawing opened from it starts from them as from
+//! lines kept in memory ([`from_file`], [`saved`]).
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use solidcraft_doc::ModelState;
+use solidcraft_doc::drawing::Drawing;
+use solidcraft_doc::drawing::view::ResolvedView;
+use solidcraft_io::{SheetView, ShownBody};
 
-use super::{DimensionEntry, DrawnFill, DrawnSketch, Entry, SketchContext, SourceInputs};
+use super::{DimensionEntry, Drawn, DrawnFill, DrawnSketch, DrawnView, Entry, SketchContext, SourceInputs, SourceKey, Status, ThreadInfo, Vec2};
 
 /// Each closed drawing's last lines, by drawing.
 #[derive(Default)]
@@ -80,8 +85,73 @@ impl KeptLines {
     }
 
     /// Drawing `drawing`'s.
-    #[cfg(test)]
     pub(super) fn of(&self, drawing: u64) -> Option<&Kept> {
         self.0.get(&drawing)
     }
+}
+
+/// Drawing `d`'s lines its file kept ([`solidcraft_io::sheet_views`]), as lines kept in memory: each
+/// view's that still draws as it did when it was saved. Whether they show what the model shows now
+/// is asked as of any kept lines ([`super::keep_what_shows_the_same`]). Their lines name no body
+/// (picking draws them again, [`super::line_at`]); their dimensions are read again.
+pub(super) fn from_file(d: &Drawing, bytes: &[u8]) -> Kept {
+    let gone: Arc<ModelState> = Arc::default();
+    let kept = |saved: SheetView| -> Option<(u64, Entry)> {
+        let view = d.resolve_view(saved.view).ok().filter(|view| view.flat.is_none() && digest(view) == saved.resolved)?;
+        let frame = crate::drawing_view::frame_at(view.drawn(), view.scale.value, saved.frame_centre, Vec2::ZERO, super::CMD).ok()?;
+        let shows = saved.shows.into_iter().map(|b| (b.path, b.body, b.reference, b.geometry, b.threads)).collect();
+        let drawn = Drawn {
+            group: Some(saved.group),
+            status: Status::Drawn,
+            stats: None,
+            boundary: saved.boundary,
+            frame: Some(frame),
+            centre: saved.frame_centre,
+            owners: None,
+            why: saved.why,
+            hatches: Vec::new(),
+        };
+        let shows = Some(Arc::new(SourceKey(shows)));
+        // With its own choices alone: the file doesn't say what the design hid, so a view that shows
+        // only what the design shows is drawn again before its lines are current.
+        let view = DrawnView::own(view);
+        Some((saved.view, Entry { state: gone.clone(), shows, view, drawn, marks: Vec::new(), serial: 0, pixels: BTreeMap::new() }))
+    };
+    Kept { views: solidcraft_io::sheet_views(bytes).into_iter().filter_map(kept).collect(), ..Kept::default() }
+}
+
+/// View `id` as its file keeps it, when its entry is current: drawn as it draws now (`view`,
+/// [`crate::drawing_view::drawn_view`]), from a model that showed `now`. A flat pattern view's lines
+/// are quick to draw again, and aren't kept.
+pub(super) fn saved(id: u64, entry: &Entry, view: &DrawnView, now: &SourceKey) -> Option<SheetView> {
+    let Entry { drawn, shows, .. } = entry;
+    let current = view.flat.is_none() && shows.as_deref() == Some(now) && entry.view == *view;
+    let (true, Status::Drawn, Some(group), Some(_)) = (current, &drawn.status, &drawn.group, drawn.frame) else { return None };
+    let shown = |(path, body, reference, geometry, threads): &(Vec<u64>, String, bool, u64, Vec<ThreadInfo>)| ShownBody {
+        path: path.clone(),
+        body: body.clone(),
+        reference: *reference,
+        geometry: *geometry,
+        threads: threads.clone(),
+    };
+    Some(SheetView {
+        view: id,
+        resolved: digest(view),
+        shows: now.0.iter().map(shown).collect(),
+        group: group.clone(),
+        boundary: drawn.boundary,
+        frame_centre: drawn.centre,
+        why: drawn.why.clone(),
+    })
+}
+
+/// A view as it draws, as a number: the same in every run of one build (its `Debug` text holds no
+/// hash map, and [`DefaultHasher::new`] is the same in each), which is the only build that reads it.
+///
+/// [`DefaultHasher::new`]: std::collections::hash_map::DefaultHasher::new
+fn digest(view: &ResolvedView) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    format!("{view:?}").hash(&mut hasher);
+    hasher.finish()
 }
