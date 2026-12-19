@@ -2049,6 +2049,14 @@ fn outward_normal(
 /// move inward together and leave a positive radius too small for a fillet (#30027).
 /// The walls then meet on their sharp edge. The outer operand keeps the entire round.
 /// Zero and negative radii belong to the offset's own collapse test.
+///
+/// The least radius kept is the fillet builder's, eight tolerances, taken at the larger of
+/// the body's tolerance and the zone tolerance `SmTol` gives a model of the body's size
+/// ([`size_estimate_to_zone_tol_3d`] of its box's diagonal). A body made at 1e-5 that is
+/// tens of metres across holds its points only to that model's resolution (1e-3 past
+/// 50000), and a round below it cannot be proved on its surface where the offset extends it.
+///
+/// [`size_estimate_to_zone_tol_3d`]: crate::geom::tol::size_estimate_to_zone_tol_3d
 pub(super) fn sharpen_inside_rounds(
     k: &mut Kernel,
     b: &mut Brep,
@@ -2058,10 +2066,11 @@ pub(super) fn sharpen_inside_rounds(
     if open.is_empty() {
         return Ok(false);
     }
+    let resolution = model_resolution(k, b)?;
     let mut rounds = Vec::new();
     for f in crate::topology::brep::p1::faces(b, None)? {
         k.check_cancelled(OP)?;
-        if !open.contains(&f) && small_inside_round(k, b, f, open, wall)? {
+        if !open.contains(&f) && small_inside_round(k, b, f, open, wall, resolution)? {
             rounds.push(f);
         }
     }
@@ -2116,14 +2125,34 @@ pub(super) fn sharpen_inside_rounds(
     Ok(true)
 }
 
+/// The zone tolerance `SmTol` gives a model of `b`'s size, the diagonal of its box
+/// (0 for a body with no box).
+fn model_resolution(k: &Kernel, b: &mut Brep) -> Result<f64> {
+    use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
+
+    let options = BoundingBoxOptions {
+        expand_by_zone_tol_3d: false,
+        ..BoundingBoxOptions::default()
+    };
+    let extent = calculate_bounding_box(k, b, options)?;
+    if extent.is_init() {
+        return Ok(0.0);
+    }
+    Ok(crate::geom::tol::size_estimate_to_zone_tol_3d(
+        extent.size().length(),
+    ))
+}
+
 /// Read the radius from the cylinder or the exact rolling-ball definition. The
 /// radius alone cannot distinguish a fillet from a boss, a hole or a half round.
+/// `resolution` is the zone tolerance of a model of the body's size.
 fn small_inside_round(
     k: &Kernel,
     b: &mut Brep,
     f: FaceId,
     open: &[FaceId],
     wall: f64,
+    resolution: f64,
 ) -> Result<bool> {
     use crate::blend::fillet_section::interval::Ivl;
     use crate::surface::procedural_blend::{exact::ExactClass, BlendRef};
@@ -2149,7 +2178,7 @@ fn small_inside_round(
         && residual.is_positive()
         && residual.is_finite();
     if !resolved
-        || is_radius_supported(residual.hi, tol)
+        || is_radius_supported(residual.hi, tol.max(resolution))
         || !inside_round_turn_fits(k, s, radius, tol)?
     {
         return Ok(false);
