@@ -3359,6 +3359,11 @@ fn write(
             return Err(EngineError::FileChangedOnDisk(path.to_owned()));
         }
     }
+    // A file marked read-only on disk (a PDM marks checked-in files so) is never replaced: Unix
+    // would let the rename through. Refused before the drawings or the backup are written.
+    if !host_saving(s) && solidcraft_io::safe_write::is_read_only_on_disk(std::path::Path::new(path)) {
+        return Err(EngineError::Other(format!("{path}: the file is read-only on disk; save it to another file with file.save_as")));
+    }
     // A check that stops at a link graph limit does not refuse the save; the reply says so, as
     // opening the saved file will.
     let mut link_warning = None;
@@ -9361,6 +9366,39 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(!ro.read_only);
         ro.execute("file.save", &json!({})).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file marked read-only on disk (mode 444, or the read-only attribute on Windows) is never
+    /// replaced by a save: it stays byte for byte, and Save As to another file still works. The
+    /// same file made writable again saves as before.
+    #[test]
+    fn a_save_over_a_file_read_only_on_disk_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let own = dir.path().join("part.sc");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        s.execute("file.save_as", &json!({"path": own})).unwrap();
+        let before = std::fs::read(&own).unwrap();
+        let mut permissions = std::fs::metadata(&own).unwrap().permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&own, permissions.clone()).unwrap();
+
+        s.execute("solid.sphere", &json!({"diameter": 4})).unwrap();
+        let e = s.execute("file.save", &json!({"overwrite": true})).unwrap_err().to_string();
+        assert!(e.contains("read-only on disk") && e.contains("file.save_as"), "{e}");
+        assert_eq!(std::fs::read(&own).unwrap(), before, "the read-only file is untouched");
+        assert!(!solidcraft_io::safe_write::backup_path(&own).exists(), "no backup was written");
+        assert!(s.is_dirty(), "nothing was saved");
+
+        let copy = dir.path().join("part copy.sc");
+        s.execute("file.save_as", &json!({"path": copy})).unwrap();
+        assert!(!s.is_dirty() && copy.exists());
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&own, permissions).unwrap();
+        s.execute("file.save_as", &json!({"path": own})).unwrap();
+        assert_ne!(std::fs::read(&own).unwrap(), before, "a writable file still saves");
     }
 
     /// The design's own file under another spelling (`dir/./part.sc`, and `PART.sc` where the file

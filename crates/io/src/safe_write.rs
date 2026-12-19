@@ -590,6 +590,12 @@ pub fn write_atomic(path: &Path, bytes: &[u8], backup: bool) -> std::io::Result<
     write_atomic_with(path, bytes, backup, |_| {})
 }
 
+/// Whether `path` is a file marked read-only on disk: no write permission for anyone on Unix, the
+/// read-only attribute on Windows. Never in the browser, where the host stores files.
+pub fn is_read_only_on_disk(path: &Path) -> bool {
+    !cfg!(target_arch = "wasm32") && fs::metadata(path).is_ok_and(|m| m.is_file() && m.permissions().readonly())
+}
+
 /// Save a design with its backup. Capture the stamp of the file just written, before another
 /// writer can replace the destination. A browser design has no disk stamp.
 pub fn write_design_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<Option<FileStamp>> {
