@@ -130,6 +130,7 @@ fn run() -> Check {
     for _ in 0..3 {
         host.frame(vec![])
     }
+    assert!(host.labels.iter().any(|(s, _)| s == "{}"), "Solid Code toolbar button");
     assert!(host.labels.iter().any(|(s, _)| s.contains("Parent · ")));
     println!(
         "Indexed {} with {}.{} and {}.{}",

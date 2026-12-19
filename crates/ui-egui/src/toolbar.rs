@@ -1498,7 +1498,7 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
     let jobs = {
         let mut jobs = jobs;
         if app.tsx.is_some() {
-            jobs.push(("tsx.source", "</>", Ok(())));
+            jobs.push(("tsx.source", "{}", Ok(())));
         }
         jobs
     };
@@ -1535,7 +1535,12 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
             underline: (crate::environment::is_tab(&app.ui.tab) || app.ui.tab == "SHEET METAL").then(|| panel_accent(&t, &app.ui.tab, "")),
             handles: TAB_HANDLES,
         };
-        ribbon::tabs(ui, &row_data, row)
+        if jobs.iter().any(|(id, _, _)| *id == "tsx.source") {
+            let title = tr!(app, "tsx.title").to_string();
+            ribbon::tabs_with_button_tips(ui, &row_data, row, &[("tsx.source", &title)])
+        } else {
+            ribbon::tabs(ui, &row_data, row)
+        }
     };
     // The single editor is drawn on the foreground layer by shortcut_box::show, so it
     // can grow over the ribbon without being clipped to the tab row.
