@@ -171,9 +171,11 @@ impl NamedFace<'_> {
     /// The face's centre (the middle of its outline, `outline_centre`) and outward normal (the
     /// component's coordinates), when it is planar.
     ///
-    /// A face split into pieces (one plane, [`named_face`]) is centred on all of them together,
-    /// each piece's centre weighed by its area: a slot cut across the face leaves the joint where
-    /// the face's middle is now, not at the middle of the one piece it was found on (#32313).
+    /// A face split into pieces ([`named_face`]) is centred on the pieces on the plane of the one
+    /// it was found on, each piece's centre weighed by its area: a slot cut across the face leaves
+    /// the joint where the face's middle is now, not at the middle of the one piece it was found on
+    /// (#32313). A piece a later change moved off that plane is left out, so the joint stays on the
+    /// face it stands on.
     pub fn plane(&self) -> Result<Option<(Vec3, Vec3)>> {
         let faces = self.body.joint_faces()?;
         let centre = |face: usize| {
@@ -182,9 +184,13 @@ impl NamedFace<'_> {
             Some((outline_centre(&self.body.body, face, f.centroid, n).unwrap_or(f.centroid), n, f.area))
         };
         let Some((mut c, n, _)) = centre(self.face) else { return Ok(None) };
-        if self.pieces.len() > 1 {
+        if self.pieces.len() > 1
+            && let Some(found) = self.body.body.planar_face(self.face)
+        {
+            let on_its_plane =
+                |&f: &usize| f == self.face || self.body.body.planar_face(f).is_some_and(|p| solidcraft_kernel::planar::same_plane(&found, &p));
             let mut sum = (Vec3::ZERO, 0.0);
-            for (pc, _, area) in self.pieces.iter().filter_map(|&f| centre(f)) {
+            for (pc, _, area) in self.pieces.iter().filter(|f| on_its_plane(f)).filter_map(|&f| centre(f)) {
                 sum = (sum.0 + pc * area, sum.1 + area);
             }
             if sum.1 > 0.0 && sum.1.is_finite() {

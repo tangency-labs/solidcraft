@@ -9384,6 +9384,19 @@ mod tests {
                 "flip": true,
             }),
         );
+        // A second block on the near half of the top, which the slot leaves whole.
+        run(&mut s, "component.insert_design", json!({"path": block_path, "name": "Block"}));
+        run(
+            &mut s,
+            "joint.create",
+            json!({
+                "type": "planar",
+                "name": "OnNearHalf",
+                "a": {"occurrence": "Plate:1", "face": [50, 20, 10]},
+                "b": {"occurrence": "Block:2", "face": [10, 10, 0]},
+                "flip": true,
+            }),
+        );
         let before = run(&mut s, "joint.list", json!({}));
         assert_eq!(before["errors"], json!([]), "before the cut: {before}");
         let block_occ = s.doc.occurrences.iter().find(|o| o.name == "Block:1").unwrap().id;
@@ -9392,7 +9405,8 @@ mod tests {
         // The slot runs across the whole top (y 45..55), under the joint's origin: two pieces.
         run(&mut plate, "solid.box", json!({"length": 100, "width": 10, "height": 5, "corner": [0, 45, 5], "operation": "cut", "name": "Slot"}));
         run(&mut plate, "file.save", json!({}));
-        run(&mut s, "component.update_links", json!({}));
+        let update = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(update["updated"], json!(["Plate"]), "the cut plate was not read in: {update}");
 
         let after = run(&mut s, "joint.list", json!({}));
         assert_eq!(after["errors"], json!([]), "after the cut: {after}");
@@ -9403,6 +9417,17 @@ mod tests {
         for (a, b) in world_before.iter().flatten().zip(world_after.iter().flatten()) {
             assert!((a - b).abs() < 1e-6, "Block moved: before={world_before:?}, after={world_after:?}");
         }
+
+        // A later change raises the far piece 5 mm: the joint on the near piece stays on the near
+        // piece's plane, its centre not pulled up between the two pieces' heights.
+        run(&mut plate, "solid.offset_face", json!({"faces": [[50, 80, 10]], "distance": 5, "name": "Raise"}));
+        run(&mut plate, "file.save", json!({}));
+        let update = run(&mut s, "component.update_links", json!({}));
+        assert_eq!(update["updated"], json!(["Plate"]), "the raised plate was not read in: {update}");
+        let raised = run(&mut s, "joint.list", json!({}));
+        let joint = raised["joints"].as_array().unwrap().iter().find(|j| j["name"] == "OnNearHalf").unwrap();
+        let z = joint["frame_a"]["origin"][2].as_f64().unwrap();
+        assert!((z - 10.0).abs() < 1e-6, "OnNearHalf left its piece's plane: {joint}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
