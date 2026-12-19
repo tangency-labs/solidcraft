@@ -1,0 +1,1 @@
+split: with Certify geometry off, a trim seen on its edge's curve all along but off it at an end is raised as the proof raises it, not by twice that end gap
