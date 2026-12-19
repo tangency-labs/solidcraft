@@ -6428,6 +6428,36 @@ fn explode_show_keeps_a_move_equal_to_a_saved_views() {
     assert_eq!(s.pending_moves, moved);
 }
 
+/// Putting the placements back also puts back the view that showed them: after Restore Checkpoint
+/// and after Cancel Assemble, `explode.list` names the view shown then, not nothing because the
+/// view shown since is gone with the design it was made in.
+#[test]
+fn the_view_shown_is_named_again_after_a_checkpoint_or_cancelled_assemble() {
+    let view = |s: &mut Session, name: &str, z: i32| {
+        run(s, "explode.create", json!({"name": name, "moves": [{"occurrence": "B", "translate": [0, 0, z]}]}))["view"].clone()
+    };
+    let shown = |s: &mut Session| run(s, "explode.list", json!({}))["shown"].clone();
+    let mut s = rail();
+    let low = view(&mut s, "Low", 20);
+    run(&mut s, "explode.show", json!({"view": "Low"}));
+    let checkpoint = run(&mut s, "edit.checkpoint", json!({}))["checkpoint"].clone();
+    let extra = view(&mut s, "Extra", 70);
+    run(&mut s, "explode.show", json!({"view": "Extra"}));
+    assert_eq!(shown(&mut s), extra);
+    run(&mut s, "edit.restore_checkpoint", json!({"checkpoint": checkpoint}));
+    assert_eq!(shown(&mut s), low, "Low's placements are back, and Extra is gone");
+
+    let mut s = rail();
+    let low = view(&mut s, "Low", 20);
+    run(&mut s, "explode.show", json!({"view": "Low"}));
+    run(&mut s, "assemble.begin", json!({}));
+    let extra = view(&mut s, "Extra", 70);
+    run(&mut s, "explode.show", json!({"view": "Extra"}));
+    assert_eq!(shown(&mut s), extra);
+    run(&mut s, "assemble.cancel", json!({}));
+    assert_eq!(shown(&mut s), low, "Low's placements are back, and Extra is gone");
+}
+
 /// #26898: a view is still reported as shown beside a move not captured yet (#32484), and Undo
 /// reports the view whose placements it brings back.
 #[test]

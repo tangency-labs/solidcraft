@@ -155,6 +155,7 @@ pub(crate) struct Entry {
 pub(crate) struct Pending {
     moves: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
     exploded: std::collections::BTreeMap<u64, solidcraft_doc::Mat>,
+    exploded_view: Option<u64>,
     records: Vec<crate::PendingMoveRecord>,
     joint_bases: std::collections::BTreeMap<u64, (Vec<f64>, Vec<Option<String>>)>,
 }
@@ -164,6 +165,7 @@ impl Pending {
         Pending {
             moves: s.pending_moves.clone(),
             exploded: s.exploded.clone(),
+            exploded_view: s.exploded_view,
             records: s.pending_move_records.clone(),
             joint_bases: s.pending_joint_bases.clone(),
         }
@@ -285,6 +287,7 @@ pub(crate) fn cancel(s: &mut Session, label: &str) -> Option<usize> {
         s.doc = entry.doc;
         s.pending_moves = entry.pending.moves;
         s.exploded = entry.pending.exploded;
+        s.exploded_view = entry.pending.exploded_view;
         s.pending_move_records = entry.pending.records;
         s.pending_joint_bases = entry.pending.joint_bases;
         s.selection.clear();
