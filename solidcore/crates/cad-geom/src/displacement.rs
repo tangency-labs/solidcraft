@@ -113,11 +113,10 @@ impl Sample {
         // Normalising an oblique axis can leave a residual even at a point
         // exactly on it. Bound cancellation separately in each determinant:
         // a long axial component alone says nothing about the radial error.
-        if !(0..3).any(|i| {
-            let (j, k) = ((i + 1) % 3, (i + 2) % 3);
-            let scale = (axis[j] * offset[k]).abs() + (axis[k] * offset[j]).abs();
-            tangent[i].abs() > 4. * f64::EPSILON * scale
-        }) {
+        let [a, b, c] = axis.map(f64::abs);
+        let [x, y, z] = offset.map(f64::abs);
+        let scales = [b * z + c * y, c * x + a * z, a * y + b * x];
+        if !tangent.into_iter().zip(scales).any(|(value, scale)| value.abs() > 4. * f64::EPSILON * scale) {
             return None;
         }
         affine::directed_unit(vector::cross(tangent, axis))
