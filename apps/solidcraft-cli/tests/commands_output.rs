@@ -1,10 +1,10 @@
 //! The registry remains valid JSON and a closed pipeline reader must not cause a panic.
 
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 
 #[test]
 fn registry_output_is_complete_json() {
-    let output = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).arg("commands").output().unwrap();
+    let output = crate::cli_support::command().arg("commands").output().unwrap();
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
     let registry: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     let commands = registry.as_array().unwrap();
@@ -16,7 +16,7 @@ fn registry_output_is_complete_json() {
 
 #[test]
 fn closed_registry_pipe_exits_without_panicking() {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).arg("commands").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child = crate::cli_support::command().arg("commands").stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     // Close our read end before waiting. No sleeps or timing threshold are needed:
     // the registry is larger than the pipe buffer, so it cannot all be written first.
     drop(child.stdout.take());
@@ -26,7 +26,7 @@ fn closed_registry_pipe_exits_without_panicking() {
 }
 
 fn cli_output(args: &[&str]) -> std::process::Output {
-    Command::new(env!("CARGO_BIN_EXE_solidcraft-cli")).args(args).output().unwrap()
+    crate::cli_support::command().args(args).output().unwrap()
 }
 
 /// #20923: a word narrows the list to the commands whose id contains it; `--id` describes one.
