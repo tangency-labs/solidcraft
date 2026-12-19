@@ -2025,6 +2025,13 @@ pub(crate) fn weld_bead(app: &SolveApp, body: &solidcraft_engine::doc::ModelBody
     doc.welds.iter().any(|w| w.id == body.feature) && doc.feature(body.feature).is_none()
 }
 
+/// Whether a click (and `view.pick`) goes through this body to what is behind it: for now every
+/// weld bead does. The marquee calls [`weld_bead`] itself and always skips beads; only the click
+/// rule may come to depend on the Weld panel.
+pub(crate) fn bead_passes_click(app: &SolveApp, body: &solidcraft_engine::doc::ModelBody) -> bool {
+    weld_bead(app, body)
+}
+
 /// A body of the part being dragged or turned in Assemble mode: drawn see-through, as Ghost Frame
 /// Members draws a member, so the faces behind it show while it is lined up. Only drawn so: it is
 /// still picked as before.
@@ -7238,7 +7245,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         let Some(b) = st.bodies.get(i) else { continue };
         // A ghosted frame member's faces don't stop a click: it goes through to what is behind.
         // Nor do the faces of what an Isolate hid shown as wireframe: only its edges are drawn.
-        if (!through && !crate::viewport::body_shown(app, &b.name)) || frame_ghosted(app, b) || wire_ghost(app, b) || weld_bead(app, b) {
+        if (!through && !crate::viewport::body_shown(app, &b.name)) || frame_ghosted(app, b) || wire_ghost(app, b) || bead_passes_click(app, b) {
             continue;
         }
         let end_faces = match &ends {
@@ -7366,7 +7373,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     };
     for i in edge_bodies {
         let Some(b) = st.bodies.get(i) else { continue };
-        if (!through && !crate::viewport::body_shown(app, &b.name)) || weld_bead(app, b) {
+        if (!through && !crate::viewport::body_shown(app, &b.name)) || bead_passes_click(app, b) {
             continue;
         }
         // A ghosted frame member's vertices are picked, its edges are not.
@@ -7651,7 +7658,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                     || s.body_disabled(&b.name)
                     || frame_ghosted(app, b)
                     || wire_ghost(app, b)
-                    || weld_bead(app, b)
+                    || bead_passes_click(app, b)
                 {
                     continue;
                 }
