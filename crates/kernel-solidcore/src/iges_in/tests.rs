@@ -1202,3 +1202,52 @@ fn trim_gap_closed_by_later_unions_is_not_reported_open() {
     sew(&mut t, &mut sw, drafts);
     assert!(!t.warnings.iter().any(|w| w.contains("trim-loop joins stay open")), "{:?}", t.warnings);
 }
+
+/// A 504 edge's line may run past its vertices: here one runs from x = -1 to 11 between vertices
+/// at 0 and 10. The edge is the part between its vertices, so the 10 mm box still sews into one
+/// closed solid of 10 × 10 × 10 = 1000 mm³, as it did when copies were matched by midpoint.
+#[test]
+fn iges_box_with_an_edge_line_past_its_vertices_imports_closed() {
+    let good = iges_export_bodies(
+        &[ExportBody { name: "B".into(), body: &box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap(), color: None }],
+        &StepHeader::default(),
+    )
+    .unwrap();
+    // Parameter data by directory pointer (columns 65 to 72), continuation lines joined.
+    let mut data: Vec<(String, String)> = Vec::new();
+    for l in good.lines().filter(|l| l.as_bytes().get(72) == Some(&b'P') && l.len() >= 72) {
+        let de = l[64..72].trim().to_string();
+        match data.last_mut() {
+            Some((d, text)) if *d == de => text.push_str(&l[..64]),
+            _ => data.push((de, l[..64].to_string())),
+        }
+    }
+    // The 3D curves of the edge list: `504,n,` then five fields per edge, the curve first.
+    let (_, list) = data.iter().find(|(_, t)| t.starts_with("504,")).expect("an edge list");
+    let fields: Vec<&str> = list.trim_end().trim_end_matches(';').split(',').map(str::trim).collect();
+    let curves: Vec<&str> = fields.iter().skip(2).step_by(5).copied().collect();
+    let mut changed = false;
+    let text = good
+        .lines()
+        .map(|l| {
+            let edge_line = l.as_bytes().get(72) == Some(&b'P') && l.starts_with("110,") && curves.contains(&l[64..72].trim());
+            if changed || !edge_line {
+                return l.to_string();
+            }
+            let v: Vec<f64> = l[4..64].trim_end().trim_end_matches(';').split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            if !(v.len() == 6 && [v[1], v[2], v[4], v[5]].iter().all(|c| c.abs() < 1e-9) && (v[3] - v[0]).abs() > 9.0) {
+                return l.to_string();
+            }
+            changed = true;
+            let s = (v[3] - v[0]).signum();
+            let data = format!("110,{:?},0.,0.,{:?},0.,0.;", v[0] - s, v[3] + s);
+            format!("{data:<64}{}", &l[64..])
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(changed, "no edge line along x on y = z = 0");
+    let imp = iges_import(&text).unwrap();
+    assert_eq!(imp.bodies.len(), 1, "{:?}", imp.warnings);
+    let m = measure(&imp.bodies[0].body).unwrap();
+    assert!(imp.bodies[0].closed && rel(m.volume, 1000.0) < 1e-6, "volume {} {:?}", m.volume, imp.warnings);
+}

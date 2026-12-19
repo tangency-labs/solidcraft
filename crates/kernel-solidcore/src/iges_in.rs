@@ -1249,7 +1249,20 @@ impl<'a> Tr<'a> {
             r(near[1]),
             r(near[2])
         ));
-        *s
+        // The curve keeps its ends, but its samples run between the points nearest the joined
+        // vertices, as a 504 edge's do, so two faces' copies of it are compared alike.
+        let mut out = *s;
+        if let Some(geometry) = self.curves.get(&s.curve) {
+            let fractions: Vec<f64> = (0..SAMPLES).map(|k| k as f64 / (SAMPLES - 1) as f64).collect();
+            let samples = solidcore_ops::curve::edge_vertex_samples(&geometry.0, geometry.1, [pa, pb], gap + self.tol, &fractions);
+            if let Some(pts) = samples.ok().and_then(|samples| <[V3; SAMPLES]>::try_from(samples.iter().map(|p| p.point).collect::<Vec<_>>()).ok()) {
+                out.pts = pts;
+                out.q = pts[SAMPLES / 4];
+                out.mid = pts[SAMPLES / 2];
+                out.q3 = pts[3 * SAMPLES / 4];
+            }
+        }
+        out
     }
 
     /// The natural boundary of a B-spline surface (its four edge curves), for trimmed surfaces
@@ -1388,7 +1401,9 @@ impl Sewer {
             for &e in list {
                 let Some(ed) = self.edges.get(e) else { continue };
                 let (Some(ac), Some(bc)) = (t.curves.get(&ed.curve), t.curves.get(&s.curve)) else { continue };
-                if !same_curve(&ed.pts, ac, &s.pts, bc, self.tol) {
+                // Main's window for a shared edge's copies; every probe must still lie on the
+                // other copy, which tells a half circle from its chord.
+                if !same_curve(&ed.pts, ac, &s.pts, bc, 10.0 * self.tol + 1e-9) {
                     continue;
                 }
                 let fwd = if a != b {
