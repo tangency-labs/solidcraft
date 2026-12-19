@@ -80,7 +80,7 @@ use crate::nurbs::nurbs_srf::decompose_srf;
 use crate::nurbs::srf_basic::Surface as Nurb;
 
 use super::bernstein::{
-    add3, add3_bounded, cross, cross_bounded, deriv_u3, deriv_u3_bounded, deriv_v3,
+    add3, add3_bounded, basis_table, cross, cross_bounded, deriv_u3, deriv_u3_bounded, deriv_v3,
     deriv_v3_bounded, div_v1_3, div_v1_3_bounded, dot, dot_bounded, eval3, flip_v3, mul3,
     mul3_bounded, restrict3, scale3, scale3_bounded, sub3, sub3_bounded, transpose_uv3, unbounded3,
     Bernstein2, Bernstein3, Binomials, Bounded, Bounded3, MAX_DEGREE,
@@ -2739,6 +2739,21 @@ fn sampled_patch_bound(
     let [a, bb, c, e] = sub;
     #[allow(clippy::cast_precision_loss)] // SAMPLES is small
     let at = |i: usize| (i as f64 + 0.5) / SAMPLES as f64;
+    // the candidate patch at every sample at once (a tensor product of basis tables), where
+    // each of its coordinates is not of a degree the tables serve, at each sample alone
+    let ts: [f64; SAMPLES] = core::array::from_fn(at);
+    let [first, _, _] = gpatch;
+    let (du, dv) = first.degrees();
+    let candidate = basis_table(du, &ts)
+        .zip(basis_table(dv, &ts))
+        .and_then(|(bu, bv)| {
+            let [x, y, z] = gpatch;
+            Some([
+                x.values_on(&bu, &bv)?,
+                y.values_on(&bu, &bv)?,
+                z.values_on(&bu, &bv)?,
+            ])
+        });
     let mut exact = [[Vec3::default(); SAMPLES]; SAMPLES];
     let mut worst: f64 = 0.0;
     for (i, row) in exact.iter_mut().enumerate() {
@@ -2749,7 +2764,15 @@ fn sampled_patch_bound(
             let v = c + (e - c) * t;
             let (point, n) = point_and_normal_in(ub, vb, evals, u, v)?;
             *o = point + n * d;
-            let gap = (eval3(gpatch, s, t) - *o).length();
+            let on = candidate
+                .as_ref()
+                .and_then(|[x, y, z]| {
+                    let at =
+                        |g: &[[f64; SAMPLES]; SAMPLES]| g.get(i).and_then(|r| r.get(j)).copied();
+                    Some(Vec3::new(at(x)?, at(y)?, at(z)?))
+                })
+                .unwrap_or_else(|| eval3(gpatch, s, t));
+            let gap = (on - *o).length();
             if !gap.is_finite() {
                 return Err(invalid("a sampled distance is finite"));
             }
