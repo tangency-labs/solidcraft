@@ -1117,7 +1117,8 @@ impl FilletCorner {
         // The fork's (WR-697, e647dac): SmBlendCorner::MakeCornerTopology builds a Swept
         // turn its own way (MakeSweptTopology); its other events are the two-blend
         // construction below
-        let bridge = self.chamfer_bridge(k, target, [fil_solver1, fil_solver2])?;
+        let bridge =
+            self.bridge_foot && self.chamfer_bridge(k, target, [fil_solver1, fil_solver2])?;
         if bridge
             || self
                 .blend

@@ -48,7 +48,6 @@ impl FilletCorner {
         target: &mut crate::Brep,
         [first, second]: [&super::FilletSolver; 2],
     ) -> Result<bool> {
-        use crate::blend::fillet_solver::p5::is_concave_edge;
         let (Some(d), Some(other)) = (first.station_setback(), second.station_setback()) else {
             return Ok(false);
         };
@@ -61,35 +60,20 @@ impl FilletCorner {
         {
             return Ok(false);
         }
-        let (Some(v), Some(all @ [_, _, _]), Some(&[a, b])) = (
-            self.vertex,
-            self.all_eus.as_deref(),
-            self.solver_eus.as_deref(),
-        ) else {
+        let (Some(all @ [_, _, _]), Some(&[a, b])) =
+            (self.all_eus.as_deref(), self.solver_eus.as_deref())
+        else {
             return Ok(false);
         };
         let Some(&side) = all.iter().find(|&&eu| eu != a && eu != b) else {
             return Ok(false);
         };
-        let (Some(e), Some(f), Some(seam), Some(face)) = (
-            eu1::edge(target, a)?,
-            eu1::edge(target, b)?,
+        let (Some(seam), Some(face)) = (
             eu1::edge(target, side)?,
             face_by_two_edgeuses(target, Some(a), Some(b), Some(side))?,
         ) else {
             return Ok(false);
         };
-        let (smooth, _) = super::test_g1_continuity(
-            k,
-            target,
-            Some(v),
-            Some(e),
-            Some(f),
-            crate::math::rad_to_deg(crate::geom::tol::eff_zero_ang_rad()),
-        )?;
-        if !smooth || !is_concave_edge(k, target, e)? || !is_concave_edge(k, target, f)? {
-            return Ok(false);
-        }
         let (Some(curve), Some(plate)) = (
             super::edge::curve(target, seam)?,
             target.face(face)?.surface.as_ref(),

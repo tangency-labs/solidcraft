@@ -1413,6 +1413,34 @@ fn round_the_convex_rim_of_an_offset_rectangle_to_circle_loft() {
     let after = solidcraft_kernel::measure(body).unwrap();
     assert_eq!(after.shells, 1);
     assert!(after.volume > 0.0 && after.volume < before.volume);
+
+    // The rolling ball touches the cap directly above its centre. At
+    // that same station the other rail must be one radius away too.
+    let q = solidcraft_kernel::query::Query::of(body);
+    let rim = Vec3::new(10., 20., 50.);
+    let closest = |e, p| solidcraft_kernel::edge_closest_point(body, e, p).unwrap();
+    let (cap_edge, cap) = (0..q.record().edges.len())
+        .filter_map(|e| closest(e, rim).map(|p| (e, p)))
+        .filter(|(_, p)| (p.z - 50.).abs() < 1e-6)
+        .min_by(|(_, a), (_, b)| a.dist(rim).total_cmp(&b.dist(rim)))
+        .unwrap();
+    assert!(cap.dist(rim) < 2.);
+    let centre = cap - Vec3::new(0., 0., 1.39);
+    let adjacent = q.edge_faces(cap_edge);
+    let wall = (0..q.record().edges.len())
+        .filter(|&e| q.edge_faces(e).iter().any(|f| adjacent.contains(f)))
+        .filter_map(|e| closest(e, centre))
+        .filter(|p| p.z < 50. - 1e-6)
+        .min_by(|a, b| a.dist(centre).total_cmp(&b.dist(centre)))
+        .unwrap();
+    // Recover the centre from the two measured contacts: on the cap
+    // normal, equidistant from both ends of the chord.
+    let chord = cap.dist(wall);
+    let radius = chord * chord / (2. * (cap.z - wall.z));
+    let measured = cap - Vec3::new(0., 0., radius);
+    for contact in [cap, wall] {
+        assert!((contact.dist(measured) - 1.39).abs() < 1e-6, "{cap:?} {wall:?} {radius}");
+    }
 }
 
 #[test]

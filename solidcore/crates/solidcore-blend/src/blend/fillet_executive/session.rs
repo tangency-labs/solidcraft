@@ -3908,6 +3908,18 @@ impl<'target> FilletSession<'target> {
         self.objects.met_a_turn
     }
 
+    /// On a retry after a side intersection failed, allow the smooth
+    /// concave turns to extend the walls or bridge the chamfer feet.
+    ///
+    /// # Errors
+    /// Propagates failure to read the corner's edges or their tangents.
+    pub fn enable_smooth_foot_turns(&mut self, k: &Kernel, chamfer: bool) -> Result<()> {
+        for corner in &mut self.objects.corners {
+            corner.enable_smooth_foot(k, self.objects.target, chamfer)?;
+        }
+        Ok(())
+    }
+
     /// Not upstream (#10876): the Roll-over corners noted by the corners step
     /// ([`Self::set_roll_over_classify`]), in vertex order. Empty if collection stopped
     /// before every vertex was checked or a corner had no classification, so a partial list

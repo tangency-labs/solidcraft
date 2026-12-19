@@ -263,6 +263,10 @@ pub struct FilletCorner {
     pub status: FilStatus,
     /// `m_bG1Case` of `SmFilletNx2Corner`.
     pub g1_case: bool,
+    /// Eligible for a second construction if the ordinary turn fails.
+    foot_candidate: bool,
+    /// Whether this pass may bridge a chamfer at that foot.
+    pub(crate) bridge_foot: bool,
     /// Two concave constant rounds meeting at a crease on a smooth rim.
     /// Only at a foot do the rails need the wall extended across the gap.
     /// On a convex cap that extension would leave the shell open.
@@ -633,6 +637,39 @@ fn round_size(solver: &FilletSolver) -> Result<f64> {
 }
 
 impl FilletCorner {
+    /// Check the extra geometric conditions only on the retry. A convex
+    /// cap or a crease in the rim must keep its ordinary turn.
+    pub(crate) fn enable_smooth_foot(
+        &mut self,
+        k: &Kernel,
+        b: &mut Brep,
+        chamfer: bool,
+    ) -> Result<()> {
+        if !self.foot_candidate {
+            return Ok(());
+        }
+        let (a, c) = self.filleted_edgeuses()?;
+        let (Some(v), Some(e), Some(f)) = (self.vertex, eu1::edge(b, a)?, eu1::edge(b, c)?) else {
+            return Ok(());
+        };
+        if test_g1_continuity(
+            k,
+            b,
+            v,
+            e,
+            f,
+            rad_to_deg(crate::geom::tol::eff_zero_ang_rad()),
+        )? && edge_bounds_material_linked(b, e)?
+            && edge_bounds_material_linked(b, f)?
+            && is_concave_edge(k, b, e)?
+            && is_concave_edge(k, b, f)?
+        {
+            self.smooth_round_turn = !chamfer;
+            self.bridge_foot = chamfer;
+        }
+        Ok(())
+    }
+
     /// Not upstream (solidcore-native): whether this Nx1 end's cap runs along a foot edge's
     /// continuation inside the face a rail rolled onto ([`FilletCorner::turned_back_arcs`]).
     #[must_use]
@@ -709,6 +746,8 @@ impl FilletCorner {
             status: FilStatus::Unprocessed,
             // SmFilletNx2Corner: m_bG1Case = FALSE until MakeCornerTopology
             g1_case: false,
+            foot_candidate: false,
+            bridge_foot: false,
             smooth_round_turn: false,
             // SmFilletNx2Corner: m_bMitre = FALSE (the fork's, 9ba2b12)
             mitre: false,
@@ -1472,21 +1511,9 @@ impl FilletCorner {
                                     }
                                 }
                                 let mut c = make(FilletCornerKind::NByTwo);
-                                c.smooth_round_turn = total_eus == 3
-                                    && is_constant_round_corner
-                                    && blend.event == BlendCornerEvent::Turn
-                                    && test_g1_continuity(
-                                        k,
-                                        b,
-                                        vertex,
-                                        e0,
-                                        e1,
-                                        rad_to_deg(crate::geom::tol::eff_zero_ang_rad()),
-                                    )?
-                                    && edge_bounds_material_linked(b, e0)?
-                                    && edge_bounds_material_linked(b, e1)?
-                                    && is_concave_edge(k, b, e0)?
-                                    && is_concave_edge(k, b, e1)?;
+                                c.foot_candidate = total_eus == 3
+                                    && (is_constant_round_corner || is_chamfer_corner)
+                                    && blend.event == BlendCornerEvent::Turn;
                                 c.blend = Some(blend);
                                 Some(c)
                             }
