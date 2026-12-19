@@ -3670,7 +3670,11 @@ struct CacheEntry {
     /// The feature evaluated.
     feature: u64,
     whole: CachedEval<Arc<ModelState>>,
+    /// What the shared cache charges the whole state: what it adds to the last whole state cached.
     bytes: usize,
+    /// What an ahead run's kept results charge it: what it adds to the feature before it, as
+    /// [`KeptResults`] holds every feature's result, not only the cached whole states.
+    kept_bytes: usize,
     /// A replay is already cached as its change; only an ahead-run result needs the whole state.
     cache_whole: bool,
     change: Option<(u64, CachedEval<Change>)>,
@@ -3792,7 +3796,7 @@ impl CacheEntry {
     /// Stores the entry in `cache`, and its whole result in `kept`.
     fn put(self, cache: &std::sync::Mutex<EvalCache>, kept: &KeptSlot) {
         if let Some(k) = &kept.0 {
-            k.put(self.key, &self.whole, self.bytes);
+            k.put(self.key, &self.whole, self.kept_bytes);
         }
         // Every feature's change is kept, also between a resumed pass's whole states: an edit
         // that restores an earlier model takes it back instead of building the feature again.
@@ -5914,6 +5918,10 @@ struct Tail {
     /// Each result's feature, fingerprint and state, as this evaluation left them.
     results: Vec<(u64, u64, Arc<ModelState>)>,
     state: Arc<ModelState>,
+    /// The last whole state the shared cache was charged for: a pass resumed after this tail
+    /// charges its first checkpoint for what it adds to this one, not to the tail's state, which
+    /// no cache entry holds (#34422 review).
+    charged: Arc<ModelState>,
     reserved: std::collections::BTreeSet<String>,
     prev_fp: u64,
     poses: std::collections::HashMap<u64, u64>,
@@ -11894,12 +11902,14 @@ impl Model {
                 && t.fits(doc, (base_ctx, &base_vals, certify, imports_key), &self.results, self.preview == PreviewRigor::FastOnly)
         });
         let mut tail_features = crate::feature_list::FeatureList::new();
+        let mut resumed_charged = None;
         let mut names_read = None;
         let mut named = None;
         // A tail shared with a copy of this model is copied: both resume after it.
         if let Some(t) = tail.map(|t| Arc::try_unwrap(t).unwrap_or_else(|t| (*t).clone())) {
             start = t.features.len();
             state = t.state;
+            resumed_charged = Some(t.charged);
             reserved = t.reserved;
             prev_fp = t.prev_fp;
             poses = t.poses;
@@ -11924,7 +11934,8 @@ impl Model {
         // A resumed pass charges each whole state it caches for what that state holds beyond
         // the last whole state retained (the tail's, then each checkpoint's), not beyond the
         // feature before it: the features between two checkpoints cache no state of their own.
-        let mut charged_base = state.clone();
+        // The last one retained may lie before the tail, in an earlier evaluation.
+        let mut charged_base = resumed_charged.unwrap_or_else(|| state.clone());
         let mut walked = 0;
         'pass: loop {
             if let Some(refused) = back.take() {
@@ -12362,8 +12373,9 @@ impl Model {
                                 results: r.results,
                             };
                             // Held while a check before it, or its own, runs.
+                            let bytes = next.added_bytes(&state);
                             let entry =
-                                CacheEntry { key: key.whole, feature: f.id, bytes: next.added_bytes(&state), cache_whole: true, whole, change: None };
+                                CacheEntry { key: key.whole, feature: f.id, bytes, kept_bytes: bytes, cache_whole: true, whole, change: None };
                             checks.store(i, entry, &self.cache, &self.kept);
                         }
                         restored += 1;
@@ -12901,15 +12913,16 @@ impl Model {
                     let cache_whole = !replayed && (resumed_at == 0 || i % RESUMED_CHECKPOINT == RESUMED_CHECKPOINT - 1);
                     let bytes = if cache_whole && resumed_at > 0 {
                         state.added_bytes(&charged_base)
-                    } else if cache_whole || self.kept.0.is_some() {
+                    } else if cache_whole {
                         state.added_bytes(&before)
                     } else {
                         0
                     };
+                    let kept_bytes = if self.kept.0.is_some() { state.added_bytes(&before) } else { 0 };
                     if cache_whole {
                         charged_base = state.clone();
                     }
-                    let entry = CacheEntry { key: key.whole, feature: f.id, bytes, cache_whole, whole, change };
+                    let entry = CacheEntry { key: key.whole, feature: f.id, bytes, kept_bytes, cache_whole, whole, change };
                     // Held while a check before it, or its own, runs.
                     checks.store(i, entry, &self.cache, &self.kept);
                 }
@@ -13044,6 +13057,7 @@ impl Model {
                 imports: imports_key,
                 results: out.iter().map(|r| (r.id, r.fingerprint, r.state.clone())).collect(),
                 state: state.clone(),
+                charged: charged_base.clone(),
                 reserved: reserved.clone(),
                 prev_fp,
                 poses: poses.clone(),

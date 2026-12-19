@@ -19649,6 +19649,33 @@ fn features_added_one_by_one_keep_each_change_between_checkpoints() {
     assert!(kept >= first + 40, "40 added boxes keep {} changes beyond the first evaluation's {first}", kept - first.min(kept));
 }
 
+/// #34422 review: a pass resumed after a tail charges its whole-model checkpoint for what that
+/// model holds beyond the last whole model the cache was charged for, which may lie in an
+/// earlier evaluation. 6 boxes evaluated, then boxes added one by one: the checkpoint at the 32nd
+/// feature holds the 26 boxes added since the first evaluation's last whole model, and is charged
+/// for about 26 of them. The old pass started its base at the tail, the model one feature before,
+/// so the checkpoint was charged for one box, while the cache held all 26.
+#[test]
+fn a_checkpoint_after_features_added_one_by_one_is_charged_for_all_of_them() {
+    let mut doc = boxes("charges", 6, 5.0);
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let states = |m: &Model| m.cache.lock().unwrap().states.bytes;
+    let per_box = states(&model) / 6;
+    assert!(per_box > 0);
+    let mut charged = 0;
+    for k in 6..32 {
+        let x = 20.0 * k as f64;
+        let b = serde_json::json!({"type": "box", "corner": [x, 0.0, 0.0], "length": "10", "width": "10", "height": "5", "operation": "new_body"});
+        doc.add_feature(serde_json::from_value(b).unwrap(), None).unwrap();
+        let before = states(&model);
+        model.evaluate(&doc);
+        assert_eq!(model.last_walked, 1, "box {k}: only the new feature is walked");
+        charged = states(&model).saturating_sub(before);
+    }
+    assert!(charged >= 20 * per_box, "the checkpoint is charged {charged} bytes, {} boxes", charged / per_box);
+}
+
 /// #27041: what can change an earlier result is never skipped by resuming after it. A Through
 /// All cut whose distance names `later` before it exists keeps the positive side; once `later`
 /// is defined as -5 mm the cut takes the negative side, as a fresh evaluation does, so the
