@@ -27122,11 +27122,14 @@ fn a_plane_surely_new(old: &Body, new: &Body) -> bool {
     }
     let tol = (old.size().max(new.size()) * 1e-7).max(1e-7);
     let olds: Vec<Option<S>> = (0..old.face_count()).map(|fi| kernel::face_surface(old, fi)).collect();
-    (0..new.face_count()).any(|fi| match kernel::face_surface(new, fi) {
-        Some(plane @ S::Plane { .. }) => olds.iter().all(|o| match o {
-            Some(o @ S::Plane { .. }) => !kernel::same_surface(o, &plane, tol, &corners),
-            _ => true,
-        }),
+    // A cut often appends its tool faces after thousands of surviving faces.
+    // Probe the tail first. Surviving planes often keep their index, but only
+    // same_surface can establish a match. Always fall back to the full search.
+    (0..new.face_count()).rev().any(|fi| match kernel::face_surface(new, fi) {
+        Some(plane @ S::Plane { .. }) => {
+            let matches = |o: &Option<S>| matches!(o, Some(o @ S::Plane { .. }) if kernel::same_surface(o, &plane, tol, &corners));
+            !olds.get(fi).is_some_and(matches) && !olds.iter().any(matches)
+        }
         _ => false,
     })
 }
